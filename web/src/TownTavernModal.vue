@@ -162,6 +162,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 60;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 18px;
   background: rgba(15, 23, 42, 0.36);
@@ -174,6 +175,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   width: min(880px, 100%);
+  max-width: 100%;
+  min-width: 0;
   height: min(84vh, 780px);
   overflow: hidden;
   border: 1px solid rgba(15, 23, 42, 0.1);
@@ -188,6 +191,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
   padding: 14px 20px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.08);
   background: rgba(248, 250, 252, 0.88);
@@ -197,6 +201,11 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+.tavern-title > div {
+  flex: 1;
   min-width: 0;
 }
 .tavern-emblem {
@@ -212,6 +221,7 @@ onBeforeUnmount(() => {
 }
 .tavern-head h2 {
   margin: 0;
+  overflow-wrap: anywhere;
   font-size: 16px;
   font-weight: 700;
   letter-spacing: -0.01em;
@@ -219,6 +229,7 @@ onBeforeUnmount(() => {
 }
 .tavern-head p {
   margin: 2px 0 0;
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: #64748b;
 }
@@ -229,6 +240,8 @@ onBeforeUnmount(() => {
   flex: none;
 }
 .classic-jump-btn {
+  flex: none;
+  white-space: nowrap;
   min-height: 30px;
   padding: 0 11px;
   border: 1px solid rgba(15, 23, 42, 0.12);
@@ -246,6 +259,7 @@ onBeforeUnmount(() => {
 .glass-close-btn {
   display: inline-grid;
   place-items: center;
+  flex: none;
   width: 30px;
   height: 30px;
   min-height: 30px;
@@ -260,6 +274,8 @@ onBeforeUnmount(() => {
   color: #15181e;
 }
 .tavern-error {
+  flex: none;
+  overflow-wrap: anywhere;
   margin: 10px 18px 0;
   padding: 8px 12px;
   border: 1px solid rgba(220, 38, 38, 0.3);
@@ -274,18 +290,27 @@ onBeforeUnmount(() => {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   background: var(--surface, #ffffff);
 }
 .log-scroll {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 20px;
+}
+.log-row {
+  min-width: 0;
+  max-width: 100%;
 }
 .tavern-empty {
   display: grid;
   justify-items: center;
   gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 48px 16px;
   border: 1px dashed rgba(15, 23, 42, 0.14);
   border-radius: 14px;
@@ -306,6 +331,7 @@ onBeforeUnmount(() => {
 }
 .log-notice {
   margin: 8px auto;
+  overflow-wrap: anywhere;
   text-align: center;
   font-size: 11px;
   color: var(--muted);
@@ -314,6 +340,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: flex-end;
   gap: 8px;
+  min-width: 0;
   padding: 12px 16px;
   border-top: 1px solid rgba(15, 23, 42, 0.08);
   background: rgba(248, 250, 252, 0.88);
@@ -321,6 +348,8 @@ onBeforeUnmount(() => {
 }
 .log-composer textarea {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid rgba(15, 23, 42, 0.14);
   border-radius: 10px;
   background: #ffffff;
@@ -337,6 +366,7 @@ onBeforeUnmount(() => {
   color: #ffffff;
   font-weight: 600;
   flex: none;
+  white-space: nowrap;
 }
 .start-btn:hover:not(:disabled) {
   background: #1f51c4;

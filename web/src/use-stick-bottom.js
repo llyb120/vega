@@ -1,4 +1,4 @@
-import { computed, getCurrentInstance, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, getCurrentScope, nextTick, onScopeDispose, ref, watch } from "vue";
 
 /**
  * Explicit stick-to-bottom intent lock + unread new-message counter + rAF-batched scroll helper.
@@ -273,8 +273,8 @@ export function useStickBottom(containerRef, options = {}) {
     clearTimeout(programmaticResetTimer);
   }
 
-  if (getCurrentInstance()) {
-    onBeforeUnmount(dispose);
+  if (getCurrentScope()) {
+    onScopeDispose(dispose);
   }
 
   return {

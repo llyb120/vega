@@ -1,4 +1,4 @@
-import { getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { getCurrentScope, onScopeDispose, ref, watch } from "vue";
 // Unread badges for employee chats and groups. The server keeps one read marker per user and conversation
 // (POST …/read); a conversation on screen is marked read, other new messages update counts incrementally
 // (when `options.incremental` is enabled or event carries `data.unread`) or refresh on demand.
@@ -8,7 +8,7 @@ export function useUnread(app, options = {}) {
   const visible = ref(typeof document === "undefined" || !document.hidden);
   const viewing = (id) => {
     const a = app();
-    return visible.value && a.view.value === "employee" && !a.creatingEmployee.value && !a.employeeSession.value && a.employeeTab.value === "chat" && a.selectedEmployee.value === id;
+    return visible.value && a.view.value === "employee" && !a.creatingEmployee?.value && !a.employeeSession.value && a.employeeTab.value === "chat" && a.selectedEmployee.value === id;
   };
   const viewingGroup = (id) => {
     const a = app();
@@ -18,30 +18,67 @@ export function useUnread(app, options = {}) {
   const entryBySession = (session) => app().employees.value.find((e) => e.chatSession === session);
   const groupEntry = (id) => app().groups.value.find((g) => g.id === id);
 
+  const unreadVersion = new Map();
+  const bumpUnreadVersion = (id) => {
+    unreadVersion.set(id, (unreadVersion.get(id) || 0) + 1);
+  };
+
   let refreshing = null, again = false;
   async function refresh() {
     if (refreshing) { again = true; return refreshing; }
-    refreshing = (async () => {
+    let settled = false;
+    const run = (async () => {
       try {
         do {
           again = false;
           for (const row of await app().api("/employees")) {
             const e = entry(row.id);
-            if (e) Object.assign(e, { unread: viewing(row.id) ? 0 : row.unread, chatSession: row.chatSession });
+            if (e) {
+              const next = viewing(row.id) ? 0 : row.unread;
+              if (next > 0) bumpUnreadVersion(row.id);
+              Object.assign(e, { unread: next, chatSession: row.chatSession });
+            }
           }
         } while (again);
-      } finally { refreshing = null; }
+      } finally {
+        settled = true;
+        refreshing = null;
+      }
     })();
-    return refreshing;
+    if (!settled) refreshing = run;
+    return run;
   }
 
-  let marking = false;
-  async function markEmployee(targetId) {
+  const markInFlight = new Map();
+  const markQueued = new Set();
+  function markEmployee(targetId) {
     const id = targetId ?? app().selectedEmployee.value;
-    if (marking || !id || !viewing(id)) return;
-    marking = true;
-    try { await app().api(`/employees/${id}/chat/read`, "POST", {}); const e = entry(id); if (e) e.unread = 0; }
-    finally { marking = false; }
+    if (!id || !viewing(id)) return Promise.resolve();
+    if (markInFlight.has(id)) {
+      markQueued.add(id);
+      return markInFlight.get(id);
+    }
+    let settled = false;
+    const run = (async () => {
+      try {
+        while (true) {
+          markQueued.delete(id);
+          if (!viewing(id)) break;
+          const version = unreadVersion.get(id) || 0;
+          await app().api(`/employees/${id}/chat/read`, "POST", {});
+          if (markQueued.has(id) && viewing(id)) continue;
+          const e = entry(id);
+          if (e && (viewing(id) || (unreadVersion.get(id) || 0) === version)) e.unread = 0;
+          break;
+        }
+      } finally {
+        settled = true;
+        markInFlight.delete(id);
+        markQueued.delete(id);
+      }
+    })();
+    if (!settled) markInFlight.set(id, run);
+    return run;
   }
 
   /** Increment one employee's unread count locally (+delta) without refetching `/api/employees`. */
@@ -54,6 +91,7 @@ export function useUnread(app, options = {}) {
       return 0;
     }
     const next = Math.max(0, (Number(e.unread) || 0) + (Number(delta) || 0));
+    if (next > 0) bumpUnreadVersion(e.id);
     e.unread = next;
     return next;
   }
@@ -62,7 +100,9 @@ export function useUnread(app, options = {}) {
   function setEmployeeUnread(id, count, chatSession) {
     const e = entry(id);
     if (!e) return;
-    e.unread = viewing(e.id) ? 0 : Math.max(0, Number(count) || 0);
+    const next = viewing(e.id) ? 0 : Math.max(0, Number(count) || 0);
+    if (next > 0) bumpUnreadVersion(e.id);
+    e.unread = next;
     if (chatSession !== undefined) e.chatSession = chatSession;
   }
 
@@ -71,7 +111,11 @@ export function useUnread(app, options = {}) {
     if (!patch?.id) return;
     const e = entry(patch.id);
     if (!e) return;
-    if (typeof patch.unread === "number") e.unread = viewing(e.id) ? 0 : Math.max(0, patch.unread);
+    if (typeof patch.unread === "number") {
+      const next = viewing(e.id) ? 0 : Math.max(0, patch.unread);
+      if (next > 0) bumpUnreadVersion(e.id);
+      e.unread = next;
+    }
     if (patch.chatSession !== undefined) e.chatSession = patch.chatSession;
   }
 
@@ -99,12 +143,19 @@ export function useUnread(app, options = {}) {
   function onEvent(event) {
     if (!event || event.type !== "message_end" || !event.session) return;
     const a = app();
-    if (event.session === a.employee.value?.chatSession && viewing(a.selectedEmployee.value)) {
-      a.background(markEmployee());
+    const selected = a.selectedEmployee.value;
+    const emp = a.employee.value;
+    if (event.session === emp?.chatSession && (!emp?.id || emp.id === selected) && viewing(selected)) {
+      a.background(markEmployee(selected));
       return;
     }
     const target = entryBySession(event.session);
     if (!target) return;
+    if (viewing(target.id)) {
+      target.unread = 0;
+      a.background(markEmployee(target.id));
+      return;
+    }
     if (typeof event.data?.unread === "number") {
       setEmployeeUnread(target.id, event.data.unread);
       return;
@@ -122,15 +173,31 @@ export function useUnread(app, options = {}) {
   }
 
   // Opening an employee chat (or coming back to the tab) marks it read.
-  watch(() => { const a = app(); return [a.selectedEmployee.value, a.view.value, a.employeeTab.value, a.employeeSession.value, visible.value, entry(a.selectedEmployee.value)?.unread]; }, () => {
+  watch(() => {
+    const a = app();
+    const e = entry(a.selectedEmployee.value);
+    return [a.selectedEmployee.value, a.view.value, a.creatingEmployee?.value, a.employeeTab.value, a.employeeSession.value, visible.value, e, e?.unread];
+  }, () => {
     const a = app();
     if (viewing(a.selectedEmployee.value) && entry(a.selectedEmployee.value)?.unread) a.background(markEmployee());
-  });
+  }, { immediate: true });
 
   const track = () => { visible.value = !document.hidden; };
-  if (getCurrentInstance() && typeof document !== "undefined") {
-    onMounted(() => document.addEventListener("visibilitychange", track));
-    onBeforeUnmount(() => document.removeEventListener("visibilitychange", track));
+  if (getCurrentScope() && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    track();
+    document.addEventListener("visibilitychange", track);
+    const hasWindow = typeof window !== "undefined" && typeof window.addEventListener === "function";
+    if (hasWindow) {
+      window.addEventListener("pageshow", track);
+      window.addEventListener("focus", track);
+    }
+    onScopeDispose(() => {
+      document.removeEventListener("visibilitychange", track);
+      if (hasWindow) {
+        window.removeEventListener("pageshow", track);
+        window.removeEventListener("focus", track);
+      }
+    });
   }
 
   return {

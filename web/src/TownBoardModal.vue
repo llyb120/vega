@@ -162,7 +162,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
         <section v-if="latestBoardReactions?.items?.length" class="reactions-strip" aria-live="polite">
           <div class="reactions-head">
             <span>📌 看板认领实况</span>
-            <small>{{ latestBoardReactions.phase === "routed" ? "分单完成" : "团队正在评估…" }} · {{ latestBoardReactions.promptExcerpt }}</small>
+            <small :title="latestBoardReactions.promptExcerpt">{{ latestBoardReactions.phase === "routed" ? "分单完成" : "团队正在评估…" }} · {{ latestBoardReactions.promptExcerpt }}</small>
           </div>
           <div class="reactions-list">
             <div
@@ -212,7 +212,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
               @click="toggleAssignee(emp.id)"
             >
               <span class="chip-ava"><EmployeeAvatar :employee-id="emp.id" :name="emp.name" :avatar="emp.avatar" /></span>
-              <span>{{ emp.name }}</span>
+              <span class="chip-name">{{ emp.name }}</span>
             </button>
           </div>
           <div class="composer-foot">
@@ -243,7 +243,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
                   <template v-if="needsAttention(task.status)">[!] </template>{{ taskLabel(task.status) }}
                 </span>
               </div>
-              <p class="slip-title">{{ task.displayTitle }}</p>
+              <p class="slip-title" :title="task.displayTitle">{{ task.displayTitle }}</p>
               <div class="slip-foot">
                 <span>{{ formatRelativeAge(task.updatedAt || task.createdAt) }}</span>
                 <span class="slip-action">{{ needsAttention(task.status) ? "立即处理 →" : "查看详情 →" }}</span>
@@ -259,6 +259,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
               <button
                 type="button"
                 class="done-main"
+                :title="task.employeeName + ' · ' + task.displayTitle"
                 @click="emit('open-task', { employeeId: task.employeeId, taskId: task.id, title: task.displayTitle })"
               >
                 <span class="chip-ava"><EmployeeAvatar :employee-id="task.employeeId" :name="task.employeeName" :avatar="task.employeeAvatar" /></span>
@@ -288,6 +289,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   inset: 0;
   z-index: 60;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 18px;
   background: rgba(15, 23, 42, 0.36);
@@ -300,6 +302,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: flex;
   flex-direction: column;
   width: min(880px, 100%);
+  max-width: 100%;
+  min-width: 0;
   max-height: min(88vh, 790px);
   overflow: hidden;
   border: 1px solid rgba(15, 23, 42, 0.1);
@@ -314,6 +318,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  flex: none;
+  min-width: 0;
   padding: 16px 20px 14px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.08);
   background: rgba(248, 250, 252, 0.88);
@@ -322,12 +328,19 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: flex;
   align-items: center;
   gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+.board-title > div {
+  flex: 1;
+  min-width: 0;
 }
 .title-line {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .head-badge {
   padding: 2px 8px;
@@ -363,10 +376,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   margin: 3px 0 0;
   font-size: 12px;
   color: #64748b;
+  overflow-wrap: anywhere;
 }
 .glass-close-btn {
   display: inline-grid;
   place-items: center;
+  flex: none;
   width: 30px;
   height: 30px;
   min-height: 30px;
@@ -381,6 +396,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   color: #15181e;
 }
 .board-error {
+  flex: none;
   margin: 10px 18px 0;
   padding: 8px 12px;
   border: 1px solid rgba(220, 38, 38, 0.3);
@@ -389,17 +405,23 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   color: #b91c1c;
   font-size: 12px;
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 .board-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 16px;
   padding: 16px 18px 20px;
 }
 .reactions-strip {
+  min-width: 0;
+  overflow: hidden;
   padding: 11px 14px;
   border: 1px solid rgba(40, 96, 225, 0.18);
   border-radius: 13px;
@@ -410,12 +432,21 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   margin-bottom: 7px;
   font-size: 12px;
   font-weight: 600;
   color: #1c4cbc;
 }
+.reactions-head > span {
+  flex: none;
+  white-space: nowrap;
+}
 .reactions-head small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 500;
   color: #64748b;
 }
@@ -423,17 +454,33 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 .reaction-chip {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 4px 10px;
   border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: 999px;
+  border-radius: 14px;
   background: #ffffff;
   font-size: 12px;
   color: #15181e;
+}
+.reaction-chip .reaction-emote,
+.reaction-chip .picked-tag {
+  flex: none;
+}
+.reaction-chip strong {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .reaction-chip.picked {
   border-color: rgba(40, 96, 225, 0.4);
@@ -448,11 +495,15 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   font-weight: 600;
 }
 .reaction-quote {
+  min-width: 0;
+  overflow-wrap: anywhere;
   color: #64748b;
 }
 .glass-composer {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
   padding: 15px 16px;
   border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 14px;
@@ -464,6 +515,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .composer-head h3 {
   margin: 0;
@@ -472,12 +524,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   color: #15181e;
 }
 .route-hint {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 11.5px;
   font-weight: 500;
   color: #64748b;
 }
 .glass-composer textarea {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid rgba(15, 23, 42, 0.14);
   border-radius: 10px;
   background: #ffffff;
@@ -489,8 +545,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 .assignee-label {
+  flex: none;
   font-size: 11.5px;
   font-weight: 600;
   color: #64748b;
@@ -499,6 +557,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   min-height: 28px;
   padding: 2px 10px;
   border: 1px solid rgba(15, 23, 42, 0.1);
@@ -507,6 +567,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   color: #334155;
   font-size: 12px;
   font-weight: 500;
+}
+.chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .chip-btn.active {
   border-color: rgba(40, 96, 225, 0.42);
@@ -528,12 +594,18 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .composer-foot small {
+  flex: 1 1 200px;
+  min-width: 0;
   font-size: 11.5px;
   color: #64748b;
 }
 .primary-submit-btn {
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
   min-height: 34px;
   padding: 0 16px;
   border: 1px solid #2860e1;
@@ -548,16 +620,23 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .quest-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
+  min-width: 0;
 }
 .section-title {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   font-weight: 700;
   color: #475569;
   letter-spacing: 0.01em;
 }
 .board-empty {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 20px 16px;
   border: 1px dashed rgba(15, 23, 42, 0.16);
   border-radius: 12px;
@@ -568,13 +647,17 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .real-task-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(244px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(244px, 100%), 1fr));
   gap: 10px;
+  min-width: 0;
 }
 .task-slip {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 12px 14px;
   border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 13px;
@@ -597,15 +680,26 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 .slip-actor {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
   font-size: 12px;
   color: #15181e;
 }
+.slip-actor strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .slip-status {
+  flex: none;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 10.5px;
@@ -627,10 +721,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .slip-title {
   margin: 0;
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
   color: #15181e;
   line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -638,23 +735,33 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .slip-foot {
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
   font-size: 11px;
   color: #64748b;
   margin-top: auto;
 }
 .slip-action {
+  flex: none;
+  white-space: nowrap;
   font-weight: 600;
   color: #2860e1;
 }
 .done-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
 }
 .done-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 8px 12px;
   border: 1px solid rgba(15, 23, 42, 0.08);
   border-radius: 11px;
@@ -664,8 +771,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1;
+  flex: 1 1 0%;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   border: 0;
   background: transparent;
   padding: 0;
@@ -675,10 +784,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   font-size: 12.5px;
 }
 .done-text {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: left;
 }
 .trophy-claim-btn {
   flex: none;
+  white-space: nowrap;
   min-height: 26px;
   padding: 0 10px;
   border: 1px solid rgba(217, 119, 6, 0.28);
@@ -793,6 +908,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
     height: 100%;
     border: 0;
     border-radius: 0;
+  }
+  .board-body {
+    padding: 14px 14px 18px;
   }
 }
 </style>

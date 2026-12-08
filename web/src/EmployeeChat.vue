@@ -1,5 +1,5 @@
 <script setup vapor>
-import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick, getCurrentInstance } from "vue";
+import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import ChatMessage from "./ChatMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import Icon from "./Icon.vue";
@@ -41,10 +41,10 @@ const props = defineProps({
   taskById: Object,
   remember: Function,
   active: { type: Boolean, default: true },
+  onWake: [Function, Array],
 });
 const emit = defineEmits(["task", "open-settings", "wake"]);
 
-const instance = getCurrentInstance();
 const messages = shallowRef([]);
 const olderReferences = shallowRef([]);
 const hydrated = ref(false);
@@ -687,8 +687,7 @@ async function stop() {
 
 async function wakeEmployee() {
   if (waking.value || props.readonly || !props.canManage) return;
-  const raw = instance?.rawValues || instance?.vnode?.props;
-  if (raw && ("onWake" in raw)) {
+  if (props.onWake) {
     waking.value = true;
     emit("wake");
     clearTimeout(wakeTimer);

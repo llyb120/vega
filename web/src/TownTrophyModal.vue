@@ -280,8 +280,8 @@ onBeforeUnmount(() => {
                 <span class="source-tag" :class="'src-' + trophy.source">{{ sourceLabel(trophy.source) }}</span>
                 <span v-if="trophy.flavorTag" class="flavor-tag">{{ trophy.flavorTag }}</span>
               </div>
-              <h3 class="trophy-name">{{ trophy.title }}</h3>
-              <p class="trophy-sub">{{ trophy.subtitle }}</p>
+              <h3 class="trophy-name" :title="trophy.title">{{ trophy.title }}</h3>
+              <p class="trophy-sub" :title="trophy.subtitle">{{ trophy.subtitle }}</p>
               <div class="trophy-foot">
                 <div class="trophy-actors">
                   <span
@@ -316,6 +316,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 60;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 18px;
   background: rgba(15, 23, 42, 0.36);
@@ -328,6 +329,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   width: min(860px, 100%);
+  max-width: 100%;
+  min-width: 0;
   max-height: min(86vh, 760px);
   overflow: hidden;
   border: 1px solid rgba(15, 23, 42, 0.1);
@@ -342,6 +345,8 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  flex: none;
+  min-width: 0;
   padding: 16px 20px 14px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.08);
   background: rgba(248, 250, 252, 0.86);
@@ -350,6 +355,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+.trophy-title-wrap > div {
+  flex: 1;
+  min-width: 0;
 }
 .trophy-emblem {
   display: grid;
@@ -374,10 +385,12 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: #64748b;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .glass-icon-btn {
   display: inline-grid;
   place-items: center;
+  flex: none;
   width: 30px;
   height: 30px;
   min-height: 30px;
@@ -397,6 +410,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  flex: none;
+  min-width: 0;
   padding: 10px 18px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.07);
   background: rgba(248, 250, 252, 0.65);
@@ -406,6 +421,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .pill-btn {
   min-height: 28px;
@@ -424,6 +440,8 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .claim-toggle-btn {
+  flex: none;
+  white-space: nowrap;
   min-height: 30px;
   padding: 0 12px;
   border: 1px solid rgba(40, 96, 225, 0.28);
@@ -437,6 +455,7 @@ onBeforeUnmount(() => {
   background: rgba(219, 232, 255, 0.96);
 }
 .glass-error {
+  flex: none;
   margin: 10px 18px 0;
   padding: 8px 12px;
   border: 1px solid rgba(220, 38, 38, 0.3);
@@ -445,8 +464,13 @@ onBeforeUnmount(() => {
   color: #b91c1c;
   font-size: 12px;
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 .claim-panel {
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   margin: 12px 18px 0;
   padding: 14px;
   border: 1px solid rgba(15, 23, 42, 0.09);
@@ -455,27 +479,37 @@ onBeforeUnmount(() => {
 }
 .claim-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 .claim-row-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  min-width: 0;
 }
 .claim-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   color: #475569;
   font-size: 12px;
   font-weight: 600;
 }
 .claim-field input,
 .claim-field select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid rgba(15, 23, 42, 0.14);
   border-radius: 9px;
   background: #ffffff;
   color: #15181e;
+}
+.icon-picker {
+  min-width: 0;
 }
 .picker-label {
   display: block;
@@ -486,8 +520,9 @@ onBeforeUnmount(() => {
 }
 .icon-picker-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(76px, 100%), 1fr));
   gap: 6px;
+  min-width: 0;
 }
 .icon-opt {
   display: flex;
@@ -495,6 +530,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 3px;
+  min-width: 0;
+  overflow: hidden;
   padding: 7px 4px;
   border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: 10px;
@@ -528,10 +565,14 @@ onBeforeUnmount(() => {
 .claim-actions {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
   margin-top: 12px;
 }
 .glass-ghost-btn {
+  flex: none;
+  white-space: nowrap;
   min-height: 32px;
   padding: 0 12px;
   border: 1px solid rgba(15, 23, 42, 0.12);
@@ -541,6 +582,8 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 .glass-primary-btn {
+  flex: none;
+  white-space: nowrap;
   min-height: 32px;
   padding: 0 14px;
   border: 1px solid #2860e1;
@@ -557,19 +600,26 @@ onBeforeUnmount(() => {
 .shelf-scroll {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 18px 20px;
 }
 .shelf-empty {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
+  min-width: 0;
   padding: 36px 16px;
 }
 .empty-plaque {
   display: grid;
   justify-items: center;
   gap: 6px;
-  max-width: 380px;
+  width: min(380px, 100%);
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 24px;
   border: 1px dashed rgba(15, 23, 42, 0.16);
   border-radius: 14px;
@@ -590,13 +640,17 @@ onBeforeUnmount(() => {
 }
 .shelf-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(248px, 100%), 1fr));
   gap: 14px;
+  min-width: 0;
 }
 .trophy-card {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 14px;
   border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 14px;
@@ -653,14 +707,19 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 5px;
   flex: 1;
+  min-width: 0;
 }
 .trophy-badges {
   display: flex;
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .source-tag {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 10.5px;
@@ -679,6 +738,9 @@ onBeforeUnmount(() => {
   color: #6d28d9;
 }
 .flavor-tag {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 2px 7px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.05);
@@ -688,15 +750,21 @@ onBeforeUnmount(() => {
 }
 .trophy-name {
   margin: 0;
+  min-width: 0;
   font-size: 14px;
   font-weight: 700;
   color: #15181e;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .trophy-sub {
   margin: 0;
+  min-width: 0;
   font-size: 12px;
   color: #475569;
   line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -706,7 +774,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
   margin-top: auto;
   padding-top: 7px;
   border-top: 1px solid rgba(15, 23, 42, 0.06);
@@ -716,11 +786,15 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .actor-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 1px 7px 1px 2px;
   border-radius: 999px;
   background: rgba(248, 250, 252, 0.9);
@@ -728,14 +802,22 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: #334155;
 }
+.actor-chip > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .actor-ava {
   display: inline-grid;
+  flex: none;
   width: 16px;
   height: 16px;
   border-radius: 50%;
   overflow: hidden;
 }
 .trophy-date {
+  flex: none;
   font-family: var(--mono);
   font-size: 10.5px;
   color: #64748b;
@@ -859,7 +941,7 @@ onBeforeUnmount(() => {
 
 @media (max-width: 640px) {
   .claim-row-2 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>

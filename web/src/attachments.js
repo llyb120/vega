@@ -1,4 +1,4 @@
-import { getCurrentInstance, onBeforeUnmount, ref } from "vue";
+import { getCurrentScope, onScopeDispose, ref } from "vue";
 
 // Composer attachments: at most 16 per message; inline JSON attachments <= 25MiB each / 64MiB total,
 // and video files up to 256MiB stream directly to POST /api/uploads without base64 bloat.
@@ -419,8 +419,8 @@ export function useAttachmentInput(add) {
     return read(files);
   }
 
-  if (getCurrentInstance()) {
-    onBeforeUnmount(() => {
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
       cancelUpload();
     });
   }

@@ -198,6 +198,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 60;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 18px;
   background: rgba(15, 23, 42, 0.36);
@@ -210,6 +211,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   width: min(840px, 100%);
+  max-width: 100%;
+  min-width: 0;
   max-height: min(86vh, 760px);
   overflow: hidden;
   border: 1px solid rgba(15, 23, 42, 0.1);
@@ -220,6 +223,8 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(14px) saturate(140%);
 }
 .gazette-masthead {
+  flex: none;
+  min-width: 0;
   padding: 16px 20px 14px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.08);
   background: rgba(248, 250, 252, 0.84);
@@ -229,15 +234,19 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   margin-bottom: 10px;
 }
 .masthead-brand {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .edition-badge {
+  flex: none;
   padding: 2px 9px;
   border: 1px solid rgba(40, 96, 225, 0.24);
   border-radius: 999px;
@@ -247,6 +256,9 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .edition-meta {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: 11.5px;
   font-weight: 500;
   color: #64748b;
@@ -254,6 +266,7 @@ onBeforeUnmount(() => {
 .glass-close-btn {
   display: inline-grid;
   place-items: center;
+  flex: none;
   width: 30px;
   height: 30px;
   min-height: 30px;
@@ -273,15 +286,21 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .masthead-title h1 {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 19px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: #15181e;
 }
 .weather-pill {
+  flex: none;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 3px 10px;
   border: 1px solid rgba(15, 23, 42, 0.08);
   border-radius: 999px;
@@ -292,6 +311,7 @@ onBeforeUnmount(() => {
 }
 .masthead-sub {
   margin: 6px 0 0;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   color: #64748b;
 }
@@ -299,6 +319,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: none;
+  min-width: 0;
   padding: 8px 20px;
   overflow-x: auto;
   border-bottom: 1px solid rgba(15, 23, 42, 0.07);
@@ -324,7 +346,9 @@ onBeforeUnmount(() => {
 .gazette-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 20px 22px;
 }
 .gazette-error {
@@ -335,11 +359,14 @@ onBeforeUnmount(() => {
   background: rgba(254, 242, 242, 0.9);
   color: #b91c1c;
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .gazette-empty {
   display: grid;
   justify-items: center;
   gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 40px 20px;
   text-align: center;
   color: #64748b;
@@ -358,19 +385,24 @@ onBeforeUnmount(() => {
 }
 .stories-layout {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
+  min-width: 0;
 }
 .headline-banner {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
   padding: 12px 15px;
   border: 1px solid rgba(40, 96, 225, 0.18);
   border-radius: 13px;
   background: linear-gradient(135deg, rgba(235, 241, 255, 0.72) 0%, rgba(248, 250, 252, 0.92) 100%);
 }
 .headline-kicker {
+  flex: none;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: 999px;
   background: #2860e1;
@@ -382,24 +414,32 @@ onBeforeUnmount(() => {
   flex: 1;
   min-width: 0;
   margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-size: 15px;
   font-weight: 700;
   color: #15181e;
 }
 .headline-banner time {
+  flex: none;
+  white-space: nowrap;
   font-family: var(--mono);
   font-size: 11px;
   color: #64748b;
 }
 .stories-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));
   gap: 12px;
+  min-width: 0;
 }
 .story-card {
   display: flex;
   flex-direction: column;
   gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 14px 15px;
   border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 13px;
@@ -419,9 +459,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 .story-kind {
+  flex: none;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -434,12 +477,19 @@ onBeforeUnmount(() => {
 .story-kind.tone-teal { background: rgba(14, 116, 144, 0.1); color: #0e7490; }
 .story-kind.tone-sage { background: rgba(22, 131, 74, 0.11); color: #15803d; }
 .story-zone {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   font-weight: 500;
   color: #64748b;
 }
 .story-headline {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-size: 14px;
   font-weight: 700;
   color: #15181e;
@@ -447,6 +497,9 @@ onBeforeUnmount(() => {
 }
 .story-body {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-size: 12.5px;
   color: #475569;
   line-height: 1.62;
@@ -456,7 +509,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
   padding-top: 9px;
   border-top: 1px solid rgba(15, 23, 42, 0.06);
 }
@@ -465,11 +520,15 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .portrait-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 2px 8px 2px 3px;
   border: 1px solid rgba(15, 23, 42, 0.08);
   border-radius: 999px;
@@ -478,8 +537,15 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: #334155;
 }
+.portrait-pill > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .mini-pixel {
   display: inline-grid;
+  flex: none;
   width: 18px;
   height: 18px;
   border-radius: 50%;
@@ -489,6 +555,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex: none;
+  margin-left: auto;
   font-size: 11.5px;
   font-weight: 600;
   color: #2860e1;

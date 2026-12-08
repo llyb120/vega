@@ -402,8 +402,11 @@ onBeforeUnmount(() => {
 .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .user .chat-content > * { max-width: 100%; }
 .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
+.chat-heading time { flex: none; white-space: nowrap; }
+.user .chat-heading { justify-content: flex-end; }
+.user .chat-heading time { order: 1; }
 .chat-message.continued .chat-heading { position: absolute; top: -14px; left: 8px; z-index: 3; min-height: 0; padding: 0 6px; border: 1px solid var(--border-light, var(--border)); border-radius: 999px; background: var(--bg-float, var(--surface)); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
-.chat-message.user.continued .chat-heading { left: auto; right: 8px; }
+.chat-message.user.continued .chat-heading { left: auto; right: 8px; max-width: none; }
 .chat-message.continued:hover .chat-heading, .chat-message.continued:focus-within .chat-heading { opacity: 1; pointer-events: auto; }
 .chat-message.continued .chat-heading:empty { display: none; }
 .chat-heading strong { color: var(--text-2); font-size: 12px; font-weight: 600; }

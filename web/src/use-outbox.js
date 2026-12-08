@@ -1,4 +1,4 @@
-import { computed, getCurrentInstance, isRef, onBeforeUnmount, reactive, watch } from "vue";
+import { computed, getCurrentScope, isRef, onScopeDispose, reactive, watch } from "vue";
 import { revokeAttachmentPreviews } from "./attachments.js";
 
 /** Generate a cryptographically random clientMessageId safe over plain HTTP (no randomUUID required). */
@@ -143,8 +143,8 @@ export function useOutbox(options = {}) {
   if (typeof send !== "function") throw Error("useOutbox requires a `send` function");
 
   let unmounted = false;
-  if (getCurrentInstance()) {
-    onBeforeUnmount(() => { unmounted = true; });
+  if (getCurrentScope()) {
+    onScopeDispose(() => { unmounted = true; });
   }
 
   const currentKey = computed(() => String(resolveValue(key) || ""));
