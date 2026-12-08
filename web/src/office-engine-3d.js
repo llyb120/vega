@@ -36,6 +36,14 @@ import {
 import {
   resolveTownAvatar as defaultResolveTownAvatar,
 } from "./chibi-locomotion.js";
+import {
+  resolveOuterPlacement,
+  getOuterWallStyle,
+} from "./office-outer-plan.js";
+import {
+  OUTER_WORLD_BOUNDS,
+  buildOuterOffice3D,
+} from "./office-outer-3d.js";
 
 // ============================================================================
 // 1. WebGL Detection & Constants
@@ -262,7 +270,8 @@ function worldPxTo3D(wx, wy, tileSize = OFFICE_TILE_SIZE) {
 
 function layoutSignature(layout) {
   if (!layout) return "";
-  return `${layout.groupId}|${layout.layoutSeed}|${layout.archetypeId}|${layout.themeId}|${layout.desks?.length || 0}`;
+  const outerMode = resolveOuterPlacement(layout).mode;
+  return `${layout.groupId}|${layout.layoutSeed}|${layout.archetypeId}|${layout.themeId}|${layout.desks?.length || 0}|${outerMode}`;
 }
 
 function deskCountBucket(citizenCount) {
@@ -592,17 +601,6 @@ function ensureOverlayStyles() {
   animation: vega-o3d-pulse 1.25s ease-in-out infinite;
   pointer-events: auto;
   cursor: pointer;
-}
-.vega-o3d-badge.kind-idea {
-  background: var(--o3d-bg-strong);
-  color: #2563eb;
-  border: 1px solid rgba(59, 130, 246, 0.36);
-  backdrop-filter: blur(12px);
-}
-.vega-o3d-overlay[data-tone="dark"] .vega-o3d-badge.kind-idea,
-:root[data-theme="ink-dark"] .vega-o3d-overlay .vega-o3d-badge.kind-idea {
-  color: #93c5fd;
-  border-color: rgba(147, 197, 253, 0.36);
 }
 .vega-o3d-badge.kind-zzz {
   padding: 2px 7px;
@@ -3897,6 +3895,10 @@ function buildOfficeRoom(layout, ctxAssets) {
   const tc = layout.theme.colors;
   const rng = makeRng(layout.seedHash || 42);
   const pal = getThemeInteriorPalette(layout.themeId, tc);
+  const outerPlacement = resolveOuterPlacement(layout);
+  const outerWallStyle = getOuterWallStyle(outerPlacement);
+  const isNorthExterior = outerWallStyle.north === "exterior";
+  const isWestExterior = outerWallStyle.west === "exterior";
 
   // Per-room procedural textures (disposed cleanly on setLayout)
   const oakTex = makeOakFloorTextures(tc, layout.seedHash || 42, pal);
@@ -4010,10 +4012,20 @@ function buildOfficeRoom(layout, ctxAssets) {
       polygonOffsetUnits: -2,
     })),
     partitionGlass: sharedGlassMat,
+    interiorBoundaryGlass: bag.mat(new THREE.MeshPhysicalMaterial({
+      color: "#e2e8f0",
+      transparent: true,
+      opacity: 0.34,
+      roughness: 0.44,
+      metalness: 0.03,
+      reflectivity: 0.45,
+      depthWrite: false,
+    })),
+    interiorMullion: vcCol("#59606c", "satin"),
     frostedBand: bag.mat(new THREE.MeshStandardMaterial({
       color: "#e6eef5",
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.46,
       roughness: 0.78,
       depthWrite: false,
     })),
@@ -4194,7 +4206,7 @@ function buildOfficeRoom(layout, ctxAssets) {
     batcher.addTRS(GEO.unitPlane, MAT.contactShadow, x, sy, z, -Math.PI / 2, 0, 0, rx * 2, rz * 2, 1, false, false);
   }
 
-  // --- A. Floor Slab, Brass Reveal, Pantry Limestone Tile Inlay & Architectural Beveled Plinth (Seamless L-Shape if Annex, +0 DC!) ---
+  // --- A. Flush Active Oak Floor Slab & Pantry Limestone Tile Inlay (Continuous Floorplate — Zero Floating Plinth!) ---
   const buildMergedPlinthGeo = (mainGeo, mainPos, annexGeo, annexPos) => {
     if (!annexGeo) return bag.geo(mainGeo);
     const merged = mergeNormalizedGeos([
@@ -4206,9 +4218,10 @@ function buildOfficeRoom(layout, ctxAssets) {
     return bag.geo(merged);
   };
 
-  const mainSlabGeo = new RoundedBoxGeometry(FLOOR_WIDTH_3D, 0.24, FLOOR_DEPTH_3D, 2, 0.05);
+  // Flat-edged flush slab so the active floor meets the outer continuous floorplate with zero bevel gutter!
+  const mainSlabGeo = new THREE.BoxGeometry(FLOOR_WIDTH_3D, 0.24, FLOOR_DEPTH_3D);
   const annexSlabGeo = annexRect3D
-    ? new RoundedBoxGeometry(annexRect3D.w + 0.14, 0.24, annexRect3D.d - 0.002, 2, 0.05)
+    ? new THREE.BoxGeometry(annexRect3D.w + 0.14, 0.24, annexRect3D.d - 0.002)
     : null;
   const floorSlab = freezeStatic(new THREE.Mesh(
     buildMergedPlinthGeo(
@@ -4235,91 +4248,75 @@ function buildOfficeRoom(layout, ctxAssets) {
     batcher.addTRS(GEO.unitBox, MAT.brass, pantryBounds.x1, 0.0038, ebZoneC.z, 0, 0, 0, trimT, trimH, pantryD + trimT, false, false);
   }
 
-  const mainBrassGeo = new RoundedBoxGeometry(FLOOR_WIDTH_3D + 0.12, 0.08, FLOOR_DEPTH_3D + 0.12, 1, 0.02);
-  const annexBrassGeo = annexRect3D
-    ? new RoundedBoxGeometry(annexRect3D.w + 0.20, 0.08, annexRect3D.d + 0.118, 1, 0.02)
-    : null;
-  const brassTrim = freezeStatic(new THREE.Mesh(
-    buildMergedPlinthGeo(
-      mainBrassGeo,
-      [0, -0.26, 0],
-      annexBrassGeo,
-      annexRect3D ? [annexRect3D.cx - 0.04, -0.2608, annexRect3D.cz] : null,
-    ),
-    MAT.brass,
-  ));
-  if (!annexBrassGeo) brassTrim.position.set(0, -0.26, 0);
-  brassTrim.updateMatrix();
-  root.add(brassTrim);
-
-  const mainStoneGeo = new RoundedBoxGeometry(FLOOR_WIDTH_3D + 0.48, 0.56, FLOOR_DEPTH_3D + 0.48, 2, 0.09);
-  const annexStoneGeo = annexRect3D
-    ? new RoundedBoxGeometry(annexRect3D.w + 0.48, 0.56, annexRect3D.d + 0.478, 2, 0.09)
-    : null;
-  const stoneBase = freezeStatic(new THREE.Mesh(
-    buildMergedPlinthGeo(
-      mainStoneGeo,
-      [0, -0.56, 0],
-      annexStoneGeo,
-      annexRect3D ? [annexRect3D.cx, -0.5612, annexRect3D.cz] : null,
-    ),
-    MAT.plinthStone,
-  ));
-  if (!annexStoneGeo) stoneBase.position.set(0, -0.56, 0);
-  stoneBase.receiveShadow = true;
-  stoneBase.castShadow = false;
-  stoneBase.updateMatrix();
-  root.add(stoneBase);
-
-  addBatchedShadow(0.35, 0.35, (FLOOR_WIDTH_3D + 5.6) * 0.5, (FLOOR_DEPTH_3D + 5.0) * 0.5, -0.92);
-  if (annexRect3D) {
-    addBatchedShadow(annexRect3D.cx + 0.15, annexRect3D.cz + 0.30, (annexRect3D.w + 3.2) * 0.5, (annexRect3D.d + 2.9) * 0.5, -0.922);
-  }
-
-  // --- B. West Glass Curtain Wall (with crisp baseboard, sill shadow lip & brass upper cornice!) ---
+  // --- B. West Wall: A+B Hybrid (Exterior Curtain Wall in `nw_corner` OR Interior Frameless Glass Corridor Partition!) ---
   {
     const wx = -FLOOR_HALF_W + 0.06;
-    batcher.addTRS(GEO.unitBox, MAT.plaster, wx, 0.34, 0, 0, 0, 0, 0.26, 0.68, FLOOR_DEPTH_3D, true, true);
-    // Crisp interior baseboard + subtle floor crease shadow
-    batcher.addTRS(GEO.unitBox, MAT.baseboard, wx + 0.145, 0.055, 0, 0, 0, 0, 0.032, 0.11, FLOOR_DEPTH_3D - 0.04, false, true);
-    batcher.addTRS(GEO.unitBox, MAT.deskEdge, wx + 0.142, 0.655, 0, 0, 0, 0, 0.04, 0.028, FLOOR_DEPTH_3D - 0.08, false, false);
-    batcher.addTRS(GEO.unitBox, MAT.deskTop, wx + 0.05, 0.70, 0, 0, 0, 0, 0.38, 0.07, FLOOR_DEPTH_3D - 0.06, true, true);
-    batcher.addTRS(GEO.unitBox, MAT.plaster, wx, WALL_H - 0.14, 0, 0, 0, 0, 0.30, 0.28, FLOOR_DEPTH_3D + 0.04, true, true);
-    // Slim brushed-brass interior cornice reveal along top fascia
-    batcher.addTRS(GEO.unitBox, MAT.brass, wx + 0.155, WALL_H - 0.27, 0, 0, 0, 0, 0.026, 0.032, FLOOR_DEPTH_3D - 0.02, false, false);
-
     const bayZs = [-FLOOR_HALF_D + 0.12, -2.55, 0, 2.55, FLOOR_HALF_D - 0.12];
-    bayZs.forEach((z, idx) => {
-      const isEnd = idx === 0 || idx === bayZs.length - 1;
-      batcher.addTRS(
-        GEO.unitBox,
-        isEnd ? MAT.plaster : MAT.graphite,
-        wx, (WALL_H - 0.12) * 0.5, z, 0, 0, 0,
-        isEnd ? 0.30 : 0.11, WALL_H - 0.12, isEnd ? 0.30 : 0.10,
-        true, true,
-      );
-    });
-    batcher.addTRS(GEO.unitBox, MAT.graphite, wx, 3.08, 0, 0, 0, 0, 0.09, 0.07, FLOOR_DEPTH_3D - 0.24, true, false);
+    if (isWestExterior) {
+      batcher.addTRS(GEO.unitBox, MAT.plaster, wx, 0.34, 0, 0, 0, 0, 0.26, 0.68, FLOOR_DEPTH_3D, true, true);
+      // Crisp interior baseboard + subtle floor crease shadow
+      batcher.addTRS(GEO.unitBox, MAT.baseboard, wx + 0.145, 0.055, 0, 0, 0, 0, 0.032, 0.11, FLOOR_DEPTH_3D - 0.04, false, true);
+      batcher.addTRS(GEO.unitBox, MAT.deskEdge, wx + 0.142, 0.655, 0, 0, 0, 0, 0.04, 0.028, FLOOR_DEPTH_3D - 0.08, false, false);
+      batcher.addTRS(GEO.unitBox, MAT.deskTop, wx + 0.05, 0.70, 0, 0, 0, 0, 0.38, 0.07, FLOOR_DEPTH_3D - 0.06, true, true);
+      batcher.addTRS(GEO.unitBox, MAT.plaster, wx, WALL_H - 0.14, 0, 0, 0, 0, 0.30, 0.28, FLOOR_DEPTH_3D + 0.04, true, true);
+      // Slim brushed-brass interior cornice reveal along top fascia
+      batcher.addTRS(GEO.unitBox, MAT.brass, wx + 0.155, WALL_H - 0.27, 0, 0, 0, 0, 0.026, 0.032, FLOOR_DEPTH_3D - 0.02, false, false);
+      // Clear architectural curtain-wall glazing revealing real 3D West sky-terrace & exterior world
+      batcher.addTRS(GEO.unitBox, MAT.partitionGlass, wx, 2.34, 0, 0, 0, 0, 0.032, 3.24, FLOOR_DEPTH_3D - 0.24, false, false);
 
-    // Subtle curated windowsill mini vignettes (tiny terracotta bud pots + leaning mini book resting on deep oak sill!)
-    [
-      { z: -3.55, kind: "pot", mat: MAT.terracottaPot },
-      { z: -1.15, kind: "books" },
-      { z: 1.45, kind: "pot", mat: MAT.ceramicSage },
-      { z: 3.45, kind: "vase" },
-    ].forEach((sItem) => {
-      const sx = wx + 0.12;
-      if (sItem.kind === "pot") {
-        batcher.addTRS(GEO.cupCyl, sItem.mat, sx, 0.778, sItem.z, 0, 0, 0, 0.95, 0.85, 0.95, false, false);
-        batcher.addTRS(GEO.unitCyl, MAT.leafMid, sx, 0.835, sItem.z, 0, 0, 0, 0.10, 0.055, 0.10, false, false);
-      } else if (sItem.kind === "books") {
-        batcher.addTRS(GEO.unitBox, MAT.books[0], sx, 0.748, sItem.z, 0, 0.12, 0, 0.14, 0.024, 0.20, false, false);
-        batcher.addTRS(GEO.unitBox, MAT.books[2], sx, 0.770, sItem.z + 0.01, 0, -0.08, 0, 0.12, 0.020, 0.17, false, false);
-      } else {
-        batcher.addTRS(GEO.unitCyl, MAT.ceramicCream, sx, 0.785, sItem.z, 0, 0, 0, 0.068, 0.10, 0.068, false, false);
-        batcher.addTRS(GEO.unitCyl, MAT.leafOlive, sx, 0.865, sItem.z, 0.12, 0, -0.10, 0.012, 0.11, 0.012, false, false);
-      }
-    });
+      bayZs.forEach((z, idx) => {
+        const isEnd = idx === 0 || idx === bayZs.length - 1;
+        batcher.addTRS(
+          GEO.unitBox,
+          isEnd ? MAT.plaster : MAT.graphite,
+          wx, (WALL_H - 0.12) * 0.5, z, 0, 0, 0,
+          isEnd ? 0.30 : 0.11, WALL_H - 0.12, isEnd ? 0.30 : 0.10,
+          true, true,
+        );
+      });
+      batcher.addTRS(GEO.unitBox, MAT.graphite, wx, 3.08, 0, 0, 0, 0, 0.09, 0.07, FLOOR_DEPTH_3D - 0.24, true, false);
+
+      // Subtle curated windowsill mini vignettes (tiny terracotta bud pots + leaning mini book resting on deep oak sill!)
+      [
+        { z: -3.55, kind: "pot", mat: MAT.terracottaPot },
+        { z: -1.15, kind: "books" },
+        { z: 1.45, kind: "pot", mat: MAT.ceramicSage },
+        { z: 3.45, kind: "vase" },
+      ].forEach((sItem) => {
+        const sx = wx + 0.12;
+        if (sItem.kind === "pot") {
+          batcher.addTRS(GEO.cupCyl, sItem.mat, sx, 0.778, sItem.z, 0, 0, 0, 0.95, 0.85, 0.95, false, false);
+          batcher.addTRS(GEO.unitCyl, MAT.leafMid, sx, 0.835, sItem.z, 0, 0, 0, 0.10, 0.055, 0.10, false, false);
+        } else if (sItem.kind === "books") {
+          batcher.addTRS(GEO.unitBox, MAT.books[0], sx, 0.748, sItem.z, 0, 0.12, 0, 0.14, 0.024, 0.20, false, false);
+          batcher.addTRS(GEO.unitBox, MAT.books[2], sx, 0.770, sItem.z + 0.01, 0, -0.08, 0, 0.12, 0.020, 0.17, false, false);
+        } else {
+          batcher.addTRS(GEO.unitCyl, MAT.ceramicCream, sx, 0.785, sItem.z, 0, 0, 0, 0.068, 0.10, 0.068, false, false);
+          batcher.addTRS(GEO.unitCyl, MAT.leafOlive, sx, 0.865, sItem.z, 0.12, 0, -0.10, 0.012, 0.11, 0.012, false, false);
+        }
+      });
+    } else {
+      // Interior smoked-frosted studio glass corridor partition (softly recesses outer West wing behind real glass!)
+      const partH = 3.12;
+      batcher.addTRS(GEO.unitBox, MAT.plaster, wx, 0.11, 0, 0, 0, 0, 0.16, 0.22, FLOOR_DEPTH_3D, true, true);
+      batcher.addTRS(GEO.unitBox, MAT.baseboard, wx + 0.09, 0.055, 0, 0, 0, 0, 0.028, 0.11, FLOOR_DEPTH_3D - 0.04, false, true);
+      batcher.addTRS(GEO.unitBox, MAT.deskTop, wx, 0.23, 0, 0, 0, 0, 0.20, 0.036, FLOOR_DEPTH_3D, true, true);
+      batcher.addTRS(GEO.unitBox, MAT.interiorMullion, wx, partH, 0, 0, 0, 0, 0.075, 0.06, FLOOR_DEPTH_3D - 0.12, true, false);
+      batcher.addTRS(GEO.unitBox, MAT.plaster, wx, WALL_H - 0.12, 0, 0, 0, 0, 0.26, 0.24, FLOOR_DEPTH_3D + 0.04, true, true);
+      batcher.addTRS(GEO.unitBox, MAT.brass, wx + 0.135, WALL_H - 0.24, 0, 0, 0, 0, 0.024, 0.028, FLOOR_DEPTH_3D - 0.04, false, false);
+      batcher.addTRS(GEO.unitBox, MAT.interiorBoundaryGlass, wx, 1.68, 0, 0, 0, 0, 0.028, partH - 0.28, FLOOR_DEPTH_3D - 0.24, false, false);
+      batcher.addTRS(GEO.unitBox, MAT.frostedBand, wx, 1.32, 0, 0, 0, 0, 0.032, 0.48, FLOOR_DEPTH_3D - 0.26, false, false);
+      bayZs.forEach((z, idx) => {
+        const isEnd = idx === 0 || idx === bayZs.length - 1;
+        batcher.addTRS(
+          GEO.unitBox,
+          isEnd ? MAT.plaster : MAT.interiorMullion,
+          wx, isEnd ? (WALL_H - 0.12) * 0.5 : partH * 0.5, z, 0, 0, 0,
+          isEnd ? 0.26 : 0.065, isEnd ? WALL_H - 0.12 : partH, isEnd ? 0.26 : 0.065,
+          true, true,
+        );
+      });
+    }
   }
 
   // --- C. North Glass Curtain Wall + Solid Accent Plaster & Acoustic Slat Wall ---
@@ -4346,11 +4343,9 @@ function buildOfficeRoom(layout, ctxAssets) {
       const aXEnd = annexRect3D.x1;
       const aSpanW = aXEnd - aXStart;
       const bodyH = WALL_H - 0.28;
-      // Continuous roofline header & brushed-brass cornice reveal flush with main north wall
+      // Continuous roofline header & brushed-brass cornice reveal flush with main north wall (seamless into east wing!)
       batcher.addTRS(GEO.unitBox, MAT.plaster, (FLOOR_HALF_W + 0.02 + aXEnd + 0.02) * 0.5, WALL_H - 0.14, nz, 0, 0, 0, aXEnd - FLOOR_HALF_W, 0.28, 0.30, true, true);
       batcher.addTRS(GEO.unitBox, MAT.brass, (FLOOR_HALF_W - 0.02 + aXEnd - 0.02) * 0.5, WALL_H - 0.27, nz + 0.155, 0, 0, 0, aXEnd - FLOOR_HALF_W, 0.032, 0.026, false, false);
-      // Crisp cutaway end-cap brass strip on exposed east exterior edge
-      batcher.addTRS(GEO.unitBox, MAT.brass, aXEnd + 0.008, WALL_H * 0.5, nz, 0, 0, 0, 0.022, WALL_H, 0.27, false, false);
       // Baseboard across annex north interior face
       batcher.addTRS(GEO.unitBox, MAT.baseboard, (FLOOR_HALF_W + aXEnd - 0.04) * 0.5, 0.055, nz + 0.145, 0, 0, 0, aXEnd - FLOOR_HALF_W - 0.04, 0.11, 0.032, false, true);
 
@@ -4392,6 +4387,8 @@ function buildOfficeRoom(layout, ctxAssets) {
           batcher.addTRS(GEO.unitBox, MAT.graphite, mx, winCy, nz, 0, 0, 0, 0.052, winH, 0.095, true, false);
         }
         batcher.addTRS(GEO.unitBox, MAT.graphite, winCx, 2.48, nz, 0, 0, 0, winLen - 0.06, 0.038, 0.075, false, false);
+        // Clear exterior glazing or soft frosted interior corridor glazing for bedroom window
+        batcher.addTRS(GEO.unitBox, isNorthExterior ? MAT.partitionGlass : MAT.frostedBand, winCx, winCy, nz, 0, 0, 0, winLen - 0.08, winH - 0.08, 0.028, false, false);
 
         // Cozy windowsill vignette: miniature terracotta succulent & stacked bedtime book
         const sillTopY = winY0 + 0.054;
@@ -4427,16 +4424,33 @@ function buildOfficeRoom(layout, ctxAssets) {
     for (const [x0, x1] of northGlassSegments) {
       const len = x1 - x0;
       const cx = (x0 + x1) * 0.5;
-      batcher.addTRS(GEO.unitBox, MAT.plaster, cx, 0.34, nz, 0, 0, 0, len, 0.68, 0.26, true, true);
-      batcher.addTRS(GEO.unitBox, MAT.baseboard, cx, 0.055, nz + 0.145, 0, 0, 0, len, 0.11, 0.032, false, true);
-      batcher.addTRS(GEO.unitBox, MAT.deskEdge, cx, 0.655, nz + 0.142, 0, 0, 0, len - 0.06, 0.028, 0.04, false, false);
-      batcher.addTRS(GEO.unitBox, MAT.deskTop, cx, 0.70, nz + 0.06, 0, 0, 0, len - 0.08, 0.07, 0.38, true, true);
-      const mullions = Math.max(2, Math.round(len / 2.6));
-      for (let i = 0; i <= mullions; i++) {
-        const mx = lerp(x0, x1, i / mullions);
-        batcher.addTRS(GEO.unitBox, MAT.graphite, mx, (WALL_H - 0.12) * 0.5, nz, 0, 0, 0, 0.10, WALL_H - 0.12, 0.12, true, false);
+      if (isNorthExterior) {
+        batcher.addTRS(GEO.unitBox, MAT.plaster, cx, 0.34, nz, 0, 0, 0, len, 0.68, 0.26, true, true);
+        batcher.addTRS(GEO.unitBox, MAT.baseboard, cx, 0.055, nz + 0.145, 0, 0, 0, len, 0.11, 0.032, false, true);
+        batcher.addTRS(GEO.unitBox, MAT.deskEdge, cx, 0.655, nz + 0.142, 0, 0, 0, len - 0.06, 0.028, 0.04, false, false);
+        batcher.addTRS(GEO.unitBox, MAT.deskTop, cx, 0.70, nz + 0.06, 0, 0, 0, len - 0.08, 0.07, 0.38, true, true);
+        batcher.addTRS(GEO.unitBox, MAT.partitionGlass, cx, 2.34, nz, 0, 0, 0, len - 0.08, 3.24, 0.032, false, false);
+        const mullions = Math.max(2, Math.round(len / 2.6));
+        for (let i = 0; i <= mullions; i++) {
+          const mx = lerp(x0, x1, i / mullions);
+          batcher.addTRS(GEO.unitBox, MAT.graphite, mx, (WALL_H - 0.12) * 0.5, nz, 0, 0, 0, 0.10, WALL_H - 0.12, 0.12, true, false);
+        }
+        batcher.addTRS(GEO.unitBox, MAT.graphite, cx, 3.08, nz, 0, 0, 0, len, 0.07, 0.09, true, false);
+      } else {
+        // Interior smoked-frosted studio glass corridor partition (softly recesses outer North wing behind real glass!)
+        const partH = 3.12;
+        batcher.addTRS(GEO.unitBox, MAT.plaster, cx, 0.11, nz, 0, 0, 0, len, 0.22, 0.16, true, true);
+        batcher.addTRS(GEO.unitBox, MAT.baseboard, cx, 0.055, nz + 0.09, 0, 0, 0, len, 0.11, 0.028, false, true);
+        batcher.addTRS(GEO.unitBox, MAT.deskTop, cx, 0.23, nz, 0, 0, 0, len, 0.036, 0.20, true, true);
+        batcher.addTRS(GEO.unitBox, MAT.interiorMullion, cx, partH, nz, 0, 0, 0, len, 0.06, 0.075, true, false);
+        batcher.addTRS(GEO.unitBox, MAT.interiorBoundaryGlass, cx, 1.68, nz, 0, 0, 0, len - 0.06, partH - 0.28, 0.028, false, false);
+        batcher.addTRS(GEO.unitBox, MAT.frostedBand, cx, 1.32, nz, 0, 0, 0, len - 0.08, 0.48, 0.032, false, false);
+        const mullions = Math.max(2, Math.round(len / 2.6));
+        for (let i = 0; i <= mullions; i++) {
+          const mx = lerp(x0, x1, i / mullions);
+          batcher.addTRS(GEO.unitBox, MAT.interiorMullion, mx, partH * 0.5, nz, 0, 0, 0, 0.065, partH, 0.065, true, false);
+        }
       }
-      batcher.addTRS(GEO.unitBox, MAT.graphite, cx, 3.08, nz, 0, 0, 0, len, 0.07, 0.09, true, false);
     }
 
     const solidW = solidSpan.xMax - solidSpan.xMin;
@@ -4516,43 +4530,73 @@ function buildOfficeRoom(layout, ctxAssets) {
     }
   }
 
-  // --- D. Volumetric Angled Daylight Beams + Soft Diagonal Floor Sunbeam Patches (2 InstancedMeshes, auto-culled at night!) ---
+  // --- D. Volumetric Angled Daylight Beams + Soft Floor Sunbeam Patches (Adapts to Exterior Facades vs Atrium Skylights!) ---
   {
     const sharedBeamMat = bag.mat(new THREE.MeshBasicMaterial({
       map: sunbeamTex,
       color: "#fff4da",
       transparent: true,
-      opacity: 0.28,
+      opacity: isWestExterior || isNorthExterior ? 0.26 : 0.14,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       side: THREE.DoubleSide,
     }));
     sunBeamMats.push(sharedBeamMat);
-    const zCenters = [-3.6, -1.2, 1.2, 3.6];
-    sunBeamInst = new THREE.InstancedMesh(GEO.unitPlane, sharedBeamMat, zCenters.length);
-    zCenters.forEach((z, idx) => {
-      sunBeamInst.setMatrixAt(idx, makeTrsMatrix(-5.7, 1.52, z, -0.18, 0, -0.46, 6.4, 1.9, 1));
-    });
-    sunBeamInst.instanceMatrix.needsUpdate = true;
-    freezeStatic(sunBeamInst);
-    bag.geo(sunBeamInst);
-    root.add(sunBeamInst);
 
-    // Soft diagonal sunbeam patches laid across oak floor inward from West & North curtain walls
-    const patchMatrices = [
-      makeTrsMatrix(-6.15, 0.0065, -3.15, -Math.PI / 2, 0, -0.32, 4.9, 1.75, 1),
-      makeTrsMatrix(-5.85, 0.0065, -0.65, -Math.PI / 2, 0, -0.32, 5.1, 1.80, 1),
-      makeTrsMatrix(-6.05, 0.0065, 1.95, -Math.PI / 2, 0, -0.32, 4.8, 1.70, 1),
-    ];
-    for (const [x0, x1] of northGlassSegments) {
-      const span = x1 - x0;
-      if (span >= 3.0) {
-        const count = span >= 8.0 ? 2 : 1;
-        for (let k = 0; k < count; k++) {
-          const px = lerp(x0 + 1.4, x1 - 1.4, count === 1 ? 0.5 : k);
-          patchMatrices.push(makeTrsMatrix(px + 0.55, 0.0065, -3.05, -Math.PI / 2, 0, -1.18, 3.6, 1.85, 1));
+    const beamMatrices = [];
+    if (isWestExterior) {
+      [-3.6, -1.2, 1.2, 3.6].forEach((z) => {
+        beamMatrices.push(makeTrsMatrix(-5.7, 1.52, z, -0.18, 0, -0.46, 6.4, 1.9, 1));
+      });
+    } else if (isNorthExterior) {
+      for (const [x0, x1] of northGlassSegments) {
+        if (x1 - x0 >= 2.6) {
+          const cx = (x0 + x1) * 0.5;
+          beamMatrices.push(makeTrsMatrix(cx + 0.35, 1.68, -2.6, 0.38, 0, -0.18, Math.min(5.2, (x1 - x0) * 0.72), 1.8, 1));
         }
       }
+    } else {
+      // Soft high atrium skylight rays washing the central active studio in `interior` mode
+      [-4.2, 1.6, 6.0].forEach((x) => {
+        beamMatrices.push(makeTrsMatrix(x, 2.35, -0.4, 0.16, 0, -0.22, 3.2, 2.4, 1));
+      });
+    }
+
+    if (beamMatrices.length > 0) {
+      sunBeamInst = new THREE.InstancedMesh(GEO.unitPlane, sharedBeamMat, beamMatrices.length);
+      beamMatrices.forEach((m, idx) => sunBeamInst.setMatrixAt(idx, m));
+      sunBeamInst.instanceMatrix.needsUpdate = true;
+      freezeStatic(sunBeamInst);
+      bag.geo(sunBeamInst);
+      root.add(sunBeamInst);
+    }
+
+    // Soft diagonal sunbeam patches laid across oak floor inward from exterior walls or overhead skylights
+    const patchMatrices = [];
+    if (isWestExterior) {
+      patchMatrices.push(
+        makeTrsMatrix(-6.15, 0.0065, -3.15, -Math.PI / 2, 0, -0.32, 4.9, 1.75, 1),
+        makeTrsMatrix(-5.85, 0.0065, -0.65, -Math.PI / 2, 0, -0.32, 5.1, 1.80, 1),
+        makeTrsMatrix(-6.05, 0.0065, 1.95, -Math.PI / 2, 0, -0.32, 4.8, 1.70, 1),
+      );
+    }
+    if (isNorthExterior) {
+      for (const [x0, x1] of northGlassSegments) {
+        const span = x1 - x0;
+        if (span >= 3.0) {
+          const count = span >= 8.0 ? 2 : 1;
+          for (let k = 0; k < count; k++) {
+            const px = lerp(x0 + 1.4, x1 - 1.4, count === 1 ? 0.5 : k);
+            patchMatrices.push(makeTrsMatrix(px + 0.55, 0.0065, -3.05, -Math.PI / 2, 0, -1.18, 3.6, 1.85, 1));
+          }
+        }
+      }
+    }
+    if (!isWestExterior && !isNorthExterior) {
+      patchMatrices.push(
+        makeTrsMatrix(-3.8, 0.0065, -0.8, -Math.PI / 2, 0, -0.22, 4.6, 2.2, 1),
+        makeTrsMatrix(2.2, 0.0065, 0.4, -Math.PI / 2, 0, -0.22, 4.8, 2.2, 1),
+      );
     }
     floorSunMat = bag.mat(new THREE.MeshBasicMaterial({
       map: sunbeamTex,
@@ -4565,114 +4609,17 @@ function buildOfficeRoom(layout, ctxAssets) {
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
     }));
-    floorSunInst = new THREE.InstancedMesh(GEO.unitPlane, floorSunMat, patchMatrices.length);
-    patchMatrices.forEach((m, idx) => floorSunInst.setMatrixAt(idx, m));
-    floorSunInst.instanceMatrix.needsUpdate = true;
-    freezeStatic(floorSunInst);
-    bag.geo(floorSunInst);
-    root.add(floorSunInst);
+    if (patchMatrices.length > 0) {
+      floorSunInst = new THREE.InstancedMesh(GEO.unitPlane, floorSunMat, patchMatrices.length);
+      patchMatrices.forEach((m, idx) => floorSunInst.setMatrixAt(idx, m));
+      floorSunInst.instanceMatrix.needsUpdate = true;
+      freezeStatic(floorSunInst);
+      bag.geo(floorSunInst);
+      root.add(floorSunInst);
+    }
   }
 
-  // --- E. Seamless 2D Illustrated Panoramic Window Vistas (1 Merged Draw Call, Clipped Flush Inside N/W Glass!) ---
-  // Zero floating 3D exterior meshes — the cutaway office floats cleanly over the calm backdrop skyDome!
-  {
-    const { farTex, midTex, glowTex } = makeWindowVistaTextures(layout.exteriorView, layout.seedHash || 42, bag);
-    const vistaMat = makeWindowVistaMaterial(layout.exteriorView, tc.glassTint || "#e2f1ff", farTex, midTex, glowTex, bag);
-
-    const PAD_U = 0.075; // Safe parallax overflow padding so shifted UVs never touch [0, 1] edges
-    const SPAN_U = 1.0 - PAD_U * 2.0;
-    const y0 = 0.73; // Tucked 5mm behind top of oak windowsill (0.735)
-    const y1 = 3.98; // Tucked 10mm behind bottom of upper plaster fascia (3.97)
-    const wZStart = FLOOR_HALF_D - 0.24; // SW inner pillar face (+4.86)
-    const wZEnd = -FLOOR_HALF_D + 0.24;  // NW inner corner (-4.86)
-    const wLen = wZStart - wZEnd;        // 9.72m
-    const nXMin = -FLOOR_HALF_W + 0.12;  // NW corner (-8.88)
-    const nXMax = FLOOR_HALF_W - 0.12;   // NE edge (+8.88)
-    const nTotalLen = nXMax - nXMin;     // 17.76m
-    const totalPerim = wLen + nTotalLen; // 27.48m
-    const perimToU = (s) => PAD_U + (s / totalPerim) * SPAN_U;
-
-    const positions = [];
-    const normals = [];
-    const uvs = [];
-    const indices = [];
-    let vBase = 0;
-
-    const pushQuad = (p0, p1, p2, p3, nrm, u0, u1) => {
-      positions.push(
-        p0[0], p0[1], p0[2],
-        p1[0], p1[1], p1[2],
-        p2[0], p2[1], p2[2],
-        p3[0], p3[1], p3[2],
-      );
-      for (let i = 0; i < 4; i++) normals.push(nrm[0], nrm[1], nrm[2]);
-      uvs.push(u0, 0.0, u1, 0.0, u1, 1.0, u0, 1.0);
-      indices.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
-      vBase += 4;
-    };
-
-    // West curtain wall vista quad (flush behind 3D mullions at wx - 0.028, facing +X into room, SW->NW left-to-right!)
-    const wxPane = -FLOOR_HALF_W + 0.06 - 0.028;
-    pushQuad(
-      [wxPane, y0, wZStart],
-      [wxPane, y0, wZEnd],
-      [wxPane, y1, wZEnd],
-      [wxPane, y1, wZStart],
-      [1, 0, 0],
-      perimToU(0),
-      perimToU(wLen),
-    );
-
-    // North curtain wall vista quad(s) (flush behind 3D mullions at nz - 0.028, facing +Z into room, NW->NE left-to-right!)
-    const nzPane = -FLOOR_HALF_D + 0.06 - 0.028;
-    for (const [x0, x1] of northGlassSegments) {
-      if (x1 - x0 < 0.08) continue;
-      const u0 = perimToU(wLen + (x0 - nXMin));
-      const u1 = perimToU(wLen + (x1 - nXMin));
-      pushQuad(
-        [x0, y0, nzPane],
-        [x1, y0, nzPane],
-        [x1, y1, nzPane],
-        [x0, y1, nzPane],
-        [0, 0, 1],
-        u0,
-        u1,
-      );
-    }
-
-    // Annex North bedroom window vista quad (`win_bedroom_north`, merged into single `vistaMesh` -> +0 draw calls!)
-    // Clean UV slice [0.80, 0.90] inside [PAD_U=0.075, 1-PAD_U=0.925]: max shift 0.0678 keeps samples inside [0.732, 0.968]!
-    if (annexRect3D && bdZone?.window && bdZone.window.side === "north" && bdZone.window.length > 0) {
-      const bw = bdZone.window;
-      const bx0 = floorGridTo3D(bw.gx, bw.gy).x;
-      const bx1 = floorGridTo3D(bw.gx + bw.length, bw.gy).x;
-      if (bx1 - bx0 >= 0.08) {
-        pushQuad(
-          [bx0, 0.90, nzPane],
-          [bx1, 0.90, nzPane],
-          [bx1, 3.03, nzPane],
-          [bx0, 3.03, nzPane],
-          [0, 0, 1],
-          0.80,
-          0.90,
-        );
-      }
-    }
-
-    const vistaGeo = new THREE.BufferGeometry();
-    vistaGeo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-    vistaGeo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
-    vistaGeo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
-    vistaGeo.setIndex(indices);
-    vistaGeo.computeBoundingSphere();
-    bag.geo(vistaGeo);
-
-    const vistaMesh = freezeStatic(new THREE.Mesh(vistaGeo, vistaMat));
-    vistaMesh.renderOrder = -1;
-    root.add(vistaMesh);
-    exteriorRefs.vistaMat = vistaMat;
-    exteriorRefs.vistaMesh = vistaMesh;
-  }
+  // --- E. Real 3D Exterior / Continuous Floorplate replaces flat opaque 2D `vistaMesh` (handled cleanly by `office-outer-3d.js`!) ---
 
   // --- F. Ergonomic Chairs (Static 5-Star Base Batched! Rotating Desk Swivel = 1 SINGLE InstancedMesh for ALL 12 Chairs!) ---
   const _chairMat4 = new THREE.Matrix4();
@@ -6733,6 +6680,26 @@ function buildOfficeRoom(layout, ctxAssets) {
   // Flush ALL static architectural/furniture/foliage buckets into minimal InstancedMesh draw calls!
   const batchedDrawCalls = batcher.flush(root);
 
+  // --- M2. Oversized A+B Hybrid Outer Office Floorplate & Full-Bleed Exterior (`office-outer-3d.js`) ---
+  // Strictly non-interactive (NEVER pushed into `interactivePickables`), disposed cleanly via `bag`.
+  const outer3D = buildOuterOffice3D({
+    layout,
+    placement: outerPlacement,
+    wallStyle: outerWallStyle,
+    pal,
+    tc,
+    bag,
+    root,
+    MAT,
+    GEO,
+    warmGlowTex,
+    sunbeamTex,
+    floorHalfW: FLOOR_HALF_W,
+    floorHalfD: FLOOR_HALF_D,
+    wallH: WALL_H,
+    annexRect3D,
+  });
+
   // --- N. Interactive Zone Hitboxes & Floor Hover Glow Rings ---
   const zoneColorMap = {
     territory_map: tc.accent || "#2c62e8",
@@ -6800,7 +6767,10 @@ function buildOfficeRoom(layout, ctxAssets) {
     holoRefs,
     espressoSteamOrigin,
     trophyAnchors,
-    batchedDrawCalls,
+    batchedDrawCalls: batchedDrawCalls + (outer3D?.drawCallCount || 0),
+    outerPlacement,
+    outerWallStyle,
+    outer3D,
   };
 }
 
@@ -6854,6 +6824,7 @@ export function createOfficeEngine3D(container, options = {}) {
 
   let callbacks = options.callbacks || {};
   let stripMode = Boolean(options.stripMode);
+  let viewLocked = Boolean(options.initialViewLocked);
   let residentMode = normalizeResidentMode(options.residentMode, options.showResidents);
   let showResidents = residentMode !== "off";
 
@@ -6907,23 +6878,166 @@ export function createOfficeEngine3D(container, options = {}) {
   roomEnv.dispose();
   pmremGenerator.dispose();
 
-  const DEFAULT_OVERVIEW_DIST = 28.40;
-  const camera = new THREE.PerspectiveCamera(31, 16 / 9, 0.25, 220);
-  camera.position.set(18.70, 15.28, 17.29);
+  const DEFAULT_OVERVIEW_DIST = 25.5;
+  const BASE_MAX_DIST = 26.0;
+  const CAM_MIN_POLAR = 0.34;
+  const CAM_MAX_POLAR = 0.95;
+  const CAM_MIN_AZIMUTH = 0.14;
+  const CAM_MAX_AZIMUTH = 1.32;
+  const camera = new THREE.PerspectiveCamera(31, 16 / 9, 0.25, 240);
+  camera.position.set(15.32, 16.15, 14.88);
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.068;
-  controls.target.set(2.90, 0.42, -1.04);
-  controls.minPolarAngle = 0.34;
-  controls.maxPolarAngle = 1.18;
-  controls.minAzimuthAngle = -0.18;
-  controls.maxAzimuthAngle = Math.PI * 0.48;
+  controls.screenSpacePanning = false;
+  controls.target.set(2.95, 0.45, -0.95);
+  controls.minPolarAngle = CAM_MIN_POLAR;
+  controls.maxPolarAngle = CAM_MAX_POLAR;
+  controls.minAzimuthAngle = CAM_MIN_AZIMUTH;
+  controls.maxAzimuthAngle = CAM_MAX_AZIMUTH;
   controls.minDistance = 6.5;
-  controls.maxDistance = 44.0;
+  controls.maxDistance = BASE_MAX_DIST;
   controls.panSpeed = 0.72;
   controls.rotateSpeed = 0.68;
+  controls.enableRotate = !viewLocked && !stripMode;
+  controls.enablePan = !viewLocked;
+  controls.enableZoom = !stripMode;
   controls.update();
+
+  // Zero-GC scratch buffers for exact closed-form affine ground-frustum clamping
+  const _clampCx = new Float64Array(4);
+  const _clampCz = new Float64Array(4);
+  const _clampBx = new Float64Array(4);
+  const _clampBz = new Float64Array(4);
+  const _clampSigns = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+
+  /**
+   * Exact zero-GC closed-form frustum clamp:
+   * Projects all 4 NDC viewport corners onto `y = 0` (`hit_xz = target_xz + d * c + b`),
+   * solves exact `dMax` so the ground footprint fits strictly inside `OUTER_WORLD_BOUNDS.clamp*`,
+   * then clamps `target_xz` to the intersection of outer-containment and active focus pan bounds
+   * (with outer zero-void containment ALWAYS winning on extreme aspect ratios).
+   */
+  function clampCameraPose(posVec, targetVec, syncLiveCamera = false) {
+    const B = OUTER_WORLD_BOUNDS;
+    targetVec.y = clamp(Number.isFinite(targetVec.y) ? targetVec.y : 0.50, B.panMinY, B.panMaxY);
+
+    let ox = posVec.x - targetVec.x;
+    let oy = posVec.y - targetVec.y;
+    let oz = posVec.z - targetVec.z;
+    let radius = Math.hypot(ox, oy, oz);
+    if (!Number.isFinite(radius) || radius < 0.01) {
+      ox = 12.37;
+      oy = 15.70;
+      oz = 15.83;
+      radius = Math.hypot(ox, oy, oz);
+    }
+
+    const phi = clamp(Math.acos(clamp(oy / radius, -1, 1)), CAM_MIN_POLAR, CAM_MAX_POLAR);
+    const theta = clamp(Math.atan2(ox, oz), CAM_MIN_AZIMUTH, CAM_MAX_AZIMUTH);
+
+    const sinP = Math.sin(phi);
+    const cosP = Math.cos(phi);
+    const sinA = Math.sin(theta);
+    const cosA = Math.cos(theta);
+    const camDirX = sinP * sinA;
+    const camDirY = cosP;
+    const camDirZ = sinP * cosA;
+
+    const fx = -camDirX;
+    const fy = -camDirY;
+    const fz = -camDirZ;
+    const rLen = Math.hypot(-fz, fx) || 1;
+    const rx = -fz / rLen;
+    const rz = fx / rLen;
+    // up = cross(right, forward) with ry = 0
+    const ux = -rz * fy;
+    const uy = rz * fx - rx * fz;
+    const uz = rx * fy;
+
+    const aspect = clamp(camera.aspect || (16 / 9), 0.25, 4.5);
+    const tanV = Math.tan((camera.fov * Math.PI) / 360);
+    const tanH = tanV * aspect;
+    const ty = targetVec.y;
+
+    for (let i = 0; i < 4; i++) {
+      const sx = _clampSigns[i][0];
+      const sy = _clampSigns[i][1];
+      const rayX = fx + sx * tanH * rx + sy * tanV * ux;
+      const rayY = Math.min(-0.04, fy + sy * tanV * uy);
+      const rayZ = fz + sx * tanH * rz + sy * tanV * uz;
+      const invY = 1.0 / rayY;
+      _clampCx[i] = camDirX - camDirY * invY * rayX;
+      _clampCz[i] = camDirZ - camDirY * invY * rayZ;
+      _clampBx[i] = -ty * invY * rayX;
+      _clampBz[i] = -ty * invY * rayZ;
+    }
+
+    const outerW = B.clampMaxX - B.clampMinX;
+    const outerD = B.clampMaxZ - B.clampMinZ;
+    let dMax = BASE_MAX_DIST;
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) {
+        const dcx = _clampCx[i] - _clampCx[j];
+        if (dcx > 1e-6) {
+          const lim = (outerW - (_clampBx[i] - _clampBx[j])) / dcx;
+          if (lim < dMax) dMax = lim;
+        }
+        const dcz = _clampCz[i] - _clampCz[j];
+        if (dcz > 1e-6) {
+          const lim = (outerD - (_clampBz[i] - _clampBz[j])) / dcz;
+          if (lim < dMax) dMax = lim;
+        }
+      }
+    }
+    const effMaxDist = Math.max(controls.minDistance, Math.min(BASE_MAX_DIST, dMax));
+    if (syncLiveCamera) {
+      controls.maxDistance = effMaxDist;
+    }
+    const dist = clamp(radius, controls.minDistance, effMaxDist);
+
+    let minOffX = Infinity;
+    let maxOffX = -Infinity;
+    let minOffZ = Infinity;
+    let maxOffZ = -Infinity;
+    for (let i = 0; i < 4; i++) {
+      const gx = dist * _clampCx[i] + _clampBx[i];
+      const gz = dist * _clampCz[i] + _clampBz[i];
+      if (gx < minOffX) minOffX = gx;
+      if (gx > maxOffX) maxOffX = gx;
+      if (gz < minOffZ) minOffZ = gz;
+      if (gz > maxOffZ) maxOffZ = gz;
+    }
+
+    const edgeMinTx = B.clampMinX - minOffX;
+    const edgeMaxTx = B.clampMaxX - maxOffX;
+    const edgeMinTz = B.clampMinZ - minOffZ;
+    const edgeMaxTz = B.clampMaxZ - maxOffZ;
+
+    const loX = Math.max(edgeMinTx, B.panMinX);
+    const hiX = Math.min(edgeMaxTx, B.panMaxX);
+    const loZ = Math.max(edgeMinTz, B.panMinZ);
+    const hiZ = Math.min(edgeMaxTz, B.panMaxZ);
+
+    const nextTx = loX <= hiX
+      ? clamp(targetVec.x, loX, hiX)
+      : clamp((B.panMinX + B.panMaxX) * 0.5, Math.min(edgeMinTx, edgeMaxTx), Math.max(edgeMinTx, edgeMaxTx));
+    const nextTz = loZ <= hiZ
+      ? clamp(targetVec.z, loZ, hiZ)
+      : clamp((B.panMinZ + B.panMaxZ) * 0.5, Math.min(edgeMinTz, edgeMaxTz), Math.max(edgeMinTz, edgeMaxTz));
+
+    targetVec.x = nextTx;
+    targetVec.z = nextTz;
+    posVec.set(
+      nextTx + dist * camDirX,
+      ty + dist * camDirY,
+      nextTz + dist * camDirZ,
+    );
+    if (syncLiveCamera) {
+      camera.lookAt(targetVec);
+    }
+  }
 
   // --- Clean, Calm Floating Diorama Backdrop Sky Dome (1 Draw Call: Uncluttered Studio Gradient; Night/ink-dark Starlight + Crescent Moon + Subtle Silk Aurora!) ---
   const skyUniforms = {
@@ -7478,53 +7592,68 @@ export function createOfficeEngine3D(container, options = {}) {
 
   function computePresetPose(presetId) {
     const key = presetId === "pantry" ? "coffee" : presetId;
+    let pose;
     if (key === "overview" || !currentLayout.cameraPresets?.[key]) {
       const hasEastAnnex = Boolean(currentLayout.bedroom?.isAnnex && currentLayout.bedroom?.wingSide === "east");
       if (stripMode) {
-        return hasEastAnnex
+        pose = hasEastAnnex
           ? {
-              pos: new THREE.Vector3(0.90, 11.4, 18.2),
-              target: new THREE.Vector3(0.90, 0.72, -0.25),
+              pos: new THREE.Vector3(4.10, 13.4, 16.4),
+              target: new THREE.Vector3(1.20, 0.55, -0.25),
             }
           : {
-              pos: new THREE.Vector3(0.0, 10.6, 16.4),
-              target: new THREE.Vector3(0.0, 0.82, 0.1),
+              pos: new THREE.Vector3(3.10, 12.6, 15.6),
+              target: new THREE.Vector3(0.35, 0.55, -0.10),
+            };
+      } else {
+        const isInteriorMode = (room?.outerPlacement?.mode || resolveOuterPlacement(currentLayout).mode) === "interior";
+        pose = hasEastAnnex
+          ? (isInteriorMode
+              ? {
+                  pos: new THREE.Vector3(14.69, 15.60, 13.99),
+                  target: new THREE.Vector3(2.92, 0.45, -0.88),
+                }
+              : {
+                  pos: new THREE.Vector3(15.32, 16.15, 14.88),
+                  target: new THREE.Vector3(2.95, 0.45, -0.95),
+                })
+          : {
+              pos: new THREE.Vector3(11.27, 14.85, 13.71),
+              target: new THREE.Vector3(0.35, 0.50, -0.25),
             };
       }
-      return hasEastAnnex
-        ? {
-            pos: new THREE.Vector3(18.70, 15.28, 17.29),
-            target: new THREE.Vector3(2.90, 0.42, -1.04),
-          }
-        : {
-            pos: new THREE.Vector3(13.66, 13.06, 15.05),
-            target: new THREE.Vector3(0.50, 0.68, -0.22),
-          };
+    } else {
+      const preset = currentLayout.cameraPresets[key];
+      const c3 = floorGridTo3D(preset.gx, preset.gy);
+      const zoom = clamp(preset.zoom || 1.5, 1.0, 2.2);
+      const distScale = 1.0 / zoom;
+      pose = {
+        pos: new THREE.Vector3(c3.x + 9.8 * distScale, 11.2 * distScale, c3.z + 10.6 * distScale),
+        target: new THREE.Vector3(c3.x, 0.85, c3.z),
+      };
     }
-    const preset = currentLayout.cameraPresets[key];
-    const c3 = floorGridTo3D(preset.gx, preset.gy);
-    const zoom = clamp(preset.zoom || 1.5, 1.0, 2.2);
-    const distScale = 1.0 / zoom;
-    return {
-      pos: new THREE.Vector3(c3.x + 10.6 * distScale, 10.4 * distScale, c3.z + 11.4 * distScale),
-      target: new THREE.Vector3(c3.x, 0.92, c3.z),
-    };
+    clampCameraPose(pose.pos, pose.target, false);
+    return pose;
   }
 
   function flyCameraTo(pos, target, duration = 0.78) {
+    const endPos = pos.clone();
+    const endTarget = target.clone();
+    clampCameraPose(endPos, endTarget, false);
     if (reducedMotion || duration <= 0.02) {
       camTween = null;
-      camera.position.copy(pos);
-      controls.target.copy(target);
+      camera.position.copy(endPos);
+      controls.target.copy(endTarget);
       controls.update();
+      clampCameraPose(camera.position, controls.target, true);
       scheduleViewportSummary();
       return;
     }
     camTween = {
       startPos: camera.position.clone(),
-      endPos: pos.clone(),
+      endPos,
       startTarget: controls.target.clone(),
-      endTarget: target.clone(),
+      endTarget,
       t: 0,
       duration,
     };
@@ -7603,6 +7732,21 @@ export function createOfficeEngine3D(container, options = {}) {
       whiteboardCanvas,
     });
     roomHostGroup.add(room.root);
+    // In fully enclosed `interior` mode, disable skyDome pass completely (0 sky pixels reachable!)
+    const allowN = Boolean(room.outerWallStyle?.allowNorthWeather);
+    const allowW = Boolean(room.outerWallStyle?.allowWestWeather);
+    skyDome.visible = allowN || allowW;
+    if (!allowN) mistPlaneN.visible = false;
+    if (!allowW) mistPlaneW.visible = false;
+    // Clear any stale outdoor weather particles if exterior walls changed
+    for (let i = 0; i < MAX_WEATHER; i++) {
+      const base = i * WEATHER_STRIDE;
+      if (weatherData[base + 7] > 0 && weatherData[base + 8] !== 1) {
+        weatherData[base + 7] = 0;
+        weatherMesh.setMatrixAt(i, _zeroMat);
+      }
+    }
+    weatherMesh.instanceMatrix.needsUpdate = true;
     rebuildTrophies();
     wallClock.update(townState.townHour);
     cachedDarkUi = isInkDarkTheme();
@@ -7890,7 +8034,6 @@ export function createOfficeEngine3D(container, options = {}) {
         wakeBounceUntilSec: 0,
         moodWeather: data.moodWeather || "sun",
         task: data.task || null,
-        reverseQuest: data.reverseQuest || null,
         companionId: data.companionId || null,
         urgent: isRealTaskUrgent(data),
         wx: rec.x,
@@ -7992,7 +8135,6 @@ export function createOfficeEngine3D(container, options = {}) {
     }
     if (data.moodWeather !== undefined) actor.moodWeather = data.moodWeather;
     if (data.task !== undefined) actor.task = data.task;
-    if (data.reverseQuest !== undefined) actor.reverseQuest = data.reverseQuest;
     if (data.companionId !== undefined) actor.companionId = data.companionId;
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
@@ -8684,18 +8826,29 @@ export function createOfficeEngine3D(container, options = {}) {
     lastWeatherOpacity += (targetWeatherOpacity - lastWeatherOpacity) * Math.min(1, dt * 4.5);
     weatherMat.opacity = lastWeatherOpacity;
 
+    const allowNorthWeather = Boolean(room?.outerWallStyle?.allowNorthWeather);
+    const allowWestWeather = Boolean(room?.outerWallStyle?.allowWestWeather);
+    const hasExteriorWeather = allowNorthWeather || allowWestWeather;
+    const pickExteriorNorth = () => {
+      if (allowNorthWeather && allowWestWeather) return Math.random() < 0.58;
+      if (allowNorthWeather) return true;
+      if (allowWestWeather) return false;
+      return null;
+    };
+
     if (rainy) {
       const rate = w === "thunder" ? 115 : w === "rain" ? 72 : 30;
-      const spawnN = Math.floor(rate * density * dt + Math.random());
+      const spawnN = hasExteriorWeather ? Math.floor(rate * density * dt + Math.random()) : 0;
       const rainHex = w === "thunder" ? "#c2d8f8" : w === "rain" ? "#b6d6ff" : "#cde3ff";
       const rainKind = w === "drizzle" ? 0.1 : w === "thunder" ? 0.3 : 0.2;
       for (let i = 0; i < spawnN; i++) {
-        // Frame rain cleanly outside north & west glass walls so interior stays cozy & dry
-        const northSide = Math.random() < 0.6;
+        // Strictly spawn rain ONLY outside true exterior glass walls (never indoors in neighboring bays!)
+        const northSide = pickExteriorNorth();
+        if (northSide === null) break;
         spawnWeatherParticle(
-          northSide ? (Math.random() - 0.5) * 24 : -10.0 - Math.random() * 6.0,
+          northSide ? -16.0 + Math.random() * 40.0 : -10.0 - Math.random() * 6.0,
           5.5 + Math.random() * 2.6,
-          northSide ? -5.8 - Math.random() * 6.8 : (Math.random() - 0.5) * 14.0,
+          northSide ? -5.8 - Math.random() * 7.2 : -4.5 + Math.random() * 19.0,
           w === "thunder" ? -2.4 : w === "rain" ? -1.7 : -1.05,
           w === "drizzle" ? -6.8 : w === "thunder" ? -13.6 : -11.4,
           0.45,
@@ -8738,32 +8891,35 @@ export function createOfficeEngine3D(container, options = {}) {
             hex,
           );
         }
-      } else if (w === "breeze") {
-        // Soft gliding wind-streak wisps + floating fresh green leaves outside windows
+      } else if (w === "breeze" && hasExteriorWeather) {
+        // Soft gliding wind-streak wisps + floating fresh green leaves outside exterior windows only
         if (Math.random() < 11 * density * dt) {
           const isStreak = Math.random() < 0.52;
-          const northSide = Math.random() < 0.55;
-          spawnWeatherParticle(
-            northSide ? -12.5 - Math.random() * 3.0 : -11.0 - Math.random() * 4.5,
-            1.4 + Math.random() * 3.4,
-            northSide ? -6.2 - Math.random() * 5.2 : -6.0 + Math.random() * 11.5,
-            isStreak ? (3.8 + Math.random() * 1.8) : (1.7 + Math.random() * 0.9),
-            isStreak ? (-0.08 + Math.random() * 0.16) : (-0.28 - Math.random() * 0.22),
-            isStreak ? 0.28 : (0.35 + Math.random() * 0.45),
-            isStreak ? (1.4 + Math.random() * 0.7) : (3.0 + Math.random() * 1.6),
-            isStreak ? 2 : 3,
-            isStreak ? "#e8f6ff" : BREEZE_LEAF_HEX[weatherCursor % BREEZE_LEAF_HEX.length],
-          );
+          const northSide = pickExteriorNorth();
+          if (northSide !== null) {
+            spawnWeatherParticle(
+              northSide ? -12.5 - Math.random() * 4.0 : -11.0 - Math.random() * 4.5,
+              1.4 + Math.random() * 3.4,
+              northSide ? -6.2 - Math.random() * 5.2 : -4.5 + Math.random() * 15.0,
+              isStreak ? (3.8 + Math.random() * 1.8) : (1.7 + Math.random() * 0.9),
+              isStreak ? (-0.08 + Math.random() * 0.16) : (-0.28 - Math.random() * 0.22),
+              isStreak ? 0.28 : (0.35 + Math.random() * 0.45),
+              isStreak ? (1.4 + Math.random() * 0.7) : (3.0 + Math.random() * 1.6),
+              isStreak ? 2 : 3,
+              isStreak ? "#e8f6ff" : BREEZE_LEAF_HEX[weatherCursor % BREEZE_LEAF_HEX.length],
+            );
+          }
         }
-      } else if (w === "snow") {
-        // Gentle fluttering soft white snowflakes drifting slowly down past the windows
+      } else if (w === "snow" && hasExteriorWeather) {
+        // Gentle fluttering soft white snowflakes drifting slowly down past exterior windows only
         const spawnN = Math.floor(26 * density * dt + Math.random());
         for (let i = 0; i < spawnN; i++) {
-          const northSide = Math.random() < 0.6;
+          const northSide = pickExteriorNorth();
+          if (northSide === null) break;
           spawnWeatherParticle(
-            northSide ? (Math.random() - 0.5) * 24 : -10.0 - Math.random() * 6.0,
+            northSide ? -16.0 + Math.random() * 40.0 : -10.0 - Math.random() * 6.0,
             5.4 + Math.random() * 2.4,
-            northSide ? -5.8 - Math.random() * 7.2 : (Math.random() - 0.5) * 14.5,
+            northSide ? -5.8 - Math.random() * 7.2 : -4.5 + Math.random() * 19.0,
             -0.26 + (Math.random() - 0.5) * 0.32,
             -0.95 - Math.random() * 0.55,
             0.14 + (Math.random() - 0.5) * 0.24,
@@ -8772,15 +8928,16 @@ export function createOfficeEngine3D(container, options = {}) {
             Math.random() < 0.25 ? "#e6f2ff" : "#ffffff",
           );
         }
-      } else if (w === "sakura_wind") {
-        // Soft pastel pink cherry-blossom petals drifting diagonally across the exterior vista
+      } else if (w === "sakura_wind" && hasExteriorWeather) {
+        // Soft pastel pink cherry-blossom petals drifting diagonally across exterior vistas only
         const spawnN = Math.floor(19 * density * dt + Math.random());
         for (let i = 0; i < spawnN; i++) {
-          const northSide = Math.random() < 0.58;
+          const northSide = pickExteriorNorth();
+          if (northSide === null) break;
           spawnWeatherParticle(
-            northSide ? -13.0 + Math.random() * 18.0 : -10.4 - Math.random() * 5.2,
+            northSide ? -14.0 + Math.random() * 34.0 : -10.4 - Math.random() * 5.2,
             4.6 + Math.random() * 2.6,
-            northSide ? -5.9 - Math.random() * 7.0 : -6.5 + Math.random() * 12.0,
+            northSide ? -5.9 - Math.random() * 7.0 : -4.5 + Math.random() * 16.0,
             1.45 + Math.random() * 0.95,
             -0.68 - Math.random() * 0.42,
             0.35 + Math.random() * 0.45,
@@ -8789,21 +8946,23 @@ export function createOfficeEngine3D(container, options = {}) {
             SAKURA_PETAL_HEX[weatherCursor % SAKURA_PETAL_HEX.length],
           );
         }
-      } else if (w === "overcast_mist" || w === "storm_fog") {
-        // Slow drifting translucent mist wisps complementing the exterior mist veil planes
+      } else if ((w === "overcast_mist" || w === "storm_fog") && hasExteriorWeather) {
+        // Slow drifting translucent mist wisps outside exterior windows only
         if (Math.random() < 7 * density * dt) {
-          const northSide = Math.random() < 0.6;
-          spawnWeatherParticle(
-            northSide ? -12.0 + Math.random() * 14.0 : -10.8 - Math.random() * 4.5,
-            1.2 + Math.random() * 2.6,
-            northSide ? -6.4 - Math.random() * 4.8 : -5.0 + Math.random() * 10.0,
-            0.55 + Math.random() * 0.35,
-            0.02 + (Math.random() - 0.5) * 0.06,
-            0.08,
-            4.2 + Math.random() * 2.2,
-            6,
-            w === "storm_fog" ? "#9b92bd" : (isNightMix > 0.5 ? "#5a6e8a" : "#e3eef2"),
-          );
+          const northSide = pickExteriorNorth();
+          if (northSide !== null) {
+            spawnWeatherParticle(
+              northSide ? -12.0 + Math.random() * 28.0 : -10.8 - Math.random() * 4.5,
+              1.2 + Math.random() * 2.6,
+              northSide ? -6.4 - Math.random() * 4.8 : -4.5 + Math.random() * 14.0,
+              0.55 + Math.random() * 0.35,
+              0.02 + (Math.random() - 0.5) * 0.06,
+              0.08,
+              4.2 + Math.random() * 2.2,
+              6,
+              w === "storm_fog" ? "#9b92bd" : (isNightMix > 0.5 ? "#5a6e8a" : "#e3eef2"),
+            );
+          }
         }
       }
     }
@@ -8908,11 +9067,11 @@ export function createOfficeEngine3D(container, options = {}) {
       mistMatN.color.lerp(_col.set(mistHex), Math.min(1, dt * 3.0));
       mistMatW.color.copy(mistMatN.color);
       const vis = mistMatN.opacity > 0.005;
-      mistPlaneN.visible = vis;
-      mistPlaneW.visible = vis;
+      mistPlaneN.visible = vis && allowNorthWeather;
+      mistPlaneW.visible = vis && allowWestWeather;
       if (vis && !reducedMotion) {
-        mistPlaneN.position.x = -1.5 + Math.sin(elapsedSec * 0.16) * 2.8;
-        mistPlaneW.position.z = -1.0 + Math.cos(elapsedSec * 0.14) * 2.4;
+        if (allowNorthWeather) mistPlaneN.position.x = -1.5 + Math.sin(elapsedSec * 0.16) * 2.8;
+        if (allowWestWeather) mistPlaneW.position.z = -1.0 + Math.cos(elapsedSec * 0.14) * 2.4;
       }
     } else if (!isMist) {
       mistPlaneN.visible = false;
@@ -9127,6 +9286,22 @@ export function createOfficeEngine3D(container, options = {}) {
       room.floorSunMat.color.copy(curLight.beamColor);
       room.floorSunMat.opacity = fOp;
       room.floorSunInst.visible = fOp > 0.008;
+    }
+
+    // Update oversized outer floorplate night glows, corridor skylights, tower lights & coastal ocean!
+    if (room.outer3D?.updateAtmosphere) {
+      room.outer3D.updateAtmosphere({
+        nightMix,
+        duskMix,
+        beamOp: curLight.beamOp,
+        beamColor: curLight.beamColor,
+        skyTop: curLight.skyTop,
+        skyMid: curLight.skyMid,
+        skyBot: curLight.skyBot,
+        skyGlow: curLight.skyGlow,
+        elapsedSec,
+        reducedMotion,
+      });
     }
 
     // Update single-draw-call 2D panoramic window vista shader uniforms (0 GC, 0 canvas redraws!)
@@ -9459,7 +9634,7 @@ export function createOfficeEngine3D(container, options = {}) {
         callbacks.onHoverChange?.(hoverPayload);
       }
     } else {
-      setCanvasCursor("grab");
+      setCanvasCursor(viewLocked ? "default" : "grab");
       if (lastHoverVisible) {
         lastHoverVisible = false;
         hoverEl.classList.remove("visible");
@@ -9530,6 +9705,7 @@ export function createOfficeEngine3D(container, options = {}) {
     lastPointerClientX = NaN;
     lastPointerClientY = NaN;
     hoveredPick = null;
+    setCanvasCursor(viewLocked ? "default" : "grab");
     if (lastHoverVisible) {
       lastHoverVisible = false;
       hoverEl.classList.remove("visible");
@@ -9714,7 +9890,7 @@ export function createOfficeEngine3D(container, options = {}) {
       wallClock.update(townState.townHour);
     }
 
-    // 3. Camera tween & OrbitControls damping
+    // 3. Camera tween, OrbitControls damping & strict closed-form zero-void frustum clamp
     if (camTween) {
       camTween.t += dt / camTween.duration;
       const u = Math.min(1, camTween.t);
@@ -9727,6 +9903,7 @@ export function createOfficeEngine3D(container, options = {}) {
       }
     }
     controls.update();
+    clampCameraPose(camera.position, controls.target, true);
 
     let anyActorDynamic = false;
     let hasIdleShadowMotion = false;
@@ -10205,10 +10382,9 @@ export function createOfficeEngine3D(container, options = {}) {
       const sy = (-_projVec.y * 0.5 + 0.5) * viewportH;
       const inView = !behind && sx > 14 && sx < viewportW - 14 && sy > 36 && sy < viewportH - 16;
 
-      // Priority status badge: 1) REAL-TASK-ONLY red [!], 2) reverseQuest `💡`, 3) muted `Zzz` when resting/sleeping
-      const hasIdea = !a.urgent && Boolean(a.reverseQuest);
+      // Priority status badge: 1) REAL-TASK-ONLY red [!], 2) muted `Zzz` when resting/sleeping
       const activeBubble = bubblesByActor.get(a.id);
-      const showZzz = !a.urgent && !hasIdea && !activeBubble && sleepy && !a.moving;
+      const showZzz = !a.urgent && !activeBubble && sleepy && !a.moving;
       const dom = a.dom;
       const badgeEl = dom.badgeEl;
       const edgeEl = dom.edgeEl;
@@ -10285,26 +10461,6 @@ export function createOfficeEngine3D(container, options = {}) {
             edgeEl.style.transform = `translate3d(${ex.toFixed(1)}px,${ey.toFixed(1)}px,0) translate(-50%,-50%)`;
           }
         }
-      } else if (hasIdea && inView) {
-        if (dom.edgeVisible) {
-          dom.edgeVisible = false;
-          edgeEl.style.display = "none";
-        }
-        if (badgeEl.dataset.mode !== "idea") {
-          badgeEl.dataset.mode = "idea";
-          badgeEl.className = "vega-o3d-badge kind-idea";
-          badgeEl.textContent = "💡 有建议";
-        }
-        if (!dom.badgeVisible) {
-          dom.badgeVisible = true;
-          badgeEl.style.display = "inline-flex";
-        }
-        const by = sy - 8;
-        if (!(Math.abs(sx - dom.badgeX) < 0.25 && Math.abs(by - dom.badgeY) < 0.25)) {
-          dom.badgeX = sx;
-          dom.badgeY = by;
-          badgeEl.style.transform = `translate3d(${sx.toFixed(1)}px,${by.toFixed(1)}px,0) translate(-50%,-100%)`;
-        }
       } else if (showZzz && inView) {
         if (dom.edgeVisible) {
           dom.edgeVisible = false;
@@ -10341,7 +10497,7 @@ export function createOfficeEngine3D(container, options = {}) {
           dom.bubbleVisible = true;
           dom.bubbleEl.style.visibility = "visible";
         }
-        const badgeLift = (a.urgent || hasIdea) ? 38 : 10;
+        const badgeLift = a.urgent ? 38 : 10;
         const slotIdx = _bubbleAnchors.length;
         let anchorObj = _bubbleAnchorPool[slotIdx];
         if (!anchorObj) {
@@ -10531,8 +10687,8 @@ export function createOfficeEngine3D(container, options = {}) {
     if (!a) return;
     const p = a.rig.root.position;
     // Slight +X offset leaves colleague framed cleanly even when a right-side chat drawer is open
-    const target = new THREE.Vector3(p.x + 0.65, 0.92, p.z + 0.10);
-    const pos = new THREE.Vector3(p.x + 6.4, 6.2, p.z + 7.2);
+    const target = new THREE.Vector3(p.x + 0.65, 0.88, p.z + 0.10);
+    const pos = new THREE.Vector3(p.x + 6.0, 6.9, p.z + 6.8);
     flyCameraTo(pos, target, 0.78);
   }
 
@@ -10540,8 +10696,8 @@ export function createOfficeEngine3D(container, options = {}) {
     const zInfo = currentLayout.zones?.[zone];
     if (!zInfo) return;
     const c3 = floorGridTo3D(zInfo.centerX, zInfo.centerY);
-    const target = new THREE.Vector3(c3.x, 0.90, c3.z);
-    const pos = new THREE.Vector3(c3.x + 7.6, 7.6, c3.z + 8.4);
+    const target = new THREE.Vector3(c3.x, 0.86, c3.z);
+    const pos = new THREE.Vector3(c3.x + 7.2, 8.4, c3.z + 7.8);
     flyCameraTo(pos, target, 0.80);
   }
 
@@ -10627,6 +10783,7 @@ export function createOfficeEngine3D(container, options = {}) {
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    clampCameraPose(camera.position, controls.target, true);
     cachedCanvasRect = rect.width > 0 && rect.height > 0
       ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
       : null;
@@ -10706,11 +10863,40 @@ export function createOfficeEngine3D(container, options = {}) {
   }
   reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
 
+  function syncControlsLockState(haltMotion = false) {
+    controls.enableRotate = !viewLocked && !stripMode;
+    controls.enablePan = !viewLocked;
+    controls.enableZoom = !stripMode;
+    if (haltMotion) {
+      controls._sphericalDelta?.set?.(0, 0, 0);
+      controls._panOffset?.set?.(0, 0, 0);
+      if ("state" in controls) controls.state = 0;
+      controlsMoving = false;
+      controls.update();
+      clampCameraPose(camera.position, controls.target, true);
+    }
+    if (!hoveredPick) {
+      setCanvasCursor(viewLocked ? "default" : "grab");
+    }
+  }
+
+  function setViewLocked(locked) {
+    const next = Boolean(locked);
+    if (next === viewLocked) return;
+    viewLocked = next;
+    syncControlsLockState(next);
+  }
+
+  function isViewLocked() {
+    return viewLocked;
+  }
+
   // Boot initial room, residents & camera
   mountRoom(currentLayout);
   syncResidents();
   resize();
   resetCamera(false);
+  syncControlsLockState(false);
   if (typeof document === "undefined" || !document.hidden) {
     startLoop();
   }
@@ -10794,6 +10980,8 @@ export function createOfficeEngine3D(container, options = {}) {
     restoreCamera,
     zoomBy,
     getCamera,
+    setViewLocked,
+    isViewLocked,
     setPinnedIds(ids) {
       pinnedIds.clear();
       if (ids) {
@@ -10824,6 +11012,7 @@ export function createOfficeEngine3D(container, options = {}) {
       const next = Boolean(enabled);
       if (next === stripMode) return;
       stripMode = next;
+      syncControlsLockState(false);
       resetCamera(false);
       emitViewportSummaryNow();
     },
@@ -10874,11 +11063,13 @@ export function createOfficeEngine3D(container, options = {}) {
         layoutSeed: currentLayout.layoutSeed,
         archetypeId: currentLayout.archetypeId,
         themeId: currentLayout.themeId,
+        outerPlacementMode: room?.outerPlacement?.mode || "interior",
         townHour: townState.townHour,
         townDay: townState.townDay,
         dayPhase: townState.dayPhase,
         weather: townState.weather,
         stripMode,
+        viewLocked,
         showResidents,
         residentMode,
         npcCount: actors.size,

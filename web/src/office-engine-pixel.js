@@ -4978,6 +4978,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     inertiaPointers: "all",
     snapToDevicePixel: true,
     elasticGive: 68,
+    enablePan: () => Boolean(stripMode),
     isActive: () => !destroyed && !paused,
     getWorldBounds: () => {
       if (stripMode) {
@@ -5155,7 +5156,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         wakeBounceUntilMs: 0,
         moodWeather: data.moodWeather || "sun",
         task: data.task || null,
-        reverseQuest: data.reverseQuest || null,
         companionId: data.companionId || null,
         urgent: isRealTaskUrgent(data),
         x: rec.x,
@@ -5197,7 +5197,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (data.sleeping !== undefined) actor.sleeping = !isResident && Boolean(data.sleeping);
     if (data.moodWeather !== undefined) actor.moodWeather = data.moodWeather;
     if (data.task !== undefined) actor.task = data.task;
-    if (data.reverseQuest !== undefined) actor.reverseQuest = data.reverseQuest;
     if (data.companionId !== undefined) actor.companionId = data.companionId;
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
@@ -8027,15 +8026,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillStyle = "#ffffff";
       wctx.fillRect(bx + 3, by + 1, 2, 4);
       wctx.fillRect(bx + 3, by + 6, 2, 1);
-    } else if (a.reverseQuest && !bubblesByActor.has(a.id)) {
-      const lx = cx - 4;
-      const ly = drawY - 9 + bob;
-      wctx.fillStyle = ink;
-      wctx.fillRect(lx - 1, ly - 1, 9, 9);
-      wctx.fillStyle = "#38bdf8";
-      wctx.fillRect(lx, ly, 7, 7);
-      wctx.fillStyle = "#fef9c3";
-      wctx.fillRect(lx + 2, ly + 1, 3, 4);
     }
 
     if (a.task && (a.task.status === "running" || a.priority === "task_running") && !a.urgent) {
@@ -8790,9 +8780,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   }
 
   function drawEdgePointer(ex, ey, angle, actor, nowMs, isDark) {
-    const isUrgent = actor.urgent;
     const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
-    const label = isUrgent ? `[!] ${actor.name}` : `💡 ${actor.name}`;
+    const label = `[!] ${actor.name}`;
     ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
     const tw = Math.ceil(measureTextWidth(ctx, label));
     const pw = tw + 18;
@@ -8802,7 +8791,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     const tipX = ex + Math.cos(angle) * (pw * 0.5 + 7);
     const tipY = ey + Math.sin(angle) * (ph * 0.5 + 7);
-    ctx.fillStyle = isUrgent ? "#ef4444" : "#38bdf8";
+    ctx.fillStyle = "#ef4444";
     ctx.beginPath();
     ctx.moveTo(tipX, tipY);
     ctx.lineTo(tipX - Math.cos(angle - 0.55) * 8, tipY - Math.sin(angle - 0.55) * 8);
@@ -8812,17 +8801,15 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     ctx.save();
     roundRectPath(ctx, rx, ry, pw, ph, 12);
-    ctx.fillStyle = isUrgent
-      ? (isDark
-          ? (pulse > 0.5 ? "rgba(92, 22, 34, 0.96)" : "rgba(76, 18, 28, 0.96)")
-          : (pulse > 0.5 ? "rgba(254, 226, 226, 0.96)" : "rgba(255, 241, 242, 0.96)"))
-      : (isDark ? "rgba(20, 30, 54, 0.94)" : "rgba(239, 246, 255, 0.96)");
+    ctx.fillStyle = isDark
+      ? (pulse > 0.5 ? "rgba(92, 22, 34, 0.96)" : "rgba(76, 18, 28, 0.96)")
+      : (pulse > 0.5 ? "rgba(254, 226, 226, 0.96)" : "rgba(255, 241, 242, 0.96)");
     ctx.fill();
-    ctx.strokeStyle = isUrgent ? "#f87171" : "#38bdf8";
+    ctx.strokeStyle = "#f87171";
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    ctx.fillStyle = isUrgent ? (isDark ? "#fee2e2" : "#991b1b") : (isDark ? "#e6f5ff" : "#1e3a8a");
+    ctx.fillStyle = isDark ? "#fee2e2" : "#991b1b";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(label, ex, ey + 0.5);
@@ -8860,7 +8847,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const onScreen = sc.x >= 16 && sc.x <= vpW - 16 && sc.y >= 18 && sc.y <= vpH - 12;
 
       if (!onScreen) {
-        if (a.urgent || a.reverseQuest) {
+        if (a.urgent) {
           const cx = vpW * 0.5;
           const cy = vpH * 0.5;
           const dx = sc.x - cx;
@@ -9381,7 +9368,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const prevKey = hoveredHit ? `${hoveredHit.kind}:${hoveredHit.id}` : "";
     const nextKey = hit ? `${hit.kind}:${hit.id}` : "";
     hoveredHit = hit;
-    if (canvas.style) canvas.style.cursor = hit ? "pointer" : "grab";
+    if (canvas.style) canvas.style.cursor = hit ? "pointer" : (stripMode ? "grab" : "default");
     if (prevKey !== nextKey) {
       callbacks.onHoverChange?.(stripInternalAnchor(hit?.target || null));
     }
@@ -9633,6 +9620,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   }
 
   if (typeof canvas.addEventListener === "function") {
+    if (canvas.style) canvas.style.cursor = stripMode ? "grab" : "default";
     camera.attach(canvas);
     canvas.addEventListener("click", onCanvasClick);
     canvas.addEventListener("pointermove", onCanvasPointerMove, { passive: true });
@@ -9751,6 +9739,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const next = Boolean(enabled);
       if (next === stripMode) return;
       stripMode = next;
+      camera.resetInteraction();
+      if (canvas.style) canvas.style.cursor = stripMode ? "grab" : "default";
       resetCamera(false);
       emitViewportSummaryNow();
     },

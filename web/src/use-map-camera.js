@@ -54,10 +54,13 @@ export function createMapCamera(options = {}) {
     inertiaPointers = "touch", // "touch" | "all"
     inertiaDecay = 0.915,
     maxInertiaSpeed = 2.6,
-    elasticGive = 72,
+    elasticGive = 72, // number | (() => number)
     snapToDevicePixel = false,
+    enforceCoverMinScale = false, // boolean | (() => boolean)
+    enablePan = true, // boolean | (() => boolean)
     isActive = () => true,
     getWorldBounds = null, // () => { width, height, padX?, padY? } | { minX, minY, maxX, maxY, padX?, padY? } | null
+    getFocusBounds = null, // () => { minX, minY, maxX, maxY, padX?, padY? } | { width, height, padX?, padY? } | null
     canStartDrag = null, // (pointerDownEvent) => boolean
     onGesture = null,
     onCommit = null,
@@ -65,6 +68,7 @@ export function createMapCamera(options = {}) {
     onInteractingChange = null,
     onDraggingChange = null,
     onTouch = null,
+    onTap = null,
   } = options;
 
   const cam = { x: 0, y: 0, scale: 1 };
@@ -99,6 +103,57 @@ export function createMapCamera(options = {}) {
 
   let currentMinScale = minScale;
   let currentMaxScale = maxScale;
+
+  function resolveElasticGive() {
+    const raw = typeof elasticGive === "function" ? elasticGive() : elasticGive;
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }
+
+  function isCoverMinScaleEnforced() {
+    return typeof enforceCoverMinScale === "function"
+      ? Boolean(enforceCoverMinScale())
+      : Boolean(enforceCoverMinScale);
+  }
+
+  function isPanEnabled() {
+    return typeof enablePan === "function" ? Boolean(enablePan()) : Boolean(enablePan);
+  }
+
+  function getEffectiveMinScale(rectOverride = null) {
+    let lo = currentMinScale;
+    if (isCoverMinScaleEnforced() && getWorldBounds) {
+      const rect = rectOverride || getViewportRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const b = normalizeBounds(getWorldBounds());
+        if (b) {
+          const outerW = b.maxX - b.minX;
+          const outerH = b.maxY - b.minY;
+          const coverX = outerW > 0 ? rect.width / outerW : 0;
+          const coverY = outerH > 0 ? rect.height / outerH : 0;
+          const cover = Math.max(coverX, coverY);
+          if (cover > lo) lo = cover;
+        }
+      }
+    }
+    return lo;
+  }
+
+  function clampScaleToCoverIfNeeded(rect) {
+    if (!rect || !isCoverMinScaleEnforced()) return;
+    const effMin = getEffectiveMinScale(rect);
+    if (Number.isFinite(cam.scale) && cam.scale < effMin) {
+      const ratio = effMin / (cam.scale || 1);
+      const cx = rect.width * 0.5;
+      const cy = rect.height * 0.5;
+      cam.x = cx - (cx - cam.x) * ratio;
+      cam.y = cy - (cy - cam.y) * ratio;
+      cam.scale = effMin;
+    }
+  }
+
+  function isClickSuppressed() {
+    return performance.now() < suppressClickUntil;
+  }
 
   function emitInteracting() {
     const any = pointerInteracting || inertiaInteracting || wheelInteracting || cameraAnimInteracting;
@@ -153,24 +208,61 @@ export function createMapCamera(options = {}) {
     if (!b) return null;
     const sw = (b.maxX - b.minX) * scale;
     const sh = (b.maxY - b.minY) * scale;
-    let minCamX, maxCamX;
+    let edgeMinX, edgeMaxX;
     if (sw <= rect.width) {
       const cx = (rect.width - sw) * 0.5 - b.minX * scale;
-      minCamX = cx;
-      maxCamX = cx;
+      edgeMinX = cx;
+      edgeMaxX = cx;
     } else {
-      minCamX = rect.width - b.maxX * scale;
-      maxCamX = -b.minX * scale;
+      edgeMinX = rect.width - b.maxX * scale;
+      edgeMaxX = -b.minX * scale;
     }
-    let minCamY, maxCamY;
+    let edgeMinY, edgeMaxY;
     if (sh <= rect.height) {
       const cy = (rect.height - sh) * 0.5 - b.minY * scale;
-      minCamY = cy;
-      maxCamY = cy;
+      edgeMinY = cy;
+      edgeMaxY = cy;
     } else {
-      minCamY = rect.height - b.maxY * scale;
-      maxCamY = -b.minY * scale;
+      edgeMinY = rect.height - b.maxY * scale;
+      edgeMaxY = -b.minY * scale;
     }
+
+    let minCamX = edgeMinX;
+    let maxCamX = edgeMaxX;
+    let minCamY = edgeMinY;
+    let maxCamY = edgeMaxY;
+
+    if (getFocusBounds) {
+      const focus = normalizeBounds(getFocusBounds());
+      if (focus) {
+        const fMinX = Math.min(focus.minX, focus.maxX);
+        const fMaxX = Math.max(focus.minX, focus.maxX);
+        const focusMinX = rect.width * 0.5 - fMaxX * scale;
+        const focusMaxX = rect.width * 0.5 - fMinX * scale;
+        minCamX = Math.max(edgeMinX, focusMinX);
+        maxCamX = Math.min(edgeMaxX, focusMaxX);
+        if (minCamX > maxCamX) {
+          const focusMidX = rect.width * 0.5 - (fMinX + fMaxX) * 0.5 * scale;
+          const safeX = clamp(focusMidX, edgeMinX, edgeMaxX);
+          minCamX = safeX;
+          maxCamX = safeX;
+        }
+
+        const fMinY = Math.min(focus.minY, focus.maxY);
+        const fMaxY = Math.max(focus.minY, focus.maxY);
+        const focusMinY = rect.height * 0.5 - fMaxY * scale;
+        const focusMaxY = rect.height * 0.5 - fMinY * scale;
+        minCamY = Math.max(edgeMinY, focusMinY);
+        maxCamY = Math.min(edgeMaxY, focusMaxY);
+        if (minCamY > maxCamY) {
+          const focusMidY = rect.height * 0.5 - (fMinY + fMaxY) * 0.5 * scale;
+          const safeY = clamp(focusMidY, edgeMinY, edgeMaxY);
+          minCamY = safeY;
+          maxCamY = safeY;
+        }
+      }
+    }
+
     return { minCamX, maxCamX, minCamY, maxCamY };
   }
 
@@ -186,12 +278,19 @@ export function createMapCamera(options = {}) {
   function applyElasticPosition(rawX, rawY, scale, rect) {
     const range = getClampRange(scale, rect);
     if (!range) return { x: rawX, y: rawY };
+    const give = resolveElasticGive();
+    if (give <= 0) {
+      return {
+        x: clamp(rawX, range.minCamX, range.maxCamX),
+        y: clamp(rawY, range.minCamY, range.maxCamY),
+      };
+    }
     let x = rawX;
     let y = rawY;
-    if (x < range.minCamX) x = range.minCamX - rubberBand(range.minCamX - x, elasticGive);
-    else if (x > range.maxCamX) x = range.maxCamX + rubberBand(x - range.maxCamX, elasticGive);
-    if (y < range.minCamY) y = range.minCamY - rubberBand(range.minCamY - y, elasticGive);
-    else if (y > range.maxCamY) y = range.maxCamY + rubberBand(y - range.maxCamY, elasticGive);
+    if (x < range.minCamX) x = range.minCamX - rubberBand(range.minCamX - x, give);
+    else if (x > range.maxCamX) x = range.maxCamX + rubberBand(x - range.maxCamX, give);
+    if (y < range.minCamY) y = range.minCamY - rubberBand(range.minCamY - y, give);
+    else if (y > range.maxCamY) y = range.maxCamY + rubberBand(y - range.maxCamY, give);
     return { x, y };
   }
 
@@ -210,6 +309,7 @@ export function createMapCamera(options = {}) {
     if (clampHard) {
       const rect = getViewportRect();
       if (rect) {
+        clampScaleToCoverIfNeeded(rect);
         const clamped = clampPosition(cam.x, cam.y, cam.scale, rect);
         cam.x = clamped.x;
         cam.y = clamped.y;
@@ -279,7 +379,7 @@ export function createMapCamera(options = {}) {
       emitCommit(true);
       return;
     }
-    if (prefersReducedMotion()) {
+    if (prefersReducedMotion() || typeof requestAnimationFrame === "undefined") {
       setPointerInteracting(false);
       emitCommit(true);
       return;
@@ -298,6 +398,11 @@ export function createMapCamera(options = {}) {
         stopInertia();
         return;
       }
+      if (!isPanEnabled()) {
+        stopInertia();
+        emitCommit(true);
+        return;
+      }
       const dt = clamp(now - prev, 4, 32);
       prev = now;
 
@@ -313,28 +418,46 @@ export function createMapCamera(options = {}) {
       let stillOut = false;
 
       if (range) {
-        const pull = 1 - Math.pow(0.76, dt / 16);
-        if (cam.x < range.minCamX) {
-          cam.x += (range.minCamX - cam.x) * pull;
-          vx *= 0.65;
-          if (range.minCamX - cam.x > 0.35) stillOut = true;
-          else cam.x = range.minCamX;
-        } else if (cam.x > range.maxCamX) {
-          cam.x += (range.maxCamX - cam.x) * pull;
-          vx *= 0.65;
-          if (cam.x - range.maxCamX > 0.35) stillOut = true;
-          else cam.x = range.maxCamX;
-        }
-        if (cam.y < range.minCamY) {
-          cam.y += (range.minCamY - cam.y) * pull;
-          vy *= 0.65;
-          if (range.minCamY - cam.y > 0.35) stillOut = true;
-          else cam.y = range.minCamY;
-        } else if (cam.y > range.maxCamY) {
-          cam.y += (range.maxCamY - cam.y) * pull;
-          vy *= 0.65;
-          if (cam.y - range.maxCamY > 0.35) stillOut = true;
-          else cam.y = range.maxCamY;
+        const give = resolveElasticGive();
+        if (give <= 0) {
+          if (cam.x < range.minCamX) {
+            cam.x = range.minCamX;
+            vx = 0;
+          } else if (cam.x > range.maxCamX) {
+            cam.x = range.maxCamX;
+            vx = 0;
+          }
+          if (cam.y < range.minCamY) {
+            cam.y = range.minCamY;
+            vy = 0;
+          } else if (cam.y > range.maxCamY) {
+            cam.y = range.maxCamY;
+            vy = 0;
+          }
+        } else {
+          const pull = 1 - Math.pow(0.76, dt / 16);
+          if (cam.x < range.minCamX) {
+            cam.x += (range.minCamX - cam.x) * pull;
+            vx *= 0.65;
+            if (range.minCamX - cam.x > 0.35) stillOut = true;
+            else cam.x = range.minCamX;
+          } else if (cam.x > range.maxCamX) {
+            cam.x += (range.maxCamX - cam.x) * pull;
+            vx *= 0.65;
+            if (cam.x - range.maxCamX > 0.35) stillOut = true;
+            else cam.x = range.maxCamX;
+          }
+          if (cam.y < range.minCamY) {
+            cam.y += (range.minCamY - cam.y) * pull;
+            vy *= 0.65;
+            if (range.minCamY - cam.y > 0.35) stillOut = true;
+            else cam.y = range.minCamY;
+          } else if (cam.y > range.maxCamY) {
+            cam.y += (range.maxCamY - cam.y) * pull;
+            vy *= 0.65;
+            if (cam.y - range.maxCamY > 0.35) stillOut = true;
+            else cam.y = range.maxCamY;
+          }
         }
       }
 
@@ -372,7 +495,7 @@ export function createMapCamera(options = {}) {
     onGestureStart?.("pinch");
     stopInertia();
     setPointerInteracting(true);
-    setDragging(true);
+    if (isPanEnabled()) setDragging(true);
   }
 
   function onPointerDown(e) {
@@ -384,7 +507,10 @@ export function createMapCamera(options = {}) {
       onTouch?.(e);
     }
     stopInertia();
-    if (activePointers.size === 0 && viewportRectDirty) getViewportRect(true);
+    if (activePointers.size === 0) {
+      suppressClickUntil = 0;
+      if (viewportRectDirty) getViewportRect(true);
+    }
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
 
     if (activePointers.size === 1) {
@@ -404,17 +530,22 @@ export function createMapCamera(options = {}) {
     if (e.pointerType === "touch") lastTouchAt = performance.now();
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
 
-    // Two-finger pinch-to-zoom + pan
+    // Two-finger pinch-to-zoom (+ pan only when pan is enabled)
     if (activePointers.size >= 2 && pinchStart) {
       const [a, b] = [...activePointers.values()];
       const curDist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
       const curMidX = (a.x + b.x) / 2 - pinchStart.left;
       const curMidY = (a.y + b.y) / 2 - pinchStart.top;
-      const nextScale = clamp(pinchStart.scale * (curDist / pinchStart.dist), currentMinScale, currentMaxScale);
-      const ratio = nextScale / pinchStart.scale;
-      const rawX = curMidX - (pinchStart.midX - pinchStart.camX) * ratio;
-      const rawY = curMidY - (pinchStart.midY - pinchStart.camY) * ratio;
       const rect = getViewportRect();
+      const minS = getEffectiveMinScale(rect);
+      const maxS = Math.max(minS, currentMaxScale);
+      const nextScale = clamp(pinchStart.scale * (curDist / pinchStart.dist), minS, maxS);
+      const ratio = nextScale / pinchStart.scale;
+      const panAllowed = isPanEnabled();
+      const anchorX = panAllowed ? curMidX : pinchStart.midX;
+      const anchorY = panAllowed ? curMidY : pinchStart.midY;
+      const rawX = anchorX - (pinchStart.midX - pinchStart.camX) * ratio;
+      const rawY = anchorY - (pinchStart.midY - pinchStart.camY) * ratio;
       const pos = applyElasticPosition(rawX, rawY, nextScale, rect);
       cam.scale = nextScale;
       cam.x = pos.x;
@@ -425,6 +556,20 @@ export function createMapCamera(options = {}) {
 
     // Single-finger / mouse pan
     if (e.pointerId !== dragPointerId) return;
+    if (!isPanEnabled()) {
+      if (dragMoved || lastDragging || pointerInteracting || inertiaInteracting) {
+        stopInertia();
+        dragMoved = false;
+        setDragging(false);
+        setPointerInteracting(false);
+        try {
+          if (viewportEl?.hasPointerCapture?.(e.pointerId)) {
+            viewportEl.releasePointerCapture(e.pointerId);
+          }
+        } catch {}
+      }
+      return;
+    }
     const dx = e.clientX - dragStart.x;
     const dy = e.clientY - dragStart.y;
     const threshold = dragPointerType === "touch" ? 8 : 5;
@@ -477,29 +622,43 @@ export function createMapCamera(options = {}) {
 
     // Seamless handoff from 2-finger pinch back to 1-finger pan without jumping
     if (activePointers.size === 1) {
+      const hadPinch = !!pinchStart;
       pinchStart = null;
       const [[remId, rem]] = [...activePointers.entries()];
       dragPointerId = remId;
       dragPointerType = rem.type;
       dragStart = { x: rem.x, y: rem.y, camX: cam.x, camY: cam.y };
       velocity = { vx: 0, vy: 0, lastX: rem.x, lastY: rem.y, lastT: performance.now() };
-      emitCommit(false);
+      if (!isPanEnabled()) {
+        dragMoved = false;
+        setDragging(false);
+        setPointerInteracting(false);
+        if (hadPinch) suppressClickUntil = performance.now() + 140;
+        emitCommit(true);
+      } else {
+        emitCommit(false);
+      }
       return;
     }
 
     const wasPinch = !!pinchStart;
     const wasDragging = dragMoved;
+    const movedDist = e.pointerId === dragPointerId && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)
+      ? Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y)
+      : 0;
+    const tapThreshold = dragPointerType === "touch" ? 8 : 5;
     pinchStart = null;
     dragPointerId = null;
     dragMoved = false;
     setDragging(false);
 
+    const panAllowed = isPanEnabled();
     if (wasDragging || wasPinch) {
       suppressClickUntil = performance.now() + 140;
       const freshVelocity = performance.now() - velocity.lastT < 90;
-      const wantsGlide = !wasPinch && freshVelocity && (inertiaPointers === "all" || wasTouch);
+      const wantsGlide = panAllowed && !wasPinch && freshVelocity && (inertiaPointers === "all" || wasTouch);
       const rect = getViewportRect();
-      if (wantsGlide || isOutOfBounds(rect)) {
+      if (panAllowed && (wantsGlide || isOutOfBounds(rect))) {
         startInertia({ allowGlide: wantsGlide });
       } else {
         setPointerInteracting(false);
@@ -507,6 +666,11 @@ export function createMapCamera(options = {}) {
       }
     } else {
       setPointerInteracting(false);
+      if (!panAllowed && movedDist > tapThreshold) {
+        suppressClickUntil = performance.now() + 140;
+      } else if (e.type !== "pointercancel" && movedDist <= tapThreshold && !isClickSuppressed()) {
+        onTap?.(e);
+      }
     }
   }
 
@@ -523,12 +687,14 @@ export function createMapCamera(options = {}) {
     }
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
+    const minS = getEffectiveMinScale(rect);
+    const maxS = Math.max(minS, currentMaxScale);
     let next;
     if (wheelMode === "smooth") {
       const delta = clamp(e.deltaY, -120, 120);
-      next = clamp(cam.scale * Math.exp(-delta * 0.0018), currentMinScale, currentMaxScale);
+      next = clamp(cam.scale * Math.exp(-delta * 0.0018), minS, maxS);
     } else {
-      next = clamp(cam.scale * (e.deltaY < 0 ? 1.1 : 0.9), currentMinScale, currentMaxScale);
+      next = clamp(cam.scale * (e.deltaY < 0 ? 1.1 : 0.9), minS, maxS);
     }
     const ratio = next / (cam.scale || 1);
     const rawX = mx - (mx - cam.x) * ratio;
@@ -574,7 +740,10 @@ export function createMapCamera(options = {}) {
     onGestureStart?.("flyTo");
     stopInertia();
 
-    const endScale = clamp(targetScale, lo, hi);
+    const coverEnforced = isCoverMinScaleEnforced();
+    const effLo = coverEnforced ? Math.max(lo, getEffectiveMinScale(rect)) : lo;
+    const effHi = Math.max(effLo, hi);
+    const endScale = clamp(targetScale, effLo, effHi);
     const cxVp = Number.isFinite(centerX) ? centerX : rect.width / 2;
     const cyVp = Number.isFinite(centerY) ? centerY : rect.height / 2;
     const endClamped = clampPosition(cxVp - targetWorldX * endScale, cyVp - targetWorldY * endScale, endScale, rect);
@@ -645,9 +814,14 @@ export function createMapCamera(options = {}) {
       const curScale = startScale * Math.pow(scaleRatio, ease);
       const curWorldX = startWorldX + (clampedTargetWorldX - startWorldX) * ease;
       const curWorldY = startWorldY + (clampedTargetWorldY - startWorldY) * ease;
-      cam.scale = curScale;
-      cam.x = cxVp - curWorldX * curScale;
-      cam.y = cyVp - curWorldY * curScale;
+      cam.scale = coverEnforced ? Math.max(effLo, curScale) : curScale;
+      cam.x = cxVp - curWorldX * cam.scale;
+      cam.y = cyVp - curWorldY * cam.scale;
+      if (coverEnforced) {
+        const stepPos = clampPosition(cam.x, cam.y, cam.scale, rect);
+        cam.x = stepPos.x;
+        cam.y = stepPos.y;
+      }
       emitGesture();
       cameraAnimRaf = requestAnimationFrame(step);
     };
@@ -663,7 +837,9 @@ export function createMapCamera(options = {}) {
     if (!rect) return;
     const mx = Number.isFinite(opts.centerX) ? opts.centerX : rect.width / 2;
     const my = Number.isFinite(opts.centerY) ? opts.centerY : rect.height / 2;
-    const next = clamp(cam.scale * factor, currentMinScale, currentMaxScale);
+    const minS = getEffectiveMinScale(rect);
+    const maxS = Math.max(minS, currentMaxScale);
+    const next = clamp(cam.scale * factor, minS, maxS);
     if (opts.animate) {
       const worldX = (mx - cam.x) / (cam.scale || 1);
       const worldY = (my - cam.y) / (cam.scale || 1);
@@ -671,8 +847,8 @@ export function createMapCamera(options = {}) {
         centerX: mx,
         centerY: my,
         duration: opts.duration ?? 180,
-        minScale: currentMinScale,
-        maxScale: currentMaxScale,
+        minScale: minS,
+        maxScale: maxS,
       });
       return;
     }
@@ -683,6 +859,58 @@ export function createMapCamera(options = {}) {
     cam.y = clamped.y;
     cam.scale = next;
     emitCommit(true);
+  }
+
+  function setScale(nextScale, opts = {}) {
+    if (!Number.isFinite(nextScale) || nextScale <= 0) return cam.scale;
+    stopInertia();
+    const rect = getViewportRect();
+    const minS = getEffectiveMinScale(rect);
+    const maxS = Math.max(minS, currentMaxScale);
+    const clampedScale = clamp(nextScale, minS, maxS);
+    if (rect && rect.width > 0 && rect.height > 0) {
+      const mx = Number.isFinite(opts.centerX) ? opts.centerX : rect.width * 0.5;
+      const my = Number.isFinite(opts.centerY) ? opts.centerY : rect.height * 0.5;
+      const ratio = clampedScale / (cam.scale || 1);
+      const rawX = mx - (mx - cam.x) * ratio;
+      const rawY = my - (my - cam.y) * ratio;
+      const clamped = clampPosition(rawX, rawY, clampedScale, rect);
+      cam.x = clamped.x;
+      cam.y = clamped.y;
+    }
+    cam.scale = clampedScale;
+    if (opts.silent) {
+      snapCamToDevicePixel();
+    } else {
+      emitCommit(true);
+    }
+    return cam.scale;
+  }
+
+  function setTransform(x, y, scale = cam.scale, opts = {}) {
+    stopInertia();
+    const rect = getViewportRect();
+    const minS = getEffectiveMinScale(rect);
+    const maxS = Math.max(minS, currentMaxScale);
+    const nextScale = Number.isFinite(scale) && scale > 0
+      ? clamp(scale, minS, maxS)
+      : clamp(cam.scale || 1, minS, maxS);
+    let nextX = Number.isFinite(x) ? x : cam.x;
+    let nextY = Number.isFinite(y) ? y : cam.y;
+    if (rect && rect.width > 0 && rect.height > 0) {
+      const clamped = clampPosition(nextX, nextY, nextScale, rect);
+      nextX = clamped.x;
+      nextY = clamped.y;
+    }
+    cam.scale = nextScale;
+    cam.x = nextX;
+    cam.y = nextY;
+    if (opts.silent) {
+      snapCamToDevicePixel();
+    } else {
+      emitCommit(true);
+    }
+    return cam;
   }
 
   function fitWorld(rawBounds, opts = {}) {
@@ -705,13 +933,15 @@ export function createMapCamera(options = {}) {
     const w = Math.max(1, b.maxX - b.minX);
     const h = Math.max(1, b.maxY - b.minY);
     const rawScale = mode === "cover" ? Math.max(availW / w, availH / h) : Math.min(availW / w, availH / h);
-    const scale = clamp(rawScale, lo, hi);
+    const effLo = isCoverMinScaleEnforced() ? Math.max(lo, getEffectiveMinScale(rect)) : lo;
+    const effHi = Math.max(effLo, hi);
+    const scale = clamp(rawScale, effLo, effHi);
     const worldCx = (b.minX + b.maxX) * 0.5;
     const worldCy = (b.minY + b.maxY) * 0.5;
     const centerX = padLeft + availW * 0.5;
     const centerY = padTop + availH * 0.5;
     if (animate) {
-      flyTo(worldCx, worldCy, scale, { centerX, centerY, duration, minScale: lo, maxScale: hi });
+      flyTo(worldCx, worldCy, scale, { centerX, centerY, duration, minScale: effLo, maxScale: effHi });
     } else {
       stopInertia();
       cam.scale = scale;
@@ -827,10 +1057,13 @@ export function createMapCamera(options = {}) {
     markViewportRectDirty,
     flyTo,
     zoomBy,
+    setScale,
+    setTransform,
     fitWorld,
     screenToWorld,
     worldToScreen,
     getVisibleWorldBounds,
+    getEffectiveMinScale,
     setScaleLimits,
     stopCameraAnim,
     stopInertia,
@@ -839,14 +1072,14 @@ export function createMapCamera(options = {}) {
     clampToBounds() {
       const rect = getViewportRect();
       if (!rect) return;
+      clampScaleToCoverIfNeeded(rect);
       const pos = clampPosition(cam.x, cam.y, cam.scale, rect);
       cam.x = pos.x;
       cam.y = pos.y;
       snapCamToDevicePixel();
     },
-    isClickSuppressed() {
-      return performance.now() < suppressClickUntil;
-    },
+    isClickSuppressed,
+    isPanEnabled,
     getLastTouchAt() {
       return lastTouchAt;
     },

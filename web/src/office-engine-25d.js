@@ -31,6 +31,23 @@ import {
   pickResidentLine as defaultPickResidentLine,
 } from "../../shared/town-residents";
 import { resolveTownAvatar as defaultResolveTownAvatar } from "./chibi-locomotion.js";
+import {
+  drawColleague25D,
+  drawLyingColleagueOnBed25D,
+  resolveColleaguePalette25D,
+} from "./office-colleague-25d.js";
+import {
+  CORE_FOCUS_RECT,
+  INT_WALL_H,
+  OUTER_RENDER_RECT,
+  blitOuterTiles25D,
+  buildOuterCaches25D,
+  drawFullBleedExterior25D,
+  getExteriorClipPoly25D,
+  paintInteriorPartitionWall25D,
+  releaseOuterCaches25D,
+} from "./office-outer-25d.js";
+import { getOuterWallStyle, resolveOuterPlacement } from "./office-outer-plan.js";
 import { createAnchorReservationRegistry, createTownPathfinder } from "./town-pathfinding.js";
 import { createMapCamera } from "./use-map-camera.js";
 
@@ -1658,7 +1675,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let pathfinder = null;
   let anchors = null;
   let geo = null;
-  let floorCache = null; // { canvas, ox, oy, w, h }
+  let outerPlacement = resolveOuterPlacement(layout);
+  let outerWallStyle = getOuterWallStyle(outerPlacement);
+  let outerCaches = null; // { backTiles, frontTiles, nightGlows, cacheScale, mode, themeId }
+  let lastOuterCacheScale = 0;
+  let floorCache = null; // fallback only when offscreen outer cache unavailable
   let wallFrameCache = null; // { canvas, ox, oy, w, h }
   const spriteCache = new Map(); // key -> { canvas, ox, oy, w, h }
   const residentAnchorById = new Map(); // residentId -> anchor object (O(1) lookup, zero per-frame `.find()`)
@@ -1780,11 +1801,35 @@ export function createOfficeEngine25D(canvas, options = {}) {
   const occupiedSlotsScratch = new Set();
   const occupyingActorByBedId = new Map();
 
-  // Zero-GC Overlay Scratch Arrays
+  // Zero-GC Overlay Scratch Arrays & Colleague Render Env Scratches
   const placedRectsScratch = [];
   const bubbleCandidatesScratch = [];
   const sortedActorsScratch = [];
   const trophySlotMapScratch = new Map();
+  const colleagueEnvScratch = {
+    baseX: 0,
+    baseY: 0,
+    seatKind: "stand",
+    simTime: 0,
+    reducedMotion: false,
+    lit: null,
+    darkUi: false,
+    isSelected: false,
+    isHovered: false,
+    isPinned: false,
+    isScheduledDoze: false,
+    drawFloatingZzz: null,
+  };
+  const bedSleeperEnvScratch = {
+    headX: 0,
+    headY: 0,
+    shoulderX: 0,
+    shoulderY: 0,
+    breath: 0,
+    lit: null,
+    darkUi: false,
+    lampOn: false,
+  };
 
   // Viewport / RAF / lifecycle state
   let dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
@@ -1866,7 +1911,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
     wheelCommitDelay: 110,
     inertiaPointers: "all",
     snapToDevicePixel: false,
-    elasticGive: 72,
+    enablePan: () => Boolean(stripMode),
+    elasticGive: () => (stripMode ? 72 : 0),
+    enforceCoverMinScale: () => !stripMode,
     isActive: () => !destroyed && !paused,
     getWorldBounds: () => {
       if (stripMode) {
@@ -1880,14 +1927,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
         };
       }
       return {
-        minX: WORLD_BOUNDS.minX,
-        maxX: WORLD_BOUNDS.maxX,
-        minY: WORLD_BOUNDS.minY,
-        maxY: WORLD_BOUNDS.maxY,
-        padX: 80,
-        padY: 64,
+        minX: OUTER_RENDER_RECT.minX,
+        maxX: OUTER_RENDER_RECT.maxX,
+        minY: OUTER_RENDER_RECT.minY,
+        maxY: OUTER_RENDER_RECT.maxY,
+        padX: 0,
+        padY: 0,
       };
     },
+    getFocusBounds: () => (stripMode ? null : CORE_FOCUS_RECT),
     onGesture: () => {
       stripUserInteractedAt = nowMsSafe();
     },
@@ -1914,6 +1962,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     camera.setScaleLimits(lo, hi);
   }
 
+  function getEffectiveCameraMinScale() {
+    if (typeof camera.getEffectiveMinScale === "function") {
+      const eff = camera.getEffectiveMinScale();
+      if (Number.isFinite(eff) && eff > 0) return eff;
+    }
+    return cameraScaleMin;
+  }
+
   function worldToScreen(wx, wy) {
     return camera.worldToScreen(wx, wy);
   }
@@ -1923,14 +1979,44 @@ export function createOfficeEngine25D(canvas, options = {}) {
     return camera.worldToScreen(w.x, w.y);
   }
 
+  function computeCoverMinScale(rect) {
+    const w = Math.max(160, rect?.width || canvasCssW || 1280);
+    const h = Math.max(120, rect?.height || canvasCssH || 720);
+    return Math.max(w / OUTER_RENDER_RECT.width, h / OUTER_RENDER_RECT.height);
+  }
+
   function computeOverviewScale(rect) {
     const w = Math.max(160, rect?.width || canvasCssW || 1280);
     const h = Math.max(120, rect?.height || canvasCssH || 720);
-    const padX = stripMode ? 12 : Math.min(48, Math.max(16, w * 0.03));
-    const padY = stripMode ? 10 : Math.min(54, Math.max(18, h * 0.04));
+    const isInterior = !stripMode && outerPlacement && !outerPlacement.northExterior && !outerPlacement.westExterior;
+    const padX = stripMode ? 12 : isInterior ? Math.min(40, Math.max(14, w * 0.024)) : Math.min(48, Math.max(16, w * 0.03));
+    const padY = stripMode ? 10 : isInterior ? Math.min(34, Math.max(14, h * 0.026)) : Math.min(54, Math.max(18, h * 0.04));
     const availW = Math.max(120, w - padX);
     const availH = Math.max(80, h - padY);
-    return clamp(Math.min(availW / DIORAMA_BOUNDS.width, availH / DIORAMA_BOUNDS.height), 0.58, 2.25);
+    // In interior mode, the shorter interior glass partition & flush (plinth-less) floor let us frame the active studio slightly bolder!
+    const fitH = isInterior ? Math.max(540, DIORAMA_BOUNDS.height - 52) : DIORAMA_BOUNDS.height;
+    const coreScale = Math.min(availW / DIORAMA_BOUNDS.width, availH / fitH);
+    if (stripMode) {
+      return clamp(coreScale, 0.58, 2.25);
+    }
+    const coverMin = computeCoverMinScale(rect);
+    return clamp(Math.max(coverMin, coreScale), coverMin, Math.max(2.25, coverMin));
+  }
+
+  function syncCameraScaleLimits(rect) {
+    const vw = rect?.width || canvasCssW || 1280;
+    const vh = rect?.height || canvasCssH || 720;
+    if (stripMode) {
+      const scale = clamp(vh / 205, 0.66, 1.48);
+      applyCameraScaleLimits(scale * 0.78, Math.max(2.0, scale * 1.75));
+      return { fitScale: scale, minScale: cameraScaleMin, maxScale: cameraScaleMax };
+    }
+    const fitScale = computeOverviewScale(rect);
+    const coverMin = computeCoverMinScale(rect);
+    const lo = Math.max(0.28, coverMin);
+    const hi = Math.max(2.8, fitScale * 2.2, lo * 2.4);
+    applyCameraScaleLimits(lo, hi);
+    return { fitScale, minScale: lo, maxScale: hi };
   }
 
   // ============================================================================
@@ -2450,7 +2536,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
     return [c00, isoToWorld(ISO_COLS, 0, 0), c11, c01];
   }
 
-  function paintStaticFloorAndPlinth(g) {
+  function paintStaticFloorAndPlinth(g, opts = {}) {
+    const skipPlinthAndShadow = Boolean(opts.skipPlinthAndShadow);
     const c = geo.colors;
     const cf = geo.craft;
     const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
@@ -2460,67 +2547,69 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const c01 = isoToWorld(0, ISO_ROWS, 0);
     const floorOutline = buildFloorOutlinePoly();
 
-    // Seamless L-shaped floating diorama dual drop shadow (zero seam doubling at main↔annex join!)
-    g.save();
-    g.translate(0, 26);
-    drawPolyOn(g, floorOutline, "rgba(18, 22, 32, 0.14)");
-    g.translate(0, 14);
-    drawPolyOn(g, floorOutline, "rgba(18, 22, 32, 0.065)");
-    g.restore();
+    if (!skipPlinthAndShadow) {
+      // Seamless L-shaped floating diorama dual drop shadow (zero seam doubling at main↔annex join!)
+      g.save();
+      g.translate(0, 26);
+      drawPolyOn(g, floorOutline, "rgba(18, 22, 32, 0.14)");
+      g.translate(0, 14);
+      drawPolyOn(g, floorOutline, "rgba(18, 22, 32, 0.065)");
+      g.restore();
 
-    // Thick architectural cutaway plinth slab (true L-shape — NO dark seam painted across ix=18 doorway!)
-    const b11 = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H);
-    const b01 = isoToWorld(0, ISO_ROWS, -PLINTH_H);
-    const t11 = isoToWorld(ISO_COLS, ISO_ROWS, -0.10);
-    const t01 = isoToWorld(0, ISO_ROWS, -0.10);
-    const plinthFrontCol = shadeHex(c.plinthFront, -0.06);
-    const plinthRightCol = shadeHex(c.plinthDeep, -0.08);
-    const plinthRightStroke = shadeHex(c.plinthDeep, -0.20);
+      // Thick architectural cutaway plinth slab (true L-shape — NO dark seam painted across ix=18 doorway!)
+      const b11 = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H);
+      const b01 = isoToWorld(0, ISO_ROWS, -PLINTH_H);
+      const t11 = isoToWorld(ISO_COLS, ISO_ROWS, -0.10);
+      const t01 = isoToWorld(0, ISO_ROWS, -0.10);
+      const plinthFrontCol = shadeHex(c.plinthFront, -0.06);
+      const plinthRightCol = shadeHex(c.plinthDeep, -0.08);
+      const plinthRightStroke = shadeHex(c.plinthDeep, -0.20);
 
-    if (brAnnex) {
-      const aNE = isoToWorld(brAnnex.ax1, 0, 0);
-      const aSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, 0);
-      const aNotch = isoToWorld(ISO_COLS, brAnnex.ay1, 0);
-      const abNE = isoToWorld(brAnnex.ax1, 0, -PLINTH_H);
-      const abSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, -PLINTH_H);
-      const abNotch = isoToWorld(ISO_COLS, brAnnex.ay1, -PLINTH_H);
-      const atNE = isoToWorld(brAnnex.ax1, 0, -0.10);
-      const atSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, -0.10);
-      const atNotch = isoToWorld(ISO_COLS, brAnnex.ay1, -0.10);
+      if (brAnnex) {
+        const aNE = isoToWorld(brAnnex.ax1, 0, 0);
+        const aSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, 0);
+        const aNotch = isoToWorld(ISO_COLS, brAnnex.ay1, 0);
+        const abNE = isoToWorld(brAnnex.ax1, 0, -PLINTH_H);
+        const abSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, -PLINTH_H);
+        const abNotch = isoToWorld(ISO_COLS, brAnnex.ay1, -PLINTH_H);
+        const atNE = isoToWorld(brAnnex.ax1, 0, -0.10);
+        const atSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, -0.10);
+        const atNotch = isoToWorld(ISO_COLS, brAnnex.ay1, -0.10);
 
-      // 1. Annex south outer plinth + annex east outer plinth (further back in painter order)
-      drawPolyOn(g, [aNotch, aSE, abSE, abNotch], plinthFrontCol, c.plinthDeep, 0.9);
-      drawPolyOn(g, [aNE, aSE, abSE, abNE], plinthRightCol, plinthRightStroke, 0.9);
-      // 2. Main east plinth ONLY south of the annex notch (ay1..ISO_ROWS) + main south plinth
-      drawPolyOn(g, [aNotch, c11, b11, abNotch], plinthRightCol, plinthRightStroke, 0.9);
-      drawPolyOn(g, [c01, c11, b11, b01], plinthFrontCol, c.plinthDeep, 0.9);
+        // 1. Annex south outer plinth + annex east outer plinth (further back in painter order)
+        drawPolyOn(g, [aNotch, aSE, abSE, abNotch], plinthFrontCol, c.plinthDeep, 0.9);
+        drawPolyOn(g, [aNE, aSE, abSE, abNE], plinthRightCol, plinthRightStroke, 0.9);
+        // 2. Main east plinth ONLY south of the annex notch (ay1..ISO_ROWS) + main south plinth
+        drawPolyOn(g, [aNotch, c11, b11, abNotch], plinthRightCol, plinthRightStroke, 0.9);
+        drawPolyOn(g, [c01, c11, b11, b01], plinthFrontCol, c.plinthDeep, 0.9);
 
-      // Cream reveal trim strip + continuous brushed-brass hairline along outer L-perimeter
-      drawPolyOn(g, [aNotch, aSE, atSE, atNotch], c.wallPlaster);
-      drawPolyOn(g, [aNE, aSE, atSE, atNE], c.wallShade);
-      drawPolyOn(g, [aNotch, c11, t11, atNotch], c.wallShade);
-      drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
-      g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
-      g.lineWidth = 1.05;
-      g.beginPath();
-      g.moveTo(t01.x, t01.y);
-      g.lineTo(t11.x, t11.y);
-      g.lineTo(atNotch.x, atNotch.y);
-      g.lineTo(atSE.x, atSE.y);
-      g.lineTo(atNE.x, atNE.y);
-      g.stroke();
-    } else {
-      const b10 = isoToWorld(ISO_COLS, 0, -PLINTH_H);
-      const t10 = isoToWorld(ISO_COLS, 0, -0.10);
-      drawPolyOn(g, [c01, c11, b11, b01], plinthFrontCol, c.plinthDeep, 0.9);
-      drawPolyOn(g, [c10, c11, b11, b10], plinthRightCol, plinthRightStroke, 0.9);
-      drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
-      drawPolyOn(g, [c10, c11, t11, t10], c.wallShade);
-      g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
-      g.lineWidth = 1.05;
-      g.beginPath();
-      g.moveTo(t01.x, t01.y); g.lineTo(t11.x, t11.y); g.lineTo(t10.x, t10.y);
-      g.stroke();
+        // Cream reveal trim strip + continuous brushed-brass hairline along outer L-perimeter
+        drawPolyOn(g, [aNotch, aSE, atSE, atNotch], c.wallPlaster);
+        drawPolyOn(g, [aNE, aSE, atSE, atNE], c.wallShade);
+        drawPolyOn(g, [aNotch, c11, t11, atNotch], c.wallShade);
+        drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
+        g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
+        g.lineWidth = 1.05;
+        g.beginPath();
+        g.moveTo(t01.x, t01.y);
+        g.lineTo(t11.x, t11.y);
+        g.lineTo(atNotch.x, atNotch.y);
+        g.lineTo(atSE.x, atSE.y);
+        g.lineTo(atNE.x, atNE.y);
+        g.stroke();
+      } else {
+        const b10 = isoToWorld(ISO_COLS, 0, -PLINTH_H);
+        const t10 = isoToWorld(ISO_COLS, 0, -0.10);
+        drawPolyOn(g, [c01, c11, b11, b01], plinthFrontCol, c.plinthDeep, 0.9);
+        drawPolyOn(g, [c10, c11, b11, b10], plinthRightCol, plinthRightStroke, 0.9);
+        drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
+        drawPolyOn(g, [c10, c11, t11, t10], c.wallShade);
+        g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
+        g.lineWidth = 1.05;
+        g.beginPath();
+        g.moveTo(t01.x, t01.y); g.lineTo(t11.x, t11.y); g.lineTo(t10.x, t10.y);
+        g.stroke();
+      }
     }
 
     // Tier 1: Rich Warm Straight-Grain Wood Plank Floor (clipped to full L-shaped outline)
@@ -2884,8 +2973,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     g.restore();
 
-    // Crisp outer rim hairline tracing exact L-shaped floor perimeter (never cuts across doorway!)
-    drawPolyOn(g, floorOutline, null, hexAlpha(c.ink, 0.30), 1.05);
+    if (!skipPlinthAndShadow) {
+      // Crisp outer rim hairline tracing exact L-shaped floor perimeter (never cuts across doorway!)
+      drawPolyOn(g, floorOutline, null, hexAlpha(c.ink, 0.30), 1.05);
+    }
   }
 
   function paintFramedArtOn(g, art) {
@@ -2956,19 +3047,23 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const mullionCol = shadeHex(c.glassMullion, 0.08);
 
     function paintOneFrame(isNW) {
+      const isExterior = isNW ? outerWallStyle.west === "exterior" : outerWallStyle.north === "exterior";
+      if (!isExterior) {
+        paintInteriorPartitionWall25D(g, isNW, geo, { paintFramedArtOn });
+        return;
+      }
+
       const spanLen = isNW ? ISO_ROWS : neSpanLen;
       const p0 = isoToWorld(0, 0, 0);
       const p1 = isNW ? isoToWorld(0, ISO_ROWS, 0) : isoToWorld(neSpanLen, 0, 0);
       const p2 = isNW ? isoToWorld(0, ISO_ROWS, WALL_H) : isoToWorld(neSpanLen, 0, WALL_H);
       const p3 = isoToWorld(0, 0, WALL_H);
 
-      // Exterior architectural frame thickness (end-cap sits at outer annex edge `neSpanLen`, NEVER jutting at `ix=18`!)
+      // Exterior architectural parapet cap (omit side end-caps since outer extended curtain walls continue seamlessly!)
       if (isNW) {
         drawPolyOn(g, [isoToWorld(-thick, 0, WALL_H), isoToWorld(0, 0, WALL_H), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallPlaster, shadeHex(c.plinthFront, -0.08), 0.75);
-        drawPolyOn(g, [isoToWorld(-thick, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallShade, c.plinthDeep, 0.75);
       } else {
         drawPolyOn(g, [isoToWorld(0, -thick, WALL_H), isoToWorld(neSpanLen, -thick, WALL_H), isoToWorld(neSpanLen, 0, WALL_H), isoToWorld(0, 0, WALL_H)], c.wallPlaster, shadeHex(c.plinthFront, -0.08), 0.75);
-        drawPolyOn(g, [isoToWorld(neSpanLen, -thick, 0), isoToWorld(neSpanLen, 0, 0), isoToWorld(neSpanLen, 0, WALL_H), isoToWorld(neSpanLen, -thick, WALL_H)], c.wallShade, c.plinthDeep, 0.75);
       }
 
       g.save();
@@ -3196,7 +3291,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     paintOneFrame(true);
     paintOneFrame(false);
-    const cBot = isoToWorld(0, 0, 0), cTop = isoToWorld(0, 0, WALL_H);
+    const cornerH = (outerWallStyle.west === "exterior" || outerWallStyle.north === "exterior") ? WALL_H : INT_WALL_H;
+    const cBot = isoToWorld(0, 0, 0), cTop = isoToWorld(0, 0, cornerH);
     g.strokeStyle = hexAlpha(mullionCol, 0.92);
     g.lineWidth = 2.8;
     g.beginPath(); g.moveTo(cBot.x, cBot.y); g.lineTo(cTop.x, cTop.y); g.stroke();
@@ -4325,10 +4421,26 @@ export function createOfficeEngine25D(canvas, options = {}) {
       releaseOffscreenCanvas(sp?.canvas);
     }
     spriteCache.clear();
+    releaseOuterCaches25D(outerCaches);
+    outerCaches = null;
+    lastOuterCacheScale = 0;
     releaseOffscreenCanvas(floorCache?.canvas);
     floorCache = null;
     releaseOffscreenCanvas(wallFrameCache?.canvas);
     wallFrameCache = null;
+  }
+
+  function rebuildOuterLayerCaches() {
+    releaseOuterCaches25D(outerCaches);
+    outerCaches = buildOuterCaches25D({
+      placement: outerPlacement,
+      wallStyle: outerWallStyle,
+      geo,
+      dpr,
+      paintActiveFloorFn: (g) => paintStaticFloorAndPlinth(g, { skipPlinthAndShadow: true }),
+      floorOutline: buildFloorOutlinePoly(),
+    });
+    lastOuterCacheScale = outerCaches?.cacheScale || 0;
   }
 
   function rebuildStaticCaches() {
@@ -4339,15 +4451,19 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const annexMaxY = brAnnex ? brAnnex.ay1 : 0;
     syncDioramaBounds(neMaxX, annexMaxY);
 
-    // 1. Pre-bake Static Architectural L-Shaped Floor & Cutaway Plinth (zero annex/shadow clipping!)
-    const fMinX = isoToWorld(0, ISO_ROWS, 0).x - 24;
-    const fMaxX = isoToWorld(neMaxX, 0, 0).x + 28;
-    const fMinY = isoToWorld(0, 0, 0).y - 16;
-    const fMaxY = Math.max(
-      isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H).y,
-      brAnnex ? isoToWorld(neMaxX, annexMaxY, -PLINTH_H).y : 0,
-    ) + 64;
-    floorCache = bakeWorldSprite(fMinX, fMinY, fMaxX, fMaxY, paintStaticFloorAndPlinth);
+    // 1. Pre-bake 2×2 Tiled A+B Hybrid Outer Floorplate + Active Floor (no plinth) + 2×1 Cutaway Foreground
+    rebuildOuterLayerCaches();
+    if (!outerCaches?.backTiles) {
+      // Fallback single active floor sprite only when offscreen canvas allocation failed
+      const fMinX = isoToWorld(0, ISO_ROWS, 0).x - 24;
+      const fMaxX = isoToWorld(neMaxX, 0, 0).x + 28;
+      const fMinY = isoToWorld(0, 0, 0).y - 16;
+      const fMaxY = Math.max(
+        isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H).y,
+        brAnnex ? isoToWorld(neMaxX, annexMaxY, -PLINTH_H).y : 0,
+      ) + 64;
+      floorCache = bakeWorldSprite(fMinX, fMinY, fMaxX, fMaxY, (g) => paintStaticFloorAndPlinth(g, { skipPlinthAndShadow: true }));
+    }
 
     // 2. Pre-bake Static Curtain Wall Frame, Mullions, Piers, Framed Art & East-Wing North Window
     const wMinX = isoToWorld(-0.35, ISO_ROWS, WALL_H).x - 18;
@@ -4482,6 +4598,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     pathfinder = createTownPathfinder(layout);
     anchors = createAnchorReservationRegistry(anchorSpec, pathfinder);
+    outerPlacement = resolveOuterPlacement(layout);
+    outerWallStyle = getOuterWallStyle(outerPlacement);
     geo = buildLayoutGeometry(layout);
     rebuildStaticCaches();
 
@@ -4578,7 +4696,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       pants = legs === "shorts" ? "#3b4252" : "#2f384a";
     }
 
-    return {
+    const app = {
       roleId,
       hex,
       gender: info?.gender || residentDef?.gender || "male",
@@ -4599,6 +4717,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
       apronShade: apron ? shadeHex(apron, -0.24) : "",
       pants,
     };
+    app.pal = resolveColleaguePalette25D(app);
+    return app;
   }
 
   function normalizeRestState(raw) {
@@ -4684,7 +4804,6 @@ export function createOfficeEngine25D(canvas, options = {}) {
         wakeBounceTimer: 0,
         moodWeather: data.moodWeather || "sun",
         task: data.task || null,
-        reverseQuest: data.reverseQuest || null,
         companionId: data.companionId || null,
         urgent: isRealTaskUrgent(data),
         x: rec.x,
@@ -4749,7 +4868,6 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     if (data.moodWeather !== undefined) actor.moodWeather = data.moodWeather;
     if (data.task !== undefined) actor.task = data.task;
-    if (data.reverseQuest !== undefined) actor.reverseQuest = data.reverseQuest;
     if (data.companionId !== undefined) actor.companionId = data.companionId;
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
@@ -5597,72 +5715,75 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
     }
 
-    // Spawn world-space perimeter weather particles into fixed `particles` pool
-    const worldSpanX = WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX;
-    if (weather === "breeze") {
-      if (Math.random() < 5.5 * density * dt) {
-        spawnParticle(
-          WORLD_BOUNDS.minX + Math.random() * worldSpanX * 0.72,
-          WORLD_BOUNDS.minY + Math.random() * 145,
-          46 + Math.random() * 34,
-          14 + Math.random() * 14,
-          2.8 + Math.random() * 1.4,
-          3.1 + Math.random() * 0.9,
-          PK_LEAF,
-        );
-      }
-    } else if (weather === "sakura_wind") {
-      if (Math.random() < 6.8 * density * dt) {
-        spawnParticle(
-          WORLD_BOUNDS.minX + Math.random() * worldSpanX * 0.78,
-          WORLD_BOUNDS.minY + Math.random() * 155,
-          36 + Math.random() * 26,
-          16 + Math.random() * 14,
-          3.4 + Math.random() * 1.6,
-          3.2 + Math.random() * 1.1,
-          PK_PETAL,
-        );
-      }
-    } else if (weather === "snow") {
-      if (Math.random() < 4.4 * density * dt) {
-        spawnParticle(
-          WORLD_BOUNDS.minX + Math.random() * worldSpanX * 0.96,
-          WORLD_BOUNDS.minY + Math.random() * 90,
-          (Math.random() - 0.35) * 14,
-          22 + Math.random() * 16,
-          4.2 + Math.random() * 2.0,
-          1.9 + Math.random() * 1.3,
-          PK_SNOW,
-        );
-      }
-    } else if (weather === "overcast_mist") {
-      if (Math.random() < 1.9 * density * dt) {
-        spawnParticle(
-          WORLD_BOUNDS.minX - 60,
-          WORLD_BOUNDS.minY + 30 + Math.random() * 260,
-          18 + Math.random() * 12,
-          (Math.random() - 0.5) * 4,
-          6.0 + Math.random() * 2.5,
-          44,
-          PK_FOG,
-        );
-      }
-    } else if (weather === "storm_fog") {
-      if (Math.random() < 4.2 * density * dt) {
-        spawnParticle(
-          WORLD_BOUNDS.minX - 60,
-          WORLD_BOUNDS.minY + Math.random() * 410,
-          26 + Math.random() * 16,
-          (Math.random() - 0.5) * 6,
-          5.2 + Math.random() * 2.2,
-          48,
-          PK_FOG,
-        );
+    // Spawn world-space exterior weather particles ONLY when an exterior facade exists (never indoors!)
+    const hasExteriorWeather = outerWallStyle.allowNorthWeather || outerWallStyle.allowWestWeather;
+    const worldSpanX = OUTER_RENDER_RECT.width;
+    if (hasExteriorWeather) {
+      if (weather === "breeze") {
+        if (Math.random() < 5.5 * density * dt) {
+          spawnParticle(
+            OUTER_RENDER_RECT.minX + Math.random() * worldSpanX * 0.85,
+            OUTER_RENDER_RECT.minY + Math.random() * 260,
+            46 + Math.random() * 34,
+            14 + Math.random() * 14,
+            2.8 + Math.random() * 1.4,
+            3.1 + Math.random() * 0.9,
+            PK_LEAF,
+          );
+        }
+      } else if (weather === "sakura_wind") {
+        if (Math.random() < 6.8 * density * dt) {
+          spawnParticle(
+            OUTER_RENDER_RECT.minX + Math.random() * worldSpanX * 0.88,
+            OUTER_RENDER_RECT.minY + Math.random() * 280,
+            36 + Math.random() * 26,
+            16 + Math.random() * 14,
+            3.4 + Math.random() * 1.6,
+            3.2 + Math.random() * 1.1,
+            PK_PETAL,
+          );
+        }
+      } else if (weather === "snow") {
+        if (Math.random() < 4.4 * density * dt) {
+          spawnParticle(
+            OUTER_RENDER_RECT.minX + Math.random() * worldSpanX * 0.96,
+            OUTER_RENDER_RECT.minY + Math.random() * 160,
+            (Math.random() - 0.35) * 14,
+            22 + Math.random() * 16,
+            4.2 + Math.random() * 2.0,
+            1.9 + Math.random() * 1.3,
+            PK_SNOW,
+          );
+        }
+      } else if (weather === "overcast_mist") {
+        if (Math.random() < 1.9 * density * dt) {
+          spawnParticle(
+            OUTER_RENDER_RECT.minX - 60,
+            OUTER_RENDER_RECT.minY + 30 + Math.random() * 320,
+            18 + Math.random() * 12,
+            (Math.random() - 0.5) * 4,
+            6.0 + Math.random() * 2.5,
+            44,
+            PK_FOG,
+          );
+        }
+      } else if (weather === "storm_fog") {
+        if (Math.random() < 4.2 * density * dt) {
+          spawnParticle(
+            OUTER_RENDER_RECT.minX - 60,
+            OUTER_RENDER_RECT.minY + Math.random() * 440,
+            26 + Math.random() * 16,
+            (Math.random() - 0.5) * 6,
+            5.2 + Math.random() * 2.2,
+            48,
+            PK_FOG,
+          );
+        }
       }
     }
 
     if (nowMs < fireworksUntil && nowMs >= nextFireworkAt) {
-      const fx = WORLD_BOUNDS.minX + 200 + Math.random() * (worldSpanX - 400);
+      const fx = WORLD_BOUNDS.minX + 200 + Math.random() * ((WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX) - 400);
       const fy = WORLD_BOUNDS.minY + 40 + Math.random() * 170;
       burstFirework(fx, fy);
       nextFireworkAt = nowMs + (reducedMotion ? 1150 : 520 + Math.random() * 460);
@@ -5753,9 +5874,35 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const drift = reducedMotion ? 0 : Math.sin(simTime * 0.25) * 0.14;
     const skew = lit.sunSkew + drift * 0.2;
     const shimmer = isSparkle && !reducedMotion ? (0.94 + Math.sin(simTime * 1.9) * 0.08) : 1.0;
+    const isInteriorAtrium = outerWallStyle.north !== "exterior";
     ctx.save();
     ctx.globalCompositeOperation = "screen";
-    ctx.globalAlpha = clamp(lit.sunAlpha * (isSparkle ? 0.96 : 0.78) * shimmer, 0, 0.36);
+    ctx.globalAlpha = clamp(
+      lit.sunAlpha * (isSparkle ? 0.96 : 0.78) * shimmer * (isInteriorAtrium ? 0.56 : 1.0),
+      0,
+      isInteriorAtrium ? 0.22 : 0.36,
+    );
+
+    if (isInteriorAtrium) {
+      // Soft overhead skylight shafts illuminating the interior atrium suite without pretending there is a side window
+      const skylights = [
+        { gx: 2.2, gy: 1.8, bw: 2.6, len: 4.8 },
+        { gx: 7.4, gy: 2.6, bw: 3.1, len: 5.2 },
+        { gx: 13.0, gy: 2.0, bw: 2.5, len: 4.6 },
+      ];
+      for (let i = 0; i < skylights.length; i++) {
+        const sk = skylights[i];
+        const p0 = isoToWorld(sk.gx, sk.gy);
+        const p1 = isoToWorld(sk.gx + sk.bw, sk.gy);
+        const p3 = isoToWorld(sk.gx - skew * sk.len * 0.24, sk.gy + sk.len);
+        ctx.save();
+        ctx.transform((p1.x - p0.x) / 64, (p1.y - p0.y) / 64, (p3.x - p0.x) / 128, (p3.y - p0.y) / 128, p0.x, p0.y);
+        ctx.drawImage(stamps.sunbeam, 0, 0);
+        ctx.restore();
+      }
+      ctx.restore();
+      return;
+    }
 
     const paintOneBeam = (w, isAnnexWin) => {
       const bw = Math.min(isAnnexWin ? 1.45 : 3.4, (w.s1 - w.s0) * (isSparkle ? 0.78 : 0.72));
@@ -5775,12 +5922,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function drawFloorAndPlinth() {
-    if (!blitSprite(floorCache)) {
-      paintStaticFloorAndPlinth(ctx);
+    if (!blitOuterTiles25D(ctx, outerCaches?.backTiles, visMinX, visMaxX, visMinY, visMaxY)) {
+      if (!blitSprite(floorCache)) {
+        paintStaticFloorAndPlinth(ctx, { skipPlinthAndShadow: true });
+      }
     }
 
     const hasSun = lit.sunAlpha > 0.015;
-    const hasCloudSweep = townState.weather === "partly_cloudy" && lit.nightFactor < 0.65 && Boolean(stamps.cloudShadow);
+    const hasExterior = outerWallStyle.allowNorthWeather || outerWallStyle.allowWestWeather;
+    const hasCloudSweep = hasExterior && townState.weather === "partly_cloudy" && lit.nightFactor < 0.65 && Boolean(stamps.cloudShadow);
     const hasHover = Boolean(hoveredHit && hoveredHit.kind === "zone" && hoveredHit.data?.isoBounds);
     const hasTint = lit.floorTintA > 0.005;
 
@@ -6436,7 +6586,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function drawWallClock(ix) {
     const c = geo.colors;
-    const center = isoToWorld(ix, 0.02, 2.38);
+    const clockZ = outerWallStyle.north === "exterior" ? 2.38 : 2.18;
+    const center = isoToWorld(ix, 0.02, clockZ);
     ctx.save();
     ctx.translate(center.x, center.y);
     ctx.transform(0.88, 0.44, 0, 1, 0, 0);
@@ -6456,31 +6607,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function drawBackGlassWalls() {
-    // 1. Live exterior vistas clipped cleanly inside NW & extended NE (main + east-wing annex) curtain wall bounds
-    const neSpanLen = geo.bedroom?.isAnnex ? geo.bedroom.ax1 : ISO_COLS;
-    const drawSideVista = (isNW) => {
-      const spanLen = isNW ? ISO_ROWS : neSpanLen;
-      const p0 = isoToWorld(0, 0, 0);
-      const p1 = isNW ? isoToWorld(0, ISO_ROWS, 0) : isoToWorld(neSpanLen, 0, 0);
-      const p2 = isNW ? isoToWorld(0, ISO_ROWS, WALL_H) : isoToWorld(neSpanLen, 0, WALL_H);
-      const p3 = isoToWorld(0, 0, WALL_H);
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.lineTo(p3.x, p3.y);
-      ctx.closePath();
-      ctx.clip();
-      drawExteriorVista(isNW, spanLen, p0, p1, p2, p3);
-      ctx.restore();
-    };
-    drawSideVista(true);
-    drawSideVista(false);
-
-    // 2. Pre-baked architectural curtain wall frame, plaster piers, mullions & art (1 drawImage!)
+    // 1. Pre-baked architectural curtain wall OR frameless interior glass partition (1 drawImage!)
+    // (Live full-bleed exterior vista + sky-terrace already rendered seamlessly behind `outerCaches.backTiles`!)
     if (!blitSprite(wallFrameCache)) {
       paintStaticWallFrames(ctx);
     }
 
-    // 3. Live moving wall clock hands
+    // 2. Live moving wall clock hands
     drawWallClock(geo.decor.wallClockIx);
   }
 
@@ -7175,95 +7308,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const headW = isoToWorld(headIx, headIy, 0.49 + breath * 0.010);
     const shoulderIx = isEastHead ? (headIx - 0.16) : (headIx + 0.16);
     const shoulderW = isoToWorld(shoulderIx, headIy, 0.44 + breath * 0.015);
-    // Isometric bed axis angle: +ix is atan2(TILE_H, TILE_W) = +26.57°
-    const dirSign = isEastHead ? -1 : 1;
 
-    ctx.save();
-    // 1. Cozy shoulders & collar emerging from beneath the top sheet cuff
-    ctx.save();
-    ctx.translate(shoulderW.x, shoulderW.y);
-    ctx.rotate(dirSign > 0 ? 0.44 : -2.70);
-    ctx.fillStyle = a.outfit;
-    ctx.strokeStyle = "rgba(25, 30, 42, 0.24)";
-    ctx.lineWidth = 0.75;
-    drawRoundedRectPath(ctx, -6.5, -7.2, 13.0, 14.4, 5.2);
-    ctx.fill();
-    ctx.stroke();
-    // Crisp neckline collar hint
-    ctx.fillStyle = a.inner || "#ffffff";
-    ctx.beginPath(); ctx.ellipse(-4.2, 0, 2.2, 3.8, 0, 0, Math.PI * 2); ctx.fill();
-    // Tiny relaxed hand resting beside cheek on the pillow/sheet cuff
-    ctx.fillStyle = a.skin;
-    ctx.beginPath(); ctx.arc(-4.5, dirSign * 4.8, 2.0, 0, Math.PI * 2); ctx.fill();
-    ctx.restore();
-
-    // 2. Peaceful sleeping head nestled on plump pillow (slightly angled toward SE viewer so face stays adorable & readable!)
-    ctx.save();
-    ctx.translate(headW.x, headW.y);
-    ctx.rotate(dirSign > 0 ? -0.22 : 0.24);
-    ctx.scale(0.86, 0.86);
-
-    // Subtle pillow contact shadow under head
-    ctx.fillStyle = "rgba(42, 34, 28, 0.16)";
-    ctx.beginPath(); ctx.ellipse(0, 2.2, 8.6, 6.2, 0, 0, Math.PI * 2); ctx.fill();
-
-    // Rounded head
-    ctx.fillStyle = a.skin;
-    ctx.strokeStyle = "rgba(90, 62, 44, 0.24)";
-    ctx.lineWidth = 0.8;
-    ctx.beginPath(); ctx.arc(0, 0, 8.6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-
-    // Signature hair crown & soft rim highlight (keep low-profile hair/styles cleanly visible on pillow!)
-    const hair = a.hairColor || "#28233a";
-    const hs = a.hairStyle || "short";
-    ctx.fillStyle = hair;
-    if (hs === "wavy" || hs === "bob" || hs === "twintails") {
-      ctx.beginPath();
-      ctx.ellipse(-7.2, 2.2, 2.9, 4.8, 0.2, 0, Math.PI * 2);
-      ctx.ellipse(7.2, 2.2, 2.9, 4.8, -0.2, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (hs === "bun") {
-      ctx.beginPath(); ctx.arc(-dirSign * 5.2, -6.8, 3.4, 0, Math.PI * 2); ctx.fill();
-    }
-    ctx.beginPath();
-    ctx.arc(0, -1.0, 8.9, Math.PI * 0.96, Math.PI * 2.04);
-    ctx.quadraticCurveTo(3.8 * dirSign, -3.2, 0, -4.4);
-    ctx.quadraticCurveTo(-3.8 * dirSign, -3.4, -8.6, -0.8);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = a.hairHighlight;
-    ctx.lineWidth = 1.3;
-    ctx.lineCap = "round";
-    ctx.beginPath(); ctx.arc(0, -1.2, 7.0, Math.PI * 1.18, Math.PI * 1.66); ctx.stroke();
-
-    // Closed calm curved sleeping eyelids (◡ ◡)
-    const eyeShift = dirSign * 0.8;
-    ctx.strokeStyle = "#1f2430";
-    ctx.lineWidth = 1.25;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.arc(eyeShift - 2.9, 0.4, 1.85, 0.12 * Math.PI, 0.88 * Math.PI);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(eyeShift + 2.9, 0.4, 1.85, 0.12 * Math.PI, 0.88 * Math.PI);
-    ctx.stroke();
-
-    // Soft rosy warm sleeping cheeks
-    ctx.fillStyle = "rgba(238, 134, 118, 0.34)";
-    ctx.beginPath();
-    ctx.ellipse(eyeShift - 4.7, 2.6, 2.0, 1.1, 0, 0, Math.PI * 2);
-    ctx.ellipse(eyeShift + 4.7, 2.6, 2.0, 1.1, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Calm serene tiny smile / soft breathing mouth
-    ctx.strokeStyle = "#7a4e42";
-    ctx.lineWidth = 1.0;
-    ctx.beginPath();
-    ctx.arc(eyeShift, 3.2, 1.45, 0.18 * Math.PI, 0.82 * Math.PI);
-    ctx.stroke();
-
-    ctx.restore();
-    ctx.restore();
+    bedSleeperEnvScratch.headX = headW.x;
+    bedSleeperEnvScratch.headY = headW.y;
+    bedSleeperEnvScratch.shoulderX = shoulderW.x;
+    bedSleeperEnvScratch.shoulderY = shoulderW.y;
+    bedSleeperEnvScratch.breath = breath;
+    bedSleeperEnvScratch.lit = lit;
+    bedSleeperEnvScratch.darkUi = cachedInkDark;
+    bedSleeperEnvScratch.lampOn = computeBedroomLampScale() > 0.08;
+    drawLyingColleagueOnBed25D(ctx, a, bed, bedSleeperEnvScratch);
   }
 
   function drawBedroomBed(bed) {
@@ -7687,6 +7741,17 @@ export function createOfficeEngine25D(canvas, options = {}) {
           }
         }
       }
+      // 6. Whisper-Soft Culled Ambient Lamp Pools in Surrounding Outer Office Bays (active studio stays the luminous hero!)
+      if (outerCaches?.nightGlows?.length) {
+        const glows = outerCaches.nightGlows;
+        for (let i = 0; i < glows.length; i++) {
+          const gl = glows[i];
+          const stamp = gl.kind === "blue" ? stamps.glowBlue : stamps.glowWarm;
+          if (!stamp) continue;
+          ctx.globalAlpha = clamp(gl.strength * emissiveScale, 0, 0.14);
+          drawStampCulled(stamp, gl.x - gl.rx, gl.y - gl.ry, gl.rx * 2, gl.ry * 2);
+        }
+      }
     }
 
     // 5. Cozy Bedroom Bedside Lamps (gentle amber `screen` halo + `#fff2c2` filament dot during rest/dusk/night)
@@ -7729,185 +7794,23 @@ export function createOfficeEngine25D(canvas, options = {}) {
     return "stand";
   }
 
-  function drawColleagueHairAndHat(a, headY, isFront, flipX) {
-    const hair = a.hairColor || "#28233a";
-    const hs = a.hairStyle || "short";
-
-    if (isFront) {
-      ctx.fillStyle = hair;
-      if (hs === "wavy" || hs === "bob") {
-        ctx.beginPath();
-        ctx.ellipse(-7.4, headY + 2.8, 3.0, 5.2, 0.14, 0, Math.PI * 2);
-        ctx.ellipse(7.4, headY + 2.8, 3.0, 5.2, -0.14, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (hs === "twintails") {
-        ctx.beginPath();
-        ctx.ellipse(-9.2, headY + 3.2, 3.2, 6.0, 0.25, 0, Math.PI * 2);
-        ctx.ellipse(9.2, headY + 3.2, 3.2, 6.0, -0.25, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (hs === "ponytail") {
-        ctx.beginPath();
-        ctx.ellipse(-flipX * 8.6, headY + 2.5, 3.2, 5.5, flipX * 0.28, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (hs === "bun") {
-        ctx.beginPath();
-        ctx.arc(-flipX * 4.8, headY - 8.0, 3.9, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Main sculpted hair crown
-      ctx.fillStyle = hair;
-      ctx.beginPath();
-      ctx.arc(0, headY - 1.1, 9.1, Math.PI * 0.96, Math.PI * 2.04);
-      ctx.quadraticCurveTo(4.6 * flipX, headY - 3.4, 0, headY - 4.8);
-      ctx.quadraticCurveTo(-4.6 * flipX, headY - 3.8, -8.9, headY - 0.8);
-      ctx.closePath();
-      ctx.fill();
-
-      if (hs === "spiky" || hs === "fluffy") {
-        ctx.beginPath();
-        ctx.moveTo(-6, headY - 7.5); ctx.lineTo(-3, headY - 11.4);
-        ctx.lineTo(1, headY - 8.2); ctx.lineTo(4.5, headY - 11.0);
-        ctx.lineTo(7, headY - 6.8); ctx.closePath(); ctx.fill();
-      }
-
-      // Studio-lit Hair Rim Specular Highlight Arc!
-      ctx.strokeStyle = a.hairHighlight;
-      ctx.lineWidth = 1.45;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.arc(0, headY - 1.3, 7.2, Math.PI * 1.18, Math.PI * 1.66);
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = hair;
-      ctx.beginPath(); ctx.arc(0, headY - 0.5, 9.2, 0, Math.PI * 2); ctx.fill();
-      if (hs === "bun") {
-        ctx.beginPath(); ctx.arc(0, headY - 7.4, 4.1, 0, Math.PI * 2); ctx.fill();
-      } else if (hs === "wavy" || hs === "bob") {
-        drawRoundedRectPath(ctx, -8.3, headY - 1, 16.6, 9.5, 4.6); ctx.fill();
-      } else if (hs === "twintails") {
-        ctx.beginPath();
-        ctx.ellipse(-9.0, headY + 3.2, 3.1, 5.8, 0.22, 0, Math.PI * 2);
-        ctx.ellipse(9.0, headY + 3.2, 3.1, 5.8, -0.22, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (hs === "ponytail") {
-        ctx.beginPath(); ctx.ellipse(0, headY + 4.5, 3.4, 5.5, 0, 0, Math.PI * 2); ctx.fill();
-      }
-      // Subtle rim specular highlight on back crown too
-      ctx.strokeStyle = a.hairHighlight;
-      ctx.lineWidth = 1.35;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.arc(0, headY - 0.7, 7.4, Math.PI * 1.18, Math.PI * 1.72);
-      ctx.stroke();
+  function getActorSeatIsoCoords(a, seatKind) {
+    if (seatKind === "sit_sofa" && geo?.lounge?.sofa) {
+      const sf = geo.lounge.sofa;
+      const seatIx = clamp(a.ix + 0.14, sf.x0 + 0.52, sf.x1 - 0.44);
+      const seatIy = sf.y0 + 0.17 + (sf.d - 0.19) * 0.62;
+      return isoToWorld(seatIx, seatIy, 0);
     }
-
-    const hat = a.hatKind || "";
-    if (!hat) return;
-
-    switch (hat) {
-      case "chef":
-        ctx.fillStyle = "#ffffff"; ctx.strokeStyle = "rgba(40,45,60,0.22)"; ctx.lineWidth = 0.7;
-        ctx.beginPath();
-        ctx.arc(-3.5, headY - 11.5, 4.2, 0, Math.PI * 2);
-        ctx.arc(3.5, headY - 11.5, 4.2, 0, Math.PI * 2);
-        ctx.arc(0, headY - 13.0, 4.6, 0, Math.PI * 2);
-        ctx.fill();
-        drawRoundedRectPath(ctx, -6.5, headY - 10.5, 13, 4.2, 1.5); ctx.fill(); ctx.stroke();
-        break;
-      case "wizard":
-        ctx.fillStyle = a.hex;
-        ctx.beginPath(); ctx.ellipse(0, headY - 6.8, 12.2, 3.2, -0.06 * flipX, 0, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.moveTo(-7.2, headY - 7.0); ctx.lineTo(1.5 * flipX, headY - 21.0); ctx.lineTo(7.2, headY - 7.0); ctx.closePath(); ctx.fill();
-        ctx.fillStyle = "#fbbf24"; ctx.fillRect(-6.2, headY - 9.2, 12.4, 1.8);
-        break;
-      case "beret":
-        ctx.fillStyle = a.hex;
-        ctx.beginPath(); ctx.ellipse(-flipX * 1.5, headY - 8.2, 9.6, 4.0, -0.18 * flipX, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = shadeHex(a.hex, -0.35); ctx.lineWidth = 1.2;
-        ctx.beginPath(); ctx.moveTo(-flipX * 2, headY - 11.8); ctx.lineTo(-flipX * 3, headY - 13.5); ctx.stroke();
-        break;
-      case "detective":
-        ctx.fillStyle = "#8f7455";
-        ctx.beginPath(); ctx.ellipse(0, headY - 6.8, 10.8, 2.8, 0, 0, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.arc(0, headY - 7.4, 7.2, Math.PI, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = "#3b3026"; ctx.fillRect(-7.0, headY - 8.2, 14.0, 1.6);
-        break;
-      case "astronaut":
-        ctx.strokeStyle = "#cbd5e1"; ctx.fillStyle = "rgba(186, 230, 253, 0.34)"; ctx.lineWidth = 1.6;
-        ctx.beginPath(); ctx.arc(0, headY - 0.5, 11.4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        break;
-      case "headphones":
-        ctx.strokeStyle = a.hex; ctx.lineWidth = 2.0;
-        ctx.beginPath(); ctx.arc(0, headY - 1.2, 9.8, Math.PI * 1.05, Math.PI * 1.95); ctx.stroke();
-        ctx.fillStyle = a.hex;
-        ctx.beginPath();
-        ctx.ellipse(-9.5, headY + 0.5, 2.4, 4.0, 0, 0, Math.PI * 2);
-        ctx.ellipse(9.5, headY + 0.5, 2.4, 4.0, 0, 0, Math.PI * 2);
-        ctx.fill();
-        break;
-      case "hardhat":
-      case "fire":
-        ctx.fillStyle = hat === "fire" ? "#dc2626" : "#f59e0b";
-        ctx.beginPath(); ctx.arc(0, headY - 4.5, 9.6, Math.PI, Math.PI * 2); ctx.fill();
-        ctx.fillRect(-10.4, headY - 5.5, 20.8, 2.4);
-        ctx.fillStyle = "#fde047"; ctx.fillRect(-2.4, headY - 10.5, 4.8, 3.2);
-        break;
-      case "straw":
-        ctx.fillStyle = "#e5c57e"; ctx.strokeStyle = "#b59148"; ctx.lineWidth = 0.8;
-        ctx.beginPath(); ctx.ellipse(0, headY - 6.8, 12.2, 3.4, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        ctx.beginPath(); ctx.arc(0, headY - 7.4, 6.8, Math.PI, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = a.hex; ctx.fillRect(-6.6, headY - 8.4, 13.2, 1.8);
-        break;
-      case "nurse":
-      case "maid":
-        ctx.fillStyle = "#ffffff"; ctx.strokeStyle = "rgba(40,45,60,0.22)"; ctx.lineWidth = 0.8;
-        ctx.beginPath(); ctx.ellipse(0, headY - 8.6, 8.2, 3.0, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        if (hat === "nurse") {
-          ctx.fillStyle = "#ef4444"; ctx.fillRect(-1, headY - 10.2, 2, 3.4); ctx.fillRect(-2.2, headY - 9.0, 4.4, 1.4);
-        }
-        break;
-      case "barista":
-      case "courier":
-      case "postman":
-      case "pilot": {
-        const capCol = hat === "pilot" ? "#1e293b" : hat === "postman" ? "#2e8b7d" : a.hex;
-        ctx.fillStyle = capCol;
-        ctx.beginPath(); ctx.arc(0, headY - 4.8, 9.2, Math.PI, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.ellipse(flipX * 3.2, headY - 5.2, 8.2, 2.2, 0, 0, Math.PI * 2); ctx.fill();
-        if (hat === "pilot" || hat === "postman") {
-          ctx.fillStyle = "#fbbf24"; ctx.beginPath(); ctx.arc(flipX * 1.4, headY - 9.0, 1.8, 0, Math.PI * 2); ctx.fill();
-        }
-        break;
-      }
-      case "goggles":
-        ctx.fillStyle = "#475569"; ctx.fillRect(-8.6, headY - 7.6, 17.2, 2.4);
-        ctx.fillStyle = "#38bdf8"; ctx.strokeStyle = "#cbd5e1"; ctx.lineWidth = 1.0;
-        ctx.beginPath(); ctx.arc(-3.2, headY - 6.6, 2.8, 0, Math.PI * 2); ctx.arc(3.2, headY - 6.6, 2.8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-        break;
-      case "headband":
-      case "ninja":
-        ctx.fillStyle = a.hex; ctx.fillRect(-8.8, headY - 5.4, 17.6, 2.3);
-        break;
-      case "bow":
-        ctx.fillStyle = a.hex;
-        ctx.beginPath(); ctx.ellipse(-3.6, headY - 9.6, 3.6, 2.2, -0.3, 0, Math.PI * 2); ctx.ellipse(3.6, headY - 9.6, 3.6, 2.2, 0.3, 0, Math.PI * 2); ctx.fill();
-        break;
-      default:
-        break;
-    }
+    return isoToWorld(a.ix, a.iy, 0);
   }
 
   function drawColleague(a) {
     const seatKind = getActorSeatKind(a);
-    const isSeated = seatKind.startsWith("sit_");
     const isDesk = seatKind === "sit_desk";
     const isStool = seatKind === "sit_stool";
     const isMeet = seatKind === "sit_meet";
     const isBistro = seatKind === "sit_bistro";
-    const isWalking = a.moving;
     const isFront = a.face === "SW" || a.face === "SE";
-    const flipX = a.face === "SE" || a.face === "NE" ? 1 : -1;
 
     if (isDesk) {
       drawSwivelChairAt(a.ix, a.iy, 0, false, true);
@@ -7917,320 +7820,27 @@ export function createOfficeEngine25D(canvas, options = {}) {
       drawMeetingChair(a.ix, a.iy, a.face, isFront ? "all" : "seat");
     }
 
-    const base = isoToWorld(a.ix, a.iy, 0);
-    const isSelected = selectedNpcId === a.id || focusedNpcId === a.id;
-    const isHovered = hoveredHit?.id === a.id && (hoveredHit.kind === "npc" || hoveredHit.kind === "resident");
-    const isPinned = pinnedIds.has(a.id);
+    const base = getActorSeatIsoCoords(a, seatKind);
+    colleagueEnvScratch.baseX = base.x;
+    colleagueEnvScratch.baseY = base.y;
+    colleagueEnvScratch.seatKind = seatKind;
+    colleagueEnvScratch.simTime = simTime;
+    colleagueEnvScratch.reducedMotion = reducedMotion;
+    colleagueEnvScratch.lit = lit;
+    colleagueEnvScratch.darkUi = cachedInkDark;
+    colleagueEnvScratch.isSelected = selectedNpcId === a.id || focusedNpcId === a.id;
+    colleagueEnvScratch.isHovered = hoveredHit?.id === a.id && (hoveredHit.kind === "npc" || hoveredHit.kind === "resident");
+    colleagueEnvScratch.isPinned = pinnedIds.has(a.id);
+    colleagueEnvScratch.isScheduledDoze = !a.moving && isActorScheduledResting(a);
+    colleagueEnvScratch.drawFloatingZzz = drawFloatingZzz;
 
-    if (isSelected || isHovered || isPinned || a.urgent) {
-      const pulse = 0.5 + 0.5 * Math.sin(simTime * 5.2);
-      ctx.save();
-      ctx.translate(base.x, base.y);
-      ctx.scale(1, 0.5);
-      if (a.urgent) {
-        ctx.beginPath(); ctx.arc(0, 0, 21 + pulse * 4, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(239, 68, 68, 0.16)"; ctx.fill();
-        ctx.strokeStyle = `rgba(239, 68, 68, ${(0.62 + 0.35 * pulse).toFixed(2)})`; ctx.lineWidth = 2.4; ctx.stroke();
-      } else {
-        const ringCol = isPinned && !isSelected ? "#f59e0b" : a.hex;
-        ctx.beginPath(); ctx.arc(0, 0, isSelected ? 21 : 18, 0, Math.PI * 2);
-        ctx.fillStyle = hexAlpha(ringCol, 0.16); ctx.fill();
-        ctx.strokeStyle = ringCol; ctx.lineWidth = isSelected ? 2.3 : 1.7; ctx.stroke();
-      }
-      ctx.restore();
-    }
+    const cy = drawColleague25D(ctx, a, colleagueEnvScratch);
 
-    if (!isDesk && !isStool) {
-      drawIsoShadowOn(ctx, a.ix, a.iy, 0.25, 0.17);
-    }
-
-    const isCheer = !isWalking && a.activity === "cheer_deliver";
-    const isAlert = !isWalking && (a.urgent || a.activity === "alert_help");
-    const isScheduledDoze = !isWalking && isActorScheduledResting(a);
-    const isNap = !isWalking && (isScheduledDoze || a.activity === "nap" || a.activity === "sleep" || a.sleeping || a.activity === "sleeping_mode");
-
-    const breath = reducedMotion ? 0 : Math.sin(simTime * (isScheduledDoze ? 1.5 : 2.3) + a.phaseOffset);
-    const wakePop = a.wakeBounceTimer > 0 && !reducedMotion
-      ? Math.sin((a.wakeBounceTimer / 0.55) * Math.PI) * 5.2
-      : 0;
-    const walkBob = (isWalking
-      ? Math.abs(Math.sin(a.walkCycle)) * 3.2
-      : isCheer
-        ? Math.abs(Math.sin(simTime * 8.5 + a.phaseOffset)) * 6.0
-        : isAlert
-          ? Math.abs(Math.sin(simTime * 9.5 + a.phaseOffset)) * 3.2
-          : breath * 0.65) + wakePop;
-
-    const seatLift = isStool ? 13 : isDesk ? 6 : seatKind === "sit_sofa" ? 8 : isMeet || isBistro ? 5 : seatKind === "sit_pouf" ? 3 : 0;
-    const stride = isWalking ? Math.sin(a.walkCycle) * 5.4 : 0;
-    const armSwing = isWalking ? -Math.sin(a.walkCycle) * 4.8 : 0;
-    const typeBounce = isDesk && a.activity === "work_desk" ? Math.sin(a.typingPhase) * 1.7 : 0;
-    const waveLift = (a.waveTimer > 0 || isAlert || isCheer) ? Math.sin(simTime * 11 + a.phaseOffset) * 4.2 : 0;
-
-    const cx = base.x;
-    const cy = base.y - seatLift - walkBob;
-
-    const scr = worldToScreen(cx, cy - 21);
+    const scr = worldToScreen(base.x, cy - 25);
     a.screenBox.x = scr.x;
     a.screenBox.y = scr.y;
-    a.screenBox.rx = Math.max(14, 17 * cam.scale);
-    a.screenBox.ry = Math.max(20, 27 * cam.scale);
-
-    ctx.save();
-    ctx.translate(cx, cy);
-    if (a.sleeping) ctx.globalAlpha *= 0.80;
-
-    // 1. Articulated Legs & Sneakers
-    ctx.lineCap = "round";
-    if (isSeated) {
-      const legDir = flipX * (isFront ? 4.2 : 3.0);
-      ctx.strokeStyle = a.pants; ctx.lineWidth = 4.6;
-      ctx.beginPath(); ctx.moveTo(-3.2, -12); ctx.lineTo(-3.2 + legDir, -8.8); ctx.lineTo(-3.2 + legDir * 1.1, -1.8); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(3.2, -12); ctx.lineTo(3.2 + legDir, -8.8); ctx.lineTo(3.2 + legDir * 1.1, -1.8); ctx.stroke();
-      ctx.fillStyle = "#f4f2ec";
-      ctx.beginPath(); ctx.ellipse(-3.2 + legDir * 1.1, -1, 3.2, 1.9, 0, 0, Math.PI * 2); ctx.ellipse(3.2 + legDir * 1.1, -1, 3.2, 1.9, 0, 0, Math.PI * 2); ctx.fill();
-    } else {
-      ctx.strokeStyle = a.pants; ctx.lineWidth = 4.6;
-      ctx.beginPath(); ctx.moveTo(-3.2, -14); ctx.lineTo(-3.2 - stride * 0.55, -1.8 - Math.max(0, -stride * 0.32)); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(3.2, -14); ctx.lineTo(3.2 + stride * 0.55, -1.8 - Math.max(0, stride * 0.32)); ctx.stroke();
-      ctx.fillStyle = "#f7f5f0"; ctx.strokeStyle = "rgba(45, 52, 68, 0.30)"; ctx.lineWidth = 0.65;
-      ctx.beginPath(); ctx.ellipse(-3.2 - stride * 0.55, -0.8 - Math.max(0, -stride * 0.32), 3.4, 1.9, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      ctx.beginPath(); ctx.ellipse(3.2 + stride * 0.55, -0.8 - Math.max(0, stride * 0.32), 3.4, 1.9, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    }
-
-    // 2. Far Arm
-    const farArmX = -flipX * 7.3;
-    ctx.strokeStyle = a.outfit; ctx.lineWidth = 4.0;
-    ctx.beginPath(); ctx.moveTo(farArmX, -26.5);
-    if (isDesk) ctx.lineTo(farArmX + flipX * 4.2, -19 + typeBounce);
-    else if (isAlert || isCheer) ctx.lineTo(farArmX - flipX * 4.2, -33 - waveLift * 0.45);
-    else ctx.lineTo(farArmX - armSwing * 0.5, -17.5 - Math.abs(armSwing) * 0.14);
-    ctx.stroke();
-
-    // 3. Tailored Torso w/ Subtle Breathing Scale, Collar & Apron Folds!
-    const chestLift = breath * 0.35;
-    ctx.fillStyle = a.outfit;
-    ctx.strokeStyle = "rgba(25, 30, 42, 0.24)";
-    ctx.lineWidth = 0.8;
-    drawRoundedRectPath(ctx, -8.0, -29.5 - chestLift, 16.0, 17.5 + chestLift, [7.0, 7.0, 4.2, 4.2]);
-    ctx.fill();
-    ctx.stroke();
-
-    // Subtle fabric shade hem fold along torso side
-    ctx.strokeStyle = a.outfitShade;
-    ctx.lineWidth = 0.9;
-    ctx.beginPath();
-    ctx.moveTo(-6.2, -14.2); ctx.lineTo(6.2, -14.2);
-    ctx.stroke();
-
-    if (a.legs === "skirt") {
-      ctx.fillStyle = a.coat === "robe" ? a.outfit : shadeHex(a.hex, -0.22);
-      ctx.beginPath();
-      ctx.moveTo(-7.2, -14.5); ctx.lineTo(7.2, -14.5); ctx.lineTo(9.0, -9.2); ctx.lineTo(-9.0, -9.2);
-      ctx.closePath(); ctx.fill();
-    }
-
-    if (isFront) {
-      if (a.apron) {
-        ctx.fillStyle = a.apron;
-        drawRoundedRectPath(ctx, -6.0, -25.0 - chestLift, 12.0, 14.0, [2.2, 2.2, 2.8, 2.8]);
-        ctx.fill();
-        // Apron straps + subtle pocket & waist fold detail!
-        ctx.strokeStyle = a.apronShade;
-        ctx.lineWidth = 0.95;
-        ctx.beginPath();
-        ctx.moveTo(-3.6, -29.0 - chestLift); ctx.lineTo(-3.6, -24.5 - chestLift);
-        ctx.moveTo(3.6, -29.0 - chestLift); ctx.lineTo(3.6, -24.5 - chestLift);
-        ctx.moveTo(-5.2, -18.2); ctx.lineTo(5.2, -18.2);
-        ctx.stroke();
-        drawRoundedRectPath(ctx, -3.2, -16.8, 6.4, 4.2, 1.0);
-        ctx.stroke();
-      } else if (a.coat === "trench" || a.coat === "labcoat" || a.coat === "vest" || a.coat === "jacket" || a.coat === "pilot") {
-        ctx.fillStyle = a.inner || "#f8f6f2";
-        ctx.beginPath();
-        ctx.moveTo(-2.6, -29.0 - chestLift); ctx.lineTo(2.6, -29.0 - chestLift);
-        ctx.lineTo(1.8, -13.0); ctx.lineTo(-1.8, -13.0);
-        ctx.closePath(); ctx.fill();
-        // Tailored collar lapel fold lines
-        ctx.strokeStyle = a.outfitShade; ctx.lineWidth = 0.9;
-        ctx.beginPath();
-        ctx.moveTo(-4.8, -28.6 - chestLift); ctx.lineTo(-2.4, -23.4);
-        ctx.moveTo(4.8, -28.6 - chestLift); ctx.lineTo(2.4, -23.4);
-        ctx.stroke();
-      } else {
-        // Crisp collared V-neck & hoodie fold
-        ctx.fillStyle = "#ffffff";
-        ctx.beginPath();
-        ctx.moveTo(-3.4, -29.5 - chestLift); ctx.lineTo(0, -26.0 - chestLift); ctx.lineTo(3.4, -29.5 - chestLift);
-        ctx.closePath(); ctx.fill();
-        ctx.strokeStyle = a.outfitShade; ctx.lineWidth = 0.85;
-        ctx.beginPath();
-        ctx.moveTo(-3.4, -29.2 - chestLift); ctx.lineTo(0, -25.6 - chestLift); ctx.lineTo(3.4, -29.2 - chestLift);
-        ctx.stroke();
-      }
-      if (a.torsoDetail === "stethoscope") {
-        ctx.strokeStyle = "#475569"; ctx.lineWidth = 1.2;
-        ctx.beginPath(); ctx.arc(0, -26.5, 4.2, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
-      }
-    } else if (a.apron) {
-      ctx.strokeStyle = a.apron; ctx.lineWidth = 1.8;
-      ctx.beginPath(); ctx.moveTo(-5.5, -19.5); ctx.lineTo(5.5, -19.5); ctx.stroke();
-    }
-
-    if (a.heldProp === "mailBag" || a.activity === "carry_depart") {
-      ctx.fillStyle = "#8c5733";
-      drawRoundedRectPath(ctx, -flipX * 8.5 - 3, -21, 6.2, 7.2, 1.8); ctx.fill();
-    }
-
-    // 4. Near Arm + Hand + Optional Cup / Clipboard
-    const nearArmX = flipX * 7.3;
-    let handX, handY;
-    if (isDesk) {
-      handX = nearArmX + flipX * 3.2;
-      handY = -19.5 - typeBounce;
-    } else if (isAlert || isCheer) {
-      handX = nearArmX + flipX * 4.2;
-      handY = -33.0 + waveLift * 0.45;
-    } else if (a.carryCup) {
-      const sip = !isWalking && a.activity === "sit_coffee" ? Math.max(0, Math.sin(simTime * 1.4 + a.phaseOffset)) * 5.0 : 0;
-      handX = nearArmX + flipX * (3.0 - sip * 0.35);
-      handY = -20.5 - sip;
-    } else if (a.waveTimer > 0 || a.activity === "chat_pair" || a.activity === "talking_to_player") {
-      handX = nearArmX + flipX * 3.8;
-      handY = -25.5 + Math.sin(simTime * 7.5 + a.phaseOffset) * 2.5;
-    } else {
-      handX = nearArmX + armSwing * 0.52;
-      handY = -17.5;
-    }
-    ctx.strokeStyle = a.outfit; ctx.lineWidth = 4.0;
-    ctx.beginPath(); ctx.moveTo(nearArmX, -26.5 - chestLift); ctx.lineTo(handX, handY); ctx.stroke();
-    ctx.fillStyle = a.skin;
-    ctx.beginPath(); ctx.arc(handX, handY, 2.2, 0, Math.PI * 2); ctx.fill();
-
-    if (a.carryCup && !isDesk && !isAlert) {
-      ctx.fillStyle = "#fcfaf5"; ctx.strokeStyle = "#b5a898"; ctx.lineWidth = 0.65;
-      drawRoundedRectPath(ctx, handX - 2.3, handY - 5.0, 4.8, 5.4, 1.3); ctx.fill(); ctx.stroke();
-      if (!reducedMotion) {
-        ctx.strokeStyle = "rgba(255, 252, 245, 0.72)"; ctx.lineWidth = 0.9;
-        const sw = Math.sin(simTime * 4 + a.ix) * 1.3;
-        ctx.beginPath(); ctx.moveTo(handX, handY - 5.8); ctx.quadraticCurveTo(handX + sw, handY - 9.5, handX - sw * 0.5, handY - 12.2); ctx.stroke();
-      }
-    } else if (a.heldProp === "questScroll" && !isDesk) {
-      ctx.fillStyle = "#fef3c7"; ctx.strokeStyle = "#b45309"; ctx.lineWidth = 0.7;
-      drawRoundedRectPath(ctx, handX - 2.2, handY - 4.8, 4.6, 6.2, 1.0); ctx.fill(); ctx.stroke();
-    }
-
-    // 5. Smooth Rounded Head, Expressive Blinking Face & Sculpted Hair/Hat (gentle drowsy nod when overflow-dozing)
-    const dozeNod = isScheduledDoze ? (1.9 + (reducedMotion ? 0 : Math.max(0, Math.sin(simTime * 1.15 + a.phaseOffset)) * 1.4)) : 0;
-    const headY = -37.5 - chestLift * 0.8 + dozeNod;
-    ctx.fillStyle = a.skin; ctx.fillRect(-2.2, -31.5 - chestLift, 4.4, 3.8);
-    ctx.strokeStyle = "rgba(90, 62, 44, 0.22)"; ctx.lineWidth = 0.78;
-    ctx.beginPath(); ctx.arc(0, headY, 8.8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-
-    if (a.coat === "ninja" && isFront) {
-      ctx.fillStyle = "#27293c";
-      ctx.beginPath(); ctx.arc(0, headY, 8.8, 0.1 * Math.PI, 0.9 * Math.PI); ctx.closePath(); ctx.fill();
-    }
-
-    drawColleagueHairAndHat(a, headY, isFront, flipX);
-
-    if (isFront) {
-      const eyeShift = flipX * 1.8;
-      // Crisp natural periodic eye blink (~every 3.6s)
-      const blinkCycle = (simTime + a.phaseOffset * 1.9) % 3.6;
-      const blink = isNap || (!reducedMotion && blinkCycle > 3.44 && blinkCycle < 3.57);
-      ctx.fillStyle = "#1f2430";
-      if (blink) {
-        ctx.strokeStyle = "#1f2430"; ctx.lineWidth = 1.15;
-        ctx.beginPath();
-        ctx.moveTo(eyeShift - 4.2, headY + 0.5); ctx.lineTo(eyeShift - 1.8, headY + 0.5);
-        ctx.moveTo(eyeShift + 1.6, headY + 0.5); ctx.lineTo(eyeShift + 4.0, headY + 0.5);
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.arc(eyeShift - 2.9, headY + 0.5, 1.3, 0, Math.PI * 2);
-        ctx.arc(eyeShift + 2.8, headY + 0.5, 1.3, 0, Math.PI * 2);
-        ctx.fill();
-        // Tiny warm specular eye catchlight
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(eyeShift - 3.3, headY - 0.1, 0.7, 0.7);
-        ctx.fillRect(eyeShift + 2.4, headY - 0.1, 0.7, 0.7);
-      }
-
-      ctx.fillStyle = "rgba(235, 132, 114, 0.28)";
-      ctx.beginPath();
-      ctx.ellipse(eyeShift - 4.9, headY + 2.8, 2.0, 1.15, 0, 0, Math.PI * 2);
-      ctx.ellipse(eyeShift + 4.7, headY + 2.8, 2.0, 1.15, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (a.beardKind === "mustache") {
-        ctx.fillStyle = a.hairColor;
-        ctx.beginPath();
-        ctx.ellipse(eyeShift - 1.6, headY + 3.2, 2.2, 1.0, -0.2, 0, Math.PI * 2);
-        ctx.ellipse(eyeShift + 1.6, headY + 3.2, 2.2, 1.0, 0.2, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (a.beardKind === "beard") {
-        ctx.fillStyle = a.hairColor;
-        ctx.beginPath(); ctx.arc(eyeShift, headY + 3.6, 4.4, 0, Math.PI); ctx.fill();
-      } else if (a.coat !== "ninja") {
-        ctx.strokeStyle = "#7a4e42"; ctx.lineWidth = 1.05;
-        ctx.beginPath(); ctx.arc(eyeShift, headY + 3.0, 1.9, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
-      }
-
-      if (a.eyeStyle === "glasses" || a.eyeStyle === "goldglasses") {
-        ctx.strokeStyle = a.eyeStyle === "goldglasses" ? "#c99a45" : "#1e293b"; ctx.lineWidth = 1.05;
-        ctx.strokeRect(eyeShift - 5.3, headY - 1.3, 4.3, 3.4);
-        ctx.strokeRect(eyeShift + 0.8, headY - 1.3, 4.3, 3.4);
-        ctx.beginPath(); ctx.moveTo(eyeShift - 1.0, headY + 0.3); ctx.lineTo(eyeShift + 0.8, headY + 0.3); ctx.stroke();
-      } else if (a.eyeStyle === "shades") {
-        ctx.fillStyle = "#0f172a";
-        drawRoundedRectPath(ctx, eyeShift - 5.4, headY - 1.4, 4.6, 3.3, 1.0); ctx.fill();
-        drawRoundedRectPath(ctx, eyeShift + 0.8, headY - 1.4, 4.6, 3.3, 1.0); ctx.fill();
-        ctx.strokeStyle = "#cbd5e1"; ctx.lineWidth = 0.8;
-        ctx.beginPath(); ctx.moveTo(eyeShift - 0.8, headY); ctx.lineTo(eyeShift + 0.8, headY); ctx.stroke();
-      }
-    }
-
-    // 6. Diegetic Micro-Status Indicators (Sleep moon, REAL-TASK-ONLY Red [!], ReverseQuest blue bulb)
-    const bobBadge = reducedMotion ? 0 : Math.sin(simTime * 3.8 + a.phaseOffset) * 2.0;
-    if (a.sleeping) {
-      const mx = 11, my = headY - 12 + bobBadge * 0.6;
-      ctx.fillStyle = "#1e293b"; ctx.beginPath(); ctx.arc(mx, my, 6.2, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#fde047"; ctx.beginPath(); ctx.arc(mx - 0.5, my, 3.6, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#1e293b"; ctx.beginPath(); ctx.arc(mx + 1.4, my - 1.0, 3.0, 0, Math.PI * 2); ctx.fill();
-    } else if (a.urgent) {
-      const pulse = 1 + Math.sin(simTime * 7.5) * 0.08;
-      ctx.save();
-      ctx.translate(0, headY - 21 + bobBadge);
-      ctx.scale(pulse, pulse);
-      ctx.fillStyle = "#ef4444"; ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.6;
-      drawRoundedRectPath(ctx, -9.5, -8.5, 19, 17, 6); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = "#ffffff";
-      ctx.font = '800 11px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("!", 0, 0.5);
-      ctx.restore();
-    } else if (a.reverseQuest && !bubblesByActor.has(a.id)) {
-      ctx.save();
-      ctx.translate(0, headY - 20 + bobBadge);
-      ctx.fillStyle = "#e0f2fe"; ctx.strokeStyle = "#0284c7"; ctx.lineWidth = 1.3;
-      ctx.beginPath(); ctx.arc(0, 0, 7.6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      drawVectorEmote(ctx, "idea", 0, 0, 10, simTime);
-      ctx.restore();
-    } else if ((isScheduledDoze || a.activity === "nap" || a.activity === "sleep") && !isWalking) {
-      drawFloatingZzz(10, headY - 10, a.phaseOffset, 0.90);
-    }
-
-    ctx.restore();
-
-    if (a.task && (a.task.status === "running" || a.priority === "task_running") && !a.urgent) {
-      const bw = 24, bx = base.x - bw * 0.5, by = base.y + 7;
-      ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
-      drawRoundedRectPath(ctx, bx - 1, by - 1, bw + 2, 4.5, 2.2); ctx.fill();
-      const prog = (simTime * 0.35 + a.phaseOffset) % 1;
-      ctx.fillStyle = "#38bdf8";
-      drawRoundedRectPath(ctx, bx, by, Math.max(5, bw * (0.28 + 0.62 * prog)), 2.5, 1.2); ctx.fill();
-    }
+    a.screenBox.rx = Math.max(15, 18 * cam.scale);
+    a.screenBox.ry = Math.max(22, 29 * cam.scale);
 
     if (isDesk) {
       drawSwivelChairAt(a.ix, a.iy, 0, true, false);
@@ -8506,13 +8116,78 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
   }
 
+  function drawOuterForeground() {
+    blitOuterTiles25D(ctx, outerCaches?.frontTiles, visMinX, visMaxX, visMinY, visMaxY);
+  }
+
   function drawWorldParticles() {
     const isStormFog = townState.weather === "storm_fog";
+    const extClip = (outerWallStyle.allowNorthWeather || outerWallStyle.allowWestWeather)
+      ? getExteriorClipPoly25D(outerPlacement, OUTER_RENDER_RECT, 4)
+      : null;
     let fogStamp;
+
+    // Pass 1: Outdoor perimeter weather particles (strictly clipped to exterior — NEVER falls indoors!)
+    if (extClip) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(extClip[0].x, extClip[0].y);
+      for (let k = 1; k < extClip.length; k++) ctx.lineTo(extClip[k].x, extClip[k].y);
+      ctx.closePath();
+      ctx.clip();
+
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        const base = i * PARTICLE_STRIDE;
+        const maxLife = particles[base + 5];
+        if (maxLife <= 0) continue;
+        const kind = particles[base + 7];
+        if (kind >= PK_CONFETTI_0) continue;
+        const x = particles[base];
+        const y = particles[base + 1];
+        const size = particles[base + 6];
+        const pad = size * 3 + 12;
+        if (x + pad < visMinX || x - pad > visMaxX || y + pad < visMinY || y - pad > visMaxY) continue;
+        const t = particles[base + 4] / maxLife;
+        const alpha = t < 0.15 ? t / 0.15 : t > 0.75 ? (1 - t) / 0.25 : 1;
+
+        if (kind === PK_PETAL) {
+          ctx.fillStyle = (i & 1) === 0
+            ? `rgba(255, 212, 226, ${(alpha * 0.82).toFixed(2)})`
+            : `rgba(255, 178, 204, ${(alpha * 0.76).toFixed(2)})`;
+          ctx.beginPath(); ctx.ellipse(x, y, size, size * 0.54, simTime * 2 + i, 0, Math.PI * 2); ctx.fill();
+        } else if (kind === PK_LEAF) {
+          ctx.fillStyle = `rgba(134, 190, 122, ${(alpha * 0.78).toFixed(2)})`;
+          ctx.beginPath(); ctx.ellipse(x, y, size * 1.12, size * 0.48, simTime * 1.9 + i, 0, Math.PI * 2); ctx.fill();
+        } else if (kind === PK_SNOW) {
+          ctx.fillStyle = `rgba(250, 253, 255, ${(alpha * 0.78).toFixed(2)})`;
+          ctx.beginPath(); ctx.arc(x, y, size, 0, Math.PI * 2); ctx.fill();
+        } else if (kind === PK_FOG) {
+          if (fogStamp === undefined) {
+            fogStamp = isStormFog ? stamps.stormMistVeil : stamps.mistVeil;
+          }
+          if (fogStamp) {
+            ctx.save();
+            ctx.globalAlpha = alpha * (isStormFog ? 0.26 : 0.18);
+            ctx.drawImage(fogStamp, x - size * 2.6, y - size * 1.0, size * 5.2, size * 2.0);
+            ctx.restore();
+          } else {
+            ctx.fillStyle = isStormFog
+              ? `rgba(166, 156, 196, ${(alpha * 0.13).toFixed(2)})`
+              : `rgba(222, 232, 240, ${(alpha * 0.11).toFixed(2)})`;
+            ctx.beginPath(); ctx.ellipse(x, y, size * 2.4, size * 0.9, 0, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    // Pass 2: Celebration confetti & fireworks (unclipped in all modes!)
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const base = i * PARTICLE_STRIDE;
       const maxLife = particles[base + 5];
       if (maxLife <= 0) continue;
+      const kind = particles[base + 7];
+      if (kind < PK_CONFETTI_0) continue;
       const x = particles[base];
       const y = particles[base + 1];
       const size = particles[base + 6];
@@ -8520,44 +8195,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
       if (x + pad < visMinX || x - pad > visMaxX || y + pad < visMinY || y - pad > visMaxY) continue;
       const t = particles[base + 4] / maxLife;
       const alpha = t < 0.15 ? t / 0.15 : t > 0.75 ? (1 - t) / 0.25 : 1;
-      const kind = particles[base + 7];
-
-      if (kind === PK_PETAL) {
-        ctx.fillStyle = (i & 1) === 0
-          ? `rgba(255, 212, 226, ${(alpha * 0.82).toFixed(2)})`
-          : `rgba(255, 178, 204, ${(alpha * 0.76).toFixed(2)})`;
-        ctx.beginPath(); ctx.ellipse(x, y, size, size * 0.54, simTime * 2 + i, 0, Math.PI * 2); ctx.fill();
-      } else if (kind === PK_LEAF) {
-        ctx.fillStyle = `rgba(134, 190, 122, ${(alpha * 0.78).toFixed(2)})`;
-        ctx.beginPath(); ctx.ellipse(x, y, size * 1.12, size * 0.48, simTime * 1.9 + i, 0, Math.PI * 2); ctx.fill();
-      } else if (kind === PK_SNOW) {
-        ctx.fillStyle = `rgba(250, 253, 255, ${(alpha * 0.78).toFixed(2)})`;
-        ctx.beginPath(); ctx.arc(x, y, size, 0, Math.PI * 2); ctx.fill();
-      } else if (kind === PK_FOG) {
-        if (fogStamp === undefined) {
-          fogStamp = isStormFog ? stamps.stormMistVeil : stamps.mistVeil;
-        }
-        if (fogStamp) {
-          ctx.save();
-          ctx.globalAlpha = alpha * (isStormFog ? 0.26 : 0.18);
-          ctx.drawImage(fogStamp, x - size * 2.6, y - size * 1.0, size * 5.2, size * 2.0);
-          ctx.restore();
-        } else {
-          ctx.fillStyle = isStormFog
-            ? `rgba(166, 156, 196, ${(alpha * 0.13).toFixed(2)})`
-            : `rgba(222, 232, 240, ${(alpha * 0.11).toFixed(2)})`;
-          ctx.beginPath(); ctx.ellipse(x, y, size * 2.4, size * 0.9, 0, 0, Math.PI * 2); ctx.fill();
-        }
-      } else if (kind >= PK_CONFETTI_0) {
-        const col = CONFETTI_COLORS[(kind - PK_CONFETTI_0) % CONFETTI_COLORS.length];
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(simTime * 5 + i);
-        ctx.globalAlpha = clamp(alpha, 0, 1);
-        ctx.fillStyle = col;
-        ctx.fillRect(-size * 0.5, -size * 0.35, size, size * 0.7);
-        ctx.restore();
-      }
+      const col = CONFETTI_COLORS[(kind - PK_CONFETTI_0) % CONFETTI_COLORS.length];
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(simTime * 5 + i);
+      ctx.globalAlpha = clamp(alpha, 0, 1);
+      ctx.fillStyle = col;
+      ctx.fillRect(-size * 0.5, -size * 0.35, size, size * 0.7);
+      ctx.restore();
     }
   }
 
@@ -8604,8 +8249,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function drawEdgePointer(ex, ey, angle, actor, isDarkUI) {
-    const isUrgent = actor.urgent;
-    const label = isUrgent ? `[!] ${actor.shortName || actor.name}` : `💡 ${actor.shortName || actor.name}`;
+    const label = `[!] ${actor.shortName || actor.name}`;
     ctx.font = '650 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
     const tw = Math.ceil(measureTextWidthCached(label));
     const pw = tw + 20;
@@ -8615,7 +8259,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     const tipX = ex + Math.cos(angle) * (pw * 0.5 + 8);
     const tipY = ey + Math.sin(angle) * (ph * 0.5 + 8);
-    ctx.fillStyle = isUrgent ? "#ef4444" : "#0284c7";
+    ctx.fillStyle = "#ef4444";
     ctx.beginPath();
     ctx.moveTo(tipX, tipY);
     ctx.lineTo(tipX - Math.cos(angle - 0.55) * 8.5, tipY - Math.sin(angle - 0.55) * 8.5);
@@ -8624,15 +8268,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     drawSoftPillShadow(rx, ry, pw, ph, 13, isDarkUI);
     drawRoundedRectPath(ctx, rx, ry, pw, ph, 13);
-    ctx.fillStyle = isUrgent
-      ? (isDarkUI ? "rgba(127, 29, 29, 0.94)" : "rgba(254, 242, 242, 0.96)")
-      : (isDarkUI ? "rgba(12, 74, 110, 0.92)" : "rgba(240, 249, 255, 0.96)");
+    ctx.fillStyle = isDarkUI ? "rgba(127, 29, 29, 0.94)" : "rgba(254, 242, 242, 0.96)";
     ctx.fill();
-    ctx.strokeStyle = isUrgent ? "#ef4444" : "#38bdf8";
+    ctx.strokeStyle = "#ef4444";
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    ctx.fillStyle = isUrgent ? (isDarkUI ? "#fecaca" : "#b91c1c") : (isDarkUI ? "#bae6fd" : "#0369a1");
+    ctx.fillStyle = isDarkUI ? "#fecaca" : "#b91c1c";
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillText(label, ex, ey + 0.5);
 
@@ -8661,13 +8303,18 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     for (const a of actors.values()) {
       const restBed = getActorRestingBed(a);
-      const headSc = restBed
-        ? isoToScreen(restBed.pillow.ix, restBed.pillow.iy, 1.08)
-        : isoToScreen(a.ix, a.iy, 1.65);
+      let headSc;
+      if (restBed) {
+        headSc = isoToScreen(restBed.pillow.ix, restBed.pillow.iy, 1.08);
+      } else {
+        const seatKind = getActorSeatKind(a);
+        const seatBase = getActorSeatIsoCoords(a, seatKind);
+        headSc = worldToScreen(seatBase.x, seatBase.y - 68);
+      }
       const onScreen = headSc.x >= 18 && headSc.x <= vpW - 18 && headSc.y >= 18 && headSc.y <= vpH - 12;
 
       if (!onScreen) {
-        if (a.urgent || a.reverseQuest) {
+        if (a.urgent) {
           const cx = vpW * 0.5, cy = vpH * 0.5;
           const dx = headSc.x - cx, dy = headSc.y - cy;
           const mx = 58, my = stripMode ? 22 : 56;
@@ -8684,7 +8331,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         bubbleCandidatesScratch.push({
           actor: a,
           anchorX: headSc.x,
-          anchorY: headSc.y - 12,
+          anchorY: headSc.y - 20,
           style: "shout",
           text: b?.text || (a.task?.title ? `需要确认：${a.task.title.slice(0, 12)}` : "需要你确认一下！"),
           emote: "alert",
@@ -8880,17 +8527,38 @@ export function createOfficeEngine25D(canvas, options = {}) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = "source-over";
-    drawStudioBackdrop();
+    if (!outerCaches?.backTiles || stripMode) {
+      drawStudioBackdrop();
+    } else {
+      ctx.fillStyle = rgbStr(lit.bgMid);
+      ctx.fillRect(0, 0, canvasCssW, canvasCssH);
+    }
 
     ctx.save();
     ctx.translate(cam.x, cam.y);
     ctx.scale(cam.scale, cam.scale);
+
+    if (outerWallStyle.allowNorthWeather || outerWallStyle.allowWestWeather) {
+      drawFullBleedExterior25D(ctx, {
+        placement: outerPlacement,
+        geo,
+        lit,
+        stamps,
+        townState,
+        simTime,
+        reducedMotion,
+        lightningFlash,
+        extWeatherPool,
+        bokehDots,
+      });
+    }
 
     drawFloorAndPlinth();
     drawBackGlassWalls();
     drawDragAssignGuide(nowMs);
     collectAndDrawDepthSortedScene();
     drawBrassPendants();
+    drawOuterForeground();
     drawDustMotes();
     drawWorldParticles();
 
@@ -9162,6 +8830,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
   }
 
+  function getIdleCanvasCursor() {
+    return stripMode ? "grab" : "default";
+  }
+
+  function syncCanvasCursor() {
+    if (canvas.style) {
+      canvas.style.cursor = hoveredHit ? "pointer" : getIdleCanvasCursor();
+    }
+  }
+
   function onCanvasPointerMove(e) {
     const rect = camera.getViewportRect();
     lastPointerLocal = {
@@ -9176,16 +8854,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const prevKey = hoveredHit ? `${hoveredHit.kind}:${hoveredHit.id}` : "";
     const nextKey = hit ? `${hit.kind}:${hit.id}` : "";
     hoveredHit = hit;
-    if (canvas.style) canvas.style.cursor = hoveredHit ? "pointer" : "grab";
+    syncCanvasCursor();
     if (prevKey !== nextKey) callbacks.onHoverChange?.(toHoverTarget(hoveredHit));
   }
 
   function onCanvasPointerLeave() {
     if (hoveredHit) {
       hoveredHit = null;
-      if (canvas.style) canvas.style.cursor = "";
       callbacks.onHoverChange?.(null);
     }
+    syncCanvasCursor();
   }
 
   // ============================================================================
@@ -9199,12 +8877,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const wp = restBed
       ? isoToWorld(restBed.sleep.ix, restBed.sleep.iy, 0.45)
       : isoToWorld(a.ix, a.iy, 0.55);
-    const base = computeOverviewScale();
+    const rect = camera.getViewportRect();
+    const effMin = getEffectiveCameraMinScale();
+    const base = computeOverviewScale(rect);
     const maxFly = Math.max(2.35, cameraScaleMax * 0.92);
-    const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, base * 1.36), 0.85, maxFly);
+    const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, base * 1.36), Math.max(effMin, 0.85), maxFly);
     camera.flyTo(wp.x, wp.y, targetScale, {
       duration: 340,
-      minScale: cameraScaleMin,
+      minScale: effMin,
       maxScale: cameraScaleMax,
     });
   }
@@ -9214,12 +8894,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (!z) return;
     const ip = floorGridToIso(z.centerX, z.centerY, ISO_COLS, ISO_ROWS);
     const wp = isoToWorld(ip.ix, ip.iy, 0.45);
-    const base = computeOverviewScale();
+    const rect = camera.getViewportRect();
+    const effMin = getEffectiveCameraMinScale();
+    const base = computeOverviewScale(rect);
     const maxFly = Math.max(2.25, cameraScaleMax * 0.88);
-    const targetScale = stripMode ? cam.scale : clamp(base * 1.32, 0.82, maxFly);
+    const targetScale = stripMode ? cam.scale : clamp(base * 1.32, Math.max(effMin, 0.82), maxFly);
     camera.flyTo(wp.x, wp.y, targetScale, {
       duration: 340,
-      minScale: cameraScaleMin,
+      minScale: effMin,
       maxScale: cameraScaleMax,
     });
   }
@@ -9236,13 +8918,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     const ip = floorGridToIso(preset.gx, preset.gy, ISO_COLS, ISO_ROWS);
     const wp = isoToWorld(ip.ix, ip.iy, 0.45);
-    const base = computeOverviewScale();
+    const rect = camera.getViewportRect();
+    const effMin = getEffectiveCameraMinScale();
+    const base = computeOverviewScale(rect);
     const zoomFactor = preset.zoom ? Math.max(1.15, preset.zoom * 0.9) : 1.32;
     const maxFly = Math.max(2.35, cameraScaleMax * 0.92);
-    const targetScale = clamp(base * zoomFactor, 0.78, maxFly);
+    const targetScale = clamp(base * zoomFactor, Math.max(effMin, 0.78), maxFly);
     camera.flyTo(wp.x, wp.y, targetScale, {
       duration: 360,
-      minScale: cameraScaleMin,
+      minScale: effMin,
       maxScale: cameraScaleMax,
     });
   }
@@ -9253,24 +8937,25 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const vh = rect?.height || canvasCssH || 720;
     if (vw < 20 || vh < 20) return;
 
+    const limits = syncCameraScaleLimits({ width: vw, height: vh });
+    const effMin = getEffectiveCameraMinScale();
+
     if (stripMode) {
-      const scale = clamp(vh / 205, 0.66, 1.48);
-      applyCameraScaleLimits(scale * 0.78, Math.max(2.0, scale * 1.75));
-      camera.flyTo(DIORAMA_BOUNDS.centerX, WORLD_BOUNDS.centerY + 14, scale, {
+      camera.flyTo(DIORAMA_BOUNDS.centerX, WORLD_BOUNDS.centerY + 14, limits.fitScale, {
         instant: !animate,
         duration: 280,
-        minScale: cameraScaleMin,
+        minScale: effMin,
         maxScale: cameraScaleMax,
       });
       return;
     }
 
-    const fitScale = computeOverviewScale(rect);
-    applyCameraScaleLimits(Math.min(0.42, fitScale * 0.58), Math.max(2.6, fitScale * 2.1));
-    camera.flyTo(DIORAMA_BOUNDS.centerX, DIORAMA_BOUNDS.centerY - 10, fitScale, {
+    const fitScale = Math.max(effMin, limits.fitScale);
+    const isInterior = outerPlacement && !outerPlacement.northExterior && !outerPlacement.westExterior;
+    camera.flyTo(DIORAMA_BOUNDS.centerX, DIORAMA_BOUNDS.centerY + (isInterior ? 2 : -8), fitScale, {
       instant: !animate,
       duration: 320,
-      minScale: cameraScaleMin,
+      minScale: effMin,
       maxScale: cameraScaleMax,
     });
   }
@@ -9289,9 +8974,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
       return;
     }
 
-    const targetZoom = clamp(rawZoom, cameraScaleMin, cameraScaleMax);
+    const rect = camera.getViewportRect(true);
+    if (rect && rect.width > 0 && rect.height > 0) {
+      syncCameraScaleLimits(rect);
+    }
+    const effMin = getEffectiveCameraMinScale();
+    const targetZoom = clamp(rawZoom, effMin, cameraScaleMax);
     const duration = Number.isFinite(opts?.duration) ? Math.max(0, opts.duration) : 460;
-    const rect = camera.getViewportRect();
 
     if (rect && rect.width > 0 && rect.height > 0) {
       const cxVp = rect.width * 0.5;
@@ -9304,7 +8993,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         centerY: cyVp,
         duration,
         instant: !animate,
-        minScale: cameraScaleMin,
+        minScale: effMin,
         maxScale: cameraScaleMax,
       });
       return;
@@ -9397,11 +9086,25 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     camera.measureViewportRect();
 
+    const desiredOuterScale = Math.min(2, Math.max(1.25, dpr || 1));
+    if (geo && lastOuterCacheScale > 0 && Math.abs(desiredOuterScale - lastOuterCacheScale) > 0.01) {
+      rebuildOuterLayerCaches();
+    }
+
     if (needsInitialCamera) {
       resetCamera(false);
     } else if (prevW > 0 && prevH > 0) {
+      syncCameraScaleLimits({ width: w, height: h });
       cam.x += (w - prevW) * 0.5;
       cam.y += (h - prevH) * 0.5;
+      const effMin = getEffectiveCameraMinScale();
+      if (!stripMode && cam.scale < effMin) {
+        const worldCx = (w * 0.5 - cam.x) / (cam.scale || 1);
+        const worldCy = (h * 0.5 - cam.y) / (cam.scale || 1);
+        cam.scale = effMin;
+        cam.x = w * 0.5 - worldCx * cam.scale;
+        cam.y = h * 0.5 - worldCy * cam.scale;
+      }
       camera.clampToBounds();
     }
   }
@@ -9449,6 +9152,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   if (typeof canvas.addEventListener === "function") {
     camera.attach(canvas);
+    syncCanvasCursor();
     canvas.addEventListener("click", onCanvasClick);
     canvas.addEventListener("pointermove", onCanvasPointerMove, { passive: true });
     canvas.addEventListener("pointerleave", onCanvasPointerLeave);
@@ -9474,6 +9178,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     activeScripts.length = 0;
     camera.detach();
+    if (canvas.style) canvas.style.cursor = "";
     if (typeof canvas.removeEventListener === "function") {
       canvas.removeEventListener("click", onCanvasClick);
       canvas.removeEventListener("pointermove", onCanvasPointerMove);
@@ -9556,6 +9261,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const next = Boolean(enabled);
       if (next === stripMode) return;
       stripMode = next;
+      camera.resetInteraction();
+      syncCanvasCursor();
       resetCamera(false);
       emitViewportSummaryNow();
     },
@@ -9597,6 +9304,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
         layoutSeed: layout.layoutSeed,
         archetypeId: layout.archetypeId,
         themeId: layout.themeId,
+        outerPlacementMode: outerPlacement.mode,
+        outerPlacementLabel: outerPlacement.label,
         townHour: townState.townHour,
         townDay: townState.townDay,
         dayPhase: townState.dayPhase,

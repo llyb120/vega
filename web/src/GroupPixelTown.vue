@@ -24,7 +24,9 @@ import { groupMapUserKey } from "./group-map-pref.js";
 import {
   DEFAULT_OFFICE_STYLE,
   createOfficeStyleController,
+  loadOffice3dViewLocked,
   normalizeOfficeStyle,
+  saveOffice3dViewLocked,
 } from "./town-stage-pref.js";
 import {
   OFFICE_CAMERA_PRESETS,
@@ -95,6 +97,7 @@ const activeEngineStyle = ref(initialStyle);
 const webglUnavailable = ref(false);
 
 const activePreset = ref("overview");
+const view3dLocked = ref(loadOffice3dViewLocked(props.user));
 
 // Low-frequency UI state (NEVER 60fps Canvas/WebGL coordinates!)
 const snapshot = shallowRef(null);
@@ -709,7 +712,10 @@ async function mountOfficeEngine(targetStyle) {
     if (resolved === "3d") {
       if (!stageHost3d.value) return;
       try {
-        engine = factory(stageHost3d.value, options);
+        engine = factory(stageHost3d.value, {
+          ...options,
+          initialViewLocked: view3dLocked.value,
+        });
       } catch {
         // Runtime WebGL context creation failure -> seamless fallback to 2.5D
         webglUnavailable.value = true;
@@ -763,6 +769,15 @@ function selectOfficeStyle(style) {
   if (normalized === activeEngineStyle.value && engine) return;
   preFocusCamera = null;
   void mountOfficeEngine(normalized);
+}
+
+function toggle3dViewLock() {
+  const next = !view3dLocked.value;
+  view3dLocked.value = next;
+  saveOffice3dViewLocked(props.user, next);
+  if (activeEngineStyle.value === "3d") {
+    engine?.setViewLocked?.(next);
+  }
 }
 
 async function updateTownSetting(patch) {
@@ -836,12 +851,6 @@ function sameNpcTask(a, b) {
   );
 }
 
-function sameReverseQuest(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.id === b.id;
-}
-
 function forwardBubbleDeduped(bubble, groupId) {
   if (!bubble || !bubble.actorId) return;
   const bid = bubble.id ? String(bubble.id) : "";
@@ -883,7 +892,6 @@ function mergeNpcIntents(intents) {
       continue;
     }
     const nextTask = intent.task !== undefined ? (intent.task || undefined) : cur.task;
-    const nextRq = intent.reverseQuest !== undefined ? (intent.reverseQuest || undefined) : cur.reverseQuest;
     const nextRest = intent.restState !== undefined ? (intent.restState || "none") : (cur.restState || "none");
     const nextBed = intent.bedId !== undefined ? (intent.bedId || null) : (cur.bedId || null);
     const nextWake = intent.wakeOverrideUntil !== undefined ? (intent.wakeOverrideUntil || null) : (cur.wakeOverrideUntil || null);
@@ -893,7 +901,6 @@ function mergeNpcIntents(intents) {
       || (cur.bedId || null) !== nextBed
       || (cur.wakeOverrideUntil || null) !== nextWake
       || (intent.task !== undefined && !sameNpcTask(cur.task, nextTask))
-      || (intent.reverseQuest !== undefined && !sameReverseQuest(cur.reverseQuest, nextRq))
       || (selId === intent.employeeId && (
         cur.zone !== intent.zone
         || cur.activity !== intent.activity
@@ -927,7 +934,6 @@ function mergeNpcIntents(intents) {
         companionId: intent.companionId,
         ...(intent.moodWeather ? { moodWeather: intent.moodWeather } : {}),
         ...(intent.task !== undefined ? { task: intent.task || undefined } : {}),
-        ...(intent.reverseQuest !== undefined ? { reverseQuest: intent.reverseQuest || undefined } : {}),
         ...(intent.restState !== undefined ? { restState: intent.restState || "none" } : {}),
         ...(intent.bedId !== undefined ? { bedId: intent.bedId || null } : {}),
         ...(intent.wakeOverrideUntil !== undefined ? { wakeOverrideUntil: intent.wakeOverrideUntil || null } : {}),
@@ -1128,6 +1134,11 @@ watch(() => props.officeStyle, (nextPropStyle) => {
 });
 
 watch(() => groupMapUserKey(props.user), () => {
+  const nextLocked = loadOffice3dViewLocked(props.user);
+  view3dLocked.value = nextLocked;
+  if (activeEngineStyle.value === "3d") {
+    engine?.setViewLocked?.(nextLocked);
+  }
   if (normalizeOfficeStyle(props.officeStyle, null)) return;
   const synced = officeStylePref.syncUser(props.user);
   if (synced !== requestedStyle.value) {
@@ -1307,6 +1318,21 @@ defineExpose({ openNpcDrawer });
             {{ opt.shortLabel }}
           </button>
         </div>
+
+        <!-- 3D View Lock Toggle (ONLY visible in 3D mode; locks orbit/pan while keeping zoom enabled) -->
+        <button
+          v-if="activeEngineStyle === '3d'"
+          type="button"
+          class="glass-pill view-lock-pill"
+          :class="{ active: view3dLocked }"
+          :aria-pressed="view3dLocked"
+          :aria-label="view3dLocked ? '解锁 3D 视角' : '锁定 3D 视角'"
+          title="锁定/解锁 3D 视角旋转与拖动（仍可缩放）"
+          @click="toggle3dViewLock"
+        >
+          <Icon name="lock" :size="13" />
+          <span class="hide-sm">{{ view3dLocked ? "已锁视角" : "锁定视角" }}</span>
+        </button>
 
         <!-- Compact Camera Preset Pills (hidden on narrow < 1120px viewports) -->
         <div class="glass-seg preset-switcher hide-narrow" role="group" aria-label="快捷镜头">
@@ -1840,6 +1866,12 @@ button.glass-pill.active {
   padding: 0 9px;
   font-size: 11.5px;
   font-weight: 500;
+}
+.view-lock-pill {
+  padding: 0 11px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .wake-all-pill {
   padding: 0 11px;

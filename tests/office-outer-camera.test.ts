@@ -1,0 +1,697 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  OFFICE_ARCHETYPE_IDS,
+  OFFICE_THEME_IDS,
+  generateOfficeLayout,
+} from "../shared/office-layout";
+import {
+  OUTER_PLACEMENT_MODES,
+  getOuterWallStyle,
+  resolveOuterPlacement,
+} from "../web/src/office-outer-plan.js";
+import {
+  OFFICE_3D_VIEW_LOCK_PREF_PREFIX,
+  loadOffice3dViewLocked,
+  saveOffice3dViewLocked,
+} from "../web/src/town-stage-pref.js";
+import { createMapCamera } from "../web/src/use-map-camera.js";
+
+const OUTER_RECT = { minX: -742, maxX: 1098, minY: -406, maxY: 794 }; // 1840 x 1200
+const FOCUS_RECT = { minX: -340, maxX: 730, minY: -80, maxY: 480 };
+
+interface ListenerMap {
+  [type: string]: Array<(ev: any) => void>;
+}
+
+function createMockTarget() {
+  const listeners: ListenerMap = {};
+  return {
+    addEventListener(type: string, fn: (ev: any) => void) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    },
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      if (!listeners[type]) return;
+      listeners[type] = listeners[type].filter((cb) => cb !== fn);
+    },
+    dispatch(type: string, ev: any = {}) {
+      for (const fn of [...(listeners[type] || [])]) fn(ev);
+    },
+  };
+}
+
+function createMockViewport(width: number, height: number) {
+  let w = width;
+  let h = height;
+  const target = createMockTarget();
+  return {
+    ...target,
+    setSize(nextW: number, nextH: number) {
+      w = nextW;
+      h = nextH;
+    },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: w, height: h };
+    },
+    setPointerCapture() {},
+    hasPointerCapture() {
+      return false;
+    },
+    releasePointerCapture() {},
+  };
+}
+
+function assertZeroVoid(
+  vis: { minX: number; maxX: number; minY: number; maxY: number },
+  outer: { minX: number; maxX: number; minY: number; maxY: number },
+  label: string,
+) {
+  const eps = 1e-4;
+  assert.ok(vis.minX >= outer.minX - eps, `${label}: vis.minX (${vis.minX}) < outer.minX (${outer.minX})`);
+  assert.ok(vis.maxX <= outer.maxX + eps, `${label}: vis.maxX (${vis.maxX}) > outer.maxX (${outer.maxX})`);
+  assert.ok(vis.minY >= outer.minY - eps, `${label}: vis.minY (${vis.minY}) < outer.minY (${outer.minY})`);
+  assert.ok(vis.maxY <= outer.maxY + eps, `${label}: vis.maxY (${vis.maxY}) > outer.maxY (${outer.maxY})`);
+}
+
+// ---------------------------------------------------------------------------
+// 1. office-outer-plan.js tests
+// ---------------------------------------------------------------------------
+
+test("resolveOuterPlacement determinism, frozen return, labels, and wall styles", () => {
+  assert.deepEqual([...OUTER_PLACEMENT_MODES], ["interior", "north_edge", "nw_corner"]);
+  assert.equal(Object.isFrozen(OUTER_PLACEMENT_MODES), true);
+
+  const layout = generateOfficeLayout("grp_outer_det", 0, 6);
+  const p1 = resolveOuterPlacement(layout);
+  const p2 = resolveOuterPlacement(layout);
+  assert.deepEqual(p1, p2, "resolveOuterPlacement must be 100% deterministic");
+  assert.equal(Object.isFrozen(p1), true, "placement object must be frozen");
+  assert.equal(Object.isFrozen(p1.variants), true, "variants object must be frozen");
+  assert.equal(p1.seed, layout.seedHash >>> 0);
+  assert.equal(p1.themeId, layout.themeId);
+  assert.equal(p1.exteriorView, layout.exteriorView);
+  assert.equal(p1.eastInterior, true);
+  assert.equal(p1.southInterior, true);
+
+  for (const key of ["north", "west", "east", "south", "seNotch"] as const) {
+    const v = p1.variants[key];
+    assert.ok(Number.isInteger(v) && v >= 0 && v <= 3, `variant.${key} must be in 0..3, got ${v}`);
+  }
+
+  // Fallback hashing when seedHash is omitted
+  const fb1 = resolveOuterPlacement({ groupId: "fallback_grp", layoutSeed: 0 });
+  const fb2 = resolveOuterPlacement({ groupId: "fallback_grp", layoutSeed: 0 });
+  assert.deepEqual(fb1, fb2);
+  assert.equal(fb1.themeId, "nordic");
+  assert.equal(fb1.exteriorView, "city");
+  assert.ok(OUTER_PLACEMENT_MODES.includes(fb1.mode));
+
+  // Verify exact flags, labels & getOuterWallStyle for every placement mode
+  const expected: Record<
+    string,
+    {
+      label: string;
+      northExterior: boolean;
+      westExterior: boolean;
+      wallNorth: string;
+      wallWest: string;
+    }
+  > = {
+    interior: {
+      label: "中庭大平层",
+      northExterior: false,
+      westExterior: false,
+      wallNorth: "interior_partition",
+      wallWest: "interior_partition",
+    },
+    north_edge: {
+      label: "北向临窗翼",
+      northExterior: true,
+      westExterior: false,
+      wallNorth: "exterior",
+      wallWest: "interior_partition",
+    },
+    nw_corner: {
+      label: "西北转角套件",
+      northExterior: true,
+      westExterior: true,
+      wallNorth: "exterior",
+      wallWest: "exterior",
+    },
+  };
+
+  for (const mode of OUTER_PLACEMENT_MODES) {
+    const p = resolveOuterPlacement({ ...layout, outerPlacementMode: mode });
+    const exp = expected[mode];
+    assert.equal(p.mode, mode);
+    assert.equal(p.label, exp.label);
+    assert.equal(p.northExterior, exp.northExterior);
+    assert.equal(p.westExterior, exp.westExterior);
+    assert.equal(p.eastInterior, true);
+    assert.equal(p.southInterior, true);
+    assert.deepEqual(p.variants, p1.variants, "override mode should keep deterministic variants");
+
+    const ws = getOuterWallStyle(p);
+    assert.deepEqual(ws, {
+      north: exp.wallNorth,
+      west: exp.wallWest,
+      allowNorthWeather: exp.northExterior,
+      allowWestWeather: exp.westExterior,
+    });
+  }
+});
+
+test("resolveOuterPlacement distributes across all 3 modes for all 4 themes & 4 archetypes independently", () => {
+  const byTheme = new Map<string, Set<string>>();
+  const byArchetype = new Map<string, Set<string>>();
+  const modeCounts: Record<string, number> = { interior: 0, north_edge: 0, nw_corner: 0 };
+
+  for (let i = 0; i < 600; i++) {
+    const layout = generateOfficeLayout(`dist_group_${i}`, 0, 4);
+    const p = resolveOuterPlacement(layout);
+    modeCounts[p.mode]++;
+    if (!byTheme.has(layout.themeId)) byTheme.set(layout.themeId, new Set());
+    byTheme.get(layout.themeId)!.add(p.mode);
+    if (!byArchetype.has(layout.archetypeId)) byArchetype.set(layout.archetypeId, new Set());
+    byArchetype.get(layout.archetypeId)!.add(p.mode);
+  }
+
+  for (const mode of OUTER_PLACEMENT_MODES) {
+    assert.ok(modeCounts[mode] > 120, `mode ${mode} should occur broadly across 600 groups, got ${modeCounts[mode]}`);
+  }
+  for (const theme of OFFICE_THEME_IDS) {
+    assert.equal(byTheme.get(theme)?.size, 3, `theme ${theme} must reach all 3 outer placement modes`);
+  }
+  for (const arch of OFFICE_ARCHETYPE_IDS) {
+    assert.equal(byArchetype.get(arch)?.size, 3, `archetype ${arch} must reach all 3 outer placement modes`);
+  }
+});
+
+test("resolveOuterPlacement respects layout.outerPlacementMode and globalThis.__VEGA_OUTER_MODE__ override precedence", () => {
+  const g = globalThis as Record<string, unknown>;
+  const prev = g.__VEGA_OUTER_MODE__;
+  try {
+    const layout = generateOfficeLayout("override_grp", 0, 4);
+    const natural = resolveOuterPlacement(layout);
+
+    // Invalid global override is ignored
+    g.__VEGA_OUTER_MODE__ = "invalid_mode";
+    assert.equal(resolveOuterPlacement(layout).mode, natural.mode);
+
+    // Valid global override takes effect
+    g.__VEGA_OUTER_MODE__ = "nw_corner";
+    assert.equal(resolveOuterPlacement(layout).mode, "nw_corner");
+    assert.equal(resolveOuterPlacement(layout).westExterior, true);
+
+    // Explicit layout.outerPlacementMode overrides globalThis.__VEGA_OUTER_MODE__
+    const explicit = resolveOuterPlacement({ ...layout, outerPlacementMode: "interior" });
+    assert.equal(explicit.mode, "interior");
+    assert.equal(explicit.northExterior, false);
+    assert.equal(explicit.westExterior, false);
+  } finally {
+    if (prev === undefined) delete g.__VEGA_OUTER_MODE__;
+    else g.__VEGA_OUTER_MODE__ = prev;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. use-map-camera.js dual-bounds + cover-minScale + elasticGive: 0 tests
+// ---------------------------------------------------------------------------
+
+test("createMapCamera with enforceCoverMinScale + getFocusBounds guarantees zero void across all aspect ratios", () => {
+  const viewports: Array<{ name: string; w: number; h: number }> = [
+    { name: "16:9", w: 1440, h: 810 },
+    { name: "21:9", w: 1680, h: 720 },
+    { name: "4:3", w: 1024, h: 768 },
+    { name: "1:1", w: 800, h: 800 },
+    { name: "portrait", w: 390, h: 844 },
+  ];
+
+  const outerW = OUTER_RECT.maxX - OUTER_RECT.minX;
+  const outerH = OUTER_RECT.maxY - OUTER_RECT.minY;
+
+  for (const vp of viewports) {
+    const el = createMockViewport(vp.w, vp.h);
+    const camera = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      flyMinScale: 0.42,
+      flyMaxScale: 3.4,
+      elasticGive: 0,
+      enforceCoverMinScale: true,
+      getWorldBounds: () => OUTER_RECT,
+      getFocusBounds: () => FOCUS_RECT,
+    });
+    camera.attach(el as any);
+    camera.measureViewportRect();
+
+    const expectedCover = Math.max(0.42, vp.w / outerW, vp.h / outerH);
+    assert.ok(
+      Math.abs(camera.getEffectiveMinScale() - expectedCover) < 1e-9,
+      `${vp.name}: getEffectiveMinScale mismatch`,
+    );
+
+    // Extreme zoom-out attempts via flyTo, zoomBy, setScale, setTransform, wheel
+    camera.flyTo(178, 194, 0.1, { instant: true });
+    assert.ok(camera.cam.scale >= expectedCover - 1e-9, `${vp.name}: flyTo violated cover minScale`);
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `${vp.name} after flyTo(0.1)`);
+
+    camera.zoomBy(0.05);
+    assert.ok(camera.cam.scale >= expectedCover - 1e-9, `${vp.name}: zoomBy violated cover minScale`);
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `${vp.name} after zoomBy(0.05)`);
+
+    camera.setScale(0.2);
+    assert.ok(camera.cam.scale >= expectedCover - 1e-9, `${vp.name}: setScale violated cover minScale`);
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `${vp.name} after setScale(0.2)`);
+
+    // Wheel zoom-out attempt
+    el.dispatch("wheel", {
+      clientX: vp.w * 0.25,
+      clientY: vp.h * 0.25,
+      deltaY: 120,
+      preventDefault() {},
+    });
+    assert.ok(camera.cam.scale >= expectedCover - 1e-9, `${vp.name}: wheel violated cover minScale`);
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `${vp.name} after wheel`);
+
+    // Extreme pan attempts at both minScale and zoomed-in scale
+    for (const s of [expectedCover, Math.max(expectedCover * 1.4, 1.8), 2.8]) {
+      for (const [tx, ty] of [
+        [-5000, -5000],
+        [5000, -5000],
+        [-5000, 5000],
+        [5000, 5000],
+      ]) {
+        camera.flyTo(tx, ty, s, { instant: true });
+        assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `${vp.name} flyTo(${tx},${ty},s=${s})`);
+      }
+      camera.setTransform(99999, 99999, s);
+      assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `${vp.name} setTransform(+inf,s=${s})`);
+      camera.setTransform(-99999, -99999, s);
+      assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `${vp.name} setTransform(-inf,s=${s})`);
+    }
+
+    camera.destroy();
+  }
+});
+
+test("createMapCamera resize widening clamps scale upward and preserves zero void", () => {
+  const el = createMockViewport(800, 600);
+  const camera = createMapCamera({
+    minScale: 0.42,
+    maxScale: 3.4,
+    elasticGive: 0,
+    enforceCoverMinScale: true,
+    getWorldBounds: () => OUTER_RECT,
+    getFocusBounds: () => FOCUS_RECT,
+  });
+  camera.attach(el as any);
+  camera.measureViewportRect();
+
+  // At 800x600, cover scale is max(800/1840, 600/1200) = 0.5
+  camera.flyTo(178, 194, 0.5, { instant: true });
+  assert.ok(Math.abs(camera.cam.scale - 0.5) < 1e-6);
+
+  // Enlarge viewport to 21:9 ultrawide (2100x900) -> new cover scale is 2100/1840 = 1.1413...
+  el.setSize(2100, 900);
+  camera.measureViewportRect();
+  camera.clampToBounds();
+
+  const expected = 2100 / 1840;
+  assert.ok(camera.cam.scale >= expected - 1e-6, `scale (${camera.cam.scale}) must clamp up to ${expected}`);
+  assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "after resize widening to 2100x900");
+
+  // Enlarge height past outerH (1200x1600) -> new cover scale is 1600/1200 = 1.3333...
+  el.setSize(1200, 1600);
+  camera.measureViewportRect();
+  camera.clampToBounds();
+
+  const expectedTall = 1600 / 1200;
+  assert.ok(camera.cam.scale >= expectedTall - 1e-6, `scale (${camera.cam.scale}) must clamp up to ${expectedTall}`);
+  assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "after resize heightening to 1200x1600");
+
+  camera.destroy();
+});
+
+test("createMapCamera blocks panning viewport center outside focusBounds when zoomed in & enforces zero elastic overshoot", () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const mockWin = createMockTarget();
+  g.window = mockWin;
+
+  try {
+    const el = createMockViewport(1280, 720);
+    const camera = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      elasticGive: () => 0,
+      enforceCoverMinScale: () => true,
+      getWorldBounds: () => OUTER_RECT,
+      getFocusBounds: () => FOCUS_RECT,
+    });
+    camera.attach(el as any);
+    camera.measureViewportRect();
+
+    // Zoom in to 2.2 so viewport is 582x327 world units (well inside outer 1840x1200)
+    camera.flyTo(195, 200, 2.2, { instant: true });
+    assert.ok(Math.abs(camera.cam.scale - 2.2) < 1e-6);
+
+    // Attempt to fly far west/north/east/south into decorative outer wings
+    for (const [wx, wy] of [
+      [-700, 200],
+      [1050, 200],
+      [195, -380],
+      [195, 760],
+    ]) {
+      camera.flyTo(wx, wy, 2.2, { instant: true });
+      const centerX = (1280 * 0.5 - camera.cam.x) / camera.cam.scale;
+      const centerY = (720 * 0.5 - camera.cam.y) / camera.cam.scale;
+      assert.ok(
+        centerX >= FOCUS_RECT.minX - 1e-4 && centerX <= FOCUS_RECT.maxX + 1e-4,
+        `centerX (${centerX}) escaped focusBounds [${FOCUS_RECT.minX}, ${FOCUS_RECT.maxX}]`,
+      );
+      assert.ok(
+        centerY >= FOCUS_RECT.minY - 1e-4 && centerY <= FOCUS_RECT.maxY + 1e-4,
+        `centerY (${centerY}) escaped focusBounds [${FOCUS_RECT.minY}, ${FOCUS_RECT.maxY}]`,
+      );
+      assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, `focus clamp (${wx},${wy})`);
+    }
+
+    // Drag furiously past West/North focus limit -> elasticGive: 0 must produce ZERO overshoot mid-drag!
+    camera.flyTo(FOCUS_RECT.minX, FOCUS_RECT.minY, 2.2, { instant: true });
+    const clampedAtCorner = { x: camera.cam.x, y: camera.cam.y };
+    el.dispatch("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 600, clientY: 360 });
+    mockWin.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 2600, clientY: 2360 });
+    assert.ok(
+      Math.abs(camera.cam.x - clampedAtCorner.x) < 1e-6 && Math.abs(camera.cam.y - clampedAtCorner.y) < 1e-6,
+      `elasticGive: 0 must not allow rubber-band overshoot (got ${camera.cam.x},${camera.cam.y} vs ${clampedAtCorner.x},${clampedAtCorner.y})`,
+    );
+    mockWin.dispatch("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 2600, clientY: 2360 });
+
+    // Test momentum inertia fling toward West/North edge with elasticGive: 0 -> ZERO overshoot on every RAF step!
+    const prevRaf = g.requestAnimationFrame;
+    const prevCaf = g.cancelAnimationFrame;
+    const rafQueue: Array<(now: number) => void> = [];
+    g.requestAnimationFrame = (cb: (now: number) => void) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    g.cancelAnimationFrame = () => {};
+    try {
+      const cameraInertia = createMapCamera({
+        minScale: 0.42,
+        maxScale: 3.4,
+        inertiaPointers: "all",
+        elasticGive: () => 0,
+        enforceCoverMinScale: () => true,
+        getWorldBounds: () => OUTER_RECT,
+        getFocusBounds: () => FOCUS_RECT,
+      });
+      cameraInertia.attach(el as any);
+      cameraInertia.measureViewportRect();
+      cameraInertia.flyTo(FOCUS_RECT.minX + 10, FOCUS_RECT.minY + 10, 2.2, { instant: true });
+      el.dispatch("pointerdown", { pointerId: 9, pointerType: "mouse", button: 0, clientX: 400, clientY: 300 });
+      // Two moves to generate strong +X/+Y fling velocity past West/North boundary
+      mockWin.dispatch("pointermove", { pointerId: 9, pointerType: "mouse", clientX: 460, clientY: 360 });
+      mockWin.dispatch("pointermove", { pointerId: 9, pointerType: "mouse", clientX: 700, clientY: 600 });
+      mockWin.dispatch("pointerup", { pointerId: 9, pointerType: "mouse", clientX: 700, clientY: 600 });
+
+      let t = performance.now() + 16;
+      for (let step = 0; step < 30 && rafQueue.length > 0; step++) {
+        const fn = rafQueue.shift()!;
+        fn(t);
+        t += 16;
+        const cx = (1280 * 0.5 - cameraInertia.cam.x) / cameraInertia.cam.scale;
+        const cy = (720 * 0.5 - cameraInertia.cam.y) / cameraInertia.cam.scale;
+        assert.ok(cx >= FOCUS_RECT.minX - 1e-4 && cx <= FOCUS_RECT.maxX + 1e-4, `inertia step ${step}: cx=${cx} escaped focus`);
+        assert.ok(cy >= FOCUS_RECT.minY - 1e-4 && cy <= FOCUS_RECT.maxY + 1e-4, `inertia step ${step}: cy=${cy} escaped focus`);
+        assertZeroVoid(cameraInertia.getVisibleWorldBounds(), OUTER_RECT, `inertia step ${step}`);
+      }
+      cameraInertia.destroy();
+    } finally {
+      if (prevRaf === undefined) delete g.requestAnimationFrame;
+      else g.requestAnimationFrame = prevRaf;
+      if (prevCaf === undefined) delete g.cancelAnimationFrame;
+      else g.cancelAnimationFrame = prevCaf;
+    }
+
+    // Safety invariant: when focusBounds conflicts with outer containment (off-center focus), outer wins!
+    const cameraConflict = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      elasticGive: 0,
+      enforceCoverMinScale: true,
+      getWorldBounds: () => OUTER_RECT,
+      // Extreme focus pinned to far-right outer edge where centering would expose void at cover scale
+      getFocusBounds: () => ({ minX: 1050, maxX: 1090, minY: 750, maxY: 790 }),
+    });
+    cameraConflict.attach(el as any);
+    cameraConflict.measureViewportRect();
+    cameraConflict.flyTo(1070, 770, cameraConflict.getEffectiveMinScale(), { instant: true });
+    assertZeroVoid(cameraConflict.getVisibleWorldBounds(), OUTER_RECT, "outer wins over conflicting focusBounds");
+
+    camera.destroy();
+    cameraConflict.destroy();
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+});
+
+test("createMapCamera preserves 100% backward compatibility when new options are omitted (pixel / territory / stripMode)", () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const mockWin = createMockTarget();
+  g.window = mockWin;
+
+  try {
+    const el = createMockViewport(1280, 720);
+    const camera = createMapCamera({
+      minScale: 0.5,
+      maxScale: 3.0,
+      elasticGive: 68,
+      getWorldBounds: () => ({ width: 736, height: 384, padX: 48, padY: 44 }),
+    });
+    camera.attach(el as any);
+    camera.measureViewportRect();
+
+    // Without enforceCoverMinScale, getEffectiveMinScale equals currentMinScale (NOT cover scale ~1.7)
+    assert.equal(camera.getEffectiveMinScale(), 0.5);
+
+    // Zooming out below cover scale works and centers world inside viewport
+    camera.flyTo(368, 192, 0.75, { instant: true });
+    assert.ok(Math.abs(camera.cam.scale - 0.75) < 1e-6);
+
+    // clampToBounds does NOT force scale up when enforceCoverMinScale is false
+    el.setSize(1920, 1080);
+    camera.measureViewportRect();
+    camera.clampToBounds();
+    assert.ok(Math.abs(camera.cam.scale - 0.75) < 1e-6, "legacy clampToBounds must not alter scale");
+
+    // Elastic rubber-band still yields smoothly past bounds during drag
+    camera.flyTo(368, 192, 3.0, { instant: true });
+    camera.flyTo(0, 0, 3.0, { instant: true });
+    const hardEdgeX = camera.cam.x;
+    el.dispatch("pointerdown", { pointerId: 2, pointerType: "mouse", button: 0, clientX: 500, clientY: 300 });
+    mockWin.dispatch("pointermove", { pointerId: 2, pointerType: "mouse", clientX: 900, clientY: 300 });
+    assert.ok(camera.cam.x > hardEdgeX + 10, "default elasticGive > 0 must still allow rubber-band during drag");
+    mockWin.dispatch("pointerup", { pointerId: 2, pointerType: "mouse", clientX: 900, clientY: 300 });
+
+    // Dynamic toggle (stripMode vs full-screen town) works cleanly
+    let stripMode = false;
+    const dyn = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      elasticGive: () => (stripMode ? 72 : 0),
+      enforceCoverMinScale: () => !stripMode,
+      getWorldBounds: () => OUTER_RECT,
+      getFocusBounds: () => (stripMode ? null : FOCUS_RECT),
+    });
+    dyn.attach(el as any);
+    dyn.measureViewportRect();
+    const coverFull = dyn.getEffectiveMinScale();
+    assert.ok(coverFull > 1.0);
+    stripMode = true;
+    assert.equal(dyn.getEffectiveMinScale(), 0.42, "disabling enforceCoverMinScale dynamically restores minScale");
+
+    camera.destroy();
+    dyn.destroy();
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. enablePan: false (drag disabled, click/onTap & wheel/pinch zoom enabled)
+// ---------------------------------------------------------------------------
+
+test("createMapCamera enablePan: false blocks drag & inertia while preserving onTap, wheel zoom, pinch zoom, and dynamic toggle", () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const prevRaf = g.requestAnimationFrame;
+  const prevCaf = g.cancelAnimationFrame;
+  const mockWin = createMockTarget();
+  g.window = mockWin;
+
+  const rafQueue: Array<(now: number) => void> = [];
+  g.requestAnimationFrame = (cb: (now: number) => void) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  g.cancelAnimationFrame = () => {};
+
+  try {
+    const el = createMockViewport(1280, 720);
+    let panEnabled = false;
+    const draggingEvents: boolean[] = [];
+    const gestureStarts: string[] = [];
+    const tapEvents: any[] = [];
+
+    const camera = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      inertiaPointers: "all",
+      elasticGive: 0,
+      enforceCoverMinScale: true,
+      enablePan: () => panEnabled,
+      getWorldBounds: () => OUTER_RECT,
+      getFocusBounds: () => FOCUS_RECT,
+      onDraggingChange: (active: boolean) => draggingEvents.push(active),
+      onGestureStart: (kind: string) => gestureStarts.push(kind),
+      onTap: (ev: any) => tapEvents.push(ev),
+    });
+    camera.attach(el as any);
+    camera.measureViewportRect();
+
+    // Zoom in so panning would normally have ample room inside FOCUS_RECT
+    camera.flyTo(180, 190, 2.0, { instant: true });
+    const startCam = { x: camera.cam.x, y: camera.cam.y, scale: camera.cam.scale };
+    gestureStarts.length = 0;
+
+    // 1) Single-pointer drag MUST NOT pan, MUST NOT set dragging=true, MUST NOT start inertia
+    el.dispatch("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 500, clientY: 320 });
+    mockWin.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 760, clientY: 480 });
+    mockWin.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 900, clientY: 540 });
+    mockWin.dispatch("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 900, clientY: 540 });
+
+    assert.equal(camera.cam.x, startCam.x, "drag with enablePan:false must not change cam.x");
+    assert.equal(camera.cam.y, startCam.y, "drag with enablePan:false must not change cam.y");
+    assert.equal(draggingEvents.includes(true), false, "drag with enablePan:false must never set dragging=true");
+    assert.equal(gestureStarts.includes("drag"), false, "drag with enablePan:false must not emit drag gestureStart");
+    assert.equal(rafQueue.length, 0, "drag with enablePan:false must not schedule inertia RAF");
+    assert.equal(tapEvents.length, 0, "200px drag must not fire onTap");
+
+    // 2) Single-pointer click immediately after drag MUST fire onTap & NOT suppress click
+    el.dispatch("pointerdown", { pointerId: 2, pointerType: "mouse", button: 0, clientX: 640, clientY: 360 });
+    mockWin.dispatch("pointerup", { pointerId: 2, pointerType: "mouse", clientX: 642, clientY: 361 });
+    assert.equal(tapEvents.length, 1, "single-pointer click must fire onTap when enablePan:false");
+    assert.equal(camera.isClickSuppressed(), false, "single-pointer click must not suppress DOM click");
+
+    // 3) Wheel zoom STILL works smoothly (zoom in and zoom back out with 0 void)
+    const beforeWheelScale = camera.cam.scale;
+    el.dispatch("wheel", { clientX: 640, clientY: 360, deltaY: -120, preventDefault() {} });
+    assert.ok(camera.cam.scale > beforeWheelScale, "wheel zoom-in must still work when enablePan:false");
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "enablePan:false wheel zoom-in");
+
+    const zoomedInScale = camera.cam.scale;
+    el.dispatch("wheel", { clientX: 640, clientY: 360, deltaY: 120, preventDefault() {} });
+    assert.ok(camera.cam.scale < zoomedInScale, "wheel zoom-out must still work when enablePan:false");
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "enablePan:false wheel zoom-out");
+
+    // 4) Two-finger pinch zooms cleanly WITHOUT letting two-finger parallel slide pan freely
+    camera.flyTo(180, 190, 1.8, { instant: true });
+    const prePinch = { x: camera.cam.x, y: camera.cam.y, scale: camera.cam.scale };
+    el.dispatch("pointerdown", { pointerId: 10, pointerType: "touch", clientX: 540, clientY: 360 });
+    el.dispatch("pointerdown", { pointerId: 11, pointerType: "touch", clientX: 740, clientY: 360 });
+    // Parallel slide +120px right with SAME distance (200px) -> ZERO pan!
+    mockWin.dispatch("pointermove", { pointerId: 10, pointerType: "touch", clientX: 660, clientY: 360 });
+    mockWin.dispatch("pointermove", { pointerId: 11, pointerType: "touch", clientX: 860, clientY: 360 });
+    assert.ok(Math.abs(camera.cam.scale - prePinch.scale) < 1e-6, "parallel 2-finger slide keeps scale unchanged");
+    assert.ok(Math.abs(camera.cam.x - prePinch.x) < 1e-6, "parallel 2-finger slide must NOT pan X when enablePan:false");
+    assert.ok(Math.abs(camera.cam.y - prePinch.y) < 1e-6, "parallel 2-finger slide must NOT pan Y when enablePan:false");
+    // Spread fingers wider (distance 200 -> 300) -> DOES zoom in cleanly with 0 void!
+    mockWin.dispatch("pointermove", { pointerId: 10, pointerType: "touch", clientX: 610, clientY: 360 });
+    mockWin.dispatch("pointermove", { pointerId: 11, pointerType: "touch", clientX: 910, clientY: 360 });
+    assert.ok(camera.cam.scale > prePinch.scale * 1.4, "pinch spread must zoom in when enablePan:false");
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "enablePan:false pinch zoom");
+    mockWin.dispatch("pointerup", { pointerId: 11, pointerType: "touch", clientX: 910, clientY: 360 });
+    mockWin.dispatch("pointerup", { pointerId: 10, pointerType: "touch", clientX: 610, clientY: 360 });
+    assert.equal(draggingEvents.includes(true), false, "pinch with enablePan:false must not set dragging=true");
+
+    // 5) enablePan: true STILL pans normally, and disabling mid-drag cancels cleanly
+    panEnabled = true;
+    camera.flyTo(180, 190, 2.0, { instant: true });
+    const prePan = { x: camera.cam.x, y: camera.cam.y };
+    el.dispatch("pointerdown", { pointerId: 20, pointerType: "mouse", button: 0, clientX: 640, clientY: 360 });
+    mockWin.dispatch("pointermove", { pointerId: 20, pointerType: "mouse", clientX: 740, clientY: 410 });
+    assert.ok(camera.cam.x > prePan.x + 50 && camera.cam.y > prePan.y + 20, "enablePan:true must pan cam.x/y");
+    assert.equal(draggingEvents.at(-1), true, "enablePan:true drag must set dragging=true");
+
+    // Disable pan mid-drag -> cancels drag immediately & freezes cam
+    const midDrag = { x: camera.cam.x, y: camera.cam.y };
+    panEnabled = false;
+    mockWin.dispatch("pointermove", { pointerId: 20, pointerType: "mouse", clientX: 920, clientY: 520 });
+    assert.equal(camera.cam.x, midDrag.x, "disabling enablePan mid-drag must immediately stop panning X");
+    assert.equal(camera.cam.y, midDrag.y, "disabling enablePan mid-drag must immediately stop panning Y");
+    assert.equal(draggingEvents.at(-1), false, "disabling enablePan mid-drag must clear dragging=false");
+    mockWin.dispatch("pointerup", { pointerId: 20, pointerType: "mouse", clientX: 920, clientY: 520 });
+
+    camera.destroy();
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevRaf === undefined) delete g.requestAnimationFrame;
+    else g.requestAnimationFrame = prevRaf;
+    if (prevCaf === undefined) delete g.cancelAnimationFrame;
+    else g.cancelAnimationFrame = prevCaf;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. town-stage-pref.js 3D view lock persistence tests
+// ---------------------------------------------------------------------------
+
+test("loadOffice3dViewLocked / saveOffice3dViewLocked defaults false, isolates per user, and handles errors safely", () => {
+  assert.equal(OFFICE_3D_VIEW_LOCK_PREF_PREFIX, "vega:office-3d-view-lock:");
+
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+
+  const userA = { id: "u_alice", username: "alice" };
+  const userB = { id: "u_bob", username: "bob" };
+
+  // Defaults to false
+  assert.equal(loadOffice3dViewLocked(userA, storage), false);
+  assert.equal(loadOffice3dViewLocked(null, storage), false);
+  assert.equal(saveOffice3dViewLocked(null, true, storage), false);
+
+  // Persist true -> isolated per user
+  assert.equal(saveOffice3dViewLocked(userA, true, storage), true);
+  assert.equal(loadOffice3dViewLocked(userA, storage), true);
+  assert.equal(loadOffice3dViewLocked(userB, storage), false);
+  assert.equal(store.get(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}u_alice`), "1");
+
+  // Toggle back to false
+  assert.equal(saveOffice3dViewLocked(userA, false, storage), true);
+  assert.equal(loadOffice3dViewLocked(userA, storage), false);
+  assert.equal(store.get(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}u_alice`), "0");
+
+  // Throwing storage fails gracefully
+  const broken = {
+    getItem() {
+      throw new Error("denied");
+    },
+    setItem() {
+      throw new Error("quota");
+    },
+  };
+  assert.equal(loadOffice3dViewLocked(userA, broken), false);
+  assert.equal(saveOffice3dViewLocked(userA, true, broken), false);
+});

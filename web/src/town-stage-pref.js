@@ -12,6 +12,7 @@ export const OFFICE_STYLES = Object.freeze(["3d", "25d", "pixel"]);
 export const OFFICE_STYLE_PREF_PREFIX = "vega:office-style:";
 export const TOWN_STRIP_PREF_PREFIX = "vega:town-strip-collapsed:";
 export const TOWN_PINNED_PREF_PREFIX = "vega:town-pinned:";
+export const OFFICE_3D_VIEW_LOCK_PREF_PREFIX = "vega:office-3d-view-lock:";
 
 /**
  * @typedef {{ getItem(key: string): string | null; setItem(key: string, value: string): void }} StorageLike
@@ -196,6 +197,38 @@ export function saveTownStripCollapsed(user, collapsed, storage = defaultStorage
   if (!userKey || typeof storage?.setItem !== "function") return false;
   try {
     storage.setItem(`${TOWN_STRIP_PREF_PREFIX}${userKey}`, collapsed ? "1" : "0");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @param {unknown} user
+ * @param {{ getItem(key: string): string | null } | null} [storage]
+ * @returns {boolean}
+ */
+export function loadOffice3dViewLocked(user, storage = defaultStorage()) {
+  const userKey = groupMapUserKey(user);
+  if (!userKey || typeof storage?.getItem !== "function") return false;
+  try {
+    return storage.getItem(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}${userKey}`) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @param {unknown} user
+ * @param {boolean} locked
+ * @param {{ setItem(key: string, value: string): void } | null} [storage]
+ * @returns {boolean}
+ */
+export function saveOffice3dViewLocked(user, locked, storage = defaultStorage()) {
+  const userKey = groupMapUserKey(user);
+  if (!userKey || typeof storage?.setItem !== "function") return false;
+  try {
+    storage.setItem(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}${userKey}`, locked ? "1" : "0");
     return true;
   } catch {
     return false;
