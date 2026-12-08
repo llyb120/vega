@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import Icon from "./Icon.vue";
 import PixelAvatar from "./PixelAvatar.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -36,8 +36,6 @@ import {
 } from "./town-ui.js";
 import { sharedOutboxStore, useOutbox } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
-
-const EmployeeThoughts = defineVaporAsyncComponent(() => import("./EmployeeThoughts.vue"));
 
 const ALLOWED_TABS = new Set(["chat", "tasks", "journal"]);
 function normalizeDrawerTab(tab) {
@@ -80,7 +78,6 @@ const emit = defineEmits([
 const activeTab = ref(normalizeDrawerTab(props.initialTab));
 const dossier = shallowRef(null);
 const dossierLoading = ref(false);
-const thoughtsRevision = ref(0);
 const sleepSaving = ref(false);
 const localSleeping = ref(null);
 const claimingIds = ref(new Set());
@@ -239,7 +236,7 @@ const moodWeather = computed(() => dossier.value?.moodWeather || props.npc?.mood
 const tabs = computed(() => [
   { id: "chat", label: "对话", badge: 0 },
   { id: "tasks", label: "委托", badge: urgentCount.value || empTasks.value.filter((t) => !isEnded(t.status)).length },
-  { id: "journal", label: "手记与关系", badge: dossier.value?.reverseQuests?.length || (props.npc?.reverseQuest ? 1 : 0) },
+  { id: "journal", label: "手记与关系", badge: 0 },
 ]);
 
 const stick = useStickBottom(chatScroll, { reattachThreshold: 24, detachDelta: 4 });
@@ -763,7 +760,6 @@ async function toggleSleep(next) {
       sleeping: Boolean(next),
     });
     localSleeping.value = Boolean(next);
-    thoughtsRevision.value++;
     emit("employee-updated", employeeId.value);
     emit("notice", next ? "已开启休眠模式，成员前往休憩角休息" : "已唤醒成员，返回工作室继续协作");
   } catch (e) {
@@ -791,24 +787,6 @@ async function claimTaskTrophy(task) {
     after.delete(task.id);
     claimingIds.value = after;
   }
-}
-
-function onThoughtChat(thought) {
-  if (!thought?.text) return;
-  const starter = thought.promptHint || `看你刚才在想「${thought.text}」，来聊聊？`;
-  applyInitialDraft(starter);
-  if (isMine.value && thought.id && !props.readonly) {
-    void props.api(`/employees/${encodeURIComponent(employeeId.value)}/thoughts/${encodeURIComponent(thought.id)}/delete`, "POST", {}).catch(() => {});
-  }
-}
-
-function onThoughtAction(thought) {
-  const target = thought?.actionTarget;
-  if (target === "tasks") {
-    activeTab.value = "tasks";
-    return;
-  }
-  onThoughtChat(thought);
 }
 
 function onKeydown(e) {
@@ -1191,27 +1169,6 @@ onBeforeUnmount(() => {
             <time>{{ formatRelativeAge(ep.at) }}</time>
           </li>
         </ul>
-      </section>
-
-      <section v-if="isMine" class="journal-section thoughts-embed">
-        <h3>💡 近期随想与反向建议</h3>
-        <EmployeeThoughts
-          :key="'th-' + employeeId"
-          :api="api"
-          :employee-id="employeeId"
-          :name="npcName"
-          :avatar="npcAvatar"
-          :can-manage="!readonly"
-          :readonly="readonly"
-          :sleeping="isSleeping"
-          :working="!isSleeping && empTasks.some((t) => t.status === 'running')"
-          :revision="thoughtsRevision"
-          @chat="onThoughtChat"
-          @action="onThoughtAction"
-          @open-task="emit('open-task', { employeeId, taskId: $event })"
-          @error="errorMsg = $event"
-          @notice="emit('notice', $event)"
-        />
       </section>
     </div>
   </aside>
@@ -2016,10 +1973,6 @@ onBeforeUnmount(() => {
   color: #1e293b;
   line-height: 1.5;
 }
-.thoughts-embed {
-  padding-top: 10px;
-  border-top: 1px solid rgba(15, 23, 42, 0.08);
-}
 
 /* Dark Glass Theme (ink-dark) */
 .npc-drawer[data-town-theme="dark"] {
@@ -2197,7 +2150,6 @@ onBeforeUnmount(() => {
   background: rgba(148, 174, 240, 0.14);
   color: #ffffff;
 }
-[data-town-theme="dark"] .thoughts-embed,
 [data-town-theme="dark"] .rel-moments {
   border-color: rgba(148, 174, 240, 0.12);
 }

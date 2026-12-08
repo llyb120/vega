@@ -23,7 +23,6 @@ import apiHandler from "../server/routes/api/[...path]";
 import { estimate } from "../server/core/context";
 import { Redactor, sleep } from "../server/core/util";
 import { ensureSoul, initEmployeeSoul, observeTaskOutcome } from "../server/core/soul";
-import { THOUGHTS_KIND } from "../server/core/thoughts";
 import { beijingTimestamp } from "../shared/time";
 import { TOWN_RESIDENT_BY_ID, pickResidentLine } from "../shared/town-residents";
 import {
@@ -1333,7 +1332,7 @@ test("LLM banter budget governor (standard 48K/day default, off/eco/standard/viv
   }
 });
 
-test("disabled side quests (legacy rows ignored safely), trophies (real task anchor), reverse quests, offline briefing & world events", async () => {
+test("disabled side quests (legacy rows ignored safely), trophies (real task anchor), offline briefing & world events", async () => {
   let fakeNow = Date.parse("2026-12-01T08:00:00Z");
   const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
   try {
@@ -1359,38 +1358,11 @@ test("disabled side quests (legacy rows ignored safely), trophies (real task anc
     wLegacy.priority = "side_quest";
     await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${empA}`, wLegacy);
 
-    // Seed a useful thought in thoughts.ts -> surfaced as reverseQuest lightbulb!
-    await store.save(THOUGHTS_KIND, empA, {
-      version: 1,
-      employeeId: empA,
-      autoEnabled: true,
-      lastVisitedAt: fakeNow,
-      lastGeneratedAt: fakeNow,
-      lastManualAt: 0,
-      nextDueAt: 0,
-      dailyDate: "2026-12-01",
-      dailyAutoCount: 1,
-      thoughts: [
-        {
-          id: "th_rev_1",
-          kind: "suggestion",
-          text: "可以给每周一早上的巡检加一条定时日程，这样我就不会漏掉啦",
-          promptHint: "帮我建一个每周一早上的巡检定时",
-          actionTarget: "schedule",
-          actionLabel: "去建定时",
-          source: "auto",
-          createdAt: fakeNow,
-        },
-      ],
-    });
-
     const snap = await engine.town.getSnapshot(u1, group.id);
     assert.deepEqual(snap.sideQuests, [], "snapshots must always return empty sideQuests without crashing on legacy rows");
     assert.deepEqual(snap.tavernTopics, [], "snapshots must always return empty tavernTopics");
     const npcA = snap.npcs.find((n) => n.employeeId === empA);
     assert.notEqual(npcA?.priority, "side_quest", "legacy side_quest priority must auto-reset to autonomous");
-    assert.equal(npcA?.reverseQuest?.thoughtId, "th_rev_1");
-    assert.equal(npcA?.reverseQuest?.actionTarget, "schedule");
 
     // Disabled service methods throw clean 410 disabled errors
     await assert.rejects(

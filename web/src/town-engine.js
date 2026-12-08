@@ -68,7 +68,6 @@ const PALETTE = Object.freeze({
   sakuraDark: "#d682a0",
   alertRed: "#e64848",
   alertDark: "#9e2424",
-  ideaBlue: "#52a8f2",
 });
 
 // Shared 512x448 offscreen sprite slot atlas: 8 cols x 7 rows = 56 slots of 64x64
@@ -1456,7 +1455,6 @@ export function createTownEngine(canvas, deps = {}) {
         sleeping: Boolean(data.sleeping),
         moodWeather: data.moodWeather || "sun",
         task: data.task || null,
-        reverseQuest: data.reverseQuest || null,
         companionId: data.companionId || null,
         urgent: isRealTaskUrgent(data),
         // Smooth world position
@@ -1497,7 +1495,6 @@ export function createTownEngine(canvas, deps = {}) {
     if (data.sleeping !== undefined) actor.sleeping = Boolean(data.sleeping);
     if (data.moodWeather !== undefined) actor.moodWeather = data.moodWeather;
     if (data.task !== undefined) actor.task = data.task;
-    if (data.reverseQuest !== undefined) actor.reverseQuest = data.reverseQuest;
     if (data.companionId !== undefined) actor.companionId = data.companionId;
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
@@ -2639,16 +2636,6 @@ export function createTownEngine(canvas, deps = {}) {
           ctx.fillRect(qx + 4, qy + 2, 1, 1);
           ctx.fillRect(qx + 3, qy + 3, 1, 1);
           ctx.fillRect(qx + 3, qy + 5, 1, 1);
-        } else if (a.reverseQuest && !bubblesByActor.has(a.id)) {
-          // Blue lightbulb reverse-quest indicator bobbing cleanly above NPC
-          const lx = Math.round(a.x - 4);
-          const ly = Math.round(dy - 3 + Math.sin(nowMs * 0.006 + a.seed) * 1.6);
-          ctx.fillStyle = PALETTE.outline;
-          ctx.fillRect(lx - 1, ly - 1, 9, 9);
-          ctx.fillStyle = PALETTE.ideaBlue;
-          ctx.fillRect(lx, ly, 7, 7);
-          ctx.fillStyle = PALETTE.glowCore;
-          ctx.fillRect(lx + 2, ly + 1, 3, 4);
         }
 
         // Active task mini progress bar beneath feet
@@ -2937,8 +2924,8 @@ export function createTownEngine(canvas, deps = {}) {
       const onScreen = sc.x >= 16 && sc.x <= vpW - 16 && sc.y >= 20 && sc.y <= vpH - 12;
 
       if (!onScreen) {
-        // Off-screen [!] urgent task or reverseQuest directional edge pointer!
-        if (a.urgent || a.reverseQuest) {
+        // Off-screen [!] urgent task directional edge pointer!
+        if (a.urgent) {
           const cx = vpW * 0.5;
           const cy = vpH * 0.5;
           const dx = sc.x - cx;
@@ -3139,9 +3126,8 @@ export function createTownEngine(canvas, deps = {}) {
   }
 
   function drawEdgePointer(ex, ey, angle, actor, nowMs) {
-    const isUrgent = actor.urgent;
     const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
-    const label = isUrgent ? `[!] ${actor.name}` : `💡 ${actor.name}`;
+    const label = `[!] ${actor.name}`;
     ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
     const tw = Math.ceil(ctx.measureText(label).width);
     const pw = tw + 18;
@@ -3152,7 +3138,7 @@ export function createTownEngine(canvas, deps = {}) {
     // Directional chevron pointing toward off-screen actor
     const tipX = ex + Math.cos(angle) * (pw * 0.5 + 8);
     const tipY = ey + Math.sin(angle) * (ph * 0.5 + 8);
-    ctx.fillStyle = isUrgent ? PALETTE.alertRed : PALETTE.ideaBlue;
+    ctx.fillStyle = PALETTE.alertRed;
     ctx.beginPath();
     ctx.moveTo(tipX, tipY);
     ctx.lineTo(tipX - Math.cos(angle - 0.55) * 9, tipY - Math.sin(angle - 0.55) * 9);
@@ -3162,13 +3148,13 @@ export function createTownEngine(canvas, deps = {}) {
 
     // Crisp pixel pill body
     drawPixelBubbleBox(ctx, rx, ry, pw, ph, {
-      fill: isUrgent ? (pulse > 0.5 ? "#ffe4e4" : "#fff4cc") : "#eef6ff",
-      shade: isUrgent ? "#f4b8b8" : "#c4dff8",
-      border: isUrgent ? PALETTE.alertRed : PALETTE.ideaBlue,
+      fill: pulse > 0.5 ? "#ffe4e4" : "#fff4cc",
+      shade: "#f4b8b8",
+      border: PALETTE.alertRed,
       tailX: null,
     });
 
-    ctx.fillStyle = isUrgent ? PALETTE.alertDark : "#1d4e89";
+    ctx.fillStyle = PALETTE.alertDark;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(label, ex, ey + 0.5);

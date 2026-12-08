@@ -373,7 +373,6 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.doesNotMatch(drawer, /\/employees\/[^/]+\/messages/, "TownNpcDrawer must never send to private employee DM endpoint");
   assert.match(drawer, /\/groups\/\$\{encodeURIComponent\([^)]+\)\}\/messages/, "TownNpcDrawer must read and send via group messages API");
   assert.match(drawer, /commandTextForBot\(/, "TownNpcDrawer must auto-@ the colleague when sending in group chat");
-  assert.match(drawer, /EmployeeThoughts/);
   assert.doesNotMatch(drawer, /EmployeeMemories/, "TownNpcDrawer must NOT include EmployeeMemories inside group chat");
   assert.doesNotMatch(drawer, /EmployeeCapabilities/, "TownNpcDrawer must NOT include EmployeeCapabilities inside group chat");
   assert.doesNotMatch(drawer, /EmployeeSettings/, "TownNpcDrawer must NOT include EmployeeSettings inside group chat");

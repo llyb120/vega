@@ -16,8 +16,6 @@ import {
   type MoodId,
   type RelationshipStage,
 } from "./soul";
-import { THOUGHTS_KIND, type EmployeeThoughtsState } from "./thoughts";
-import { THOUGHT_KINDS } from "../../shared/thoughts";
 import type { MoodWeatherId } from "../../shared/mood-weather";
 import {
   DEFAULT_VIVIDNESS_TIER,
@@ -60,7 +58,6 @@ import {
   type TownChronicle,
   type TownNpcDossier,
   type TownNpcSnapshot,
-  type TownReverseQuest,
   type TownRumorView,
   type TownSettingsPatch,
   type TownSideQuest,
@@ -1036,7 +1033,7 @@ export class TownSimulation {
   private toIntentUpdate(
     world: NpcWorldState,
     now: number,
-    extra: Partial<Pick<NpcIntentUpdate, "moodWeather" | "task" | "reverseQuest">> = {},
+    extra: Partial<Pick<NpcIntentUpdate, "moodWeather" | "task">> = {},
   ): NpcIntentUpdate {
     const restState = resolveRestState(world);
     const wakeUntil = isWakeOverrideActive(world, now) ? world.wakeOverrideUntil! : null;
@@ -1172,7 +1169,7 @@ export class TownSimulation {
   }
 
   // -------------------------------------------------------------------------
-  // Real Task & Reverse Quest Collectors (Read-Only Bridges)
+  // Real Task Collector (Read-Only Bridge)
   // -------------------------------------------------------------------------
 
   private async collectEmployeeTasks(groupId: string, employeeIds: string[]): Promise<Map<string, { active?: Task; attention?: Task; recentDone?: Task }>> {
@@ -1211,31 +1208,6 @@ export class TownSimulation {
       ...(typeof task.progress?.summary === "string" ? { progressText: sanitizeTownText(task.progress.summary, 48) } : {}),
       updatedAt: Number(task.finishedAt || task.createdAt || Date.now()),
     };
-  }
-
-  private async collectReverseQuests(employeeIds: string[]): Promise<Map<string, TownReverseQuest[]>> {
-    const out = new Map<string, TownReverseQuest[]>();
-    if (!employeeIds.length) return out;
-    const rawMap = await this.store.objectsByIds<EmployeeThoughtsState>(THOUGHTS_KIND, employeeIds);
-    for (const [empId, state] of rawMap) {
-      if (!state || state.version !== 1 || !Array.isArray(state.thoughts)) continue;
-      const useful = state.thoughts
-        .filter((t) => t && THOUGHT_KINDS[t.kind]?.useful)
-        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-        .map(
-          (t): TownReverseQuest => ({
-            thoughtId: t.id,
-            kind: t.kind,
-            text: t.text,
-            ...(t.promptHint ? { promptHint: t.promptHint } : {}),
-            ...(t.actionTarget ? { actionTarget: t.actionTarget } : {}),
-            ...(t.actionLabel ? { actionLabel: t.actionLabel } : {}),
-            createdAt: t.createdAt,
-          }),
-        );
-      if (useful.length) out.set(empId, useful);
-    }
-    return out;
   }
 
   // -------------------------------------------------------------------------
@@ -1524,9 +1496,8 @@ export class TownSimulation {
     const employees = people.filter((p) => p.kind === "employee");
     const empIds = employees.map((e) => e.id);
 
-    const [taskMap, reverseMap, trophies] = await Promise.all([
+    const [taskMap, trophies] = await Promise.all([
       this.collectEmployeeTasks(groupId, empIds),
-      this.collectReverseQuests(empIds),
       this.loadTrophyShelf(groupId),
     ]);
 
@@ -1609,7 +1580,6 @@ export class TownSimulation {
           this.toIntentUpdate(entry.world, now, {
             moodWeather: entry.moodWeather,
             task: this.toTaskSummary(taskInfo?.attention || taskInfo?.active) ?? null,
-            reverseQuest: reverseMap.get(entry.emp.id)?.[0] ?? null,
           }),
         );
       }
@@ -2102,11 +2072,10 @@ export class TownSimulation {
     const employees = people.filter((p) => p.kind === "employee");
     const empIds = employees.map((e) => e.id);
 
-    const [weathers, taskMap, reverseMap, bonds, rumorBoard, trophyShelf, chronicles, readMark, hasModel] =
+    const [weathers, taskMap, bonds, rumorBoard, trophyShelf, chronicles, readMark, hasModel] =
       await Promise.all([
         employeeMoodWeathers(this.store, employees, viewer.id, now).catch(() => new Map<string, MoodWeatherId>()),
         this.collectEmployeeTasks(groupId, empIds),
-        this.collectReverseQuests(empIds),
         listGroupNpcBonds(this.store, groupId),
         loadRumorBoard(this.store, groupId, now),
         this.loadTrophyShelf(groupId),
@@ -2175,7 +2144,6 @@ export class TownSimulation {
       }
       const tasks = taskMap.get(entry.emp.id);
       const taskSummary = this.toTaskSummary(tasks?.attention || tasks?.active);
-      const reverseQuest = reverseMap.get(entry.emp.id)?.[0];
       const restState = entry.emp.sleeping ? "none" : resolveRestState(entry.world);
       const wakeUntil = isWakeOverrideActive(entry.world, now) ? entry.world.wakeOverrideUntil : undefined;
 
@@ -2197,7 +2165,6 @@ export class TownSimulation {
         stateVersion: entry.world.stateVersion,
         ...(entry.world.companionId ? { companionId: entry.world.companionId } : {}),
         ...(taskSummary ? { task: taskSummary } : {}),
-        ...(reverseQuest ? { reverseQuest } : {}),
         lifeBeat: entry.life.currentBeat,
         lifeArcTitle: entry.life.arcTitle,
       });
@@ -3064,14 +3031,13 @@ export class TownSimulation {
     assert(target, "这位同事不在当前工作群中");
 
     const peerMap = new Map(people.filter((p) => p.kind === "employee").map((e) => [e.id, e]));
-    const [soul, userBond, world, groupBonds, episodic, trophyShelf, reverseMap] = await Promise.all([
+    const [soul, userBond, world, groupBonds, episodic, trophyShelf] = await Promise.all([
       ensureSoul(this.store, employeeId, now),
       this.store.object<EmployeeBond>(BOND_KIND, bondStorageId(employeeId, peerKeyForUser(viewer.id))),
       this.ensureNpcWorld(groupId, employeeId, now),
       listGroupNpcBonds(this.store, groupId),
       getEpisodicEntries(this.store, employeeId, { now, groupId, limit: 10 }),
       this.loadTrophyShelf(groupId),
-      this.collectReverseQuests([employeeId]),
     ]);
     const life = await ensureNpcLifeState(this.store, employeeId, {
       now,
@@ -3170,7 +3136,6 @@ export class TownSimulation {
         at: e.at,
       })),
       trophies: npcTrophies,
-      reverseQuests: reverseMap.get(employeeId) || [],
       lifeBeat: life.currentBeat,
       lifeArcTitle: life.arcTitle,
     };

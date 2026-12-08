@@ -1,5 +1,4 @@
 import type { MoodWeatherId } from "./mood-weather";
-import type { ThoughtActionTarget, ThoughtKind } from "./thoughts";
 import { beijingParts } from "./time";
 
 /**
@@ -565,16 +564,6 @@ export type TownTaskSummary = {
   updatedAt: number;
 };
 
-export type TownReverseQuest = {
-  thoughtId: string;
-  kind: ThoughtKind;
-  text: string;
-  promptHint?: string;
-  actionTarget?: ThoughtActionTarget;
-  actionLabel?: string;
-  createdAt: number;
-};
-
 export type TownBubblePayload = {
   id: string;
   /** Group employee id or resident id (`resident:tavern_keeper`, etc.). */
@@ -610,7 +599,6 @@ export type TownNpcSnapshot = {
   stateVersion: number;
   companionId?: string;
   task?: TownTaskSummary;
-  reverseQuest?: TownReverseQuest;
   activeBubble?: TownBubblePayload;
   /** Concise 1-line active personal life beat (≤ 36 chars, zero-token deterministic). */
   lifeBeat?: string;
@@ -709,7 +697,6 @@ export type NpcIntentUpdate = {
   companionId?: string;
   moodWeather?: MoodWeatherId;
   task?: TownTaskSummary | null;
-  reverseQuest?: TownReverseQuest | null;
 };
 
 export type TownWakeNpcResponse = {
@@ -928,7 +915,6 @@ export type TownNpcDossier = {
     at: number;
   }>;
   trophies: TownTrophy[];
-  reverseQuests: TownReverseQuest[];
   /** Active zero-token personal life beat (≤ 36 chars) for natural colleague warmth. */
   lifeBeat?: string;
   lifeArcTitle?: string;
