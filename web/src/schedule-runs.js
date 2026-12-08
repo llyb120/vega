@@ -190,6 +190,129 @@ export function partitionScheduleDayItems(items) {
   };
 }
 
+export const SCHEDULE_DAY_FILTERS = [
+  { id: "all", label: "全部" },
+  { id: "rules", label: "定时规则" },
+  { id: "active", label: "生效中" },
+  { id: "paused", label: "已暂停" },
+  { id: "runs", label: "执行记录" },
+  { id: "attention", label: "需处理" },
+];
+
+export const SCHEDULE_DAY_SORTS = [
+  { id: "time_asc", label: "时间从早到晚", desc: "按当日触发时刻正序排列", icon: "clock" },
+  { id: "time_desc", label: "时间从晚到早", desc: "较晚或最新触发排在前面", icon: "arrow-up" },
+  { id: "rules_first", label: "定时规则优先", desc: "可调整规则置顶，执行记录靠后", icon: "repeat" },
+  { id: "status_priority", label: "状态优先", desc: "需处理、异常与执行中排在最前", icon: "zap" },
+  { id: "title_asc", label: "按标题名称", desc: "按拼音与数字自然顺序排列", icon: "list" },
+];
+
+const ACTIVE_SCHEDULE_STATUSES = new Set(["deferred", "queued", "running", "recovering", "waiting", "approval"]);
+const ATTENTION_SCHEDULE_STATUSES = new Set(["waiting", "approval", "failed"]);
+const DEFAULT_DAY_KIND_ORDER = { run: 0, scheduled: 1, projected: 2 };
+const RULES_FIRST_KIND_ORDER = { scheduled: 0, projected: 1, run: 2 };
+
+export function matchesScheduleDayFilter(item, filter = "all") {
+  if (!item) return false;
+  if (!filter || filter === "all") return true;
+  if (filter === "rules") return item.kind === "scheduled" || item.kind === "projected";
+  if (filter === "active") return !item.paused && (item.kind === "projected" || ACTIVE_SCHEDULE_STATUSES.has(item.status));
+  if (filter === "paused") return Boolean(item.paused);
+  if (filter === "runs") return item.kind === "run";
+  if (filter === "attention") return ATTENTION_SCHEDULE_STATUSES.has(item.status);
+  return true;
+}
+
+export function matchesScheduleDayQuery(item, query = "", helpers = {}) {
+  if (!item) return false;
+  const terms = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+  const parts = [
+    item.title,
+    item.text,
+    item.request,
+    item.result,
+    item.attentionText,
+    item.time,
+    item.taskId,
+    item.templateTaskId,
+    item.runSeq != null ? `#${item.runSeq} 第 #${item.runSeq} 次` : "",
+    Array.isArray(item.sampleTimes) ? item.sampleTimes.join(" ") : "",
+    helpers.repeatLabel ? helpers.repeatLabel(item.repeat) : "",
+    helpers.statusLabel ? helpers.statusLabel(item) : "",
+    helpers.kindLabel ? helpers.kindLabel(item) : "",
+  ];
+  const haystack = parts.filter(Boolean).join(" ").toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
+export function countScheduleDayFilters(items, query = "", helpers = {}) {
+  const counts = { all: 0, rules: 0, active: 0, paused: 0, runs: 0, attention: 0 };
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || !matchesScheduleDayQuery(item, query, helpers)) continue;
+    counts.all++;
+    if (matchesScheduleDayFilter(item, "rules")) counts.rules++;
+    if (matchesScheduleDayFilter(item, "active")) counts.active++;
+    if (matchesScheduleDayFilter(item, "paused")) counts.paused++;
+    if (matchesScheduleDayFilter(item, "runs")) counts.runs++;
+    if (matchesScheduleDayFilter(item, "attention")) counts.attention++;
+  }
+  return counts;
+}
+
+export function filterScheduleDayItems(items, options = {}) {
+  const { query = "", filter = "all", repeatLabel, statusLabel, kindLabel } = options;
+  const helpers = { repeatLabel, statusLabel, kindLabel };
+  const list = Array.isArray(items) ? items : [];
+  if (!String(query || "").trim() && (!filter || filter === "all")) return list.filter(Boolean);
+  return list.filter((item) => item && matchesScheduleDayFilter(item, filter) && matchesScheduleDayQuery(item, query, helpers));
+}
+
+function scheduleDayStatusPriority(item) {
+  if (!item) return 9;
+  if (item.status === "approval" || item.status === "waiting") return 0;
+  if (item.status === "failed") return 1;
+  if (item.status === "running" || item.status === "recovering") return 2;
+  if (!item.paused && (item.status === "deferred" || item.status === "queued")) return 3;
+  if (!item.paused && item.kind === "projected") return 4;
+  if (item.paused) return 5;
+  if (item.status === "done" && !item.silent) return 6;
+  if (item.status === "done" && item.silent) return 7;
+  return 8;
+}
+
+export function sortScheduleDayItems(items, sortBy = "time_asc") {
+  const list = Array.isArray(items) ? items.filter(Boolean) : [];
+  if (list.length <= 1) return list;
+  return list.slice().sort((a, b) => {
+    const atA = Number(a.at) || 0;
+    const atB = Number(b.at) || 0;
+    const idCmp = String(a.id || "").localeCompare(String(b.id || ""));
+    if (sortBy === "time_desc") {
+      return atB - atA || (DEFAULT_DAY_KIND_ORDER[a.kind] ?? 9) - (DEFAULT_DAY_KIND_ORDER[b.kind] ?? 9) || idCmp;
+    }
+    if (sortBy === "rules_first") {
+      return (
+        (RULES_FIRST_KIND_ORDER[a.kind] ?? 9) - (RULES_FIRST_KIND_ORDER[b.kind] ?? 9) ||
+        Number(Boolean(a.paused)) - Number(Boolean(b.paused)) ||
+        atA - atB ||
+        idCmp
+      );
+    }
+    if (sortBy === "status_priority") {
+      return scheduleDayStatusPriority(a) - scheduleDayStatusPriority(b) || atA - atB || idCmp;
+    }
+    if (sortBy === "title_asc") {
+      return (
+        String(a.title || "").localeCompare(String(b.title || ""), "zh-CN", { numeric: true, sensitivity: "base" }) ||
+        atA - atB ||
+        idCmp
+      );
+    }
+    return atA - atB || (DEFAULT_DAY_KIND_ORDER[a.kind] ?? 9) - (DEFAULT_DAY_KIND_ORDER[b.kind] ?? 9) || idCmp;
+  });
+}
+
 /** Compact run duration formatting (e.g. "12s", "3m 10s"). */
 export function formatRunDuration(startAt, endAt) {
   const s = Number(startAt) || 0;

@@ -2,7 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { taskLabel, taskTone } from "./task-status";
-import { partitionScheduleDayItems } from "./schedule-runs";
+import {
+  SCHEDULE_DAY_FILTERS,
+  SCHEDULE_DAY_SORTS,
+  countScheduleDayFilters,
+  filterScheduleDayItems,
+  partitionScheduleDayItems,
+  sortScheduleDayItems,
+} from "./schedule-runs";
 import {
   CALENDAR_WEEKDAYS,
   WEEKDAY_FULL,
@@ -65,6 +72,13 @@ const summaryLoading = ref(false);
 const dayCache = new Map();
 const activeItems = ref([]);
 const showSilentRuns = ref(false);
+const searchQuery = ref("");
+const filterMode = ref("all");
+const sortBy = ref("time_asc");
+const sortMenuOpen = ref(false);
+const searchInputEl = ref(null);
+const sortMenuWrap = ref(null);
+const sortTriggerBtn = ref(null);
 const dayLoading = ref(false);
 const dayError = ref("");
 const renderedLimit = ref(DAY_BATCH_SIZE);
@@ -105,10 +119,110 @@ let pendingRevisionWhileHidden = false;
 
 const gridCells = computed(() => buildMonthGrid(viewYear.value, viewMonth.value));
 const monthLabel = computed(() => `${viewYear.value}年${viewMonth.value}月`);
-const dayPartition = computed(() => partitionScheduleDayItems(activeItems.value));
-const displayedItems = computed(() => (showSilentRuns.value ? activeItems.value : dayPartition.value.primary));
+const searchHelpers = {
+  repeatLabel: formatRepeatLabel,
+  statusLabel: itemStatusLabel,
+  kindLabel: itemKindLabel,
+};
+const hasActiveFilter = computed(() => Boolean(searchQuery.value.trim()) || filterMode.value !== "all");
+const hasActiveControls = computed(() => hasActiveFilter.value || sortBy.value !== "time_asc");
+const activeSortOption = computed(() => SCHEDULE_DAY_SORTS.find((opt) => opt.id === sortBy.value) || SCHEDULE_DAY_SORTS[0]);
+const dayTotals = computed(() => countScheduleDayFilters(activeItems.value, "", searchHelpers));
+const filterCounts = computed(() => countScheduleDayFilters(activeItems.value, searchQuery.value, searchHelpers));
+const visibleFilterTabs = computed(() =>
+  SCHEDULE_DAY_FILTERS.filter(
+    (tab) => tab.id === "all" || tab.id === "rules" || filterMode.value === tab.id || dayTotals.value[tab.id] > 0,
+  ),
+);
+const filteredItems = computed(() =>
+  filterScheduleDayItems(activeItems.value, {
+    query: searchQuery.value,
+    filter: filterMode.value,
+    ...searchHelpers,
+  }),
+);
+const dayPartition = computed(() => partitionScheduleDayItems(filteredItems.value));
+const displayedItems = computed(() =>
+  sortScheduleDayItems(showSilentRuns.value ? filteredItems.value : dayPartition.value.primary, sortBy.value),
+);
 const visibleItems = computed(() => displayedItems.value.slice(0, renderedLimit.value));
 const remainingCount = computed(() => Math.max(0, displayedItems.value.length - renderedLimit.value));
+
+function resetControls() {
+  searchQuery.value = "";
+  filterMode.value = "all";
+  sortBy.value = "time_asc";
+  sortMenuOpen.value = false;
+  renderedLimit.value = DAY_BATCH_SIZE;
+}
+
+function closeSortMenu({ focusTrigger = false } = {}) {
+  if (!sortMenuOpen.value) return;
+  sortMenuOpen.value = false;
+  if (focusTrigger) void nextTick(() => sortTriggerBtn.value?.focus?.());
+}
+
+function openSortMenu({ focusSelected = false } = {}) {
+  sortMenuOpen.value = true;
+  if (focusSelected) {
+    void nextTick(() => {
+      const target =
+        sortMenuWrap.value?.querySelector?.(`.sort-option[data-sort="${sortBy.value}"]`) ||
+        sortMenuWrap.value?.querySelector?.(".sort-option");
+      target?.focus?.();
+    });
+  }
+}
+
+function toggleSortMenu() {
+  if (sortMenuOpen.value) closeSortMenu();
+  else openSortMenu();
+}
+
+function chooseSort(id) {
+  sortBy.value = id;
+  closeSortMenu({ focusTrigger: true });
+}
+
+function onSortTriggerKeydown(event) {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    openSortMenu({ focusSelected: true });
+  } else if (event.key === "Escape" && sortMenuOpen.value) {
+    event.preventDefault();
+    closeSortMenu({ focusTrigger: true });
+  }
+}
+
+function onSortMenuKeydown(event) {
+  const buttons = [...(sortMenuWrap.value?.querySelectorAll?.(".sort-option") || [])];
+  if (!buttons.length) return;
+  const idx = buttons.indexOf(document.activeElement);
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    buttons[(idx + 1 + buttons.length) % buttons.length]?.focus?.();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    buttons[(idx - 1 + buttons.length) % buttons.length]?.focus?.();
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    buttons[0]?.focus?.();
+  } else if (event.key === "End") {
+    event.preventDefault();
+    buttons[buttons.length - 1]?.focus?.();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeSortMenu({ focusTrigger: true });
+  } else if (event.key === "Tab") {
+    closeSortMenu();
+  }
+}
+
+function onDocumentPointerDown(event) {
+  if (sortMenuOpen.value && sortMenuWrap.value && !sortMenuWrap.value.contains(event.target)) {
+    sortMenuOpen.value = false;
+  }
+}
 
 const selectedDateTitle = computed(() => {
   const p = parseDateKey(selectedDate.value);
@@ -746,8 +860,13 @@ watch(
   () => {
     dayCache.clear();
     showSilentRuns.value = false;
+    resetControls();
   },
 );
+
+watch([searchQuery, filterMode, sortBy], () => {
+  renderedLimit.value = DAY_BATCH_SIZE;
+});
 
 watch(
   () => [props.employeeId, viewYear.value, viewMonth.value],
@@ -780,9 +899,32 @@ watch(
 );
 
 function onWindowKeydown(event) {
-  if (event.key === "Escape" && formOpen.value && !event.defaultPrevented) {
-    event.preventDefault();
-    closeForm();
+  if (event.key === "Escape" && !event.defaultPrevented) {
+    if (sortMenuOpen.value) {
+      event.preventDefault();
+      closeSortMenu({ focusTrigger: true });
+      return;
+    }
+    if (formOpen.value) {
+      event.preventDefault();
+      closeForm();
+    }
+    return;
+  }
+  if (
+    event.key === "/" &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.defaultPrevented &&
+    !formOpen.value &&
+    (activeItems.value.length > 0 || hasActiveControls.value)
+  ) {
+    const tag = event.target?.tagName;
+    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && !event.target?.isContentEditable) {
+      event.preventDefault();
+      searchInputEl.value?.focus?.();
+    }
   }
 }
 function onVisibilityChange() {
@@ -794,6 +936,7 @@ function onVisibilityChange() {
 
 onMounted(() => {
   window.addEventListener("keydown", onWindowKeydown);
+  document.addEventListener("pointerdown", onDocumentPointerDown);
   document.addEventListener("visibilitychange", onVisibilityChange);
 });
 
@@ -801,6 +944,7 @@ onBeforeUnmount(() => {
   disposed = true;
   clearTimeout(revisionTimer);
   window.removeEventListener("keydown", onWindowKeydown);
+  document.removeEventListener("pointerdown", onDocumentPointerDown);
   document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 </script>
@@ -918,6 +1062,9 @@ onBeforeUnmount(() => {
               </h3>
               <p class="hint">
                 <template v-if="dayLoading">正在按需加载当日定时会话…</template>
+                <template v-else-if="activeItems.length && hasActiveFilter">
+                  已筛选出 {{ filteredItems.length }} / {{ activeItems.length }} 项定时会话<template v-if="dayPartition.silentCount">（含 {{ dayPartition.silentCount }} 次静默巡检）</template>
+                </template>
                 <template v-else-if="activeItems.length">
                   共 {{ activeItems.length }} 项定时会话<template v-if="dayPartition.silentCount">（含 {{ dayPartition.silentCount }} 次静默巡检）</template>
                 </template>
@@ -1171,6 +1318,113 @@ onBeforeUnmount(() => {
             </div>
           </form>
 
+          <div
+            v-if="activeItems.length || hasActiveControls"
+            class="day-toolbar"
+            :class="{ 'menu-open': sortMenuOpen }"
+            role="search"
+            aria-label="筛选与排序当日定时会话"
+          >
+            <div class="day-toolbar-top">
+              <label class="day-search">
+                <Icon name="search" :size="15" class="search-icon" />
+                <input
+                  ref="searchInputEl"
+                  v-model="searchQuery"
+                  type="search"
+                  placeholder="搜索标题、内容、时间或周期规则…"
+                  aria-label="搜索当日定时会话"
+                  @keydown.escape.stop="searchQuery ? (searchQuery = '') : $event.target.blur()"
+                />
+                <kbd v-if="!searchQuery" class="search-kbd" aria-hidden="true">/</kbd>
+                <button
+                  v-else
+                  type="button"
+                  class="icon sm day-search-clear"
+                  aria-label="清空搜索"
+                  title="清空搜索"
+                  @click="searchQuery = ''; searchInputEl?.focus?.()"
+                >
+                  <Icon name="close" :size="13" />
+                </button>
+              </label>
+
+              <span class="toolbar-divider" aria-hidden="true"></span>
+
+              <div ref="sortMenuWrap" class="sort-dropdown">
+                <button
+                  ref="sortTriggerBtn"
+                  type="button"
+                  class="sort-trigger"
+                  :class="{ 'is-open': sortMenuOpen, 'is-custom': sortBy !== 'time_asc' }"
+                  aria-haspopup="listbox"
+                  :aria-expanded="sortMenuOpen"
+                  aria-label="排序方式"
+                  @click="toggleSortMenu"
+                  @keydown="onSortTriggerKeydown"
+                >
+                  <Icon :name="activeSortOption.icon || 'sort'" :size="14" class="sort-lead" />
+                  <span class="sort-prefix hide-mobile">排序</span>
+                  <span class="sort-current">{{ activeSortOption.label }}</span>
+                  <Icon name="down" :size="13" class="sort-chevron" />
+                </button>
+
+                <div
+                  v-if="sortMenuOpen"
+                  class="sort-menu"
+                  role="listbox"
+                  aria-label="选择排序方式"
+                  @keydown="onSortMenuKeydown"
+                >
+                  <div class="sort-menu-head">排序方式</div>
+                  <button
+                    v-for="opt in SCHEDULE_DAY_SORTS"
+                    :key="opt.id"
+                    type="button"
+                    role="option"
+                    class="sort-option"
+                    :data-sort="opt.id"
+                    :aria-selected="sortBy === opt.id"
+                    @click="chooseSort(opt.id)"
+                  >
+                    <span class="sort-option-icon" aria-hidden="true">
+                      <Icon :name="opt.icon || 'sort'" :size="14" />
+                    </span>
+                    <span class="sort-option-text">
+                      <strong>{{ opt.label }}</strong>
+                      <small v-if="opt.desc">{{ opt.desc }}</small>
+                    </span>
+                    <Icon name="check" :size="14" class="sort-option-check" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="day-filter-rail">
+              <div class="day-filter-chips" role="tablist" aria-label="按类型或状态筛选">
+                <button
+                  v-for="tab in visibleFilterTabs"
+                  :key="tab.id"
+                  type="button"
+                  role="tab"
+                  class="day-filter-chip"
+                  :class="{ warn: tab.id === 'attention' && filterCounts[tab.id] > 0 }"
+                  :aria-selected="filterMode === tab.id"
+                  @click="filterMode = tab.id"
+                >
+                  <span v-if="tab.id === 'attention' && filterCounts[tab.id] > 0" class="chip-dot" aria-hidden="true"></span>
+                  <span>{{ tab.label }}</span>
+                  <span class="chip-count" :class="{ zero: filterCounts[tab.id] === 0 }">{{ filterCounts[tab.id] }}</span>
+                </button>
+              </div>
+
+              <div v-if="hasActiveControls" class="day-filter-meta">
+                <span v-if="hasActiveFilter" class="filter-match-count">匹配 {{ filteredItems.length }} / {{ activeItems.length }}</span>
+                <button type="button" class="link day-reset-btn" @click="resetControls">重置</button>
+              </div>
+            </div>
+          </div>
+
           <p v-if="dayError" class="banner error" role="alert">
             <span>{{ dayError }}</span>
             <button type="button" class="sm" @click="loadSelectedDay(selectedDate, { force: true })">重试</button>
@@ -1185,8 +1439,8 @@ onBeforeUnmount(() => {
             <div v-if="dayPartition.silentCount > 0" class="silent-day-bar" role="status">
               <Icon name="eye-off" :size="14" />
               <span>
-                <template v-if="showSilentRuns">已展开当日 {{ dayPartition.silentCount }} 次静默巡检<template v-if="dayPartition.silentTimeSpan">（{{ dayPartition.silentTimeSpan }}）</template></template>
-                <template v-else>已折叠当日 {{ dayPartition.silentCount }} 次无异常静默巡检<template v-if="dayPartition.silentTimeSpan">（{{ dayPartition.silentTimeSpan }}）</template></template>
+                <template v-if="showSilentRuns">已展开{{ hasActiveFilter ? "当前筛选下" : "当日" }} {{ dayPartition.silentCount }} 次静默巡检<template v-if="dayPartition.silentTimeSpan">（{{ dayPartition.silentTimeSpan }}）</template></template>
+                <template v-else>已折叠{{ hasActiveFilter ? "当前筛选下" : "当日" }} {{ dayPartition.silentCount }} 次无异常静默巡检<template v-if="dayPartition.silentTimeSpan">（{{ dayPartition.silentTimeSpan }}）</template></template>
               </span>
               <button type="button" class="sm ghost" @click="showSilentRuns = !showSilentRuns">
                 <Icon :name="showSilentRuns ? 'down' : 'right'" :size="13" />
@@ -1284,6 +1538,13 @@ onBeforeUnmount(() => {
                 显示更多（还有 {{ remainingCount }} 项）
               </button>
             </div>
+          </div>
+
+          <div v-else-if="!dayError && !formOpen && activeItems.length && hasActiveFilter" class="empty-state schedule-empty">
+            <Icon name="search" :size="28" />
+            <strong>没有找到匹配的定时会话</strong>
+            <span>当前筛选条件下暂无结果（当日共有 {{ activeItems.length }} 项），可更换关键词或清空筛选。</span>
+            <button type="button" class="sm" @click="resetControls">清空筛选条件</button>
           </div>
 
           <div v-else-if="!dayError && !formOpen" class="empty-state schedule-empty">
@@ -1595,6 +1856,363 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex: none;
 }
+.day-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 15;
+  display: grid;
+  border: 1px solid var(--card-border, var(--border));
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--sh-xs), var(--inset-hi, 0 0 0 transparent);
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.day-toolbar:has(.day-search:focus-within) {
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border-strong));
+  box-shadow: var(--sh-sm), 0 0 0 3px var(--accent-ring), var(--inset-hi, 0 0 0 transparent);
+}
+.day-toolbar.menu-open {
+  z-index: 30;
+}
+.day-toolbar-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 5px 6px 5px 12px;
+  border-radius: calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px) 0 0;
+}
+.day-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+  height: 32px;
+  color: var(--muted);
+  cursor: text;
+}
+.day-search .search-icon {
+  flex: none;
+  transition: color .14s ease;
+}
+.day-search:focus-within .search-icon {
+  color: var(--accent);
+}
+.day-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 13px;
+  color: var(--text);
+}
+.day-search input:focus,
+.day-search input:focus-visible {
+  box-shadow: none;
+  outline: none;
+}
+.day-search input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+.search-kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1;
+  pointer-events: none;
+  transition: opacity .12s ease;
+}
+.day-search:focus-within .search-kbd {
+  opacity: 0;
+}
+.day-search-clear {
+  width: 24px;
+  min-height: 24px;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+}
+.toolbar-divider {
+  width: 1px;
+  height: 20px;
+  flex: none;
+  background: var(--border);
+}
+.sort-dropdown {
+  position: relative;
+  flex: none;
+}
+.sort-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 9px 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+}
+.sort-trigger:hover:not(:disabled) {
+  background: var(--btn-hover-bg, var(--surface-2));
+  border-color: var(--border);
+  color: var(--text);
+}
+.sort-trigger.is-custom,
+.sort-trigger.is-open {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--accent-softer);
+  color: var(--accent-text);
+}
+.sort-lead {
+  color: var(--muted);
+  transition: color .14s ease;
+}
+.sort-trigger:hover .sort-lead,
+.sort-trigger.is-custom .sort-lead,
+.sort-trigger.is-open .sort-lead {
+  color: var(--accent-text);
+}
+.sort-prefix {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+.sort-current {
+  color: var(--text);
+  font-weight: 500;
+}
+.sort-trigger.is-custom .sort-current,
+.sort-trigger.is-open .sort-current {
+  color: var(--accent-text);
+}
+.sort-chevron {
+  color: var(--muted);
+  transition: transform .2s cubic-bezier(0.22, 1, 0.36, 1), color .14s ease;
+}
+.sort-trigger.is-open .sort-chevron {
+  transform: rotate(180deg);
+  color: var(--accent-text);
+}
+.sort-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  display: grid;
+  gap: 2px;
+  width: 256px;
+  padding: 6px;
+  border: 1px solid var(--border-light, var(--border));
+  border-radius: var(--r-lg);
+  background: var(--bg-float, var(--surface));
+  box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent);
+  transform-origin: top right;
+  animation: sort-menu-in .16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes sort-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.sort-menu-head {
+  padding: 4px 8px 6px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+.sort-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: 44px;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
+  text-align: left;
+  white-space: normal;
+  font-weight: 400;
+  transition: background-color .12s ease, border-color .12s ease;
+}
+.sort-option:hover:not(:disabled) {
+  background: var(--btn-hover-bg, var(--surface-2));
+  border-color: transparent;
+}
+.sort-option:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--btn-hover-bg, var(--surface-2));
+}
+.sort-option[aria-selected="true"] {
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+  background: var(--bg-active, var(--accent-softer));
+}
+.sort-option-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+  color: var(--text-2);
+  transition: background-color .12s ease, border-color .12s ease, color .12s ease;
+}
+.sort-option:hover .sort-option-icon {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.sort-option[aria-selected="true"] .sort-option-icon {
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.sort-option-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
+}
+.sort-option-text strong {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.sort-option[aria-selected="true"] .sort-option-text strong {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.sort-option-text small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.sort-option-check {
+  flex: none;
+  color: var(--accent);
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity .12s ease, transform .14s ease;
+}
+.sort-option[aria-selected="true"] .sort-option-check {
+  opacity: 1;
+  transform: scale(1);
+}
+.day-filter-rail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px);
+  background: var(--bg-input, color-mix(in srgb, var(--surface-2) 60%, var(--surface)));
+}
+.day-filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+.day-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color .12s ease, border-color .12s ease, color .12s ease, box-shadow .12s ease;
+}
+.day-filter-chip:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--btn-hover-bg, var(--surface-3));
+  color: var(--text);
+}
+.day-filter-chip[aria-selected="true"] {
+  border-color: var(--border-light, var(--border));
+  background: var(--surface);
+  color: var(--accent-text);
+  box-shadow: var(--sh-xs), var(--inset-hi, 0 0 0 transparent);
+}
+.day-filter-chip .chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex: none;
+}
+.day-filter-chip .chip-count {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.day-filter-chip[aria-selected="true"] .chip-count {
+  color: var(--accent-text);
+  opacity: .88;
+}
+.day-filter-chip .chip-count.zero {
+  opacity: .48;
+}
+.day-filter-chip.warn .chip-count {
+  color: var(--warn);
+  font-weight: 600;
+}
+.day-filter-chip[aria-selected="true"].warn {
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+.day-filter-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  font-size: 11.5px;
+}
+.filter-match-count {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.day-reset-btn {
+  font-size: 11.5px;
+  color: var(--accent-text);
+}
 .day-scroll {
   flex: 1;
   min-height: 0;
@@ -1768,6 +2386,10 @@ onBeforeUnmount(() => {
   border-radius: var(--r-lg);
   background: var(--surface);
   box-shadow: var(--sh-xs);
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.agenda-card:hover {
+  border-color: var(--border-strong);
 }
 .agenda-card.projected {
   border-style: dashed;
@@ -1939,8 +2561,25 @@ onBeforeUnmount(() => {
   .day-head {
     padding: 10px 12px;
   }
+  .day-toolbar {
+    position: static;
+  }
 }
 @media (max-width: 639px) {
+  .day-toolbar-top {
+    flex-wrap: wrap;
+    padding: 6px 8px;
+  }
+  .toolbar-divider,
+  .search-kbd {
+    display: none;
+  }
+  .sort-dropdown {
+    margin-left: auto;
+  }
+  .sort-menu {
+    width: min(260px, calc(100vw - 32px));
+  }
   .sched-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1967,6 +2606,15 @@ onBeforeUnmount(() => {
     padding-bottom: 6px;
     border-right: 0;
     border-bottom: 1px solid var(--border);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sort-menu,
+  .sort-chevron,
+  .sort-option,
+  .sort-option-check {
+    animation: none;
+    transition: none;
   }
 }
 </style>
