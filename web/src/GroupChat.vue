@@ -1611,6 +1611,7 @@ onBeforeUnmount(() => {
           :user="user"
           :group="group"
           :group-id="groupId"
+          :my-employees="myEmployees"
           :office-style="officeStyle"
           :work-members="workMembers"
           :work-loading="workLoading"

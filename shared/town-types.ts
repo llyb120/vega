@@ -465,6 +465,128 @@ export type TownChronicle = {
   offlineHours?: number;
 };
 
+export const TOWN_MOMENT_KINDS = [
+  "task_done",
+  "task_running",
+  "task_attention",
+  "task_failed",
+  "task_created",
+  "trophy",
+  "encounter",
+  "memory",
+  "digest",
+] as const;
+export type TownMomentKind = (typeof TOWN_MOMENT_KINDS)[number];
+
+export type TownMomentTaskCard = {
+  id: string;
+  title: string;
+  status: string;
+  statusLabel: string;
+  summary?: string;
+  stepInfo?: string;
+  artifactCount?: number;
+  employeeId: string;
+  canOpen: boolean;
+  /** Present when spawned as an independent child run of a recurring schedule template. */
+  scheduleTemplateId?: string;
+  /** 1-based run sequence number under `scheduleTemplateId`. */
+  runSeq?: number;
+};
+
+export type TownMomentComment = {
+  authorId?: string;
+  authorName: string;
+  text: string;
+  ts?: number;
+};
+
+export type TownMomentParticipant = {
+  id: string;
+  name: string;
+  avatar?: string;
+};
+
+export type TownMomentItem = {
+  /** Stable deterministic id for deduplication and UI list keys. */
+  id: string;
+  /** Beijing time `YYYY-MM-DD` date key (`Asia/Shanghai`). */
+  dayKey: string;
+  /** Milliseconds epoch timestamp (sorted newest-first). */
+  ts: number;
+  /** `employeeId`, or `"system"` for group-wide milestones/digests. */
+  authorId: string;
+  authorName: string;
+  authorAvatar: string;
+  kind: TownMomentKind;
+  /** Short crisp Chinese pill (e.g. "完成交付", "推进中", "待确认", "需协助", "异常中断", "解锁荣誉", "同事互动", "办公动态", "每日速览"). */
+  tag: string;
+  /** Concise, sanitized 1–2 line summary of what happened (no secrets, code blocks, or raw stack traces). */
+  text: string;
+  /** Compact modern office location label (e.g. "开放工位", "茶水间咖啡吧", "荣誉架", "卧室"). */
+  location?: string;
+  /** Optional brief mood label/emoji for recent items (NEVER raw numeric mood/bond scores). */
+  mood?: string;
+  zone?: TownZoneId;
+  /** Populated for all `task_*` moments from real group tasks. */
+  task?: TownMomentTaskCard;
+  /** Factual coworker names from real encounter or joint-trophy records (never fabricated task endorsements). */
+  likes?: string[];
+  /** Grounded companion lines from real encounter, rumor, or chronicle records. */
+  comments?: TownMomentComment[];
+  /** Multi-bot participants for encounters, joint trophies, or group digests. */
+  participants?: TownMomentParticipant[];
+};
+
+export type TownMomentMemberSummary = {
+  employeeId: string;
+  name: string;
+  avatar: string;
+  completedCount: number;
+  runningCount: number;
+  attentionCount: number;
+  failedCount: number;
+  momentCount: number;
+  latestTaskTitle?: string;
+  latestActivity?: string;
+  restState?: NpcRestState;
+  sleeping?: boolean;
+};
+
+export type TownMomentsStats = {
+  completedToday: number;
+  runningCount: number;
+  attentionCount: number;
+  totalTasks: number;
+  totalMoments: number;
+  /** Today's Beijing `YYYY-MM-DD` date key (`Asia/Shanghai`). */
+  dayKey: string;
+};
+
+export type TownChroniclesOptions = {
+  markRead?: boolean;
+  /** Lookback window in days for ended tasks & historical items (default 7, clamped 1..30). Open tasks are always kept. */
+  days?: number;
+  /** Max moments returned (default 80, clamped 1..120). */
+  limit?: number;
+  /** Optional filter returning only moments authored by or involving this employee; `memberSummaries` and `stats` stay full-group. */
+  employeeId?: string;
+};
+
+/** Response payload for `GET /api/groups/:id/town/chronicles`. */
+export type TownChroniclesResponse = {
+  /** Legacy chronicle archive issues (newest first, up to 16). */
+  chronicles: TownChronicle[];
+  /** True when viewer has not yet read the latest chronicle issue (false after `markRead=1`). */
+  unread: boolean;
+  /** WeChat Moments (`朋友圈`) style feed synthesized zero-token from factual records (newest first). */
+  moments: TownMomentItem[];
+  /** One summary entry per employee in the group (full roster even when filtered by `employeeId`). */
+  memberSummaries: TownMomentMemberSummary[];
+  /** Group-level summary counts for the feed header. */
+  stats: TownMomentsStats;
+};
+
 /** Persisted inside `objects(kind="town-trophies", id="g:<groupId>")`. */
 export type TownTrophy = {
   id: string;

@@ -1442,8 +1442,14 @@ test("disabled side quests (legacy rows ignored safely), trophies (real task anc
       const ep = await getEpisodicEntries(store, involvedId, { now: fakeNow, groupId: group.id });
       assert(ep.some((e) => e.kind === "chronicle"), "briefing item must sync into involved NPC's episodic ring");
     }
+    const unreadCheck = await engine.town.getChronicles(u1, group.id);
+    assert(unreadCheck.chronicles.length >= 1);
+    assert.equal(unreadCheck.unread, true);
+    assert(Array.isArray(unreadCheck.moments) && unreadCheck.moments.length >= 1);
+    assert(unreadCheck.moments.some((m) => m.kind === "digest" && m.id === `digest:${snapBack.latestChronicle!.id}`));
     const readChronicles = await engine.town.getChronicles(u1, group.id, { markRead: true });
-    assert(readChronicles.length >= 1);
+    assert(readChronicles.chronicles.length >= 1);
+    assert.equal(readChronicles.unread, false);
 
     // 4) Upstream API outage storm -> mist_outage (`storm_fog`)
     engine.town.reportViewport("u1", group.id, { hidden: false, mode: "town" });
@@ -1752,10 +1758,26 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
 
   const opChron = await req(`/groups/${gid}/town/chronicles`, "GET", undefined, op);
   assert.equal(opChron.status, 200);
-  assert(Array.isArray(opChron.json));
+  assert(Array.isArray(opChron.json.chronicles));
+  assert.equal(typeof opChron.json.unread, "boolean");
+  assert(Array.isArray(opChron.json.moments));
+  assert(Array.isArray(opChron.json.memberSummaries));
+  assert.equal(opChron.json.memberSummaries.length, 1);
+  assert.equal(typeof opChron.json.stats?.completedToday, "number");
+  assert.equal(typeof opChron.json.stats?.dayKey, "string");
+  assert(opChron.json.moments.some((m: any) => m.kind === "trophy"), "claimed trophy should surface in moments");
+
+  const opChronFiltered = await req(`/groups/${gid}/town/chronicles?days=7&limit=10&employeeId=${empId}`, "GET", undefined, op);
+  assert.equal(opChronFiltered.status, 200);
+  assert(opChronFiltered.json.moments.length <= 10);
+  assert.equal(opChronFiltered.json.memberSummaries.length, 1);
 
   // 3) Viewer member -> read & viewport ALLOWED, mutations DENIED (403)!
   assert.equal((await req(`/groups/${gid}/town/snapshot`, "GET", undefined, viewer)).status, 200);
+  const viewerChron = await req(`/groups/${gid}/town/chronicles`, "GET", undefined, viewer);
+  assert.equal(viewerChron.status, 200);
+  assert(Array.isArray(viewerChron.json.moments));
+  assert(Array.isArray(viewerChron.json.chronicles));
   assert.equal((await req(`/groups/${gid}/town/viewport`, "POST", { visibleZones: ["plaza"] }, viewer)).status, 200);
   assert.equal((await req(`/groups/${gid}/town/settings`, "POST", { vividness: "off" }, viewer)).status, 403);
   assert.equal((await req(`/groups/${gid}/town/board-post`, "POST", { text: "viewer post" }, viewer)).status, 403);
@@ -1767,6 +1789,8 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   // 4) Outsider non-member -> denied!
   const outSnap = await req(`/groups/${gid}/town/snapshot`, "GET", undefined, outsider);
   assert(outSnap.status >= 400, `non-member must be rejected, got ${outSnap.status}`);
+  const outChron = await req(`/groups/${gid}/town/chronicles`, "GET", undefined, outsider);
+  assert(outChron.status >= 400, `non-member chronicles must be rejected, got ${outChron.status}`);
   const outWake = await req(`/groups/${gid}/town/npcs/${empId}/wake`, "POST", {}, outsider);
   assert(outWake.status >= 400, `non-member wake must be rejected, got ${outWake.status}`);
 
@@ -1789,4 +1813,392 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
     "test lock lost",
   );
   assert.equal(townClosed, true);
+});
+
+test("chronicles returns zero-token Moments feed with task cards, recurring filtering, secret redaction, privacy isolation & empty group safety", async () => {
+  // 2026-12-08 15:00 CST (07:00 UTC)
+  const fakeNow = Date.parse("2026-12-08T07:00:00Z");
+  const { store, engine, makeEmp, close } = await createTownFixture({
+    withModel: true,
+    now: () => fakeNow,
+  });
+  let llmCalls = 0;
+  engine.providers.chat = (async () => {
+    llmCalls += 1;
+    return { role: "assistant", text: "ok" };
+  }) as any;
+  try {
+    // 1) Empty group (0 employees, 0 tasks, 0 chronicles) -> clean empty payload, zero crashes
+    const emptyGroup = await engine.groups.create(u1, { name: "空工作室", employees: [] });
+    const emptyRes = await engine.town.getChronicles(u1, emptyGroup.id);
+    assert.deepEqual(emptyRes.chronicles, []);
+    assert.equal(emptyRes.unread, false);
+    assert.deepEqual(emptyRes.moments, []);
+    assert.deepEqual(emptyRes.memberSummaries, []);
+    assert.deepEqual(emptyRes.stats, {
+      completedToday: 0,
+      runningCount: 0,
+      attentionCount: 0,
+      totalTasks: 0,
+      totalMoments: 0,
+      dayKey: "2026-12-08",
+    });
+
+    // 2) Active group + separate group for strict isolation checks
+    const empA = await makeEmp("阿橙", "u1");
+    const empB = await makeEmp("阿青", "u1");
+    const empC = await makeEmp("阿休", "u1");
+    const groupA = await engine.groups.create(u1, { name: "核心研发群", employees: [empA, empB, empC] });
+    const groupB = await engine.groups.create(u1, { name: "保密外群", employees: [empA] });
+
+    const reqMetaA = {
+      groupId: groupA.id,
+      name: groupA.name,
+      hop: 0,
+      requester: { kind: "user" as const, id: "u1", name: "alice" },
+      byOwner: true,
+    };
+    const reqMetaB = {
+      groupId: groupB.id,
+      name: groupB.name,
+      hop: 0,
+      requester: { kind: "user" as const, id: "u1", name: "alice" },
+      byOwner: true,
+    };
+
+    const workerA = await engine.employee.for(empA);
+    const workerB = await engine.employee.for(empB);
+
+    await workerA.update((st) => {
+      st.tasks.push(
+        // Completed today with markdown, deliverables (deduped with stepOutputs), and token-bearing URL + secret
+        {
+          id: "t_done_today",
+          title: "整理 Q4 性能周报",
+          text: "汇总接口耗时并输出周报",
+          status: "done",
+          summary: "## 结论\n**P99 降低 35%**，详情见 [周报](https://internal.example.com/r?token=TOPSECRET_URL) sk-liveSecretKey1234567890",
+          deliverableFiles: [{ name: "report.pdf", blobId: "blob_1" }],
+          preview: { title: "Q4 性能看板", url: "/p/1" },
+          stepOutputs: [
+            { step: 1, label: "导出图表", text: "生成 4 张对比图", files: [{ name: "report.pdf", blobId: "blob_1" }, { name: "chart.png", blobId: "blob_2" }], at: fakeNow - 25 * 60_000 },
+          ],
+          plan: [
+            { title: "拉取指标", status: "completed" },
+            { title: "生成图表", status: "completed" },
+            { title: "撰写总结", status: "completed" },
+          ],
+          createdAt: fakeNow - 60 * 60_000,
+          finishedAt: fakeNow - 10 * 60_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Completed yesterday (within 7 days, NOT completedToday)
+        {
+          id: "t_done_yesterday",
+          title: "升级依赖包",
+          text: "升级 Vite 到最新版本",
+          status: "done",
+          result: "已完成升级并通过全部单测",
+          createdAt: fakeNow - 26 * 60 * 60_000,
+          finishedAt: fakeNow - 25 * 60 * 60_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Completed 20 days ago (outside default 7-day window!)
+        {
+          id: "t_done_old",
+          title: "陈年归档任务",
+          text: "二十天前的任务",
+          status: "done",
+          createdAt: fakeNow - 21 * 86_400_000,
+          finishedAt: fakeNow - 20 * 86_400_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Recurring schedule template shell (da5990d) -> MUST BE SKIPPED
+        {
+          id: "t_sched_tpl",
+          title: "每日站点巡检模板",
+          text: "每天定时检查站点状态",
+          status: "deferred",
+          schedule: { at: fakeNow + 3600_000, repeat: { every: "day" }, request: "每天检查" } as any,
+          createdAt: fakeNow - 3 * 86_400_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Silent no-op recurring child run -> MUST BE SKIPPED
+        {
+          id: "t_sched_silent",
+          title: "每日站点巡检",
+          templateTitle: "每日站点巡检模板",
+          text: "执行巡检",
+          status: "done",
+          scheduleTemplateId: "t_sched_tpl",
+          runSeq: 4,
+          silent: true,
+          delivered: false,
+          createdAt: fakeNow - 2 * 60 * 60_000,
+          finishedAt: fakeNow - 110 * 60_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Delivered recurring child run -> MUST BE INCLUDED
+        {
+          id: "t_sched_delivered",
+          title: "每日站点巡检",
+          templateTitle: "每日站点巡检模板",
+          text: "执行巡检",
+          status: "done",
+          summary: "发现 CDN 缓存命中率下降 8%，已生成告警简报",
+          scheduleTemplateId: "t_sched_tpl",
+          runSeq: 5,
+          silent: false,
+          delivered: true,
+          scheduleFiredAt: fakeNow - 40 * 60_000,
+          createdAt: fakeNow - 40 * 60_000,
+          finishedAt: fakeNow - 35 * 60_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Other-group task -> MUST NEVER LEAK
+        {
+          id: "t_other_group",
+          title: "SECRET_OTHER_GROUP_TASK",
+          text: "保密外群机密任务内容",
+          status: "done",
+          summary: "LEAK_OTHER_GROUP",
+          createdAt: fakeNow - 15 * 60_000,
+          finishedAt: fakeNow - 12 * 60_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaB,
+        },
+        // Private non-group task (no `group` field) -> MUST NEVER LEAK
+        {
+          id: "t_private_1v1",
+          title: "SECRET_PRIVATE_TASK",
+          text: "用户私聊布置的个人任务",
+          status: "done",
+          summary: "LEAK_PRIVATE_TASK",
+          createdAt: fakeNow - 15 * 60_000,
+          finishedAt: fakeNow - 11 * 60_000,
+          profile: empA,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+        },
+      );
+    });
+
+    await workerB.update((st) => {
+      st.tasks.push(
+        // Running task with plan + progress array
+        {
+          id: "t_running_b",
+          title: "重构消息检索索引",
+          text: "优化中文分词查询",
+          status: "running",
+          plan: [
+            { title: "梳理表结构", status: "completed" },
+            { title: "写入倒排索引", status: "in_progress" },
+            { title: "压测验证", status: "pending" },
+          ],
+          progress: [{ text: "正在批量构建历史索引分片", at: fakeNow - 3 * 60_000 }],
+          createdAt: fakeNow - 30 * 60_000,
+          profile: empB,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Attention task (approval) — even if created > 7 days ago, open tasks MUST remain visible!
+        {
+          id: "t_approval_b",
+          title: "上线数据库索引变更",
+          text: "申请在生产库执行迁移",
+          status: "approval",
+          approval: "确认在低峰期执行 CREATE INDEX password=hunter2",
+          createdAt: fakeNow - 10 * 86_400_000,
+          profile: empB,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+        // Failed task with noisy stack trace -> stack trace must be stripped!
+        {
+          id: "t_failed_b",
+          title: "同步外部财务账单",
+          text: "拉取账单 CSV",
+          status: "failed",
+          error: "上游接口超时 504\n    at fetchBill (server/bill.ts:42:11)\n    at run (server/worker.ts:99:5)",
+          createdAt: fakeNow - 90 * 60_000,
+          finishedAt: fakeNow - 80 * 60_000,
+          profile: empB,
+          cwd: ".",
+          owner: { token: "", name: "alice" },
+          group: reqMetaA,
+        },
+      );
+    });
+
+    // Seed mirrored 2-person encounter -> should dedupe into 1 card with peer like + comment!
+    await appendEpisodicEntry(
+      store,
+      empA,
+      { groupId: groupA.id, kind: "encounter", zone: "tavern", summary: "和阿青在茶水间聊了聊索引分片思路", peers: [empB] },
+      { now: fakeNow - 5 * 60_000 },
+    );
+    await appendEpisodicEntry(
+      store,
+      empB,
+      { groupId: groupA.id, kind: "encounter", zone: "tavern", summary: "阿橙顺手分享了压测脚本模板，省了不少事", peers: [empA] },
+      { now: fakeNow - 4 * 60_000 },
+    );
+    // Seed private 1v1 chat_note (no groupId AND with groupId) -> MUST NEVER LEAK!
+    await appendEpisodicEntry(
+      store,
+      empA,
+      { kind: "chat_note", summary: "SECRET_PRIVATE_CHAT_1V1_NOTE" },
+      { now: fakeNow - 2 * 60_000 },
+    );
+    await appendEpisodicEntry(
+      store,
+      empA,
+      { groupId: groupA.id, kind: "chat_note", summary: "SECRET_GROUP_TAGGED_CHAT_NOTE" },
+      { now: fakeNow - 2 * 60_000 },
+    );
+    // Seed other-group episodic entry -> MUST NEVER LEAK!
+    await appendEpisodicEntry(
+      store,
+      empA,
+      { groupId: groupB.id, kind: "activity", zone: "plaza", summary: "SECRET_OTHER_GROUP_EPISODIC" },
+      { now: fakeNow - 2 * 60_000 },
+    );
+
+    const res = await engine.town.getChronicles(u1, groupA.id);
+    assert.equal(llmCalls, 0, "Moments synthesis MUST spend zero LLM tokens");
+
+    // Chronological newest-first order
+    for (let i = 1; i < res.moments.length; i++) {
+      assert(res.moments[i - 1].ts >= res.moments[i].ts, "moments must be sorted newest-first");
+    }
+
+    // Privacy & redaction checks across entire serialized response
+    const wire = JSON.stringify(res);
+    assert(!wire.includes("SECRET_OTHER_GROUP_TASK"));
+    assert(!wire.includes("LEAK_OTHER_GROUP"));
+    assert(!wire.includes("SECRET_PRIVATE_TASK"));
+    assert(!wire.includes("LEAK_PRIVATE_TASK"));
+    assert(!wire.includes("SECRET_PRIVATE_CHAT_1V1_NOTE"));
+    assert(!wire.includes("SECRET_GROUP_TAGGED_CHAT_NOTE"));
+    assert(!wire.includes("SECRET_OTHER_GROUP_EPISODIC"));
+    assert(!wire.includes("TOPSECRET_URL"));
+    assert(!wire.includes("sk-liveSecretKey1234567890"));
+    assert(!wire.includes("hunter2"));
+    assert(!wire.includes("fetchBill (server/bill.ts"));
+    assert(!/"(?:affinity|valence|arousal|personality)"\s*:/.test(wire), "never leak raw numeric soul/bond fields");
+
+    // Excluded tasks: recurring template, silent child run, 20-day-old ended task
+    const taskIds = new Set(res.moments.filter((m) => m.task).map((m) => m.task!.id));
+    assert(!taskIds.has("t_sched_tpl"), "recurring template shell must be excluded");
+    assert(!taskIds.has("t_sched_silent"), "silent recurring child run must be excluded");
+    assert(!taskIds.has("t_done_old"), "ended task older than 7-day window must be excluded");
+
+    // Included tasks: done today, done yesterday, delivered recurring run, running, old open approval, failed
+    assert(taskIds.has("t_done_today"));
+    assert(taskIds.has("t_done_yesterday"));
+    assert(taskIds.has("t_sched_delivered"));
+    assert(taskIds.has("t_running_b"));
+    assert(taskIds.has("t_approval_b"), "open attention task older than 7 days must still stay visible");
+    assert(taskIds.has("t_failed_b"));
+
+    // Detailed card checks
+    const doneToday = res.moments.find((m) => m.task?.id === "t_done_today")!;
+    assert.equal(doneToday.kind, "task_done");
+    assert.equal(doneToday.tag, "完成交付");
+    assert.equal(doneToday.dayKey, "2026-12-08");
+    assert.equal(doneToday.task!.statusLabel, "已完成");
+    assert.equal(doneToday.task!.artifactCount, 3, "report.pdf deduped + chart.png + preview = 3");
+    assert.equal(doneToday.task!.canOpen, true);
+    assert(doneToday.task!.stepInfo?.includes("3/3"));
+    assert(doneToday.task!.summary?.includes("P99 降低 35%"));
+    assert(doneToday.task!.summary?.includes("周报"));
+    assert(!doneToday.likes, "never fabricate likes on task cards");
+
+    const schedDelivered = res.moments.find((m) => m.task?.id === "t_sched_delivered")!;
+    assert.equal(schedDelivered.kind, "task_done");
+    assert.equal(schedDelivered.tag, "定时交付");
+    assert.equal(schedDelivered.task!.statusLabel, "已交付");
+    assert.equal(schedDelivered.task!.scheduleTemplateId, "t_sched_tpl");
+    assert.equal(schedDelivered.task!.runSeq, 5);
+    assert(schedDelivered.text.includes("第 5 次"));
+
+    const runningCard = res.moments.find((m) => m.task?.id === "t_running_b")!;
+    assert.equal(runningCard.kind, "task_running");
+    assert.equal(runningCard.tag, "推进中");
+    assert(runningCard.task!.stepInfo?.includes("1/3"));
+
+    const approvalCard = res.moments.find((m) => m.task?.id === "t_approval_b")!;
+    assert.equal(approvalCard.kind, "task_attention");
+    assert.equal(approvalCard.tag, "待确认");
+    assert.equal(approvalCard.task!.statusLabel, "待你确认");
+
+    const failedCard = res.moments.find((m) => m.task?.id === "t_failed_b")!;
+    assert.equal(failedCard.kind, "task_failed");
+    assert.equal(failedCard.tag, "异常中断");
+    assert(failedCard.task!.summary?.includes("上游接口超时 504"));
+
+    // Encounter pair deduplication + grounded peer like & comment
+    const encMoments = res.moments.filter((m) => m.kind === "encounter");
+    assert.equal(encMoments.length, 1, "mirrored pair encounter entries must deduplicate into 1 card");
+    assert.equal(encMoments[0].participants?.length, 2);
+    assert(encMoments[0].likes?.includes("阿青"));
+    assert.equal(encMoments[0].comments?.length, 1);
+    assert.equal(encMoments[0].comments![0].authorName, "阿青");
+
+    // Stats & full-roster memberSummaries (including idle empC!)
+    assert.equal(res.stats.dayKey, "2026-12-08");
+    assert.equal(res.stats.completedToday, 2, "t_done_today + t_sched_delivered finished on 2026-12-08 CST");
+    assert.equal(res.stats.runningCount, 1);
+    assert.equal(res.stats.attentionCount, 1);
+    assert.equal(res.stats.totalTasks, 6);
+    assert.equal(res.stats.totalMoments, res.moments.length);
+
+    assert.equal(res.memberSummaries.length, 3);
+    const sumA = res.memberSummaries.find((s) => s.employeeId === empA)!;
+    const sumB = res.memberSummaries.find((s) => s.employeeId === empB)!;
+    const sumC = res.memberSummaries.find((s) => s.employeeId === empC)!;
+    assert.equal(sumA.completedCount, 3);
+    assert.equal(sumA.latestTaskTitle, "整理 Q4 性能周报");
+    assert.equal(sumB.runningCount, 1);
+    assert.equal(sumB.attentionCount, 1);
+    assert.equal(sumB.failedCount, 1);
+    assert.equal(sumB.latestTaskTitle, "重构消息检索索引");
+    assert.equal(sumC.momentCount, 0);
+
+    // Filtering by employeeId narrows moments while keeping full memberSummaries & stats
+    const onlyB = await engine.town.getChronicles(u1, groupA.id, { employeeId: empB });
+    assert.equal(onlyB.memberSummaries.length, 3);
+    assert(onlyB.moments.some((m) => m.task?.id === "t_running_b"));
+    assert(onlyB.moments.some((m) => m.kind === "encounter"), "encounters involving empB stay included");
+    assert(!onlyB.moments.some((m) => m.task?.id === "t_done_today"));
+
+    // Expanding days=30 reveals the 20-day-old ended task
+    const wide = await engine.town.getChronicles(u1, groupA.id, { days: 30 });
+    assert(wide.moments.some((m) => m.task?.id === "t_done_old"));
+  } finally {
+    await close();
+  }
 });

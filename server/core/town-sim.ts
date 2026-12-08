@@ -19,6 +19,7 @@ import {
 import { THOUGHTS_KIND, type EmployeeThoughtsState } from "./thoughts";
 import { THOUGHT_KINDS } from "../../shared/thoughts";
 import type { MoodWeatherId } from "../../shared/mood-weather";
+import { beijingParts } from "../../shared/time";
 import {
   DEFAULT_VIVIDNESS_TIER,
   DEFAULT_WAKE_OVERRIDE_MS,
@@ -58,6 +59,14 @@ import {
   type TownBondView,
   type TownBubblePayload,
   type TownChronicle,
+  type TownChroniclesOptions,
+  type TownChroniclesResponse,
+  type TownMomentComment,
+  type TownMomentItem,
+  type TownMomentKind,
+  type TownMomentMemberSummary,
+  type TownMomentParticipant,
+  type TownMomentTaskCard,
   type TownNpcDossier,
   type TownNpcSnapshot,
   type TownReverseQuest,
@@ -3037,19 +3046,506 @@ export class TownSimulation {
   }
 
   // -------------------------------------------------------------------------
-  // Chronicles API
+  // Chronicles & WeChat Moments (`朋友圈`) Feed API (Zero LLM tokens!)
   // -------------------------------------------------------------------------
 
-  async getChronicles(viewer: Viewer, groupId: string, opts?: { markRead?: boolean }): Promise<TownChronicle[]> {
-    await this.engine.groups.mine(viewer, groupId);
-    const list = await listChronicles(this.store, groupId, 16);
-    if (opts?.markRead && list[0]) {
+  async getChronicles(
+    viewer: Viewer,
+    groupId: string,
+    opts?: TownChroniclesOptions,
+  ): Promise<TownChroniclesResponse> {
+    const now = this.now();
+    const group = await this.engine.groups.mine(viewer, groupId);
+    const days = clampInt(opts?.days, DEFAULT_MOMENT_DAYS, 1, MAX_MOMENT_DAYS);
+    const limit = clampInt(opts?.limit, DEFAULT_MOMENT_LIMIT, 1, MAX_MOMENT_LIMIT);
+    const filterEmployeeId = typeof opts?.employeeId === "string" ? opts.employeeId.trim() : "";
+    const cutoffMs = now - days * 86_400_000;
+    const todayDayKey = beijingDayKey(now);
+
+    const [people, groupTaskRows, chronicles, readMark, trophyShelf, rumorBoard] = await Promise.all([
+      this.engine.groups.people(group),
+      this.store.employeeGroupTasks(group.id),
+      listChronicles(this.store, groupId, 16),
+      this.store.object<{ issueId: string }>(TOWN_CHRONICLE_READ_KIND, `${viewer.id}:${groupId}`),
+      this.loadTrophyShelf(groupId),
+      loadRumorBoard(this.store, groupId, now),
+    ]);
+
+    const latestChronicle = chronicles[0] || null;
+    let unread = !!latestChronicle && readMark?.issueId !== latestChronicle.id;
+    if (opts?.markRead && latestChronicle) {
       await this.store.save(TOWN_CHRONICLE_READ_KIND, `${viewer.id}:${groupId}`, {
-        issueId: list[0].id,
-        readAt: this.now(),
+        issueId: latestChronicle.id,
+        readAt: now,
+      });
+      unread = false;
+    }
+
+    const employees = people.filter((p) => p.kind === "employee");
+    const empIds = employees.map((e) => e.id);
+    const empMap = new Map(employees.map((e) => [e.id, e]));
+    const rosterIndex = new Map(employees.map((e, i) => [e.id, i]));
+
+    const [weathers, worldMap, episodicLists] = empIds.length
+      ? await Promise.all([
+          employeeMoodWeathers(this.store, employees, viewer.id, now).catch(() => new Map<string, MoodWeatherId>()),
+          this.store.objectsByIds<NpcWorldState>(
+            NPC_WORLD_STATE_KIND,
+            empIds.map((eid) => `g:${groupId}:${eid}`),
+          ),
+          Promise.all(empIds.map((eid) => getEpisodicEntries(this.store, eid, { now, groupId, limit: 16 }))),
+        ])
+      : [new Map<string, MoodWeatherId>(), new Map<string, NpcWorldState>(), []];
+
+    const moodFor = (employeeId: string, ts: number): string | undefined => {
+      if (now - ts > 24 * 60 * 60_000) return undefined;
+      const w = weathers.get(employeeId);
+      return w ? MOMENT_MOOD_LABELS[w] : undefined;
+    };
+
+    const momentMap = new Map<string, TownMomentItem>();
+    const addOrKeepMoment = (item: TownMomentItem) => {
+      if (!momentMap.has(item.id)) momentMap.set(item.id, item);
+    };
+
+    // Per-employee accumulators for memberSummaries
+    const taskCounts = new Map<
+      string,
+      {
+        completedCount: number;
+        runningCount: number;
+        attentionCount: number;
+        failedCount: number;
+        latestActiveTs: number;
+        latestActiveTitle?: string;
+        latestAnyTs: number;
+        latestAnyTitle?: string;
+        doneTimestamps: number[];
+      }
+    >();
+    const ensureCounts = (eid: string) => {
+      let c = taskCounts.get(eid);
+      if (!c) {
+        c = {
+          completedCount: 0,
+          runningCount: 0,
+          attentionCount: 0,
+          failedCount: 0,
+          latestActiveTs: -1,
+          latestAnyTs: -1,
+          doneTimestamps: [],
+        };
+        taskCounts.set(eid, c);
+      }
+      return c;
+    };
+
+    let completedToday = 0;
+    let runningCount = 0;
+    let attentionCount = 0;
+    let totalTasks = 0;
+
+    // 1) Real group tasks (task-first, strictly scoped to task.group?.groupId === group.id & current roster)
+    for (const row of groupTaskRows) {
+      const emp = empMap.get(row.employee);
+      if (!emp) continue;
+      let task: Task;
+      try {
+        task = JSON.parse(row.data) as Task;
+      } catch {
+        continue;
+      }
+      if (!task || typeof task.id !== "string" || !task.id) continue;
+      if (task.group?.groupId !== group.id) continue;
+      if (task.status === "deleted") continue;
+      // Skip recurring schedule template shells (Option B in da5990d) — concrete executions live on child runs.
+      if (task.schedule?.repeat && !task.scheduleTemplateId) continue;
+      // Skip silent no-op completed child runs to avoid polling noise in the feed.
+      if (task.scheduleTemplateId && task.silent === true && task.status === "done") continue;
+
+      const meta = classifyMomentTaskStatus(task);
+      const ts = resolveMomentTaskTimestamp(task, meta.kind, now);
+      if (!meta.isOpen && ts < cutoffMs) continue;
+
+      const dayKey = beijingDayKey(ts);
+      const built = buildMomentTaskPayload(task, emp.id, meta);
+      const mood = moodFor(emp.id, ts);
+
+      addOrKeepMoment({
+        id: `task:${emp.id}:${task.id}`,
+        dayKey,
+        ts,
+        authorId: emp.id,
+        authorName: emp.name,
+        authorAvatar: emp.avatar || "",
+        kind: meta.kind,
+        tag: meta.tag,
+        text: built.caption,
+        location: meta.location,
+        ...(mood ? { mood } : {}),
+        zone: meta.zone,
+        task: built.card,
+      });
+
+      totalTasks += 1;
+      const c = ensureCounts(emp.id);
+      if (meta.kind === "task_done") {
+        c.completedCount += 1;
+        c.doneTimestamps.push(ts);
+        if (dayKey === todayDayKey) completedToday += 1;
+      } else if (meta.kind === "task_running") {
+        c.runningCount += 1;
+        runningCount += 1;
+      } else if (meta.kind === "task_attention") {
+        c.attentionCount += 1;
+        attentionCount += 1;
+      } else if (meta.kind === "task_failed") {
+        c.failedCount += 1;
+      }
+
+      if ((meta.kind === "task_attention" || meta.kind === "task_running") && ts >= c.latestActiveTs) {
+        c.latestActiveTs = ts;
+        c.latestActiveTitle = built.card.title;
+      }
+      if (ts >= c.latestAnyTs) {
+        c.latestAnyTs = ts;
+        c.latestAnyTitle = built.card.title;
+      }
+    }
+
+    // 2) Trophies unlocked within lookback window
+    const trophyTimestampsByEmp = new Map<string, number[]>();
+    for (const tr of trophyShelf.trophies) {
+      const ts = positiveTs(tr.earnedAt) || now;
+      if (ts < cutoffMs) continue;
+      const involved = (tr.employeeIds || [])
+        .map((eid) => empMap.get(eid))
+        .filter((e): e is NonNullable<typeof e> => Boolean(e));
+      const lead = involved[0];
+      const title = cleanMomentText(tr.title, 48) || "新荣誉";
+      const subtitle = cleanMomentText(tr.subtitle, 96);
+      const text = cleanMomentText(
+        subtitle && subtitle !== title
+          ? `把「${title}」摆上了荣誉架：${subtitle}`
+          : `解锁了「${title}」，摆上荣誉架留念。`,
+        140,
+      );
+      if (!text) continue;
+      for (const p of involved) {
+        const arr = trophyTimestampsByEmp.get(p.id) || [];
+        arr.push(ts);
+        trophyTimestampsByEmp.set(p.id, arr);
+      }
+      const participants: TownMomentParticipant[] | undefined =
+        involved.length > 1
+          ? involved.map((p) => ({ id: p.id, name: p.name, ...(p.avatar ? { avatar: p.avatar } : {}) }))
+          : undefined;
+      const likes = involved.length > 1 ? involved.slice(1).map((p) => p.name) : undefined;
+      const mood = lead ? moodFor(lead.id, ts) : undefined;
+
+      addOrKeepMoment({
+        id: `trophy:${tr.id}`,
+        dayKey: beijingDayKey(ts),
+        ts,
+        authorId: lead ? lead.id : "system",
+        authorName: lead ? lead.name : "工作室动态",
+        authorAvatar: lead ? lead.avatar || "" : "",
+        kind: "trophy",
+        tag: "解锁荣誉",
+        text,
+        location: TOWN_ZONE_LABELS.trophy_shelf,
+        ...(mood ? { mood } : {}),
+        zone: "trophy_shelf",
+        ...(likes?.length ? { likes } : {}),
+        ...(participants ? { participants } : {}),
       });
     }
-    return list;
+
+    // 3) Group-scoped episodic memories & encounters (STRICT privacy: exclude private 1v1 chat_note and non-group entries!)
+    const rumorById = new Map(rumorBoard.rumors.map((r) => [r.id, r]));
+    const encounterMap = new Map<string, TownMomentItem>();
+
+    for (let i = 0; i < employees.length; i++) {
+      const emp = employees[i];
+      const entries = episodicLists[i] || [];
+      const empCounts = taskCounts.get(emp.id);
+      const empTrophyTs = trophyTimestampsByEmp.get(emp.id) || [];
+
+      for (const entry of entries) {
+        // CRITICAL: getEpisodicEntries includes entries without groupId for private chat context;
+        // for the shared group feed we MUST require exact groupId match AND exclude chat_note!
+        if (entry.groupId !== groupId) continue;
+        if (entry.kind === "chat_note") continue;
+        if (entry.kind === "chronicle") continue;
+        const ts = positiveTs(entry.at);
+        if (!ts || ts < cutoffMs) continue;
+
+        const text = cleanMomentText(entry.summary, 130);
+        if (!text) continue;
+
+        if (entry.kind === "task_milestone") {
+          const nearTaskDone = empCounts?.doneTimestamps.some((t) => Math.abs(t - ts) <= 10 * 60_000);
+          const nearTrophy = empTrophyTs.some((t) => Math.abs(t - ts) <= 10 * 60_000);
+          if (nearTaskDone || nearTrophy) continue;
+        }
+
+        const zone: TownZoneId | undefined = entry.zone && isTownZoneId(entry.zone) ? entry.zone : undefined;
+        const location = zone ? TOWN_ZONE_LABELS[zone] : "工作室";
+
+        if (entry.kind === "encounter") {
+          const peers = (entry.peers || [])
+            .filter((pid) => pid !== emp.id)
+            .map((pid) => empMap.get(pid))
+            .filter((p): p is NonNullable<typeof p> => Boolean(p));
+          const participantIds = [emp.id, ...peers.map((p) => p.id)].sort();
+          const bucket = Math.floor(ts / (5 * 60_000));
+          const dedupeId = `enc:${participantIds.join("+")}:${bucket}`;
+          const existing = encounterMap.get(dedupeId);
+          if (existing) {
+            // Merge the peer's distinct perspective as a grounded comment & participant/like.
+            if (!existing.participants) {
+              const lead = empMap.get(existing.authorId);
+              existing.participants = lead
+                ? [{ id: lead.id, name: lead.name, ...(lead.avatar ? { avatar: lead.avatar } : {}) }]
+                : [];
+            }
+            if (!existing.participants.some((p) => p.id === emp.id)) {
+              existing.participants.push({ id: emp.id, name: emp.name, ...(emp.avatar ? { avatar: emp.avatar } : {}) });
+            }
+            if (existing.authorId !== emp.id) {
+              const likes = new Set(existing.likes || []);
+              likes.add(emp.name);
+              existing.likes = [...likes];
+            }
+            if (
+              existing.authorId !== emp.id &&
+              normalizeForCompare(text) !== normalizeForCompare(existing.text) &&
+              (existing.comments?.length || 0) < 2 &&
+              !existing.comments?.some((c) => c.authorId === emp.id)
+            ) {
+              existing.comments = [...(existing.comments || []), { authorId: emp.id, authorName: emp.name, text, ts }];
+            }
+            if (ts > existing.ts) {
+              existing.ts = ts;
+              existing.dayKey = beijingDayKey(ts);
+            }
+            continue;
+          }
+
+          const participants: TownMomentParticipant[] | undefined =
+            peers.length > 0
+              ? [
+                  { id: emp.id, name: emp.name, ...(emp.avatar ? { avatar: emp.avatar } : {}) },
+                  ...peers.map((p) => ({ id: p.id, name: p.name, ...(p.avatar ? { avatar: p.avatar } : {}) })),
+                ]
+              : undefined;
+          const likes = peers.length > 0 ? peers.map((p) => p.name) : undefined;
+          const mood = moodFor(emp.id, ts);
+          const encItem: TownMomentItem = {
+            id: dedupeId,
+            dayKey: beijingDayKey(ts),
+            ts,
+            authorId: emp.id,
+            authorName: emp.name,
+            authorAvatar: emp.avatar || "",
+            kind: "encounter",
+            tag: "同事互动",
+            text,
+            location,
+            ...(mood ? { mood } : {}),
+            ...(zone ? { zone } : {}),
+            ...(likes?.length ? { likes } : {}),
+            ...(participants ? { participants } : {}),
+          };
+          encounterMap.set(dedupeId, encItem);
+          continue;
+        }
+
+        // Other safe group episodic entries -> "memory"
+        const tag =
+          entry.kind === "world_event"
+            ? "工作室动态"
+            : entry.kind === "board_reaction"
+              ? "看板回应"
+              : "办公动态";
+        const comments: TownMomentComment[] = [];
+        if (entry.rumorId) {
+          const rumor = rumorById.get(entry.rumorId);
+          if (rumor) {
+            const hops = Object.values(rumor.holders || {})
+              .filter((h) => h.employeeId !== emp.id && h.hop > 0 && empMap.has(h.employeeId))
+              .sort((a, b) => a.heardAt - b.heardAt);
+            for (const h of hops) {
+              const peer = empMap.get(h.employeeId)!;
+              const hopText = cleanMomentText(h.versionText, 88);
+              if (hopText && normalizeForCompare(hopText) !== normalizeForCompare(text)) {
+                comments.push({ authorId: peer.id, authorName: peer.name, text: hopText, ts: h.heardAt });
+                if (comments.length >= 2) break;
+              }
+            }
+          }
+        }
+        const mood = moodFor(emp.id, ts);
+        addOrKeepMoment({
+          id: `mem:${emp.id}:${entry.id}`,
+          dayKey: beijingDayKey(ts),
+          ts,
+          authorId: emp.id,
+          authorName: emp.name,
+          authorAvatar: emp.avatar || "",
+          kind: "memory",
+          tag,
+          text,
+          location,
+          ...(mood ? { mood } : {}),
+          ...(zone ? { zone } : {}),
+          ...(comments.length ? { comments } : {}),
+        });
+      }
+    }
+    for (const item of encounterMap.values()) {
+      addOrKeepMoment(item);
+    }
+
+    // 4) Recent chronicle issues as compact group digest cards (up to 5 within window)
+    let digestsAdded = 0;
+    for (const ch of chronicles) {
+      if (digestsAdded >= 5) break;
+      const ts = positiveTs(ch.createdAt);
+      if (!ts || ts < cutoffMs) continue;
+      const headlines = (ch.items || [])
+        .map((it) => cleanMomentText(it.headline, 44))
+        .filter(Boolean)
+        .slice(0, 3);
+      const digestTitle = cleanMomentText(ch.title, 44);
+      const digestSubtitle = cleanMomentText(ch.subtitle, 100);
+      const text = cleanMomentText(
+        headlines.length
+          ? `${digestTitle ? `${digestTitle}：` : ""}${headlines.join(" · ")}`
+          : digestSubtitle || digestTitle,
+        140,
+      );
+      if (!text) continue;
+
+      const participantMap = new Map<string, TownMomentParticipant>();
+      const comments: TownMomentComment[] = [];
+      for (const it of (ch.items || []).slice(0, 3)) {
+        const involvedLive = (it.involvedEmployeeIds || [])
+          .map((eid) => empMap.get(eid))
+          .filter((e): e is NonNullable<typeof e> => Boolean(e));
+        for (const p of involvedLive) {
+          if (participantMap.size < 6 && !participantMap.has(p.id)) {
+            participantMap.set(p.id, { id: p.id, name: p.name, ...(p.avatar ? { avatar: p.avatar } : {}) });
+          }
+        }
+        const body = cleanMomentText(it.body || it.headline, 84);
+        if (body) {
+          const lead = involvedLive[0];
+          comments.push({
+            ...(lead ? { authorId: lead.id } : {}),
+            authorName: lead ? lead.name : "简报摘录",
+            text: body,
+            ts,
+          });
+        }
+      }
+      const participants = participantMap.size ? [...participantMap.values()] : undefined;
+
+      addOrKeepMoment({
+        id: `digest:${ch.id}`,
+        dayKey: beijingDayKey(ts),
+        ts,
+        authorId: "system",
+        authorName: "工作室简报",
+        authorAvatar: "",
+        kind: "digest",
+        tag: "每日速览",
+        text,
+        location: "工作室",
+        ...(comments.length ? { comments } : {}),
+        ...(participants ? { participants } : {}),
+      });
+      digestsAdded += 1;
+    }
+
+    const allMoments = [...momentMap.values()].sort((a, b) => b.ts - a.ts || a.id.localeCompare(b.id));
+
+    // Per-member summary counts across allMoments (always full roster for top avatar filter strip)
+    const memberMomentCount = new Map<string, number>();
+    for (const m of allMoments) {
+      const seen = new Set<string>();
+      if (empMap.has(m.authorId)) seen.add(m.authorId);
+      if (m.task?.employeeId && empMap.has(m.task.employeeId)) seen.add(m.task.employeeId);
+      for (const p of m.participants || []) {
+        if (empMap.has(p.id)) seen.add(p.id);
+      }
+      for (const eid of seen) {
+        memberMomentCount.set(eid, (memberMomentCount.get(eid) || 0) + 1);
+      }
+    }
+
+    const memberSummaries: TownMomentMemberSummary[] = employees
+      .map((emp) => {
+        const c = taskCounts.get(emp.id);
+        const world = worldMap.get(`g:${groupId}:${emp.id}`);
+        const latestTaskTitle = c?.latestActiveTitle || c?.latestAnyTitle;
+        const latestActivity = emp.sleeping
+          ? NPC_ACTIVITY_LABELS.sleeping_mode
+          : world?.activity
+            ? NPC_ACTIVITY_LABELS[world.activity]
+            : undefined;
+        const restState: NpcRestState = emp.sleeping ? "none" : (world?.restState ?? "none");
+        return {
+          employeeId: emp.id,
+          name: emp.name,
+          avatar: emp.avatar || "",
+          completedCount: c?.completedCount || 0,
+          runningCount: c?.runningCount || 0,
+          attentionCount: c?.attentionCount || 0,
+          failedCount: c?.failedCount || 0,
+          momentCount: memberMomentCount.get(emp.id) || 0,
+          ...(latestTaskTitle ? { latestTaskTitle } : {}),
+          ...(latestActivity ? { latestActivity } : {}),
+          restState,
+          sleeping: Boolean(emp.sleeping),
+        };
+      })
+      .sort((a, b) => {
+        const rank = (s: TownMomentMemberSummary) =>
+          s.attentionCount > 0 ? 3 : s.runningCount > 0 ? 2 : s.momentCount > 0 ? 1 : 0;
+        return (
+          rank(b) - rank(a) ||
+          b.completedCount - a.completedCount ||
+          b.momentCount - a.momentCount ||
+          (rosterIndex.get(a.employeeId) ?? 0) - (rosterIndex.get(b.employeeId) ?? 0)
+        );
+      });
+
+    const filteredMoments = filterEmployeeId
+      ? allMoments.filter(
+          (m) =>
+            m.authorId === filterEmployeeId ||
+            m.task?.employeeId === filterEmployeeId ||
+            m.participants?.some((p) => p.id === filterEmployeeId),
+        )
+      : allMoments;
+
+    const moments = filteredMoments.slice(0, limit);
+
+    return {
+      chronicles,
+      unread,
+      moments,
+      memberSummaries,
+      stats: {
+        completedToday,
+        runningCount,
+        attentionCount,
+        totalTasks,
+        totalMoments: allMoments.length,
+        dayKey: todayDayKey,
+      },
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -3541,4 +4037,384 @@ export class TownSimulation {
     });
     return event;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Token Moments (`朋友圈`) Helpers
+// ---------------------------------------------------------------------------
+
+const DEFAULT_MOMENT_DAYS = 7;
+const MAX_MOMENT_DAYS = 30;
+const DEFAULT_MOMENT_LIMIT = 80;
+const MAX_MOMENT_LIMIT = 120;
+
+const MOMENT_MOOD_LABELS: Record<MoodWeatherId, string> = {
+  sparkle_sun: "✨ 晴空万里",
+  sun: "☀️ 心情晴朗",
+  partly_cloudy: "⛅ 多云转晴",
+  breeze: "🍃 微风惬意",
+  cloudy: "☁️ 平静专注",
+  drizzle: "🌦️ 略微疲惫",
+  rain: "🌧️ 稍微低落",
+  thunder: "⚡ 压力偏大",
+};
+
+const MOMENT_TASK_STATUS_LABELS: Record<string, string> = {
+  queued: "排队中",
+  running: "执行中",
+  recovering: "自动恢复中",
+  background_wait: "后台等待中",
+  deferred: "等待触发",
+  waiting: "待补充信息",
+  approval: "待你确认",
+  done: "已完成",
+  failed: "失败",
+  stopped: "已停止",
+  cancelled: "已取消",
+  incomplete: "未完成",
+  sealed: "已封存",
+  pending: "待执行",
+  in_progress: "进行中",
+  completed: "已完成",
+  blocked: "受阻",
+};
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function positiveTs(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function beijingDayKey(ts: number): string {
+  const p = beijingParts(Number.isFinite(ts) ? ts : Date.now());
+  return `${p.year}-${String(p.month + 1).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+}
+
+function normalizeForCompare(text: string): string {
+  return text.replace(/[\s，。！？、；：,.!?;:「」『』""''（）()]/g, "").toLowerCase();
+}
+
+function extractTextField(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    for (const key of ["summary", "text", "question", "reason", "message", "title"]) {
+      if (typeof rec[key] === "string" && rec[key].trim()) return rec[key];
+    }
+  }
+  return "";
+}
+
+function cleanMomentText(raw: unknown, maxChars: number): string {
+  let s = extractTextField(raw);
+  if (!s || !s.trim()) return "";
+
+  // Drop noisy multi-line stack traces before clipping.
+  s = s
+    .replace(/\r?\n\s*Traceback \(most recent call last\):[\s\S]*/i, "")
+    .replace(/^Traceback \(most recent call last\):[\s\S]*?\r?\n([^\s].*)$/i, "$1")
+    .replace(/\r?\n\s*at\s+\S+\s+\([^)]+\)[\s\S]*/g, "")
+    .replace(/\s+at\s+[A-Za-z0-9_$.<>]+\s+\([^)\s]+:\d+:\d+\).*$/g, "");
+
+  // Extra secret redaction for bare OTPs & relative-path query tokens before markdown stripping.
+  s = s
+    .replace(/(验证码|otp|one[-\s]?time|2fa|mfa)\s*[:：]?\s*\d{4,8}/gi, "$1[已脱敏]")
+    .replace(/([?&](?:token|access_token|api[_-]?key|secret|sig|signature|auth|key|password)=)[^&\s"'）)\]]+/gi, "$1[已脱敏]")
+    .replace(/```[\s\S]*?```/g, "[代码片段]")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/gi, "$1")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/(?:^|\r?\n)\s{0,3}#{1,6}\s+/g, " ")
+    .replace(/(?:^|\r?\n)\s*>\s*/g, " ")
+    .replace(/(?:^|\r?\n)\s*[-*•]\s+/g, " ")
+    .replace(/`([^`\r\n]+)`/g, "$1")
+    .replace(/(\*\*|__|~~)/g, "");
+
+  return sanitizeTownText(s, maxChars);
+}
+
+type MomentTaskMeta = {
+  kind: Extract<TownMomentKind, "task_done" | "task_running" | "task_attention" | "task_failed" | "task_created">;
+  tag: string;
+  statusLabel: string;
+  isOpen: boolean;
+  zone: TownZoneId;
+  location: string;
+};
+
+function classifyMomentTaskStatus(task: Task): MomentTaskMeta {
+  const status = String(task.status || "queued");
+  if (status === "done" || status === "sealed" || status === "completed") {
+    const isRecurring = Boolean(task.scheduleTemplateId);
+    return {
+      kind: "task_done",
+      tag: isRecurring ? "定时交付" : "完成交付",
+      statusLabel: isRecurring && task.delivered ? "已交付" : (MOMENT_TASK_STATUS_LABELS[status] || "已完成"),
+      isOpen: false,
+      zone: "workshop",
+      location: TOWN_ZONE_LABELS.workshop,
+    };
+  }
+  if (status === "running" || status === "recovering" || status === "in_progress" || status === "background_wait") {
+    return {
+      kind: "task_running",
+      tag: "推进中",
+      statusLabel: MOMENT_TASK_STATUS_LABELS[status] || "执行中",
+      isOpen: true,
+      zone: "workshop",
+      location: TOWN_ZONE_LABELS.workshop,
+    };
+  }
+  if (status === "waiting" || status === "approval" || status === "blocked") {
+    return {
+      kind: "task_attention",
+      tag: status === "approval" ? "待确认" : "需协助",
+      statusLabel: MOMENT_TASK_STATUS_LABELS[status] || "待处理",
+      isOpen: true,
+      zone: "plaza",
+      location: "休息区",
+    };
+  }
+  if (status === "failed" || status === "stopped" || status === "cancelled" || status === "incomplete") {
+    return {
+      kind: "task_failed",
+      tag: status === "cancelled" ? "已取消" : status === "stopped" ? "已停止" : "异常中断",
+      statusLabel: MOMENT_TASK_STATUS_LABELS[status] || "失败",
+      isOpen: false,
+      zone: "workshop",
+      location: TOWN_ZONE_LABELS.workshop,
+    };
+  }
+  return {
+    kind: "task_created",
+    tag: status === "deferred" ? "待触发" : "新接任务",
+    statusLabel: MOMENT_TASK_STATUS_LABELS[status] || "排队中",
+    isOpen: true,
+    zone: "guild_board",
+    location: TOWN_ZONE_LABELS.guild_board,
+  };
+}
+
+function latestProgressEntry(task: Task): { text: string; at: number } {
+  const prog = task.progress as unknown;
+  if (Array.isArray(prog) && prog.length) {
+    let bestText = "";
+    let bestAt = 0;
+    for (const p of prog) {
+      if (!p || typeof p !== "object") continue;
+      const rec = p as Record<string, unknown>;
+      const t = extractTextField(rec.text ?? rec.summary);
+      if (t) bestText = t;
+      const at = positiveTs(rec.at);
+      if (at > bestAt) bestAt = at;
+    }
+    return { text: bestText, at: bestAt };
+  }
+  if (prog && typeof prog === "object") {
+    const rec = prog as Record<string, unknown>;
+    return {
+      text: extractTextField(rec.summary ?? rec.text),
+      at: positiveTs(rec.at),
+    };
+  }
+  return { text: "", at: 0 };
+}
+
+function latestStepOutputEntry(task: Task): { label: string; text: string; at: number } {
+  const steps = task.stepOutputs as unknown;
+  if (!Array.isArray(steps) || !steps.length) return { label: "", text: "", at: 0 };
+  let label = "";
+  let text = "";
+  let bestAt = 0;
+  for (const s of steps) {
+    if (!s || typeof s !== "object") continue;
+    const rec = s as Record<string, unknown>;
+    const l = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : "";
+    const t = typeof rec.text === "string" && rec.text.trim() ? rec.text.trim() : "";
+    if (l) label = l;
+    if (t) text = t;
+    const at = positiveTs(rec.at);
+    if (at > bestAt) bestAt = at;
+  }
+  return { label, text, at: bestAt };
+}
+
+function resolveMomentTaskTimestamp(task: Task, kind: MomentTaskMeta["kind"], fallbackNow: number): number {
+  const finishedAt = positiveTs(task.finishedAt);
+  const createdAt = positiveTs(task.createdAt);
+  const firedAt = positiveTs(task.scheduleFiredAt);
+  const stepAt = latestStepOutputEntry(task).at;
+  const progAt = latestProgressEntry(task).at;
+  if (kind === "task_done" || kind === "task_failed") {
+    return finishedAt || Math.max(stepAt, progAt, firedAt, createdAt) || fallbackNow;
+  }
+  if (kind === "task_running" || kind === "task_attention") {
+    return Math.max(progAt, stepAt, firedAt, createdAt) || fallbackNow;
+  }
+  return firedAt || createdAt || fallbackNow;
+}
+
+function countTaskArtifacts(task: Task): number {
+  const keys = new Set<string>();
+  const addFile = (f: unknown, idx: number, prefix: string) => {
+    if (!f) return;
+    if (typeof f === "string") {
+      if (f.trim()) keys.add(`s:${f.trim()}`);
+      return;
+    }
+    if (typeof f === "object") {
+      const rec = f as Record<string, unknown>;
+      const id =
+        (typeof rec.blobId === "string" && rec.blobId) ||
+        (typeof rec.name === "string" && rec.name) ||
+        (typeof rec.path === "string" && rec.path) ||
+        `${prefix}_${idx}`;
+      keys.add(`f:${id}`);
+    }
+  };
+  if (Array.isArray(task.deliverableFiles)) {
+    task.deliverableFiles.forEach((f, i) => addFile(f, i, "deliv"));
+  }
+  if (task.preview) keys.add("preview:root");
+  if (Array.isArray(task.stepOutputs)) {
+    task.stepOutputs.forEach((s: unknown, si: number) => {
+      if (!s || typeof s !== "object") return;
+      const rec = s as Record<string, unknown>;
+      if (Array.isArray(rec.files)) {
+        rec.files.forEach((f, fi) => addFile(f, fi, `step${si}`));
+      }
+      if (rec.preview && !task.preview) {
+        const pRec = rec.preview as Record<string, unknown>;
+        const pKey = typeof pRec.title === "string" && pRec.title ? pRec.title : `step${si}`;
+        keys.add(`preview:${pKey}`);
+      }
+    });
+  }
+  return keys.size;
+}
+
+function buildTaskStepInfo(
+  task: Task,
+  kind: MomentTaskMeta["kind"],
+  stepOut: { label: string },
+  prog: { text: string },
+): string | undefined {
+  if (Array.isArray(task.plan) && task.plan.length > 0) {
+    const plan = task.plan as Array<Record<string, unknown>>;
+    const done = plan.filter((s) => s?.status === "completed").length;
+    const focus =
+      plan.find((s) => s?.status === "in_progress") ||
+      [...plan].reverse().find((s) => s?.status === "completed") ||
+      plan[0];
+    const focusTitle = cleanMomentText(focus?.title ?? focus?.text, 28);
+    const base = `已完成 ${done}/${plan.length} 步`;
+    return cleanMomentText(focusTitle ? `${base} · ${focusTitle}` : base, 56) || undefined;
+  }
+  if (stepOut.label) {
+    return cleanMomentText(`步骤 · ${stepOut.label}`, 56) || undefined;
+  }
+  if (kind === "task_running" && prog.text) {
+    return cleanMomentText(prog.text, 56) || undefined;
+  }
+  return undefined;
+}
+
+function buildMomentTaskPayload(
+  task: Task,
+  employeeId: string,
+  meta: MomentTaskMeta,
+): { card: TownMomentTaskCard; caption: string } {
+  const title = cleanMomentText(task.title || task.templateTitle || task.text || task.id, 64) || "未命名任务";
+  const stepOut = latestStepOutputEntry(task);
+  const prog = latestProgressEntry(task);
+  const stepInfo = buildTaskStepInfo(task, meta.kind, stepOut, prog);
+  const artifactCount = countTaskArtifacts(task);
+
+  const rawBodyFallback = task.text && task.text !== task.title ? task.text : "";
+  const status = String(task.status || "queued");
+  let rawSummary: unknown = "";
+  if (meta.kind === "task_done") {
+    rawSummary = task.summary || task.completion || task.result || stepOut.text || rawBodyFallback;
+  } else if (meta.kind === "task_running") {
+    rawSummary = prog.text || stepOut.text || task.checkpoint || rawBodyFallback;
+  } else if (meta.kind === "task_attention") {
+    rawSummary =
+      (status === "approval" ? task.approval : task.waiting) ||
+      task.waiting ||
+      task.approval ||
+      task.waitingAssist ||
+      task.checkpoint ||
+      prog.text;
+  } else if (meta.kind === "task_failed") {
+    rawSummary = task.error || task.summary || task.result || task.checkpoint || prog.text;
+  } else {
+    rawSummary = task.queueReason || rawBodyFallback;
+  }
+
+  let summary = cleanMomentText(rawSummary, 110);
+  if (summary && normalizeForCompare(summary) === normalizeForCompare(title)) {
+    summary = "";
+  }
+
+  const runSuffix =
+    task.scheduleTemplateId && typeof task.runSeq === "number" && task.runSeq > 0
+      ? `（第 ${task.runSeq} 次）`
+      : "";
+
+  let rawCaption = "";
+  if (meta.kind === "task_done") {
+    rawCaption = summary
+      ? `完成了「${title}」${runSuffix}：${summary}`
+      : artifactCount > 0
+        ? `完成了「${title}」${runSuffix}，共交付 ${artifactCount} 份产出。`
+        : `顺利完成了「${title}」${runSuffix}。`;
+  } else if (meta.kind === "task_running") {
+    rawCaption =
+      summary && (!stepInfo || normalizeForCompare(summary) !== normalizeForCompare(stepInfo))
+        ? `正在推进「${title}」${runSuffix}：${summary}`
+        : stepInfo
+          ? `正在推进「${title}」${runSuffix}（${stepInfo}）。`
+          : `正在专注推进「${title}」${runSuffix}。`;
+  } else if (meta.kind === "task_attention") {
+    const prompt = status === "approval" ? "需要你确认" : "需要补充信息";
+    rawCaption = summary ? `「${title}」${runSuffix}${prompt}：${summary}` : `「${title}」${runSuffix}${prompt}。`;
+  } else if (meta.kind === "task_failed") {
+    if (status === "cancelled") {
+      rawCaption = summary ? `取消了「${title}」${runSuffix}：${summary}` : `取消了「${title}」${runSuffix}。`;
+    } else if (status === "stopped") {
+      rawCaption = summary ? `暂停了「${title}」${runSuffix}：${summary}` : `暂停了「${title}」${runSuffix}。`;
+    } else {
+      rawCaption = summary ? `推进「${title}」${runSuffix}时遇到异常：${summary}` : `推进「${title}」${runSuffix}时异常中断。`;
+    }
+  } else {
+    rawCaption =
+      status === "deferred"
+        ? summary
+          ? `已排期「${title}」：${summary}`
+          : `已排期「${title}」，等待触发。`
+        : summary
+          ? `新接了任务「${title}」：${summary}`
+          : `新接了任务「${title}」，准备开始。`;
+  }
+
+  const card: TownMomentTaskCard = {
+    id: task.id,
+    title,
+    status,
+    statusLabel: meta.statusLabel,
+    ...(summary ? { summary } : {}),
+    ...(stepInfo ? { stepInfo } : {}),
+    ...(artifactCount > 0 ? { artifactCount } : {}),
+    employeeId,
+    canOpen: true,
+    ...(task.scheduleTemplateId ? { scheduleTemplateId: task.scheduleTemplateId } : {}),
+    ...(typeof task.runSeq === "number" ? { runSeq: task.runSeq } : {}),
+  };
+
+  return {
+    card,
+    caption: cleanMomentText(rawCaption, 140) || `「${title}」`,
+  };
 }

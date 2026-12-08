@@ -430,3 +430,68 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(viteConfig, /return "office-3d";/);
   assert.match(viteConfig, /return "pixel-town";/);
 });
+
+test("Bottom dock unread bot shortcuts & TownChronicleModal event contracts", () => {
+  const groupChat = readFileSync("web/src/GroupChat.vue", "utf8");
+  assert.match(groupChat, /:my-employees="myEmployees"/, "GroupChat must forward live reactive myEmployees to GroupPixelTown");
+
+  const pixelTown = readFileSync("web/src/GroupPixelTown.vue", "utf8");
+  assert.match(pixelTown, /import EmployeeAvatar from "\.\/EmployeeAvatar\.vue";/, "GroupPixelTown must reuse EmployeeAvatar");
+  assert.match(pixelTown, /myEmployees:\s*\{\s*type:\s*Array/, "GroupPixelTown must declare myEmployees prop");
+  assert.match(pixelTown, /const unreadChatBots = computed\(/, "must compute live unreadChatBots from owned roster");
+  assert.match(pixelTown, /count > 99 \? "99\+" : String\(count\)/, "unread badge must cap at 99+");
+  assert.match(pixelTown, /!e\?\.id \|\| !e\.mine/, "unreadChatBots must restrict to viewer-owned employees");
+  assert.match(pixelTown, /:class="\{\s*'has-unread':\s*unreadChatBots\.length > 0\s*\}"/, "bottom dock must toggle .has-unread when unread bots exist");
+  assert.match(pixelTown, /\.hud-bc\.has-unread\s*\{[\s\S]*?width:\s*min\(820px/, "bottom dock must smoothly widen to 820px when unread bots exist");
+  assert.match(pixelTown, /class="dock-divider"/, "desktop dock must separate static pills and unread bot chips with a divider");
+  assert.match(pixelTown, /class="unread-bot-strip"[\s\S]*?v-for="bot in unreadChatBots"/, "must render scrollable unread bot shortcut strip");
+  assert.match(pixelTown, /overflow-x:\s*auto;/, "unread bot strip must horizontally scroll instead of stacking tall rows");
+  assert.match(pixelTown, /@open-task="onChronicleOpenTask"/, "TownChronicleModal must wire @open-task");
+  assert.match(pixelTown, /@open-chat="onChronicleOpenChat"/, "TownChronicleModal must wire @open-chat");
+  assert.match(pixelTown, /@focus-npc="onChronicleFocusNpc"/, "TownChronicleModal must wire @focus-npc");
+  assert.doesNotMatch(pixelTown, /micro-dot/, "must never reintroduce forbidden micro-dot class");
+});
+
+test("TownChronicleModal Moments feed UI, filters, legacy fallback, emits, and theme/mobile contracts", () => {
+  const chronicle = readFileSync("web/src/TownChronicleModal.vue", "utf8");
+  assert.match(chronicle, /^<script setup vapor>/m, "must use Vue 3.6 Vapor");
+  assert.match(chronicle, /import EmployeeAvatar from "\.\/EmployeeAvatar\.vue";/, "must render member avatars with EmployeeAvatar");
+  // Emits aligned with GroupPixelTown host contract
+  for (const ev of ["close", "focus-story", "open-task", "open-chat", "focus-npc", "marked-read"]) {
+    assert.match(chronicle, new RegExp(`["']${ev}["']`), `TownChronicleModal must declare/emit ${ev}`);
+  }
+  // Consumes locked TownChroniclesResponse + defensive bare-array legacy fallback
+  assert.match(chronicle, /\/town\/chronicles\?/, "must fetch GET /town/chronicles with query params");
+  assert.match(chronicle, /params\.set\("markRead",\s*"1"\)/, "must pass viewer-safe markRead=1");
+  assert.match(chronicle, /params\.set\("days",\s*String\(meta\.days\)\)/, "must forward lookback days query param");
+  assert.match(chronicle, /params\.set\("employeeId",\s*selectedEmployeeId\.value\)/, "must forward employeeId query param");
+  assert.match(chronicle, /Array\.isArray\(res\)/, "must retain defensive bare-array legacy fallback");
+  assert.match(chronicle, /res\.moments/, "must read response moments");
+  assert.match(chronicle, /res\.memberSummaries/, "must read response memberSummaries");
+  assert.match(chronicle, /res\.stats/, "must read response stats");
+  // Required Moments UX surfaces & labels
+  assert.match(chronicle, /晨报 · 团队朋友圈/, "header badge must identify Moments morning brief");
+  assert.match(chronicle, /今日完成/, "header must display completedToday stat");
+  assert.match(chronicle, /进行中/, "header must display runningCount stat");
+  assert.match(chronicle, /待关注/, "header must display attentionCount stat");
+  assert.match(chronicle, /动态流/, "must offer 动态流 default tab");
+  assert.match(chronicle, /往期简报/, "must preserve 往期简报 archive tab");
+  assert.match(chronicle, /editorial-callout/, "must include collapsible editorial callout when latest chronicle exists");
+  assert.match(chronicle, /全部动态/, "must offer 全部动态 filter");
+  assert.match(chronicle, /仅看任务/, "must offer 仅看任务 toggle");
+  assert.match(chronicle, /近7天/, "must offer 近7天 lookback option");
+  assert.match(chronicle, /近14天/, "must offer 近14天 lookback option");
+  assert.match(chronicle, /每个人做了什么/, "must include collapsible per-person glance in 全部 mode");
+  assert.match(chronicle, /class="member-focus-card"/, "must show focused member summary card when filtered");
+  assert.match(chronicle, /moment-task-card is-clickable/, "openable tasks must render interactive task card button");
+  assert.match(chronicle, /moment-task-card is-readonly/, "non-openable tasks must render muted non-interactive task card");
+  assert.match(chronicle, /scheduleTemplateId && moment\.task\.runSeq != null/, "recurring runs must display subtle #runSeq badge");
+  assert.match(chronicle, /个产物/, "task card must render artifactCount badge when present");
+  assert.match(chronicle, /class="moment-social"/, "must render Moments likes & comments callout box");
+  assert.match(chronicle, /class="social-divider"/, "must render hairline divider when both likes and comments exist");
+  assert.match(chronicle, /查看全部/, "filtered empty state must include reset action");
+  // Theme, mobile, and naming safety
+  assert.match(chronicle, /\[data-town-theme="dark"\]/, "must style dark glass theme via data-town-theme");
+  assert.match(chronicle, /@media\s*\(max-width:\s*640px\)/, "must include narrow/mobile 390px responsive styles");
+  assert.doesNotMatch(chronicle, /micro-dot/, "must never use forbidden micro-dot class");
+});
