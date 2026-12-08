@@ -11,6 +11,7 @@ import {
   watch,
 } from "vue";
 import Icon from "./Icon.vue";
+import EmployeeAvatar from "./EmployeeAvatar.vue";
 import { theme } from "./theme.js";
 import {
   OFFICE_ENGINE_STYLES,
@@ -54,6 +55,7 @@ const props = defineProps({
   user: Object,
   group: Object,
   groupId: String,
+  myEmployees: { type: Array, default: () => [] },
   officeStyle: { type: String, default: "" },
   workMembers: { type: Array, default: () => [] },
   workLoading: Boolean,
@@ -74,6 +76,7 @@ const emit = defineEmits([
   "open-panel",
   "open-task",
   "open-employee",
+  "open-private-employee",
   "refresh-group",
   "refresh-work",
   "notice",
@@ -208,6 +211,66 @@ const mergedEmployees = computed(() => {
     });
   }
   return [...byId.values()];
+});
+
+const currentGroupEmployeeIds = computed(() => {
+  const ids = new Set();
+  for (const e of props.group?.employees || []) {
+    if (e?.id) ids.add(e.id);
+  }
+  for (const n of npcs.value || []) {
+    if (n?.employeeId) ids.add(n.employeeId);
+  }
+  return ids;
+});
+
+const ownedEmployeeIds = computed(() => {
+  const ids = new Set();
+  for (const e of props.myEmployees || []) {
+    if (e?.id && e.mine) ids.add(e.id);
+  }
+  return ids;
+});
+
+function formatUnreadBadge(count) {
+  return count > 99 ? "99+" : String(count);
+}
+
+// Live SSE-updated owned bots with unread 1v1 messages (current group first, then other owned bots).
+const unreadChatBots = computed(() => {
+  const inGroup = currentGroupEmployeeIds.value;
+  const items = [];
+  for (const e of props.myEmployees || []) {
+    if (!e?.id || !e.mine) continue;
+    const unreadCount = Math.max(0, Number(e.unread) || 0);
+    if (unreadCount <= 0) continue;
+    const name = e.name || "热心市民";
+    const attention = Math.max(0, Number(e.attentionTasks) || 0);
+    const running = Math.max(0, Number(e.inProgressTasks ?? e.runningTasks) || 0);
+    const titleParts = [`点击打开与「${name}」的对话`, `${unreadCount} 条未读`];
+    if (attention > 0) titleParts.push(`${attention} 项待处理`);
+    if (running > 0) titleParts.push(`${running} 项运行中`);
+    items.push({
+      id: e.id,
+      name,
+      avatar: e.avatar || "",
+      unread: unreadCount,
+      badge: formatUnreadBadge(unreadCount),
+      attentionTasks: attention,
+      runningTasks: running,
+      inCurrentGroup: inGroup.has(e.id),
+      title: titleParts.join(" · "),
+    });
+  }
+  items.sort((a, b) => {
+    if (a.inCurrentGroup !== b.inCurrentGroup) return a.inCurrentGroup ? -1 : 1;
+    const aAttn = a.attentionTasks > 0 ? 1 : 0;
+    const bAttn = b.attentionTasks > 0 ? 1 : 0;
+    if (aAttn !== bAttn) return bAttn - aAttn;
+    if (a.unread !== b.unread) return b.unread - a.unread;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+  return items;
 });
 
 const selectedNpc = computed(() => {
@@ -821,6 +884,14 @@ function jumpToUrgent(item) {
   emit("open-task", { employeeId: item.employeeId, taskId: item.taskId, title: item.title });
 }
 
+function openUnreadEmployee(employeeId) {
+  if (!employeeId || !ownedEmployeeIds.value.has(employeeId)) return;
+  alertPopoverOpen.value = false;
+  settingsPopoverOpen.value = false;
+  activeModal.value = "";
+  emit("open-private-employee", employeeId);
+}
+
 function onChronicleStoryFocus({ employeeId, zone, draft }) {
   activeModal.value = "";
   if (employeeId) {
@@ -828,6 +899,40 @@ function onChronicleStoryFocus({ employeeId, zone, draft }) {
   } else if (zone) {
     engine?.flyToZone(zone);
   }
+}
+
+function onChronicleOpenTask(payload) {
+  const taskId = payload?.taskId || payload?.id;
+  if (!taskId) return;
+  activeModal.value = "";
+  emit("open-task", {
+    employeeId: payload?.employeeId || "",
+    taskId,
+    title: payload?.title || "",
+  });
+}
+
+function onChronicleOpenChat(payload) {
+  const employeeId = typeof payload === "string" ? payload : payload?.employeeId;
+  if (!employeeId) return;
+  const draft = typeof payload === "object" && payload ? payload.draft || "" : "";
+  activeModal.value = "";
+  if (currentGroupEmployeeIds.value.has(employeeId)) {
+    openNpcDrawer(employeeId, { tab: "chat", ...(draft ? { draft } : {}) });
+    return;
+  }
+  if (ownedEmployeeIds.value.has(employeeId)) {
+    emit("open-private-employee", employeeId);
+  }
+}
+
+function onChronicleFocusNpc(payload) {
+  const employeeId = typeof payload === "string" ? payload : payload?.employeeId;
+  activeModal.value = "";
+  if (!employeeId) return;
+  alertPopoverOpen.value = false;
+  settingsPopoverOpen.value = false;
+  engine?.flyToNpc(employeeId);
 }
 
 function upsertTrophy(trophy) {
@@ -1506,7 +1611,7 @@ defineExpose({ openNpcDrawer });
     </div>
 
     <!-- BOTTOM-CENTER GLASS HUD: Linear-Style Quick-Dispatch Bar + Subtle Micro-Chips -->
-    <div class="hud-corner hud-bc">
+    <div class="hud-corner hud-bc" :class="{ 'has-unread': unreadChatBots.length > 0 }">
       <form class="quick-dispatch-bar" @submit.prevent="submitQuickDispatch">
         <input
           v-model="quickDraft"
@@ -1532,26 +1637,55 @@ defineExpose({ openNpcDrawer });
       </form>
 
       <nav class="micro-chip-row" aria-label="工作室快捷入口">
-        <button type="button" class="micro-chip" @click="openBoard()">
-          <span aria-hidden="true">📋</span>
-          <span>看板</span>
-        </button>
-        <button type="button" class="micro-chip" @click="openTavern()">
-          <span aria-hidden="true">💬</span>
-          <span>群聊记录</span>
-        </button>
-        <button type="button" class="micro-chip" @click="openTownMap('territory')">
-          <span aria-hidden="true">🗺️</span>
-          <span>疆域图</span>
-        </button>
-        <button type="button" class="micro-chip" @click="openTownMap('star')">
-          <span aria-hidden="true">✨</span>
-          <span>星图</span>
-        </button>
-        <button type="button" class="micro-chip" @click="openTrophyShelf">
-          <span aria-hidden="true">🏆</span>
-          <span>荣誉架</span>
-        </button>
+        <div class="dock-static-chips">
+          <button type="button" class="micro-chip" @click="openBoard()">
+            <span aria-hidden="true">📋</span>
+            <span>看板</span>
+          </button>
+          <button type="button" class="micro-chip" @click="openTavern()">
+            <span aria-hidden="true">💬</span>
+            <span>群聊记录</span>
+          </button>
+          <button type="button" class="micro-chip" @click="openTownMap('territory')">
+            <span aria-hidden="true">🗺️</span>
+            <span>疆域图</span>
+          </button>
+          <button type="button" class="micro-chip" @click="openTownMap('star')">
+            <span aria-hidden="true">✨</span>
+            <span>星图</span>
+          </button>
+          <button type="button" class="micro-chip" @click="openTrophyShelf">
+            <span aria-hidden="true">🏆</span>
+            <span>荣誉架</span>
+          </button>
+        </div>
+
+        <span v-if="unreadChatBots.length > 0" class="dock-divider" aria-hidden="true"></span>
+
+        <div
+          v-if="unreadChatBots.length > 0"
+          class="unread-bot-strip"
+          role="group"
+          aria-label="有未读消息的同事"
+        >
+          <button
+            v-for="bot in unreadChatBots"
+            :key="bot.id"
+            type="button"
+            class="unread-bot-chip"
+            :class="{ 'has-attention': bot.attentionTasks > 0 }"
+            :title="bot.title"
+            :aria-label="bot.title"
+            @click="openUnreadEmployee(bot.id)"
+          >
+            <span class="unread-bot-avatar" aria-hidden="true">
+              <EmployeeAvatar :employee-id="bot.id" :name="bot.name" :avatar="bot.avatar" />
+              <span v-if="bot.attentionTasks > 0" class="unread-bot-alert"></span>
+            </span>
+            <span class="unread-bot-name">{{ bot.name }}</span>
+            <span class="unread-bot-count">{{ bot.badge }}</span>
+          </button>
+        </div>
       </nav>
     </div>
 
@@ -1652,6 +1786,9 @@ defineExpose({ openNpcDrawer });
       :employees="mergedEmployees"
       @close="activeModal = ''"
       @focus-story="onChronicleStoryFocus"
+      @open-task="onChronicleOpenTask"
+      @open-chat="onChronicleOpenChat"
+      @focus-npc="onChronicleFocusNpc"
       @marked-read="unreadChronicle = false"
     />
 
@@ -1792,7 +1929,11 @@ defineExpose({ openNpcDrawer });
   flex-direction: column;
   align-items: center;
   gap: 7px;
-  width: min(460px, calc(100% - 24px));
+  width: min(620px, calc(100% - 32px));
+  transition: width 0.2s ease;
+}
+.hud-bc.has-unread {
+  width: min(820px, calc(100% - 32px));
 }
 
 /* Shared Glass Pill & Segmented Control */
@@ -2294,14 +2435,47 @@ button.urgent-pill:hover:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.dock-static-chips {
+  display: inline-flex;
+  align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
+  flex: none;
+}
+.dock-divider {
+  width: 1px;
+  height: 16px;
+  flex: none;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.14);
+}
+.unread-bot-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 1px;
+}
+.unread-bot-strip::-webkit-scrollbar {
+  display: none;
 }
 .micro-chip {
   position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: none;
   height: 26px;
   min-height: 26px;
   padding: 0 10px;
@@ -2311,6 +2485,7 @@ button.urgent-pill:hover:not(:disabled) {
   color: #334155;
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
   backdrop-filter: blur(14px) saturate(150%);
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease;
@@ -2320,6 +2495,94 @@ button.urgent-pill:hover:not(:disabled) {
   border-color: rgba(40, 96, 225, 0.3);
   color: #1c4cbc;
   transform: translateY(-1px);
+}
+.micro-chip:focus-visible,
+.unread-bot-chip:focus-visible {
+  outline: 2px solid #2860e1;
+  outline-offset: 2px;
+}
+.unread-bot-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 5px 0 4px;
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.84);
+  color: #1e293b;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.07);
+  backdrop-filter: blur(14px) saturate(150%);
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
+}
+.unread-bot-chip:hover {
+  background: rgba(255, 255, 255, 0.98);
+  border-color: rgba(40, 96, 225, 0.38);
+  color: #1c4cbc;
+  transform: translateY(-1px);
+}
+.unread-bot-chip.has-attention {
+  border-color: rgba(217, 119, 6, 0.44);
+  background: rgba(255, 251, 235, 0.9);
+  color: #78350f;
+  box-shadow: 0 2px 10px rgba(217, 119, 6, 0.14), 0 0 0 1px rgba(217, 119, 6, 0.12);
+}
+.unread-bot-chip.has-attention:hover {
+  background: rgba(254, 243, 199, 0.98);
+  border-color: rgba(217, 119, 6, 0.68);
+  color: #713f12;
+}
+.unread-bot-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 999px;
+  overflow: visible;
+}
+.unread-bot-alert {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--warn, #d97706);
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.94);
+  pointer-events: none;
+}
+.unread-bot-name {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1;
+}
+.unread-bot-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4.5px;
+  border-radius: 999px;
+  background: var(--danger, #dc2626);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Harmonized Vega Starlight Dark Glass Theme (ink-dark) */
@@ -2496,6 +2759,39 @@ button.urgent-pill:hover:not(:disabled) {
   border-color: rgba(122, 162, 255, 0.4);
   color: #dce7ff;
 }
+[data-town-theme="dark"] .dock-divider {
+  background: rgba(148, 174, 240, 0.22);
+}
+[data-town-theme="dark"] .unread-bot-chip {
+  background: rgba(20, 28, 48, 0.84);
+  border-color: rgba(148, 174, 240, 0.22);
+  color: #e2e8f0;
+  box-shadow: 0 4px 14px rgba(3, 6, 16, 0.42);
+}
+[data-town-theme="dark"] .unread-bot-chip:hover {
+  background: rgba(30, 42, 72, 0.96);
+  border-color: rgba(122, 162, 255, 0.48);
+  color: #ffffff;
+}
+[data-town-theme="dark"] .unread-bot-chip.has-attention {
+  background: rgba(92, 45, 14, 0.62);
+  border-color: rgba(251, 191, 36, 0.48);
+  color: #fef3c7;
+  box-shadow: 0 4px 14px rgba(3, 6, 16, 0.42), 0 0 0 1px rgba(251, 191, 36, 0.16);
+}
+[data-town-theme="dark"] .unread-bot-chip.has-attention:hover {
+  background: rgba(120, 53, 15, 0.8);
+  border-color: rgba(253, 224, 71, 0.66);
+  color: #fffbeb;
+}
+[data-town-theme="dark"] .unread-bot-alert {
+  background: #fbbf24;
+  box-shadow: 0 0 0 1.5px rgba(20, 28, 48, 0.94);
+}
+[data-town-theme="dark"] .micro-chip:focus-visible,
+[data-town-theme="dark"] .unread-bot-chip:focus-visible {
+  outline-color: #7aa2ff;
+}
 
 @media (max-width: 1119px) {
   .hide-narrow {
@@ -2521,9 +2817,57 @@ button.urgent-pill:hover:not(:disabled) {
     top: 8px;
     right: 8px;
   }
-  .hud-bc {
+  .hud-bc,
+  .hud-bc.has-unread {
     bottom: 10px;
     width: calc(100% - 16px);
+  }
+  .quick-dispatch-bar {
+    height: 44px;
+  }
+  .micro-chip-row {
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .dock-static-chips {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    -webkit-overflow-scrolling: touch;
+    padding: 2px 1px;
+  }
+  .dock-static-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .dock-divider {
+    display: none;
+  }
+  .unread-bot-strip {
+    max-width: 100%;
+  }
+  .micro-chip {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 11px;
+    font-size: 12px;
+  }
+  .unread-bot-chip {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 8px 0 6px;
+    font-size: 12px;
+  }
+  .unread-bot-avatar {
+    width: 20px;
+    height: 20px;
+  }
+  .unread-bot-count {
+    min-width: 18px;
+    height: 18px;
+    font-size: 11px;
   }
   .plaque-name {
     max-width: 96px;

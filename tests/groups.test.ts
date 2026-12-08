@@ -540,7 +540,12 @@ test("group avatars open in-group @-chat for every group employee (not private D
   assert.match(chat, /const canChatMember = \(author\) => author\?\.kind === "employee" && !!group\.value\?\.employees\.some\(\(e\) => e\.id === author\.id\);/);
   assert.match(chat, /:open-author="canChatMember\(message\.author\)"/);
   assert.match(chat, /@author="openGroupMemberChat\(\$event\)"/);
-  assert.doesNotMatch(chat, /emit\(["']open-employee["']/, "GroupChat must not jump out to private employee DM from group chat");
+  assert.match(chat, /provide\("mentions", \{ people: mentionPeople, open: \(id\) => openGroupMemberChat\(id\) \}\);/);
+  assert.match(chat, /@open-employee="openGroupMemberChat\(\$event\)"/);
+  assert.match(chat, /@open-private-employee="emit\('open-employee', \$event\)"/);
+  // Only the explicit 1v1 unread owned-bot shortcut from GroupPixelTown may emit open-employee.
+  const openEmployeeEmits = chat.match(/emit\(["']open-employee["']/g) || [];
+  assert.equal(openEmployeeEmits.length, 1, "GroupChat must route group member chat to in-group @-chat and only emit open-employee for explicit 1v1 private-chat shortcuts");
   assert.match(sidebar, /const unreadLabel = \(n\) => n > 99 \? "99\+" : String\(n\);/);
   assert.equal((sidebar.match(/class="unread"/g) || []).length, 2, "both employee and group rows show the count");
   assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{\}\)/);

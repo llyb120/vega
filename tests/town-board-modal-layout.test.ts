@@ -196,28 +196,48 @@ test("TownTrophyModal prevents horizontal blowout in claim form select and troph
   assertDecl(TROPHY_MODAL, css, ".actor-chip", "min-width", /^0$/);
 });
 
-test("TownChronicleModal prevents horizontal blowout in stories layout and chronicle cards", () => {
+test("TownChronicleModal prevents horizontal blowout in Moments feed and chronicle archive cards", () => {
   const src = readFileSync(CHRONICLE_MODAL, "utf8");
   const css = extractScopedCss(CHRONICLE_MODAL, src);
 
   assertDecl(CHRONICLE_MODAL, css, ".town-modal-backdrop", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
-  assertDecl(CHRONICLE_MODAL, css, ".gazette-modal", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".gazette-modal", "max-width", /^100%$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-modal", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-modal", "max-width", /^100%$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-modal", "overflow", /^hidden$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-cover", "min-width", /^0$/);
   assertDecl(CHRONICLE_MODAL, css, ".glass-close-btn", "flex", /^none$/);
-  assertDecl(CHRONICLE_MODAL, css, ".masthead-brand", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".edition-meta", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".edition-meta", "max-width", /^100%$/);
-  assertDecl(CHRONICLE_MODAL, css, ".edition-meta", "overflow-wrap", /^anywhere$/);
-  assertDecl(CHRONICLE_MODAL, css, ".masthead-title h1", "overflow-wrap", /^anywhere$/);
+  assertDecl(CHRONICLE_MODAL, css, ".cover-brand", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".cover-date", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".cover-date", "max-width", /^100%$/);
+  assertDecl(CHRONICLE_MODAL, css, ".cover-title-block h1", "overflow-wrap", /^anywhere$/);
+  assertDecl(CHRONICLE_MODAL, css, ".cover-sub", "overflow-wrap", /^anywhere$/);
 
-  assertDecl(CHRONICLE_MODAL, css, ".gazette-body", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".gazette-body", "overflow-y", /^auto$/);
-  assertDecl(CHRONICLE_MODAL, css, ".gazette-body", "overflow-x", /^hidden$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-body", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-body", "overflow-y", /^auto$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-body", "overflow-x", /^hidden$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-error", "overflow-wrap", /^anywhere$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-empty", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
+  assertDecl(CHRONICLE_MODAL, css, ".moments-empty", "overflow-wrap", /^anywhere$/);
+  assertDecl(CHRONICLE_MODAL, css, ".editorial-bullets", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
+  assertDecl(CHRONICLE_MODAL, css, ".member-focus-card", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".member-focus-card", "overflow", /^hidden$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moment-row", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moment-content", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moment-text", "overflow-wrap", /^anywhere$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moment-task-card", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moment-task-card", "max-width", /^100%$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moment-task-card", "overflow", /^hidden$/);
+  assertDecl(CHRONICLE_MODAL, css, ".task-card-title", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".task-card-title", "overflow-wrap", /^anywhere$/);
+  assertDecl(CHRONICLE_MODAL, css, ".task-card-summary", "min-width", /^0$/);
+  assertDecl(CHRONICLE_MODAL, css, ".task-card-summary", "overflow-wrap", /^anywhere$/);
+  assertDecl(CHRONICLE_MODAL, css, ".moment-social", "min-width", /^0$/);
+
   assertDecl(CHRONICLE_MODAL, css, ".stories-layout", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
   assertDecl(CHRONICLE_MODAL, css, ".stories-layout", "min-width", /^0$/);
   assertDecl(CHRONICLE_MODAL, css, ".headline-banner h2", "min-width", /^0$/);
   assertDecl(CHRONICLE_MODAL, css, ".headline-banner h2", "overflow-wrap", /^anywhere$/);
-  assertDecl(CHRONICLE_MODAL, css, ".stories-grid", "grid-template-columns", /minmax\(\s*min\(\s*290px\s*,\s*100%\s*\)\s*,\s*1fr\s*\)/);
+  assertDecl(CHRONICLE_MODAL, css, ".stories-grid", "grid-template-columns", /minmax\(\s*min\(\s*270px\s*,\s*100%\s*\)\s*,\s*1fr\s*\)/);
   assertDecl(CHRONICLE_MODAL, css, ".stories-grid", "min-width", /^0$/);
   assertDecl(CHRONICLE_MODAL, css, ".story-card", "min-width", /^0$/);
   assertDecl(CHRONICLE_MODAL, css, ".story-card", "overflow", /^hidden$/);

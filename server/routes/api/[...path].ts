@@ -2016,7 +2016,15 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
       if (method === "POST") return await engine.town.claimTrophy(user, id, a);
     }
     if (path[3] === "chronicles" && path.length === 4 && method === "GET") {
-      return await engine.town.getChronicles(user, id, { markRead: query.get("markRead") === "1" });
+      const daysParam = query.get("days");
+      const limitParam = query.get("limit");
+      const employeeIdParam = query.get("employeeId");
+      return await engine.town.getChronicles(user, id, {
+        markRead: query.get("markRead") === "1",
+        ...(daysParam !== null && daysParam !== "" ? { days: Number(daysParam) } : {}),
+        ...(limitParam !== null && limitParam !== "" ? { limit: Number(limitParam) } : {}),
+        ...(employeeIdParam ? { employeeId: employeeIdParam } : {}),
+      });
     }
     if (path[3] === "npcs" && path[5] === "dossier" && path.length === 6 && method === "GET") {
       return await engine.town.getNpcDossier(user, id, path[4]);

@@ -19,10 +19,15 @@ import {
   scheduleTemplateStatusTone,
 } from "../web/src/task-status.js";
 import {
+  SCHEDULE_DAY_FILTERS,
+  SCHEDULE_DAY_SORTS,
   buildScheduleAwareGroups,
+  countScheduleDayFilters,
+  filterScheduleDayItems,
   foldSilentRuns,
   formatRunDuration,
   partitionScheduleDayItems,
+  sortScheduleDayItems,
 } from "../web/src/schedule-runs.js";
 import { buildProvinces, computeGroupRealmLayout } from "../web/src/group-map-engine.js";
 
@@ -172,6 +177,188 @@ test("partitionScheduleDayItems separates silent calendar runs cleanly without h
   assert.deepEqual(part.primary.map((i: any) => i.id), ["run:2", "run:4", "sch:1"]);
 });
 
+test("filterScheduleDayItems, countScheduleDayFilters, and sortScheduleDayItems support right-pane search, filtering, and sorting", () => {
+  const items = [
+    {
+      id: "run:silent",
+      kind: "run",
+      taskId: "c1",
+      templateTaskId: "tpl-alert",
+      runSeq: 2,
+      status: "done",
+      silent: true,
+      paused: false,
+      title: "告警巡检",
+      text: "检查线上 CLS 错误",
+      time: "08:00",
+      at: 800,
+      repeat: { kind: "interval", everyMinutes: 30 },
+    },
+    {
+      id: "run:failed",
+      kind: "run",
+      taskId: "c2",
+      templateTaskId: "tpl-alert",
+      runSeq: 3,
+      status: "failed",
+      silent: false,
+      paused: false,
+      title: "告警巡检",
+      text: "检查线上 CLS 错误",
+      result: "上游接口 502 超时",
+      time: "09:00",
+      at: 900,
+      repeat: { kind: "interval", everyMinutes: 30 },
+    },
+    {
+      id: "sch:paused",
+      kind: "scheduled",
+      taskId: "tpl-report",
+      status: "stopped",
+      paused: true,
+      title: "周报汇总",
+      text: "整理本周研发进展",
+      time: "10:00",
+      at: 1000,
+      repeat: { kind: "weekly", weekday: 5, time: "10:00" },
+    },
+    {
+      id: "sch:active",
+      kind: "scheduled",
+      taskId: "tpl-alert",
+      status: "deferred",
+      paused: false,
+      title: "告警巡检",
+      text: "检查线上 CLS 错误",
+      time: "11:00",
+      at: 1100,
+      sampleTimes: ["11:00", "11:30", "14:30"],
+      repeat: { kind: "interval", everyMinutes: 30 },
+    },
+    {
+      id: "proj:daily",
+      kind: "projected",
+      taskId: "tpl-morning",
+      status: "projected",
+      paused: false,
+      title: "A 每日构建检查",
+      text: "核对主干 CI 状态",
+      time: "18:00",
+      at: 1800,
+      repeat: { kind: "daily", time: "18:00" },
+    },
+    {
+      id: "run:approval",
+      kind: "run",
+      taskId: "c3",
+      templateTaskId: "tpl-deploy",
+      runSeq: 1,
+      status: "approval",
+      paused: false,
+      title: "发布确认",
+      text: "执行预发回归",
+      attentionText: "等待人工批准发布",
+      time: "12:00",
+      at: 1200,
+      repeat: null,
+    },
+  ];
+  const helpers = {
+    repeatLabel: (rep: any) => (rep?.kind === "daily" ? "每天 18:00" : rep?.kind === "weekly" ? "每周五 10:00" : rep ? "每 30 分钟" : "仅一次"),
+    statusLabel: (it: any) => (it.paused ? "已暂停" : it.status === "deferred" ? "待触发" : it.status === "approval" ? "待审批" : it.status === "failed" ? "失败" : it.silent ? "静默完成" : "计划触发"),
+    kindLabel: (it: any) => (it.kind === "run" ? `第 #${it.runSeq} 次` : it.kind === "projected" ? "周期计划" : "已设定"),
+  };
+
+  assert.equal(SCHEDULE_DAY_FILTERS.length, 6);
+  assert.equal(SCHEDULE_DAY_SORTS.length, 5);
+
+  // Full-day category counts
+  assert.deepEqual(countScheduleDayFilters(items, "", helpers), {
+    all: 6,
+    rules: 3,
+    active: 3,
+    paused: 1,
+    runs: 3,
+    attention: 2,
+  });
+
+  // Search-scoped counts narrow every category tab accurately
+  assert.deepEqual(countScheduleDayFilters(items, "告警", helpers), {
+    all: 3,
+    rules: 1,
+    active: 1,
+    paused: 0,
+    runs: 2,
+    attention: 1,
+  });
+
+  // Multi-term search across title/result/sampleTimes/status/repeat labels
+  assert.deepEqual(
+    filterScheduleDayItems(items, { query: "告警 502", ...helpers }).map((i: any) => i.id),
+    ["run:failed"],
+  );
+  assert.deepEqual(
+    filterScheduleDayItems(items, { query: "14:30 每 30 分钟", ...helpers }).map((i: any) => i.id),
+    ["sch:active"],
+  );
+  assert.deepEqual(
+    filterScheduleDayItems(items, { query: "每周五 已暂停", ...helpers }).map((i: any) => i.id),
+    ["sch:paused"],
+  );
+  assert.deepEqual(
+    filterScheduleDayItems(items, { query: "#3", ...helpers }).map((i: any) => i.id),
+    ["run:failed"],
+  );
+
+  // Category filters
+  assert.deepEqual(
+    filterScheduleDayItems(items, { filter: "rules", ...helpers }).map((i: any) => i.id),
+    ["sch:paused", "sch:active", "proj:daily"],
+  );
+  assert.deepEqual(
+    filterScheduleDayItems(items, { filter: "attention", ...helpers }).map((i: any) => i.id),
+    ["run:failed", "run:approval"],
+  );
+  assert.deepEqual(
+    filterScheduleDayItems(items, { filter: "paused", ...helpers }).map((i: any) => i.id),
+    ["sch:paused"],
+  );
+
+  // Sorting modes (and ensure input array is not mutated)
+  const origOrder = items.map((i) => i.id);
+  assert.deepEqual(
+    sortScheduleDayItems(items, "time_asc").map((i: any) => i.id),
+    ["run:silent", "run:failed", "sch:paused", "sch:active", "run:approval", "proj:daily"],
+  );
+  assert.deepEqual(
+    sortScheduleDayItems(items, "time_desc").map((i: any) => i.id),
+    ["proj:daily", "run:approval", "sch:active", "sch:paused", "run:failed", "run:silent"],
+  );
+  assert.deepEqual(
+    sortScheduleDayItems(items, "rules_first").map((i: any) => i.id),
+    ["sch:active", "sch:paused", "proj:daily", "run:silent", "run:failed", "run:approval"],
+  );
+  assert.deepEqual(
+    sortScheduleDayItems(items, "status_priority").map((i: any) => i.id),
+    ["run:approval", "run:failed", "sch:active", "proj:daily", "sch:paused", "run:silent"],
+  );
+  assert.deepEqual(
+    sortScheduleDayItems(items, "title_asc").map((i: any) => i.id),
+    ["run:approval", "run:silent", "run:failed", "sch:active", "sch:paused", "proj:daily"],
+  );
+  assert.deepEqual(
+    sortScheduleDayItems(
+      [
+        { id: "b", title: "巡检 10", at: 1 },
+        { id: "a", title: "巡检 2", at: 2 },
+      ],
+      "title_asc",
+    ).map((i: any) => i.id),
+    ["a", "b"],
+  );
+  assert.deepEqual(items.map((i) => i.id), origOrder);
+});
+
 test("App.vue openEmployeeTask loads historical child runs via single-task GET without triggering includeAllTasks=1", async () => {
   const source = readFileSync("web/src/App.vue", "utf8");
   const start = source.indexOf("async function openEmployeeTask(");
@@ -227,6 +414,7 @@ test("Option B frontend UI wiring covers TaskDetail, ScheduleRunHistory, Employe
   assert(history.includes("/schedules/") && history.includes("/runs?") && history.includes("beforeSeq") && history.includes("foldSilentRuns"));
 
   assert(schedule.includes("partitionScheduleDayItems") && schedule.includes("silent-day-bar"));
+  assert(schedule.includes("filterScheduleDayItems") && schedule.includes("sortScheduleDayItems") && schedule.includes("day-toolbar"));
   assert(schedule.includes("(!item.repeat && item.taskStatus === 'running')"), "recurring templates stay editable while a child runs");
   assert(schedule.includes("item.templateTaskId") && schedule.includes("查看本次详情") && schedule.includes("管理规则"));
 
@@ -396,10 +584,86 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
         await nextTick();
         const expandedAgendaCards = schedHost.querySelectorAll('.agenda-card').length;
 
+        // Verify EmployeeSchedule right-pane custom sort popover, keyboard/click-outside, filter chip, search, shortcut, form coexistence, and responsive layout
+        const sortTrigger = schedHost.querySelector('.sort-trigger');
+        sortTrigger.click();
+        await nextTick();
+        const sortMenuOpenCount = schedHost.querySelectorAll('.sort-menu .sort-option').length;
+
+        // Keyboard ArrowDown + Escape returns focus to trigger
+        sortTrigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+        await nextTick();
+        const sortMenuEl = schedHost.querySelector('.sort-menu');
+        sortMenuEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await nextTick();
+        const closedByEscape = !schedHost.querySelector('.sort-menu');
+
+        // Re-open and close by click-outside
+        sortTrigger.click();
+        await nextTick();
+        document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        await nextTick();
+        const closedByOutside = !schedHost.querySelector('.sort-menu');
+
+        // Re-open and choose time_desc, then verify order
+        sortTrigger.click();
+        await nextTick();
+        schedHost.querySelector('.sort-option[data-sort="time_desc"]').click();
+        await nextTick();
+        const firstTimeDesc = schedHost.querySelector('.agenda-card .agenda-time time')?.textContent?.trim() || '';
+
+        // Choose rules_first and verify scheduled card comes first
+        sortTrigger.click();
+        await nextTick();
+        schedHost.querySelector('.sort-option[data-sort="rules_first"]').click();
+        await nextTick();
+        const firstRulesFirstKind = schedHost.querySelector('.agenda-card')?.classList.contains('scheduled') || false;
+
+        // Filter chip "定时规则"
+        const rulesChip = [...schedHost.querySelectorAll('.day-filter-chip')].find((b) => b.textContent.includes('定时规则'));
+        rulesChip.click();
+        await nextTick();
+        const rulesOnlyCards = schedHost.querySelectorAll('.agenda-card').length;
+
+        // '/' shortcut focuses search input
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true }));
+        await nextTick();
+        const searchInput = schedHost.querySelector('.day-search input');
+        const slashFocusedSearch = document.activeElement === searchInput;
+
+        // Unmatched search shows empty-filtered state
+        searchInput.value = '不存在的关键词';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await nextTick();
+        const emptyFilteredText = schedHost.querySelector('.schedule-empty strong')?.textContent?.trim() || '';
+
+        // Reset restores all expanded cards
+        schedHost.querySelector('.day-reset-btn').click();
+        await nextTick();
+        const resetAgendaCards = schedHost.querySelectorAll('.agenda-card').length;
+
+        // Create schedule form opens cleanly alongside toolbar and closes on Escape
+        const createBtn = [...schedHost.querySelectorAll('.day-actions button')].find((b) => b.textContent.includes('设定定时会话'));
+        createBtn.click();
+        await nextTick();
+        const formOpenedCleanly = !!schedHost.querySelector('.schedule-form');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await nextTick();
+        const formClosedByEscape = !schedHost.querySelector('.schedule-form');
+
+        // Verify zero horizontal overflow on desktop & narrow mobile widths
+        const toolbarDesktopOverflow = schedHost.querySelector('.day-toolbar').scrollWidth > schedHost.querySelector('.day-toolbar').clientWidth + 1;
+        schedHost.style.width = '390px';
+        await nextTick();
+        const toolbarMobileOverflow = schedHost.querySelector('.day-toolbar').scrollWidth > schedHost.querySelector('.day-toolbar').clientWidth + 1;
+
         document.querySelector('#result').textContent = JSON.stringify({
           scheduleCards, activeChildRows, hasTemplatePanel, hasSilentHintBar, notableRowCount,
           foldedSilentGroups, expandedSilentRows, hasChildCrumb, crumbText,
           initialAgendaCards, hasDaySilentBar, editDisabledWhileChildRunning, expandedAgendaCards,
+          sortMenuOpenCount, closedByEscape, closedByOutside, firstTimeDesc, firstRulesFirstKind,
+          rulesOnlyCards, slashFocusedSearch, emptyFilteredText, resetAgendaCards,
+          formOpenedCleanly, formClosedByEscape, toolbarDesktopOverflow, toolbarMobileOverflow,
         });
       } catch (error) {
         document.querySelector('#result').textContent = JSON.stringify({ error: String(error?.stack || error) });
@@ -444,6 +708,19 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
     assert.equal(parsed.hasDaySilentBar, true);
     assert.equal(parsed.editDisabledWhileChildRunning, false);
     assert.equal(parsed.expandedAgendaCards, 4);
+    assert.equal(parsed.sortMenuOpenCount, 5);
+    assert.equal(parsed.closedByEscape, true);
+    assert.equal(parsed.closedByOutside, true);
+    assert.equal(parsed.firstTimeDesc, "12:00");
+    assert.equal(parsed.firstRulesFirstKind, true);
+    assert.equal(parsed.rulesOnlyCards, 1);
+    assert.equal(parsed.slashFocusedSearch, true);
+    assert.equal(parsed.emptyFilteredText, "没有找到匹配的定时会话");
+    assert.equal(parsed.resetAgendaCards, 4);
+    assert.equal(parsed.formOpenedCleanly, true);
+    assert.equal(parsed.formClosedByEscape, true);
+    assert.equal(parsed.toolbarDesktopOverflow, false);
+    assert.equal(parsed.toolbarMobileOverflow, false);
   } finally {
     await vite.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
