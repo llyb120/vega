@@ -283,10 +283,10 @@ onBeforeUnmount(() => {
     <header class="strip-bar">
       <div class="strip-meta">
         <span class="strip-badge">✦ 工作室</span>
-        <span class="strip-floorplan truncate">{{ floorplanLabel }}</span>
-        <span class="strip-sep" aria-hidden="true">·</span>
-        <span class="strip-clock">{{ phaseInfo.icon }} {{ clockText }}</span>
-        <span class="strip-weather">{{ weatherInfo.icon }} {{ weatherInfo.short }}</span>
+        <span class="strip-floorplan truncate hide-strip-mobile">{{ floorplanLabel }}</span>
+        <span class="strip-sep hide-strip-mobile" aria-hidden="true">·</span>
+        <span class="strip-clock hide-strip-mobile">{{ phaseInfo.icon }} {{ clockText }}</span>
+        <span class="strip-weather hide-strip-mobile">{{ weatherInfo.icon }} {{ weatherInfo.short }}</span>
         <span v-if="activeCount > 0" class="strip-active">
           <span class="strip-active-dot" aria-hidden="true"></span>
           {{ activeCount }}
@@ -295,14 +295,16 @@ onBeforeUnmount(() => {
           v-if="urgentNpcs.length"
           type="button"
           class="strip-urgent-btn"
+          :aria-label="`${urgentNpcs.length} 项待处理任务`"
           @click="emit('select-alert', urgentNpcs[0].employeeId)"
         >
-          [!] {{ urgentNpcs.length }} 待处理
+          <span>[!] {{ urgentNpcs.length }}</span>
+          <span class="hide-strip-mobile"> 待处理</span>
         </button>
       </div>
       <div class="strip-actions">
         <button type="button" class="strip-btn primary-glass" title="切回全屏工作室 (Alt+W)" @click="emit('enter-town')">
-          全屏工作室
+          <span>全屏</span><span class="hide-strip-mobile">工作室</span>
         </button>
         <button
           type="button"
@@ -503,5 +505,50 @@ onBeforeUnmount(() => {
 }
 [data-town-theme="dark"] .strip-canvas-wrap {
   background: #0d1321;
+}
+
+@media (max-width: 767px) {
+  .hide-strip-mobile {
+    display: none;
+  }
+  .strip-bar {
+    min-height: 44px;
+    gap: 6px;
+    padding: 4px max(10px, env(safe-area-inset-right, 0px)) 4px max(10px, env(safe-area-inset-left, 0px));
+  }
+  .strip-meta {
+    gap: 6px;
+    overflow: visible;
+  }
+  .strip-urgent-btn {
+    flex: 0 0 auto;
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .strip-btn {
+    min-height: 36px;
+    padding: 0 11px;
+    font-size: 12px;
+  }
+  .strip-canvas-wrap {
+    height: 128px;
+  }
+}
+
+@media (pointer: coarse) {
+  .strip-bar {
+    padding-left: max(10px, env(safe-area-inset-left, 0px));
+    padding-right: max(10px, env(safe-area-inset-right, 0px));
+  }
+  .strip-urgent-btn {
+    flex: 0 0 auto;
+    min-height: 38px;
+    padding: 0 10px;
+  }
+  .strip-btn {
+    min-height: 38px;
+    padding: 0 11px;
+  }
 }
 </style>

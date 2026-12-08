@@ -16,6 +16,8 @@ import {
   saveOffice3dViewLocked,
 } from "../web/src/town-stage-pref.js";
 import { createMapCamera } from "../web/src/use-map-camera.js";
+import { createOfficeEngine25D } from "../web/src/office-engine-25d.js";
+import { createOfficeEnginePixel } from "../web/src/office-engine-pixel.js";
 
 const OUTER_RECT = { minX: -742, maxX: 1098, minY: -406, maxY: 794 }; // 1840 x 1200
 const FOCUS_RECT = { minX: -340, maxX: 730, minY: -80, maxY: 480 };
@@ -694,4 +696,404 @@ test("loadOffice3dViewLocked / saveOffice3dViewLocked defaults false, isolates p
   };
   assert.equal(loadOffice3dViewLocked(userA, broken), false);
   assert.equal(saveOffice3dViewLocked(userA, true, broken), false);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Mobile viewport insets, touch threshold / pointercancel, double-tap & adaptive pan
+// ---------------------------------------------------------------------------
+
+test("createMapCamera getViewportInsets centers Pixel vertically above bottom sheet and preserves 2.5D zero void", () => {
+  // A) Pixel mode (736x384 + padX:48, padY:44 -> worldY in [-44, 428], worldH = 472)
+  const el = createMockViewport(390, 844);
+  let insets = { top: 52, right: 0, bottom: 490, left: 0 };
+  const pixelCam = createMapCamera({
+    minScale: 0.45,
+    maxScale: 3.6,
+    flyMinScale: 0.45,
+    flyMaxScale: 3.6,
+    elasticGive: 68,
+    getViewportInsets: () => insets,
+    getWorldBounds: () => ({ width: 736, height: 384, padX: 48, padY: 44 }),
+  });
+  pixelCam.attach(el as any);
+  pixelCam.measureViewportRect();
+
+  // Case 1: sh <= effH (scale = 0.6 -> sh = 283.2 <= effH = 302) centers world midpoint (y=192) at effTop + effH*0.5 = 203px
+  pixelCam.flyTo(368, 192, 0.6, { instant: true });
+  const scrMidSmall = pixelCam.worldToScreen(368, 192);
+  assert.ok(
+    Math.abs(scrMidSmall.y - 203) < 0.5,
+    `Pixel sh <= effH must center world midpoint at 203px above sheet, got ${scrMidSmall.y}`,
+  );
+
+  // Case 2: zoomed-in flyToNpc on southern NPC (y=326, scale=1.85) with centerY=209 stays cleanly above bottom sheet (y < 354)
+  pixelCam.flyTo(368, 326, 1.85, { centerY: 209, instant: true });
+  const scrNpc = pixelCam.worldToScreen(368, 326);
+  assert.ok(
+    Math.abs(scrNpc.y - 209) < 0.5,
+    `Pixel zoomed flyToNpc must hold southern NPC at centerY=209px, got ${scrNpc.y}`,
+  );
+
+  // Case 3: clearing insets restores standard full-viewport vertical centering (422px)
+  insets = { top: 0, right: 0, bottom: 0, left: 0 };
+  pixelCam.flyTo(368, 192, 0.6, { instant: true });
+  const scrMidReset = pixelCam.worldToScreen(368, 192);
+  assert.ok(
+    Math.abs(scrMidReset.y - 422) < 0.5,
+    `Clearing insets must restore vertical center 422px, got ${scrMidReset.y}`,
+  );
+  pixelCam.destroy();
+
+  // B) 2.5D mode (enforceCoverMinScale: true): outer zero-void containment ALWAYS wins even with large bottom insets
+  const el25d = createMockViewport(390, 844);
+  const insets25d = { top: 52, right: 0, bottom: 490, left: 0 };
+  const cam25d = createMapCamera({
+    minScale: 0.42,
+    maxScale: 3.4,
+    flyMinScale: 0.42,
+    flyMaxScale: 3.4,
+    elasticGive: 0,
+    enforceCoverMinScale: true,
+    getViewportInsets: () => insets25d,
+    getWorldBounds: () => OUTER_RECT,
+    getFocusBounds: () => FOCUS_RECT,
+  });
+  cam25d.attach(el25d as any);
+  cam25d.measureViewportRect();
+
+  const coverScale = cam25d.getEffectiveMinScale();
+  for (const s of [coverScale, 1.2, 2.0]) {
+    for (const [tx, ty] of [
+      [-1000, -1000],
+      [1200, 900],
+      [178, 340],
+      [-340, 480],
+    ]) {
+      cam25d.flyTo(tx, ty, s, { centerY: 209, instant: true });
+      assertZeroVoid(cam25d.getVisibleWorldBounds(), OUTER_RECT, `2.5D insets (${tx},${ty},s=${s})`);
+    }
+  }
+  cam25d.destroy();
+});
+
+test("createMapCamera enforces 11px touch / 6px mouse thresholds, clean pointercancel, and double-tap suppression on interactive hits", () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const prevRaf = g.requestAnimationFrame;
+  const prevCaf = g.cancelAnimationFrame;
+  const mockWin = createMockTarget();
+  g.window = mockWin;
+
+  const rafQueue: Array<(now: number) => void> = [];
+  g.requestAnimationFrame = (cb: (now: number) => void) => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  };
+  g.cancelAnimationFrame = () => {};
+
+  try {
+    const el = createMockViewport(390, 844);
+    let consumeTap = false;
+    const taps: any[] = [];
+    const doubleTaps: Array<{ x: number; y: number }> = [];
+
+    const camera = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      inertiaPointers: "all",
+      elasticGive: 0,
+      enforceCoverMinScale: true,
+      enablePan: true,
+      getWorldBounds: () => OUTER_RECT,
+      getFocusBounds: () => FOCUS_RECT,
+      onTap: (ev: any) => {
+        taps.push(ev);
+        return consumeTap;
+      },
+      onDoubleTap: (x: number, y: number) => {
+        doubleTaps.push({ x, y });
+      },
+    });
+    camera.attach(el as any);
+    camera.measureViewportRect();
+    camera.flyTo(178, 194, 1.5, { instant: true });
+
+    // 1) Touch jitter of 9px (<= 11px) must NOT drag and MUST fire onTap
+    const preJitter = { x: camera.cam.x, y: camera.cam.y };
+    el.dispatch("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 200, clientY: 400 });
+    mockWin.dispatch("pointermove", { pointerId: 1, pointerType: "touch", clientX: 209, clientY: 400 });
+    mockWin.dispatch("pointerup", { pointerId: 1, pointerType: "touch", clientX: 209, clientY: 400 });
+    assert.equal(camera.cam.x, preJitter.x, "9px touch jitter must not start pan");
+    assert.equal(taps.length, 1, "9px touch jitter must count as tap");
+
+    // 2) Second empty-floor touch tap within <= 300ms & <= 28px triggers onDoubleTap and suppresses click
+    el.dispatch("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 215, clientY: 404 });
+    mockWin.dispatch("pointerup", { pointerId: 2, pointerType: "touch", clientX: 215, clientY: 404 });
+    assert.equal(doubleTaps.length, 1, "rapid 2nd empty-floor tap must trigger onDoubleTap");
+    assert.equal(camera.isClickSuppressed(), true, "double-tap must suppress stray DOM click");
+
+    // 3) Interactive tap (onTap returns true) must NOT trigger onDoubleTap
+    consumeTap = true;
+    el.dispatch("pointerdown", { pointerId: 3, pointerType: "touch", clientX: 120, clientY: 300 });
+    mockWin.dispatch("pointerup", { pointerId: 3, pointerType: "touch", clientX: 120, clientY: 300 });
+    el.dispatch("pointerdown", { pointerId: 4, pointerType: "touch", clientX: 122, clientY: 302 });
+    mockWin.dispatch("pointerup", { pointerId: 4, pointerType: "touch", clientX: 122, clientY: 302 });
+    assert.equal(doubleTaps.length, 1, "interactive taps consumed by onTap must not trigger onDoubleTap");
+    consumeTap = false;
+
+    // 4) Touch drag of 14px (> 11px) MUST pan
+    const preDragX = camera.cam.x;
+    el.dispatch("pointerdown", { pointerId: 5, pointerType: "touch", clientX: 200, clientY: 400 });
+    mockWin.dispatch("pointermove", { pointerId: 5, pointerType: "touch", clientX: 225, clientY: 400 });
+    assert.ok(camera.cam.x > preDragX + 10, "14px+ touch move must pan");
+
+    // 5) pointercancel mid-drag must clear activePointers cleanly, schedule ZERO inertia, and emit NO tap/doubleTap
+    const tapsBeforeCancel = taps.length;
+    rafQueue.length = 0;
+    mockWin.dispatch("pointercancel", { pointerId: 5, pointerType: "touch", type: "pointercancel", clientX: 260, clientY: 400 });
+    assert.equal(camera.activePointers.size, 0, "pointercancel must clear activePointers");
+    assert.equal(camera.isInteracting(), false, "pointercancel must clear interacting state");
+    assert.equal(rafQueue.length, 0, "pointercancel must not schedule inertia glide");
+    assert.equal(taps.length, tapsBeforeCancel, "pointercancel must never fire onTap");
+
+    // 6) Mouse threshold: 5px (<= 6px) taps, 8px (> 6px) pans
+    const preMouseX = camera.cam.x;
+    el.dispatch("pointerdown", { pointerId: 6, pointerType: "mouse", button: 0, clientX: 200, clientY: 400 });
+    mockWin.dispatch("pointermove", { pointerId: 6, pointerType: "mouse", clientX: 205, clientY: 400 });
+    mockWin.dispatch("pointerup", { pointerId: 6, pointerType: "mouse", clientX: 205, clientY: 400 });
+    assert.equal(camera.cam.x, preMouseX, "5px mouse jitter must not pan");
+    assert.equal(taps.length, tapsBeforeCancel + 1, "5px mouse click must fire onTap");
+
+    el.dispatch("pointerdown", { pointerId: 7, pointerType: "mouse", button: 0, clientX: 200, clientY: 400 });
+    mockWin.dispatch("pointermove", { pointerId: 7, pointerType: "mouse", clientX: 218, clientY: 400 });
+    mockWin.dispatch("pointerup", { pointerId: 7, pointerType: "mouse", clientX: 218, clientY: 400 });
+    assert.ok(camera.cam.x > preMouseX + 10, "8px+ mouse drag must pan");
+
+    camera.destroy();
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevRaf === undefined) delete g.requestAnimationFrame;
+    else g.requestAnimationFrame = prevRaf;
+    if (prevCaf === undefined) delete g.cancelAnimationFrame;
+    else g.cancelAnimationFrame = prevCaf;
+  }
+});
+
+test("overflow-aware adaptive enablePan stays locked on desktop overview and unlocks on portrait & zoomed views with zero void", () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const mockWin = createMockTarget();
+  g.window = mockWin;
+
+  try {
+    const STUDIO_W = 1189.32;
+    const STUDIO_H = 681.24;
+    const el = createMockViewport(1440, 900);
+    const camera = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      elasticGive: 0,
+      enforceCoverMinScale: true,
+      enablePan: () => {
+        const vis = camera.getVisibleWorldBounds();
+        return vis.width < STUDIO_W - 4 || vis.height < STUDIO_H - 4;
+      },
+      getWorldBounds: () => OUTER_RECT,
+      getFocusBounds: () => FOCUS_RECT,
+    });
+    camera.attach(el as any);
+    camera.measureViewportRect();
+
+    // 1) Desktop 1440x900 overview (fitScale = 1.1745 -> vis = 1226x766 >= studio) -> pan LOCKED
+    camera.flyTo(178.5, 193.86, 1.1745, { instant: true });
+    assert.equal(camera.isPanEnabled(), false, "desktop overview where full studio fits must stay pan-locked");
+    const desktopCamX = camera.cam.x;
+    el.dispatch("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 700, clientY: 450 });
+    mockWin.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 900, clientY: 450 });
+    mockWin.dispatch("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 900, clientY: 450 });
+    assert.equal(camera.cam.x, desktopCamX, "desktop overview drag must remain locked");
+
+    // 2) Desktop zoomed in (scale = 1.8 -> vis = 800x500 < studio) -> pan AUTO-UNLOCKS with 0 void
+    camera.flyTo(178.5, 193.86, 1.8, { instant: true });
+    assert.equal(camera.isPanEnabled(), true, "desktop zoomed view must auto-unlock pan");
+    const zoomedCamX = camera.cam.x;
+    el.dispatch("pointerdown", { pointerId: 2, pointerType: "mouse", button: 0, clientX: 700, clientY: 450 });
+    mockWin.dispatch("pointermove", { pointerId: 2, pointerType: "mouse", clientX: 860, clientY: 450 });
+    mockWin.dispatch("pointerup", { pointerId: 2, pointerType: "mouse", clientX: 860, clientY: 450 });
+    assert.ok(camera.cam.x > zoomedCamX + 80, "zoomed desktop drag must pan smoothly");
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "desktop zoomed adaptive pan");
+
+    // 3) Portrait phone 390x844 overview (coverMin = 0.7033 -> vis = 554.5x1200 < studio width) -> pan AUTO-UNLOCKS with 0 void
+    el.setSize(390, 844);
+    camera.measureViewportRect();
+    const coverMin = camera.getEffectiveMinScale();
+    camera.flyTo(178.5, 193.86, coverMin, { instant: true });
+    assert.equal(camera.isPanEnabled(), true, "portrait overview where studio overflows width must auto-unlock pan");
+    const portraitStartX = camera.cam.x;
+    el.dispatch("pointerdown", { pointerId: 3, pointerType: "touch", clientX: 300, clientY: 420 });
+    mockWin.dispatch("pointermove", { pointerId: 3, pointerType: "touch", clientX: 40, clientY: 420 });
+    mockWin.dispatch("pointerup", { pointerId: 3, pointerType: "touch", clientX: 40, clientY: 420 });
+    assert.ok(camera.cam.x < portraitStartX - 150, "portrait touch drag must pan east toward bedroom");
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "portrait overview adaptive pan east");
+
+    el.dispatch("pointerdown", { pointerId: 4, pointerType: "touch", clientX: 40, clientY: 420 });
+    mockWin.dispatch("pointermove", { pointerId: 4, pointerType: "touch", clientX: 380, clientY: 420 });
+    mockWin.dispatch("pointerup", { pointerId: 4, pointerType: "touch", clientX: 380, clientY: 420 });
+    assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RECT, "portrait overview adaptive pan west");
+
+    camera.destroy();
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+});
+
+test("2.5D & Pixel engines expose setViewportInsets and apply portrait scale & mobile DPR caps cleanly", () => {
+  function createMockCanvas(width: number, height: number) {
+    const target = createMockTarget();
+    const noopCtx: Record<string, any> = {
+      imageSmoothingEnabled: false,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over",
+      font: "12px sans-serif",
+      textAlign: "left",
+      textBaseline: "alphabetic",
+      clearRect() {},
+      fillRect() {},
+      strokeRect() {},
+      drawImage() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      arcTo() {},
+      quadraticCurveTo() {},
+      bezierCurveTo() {},
+      arc() {},
+      ellipse() {},
+      rect() {},
+      clip() {},
+      fill() {},
+      stroke() {},
+      setLineDash() {},
+      setTransform() {},
+      translate() {},
+      scale() {},
+      rotate() {},
+      fillText() {},
+      measureText(str: string) {
+        return { width: String(str || "").length * 7 };
+      },
+      createLinearGradient() {
+        return { addColorStop() {} };
+      },
+      createRadialGradient() {
+        return { addColorStop() {} };
+      },
+    };
+    return {
+      ...target,
+      width,
+      height,
+      clientWidth: width,
+      clientHeight: height,
+      style: { cursor: "" },
+      getContext() {
+        return noopCtx;
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width, height };
+      },
+      setPointerCapture() {},
+      hasPointerCapture() {
+        return false;
+      },
+      releasePointerCapture() {},
+    };
+  }
+
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const mockWin = {
+    ...createMockTarget(),
+    innerWidth: 390,
+    innerHeight: 844,
+    devicePixelRatio: 3,
+    matchMedia: (q: string) => ({ matches: q.includes("coarse"), addEventListener() {}, removeEventListener() {} }),
+  };
+  g.window = mockWin;
+
+  try {
+    const layout = generateOfficeLayout("mobile_portrait_test", 0, 4);
+
+    // 1) Pixel engine on portrait 390x844 mobile (DPR=3 -> capped <= 1.5; portrait baseScale ~1.209)
+    const pixelCanvas = createMockCanvas(390, 844);
+    const pixelEngine = createOfficeEnginePixel(pixelCanvas as any, { layout });
+    assert.equal(typeof (pixelEngine as any).setViewportInsets, "function", "Pixel engine must expose setViewportInsets");
+    assert.equal(pixelCanvas.width, Math.round(390 * 1.5), "Pixel mobile DPR must cap at 1.5");
+    const pixelCam = pixelEngine.getCamera();
+    assert.ok(
+      pixelCam.scale >= 1.15 && pixelCam.scale <= 1.25,
+      `Pixel 390x844 portrait baseScale should be ~1.21 (got ${pixelCam.scale})`,
+    );
+    (pixelEngine as any).setViewportInsets({ top: 52, right: 0, bottom: 490, left: 0 });
+    (pixelEngine as any).setViewportInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+    pixelEngine.destroy();
+
+    // 2) 2.5D engine on portrait 390x844 mobile (DPR=3 -> capped <= 1.5) + south-side NPC bottom-sheet flyToNpc framing
+    const canvas25d = createMockCanvas(390, 844);
+    const engine25d = createOfficeEngine25D(canvas25d as any, { layout });
+    assert.equal(typeof (engine25d as any).setViewportInsets, "function", "2.5D engine must expose setViewportInsets");
+    assert.equal(canvas25d.width, Math.round(390 * 1.5), "2.5D mobile DPR must cap at 1.5");
+    engine25d.applySnapshot({
+      groupId: layout.groupId,
+      groupName: "测试工作室",
+      town: { townHour: 11, townDay: 1, dayPhase: "day", weather: "sun" },
+      npcs: [
+        {
+          employeeId: "emp-south",
+          name: "南区同事",
+          zone: "gate",
+          slotId: "gate_dock_1",
+          activity: "idle",
+        },
+      ],
+      trophies: [],
+    } as any);
+    (engine25d as any).setViewportInsets({ top: 96, right: 0, bottom: 490, left: 0 });
+    engine25d.flyToNpc("emp-south");
+    const cam25d = engine25d.getCamera();
+    // South-side NPC must zoom enough so bottom zero-void holds AND NPC sits cleanly above drawerTop=354px!
+    assert.ok(cam25d.scale >= 1.35, `2.5D bottom-sheet flyToNpc scale must be >= 1.35 (got ${cam25d.scale})`);
+    const vis25d = {
+      minX: -cam25d.x / cam25d.scale,
+      maxX: (390 - cam25d.x) / cam25d.scale,
+      minY: -cam25d.y / cam25d.scale,
+      maxY: (844 - cam25d.y) / cam25d.scale,
+    };
+    assertZeroVoid(vis25d, OUTER_RECT, "2.5D south NPC bottom-sheet flyToNpc");
+    // Compute exact world Y of gate_dock_1 and verify it projects cleanly at centerY (~230px, well above drawerTop=354px)
+    const gateSlot = layout.slots.gate_dock_1;
+    const gateIx = ((gateSlot.gx + 0.5 - 1) / 36) * 18;
+    const gateIy = ((gateSlot.gy + 0.5 - 5) / 17) * 12;
+    const gateWy = (gateIx + gateIy) * 17 - 0.55 * 36;
+    const southScrY = cam25d.y + gateWy * cam25d.scale;
+    assert.ok(
+      southScrY >= 96 && southScrY <= 260,
+      `2.5D south NPC (wp.y=${gateWy.toFixed(1)}) must project cleanly above 58dvh drawer top (354px), got ${southScrY.toFixed(1)}`,
+    );
+    (engine25d as any).setViewportInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+    engine25d.destroy();
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
 });

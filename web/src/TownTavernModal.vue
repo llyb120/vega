@@ -56,9 +56,21 @@ async function submitLogMessage() {
   }
 }
 
+const isCoarsePointer =
+  typeof window !== "undefined"
+  && typeof window.matchMedia === "function"
+  && window.matchMedia("(pointer: coarse)").matches;
+const logPlaceholder = isCoarsePointer
+  ? "在群聊中发言（支持 @ 同事）…"
+  : "在群聊中发言（支持 @ 同事，Enter 发送，Shift+Enter 换行）…";
+
 function onLogKeydown(e) {
   if (e.isComposing || e.keyCode === 229) return;
-  if (e.key === "Enter" && !e.shiftKey) {
+  const coarse =
+    typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(pointer: coarse)").matches;
+  if (e.key === "Enter" && !e.shiftKey && !coarse) {
     e.preventDefault();
     void submitLogMessage();
   }
@@ -144,7 +156,7 @@ onBeforeUnmount(() => {
             v-model="logDraft"
             rows="2"
             maxlength="8000"
-            placeholder="在群聊中发言（支持 @ 同事，Enter 发送，Shift+Enter 换行）…"
+            :placeholder="logPlaceholder"
             @keydown="onLogKeydown"
           ></textarea>
           <button type="submit" class="start-btn" :disabled="sendingLog || !logDraft.trim()">
@@ -421,15 +433,51 @@ onBeforeUnmount(() => {
   color: #eef2ff;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .town-modal-backdrop {
     padding: 0;
   }
   .tavern-modal {
     width: 100%;
-    height: 100%;
+    height: var(--app-height, 100dvh);
     border: 0;
     border-radius: 0;
+  }
+  .tavern-head {
+    padding: max(12px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(14px, env(safe-area-inset-left, 0px));
+  }
+  .log-scroll {
+    padding: 12px max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
+  }
+  .log-composer {
+    padding: 10px max(12px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  }
+  .log-composer textarea {
+    font-size: 16px;
+  }
+  .glass-close-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .classic-jump-btn,
+  .start-btn {
+    min-height: 40px;
+  }
+}
+
+@media (pointer: coarse) {
+  .glass-close-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .classic-jump-btn,
+  .start-btn {
+    min-height: 40px;
+  }
+  .log-composer textarea {
+    font-size: 16px;
   }
 }
 </style>

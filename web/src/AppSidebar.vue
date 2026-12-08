@@ -222,11 +222,11 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 .session-row .nav-item { min-height: 32px; font-weight: 400; }
 .session-row.active .nav-item { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, none); }
 .sidebar-nav { flex: none; padding: 0 6px 6px; }
-.sidebar-footer { flex: none; padding: 6px 6px 10px; border-top: 1px solid var(--border); }
+.sidebar-footer { flex: none; padding: 6px 6px max(10px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); }
 .client-status { position: relative; }
 .client-status .nav-item { min-height: 32px; }
 .client-text { flex: 1; min-width: 0; overflow: hidden; color: var(--text-2); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.client-popover { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 50; display: grid; gap: 8px; width: 280px; padding: 12px; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent); animation: rise-in .15s ease; }
+.client-popover { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 50; display: grid; gap: 8px; width: min(280px, calc(100vw - 24px)); padding: 12px; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent); animation: rise-in .15s ease; }
 .client-popover ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .client-popover li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .client-popover li small { margin-left: auto; color: var(--muted); }
@@ -234,4 +234,20 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 .account-row { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
 .account-item { flex: 1; min-width: 0; }
 .account-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--accent-2, var(--text)); color: #fff; font-size: 12px; font-weight: 600; }
+@media (max-height: 540px) {
+  .sidebar-inner {
+    height: auto;
+    min-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .sidebar-inner::-webkit-scrollbar { display: none; }
+  .sidebar-brand { height: 44px; }
+  .sidebar-scroll {
+    flex: 1 0 auto;
+    overflow-y: visible;
+  }
+}
 </style>

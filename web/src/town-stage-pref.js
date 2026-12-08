@@ -178,12 +178,19 @@ export function createGroupStageModeController(initialUser = null, options = {})
  * @param {{ getItem(key: string): string | null } | null} [storage]
  */
 export function loadTownStripCollapsed(user, storage = defaultStorage()) {
+  const defaultCollapsed =
+    typeof window !== "undefined" &&
+    Number.isFinite(window.innerWidth) &&
+    window.innerWidth <= 767;
   const userKey = groupMapUserKey(user);
-  if (!userKey || typeof storage?.getItem !== "function") return false;
+  if (!userKey || typeof storage?.getItem !== "function") return defaultCollapsed;
   try {
-    return storage.getItem(`${TOWN_STRIP_PREF_PREFIX}${userKey}`) === "1";
+    const raw = storage.getItem(`${TOWN_STRIP_PREF_PREFIX}${userKey}`);
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+    return defaultCollapsed;
   } catch {
-    return false;
+    return defaultCollapsed;
   }
 }
 

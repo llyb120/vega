@@ -939,9 +939,66 @@ onBeforeUnmount(() => {
   color: #7aa2ff;
 }
 
+@media (max-width: 767px) {
+  .town-modal-backdrop {
+    padding: 0;
+  }
+  .trophy-modal {
+    width: 100%;
+    max-height: var(--app-height, 100dvh);
+    height: var(--app-height, 100dvh);
+    border: 0;
+    border-radius: 0;
+  }
+  .trophy-head {
+    padding: max(12px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 12px max(14px, env(safe-area-inset-left, 0px));
+  }
+  .trophy-toolbar {
+    padding: 10px max(14px, env(safe-area-inset-right, 0px)) 10px max(14px, env(safe-area-inset-left, 0px));
+  }
+  .shelf-scroll {
+    padding: 14px max(14px, env(safe-area-inset-right, 0px)) max(18px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+  }
+  .glass-icon-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .pill-btn,
+  .claim-toggle-btn,
+  .glass-ghost-btn,
+  .glass-primary-btn {
+    min-height: 40px;
+  }
+  .claim-field input,
+  .claim-field select {
+    font-size: 16px;
+    min-height: 40px;
+  }
+}
+
 @media (max-width: 640px) {
   .claim-row-2 {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (pointer: coarse) {
+  .glass-icon-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .pill-btn,
+  .claim-toggle-btn,
+  .glass-ghost-btn,
+  .glass-primary-btn {
+    min-height: 40px;
+  }
+  .claim-field input,
+  .claim-field select {
+    font-size: 16px;
+    min-height: 40px;
   }
 }
 </style>

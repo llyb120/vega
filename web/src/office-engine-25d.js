@@ -432,6 +432,13 @@ function prefersReducedMotion() {
   return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+function detectMobilePerf() {
+  if (typeof window === "undefined") return false;
+  const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+  const minDim = Math.min(window.innerWidth || 9999, window.innerHeight || 9999);
+  return Boolean(coarse || minDim <= 500);
+}
+
 function isAppInkDark() {
   if (typeof document === "undefined") return false;
   return document.documentElement?.dataset?.theme === "ink-dark";
@@ -1679,6 +1686,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let outerWallStyle = getOuterWallStyle(outerPlacement);
   let outerCaches = null; // { backTiles, frontTiles, nightGlows, cacheScale, mode, themeId }
   let lastOuterCacheScale = 0;
+  let lastSpriteCacheScale = 0;
   let floorCache = null; // fallback only when offscreen outer cache unavailable
   let wallFrameCache = null; // { canvas, ox, oy, w, h }
   const spriteCache = new Map(); // key -> { canvas, ox, oy, w, h }
@@ -1832,7 +1840,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
   };
 
   // Viewport / RAF / lifecycle state
-  let dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+  let isMobilePerf = detectMobilePerf();
+  const getMaxDpr = () => (isMobilePerf ? 1.5 : 2);
+  const getCacheScale = () => (isMobilePerf ? 1.5 : CACHE_SCALE);
+  let dpr = Math.min(getMaxDpr(), (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+  let viewportInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  let isCameraDragging = false;
   let canvasCssW = 0;
   let canvasCssH = 0;
   let visMinX = -Infinity;
@@ -1911,10 +1924,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
     wheelCommitDelay: 110,
     inertiaPointers: "all",
     snapToDevicePixel: false,
-    enablePan: () => Boolean(stripMode),
+    enablePan: () => {
+      if (stripMode) return true;
+      const vis = camera?.getVisibleWorldBounds?.();
+      if (!vis) return false;
+      return vis.width < DIORAMA_BOUNDS.width - 4 || vis.height < DIORAMA_BOUNDS.height - 4;
+    },
     elasticGive: () => (stripMode ? 72 : 0),
     enforceCoverMinScale: () => !stripMode,
     isActive: () => !destroyed && !paused,
+    getViewportInsets: () => viewportInsets,
     getWorldBounds: () => {
       if (stripMode) {
         return {
@@ -1938,9 +1957,45 @@ export function createOfficeEngine25D(canvas, options = {}) {
     getFocusBounds: () => (stripMode ? null : CORE_FOCUS_RECT),
     onGesture: () => {
       stripUserInteractedAt = nowMsSafe();
+      syncCanvasCursor();
     },
     onCommit: () => {
+      syncCanvasCursor();
       scheduleViewportSummary();
+    },
+    onDraggingChange: (dragging) => {
+      isCameraDragging = Boolean(dragging);
+      syncCanvasCursor();
+    },
+    onTouch: () => {
+      if (hoveredHit) {
+        hoveredHit = null;
+        callbacks.onHoverChange?.(null);
+      }
+    },
+    onTap: (e) => {
+      const isTouch = e?.pointerType === "touch";
+      return Boolean(pickAt(e.clientX, e.clientY, isTouch));
+    },
+    onDoubleTap: (clientX, clientY, e) => {
+      if (stripMode) return;
+      const isTouch = e?.pointerType === "touch";
+      if (pickAt(clientX, clientY, isTouch)) return;
+      const rect = camera.getViewportRect();
+      if (!rect) return;
+      const base = computeOverviewScale(rect);
+      if (cam.scale > base * 1.25) {
+        resetCamera(true);
+      } else {
+        const wp = camera.screenToWorld(clientX, clientY);
+        const effMin = getEffectiveCameraMinScale();
+        const targetScale = clamp(base * 1.6, effMin, cameraScaleMax);
+        camera.flyTo(wp.x, wp.y, targetScale, {
+          duration: 300,
+          minScale: effMin,
+          maxScale: cameraScaleMax,
+        });
+      }
     },
     onGestureStart: (source) => {
       if (source !== "flyTo") {
@@ -2488,14 +2543,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
     };
   }
 
-  // Helper to bake any world-space vector draw callback into a 2x HiDPI offscreen sprite
+  // Helper to bake any world-space vector draw callback into a HiDPI offscreen sprite (capped 1.5x on mobile)
   function bakeWorldSprite(minX, minY, maxX, maxY, drawFn) {
+    const cs = getCacheScale();
     const w = Math.max(4, Math.ceil(maxX - minX));
     const h = Math.max(4, Math.ceil(maxY - minY));
-    const off = createOffscreenCanvas(w * CACHE_SCALE, h * CACHE_SCALE);
+    const off = createOffscreenCanvas(w * cs, h * cs);
     if (!off) return null;
     const { canvas: c, ctx: g } = off;
-    g.setTransform(CACHE_SCALE, 0, 0, CACHE_SCALE, -minX * CACHE_SCALE, -minY * CACHE_SCALE);
+    g.setTransform(cs, 0, 0, cs, -minX * cs, -minY * cs);
     drawFn(g);
     return { canvas: c, ox: minX, oy: minY, w, h };
   }
@@ -4437,6 +4493,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       wallStyle: outerWallStyle,
       geo,
       dpr,
+      maxCacheScale: getMaxDpr(),
       paintActiveFloorFn: (g) => paintStaticFloorAndPlinth(g, { skipPlinthAndShadow: true }),
       floorOutline: buildFloorOutlinePoly(),
     });
@@ -4445,6 +4502,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function rebuildStaticCaches() {
     releaseStaticCaches();
+    lastSpriteCacheScale = getCacheScale();
 
     const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
     const neMaxX = brAnnex ? brAnnex.ax1 : ISO_COLS;
@@ -4572,12 +4630,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
       bakePointEntity(`plant_pot:${pl.id}`, pl.ix, pl.iy, 0.48 * s, 26 * s, 14 * s, 16 * s, (g) => paintPlantPotOn(g, pl));
       const fKey = `plant_foliage:${pl.kind}:${pl.scale}`;
       if (!spriteCache.has(fKey)) {
-        const off = createOffscreenCanvas(76 * s * CACHE_SCALE, 86 * s * CACHE_SCALE);
+        const cs = getCacheScale();
+        const off = createOffscreenCanvas(76 * s * cs, 86 * s * cs);
         if (off) {
           const { canvas: c, ctx: g } = off;
           const ox = -38 * s;
           const oy = -76 * s;
-          g.setTransform(CACHE_SCALE, 0, 0, CACHE_SCALE, -ox * CACHE_SCALE, -oy * CACHE_SCALE);
+          g.setTransform(cs, 0, 0, cs, -ox * cs, -oy * cs);
           paintPlantFoliageOn(g, pl);
           spriteCache.set(fKey, { canvas: c, ox, oy, w: 76 * s, h: 86 * s });
         }
@@ -8626,7 +8685,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
   }
 
-  function pickAt(clientX, clientY) {
+  function pickAt(clientX, clientY, isTouch = false) {
     const rect = camera.getViewportRect();
     const localX = rect ? clientX - rect.left : clientX;
     const localY = rect ? clientY - rect.top : clientY;
@@ -8653,40 +8712,57 @@ export function createOfficeEngine25D(canvas, options = {}) {
     for (const a of actors.values()) sortedActorsScratch.push(a);
     sortedActorsScratch.sort((a, b) => (b.ix + b.iy) - (a.ix + a.iy));
 
+    const minRx = isTouch ? 22 : 14;
+    const minRy = isTouch ? 24 : 20;
+    let matchedActor = null;
+    let bestTouchD2 = Infinity;
     for (let i = 0; i < sortedActorsScratch.length; i++) {
       const a = sortedActorsScratch[i];
       const b = a.screenBox;
-      const dx = (localX - b.x) / Math.max(14, b.rx);
-      const dy = (localY - b.y) / Math.max(20, b.ry);
-      if (dx * dx + dy * dy <= 1.18) {
-        const zoneLabel = OFFICE_ZONE_LABELS[a.zone] || "";
-        const restBed = getActorRestingBed(a);
-        const actLabel = a.kind === "resident"
-          ? (a.title || "工作室常驻伙伴")
-          : a.task?.title
-            ? `任务：${a.task.title.slice(0, 14)}`
-            : restBed
-              ? `${restBed.label} · ${a.restState === "nap" ? "午休中" : "安睡中"}`
-              : (ACTIVITY_LABELS_OFFICE[a.activity] || zoneLabel);
-        return {
-          kind: a.kind === "resident" ? "resident" : "npc",
-          id: a.id,
-          title: a.name,
-          subtitle: actLabel,
-          color: a.hex,
-          clientX,
-          clientY,
-          screenX: b.x,
-          screenY: b.y - b.ry + 4,
-          zone: a.zone,
-          data: a,
-        };
+      const dx = (localX - b.x) / Math.max(minRx, b.rx);
+      const dy = (localY - b.y) / Math.max(minRy, b.ry);
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= 1.18) {
+        if (!isTouch) {
+          matchedActor = a;
+          break;
+        }
+        if (d2 < bestTouchD2) {
+          bestTouchD2 = d2;
+          matchedActor = a;
+        }
       }
+    }
+    if (matchedActor) {
+      const a = matchedActor;
+      const b = a.screenBox;
+      const zoneLabel = OFFICE_ZONE_LABELS[a.zone] || "";
+      const restBed = getActorRestingBed(a);
+      const actLabel = a.kind === "resident"
+        ? (a.title || "工作室常驻伙伴")
+        : a.task?.title
+          ? `任务：${a.task.title.slice(0, 14)}`
+          : restBed
+            ? `${restBed.label} · ${a.restState === "nap" ? "午休中" : "安睡中"}`
+            : (ACTIVITY_LABELS_OFFICE[a.activity] || zoneLabel);
+      return {
+        kind: a.kind === "resident" ? "resident" : "npc",
+        id: a.id,
+        title: a.name,
+        subtitle: actLabel,
+        color: a.hex,
+        clientX,
+        clientY,
+        screenX: b.x,
+        screenY: b.y - b.ry + 4,
+        zone: a.zone,
+        data: a,
+      };
     }
 
     for (let i = trophyScreenHits.length - 1; i >= 0; i--) {
       const th = trophyScreenHits[i];
-      if (Math.hypot(localX - th.x, localY - th.y) <= th.r) {
+      if (Math.hypot(localX - th.x, localY - th.y) <= Math.max(isTouch ? 22 : 0, th.r)) {
         return {
           kind: "trophy",
           id: th.trophy.id,
@@ -8789,7 +8865,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function onCanvasClick(e) {
     if (camera.isClickSuppressed()) return;
-    const hit = pickAt(e.clientX, e.clientY);
+    const isTouch = e?.pointerType === "touch" || (camera.getLastTouchAt() > 0 && nowMsSafe() - camera.getLastTouchAt() < 600);
+    const hit = pickAt(e.clientX, e.clientY, isTouch);
     if (!hit) {
       callbacks.onSelectEmpty?.();
       return;
@@ -8831,7 +8908,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function getIdleCanvasCursor() {
-    return stripMode ? "grab" : "default";
+    if (isCameraDragging) return "grabbing";
+    return stripMode || camera.isPanEnabled?.() ? "grab" : "default";
   }
 
   function syncCanvasCursor() {
@@ -8841,6 +8919,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function onCanvasPointerMove(e) {
+    if (e.pointerType === "touch") return;
     const rect = camera.getViewportRect();
     lastPointerLocal = {
       x: rect ? e.clientX - rect.left : e.clientX,
@@ -8850,7 +8929,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     };
     if (camera.isInteracting()) return;
 
-    const hit = pickAt(e.clientX, e.clientY);
+    const hit = pickAt(e.clientX, e.clientY, false);
     const prevKey = hoveredHit ? `${hoveredHit.kind}:${hoveredHit.id}` : "";
     const nextKey = hit ? `${hit.kind}:${hit.id}` : "";
     hoveredHit = hit;
@@ -8870,6 +8949,26 @@ export function createOfficeEngine25D(canvas, options = {}) {
   // Camera Navigation Helpers & Viewport Summary
   // ============================================================================
 
+  function setViewportInsets(insets = {}) {
+    const nextTop = Number.isFinite(insets?.top) ? Math.max(0, insets.top) : 0;
+    const nextRight = Number.isFinite(insets?.right) ? Math.max(0, insets.right) : 0;
+    const nextBottom = Number.isFinite(insets?.bottom) ? Math.max(0, insets.bottom) : 0;
+    const nextLeft = Number.isFinite(insets?.left) ? Math.max(0, insets.left) : 0;
+    if (
+      nextTop === viewportInsets.top &&
+      nextRight === viewportInsets.right &&
+      nextBottom === viewportInsets.bottom &&
+      nextLeft === viewportInsets.left
+    ) {
+      return;
+    }
+    viewportInsets = { top: nextTop, right: nextRight, bottom: nextBottom, left: nextLeft };
+    camera.clampToBounds();
+    if (nextBottom > 0 && focusedNpcId && actors.has(focusedNpcId) && !stripMode) {
+      flyToNpc(focusedNpcId);
+    }
+  }
+
   function flyToNpc(employeeId) {
     const a = actors.get(employeeId);
     if (!a) return;
@@ -8881,12 +8980,31 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const effMin = getEffectiveCameraMinScale();
     const base = computeOverviewScale(rect);
     const maxFly = Math.max(2.35, cameraScaleMax * 0.92);
-    const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, base * 1.36), Math.max(effMin, 0.85), maxFly);
-    camera.flyTo(wp.x, wp.y, targetScale, {
+    const hasBottomSheet = !stripMode && viewportInsets.bottom > 0 && rect && rect.height > 0;
+    const flyOpts = {
       duration: 340,
       minScale: effMin,
       maxScale: cameraScaleMax,
-    });
+    };
+    let targetScale;
+    if (stripMode) {
+      targetScale = cam.scale;
+    } else if (hasBottomSheet) {
+      const availH = Math.max(0, rect.height - viewportInsets.top - viewportInsets.bottom);
+      const centerY = availH > 0
+        ? viewportInsets.top + availH * 0.52
+        : Math.max(24, (rect.height - viewportInsets.bottom) * 0.5);
+      flyOpts.centerY = centerY;
+      // Solve minimum zoom scale so `wp.y` reaches `centerY` under `OUTER_RENDER_RECT.maxY` zero-void clamping.
+      const needScale = wp.y < OUTER_RENDER_RECT.maxY - 1
+        ? (rect.height - centerY) / (OUTER_RENDER_RECT.maxY - wp.y)
+        : 1.45;
+      const minFocusScale = Math.max(effMin, base * 1.45, 1.35);
+      targetScale = clamp(Math.max(cam.scale, minFocusScale, needScale), minFocusScale, maxFly);
+    } else {
+      targetScale = clamp(Math.max(cam.scale, base * 1.36), Math.max(effMin, 0.85), maxFly);
+    }
+    camera.flyTo(wp.x, wp.y, targetScale, flyOpts);
   }
 
   function flyToZone(zoneId) {
@@ -9068,7 +9186,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const layoutReady = measuredW >= 20 && measuredH >= 20;
     const w = Math.max(1, Math.round(measuredW || canvas.width || 1280));
     const h = Math.max(1, Math.round(measuredH || canvas.height || 720));
-    const nextDpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+    isMobilePerf = detectMobilePerf();
+    const maxDpr = getMaxDpr();
+    const nextDpr = Math.min(maxDpr, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
     const needsInitialCamera = canvasCssW === 0 || canvasCssH === 0 || (!hasMeasuredLayout && layoutReady && stripUserInteractedAt === 0);
     const prevW = canvasCssW;
     const prevH = canvasCssH;
@@ -9086,8 +9206,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     camera.measureViewportRect();
 
-    const desiredOuterScale = Math.min(2, Math.max(1.25, dpr || 1));
-    if (geo && lastOuterCacheScale > 0 && Math.abs(desiredOuterScale - lastOuterCacheScale) > 0.01) {
+    const desiredSpriteScale = getCacheScale();
+    const desiredOuterScale = Math.min(maxDpr, Math.max(1.25, dpr || 1));
+    if (geo && lastSpriteCacheScale > 0 && Math.abs(desiredSpriteScale - lastSpriteCacheScale) > 0.01) {
+      rebuildStaticCaches();
+    } else if (geo && lastOuterCacheScale > 0 && Math.abs(desiredOuterScale - lastOuterCacheScale) > 0.01) {
       rebuildOuterLayerCaches();
     }
 
@@ -9107,6 +9230,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
       camera.clampToBounds();
     }
+    syncCanvasCursor();
   }
 
   function onVisibilityChange() {
@@ -9224,6 +9348,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     flyToPreset,
     resetCamera,
     restoreCamera,
+    setViewportInsets,
     zoomBy(factor, opts) {
       camera.zoomBy(factor, opts);
     },

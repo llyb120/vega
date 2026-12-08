@@ -56,6 +56,9 @@ watch(
 const headerTitle = computed(() =>
   kind.value === "star" ? "✨ 磨砂白板 · 群星星图" : "🗺️ 玻璃战略室 · 疆域图",
 );
+const headerIcon = computed(() => (kind.value === "star" ? "✨" : "🗺️"));
+const headerPrefix = computed(() => (kind.value === "star" ? "磨砂白板 · " : "玻璃战略室 · "));
+const headerShortTitle = computed(() => (kind.value === "star" ? "星图" : "疆域图"));
 
 const searchEntries = computed(() =>
   (props.members || []).flatMap((member) =>
@@ -138,7 +141,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
     >
       <header class="map-modal-head">
         <div class="map-modal-title">
-          <h2 class="truncate">{{ headerTitle }}</h2>
+          <h2 class="truncate">
+            <span aria-hidden="true">{{ headerIcon }}</span>
+            <span class="hide-sm">{{ headerPrefix }}</span>
+            <span>{{ headerShortTitle }}</span>
+          </h2>
           <span class="map-modal-hint hide-sm">点击任务节点查看详情 · 点击团队成员返回工作室对话</span>
         </div>
 
@@ -152,7 +159,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
               :aria-selected="kind === 'territory'"
               @click="kind = 'territory'"
             >
-              🗺️ 疆域图
+              🗺️ 疆域<span class="hide-sm">图</span>
             </button>
             <button
               type="button"
@@ -162,7 +169,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
               :aria-selected="kind === 'star'"
               @click="kind = 'star'"
             >
-              ✨ 群星星图
+              ✨ <span class="hide-sm">群星</span>星图
             </button>
           </div>
 
@@ -178,7 +185,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
 
           <button
             type="button"
-            class="head-btn"
+            class="head-btn hide-sm"
             :title="fullscreen ? '退出全屏' : '全屏展开'"
             :aria-label="fullscreen ? '退出全屏' : '全屏展开'"
             @click="fullscreen = !fullscreen"
@@ -482,12 +489,46 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   }
   .town-map-modal {
     width: 100%;
-    height: 100%;
+    height: var(--app-height, 100dvh);
     border: 0;
     border-radius: 0;
   }
+  .map-modal-head {
+    min-height: 52px;
+    gap: 8px;
+    padding: max(6px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px)) 6px max(12px, env(safe-area-inset-left, 0px));
+  }
+  .map-modal-stage {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .head-btn {
+    min-width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .close-btn {
+    width: 40px;
+  }
+  .kind-pill {
+    min-height: 36px;
+    padding: 0 10px;
+  }
   .hide-sm {
     display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .head-btn {
+    min-width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .close-btn {
+    width: 40px;
+  }
+  .kind-pill {
+    min-height: 36px;
   }
 }
 </style>

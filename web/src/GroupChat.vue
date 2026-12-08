@@ -1648,10 +1648,10 @@ onBeforeUnmount(() => {
       <template v-else>
         <PageHeader :title="group?.name || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
           <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
-          <button type="button" class="sm town-enter-btn" title="进入全屏工作室 (Alt+W)" @click="setStageMode('town')"><Icon name="home" :size="15" /><span class="hide-mobile">工作室空间</span></button>
-          <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
-          <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
-          <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
+          <button type="button" class="sm town-enter-btn" aria-label="进入全屏工作室" title="进入全屏工作室 (Alt+W)" @click="setStageMode('town')"><Icon name="home" :size="15" /><span class="hide-mobile">工作室空间</span></button>
+          <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" aria-label="群成员与公告" title="群成员与公告" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
+          <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" aria-label="疆域图" title="疆域图" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
+          <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" aria-label="星空图" title="星空图" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
         </PageHeader>
         <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
         <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
@@ -1807,6 +1807,13 @@ onBeforeUnmount(() => {
         <template v-if="stageMode === 'classic'">
           <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         </template>
+        <div
+          v-if="panel && group"
+          class="group-panel-backdrop"
+          :class="{ 'over-town': stageMode === 'town' }"
+          aria-hidden="true"
+          @click="panel = false"
+        ></div>
         <aside v-if="panel && group" class="group-panel" :class="{ 'over-town': stageMode === 'town' }" aria-label="群成员与公告">
           <div class="panel-head">
             <h3>群成员与公告</h3>
@@ -2021,6 +2028,7 @@ onBeforeUnmount(() => {
 .attach-remove { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; min-height: 20px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); }
 .attach-remove:hover:not(:disabled) { background: var(--surface-3); color: var(--danger); }
 .composer-hint { padding: 0 8px; color: var(--faint); font-size: 11px; }
+.group-panel-backdrop { display: none; }
 .group-panel { display: grid; align-content: start; gap: 18px; flex: none; width: 300px; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel-veil, var(--surface)); }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: -8px; }
 .panel-head h3 { margin: 0; font-size: 14px; }
@@ -2050,12 +2058,61 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
   .group-workspace { position: relative; }
 }
 @media (max-width: 767px) {
+  .town-banner { top: calc(max(8px, env(safe-area-inset-top, 0px)) + 96px); max-width: calc(100vw - 24px); }
   .chat-column { padding: 12px 12px 4px; }
   .replying-bar { width: calc(100% - 16px); margin: 0 8px 6px; }
   .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); border-radius: 12px; }
   .composer-input :deep(textarea) { font-size: 16px; }
   .attach, .send { width: 40px; min-height: 40px; }
   .composer-hint { display: none; }
-  .group-panel { width: min(320px, 100%); }
+  .group-panel-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 51;
+    background: rgba(15, 23, 42, 0.36);
+    backdrop-filter: blur(2px);
+    animation: fade-in .15s ease;
+  }
+  [data-town-theme="dark"] .group-panel-backdrop {
+    background: rgba(4, 7, 16, 0.56);
+  }
+  .group-panel {
+    position: fixed;
+    top: var(--app-top, 0px);
+    right: 0;
+    bottom: 0;
+    z-index: 52;
+    width: min(320px, 88vw);
+    padding-top: max(16px, env(safe-area-inset-top, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
+  }
+  .town-task-backdrop {
+    padding: 0;
+  }
+  .town-task-modal {
+    width: 100%;
+    height: var(--app-height, 100dvh);
+    max-height: var(--app-height, 100dvh);
+    border: 0;
+    border-radius: 0;
+  }
+  .town-task-head {
+    padding-top: max(12px, env(safe-area-inset-top, 0px));
+    padding-left: max(14px, env(safe-area-inset-left, 0px));
+    padding-right: max(14px, env(safe-area-inset-right, 0px));
+  }
+  .town-task-body {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+@media (pointer: coarse) {
+  .panel-head .icon.sm,
+  .town-task-head .icon.sm {
+    width: 40px;
+    min-width: 40px;
+    min-height: 40px;
+  }
 }
 </style>

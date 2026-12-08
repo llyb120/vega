@@ -660,6 +660,14 @@ function ensureOverlayStyles() {
   .vega-o3d-badge.kind-urgent,
   .vega-o3d-badge.kind-zzz { animation: none; }
 }
+@media (pointer: coarse) {
+  .vega-o3d-bubble,
+  .vega-o3d-hover {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--o3d-bg-strong);
+  }
+}
 `;
   document.head.appendChild(style);
 }
@@ -6831,13 +6839,32 @@ export function createOfficeEngine3D(container, options = {}) {
   // Persistent GPU bag for engine-lifetime shared resources (sky, particles, char pool, shared textures)
   const persistentBag = createDisposableBag();
 
+  // --- Mobile Performance & Coarse-Pointer Detection ---
+  const coarsePointerQuery =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(pointer: coarse)")
+      : null;
+  function isCoarsePointer() {
+    return Boolean(coarsePointerQuery?.matches);
+  }
+  function detectMobilePerf() {
+    if (typeof window === "undefined") return false;
+    const minDim = Math.min(window.innerWidth || 9999, window.innerHeight || 9999);
+    return isCoarsePointer() || minDim <= 500;
+  }
+  let isMobilePerf = detectMobilePerf();
+  function getEffectivePixelRatio() {
+    const rawDpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+    return Math.min(rawDpr, isMobilePerf ? 1.5 : 2);
+  }
+
   // --- Renderer, Scene, PMREM Studio Environment, Camera & OrbitControls ---
   const renderer = new THREE.WebGLRenderer({
     antialias: true,
     alpha: false,
     powerPreference: "high-performance",
   });
-  renderer.setPixelRatio(Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2));
+  renderer.setPixelRatio(getEffectivePixelRatio());
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.06;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -6903,6 +6930,99 @@ export function createOfficeEngine3D(container, options = {}) {
   controls.enableRotate = !viewLocked && !stripMode;
   controls.enablePan = !viewLocked;
   controls.enableZoom = !stripMode;
+
+  function syncTouchControlsMapping() {
+    if (!controls.touches || !THREE.TOUCH) return;
+    if (isCoarsePointer()) {
+      controls.touches.ONE = THREE.TOUCH.PAN;
+      controls.touches.TWO = THREE.TOUCH.DOLLY_ROTATE;
+    } else {
+      controls.touches.ONE = THREE.TOUCH.ROTATE;
+      controls.touches.TWO = THREE.TOUCH.DOLLY_PAN;
+    }
+  }
+  syncTouchControlsMapping();
+
+  // Responsive viewport dimensions, portrait optics & mobile bottom-sheet view offset state
+  let viewportW = 1;
+  let viewportH = 1;
+  const viewportInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  let curViewOffsetY = 0;
+  let targetViewOffsetY = 0;
+  let appliedViewOffsetY = 0;
+  let appliedViewW = 0;
+  let appliedViewH = 0;
+
+  function computeTargetViewOffsetY(w = viewportW, h = viewportH) {
+    if (stripMode || w > 767 || viewportInsets.bottom <= 0 || h <= 1) {
+      return 0;
+    }
+    const top = clamp(viewportInsets.top, 0, Math.max(0, h - 80));
+    const bottom = clamp(viewportInsets.bottom, 0, h);
+    const desiredScrY = top + Math.max(80, h - top - bottom) * 0.50;
+    return Math.round(h * 0.5 - desiredScrY);
+  }
+
+  function syncCameraViewOffset(w = viewportW, h = viewportH, force = false) {
+    const safeW = Math.max(1, Math.round(Number(w) || 1));
+    const safeH = Math.max(1, Math.round(Number(h) || 1));
+    const roundedY = Math.round(curViewOffsetY);
+    if (roundedY === 0 && targetViewOffsetY === 0) {
+      if (camera.view && camera.view.enabled) {
+        camera.clearViewOffset();
+      } else if (force) {
+        camera.updateProjectionMatrix();
+      }
+      appliedViewOffsetY = 0;
+      appliedViewW = safeW;
+      appliedViewH = safeH;
+      return;
+    }
+    if (
+      !force &&
+      camera.view?.enabled &&
+      appliedViewOffsetY === roundedY &&
+      appliedViewW === safeW &&
+      appliedViewH === safeH
+    ) {
+      return;
+    }
+    camera.setViewOffset(safeW, safeH, 0, roundedY, safeW, safeH);
+    appliedViewOffsetY = roundedY;
+    appliedViewW = safeW;
+    appliedViewH = safeH;
+  }
+
+  function applyResponsiveCameraOptics(w, h) {
+    const safeW = Math.max(1, Math.round(Number(w) || viewportW || 1));
+    const safeH = Math.max(1, Math.round(Number(h) || viewportH || 1));
+    const aspect = Math.max(0.25, safeW / Math.max(1, safeH));
+    if (aspect < 1.0) {
+      const targetHFovRad = (30 * Math.PI) / 180;
+      const vFov = clamp((2 * Math.atan(Math.tan(targetHFovRad * 0.5) / aspect) * 180) / Math.PI, 31, 54);
+      const vFovRad = (vFov * Math.PI) / 180;
+      const effMaxPolar = Math.min(CAM_MAX_POLAR, Math.PI * 0.5 - vFovRad * 0.5 - 0.19);
+      camera.fov = vFov;
+      camera.aspect = aspect;
+      controls.maxPolarAngle = effMaxPolar;
+    } else {
+      camera.fov = 31;
+      camera.aspect = aspect;
+      controls.maxPolarAngle = CAM_MAX_POLAR;
+    }
+    targetViewOffsetY = computeTargetViewOffsetY(safeW, safeH);
+    curViewOffsetY = targetViewOffsetY;
+    syncCameraViewOffset(safeW, safeH, true);
+  }
+
+  {
+    const initRect = typeof host.getBoundingClientRect === "function" ? host.getBoundingClientRect() : null;
+    const initW = Math.max(1, Math.round((initRect && initRect.width) || host.clientWidth || 640));
+    const initH = Math.max(1, Math.round((initRect && initRect.height) || host.clientHeight || 360));
+    viewportW = initW;
+    viewportH = initH;
+    applyResponsiveCameraOptics(initW, initH);
+  }
   controls.update();
 
   // Zero-GC scratch buffers for exact closed-form affine ground-frustum clamping
@@ -6934,7 +7054,11 @@ export function createOfficeEngine3D(container, options = {}) {
       radius = Math.hypot(ox, oy, oz);
     }
 
-    const phi = clamp(Math.acos(clamp(oy / radius, -1, 1)), CAM_MIN_POLAR, CAM_MAX_POLAR);
+    const maxPolar = Math.min(
+      CAM_MAX_POLAR,
+      Number.isFinite(controls.maxPolarAngle) ? controls.maxPolarAngle : CAM_MAX_POLAR,
+    );
+    const phi = clamp(Math.acos(clamp(oy / radius, -1, 1)), CAM_MIN_POLAR, maxPolar);
     const theta = clamp(Math.atan2(ox, oz), CAM_MIN_AZIMUTH, CAM_MAX_AZIMUTH);
 
     const sinP = Math.sin(phi);
@@ -7219,11 +7343,12 @@ export function createOfficeEngine3D(container, options = {}) {
   skyDome.renderOrder = -10;
   scene.add(skyDome);
 
-  // --- SINGLE Shadow-Casting Directional Sun (1024×1024 Tight Frustum) + Ambient Fill ---
+  // --- SINGLE Shadow-Casting Directional Sun (512×512 mobile / 1024×1024 desktop Tight Frustum) + Ambient Fill ---
   const sunLight = new THREE.DirectionalLight("#fff5e4", 2.52);
   sunLight.position.set(-14, 16, -6);
   sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(1024, 1024);
+  const initShadowSize = isMobilePerf ? 512 : 1024;
+  sunLight.shadow.mapSize.set(initShadowSize, initShadowSize);
   sunLight.shadow.camera.left = -13.5;
   sunLight.shadow.camera.right = 15.0;
   sunLight.shadow.camera.top = 12.2;
@@ -7479,7 +7604,11 @@ export function createOfficeEngine3D(container, options = {}) {
   let focusedNpcId = null;
   let hoveredPick = null;
   let lastHoverKey = "";
-  let pointerDownPos = { x: 0, y: 0, active: false };
+  const activePointers = new Map(); // pointerId -> { x, y, pointerType }
+  let maxPointersInGesture = 0;
+  let lastEmptyTapAt = 0;
+  let lastEmptyTapX = NaN;
+  let lastEmptyTapY = NaN;
   let dragAssignGuide = null;
 
   // Cached layout/DOM/raycast state to eliminate per-frame layout reads & redundant raycasts
@@ -7504,8 +7633,6 @@ export function createOfficeEngine3D(container, options = {}) {
   let prevWeatherId = townState.weather;
   let lastWeatherOpacity = 0;
 
-  let viewportW = 1;
-  let viewportH = 1;
   let rafId = 0;
   let running = false;
   let paused = false;
@@ -7621,6 +7748,19 @@ export function createOfficeEngine3D(container, options = {}) {
               pos: new THREE.Vector3(11.27, 14.85, 13.71),
               target: new THREE.Vector3(0.35, 0.50, -0.25),
             };
+        const aspect = clamp(camera.aspect || (viewportW / Math.max(1, viewportH)) || (16 / 9), 0.25, 4.5);
+        if (aspect < 1.0) {
+          const portraitT = clamp((1.0 - aspect) / 0.55, 0, 1);
+          const ovPhi = lerp(0.9077, 0.74, portraitT); // 52.0° -> 42.4° bird's-eye tilt
+          const ovAz = lerp(0.6633, 0.52, portraitT);  // 38.0° -> 29.8° azimuth
+          const dist = pose.pos.distanceTo(pose.target);
+          const sinP = Math.sin(ovPhi);
+          pose.pos.set(
+            pose.target.x + dist * sinP * Math.sin(ovAz),
+            pose.target.y + dist * Math.cos(ovPhi),
+            pose.target.z + dist * sinP * Math.cos(ovAz),
+          );
+        }
       }
     } else {
       const preset = currentLayout.cameraPresets[key];
@@ -7640,10 +7780,15 @@ export function createOfficeEngine3D(container, options = {}) {
     const endPos = pos.clone();
     const endTarget = target.clone();
     clampCameraPose(endPos, endTarget, false);
+    controls._sphericalDelta?.set?.(0, 0, 0);
+    controls._panOffset?.set?.(0, 0, 0);
     if (reducedMotion || duration <= 0.02) {
       camTween = null;
       camera.position.copy(endPos);
       controls.target.copy(endTarget);
+      // Relax stale maxDistance from a flatter polar angle before controls.update();
+      // clampCameraPose(..., true) immediately re-enforces exact effMaxDist for the new pose.
+      controls.maxDistance = BASE_MAX_DIST;
       controls.update();
       clampCameraPose(camera.position, controls.target, true);
       scheduleViewportSummary();
@@ -7662,6 +7807,7 @@ export function createOfficeEngine3D(container, options = {}) {
   function onControlsStart() {
     camTween = null;
     controlsMoving = true;
+    lastEmptyTapAt = 0;
     if (hoverThrottleTimer) {
       clearTimeout(hoverThrottleTimer);
       hoverThrottleTimer = 0;
@@ -9500,7 +9646,9 @@ export function createOfficeEngine3D(container, options = {}) {
     canvasRectDirty = true;
   }
 
-  function pickAt(clientX, clientY, forceRect = false) {
+  const TOUCH_ACTOR_SNAP_RADIUS_PX = 24;
+
+  function pickAt(clientX, clientY, forceRect = false, isTouch = false) {
     const rect = getCanvasRect(forceRect);
     if (!rect || !rect.width || !rect.height) return null;
     _pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -9512,6 +9660,30 @@ export function createOfficeEngine3D(container, options = {}) {
     for (const a of actors.values()) _actorHitScratch.push(a.rig.pickHit);
     const hitsActors = _raycaster.intersectObjects(_actorHitScratch, false);
     if (hitsActors.length > 0) return hitsActors[0].object.userData;
+
+    // Touch proximity fallback: >= 48 CSS px hit target even at wide portrait vFov (54°)
+    if (isTouch && actors.size > 0) {
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      let bestActor = null;
+      let bestDist = TOUCH_ACTOR_SNAP_RADIUS_PX;
+      let bestDepth = Infinity;
+      for (const a of actors.values()) {
+        const p = a.rig.root.position;
+        const centerY = a.isLyingInBed ? 0.48 : 0.80;
+        _projVec.set(p.x, centerY, p.z).project(camera);
+        if (_projVec.z < -1 || _projVec.z > 1) continue;
+        const sx = (_projVec.x * 0.5 + 0.5) * rect.width;
+        const sy = (-_projVec.y * 0.5 + 0.5) * rect.height;
+        const d = Math.hypot(sx - localX, sy - localY);
+        if (d <= bestDist && (d < bestDist - 0.5 || _projVec.z < bestDepth)) {
+          bestDist = d;
+          bestDepth = _projVec.z;
+          bestActor = a;
+        }
+      }
+      if (bestActor) return bestActor.rig.pickHit.userData;
+    }
 
     if (trophyPickables.length > 0) {
       const hitsTrophies = _raycaster.intersectObjects(trophyPickables, false);
@@ -9634,7 +9806,7 @@ export function createOfficeEngine3D(container, options = {}) {
         callbacks.onHoverChange?.(hoverPayload);
       }
     } else {
-      setCanvasCursor(viewLocked ? "default" : "grab");
+      setCanvasCursor(controls.enablePan || controls.enableRotate ? "grab" : "default");
       if (lastHoverVisible) {
         lastHoverVisible = false;
         hoverEl.classList.remove("visible");
@@ -9649,7 +9821,8 @@ export function createOfficeEngine3D(container, options = {}) {
   const HOVER_RAYCAST_INTERVAL_MS = 120;
   function onPointerMove(e) {
     if (destroyed || paused) return;
-    if (pointerDownPos.active || controlsMoving) return; // Don't raycast mid-orbit drag
+    if (e.pointerType === "touch") return; // Suppress hover raycasts & tooltips on touch
+    if (activePointers.size > 0 || controlsMoving) return; // Don't raycast mid-orbit drag
     const cx = e.clientX;
     const cy = e.clientY;
     // Skip redundant raycasts when pointer is effectively stationary & OrbitControls is settled
@@ -9688,7 +9861,7 @@ export function createOfficeEngine3D(container, options = {}) {
       if (!hoverThrottleTimer) {
         hoverThrottleTimer = setTimeout(() => {
           hoverThrottleTimer = 0;
-          if (destroyed || paused || pointerDownPos.active || controlsMoving) return;
+          if (destroyed || paused || activePointers.size > 0 || controlsMoving) return;
           if (!Number.isFinite(pendingHoverX) || !Number.isFinite(pendingHoverY)) return;
           lastRaycastAt = performance.now();
           updateHoverFromPointer(pendingHoverX, pendingHoverY);
@@ -9697,7 +9870,7 @@ export function createOfficeEngine3D(container, options = {}) {
     }
   }
 
-  function onPointerLeave() {
+  function clearHoverState() {
     if (hoverThrottleTimer) {
       clearTimeout(hoverThrottleTimer);
       hoverThrottleTimer = 0;
@@ -9705,7 +9878,7 @@ export function createOfficeEngine3D(container, options = {}) {
     lastPointerClientX = NaN;
     lastPointerClientY = NaN;
     hoveredPick = null;
-    setCanvasCursor(viewLocked ? "default" : "grab");
+    setCanvasCursor(controls.enablePan || controls.enableRotate ? "grab" : "default");
     if (lastHoverVisible) {
       lastHoverVisible = false;
       hoverEl.classList.remove("visible");
@@ -9719,26 +9892,138 @@ export function createOfficeEngine3D(container, options = {}) {
     }
   }
 
+  function onPointerLeave() {
+    clearHoverState();
+  }
+
   function onPointerDown(e) {
     // Immediately cancel any running flyTo / restoreCamera tween when the user grabs the canvas
     camTween = null;
-    if (e.button === 0) {
-      pointerDownPos = { x: e.clientX, y: e.clientY, active: true };
+    const isTouch = e.pointerType === "touch";
+    if (!isTouch && e.button !== 0) return;
+    if (isTouch) clearHoverState();
+    const pid = e.pointerId ?? 0;
+    activePointers.set(pid, {
+      x: e.clientX,
+      y: e.clientY,
+      pointerType: e.pointerType || "mouse",
+    });
+    if (activePointers.size > maxPointersInGesture) {
+      maxPointersInGesture = activePointers.size;
+    }
+    if (maxPointersInGesture >= 2) {
+      lastEmptyTapAt = 0;
     }
   }
 
-  function onPointerUp(e) {
-    const wasDown = pointerDownPos.active;
-    pointerDownPos.active = false;
-    if (!wasDown || e.button !== 0 || destroyed) return;
-    const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-    if (moved > 6) return;
+  function onPointerCancel(e) {
+    const pid = e?.pointerId ?? 0;
+    activePointers.delete(pid);
+    lastEmptyTapAt = 0;
+    if (activePointers.size === 0) {
+      maxPointersInGesture = 0;
+      controlsMoving = false;
+    } else {
+      // Prevent remaining finger from triggering a phantom tap after a gesture cancel
+      maxPointersInGesture = Math.max(maxPointersInGesture, 2);
+    }
+  }
 
-    const pick = pickAt(e.clientX, e.clientY, true);
+  function onWindowPointerEnd(e) {
+    const pid = e?.pointerId ?? 0;
+    if (!activePointers.has(pid)) return;
+    activePointers.delete(pid);
+    lastEmptyTapAt = 0;
+    if (activePointers.size === 0) {
+      maxPointersInGesture = 0;
+      controlsMoving = false;
+    } else {
+      maxPointersInGesture = Math.max(maxPointersInGesture, 2);
+    }
+  }
+
+  function onWindowBlur() {
+    activePointers.clear();
+    maxPointersInGesture = 0;
+    lastEmptyTapAt = 0;
+    controlsMoving = false;
+  }
+
+  function handleEmptyFloorDoubleTap(clientX, clientY) {
+    if (stripMode || !controls.enableZoom) return;
+    const overviewPose = computePresetPose("overview");
+    const overviewDist = overviewPose.pos.distanceTo(overviewPose.target);
+    const curDist = camera.position.distanceTo(controls.target);
+    if (curDist < overviewDist * 0.82 || curDist <= controls.minDistance * 1.15) {
+      flyCameraTo(overviewPose.pos, overviewPose.target, 0.56);
+      return;
+    }
+    let nextTarget = controls.target.clone();
+    if (controls.enablePan) {
+      const rect = getCanvasRect(true);
+      if (rect && rect.width > 0 && rect.height > 0) {
+        _pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        _pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+        _raycaster.setFromCamera(_pointerNdc, camera);
+        if (_raycaster.ray.intersectPlane(_floorPlane, _floorHit)) {
+          const B = OUTER_WORLD_BOUNDS;
+          nextTarget.set(
+            clamp(_floorHit.x, B.panMinX, B.panMaxX),
+            clamp(controls.target.y, B.panMinY, B.panMaxY),
+            clamp(_floorHit.z, B.panMinZ, B.panMaxZ),
+          );
+        }
+      }
+    }
+    const offset = camera.position.clone().sub(controls.target);
+    const nextDist = clamp(curDist / 1.55, controls.minDistance, controls.maxDistance);
+    offset.setLength(nextDist);
+    const nextPos = nextTarget.clone().add(offset);
+    flyCameraTo(nextPos, nextTarget, 0.52);
+  }
+
+  function onPointerUp(e) {
+    const pid = e.pointerId ?? 0;
+    const down = activePointers.get(pid);
+    activePointers.delete(pid);
+    const wasMultiTouch = maxPointersInGesture >= 2 || activePointers.size > 0;
+    if (activePointers.size === 0) {
+      maxPointersInGesture = 0;
+    }
+    if (!down || wasMultiTouch || destroyed) return;
+    const isTouch = down.pointerType === "touch" || e.pointerType === "touch";
+    if (!isTouch && e.button !== 0) return;
+
+    const tapThreshold = isTouch ? 12 : 6;
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+    if (moved > tapThreshold) {
+      lastEmptyTapAt = 0;
+      return;
+    }
+
+    const pick = pickAt(e.clientX, e.clientY, true, isTouch);
     if (!pick) {
+      const nowMs = performance.now();
+      if (
+        !stripMode &&
+        controls.enableZoom &&
+        lastEmptyTapAt > 0 &&
+        nowMs - lastEmptyTapAt <= 300 &&
+        Math.hypot(e.clientX - lastEmptyTapX, e.clientY - lastEmptyTapY) <= 28
+      ) {
+        lastEmptyTapAt = 0;
+        lastEmptyTapX = NaN;
+        lastEmptyTapY = NaN;
+        handleEmptyFloorDoubleTap(e.clientX, e.clientY);
+        return;
+      }
+      lastEmptyTapAt = nowMs;
+      lastEmptyTapX = e.clientX;
+      lastEmptyTapY = e.clientY;
       callbacks.onSelectEmpty?.();
       return;
     }
+    lastEmptyTapAt = 0;
 
     if (pick.pickType === "npc") {
       const a = actors.get(pick.pickId);
@@ -9890,13 +10175,26 @@ export function createOfficeEngine3D(container, options = {}) {
       wallClock.update(townState.townHour);
     }
 
-    // 3. Camera tween, OrbitControls damping & strict closed-form zero-void frustum clamp
+    // 3. Smooth bottom-sheet frustum offset, camera tween, OrbitControls damping & strict zero-void clamp
+    if (curViewOffsetY !== targetViewOffsetY) {
+      const diff = targetViewOffsetY - curViewOffsetY;
+      if (reducedMotion || Math.abs(diff) < 0.5) {
+        curViewOffsetY = targetViewOffsetY;
+      } else {
+        curViewOffsetY += diff * Math.min(1, 1 - Math.exp(-dt * 12));
+        if (Math.abs(targetViewOffsetY - curViewOffsetY) < 0.5) {
+          curViewOffsetY = targetViewOffsetY;
+        }
+      }
+      syncCameraViewOffset(viewportW, viewportH, false);
+    }
     if (camTween) {
       camTween.t += dt / camTween.duration;
       const u = Math.min(1, camTween.t);
       const ease = 1 - Math.pow(1 - u, 3);
       camera.position.lerpVectors(camTween.startPos, camTween.endPos, ease);
       controls.target.lerpVectors(camTween.startTarget, camTween.endTarget, ease);
+      controls.maxDistance = BASE_MAX_DIST;
       if (u >= 1) {
         camTween = null;
         scheduleViewportSummary();
@@ -9984,10 +10282,11 @@ export function createOfficeEngine3D(container, options = {}) {
         zh.ring.visible = zh.mat.opacity > 0.005;
       }
 
-      // Staggered Monitor Atlas updates (~8Hz tick -> 1–2 slots per 125ms, mipmaps disabled!)
+      // Staggered Monitor Atlas updates (~4Hz mobile perf / ~8Hz desktop, mipmaps disabled!)
       monitorAccum += dt;
       const wsList = room.workstations;
-      if (monitorAccum >= 0.125 && wsList.size > 0 && room.monitorAtlas) {
+      const monitorInterval = isMobilePerf ? 0.25 : 0.125;
+      if (monitorAccum >= monitorInterval && wsList.size > 0 && room.monitorAtlas) {
         monitorAccum = 0;
         const isNight = townState.dayPhase === "night" || townState.dayPhase === "evening" || cachedDarkUi;
         const tgtEm = isNight ? 0.88 : 0.45;
@@ -10572,8 +10871,12 @@ export function createOfficeEngine3D(container, options = {}) {
       const GAP_X = 10;
       const GAP_Y = 10;
       const PAD_EDGE = 12;
-      const HUD_TOP_CLEAR = 58;
-      const HUD_BOT_CLEAR = 84;
+      const HUD_TOP_CLEAR = viewportW <= 767 ? Math.max(58, viewportInsets.top + 8) : 58;
+      const mobileBotClear =
+        viewportW <= 767 && viewportInsets.bottom > 0 && viewportH - viewportInsets.bottom - 12 > HUD_TOP_CLEAR + 72
+          ? viewportInsets.bottom + 12
+          : 0;
+      const HUD_BOT_CLEAR = Math.max(84, mobileBotClear);
       // Place lowest anchors first so upper bubbles stack cleanly above them
       _bubbleAnchors.sort((a, b) => (b.y - a.y) || (a.x - b.x));
       const overlapsAny = (candX, candY, candW, candH, count) => {
@@ -10686,10 +10989,26 @@ export function createOfficeEngine3D(container, options = {}) {
     const a = actors.get(employeeId);
     if (!a) return;
     const p = a.rig.root.position;
-    // Slight +X offset leaves colleague framed cleanly even when a right-side chat drawer is open
-    const target = new THREE.Vector3(p.x + 0.65, 0.88, p.z + 0.10);
+    // Slight +X offset leaves colleague framed cleanly beside desktop right-side chat drawer;
+    // on mobile (<= 767px) the drawer is a bottom sheet, so skip the horizontal offset!
+    const xOffset = viewportW <= 767 ? 0 : 0.65;
+    const target = new THREE.Vector3(p.x + xOffset, 0.88, p.z + 0.10);
     const pos = new THREE.Vector3(p.x + 6.0, 6.9, p.z + 6.8);
     flyCameraTo(pos, target, 0.78);
+  }
+
+  function setViewportInsets(insets = { top: 0, right: 0, bottom: 0, left: 0 }) {
+    if (destroyed) return;
+    const src = insets && typeof insets === "object" ? insets : {};
+    viewportInsets.top = Math.max(0, Number(src.top) || 0);
+    viewportInsets.right = Math.max(0, Number(src.right) || 0);
+    viewportInsets.bottom = Math.max(0, Number(src.bottom) || 0);
+    viewportInsets.left = Math.max(0, Number(src.left) || 0);
+    targetViewOffsetY = computeTargetViewOffsetY(viewportW, viewportH);
+    if (reducedMotion || !running || paused) {
+      curViewOffsetY = targetViewOffsetY;
+      syncCameraViewOffset(viewportW, viewportH, true);
+    }
   }
 
   function flyToZone(zone) {
@@ -10777,12 +11096,24 @@ export function createOfficeEngine3D(container, options = {}) {
     const rect = host.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width || host.clientWidth || 640));
     const h = Math.max(1, Math.round(rect.height || host.clientHeight || 360));
+    const wasPortrait = camera.aspect < 1.0;
     viewportW = w;
     viewportH = h;
-    renderer.setPixelRatio(Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2));
+    isMobilePerf = detectMobilePerf();
+    renderer.setPixelRatio(getEffectivePixelRatio());
+    const nextShadowSize = isMobilePerf ? 512 : 1024;
+    if (sunLight.shadow.mapSize.x !== nextShadowSize) {
+      sunLight.shadow.mapSize.set(nextShadowSize, nextShadowSize);
+      if (sunLight.shadow.map) {
+        try { sunLight.shadow.map.dispose(); } catch {}
+        sunLight.shadow.map = null;
+      }
+    }
     renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
+    applyResponsiveCameraOptics(w, h);
+    if ((camera.aspect < 1.0) !== wasPortrait) {
+      syncControlsLockState(false);
+    }
     clampCameraPose(camera.position, controls.target, true);
     cachedCanvasRect = rect.width > 0 && rect.height > 0
       ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
@@ -10794,6 +11125,9 @@ export function createOfficeEngine3D(container, options = {}) {
   function onVisibilityChange() {
     if (destroyed) return;
     if (typeof document !== "undefined" && document.hidden) {
+      activePointers.clear();
+      maxPointersInGesture = 0;
+      lastEmptyTapAt = 0;
       stopLoop();
       emitViewportSummaryNow();
     } else if (!paused) {
@@ -10847,25 +11181,37 @@ export function createOfficeEngine3D(container, options = {}) {
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
+  function onCoarsePointerChange() {
+    if (destroyed) return;
+    syncTouchControlsMapping();
+    resize();
+  }
+
   renderer.domElement.addEventListener("pointermove", onPointerMove, { passive: true });
   renderer.domElement.addEventListener("pointerleave", onPointerLeave);
   renderer.domElement.addEventListener("pointerdown", onPointerDown);
   renderer.domElement.addEventListener("pointerup", onPointerUp);
+  renderer.domElement.addEventListener("pointercancel", onPointerCancel);
   renderer.domElement.addEventListener("wheel", onWheelCancelTween, { passive: true });
   renderer.domElement.addEventListener("webglcontextlost", onContextLost);
   renderer.domElement.addEventListener("webglcontextrestored", onContextRestored);
   if (typeof window !== "undefined") {
     window.addEventListener("scroll", markCanvasRectDirty, { passive: true, capture: true });
     window.addEventListener("resize", markCanvasRectDirty, { passive: true });
+    window.addEventListener("pointerup", onWindowPointerEnd, { passive: true });
+    window.addEventListener("pointercancel", onWindowPointerEnd, { passive: true });
+    window.addEventListener("blur", onWindowBlur);
   }
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
   reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
+  coarsePointerQuery?.addEventListener?.("change", onCoarsePointerChange);
 
   function syncControlsLockState(haltMotion = false) {
     controls.enableRotate = !viewLocked && !stripMode;
-    controls.enablePan = !viewLocked;
+    // On portrait (aspect < 1.0), keep pan unlocked even when viewLocked so locking angle never deadlocks a cropped screen
+    controls.enablePan = !viewLocked || camera.aspect < 1.0;
     controls.enableZoom = !stripMode;
     if (haltMotion) {
       controls._sphericalDelta?.set?.(0, 0, 0);
@@ -10876,7 +11222,7 @@ export function createOfficeEngine3D(container, options = {}) {
       clampCameraPose(camera.position, controls.target, true);
     }
     if (!hoveredPick) {
-      setCanvasCursor(viewLocked ? "default" : "grab");
+      setCanvasCursor(controls.enablePan || controls.enableRotate ? "grab" : "default");
     }
   }
 
@@ -10921,17 +11267,24 @@ export function createOfficeEngine3D(container, options = {}) {
     renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
     renderer.domElement.removeEventListener("pointerdown", onPointerDown);
     renderer.domElement.removeEventListener("pointerup", onPointerUp);
+    renderer.domElement.removeEventListener("pointercancel", onPointerCancel);
     renderer.domElement.removeEventListener("wheel", onWheelCancelTween);
     renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
     renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored);
     if (typeof window !== "undefined") {
       window.removeEventListener("scroll", markCanvasRectDirty, true);
       window.removeEventListener("resize", markCanvasRectDirty);
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+      window.removeEventListener("blur", onWindowBlur);
     }
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
     reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
+    coarsePointerQuery?.removeEventListener?.("change", onCoarsePointerChange);
+    activePointers.clear();
+    maxPointersInGesture = 0;
     resizeObserver?.disconnect();
     themeObserver?.disconnect();
 
@@ -10982,6 +11335,7 @@ export function createOfficeEngine3D(container, options = {}) {
     getCamera,
     setViewLocked,
     isViewLocked,
+    setViewportInsets,
     setPinnedIds(ids) {
       pinnedIds.clear();
       if (ids) {
@@ -11012,6 +11366,9 @@ export function createOfficeEngine3D(container, options = {}) {
       const next = Boolean(enabled);
       if (next === stripMode) return;
       stripMode = next;
+      targetViewOffsetY = computeTargetViewOffsetY(viewportW, viewportH);
+      curViewOffsetY = targetViewOffsetY;
+      syncCameraViewOffset(viewportW, viewportH, true);
       syncControlsLockState(false);
       resetCamera(false);
       emitViewportSummaryNow();
@@ -11080,6 +11437,9 @@ export function createOfficeEngine3D(container, options = {}) {
     pause() {
       paused = true;
       overlayEl.dataset.paused = "true";
+      activePointers.clear();
+      maxPointersInGesture = 0;
+      lastEmptyTapAt = 0;
       stopLoop();
       lastFrameMs = 0;
       townState.lastClockTickMs = 0;

@@ -246,9 +246,9 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .sidebar { position: relative; z-index: 45; flex: none; width: var(--sidebar-w); height: 100%; border-right: 1px solid var(--border); background: var(--sidebar); }
 .hide-mobile { display: inline; }
 @media (min-width: 768px) and (max-width: 1099px) {
-  .shell { padding-left: 64px; }
-  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: 64px; contain: layout style; transition: box-shadow .18s ease; }
-  .sidebar.mobile-open { width: 280px; box-shadow: var(--sh-lg); }
+  .shell { padding-left: calc(64px + env(safe-area-inset-left, 0px)); }
+  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: calc(64px + env(safe-area-inset-left, 0px)); padding-top: env(safe-area-inset-top, 0px); padding-left: env(safe-area-inset-left, 0px); contain: layout style; transition: box-shadow .18s ease; }
+  .sidebar.mobile-open { width: min(280px, 86vw); box-shadow: var(--sh-lg); }
   .sidebar:not(.mobile-open) .nav-label, .sidebar:not(.mobile-open) .sidebar-brand .brand-mark { display: none; }
   .sidebar:not(.mobile-open) .rail-only { display: inline-flex; }
   .sidebar:not(.mobile-open) .sidebar-brand, .sidebar:not(.mobile-open) .sidebar-section-head { justify-content: center; padding: 0; }
@@ -257,11 +257,18 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   .sidebar:not(.mobile-open) .account-row { flex-direction: column; gap: 6px; }
   .sidebar.mobile-open .close-navigation { display: inline-flex; }
 }
+@media (min-width: 768px) and (max-width: 1099px) and (max-height: 540px) {
+  .sidebar { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .sidebar::-webkit-scrollbar { display: none; }
+}
 @media (max-width: 767px) {
   .hide-mobile { display: none; }
-  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: min(300px, 86vw); contain: layout style; transform: translateX(-102%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
+  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: min(300px, 86vw); padding-top: env(safe-area-inset-top, 0px); padding-left: env(safe-area-inset-left, 0px); contain: layout style; transform: translateX(-102%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
   .sidebar.mobile-open { transform: none; visibility: visible; box-shadow: var(--sh-lg); will-change: transform; transition: transform .2s ease; }
   .sidebar .close-navigation { display: inline-flex; }
+}
+@media (max-width: 767px) and (max-height: 540px) {
+  .sidebar { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 }
 
 /* 页面通用：页头 + 滚动区 */

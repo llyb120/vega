@@ -73,7 +73,117 @@ const emit = defineEmits([
   "notice",
   "error",
   "employee-updated",
+  "sheet-height-change",
 ]);
+
+const drawerEl = ref(null);
+const sheetExpanded = ref(false);
+const sheetDragDelta = ref(0);
+const isDraggingSheet = ref(false);
+let sheetResizeObserver = null;
+let sheetTransitionTimer = 0;
+let lastEmittedSheetHeight = -1;
+let grabPointerId = null;
+let grabStartY = 0;
+let grabMoved = false;
+let suppressGrabberClick = false;
+
+const MOBILE_SHEET_MAX_W = 767;
+function isMobileSheetViewport() {
+  return typeof window !== "undefined" && window.innerWidth <= MOBILE_SHEET_MAX_W;
+}
+function isCoarsePointerDevice() {
+  return (
+    typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(pointer: coarse)").matches
+  );
+}
+function isCompactDrawerViewport() {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth <= MOBILE_SHEET_MAX_W || window.innerHeight <= 500 || isCoarsePointerDevice();
+}
+const compactComposer = ref(isCompactDrawerViewport());
+const composerPlaceholder = computed(() =>
+  compactComposer.value
+    ? `在群里 @${npcName.value} 发消息…`
+    : `在群里 @${npcName.value} 说点什么，输入 # 引用任务，/new 开新任务…`,
+);
+function emitSheetHeight(forceZero = false) {
+  let next = 0;
+  if (!forceZero && isMobileSheetViewport() && drawerEl.value) {
+    const rect = drawerEl.value.getBoundingClientRect();
+    next = Math.max(0, Math.round(rect.height || 0));
+  }
+  if (next !== lastEmittedSheetHeight) {
+    lastEmittedSheetHeight = next;
+    emit("sheet-height-change", next);
+  }
+}
+function scheduleSheetHeightEmit() {
+  void nextTick(() => emitSheetHeight());
+  clearTimeout(sheetTransitionTimer);
+  sheetTransitionTimer = setTimeout(() => {
+    if (!disposed) emitSheetHeight();
+  }, 240);
+}
+const sheetDragStyle = computed(() => {
+  if (!isDraggingSheet.value || !sheetDragDelta.value) return undefined;
+  return { transform: `translateY(${Math.round(sheetDragDelta.value)}px)` };
+});
+function onGrabberPointerDown(e) {
+  if (!isMobileSheetViewport()) return;
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  grabPointerId = e.pointerId;
+  grabStartY = e.clientY;
+  grabMoved = false;
+  isDraggingSheet.value = true;
+  sheetDragDelta.value = 0;
+  try { e.currentTarget?.setPointerCapture?.(e.pointerId); } catch {}
+}
+function onGrabberPointerMove(e) {
+  if (!isDraggingSheet.value || e.pointerId !== grabPointerId) return;
+  const dy = e.clientY - grabStartY;
+  if (Math.abs(dy) > 8) grabMoved = true;
+  if (grabMoved) {
+    const clamped = sheetExpanded.value
+      ? Math.max(-24, Math.min(360, dy))
+      : Math.max(-260, Math.min(260, dy));
+    sheetDragDelta.value = clamped;
+  }
+}
+function finishGrabberGesture(e, cancelled = false) {
+  if (!isDraggingSheet.value || (grabPointerId !== null && e.pointerId !== grabPointerId)) return;
+  const dy = e.clientY - grabStartY;
+  const moved = grabMoved;
+  isDraggingSheet.value = false;
+  sheetDragDelta.value = 0;
+  grabPointerId = null;
+  grabMoved = false;
+  try { e.currentTarget?.releasePointerCapture?.(e.pointerId); } catch {}
+  if (cancelled || !moved) return;
+  suppressGrabberClick = true;
+  setTimeout(() => { suppressGrabberClick = false; }, 120);
+  if (dy < -44) {
+    sheetExpanded.value = true;
+    scheduleSheetHeightEmit();
+  } else if (dy > 48) {
+    if (sheetExpanded.value) {
+      sheetExpanded.value = false;
+      scheduleSheetHeightEmit();
+    } else if (dy > 76) {
+      emit("close");
+    }
+  }
+}
+function onGrabberClick() {
+  if (suppressGrabberClick) {
+    suppressGrabberClick = false;
+    return;
+  }
+  sheetExpanded.value = !sheetExpanded.value;
+  scheduleSheetHeightEmit();
+}
 
 const activeTab = ref(normalizeDrawerTab(props.initialTab));
 const dossier = shallowRef(null);
@@ -584,6 +694,7 @@ watch(() => currentComposer.value?.focusTick, (v) => {
 });
 
 watch(employeeId, () => {
+  sheetExpanded.value = false;
   activeTab.value = normalizeDrawerTab(activeTab.value);
   dossier.value = null;
   localSleeping.value = null;
@@ -725,7 +836,7 @@ function retryMessage(message) {
 
 function onComposerKeydown(e) {
   if (isImeEvent(e) || hasActionModifier(e)) return;
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && !isCoarsePointerDevice()) {
     e.preventDefault();
     void sendGroupMessage();
   }
@@ -798,17 +909,72 @@ function onKeydown(e) {
   }
 }
 
-onMounted(() => window.addEventListener("keydown", onKeydown, true));
+function onWindowResize() {
+  compactComposer.value = isCompactDrawerViewport();
+  if (!isMobileSheetViewport() && sheetExpanded.value) {
+    sheetExpanded.value = false;
+  }
+  emitSheetHeight();
+}
+
+onMounted(() => {
+  compactComposer.value = isCompactDrawerViewport();
+  window.addEventListener("keydown", onKeydown, true);
+  window.addEventListener("resize", onWindowResize, { passive: true });
+  if (typeof ResizeObserver === "function" && drawerEl.value) {
+    sheetResizeObserver = new ResizeObserver(() => {
+      if (!disposed) emitSheetHeight();
+    });
+    sheetResizeObserver.observe(drawerEl.value);
+  }
+  scheduleSheetHeightEmit();
+});
 onBeforeUnmount(() => {
   disposed = true;
+  clearTimeout(sheetTransitionTimer);
+  if (sheetResizeObserver) {
+    try { sheetResizeObserver.disconnect(); } catch {}
+    sheetResizeObserver = null;
+  }
+  if (lastEmittedSheetHeight !== 0) {
+    lastEmittedSheetHeight = 0;
+    emit("sheet-height-change", 0);
+  }
   for (const c of composersByEmp.values()) clearAttachments(c.attachments);
   window.removeEventListener("keydown", onKeydown, true);
+  window.removeEventListener("resize", onWindowResize);
 });
 </script>
 
 <template>
-  <aside class="npc-drawer" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="dialog" aria-modal="false" :aria-label="`${npcName} 成员抽屉`">
-    <!-- Refined Modern Glass Colleague Header -->
+  <div class="npc-drawer-host" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'">
+    <div class="npc-sheet-backdrop" aria-hidden="true" @click="emit('close')"></div>
+    <aside
+      ref="drawerEl"
+      class="npc-drawer"
+      :class="{ 'is-expanded': sheetExpanded, 'is-dragging-sheet': isDraggingSheet }"
+      :style="sheetDragStyle"
+      :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'"
+      role="dialog"
+      aria-modal="false"
+      :aria-label="`${npcName} 成员抽屉`"
+    >
+      <!-- Mobile Bottom-Sheet Drag/Tap Grabber -->
+      <button
+        type="button"
+        class="sheet-grabber"
+        :aria-expanded="sheetExpanded"
+        :aria-label="sheetExpanded ? '收起成员抽屉' : '展开成员抽屉'"
+        @click="onGrabberClick"
+        @pointerdown="onGrabberPointerDown"
+        @pointermove="onGrabberPointerMove"
+        @pointerup="finishGrabberGesture($event, false)"
+        @pointercancel="finishGrabberGesture($event, true)"
+      >
+        <span class="sheet-grabber-bar" aria-hidden="true"></span>
+      </button>
+
+      <!-- Refined Modern Glass Colleague Header -->
     <header class="drawer-header">
       <div class="portrait-frame" :class="{ calm: seriousWorkLock }">
         <PixelAvatar :role="pixelInfo.role" :hex="pixelInfo.hex" :animate="portraitAnimate" />
@@ -1041,7 +1207,7 @@ onBeforeUnmount(() => {
             :auto-grow="true"
             rows="1"
             maxlength="20000"
-            :placeholder="`在群里 @${npcName} 说点什么，输入 # 引用任务，/new 开新任务…`"
+            :placeholder="composerPlaceholder"
             @keydown="onComposerKeydown"
             @pick-task="addTaskRef"
           />
@@ -1171,10 +1337,20 @@ onBeforeUnmount(() => {
         </ul>
       </section>
     </div>
-  </aside>
+    </aside>
+  </div>
 </template>
 
 <style scoped>
+.npc-drawer-host {
+  position: absolute;
+  inset: 0;
+  z-index: 42;
+  pointer-events: none;
+}
+.npc-sheet-backdrop {
+  display: none;
+}
 .npc-drawer {
   position: absolute;
   top: 12px;
@@ -1191,6 +1367,10 @@ onBeforeUnmount(() => {
   color: #15181e;
   box-shadow: -12px 16px 48px rgba(15, 23, 42, 0.18), 0 2px 10px rgba(15, 23, 42, 0.06);
   backdrop-filter: blur(14px) saturate(140%);
+  pointer-events: auto;
+}
+.sheet-grabber {
+  display: none;
 }
 .drawer-header {
   display: flex;
@@ -1665,12 +1845,19 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   background: #ffffff;
 }
+.drawer-composer-row .composer-input,
+.drawer-composer-row :deep(.mention-wrap) {
+  flex: 1;
+  min-width: 0;
+}
 .drawer-composer-row :deep(textarea) {
+  width: 100%;
   border: 0;
   background: transparent;
   box-shadow: none;
   padding: 5px 4px;
   font-size: 13px;
+  resize: none;
 }
 .drawer-send-btn {
   display: inline-grid;
@@ -2155,15 +2342,292 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 767px) {
+  .npc-sheet-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 41;
+    pointer-events: auto;
+    background: linear-gradient(
+      180deg,
+      rgba(15, 23, 42, 0.03) 0%,
+      rgba(15, 23, 42, 0.16) 52%,
+      rgba(15, 23, 42, 0.28) 100%
+    );
+  }
+  [data-town-theme="dark"] .npc-sheet-backdrop {
+    background: linear-gradient(
+      180deg,
+      rgba(2, 6, 18, 0.06) 0%,
+      rgba(2, 6, 18, 0.28) 52%,
+      rgba(2, 6, 18, 0.44) 100%
+    );
+  }
   .npc-drawer {
     top: auto;
     left: 0;
     right: 0;
     bottom: 0;
     width: 100%;
-    height: min(82dvh, 680px);
+    height: 58dvh;
+    height: min(58dvh, calc(var(--app-height, 100dvh) * 0.58));
+    max-height: calc(var(--app-height, 100dvh) - max(12px, env(safe-area-inset-top, 0px)));
     border-radius: 18px 18px 0 0;
+    border-left: 0;
+    border-right: 0;
     border-bottom: 0;
+    transition: height 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .npc-drawer.is-expanded {
+    height: 88dvh;
+    height: min(88dvh, calc(var(--app-height, 100dvh) * 0.88));
+  }
+  .npc-drawer.is-dragging-sheet {
+    transition: none;
+    will-change: transform;
+  }
+  .sheet-grabber {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 100%;
+    min-height: 36px;
+    height: 36px;
+    padding: 12px 0 8px;
+    border: 0;
+    border-radius: 18px 18px 0 0;
+    background: rgba(248, 250, 252, 0.86);
+    touch-action: none;
+    cursor: grab;
+  }
+  .sheet-grabber:hover:not(:disabled),
+  .sheet-grabber:active:not(:disabled) {
+    background: rgba(248, 250, 252, 0.94);
+  }
+  [data-town-theme="dark"] .sheet-grabber {
+    background: rgba(14, 19, 34, 0.88);
+  }
+  .sheet-grabber-bar {
+    width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(100, 116, 139, 0.42);
+  }
+  [data-town-theme="dark"] .sheet-grabber-bar {
+    background: rgba(148, 174, 240, 0.38);
+  }
+  .drawer-header {
+    align-items: center;
+    gap: 10px;
+    padding: 4px max(12px, env(safe-area-inset-right, 0px)) 10px max(12px, env(safe-area-inset-left, 0px));
+  }
+  .portrait-frame {
+    width: 48px;
+    height: 48px;
+    border-radius: 11px;
+  }
+  .drawer-meta {
+    gap: 3px;
+  }
+  .name-row {
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+  .name-row h2 {
+    font-size: 15px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .status-pills {
+    flex-wrap: nowrap;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .act-pill {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .episodic-quote {
+    display: none;
+  }
+  .header-controls {
+    gap: 6px;
+  }
+  .mini-glass-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    border-radius: 10px;
+  }
+  .drawer-tabs {
+    padding: 4px max(12px, env(safe-area-inset-right, 0px)) 4px max(12px, env(safe-area-inset-left, 0px));
+  }
+  .group-chat-strip {
+    padding: 5px max(12px, env(safe-area-inset-right, 0px)) 5px max(12px, env(safe-area-inset-left, 0px));
+  }
+  .group-at-tip {
+    display: none;
+  }
+  .drawer-chat-scroll {
+    padding: 10px max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
+  }
+  .drawer-composer {
+    padding: 8px max(12px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  }
+  .drawer-readonly-note {
+    padding: 10px max(12px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  }
+  .drawer-composer-row :deep(textarea) {
+    font-size: 16px;
+    line-height: 1.45;
+  }
+  .drawer-composer-row .attach,
+  .drawer-send-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    flex: none;
+  }
+  .drawer-composer-hint {
+    display: none;
+  }
+  .scroll-pane {
+    padding: 12px max(12px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  }
+}
+
+@media (pointer: coarse) {
+  .mini-glass-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .d-tab {
+    min-height: 40px;
+    padding: 0 12px;
+  }
+  .wake-primary-btn,
+  .wake-coffee-btn,
+  .sleep-wake-btn,
+  .glass-sm-btn,
+  .amber-sm-btn {
+    min-height: 40px;
+    height: auto;
+    padding: 0 12px;
+  }
+  .drawer-composer-row .attach,
+  .drawer-send-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    flex: none;
+  }
+  .drawer-composer-row :deep(textarea) {
+    font-size: 16px;
+    resize: none;
+  }
+  .drawer-composer-hint {
+    display: none;
+  }
+}
+
+@media (max-height: 500px) {
+  .npc-drawer {
+    top: max(6px, env(safe-area-inset-top, 0px));
+    right: max(6px, env(safe-area-inset-right, 0px));
+    bottom: max(6px, env(safe-area-inset-bottom, 0px));
+    max-height: calc(var(--app-height, 100dvh) - max(12px, env(safe-area-inset-top, 0px)) - env(safe-area-inset-bottom, 0px));
+  }
+  .drawer-header {
+    align-items: center;
+    gap: 8px;
+    padding: 4px max(10px, env(safe-area-inset-right, 0px)) 4px max(10px, env(safe-area-inset-left, 0px));
+  }
+  .portrait-frame {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+  }
+  .status-pills,
+  .episodic-quote,
+  .group-chat-strip,
+  .drawer-composer-hint {
+    display: none;
+  }
+  .name-row h2 {
+    font-size: 14px;
+  }
+  .mini-glass-btn {
+    width: 36px;
+    height: 36px;
+    min-height: 36px;
+  }
+  .rest-status-bar {
+    flex-wrap: nowrap;
+    gap: 6px;
+    padding: 4px max(10px, env(safe-area-inset-right, 0px)) 4px max(10px, env(safe-area-inset-left, 0px));
+  }
+  .rest-status-pill {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+  }
+  .rest-wake-actions {
+    flex: none;
+    gap: 4px;
+  }
+  .wake-primary-btn,
+  .wake-coffee-btn {
+    height: 30px;
+    min-height: 30px;
+    padding: 0 9px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .drawer-tabs {
+    padding: 2px max(10px, env(safe-area-inset-right, 0px)) 2px max(10px, env(safe-area-inset-left, 0px));
+  }
+  .d-tab {
+    min-height: 32px;
+    padding: 0 10px;
+  }
+  .drawer-chat-scroll {
+    padding: 6px max(10px, env(safe-area-inset-right, 0px)) 8px max(10px, env(safe-area-inset-left, 0px));
+  }
+  .drawer-composer {
+    gap: 4px;
+    padding: 4px max(10px, env(safe-area-inset-right, 0px)) max(4px, env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+  }
+  .drawer-composer-row {
+    padding: 3px 6px;
+  }
+  .drawer-composer-row :deep(textarea) {
+    min-height: 30px;
+    max-height: 68px;
+    line-height: 1.35;
+    padding: 4px 4px;
+  }
+  .drawer-composer-row .attach,
+  .drawer-send-btn {
+    width: 36px;
+    height: 36px;
+    min-height: 36px;
+  }
+}
+
+@media (max-width: 767px) and (max-height: 500px) {
+  .npc-drawer {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: min(92dvh, calc(var(--app-height, 100dvh) - max(8px, env(safe-area-inset-top, 0px))));
   }
 }
 </style>

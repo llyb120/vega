@@ -125,10 +125,14 @@ const wakingAll = ref(false);
 const wakingNpcId = ref("");
 
 // Minimal Glass HUD popovers & Quick-Dispatch Bar
+const topHudRef = ref(null);
 const alertPopoverOpen = ref(false);
 const settingsPopoverOpen = ref(false);
 const quickDraft = ref("");
 const quickPosting = ref(false);
+const landscapeDockExpanded = ref(false);
+const isCompactViewport = ref(typeof window !== "undefined" && window.innerWidth <= 767);
+const mobileDrawerSheetHeight = ref(0);
 
 // Active Overlay / Modal state
 const selectedNpcId = ref("");
@@ -175,6 +179,14 @@ const phaseInfo = computed(() => getDayPhaseInfo(dayPhase.value));
 const weatherInfo = computed(() => getWeatherInfo(weather.value));
 const clockText = computed(() => formatTownHour(townHour.value));
 const floorplanLabel = computed(() => formatOfficeFloorplanLabel(currentLayout.value));
+const quickPlaceholder = computed(() =>
+  props.readonly
+    ? "只读模式 · 点击空间设施或同事自由探索工作室"
+    : isCompactViewport.value
+      ? "发任务给团队，@同事直派…"
+      : "发布任务给团队，回车自动分单，@指定同事…",
+);
+
 const residentModeDesc = computed(
   () => RESIDENT_MODE_OPTIONS.find((opt) => opt.id === residentMode.value)?.desc || "",
 );
@@ -451,6 +463,42 @@ async function reportViewport(summary, { force = false } = {}) {
   } catch {}
 }
 
+function isCompactMobileViewport() {
+  return typeof window !== "undefined" && window.innerWidth <= 767;
+}
+
+function computeTopHudInsetPx() {
+  const rectH = topHudRef.value?.getBoundingClientRect?.().height;
+  if (Number.isFinite(rectH) && rectH > 0) return Math.round(rectH + 8);
+  return isCompactMobileViewport() ? 96 : 56;
+}
+
+function syncEngineViewportInsets() {
+  if (!engine || typeof engine.setViewportInsets !== "function") return;
+  if (selectedNpcId.value && isCompactMobileViewport()) {
+    const fallbackBottom = Math.round((typeof window !== "undefined" ? window.innerHeight : 844) * 0.58);
+    const bottom = mobileDrawerSheetHeight.value > 0 ? mobileDrawerSheetHeight.value : fallbackBottom;
+    engine.setViewportInsets({
+      top: computeTopHudInsetPx(),
+      right: 0,
+      bottom,
+      left: 0,
+    });
+  } else {
+    engine.setViewportInsets({ top: 0, right: 0, bottom: 0, left: 0 });
+  }
+}
+
+function onDrawerSheetHeight(heightPx) {
+  const next = Number.isFinite(Number(heightPx)) ? Math.max(0, Math.round(Number(heightPx))) : 0;
+  const prev = mobileDrawerSheetHeight.value;
+  mobileDrawerSheetHeight.value = next;
+  syncEngineViewportInsets();
+  if (selectedNpcId.value && next > 0 && isCompactMobileViewport() && (prev <= 0 || Math.abs(next - prev) >= 12)) {
+    engine?.flyToNpc(selectedNpcId.value);
+  }
+}
+
 function openNpcDrawer(empId, opts = {}) {
   if (!empId) return;
   if (npcsMovementDirty) {
@@ -460,6 +508,7 @@ function openNpcDrawer(empId, opts = {}) {
   const wasClosed = !selectedNpcId.value;
   alertPopoverOpen.value = false;
   settingsPopoverOpen.value = false;
+  landscapeDockExpanded.value = false;
   activeModal.value = "";
   if (wasClosed && engine && typeof engine.getCamera === "function") {
     preFocusCamera = engine.getCamera();
@@ -467,6 +516,10 @@ function openNpcDrawer(empId, opts = {}) {
   selectedNpcId.value = empId;
   drawerInitialTab.value = opts.tab || "chat";
   drawerInitialDraft.value = opts.draft || "";
+  if (isCompactMobileViewport() && mobileDrawerSheetHeight.value <= 0) {
+    mobileDrawerSheetHeight.value = Math.round(window.innerHeight * 0.58);
+  }
+  syncEngineViewportInsets();
   engine?.setSelectedNpcId(empId);
   engine?.setFocusedNpcId(empId);
   engine?.flyToNpc(empId);
@@ -474,9 +527,11 @@ function openNpcDrawer(empId, opts = {}) {
 
 function closeNpcDrawer() {
   selectedNpcId.value = "";
+  mobileDrawerSheetHeight.value = 0;
   drawerInitialDraft.value = "";
   engine?.setSelectedNpcId(null);
   engine?.setFocusedNpcId(null);
+  engine?.setViewportInsets?.({ top: 0, right: 0, bottom: 0, left: 0 });
   if (preFocusCamera) {
     const cam = preFocusCamera;
     preFocusCamera = null;
@@ -810,7 +865,11 @@ async function mountOfficeEngine(targetStyle) {
       engine.setSelectedNpcId(selectedNpcId.value);
       engine.setFocusedNpcId(selectedNpcId.value);
     }
+    syncEngineViewportInsets();
     engine.resize();
+    if (selectedNpcId.value && isCompactMobileViewport()) {
+      engine.flyToNpc(selectedNpcId.value);
+    }
     if (!props.active || anyModalOpen.value) {
       engine.pause();
     }
@@ -1262,6 +1321,9 @@ watch(() => props.groupId, (gid) => {
   scheduledRest.value = "none";
   preFocusCamera = null;
   selectedNpcId.value = "";
+  mobileDrawerSheetHeight.value = 0;
+  landscapeDockExpanded.value = false;
+  engine?.setViewportInsets?.({ top: 0, right: 0, bottom: 0, left: 0 });
   activeModal.value = "";
   quickDraft.value = "";
   latestBoardReactions.value = null;
@@ -1301,9 +1363,21 @@ function onVisibilityChange() {
   }
 }
 
+function onViewportResize() {
+  if (typeof window === "undefined") return;
+  isCompactViewport.value = window.innerWidth <= 767;
+  if (window.innerHeight > 500) {
+    landscapeDockExpanded.value = false;
+  }
+  syncEngineViewportInsets();
+}
+
 function closePopoversOnOutside(e) {
-  if (!alertPopoverOpen.value && !settingsPopoverOpen.value) return;
   const target = e.target;
+  if (landscapeDockExpanded.value && !(target instanceof Element && target.closest(".hud-bc"))) {
+    landscapeDockExpanded.value = false;
+  }
+  if (!alertPopoverOpen.value && !settingsPopoverOpen.value) return;
   if (target instanceof Element && target.closest(".hud-tr")) return;
   alertPopoverOpen.value = false;
   settingsPopoverOpen.value = false;
@@ -1312,7 +1386,9 @@ function closePopoversOnOutside(e) {
 onMounted(() => {
   syncWallClock();
   scheduleClockTick();
+  onViewportResize();
   document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("resize", onViewportResize, { passive: true });
   void fetchSnapshot();
   void mountOfficeEngine(requestedStyle.value);
   document.addEventListener("pointerdown", closePopoversOnOutside);
@@ -1325,6 +1401,7 @@ onBeforeUnmount(() => {
   cancelPendingPaint();
   clearTimeout(clockTimer);
   document.removeEventListener("visibilitychange", onVisibilityChange);
+  window.removeEventListener("resize", onViewportResize);
   document.removeEventListener("pointerdown", closePopoversOnOutside);
   void reportViewport({ hidden: true, mode: "classic" }, { force: true });
   destroyEngine();
@@ -1368,295 +1445,349 @@ defineExpose({ openNpcDrawer });
       <button type="button" class="mini-close" @click="loadError = ''">×</button>
     </p>
 
-    <!-- TOP-LEFT GLASS HUD: Studio Plaque (Immutable Deterministic Per-Group Layout) -->
-    <div class="hud-corner hud-tl">
-      <div class="tl-row">
-        <div
-          class="glass-pill studio-status-pill"
-          :title="`${floorplanLabel} · 第 ${townDay} 日 · ${phaseInfo.label} · ${weatherInfo.label}`"
-        >
-          <button
-            v-if="openNavigation"
-            type="button"
-            class="mobile-nav-btn"
-            data-nav-trigger
-            aria-label="打开导航"
-            @click="openNavigation"
+    <!-- UNIFIED TOP GLASS HUD: Zero-Collision Desktop Row + Responsive Mobile/Landscape 2-Row Rail -->
+    <header ref="topHudRef" class="hud-top-shell">
+      <!-- TOP-LEFT GLASS HUD: Studio Plaque (Immutable Deterministic Per-Group Layout) -->
+      <div class="hud-corner hud-tl">
+        <div class="tl-row">
+          <div
+            class="glass-pill studio-status-pill"
+            :title="`${floorplanLabel} · 第 ${townDay} 日 · ${phaseInfo.label} · ${weatherInfo.label}`"
           >
-            <Icon name="menu" :size="14" />
-          </button>
-          <span class="plaque-star" aria-hidden="true">✦</span>
-          <span class="plaque-name truncate">{{ groupName }}</span>
-          <span class="plaque-sep" aria-hidden="true">·</span>
-          <span class="plaque-clock">{{ clockText }}</span>
-          <span class="plaque-weather" :title="weatherInfo.label">{{ weatherInfo.icon }} {{ weatherInfo.short }}</span>
-          <span v-if="runningCount > 0" class="active-task-chip" title="正在执行中的真实任务">
-            <span class="active-dot" aria-hidden="true"></span>
-            {{ runningCount }}
-          </span>
+            <button
+              v-if="openNavigation"
+              type="button"
+              class="mobile-nav-btn"
+              data-nav-trigger
+              aria-label="打开导航"
+              @click="openNavigation"
+            >
+              <Icon name="menu" :size="16" />
+            </button>
+            <span class="plaque-star" aria-hidden="true">✦</span>
+            <span class="plaque-name truncate">{{ groupName }}</span>
+            <span class="plaque-sep hide-compact" aria-hidden="true">·</span>
+            <span class="plaque-clock hide-compact">{{ clockText }}</span>
+            <span class="plaque-weather hide-compact" :title="weatherInfo.label">{{ weatherInfo.icon }} {{ weatherInfo.short }}</span>
+            <span v-if="runningCount > 0" class="active-task-chip" title="正在执行中的真实任务">
+              <span class="active-dot" aria-hidden="true"></span>
+              {{ runningCount }}
+            </span>
+          </div>
         </div>
       </div>
 
-      <div v-if="activeWorldEvent" class="world-event-pill" role="status">
-        <span aria-hidden="true">✨</span>
-        <strong class="truncate">{{ activeWorldEvent.title }}</strong>
-        <small v-if="activeWorldEvent.announcement" class="truncate hide-sm">{{ activeWorldEvent.announcement }}</small>
+      <!-- SECONDARY CONTROLS: Inline right on desktop >= 1120px; scrollable Row 2 rail on narrow/mobile/landscape -->
+      <div class="hud-corner hud-secondary-rail" aria-label="视觉引擎与快捷镜头">
+        <div class="hud-secondary-scroll">
+          <!-- 3-Way Segmented Engine Switcher -->
+          <div class="glass-seg style-switcher" role="radiogroup" aria-label="工作室视觉引擎">
+            <button
+              v-for="opt in styleOptions"
+              :key="opt.id"
+              type="button"
+              class="seg-pill-btn"
+              :class="{ active: activeEngineStyle === opt.id }"
+              :aria-pressed="activeEngineStyle === opt.id"
+              :disabled="opt.unavailable"
+              :title="opt.unavailable ? '当前环境不支持 WebGL' : opt.desc"
+              @click="selectOfficeStyle(opt.id)"
+            >
+              {{ opt.shortLabel }}
+            </button>
+          </div>
+
+          <!-- 3D View Lock Toggle (ONLY visible in 3D mode; locks orbit/pan on desktop, rotation-only on portrait) -->
+          <button
+            v-if="activeEngineStyle === '3d'"
+            type="button"
+            class="glass-pill view-lock-pill"
+            :class="{ active: view3dLocked }"
+            :aria-pressed="view3dLocked"
+            :aria-label="view3dLocked ? '解锁 3D 视角' : '锁定 3D 视角'"
+            title="锁定/解锁 3D 视角旋转（竖屏仍可平移缩放）"
+            @click="toggle3dViewLock"
+          >
+            <Icon name="lock" :size="13" />
+            <span class="lock-label-full">{{ view3dLocked ? "已锁视角" : "锁定视角" }}</span>
+            <span class="lock-label-short">{{ view3dLocked ? "已锁" : "锁角" }}</span>
+          </button>
+
+          <!-- Compact Camera Preset Pills (inline on desktop, scrollable in Row 2 rail on mobile & landscape!) -->
+          <div class="glass-seg preset-switcher" role="group" aria-label="快捷镜头">
+            <button
+              v-for="preset in OFFICE_CAMERA_PRESETS"
+              :key="preset.id"
+              type="button"
+              class="seg-pill-btn preset-btn"
+              :class="{ active: activePreset === preset.id }"
+              :title="preset.title"
+              @click="applyCameraPreset(preset.id)"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+
+          <!-- Compact Wake-All Pill (ONLY rendered when at least 1 employee is in scheduled nap/sleep & !readonly) -->
+          <button
+            v-if="restingCount > 0 && !readonly"
+            type="button"
+            class="glass-pill wake-all-pill"
+            :disabled="wakingAll"
+            :title="`叫醒正在休息的 ${restingCount} 位同事回来干活`"
+            @click="wakeAllResting"
+          >
+            <span aria-hidden="true">{{ wakingAll ? "⏳" : "☀️" }}</span>
+            <span>{{ wakingAll ? "叫醒中…" : `叫醒 ${restingCount} 人` }}</span>
+          </button>
+        </div>
       </div>
-    </div>
 
-    <!-- TOP-RIGHT GLASS HUD: 3-Style Switcher, Camera Presets, Real-Only Urgent [!], Chronicle, Settings -->
-    <div class="hud-corner hud-tr">
-      <div class="hud-btn-group">
-        <!-- 3-Way Segmented Engine Switcher -->
-        <div class="glass-seg style-switcher" role="radiogroup" aria-label="工作室视觉引擎">
-          <button
-            v-for="opt in styleOptions"
-            :key="opt.id"
-            type="button"
-            class="seg-pill-btn"
-            :class="{ active: activeEngineStyle === opt.id }"
-            :aria-pressed="activeEngineStyle === opt.id"
-            :disabled="opt.unavailable"
-            :title="opt.unavailable ? '当前环境不支持 WebGL' : opt.desc"
-            @click="selectOfficeStyle(opt.id)"
-          >
-            {{ opt.shortLabel }}
-          </button>
-        </div>
+      <!-- TOP-RIGHT PRIMARY ACTIONS: Real-Only Urgent [!], Chronicle, Settings (ALWAYS fits Row 1!) -->
+      <div class="hud-corner hud-tr">
+        <div class="hud-btn-group">
+          <!-- Real-Task Urgent [!] Pill (ONLY when real waiting/approval tasks > 0) -->
+          <div v-if="urgentItems.length > 0" class="popover-anchor">
+            <button
+              type="button"
+              class="glass-pill urgent-pill"
+              :aria-expanded="alertPopoverOpen"
+              title="等待你审批或支援的真实任务"
+              @click="alertPopoverOpen = !alertPopoverOpen; settingsPopoverOpen = false"
+            >
+              <span class="urgent-tag">[!]</span>
+              <span>{{ urgentItems.length }}</span>
+            </button>
 
-        <!-- 3D View Lock Toggle (ONLY visible in 3D mode; locks orbit/pan while keeping zoom enabled) -->
-        <button
-          v-if="activeEngineStyle === '3d'"
-          type="button"
-          class="glass-pill view-lock-pill"
-          :class="{ active: view3dLocked }"
-          :aria-pressed="view3dLocked"
-          :aria-label="view3dLocked ? '解锁 3D 视角' : '锁定 3D 视角'"
-          title="锁定/解锁 3D 视角旋转与拖动（仍可缩放）"
-          @click="toggle3dViewLock"
-        >
-          <Icon name="lock" :size="13" />
-          <span class="hide-sm">{{ view3dLocked ? "已锁视角" : "锁定视角" }}</span>
-        </button>
+            <div v-if="alertPopoverOpen" class="hud-popover alert-popover" role="region" aria-label="待处理真实任务">
+              <header class="pop-head">
+                <strong>🚨 需要支援 ({{ urgentItems.length }})</strong>
+                <div class="pop-head-right">
+                  <small>点击直达任务详情</small>
+                  <button type="button" class="pop-close-btn" aria-label="关闭提醒" @click="alertPopoverOpen = false">
+                    <Icon name="close" :size="14" />
+                  </button>
+                </div>
+              </header>
+              <ul class="urgent-list">
+                <li v-for="item in urgentItems" :key="item.employeeId + ':' + item.taskId">
+                  <button type="button" class="urgent-row" @click="jumpToUrgent(item)">
+                    <span class="urgent-dot">[!]</span>
+                    <div class="urgent-copy">
+                      <strong>{{ item.employeeName }}</strong>
+                      <span class="truncate">{{ item.title }}</span>
+                    </div>
+                    <Icon name="right" :size="13" />
+                  </button>
+                </li>
+              </ul>
+            </div>
+          </div>
 
-        <!-- Compact Camera Preset Pills (hidden on narrow < 1120px viewports) -->
-        <div class="glass-seg preset-switcher hide-narrow" role="group" aria-label="快捷镜头">
-          <button
-            v-for="preset in OFFICE_CAMERA_PRESETS"
-            :key="preset.id"
-            type="button"
-            class="seg-pill-btn preset-btn"
-            :class="{ active: activePreset === preset.id }"
-            :title="preset.title"
-            @click="applyCameraPreset(preset.id)"
-          >
-            {{ preset.label }}
-          </button>
-        </div>
-
-        <!-- Compact Wake-All Pill (ONLY rendered when at least 1 employee is in scheduled nap/sleep & !readonly) -->
-        <button
-          v-if="restingCount > 0 && !readonly"
-          type="button"
-          class="glass-pill wake-all-pill"
-          :disabled="wakingAll"
-          :title="`叫醒正在休息的 ${restingCount} 位同事回来干活`"
-          @click="wakeAllResting"
-        >
-          <span aria-hidden="true">{{ wakingAll ? "⏳" : "☀️" }}</span>
-          <span>{{ wakingAll ? "叫醒中…" : `叫醒 ${restingCount} 人` }}</span>
-        </button>
-
-        <!-- Real-Task Urgent [!] Pill (ONLY when real waiting/approval tasks > 0) -->
-        <div v-if="urgentItems.length > 0" class="popover-anchor">
+          <!-- Morning Chronicle -->
           <button
             type="button"
-            class="glass-pill urgent-pill"
-            :aria-expanded="alertPopoverOpen"
-            title="等待你审批或支援的真实任务"
-            @click="alertPopoverOpen = !alertPopoverOpen; settingsPopoverOpen = false"
+            class="glass-pill news-pill"
+            aria-label="翻阅工作室晨报"
+            title="翻阅《工作室晨报》"
+            @click="openChronicle"
           >
-            <span class="urgent-tag">[!]</span>
-            <span>{{ urgentItems.length }}</span>
+            <span aria-hidden="true">📰</span>
+            <span class="hide-sm">晨报</span>
+            <span v-if="unreadChronicle" class="unread-dot" aria-label="有未读晨报"></span>
           </button>
 
-          <div v-if="alertPopoverOpen" class="hud-popover alert-popover" role="region" aria-label="待处理真实任务">
-            <header class="pop-head">
-              <strong>🚨 需要支援 ({{ urgentItems.length }})</strong>
-              <small>点击直达任务详情</small>
-            </header>
-            <ul class="urgent-list">
-              <li v-for="item in urgentItems" :key="item.employeeId + ':' + item.taskId">
-                <button type="button" class="urgent-row" @click="jumpToUrgent(item)">
-                  <span class="urgent-dot">[!]</span>
-                  <div class="urgent-copy">
-                    <strong>{{ item.employeeName }}</strong>
-                    <span class="truncate">{{ item.title }}</span>
+          <!-- Settings Popover -->
+          <div class="popover-anchor">
+            <button
+              type="button"
+              class="glass-pill icon-only-pill"
+              :class="{ active: settingsPopoverOpen }"
+              :aria-expanded="settingsPopoverOpen"
+              aria-label="工作室设置"
+              title="工作室设置"
+              @click="settingsPopoverOpen = !settingsPopoverOpen; alertPopoverOpen = false"
+            >
+              <Icon name="settings" :size="15" />
+            </button>
+
+            <div v-if="settingsPopoverOpen" class="hud-popover settings-popover" role="region" aria-label="工作室设置">
+              <header class="pop-head">
+                <strong>⚙️ 工作室设置</strong>
+                <div class="pop-head-right">
+                  <small>活态 · 角色 · 视图</small>
+                  <button type="button" class="pop-close-btn" aria-label="关闭设置" @click="settingsPopoverOpen = false">
+                    <Icon name="close" :size="14" />
+                  </button>
+                </div>
+              </header>
+
+              <div class="pop-studio-meta">
+                <span class="truncate">{{ floorplanLabel }}</span>
+                <span aria-hidden="true">·</span>
+                <span>第 {{ townDay }} 日</span>
+                <span aria-hidden="true">·</span>
+                <span class="mono">{{ clockText }}</span>
+                <span>{{ weatherInfo.icon }} {{ weatherInfo.short }}</span>
+              </div>
+
+              <div class="setting-block">
+                <span class="setting-label">空间活态剧场（离屏自动 0 Token）</span>
+                <div class="tier-grid">
+                  <button
+                    v-for="opt in VIVIDNESS_OPTIONS"
+                    :key="opt.id"
+                    type="button"
+                    class="tier-chip"
+                    :class="{ active: vividness === opt.id }"
+                    :title="opt.desc"
+                    :disabled="readonly || savingSettings"
+                    @click="updateTownSetting({ vividness: opt.id })"
+                  >
+                    <strong>{{ opt.label }}</strong>
+                    <small>{{ opt.capLabel || (opt.cap > 0 ? `${Math.round(opt.cap / 1000)}K/日` : "0 消耗") }}</small>
+                  </button>
+                </div>
+                <div v-if="budgetInfo && budgetInfo.dailyCap > 0" class="budget-meter">
+                  <div class="budget-row">
+                    <span>今日剧场配额</span>
+                    <span>{{ Math.round((budgetInfo.usedTokens || 0) / 1000) }}K / {{ Math.round(budgetInfo.dailyCap / 1000) }}K</span>
                   </div>
-                  <Icon name="right" :size="13" />
-                </button>
-              </li>
-            </ul>
-          </div>
-        </div>
-
-        <!-- Morning Chronicle -->
-        <button
-          type="button"
-          class="glass-pill news-pill"
-          title="翻阅《工作室晨报》"
-          @click="openChronicle"
-        >
-          <span aria-hidden="true">📰</span>
-          <span class="hide-sm">晨报</span>
-          <span v-if="unreadChronicle" class="unread-dot" aria-label="有未读晨报"></span>
-        </button>
-
-        <!-- Settings Popover -->
-        <div class="popover-anchor">
-          <button
-            type="button"
-            class="glass-pill icon-only-pill"
-            :class="{ active: settingsPopoverOpen }"
-            :aria-expanded="settingsPopoverOpen"
-            aria-label="工作室设置"
-            title="工作室设置"
-            @click="settingsPopoverOpen = !settingsPopoverOpen; alertPopoverOpen = false"
-          >
-            <Icon name="settings" :size="15" />
-          </button>
-
-          <div v-if="settingsPopoverOpen" class="hud-popover settings-popover" role="region" aria-label="工作室设置">
-            <header class="pop-head">
-              <strong>⚙️ 工作室设置</strong>
-              <small>活态 · 角色 · 视图</small>
-            </header>
-
-            <div class="setting-block">
-              <span class="setting-label">空间活态剧场（离屏自动 0 Token）</span>
-              <div class="tier-grid">
-                <button
-                  v-for="opt in VIVIDNESS_OPTIONS"
-                  :key="opt.id"
-                  type="button"
-                  class="tier-chip"
-                  :class="{ active: vividness === opt.id }"
-                  :title="opt.desc"
-                  :disabled="readonly || savingSettings"
-                  @click="updateTownSetting({ vividness: opt.id })"
-                >
-                  <strong>{{ opt.label }}</strong>
-                  <small>{{ opt.capLabel || (opt.cap > 0 ? `${Math.round(opt.cap / 1000)}K/日` : "0 消耗") }}</small>
-                </button>
-              </div>
-              <div v-if="budgetInfo && budgetInfo.dailyCap > 0" class="budget-meter">
-                <div class="budget-row">
-                  <span>今日剧场配额</span>
-                  <span>{{ Math.round((budgetInfo.usedTokens || 0) / 1000) }}K / {{ Math.round(budgetInfo.dailyCap / 1000) }}K</span>
+                  <div class="budget-track">
+                    <i :style="{ width: budgetPercent + '%' }"></i>
+                  </div>
+                  <small v-if="!budgetInfo.hasLightweightModel" class="budget-warn">
+                    未配置 lightweight 轻量模型，当前自动以零 Token 生活剧集模板演绎。
+                  </small>
                 </div>
-                <div class="budget-track">
-                  <i :style="{ width: budgetPercent + '%' }"></i>
-                </div>
-                <small v-if="!budgetInfo.hasLightweightModel" class="budget-warn">
-                  未配置 lightweight 轻量模型，当前自动以零 Token 生活剧集模板演绎。
-                </small>
               </div>
-            </div>
 
-            <div class="setting-block">
-              <span class="setting-label">常驻角色（咖啡师老麦 / 行政星璃 / 内勤阿羽）</span>
-              <div class="seg-row" role="radiogroup" aria-label="常驻角色显示模式">
+              <div class="setting-block">
+                <span class="setting-label">常驻角色（咖啡师老麦 / 行政星璃 / 内勤阿羽）</span>
+                <div class="seg-row" role="radiogroup" aria-label="常驻角色显示模式">
+                  <button
+                    v-for="opt in RESIDENT_MODE_OPTIONS"
+                    :key="opt.id"
+                    type="button"
+                    class="seg-btn"
+                    :class="{ active: residentMode === opt.id }"
+                    :disabled="readonly || savingSettings"
+                    @click="updateTownSetting({ residentMode: opt.id })"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+                <small class="setting-hint">{{ residentModeDesc }}</small>
+              </div>
+
+              <div class="setting-actions">
                 <button
-                  v-for="opt in RESIDENT_MODE_OPTIONS"
-                  :key="opt.id"
                   type="button"
-                  class="seg-btn"
-                  :class="{ active: residentMode === opt.id }"
-                  :disabled="readonly || savingSettings"
-                  @click="updateTownSetting({ residentMode: opt.id })"
+                  class="pop-action-row"
+                  @click="settingsPopoverOpen = false; emit('open-panel')"
                 >
-                  {{ opt.label }}
+                  <Icon name="users" :size="14" />
+                  <span>群成员、公告与邀请同事</span>
+                  <Icon name="right" :size="13" class="row-trail" />
+                </button>
+                <button type="button" class="pop-action-row" @click="resetTownCamera">
+                  <Icon name="refresh" :size="14" />
+                  <span>重置镜头与缩放</span>
+                </button>
+                <button
+                  type="button"
+                  class="pop-action-row subtle"
+                  @click="settingsPopoverOpen = false; emit('switch-classic')"
+                >
+                  <Icon name="panel" :size="14" />
+                  <span>切换传统分栏视图</span>
+                  <kbd class="kbd-mini">Alt+W</kbd>
                 </button>
               </div>
-              <small class="setting-hint">{{ residentModeDesc }}</small>
-            </div>
-
-            <div class="setting-actions">
-              <button
-                type="button"
-                class="pop-action-row"
-                @click="settingsPopoverOpen = false; emit('open-panel')"
-              >
-                <Icon name="users" :size="14" />
-                <span>群成员、公告与邀请同事</span>
-                <Icon name="right" :size="13" class="row-trail" />
-              </button>
-              <button type="button" class="pop-action-row" @click="resetTownCamera">
-                <Icon name="refresh" :size="14" />
-                <span>重置镜头与缩放</span>
-              </button>
-              <button
-                type="button"
-                class="pop-action-row subtle"
-                @click="settingsPopoverOpen = false; emit('switch-classic')"
-              >
-                <Icon name="panel" :size="14" />
-                <span>切换传统分栏视图</span>
-                <kbd class="kbd-mini">Alt+W</kbd>
-              </button>
             </div>
           </div>
         </div>
       </div>
-    </div>
+
+      <!-- WORLD EVENT BANNER ROW (below plaque on desktop, below Row 2 on portrait, hidden in short landscape) -->
+      <div v-if="activeWorldEvent" class="hud-corner hud-event-row">
+        <div class="world-event-pill" role="status">
+          <span aria-hidden="true">✨</span>
+          <strong class="truncate">{{ activeWorldEvent.title }}</strong>
+          <small v-if="activeWorldEvent.announcement" class="truncate hide-sm">{{ activeWorldEvent.announcement }}</small>
+        </div>
+      </div>
+    </header>
 
     <!-- BOTTOM-CENTER GLASS HUD: Linear-Style Quick-Dispatch Bar + Subtle Micro-Chips -->
-    <div class="hud-corner hud-bc" :class="{ 'has-unread': unreadChatBots.length > 0 }">
-      <form class="quick-dispatch-bar" @submit.prevent="submitQuickDispatch">
-        <input
-          v-model="quickDraft"
-          type="text"
-          class="quick-input"
-          :disabled="readonly || quickPosting"
-          maxlength="2000"
-          :placeholder="readonly ? '只读模式 · 点击空间设施或同事自由探索工作室' : '发布任务给团队，回车自动分单，@指定同事…'"
-          aria-label="快速发布任务给团队"
-          @keydown="onQuickKeydown"
-        />
+    <div
+      class="hud-corner hud-bc"
+      :class="{ 'has-unread': unreadChatBots.length > 0 }"
+      :data-dock-expanded="landscapeDockExpanded ? '1' : '0'"
+    >
+      <div class="quick-bar-row">
+        <form class="quick-dispatch-bar" @submit.prevent="submitQuickDispatch">
+          <input
+            v-model="quickDraft"
+            type="text"
+            class="quick-input"
+            :disabled="readonly || quickPosting"
+            maxlength="2000"
+            :placeholder="quickPlaceholder"
+            aria-label="快速发布任务给团队"
+            @keydown="onQuickKeydown"
+          />
+          <button
+            v-if="!readonly"
+            type="submit"
+            class="send-micro"
+            :class="{ muted: !quickDraft.trim() }"
+            :disabled="quickPosting || !quickDraft.trim()"
+            aria-label="发布任务"
+            title="发布任务 (Enter)"
+          >
+            <span v-if="quickPosting" class="spinner mini-spin" aria-hidden="true"></span>
+            <Icon v-else name="send" :size="14" />
+          </button>
+        </form>
         <button
-          v-if="!readonly && quickDraft.trim()"
-          type="submit"
-          class="send-micro"
-          :disabled="quickPosting"
-          aria-label="发布任务"
-          title="发布任务 (Enter)"
+          type="button"
+          class="glass-pill landscape-dock-toggle"
+          :class="{ active: landscapeDockExpanded }"
+          :aria-expanded="landscapeDockExpanded"
+          aria-label="展开工作室快捷入口"
+          @click="landscapeDockExpanded = !landscapeDockExpanded"
         >
-          <span v-if="quickPosting" class="spinner mini-spin" aria-hidden="true"></span>
-          <Icon v-else name="send" :size="14" />
+          <span>快捷</span>
+          <span v-if="unreadChatBots.length > 0" class="landscape-unread-dot">{{ unreadChatBots.length }}</span>
+          <Icon name="down" :size="12" class="landscape-toggle-chevron" />
         </button>
-      </form>
+      </div>
 
-      <nav class="micro-chip-row" aria-label="工作室快捷入口">
+      <nav class="micro-chip-row" :class="{ 'is-expanded': landscapeDockExpanded }" aria-label="工作室快捷入口">
         <div class="dock-static-chips">
-          <button type="button" class="micro-chip" @click="openBoard()">
+          <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openBoard()">
             <span aria-hidden="true">📋</span>
             <span>看板</span>
           </button>
-          <button type="button" class="micro-chip" @click="openTavern()">
+          <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTavern()">
             <span aria-hidden="true">💬</span>
-            <span>群聊记录</span>
+            <span class="chip-label-full">群聊记录</span>
+            <span class="chip-label-short">群聊</span>
           </button>
-          <button type="button" class="micro-chip" @click="openTownMap('territory')">
+          <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTownMap('territory')">
             <span aria-hidden="true">🗺️</span>
-            <span>疆域图</span>
+            <span class="chip-label-full">疆域图</span>
+            <span class="chip-label-short">疆域</span>
           </button>
-          <button type="button" class="micro-chip" @click="openTownMap('star')">
+          <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTownMap('star')">
             <span aria-hidden="true">✨</span>
             <span>星图</span>
           </button>
-          <button type="button" class="micro-chip" @click="openTrophyShelf">
+          <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTrophyShelf()">
             <span aria-hidden="true">🏆</span>
-            <span>荣誉架</span>
+            <span class="chip-label-full">荣誉架</span>
+            <span class="chip-label-short">荣誉</span>
           </button>
         </div>
 
@@ -1676,7 +1807,7 @@ defineExpose({ openNpcDrawer });
             :class="{ 'has-attention': bot.attentionTasks > 0 }"
             :title="bot.title"
             :aria-label="bot.title"
-            @click="openUnreadEmployee(bot.id)"
+            @click="landscapeDockExpanded = false; openUnreadEmployee(bot.id)"
           >
             <span class="unread-bot-avatar" aria-hidden="true">
               <EmployeeAvatar :employee-id="bot.id" :name="bot.name" :avatar="bot.avatar" />
@@ -1726,6 +1857,7 @@ defineExpose({ openNpcDrawer });
       :readonly="readonly"
       :waking="wakingNpcId === selectedNpc.employeeId"
       @close="closeNpcDrawer"
+      @sheet-height-change="onDrawerSheetHeight"
       @fly-to="engine?.flyToNpc($event)"
       @open-task="emit('open-task', $event)"
       @select-npc="openNpcDrawer($event)"
@@ -1889,41 +2021,88 @@ defineExpose({ openNpcDrawer });
 }
 
 /* Apple / Linear Translucent Glass HUD Layout */
+.hud-top-shell {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top, 0px));
+  left: max(12px, env(safe-area-inset-left, 0px));
+  right: max(12px, env(safe-area-inset-right, 0px));
+  z-index: 38;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+  pointer-events: none;
+}
 .hud-corner {
   position: absolute;
   z-index: 20;
   pointer-events: none;
 }
+.hud-top-shell > .hud-corner {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  z-index: auto;
+}
 .hud-corner > * {
   pointer-events: auto;
 }
 .hud-tl {
-  top: 12px;
-  left: 12px;
+  order: 1;
+  margin-right: auto;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  max-width: min(520px, calc(100vw - 260px));
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 440px;
 }
 .tl-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  max-width: 100%;
+  min-width: 0;
+}
+.hud-secondary-rail {
+  order: 2;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.hud-secondary-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
   max-width: 100%;
 }
+.hud-secondary-scroll > * {
+  flex: none;
+}
 .hud-tr {
-  top: 12px;
-  right: 12px;
+  order: 3;
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 6px;
 }
+.hud-event-row {
+  order: 4;
+  flex: 1 0 100%;
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+}
 .hud-bc {
   left: 50%;
-  bottom: 14px;
+  bottom: max(14px, env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
@@ -1934,6 +2113,10 @@ defineExpose({ openNpcDrawer });
 }
 .hud-bc.has-unread {
   width: min(820px, calc(100% - 32px));
+}
+.lock-label-short,
+.chip-label-short {
+  display: none;
 }
 
 /* Shared Glass Pill & Segmented Control */
@@ -2039,10 +2222,12 @@ button.wake-all-pill:disabled {
 }
 .mobile-nav-btn {
   display: none;
-  width: 24px;
-  height: 24px;
-  min-height: 24px;
-  margin-left: -4px;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  margin-left: -6px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -2158,17 +2343,22 @@ button.urgent-pill:hover:not(:disabled) {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  z-index: 45;
+  z-index: 50;
   width: 300px;
   max-width: calc(100vw - 24px);
+  max-height: calc(var(--app-height, 100dvh) - 76px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 13px;
   border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   color: #15181e;
   box-shadow: 0 18px 46px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
   backdrop-filter: blur(14px) saturate(140%);
   display: grid;
+  align-content: start;
   gap: 12px;
 }
 .pop-head {
@@ -2180,9 +2370,41 @@ button.urgent-pill:hover:not(:disabled) {
   border-bottom: 1px solid rgba(15, 23, 42, 0.08);
   font-size: 12.5px;
 }
+.pop-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
 .pop-head small {
   font-size: 11px;
   color: #64748b;
+}
+.pop-close-btn {
+  display: none;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.04);
+  color: #475569;
+}
+.pop-studio-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.04);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 500;
 }
 .urgent-list {
   display: grid;
@@ -2334,6 +2556,7 @@ button.urgent-pill:hover:not(:disabled) {
 .pop-action-row {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 8px;
   width: 100%;
   min-height: 32px;
@@ -2367,10 +2590,19 @@ button.urgent-pill:hover:not(:disabled) {
 }
 
 /* Bottom-Center Quick-Dispatch Bar + Subtle Micro-Chips */
+.quick-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
 .quick-dispatch-bar {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 1;
+  min-width: 0;
   width: 100%;
   height: 42px;
   padding: 0 6px 0 16px;
@@ -2381,6 +2613,35 @@ button.urgent-pill:hover:not(:disabled) {
   box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.05);
   backdrop-filter: blur(14px) saturate(140%);
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.landscape-dock-toggle {
+  display: none;
+  flex: none;
+  gap: 4px;
+  padding: 0 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.landscape-toggle-chevron {
+  transform: rotate(180deg);
+  transition: transform 0.16s ease;
+}
+.landscape-dock-toggle.active .landscape-toggle-chevron {
+  transform: rotate(0deg);
+}
+.landscape-unread-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger, #dc2626);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
 }
 .quick-dispatch-bar:focus-within {
   background: rgba(255, 255, 255, 0.96);
@@ -2422,6 +2683,11 @@ button.urgent-pill:hover:not(:disabled) {
 }
 .send-micro:hover:not(:disabled) {
   background: #1f51c4;
+}
+.send-micro.muted {
+  background: rgba(15, 23, 42, 0.08);
+  color: #64748b;
+  opacity: 0.72;
 }
 .mini-spin {
   width: 12px;
@@ -2792,72 +3058,171 @@ button.urgent-pill:hover:not(:disabled) {
 [data-town-theme="dark"] .unread-bot-chip:focus-visible {
   outline-color: #7aa2ff;
 }
+[data-town-theme="dark"] .pop-studio-meta {
+  background: rgba(255, 255, 255, 0.05);
+  color: #b4c3e6;
+}
+[data-town-theme="dark"] .pop-close-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(148, 174, 240, 0.18);
+  color: #cbd5f0;
+}
+[data-town-theme="dark"] .send-micro.muted {
+  background: rgba(148, 174, 240, 0.14);
+  color: #94a3c4;
+}
 
-@media (max-width: 1119px) {
-  .hide-narrow {
-    display: none;
-  }
-}
-@media (max-width: 1099px) {
-  .mobile-nav-btn {
-    display: inline-grid;
-    place-items: center;
-  }
-}
-@media (max-width: 720px) {
-  .hide-sm {
-    display: none;
-  }
-  .hud-tl {
-    top: 8px;
-    left: 8px;
-    max-width: calc(100vw - 180px);
-  }
-  .hud-tr {
-    top: 8px;
-    right: 8px;
-  }
-  .hud-bc,
-  .hud-bc.has-unread {
-    bottom: 10px;
-    width: calc(100% - 16px);
-  }
-  .quick-dispatch-bar {
-    height: 44px;
-  }
-  .micro-chip-row {
-    flex-direction: column;
+@media (max-width: 1119px), (max-height: 500px) {
+  .hud-top-shell {
+    top: max(8px, env(safe-area-inset-top, 0px));
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
     align-items: center;
     gap: 6px;
   }
-  .dock-static-chips {
+  .hud-tl {
+    order: 1;
+    flex: 1 1 0%;
+    min-width: 0;
+    max-width: none;
+    margin-right: 0;
+  }
+  .hud-tr {
+    order: 2;
+    flex: 0 0 auto;
+  }
+  .hud-secondary-rail {
+    order: 3;
+    flex: 1 0 100%;
+    min-width: 0;
     max-width: 100%;
+  }
+  .hud-secondary-scroll {
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
     -ms-overflow-style: none;
     -webkit-overflow-scrolling: touch;
-    padding: 2px 1px;
+    padding: 1px 18px 2px 0;
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 18px), transparent 100%);
   }
-  .dock-static-chips::-webkit-scrollbar {
+  .hud-secondary-scroll::-webkit-scrollbar {
     display: none;
+  }
+}
+@media (max-width: 1020px) {
+  .hide-compact {
+    display: none;
+  }
+}
+@media (max-width: 767px) {
+  .hide-sm {
+    display: none;
+  }
+  .lock-label-full,
+  .chip-label-full {
+    display: none;
+  }
+  .lock-label-short,
+  .chip-label-short {
+    display: inline;
+  }
+  .mobile-nav-btn {
+    display: inline-grid;
+    place-items: center;
+  }
+  .studio-status-pill {
+    height: 40px;
+    min-height: 40px;
+    padding: 0 10px 0 6px;
+  }
+  .hud-tr .glass-pill {
+    height: 40px;
+    min-height: 40px;
+  }
+  .hud-tr .icon-only-pill,
+  .hud-tr .news-pill {
+    width: 40px;
+    min-width: 40px;
+    padding: 0;
+    justify-content: center;
+  }
+  .plaque-name {
+    max-width: none;
+  }
+  .hud-popover {
+    position: fixed;
+    top: auto;
+    left: max(10px, env(safe-area-inset-left, 0px));
+    right: max(10px, env(safe-area-inset-right, 0px));
+    bottom: max(10px, env(safe-area-inset-bottom, 0px));
+    width: auto;
+    max-width: none;
+    max-height: calc(var(--app-height, 100dvh) - 64px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    padding-bottom: max(14px, env(safe-area-inset-bottom, 0px));
+    border-radius: 18px;
+    z-index: 55;
+  }
+  .pop-close-btn {
+    display: inline-grid;
+  }
+  .hud-bc,
+  .hud-bc.has-unread {
+    bottom: max(10px, env(safe-area-inset-bottom, 0px));
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
+    transform: none;
+    width: auto;
+  }
+  .quick-dispatch-bar {
+    height: 46px;
+    min-height: 46px;
+    padding: 0 3px 0 14px;
+  }
+  .quick-input {
+    font-size: 16px;
+  }
+  .send-micro {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .micro-chip-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .dock-static-chips {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    width: 100%;
+    max-width: 100%;
+    gap: 5px;
+    overflow: visible;
+    padding: 0;
   }
   .dock-divider {
     display: none;
   }
   .unread-bot-strip {
     max-width: 100%;
+    margin: 0 auto;
   }
   .micro-chip {
-    height: 36px;
-    min-height: 36px;
-    padding: 0 11px;
-    font-size: 12px;
+    width: 100%;
+    min-width: 0;
+    height: 40px;
+    min-height: 40px;
+    padding: 0 4px;
+    justify-content: center;
+    gap: 3px;
+    font-size: 11.5px;
   }
   .unread-bot-chip {
-    height: 36px;
-    min-height: 36px;
-    padding: 0 8px 0 6px;
+    height: 40px;
+    min-height: 40px;
+    padding: 0 9px 0 6px;
     font-size: 12px;
   }
   .unread-bot-avatar {
@@ -2869,8 +3234,187 @@ button.urgent-pill:hover:not(:disabled) {
     height: 18px;
     font-size: 11px;
   }
-  .plaque-name {
-    max-width: 96px;
+}
+@media (pointer: coarse) {
+  .glass-pill {
+    height: 40px;
+    min-height: 40px;
+  }
+  .icon-only-pill {
+    width: 40px;
+    min-width: 40px;
+  }
+  .news-pill,
+  .view-lock-pill {
+    min-width: 40px;
+  }
+  .glass-seg {
+    height: 40px;
+    padding: 2px;
+  }
+  .seg-pill-btn {
+    height: 34px;
+    min-height: 34px;
+    min-width: 40px;
+    padding: 0 10px;
+  }
+  .preset-btn {
+    min-width: 40px;
+    padding: 0 10px;
+  }
+  .quick-input {
+    font-size: 16px;
+  }
+  .send-micro {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .pop-action-row {
+    min-height: 42px;
+    font-size: 13px;
+  }
+  .seg-btn {
+    min-height: 36px;
+  }
+  .tier-chip,
+  .urgent-row {
+    min-height: 44px;
+  }
+  .pop-close-btn {
+    display: inline-grid;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .kbd-mini {
+    display: none;
+  }
+}
+@media (max-height: 500px) {
+  .hud-top-shell {
+    top: max(6px, env(safe-area-inset-top, 0px));
+    row-gap: 4px;
+  }
+  .hud-top-shell .glass-pill,
+  .hud-top-shell .glass-seg {
+    height: 32px;
+    min-height: 32px;
+  }
+  .hud-top-shell .icon-only-pill {
+    width: 32px;
+    min-width: 32px;
+  }
+  .hud-top-shell .news-pill,
+  .hud-top-shell .view-lock-pill {
+    width: auto;
+    min-width: 32px;
+  }
+  .hud-top-shell .mobile-nav-btn {
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+  }
+  .hud-top-shell .seg-pill-btn {
+    height: 26px;
+    min-height: 26px;
+    min-width: 34px;
+  }
+  .hud-secondary-rail .glass-pill,
+  .hud-secondary-rail .glass-seg {
+    height: 30px;
+    min-height: 30px;
+  }
+  .hud-secondary-rail .seg-pill-btn {
+    height: 24px;
+    min-height: 24px;
+  }
+  .hud-event-row {
+    display: none;
+  }
+  .hud-popover {
+    position: fixed;
+    top: calc(max(6px, env(safe-area-inset-top, 0px)) + 38px);
+    right: max(10px, env(safe-area-inset-right, 0px));
+    left: auto;
+    bottom: auto;
+    width: min(340px, calc(100vw - 84px));
+    max-width: calc(100vw - 20px);
+    max-height: calc(var(--app-height, 100dvh) - 52px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    border-radius: 16px;
+    z-index: 55;
+  }
+  .hud-bc,
+  .hud-bc.has-unread {
+    bottom: max(6px, env(safe-area-inset-bottom, 0px));
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: min(640px, calc(100% - 20px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+    gap: 4px;
+  }
+  .quick-dispatch-bar {
+    height: 38px;
+    min-height: 38px;
+    padding: 0 3px 0 12px;
+  }
+  .send-micro {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+  }
+  .landscape-dock-toggle {
+    display: inline-flex;
+    height: 38px;
+    min-height: 38px;
+    padding: 0 11px;
+  }
+  .micro-chip-row {
+    display: none;
+  }
+  .micro-chip-row.is-expanded {
+    display: flex;
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 6px);
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 6px 8px;
+    border: 1px solid rgba(15, 23, 42, 0.1);
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.92);
+    box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16);
+    backdrop-filter: blur(14px) saturate(140%);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .micro-chip-row.is-expanded::-webkit-scrollbar {
+    display: none;
+  }
+  [data-town-theme="dark"] .micro-chip-row.is-expanded {
+    background: rgba(18, 24, 41, 0.94);
+    border-color: rgba(148, 174, 240, 0.18);
+    box-shadow: 0 12px 34px rgba(2, 5, 14, 0.62);
+  }
+  .micro-chip-row.is-expanded .dock-static-chips {
+    display: inline-flex;
+    width: auto;
+    flex: none;
+  }
+  .micro-chip-row.is-expanded .micro-chip {
+    width: auto;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 10px;
+  }
+  .micro-chip-row.is-expanded .unread-bot-chip {
+    height: 32px;
+    min-height: 32px;
   }
 }
 </style>

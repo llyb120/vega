@@ -1660,10 +1660,12 @@ export function buildOuterCaches25D({
   wallStyle,
   geo,
   dpr = 1,
+  maxCacheScale = 2,
   paintActiveFloorFn,
   floorOutline,
 }) {
-  const effectiveCacheScale = Math.min(2, Math.max(1.25, dpr || 1));
+  const scaleCap = Number.isFinite(maxCacheScale) && maxCacheScale > 0 ? Math.min(2, maxCacheScale) : 2;
+  const effectiveCacheScale = Math.min(scaleCap, Math.max(1.25, dpr || 1));
   const pal = buildOuterPalette(geo, placement?.themeId || "nordic");
   const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
   const neMaxX = brAnnex ? brAnnex.ax1 : ISO_COLS;

@@ -116,6 +116,14 @@ async function claimTaskTrophy(task) {
   }
 }
 
+const isCoarsePointer =
+  typeof window !== "undefined"
+  && typeof window.matchMedia === "function"
+  && window.matchMedia("(pointer: coarse)").matches;
+const boardPlaceholder = isCoarsePointer
+  ? "描述真实任务需求… 不选人将自动匹配最合适的同事；选中下方成员或 @名字 可零延迟直派"
+  : "描述真实任务需求… 不选人将自动匹配最合适的同事；选中下方成员或 @名字 可零延迟直派（Ctrl+Enter 发布）";
+
 function onBoardKeydown(e) {
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
     e.preventDefault();
@@ -190,7 +198,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
             v-model="boardText"
             rows="3"
             maxlength="4000"
-            placeholder="描述真实任务需求… 不选人将自动匹配最合适的同事；选中下方成员或 @名字 可零延迟直派（Ctrl+Enter 发布）"
+            :placeholder="boardPlaceholder"
             @keydown="onBoardKeydown"
           ></textarea>
           <div class="assignee-bar">
@@ -898,19 +906,58 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   color: #fde68a;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .town-modal-backdrop {
     padding: 0;
   }
   .board-modal {
     width: 100%;
-    max-height: 100%;
-    height: 100%;
+    max-height: var(--app-height, 100dvh);
+    height: var(--app-height, 100dvh);
     border: 0;
     border-radius: 0;
   }
+  .board-header {
+    padding: max(12px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 12px max(14px, env(safe-area-inset-left, 0px));
+  }
   .board-body {
-    padding: 14px 14px 18px;
+    padding: 14px max(14px, env(safe-area-inset-right, 0px)) max(18px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+  }
+  .glass-composer textarea {
+    font-size: 16px;
+  }
+  .glass-close-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+}
+
+@media (pointer: coarse) {
+  .glass-close-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .chip-btn {
+    min-height: 40px;
+    padding: 4px 12px;
+    font-size: 13px;
+  }
+  .primary-submit-btn {
+    min-height: 42px;
+    padding: 0 18px;
+    font-size: 14px;
+  }
+  .done-main {
+    min-height: 40px;
+  }
+  .trophy-claim-btn {
+    min-height: 40px;
+    padding: 0 12px;
+  }
+  .glass-composer textarea {
+    font-size: 16px;
   }
 }
 </style>

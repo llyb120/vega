@@ -3120,18 +3120,77 @@ onBeforeUnmount(() => {
   color: #7aa2ff;
 }
 
-/* ==================== MOBILE / NARROW (390px safe) ==================== */
-@media (max-width: 640px) {
+/* ==================== MOBILE / NARROW (<=767px full-bleed + 390px safe) ==================== */
+@media (max-width: 767px) {
   .town-modal-backdrop {
-    padding: 8px;
+    padding: 0;
   }
   .moments-modal {
-    max-height: 92vh;
-    border-radius: 15px;
+    width: 100%;
+    max-height: var(--app-height, 100dvh);
+    height: var(--app-height, 100dvh);
+    border: 0;
+    border-radius: 0;
   }
   .moments-cover {
-    padding: 13px 14px 12px;
+    padding: max(12px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 12px max(14px, env(safe-area-inset-left, 0px));
   }
+  .moments-toolbar {
+    padding: 9px max(14px, env(safe-area-inset-right, 0px)) 9px max(14px, env(safe-area-inset-left, 0px));
+  }
+  .issue-rail {
+    padding: 8px max(14px, env(safe-area-inset-right, 0px)) 8px max(14px, env(safe-area-inset-left, 0px));
+  }
+  .moments-body {
+    padding: 12px max(14px, env(safe-area-inset-right, 0px)) max(18px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+  }
+  .glass-close-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .refresh-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .view-seg-btn {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 11px;
+  }
+  .member-chip {
+    height: 40px;
+    min-height: 40px;
+  }
+  .filter-seg-btn,
+  .window-btn {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 9px;
+  }
+  .issue-tab,
+  .empty-btn,
+  .focus-action-btn,
+  .editorial-jump,
+  .retry-btn {
+    min-height: 40px;
+    height: auto;
+  }
+  .moment-avatar-btn,
+  .moment-system-avatar {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .moment-link-btn,
+  .clear-member-btn {
+    min-height: 40px;
+    padding: 0 8px;
+  }
+}
+
+@media (max-width: 640px) {
   .cover-top {
     flex-wrap: wrap;
     row-gap: 8px;
@@ -3145,27 +3204,6 @@ onBeforeUnmount(() => {
   }
   .hide-xs {
     display: none;
-  }
-  .moments-toolbar {
-    padding: 9px 14px;
-  }
-  .member-chip {
-    height: 35px;
-    min-height: 35px;
-  }
-  .filter-seg-btn,
-  .window-btn {
-    height: 28px;
-    min-height: 28px;
-    padding: 0 8px;
-  }
-  .refresh-btn {
-    width: 32px;
-    height: 32px;
-    min-height: 32px;
-  }
-  .moments-body {
-    padding: 12px 14px 18px;
   }
   .glance-row {
     flex-wrap: wrap;
@@ -3191,20 +3229,36 @@ onBeforeUnmount(() => {
     gap: 10px;
     padding: 12px 0;
   }
-  .moment-avatar-btn,
-  .moment-system-avatar {
-    width: 36px;
-    height: 36px;
-    min-height: 36px;
-  }
   .moment-text {
     font-size: 13.5px;
   }
-  .issue-rail {
-    padding: 8px 14px;
-  }
   .stories-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (pointer: coarse) {
+  .glass-close-btn,
+  .refresh-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .view-seg-btn,
+  .filter-seg-btn,
+  .window-btn {
+    min-height: 36px;
+    height: 36px;
+  }
+  .member-chip,
+  .issue-tab,
+  .empty-btn,
+  .focus-action-btn,
+  .editorial-jump,
+  .retry-btn,
+  .moment-link-btn,
+  .clear-member-btn {
+    min-height: 40px;
   }
 }
 </style>

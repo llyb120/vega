@@ -17,14 +17,30 @@ const openNavigation = inject("openNavigation", null);
   </header>
 </template>
 <style scoped>
-.page-header { gap: 8px; }
+.page-header {
+  gap: 8px;
+  padding-top: max(8px, env(safe-area-inset-top, 0px));
+  padding-left: max(20px, env(safe-area-inset-left, 0px));
+  padding-right: max(20px, env(safe-area-inset-right, 0px));
+}
 .page-menu { display: none; margin-left: -6px; }
 .page-title { display: grid; flex: 1; min-width: 0; }
 .page-title h2 { display: flex; align-items: center; gap: 8px; }
 .page-back { margin-left: -6px; color: var(--text-2); }
 .actions { flex: none; flex-wrap: nowrap; }
 @media (max-width: 767px) {
+  .page-header {
+    padding-top: max(6px, env(safe-area-inset-top, 0px));
+    padding-left: max(12px, env(safe-area-inset-left, 0px));
+    padding-right: max(12px, env(safe-area-inset-right, 0px));
+  }
   .page-menu { display: inline-flex; }
   .page-back { padding: 0 6px; }
+}
+@media (pointer: coarse) {
+  .page-header .actions :deep(button) {
+    min-width: 40px;
+    min-height: 40px;
+  }
 }
 </style>
