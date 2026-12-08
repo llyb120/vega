@@ -482,7 +482,7 @@ test("C6.2 & C6.3: polaris and narrator emit consistent prompt_cache_key; one-sh
   const shortBody = (await bodyFor(shortModel, "sys", [{ role: "user", text: "hi" }], [])).body;
   assert.deepEqual(shortBody.system[0].cache_control, { type: "ephemeral" }, "short retention omits 1h TTL");
 
-  // Verify Providers.chat automatically applies short retention to polaris / acp-emergency / thoughts / vault-use
+  // Verify Providers.chat automatically applies short retention to polaris / acp-emergency / vault-use
   const sentBodies: any[] = [];
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -517,14 +517,12 @@ test("C6.2 & C6.3: polaris and narrator emit consistent prompt_cache_key; one-sh
   await providers.chat(longCapModel, "sys", [{ role: "user", text: "normal" }], [], AbortSignal.timeout(5000), undefined, "s1");
   await providers.chat(longCapModel, "sys", [{ role: "user", text: "aux1" }], [], AbortSignal.timeout(5000), undefined, "", undefined, false, undefined, "polaris");
   await providers.chat(longCapModel, "sys", [{ role: "user", text: "aux2" }], [], AbortSignal.timeout(5000), undefined, "", undefined, false, undefined, "acp-emergency");
-  await providers.chat(longCapModel, "sys", [{ role: "user", text: "aux3" }], [], AbortSignal.timeout(5000), undefined, "", undefined, false, { task: "__thoughts__" });
-  await providers.chat(longCapModel, "sys", [{ role: "user", text: "aux4" }], [{ name: "check_credential_use", description: "check", parameters: { type: "object" } }], AbortSignal.timeout(5000));
+  await providers.chat(longCapModel, "sys", [{ role: "user", text: "aux3" }], [{ name: "check_credential_use", description: "check", parameters: { type: "object" } }], AbortSignal.timeout(5000));
 
   assert.equal(sentBodies[0].system[0].cache_control.ttl, "1h");
   assert.equal(sentBodies[1].system[0].cache_control.ttl, undefined, "polaris uses 5m ephemeral");
   assert.equal(sentBodies[2].system[0].cache_control.ttl, undefined, "acp-emergency uses 5m ephemeral");
-  assert.equal(sentBodies[3].system[0].cache_control.ttl, undefined, "thoughts uses 5m ephemeral");
-  assert.equal(sentBodies[4].system[0].cache_control.ttl, undefined, "vault-use uses 5m ephemeral");
+  assert.equal(sentBodies[3].system[0].cache_control.ttl, undefined, "vault-use uses 5m ephemeral");
 
   // 2. Polaris passes a consistent per-call cacheKey across multiple turns + short retention
   const dir = await mkdtemp(join(tmpdir(), "vega-polaris-cache-"));

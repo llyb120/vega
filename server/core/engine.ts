@@ -120,7 +120,6 @@ function artifactSummaryMessage(artifact: TriggerArtifact, rawText: string) {
 import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from "./util";
 import { usageScope } from "./request-usage";
 import { buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
-import { EmployeeThoughts } from "./thoughts";
 import { TownSimulation } from "./town-sim";
 import { buildTownChatContext, clearEmployeeEpisodic } from "./town-memory";
 
@@ -467,7 +466,6 @@ export class Engine {
   triggers: Triggers;
   /** Group chats: users and their employees working together (groups.ts). */
   groups: Groups;
-  thoughts: EmployeeThoughts;
   town: TownSimulation;
   public readonly memoryAuditor: MemoryAuditor;
   fire: Fire;
@@ -1118,7 +1116,6 @@ export class Engine {
       message: (employeeId, sessionId, message) => this.employeeMessage(employeeId, sessionId, message),
       taskEvent: (employeeId, event) => this.employeeTaskEvent(employeeId, event),
       onSleepChanged: (employeeId, sleeping) => {
-        void this.thoughts.onSleepChanged(employeeId, sleeping).catch(() => {});
         if (sleeping) {
           void this.store.sessionsBy("employee", employeeId).then((sessions) => {
             for (const session of sessions) this.cancel(session.id, "热心市民已进入睡眠模式");
@@ -1194,7 +1191,6 @@ export class Engine {
         this.active.get(session)?.control.abort(Error("Fire paused")),
       (type: string, data: any, session?: string) => this.emit({ type, data, session }),
     );
-    this.thoughts = new EmployeeThoughts(this);
     this.town = new TownSimulation(this);
     this.memoryAuditor = new MemoryAuditor({
       getEmployeeSnapshot: async (employeeId) => {
@@ -1752,7 +1748,6 @@ export class Engine {
     for (const timer of this.taskbarPushTimers.values()) clearTimeout(timer);
     this.taskbarPushTimers.clear();
     this.employee.close();
-    this.thoughts.close();
     this.town.close();
     await this.memoryAuditor.close();
     await this.taskTabs.close();
@@ -1838,7 +1833,7 @@ export class Engine {
                 }
                 const name = (await employee.profile()).name;
                 await employee.forget();
-                await this.thoughts.deleteEmployee(key);
+                await this.store.remove("employee-thoughts", key);
                 await clearEmployeeEpisodic(this.store, key);
                 await removeEmployeePreviews(this.store, key);
                 droppedHandoffs = await this.handoffs.dropEmployee(key, taskIds);
@@ -1895,7 +1890,7 @@ export class Engine {
                   this.providers.reset(session.id);
                 }
                 await employee.clearWork();
-                await this.thoughts.clearEmployee(key);
+                await this.store.remove("employee-thoughts", key);
                 await removeEmployeePreviews(this.store, key);
               });
       // Screenshots, DOM records and archived results of every task and the chat go with them.

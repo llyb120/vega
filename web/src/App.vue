@@ -45,7 +45,6 @@ const ExperiencesView = defineVaporAsyncComponent(() => import("./ExperiencesVie
 const EmployeeSessionView = defineVaporAsyncComponent(() => import("./EmployeeSessionView.vue"));
 const EmployeeTasks = defineVaporAsyncComponent(() => import("./EmployeeTasks.vue"));
 const EmployeeSchedule = defineVaporAsyncComponent(() => import("./EmployeeSchedule.vue"));
-const EmployeeThoughts = defineVaporAsyncComponent(() => import("./EmployeeThoughts.vue"));
 const EmployeeMemories = defineVaporAsyncComponent(() => import("./EmployeeMemories.vue"));
 const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
 const EmployeeSettings = defineVaporAsyncComponent(() => import("./EmployeeSettings.vue"));
@@ -301,7 +300,6 @@ const employee = ref({
   employeeSessionVersion = ref(0),
   employeeChatVersion = ref(0),
   employeeScheduleVersion = ref(0),
-  thoughtsRevision = ref(0),
   employeeFinishedLimit = ref(50),
   employeeIncludeAllTasks = ref(false),
   loadingMoreHistory = ref(false),
@@ -506,7 +504,7 @@ const employeeStatus = computed(() =>
     : waitingTasks.value.length ? "等待中"
     : "随时待命",
 );
-const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ['thoughts', '思绪'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
+const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
 const employeeTone = computed(() =>
   employee.value.sleeping ? "idle"
     : attentionTasks.value.length ? "warn"
@@ -1565,10 +1563,6 @@ function handleEvent(event) {
   }
   const selected = event.session === current.value?.id;
   if (event.type === "started") running.value[event.session] = true;
-  if (event.type === "employee_thoughts") {
-    if (!event.data?.employeeId || event.data.employeeId === selectedEmployee.value) thoughtsRevision.value++;
-    return;
-  }
   if (event.type === "employee_changed") {
     // Another page reset this employee: its cached chat and any open task session are gone.
     if (event.data?.reset) {
@@ -1722,7 +1716,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
   const skipList = opts?.skipList === true && !!selectedEmployee.value && employees.value.some((entry) => entry.id === selectedEmployee.value);
   const finishedLimit = typeof employeeFinishedLimit !== "undefined" ? employeeFinishedLimit.value : 50;
   const includeAllTasks = typeof employeeIncludeAllTasks !== "undefined" && employeeIncludeAllTasks.value;
-  const dedupKey = `${owner}:${selectedEmployee.value}:${includeOutputs ? 1 : 0}:${passive ? 1 : 0}:${skipList ? 1 : 0}:${finishedLimit}:${includeAllTasks ? 1 : 0}`;
+  const dedupKey = `${owner}:${selectedEmployee.value}:${includeOutputs ? 1 : 0}:${skipList ? 1 : 0}:${finishedLimit}:${includeAllTasks ? 1 : 0}`;
   if (!forceReplace && employeeInFlightPromise && employeeInFlightKey === dedupKey) {
     return employeeInFlightPromise;
   }
@@ -1751,8 +1745,6 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
     prepareEmployee(id);
     const params = [];
     if (!includeOutputs) params.push("stepSummaries=1");
-    if (passive) params.push("passive=1");
-    else if (typeof document === "undefined" || document.visibilityState === "visible") params.push("visit=1");
     if (includeAllTasks) params.push("includeAllTasks=1");
     else if (finishedLimit > 50) params.push("finishedLimit=" + finishedLimit);
     let data;
@@ -1861,7 +1853,7 @@ function finishSummon(openSettings = false) {
 async function deleteEmployee() {
   if (employeeDeleting.value || !employee.value.id) return;
   const id = employee.value.id, name = employee.value.name, owner = user.value.id;
-  if (!confirm(`永久删除「${name}」？\n\n将彻底清理这位热心市民的定时任务、思绪、任务、会话、记忆、技能/MCP，以及「设置 → 密码本」里仅授权给这位热心市民的条目；历史 Token 统计记录会保留。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。`)) return;
+  if (!confirm(`永久删除「${name}」？\n\n将彻底清理这位热心市民的定时任务、任务、会话、记忆、技能/MCP，以及「设置 → 密码本」里仅授权给这位热心市民的条目；历史 Token 统计记录会保留。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。`)) return;
   employeeDeleting.value = true;
   try {
     await api(`/employees/${id}/delete?confirmed=true`, "POST", {});
@@ -1919,77 +1911,6 @@ async function handoffTask(task, clientId) {
     if (selectedEmployee.value === owner) { await loadEmployee(); toast("任务已交到所选客户端；已停止的任务需要手动继续"); }
     return true;
   });
-}
-function consumeThought(thought) {
-  const id = selectedEmployee.value;
-  if (!id || !thought?.id || !employee.value.canManage || !canExecute.value) return;
-  void api(`/employees/${encodeURIComponent(id)}/thoughts/${encodeURIComponent(thought.id)}/delete`, "POST", {}).catch(() => {});
-}
-function chatFromThought(thought) {
-  const id = selectedEmployee.value;
-  if (!id || !thought?.text) return;
-  prepareEmployee(id);
-  const composer = employeeComposers.value[id];
-  const starter = thought.promptHint || `看你刚才在想「${thought.text}」，来聊聊？`;
-  composer.text = composer.text?.trim() ? `${composer.text.trim()}\n${starter}` : starter;
-  composer.focusTick = (composer.focusTick || 0) + 1;
-  employeeTab.value = "chat";
-  consumeThought(thought);
-}
-function openThoughtTask(taskId, thought) {
-  if (!taskId) return;
-  consumeThought(thought);
-  void openEmployeeTask(taskId);
-}
-function openThoughtAction(thought) {
-  const target = thought?.actionTarget;
-  if (!target || target === "chat") return chatFromThought(thought);
-  if (target === "tasks") {
-    consumeThought(thought);
-    if (thought.taskId) return void openEmployeeTask(thought.taskId);
-    return showTasks();
-  }
-  if (["schedule", "memories", "capabilities"].includes(target)) {
-    consumeThought(thought);
-    employeeTab.value = target;
-    return;
-  }
-  if (target === "browser" || target === "settings") {
-    if (!employee.value.canManage) {
-      toast("只有热心市民的管理者可以打开该页面");
-      return;
-    }
-    consumeThought(thought);
-    employeeTab.value = target;
-    return;
-  }
-  if (["principles", "vault", "external-mcp"].includes(target)) {
-    consumeThought(thought);
-    openAssistSettings(target);
-    return;
-  }
-  if (target === "triggers") {
-    if (!canExecute.value) {
-      toast("只读账号不能配置触发器");
-      return;
-    }
-    consumeThought(thought);
-    openAssistSettings("triggers");
-    return;
-  }
-  if (target === "experiences") {
-    consumeThought(thought);
-    view.value = "experiences";
-    return;
-  }
-  if (target === "group") {
-    if (!canExecute.value) {
-      toast("只读账号不能创建群聊");
-      return;
-    }
-    consumeThought(thought);
-    openGroup("");
-  }
 }
 function quoteTaskInChat({ task, intent }) {
   const id = selectedEmployee.value;
@@ -2330,7 +2251,6 @@ async function toggleEmployeeSleep(next) {
       nextList[idx] = shallowReactive({ ...nextList[idx], sleeping: !!next });
       employees.value = nextList;
     }
-    thoughtsRevision.value++;
     toast(next ? "已开启睡眠模式，所有功能已暂停" : "已关闭睡眠模式，热心市民已唤醒");
   }); } finally { employeeSleepSaving.value = false; }
 }
@@ -2828,25 +2748,6 @@ const unread = useUnread(
               @open-task="openEmployeeTask"
               @inspect="openEmployee($event)"
               @changed="refreshEmployee(false, { skipList: true })"
-              @error="employeeError = $event"
-              @notice="toast"
-            />
-          </div>
-          <div v-if="visitedEmployeeTabs.has('thoughts') && selectedEmployee" v-show="employeeTab === 'thoughts'" class="employee-tab-pane">
-            <EmployeeThoughts
-              :key="selectedEmployee"
-              :api="api"
-              :employee-id="selectedEmployee"
-              :name="employee.name"
-              :avatar="employee.avatar"
-              :can-manage="!!employee.canManage"
-              :readonly="!canExecute"
-              :sleeping="!!employee.sleeping"
-              :working="!employee.sleeping && activeTasks.some((task) => task.status === 'running')"
-              :revision="thoughtsRevision"
-              @chat="chatFromThought"
-              @action="openThoughtAction"
-              @open-task="openThoughtTask"
               @error="employeeError = $event"
               @notice="toast"
             />

@@ -8,7 +8,6 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { EmployeeThoughts, THOUGHTS_KIND, THOUGHTS_USAGE_TASK } from "../server/core/thoughts";
 import { TASK_BRIEF_KIND, upsertTaskBriefNote } from "../server/core/phase-context";
 import { externalMcpApi } from "../server/core/external-mcp";
 
@@ -20,7 +19,6 @@ async function createFixture() {
     new Chrome(store, new ChromeBridge(), ""),
   );
   engine.employee.closed = true;
-  engine.thoughts.close();
   await store.put("config", {
     scenes: {
       lightweight: ["fixture/light"],
@@ -54,7 +52,7 @@ async function seedUser(store: Store, id: string, username: string, role = "oper
   );
 }
 
-test("sleep mode blocks private chat replies, group chat replies/narrator, schedules/tasks, and thoughts", async () => {
+test("sleep mode blocks private chat replies, group chat replies/narrator, and schedules/tasks", async () => {
   const { store, engine } = await createFixture();
   try {
     await seedUser(store, "u1", "alice");
@@ -68,24 +66,11 @@ test("sleep mode blocks private chat replies, group chat replies/narrator, sched
       return {
         role: "assistant",
         text: "收到回复",
-        calls: [{ id: "c1", name: "emit_thought", arguments: { kind: "daydream", text: "这是一条全新不重复的测试思绪内容。" } }],
       };
     };
 
-    const thoughts = new EmployeeThoughts(engine, {
-      intervalMs: 30 * 60_000,
-      activeWindowMs: 2 * 60 * 60_000,
-      jitterMs: 0,
-      manualCooldownMs: 0,
-      now: () => clock,
-    });
-    engine.thoughts = thoughts;
-    await thoughts.start();
-
-    // 1. 先唤醒思绪并确认默认非睡眠
+    // 1. 确认默认非睡眠
     assert.equal((await botA.profile()).sleeping, false);
-    await thoughts.touchVisit(botA.employeeId, "u1");
-    assert.equal(thoughts.isArmed(botA.employeeId), true);
 
     // 创建一个重复定时任务 + 一个普通排队任务
     const sched = await botA.createSchedule(
@@ -99,22 +84,9 @@ test("sleep mode blocks private chat replies, group chat replies/narrator, sched
     const res = await botA.control({ action: "settings", sleeping: true });
     assert.equal(res.sleeping, true);
     assert.equal((await botA.profile()).sleeping, true);
-    // 等待 afterCommit 的 onSleepChanged 完成
-    await new Promise((r) => setTimeout(r, 20));
 
-    // 2a. 思绪：定时被解除、访问不唤醒、tick 不生成、手动戳拒绝
-    assert.equal(thoughts.isArmed(botA.employeeId), false);
-    const thoughtView = await thoughts.view(botA.employeeId, "u1", { touch: true });
-    assert.equal(thoughtView.sleeping, true);
-    assert.equal(thoughtView.active, false);
-    assert.equal(thoughtView.nextDueAt, 0);
-    assert.equal(thoughts.isArmed(botA.employeeId), false);
-    clock += 45 * 60_000; // 10:45，已超过 30m 思绪间隔和 10:15 定时任务时间
-    await thoughts.tick();
-    await assert.rejects(() => thoughts.poke(botA.employeeId, { userId: "u1" }), /睡眠中/);
-    assert.equal(modelCalls, 0);
-
-    // 2b. 定时任务 & 待办任务：tick 不启动任何任务，立即执行和本地任务创建被拒绝，acceptUserSchedule 忽略
+    // 2a. 定时任务 & 待办任务：tick 不启动任何任务，立即执行和本地任务创建被拒绝，acceptUserSchedule 忽略
+    clock += 45 * 60_000; // 10:45，已超过 10:15 定时任务时间
     engine.employee.closed = false;
     await botA.tick(clock);
     const stateWhileSleeping = await botA.state();
@@ -128,7 +100,7 @@ test("sleep mode blocks private chat replies, group chat replies/narrator, sched
     assert.equal((await botA.state()).tasks.length, 2);
     assert.equal(modelCalls, 0);
 
-    // 2c. 私聊发消息：消息保存但完全不触发回复，不调模型
+    // 2b. 私聊发消息：消息保存但完全不触发回复，不调模型
     const chat = await botA.chat("u1");
     await engine.submitChat(chat.id, {
       role: "user",
@@ -152,7 +124,7 @@ test("sleep mode blocks private chat replies, group chat replies/narrator, sched
     assert.equal((await botA.state()).tasks.length, 2, "睡眠时私聊里的定时表达不会创建定时任务");
     assert.equal(modelCalls, 0);
 
-    // 2d. 群聊：@ 睡眠中的 bot 不回复；仅含睡眠中 bot 的群聊不触发旁白
+    // 2c. 群聊：@ 睡眠中的 bot 不回复；仅含睡眠中 bot 的群聊不触发旁白
     const groupOnlySleep = await engine.groups.create(
       { id: "u1", role: "operator" },
       { name: "静音群", employees: [botA.employeeId] },
@@ -176,13 +148,6 @@ test("sleep mode blocks private chat replies, group chat replies/narrator, sched
     assert.equal(wokenSched.status, "deferred");
     assert.ok(wokenSched.nextCheckAt > Date.now(), "唤醒后重复定时任务应排到未来的下一次触发时间");
 
-    // 唤醒后访问思绪可重新激活，且手动戳可正常生成
-    await thoughts.touchVisit(botA.employeeId, "u1");
-    assert.equal(thoughts.isArmed(botA.employeeId), true);
-    const poked = await thoughts.poke(botA.employeeId, { userId: "u1" });
-    assert.ok(poked.thought.text.includes("测试思绪"));
-    assert.equal(modelCalls, 1);
-
     // 确认 botB 从未受影响
     assert.equal((await botB.profile()).sleeping, false);
   } finally {
@@ -192,7 +157,7 @@ test("sleep mode blocks private chat replies, group chat replies/narrator, sched
   }
 });
 
-test("deleting a bot cleans up tasks, schedules, thoughts, sessions, briefs, read markers, handoffs, tabs, triggers, external MCP, avatar blob, while preserving token_usage", async () => {
+test("deleting a bot cleans up tasks, schedules, legacy thoughts rows, sessions, briefs, read markers, handoffs, tabs, triggers, external MCP, avatar blob, while preserving token_usage", async () => {
   const { store, engine } = await createFixture();
   try {
     await seedUser(store, "u1", "alice");
@@ -226,13 +191,13 @@ test("deleting a bot cleans up tasks, schedules, thoughts, sessions, briefs, rea
     await store.save("context-state", workSession.id, { model: "fixture/light" });
     const savedFile = await store.files.write(workSession, "note.txt", "temp artifact");
 
-    // 3. 准备思绪（含持久化记录与内存定时）
-    const thoughts = new EmployeeThoughts(engine, { intervalMs: 30 * 60_000, jitterMs: 0 });
-    engine.thoughts = thoughts;
-    await thoughts.start();
-    await thoughts.touchVisit(victim.employeeId, "u1", { interacted: true });
-    assert.equal(thoughts.isArmed(victim.employeeId), true);
-    assert.ok(await store.object(THOUGHTS_KIND, victim.employeeId));
+    // 3. 准备历史遗留 employee-thoughts 持久化记录（确认删除 bot 仍会清理旧行）
+    await store.save("employee-thoughts", victim.employeeId, {
+      version: 1,
+      employeeId: victim.employeeId,
+      thoughts: [],
+    });
+    assert.ok(await store.object("employee-thoughts", victim.employeeId));
 
     // 4. 准备预览、任务接力记录、任务浏览器标签、自定义头像 blob
     await store.save("preview", "pv_victim_1", { id: "pv_victim_1", employeeId: victim.employeeId, taskId: todoId, ownerId: "u1" });
@@ -272,11 +237,11 @@ test("deleting a bot cleans up tasks, schedules, thoughts, sessions, briefs, rea
       groups: [],
     }, "https://vega.test");
 
-    // 6. 记录该 bot 产生的多笔 Token 统计（私聊、普通任务、定时任务、思绪）
+    // 6. 记录该 bot 产生的多笔 Token 统计（私聊、普通任务、定时任务、历史遗留 __thoughts__）
     await store.recordTokenUsage({ userId: "u1", employee: victim.employeeId, session: chat.id, model: "fixture/light", input: 100, output: 50, total: 150, at: 1000 });
     await store.recordTokenUsage({ userId: "u1", employee: victim.employeeId, task: todoId, session: workSession.id, model: "fixture/light", input: 200, output: 80, total: 280, at: 2000 });
     await store.recordTokenUsage({ userId: "u1", employee: victim.employeeId, task: schedId, model: "fixture/light", input: 300, output: 90, total: 390, at: 3000 });
-    await store.recordTokenUsage({ userId: "u1", employee: victim.employeeId, task: THOUGHTS_USAGE_TASK, model: "fixture/light", input: 40, output: 20, total: 60, at: 4000 });
+    await store.recordTokenUsage({ userId: "u1", employee: victim.employeeId, task: "__thoughts__", model: "fixture/light", input: 40, output: 20, total: 60, at: 4000 });
 
     // 执行删除
     await engine.removeEmployee(victim.employeeId);
@@ -287,8 +252,7 @@ test("deleting a bot cleans up tasks, schedules, thoughts, sessions, briefs, rea
     await assert.rejects(() => engine.employee.for(victim.employeeId), /not found/);
     assert.deepEqual(await store.employeeTasks(victim.employeeId), [], "任务与定时任务必须全部清理");
     assert.deepEqual(await store.employeeRuns(victim.employeeId), [], "任务运行记录必须全部清理");
-    assert.equal(await store.object(THOUGHTS_KIND, victim.employeeId), undefined, "思绪存储必须清理");
-    assert.equal(thoughts.isArmed(victim.employeeId), false, "思绪定时必须解除");
+    assert.equal(await store.object("employee-thoughts", victim.employeeId), undefined, "遗留 employee-thoughts 存储行必须清理");
 
     for (const sid of [chat.id, workSession.id, phaseSession.id]) {
       assert.equal(await store.hasSession(sid), false, `会话 ${sid} 必须删除`);
@@ -340,7 +304,7 @@ test("deleting a bot cleans up tasks, schedules, thoughts, sessions, briefs, rea
     assert.deepEqual(
       taskUsage.tasks.map((row) => ({ employee: row.employee, task: row.task, total: row.total })),
       [
-        { employee: victim.employeeId, task: THOUGHTS_USAGE_TASK, total: 60 },
+        { employee: victim.employeeId, task: "__thoughts__", total: 60 },
         { employee: victim.employeeId, task: schedId, total: 390 },
         { employee: victim.employeeId, task: todoId, total: 280 },
         { employee: victim.employeeId, task: "", total: 150 },
@@ -357,7 +321,6 @@ test("UI wiring includes sleep switch, sleep indicators, and deleted-bot token s
   const appVue = readFileSync(new URL("../web/src/App.vue", import.meta.url), "utf8");
   const sidebarVue = readFileSync(new URL("../web/src/AppSidebar.vue", import.meta.url), "utf8");
   const chatVue = readFileSync(new URL("../web/src/EmployeeChat.vue", import.meta.url), "utf8");
-  const thoughtsVue = readFileSync(new URL("../web/src/EmployeeThoughts.vue", import.meta.url), "utf8");
   const scheduleVue = readFileSync(new URL("../web/src/EmployeeSchedule.vue", import.meta.url), "utf8");
   const tokenVue = readFileSync(new URL("../web/src/TokenStatsView.vue", import.meta.url), "utf8");
 
@@ -370,7 +333,6 @@ test("UI wiring includes sleep switch, sleep indicators, and deleted-bot token s
   assert.match(appVue, /employee\.value\.sleeping \? "睡眠中"/);
   assert.match(sidebarVue, /if \(entry\.sleeping\) return "睡眠中"/);
   assert.match(chatVue, /当前处于睡眠模式/);
-  assert.match(thoughtsVue, /isSleeping/);
   assert.match(scheduleVue, /所有定时任务在睡眠期间不会启动/);
   assert.match(tokenVue, /热心市民已删除/);
 });

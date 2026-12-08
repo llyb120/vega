@@ -286,7 +286,7 @@ export type EmployeeState = {
   handoffPolicy?: Obj;
   chatSession?: string;
   enabled: boolean;
-  /** 睡眠模式：开启后不回复任何私聊/群聊消息、不启动定时与待办任务、不生成思绪。 */
+  /** 睡眠模式：开启后不回复任何私聊/群聊消息、不启动定时与待办任务。 */
   sleeping?: boolean;
   public: boolean;
   workStart: string;

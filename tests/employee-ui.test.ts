@@ -28,10 +28,10 @@ test("a requested employee (from the address bar) is loaded directly on refresh"
   await refreshed.loadEmployee();
   assert.equal(refreshed.selectedEmployee.value, "eb");
   assert.equal(refreshed.employee.value.id, "eb");
-  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1&visit=1"]);
+  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1"]);
   refreshed.calls.length = 0;
   await refreshed.loadEmployee(true);
-  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1&passive=1"]);
+  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1"]);
   const first = employeeWorkspace();
   await first.loadEmployee();
   assert.equal(first.selectedEmployee.value, "ea", "no request: the first visible employee");
@@ -318,7 +318,7 @@ test("transient employee and toast error banners auto-dismiss and clear on tab s
     error = ref(""),
     notice = ref(""),
     employeeError = ref(""),
-    employeeTab = ref("thoughts"),
+    employeeTab = ref("tasks"),
     selectedEmployee = ref("ea"),
     view = ref("employee"),
     creatingEmployee = ref(false),
@@ -358,8 +358,8 @@ test("transient employee and toast error banners auto-dismiss and clear on tab s
   const ctrl = vm.runInNewContext(snippet, context);
   ctrl.setReady(true);
 
-  // Employee banner clears immediately when switching tabs (e.g. 思绪 -> 浏览器).
-  employeeError.value = "正在发呆想点什么，请稍等几秒…";
+  // Employee banner clears immediately when switching tabs (e.g. 任务 -> 浏览器).
+  employeeError.value = "任务列表加载失败，请稍后重试…";
   await nextTick();
   assert.equal(timers.size, 1);
   employeeTab.value = "browser";

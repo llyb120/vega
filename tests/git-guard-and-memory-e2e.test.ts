@@ -27,7 +27,6 @@ async function createE2EFixture(opts: { codingModel?: string; contextMode?: "acp
     new Chrome(store, new ChromeBridge(), ""),
   );
   engine.employee.closed = true;
-  engine.thoughts.close();
   const codingModel = opts.codingModel ?? "fixture/strong";
   await store.put("config", {
     contextMode: opts.contextMode ?? "acp",

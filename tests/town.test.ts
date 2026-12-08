@@ -1754,7 +1754,6 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
       lockLost: false,
       engine: {
         employee: { close() {} },
-        thoughts: { close() {} },
         town: { close() { townClosed = true; } },
       },
     },

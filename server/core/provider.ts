@@ -142,7 +142,7 @@ function applyPromptCache(body: Obj, model: Model, cacheKey?: string) {
 const NEGATIVE_CONTINUATION_TTL_MS = 60 * 60 * 1000;
 const NEGATIVE_CONTINUATION_MAX = 256;
 const negativeContinuationCache = new Map<string, number>();
-const SHORT_CACHE_SCENES = new Set(["polaris", "acp-emergency", "vault-use", "thoughts"]);
+const SHORT_CACHE_SCENES = new Set(["polaris", "acp-emergency", "vault-use"]);
 
 function continuationCapabilityKey(model: Model): string {
   let origin = model.baseURL || "";
@@ -189,13 +189,11 @@ function modelWithAuxCacheRetention(
   model: Model,
   session: string,
   tools: Tool[],
-  usageScope?: UsageScope,
   scene?: string,
 ): Model {
   if (model.options.cacheRetention !== undefined) return model;
   const isOneShotAux =
     (scene && SHORT_CACHE_SCENES.has(scene)) ||
-    usageScope?.task === "__thoughts__" ||
     (!session && tools.length === 1 && tools[0]?.name === "check_credential_use");
   if (!isOneShotAux) return model;
   return { ...model, options: { ...model.options, cacheRetention: "short" } };
@@ -945,7 +943,7 @@ export class Providers {
   ): Promise<Message> {
     const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
     const resolvedCalibration = typeof historyOptions === "number" ? historyOptions : calibration;
-    const effectiveModel = modelWithAuxCacheRetention(model, session, tools, usageScope, scene);
+    const effectiveModel = modelWithAuxCacheRetention(model, session, tools, scene);
     const meter = new RequestMeter(effectiveModel, usageScope, this.onRequestUsage);
     try {
       const reply = await this.generate(

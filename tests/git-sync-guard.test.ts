@@ -110,7 +110,6 @@ async function createE2EFixture() {
     new Chrome(store, new ChromeBridge(), ""),
   );
   engine.employee.closed = true;
-  engine.thoughts.close();
   await store.put("config", {
     contextMode: "acp",
     scenes: {

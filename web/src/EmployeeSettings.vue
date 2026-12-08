@@ -129,7 +129,7 @@ defineExpose({ dirty, reset: syncFromProp });
           <div class="sleep-row">
             <div class="card-head sleep-head">
               <h3>睡眠模式 <span v-if="employee.sleeping" class="sleep-badge">睡眠中</span></h3>
-              <p class="hint">开启后，这位热心市民进入完全休眠：发送私聊或群聊消息不会触发回复，定时任务与待办任务不会启动，思绪也不会生成。关闭后自动唤醒。</p>
+              <p class="hint">开启后，这位热心市民进入完全休眠：发送私聊或群聊消息不会触发回复，定时任务与待办任务不会启动。关闭后自动唤醒。</p>
             </div>
             <button
               type="button"
@@ -149,7 +149,7 @@ defineExpose({ dirty, reset: syncFromProp });
       <div class="side">
         <EmployeeAvatarPicker :key="employee.id" :api="api" :employee-id="employee.id" :name="employee.name" :avatar="employee.avatar" @change="emit('avatar', $event)" />
         <section class="card danger-zone">
-          <div class="card-head"><h3>危险操作</h3><p class="hint">清空聊天只删除对话记录。重置会停止并清空所有会话和任务，保留记忆、工作原则、热心市民设置、密码本和浏览器登录。删除会彻底清理定时任务、思绪、任务、会话、记忆、技能/MCP 与仅授权给这位热心市民的密码本条目，保留 Token 统计记录。项目文件不会删除。</p></div>
+          <div class="card-head"><h3>危险操作</h3><p class="hint">清空聊天只删除对话记录。重置会停止并清空所有会话和任务，保留记忆、工作原则、热心市民设置、密码本和浏览器登录。删除会彻底清理定时任务、任务、会话、记忆、技能/MCP 与仅授权给这位热心市民的密码本条目，保留 Token 统计记录。项目文件不会删除。</p></div>
           <div class="danger-actions">
             <button type="button" class="danger" :disabled="!!resetting || deleting" @click="emit('reset', 'chat')"><Icon name="trash" :size="15" />{{ resetting === 'chat' ? '正在清空…' : '清空聊天记录' }}</button>
             <button type="button" class="danger" :disabled="!!resetting || deleting" @click="emit('reset', 'all')"><Icon name="trash" :size="15" />{{ resetting === 'all' ? '正在重置…' : '重置热心市民' }}</button>

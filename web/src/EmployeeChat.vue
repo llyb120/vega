@@ -828,7 +828,7 @@ function getEmployeeScroll(key) {
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="sleeping" class="sleep-strip" role="status">
-      <span>当前处于睡眠模式，发送消息不会回复，定时任务与思绪均已暂停。</span>
+      <span>当前处于睡眠模式，发送消息不会回复，定时任务已暂停。</span>
       <button v-if="canManage && !readonly" type="button" class="sm primary wake-btn" :disabled="waking" :aria-busy="waking" @click="wakeEmployee"><Icon name="sun" :size="13" />{{ waking ? '正在唤醒…' : '立即唤醒' }}</button>
       <button v-if="canManage" type="button" class="link sm" @click="emit('open-settings')">前往设置</button>
     </p>

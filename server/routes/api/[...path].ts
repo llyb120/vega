@@ -1,7 +1,5 @@
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
-import { isThoughtKind } from "../../../shared/thoughts";
-import { THOUGHTS_USAGE_TASK } from "../../core/thoughts";
 import { userExperienceGraph } from "../../core/experience-access";
 import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
 import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
@@ -866,37 +864,6 @@ export default defineEventHandler(async (event) => {
           oauth: engine.mcpOAuth,
           onMcpChanged: (employeeId) => engine.invalidateEmployeeMcp(employeeId),
         });
-      if (path[2] === "thoughts") {
-        setHeader(event, "Cache-Control", "no-store");
-        const query = getRequestURL(event).searchParams;
-        if (path.length === 3 && method === "GET") {
-          // 仅前台显式携带 visit=1 时才唤醒/续期思绪，防止后台刷新或旧版挂页误唤醒。
-          const visit = query.get("visit") === "1" && query.get("passive") !== "1";
-          const result = await engine.thoughts.view(employee.employeeId, user.id, { touch: visit });
-          if (visit && !result.thoughts.length && user.role !== "viewer" && query.get("seed") !== "0") {
-            engine.thoughts.triggerInitialIfEmpty(employee.employeeId, user.id);
-          }
-          return result;
-        }
-        if (path.length === 4 && path[3] === "generate" && method === "POST") {
-          return await engine.thoughts.poke(employee.employeeId, {
-            userId: user.id,
-            hint: isThoughtKind(a.hint) ? a.hint : undefined,
-          });
-        }
-        check(await employee.manageable(user), 403, "只有热心市民的管理者可以调整思绪设置");
-        if (path.length === 4 && path[3] === "settings" && method === "POST") {
-          check(typeof a.autoEnabled === "boolean", 400, "autoEnabled 必须是布尔值");
-          return await engine.thoughts.setAutoEnabled(employee.employeeId, a.autoEnabled, user.id);
-        }
-        if (path.length === 4 && path[3] === "clear" && method === "POST") {
-          return await engine.thoughts.clearThoughts(employee.employeeId, user.id);
-        }
-        if (path.length === 5 && path[4] === "delete" && method === "POST") {
-          return await engine.thoughts.removeThought(employee.employeeId, decodeURIComponent(path[3]), user.id);
-        }
-        check(false, 404, "Thoughts route not found");
-      }
       if (path[2] === "schedules") {
         setHeader(event, "Cache-Control", "no-store");
         const query = getRequestURL(event).searchParams;
@@ -1047,7 +1014,6 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "chat" && method === "GET") {
         const query = getRequestURL(event).searchParams;
-        if (query.get("visit") === "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const session = await employee.chat(user.id);
         const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
         const [history, moodWeather] = await Promise.all([
@@ -1133,7 +1099,6 @@ export default defineEventHandler(async (event) => {
         check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
         const sleeping = Boolean((await employee.profile()).sleeping);
         await engine.submitChat(session.id, message);
-        if (!sleeping) void engine.thoughts.touchVisit(employee.employeeId, user.id, { interacted: true }).catch(() => {});
         return { id: session.id, ...(sleeping ? { sleeping: true } : {}) };
       }
       if (path[2] === "cancel" && method === "POST") {
@@ -1168,7 +1133,6 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "transcript" && method === "POST") return await employee.transcript(a.threadId);
       if (path.length === 2 && method === "GET") {
         const query = getRequestURL(event).searchParams;
-        if (query.get("visit") === "1" && query.get("passive") !== "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const includeAllTasks = query.get("includeAllTasks") === "1";
         const includeScheduleRuns = query.get("includeScheduleRuns") === "1";
         let state: Awaited<ReturnType<Employee["state"]>>;
@@ -1549,7 +1513,8 @@ export default defineEventHandler(async (event) => {
         ...tasks.tasks.map((row) => row.user),
       ].filter(Boolean))];
       const employeeIds = [...new Set(tasks.tasks.map((row) => row.employee).filter(Boolean))];
-      const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && id !== THOUGHTS_USAGE_TASK))];
+      const LEGACY_THOUGHTS_USAGE_TASK = "__thoughts__";
+      const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && id !== LEGACY_THOUGHTS_USAGE_TASK))];
       const [userRows, employeeEntries, tasksById] = await Promise.all([
         neededUserIds.length
           ? store.all(`SELECT id,username FROM web_users WHERE id IN (${neededUserIds.map(() => "?").join(",")})`, ...neededUserIds)
@@ -1565,8 +1530,8 @@ export default defineEventHandler(async (event) => {
           ...row,
           userName: names.get(row.user) || row.user,
           employeeName: employees.get(row.employee) || "",
-          text: row.task === THOUGHTS_USAGE_TASK
-            ? "思绪"
+          text: row.task === LEGACY_THOUGHTS_USAGE_TASK
+            ? "思绪（历史）"
             : String(linkedTask?.text || "").slice(0, 200),
           ...(linkedTask?.scheduleTemplateId ? { scheduleTemplateId: linkedTask.scheduleTemplateId } : {}),
           ...(typeof linkedTask?.runSeq === "number" ? { runSeq: linkedTask.runSeq } : {}),
@@ -1857,7 +1822,6 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       assert(employee && await employee.accessible(user), "Employee not found");
       const session = await employee.chat(user.id);
       if (receiptFor !== undefined) return receipt(session.id, receiptFor);
-      if (a.visit === true) void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
       const [page, profile, readSeq] = await Promise.all([
         chatHistory(store, session.id, query),
         employee.profile(),
@@ -1923,7 +1887,6 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
         role: "user", text, actorId: user.id, clientMessageId,
         clientMessageHash: clientMessageId ? createHash("sha256").update(JSON.stringify([text, [], [], null])).digest("hex") : undefined,
       }, clientId);
-      if (!sleeping) void engine.thoughts.touchVisit(employee.employeeId, user.id, { interacted: true }).catch(() => {});
       return { ok: true, ...(sleeping ? { sleeping: true } : {}) };
     }
     return { ok: true, ...await engine.groups.send(user, id, { text, clientMessageId }) };

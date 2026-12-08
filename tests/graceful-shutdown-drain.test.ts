@@ -615,21 +615,19 @@ test("MysqlSingletonLock retries GET_LOCK with bounded backoff, survives transie
   assert.deepEqual(lost3, [], "release() during recovery must not fire onLost");
 });
 
-test("handleLockLost marks lockLost=true, stops employee & thoughts, and optionally triggers clean exit when VEGA_EXIT_ON_LOCK_LOST=1", () => {
+test("handleLockLost marks lockLost=true, stops employee, and optionally triggers clean exit when VEGA_EXIT_ON_LOCK_LOST=1", () => {
   assert.equal(shouldExitOnLockLost({}), false);
   assert.equal(shouldExitOnLockLost({ VEGA_EXIT_ON_LOCK_LOST: "0" }), false);
   assert.equal(shouldExitOnLockLost({ VEGA_EXIT_ON_LOCK_LOST: "1" }), true);
   assert.equal(shouldExitOnLockLost({ VEGA_EXIT_ON_LOCK_LOST: "true" }), true);
 
   let employeeClosed = 0;
-  let thoughtsClosed = 0;
   let exited = 0;
   const state = {
     lockLost: false,
     lockLostReason: undefined as string | undefined,
     engine: {
       employee: { close: () => { employeeClosed++; } },
-      thoughts: { close: () => { thoughtsClosed++; } },
     },
   };
 
@@ -637,13 +635,11 @@ test("handleLockLost marks lockLost=true, stops employee & thoughts, and optiona
   assert.equal(state.lockLost, true);
   assert.equal(state.lockLostReason, "lost-1");
   assert.equal(employeeClosed, 1);
-  assert.equal(thoughtsClosed, 1);
   assert.equal(exited, 0, "default does not force process exit; /api/health returns 503");
 
   handleLockLost(state, "lost-2", { env: { VEGA_EXIT_ON_LOCK_LOST: "1" }, exit: () => { exited++; } });
   assert.equal(state.lockLostReason, "lost-2");
   assert.equal(employeeClosed, 2);
-  assert.equal(thoughtsClosed, 2);
   assert.equal(exited, 1, "VEGA_EXIT_ON_LOCK_LOST=1 triggers clean shutdown");
 });
 
