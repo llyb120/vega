@@ -51,6 +51,10 @@ export type Message = {
   taskRefs?: ChatTaskRef[];
   tasks?: { id: string; title: string; status: string }[];
   delivery?: boolean;
+  /** Host-set task conclusion marker on delivery/failure messages ("success" | "failed"); absent on waiting/approval prompts. */
+  conclusion?: "success" | "failed";
+  /** Host-set marker indicating a successful task delivery also produced a full deliverable document. */
+  hasDeliverable?: boolean;
   /** Group chat (groups.ts): who said it, in the group's own session. */
   author?: ChatAuthor;
   /**

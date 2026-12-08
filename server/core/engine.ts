@@ -19,7 +19,8 @@ import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
 import { units, refName, archivedResult, governToolText, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
-import { removeEmployeePreviews } from "./previews";
+import { removeEmployeePreviews, type PreviewRef } from "./previews";
+import type { FileRef } from "./attachments";
 import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, FROZEN_SYSTEM_VERSION, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, dynamicAnchor, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
 import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, phaseReceiptNext, specialistSystemPrompt, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
@@ -64,7 +65,7 @@ import { mcpSessionKey, Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
-import { Employee, formatMemoriesForPrompt, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type Task } from "./employee";
+import { Employee, formatMemoriesForPrompt, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
 import { isAutoCleanableUnverified, memoryScore, migrateMemories, pruneMemories, recallMemories, type MemoryRecord, type MemoryScene } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
 import { sortChainTasks } from "../../shared/task-chain";
@@ -75,7 +76,47 @@ import { LocalBrowsers } from "./local-browsers";
 import { TaskBrowserTabs } from "./task-browser-tabs";
 import { Vault, migrateVaultOwnership } from "./vault";
 import { Triggers } from "./triggers";
-import { generateTriggerScript } from "./trigger-script";
+import { generateTriggerScript, type TriggerArtifact, type TriggerArtifactFile, type TriggerArtifactPreview } from "./trigger-script";
+
+function toTriggerArtifactFiles(files?: FileRef[]): TriggerArtifactFile[] {
+  return (files || []).map((file) => ({
+    name: String(file.name || ""),
+    mime: String(file.mime || "application/octet-stream"),
+    size: Number(file.size) || 0,
+    url: file.url || (file.blobId ? `/api/blobs/${file.blobId}` : ""),
+  }));
+}
+
+function toTriggerArtifactPreview(preview?: PreviewRef): TriggerArtifactPreview | undefined {
+  if (!preview) return undefined;
+  return {
+    id: String(preview.id || ""),
+    title: String(preview.title || ""),
+    entry: String(preview.entry || "index.html"),
+    url: String(preview.url || ""),
+    fileCount: Number(preview.fileCount) || 0,
+    totalBytes: Number(preview.totalBytes) || 0,
+  };
+}
+
+function artifactSummaryMessage(artifact: TriggerArtifact, rawText: string) {
+  const trimmed = rawText.trim();
+  if (artifact.kind === "step_output") {
+    const head = artifact.step
+      ? `步骤产物（第 ${artifact.step} 步：${artifact.label || "未命名"}）`
+      : `步骤产物：${artifact.label || "未命名"}`;
+    const parts = [head];
+    if (trimmed && trimmed !== artifact.label) parts.push(trimmed);
+    if (artifact.files.length) parts.push("文件：" + artifact.files.map((f) => f.name).filter(Boolean).join("、"));
+    if (artifact.preview?.title) parts.push("网页预览：" + artifact.preview.title);
+    return parts.join("\n");
+  }
+  if (trimmed) return trimmed;
+  const parts = [artifact.kind === "delivery" ? `交付产物：${artifact.label || "新产物"}` : `新产物：${artifact.label || "附件"}`];
+  if (artifact.files.length) parts.push("文件：" + artifact.files.map((f) => f.name).filter(Boolean).join("、"));
+  if (artifact.preview?.title) parts.push("网页预览：" + artifact.preview.title);
+  return parts.join("\n");
+}
 import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from "./util";
 import { usageScope } from "./request-usage";
 import { buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
@@ -1075,6 +1116,7 @@ export class Engine {
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
       emit: (type, data, session?) => this.emit({ type, data, session }),
       message: (employeeId, sessionId, message) => this.employeeMessage(employeeId, sessionId, message),
+      taskEvent: (employeeId, event) => this.employeeTaskEvent(employeeId, event),
       onSleepChanged: (employeeId, sleeping) => {
         void this.thoughts.onSleepChanged(employeeId, sleeping).catch(() => {});
         if (sleeping) {
@@ -1315,36 +1357,176 @@ export class Engine {
   /** Forward only committed, user-visible employee messages, never task-session internals. */
   employeeMessage(employeeId: string, sessionId: string, message: Message, group?: { id: string; name: string }) {
     const text = String(message.displayText || message.text || "");
-    if (message.role !== "assistant" || message.notice || !message.seq || (!text.trim() && !message.images?.length && !message.files?.length && !message.tasks?.length)) return;
+    if (message.role !== "assistant" || message.notice || !message.seq || (!text.trim() && !message.images?.length && !message.files?.length && !message.tasks?.length && !message.stepOutput && !message.preview)) return;
     this.store.afterCommit(() => {
       if (this.closing) return;
       void (async () => {
         // The chat may have been cleared before this callback ran.
         const stored = await this.store.message(sessionId, message.seq!);
         if (!stored || stored.at !== message.at || stored.text !== message.text || stored.author?.id !== message.author?.id) return;
-        const profile = await (await this.employee.for(employeeId)).profile();
+        const emp = await this.employee.for(employeeId);
+        const profile = await emp.profile();
         if (profile.sleeping) return;
         if (group) {
           const current = await this.groups.get(group.id);
           if (!current?.users.includes(profile.ownerId) || !current.employees.some((member) => member.id === employeeId)) return;
         }
-        if (profile.ownerId && !this.closing) this.triggers.fire(profile.ownerId, {
+        if (!profile.ownerId || this.closing) return;
+        const tasks = (message.tasks || []).map((task) => ({ id: task.id, title: task.title, status: task.status }));
+        const conclusion: "success" | "failed" | undefined =
+          message.conclusion === "success" || message.conclusion === "failed"
+            ? message.conclusion
+            : message.delivery
+              ? (tasks.some((t) => t.status === "failed") || message.error
+                  ? "failed"
+                  : tasks.some((t) => t.status === "waiting" || t.status === "approval")
+                    ? undefined
+                    : "success")
+              : (message.error && tasks.some((t) => t.status === "failed") ? "failed" : undefined);
+        const stepObj = typeof message.stepOutput === "object" && message.stepOutput ? message.stepOutput : undefined;
+        const isWaitingOrApproval = Boolean(
+          message.delivery && !conclusion && tasks.some((t) => t.status === "waiting" || t.status === "approval"),
+        );
+        let artifact: TriggerArtifact | null = null;
+        if (stepObj) {
+          artifact = {
+            kind: "step_output",
+            step: stepObj.step,
+            label: String(stepObj.label || tasks[0]?.title || "步骤产物"),
+            text: String(stepObj.text || ""),
+            files: toTriggerArtifactFiles(stepObj.files),
+            ...(stepObj.preview ? { preview: toTriggerArtifactPreview(stepObj.preview) } : {}),
+          };
+        } else if (message.stepOutput === true) {
+          artifact = {
+            kind: "step_output",
+            label: tasks[0]?.title || "步骤产物",
+            text,
+            files: toTriggerArtifactFiles(message.files),
+            ...(message.preview ? { preview: toTriggerArtifactPreview(message.preview) } : {}),
+          };
+        } else if (conclusion === "success" && (message.hasDeliverable || message.files?.length || message.preview)) {
+          let deliverableText = "";
+          if (message.hasDeliverable && tasks[0]?.id && (await this.triggers.hasEnabledTriggersFor(profile.ownerId))) {
+            const fullTask = await emp.findTask(tasks[0].id).catch(() => undefined);
+            deliverableText = String(fullTask?.deliverable || "");
+          }
+          artifact = {
+            kind: "delivery",
+            label: tasks[0]?.title || message.preview?.title || message.files?.[0]?.name || "交付产物",
+            text: deliverableText,
+            files: toTriggerArtifactFiles(message.files),
+            ...(message.preview ? { preview: toTriggerArtifactPreview(message.preview) } : {}),
+          };
+        } else if (!isWaitingOrApproval && (message.files?.length || message.preview || message.images?.length)) {
+          const imageFiles: TriggerArtifactFile[] = (message.images || [])
+            .filter((img) => img.url || img.blobId)
+            .map((img, idx) => ({
+              name: `image-${idx + 1}`,
+              mime: String(img.mime || "image/png"),
+              size: 0,
+              url: img.url || `/api/blobs/${img.blobId}`,
+            }));
+          artifact = {
+            kind: message.delivery ? "delivery" : "attachment",
+            label: message.preview?.title || message.files?.[0]?.name || (message.images?.length ? "图片产物" : "新产物"),
+            text: "",
+            files: [...toTriggerArtifactFiles(message.files), ...imageFiles],
+            ...(message.preview ? { preview: toTriggerArtifactPreview(message.preview) } : {}),
+          };
+        }
+        const base = {
           employeeId,
           employeeName: profile.name,
           message: text,
           groupName: group?.name || "",
           groupId: group?.id,
-          taskIds: (message.tasks || []).map((task) => task.id),
-          tasks: (message.tasks || []).map((task) => ({ id: task.id, title: task.title, status: task.status })),
+          taskIds: tasks.map((task) => task.id),
+          tasks,
           delivery: Boolean(message.delivery),
           progress: Boolean(message.progress),
           stepOutput: Boolean(message.stepOutput),
           hasImages: Boolean(message.images?.length),
-          hasFiles: Boolean(message.files?.length),
+          hasFiles: Boolean(message.files?.length || stepObj?.files?.length),
+          hasPreview: Boolean(message.preview || stepObj?.preview),
+          outcome: conclusion || ("" as const),
+          artifact,
           at: message.at,
-        });
+        };
+        this.triggers.fire(profile.ownerId, { ...base, type: "employee_message" });
+        if (conclusion) {
+          this.triggers.fire(profile.ownerId, { ...base, type: "task_conclusion", delivery: true, outcome: conclusion });
+        }
+        if (artifact) {
+          this.triggers.fire(profile.ownerId, {
+            ...base,
+            type: "artifact_created",
+            message: artifactSummaryMessage(artifact, text),
+          });
+        }
       })().catch(() => {});
     });
+  }
+  /** Fallback trigger emitter for task conclusions/artifacts when no chat/group message was posted. */
+  employeeTaskEvent(employeeId: string, payload: EmployeeTaskTriggerEvent) {
+    if (this.closing) return;
+    void (async () => {
+      const emp = await this.employee.for(employeeId);
+      const profile = await emp.profile();
+      if (profile.sleeping || !profile.ownerId || this.closing) return;
+      if (payload.group) {
+        const current = await this.groups.get(payload.group.id);
+        if (!current?.users.includes(profile.ownerId) || !current.employees.some((member) => member.id === employeeId)) return;
+      }
+      const tasks = payload.taskId ? [{ id: payload.taskId, title: payload.taskTitle, status: payload.taskStatus }] : [];
+      let artifact: TriggerArtifact | null = null;
+      if (payload.stepOutput) {
+        artifact = {
+          kind: "step_output",
+          step: payload.stepOutput.step,
+          label: String(payload.stepOutput.label || payload.taskTitle || "步骤产物"),
+          text: String(payload.stepOutput.text || ""),
+          files: toTriggerArtifactFiles(payload.stepOutput.files),
+          ...(payload.stepOutput.preview ? { preview: toTriggerArtifactPreview(payload.stepOutput.preview) } : {}),
+        };
+      } else if (payload.conclusion === "success" && (payload.deliverableText?.trim() || payload.files?.length || payload.preview)) {
+        artifact = {
+          kind: "delivery",
+          label: payload.taskTitle || payload.preview?.title || payload.files?.[0]?.name || "交付产物",
+          text: String(payload.deliverableText || ""),
+          files: toTriggerArtifactFiles(payload.files),
+          ...(payload.preview ? { preview: toTriggerArtifactPreview(payload.preview) } : {}),
+        };
+      }
+      const base = {
+        employeeId,
+        employeeName: profile.name,
+        message: payload.message || "",
+        groupName: payload.group?.name || "",
+        groupId: payload.group?.id,
+        taskIds: tasks.map((task) => task.id),
+        tasks,
+        delivery: Boolean(payload.conclusion),
+        progress: Boolean(payload.stepOutput),
+        stepOutput: Boolean(payload.stepOutput),
+        hasImages: false,
+        hasFiles: Boolean(artifact?.files.length),
+        hasPreview: Boolean(artifact?.preview),
+        outcome: payload.conclusion || ("" as const),
+        artifact,
+        at: payload.at ?? Date.now(),
+      };
+      if (payload.conclusion) {
+        this.triggers.fire(profile.ownerId, { ...base, type: "task_conclusion", delivery: true, outcome: payload.conclusion });
+      }
+      if (artifact) {
+        this.triggers.fire(profile.ownerId, {
+          ...base,
+          type: "artifact_created",
+          message: artifactSummaryMessage(artifact, payload.message || ""),
+        });
+      }
+    })().catch(() => {});
   }
   emit(e: AgentEvent) {
     const redact = e.session ? (this.redactors.get(e.session) || this.runStates.get(e.session)?.redactor) : undefined;

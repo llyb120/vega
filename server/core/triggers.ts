@@ -9,23 +9,33 @@ import { httpURL, id, type Obj } from "./util";
 import {
   MAX_TRIGGER_BODY_BYTES,
   SCRIPT_MAX_CHARS,
+  TRIGGER_EVENT_TYPES,
   TriggerScriptRuntime,
+  VALID_TRIGGER_SCRIPT_EVENT_FILTERS,
   redactScriptError,
   scriptHash,
   validateScriptSource,
+  type TriggerArtifact,
+  type TriggerArtifactFile,
+  type TriggerArtifactPreview,
+  type TriggerEventType,
   type TriggerHttpHandler,
   type TriggerHttpRequest,
   type TriggerHttpResponse,
   type TriggerScriptEvent,
+  type TriggerScriptEventFilter,
   type TriggerScriptGenerateInput,
   type TriggerScriptGenerateResult,
   type TriggerScriptRunResult,
 } from "./trigger-script";
 
-const MAX_TRIGGERS = 20, MAX_PENDING = 100, MAX_IN_FLIGHT = 100, MAX_SCRIPT_META = 2000;
+const MAX_TRIGGERS = 20, MAX_PENDING = 100, MAX_IN_FLIGHT = 100, MAX_SCRIPT_META = 2000, MAX_ARTIFACT_TEXT_CHARS = 16_000;
 const SCRIPT_HTTP_MAX_RESPONSE_BYTES = 64 * 1024;
 const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 const kind = (userId: string) => "trigger:user:" + userId;
+export const TRIGGER_CONDITIONS = TRIGGER_EVENT_TYPES;
+export type TriggerCondition = TriggerEventType;
+const TRIGGER_CONDITION_SET = new Set<string>(TRIGGER_CONDITIONS);
 export type TriggerMode = "template" | "script";
 type Secret = { url: string; headers: string; body: string; script?: string; siteOrigin?: string };
 type TriggerScope = { employees: string[]; groups: string[] };
@@ -33,9 +43,10 @@ type Trigger = {
   id: string;
   name: string;
   enabled: boolean;
-  condition: "employee_message";
+  condition: TriggerCondition | "script";
   action: "http" | "script";
   mode?: TriggerMode;
+  scriptEvents?: TriggerScriptEventFilter[];
   scope?: TriggerScope;
   secret: string;
   updatedAt: number;
@@ -43,6 +54,7 @@ type Trigger = {
   lastResult?: string;
 };
 export type EmployeeMessage = {
+  type?: TriggerEventType;
   employeeId: string;
   employeeName: string;
   message: string;
@@ -55,8 +67,12 @@ export type EmployeeMessage = {
   stepOutput?: boolean;
   hasImages?: boolean;
   hasFiles?: boolean;
+  hasPreview?: boolean;
+  outcome?: "" | "success" | "failed";
+  artifact?: TriggerArtifact | null;
   at?: number;
 };
+export type TriggerEvent = EmployeeMessage;
 export type TriggerScriptGenerator = (
   userId: string,
   input: TriggerScriptGenerateInput,
@@ -101,18 +117,116 @@ function headersOf(raw: string) {
 function taskLinksOf(event: Pick<EmployeeMessage, "employeeId" | "taskIds">, siteOrigin = "") {
   return siteOrigin ? [...new Set(event.taskIds || [])].map((taskId) => `${siteOrigin}/employees/${encodeURIComponent(event.employeeId)}/tasks/${encodeURIComponent(taskId)}`).join("\n") : "";
 }
+function resolveArtifactUrl(raw: string | undefined, siteOrigin = "") {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  if (/^https?:\/\//i.test(value)) return value;
+  return siteOrigin && value.startsWith("/") ? siteOrigin + value : value;
+}
+function normalizeArtifact(artifact: TriggerArtifact | null | undefined, siteOrigin = ""): TriggerArtifact | null {
+  if (!artifact || typeof artifact !== "object") return null;
+  const kindVal = artifact.kind === "step_output" || artifact.kind === "delivery" || artifact.kind === "attachment"
+    ? artifact.kind
+    : "attachment";
+  const files: TriggerArtifactFile[] = Array.isArray(artifact.files)
+    ? artifact.files.slice(0, 32).filter((f) => f && typeof f === "object").map((f) => ({
+        name: String(f.name || "").slice(0, 256),
+        mime: String(f.mime || "application/octet-stream").slice(0, 128),
+        size: Number.isFinite(Number(f.size)) ? Math.max(0, Number(f.size)) : 0,
+        url: resolveArtifactUrl(f.url, siteOrigin),
+      }))
+    : [];
+  const rawPreview = artifact.preview;
+  const preview: TriggerArtifactPreview | undefined = rawPreview && typeof rawPreview === "object"
+    ? {
+        id: String(rawPreview.id || "").slice(0, 128),
+        title: String(rawPreview.title || "").slice(0, 256),
+        entry: String(rawPreview.entry || "index.html").slice(0, 256),
+        url: resolveArtifactUrl(rawPreview.url, siteOrigin),
+        fileCount: Number.isFinite(Number(rawPreview.fileCount)) ? Math.max(0, Number(rawPreview.fileCount)) : 0,
+        totalBytes: Number.isFinite(Number(rawPreview.totalBytes)) ? Math.max(0, Number(rawPreview.totalBytes)) : 0,
+      }
+    : undefined;
+  const rawText = String(artifact.text || "");
+  const text = rawText.length > MAX_ARTIFACT_TEXT_CHARS ? rawText.slice(0, MAX_ARTIFACT_TEXT_CHARS) : rawText;
+  return {
+    kind: kindVal,
+    ...(typeof artifact.step === "number" && Number.isFinite(artifact.step) && artifact.step > 0 ? { step: Math.trunc(artifact.step) } : {}),
+    label: String(artifact.label || "").slice(0, 256),
+    text,
+    files,
+    ...(preview ? { preview } : {}),
+  };
+}
+function artifactLinksOf(artifact: TriggerArtifact | null) {
+  if (!artifact) return "";
+  const urls: string[] = [];
+  if (artifact.preview?.url) urls.push(artifact.preview.url);
+  for (const file of artifact.files) {
+    if (file.url && !urls.includes(file.url)) urls.push(file.url);
+  }
+  return urls.join("\n");
+}
+function subscribedEventsOf(record: Pick<Trigger, "mode" | "condition" | "scriptEvents">): TriggerScriptEventFilter[] {
+  if ((record.mode || "template") === "script") {
+    const valid = Array.isArray(record.scriptEvents)
+      ? record.scriptEvents.filter((item): item is TriggerScriptEventFilter => typeof item === "string" && VALID_TRIGGER_SCRIPT_EVENT_FILTERS.has(item))
+      : [];
+    return valid.length ? [...new Set(valid)] : ["employee_message"];
+  }
+  const cond = typeof record.condition === "string" && TRIGGER_CONDITION_SET.has(record.condition)
+    ? (record.condition as TriggerCondition)
+    : "employee_message";
+  return [cond];
+}
+function matchesEventType(record: Pick<Trigger, "mode" | "condition" | "scriptEvents">, eventType: TriggerEventType): boolean {
+  const events = subscribedEventsOf(record);
+  return events.includes("*") || events.includes(eventType);
+}
+function collectUserEnabledEvents(records: Trigger[]): Set<TriggerScriptEventFilter> {
+  const next = new Set<TriggerScriptEventFilter>();
+  for (const item of records) {
+    if (!item?.enabled) continue;
+    for (const ev of subscribedEventsOf(item)) next.add(ev);
+  }
+  return next;
+}
 function bodyOf(template: string, event: EmployeeMessage, siteOrigin = "") {
+  const eventType: TriggerEventType = event.type || "employee_message";
   const taskLinks = taskLinksOf(event, siteOrigin);
-  const values: Record<string, string> = { message: event.message, employeeName: event.employeeName, employeeId: event.employeeId, groupName: event.groupName, taskLinks };
-  const text = template.replace(/\{\{(message|employeeName|employeeId|groupName|taskLinks)\}\}/g, (_, name: string) => JSON.stringify(values[name]).slice(1, -1));
+  const artifact = normalizeArtifact(event.artifact, siteOrigin);
+  const outcome = event.outcome === "success" || event.outcome === "failed" ? event.outcome : "";
+  const values: Record<string, string> = {
+    message: event.message,
+    employeeName: event.employeeName,
+    employeeId: event.employeeId,
+    groupName: event.groupName,
+    taskLinks,
+    eventType,
+    taskTitle: String(event.tasks?.[0]?.title || ""),
+    taskOutcome: outcome,
+    taskOutcomeLabel: outcome === "success" ? "成功" : outcome === "failed" ? "失败" : "",
+    artifactLabel: artifact?.label || "",
+    artifactKind: artifact?.kind || "",
+    artifactLinks: artifactLinksOf(artifact),
+  };
+  const text = template.replace(
+    /\{\{(message|employeeName|employeeId|groupName|taskLinks|eventType|taskTitle|taskOutcome|taskOutcomeLabel|artifactLabel|artifactKind|artifactLinks)\}\}/g,
+    (_, name: string) => JSON.stringify(values[name]).slice(1, -1),
+  );
   try { JSON.parse(text); } catch { throw Error("请求体必须是有效 JSON，变量须放在 JSON 字符串内"); }
   check(Buffer.byteLength(text) <= MAX_TRIGGER_BODY_BYTES, 400, "请求体超过 256 KiB");
   return text;
 }
 function buildScriptEvent(event: EmployeeMessage, siteOrigin = ""): TriggerScriptEvent {
-  const taskIds = [...new Set(event.taskIds || [])];
+  const type: TriggerEventType = event.type || "employee_message";
+  const tasks = (event.tasks || []).map((t) => ({ id: String(t.id || ""), title: String(t.title || ""), status: String(t.status || "") }));
+  const taskIds = [...new Set([...(event.taskIds || []), ...tasks.map((t) => t.id).filter(Boolean)])];
   const groupId = event.groupId || "";
+  const artifact = normalizeArtifact(event.artifact, siteOrigin);
+  const outcome = event.outcome === "success" || event.outcome === "failed" ? event.outcome : "";
   return {
+    type,
     message: event.message || "",
     employeeId: event.employeeId || "",
     employeeName: event.employeeName || "",
@@ -121,12 +235,18 @@ function buildScriptEvent(event: EmployeeMessage, siteOrigin = ""): TriggerScrip
     isGroup: Boolean(groupId),
     taskIds,
     taskLinks: taskLinksOf({ employeeId: event.employeeId || "", taskIds }, siteOrigin),
-    tasks: (event.tasks || []).map((t) => ({ id: String(t.id || ""), title: String(t.title || ""), status: String(t.status || "") })),
+    tasks,
     delivery: Boolean(event.delivery),
     progress: Boolean(event.progress),
     stepOutput: Boolean(event.stepOutput),
     hasImages: Boolean(event.hasImages),
-    hasFiles: Boolean(event.hasFiles),
+    hasFiles: Boolean(event.hasFiles || artifact?.files.length),
+    hasPreview: Boolean(event.hasPreview || artifact?.preview),
+    outcome,
+    taskId: tasks[0]?.id || taskIds[0] || "",
+    taskTitle: tasks[0]?.title || "",
+    taskStatus: tasks[0]?.status || "",
+    artifact,
     at: typeof event.at === "number" ? event.at : Date.now(),
   };
 }
@@ -261,8 +381,8 @@ export class Triggers {
   dropped = new Map<string, number>();
   scripts = new TriggerScriptRuntime();
   private scriptMeta = new Map<string, { ciphertext: string; scriptHash: string; siteOrigin: string }>();
-  private usersWithEnabledTriggers?: Set<string>;
-  private enabledUsersLoading?: Promise<Set<string>>;
+  private userEnabledEvents?: Map<string, Set<TriggerScriptEventFilter>>;
+  private enabledUsersLoading?: Promise<Map<string, Set<TriggerScriptEventFilter>>>;
   private enabledUsersEpoch = 0;
   private inFlight = 0;
   post = postTrigger;
@@ -275,35 +395,42 @@ export class Triggers {
   ) {}
   private aad(userId: string, key: string) { return "trigger:" + userId + ":" + key; }
   private scriptKey(userId: string, key: string) { return userId + ":" + key; }
-  private applyUserEnabled(userId: string, hasEnabled: boolean) {
+  private applyUserEnabled(userId: string, events: Set<TriggerScriptEventFilter>) {
     this.enabledUsersEpoch++;
-    if (!this.usersWithEnabledTriggers) return;
-    if (hasEnabled) this.usersWithEnabledTriggers.add(userId);
-    else this.usersWithEnabledTriggers.delete(userId);
+    if (!this.userEnabledEvents) return;
+    if (events.size) this.userEnabledEvents.set(userId, events);
+    else this.userEnabledEvents.delete(userId);
   }
-  private scheduleUserEnabled(userId: string, hasEnabled: boolean) {
+  private scheduleUserEnabled(userId: string, events: Set<TriggerScriptEventFilter>) {
     if (this.store.db.inTransaction) {
-      this.store.afterCommit(() => this.applyUserEnabled(userId, hasEnabled));
+      this.store.afterCommit(() => this.applyUserEnabled(userId, events));
     } else {
-      this.applyUserEnabled(userId, hasEnabled);
+      this.applyUserEnabled(userId, events);
     }
   }
-  private async ensureEnabledUsers(): Promise<Set<string>> {
-    if (this.usersWithEnabledTriggers) return this.usersWithEnabledTriggers;
+  private async ensureEnabledUsers(): Promise<Map<string, Set<TriggerScriptEventFilter>>> {
+    if (this.userEnabledEvents) return this.userEnabledEvents;
     if (!this.enabledUsersLoading) {
       const startEpoch = this.enabledUsersEpoch;
       this.enabledUsersLoading = (async () => {
         const rows = (await this.store.all("SELECT kind,data FROM objects WHERE kind LIKE ?", "trigger:user:%")) as { kind: string; data: string }[];
-        const next = new Set<string>();
+        const next = new Map<string, Set<TriggerScriptEventFilter>>();
         for (const row of rows) {
           if (!row.kind.startsWith("trigger:user:")) continue;
           try {
-            const parsed = JSON.parse(row.data);
-            if (parsed?.enabled) next.add(row.kind.slice("trigger:user:".length));
+            const parsed = JSON.parse(row.data) as Trigger;
+            if (!parsed?.enabled) continue;
+            const userId = row.kind.slice("trigger:user:".length);
+            let set = next.get(userId);
+            if (!set) {
+              set = new Set<TriggerScriptEventFilter>();
+              next.set(userId, set);
+            }
+            for (const ev of subscribedEventsOf(parsed)) set.add(ev);
           } catch {}
         }
         if (this.enabledUsersEpoch === startEpoch) {
-          this.usersWithEnabledTriggers = next;
+          this.userEnabledEvents = next;
           return next;
         }
         return next;
@@ -312,12 +439,12 @@ export class Triggers {
       });
     }
     const loaded = await this.enabledUsersLoading;
-    if (!this.usersWithEnabledTriggers) return this.ensureEnabledUsers();
+    if (!this.userEnabledEvents) return this.ensureEnabledUsers();
     return loaded;
   }
   /** Fast O(1) RAM check when hydrated; returns `undefined` prior to cold-start hydration. */
   hasEnabledTriggers(userId: string): boolean | undefined {
-    return this.usersWithEnabledTriggers?.has(userId);
+    return this.userEnabledEvents?.has(userId);
   }
   /** Cold-start-safe check of whether `userId` has at least one enabled trigger (0 DB reads once hydrated). */
   async hasEnabledTriggersFor(userId: string): Promise<boolean> {
@@ -346,7 +473,17 @@ export class Triggers {
   private async view(userId: string, record: Trigger) {
     const secret: Secret = await this.vault.openObject(record.secret, this.aad(userId, record.id));
     const { secret: _secret, ...visible } = record;
-    return { ...visible, mode: record.mode || "template", url: secret.url, body: secret.body, script: secret.script || "", hasUrl: !!secret.url, hasHeaders: secret.headers !== "{}" };
+    const mode = record.mode || "template";
+    return {
+      ...visible,
+      mode,
+      ...(mode === "script" ? { scriptEvents: subscribedEventsOf(record) } : {}),
+      url: secret.url,
+      body: secret.body,
+      script: secret.script || "",
+      hasUrl: !!secret.url,
+      hasHeaders: secret.headers !== "{}",
+    };
   }
   async list(userId: string) {
     return await Promise.all((await this.store.objects<Trigger>(kind(userId))).map((record) => this.view(userId, record)));
@@ -359,10 +496,18 @@ export class Triggers {
       const mode: TriggerMode = input.mode === undefined ? (old?.mode || "template") : (input.mode as TriggerMode);
       check(mode === "template" || mode === "script", 400, "触发方式无效");
       check(typeof input.enabled === "boolean", 400, "请选择启用或停用");
+      let condition: TriggerCondition | "script";
       if (mode === "template") {
-        check(input.condition === "employee_message" && input.action === "http", 400, "触发条件或动作无效");
+        check(typeof input.condition === "string" && TRIGGER_CONDITION_SET.has(input.condition) && input.action === "http", 400, "触发条件或动作无效");
+        condition = input.condition as TriggerCondition;
       } else {
-        check((input.condition === undefined || input.condition === "employee_message" || input.condition === "script") && (input.action === undefined || input.action === "http" || input.action === "script"), 400, "触发条件或动作无效");
+        check(
+          (input.condition === undefined || input.condition === "script" || (typeof input.condition === "string" && TRIGGER_CONDITION_SET.has(input.condition))) &&
+          (input.action === undefined || input.action === "http" || input.action === "script"),
+          400,
+          "触发条件或动作无效",
+        );
+        condition = "script";
       }
       const selected = input.scope === undefined ? old?.scope : input.scope;
       let scope: TriggerScope | undefined;
@@ -395,7 +540,18 @@ export class Triggers {
         }
         endpoint(url);
         headersOf(headers);
-        bodyOf(body, { message: '消息"\n\\', employeeName: "热心市民", employeeId: "id", groupName: "群聊" });
+        bodyOf(body, {
+          type: condition as TriggerCondition,
+          message: '消息"\n\\',
+          employeeName: "热心市民",
+          employeeId: "id",
+          groupName: "群聊",
+          tasks: [{ id: "t1", title: "示例任务", status: "done" }],
+          outcome: condition === "task_conclusion" ? "success" : "",
+          artifact: condition === "artifact_created"
+            ? { kind: "step_output", step: 1, label: "示例产物", text: "正文", files: [] }
+            : null,
+        });
       } else {
         script = validateScriptSource(input.script === undefined ? previous?.script : input.script);
         url = previous?.url || "";
@@ -411,25 +567,28 @@ export class Triggers {
       };
       const key = old?.id || id("tr");
       let compiledHash = "";
+      let scriptEvents: TriggerScriptEventFilter[] | undefined;
       if (mode === "script") {
         compiledHash = scriptHash(script);
-        await this.scripts.compile(this.scriptKey(userId, key), compiledHash, script);
+        const compiled = await this.scripts.compile(this.scriptKey(userId, key), compiledHash, script);
+        scriptEvents = compiled.events;
       }
       const record: Trigger = {
         ...old,
         id: key,
         name: input.name.trim(),
         enabled: input.enabled,
-        condition: "employee_message",
+        condition,
         action: mode === "script" ? "script" : "http",
         mode,
+        ...(mode === "script" ? { scriptEvents } : { scriptEvents: undefined }),
         scope,
         secret: await this.vault.sealObject(secret, this.aad(userId, key)),
         updatedAt: Date.now(),
       };
+      if (mode !== "script") delete record.scriptEvents;
       await this.store.save(kind(userId), key, record);
-      const anyEnabled = record.enabled || (await this.store.objects<Trigger>(kind(userId))).some((item) => item.enabled);
-      this.scheduleUserEnabled(userId, anyEnabled);
+      this.scheduleUserEnabled(userId, collectUserEnabledEvents(await this.store.objects<Trigger>(kind(userId))));
       if (mode === "script" && record.enabled) {
         this.rememberScript(userId, key, { ciphertext: record.secret, scriptHash: compiledHash, siteOrigin: secret.siteOrigin || "" });
       } else {
@@ -443,8 +602,7 @@ export class Triggers {
     await this.store.transaction(async () => {
       const record = await this.owned(userId, key);
       await this.store.save(kind(userId), key, { ...record, enabled, updatedAt: Date.now() });
-      const anyEnabled = Boolean(enabled) || (await this.store.objects<Trigger>(kind(userId))).some((item) => item.enabled);
-      this.scheduleUserEnabled(userId, anyEnabled);
+      this.scheduleUserEnabled(userId, collectUserEnabledEvents(await this.store.objects<Trigger>(kind(userId))));
     });
     if (!enabled) this.forgetScript(userId, key);
   }
@@ -452,23 +610,47 @@ export class Triggers {
     await this.store.transaction(async () => {
       await this.owned(userId, key);
       await this.store.remove(kind(userId), key);
-      const anyEnabled = (await this.store.objects<Trigger>(kind(userId))).some((item) => item.enabled);
-      this.scheduleUserEnabled(userId, anyEnabled);
+      this.scheduleUserEnabled(userId, collectUserEnabledEvents(await this.store.objects<Trigger>(kind(userId))));
     });
     this.forgetScript(userId, key);
   }
   async testScript(input: Obj, siteOrigin = ""): Promise<TriggerScriptRunResult> {
     const script = validateScriptSource(input.script);
     const raw = input.event && typeof input.event === "object" && !Array.isArray(input.event) ? (input.event as Obj) : {};
+    const type: TriggerEventType = typeof raw.type === "string" && TRIGGER_CONDITION_SET.has(raw.type)
+      ? (raw.type as TriggerEventType)
+      : "employee_message";
     const groupName = typeof raw.groupName === "string" ? raw.groupName.slice(0, 120) : "";
     const groupId = typeof raw.groupId === "string" ? raw.groupId.slice(0, 128) : (raw.isGroup ? "grp_test" : "");
+    const rawOutcome = raw.outcome === "success" || raw.outcome === "failed" ? raw.outcome : (type === "task_conclusion" ? "success" : "");
+    const defaultTaskStatus = type === "task_conclusion"
+      ? (rawOutcome === "failed" ? "failed" : "done")
+      : type === "artifact_created"
+        ? (raw.artifact?.kind === "delivery" ? "done" : "running")
+        : "done";
     const tasks = Array.isArray(raw.tasks)
       ? raw.tasks.slice(0, 20).filter((t) => t && typeof t === "object").map((t: any) => ({ id: String(t.id || ""), title: String(t.title || ""), status: String(t.status || "") }))
-      : [];
+      : (type === "task_conclusion" || type === "artifact_created"
+          ? [{ id: "task_demo", title: typeof raw.taskTitle === "string" && raw.taskTitle.trim() ? raw.taskTitle.trim().slice(0, 80) : "示例任务", status: defaultTaskStatus }]
+          : []);
     const taskIds = Array.isArray(raw.taskIds)
       ? raw.taskIds.slice(0, 20).filter((v): v is string => typeof v === "string")
       : tasks.map((t) => t.id).filter(Boolean);
+    const origin = siteOrigin ? httpURL(siteOrigin, true).origin : "";
+    let artifact: TriggerArtifact | null = null;
+    if (raw.artifact && typeof raw.artifact === "object" && !Array.isArray(raw.artifact)) {
+      artifact = normalizeArtifact(raw.artifact as TriggerArtifact, origin);
+    } else if (type === "artifact_created") {
+      artifact = normalizeArtifact({
+        kind: "step_output",
+        step: 1,
+        label: "示例步骤产物",
+        text: typeof raw.message === "string" && raw.message.trim() ? raw.message : "# 示例产物\n\n已生成阶段性报告。",
+        files: [{ name: "report.pdf", mime: "application/pdf", size: 2048, url: "/api/files/demo/report.pdf" }],
+      }, origin);
+    }
     const sample: EmployeeMessage = {
+      type,
       employeeId: typeof raw.employeeId === "string" && raw.employeeId ? raw.employeeId.slice(0, 128) : "emp_test",
       employeeName: typeof raw.employeeName === "string" && raw.employeeName ? raw.employeeName.slice(0, 80) : "热心市民小周",
       message: typeof raw.message === "string" ? raw.message.slice(0, 16000) : "",
@@ -476,14 +658,16 @@ export class Triggers {
       groupId: groupId || undefined,
       taskIds,
       tasks,
-      delivery: Boolean(raw.delivery),
-      progress: Boolean(raw.progress),
-      stepOutput: Boolean(raw.stepOutput),
+      delivery: raw.delivery !== undefined ? Boolean(raw.delivery) : (type === "task_conclusion" || artifact?.kind === "delivery"),
+      progress: raw.progress !== undefined ? Boolean(raw.progress) : (artifact?.kind === "step_output"),
+      stepOutput: raw.stepOutput !== undefined ? Boolean(raw.stepOutput) : (artifact?.kind === "step_output"),
       hasImages: Boolean(raw.hasImages),
-      hasFiles: Boolean(raw.hasFiles),
+      hasFiles: Boolean(raw.hasFiles || artifact?.files.length),
+      hasPreview: Boolean(raw.hasPreview || artifact?.preview),
+      outcome: rawOutcome,
+      artifact,
       at: typeof raw.at === "number" ? raw.at : Date.now(),
     };
-    const origin = siteOrigin ? httpURL(siteOrigin, true).origin : "";
     return await this.scripts.test(script, buildScriptEvent(sample, origin), dryRunTriggerHttp);
   }
   async generateScript(userId: string, input: Obj): Promise<TriggerScriptGenerateResult> {
@@ -499,37 +683,42 @@ export class Triggers {
     if (!userId || !employeeId) return;
     let changed = false;
     const records = await this.store.objects<Trigger>(kind(userId));
-    let anyEnabled = false;
+    const updatedRecords: Trigger[] = [];
     for (const record of records) {
       if (!record.scope?.employees?.includes(employeeId)) {
-        if (record.enabled) anyEnabled = true;
+        updatedRecords.push(record);
         continue;
       }
       changed = true;
       const employees = record.scope.employees.filter((id) => id !== employeeId);
       const groups = record.scope.groups || [];
       const enabled = employees.length > 0 || groups.length > 0 ? record.enabled : false;
-      if (enabled) anyEnabled = true;
-      await this.store.save(kind(userId), record.id, {
+      const nextRecord: Trigger = {
         ...record,
         enabled,
         scope: { employees, groups },
         updatedAt: Date.now(),
-      });
+      };
+      updatedRecords.push(nextRecord);
+      await this.store.save(kind(userId), record.id, nextRecord);
       if (!enabled) this.forgetScript(userId, record.id);
     }
-    if (changed) this.scheduleUserEnabled(userId, anyEnabled);
+    if (changed) this.scheduleUserEnabled(userId, collectUserEnabledEvents(updatedRecords));
   }
   async close() {
     this.scriptMeta.clear();
-    this.usersWithEnabledTriggers = undefined;
+    this.userEnabledEvents = undefined;
     this.enabledUsersLoading = undefined;
     this.enabledUsersEpoch++;
     await this.scripts.close();
   }
   /** Best effort after commit; never delay a chat or block earlier/later triggers. */
   fire(userId: string, event: EmployeeMessage) {
-    if (this.usersWithEnabledTriggers !== undefined && !this.usersWithEnabledTriggers.has(userId)) return;
+    const eventType: TriggerEventType = event.type || "employee_message";
+    if (this.userEnabledEvents !== undefined) {
+      const subscribed = this.userEnabledEvents.get(userId);
+      if (!subscribed || (!subscribed.has(eventType) && !subscribed.has("*"))) return;
+    }
     if (this.pending.size >= MAX_PENDING) {
       this.dropped.set(userId, Date.now());
       if (this.dropped.size > 1000) this.dropped.delete(this.dropped.keys().next().value!);
@@ -559,11 +748,18 @@ export class Triggers {
     };
   }
   private async deliver(userId: string, event: EmployeeMessage) {
+    const eventType: TriggerEventType = event.type || "employee_message";
     const enabledUsers = await this.ensureEnabledUsers();
-    if (!enabledUsers.has(userId)) return;
+    const subscribed = enabledUsers.get(userId);
+    if (!subscribed || (!subscribed.has(eventType) && !subscribed.has("*"))) return;
     const account = await this.store.one("SELECT disabled,role FROM web_users WHERE id=?", userId);
     if (!account || account.disabled || account.role === "viewer") return;
-    const entries = (await this.store.objects<Trigger>(kind(userId))).filter((item) => item.enabled && (!item.scope || item.scope.employees.includes(event.employeeId) || (!!event.groupId && item.scope.groups.includes(event.groupId))));
+    const entries = (await this.store.objects<Trigger>(kind(userId))).filter(
+      (item) =>
+        item.enabled &&
+        matchesEventType(item, eventType) &&
+        (!item.scope || item.scope.employees.includes(event.employeeId) || (!!event.groupId && item.scope.groups.includes(event.groupId))),
+    );
     await Promise.all(entries.map(async (entry) => {
       if ((entry.mode || "template") === "script") {
         const cacheKey = this.scriptKey(userId, entry.id);

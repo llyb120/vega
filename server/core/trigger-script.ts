@@ -14,7 +14,38 @@ export const SCRIPT_MAX_HTTP_CALLS = 5;
 const RPC_TIMEOUT_MS = 1000;
 const MAX_COMPILED_CACHE = 2000;
 
+export const TRIGGER_EVENT_TYPES = ["employee_message", "task_conclusion", "artifact_created"] as const;
+export type TriggerEventType = (typeof TRIGGER_EVENT_TYPES)[number];
+export type TriggerScriptEventFilter = TriggerEventType | "*";
+export const VALID_TRIGGER_SCRIPT_EVENT_FILTERS = new Set<string>([...TRIGGER_EVENT_TYPES, "*"]);
+
+export type TriggerArtifactFile = {
+  name: string;
+  mime: string;
+  size: number;
+  url: string;
+};
+
+export type TriggerArtifactPreview = {
+  id: string;
+  title: string;
+  entry: string;
+  url: string;
+  fileCount: number;
+  totalBytes: number;
+};
+
+export type TriggerArtifact = {
+  kind: "step_output" | "delivery" | "attachment";
+  step?: number;
+  label: string;
+  text: string;
+  files: TriggerArtifactFile[];
+  preview?: TriggerArtifactPreview;
+};
+
 export type TriggerScriptEvent = {
+  type: TriggerEventType;
   message: string;
   employeeId: string;
   employeeName: string;
@@ -29,6 +60,12 @@ export type TriggerScriptEvent = {
   stepOutput: boolean;
   hasImages: boolean;
   hasFiles: boolean;
+  hasPreview: boolean;
+  outcome: "" | "success" | "failed";
+  taskId: string;
+  taskTitle: string;
+  taskStatus: string;
+  artifact: TriggerArtifact | null;
   at: number;
 };
 
@@ -69,6 +106,7 @@ export type TriggerScriptRunResult = {
   requests: TriggerHttpTrace[];
   error?: string;
   cacheHit?: boolean;
+  subscribedEvents?: TriggerScriptEventFilter[];
   durationMs: number;
 };
 
@@ -115,10 +153,13 @@ const BOOTSTRAP_CODE = `(function() {
   const _define = Object.defineProperty;
   const _getProto = Object.getPrototypeOf;
   const _Map = Map;
+  const _Set = Set;
+  const _Proxy = Proxy;
   const _Promise = Promise;
   const _Error = Error;
   const _isArray = Array.isArray;
   const _AsyncFnProto = _getProto(async function(){});
+  const _VALID_EVENTS = new _Set(["employee_message", "task_conclusion", "artifact_created", "*"]);
   const _protos = [
     Object, Array, String, Number, Boolean, RegExp, Date, Math, JSON,
     Map, Set, WeakMap, WeakSet, Promise, Error, TypeError, RangeError, SyntaxError,
@@ -143,9 +184,118 @@ const BOOTSTRAP_CODE = `(function() {
     return String(msg).replace(/[\\r\\n]+/g, " ").slice(0, 180);
   }
 
+  function _normalizeEventTypes(types) {
+    const list = typeof types === "string" ? [types] : (_isArray(types) ? types : null);
+    if (!list || list.length === 0) {
+      throw new _Error("on() 第一个参数必须是事件名称或非空事件名称数组");
+    }
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const name = list[i];
+      if (typeof name !== "string" || !_VALID_EVENTS.has(name)) {
+        throw new _Error("不支持的事件类型：" + String(name).slice(0, 40) + "（支持 employee_message、task_conclusion、artifact_created、*）");
+      }
+      if (out.indexOf(name) < 0) out.push(name);
+    }
+    return out;
+  }
+
+  function _chain(list, idx, event, http) {
+    if (idx >= list.length) return _Promise.resolve();
+    return _Promise.resolve(list[idx](event, http)).then(() => _chain(list, idx + 1, event, http));
+  }
+
   return function _bind(userFn) {
     if (typeof userFn !== "function" || _getProto(userFn) !== _AsyncFnProto) {
       throw new _Error("脚本编译失败");
+    }
+
+    let _mode = "legacy";
+    let _subscribed = ["employee_message"];
+    let _subscribedSet = new _Set(_subscribed);
+    let _probeState = null;
+
+    function _probeStart() {
+      const LEGACY_SIGNAL = { __vegaLegacyProbe: true };
+      const state = { found: new _Set(), sawLegacy: false, registrationError: null, probeErr: null };
+      _probeState = state;
+      const legacyTrap = () => { state.sawLegacy = true; throw LEGACY_SIGNAL; };
+      const probeEvent = new _Proxy({}, {
+        get: legacyTrap,
+        has: legacyTrap,
+        ownKeys: legacyTrap,
+        getOwnPropertyDescriptor: legacyTrap,
+        set: legacyTrap,
+        deleteProperty: legacyTrap,
+        getPrototypeOf: legacyTrap,
+      });
+      const probeCall = function() { state.sawLegacy = true; throw LEGACY_SIGNAL; };
+      const probeHttp = function() { state.sawLegacy = true; throw LEGACY_SIGNAL; };
+      probeHttp.request = probeCall;
+      probeHttp.get = probeCall;
+      probeHttp.post = probeCall;
+      probeHttp.put = probeCall;
+      probeHttp.patch = probeCall;
+      probeHttp.delete = probeCall;
+      _freeze(probeHttp);
+      function probeOn(types, fn) {
+        if (state.sawLegacy) {
+          state.registrationError = "使用 on(...) 监听事件时，请不要在顶层直接访问 event 或调用 http，请将逻辑写在 on 回调内";
+          throw new _Error(state.registrationError);
+        }
+        let names;
+        try {
+          names = _normalizeEventTypes(types);
+        } catch (e) {
+          state.registrationError = _errMsg(e);
+          throw e;
+        }
+        if (typeof fn !== "function") {
+          state.registrationError = "on() 第二个参数必须是回调函数";
+          throw new _Error(state.registrationError);
+        }
+        for (let i = 0; i < names.length; i++) state.found.add(names[i]);
+      }
+      try {
+        const res = userFn(probeEvent, probeHttp, probeOn);
+        if (res && typeof res.then === "function") {
+          res.then(
+            () => {},
+            (e) => {
+              if (e !== LEGACY_SIGNAL && !state.probeErr) state.probeErr = e;
+            },
+          );
+        }
+      } catch (e) {
+        if (e !== LEGACY_SIGNAL) state.probeErr = e;
+      }
+    }
+
+    function _probeRead() {
+      const state = _probeState;
+      _probeState = null;
+      if (!state) return _stringify({ mode: _mode, events: _subscribed });
+      if (state.registrationError) return _stringify({ error: state.registrationError });
+      if (state.found.size > 0 && state.sawLegacy) {
+        return _stringify({ error: "使用 on(...) 监听事件时，请不要在顶层直接访问 event 或调用 http，请将逻辑写在 on 回调内" });
+      }
+      if (state.found.size > 0 && state.probeErr) {
+        return _stringify({ error: _errMsg(state.probeErr) });
+      }
+      if (state.found.size > 0) {
+        _mode = "handlers";
+        _subscribed = [];
+        _subscribedSet = new _Set();
+        for (const name of state.found) {
+          _subscribed.push(name);
+          _subscribedSet.add(name);
+        }
+        return _stringify({ mode: _mode, events: _subscribed });
+      }
+      _mode = "legacy";
+      _subscribed = ["employee_message"];
+      _subscribedSet = new _Set(_subscribed);
+      return _stringify({ mode: _mode, events: _subscribed });
     }
 
     function _makeHttp(exec) {
@@ -215,11 +365,48 @@ const BOOTSTRAP_CODE = `(function() {
 
     function _start(rawInput) {
       const { execId, event } = _parse(rawInput);
+      const eventType = (event && typeof event.type === "string" && event.type) || "employee_message";
       const exec = { id: execId, outbox: [], pending: new _Map(), nextReqId: 1, httpCount: 0, settled: false, error: null };
       _execs.set(execId, exec);
+      if (_mode === "handlers") {
+        if (!_subscribedSet.has(eventType) && !_subscribedSet.has("*")) {
+          exec.settled = true;
+          return;
+        }
+        const http = _makeHttp(exec);
+        const matched = [];
+        function runtimeOn(types, fn) {
+          const names = _normalizeEventTypes(types);
+          if (typeof fn !== "function") throw new _Error("on() 第二个参数必须是回调函数");
+          for (let i = 0; i < names.length; i++) {
+            if (names[i] === eventType || names[i] === "*") {
+              matched.push(fn);
+              break;
+            }
+          }
+        }
+        try {
+          const p = _Promise.resolve(userFn(event, http, runtimeOn)).then(() => _chain(matched, 0, event, http));
+          p.then(
+            () => { exec.settled = true; },
+            (e) => { exec.settled = true; exec.error = _errMsg(e); },
+          );
+        } catch (e) {
+          exec.settled = true;
+          exec.error = _errMsg(e);
+        }
+        return;
+      }
+      if (eventType !== "employee_message") {
+        exec.settled = true;
+        return;
+      }
       const http = _makeHttp(exec);
+      function legacyOn() {
+        throw new _Error("使用 on(...) 监听事件时，请不要在顶层直接访问 event 或调用 http，请将逻辑写在 on 回调内");
+      }
       try {
-        const p = _Promise.resolve(userFn(event, http));
+        const p = _Promise.resolve(userFn(event, http, legacyOn));
         p.then(
           () => { exec.settled = true; },
           (e) => { exec.settled = true; exec.error = _errMsg(e); },
@@ -268,6 +455,8 @@ const BOOTSTRAP_CODE = `(function() {
     }
 
     _define(globalThis, "__in", { value: "", writable: true, enumerable: false, configurable: false });
+    _define(globalThis, "__probeStart", { value: _probeStart, writable: false, enumerable: false, configurable: false });
+    _define(globalThis, "__probeRead", { value: _probeRead, writable: false, enumerable: false, configurable: false });
     _define(globalThis, "__start", { value: _start, writable: false, enumerable: false, configurable: false });
     _define(globalThis, "__resume", { value: _resume, writable: false, enumerable: false, configurable: false });
     _define(globalThis, "__snap", { value: _snap, writable: false, enumerable: false, configurable: false });
@@ -290,6 +479,8 @@ process.on("unhandledRejection", () => {});
 
 const { bootstrapCode, timeoutMs, maxCache } = workerData;
 const BOOTSTRAP_SCRIPT = new vm.Script(bootstrapCode, { filename: "trigger-bootstrap.js" });
+const PROBE_START_SCRIPT = new vm.Script("__probeStart()", { filename: "trigger-probe-start.js" });
+const PROBE_READ_SCRIPT = new vm.Script("__probeRead()", { filename: "trigger-probe-read.js" });
 const START_SCRIPT = new vm.Script("__start(__in)", { filename: "trigger-start.js" });
 const RESUME_SCRIPT = new vm.Script("__resume(__in)", { filename: "trigger-resume.js" });
 const SNAP_SCRIPT = new vm.Script("__snap(__in)", { filename: "trigger-snap.js" });
@@ -304,13 +495,25 @@ function compileEntry(source) {
     microtaskMode: "afterEvaluate",
   });
   const bind = BOOTSTRAP_SCRIPT.runInContext(ctx, { timeout: timeoutMs });
-  const userScript = new vm.Script("(async function(event, http) {\\n\\"use strict\\";\\n" + source + "\\n})", {
+  const userScript = new vm.Script("(async function(event, http, on) {\\n\\"use strict\\";\\n" + source + "\\n})", {
     filename: "trigger-script.js",
     lineOffset: -2,
   });
   const userFn = userScript.runInContext(ctx, { timeout: timeoutMs });
   bind(userFn);
-  return { ctx };
+  try {
+    PROBE_START_SCRIPT.runInContext(ctx, { timeout: timeoutMs });
+  } catch (error) {
+    if (error && error.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+      throw new Error("脚本执行超时");
+    }
+    throw error;
+  }
+  const probe = JSON.parse(PROBE_READ_SCRIPT.runInContext(ctx, { timeout: timeoutMs }));
+  if (probe && probe.error) {
+    throw new Error(probe.error);
+  }
+  return { ctx, events: Array.isArray(probe && probe.events) ? probe.events : ["employee_message"] };
 }
 
 function putCache(key, hash, entry) {
@@ -319,7 +522,7 @@ function putCache(key, hash, entry) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
   }
-  cache.set(key, { hash, ctx: entry.ctx });
+  cache.set(key, { hash, ctx: entry.ctx, events: entry.events });
 }
 
 function abortExec(execId) {
@@ -367,7 +570,7 @@ parentPort.on("message", (msg) => {
     if (op === "compile") {
       const entry = compileEntry(msg.source);
       putCache(msg.key, msg.hash, entry);
-      parentPort.postMessage({ id, value: { ok: true } });
+      parentPort.postMessage({ id, value: { ok: true, events: entry.events } });
       return;
     }
     if (op === "evict") {
@@ -382,9 +585,12 @@ parentPort.on("message", (msg) => {
     }
     if (op === "start") {
       let ctx;
+      let events = ["employee_message"];
       let cacheHit = false;
       if (msg.ephemeral) {
-        ctx = compileEntry(msg.source).ctx;
+        const compiled = compileEntry(msg.source);
+        ctx = compiled.ctx;
+        events = compiled.events;
       } else {
         let cached = cache.get(msg.key);
         if (!cached || cached.hash !== msg.hash) {
@@ -401,10 +607,11 @@ parentPort.on("message", (msg) => {
           cache.set(msg.key, cached);
         }
         ctx = cached.ctx;
+        events = cached.events || ["employee_message"];
       }
       activeExecs.set(msg.execId, ctx);
       const snap = runSlice(ctx, START_SCRIPT, JSON.stringify({ execId: msg.execId, event: msg.event }), msg.execId);
-      parentPort.postMessage({ id, value: { cacheHit, snap } });
+      parentPort.postMessage({ id, value: { cacheHit, events, snap } });
       return;
     }
     if (op === "resume") {
@@ -508,10 +715,11 @@ export class TriggerScriptRuntime {
     });
   }
 
-  async compile(key: string, hash: string, source: string): Promise<void> {
+  async compile(key: string, hash: string, source: string): Promise<{ events: TriggerScriptEventFilter[] }> {
     validateScriptSource(source);
     try {
-      await this.rpc<{ ok: true }>({ op: "compile", key, hash, source });
+      const res = await this.rpc<{ ok: true; events?: TriggerScriptEventFilter[] }>({ op: "compile", key, hash, source });
+      return { events: Array.isArray(res?.events) && res.events.length ? res.events : ["employee_message"] };
     } catch (error: any) {
       check(false, 400, "JS 脚本编译失败：" + String(error?.message || error).slice(0, 200));
     }
@@ -525,7 +733,7 @@ export class TriggerScriptRuntime {
   ): Promise<TriggerScriptRunResult | { cacheMiss: true }> {
     const started = performance.now();
     const execId = ++this.nextExecId;
-    let startRes: { cacheMiss?: true; cacheHit?: boolean; snap?: WorkerSnap };
+    let startRes: { cacheMiss?: true; cacheHit?: boolean; events?: TriggerScriptEventFilter[]; snap?: WorkerSnap };
     try {
       startRes = await this.rpc({ ...startPayload, op: "start", execId });
     } catch (error: any) {
@@ -533,6 +741,7 @@ export class TriggerScriptRuntime {
     }
     if (startRes.cacheMiss) return { cacheMiss: true };
     const cacheHit = Boolean(startRes.cacheHit);
+    const subscribedEvents = Array.isArray(startRes.events) && startRes.events.length ? startRes.events : undefined;
     const traces: TriggerHttpTrace[] = [];
     const controller = new AbortController();
     let inFlightHttp = 0;
@@ -553,6 +762,7 @@ export class TriggerScriptRuntime {
           requests: traces,
           error: "脚本运行超时",
           cacheHit,
+          ...(subscribedEvents ? { subscribedEvents } : {}),
           durationMs: +(performance.now() - started).toFixed(3),
         });
       }, wallTimeoutMs);
@@ -573,6 +783,7 @@ export class TriggerScriptRuntime {
             requests: traces,
             ...(scriptError ? { error: redactScriptError(scriptError) } : {}),
             cacheHit,
+            ...(subscribedEvents ? { subscribedEvents } : {}),
             durationMs: +(performance.now() - started).toFixed(3),
           });
         }
@@ -704,7 +915,7 @@ const WRITE_TRIGGER_SCRIPT_TOOL: Tool = {
     properties: {
       script: {
         type: "string",
-        description: "异步 JS 函数体代码（不要包外层 async function(event, http) { ... }，不要使用 markdown 代码块）。由脚本直接判断条件并通过 await http(...) / http.post(...) 发起请求。",
+        description: "异步 JS 函数体代码（不要包外层 async function(event, http, on) { ... }，不要使用 markdown 代码块）。推荐使用 on(eventName, async (e) => { ... }) 注册一个或多个事件监听，并通过 await http(...) / http.post(...) 发起请求。",
       },
       summary: {
         type: "string",
@@ -720,33 +931,47 @@ export const TRIGGER_SCRIPT_SYSTEM = [
   "你是 Vega 触发器 JS 脚本编写专家。请根据用户需求，编写一段完整的异步 JavaScript 函数体代码，同时接管「触发条件判断」和「HTTP 请求发送动作」，并调用 write_trigger_script 返回结果。",
   "",
   "【执行环境与约束】",
-  "1. 代码会被预编译为 `async function(event, http) { \"use strict\"; <你的代码> }` 在独立 V8 沙盒中并发异步执行（不阻塞其他消息或其他触发器）。",
-  "2. 直接写函数体本身，不要在外层再包 `async function(event, http) { ... }`、`export default` 或 markdown 代码围栏。",
+  "1. 代码会被预编译为 `async function(event, http, on) { \"use strict\"; <你的代码> }` 在独立 V8 沙盒中并发异步执行（不阻塞其他消息或其他触发器）。",
+  "2. 直接写函数体本身，不要在外层再包 `async function(...) { ... }`、`export default` 或 markdown 代码围栏。",
   "3. 禁止使用 `import`、`require`、`eval`、`new Function`、`fetch`、`setTimeout`、`process`、`console`；所有网络请求必须通过参数 `http` 发起。",
-  "4. 当不满足触发条件时直接 `return;` 退出（不调用 `http`）；满足条件时使用 `await http(...)` / `await http.post(...)` 发送请求。",
-  "5. 防御性编写：",
+  "4. 推荐使用 `on(eventName, async (e) => { ... })` 托管一个或多个事件（可多次调用 `on(...)` 监听不同事件，也支持传数组如 `on([\"task_conclusion\", \"artifact_created\"], async (e) => { ... })`）：",
+  "   - `\"employee_message\"`：热心市民发送任意可见消息（私聊/群聊）",
+  "   - `\"task_conclusion\"`：热心市民发送任务结论（仅推送结果，包括任务成功 `e.outcome === \"success\"` 或失败 `e.outcome === \"failed\"`）",
+  "   - `\"artifact_created\"`：有新产物生成（步骤产物、交付文档/文件、静态网页预览、附件产物等都会触发）",
+  "   - `\"*\"`：监听全部事件（按 `e.type` 区分）",
+  "   - 使用 `on(...)` 时，请把事件判断和 `await http(...)` 全部写在 `on` 回调函数内，不要在顶层直接访问 `event` 或直接调用 `http`（可在顶层定义常量与辅助函数）。",
+  "   - 若仅监听普通消息且未调用 `on(...)`，也兼容直接在顶层读取 `event` 并调用 `await http(...)`（默认仅响应 `employee_message`）。",
+  "5. 当不满足触发条件时直接 `return;` 退出（不调用 `http`）；满足条件时使用 `await http(...)` / `await http.post(...)` 发送请求。",
+  "6. 防御性编写：",
   "   - 任何 `JSON.parse(...)` 必须包在 `try { ... } catch {}` 中，绝不能对普通非 JSON 文本抛异常。",
-  "   - 对 `event.message` 等字段先做兜底（如 `const text = event.message || \"\";`）。",
+  "   - 对 `e.message`、`e.artifact`、`e.artifact?.files`、`e.artifact?.preview?.url` 等字段做好空值兜底。",
   "   - 同步计算片单次上限 50ms，正则与字符串处理保持 O(n) 高效。",
   "",
-  "【输入参数 1：event】",
-  "- event.message: string（热心市民/AI 回复的正文，纯附件或任务卡时可能为空字符串）",
-  "- event.employeeId: string（热心市民 ID）",
-  "- event.employeeName: string（热心市民名称）",
-  "- event.groupId: string（群聊 ID，私聊为空字符串）",
-  "- event.groupName: string（群聊名称，私聊为空字符串）",
-  "- event.isGroup: boolean（是否群聊消息）",
-  "- event.taskIds: string[]（关联任务 ID 列表）",
-  "- event.taskLinks: string（换行拼接的关联任务链接，无任务时为空字符串）",
-  "- event.tasks: Array<{ id: string, title: string, status: string }>（关联任务卡片）",
-  "- event.delivery: boolean（是否任务交付消息）",
-  "- event.progress: boolean（是否任务进度播报）",
-  "- event.stepOutput: boolean（是否步骤产物卡片）",
-  "- event.hasImages: boolean（是否包含图片）",
-  "- event.hasFiles: boolean（是否包含文件）",
-  "- event.at: number（消息时间戳，毫秒）",
+  "【事件对象字段（回调参数 e / 顶层 event）】",
+  "- e.type: \"employee_message\" | \"task_conclusion\" | \"artifact_created\"",
+  "- e.message: string（消息正文、结论摘要或产物说明）",
+  "- e.employeeId: string（热心市民 ID）",
+  "- e.employeeName: string（热心市民名称）",
+  "- e.groupId: string（群聊 ID，私聊为空字符串）",
+  "- e.groupName: string（群聊名称，私聊为空字符串）",
+  "- e.isGroup: boolean（是否群聊消息）",
+  "- e.taskId: string（主关联任务 ID，无任务时为空字符串）",
+  "- e.taskTitle: string（主关联任务标题，无任务时为空字符串）",
+  "- e.taskStatus: string（主关联任务状态，如 \"done\" / \"failed\" / \"waiting\" / \"running\"）",
+  "- e.taskIds: string[]（关联任务 ID 列表）",
+  "- e.taskLinks: string（换行拼接的关联任务链接，无任务时为空字符串）",
+  "- e.tasks: Array<{ id: string, title: string, status: string }>（关联任务卡片）",
+  "- e.outcome: \"\" | \"success\" | \"failed\"（在 task_conclusion 事件中为 \"success\" 或 \"failed\"）",
+  "- e.artifact: { kind: \"step_output\" | \"delivery\" | \"attachment\", step?: number, label: string, text: string, files: Array<{ name: string, mime: string, size: number, url: string }>, preview?: { id: string, title: string, entry: string, url: string, fileCount: number, totalBytes: number } } | null（有产物时非空）",
+  "- e.delivery: boolean（是否任务交付消息）",
+  "- e.progress: boolean（是否任务进度播报）",
+  "- e.stepOutput: boolean（是否步骤产物卡片）",
+  "- e.hasImages: boolean（是否包含图片）",
+  "- e.hasFiles: boolean（是否包含文件）",
+  "- e.hasPreview: boolean（是否包含静态网页预览）",
+  "- e.at: number（消息时间戳，毫秒）",
   "",
-  "【输入参数 2：http（内置公网 HTTP 客户端，单次最多 5 次请求）】",
+  "【内置公网 HTTP 客户端：http（单次最多 5 次请求）】",
   "- `await http(url, options?)` 或 `await http({ url, method?, headers?, body?, timeoutMs? })`",
   "- `await http.post(url, body, options?)`（`body` 为对象时自动 JSON 序列化并设置 `Content-Type: application/json`）",
   "- `await http.get(url, options?)`、`http.put(url, body, options?)`、`http.patch(url, body, options?)`、`http.delete(url, options?)`",
@@ -789,6 +1014,7 @@ function extractGeneratedScript(reply: Message): { script: string; summary: stri
 
 const VALIDATION_SAMPLES: TriggerScriptEvent[] = [
   {
+    type: "employee_message",
     message: "普通聊天回复，不包含特殊标记",
     employeeId: "emp_sample",
     employeeName: "热心市民",
@@ -803,9 +1029,16 @@ const VALIDATION_SAMPLES: TriggerScriptEvent[] = [
     stepOutput: false,
     hasImages: false,
     hasFiles: false,
+    hasPreview: false,
+    outcome: "",
+    taskId: "",
+    taskTitle: "",
+    taskStatus: "",
+    artifact: null,
     at: 1700000000000,
   },
   {
+    type: "employee_message",
     message: "",
     employeeId: "emp_sample",
     employeeName: "热心市民",
@@ -820,6 +1053,120 @@ const VALIDATION_SAMPLES: TriggerScriptEvent[] = [
     stepOutput: false,
     hasImages: false,
     hasFiles: false,
+    hasPreview: false,
+    outcome: "success",
+    taskId: "t1",
+    taskTitle: "示例任务",
+    taskStatus: "done",
+    artifact: null,
+    at: 1700000000000,
+  },
+  {
+    type: "task_conclusion",
+    message: "**已交付**\n\n示例任务已完成，所有检查通过。",
+    employeeId: "emp_sample",
+    employeeName: "热心市民",
+    groupId: "",
+    groupName: "",
+    isGroup: false,
+    taskIds: ["t1"],
+    taskLinks: "https://example.com/employees/emp_sample/tasks/t1",
+    tasks: [{ id: "t1", title: "示例任务", status: "done" }],
+    delivery: true,
+    progress: false,
+    stepOutput: false,
+    hasImages: false,
+    hasFiles: false,
+    hasPreview: false,
+    outcome: "success",
+    taskId: "t1",
+    taskTitle: "示例任务",
+    taskStatus: "done",
+    artifact: null,
+    at: 1700000000000,
+  },
+  {
+    type: "task_conclusion",
+    message: "**需要你处理**\n\n自动恢复已达上限（恢复次数用尽）：接口超时",
+    employeeId: "emp_sample",
+    employeeName: "热心市民",
+    groupId: "grp_sample",
+    groupName: "示例群聊",
+    isGroup: true,
+    taskIds: ["t2"],
+    taskLinks: "https://example.com/employees/emp_sample/tasks/t2",
+    tasks: [{ id: "t2", title: "巡检任务", status: "waiting" }],
+    delivery: true,
+    progress: false,
+    stepOutput: false,
+    hasImages: false,
+    hasFiles: false,
+    hasPreview: false,
+    outcome: "failed",
+    taskId: "t2",
+    taskTitle: "巡检任务",
+    taskStatus: "waiting",
+    artifact: null,
+    at: 1700000000000,
+  },
+  {
+    type: "artifact_created",
+    message: "步骤产物（第 1 步：生成调研报告）",
+    employeeId: "emp_sample",
+    employeeName: "热心市民",
+    groupId: "",
+    groupName: "",
+    isGroup: false,
+    taskIds: ["t1"],
+    taskLinks: "https://example.com/employees/emp_sample/tasks/t1",
+    tasks: [{ id: "t1", title: "示例任务", status: "running" }],
+    delivery: false,
+    progress: true,
+    stepOutput: true,
+    hasImages: false,
+    hasFiles: true,
+    hasPreview: true,
+    outcome: "",
+    taskId: "t1",
+    taskTitle: "示例任务",
+    taskStatus: "running",
+    artifact: {
+      kind: "step_output",
+      step: 1,
+      label: "生成调研报告",
+      text: "# 调研报告\n\n核心结论已完成。",
+      files: [{ name: "report.pdf", mime: "application/pdf", size: 1024, url: "https://example.com/api/files/report.pdf" }],
+      preview: { id: "pv-sample", title: "报告预览", entry: "index.html", url: "https://example.com/preview/pv-sample/", fileCount: 3, totalBytes: 4096 },
+    },
+    at: 1700000000000,
+  },
+  {
+    type: "artifact_created",
+    message: "**已交付**\n\n完整交付物见任务详情。",
+    employeeId: "emp_sample",
+    employeeName: "热心市民",
+    groupId: "",
+    groupName: "",
+    isGroup: false,
+    taskIds: ["t1"],
+    taskLinks: "https://example.com/employees/emp_sample/tasks/t1",
+    tasks: [{ id: "t1", title: "示例任务", status: "done" }],
+    delivery: true,
+    progress: false,
+    stepOutput: false,
+    hasImages: false,
+    hasFiles: false,
+    hasPreview: false,
+    outcome: "success",
+    taskId: "t1",
+    taskTitle: "示例任务",
+    taskStatus: "done",
+    artifact: {
+      kind: "delivery",
+      label: "示例任务",
+      text: "# 最终报告\n\n无附件和预览的纯文档交付物。",
+      files: [],
+    },
     at: 1700000000000,
   },
 ];

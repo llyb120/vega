@@ -887,6 +887,20 @@ export function workSlot(start: string, end: string, now: number) {
     next = beijingTimestamp(p.year, p.month, p.day + 1, hour, minute);
   return next;
 }
+export type EmployeeTaskTriggerEvent = {
+  group?: { id: string; name: string };
+  message: string;
+  taskId: string;
+  taskTitle: string;
+  taskStatus: string;
+  conclusion?: "success" | "failed";
+  stepOutput?: { step: number; label: string; text?: string; files?: FileRef[]; preview?: PreviewRef };
+  deliverableText?: string;
+  files?: FileRef[];
+  preview?: PreviewRef;
+  at?: number;
+};
+
 export type EmployeeRuntime = {
   run: (session: string, text: string, signal?: AbortSignal, input?: Message["taskInput"], attach?: Pick<Message, "images" | "files">) => Promise<void | TaskSuspension>;
   cancel: (session: string) => void;
@@ -903,6 +917,8 @@ export type EmployeeRuntime = {
   holdTaskCleanup?: (taskId: string) => Promise<() => void>;
   emit: (type: string, data?: any, session?: string) => void;
   message?: (employeeId: string, sessionId: string, message: Message) => void;
+  /** Fallback trigger event when a task conclusion/artifact commits without posting a chat/group message. */
+  taskEvent?: (employeeId: string, event: EmployeeTaskTriggerEvent) => void;
   onSleepChanged?: (employeeId: string, sleeping: boolean) => void;
   config: () => Obj | Promise<Obj>;
   isolated?: boolean;
@@ -1380,15 +1396,16 @@ export class Employee {
    * A task notice (tellUser progress, delivery, question) goes where the task came from: the group chat for a task
    * started there (`wake` lets the group hand the turn on), else this employee's own chat.
    */
-  async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean) {
+  async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean): Promise<boolean> {
     if (!(group && await this.runtime.groups?.post(group, this.employeeId, message, wake))) {
-      if (!chatSession) return;
+      if (!chatSession) return false;
       const saved = await this.store.append(chatSession, message);
       this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
       // Session-scoped signal so other open chats refresh without waiting for employee_changed.
       this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", undefined, chatSession));
     }
     this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
+    return true;
   }
   /** The employee owning a task, if any. */
   async forTask(id: string): Promise<Employee | undefined> {
@@ -2029,6 +2046,7 @@ export class Employee {
     delete recovery.stalled;
     delete recovery.evidence;
     delete recovery.waitClient;
+    delete recovery.exhausted;
     recovery.kind = kind;
     recovery.lastAt = now;
     recovery.reason = clip(String(reason), 2000);
@@ -2048,6 +2066,7 @@ export class Employee {
       recovery.attempts = recovery.restartAttempts;
       recovery.startedAt ||= now;
       if (recovery.restartAttempts > RESTART_RECOVERY_LIMIT) {
+        recovery.exhausted = true;
         t.status = "waiting";
         t.nextCheckAt = 0;
         t.settlePreferred = true;
@@ -2073,6 +2092,7 @@ export class Employee {
     recovery.startedAt = faultStartedAt;
     const expired = now - faultStartedAt > FAULT_RECOVERY_WINDOW_MS;
     if (recovery.faultAttempts > FAULT_RECOVERY_LIMIT || expired) {
+      recovery.exhausted = true;
       t.status = "waiting";
       t.nextCheckAt = 0;
       t.settlePreferred = true;
@@ -2517,9 +2537,10 @@ export class Employee {
           }
         }
       }
+      const heading = task.group ? "需要处理" : "需要你处理";
+      const body = String(task.waiting || "需要处理。");
+      let posted = false;
       if (state.chatSession || task.group) {
-        const heading = task.group ? "需要处理" : "需要你处理";
-        const body = String(task.waiting || "需要处理。");
         const quote = !task.group && task.chatSource?.session === state.chatSession && await this.store.message(state.chatSession!, task.chatSource.seq)
           ? await this.store.quote(state.chatSession!, task.chatSource.seq)
           : undefined;
@@ -2528,9 +2549,21 @@ export class Employee {
           text: "**" + heading + "**\n\n" + body,
           quote,
           delivery: true,
+          conclusion: "failed",
           tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
         };
-        await this.toChat(state.chatSession, task.group, message, true);
+        posted = await this.toChat(state.chatSession, task.group, message, true);
+      }
+      if (!posted) {
+        this.runtime.taskEvent?.(this.employeeId, {
+          group: task.group ? { id: task.group.groupId, name: task.group.name } : undefined,
+          message: "**" + heading + "**\n\n" + body,
+          taskId: task.id,
+          taskTitle: task.title || task.text.slice(0, 80),
+          taskStatus: task.status,
+          conclusion: "failed",
+          at: Date.now(),
+        });
       }
     }
   }
@@ -3354,10 +3387,24 @@ export class Employee {
             }
             const artifact = { step: staged.step, label, text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
             outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: now });
+            let posted = false;
             if (chatSession || t.group) {
               const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
               // The artifact and its source-chat card must commit together.
-              await this.toChat(chatSession, t.group, { role: "assistant", text: content, quote, progress: true, stepOutput: artifact, tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: content, quote, progress: true, stepOutput: artifact, tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+            }
+            if (!posted) {
+              const taskId = t.id, taskTitle = t.title || t.text.slice(0, 80), taskStatus = t.status;
+              const groupInfo = t.group ? { id: t.group.groupId, name: t.group.name } : undefined;
+              this.store.afterCommit(() => this.runtime.taskEvent?.(this.employeeId, {
+                group: groupInfo,
+                message: content,
+                taskId,
+                taskTitle,
+                taskStatus,
+                stepOutput: artifact,
+                at: now,
+              }));
             }
             stagedCommitted = true;
           }
@@ -7327,6 +7374,9 @@ export class Employee {
         }
       }
       const delivered = (task?.status === "done" && !task?.silent) || repeatDelivered;
+      const failedConclusion = Boolean(task && !delivered && (task.status === "failed" || (task.status === "waiting" && task.recovery?.exhausted)));
+      const conclusion: "success" | "failed" | undefined = delivered ? "success" : failedConclusion ? "failed" : undefined;
+      let posted = false;
       if ((postProfile.chatSession || task?.group) && task && (delivered || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.
@@ -7348,6 +7398,8 @@ export class Employee {
           text: "**" + heading + "**\n\n" + body,
           quote,
           delivery: true,
+          ...(conclusion ? { conclusion } : {}),
+          ...(delivered && task.deliverable?.trim() ? { hasDeliverable: true } : {}),
           ...(assistImages.length ? { images: assistImages } : {}),
           ...(delivered && task.deliverableFiles?.length ? { files: task.deliverableFiles } : {}),
           ...(delivered && task.preview ? { preview: task.preview } : {}),
@@ -7361,7 +7413,24 @@ export class Employee {
           ],
         };
         // In a group, a result or a question goes back to whoever asked (see Groups.post).
-        await this.toChat(postProfile.chatSession, task.group, message, true);
+        posted = await this.toChat(postProfile.chatSession, task.group, message, true);
+      }
+      if (!posted && task && conclusion) {
+        const fallbackBody = delivered
+          ? String(task.summary || task.result || "已完成，详情见任务。")
+          : String(task.waiting || task.result || "任务失败。");
+        this.runtime.taskEvent?.(this.employeeId, {
+          group: task.group ? { id: task.group.groupId, name: task.group.name } : undefined,
+          message: fallbackBody,
+          taskId: task.id,
+          taskTitle: task.title || task.text.slice(0, 80),
+          taskStatus: task.status,
+          conclusion,
+          ...(delivered && task.deliverable?.trim() ? { deliverableText: task.deliverable } : {}),
+          ...(delivered && task.deliverableFiles?.length ? { files: task.deliverableFiles } : {}),
+          ...(delivered && task.preview ? { preview: task.preview } : {}),
+          at: Date.now(),
+        });
       }
     }
   }

@@ -266,9 +266,13 @@ test("the trigger settings route and form are available to personal settings", (
   const settings = readFileSync("web/src/SettingsView.vue", "utf8"), component = readFileSync("web/src/TriggerSettings.vue", "utf8");
   assert.match(settings, /TRIGGERS.*触发器/);
   assert.match(component, /热心市民发送消息/);
+  assert.match(component, /热心市民发送任务结论/);
+  assert.match(component, /有新产物生成/);
   assert.match(component, /调用接口（POST JSON）/);
   assert.match(component, /\{\{message\}\}/);
   assert.match(component, /JS 脚本（接管条件与动作）/);
+  assert.match(component, /on\("task_conclusion"/);
+  assert.match(component, /on\("artifact_created"/);
   assert.match(component, /一键编写脚本/);
 });
 
@@ -360,13 +364,15 @@ test("async JS script triggers take over condition and HTTP actions with precomp
     engine.triggers.scripts.evict(cacheKey);
     const mockHttp = async () => ({ ok: true, status: 200, headers: {}, text: "{}" });
     const cold = await engine.triggers.scripts.run(cacheKey, "h1", {
-      message: "【告警】cold", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
-      taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, at: 1,
+      type: "employee_message", message: "【告警】cold", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
+      taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, hasPreview: false,
+      outcome: "", taskId: "", taskTitle: "", taskStatus: "", artifact: null, at: 1,
     }, mockHttp, script);
     assert(!("cacheMiss" in cold) && cold.ok && cold.httpCount === 1 && cold.cacheHit === false);
     const warm = await engine.triggers.scripts.run(cacheKey, "h1", {
-      message: "【告警】warm", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
-      taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, at: 2,
+      type: "employee_message", message: "【告警】warm", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
+      taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, hasPreview: false,
+      outcome: "", taskId: "", taskTitle: "", taskStatus: "", artifact: null, at: 2,
     }, mockHttp);
     assert(!("cacheMiss" in warm) && warm.ok && warm.httpCount === 1 && warm.cacheHit === true);
   } finally { await close(); }
@@ -538,5 +544,421 @@ test("one-click script generation calls the coding model and auto-repairs invali
       provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { light: { limit: { context: 128000, output: 8192 } } } } },
     });
     await assert.rejects(triggersApi(engine.triggers, alice, "POST", ["generate-script"], { prompt: "test" }), /编码模型/);
+  } finally { await close(); }
+});
+
+test("webhook conditions task_conclusion and artifact_created accurately distinguish conclusions (success/failure) and new artifacts", async () => {
+  const { engine, close } = await fixture();
+  try {
+    const emp = await engine.employee.for((await engine.employee.create({ name: "热心市民小牛" }, alice.id)).id);
+    const chat = await emp.chat(alice.id);
+
+    await triggersApi(engine.triggers, alice, "POST", [], {
+      name: "仅推送任务结论",
+      condition: "task_conclusion",
+      action: "http",
+      enabled: true,
+      url: "https://example.com/conclusion",
+      headers: "{}",
+      body: JSON.stringify({
+        eventType: "{{eventType}}",
+        taskTitle: "{{taskTitle}}",
+        outcome: "{{taskOutcome}}",
+        outcomeLabel: "{{taskOutcomeLabel}}",
+        message: "{{message}}",
+        taskLinks: "{{taskLinks}}",
+      }),
+    }, "https://vega.example");
+
+    await triggersApi(engine.triggers, alice, "POST", [], {
+      name: "新产物推送",
+      condition: "artifact_created",
+      action: "http",
+      enabled: true,
+      url: "https://example.com/artifact",
+      headers: "{}",
+      body: JSON.stringify({
+        eventType: "{{eventType}}",
+        artifactKind: "{{artifactKind}}",
+        artifactLabel: "{{artifactLabel}}",
+        artifactLinks: "{{artifactLinks}}",
+        message: "{{message}}",
+        taskLinks: "{{taskLinks}}",
+      }),
+    }, "https://vega.example");
+
+    const conclusions: any[] = [];
+    const artifacts: any[] = [];
+    engine.triggers.post = async (url, _headers, body) => {
+      if (url.endsWith("/conclusion")) conclusions.push(JSON.parse(body));
+      else if (url.endsWith("/artifact")) artifacts.push(JSON.parse(body));
+    };
+
+    // 1. Plain chat, progress update, mid-task waiting (even with assist images) and approval must NOT trigger either condition.
+    await emp.toChat(chat.id, undefined, { role: "assistant", text: "普通私聊回复" }, false);
+    await emp.toChat(chat.id, undefined, { role: "assistant", text: "阶段进展播报", progress: true }, false);
+    await emp.toChat(chat.id, undefined, {
+      role: "assistant",
+      text: "**需要你处理**\n\n请提供登录验证码",
+      delivery: true,
+      images: [{ mime: "image/jpeg", url: "/api/files/captcha.jpg" }],
+      tasks: [{ id: "t_wait", title: "等待中任务", status: "waiting" }],
+    }, false);
+    await emp.toChat(chat.id, undefined, {
+      role: "assistant",
+      text: "**需要你处理**\n\n请确认是否执行删除操作",
+      delivery: true,
+      tasks: [{ id: "t_app", title: "审批中任务", status: "approval" }],
+    }, false);
+    await sleep(60);
+    await Promise.allSettled([...engine.triggers.pending]);
+    assert.equal(conclusions.length, 0, "chat, progress, waiting and approval must not fire task_conclusion");
+    assert.equal(artifacts.length, 0, "chat, progress and waiting assist screenshots must not fire artifact_created");
+
+    // 2. Real task run producing a stepOutput mid-task, then completing with pure evidence (no final deliverable/files/preview).
+    const plan = [
+      { content: "撰写调研报告", status: "completed" },
+      { content: "核对并收口", status: "in_progress" },
+    ];
+    let phase = 0;
+    engine.providers.chat = (async () => {
+      phase++;
+      if (phase === 1) {
+        return {
+          role: "assistant",
+          model: "fixture/model",
+          calls: [{ id: "c1", name: "task_progress", arguments: { message: "报告已产出", plan, stepOutput: { step: 1, text: "# 调研报告\n\n核心发现已整理完成。" } } }],
+        };
+      }
+      if (phase === 2) {
+        return {
+          role: "assistant",
+          model: "fixture/model",
+          calls: [{ id: "c2", name: "task_progress", arguments: { message: "收尾检查", plan: [plan[0], { ...plan[1], status: "completed" }] } }],
+        };
+      }
+      return {
+        role: "assistant",
+        model: "fixture/model",
+        calls: [{ id: "c3", name: "task_complete", arguments: { evidence: "所有核对通过。", summary: "调研任务顺利完成。" } }],
+      };
+    }) as any;
+
+    const created = await emp.execute("", { action: "add", kind: "todo", text: "完成调研并核对" });
+    await emp.update((state) => { state.tasks[0].status = "running"; });
+    emp.busy.set(created.value.id, { computer: false, session: "" });
+    await emp.run(emp.task(await emp.state(), created.value.id));
+    await until(() => conclusions.length === 1 && artifacts.length === 1);
+    await Promise.allSettled([...engine.triggers.pending]);
+
+    assert.equal(artifacts[0].eventType, "artifact_created");
+    assert.equal(artifacts[0].artifactKind, "step_output");
+    assert.equal(artifacts[0].artifactLabel, "撰写调研报告");
+    assert.match(artifacts[0].message, /步骤产物（第 1 步：撰写调研报告）/);
+    assert.equal(artifacts[0].taskLinks, `https://vega.example/employees/${emp.employeeId}/tasks/${created.value.id}`);
+
+    assert.equal(conclusions[0].eventType, "task_conclusion");
+    assert.equal(conclusions[0].outcome, "success");
+    assert.equal(conclusions[0].outcomeLabel, "成功");
+    assert.match(conclusions[0].message, /已交付/);
+    assert.match(conclusions[0].message, /调研任务顺利完成/);
+    assert.equal(conclusions[0].taskLinks, `https://vega.example/employees/${emp.employeeId}/tasks/${created.value.id}`);
+
+    // 3. Successful delivery WITH files & preview triggers BOTH task_conclusion (success) and artifact_created (delivery with resolved links).
+    await emp.toChat(chat.id, undefined, {
+      role: "assistant",
+      text: "**已交付**\n\n构建包和静态预览已生成。",
+      delivery: true,
+      conclusion: "success",
+      files: [{ name: "bundle.zip", mime: "application/zip", size: 4096, url: "/api/files/del/bundle.zip" }],
+      preview: { id: "pv-1", title: "演示页面", entry: "index.html", url: "/preview/pv-1/", fileCount: 2, totalBytes: 1024, createdAt: Date.now() },
+      tasks: [{ id: "t_del", title: "前端发布", status: "done" }],
+    }, false);
+    await until(() => conclusions.length === 2 && artifacts.length === 2);
+    assert.equal(conclusions[1].outcome, "success");
+    assert.equal(conclusions[1].taskTitle, "前端发布");
+    assert.equal(artifacts[1].artifactKind, "delivery");
+    assert.equal(artifacts[1].artifactLabel, "前端发布");
+    assert.equal(artifacts[1].artifactLinks, "https://vega.example/preview/pv-1/\nhttps://vega.example/api/files/del/bundle.zip");
+
+    // 4. Task failure via exhausted auto-recovery fires task_conclusion (outcome: "failed") and NOT artifact_created.
+    const failing = await emp.execute("", { action: "add", kind: "todo", text: "必定失败的排查任务" });
+    await emp.update((state) => {
+      const target = state.tasks.find((item) => item.id === failing.value.id)!;
+      target.status = "running";
+      target.recovery = { attempts: 3, faultAttempts: 3, faultStartedAt: Date.now(), startedAt: Date.now(), kind: "fault", reason: "prior err" };
+    });
+    engine.providers.chat = (async () => { throw Error("上游模型不可用"); }) as any;
+    emp.busy.set(failing.value.id, { computer: false, session: "" });
+    await emp.run(emp.task(await emp.state(), failing.value.id));
+    await until(() => conclusions.length === 3);
+    await Promise.allSettled([...engine.triggers.pending]);
+    assert.equal(conclusions[2].outcome, "failed");
+    assert.equal(conclusions[2].outcomeLabel, "失败");
+    assert.match(conclusions[2].message, /自动恢复已达上限/);
+    assert.equal(artifacts.length, 2, "failed task conclusion must not fire artifact_created");
+
+    // 5. Direct failed status delivery message also triggers task_conclusion (failed).
+    await emp.toChat(chat.id, undefined, {
+      role: "assistant",
+      text: "执行失败：远程服务超时",
+      delivery: true,
+      tasks: [{ id: "t_fail", title: "远程同步", status: "failed" }],
+    }, false);
+    await until(() => conclusions.length === 4);
+    assert.equal(conclusions[3].outcome, "failed");
+    assert.equal(conclusions[3].taskTitle, "远程同步");
+    assert.equal(artifacts.length, 2);
+
+    // 6. Headless employee (no chatSession, no group) still fires task_conclusion via taskEvent fallback.
+    const headless = await engine.employee.for((await engine.employee.create({ name: "无会话市民" }, alice.id)).id);
+    const headlessTask = await headless.execute("", { action: "add", kind: "todo", text: "后台静默交付任务" });
+    await headless.update((state) => { state.tasks[0].status = "running"; });
+    engine.providers.chat = (async () => ({
+      role: "assistant",
+      model: "fixture/model",
+      calls: [{ id: "ch1", name: "task_complete", arguments: { evidence: "后台执行完毕。", summary: "后台任务已完成。" } }],
+    })) as any;
+    headless.busy.set(headlessTask.value.id, { computer: false, session: "" });
+    await headless.run(headless.task(await headless.state(), headlessTask.value.id));
+    await until(() => conclusions.length === 5);
+    assert.equal(conclusions[4].outcome, "success");
+    assert.match(conclusions[4].message, /后台任务已完成/);
+  } finally { await close(); }
+});
+
+test("JS script triggers support on(event, handler) multi-event hosting, validation, concurrency, and legacy isolation", async () => {
+  const { store, engine, close } = await fixture();
+  try {
+    // Compile-time validation rejects invalid event names, non-function handlers, and mixing top-level event/http with on().
+    await assert.rejects(
+      triggersApi(engine.triggers, alice, "POST", [], { name: "bad1", mode: "script", enabled: true, script: `on("not_real", () => {});` }),
+      /不支持的事件类型/,
+    );
+    await assert.rejects(
+      triggersApi(engine.triggers, alice, "POST", [], { name: "bad2", mode: "script", enabled: true, script: `on("task_conclusion", 123);` }),
+      /回调函数/,
+    );
+    await assert.rejects(
+      triggersApi(engine.triggers, alice, "POST", [], { name: "bad3", mode: "script", enabled: true, script: `on("task_conclusion", () => {}); await http.post("https://example.com/x", {});` }),
+      /不要在顶层/,
+    );
+
+    // 1. Multi-event script hosting BOTH task_conclusion and artifact_created with a shared helper closing over http.
+    const multiScript = `
+      const URL = "https://example.com/multi";
+      const send = (payload) => http.post(URL, payload);
+
+      on("task_conclusion", async (e) => {
+        await send({
+          kind: "conclusion",
+          type: e.type,
+          outcome: e.outcome,
+          taskId: e.taskId,
+          taskTitle: e.taskTitle,
+          message: e.message,
+          links: e.taskLinks,
+        });
+      });
+
+      on("artifact_created", async (e) => {
+        await send({
+          kind: "artifact",
+          type: e.type,
+          artifactKind: e.artifact?.kind || "",
+          label: e.artifact?.label || "",
+          step: e.artifact?.step || 0,
+          previewUrl: e.artifact?.preview?.url || "",
+          fileUrls: (e.artifact?.files || []).map((f) => f.url),
+        });
+      });
+    `;
+
+    // 2. Legacy top-level script (no on()) saved alongside to prove it NEVER double-fires on task_conclusion / artifact_created.
+    const legacyScript = `
+      await http.post("https://example.com/legacy", { type: event.type, msg: event.message });
+    `;
+
+    // 3. Array subscription + sync arrow returning promise + wildcard listener + multiple listeners on same event.
+    const arrayScript = `
+      on(["task_conclusion", "artifact_created"], (e) => http.post("https://example.com/array", { type: e.type, outcome: e.outcome }));
+      on("task_conclusion", async (e) => {
+        await http.post("https://example.com/second", { outcome: e.outcome });
+      });
+    `;
+
+    const multiSaved = await triggersApi(engine.triggers, alice, "POST", [], {
+      name: "多事件托管",
+      mode: "script",
+      enabled: true,
+      script: multiScript,
+    }, "https://vega.example") as any;
+    assert.deepEqual(multiSaved.trigger.scriptEvents, ["task_conclusion", "artifact_created"]);
+
+    const legacySaved = await triggersApi(engine.triggers, alice, "POST", [], {
+      name: "旧版消息脚本",
+      mode: "script",
+      enabled: true,
+      script: legacyScript,
+    }, "https://vega.example") as any;
+    assert.deepEqual(legacySaved.trigger.scriptEvents, ["employee_message"]);
+
+    const arraySaved = await triggersApi(engine.triggers, alice, "POST", [], {
+      name: "数组与多监听脚本",
+      mode: "script",
+      enabled: true,
+      script: arrayScript,
+    }, "https://vega.example") as any;
+    assert.deepEqual(arraySaved.trigger.scriptEvents, ["task_conclusion", "artifact_created"]);
+
+    const hits: { url: string; body: any }[] = [];
+    engine.triggers.request = async (req) => {
+      hits.push({ url: req.url, body: req.body ? JSON.parse(req.body) : undefined });
+      return { ok: true, status: 200, headers: {}, text: '{"ok":true}' };
+    };
+
+    let decrypts = 0;
+    const origOpen = engine.vault.openObject.bind(engine.vault);
+    engine.vault.openObject = (async (...args: Parameters<typeof origOpen>) => {
+      decrypts++;
+      return await origOpen(...args);
+    }) as any;
+
+    const emp = await engine.employee.for((await engine.employee.create({ name: "热心市民小周" }, alice.id)).id);
+    const chat = await emp.chat(alice.id);
+
+    // Plain chat message: ONLY legacy script triggers (once); multiScript and arrayScript are skipped completely!
+    await emp.toChat(chat.id, undefined, { role: "assistant", text: "普通你好" }, false);
+    await until(() => hits.length === 1);
+    await Promise.allSettled([...engine.triggers.pending]);
+    assert.equal(hits[0].url, "https://example.com/legacy");
+    assert.equal(hits[0].body.type, "employee_message");
+    assert.equal(decrypts, 0, "precompiled cache avoids vault opens");
+
+    // Step output card: legacy fires ONCE (employee_message), multi fires ONCE (artifact), array fires ONCE (artifact_created).
+    await emp.toChat(chat.id, undefined, {
+      role: "assistant",
+      text: "步骤一完成",
+      progress: true,
+      stepOutput: {
+        step: 1,
+        label: "接口方案文档",
+        text: "# 方案\n\n已完成。",
+        files: [{ name: "spec.pdf", mime: "application/pdf", size: 512, url: "/api/files/s/spec.pdf" }],
+        preview: { id: "pv-s1", title: "架构图", entry: "index.html", url: "/preview/pv-s1/", fileCount: 1, totalBytes: 256, createdAt: Date.now() },
+      },
+      tasks: [{ id: "t1", title: "需求设计", status: "running" }],
+    }, false);
+    await until(() => hits.length === 4);
+    await Promise.allSettled([...engine.triggers.pending]);
+    const stepBatch = hits.slice(1);
+    assert.equal(stepBatch.filter((h) => h.url.endsWith("/legacy")).length, 1, "legacy script must fire only once on employee_message");
+    const multiArt = stepBatch.find((h) => h.url.endsWith("/multi"))!;
+    assert.equal(multiArt.body.kind, "artifact");
+    assert.equal(multiArt.body.artifactKind, "step_output");
+    assert.equal(multiArt.body.label, "接口方案文档");
+    assert.equal(multiArt.body.step, 1);
+    assert.equal(multiArt.body.previewUrl, "https://vega.example/preview/pv-s1/");
+    assert.deepEqual(multiArt.body.fileUrls, ["https://vega.example/api/files/s/spec.pdf"]);
+    assert.equal(stepBatch.filter((h) => h.url.endsWith("/array")).length, 1);
+    assert.equal(stepBatch.filter((h) => h.url.endsWith("/second")).length, 0);
+
+    // Failed task conclusion: legacy fires ONCE (employee_message), multi fires ONCE (conclusion failed), array fires BOTH handlers (array + second).
+    await emp.toChat(chat.id, undefined, {
+      role: "assistant",
+      text: "**需要你处理**\n\n自动恢复已达上限：构建失败",
+      delivery: true,
+      conclusion: "failed",
+      tasks: [{ id: "t2", title: "夜间构建", status: "waiting" }],
+    }, false);
+    await until(() => hits.length === 8);
+    await Promise.allSettled([...engine.triggers.pending]);
+    const failBatch = hits.slice(4);
+    assert.equal(failBatch.filter((h) => h.url.endsWith("/legacy")).length, 1);
+    const multiFail = failBatch.find((h) => h.url.endsWith("/multi"))!;
+    assert.equal(multiFail.body.kind, "conclusion");
+    assert.equal(multiFail.body.outcome, "failed");
+    assert.equal(multiFail.body.taskId, "t2");
+    assert.equal(multiFail.body.links, `https://vega.example/employees/${emp.employeeId}/tasks/t2`);
+    assert.equal(failBatch.find((h) => h.url.endsWith("/array"))!.body.outcome, "failed");
+    assert.equal(failBatch.find((h) => h.url.endsWith("/second"))!.body.outcome, "failed");
+
+    // Cold-start cache miss + legacy DB record without scriptEvents field still routes accurately.
+    const rawLegacy = await store.object<any>("trigger:user:u1", legacySaved.trigger.id);
+    delete rawLegacy.scriptEvents;
+    await store.save("trigger:user:u1", legacySaved.trigger.id, rawLegacy);
+    engine.triggers.scripts.evict(`${alice.id}:${multiSaved.trigger.id}`);
+    engine.triggers.scripts.evict(`${alice.id}:${legacySaved.trigger.id}`);
+
+    // Simulate test-script with task_conclusion, artifact_created, and mismatched event type.
+    const testConclusion = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
+      script: multiScript,
+      event: { type: "task_conclusion", outcome: "failed", message: "构建失败", taskTitle: "CI 流水线" },
+    }, "https://vega.example") as any;
+    assert.equal(testConclusion.ok, true);
+    assert.equal(testConclusion.httpCount, 1);
+    assert.deepEqual(testConclusion.subscribedEvents, ["task_conclusion", "artifact_created"]);
+    assert.equal(JSON.parse(testConclusion.requests[0].body).outcome, "failed");
+
+    const testArtifact = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
+      script: multiScript,
+      event: { type: "artifact_created", message: "已生成产物" },
+    }, "https://vega.example") as any;
+    assert.equal(testArtifact.ok, true);
+    assert.equal(testArtifact.httpCount, 1);
+    assert.equal(JSON.parse(testArtifact.requests[0].body).kind, "artifact");
+
+    const testMiss = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
+      script: multiScript,
+      event: { type: "employee_message", message: "普通消息" },
+    }) as any;
+    assert.equal(testMiss.ok, true);
+    assert.equal(testMiss.httpCount, 0);
+    assert.deepEqual(testMiss.subscribedEvents, ["task_conclusion", "artifact_created"]);
+
+    // Wildcard on("*") receives every event type.
+    const wildcardRes = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
+      script: `on("*", async (e) => { await http.post("https://example.com/any", { type: e.type }); });`,
+      event: { type: "artifact_created", message: "新产物" },
+    }) as any;
+    assert.equal(wildcardRes.ok, true);
+    assert.equal(wildcardRes.httpCount, 1);
+    assert.deepEqual(wildcardRes.subscribedEvents, ["*"]);
+    assert.equal(JSON.parse(wildcardRes.requests[0].body).type, "artifact_created");
+
+    // One-click generation validates on("artifact_created", ...) against no-preview sample and auto-repairs unguarded access!
+    let genCalls = 0;
+    engine.providers.chat = (async () => {
+      genCalls++;
+      if (genCalls === 1) {
+        return {
+          role: "assistant",
+          calls: [{
+            id: "g1",
+            name: "write_trigger_script",
+            arguments: {
+              script: `on("artifact_created", async (e) => { await http.post("https://example.com/art", { preview: e.artifact.preview.url }); });`,
+              summary: "初稿未判空 preview",
+            },
+          }],
+        };
+      }
+      return {
+        role: "assistant",
+        calls: [{
+          id: "g2",
+          name: "write_trigger_script",
+          arguments: {
+            script: `on("artifact_created", async (e) => { await http.post("https://example.com/art", { label: e.artifact?.label || "", preview: e.artifact?.preview?.url || "" }); });`,
+            summary: "有新产物生成时推送标题与可选预览链接",
+          },
+        }],
+      };
+    }) as any;
+    const gen = await triggersApi(engine.triggers, alice, "POST", ["generate-script"], {
+      prompt: "有新产物生成时推送标题和预览链接",
+    }) as any;
+    assert.equal(genCalls, 2, "dry-run validation against no-preview delivery sample must catch and auto-repair unguarded preview.url");
+    assert.match(gen.script, /on\("artifact_created"/);
   } finally { await close(); }
 });
