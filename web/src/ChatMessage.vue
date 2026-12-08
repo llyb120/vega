@@ -302,7 +302,7 @@ onBeforeUnmount(() => {
   <article class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }, groupPosClass]" :data-message-seq="message.seq" tabindex="-1">
     <span v-if="!mine && continued" class="chat-avatar spacer" aria-hidden="true"></span>
     <span v-else-if="!mine" class="chat-avatar-wrap">
-      <button v-if="openAuthor" type="button" class="chat-avatar author-link" :aria-label="'打开和 ' + sender.name + ' 的聊天'" :title="'打开和 ' + sender.name + ' 的聊天'" @click="emit('author', sender.id)"><PressMention :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></button>
+      <button v-if="openAuthor" type="button" class="chat-avatar author-link" :aria-label="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" :title="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" @click="emit('author', sender.id)"><PressMention :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></button>
       <span v-else class="chat-avatar" aria-hidden="true"><UserAvatar v-if="sender.kind === 'user'" :user-id="sender.id" :name="sender.name" :avatar="sender.avatar" /><PressMention v-else :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></span>
       <MoodWeather v-if="moodWeather && sender.kind === 'employee'" :weather="moodWeather" class="avatar-weather" />
     </span>

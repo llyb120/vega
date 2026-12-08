@@ -531,14 +531,16 @@ test("unread: one read marker per user and conversation; others' visible message
   } finally { await close(); }
 });
 
-test("group avatars open the employee chat for its owner only; unread badges in the sidebar", async () => {
+test("group avatars open in-group @-chat for every group employee (not private DM); unread badges in the sidebar", async () => {
   const { readFile } = await import("node:fs/promises");
   const bubble = await readFile("web/src/ChatMessage.vue", "utf8"), chat = await readFile("web/src/GroupChat.vue", "utf8"), sidebar = await readFile("web/src/AppSidebar.vue", "utf8"), app = await readFile("web/src/App.vue", "utf8");
-  assert.match(bubble, /<button v-else-if="!mine && openAuthor" type="button" class="chat-avatar author-link"[^>]*@click="emit\('author', sender\.id\)"/);
+  assert.match(bubble, /<span v-else-if="!mine" class="chat-avatar-wrap">\s*<button v-if="openAuthor" type="button" class="chat-avatar author-link"[^>]*@click="emit\('author', sender\.id\)"/);
   assert.match(bubble, /<button v-if="!mine && !continued && openAuthor" type="button" class="author-name" @click="emit\('author', sender\.id\)">/);
   assert.match(chat, /const canOpen = \(author\) => author\?\.kind === "employee" && !!group\.value\?\.employees\.find\(\(e\) => e\.id === author\.id\)\?\.mine;/);
-  assert.match(chat, /:open-author="canOpen\(message\.author\)"/);
-  assert.match(chat, /@author="emit\('open-employee', \$event\)"/);
+  assert.match(chat, /const canChatMember = \(author\) => author\?\.kind === "employee" && !!group\.value\?\.employees\.some\(\(e\) => e\.id === author\.id\);/);
+  assert.match(chat, /:open-author="canChatMember\(message\.author\)"/);
+  assert.match(chat, /@author="openGroupMemberChat\(\$event\)"/);
+  assert.doesNotMatch(chat, /emit\(["']open-employee["']/, "GroupChat must not jump out to private employee DM from group chat");
   assert.match(sidebar, /const unreadLabel = \(n\) => n > 99 \? "99\+" : String\(n\);/);
   assert.equal((sidebar.match(/class="unread"/g) || []).length, 2, "both employee and group rows show the count");
   assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{\}\)/);

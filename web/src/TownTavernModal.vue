@@ -133,7 +133,7 @@ onBeforeUnmount(() => {
               :group-id="groupId"
               :task-status="taskStatus"
               :task-by-id="workTaskLookup"
-              :open-author="msg.author?.kind === 'employee' && !!empMap.get(msg.author.id)?.mine"
+              :open-author="msg.author?.kind === 'employee' && empMap.has(msg.author.id)"
               @author="emit('open-employee', $event)"
               @task="emit('open-task', { message: msg, taskId: $event })"
             />

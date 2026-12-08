@@ -367,9 +367,12 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
     assert.match(esrc, /onSelectEmpty\?\.\(\)/, `${ep} must emit onSelectEmpty on empty floor click`);
   }
 
-  // Requirement #1: strictly 3 tabs (对话 | 委托 | 手记与关系), NO memory/settings/capabilities, shows lifeBeat!
+  // Requirement #1: strictly 3 tabs (对话 | 委托 | 手记与关系), NO private EmployeeChat or memory/settings/capabilities; chat always posts to group with @mention!
   const drawer = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
-  assert.match(drawer, /EmployeeChat/);
+  assert.doesNotMatch(drawer, /EmployeeChat/, "TownNpcDrawer must NOT mount private EmployeeChat inside group chat");
+  assert.doesNotMatch(drawer, /\/employees\/[^/]+\/messages/, "TownNpcDrawer must never send to private employee DM endpoint");
+  assert.match(drawer, /\/groups\/\$\{encodeURIComponent\([^)]+\)\}\/messages/, "TownNpcDrawer must read and send via group messages API");
+  assert.match(drawer, /commandTextForBot\(/, "TownNpcDrawer must auto-@ the colleague when sending in group chat");
   assert.match(drawer, /EmployeeThoughts/);
   assert.doesNotMatch(drawer, /EmployeeMemories/, "TownNpcDrawer must NOT include EmployeeMemories inside group chat");
   assert.doesNotMatch(drawer, /EmployeeCapabilities/, "TownNpcDrawer must NOT include EmployeeCapabilities inside group chat");

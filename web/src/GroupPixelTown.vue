@@ -48,6 +48,7 @@ const TownMapModal = defineVaporAsyncComponent(() => import("./TownMapModal.vue"
 
 const props = defineProps({
   api: Function,
+  csrf: String,
   user: Object,
   group: Object,
   groupId: String,
@@ -1212,6 +1213,8 @@ onBeforeUnmount(() => {
   void reportViewport({ hidden: true, mode: "classic" }, { force: true });
   destroyEngine();
 });
+
+defineExpose({ openNpcDrawer });
 </script>
 
 <template>
@@ -1542,16 +1545,21 @@ onBeforeUnmount(() => {
       @refresh-work="emit('refresh-work')"
     />
 
-    <!-- 1v1 COLLEAGUE SLIDE-OVER DRAWER (3 clean tabs: 对话 | 委托 | 手记与关系) -->
+    <!-- IN-GROUP @-CHAT & COLLEAGUE SLIDE-OVER DRAWER (3 clean tabs: 对话 | 委托 | 手记与关系) -->
     <TownNpcDrawer
       v-if="selectedNpc"
       :api="api"
+      :csrf="csrf"
       :user="user"
+      :group="group"
       :group-id="groupId"
       :npc="selectedNpc"
       :work-members="workMembers"
       :trophies="trophies"
       :group-messages="messages"
+      :avatars="avatars"
+      :task-status="taskStatus"
+      :work-task-lookup="workTaskLookup"
       :employee-event="employeeEvent"
       :initial-tab="drawerInitialTab"
       :initial-draft="drawerInitialDraft"
@@ -1560,6 +1568,7 @@ onBeforeUnmount(() => {
       @close="closeNpcDrawer"
       @fly-to="engine?.flyToNpc($event)"
       @open-task="emit('open-task', $event)"
+      @select-npc="openNpcDrawer($event)"
       @trophy-claimed="upsertTrophy"
       @group-message-sent="emit('refresh-group')"
       @wake-npc="handleWakeNpc"
@@ -1604,7 +1613,7 @@ onBeforeUnmount(() => {
       @send-group-message="emit('refresh-group')"
       @open-classic="activeModal = ''; emit('switch-classic')"
       @open-task="activeModal = ''; emit('open-task', $event)"
-      @open-employee="activeModal = ''; emit('open-employee', $event)"
+      @open-employee="openNpcDrawer($event)"
     />
 
     <!-- STUDIO MORNING CHRONICLE MODAL -->

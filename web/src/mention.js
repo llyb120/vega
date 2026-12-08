@@ -227,3 +227,15 @@ export function mentionSegments(text, people) {
   if (last < value.length) out.push({ text: value.slice(last) });
   return out;
 }
+
+/** Ensure a group message targeting a specific member begins with "@name " (preserving /new and avoiding duplicate @mentions). */
+export function commandTextForBot(text, botName, hasAttachments = false) {
+  const value = String(text || "");
+  if (!botName) return value;
+  const escaped = String(botName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`(?:^|\\s)@${escaped}(?=$|[\\s,，。：:!?！？])`, "i").test(value)) return value;
+  if (/^\/new$/i.test(value) && !hasAttachments) return value;
+  const newPrefix = /^\/new\s+([\s\S]*)$/i.exec(value);
+  if (newPrefix) return `/new @${botName} ${newPrefix[1].trim()}`.trim();
+  return value ? `@${botName} ${value}` : `@${botName}`;
+}

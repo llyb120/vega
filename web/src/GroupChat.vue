@@ -40,7 +40,7 @@ import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { mentionSignature } from "./markdown.js";
 import { openImageLightbox } from "./image-lightbox.js";
-import { isImeEvent, hasActionModifier } from "./mention.js";
+import { commandTextForBot, isImeEvent, hasActionModifier } from "./mention.js";
 
 const GroupPixelTown = defineVaporAsyncComponent(() => import("./GroupPixelTown.vue"));
 const TownStreetStrip = defineVaporAsyncComponent(() => import("./TownStreetStrip.vue"));
@@ -224,7 +224,8 @@ const mentionPeople = computed(() => {
   lastMentionList = next;
   return next;
 });
-provide("mentions", { people: mentionPeople, open: (id) => emit("open-employee", id) });
+const pixelTownRef = ref(null);
+provide("mentions", { people: mentionPeople, open: (id) => openGroupMemberChat(id) });
 
 // Authors carry ids and names; avatars Map is passed directly to ChatMessage without shallow-copying message rows.
 const avatars = computed(() => new Map([...(group.value?.users || []), ...(group.value?.employees || [])].map((p) => [p.id, p.avatar || ""])));
@@ -533,8 +534,9 @@ watch(available, (list) => {
 // Both add sections always show, so users find them; when empty they say why.
 const noUsersHint = computed(() => props.user?.role === "admin" ? "没有可邀请的用户（在左下角「账号与安全」→ 成员里新建账号）" : "没有可邀请的用户（请管理员在「账号与安全」里新建账号）");
 const noEmployeesHint = computed(() => props.myEmployees?.length ? "你名下的热心市民都已在群里" : "你还没有热心市民，可在左侧「热心市民」里创建一位");
-// A member employee's avatar and name open its chat only for its owner.
+// Memory write is owner-only; in-group @-chat is available for every employee in this group.
 const canOpen = (author) => author?.kind === "employee" && !!group.value?.employees.find((e) => e.id === author.id)?.mine;
+const canChatMember = (author) => author?.kind === "employee" && !!group.value?.employees.some((e) => e.id === author.id);
 const canStop = (e) => e.mine || group.value?.isCreator;
 // Long-press a member's avatar: "@name " goes into the composer (the same mention the picker inserts).
 function mentionMember(name) { if (!readonly.value && name) input.value?.mention(name); }
@@ -1001,16 +1003,6 @@ function removeComposerFile(index) {
   removeAttachment(files.value, index);
 }
 
-function commandTextForBot(text, botName, hasAttachments) {
-  if (!botName) return text;
-  const escaped = botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (new RegExp(`(?:^|\\s)@${escaped}(?=$|[\\s,，。：:!?！？])`, "i").test(text)) return text;
-  if (/^\/new$/i.test(text) && !hasAttachments) return text;
-  const newPrefix = /^\/new\s+([\s\S]*)$/i.exec(text);
-  if (newPrefix) return `/new @${botName} ${newPrefix[1].trim()}`.trim();
-  return text ? `@${botName} ${text}` : `@${botName}`;
-}
-
 async function send() {
   const target = composer.value, id = props.groupId, topicTaskId = activeTopic.value?.taskId, targetBot = !topicTaskId ? activeBot.value : null;
   const original = target.text, rawText = original.trim(), items = [...target.attachments], quote = target.quote, refs = [...(target.taskRefs || [])];
@@ -1219,12 +1211,8 @@ function exitBot() {
   focusedBotId.value = "";
   if (viewMode.value === "bot") chooseView("main");
 }
-function selectBot(employeeId) {
+function focusBot(employeeId) {
   if (!employeeId) return;
-  if (focusedBotId.value === employeeId && viewMode.value === "bot" && !topic.value) {
-    exitBot();
-    return;
-  }
   if (topic.value) emit("task-change", null);
   returnToMapFullscreen = false;
   mapFullscreen.value = false;
@@ -1232,6 +1220,23 @@ function selectBot(employeeId) {
   draftBucket.value.getBot(employeeId);
   chooseView("bot");
   void nextTick(() => input.value?.focus());
+}
+function selectBot(employeeId) {
+  if (!employeeId) return;
+  if (focusedBotId.value === employeeId && viewMode.value === "bot" && !topic.value) {
+    exitBot();
+    return;
+  }
+  focusBot(employeeId);
+}
+function openGroupMemberChat(employeeId) {
+  if (!employeeId || !group.value?.employees?.some((e) => e.id === employeeId)) return;
+  panel.value = false;
+  if (stageMode.value === "town") {
+    pixelTownRef.value?.openNpcDrawer?.(employeeId);
+    return;
+  }
+  focusBot(employeeId);
 }
 function toggleMapFullscreen() {
   if (!work.value || topic.value) return;
@@ -1607,7 +1612,9 @@ onBeforeUnmount(() => {
     <template v-else>
       <div v-if="stageMode === 'town'" class="town-stage-wrap">
         <GroupPixelTown
+          ref="pixelTownRef"
           :api="api"
+          :csrf="csrf"
           :user="user"
           :group="group"
           :group-id="groupId"
@@ -1627,7 +1634,7 @@ onBeforeUnmount(() => {
           @update:office-style="setOfficeStyle"
           @open-panel="panel = !panel"
           @open-task="openTownTask"
-          @open-employee="emit('open-employee', $event)"
+          @open-employee="openGroupMemberChat($event)"
           @refresh-group="run(() => load(false, { incremental: true }))"
           @refresh-work="run(loadWork)"
           @notice="showNotice"
@@ -1710,7 +1717,7 @@ onBeforeUnmount(() => {
                       :task-status="taskStatus"
                       :task-by-id="workTaskLookup"
                       :load-step-output="onLoadStepOutput"
-                      :open-author="canOpen(message.author)"
+                      :open-author="canChatMember(message.author)"
                       :mention-author="!readonly"
                       :employee-id="message.author?.id"
                       :name="message.author?.name"
@@ -1722,7 +1729,7 @@ onBeforeUnmount(() => {
                       @jump="jumpTo"
                       @task="openTask(message, $event)"
                       @retry="retryMessage"
-                      @author="emit('open-employee', $event)"
+                      @author="openGroupMemberChat($event)"
                       @mention="mentionMember"
                     />
                   </div>
@@ -1839,8 +1846,7 @@ onBeforeUnmount(() => {
             <h3>热心市民 · {{ group.employees.length }}</h3>
             <ul class="member-list">
               <li v-for="e in group.employees" :key="e.id"><span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
-                <button v-if="e.mine" type="button" class="link member-name truncate" :title="'打开 ' + e.name" @click="emit('open-employee', e.id)">{{ e.name }}<small>{{ e.sleeping ? '我的 · 睡眠中' : '我的' }}</small></button>
-                <span v-else class="member-name truncate">{{ e.name }}<small>{{ (e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '') }}</small></span>
+                <button type="button" class="link member-name truncate" :title="'在群里 @' + e.name + ' 对话'" @click="openGroupMemberChat(e.id)">{{ e.name }}<small>{{ e.mine ? (e.sleeping ? '我的 · 睡眠中' : '我的') : ((e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '')) }}</small></button>
                 <button v-if="(e.mine || group.isCreator) && !readonly" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
             </ul>
             <div v-if="!readonly" class="invite-box">

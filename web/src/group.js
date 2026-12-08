@@ -19,8 +19,8 @@ export function groupMembers(group, viewerId) {
   ];
 }
 
-/** Mention rendering for a group: the reader's own employees link to their chat, everyone else is highlighted only. */
+/** Mention rendering for a group: every employee in the group links to its in-group @-chat; users are highlighted only. */
 export function groupMentionPeople(group) {
   if (!group) return [];
-  return [...(group.employees || []).map((e) => ({ id: e.id, name: e.name, link: !!e.mine })), ...(group.users || []).map((u) => ({ id: u.id, name: u.name, link: false }))];
+  return [...(group.employees || []).map((e) => ({ id: e.id, name: e.name, link: true })), ...(group.users || []).map((u) => ({ id: u.id, name: u.name, link: false }))];
 }

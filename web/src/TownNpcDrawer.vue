@@ -1,10 +1,28 @@
 <script setup vapor>
-import { computed, defineVaporAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import Icon from "./Icon.vue";
 import PixelAvatar from "./PixelAvatar.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import MoodWeather from "./MoodWeather.vue";
-import EmployeeChat from "./EmployeeChat.vue";
+import ChatMessage from "./ChatMessage.vue";
+import ComposerQuote from "./ComposerQuote.vue";
+import ComposerTaskRefs from "./ComposerTaskRefs.vue";
+import MentionTextarea from "./MentionTextarea.vue";
+import {
+  attachmentPayload,
+  clearAttachments,
+  isImage,
+  isUploadAborted,
+  readAttachments,
+  removeAttachment,
+  useAttachmentInput,
+} from "./attachments.js";
+import { loadStepOutput, mergeMessages } from "./chat-history.js";
+import { chatCardVisibility, continuesPrevious, taskDisplayTitle } from "./conversation.js";
+import { groupMembers } from "./group.js";
+import { openImageLightbox } from "./image-lightbox.js";
+import { commandTextForBot, hasActionModifier, isImeEvent } from "./mention.js";
+import { taskLabel, taskTone, needsAttention, isEnded } from "./task-status";
 import { theme } from "./theme.js";
 import {
   formatNpcRestBadge,
@@ -16,8 +34,8 @@ import {
   getZoneLabel,
   isSeriousContextText,
 } from "./town-ui.js";
-import { taskDisplayTitle } from "./conversation.js";
-import { taskLabel, taskTone, needsAttention, isEnded } from "./task-status";
+import { sharedOutboxStore, useOutbox } from "./use-outbox.js";
+import { useStickBottom } from "./use-stick-bottom.js";
 
 const EmployeeThoughts = defineVaporAsyncComponent(() => import("./EmployeeThoughts.vue"));
 
@@ -28,12 +46,17 @@ function normalizeDrawerTab(tab) {
 
 const props = defineProps({
   api: Function,
+  csrf: String,
   user: Object,
+  group: Object,
   groupId: String,
   npc: { type: Object, required: true }, // TownNpcSnapshot or group employee record
   workMembers: { type: Array, default: () => [] },
   trophies: { type: Array, default: () => [] },
   groupMessages: { type: Array, default: () => [] },
+  avatars: Object,
+  taskStatus: Object,
+  workTaskLookup: Object,
   employeeEvent: Object,
   initialTab: { type: String, default: "chat" }, // chat | tasks | journal
   initialDraft: { type: String, default: "" },
@@ -45,6 +68,7 @@ const emit = defineEmits([
   "close",
   "fly-to",
   "open-task",
+  "select-npc",
   "trophy-claimed",
   "group-message-sent",
   "wake-npc",
@@ -56,30 +80,51 @@ const emit = defineEmits([
 const activeTab = ref(normalizeDrawerTab(props.initialTab));
 const dossier = shallowRef(null);
 const dossierLoading = ref(false);
-const empDetail = ref(null);
-const empLoading = ref(false);
-const chatRevision = ref(0);
 const thoughtsRevision = ref(0);
 const sleepSaving = ref(false);
+const localSleeping = ref(null);
 const claimingIds = ref(new Set());
-const groupQuickDraft = ref("");
-const sendingGroupQuick = ref(false);
+const stoppingReply = ref(false);
 const errorMsg = ref("");
 
-// Per-NPC composer state so EmployeeChat keeps drafts cleanly across tab switches
+// In-group @-chat state for this colleague (never private DM!)
+const serverMessages = shallowRef([]);
+const olderReferences = shallowRef([]);
+const serverTaskStatus = ref({});
+const serverTaskMeta = ref({});
+const messagesLoading = ref(false);
+const messagesLoaded = ref(false);
+const hasMoreMessages = ref(false);
+const loadingOlder = ref(false);
+const chatScroll = ref(null);
+const composerInput = ref(null);
+const fileInput = ref(null);
+
+// Per-NPC group composer state so drafts/attachments survive tab & colleague switches
 const composersByEmp = new Map();
 function getComposerFor(empId) {
-  let c = composersByEmp.get(empId);
+  const key = `${props.groupId || ""}:${empId || ""}`;
+  let c = composersByEmp.get(key);
   if (!c) {
-    c = ref({ text: "", attachments: [], taskRefs: [], focusTick: 0 }).value;
-    composersByEmp.set(empId, c);
+    c = ref({ text: "", attachments: [], quote: undefined, taskRefs: [], focusTick: 0 }).value;
+    composersByEmp.set(key, c);
   }
   return c;
 }
 
 const employeeId = computed(() => props.npc?.employeeId || props.npc?.id || "");
-const isMine = computed(() => Boolean(props.npc?.mine));
-const isSleeping = computed(() => Boolean(empDetail.value?.sleeping ?? props.npc?.sleeping));
+const groupEmpMap = computed(() => new Map((props.group?.employees || []).map((e) => [e.id, e])));
+const groupEmp = computed(() => groupEmpMap.value.get(employeeId.value) || null);
+const npcName = computed(() => groupEmp.value?.name || props.npc?.name || "同事");
+const npcAvatar = computed(() => groupEmp.value?.avatar || props.npc?.avatar || "");
+const isMine = computed(() => Boolean(groupEmp.value?.mine ?? props.npc?.mine));
+const isSleeping = computed(() => {
+  if (localSleeping.value !== null) return localSleeping.value;
+  return Boolean(groupEmp.value?.sleeping ?? props.npc?.sleeping);
+});
+const isRunningInGroup = computed(() => Boolean(props.group?.running?.includes(employeeId.value)));
+const canStopReply = computed(() => !props.readonly && (isMine.value || Boolean(props.group?.isCreator)));
+
 const restState = computed(() => {
   if (isSleeping.value) return "none";
   const raw = props.npc?.restState !== undefined ? props.npc.restState : dossier.value?.restState;
@@ -104,9 +149,23 @@ const wakeOverrideUntil = computed(() => {
 });
 const isRecentlyWoken = computed(() => !isSleeping.value && !isScheduledResting.value && wakeOverrideUntil.value > Date.now());
 const canWakeScheduledRest = computed(() => !props.readonly && !isSleeping.value && isScheduledResting.value);
+
 const currentComposer = computed(() => getComposerFor(employeeId.value));
-const pixelInfo = computed(() => getPixelPropsForAvatar(empDetail.value?.avatar || props.npc?.avatar, employeeId.value));
-const roleTitle = computed(() => getRoleTitle(empDetail.value?.avatar || props.npc?.avatar, employeeId.value));
+const draft = computed({ get: () => currentComposer.value.text, set: (v) => { currentComposer.value.text = v; } });
+const files = computed({ get: () => currentComposer.value.attachments, set: (v) => { currentComposer.value.attachments = v; } });
+const quoted = computed({ get: () => currentComposer.value.quote, set: (v) => { currentComposer.value.quote = v; } });
+const taskRefs = computed({ get: () => currentComposer.value.taskRefs || [], set: (v) => { currentComposer.value.taskRefs = v; } });
+
+const pixelInfo = computed(() => getPixelPropsForAvatar(npcAvatar.value, employeeId.value));
+const roleTitle = computed(() => getRoleTitle(npcAvatar.value, employeeId.value));
+const groupMentionMembers = computed(() => groupMembers(props.group, props.user?.id));
+const resolvedAvatars = computed(() => {
+  if (props.avatars) return props.avatars;
+  return new Map([
+    ...(props.group?.users || []).map((u) => [u.id, u.avatar || ""]),
+    ...(props.group?.employees || []).map((e) => [e.id, e.avatar || ""]),
+  ]);
+});
 
 const empTasks = computed(() => {
   const member = (props.workMembers || []).find((m) => m.id === employeeId.value);
@@ -119,12 +178,43 @@ const empTasks = computed(() => {
   return rows.sort((a, b) => rank(a) - rank(b) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
 });
 
-const ownTaskMap = computed(() => {
+const groupTasks = computed(() => {
+  const out = [];
+  const seen = new Set();
+  for (const t of empTasks.value) {
+    if (!t?.id || seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push({ ...t, employeeName: npcName.value });
+  }
+  for (const m of props.workMembers || []) {
+    if (m.id === employeeId.value) continue;
+    for (const t of m.tasks || []) {
+      if (!t?.id || seen.has(t.id)) continue;
+      seen.add(t.id);
+      out.push({ ...t, employeeId: m.id, employeeName: m.name || "" });
+    }
+  }
+  return out;
+});
+
+const effectiveTaskMap = computed(() => {
   const map = new Map();
-  for (const t of empDetail.value?.tasks || []) if (t?.id) map.set(t.id, t);
-  for (const t of empTasks.value) if (t?.id && !map.has(t.id)) map.set(t.id, t);
+  if (props.workTaskLookup instanceof Map) {
+    for (const [k, v] of props.workTaskLookup.entries()) map.set(k, v);
+  }
+  for (const [k, v] of Object.entries(serverTaskMeta.value || {})) {
+    if (k && !map.has(k)) map.set(k, v);
+  }
+  for (const t of empTasks.value) {
+    if (t?.id) map.set(t.id, t);
+  }
   return map;
 });
+
+const mergedTaskStatus = computed(() => ({
+  ...(serverTaskStatus.value || {}),
+  ...(props.taskStatus || {}),
+}));
 
 const claimedTaskIds = computed(() => new Set((props.trophies || []).map((t) => t.taskId).filter(Boolean)));
 const urgentCount = computed(() => empTasks.value.filter((t) => needsAttention(t.status)).length);
@@ -146,74 +236,383 @@ const activeZoneLabel = computed(() => getZoneLabel(props.npc?.zone) || dossier.
 const activeActivityLabel = computed(() => (props.npc?.activity ? getActivityLabel(props.npc.activity) : "") || dossier.value?.activityLabel || getActivityLabel("idle"));
 const moodWeather = computed(() => dossier.value?.moodWeather || props.npc?.moodWeather || "");
 
-const scopedChatEvent = computed(() => {
-  const ev = props.employeeEvent;
-  const session = empDetail.value?.chatSession;
-  if (!ev || !session || ev.session !== session) return null;
-  return ev;
-});
-
-const nonOwnerGroupMsgs = computed(() => {
-  const id = employeeId.value;
-  const name = props.npc?.name || "";
-  return (props.groupMessages || [])
-    .filter((m) => !m.notice && (m.author?.id === id || (name && String(m.text || "").includes(`@${name}`))))
-    .slice(-16);
-});
-
 const tabs = computed(() => [
   { id: "chat", label: "对话", badge: 0 },
   { id: "tasks", label: "委托", badge: urgentCount.value || empTasks.value.filter((t) => !isEnded(t.status)).length },
   { id: "journal", label: "手记与关系", badge: dossier.value?.reverseQuests?.length || (props.npc?.reverseQuest ? 1 : 0) },
 ]);
 
+const stick = useStickBottom(chatScroll, { reattachThreshold: 24, detachDelta: 4 });
+let disposed = false;
+
+// Shared group-bot outbox (same bucket key as GroupChat classic bot view so drafts/in-flight sends never duplicate)
+const outboxCtrl = useOutbox({
+  key: () => (props.groupId && employeeId.value ? `group:${props.groupId}:bot:${employeeId.value}` : ""),
+  store: sharedOutboxStore,
+  readonly: () => props.readonly,
+  messages: serverMessages,
+  markUnconfirmedOnIdle: false,
+  send: async (message) => {
+    const gid = message._groupId || props.groupId;
+    const res = await props.api(`/groups/${encodeURIComponent(gid)}/messages`, "POST", {
+      text: message.text,
+      images: message.images,
+      files: message.files,
+      ...(message.quote?.seq ? { quoteSeq: message.quote.seq } : {}),
+      clientMessageId: message.clientMessageId,
+      ...(message.taskRefs?.length ? { taskRefs: message.taskRefs.map(({ id: refId, intent }) => ({ id: refId, ...(intent ? { intent } : {}) })) } : {}),
+    });
+    if (res && Number.isSafeInteger(res.seq)) message._confirmedSeq = res.seq;
+    return res;
+  },
+  onSent: async (_message, _result, ctx) => {
+    if (!disposed) {
+      emit("group-message-sent", _message.text);
+      if (ctx.isCurrent()) {
+        await refreshGroupMessages(true);
+        if (stick.stickToBottom.value) {
+          await stick.scrollToBottom();
+        }
+      }
+    }
+  },
+});
+
+const outbox = outboxCtrl.items;
+function reconcileFallbackOutbox(rows) {
+  if (!outbox.value.length || !rows?.length) return;
+  const seqSet = new Set(rows.map((m) => m.seq));
+  const viewerId = props.user?.id;
+  for (const item of [...outbox.value]) {
+    if (item.sendStatus !== "sent") continue;
+    if (item._confirmedSeq && seqSet.has(item._confirmedSeq)) {
+      outboxCtrl.remove(item);
+      continue;
+    }
+    const matched = rows.some((row) =>
+      row.role === "user"
+      && (!viewerId || row.author?.id === viewerId || row.actorId === viewerId)
+      && (Number(row.seq) || 0) > (Number(item.afterSeq) || 0)
+      && String(row.text || "") === String(item.text || ""),
+    );
+    if (matched) outboxCtrl.remove(item);
+  }
+}
+
+const mergedMessages = computed(() => {
+  const base = olderReferences.value.length
+    ? mergeMessages(olderReferences.value, serverMessages.value)
+    : serverMessages.value;
+  return outboxCtrl.merge(base);
+});
+
+const shownRows = computed(() => {
+  const list = mergedMessages.value || [];
+  const cards = chatCardVisibility(list, mergedTaskStatus.value);
+  return list.map((message, index) => {
+    const prev = index > 0 ? list[index - 1] : null;
+    const next = index + 1 < list.length ? list[index + 1] : null;
+    const continued = !message.notice && continuesPrevious(prev, message);
+    const continuedNext = !message.notice && next && !next.notice && continuesPrevious(message, next);
+    const groupPos = message.notice
+      ? ""
+      : continued && continuedNext
+        ? "middle"
+        : continued
+          ? "last"
+          : continuedNext
+            ? "first"
+            : "single";
+    return {
+      message,
+      key: message.clientMessageId || (message.seq != null ? `s-${message.seq}` : `i-${index}`),
+      continued,
+      groupPos,
+      cards: cards[index],
+    };
+  });
+});
+
+const lastServerSeq = computed(() => serverMessages.value.at(-1)?.seq || 0);
+const groupMessagesSignal = computed(() => {
+  const list = props.groupMessages || [];
+  const tail = list.at(-1);
+  return `${list.length}:${tail?.seq || 0}:${tail?.at || 0}`;
+});
+
+function canSwitchAuthor(author) {
+  return author?.kind === "employee" && author.id !== employeeId.value && groupEmpMap.value.has(author.id);
+}
+
+function canRememberAuthor(author) {
+  return author?.kind === "employee" && Boolean(groupEmpMap.value.get(author.id)?.mine);
+}
+
+function onLoadStepOutput(seq, message) {
+  return loadStepOutput(props.api, `/groups/${encodeURIComponent(props.groupId)}/messages`, seq, "", message);
+}
+
+function quoteMessage(quote) {
+  quoted.value = quote;
+  void nextTick(() => composerInput.value?.focus());
+}
+
+function refillMessage(message) {
+  if (props.readonly || !message) return;
+  const text = String(message.displayText || message.text || "");
+  if (text) draft.value = draft.value ? `${draft.value}\n${text}` : text;
+  if (message.quote && !quoted.value) quoted.value = message.quote;
+  if (message.taskRefs?.length) {
+    for (const refItem of message.taskRefs) addTaskRef(refItem);
+  }
+  void nextTick(() => composerInput.value?.focus());
+}
+
+function mentionMember(name) {
+  if (!props.readonly && name) composerInput.value?.mention(name);
+}
+
+function addTaskRef(task) {
+  if (!task?.id) return;
+  const list = [
+    ...taskRefs.value.filter((item) => item.id !== task.id),
+    {
+      id: task.id,
+      title: task.text || task.title || task.id,
+      status: task.status,
+      chainId: task.chainId,
+      chainSeq: task.chainSeq,
+      employeeId: task.employeeId,
+    },
+  ];
+  taskRefs.value = list.slice(-5);
+}
+
+function removeTaskRef(id) {
+  taskRefs.value = taskRefs.value.filter((item) => item.id !== id);
+}
+
+function openRefTask(refItem) {
+  if (!refItem?.id) return;
+  const ownerId = refItem.employeeId || findTaskOwner(refItem.id) || employeeId.value;
+  emit("open-task", { employeeId: ownerId, taskId: refItem.id, title: refItem.title });
+}
+
+function findTaskOwner(taskId) {
+  for (const m of props.workMembers || []) {
+    if ((m.tasks || []).some((t) => t.id === taskId)) return m.id;
+  }
+  return "";
+}
+
+function openMessageTask(message, taskId) {
+  const ownerId = findTaskOwner(taskId) || (message?.author?.kind === "employee" ? message.author.id : "") || employeeId.value;
+  const card = (message?.tasks || []).find((t) => t.id === taskId) || (message?.taskRefs || []).find((t) => t.id === taskId);
+  emit("open-task", { employeeId: ownerId, taskId, title: card?.title || "" });
+}
+
+async function rememberGroupMessage(message) {
+  const empId = message?.author?.kind === "employee" ? message.author.id : "";
+  if (props.readonly || !empId || !canRememberAuthor(message.author) || !message?.text) return false;
+  const claim = String(message.displayText || message.text).replace(/\s+/g, " ").trim();
+  const short = [...claim].slice(0, 200).join("");
+  try {
+    await props.api(`/employees/${encodeURIComponent(empId)}`, "POST", {
+      action: "memory_propose",
+      claim: short,
+      memoryKind: "preference",
+      memoryScene: "group",
+      source: "ui",
+    });
+    emit("notice", `已保存到「${message.author?.name || "热心市民"}」的记忆`);
+    return true;
+  } catch (e) {
+    errorMsg.value = e?.message || "保存记忆失败";
+    return false;
+  }
+}
+
+async function jumpTo(seq) {
+  const root = chatScroll.value;
+  const gid = props.groupId;
+  const eid = employeeId.value;
+  if (!root || !gid || !eid || !Number.isSafeInteger(seq) || seq < 1) return;
+  let target = root.querySelector(`[data-message-seq="${seq}"]`);
+  if (!target) {
+    try {
+      const res = await props.api(
+        `/groups/${encodeURIComponent(gid)}/messages?before=${seq + 1}&limit=1&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`,
+      );
+      if (disposed || props.groupId !== gid || employeeId.value !== eid) return;
+      const source = (res?.messages || []).find((row) => row.seq === seq);
+      if (source) {
+        olderReferences.value = mergeMessages(olderReferences.value, [source]);
+        if (res.taskStatus) serverTaskStatus.value = { ...serverTaskStatus.value, ...res.taskStatus };
+        if (res.taskMeta) serverTaskMeta.value = { ...serverTaskMeta.value, ...res.taskMeta };
+        await nextTick();
+        target = root.querySelector(`[data-message-seq="${seq}"]`);
+      }
+    } catch {}
+  }
+  if (!target) {
+    errorMsg.value = "原消息暂不可见或已不存在";
+    return;
+  }
+  stick.unlock();
+  target.scrollIntoView({ block: "center", behavior: "instant" });
+  target.focus({ preventScroll: true });
+}
+
+let msgToken = 0;
+async function loadGroupMessages(scrollToEnd = true) {
+  const gid = props.groupId;
+  const eid = employeeId.value;
+  if (!gid || !eid || !props.api) return;
+  const token = ++msgToken;
+  messagesLoading.value = true;
+  try {
+    const res = await props.api(
+      `/groups/${encodeURIComponent(gid)}/messages?limit=80&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`,
+    );
+    if (disposed || token !== msgToken || props.groupId !== gid || employeeId.value !== eid) return;
+    const rows = Array.isArray(res?.messages) ? res.messages : [];
+    serverMessages.value = rows;
+    hasMoreMessages.value = Boolean(res?.hasMore);
+    serverTaskStatus.value = res?.taskStatus || {};
+    serverTaskMeta.value = res?.taskMeta || {};
+    reconcileFallbackOutbox(rows);
+    messagesLoaded.value = true;
+    if (scrollToEnd) {
+      await nextTick();
+      if (!disposed && token === msgToken) await stick.scrollToBottom({ force: true });
+    }
+  } catch (e) {
+    if (!disposed && token === msgToken) {
+      messagesLoaded.value = true;
+      errorMsg.value = e?.message || "加载群聊消息失败";
+    }
+  } finally {
+    if (!disposed && token === msgToken) messagesLoading.value = false;
+  }
+}
+
+async function refreshGroupMessages(forceScroll = false) {
+  const gid = props.groupId;
+  const eid = employeeId.value;
+  if (!gid || !eid || !props.api) return;
+  if (!messagesLoaded.value) {
+    await loadGroupMessages(true);
+    return;
+  }
+  const after = lastServerSeq.value;
+  const prevCount = serverMessages.value.length;
+  const token = msgToken;
+  try {
+    const query = after > 0
+      ? `after=${after}&limit=80&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`
+      : `limit=80&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`;
+    const res = await props.api(`/groups/${encodeURIComponent(gid)}/messages?${query}`);
+    if (disposed || token !== msgToken || props.groupId !== gid || employeeId.value !== eid) return;
+    const incoming = Array.isArray(res?.messages) ? res.messages : [];
+    if (res?.taskStatus) serverTaskStatus.value = { ...serverTaskStatus.value, ...res.taskStatus };
+    if (res?.taskMeta) serverTaskMeta.value = { ...serverTaskMeta.value, ...res.taskMeta };
+    if (incoming.length) {
+      const merged = after > 0 ? mergeMessages(serverMessages.value, incoming) : incoming;
+      serverMessages.value = merged;
+      reconcileFallbackOutbox(merged);
+      const added = Math.max(0, merged.length - prevCount);
+      if (forceScroll || stick.stickToBottom.value) {
+        await nextTick();
+        if (!disposed && token === msgToken) await stick.scrollToBottom({ force: forceScroll });
+      } else if (added > 0) {
+        void stick.notifyNewMessages(added);
+      }
+    } else if (after === 0) {
+      reconcileFallbackOutbox(serverMessages.value);
+    }
+  } catch {}
+}
+
+async function loadOlderMessages() {
+  const gid = props.groupId;
+  const eid = employeeId.value;
+  const oldest = serverMessages.value[0]?.seq;
+  if (!gid || !eid || !oldest || loadingOlder.value || !hasMoreMessages.value) return;
+  loadingOlder.value = true;
+  const token = msgToken;
+  try {
+    await stick.preservePosition(async () => {
+      const res = await props.api(
+        `/groups/${encodeURIComponent(gid)}/messages?before=${oldest}&limit=80&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`,
+      );
+      if (disposed || token !== msgToken || props.groupId !== gid || employeeId.value !== eid) return;
+      const incoming = Array.isArray(res?.messages) ? res.messages : [];
+      serverMessages.value = mergeMessages(incoming, serverMessages.value);
+      hasMoreMessages.value = Boolean(res?.hasMore);
+      if (res?.taskStatus) serverTaskStatus.value = { ...serverTaskStatus.value, ...res.taskStatus };
+      if (res?.taskMeta) serverTaskMeta.value = { ...serverTaskMeta.value, ...res.taskMeta };
+    });
+  } catch (e) {
+    if (!disposed) errorMsg.value = e?.message || "加载更早消息失败";
+  } finally {
+    if (!disposed) loadingOlder.value = false;
+  }
+}
+
 let loadToken = 0;
-async function loadDossierAndDetail() {
+async function loadDossier() {
   const id = employeeId.value;
   if (!id || !props.api || !props.groupId) return;
   const token = ++loadToken;
   dossierLoading.value = true;
   errorMsg.value = "";
-  const reqs = [
-    props.api(`/groups/${encodeURIComponent(props.groupId)}/town/npcs/${encodeURIComponent(id)}/dossier`)
-      .then((res) => { if (token === loadToken) dossier.value = res; })
-      .catch(() => {}),
-  ];
-  if (isMine.value) {
-    empLoading.value = true;
-    reqs.push(
-      props.api(`/employees/${encodeURIComponent(id)}?stepSummaries=1`)
-        .then((res) => { if (token === loadToken) empDetail.value = res; })
-        .catch((e) => { if (token === loadToken) errorMsg.value = e?.message || "加载成员资料失败"; })
-        .finally(() => { if (token === loadToken) empLoading.value = false; }),
-    );
-  } else {
-    empDetail.value = null;
-  }
-  await Promise.all(reqs);
+  try {
+    const res = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/npcs/${encodeURIComponent(id)}/dossier`);
+    if (token === loadToken) dossier.value = res;
+  } catch {}
   if (token === loadToken) dossierLoading.value = false;
 }
 
 function applyInitialDraft(text) {
   const clean = String(text || "").trim();
-  if (!clean) return;
-  if (isMine.value) {
-    const c = getComposerFor(employeeId.value);
-    c.text = clean;
-    c.focusTick = (c.focusTick || 0) + 1;
-    activeTab.value = "chat";
-  } else {
-    groupQuickDraft.value = clean;
-    activeTab.value = "chat";
-  }
+  if (!clean || !employeeId.value) return;
+  const c = getComposerFor(employeeId.value);
+  c.text = clean;
+  c.focusTick = (c.focusTick || 0) + 1;
+  activeTab.value = "chat";
 }
+
+watch(() => currentComposer.value?.focusTick, (v) => {
+  if (v) void nextTick(() => composerInput.value?.focus());
+});
 
 watch(employeeId, () => {
   activeTab.value = normalizeDrawerTab(activeTab.value);
   dossier.value = null;
-  empDetail.value = null;
-  void loadDossierAndDetail();
+  localSleeping.value = null;
+  stoppingReply.value = false;
+  serverMessages.value = [];
+  olderReferences.value = [];
+  serverTaskStatus.value = {};
+  serverTaskMeta.value = {};
+  hasMoreMessages.value = false;
+  messagesLoaded.value = false;
+  void loadDossier();
+  void loadGroupMessages(true);
 }, { immediate: true });
+
+watch(groupMessagesSignal, () => {
+  if (messagesLoaded.value && employeeId.value) {
+    void refreshGroupMessages(false);
+  }
+});
+
+watch(isRunningInGroup, (running, prev) => {
+  if (!running) stoppingReply.value = false;
+  if (prev && !running && employeeId.value) {
+    void refreshGroupMessages(false);
+  }
+});
 
 watch(() => props.initialDraft, (val) => {
   if (val) applyInitialDraft(val);
@@ -223,16 +622,139 @@ watch(() => props.initialTab, (val) => {
   if (val) activeTab.value = normalizeDrawerTab(val);
 });
 
-async function refreshOwnEmployee() {
-  if (!isMine.value || !employeeId.value) return;
+watch(activeTab, (tab) => {
+  if (tab === "chat" && employeeId.value) {
+    void nextTick(() => {
+      if (stick.stickToBottom.value) void stick.scrollToBottom({ force: true });
+    });
+  }
+});
+
+const {
+  uploading,
+  progress: uploadProgress,
+  queuedCount: uploadQueuedCount,
+  dragging,
+  upload,
+  paste,
+  dragenter,
+  dragover,
+  dragleave,
+  drop,
+  cancelUpload,
+} = useAttachmentInput(async (picked, ctx) => {
+  const eid = employeeId.value;
+  const target = currentComposer.value;
+  errorMsg.value = "";
   try {
-    empDetail.value = await props.api(`/employees/${encodeURIComponent(employeeId.value)}?stepSummaries=1`);
-    emit("employee-updated", employeeId.value);
-  } catch {}
+    const items = await readAttachments(picked, target.attachments, {
+      csrf: props.csrf,
+      signal: ctx.signal,
+      onProgress: ctx.onProgress,
+    });
+    if (employeeId.value === eid) target.attachments.push(...items);
+  } catch (e) {
+    if (!isUploadAborted(e)) errorMsg.value = e?.message || String(e);
+  }
+});
+
+function attachmentThumbSrc(file) {
+  if (!file) return "";
+  return file.previewUrl || file.url || (file.data ? `data:${file.mime};base64,${file.data}` : "");
+}
+
+function previewAttachment(file, event) {
+  if (!isImage(file)) return;
+  const imageItems = files.value
+    .filter(isImage)
+    .map((item) => ({ src: attachmentThumbSrc(item), alt: item.name || "附件图片" }))
+    .filter((item) => item.src);
+  const src = attachmentThumbSrc(file);
+  const idx = Math.max(0, imageItems.findIndex((item) => item.src === src));
+  openImageLightbox({ src, alt: file.name || "附件图片", items: imageItems, index: idx, trigger: event?.currentTarget });
+}
+
+function removeComposerFile(index) {
+  removeAttachment(files.value, index);
+}
+
+async function sendGroupMessage() {
+  const target = currentComposer.value;
+  const gid = props.groupId;
+  const rawText = String(target.text || "").trim();
+  const items = [...(target.attachments || [])];
+  const quote = target.quote;
+  const refs = [...(target.taskRefs || [])];
+  if ((!rawText && !items.length) || props.readonly || uploading.value || !gid) return;
+  errorMsg.value = "";
+  const text = commandTextForBot(rawText, npcName.value, items.length > 0);
+  const payload = attachmentPayload(items);
+  const draftMsg = {
+    role: "user",
+    text,
+    ...payload,
+    quote,
+    ...(refs.length ? { taskRefs: refs } : {}),
+    ...(props.user
+      ? {
+          author: {
+            kind: "user",
+            id: props.user.id,
+            name: props.user.name || props.user.username || "我",
+            avatar: props.user.avatar || "",
+          },
+        }
+      : {}),
+    afterSeq: lastServerSeq.value,
+    _groupId: gid,
+  };
+  try {
+    const promise = outboxCtrl.enqueue(draftMsg);
+    target.text = "";
+    clearAttachments(target.attachments);
+    target.quote = undefined;
+    target.taskRefs = [];
+    void stick.scrollToBottom({ force: true });
+    void nextTick(() => composerInput.value?.focus());
+    return promise;
+  } catch (e) {
+    errorMsg.value = e?.message || "发送失败";
+  }
+}
+
+function retryMessage(message) {
+  return outboxCtrl.retry(message);
+}
+
+function onComposerKeydown(e) {
+  if (isImeEvent(e) || hasActionModifier(e)) return;
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    void sendGroupMessage();
+  }
+}
+
+function startQuickWork() {
+  void nextTick(() => composerInput.value?.focus());
+}
+
+async function stopGroupReply() {
+  if (!canStopReply.value || stoppingReply.value || !props.groupId || !employeeId.value) return;
+  stoppingReply.value = true;
+  errorMsg.value = "";
+  try {
+    await props.api(`/groups/${encodeURIComponent(props.groupId)}/cancel`, "POST", {
+      employeeId: employeeId.value,
+    });
+  } catch (e) {
+    errorMsg.value = e?.message || "停止回复失败";
+  } finally {
+    stoppingReply.value = false;
+  }
 }
 
 async function toggleSleep(next) {
-  if (!isMine.value || sleepSaving.value) return;
+  if (!isMine.value || sleepSaving.value || !employeeId.value) return;
   sleepSaving.value = true;
   errorMsg.value = "";
   try {
@@ -240,8 +762,9 @@ async function toggleSleep(next) {
       action: "settings",
       sleeping: Boolean(next),
     });
-    await refreshOwnEmployee();
+    localSleeping.value = Boolean(next);
     thoughtsRevision.value++;
+    emit("employee-updated", employeeId.value);
     emit("notice", next ? "已开启休眠模式，成员前往休憩角休息" : "已唤醒成员，返回工作室继续协作");
   } catch (e) {
     errorMsg.value = e?.message || "切换休眠状态失败";
@@ -288,25 +811,6 @@ function onThoughtAction(thought) {
   onThoughtChat(thought);
 }
 
-async function sendGroupQuickMessage() {
-  const raw = groupQuickDraft.value.trim();
-  if (props.readonly || sendingGroupQuick.value || !raw) return;
-  const name = props.npc?.name || "";
-  const text = name && !raw.includes(`@${name}`) ? `@${name} ${raw}` : raw;
-  sendingGroupQuick.value = true;
-  errorMsg.value = "";
-  try {
-    await props.api(`/groups/${encodeURIComponent(props.groupId)}/messages`, "POST", { text });
-    groupQuickDraft.value = "";
-    emit("group-message-sent", text);
-    emit("notice", `已在群聊中 @${name} 发送消息`);
-  } catch (e) {
-    errorMsg.value = e?.message || "发送失败";
-  } finally {
-    sendingGroupQuick.value = false;
-  }
-}
-
 function onKeydown(e) {
   if (e.key === "Escape") {
     if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
@@ -317,11 +821,15 @@ function onKeydown(e) {
 }
 
 onMounted(() => window.addEventListener("keydown", onKeydown, true));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
+onBeforeUnmount(() => {
+  disposed = true;
+  for (const c of composersByEmp.values()) clearAttachments(c.attachments);
+  window.removeEventListener("keydown", onKeydown, true);
+});
 </script>
 
 <template>
-  <aside class="npc-drawer" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="dialog" aria-modal="false" :aria-label="`${npc.name} 成员抽屉`">
+  <aside class="npc-drawer" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="dialog" aria-modal="false" :aria-label="`${npcName} 成员抽屉`">
     <!-- Refined Modern Glass Colleague Header -->
     <header class="drawer-header">
       <div class="portrait-frame" :class="{ calm: seriousWorkLock }">
@@ -333,7 +841,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 
       <div class="drawer-meta">
         <div class="name-row">
-          <h2>{{ empDetail?.name || npc.name }}</h2>
+          <h2>{{ npcName }}</h2>
           <span class="role-pill">{{ roleTitle }}</span>
           <MoodWeather v-if="moodWeather" :weather="moodWeather" />
         </div>
@@ -402,68 +910,183 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 
     <p v-if="errorMsg" class="drawer-error" role="alert">{{ errorMsg }}</p>
 
-    <!-- TAB 1: 1v1 PRIVATE CHAT (mine) OR GROUP-FILTERED VIEW (other owner) -->
-    <div v-if="activeTab === 'chat'" class="drawer-pane chat-pane">
-      <template v-if="isMine">
-        <EmployeeChat
-          v-if="user?.id && employeeId"
-          :key="user.id + ':' + employeeId"
-          :api="api"
-          :user-id="user.id"
-          :employee-id="employeeId"
-          :name="empDetail?.name || npc.name"
-          :avatar="empDetail?.avatar || npc.avatar"
-          :readonly="readonly"
-          :sleeping="isSleeping"
-          :can-manage="Boolean(empDetail?.canManage ?? true)"
-          :active="activeTab === 'chat'"
-          :composer="currentComposer"
-          :revision="chatRevision"
-          :event="scopedChatEvent"
-          :tasks="empDetail?.tasks || empTasks"
-          :task-by-id="ownTaskMap"
-          @task="emit('open-task', { employeeId, taskId: $event })"
-          @wake="toggleSleep(false)"
-        />
-      </template>
+    <!-- TAB 1: IN-GROUP @-MENTION CHAT (never private DM!) -->
+    <div
+      v-if="activeTab === 'chat'"
+      class="drawer-pane chat-pane"
+      :class="{ 'is-dragging': dragging && !readonly }"
+      @dragenter="!readonly && dragenter($event)"
+      @dragover="!readonly && dragover($event)"
+      @dragleave="!readonly && dragleave($event)"
+      @drop="!readonly && drop($event)"
+    >
+      <div class="group-chat-strip">
+        <span class="group-at-badge">群聊 @{{ npcName }}</span>
+        <span class="group-at-tip">发往「{{ group?.name || "当前群聊" }}」并自动 @，非私聊</span>
+        <span v-if="!isMine" class="guest-tag">其他成员邀请</span>
+      </div>
 
-      <div v-else class="guest-npc-pane">
-        <div class="guest-banner">
-          <span>🔒</span>
-          <div>
-            <strong>这是其他成员邀请入群的同事</strong>
-            <p>为严守私聊隐私边界，这里仅展示其在工作室的公开动态与群内发言；你可以直接在下方 @{{ npc.name }} 发送协作指令。</p>
+      <div v-if="isSleeping" class="drawer-sleep-strip" role="status">
+        <span>💤 {{ npcName }} 当前处于睡眠模式，暂不响应群内消息</span>
+        <button v-if="isMine && !readonly" type="button" class="sleep-wake-btn" :disabled="sleepSaving" @click="toggleSleep(false)">
+          {{ sleepSaving ? "唤醒中…" : "立即唤醒" }}
+        </button>
+      </div>
+
+      <div class="drawer-chat-stage">
+        <div ref="chatScroll" class="drawer-chat-scroll" aria-live="polite" :aria-busy="messagesLoading && !messagesLoaded">
+          <div v-if="hasMoreMessages" class="drawer-older-wrap">
+            <button type="button" class="glass-sm-btn" :disabled="loadingOlder" @click="loadOlderMessages">
+              {{ loadingOlder ? "正在加载更早消息…" : "加载更早消息" }}
+            </button>
+          </div>
+
+          <div v-if="messagesLoading && !messagesLoaded && !shownRows.length" class="drawer-loading">
+            正在读取群内对话记录…
+          </div>
+
+          <div v-else-if="messagesLoaded && !shownRows.length && !isRunningInGroup" class="drawer-chat-empty">
+            <strong>在群里 @{{ npcName }} 开始协作</strong>
+            <p>直接在这里发消息会自动发送到「{{ group?.name || "当前群聊" }}」并 @{{ npcName }}，群成员同步可见。</p>
+            <div class="empty-quick-actions">
+              <button v-if="!readonly" type="button" class="glass-sm-btn" @click="startQuickWork">+ 交代新工作</button>
+              <button type="button" class="glass-sm-btn" @click="activeTab = 'tasks'">≡ 查看工作进度</button>
+            </div>
+          </div>
+
+          <div v-else class="drawer-msg-list">
+            <div v-for="row in shownRows" :key="row.key" class="drawer-msg-row">
+              <p v-if="row.message.notice" class="drawer-notice" :data-message-seq="row.message.seq">{{ row.message.text }}</p>
+              <ChatMessage
+                v-else
+                :message="row.message"
+                :continued="row.continued"
+                :group-pos="row.groupPos"
+                :avatars="resolvedAvatars"
+                :hidden-task-ids="row.cards?.hiddenTaskIds"
+                :hide-step-output="row.cards?.hideStepOutput"
+                :viewer-id="user?.id"
+                :group-id="groupId"
+                :task-status="mergedTaskStatus"
+                :task-by-id="effectiveTaskMap"
+                :load-step-output="onLoadStepOutput"
+                :open-author="canSwitchAuthor(row.message.author)"
+                :mention-author="!readonly"
+                :employee-id="row.message.author?.id"
+                :name="row.message.author?.name"
+                :quotable="!readonly"
+                :rememberable="!readonly && canRememberAuthor(row.message.author)"
+                :remember-action="rememberGroupMessage"
+                @quote="quoteMessage"
+                @refill="refillMessage"
+                @jump="jumpTo"
+                @task="openMessageTask(row.message, $event)"
+                @retry="retryMessage"
+                @author="emit('select-npc', $event)"
+                @mention="mentionMember"
+              />
+            </div>
+
+            <article v-if="isRunningInGroup" class="drawer-typing" role="status" :aria-label="npcName + ' 正在群里回复'">
+              <span class="drawer-typing-ava" aria-hidden="true">
+                <EmployeeAvatar :employee-id="employeeId" :name="npcName" :avatar="npcAvatar" />
+              </span>
+              <div class="drawer-typing-body">
+                <div class="drawer-typing-head">
+                  <strong>{{ npcName }}</strong>
+                  <span>正在群里回复</span>
+                  <button
+                    v-if="canStopReply"
+                    type="button"
+                    class="glass-sm-btn danger-stop"
+                    :disabled="stoppingReply"
+                    @click="stopGroupReply"
+                  >
+                    {{ stoppingReply ? "停止中…" : "停止" }}
+                  </button>
+                </div>
+                <div class="drawer-typing-dots"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+              </div>
+            </article>
           </div>
         </div>
-        <div class="guest-msgs">
-          <p v-if="!nonOwnerGroupMsgs.length" class="drawer-empty">暂时没有关于 {{ npc.name }} 的近期群聊记录。</p>
-          <article v-for="m in nonOwnerGroupMsgs" :key="m.seq" class="guest-msg-card">
-            <div class="gm-head">
-              <strong>{{ m.author?.name || "成员" }}</strong>
-              <time>{{ formatShortTownDate(m.at) }}</time>
-            </div>
-            <p>{{ m.displayText || m.text }}</p>
-          </article>
+
+        <button
+          v-if="stick.showJumpButton.value"
+          type="button"
+          class="drawer-jump-bottom"
+          :aria-label="stick.unreadCount.value > 0 ? `${stick.unreadCount.value} 条新消息，回到底部` : '回到底部'"
+          @click="stick.jumpToBottom('smooth')"
+        >
+          <Icon name="down" :size="13" />
+          <span>{{ stick.unreadCount.value > 0 ? `${stick.unreadCount.value} 条新消息` : "回到底部" }}</span>
+        </button>
+
+        <div v-if="dragging && !readonly" class="drawer-drop-overlay" aria-hidden="true">
+          <span>松开鼠标添加附件</span>
         </div>
-        <form v-if="!readonly" class="guest-composer" @submit.prevent="sendGroupQuickMessage">
-          <input
-            v-model="groupQuickDraft"
-            maxlength="2000"
-            :placeholder="`在群里 @${npc.name} 说点什么…`"
-          />
-          <button type="submit" class="accent-sm-btn" :disabled="sendingGroupQuick || !groupQuickDraft.trim()">
-            {{ sendingGroupQuick ? "发送中…" : "群内 @" }}
-          </button>
-        </form>
       </div>
+
+      <p v-if="readonly" class="drawer-readonly-note">
+        <Icon name="lock" :size="13" />
+        <span>只读账号只能查看群内对话。</span>
+      </p>
+
+      <form v-else class="drawer-composer" :class="{ dragging }" @paste="paste" @submit.prevent="sendGroupMessage">
+        <ComposerTaskRefs :refs="taskRefs" @open="openRefTask" @remove="removeTaskRef" />
+        <ComposerQuote v-if="quoted" :quote="quoted" @jump="jumpTo" @remove="quoted = undefined" />
+        <div v-if="uploading" class="drawer-upload-bar" role="status" aria-live="polite">
+          <span>正在上传附件{{ uploadQueuedCount > 1 ? `（${uploadQueuedCount} 个）` : "" }}… {{ uploadProgress }}%</span>
+          <button type="button" class="glass-sm-btn" @click="cancelUpload">取消</button>
+        </div>
+        <div v-if="files.length" class="drawer-attachments">
+          <div v-for="(file, index) in files" :key="(file.previewUrl || file.name || '') + '-' + index" class="attachment-chip" :class="{ 'has-thumb': isImage(file) && attachmentThumbSrc(file) }">
+            <button v-if="isImage(file) && attachmentThumbSrc(file)" type="button" class="attach-thumb-btn" :title="'预览 ' + file.name" @click="previewAttachment(file, $event)">
+              <img :src="attachmentThumbSrc(file)" :alt="file.name" class="attach-thumb" />
+            </button>
+            <span v-else class="attach-file-icon" aria-hidden="true"><Icon :name="isImage(file) ? 'image' : 'file'" :size="12" /></span>
+            <span class="attach-name truncate" :title="file.name">{{ file.name }}</span>
+            <button type="button" class="attach-remove" :aria-label="'移除 ' + file.name" :title="'移除 ' + file.name" @click="removeComposerFile(index)"><Icon name="close" :size="12" /></button>
+          </div>
+        </div>
+        <div class="drawer-composer-row">
+          <input ref="fileInput" type="file" hidden multiple @change="upload" />
+          <button type="button" class="icon attach" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" :disabled="uploading" @click="fileInput.click()">
+            <Icon name="paperclip" :size="16" />
+          </button>
+          <MentionTextarea
+            ref="composerInput"
+            v-model="draft"
+            class="composer-input"
+            :members="groupMentionMembers"
+            :tasks="groupTasks"
+            :auto-grow="true"
+            rows="1"
+            maxlength="20000"
+            :placeholder="`在群里 @${npcName} 说点什么，输入 # 引用任务，/new 开新任务…`"
+            @keydown="onComposerKeydown"
+            @pick-task="addTaskRef"
+          />
+          <button
+            type="submit"
+            class="primary drawer-send-btn"
+            :disabled="(!draft.trim() && !files.length) || uploading"
+            :aria-label="uploading ? '正在上传附件' : `在群里 @${npcName} 发送`"
+            :title="`发送到当前群聊并 @${npcName}`"
+          >
+            <Icon name="send" :size="16" />
+          </button>
+        </div>
+        <p class="drawer-composer-hint">发送到群聊并自动 @{{ npcName }} · # 引用任务 · /new 开新任务 · Enter 发送</p>
+      </form>
     </div>
 
     <!-- TAB 2: TASKS & TROPHY CLAIM -->
     <div v-else-if="activeTab === 'tasks'" class="drawer-pane scroll-pane">
       <div v-if="!empTasks.length" class="drawer-empty-card">
         <span>📋</span>
-        <strong>{{ npc.name }} 当前还没有接单记录</strong>
-        <p>前往任务看板发布新需求，或在对话中直接安排工作即可。</p>
+        <strong>{{ npcName }} 当前还没有接单记录</strong>
+        <p>前往任务看板发布新需求，或在对话中直接 @{{ npcName }} 安排工作即可。</p>
       </div>
       <div v-else class="drawer-task-list">
         <article
@@ -507,7 +1130,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
       </div>
     </div>
 
-    <!-- TAB 3: ZERO-NUMBER CO-OP JOURNAL, PERSONAL LIFE BEAT, ASYMMETRIC COLLEAGUE BONDS & REVERSE QUESTS -->
+    <!-- TAB 3: ZERO-NUMBER CO-OP JOURNAL, PERSONAL LIFE BEAT & ASYMMETRIC COLLEAGUE BONDS -->
     <div v-else-if="activeTab === 'journal'" class="drawer-pane scroll-pane">
       <div v-if="dossierLoading && !dossier" class="drawer-loading">正在翻阅手记与团队印象…</div>
 
@@ -549,7 +1172,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
               <span class="rel-tag">{{ rel.tag }}</span>
             </div>
             <div class="rel-views">
-              <p><span class="view-who">{{ npc.name }} 眼里的 TA：</span>{{ rel.myImpression }}</p>
+              <p><span class="view-who">{{ npcName }} 眼里的 TA：</span>{{ rel.myImpression }}</p>
               <p><span class="view-who">{{ rel.peerName }} 眼里的 TA：</span>{{ rel.theirImpression }}</p>
             </div>
             <ul v-if="rel.sharedMoments?.length" class="rel-moments">
@@ -576,9 +1199,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
           :key="'th-' + employeeId"
           :api="api"
           :employee-id="employeeId"
-          :name="empDetail?.name || npc.name"
-          :avatar="empDetail?.avatar || npc.avatar"
-          :can-manage="Boolean(empDetail?.canManage ?? true)"
+          :name="npcName"
+          :avatar="npcAvatar"
+          :can-manage="!readonly"
           :readonly="readonly"
           :sleeping="isSleeping"
           :working="!isSleeping && empTasks.some((t) => t.status === 'running')"
@@ -875,10 +1498,238 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   overflow: hidden;
 }
 .chat-pane {
+  position: relative;
   background: var(--surface, #ffffff);
 }
-.chat-pane :deep(.sleep-strip .link) {
-  display: none;
+.group-chat-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 7px 14px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(248, 250, 252, 0.78);
+  font-size: 11.5px;
+  flex: none;
+}
+.group-at-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(40, 96, 225, 0.11);
+  color: #1c4cbc;
+  font-weight: 700;
+}
+.group-at-tip {
+  color: #64748b;
+  flex: 1;
+  min-width: 0;
+}
+.guest-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.drawer-sleep-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid rgba(51, 65, 85, 0.12);
+  background: rgba(241, 245, 249, 0.85);
+  color: #475569;
+  font-size: 11.5px;
+  flex: none;
+}
+.sleep-wake-btn {
+  min-height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(40, 96, 225, 0.3);
+  border-radius: 999px;
+  background: rgba(40, 96, 225, 0.09);
+  color: #1c4cbc;
+  font-size: 11px;
+  font-weight: 600;
+}
+.drawer-chat-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.drawer-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 16px;
+}
+.drawer-older-wrap {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+.drawer-chat-empty {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  padding: 28px 14px 18px;
+}
+.drawer-chat-empty strong {
+  font-size: 18px;
+  font-weight: 700;
+  color: #15181e;
+}
+.drawer-chat-empty p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #64748b;
+}
+.empty-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.drawer-msg-list {
+  display: grid;
+  gap: 2px;
+}
+.drawer-notice {
+  margin: 8px auto;
+  text-align: center;
+  font-size: 11px;
+  color: #64748b;
+}
+.drawer-typing {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 0 4px;
+}
+.drawer-typing-ava {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex: none;
+}
+.drawer-typing-body {
+  display: grid;
+  gap: 4px;
+}
+.drawer-typing-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #64748b;
+}
+.drawer-typing-head strong {
+  color: #15181e;
+}
+.danger-stop {
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.28);
+}
+.drawer-jump-bottom {
+  position: absolute;
+  right: 14px;
+  bottom: 10px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 11px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+}
+.drawer-drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 8;
+  display: grid;
+  place-items: center;
+  border: 2px dashed rgba(40, 96, 225, 0.5);
+  border-radius: 14px;
+  background: rgba(239, 246, 255, 0.88);
+  color: #1c4cbc;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.drawer-readonly-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 14px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  color: #64748b;
+  font-size: 12px;
+}
+.drawer-composer {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px 10px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.9);
+  flex: none;
+}
+.drawer-upload-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #475569;
+}
+.drawer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.drawer-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid rgba(15, 23, 42, 0.13);
+  border-radius: 14px;
+  background: #ffffff;
+}
+.drawer-composer-row :deep(textarea) {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 5px 4px;
+  font-size: 13px;
+}
+.drawer-send-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  flex: none;
+}
+.drawer-composer-hint {
+  margin: 0;
+  padding: 0 2px;
+  font-size: 11px;
+  color: #64748b;
 }
 .scroll-pane {
   overflow-y: auto;
@@ -912,72 +1763,6 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 .drawer-empty-card p {
   font-size: 12px;
   color: #64748b;
-}
-.guest-npc-pane {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  background: rgba(248, 250, 252, 0.52);
-}
-.guest-banner {
-  display: flex;
-  gap: 10px;
-  margin: 12px 14px;
-  padding: 10px 12px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.85);
-  font-size: 12px;
-}
-.guest-banner p {
-  margin: 2px 0 0;
-  color: #64748b;
-}
-.guest-msgs {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: grid;
-  align-content: start;
-  gap: 8px;
-  padding: 0 14px 12px;
-}
-.guest-msg-card {
-  padding: 9px 12px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 11px;
-  background: #ffffff;
-  font-size: 12.5px;
-}
-.gm-head {
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 3px;
-  font-size: 11px;
-  color: #64748b;
-}
-.guest-composer {
-  display: flex;
-  gap: 8px;
-  padding: 10px 14px;
-  border-top: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(248, 250, 252, 0.86);
-}
-.guest-composer input {
-  flex: 1;
-  border: 1px solid rgba(15, 23, 42, 0.14);
-  border-radius: 10px;
-  background: #ffffff;
-}
-.accent-sm-btn {
-  min-height: 32px;
-  padding: 0 12px;
-  border: 1px solid #2860e1;
-  border-radius: 9px;
-  background: #2860e1;
-  color: #ffffff;
-  font-weight: 600;
 }
 .drawer-task-list {
   display: grid;
@@ -1251,7 +2036,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   border-color: rgba(148, 174, 240, 0.2);
   background: linear-gradient(145deg, rgba(30, 41, 70, 0.9) 0%, rgba(18, 24, 42, 0.95) 100%);
 }
-[data-town-theme="dark"] .role-pill {
+[data-town-theme="dark"] .role-pill,
+[data-town-theme="dark"] .group-at-badge {
   border-color: rgba(122, 162, 255, 0.32);
   background: rgba(122, 162, 255, 0.16);
   color: #a9c4ff;
@@ -1264,7 +2050,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 [data-town-theme="dark"] .dt-title-btn,
 [data-town-theme="dark"] .tl-head,
 [data-town-theme="dark"] .ep-text,
-[data-town-theme="dark"] .view-who {
+[data-town-theme="dark"] .view-who,
+[data-town-theme="dark"] .drawer-chat-empty strong,
+[data-town-theme="dark"] .drawer-typing-head strong {
   color: #eef2ff;
 }
 [data-town-theme="dark"] .life-beat-card {
@@ -1282,9 +2070,34 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   color: #e2e8f0;
 }
 [data-town-theme="dark"] .drawer-tabs,
-[data-town-theme="dark"] .guest-composer {
-  background: rgba(14, 19, 34, 0.72);
+[data-town-theme="dark"] .group-chat-strip,
+[data-town-theme="dark"] .drawer-composer {
+  background: rgba(14, 19, 34, 0.8);
   border-color: rgba(148, 174, 240, 0.12);
+}
+[data-town-theme="dark"] .drawer-sleep-strip {
+  background: rgba(30, 41, 59, 0.72);
+  border-bottom-color: rgba(148, 174, 240, 0.14);
+  color: #cbd5e1;
+}
+[data-town-theme="dark"] .sleep-wake-btn {
+  border-color: rgba(122, 162, 255, 0.36);
+  background: rgba(122, 162, 255, 0.16);
+  color: #c7d9ff;
+}
+[data-town-theme="dark"] .drawer-composer-row {
+  background: rgba(18, 24, 41, 0.92);
+  border-color: rgba(148, 174, 240, 0.18);
+}
+[data-town-theme="dark"] .drawer-jump-bottom {
+  background: rgba(24, 32, 54, 0.94);
+  border-color: rgba(148, 174, 240, 0.22);
+  color: #dce7ff;
+}
+[data-town-theme="dark"] .drawer-drop-overlay {
+  background: rgba(20, 32, 62, 0.88);
+  border-color: rgba(122, 162, 255, 0.56);
+  color: #c7d9ff;
 }
 [data-town-theme="dark"] .d-tab,
 [data-town-theme="dark"] .glass-sm-btn {
@@ -1304,19 +2117,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 [data-town-theme="dark"] .coop-timeline li,
 [data-town-theme="dark"] .rel-card,
 [data-town-theme="dark"] .episodic-list li,
-[data-town-theme="dark"] .guest-msg-card,
-[data-town-theme="dark"] .guest-banner,
 [data-town-theme="dark"] .drawer-empty-card {
   background: rgba(26, 34, 56, 0.78);
   border-color: rgba(148, 174, 240, 0.14);
-  color: #eef2ff;
-}
-[data-town-theme="dark"] .guest-npc-pane {
-  background: rgba(12, 16, 29, 0.65);
-}
-[data-town-theme="dark"] .guest-composer input {
-  background: rgba(14, 19, 34, 0.88);
-  border-color: rgba(148, 174, 240, 0.18);
   color: #eef2ff;
 }
 [data-town-theme="dark"] .journal-section h3 {
@@ -1329,13 +2132,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 [data-town-theme="dark"] .rel-views,
 [data-town-theme="dark"] .act-pill,
 [data-town-theme="dark"] .episodic-quote,
-[data-town-theme="dark"] .guest-banner p,
 [data-town-theme="dark"] .drawer-empty,
+[data-town-theme="dark"] .drawer-chat-empty p,
+[data-town-theme="dark"] .group-at-tip,
+[data-town-theme="dark"] .drawer-composer-hint,
 [data-town-theme="dark"] .rel-moments {
   color: #94a3c4;
 }
 [data-town-theme="dark"] .ep-zone,
-[data-town-theme="dark"] .zone-pill {
+[data-town-theme="dark"] .zone-pill,
+[data-town-theme="dark"] .guest-tag {
   background: rgba(148, 174, 240, 0.12);
   color: #cbd5f0;
 }

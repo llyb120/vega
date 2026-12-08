@@ -53,15 +53,25 @@ test("@名称 of known employees render as links; emails, code and unknown names
   assert.doesNotMatch(renderMarkdown("@测试助手").html, /mention/);
 });
 
-test("group mentions: own employees link to their chat, users and other people's employees are highlighted only", async () => {
+test("group mentions: all group employees link to their in-group @-chat; users are highlighted only", async () => {
   const { renderMarkdown } = await import("../web/src/markdown.js");
   const group = { creatorId: "u1", users: [{ id: "u1", name: "alice" }, { id: "u2", name: "bob" }], employees: [{ id: "e1", name: "小A", mine: true }, { id: "e2", name: "小B", mine: false, ownerName: "bob" }] };
   const { html } = renderMarkdown("@小A 写代码，@小B 测试，@bob 看一下", { mentions: groupMentionPeople(group) });
   assert.match(html, /<a class="mention" href="\/employees\/e1" data-employee="e1">@小A<\/a>/);
-  assert.match(html, /<span class="mention">@小B<\/span>/);
+  assert.match(html, /<a class="mention" href="\/employees\/e2" data-employee="e2">@小B<\/a>/);
   assert.match(html, /<span class="mention">@bob<\/span>/);
   // The picker lists employees first, then the other users (the writer excluded).
   assert.deepEqual(groupMembers(group, "u1").map((m: any) => [m.name, m.hint]), [["小A", "我的热心市民"], ["小B", "bob的热心市民"], ["bob", "用户"]]);
+});
+
+test("commandTextForBot prepends @name for in-group member chats while preserving /new and avoiding duplicates", async () => {
+  const { commandTextForBot } = await import("../web/src/mention.js");
+  assert.equal(commandTextForBot("请汇报进展", "情报开发测试"), "@情报开发测试 请汇报进展");
+  assert.equal(commandTextForBot("@情报开发测试 请汇报进展", "情报开发测试"), "@情报开发测试 请汇报进展");
+  assert.equal(commandTextForBot("@情报开发测试，查一下", "情报开发测试"), "@情报开发测试，查一下");
+  assert.equal(commandTextForBot("/new 重新开发", "情报开发测试"), "/new @情报开发测试 重新开发");
+  assert.equal(commandTextForBot("/new", "情报开发测试", false), "/new");
+  assert.equal(commandTextForBot("", "情报开发测试", true), "@情报开发测试");
 });
 
 test("group avatar: the 群主 is the first tile, then users, then employees; up to 9 tiles in a 1/2/3-column grid", () => {
