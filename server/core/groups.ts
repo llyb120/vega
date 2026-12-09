@@ -603,6 +603,7 @@ export class Groups {
         .filter((m) => !m.delivery && !m.progress && !m.stepOutput && (topic ? m.topicTaskId === topic.task.id : !m.topicTaskId)).at(-1);
       if (tail?.notice && tail?.newTask && (!tail.actorId || tail.actorId === viewer.id)) newTask = true;
     }
+    await this.engine.tokenBudget.assertCanInvoke();
     const canDeduplicate = !!clientMessageId;
     const save = async () => {
       if (canDeduplicate) {

@@ -21,6 +21,7 @@ import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { Vault, VAULT_USAGE } from "./vault";
 import { requireSceneModel, schedulerLimits, type Config } from "./config";
 import { assertAndReserveBotInTx, BotLimitError, getBotCreationSnapshot, getBotPolicy } from "./bot-policy";
+import { isTokenBudgetTrippedError } from "./token-budget";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { extractGitAuditEvidence, type GitAuditEvidence } from "./agent-phase";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
@@ -1102,6 +1103,8 @@ export type EmployeeRuntime = {
   systemConfig?: () => Obj | Promise<Obj>;
   /** Effective config resolved for a specific owner user (personal override or opaque admin reuse). */
   configForUser?: (userId?: string) => Obj | Promise<Obj>;
+  /** Synchronous check whether the global daily token budget circuit breaker is tripped. */
+  isTokenBudgetTripped?: () => boolean;
   isolated?: boolean;
   presence?: () => Promise<Presence>;
   /** 已连接的客户端。 */
@@ -1802,19 +1805,19 @@ export class Employee {
     });
   }
   async drain() {
-    if (this.draining || this.starting || this.isDraining()) {
-      if (!this.isDraining()) this.rerun = true;
+    if (this.draining || this.starting || this.isDraining() || this.isBudgetPaused()) {
+      if (!this.isDraining() && !this.isBudgetPaused()) this.rerun = true;
       return;
     }
     this.draining = true;
     try {
-      const employees = (await this.all()).filter((e) => !e.closed && !e.deleting && !e.deleted && !e.resetting && !e.isDraining());
-      if (!employees.length || this.closed || this.isDraining()) return;
+      const employees = (await this.all()).filter((e) => !e.closed && !e.deleting && !e.deleted && !e.resetting && !e.isDraining() && !e.isBudgetPaused());
+      if (!employees.length || this.closed || this.isDraining() || this.isBudgetPaused()) return;
       this.priority.clear();
       const now = Date.now();
       const limits = schedulerLimits(await (this.runtime.systemConfig ? this.runtime.systemConfig() : this.runtime.config()));
       const tickSafe = async (employee: Employee, opts: TickOptions): Promise<TickResult | undefined> => {
-        if (this.closed || this.isDraining()) return undefined;
+        if (this.closed || this.isDraining() || this.isBudgetPaused()) return undefined;
         try { return await employee.tick(now, opts); }
         catch (e: any) {
           employee.runtime.emit("employee_error", { employeeId: employee.employeeId, message: e.message });
@@ -2050,7 +2053,7 @@ export class Employee {
       this.draining = false;
       if (this.rerun) {
         this.rerun = false;
-        if (!this.isDraining()) this.schedule();
+        if (!this.isDraining() && !this.isBudgetPaused()) this.schedule();
       }
     }
   }
@@ -2896,6 +2899,10 @@ export class Employee {
   isDraining(): boolean {
     const root = this.root || this;
     return this.deployDraining || root.deployDraining;
+  }
+  /** True while global daily token budget circuit breaker is tripped. */
+  isBudgetPaused(): boolean {
+    return Boolean((this.root || this).runtime.isTokenBudgetTripped?.());
   }
   close() {
     this.closed = true;
@@ -7177,7 +7184,7 @@ export class Employee {
       globalContended: false,
       localContended: false,
     };
-    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting || this.isDraining()) return emptyResult;
+    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting || this.isDraining() || this.isBudgetPaused()) return emptyResult;
     const mode: TickMode = opts?.mode ?? "all";
     const maxClaim = opts?.maxClaim ?? (mode === "maintenance" ? 0 : Infinity);
     const updateContention = opts?.updateContention ?? true;
@@ -7384,7 +7391,7 @@ export class Employee {
     try {
       await this.store.transaction(async () => {
         const s = await this.state();
-        if (this.deleting || this.deleted || this.resetting || s.sleeping || this.isDraining()) return;
+        if (this.deleting || this.deleted || this.resetting || s.sleeping || this.isDraining() || this.isBudgetPaused()) return;
         for (const task of s.tasks) {
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);
@@ -8152,6 +8159,15 @@ export class Employee {
                     t.status = "queued";
                     t.nextCheckAt = 0;
                     t.queueReason = "热心市民已进入睡眠模式，唤醒后继续。";
+                    willSleep = true;
+                  } else if (error && isTokenBudgetTrippedError(error)) {
+                    // Token budget circuit breaker tripped: pause task cleanly without burning fault attempts or tainting memories.
+                    delete t.backgroundWait;
+                    delete t.quantumYield;
+                    delete t.backoffYield;
+                    t.status = "queued";
+                    t.nextCheckAt = 0;
+                    t.queueReason = "系统 Token 预算已触发熔断，暂停执行；管理员手动启动后自动继续。";
                     willSleep = true;
                   } else if (suspension && !error && !this.resetting) {
                     if (suspensionKind === "quantum") {

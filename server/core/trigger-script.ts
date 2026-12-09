@@ -6,6 +6,7 @@ import { redactModelForViewer, sanitizeOpaqueProviderError } from "./user-config
 import type { Engine } from "./engine";
 import type { Message } from "./store";
 import type { Tool } from "./provider";
+import { isTokenBudgetTrippedError } from "./token-budget";
 
 export const SCRIPT_MAX_CHARS = 16_000;
 export const MAX_TRIGGER_BODY_BYTES = 256 * 1024;
@@ -1199,6 +1200,7 @@ export async function generateTriggerScript(
 ): Promise<TriggerScriptGenerateResult> {
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
   check(prompt.length > 0 && prompt.length <= 4000, 400, "请填写 1–4000 字的脚本编写需求");
+  await engine.tokenBudget.assertCanInvoke();
 
   const isAdmin = await engine.isAdminUser(userId);
   const config = await engine.configForUser(userId);
@@ -1263,11 +1265,11 @@ export async function generateTriggerScript(
         throw Error("生成的脚本校验未通过：" + issue);
       }
     } catch (error) {
-      if (abort.aborted) throw error;
+      if (abort.aborted || isTokenBudgetTrippedError(error)) throw error;
       lastError = error;
     }
   }
-  if (!isAdmin && lastError && typeof lastError === "object" && (lastError as any).providerScope === "system") {
+  if (!isAdmin && lastError && !isTokenBudgetTrippedError(lastError) && typeof lastError === "object" && (lastError as any).providerScope === "system") {
     throw Error(sanitizeOpaqueProviderError(lastError, "system", false));
   }
   throw lastError || Error("编码模型生成脚本失败，请稍后重试");

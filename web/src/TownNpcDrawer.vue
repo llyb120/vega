@@ -411,6 +411,13 @@ const outboxCtrl = useOutbox({
       }
     }
   },
+  onError: (err, _message, ctx) => {
+    if (!disposed && ctx.isCurrent() && err && !err.aborted) {
+      const msg = err.message || "发送失败";
+      errorMsg.value = msg;
+      emit("error", msg);
+    }
+  },
 });
 
 const outbox = outboxCtrl.items;

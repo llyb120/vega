@@ -5,6 +5,7 @@ import { vaultSite } from "./credentials";
 import { sceneModels, type Model } from "./config";
 import { ProviderError } from "./provider";
 import type { UsageScope } from "./request-usage";
+import { isTokenBudgetTrippedError } from "./token-budget";
 
 export const VAULT_VERIFY_TIMEOUT_MS = 30_000;
 export const VAULT_VERIFY_TOTAL_BUDGET_MS = 60_000;
@@ -108,6 +109,7 @@ export async function verifyVaultUse(
       break;
     } catch (error) {
       signal.throwIfAborted();
+      if (isTokenBudgetTrippedError(error)) throw error;
       const attemptTimedOut = timeoutSig.aborted || (error as any)?.name === "TimeoutError";
       if (attemptTimedOut) timedOut = true;
       failure = error;

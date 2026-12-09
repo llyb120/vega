@@ -59,6 +59,7 @@ import {
 import type { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, type Emit } from "./provider";
+import { TokenBudgetGuard, isTokenBudgetTrippedError } from "./token-budget";
 import {
   isInvalidImageError,
   isInvalidVideoError,
@@ -447,6 +448,7 @@ export class Engine {
   /** Optional overrides for phase ProgressWatchdog soft duration/token checkpoints (e.g. deterministic tests). */
   phaseWatchdogOptions?: { maxDurationMs?: number; maxTokens?: number; now?: () => number };
   providers = new Providers();
+  tokenBudget!: TokenBudgetGuard;
   readonly backgroundResults: ((session: string) => BackgroundResult | undefined)[] = [
     backgroundBashResult,
     backgroundAgentResult,
@@ -1098,6 +1100,7 @@ export class Engine {
     // Key files a crashed run left behind (KeyFiles removes them when a run ends).
     await rm(keyDir(store.files.root), { recursive: true, force: true });
     await engine.vault.key();
+    await engine.tokenBudget.hydrate();
     await migrateVaultOwnership(store);
     await migrateWorkPrinciples(store);
     await engine.fire.recover();
@@ -1109,9 +1112,22 @@ export class Engine {
     public chrome: Chrome,
   ) {
     this.providers.resolveImage = (im) => this.store.imageData(im);
+    this.tokenBudget = new TokenBudgetGuard(store, {
+      flushUsage: () => this.providers.flushUsage(),
+      onChange: (status) => {
+        this.emit({ type: "token_budget_changed", data: status });
+      },
+      onResumed: () => {
+        if (!this.closing && !this.isDraining() && !this.employee?.closed) {
+          this.employee?.wake(Date.now());
+        }
+      },
+    });
+    this.providers.beforeChat = () => this.tokenBudget.assertCanInvoke();
     this.providers.onRequestUsage = async (usage) => {
       const estimatedNanos = await this.catalog.requestEstimate(usage).catch(() => undefined);
       await this.store.recordTokenUsage({ ...usage, estimatedNanos });
+      await this.tokenBudget.observeUsage().catch(() => {});
     };
     this.events.setMaxListeners(256);
     this.mcpOAuth = new McpOAuthManager(store, (employeeId) => this.invalidateEmployeeMcp(employeeId));
@@ -1153,6 +1169,7 @@ export class Engine {
       config: () => this.systemConfig(),
       systemConfig: () => this.systemConfig(),
       configForUser: (ownerId?: string) => this.configForUser(ownerId),
+      isTokenBudgetTripped: () => this.tokenBudget.isTrippedSync(),
       isolated: true,
       // 指定 clientId 时返回那台已连接的客户端；不传则返回任一在线客户端（若在线）。
       client: (ownerId, clientId) => {
@@ -1832,6 +1849,7 @@ export class Engine {
         }
       }
       const chatClientId = await this.chatExecutionClient(session, message, senderClientId);
+      await this.tokenBudget.assertCanInvoke();
       if (senderClientId && !target.employeeId && target.ownerId === message.actorId && target.preferredClientId !== senderClientId) {
         target.preferredClientId = senderClientId;
         await this.store.saveSession(target);
@@ -1881,6 +1899,7 @@ export class Engine {
     this.runStates.clear();
     this.redactors.clear();
     await this.flushPendingPersistence();
+    this.tokenBudget.detach();
     await Promise.allSettled([...this.triggers.pending]);
     await this.triggers.close();
     await Promise.all(
@@ -2146,6 +2165,7 @@ export class Engine {
     if (resolveContextMode(tools.config) === "acp") {
       if (!force && !await ctx.shouldEmergency()) return;
       const planSummary = await loadPlanSummary();
+      let budgetTrippedError: unknown;
       const summarize = async (summarySystem: string, transcript: string) => {
         const summaryID = sceneModels(tools.config, "lightweight")[0];
         let summaryModel = summaryID
@@ -2157,22 +2177,28 @@ export class Engine {
           maxOutputTokens: Math.min(summaryModel.maxOutputTokens || 2048, 2048),
         };
         const sig = AbortSignal.any([tools.signal, AbortSignal.timeout(30_000)]);
-        const reply = await this.providers.chat(
-          summaryModel,
-          summarySystem,
-          [{ role: "user", text: transcript }],
-          [],
-          sig,
-          undefined,
-          "",
-          undefined,
-          false,
-          usageScope(tools.session),
-          "acp-emergency",
-        );
-        return reply.text || "";
+        try {
+          const reply = await this.providers.chat(
+            summaryModel,
+            summarySystem,
+            [{ role: "user", text: transcript }],
+            [],
+            sig,
+            undefined,
+            "",
+            undefined,
+            false,
+            usageScope(tools.session),
+            "acp-emergency",
+          );
+          return reply.text || "";
+        } catch (err) {
+          if (isTokenBudgetTrippedError(err)) budgetTrippedError = err;
+          throw err;
+        }
       };
       const receipt = await ctx.emergency(force, summarize, redactSummary, planSummary ? { planSummary } : undefined);
+      if (budgetTrippedError) throw budgetTrippedError;
       if (receipt.status === "applied") {
         this.providers.resetCheckpoints(tools.session.id);
         this.emit({
@@ -2329,6 +2355,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       return { status: "applied", sourceTokens: used, resultTokens, savedTokens };
     } catch (error) {
       tools.signal.throwIfAborted();
+      if (isTokenBudgetTrippedError(error)) throw error;
       const receipt = await ctx.emergency(true, undefined, redactSummary, planSummary ? { planSummary } : undefined);
       if (receipt.status !== "applied") throw error;
       this.providers.resetCheckpoints(tools.session.id);
@@ -2475,6 +2502,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         ? "Service is draining for maintenance; new turns are paused"
         : "Session already running or service stopping",
     );
+    await this.tokenBudget.assertCanInvoke();
     const control = new AbortController();
     const abort = () => control.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
@@ -3358,6 +3386,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             break;
           } catch (e: any) {
             control.signal.throwIfAborted();
+            if (isTokenBudgetTrippedError(e)) throw e;
             void this.town?.observeUpstreamError(e).catch(() => {});
             effortGovernor.reset();
             if (e.kind === "repetitive") throw e;
@@ -3743,6 +3772,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             };
             emit("scene", { scene: a.scene, model: target.selection });
           } catch (e: any) {
+            if (isTokenBudgetTrippedError(e)) throw e;
             const viewerIsAdmin = await this.isAdminUser(session.ownerId);
             const safeErr =
               !viewerIsAdmin && (e?.providerScope === "system" || e instanceof ProviderError)
@@ -4183,6 +4213,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const ownerIsAdmin = !session?.ownerId || (await this.isAdminUser(session.ownerId));
       const isOpaqueSystemError =
         !ownerIsAdmin &&
+        !isTokenBudgetTrippedError(raw) &&
         ((raw as any).providerScope === "system" ||
           (raw instanceof ProviderError && raw.providerScope !== "user"));
       if (isOpaqueSystemError) {
@@ -4676,6 +4707,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           value: { status: phaseWaitClient ? "waiting_client" : "error", ...(phaseWaitClient ? { waitClient: phaseWaitClient } : {}), executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, error: phasePause, ...codeRestoreMeta, evidence },
         };
       } else if (runError && !steered) {
+        if (isTokenBudgetTrippedError(runError)) throw runError;
         const isPhaseOpaqueErr =
           !phaseOwnerIsAdmin &&
           ((runError as any)?.providerScope === "system" ||
@@ -4812,6 +4844,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         ...(cdpContentionReason ? { cdpContention: true, cdpContentionReason } : {}),
       };
     } catch (e: any) {
+      if (isTokenBudgetTrippedError(e)) throw e;
       if (control.signal.aborted && !isSteered()) throw e;
       if (e instanceof ClientOfflineWaitError && session.taskId) {
         return {
@@ -5428,6 +5461,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     };
     const done: Promise<void>[] = [];
     const activeIds = new Set<string>();
+    let budgetTrippedError: unknown;
     const needsSlot = (name: string) => !["spawn_agent", "interrupt_agent", "bash_poll", "code_agent", "browser_agent", "ui_polish_agent"].includes(name);
     for (const [i, c] of calls.entries()) {
       done.push(
@@ -5499,6 +5533,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               if (needsSlot(c.name)) release();
             }
           } catch (e: any) {
+            if (isTokenBudgetTrippedError(e)) budgetTrippedError ??= e;
             const msg = String(e?.message || e);
             output[i] = { value: { error: msg }, text: msg, error: true };
             batchYield?.notifyFastSiblingSettled();
@@ -5512,6 +5547,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       delete tools.batchYield;
       this.batchSpawnCache?.delete(calls);
     }
+    if (budgetTrippedError) throw budgetTrippedError;
     return output;
   }
 }

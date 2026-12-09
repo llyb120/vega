@@ -941,5 +941,14 @@ export function redactSseEventForViewer(
     }
     return event;
   }
+  if (event.type === "token_budget_changed" && event.data && typeof event.data === "object") {
+    return {
+      ...event,
+      data: {
+        tripped: Boolean(event.data.tripped),
+        trippedAt: typeof event.data.trippedAt === "number" ? event.data.trippedAt : null,
+      },
+    };
+  }
   return event;
 }

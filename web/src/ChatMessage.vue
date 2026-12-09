@@ -361,9 +361,12 @@ onBeforeUnmount(() => {
       </div>
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
-      <div v-if="message.sendStatus" class="chat-send-status" role="status">
+      <div v-if="message.sendStatus" class="chat-send-status" :role="message.sendStatus === 'failed' ? 'alert' : 'status'">
         <span v-if="message.sendStatus === 'sending'"><span class="spinner" aria-hidden="true"></span>发送中…</span>
-        <button v-else-if="message.sendStatus === 'failed'" type="button" :disabled="!quotable" :title="message.sendError" aria-label="重发这条消息" @click="emit('retry', message)">发送未确认 · 点击重发</button>
+        <span v-else-if="message.sendStatus === 'failed'" class="chat-send-failed">
+          <span v-if="message.sendError" class="chat-send-error" :title="message.sendError">{{ message.sendError }}</span>
+          <button type="button" :disabled="!quotable" :title="message.sendError || '点击重发'" aria-label="重发这条消息" @click="emit('retry', message)">{{ message.sendError ? '点击重发' : '发送未确认 · 点击重发' }}</button>
+        </span>
         <span v-else>已送达</span>
       </div>
       <div v-if="canExport" ref="exportEl" class="chat-export">
@@ -414,6 +417,8 @@ onBeforeUnmount(() => {
 .author-tag { padding: 0 6px; border-radius: 999px; background: var(--surface-3); color: var(--muted); font-size: 11px; }
 .chat-send-status { color: var(--muted); font-size: 11px; }
 .chat-send-status > span { display: flex; align-items: center; gap: 5px; }
+.chat-send-status .chat-send-failed { flex-wrap: wrap; justify-content: flex-end; gap: 4px 8px; }
+.chat-send-error { color: var(--danger); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
 .chat-send-status .spinner { width: 11px; height: 11px; }
 .chat-send-status button { min-height: 28px; padding: 2px 4px; border: 0; background: transparent; color: var(--danger); font-size: 12px; }
 .chat-reply { gap: 3px; min-height: 20px; padding: 0 4px; border: 0; background: transparent; color: var(--muted); font-size: 11px; font-weight: 400; opacity: 0; }

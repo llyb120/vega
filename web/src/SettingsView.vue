@@ -5,6 +5,7 @@ import Icon from "./Icon.vue";
 const ProviderSettings = defineVaporAsyncComponent(() => import("./ProviderSettings.vue"));
 const SceneSettings = defineVaporAsyncComponent(() => import("./SceneSettings.vue"));
 const SchedulerSettings = defineVaporAsyncComponent(() => import("./SchedulerSettings.vue"));
+const TokenBudgetSettings = defineVaporAsyncComponent(() => import("./TokenBudgetSettings.vue"));
 const WorkPrinciplesSettings = defineVaporAsyncComponent(() => import("./WorkPrinciplesSettings.vue"));
 const ExternalMcpSettings = defineVaporAsyncComponent(() => import("./ExternalMcpSettings.vue"));
 const VaultSettings = defineVaporAsyncComponent(() => import("./VaultSettings.vue"));
@@ -18,11 +19,12 @@ const props = defineProps({
   admin: Boolean,
   canExecute: Boolean,
   employees: Array,
+  tokenBudget: Object,
 });
-const emit = defineEmits(["saved", "error", "notice", "tab"]);
+const emit = defineEmits(["saved", "error", "notice", "tab", "budget-updated"]);
 const TRIGGERS = ["triggers", "触发器", "zap", "热心市民发送消息、任务结论或生成新产物时调用接口"];
 const PRINCIPLES = ["principles", "公共工作原则", "scroll", "当前账号名下的热心市民共用"];
-const ADMIN_SECTIONS = [["providers", "服务商", "server", "模型服务商与可用模型"], ["scenes", "场景模型", "layers", "不同工作场景使用的模型"], ["scheduler", "任务调度", "tasks", "全站和每位热心市民的并发上限"], PRINCIPLES, ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], TRIGGERS];
+const ADMIN_SECTIONS = [["providers", "服务商", "server", "模型服务商与可用模型"], ["scenes", "场景模型", "layers", "不同工作场景使用的模型"], ["scheduler", "任务调度", "tasks", "全站和每位热心市民的并发上限"], ["token-budget", "Token 预算", "shield", "每日 Token 预算上限与熔断保护"], PRINCIPLES, ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], TRIGGERS];
 const OPERATOR_SECTIONS = [["providers", "我的服务商", "server", "配置个人模型服务商与可用模型"], ["scenes", "我的场景模型", "layers", "配置个人场景模型，或一键复用管理员配置"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], PRINCIPLES, TRIGGERS];
 const VIEWER_SECTIONS = [["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], PRINCIPLES];
 const sections = computed(() => (props.admin ? ADMIN_SECTIONS : props.canExecute ? OPERATOR_SECTIONS : VIEWER_SECTIONS));
@@ -51,7 +53,7 @@ watch(section, (id) => {
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="设置分类">
       <button v-for="[id, label, icon] in sections" :key="id" type="button" :class="{ selected: section === id }" :aria-current="section === id ? 'page' : undefined" @click="section = id">
-        <Icon :name="icon" :size="16" /><span>{{ label }}</span>
+        <Icon :name="icon" :size="16" /><span>{{ label }}</span><span v-if="id === 'token-budget' && tokenBudget?.tripped" class="dot danger pulse nav-alert-dot" aria-label="已熔断"></span>
       </button>
     </nav>
     <div class="settings-content">
@@ -61,6 +63,7 @@ watch(section, (id) => {
       </template>
       <template v-if="admin">
         <div v-if="visited.has('scheduler')" v-show="section === 'scheduler'"><SchedulerSettings :api="api" :config="config" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+        <div v-if="visited.has('token-budget')" v-show="section === 'token-budget'"><TokenBudgetSettings :api="api" :summary="tokenBudget" @updated="emit('budget-updated', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
       </template>
       <div v-if="visited.has('principles')" v-show="section === 'principles'"><WorkPrinciplesSettings :key="userId" :api="api" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
       <div v-if="visited.has('external-mcp')" v-show="section === 'external-mcp'"><ExternalMcpSettings :api="api" :employees="employees || []" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
@@ -78,6 +81,7 @@ watch(section, (id) => {
 .settings-nav button.selected::before { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--nav-bar-bg, var(--accent)); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 50%, transparent); opacity: var(--nav-bar-on, 0); pointer-events: none; }
 .settings-nav button .icon-svg { color: var(--muted); }
 .settings-nav button.selected .icon-svg { color: var(--accent); }
+.settings-nav button .nav-alert-dot { margin-left: auto; }
 .settings-content { min-width: 0; min-height: 0; overflow-y: auto; padding: 20px 24px 40px; scrollbar-width: thin; }
 .settings-content > * { max-width: 880px; }
 .settings-content :deep(.card-head) { display: grid; gap: 2px; margin-bottom: 14px; }

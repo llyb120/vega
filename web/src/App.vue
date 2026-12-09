@@ -319,7 +319,8 @@ const live = ref(""),
   transcript = ref(null),
   project = ref(""),
 
-  config = ref({});
+  config = ref({}),
+  tokenBudget = ref(null);
 const employee = ref({
     tasks: [],
     memories: [],
@@ -908,6 +909,7 @@ function applyBootstrapData(b) {
   onlineClients.value = b.clients || [];
   clientListReady.value = true;
   config.value = b.config || {};
+  if (typeof tokenBudget !== "undefined" && b.tokenBudget !== undefined) tokenBudget.value = b.tokenBudget || null;
   if (b.botCreation !== undefined) botCreation.value = b.botCreation || null;
   user.value = { ...b.user, avatar: b.avatar || "", cloudIsolated: b.cloudIsolated };
   if (b.cloudError) error.value = b.cloudError;
@@ -1137,6 +1139,7 @@ function resetLogin() {
   folds.value = [];
   running.value = {};
   config.value = {};
+  if (typeof tokenBudget !== "undefined") tokenBudget.value = null;
   botCreation.value = null;
   copyModalOpen.value = false;
   catalogModels.value = [];
@@ -1604,6 +1607,12 @@ function handleEvent(event) {
     background(bootstrapSoon());
     return;
   }
+  if (event.type === "token_budget_changed") {
+    if (typeof tokenBudget !== "undefined") {
+      tokenBudget.value = event.data && typeof event.data === "object" ? { ...event.data } : null;
+    }
+    return;
+  }
   if (event.type === "config_changed") {
     if (typeof modelsLoaded !== "undefined") modelsLoaded = false;
     const shouldLoadModels = view.value === "settings" && (isAdmin.value || canExecute.value);
@@ -1969,6 +1978,9 @@ function onSettingsSaved(nextConfig) {
   modelsLoaded = false;
   if (isAdmin.value || canExecute.value) background(loadModels(true));
 }
+function onTokenBudgetUpdated(nextBudget) {
+  tokenBudget.value = nextBudget || null;
+}
 function finishSummon(openSettings = false) {
   const targetId = summonedEmployee.value?.id;
   summonedEmployee.value = null;
@@ -2260,6 +2272,10 @@ async function completeAssistFromBrowser({ taskId, reply }) {
 function openAssistSettings(sub) {
   if (sub === "scenes" && !isAdmin.value && !canExecute.value) {
     toast("只读账号无法配置场景模型");
+    return;
+  }
+  if (sub === "token-budget" && !isAdmin.value) {
+    toast("仅管理员可管理 Token 预算设置");
     return;
   }
   view.value = "settings";
@@ -2631,6 +2647,11 @@ const unread = useUnread(
       />
     </aside>
     <section class="workspace" :inert="navigationOpen">
+      <div v-if="tokenBudget?.tripped" class="circuit-breaker-banner" role="alert">
+        <Icon name="alert" :size="15" />
+        <span>{{ isAdmin ? "Token 预算已触发熔断，全站大模型调用已暂停。" : "系统每日 Token 预算已达上限，大模型调用已暂停，请联系管理员手动恢复。" }}</span>
+        <button v-if="isAdmin && !(view === 'settings' && pageSub === 'token-budget')" type="button" class="sm primary" @click="openAssistSettings('token-budget')">前往设置 · 手动启动</button>
+      </div>
       <template v-if="view === 'chat'">
         <PageHeader :title="conversationTitle" :subtitle="current ? (current.cwd || project) : '随时开始一个新对话'">
           <template #title-extra><span v-if="current?.stageSource" class="pill">Stage</span><span v-if="isRunning" class="pill green"><span class="dot ok pulse"></span>执行中</span></template>
@@ -2924,10 +2945,10 @@ const unread = useUnread(
       </section>
       <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :container-admin="isAdmin && user.cloudIsolated" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
       <ResourcesView v-else-if="view === 'resources'" />
-      <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" />
+      <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" :token-budget="tokenBudget" @open-budget="openAssistSettings('token-budget')" />
       <BrowserView v-else-if="view === 'browser' && isAdmin" :api="api" :csrf="csrfToken" :active="view === 'browser'" />
       <ExperiencesView v-else-if="view === 'experiences'" :api="api" :tab="pageSub" @tab="setPageTab" />
-      <SettingsView v-else-if="view === 'settings'" :api="api" :config="config" :user-id="user.id" :models="catalogModels" :tab="pageSub" :admin="isAdmin" :can-execute="canExecute" :employees="myEmployees" @tab="setPageTab" @saved="onSettingsSaved" @error="error = $event" @notice="notice = $event" />
+      <SettingsView v-else-if="view === 'settings'" :api="api" :config="config" :user-id="user.id" :models="catalogModels" :tab="pageSub" :admin="isAdmin" :can-execute="canExecute" :employees="myEmployees" :token-budget="tokenBudget" @tab="setPageTab" @saved="onSettingsSaved" @budget-updated="onTokenBudgetUpdated" @error="error = $event" @notice="notice = $event" />
     </section>
     <div v-if="takeoverRequests.length" class="takeover-stack" role="alertdialog" aria-modal="false" aria-label="热心市民申请控制 Chrome">
       <div class="takeover-card">
@@ -3050,9 +3071,12 @@ const unread = useUnread(
 .summon-submit-btn:hover:not(:disabled) { background: linear-gradient(135deg, #2155cf 0%, #2f6ae8 55%, #4e51df 100%); border-color: #2155cf; box-shadow: 0 4px 16px rgb(40 96 225 / 34%); }
 .summon-btn-star { color: #ffe48a; font-size: 13px; line-height: 1; }
 .create-page .empty-state { width: 100%; max-width: 600px; }
+.circuit-breaker-banner { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; padding: 8px 16px; border-bottom: 1px solid var(--danger-border); background: var(--danger-soft); color: var(--danger); font-size: 12.5px; font-weight: 500; line-height: 1.5; }
+.circuit-breaker-banner > span { flex: 1 1 220px; min-width: 0; }
 @media (max-width: 767px) {
   .employee-workspace > .page-scroll { padding: 12px; }
   .create-card { padding: 16px; margin-top: 0; }
   .attention-strip { width: calc(100% - 16px); margin-top: 8px; }
+  .circuit-breaker-banner { padding: 8px 12px; }
 }
 </style>

@@ -270,6 +270,11 @@ const outboxCtrl = useOutbox({
       }
     }
   },
+  onError: (err, _message, ctx) => {
+    if (!unmounted && ctx.isCurrent() && err && !err.aborted) {
+      error.value = err.message || String(err);
+    }
+  },
 });
 const outbox = outboxCtrl.items;
 

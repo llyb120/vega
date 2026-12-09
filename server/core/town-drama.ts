@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { beijingDateTime } from "../../shared/time";
+import { isTokenBudgetTrippedError } from "./token-budget";
 import {
   NPC_ACTIVITY_LABELS,
   TOWN_WEATHER_LABELS,
@@ -1094,7 +1095,8 @@ export class TownDramaEngine {
         }
         const estimated = estimate(DIRECTOR_SYSTEM) + estimate(userPrompt) + estimate(JSON.stringify(parsed || reply.text || "")) + 60;
         return { args: parsed, tokens: estimated };
-      } catch {
+      } catch (err) {
+        if (isTokenBudgetTrippedError(err)) break;
         // Try next candidate lightweight model silently; fall back to templates if all fail.
       }
     }

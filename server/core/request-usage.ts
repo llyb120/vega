@@ -64,7 +64,7 @@ export class RequestMeter {
     init.signal?.throwIfAborted();
     if (this.active) await this.finish("failed");
     init.signal?.throwIfAborted();
-    if ((this.scope?.userId || this.scope?.teamId) && this.save)
+    if (this.save)
       this.active = { requestId: crypto.randomUUID(), at: Date.now(), modelId: this.model.id, raw: {}, final: false };
     const response = await request(url, init, 0);
     if (this.active) {
@@ -104,6 +104,7 @@ export class RequestMeter {
     try {
       await this.save?.({
         ...this.scope,
+        ...(!this.scope?.userId && !this.scope?.teamId ? { userId: "__system__" } : {}),
         ...counts,
         requestId,
         at,

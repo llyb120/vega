@@ -10,7 +10,7 @@ test("router: paths round-trip through parse and format, tabs and selected items
   const paths = [
     "/employees/e1", "/employees/e1/tasks", "/employees/e1/tasks/t1", "/employees/e1/sessions/s1", "/employees/e1/settings",
     "/employees/e1/memories", "/employees/new", "/groups/g1", "/groups/g1/tasks/e1/t1", "/groups/%E7%BE%A4/tasks/%E7%89%9B%2F1/t%201", "/groups/new",
-    "/groups/new", "/chat", "/chat/s1", "/resources", "/settings", "/settings/scenes", "/settings/external-mcp", "/settings/principles", "/debug", "/debug/s9", "/experiences/r1", "/account",
+    "/groups/new", "/chat", "/chat/s1", "/resources", "/settings", "/settings/scenes", "/settings/token-budget", "/settings/external-mcp", "/settings/principles", "/debug", "/debug/s9", "/experiences/r1", "/account",
     "/employees/%E7%89%9B%20%2F1",
   ];
   for (const path of paths) assert.equal(formatRoute(parseRoute(path)), path, path);
@@ -158,12 +158,16 @@ test("task deep links enter the task view before employee loading finishes", asy
 test("App routing: unknown or forbidden ids and pages fall back to the default view with replaceState; old links normalize", async () => {
   for (const [href, path] of [
     ["https://vega.test/groups/gone", "/employees/ea"], ["https://vega.test/settings/scheduler", "/settings"],
+    ["https://vega.test/settings/token-budget", "/settings"],
     ["https://vega.test/employees/hidden/tasks", "/employees/ea/tasks"], ["https://vega.test/employees/ea/vault", "/employees/ea"],
     ["https://vega.test/?employee=eb", "/employees/eb"], ["https://vega.test/nope", "/employees/ea"], ["https://vega.test/", "/employees/ea"],
   ]) {
     const s = await boot(href);
     assert.deepEqual(s.history, ["replace " + path], href);
   }
+  const adminBudget = await boot("https://vega.test/settings/token-budget", { admin: true });
+  assert.deepEqual([adminBudget.c.view.value, adminBudget.c.pageSub.value, adminBudget.location.pathname], ["settings", "token-budget", "/settings/token-budget"]);
+  assert.deepEqual(adminBudget.history, [], "admin keeps /settings/token-budget");
   // Operators can access personal providers & scenes settings, while viewers cannot.
   for (const sub of ["providers", "scenes"]) {
     const op = await boot("https://vega.test/settings/" + sub);

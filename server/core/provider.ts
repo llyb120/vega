@@ -18,6 +18,7 @@ import {
 } from "./util";
 import { devinStream } from "./devin";
 import { RequestMeter, type UsageScope, type UsageSink } from "./request-usage";
+import { isTokenBudgetTrippedError } from "./token-budget";
 import { isUserScopedSelection, type ProviderScope } from "../../shared/user-config";
 export type Tool = { name: string; description: string; parameters: Obj };
 export function normalizeUsage(api: string, u: Obj) {
@@ -915,6 +916,7 @@ export class Providers {
     for (const key of this.dynamics.keys()) if (key === session || key.startsWith(session + ":")) this.dynamics.delete(key);
     this.resetCheckpoints(session);
   }
+  beforeChat?: () => Promise<void>;
   onRequestUsage?: UsageSink;
   private pendingUsage = new Set<Promise<void>>();
   private usageTail: Promise<void> = Promise.resolve();
@@ -951,6 +953,7 @@ export class Providers {
     historyOptions?: HistoryProjectionOptions | number,
     calibration?: number,
   ): Promise<Message> {
+    if (this.beforeChat) await this.beforeChat();
     const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
     const resolvedCalibration = typeof historyOptions === "number" ? historyOptions : calibration;
     const effectiveModel = modelWithAuxCacheRetention(model, session, tools, scene);
@@ -975,7 +978,7 @@ export class Providers {
       return reply;
     } catch (error) {
       this.queueMeterFinish(meter, signal.aborted ? "interrupted" : "failed");
-      if (error && typeof error === "object") {
+      if (error && typeof error === "object" && !isTokenBudgetTrippedError(error)) {
         const err = error as Record<string, any>;
         err.providerScope ??=
           effectiveModel.providerScope ??

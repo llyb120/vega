@@ -3,7 +3,8 @@ import { computed, onMounted, ref } from "vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 import { beijingDateTime, beijingParts, beijingTimestamp, formatBeijing } from "../../shared/time";
-const props = defineProps({ api: Function, admin: Boolean, selfId: String });
+const props = defineProps({ api: Function, admin: Boolean, selfId: String, tokenBudget: Object });
+const emit = defineEmits(["open-budget"]);
 // Presets count natural days in Beijing time: 今天 is one day, the rest run back from today's midnight.
 const RANGES = [
   { id: "today", label: "今天", days: 1 },
@@ -122,9 +123,27 @@ onMounted(load);
         <article class="stat"><span class="hint">按用量估算（USD）</span><strong>{{ formatCost(stats.cost?.estimatedUsd) }}</strong></article>
         <article class="stat"><span class="hint">无法核算费用</span><strong>{{ formatTokens(stats.cost?.unknown) }} 笔</strong></article>
       </div>
-      <div v-if="isAdmin && stats.byProviderScope" class="scope-summary">
-        <span class="badge">管理员配置：{{ formatTokens(stats.byProviderScope.system?.total) }} tokens（{{ formatTokens(stats.byProviderScope.system?.n) }} 次）</span>
-        <span class="badge info">个人配置：{{ formatTokens(stats.byProviderScope.user?.total) }} tokens（{{ formatTokens(stats.byProviderScope.user?.n) }} 次）</span>
+      <div v-if="isAdmin && (stats.byProviderScope || (tokenBudget && (tokenBudget.tripped || tokenBudget.dailyLimit != null)))" class="scope-summary">
+        <template v-if="stats.byProviderScope">
+          <span class="badge">管理员配置：{{ formatTokens(stats.byProviderScope.system?.total) }} tokens（{{ formatTokens(stats.byProviderScope.system?.n) }} 次）</span>
+          <span class="badge info">个人配置：{{ formatTokens(stats.byProviderScope.user?.total) }} tokens（{{ formatTokens(stats.byProviderScope.user?.n) }} 次）</span>
+        </template>
+        <button
+          v-if="tokenBudget?.tripped"
+          type="button"
+          class="sm danger budget-chip"
+          @click="emit('open-budget')"
+        >
+          <span class="dot danger pulse" aria-hidden="true"></span>每日预算已熔断 · 前往手动启动
+        </button>
+        <button
+          v-else-if="tokenBudget?.dailyLimit != null"
+          type="button"
+          class="sm budget-chip"
+          @click="emit('open-budget')"
+        >
+          <Icon name="shield" :size="12" />每日上限 {{ formatTokens(tokenBudget.dailyLimit) }} tokens · 预算设置
+        </button>
       </div>
       <p class="hint cost-note"><template v-if="stats.cost?.unknown">费用不完整。历史无账单、缺价或缺用量的请求不按零计。 </template><template v-if="!isAdmin">复用管理员配置产生的费用不向个人展示（显示为 —）。 </template>上游回报不与同笔估算重复计入；估算基于模型目录价格，不等于账单。<template v-if="stats.cost?.missingUsage">另有 {{ formatTokens(stats.cost?.missingUsage) }} 笔请求未取得完整 Token 用量。</template></p>
       <div class="usage-grid">
@@ -193,7 +212,8 @@ onMounted(load);
 .usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin-top: 12px; }
 .stat { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
 .stat strong { font-size: 18px; overflow-wrap: anywhere; }
-.scope-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.scope-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.budget-chip { min-height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: 999px; }
 .cost-note { margin-top: 8px; }
 .task-cell { display: grid; min-width: 0; gap: 2px; }
 .task-cost { display: flex; flex-wrap: wrap; column-gap: 8px; overflow-wrap: anywhere; }

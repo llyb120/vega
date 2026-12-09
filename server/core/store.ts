@@ -409,11 +409,13 @@ export function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef
 }
 
 export class Store {
-  private static readonly CACHED_SETTINGS = new Set(["config", "bot-policy", "employee-capabilities:migrated", "employee:default-deleted"]);
+  private static readonly CACHED_SETTINGS = new Set(["config", "bot-policy", "token-budget", "employee-capabilities:migrated", "employee:default-deleted"]);
   private static readonly CACHED_OBJECT_KINDS = new Set(["user-work-principles", "employee-capabilities"]);
   private static readonly MISSING = Symbol("store-cache-missing");
   /** Screenshots, DOM records and oversized tool results live in files next to the database (see Files). */
   files: Files;
+  /** Optional post-commit hook fired whenever a row is inserted into `token_usage`. */
+  onTokenUsageRecorded?: (at: number, total: number, missingUsage: boolean) => void;
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
   private settingsCache = new Map<string, any>();
   private objectCache = new Map<string, any>();
@@ -1961,6 +1963,7 @@ export class Store {
     const taskVal = typeof row.task === "string" ? row.task : "";
     const empVal = typeof row.employee === "string" ? row.employee : "";
     const meta = extractUsageColumnMeta(row as Obj);
+    const missingUsage = (row as Obj).usageComplete === false;
     await this.run(
       "INSERT INTO token_usage(user,at,data,task,employee,provider_scope,scene,provider) VALUES(?,?,?,?,?,?,?,?)",
       user,
@@ -1972,6 +1975,24 @@ export class Store {
       meta.scene,
       meta.provider,
     );
+    this.afterCommit(() => {
+      try {
+        this.onTokenUsageRecorded?.(at, total, missingUsage);
+      } catch {}
+    });
+  }
+  /** Fast indexed daily sum over `[fromMs, toExclusiveMs)` using `token_usage_at`. */
+  async dailyTokenUsageTotals(fromMs: number, toExclusiveMs: number): Promise<{ total: number; missingUsage: number }> {
+    await this.ensureTokenUsageTable();
+    const row = await this.one(
+      `SELECT COALESCE(SUM(${this.json("$.total")}),0) total, COALESCE(SUM(CASE WHEN ${this.json("$.usageComplete")} ${this.db.dialect === "mysql" ? "= 'false'" : "= 0"} THEN 1 ELSE 0 END),0) missingUsage FROM token_usage WHERE at>=? AND at<?`,
+      fromMs,
+      toExclusiveMs,
+    );
+    return {
+      total: Number(row?.total) || 0,
+      missingUsage: Number(row?.missingUsage) || 0,
+    };
   }
   private usageFilter(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user" }, withUser = true, withScope = true) {
     const params: unknown[] = [], where: string[] = [];

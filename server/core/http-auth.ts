@@ -271,7 +271,8 @@ export async function eventAllowed(user: User, value: any) {
   return (
     user.role === "admin" ||
     value.type === "config_changed" ||
-    value.type === "bot_policy_changed"
+    value.type === "bot_policy_changed" ||
+    value.type === "token_budget_changed"
   );
 }
 export function httpError(error: any): never {

@@ -1282,6 +1282,7 @@ export class Tools {
   }
   /** Synchronous phase handoff. Use the resolved execution endpoint, not host credentials or a second model. */
   async runCodingCLI(cli: CodingCLI, handoff: string, endpoint?: ExecutionEndpoint): Promise<Outcome> {
+    await this.engine.tokenBudget.assertCanInvoke();
     assert(!this.session.readOnly && !this.session.agentChild && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
     const resolved = endpoint || await this.resolveEndpoint();
     const agent = resolved.agent;

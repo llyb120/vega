@@ -13,6 +13,7 @@ import {
 } from "./memory";
 import type { Message } from "./store";
 import { clip, type Obj } from "./util";
+import { isTokenBudgetTrippedError } from "./token-budget";
 
 export const MEMORY_AUDIT_USAGE_TASK = "__memory_audit__";
 export const MEMORY_AUDIT_BATCH_SIZE = 25;
@@ -952,8 +953,8 @@ export class MemoryAuditor {
           abort,
           { userId: req.ownerId, employee: req.employeeId, task: MEMORY_AUDIT_USAGE_TASK },
         );
-      } catch {
-        if (abort.aborted) return undefined;
+      } catch (err) {
+        if (abort.aborted || isTokenBudgetTrippedError(err)) return undefined;
       }
     }
     return undefined;

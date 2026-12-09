@@ -15,6 +15,7 @@ import type { Engine } from "./engine";
 import { localRead, type Agent, type LocalAgents } from "./local-agent";
 import { absoluteFilePath, assert, clip, type Obj } from "./util";
 import type { UsageScope } from "./request-usage";
+import { isTokenBudgetTrippedError } from "./token-budget";
 
 const MAX_TURNS = 3;
 export const MAX_ASSEMBLED_BYTES = 220 * 1024;
@@ -830,6 +831,7 @@ export async function runPolaris(opts: {
         "polaris",
       );
     } catch (e: any) {
+      if (isTokenBudgetTrippedError(e)) throw e;
       if (tryingThinkingOff && !opts.signal.aborted && rejectsThinkingOff(String(e?.message || e))) {
         thinkingOffDenied.set(thinkingKey, true);
         activeModel = baseModel;

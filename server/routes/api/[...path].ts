@@ -74,6 +74,8 @@ import { createSessionExportStream, safeExportFilename } from "../../core/sessio
 import { loadTaskBrief } from "../../core/phase-context";
 import { maskedConfig, mergeSecrets, modelEntries, resolveContextMode } from "../../core/config";
 import { BotLimitError, getBotCreationSnapshot, getBotPolicy, saveBotPolicy } from "../../core/bot-policy";
+import { TokenBudgetTrippedError, parseTokenBudgetPatch } from "../../core/token-budget";
+import { summarizeTokenBudget } from "../../../shared/token-budget";
 import { CopyEmployeeError, listCopyTargets } from "../../core/employee-copy";
 import {
   getUserConfig,
@@ -316,7 +318,7 @@ async function buildBootstrap(
 ) {
   const isAdmin = user.role === "admin";
   const activeKeys = [...engine.active.keys()];
-  const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime] = await Promise.all([
+  const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime, tokenBudgetStatus] = await Promise.all([
     !opts?.skipEnsureOwned && user.role !== "viewer"
       ? engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message))
       : Promise.resolve(),
@@ -331,6 +333,7 @@ async function buildBootstrap(
     store.object<{ avatar: string }>("user-avatar", user.id),
     isAdmin ? engine.systemConfig() : engine.userConfigView(user.id),
     engine.clientsView(user.id),
+    engine.tokenBudget.getStatus(),
   ]);
   // Read botCreation AFTER ensureOwned settles so first-login auto-provisioned bots are reflected in used/canCreate.
   const botCreation = opts?.skipBotCreation ? undefined : await getBotCreationSnapshot(store, user);
@@ -345,6 +348,7 @@ async function buildBootstrap(
   return {
     user,
     botCreation,
+    tokenBudget: summarizeTokenBudget(tokenBudgetStatus, isAdmin),
     // Admins also see unowned conversations; everyone else only their own (indexed by owner).
     sessions,
     running: Object.fromEntries(runningEntries),
@@ -492,7 +496,7 @@ export default defineEventHandler(async (event) => {
         // Compute botCreation after listOwnedEmployees (and its ensureOwned) has committed.
         const botCreation = await getBotCreationSnapshot(store, me.user);
         bootstrap.botCreation = botCreation;
-        return { ...me, botCreation, bootstrap, employees, groups };
+        return { ...me, botCreation, tokenBudget: bootstrap.tokenBudget, bootstrap, employees, groups };
       } catch (e: any) {
         if (e.statusCode) throw e;
         throw createError({ statusCode: 400, statusMessage: String(e.message || e).slice(0, 1000), data: { error: e.message } });
@@ -544,7 +548,7 @@ export default defineEventHandler(async (event) => {
     catch { throw createError({ statusCode: 403, statusMessage: "Client credential invalid or revoked" }); }
     const body = await bodyJSON(event, 1 << 20);
     try { return await clientChat(path[2], body, grant.userId, grant.clientId); }
-    catch (e: any) { throw createError({ statusCode: e.statusCode || 400, statusMessage: String(e.message || e).slice(0, 500) }); }
+    catch (e: any) { throw createError({ statusCode: e.statusCode || 400, statusMessage: String(e.message || e).slice(0, 500), ...(e.data !== undefined ? { data: e.data } : {}) }); }
   }
   if (path[0] === "local-agent" && path[1] === "extension" && method === "POST") {
     // 本机客户端「更新浏览器扩展」：设备凭据自己验，然后把安装任务交给这个账号名下的第一位热心市民。
@@ -675,7 +679,7 @@ export default defineEventHandler(async (event) => {
       user.role === "operator";
     if (
       !allowOperatorPresets &&
-      ["config", "providers", "skills", "employee", "admin", "bot-policy"].includes(path[0])
+      ["config", "providers", "skills", "employee", "admin", "bot-policy", "token-budget"].includes(path[0])
     )
       check(user.role === "admin", 403, "Administrator permission required");
     if (path[0] === "bot-policy" && path.length === 1) {
@@ -687,6 +691,22 @@ export default defineEventHandler(async (event) => {
         return saved;
       }
       check(false, 405, "Method not allowed");
+    }
+    if (path[0] === "token-budget") {
+      setHeader(event, "Cache-Control", "no-store");
+      if (path.length === 1) {
+        if (method === "GET") return await engine.tokenBudget.getStatus();
+        if (method === "POST") {
+          const patch = parseTokenBudgetPatch(a);
+          return await engine.tokenBudget.saveLimit(patch.dailyLimit);
+        }
+        check(false, 405, "Method not allowed");
+      }
+      if (path.length === 2 && path[1] === "resume") {
+        check(method === "POST", 405, "POST required");
+        return await engine.tokenBudget.resume(user.username || user.id);
+      }
+      check(false, 404, "Token budget route not found");
     }
     if (path[0] === "admin") {
       if (path[1] === "drain" && path.length === 2) {
@@ -985,8 +1005,10 @@ export default defineEventHandler(async (event) => {
           return await employee.updateSchedule(path[3], a, Date.now(), { source: "ui_schedule", actorId: user.id, actorName: user.username });
         if (path.length === 5 && path[4] === "delete" && method === "POST")
           return await employee.deleteSchedule(path[3]);
-        if (path.length === 5 && path[4] === "run" && method === "POST")
+        if (path.length === 5 && path[4] === "run" && method === "POST") {
+          await engine.tokenBudget.assertCanInvoke();
           return await employee.runScheduleNow(path[3], Date.now(), { source: "ui_schedule", actorId: user.id, actorName: user.username });
+        }
         check(false, 404, "Schedule route not found");
       }
       if (path[2] === "avatar") {
@@ -1170,6 +1192,9 @@ export default defineEventHandler(async (event) => {
           }
           if (hydrated.length) taskRefs = hydrated;
         }
+        check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
+        const sleeping = Boolean((await employee.profile()).sleeping);
+        if (!sleeping) await engine.tokenBudget.assertCanInvoke();
         const message = {
           ...await inputMessage(a, store, session.id, user.id), actorId: user.id,
           ...(newTask ? { newTask: true } : {}),
@@ -1177,8 +1202,6 @@ export default defineEventHandler(async (event) => {
           clientMessageId: a.clientMessageId,
           clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || []])).digest("hex") : undefined,
         };
-        check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
-        const sleeping = Boolean((await employee.profile()).sleeping);
         await engine.submitChat(session.id, message);
         return { id: session.id, ...(sleeping ? { sleeping: true } : {}) };
       }
@@ -1209,6 +1232,9 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "control" && method === "POST") {
         if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
+        if (["resume", "redispatch"].includes(String(a.action || ""))) {
+          await engine.tokenBudget.assertCanInvoke();
+        }
         return await employee.control(a, undefined, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
       }
       if (path[2] === "transcript" && method === "POST") return await employee.transcript(a.threadId);
@@ -1453,8 +1479,12 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "me" && path[1] === "external-mcp")
       return await externalMcpApi(engine, user, method, path.slice(2), a, publicOrigin(event));
-    if (path[0] === "me" && path[1] === "triggers")
+    if (path[0] === "me" && path[1] === "triggers") {
+      if (path[2] === "generate-script" && path.length === 3 && method === "POST") {
+        await engine.tokenBudget.assertCanInvoke();
+      }
       return await triggersApi(engine.triggers, user, method, path.slice(2), a, method === "POST" ? publicOrigin(event) : "");
+    }
     if (path[0] === "me" && path[1] === "vault") {
       // 本人的密码本：热心市民在任务里按适用范围取用；用户只能管理自己的密码本。
       const vault = engine.vault.book(user.id);
@@ -1569,6 +1599,7 @@ export default defineEventHandler(async (event) => {
       if (["messages", "steer"].includes(path[2]) && method === "POST") {
         assert(!session.agentChild && !session.phaseRole, "分身或阶段子记录只读，不能继续发消息");
         assert(!session.taskId, "Use employee controls to resume tasks");
+        await engine.tokenBudget.assertCanInvoke();
         const message = await inputMessage(a, store, key, user.id);
         if (path[2] === "steer") {
           engine.steer(key, message);
@@ -1884,7 +1915,7 @@ export default defineEventHandler(async (event) => {
       statusMessage: "API route not found",
     });
   } catch (e: any) {
-    if (e instanceof BotLimitError || e instanceof CopyEmployeeError) {
+    if (e instanceof BotLimitError || e instanceof CopyEmployeeError || e instanceof TokenBudgetTrippedError) {
       throw createError({
         statusCode: e.statusCode,
         statusMessage: String(e.message || "").slice(0, 1000),
@@ -2259,6 +2290,9 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
       return { ...page, messages, group: view, taskStatus, taskMeta };
     }
     if (method === "POST") {
+      const cmd = newCommand(typeof a.text === "string" ? a.text : "");
+      const newAlone = Boolean(cmd && !cmd.rest && !a.images?.length && !a.files?.length);
+      if (!newAlone) await engine.tokenBudget.assertCanInvoke();
       const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);
       return await groups.send(user, id, { ...input, clientMessageId: a.clientMessageId, topicTaskId: a.topicTaskId, taskRefs: a.taskRefs });
     }
@@ -2286,7 +2320,12 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   }
   if (path[2] === "tasks" && path.length === 5) {
     if (method === "GET") return await groups.task(user, id, path[3], path[4]);
-    if (method === "POST") return await groups.controlTask(user, id, path[3], path[4], a);
+    if (method === "POST") {
+      if (["resume", "redispatch"].includes(String(a.action || ""))) {
+        await engine.tokenBudget.assertCanInvoke();
+      }
+      return await groups.controlTask(user, id, path[3], path[4], a);
+    }
   }
   if (path[2] === "tasks" && path[5] === "chrome" && path.length <= 7) {
     const access = await groups.taskBrowserAccess(user, id, path[3], path[4]);

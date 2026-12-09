@@ -5,6 +5,7 @@ import { sceneModels } from "./config";
 import { estimate } from "./context";
 import { nameKey } from "./names";
 import type { UsageScope } from "./request-usage";
+import { isTokenBudgetTrippedError } from "./token-budget";
 
 /**
  * 群聊旁白: decides who a user's group message without an @ is for. It keeps its own hidden session per group so the
@@ -89,7 +90,7 @@ export async function narrate(engine: Engine, turn: NarratorTurn, signal?: Abort
       reply = await engine.providers.chat(model, NARRATOR_SYSTEM, [...history, input], [routeTool as any], abort, undefined, session || undefined, narratorCacheKey, false,
         turn.usage ? { ...turn.usage, session: session || turn.usage.session, task: turn.usage.task || "__narrator__", scene: "narrator" } : undefined, "narrator");
       break;
-    } catch (error) { if (abort.aborted) throw error; failure = error; }
+    } catch (error) { if (abort.aborted || isTokenBudgetTrippedError(error)) throw error; failure = error; }
   }
   if (!reply || !input) throw failure || Error("旁白没有得到模型回复");
   const call = reply.calls?.find((c) => c.name === routeTool.name), args = call?.arguments || {};
