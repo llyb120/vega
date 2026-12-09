@@ -16,6 +16,7 @@ const props = defineProps({
   loading: Boolean,
   initialKind: { type: String, default: "territory" }, // "territory" | "star"
   focusedBotId: { type: String, default: "" },
+  suspended: { type: Boolean, default: false },
 });
 
 const emit = defineEmits(["close", "select-task", "select-bot", "refresh-work"]);
@@ -40,8 +41,13 @@ watch(kind, (next) => {
 }, { immediate: true });
 
 watch(
-  [kind, territoryRef, starRef],
-  ([activeKind, territoryComp, starComp]) => {
+  [kind, () => props.suspended, territoryRef, starRef],
+  ([activeKind, suspended, territoryComp, starComp]) => {
+    if (suspended) {
+      territoryComp?.pause?.();
+      starComp?.pause?.();
+      return;
+    }
     if (activeKind === "territory") {
       starComp?.pause?.();
       territoryComp?.resume?.();
@@ -102,6 +108,7 @@ function selectFromSearch(hit) {
 }
 
 function onKeydown(event) {
+  if (props.suspended) return;
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
     event.preventDefault();
@@ -221,7 +228,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
               :loading="loading"
               :focused-bot-id="focusedBotId"
               :fullscreen="fullscreen"
-              :active="kind === 'territory'"
+              :active="kind === 'territory' && !suspended"
               :rename-chain="renameChain"
               @select-task="emit('select-task', $event)"
               @select-bot="emit('select-bot', $event)"
@@ -241,7 +248,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
               :loading="loading"
               :focused-bot-id="focusedBotId"
               :fullscreen="fullscreen"
-              :active="kind === 'star'"
+              :active="kind === 'star' && !suspended"
               :rename-chain="renameChain"
               @select-task="emit('select-task', $event)"
               @select-bot="emit('select-bot', $event)"

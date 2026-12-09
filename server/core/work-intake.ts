@@ -7,10 +7,16 @@
  */
 import { createHash } from "node:crypto";
 import { beijingDateTime, beijingParts, beijingTimestamp } from "../../shared/time";
-import { nextRepeatDue, type ScheduleRepeat } from "../../shared/schedule-calendar";
+import {
+  MAX_SCHEDULE_INTERVAL_MINUTES,
+  MIN_SCHEDULE_INTERVAL_MINUTES,
+  nextRepeatDue,
+  type ScheduleRepeat,
+} from "../../shared/schedule-calendar";
 
-/** 「几」没有写明具体数字时，按一个很短的明确周期：3 分钟。这是用户要求的重复，不是找活的轮询。 */
-export const FEW_MINUTES = 3;
+/** 「几」没有写明具体数字时，按允许的最短明确周期：10 分钟（受定时任务最低 10 分钟限制）。这是用户要求的重复，不是找活的轮询。 */
+export const FEW_MINUTES = MIN_SCHEDULE_INTERVAL_MINUTES;
+const FEW_HOURS = 3;
 const MINUTE = 60_000;
 const ENDED = new Set(["done", "failed", "stopped", "cancelled", "sealed"]);
 const WEEKDAY = "日一二三四五六";
@@ -116,9 +122,9 @@ function clock(part: string | undefined, hourText: string | undefined, minuteTex
   return { hour, minute, time: `${pad(hour)}:${pad(minute)}` };
 }
 
-function minutesOf(raw: string | undefined) {
+function minutesOf(raw: string | undefined, min = 1) {
   const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > 10080) return;
+  if (!Number.isInteger(n) || n < min || n > MAX_SCHEDULE_INTERVAL_MINUTES) return;
   return n;
 }
 
@@ -176,9 +182,9 @@ export function parseExplicitSchedule(text: string, now: number) {
 
   const matchers: [RegExp, (m: RegExpMatchArray) => ExplicitSchedule | undefined][] = [
     [/每隔\s*几\s*分钟|每\s*几\s*分钟/, () => ({ dueAt: now + FEW_MINUTES * MINUTE, repeat: { kind: "interval", everyMinutes: FEW_MINUTES }, request: source })],
-    [/每隔\s*几\s*小时|每\s*几\s*小时/, () => ({ dueAt: now + FEW_MINUTES * 60 * MINUTE, repeat: { kind: "interval", everyMinutes: FEW_MINUTES * 60 }, request: source })],
-    [/每隔\s*(\d+)\s*分钟|每\s*(\d+)\s*分钟/, (m) => { const n = minutesOf(m[1] || m[2]); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; }],
-    [/每隔\s*(\d+)\s*小时|每\s*(\d+)\s*小时/, (m) => { const n = minutesOf(String(Number(m[1] || m[2]) * 60)); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; }],
+    [/每隔\s*几\s*小时|每\s*几\s*小时/, () => ({ dueAt: now + FEW_HOURS * 60 * MINUTE, repeat: { kind: "interval", everyMinutes: FEW_HOURS * 60 }, request: source })],
+    [/每隔\s*(\d+)\s*分钟|每\s*(\d+)\s*分钟/, (m) => { const n = minutesOf(m[1] || m[2], MIN_SCHEDULE_INTERVAL_MINUTES); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; }],
+    [/每隔\s*(\d+)\s*小时|每\s*(\d+)\s*小时/, (m) => { const n = minutesOf(String(Number(m[1] || m[2]) * 60), MIN_SCHEDULE_INTERVAL_MINUTES); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; }],
     [/(\d+)\s*分钟(?:后|之后)/, (m) => { const n = minutesOf(m[1]); return n ? { dueAt: now + n * MINUTE, request: source } : undefined; }],
     [/(\d+)\s*小时(?:后|之后)/, (m) => { const n = minutesOf(String(Number(m[1]) * 60)); return n ? { dueAt: now + n * MINUTE, request: source } : undefined; }],
     [new RegExp(`每天(?:\\s*${PART})?\\s*${HM}`), (m) => { const at = clock(m[1], m[2], m[3]); if (!at) return; const repeat: Repeat = { kind: "daily", time: at.time }; return { dueAt: nextDue(repeat, now), repeat, request: source }; }],

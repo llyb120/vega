@@ -52,7 +52,7 @@ test("owner-created recurring schedule respects standing authorization across fi
     const created = await box.employee.createSchedule({
       title: "backend_fatal 高频巡检",
       text: "巡检一次 backend_fatal，已明确长期授权直接推送企微测试群，无需询问确认。",
-      repeat: { kind: "interval", everyMinutes: 5 },
+      repeat: { kind: "interval", everyMinutes: 10 },
     }, { name: "owner" }, now);
 
     assert.ok(created.schedule);
@@ -75,7 +75,7 @@ test("owner-created recurring schedule respects standing authorization across fi
     await until(() => box.prompts.length === 2 && box.employee.busy.size === 0);
 
     const secondPrompt = box.prompts[1];
-    assert.match(secondPrompt, /续做，不是新派单/);
+    assert.match(secondPrompt, /\[定时任务上轮交接\][\s\S]*"runSeq":2/);
     assert.match(secondPrompt, /已明确长期授权特定操作/);
     assert.match(secondPrompt, /不要因历史会话曾询问过或通用对外发送提醒而反复调用 task_request_approval \/ task_ask_user/);
   } finally {
@@ -87,12 +87,12 @@ test("non-owner schedule from group chat does not receive owner standing-authori
   const box = await createBox();
   try {
     const now = Date.now();
-    const created = await box.employee.acceptUserSchedule("每隔 5 分钟通知企微测试群", now, false);
+    const created = await box.employee.acceptUserSchedule("每隔 10 分钟通知企微测试群", now, false);
     assert.ok(created?.taskId);
     const task = (await box.employee.state()).tasks[0];
     assert.equal(task.schedule?.byOwner, false);
 
-    await box.employee.tick(now + 5 * MINUTE);
+    await box.employee.tick(now + 10 * MINUTE);
     await until(() => box.prompts.length === 1 && box.employee.busy.size === 0);
 
     const prompt = box.prompts[0];

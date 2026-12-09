@@ -586,8 +586,17 @@ test("Opening TaskDetail from Town modals preserves underlying modal, shows expl
   assert.match(pixelTown, /<TownTavernModal[\s\S]*?returnLabel:\s*'返回群聊记录'/, "TownTavernModal must pass 返回群聊记录 returnLabel");
   assert.match(pixelTown, /<TownTrophyModal[\s\S]*?returnLabel:\s*'返回荣誉架'/, "TownTrophyModal must pass 返回荣誉架 returnLabel");
   assert.match(chronicleOpenTaskMatch[0], /returnLabel:\s*"返回晨报"/, "TownChronicleModal must pass 返回晨报 returnLabel");
+  // Underlying overlays must hide via v-show="!taskDetailOpen" while mounted so there is never a stacked modal or double backdrop blur
+  assert.match(pixelTown, /<div v-show="!taskDetailOpen" class="town-overlays-layer">/, "GroupPixelTown must hide underlying overlays while TaskDetail is open");
+  assert.match(pixelTown, /\.town-overlays-layer\s*\{\s*display:\s*contents;\s*\}/, "town-overlays-layer must stay layout-transparent when visible");
+  assert.match(pixelTown, /<TownMapModal[\s\S]*?:suspended="taskDetailOpen"/, "TownMapModal must suspend hidden maps while TaskDetail is open");
+
+  const mapModal = readFileSync("web/src/TownMapModal.vue", "utf8");
+  assert.match(mapModal, /suspended:\s*\{\s*type:\s*Boolean/, "TownMapModal must accept suspended prop");
+  assert.match(mapModal, /if \(suspended\)\s*\{\s*territoryComp\?\.pause\?\.\(\);\s*starComp\?\.pause\?\.\(\);/, "TownMapModal must pause both maps while suspended");
 
   const groupChat = readFileSync("web/src/GroupChat.vue", "utf8");
+  assert.match(groupChat, /class="town-task-backdrop"\s+:data-town-theme=/, "town-task-backdrop must bind reactive dark theme");
   assert.match(groupChat, /class="sm ghost town-task-back-btn"/, "TaskDetail header must render explicit return button when returnLabel is set");
   assert.match(groupChat, /v-if="townTaskKey\.returnLabel"/, "back button must render conditionally from townTaskKey.returnLabel");
   assert.match(groupChat, /preserveReturn:\s*true/, "navigating within task chain or redispatch must preserve returnLabel");

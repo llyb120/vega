@@ -72,6 +72,8 @@ import {
   type WorkEvent,
 } from "./work-intake";
 import {
+  MAX_SCHEDULE_INTERVAL_MINUTES,
+  MIN_SCHEDULE_INTERVAL_MINUTES,
   beijingDateKey,
   beijingDayRange,
   beijingMonthKey,
@@ -5524,7 +5526,12 @@ export class Employee {
     }
     if (raw.kind === "interval") {
       const everyMinutes = Number(raw.everyMinutes);
-      assert(Number.isInteger(everyMinutes) && everyMinutes >= 1 && everyMinutes <= 10080, "间隔分钟数需在 1–10080 之间");
+      assert(
+        Number.isInteger(everyMinutes) &&
+          everyMinutes >= MIN_SCHEDULE_INTERVAL_MINUTES &&
+          everyMinutes <= MAX_SCHEDULE_INTERVAL_MINUTES,
+        `间隔分钟数需在 ${MIN_SCHEDULE_INTERVAL_MINUTES}–${MAX_SCHEDULE_INTERVAL_MINUTES} 之间（最低不能低于 ${MIN_SCHEDULE_INTERVAL_MINUTES} 分钟）`,
+      );
       const rawWinStart = typeof raw.windowStart === "string" ? raw.windowStart.trim() : "";
       const rawWinEnd = typeof raw.windowEnd === "string" ? raw.windowEnd.trim() : "";
       let windowStart: string | undefined;
@@ -5698,6 +5705,12 @@ export class Employee {
           dueAt = this.resolveScheduleDueAt(repeat, requestedAt, now);
         }
       } else if (a.enabled === true) {
+        if (repeat?.kind === "interval") {
+          assert(
+            Number.isInteger(repeat.everyMinutes) && repeat.everyMinutes >= MIN_SCHEDULE_INTERVAL_MINUTES,
+            `间隔分钟数最低不能低于 ${MIN_SCHEDULE_INTERVAL_MINUTES} 分钟，请先编辑该定时任务调整间隔后再启用`,
+          );
+        }
         if (dueAt <= now) {
           if (repeat) {
             const next = nextRepeatDue(repeat, now);
@@ -5826,6 +5839,14 @@ export class Employee {
   }
   private applyEvent(s: EmployeeState, event: WorkEvent, now: number) {
     if (s.sleeping) return { action: "ignore" as const, reason: "sleeping" };
+    if (event.schedule?.repeat?.kind === "interval") {
+      assert(
+        Number.isInteger(event.schedule.repeat.everyMinutes) &&
+          event.schedule.repeat.everyMinutes >= MIN_SCHEDULE_INTERVAL_MINUTES &&
+          event.schedule.repeat.everyMinutes <= MAX_SCHEDULE_INTERVAL_MINUTES,
+        `间隔分钟数需在 ${MIN_SCHEDULE_INTERVAL_MINUTES}–${MAX_SCHEDULE_INTERVAL_MINUTES} 之间（最低不能低于 ${MIN_SCHEDULE_INTERVAL_MINUTES} 分钟）`,
+      );
+    }
     const views = s.tasks.map((task) => ({
       id: task.id,
       key: task.key || "",

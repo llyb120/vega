@@ -46,12 +46,27 @@ test("explicit schedules parse one-shot times and repeating cadences, including 
 
   const few = repeatOf("每隔几分钟检查构建", now);
   assert.deepEqual(few.schedule.repeat, { kind: "interval", everyMinutes: FEW_MINUTES });
-  assert.equal(FEW_MINUTES, 3);
+  assert.equal(FEW_MINUTES, 10);
   assert.equal(few.schedule.dueAt, now + FEW_MINUTES * MINUTE);
 
-  const minute = repeatOf("每隔 1 分钟检查构建", now);
-  assert.deepEqual(minute.schedule.repeat, { kind: "interval", everyMinutes: 1 });
-  assert.equal(minute.schedule.dueAt, now + MINUTE);
+  const fewHours = repeatOf("每隔几小时检查构建", now);
+  assert.deepEqual(fewHours.schedule.repeat, { kind: "interval", everyMinutes: 180 });
+  assert.equal(fewHours.schedule.dueAt, now + 180 * MINUTE);
+
+  // Minute-based repeating intervals below 10 minutes are rejected
+  assert.equal(parseExplicitSchedule("每隔 1 分钟检查构建", now), undefined);
+  assert.equal(parseExplicitSchedule("每隔 5 分钟检查构建", now), undefined);
+  assert.equal(parseExplicitSchedule("每隔 9 分钟检查构建", now), undefined);
+  assert.equal(parseExplicitSchedule("帮我检查构建，每隔 5 分钟", now), undefined);
+
+  // 10 minutes and above are accepted; one-shot minute delays remain allowed
+  const minute = repeatOf("每隔 10 分钟检查构建", now);
+  assert.deepEqual(minute.schedule.repeat, { kind: "interval", everyMinutes: 10 });
+  assert.equal(minute.schedule.dueAt, now + 10 * MINUTE);
+
+  const oneShot = repeatOf("5 分钟后提醒我检查构建", now);
+  assert.equal(oneShot.schedule.repeat, undefined);
+  assert.equal(oneShot.schedule.dueAt, now + 5 * MINUTE);
 
   const hours = repeatOf("每 2 小时汇总", now);
   assert.deepEqual(hours.schedule.repeat, { kind: "interval", everyMinutes: 120 });
@@ -61,17 +76,17 @@ test("explicit schedules parse one-shot times and repeating cadences, including 
   assert.equal(parseExplicitSchedule("有空就去仓库里找点事做", now), undefined);
   assert.equal(parseExplicitSchedule("这个构建每 5 分钟失败一次", now), undefined);
   assert.equal(parseExplicitSchedule("帮我看一下，这个构建每 5 分钟失败一次", now), undefined);
-  assert.equal(parseExplicitSchedule("不要每 5 分钟检查", now), undefined);
+  assert.equal(parseExplicitSchedule("不要每 15 分钟检查", now), undefined);
   assert.equal(parseExplicitSchedule("今天早上 9 点检查 CI", now), undefined);
   assert.equal(parseExplicitSchedule("查清 GLM 套餐：额度规则（如每 5 小时 prompts 数、每周/每月上限）并核对价格", now), undefined);
   assert.equal(parseExplicitSchedule("目标：查清智谱 GLM 当前的各项套餐。\n1. 区分两类套餐。\n2. 每档给出价格、额度规则如每 5 小时 prompts 数与并发限制，确认差异。", now), undefined);
   assert.equal(parseExplicitSchedule("帮我核对一下今天下午 6 点前要交的报告", now), undefined);
   assert.equal(parseExplicitSchedule("查清每天 9 点的同步任务报错原因", now), undefined);
-  assert.equal(parseExplicitSchedule("帮我检查构建，每隔 5 分钟", now)?.schedule.repeat?.kind, "interval");
+  assert.equal(parseExplicitSchedule("帮我检查构建，每隔 15 分钟", now)?.schedule.repeat?.kind, "interval");
 
   assert.equal(
-    repeatOf("每隔 1 分钟检查构建", now).item.id,
-    repeatOf("请每隔 5 分钟检查构建", now + 999).item.id,
+    repeatOf("每隔 10 分钟检查构建", now).item.id,
+    repeatOf("请每隔 15 分钟检查构建", now + 999).item.id,
   );
 });
 
@@ -146,10 +161,10 @@ test("a minute-level interval waits until it is due, then spawns independent chi
   const box = await harness();
   try {
     const now = Date.now();
-    const created = await box.employee.acceptUserSchedule("每隔 1 分钟检查构建", now);
+    const created = await box.employee.acceptUserSchedule("每隔 10 分钟检查构建", now);
     assert.ok(created);
-    const due = now + MINUTE;
-    await box.employee.tick(now + MINUTE - 1);
+    const due = now + 10 * MINUTE;
+    await box.employee.tick(due - 1);
     await sleep(20);
     assert.equal(box.started(), 0);
     let state = await box.employee.state();
@@ -194,13 +209,13 @@ test("a minute-level interval waits until it is due, then spawns independent chi
   }
 });
 
-test("每隔几分钟 is a 3 minute user cadence and does not fire early", async () => {
+test("每隔几分钟 is a 10 minute user cadence and does not fire early", async () => {
   const box = await harness();
   try {
     const now = Date.now();
     const created = await box.employee.acceptUserSchedule("每隔几分钟看一下构建", now);
     assert.equal(created?.status, "deferred");
-    await box.employee.tick(now + 2 * MINUTE);
+    await box.employee.tick(now + 9 * MINUTE);
     await sleep(20);
     assert.equal(box.started(), 0);
     await box.employee.tick(now + FEW_MINUTES * MINUTE);
@@ -210,7 +225,7 @@ test("每隔几分钟 is a 3 minute user cadence and does not fire early", async
     const children = state.tasks.filter((t) => t.scheduleTemplateId === created?.taskId);
     assert.equal(children.length, 1);
     assert.equal(tpl.schedule?.repeat?.kind, "interval");
-    assert.equal(tpl.schedule?.repeat?.kind === "interval" ? tpl.schedule.repeat.everyMinutes : 0, 3);
+    assert.equal(tpl.schedule?.repeat?.kind === "interval" ? tpl.schedule.repeat.everyMinutes : 0, 10);
   } finally {
     await box.finish();
   }
@@ -221,8 +236,8 @@ test("an in-flight interval does not overlap or interrupt, then spawns one coale
   box.hold();
   try {
     const now = Date.now();
-    const created = await box.employee.acceptUserSchedule("每隔 1 分钟检查构建", now);
-    const due = now + MINUTE;
+    const created = await box.employee.acceptUserSchedule("每隔 10 分钟检查构建", now);
+    const due = now + 10 * MINUTE;
     await box.employee.tick(due);
     await until(() => box.started() === 1);
     let state = await box.employee.state();
@@ -233,7 +248,7 @@ test("an in-flight interval does not overlap or interrupt, then spawns one coale
     assert.equal(child1.status, "running");
     assert.equal(child1.runSeq, 1);
     const advanced = tplRunning.schedule?.dueAt || 0;
-    assert.equal(advanced, due + MINUTE);
+    assert.equal(advanced, due + 10 * MINUTE);
 
     await box.employee.tick(advanced);
     await box.employee.tick(advanced + 9 * MINUTE);
@@ -427,15 +442,15 @@ test("CI for an unknown item and an idle instruction do not start work", async (
     assert.equal("duties" in state, false);
     assert.equal(box.started(), 0);
 
-    const first = await box.employee.acceptUserSchedule("每隔 1 分钟检查构建", now);
-    const second = await box.employee.acceptUserSchedule("请每隔 5 分钟检查构建", now + 5000);
+    const first = await box.employee.acceptUserSchedule("每隔 10 分钟检查构建", now);
+    const second = await box.employee.acceptUserSchedule("请每隔 15 分钟检查构建", now + 5000);
     const tasks = (await box.employee.state()).tasks;
     assert.equal(second?.action, "resume");
     assert.equal(second?.taskId, first?.taskId);
     assert.equal(tasks.length, 1);
     assert.match(String(tasks[0].key), /^schedule:/);
     assert.equal(tasks[0].schedule?.repeat?.kind, "interval");
-    assert.equal(tasks[0].schedule?.repeat?.kind === "interval" ? tasks[0].schedule.repeat.everyMinutes : 0, 5);
+    assert.equal(tasks[0].schedule?.repeat?.kind === "interval" ? tasks[0].schedule.repeat.everyMinutes : 0, 15);
   } finally {
     await box.finish();
   }
@@ -462,7 +477,7 @@ test("a held authority gate does not run, and a user task beats a due schedule",
     assert.equal(box.started(), 0);
     assert.equal((await box.employee.state()).tasks[0].status, "waiting");
 
-    const scheduled = await box.employee.acceptUserSchedule("每隔 1 分钟检查 CI", now - MINUTE);
+    const scheduled = await box.employee.acceptUserSchedule("每隔 10 分钟检查 CI", now - 10 * MINUTE);
     await box.employee.execute("", { action: "add", kind: "todo", text: "用户马上要的事" });
     await box.employee.tick(now);
     await until(() => box.started() === 1);
@@ -493,7 +508,7 @@ test("multi-point brief mentioning 每 5 小时 creates a normal one-shot task; 
 
     const chat = await box.employee.chat("owner");
     const now = Date.now();
-    const recurring = await box.employee.acceptUserSchedule("每隔 1 分钟检查构建", now);
+    const recurring = await box.employee.acceptUserSchedule("每隔 10 分钟检查构建", now);
     assert.ok(recurring?.taskId);
     box.employee.runtime.run = async (session) => {
       const stored = await box.employee.store.session(session);
@@ -510,7 +525,7 @@ test("multi-point brief mentioning 每 5 小时 creates a normal one-shot task; 
         summary: "构建 #42 通过。",
       });
     };
-    const due = now + MINUTE;
+    const due = now + 10 * MINUTE;
     await box.employee.tick(due);
     await until(() => box.employee.busy.size === 0 && (box.employee.runtime.run as any) !== undefined);
     // Wait briefly for post-commit chat delivery

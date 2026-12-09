@@ -1884,123 +1884,127 @@ defineExpose({ openNpcDrawer });
       </nav>
     </div>
 
-    <!-- STRATEGY ROOM & STAR WHITEBOARD MODAL -->
-    <TownMapModal
-      v-if="activeModal === 'map'"
-      :api="api"
-      :group="group"
-      :group-id="groupId"
-      :members="workMembers"
-      :loading="workLoading"
-      :initial-kind="mapModalKind"
-      :focused-bot-id="selectedNpcId"
-      @close="activeModal = ''"
-      @select-task="emit('open-task', { ...$event, returnLabel: mapModalKind === 'star' ? '返回星图' : '返回疆域图' })"
-      @select-bot="onMapSelectBot"
-      @refresh-work="emit('refresh-work')"
-    />
+    <!-- ACTIVE TOWN OVERLAYS (hidden without unmounting while TaskDetail is open so there is never a stacked modal or double blur) -->
+    <div v-show="!taskDetailOpen" class="town-overlays-layer">
+      <!-- STRATEGY ROOM & STAR WHITEBOARD MODAL -->
+      <TownMapModal
+        v-if="activeModal === 'map'"
+        :api="api"
+        :group="group"
+        :group-id="groupId"
+        :members="workMembers"
+        :loading="workLoading"
+        :initial-kind="mapModalKind"
+        :focused-bot-id="selectedNpcId"
+        :suspended="taskDetailOpen"
+        @close="activeModal = ''"
+        @select-task="emit('open-task', { ...$event, returnLabel: mapModalKind === 'star' ? '返回星图' : '返回疆域图' })"
+        @select-bot="onMapSelectBot"
+        @refresh-work="emit('refresh-work')"
+      />
 
-    <!-- IN-GROUP @-CHAT & COLLEAGUE SLIDE-OVER DRAWER (3 clean tabs: 对话 | 委托 | 手记与关系) -->
-    <TownNpcDrawer
-      v-if="selectedNpc"
-      :api="api"
-      :csrf="csrf"
-      :user="user"
-      :group="group"
-      :group-id="groupId"
-      :group-name="groupName"
-      :npc="selectedNpc"
-      :work-members="workMembers"
-      :trophies="trophies"
-      :group-messages="messages"
-      :avatars="avatars"
-      :task-status="taskStatus"
-      :work-task-lookup="workTaskLookup"
-      :employee-event="employeeEvent"
-      :initial-tab="drawerInitialTab"
-      :initial-draft="drawerInitialDraft"
-      :readonly="readonly"
-      :waking="wakingNpcId === selectedNpc.employeeId"
-      @close="closeNpcDrawer"
-      @sheet-height-change="onDrawerSheetHeight"
-      @fly-to="engine?.flyToNpc($event)"
-      @open-task="emit('open-task', { ...$event, returnLabel: '返回同事面板' })"
-      @select-npc="openNpcDrawer($event)"
-      @trophy-claimed="upsertTrophy"
-      @group-message-sent="emit('refresh-group')"
-      @wake-npc="handleWakeNpc"
-      @employee-updated="emit('refresh-group'); fetchSnapshot()"
-      @notice="emit('notice', $event)"
-      @error="emit('error', $event)"
-    />
+      <!-- IN-GROUP @-CHAT & COLLEAGUE SLIDE-OVER DRAWER (3 clean tabs: 对话 | 委托 | 手记与关系) -->
+      <TownNpcDrawer
+        v-if="selectedNpc"
+        :api="api"
+        :csrf="csrf"
+        :user="user"
+        :group="group"
+        :group-id="groupId"
+        :group-name="groupName"
+        :npc="selectedNpc"
+        :work-members="workMembers"
+        :trophies="trophies"
+        :group-messages="messages"
+        :avatars="avatars"
+        :task-status="taskStatus"
+        :work-task-lookup="workTaskLookup"
+        :employee-event="employeeEvent"
+        :initial-tab="drawerInitialTab"
+        :initial-draft="drawerInitialDraft"
+        :readonly="readonly"
+        :waking="wakingNpcId === selectedNpc.employeeId"
+        @close="closeNpcDrawer"
+        @sheet-height-change="onDrawerSheetHeight"
+        @fly-to="engine?.flyToNpc($event)"
+        @open-task="emit('open-task', { ...$event, returnLabel: '返回同事面板' })"
+        @select-npc="openNpcDrawer($event)"
+        @trophy-claimed="upsertTrophy"
+        @group-message-sent="emit('refresh-group')"
+        @wake-npc="handleWakeNpc"
+        @employee-updated="emit('refresh-group'); fetchSnapshot()"
+        @notice="emit('notice', $event)"
+        @error="emit('error', $event)"
+      />
 
-    <!-- REAL TASK BOARD MODAL -->
-    <TownBoardModal
-      v-if="activeModal === 'board'"
-      :api="api"
-      :group-id="groupId"
-      :employees="mergedEmployees"
-      :work-members="workMembers"
-      :trophies="trophies"
-      :latest-board-reactions="latestBoardReactions"
-      :initial-assignee-ids="boardInitialAssignees"
-      :initial-prompt="boardInitialPrompt"
-      :readonly="readonly"
-      @close="activeModal = ''"
-      @open-task="emit('open-task', { ...$event, returnLabel: '返回任务看板' })"
-      @posted="emit('refresh-group'); emit('refresh-work')"
-      @trophy-claimed="upsertTrophy"
-      @notice="emit('notice', $event)"
-    />
+      <!-- REAL TASK BOARD MODAL -->
+      <TownBoardModal
+        v-if="activeModal === 'board'"
+        :api="api"
+        :group-id="groupId"
+        :employees="mergedEmployees"
+        :work-members="workMembers"
+        :trophies="trophies"
+        :latest-board-reactions="latestBoardReactions"
+        :initial-assignee-ids="boardInitialAssignees"
+        :initial-prompt="boardInitialPrompt"
+        :readonly="readonly"
+        @close="activeModal = ''"
+        @open-task="emit('open-task', { ...$event, returnLabel: '返回任务看板' })"
+        @posted="emit('refresh-group'); emit('refresh-work')"
+        @trophy-claimed="upsertTrophy"
+        @notice="emit('notice', $event)"
+      />
 
-    <!-- COFFEE BAR GROUP CHAT LOG MODAL -->
-    <TownTavernModal
-      v-if="activeModal === 'tavern'"
-      :api="api"
-      :group-id="groupId"
-      :group-name="groupName"
-      :employees="mergedEmployees"
-      :messages="messages"
-      :avatars="avatars"
-      :viewer-id="user?.id"
-      :task-status="taskStatus"
-      :work-task-lookup="workTaskLookup"
-      :readonly="readonly"
-      @close="activeModal = ''"
-      @send-group-message="emit('refresh-group')"
-      @open-classic="activeModal = ''; emit('switch-classic')"
-      @open-task="emit('open-task', { ...$event, returnLabel: '返回群聊记录' })"
-      @open-employee="openNpcDrawer($event)"
-    />
+      <!-- COFFEE BAR GROUP CHAT LOG MODAL -->
+      <TownTavernModal
+        v-if="activeModal === 'tavern'"
+        :api="api"
+        :group-id="groupId"
+        :group-name="groupName"
+        :employees="mergedEmployees"
+        :messages="messages"
+        :avatars="avatars"
+        :viewer-id="user?.id"
+        :task-status="taskStatus"
+        :work-task-lookup="workTaskLookup"
+        :readonly="readonly"
+        @close="activeModal = ''"
+        @send-group-message="emit('refresh-group')"
+        @open-classic="activeModal = ''; emit('switch-classic')"
+        @open-task="emit('open-task', { ...$event, returnLabel: '返回群聊记录' })"
+        @open-employee="openNpcDrawer($event)"
+      />
 
-    <!-- STUDIO MORNING CHRONICLE MODAL -->
-    <TownChronicleModal
-      v-if="activeModal === 'chronicle'"
-      :api="api"
-      :group-id="groupId"
-      :group-name="groupName"
-      :employees="mergedEmployees"
-      @close="activeModal = ''"
-      @open-task="onChronicleOpenTask"
-      @open-chat="onChronicleOpenChat"
-      @focus-npc="onChronicleFocusNpc"
-      @marked-read="unreadChronicle = false"
-    />
+      <!-- STUDIO MORNING CHRONICLE MODAL -->
+      <TownChronicleModal
+        v-if="activeModal === 'chronicle'"
+        :api="api"
+        :group-id="groupId"
+        :group-name="groupName"
+        :employees="mergedEmployees"
+        @close="activeModal = ''"
+        @open-task="onChronicleOpenTask"
+        @open-chat="onChronicleOpenChat"
+        @focus-npc="onChronicleFocusNpc"
+        @marked-read="unreadChronicle = false"
+      />
 
-    <!-- STUDIO TROPHY DISPLAY SHELF MODAL -->
-    <TownTrophyModal
-      v-if="activeModal === 'trophy'"
-      :api="api"
-      :group-id="groupId"
-      :trophies="trophies"
-      :employees="mergedEmployees"
-      :work-members="workMembers"
-      :readonly="readonly"
-      @close="activeModal = ''"
-      @open-task="emit('open-task', { ...$event, returnLabel: '返回荣誉架' })"
-      @claimed="upsertTrophy"
-      @notice="emit('notice', $event)"
-    />
+      <!-- STUDIO TROPHY DISPLAY SHELF MODAL -->
+      <TownTrophyModal
+        v-if="activeModal === 'trophy'"
+        :api="api"
+        :group-id="groupId"
+        :trophies="trophies"
+        :employees="mergedEmployees"
+        :work-members="workMembers"
+        :readonly="readonly"
+        @close="activeModal = ''"
+        @open-task="emit('open-task', { ...$event, returnLabel: '返回荣誉架' })"
+        @claimed="upsertTrophy"
+        @notice="emit('notice', $event)"
+      />
+    </div>
   </section>
 </template>
 
@@ -2018,6 +2022,10 @@ defineExpose({ openNpcDrawer });
 }
 .office-stage[data-town-theme="dark"] {
   background: #0d1321;
+}
+
+.town-overlays-layer {
+  display: contents;
 }
 
 .stage-surface {

@@ -12,6 +12,8 @@ import {
 } from "./schedule-runs";
 import {
   CALENDAR_WEEKDAYS,
+  MAX_SCHEDULE_INTERVAL_MINUTES,
+  MIN_SCHEDULE_INTERVAL_MINUTES,
   WEEKDAY_FULL,
   beijingDateKey,
   beijingTimeKey,
@@ -25,6 +27,7 @@ import {
 } from "../../shared/schedule-calendar";
 
 const DAY_BATCH_SIZE = 20;
+const MAX_INTERVAL_HOURS = Math.floor(MAX_SCHEDULE_INTERVAL_MINUTES / 60);
 const WORKDAYS = [1, 2, 3, 4, 5];
 const WEEKENDS = [0, 6];
 const WEEKDAY_CHOICES = [
@@ -429,6 +432,22 @@ function setRepeatKind(kind) {
     if (form.value.scopeMode === "single_day" && !form.value.date) {
       form.value.date = selectedDate.value >= todayKey.value ? selectedDate.value : todayKey.value;
     }
+    if (form.value.intervalUnit === "minutes" && Number(form.value.intervalValue) < MIN_SCHEDULE_INTERVAL_MINUTES) {
+      form.value.intervalValue = MIN_SCHEDULE_INTERVAL_MINUTES;
+    }
+  }
+}
+
+function setIntervalUnit(unit) {
+  const next = unit === "hours" ? "hours" : "minutes";
+  form.value.intervalUnit = next;
+  const cur = Math.round(Number(form.value.intervalValue) || 0);
+  if (next === "minutes") {
+    if (cur < MIN_SCHEDULE_INTERVAL_MINUTES) form.value.intervalValue = MIN_SCHEDULE_INTERVAL_MINUTES;
+    else if (cur > MAX_SCHEDULE_INTERVAL_MINUTES) form.value.intervalValue = MAX_SCHEDULE_INTERVAL_MINUTES;
+  } else {
+    if (cur < 1) form.value.intervalValue = 1;
+    else if (cur > MAX_INTERVAL_HOURS) form.value.intervalValue = MAX_INTERVAL_HOURS;
   }
 }
 
@@ -645,6 +664,23 @@ async function submitForm() {
     return;
   }
   const repeat = buildRepeatPayload();
+  if (repeat?.kind === "interval") {
+    if (
+      form.value.intervalUnit === "minutes" &&
+      (!Number.isInteger(repeat.everyMinutes) || repeat.everyMinutes < MIN_SCHEDULE_INTERVAL_MINUTES)
+    ) {
+      formError.value = `使用分钟作为间隔时，最低不能低于 ${MIN_SCHEDULE_INTERVAL_MINUTES} 分钟`;
+      return;
+    }
+    if (
+      !Number.isInteger(repeat.everyMinutes) ||
+      repeat.everyMinutes < MIN_SCHEDULE_INTERVAL_MINUTES ||
+      repeat.everyMinutes > MAX_SCHEDULE_INTERVAL_MINUTES
+    ) {
+      formError.value = `间隔分钟数需在 ${MIN_SCHEDULE_INTERVAL_MINUTES}–${MAX_SCHEDULE_INTERVAL_MINUTES} 之间`;
+      return;
+    }
+  }
   const payload = {
     title: form.value.title.trim(),
     text,
@@ -1218,16 +1254,17 @@ onBeforeUnmount(() => {
                     <input
                       v-model.number="form.intervalValue"
                       type="number"
-                      min="1"
-                      :max="form.intervalUnit === 'hours' ? 168 : 10080"
+                      :min="form.intervalUnit === 'hours' ? 1 : MIN_SCHEDULE_INTERVAL_MINUTES"
+                      :max="form.intervalUnit === 'hours' ? MAX_INTERVAL_HOURS : MAX_SCHEDULE_INTERVAL_MINUTES"
                       step="1"
                       required
                     />
-                    <select v-model="form.intervalUnit" aria-label="间隔单位">
+                    <select :value="form.intervalUnit" aria-label="间隔单位" @change="setIntervalUnit($event.target.value)">
                       <option value="minutes">分钟</option>
                       <option value="hours">小时</option>
                     </select>
                   </div>
+                  <small v-if="form.intervalUnit === 'minutes'" class="field-hint">使用分钟间隔时，最低不能低于 {{ MIN_SCHEDULE_INTERVAL_MINUTES }} 分钟</small>
                 </div>
                 <label class="sched-field">
                   <span>生效范围</span>
@@ -2267,6 +2304,11 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-weight: 500;
   line-height: 1.3;
+}
+.field-hint {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
 }
 .sched-field input:not([type="checkbox"]),
 .sched-field select {

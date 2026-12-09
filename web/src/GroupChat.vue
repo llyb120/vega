@@ -1902,7 +1902,7 @@ onBeforeUnmount(() => {
           </section>
         </aside>
       </div>
-      <div v-if="townTaskKey" class="town-task-backdrop" role="presentation" @click.self="closeTownTask">
+      <div v-if="townTaskKey" class="town-task-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeTownTask">
         <section class="town-task-modal" role="dialog" aria-modal="true" aria-label="任务详情与战术支援">
           <header class="town-task-head">
             <div class="town-task-title">
@@ -1980,8 +1980,9 @@ onBeforeUnmount(() => {
 [data-town-theme="dark"] .town-enter-btn { border-color: rgba(122, 162, 255, 0.36) !important; background: rgba(122, 162, 255, 0.16) !important; color: #c7d9ff !important; }
 .group-body.town-overlay-host { flex: 0; min-height: 0; }
 .group-panel.over-town { position: absolute; top: 0; right: 0; bottom: 0; z-index: 52; box-shadow: -12px 0 36px rgba(15, 23, 42, 0.22); }
-.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(15, 23, 42, 0.38); backdrop-filter: blur(8px); }
-.town-task-modal { display: flex; flex-direction: column; width: min(820px, 100%); max-height: min(88vh, 800px); overflow: hidden; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 16px; background: var(--surface); color: var(--text); box-shadow: 0 24px 64px rgba(15, 23, 42, 0.22); }
+.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(15, 23, 42, 0.36); backdrop-filter: blur(10px); }
+.town-task-backdrop[data-town-theme="dark"] { background: rgba(5, 8, 18, 0.64); }
+.town-task-modal { display: flex; flex-direction: column; width: min(880px, 100%); max-height: min(88vh, 790px); overflow: hidden; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 18px; background: var(--surface); color: var(--text); box-shadow: 0 24px 68px rgba(15, 23, 42, 0.2), 0 4px 16px rgba(15, 23, 42, 0.06); }
 .town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid rgba(15, 23, 42, 0.08); background: rgba(248, 250, 252, 0.92); color: #15181e; }
 [data-town-theme="dark"] .town-task-modal { border-color: rgba(148, 174, 240, 0.18); box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68); }
 [data-town-theme="dark"] .town-task-head { background: rgba(15, 20, 36, 0.94); color: #eef2ff; border-bottom-color: rgba(148, 174, 240, 0.14); }

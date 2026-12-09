@@ -418,7 +418,7 @@ test("Option B silent-run retention prunes pure-silent children past 50 while pr
   try {
     const now = beijingTimestamp(2026, 11, 8, 8, 0);
     const created = await box.employee.createSchedule(
-      { title: "高频心跳", text: "检查心跳", repeat: { kind: "interval", everyMinutes: 1 } },
+      { title: "高频心跳", text: "检查心跳", repeat: { kind: "interval", everyMinutes: 10 } },
       { name: "owner" },
       now,
     );

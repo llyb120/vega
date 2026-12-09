@@ -415,3 +415,77 @@ test("Option B schedule calendar projects child runs with templateTaskId/silentE
   }
 });
 
+test("minute-based interval schedules enforce a 10-minute minimum across API, re-enable, intake, and UI", async () => {
+  const { employee, store } = await makeEmployee();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 9, 0);
+
+    // Reject < 10 minutes on createSchedule
+    for (const bad of [0, 1, 5, 9]) {
+      await assert.rejects(
+        () => employee.createSchedule({ text: "高频检查", repeat: { kind: "interval", everyMinutes: bad } }, { name: "alice" }, now),
+        /10–10080|最低不能低于 10 分钟/,
+      );
+    }
+
+    // Accept exact boundary 10 minutes
+    const ok = await employee.createSchedule(
+      { text: "10 分钟巡检", repeat: { kind: "interval", everyMinutes: 10 } },
+      { name: "alice" },
+      now,
+    );
+    assert.equal(ok.schedule?.repeat?.kind, "interval");
+    assert.equal(ok.schedule?.repeat?.kind === "interval" ? ok.schedule.repeat.everyMinutes : 0, 10);
+
+    // Reject updating interval below 10 minutes
+    await assert.rejects(
+      () => employee.updateSchedule(ok.id, { repeat: { kind: "interval", everyMinutes: 9 } }, now),
+      /10–10080|最低不能低于 10 分钟/,
+    );
+
+    // Legacy persisted <10m task can still be paused, cannot be re-enabled without raising interval to >=10m
+    await employee.update((s) => {
+      const t = employee.task(s, ok.id);
+      if (t.schedule?.repeat?.kind === "interval") t.schedule.repeat.everyMinutes = 5;
+    });
+    const pausedLegacy = await employee.updateSchedule(ok.id, { enabled: false }, now);
+    assert.equal(pausedLegacy.status, "stopped");
+    await assert.rejects(
+      () => employee.updateSchedule(ok.id, { enabled: true }, now),
+      /最低不能低于 10 分钟/,
+    );
+    const fixed = await employee.updateSchedule(ok.id, { repeat: { kind: "interval", everyMinutes: 15 }, enabled: true }, now);
+    assert.equal(fixed.status, "deferred");
+    assert.equal(fixed.schedule?.repeat?.kind === "interval" ? fixed.schedule.repeat.everyMinutes : 0, 15);
+
+    // Reject direct intake of <10m repeating interval
+    await assert.rejects(
+      () =>
+        employee.intake(
+          {
+            id: "schedule:low:1",
+            at: now,
+            kind: "schedule",
+            item: { kind: "schedule", id: "low" },
+            text: "检查构建",
+            userInitiated: true,
+            directed: true,
+            schedule: { dueAt: now + 5 * 60_000, repeat: { kind: "interval", everyMinutes: 5 }, request: "每 5 分钟检查构建" },
+          },
+          now,
+        ),
+      /最低不能低于 10 分钟/,
+    );
+
+    // Frontend UI form enforces min=MIN_SCHEDULE_INTERVAL_MINUTES for minutes unit & client validation
+    const scheduleVue = readFileSync("web/src/EmployeeSchedule.vue", "utf8");
+    assert.match(scheduleVue, /MIN_SCHEDULE_INTERVAL_MINUTES/);
+    assert.match(scheduleVue, /:min="form\.intervalUnit === 'hours' \? 1 : MIN_SCHEDULE_INTERVAL_MINUTES"/);
+    assert.match(scheduleVue, /function setIntervalUnit\(/);
+    assert.match(scheduleVue, /最低不能低于 \$\{MIN_SCHEDULE_INTERVAL_MINUTES\} 分钟/);
+  } finally {
+    employee.close();
+    store.close();
+  }
+});
+
