@@ -2504,7 +2504,7 @@ function createStarWhiteboardCanvas(accentHex = "#2860e1") {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
 
-  function redraw(stars = [], groupLabel = "工作室群星图") {
+  function redraw(stars = [], groupLabel = "群星图") {
     const bg = ctx.createLinearGradient(0, 0, W, H);
     bg.addColorStop(0, "#f5f8fc");
     bg.addColorStop(1, "#e8eff7");
@@ -7575,8 +7575,8 @@ export function createOfficeEngine3D(container, options = {}) {
 
   // --- World Simulation & Runtime State ---
   const townState = {
-    groupId: currentLayout.groupId || "",
-    groupName: "现代工作室",
+    groupId: currentLayout.groupId || options.groupId || "",
+    groupName: typeof options.groupName === "string" ? options.groupName.trim() : "",
     townHour: 10.5,
     townDay: 1,
     dayPhase: "day",
@@ -7589,8 +7589,34 @@ export function createOfficeEngine3D(container, options = {}) {
     lastClockTickMs: 0,
   };
 
+  function makeResidentAnchorsRecord(officeLayout) {
+    const rec = {};
+    if (Array.isArray(officeLayout?.residentAnchors)) {
+      for (const a of officeLayout.residentAnchors) {
+        if (a && a.residentId) rec[a.residentId] = a;
+      }
+    } else if (officeLayout?.residentAnchors && typeof officeLayout.residentAnchors === "object") {
+      Object.assign(rec, officeLayout.residentAnchors);
+    }
+    return rec;
+  }
+
+  const residentHomeSlotIds = new Set();
+  function refreshResidentHomeSlots(officeLayout) {
+    residentHomeSlotIds.clear();
+    const rec = makeResidentAnchorsRecord(officeLayout);
+    for (const a of Object.values(rec)) {
+      const sid = typeof a === "string" ? a : a?.slotId || a?.homeSlotId;
+      if (sid) residentHomeSlotIds.add(sid);
+    }
+  }
+
   let pathfinder = createTownPathfinder(currentLayout);
-  let anchors = createAnchorReservationRegistry(currentLayout, pathfinder);
+  let anchors = createAnchorReservationRegistry(
+    { ...currentLayout, residentAnchors: makeResidentAnchorsRecord(currentLayout) },
+    pathfinder,
+  );
+  refreshResidentHomeSlots(currentLayout);
   let room = null;
   let trophyBag = createDisposableBag();
   let trophyPickables = [];
@@ -7855,7 +7881,7 @@ export function createOfficeEngine3D(container, options = {}) {
     for (const a of actors.values()) {
       if (a.kind === "employee") stars.push({ name: a.name, hex: a.hex });
     }
-    whiteboardCanvas.redraw(stars, `${townState.groupName || "现代工作室"} · 群星图`);
+    whiteboardCanvas.redraw(stars, townState.groupName ? `${townState.groupName} · 群星图` : "群星图");
   }
 
   function mountRoom(nextLayout) {
@@ -7911,7 +7937,11 @@ export function createOfficeEngine3D(container, options = {}) {
     currentLayout = nextLayout;
     currentLayoutSig = nextSig;
     pathfinder = createTownPathfinder(currentLayout);
-    anchors = createAnchorReservationRegistry(currentLayout, pathfinder);
+    anchors = createAnchorReservationRegistry(
+      { ...currentLayout, residentAnchors: makeResidentAnchorsRecord(currentLayout) },
+      pathfinder,
+    );
+    refreshResidentHomeSlots(currentLayout);
 
     mountRoom(currentLayout);
 
@@ -7928,6 +7958,18 @@ export function createOfficeEngine3D(container, options = {}) {
       });
       actor.zone = rec.zone;
       actor.slotId = rec.slotId;
+      actor.serverZone = rec.zone;
+      actor.serverSlotId = rec.slotId;
+      actor.requestedZone = rec.zone;
+      actor.requestedSlotId = rec.slotId;
+      actor.isAmbientRoaming = false;
+      actor.ambientRoamed = false;
+      actor.ambientStrollAway = false;
+      actor.activeEncounter = false;
+      actor.activeEncounterUntil = 0;
+      if (actor.kind === "employee") {
+        actor.nextAmbientRoamAt = elapsedSec + 14 + deterministicRoamJitterSec(actor.seed);
+      }
       actor.reservation = rec;
       actor.wx = rec.x;
       actor.wy = rec.y;
@@ -8125,9 +8167,208 @@ export function createOfficeEngine3D(container, options = {}) {
     markShadowMapDirty();
   }
 
-  function createOrUpdateActor(id, data, kind = "employee", nowMs = performance.now()) {
+  const AMBIENT_STROLL_ZONES = ["plaza", "tavern", "library", "workshop"];
+  const _ambientPathProbe = [];
+  const _ambientCandidates = [];
+
+  function deterministicRoamJitterSec(seed) {
+    return ((seed >>> 0) % 2201) / 100;
+  }
+
+  function ambientActivityForSlot(slot, fallbackActivity = "stroll") {
+    if (!slot) return "stroll";
+    const hint = slot.activityHint || "";
+    if (hint === "work_desk") return "work_desk";
+    if (hint === "sit_coffee") return slot.seated ? "sit_coffee" : "stroll";
+    if (hint === "read_memory") return "read_memory";
+    if (hint === "inspect_board") return "inspect_board";
+    return fallbackActivity === "work_desk" || fallbackActivity === "sit_coffee"
+      ? "stroll"
+      : (fallbackActivity || "stroll");
+  }
+
+  function preemptAmbientRoam(actor, simSec = elapsedSec) {
+    if (!actor || actor.kind !== "employee") return;
+    actor.isAmbientRoaming = false;
+    actor.ambientRoamed = false;
+    actor.ambientStrollAway = false;
+    actor.nextAmbientRoamAt = simSec + 28 + Math.random() * 20;
+  }
+
+  function isAmbientRoamEligible(a) {
+    if (!a || a.kind !== "employee") return false;
+    if (a.moving || a.sleeping || isScheduledResting(a) || a.urgent || a.isLyingInBed) return false;
+    if (
+      a.priority === "task_running" ||
+      a.priority === "task_attention" ||
+      a.priority === "talking_to_player" ||
+      a.priority === "sleeping" ||
+      a.priority === "scheduled_rest" ||
+      a.priority === "encounter" ||
+      a.priority === "board_watch"
+    ) {
+      return false;
+    }
+    if (a.activeEncounter) return false;
+    if (
+      a.activity === "chat_pair" ||
+      a.activity === "talking_to_player" ||
+      a.activity === "alert_help" ||
+      a.activity === "carry_depart" ||
+      a.activity === "sleeping_mode" ||
+      a.activity === "nap" ||
+      a.activity === "sleep"
+    ) {
+      return false;
+    }
+    if (selectedNpcId === a.id || focusedNpcId === a.id) return false;
+    return true;
+  }
+
+  function collectFreeAmbientSlots(zone, a, curX, curY, ts, out) {
+    if (!zone || zone === "bedroom") return;
+    const list = anchors.slotsByZone.get(zone);
+    if (!list || !list.length) return;
+    const minDist = ts * 1.1;
+    for (let i = 0; i < list.length; i++) {
+      const slot = list[i];
+      if (!slot || slot.id === a.slotId) continue;
+      if (slot.indoor || String(slot.id).startsWith("bedroom_bed_")) continue;
+      if (residentHomeSlotIds.has(slot.id)) continue;
+      if (anchors.getSlotOccupants(slot.id).length > 0) continue;
+      if (!pathfinder.isWalkable(slot.tx, slot.ty)) continue;
+      const sx = (slot.tx + 0.5) * ts;
+      const sy = (slot.ty + 0.5) * ts;
+      if (Math.hypot(sx - curX, sy - curY) < minDist) continue;
+      out.push(slot);
+    }
+  }
+
+  function tryStartAmbientRoam(a, simSec, activeAmbientRoamers, maxAmbientRoamers) {
+    if (activeAmbientRoamers >= maxAmbientRoamers) {
+      a.nextAmbientRoamAt = simSec + 4 + Math.random() * 6;
+      return false;
+    }
+    const ts = currentLayout.tileSize || 16;
+    const curX = a.wx;
+    const curY = a.wy;
+    const curTile = pathfinder.worldToTile(curX, curY);
+    _ambientCandidates.length = 0;
+    let nextStrollAway = false;
+
+    if (a.ambientStrollAway && a.serverZone && a.serverZone !== "bedroom") {
+      // Smoothly return toward assigned backend zone after a brief nearby stroll
+      if (a.serverSlotId && a.serverSlotId !== a.slotId) {
+        const pref = anchors.slotById.get(a.serverSlotId);
+        if (
+          pref &&
+          pref.zone === a.serverZone &&
+          !pref.indoor &&
+          !String(pref.id).startsWith("bedroom_bed_") &&
+          !residentHomeSlotIds.has(pref.id) &&
+          anchors.getSlotOccupants(pref.id).length === 0 &&
+          pathfinder.isWalkable(pref.tx, pref.ty) &&
+          Math.hypot((pref.tx + 0.5) * ts - curX, (pref.ty + 0.5) * ts - curY) >= ts * 1.1
+        ) {
+          _ambientCandidates.push(pref);
+        }
+      }
+      if (_ambientCandidates.length === 0) {
+        collectFreeAmbientSlots(a.serverZone, a, curX, curY, ts, _ambientCandidates);
+      }
+      nextStrollAway = false;
+    }
+
+    if (_ambientCandidates.length === 0 && !a.ambientStrollAway) {
+      collectFreeAmbientSlots(a.zone, a, curX, curY, ts, _ambientCandidates);
+      const wantNearbyStroll = _ambientCandidates.length === 0 || Math.random() < 0.28;
+      if (wantNearbyStroll) {
+        const nearby = [];
+        for (let i = 0; i < AMBIENT_STROLL_ZONES.length; i++) {
+          const z = AMBIENT_STROLL_ZONES[i];
+          if (z === a.zone) continue;
+          collectFreeAmbientSlots(z, a, curX, curY, ts, nearby);
+        }
+        if (nearby.length > 0) {
+          nearby.sort(
+            (s1, s2) =>
+              Math.hypot((s1.tx + 0.5) * ts - curX, (s1.ty + 0.5) * ts - curY) -
+              Math.hypot((s2.tx + 0.5) * ts - curX, (s2.ty + 0.5) * ts - curY),
+          );
+          const poolCount = Math.min(nearby.length, Math.max(4, Math.ceil(nearby.length * 0.5)));
+          _ambientCandidates.length = 0;
+          for (let i = 0; i < poolCount; i++) _ambientCandidates.push(nearby[i]);
+          nextStrollAway = true;
+        }
+      }
+    }
+
+    if (_ambientCandidates.length === 0) {
+      for (let i = 0; i < AMBIENT_STROLL_ZONES.length; i++) {
+        collectFreeAmbientSlots(AMBIENT_STROLL_ZONES[i], a, curX, curY, ts, _ambientCandidates);
+      }
+      nextStrollAway = _ambientCandidates.length > 0 && _ambientCandidates[0].zone !== a.serverZone;
+    }
+
+    if (_ambientCandidates.length === 0) {
+      a.nextAmbientRoamAt = simSec + 18 + Math.random() * 26;
+      return false;
+    }
+
+    let chosen = null;
+    const tries = Math.min(3, _ambientCandidates.length);
+    for (let t = 0; t < tries; t++) {
+      const idx = Math.floor(Math.random() * _ambientCandidates.length);
+      const cand = _ambientCandidates.splice(idx, 1)[0];
+      if (!cand) continue;
+      pathfinder.findPath(curTile.tx, curTile.ty, cand.tx, cand.ty, {
+        simplify: true,
+        out: _ambientPathProbe,
+      });
+      if (_ambientPathProbe.length > 0) {
+        chosen = cand;
+        break;
+      }
+    }
+
+    if (!chosen) {
+      a.nextAmbientRoamAt = simSec + 18 + Math.random() * 26;
+      return false;
+    }
+
+    const layoutSlot = currentLayout.slots?.[chosen.id] || chosen;
+    let nextAct = ambientActivityForSlot(layoutSlot);
+    if (!nextStrollAway && chosen.zone === a.serverZone && a.serverActivity) {
+      if (a.serverActivity === "work_desk" && chosen.zone === "workshop") nextAct = "work_desk";
+      else if (a.serverActivity === "sit_coffee" && chosen.zone === "tavern" && layoutSlot.seated) nextAct = "sit_coffee";
+      else if (a.serverActivity === "read_memory" && chosen.zone === "library") nextAct = "read_memory";
+      else if (a.serverActivity === "inspect_board" && (chosen.zone === "guild_board" || chosen.zone === "trophy_shelf")) {
+        nextAct = "inspect_board";
+      }
+    }
+
+    commandActorToZone(a, chosen.zone, {
+      preferredSlotId: chosen.id,
+      activity: nextAct,
+      run: false,
+      ambient: true,
+    });
+    if (a.moving) {
+      a.activity = nextAct;
+      a.isAmbientRoaming = true;
+      a.ambientRoamed = true;
+      a.ambientStrollAway = nextStrollAway || chosen.zone !== a.serverZone;
+      a.nextAmbientRoamAt = simSec + 18 + Math.random() * 26;
+      return true;
+    }
+    a.nextAmbientRoamAt = simSec + 18 + Math.random() * 26;
+    return false;
+  }
+
+  function createOrUpdateActor(id, data, kind = "employee", nowMs = performance.now(), updateOpts = null) {
     let actor = actors.get(id);
     const isNew = !actor;
+    const fromIntent = Boolean(updateOpts?.fromIntent);
     const av = resolveAvatarInfo(data.avatar, id, kind === "resident" ? data : null);
 
     if (!actor) {
@@ -8148,6 +8389,7 @@ export function createOfficeEngine3D(container, options = {}) {
       });
 
       const actorBag = createDisposableBag();
+      const startActivity = data.activity || data.defaultActivity || "idle";
       const draft = {
         id,
         kind,
@@ -8166,8 +8408,13 @@ export function createOfficeEngine3D(container, options = {}) {
         blinkPhase: (seed % 317) * 0.02,
         zone: rec.zone,
         slotId: rec.slotId,
+        serverZone: rec.zone,
+        serverSlotId: prefSlot || rec.slotId,
+        serverActivity: startActivity,
+        requestedZone: rec.zone,
+        requestedSlotId: prefSlot || rec.slotId,
         reservation: rec,
-        activity: data.activity || data.defaultActivity || "idle",
+        activity: startActivity,
         priority: data.priority || "autonomous",
         stateVersion: Number(data.stateVersion) || 0,
         sleeping: isManualSleep,
@@ -8191,7 +8438,13 @@ export function createOfficeEngine3D(container, options = {}) {
         moving: false,
         running: false,
         yieldUntilMs: 0,
-        nextResidentActionAt: nowMs + 6000 + (seed % 7000),
+        isAmbientRoaming: false,
+        ambientRoamed: false,
+        ambientStrollAway: false,
+        activeEncounter: false,
+        activeEncounterUntil: 0,
+        nextAmbientRoamAt: elapsedSec + 14 + deterministicRoamJitterSec(seed),
+        nextResidentActionAt: nowMs + (id === "resident:tavern_keeper" ? 8000 : 6000) + (seed % 7000),
         nextResidentBubbleAt: nowMs + 8500 + (seed % 9000),
         patrolIdx: 0,
         bag: actorBag,
@@ -8250,6 +8503,13 @@ export function createOfficeEngine3D(container, options = {}) {
       }
     }
     const prevBedId = actor.bedId;
+    const prevRestState = actor.restState;
+    const prevSleeping = actor.sleeping;
+    const prevPriority = actor.priority;
+    const prevStateVersion = actor.stateVersion;
+    const prevServerZone = actor.serverZone || actor.zone;
+    const prevServerSlotId = actor.serverSlotId || actor.slotId;
+    const prevServerActivity = actor.serverActivity || actor.activity;
     const wasLying = actor.isLyingInBed;
     if (data.ownerId !== undefined) actor.ownerId = data.ownerId;
     if (data.mine !== undefined) actor.mine = Boolean(data.mine);
@@ -8284,13 +8544,54 @@ export function createOfficeEngine3D(container, options = {}) {
     if (data.companionId !== undefined) actor.companionId = data.companionId;
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
-    const nextActivity = data.activity || actor.activity;
-    const rawNextZone = data.zone || actor.zone;
+    const nextActivity = data.activity || actor.serverActivity || actor.activity;
+    const rawNextZone = data.zone || (fromIntent ? actor.serverZone : null) || actor.zone;
     const nextZone = actor.kind === "resident" && rawNextZone === "bedroom" ? "plaza" : rawNextZone;
     const rawNextSlot = data.slotId || (actor.bedId ? `bedroom_${actor.bedId}` : null);
     const nextSlotId = actor.kind === "resident" && typeof rawNextSlot === "string" && rawNextSlot.startsWith("bedroom_bed_") ? null : rawNextSlot;
     actor.priority = data.priority || actor.priority;
     actor.urgent = isRealTaskUrgent({ ...data, activity: nextActivity, priority: actor.priority }, actor.task, actor.priority);
+
+    const hasBackendChange =
+      fromIntent ||
+      actor.stateVersion > prevStateVersion ||
+      actor.sleeping !== prevSleeping ||
+      actor.restState !== prevRestState ||
+      actor.bedId !== prevBedId ||
+      actor.priority !== prevPriority ||
+      actor.urgent ||
+      isScheduledResting(actor) ||
+      actor.priority === "task_running" ||
+      actor.priority === "task_attention" ||
+      actor.priority === "talking_to_player" ||
+      actor.priority === "scheduled_rest" ||
+      actor.priority === "encounter" ||
+      actor.priority === "board_watch" ||
+      nextZone !== prevServerZone ||
+      (nextSlotId && nextSlotId !== prevServerSlotId) ||
+      nextActivity !== prevServerActivity ||
+      nextActivity === "alert_help" ||
+      nextActivity === "carry_depart" ||
+      nextActivity === "chat_pair" ||
+      nextActivity === "talking_to_player" ||
+      nextActivity === "sleeping_mode" ||
+      nextActivity === "nap" ||
+      nextActivity === "sleep";
+
+    if (actor.kind === "employee") {
+      if (data.zone) actor.serverZone = nextZone;
+      if (nextSlotId) actor.serverSlotId = nextSlotId;
+      if (data.activity) actor.serverActivity = nextActivity;
+      if (hasBackendChange) {
+        preemptAmbientRoam(actor, elapsedSec);
+        if (nextActivity !== "chat_pair" || actor.sleeping || actor.urgent || isScheduledResting(actor)) {
+          actor.activeEncounter = false;
+        }
+      } else if (actor.ambientRoamed) {
+        // Unchanged idle snapshot refresh while employee is calmly ambient-roaming: preserve smooth stroll
+        return actor;
+      }
+    }
 
     const stillRestingOnSameBed =
       actor.kind === "employee" &&
@@ -8302,8 +8603,22 @@ export function createOfficeEngine3D(container, options = {}) {
       standActorUpFromBed(actor, true);
     }
 
+    const sameBedTarget = (!actor.bedId && !prevBedId) || actor.bedId === prevBedId;
+    const sameSlotTarget = !nextSlotId || nextSlotId === actor.slotId || nextSlotId === actor.requestedSlotId;
+    const alreadyWalkingToSameTarget =
+      !isNew &&
+      actor.moving &&
+      actor.path.length > 0 &&
+      actor.pathIdx < actor.path.length &&
+      !(wasLying && !stillRestingOnSameBed) &&
+      !(nextActivity === "sleeping_mode" && !actor.reservation?.indoor) &&
+      nextZone === actor.zone &&
+      sameSlotTarget &&
+      sameBedTarget;
+
     const needsMove =
       !isNew &&
+      !alreadyWalkingToSameTarget &&
       (nextZone !== actor.zone ||
         (nextSlotId && nextSlotId !== actor.slotId) ||
         (actor.bedId && actor.bedId !== prevBedId) ||
@@ -8312,7 +8627,11 @@ export function createOfficeEngine3D(container, options = {}) {
         (nextActivity !== actor.activity && (nextActivity === "alert_help" || nextActivity === "carry_depart")));
 
     actor.activity = nextActivity;
-    if (needsMove) {
+    if (alreadyWalkingToSameTarget) {
+      if (actor.urgent || nextActivity === "carry_depart" || nextActivity === "alert_help") {
+        actor.running = true;
+      }
+    } else if (needsMove) {
       commandActorToZone(actor, nextZone, {
         preferredSlotId: nextSlotId,
         activity: nextActivity,
@@ -8329,8 +8648,15 @@ export function createOfficeEngine3D(container, options = {}) {
     if (actor.isLyingInBed) standActorUpFromBed(actor, true);
     const safeZone = actor.kind === "resident" && zone === "bedroom" ? "plaza" : zone;
     const rawPref = opts.preferredSlotId || null;
-    const safePref = actor.kind === "resident" && typeof rawPref === "string" && rawPref.startsWith("bedroom_bed_") ? null : rawPref;
-    releaseActorDesk(actor);
+    let safePref = actor.kind === "resident" && typeof rawPref === "string" && rawPref.startsWith("bedroom_bed_") ? null : rawPref;
+    if (safePref && currentLayout.slots?.[safePref] && currentLayout.slots[safePref].zone !== safeZone) {
+      safePref = null;
+    }
+    const prevMoving = actor.moving;
+    const prevZone = actor.zone;
+    const prevSlotId = actor.slotId;
+    const prevTx = actor.reservation?.tx;
+    const prevTy = actor.reservation?.ty;
     const curTile = pathfinder.worldToTile(actor.wx, actor.wy);
     const rec = anchors.reserve(actor.id, {
       zone: safeZone,
@@ -8344,11 +8670,34 @@ export function createOfficeEngine3D(container, options = {}) {
     });
     actor.zone = rec.zone;
     actor.slotId = rec.slotId;
+    actor.requestedZone = safeZone;
+    actor.requestedSlotId = safePref || rec.slotId;
     actor.reservation = rec;
+    if (!opts.ambient && actor.kind === "employee") {
+      actor.isAmbientRoaming = false;
+    }
+
+    // Never interrupt or snap an active smooth walk already headed to this exact reserved slot
+    if (
+      !opts.forceRepath &&
+      prevMoving &&
+      actor.path.length > 0 &&
+      actor.pathIdx < actor.path.length &&
+      prevZone === rec.zone &&
+      prevSlotId === rec.slotId &&
+      prevTx === rec.tx &&
+      prevTy === rec.ty
+    ) {
+      actor.running = Boolean(opts.run) || actor.running;
+      return;
+    }
+
+    releaseActorDesk(actor);
     actor.running = Boolean(opts.run);
 
     const dist = Math.hypot(rec.x - actor.wx, rec.y - actor.wy);
     if (dist < 2.5) {
+      if (opts.ambient) return;
       actor.wx = rec.x;
       actor.wy = rec.y;
       actor.path.length = 0;
@@ -8369,8 +8718,13 @@ export function createOfficeEngine3D(container, options = {}) {
     releaseActorDesk(actor);
     actor.zone = rec.zone;
     actor.slotId = rec.slotId;
+    actor.requestedZone = rec.zone;
+    actor.requestedSlotId = rec.slotId;
     actor.reservation = rec;
     actor.running = run;
+    if (actor.kind === "employee") {
+      actor.isAmbientRoaming = false;
+    }
     const curTile = pathfinder.worldToTile(actor.wx, actor.wy);
     pathfinder.findPath(curTile.tx, curTile.ty, rec.tx, rec.ty, { simplify: true, out: actor.path });
     actor.pathIdx = 0;
@@ -8398,6 +8752,10 @@ export function createOfficeEngine3D(container, options = {}) {
     const realCitizenCount = countRealCitizens();
     for (const def of residentDefs) {
       if (shouldShowResidentDef(def, realCitizenCount)) {
+        const existing = actors.get(def.id);
+        if (existing && existing.kind === "resident" && currentLayout.slots?.[existing.slotId]) {
+          continue;
+        }
         const anchor = currentLayout.residentAnchors?.find((r) => r.residentId === def.id);
         const modernMeta = MODERN_RESIDENT_META[def.id];
         createOrUpdateActor(def.id, {
@@ -8502,17 +8860,31 @@ export function createOfficeEngine3D(container, options = {}) {
     const versions = script.stateVersions || {};
     for (const pid of participants) {
       const a = actors.get(pid);
-      if (!a || a.activity === "talking_to_player" || a.sleeping || a.urgent) return;
+      if (!a || a.activity === "talking_to_player" || a.sleeping || isScheduledResting(a) || a.urgent) return;
       if (Number.isFinite(versions[pid]) && versions[pid] < a.stateVersion) return;
+    }
+
+    for (const pid of participants) {
+      const a = actors.get(pid);
+      if (!a) continue;
+      preemptAmbientRoam(a, elapsedSec);
+      a.activeEncounter = true;
     }
 
     if (script.zone === "tavern") espressoBrewBoost = Math.max(espressoBrewBoost, 6.0);
     if (participants.length >= 2) {
       const a0 = actors.get(participants[0]);
       const a1 = actors.get(participants[1]);
-      const [rec0, rec1] = anchors.reservePair(a0.id, a1.id, script.zone || a0.zone || "plaza");
+      const targetZone = script.zone || a0.zone || "plaza";
+      const [rec0, rec1] = anchors.reservePair(a0.id, a1.id, targetZone);
       a0.activity = "chat_pair";
       a1.activity = "chat_pair";
+      a0.serverZone = rec0.zone;
+      a1.serverZone = rec1.zone;
+      a0.serverSlotId = rec0.slotId;
+      a1.serverSlotId = rec1.slotId;
+      a0.serverActivity = "chat_pair";
+      a1.serverActivity = "chat_pair";
       a0.companionId = a1.id;
       a1.companionId = a0.id;
       commandActorToReservation(a0, rec0, false);
@@ -8521,10 +8893,28 @@ export function createOfficeEngine3D(container, options = {}) {
 
     let accDelay = 350;
     const timers = [];
+    const entry = { id: script.id || `enc:${nowMs}`, timers, remaining: script.lines.length };
+    const finishLine = () => {
+      entry.remaining--;
+      if (entry.remaining <= 0) {
+        const idx = activeScripts.indexOf(entry);
+        if (idx >= 0) activeScripts.splice(idx, 1);
+        for (const pid of participants) {
+          const p = actors.get(pid);
+          if (p) {
+            p.activeEncounter = false;
+            if (p.kind === "employee") {
+              p.nextAmbientRoamAt = Math.max(p.nextAmbientRoamAt, elapsedSec + 18 + Math.random() * 26);
+            }
+          }
+        }
+      }
+    };
     for (let i = 0; i < script.lines.length; i++) {
       const line = script.lines[i];
       accDelay += Math.max(0, Number(line.delayMs) || (i === 0 ? 300 : 2500));
       const tid = setTimeout(() => {
+        finishLine();
         if (destroyed) return;
         const speaker = actors.get(line.speakerId);
         if (!speaker || speaker.sleeping || speaker.activity === "talking_to_player") return;
@@ -8539,7 +8929,11 @@ export function createOfficeEngine3D(container, options = {}) {
       }, accDelay);
       timers.push(tid);
     }
-    activeScripts.push({ id: script.id || `enc:${nowMs}`, timers });
+    for (const pid of participants) {
+      const a = actors.get(pid);
+      if (a) a.activeEncounterUntil = elapsedSec + accDelay / 1000 + 4.5;
+    }
+    if (timers.length) activeScripts.push(entry);
   }
 
   function triggerBoardReactions(reactions) {
@@ -8554,7 +8948,11 @@ export function createOfficeEngine3D(container, options = {}) {
       if (Number.isFinite(item.stateVersion) && item.stateVersion < actor.stateVersion) continue;
 
       if (phase === "gather") {
+        preemptAmbientRoam(actor, elapsedSec);
+        actor.activeEncounter = false;
         actor.activity = "inspect_board";
+        actor.serverZone = "guild_board";
+        actor.serverActivity = "inspect_board";
         commandActorToZone(actor, "guild_board", { activity: "inspect_board", run: false });
         pushBubble({
           actorId: actor.id,
@@ -8569,8 +8967,12 @@ export function createOfficeEngine3D(container, options = {}) {
           if (destroyed) return;
           const a = actors.get(item.employeeId);
           if (!a || a.sleeping) return;
+          preemptAmbientRoam(a, elapsedSec);
+          a.activeEncounter = false;
           if (item.picked) {
             a.activity = "carry_depart";
+            a.serverZone = item.zone || "workshop";
+            a.serverActivity = "work_desk";
             commandActorToZone(a, item.zone || "workshop", { activity: "work_desk", run: true });
             triggerConfetti3D(a.rig.root.position.x, 1.5, a.rig.root.position.z, 20);
           }
@@ -8613,7 +9015,9 @@ export function createOfficeEngine3D(container, options = {}) {
     const nowMs = performance.now();
 
     if (snapshot.groupId) townState.groupId = snapshot.groupId;
-    if (snapshot.groupName) townState.groupName = snapshot.groupName;
+    if (typeof snapshot.groupName === "string" && snapshot.groupName.trim()) {
+      townState.groupName = snapshot.groupName.trim();
+    }
 
     const npcCount = Array.isArray(snapshot.npcs) ? snapshot.npcs.length : currentLayout.citizenCount;
     const snapSeed = snapshot.town && Number.isFinite(snapshot.town.layoutSeed) ? snapshot.town.layoutSeed : currentLayout.layoutSeed;
@@ -8705,7 +9109,7 @@ export function createOfficeEngine3D(container, options = {}) {
           const prev = actors.get(intent.employeeId);
           if (prev && Number.isFinite(intent.stateVersion) && intent.stateVersion < prev.stateVersion) continue;
           const wasDeliver = prev?.activity === "cheer_deliver";
-          const actor = createOrUpdateActor(intent.employeeId, intent, "employee", nowMs);
+          const actor = createOrUpdateActor(intent.employeeId, intent, "employee", nowMs, { fromIntent: true });
           if (!wasDeliver && actor.activity === "cheer_deliver") {
             triggerConfetti3D(actor.rig.root.position.x, 1.55, actor.rig.root.position.z, 26);
           }
@@ -8783,6 +9187,10 @@ export function createOfficeEngine3D(container, options = {}) {
         if (existing) {
           if (typeof data.sleeping === "boolean") existing.sleeping = data.sleeping;
           if (typeof data.attention === "number") existing.urgent = data.attention > 0;
+          if (existing.sleeping || existing.urgent) {
+            preemptAmbientRoam(existing, elapsedSec);
+            existing.activeEncounter = false;
+          }
         }
         break;
       }
@@ -10372,9 +10780,22 @@ export function createOfficeEngine3D(container, options = {}) {
       }
     }
 
+    let activeAmbientRoamers = 0;
+    let totalEmployees = 0;
+    for (const a of actors.values()) {
+      if (a.kind === "employee") {
+        totalEmployees++;
+        if (a.isAmbientRoaming && a.moving) activeAmbientRoamers++;
+      }
+    }
+    const maxAmbientRoamers = Math.max(1, Math.ceil(totalEmployees * 0.35));
+
     for (const a of actors.values()) {
       const r = a.rig;
       a.animPhase += dt;
+      if (a.activeEncounter && elapsedSec >= a.activeEncounterUntil) {
+        a.activeEncounter = false;
+      }
 
       // Hover / Selected / Pinned ring feedback (auto-culled & dirty-skipped when settled!)
       const isHovered = (hoveredPick?.pickType === "npc" || hoveredPick?.pickType === "resident") && hoveredPick.pickId === a.id;
@@ -10408,19 +10829,53 @@ export function createOfficeEngine3D(container, options = {}) {
       if (a.kind === "resident" && a.residentDef) {
         const def = a.residentDef;
         if (!a.moving && nowMs >= a.nextResidentActionAt) {
-          const anchor = currentLayout.residentAnchors?.find((ra) => ra.residentId === def.id);
-          const patrol = anchor?.patrolSlots?.length ? anchor.patrolSlots : [];
-          if (patrol.length > 1 && def.id !== "resident:tavern_keeper") {
-            a.patrolIdx = (a.patrolIdx + 1) % patrol.length;
-            const nextSlotId = patrol[a.patrolIdx];
-            const slotObj = currentLayout.slots?.[nextSlotId];
-            if (slotObj) {
-              commandActorToZone(a, slotObj.zone, { preferredSlotId: nextSlotId, activity: def.defaultActivity || "stroll", run: false });
-            }
+          if (isSelected) {
+            a.nextResidentActionAt = nowMs + 6000;
           } else {
-            a.dir = a.dir === "down" ? "left" : a.dir === "left" ? "right" : "down";
+            const anchor = currentLayout.residentAnchors?.find((ra) => ra.residentId === def.id);
+            const patrol = anchor?.patrolSlots?.length ? anchor.patrolSlots : [];
+            if (patrol.length > 1) {
+              let chosenSlotId = null;
+              let chosenSlotObj = null;
+              for (let step = 1; step <= patrol.length; step++) {
+                const candIdx = (a.patrolIdx + step) % patrol.length;
+                const candId = patrol[candIdx];
+                const candObj = currentLayout.slots?.[candId];
+                if (!candObj || candObj.zone === "bedroom" || String(candId).startsWith("bedroom_bed_")) continue;
+                if (candId === a.slotId) continue;
+                const occ = anchors.getSlotOccupants(candId);
+                if (occ.length === 0 || candId === anchor?.slotId) {
+                  a.patrolIdx = candIdx;
+                  chosenSlotId = candId;
+                  chosenSlotObj = candObj;
+                  break;
+                }
+              }
+              if (!chosenSlotObj) {
+                const fallbackIdx = (a.patrolIdx + 1) % patrol.length;
+                const fallbackId = patrol[fallbackIdx];
+                const fallbackObj = currentLayout.slots?.[fallbackId];
+                if (fallbackObj && fallbackObj.zone !== "bedroom" && !String(fallbackId).startsWith("bedroom_bed_")) {
+                  a.patrolIdx = fallbackIdx;
+                  chosenSlotId = fallbackId;
+                  chosenSlotObj = fallbackObj;
+                }
+              }
+              if (chosenSlotObj && chosenSlotId) {
+                commandActorToZone(a, chosenSlotObj.zone, {
+                  preferredSlotId: chosenSlotId,
+                  activity: def.defaultActivity || "stroll",
+                  run: false,
+                });
+              }
+            } else {
+              a.dir = a.dir === "down" ? "left" : a.dir === "left" ? "right" : "down";
+            }
+            a.nextResidentActionAt =
+              def.id === "resident:tavern_keeper"
+                ? nowMs + 20000 + Math.floor(Math.random() * 18000)
+                : nowMs + 12000 + (a.seed % 9000);
           }
-          a.nextResidentActionAt = nowMs + 12000 + (a.seed % 9000);
         }
         if (nowMs >= a.nextResidentBubbleAt && !bubblesByActor.has(a.id)) {
           const cat =
@@ -10442,6 +10897,11 @@ export function createOfficeEngine3D(container, options = {}) {
           }
           const quietKeeper = residentMode === "auto" && countRealCitizens() >= 3 && a.id === "resident:tavern_keeper";
           a.nextResidentBubbleAt = nowMs + (quietKeeper ? 38000 : 19000) + (a.seed % 14000);
+        }
+      } else if (a.kind === "employee" && elapsedSec >= a.nextAmbientRoamAt && isAmbientRoamEligible(a)) {
+        // Calm, staggered client-side ambient micro-roaming for idle awake employees
+        if (tryStartAmbientRoam(a, elapsedSec, activeAmbientRoamers, maxAmbientRoamers)) {
+          activeAmbientRoamers++;
         }
       }
 
@@ -10469,6 +10929,10 @@ export function createOfficeEngine3D(container, options = {}) {
             if (a.pathIdx >= a.path.length) {
               a.moving = false;
               a.running = false;
+              if (a.kind === "employee" && a.isAmbientRoaming) {
+                a.isAmbientRoaming = false;
+                a.nextAmbientRoamAt = elapsedSec + 18 + Math.random() * 26;
+              }
               a.dir = a.reservation?.facing || a.dir;
               syncActorDeskOccupancy(a);
             }
@@ -11239,6 +11703,7 @@ export function createOfficeEngine3D(container, options = {}) {
 
   // Boot initial room, residents & camera
   mountRoom(currentLayout);
+  refreshWhiteboardStars();
   syncResidents();
   resize();
   resetCamera(false);
@@ -11343,11 +11808,25 @@ export function createOfficeEngine3D(container, options = {}) {
       }
     },
     setSelectedNpcId(id) {
+      const prevId = selectedNpcId;
       selectedNpcId = id || null;
+      if (prevId && prevId !== selectedNpcId) {
+        const prevActor = actors.get(prevId);
+        if (prevActor && prevActor.kind === "employee" && prevActor.nextAmbientRoamAt <= elapsedSec) {
+          prevActor.nextAmbientRoamAt = elapsedSec + 8 + Math.random() * 12;
+        }
+      }
       scheduleViewportSummary();
     },
     setFocusedNpcId(id) {
+      const prevId = focusedNpcId;
       focusedNpcId = id || null;
+      if (prevId && prevId !== focusedNpcId) {
+        const prevActor = actors.get(prevId);
+        if (prevActor && prevActor.kind === "employee" && prevActor.nextAmbientRoamAt <= elapsedSec) {
+          prevActor.nextAmbientRoamAt = elapsedSec + 8 + Math.random() * 12;
+        }
+      }
       scheduleViewportSummary();
     },
     setShowResidents(visible) {
@@ -11409,6 +11888,12 @@ export function createOfficeEngine3D(container, options = {}) {
     clearDragAssignGuide() {
       dragAssignGuide = null;
     },
+    setGroupName(name) {
+      const next = typeof name === "string" ? name.trim() : "";
+      if (next === townState.groupName) return;
+      townState.groupName = next;
+      refreshWhiteboardStars();
+    },
     setCallbacks(nextCallbacks) {
       callbacks = nextCallbacks || {};
     },
@@ -11417,6 +11902,7 @@ export function createOfficeEngine3D(container, options = {}) {
       return {
         style: "3d",
         groupId: currentLayout.groupId,
+        groupName: townState.groupName,
         layoutSeed: currentLayout.layoutSeed,
         archetypeId: currentLayout.archetypeId,
         themeId: currentLayout.themeId,

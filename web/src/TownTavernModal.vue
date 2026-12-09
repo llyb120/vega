@@ -113,7 +113,7 @@ onBeforeUnmount(() => {
           <span class="tavern-emblem" aria-hidden="true">☕</span>
           <div>
             <h2>茶水间 · 群聊记录</h2>
-            <p>{{ groupName || "工作室" }} · 共 {{ messages.length }} 条消息，可直接浏览上下文或 @ 同事发言。</p>
+            <p>{{ groupName ? `${groupName} · ` : "" }}共 {{ messages.length }} 条消息，可直接浏览上下文或 @ 同事发言。</p>
           </div>
         </div>
         <div class="head-actions">

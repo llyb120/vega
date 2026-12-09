@@ -48,6 +48,7 @@ const props = defineProps({
   user: Object,
   group: Object,
   groupId: String,
+  groupName: { type: String, default: "" },
   npc: { type: Object, required: true }, // TownNpcSnapshot or group employee record
   workMembers: { type: Array, default: () => [] },
   trophies: { type: Array, default: () => [] },
@@ -339,7 +340,9 @@ const portraitAnimate = computed(() => !seriousWorkLock.value);
 const latestEpisodic = computed(() => dossier.value?.episodicHighlights?.[0]?.summary || "");
 const activeLifeBeat = computed(() => String(dossier.value?.lifeBeat || props.npc?.lifeBeat || "").trim());
 const activeLifeArcTitle = computed(() => String(dossier.value?.lifeArcTitle || props.npc?.lifeArcTitle || "").trim());
-const activeZoneLabel = computed(() => getZoneLabel(props.npc?.zone) || dossier.value?.zoneLabel || "织星工作室");
+const activeZoneLabel = computed(
+  () => (props.npc?.zone ? getZoneLabel(props.npc.zone) : "") || dossier.value?.zoneLabel || props.groupName || props.group?.name || "办公区",
+);
 const activeActivityLabel = computed(() => (props.npc?.activity ? getActivityLabel(props.npc.activity) : "") || dossier.value?.activityLabel || getActivityLabel("idle"));
 const moodWeather = computed(() => dossier.value?.moodWeather || props.npc?.moodWeather || "");
 
@@ -1330,7 +1333,7 @@ onBeforeUnmount(() => {
         <h3>🪶 近期工作室见闻</h3>
         <ul class="episodic-list">
           <li v-for="ep in dossier.episodicHighlights" :key="ep.id">
-            <span class="ep-zone">{{ ep.zone ? getZoneLabel(ep.zone) : "工作室" }}</span>
+            <span class="ep-zone">{{ ep.zone ? getZoneLabel(ep.zone) : (groupName || group?.name || "办公区") }}</span>
             <span class="ep-text">{{ ep.summary }}</span>
             <time>{{ formatRelativeAge(ep.at) }}</time>
           </li>

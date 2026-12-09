@@ -34,9 +34,11 @@ import {
   RESIDENT_MODE_OPTIONS,
   VIVIDNESS_OPTIONS,
   formatOfficeFloorplanLabel,
+  formatTownEntryLoadingText,
   formatTownHour,
   getDayPhaseInfo,
   getWeatherInfo,
+  resolveGroupDisplayName,
 } from "./town-ui.js";
 import { needsAttention } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
@@ -160,21 +162,25 @@ const currentLayout = shallowRef(
   generateOfficeLayout(props.groupId || "default-group", 0, layoutCitizenCount.value),
 );
 
+const VIEWPORT_HEARTBEAT_MS = 60_000;
 let engine = null;
 let preFocusCamera = null;
 let mountToken = 0;
 let snapshotToken = 0;
 let npcsMovementDirty = false;
 let lastViewportPayloadKey = "";
+let lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
 const recentBubbleIds = new Set();
 let pendingPaintRaf = 0;
 let pendingPaintTimer = 0;
 let pendingPaintResolve = null;
 let disposed = false;
 let clockTimer = 0;
+let viewportHeartbeatTimer = 0;
 let webglFallbackNotified = false;
 
-const groupName = computed(() => props.group?.name || snapshot.value?.groupName || "织星工作室");
+const groupName = computed(() => resolveGroupDisplayName(props.group, snapshot.value));
+const entryLoadingText = computed(() => formatTownEntryLoadingText(groupName.value));
 const phaseInfo = computed(() => getDayPhaseInfo(dayPhase.value));
 const weatherInfo = computed(() => getWeatherInfo(weather.value));
 const clockText = computed(() => formatTownHour(townHour.value));
@@ -426,7 +432,8 @@ function applySnapshotData(snap) {
 
   syncLayout(snap.groupId || props.groupId, layoutCitizenCount.value, { pushToEngine: true });
   engine?.setResidentMode(residentMode.value);
-  engine?.applySnapshot(snap);
+  const resolvedName = resolveGroupDisplayName(props.group, snap);
+  engine?.applySnapshot(resolvedName ? { ...snap, groupName: resolvedName } : snap);
 }
 
 async function fetchSnapshot() {
@@ -436,8 +443,13 @@ async function fetchSnapshot() {
   loadError.value = "";
   try {
     const snap = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/snapshot`);
-    if (disposed || reqToken !== snapshotToken || !snap) return;
-    applySnapshotData(snap);
+    if (disposed || reqToken !== snapshotToken) return;
+    if (snap) {
+      applySnapshotData(snap);
+    }
+    if (!isViewportHeartbeatActive()) {
+      void reportViewport({ hidden: true, mode: "town" }, { force: true });
+    }
   } catch (e) {
     if (!disposed && reqToken === snapshotToken) loadError.value = e?.message || "加载工作室状态失败";
   } finally {
@@ -445,22 +457,79 @@ async function fetchSnapshot() {
   }
 }
 
-async function reportViewport(summary, { force = false } = {}) {
-  if (disposed || !props.api || !props.groupId) return;
+function isViewportHeartbeatActive() {
+  return (
+    !disposed
+    && Boolean(props.active)
+    && !anyModalOpen.value
+    && !(typeof document !== "undefined" && document.hidden)
+  );
+}
+
+function getCurrentViewportSummary() {
+  if (engine && typeof engine.getViewportSummary === "function") {
+    return engine.getViewportSummary();
+  }
+  return {
+    focusedNpcId: selectedNpcId.value || null,
+    hidden: !isViewportHeartbeatActive(),
+    mode: "town",
+  };
+}
+
+function buildLiveSnapshotForEngine() {
+  const base = snapshot.value;
+  if (!base) return null;
+  const liveNpcs = npcs.value?.length ? npcs.value : base.npcs;
+  return {
+    ...base,
+    groupName: groupName.value || base.groupName || "",
+    npcs: liveNpcs,
+    town: base.town
+      ? {
+          ...base.town,
+          weather: weather.value,
+          vividness: vividness.value,
+          residentMode: residentMode.value,
+          showResidents: residentMode.value !== "off",
+          scheduledRest: scheduledRest.value,
+          activeEvent: activeWorldEvent.value,
+        }
+      : base.town,
+  };
+}
+
+async function reportViewport(summary, { force = false, allowDuringUnmount = false } = {}) {
+  if ((disposed && !allowDuringUnmount) || !props.api || !props.groupId) return;
   const payload = {
     ...summary,
     focusedNpcId: selectedNpcId.value || null,
     hidden: summary?.hidden !== undefined
       ? Boolean(summary.hidden)
-      : (!props.active || (typeof document !== "undefined" && document.hidden)),
+      : (!props.active || anyModalOpen.value || (typeof document !== "undefined" && document.hidden)),
     mode: summary?.mode || "town",
   };
   const key = `${props.groupId}|${JSON.stringify(payload)}`;
   if (!force && key === lastViewportPayloadKey) return;
-  lastViewportPayloadKey = key;
   try {
     await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/viewport`, "POST", payload);
-  } catch {}
+    if (!disposed) lastViewportPayloadKey = key;
+  } catch {
+    // Do not poison lastViewportPayloadKey on transient errors so retries/heartbeats succeed
+  }
+}
+
+function syncViewportHeartbeat() {
+  clearInterval(viewportHeartbeatTimer);
+  viewportHeartbeatTimer = 0;
+  if (!isViewportHeartbeatActive() || !props.groupId) return;
+  viewportHeartbeatTimer = setInterval(() => {
+    if (!isViewportHeartbeatActive()) {
+      syncViewportHeartbeat();
+      return;
+    }
+    void reportViewport(getCurrentViewportSummary(), { force: true });
+  }, VIEWPORT_HEARTBEAT_MS);
 }
 
 function isCompactMobileViewport() {
@@ -817,6 +886,7 @@ async function mountOfficeEngine(targetStyle) {
     const options = {
       layout,
       groupId: props.groupId || layout.groupId,
+      groupName: groupName.value,
       layoutSeed: 0,
       citizenCount: layoutCitizenCount.value,
       residentMode: residentMode.value,
@@ -858,8 +928,9 @@ async function mountOfficeEngine(targetStyle) {
 
     activePreset.value = "overview";
     engine.setResidentMode(residentMode.value);
-    if (snapshot.value) {
-      engine.applySnapshot(snapshot.value);
+    const liveSnap = buildLiveSnapshotForEngine();
+    if (liveSnap) {
+      engine.applySnapshot(liveSnap);
     }
     if (selectedNpcId.value) {
       engine.setSelectedNpcId(selectedNpcId.value);
@@ -872,6 +943,10 @@ async function mountOfficeEngine(targetStyle) {
     }
     if (!props.active || anyModalOpen.value) {
       engine.pause();
+    } else {
+      lastViewportPayloadKey = "";
+      void reportViewport(getCurrentViewportSummary(), { force: true });
+      syncViewportHeartbeat();
     }
   } catch (e) {
     if (!disposed && token === mountToken) {
@@ -890,6 +965,7 @@ function selectOfficeStyle(style) {
   emit("update:office-style", normalized);
   if (normalized === activeEngineStyle.value && engine) return;
   preFocusCamera = null;
+  lastViewportPayloadKey = "";
   void mountOfficeEngine(normalized);
 }
 
@@ -921,6 +997,9 @@ async function updateTownSetting(patch) {
       residentMode.value = resolveResidentModeFromTown(res);
       engine?.setResidentMode(residentMode.value);
       if (res.budget) budgetInfo.value = res.budget;
+    }
+    if (isViewportHeartbeatActive()) {
+      void reportViewport(getCurrentViewportSummary(), { force: true });
     }
     emit("notice", "工作室设置已更新");
   } catch (e) {
@@ -1104,7 +1183,11 @@ function mergeNpcIntents(intents) {
       });
     }
     npcsMovementDirty = false;
-    npcs.value = [...byId.values()];
+    const nextNpcs = [...byId.values()];
+    npcs.value = nextNpcs;
+    if (snapshot.value) {
+      snapshot.value = { ...snapshot.value, npcs: nextNpcs };
+    }
   } else {
     for (let i = 0; i < intents.length; i++) {
       const intent = intents[i];
@@ -1138,6 +1221,9 @@ function mergeNpcIntents(intents) {
           break;
         }
       }
+    }
+    if (npcsMovementDirty && snapshot.value && snapshot.value.npcs !== curList) {
+      snapshot.value = { ...snapshot.value, npcs: curList };
     }
   }
 }
@@ -1207,8 +1293,8 @@ async function wakeAllResting() {
   }
 }
 
-// Live SSE Town Event Handler (ZERO reconnect when switching 3D / 2.5D / Pixel!)
-watch(() => props.townEvent, (ev) => {
+// Live SSE Town Event Handler (ZERO reconnect when switching 3D / 2.5D / Pixel; drains lossless queue in order!)
+function handleTownEvent(ev) {
   if (!ev) return;
   const gid = ev.data?.groupId || ev.groupId;
   if (gid && gid !== props.groupId) return;
@@ -1285,6 +1371,22 @@ watch(() => props.townEvent, (ev) => {
     upsertTrophy(ev.data.trophy);
     engine?.applyEvent(ev);
   }
+}
+
+watch(() => props.townEvent, (ev) => {
+  if (!ev) return;
+  if (ev.__townQueue && Array.isArray(ev.events)) {
+    for (let i = 0; i < ev.events.length; i++) {
+      const item = ev.events[i];
+      const seq = Number(item?.__townSeq) || 0;
+      if (seq > lastTownEventSeq) {
+        lastTownEventSeq = seq;
+        handleTownEvent(item);
+      }
+    }
+    return;
+  }
+  handleTownEvent(ev);
 });
 
 watch(() => props.officeStyle, (nextPropStyle) => {
@@ -1314,6 +1416,7 @@ watch(() => groupMapUserKey(props.user), () => {
 watch(() => props.groupId, (gid) => {
   snapshotToken++;
   lastViewportPayloadKey = "";
+  lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
   recentBubbleIds.clear();
   npcsMovementDirty = false;
   wakingAll.value = false;
@@ -1330,7 +1433,12 @@ watch(() => props.groupId, (gid) => {
   activePreset.value = "overview";
   snapshot.value = null;
   syncLayout(gid, layoutCitizenCount.value, { pushToEngine: true });
+  syncViewportHeartbeat();
   void fetchSnapshot();
+});
+
+watch(groupName, (nextName) => {
+  engine?.setGroupName?.(nextName);
 });
 
 watch(
@@ -1345,10 +1453,19 @@ watch(
 watch(
   [() => props.active, anyModalOpen],
   ([isActive, modalOpen]) => {
-    if (!engine) return;
+    syncViewportHeartbeat();
+    if (!engine) {
+      if (!isActive || modalOpen) {
+        void reportViewport({ hidden: true, mode: "town" }, { force: true });
+      }
+      return;
+    }
     if (isActive && !modalOpen) {
-      // engine.resume() already emits onViewportChange -> reportViewport()
+      // engine.resume() emits onViewportChange; force heartbeat so idle/deduped state always wakes backend
       engine.resume();
+      if (!(typeof document !== "undefined" && document.hidden)) {
+        void reportViewport(getCurrentViewportSummary(), { force: true });
+      }
     } else {
       // engine.pause() already emits onViewportChange({ ..., hidden: true }) -> reportViewport()
       engine.pause();
@@ -1357,9 +1474,15 @@ watch(
 );
 
 function onVisibilityChange() {
+  syncViewportHeartbeat();
   if (!document.hidden) {
     syncWallClock();
     scheduleClockTick();
+    if (isViewportHeartbeatActive()) {
+      void reportViewport(getCurrentViewportSummary(), { force: true });
+    }
+  } else {
+    void reportViewport({ hidden: true, mode: "town" }, { force: true });
   }
 }
 
@@ -1391,19 +1514,24 @@ onMounted(() => {
   window.addEventListener("resize", onViewportResize, { passive: true });
   void fetchSnapshot();
   void mountOfficeEngine(requestedStyle.value);
+  syncViewportHeartbeat();
   document.addEventListener("pointerdown", closePopoversOnOutside);
 });
 
 onBeforeUnmount(() => {
+  if (props.groupId) {
+    void reportViewport({ hidden: true, mode: "classic" }, { force: true, allowDuringUnmount: true });
+  }
   disposed = true;
   mountToken++;
   snapshotToken++;
   cancelPendingPaint();
   clearTimeout(clockTimer);
+  clearInterval(viewportHeartbeatTimer);
+  viewportHeartbeatTimer = 0;
   document.removeEventListener("visibilitychange", onVisibilityChange);
   window.removeEventListener("resize", onViewportResize);
   document.removeEventListener("pointerdown", closePopoversOnOutside);
-  void reportViewport({ hidden: true, mode: "classic" }, { force: true });
   destroyEngine();
 });
 
@@ -1416,7 +1544,7 @@ defineExpose({ openNpcDrawer });
     class="office-stage"
     :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'"
     :data-office-style="activeEngineStyle"
-    aria-label="织星工作室多视角实时空间"
+    :aria-label="groupName ? `${groupName} 多视角实时空间` : '多视角实时空间'"
   >
     <!-- Dedicated 3D WebGL Host Container -->
     <div
@@ -1437,7 +1565,7 @@ defineExpose({ openNpcDrawer });
     <!-- Loading / Style Switch Pill -->
     <div v-if="(loading && !snapshot) || switchingStyle" class="stage-loading-pill" role="status">
       <span class="spinner" aria-hidden="true"></span>
-      <span>{{ switchingStyle && snapshot ? `切换至 ${OFFICE_ENGINE_STYLE_META[requestedStyle]?.shortLabel || "工作室"} 视角…` : `正在步入 ${groupName}…` }}</span>
+      <span>{{ switchingStyle && snapshot ? `切换至 ${OFFICE_ENGINE_STYLE_META[requestedStyle]?.shortLabel || "工作室"} 视角…` : entryLoadingText }}</span>
     </div>
 
     <p v-if="loadError" class="stage-error-toast" role="alert">
@@ -1465,8 +1593,8 @@ defineExpose({ openNpcDrawer });
               <Icon name="menu" :size="16" />
             </button>
             <span class="plaque-star" aria-hidden="true">✦</span>
-            <span class="plaque-name truncate">{{ groupName }}</span>
-            <span class="plaque-sep hide-compact" aria-hidden="true">·</span>
+            <span v-if="groupName" class="plaque-name truncate">{{ groupName }}</span>
+            <span v-if="groupName" class="plaque-sep hide-compact" aria-hidden="true">·</span>
             <span class="plaque-clock hide-compact">{{ clockText }}</span>
             <span class="plaque-weather hide-compact" :title="weatherInfo.label">{{ weatherInfo.icon }} {{ weatherInfo.short }}</span>
             <span v-if="runningCount > 0" class="active-task-chip" title="正在执行中的真实任务">
@@ -1844,6 +1972,7 @@ defineExpose({ openNpcDrawer });
       :user="user"
       :group="group"
       :group-id="groupId"
+      :group-name="groupName"
       :npc="selectedNpc"
       :work-members="workMembers"
       :trophies="trophies"

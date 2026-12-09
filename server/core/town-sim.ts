@@ -624,15 +624,35 @@ export function enforceLateNightAwakeGuardrail(
   return wokenIds;
 }
 
+export const AUTONOMOUS_ROUTINE_STEP_MS = 120_000; // 2-minute staggered rolling routine rhythm
+const AUTONOMOUS_ZONES: readonly TownZoneId[] = TOWN_ZONES.filter((z) => z !== "bedroom");
+
+export function slotBelongsToZone(slotId: string | undefined, zone: TownZoneId): boolean {
+  if (!slotId) return false;
+  switch (zone) {
+    case "tavern": return slotId.startsWith("tavern_");
+    case "guild_board": return slotId.startsWith("board_") || slotId.startsWith("meeting_");
+    case "workshop": return slotId.startsWith("workshop_");
+    case "library": return slotId.startsWith("library_");
+    case "residence": return slotId.startsWith("residence_");
+    case "bedroom": return slotId.startsWith("bedroom_");
+    case "plaza": return slotId.startsWith("plaza_");
+    case "gate": return slotId.startsWith("gate_");
+    case "altar": return slotId.startsWith("altar_");
+    case "trophy_shelf": return slotId.startsWith("trophy_");
+  }
+}
+
 function semanticSlotId(zone: TownZoneId, activity: NpcActivity, employeeId: string, indexHint?: number): string {
-  const idx = ((indexHint ?? stableHash(employeeId)) % 4) + 1;
+  const baseIdx = (indexHint ?? stableHash(employeeId)) >>> 0;
+  const idx = (baseIdx % 4) + 1;
   switch (zone) {
     case "tavern": return activity === "sit_coffee" ? `tavern_seat_${idx}` : `tavern_lounge_${idx}`;
     case "guild_board": return `board_watch_${idx}`;
     case "workshop": return `workshop_desk_${idx}`;
     case "library": return `library_desk_${idx}`;
     case "residence": return activity === "sleeping_mode" ? `residence_sleep_${idx}` : `residence_porch_${idx}`;
-    case "bedroom": return activity === "sleep" || activity === "nap" ? `bedroom_bed_${idx}` : `bedroom_idle_${((indexHint ?? stableHash(employeeId)) % 2) + 1}`;
+    case "bedroom": return activity === "sleep" || activity === "nap" ? `bedroom_bed_${idx}` : `bedroom_idle_${(baseIdx % 2) + 1}`;
     case "plaza": return activity === "alert_help" ? `plaza_alert_${idx}` : `plaza_spot_${idx}`;
     case "gate": return `gate_dock_${idx}`;
     case "altar": return `altar_stone_${idx}`;
@@ -658,6 +678,14 @@ export type UtilityContext = {
   viewerOnline?: boolean;
   wakeOverrideActive?: boolean;
   seed?: number;
+  /** Real epoch ms for brisk staggered ~2 min routine rhythm (falls back to townHour bucket when omitted). */
+  now?: number;
+  /** Current zone occupied by the NPC (enables smooth dwell fatigue so static bonuses never trap NPCs). */
+  currentZone?: TownZoneId;
+  /** Recently visited zones (newest first) to avoid monotonous A↔B ping-pong. */
+  recentZones?: readonly TownZoneId[];
+  /** How long (ms) the NPC has dwelled in `currentZone` since `lastMovedAt`. */
+  dwellMs?: number;
 };
 
 export function selectAutonomousIntent(ctx: UtilityContext): {
@@ -671,6 +699,7 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
   const isScenic = ctx.weather === "snow" || ctx.weather === "sakura_wind" || ctx.weather === "rainbow_clear" || ctx.weather === "overcast_mist";
   const isNight = phase === "night";
   const isDawn = phase === "dawn";
+  const isMorning = h >= 8.5 && h < 13;
   const isAfternoon = h >= 13 && h < 17;
   const isDusk = phase === "dusk" || phase === "evening";
 
@@ -681,16 +710,16 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
   const p = ctx.soul.personality;
 
   const scores: Record<TownZoneId, number> = {
-    plaza: 24,
-    tavern: 26,
+    plaza: 22,
+    tavern: 23,
     guild_board: 20,
-    workshop: 18,
-    library: 18,
-    gate: 14,
-    altar: 12,
-    residence: 10,
-    bedroom: 2,
-    trophy_shelf: ctx.hasTrophies ? 16 : 6,
+    workshop: 21,
+    library: 20,
+    gate: 15,
+    altar: 15,
+    residence: 12,
+    bedroom: -999,
+    trophy_shelf: ctx.hasTrophies ? 18 : 8,
   };
 
   // Needs drive core utility
@@ -701,12 +730,12 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
     scores.tavern += 32;
   }
   if (ctx.needs.social < 45) {
-    scores.tavern += 26;
+    scores.tavern += 24;
     scores.plaza += 18;
   }
   if (ctx.needs.focus > 68) {
-    scores.workshop += 16;
-    scores.library += 18;
+    scores.workshop += 14;
+    scores.library += 14;
   }
   if (ctx.needs.curiosity < 50) {
     scores.guild_board += 18;
@@ -714,33 +743,46 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
     scores.library += 14;
   }
 
-  // Real-world wall-clock circadian schedule (softened at night when viewer is online)
+  // Real-world wall-clock circadian atmosphere (balanced across studio zones so no single zone traps NPCs)
   if (isDawn) {
-    scores.guild_board += isEarlyBird ? 30 : 12;
-    scores.plaza += isEarlyBird ? 18 : 6;
-    scores.tavern += 14;
-    if (isNightOwl) scores.residence += 24;
-  } else if (isAfternoon) {
-    scores.tavern += 18;
-    scores.plaza += 14;
+    scores.guild_board += isEarlyBird ? 26 : 12;
     scores.workshop += 10;
+    scores.plaza += isEarlyBird ? 14 : 6;
+    scores.tavern += 14;
+    if (isNightOwl) scores.residence += 20;
+  } else if (isMorning) {
+    scores.workshop += 14;
+    scores.library += 12;
+    scores.guild_board += 10;
+    scores.tavern += 10;
+    scores.plaza += 8;
+  } else if (isAfternoon) {
+    scores.tavern += 14;
+    scores.plaza += 12;
+    scores.workshop += 12;
+    scores.library += 10;
+    scores.guild_board += 10;
   } else if (isDusk) {
-    scores.tavern += 26;
+    scores.tavern += 16;
     scores.plaza += 14;
-    scores.altar += 10;
-    scores.trophy_shelf += ctx.hasTrophies ? 14 : 0;
+    scores.altar += 12;
+    scores.library += 8;
+    scores.workshop += 6;
+    scores.trophy_shelf += ctx.hasTrophies ? 12 : 0;
   } else if (isNight) {
     if (isNightOwl) {
-      scores.tavern += 28;
-      scores.altar += 24;
-      scores.library += 18;
+      scores.tavern += 18;
+      scores.altar += 18;
+      scores.library += 16;
+      scores.workshop += 10;
     } else if (ctx.viewerOnline) {
       // Warm lamp-lit late-night studio ambiance while a human is watching
-      scores.tavern += 24;
-      scores.library += 18;
-      scores.altar += 16;
-      scores.plaza += 14;
-      scores.residence += 12;
+      scores.tavern += 16;
+      scores.library += 14;
+      scores.altar += 14;
+      scores.plaza += 12;
+      scores.workshop += 10;
+      scores.residence += 10;
     } else {
       scores.residence += 26;
       scores.tavern += 14;
@@ -750,15 +792,16 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
   // Weather shelter: rain/storm pulls wanderers indoors to coffee bar / whiteboard / desk
   if (isRain) {
     scores.tavern += 28;
-    scores.library += 20;
-    scores.workshop += 10;
+    scores.library += 22;
+    scores.workshop += 16;
+    scores.residence += 10;
     scores.plaza -= 18;
     scores.gate -= 20;
     scores.altar -= 16;
   } else if (isScenic) {
     // Snow / sakura_wind / rainbow_clear / overcast_mist draw glances to the floor-to-ceiling window & hot coffee
-    scores.altar += 18;
-    scores.tavern += 12;
+    scores.altar += 16;
+    scores.tavern += 10;
   }
 
   // World event attraction
@@ -777,32 +820,32 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
 
   // Personality × Trait × 2D Mood flavor
   if (p === "scholarly_nerd" || p === "perfectionist" || p === "calm_mentor") {
-    scores.library += 18;
+    scores.library += 14;
     scores.workshop += 10;
   }
   if (p === "workaholic_ace") {
-    scores.guild_board += 20;
-    scores.workshop += 18;
+    scores.guild_board += 16;
+    scores.workshop += 16;
   }
   if (p === "sunshine" || p === "cheerful_joker" || p === "sly_fox" || isLively) {
-    scores.tavern += 16;
-    scores.plaza += 14;
+    scores.tavern += 12;
+    scores.plaza += 12;
   }
   if (p === "poetic_dreamer" || p === "zen_chill") {
-    scores.altar += 18;
-    scores.gate += 14;
+    scores.altar += 14;
+    scores.gate += 12;
   }
   if (p === "rebellious_cat" || p === "minimalist_cool" || isShy) {
-    scores.library += 14;
-    scores.residence += 12;
-    scores.tavern -= 8;
+    scores.library += 12;
+    scores.residence += 10;
+    scores.tavern -= 6;
   }
   if (p === "curious_spark" || p === "dramatic_soul") {
-    scores.gate += 16;
-    scores.guild_board += 14;
+    scores.gate += 14;
+    scores.guild_board += 12;
   }
   if (ctx.moodValence < -15) {
-    scores.tavern += 14;
+    scores.tavern += 12;
     scores.residence += 10;
   }
   if (ctx.moodArousal > 20) {
@@ -810,12 +853,33 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
     scores.guild_board += 10;
   }
 
-  // Deterministic tie-breaking jitter keyed by employeeId + town quarter-hour bucket
-  const bucket = Math.floor(ctx.townHour * 2);
+  // Smooth dwell fatigue: staying in the same zone past ~1 min progressively nudges the NPC to circulate
+  if (ctx.currentZone && typeof ctx.dwellMs === "number" && Number.isFinite(ctx.dwellMs) && ctx.dwellMs > 0) {
+    const dwellMin = ctx.dwellMs / 60_000;
+    if (dwellMin >= 0.85) {
+      const fatigue = Math.min(62, (dwellMin - 0.85) * 26 + 8);
+      scores[ctx.currentZone] -= fatigue;
+    }
+  }
+  // Gentle recency cooldown on recently visited zones so NPCs tour 3–5 studio zones instead of A↔B ping-pong
+  if (ctx.recentZones?.length) {
+    const prev1 = ctx.recentZones[0];
+    const prev2 = ctx.recentZones[1];
+    if (prev1 && prev1 !== ctx.currentZone) scores[prev1] -= 16;
+    if (prev2 && prev2 !== ctx.currentZone && prev2 !== prev1) scores[prev2] -= 8;
+  }
+
+  // Staggered rolling routine bucket (~2 min per NPC when live `now` is supplied; falls back to townHour for pure calls)
+  const hasLiveNow = typeof ctx.now === "number" && Number.isFinite(ctx.now);
+  const empOffsetMs = stableHash(`${ctx.employeeId}:roff`) % AUTONOMOUS_ROUTINE_STEP_MS;
+  const bucket = hasLiveNow
+    ? Math.floor((ctx.now! + empOffsetMs) / AUTONOMOUS_ROUTINE_STEP_MS)
+    : Math.floor(ctx.townHour * 2);
+  const jitterSpan = hasLiveNow ? 20 : 9;
   let bestZone: TownZoneId = "plaza";
   let bestScore = -Infinity;
-  for (const zone of TOWN_ZONES) {
-    const jitter = ((stableHash(`${ctx.employeeId}:${zone}:${bucket}:${ctx.seed ?? 0}`) % 100) / 100) * 9;
+  for (const zone of AUTONOMOUS_ZONES) {
+    const jitter = ((stableHash(`${ctx.employeeId}:${zone}:${bucket}:${ctx.seed ?? 0}`) % 100) / 100) * jitterSpan;
     const total = scores[zone] + jitter;
     if (total > bestScore) {
       bestScore = total;
@@ -855,10 +919,11 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
       break;
   }
 
+  const slotHint = hasLiveNow ? ((stableHash(ctx.employeeId) + bucket) >>> 0) : undefined;
   return {
     zone: bestZone,
     activity,
-    slotId: semanticSlotId(bestZone, activity, ctx.employeeId),
+    slotId: semanticSlotId(bestZone, activity, ctx.employeeId, slotHint),
   };
 }
 
@@ -892,6 +957,12 @@ export class TownSimulation {
   private pendingBoardWatches = new Map<string, PendingBoardWatch>();
   /** Recent upstream LLM outage timestamps to trigger `mist_outage` storm. */
   private recentUpstreamErrors: number[] = [];
+  /** Per-group in-flight guard so overlapping 5s ticks never race concurrent LLM drama calls. */
+  private dramaInFlight = new Set<string>();
+  /** Short in-memory trail of last 2 visited zones per `groupId:employeeId` to prevent A↔B ping-pong. */
+  private recentZoneTrail = new Map<string, TownZoneId[]>();
+  /** Epoch ms when an NPC entered its current zone (survives same-zone slot rotation & encounters). */
+  private zoneEnteredAt = new Map<string, number>();
   /** Optional external predicate supplied by application.ts to know if SSE channels exist. */
   hasActiveSseClients?: () => boolean;
 
@@ -927,7 +998,9 @@ export class TownSimulation {
     this.closed = false;
     if (this.tickTimer) return;
     this.tickTimer = setInterval(() => {
-      void this.tickAllActive().catch(() => {});
+      void this.tickAllActive().catch((err) => {
+        if (!this.closed) console.warn("[TownSim] tickAllActive error:", err);
+      });
     }, this.opts.tickIntervalMs);
     this.tickTimer.unref?.();
   }
@@ -944,6 +1017,9 @@ export class TownSimulation {
     this.pendingBoardWatches.clear();
     this.viewers.clear();
     this.groupTurnLocks.clear();
+    this.dramaInFlight.clear();
+    this.recentZoneTrail.clear();
+    this.zoneEnteredAt.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -1001,6 +1077,7 @@ export class TownSimulation {
     const startZones: TownZoneId[] = ["plaza", "tavern", "guild_board", "workshop", "library"];
     const zone = startZones[stableHash(employeeId) % startZones.length];
     const activity: NpcActivity = zone === "tavern" ? "sit_coffee" : zone === "guild_board" ? "inspect_board" : "stroll";
+    const initialStaggerMs = stableHash(`${employeeId}:init`) % 55_000;
     return {
       version: 1,
       groupId,
@@ -1017,7 +1094,7 @@ export class TownSimulation {
         curiosity: 58 + (stableHash(employeeId + ":c") % 25),
       },
       stateVersion: 1,
-      lastMovedAt: now,
+      lastMovedAt: now - initialStaggerMs,
       lastEncounterAt: 0,
       lastBubbleAt: 0,
       updatedAt: now,
@@ -1139,6 +1216,19 @@ export class TownSimulation {
     return { activeViewers: active.length, paused: this.isGroupPaused(groupId, now) };
   }
 
+  private touchActiveViewer(userId: string, groupId: string, now: number): void {
+    const existingViewer = this.viewers.get(groupId)?.get(userId);
+    if (!existingViewer) {
+      this.reportViewport(userId, groupId, { mode: "town", hidden: false });
+      return;
+    }
+    existingViewer.updatedAt = now;
+    existingViewer.hidden = false;
+    if (existingViewer.mode === "classic") {
+      existingViewer.mode = "town";
+    }
+  }
+
   private activeViewersFor(groupId: string, now = this.now()): ActiveViewerEntry[] {
     const map = this.viewers.get(groupId);
     if (!map) return [];
@@ -1257,11 +1347,13 @@ export class TownSimulation {
     now: number;
   }): Promise<{
     changed: boolean;
+    needsDirty: boolean;
     world: NpcWorldState;
     autoWoken?: { prevRest: NpcRestState; source: "task" | "chat" | "group" };
   }> {
     const { world, now, dtMs } = input;
     const prevZone = world.zone;
+    const prevSlot = world.slotId;
     const prevAct = world.activity;
     const prevPrio = world.priority;
     const prevCompanion = world.companionId;
@@ -1269,29 +1361,39 @@ export class TownSimulation {
     const prevBedId = world.bedId;
     const prevWakeUntil = world.wakeOverrideUntil;
 
-    // Evolve 4 needs smoothly (scaled to real elapsed time)
+    // Evolve 4 needs smoothly (scaled to real elapsed time) and track dirty state so 100% of drift persists
+    const prevNeeds = { ...world.needs };
     const dtMin = Math.min(60, Math.max(0, dtMs / 60_000));
     const n = world.needs;
-    if (world.activity === "nap" || world.activity === "sleep" || world.activity === "sleeping_mode") {
-      n.energy = clamp(n.energy + dtMin * 4.5, 0, 100);
-    } else if (world.activity === "work_desk") {
-      n.energy = clamp(n.energy - dtMin * 1.8, 0, 100);
-      n.focus = clamp(n.focus - dtMin * 1.1, 0, 100);
-    } else {
-      n.energy = clamp(n.energy - dtMin * 0.45, 0, 100);
+    if (dtMin > 0) {
+      if (world.activity === "nap" || world.activity === "sleep" || world.activity === "sleeping_mode") {
+        n.energy = clamp(n.energy + dtMin * 4.5, 0, 100);
+        n.focus = clamp(n.focus + dtMin * 1.0, 0, 100);
+      } else if (world.activity === "work_desk") {
+        n.energy = clamp(n.energy - dtMin * 1.8, 0, 100);
+        n.focus = clamp(n.focus - dtMin * 1.2, 0, 100);
+      } else {
+        n.energy = clamp(n.energy - dtMin * 0.85, 0, 100);
+        n.focus = clamp(n.focus + dtMin * 0.6, 0, 100);
+      }
+      if (world.activity === "sit_coffee" || world.activity === "chat_pair") {
+        n.social = clamp(n.social + dtMin * 4.2, 0, 100);
+        n.energy = clamp(n.energy + dtMin * 1.4, 0, 100);
+      } else {
+        n.social = clamp(n.social - dtMin * 1.1, 0, 100);
+      }
+      if (world.activity === "read_memory" || world.activity === "inspect_board") {
+        n.curiosity = clamp(n.curiosity + dtMin * 3.6, 0, 100);
+        n.focus = clamp(n.focus + dtMin * 1.2, 0, 100);
+      } else {
+        n.curiosity = clamp(n.curiosity - dtMin * 0.9, 0, 100);
+      }
     }
-    if (world.activity === "sit_coffee" || world.activity === "chat_pair") {
-      n.social = clamp(n.social + dtMin * 3.8, 0, 100);
-      n.energy = clamp(n.energy + dtMin * 1.2, 0, 100);
-    } else {
-      n.social = clamp(n.social - dtMin * 0.7, 0, 100);
-    }
-    if (world.activity === "read_memory" || world.activity === "inspect_board") {
-      n.curiosity = clamp(n.curiosity + dtMin * 3.2, 0, 100);
-      n.focus = clamp(n.focus + dtMin * 1.4, 0, 100);
-    } else {
-      n.curiosity = clamp(n.curiosity - dtMin * 0.5, 0, 100);
-    }
+    const needsDirty =
+      Math.abs(n.energy - prevNeeds.energy) > 1e-6 ||
+      Math.abs(n.social - prevNeeds.social) > 1e-6 ||
+      Math.abs(n.focus - prevNeeds.focus) > 1e-6 ||
+      Math.abs(n.curiosity - prevNeeds.curiosity) > 1e-6;
 
     // Expire temporary locks & expired wake overrides
     const talkUntil = this.talkingLocks.get(input.employeeId) || 0;
@@ -1351,7 +1453,10 @@ export class TownSimulation {
       nextPrio = "talking_to_player";
       nextZone = world.zone === "bedroom" ? "plaza" : world.zone;
       nextAct = "talking_to_player";
-      nextSlot = world.zone === "bedroom" ? semanticSlotId("plaza", "stroll", input.employeeId) : world.slotId;
+      nextSlot =
+        world.zone === "bedroom" || !slotBelongsToZone(world.slotId, nextZone)
+          ? semanticSlotId(nextZone, "stroll", input.employeeId)
+          : world.slotId;
       if (prevRest !== "none") {
         world.wakeOverrideUntil = Math.max(world.wakeOverrideUntil || 0, now + DEFAULT_WAKE_OVERRIDE_MS);
         autoWoken = { prevRest, source: talkUntil > now ? "chat" : "group" };
@@ -1365,13 +1470,19 @@ export class TownSimulation {
       nextPrio = "board_watch";
       nextZone = "guild_board";
       nextAct = "inspect_board";
-      nextSlot = semanticSlotId("guild_board", "inspect_board", input.employeeId);
+      nextSlot =
+        prevPrio === "board_watch" && slotBelongsToZone(world.slotId, "guild_board")
+          ? world.slotId
+          : semanticSlotId("guild_board", "inspect_board", input.employeeId);
     } else if (encLock && encLock.until > now) {
       nextPrio = "encounter";
       nextZone = encLock.zone;
       nextAct = "chat_pair";
       nextCompanion = encLock.companionId;
-      nextSlot = semanticSlotId(nextZone, "chat_pair", input.employeeId);
+      nextSlot =
+        world.zone === encLock.zone && slotBelongsToZone(world.slotId, encLock.zone)
+          ? world.slotId
+          : semanticSlotId(nextZone, "chat_pair", input.employeeId);
     } else if (world.chatIntent && world.chatIntent.until > now) {
       nextPrio = "autonomous";
       nextZone = world.chatIntent.zone;
@@ -1379,7 +1490,9 @@ export class TownSimulation {
       nextSlot =
         nextZone === "bedroom" && world.bedId
           ? `bedroom_${world.bedId}`
-          : semanticSlotId(nextZone, nextAct, input.employeeId);
+          : world.zone === nextZone && world.activity === nextAct && slotBelongsToZone(world.slotId, nextZone)
+            ? world.slotId
+            : semanticSlotId(nextZone, nextAct, input.employeeId);
       nextBedId = nextZone === "bedroom" && (nextAct === "nap" || nextAct === "sleep") ? world.bedId : undefined;
     } else if (scheduledRest !== "none" && !wakeActive) {
       // Scheduled real-world Beijing noon nap (12:00–13:30) or night sleep (22:30–07:30) for idle bots.
@@ -1403,9 +1516,17 @@ export class TownSimulation {
         nextBedId = undefined;
       }
     } else {
-      // Autonomous Utility AI: re-evaluate every ~35s or whenever returning from a preempted/rest/legacy state
-      const shouldReeval = prevPrio !== "autonomous" || now - world.lastMovedAt >= 35_000;
+      // Autonomous Utility AI: staggered per-NPC ~75–150s routine cadence + zone dwell fatigue + recency cooldown + slot rotation
+      if (!this.zoneEnteredAt.has(watchKey)) {
+        this.zoneEnteredAt.set(watchKey, world.lastMovedAt);
+      }
+      const dwellPhase = Math.floor(now / 180_000);
+      const minDwellMs = 75_000 + (stableHash(`${input.employeeId}:dwell:${dwellPhase}`) % 75_000);
+      const shouldReeval = prevPrio !== "autonomous" || now - world.lastMovedAt >= minDwellMs;
       if (shouldReeval) {
+        const rawZoneDwellMs = Math.max(0, now - (this.zoneEnteredAt.get(watchKey) ?? world.lastMovedAt));
+        const useZoneFatigue = prevPrio === "autonomous" || prevPrio === "encounter";
+        const effectiveDwellMs = prevPrio === "encounter" ? Math.max(95_000, rawZoneDwellMs) : rawZoneDwellMs;
         const picked = selectAutonomousIntent({
           employeeId: input.employeeId,
           soul: input.soul,
@@ -1419,6 +1540,10 @@ export class TownSimulation {
           hasTrophies: input.hasTrophies,
           viewerOnline: input.viewerOnline,
           wakeOverrideActive: wakeActive,
+          now,
+          currentZone: useZoneFatigue ? world.zone : undefined,
+          recentZones: this.recentZoneTrail.get(watchKey),
+          dwellMs: useZoneFatigue ? effectiveDwellMs : 0,
         });
         nextZone = picked.zone;
         nextAct = picked.activity;
@@ -1426,7 +1551,9 @@ export class TownSimulation {
       } else {
         nextZone = world.zone;
         nextAct = world.activity;
-        nextSlot = world.slotId;
+        nextSlot = slotBelongsToZone(world.slotId, nextZone)
+          ? world.slotId
+          : semanticSlotId(nextZone, nextAct, input.employeeId);
         if (wakeActive && (nextAct === "nap" || nextAct === "sleep")) {
           nextZone = "tavern";
           nextAct = "sit_coffee";
@@ -1442,6 +1569,7 @@ export class TownSimulation {
 
     const changed =
       nextZone !== prevZone ||
+      nextSlot !== prevSlot ||
       nextAct !== prevAct ||
       nextPrio !== prevPrio ||
       nextCompanion !== prevCompanion ||
@@ -1450,6 +1578,12 @@ export class TownSimulation {
       world.wakeOverrideUntil !== prevWakeUntil;
 
     if (changed) {
+      if (nextZone !== prevZone) {
+        const prevTrail = this.recentZoneTrail.get(watchKey) || [];
+        const updatedTrail = [prevZone, ...prevTrail.filter((z) => z !== prevZone)].slice(0, 2);
+        this.recentZoneTrail.set(watchKey, updatedTrail);
+        this.zoneEnteredAt.set(watchKey, now);
+      }
       world.zone = nextZone;
       world.activity = nextAct;
       world.priority = nextPrio;
@@ -1463,7 +1597,7 @@ export class TownSimulation {
       world.restState = nextRest;
     }
     world.updatedAt = now;
-    return { changed, world, ...(autoWoken ? { autoWoken } : {}) };
+    return { changed, needsDirty, world, ...(autoWoken ? { autoWoken } : {}) };
   }
 
   // -------------------------------------------------------------------------
@@ -1479,7 +1613,9 @@ export class TownSimulation {
       for (const groupId of groupIds) {
         if (this.closed) break;
         if (this.isGroupPaused(groupId, now)) continue;
-        await this.tickGroup(groupId, now).catch(() => {});
+        await this.tickGroup(groupId, now).catch((err) => {
+          if (!this.closed) console.warn(`[TownSim] tickGroup failed for group=${groupId}:`, err);
+        });
       }
     } finally {
       this.ticking = false;
@@ -1519,6 +1655,7 @@ export class TownSimulation {
       life: NpcLifeState;
       world: NpcWorldState;
       changed: boolean;
+      needsDirty: boolean;
       autoWoken?: { prevRest: NpcRestState; source: "task" | "chat" | "group" };
     }> = [];
     const moodWeathers: MoodWeatherId[] = [];
@@ -1562,6 +1699,7 @@ export class TownSimulation {
         life,
         world: res.world,
         changed: res.changed,
+        needsDirty: res.needsDirty,
         autoWoken: res.autoWoken,
       });
     }
@@ -1580,6 +1718,7 @@ export class TownSimulation {
         { townHour: clock.townHour, viewerOnline, now },
       ),
     );
+    const needsOnlySaves: NpcWorldState[] = [];
     for (const entry of worlds) {
       if (bedChangedIds.has(entry.emp.id) || wokenIds.has(entry.emp.id)) entry.changed = true;
       if (entry.changed) {
@@ -1591,7 +1730,22 @@ export class TownSimulation {
             task: this.toTaskSummary(taskInfo?.attention || taskInfo?.active) ?? null,
           }),
         );
+      } else if (entry.needsDirty) {
+        needsOnlySaves.push(entry.world);
       }
+    }
+    if (needsOnlySaves.length > 0) {
+      // Persist continuous 4-need evolution in 1 batched transaction without bumping stateVersion or clobbering concurrent moves
+      await this.store.transaction(async () => {
+        for (const world of needsOnlySaves) {
+          const key = `g:${world.groupId}:${world.employeeId}`;
+          const current = await this.store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, key);
+          if (!current || current.stateVersion !== world.stateVersion) continue;
+          current.needs = { ...world.needs };
+          current.updatedAt = now;
+          await this.store.save(NPC_WORLD_STATE_KIND, key, current);
+        }
+      });
     }
 
     // Smooth Markov weather transition every 20–40 minutes (or immediately when a world event ends)
@@ -1649,14 +1803,25 @@ export class TownSimulation {
 
     // Layer 2 Trigger: Encounter Matcher & Ambient Bubbles (ONLY if viewer active and NOT paused!)
     if (viewerOnline) {
-      void this.maybeTriggerSpontaneousDrama(group, town, clock.townHour, worlds, now).catch(() => {});
+      if (!this.dramaInFlight.has(groupId)) {
+        this.dramaInFlight.add(groupId);
+        void this.maybeTriggerSpontaneousDrama(group, town, clock.townHour, worlds, now)
+          .catch((err) => {
+            if (!this.closed) console.warn(`[TownSim] spontaneous drama failed for group=${groupId}:`, err);
+          })
+          .finally(() => {
+            this.dramaInFlight.delete(groupId);
+          });
+      }
       // Online full-day Briefing check (>= 4 real hours since last briefing & new real calendar day)
       if (
         clock.townDay > town.lastChronicleTownDay &&
         town.lastChronicleAt > 0 &&
         now - town.lastChronicleAt >= this.opts.chronicleMinIntervalMs
       ) {
-        void this.generateChronicleForGroup(group, town, clock.townDay, undefined, now).catch(() => {});
+        void this.generateChronicleForGroup(group, town, clock.townDay, undefined, now).catch((err) => {
+          if (!this.closed) console.warn(`[TownSim] chronicle generation failed for group=${groupId}:`, err);
+        });
       }
     }
 
@@ -1718,17 +1883,30 @@ export class TownSimulation {
         this.encounterLocks.set(`${group.id}:${a.emp.id}`, { until: lockUntil, companionId: b.emp.id, zone });
         this.encounterLocks.set(`${group.id}:${b.emp.id}`, { until: lockUntil, companionId: a.emp.id, zone });
 
+        const rotBase = Math.floor(now / 60_000);
+        const slotIdxA = (stableHash(a.emp.id) + rotBase) >>> 0;
+        let slotIdxB = (stableHash(b.emp.id) + rotBase) >>> 0;
+        if ((slotIdxB % 4) === (slotIdxA % 4)) slotIdxB = (slotIdxA + 1) >>> 0;
+
+        a.world.zone = zone;
+        a.world.slotId = semanticSlotId(zone, "chat_pair", a.emp.id, slotIdxA);
         a.world.activity = "chat_pair";
         a.world.priority = "encounter";
         a.world.companionId = b.emp.id;
         a.world.stateVersion += 1;
+        a.world.lastMovedAt = now;
         a.world.lastEncounterAt = now;
+        a.world.updatedAt = now;
+
         b.world.zone = zone;
+        b.world.slotId = semanticSlotId(zone, "chat_pair", b.emp.id, slotIdxB);
         b.world.activity = "chat_pair";
         b.world.priority = "encounter";
         b.world.companionId = a.emp.id;
         b.world.stateVersion += 1;
+        b.world.lastMovedAt = now;
         b.world.lastEncounterAt = now;
+        b.world.updatedAt = now;
 
         await Promise.all([this.saveNpcWorld(a.world), this.saveNpcWorld(b.world)]);
 
@@ -2065,13 +2243,8 @@ export class TownSimulation {
   async getSnapshot(viewer: Viewer, groupId: string): Promise<TownSnapshot> {
     const now = this.now();
     const group = await this.engine.groups.mine(viewer, groupId);
-    // Register active town presence on snapshot open (unless already explicitly classic/hidden)
-    const existingViewer = this.viewers.get(groupId)?.get(viewer.id);
-    if (!existingViewer) {
-      this.reportViewport(viewer.id, groupId, { mode: "town", hidden: false });
-    } else {
-      existingViewer.updatedAt = now;
-    }
+    // Register active town presence on snapshot open (clearing stale hidden/classic state from prior unmount)
+    this.touchActiveViewer(viewer.id, groupId, now);
 
     const town = await this.ensureTownState(groupId, now);
     await this.fastForwardOfflineIfNeeded(group, town, now).catch(() => {});
@@ -2244,6 +2417,8 @@ export class TownSimulation {
     const now = this.now();
     await this.engine.groups.mine(viewer, groupId);
     assert(viewer.role !== "viewer", "只读账号不能修改工作室设置");
+    // Refresh active viewer presence so toggling vividness/settings immediately unpauses the theater
+    this.touchActiveViewer(viewer.id, groupId, now);
     // Immutable per-group layout: ignore/strip `layoutSeed` & `randomizeLayout` (always locked to 0).
     const town = await this.store.transaction(async () => {
       const current = await this.ensureTownState(groupId, now);

@@ -468,6 +468,9 @@ function matchesActivityHint(slot, activity) {
  * Coordinates slot reservations across all town zones so NPCs sit neatly on cafe chairs,
  * gather in arcs around the notice board, work at distinct workshop desks, share indoor
  * cottages cleanly when crowded, and space out across building doorways.
+ *
+ * @param {any} mapSpec
+ * @param {ReturnType<typeof createTownPathfinder> | null} [pathfinder]
  */
 export function createAnchorReservationRegistry(mapSpec, pathfinder = null) {
   const m = normalizeMapSpec(mapSpec);
@@ -644,10 +647,10 @@ export function createAnchorReservationRegistry(mapSpec, pathfinder = null) {
       nearTy = null,
     } = opts;
 
-    // 1. Keep existing reservation if already matching preferred slot or zone+activity cleanly
+    // 1. Keep existing reservation if already matching preferred slot (in the requested zone) or zone+activity cleanly
     const existing = actorReservation.get(actorId);
     if (existing) {
-      if (preferredSlotId && existing.slotId === preferredSlotId) return existing;
+      if (preferredSlotId && existing.slotId === preferredSlotId && existing.zone === zone) return existing;
       if (!preferredSlotId && !existing.overflow && existing.zone === zone) {
         const indoorOk = preferIndoor ? existing.indoor : preferOutdoor ? !existing.indoor : true;
         if (indoorOk && (matchesActivityHint(existing.slot, activity) || !activity || activity === "idle")) {
@@ -658,10 +661,10 @@ export function createAnchorReservationRegistry(mapSpec, pathfinder = null) {
 
     release(actorId);
 
-    // 2. Direct preferred slot
+    // 2. Direct preferred slot (must belong to requested zone so stale cross-zone slotIds never cancel walks)
     if (preferredSlotId) {
       const pref = slotById.get(preferredSlotId);
-      if (pref && isSlotAvailable(pref, actorId, allowResidentSlot)) {
+      if (pref && pref.zone === zone && isSlotAvailable(pref, actorId, allowResidentSlot)) {
         getOccupantSet(pref.id).add(actorId);
         const rec = makeRecord(pref, false);
         actorReservation.set(actorId, rec);

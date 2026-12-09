@@ -24,6 +24,7 @@ import { estimate } from "../server/core/context";
 import { Redactor, sleep } from "../server/core/util";
 import { ensureSoul, initEmployeeSoul, observeTaskOutcome } from "../server/core/soul";
 import { beijingTimestamp } from "../shared/time";
+import { generateOfficeLayout } from "../shared/office-layout";
 import { TOWN_RESIDENT_BY_ID, pickResidentLine } from "../shared/town-residents";
 import {
   DEFAULT_VIVIDNESS_TIER,
@@ -86,6 +87,7 @@ import {
   enforceLateNightAwakeGuardrail,
   nextWeatherIntervalMs,
   selectAutonomousIntent,
+  slotBelongsToZone,
 } from "../server/core/town-sim";
 
 const u1 = { id: "u1", role: "operator" };
@@ -2169,6 +2171,326 @@ test("chronicles returns zero-token Moments feed with task cards, recurring filt
     // Expanding days=30 reveals the 20-day-old ended task
     const wide = await engine.town.getChronicles(u1, groupA.id, { days: 30 });
     assert(wide.moments.some((m) => m.task?.id === "t_done_old"));
+  } finally {
+    await close();
+  }
+});
+
+test("world.needs continuously persists across non-changing 5s ticks without bumping stateVersion or losing decay", async () => {
+  let fakeNow = beijingTimestamp(2026, 11, 8, 14, 0); // 14:00 CST
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
+  try {
+    const empWork = await makeEmp("专注工位君", "u1");
+    const empCoffee = await makeEmp("咖啡常客君", "u1");
+    const group = await engine.groups.create(u1, { name: "需求持久化组", employees: [empWork, empCoffee] });
+
+    // Give empWork an active task so priority="task_running" & activity="work_desk" stays unchanged every 5s tick
+    const worker = await engine.employee.for(empWork);
+    await worker.update((st) => {
+      st.tasks.push({
+        id: "t_needs_steady",
+        text: "持续打磨后台模块",
+        status: "running",
+        createdAt: fakeNow - 60_000,
+        profile: empWork,
+        cwd: ".",
+        owner: { token: "", name: "alice" },
+      });
+    });
+
+    await engine.town.getSnapshot(u1, group.id);
+    // Lock empCoffee into tavern/sit_coffee via chatIntent so it stays unchanged for 25 min of 5s ticks
+    const wWorkInit = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empWork}`);
+    const wCoffeeInit = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empCoffee}`);
+    assert(wWorkInit && wCoffeeInit);
+    wWorkInit.needs = { energy: 75, social: 65, focus: 70, curiosity: 68 };
+    await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${empWork}`, wWorkInit);
+
+    wCoffeeInit.zone = "tavern";
+    wCoffeeInit.slotId = "tavern_seat_1";
+    wCoffeeInit.activity = "sit_coffee";
+    wCoffeeInit.priority = "autonomous";
+    wCoffeeInit.chatIntent = { zone: "tavern", activity: "sit_coffee", until: fakeNow + 60 * 60_000 };
+    wCoffeeInit.needs = { energy: 70, social: 60, focus: 60, curiosity: 68 };
+    wCoffeeInit.lastBubbleAt = fakeNow + 60 * 60_000; // prevent bubble saves so ONLY tickGroup persists needs
+    await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${empCoffee}`, wCoffeeInit);
+
+    const verWorkBefore = wWorkInit.stateVersion;
+    const verCoffeeBefore = wCoffeeInit.stateVersion;
+
+    // 1) Run 12 consecutive non-changing 5s ticks (= 1.0 real min): 100% of 1-min decay must persist!
+    for (let i = 1; i <= 12; i++) {
+      fakeNow += 5_000;
+      const res = await engine.town.tickGroup(group.id, fakeNow);
+      assert.equal(res?.intents.length ?? 0, 0, "no zone/activity change expected on steady tick");
+    }
+
+    const wWork1m = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empWork}`);
+    const wCoffee1m = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empCoffee}`);
+    assert(wWork1m && wCoffee1m);
+    assert.equal(wWork1m.stateVersion, verWorkBefore, "needs-only persistence must NOT bump stateVersion");
+    assert.equal(wCoffee1m.stateVersion, verCoffeeBefore, "needs-only persistence must NOT bump stateVersion");
+    // Expected exact 1-min deltas: work_desk energy -1.8, social -1.1, focus -1.2, curiosity -0.9
+    assert(Math.abs(wWork1m.needs.energy - (75 - 1.8)) < 0.05, `expected work energy ~73.2, got ${wWork1m.needs.energy}`);
+    assert(Math.abs(wWork1m.needs.social - (65 - 1.1)) < 0.05, `expected work social ~63.9, got ${wWork1m.needs.social}`);
+    assert(Math.abs(wCoffee1m.needs.curiosity - (68 - 0.9)) < 0.05, `expected coffee curiosity ~67.1, got ${wCoffee1m.needs.curiosity}`);
+
+    // 2) Continue for 24 more minutes (total 25 min = 300 ticks of 5s): thresholds MUST genuinely cross!
+    for (let i = 1; i <= 288; i++) {
+      fakeNow += 5_000;
+      if (i % 24 === 0) engine.town.reportViewport("u1", group.id, { hidden: false, mode: "town" });
+      await engine.town.tickGroup(group.id, fakeNow);
+    }
+
+    const wWork25m = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empWork}`);
+    const wCoffee25m = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empCoffee}`);
+    assert(wWork25m && wCoffee25m);
+    assert(wWork25m.needs.energy < 32, `work_desk energy must cross <32 over 25 min, got ${wWork25m.needs.energy}`);
+    assert(wWork25m.needs.social < 45, `work_desk social must cross <45 over 25 min, got ${wWork25m.needs.social}`);
+    assert(wCoffee25m.needs.curiosity < 50, `sit_coffee curiosity must cross <50 over 25 min, got ${wCoffee25m.needs.curiosity}`);
+  } finally {
+    await close();
+  }
+});
+
+test("autonomous daily routine circulates idle awake NPCs across multiple studio zones and rotated slots over 15 min (never trapped in tavern)", async () => {
+  // Dusk 18:30 CST (historically trapped NPCs 100% in tavern for 4.5 hours!)
+  let fakeNow = beijingTimestamp(2026, 11, 8, 18, 30);
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
+  try {
+    const empIds: string[] = [];
+    for (const name of ["小蓝", "小红", "小绿", "小紫"]) {
+      empIds.push(await makeEmp(name, "u1"));
+    }
+    const group = await engine.groups.create(u1, { name: "活态日常动线组", employees: empIds });
+    const layout = generateOfficeLayout(group.id, 0, empIds.length);
+    await engine.town.getSnapshot(u1, group.id);
+
+    const visitedZones = new Map<string, Set<string>>();
+    const visitedSlots = new Map<string, Set<string>>();
+    for (const id of empIds) {
+      const w = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${id}`);
+      assert(w);
+      visitedZones.set(id, new Set([w.zone]));
+      visitedSlots.set(id, new Set(w.slotId ? [w.slotId] : []));
+    }
+
+    let autoIntentCount = 0;
+    engine.events.on("event", (ev) => {
+      if (ev.type !== "npc_intent" || ev.data?.groupId !== group.id) return;
+      for (const it of ev.data.intents || []) {
+        if (it.slotId) {
+          assert.equal(slotBelongsToZone(it.slotId, it.zone), true, `slotId ${it.slotId} must belong to zone ${it.zone}`);
+          const slotDef = layout.slots[it.slotId];
+          assert(slotDef, `slotId ${it.slotId} must exist in generated office layout`);
+          assert.equal(slotDef.zone, it.zone, `layout.slots[${it.slotId}].zone must equal intent zone ${it.zone}`);
+        }
+        if (it.priority === "autonomous") {
+          autoIntentCount++;
+          visitedZones.get(it.employeeId)?.add(it.zone);
+          if (it.slotId) visitedSlots.get(it.employeeId)?.add(it.slotId);
+        }
+      }
+    });
+
+    // Simulate 15 real minutes (180 ticks of 5s) with active viewer keepalive
+    for (let i = 1; i <= 180; i++) {
+      fakeNow += 5_000;
+      if (i % 12 === 0) engine.town.reportViewport("u1", group.id, { hidden: false, mode: "town" });
+      await engine.town.tickGroup(group.id, fakeNow);
+    }
+    await sleep(25);
+
+    assert(autoIntentCount >= 12, `expected lively autonomous moves across 4 NPCs over 15 min, got ${autoIntentCount}`);
+    const totalDistinctZones = empIds.reduce((sum, id) => sum + (visitedZones.get(id)?.size || 0), 0);
+    for (const id of empIds) {
+      const zCount = visitedZones.get(id)?.size || 0;
+      const sCount = visitedSlots.get(id)?.size || 0;
+      assert(zCount >= 2, `NPC ${id} should circulate across >=2 zones over 15 min (not stuck in 1 zone), got ${zCount}`);
+      assert(sCount >= 3, `NPC ${id} should rotate across >=3 slots over 15 min, got ${sCount}`);
+    }
+    assert(totalDistinctZones / empIds.length >= 3, `average visited zones per NPC should be >=3 over 15 min, got ${totalDistinctZones / empIds.length}`);
+
+    // Pure Utility AI dwell fatigue check: prolonged stay in tavern must yield a different zone
+    const soul0 = await ensureSoul(store, empIds[0], fakeNow);
+    const fatiguedPick = selectAutonomousIntent({
+      employeeId: empIds[0],
+      soul: soul0,
+      mood: "content",
+      moodValence: 5,
+      moodArousal: 0,
+      needs: { energy: 80, social: 80, focus: 70, curiosity: 65 },
+      townHour: 18.5,
+      weather: "sun",
+      activeEvent: null,
+      hasTrophies: false,
+      viewerOnline: true,
+      now: fakeNow,
+      currentZone: "tavern",
+      dwellMs: 4 * 60_000,
+    });
+    assert.notEqual(fatiguedPick.zone, "tavern", "dwell fatigue must move NPC out of tavern after prolonged stay");
+  } finally {
+    await close();
+  }
+});
+
+test("cross-zone encounter assigns valid target-zone slotId matching layout.slots & dramaInFlight prevents concurrent LLM races", async () => {
+  let fakeNow = beijingTimestamp(2026, 11, 8, 15, 0); // 15:00 CST
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: true, now: () => fakeNow });
+  try {
+    const empHost = await makeEmp("咖啡主机", "u1");
+    const empGuest = await makeEmp("书房来客", "u1");
+    const group = await engine.groups.create(u1, { name: "跨区偶遇验证组", employees: [empHost, empGuest] });
+    const layout = generateOfficeLayout(group.id, 0, 2);
+
+    await engine.town.getSnapshot(u1, group.id);
+    // Ensure guest sociability >= 0.45 so cross-zone invite triggers deterministically
+    const guestSoul = await ensureSoul(store, empGuest, fakeNow);
+    guestSoul.baseline.sociability = 0.85;
+    await store.save("employee-soul", empGuest, guestSoul);
+
+    // Place host in tavern and guest in library with fresh lastMovedAt so autonomous AI holds them until encounter fires
+    const wHost = await engine.town.ensureNpcWorld(group.id, empHost, fakeNow);
+    const wGuest = await engine.town.ensureNpcWorld(group.id, empGuest, fakeNow);
+    wHost.zone = "tavern";
+    wHost.slotId = "tavern_seat_1";
+    wHost.activity = "sit_coffee";
+    wHost.priority = "autonomous";
+    wHost.lastMovedAt = fakeNow;
+    wHost.lastEncounterAt = 0;
+    await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${empHost}`, wHost);
+
+    wGuest.zone = "library";
+    wGuest.slotId = "library_desk_2";
+    wGuest.activity = "read_memory";
+    wGuest.priority = "autonomous";
+    wGuest.lastMovedAt = fakeNow;
+    wGuest.lastEncounterAt = 0;
+    await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${empGuest}`, wGuest);
+
+    let llmCalls = 0;
+    let releaseLlm!: () => void;
+    const llmStarted = new Promise<void>((yes) => {
+      engine.providers.chat = (async () => {
+        llmCalls++;
+        if (llmCalls === 1) yes();
+        await new Promise<void>((r) => { releaseLlm = r; });
+        return {
+          role: "assistant",
+          calls: [
+            {
+              id: "c_cross_enc",
+              name: "emit_encounter",
+              arguments: {
+                lines: [
+                  { speakerId: empHost, text: "刚从白板区过来呀，来杯冰拿铁喘口气？", emote: "coffee" },
+                  { speakerId: empGuest, text: "正好思路卡了一下，闻着咖啡香就溜达过来了", emote: "sparkle" },
+                ],
+                momentSummary: "在茶水间咖啡吧偶遇聊起灵感",
+              },
+            },
+          ],
+        };
+      }) as any;
+    });
+
+    const encounterIntents: any[] = [];
+    const scripts: any[] = [];
+    engine.events.on("event", (ev) => {
+      if (ev.type === "npc_intent" && ev.data?.groupId === group.id) {
+        for (const it of ev.data.intents || []) {
+          if (it.priority === "encounter") encounterIntents.push(it);
+        }
+      }
+      if (ev.type === "npc_encounter_script" && ev.data?.groupId === group.id) {
+        scripts.push(ev.data.script);
+      }
+    });
+
+    // Tick 1 triggers cross-zone encounter (pulls empGuest from library -> tavern)
+    fakeNow += 5_000;
+    await engine.town.tickGroup(group.id, fakeNow);
+    await llmStarted;
+
+    assert.equal(encounterIntents.length, 2, "encounter must emit npc_intent for both host and guest");
+    const hostIntent = encounterIntents.find((it) => it.employeeId === empHost);
+    const guestIntent = encounterIntents.find((it) => it.employeeId === empGuest);
+    assert(hostIntent && guestIntent);
+    assert.equal(hostIntent.zone, "tavern");
+    assert.equal(guestIntent.zone, "tavern");
+    assert.notEqual(guestIntent.slotId, "library_desk_2", "cross-zone guest must NEVER emit stale old-zone slotId");
+    assert.equal(slotBelongsToZone(hostIntent.slotId, "tavern"), true);
+    assert.equal(slotBelongsToZone(guestIntent.slotId, "tavern"), true);
+    assert.equal(layout.slots[hostIntent.slotId]?.zone, "tavern", "host encounter slotId must exist in tavern");
+    assert.equal(layout.slots[guestIntent.slotId]?.zone, "tavern", "guest encounter slotId must exist in tavern");
+    assert.notEqual(hostIntent.slotId, guestIntent.slotId, "encounter pair must occupy distinct slots");
+
+    // Tick 2 while LLM is still in-flight: dramaInFlight lock must block overlapping LLM calls & preserve stateVersion!
+    fakeNow += 5_000;
+    const tick2 = await engine.town.tickGroup(group.id, fakeNow);
+    assert.equal(tick2?.intents.length ?? 0, 0, "in-progress encounter must not spuriously bump slotId/stateVersion");
+    await sleep(15);
+    assert.equal(llmCalls, 1, "dramaInFlight lock must prevent overlapping LLM drama calls across 5s ticks");
+
+    releaseLlm();
+    for (let i = 0; i < 40 && scripts.length === 0; i++) await sleep(5);
+    assert.equal(scripts.length, 1, "encounter script must emit cleanly once LLM resolves (stateVersion intact)");
+  } finally {
+    await close();
+  }
+});
+
+test("getSnapshot and updateSettings clear sticky hidden/classic pause while hidden or expired viewers stay paused with 0 tokens", async () => {
+  let fakeNow = beijingTimestamp(2026, 11, 8, 14, 0);
+  const { engine, makeEmp, close } = await createTownFixture({ withModel: true, now: () => fakeNow });
+  try {
+    let llmCalls = 0;
+    engine.providers.chat = (async () => {
+      llmCalls++;
+      return { role: "assistant", text: "ok" };
+    }) as any;
+
+    const empA = await makeEmp("小醒", "u1");
+    const empB = await makeEmp("小休", "u1");
+    const group = await engine.groups.create(u1, { name: "心跳恢复测试组", employees: [empA, empB] });
+
+    // 1) Simulate unmount sending hidden/classic -> group is paused
+    const pausedRes = engine.town.reportViewport("u1", group.id, { hidden: true, mode: "classic" });
+    assert.equal(pausedRes.paused, true);
+    assert.equal(engine.town.isGroupPaused(group.id, fakeNow), true);
+
+    // 2) Re-opening snapshot clears sticky hidden/classic so theater immediately resumes!
+    const snap = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(engine.town.isGroupPaused(group.id, fakeNow), false);
+    assert.equal(snap.town.budget.paused, false);
+
+    // 3) Explicitly hiding tab pauses immediately and spends 0 LLM tokens on tickAllActive
+    const hiddenRes = engine.town.reportViewport("u1", group.id, { hidden: true, mode: "town" });
+    assert.equal(hiddenRes.paused, true);
+    fakeNow += 10_000;
+    await engine.town.tickAllActive();
+    await sleep(15);
+    assert.equal(llmCalls, 0, "hidden viewer must spend 0 LLM tokens");
+
+    // 4) Letting viewer expire past viewerIdleMs (5 min) keeps group paused with 0 tokens
+    engine.town.reportViewport("u1", group.id, { hidden: false, mode: "town" });
+    assert.equal(engine.town.isGroupPaused(group.id, fakeNow), false);
+    fakeNow += 6 * 60_000; // > 5 min viewerIdleMs
+    assert.equal(engine.town.isGroupPaused(group.id, fakeNow), true, "expired viewer must auto-pause");
+    await engine.town.tickAllActive();
+    await sleep(15);
+    assert.equal(llmCalls, 0, "expired viewer must spend 0 LLM tokens");
+
+    // 5) Toggling vividness via updateSettings refreshes viewer presence & immediately unpauses!
+    const updated = await engine.town.updateSettings(u1, group.id, { vividness: "vivid" });
+    assert.equal(engine.town.isGroupPaused(group.id, fakeNow), false, "updateSettings must refresh viewer presence");
+    assert.equal(updated.budget.paused, false, "switching to vivid must report paused=false");
+
+    // 6) Setting vividness to "off" still reports budget.paused=true (0 tokens)
+    const offView = await engine.town.updateSettings(u1, group.id, { vividness: "off" });
+    assert.equal(offView.budget.paused, true);
+    assert.equal(offView.budget.dailyCap, 0);
   } finally {
     await close();
   }

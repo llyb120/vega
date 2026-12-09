@@ -464,7 +464,7 @@ onBeforeUnmount(() => {
 
         <div class="cover-main">
           <div class="cover-title-block">
-            <h1>{{ groupName || "织星工作室" }}</h1>
+            <h1>{{ groupName }}</h1>
             <p class="cover-sub">
               {{
                 activeView === "moments"

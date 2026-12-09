@@ -285,6 +285,9 @@ const employee = ref({
   // 群聊: the viewer's groups (sidebar), the open one ("" with view "group" = the create form) and its live revision.
   groups = shallowRef([]),
   selectedGroup = ref(""),
+  selectedGroupSummary = computed(() =>
+    selectedGroup.value ? groups.value.find((g) => g.id === selectedGroup.value) || null : null,
+  ),
   selectedGroupTask = ref(null),
   groupRevision = ref(0),
   townEvent = shallowRef(null),
@@ -877,6 +880,13 @@ function openGroup(id = "", task = null) {
   view.value = "group";
   closeNavigation();
 }
+function groupCreated(id, created) {
+  const gid = typeof id === "string" ? id : created?.id || "";
+  if (created && typeof created === "object" && created.id && !groups.value.some((g) => g.id === created.id)) {
+    groups.value = [shallowReactive({ ...created }), ...groups.value];
+  }
+  openGroup(gid);
+}
 async function groupClosed() {
   selectedGroup.value = "";
   selectedGroupTask.value = null;
@@ -1079,6 +1089,7 @@ function resetLogin() {
   groups.value = [];
   selectedGroup.value = "";
   selectedGroupTask.value = null;
+  townEventBuffer = [];
   townEvent.value = null;
   drawerEmployeeEvent.value = null;
   townSubscribedGroup.value = "none";
@@ -1431,6 +1442,9 @@ function resetLive() {
   model.value = "";
   liveEpoch++;
 }
+const TOWN_EVENT_QUEUE_MAX = 64;
+let townEventSeq = 0;
+let townEventBuffer = [];
 const TOWN_SSE_TYPES = new Set([
   "town_snapshot",
   "npc_intent",
@@ -1457,7 +1471,12 @@ const DRAWER_CHAT_EVENT_TYPES = new Set([
 /** Event handlers never wait for the network: refreshes are coalesced and run in the background. */
 function handleEvent(event) {
   if (TOWN_SSE_TYPES.has(event.type)) {
-    townEvent.value = event;
+    const seq = ++townEventSeq;
+    const queued = { ...event, __townSeq: seq };
+    townEventBuffer = townEventBuffer.length >= TOWN_EVENT_QUEUE_MAX
+      ? [...townEventBuffer.slice(townEventBuffer.length - TOWN_EVENT_QUEUE_MAX + 1), queued]
+      : [...townEventBuffer, queued];
+    townEvent.value = { __townQueue: true, seq, events: townEventBuffer };
     return;
   }
   if (view.value === "group" && event.session && !event.taskId && DRAWER_CHAT_EVENT_TYPES.has(event.type)) {
@@ -2620,7 +2639,7 @@ const unread = useUnread(
           </form>
         </div>
       </template>
-      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon()" @town-subscribe="setTownSubscribe" @created="openGroup" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
+      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
       <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
       <EmployeeSessionView v-else-if="view === 'employee' && employeeSession" :api="api" :session-id="employeeSession" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="openEmployee()" @open="openEmployee($event)" />

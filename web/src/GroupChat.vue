@@ -53,6 +53,7 @@ const props = defineProps({
   user: Object,
   canExecute: { type: Boolean, default: true },
   groupId: String,
+  groupSummary: Object,
   selectedTask: Object,
   myEmployees: Array,
   revision: Number,
@@ -65,6 +66,11 @@ const emit = defineEmits(["changed", "created", "closed", "open-employee", "open
 // Work panel: side-by-side from 768px (GroupWork stops overlaying); drawers stay closed until opened.
 const roomy = () => typeof matchMedia === "function" && matchMedia("(min-width: 768px)").matches;
 const group = ref(null);
+const matchedGroupSummary = computed(() =>
+  props.groupId && props.groupSummary?.id === props.groupId ? props.groupSummary : null,
+);
+const displayGroup = computed(() => group.value || matchedGroupSummary.value);
+const groupDisplayName = computed(() => String(displayGroup.value?.name || "").trim());
 const error = ref("");
 const notice = ref("");
 const hydrated = ref(false);
@@ -1202,7 +1208,7 @@ async function create() {
       const created = await props.api("/groups", "POST", form.value);
       form.value = { name: "", bulletin: "", users: [], employees: [] };
       emit("changed");
-      emit("created", created.id);
+      emit("created", created.id, created);
     });
   } finally { creating.value = false; }
 }
@@ -1616,7 +1622,7 @@ onBeforeUnmount(() => {
           :api="api"
           :csrf="csrf"
           :user="user"
-          :group="group"
+          :group="displayGroup"
           :group-id="groupId"
           :my-employees="myEmployees"
           :office-style="officeStyle"
@@ -1646,7 +1652,7 @@ onBeforeUnmount(() => {
         <p v-if="notice" class="town-banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
       </div>
       <template v-else>
-        <PageHeader :title="group?.name || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
+        <PageHeader :title="groupDisplayName || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
           <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
           <button type="button" class="sm town-enter-btn" aria-label="进入全屏工作室" title="进入全屏工作室 (Alt+W)" @click="setStageMode('town')"><Icon name="home" :size="15" /><span class="hide-mobile">工作室空间</span></button>
           <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" aria-label="群成员与公告" title="群成员与公告" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
@@ -1670,11 +1676,12 @@ onBeforeUnmount(() => {
             :api="api"
             :user="user"
             :group-id="groupId"
+            :group-name="groupDisplayName"
             :office-style="officeStyle"
             :town-event="townEvent"
             :collapsed="stripCollapsed"
             :active="active && !(mapFullscreen && mapMode)"
-            :initial-citizen-count="group?.employees?.length || 0"
+            :initial-citizen-count="displayGroup?.employees?.length || 0"
             @toggle-collapse="toggleStripCollapsed"
             @enter-town="setStageMode('town')"
             @select-npc="selectBot"

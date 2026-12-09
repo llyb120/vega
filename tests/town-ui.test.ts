@@ -31,6 +31,7 @@ import {
   formatNpcRestBadge,
   formatOfficeFloorplanLabel,
   formatScheduledRestBadge,
+  formatTownEntryLoadingText,
   getActivityLabel,
   getBedLabel,
   getDayPhaseInfo,
@@ -40,6 +41,7 @@ import {
   getWeatherInfo,
   getZoneLabel,
   isSeriousContextText,
+  resolveGroupDisplayName,
   trophySpriteStyle,
 } from "../web/src/town-ui.js";
 import { generateOfficeLayout } from "../shared/office-layout";
@@ -124,6 +126,15 @@ test("town-ui helpers format modern office labels, floorplan titles, serious-wor
   assert.equal(getZoneLabel("library"), "星空白板区");
   assert.equal(getZoneLabel("trophy_shelf"), "工作室纪念架");
   assert.equal(getZoneLabel("bedroom"), "温馨卧室");
+  assert.equal(getZoneLabel(""), "办公区");
+  assert.equal(getZoneLabel("unknown_zone"), "办公区");
+  assert.equal(resolveGroupDisplayName({ name: "研发讨论群" }, { groupName: "旧群名" }), "研发讨论群");
+  assert.equal(resolveGroupDisplayName(null, { groupName: "产品设计组" }), "产品设计组");
+  assert.equal(resolveGroupDisplayName(null, null), "");
+  assert.equal(resolveGroupDisplayName({ name: "  运营联调群  " }, null), "运营联调群");
+  assert.equal(formatTownEntryLoadingText("研发讨论群"), "正在进入 研发讨论群…");
+  assert.equal(formatTownEntryLoadingText(""), "正在进入…");
+  assert.equal(formatTownEntryLoadingText(null), "正在进入…");
   assert.equal(getActivityLabel("sit_coffee"), "在咖啡吧品尝手冲");
   assert.equal(getActivityLabel("sleep"), "正在卧室安睡");
   assert.equal(getActivityLabel("nap"), "正在午休小憩");
@@ -500,4 +511,68 @@ test("TownChronicleModal Moments feed UI, filters, legacy fallback, emits, and t
   assert.match(chronicle, /\[data-town-theme="dark"\]/, "must style dark glass theme via data-town-theme");
   assert.match(chronicle, /@media\s*\(max-width:\s*640px\)/, "must include narrow/mobile 390px responsive styles");
   assert.doesNotMatch(chronicle, /micro-dot/, "must never use forbidden micro-dot class");
+});
+
+test("Real group name propagation on frame 0 with zero hardcoded '织星工作室' fallbacks", () => {
+  const townFiles = [
+    "web/src/GroupPixelTown.vue",
+    "web/src/TownStreetStrip.vue",
+    "web/src/TownChronicleModal.vue",
+    "web/src/TownNpcDrawer.vue",
+    "web/src/TownTavernModal.vue",
+    "web/src/TownMapModal.vue",
+    "web/src/TownBoardModal.vue",
+    "web/src/TownTrophyModal.vue",
+    "web/src/GroupChat.vue",
+    "web/src/town-ui.js",
+    "web/src/office-engine-3d.js",
+    "web/src/office-engine-25d.js",
+    "web/src/office-engine-pixel.js",
+  ];
+  for (const file of townFiles) {
+    const src = readFileSync(file, "utf8");
+    assert.doesNotMatch(src, /织星工作室/, `${file} must never hardcode or fall back to '织星工作室'`);
+  }
+
+  const appVue = readFileSync("web/src/App.vue", "utf8");
+  assert.match(appVue, /selectedGroupSummary = computed\(/, "App.vue must derive selectedGroupSummary from loaded groups");
+  assert.match(appVue, /:group-summary="selectedGroupSummary"/, "App.vue must pass selectedGroupSummary to GroupChat on frame 0");
+  assert.match(appVue, /@created="groupCreated"/, "App.vue must seed newly created group into groups list immediately");
+
+  const groupChat = readFileSync("web/src/GroupChat.vue", "utf8");
+  assert.match(groupChat, /groupSummary:\s*Object/, "GroupChat must accept groupSummary prop");
+  assert.match(groupChat, /displayGroup = computed\(\(\) => group\.value \|\| matchedGroupSummary\.value\)/, "GroupChat must seed displayGroup from matched groupSummary before GET /groups/:id resolves");
+  assert.match(groupChat, /:group="displayGroup"/, "GroupChat must pass displayGroup to GroupPixelTown");
+  assert.match(groupChat, /:group-name="groupDisplayName"/, "GroupChat must pass real groupDisplayName to TownStreetStrip");
+
+  const pixelTown = readFileSync("web/src/GroupPixelTown.vue", "utf8");
+  assert.match(pixelTown, /const groupName = computed\(\(\) => resolveGroupDisplayName\(props\.group, snapshot\.value\)\);/, "GroupPixelTown must compute groupName via resolveGroupDisplayName without studio fallback");
+  assert.match(pixelTown, /const entryLoadingText = computed\(\(\) => formatTownEntryLoadingText\(groupName\.value\)\);/, "GroupPixelTown must format loading pill with exact groupName or generic loading copy");
+  assert.match(pixelTown, /:aria-label="groupName \? `\$\{groupName\} 多视角实时空间` : '多视角实时空间'"/, "GroupPixelTown aria-label must reflect real groupName");
+  assert.match(pixelTown, /groupName:\s*groupName\.value/, "GroupPixelTown must pass groupName to office engine on mount");
+  assert.match(pixelTown, /engine\?\.setGroupName\?\.\(nextName\)/, "GroupPixelTown must sync live groupName changes to active office engine");
+  assert.match(pixelTown, /<TownNpcDrawer[\s\S]*?:group-name="groupName"/, "GroupPixelTown must pass groupName to TownNpcDrawer");
+  assert.match(pixelTown, /<TownChronicleModal[\s\S]*?:group-name="groupName"/, "GroupPixelTown must pass groupName to TownChronicleModal");
+  assert.match(pixelTown, /<TownTavernModal[\s\S]*?:group-name="groupName"/, "GroupPixelTown must pass groupName to TownTavernModal");
+
+  const streetStrip = readFileSync("web/src/TownStreetStrip.vue", "utf8");
+  assert.match(streetStrip, /groupName:\s*\{\s*type:\s*String/, "TownStreetStrip must accept groupName prop");
+  assert.doesNotMatch(streetStrip, /<span class="strip-badge">✦ 工作室<\/span>/, "TownStreetStrip must render real group name instead of hardcoded '✦ 工作室'");
+  assert.match(streetStrip, /✦ \{\{ displayGroupName \|\| "空间" \}\}/, "TownStreetStrip badge must display real group name");
+
+  const chronicle = readFileSync("web/src/TownChronicleModal.vue", "utf8");
+  assert.match(chronicle, /<h1>\{\{\s*groupName\s*\}\}<\/h1>/, "TownChronicleModal heading must display groupName directly");
+
+  const drawer = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
+  assert.match(drawer, /groupName:\s*\{\s*type:\s*String/, "TownNpcDrawer must accept groupName prop");
+  assert.match(drawer, /props\.groupName \|\| props\.group\?\.name \|\| "办公区"/, "TownNpcDrawer activeZoneLabel must fall back to groupName or '办公区'");
+
+  for (const ep of ["web/src/office-engine-3d.js", "web/src/office-engine-25d.js", "web/src/office-engine-pixel.js"]) {
+    const esrc = readFileSync(ep, "utf8");
+    assert.doesNotMatch(esrc, /groupName:\s*"(?:现代工作室|织星工作室|工作室)"/, `${ep} must not hardcode studio fallback in townState.groupName`);
+    assert.match(esrc, /setGroupName\s*\(/, `${ep} must expose setGroupName(name)`);
+  }
+  const engine3d = readFileSync("web/src/office-engine-3d.js", "utf8");
+  assert.doesNotMatch(engine3d, /townState\.groupName \|\| "现代工作室"/, "3D whiteboard title must not fall back to '现代工作室'");
+  assert.match(engine3d, /townState\.groupName \? `\$\{townState\.groupName\} · 群星图` : "群星图"/, "3D whiteboard must display real groupName when available");
 });

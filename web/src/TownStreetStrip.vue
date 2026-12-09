@@ -18,6 +18,7 @@ const props = defineProps({
   api: Function,
   user: Object,
   groupId: String,
+  groupName: { type: String, default: "" },
   officeStyle: { type: String, default: "" },
   townEvent: Object,
   collapsed: Boolean,
@@ -42,11 +43,15 @@ const citizenCount = ref(resolveInitialCitizenCount(props.initialCitizenCount));
 const activeCount = ref(0);
 const urgentNpcs = shallowRef([]);
 
+const VIEWPORT_HEARTBEAT_MS = 60_000;
 let engine = null;
 let mountToken = 0;
 let snapshotToken = 0;
 let disposed = false;
 let clockTimer = 0;
+let viewportHeartbeatTimer = 0;
+let lastViewportPayloadKey = "";
+let lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
 
 // Classic strip stays ultra-lightweight: pixel for "pixel", 2.5D vector for "25d" or "3d" (no extra WebGL context).
 const effectiveStripStyle = computed(() => {
@@ -62,6 +67,9 @@ const phaseInfo = computed(() => getDayPhaseInfo(dayPhase.value));
 const weatherInfo = computed(() => getWeatherInfo(weather.value));
 const clockText = computed(() => formatTownHour(townHour.value));
 const floorplanLabel = computed(() => formatOfficeFloorplanLabel(currentLayout.value));
+const displayGroupName = computed(() =>
+  String(props.groupName || snapshot.value?.groupName || "").trim(),
+);
 
 function syncWallClock() {
   const clock = computeTownClock(Date.now());
@@ -118,15 +126,79 @@ function syncHudFromSnapshot(snap) {
   syncLayout(snap.groupId || props.groupId, citizenCount.value, { pushToEngine: true });
 }
 
+function isStripViewportVisible() {
+  return (
+    !disposed
+    && Boolean(props.active)
+    && !props.collapsed
+    && !(typeof document !== "undefined" && document.hidden)
+  );
+}
+
+function getStripViewportSummary() {
+  if (engine && typeof engine.getViewportSummary === "function") {
+    const summary = engine.getViewportSummary();
+    const visible = isStripViewportVisible();
+    return {
+      ...summary,
+      hidden: !visible,
+      mode: visible ? (summary?.mode || "strip") : "classic",
+    };
+  }
+  const visible = isStripViewportVisible();
+  return {
+    hidden: !visible,
+    mode: visible ? "strip" : "classic",
+  };
+}
+
+async function reportViewport(summary, { force = false, allowDuringUnmount = false } = {}) {
+  if ((disposed && !allowDuringUnmount) || !props.api || !props.groupId) return;
+  const visible = !allowDuringUnmount && isStripViewportVisible();
+  const hidden = summary?.hidden !== undefined ? Boolean(summary.hidden) : !visible;
+  const mode = hidden ? "classic" : (summary?.mode || "strip");
+  const payload = {
+    ...summary,
+    hidden,
+    mode,
+  };
+  const key = `${props.groupId}|${JSON.stringify(payload)}`;
+  if (!force && key === lastViewportPayloadKey) return;
+  try {
+    await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/viewport`, "POST", payload);
+    if (!disposed) lastViewportPayloadKey = key;
+  } catch {
+    // Keep lastViewportPayloadKey untouched on transient failure so subsequent heartbeats retry cleanly
+  }
+}
+
+function syncViewportHeartbeat() {
+  clearInterval(viewportHeartbeatTimer);
+  viewportHeartbeatTimer = 0;
+  if (!isStripViewportVisible() || !props.groupId) return;
+  viewportHeartbeatTimer = setInterval(() => {
+    if (!isStripViewportVisible()) {
+      syncViewportHeartbeat();
+      return;
+    }
+    void reportViewport(getStripViewportSummary(), { force: true });
+  }, VIEWPORT_HEARTBEAT_MS);
+}
+
 async function fetchSnapshot() {
   if (!props.api || !props.groupId) return;
   const reqToken = ++snapshotToken;
   try {
     const snap = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/snapshot`);
-    if (disposed || reqToken !== snapshotToken || !snap) return;
-    snapshot.value = snap;
-    syncHudFromSnapshot(snap);
-    engine?.applySnapshot(snap);
+    if (disposed || reqToken !== snapshotToken) return;
+    if (snap) {
+      snapshot.value = snap;
+      syncHudFromSnapshot(snap);
+      engine?.applySnapshot(snap);
+    }
+    if (!isStripViewportVisible()) {
+      void reportViewport({ hidden: true, mode: "classic" }, { force: true });
+    }
   } catch {}
 }
 
@@ -162,6 +234,7 @@ async function mountEngine() {
     engine = factory(canvasEl.value, {
       layout,
       groupId: props.groupId || layout.groupId,
+      groupName: displayGroupName.value,
       layoutSeed: 0,
       citizenCount: citizenCount.value,
       stripMode: true,
@@ -183,6 +256,9 @@ async function mountEngine() {
         onSelectResident() {
           emit("enter-town");
         },
+        onViewportChange(summary) {
+          void reportViewport(summary);
+        },
       },
     });
 
@@ -195,6 +271,10 @@ async function mountEngine() {
     engine.resize();
     if (!props.active) {
       engine.pause();
+    } else if (isStripViewportVisible()) {
+      lastViewportPayloadKey = "";
+      void reportViewport(getStripViewportSummary(), { force: true });
+      syncViewportHeartbeat();
     }
   } catch {}
 }
@@ -203,32 +283,59 @@ watch(() => props.collapsed, (isCollapsed) => {
   if (isCollapsed) {
     mountToken++;
     destroyEngine();
+    syncViewportHeartbeat();
+    void reportViewport({ hidden: true, mode: "classic" }, { force: true });
   } else {
+    syncViewportHeartbeat();
+    if (isStripViewportVisible()) {
+      void reportViewport(getStripViewportSummary(), { force: true });
+    }
     void mountEngine();
   }
 });
 
 watch(() => props.active, (isActive) => {
-  if (!engine) return;
-  if (isActive) engine.resume();
-  else engine.pause();
+  syncViewportHeartbeat();
+  if (!engine) {
+    void reportViewport(isStripViewportVisible() ? getStripViewportSummary() : { hidden: true, mode: "classic" }, { force: true });
+    return;
+  }
+  if (isActive) {
+    engine.resume();
+    if (isStripViewportVisible()) {
+      void reportViewport(getStripViewportSummary(), { force: true });
+    }
+  } else {
+    engine.pause();
+  }
 });
 
 watch(effectiveStripStyle, () => {
   if (!props.collapsed) {
+    lastViewportPayloadKey = "";
     void mountEngine();
   }
 });
 
+watch(displayGroupName, (nextName) => {
+  engine?.setGroupName?.(nextName);
+});
+
 watch(() => props.groupId, (gid) => {
   snapshotToken++;
+  lastViewportPayloadKey = "";
+  lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
   snapshot.value = null;
   citizenCount.value = resolveInitialCitizenCount(props.initialCitizenCount);
   syncLayout(gid, citizenCount.value, { pushToEngine: true });
+  syncViewportHeartbeat();
+  if (gid && isStripViewportVisible()) {
+    void reportViewport(getStripViewportSummary(), { force: true });
+  }
   void fetchSnapshot();
 });
 
-watch(() => props.townEvent, (ev) => {
+function handleTownEvent(ev) {
   if (!ev || (ev.data?.groupId && ev.data.groupId !== props.groupId)) return;
   if (ev.type === "town_side_quest") return;
   if (ev.type === "town_snapshot" && ev.data) {
@@ -246,12 +353,34 @@ watch(() => props.townEvent, (ev) => {
     if (ev.data.weather) weather.value = ev.data.weather;
   }
   engine?.applyEvent(ev);
+}
+
+watch(() => props.townEvent, (ev) => {
+  if (!ev) return;
+  if (ev.__townQueue && Array.isArray(ev.events)) {
+    for (let i = 0; i < ev.events.length; i++) {
+      const item = ev.events[i];
+      const seq = Number(item?.__townSeq) || 0;
+      if (seq > lastTownEventSeq) {
+        lastTownEventSeq = seq;
+        handleTownEvent(item);
+      }
+    }
+    return;
+  }
+  handleTownEvent(ev);
 });
 
 function onVisibilityChange() {
+  syncViewportHeartbeat();
   if (!document.hidden) {
     syncWallClock();
     scheduleClockTick();
+    if (isStripViewportVisible()) {
+      void reportViewport(getStripViewportSummary(), { force: true });
+    }
+  } else {
+    void reportViewport({ hidden: true, mode: "classic" }, { force: true });
   }
 }
 
@@ -261,13 +390,22 @@ onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChange);
   void fetchSnapshot();
   if (!props.collapsed) void mountEngine();
+  syncViewportHeartbeat();
+  if (isStripViewportVisible()) {
+    void reportViewport(getStripViewportSummary(), { force: true });
+  }
 });
 
 onBeforeUnmount(() => {
+  if (props.groupId) {
+    void reportViewport({ hidden: true, mode: "classic" }, { force: true, allowDuringUnmount: true });
+  }
   disposed = true;
   mountToken++;
   snapshotToken++;
   clearTimeout(clockTimer);
+  clearInterval(viewportHeartbeatTimer);
+  viewportHeartbeatTimer = 0;
   document.removeEventListener("visibilitychange", onVisibilityChange);
   destroyEngine();
 });
@@ -278,11 +416,11 @@ onBeforeUnmount(() => {
     class="town-street-strip"
     :class="{ collapsed }"
     :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'"
-    aria-label="工作室实景伴随条"
+    :aria-label="displayGroupName ? `${displayGroupName} 实景伴随条` : '空间实景伴随条'"
   >
     <header class="strip-bar">
       <div class="strip-meta">
-        <span class="strip-badge">✦ 工作室</span>
+        <span class="strip-badge truncate" :title="displayGroupName || undefined">✦ {{ displayGroupName || "空间" }}</span>
         <span class="strip-floorplan truncate hide-strip-mobile">{{ floorplanLabel }}</span>
         <span class="strip-sep hide-strip-mobile" aria-hidden="true">·</span>
         <span class="strip-clock hide-strip-mobile">{{ phaseInfo.icon }} {{ clockText }}</span>
@@ -358,6 +496,7 @@ onBeforeUnmount(() => {
 }
 .strip-badge {
   flex: none;
+  max-width: 180px;
   padding: 2px 8px;
   border: 1px solid rgba(40, 96, 225, 0.22);
   border-radius: 999px;
@@ -519,6 +658,9 @@ onBeforeUnmount(() => {
   .strip-meta {
     gap: 6px;
     overflow: visible;
+  }
+  .strip-badge {
+    max-width: 128px;
   }
   .strip-urgent-btn {
     flex: 0 0 auto;

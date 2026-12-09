@@ -1,4 +1,4 @@
-// Shared pure UI helpers, visual metadata, and cached atlas loader for 「织星工作室 · Vega Studio」.
+// Shared pure UI helpers, visual metadata, and cached atlas loader for 「Vega 群聊空间 · Modern Office」.
 
 import {
   TOWN_TROPHY_ICONS,
@@ -184,8 +184,17 @@ const STUDIO_ACTIVITY_LABELS = Object.freeze({
   nap: "正在午休小憩",
 });
 
+export function resolveGroupDisplayName(group, snapshot) {
+  return String(group?.name || snapshot?.groupName || "").trim();
+}
+
+export function formatTownEntryLoadingText(groupName) {
+  const name = String(groupName || "").trim();
+  return name ? `正在进入 ${name}…` : "正在进入…";
+}
+
 export function getZoneLabel(zone) {
-  return OFFICE_ZONE_LABELS[zone] || TOWN_ZONE_LABELS[zone] || "织星工作室";
+  return OFFICE_ZONE_LABELS[zone] || TOWN_ZONE_LABELS[zone] || "办公区";
 }
 
 export function getActivityLabel(activity) {
