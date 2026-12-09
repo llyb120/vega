@@ -11,10 +11,9 @@ import type {
 } from "./town-types";
 
 /**
- * Single Source of Truth for 「一群一户 · Modern Office」 across ALL 3 real-time engines:
- *   1. Real-Time 3D WebGL (`web/src/office-engine-3d.js`)
- *   2. Real-Time 2.5D Isometric Vector (`web/src/office-engine-25d.js`)
- *   3. Real-Time Flat Top-Down 3/4 Pixel (`web/src/office-engine-pixel.js`)
+ * Single Source of Truth for 「一群一户 · Modern Office」 across BOTH real-time engines:
+ *   1. Real-Time 2.5D Isometric Vector (`web/src/office-engine-25d.js`)
+ *   2. Real-Time Flat Top-Down 3/4 Pixel (`web/src/office-engine-pixel.js`)
  *
  * Strictly zero Node or DOM dependencies so backend, Vite frontend, and Node unit tests import identically.
  *
@@ -25,8 +24,6 @@ import type {
  *   - Main walkable interior floor spans `gx ∈ [1, 36]` (36 tiles wide) × `gy ∈ [5, 21]` (17 tiles deep) — UNCHANGED from `d4b5784`
  *   - East-Wing Bedroom Annex outer rect spans `gx ∈ [37, 45]` (`gw = 9`) × `gy ∈ [5, 12]` (`gh = 8`), interior walkable floor `gx ∈ [38, 44]` (`gw = 7`) × `gy ∈ [6, 11]` (`gh = 6`)
  *   - All void tiles outside the main office & east-wing annex (`gx >= 37` with `gy < 5` or `gy > 12`) are solid (`walkableGrid = 1`, `zoneGrid = null`)
- *   - Direct 3D mapping: `gridToWorld3D(gx, gy)` anchors main office `gx ∈ [0, 38]` → `x ∈ [-9.5, 9.5]`, `z ∈ [-6.0, 6.0]` and extrapolates linearly eastward (`gx = 46` → `x = 13.5`)
- *   - Centered 3D floor mapping: `floorGridTo3D(gx, gy)` anchors main floor `gx ∈ [1, 37]` → `x ∈ [-9.0, 9.0]`, `z ∈ [-5.1, 5.1]` and extrapolates linearly eastward (`gx = 46` → `x = 13.5`)
  *   - 2.5D isometric mapping: `floorGridToIso(gx, gy, isoCols, isoRows)` anchors main floor → `[0, isoCols] × [0, isoRows]` and extrapolates linearly eastward (`gx = 46` → `ix = 22.5`)
  */
 
@@ -63,18 +60,12 @@ export const OFFICE_ANNEX_BOUNDS = Object.freeze({
   outerHeight: 8,
 } as const);
 
-export const OFFICE_ENGINE_STYLES = ["3d", "25d", "pixel"] as const;
+export const OFFICE_ENGINE_STYLES = ["25d", "pixel"] as const;
 export type OfficeEngineStyle = (typeof OFFICE_ENGINE_STYLES)[number];
 
 export const OFFICE_ENGINE_STYLE_META: Readonly<
   Record<OfficeEngineStyle, { id: OfficeEngineStyle; label: string; shortLabel: string; desc: string }>
 > = Object.freeze({
-  "3d": {
-    id: "3d",
-    label: "实时 3D 工作室",
-    shortLabel: "3D",
-    desc: "WebGL 现代立体微缩工作室，可自由旋转俯仰与柔和阴影",
-  },
   "25d": {
     id: "25d",
     label: "2.5D 等距矢量",
@@ -858,7 +849,7 @@ export interface OfficeLayout {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Engine Contract Interfaces (Shared by 3D / 2.5D / Pixel Engines)
+// Unified Engine Contract Interfaces (Shared by 2.5D / Pixel Engines)
 // ---------------------------------------------------------------------------
 
 export interface OfficeHoverTarget {
@@ -985,12 +976,6 @@ export interface OfficeRenderContractSpec {
     floorBounds: typeof OFFICE_FLOOR_BOUNDS;
     annexBounds: typeof OFFICE_ANNEX_BOUNDS;
   };
-  world3D: {
-    fullBounds: { minX: -9.5; maxX: 9.5; minZ: -6; maxZ: 6 };
-    floorBounds: { minX: -9; maxX: 9; minZ: -5.1; maxZ: 5.1; width: 18; depth: 10.2 };
-    annexOuterBounds: { minX: 9; maxX: 13.5; minZ: -5.1; maxZ: -0.3; width: 4.5; depth: 4.8 };
-    annexFloorBounds: { minX: 9.5; maxX: 13; minZ: -4.5; maxZ: -0.9; width: 3.5; depth: 3.6 };
-  };
   iso25D: {
     defaultCols: 18;
     defaultRows: 12;
@@ -1015,12 +1000,6 @@ export function getOfficeRenderContractSpec(): OfficeRenderContractSpec {
       pixelHeight: OFFICE_PIXEL_HEIGHT,
       floorBounds: OFFICE_FLOOR_BOUNDS,
       annexBounds: OFFICE_ANNEX_BOUNDS,
-    },
-    world3D: {
-      fullBounds: { minX: -9.5, maxX: 9.5, minZ: -6, maxZ: 6 },
-      floorBounds: { minX: -9, maxX: 9, minZ: -5.1, maxZ: 5.1, width: 18, depth: 10.2 },
-      annexOuterBounds: { minX: 9, maxX: 13.5, minZ: -5.1, maxZ: -0.3, width: 4.5, depth: 4.8 },
-      annexFloorBounds: { minX: 9.5, maxX: 13, minZ: -4.5, maxZ: -0.9, width: 3.5, depth: 3.6 },
     },
     iso25D: {
       defaultCols: 18,
@@ -1098,47 +1077,6 @@ export function createSeededRng(seed: number): () => number {
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/**
- * Map logical grid coordinates linearly to 3D meters anchored on the main 38×24 office
- * (`gx ∈ [0, 38]` → `x ∈ [-9.5, 9.5]`, `z ∈ [-6, 6]`), extrapolating linearly into the
- * attached east-wing bedroom annex (`gx ∈ [37, 46]` → `x ∈ [9.0, 13.5]`) with zero clamping.
- */
-export function gridToWorld3D(gx: number, gy: number): { x: number; z: number } {
-  return {
-    x: (gx - MAIN_OFFICE_COLS * 0.5) * 0.5,
-    z: (gy - OFFICE_ROWS * 0.5) * 0.5,
-  };
-}
-
-export function world3DToGrid(x: number, z: number): { gx: number; gy: number } {
-  return {
-    gx: x / 0.5 + MAIN_OFFICE_COLS * 0.5,
-    gy: z / 0.5 + OFFICE_ROWS * 0.5,
-  };
-}
-
-/**
- * Map interior floor grid coords (`gx ∈ [1, 37]`, `gy ∈ [5, 22]`) symmetrically onto a
- * `18.0m × 10.2m` 3D architectural diorama slab (`x ∈ [-9.0, 9.0]`, `z ∈ [-5.1, 5.1]`).
- */
-export function floorGridTo3D(gx: number, gy: number): { x: number; z: number } {
-  const floorCenterX = OFFICE_FLOOR_BOUNDS.minX + OFFICE_FLOOR_BOUNDS.width * 0.5; // 19.0
-  const floorCenterY = OFFICE_FLOOR_BOUNDS.minY + OFFICE_FLOOR_BOUNDS.height * 0.5; // 13.5
-  return {
-    x: (gx - floorCenterX) * 0.5,
-    z: (gy - floorCenterY) * 0.6,
-  };
-}
-
-export function world3DToFloorGrid(x: number, z: number): { gx: number; gy: number } {
-  const floorCenterX = OFFICE_FLOOR_BOUNDS.minX + OFFICE_FLOOR_BOUNDS.width * 0.5;
-  const floorCenterY = OFFICE_FLOOR_BOUNDS.minY + OFFICE_FLOOR_BOUNDS.height * 0.5;
-  return {
-    gx: x / 0.5 + floorCenterX,
-    gy: z / 0.6 + floorCenterY,
   };
 }
 
@@ -1528,7 +1466,7 @@ function round2(v: number): number {
  * Attached East-Wing Bedroom Annex (`gx = 37..45, gy = 5..12`, outer `9×8`, interior `7×6`).
  * - Shares the main office east seam wall at `gx = 37` with a 2-tile wide west doorway at `gy = 8..9`.
  * - Aligned flush with the main north exterior wall (`gy = 5`), with a cozy 3-tile north window at `gx = 40..42`.
- * - Fits cleanly into the wide-open upper-right margin in 3D, 2.5D iso, and flat pixel views while leaving
+ * - Fits cleanly into the wide-open upper-right margin in 2.5D iso and flat pixel views while leaving
  *   the main office (`gx = 1..36, gy = 5..21`) 100% identical to `d4b5784`.
  */
 function buildEastWingBedroomAnnex(palette: OfficeBedroomPalette): OfficeBedroomSpec {

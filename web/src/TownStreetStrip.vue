@@ -53,7 +53,7 @@ let viewportHeartbeatTimer = 0;
 let lastViewportPayloadKey = "";
 let lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
 
-// Classic strip stays ultra-lightweight: pixel for "pixel", 2.5D vector for "25d" or "3d" (no extra WebGL context).
+// Classic strip renders pixel for "pixel" and 2.5D vector for "25d".
 const effectiveStripStyle = computed(() => {
   const pref = normalizeOfficeStyle(props.officeStyle, null) || loadOfficeStyle(props.user);
   return pref === "pixel" ? "pixel" : "25d";

@@ -25,9 +25,7 @@ import { groupMapUserKey } from "./group-map-pref.js";
 import {
   DEFAULT_OFFICE_STYLE,
   createOfficeStyleController,
-  loadOffice3dViewLocked,
   normalizeOfficeStyle,
-  saveOffice3dViewLocked,
 } from "./town-stage-pref.js";
 import {
   OFFICE_CAMERA_PRESETS,
@@ -88,23 +86,20 @@ const emit = defineEmits([
 const openNavigation = inject("openNavigation", null);
 
 const stageEl = ref(null);
-const stageHost3d = ref(null);
 const stageCanvas = ref(null);
 const loading = ref(true);
 const switchingStyle = ref(false);
 const loadError = ref("");
 
-// Per-user office render style ("3d" | "25d" | "pixel", default "3d")
+// Per-user office render style ("25d" | "pixel", default "25d")
 const officeStylePref = createOfficeStyleController(props.user);
 const initialStyle = normalizeOfficeStyle(props.officeStyle, null) || officeStylePref.getStyle();
 const requestedStyle = ref(initialStyle);
 const activeEngineStyle = ref(initialStyle);
-const webglUnavailable = ref(false);
 
 const activePreset = ref("overview");
-const view3dLocked = ref(loadOffice3dViewLocked(props.user));
 
-// Low-frequency UI state (NEVER 60fps Canvas/WebGL coordinates!)
+// Low-frequency UI state (NEVER 60fps Canvas coordinates!)
 const snapshot = shallowRef(null);
 const npcs = shallowRef([]);
 const trophies = shallowRef([]);
@@ -176,7 +171,6 @@ let pendingPaintResolve = null;
 let disposed = false;
 let clockTimer = 0;
 let viewportHeartbeatTimer = 0;
-let webglFallbackNotified = false;
 
 const groupName = computed(() => resolveGroupDisplayName(props.group, snapshot.value));
 const entryLoadingText = computed(() => formatTownEntryLoadingText(groupName.value));
@@ -198,7 +192,6 @@ const residentModeDesc = computed(
 const styleOptions = computed(() =>
   OFFICE_ENGINE_STYLES.map((id) => ({
     ...OFFICE_ENGINE_STYLE_META[id],
-    unavailable: id === "3d" && webglUnavailable.value,
   })),
 );
 
@@ -847,22 +840,7 @@ async function mountOfficeEngine(targetStyle) {
 
   try {
     let factory = null;
-    let resolved = desired;
-
-    if (desired === "3d") {
-      const mod3d = await import("./office-engine-3d.js");
-      if (disposed || token !== mountToken) return;
-      if (typeof mod3d.isWebGLAvailable === "function" && !mod3d.isWebGLAvailable()) {
-        webglUnavailable.value = true;
-        resolved = "25d";
-        if (!webglFallbackNotified) {
-          webglFallbackNotified = true;
-          emit("notice", "当前浏览器不支持 WebGL，已平滑切换为 2.5D 等距工作室视图");
-        }
-      } else {
-        factory = mod3d.createOfficeEngine3D;
-      }
-    }
+    const resolved = desired;
 
     if (resolved === "25d") {
       const { createOfficeEngine25D } = await import("./office-engine-25d.js");
@@ -895,29 +873,8 @@ async function mountOfficeEngine(targetStyle) {
       callbacks: engineCallbacks,
     };
 
-    if (resolved === "3d") {
-      if (!stageHost3d.value) return;
-      try {
-        engine = factory(stageHost3d.value, {
-          ...options,
-          initialViewLocked: view3dLocked.value,
-        });
-      } catch {
-        // Runtime WebGL context creation failure -> seamless fallback to 2.5D
-        webglUnavailable.value = true;
-        if (!webglFallbackNotified) {
-          webglFallbackNotified = true;
-          emit("notice", "3D 渲染上下文初始化受限，已自动回退至 2.5D 视图");
-        }
-        if (token === mountToken && !disposed) {
-          await mountOfficeEngine("25d");
-        }
-        return;
-      }
-    } else {
-      if (!stageCanvas.value) return;
-      engine = factory(stageCanvas.value, options);
-    }
+    if (!stageCanvas.value) return;
+    engine = factory(stageCanvas.value, options);
 
     if (disposed || token !== mountToken) {
       destroyEngine();
@@ -965,15 +922,6 @@ function selectOfficeStyle(style) {
   preFocusCamera = null;
   lastViewportPayloadKey = "";
   void mountOfficeEngine(normalized);
-}
-
-function toggle3dViewLock() {
-  const next = !view3dLocked.value;
-  view3dLocked.value = next;
-  saveOffice3dViewLocked(props.user, next);
-  if (activeEngineStyle.value === "3d") {
-    engine?.setViewLocked?.(next);
-  }
 }
 
 async function updateTownSetting(patch) {
@@ -1282,7 +1230,7 @@ async function wakeAllResting() {
   }
 }
 
-// Live SSE Town Event Handler (ZERO reconnect when switching 3D / 2.5D / Pixel; drains lossless queue in order!)
+// Live SSE Town Event Handler (ZERO reconnect when switching 2.5D / Pixel; drains lossless queue in order!)
 function handleTownEvent(ev) {
   if (!ev) return;
   const gid = ev.data?.groupId || ev.groupId;
@@ -1388,11 +1336,6 @@ watch(() => props.officeStyle, (nextPropStyle) => {
 });
 
 watch(() => groupMapUserKey(props.user), () => {
-  const nextLocked = loadOffice3dViewLocked(props.user);
-  view3dLocked.value = nextLocked;
-  if (activeEngineStyle.value === "3d") {
-    engine?.setViewLocked?.(nextLocked);
-  }
   if (normalizeOfficeStyle(props.officeStyle, null)) return;
   const synced = officeStylePref.syncUser(props.user);
   if (synced !== requestedStyle.value) {
@@ -1534,16 +1477,8 @@ defineExpose({ openNpcDrawer });
     :data-office-style="activeEngineStyle"
     :aria-label="groupName ? `${groupName} 多视角实时空间` : '多视角实时空间'"
   >
-    <!-- Dedicated 3D WebGL Host Container -->
-    <div
-      v-show="activeEngineStyle === '3d'"
-      ref="stageHost3d"
-      class="stage-surface stage-host-3d"
-    ></div>
-
     <!-- Dedicated 2.5D Vector & Flat Pixel Canvas -->
     <canvas
-      v-show="activeEngineStyle !== '3d'"
       :key="activeEngineStyle === 'pixel' ? 'pixel' : '25d'"
       ref="stageCanvas"
       class="stage-surface stage-canvas"
@@ -1596,7 +1531,7 @@ defineExpose({ openNpcDrawer });
       <!-- SECONDARY CONTROLS: Inline right on desktop >= 1120px; scrollable Row 2 rail on narrow/mobile/landscape -->
       <div class="hud-corner hud-secondary-rail" aria-label="视觉引擎与快捷镜头">
         <div class="hud-secondary-scroll">
-          <!-- 3-Way Segmented Engine Switcher -->
+          <!-- 2-Way Segmented Engine Switcher -->
           <div class="glass-seg style-switcher" role="radiogroup" aria-label="工作室视觉引擎">
             <button
               v-for="opt in styleOptions"
@@ -1605,29 +1540,12 @@ defineExpose({ openNpcDrawer });
               class="seg-pill-btn"
               :class="{ active: activeEngineStyle === opt.id }"
               :aria-pressed="activeEngineStyle === opt.id"
-              :disabled="opt.unavailable"
-              :title="opt.unavailable ? '当前环境不支持 WebGL' : opt.desc"
+              :title="opt.desc"
               @click="selectOfficeStyle(opt.id)"
             >
               {{ opt.shortLabel }}
             </button>
           </div>
-
-          <!-- 3D View Lock Toggle (ONLY visible in 3D mode; locks orbit/pan on desktop, rotation-only on portrait) -->
-          <button
-            v-if="activeEngineStyle === '3d'"
-            type="button"
-            class="glass-pill view-lock-pill"
-            :class="{ active: view3dLocked }"
-            :aria-pressed="view3dLocked"
-            :aria-label="view3dLocked ? '解锁 3D 视角' : '锁定 3D 视角'"
-            title="锁定/解锁 3D 视角旋转（竖屏仍可平移缩放）"
-            @click="toggle3dViewLock"
-          >
-            <Icon name="lock" :size="13" />
-            <span class="lock-label-full">{{ view3dLocked ? "已锁视角" : "锁定视角" }}</span>
-            <span class="lock-label-short">{{ view3dLocked ? "已锁" : "锁角" }}</span>
-          </button>
 
           <!-- Compact Camera Preset Pills (inline on desktop, scrollable in Row 2 rail on mobile & landscape!) -->
           <div class="glass-seg preset-switcher" role="group" aria-label="快捷镜头">
@@ -2080,9 +1998,6 @@ defineExpose({ openNpcDrawer });
   height: 100%;
   touch-action: none;
 }
-.stage-host-3d {
-  overflow: hidden;
-}
 .stage-canvas.is-pixel {
   image-rendering: pixelated;
 }
@@ -2229,7 +2144,6 @@ defineExpose({ openNpcDrawer });
 .hud-bc.has-unread {
   width: min(820px, calc(100% - 32px));
 }
-.lock-label-short,
 .chip-label-short {
   display: none;
 }
@@ -2305,12 +2219,6 @@ button.glass-pill.active {
   padding: 0 9px;
   font-size: 11.5px;
   font-weight: 500;
-}
-.view-lock-pill {
-  padding: 0 11px;
-  font-size: 12px;
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 .wake-all-pill {
   padding: 0 11px;
@@ -3235,11 +3143,9 @@ button.urgent-pill:hover:not(:disabled) {
   .hide-sm {
     display: none;
   }
-  .lock-label-full,
   .chip-label-full {
     display: none;
   }
-  .lock-label-short,
   .chip-label-short {
     display: inline;
   }
@@ -3359,8 +3265,7 @@ button.urgent-pill:hover:not(:disabled) {
     width: 40px;
     min-width: 40px;
   }
-  .news-pill,
-  .view-lock-pill {
+  .news-pill {
     min-width: 40px;
   }
   .glass-seg {
@@ -3421,8 +3326,7 @@ button.urgent-pill:hover:not(:disabled) {
     width: 32px;
     min-width: 32px;
   }
-  .hud-top-shell .news-pill,
-  .hud-top-shell .view-lock-pill {
+  .hud-top-shell .news-pill {
     width: auto;
     min-width: 32px;
   }

@@ -1,5 +1,5 @@
 // Per-user preference for the GroupChat primary stage ("town" full-screen modern office vs "classic" group chat),
-// preferred office render style ("3d" | "25d" | "pixel"), classic-mode living strip visibility, and pinned IDs.
+// preferred office render style ("25d" | "pixel"), classic-mode living strip visibility, and pinned IDs.
 // Reuses groupMapUserKey so preferences isolate cleanly per logged-in account.
 
 import { groupMapUserKey } from "./group-map-pref.js";
@@ -7,12 +7,11 @@ import { groupMapUserKey } from "./group-map-pref.js";
 export const DEFAULT_GROUP_STAGE_MODE = "town";
 export const GROUP_STAGE_MODES = Object.freeze(["town", "classic"]);
 export const GROUP_STAGE_PREF_PREFIX = "vega:group-stage-mode:";
-export const DEFAULT_OFFICE_STYLE = "3d";
-export const OFFICE_STYLES = Object.freeze(["3d", "25d", "pixel"]);
+export const DEFAULT_OFFICE_STYLE = "25d";
+export const OFFICE_STYLES = Object.freeze(["25d", "pixel"]);
 export const OFFICE_STYLE_PREF_PREFIX = "vega:office-style:";
 export const TOWN_STRIP_PREF_PREFIX = "vega:town-strip-collapsed:";
 export const TOWN_PINNED_PREF_PREFIX = "vega:town-pinned:";
-export const OFFICE_3D_VIEW_LOCK_PREF_PREFIX = "vega:office-3d-view-lock:";
 
 /**
  * @typedef {{ getItem(key: string): string | null; setItem(key: string, value: string): void }} StorageLike
@@ -212,38 +211,6 @@ export function saveTownStripCollapsed(user, collapsed, storage = defaultStorage
 
 /**
  * @param {unknown} user
- * @param {{ getItem(key: string): string | null } | null} [storage]
- * @returns {boolean}
- */
-export function loadOffice3dViewLocked(user, storage = defaultStorage()) {
-  const userKey = groupMapUserKey(user);
-  if (!userKey || typeof storage?.getItem !== "function") return false;
-  try {
-    return storage.getItem(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}${userKey}`) === "1";
-  } catch {
-    return false;
-  }
-}
-
-/**
- * @param {unknown} user
- * @param {boolean} locked
- * @param {{ setItem(key: string, value: string): void } | null} [storage]
- * @returns {boolean}
- */
-export function saveOffice3dViewLocked(user, locked, storage = defaultStorage()) {
-  const userKey = groupMapUserKey(user);
-  if (!userKey || typeof storage?.setItem !== "function") return false;
-  try {
-    storage.setItem(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}${userKey}`, locked ? "1" : "0");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * @param {unknown} user
  * @param {string} groupId
  * @param {{ getItem(key: string): string | null } | null} [storage]
  * @returns {string[]}
@@ -281,11 +248,11 @@ export function saveTownPinnedIds(user, groupId, ids, storage = defaultStorage()
 
 /**
  * @param {unknown} style
- * @param {"3d" | "25d" | "pixel" | null} [fallback]
- * @returns {"3d" | "25d" | "pixel" | null}
+ * @param {"25d" | "pixel" | null} [fallback]
+ * @returns {"25d" | "pixel" | null}
  */
 export function normalizeOfficeStyle(style, fallback = DEFAULT_OFFICE_STYLE) {
-  return style === "3d" || style === "25d" || style === "pixel" ? style : fallback;
+  return style === "25d" || style === "pixel" ? style : fallback;
 }
 
 /** @param {unknown} user */
@@ -297,13 +264,13 @@ export function officeStylePrefKey(user) {
 /**
  * @param {unknown} user
  * @param {{ getItem(key: string): string | null } | null} [storage]
- * @returns {"3d" | "25d" | "pixel"}
+ * @returns {"25d" | "pixel"}
  */
 export function loadOfficeStyle(user, storage = defaultStorage()) {
   const key = officeStylePrefKey(user);
   if (!key || typeof storage?.getItem !== "function") return DEFAULT_OFFICE_STYLE;
   try {
-    return /** @type {"3d" | "25d" | "pixel"} */ (
+    return /** @type {"25d" | "pixel"} */ (
       normalizeOfficeStyle(storage.getItem(key), DEFAULT_OFFICE_STYLE)
     );
   } catch {
@@ -330,7 +297,7 @@ export function saveOfficeStyle(user, style, storage = defaultStorage()) {
 }
 
 /**
- * Per-user controller for office render engine preference ("3d" | "25d" | "pixel").
+ * Per-user controller for office render engine preference ("25d" | "pixel").
  * Mirrors createGroupStageModeController so anonymous -> logged-in transitions stay lossless.
  *
  * @param {unknown} [initialUser]
@@ -344,13 +311,13 @@ export function createOfficeStyleController(initialUser = null, options = {}) {
   };
 
   let currentUserKey = groupMapUserKey(initialUser);
-  /** @type {"3d" | "25d" | "pixel"} */
+  /** @type {"25d" | "pixel"} */
   let currentStyle = currentUserKey
     ? loadOfficeStyle(currentUserKey, resolveStorage())
     : DEFAULT_OFFICE_STYLE;
-  /** @type {"3d" | "25d" | "pixel" | null} */
+  /** @type {"25d" | "pixel" | null} */
   let pendingAnonymousStyle = null;
-  /** @type {{ userKey: string; style: "3d" | "25d" | "pixel" } | null} */
+  /** @type {{ userKey: string; style: "25d" | "pixel" } | null} */
   let unsavedExplicitStyle = null;
 
   /** @param {unknown} user */

@@ -1,5 +1,5 @@
 // Shared deterministic A+B hybrid outer-office placement & wall-style planner.
-// Pure ESM with zero DOM or Three.js dependencies so 2.5D, 3D, and Node tests share identical logic.
+// Pure ESM with zero DOM dependencies so 2.5D and Node tests share identical logic.
 
 export const OUTER_PLACEMENT_MODES = Object.freeze(["interior", "north_edge", "nw_corner"]);
 

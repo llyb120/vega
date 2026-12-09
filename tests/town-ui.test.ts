@@ -92,29 +92,37 @@ test("town-stage-pref defaults to 'town', isolates per user, and persists strip/
   assert.deepEqual(loadTownPinnedIds({ id: "u1" }, "g2", storage), []);
 });
 
-test("town-stage-pref officeStyle defaults to '3d', validates 3d|25d|pixel, and isolates per user", () => {
+test("town-stage-pref officeStyle defaults to '25d', validates 25d|pixel, migrates legacy '3d', and isolates per user", () => {
   const storage = createMemoryStorage();
-  assert.equal(DEFAULT_OFFICE_STYLE, "3d");
-  assert.deepEqual([...OFFICE_STYLES], ["3d", "25d", "pixel"]);
-  assert.equal(normalizeOfficeStyle("3d"), "3d");
+  assert.equal(DEFAULT_OFFICE_STYLE, "25d");
+  assert.deepEqual([...OFFICE_STYLES], ["25d", "pixel"]);
   assert.equal(normalizeOfficeStyle("25d"), "25d");
   assert.equal(normalizeOfficeStyle("pixel"), "pixel");
-  assert.equal(normalizeOfficeStyle("iso"), "3d");
+  assert.equal(normalizeOfficeStyle("3d"), "25d");
+  assert.equal(normalizeOfficeStyle("3d", null), null);
+  assert.equal(normalizeOfficeStyle("iso"), "25d");
   assert.equal(normalizeOfficeStyle("iso", null), null);
+
+  // Legacy saved "3d" preference transparently migrates to default "25d"
+  storage.setItem(`${OFFICE_STYLE_PREF_PREFIX}u_legacy`, "3d");
+  assert.equal(loadOfficeStyle({ id: "u_legacy" }, storage), "25d");
 
   // Anonymous selection flushes cleanly when user logs in
   const anonCtrl = createOfficeStyleController(null, { storage });
-  assert.equal(anonCtrl.getStyle(), "3d");
+  assert.equal(anonCtrl.getStyle(), "25d");
   assert.equal(anonCtrl.selectStyle("pixel"), "pixel");
   assert.equal(anonCtrl.syncUser({ id: "u1" }), "pixel");
   assert.equal(storage.getItem(`${OFFICE_STYLE_PREF_PREFIX}u1`), "pixel");
 
-  // Other user defaults to 3d without inheriting u1's pixel style
-  assert.equal(anonCtrl.syncUser({ id: "u2" }), "3d");
-  assert.equal(loadOfficeStyle({ id: "u2" }, storage), "3d");
-  assert.equal(saveOfficeStyle({ id: "u2" }, "25d", storage), true);
+  // Other user defaults to 25d without inheriting u1's pixel style
+  assert.equal(anonCtrl.syncUser({ id: "u2" }), "25d");
   assert.equal(loadOfficeStyle({ id: "u2" }, storage), "25d");
+  assert.equal(saveOfficeStyle({ id: "u2" }, "pixel", storage), true);
+  assert.equal(loadOfficeStyle({ id: "u2" }, storage), "pixel");
+  assert.equal(saveOfficeStyle({ id: "u2" }, "3d", storage), false);
   assert.equal(saveOfficeStyle({ id: "u2" }, "bogus", storage), false);
+  assert.equal(anonCtrl.syncGroup({ id: "u2" }), "pixel");
+  assert.equal(saveOfficeStyle({ id: "u2" }, "25d", storage), true);
   assert.equal(anonCtrl.syncGroup({ id: "u2" }), "25d");
   assert.equal(anonCtrl.syncUser({ id: "u1" }), "pixel");
 });
@@ -248,7 +256,7 @@ test("Decluttered TOWN_MAP layout keeps all 9 zones & slots BFS-reachable with t
   }
 });
 
-test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed, and modern glass contracts", () => {
+test("Unified 2-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed, and modern glass contracts", () => {
   const components = [
     "web/src/GroupPixelTown.vue",
     "web/src/TownMapModal.vue",
@@ -276,15 +284,13 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   }
 
   const pixelTown = readFileSync("web/src/GroupPixelTown.vue", "utf8");
-  // Unified 3-engine lazy dynamic imports & WebGL fallback (zero static Three.js import!)
-  assert.match(pixelTown, /await import\("\.\/office-engine-3d\.js"\)/, "must lazy-load 3D WebGL engine");
-  assert.match(pixelTown, /isWebGLAvailable/, "must check WebGL availability with fallback to 25d");
+  // Unified 2-engine lazy dynamic imports (3D WebGL engine completely removed)
+  assert.doesNotMatch(pixelTown, /office-engine-3d/, "must not reference removed 3D WebGL engine");
+  assert.doesNotMatch(pixelTown, /isWebGLAvailable|stageHost3d|view3dLocked/, "must not retain 3D host or WebGL fallback state");
   assert.match(pixelTown, /await import\("\.\/office-engine-25d\.js"\)/, "must lazy-load 2.5D vector engine");
   assert.match(pixelTown, /await import\("\.\/office-engine-pixel\.js"\)/, "must lazy-load flat pixel engine");
-  assert.doesNotMatch(pixelTown, /^import\s+.*from\s+["']\.\/office-engine-3d\.js["']/m, "must never statically import 3D engine");
   assert.doesNotMatch(pixelTown, /createTownEngine\(/, "old medieval town-engine.js must be replaced");
-  // Dedicated 3D div host vs 2.5D/pixel canvas + monotonic async mount token
-  assert.match(pixelTown, /ref="stageHost3d"/, "must mount 3D engine on dedicated div host");
+  // Dedicated 2.5D/pixel canvas + monotonic async mount token
   assert.match(pixelTown, /ref="stageCanvas"/, "must mount 2.5D and pixel engines on dedicated canvas");
   assert.match(pixelTown, /const token = \+\+mountToken;/, "must cancel stale async engine mounts via monotonic token");
   // Immutable deterministic per-group layout (seed locked to 0, zero reroll button!)
@@ -368,11 +374,7 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(mapModal, /@select-task=/);
   assert.match(mapModal, /@select-bot=/);
 
-  const engine3d = readFileSync("web/src/office-engine-3d.js", "utf8");
-  assert.match(engine3d, /clockApi\.update\(10\.5\);/, "3D wall clock canvas must render initial face before first RAF interval");
-  assert.match(engine3d, /sampleLightingTarget\(townHour, weather, themeColors, out, darkUi = false\)/, "3D lighting must accept ink-dark darkUi flag");
-  assert.match(engine3d, /const overlapsAny = \(/, "3D speech bubbles must run pairwise multi-line anti-overlap");
-  for (const ep of ["web/src/office-engine-3d.js", "web/src/office-engine-25d.js", "web/src/office-engine-pixel.js"]) {
+  for (const ep of ["web/src/office-engine-25d.js", "web/src/office-engine-pixel.js"]) {
     const esrc = readFileSync(ep, "utf8");
     assert.match(esrc, /restoreCamera\s*\(/, `${ep} must expose restoreCamera`);
     assert.match(esrc, /onSelectEmpty\?\.\(\)/, `${ep} must emit onSelectEmpty on empty floor click`);
@@ -440,7 +442,7 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(groupChat, /emit\("town-subscribe"/);
 
   const viteConfig = readFileSync("web/vite.config.js", "utf8");
-  assert.match(viteConfig, /return "office-3d";/);
+  assert.doesNotMatch(viteConfig, /office-3d/);
   assert.match(viteConfig, /return "pixel-town";/);
 });
 
@@ -525,7 +527,6 @@ test("Real group name propagation on frame 0 with zero hardcoded '织星工作�
     "web/src/TownTrophyModal.vue",
     "web/src/GroupChat.vue",
     "web/src/town-ui.js",
-    "web/src/office-engine-3d.js",
     "web/src/office-engine-25d.js",
     "web/src/office-engine-pixel.js",
   ];
@@ -567,12 +568,9 @@ test("Real group name propagation on frame 0 with zero hardcoded '织星工作�
   assert.match(drawer, /groupName:\s*\{\s*type:\s*String/, "TownNpcDrawer must accept groupName prop");
   assert.match(drawer, /props\.groupName \|\| props\.group\?\.name \|\| "办公区"/, "TownNpcDrawer activeZoneLabel must fall back to groupName or '办公区'");
 
-  for (const ep of ["web/src/office-engine-3d.js", "web/src/office-engine-25d.js", "web/src/office-engine-pixel.js"]) {
+  for (const ep of ["web/src/office-engine-25d.js", "web/src/office-engine-pixel.js"]) {
     const esrc = readFileSync(ep, "utf8");
     assert.doesNotMatch(esrc, /groupName:\s*"(?:现代工作室|织星工作室|工作室)"/, `${ep} must not hardcode studio fallback in townState.groupName`);
     assert.match(esrc, /setGroupName\s*\(/, `${ep} must expose setGroupName(name)`);
   }
-  const engine3d = readFileSync("web/src/office-engine-3d.js", "utf8");
-  assert.doesNotMatch(engine3d, /townState\.groupName \|\| "现代工作室"/, "3D whiteboard title must not fall back to '现代工作室'");
-  assert.match(engine3d, /townState\.groupName \? `\$\{townState\.groupName\} · 群星图` : "群星图"/, "3D whiteboard must display real groupName when available");
 });

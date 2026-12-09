@@ -10,11 +10,6 @@ import {
   getOuterWallStyle,
   resolveOuterPlacement,
 } from "../web/src/office-outer-plan.js";
-import {
-  OFFICE_3D_VIEW_LOCK_PREF_PREFIX,
-  loadOffice3dViewLocked,
-  saveOffice3dViewLocked,
-} from "../web/src/town-stage-pref.js";
 import { createMapCamera } from "../web/src/use-map-camera.js";
 import { createOfficeEngine25D } from "../web/src/office-engine-25d.js";
 import { createOfficeEnginePixel } from "../web/src/office-engine-pixel.js";
@@ -652,54 +647,7 @@ test("createMapCamera enablePan: false blocks drag & inertia while preserving on
 });
 
 // ---------------------------------------------------------------------------
-// 4. town-stage-pref.js 3D view lock persistence tests
-// ---------------------------------------------------------------------------
-
-test("loadOffice3dViewLocked / saveOffice3dViewLocked defaults false, isolates per user, and handles errors safely", () => {
-  assert.equal(OFFICE_3D_VIEW_LOCK_PREF_PREFIX, "vega:office-3d-view-lock:");
-
-  const store = new Map<string, string>();
-  const storage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => {
-      store.set(k, v);
-    },
-  };
-
-  const userA = { id: "u_alice", username: "alice" };
-  const userB = { id: "u_bob", username: "bob" };
-
-  // Defaults to false
-  assert.equal(loadOffice3dViewLocked(userA, storage), false);
-  assert.equal(loadOffice3dViewLocked(null, storage), false);
-  assert.equal(saveOffice3dViewLocked(null, true, storage), false);
-
-  // Persist true -> isolated per user
-  assert.equal(saveOffice3dViewLocked(userA, true, storage), true);
-  assert.equal(loadOffice3dViewLocked(userA, storage), true);
-  assert.equal(loadOffice3dViewLocked(userB, storage), false);
-  assert.equal(store.get(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}u_alice`), "1");
-
-  // Toggle back to false
-  assert.equal(saveOffice3dViewLocked(userA, false, storage), true);
-  assert.equal(loadOffice3dViewLocked(userA, storage), false);
-  assert.equal(store.get(`${OFFICE_3D_VIEW_LOCK_PREF_PREFIX}u_alice`), "0");
-
-  // Throwing storage fails gracefully
-  const broken = {
-    getItem() {
-      throw new Error("denied");
-    },
-    setItem() {
-      throw new Error("quota");
-    },
-  };
-  assert.equal(loadOffice3dViewLocked(userA, broken), false);
-  assert.equal(saveOffice3dViewLocked(userA, true, broken), false);
-});
-
-// ---------------------------------------------------------------------------
-// 5. Mobile viewport insets, touch threshold / pointercancel, double-tap & adaptive pan
+// 4. Mobile viewport insets, touch threshold / pointercancel, double-tap & adaptive pan
 // ---------------------------------------------------------------------------
 
 test("createMapCamera getViewportInsets centers Pixel vertically above bottom sheet and preserves 2.5D zero void", () => {

@@ -22,19 +22,15 @@ import {
   OFFICE_FLOOR_BOUNDS,
   OFFICE_ROWS,
   OFFICE_THEME_IDS,
-  floorGridTo3D,
   floorGridToIso,
   generateOfficeLayout,
   getInteractiveZoneAt,
   getOfficeRenderContractSpec,
   gridToPixel,
-  gridToWorld3D,
   hashString,
   isoToFloorGrid,
   pickNextDistinctLayoutSeed,
   pixelToGrid,
-  world3DToFloorGrid,
-  world3DToGrid,
   type OfficeArchetypeId,
   type OfficeGridRect,
   type OfficeLayout,
@@ -424,28 +420,7 @@ test("all 4 archetypes × 4 themes × deskCounts (4, 6, 8, 10, 12) have cozy bed
   }
 });
 
-test("coordinate mappers, interactive zones, render contract spec, and Vite office-3d chunking", () => {
-  // 3D full bounds anchored on main 38×24 office [-9.5, 9.5] × [-6, 6] + linear east-wing extrapolation (no clamping!)
-  assert.deepEqual(gridToWorld3D(0, 0), { x: -9.5, z: -6 });
-  assert.deepEqual(gridToWorld3D(38, 24), { x: 9.5, z: 6 });
-  assert.deepEqual(gridToWorld3D(46, 12), { x: 13.5, z: 0 });
-  assert.deepEqual(world3DToGrid(0, 0), { gx: 19, gy: 12 });
-  assert.deepEqual(world3DToGrid(13.5, 0), { gx: 46, gy: 12 });
-
-  // 3D centered floor bounds round-trip + east-wing linear extrapolation (gx=37 flush at x=9.0, gx=46 -> x=13.5)
-  const f3 = floorGridTo3D(19, 13.5);
-  assert.deepEqual(f3, { x: 0, z: 0 });
-  const back3 = world3DToFloorGrid(f3.x, f3.z);
-  assert.equal(Math.abs(back3.gx - 19) < 1e-9, true);
-  assert.equal(Math.abs(back3.gy - 13.5) < 1e-9, true);
-  assert.deepEqual(floorGridTo3D(37, 5), { x: 9, z: -5.1 });
-  const annex3 = floorGridTo3D(41.5, 9);
-  assert.equal(Math.abs(annex3.x - 11.25) < 1e-9, true);
-  assert.equal(Math.abs(annex3.z - -2.7) < 1e-9, true);
-  const backAnnex3 = world3DToFloorGrid(annex3.x, annex3.z);
-  assert.equal(Math.abs(backAnnex3.gx - 41.5) < 1e-9, true);
-  assert.equal(Math.abs(backAnnex3.gy - 9) < 1e-9, true);
-
+test("coordinate mappers, interactive zones, render contract spec, and Vite town chunking", () => {
   // 2.5D iso round-trip + east-wing linear extrapolation (gx=37 flush at ix=18.0, gx=46 -> ix=22.5)
   const iso = floorGridToIso(19, 13.5, 18, 12);
   assert.equal(Math.abs(iso.ix - 9) < 1e-9, true);
@@ -491,15 +466,16 @@ test("coordinate mappers, interactive zones, render contract spec, and Vite offi
   assert.equal(bedHit?.zone, "bedroom");
 
   const contract = getOfficeRenderContractSpec();
+  assert.deepEqual([...OFFICE_ENGINE_STYLES], ["25d", "pixel"]);
   assert.deepEqual(contract.styles, OFFICE_ENGINE_STYLES);
   assert.ok(contract.requiredMethods.includes("setLayout"));
   assert.ok(contract.requiredMethods.includes("flyToPreset"));
   assert.ok(contract.requiredMethods.includes("applySnapshot"));
 
-  // Vite lazy chunking check for three / office-3d
+  // Vite chunking check (no three / office-3d chunk; pixel-town stays chunked)
   const viteConfig = readFileSync("web/vite.config.js", "utf8");
-  assert.match(viteConfig, /\/node_modules\/three\//);
-  assert.match(viteConfig, /return "office-3d";/);
+  assert.doesNotMatch(viteConfig, /\/node_modules\/three\//);
+  assert.doesNotMatch(viteConfig, /office-3d/);
   assert.match(viteConfig, /return "pixel-town";/);
 });
 
