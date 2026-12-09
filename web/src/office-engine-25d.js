@@ -54,6 +54,8 @@ import {
   collectMangaSceneProps25D,
   drawMangaProp25D,
   drawMangaZoneRugs25D,
+  getDepthPerspectiveScale25D,
+  getDeskPerspectiveOffsetX25D,
   getMangaBedAnchors25D,
   getMangaInteractivePropBounds25D,
   getMangaTrophyHitPoints25D,
@@ -1537,13 +1539,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (stripMode) {
       return clamp(h / 320, 0.42, 1.15);
     }
-    const padX = Math.min(44, Math.max(16, w * 0.028));
-    const padY = Math.min(52, Math.max(18, h * 0.042));
+    const padX = Math.min(24, Math.max(8, w * 0.014));
+    const padY = Math.min(28, Math.max(10, h * 0.022));
     const availW = Math.max(120, w - padX);
     const availH = Math.max(80, h - padY);
     const coreScale = Math.min(availW / DIORAMA_BOUNDS.width, availH / DIORAMA_BOUNDS.height);
     const coverMin = computeCoverMinScale(rect);
-    return clamp(Math.max(coverMin, coreScale * 0.98), coverMin, Math.max(2.2, coverMin));
+    return clamp(Math.max(coverMin, coreScale * 1.035), coverMin, Math.max(2.2, coverMin));
   }
 
   function syncCameraScaleLimits(rect) {
@@ -1657,6 +1659,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         a.path.length = 0;
         a.pathIdx = 0;
         a.moving = false;
+        a.isActuallyMoving = false;
         a.running = false;
       }
     }
@@ -2048,6 +2051,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         path: [],
         pathIdx: 0,
         moving: false,
+        isActuallyMoving: false,
         running: false,
         yieldUntilMs: 0,
         isAmbientRoaming: false,
@@ -2285,6 +2289,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       actor.path.length = 0;
       actor.pathIdx = 0;
       actor.moving = false;
+      actor.isActuallyMoving = false;
       actor.dir = rec.facing || actor.dir;
       actor.face = dirToCompatFace(actor.dir);
       return;
@@ -2296,6 +2301,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     });
     actor.pathIdx = 0;
     actor.moving = actor.path.length > 0;
+    actor.isActuallyMoving = actor.moving;
   }
 
   function commandActorToReservation(actor, rec, run = false) {
@@ -2316,6 +2322,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     });
     actor.pathIdx = 0;
     actor.moving = actor.path.length > 0;
+    actor.isActuallyMoving = actor.moving;
   }
 
   function countRealCitizens() {
@@ -2913,8 +2920,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
       if (a.waveTimer > 0) a.waveTimer = Math.max(0, a.waveTimer - dt);
       if (a.wakeBounceTimer > 0) a.wakeBounceTimer = Math.max(0, a.wakeBounceTimer - dt);
-      a.typingPhase += dt * (a.activity === "work_desk" && !a.moving ? 9.5 : 3.0);
+      a.typingPhase += dt * (a.activity === "work_desk" && !a.moving ? 2.2 : 1.4);
       if (a.zone === "tavern" && !a.moving) barActive = true;
+
+      a.isActuallyMoving = false;
+      if (a.moving && (!a.path || a.pathIdx >= a.path.length)) {
+        a.moving = false;
+        a.running = false;
+      }
 
       if (a.moving && a.pathIdx < a.path.length) {
         if (nowMs >= a.yieldUntilMs) {
@@ -2935,6 +2948,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
             }
             if (a.pathIdx >= a.path.length) {
               a.moving = false;
+              a.isActuallyMoving = false;
               a.running = false;
               if (a.kind === "employee" && a.isAmbientRoaming) {
                 a.isAmbientRoaming = false;
@@ -2948,10 +2962,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
               } else if (a.activity === "work_desk") {
                 a.carryCup = false;
               }
+            } else if (dist > 1e-4) {
+              a.isActuallyMoving = true;
+              a.walkCycle += dt * (a.running ? 14.0 : 9.6);
             }
           } else {
             a.x += (dx / dist) * step;
             a.y += (dy / dist) * step;
+            a.isActuallyMoving = true;
             a.walkCycle += dt * (a.running ? 14.0 : 9.6);
             a.dir = dirFromDelta(dx, dy, a.dir);
             a.face = dirToCompatFace(a.dir);
@@ -2999,9 +3017,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
                 }
               }
               if (chosenSlotObj && chosenSlotId) {
+                const nextPatrolAct = chosenSlotObj.seated
+                  ? (chosenSlotObj.activityHint || "sit_coffee")
+                  : (a.id === "resident:tavern_keeper" ? "idle" : (def.defaultActivity || "stroll"));
+                a.activity = nextPatrolAct;
                 commandActorToZone(a, chosenSlotObj.zone, {
                   preferredSlotId: chosenSlotId,
-                  activity: def.defaultActivity || "stroll",
+                  activity: nextPatrolAct,
                   run: false,
                 });
               }
@@ -3301,14 +3323,20 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function getActorSeatKind(a) {
-    if (a.moving) return "walk";
+    if (a.moving) return a.isActuallyMoving ? "walk" : "stand";
+    if (a.reservation?.overflow) return "stand";
     const slotId = a.slotId || "";
+    const slot = slotId ? layout.slots?.[slotId] : null;
+    // Strict seat verification: ONLY sit when physically stationed on a real `seated: true` furniture slot!
+    if (!slot || !slot.seated) return "stand";
+    if (Math.hypot((a.gx || 0) - (slot.tx + 0.5), (a.gy || 0) - (slot.ty + 0.5)) > 0.45) {
+      return "stand";
+    }
     if (slotId.startsWith("workshop_desk_")) return "sit_desk";
     if (slotId === "tavern_seat_1" || slotId === "tavern_seat_2" || slotId === "tavern_seat_3") return "sit_stool";
     if (slotId.startsWith("board_watch_") || slotId.startsWith("meeting_seat_")) return "sit_meet";
     if (slotId === "plaza_spot_1" || slotId === "plaza_spot_2" || slotId === "residence_sleep_1") return "sit_sofa";
     if (slotId === "plaza_spot_3" || slotId === "plaza_spot_4") return "sit_pouf";
-    if (slotId.startsWith("residence_sleep_") && isActorScheduledResting(a)) return "sit_pouf";
     if (slotId === "tavern_seat_4" || slotId === "tavern_lounge_1") {
       return layout.espressoBar?.bistroTable ? "sit_bistro" : "stand";
     }
@@ -3319,17 +3347,36 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (seatKind === "sit_sofa" && layout.lounge?.sofa) {
       const sf = layout.lounge.sofa;
       const gx = clamp(a.gx, sf.gx + 0.55, sf.gx + sf.gw - 0.55);
-      const gy = sf.gy + 1.34;
+      const gy = sf.gy + 1.30;
       gridToWorld25DInto(gx, gy, 0, out);
       return out;
     }
     if (seatKind === "sit_desk") {
-      // Lift seated desk worker ~5px cleanly above chair casters while keeping sortY strictly at chairY + 0.50
-      gridToWorld25DInto(a.gx, a.gy - 0.22, 0, out);
+      // Position back-facing seated worker dead-center on their parallel-aligned desk & ergonomic chair!
+      gridToWorld25DInto(a.gx, a.gy - 0.06, 0, out);
+      out.x += getDeskPerspectiveOffsetX25D(layout, out.x, Math.floor(a.gy || 0));
+      return out;
+    }
+    if (seatKind === "sit_meet" && a.dir === "up") {
+      gridToWorld25DInto(a.gx, a.gy - 0.06, 0, out);
       return out;
     }
     if (seatKind === "sit_stool") {
-      gridToWorld25DInto(a.gx, a.gy - 0.06, 0, out);
+      // Align cleanly onto the bar stool cushion (st.gy + 0.74) strictly in front of the espresso counter
+      gridToWorld25DInto(a.gx, a.gy + 0.14, 0, out);
+      return out;
+    }
+    if (seatKind === "sit_bistro") {
+      gridToWorld25DInto(a.gx, a.gy + 0.06, 0, out);
+      return out;
+    }
+    if (seatKind === "sit_pouf") {
+      gridToWorld25DInto(a.gx, a.gy + 0.04, 0, out);
+      return out;
+    }
+    if (!a.moving && a.slotId === "tavern_bar_1" && !a.reservation?.overflow) {
+      // Stand upright right behind the terrazzo espresso bar counter (waist flush with countertop!)
+      gridToWorld25DInto(a.gx, a.gy + 0.95, 0, out);
       return out;
     }
     gridToWorld25DInto(a.gx, a.gy, 0, out);
@@ -3341,8 +3388,23 @@ export function createOfficeEngine25D(canvas, options = {}) {
       // Locked band (#19): sofa (gy+0.85, sub 1) < sofa actor (gy+1.40, sub 2) < coffee table (ct.gy+0.85, sub 3)
       return ORIGIN_Y + (layout.lounge.sofa.gy + 1.40) * CELL_H;
     }
-    // Desk actor naturally sits at chairY + 0.50 -> strictly between chair seat (+0.38, sub 1) and chair back (+0.56, sub 3)
+    if (seatKind === "sit_stool") {
+      return ORIGIN_Y + (a.gy + 0.14) * CELL_H;
+    }
+    if (seatKind === "sit_bistro") {
+      return ORIGIN_Y + (a.gy + 0.06) * CELL_H;
+    }
+    if (!a.moving && a.slotId === "tavern_bar_1" && !a.reservation?.overflow) {
+      return ORIGIN_Y + (a.gy + 0.95) * CELL_H;
+    }
+    // Desk actor naturally sits at chairY + 0.50 -> strictly between desk (chairY - 0.10, sub 1) and chair_swivel_back (chairY + 0.62, sub 3)
     return ORIGIN_Y + a.gy * CELL_H;
+  }
+
+  function computeActorDepthScale(a, seatKind) {
+    // Strict parallel-orthographic 3/4 projection: uniform 1.0 scale locked to scene props!
+    const depthGy = seatKind === "sit_desk" ? Math.floor(a.gy || 0) : (a.gy || 12);
+    return getDepthPerspectiveScale25D(depthGy);
   }
 
   function drawColleague(a) {
@@ -3350,6 +3412,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     computeActorWorldPos(a, seatKind, ptScratchA);
     const wx = ptScratchA.x;
     const wy = ptScratchA.y;
+    const depthScale = computeActorDepthScale(a, seatKind);
 
     colleagueEnvScratch.baseX = wx;
     colleagueEnvScratch.baseY = wy;
@@ -3357,6 +3420,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     colleagueEnvScratch.wy = wy;
     colleagueEnvScratch.dir = a.dir || "down";
     colleagueEnvScratch.seatKind = seatKind;
+    colleagueEnvScratch.isMoving = Boolean(a.moving && a.isActuallyMoving);
     colleagueEnvScratch.activity = a.activity || "idle";
     colleagueEnvScratch.simTime = simTime;
     colleagueEnvScratch.walkCycle = a.walkCycle || 0;
@@ -3369,19 +3433,19 @@ export function createOfficeEngine25D(canvas, options = {}) {
     colleagueEnvScratch.isPinned = pinnedIds.has(a.id);
     colleagueEnvScratch.isScheduledDoze = !a.moving && isActorScheduledResting(a);
     colleagueEnvScratch.drawFloatingZzz = drawFloatingZzz;
-    colleagueEnvScratch.scale = 1;
+    colleagueEnvScratch.scale = depthScale;
     colleagueEnvScratch.zoom = cam.scale;
     colleagueEnvScratch.nightFactor = lit.nightFactor;
 
     const cy = drawColleague25D(ctx, a, colleagueEnvScratch);
     const effFootY = Number.isFinite(cy) ? cy : wy;
 
-    // Sprite is ~88 world px tall grounded at effFootY -> center at effFootY - 42
-    const scr = worldToScreen(wx, effFootY - 42);
+    // Sprite is ~106-110 * depthScale visual world px tall grounded at effFootY -> center at effFootY - 50 * depthScale
+    const scr = worldToScreen(wx, effFootY - 50 * depthScale);
     a.screenBox.x = scr.x;
     a.screenBox.y = scr.y;
-    a.screenBox.rx = Math.max(16, 22 * cam.scale);
-    a.screenBox.ry = Math.max(26, 42 * cam.scale);
+    a.screenBox.rx = Math.max(18, 26 * depthScale * cam.scale);
+    a.screenBox.ry = Math.max(32, 52 * depthScale * cam.scale);
   }
 
   function drawBedSleeper(a, bed) {
@@ -3417,7 +3481,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     occupyingActorByBedId.clear();
 
     for (const a of actors.values()) {
-      if (!a.moving && a.slotId) occupiedSlotsScratch.add(a.slotId);
+      if (!a.moving && a.slotId && !a.reservation?.overflow) occupiedSlotsScratch.add(a.slotId);
       const restBed = getActorRestingBed(a);
       if (restBed && !occupyingActorByBedId.has(restBed.id)) {
         a.screenBox.x = -9999;
@@ -3476,10 +3540,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
       slot.subLayer = 2;
       slot.wx = ptScratchA.x;
       slot.wy = ptScratchA.y;
-      slot.minX = ptScratchA.x - 56;
-      slot.maxX = ptScratchA.x + 56;
-      slot.minY = ptScratchA.y - 118;
-      slot.maxY = ptScratchA.y + 24;
+      slot.minX = ptScratchA.x - 68;
+      slot.maxX = ptScratchA.x + 68;
+      slot.minY = ptScratchA.y - 144;
+      slot.maxY = ptScratchA.y + 30;
       slot.actor = a;
       slot.bed = null;
       combinedDrawList.push(slot);
@@ -3771,14 +3835,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
     for (const a of actors.values()) {
       const restBed = getActorRestingBed(a);
       let headSc;
+      let actorDepthScale = 1;
       if (restBed) {
         const ba = getMangaBedAnchors25D(restBed);
         headSc = worldToScreen(ba.headX, ba.headY - 22);
       } else {
         const seatKind = getActorSeatKind(a);
         computeActorWorldPos(a, seatKind, ptScratchA);
-        // Crown sits ~86 world px above foot anchor (#16)
-        headSc = worldToScreen(ptScratchA.x, ptScratchA.y - 86);
+        actorDepthScale = computeActorDepthScale(a, seatKind);
+        // Crown sits ~104 * depthScale world px above foot anchor for the upgraded ~106-110px characters
+        headSc = worldToScreen(ptScratchA.x, ptScratchA.y - 104 * actorDepthScale);
       }
       const onScreen = headSc.x >= 18 && headSc.x <= vpW - 18 && headSc.y >= 18 && headSc.y <= vpH - 12;
 
@@ -3800,10 +3866,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
       const b = bubblesByActor.get(a.id);
       if (a.urgent) {
+        // Keep crisp daylight between the downward bubble tail and the world-space [!] pill halo at all zoom levels
+        const urgentLift = Math.max(30, Math.ceil(24 * actorDepthScale * cam.scale + 12));
         bubbleCandidatesScratch.push({
           actor: a,
           anchorX: headSc.x,
-          anchorY: headSc.y - 12,
+          anchorY: headSc.y - urgentLift,
           style: "shout",
           text: b?.text || (a.task?.title ? `需要确认：${a.task.title.slice(0, 12)}` : "需要你确认一下！"),
           emote: "alert",
@@ -3816,7 +3884,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         bubbleCandidatesScratch.push({
           actor: a,
           anchorX: headSc.x,
-          anchorY: headSc.y - 8,
+          anchorY: headSc.y - 10,
           style: b.style,
           text: b.text,
           emote: b.emote,
@@ -4523,7 +4591,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
 
     const fitScale = Math.max(effMin, limits.fitScale);
-    camera.flyTo(DIORAMA_BOUNDS.centerX, DIORAMA_BOUNDS.centerY, fitScale, {
+    camera.flyTo(DIORAMA_BOUNDS.centerX, DIORAMA_BOUNDS.centerY - 10, fitScale, {
       instant: !animate,
       duration: 320,
       minScale: effMin,

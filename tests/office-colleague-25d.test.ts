@@ -13,6 +13,7 @@ import {
   drawLyingColleagueOnBed25D,
   drawTaperedLimbSegment,
   resolveColleaguePalette25D,
+  selectSpriteFrame25D,
 } from "../web/src/office-colleague-25d.js";
 
 const SKIN_HEX: Record<string, string> = {
@@ -598,4 +599,128 @@ test("render performance sanity: 20 colleagues render comfortably under 3ms/fram
     avgFrameMs < 6.0,
     `20-citizen JS render overhead expected < 6ms/frame under mock ctx, got ${avgFrameMs.toFixed(3)}ms`,
   );
+});
+
+test("polish invariants: back-facing calm desk work, zero alert jumping, zero air-sitting, and neutral Col 1 when stationary", () => {
+  const walkImg = { naturalWidth: 640, naturalHeight: 576 };
+  const actionsImg = { naturalWidth: 640, naturalHeight: 384 };
+  const sheets = {
+    walkImg,
+    walkMeta: { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 },
+    actionsImg,
+    actionsMeta: { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 },
+  };
+  const out = { img: null as any, meta: null as any, col: -1, row: -1, mirrorX: 1, isAction: false };
+
+  // (A) + (B): Desk work (`sit_desk`) MUST render back-facing walk Row 2 Col 1 steadily with ZERO frame toggling
+  for (const t of [0.1, 0.35, 0.62, 1.15, 2.8, 5.4]) {
+    const ok = selectSpriteFrame25D(
+      sheets, "up", "work_desk", "sit_desk",
+      false, false, false, false, false, true,
+      0, t * 2.2, t, 0.4, false, out, null,
+    );
+    assert.equal(ok, true);
+    assert.equal(out.img, walkImg, "sit_desk must use walk sheet back-facing sprite");
+    assert.equal(out.row, 2, "sit_desk must use Row 2 (back-facing)");
+    assert.equal(out.col, 1, "sit_desk must lock steadily on Col 1 (zero twitchy toggling)");
+    assert.equal(out.mirrorX, 1);
+    assert.equal(out.isAction, false);
+  }
+
+  // (D): Strict seat-pose gating — NEVER air-sit (actions Row 0) when seatKind === "stand"
+  for (const [act, prop] of [
+    ["work_desk", "servingTray"],
+    ["work_desk", null],
+    ["sit_coffee", null],
+    ["nap", null],
+    ["idle", null],
+    ["stroll", null],
+  ] as const) {
+    const ok = selectSpriteFrame25D(
+      sheets, "down", act, "stand",
+      false, act === "nap", false, false, false, false,
+      3.5, 4.0, 2.5, 0.2, false, out, prop,
+    );
+    assert.equal(ok, true);
+    assert.equal(
+      out.img === actionsImg && out.row === 0,
+      false,
+      `standing (${act}, prop=${prop}) MUST NEVER select seated bent-knee actions Row 0`,
+    );
+    if (out.img === walkImg) {
+      assert.equal(out.col, 1, `stationary standing (${act}) on walk sheet MUST snap to neutral Col 1`);
+    }
+  }
+
+  // Real seated furniture (bar stool / sofa / pouf / bistro) DOES use seated actions Row 0
+  for (const seat of ["sit_stool", "sit_sofa", "sit_pouf", "sit_bistro"] as const) {
+    const ok = selectSpriteFrame25D(
+      sheets, "right", "sit_coffee", seat,
+      false, false, false, false, false, false,
+      0, 0, 1.0, 0, false, out, null,
+    );
+    assert.equal(ok, true);
+    assert.equal(out.img, actionsImg);
+    assert.equal(out.row, 0, `${seat} should use seated actions Row 0`);
+  }
+
+  // (E): Stationary non-walking characters MUST snap to Col 1 (feet together) across all 4 directions
+  for (const [dir, expRow, expMirror] of [
+    ["down", 0, 1],
+    ["right", 1, 1],
+    ["left", 1, -1],
+    ["up", 2, 1],
+  ] as const) {
+    const ok = selectSpriteFrame25D(
+      sheets, dir, "stroll", "stand",
+      false, false, false, false, false, false,
+      1.9, 0, 4.2, 0.3, false, out, null,
+    );
+    assert.equal(ok, true);
+    assert.equal(out.img, walkImg);
+    assert.equal(out.row, expRow);
+    assert.equal(out.col, 1, `stopped ${dir} character must NEVER freeze on stride Col 0/2/3`);
+    assert.equal(out.mirrorX, expMirror);
+  }
+
+  // (C): Urgent / alert_help AND cheer_deliver actors MUST NOT jump vertically (`cy` invariant across simTime!)
+  const { ctx } = createStrictMockCtx(true);
+  const urgentActor = buildActorForRole("doctor", "teal", 9);
+  urgentActor.activity = "alert_help";
+  urgentActor.urgent = true;
+  urgentActor.wakeBounceTimer = 0.35;
+  const alertEnv = {
+    baseX: 300,
+    baseY: 240,
+    seatKind: "stand",
+    isMoving: false,
+    simTime: 0.1,
+    reducedMotion: false,
+    lit: { nightFactor: 0, duskFactor: 0, sunAlpha: 0.25, lampGlow: 0.05, screenGlow: 0.1, interiorWarmLift: 0 },
+    darkUi: false,
+    isSelected: false,
+    isHovered: false,
+    isPinned: false,
+    urgent: true,
+    isScheduledDoze: false,
+    drawFloatingZzz: () => {},
+  };
+  const cy0 = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, urgentActor, alertEnv);
+  for (const t of [0.25, 0.48, 0.91, 1.37, 2.65]) {
+    alertEnv.simTime = t;
+    const cy = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, urgentActor, alertEnv);
+    assert.equal(cy, cy0, `urgent/alert_help cy must remain rock-steady with ZERO vertical jump (t=${t}: ${cy} !== ${cy0})`);
+  }
+
+  const cheerActor = buildActorForRole("astronaut", "sky", 8);
+  cheerActor.activity = "cheer_deliver";
+  cheerActor.urgent = false;
+  cheerActor.wakeBounceTimer = 0.35;
+  const cheerEnv = { ...alertEnv, urgent: false, simTime: 0.1 };
+  const cheerCy0 = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, cheerActor, cheerEnv);
+  for (const t of [0.22, 0.51, 0.87, 1.44, 2.31]) {
+    cheerEnv.simTime = t;
+    const cy = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, cheerActor, cheerEnv);
+    assert.equal(cy, cheerCy0, `cheer_deliver cy must remain calmly grounded with ZERO vertical jump (t=${t}: ${cy} !== ${cheerCy0})`);
+  }
 });

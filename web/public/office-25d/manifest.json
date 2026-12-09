@@ -61,18 +61,23 @@
     },
     "cafe": {
       "src": "/office-25d/scenes/rug_cafe.webp",
-      "width": 520,
-      "height": 212
+      "width": 522,
+      "height": 278
     },
     "lounge": {
       "src": "/office-25d/scenes/rug_lounge.webp",
-      "width": 520,
-      "height": 205
+      "width": 522,
+      "height": 278
     },
     "meeting": {
       "src": "/office-25d/scenes/rug_meeting.webp",
-      "width": 520,
-      "height": 213
+      "width": 522,
+      "height": 277
+    },
+    "workspace": {
+      "src": "/office-25d/scenes/rug_workspace.webp",
+      "width": 522,
+      "height": 278
     }
   },
   "props": {
@@ -92,38 +97,38 @@
     },
     "bed_duvet": {
       "src": "/office-25d/props/bed_duvet.webp",
-      "width": 273,
-      "height": 238,
+      "width": 246,
+      "height": 222,
       "anchorX": 0.5,
-      "anchorY": 0.9832
+      "anchorY": 0.982
     },
     "bed_frame": {
       "src": "/office-25d/props/bed_frame.webp",
-      "width": 235,
-      "height": 328,
+      "width": 227,
+      "height": 317,
       "anchorX": 0.5,
-      "anchorY": 0.9878
+      "anchorY": 0.9874
     },
     "bistro_table": {
       "src": "/office-25d/props/bistro_table.webp",
-      "width": 234,
-      "height": 232,
+      "width": 228,
+      "height": 250,
       "anchorX": 0.5,
-      "anchorY": 0.9828
+      "anchorY": 0.984
     },
     "bookshelf_tall": {
       "src": "/office-25d/props/bookshelf_tall.webp",
-      "width": 205,
-      "height": 336,
+      "width": 210,
+      "height": 315,
       "anchorX": 0.5,
-      "anchorY": 0.9881
+      "anchorY": 0.9873
     },
     "chair_swivel_back": {
       "src": "/office-25d/props/chair_swivel_back.webp",
-      "width": 163,
-      "height": 228,
+      "width": 184,
+      "height": 273,
       "anchorX": 0.5,
-      "anchorY": 0.9825
+      "anchorY": 0.9853
     },
     "chair_swivel_seat": {
       "src": "/office-25d/props/chair_swivel_seat.webp",
@@ -141,38 +146,38 @@
     },
     "coffee_counter": {
       "src": "/office-25d/props/coffee_counter.webp",
-      "width": 392,
-      "height": 261,
+      "width": 341,
+      "height": 262,
       "anchorX": 0.5,
       "anchorY": 0.9847
     },
     "coffee_table": {
       "src": "/office-25d/props/coffee_table.webp",
-      "width": 424,
-      "height": 203,
+      "width": 290,
+      "height": 151,
       "anchorX": 0.5,
-      "anchorY": 0.9803
+      "anchorY": 0.9735
     },
     "desk_coder": {
       "src": "/office-25d/props/desk_coder.webp",
-      "width": 340,
-      "height": 287,
-      "anchorX": 0.5,
-      "anchorY": 0.9861
-    },
-    "desk_cozy": {
-      "src": "/office-25d/props/desk_cozy.webp",
-      "width": 339,
-      "height": 282,
+      "width": 368,
+      "height": 281,
       "anchorX": 0.5,
       "anchorY": 0.9858
     },
+    "desk_cozy": {
+      "src": "/office-25d/props/desk_cozy.webp",
+      "width": 368,
+      "height": 285,
+      "anchorX": 0.5,
+      "anchorY": 0.986
+    },
     "desk_designer": {
       "src": "/office-25d/props/desk_designer.webp",
-      "width": 339,
-      "height": 309,
+      "width": 368,
+      "height": 278,
       "anchorX": 0.5,
-      "anchorY": 0.9871
+      "anchorY": 0.9856
     },
     "filing_cabinet": {
       "src": "/office-25d/props/filing_cabinet.webp",
@@ -197,10 +202,10 @@
     },
     "meeting_table": {
       "src": "/office-25d/props/meeting_table.webp",
-      "width": 428,
-      "height": 214,
+      "width": 364,
+      "height": 222,
       "anchorX": 0.5,
-      "anchorY": 0.9813
+      "anchorY": 0.982
     },
     "nightstand": {
       "src": "/office-25d/props/nightstand.webp",
@@ -260,31 +265,31 @@
     },
     "snack_credenza": {
       "src": "/office-25d/props/snack_credenza.webp",
-      "width": 381,
-      "height": 255,
+      "width": 307,
+      "height": 232,
       "anchorX": 0.5,
-      "anchorY": 0.9843
+      "anchorY": 0.9828
     },
     "sofa_plush_a": {
       "src": "/office-25d/props/sofa_plush_a.webp",
-      "width": 428,
-      "height": 178,
+      "width": 386,
+      "height": 193,
       "anchorX": 0.5,
-      "anchorY": 0.9775
+      "anchorY": 0.9793
     },
     "sofa_plush_b": {
       "src": "/office-25d/props/sofa_plush_b.webp",
-      "width": 428,
-      "height": 235,
+      "width": 289,
+      "height": 193,
       "anchorX": 0.5,
-      "anchorY": 0.983
+      "anchorY": 0.9793
     },
     "sprint_board": {
       "src": "/office-25d/props/sprint_board.webp",
-      "width": 279,
-      "height": 285,
+      "width": 282,
+      "height": 297,
       "anchorX": 0.5,
-      "anchorY": 0.986
+      "anchorY": 0.9865
     },
     "studio_cat_sit": {
       "src": "/office-25d/props/studio_cat_sit.webp",
@@ -302,10 +307,10 @@
     },
     "trophy_shelf": {
       "src": "/office-25d/props/trophy_shelf.webp",
-      "width": 231,
-      "height": 304,
+      "width": 216,
+      "height": 315,
       "anchorX": 0.5,
-      "anchorY": 0.9868
+      "anchorY": 0.9873
     },
     "whiteboard": {
       "src": "/office-25d/props/whiteboard.webp",

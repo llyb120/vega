@@ -3,8 +3,8 @@
     "coffee_counter": {
       "id": "coffee_counter",
       "file": "coffee_counter.webp",
-      "width": 392,
-      "height": 261,
+      "width": 341,
+      "height": 262,
       "anchorX": 0.5,
       "anchorY": 0.9847,
       "pad": 4
@@ -12,19 +12,19 @@
     "snack_credenza": {
       "id": "snack_credenza",
       "file": "snack_credenza.webp",
-      "width": 381,
-      "height": 255,
+      "width": 307,
+      "height": 232,
       "anchorX": 0.5,
-      "anchorY": 0.9843,
+      "anchorY": 0.9828,
       "pad": 4
     },
     "bistro_table": {
       "id": "bistro_table",
       "file": "bistro_table.webp",
-      "width": 234,
-      "height": 232,
+      "width": 228,
+      "height": 250,
       "anchorX": 0.5,
-      "anchorY": 0.9828,
+      "anchorY": 0.984,
       "pad": 4
     },
     "coat_parcel_rack": {
@@ -39,37 +39,37 @@
     "sofa_plush_a": {
       "id": "sofa_plush_a",
       "file": "sofa_plush_a.webp",
-      "width": 428,
-      "height": 178,
+      "width": 386,
+      "height": 193,
       "anchorX": 0.5,
-      "anchorY": 0.9775,
+      "anchorY": 0.9793,
       "pad": 4
     },
     "sofa_plush_b": {
       "id": "sofa_plush_b",
       "file": "sofa_plush_b.webp",
-      "width": 428,
-      "height": 235,
+      "width": 289,
+      "height": 193,
       "anchorX": 0.5,
-      "anchorY": 0.983,
+      "anchorY": 0.9793,
       "pad": 4
     },
     "coffee_table": {
       "id": "coffee_table",
       "file": "coffee_table.webp",
-      "width": 424,
-      "height": 203,
+      "width": 290,
+      "height": 151,
       "anchorX": 0.5,
-      "anchorY": 0.9803,
+      "anchorY": 0.9735,
       "pad": 4
     },
     "meeting_table": {
       "id": "meeting_table",
       "file": "meeting_table.webp",
-      "width": 428,
-      "height": 214,
+      "width": 364,
+      "height": 222,
       "anchorX": 0.5,
-      "anchorY": 0.9813,
+      "anchorY": 0.982,
       "pad": 4
     },
     "plant_monstera": {
@@ -138,10 +138,10 @@
     "chair_swivel_back": {
       "id": "chair_swivel_back",
       "file": "chair_swivel_back.webp",
-      "width": 163,
-      "height": 228,
+      "width": 184,
+      "height": 273,
       "anchorX": 0.5,
-      "anchorY": 0.9825,
+      "anchorY": 0.9853,
       "pad": 4
     },
     "filing_cabinet": {
@@ -183,10 +183,10 @@
     "sprint_board": {
       "id": "sprint_board",
       "file": "sprint_board.webp",
-      "width": 279,
-      "height": 285,
+      "width": 282,
+      "height": 297,
       "anchorX": 0.5,
-      "anchorY": 0.986,
+      "anchorY": 0.9865,
       "pad": 4
     },
     "whiteboard": {
@@ -201,10 +201,10 @@
     "trophy_shelf": {
       "id": "trophy_shelf",
       "file": "trophy_shelf.webp",
-      "width": 231,
-      "height": 304,
+      "width": 216,
+      "height": 315,
       "anchorX": 0.5,
-      "anchorY": 0.9868,
+      "anchorY": 0.9873,
       "pad": 4
     },
     "pouf_a": {
@@ -237,55 +237,55 @@
     "desk_coder": {
       "id": "desk_coder",
       "file": "desk_coder.webp",
-      "width": 340,
-      "height": 287,
+      "width": 368,
+      "height": 281,
       "anchorX": 0.5,
-      "anchorY": 0.9861,
+      "anchorY": 0.9858,
       "pad": 4
     },
     "desk_designer": {
       "id": "desk_designer",
       "file": "desk_designer.webp",
-      "width": 339,
-      "height": 309,
+      "width": 368,
+      "height": 278,
       "anchorX": 0.5,
-      "anchorY": 0.9871,
+      "anchorY": 0.9856,
       "pad": 4
     },
     "desk_cozy": {
       "id": "desk_cozy",
       "file": "desk_cozy.webp",
-      "width": 339,
-      "height": 282,
+      "width": 368,
+      "height": 285,
       "anchorX": 0.5,
-      "anchorY": 0.9858,
+      "anchorY": 0.986,
       "pad": 4
     },
     "bookshelf_tall": {
       "id": "bookshelf_tall",
       "file": "bookshelf_tall.webp",
-      "width": 205,
-      "height": 336,
+      "width": 210,
+      "height": 315,
       "anchorX": 0.5,
-      "anchorY": 0.9881,
+      "anchorY": 0.9873,
       "pad": 4
     },
     "bed_frame": {
       "id": "bed_frame",
       "file": "bed_frame.webp",
-      "width": 235,
-      "height": 328,
+      "width": 227,
+      "height": 317,
       "anchorX": 0.5,
-      "anchorY": 0.9878,
+      "anchorY": 0.9874,
       "pad": 4
     },
     "bed_duvet": {
       "id": "bed_duvet",
       "file": "bed_duvet.webp",
-      "width": 273,
-      "height": 238,
+      "width": 246,
+      "height": 222,
       "anchorX": 0.5,
-      "anchorY": 0.9832,
+      "anchorY": 0.982,
       "pad": 4
     },
     "nightstand": {
