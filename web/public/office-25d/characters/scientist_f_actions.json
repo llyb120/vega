@@ -1,0 +1,129 @@
+{
+  "kind": "spritesheet",
+  "file": "scientist_f_actions.webp",
+  "width": 640,
+  "height": 384,
+  "cols": 4,
+  "rows": 2,
+  "cellW": 160,
+  "cellH": 192,
+  "anchorX": 0.5,
+  "anchorY": 0.9479,
+  "padBottom": 10,
+  "uniformScale": 0.4653,
+  "bg": {
+    "mode": "magenta",
+    "bgRgb": [
+      254.0,
+      1.0,
+      253.0
+    ],
+    "transparentRatio": 0.7579
+  },
+  "segmentation": {
+    "xCuts": [
+      0,
+      336,
+      672,
+      1008,
+      1344
+    ],
+    "yCuts": [
+      0,
+      378,
+      756
+    ],
+    "occupiedCells": 8,
+    "totalCells": 8
+  },
+  "frames": [
+    {
+      "row": 0,
+      "col": 0,
+      "empty": false,
+      "srcW": 157,
+      "srcH": 313,
+      "dstW": 73,
+      "dstH": 146,
+      "offsetX": 43,
+      "offsetY": 36
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "empty": false,
+      "srcW": 153,
+      "srcH": 310,
+      "dstW": 71,
+      "dstH": 144,
+      "offsetX": 44,
+      "offsetY": 38
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "empty": false,
+      "srcW": 152,
+      "srcH": 317,
+      "dstW": 71,
+      "dstH": 148,
+      "offsetX": 45,
+      "offsetY": 34
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "empty": false,
+      "srcW": 152,
+      "srcH": 317,
+      "dstW": 71,
+      "dstH": 148,
+      "offsetX": 46,
+      "offsetY": 34
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "empty": false,
+      "srcW": 181,
+      "srcH": 327,
+      "dstW": 84,
+      "dstH": 152,
+      "offsetX": 41,
+      "offsetY": 30
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "empty": false,
+      "srcW": 156,
+      "srcH": 326,
+      "dstW": 73,
+      "dstH": 152,
+      "offsetX": 43,
+      "offsetY": 30
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "empty": false,
+      "srcW": 205,
+      "srcH": 327,
+      "dstW": 95,
+      "dstH": 152,
+      "offsetX": 33,
+      "offsetY": 30
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "empty": false,
+      "srcW": 189,
+      "srcH": 327,
+      "dstW": 88,
+      "dstH": 152,
+      "offsetX": 33,
+      "offsetY": 30
+    }
+  ]
+}

@@ -1,0 +1,572 @@
+{
+  "version": 1,
+  "projection": {
+    "worldW": 2048,
+    "worldH": 1152,
+    "cellW": 36,
+    "cellH": 34,
+    "elevY": 38,
+    "originX": 196,
+    "originY": 168
+  },
+  "backdrops": {
+    "coastal": {
+      "src": "/office-25d/scenes/backdrop_coastal.webp",
+      "width": 2048,
+      "height": 1152
+    },
+    "kyoto": {
+      "src": "/office-25d/scenes/backdrop_kyoto.webp",
+      "width": 2048,
+      "height": 1152
+    },
+    "loft": {
+      "src": "/office-25d/scenes/backdrop_loft.webp",
+      "width": 2048,
+      "height": 1152
+    },
+    "nordic": {
+      "src": "/office-25d/scenes/backdrop_nordic.webp",
+      "width": 2048,
+      "height": 1152
+    }
+  },
+  "vistas": {
+    "bamboo": {
+      "src": "/office-25d/scenes/vista_bamboo.webp",
+      "width": 1600,
+      "height": 560
+    },
+    "city": {
+      "src": "/office-25d/scenes/vista_city.webp",
+      "width": 1600,
+      "height": 560
+    },
+    "ocean": {
+      "src": "/office-25d/scenes/vista_ocean.webp",
+      "width": 1600,
+      "height": 560
+    },
+    "twilight_city": {
+      "src": "/office-25d/scenes/vista_twilight_city.webp",
+      "width": 1600,
+      "height": 560
+    }
+  },
+  "rugs": {
+    "bedroom": {
+      "src": "/office-25d/scenes/rug_bedroom.webp",
+      "width": 520,
+      "height": 217
+    },
+    "cafe": {
+      "src": "/office-25d/scenes/rug_cafe.webp",
+      "width": 520,
+      "height": 212
+    },
+    "lounge": {
+      "src": "/office-25d/scenes/rug_lounge.webp",
+      "width": 520,
+      "height": 205
+    },
+    "meeting": {
+      "src": "/office-25d/scenes/rug_meeting.webp",
+      "width": 520,
+      "height": 213
+    }
+  },
+  "props": {
+    "bar_stool_a": {
+      "src": "/office-25d/props/bar_stool_a.webp",
+      "width": 139,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825
+    },
+    "bar_stool_b": {
+      "src": "/office-25d/props/bar_stool_b.webp",
+      "width": 135,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825
+    },
+    "bed_duvet": {
+      "src": "/office-25d/props/bed_duvet.webp",
+      "width": 273,
+      "height": 238,
+      "anchorX": 0.5,
+      "anchorY": 0.9832
+    },
+    "bed_frame": {
+      "src": "/office-25d/props/bed_frame.webp",
+      "width": 235,
+      "height": 328,
+      "anchorX": 0.5,
+      "anchorY": 0.9878
+    },
+    "bistro_table": {
+      "src": "/office-25d/props/bistro_table.webp",
+      "width": 234,
+      "height": 232,
+      "anchorX": 0.5,
+      "anchorY": 0.9828
+    },
+    "bookshelf_tall": {
+      "src": "/office-25d/props/bookshelf_tall.webp",
+      "width": 205,
+      "height": 336,
+      "anchorX": 0.5,
+      "anchorY": 0.9881
+    },
+    "chair_swivel_back": {
+      "src": "/office-25d/props/chair_swivel_back.webp",
+      "width": 163,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825
+    },
+    "chair_swivel_seat": {
+      "src": "/office-25d/props/chair_swivel_seat.webp",
+      "width": 187,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825
+    },
+    "coat_parcel_rack": {
+      "src": "/office-25d/props/coat_parcel_rack.webp",
+      "width": 232,
+      "height": 318,
+      "anchorX": 0.5,
+      "anchorY": 0.9874
+    },
+    "coffee_counter": {
+      "src": "/office-25d/props/coffee_counter.webp",
+      "width": 392,
+      "height": 261,
+      "anchorX": 0.5,
+      "anchorY": 0.9847
+    },
+    "coffee_table": {
+      "src": "/office-25d/props/coffee_table.webp",
+      "width": 424,
+      "height": 203,
+      "anchorX": 0.5,
+      "anchorY": 0.9803
+    },
+    "desk_coder": {
+      "src": "/office-25d/props/desk_coder.webp",
+      "width": 340,
+      "height": 287,
+      "anchorX": 0.5,
+      "anchorY": 0.9861
+    },
+    "desk_cozy": {
+      "src": "/office-25d/props/desk_cozy.webp",
+      "width": 339,
+      "height": 282,
+      "anchorX": 0.5,
+      "anchorY": 0.9858
+    },
+    "desk_designer": {
+      "src": "/office-25d/props/desk_designer.webp",
+      "width": 339,
+      "height": 309,
+      "anchorX": 0.5,
+      "anchorY": 0.9871
+    },
+    "filing_cabinet": {
+      "src": "/office-25d/props/filing_cabinet.webp",
+      "width": 120,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825
+    },
+    "floor_lamp": {
+      "src": "/office-25d/props/floor_lamp.webp",
+      "width": 240,
+      "height": 270,
+      "anchorX": 0.5,
+      "anchorY": 0.9852
+    },
+    "meeting_chair": {
+      "src": "/office-25d/props/meeting_chair.webp",
+      "width": 176,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825
+    },
+    "meeting_table": {
+      "src": "/office-25d/props/meeting_table.webp",
+      "width": 428,
+      "height": 214,
+      "anchorX": 0.5,
+      "anchorY": 0.9813
+    },
+    "nightstand": {
+      "src": "/office-25d/props/nightstand.webp",
+      "width": 190,
+      "height": 286,
+      "anchorX": 0.5,
+      "anchorY": 0.986
+    },
+    "pendant_lamp": {
+      "src": "/office-25d/props/pendant_lamp.webp",
+      "width": 143,
+      "height": 252,
+      "anchorX": 0.5,
+      "anchorY": 0.9841
+    },
+    "plant_bamboo": {
+      "src": "/office-25d/props/plant_bamboo.webp",
+      "width": 171,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848
+    },
+    "plant_fiddle": {
+      "src": "/office-25d/props/plant_fiddle.webp",
+      "width": 138,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848
+    },
+    "plant_monstera": {
+      "src": "/office-25d/props/plant_monstera.webp",
+      "width": 219,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848
+    },
+    "plant_olive": {
+      "src": "/office-25d/props/plant_olive.webp",
+      "width": 171,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848
+    },
+    "pouf_a": {
+      "src": "/office-25d/props/pouf_a.webp",
+      "width": 238,
+      "height": 192,
+      "anchorX": 0.5,
+      "anchorY": 0.9792
+    },
+    "pouf_b": {
+      "src": "/office-25d/props/pouf_b.webp",
+      "width": 244,
+      "height": 214,
+      "anchorX": 0.5,
+      "anchorY": 0.9813
+    },
+    "snack_credenza": {
+      "src": "/office-25d/props/snack_credenza.webp",
+      "width": 381,
+      "height": 255,
+      "anchorX": 0.5,
+      "anchorY": 0.9843
+    },
+    "sofa_plush_a": {
+      "src": "/office-25d/props/sofa_plush_a.webp",
+      "width": 428,
+      "height": 178,
+      "anchorX": 0.5,
+      "anchorY": 0.9775
+    },
+    "sofa_plush_b": {
+      "src": "/office-25d/props/sofa_plush_b.webp",
+      "width": 428,
+      "height": 235,
+      "anchorX": 0.5,
+      "anchorY": 0.983
+    },
+    "sprint_board": {
+      "src": "/office-25d/props/sprint_board.webp",
+      "width": 279,
+      "height": 285,
+      "anchorX": 0.5,
+      "anchorY": 0.986
+    },
+    "studio_cat_sit": {
+      "src": "/office-25d/props/studio_cat_sit.webp",
+      "width": 202,
+      "height": 258,
+      "anchorX": 0.5,
+      "anchorY": 0.9845
+    },
+    "studio_cat_sleep": {
+      "src": "/office-25d/props/studio_cat_sleep.webp",
+      "width": 264,
+      "height": 160,
+      "anchorX": 0.5,
+      "anchorY": 0.975
+    },
+    "trophy_shelf": {
+      "src": "/office-25d/props/trophy_shelf.webp",
+      "width": 231,
+      "height": 304,
+      "anchorX": 0.5,
+      "anchorY": 0.9868
+    },
+    "whiteboard": {
+      "src": "/office-25d/props/whiteboard.webp",
+      "width": 282,
+      "height": 295,
+      "anchorX": 0.5,
+      "anchorY": 0.9864
+    }
+  },
+  "characters": {
+    "barista_f": {
+      "actions": {
+        "src": "/office-25d/characters/barista_f_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/barista_f_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "barista_m": {
+      "actions": {
+        "src": "/office-25d/characters/barista_m_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/barista_m_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "coder_m": {
+      "actions": {
+        "src": "/office-25d/characters/coder_m_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/coder_m_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "designer_f": {
+      "actions": {
+        "src": "/office-25d/characters/designer_f_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/designer_f_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "explorer_f": {
+      "actions": {
+        "src": "/office-25d/characters/explorer_f_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/explorer_f_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "maker_m": {
+      "actions": {
+        "src": "/office-25d/characters/maker_m_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/maker_m_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "mentor_f": {
+      "actions": {
+        "src": "/office-25d/characters/mentor_f_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/mentor_f_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "musician_f": {
+      "actions": {
+        "src": "/office-25d/characters/musician_f_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/musician_f_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "resident_maid_f": {
+      "actions": {
+        "src": "/office-25d/characters/resident_maid_f_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/resident_maid_f_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "resident_postman_m": {
+      "actions": {
+        "src": "/office-25d/characters/resident_postman_m_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/resident_postman_m_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "runner_m": {
+      "actions": {
+        "src": "/office-25d/characters/runner_m_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/runner_m_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "scientist_f": {
+      "actions": {
+        "src": "/office-25d/characters/scientist_f_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/scientist_f_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "strategist_m": {
+      "actions": {
+        "src": "/office-25d/characters/strategist_m_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/strategist_m_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    },
+    "tech_m": {
+      "actions": {
+        "src": "/office-25d/characters/tech_m_actions.webp",
+        "cols": 4,
+        "rows": 2,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      },
+      "walk": {
+        "src": "/office-25d/characters/tech_m_walk.webp",
+        "cols": 4,
+        "rows": 3,
+        "cellW": 160,
+        "cellH": 192,
+        "footY": 182
+      }
+    }
+  }
+}

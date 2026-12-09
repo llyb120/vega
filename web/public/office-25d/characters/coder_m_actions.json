@@ -1,0 +1,129 @@
+{
+  "kind": "spritesheet",
+  "file": "coder_m_actions.webp",
+  "width": 640,
+  "height": 384,
+  "cols": 4,
+  "rows": 2,
+  "cellW": 160,
+  "cellH": 192,
+  "anchorX": 0.5,
+  "anchorY": 0.9479,
+  "padBottom": 10,
+  "uniformScale": 0.4486,
+  "bg": {
+    "mode": "magenta",
+    "bgRgb": [
+      253.0,
+      2.0,
+      253.0
+    ],
+    "transparentRatio": 0.7514
+  },
+  "segmentation": {
+    "xCuts": [
+      0,
+      336,
+      672,
+      1008,
+      1344
+    ],
+    "yCuts": [
+      0,
+      378,
+      756
+    ],
+    "occupiedCells": 8,
+    "totalCells": 8
+  },
+  "frames": [
+    {
+      "row": 0,
+      "col": 0,
+      "empty": false,
+      "srcW": 165,
+      "srcH": 332,
+      "dstW": 74,
+      "dstH": 149,
+      "offsetX": 43,
+      "offsetY": 33
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "empty": false,
+      "srcW": 158,
+      "srcH": 330,
+      "dstW": 71,
+      "dstH": 148,
+      "offsetX": 44,
+      "offsetY": 34
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "empty": false,
+      "srcW": 153,
+      "srcH": 332,
+      "dstW": 69,
+      "dstH": 149,
+      "offsetX": 47,
+      "offsetY": 33
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "empty": false,
+      "srcW": 153,
+      "srcH": 332,
+      "dstW": 69,
+      "dstH": 149,
+      "offsetX": 47,
+      "offsetY": 33
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "empty": false,
+      "srcW": 185,
+      "srcH": 338,
+      "dstW": 83,
+      "dstH": 152,
+      "offsetX": 42,
+      "offsetY": 30
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "empty": false,
+      "srcW": 154,
+      "srcH": 337,
+      "dstW": 69,
+      "dstH": 151,
+      "offsetX": 45,
+      "offsetY": 31
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "empty": false,
+      "srcW": 215,
+      "srcH": 335,
+      "dstW": 96,
+      "dstH": 150,
+      "offsetX": 32,
+      "offsetY": 32
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "empty": false,
+      "srcW": 191,
+      "srcH": 337,
+      "dstW": 86,
+      "dstH": 151,
+      "offsetX": 34,
+      "offsetY": 31
+    }
+  ]
+}

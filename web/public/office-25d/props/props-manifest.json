@@ -1,0 +1,310 @@
+{
+  "props": {
+    "coffee_counter": {
+      "id": "coffee_counter",
+      "file": "coffee_counter.webp",
+      "width": 392,
+      "height": 261,
+      "anchorX": 0.5,
+      "anchorY": 0.9847,
+      "pad": 4
+    },
+    "snack_credenza": {
+      "id": "snack_credenza",
+      "file": "snack_credenza.webp",
+      "width": 381,
+      "height": 255,
+      "anchorX": 0.5,
+      "anchorY": 0.9843,
+      "pad": 4
+    },
+    "bistro_table": {
+      "id": "bistro_table",
+      "file": "bistro_table.webp",
+      "width": 234,
+      "height": 232,
+      "anchorX": 0.5,
+      "anchorY": 0.9828,
+      "pad": 4
+    },
+    "coat_parcel_rack": {
+      "id": "coat_parcel_rack",
+      "file": "coat_parcel_rack.webp",
+      "width": 232,
+      "height": 318,
+      "anchorX": 0.5,
+      "anchorY": 0.9874,
+      "pad": 4
+    },
+    "sofa_plush_a": {
+      "id": "sofa_plush_a",
+      "file": "sofa_plush_a.webp",
+      "width": 428,
+      "height": 178,
+      "anchorX": 0.5,
+      "anchorY": 0.9775,
+      "pad": 4
+    },
+    "sofa_plush_b": {
+      "id": "sofa_plush_b",
+      "file": "sofa_plush_b.webp",
+      "width": 428,
+      "height": 235,
+      "anchorX": 0.5,
+      "anchorY": 0.983,
+      "pad": 4
+    },
+    "coffee_table": {
+      "id": "coffee_table",
+      "file": "coffee_table.webp",
+      "width": 424,
+      "height": 203,
+      "anchorX": 0.5,
+      "anchorY": 0.9803,
+      "pad": 4
+    },
+    "meeting_table": {
+      "id": "meeting_table",
+      "file": "meeting_table.webp",
+      "width": 428,
+      "height": 214,
+      "anchorX": 0.5,
+      "anchorY": 0.9813,
+      "pad": 4
+    },
+    "plant_monstera": {
+      "id": "plant_monstera",
+      "file": "plant_monstera.webp",
+      "width": 219,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848,
+      "pad": 4
+    },
+    "plant_fiddle": {
+      "id": "plant_fiddle",
+      "file": "plant_fiddle.webp",
+      "width": 138,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848,
+      "pad": 4
+    },
+    "plant_olive": {
+      "id": "plant_olive",
+      "file": "plant_olive.webp",
+      "width": 171,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848,
+      "pad": 4
+    },
+    "plant_bamboo": {
+      "id": "plant_bamboo",
+      "file": "plant_bamboo.webp",
+      "width": 171,
+      "height": 264,
+      "anchorX": 0.5,
+      "anchorY": 0.9848,
+      "pad": 4
+    },
+    "studio_cat_sleep": {
+      "id": "studio_cat_sleep",
+      "file": "studio_cat_sleep.webp",
+      "width": 264,
+      "height": 160,
+      "anchorX": 0.5,
+      "anchorY": 0.975,
+      "pad": 4
+    },
+    "studio_cat_sit": {
+      "id": "studio_cat_sit",
+      "file": "studio_cat_sit.webp",
+      "width": 202,
+      "height": 258,
+      "anchorX": 0.5,
+      "anchorY": 0.9845,
+      "pad": 4
+    },
+    "chair_swivel_seat": {
+      "id": "chair_swivel_seat",
+      "file": "chair_swivel_seat.webp",
+      "width": 187,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825,
+      "pad": 4
+    },
+    "chair_swivel_back": {
+      "id": "chair_swivel_back",
+      "file": "chair_swivel_back.webp",
+      "width": 163,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825,
+      "pad": 4
+    },
+    "filing_cabinet": {
+      "id": "filing_cabinet",
+      "file": "filing_cabinet.webp",
+      "width": 120,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825,
+      "pad": 4
+    },
+    "bar_stool_a": {
+      "id": "bar_stool_a",
+      "file": "bar_stool_a.webp",
+      "width": 139,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825,
+      "pad": 4
+    },
+    "bar_stool_b": {
+      "id": "bar_stool_b",
+      "file": "bar_stool_b.webp",
+      "width": 135,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825,
+      "pad": 4
+    },
+    "meeting_chair": {
+      "id": "meeting_chair",
+      "file": "meeting_chair.webp",
+      "width": 176,
+      "height": 228,
+      "anchorX": 0.5,
+      "anchorY": 0.9825,
+      "pad": 4
+    },
+    "sprint_board": {
+      "id": "sprint_board",
+      "file": "sprint_board.webp",
+      "width": 279,
+      "height": 285,
+      "anchorX": 0.5,
+      "anchorY": 0.986,
+      "pad": 4
+    },
+    "whiteboard": {
+      "id": "whiteboard",
+      "file": "whiteboard.webp",
+      "width": 282,
+      "height": 295,
+      "anchorX": 0.5,
+      "anchorY": 0.9864,
+      "pad": 4
+    },
+    "trophy_shelf": {
+      "id": "trophy_shelf",
+      "file": "trophy_shelf.webp",
+      "width": 231,
+      "height": 304,
+      "anchorX": 0.5,
+      "anchorY": 0.9868,
+      "pad": 4
+    },
+    "pouf_a": {
+      "id": "pouf_a",
+      "file": "pouf_a.webp",
+      "width": 238,
+      "height": 192,
+      "anchorX": 0.5,
+      "anchorY": 0.9792,
+      "pad": 4
+    },
+    "pouf_b": {
+      "id": "pouf_b",
+      "file": "pouf_b.webp",
+      "width": 244,
+      "height": 214,
+      "anchorX": 0.5,
+      "anchorY": 0.9813,
+      "pad": 4
+    },
+    "floor_lamp": {
+      "id": "floor_lamp",
+      "file": "floor_lamp.webp",
+      "width": 240,
+      "height": 270,
+      "anchorX": 0.5,
+      "anchorY": 0.9852,
+      "pad": 4
+    },
+    "desk_coder": {
+      "id": "desk_coder",
+      "file": "desk_coder.webp",
+      "width": 340,
+      "height": 287,
+      "anchorX": 0.5,
+      "anchorY": 0.9861,
+      "pad": 4
+    },
+    "desk_designer": {
+      "id": "desk_designer",
+      "file": "desk_designer.webp",
+      "width": 339,
+      "height": 309,
+      "anchorX": 0.5,
+      "anchorY": 0.9871,
+      "pad": 4
+    },
+    "desk_cozy": {
+      "id": "desk_cozy",
+      "file": "desk_cozy.webp",
+      "width": 339,
+      "height": 282,
+      "anchorX": 0.5,
+      "anchorY": 0.9858,
+      "pad": 4
+    },
+    "bookshelf_tall": {
+      "id": "bookshelf_tall",
+      "file": "bookshelf_tall.webp",
+      "width": 205,
+      "height": 336,
+      "anchorX": 0.5,
+      "anchorY": 0.9881,
+      "pad": 4
+    },
+    "bed_frame": {
+      "id": "bed_frame",
+      "file": "bed_frame.webp",
+      "width": 235,
+      "height": 328,
+      "anchorX": 0.5,
+      "anchorY": 0.9878,
+      "pad": 4
+    },
+    "bed_duvet": {
+      "id": "bed_duvet",
+      "file": "bed_duvet.webp",
+      "width": 273,
+      "height": 238,
+      "anchorX": 0.5,
+      "anchorY": 0.9832,
+      "pad": 4
+    },
+    "nightstand": {
+      "id": "nightstand",
+      "file": "nightstand.webp",
+      "width": 190,
+      "height": 286,
+      "anchorX": 0.5,
+      "anchorY": 0.986,
+      "pad": 4
+    },
+    "pendant_lamp": {
+      "id": "pendant_lamp",
+      "file": "pendant_lamp.webp",
+      "width": 143,
+      "height": 252,
+      "anchorX": 0.5,
+      "anchorY": 0.9841,
+      "pad": 4
+    }
+  }
+}

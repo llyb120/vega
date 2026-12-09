@@ -1,0 +1,174 @@
+{
+  "kind": "spritesheet",
+  "file": "resident_maid_f_walk.webp",
+  "width": 640,
+  "height": 576,
+  "cols": 4,
+  "rows": 3,
+  "cellW": 160,
+  "cellH": 192,
+  "anchorX": 0.5,
+  "anchorY": 0.9479,
+  "padBottom": 10,
+  "uniformScale": 0.589,
+  "bg": {
+    "mode": "magenta",
+    "bgRgb": [
+      254.0,
+      3.0,
+      253.0
+    ],
+    "transparentRatio": 0.7661
+  },
+  "segmentation": {
+    "xCuts": [
+      0,
+      288,
+      576,
+      864,
+      1152
+    ],
+    "yCuts": [
+      0,
+      288,
+      576,
+      864
+    ],
+    "occupiedCells": 12,
+    "totalCells": 12
+  },
+  "frames": [
+    {
+      "row": 0,
+      "col": 0,
+      "empty": false,
+      "srcW": 127,
+      "srcH": 255,
+      "dstW": 75,
+      "dstH": 150,
+      "offsetX": 43,
+      "offsetY": 32
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "empty": false,
+      "srcW": 125,
+      "srcH": 255,
+      "dstW": 74,
+      "dstH": 150,
+      "offsetX": 43,
+      "offsetY": 32
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "empty": false,
+      "srcW": 127,
+      "srcH": 256,
+      "dstW": 75,
+      "dstH": 151,
+      "offsetX": 43,
+      "offsetY": 31
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "empty": false,
+      "srcW": 127,
+      "srcH": 256,
+      "dstW": 75,
+      "dstH": 151,
+      "offsetX": 43,
+      "offsetY": 31
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "empty": false,
+      "srcW": 121,
+      "srcH": 253,
+      "dstW": 71,
+      "dstH": 149,
+      "offsetX": 45,
+      "offsetY": 33
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "empty": false,
+      "srcW": 118,
+      "srcH": 253,
+      "dstW": 69,
+      "dstH": 149,
+      "offsetX": 45,
+      "offsetY": 33
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "empty": false,
+      "srcW": 120,
+      "srcH": 251,
+      "dstW": 71,
+      "dstH": 148,
+      "offsetX": 45,
+      "offsetY": 34
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "empty": false,
+      "srcW": 118,
+      "srcH": 254,
+      "dstW": 69,
+      "dstH": 150,
+      "offsetX": 45,
+      "offsetY": 32
+    },
+    {
+      "row": 2,
+      "col": 0,
+      "empty": false,
+      "srcW": 121,
+      "srcH": 254,
+      "dstW": 71,
+      "dstH": 150,
+      "offsetX": 45,
+      "offsetY": 32
+    },
+    {
+      "row": 2,
+      "col": 1,
+      "empty": false,
+      "srcW": 120,
+      "srcH": 252,
+      "dstW": 71,
+      "dstH": 148,
+      "offsetX": 45,
+      "offsetY": 34
+    },
+    {
+      "row": 2,
+      "col": 2,
+      "empty": false,
+      "srcW": 120,
+      "srcH": 254,
+      "dstW": 71,
+      "dstH": 150,
+      "offsetX": 45,
+      "offsetY": 32
+    },
+    {
+      "row": 2,
+      "col": 3,
+      "empty": false,
+      "srcW": 119,
+      "srcH": 252,
+      "dstW": 70,
+      "dstH": 148,
+      "offsetX": 45,
+      "offsetY": 34
+    }
+  ]
+}

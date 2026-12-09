@@ -1,0 +1,129 @@
+{
+  "kind": "spritesheet",
+  "file": "resident_maid_f_actions.webp",
+  "width": 640,
+  "height": 384,
+  "cols": 4,
+  "rows": 2,
+  "cellW": 160,
+  "cellH": 192,
+  "anchorX": 0.5,
+  "anchorY": 0.9479,
+  "padBottom": 10,
+  "uniformScale": 0.4355,
+  "bg": {
+    "mode": "magenta",
+    "bgRgb": [
+      253.0,
+      2.0,
+      251.0
+    ],
+    "transparentRatio": 0.731
+  },
+  "segmentation": {
+    "xCuts": [
+      0,
+      336,
+      672,
+      1008,
+      1344
+    ],
+    "yCuts": [
+      0,
+      378,
+      756
+    ],
+    "occupiedCells": 8,
+    "totalCells": 8
+  },
+  "frames": [
+    {
+      "row": 0,
+      "col": 0,
+      "empty": false,
+      "srcW": 168,
+      "srcH": 341,
+      "dstW": 73,
+      "dstH": 149,
+      "offsetX": 44,
+      "offsetY": 33
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "empty": false,
+      "srcW": 168,
+      "srcH": 341,
+      "dstW": 73,
+      "dstH": 149,
+      "offsetX": 44,
+      "offsetY": 33
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "empty": false,
+      "srcW": 153,
+      "srcH": 341,
+      "dstW": 67,
+      "dstH": 149,
+      "offsetX": 48,
+      "offsetY": 33
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "empty": false,
+      "srcW": 153,
+      "srcH": 341,
+      "dstW": 67,
+      "dstH": 149,
+      "offsetX": 48,
+      "offsetY": 33
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "empty": false,
+      "srcW": 180,
+      "srcH": 348,
+      "dstW": 78,
+      "dstH": 152,
+      "offsetX": 43,
+      "offsetY": 30
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "empty": false,
+      "srcW": 146,
+      "srcH": 347,
+      "dstW": 64,
+      "dstH": 151,
+      "offsetX": 47,
+      "offsetY": 31
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "empty": false,
+      "srcW": 218,
+      "srcH": 349,
+      "dstW": 95,
+      "dstH": 152,
+      "offsetX": 33,
+      "offsetY": 30
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "empty": false,
+      "srcW": 202,
+      "srcH": 346,
+      "dstW": 88,
+      "dstH": 151,
+      "offsetX": 34,
+      "offsetY": 31
+    }
+  ]
+}

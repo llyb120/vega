@@ -11,6 +11,15 @@ import {
   resolveOuterPlacement,
 } from "../web/src/office-outer-plan.js";
 import { createMapCamera } from "../web/src/use-map-camera.js";
+import {
+  CORE_FOCUS_RECT,
+  DIORAMA_BOUNDS,
+  OUTER_RENDER_RECT,
+  WORLD_H,
+  WORLD_W,
+  gridToWorld25D,
+  worldToGrid25D,
+} from "../web/src/office-outer-25d.js";
 import { createOfficeEngine25D } from "../web/src/office-engine-25d.js";
 import { createOfficeEnginePixel } from "../web/src/office-engine-pixel.js";
 
@@ -1027,21 +1036,81 @@ test("2.5D & Pixel engines expose setViewportInsets and apply portrait scale & m
       minY: -cam25d.y / cam25d.scale,
       maxY: (844 - cam25d.y) / cam25d.scale,
     };
-    assertZeroVoid(vis25d, OUTER_RECT, "2.5D south NPC bottom-sheet flyToNpc");
-    // Compute exact world Y of gate_dock_1 and verify it projects cleanly at centerY (~230px, well above drawerTop=354px)
+    assertZeroVoid(vis25d, OUTER_RENDER_RECT, "2.5D south NPC bottom-sheet flyToNpc");
+    // Compute exact 3/4 world Y of gate_dock_1 and verify it projects cleanly at centerY (~230px, well above drawerTop=354px)
     const gateSlot = layout.slots.gate_dock_1;
-    const gateIx = ((gateSlot.gx + 0.5 - 1) / 36) * 18;
-    const gateIy = ((gateSlot.gy + 0.5 - 5) / 17) * 12;
-    const gateWy = (gateIx + gateIy) * 17 - 0.55 * 36;
-    const southScrY = cam25d.y + gateWy * cam25d.scale;
+    const gateWp = gridToWorld25D(gateSlot.gx + 0.5, gateSlot.gy + 0.5, 0.9);
+    const southScrY = cam25d.y + gateWp.y * cam25d.scale;
     assert.ok(
       southScrY >= 96 && southScrY <= 260,
-      `2.5D south NPC (wp.y=${gateWy.toFixed(1)}) must project cleanly above 58dvh drawer top (354px), got ${southScrY.toFixed(1)}`,
+      `2.5D south NPC (wp.y=${gateWp.y.toFixed(1)}) must project cleanly above 58dvh drawer top (354px), got ${southScrY.toFixed(1)}`,
     );
     (engine25d as any).setViewportInsets({ top: 0, right: 0, bottom: 0, left: 0 });
     engine25d.destroy();
   } finally {
     if (prevWindow === undefined) delete g.window;
     else g.window = prevWindow;
+  }
+});
+
+test("3/4 manga diorama OUTER_RENDER_RECT (2048x1152), gridToWorld25D/worldToGrid25D round-trip, and zero-void framing", () => {
+  assert.equal(WORLD_W, 2048);
+  assert.equal(WORLD_H, 1152);
+  assert.deepEqual(
+    { minX: OUTER_RENDER_RECT.minX, maxX: OUTER_RENDER_RECT.maxX, minY: OUTER_RENDER_RECT.minY, maxY: OUTER_RENDER_RECT.maxY },
+    { minX: 0, maxX: 2048, minY: 0, maxY: 1152 },
+  );
+  assert.ok(DIORAMA_BOUNDS.minX > OUTER_RENDER_RECT.minX && DIORAMA_BOUNDS.maxX < OUTER_RENDER_RECT.maxX);
+  assert.ok(DIORAMA_BOUNDS.minY > OUTER_RENDER_RECT.minY && DIORAMA_BOUNDS.maxY < OUTER_RENDER_RECT.maxY);
+  assert.ok(CORE_FOCUS_RECT.minX >= DIORAMA_BOUNDS.minX && CORE_FOCUS_RECT.maxX <= DIORAMA_BOUNDS.maxX);
+
+  // Exact gridToWorld25D / worldToGrid25D round-trip across main floor & east bedroom annex
+  for (const [gx, gy] of [
+    [1, 5],
+    [18.5, 13.5],
+    [36, 21],
+    [41.5, 8.5],
+    [45, 12],
+  ]) {
+    const wp = gridToWorld25D(gx, gy, 0);
+    const back = worldToGrid25D(wp.x, wp.y);
+    assert.ok(Math.abs(back.gx - gx) < 1e-9, `gx round-trip mismatch for (${gx},${gy})`);
+    assert.ok(Math.abs(back.gy - gy) < 1e-9, `gy round-trip mismatch for (${gx},${gy})`);
+    const wpElev = gridToWorld25D(gx, gy, 1);
+    assert.equal(wpElev.x, wp.x, "3/4 elevation must shift strictly along Y");
+    assert.ok(wpElev.y < wp.y, "positive elevation must lift upward (-Y)");
+  }
+
+  // Zero-void invariant using the live 2048x1152 OUTER_RENDER_RECT & CORE_FOCUS_RECT across aspect ratios
+  for (const [w, h] of [
+    [1440, 900],
+    [1680, 720],
+    [1024, 768],
+    [390, 844],
+  ]) {
+    const el = createMockViewport(w, h);
+    const camera = createMapCamera({
+      minScale: 0.42,
+      maxScale: 3.4,
+      elasticGive: 0,
+      enforceCoverMinScale: true,
+      getWorldBounds: () => OUTER_RENDER_RECT,
+      getFocusBounds: () => CORE_FOCUS_RECT,
+    });
+    camera.attach(el as any);
+    camera.measureViewportRect();
+    const minS = camera.getEffectiveMinScale();
+    for (const s of [minS, Math.max(minS * 1.5, 1.4), 2.4]) {
+      for (const [tx, ty] of [
+        [-2000, -2000],
+        [4000, -2000],
+        [-2000, 4000],
+        [4000, 4000],
+      ]) {
+        camera.flyTo(tx, ty, s, { instant: true });
+        assertZeroVoid(camera.getVisibleWorldBounds(), OUTER_RENDER_RECT, `3/4 ${w}x${h} s=${s}`);
+      }
+    }
+    camera.destroy();
   }
 });

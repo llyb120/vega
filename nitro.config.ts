@@ -18,6 +18,12 @@ export default defineNitroConfig({
     "/assets/**": {
       headers: { "Cache-Control": "public, max-age=31536000, immutable" },
     },
+    "/office-25d/manifest.json": {
+      headers: { "Cache-Control": "no-cache" },
+    },
+    "/office-25d/**": {
+      headers: { "Cache-Control": "public, max-age=604800, stale-while-revalidate=2592000" },
+    },
     "/clients/**": {
       headers: { "Content-Disposition": "attachment", "Cache-Control": "no-cache" },
     },

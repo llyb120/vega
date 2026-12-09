@@ -1,58 +1,123 @@
-// Procedural A+B Hybrid Oversized 2.5D Modern Office Floorplate & Full-Bleed Exterior Renderer.
-// Supports all 3 placement modes ("interior" | "north_edge" | "nw_corner") × 4 themes × 5 day phases × 13 weathers.
+// 3/4 Front-Angled Manga/Comic Diorama Backdrop, Exterior Window Vistas,
+// Projection Contract & Foreground Atmosphere Renderer for Vega 2.5D Office.
 //
 // Zero-GC 60fps Architecture:
-//   - Pre-bakes the continuous floorplate, active floor (no plinth/shadow), exterior sky-terrace,
-//     extended curtain wall frames, and back interior office wings into a 2×2 tiled offscreen cache
-//     (`backTiles`, each tile <= 2048px w/ 2px bleed padding for seam-free bilinear blitting).
-//   - Pre-bakes foreground low-cutaway (STRICT iz <= 0.45) interior wings (South, East, SE L-notch)
-//     into a separate 2×1 tiled offscreen cache (`frontTiles`) drawn AFTER active live entities.
-//   - Zero outer entities ever enter `office-engine-25d.js`'s live `entityPool` topological sort!
-//   - Returns world-space `nightGlows` for culled additive warm/monitor lamp pools at dusk/night.
+//   - Locked 2048×1152 full-bleed 16:9 manga world space (0° yaw, ~32° pitch 3/4 view).
+//   - Composites AI-illustrated theme backdrops (`getOffice25DBackdrop`) + exterior window
+//     panoramas (`getOffice25DVista`) with automatic transparent-window detection.
+//   - Provides a lush pre-baked hand-inked manga architectural fallback while assets load
+//     or in headless Node tests.
+//   - Renders all 5 day phases (dawn/day/dusk/evening/night) × 13 weather states, sunlit
+//     floor shafts, live analog wall clock, dynamic group studio sign, south cutaway rim,
+//     hanging brass pendants, drifting dust motes, and pre-baked additive lamp glow pools.
+//   - STRICT PERFORMANCE RULE: Zero `ctx.shadowBlur`, zero per-frame gradient allocations,
+//     zero per-frame array/object churn in hot draw loops.
 
-export const ISO_COLS = 18;
-export const ISO_ROWS = 12;
-export const TILE_W = 68;
-export const TILE_H = 34;
-export const ELEV = 36;
-export const WALL_H = 3.85;
-export const INT_WALL_H = 2.95;
-
-// World-cropped 1840×1200 outer canvas centered on active studio (178, 194)
-export const OUTER_RENDER_RECT = Object.freeze({
-  minX: -742,
-  maxX: 1098,
-  minY: -406,
-  maxY: 794,
-  width: 1840,
-  height: 1200,
-  centerX: 178,
-  centerY: 194,
-});
-
-// Tight camera-center pan focus bounds keeping camera anchored on active studio while clearing drawers
-export const CORE_FOCUS_RECT = Object.freeze({
-  minX: -340,
-  maxX: 730,
-  minY: -80,
-  maxY: 480,
-});
-
-// Foreground cutaway cache rect (lower portion where iy >= 12 || ix >= 18)
-const FRONT_CACHE_RECT = Object.freeze({
-  minX: -742,
-  maxX: 1098,
-  minY: 0,
-  maxY: 794,
-  width: 1840,
-  height: 794,
-});
-
-const TILE_BLEED = 2; // World-px bleed on each offscreen tile to eliminate subpixel bilinear seams
-const FRONT_MAX_Z = 0.45; // Strict foreground cutaway ceiling so active office is NEVER occluded
+import {
+  getOffice25DBackdrop,
+  getOffice25DProp,
+  getOffice25DVista,
+} from "./office-assets-25d.js";
 
 // ============================================================================
-// Pure Math, Color & Iso Drawing Primitives
+// Locked 3/4 Projection Constants & Coordinate Helpers
+// ============================================================================
+
+export const WORLD_W = 2048;
+export const WORLD_H = 1152;
+export const ORIGIN_X = 196;
+export const ORIGIN_Y = 168;
+export const CELL_W = 36;
+export const CELL_H = 34;
+export const ELEV_Y = 38;
+
+export const OUTER_RENDER_RECT = Object.freeze({
+  minX: 0,
+  maxX: WORLD_W,
+  minY: 0,
+  maxY: WORLD_H,
+  width: WORLD_W,
+  height: WORLD_H,
+  centerX: WORLD_W * 0.5,
+  centerY: WORLD_H * 0.5,
+});
+
+export const DIORAMA_BOUNDS = Object.freeze({
+  minX: ORIGIN_X,
+  maxX: ORIGIN_X + 46 * CELL_W, // 1852
+  minY: ORIGIN_Y,
+  maxY: ORIGIN_Y + 24 * CELL_H, // 984
+  width: 46 * CELL_W, // 1656
+  height: 24 * CELL_H, // 816
+  centerX: ORIGIN_X + 23 * CELL_W, // 1024
+  centerY: ORIGIN_Y + 12 * CELL_H, // 576
+});
+
+export const CORE_FOCUS_RECT = Object.freeze({
+  minX: 340,
+  maxX: 1708,
+  minY: 240,
+  maxY: 880,
+  width: 1368,
+  height: 640,
+  centerX: 1024,
+  centerY: 560,
+});
+
+// Active interior floor pixel rects derived directly from canonical grid
+const MAIN_FLOOR_X0 = ORIGIN_X + 1 * CELL_W; // 232
+const MAIN_FLOOR_X1 = ORIGIN_X + 37 * CELL_W; // 1528
+const MAIN_FLOOR_W = MAIN_FLOOR_X1 - MAIN_FLOOR_X0; // 1296
+const MAIN_FLOOR_Y0 = ORIGIN_Y + 5 * CELL_H; // 338
+const MAIN_FLOOR_Y1 = ORIGIN_Y + 22 * CELL_H; // 916
+const MAIN_FLOOR_H = MAIN_FLOOR_Y1 - MAIN_FLOOR_Y0; // 578
+
+const ANNEX_OUTER_X0 = ORIGIN_X + 37 * CELL_W; // 1528
+const ANNEX_OUTER_X1 = ORIGIN_X + 46 * CELL_W; // 1852
+const ANNEX_OUTER_Y0 = ORIGIN_Y + 5 * CELL_H; // 338
+const ANNEX_OUTER_Y1 = ORIGIN_Y + 13 * CELL_H; // 610
+const ANNEX_FLOOR_X0 = ORIGIN_X + 38 * CELL_W; // 1564
+const ANNEX_FLOOR_X1 = ORIGIN_X + 45 * CELL_W; // 1816
+const ANNEX_FLOOR_Y0 = ORIGIN_Y + 6 * CELL_H; // 372
+const ANNEX_FLOOR_Y1 = ORIGIN_Y + 12 * CELL_H; // 576
+
+// Panoramic window apertures matching .tmp/blueprint_25d_guide.png (exact 6-bay ribbon + 2-pane annex window)
+const NORTH_VISTA_RECT = Object.freeze({
+  x: 256,
+  y: 184,
+  w: 1248, // 256..1504 (6 bays × 208px)
+  h: 142,  // 184..326
+});
+
+const BEDROOM_VISTA_RECT = Object.freeze({
+  x: 1636,
+  y: 248,
+  w: 108, // 1636..1744 (2 panes × 54px)
+  h: 78,  // 248..326
+});
+
+export function gridToWorld25D(gx, gy, gz = 0) {
+  return {
+    x: ORIGIN_X + gx * CELL_W,
+    y: ORIGIN_Y + gy * CELL_H - gz * ELEV_Y,
+  };
+}
+
+export function worldToGrid25D(wx, wy) {
+  return {
+    gx: (wx - ORIGIN_X) / CELL_W,
+    gy: (wy - ORIGIN_Y) / CELL_H,
+  };
+}
+
+export function gridToWorld25DInto(gx, gy, gz = 0, out = { x: 0, y: 0 }) {
+  out.x = ORIGIN_X + gx * CELL_W;
+  out.y = ORIGIN_Y + gy * CELL_H - gz * ELEV_Y;
+  return out;
+}
+
+// ============================================================================
+// Pure Math & Theme Manga Architectural Palettes
 // ============================================================================
 
 function clamp(v, lo, hi) {
@@ -63,2282 +128,1860 @@ function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
-function isoToWorld(ix, iy, iz = 0) {
-  return {
-    x: (ix - iy) * (TILE_W * 0.5),
-    y: (ix + iy) * (TILE_H * 0.5) - iz * ELEV,
-  };
+function mixRgbArr(a, b, t, out) {
+  out[0] = a[0] + (b[0] - a[0]) * t;
+  out[1] = a[1] + (b[1] - a[1]) * t;
+  out[2] = a[2] + (b[2] - a[2]) * t;
+  return out;
 }
 
-function createOffscreenCanvas(w, h) {
-  if (typeof document !== "undefined" && typeof document.createElement === "function") {
-    const c = document.createElement("canvas");
-    c.width = Math.max(1, Math.ceil(w));
-    c.height = Math.max(1, Math.ceil(h));
-    const g = c.getContext?.("2d");
-    if (g) return { canvas: c, ctx: g };
-  }
-  return null;
-}
-
-function releaseOffscreenCanvas(c) {
-  if (!c) return;
-  try {
-    c.width = 0;
-    c.height = 0;
-  } catch {}
-}
-
-const rgbCache = new Map();
-function hexToRgbArr(hex, fallback = [228, 222, 212]) {
-  if (typeof hex !== "string" || !/^#[0-9a-fA-F]{6}$/.test(hex)) return fallback;
-  let arr = rgbCache.get(hex);
-  if (arr) return arr;
-  const n = parseInt(hex.slice(1), 16);
-  arr = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-  rgbCache.set(hex, arr);
-  return arr;
-}
-
-function rgbStr(arr, alpha) {
+function rgbCss(arr, alpha = 1) {
   const r = clamp(Math.round(arr[0]), 0, 255);
   const g = clamp(Math.round(arr[1]), 0, 255);
   const b = clamp(Math.round(arr[2]), 0, 255);
-  if (alpha === undefined) return `rgb(${r},${g},${b})`;
+  if (alpha >= 0.999) return `rgb(${r},${g},${b})`;
   return `rgba(${r},${g},${b},${clamp(alpha, 0, 1).toFixed(3)})`;
 }
 
-function hexAlpha(hex, alpha) {
-  return rgbStr(hexToRgbArr(hex), alpha);
-}
+const MANGA_INK = "#2d2226";
+const MANGA_INK_SOFT = "rgba(45, 34, 38, 0.48)";
+const MANGA_INK_FAINT = "rgba(45, 34, 38, 0.18)";
 
-function shadeHex(hex, amount) {
-  const arr = hexToRgbArr(hex, [145, 142, 138]);
-  const target = amount < 0 ? 0 : 255;
-  const k = Math.abs(amount);
-  const r = clamp(Math.round(arr[0] + (target - arr[0]) * k), 0, 255);
-  const g = clamp(Math.round(arr[1] + (target - arr[1]) * k), 0, 255);
-  const b = clamp(Math.round(arr[2] + (target - arr[2]) * k), 0, 255);
-  return "#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
-}
+const THEME_MANGA_PALETTES = Object.freeze({
+  nordic: Object.freeze({
+    ink: "#2d2226",
+    outerBg: "#dce5da",
+    outerEave: "#c8b397",
+    outerDeck: "#d4be9f",
+    outerDeckLine: "#b79f7d",
+    foliageA: "#689268",
+    foliageB: "#84ab7c",
+    foliageC: "#4f7553",
+    wallTop: "#f8f2e7",
+    wallMain: "#f2e9da",
+    wallShade: "#e3d6c1",
+    baseboard: "#c7ad87",
+    windowFrame: "#3b3033",
+    windowSill: "#e5cfa9",
+    planks: ["#efe0c4", "#e8d6b6", "#f3e6ce", "#e3cfa9", "#ecdab9"],
+    plankSeam: "rgba(138, 107, 74, 0.28)",
+    bedroomFloor: "#eadbc4",
+    bedroomWall: "#f5ede1",
+    bedroomTrim: "#c8a97e",
+    cutawayTop: "#d9c8ae",
+    cutawayFront: "#b7a286",
+    cutawayDeep: "#8d7860",
+    brass: "#d4a456",
+    brassHi: "#f3d58c",
+    signWood: "#b48658",
+    signTrim: "#dfc07d",
+    accent: "#2860e1",
+  }),
+  kyoto: Object.freeze({
+    ink: "#2f241f",
+    outerBg: "#d6e2d0",
+    outerEave: "#a98c66",
+    outerDeck: "#c9b086",
+    outerDeckLine: "#a78c61",
+    foliageA: "#58855b",
+    foliageB: "#76a374",
+    foliageC: "#416847",
+    wallTop: "#f6f0e1",
+    wallMain: "#efe7d3",
+    wallShade: "#ded2b9",
+    baseboard: "#a6855c",
+    windowFrame: "#3f2f24",
+    windowSill: "#d7ba8c",
+    planks: ["#e8d7b0", "#e0cc9f", "#eedfbe", "#d8c294", "#e4d1a8"],
+    plankSeam: "rgba(128, 99, 60, 0.30)",
+    bedroomFloor: "#e3d4b1",
+    bedroomWall: "#f2ecd9",
+    bedroomTrim: "#9e7c51",
+    cutawayTop: "#cfbfa0",
+    cutawayFront: "#ae9874",
+    cutawayDeep: "#857050",
+    brass: "#c89b4f",
+    brassHi: "#edd084",
+    signWood: "#8c6542",
+    signTrim: "#d2b068",
+    accent: "#3f7d58",
+  }),
+  loft: Object.freeze({
+    ink: "#262228",
+    outerBg: "#d4d8df",
+    outerEave: "#9f9489",
+    outerDeck: "#bcb1a4",
+    outerDeckLine: "#9c9082",
+    foliageA: "#657d67",
+    foliageB: "#7f967f",
+    foliageC: "#4c6250",
+    wallTop: "#f0ede6",
+    wallMain: "#e7e3da",
+    wallShade: "#d4cfc4",
+    baseboard: "#968576",
+    windowFrame: "#2b2b33",
+    windowSill: "#cbbca9",
+    planks: ["#dfd7cb", "#d6cdc0", "#e5ded3", "#cfc5b7", "#dad1c4"],
+    plankSeam: "rgba(104, 93, 82, 0.28)",
+    bedroomFloor: "#dcd4c9",
+    bedroomWall: "#ebe6dd",
+    bedroomTrim: "#8f7a68",
+    cutawayTop: "#c8c2b9",
+    cutawayFront: "#a69e94",
+    cutawayDeep: "#7d766e",
+    brass: "#c99254",
+    brassHi: "#e9c183",
+    signWood: "#6c5749",
+    signTrim: "#cfa263",
+    accent: "#c96f3b",
+  }),
+  coastal: Object.freeze({
+    ink: "#242d38",
+    outerBg: "#d3e5f2",
+    outerEave: "#d2c2aa",
+    outerDeck: "#dfd2be",
+    outerDeckLine: "#beae96",
+    foliageA: "#638d74",
+    foliageB: "#82aa8f",
+    foliageC: "#4c725e",
+    wallTop: "#fafbfd",
+    wallMain: "#f3f6f9",
+    wallShade: "#dde5ee",
+    baseboard: "#c6b79f",
+    windowFrame: "#2e3d4e",
+    windowSill: "#eadcc6",
+    planks: ["#f4eadb", "#ede1cf", "#f8f0e4", "#e6d8c3", "#f0e5d5"],
+    plankSeam: "rgba(138, 120, 96, 0.25)",
+    bedroomFloor: "#f0e9dd",
+    bedroomWall: "#f2f6fa",
+    bedroomTrim: "#9cb5c7",
+    cutawayTop: "#d7e0e8",
+    cutawayFront: "#b7c6d4",
+    cutawayDeep: "#8d9fb2",
+    brass: "#dbb96c",
+    brassHi: "#f5df9c",
+    signWood: "#a98c6b",
+    signTrim: "#e1c47a",
+    accent: "#1f7bb6",
+  }),
+});
 
-function mixHex(hexA, hexB, t) {
-  const a = hexToRgbArr(hexA, [220, 215, 205]);
-  const b = hexToRgbArr(hexB, [200, 195, 188]);
-  const r = clamp(Math.round(a[0] + (b[0] - a[0]) * t), 0, 255);
-  const g = clamp(Math.round(a[1] + (b[1] - a[1]) * t), 0, 255);
-  const bl = clamp(Math.round(a[2] + (b[2] - a[2]) * t), 0, 255);
-  return "#" + ((1 << 24) | (r << 16) | (g << 8) | bl).toString(16).slice(1);
-}
-
-function desaturateHex(hex, amount) {
-  const a = hexToRgbArr(hex, [180, 180, 180]);
-  const lum = a[0] * 0.299 + a[1] * 0.587 + a[2] * 0.114;
-  const r = clamp(Math.round(a[0] + (lum - a[0]) * amount), 0, 255);
-  const g = clamp(Math.round(a[1] + (lum - a[1]) * amount), 0, 255);
-  const bl = clamp(Math.round(a[2] + (lum - a[2]) * amount), 0, 255);
-  return "#" + ((1 << 24) | (r << 16) | (g << 8) | bl).toString(16).slice(1);
-}
-
-function mixRgb(a, b, t) {
-  return [
-    a[0] + (b[0] - a[0]) * t,
-    a[1] + (b[1] - a[1]) * t,
-    a[2] + (b[2] - a[2]) * t,
-  ];
-}
-
-function mixRgbInPlace(dst, a, b, t) {
-  dst[0] = a[0] + (b[0] - a[0]) * t;
-  dst[1] = a[1] + (b[1] - a[1]) * t;
-  dst[2] = a[2] + (b[2] - a[2]) * t;
-  return dst;
-}
-
-function paintVerticalStrip2(strip, topRgb, botRgb) {
-  const g = strip.ctx;
-  const h = strip.canvas.height;
-  const denom = Math.max(1, h - 1);
-  for (let y = 0; y < h; y++) {
-    const t = y / denom;
-    const r = clamp(Math.round(topRgb[0] + (botRgb[0] - topRgb[0]) * t), 0, 255);
-    const gr = clamp(Math.round(topRgb[1] + (botRgb[1] - topRgb[1]) * t), 0, 255);
-    const b = clamp(Math.round(topRgb[2] + (botRgb[2] - topRgb[2]) * t), 0, 255);
-    g.fillStyle = `rgb(${r},${gr},${b})`;
-    g.fillRect(0, y, 2, 1);
-  }
-}
-
-function drawPolyOn(g, pts, fill, stroke = null, lineWidth = 1) {
-  g.beginPath();
-  g.moveTo(pts[0].x, pts[0].y);
-  for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
-  g.closePath();
-  if (fill) {
-    g.fillStyle = fill;
-    g.fill();
-  }
-  if (stroke) {
-    g.strokeStyle = stroke;
-    g.lineWidth = lineWidth;
-    g.lineJoin = "round";
-    g.stroke();
-  }
-}
-
-function drawIsoBoxOn(g, ix, iy, iz, w, d, h, topCol, leftCol, rightCol, strokeCol = null, lw = 0.72) {
-  const p000 = isoToWorld(ix, iy, iz);
-  const p100 = isoToWorld(ix + w, iy, iz);
-  const p110 = isoToWorld(ix + w, iy + d, iz);
-  const p010 = isoToWorld(ix, iy + d, iz);
-  const p001 = isoToWorld(ix, iy, iz + h);
-  const p101 = isoToWorld(ix + w, iy, iz + h);
-  const p111 = isoToWorld(ix + w, iy + d, iz + h);
-  const p011 = isoToWorld(ix, iy + d, iz + h);
-  drawPolyOn(g, [p010, p110, p111, p011], leftCol, strokeCol, lw);
-  drawPolyOn(g, [p100, p110, p111, p101], rightCol, strokeCol, lw);
-  drawPolyOn(g, [p001, p101, p111, p011], topCol, strokeCol, lw);
-}
-
-function drawIsoShadowOn(g, ix, iy, rx, alpha = 0.065) {
-  const c = isoToWorld(ix, iy, 0.004);
-  g.save();
-  g.translate(c.x, c.y);
-  g.scale(1, 0.5);
-  g.beginPath();
-  g.arc(0, 0, rx * TILE_W * 0.5, 0, Math.PI * 2);
-  g.fillStyle = `rgba(36, 44, 58, ${alpha})`;
-  g.fill();
-  g.restore();
-}
-
-function drawGroundedShadowOn(g, x0, y0, x1, y1, strength = 0.50) {
-  drawPolyOn(
-    g,
-    [
-      isoToWorld(x0 - 0.01, y0 - 0.01),
-      isoToWorld(x1 + 0.08, y0 - 0.01),
-      isoToWorld(x1 + 0.08, y1 + 0.09),
-      isoToWorld(x0 - 0.01, y1 + 0.09),
-    ],
-    `rgba(36, 44, 58, ${(0.040 * strength).toFixed(3)})`,
-  );
-  drawPolyOn(
-    g,
-    [
-      isoToWorld(x0 + 0.02, y0 + 0.02),
-      isoToWorld(x1 + 0.05, y0 + 0.02),
-      isoToWorld(x1 + 0.05, y1 + 0.05),
-      isoToWorld(x0 + 0.02, y1 + 0.05),
-    ],
-    `rgba(32, 40, 54, ${(0.068 * strength).toFixed(3)})`,
-  );
-}
-
-function drawIsoCylinderOn(g, ix, iy, iz, r, h, topCol, sideColL, sideColR, strokeCol = null) {
-  const radX = r * TILE_W * 0.5;
-  const radY = r * TILE_H * 0.5;
-  const bot = isoToWorld(ix, iy, iz);
-  const top = isoToWorld(ix, iy, iz + h);
-
-  g.beginPath();
-  g.ellipse(bot.x, bot.y, radX, radY, 0, 0, Math.PI);
-  g.lineTo(top.x - radX, top.y);
-  g.ellipse(top.x, top.y, radX, radY, 0, Math.PI, 0, true);
-  g.closePath();
-  g.fillStyle = sideColL;
-  g.fill();
-
-  g.beginPath();
-  g.ellipse(bot.x, bot.y, radX, radY, 0, 0, Math.PI * 0.5);
-  g.lineTo(top.x, top.y + radY);
-  g.ellipse(top.x, top.y, radX, radY, 0, Math.PI * 0.5, 0, true);
-  g.closePath();
-  g.fillStyle = sideColR;
-  g.fill();
-
-  if (strokeCol) {
-    g.strokeStyle = strokeCol;
-    g.lineWidth = 0.68;
-    g.beginPath();
-    g.ellipse(bot.x, bot.y, radX, radY, 0, 0, Math.PI);
-    g.lineTo(top.x - radX, top.y);
-    g.ellipse(top.x, top.y, radX, radY, 0, Math.PI, 0, true);
-    g.closePath();
-    g.stroke();
-  }
-
-  g.beginPath();
-  g.ellipse(top.x, top.y, radX, radY, 0, 0, Math.PI * 2);
-  g.fillStyle = topCol;
-  g.fill();
-  if (strokeCol) {
-    g.strokeStyle = strokeCol;
-    g.lineWidth = 0.68;
-    g.stroke();
-  }
-}
-
-function isoBoxIntersectsRect(x0, y0, x1, y1, zMax, rect, pad = 28) {
-  const halfW = TILE_W * 0.5;
-  const halfH = TILE_H * 0.5;
-  const wx0 = (x0 - y1) * halfW;
-  const wx1 = (x1 - y0) * halfW;
-  const wy0 = (x0 + y0) * halfH - zMax * ELEV;
-  const wy1 = (x1 + y1) * halfH;
-  return (
-    wx1 >= rect.minX - pad &&
-    wx0 <= rect.maxX + pad &&
-    wy1 >= rect.minY - pad &&
-    wy0 <= rect.maxY + pad
-  );
+function getThemePalette(layout) {
+  const id = layout?.themeId || "nordic";
+  return THEME_MANGA_PALETTES[id] || THEME_MANGA_PALETTES.nordic;
 }
 
 // ============================================================================
-// Exterior & Interior Clip Polygons for All 3 Modes
+// Lighting & Weather Computation (5 Day Phases × 13 Weather States)
 // ============================================================================
 
-export function getExteriorClipPoly25D(placement, rect = OUTER_RENDER_RECT, seamPad = 6) {
-  if (!placement) return null;
-  if (placement.northExterior && placement.westExterior) {
-    // nw_corner: everything outside BOTH ix = 0 (wy = -0.5*wx) and iy = 0 (wy = +0.5*wx)
-    return [
-      { x: rect.minX, y: -rect.minX * 0.5 + seamPad },
-      { x: 0, y: seamPad },
-      { x: rect.maxX, y: rect.maxX * 0.5 + seamPad },
-      { x: rect.maxX, y: rect.minY },
-      { x: rect.minX, y: rect.minY },
-    ];
+const lightingScratch = {
+  phase: "day",
+  townHour: 11,
+  nightFactor: 0,
+  duskFactor: 0,
+  dawnFactor: 0,
+  lampIntensity: 0,
+  sunAlpha: 0.22,
+  rainIntensity: 0,
+  snowIntensity: 0,
+  windStrength: 0.2,
+  fogAlpha: 0,
+  hasRainbow: false,
+  isSparkle: false,
+  hasSakura: false,
+  hasThunder: false,
+  skyTop: [126, 188, 240],
+  skyMid: [184, 222, 250],
+  skyBot: [242, 246, 252],
+  vistaTint: [255, 255, 255],
+  vistaTintAlpha: 0,
+  gradeColor: [255, 248, 236],
+  gradeAlpha: 0,
+  sunColor: [255, 242, 204],
+};
+
+const _tmpRgbA = [0, 0, 0];
+const _tmpRgbB = [0, 0, 0];
+
+function resolvePhase(dayPhase, townHour) {
+  if (
+    dayPhase === "dawn" ||
+    dayPhase === "day" ||
+    dayPhase === "dusk" ||
+    dayPhase === "evening" ||
+    dayPhase === "night"
+  ) {
+    return dayPhase;
   }
-  if (placement.northExterior) {
-    // north_edge: everything north of iy = 0 (wy <= 0.5*wx)
-    return [
-      { x: rect.minX, y: rect.minX * 0.5 + seamPad },
-      { x: rect.maxX, y: rect.maxX * 0.5 + seamPad },
-      { x: rect.maxX, y: rect.minY },
-      { x: rect.minX, y: rect.minY },
-    ];
-  }
-  return null;
+  const h = ((Number(townHour) || 11) % 24 + 24) % 24;
+  if (h >= 5.5 && h < 8.5) return "dawn";
+  if (h >= 8.5 && h < 17.0) return "day";
+  if (h >= 17.0 && h < 19.5) return "dusk";
+  if (h >= 19.5 && h < 21.5) return "evening";
+  return "night";
 }
 
-function getInteriorFloorClipPoly(placement, rect = OUTER_RENDER_RECT) {
-  if (placement.northExterior && placement.westExterior) {
-    return [
-      { x: rect.minX, y: -rect.minX * 0.5 },
-      { x: 0, y: 0 },
-      { x: rect.maxX, y: rect.maxX * 0.5 },
-      { x: rect.maxX, y: rect.maxY },
-      { x: rect.minX, y: rect.maxY },
-    ];
+export function computeMangaLighting25D(dayPhase, townHour = 11, weather = "sun", out = lightingScratch) {
+  const phase = resolvePhase(dayPhase, townHour);
+  const w = typeof weather === "string" ? weather : "sun";
+
+  out.phase = phase;
+  out.townHour = Number.isFinite(Number(townHour)) ? Number(townHour) : 11;
+
+  // Phase curves
+  if (phase === "dawn") {
+    out.nightFactor = 0.14;
+    out.duskFactor = 0.0;
+    out.dawnFactor = 0.85;
+    out.lampIntensity = 0.22;
+    out.skyTop[0] = 132; out.skyTop[1] = 158; out.skyTop[2] = 212;
+    out.skyMid[0] = 226; out.skyMid[1] = 186; out.skyMid[2] = 194;
+    out.skyBot[0] = 255; out.skyBot[1] = 220; out.skyBot[2] = 184;
+    out.vistaTint[0] = 255; out.vistaTint[1] = 204; out.vistaTint[2] = 166;
+    out.vistaTintAlpha = 0.22;
+    out.gradeColor[0] = 255; out.gradeColor[1] = 200; out.gradeColor[2] = 156;
+    out.gradeAlpha = 0.075;
+    out.sunColor[0] = 255; out.sunColor[1] = 224; out.sunColor[2] = 178;
+  } else if (phase === "dusk") {
+    out.nightFactor = 0.34;
+    out.duskFactor = 0.92;
+    out.dawnFactor = 0.0;
+    out.lampIntensity = 0.56;
+    out.skyTop[0] = 86; out.skyTop[1] = 84; out.skyTop[2] = 148;
+    out.skyMid[0] = 214; out.skyMid[1] = 132; out.skyMid[2] = 116;
+    out.skyBot[0] = 255; out.skyBot[1] = 188; out.skyBot[2] = 122;
+    out.vistaTint[0] = 248; out.vistaTint[1] = 138; out.vistaTint[2] = 84;
+    out.vistaTintAlpha = 0.34;
+    out.gradeColor[0] = 235; out.gradeColor[1] = 132; out.gradeColor[2] = 88;
+    out.gradeAlpha = 0.125;
+    out.sunColor[0] = 255; out.sunColor[1] = 194; out.sunColor[2] = 124;
+  } else if (phase === "evening") {
+    out.nightFactor = 0.72;
+    out.duskFactor = 0.25;
+    out.dawnFactor = 0.0;
+    out.lampIntensity = 0.86;
+    out.skyTop[0] = 26; out.skyTop[1] = 38; out.skyTop[2] = 82;
+    out.skyMid[0] = 52; out.skyMid[1] = 66; out.skyMid[2] = 116;
+    out.skyBot[0] = 92; out.skyBot[1] = 96; out.skyBot[2] = 146;
+    out.vistaTint[0] = 26; out.vistaTint[1] = 38; out.vistaTint[2] = 82;
+    out.vistaTintAlpha = 0.54;
+    out.gradeColor[0] = 24; out.gradeColor[1] = 34; out.gradeColor[2] = 74;
+    out.gradeAlpha = 0.22;
+    out.sunColor[0] = 255; out.sunColor[1] = 216; out.sunColor[2] = 152;
+  } else if (phase === "night") {
+    out.nightFactor = 0.96;
+    out.duskFactor = 0.0;
+    out.dawnFactor = 0.0;
+    out.lampIntensity = 1.0;
+    out.skyTop[0] = 12; out.skyTop[1] = 20; out.skyTop[2] = 48;
+    out.skyMid[0] = 22; out.skyMid[1] = 34; out.skyMid[2] = 72;
+    out.skyBot[0] = 38; out.skyBot[1] = 54; out.skyBot[2] = 96;
+    out.vistaTint[0] = 14; out.vistaTint[1] = 24; out.vistaTint[2] = 58;
+    out.vistaTintAlpha = 0.68;
+    out.gradeColor[0] = 15; out.gradeColor[1] = 24; out.gradeColor[2] = 54;
+    out.gradeAlpha = 0.34;
+    out.sunColor[0] = 186; out.sunColor[1] = 210; out.sunColor[2] = 255;
+  } else {
+    // day
+    out.nightFactor = 0;
+    out.duskFactor = 0;
+    out.dawnFactor = 0;
+    out.lampIntensity = 0.06;
+    out.skyTop[0] = 110; out.skyTop[1] = 184; out.skyTop[2] = 244;
+    out.skyMid[0] = 176; out.skyMid[1] = 222; out.skyMid[2] = 252;
+    out.skyBot[0] = 238; out.skyBot[1] = 247; out.skyBot[2] = 254;
+    out.vistaTint[0] = 255; out.vistaTint[1] = 252; out.vistaTint[2] = 244;
+    out.vistaTintAlpha = 0.04;
+    out.gradeColor[0] = 255; out.gradeColor[1] = 250; out.gradeColor[2] = 238;
+    out.gradeAlpha = 0.025;
+    out.sunColor[0] = 255; out.sunColor[1] = 244; out.sunColor[2] = 208;
   }
-  if (placement.northExterior) {
-    return [
-      { x: rect.minX, y: rect.minX * 0.5 },
-      { x: rect.maxX, y: rect.maxX * 0.5 },
-      { x: rect.maxX, y: rect.maxY },
-      { x: rect.minX, y: rect.maxY },
-    ];
-  }
-  return [
-    { x: rect.minX, y: rect.minY },
-    { x: rect.maxX, y: rect.minY },
-    { x: rect.maxX, y: rect.maxY },
-    { x: rect.minX, y: rect.maxY },
-  ];
-}
 
-function clipPolyPath(g, pts) {
-  g.beginPath();
-  g.moveTo(pts[0].x, pts[0].y);
-  for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
-  g.closePath();
-  g.clip();
-}
+  // Weather modifiers across all 13 locked TownWeatherId values
+  out.rainIntensity = 0;
+  out.snowIntensity = 0;
+  out.windStrength = 0.22;
+  out.fogAlpha = 0;
+  out.hasRainbow = false;
+  out.isSparkle = false;
+  out.hasSakura = false;
+  out.hasThunder = false;
 
-// ============================================================================
-// Theme-Cohesive Calm Cool-Muted Outer Palette (Recedes Behind Warm Active Hero)
-// ============================================================================
-
-function buildOuterPalette(geo, themeId = "nordic") {
-  const c = geo.colors;
-  const cf = geo.craft;
-  // Per-theme cool matte architectural stone anchor (~18-24% quieter/cooler than active warm oak)
-  const coolAnchor =
-    themeId === "kyoto"
-      ? "#bfc5bf"
-      : themeId === "loft"
-        ? "#b4bac4"
-        : themeId === "coastal"
-          ? "#c0c8d2"
-          : "#c3c8d0";
-  const coolMid = shadeHex(coolAnchor, -0.07);
-  const coolDeep = shadeHex(coolAnchor, -0.17);
-  const calm = (hex, desat = 0.62, pull = 0.56) => mixHex(desaturateHex(hex, desat), coolAnchor, pull);
-
-  const stoneA = mixHex(desaturateHex(c.wallShade, 0.70), coolAnchor, 0.78);
-  const stoneB = shadeHex(stoneA, -0.022);
-
-  return {
-    stoneA,
-    stoneB,
-    stoneLine: hexAlpha(shadeHex(coolAnchor, -0.28), 0.20),
-    corridorBase: shadeHex(stoneA, 0.032),
-    corridorAlt: shadeHex(stoneA, 0.016),
-    corridorGrout: hexAlpha(shadeHex(coolAnchor, -0.26), 0.15),
-    carpetA: mixHex(desaturateHex(cf.rugBase, 0.72), coolMid, 0.68),
-    carpetB: mixHex(desaturateHex(cf.meetFloor, 0.72), shadeHex(coolAnchor, -0.04), 0.70),
-    carpetBorder: hexAlpha(shadeHex(coolAnchor, -0.30), 0.22),
-    brass: mixHex(desaturateHex(cf.brassTrim, 0.55), coolMid, 0.45),
-    deskTop: calm(c.deskHighlight, 0.68, 0.52),
-    deskSideL: calm(c.deskTop, 0.68, 0.58),
-    deskSideR: mixHex(desaturateHex(c.deskEdge, 0.68), coolDeep, 0.62),
-    deskMat: mixHex(desaturateHex(cf.deskMat, 0.70), coolDeep, 0.64),
-    woodTop: calm(c.tableWoodHi, 0.66, 0.54),
-    woodL: mixHex(desaturateHex(cf.barFront, 0.68), coolMid, 0.62),
-    woodR: mixHex(desaturateHex(cf.barFrontShade, 0.70), coolDeep, 0.66),
-    sofaTop: mixHex(desaturateHex(cf.sofaMain, 0.68), coolMid, 0.58),
-    sofaL: mixHex(desaturateHex(cf.sofaShade, 0.68), coolDeep, 0.60),
-    sofaR: mixHex(desaturateHex(cf.sofaDeep, 0.70), shadeHex(coolDeep, -0.08), 0.62),
-    cushionSoft: mixHex(desaturateHex(cf.pillows[0], 0.65), coolAnchor, 0.55),
-    chairTop: mixHex("#d6dadf", coolAnchor, 0.48),
-    chairShade: mixHex("#bfc5cd", coolMid, 0.54),
-    // Soft muted cool-stone architectural columns (never bright glaring white!)
-    colTop: shadeHex(stoneA, 0.05),
-    colL: shadeHex(stoneA, 0.015),
-    colR: shadeHex(stoneA, -0.065),
-    wallPlaster: shadeHex(stoneA, 0.025),
-    wallShade: shadeHex(stoneA, -0.045),
-    // Tonal cool-slate monitors (never stark black/navy rectangles!)
-    monitorTop: "#bfc6cf",
-    monitorSideL: "#8e98a6",
-    monitorSideR: "#a3acb8",
-    monitorScreen: "#7f8a9a",
-    // Ultra-soft muted cool grey-taupe ink & mullions so outer rooms recede cleanly
-    mullion: "rgba(92, 102, 116, 0.24)",
-    glassFill: "rgba(226, 232, 240, 0.16)",
-    inkSoft: "rgba(68, 76, 90, 0.22)",
-    inkHair: "rgba(74, 82, 96, 0.13)",
-    // Quiet desaturated sage indoor outer plants
-    foliageA: "#819186",
-    foliageB: "#93a398",
-    foliageC: "#6f7f74",
-    planterTop: shadeHex(stoneA, 0.03),
-    planterL: shadeHex(stoneA, -0.04),
-    planterR: shadeHex(stoneA, -0.10),
-    // Crisp exterior sky-terrace deck & lush outdoor planter accents (north_edge / nw_corner)
-    deckA: mixHex(cf.planks[2], "#c5b69e", 0.32),
-    deckB: mixHex(cf.planks[3], "#b9a990", 0.32),
-    deckSeam: hexAlpha(cf.plankLine, 0.42),
-    coping: mixHex(c.wallPlaster, c.plinthTop, 0.40),
-    copingEdge: mixHex(c.plinthFront, c.plinthDeep, 0.35),
-    terracePlanterTop: mixHex(c.wallPlaster, c.plinthTop, 0.24),
-    terracePlanterL: mixHex(c.wallShade, c.plinthFront, 0.24),
-    terracePlanterR: mixHex(c.plinthFront, c.plinthDeep, 0.24),
-    terraceInk: hexAlpha(c.ink, 0.22),
-    extRailMullion: hexAlpha(shadeHex(c.glassMullion, 0.16), 0.56),
-    terraceFoliageA: "#587d5c",
-    terraceFoliageB: "#6e9471",
-    terraceFoliageC: "#45684a",
-  };
-}
-
-// ============================================================================
-// One-Time Topological Isometric Sorter for Baked Outer Decor
-// ============================================================================
-
-function topoSortItems(items) {
-  const n = items.length;
-  if (n <= 1) return items;
-  items.sort((a, b) => (a.x0 + a.x1 + a.y0 + a.y1) - (b.x0 + b.x1 + b.y0 + b.y1));
-
-  const adj = Array.from({ length: n }, () => []);
-  const eps = 0.02;
-  for (let i = 0; i < n; i++) {
-    const a = items[i];
-    for (let j = i + 1; j < n; j++) {
-      const b = items[j];
-      const aBehindX = a.x1 <= b.x0 + eps;
-      const bBehindX = b.x1 <= a.x0 + eps;
-      const aBehindY = a.y1 <= b.y0 + eps;
-      const bBehindY = b.y1 <= a.y0 + eps;
-      if ((aBehindX || aBehindY) && !bBehindX && !bBehindY) {
-        adj[j].push(i);
-      } else if ((bBehindX || bBehindY) && !aBehindX && !aBehindY) {
-        adj[i].push(j);
+  let sunMul = 1.0;
+  switch (w) {
+    case "sparkle_sun":
+      out.isSparkle = true;
+      sunMul = 1.25;
+      break;
+    case "sun":
+      sunMul = 1.0;
+      break;
+    case "partly_cloudy":
+      sunMul = 0.72;
+      break;
+    case "breeze":
+      out.windStrength = 0.85;
+      sunMul = 0.92;
+      break;
+    case "cloudy":
+      sunMul = 0.24;
+      out.vistaTintAlpha = Math.max(out.vistaTintAlpha, 0.22);
+      if (out.nightFactor < 0.4) {
+        out.vistaTint[0] = 184; out.vistaTint[1] = 196; out.vistaTint[2] = 210;
       }
-    }
+      break;
+    case "overcast_mist":
+      sunMul = 0.14;
+      out.fogAlpha = 0.36;
+      out.lampIntensity = Math.max(out.lampIntensity, 0.24);
+      break;
+    case "drizzle":
+      sunMul = 0.10;
+      out.rainIntensity = 0.45;
+      out.lampIntensity = Math.max(out.lampIntensity, 0.30);
+      if (out.nightFactor < 0.4) {
+        out.vistaTint[0] = 132; out.vistaTint[1] = 158; out.vistaTint[2] = 188;
+        out.vistaTintAlpha = Math.max(out.vistaTintAlpha, 0.28);
+      }
+      break;
+    case "rain":
+      sunMul = 0.06;
+      out.rainIntensity = 0.82;
+      out.windStrength = 0.65;
+      out.lampIntensity = Math.max(out.lampIntensity, 0.42);
+      if (out.nightFactor < 0.4) {
+        out.vistaTint[0] = 96; out.vistaTint[1] = 128; out.vistaTint[2] = 166;
+        out.vistaTintAlpha = Math.max(out.vistaTintAlpha, 0.38);
+      }
+      break;
+    case "thunder":
+      sunMul = 0.02;
+      out.rainIntensity = 1.0;
+      out.windStrength = 1.0;
+      out.hasThunder = true;
+      out.lampIntensity = Math.max(out.lampIntensity, 0.58);
+      out.vistaTint[0] = 56; out.vistaTint[1] = 74; out.vistaTint[2] = 114;
+      out.vistaTintAlpha = Math.max(out.vistaTintAlpha, 0.48);
+      out.gradeColor[0] = 44; out.gradeColor[1] = 58; out.gradeColor[2] = 96;
+      out.gradeAlpha = Math.max(out.gradeAlpha, 0.15);
+      break;
+    case "snow":
+      sunMul = 0.26;
+      out.snowIntensity = 0.92;
+      out.windStrength = 0.48;
+      out.lampIntensity = Math.max(out.lampIntensity, 0.28);
+      if (out.nightFactor < 0.4) {
+        out.vistaTint[0] = 208; out.vistaTint[1] = 224; out.vistaTint[2] = 242;
+        out.vistaTintAlpha = Math.max(out.vistaTintAlpha, 0.22);
+      }
+      break;
+    case "sakura_wind":
+      sunMul = 0.96;
+      out.hasSakura = true;
+      out.windStrength = 0.72;
+      break;
+    case "rainbow_clear":
+      sunMul = 1.15;
+      out.hasRainbow = true;
+      out.isSparkle = true;
+      break;
+    case "storm_fog":
+      sunMul = 0.05;
+      out.fogAlpha = 0.52;
+      out.rainIntensity = 0.30;
+      out.windStrength = 0.62;
+      out.lampIntensity = Math.max(out.lampIntensity, 0.48);
+      out.vistaTint[0] = 104; out.vistaTint[1] = 98; out.vistaTint[2] = 136;
+      out.vistaTintAlpha = Math.max(out.vistaTintAlpha, 0.36);
+      break;
+    default:
+      break;
   }
 
-  const state = new Uint8Array(n);
-  const out = [];
-  function visit(u) {
-    if (state[u] === 2) return;
-    state[u] = 1;
-    const deps = adj[u];
-    for (let k = 0; k < deps.length; k++) {
-      const v = deps[k];
-      if (state[v] === 0) visit(v);
-    }
-    state[u] = 2;
-    out.push(items[u]);
-  }
-  for (let i = 0; i < n; i++) {
-    if (state[i] === 0) visit(i);
-  }
+  out.sunAlpha = clamp((1 - out.nightFactor * 1.15) * 0.22 * sunMul, 0, 0.30);
   return out;
 }
 
 // ============================================================================
-// Architectural Outer Floor & Flush Active Perimeter Seam
+// Offscreen Caches (Lazy, 100% Node-Safe, Zero Per-Frame Allocations)
 // ============================================================================
 
-function paintOuterFloorplate(g, placement, geo, pal, neMaxX, annexMaxY, tileRect) {
-  const floorClip = getInteriorFloorClipPoly(placement, OUTER_RENDER_RECT);
-  g.save();
-  clipPolyPath(g, floorClip);
-
-  // 1. Calm matte cool-stone large-format architectural slab flooring (quiet contrast vs warm active oak!)
-  g.fillStyle = pal.stoneA;
-  g.fillRect(tileRect.minX - 4, tileRect.minY - 4, tileRect.width + 8, tileRect.height + 8);
-
-  const slabStep = 2.4;
-  const minIy = placement.northExterior ? 0 : -30;
-  const maxIy = 36;
-  const minIx = placement.westExterior ? 0 : -26;
-  const maxIx = 43;
-
-  let yi = 0;
-  for (let y = Math.floor(minIy / slabStep) * slabStep; y < maxIy; y += slabStep, yi++) {
-    const yn = y + slabStep;
-    const rowMinY = (minIx + y) * (TILE_H * 0.5);
-    const rowMaxY = (maxIx + yn) * (TILE_H * 0.5);
-    if (rowMaxY < tileRect.minY - 24 || rowMinY > tileRect.maxY + 24) continue;
-
-    let xi = 0;
-    for (let x = Math.floor(minIx / slabStep) * slabStep; x < maxIx; x += slabStep, xi++) {
-      const xn = x + slabStep;
-      if (!isoBoxIntersectsRect(x, y, xn, yn, 0, tileRect, 14)) continue;
-      // Skip painting slabs deep under the active studio interior (painted cleanly afterwards)
-      if (x >= 0.4 && xn <= ISO_COLS - 0.4 && y >= 0.4 && yn <= ISO_ROWS - 0.4) continue;
-      if (((xi + yi) & 1) === 1) {
-        drawPolyOn(
-          g,
-          [isoToWorld(x, y), isoToWorld(xn, y), isoToWorld(xn, yn), isoToWorld(x, yn)],
-          pal.stoneB,
-        );
-      }
-    }
+function createOffscreen(w, h) {
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.ceil(w));
+    canvas.height = Math.max(1, Math.ceil(h));
+    const ctx = canvas.getContext?.("2d");
+    if (ctx) return { canvas, ctx };
   }
-
-  // Whisper-soft architectural stone micro-joint grid
-  g.strokeStyle = pal.stoneLine;
-  g.lineWidth = 0.52;
-  g.beginPath();
-  for (let x = Math.ceil(minIx / slabStep) * slabStep; x <= maxIx; x += slabStep) {
-    if (!isoBoxIntersectsRect(x, minIy, x, maxIy, 0, tileRect, 16)) continue;
-    const a = isoToWorld(x, minIy), b = isoToWorld(x, maxIy);
-    g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-  }
-  for (let y = Math.ceil(minIy / slabStep) * slabStep; y <= maxIy; y += slabStep) {
-    if (!isoBoxIntersectsRect(minIx, y, maxIx, y, 0, tileRect, 16)) continue;
-    const a = isoToWorld(minIx, y), b = isoToWorld(maxIx, y);
-    g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-  }
-  g.stroke();
-
-  // 2. Serene uncluttered breathing gallery walkways wrapping all indoor sides (~2.8 iso tiles wide)
-  const paintCorridorStrip = (x0, y0, x1, y1, horizontal) => {
-    if (x1 <= x0 || y1 <= y0) return;
-    if (!isoBoxIntersectsRect(x0, y0, x1, y1, 0, tileRect, 20)) return;
-    const poly = [isoToWorld(x0, y0), isoToWorld(x1, y0), isoToWorld(x1, y1), isoToWorld(x0, y1)];
-    drawPolyOn(g, poly, pal.corridorBase);
-
-    const step = 2.0;
-    g.strokeStyle = pal.corridorGrout;
-    g.lineWidth = 0.50;
-    g.beginPath();
-    if (horizontal) {
-      for (let x = Math.ceil(x0 / step) * step; x < x1 - 0.04; x += step) {
-        const a = isoToWorld(x, y0), b = isoToWorld(x, y1);
-        g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-      }
-      const b0 = isoToWorld(x0, y0), b1 = isoToWorld(x1, y0);
-      const b2 = isoToWorld(x0, y1), b3 = isoToWorld(x1, y1);
-      g.moveTo(b0.x, b0.y); g.lineTo(b1.x, b1.y);
-      g.moveTo(b2.x, b2.y); g.lineTo(b3.x, b3.y);
-    } else {
-      for (let y = Math.ceil(y0 / step) * step; y < y1 - 0.04; y += step) {
-        const a = isoToWorld(x0, y), b = isoToWorld(x1, y);
-        g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-      }
-      const b0 = isoToWorld(x0, y0), b1 = isoToWorld(x0, y1);
-      const b2 = isoToWorld(x1, y0), b3 = isoToWorld(x1, y1);
-      g.moveTo(b0.x, b0.y); g.lineTo(b1.x, b1.y);
-      g.moveTo(b2.x, b2.y); g.lineTo(b3.x, b3.y);
-    }
-    g.stroke();
-  };
-
-  // South breathing gallery (all modes)
-  paintCorridorStrip(placement.westExterior ? 0 : -25, ISO_ROWS, 42, ISO_ROWS + 2.8, true);
-  // East breathing gallery past annex (all modes)
-  paintCorridorStrip(neMaxX, 0, neMaxX + 2.8, 36, false);
-  // North breathing gallery (only when north is interior)
-  if (!placement.northExterior) {
-    paintCorridorStrip(placement.westExterior ? 0 : -25, -2.9, 42, 0, true);
-    paintCorridorStrip(placement.westExterior ? 0 : -25, -11.4, 42, -9.4, true);
-  }
-  // West breathing gallery (only when west is interior)
-  if (!placement.westExterior) {
-    paintCorridorStrip(-2.9, placement.northExterior ? 0 : -28, 0, 35, false);
-  }
-  // Secondary South cross-aisle for long depth rhythm
-  paintCorridorStrip(placement.westExterior ? 0 : -25, ISO_ROWS + 9.6, 42, ISO_ROWS + 11.4, true);
-
-  // 3. Soft skylight daylight hint patches along back corridors (when north is interior)
-  if (!placement.northExterior) {
-    const skyPools = [
-      [-1.45, 4.2], [5.0, -1.45], [14.0, -1.45], [24.0, -1.45],
-    ];
-    for (const [sx, sy] of skyPools) {
-      if (placement.westExterior && sx < 0) continue;
-      if (!isoBoxIntersectsRect(sx - 1.1, sy - 0.9, sx + 1.1, sy + 0.9, 0, tileRect, 12)) continue;
-      drawPolyOn(
-        g,
-        [isoToWorld(sx - 1.0, sy - 0.65), isoToWorld(sx + 1.0, sy - 0.65), isoToWorld(sx + 1.0, sy + 0.65), isoToWorld(sx - 1.0, sy + 0.65)],
-        "rgba(255, 253, 248, 0.085)",
-      );
-    }
-  }
-
-  g.restore();
+  return null;
 }
 
-// Soft outer contact-AO drop-strip painted strictly BEFORE active studio floor (inner half cleanly masked!)
-function paintActiveOuterAOStrip25D(g, floorOutline) {
-  if (!floorOutline || floorOutline.length < 4) return;
-  g.save();
-  g.beginPath();
-  g.moveTo(floorOutline[0].x, floorOutline[0].y);
-  for (let i = 1; i < floorOutline.length; i++) g.lineTo(floorOutline[i].x, floorOutline[i].y);
-  g.closePath();
-  g.lineJoin = "round";
-  g.strokeStyle = "rgba(20, 26, 38, 0.045)";
-  g.lineWidth = 22;
-  g.stroke();
-  g.strokeStyle = "rgba(20, 26, 38, 0.080)";
-  g.lineWidth = 11.5;
-  g.stroke();
-  g.strokeStyle = "rgba(18, 24, 36, 0.135)";
-  g.lineWidth = 5.2;
-  g.stroke();
-  g.restore();
+// Probe once per HTMLImageElement whether the AI backdrop has transparent window cutouts
+const backdropAlphaProbeCache = new WeakMap();
+let probeCanvas = null;
+
+function hasTransparentNorthWindows(img) {
+  if (!img || !img.complete || !(img.naturalWidth > 0)) return false;
+  const cached = backdropAlphaProbeCache.get(img);
+  if (cached !== undefined) return cached;
+  if (typeof document === "undefined") {
+    backdropAlphaProbeCache.set(img, false);
+    return false;
+  }
+  try {
+    if (!probeCanvas) probeCanvas = createOffscreen(4, 1);
+    if (!probeCanvas) {
+      backdropAlphaProbeCache.set(img, false);
+      return false;
+    }
+    const g = probeCanvas.ctx;
+    g.clearRect(0, 0, 4, 1);
+    // Sample 3 interior points inside the 3 north windows (mapped into natural image pixels)
+    const sx0 = Math.floor((440 / WORLD_W) * img.naturalWidth);
+    const sx1 = Math.floor((880 / WORLD_W) * img.naturalWidth);
+    const sx2 = Math.floor((1320 / WORLD_W) * img.naturalWidth);
+    const sy = Math.floor((232 / WORLD_H) * img.naturalHeight);
+    g.drawImage(img, sx0, sy, 1, 1, 0, 0, 1, 1);
+    g.drawImage(img, sx1, sy, 1, 1, 1, 0, 1, 1);
+    g.drawImage(img, sx2, sy, 1, 1, 2, 0, 1, 1);
+    const data = g.getImageData(0, 0, 3, 1).data;
+    const avgAlpha = (data[3] + data[7] + data[11]) / 3;
+    const isTransparent = avgAlpha < 200;
+    backdropAlphaProbeCache.set(img, isTransparent);
+    return isTransparent;
+  } catch {
+    backdropAlphaProbeCache.set(img, false);
+    return false;
+  }
 }
 
-// Crisp architectural threshold frame (dark-bronze shadow reveal + brushed-brass inlay) locking the eye onto the active studio
-export function paintActiveFlushPerimeter25D(g, floorOutline, geo, wallStyle) {
-  if (!floorOutline || floorOutline.length < 4) return;
-  const c = geo.colors;
-  const cf = geo.craft;
+// Pre-baked soft radial glow stamps (created ONCE lazily in browser, ZERO per-frame gradients!)
+let warmGlowStamp = null;
+let coolGlowStamp = null;
 
-  // 1. Refined dark-bronze / deep-walnut architectural shadow-line reveal right along the active studio seam
-  drawPolyOn(g, floorOutline, null, hexAlpha(shadeHex(c.ink, 0.04), 0.56), 3.1);
-  // 2. Crisp warm brushed-brass studio threshold inlay
-  drawPolyOn(g, floorOutline, null, hexAlpha(cf.brassTrim, 0.94), 1.55);
+function buildRadialStamp(r, g, b) {
+  const size = 128;
+  const half = size * 0.5;
+  const off = createOffscreen(size, size);
+  if (!off) return null;
+  const c = off.ctx;
+  const grad = c.createRadialGradient(half, half, 2, half, half, half);
+  grad.addColorStop(0.0, `rgba(${r},${g},${b},0.92)`);
+  grad.addColorStop(0.32, `rgba(${r},${g},${b},0.46)`);
+  grad.addColorStop(0.68, `rgba(${r},${g},${b},0.14)`);
+  grad.addColorStop(1.0, `rgba(${r},${g},${b},0.0)`);
+  c.fillStyle = grad;
+  c.fillRect(0, 0, size, size);
+  return off.canvas;
+}
 
-  // 3. Subtle warm sunlit rim along the open SW / SE / annex front seams so the warm studio lifts cleanly
-  const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
-  const pSW = isoToWorld(0, ISO_ROWS);
-  const pSE = isoToWorld(ISO_COLS, ISO_ROWS);
-  g.strokeStyle = "rgba(255, 250, 236, 0.44)";
-  g.lineWidth = 0.85;
-  g.beginPath();
-  g.moveTo(pSW.x, pSW.y - 1.1);
-  g.lineTo(pSE.x, pSE.y - 1.1);
-  if (brAnnex) {
-    const pN = isoToWorld(ISO_COLS, brAnnex.ay1);
-    const pAE = isoToWorld(brAnnex.ax1, brAnnex.ay1);
-    g.lineTo(pN.x, pN.y - 1.1);
-    g.lineTo(pAE.x, pAE.y - 1.1);
-  }
-  g.stroke();
+function getWarmGlowStamp() {
+  if (!warmGlowStamp) warmGlowStamp = buildRadialStamp(255, 206, 128);
+  return warmGlowStamp;
+}
 
-  // 4. Crisp brushed-brass corner threshold pins on open interior corners
-  const pins = brAnnex
-    ? [pSW, pSE, isoToWorld(ISO_COLS, brAnnex.ay1), isoToWorld(brAnnex.ax1, brAnnex.ay1)]
-    : [pSW, pSE, isoToWorld(ISO_COLS, 0)];
+function getCoolGlowStamp() {
+  if (!coolGlowStamp) coolGlowStamp = buildRadialStamp(148, 204, 255);
+  return coolGlowStamp;
+}
 
-  g.fillStyle = cf.brassTrim;
-  g.strokeStyle = hexAlpha(c.ink, 0.42);
-  g.lineWidth = 0.7;
-  for (const p of pins) {
-    g.beginPath();
-    g.arc(p.x, p.y, 2.2, 0, Math.PI * 2);
-    g.fill();
-    g.stroke();
-  }
+// Pre-baked fallback manga studio shell per themeId (1 drawImage per frame when AI backdrop is loading)
+const fallbackShellCache = new Map();
 
-  // Soft interior doorway transition highlight on north interior threshold
-  if (!wallStyle.north || wallStyle.north === "interior_partition") {
-    const nA = isoToWorld(8.2, 0), nB = isoToWorld(10.0, 0);
-    g.strokeStyle = hexAlpha(cf.brassTrim, 0.92);
-    g.lineWidth = 2.2;
-    g.beginPath(); g.moveTo(nA.x, nA.y); g.lineTo(nB.x, nB.y); g.stroke();
-  }
+function getOrBakeFallbackShell(themeId, pal) {
+  const cached = fallbackShellCache.get(themeId);
+  if (cached) return cached;
+  const off = createOffscreen(WORLD_W, WORLD_H);
+  if (!off) return null;
+  paintMangaArchitecturalShell(off.ctx, pal, themeId);
+  fallbackShellCache.set(themeId, off.canvas);
+  return off.canvas;
 }
 
 // ============================================================================
-// Exterior Cantilevered Sky-Terrace & Extended Curtain Wall Frames
+// Seamless Hand-Inked Manga Architectural Fallback Shell (2048×1152)
 // ============================================================================
 
-function paintExteriorSkyTerrace(g, placement, geo, pal, tileRect) {
-  const deckW = 2.35;
-  const railH = 0.84;
-  const slabH = 0.42;
-
-  // Helper to paint one terrace run (north along iy ∈ [-deckW, 0] or west along ix ∈ [-deckW, 0])
-  const paintNorthTerrace = (xStart, xEnd) => {
-    const yOut = -deckW;
-    const yIn = 0;
-    if (!isoBoxIntersectsRect(xStart, yOut, xEnd, yIn, railH, tileRect, 24)) return;
-
-    // Concrete deck underside thickness along outer lip
-    drawPolyOn(
-      g,
-      [isoToWorld(xStart, yOut, 0), isoToWorld(xEnd, yOut, 0), isoToWorld(xEnd, yOut, -slabH), isoToWorld(xStart, yOut, -slabH)],
-      pal.copingEdge,
-      pal.terraceInk,
-      0.7,
-    );
-    // Coping rim + weathered cedar terrace deck
-    drawPolyOn(
-      g,
-      [isoToWorld(xStart, yOut, 0), isoToWorld(xEnd, yOut, 0), isoToWorld(xEnd, yIn, 0), isoToWorld(xStart, yIn, 0)],
-      pal.coping,
-      pal.terraceInk,
-      0.7,
-    );
-    drawPolyOn(
-      g,
-      [isoToWorld(xStart, yOut + 0.28, 0.005), isoToWorld(xEnd, yOut + 0.28, 0.005), isoToWorld(xEnd, yIn - 0.14, 0.005), isoToWorld(xStart, yIn - 0.14, 0.005)],
-      pal.deckA,
-    );
-    // Deck plank seams
-    g.strokeStyle = pal.deckSeam;
-    g.lineWidth = 0.55;
-    g.beginPath();
-    for (let y = yOut + 0.56; y < yIn - 0.2; y += 0.30) {
-      const a = isoToWorld(xStart, y, 0.008), b = isoToWorld(xEnd, y, 0.008);
-      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-    }
-    g.stroke();
-
-    // Built-in architectural planter troughs along outer terrace parapet
-    for (let px = Math.ceil(xStart / 5.5) * 5.5 + 0.8; px < xEnd - 2.0; px += 5.5) {
-      if (!isoBoxIntersectsRect(px, yOut + 0.2, px + 2.0, yOut + 0.9, 1.0, tileRect, 20)) continue;
-      drawIsoBoxOn(g, px, yOut + 0.22, 0.01, 1.95, 0.55, 0.44, pal.terracePlanterTop, pal.terracePlanterL, pal.terracePlanterR, pal.terraceInk, 0.65);
-      drawPolyOn(
-        g,
-        [isoToWorld(px + 0.08, yOut + 0.28, 0.455), isoToWorld(px + 1.87, yOut + 0.28, 0.455), isoToWorld(px + 1.87, yOut + 0.71, 0.455), isoToWorld(px + 0.08, yOut + 0.71, 0.455)],
-        "#4c3e32",
-      );
-      // Lush low ornamental bushes & architectural grass tufts
-      for (let gi = 0; gi < 4; gi++) {
-        const gp = isoToWorld(px + 0.32 + gi * 0.44, yOut + 0.50, 0.48);
-        g.fillStyle = gi % 2 === 0 ? pal.terraceFoliageC : pal.terraceFoliageA;
-        g.beginPath(); g.ellipse(gp.x, gp.y - 4, 8.5, 5.2, 0, 0, Math.PI * 2); g.fill();
-        g.fillStyle = pal.terraceFoliageB;
-        g.beginPath(); g.ellipse(gp.x + 1.5, gp.y - 7.5, 5.5, 3.6, 0, 0, Math.PI * 2); g.fill();
-      }
-    }
-
-    // Translucent glass safety balustrade + brushed graphite posts & top handrail
-    const r0 = isoToWorld(xStart, yOut + 0.08, 0.04);
-    const r1 = isoToWorld(xEnd, yOut + 0.08, 0.04);
-    const r2 = isoToWorld(xEnd, yOut + 0.08, railH);
-    const r3 = isoToWorld(xStart, yOut + 0.08, railH);
-    drawPolyOn(g, [r0, r1, r2, r3], "rgba(218, 236, 250, 0.20)");
-    g.strokeStyle = pal.extRailMullion;
-    g.lineWidth = 1.45;
-    g.beginPath(); g.moveTo(r3.x, r3.y); g.lineTo(r2.x, r2.y); g.stroke();
-    g.lineWidth = 1.05;
-    g.beginPath();
-    for (let x = Math.ceil(xStart / 2.6) * 2.6; x <= xEnd; x += 2.6) {
-      const a = isoToWorld(x, yOut + 0.08, 0.02), b = isoToWorld(x, yOut + 0.08, railH);
-      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-    }
-    g.stroke();
-  };
-
-  const paintWestTerrace = (yStart, yEnd) => {
-    const xOut = -deckW;
-    const xIn = 0;
-    if (!isoBoxIntersectsRect(xOut, yStart, xIn, yEnd, railH, tileRect, 24)) return;
-
-    drawPolyOn(
-      g,
-      [isoToWorld(xOut, yStart, 0), isoToWorld(xOut, yEnd, 0), isoToWorld(xOut, yEnd, -slabH), isoToWorld(xOut, yStart, -slabH)],
-      pal.copingEdge,
-      pal.terraceInk,
-      0.7,
-    );
-    drawPolyOn(
-      g,
-      [isoToWorld(xOut, yStart, 0), isoToWorld(xIn, yStart, 0), isoToWorld(xIn, yEnd, 0), isoToWorld(xOut, yEnd, 0)],
-      pal.coping,
-      pal.terraceInk,
-      0.7,
-    );
-    drawPolyOn(
-      g,
-      [isoToWorld(xOut + 0.28, yStart, 0.005), isoToWorld(xIn - 0.14, yStart, 0.005), isoToWorld(xIn - 0.14, yEnd, 0.005), isoToWorld(xOut + 0.28, yEnd, 0.005)],
-      pal.deckB,
-    );
-    g.strokeStyle = pal.deckSeam;
-    g.lineWidth = 0.55;
-    g.beginPath();
-    for (let x = xOut + 0.56; x < xIn - 0.2; x += 0.30) {
-      const a = isoToWorld(x, yStart, 0.008), b = isoToWorld(x, yEnd, 0.008);
-      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-    }
-    g.stroke();
-
-    for (let py = Math.ceil(yStart / 5.2) * 5.2 + 0.8; py < yEnd - 2.0; py += 5.2) {
-      if (!isoBoxIntersectsRect(xOut + 0.2, py, xOut + 0.9, py + 2.0, 1.0, tileRect, 20)) continue;
-      drawIsoBoxOn(g, xOut + 0.22, py, 0.01, 0.55, 1.95, 0.44, pal.terracePlanterTop, pal.terracePlanterL, pal.terracePlanterR, pal.terraceInk, 0.65);
-      for (let gi = 0; gi < 4; gi++) {
-        const gp = isoToWorld(xOut + 0.50, py + 0.32 + gi * 0.44, 0.48);
-        g.fillStyle = gi % 2 === 0 ? pal.terraceFoliageC : pal.terraceFoliageA;
-        g.beginPath(); g.ellipse(gp.x, gp.y - 4, 8.2, 5.0, 0, 0, Math.PI * 2); g.fill();
-        g.fillStyle = pal.terraceFoliageB;
-        g.beginPath(); g.ellipse(gp.x - 1.5, gp.y - 7.2, 5.2, 3.4, 0, 0, Math.PI * 2); g.fill();
-      }
-    }
-
-    const r0 = isoToWorld(xOut + 0.08, yStart, 0.04);
-    const r1 = isoToWorld(xOut + 0.08, yEnd, 0.04);
-    const r2 = isoToWorld(xOut + 0.08, yEnd, railH);
-    const r3 = isoToWorld(xOut + 0.08, yStart, railH);
-    drawPolyOn(g, [r0, r1, r2, r3], "rgba(218, 236, 250, 0.18)");
-    g.strokeStyle = pal.extRailMullion;
-    g.lineWidth = 1.45;
-    g.beginPath(); g.moveTo(r3.x, r3.y); g.lineTo(r2.x, r2.y); g.stroke();
-    g.lineWidth = 1.05;
-    g.beginPath();
-    for (let y = Math.ceil(yStart / 2.6) * 2.6; y <= yEnd; y += 2.6) {
-      const a = isoToWorld(xOut + 0.08, y, 0.02), b = isoToWorld(xOut + 0.08, y, railH);
-      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
-    }
-    g.stroke();
-  };
-
-  if (placement.northExterior && placement.westExterior) {
-    // Wraparound NW corner sky-terrace (start west rail at -deckW so glass rail wraps the corner seamlessly)
-    paintNorthTerrace(-deckW, 38);
-    paintWestTerrace(-deckW, 26);
-  } else if (placement.northExterior) {
-    paintNorthTerrace(-24, 38);
+function drawInkRect(ctx, x, y, w, h, fill, stroke = null, lw = 1.6) {
+  if (fill) {
+    ctx.fillStyle = fill;
+    ctx.fillRect(x, y, w, h);
+  }
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lw;
+    ctx.strokeRect(x, y, w, h);
   }
 }
 
-// Extended exterior glass curtain wall segments continuing seamlessly past the active studio
-function paintExtendedExteriorCurtainWalls(g, placement, geo, neMaxX, tileRect) {
-  const c = geo.colors;
-  const thick = 0.24;
-  const mullionCol = shadeHex(c.glassMullion, 0.08);
-  const baySpan = 4.6;
-  const pierW = 0.72;
+function drawMangaBushCluster(ctx, cx, cy, r, pal) {
+  ctx.fillStyle = pal.foliageC;
+  ctx.beginPath();
+  ctx.arc(cx - r * 0.55, cy + r * 0.14, r * 0.72, 0, Math.PI * 2);
+  ctx.arc(cx + r * 0.52, cy + r * 0.16, r * 0.68, 0, Math.PI * 2);
+  ctx.arc(cx, cy - r * 0.12, r * 0.85, 0, Math.PI * 2);
+  ctx.fill();
 
-  const paintExtSpan = (isNW, aStart, aEnd) => {
-    if (aEnd <= aStart + 0.05) return;
-    if (isNW) {
-      if (!isoBoxIntersectsRect(-thick, aStart, 0.1, aEnd, WALL_H, tileRect, 24)) return;
-    } else {
-      if (!isoBoxIntersectsRect(aStart, -thick, aEnd, 0.1, WALL_H, tileRect, 24)) return;
-    }
+  ctx.fillStyle = pal.foliageA;
+  ctx.beginPath();
+  ctx.arc(cx - r * 0.38, cy - r * 0.08, r * 0.62, 0, Math.PI * 2);
+  ctx.arc(cx + r * 0.34, cy - r * 0.02, r * 0.58, 0, Math.PI * 2);
+  ctx.fill();
 
-    const p0 = isNW ? isoToWorld(0, aStart, 0) : isoToWorld(aStart, 0, 0);
-    const p1 = isNW ? isoToWorld(0, aEnd, 0) : isoToWorld(aEnd, 0, 0);
-    const p2 = isNW ? isoToWorld(0, aEnd, WALL_H) : isoToWorld(aEnd, 0, WALL_H);
-    const p3 = isNW ? isoToWorld(0, aStart, WALL_H) : isoToWorld(aStart, 0, WALL_H);
+  ctx.fillStyle = pal.foliageB;
+  ctx.beginPath();
+  ctx.arc(cx - r * 0.18, cy - r * 0.34, r * 0.44, 0, Math.PI * 2);
+  ctx.arc(cx + r * 0.24, cy - r * 0.26, r * 0.34, 0, Math.PI * 2);
+  ctx.fill();
 
-    // Top parapet thickness cap
-    if (isNW) {
-      drawPolyOn(
-        g,
-        [isoToWorld(-thick, aStart, WALL_H), isoToWorld(0, aStart, WALL_H), isoToWorld(0, aEnd, WALL_H), isoToWorld(-thick, aEnd, WALL_H)],
-        c.wallPlaster,
-        shadeHex(c.plinthFront, -0.08),
-        0.7,
-      );
-    } else {
-      drawPolyOn(
-        g,
-        [isoToWorld(aStart, -thick, WALL_H), isoToWorld(aEnd, -thick, WALL_H), isoToWorld(aEnd, 0, WALL_H), isoToWorld(aStart, 0, WALL_H)],
-        c.wallPlaster,
-        shadeHex(c.plinthFront, -0.08),
-        0.7,
-      );
-    }
-
-    // Subtle glass sheen strip + low knee wall + oak sill
-    drawPolyOn(g, [p0, p1, p2, p3], "rgba(255, 255, 255, 0.035)");
-    const kb2 = isNW ? isoToWorld(0, aEnd, 0.42) : isoToWorld(aEnd, 0, 0.42);
-    const kb3 = isNW ? isoToWorld(0, aStart, 0.42) : isoToWorld(aStart, 0, 0.42);
-    const solidCol = isNW ? c.wallPlaster : c.wallShade;
-    drawPolyOn(g, [p0, p1, kb2, kb3], solidCol, hexAlpha(c.ink, 0.16), 0.7);
-    g.strokeStyle = shadeHex(c.deskEdge, -0.06);
-    g.lineWidth = 1.9;
-    g.beginPath(); g.moveTo(kb3.x, kb3.y); g.lineTo(kb2.x, kb2.y); g.stroke();
-
-    // Repeating piers & mullions matching active suite rhythm
-    const solidStroke = hexAlpha(c.plinthDeep, 0.50);
-    for (let u = Math.floor(aStart / baySpan) * baySpan; u < aEnd; u += baySpan) {
-      const pA = Math.max(aStart, u);
-      const pB = Math.min(aEnd, u + pierW);
-      if (pB > pA + 0.08) {
-        const sA = isNW ? isoToWorld(0, pA, 0) : isoToWorld(pA, 0, 0);
-        const sB = isNW ? isoToWorld(0, pB, 0) : isoToWorld(pB, 0, 0);
-        const sC = isNW ? isoToWorld(0, pB, WALL_H) : isoToWorld(pB, 0, WALL_H);
-        const sD = isNW ? isoToWorld(0, pA, WALL_H) : isoToWorld(pA, 0, WALL_H);
-        drawPolyOn(g, [sA, sB, sC, sD], solidCol, solidStroke, 0.7);
-      }
-      const winA = Math.max(aStart, u + pierW);
-      const winB = Math.min(aEnd, u + baySpan);
-      if (winB > winA + 0.25) {
-        const sub = 3;
-        for (let mi = 0; mi <= sub; mi++) {
-          const pos = lerp(winA, winB, mi / sub);
-          const ma = isNW ? isoToWorld(0, pos, 0.42) : isoToWorld(pos, 0, 0.42);
-          const mb = isNW ? isoToWorld(0, pos, WALL_H) : isoToWorld(pos, 0, WALL_H);
-          g.strokeStyle = hexAlpha(mullionCol, mi === 0 || mi === sub ? 0.80 : 0.62);
-          g.lineWidth = mi === 0 || mi === sub ? 1.65 : 1.2;
-          g.beginPath(); g.moveTo(ma.x, ma.y); g.lineTo(mb.x, mb.y); g.stroke();
-        }
-        const trA = isNW ? isoToWorld(0, winA, 3.08) : isoToWorld(winA, 0, 3.08);
-        const trB = isNW ? isoToWorld(0, winB, 3.08) : isoToWorld(winB, 0, 3.08);
-        g.strokeStyle = hexAlpha(mullionCol, 0.62);
-        g.lineWidth = 1.1;
-        g.beginPath(); g.moveTo(trA.x, trA.y); g.lineTo(trB.x, trB.y); g.stroke();
-      }
-    }
-
-    // Header cornice rail
-    g.strokeStyle = hexAlpha(mullionCol, 0.84);
-    g.lineWidth = 1.9;
-    g.beginPath(); g.moveTo(p3.x, p3.y); g.lineTo(p2.x, p2.y); g.stroke();
-  };
-
-  if (placement.northExterior) {
-    if (!placement.westExterior) {
-      paintExtSpan(false, -24, 0);
-    }
-    paintExtSpan(false, neMaxX, 38);
-  }
-  if (placement.westExterior) {
-    paintExtSpan(true, ISO_ROWS, 26);
-  }
+  ctx.strokeStyle = pal.ink;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(cx, cy - r * 0.12, r * 0.85, Math.PI * 1.05, Math.PI * 1.95);
+  ctx.stroke();
 }
 
-// ============================================================================
-// Interior Frameless Glass-and-Wood Studio Partition (Replaces Exterior Wall on Interior Sides)
-// ============================================================================
+function paintMangaArchitecturalShell(ctx, pal, themeId) {
+  // 1. Cozy illustrated outer diorama rooftop/garden margin (covers 0..2048 × 0..1152 so ZERO void!)
+  ctx.fillStyle = pal.outerBg;
+  ctx.fillRect(0, 0, WORLD_W, WORLD_H);
 
-export function paintInteriorPartitionWall25D(g, isNW, geo, ctxHelpers) {
-  const { paintFramedArtOn } = ctxHelpers;
-  const c = geo.colors;
-  const cf = geo.craft;
-  const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
-  const neSpanLen = brAnnex ? brAnnex.ax1 : ISO_COLS;
-  const spanLen = isNW ? ISO_ROWS : neSpanLen;
-  const h = INT_WALL_H;
-  const mullionCol = shadeHex(c.glassMullion, 0.14);
-  const solidCol = isNW ? c.wallPlaster : c.wallShade;
-  const solidStroke = hexAlpha(c.plinthDeep, 0.50);
-
-  const p0 = isoToWorld(0, 0, 0);
-  const p1 = isNW ? isoToWorld(0, ISO_ROWS, 0) : isoToWorld(neSpanLen, 0, 0);
-  const p2 = isNW ? isoToWorld(0, ISO_ROWS, h) : isoToWorld(neSpanLen, 0, h);
-  const p3 = isoToWorld(0, 0, h);
-
-  // Architectural frosted glazing wash (~24% milk/cool frost) so outer wings read softly recessed behind real studio glass
-  drawPolyOn(g, [p0, p1, p2, p3], "rgba(232, 238, 244, 0.24)");
-
-  // Architectural frosted acoustic privacy band (z = 0.88..1.34) with refined thin satin transom hairlines
-  const fr0 = isoToWorld(0, 0, 0.88);
-  const fr1 = isNW ? isoToWorld(0, ISO_ROWS, 0.88) : isoToWorld(neSpanLen, 0, 0.88);
-  const fr2 = isNW ? isoToWorld(0, ISO_ROWS, 1.34) : isoToWorld(neSpanLen, 0, 1.34);
-  const fr3 = isoToWorld(0, 0, 1.34);
-  drawPolyOn(g, [fr0, fr1, fr2, fr3], "rgba(246, 248, 251, 0.30)");
-  g.strokeStyle = "rgba(128, 138, 152, 0.28)";
-  g.lineWidth = 0.75;
-  g.beginPath();
-  g.moveTo(fr0.x, fr0.y); g.lineTo(fr1.x, fr1.y);
-  g.moveTo(fr3.x, fr3.y); g.lineTo(fr2.x, fr2.y);
-  g.stroke();
-
-  // Delicate diagonal specular glass reflection bands
-  for (let k = 0; k < 3; k++) {
-    const u = 0.14 + k * 0.28;
-    const a = isNW ? isoToWorld(0, u * spanLen, h) : isoToWorld(u * spanLen, 0, h);
-    const b = isNW ? isoToWorld(0, (u + 0.036) * spanLen, h) : isoToWorld((u + 0.036) * spanLen, 0, h);
-    const cc = isNW ? isoToWorld(0, (u + 0.095) * spanLen, 0.34) : isoToWorld((u + 0.095) * spanLen, 0, 0.34);
-    const d = isNW ? isoToWorld(0, (u + 0.059) * spanLen, 0.34) : isoToWorld((u + 0.059) * spanLen, 0, 0.34);
-    drawPolyOn(g, [a, b, cc, d], "rgba(255, 255, 255, 0.085)");
+  // Subtle hand-drawn warm manga courtyard stone pavers on outer perimeter
+  ctx.strokeStyle = "rgba(45, 34, 38, 0.07)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= WORLD_W; x += 64) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, WORLD_H);
   }
-
-  // Low oak architectural base curb (z = 0..0.34)
-  const kb2 = isNW ? isoToWorld(0, ISO_ROWS, 0.34) : isoToWorld(neSpanLen, 0, 0.34);
-  const kb3 = isoToWorld(0, 0, 0.34);
-  drawPolyOn(g, [p0, p1, kb2, kb3], solidCol, hexAlpha(c.ink, 0.16), 0.68);
-  g.strokeStyle = shadeHex(c.deskEdge, -0.05);
-  g.lineWidth = 1.9;
-  g.beginPath(); g.moveTo(kb3.x, kb3.y); g.lineTo(kb2.x, kb2.y); g.stroke();
-
-  // Solid architectural piers (at existing window gaps so framed art, clock & bedroom privacy stay 100% intact!)
-  const wins = isNW
-    ? geo.westWindows
-    : (brAnnex?.annexWindow ? [...geo.northWindows, brAnnex.annexWindow] : geo.northWindows);
-
-  const paintPier = (a0, a1, tintCol = solidCol, wainCol = null) => {
-    const sA = isNW ? isoToWorld(0, a0, 0) : isoToWorld(a0, 0, 0);
-    const sB = isNW ? isoToWorld(0, a1, 0) : isoToWorld(a1, 0, 0);
-    const sC = isNW ? isoToWorld(0, a1, h) : isoToWorld(a1, 0, h);
-    const sD = isNW ? isoToWorld(0, a0, h) : isoToWorld(a0, 0, h);
-    drawPolyOn(g, [sA, sB, sC, sD], tintCol, solidStroke, 0.72);
-    if (wainCol) {
-      const wA = isNW ? isoToWorld(0, a0, 0.56) : isoToWorld(a0, 0, 0.56);
-      const wB = isNW ? isoToWorld(0, a1, 0.56) : isoToWorld(a1, 0, 0.56);
-      drawPolyOn(g, [sA, sB, wB, wA], wainCol, hexAlpha(c.ink, 0.14), 0.6);
-    }
-    const bA = isNW ? isoToWorld(0, a0, 0.12) : isoToWorld(a0, 0, 0.12);
-    const bB = isNW ? isoToWorld(0, a1, 0.12) : isoToWorld(a1, 0, 0.12);
-    drawPolyOn(g, [sA, sB, bB, bA], shadeHex(wainCol || tintCol, -0.06));
-  };
-
-  let cursor = 0;
-  for (const w of wins) {
-    const isBedroomWin = !isNW && brAnnex && w === brAnnex.annexWindow;
-    if (w.s0 > cursor + 0.05) {
-      if (isBedroomWin && cursor < ISO_COLS - 0.05) {
-        paintPier(cursor, ISO_COLS);
-        paintPier(ISO_COLS, w.s0, shadeHex(brAnnex.palette.wallTint, -0.02), brAnnex.palette.wallAccent);
-      } else if (isBedroomWin) {
-        paintPier(cursor, w.s0, shadeHex(brAnnex.palette.wallTint, -0.02), brAnnex.palette.wallAccent);
-      } else {
-        paintPier(cursor, w.s0);
-      }
-    }
-
-    if (isBedroomWin) {
-      // Frosted cozy corridor clerestory transom window with sheer curtains for the bedroom wing
-      const sillZ = 0.72;
-      const ws0 = isoToWorld(w.s0, 0, 0), ws1 = isoToWorld(w.s1, 0, 0);
-      const ws2 = isoToWorld(w.s1, 0, sillZ), ws3 = isoToWorld(w.s0, 0, sillZ);
-      drawPolyOn(g, [ws0, ws1, ws2, ws3], brAnnex.palette.wallAccent, hexAlpha(c.ink, 0.16), 0.68);
-      // Warm frosted glass pane for bedroom privacy
-      const fg2 = isoToWorld(w.s1, 0, h - 0.18), fg3 = isoToWorld(w.s0, 0, h - 0.18);
-      drawPolyOn(g, [ws3, ws2, fg2, fg3], "rgba(246, 242, 234, 0.56)");
-      const cCol = hexAlpha(brAnnex.palette.curtain || "#f4efe6", 0.74);
-      const cEdge = hexAlpha(shadeHex(brAnnex.palette.curtain || "#f4efe6", -0.18), 0.70);
-      const cSpan = (w.s1 - w.s0) * 0.28;
-      for (const side of [-1, 1]) {
-        const outX = side === -1 ? w.s0 + 0.02 : w.s1 - 0.02;
-        const inTop = side === -1 ? w.s0 + cSpan : w.s1 - cSpan;
-        const inTie = side === -1 ? w.s0 + cSpan * 0.45 : w.s1 - cSpan * 0.45;
-        const inBot = side === -1 ? w.s0 + cSpan * 0.72 : w.s1 - cSpan * 0.72;
-        drawPolyOn(
-          g,
-          [isoToWorld(outX, 0, h - 0.20), isoToWorld(inTop, 0, h - 0.20), isoToWorld(inTie, 0, 1.48), isoToWorld(inBot, 0, sillZ + 0.04), isoToWorld(outX, 0, sillZ + 0.04)],
-          cCol,
-          cEdge,
-          0.6,
-        );
-      }
-      cursor = w.s1;
-      continue;
-    }
-
-    // Slim interior architectural mullions
-    const mCount = Math.max(1, (w.mullions || 2) + 1);
-    for (let mi = 0; mi <= mCount; mi++) {
-      const pos = lerp(w.s0, w.s1, mi / mCount);
-      const ma = isNW ? isoToWorld(0, pos, 0.34) : isoToWorld(pos, 0, 0.34);
-      const mb = isNW ? isoToWorld(0, pos, h) : isoToWorld(pos, 0, h);
-      g.strokeStyle = hexAlpha(mullionCol, mi === 0 || mi === mCount ? 0.78 : 0.55);
-      g.lineWidth = mi === 0 || mi === mCount ? 1.55 : 1.05;
-      g.beginPath(); g.moveTo(ma.x, ma.y); g.lineTo(mb.x, mb.y); g.stroke();
-    }
-    cursor = w.s1;
+  for (let y = 0; y <= WORLD_H; y += 56) {
+    ctx.moveTo(0, y);
+    ctx.lineTo(WORLD_W, y);
   }
+  ctx.stroke();
 
-  if (cursor < spanLen - 0.05) {
-    if (!isNW && brAnnex && cursor >= ISO_COLS - 0.05) {
-      paintPier(cursor, spanLen, shadeHex(brAnnex.palette.wallTint, -0.02), brAnnex.palette.wallAccent);
-    } else {
-      paintPier(cursor, spanLen);
-    }
+  // Warm wooden rooftop terrace deck framing the studio on West, East-South, and South
+  drawInkRect(ctx, 44, 152, 160, 824, pal.outerDeck, pal.ink, 1.8);
+  drawInkRect(ctx, 1846, 196, 156, 780, pal.outerDeck, pal.ink, 1.8);
+  drawInkRect(ctx, 196, 948, 1656, 148, pal.outerDeck, pal.ink, 1.8);
+  // Cozy SE outdoor balcony garden below bedroom annex (x=1528..1852, y=610..948)
+  drawInkRect(ctx, ANNEX_OUTER_X0, ANNEX_OUTER_Y1, 324, 338, pal.outerDeck, pal.ink, 1.8);
+
+  // Deck plank seams on terrace & SE garden deck
+  ctx.strokeStyle = pal.outerDeckLine;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let y = 176; y < 972; y += 22) {
+    ctx.moveTo(46, y); ctx.lineTo(202, y);
+    if (y >= 210) { ctx.moveTo(1848, y); ctx.lineTo(2000, y); }
   }
-
-  // Keep studio framed gallery artwork & bedroom pier botanical art on the solid piers
-  if (!isNW) {
-    if (typeof paintFramedArtOn === "function") {
-      for (const art of geo.decor.framedArt) paintFramedArtOn(g, art);
-    }
-    if (brAnnex) {
-      const jBot = isoToWorld(brAnnex.wallW, 0, 0);
-      const jTop = isoToWorld(brAnnex.wallW, 0, h);
-      g.strokeStyle = hexAlpha(shadeHex(brAnnex.palette.bedWood, -0.08), 0.52);
-      g.lineWidth = 1.9;
-      g.beginPath(); g.moveTo(jBot.x, jBot.y); g.lineTo(jTop.x, jTop.y); g.stroke();
-
-      // Keep annex north-east botanical mini-frame on the solid bedroom pier
-      const pierX0 = (brAnnex.annexWindow ? brAnnex.annexWindow.s1 : ISO_COLS + 2.2) + 0.30;
-      const pierX1 = Math.min(brAnnex.ax1 - 0.28, pierX0 + 0.86);
-      if (brAnnex.northPierArt && pierX1 - pierX0 >= 0.42) {
-        const f0 = isoToWorld(pierX0, 0.01, 1.32);
-        const f1 = isoToWorld(pierX1, 0.01, 1.32);
-        const f2 = isoToWorld(pierX1, 0.01, 2.06);
-        const f3 = isoToWorld(pierX0, 0.01, 2.06);
-        drawPolyOn(g, [f0, f1, f2, f3], "#faf7f2", shadeHex(brAnnex.palette.bedWood, -0.10), 1.4);
-        const mp = (u, v) => ({
-          x: lerp(lerp(f0.x, f1.x, u), lerp(f3.x, f2.x, u), v),
-          y: lerp(lerp(f0.y, f1.y, u), lerp(f3.y, f2.y, u), v),
-        });
-        drawPolyOn(g, [mp(0.14, 0.14), mp(0.86, 0.14), mp(0.86, 0.86), mp(0.14, 0.86)], "#dfe8dc");
-        const s0 = mp(0.42, 0.22), s1 = mp(0.58, 0.78);
-        g.strokeStyle = "#527358"; g.lineWidth = 1.0;
-        g.beginPath(); g.moveTo(s0.x, s0.y); g.lineTo(s1.x, s1.y); g.stroke();
-        g.fillStyle = "#6c9172";
-        const l1 = mp(0.36, 0.50), l2 = mp(0.64, 0.46), l3 = mp(0.52, 0.72);
-        g.beginPath();
-        g.ellipse(l1.x, l1.y, 2.5, 1.2, -0.45, 0, Math.PI * 2);
-        g.ellipse(l2.x, l2.y, 2.5, 1.2, 0.45, 0, Math.PI * 2);
-        g.ellipse(l3.x, l3.y, 2.0, 1.0, 0.1, 0, Math.PI * 2);
-        g.fill();
-      }
-    }
+  for (let y = ANNEX_OUTER_Y1 + 22; y < 944; y += 22) {
+    ctx.moveTo(ANNEX_OUTER_X0 + 2, y); ctx.lineTo(ANNEX_OUTER_X1 - 2, y);
   }
-
-  // Slim warm oak + brushed-brass top architectural header rail (clean interior studio cap)
-  g.strokeStyle = shadeHex(c.deskEdge, -0.10);
-  g.lineWidth = 2.6;
-  g.lineCap = "round";
-  g.beginPath(); g.moveTo(p3.x, p3.y); g.lineTo(p2.x, p2.y); g.stroke();
-  g.strokeStyle = hexAlpha(cf.brassTrim, 0.62);
-  g.lineWidth = 0.85;
-  g.beginPath(); g.moveTo(p3.x, p3.y + 1.6); g.lineTo(p2.x, p2.y + 1.6); g.stroke();
-}
-
-// ============================================================================
-// Procedural Neighboring Office Furniture & Architectural Props (Back & Cutaway Front)
-// ============================================================================
-
-function drawOuterDesk(g, x0, y0, w, d, pal, isFront, facingSouth = true) {
-  const legH = isFront ? 0.24 : 0.64;
-  const topH = isFront ? 0.06 : 0.08;
-  const surfZ = legH + topH;
-  drawGroundedShadowOn(g, x0, y0, x0 + w, y0 + d, isFront ? 0.42 : 0.52);
-
-  // Tapered muted legs
-  g.strokeStyle = pal.woodR;
-  g.lineWidth = isFront ? 1.3 : 1.7;
-  const inset = 0.09;
-  for (const [lx, ly] of [
-    [x0 + inset, y0 + inset],
-    [x0 + w - inset, y0 + inset],
-    [x0 + inset, y0 + d - inset],
-    [x0 + w - inset, y0 + d - inset],
-  ]) {
-    const a = isoToWorld(lx, ly, 0), b = isoToWorld(lx, ly, legH);
-    g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+  for (let x = 220; x < 1848; x += 48) {
+    ctx.moveTo(x, 950); ctx.lineTo(x, 1094);
   }
+  ctx.stroke();
 
-  // Calm matte desktop slab
-  drawIsoBoxOn(g, x0, y0, legH, w, d, topH, pal.deskTop, pal.deskSideL, pal.deskSideR, pal.inkSoft, 0.52);
-
-  // Tonal desk mat
-  drawPolyOn(
-    g,
-    [
-      isoToWorld(x0 + w * 0.22, y0 + d * 0.30, surfZ + 0.004),
-      isoToWorld(x0 + w * 0.78, y0 + d * 0.30, surfZ + 0.004),
-      isoToWorld(x0 + w * 0.78, y0 + d * 0.78, surfZ + 0.004),
-      isoToWorld(x0 + w * 0.22, y0 + d * 0.78, surfZ + 0.004),
-    ],
-    pal.deskMat,
-  );
-
-  // Soft muted tonal monitor / laptop (NO stark dark rectangles! Strictly <= FRONT_MAX_Z on foreground!)
-  const mw = Math.min(0.62, w * 0.44);
-  const mx = x0 + (w - mw) * 0.5;
-  const my = facingSouth ? y0 + d * 0.22 : y0 + d * 0.72;
-  if (isFront) {
-    drawIsoBoxOn(g, mx, my, surfZ + 0.005, mw, 0.05, 0.12, pal.monitorTop, pal.monitorSideL, pal.monitorSideR, pal.inkHair, 0.42);
-  } else {
-    drawIsoBoxOn(g, mx, my, surfZ + 0.10, mw, 0.04, 0.40, pal.monitorTop, pal.monitorSideL, pal.monitorSideR, pal.inkHair, 0.45);
-    const s0 = isoToWorld(mx + 0.03, my + 0.044, surfZ + 0.13);
-    const s1 = isoToWorld(mx + mw - 0.03, my + 0.044, surfZ + 0.13);
-    const s2 = isoToWorld(mx + mw - 0.03, my + 0.044, surfZ + 0.47);
-    const s3 = isoToWorld(mx + 0.03, my + 0.044, surfZ + 0.47);
-    drawPolyOn(g, [s0, s1, s2, s3], pal.monitorScreen);
-  }
-}
-
-function drawOuterChair(g, ix, iy, pal, isFront) {
-  const seatZ = isFront ? 0.18 : 0.36;
-  const backH = isFront ? Math.min(0.20, FRONT_MAX_Z - seatZ - 0.04) : 0.40;
-  drawIsoShadowOn(g, ix, iy, 0.20, 0.055);
-  drawIsoCylinderOn(g, ix, iy, seatZ, 0.18, 0.05, pal.chairTop, pal.chairShade, shadeHex(pal.chairShade, -0.06), pal.inkHair);
-  drawIsoBoxOn(g, ix - 0.13, iy + 0.10, seatZ + 0.04, 0.26, 0.05, backH, pal.chairTop, pal.chairShade, shadeHex(pal.chairShade, -0.08), pal.inkHair, 0.42);
-}
-
-function drawOuterSofa(g, x0, y0, w, d, pal, isFront, horizontal = true) {
-  const baseZ = 0.04;
-  const seatH = isFront ? 0.19 : 0.28;
-  const backH = isFront ? 0.38 : 0.64;
-  const armH = isFront ? Math.min(backH * 0.78, FRONT_MAX_Z - baseZ) : backH * 0.74;
-  drawGroundedShadowOn(g, x0, y0, x0 + w, y0 + d, isFront ? 0.44 : 0.56);
-  drawIsoBoxOn(g, x0 + 0.04, y0 + 0.04, baseZ, w - 0.08, d - 0.08, seatH, pal.sofaTop, pal.sofaL, pal.sofaR, pal.inkSoft, 0.50);
-  if (horizontal) {
-    drawIsoBoxOn(g, x0, y0, baseZ, w, Math.min(0.20, d * 0.28), backH, pal.sofaTop, pal.sofaL, pal.sofaR, pal.inkSoft, 0.52);
-    drawIsoBoxOn(g, x0, y0, baseZ, 0.14, d, armH, pal.sofaTop, pal.sofaL, pal.sofaR, pal.inkHair, 0.42);
-    drawIsoBoxOn(g, x0 + w - 0.14, y0, baseZ, 0.14, d, armH, pal.sofaTop, pal.sofaL, pal.sofaR, pal.inkHair, 0.42);
-    // Quiet tonal cushion matching the calm sofa family (no vivid accent pop!)
-    drawIsoBoxOn(g, x0 + 0.26, y0 + 0.18, baseZ + seatH, 0.22, 0.10, isFront ? 0.14 : 0.21, pal.cushionSoft, shadeHex(pal.cushionSoft, -0.07), shadeHex(pal.cushionSoft, -0.14), pal.inkHair, 0.38);
-  } else {
-    drawIsoBoxOn(g, x0, y0, baseZ, Math.min(0.20, w * 0.28), d, backH, pal.sofaTop, pal.sofaL, pal.sofaR, pal.inkSoft, 0.52);
-    drawIsoBoxOn(g, x0, y0, baseZ, w, 0.14, armH, pal.sofaTop, pal.sofaL, pal.sofaR, pal.inkHair, 0.42);
-    drawIsoBoxOn(g, x0, y0 + d - 0.14, baseZ, w, 0.14, armH, pal.sofaTop, pal.sofaL, pal.sofaR, pal.inkHair, 0.42);
-  }
-}
-
-function drawOuterTable(g, x0, y0, w, d, pal, isFront, isConf = false) {
-  const legH = isFront ? (isConf ? 0.26 : 0.20) : (isConf ? 0.64 : 0.34);
-  const topH = isFront ? 0.06 : 0.07;
-  drawGroundedShadowOn(g, x0, y0, x0 + w, y0 + d, isFront ? 0.42 : 0.54);
-  g.strokeStyle = pal.woodR;
-  g.lineWidth = 1.4;
-  for (const [dx, dy] of [[0.14, 0.14], [w - 0.14, 0.14], [0.14, d - 0.14], [w - 0.14, d - 0.14]]) {
-    const a = isoToWorld(x0 + dx, y0 + dy, 0), b = isoToWorld(x0 + dx, y0 + dy, legH);
-    g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
-  }
-  const topC = isConf ? pal.deskTop : pal.woodTop;
-  const sideL = isConf ? pal.deskSideL : pal.woodL;
-  const sideR = isConf ? pal.deskSideR : pal.woodR;
-  drawIsoBoxOn(g, x0, y0, legH, w, d, topH, topC, sideL, sideR, pal.inkSoft, 0.50);
-}
-
-function drawOuterPlant(g, ix, iy, pal, isFront, scale = 1) {
-  drawIsoShadowOn(g, ix, iy, 0.22 * scale, 0.06);
-  const potH = isFront ? 0.19 : 0.32 * scale;
-  const potR = isFront ? 0.16 : 0.19 * scale;
-  drawIsoCylinderOn(g, ix, iy, 0, potR, potH, pal.planterTop, pal.planterL, pal.planterR, pal.inkHair);
-  // Keep foliage strictly under FRONT_MAX_Z (0.45 * 36 = 16.2px) when foreground
-  const crown = isoToWorld(ix, iy, isFront ? 0.31 : (potH + 0.26 * scale));
-  const rx = isFront ? 6.8 : 10.6 * scale;
-  const ry = isFront ? 4.1 : 7.4 * scale;
-  g.fillStyle = pal.foliageC;
-  g.beginPath();
-  g.ellipse(crown.x - rx * 0.44, crown.y + 1, rx * 0.70, ry * 0.70, -0.35, 0, Math.PI * 2);
-  g.ellipse(crown.x + rx * 0.44, crown.y + 1, rx * 0.70, ry * 0.70, 0.35, 0, Math.PI * 2);
-  g.fill();
-  g.fillStyle = pal.foliageA;
-  g.beginPath();
-  g.ellipse(crown.x, crown.y - (isFront ? 1.4 : 4.2 * scale), rx * 0.78, ry * 0.78, 0, 0, Math.PI * 2);
-  g.fill();
-  g.fillStyle = pal.foliageB;
-  g.beginPath();
-  g.ellipse(crown.x + 1.1, crown.y - (isFront ? 2.4 : 6.8 * scale), rx * 0.46, ry * 0.46, 0, 0, Math.PI * 2);
-  g.fill();
-}
-
-function drawOuterColumn(g, ix, iy, pal, isFront) {
-  const s = 0.44;
-  const h = isFront ? 0.42 : 2.60;
-  drawGroundedShadowOn(g, ix, iy, ix + s, iy + s, isFront ? 0.36 : 0.44);
-  drawIsoBoxOn(g, ix, iy, 0, s, s, h, pal.colTop, pal.colL, pal.colR, pal.inkHair, 0.50);
-  // Subtle recessed stone plinth collar
-  drawIsoBoxOn(g, ix - 0.015, iy - 0.015, 0, s + 0.03, s + 0.03, 0.10, pal.colL, pal.colR, shadeHex(pal.colR, -0.05), pal.inkHair, 0.40);
-}
-
-function drawOuterCredenzaOrShelf(g, x0, y0, w, d, pal, isFront, tall = false) {
-  const h = isFront ? 0.38 : (tall ? 1.48 : 0.68);
-  drawGroundedShadowOn(g, x0, y0, x0 + w, y0 + d, isFront ? 0.40 : 0.52);
-  drawIsoBoxOn(g, x0, y0, 0, w, d, Math.min(h, 0.54), pal.woodTop, pal.woodL, pal.woodR, pal.inkSoft, 0.50);
-  if (!isFront && tall) {
-    // Calm muted upper architectural shelves (tonal, no loud colorful book clutter!)
-    drawIsoBoxOn(g, x0 + 0.03, y0 + 0.03, 1.00, w - 0.06, d - 0.06, 0.06, pal.deskTop, pal.deskSideL, pal.deskSideR, pal.inkHair, 0.42);
-    drawIsoBoxOn(g, x0, y0, h - 0.06, w, d, 0.06, pal.deskTop, pal.deskSideL, pal.deskSideR, pal.inkHair, 0.45);
-  }
-}
-
-function drawOuterGlassPartition(g, ax, ay, bx, by, pal, isFront) {
-  const h = isFront ? 0.38 : 1.85;
-  const p0 = isoToWorld(ax, ay, 0);
-  const p1 = isoToWorld(bx, by, 0);
-  const p2 = isoToWorld(bx, by, h);
-  const p3 = isoToWorld(ax, ay, h);
-  if (isFront) {
-    const m2 = isoToWorld(bx, by, 0.26);
-    const m3 = isoToWorld(ax, ay, 0.26);
-    drawPolyOn(g, [p0, p1, m2, m3], pal.wallShade, pal.inkHair, 0.50);
-    drawPolyOn(g, [m3, m2, p2, p3], "rgba(226, 234, 242, 0.16)");
-    g.strokeStyle = pal.mullion;
-    g.lineWidth = 0.75;
-    g.beginPath(); g.moveTo(p3.x, p3.y); g.lineTo(p2.x, p2.y); g.stroke();
-  } else {
-    drawPolyOn(g, [p0, p1, p2, p3], pal.glassFill);
-    const f0 = isoToWorld(ax, ay, 0.80), f1 = isoToWorld(bx, by, 0.80);
-    const f2 = isoToWorld(bx, by, 1.12), f3 = isoToWorld(ax, ay, 1.12);
-    drawPolyOn(g, [f0, f1, f2, f3], "rgba(240, 244, 248, 0.18)");
-    g.strokeStyle = pal.mullion;
-    g.lineWidth = 0.85;
-    g.beginPath();
-    g.moveTo(p0.x, p0.y); g.lineTo(p1.x, p1.y);
-    g.moveTo(p3.x, p3.y); g.lineTo(p2.x, p2.y);
-    g.moveTo(p0.x, p0.y); g.lineTo(p3.x, p3.y);
-    g.moveTo(p1.x, p1.y); g.lineTo(p2.x, p2.y);
-    g.stroke();
-  }
-}
-
-function drawOuterFloorInlay(g, x0, y0, x1, y1, fill, border) {
-  drawPolyOn(
-    g,
-    [isoToWorld(x0, y0), isoToWorld(x1, y0), isoToWorld(x1, y1), isoToWorld(x0, y1)],
-    fill,
-    border,
-    0.72,
-  );
-}
-
-// ============================================================================
-// Procedural Neighboring Room Generators (Calm, De-cluttered Architectural Blocks)
-// ============================================================================
-
-function populateBay(items, inlays, glows, bx, by, bw, bd, archetype, isFront, pal) {
-  const pad = 0.42;
-  const x0 = bx + pad, y0 = by + pad;
-  const x1 = bx + bw - pad, y1 = by + bd - pad;
-  const w = x1 - x0, d = y1 - y0;
-  if (w < 2.2 || d < 2.0) return;
-
-  const cx = (x0 + x1) * 0.5;
-  const cy = (y0 + y1) * 0.5;
-  const maxZ = isFront ? FRONT_MAX_Z : 2.1;
-
-  if (!isoBoxIntersectsRect(bx, by, bx + bw, by + bd, maxZ, OUTER_RENDER_RECT, 40)) return;
-
-  const push = (ix0, iy0, ix1, iy1, draw) => {
-    items.push({ x0: ix0, y0: iy0, x1: ix1, y1: iy1, zMax: maxZ, draw });
-  };
-
-  if (archetype === 0) {
-    // Calm Open Workstation Pair (2 spacious tonal desks w/ breathing space — ~50% sparser!)
-    inlays.push({ x0, y0, x1, y1, fill: pal.carpetB, border: pal.carpetBorder });
-    const dw = Math.min(2.15, w * 0.42);
-    const dd = Math.min(0.88, d * 0.24);
-    const colXs = [cx - dw - 0.24, cx + 0.24];
-    const rowY = cy - dd * 0.5;
-    for (const dx of colXs) {
-      push(dx, rowY, dx + dw, rowY + dd, (g) => drawOuterDesk(g, dx, rowY, dw, dd, pal, isFront, true));
-      push(dx + dw * 0.5 - 0.2, rowY + dd + 0.14, dx + dw * 0.5 + 0.2, rowY + dd + 0.54, (g) => drawOuterChair(g, dx + dw * 0.5, rowY + dd + 0.34, pal, isFront));
-    }
-    const glW = isoToWorld(cx, cy, isFront ? 0.36 : 0.90);
-    glows.push({ x: glW.x, y: glW.y, rx: 52, ry: 28, kind: "warm", strength: 0.11 });
-  } else if (archetype === 1) {
-    // Calm Open Architectural Conference Bay (NO dark wireframe glass cube competing with active meeting room!)
-    inlays.push({ x0, y0, x1, y1, fill: pal.corridorAlt, border: pal.carpetBorder });
-    const tw = Math.min(2.65, w * 0.56);
-    const td = Math.min(1.22, d * 0.32);
-    const tx = cx - tw * 0.5, ty = cy - td * 0.5;
-    push(tx, ty, tx + tw, ty + td, (g) => drawOuterTable(g, tx, ty, tw, td, pal, isFront, true));
-    for (const ox of [-tw * 0.27, tw * 0.27]) {
-      push(cx + ox - 0.2, ty - 0.50, cx + ox + 0.2, ty - 0.12, (g) => drawOuterChair(g, cx + ox, ty - 0.32, pal, isFront));
-      push(cx + ox - 0.2, ty + td + 0.12, cx + ox + 0.2, ty + td + 0.50, (g) => drawOuterChair(g, cx + ox, ty + td + 0.32, pal, isFront));
-    }
-    const glC = isoToWorld(cx, cy, isFront ? 0.34 : 0.90);
-    glows.push({ x: glC.x, y: glC.y, rx: 58, ry: 30, kind: "warm", strength: 0.12 });
-  } else if (archetype === 2) {
-    // Serene Minimal Breakout Lounge (quiet tonal rug, single architectural sofa, low coffee table)
-    inlays.push({ x0: x0 + 0.30, y0: y0 + 0.30, x1: x1 - 0.30, y1: y1 - 0.30, fill: pal.carpetA, border: pal.carpetBorder });
-    const sw = Math.min(2.45, w * 0.56);
-    const sd = 0.86;
-    const sx = cx - sw * 0.5;
-    const sy = cy - 0.85;
-    push(sx, sy, sx + sw, sy + sd, (g) => drawOuterSofa(g, sx, sy, sw, sd, pal, isFront, true));
-    const cw = Math.min(1.42, sw * 0.62);
-    const cd = 0.68;
-    const tx = cx - cw * 0.5, ty = sy + sd + 0.44;
-    push(tx, ty, tx + cw, ty + cd, (g) => drawOuterTable(g, tx, ty, cw, cd, pal, isFront, false));
-    const glL = isoToWorld(cx, cy, isFront ? 0.32 : 0.82);
-    glows.push({ x: glL.x, y: glL.y, rx: 54, ry: 28, kind: "warm", strength: 0.12 });
-  } else {
-    // Quiet Architectural Gallery / Reading Nook (generous negative space + sleek credenza + sculptural plant)
-    inlays.push({ x0: x0 + 0.24, y0: y0 + 0.24, x1: x1 - 0.24, y1: y1 - 0.24, fill: pal.carpetB, border: pal.carpetBorder });
-    const cw = Math.min(2.4, w * 0.56);
-    push(cx - cw * 0.5, y0 + 0.42, cx + cw * 0.5, y0 + 0.90, (g) => drawOuterCredenzaOrShelf(g, cx - cw * 0.5, y0 + 0.42, cw, 0.48, pal, isFront, false));
-    push(x1 - 0.68, y1 - 0.68, x1 - 0.28, y1 - 0.28, (g) => drawOuterPlant(g, x1 - 0.48, y1 - 0.48, pal, isFront, 0.88));
-    const glA = isoToWorld(cx, cy, isFront ? 0.32 : 0.85);
-    glows.push({ x: glA.x, y: glA.y, rx: 48, ry: 26, kind: "warm", strength: 0.10 });
-  }
-}
-
-function buildOuterSceneLists(placement, geo, pal, neMaxX, annexMaxY) {
-  const backItems = [];
-  const backInlays = [];
-  const frontItems = [];
-  const frontInlays = [];
-  const nightGlows = [];
-  const v = placement.variants || { north: 0, west: 0, east: 0, south: 0, seNotch: 0 };
-
-  // --------------------------------------------------------------------------
-  // A. BACK WINGS (iy < -3.0 when !northExterior; ix < -3.0 when !westExterior)
-  //    Wide 2.9-tile clean breathing corridor immediately outside active N/W partitions!
-  // --------------------------------------------------------------------------
-
-  if (!placement.northExterior) {
-    // Quiet recessed stone columns spaced generously along outer North corridor edge (skip right behind NW apex!)
-    for (let cx = placement.westExterior ? 6.5 : -17.5; cx <= 34; cx += 12.0) {
-      if (Math.abs(cx) < 3.5) continue;
-      if (!isoBoxIntersectsRect(cx, -3.15, cx + 0.44, -2.71, 2.7, OUTER_RENDER_RECT, 20)) continue;
-      backItems.push({
-        x0: cx, y0: -3.15, x1: cx + 0.44, y1: -2.71, zMax: 2.7,
-        draw: (g) => drawOuterColumn(g, cx, -3.15, pal, false),
-      });
-    }
-
-    // North suite rows behind the 2.9-tile breathing corridor
-    const northRows = [
-      { y: -9.3, d: 6.1 },
-      { y: -17.7, d: 6.0 },
-      { y: -26.0, d: 6.0 },
-    ];
-    const startX = placement.westExterior ? 0.4 : -22.5;
-    for (let ri = 0; ri < northRows.length; ri++) {
-      const nr = northRows[ri];
-      let bi = 0;
-      for (let bx = startX; bx < 36; bx += 6.8, bi++) {
-        // Leave West breathing corridor clear (ix ∈ [-3.0, 0.2])
-        if (!placement.westExterior && bx < 0.2 && bx + 6.5 > -3.0) continue;
-        // Leave calm breathing gallery pockets (~1 in 4 bays empty quiet stone!)
-        if (((bi + ri + v.north) % 4) === 3) {
-          backInlays.push({ x0: bx + 0.5, y0: nr.y + 0.5, x1: bx + 6.0, y1: nr.y + nr.d - 0.5, fill: pal.corridorAlt, border: pal.carpetBorder });
-          continue;
-        }
-        const arch = (v.north + bi + ri * 2) & 3;
-        populateBay(backItems, backInlays, nightGlows, bx, nr.y, 6.4, nr.d, arch, false, pal);
-      }
-    }
-  }
-
-  if (!placement.westExterior) {
-    // Quiet recessed stone columns spaced generously along outer West corridor edge
-    for (let cy = 6.2; cy <= 11.2; cy += 10.5) {
-      if (!isoBoxIntersectsRect(-3.15, cy, -2.71, cy + 0.44, 2.7, OUTER_RENDER_RECT, 20)) continue;
-      backItems.push({
-        x0: -3.15, y0: cy, x1: -2.71, y1: cy + 0.44, zMax: 2.7,
-        draw: (g) => drawOuterColumn(g, -3.15, cy, pal, false),
-      });
-    }
-    // West neighboring suites behind the 2.9-tile breathing corridor
-    const westCols = [
-      { x: -9.6, w: 6.4 },
-      { x: -16.4, w: 6.4 },
-      { x: -23.2, w: 6.4 },
-    ];
-    for (let ci = 0; ci < westCols.length; ci++) {
-      const wc = westCols[ci];
-      for (let ry = 0; ry < 2; ry++) {
-        const by = 0.45 + ry * 5.85;
-        const arch = (v.west + ci + ry * 2) & 3;
-        populateBay(backItems, backInlays, nightGlows, wc.x, by, wc.w, 5.55, arch, false, pal);
-      }
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // B. FOREGROUND WINGS (ALWAYS interior, STRICT cutaway z <= 0.45!)
-  //    Clean 2.8-tile breathing gallery hugging South & East; ZERO column stubs!
-  // --------------------------------------------------------------------------
-
-  // B1. SE L-Notch Fill (ix ∈ [18.2, 22.3], iy ∈ [6.0, 11.8]) — calm minimal architectural lounge pad
-  if (neMaxX > ISO_COLS + 0.5 && annexMaxY > 1) {
-    const nx0 = ISO_COLS + 0.45;
-    const nx1 = neMaxX - 0.35;
-    const ny0 = annexMaxY + 0.55;
-    const ny1 = ISO_ROWS - 0.35;
-    if (nx1 - nx0 >= 2.2 && ny1 - ny0 >= 2.2) {
-      const ncx = (nx0 + nx1) * 0.5;
-      const ncy = (ny0 + ny1) * 0.5;
-      frontInlays.push({ x0: nx0, y0: ny0, x1: nx1, y1: ny1, fill: pal.carpetA, border: pal.carpetBorder });
-      const sw = Math.min(2.05, (nx1 - nx0) * 0.58);
-      const sd = 0.78;
-      const sx = ncx - sw * 0.5;
-      const sy = ncy - 0.72;
-      frontItems.push({
-        x0: sx, y0: sy, x1: sx + sw, y1: sy + sd, zMax: FRONT_MAX_Z,
-        draw: (g) => drawOuterSofa(g, sx, sy, sw, sd, pal, true, true),
-      });
-      const tw = Math.min(1.18, sw * 0.58);
-      const td = 0.58;
-      const tx = ncx - tw * 0.5, ty = sy + sd + 0.42;
-      frontItems.push({
-        x0: tx, y0: ty, x1: tx + tw, y1: ty + td, zMax: FRONT_MAX_Z,
-        draw: (g) => drawOuterTable(g, tx, ty, tw, td, pal, true, false),
-      });
-    }
-  }
-
-  // B2. East Foreground Suites behind the 2.8-tile breathing corridor (NO distracting column stubs!)
-  const eastCols = [
-    { x: neMaxX + 3.0, w: 6.2 },
-    { x: neMaxX + 9.6, w: 6.2 },
-    { x: neMaxX + 16.2, w: 6.2 },
+  // Illustrated garden bushes & rooftop planters around the perimeter
+  const bushes = [
+    [102, 232, 34], [116, 360, 28], [94, 520, 36], [114, 710, 32], [108, 875, 38],
+    [1928, 284, 34], [1916, 464, 32], [1930, 650, 38], [1912, 830, 36],
+    [1620, 720, 34], [1768, 706, 38], [1710, 822, 42], [1592, 854, 30],
+    [280, 1028, 30], [560, 1040, 26], [940, 1034, 28], [1320, 1038, 30], [1680, 1028, 34],
   ];
-  for (let ci = 0; ci < eastCols.length; ci++) {
-    const ec = eastCols[ci];
-    for (let ri = 0; ri < 4; ri++) {
-      const by = 0.45 + ri * 6.0;
-      // Leave South breathing corridor clear (iy ∈ [12.0, 14.9])
-      if (by < ISO_ROWS + 2.9 && by + 5.7 > ISO_ROWS) continue;
-      if (((ci + ri + v.east) % 3) === 2) {
-        frontInlays.push({ x0: ec.x + 0.45, y0: by + 0.45, x1: ec.x + ec.w - 0.45, y1: by + 5.2, fill: pal.corridorAlt, border: pal.carpetBorder });
-        continue;
-      }
-      const arch = (v.east + ci + ri * 2) & 3;
-      populateBay(frontItems, frontInlays, nightGlows, ec.x, by, ec.w, 5.6, arch, true, pal);
-    }
+  for (let i = 0; i < bushes.length; i++) {
+    drawMangaBushCluster(ctx, bushes[i][0], bushes[i][1], bushes[i][2], pal);
   }
 
-  // B3. South Foreground Suites behind the 2.8-tile breathing corridor (calmer, sparser foreground rhythm!)
-  const southRows = [
-    { y: ISO_ROWS + 3.0, d: 6.3 },
-    { y: ISO_ROWS + 11.6, d: 6.2 },
-    { y: ISO_ROWS + 18.2, d: 6.0 },
-  ];
-  const sStartX = placement.westExterior ? 0.5 : -16.2;
-  for (let ri = 0; ri < southRows.length; ri++) {
-    const sr = southRows[ri];
-    let bi = 0;
-    for (let bx = sStartX; bx < neMaxX + 2.4; bx += 6.7, bi++) {
-      if (!placement.westExterior && bx < 0.2 && bx + 6.4 > -3.0) continue;
-      // Leave ~1 in 3 foreground bays as serene quiet architectural negative space
-      if (((bi + ri + v.south) % 3) === 2) {
-        frontInlays.push({ x0: bx + 0.48, y0: sr.y + 0.48, x1: bx + 5.9, y1: sr.y + sr.d - 0.48, fill: pal.corridorAlt, border: pal.carpetBorder });
-        continue;
-      }
-      const arch = (v.south + bi + ri * 2) & 3;
-      populateBay(frontItems, frontInlays, nightGlows, bx, sr.y, 6.3, sr.d, arch, true, pal);
-    }
-  }
-
-  // Filter night glows strictly inside OUTER_RENDER_RECT
-  const filteredGlows = nightGlows.filter(
-    (gl) =>
-      gl.x >= OUTER_RENDER_RECT.minX - 60 &&
-      gl.x <= OUTER_RENDER_RECT.maxX + 60 &&
-      gl.y >= OUTER_RENDER_RECT.minY - 60 &&
-      gl.y <= OUTER_RENDER_RECT.maxY + 60,
-  );
-
-  return {
-    backItems: topoSortItems(backItems),
-    backInlays,
-    frontItems: topoSortItems(frontItems),
-    frontInlays,
-    nightGlows: filteredGlows,
-  };
-}
-
-// ============================================================================
-// Tiled Offscreen Cache Builder & Blitter (Each Tile <= 2048px!)
-// ============================================================================
-
-function bakeTiledLayer(rect, cols, rows, scale, drawTileFn) {
-  const tiles = [];
-  const tileW = rect.width / cols;
-  const tileH = rect.height / rows;
-  const padPx = Math.round(TILE_BLEED * scale);
-
-  for (let ty = 0; ty < rows; ty++) {
-    for (let tx = 0; tx < cols; tx++) {
-      const ox = rect.minX + tx * tileW;
-      const oy = rect.minY + ty * tileH;
-      const cw = Math.ceil((tileW + TILE_BLEED * 2) * scale);
-      const ch = Math.ceil((tileH + TILE_BLEED * 2) * scale);
-      const off = createOffscreenCanvas(cw, ch);
-      if (!off) {
-        // Release any already-created tiles on partial failure
-        for (const t of tiles) releaseOffscreenCanvas(t.canvas);
-        return null;
-      }
-      const { canvas, ctx: g } = off;
-      g.setTransform(scale, 0, 0, scale, -(ox - TILE_BLEED) * scale, -(oy - TILE_BLEED) * scale);
-      const tileRect = {
-        minX: ox - TILE_BLEED,
-        maxX: ox + tileW + TILE_BLEED,
-        minY: oy - TILE_BLEED,
-        maxY: oy + tileH + TILE_BLEED,
-        width: tileW + TILE_BLEED * 2,
-        height: tileH + TILE_BLEED * 2,
-      };
-      drawTileFn(g, tileRect);
-      tiles.push({
-        canvas,
-        ox,
-        oy,
-        w: tileW,
-        h: tileH,
-        sx: padPx,
-        sy: padPx,
-        sw: Math.round(tileW * scale),
-        sh: Math.round(tileH * scale),
-      });
-    }
-  }
-  return tiles;
-}
-
-export function blitOuterTiles25D(ctx, tiles, visMinX, visMaxX, visMinY, visMaxY) {
-  if (!tiles || !tiles.length) return false;
-  for (let i = 0; i < tiles.length; i++) {
-    const t = tiles[i];
-    if (t.ox + t.w < visMinX - 4 || t.ox > visMaxX + 4 || t.oy + t.h < visMinY - 4 || t.oy > visMaxY + 4) {
-      continue;
-    }
-    ctx.drawImage(t.canvas, t.sx, t.sy, t.sw, t.sh, t.ox, t.oy, t.w, t.h);
-  }
-  return true;
-}
-
-export function releaseOuterCaches25D(caches) {
-  if (!caches) return;
-  if (Array.isArray(caches.backTiles)) {
-    for (const t of caches.backTiles) releaseOffscreenCanvas(t?.canvas);
-  }
-  if (Array.isArray(caches.frontTiles)) {
-    for (const t of caches.frontTiles) releaseOffscreenCanvas(t?.canvas);
-  }
-}
-
-function paintRadialOuterDimVeil(g, tileRect, clipPoly = null, useSourceAtop = false) {
-  g.save();
-  if (clipPoly) clipPolyPath(g, clipPoly);
-  if (useSourceAtop) g.globalCompositeOperation = "source-atop";
-  if (typeof g.createRadialGradient === "function") {
-    // Elliptical isometric radial falloff centered on active studio hero (178, 198)
-    // Gentle ~16% cool-slate separation near active perimeter -> ~34% toward outer screen edges (baked ONCE offscreen!)
-    const cx = OUTER_RENDER_RECT.centerX;
-    const cy = OUTER_RENDER_RECT.centerY + 4;
-    const sx = 1.36;
-    const sy = 0.82;
-    g.translate(cx, cy);
-    g.scale(sx, sy);
-    const grad = g.createRadialGradient(0, 0, 250, 0, 0, 860);
-    grad.addColorStop(0.0, "rgba(24, 34, 48, 0.16)");
-    grad.addColorStop(0.42, "rgba(22, 32, 46, 0.23)");
-    grad.addColorStop(0.76, "rgba(18, 28, 42, 0.30)");
-    grad.addColorStop(1.0, "rgba(15, 24, 38, 0.35)");
-    g.fillStyle = grad;
-    const rx0 = (tileRect.minX - cx) / sx - 8;
-    const ry0 = (tileRect.minY - cy) / sy - 8;
-    const rw = tileRect.width / sx + 16;
-    const rh = tileRect.height / sy + 16;
-    g.fillRect(rx0, ry0, rw, rh);
-  } else {
-    g.fillStyle = "rgba(22, 32, 46, 0.22)";
-    g.fillRect(tileRect.minX - 4, tileRect.minY - 4, tileRect.width + 8, tileRect.height + 8);
-  }
-  g.restore();
-}
-
-export function buildOuterCaches25D({
-  placement,
-  wallStyle,
-  geo,
-  dpr = 1,
-  maxCacheScale = 2,
-  paintActiveFloorFn,
-  floorOutline,
-}) {
-  const scaleCap = Number.isFinite(maxCacheScale) && maxCacheScale > 0 ? Math.min(2, maxCacheScale) : 2;
-  const effectiveCacheScale = Math.min(scaleCap, Math.max(1.25, dpr || 1));
-  const pal = buildOuterPalette(geo, placement?.themeId || "nordic");
-  const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
-  const neMaxX = brAnnex ? brAnnex.ax1 : ISO_COLS;
-  const annexMaxY = brAnnex ? brAnnex.ay1 : 0;
-
-  const scene = buildOuterSceneLists(placement, geo, pal, neMaxX, annexMaxY);
-  const floorClip = getInteriorFloorClipPoly(placement, OUTER_RENDER_RECT);
-
-  // 1. Pre-bake 2×2 Tiled Back Layer (outer terrace + ext curtain walls + continuous stone floor + quiet back wings + radial veil + active hero floor)
-  const backTiles = bakeTiledLayer(OUTER_RENDER_RECT, 2, 2, effectiveCacheScale, (g, tileRect) => {
-    // Exterior cantilevered sky-terrace (behind curtain walls; sky behind stays transparent!)
-    if (placement.northExterior || placement.westExterior) {
-      paintExteriorSkyTerrace(g, placement, geo, pal, tileRect);
-      paintExtendedExteriorCurtainWalls(g, placement, geo, neMaxX, tileRect);
-    }
-
-    // Continuous cool-matte stone interior floorplate across interior half-plane
-    paintOuterFloorplate(g, placement, geo, pal, neMaxX, annexMaxY, tileRect);
-
-    // Back & front muted floor inlays / rugs (clipped strictly to interior)
-    g.save();
-    clipPolyPath(g, floorClip);
-    for (let i = 0; i < scene.backInlays.length; i++) {
-      const r = scene.backInlays[i];
-      if (!isoBoxIntersectsRect(r.x0, r.y0, r.x1, r.y1, 0, tileRect, 12)) continue;
-      drawOuterFloorInlay(g, r.x0, r.y0, r.x1, r.y1, r.fill, r.border);
-    }
-    for (let i = 0; i < scene.frontInlays.length; i++) {
-      const r = scene.frontInlays[i];
-      if (!isoBoxIntersectsRect(r.x0, r.y0, r.x1, r.y1, 0, tileRect, 12)) continue;
-      drawOuterFloorInlay(g, r.x0, r.y0, r.x1, r.y1, r.fill, r.border);
-    }
-    g.restore();
-
-    // Back-wing depth-sorted furniture & recessed stone architecture (strictly behind active core)
-    for (let i = 0; i < scene.backItems.length; i++) {
-      const it = scene.backItems[i];
-      if (!isoBoxIntersectsRect(it.x0, it.y0, it.x1, it.y1, it.zMax, tileRect, 30)) continue;
-      it.draw(g);
-    }
-
-    // Baked elliptical radial atmospheric dimming veil across outer indoor regions (strictly clipped to indoor floorplate, ZERO per-frame cost!)
-    paintRadialOuterDimVeil(g, tileRect, floorClip, false);
-
-    // Soft outer contact-AO drop-strip immediately hugging outside the active studio outline (inner half cleanly masked below!)
-    if (floorOutline) {
-      paintActiveOuterAOStrip25D(g, floorOutline);
-    }
-
-    // Paint active warm sunlit studio floor cleanly ON TOP at 100% brightness & clarity (no floating plinth!)
-    if (typeof paintActiveFloorFn === "function") {
-      paintActiveFloorFn(g);
-    }
-    if (floorOutline) {
-      paintActiveFlushPerimeter25D(g, floorOutline, geo, wallStyle);
-    }
-  });
-
-  // 2. Pre-bake 2×1 Tiled Foreground Cutaway Layer (STRICT z <= 0.45, drawn AFTER active entities)
-  const frontTiles = bakeTiledLayer(FRONT_CACHE_RECT, 2, 1, effectiveCacheScale, (g, tileRect) => {
-    for (let i = 0; i < scene.frontItems.length; i++) {
-      const it = scene.frontItems[i];
-      if (!isoBoxIntersectsRect(it.x0, it.y0, it.x1, it.y1, it.zMax, tileRect, 24)) continue;
-      it.draw(g);
-    }
-    // Apply matching radial dimming veil strictly onto foreground outer furniture pixels via `source-atop`
-    paintRadialOuterDimVeil(g, tileRect, null, true);
-  });
-
-  return {
-    backTiles,
-    frontTiles,
-    nightGlows: scene.nightGlows,
-    cacheScale: effectiveCacheScale,
-    mode: placement.mode,
-    themeId: placement.themeId,
-  };
-}
-
-// ============================================================================
-// Live Full-Bleed Exterior Panorama (Sky, Horizon, Ocean/City/Bamboo & Weather)
-// Fills 100% of the exterior half-plane / NW corner with ZERO blank triangles!
-// ============================================================================
-
-const EXT_OCEAN_TOP = [118, 198, 242];
-const EXT_OCEAN_BOT = [224, 244, 254];
-const EXT_TWILIGHT_TOP = [52, 58, 96];
-const EXT_TWILIGHT_BOT = [222, 168, 146];
-const EXT_SEA_FAR_DAY = [108, 194, 232];
-const EXT_SEA_FAR_NIGHT = [28, 60, 108];
-const EXT_SEA_NEAR_DAY = [44, 148, 204];
-const EXT_SEA_NEAR_NIGHT = [18, 44, 84];
-const EXT_WEATHER_STRIDE = 7;
-
-const scratchSkyTop = [0, 0, 0];
-const scratchSkyBot = [0, 0, 0];
-const scratchSeaFar = [0, 0, 0];
-const scratchSeaNear = [0, 0, 0];
-
-function drawPainterlyCloud(ctx, cx, cy, rx, crownCol, bodyCol, bellyCol) {
-  const h = rx * 0.24;
-  ctx.fillStyle = bellyCol;
+  // SE outdoor café patio table ornament (purely decorative perimeter detail)
+  ctx.fillStyle = "rgba(45, 34, 38, 0.14)";
   ctx.beginPath();
-  ctx.ellipse(cx + 2, cy + h * 0.36, rx * 0.88, h * 0.56, 0, 0, Math.PI * 2);
-  ctx.ellipse(cx - rx * 0.36, cy + h * 0.30, rx * 0.44, h * 0.44, 0, 0, Math.PI * 2);
-  ctx.ellipse(cx + rx * 0.38, cy + h * 0.30, rx * 0.46, h * 0.44, 0, 0, Math.PI * 2);
+  ctx.ellipse(1692, 772, 36, 18, 0, 0, Math.PI * 2);
   ctx.fill();
-
-  ctx.fillStyle = bodyCol;
+  ctx.fillStyle = "#f4ece0";
+  ctx.strokeStyle = pal.ink;
+  ctx.lineWidth = 1.8;
   ctx.beginPath();
-  ctx.ellipse(cx, cy + h * 0.08, rx * 0.86, h * 0.62, 0, 0, Math.PI * 2);
-  ctx.ellipse(cx - rx * 0.42, cy + h * 0.12, rx * 0.42, h * 0.48, 0, 0, Math.PI * 2);
-  ctx.ellipse(cx + rx * 0.44, cy + h * 0.10, rx * 0.40, h * 0.46, 0, 0, Math.PI * 2);
-  ctx.ellipse(cx - rx * 0.16, cy - h * 0.28, rx * 0.36, h * 0.64, 0, 0, Math.PI * 2);
-  ctx.ellipse(cx + rx * 0.19, cy - h * 0.22, rx * 0.34, h * 0.58, 0, 0, Math.PI * 2);
+  ctx.ellipse(1690, 756, 32, 16, 0, 0, Math.PI * 2);
   ctx.fill();
+  ctx.stroke();
 
-  ctx.fillStyle = crownCol;
+  // Soft architectural drop-shadow beneath the main studio & bedroom annex shell
+  ctx.fillStyle = "rgba(45, 34, 38, 0.14)";
+  ctx.fillRect(ORIGIN_X + 10, MAIN_FLOOR_Y1 + 12, MAIN_FLOOR_X1 - ORIGIN_X + 6, 34);
+  ctx.fillRect(ANNEX_OUTER_X0 + 8, ANNEX_OUTER_Y1 + 6, ANNEX_OUTER_X1 - ANNEX_OUTER_X0 + 4, 22);
+
+  // 2. Main Studio Interior Plank Floor (x=232..1528, y=338..916)
+  ctx.fillStyle = pal.planks[0];
+  ctx.fillRect(MAIN_FLOOR_X0, MAIN_FLOOR_Y0, MAIN_FLOOR_W, MAIN_FLOOR_H);
+
+  const plankH = 17;
+  const plankW = 108;
+  let rowIdx = 0;
+  for (let y = MAIN_FLOOR_Y0; y < MAIN_FLOOR_Y1; y += plankH, rowIdx++) {
+    const ph = Math.min(plankH, MAIN_FLOOR_Y1 - y);
+    const offset = (rowIdx % 3) * 36;
+    for (let x = MAIN_FLOOR_X0 - offset; x < MAIN_FLOOR_X1; x += plankW) {
+      const px0 = Math.max(MAIN_FLOOR_X0, x);
+      const px1 = Math.min(MAIN_FLOOR_X1, x + plankW);
+      if (px1 <= px0) continue;
+      const hash = ((rowIdx * 17 + Math.floor((x + 200) / plankW) * 31) >>> 0) % pal.planks.length;
+      ctx.fillStyle = pal.planks[hash];
+      ctx.fillRect(px0, y, px1 - px0, ph);
+    }
+  }
+  // Crisp manga woodgrain plank seams
+  ctx.strokeStyle = pal.plankSeam;
+  ctx.lineWidth = 0.9;
   ctx.beginPath();
-  ctx.ellipse(cx - rx * 0.15, cy - h * 0.42, rx * 0.28, h * 0.36, 0, 0, Math.PI * 2);
-  ctx.ellipse(cx + rx * 0.18, cy - h * 0.34, rx * 0.24, h * 0.32, 0, 0, Math.PI * 2);
-  ctx.fill();
+  for (let y = MAIN_FLOOR_Y0 + plankH; y < MAIN_FLOOR_Y1; y += plankH) {
+    ctx.moveTo(MAIN_FLOOR_X0, y);
+    ctx.lineTo(MAIN_FLOOR_X1, y);
+  }
+  rowIdx = 0;
+  for (let y = MAIN_FLOOR_Y0; y < MAIN_FLOOR_Y1; y += plankH, rowIdx++) {
+    const y2 = Math.min(MAIN_FLOOR_Y1, y + plankH);
+    const offset = (rowIdx % 3) * 36;
+    for (let x = MAIN_FLOOR_X0 + plankW - offset; x < MAIN_FLOOR_X1; x += plankW) {
+      if (x > MAIN_FLOOR_X0 && x < MAIN_FLOOR_X1) {
+        ctx.moveTo(x, y);
+        ctx.lineTo(x, y2);
+      }
+    }
+  }
+  ctx.stroke();
+
+  // Warm ambient occlusion shadow along interior north & west baseboards
+  ctx.fillStyle = "rgba(45, 34, 38, 0.08)";
+  ctx.fillRect(MAIN_FLOOR_X0, MAIN_FLOOR_Y0, MAIN_FLOOR_W, 12);
+  ctx.fillRect(MAIN_FLOOR_X0, MAIN_FLOOR_Y0, 12, MAIN_FLOOR_H);
+  ctx.fillStyle = "rgba(45, 34, 38, 0.05)";
+  ctx.fillRect(MAIN_FLOOR_X0, MAIN_FLOOR_Y0 + 12, MAIN_FLOOR_W, 10);
+
+  // 3. East-Wing Bedroom Annex Floor (x=1528..1852, y=338..610; interior x=1564..1816, y=372..576)
+  ctx.fillStyle = pal.bedroomFloor;
+  ctx.fillRect(ANNEX_FLOOR_X0, ANNEX_FLOOR_Y0, ANNEX_FLOOR_X1 - ANNEX_FLOOR_X0, ANNEX_FLOOR_Y1 - ANNEX_FLOOR_Y0);
+  // Subtle warm tatami / wide timber floor lines inside bedroom
+  ctx.strokeStyle = pal.plankSeam;
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  for (let y = ANNEX_FLOOR_Y0 + 17; y < ANNEX_FLOOR_Y1; y += 17) {
+    ctx.moveTo(ANNEX_FLOOR_X0, y);
+    ctx.lineTo(ANNEX_FLOOR_X1, y);
+  }
+  ctx.stroke();
+  // Doorway threshold connecting main floor to east bedroom annex (gx=37, gy=8..9 -> x=1528..1564, y=440..508)
+  const doorY0 = ORIGIN_Y + 8 * CELL_H; // 440
+  const doorH = 2 * CELL_H; // 68
+  ctx.fillStyle = pal.bedroomFloor;
+  ctx.fillRect(ANNEX_OUTER_X0, doorY0, CELL_W, doorH);
+  ctx.fillStyle = pal.brass;
+  ctx.fillRect(ANNEX_OUTER_X0 + 14, doorY0 + 2, 6, doorH - 4);
+  ctx.strokeStyle = pal.ink;
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(ANNEX_OUTER_X0 + 14, doorY0 + 2, 6, doorH - 4);
+
+  // 4. North Panoramic Wall & Continuous 6-Bay Ribbon Window (exact .tmp/blueprint_25d_guide.png geometry!)
+  // Top architectural roof eaves header above north wall (y=124..152)
+  drawInkRect(ctx, ORIGIN_X - 8, 124, MAIN_FLOOR_X1 - ORIGIN_X + 20, 28, pal.outerEave, pal.ink, 2.0);
+  // Solid cream north wall fascia header above windows (y=152..184)
+  drawInkRect(ctx, ORIGIN_X, 152, MAIN_FLOOR_X1 - ORIGIN_X + 12, 32, pal.wallTop, pal.ink, 1.8);
+  // Left & right flank wall piers around x=256..1504
+  drawInkRect(ctx, MAIN_FLOOR_X0, 184, 24, 142, pal.wallMain, pal.ink, 1.6);
+  drawInkRect(ctx, 1504, 184, 24, 142, pal.wallMain, pal.ink, 1.6);
+  // Lower knee wall + baseboard under windows (y=326..338)
+  drawInkRect(ctx, MAIN_FLOOR_X0, 326, MAIN_FLOOR_W, 12, pal.baseboard, pal.ink, 1.4);
+
+  // Clear the continuous 6-bay panoramic north window (x=256..1504, y=184..326) so live exterior vista shows cleanly behind!
+  ctx.clearRect(NORTH_VISTA_RECT.x, NORTH_VISTA_RECT.y, NORTH_VISTA_RECT.w, NORTH_VISTA_RECT.h);
+  drawMangaWindowFrame(ctx, NORTH_VISTA_RECT.x, NORTH_VISTA_RECT.y, NORTH_VISTA_RECT.w, NORTH_VISTA_RECT.h, 6, pal);
+
+  // 5. West Studio Wall (gx=0..1 -> x=196..232, y=152..916)
+  drawInkRect(ctx, ORIGIN_X, 152, CELL_W, MAIN_FLOOR_Y1 - 152, pal.wallMain, pal.ink, 2.0);
+  drawInkRect(ctx, ORIGIN_X + 6, 158, 12, MAIN_FLOOR_Y1 - 164, pal.wallTop);
+  // Subtle framed architectural side window recess on west wall
+  drawInkRect(ctx, ORIGIN_X + 22, 412, 14, 286, "rgba(216, 236, 250, 0.42)", pal.windowFrame, 1.6);
+
+  // 6. East-Wing Bedroom Annex North Wall & Cozy Window (x=1528..1852, y=224..372)
+  drawInkRect(ctx, ANNEX_OUTER_X0, 204, 324, 24, pal.outerEave, pal.ink, 2.0);
+  drawInkRect(ctx, ANNEX_OUTER_X0, 228, 324, 144, pal.bedroomWall, pal.ink, 2.0);
+  drawInkRect(ctx, ANNEX_FLOOR_X0, 362, ANNEX_FLOOR_X1 - ANNEX_FLOOR_X0, 10, pal.bedroomTrim, pal.ink, 1.2);
+  // Cut out bedroom north window (x=1636..1744, y=248..326)
+  ctx.clearRect(BEDROOM_VISTA_RECT.x, BEDROOM_VISTA_RECT.y, BEDROOM_VISTA_RECT.w, BEDROOM_VISTA_RECT.h);
+  drawMangaWindowFrame(ctx, BEDROOM_VISTA_RECT.x, BEDROOM_VISTA_RECT.y, BEDROOM_VISTA_RECT.w, BEDROOM_VISTA_RECT.h, 2, pal);
+  // Cozy pastel manga curtains flanking bedroom window
+  drawInkRect(ctx, BEDROOM_VISTA_RECT.x - 14, 244, 20, 88, pal.wallShade, pal.ink, 1.5);
+  drawInkRect(ctx, BEDROOM_VISTA_RECT.x + BEDROOM_VISTA_RECT.w - 6, 244, 20, 88, pal.wallShade, pal.ink, 1.5);
+
+  // Bedroom east perimeter wall (x=1816..1852, y=240..610)
+  drawInkRect(ctx, ANNEX_FLOOR_X1, 240, CELL_W, ANNEX_OUTER_Y1 - 240, pal.bedroomWall, pal.ink, 2.0);
+  // Shared seam wall between main studio & bedroom annex (gx=37 -> x=1528..1564) with open doorway at gy=8..9
+  drawInkRect(ctx, ANNEX_OUTER_X0, 338, CELL_W, doorY0 - 338, pal.wallMain, pal.ink, 1.8);
+  drawInkRect(ctx, ANNEX_OUTER_X0, doorY0 + doorH, CELL_W, ANNEX_OUTER_Y1 - (doorY0 + doorH), pal.wallMain, pal.ink, 1.8);
+  // Main studio east low wall south of annex (x=1528..1548, y=610..916)
+  drawInkRect(ctx, MAIN_FLOOR_X1, ANNEX_OUTER_Y1, 18, MAIN_FLOOR_Y1 - ANNEX_OUTER_Y1, pal.wallShade, pal.ink, 1.8);
+
+  // Bedroom south cutaway plinth wall (x=1528..1852, y=576..610)
+  drawInkRect(ctx, ANNEX_OUTER_X0, ANNEX_FLOOR_Y1, 324, 22, pal.cutawayTop, pal.ink, 1.8);
+  drawInkRect(ctx, ANNEX_OUTER_X0, ANNEX_FLOOR_Y1 + 22, 324, 14, pal.cutawayFront, pal.ink, 1.6);
+
+  // 7. South Architectural Cutaway Slab below Main Studio Floor (y=916..952)
+  drawInkRect(ctx, ORIGIN_X, MAIN_FLOOR_Y1, MAIN_FLOOR_X1 - ORIGIN_X + 18, 18, pal.cutawayTop, pal.ink, 1.8);
+  drawInkRect(ctx, ORIGIN_X, MAIN_FLOOR_Y1 + 18, MAIN_FLOOR_X1 - ORIGIN_X + 18, 16, pal.cutawayFront, pal.ink, 1.8);
+  drawInkRect(ctx, ORIGIN_X, MAIN_FLOOR_Y1 + 34, MAIN_FLOOR_X1 - ORIGIN_X + 18, 6, pal.cutawayDeep, pal.ink, 1.4);
+
+  // Subtle Kyoto shoji accent trim or Coastal brass rail detail on north header
+  if (themeId === "kyoto") {
+    ctx.strokeStyle = pal.baseboard;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(MAIN_FLOOR_X0, 178);
+    ctx.lineTo(MAIN_FLOOR_X1, 178);
+    ctx.stroke();
+  }
 }
 
-export function drawFullBleedExterior25D(ctx, params) {
-  const {
-    placement,
-    geo,
-    lit,
-    stamps,
-    townState,
-    simTime,
-    reducedMotion,
-    lightningFlash,
-    extWeatherPool,
-    bokehDots,
-  } = params;
-
-  const clipPoly = getExteriorClipPoly25D(placement, OUTER_RENDER_RECT, 6);
-  if (!clipPoly) return;
-
-  const view = geo.exteriorView || placement.exteriorView || "city";
-  const weather = townState.weather;
-  const R = OUTER_RENDER_RECT;
-  const minX = R.minX - 12;
-  const minY = R.minY - 12;
-  const spanW = R.width + 24;
-  const spanH = (R.maxX * 0.5 + 16) - minY; // Covers down to y = +565
-
+function drawMangaWindowFrame(ctx, x, y, w, h, panels, pal) {
+  // Subtle anime glass reflection diagonal stripes
   ctx.save();
-  clipPolyPath(ctx, clipPoly);
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+  ctx.beginPath();
+  ctx.moveTo(x + w * 0.08, y);
+  ctx.lineTo(x + w * 0.22, y);
+  ctx.lineTo(x + w * 0.06, y + h);
+  ctx.lineTo(x - w * 0.04, y + h);
+  ctx.closePath();
+  ctx.fill();
 
-  // 1. Full-bleed sky gradient strip (ZERO per-frame createLinearGradient!)
-  // Natural flat horizontal horizon anchors the sky-to-horizon transition cleanly across all modes & aspect ratios.
-  const seaHorizonY = -110;
-  const skyGradBotY = view === "ocean" ? (seaHorizonY + 6) : (R.maxX * 0.5 + 16);
-  const skyGradH = Math.max(120, skyGradBotY - minY);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.09)";
+  ctx.beginPath();
+  ctx.moveTo(x + w * 0.54, y);
+  ctx.lineTo(x + w * 0.62, y);
+  ctx.lineTo(x + w * 0.48, y + h);
+  ctx.lineTo(x + w * 0.42, y + h);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
 
-  if (view === "ocean") {
-    mixRgbInPlace(scratchSkyTop, lit.skyTop, EXT_OCEAN_TOP, 0.35 * (1 - lit.nightFactor));
-    mixRgbInPlace(scratchSkyBot, lit.skyBot, EXT_OCEAN_BOT, 0.35 * (1 - lit.nightFactor));
-  } else if (view === "twilight_city") {
-    mixRgbInPlace(scratchSkyTop, lit.skyTop, EXT_TWILIGHT_TOP, 0.30);
-    mixRgbInPlace(scratchSkyBot, lit.skyBot, EXT_TWILIGHT_BOT, 0.22 * (1 - lit.nightFactor));
-  } else {
-    scratchSkyTop[0] = lit.skyTop[0]; scratchSkyTop[1] = lit.skyTop[1]; scratchSkyTop[2] = lit.skyTop[2];
-    scratchSkyBot[0] = lit.skyBot[0]; scratchSkyBot[1] = lit.skyBot[1]; scratchSkyBot[2] = lit.skyBot[2];
+  // Outer espresso-ink architectural frame + mullions + transom bar
+  ctx.strokeStyle = pal.windowFrame;
+  ctx.lineWidth = 3.2;
+  ctx.strokeRect(x + 1.5, y + 1.5, w - 3, h - 3);
+
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  // Upper transom bar
+  const transomY = y + Math.round(h * 0.24);
+  ctx.moveTo(x, transomY);
+  ctx.lineTo(x + w, transomY);
+  // Vertical mullions
+  for (let i = 1; i < panels; i++) {
+    const mx = x + (w * i) / panels;
+    ctx.moveTo(mx, y);
+    ctx.lineTo(mx, y + h);
   }
-  const skyKey = `${Math.round(scratchSkyTop[0])},${Math.round(scratchSkyTop[1])},${Math.round(scratchSkyTop[2])}|${Math.round(scratchSkyBot[0])},${Math.round(scratchSkyBot[1])},${Math.round(scratchSkyBot[2])}`;
+  ctx.stroke();
 
-  if (stamps?.skyStrip) {
-    if (stamps.lastSkyKey !== skyKey) {
-      stamps.lastSkyKey = skyKey;
-      paintVerticalStrip2(stamps.skyStrip, scratchSkyTop, scratchSkyBot);
+  // Warm wooden manga windowsill ledge
+  drawInkRect(ctx, x - 4, y + h - 2, w + 8, 9, pal.windowSill, pal.ink, 1.5);
+}
+
+// ============================================================================
+// Exterior Vista, Dynamic Sky & All 13 Weather Overlays (Clipped to Windows!)
+// ============================================================================
+
+function drawProceduralMangaVista(ctx, rect, vistaId, lit, simTime, reducedMotion) {
+  const { x, y, w, h } = rect;
+  // 3-band crisp manga sky (zero per-frame LinearGradient!)
+  ctx.fillStyle = rgbCss(lit.skyTop);
+  ctx.fillRect(x, y, w, h * 0.36);
+  ctx.fillStyle = rgbCss(lit.skyMid);
+  ctx.fillRect(x, y + h * 0.34, w, h * 0.36);
+  ctx.fillStyle = rgbCss(lit.skyBot);
+  ctx.fillRect(x, y + h * 0.66, w, h * 0.36);
+
+  // Sun / Moon disc
+  const sunX = x + w * 0.78;
+  const sunY = y + h * 0.30;
+  if (lit.nightFactor > 0.55) {
+    // Twinkling stars
+    ctx.fillStyle = "rgba(255, 250, 232, 0.76)";
+    for (let i = 0; i < 24; i++) {
+      const sx = x + ((i * 89 + 27) % 100) * 0.01 * w;
+      const sy = y + ((i * 53 + 11) % 62) * 0.01 * h;
+      const tw = reducedMotion ? 1 : 0.5 + 0.5 * Math.sin(simTime * 2.1 + i * 1.7);
+      const r = 1.0 + (i % 2) * 0.7;
+      ctx.globalAlpha = 0.35 + tw * 0.55;
+      ctx.fillRect(sx - r * 0.5, sy - r * 0.5, r, r);
     }
-    ctx.drawImage(stamps.skyStrip.canvas, minX, minY, spanW, skyGradH);
-  } else {
-    ctx.fillStyle = rgbStr(scratchSkyBot);
-    ctx.fillRect(minX, minY, spanW, skyGradH);
-  }
-
-  // Distant thunder lightning flash
-  if (weather === "thunder" && lightningFlash > 0.004) {
-    ctx.fillStyle = `rgba(222, 236, 255, ${(lightningFlash * 0.86).toFixed(3)})`;
-    ctx.fillRect(minX, minY, spanW, spanH);
-  }
-
-  // Building parapet edge Y at a given world X (used ONLY for terrace-adjacent foreground trees/stalks, NEVER for distant horizons!)
-  const terraceEdgeYAt = (x) => {
-    if (placement.westExterior && x < 0) return -x * 0.5 - 52;
-    return x * 0.5 - 52;
-  };
-  const clipBotY = R.maxX * 0.5 + 32; // Below every point of clipPoly (+581)
-
-  // 2. Luminous twinkling night stars across the calm upper sky band
-  if (lit.starAlpha > 0.03) {
-    const starMaxY = view === "ocean" ? (seaHorizonY - 24) : -140;
-    for (let i = 0; i < 48; i++) {
-      const u = ((i * 23 + 11) % 96) / 100 + 0.02;
-      const sx = minX + u * spanW;
-      const sy = lerp(minY + 14, starMaxY, ((i * 37 + 13) % 100) / 100);
-      const tw = 0.50 + 0.50 * Math.sin(simTime * 2.1 + i * 1.7);
-      const a = (lit.starAlpha * tw * 0.88).toFixed(3);
-      ctx.fillStyle = i % 5 === 0
-        ? `rgba(255, 238, 198, ${a})`
-        : i % 4 === 0
-          ? `rgba(202, 228, 255, ${a})`
-          : `rgba(238, 246, 255, ${a})`;
-      const sz = i % 6 === 0 ? 2.6 : 1.9;
-      ctx.fillRect(sx - sz * 0.5, sy - sz * 0.5, sz, sz);
-    }
-  }
-
-  // 3. Rainbow arc (`rainbow_clear`) anchored calmly above the flat horizon
-  if (weather === "rainbow_clear" && stamps?.rainbowArc) {
-    const rbAlpha = clamp((1 - lit.nightFactor * 0.76) * 0.76, 0.14, 0.82);
-    ctx.save();
-    ctx.globalAlpha = rbAlpha;
-    ctx.translate(320, seaHorizonY + 24);
-    ctx.rotate(0.03);
-    ctx.drawImage(stamps.rainbowArc, -250, -165, 500, 250);
-    ctx.restore();
-  }
-
-  // 4. Layered drifting painterly clouds floating in the upper sky above the horizon
-  const isHeavyCloud =
-    weather === "cloudy" ||
-    weather === "overcast_mist" ||
-    weather === "drizzle" ||
-    weather === "rain" ||
-    weather === "thunder" ||
-    weather === "storm_fog";
-  const duskWarm = lit.duskFactor * (1 - lit.nightFactor);
-
-  if (isHeavyCloud || weather === "partly_cloudy" || weather === "snow" || lit.sunAlpha > 0.05) {
-    const isStorm = weather === "rain" || weather === "thunder";
-    const isOutage = weather === "storm_fog";
-    const cloudCount = isHeavyCloud ? 10 : weather === "partly_cloudy" || weather === "snow" ? 8 : 7;
-    const speed = isStorm ? 0.009 : weather === "breeze" ? 0.012 : 0.0045;
-    const baseA = isHeavyCloud ? 0.36 : clamp(0.24 + lit.sunAlpha * 0.85, 0.22, 0.44);
-    const bodyCol = isOutage
-      ? (lit.nightFactor > 0.5 ? `rgba(74, 72, 102, ${baseA})` : `rgba(182, 178, 206, ${baseA})`)
-      : isStorm
-        ? (lit.nightFactor > 0.5 ? `rgba(48, 62, 90, ${baseA})` : `rgba(136, 152, 178, ${baseA})`)
-        : lit.nightFactor > 0.5
-          ? `rgba(76, 98, 134, ${(baseA * 0.62).toFixed(3)})`
-          : duskWarm > 0.25
-            ? `rgba(248, 212, 194, ${baseA.toFixed(3)})`
-            : weather === "sakura_wind"
-              ? `rgba(255, 240, 246, ${baseA.toFixed(3)})`
-              : `rgba(252, 253, 255, ${baseA.toFixed(3)})`;
-    const crownCol = lit.nightFactor > 0.5
-      ? `rgba(128, 154, 196, ${(baseA * 0.46).toFixed(3)})`
-      : duskWarm > 0.25
-        ? `rgba(255, 234, 208, ${(baseA * 0.72).toFixed(3)})`
-        : `rgba(255, 255, 255, ${(baseA * 0.76).toFixed(3)})`;
-    const bellyCol = lit.nightFactor > 0.5
-      ? `rgba(38, 52, 82, ${(baseA * 0.42).toFixed(3)})`
-      : `rgba(168, 188, 212, ${(baseA * 0.32).toFixed(3)})`;
-
-    const cloudBotY = view === "ocean" ? (seaHorizonY - 36) : -155;
-    for (let ci = 0; ci < cloudCount; ci++) {
-      const drift = reducedMotion ? 0 : simTime * speed * (0.85 + (ci % 3) * 0.14);
-      const u = ((ci / cloudCount + drift + 0.06) % 1.24) - 0.12;
-      const sx = minX + u * spanW;
-      const cy = lerp(minY + 38, cloudBotY, ((ci * 37 + 19) % 100) / 100);
-      drawPainterlyCloud(ctx, sx, cy, 58 + (ci % 3) * 18, crownCol, bodyCol, bellyCol);
-    }
-  }
-
-  // 5. Theme-Specific Natural Horizontal Panorama Layers (zero tent-shaped horizons, zero empty upper-right corners!)
-  const windFreq = weather === "breeze" ? 1.95 : weather === "thunder" ? 1.80 : weather === "sakura_wind" ? 1.45 : 0.90;
-
-  if (view === "ocean") {
-    // Calm flat horizontal ocean horizon at `seaHorizonY` filling the entire exterior down to the building edge!
-    mixRgbInPlace(scratchSeaFar, EXT_SEA_FAR_DAY, EXT_SEA_FAR_NIGHT, lit.nightFactor);
-    mixRgbInPlace(scratchSeaNear, EXT_SEA_NEAR_DAY, EXT_SEA_NEAR_NIGHT, lit.nightFactor);
-    if (duskWarm > 0.05) {
-      scratchSeaFar[0] = lerp(scratchSeaFar[0], 176, duskWarm * 0.30);
-      scratchSeaFar[1] = lerp(scratchSeaFar[1], 162, duskWarm * 0.22);
-      scratchSeaNear[0] = lerp(scratchSeaNear[0], 68, duskWarm * 0.24);
-      scratchSeaNear[1] = lerp(scratchSeaNear[1], 108, duskWarm * 0.22);
-    }
-    const seaKey = `${Math.round(scratchSeaFar[0])},${Math.round(scratchSeaFar[1])},${Math.round(scratchSeaFar[2])}|${Math.round(scratchSeaNear[0])},${Math.round(scratchSeaNear[1])},${Math.round(scratchSeaNear[2])}`;
-
-    // Distant hazy coastal headlands resting flat on `seaHorizonY`
-    const farLandCol = rgbStr(mixRgb(duskWarm > 0.25 ? [146, 152, 174] : [152, 186, 202], [32, 46, 74], lit.nightFactor), 0.44);
-    ctx.fillStyle = farLandCol;
-    for (const [x0, x1, pk] of [[-660, -210, 44], [140, 560, 52], [620, 1080, 40]]) {
-      const cx = (x0 + x1) * 0.5;
-      ctx.beginPath();
-      ctx.moveTo(x0, seaHorizonY + 4);
-      ctx.quadraticCurveTo(cx, seaHorizonY - pk, x1, seaHorizonY + 4);
-      ctx.closePath();
-      ctx.fill();
-    }
-    const nearLandCol = rgbStr(mixRgb(duskWarm > 0.25 ? [116, 136, 156] : [126, 166, 182], [26, 40, 66], lit.nightFactor), 0.62);
-    ctx.fillStyle = nearLandCol;
-    for (const [x0, x1, pk] of [[-460, -140, 28], [260, 520, 34], [760, 1040, 26]]) {
-      const cx = (x0 + x1) * 0.5;
-      ctx.beginPath();
-      ctx.moveTo(x0, seaHorizonY + 4);
-      ctx.quadraticCurveTo(cx, seaHorizonY - pk, x1, seaHorizonY + 4);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // Coastal white lighthouse perched cleanly on the flat right-center headland
-    const lhX = 390;
-    const lhY = seaHorizonY - 14;
-    ctx.fillStyle = lit.nightFactor > 0.5 ? "#9fb2c8" : "#f4f6f8";
-    ctx.fillRect(lhX - 2.0, lhY - 13, 4.0, 13);
-    ctx.fillStyle = "#c95848";
-    ctx.fillRect(lhX - 2.4, lhY - 15.6, 4.8, 2.8);
-    if (lit.nightFactor > 0.15 || lit.duskFactor > 0.35) {
-      const pulse = reducedMotion ? 0.8 : 0.55 + 0.45 * Math.sin(simTime * 2.2);
-      ctx.fillStyle = `rgba(255, 224, 148, ${(0.78 * pulse).toFixed(2)})`;
-      ctx.beginPath(); ctx.arc(lhX, lhY - 14.2, 2.8, 0, Math.PI * 2); ctx.fill();
-    }
-
-    // Full-bleed flat-horizon ocean sheet from `seaHorizonY` down to `clipBotY`
-    const seaH = Math.max(80, clipBotY - seaHorizonY);
-    if (stamps?.seaStrip) {
-      if (stamps.lastSeaKey !== seaKey) {
-        stamps.lastSeaKey = seaKey;
-        paintVerticalStrip2(stamps.seaStrip, scratchSeaFar, scratchSeaNear);
-      }
-      ctx.drawImage(stamps.seaStrip.canvas, minX, seaHorizonY, spanW, seaH);
-    } else {
-      ctx.fillStyle = rgbStr(scratchSeaNear);
-      ctx.fillRect(minX, seaHorizonY, spanW, seaH);
-    }
-
-    // Crisp horizontal horizon mist seam
-    ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(148, 178, 220, 0.24)" : duskWarm > 0.25 ? "rgba(255, 218, 188, 0.44)" : "rgba(244, 250, 255, 0.48)";
-    ctx.lineWidth = 2.6;
+    ctx.globalAlpha = 1;
+    // Crescent moon
+    ctx.fillStyle = "#fff6cf";
     ctx.beginPath();
-    ctx.moveTo(minX, seaHorizonY);
-    ctx.lineTo(minX + spanW, seaHorizonY);
-    ctx.stroke();
-
-    // True horizontal shimmering wave glints distributed across the full sea expanse
-    const waveRate = reducedMotion ? 0 : simTime * (weather === "breeze" ? 0.014 : 0.007);
-    ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(208, 228, 255, 0.26)" : duskWarm > 0.25 ? "rgba(255, 228, 198, 0.34)" : "rgba(255, 255, 255, 0.38)";
-    ctx.lineWidth = 0.95;
+    ctx.arc(sunX, sunY, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = rgbCss(lit.skyTop);
     ctx.beginPath();
-    for (let wi = 0; wi < 44; wi++) {
-      const u = ((wi * 0.067 + waveRate * (0.65 + (wi % 3) * 0.22)) % 0.96) + 0.02;
-      const wx = minX + u * spanW;
-      const depthT = ((wi * 29 + 7) % 100) / 100;
-      const wy = lerp(seaHorizonY + 14, clipBotY - 36, depthT * depthT * 0.35 + depthT * 0.65);
-      const wLen = lerp(14, 34, depthT);
-      ctx.moveTo(wx, wy);
-      ctx.lineTo(wx + wLen, wy);
-    }
-    ctx.stroke();
+    ctx.arc(sunX + 5, sunY - 3, 11, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (lit.rainIntensity < 0.4 && lit.fogAlpha < 0.35) {
+    ctx.fillStyle = "rgba(255, 248, 212, 0.32)";
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255, 250, 224, 0.86)";
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 14, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
-    // Gliding twin-sail sailboats scaled with depth from horizon to foreground terrace
-    const boats = [
-      { u0: 0.14, y: -62, sc: 0.62, spd: 0.0024 },
-      { u0: 0.34, y: -38, sc: 0.72, spd: 0.0030 },
-      { u0: 0.58, y: -50, sc: 0.68, spd: 0.0027 },
-      { u0: 0.80, y: -22, sc: 0.76, spd: 0.0032 },
-      { u0: 0.22, y: 58,  sc: 0.90, spd: 0.0038 },
-      { u0: 0.66, y: 92,  sc: 0.96, spd: 0.0040 },
-      { u0: 0.86, y: 195, sc: 1.05, spd: 0.0044 },
-      { u0: 0.10, y: 185, sc: 1.02, spd: 0.0042 },
-    ];
-    for (let bi = 0; bi < boats.length; bi++) {
-      const bt = boats[bi];
-      const drift = reducedMotion ? 0 : simTime * bt.spd;
-      const u = ((bt.u0 + drift) % 0.94) + 0.03;
-      const bx = minX + u * spanW;
-      const bob = reducedMotion ? 0 : Math.sin(simTime * 1.9 + bi * 2.1) * 1.1;
-      const by = bt.y + bob;
-      const sc = bt.sc;
-      // Soft inverted water reflection streaks
-      ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(186, 212, 244, 0.20)" : "rgba(255, 250, 244, 0.28)";
-      ctx.lineWidth = 1.0;
-      ctx.beginPath();
-      ctx.moveTo(bx - 5.2 * sc, by + 4.4 * sc); ctx.lineTo(bx + 5.2 * sc, by + 4.4 * sc);
-      ctx.moveTo(bx - 3.0 * sc, by + 6.8 * sc); ctx.lineTo(bx + 3.0 * sc, by + 6.8 * sc);
-      ctx.stroke();
-      ctx.fillStyle = lit.nightFactor > 0.5 ? "#cbdcf0" : duskWarm > 0.25 ? "#fff4e6" : "#ffffff";
-      ctx.beginPath(); ctx.moveTo(bx + 0.4, by - 1.2 * sc); ctx.lineTo(bx + 0.4, by - 14.5 * sc); ctx.lineTo(bx + 7.5 * sc, by - 1.2 * sc); ctx.closePath(); ctx.fill();
-      ctx.fillStyle = lit.nightFactor > 0.5 ? "#9eb8d6" : duskWarm > 0.25 ? "#f0dfcc" : "#e8eff5";
-      ctx.beginPath(); ctx.moveTo(bx - 0.6, by - 1.2 * sc); ctx.lineTo(bx - 0.6, by - 10.8 * sc); ctx.lineTo(bx - 5.8 * sc, by - 1.2 * sc); ctx.closePath(); ctx.fill();
-      ctx.fillStyle = lit.nightFactor > 0.5 ? "#6c829e" : "#28415c";
-      ctx.beginPath(); ctx.moveTo(bx - 8 * sc, by); ctx.lineTo(bx + 8 * sc, by); ctx.lineTo(bx + 5 * sc, by + 3 * sc); ctx.lineTo(bx - 5 * sc, by + 3 * sc); ctx.closePath(); ctx.fill();
-    }
-  } else if (view === "bamboo") {
-    // Calm flat/gently-rolling Kyoto misty mountain ridges spanning the full upper exterior width
-    const paintFlatRidge = (col, baseY, amp, freq, phase) => {
-      ctx.fillStyle = col;
-      ctx.beginPath();
-      ctx.moveTo(minX, clipBotY);
-      for (let s = 0; s <= 28; s++) {
-        const u = s / 28;
-        const x = minX + u * spanW;
-        const y = baseY - Math.sin(u * freq + phase) * amp - Math.cos(u * freq * 0.52 + phase * 0.7) * (amp * 0.45);
-        ctx.lineTo(x, y);
-      }
-      ctx.lineTo(minX + spanW, clipBotY);
-      ctx.closePath();
-      ctx.fill();
-    };
-    paintFlatRidge(rgbStr(mixRgb([150, 174, 158], [28, 44, 54], lit.nightFactor), 0.34), -175, 32, 6.8, 1.1);
-    paintFlatRidge(rgbStr(mixRgb([124, 156, 134], [24, 42, 48], lit.nightFactor), 0.48), -92, 26, 8.4, 2.3);
-    paintFlatRidge(rgbStr(mixRgb([96, 134, 108], [20, 38, 42], lit.nightFactor), 0.58), 18, 22, 9.6, 0.5);
+  const horizonY = y + h * 0.72;
+  const swayT = reducedMotion ? 0 : simTime;
 
-    const amp = weather === "breeze" ? 7.0 : weather === "thunder" ? 5.6 : 3.0;
-    const drawBambooLayer = (count, baseFn, heightBase, heightSpread, lwBase, alphaFar, colA, colB, seedOff) => {
-      for (let i = 0; i < count; i++) {
-        const u = (i + 0.32) / count;
-        const x = minX + u * spanW;
-        const sway = reducedMotion ? 0 : Math.sin(simTime * windFreq + i * 1.1 + seedOff) * amp * (alphaFar < 0.55 ? 0.65 : 1.0);
-        const botY = baseFn(x, i);
-        const topY = botY - (heightBase + ((i * 19 + seedOff) % 5) * heightSpread);
-        const col = i % 2 === 0
-          ? rgbStr(colA, alphaFar)
-          : rgbStr(colB, alphaFar * 0.88);
-        ctx.strokeStyle = col;
-        ctx.lineWidth = lwBase + (i % 2) * 0.85;
-        ctx.beginPath();
-        ctx.moveTo(x, botY + 24);
-        ctx.quadraticCurveTo(x + sway * 0.45, lerp(botY, topY, 0.5), x + sway, topY);
-        ctx.stroke();
-        ctx.fillStyle = col;
-        for (let seg = 1; seg <= 4; seg++) {
-          const t = seg * 0.22;
-          const lx = lerp(x, x + sway, t), ly = lerp(botY, topY, t);
-          ctx.beginPath();
-          ctx.ellipse(lx + 10, ly - 2, 11.5, 2.8, -0.35, 0, Math.PI * 2);
-          ctx.ellipse(lx - 9.5, ly - 4, 10.5, 2.5, 0.38, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    };
+  if (vistaId === "ocean") {
+    // Calm manga coastal sea + horizon shimmer + tiny sailboats
+    const seaA = mixRgbArr([86, 174, 218], [22, 46, 86], lit.nightFactor, _tmpRgbA);
+    ctx.fillStyle = rgbCss(seaA, 0.94);
+    ctx.fillRect(x, horizonY, w, y + h - horizonY);
+    const seaB = mixRgbArr([128, 206, 236], [34, 62, 108], lit.nightFactor, _tmpRgbB);
+    ctx.fillStyle = rgbCss(seaB, 0.48);
+    ctx.fillRect(x, horizonY, w, (y + h - horizonY) * 0.35);
 
-    const farA = mixRgb([96, 146, 106], [26, 48, 46], lit.nightFactor);
-    const farB = mixRgb([122, 166, 122], [34, 60, 54], lit.nightFactor);
-    const nearA = mixRgb([76, 134, 86], [26, 52, 46], lit.nightFactor);
-    const nearB = mixRgb([106, 156, 102], [36, 66, 56], lit.nightFactor);
+    // Distant coastal hills
+    ctx.fillStyle = rgbCss(mixRgbArr([132, 174, 194], [32, 48, 76], lit.nightFactor, _tmpRgbA), 0.75);
+    ctx.beginPath();
+    ctx.moveTo(x, horizonY);
+    ctx.quadraticCurveTo(x + w * 0.16, horizonY - 34, x + w * 0.36, horizonY);
+    ctx.quadraticCurveTo(x + w * 0.72, horizonY - 26, x + w, horizonY);
+    ctx.closePath();
+    ctx.fill();
 
-    // Tall upper-horizon misty bamboo grove filling the upper-right & upper-left sky smoothly
-    drawBambooLayer(34, (x, i) => Math.max(80, terraceEdgeYAt(x) - 10) + (i % 3) * 28, 300, 32, 2.1, 0.48, farA, farB, 3);
-    // Crisp foreground terrace-edge bamboo stalks visible right outside the panoramic glass
-    drawBambooLayer(28, (x) => terraceEdgeYAt(x) + 48, 225, 28, 2.8, 0.76, nearA, nearB, 11);
-  } else if (view === "twilight_city") {
-    // Calm flat-horizon far high-rise silhouettes (true vertical towers filling upper-right & upper-left cleanly!)
-    for (let i = 0; i < 20; i++) {
-      const u0 = i / 20 + 0.004;
-      const x0 = minX + u0 * spanW;
-      const w = (0.044 + (i % 3) * 0.008) * spanW;
-      const roofY = -205 + ((i * 29 + 7) % 10) * 14;
-      const farCol = rgbStr(mixRgb([134, 142, 168], [22, 30, 56], Math.max(0.35, lit.nightFactor)), 0.38);
-      ctx.fillStyle = farCol;
-      ctx.fillRect(x0, roofY, w, clipBotY - roofY);
-    }
-    // Mid-ground architectural skyscrapers with vertical windows & aviation beacons
-    const towers = 24;
-    for (let i = 0; i < towers; i++) {
-      const u0 = i / towers + 0.004;
-      const x0 = minX + u0 * spanW;
-      const w = (0.034 + (i % 3) * 0.010) * spanW;
-      const roofY = -125 + ((i * 37 + 19) % 12) * 16;
-      const baseRgb = i % 2 === 0
-        ? mixRgb([118, 128, 150], [28, 38, 64], Math.max(0.35, lit.nightFactor))
-        : mixRgb([138, 146, 164], [36, 48, 76], Math.max(0.35, lit.nightFactor));
-      ctx.fillStyle = rgbStr(baseRgb, 0.84);
-      ctx.fillRect(x0, roofY, w, clipBotY - roofY);
-
-      if (i % 3 === 1) {
-        const ax = x0 + w * 0.5;
-        ctx.strokeStyle = rgbStr(baseRgb, 0.72); ctx.lineWidth = 0.9;
-        ctx.beginPath(); ctx.moveTo(ax, roofY); ctx.lineTo(ax, roofY - 22); ctx.stroke();
-        const blink = reducedMotion ? 0.7 : 0.35 + 0.65 * Math.max(0, Math.sin(simTime * 2.4 + i * 1.9));
-        ctx.fillStyle = `rgba(248, 113, 113, ${(0.84 * blink).toFixed(2)})`;
-        ctx.beginPath(); ctx.arc(ax, roofY - 22, 1.6, 0, Math.PI * 2); ctx.fill();
-      }
-      const winGlow = Math.max(0.32, lit.bokehAlpha);
-      const winBot = Math.min(clipBotY - 12, terraceEdgeYAt(x0 + w * 0.5) + 40);
-      for (let wy = roofY + 14; wy < winBot; wy += 16) {
-        for (let col = 0; col < 3; col++) {
-          if (((i * 7 + wy + col * 3) % 5) === 0) continue;
-          const wx = x0 + w * (0.20 + col * 0.28);
-          ctx.fillStyle = (i + col) % 3 === 0
-            ? `rgba(162, 208, 255, ${(0.56 * winGlow).toFixed(2)})`
-            : `rgba(255, 218, 142, ${(0.70 * winGlow).toFixed(2)})`;
-          ctx.fillRect(wx - 1.6, wy - 1.2, 3.2, 2.4);
-        }
-      }
-    }
-    if (lit.bokehAlpha > 0.08 && bokehDots) {
-      for (let i = 0; i < bokehDots.length; i++) {
-        const bk = bokehDots[i];
-        const sx = minX + bk.u * spanW;
-        const sy = lerp(-150, 240, bk.v);
-        const glow = reducedMotion ? 0.85 : 0.65 + 0.35 * Math.sin(simTime * 1.6 + bk.phase);
-        ctx.fillStyle = rgbStr(bk.col, lit.bokehAlpha * 0.24 * glow);
-        ctx.beginPath(); ctx.arc(sx, sy, Math.max(1.8, bk.r * 0.5), 0, Math.PI * 2); ctx.fill();
-      }
-    }
-  } else {
-    // Nordic "city": Flat-horizon pastel skyline + rolling park hills + layered swaying park treetops
+    // Shimmering horizontal wave glints
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.48)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
     for (let i = 0; i < 18; i++) {
-      const u0 = i / 18 + 0.006;
-      const x0 = minX + u0 * spanW;
-      const w = 0.048 * spanW;
-      const roofY = -195 + ((i * 31 + 11) % 9) * 14;
-      const farCol = rgbStr(mixRgb([180, 198, 216], [30, 44, 74], lit.nightFactor), lit.nightFactor > 0.45 ? 0.36 : 0.28);
-      ctx.fillStyle = farCol;
-      ctx.fillRect(x0, roofY, w, clipBotY - roofY);
+      const u = ((i * 0.083 + swayT * 0.008) % 0.94) + 0.03;
+      const wx = x + u * w;
+      const wy = horizonY + 8 + (i % 5) * 9;
+      ctx.moveTo(wx, wy);
+      ctx.lineTo(wx + 16 + (i % 3) * 8, wy);
     }
-    const towers = 20;
-    for (let i = 0; i < towers; i++) {
-      const u0 = i / towers + 0.006;
-      const x0 = minX + u0 * spanW;
-      const w = 0.040 * spanW;
-      const roofY = -110 + ((i * 23 + 13) % 10) * 16;
-      const col = rgbStr(mixRgb([164, 184, 202], [38, 54, 88], lit.nightFactor), lit.nightFactor > 0.45 ? 0.60 : 0.44);
-      ctx.fillStyle = col;
-      ctx.fillRect(x0, roofY, w, clipBotY - roofY);
-      if (lit.bokehAlpha > 0.14) {
-        const winBot = Math.min(clipBotY - 12, terraceEdgeYAt(x0 + w * 0.5) + 40);
-        for (let wy = roofY + 18; wy < winBot; wy += 18) {
-          for (let wc = 0; wc < 2; wc++) {
-            if (((i * 5 + wy + wc * 3) % 4) === 0) continue;
-            const wx = x0 + w * (0.30 + wc * 0.40);
-            ctx.fillStyle = (i + wc) % 4 === 0
-              ? `rgba(182, 218, 255, ${(lit.bokehAlpha * 0.54).toFixed(2)})`
-              : `rgba(255, 222, 148, ${(lit.bokehAlpha * 0.68).toFixed(2)})`;
-            ctx.fillRect(wx - 1.8, wy - 1.2, 3.6, 2.4);
+    ctx.stroke();
+
+    // Two tiny manga sailboats
+    for (let bi = 0; bi < 3; bi++) {
+      const bx = x + (((0.18 + bi * 0.31 + swayT * 0.003) % 0.88) + 0.06) * w;
+      const by = horizonY + 14 + (bi % 2) * 14;
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.moveTo(bx, by - 14);
+      ctx.lineTo(bx + 9, by - 2);
+      ctx.lineTo(bx, by - 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#35536e";
+      ctx.fillRect(bx - 7, by - 2, 16, 3);
+    }
+  } else if (vistaId === "bamboo") {
+    // Misty Kyoto foothills + swaying lush bamboo grove
+    ctx.fillStyle = rgbCss(mixRgbArr([136, 172, 146], [28, 48, 48], lit.nightFactor, _tmpRgbA), 0.52);
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    for (let s = 0; s <= 12; s++) {
+      const u = s / 12;
+      ctx.lineTo(x + u * w, horizonY - 24 - Math.sin(u * 5.2 + 0.6) * 20);
+    }
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+    ctx.fill();
+
+    const stalkCol = rgbCss(mixRgbArr([86, 142, 92], [32, 62, 52], lit.nightFactor, _tmpRgbA), 0.82);
+    const leafCol = rgbCss(mixRgbArr([114, 168, 108], [40, 76, 58], lit.nightFactor, _tmpRgbB), 0.85);
+    const stalks = Math.max(6, Math.round(w / 44));
+    for (let i = 0; i < stalks; i++) {
+      const bx = x + ((i + 0.4) / stalks) * w;
+      const sw = Math.sin(swayT * (1.2 + lit.windStrength) + i * 1.1) * (3 + lit.windStrength * 5);
+      ctx.strokeStyle = stalkCol;
+      ctx.lineWidth = 3.2 + (i % 2) * 1.2;
+      ctx.beginPath();
+      ctx.moveTo(bx, y + h + 4);
+      ctx.quadraticCurveTo(bx + sw * 0.4, y + h * 0.5, bx + sw, y + 6);
+      ctx.stroke();
+      ctx.fillStyle = leafCol;
+      for (let seg = 1; seg <= 3; seg++) {
+        const t = seg * 0.28;
+        const lx = bx + sw * t;
+        const ly = y + h * (1 - t);
+        ctx.beginPath();
+        ctx.ellipse(lx + 10, ly, 11, 3, -0.35, 0, Math.PI * 2);
+        ctx.ellipse(lx - 9, ly - 3, 10, 2.8, 0.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else {
+    // "city" or "twilight_city": hand-drawn manga city skyline + park treetops
+    const isTwilight = vistaId === "twilight_city";
+    const towerCount = Math.max(4, Math.round(w / 56));
+    const bFar = mixRgbArr(
+      isTwilight ? [126, 130, 162] : [164, 188, 212],
+      [28, 38, 68],
+      Math.max(isTwilight ? 0.3 : 0, lit.nightFactor),
+      _tmpRgbA,
+    );
+    const bNear = mixRgbArr(
+      isTwilight ? [104, 110, 144] : [144, 170, 198],
+      [22, 32, 58],
+      Math.max(isTwilight ? 0.35 : 0, lit.nightFactor),
+      _tmpRgbB,
+    );
+    for (let i = 0; i < towerCount; i++) {
+      const tx = x + (i / towerCount) * w + 2;
+      const tw = (w / towerCount) * 0.84;
+      const th = 52 + ((i * 37 + 13) % 7) * 14;
+      const ty = y + h - th;
+      ctx.fillStyle = i % 2 === 0 ? rgbCss(bFar, 0.82) : rgbCss(bNear, 0.88);
+      ctx.fillRect(tx, ty, tw, th);
+      ctx.strokeStyle = "rgba(45, 34, 38, 0.24)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(tx, ty, tw, th);
+      // Warm glowing skyscraper windows at dusk/evening/night/twilight
+      if (lit.nightFactor > 0.22 || isTwilight) {
+        const winAlpha = clamp(Math.max(isTwilight ? 0.42 : 0, lit.nightFactor * 0.82), 0, 0.85);
+        for (let wy = ty + 10; wy < y + h - 18; wy += 12) {
+          for (let col = 0; col < 3; col++) {
+            if (((i * 5 + wy + col * 3) % 4) === 0) continue;
+            const wx = tx + 6 + col * ((tw - 14) / 2.6);
+            ctx.fillStyle = (i + col) % 3 === 0
+              ? `rgba(170, 216, 255, ${winAlpha.toFixed(2)})`
+              : `rgba(255, 222, 146, ${winAlpha.toFixed(2)})`;
+            ctx.fillRect(wx, wy, 4.5, 3.2);
           }
         }
       }
     }
-    // Calm horizontal rolling park hills across the lower skyline
-    ctx.fillStyle = rgbStr(lit.treeA, 0.34);
-    ctx.beginPath();
-    ctx.moveTo(minX, clipBotY);
-    for (let s = 0; s <= 24; s++) {
-      const u = s / 24;
-      const x = minX + u * spanW;
-      const y = 32 - Math.sin(u * 8.4) * 24 - Math.cos(u * 4.1) * 14;
-      ctx.lineTo(x, y);
+    // Park canopy along bottom sill
+    const treeCol = rgbCss(mixRgbArr([108, 158, 112], [28, 50, 52], lit.nightFactor, _tmpRgbA), 0.92);
+    const treeHi = rgbCss(mixRgbArr([142, 186, 134], [38, 66, 62], lit.nightFactor, _tmpRgbB), 0.88);
+    const treeCount = Math.max(4, Math.round(w / 62));
+    for (let i = 0; i < treeCount; i++) {
+      const cx = x + ((i + 0.5) / treeCount) * w;
+      const sw = Math.sin(swayT * 1.1 + i * 1.3) * (1.8 + lit.windStrength * 2.8);
+      const r = 22 + (i % 3) * 6;
+      ctx.fillStyle = treeCol;
+      ctx.beginPath();
+      ctx.arc(cx + sw, y + h - 4, r, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = treeHi;
+      ctx.beginPath();
+      ctx.arc(cx - 4 + sw * 1.1, y + h - 10, r * 0.65, Math.PI, 0);
+      ctx.fill();
     }
-    ctx.lineTo(minX + spanW, clipBotY);
-    ctx.closePath();
-    ctx.fill();
+  }
+}
 
-    // Two-tier park canopy treetops (mid-distance horizontal band + terrace-adjacent trees)
-    const wAmp = weather === "breeze" ? 6.5 : weather === "thunder" ? 5.2 : 2.8;
-    const drawCanopyRow = (count, yFn, rBase, alphaMul, phaseOff) => {
+function drawVistaInAperture(ctx, rect, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.w, rect.h);
+  ctx.clip();
+
+  if (vistaImg && vistaImg.complete && vistaImg.naturalWidth > 0) {
+    // Aspect-cover blit so AI-painted vista fills aperture cleanly with zero stretching!
+    const imgW = vistaImg.naturalWidth;
+    const imgH = vistaImg.naturalHeight;
+    const scale = Math.max(rect.w / imgW, rect.h / imgH);
+    const dw = imgW * scale;
+    const dh = imgH * scale;
+    const dx = rect.x + (rect.w - dw) * 0.5;
+    const dy = rect.y + (rect.h - dh) * 0.5;
+    ctx.drawImage(vistaImg, dx, dy, dw, dh);
+
+    // Dynamic time-of-day & weather sky tinting over the AI vista
+    if (lit.vistaTintAlpha > 0.01) {
+      ctx.fillStyle = rgbCss(lit.vistaTint, lit.vistaTintAlpha);
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    }
+    // Twinkling stars in upper sky at night over the AI vista
+    if (lit.nightFactor > 0.62) {
+      ctx.fillStyle = "rgba(255, 250, 232, 0.72)";
+      const count = Math.max(6, Math.round(rect.w / 64));
       for (let i = 0; i < count; i++) {
-        const u = (i + 0.38) / count;
-        const bx = minX + u * spanW;
-        const by = yFn(bx, i);
-        const sway = reducedMotion ? 0 : Math.sin(simTime * windFreq + i * 1.4 + phaseOff) * wAmp;
-        const r = rBase + (i % 3) * 8;
-        ctx.fillStyle = rgbStr(lit.treeA, 0.62 * alphaMul);
-        ctx.beginPath();
-        ctx.arc(bx - 10 + sway, by - r * 0.9, r * 0.85, 0, Math.PI * 2);
-        ctx.arc(bx + 12 + sway * 0.9, by - r * 0.82, r * 0.76, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = rgbStr(lit.treeB, 0.58 * alphaMul);
-        ctx.beginPath(); ctx.arc(bx + 2 + sway * 1.15, by - r * 1.38, r * 0.82, 0, Math.PI * 2); ctx.fill();
-        if (weather === "snow") {
-          ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(196, 214, 236, 0.28)" : "rgba(246, 250, 255, 0.52)";
-          ctx.beginPath(); ctx.arc(bx + 2 + sway * 1.18, by - r * 1.62, r * 0.52, Math.PI, 0); ctx.fill();
-        } else if (weather === "sakura_wind") {
-          ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(222, 166, 192, 0.34)" : "rgba(255, 206, 222, 0.56)";
-          ctx.beginPath(); ctx.arc(bx + 4 + sway * 1.18, by - r * 1.54, r * 0.56, 0, Math.PI * 2); ctx.fill();
-        }
+        const sx = rect.x + ((i * 97 + 19) % 100) * 0.01 * rect.w;
+        const sy = rect.y + ((i * 43 + 9) % 44) * 0.01 * rect.h;
+        const tw = reducedMotion ? 0.8 : 0.4 + 0.6 * Math.sin(simTime * 2.2 + i * 1.5);
+        ctx.globalAlpha = tw * (lit.nightFactor - 0.5) * 1.4;
+        ctx.fillRect(sx, sy, 2, 2);
       }
-    };
-    drawCanopyRow(20, (_x, i) => 55 + (i % 4) * 32, 20, 0.72, 0.5);
-    drawCanopyRow(20, (x) => terraceEdgeYAt(x) + 12, 24, 1.0, 2.2);
+      ctx.globalAlpha = 1;
+    }
+  } else {
+    drawProceduralMangaVista(ctx, rect, vistaId, lit, simTime, reducedMotion);
   }
 
-  // 6. Live Exterior Weather Overlay (Strictly clipped to exterior — NEVER falls indoors!)
-  if (extWeatherPool) {
-    const densityMul = reducedMotion ? 0.5 : 1.0;
-    const totalCount = Math.floor(extWeatherPool.length / EXT_WEATHER_STRIDE);
+  // Animated manga clouds drifting across window vista
+  const t = reducedMotion ? 0 : simTime;
+  const cloudAlpha =
+    lit.fogAlpha > 0.25 ? 0.34 : lit.rainIntensity > 0.4 ? 0.30 : lit.nightFactor > 0.65 ? 0.14 : 0.48;
+  const cloudCount = Math.max(2, Math.round(rect.w / 220));
+  const cloudSpeed = 0.008 + lit.windStrength * 0.014;
+  ctx.fillStyle = lit.nightFactor > 0.55
+    ? `rgba(116, 140, 184, ${cloudAlpha.toFixed(2)})`
+    : lit.duskFactor > 0.4
+      ? `rgba(255, 212, 178, ${cloudAlpha.toFixed(2)})`
+      : `rgba(255, 253, 248, ${cloudAlpha.toFixed(2)})`;
+  for (let i = 0; i < cloudCount; i++) {
+    const u = ((i / cloudCount + t * cloudSpeed * (0.7 + (i % 3) * 0.2)) % 1.24) - 0.12;
+    const cx = rect.x + u * rect.w;
+    const cy = rect.y + rect.h * (0.22 + (i % 3) * 0.11);
+    const cr = 18 + (i % 3) * 7;
+    ctx.beginPath();
+    ctx.arc(cx - cr * 0.9, cy + 4, cr * 0.72, 0, Math.PI * 2);
+    ctx.arc(cx, cy - 3, cr, 0, Math.PI * 2);
+    ctx.arc(cx + cr * 0.95, cy + 3, cr * 0.78, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
-    if (weather === "overcast_mist" && stamps?.mistVeil) {
-      ctx.save();
-      ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(150, 168, 196, 0.14)" : "rgba(228, 236, 242, 0.22)";
-      ctx.fillRect(minX, minY, spanW, spanH);
-      ctx.globalAlpha = lit.nightFactor > 0.5 ? 0.36 : 0.56;
-      for (let mi = 0; mi < 8; mi++) {
-        const drift = reducedMotion ? 0 : simTime * (0.011 + (mi % 3) * 0.003);
-        const u = ((mi * 0.16 + drift) % 1.32) - 0.16;
-        const mx = minX + u * spanW;
-        const my = lerp(minY + 90, 220, (mi % 4) / 3);
-        ctx.drawImage(stamps.mistVeil, mx - 150, my - 46, 300, 92);
-      }
-      ctx.restore();
-    } else if (weather === "storm_fog" && stamps?.stormMistVeil) {
-      ctx.save();
-      ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(92, 84, 128, 0.22)" : "rgba(148, 138, 178, 0.26)";
-      ctx.fillRect(minX, minY, spanW, spanH);
-      ctx.globalAlpha = lit.nightFactor > 0.5 ? 0.50 : 0.66;
-      for (let mi = 0; mi < 8; mi++) {
-        const drift = reducedMotion ? 0 : simTime * (0.015 + (mi % 3) * 0.004);
-        const u = ((mi * 0.16 + drift) % 1.34) - 0.17;
-        const mx = minX + u * spanW;
-        const my = lerp(minY + 80, 240, (mi % 4) / 3);
-        ctx.drawImage(stamps.stormMistVeil, mx - 165, my - 52, 330, 104);
-      }
-      ctx.restore();
-    } else if (weather === "drizzle" || weather === "rain" || weather === "thunder") {
-      if (weather !== "drizzle") {
-        ctx.fillStyle = weather === "thunder" ? "rgba(44, 68, 110, 0.14)" : "rgba(56, 88, 136, 0.10)";
-        ctx.fillRect(minX, minY, spanW, spanH);
-      }
-      const count = Math.min(totalCount, Math.floor((weather === "drizzle" ? 56 : weather === "rain" ? 96 : 128) * densityMul));
-      const dxNear = weather === "drizzle" ? -3.4 : weather === "rain" ? -6.2 : -9.0;
-      const dyNear = weather === "drizzle" ? 13 : weather === "rain" ? 19 : 25;
-      ctx.strokeStyle = weather === "drizzle" ? "rgba(226, 244, 255, 0.42)" : "rgba(220, 242, 255, 0.58)";
-      ctx.lineWidth = weather === "drizzle" ? 0.95 : weather === "rain" ? 1.25 : 1.45;
+  // Rainbow arc (`rainbow_clear`)
+  if (lit.hasRainbow && lit.nightFactor < 0.55) {
+    const rcx = rect.x + rect.w * 0.52;
+    const rcy = rect.y + rect.h * 1.18;
+    const baseR = Math.min(rect.w * 0.42, rect.h * 1.05);
+    const bands = [
+      "rgba(255, 138, 138, 0.26)",
+      "rgba(255, 198, 118, 0.24)",
+      "rgba(255, 242, 138, 0.22)",
+      "rgba(148, 224, 168, 0.22)",
+      "rgba(138, 196, 255, 0.24)",
+      "rgba(186, 152, 248, 0.22)",
+    ];
+    ctx.lineWidth = 4.2;
+    for (let b = 0; b < bands.length; b++) {
+      ctx.strokeStyle = bands[b];
       ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const b = i * EXT_WEATHER_STRIDE;
-        const rx = minX + extWeatherPool[b] * spanW;
-        const ry = minY + (1 - extWeatherPool[b + 1]) * spanH;
-        ctx.moveTo(rx, ry);
-        ctx.lineTo(rx + dxNear, ry + dyNear);
-      }
-      ctx.stroke();
-    } else if (weather === "snow") {
-      const count = Math.min(totalCount, Math.floor(96 * densityMul));
-      ctx.fillStyle = "rgba(255, 255, 255, 0.80)";
-      ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const b = i * EXT_WEATHER_STRIDE;
-        const sx = minX + extWeatherPool[b] * spanW;
-        const sy = minY + (1 - extWeatherPool[b + 1]) * spanH;
-        const r = 1.5 + extWeatherPool[b + 4] * 0.9;
-        ctx.moveTo(sx + r, sy);
-        ctx.arc(sx, sy, r, 0, Math.PI * 2);
-      }
-      ctx.fill();
-    } else if (weather === "sakura_wind") {
-      const count = Math.min(totalCount, Math.floor(64 * densityMul));
-      ctx.fillStyle = "rgba(255, 198, 218, 0.82)";
-      ctx.beginPath();
-      for (let i = 0; i < count; i++) {
-        const b = i * EXT_WEATHER_STRIDE;
-        const sx = minX + extWeatherPool[b] * spanW;
-        const sy = minY + (1 - extWeatherPool[b + 1]) * spanH;
-        const rx = 2.8 + extWeatherPool[b + 4] * 1.1;
-        const ang = extWeatherPool[b + 5] + simTime * 1.6;
-        ctx.moveTo(sx + Math.cos(ang) * rx, sy + Math.sin(ang) * rx);
-        ctx.ellipse(sx, sy, rx, rx * 0.52, ang, 0, Math.PI * 2);
-      }
-      ctx.fill();
-    } else if (weather === "breeze") {
-      const streaks = Math.min(totalCount, Math.floor(20 * densityMul));
-      ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(206, 228, 255, 0.22)" : "rgba(255, 255, 255, 0.34)";
-      ctx.lineWidth = 1.2;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      for (let i = 0; i < streaks; i++) {
-        const b = i * EXT_WEATHER_STRIDE;
-        const sx = minX + extWeatherPool[b] * spanW;
-        const sy = minY + (1 - extWeatherPool[b + 1]) * spanH * 0.72;
-        ctx.moveTo(sx, sy);
-        ctx.quadraticCurveTo(sx + 28, sy - 6, sx + 58, sy - 2);
-      }
+      ctx.arc(rcx, rcy, Math.max(12, baseR - b * 4.4), Math.PI * 1.12, Math.PI * 1.88);
       ctx.stroke();
     }
+  }
+
+  // Mist & storm fog rolling veils (`overcast_mist`, `storm_fog`)
+  if (lit.fogAlpha > 0.05) {
+    ctx.fillStyle = lit.nightFactor > 0.5
+      ? `rgba(128, 146, 178, ${(lit.fogAlpha * 0.45).toFixed(2)})`
+      : `rgba(232, 238, 246, ${(lit.fogAlpha * 0.65).toFixed(2)})`;
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    const mistCount = Math.max(2, Math.round(rect.w / 240));
+    for (let i = 0; i < mistCount; i++) {
+      const u = ((i * 0.31 + t * 0.015) % 1.3) - 0.15;
+      const mx = rect.x + u * rect.w;
+      const my = rect.y + rect.h * (0.42 + (i % 3) * 0.18);
+      ctx.beginPath();
+      ctx.ellipse(mx, my, 92, 22, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Sweeping breeze wind ribbons (`breeze`)
+  if (lit.windStrength >= 0.78 && lit.rainIntensity < 0.2) {
+    ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(210, 232, 255, 0.26)" : "rgba(255, 255, 255, 0.44)";
+    ctx.lineWidth = 1.4;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    const lines = Math.max(2, Math.round(rect.w / 180));
+    for (let i = 0; i < lines; i++) {
+      const u = ((i * 0.27 + t * 0.18) % 1.2) - 0.1;
+      const wx = rect.x + u * rect.w;
+      const wy = rect.y + rect.h * (0.24 + (i % 4) * 0.16);
+      ctx.moveTo(wx, wy);
+      ctx.quadraticCurveTo(wx + 28, wy - 7, wx + 58, wy - 1);
+    }
+    ctx.stroke();
+  }
+
+  // Manga slanted rain streaks (`drizzle`, `rain`, `thunder`, `storm_fog`)
+  if (lit.rainIntensity > 0.05) {
+    const count = Math.max(8, Math.round((rect.w / 18) * lit.rainIntensity));
+    const dx = -(4 + lit.rainIntensity * 7);
+    const dy = 14 + lit.rainIntensity * 14;
+    ctx.strokeStyle = lit.rainIntensity > 0.65
+      ? "rgba(220, 240, 255, 0.58)"
+      : "rgba(226, 244, 255, 0.42)";
+    ctx.lineWidth = lit.rainIntensity > 0.65 ? 1.35 : 1.0;
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const rx = rect.x + (((i * 73.13 + t * (90 + (i % 3) * 35) * -0.45) % rect.w) + rect.w) % rect.w;
+      const ry = rect.y + (((i * 41.7 + t * (210 + (i % 4) * 55)) % (rect.h + 24)) - 12);
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx + dx, ry + dy);
+    }
+    ctx.stroke();
+  }
+
+  // Thunder lightning flash pulse (`thunder`)
+  if (lit.hasThunder) {
+    const pulse = lightningFlash > 0
+      ? lightningFlash
+      : Math.max(0, Math.sin(t * 0.9) * Math.sin(t * 7.3) - 0.88) * 6.0;
+    if (pulse > 0.04) {
+      ctx.fillStyle = `rgba(232, 242, 255, ${clamp(pulse * 0.45, 0, 0.48).toFixed(2)})`;
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    }
+  }
+
+  // Drifting multi-size manga snowflakes (`snow`)
+  if (lit.snowIntensity > 0.05) {
+    const count = Math.max(10, Math.round(rect.w / 20));
+    ctx.fillStyle = "rgba(255, 255, 255, 0.84)";
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const sway = Math.sin(t * 1.4 + i * 1.7) * 14;
+      const sx = rect.x + (((i * 67.3 + sway + t * 14) % rect.w) + rect.w) % rect.w;
+      const sy = rect.y + (((i * 37.9 + t * (32 + (i % 3) * 12)) % rect.h) + rect.h) % rect.h;
+      const r = 1.6 + (i % 3) * 0.85;
+      ctx.moveTo(sx + r, sy);
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    }
+    ctx.fill();
+  }
+
+  // Tumbling pink cherry blossom petals (`sakura_wind`)
+  if (lit.hasSakura) {
+    const count = Math.max(8, Math.round(rect.w / 28));
+    ctx.fillStyle = "rgba(255, 194, 216, 0.86)";
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const sx = rect.x + (((i * 83.1 + t * (48 + (i % 3) * 18)) % rect.w) + rect.w) % rect.w;
+      const sy = rect.y + (((i * 29.7 + t * (28 + (i % 4) * 10) + Math.sin(t * 2 + i) * 8) % rect.h) + rect.h) % rect.h;
+      const ang = t * 1.8 + i * 0.9;
+      ctx.moveTo(sx + Math.cos(ang) * 3.4, sy + Math.sin(ang) * 3.4);
+      ctx.ellipse(sx, sy, 3.6, 2.0, ang, 0, Math.PI * 2);
+    }
+    ctx.fill();
   }
 
   ctx.restore();
+}
+
+// ============================================================================
+// Interior Sunbeams, Wall Clock, Studio Sign & Hovered Zone Glow
+// ============================================================================
+
+function drawWindowFloorSunbeams(ctx, lit, simTime, reducedMotion) {
+  if (lit.sunAlpha < 0.03) return;
+  const shimmer = reducedMotion ? 1 : 0.92 + 0.08 * Math.sin(simTime * 0.7);
+  const a1 = lit.sunAlpha * 0.56 * shimmer;
+  const a2 = lit.sunAlpha * 0.34 * shimmer;
+  const col1 = rgbCss(lit.sunColor, a1);
+  const col2 = rgbCss(lit.sunColor, a2);
+
+  // 3 north panoramic windows + 1 east bedroom window casting warm upper-left-to-lower-right shafts
+  const shafts = [
+    [ORIGIN_X + 2.2 * CELL_W, MAIN_FLOOR_Y0, 9.4 * CELL_W, 210, 74],
+    [ORIGIN_X + 14.2 * CELL_W, MAIN_FLOOR_Y0, 9.4 * CELL_W, 210, 74],
+    [ORIGIN_X + 26.2 * CELL_W, MAIN_FLOOR_Y0, 9.4 * CELL_W, 210, 74],
+    [BEDROOM_VISTA_RECT.x + 4, ANNEX_FLOOR_Y0, BEDROOM_VISTA_RECT.w - 8, 124, 42],
+  ];
+
+  ctx.save();
+  for (let i = 0; i < shafts.length; i++) {
+    const s = shafts[i];
+    const x0 = s[0], y0 = s[1], w = s[2], drop = s[3], slant = s[4];
+    // Upper brighter half of shaft
+    ctx.fillStyle = col1;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x0 + w, y0);
+    ctx.lineTo(x0 + w + slant * 0.55, y0 + drop * 0.55);
+    ctx.lineTo(x0 + slant * 0.55, y0 + drop * 0.55);
+    ctx.closePath();
+    ctx.fill();
+    // Softer far half of shaft
+    ctx.fillStyle = col2;
+    ctx.beginPath();
+    ctx.moveTo(x0 + slant * 0.55, y0 + drop * 0.55);
+    ctx.lineTo(x0 + w + slant * 0.55, y0 + drop * 0.55);
+    ctx.lineTo(x0 + w + slant, y0 + drop);
+    ctx.lineTo(x0 + slant, y0 + drop);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawVistaBlendOnBackdrop(ctx, rect, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.w, rect.h);
+  ctx.clip();
+
+  const t = reducedMotion ? 0 : simTime;
+
+  if (lit.nightFactor > 0.42) {
+    // Luminous anime twilight-indigo night sky (never crushed black!)
+    const nf = clamp((lit.nightFactor - 0.42) / 0.54, 0, 1);
+    ctx.fillStyle = `rgba(34, 54, 112, ${(0.34 + nf * 0.24).toFixed(2)})`;
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+
+    // Subtle upper-to-lower indigo horizon glow inside glass
+    ctx.fillStyle = `rgba(68, 92, 158, ${(0.18 + nf * 0.14).toFixed(2)})`;
+    ctx.fillRect(rect.x, rect.y + rect.h * 0.56, rect.w, rect.h * 0.44);
+
+    // Blend the theme's exterior panorama cleanly so twilight city skylines & seas glow through the glass
+    if (vistaImg && vistaImg.complete && vistaImg.naturalWidth > 0) {
+      const imgW = vistaImg.naturalWidth;
+      const imgH = vistaImg.naturalHeight;
+      const scale = Math.max(rect.w / imgW, rect.h / imgH);
+      const dw = imgW * scale;
+      const dh = imgH * scale;
+      const dx = rect.x + (rect.w - dw) * 0.5;
+      const dy = rect.y + (rect.h - dh) * 0.5;
+      ctx.save();
+      ctx.globalAlpha = 0.38;
+      ctx.drawImage(vistaImg, dx, dy, dw, dh);
+      ctx.restore();
+    }
+
+    // Glowing pale crescent moon in the wider north window
+    if (rect.w > 260) {
+      const mx = rect.x + rect.w * 0.84;
+      const my = rect.y + rect.h * 0.30;
+      ctx.fillStyle = "rgba(255, 246, 206, 0.24)";
+      ctx.beginPath();
+      ctx.arc(mx, my, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(255, 248, 216, 0.88)";
+      ctx.beginPath();
+      ctx.arc(mx, my, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(44, 66, 126, 0.92)";
+      ctx.beginPath();
+      ctx.arc(mx + 4.5, my - 2.2, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Twinkling stars in upper window sky
+    ctx.fillStyle = "rgba(255, 250, 232, 0.85)";
+    const starCount = Math.max(6, Math.round(rect.w / 54));
+    for (let i = 0; i < starCount; i++) {
+      const sx = rect.x + ((i * 97 + 19) % 100) * 0.01 * rect.w;
+      const sy = rect.y + ((i * 43 + 9) % 46) * 0.01 * rect.h;
+      const tw = reducedMotion ? 0.85 : 0.45 + 0.55 * Math.sin(t * 2.2 + i * 1.5);
+      ctx.globalAlpha = tw * (0.45 + nf * 0.48);
+      const sz = 1.6 + (i % 2) * 0.9;
+      ctx.fillRect(sx, sy, sz, sz);
+    }
+
+    // Warm glowing city bokeh / lantern / sea-glint lights along the lower window skyline
+    const bokehCount = Math.max(5, Math.round(rect.w / (vistaId === "twilight_city" ? 36 : 52)));
+    for (let i = 0; i < bokehCount; i++) {
+      const bx = rect.x + ((i * 71 + 17) % 94 + 3) * 0.01 * rect.w;
+      const by = rect.y + rect.h * (0.56 + ((i * 29 + 7) % 36) * 0.01);
+      const pulse = reducedMotion ? 0.85 : 0.65 + 0.35 * Math.sin(t * 1.7 + i * 1.9);
+      const r = vistaId === "ocean" ? 2.2 : 2.6 + (i % 3) * 1.4;
+      ctx.globalAlpha = (0.34 + nf * 0.36) * pulse;
+      ctx.fillStyle = vistaId === "ocean"
+        ? "#d4ecff"
+        : (i % 4 === 0 ? "#9ed2ff" : i % 3 === 0 ? "#ffb878" : "#ffe096");
+      ctx.beginPath();
+      ctx.arc(bx, by, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  } else {
+    // Daytime / dawn / dusk: softly multiply vista so hand-inked mullions stay razor-crisp on top!
+    if (vistaImg && vistaImg.complete && vistaImg.naturalWidth > 0) {
+      const imgW = vistaImg.naturalWidth;
+      const imgH = vistaImg.naturalHeight;
+      const scale = Math.max(rect.w / imgW, rect.h / imgH);
+      const dw = imgW * scale;
+      const dh = imgH * scale;
+      const dx = rect.x + (rect.w - dw) * 0.5;
+      const dy = rect.y + (rect.h - dh) * 0.5;
+      ctx.save();
+      ctx.globalCompositeOperation = "multiply";
+      ctx.globalAlpha = 0.42;
+      ctx.drawImage(vistaImg, dx, dy, dw, dh);
+      ctx.restore();
+    }
+
+    // Dynamic Dawn / Dusk / Weather sky tint wash inside glass panes
+    if (lit.vistaTintAlpha > 0.01) {
+      ctx.fillStyle = rgbCss(lit.vistaTint, clamp(lit.vistaTintAlpha * 0.78, 0, 0.48));
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    }
+
+    // Subtle warm golden city/horizon glints at dusk
+    if (lit.duskFactor > 0.35 && (vistaId === "twilight_city" || vistaId === "city")) {
+      const cnt = Math.max(4, Math.round(rect.w / 72));
+      ctx.fillStyle = "rgba(255, 224, 152, 0.46)";
+      for (let i = 0; i < cnt; i++) {
+        const bx = rect.x + ((i * 79 + 23) % 92 + 4) * 0.01 * rect.w;
+        const by = rect.y + rect.h * (0.64 + ((i * 31) % 28) * 0.01);
+        ctx.beginPath();
+        ctx.arc(bx, by, 2.2 + (i % 2), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // Soft drifting clouds across glass
+  const cloudAlpha =
+    lit.fogAlpha > 0.25 ? 0.28 : lit.rainIntensity > 0.4 ? 0.24 : lit.nightFactor > 0.65 ? 0.10 : 0.30;
+  const cloudCount = Math.max(2, Math.round(rect.w / 240));
+  const cloudSpeed = 0.007 + lit.windStrength * 0.012;
+  ctx.fillStyle = lit.nightFactor > 0.55
+    ? `rgba(116, 140, 184, ${cloudAlpha.toFixed(2)})`
+    : lit.duskFactor > 0.4
+      ? `rgba(255, 212, 178, ${cloudAlpha.toFixed(2)})`
+      : `rgba(255, 253, 248, ${cloudAlpha.toFixed(2)})`;
+  for (let i = 0; i < cloudCount; i++) {
+    const u = ((i / cloudCount + t * cloudSpeed * (0.7 + (i % 3) * 0.2)) % 1.24) - 0.12;
+    const cx = rect.x + u * rect.w;
+    const cy = rect.y + rect.h * (0.28 + (i % 3) * 0.12);
+    const cr = 16 + (i % 3) * 6;
+    ctx.beginPath();
+    ctx.arc(cx - cr * 0.85, cy + 3, cr * 0.7, 0, Math.PI * 2);
+    ctx.arc(cx, cy - 2, cr * 0.9, 0, Math.PI * 2);
+    ctx.arc(cx + cr * 0.9, cy + 2, cr * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Rainbow arc (`rainbow_clear`)
+  if (lit.hasRainbow && lit.nightFactor < 0.55) {
+    const rcx = rect.x + rect.w * 0.52;
+    const rcy = rect.y + rect.h * 1.18;
+    const baseR = Math.min(rect.w * 0.42, rect.h * 1.05);
+    const bands = [
+      "rgba(255, 138, 138, 0.28)",
+      "rgba(255, 198, 118, 0.26)",
+      "rgba(255, 242, 138, 0.24)",
+      "rgba(148, 224, 168, 0.24)",
+      "rgba(138, 196, 255, 0.26)",
+      "rgba(186, 152, 248, 0.24)",
+    ];
+    ctx.lineWidth = 4.0;
+    for (let b = 0; b < bands.length; b++) {
+      ctx.strokeStyle = bands[b];
+      ctx.beginPath();
+      ctx.arc(rcx, rcy, Math.max(12, baseR - b * 4.2), Math.PI * 1.12, Math.PI * 1.88);
+      ctx.stroke();
+    }
+  }
+
+  // Mist & storm fog veils (`overcast_mist`, `storm_fog`)
+  if (lit.fogAlpha > 0.05) {
+    ctx.fillStyle = lit.nightFactor > 0.5
+      ? `rgba(128, 146, 178, ${(lit.fogAlpha * 0.40).toFixed(2)})`
+      : `rgba(232, 238, 246, ${(lit.fogAlpha * 0.55).toFixed(2)})`;
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+  }
+
+  // Breeze ribbons (`breeze`)
+  if (lit.windStrength >= 0.78 && lit.rainIntensity < 0.2) {
+    ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(210, 232, 255, 0.26)" : "rgba(255, 255, 255, 0.48)";
+    ctx.lineWidth = 1.4;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    const lines = Math.max(2, Math.round(rect.w / 180));
+    for (let i = 0; i < lines; i++) {
+      const u = ((i * 0.27 + t * 0.18) % 1.2) - 0.1;
+      const wx = rect.x + u * rect.w;
+      const wy = rect.y + rect.h * (0.26 + (i % 4) * 0.16);
+      ctx.moveTo(wx, wy);
+      ctx.quadraticCurveTo(wx + 28, wy - 7, wx + 58, wy - 1);
+    }
+    ctx.stroke();
+  }
+
+  // Slanted rain streaks (`drizzle`, `rain`, `thunder`, `storm_fog`)
+  if (lit.rainIntensity > 0.05) {
+    const count = Math.max(8, Math.round((rect.w / 18) * lit.rainIntensity));
+    const dx = -(4 + lit.rainIntensity * 7);
+    const dy = 14 + lit.rainIntensity * 14;
+    ctx.strokeStyle = lit.rainIntensity > 0.65
+      ? "rgba(220, 240, 255, 0.62)"
+      : "rgba(226, 244, 255, 0.44)";
+    ctx.lineWidth = lit.rainIntensity > 0.65 ? 1.4 : 1.05;
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const rx = rect.x + (((i * 73.13 + t * (90 + (i % 3) * 35) * -0.45) % rect.w) + rect.w) % rect.w;
+      const ry = rect.y + (((i * 41.7 + t * (210 + (i % 4) * 55)) % (rect.h + 24)) - 12);
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(rx + dx, ry + dy);
+    }
+    ctx.stroke();
+  }
+
+  // Thunder lightning pulse (`thunder`)
+  if (lit.hasThunder) {
+    const pulse = lightningFlash > 0
+      ? lightningFlash
+      : Math.max(0, Math.sin(t * 0.9) * Math.sin(t * 7.3) - 0.88) * 6.0;
+    if (pulse > 0.04) {
+      ctx.fillStyle = `rgba(232, 242, 255, ${clamp(pulse * 0.45, 0, 0.48).toFixed(2)})`;
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    }
+  }
+
+  // Drifting snowflakes (`snow`)
+  if (lit.snowIntensity > 0.05) {
+    const count = Math.max(10, Math.round(rect.w / 20));
+    ctx.fillStyle = "rgba(255, 255, 255, 0.86)";
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const sway = Math.sin(t * 1.4 + i * 1.7) * 14;
+      const sx = rect.x + (((i * 67.3 + sway + t * 14) % rect.w) + rect.w) % rect.w;
+      const sy = rect.y + (((i * 37.9 + t * (32 + (i % 3) * 12)) % rect.h) + rect.h) % rect.h;
+      const r = 1.6 + (i % 3) * 0.85;
+      ctx.moveTo(sx + r, sy);
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    }
+    ctx.fill();
+  }
+
+  // Tumbling sakura petals (`sakura_wind`)
+  if (lit.hasSakura) {
+    const count = Math.max(8, Math.round(rect.w / 28));
+    ctx.fillStyle = "rgba(255, 194, 216, 0.88)";
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const sx = rect.x + (((i * 83.1 + t * (48 + (i % 3) * 18)) % rect.w) + rect.w) % rect.w;
+      const sy = rect.y + (((i * 29.7 + t * (28 + (i % 4) * 10) + Math.sin(t * 2 + i) * 8) % rect.h) + rect.h) % rect.h;
+      const ang = t * 1.8 + i * 0.9;
+      ctx.moveTo(sx + Math.cos(ang) * 3.4, sy + Math.sin(ang) * 3.4);
+      ctx.ellipse(sx, sy, 3.6, 2.0, ang, 0, Math.PI * 2);
+    }
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawAnalogWallClock(ctx, _layout, townHour, pal) {
+  // Petite brass analog clock perched neatly on the upper north wall header beam (clear of glass mullions!)
+  const cx = 672;
+  const cy = 170;
+  const r = 12;
+
+  // Soft wall contact shadow
+  ctx.fillStyle = "rgba(45, 34, 38, 0.16)";
+  ctx.beginPath();
+  ctx.arc(cx + 2, cy + 3, r + 1.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Brass / espresso rim + cream dial
+  ctx.fillStyle = pal.brass;
+  ctx.strokeStyle = pal.ink;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r + 2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = "#fffaf0";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 1.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = MANGA_INK_SOFT;
+  ctx.lineWidth = 0.9;
+  ctx.stroke();
+
+  // 4 cardinal ticks
+  ctx.strokeStyle = pal.ink;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2;
+    ctx.moveTo(cx + Math.cos(a) * (r - 5.5), cy + Math.sin(a) * (r - 5.5));
+    ctx.lineTo(cx + Math.cos(a) * (r - 2.5), cy + Math.sin(a) * (r - 2.5));
+  }
+  ctx.stroke();
+
+  // Real-time hour & minute hands
+  const hNorm = ((Number(townHour) || 10.15) % 24 + 24) % 24;
+  const hrAng = ((hNorm % 12) / 12) * Math.PI * 2 - Math.PI * 0.5;
+  const minAng = (hNorm % 1) * Math.PI * 2 - Math.PI * 0.5;
+
+  ctx.lineCap = "round";
+  ctx.strokeStyle = pal.ink;
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + Math.cos(hrAng) * (r * 0.48), cy + Math.sin(hrAng) * (r * 0.48));
+  ctx.stroke();
+
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + Math.cos(minAng) * (r * 0.72), cy + Math.sin(minAng) * (r * 0.72));
+  ctx.stroke();
+
+  ctx.fillStyle = pal.brass;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawWallStudioSignOrArt(ctx, groupName, pal) {
+  const cleanName = typeof groupName === "string" ? groupName.trim() : "";
+  if (cleanName.length === 0) return;
+
+  // Sleek hanging wood-and-brass fascia nameplate centered on the solid north header beam (y=168)
+  const cx = 880;
+  const cy = 169;
+  const display = cleanName.length > 10 ? `${cleanName.slice(0, 9)}…` : cleanName;
+  const pw = clamp(Math.max(78, display.length * 10.5 + 24), 78, 156);
+  const ph = 21;
+  const px = cx - pw * 0.5;
+  const py = cy - ph * 0.5;
+
+  ctx.fillStyle = "rgba(45, 34, 38, 0.16)";
+  ctx.fillRect(px + 2, py + 2.5, pw, ph);
+
+  drawInkRect(ctx, px, py, pw, ph, pal.signWood, pal.ink, 1.7);
+  ctx.strokeStyle = pal.signTrim;
+  ctx.lineWidth = 1.0;
+  ctx.strokeRect(px + 3, py + 3, pw - 6, ph - 6);
+
+  ctx.save();
+  ctx.font = '700 11px "PingFang SC", "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = "#fff9ed";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(display, cx, cy + 0.5, pw - 14);
+  ctx.restore();
+}
+
+function drawHoveredZoneFloorHighlight(ctx, state, pal) {
+  const hovered = state?.hoveredHit;
+  if (!hovered || hovered.kind !== "zone" || !hovered.data?.bounds) return;
+  const b = hovered.data.bounds;
+  const x = ORIGIN_X + b.gx * CELL_W;
+  const y = ORIGIN_Y + b.gy * CELL_H;
+  const w = b.gw * CELL_W;
+  const h = b.gh * CELL_H;
+
+  ctx.save();
+  ctx.fillStyle = "rgba(255, 245, 214, 0.16)";
+  ctx.fillRect(x + 2, y + 2, w - 4, h - 4);
+  ctx.strokeStyle = hovered.color || pal.accent;
+  ctx.globalAlpha = 0.55;
+  ctx.lineWidth = 2.0;
+  ctx.setLineDash([7, 5]);
+  ctx.strokeRect(x + 3, y + 3, w - 6, h - 6);
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+// ============================================================================
+// Public Render Pass 1: drawMangaBackdrop25D(ctx, layout, state)
+// ============================================================================
+
+export function drawMangaBackdrop25D(ctx, layout, state = {}) {
+  const pal = getThemePalette(layout);
+  const themeId = layout?.themeId || "nordic";
+  const vistaId =
+    layout?.theme?.vista ||
+    layout?.theme?.exteriorView ||
+    layout?.exteriorView ||
+    "city";
+  const simTime = Number(state?.simTime) || 0;
+  const townHour = state?.townHour ?? 11;
+  const dayPhase = state?.dayPhase;
+  const weather = state?.weather || "sun";
+  const reducedMotion = Boolean(state?.reducedMotion);
+  const lightningFlash = Number(state?.lightningFlash) || 0;
+
+  const lit = computeMangaLighting25D(dayPhase, townHour, weather, lightingScratch);
+
+  const backdropImg = getOffice25DBackdrop(themeId);
+  const vistaImg = getOffice25DVista(vistaId);
+  const hasBackdrop = Boolean(backdropImg && backdropImg.complete && backdropImg.naturalWidth > 0);
+
+  if (hasBackdrop) {
+    const transparentWins = hasTransparentNorthWindows(backdropImg);
+    if (transparentWins) {
+      // 1. Exterior panorama sits cleanly BEHIND backdrop's alpha-cutout windows
+      drawVistaInAperture(ctx, NORTH_VISTA_RECT, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash);
+      drawVistaInAperture(ctx, BEDROOM_VISTA_RECT, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash);
+      // 2. Full 2048×1152 AI-illustrated manga diorama room & perimeter
+      ctx.drawImage(backdropImg, 0, 0, WORLD_W, WORLD_H);
+    } else {
+      // 1. Full 2048×1152 AI-illustrated manga backdrop first (preserving all hand-inked mullions & art!)
+      ctx.drawImage(backdropImg, 0, 0, WORLD_W, WORLD_H);
+      // 2. Softly composite live exterior panorama + dynamic time/weather inside window panes via multiply/blend!
+      drawVistaBlendOnBackdrop(ctx, NORTH_VISTA_RECT, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash);
+      drawVistaBlendOnBackdrop(ctx, BEDROOM_VISTA_RECT, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash);
+    }
+  } else {
+    // Seamless sunlit hand-inked manga architectural fallback (pre-baked in browser, direct in Node)
+    drawVistaInAperture(ctx, NORTH_VISTA_RECT, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash);
+    drawVistaInAperture(ctx, BEDROOM_VISTA_RECT, vistaImg, vistaId, lit, simTime, reducedMotion, lightningFlash);
+    const shell = getOrBakeFallbackShell(themeId, pal);
+    if (shell) {
+      ctx.drawImage(shell, 0, 0, WORLD_W, WORLD_H);
+    } else {
+      paintMangaArchitecturalShell(ctx, pal, themeId);
+    }
+  }
+
+  // 3. Warm architectural window-light floor shafts (gentle shimmer when AI backdrop already paints shafts!)
+  if (hasBackdrop) {
+    ctx.save();
+    ctx.globalAlpha = 0.42;
+    drawWindowFloorSunbeams(ctx, lit, simTime, reducedMotion);
+    ctx.restore();
+  } else {
+    drawWindowFloorSunbeams(ctx, lit, simTime, reducedMotion);
+  }
+
+  // 4. Subtle warm comic paper warmth wash (ultra-gentle unifying tint)
+  if (lit.nightFactor < 0.5) {
+    ctx.fillStyle = "rgba(255, 246, 228, 0.035)";
+    ctx.fillRect(MAIN_FLOOR_X0, MAIN_FLOOR_Y0, MAIN_FLOOR_W, MAIN_FLOOR_H);
+  }
+
+  // 5. Hovered interactive zone highlight on floor
+  drawHoveredZoneFloorHighlight(ctx, state, pal);
+
+  // 6. Live analog wall clock + real group studio sign (or botanical art when unnamed)
+  drawAnalogWallClock(ctx, layout, townHour, pal);
+  drawWallStudioSignOrArt(ctx, state?.groupName, pal);
+}
+
+// ============================================================================
+// Public Render Pass 2: drawMangaForegroundPass25D(ctx, layout, state)
+// ============================================================================
+
+function drawHangingPendantLamp(ctx, wx, wy, lampIntensity, pal, pendantEntry) {
+  if (pendantEntry?.img && pendantEntry.img.complete && pendantEntry.img.naturalWidth > 0) {
+    const img = pendantEntry.img;
+    const meta = pendantEntry.meta;
+    const imgW = meta?.width || img.naturalWidth;
+    const imgH = meta?.height || img.naturalHeight;
+    const aspect = imgW / Math.max(1, imgH);
+    // Compact ~0.80x scale suspended high above the barista's head so face/eyes stay 100% clear!
+    const drawH = 44;
+    const drawW = clamp(drawH * aspect, 22, 44);
+    const topY = wy - drawH + 10;
+    if (topY > 154) {
+      ctx.strokeStyle = "rgba(45, 34, 38, 0.24)";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(wx, Math.max(148, topY - 26));
+      ctx.lineTo(wx, topY + 2);
+      ctx.stroke();
+    }
+    ctx.drawImage(img, wx - drawW * 0.5, topY, drawW, drawH);
+  } else {
+    const cordTopY = Math.max(148, wy - 44);
+    ctx.strokeStyle = MANGA_INK_SOFT;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(wx, cordTopY);
+    ctx.lineTo(wx, wy - 11);
+    ctx.stroke();
+
+    // Hand-inked manga brass bell pendant shade fallback (~0.82x scale)
+    ctx.fillStyle = pal.brass;
+    ctx.strokeStyle = pal.ink;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(wx - 3.5, wy - 11);
+    ctx.lineTo(wx + 3.5, wy - 11);
+    ctx.quadraticCurveTo(wx + 12, wy - 3, wx + 13, wy + 4);
+    ctx.lineTo(wx - 13, wy + 4);
+    ctx.quadraticCurveTo(wx - 12, wy - 3, wx - 3.5, wy - 11);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = pal.brassHi;
+    ctx.beginPath();
+    ctx.ellipse(wx - 3.2, wy - 3, 2.6, 4.4, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = lampIntensity > 0.2 ? "#fff4c6" : "#f5ebd6";
+    ctx.beginPath();
+    ctx.ellipse(wx, wy + 4, 10.5, 3.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = pal.ink;
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+  }
+}
+
+function drawGlowPoolAt(ctx, wx, wy, radius, alpha, stamp, fallbackRgb) {
+  if (alpha <= 0.01) return;
+  if (stamp) {
+    ctx.globalAlpha = clamp(alpha, 0, 0.9);
+    ctx.drawImage(stamp, wx - radius, wy - radius, radius * 2, radius * 2);
+  } else {
+    // Zero-gradient concentric translucent circles for headless Node fallback
+    ctx.globalAlpha = clamp(alpha * 0.26, 0, 0.45);
+    ctx.fillStyle = fallbackRgb;
+    ctx.beginPath();
+    ctx.arc(wx, wy, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = clamp(alpha * 0.34, 0, 0.55);
+    ctx.beginPath();
+    ctx.arc(wx, wy, radius * 0.52, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+export function drawMangaForegroundPass25D(ctx, layout, state = {}) {
+  const pal = getThemePalette(layout);
+  const simTime = Number(state?.simTime) || 0;
+  const townHour = state?.townHour ?? 11;
+  const dayPhase = state?.dayPhase;
+  const weather = state?.weather || "sun";
+  const reducedMotion = Boolean(state?.reducedMotion);
+  const lit = computeMangaLighting25D(dayPhase, townHour, weather, lightingScratch);
+
+  // 1. Subtle south architectural cutaway lip framing the foreground edge cleanly
+  const backdropImg = getOffice25DBackdrop(layout?.themeId || "nordic");
+  const hasBackdrop = Boolean(backdropImg && backdropImg.complete && backdropImg.naturalWidth > 0);
+  ctx.save();
+  if (hasBackdrop) {
+    // Whisper-thin espresso ink hairline so the AI backdrop's hand-drawn wooden rim shines untouched
+    ctx.strokeStyle = "rgba(45, 34, 38, 0.24)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(MAIN_FLOOR_X0, MAIN_FLOOR_Y1 - 1);
+    ctx.lineTo(MAIN_FLOOR_X1, MAIN_FLOOR_Y1 - 1);
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = pal.cutawayTop;
+    ctx.fillRect(MAIN_FLOOR_X0 - 2, MAIN_FLOOR_Y1 - 2, MAIN_FLOOR_W + 4, 5);
+    ctx.strokeStyle = pal.ink;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(MAIN_FLOOR_X0 - 2, MAIN_FLOOR_Y1 - 2);
+    ctx.lineTo(MAIN_FLOOR_X1 + 2, MAIN_FLOOR_Y1 - 2);
+    ctx.stroke();
+    ctx.fillStyle = pal.brass;
+    ctx.beginPath();
+    ctx.arc(MAIN_FLOOR_X0, MAIN_FLOOR_Y1, 3.2, 0, Math.PI * 2);
+    ctx.arc(MAIN_FLOOR_X1, MAIN_FLOOR_Y1, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // 2. Hanging brass pendant lamps over Espresso Bar counter (raised cleanly above barista's head!)
+  const pendants = layout?.espressoBar?.pendants;
+  if (Array.isArray(pendants) && pendants.length > 0) {
+    const pendantEntry = getOffice25DProp("pendant_lamp");
+    for (let i = 0; i < pendants.length; i++) {
+      const p = pendants[i];
+      const wx = ORIGIN_X + (p.gx + 0.5) * CELL_W;
+      const wy = ORIGIN_Y + (p.gy + 0.5) * CELL_H - 4.45 * ELEV_Y;
+      drawHangingPendantLamp(ctx, wx, wy, lit.lampIntensity, pal, pendantEntry);
+    }
+  }
+
+  // 3. Drifting sunlit dust motes & golden sparkles inside main floor
+  if (lit.sunAlpha > 0.04) {
+    const t = reducedMotion ? 0 : simTime;
+    const count = lit.isSparkle ? 28 : 18;
+    ctx.save();
+    for (let i = 0; i < count; i++) {
+      const seed = i * 137.5;
+      const mx = MAIN_FLOOR_X0 + 42 + (((seed * 9.7 + t * (6 + (i % 4) * 2.5)) % (MAIN_FLOOR_W - 84)) + (MAIN_FLOOR_W - 84)) % (MAIN_FLOOR_W - 84);
+      const my = MAIN_FLOOR_Y0 + 28 + ((i * 53) % 290) + Math.sin(t * 0.9 + i * 1.3) * 10;
+      const pulse = 0.4 + 0.6 * Math.sin(t * 1.6 + i * 2.1);
+      const r = 1.3 + (i % 3) * 0.65;
+      const alpha = clamp(lit.sunAlpha * (lit.isSparkle ? 1.8 : 1.2) * pulse, 0, 0.72);
+      ctx.fillStyle = rgbCss(lit.sunColor, alpha);
+      ctx.beginPath();
+      ctx.arc(mx, my, r, 0, Math.PI * 2);
+      ctx.fill();
+      if (lit.isSparkle && i % 3 === 0 && pulse > 0.68) {
+        const gl = r * 2.8;
+        ctx.fillStyle = `rgba(255, 250, 224, ${(alpha * 1.1).toFixed(2)})`;
+        ctx.fillRect(mx - gl, my - 0.6, gl * 2, 1.2);
+        ctx.fillRect(mx - 0.6, my - gl, 1.2, gl * 2);
+      }
+    }
+    ctx.restore();
+  }
+
+  // 4. Gentle Day / Dusk / Evening / Night atmospheric color grade
+  if (lit.gradeAlpha > 0.01) {
+    ctx.save();
+    ctx.fillStyle = rgbCss(lit.gradeColor, lit.gradeAlpha);
+    ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+    ctx.restore();
+  }
+
+  // 5. Warm Evening/Night Lamp Glow Pools (pre-baked radial stamps, ZERO shadowBlur, ZERO gradients!)
+  const lampMul = Number.isFinite(Number(state?.lampEmissiveScale))
+    ? Number(state.lampEmissiveScale)
+    : 1.0;
+  const effLamp = clamp(lit.lampIntensity * lampMul, 0, 1);
+
+  if (effLamp > 0.06 && layout) {
+    const warmStamp = getWarmGlowStamp();
+    const coolStamp = getCoolGlowStamp();
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+
+    // Desk lamps & soft monitor glows
+    const desks = layout.desks || [];
+    for (let i = 0; i < desks.length; i++) {
+      const d = desks[i];
+      const lx = ORIGIN_X + (d.lampX + 0.5) * CELL_W;
+      const ly = ORIGIN_Y + (d.lampY + 0.35) * CELL_H - 12;
+      drawGlowPoolAt(ctx, lx, ly, 58, effLamp * 0.32, warmStamp, "#ffce7a");
+
+      const mx = ORIGIN_X + (d.gx + 1.45) * CELL_W;
+      const my = ORIGIN_Y + (d.gy + 0.45) * CELL_H - 14;
+      drawGlowPoolAt(ctx, mx, my, 42, effLamp * 0.16, coolStamp, "#90caff");
+    }
+
+    // Espresso bar pendant warm pools on counter
+    if (Array.isArray(pendants)) {
+      for (let i = 0; i < pendants.length; i++) {
+        const p = pendants[i];
+        const px = ORIGIN_X + (p.gx + 0.5) * CELL_W;
+        const py = ORIGIN_Y + (p.gy + 0.5) * CELL_H - 36;
+        drawGlowPoolAt(ctx, px, py, 86, effLamp * 0.38, warmStamp, "#ffce7a");
+      }
+    }
+
+    // Lounge floor lamp warm pool
+    if (layout.decor?.floorLamp) {
+      const fl = layout.decor.floorLamp;
+      const fx = ORIGIN_X + (fl.gx + 0.5) * CELL_W;
+      const fy = ORIGIN_Y + (fl.gy + 0.5) * CELL_H - 32;
+      drawGlowPoolAt(ctx, fx, fy, 112, effLamp * 0.44, warmStamp, "#ffce7a");
+    }
+
+    // Bedroom nightstand warm cozy amber lamps
+    const bedLamps = layout.bedroom?.lamps;
+    const bedMul = Number.isFinite(Number(state?.bedroomLampScale))
+      ? Number(state.bedroomLampScale)
+      : state?.hasBedroomSleeper
+        ? 0.55
+        : 1.0;
+    const effBedLamp = clamp(Math.max(effLamp, state?.hasBedroomSleeper ? 0.38 : 0) * bedMul, 0, 1);
+    if (Array.isArray(bedLamps) && effBedLamp > 0.06) {
+      for (let i = 0; i < bedLamps.length; i++) {
+        const bl = bedLamps[i];
+        const bx = ORIGIN_X + bl.gx * CELL_W;
+        const by = ORIGIN_Y + bl.gy * CELL_H - 18;
+        drawGlowPoolAt(ctx, bx, by, 76, effBedLamp * 0.40, warmStamp, "#ffd684");
+      }
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.restore();
+  }
 }

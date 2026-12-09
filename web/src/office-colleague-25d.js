@@ -1,15 +1,16 @@
-// Pure Canvas 2D Articulated 2.5D Isometric Illustrated Colleague Renderer for Vega (「一群一户」).
-// Renders dimensional, expressive, scene-lit 2.5D characters and bedroom sleepers with:
+// Pure Canvas 2D 2.5D Manga Diorama Illustrated Colleague Renderer for Vega (「一群一户」).
+// Primary renderer blits AI-drawn manga/anime walk-cycle (4x3) and multi-action (4x2) WebP sprite
+// sheets at 3/4 diorama scale (~84–94 world px tall, grounded by footY) with crisp comic micro-overlays,
+// and falls back cleanly while assets decode or in headless Node tests.
 //   - ZERO `ctx.shadowBlur`
 //   - ZERO `ctx.createLinearGradient` / `ctx.createRadialGradient`
 //   - ZERO per-frame object / array allocations
-//
-// Coordinate space inside `drawColleague25D` after `ctx.translate(cx, cy)`:
-//   - `y = 0` is ground under standing soles; negative `y` goes upward.
-//   - Standing total height ~52px (`hips ≈ -15`, `torsoTopY ≈ -30`, `headY ≈ -41.5`, crown ≈ `-51..-52`).
-//   - Key light ALWAYS originates from upper-left NW (`-x, -y`), regardless of `flipX`.
 
+import { getOffice25DCharacterSheets } from "./office-assets-25d.js";
 import {
+  OFFICE_25D_CHARACTER_IDS,
+  resolveCharacterSheetId25D,
+  assignDistinctCharacterSheets25D,
   resolveColleaguePalette25D,
   drawColleagueShoe25D,
   drawColleagueLowerGarment25D,
@@ -21,11 +22,26 @@ import {
   drawSleepingHairOnPillow25D,
 } from "./office-colleague-25d-wardrobe.js";
 
-export { resolveColleaguePalette25D };
+export {
+  OFFICE_25D_CHARACTER_IDS,
+  resolveCharacterSheetId25D,
+  assignDistinctCharacterSheets25D,
+  resolveColleaguePalette25D,
+};
 
 const TWO_PI = Math.PI * 2;
 const HALF_PI = Math.PI * 0.5;
 const INV_SQRT2 = Math.SQRT1_2;
+
+// Pre-allocated zero-GC scratch object for sprite-sheet frame selection
+const SPRITE_FRAME_SCRATCH = {
+  img: null,
+  meta: null,
+  col: 0,
+  row: 0,
+  mirrorX: 1,
+  isAction: false,
+};
 
 // Pre-allocated zero-GC scratch object passed to `drawColleagueTorsoOutfit25D`
 const TORSO_OPTS = {
@@ -48,6 +64,13 @@ const TORSO_OPTS = {
 // Static colors used with `globalAlpha` to avoid per-frame string / object churn
 const COL_SHADOW_WARM = "#1c1610";
 const COL_SHADOW_DEEP = "#16100b";
+const COL_MANGA_INK = "#2d2226";
+const COL_MANGA_CREAM = "#fffaf0";
+const COL_DUVET_CUFF = "#f7f0e4";
+const COL_DUVET_SHADE = "#e5d8c8";
+const COL_STEAM_CREAM = "#fffcf5";
+const COL_MUSIC_CORAL = "#f45d7e";
+const COL_ZZZ_FILL = "#eef4ff";
 const COL_SUN_DAY = "#fff4d4";
 const COL_SUN_DUSK = "#ffca90";
 const COL_NIGHT_SHADE = "#141f3d";
@@ -474,75 +497,80 @@ function drawFloorShadowAndRings(
   accentHex,
   nightFactor,
   darkUi,
+  scale = 1,
+  isSpriteMode = false,
 ) {
   const prevAlpha = ctx.globalAlpha;
+  const s = scale > 0 ? scale : 1;
+  const ringMul = isSpriteMode ? 1.24 * s : s;
+  const ringAspectY = isSpriteMode ? 0.44 : 0.5;
 
-  // 1. Refined Double-Ring Architectural Isometric Floor Halo
+  // 1. Refined Double-Ring Architectural / Manga 3/4 Floor Halo
   if (isSelected || isHovered || isPinned || isUrgent) {
     const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(simTime * 5.0);
     ctx.save();
     ctx.translate(baseX, baseY);
-    ctx.scale(1, 0.5);
+    ctx.scale(1, ringAspectY);
 
     if (isUrgent) {
-      const rOuter = 22.5 + pulse * 3.4;
-      const rInner = 17.0 + pulse * 1.2;
-      ctx.globalAlpha = prevAlpha * (0.14 + pulse * 0.06);
+      const rOuter = (22.5 + pulse * 3.4) * ringMul;
+      const rInner = (17.0 + pulse * 1.2) * ringMul;
+      ctx.globalAlpha = prevAlpha * (0.15 + pulse * 0.06);
       ctx.fillStyle = COL_URGENT_RED;
       ctx.beginPath();
       ctx.arc(0, 0, rOuter, 0, TWO_PI);
       ctx.fill();
 
-      ctx.globalAlpha = prevAlpha * (0.36 + pulse * 0.30);
+      ctx.globalAlpha = prevAlpha * (0.38 + pulse * 0.30);
       ctx.strokeStyle = COL_URGENT_RED;
-      ctx.lineWidth = 1.4;
+      ctx.lineWidth = 1.5 * s;
       ctx.beginPath();
       ctx.arc(0, 0, rOuter, 0, TWO_PI);
       ctx.stroke();
 
-      ctx.globalAlpha = prevAlpha * (0.72 + pulse * 0.24);
+      ctx.globalAlpha = prevAlpha * (0.76 + pulse * 0.22);
       ctx.strokeStyle = COL_URGENT_RED;
-      ctx.lineWidth = 2.2;
+      ctx.lineWidth = 2.4 * s;
       ctx.beginPath();
       ctx.arc(0, 0, rInner, 0, TWO_PI);
       ctx.stroke();
     } else {
       const ringCol = isPinned && !isSelected ? COL_PIN_AMBER : (accentHex || "#3878fb");
-      const rOuter = isSelected ? 22.0 : 18.8;
-      const rInner = isSelected ? 17.6 : 15.2;
+      const rOuter = (isSelected ? 22.0 : 18.8) * ringMul;
+      const rInner = (isSelected ? 17.6 : 15.2) * ringMul;
 
-      ctx.globalAlpha = prevAlpha * (isSelected ? 0.14 : 0.10);
+      ctx.globalAlpha = prevAlpha * (isSelected ? 0.16 : 0.11);
       ctx.fillStyle = ringCol;
       ctx.beginPath();
       ctx.arc(0, 0, rOuter, 0, TWO_PI);
       ctx.fill();
 
-      // Delicate outer architectural halo
-      ctx.globalAlpha = prevAlpha * (isSelected ? 0.44 : 0.34);
+      // Delicate outer comic halo
+      ctx.globalAlpha = prevAlpha * (isSelected ? 0.48 : 0.36);
       ctx.strokeStyle = ringCol;
-      ctx.lineWidth = 1.15;
+      ctx.lineWidth = 1.25 * s;
       ctx.beginPath();
       ctx.arc(0, 0, rOuter, 0, TWO_PI);
       ctx.stroke();
 
       // Crisp inner anchor ring
-      ctx.globalAlpha = prevAlpha * (isSelected ? 0.90 : 0.72);
+      ctx.globalAlpha = prevAlpha * (isSelected ? 0.92 : 0.75);
       ctx.strokeStyle = ringCol;
-      ctx.lineWidth = isSelected ? 2.1 : 1.55;
+      ctx.lineWidth = (isSelected ? 2.25 : 1.65) * s;
       ctx.beginPath();
       ctx.arc(0, 0, rInner, 0, TWO_PI);
       ctx.stroke();
 
-      // Subtle architectural cardinal ticks on selected ring
+      // Crisp cardinal ticks on selected ring
       if (isSelected) {
-        ctx.globalAlpha = prevAlpha * 0.85;
+        ctx.globalAlpha = prevAlpha * 0.88;
         ctx.strokeStyle = ringCol;
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.75 * s;
         ctx.beginPath();
-        ctx.moveTo(rInner + 1.2, 0); ctx.lineTo(rOuter + 2.2, 0);
-        ctx.moveTo(-rInner - 1.2, 0); ctx.lineTo(-rOuter - 2.2, 0);
-        ctx.moveTo(0, rInner + 1.2); ctx.lineTo(0, rOuter + 2.2);
-        ctx.moveTo(0, -rInner - 1.2); ctx.lineTo(0, -rOuter - 2.2);
+        ctx.moveTo(rInner + 1.4 * s, 0); ctx.lineTo(rOuter + 2.6 * s, 0);
+        ctx.moveTo(-rInner - 1.4 * s, 0); ctx.lineTo(-rOuter - 2.6 * s, 0);
+        ctx.moveTo(0, rInner + 1.4 * s); ctx.lineTo(0, rOuter + 2.6 * s);
+        ctx.moveTo(0, -rInner - 1.4 * s); ctx.lineTo(0, -rOuter - 2.6 * s);
         ctx.stroke();
       }
     }
@@ -550,7 +578,35 @@ function drawFloorShadowAndRings(
     ctx.globalAlpha = prevAlpha;
   }
 
-  // 2. Grounded 2-Tier Warm-Charcoal Contact AO Shadow (standing / walking only; chairs/sofa paint their own base shadow)
+  // 2. Grounded 2-Tier Warm-Espresso Contact AO Shadow
+  if (isSpriteMode) {
+    const shrink = 1 / (1 + Math.max(0, airLift) * 0.045);
+    const nightSoft = 1 - Math.max(nightFactor, darkUi ? 0.35 : 0) * 0.22;
+    const seatFade = isSeated ? 0.56 : 1.0;
+    const strideStretch = isWalking ? Math.abs(strideNorm) * 2.8 * s : 0;
+    const shiftX = (2.1 + (isWalking ? strideNorm * flipX * 1.3 : 0)) * s;
+    const shiftY = 1.1 * s;
+    const baseRx = (isSeated ? 14.5 : 18.2) * s;
+    const baseRy = (isSeated ? 5.6 : 7.0) * s;
+
+    // Tier A: Soft wide penumbra shifted subtly SE (matching NW->SE manga key light)
+    ctx.fillStyle = COL_SHADOW_WARM;
+    ctx.globalAlpha = prevAlpha * 0.16 * shrink * nightSoft * seatFade;
+    ctx.beginPath();
+    ctx.ellipse(baseX + shiftX, baseY + shiftY, (baseRx + strideStretch) * shrink, baseRy * shrink, 0, 0, TWO_PI);
+    ctx.fill();
+
+    // Tier B: Crisp tight core umbra directly under shoes
+    ctx.fillStyle = COL_SHADOW_DEEP;
+    ctx.globalAlpha = prevAlpha * 0.25 * shrink * nightSoft * seatFade;
+    ctx.beginPath();
+    ctx.ellipse(baseX + 0.7 * s, baseY + 0.4 * s, (baseRx * 0.66 + strideStretch * 0.5) * shrink, baseRy * 0.64 * shrink, 0, 0, TWO_PI);
+    ctx.fill();
+
+    ctx.globalAlpha = prevAlpha;
+    return;
+  }
+
   if (!isDesk && !isStool && !isSeated) {
     const shrink = 1 / (1 + Math.max(0, airLift) * 0.052);
     const nightSoft = 1 - Math.max(nightFactor, darkUi ? 0.35 : 0) * 0.25;
@@ -1247,150 +1303,521 @@ function drawSceneLightingOverlay(
 }
 
 /**
+ * Built-in drifting manga `Z z` fallback when `env.drawFloatingZzz` is not provided.
+ */
+function drawBuiltinMangaZzz(ctx, x, y, simTime, phase, reducedMotion, scale = 1) {
+  const prevAlpha = ctx.globalAlpha;
+  const s = scale > 0 ? scale : 1;
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+
+  for (let i = 0; i < 2; i++) {
+    const t = reducedMotion ? (0.3 + i * 0.4) : ((simTime * 0.45 + phase * 0.3 + i * 0.5) % 1);
+    const zx = x + (i * 5 + Math.sin(t * TWO_PI) * 2.4 + t * 4.5) * s;
+    const zy = y - (t * 16 + i * 3) * s;
+    const alpha = Math.sin(t * Math.PI) * 0.88;
+    const fontSize = Math.round((8.5 + (1 - t) * 2.5 - i * 1.2) * s);
+    ctx.globalAlpha = prevAlpha * alpha;
+    ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+    ctx.strokeStyle = COL_MANGA_INK;
+    ctx.lineWidth = 2.0 * s;
+    ctx.strokeText(i === 0 ? "Z" : "z", zx, zy);
+    ctx.fillStyle = COL_ZZZ_FILL;
+    ctx.fillText(i === 0 ? "Z" : "z", zx, zy);
+  }
+
+  ctx.restore();
+  ctx.globalAlpha = prevAlpha;
+}
+
+/**
+ * Draws a crisp 4-point manga sparkle star (zero allocations).
+ */
+function drawMangaSparkleStar(ctx, cx, cy, rOuter, rInner, fillCol, strokeCol) {
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - rOuter);
+  ctx.lineTo(cx + rInner, cy - rInner);
+  ctx.lineTo(cx + rOuter, cy);
+  ctx.lineTo(cx + rInner, cy + rInner);
+  ctx.lineTo(cx, cy + rOuter);
+  ctx.lineTo(cx - rInner, cy + rInner);
+  ctx.lineTo(cx - rOuter, cy);
+  ctx.lineTo(cx - rInner, cy - rInner);
+  ctx.closePath();
+  ctx.fillStyle = fillCol;
+  ctx.fill();
+  if (strokeCol) {
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 0.85;
+    ctx.lineJoin = "round";
+    ctx.stroke();
+  }
+}
+
+/**
+ * Draws crisp comic/manga micro-emote accents around illustrated sprites:
+ * coffee steam curls, celebration sparkles, thinking twinkle, music notes, urgent sweat drop.
+ */
+function drawMangaEmoteAccents25D(
+  ctx,
+  a,
+  charId,
+  activity,
+  headTopY,
+  mirrorX,
+  isWalking,
+  isNap,
+  isCheer,
+  isAlert,
+  isDeskWork,
+  simTime,
+  phase,
+  reducedMotion,
+  scale,
+) {
+  const prevAlpha = ctx.globalAlpha;
+  const s = scale > 0 ? scale : 1;
+
+  // 1. Cozy rising manga coffee steam wisps
+  if (!isWalking && !isNap && (activity === "sit_coffee" || a.carryCup)) {
+    const baseSx = mirrorX * 15 * s;
+    const baseSy = -44 * s;
+    ctx.strokeStyle = COL_STEAM_CREAM;
+    ctx.lineCap = "round";
+    ctx.lineWidth = 1.45 * s;
+    for (let i = 0; i < 2; i++) {
+      const t = reducedMotion ? (0.35 + i * 0.35) : ((simTime * 0.65 + phase + i * 0.5) % 1);
+      const wave = Math.sin(t * TWO_PI + i) * 2.2 * s;
+      const sx = baseSx + (i * 4.2 - 2.0) * s;
+      const sy = baseSy - t * 14 * s;
+      ctx.globalAlpha = prevAlpha * Math.sin(t * Math.PI) * 0.72;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy + 5 * s);
+      ctx.quadraticCurveTo(sx + wave, sy + 1.5 * s, sx - wave * 0.6, sy - 3 * s);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = prevAlpha;
+  }
+
+  // 2. Celebratory golden manga sparkles (`cheer_deliver`)
+  if (isCheer) {
+    const pulse = reducedMotion ? 1 : 0.78 + 0.28 * Math.sin(simTime * 9.2 + phase);
+    const lift = reducedMotion ? 0 : Math.sin(simTime * 6.0 + phase) * 2.5 * s;
+    drawMangaSparkleStar(ctx, -22 * s, headTopY + 6 * s - lift, 5.2 * s * pulse, 1.6 * s * pulse, COL_SPARKLE_GOLD, COL_MANGA_INK);
+    drawMangaSparkleStar(ctx, 23 * s, headTopY + 10 * s + lift * 0.7, 4.4 * s * (1.75 - pulse * 0.75), 1.35 * s, COL_SPARKLE_GOLD, COL_MANGA_INK);
+    drawMangaSparkleStar(ctx, 3 * s, headTopY - 8 * s - lift * 0.5, 3.6 * s * pulse, 1.15 * s, COL_MANGA_CREAM, COL_MANGA_INK);
+    ctx.globalAlpha = prevAlpha;
+  }
+
+  // 3. Urgent manga sweat drop accent beside temple (`alert_help` / `a.urgent`)
+  if (isAlert) {
+    const dropShift = reducedMotion ? 0 : ((simTime * 1.4 + phase) % 1) * 3.5 * s;
+    const dx = mirrorX * 19 * s;
+    const dy = headTopY + 14 * s + dropShift;
+    ctx.globalAlpha = prevAlpha * 0.92;
+    ctx.fillStyle = COL_SWEAT_FILL;
+    ctx.strokeStyle = COL_SWEAT_STROKE;
+    ctx.lineWidth = 1.0 * s;
+    ctx.beginPath();
+    ctx.moveTo(dx, dy - 4.2 * s);
+    ctx.quadraticCurveTo(dx + 3.0 * s, dy + 0.5 * s, dx, dy + 3.0 * s);
+    ctx.quadraticCurveTo(dx - 3.0 * s, dy + 0.5 * s, dx, dy - 4.2 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.globalAlpha = prevAlpha;
+  }
+
+  // 4. Thinking / inspecting board subtle manga insight sparkle
+  if (!isWalking && !isNap && !isAlert && (activity === "inspect_board" || activity === "read_memory")) {
+    const tw = reducedMotion ? 0.85 : 0.45 + 0.55 * Math.max(0, Math.sin(simTime * 2.8 + phase));
+    if (tw > 0.55) {
+      ctx.globalAlpha = prevAlpha * tw * 0.9;
+      drawMangaSparkleStar(ctx, mirrorX * 19 * s, headTopY + 6 * s, 4.2 * s, 1.3 * s, COL_SPARKLE_GOLD, COL_MANGA_INK);
+      ctx.globalAlpha = prevAlpha;
+    }
+  }
+
+  // 5. Musician floating manga eighth note `♪`
+  if (!isNap && !isAlert && (charId === "musician_f" || a.roleId === "musician") && !isDeskWork) {
+    const t = reducedMotion ? 0.45 : ((simTime * 0.32 + phase * 0.5) % 1);
+    if (t < 0.72) {
+      const k = t / 0.72;
+      const nx = mirrorX * (16 + Math.sin(k * Math.PI * 2) * 3.5) * s;
+      const ny = headTopY + (6 - k * 14) * s;
+      ctx.globalAlpha = prevAlpha * Math.sin(k * Math.PI) * 0.85;
+      ctx.fillStyle = COL_MUSIC_CORAL;
+      ctx.strokeStyle = COL_MANGA_INK;
+      ctx.lineWidth = 0.85 * s;
+      ctx.beginPath();
+      ctx.ellipse(nx, ny, 2.4 * s, 1.8 * s, -0.35, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(nx + 2.0 * s, ny - 0.5 * s);
+      ctx.lineTo(nx + 2.0 * s, ny - 7.5 * s);
+      ctx.quadraticCurveTo(nx + 5.8 * s, ny - 6.8 * s, nx + 5.2 * s, ny - 3.6 * s);
+      ctx.stroke();
+      ctx.globalAlpha = prevAlpha;
+    }
+  }
+}
+
+/**
  * Draws polished diegetic micro-status badges (Sleep moon medallion, Urgent [!] badge, Floating Zzz).
  */
-function drawMicroStatusBadges(ctx, a, headX, headY, isWalking, isScheduledDoze, simTime, reducedMotion, drawFloatingZzz) {
-  const bobBadge = reducedMotion ? 0 : Math.sin(simTime * 3.8 + a.phaseOffset) * 1.8;
+function drawMicroStatusBadges(ctx, a, headX, headY, isWalking, isScheduledDoze, simTime, reducedMotion, drawFloatingZzz, scale = 1, isSpriteMode = false) {
+  const s = scale > 0 ? scale : 1;
+  const bobBadge = reducedMotion ? 0 : Math.sin(simTime * 3.8 + (a.phaseOffset || 0)) * 1.8 * s;
 
   if (a.sleeping) {
-    const mx = headX + 11.5;
-    const my = headY - 11.5 + bobBadge * 0.55;
+    const mx = headX + (isSpriteMode ? 17.5 : 11.5) * s;
+    const my = headY + (isSpriteMode ? 3.5 : -11.5) * s + bobBadge * 0.55;
     // Sleek dark-slate medallion with crisp rim
     ctx.fillStyle = COL_MOON_BG;
     ctx.strokeStyle = COL_MOON_RIM;
-    ctx.lineWidth = 1.0;
+    ctx.lineWidth = 1.1 * s;
     ctx.beginPath();
-    ctx.arc(mx, my, 6.2, 0, TWO_PI);
+    ctx.arc(mx, my, 6.6 * s, 0, TWO_PI);
     ctx.fill();
     ctx.stroke();
     // Crisp golden crescent moon
     ctx.fillStyle = COL_MOON_GOLD;
     ctx.beginPath();
-    ctx.arc(mx - 0.6, my + 0.1, 3.45, 0, TWO_PI);
+    ctx.arc(mx - 0.6 * s, my + 0.1 * s, 3.65 * s, 0, TWO_PI);
     ctx.fill();
     ctx.fillStyle = COL_MOON_BG;
     ctx.beginPath();
-    ctx.arc(mx + 1.25, my - 0.95, 2.95, 0, TWO_PI);
+    ctx.arc(mx + 1.3 * s, my - 1.0 * s, 3.1 * s, 0, TWO_PI);
     ctx.fill();
     // Tiny sparkle speck
     ctx.fillStyle = COL_MOON_GOLD;
     ctx.beginPath();
-    ctx.arc(mx + 2.3, my - 2.3, 0.72, 0, TWO_PI);
+    ctx.arc(mx + 2.4 * s, my - 2.4 * s, 0.78 * s, 0, TWO_PI);
     ctx.fill();
-  } else if (a.urgent) {
+  } else if (a.urgent || a.activity === "alert_help") {
     const pulse = reducedMotion ? 1 : 1 + Math.sin(simTime * 7.4) * 0.065;
     const hat = a.hatKind || "";
-    const tallHatPad = (hat === "wizard") ? 7.5
-      : (hat === "chef" || hat === "pilot" || hat === "detective" || hat === "astronaut" || hat === "fire" || hat === "hardhat") ? 4.5
-        : hat ? 2.5
-          : 0;
+    const tallHatPad = isSpriteMode
+      ? 0
+      : ((hat === "wizard") ? 7.5
+        : (hat === "chef" || hat === "pilot" || hat === "detective" || hat === "astronaut" || hat === "fire" || hat === "hardhat") ? 4.5
+          : hat ? 2.5
+            : 0);
+    const badgeY = isSpriteMode
+      ? headY - 14.0 * s + bobBadge
+      : headY - 24.0 - tallHatPad + bobBadge;
+
     ctx.save();
-    ctx.translate(headX, headY - 24.0 - tallHatPad + bobBadge);
-    ctx.scale(pulse, pulse);
+    ctx.translate(headX, badgeY);
+    ctx.scale(pulse * s, pulse * s);
 
     // Subtle badge drop shadow (solid offset, ZERO shadowBlur)
-    ctx.fillStyle = "rgba(18, 22, 32, 0.20)";
-    roundedRectPath(ctx, -7.6, -6.2, 15.2, 13.8, 4.8);
+    ctx.fillStyle = "rgba(18, 22, 32, 0.22)";
+    roundedRectPath(ctx, -7.8, -6.2, 15.6, 14.0, 4.8);
     ctx.fill();
 
-    // Pointer notch + crisp coral-red body
+    // Pointer notch + crisp coral-red comic pill with dark espresso ink
     ctx.fillStyle = COL_URGENT_RED;
     ctx.beginPath();
     ctx.moveTo(-2.7, 6.0);
     ctx.lineTo(2.7, 6.0);
-    ctx.lineTo(0, 9.0);
+    ctx.lineTo(0, 9.2);
     ctx.closePath();
     ctx.fill();
 
-    roundedRectPath(ctx, -7.9, -7.2, 15.8, 13.8, 4.8);
+    roundedRectPath(ctx, -8.2, -7.4, 16.4, 14.2, 5.0);
     ctx.fillStyle = COL_URGENT_RED;
     ctx.fill();
-    ctx.strokeStyle = COL_WHITE;
-    ctx.lineWidth = 1.35;
+    ctx.strokeStyle = isSpriteMode ? COL_MANGA_INK : COL_WHITE;
+    ctx.lineWidth = 1.45;
     ctx.stroke();
 
     // Subtle upper highlight bar inside pill
     ctx.strokeStyle = COL_URGENT_HI;
-    ctx.lineWidth = 0.78;
+    ctx.lineWidth = 0.82;
     ctx.lineCap = "round";
     ctx.beginPath();
     ctx.moveTo(-4.2, -5.1); ctx.lineTo(4.2, -5.1);
     ctx.stroke();
 
     ctx.fillStyle = COL_WHITE;
-    ctx.font = '800 10px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '800 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("!", 0, 0.1);
+    ctx.fillText("!", 0, 0.2);
     ctx.restore();
   } else if ((isScheduledDoze || a.activity === "nap" || a.activity === "sleep") && !isWalking) {
+    const zx = headX + (isSpriteMode ? 15.5 : 10.5) * s;
+    const zy = headY + (isSpriteMode ? 2.5 : -10.5) * s;
     if (typeof drawFloatingZzz === "function") {
-      drawFloatingZzz(headX + 10.5, headY - 10.5, a.phaseOffset, 0.92);
+      drawFloatingZzz(zx, zy, a.phaseOffset || 0, 0.94 * s);
+    } else {
+      drawBuiltinMangaZzz(ctx, zx, zy, simTime, a.phaseOffset || 0, reducedMotion, s);
     }
   }
 }
 
 /**
- * Draws the sleek recessed task progress bar below active task runners (in world coords).
+ * Draws the sleek manga-inked task progress bar below active task runners (in world coords).
  */
-function drawTaskProgressBar(ctx, baseX, baseY, a, simTime, reducedMotion) {
+function drawTaskProgressBar(ctx, baseX, baseY, a, simTime, reducedMotion, scale = 1, isSpriteMode = false) {
   if (!a.task || (a.task.status !== "running" && a.priority !== "task_running") || a.urgent) return;
-  const bw = 26;
-  const bh = 4.6;
+  const s = scale > 0 ? scale : 1;
+  const bw = (isSpriteMode ? 32 : 26) * s;
+  const bh = (isSpriteMode ? 5.2 : 4.6) * s;
   const bx = baseX - bw * 0.5;
-  const by = baseY + 7.5;
+  const by = baseY + (isSpriteMode ? 8.5 : 7.5) * s;
   const prevAlpha = ctx.globalAlpha;
 
-  // Recessed architectural track
-  ctx.globalAlpha = prevAlpha * 0.82;
+  // Recessed manga-inked track
+  ctx.globalAlpha = prevAlpha * 0.86;
   ctx.fillStyle = COL_PROG_BG;
-  roundedRectPath(ctx, bx - 1.2, by - 1.1, bw + 2.4, bh + 2.2, 3.0);
+  roundedRectPath(ctx, bx - 1.3 * s, by - 1.2 * s, bw + 2.6 * s, bh + 2.4 * s, 3.2 * s);
   ctx.fill();
 
-  ctx.globalAlpha = prevAlpha * 0.34;
-  ctx.strokeStyle = COL_WHITE;
-  ctx.lineWidth = 0.65;
+  ctx.globalAlpha = prevAlpha * (isSpriteMode ? 0.65 : 0.34);
+  ctx.strokeStyle = isSpriteMode ? COL_MANGA_CREAM : COL_WHITE;
+  ctx.lineWidth = 0.85 * s;
   ctx.stroke();
 
   // Animated progress fill bar + crisp leading highlight
   ctx.globalAlpha = prevAlpha;
-  const prog = reducedMotion ? 0.62 : ((simTime * 0.34 + a.phaseOffset) % 1);
-  const fillW = Math.max(5.5, bw * (0.24 + 0.68 * prog));
+  const prog = reducedMotion ? 0.62 : ((simTime * 0.34 + (a.phaseOffset || 0)) % 1);
+  const fillW = Math.max(5.5 * s, bw * (0.24 + 0.68 * prog));
   ctx.fillStyle = COL_PROG_FILL;
-  roundedRectPath(ctx, bx, by, fillW, bh - 1.6, 1.5);
+  roundedRectPath(ctx, bx, by, fillW, bh - 1.6 * s, 1.5 * s);
   ctx.fill();
 
   ctx.fillStyle = COL_PROG_HI;
-  roundedRectPath(ctx, bx + Math.max(0, fillW - 4.0), by + 0.3, Math.min(3.6, fillW), bh - 2.3, 1.0);
+  roundedRectPath(ctx, bx + Math.max(0, fillW - 4.2 * s), by + 0.3 * s, Math.min(3.8 * s, fillW), bh - 2.3 * s, 1.0 * s);
   ctx.fill();
 }
 
 /**
- * Main 2.5D Isometric Illustrated Colleague Renderer.
+ * Normalizes canonical 3/4 facing direction (`"down" | "up" | "left" | "right"`) from either
+ * new 3/4 `env.dir` / `a.dir` or legacy isometric `a.face` (`"SW" | "SE" | "NW" | "NE"`).
+ */
+function resolveDirection25D(a, env, isWalking) {
+  const raw = (env && env.dir) || a.dir || a.face || "down";
+  if (raw === "down" || raw === "up" || raw === "left" || raw === "right") {
+    return raw;
+  }
+  if (raw === "SW") return isWalking ? "left" : "down";
+  if (raw === "SE") return isWalking ? "right" : "down";
+  if (raw === "NW") return isWalking ? "left" : "up";
+  if (raw === "NE") return isWalking ? "right" : "up";
+  return "down";
+}
+
+/**
+ * Selects the active sprite sheet (`walk` 4x3 or `actions` 4x2), cell `(col, row)`, and `mirrorX`
+ * into `out` (zero heap allocations).
+ */
+function selectSpriteFrame25D(
+  sheets,
+  dir,
+  activity,
+  seatKind,
+  isWalking,
+  isNap,
+  isCheer,
+  isAlert,
+  isChat,
+  isDeskWork,
+  walkCyc,
+  typingPhase,
+  simTime,
+  phase,
+  reducedMotion,
+  out,
+) {
+  const walkImg = sheets.walkImg;
+  const walkMeta = sheets.walkMeta;
+  const actionsImg = sheets.actionsImg;
+  const actionsMeta = sheets.actionsMeta;
+  const sideMirror = dir === "left" ? -1 : 1;
+
+  // 1. Walking / running -> Walk sheet (4 cols x 3 rows: Row 0=down, Row 1=right [flip left], Row 2=up)
+  if (isWalking && walkImg) {
+    out.img = walkImg;
+    out.meta = walkMeta;
+    out.isAction = false;
+    if (dir === "up") {
+      out.row = 2;
+      out.mirrorX = 1;
+    } else if (dir === "right") {
+      out.row = 1;
+      out.mirrorX = 1;
+    } else if (dir === "left") {
+      out.row = 1;
+      out.mirrorX = -1;
+    } else {
+      out.row = 0;
+      out.mirrorX = 1;
+    }
+    if (reducedMotion) {
+      out.col = 1;
+    } else {
+      const idx = Math.floor((((walkCyc / HALF_PI) % 4) + 4) % 4) & 3;
+      out.col = idx;
+    }
+    return true;
+  }
+
+  // 2. Non-walking expressive actions -> Actions sheet (4 cols x 2 rows)
+  if (actionsImg && !isWalking) {
+    if (isAlert) {
+      out.img = actionsImg;
+      out.meta = actionsMeta;
+      out.isAction = true;
+      out.row = 1;
+      out.col = 3;
+      out.mirrorX = sideMirror;
+      return true;
+    }
+    if (isCheer) {
+      out.img = actionsImg;
+      out.meta = actionsMeta;
+      out.isAction = true;
+      out.row = 1;
+      out.col = 2;
+      out.mirrorX = sideMirror;
+      return true;
+    }
+    if (isNap) {
+      out.img = actionsImg;
+      out.meta = actionsMeta;
+      out.isAction = true;
+      out.row = 0;
+      out.col = 3;
+      out.mirrorX = sideMirror;
+      return true;
+    }
+    if (isDeskWork || activity === "work_desk" || seatKind === "sit_desk") {
+      out.img = actionsImg;
+      out.meta = actionsMeta;
+      out.isAction = true;
+      out.row = 0;
+      out.col = reducedMotion
+        ? 0
+        : ((typingPhase > 0 ? Math.floor(typingPhase / 2.2) : Math.floor(simTime * 4.6 + phase)) & 1);
+      out.mirrorX = sideMirror;
+      return true;
+    }
+    if (
+      activity === "sit_coffee" ||
+      seatKind === "sit_sofa" ||
+      seatKind === "sit_pouf" ||
+      seatKind === "sit_bistro" ||
+      seatKind === "sit_stool"
+    ) {
+      out.img = actionsImg;
+      out.meta = actionsMeta;
+      out.isAction = true;
+      out.row = 0;
+      out.col = reducedMotion ? 2 : (Math.sin(simTime * 1.15 + phase) > 0.32 ? 3 : 2);
+      out.mirrorX = sideMirror;
+      return true;
+    }
+    if (isChat || seatKind === "sit_meet") {
+      out.img = actionsImg;
+      out.meta = actionsMeta;
+      out.isAction = true;
+      out.row = 1;
+      out.col = 0;
+      out.mirrorX = sideMirror;
+      return true;
+    }
+    if (activity === "inspect_board" || activity === "read_memory") {
+      out.img = actionsImg;
+      out.meta = actionsMeta;
+      out.isAction = true;
+      out.row = 1;
+      out.col = 1;
+      out.mirrorX = sideMirror;
+      return true;
+    }
+  }
+
+  // 3. Idle standing (or fallback when actions sheet hasn't finished decoding yet) -> Walk sheet col 0
+  if (walkImg) {
+    out.img = walkImg;
+    out.meta = walkMeta;
+    out.isAction = false;
+    out.col = 0;
+    if (dir === "up") {
+      out.row = 2;
+      out.mirrorX = 1;
+    } else if (dir === "right") {
+      out.row = 1;
+      out.mirrorX = 1;
+    } else if (dir === "left") {
+      out.row = 1;
+      out.mirrorX = -1;
+    } else {
+      out.row = 0;
+      out.mirrorX = 1;
+    }
+    return true;
+  }
+
+  // 4. Last-resort when only actionsImg is loaded
+  if (actionsImg) {
+    out.img = actionsImg;
+    out.meta = actionsMeta;
+    out.isAction = true;
+    out.row = 1;
+    out.col = 0;
+    out.mirrorX = sideMirror;
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Main 2.5D Manga Diorama Illustrated Colleague Renderer.
  *
  * `env` fields (caller should reuse a single scratch object per engine instance for zero GC!):
- * - `baseX`, `baseY`: world ground coords `isoToWorld(a.ix, a.iy, 0)`
+ * - `baseX`, `baseY` (or `wx`, `wy` / `sx`, `sy`): world ground foot anchor (`gridToWorld25D`)
+ * - `dir`: `"down" | "up" | "left" | "right"` (falls back cleanly to `a.dir` or legacy `a.face`)
  * - `seatKind`: `"walk" | "stand" | "sit_desk" | "sit_stool" | "sit_meet" | "sit_sofa" | "sit_pouf" | "sit_bistro"`
- * - `simTime`, `reducedMotion`, `lit`, `darkUi`
- * - `isSelected`, `isHovered`, `isPinned`, `isScheduledDoze`
+ * - `activity`, `simTime` (or `animTime`), `walkCycle` (or `walkPhase`), `typingPhase`
+ * - `scale`, `zoom`, `reducedMotion`, `lit`, `nightFactor` (or `nightAmt`), `darkUi`
+ * - `isSelected` (`selected`), `isHovered` (`hovered`), `isPinned` (`pinned`), `urgent`, `isScheduledDoze`
  * - `drawFloatingZzz`: optional `(wx, wy, phaseOffset, scale) => void`
- * - `camScale`: optional camera scale for accurate `screenBox` updates (if `updateScreenBox` is not handled externally)
  *
- * Returns vertical `headCenterOffsetY` or updates nothing on heap — returns `cy` so caller can align `screenBox`.
+ * Returns `cy` (effective grounded foot Y = `baseY - seatLift - bobY`) so caller aligns `screenBox`
+ * (visual center `cy - 42 * scale`, head crown `cy - 86 * scale`).
  */
 export function drawColleague25D(ctx, a, env) {
   const pal = a.pal || (a.pal = resolveColleaguePalette25D(a));
 
-  const baseX = env.baseX;
-  const baseY = env.baseY;
+  const baseX = Number.isFinite(env.baseX)
+    ? env.baseX
+    : (Number.isFinite(env.wx) ? env.wx : (Number.isFinite(env.sx) ? env.sx : 0));
+  const baseY = Number.isFinite(env.baseY)
+    ? env.baseY
+    : (Number.isFinite(env.wy) ? env.wy : (Number.isFinite(env.sy) ? env.sy : 0));
+  const scale = Number.isFinite(env.scale) && env.scale > 0 ? env.scale : 1;
+  const activity = env.activity || a.activity || "idle";
   const seatKind = env.seatKind || (a.moving ? "walk" : "stand");
-  const simTime = env.simTime || 0;
+  const simTime = Number.isFinite(env.simTime)
+    ? env.simTime
+    : (Number.isFinite(env.animTime) ? env.animTime : 0);
   const reducedMotion = Boolean(env.reducedMotion);
   const lit = env.lit || null;
   const darkUi = Boolean(env.darkUi);
-  const isSelected = Boolean(env.isSelected);
-  const isHovered = Boolean(env.isHovered);
-  const isPinned = Boolean(env.isPinned);
+  const nightFactor = Number.isFinite(env.nightFactor)
+    ? env.nightFactor
+    : (Number.isFinite(env.nightAmt) ? env.nightAmt : (lit ? (lit.nightFactor || 0) : 0));
+  const isSelected = Boolean(env.isSelected ?? env.selected);
+  const isHovered = Boolean(env.isHovered ?? env.hovered);
+  const isPinned = Boolean(env.isPinned ?? env.pinned);
+  const isUrgent = Boolean(env.urgent ?? a.urgent);
   const isScheduledDoze = Boolean(env.isScheduledDoze);
 
   const isSeated = seatKind.startsWith("sit_");
@@ -1401,15 +1828,16 @@ export function drawColleague25D(ctx, a, env) {
   const isSofa = seatKind === "sit_sofa";
   const isPouf = seatKind === "sit_pouf";
   const isWalking = Boolean(a.moving) || seatKind === "walk";
-  const isFront = a.face === "SW" || a.face === "SE" || !a.face;
-  const flipX = (a.face === "SE" || a.face === "NE") ? 1 : -1;
+  const dir = resolveDirection25D(a, env, isWalking);
+  const isFront = a.face === "SW" || a.face === "SE" || (!a.face && dir !== "up") || dir === "down" || dir === "left" || dir === "right";
+  const flipX = (dir === "right" || a.face === "SE" || a.face === "NE") ? 1 : -1;
 
-  const isCheer = !isWalking && a.activity === "cheer_deliver";
-  const isAlert = !isWalking && (Boolean(a.urgent) || a.activity === "alert_help");
-  const isNap = !isWalking && (isScheduledDoze || a.activity === "nap" || a.activity === "sleep" || Boolean(a.sleeping) || a.activity === "sleeping_mode");
-  const isChat = !isWalking && (a.activity === "chat_pair" || a.activity === "talking_to_player" || (a.waveTimer || 0) > 0);
-  const isDeskWork = isDesk && a.activity === "work_desk";
-  const isWorking = a.activity === "work_desk" || a.activity === "inspect_board" || a.activity === "read_memory";
+  const isCheer = !isWalking && activity === "cheer_deliver";
+  const isAlert = !isWalking && (isUrgent || activity === "alert_help");
+  const isNap = !isWalking && (isScheduledDoze || activity === "nap" || activity === "sleep" || Boolean(a.sleeping) || activity === "sleeping_mode");
+  const isChat = !isWalking && (activity === "chat_pair" || activity === "talking_to_player" || (a.waveTimer || 0) > 0);
+  const isDeskWork = isDesk && activity === "work_desk";
+  const isWorking = activity === "work_desk" || activity === "inspect_board" || activity === "read_memory";
 
   const phase = a.phaseOffset || 0;
   const breath = reducedMotion ? 0 : Math.sin(simTime * (isScheduledDoze ? 1.45 : 2.25) + phase);
@@ -1417,11 +1845,196 @@ export function drawColleague25D(ctx, a, env) {
     ? Math.sin((a.wakeBounceTimer / 0.55) * Math.PI) * 5.2
     : 0;
 
-  const walkCyc = a.walkCycle || 0;
+  const walkCyc = Number.isFinite(env.walkCycle)
+    ? env.walkCycle
+    : (Number.isFinite(env.walkPhase) ? env.walkPhase : (a.walkCycle || 0));
+  const typingPhase = Number.isFinite(env.typingPhase) ? env.typingPhase : (a.typingPhase || 0);
   const runMul = a.running ? 1.24 : 1.0;
   const sinWalk = isWalking ? Math.sin(walkCyc) : 0;
   const cosWalk = isWalking ? Math.cos(walkCyc) : 0;
 
+  // ============================================================================
+  // Primary Path: AI-Drawn Illustrated Manga Sprite Sheets (4x3 Walk / 4x2 Actions)
+  // ============================================================================
+  const charId = resolveCharacterSheetId25D(a);
+  const sheets = typeof ctx.drawImage === "function" ? getOffice25DCharacterSheets(charId) : null;
+  if (
+    sheets &&
+    selectSpriteFrame25D(
+      sheets,
+      dir,
+      activity,
+      seatKind,
+      isWalking,
+      isNap,
+      isCheer,
+      isAlert,
+      isChat,
+      isDeskWork,
+      walkCyc,
+      typingPhase,
+      simTime,
+      phase,
+      reducedMotion,
+      SPRITE_FRAME_SCRATCH,
+    )
+  ) {
+    const frame = SPRITE_FRAME_SCRATCH;
+    const img = frame.img;
+    const meta = frame.meta;
+
+    const airLift = (isWalking
+      ? Math.abs(sinWalk) * (a.running ? 2.6 : 1.55)
+      : isCheer
+        ? (reducedMotion ? 2.2 : Math.abs(Math.sin(simTime * 7.8 + phase)) * 5.4)
+        : isAlert
+          ? (reducedMotion ? 1.0 : Math.abs(Math.sin(simTime * 8.6 + phase)) * 2.6)
+          : 0) * scale + wakePop * scale;
+    const bobY = airLift;
+
+    const seatLift = (isStool ? 11.0
+      : isDesk || isMeet || isBistro ? 4.0
+        : isSofa ? 3.0
+          : isPouf ? 1.0
+            : 0) * scale;
+
+    const idleSwayX = (!isWalking && !isSeated && !isNap && !reducedMotion)
+      ? Math.sin(simTime * 0.95 + phase) * 0.45 * scale
+      : 0;
+
+    const cx = baseX + idleSwayX;
+    const cy = baseY - seatLift - bobY;
+
+    // 1. Grounded 3/4 Contact Shadow & Crisp Selection/Hover/Pinned/Urgent Halo
+    drawFloorShadowAndRings(
+      ctx,
+      baseX,
+      baseY,
+      isSeated,
+      isDesk,
+      isStool,
+      isWalking,
+      sinWalk,
+      frame.mirrorX,
+      airLift,
+      simTime,
+      reducedMotion,
+      isSelected,
+      isHovered,
+      isPinned,
+      isUrgent,
+      a.hex || pal.accent,
+      nightFactor,
+      darkUi,
+      scale,
+      true,
+    );
+
+    // 2. Compute exact source slice & footY-grounded destination rect (~86-92 world px tall!)
+    const cols = (meta && meta.cols > 0) ? meta.cols : 4;
+    const rows = (meta && meta.rows > 0) ? meta.rows : (frame.isAction ? 2 : 3);
+    const natW = img.naturalWidth || (cols * ((meta && meta.cellW) || 160));
+    const natH = img.naturalHeight || (rows * ((meta && meta.cellH) || 192));
+    const cellW = natW / cols;
+    const cellH = natH / rows;
+    const metaCellH = (meta && meta.cellH > 0) ? meta.cellH : cellH;
+    const rawFootY = meta && meta.footY > 0 ? meta.footY : metaCellH * 0.92;
+    const footRatio = clamp(rawFootY <= 1.5 ? rawFootY : rawFootY / metaCellH, 0.55, 0.99);
+
+    // Target full-cell height so visible manga character stands ~86-92 world px tall (seated ~82-86)
+    const destH = (isSeated && frame.isAction ? 96 : 102) * scale;
+    const destW = destH * (cellW / cellH);
+    const drawX = -destW * 0.5;
+    const drawY = -destH * footRatio;
+
+    const sx = frame.col * cellW;
+    const sy = frame.row * cellH;
+
+    // 3. Subtle Organic Squash/Stretch & Locomotion Lean around Foot Anchor (0, 0)
+    let squashX = 1;
+    let squashY = 1;
+    let leanRad = 0;
+
+    if (isWalking) {
+      const land = Math.abs(cosWalk);
+      squashY = 1 - land * 0.016;
+      squashX = 1 + land * 0.010;
+      leanRad = (dir === "left" ? -1 : dir === "right" ? 1 : 0) * (a.running ? 0.040 : 0.020);
+    } else if (isDeskWork || (frame.isAction && frame.row === 0 && frame.col <= 1)) {
+      const typeTap = reducedMotion ? 0 : (frame.col === 1 ? 1 : -1);
+      squashY = 1 - typeTap * 0.009;
+      squashX = 1 + typeTap * 0.006;
+    } else if (isCheer) {
+      const hop = reducedMotion ? 0 : Math.abs(Math.sin(simTime * 7.8 + phase));
+      squashY = 1 + hop * 0.028;
+      squashX = 1 - hop * 0.018;
+    } else if (isChat) {
+      squashY = 1 + breath * 0.012;
+      squashX = 1 - breath * 0.007;
+      leanRad = reducedMotion ? 0 : Math.sin(simTime * 4.4 + phase) * 0.018;
+    } else {
+      // Gentle idle / resting breathing squash & stretch (0.986..1.014)
+      squashY = 1 + breath * 0.014;
+      squashX = 1 - breath * 0.008;
+    }
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    if (a.sleeping) ctx.globalAlpha *= 0.86;
+
+    ctx.save();
+    if (leanRad) ctx.rotate(leanRad);
+    ctx.scale(frame.mirrorX * squashX, squashY);
+    ctx.imageSmoothingEnabled = true;
+    if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, sx, sy, cellW, cellH, drawX, drawY, destW, destH);
+    ctx.restore();
+
+    // 4. Crisp Comic / Manga Micro-Emotes & Status Badges
+    const headTopY = drawY + destH * 0.11;
+    drawMangaEmoteAccents25D(
+      ctx,
+      a,
+      charId,
+      activity,
+      headTopY,
+      frame.mirrorX,
+      isWalking,
+      isNap,
+      isCheer,
+      isAlert,
+      isDeskWork,
+      simTime,
+      phase,
+      reducedMotion,
+      scale,
+    );
+
+    drawMicroStatusBadges(
+      ctx,
+      a,
+      0,
+      headTopY,
+      isWalking,
+      isScheduledDoze,
+      simTime,
+      reducedMotion,
+      env.drawFloatingZzz,
+      scale,
+      true,
+    );
+
+    ctx.restore();
+
+    // 5. Recessed Task Progress Micro-Bar Below Feet
+    drawTaskProgressBar(ctx, baseX, baseY, a, simTime, reducedMotion, scale, true);
+
+    return cy;
+  }
+
+  // ============================================================================
+  // Lightweight Procedural Fallback (ONLY while WebP sheets load or in Node tests)
+  // ============================================================================
   const airLift = (isWalking
     ? Math.abs(sinWalk) * (a.running ? 3.5 : 2.4)
     : isCheer
@@ -1431,7 +2044,7 @@ export function drawColleague25D(ctx, a, env) {
         : 0) + wakePop;
   const bobY = airLift + (isWalking || isCheer || isAlert ? 0 : breath * 0.55);
 
-  // Calibrated seat lifts matching exact chair/stool/sofa/pouf heights (`ELEV = 36` px/z)
+  // Calibrated seat lifts
   const seatLift = isStool ? 13.4
     : isSofa ? 4.6
       : isDesk ? 5.0
@@ -1464,14 +2077,17 @@ export function drawColleague25D(ctx, a, env) {
     isSelected,
     isHovered,
     isPinned,
-    Boolean(a.urgent),
+    isUrgent,
     a.hex,
-    lit ? (lit.nightFactor || 0) : 0,
+    nightFactor,
     darkUi,
+    scale,
+    false,
   );
 
   ctx.save();
   ctx.translate(cx, cy);
+  if (scale !== 1) ctx.scale(scale, scale);
   if (a.sleeping) ctx.globalAlpha *= 0.84;
   const actorAlpha = ctx.globalAlpha;
 
@@ -1945,31 +2561,175 @@ export function drawColleague25D(ctx, a, env) {
 
 /**
  * Upgraded Cozy Bedroom Bed Sleeper Renderer (`drawLyingColleagueOnBed25D`).
- * Renders plush pillow indentation AO shadow, sculpted oval head with ear, draped sleeping hair,
- * serene curved sleeping lashes & rosy cheeks, cozy collar/shoulders, and relaxed hand peeking out
- * from beneath the duvet cuff, harmonized with bedroom lighting.
+ * Primary path crops the character's head/upper shoulders from their illustrated manga sprite sheet,
+ * nestles them gently on the pillow with a cozy tucked duvet fold, bedroom lamp rim, and floating Zzz.
+ * Falls back cleanly to the procedural sleeper when sprites are loading or in Node tests.
  *
  * `env` fields (reusable scratch object):
  * - `headX`, `headY`: world coords of pillow head center
  * - `shoulderX`, `shoulderY`: world coords of tucked shoulder center
+ * - `bedX`, `bedY`, `bedW`, `bedH`: optional bed bounds in 3/4 world space
  * - `breath`: `-1..+1` breathing wave
- * - `lit`, `darkUi`, `lampOn`
+ * - `simTime`, `scale`, `lit`, `darkUi`, `lampOn`, `drawFloatingZzz`
  */
 export function drawLyingColleagueOnBed25D(ctx, a, bed, env) {
   const pal = a.pal || (a.pal = resolveColleaguePalette25D(a));
   const isEastHead = bed && bed.facing === "left";
   const dirSign = isEastHead ? -1 : 1;
 
-  const headX = env.headX;
-  const headY = env.headY;
-  const shoulderX = env.shoulderX;
-  const shoulderY = env.shoulderY;
-  const breath = env.breath || 0;
+  const headX = Number.isFinite(env.headX) ? env.headX : (Number.isFinite(env.bedX) ? env.bedX : 0);
+  const headY = Number.isFinite(env.headY) ? env.headY : (Number.isFinite(env.bedY) ? env.bedY : 0);
+  const shoulderX = Number.isFinite(env.shoulderX) ? env.shoulderX : headX + dirSign * 10;
+  const shoulderY = Number.isFinite(env.shoulderY) ? env.shoulderY : headY + 8;
+  const breath = Number.isFinite(env.breath) ? env.breath : 0;
+  const simTime = Number.isFinite(env.simTime) ? env.simTime : 0;
+  const scale = Number.isFinite(env.scale) && env.scale > 0 ? env.scale : 1;
   const lit = env.lit || null;
   const darkUi = Boolean(env.darkUi);
   const lampOn = Boolean(env.lampOn);
   const prevAlpha = ctx.globalAlpha;
 
+  // ============================================================================
+  // Primary Path: Illustrated Manga Sprite Head/Upper-Body Crop on Pillow
+  // ============================================================================
+  const charId = resolveCharacterSheetId25D(a);
+  const sheets = typeof ctx.drawImage === "function" ? getOffice25DCharacterSheets(charId) : null;
+  const srcImg = sheets ? (sheets.walkImg || sheets.actionsImg) : null;
+  const srcMeta = sheets ? (sheets.walkImg ? sheets.walkMeta : sheets.actionsMeta) : null;
+
+  if (srcImg) {
+    const isWalk = srcImg === sheets.walkImg;
+    const cols = (srcMeta && srcMeta.cols > 0) ? srcMeta.cols : 4;
+    const rows = (srcMeta && srcMeta.rows > 0) ? srcMeta.rows : (isWalk ? 3 : 2);
+    const natW = srcImg.naturalWidth || (cols * ((srcMeta && srcMeta.cellW) || 160));
+    const natH = srcImg.naturalHeight || (rows * ((srcMeta && srcMeta.cellH) || 192));
+    const cellW = natW / cols;
+    const cellH = natH / rows;
+    const metaCellH = (srcMeta && srcMeta.cellH > 0) ? srcMeta.cellH : cellH;
+    const rawFootY = (srcMeta && srcMeta.footY > 0) ? srcMeta.footY : metaCellH * 0.92;
+    const footRatio = clamp(rawFootY <= 1.5 ? rawFootY : rawFootY / metaCellH, 0.55, 0.99);
+
+    // Front-facing frame: walk (row 0, col 0) or resting action (row 0, col 3)
+    const frameCol = isWalk ? 0 : 3;
+    const frameRow = 0;
+    const frameX = frameCol * cellW;
+    const frameY = frameRow * cellH;
+
+    // Crop head + upper collar cleanly from top ~56% of character height
+    const cropX = frameX + cellW * 0.14;
+    const cropY = frameY + cellH * 0.03;
+    const cropW = cellW * 0.72;
+    const cropH = cellH * (footRatio * 0.56);
+
+    const nightF = lit ? (lit.nightFactor || 0) : 0;
+    const coolStrength = Math.max(nightF, darkUi ? 0.45 : 0);
+
+    ctx.save();
+    ctx.translate(headX, headY + breath * 0.45 * scale);
+    ctx.rotate(dirSign > 0 ? -0.18 : 0.18);
+    ctx.scale(scale, scale);
+
+    // 1. Soft 2-tier pillow indentation AO shadow beneath head
+    ctx.fillStyle = COL_SHADOW_WARM;
+    ctx.globalAlpha = prevAlpha * 0.15;
+    ctx.beginPath();
+    ctx.ellipse(0.5, 4.2, 18.5, 12.2, 0, 0, TWO_PI);
+    ctx.fill();
+
+    ctx.fillStyle = COL_SHADOW_DEEP;
+    ctx.globalAlpha = prevAlpha * 0.20;
+    ctx.beginPath();
+    ctx.ellipse(0.3, 3.0, 14.5, 9.2, 0, 0, TWO_PI);
+    ctx.fill();
+    ctx.globalAlpha = prevAlpha;
+
+    // 2. Clipped illustrated head + collar resting snugly on pillow
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(0, -1.5, 19.5, 17.5, 0, 0, TWO_PI);
+    ctx.clip();
+
+    ctx.imageSmoothingEnabled = true;
+    if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
+    const dstW = 42;
+    const dstH = dstW * (cropH / cropW);
+    if (isEastHead) {
+      ctx.save();
+      ctx.scale(-1, 1);
+      ctx.drawImage(srcImg, cropX, cropY, cropW, cropH, -dstW * 0.5, -dstH * 0.54, dstW, dstH);
+      ctx.restore();
+    } else {
+      ctx.drawImage(srcImg, cropX, cropY, cropW, cropH, -dstW * 0.5, -dstH * 0.54, dstW, dstH);
+    }
+
+    // Subtle serene sleep shadow & warm lamp glow inside head silhouette
+    if (coolStrength > 0.15) {
+      ctx.fillStyle = COL_NIGHT_SHADE;
+      ctx.globalAlpha = prevAlpha * clamp(coolStrength * 0.15, 0, 0.16);
+      ctx.fillRect(-22, -22, 44, 44);
+    }
+    ctx.restore();
+    ctx.globalAlpha = prevAlpha;
+
+    // Warm bedside lamp amber rim hugging top crown
+    if (lampOn || (lit && (lit.lampGlow || 0) > 0.25)) {
+      ctx.strokeStyle = COL_LAMP_WARM;
+      ctx.lineWidth = 1.65;
+      ctx.lineCap = "round";
+      ctx.globalAlpha = prevAlpha * 0.34;
+      ctx.beginPath();
+      ctx.arc(0, -2.0, 16.5, Math.PI * 1.12, Math.PI * 1.88);
+      ctx.stroke();
+      ctx.globalAlpha = prevAlpha;
+    }
+
+    // 3. Cozy manga-inked tucked duvet cuff curving across chin/collar
+    const cuffY = 10.5 + breath * 0.35;
+    ctx.fillStyle = COL_DUVET_CUFF;
+    ctx.beginPath();
+    ctx.moveTo(-18.5, cuffY + 1.8);
+    ctx.quadraticCurveTo(0, cuffY - 4.4, 18.5, cuffY + 1.8);
+    ctx.quadraticCurveTo(16.5, cuffY + 8.6, 0, cuffY + 7.4);
+    ctx.quadraticCurveTo(-16.5, cuffY + 8.6, -18.5, cuffY + 1.8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Soft linen fold crease & warm espresso manga contour
+    ctx.fillStyle = COL_DUVET_SHADE;
+    ctx.globalAlpha = prevAlpha * 0.65;
+    ctx.beginPath();
+    ctx.moveTo(-15.5, cuffY + 3.6);
+    ctx.quadraticCurveTo(0, cuffY - 0.6, 15.5, cuffY + 3.6);
+    ctx.quadraticCurveTo(0, cuffY + 6.4, -15.5, cuffY + 3.6);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.globalAlpha = prevAlpha * 0.85;
+    ctx.strokeStyle = COL_MANGA_INK;
+    ctx.lineWidth = 1.25;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(-18.2, cuffY + 1.8);
+    ctx.quadraticCurveTo(0, cuffY - 4.4, 18.2, cuffY + 1.8);
+    ctx.stroke();
+    ctx.globalAlpha = prevAlpha;
+
+    ctx.restore();
+
+    // 4. Floating Zzz above pillow
+    const zX = headX + (isEastHead ? -14 : 14) * scale;
+    const zY = headY - 14 * scale;
+    if (typeof env.drawFloatingZzz === "function") {
+      env.drawFloatingZzz(zX, zY, a.phaseOffset || 0, 0.9 * scale);
+    } else {
+      drawBuiltinMangaZzz(ctx, zX, zY, simTime, a.phaseOffset || 0, false, scale);
+    }
+    return;
+  }
+
+  // ============================================================================
+  // Procedural Fallback (while sprites decode or in headless Node tests)
+  // ============================================================================
   ctx.save();
 
   // 1. Cozy Shoulders, Collar & Relaxed Hand Peeking Out From Under the Top Sheet Cuff

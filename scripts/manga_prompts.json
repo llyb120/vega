@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "styleBible": {
+    "aesthetic": "Warm sunlit Japanese slice-of-life manga / anime studio diorama (Kyoto Animation / Ghibli architectural warmth + crisp hand-inked comic character charm)",
+    "camera": "Fixed ~32-degree elevated front-angled 3/4 orthographic RPG diorama view (horizontal back wall, zero 45-degree diamond skew)",
+    "lighting": "Consistent upper-left (NW) warm daylight, warm cream rim highlights (#fff7e8), cool lavender-slate cel shadows (#8d92b5)",
+    "linework": "Hand-drawn dark warm-espresso manga ink outlines (#2d2226), crisp outer contour, delicate interior fold lines",
+    "chromaKey": "Completely solid flat pure magenta (#FF00FF) background, zero grid lines, zero cast floor shadows, zero text/labels/borders"
+  },
+  "projection": {
+    "worldW": 2048,
+    "worldH": 1152,
+    "cellW": 36,
+    "cellH": 34,
+    "elevY": 38,
+    "originX": 196,
+    "originY": 168,
+    "mainFloorRect": [232, 338, 1296, 578],
+    "northWindowRect": [256, 184, 1248, 142],
+    "bedroomFloorRect": [1528, 338, 324, 272],
+    "bedroomWindowRect": [1636, 246, 108, 80],
+    "doorwayYRange": [440, 508]
+  },
+  "characterGridContract": {
+    "walk": {
+      "cols": 4,
+      "rows": 3,
+      "cellW": 160,
+      "cellH": 192,
+      "footY": 182,
+      "rowsOrder": ["down_front", "right_side_flip_for_left", "up_back"]
+    },
+    "actions": {
+      "cols": 4,
+      "rows": 2,
+      "cellW": 160,
+      "cellH": 192,
+      "footY": 182,
+      "cellsOrder": [
+        "sit_work_up_1", "sit_work_up_2", "sit_coffee_1", "sit_coffee_rest_2",
+        "talk_gesture", "think_inspect", "cheer_deliver", "alert_wave"
+      ]
+    }
+  },
+  "backdrops": {
+    "blueprintGuide": ".tmp/blueprint_25d_guide.png",
+    "suffix": "Exact 0-degree yaw 32-degree elevated 3/4 orthographic Japanese anime manga studio interior diorama following the reference architectural blueprint pixel-for-pixel. Hand-drawn dark espresso ink lineart, warm painterly cel-shaded floorboards, sunlit walls, lush perimeter rooftop garden & trees in outer margins, bright clean glass panes in the north panoramic windows (no furniture inside main floor or bedroom annex — keep floors open and clean for layered props). Zero text, zero characters.",
+    "themes": {
+      "nordic": "Nordic sunlit warm pale-oak hardwood planks, crisp warm-cream plaster walls, brass trim accents, leafy balcony terrace perimeter.",
+      "kyoto": "Kyoto matcha warm hinoki cypress wood flooring, shoji-inspired timber accents, warm sand plaster walls, peaceful bamboo courtyard garden perimeter.",
+      "loft": "Warm industrial gallery loft with smoked ash-oak timber planks, textured warm-stone plaster walls, matte dark steel window mullions, golden twilight rooftop terrace perimeter.",
+      "coastal": "Sunlit coastal glasshouse studio with pale white-maple wood planks, breezy sea-salt cream walls, light oak trim, breezy coastal terrace greenery perimeter."
+    }
+  },
+  "characters": [
+    { "id": "coder_m", "roles": ["coder"], "desc": "Friendly young male software dev, spiky dark espresso hair, round dark glasses, cobalt-blue hoodie, charcoal pants, white sneakers" },
+    { "id": "designer_f", "roles": ["artist", "baker"], "desc": "Creative young female illustrator, wavy warm auburn hair, cream beret, sage studio apron over cream blouse, pleated skirt, brown ankle boots" },
+    { "id": "scientist_f", "roles": ["scientist", "doctor"], "desc": "Bright young female researcher, fluffy dark lavender-tinted hair, crisp white lab coat over teal knit top, goggles pushed up on forehead, dark trousers" },
+    { "id": "strategist_m", "roles": ["detective"], "desc": "Sharp young male architect/lead, neat side-part brown hair, warm camel trench coat over crisp white shirt and tie, dark slacks, leather loafers" },
+    { "id": "musician_f", "roles": ["musician", "photographer"], "desc": "Energetic young female creative, plum twintails, retro studio headphones around neck, burgundy cropped varsity jacket, pleated skirt, boots" },
+    { "id": "mentor_f", "roles": ["teacher"], "desc": "Warm female tech lead, neat low chestnut bun, gold-rimmed glasses, olive knit vest over white collared shirt, midi skirt, loafers" },
+    { "id": "maker_m", "roles": ["mechanic", "gardener"], "desc": "Friendly male hardware engineer, short dark hair, denim canvas overalls over striped tee, rolled sleeves, tool belt, tan work boots" },
+    { "id": "runner_m", "roles": ["courier", "athlete", "firefighter"], "desc": "Athletic male ops specialist, spiky warm-brown hair, terracotta sporty bomber jacket, athletic joggers, crisp white sneakers" },
+    { "id": "barista_m", "roles": ["chef", "resident:tavern_keeper"], "desc": "Warm bearded male studio barista, side-part brown hair, neat mustache, dark coffee-brown cafe apron over rolled cream shirt, chinos" },
+    { "id": "barista_f", "roles": ["barista"], "desc": "Cheerful female cafe specialist, high bun with cute cafe cap, warm caramel linen apron over cream blouse, brown skirt, loafers" },
+    { "id": "explorer_f", "roles": ["pilot", "wizard"], "desc": "Confident female innovator, sleek high dark ponytail, navy cropped aviator jacket with subtle gold star pin, fitted pants, dark boots" },
+    { "id": "tech_m", "roles": ["ninja", "astronaut"], "desc": "Cool young male systems specialist, sleek dark hair, modern dark indigo techwear zip jacket with light sky trim, dark tapered pants, sneakers" },
+    { "id": "resident_maid_f", "roles": ["resident:guild_maid"], "desc": "Organized female studio admin, neat indigo-navy bob hair, classic white ruffled headband, burgundy studio apron dress over white blouse, loafers" },
+    { "id": "resident_postman_m", "roles": ["resident:postman"], "desc": "Nimble male studio courier, spiky auburn hair, teal cap, teal utility jacket with leather crossbody satchel strap, navy shorts, sneakers" }
+  ],
+  "propSheets": [
+    { "sheet": "rugs_sheet", "grid": [2, 2], "target": "scenes", "names": ["rug_lounge", "rug_cafe", "rug_meeting", "rug_bedroom"] },
+    { "sheet": "props_cafe", "grid": [2, 2], "target": "props", "names": ["coffee_counter", "snack_credenza", "bistro_table", "coat_parcel_rack"] },
+    { "sheet": "props_lounge", "grid": [2, 2], "target": "props", "names": ["sofa_plush_a", "sofa_plush_b", "coffee_table", "meeting_table"] },
+    { "sheet": "props_plants_cats", "grid": [3, 2], "target": "props", "names": ["plant_monstera", "plant_fiddle", "plant_olive", "plant_bamboo", "studio_cat_sleep", "studio_cat_sit"] },
+    { "sheet": "props_chairs_storage", "grid": [3, 2], "target": "props", "names": ["chair_swivel_seat", "chair_swivel_back", "filing_cabinet", "bar_stool_a", "bar_stool_b", "meeting_chair"] },
+    { "sheet": "props_boards_decor", "grid": [3, 2], "target": "props", "names": ["sprint_board", "whiteboard", "trophy_shelf", "pouf_a", "pouf_b", "floor_lamp"] },
+    { "sheet": "props_desks", "grid": [2, 2], "target": "props", "names": ["desk_coder", "desk_designer", "desk_cozy", "bookshelf_tall"] },
+    { "sheet": "props_bedroom", "grid": [2, 2], "target": "props", "names": ["bed_frame", "bed_duvet", "nightstand", "pendant_lamp"] }
+  ]
+}

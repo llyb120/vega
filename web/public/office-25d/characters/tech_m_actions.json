@@ -1,0 +1,129 @@
+{
+  "kind": "spritesheet",
+  "file": "tech_m_actions.webp",
+  "width": 640,
+  "height": 384,
+  "cols": 4,
+  "rows": 2,
+  "cellW": 160,
+  "cellH": 192,
+  "anchorX": 0.5,
+  "anchorY": 0.9479,
+  "padBottom": 10,
+  "uniformScale": 0.4513,
+  "bg": {
+    "mode": "magenta",
+    "bgRgb": [
+      253.0,
+      4.0,
+      252.0
+    ],
+    "transparentRatio": 0.7608
+  },
+  "segmentation": {
+    "xCuts": [
+      0,
+      336,
+      672,
+      1008,
+      1344
+    ],
+    "yCuts": [
+      0,
+      378,
+      756
+    ],
+    "occupiedCells": 8,
+    "totalCells": 8
+  },
+  "frames": [
+    {
+      "row": 0,
+      "col": 0,
+      "empty": false,
+      "srcW": 158,
+      "srcH": 322,
+      "dstW": 71,
+      "dstH": 145,
+      "offsetX": 43,
+      "offsetY": 37
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "empty": false,
+      "srcW": 158,
+      "srcH": 322,
+      "dstW": 71,
+      "dstH": 145,
+      "offsetX": 43,
+      "offsetY": 37
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "empty": false,
+      "srcW": 144,
+      "srcH": 324,
+      "dstW": 65,
+      "dstH": 146,
+      "offsetX": 47,
+      "offsetY": 36
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "empty": false,
+      "srcW": 144,
+      "srcH": 324,
+      "dstW": 65,
+      "dstH": 146,
+      "offsetX": 48,
+      "offsetY": 36
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "empty": false,
+      "srcW": 173,
+      "srcH": 341,
+      "dstW": 78,
+      "dstH": 154,
+      "offsetX": 37,
+      "offsetY": 28
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "empty": false,
+      "srcW": 141,
+      "srcH": 340,
+      "dstW": 64,
+      "dstH": 153,
+      "offsetX": 47,
+      "offsetY": 29
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "empty": false,
+      "srcW": 209,
+      "srcH": 339,
+      "dstW": 94,
+      "dstH": 153,
+      "offsetX": 33,
+      "offsetY": 29
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "empty": false,
+      "srcW": 204,
+      "srcH": 340,
+      "dstW": 92,
+      "dstH": 153,
+      "offsetX": 31,
+      "offsetY": 29
+    }
+  ]
+}

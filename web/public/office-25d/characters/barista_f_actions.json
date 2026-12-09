@@ -1,0 +1,129 @@
+{
+  "kind": "spritesheet",
+  "file": "barista_f_actions.webp",
+  "width": 640,
+  "height": 384,
+  "cols": 4,
+  "rows": 2,
+  "cellW": 160,
+  "cellH": 192,
+  "anchorX": 0.5,
+  "anchorY": 0.9479,
+  "padBottom": 10,
+  "uniformScale": 0.4374,
+  "bg": {
+    "mode": "magenta",
+    "bgRgb": [
+      254.0,
+      6.0,
+      253.0
+    ],
+    "transparentRatio": 0.7505
+  },
+  "segmentation": {
+    "xCuts": [
+      0,
+      336,
+      672,
+      1008,
+      1344
+    ],
+    "yCuts": [
+      0,
+      378,
+      756
+    ],
+    "occupiedCells": 8,
+    "totalCells": 8
+  },
+  "frames": [
+    {
+      "row": 0,
+      "col": 0,
+      "empty": false,
+      "srcW": 169,
+      "srcH": 339,
+      "dstW": 74,
+      "dstH": 148,
+      "offsetX": 44,
+      "offsetY": 34
+    },
+    {
+      "row": 0,
+      "col": 1,
+      "empty": false,
+      "srcW": 166,
+      "srcH": 338,
+      "dstW": 73,
+      "dstH": 148,
+      "offsetX": 45,
+      "offsetY": 34
+    },
+    {
+      "row": 0,
+      "col": 2,
+      "empty": false,
+      "srcW": 160,
+      "srcH": 340,
+      "dstW": 70,
+      "dstH": 149,
+      "offsetX": 47,
+      "offsetY": 33
+    },
+    {
+      "row": 0,
+      "col": 3,
+      "empty": false,
+      "srcW": 162,
+      "srcH": 338,
+      "dstW": 71,
+      "dstH": 148,
+      "offsetX": 47,
+      "offsetY": 34
+    },
+    {
+      "row": 1,
+      "col": 0,
+      "empty": false,
+      "srcW": 176,
+      "srcH": 346,
+      "dstW": 77,
+      "dstH": 151,
+      "offsetX": 40,
+      "offsetY": 31
+    },
+    {
+      "row": 1,
+      "col": 1,
+      "empty": false,
+      "srcW": 152,
+      "srcH": 346,
+      "dstW": 66,
+      "dstH": 151,
+      "offsetX": 48,
+      "offsetY": 31
+    },
+    {
+      "row": 1,
+      "col": 2,
+      "empty": false,
+      "srcW": 215,
+      "srcH": 346,
+      "dstW": 94,
+      "dstH": 151,
+      "offsetX": 33,
+      "offsetY": 31
+    },
+    {
+      "row": 1,
+      "col": 3,
+      "empty": false,
+      "srcW": 214,
+      "srcH": 344,
+      "dstW": 94,
+      "dstH": 150,
+      "offsetX": 31,
+      "offsetY": 32
+    }
+  ]
+}

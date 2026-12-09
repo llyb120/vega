@@ -5029,3 +5029,167 @@ export function drawSleepingHairOnPillow25D(ctx, headX, headY, dirSign, pal, hai
 
   ctx.restore();
 }
+
+// ============================================================================
+// Illustrated Manga 2.5D Character Sheet Roster & Deterministic Role Mapping
+// ============================================================================
+
+export const OFFICE_25D_CHARACTER_IDS = Object.freeze([
+  "coder_m",
+  "designer_f",
+  "scientist_f",
+  "strategist_m",
+  "musician_f",
+  "mentor_f",
+  "maker_m",
+  "runner_m",
+  "barista_m",
+  "barista_f",
+  "explorer_f",
+  "tech_m",
+  "resident_maid_f",
+  "resident_postman_m",
+]);
+
+const VALID_CHARACTER_ID_SET = new Set(OFFICE_25D_CHARACTER_IDS);
+
+const MALE_EMPLOYEE_SHEETS = Object.freeze([
+  "coder_m",
+  "strategist_m",
+  "maker_m",
+  "runner_m",
+  "barista_m",
+  "tech_m",
+]);
+
+const FEMALE_EMPLOYEE_SHEETS = Object.freeze([
+  "designer_f",
+  "scientist_f",
+  "musician_f",
+  "mentor_f",
+  "barista_f",
+  "explorer_f",
+]);
+
+const EMPLOYEE_SHEETS = Object.freeze([
+  ...MALE_EMPLOYEE_SHEETS,
+  ...FEMALE_EMPLOYEE_SHEETS,
+]);
+
+const RESIDENT_SHEET_MAP = Object.freeze({
+  "resident:tavern_keeper": "barista_m",
+  "resident:guild_maid": "resident_maid_f",
+  "resident:postman": "resident_postman_m",
+});
+
+// Primary archetype + same-gender compatible variety pool for each of the 20 citizen roles
+const ROLE_SHEET_POOLS = Object.freeze({
+  coder:        Object.freeze(["coder_m", "tech_m", "strategist_m", "maker_m"]),
+  doctor:       Object.freeze(["scientist_f", "mentor_f", "explorer_f"]),
+  chef:         Object.freeze(["barista_m", "maker_m", "strategist_m"]),
+  artist:       Object.freeze(["designer_f", "musician_f", "barista_f"]),
+  scientist:    Object.freeze(["scientist_f", "mentor_f", "designer_f"]),
+  astronaut:    Object.freeze(["tech_m", "coder_m", "runner_m"]),
+  barista:      Object.freeze(["barista_f", "designer_f", "mentor_f"]),
+  detective:    Object.freeze(["strategist_m", "coder_m", "tech_m"]),
+  musician:     Object.freeze(["musician_f", "designer_f", "explorer_f"]),
+  firefighter:  Object.freeze(["runner_m", "maker_m", "tech_m"]),
+  teacher:      Object.freeze(["mentor_f", "scientist_f", "barista_f"]),
+  gardener:     Object.freeze(["maker_m", "barista_m", "runner_m"]),
+  photographer: Object.freeze(["musician_f", "designer_f", "explorer_f"]),
+  courier:      Object.freeze(["runner_m", "maker_m", "coder_m"]),
+  wizard:       Object.freeze(["explorer_f", "scientist_f", "musician_f"]),
+  athlete:      Object.freeze(["runner_m", "coder_m", "tech_m"]),
+  pilot:        Object.freeze(["explorer_f", "mentor_f", "musician_f"]),
+  mechanic:     Object.freeze(["maker_m", "tech_m", "coder_m"]),
+  baker:        Object.freeze(["designer_f", "barista_f", "mentor_f"]),
+  ninja:        Object.freeze(["tech_m", "runner_m", "strategist_m"]),
+});
+
+function fnv1a32(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+/**
+ * Deterministically resolves any employee or studio resident actor to one of the
+ * 14 illustrated manga character sheet IDs (`OFFICE_25D_CHARACTER_IDS`).
+ *
+ * - Residents always map 1:1 to their dedicated signature sheets.
+ * - All 20 citizen roles map cleanly across the 12 employee archetypes.
+ * - Multiple employees sharing the same role diversify deterministically across
+ *   same-gender compatible archetypes when `roleDuplicateIndex > 0` (set via
+ *   `assignDistinctCharacterSheets25D`), avoiding clone teams.
+ */
+export function resolveCharacterSheetId25D(actor) {
+  if (!actor || typeof actor !== "object") return "coder_m";
+
+  // 1. Explicit override if valid
+  if (typeof actor.sheetId === "string" && VALID_CHARACTER_ID_SET.has(actor.sheetId)) {
+    return actor.sheetId;
+  }
+
+  // 2. Studio residents (always exact 1:1)
+  const actorId = typeof actor.id === "string" ? actor.id : "";
+  if (actorId && RESIDENT_SHEET_MAP[actorId]) {
+    return RESIDENT_SHEET_MAP[actorId];
+  }
+  if (actor.kind === "resident") {
+    if (actor.roleId === "barista" || actor.heldProp === "servingTray") return "barista_m";
+    if (actor.heldProp === "mailBag" || actor.roleId === "courier") return "resident_postman_m";
+    return "resident_maid_f";
+  }
+
+  // 3. Citizen role pool lookup (supports `actor.roleId`, `actor.role`, or `pixel:<role>:<color>` in `actor.avatar`)
+  let roleId = typeof actor.roleId === "string"
+    ? actor.roleId
+    : (typeof actor.role === "string" ? actor.role : "");
+  if (!roleId && typeof actor.avatar === "string") {
+    const m = /^pixel:([a-z]+):([a-z]+)$/.exec(actor.avatar);
+    if (m) roleId = m[1];
+  }
+
+  const pool = roleId ? ROLE_SHEET_POOLS[roleId] : null;
+  if (pool && pool.length > 0) {
+    // Explicit duplicate index (assigned across a squad sharing a role via `assignDistinctCharacterSheets25D`)
+    const dupIdx = Number.isInteger(actor.roleDuplicateIndex) && actor.roleDuplicateIndex > 0
+      ? actor.roleDuplicateIndex
+      : 0;
+    return pool[dupIdx % pool.length];
+  }
+
+  // 4. Deterministic hash fallback respecting gender when roleId is unknown/missing
+  const seedKey = actorId || (typeof actor.name === "string" && actor.name) || String(actor.seed ?? 0);
+  const h = fnv1a32(seedKey);
+  if (actor.gender === "female") {
+    return FEMALE_EMPLOYEE_SHEETS[h % FEMALE_EMPLOYEE_SHEETS.length];
+  }
+  if (actor.gender === "male") {
+    return MALE_EMPLOYEE_SHEETS[h % MALE_EMPLOYEE_SHEETS.length];
+  }
+  return EMPLOYEE_SHEETS[h % EMPLOYEE_SHEETS.length];
+}
+
+/**
+ * Optional roster helper: marks `roleDuplicateIndex` on employees sharing the same `roleId`
+ * so teams with several identical roles (e.g. 4 coders) automatically spread across distinct
+ * compatible illustrated character sheets. Accepts any Array or Iterable (e.g. `Map.values()`).
+ */
+export function assignDistinctCharacterSheets25D(actors) {
+  if (!actors || typeof actors[Symbol.iterator] !== "function") return;
+  const roleCounts = new Map();
+  for (const a of actors) {
+    if (!a || a.kind === "resident" || (typeof a.id === "string" && a.id.startsWith("resident:"))) {
+      continue;
+    }
+    const r = a.roleId || a.role || "";
+    if (!r) continue;
+    const count = roleCounts.get(r) || 0;
+    a.roleDuplicateIndex = count;
+    roleCounts.set(r, count + 1);
+  }
+}
