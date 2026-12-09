@@ -1,7 +1,13 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import { taskLabel, taskTone } from "./task-status";
+import {
+  scheduleAuditActionLabel,
+  scheduleAuditSourceLabel,
+  shortTime,
+  taskLabel,
+  taskTone,
+} from "./task-status";
 import {
   SCHEDULE_DAY_FILTERS,
   SCHEDULE_DAY_SORTS,
@@ -880,6 +886,33 @@ function intervalSampleText(item) {
   return `当日预计 ${item.occurrenceCount} 次 · ${slots.join("、")}`;
 }
 
+function activeRunWaitText(item) {
+  if (item?.kind !== "scheduled" || item.activeRunStatus !== "deferred") return "";
+  const parts = ["本轮等待外部结果"];
+  if (item.activeRunNextCheckAt) {
+    const checkDate = beijingDateKey(item.activeRunNextCheckAt);
+    const checkClock = beijingTimeKey(item.activeRunNextCheckAt);
+    const timeStr = checkDate === selectedDate.value ? checkClock : `${checkDate} ${checkClock}`;
+    parts.push(item.activeRunHandoffPending ? `预计 ${timeStr} 交接` : `预计 ${timeStr} 复查`);
+  }
+  if (item.activeRunWaitCount > 0) {
+    parts.push(`第 ${item.activeRunWaitCount} 次等待`);
+  }
+  return `${parts.join(" · ")}（不影响模板周期）`;
+}
+
+function lastAuditHintText(item) {
+  if (item?.kind !== "scheduled" || !item.lastAudit) return "";
+  const a = item.lastAudit;
+  const time = a.at ? shortTime(a.at) : "";
+  const source = scheduleAuditSourceLabel(a.source);
+  const action = scheduleAuditActionLabel(a.action);
+  const actor = a.actorName || a.actorId || "";
+  const who = actor ? `（${actor}）` : "";
+  const note = a.note ? ` · ${a.note}` : "";
+  return `最近变更：${[time, `${source}${who}`, action].filter(Boolean).join(" ")}${note}`;
+}
+
 function dayMarker(dateKey) {
   return summary.value.days?.[dateKey] || null;
 }
@@ -1513,6 +1546,18 @@ onBeforeUnmount(() => {
 
                 <p v-if="item.text && item.text !== item.title" class="agenda-text">{{ item.text }}</p>
                 <p v-if="intervalSampleText(item)" class="agenda-slots">{{ intervalSampleText(item) }}</p>
+                <div v-if="activeRunWaitText(item)" class="agenda-active-wait" role="status">
+                  <div class="agenda-active-wait-row">
+                    <Icon name="clock" :size="12" />
+                    <span>{{ activeRunWaitText(item) }}</span>
+                    <button v-if="item.activeRunId" type="button" class="link sm agenda-wait-link" @click="emit('open-task', item.activeRunId)">查看本轮</button>
+                  </div>
+                  <span v-if="item.activeRunCheckpoint" class="agenda-active-wait-cp">恢复点：{{ item.activeRunCheckpoint }}</span>
+                </div>
+                <p v-if="lastAuditHintText(item)" class="agenda-audit-hint" :class="{ blocked: item.lastAudit?.action === 'chat_overwrite_blocked' }">
+                  <Icon name="file-text" :size="12" />
+                  <span>{{ lastAuditHintText(item) }}</span>
+                </p>
                 <p v-if="item.attentionText" class="agenda-attention">{{ item.attentionText }}</p>
                 <p v-if="item.result" class="agenda-result">{{ item.result }}</p>
 
@@ -2510,6 +2555,53 @@ onBeforeUnmount(() => {
   color: var(--accent-text);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+.agenda-active-wait {
+  display: grid;
+  gap: 2px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.agenda-active-wait-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.agenda-wait-link {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+.agenda-active-wait-cp {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agenda-audit-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.agenda-audit-hint.blocked {
+  color: var(--warn);
+}
+.agenda-audit-hint span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .agenda-attention {
   padding: 6px 10px;

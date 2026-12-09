@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import { Employee } from "../server/core/employee";
+import { inspectTaskContext } from "../server/core/phase-context";
+import { scheduleTemplateStatusLabel } from "../web/src/task-status.js";
 import { beijingTimestamp } from "../shared/time";
 import {
   buildMonthGrid,
@@ -454,9 +456,21 @@ test("minute-based interval schedules enforce a 10-minute minimum across API, re
       () => employee.updateSchedule(ok.id, { enabled: true }, now),
       /最低不能低于 10 分钟/,
     );
+    // Reject resuming legacy <10m stopped/failed template via task actions (both bare resume & supplement resume)
+    await assert.rejects(
+      () => employee.control({ action: "resume", id: ok.id }),
+      /最低不能低于 10 分钟/,
+    );
+    await assert.rejects(
+      () => employee.control({ action: "resume", id: ok.id, text: "补充说明" }),
+      /最低不能低于 10 分钟/,
+    );
     const fixed = await employee.updateSchedule(ok.id, { repeat: { kind: "interval", everyMinutes: 15 }, enabled: true }, now);
     assert.equal(fixed.status, "deferred");
     assert.equal(fixed.schedule?.repeat?.kind === "interval" ? fixed.schedule.repeat.everyMinutes : 0, 15);
+    // Editing a schedule refreshes template.wake.text so stale old cadence text does not linger
+    const refreshedTask = await employee.findTask(ok.id);
+    assert.match(refreshedTask?.wake?.text || "", /每 15 分钟/);
 
     // Reject direct intake of <10m repeating interval
     await assert.rejects(
@@ -483,6 +497,168 @@ test("minute-based interval schedules enforce a 10-minute minimum across API, re
     assert.match(scheduleVue, /:min="form\.intervalUnit === 'hours' \? 1 : MIN_SCHEDULE_INTERVAL_MINUTES"/);
     assert.match(scheduleVue, /function setIntervalUnit\(/);
     assert.match(scheduleVue, /最低不能低于 \$\{MIN_SCHEDULE_INTERVAL_MINUTES\} 分钟/);
+  } finally {
+    employee.close();
+    store.close();
+  }
+});
+
+test("nextRepeatDue prevents windowed slot skipping on timer jitter and midnight collapse to 1 minute", async () => {
+  // 1) Windowed 1-hour interval (09:00-18:00): firing 15ms or 5s after 10:00 must advance to 11:00, NOT skip to 12:00
+  const winRule = { kind: "interval" as const, everyMinutes: 60, windowStart: "09:00", windowEnd: "18:00" };
+  const tenExact = beijingTimestamp(2026, 11, 9, 10, 0);
+  const elevenExact = beijingTimestamp(2026, 11, 9, 11, 0);
+  assert.equal(nextRepeatDue(winRule, tenExact), elevenExact);
+  assert.equal(nextRepeatDue(winRule, tenExact + 15), elevenExact);
+  assert.equal(nextRepeatDue(winRule, tenExact + 5_000), elevenExact);
+  // With fromSlot: true (scheduler advancing a fired slot even after multi-minute contention delay), still hits 11:00
+  assert.equal(nextRepeatDue(winRule, tenExact + 5 * 60_000, { fromSlot: true }), elevenExact);
+
+  // End-to-end tick() with 15ms timer jitter must advance template.schedule.dueAt to 11:00, not 12:00
+  const { employee, store } = await makeEmployee();
+  try {
+    const nineAM = beijingTimestamp(2026, 11, 9, 9, 0);
+    const created = await employee.createSchedule(
+      { title: "工作时段每小时巡检", text: "巡检", repeat: winRule },
+      { name: "alice" },
+      nineAM,
+    );
+    assert.equal(created.schedule?.dueAt, tenExact);
+    await employee.tick(tenExact + 15);
+    for (let i = 0; i < 100 && employee.busy.size; i++) await new Promise((r) => setTimeout(r, 10));
+    const afterTick = await employee.findTask(created.id);
+    assert.equal(afterTick?.schedule?.dueAt, elevenExact);
+  } finally {
+    employee.close();
+    store.close();
+  }
+
+  // 2) Weekday/date-bounded interval without windowStart firing at Mon 23:59 must advance to Tue 00:59 (60m), NOT Tue 00:00 (1m)
+  const weekdayRule = { kind: "interval" as const, everyMinutes: 60, weekdays: [1, 2, 3, 4, 5] };
+  const monLate = beijingTimestamp(2026, 11, 7, 23, 59); // 2026-12-07 is Monday
+  const tueExpected = beijingTimestamp(2026, 11, 8, 0, 59);
+  assert.equal(nextRepeatDue(weekdayRule, monLate), tueExpected);
+
+  // Friday 23:59 with workday-only rule skips weekend and lands on Monday 00:00
+  const friLate = beijingTimestamp(2026, 11, 4, 23, 59); // 2026-12-04 is Friday
+  assert.equal(nextRepeatDue(weekdayRule, friLate), beijingTimestamp(2026, 11, 7, 0, 0));
+});
+
+test("calendar & inspect distinguish template cadence from deferred Option B child run and record scheduleAudit history", async () => {
+  const { employee, store } = await makeEmployee();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 9, 0);
+    const created = await employee.createSchedule(
+      { title: "外部作业巡检", text: "巡检构建状态", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "alice" },
+      now,
+    );
+    await employee.updateSchedule(
+      created.id,
+      { repeat: { kind: "interval", everyMinutes: 30 } },
+      now + 60_000,
+      { source: "ui_schedule", actorId: "u-alice", actorName: "alice" },
+    );
+    await employee.control(
+      { action: "stop", id: created.id },
+      { token: "", name: "alice" },
+      false,
+      undefined,
+      { source: "ui_control", actorId: "u-alice", actorName: "alice" },
+    );
+    await employee.control(
+      { action: "resume", id: created.id },
+      { token: "", name: "alice" },
+      false,
+      undefined,
+      { source: "ui_control", actorId: "u-alice", actorName: "alice" },
+    );
+
+    // Seed an active Option B child run parked in task_wait (status='deferred') with an ended run row
+    const firedAt = beijingTimestamp(2026, 11, 8, 10, 0);
+    const nextCheckAt = beijingTimestamp(2026, 11, 8, 10, 5);
+    const tplDueAt = beijingTimestamp(2026, 11, 8, 10, 30);
+    const childId = "t-deferred-child";
+    await employee.update((s) => {
+      const tpl = employee.task(s, created.id);
+      tpl.schedule!.dueAt = tplDueAt;
+      tpl.nextCheckAt = tplDueAt;
+      tpl.scheduleStats = {
+        totalRuns: 1,
+        deliveredRuns: 0,
+        silentRuns: 0,
+        failedRuns: 0,
+        activeRunId: childId,
+        activeRunStatus: "deferred",
+        activeRunNextCheckAt: nextCheckAt,
+        activeRunWaitCount: 2,
+        activeRunCheckpoint: "等待构建 job-77 完成",
+      };
+      s.tasks.push({
+        id: childId,
+        title: "外部作业巡检",
+        text: "巡检构建状态",
+        status: "deferred",
+        createdAt: firedAt,
+        scheduleFiredAt: firedAt,
+        scheduleTemplateId: created.id,
+        runSeq: 1,
+        nextCheckAt,
+        waitCount: 2,
+        checkpoint: "等待构建 job-77 完成",
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "alice" },
+        employeeId: employee.employeeId,
+        plan: [],
+        progress: [],
+      });
+      s.runs.push({
+        taskId: childId,
+        session: "s-c1",
+        scene: "lightweight",
+        at: firedAt,
+        ended: firedAt + 12_000,
+        status: "deferred",
+        result: "waiting",
+        wake: { kind: "schedule", text: "巡检构建状态", at: firedAt },
+      });
+    });
+
+    const state = await employee.state();
+    const tplTask = employee.task(state, created.id);
+    const childTask = employee.task(state, childId);
+
+    // 1. Audit trail records create -> update_rule -> pause -> resume
+    assert.deepEqual(
+      (tplTask.scheduleAudit || []).map((e) => e.action),
+      ["create", "update_rule", "pause", "resume"],
+    );
+    assert.equal(tplTask.scheduleAudit?.[1].actorName, "alice");
+
+    // 2. Calendar projection keeps deferred Option B child as 'deferred' (NOT falsely 'done') and populates template observability
+    const dayItems = projectScheduleDay(state.tasks as any, state.runs as any, "2026-12-08");
+    const runItem = dayItems.find((i) => i.kind === "run" && i.taskId === childId)!;
+    assert.ok(runItem);
+    assert.equal(runItem.status, "deferred", "waiting Option B child must stay 'deferred' even when run.ended is set");
+    const tplItem = dayItems.find((i) => i.kind === "scheduled" && i.taskId === created.id)!;
+    assert.ok(tplItem);
+    assert.equal(tplItem.activeRunStatus, "deferred");
+    assert.equal(tplItem.activeRunNextCheckAt, nextCheckAt);
+    assert.equal(tplItem.activeRunWaitCount, 2);
+    assert.equal(tplItem.lastAudit?.action, "resume");
+
+    // 3. Frontend status helper distinguishes waiting active child from idle template
+    assert.equal(scheduleTemplateStatusLabel(tplTask, childTask), "本轮等待外部结果");
+    assert.equal(scheduleTemplateStatusLabel(tplTask, null), "本轮等待外部结果");
+
+    // 4. employee_task_inspect overview renders template cadence, child external-wait line, and scheduleAudit history
+    const inspect = await inspectTaskContext(store, tplTask as any, { section: "overview" }, {
+      scheduleRuns: { stats: tplTask.scheduleStats, runs: [childTask as any] },
+    });
+    assert.match(inspect.text, /模板下次周期触发（系统调度）/);
+    assert.match(inspect.text, /当前进行中子执行（等待外部结果，不影响模板周期）/);
+    assert.match(inspect.text, /定时规则变更记录/);
   } finally {
     employee.close();
     store.close();

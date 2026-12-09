@@ -36,6 +36,38 @@ export type ExplicitScheduleLike = {
   byOwner?: boolean;
 };
 
+export type ScheduleAuditSource =
+  | "ui_schedule"
+  | "ui_control"
+  | "chat_intake"
+  | "model_chat"
+  | "model_task"
+  | "system";
+
+export type ScheduleAuditAction =
+  | "create"
+  | "update_rule"
+  | "pause"
+  | "resume"
+  | "reschedule"
+  | "supplement"
+  | "run_now"
+  | "chat_overwrite_blocked"
+  | "exhausted"
+  | "wake_skip";
+
+export type ScheduleAuditEntry = {
+  at: number;
+  source: ScheduleAuditSource;
+  action: ScheduleAuditAction;
+  actorId?: string;
+  actorName?: string;
+  sessionId?: string;
+  before?: { status?: string; dueAt?: number; repeat?: ScheduleRepeat | null };
+  after?: { status?: string; dueAt?: number; repeat?: ScheduleRepeat | null };
+  note?: string;
+};
+
 export type ScheduledTaskLike = {
   id: string;
   title?: string;
@@ -58,6 +90,15 @@ export type ScheduledTaskLike = {
   delivered?: boolean;
   templateTitle?: string;
   scheduleRequest?: string;
+  scheduleStats?: {
+    activeRunId?: string;
+    activeRunStatus?: string;
+    activeRunNextCheckAt?: number;
+    activeRunCheckpoint?: string;
+    activeRunWaitCount?: number;
+    activeRunHandoffPending?: boolean;
+  };
+  scheduleAudit?: ScheduleAuditEntry[];
 };
 
 export type ScheduleRunLike = {
@@ -95,6 +136,13 @@ export type ScheduleDayItem = {
   attentionText?: string;
   occurrenceCount?: number;
   sampleTimes?: string[];
+  activeRunId?: string;
+  activeRunStatus?: string;
+  activeRunNextCheckAt?: number;
+  activeRunWaitCount?: number;
+  activeRunHandoffPending?: boolean;
+  activeRunCheckpoint?: string;
+  lastAudit?: ScheduleAuditEntry;
   canEdit: boolean;
   paused: boolean;
 };
@@ -340,7 +388,7 @@ function intervalDayWindow(
 export function nextRepeatDue(
   repeat: ScheduleRepeat,
   after: number,
-  opts: { inclusive?: boolean } = {},
+  opts: { inclusive?: boolean; fromSlot?: boolean } = {},
 ): number | null {
   const minTs = opts.inclusive ? after : after + 1;
   const startDayKey = beijingDateKey(after);
@@ -364,13 +412,22 @@ export function nextRepeatDue(
       const win = intervalDayWindow(repeat, dayKey, dayStart, dayEnd);
       if (!win) continue;
       if (repeat.windowStart) {
-        const floor = !opts.inclusive && after >= win.winStart && after <= win.winEnd ? after + stepMs : minTs;
+        let floor: number;
+        if (opts.inclusive || after < win.winStart || after > win.winEnd) {
+          floor = minTs;
+        } else if (opts.fromSlot) {
+          floor = minTs;
+        } else {
+          const offsetInStep = (after - win.winStart) % stepMs;
+          const jitterGraceMs = Math.min(MINUTE_MS, Math.floor(stepMs / 2));
+          floor = offsetInStep < jitterGraceMs ? minTs : after + stepMs;
+        }
         const lower = Math.max(win.winStart, floor);
         const k = Math.max(0, Math.ceil((lower - win.winStart) / stepMs));
         const slot = win.winStart + k * stepMs;
         if (slot <= win.winEnd) return slot;
       } else {
-        const floor = !opts.inclusive && dayKey === startDayKey ? after + stepMs : minTs;
+        const floor = !opts.inclusive ? after + stepMs : minTs;
         const slot = Math.max(win.winStart, floor);
         if (slot <= win.winEnd) return slot;
       }
@@ -461,6 +518,45 @@ function occurrenceOnDate(
   return { at };
 }
 
+function templateObservability(task: ScheduledTaskLike): Pick<
+  ScheduleDayItem,
+  | "activeRunId"
+  | "activeRunStatus"
+  | "activeRunNextCheckAt"
+  | "activeRunWaitCount"
+  | "activeRunHandoffPending"
+  | "activeRunCheckpoint"
+  | "lastAudit"
+> {
+  const stats = task.scheduleStats;
+  const lastAudit = task.scheduleAudit?.length ? task.scheduleAudit[task.scheduleAudit.length - 1] : undefined;
+  const out: Pick<
+    ScheduleDayItem,
+    | "activeRunId"
+    | "activeRunStatus"
+    | "activeRunNextCheckAt"
+    | "activeRunWaitCount"
+    | "activeRunHandoffPending"
+    | "activeRunCheckpoint"
+    | "lastAudit"
+  > = {};
+  if (stats?.activeRunId) out.activeRunId = stats.activeRunId;
+  if (stats?.activeRunStatus) out.activeRunStatus = stats.activeRunStatus;
+  if (typeof stats?.activeRunNextCheckAt === "number" && Number.isFinite(stats.activeRunNextCheckAt) && stats.activeRunNextCheckAt > 0) {
+    out.activeRunNextCheckAt = stats.activeRunNextCheckAt;
+  }
+  if (typeof stats?.activeRunWaitCount === "number" && Number.isFinite(stats.activeRunWaitCount) && stats.activeRunWaitCount >= 0) {
+    out.activeRunWaitCount = stats.activeRunWaitCount;
+  }
+  if (typeof stats?.activeRunHandoffPending === "boolean") {
+    out.activeRunHandoffPending = stats.activeRunHandoffPending;
+  }
+  const checkpoint = excerptText(stats?.activeRunCheckpoint, 140);
+  if (checkpoint) out.activeRunCheckpoint = checkpoint;
+  if (lastAudit) out.lastAudit = lastAudit;
+  return out;
+}
+
 /**
  * Project all scheduled sessions (planned, projected repeats, and historical runs)
  * that belong to a single Beijing calendar date `YYYY-MM-DD`.
@@ -506,6 +602,7 @@ export function projectScheduleDay(
     const taskRuns = runsByTask.get(task.id) || [];
     const primarySession = task.workSession || task.computerSession;
     const attentionText = task.status === "approval" ? task.approval : task.status === "waiting" ? task.waiting : undefined;
+    const obs = templateObservability(task);
 
     if (!repeat) {
       if (dueAt >= dayStart && dueAt < dayEnd) {
@@ -529,6 +626,7 @@ export function projectScheduleDay(
           scene: latestRun?.scene,
           result: excerptText(latestRun?.result || task.summary || task.result),
           attentionText: excerptText(attentionText, 180) || undefined,
+          ...(obs.lastAudit ? { lastAudit: obs.lastAudit } : {}),
           canEdit: task.status !== "sealed",
           paused,
         });
@@ -555,6 +653,7 @@ export function projectScheduleDay(
           repeat,
           sessionId: primarySession || undefined,
           result: excerptText(task.summary || task.result),
+          ...obs,
           canEdit: task.status !== "sealed",
           paused,
         });
@@ -583,6 +682,7 @@ export function projectScheduleDay(
         attentionText: excerptText(attentionText, 180) || undefined,
         occurrenceCount: interval?.occurrenceCount,
         sampleTimes: interval?.sampleTimes,
+        ...obs,
         canEdit: true,
         paused: false,
       });
@@ -605,6 +705,7 @@ export function projectScheduleDay(
           sessionId: primarySession || undefined,
           occurrenceCount: projected.occurrenceCount,
           sampleTimes: projected.sampleTimes,
+          ...obs,
           canEdit: true,
           paused: false,
         });
@@ -620,9 +721,10 @@ export function projectScheduleDay(
     const template = isChildRun ? allTasksById.get(task!.scheduleTemplateId!) : undefined;
     if (isChildRun && task) emittedChildTaskIds.add(task.id);
     const repeat = template?.schedule?.repeat || task?.schedule?.repeat || null;
-    // 周期任务执行完毕后 armSchedule 会把任务重设为 deferred，此时历史 run 本身已完成。
+    // 旧版周期任务执行完毕后 armSchedule 会把任务重设为 deferred，此时历史 run 本身已完成；
+    // Option B 独立子任务处于 deferred 表示本轮仍在等待外部结果，不能误标为 done。
     const rawRunStatus = isChildRun ? (task?.status || run.status || "done") : (run.status || task?.status || "done");
-    const runStatus = rawRunStatus === "deferred" && run.ended ? "done" : rawRunStatus;
+    const runStatus = !isChildRun && rawRunStatus === "deferred" && run.ended ? "done" : rawRunStatus;
     const attentionText = task?.status === "approval" ? task.approval : task?.status === "waiting" ? task.waiting : undefined;
     const title = isChildRun
       ? (template ? taskTitleOf(template) : task?.templateTitle || (task ? taskTitleOf(task) : excerptText(run.wake?.text, 80) || "定时会话记录"))

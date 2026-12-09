@@ -692,3 +692,37 @@ test("a live handoff still fails the whole transfer when the workspace reports s
   await assert.rejects(new TaskHandoffs(w.deps).toCloud("e1", "t1"), /文件过大/);
   assert.equal(w.state.tasks[0].execution.localAgent, true, "超限的在线交接不切换执行权");
 });
+
+test("handoffs reject recurring templates, skip templates in auto takeOver, and preserve future deferred nextCheckAt", async () => {
+  const futureDue = Date.now() + 3600_000;
+
+  // 1. toCloud / toLocal hard-reject recurring templates
+  const wTpl = world();
+  wTpl.task.status = "deferred";
+  wTpl.task.nextCheckAt = futureDue;
+  wTpl.task.schedule = { dueAt: futureDue, repeat: { kind: "interval", everyMinutes: 60 }, request: "每 1 小时 巡检" };
+  await assert.rejects(new TaskHandoffs(wTpl.deps).toCloud("e1", "t1"), /周期定时模板/);
+  wTpl.task.execution.localAgent = false;
+  await assert.rejects(new TaskHandoffs(wTpl.deps).toLocal("e1", "t1"), /周期定时模板/);
+
+  // 2. auto takeOver (clientsGone) skips recurring templates completely without flipping status/execution
+  const wAuto = world({ clientOnline: false });
+  wAuto.task.status = "deferred";
+  wAuto.task.nextCheckAt = futureDue;
+  wAuto.task.schedule = { dueAt: futureDue, repeat: { kind: "interval", everyMinutes: 60 }, request: "每 1 小时 巡检" };
+  await new TaskHandoffs(wAuto.deps).clientsGone("c1", "u1");
+  assert.deepEqual(await wAuto.deps.store.objects("task-handoff"), []);
+  assert.equal(wAuto.task.status, "deferred");
+  assert.equal(wAuto.task.nextCheckAt, futureDue);
+  assert.equal(wAuto.task.execution.localAgent, true);
+
+  // 3. Switching a future deferred one-shot / task_wait task preserves status='deferred' and nextCheckAt (never early-fires)
+  const wDef = world();
+  wDef.task.status = "deferred";
+  wDef.task.nextCheckAt = futureDue;
+  wDef.task.schedule = { dueAt: futureDue, request: "明天巡检" };
+  await new TaskHandoffs(wDef.deps).toCloud("e1", "t1");
+  assert.equal(wDef.task.execution.localAgent, false);
+  assert.equal(wDef.task.status, "deferred", "handoff must preserve deferred status for future nextCheckAt");
+  assert.equal(wDef.task.nextCheckAt, futureDue, "handoff must not zero future nextCheckAt");
+});

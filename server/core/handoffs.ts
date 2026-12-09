@@ -25,6 +25,8 @@ import { assert, type Obj } from "./util";
 /** Terminal task states (mirrors employee.ts; declared here so this module stays loadable on its own). */
 const ENDED = new Set(["done", "failed", "stopped", "cancelled", "sealed"]);
 const ended = (status: string) => ENDED.has(status);
+const isScheduleTemplate = (t?: Pick<Task, "schedule" | "scheduleTemplateId"> | null) =>
+  Boolean(t?.schedule?.repeat && !t?.scheduleTemplateId);
 
 const RECORD = "task-handoff";
 const CONFLICT_SUFFIX = ".vega-conflict-";
@@ -348,6 +350,7 @@ export class TaskHandoffs {
       const employee = await this.deps.employeeFor(employeeId);
       const { task, ownerId: profileOwnerId, handoffPolicy } = await this.loadTask(employee, taskId);
       assert(!ended(task.status), "任务已结束，不需要交接");
+      assert(!isScheduleTemplate(task), "周期定时模板由系统调度管理，不能交接执行权；请在「日程表」管理模板");
       assert(!this.running(task), "任务这一轮还在执行；等这一步结束或先停止任务再交接");
       const ownerId = profileOwnerId || task.execution?.ownerId || task.owner?.token || "";
       const cloud = this.deps.cloud(ownerId);
@@ -476,6 +479,7 @@ export class TaskHandoffs {
       const { task, ownerId: profileOwnerId, handoffPolicy } = await this.loadTask(employee, taskId);
       assert((handoffPolicy || {}).enabled !== false, "接力未启用");
       assert(!["done", "sealed"].includes(task.status), "任务已完成或封存，不能交接");
+      assert(!isScheduleTemplate(task), "周期定时模板由系统调度管理，不能交接执行权；请在「日程表」管理模板");
       assert(!task.execution?.localAgent, "任务已经在本机执行");
       assert(!this.running(task) && !employee.busy?.has(taskId), "任务这一轮还在执行；等这一步结束或再交接");
       const ownerId = profileOwnerId || task.execution?.ownerId || task.owner?.token || "";
@@ -819,7 +823,7 @@ export class TaskHandoffs {
       // 默认接管：客户端退出或改到服务端优先后就在云端继续，不需要先配置开关。
       if (policy.auto === false || policy.enabled === false) continue;
       for (const task of state.tasks) {
-        if (ended(task.status) || task.deviceOnly || task.execution?.localAgent !== true || task.execution?.clientId !== clientId) continue;
+        if (ended(task.status) || isScheduleTemplate(task) || task.deviceOnly || task.execution?.localAgent !== true || task.execution?.clientId !== clientId) continue;
         const record = preloaded ? preloaded.recordsByTask.get(task.id) : await this.record(task.id);
         if (record?.where === "cloud") continue;
         try {
@@ -937,11 +941,15 @@ export class TaskHandoffs {
         delete task.workspaceWait;
         delete task.quantumYield;
         delete task.backoffYield;
-        // 只重新排期可自动调度的状态；等用户补充（waiting）不得被交接变成重新开工。
+        // 只重新排期可自动调度的状态；等用户补充（waiting）不得被交接变成重新开工，未到期的定时/task_wait 也须保留原 nextCheckAt。
         if (["queued", "deferred", "recovering"].includes(task.status) && !task.backgroundWait) {
-          task.queueReason = record.where === "cloud" ? "已交接到云端，继续执行" : "已交回本机，继续执行";
-          task.status = "queued";
-          task.nextCheckAt = 0;
+          if (task.status === "deferred" && (task.nextCheckAt || 0) > Date.now()) {
+            task.queueReason = record.where === "cloud" ? "已交接到云端，到期继续执行" : "已交回本机，到期继续执行";
+          } else {
+            task.queueReason = record.where === "cloud" ? "已交接到云端，继续执行" : "已交回本机，继续执行";
+            task.status = "queued";
+            task.nextCheckAt = 0;
+          }
         }
         return s;
       });

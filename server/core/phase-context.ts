@@ -12,6 +12,7 @@ import type { Task } from "./employee";
 import type { Message, Session, Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
+import { formatRepeatLabel, type ScheduleAuditEntry } from "../../shared/schedule-calendar";
 
 export const TASK_BRIEF_KIND = "task_brief";
 export const templateBriefKey = (templateId: string) => `schedule-template:${templateId}`;
@@ -1636,9 +1637,13 @@ export async function inspectTaskContext(
     `状态：${task.status}${task.status === "sealed" && task.sealedFrom ? `（原状态：${task.sealedFrom}）` : ""}`,
   ];
   if (isTemplate) {
-    meta.push(`类型：定时任务模板${task.schedule?.dueAt ? `（下次触发：${beijingDateTime(task.schedule.dueAt)}）` : ""}`);
+    meta.push(`类型：定时任务模板${task.schedule?.dueAt ? `（模板下次周期触发：${beijingDateTime(task.schedule.dueAt)}）` : ""}`);
   } else if (task.scheduleTemplateId) {
-    meta.push(`所属定时模板：${task.scheduleTemplateId}${typeof task.runSeq === "number" ? `（第 #${task.runSeq} 次执行${task.silent ? " · 静默无异常" : ""}）` : ""}`);
+    const childWaitNote =
+      task.status === "deferred" && typeof task.nextCheckAt === "number" && task.nextCheckAt > 0
+        ? ` · 本轮等待外部结果（预计复查 ${beijingDateTime(task.nextCheckAt)}，不影响模板周期）`
+        : "";
+    meta.push(`所属定时模板：${task.scheduleTemplateId}${typeof task.runSeq === "number" ? `（第 #${task.runSeq} 次执行${task.silent ? " · 静默无异常" : ""}${childWaitNote}）` : ""}`);
   }
   if (task.title) meta.push(`标题：${oneLine(task.title, 80, redact)}`);
   if (task.chainId) meta.push(`任务链：${task.chainId}${task.chainSeq ? ` #${task.chainSeq}` : ""}${task.chainTitle ? `（${oneLine(task.chainTitle, 60, redact)}）` : ""}`);
@@ -1649,14 +1654,41 @@ export async function inspectTaskContext(
   if (isTemplate) {
     const infoLines: string[] = [];
     if (task.schedule?.request) infoLines.push(`定时规则：${oneLine(task.schedule.request, 200, redact)}`);
+    if (task.schedule?.dueAt && !["done", "failed", "stopped", "cancelled", "sealed"].includes(task.status)) {
+      infoLines.push(`模板下次周期触发（系统调度）：${beijingDateTime(task.schedule.dueAt)}`);
+    }
     if (templateStats) {
       infoLines.push(
-        `累计执行：${Number(templateStats.totalRuns || 0)} 次（交付 ${Number(templateStats.deliveredRuns || 0)} / 静默 ${Number(templateStats.silentRuns || 0)} / 失败 ${Number(templateStats.failedRuns || 0)}）` +
-          (templateStats.activeRunId ? `；当前活跃执行：${templateStats.activeRunId} (${templateStats.activeRunStatus || "running"})` : ""),
+        `累计执行：${Number(templateStats.totalRuns || 0)} 次（交付 ${Number(templateStats.deliveredRuns || 0)} / 静默 ${Number(templateStats.silentRuns || 0)} / 失败 ${Number(templateStats.failedRuns || 0)}）`,
       );
+      if (templateStats.activeRunId) {
+        if (templateStats.activeRunStatus === "deferred") {
+          const nextCheck = typeof (templateStats as any).activeRunNextCheckAt === "number" && (templateStats as any).activeRunNextCheckAt > 0
+            ? beijingDateTime((templateStats as any).activeRunNextCheckAt)
+            : "待定";
+          const waitCount = typeof (templateStats as any).activeRunWaitCount === "number" ? `，已等待 ${(templateStats as any).activeRunWaitCount} 次` : "";
+          const handoffNote = (templateStats as any).activeRunHandoffPending ? "，将在下周期边界自动交接" : "";
+          const cp = (templateStats as any).activeRunCheckpoint ? `；恢复点：${oneLine(String((templateStats as any).activeRunCheckpoint), 120, redact)}` : "";
+          infoLines.push(`当前进行中子执行（等待外部结果，不影响模板周期）：${templateStats.activeRunId}（预计复查：${nextCheck}${waitCount}${handoffNote}${cp}）`);
+        } else {
+          infoLines.push(`当前进行中子执行：${templateStats.activeRunId} (${templateStats.activeRunStatus || "running"})`);
+        }
+      }
     }
     if (Array.isArray((task as any).scheduleSupplements) && (task as any).scheduleSupplements.length) {
       infoLines.push(`长期补充要求：\n${((task as any).scheduleSupplements as string[]).map((s, i) => `${i + 1}. ${oneLine(s, 300, redact)}`).join("\n")}`);
+    }
+    const auditEntries = Array.isArray((task as any).scheduleAudit) ? ((task as any).scheduleAudit as ScheduleAuditEntry[]).slice(-8) : [];
+    if (auditEntries.length) {
+      const auditLines = auditEntries.map((entry) => {
+        const who = entry.actorName || entry.actorId || entry.source;
+        const beforeRep = entry.before?.repeat ? formatRepeatLabel(entry.before.repeat) : "";
+        const afterRep = entry.after?.repeat ? formatRepeatLabel(entry.after.repeat) : "";
+        const change = beforeRep && afterRep && beforeRep !== afterRep ? ` [${beforeRep} → ${afterRep}]` : afterRep ? ` [${afterRep}]` : "";
+        const note = entry.note ? `：${oneLine(entry.note, 140, redact)}` : "";
+        return `- ${beijingDateTime(entry.at)} (${entry.source}/${entry.action} · ${who})${change}${note}`;
+      });
+      infoLines.push(`定时规则变更记录（最近 ${auditEntries.length} 条）：\n${auditLines.join("\n")}`);
     }
     if (infoLines.length) parts.push(`### 定时模板概览\n${infoLines.join("\n")}`);
     if (childRuns.length) {

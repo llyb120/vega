@@ -6,6 +6,8 @@ import PreviewCard from "./PreviewCard.vue";
 import MessageText from "./MessageText.vue";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
+import { exportResult } from "./export-result.js";
+import { formatChunkLoadError } from "./chunk-recovery.js";
 
 const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean });
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref(""), exportWrap = ref(null);
@@ -40,10 +42,9 @@ async function runExport(format) {
   exporting.value = true;
   error.value = "";
   try {
-    const { exportResult } = await import("./export-result.js");
     await exportResult(format, { title: exportTitleOf(props.output.label, "步骤产物"), markdown: props.output.text, archiveBase: props.archiveBase });
     exportOpen.value = false;
-  } catch (e) { error.value = e.message || String(e); }
+  } catch (e) { error.value = formatChunkLoadError(e); }
   finally { exporting.value = false; }
 }
 async function runPreview() {

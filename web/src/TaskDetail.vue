@@ -18,6 +18,8 @@ import {
   isScheduleRun,
   isScheduleTemplate,
   planProgress,
+  scheduleAuditActionLabel,
+  scheduleAuditSourceLabel,
   scheduleRunStatusLabel,
   scheduleRunStatusTone,
   scheduleTemplateStatusLabel,
@@ -27,6 +29,8 @@ import {
 } from "./task-status";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
+import { exportResult } from "./export-result.js";
+import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
 const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
@@ -218,6 +222,86 @@ const templatePaused = computed(() => isTemplate.value && props.task.status === 
 const activeChildId = computed(() => props.activeScheduleRun?.id || props.task?.scheduleStats?.activeRunId || "");
 const activeChildStatus = computed(() => props.activeScheduleRun?.status || props.task?.scheduleStats?.activeRunStatus || "");
 const hasActiveChild = computed(() => Boolean(activeChildId.value && activeChildStatus.value && !isEnded(activeChildStatus.value)));
+const activeChildDeferred = computed(() => hasActiveChild.value && activeChildStatus.value === "deferred");
+const activeChildNextCheckAt = computed(() => {
+  const raw = props.activeScheduleRun?.nextCheckAt || props.task?.scheduleStats?.activeRunNextCheckAt || 0;
+  return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : 0;
+});
+const activeChildWaitCount = computed(() => {
+  const raw = props.activeScheduleRun?.waitCount ?? props.task?.scheduleStats?.activeRunWaitCount ?? 0;
+  return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : 0;
+});
+const activeChildHandoffPending = computed(() =>
+  Boolean(props.activeScheduleRun?.waitYieldToNextCycle || props.task?.scheduleStats?.activeRunHandoffPending),
+);
+const activeChildCheckpoint = computed(() => {
+  const raw = String(props.activeScheduleRun?.checkpoint || props.task?.scheduleStats?.activeRunCheckpoint || "").replace(/\s+/g, " ").trim();
+  if (!raw) return "";
+  return raw.length > 120 ? raw.slice(0, 119) + "…" : raw;
+});
+const childNextCheckAt = computed(() => {
+  const raw = props.task?.nextCheckAt || 0;
+  return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : 0;
+});
+const childWaitCount = computed(() => {
+  const raw = props.task?.waitCount || 0;
+  return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : 0;
+});
+const scheduleAuditRows = computed(() =>
+  Array.isArray(props.task?.scheduleAudit) ? [...props.task.scheduleAudit].reverse() : [],
+);
+function auditStatusLabel(status, recurring) {
+  if (!status) return "";
+  if (recurring && status === "deferred") return "待触发";
+  if (recurring && status === "stopped") return "已暂停";
+  return taskLabel(status);
+}
+function formatAuditSide(side, recurring) {
+  if (!side) return "";
+  const parts = [];
+  if ("repeat" in side) {
+    parts.push(side.repeat ? formatRepeatLabel(side.repeat) : "仅一次");
+  }
+  if (side.dueAt && (!side.repeat || !parts.length)) {
+    parts.push(formatBeijing(side.dueAt));
+  }
+  if (!parts.length && side.status) {
+    parts.push(auditStatusLabel(side.status, recurring));
+  }
+  return parts.join(" · ");
+}
+function formatAuditTransition(entry) {
+  if (!entry) return "";
+  const recurring = Boolean(entry.before?.repeat || entry.after?.repeat || isTemplate.value);
+  const beforeHasRepeat = Boolean(entry.before && "repeat" in entry.before);
+  const afterHasRepeat = Boolean(entry.after && "repeat" in entry.after);
+  if (beforeHasRepeat || afterHasRepeat) {
+    const bRep = beforeHasRepeat ? (entry.before.repeat ? formatRepeatLabel(entry.before.repeat) : "仅一次") : "";
+    const aRep = afterHasRepeat ? (entry.after.repeat ? formatRepeatLabel(entry.after.repeat) : "仅一次") : "";
+    if (bRep && aRep && bRep !== aRep) return `${bRep} → ${aRep}`;
+    if (bRep && aRep && bRep === aRep) {
+      if (entry.before?.dueAt && entry.after?.dueAt && entry.before.dueAt !== entry.after.dueAt) {
+        return `${aRep}（${formatBeijing(entry.before.dueAt)} → ${formatBeijing(entry.after.dueAt)}）`;
+      }
+      if (entry.before?.status && entry.after?.status && entry.before.status !== entry.after.status) {
+        return `${auditStatusLabel(entry.before.status, recurring)} → ${auditStatusLabel(entry.after.status, recurring)}`;
+      }
+      return aRep;
+    }
+    if (!bRep && aRep) return aRep;
+    if (bRep && !aRep) return `${bRep} → 无`;
+  }
+  if (entry.before?.dueAt && entry.after?.dueAt && entry.before.dueAt !== entry.after.dueAt) {
+    return `${formatBeijing(entry.before.dueAt)} → ${formatBeijing(entry.after.dueAt)}`;
+  }
+  if (entry.before?.status && entry.after?.status && entry.before.status !== entry.after.status) {
+    return `${auditStatusLabel(entry.before.status, recurring)} → ${auditStatusLabel(entry.after.status, recurring)}`;
+  }
+  const bText = formatAuditSide(entry.before, recurring);
+  const aText = formatAuditSide(entry.after, recurring);
+  if (bText && aText && bText !== aText) return `${bText} → ${aText}`;
+  return aText || bText || "";
+}
 const canControlSchedule = computed(() =>
   isTemplate.value &&
   !props.readonly &&
@@ -289,11 +373,10 @@ async function runExport(format) {
   exporting.value = true;
   exportError.value = "";
   try {
-    const { exportResult } = await import("./export-result.js");
     await exportResult(format, { title: exportTitleOf(props.task.title || props.task.text), request: props.task.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
     exportOpen.value = false;
   } catch (error) {
-    exportError.value = error?.message || String(error);
+    exportError.value = formatChunkLoadError(error);
   } finally {
     exporting.value = false;
   }
@@ -429,6 +512,19 @@ async function runScheduleAction(action) {
       </div>
     </header>
 
+    <section v-if="isChildRun && task.status === 'deferred'" class="schedule-child-wait" role="status" aria-label="本轮异步等待状态">
+      <div class="child-wait-head">
+        <Icon name="clock" :size="14" />
+        <strong>本轮等待外部结果</strong>
+        <span v-if="childWaitCount" class="crumb-pill">第 {{ childWaitCount }} 次等待</span>
+        <span v-if="task.waitYieldToNextCycle" class="crumb-pill handoff">触及周期边界 · 将交接至下轮</span>
+      </div>
+      <p v-if="childNextCheckAt" class="child-wait-meta">
+        {{ task.waitYieldToNextCycle ? "预计周期边界交接：" : "预计复查时间：" }}{{ formatBeijing(childNextCheckAt) }}
+      </p>
+      <p class="child-wait-hint">仅影响本次执行，不改动模板周期。</p>
+    </section>
+
     <section v-if="isTemplate" class="schedule-template-panel" aria-label="定时规则控制">
       <div class="schedule-meta-grid">
         <div class="schedule-meta-cell">
@@ -436,11 +532,12 @@ async function runScheduleAction(action) {
           <strong class="meta-v"><Icon name="repeat" :size="13" />{{ repeatRuleLabel }}</strong>
         </div>
         <div class="schedule-meta-cell">
-          <span class="meta-k">下次触发</span>
+          <span class="meta-k">下次周期触发（系统调度）</span>
           <strong class="meta-v">
             <Icon name="clock" :size="13" />
             <template v-if="task.status === 'deferred' && task.schedule?.dueAt">{{ formatBeijing(task.schedule.dueAt) }}</template>
             <template v-else-if="templatePaused">已暂停</template>
+            <template v-else-if="task.status === 'deferred'">待本轮收口</template>
             <template v-else>{{ taskLabel(task.status) }}</template>
           </strong>
         </div>
@@ -451,7 +548,27 @@ async function runScheduleAction(action) {
       </div>
 
       <button
-        v-if="hasActiveChild"
+        v-if="activeChildDeferred"
+        type="button"
+        class="schedule-active-banner deferred"
+        @click="emit('select-task', activeChildId)"
+      >
+        <span class="banner-main">
+          <span class="banner-head">
+            <Icon name="clock" :size="14" />
+            <strong>本轮等待外部结果（不影响模板周期）</strong>
+            <span v-if="activeChildWaitCount" class="banner-pill">第 {{ activeChildWaitCount }} 次等待</span>
+            <span v-if="activeChildHandoffPending" class="banner-pill handoff">触及周期边界 · 将交接至下轮</span>
+          </span>
+          <span v-if="activeChildNextCheckAt" class="banner-meta">
+            {{ activeChildHandoffPending ? "预计交接时刻：" : "预计复查时间：" }}{{ formatBeijing(activeChildNextCheckAt) }}
+          </span>
+          <span v-if="activeChildCheckpoint" class="banner-checkpoint">恢复点：{{ activeChildCheckpoint }}</span>
+        </span>
+        <span class="banner-link">查看本次运行<Icon name="right" :size="13" /></span>
+      </button>
+      <button
+        v-else-if="hasActiveChild"
         type="button"
         class="schedule-active-banner"
         :class="taskTone(activeChildStatus)"
@@ -466,6 +583,22 @@ async function runScheduleAction(action) {
         <summary>已生效的长期补充指令（{{ task.scheduleSupplements.length }} 条，后续每次触发自动继承）</summary>
         <ol>
           <li v-for="(item, idx) in task.scheduleSupplements" :key="idx">{{ item }}</li>
+        </ol>
+      </details>
+
+      <details v-if="scheduleAuditRows.length" class="schedule-audit">
+        <summary>定时规则变更记录（{{ scheduleAuditRows.length }} 条）</summary>
+        <ol class="schedule-audit-list">
+          <li v-for="(entry, idx) in scheduleAuditRows" :key="`${entry.at || 0}:${entry.action || ''}:${idx}`" class="schedule-audit-item">
+            <div class="audit-row-top">
+              <time class="audit-time">{{ formatBeijing(entry.at) }}</time>
+              <span class="audit-badge action" :class="{ blocked: entry.action === 'chat_overwrite_blocked' }">{{ scheduleAuditActionLabel(entry.action) }}</span>
+              <span class="audit-badge source">{{ scheduleAuditSourceLabel(entry.source) }}</span>
+              <span v-if="entry.actorName || entry.actorId" class="audit-actor">{{ entry.actorName || entry.actorId }}</span>
+            </div>
+            <p v-if="formatAuditTransition(entry)" class="audit-diff">{{ formatAuditTransition(entry) }}</p>
+            <p v-if="entry.note" class="audit-note">{{ entry.note }}</p>
+          </li>
         </ol>
       </details>
 
@@ -608,18 +741,37 @@ async function runScheduleAction(action) {
       </div>
     </section>
 
+    <section v-if="!isTemplate && scheduleAuditRows.length" class="detail-section">
+      <details class="schedule-audit">
+        <summary>定时规则变更记录（{{ scheduleAuditRows.length }} 条）</summary>
+        <ol class="schedule-audit-list">
+          <li v-for="(entry, idx) in scheduleAuditRows" :key="`${entry.at || 0}:${entry.action || ''}:${idx}`" class="schedule-audit-item">
+            <div class="audit-row-top">
+              <time class="audit-time">{{ formatBeijing(entry.at) }}</time>
+              <span class="audit-badge action" :class="{ blocked: entry.action === 'chat_overwrite_blocked' }">{{ scheduleAuditActionLabel(entry.action) }}</span>
+              <span class="audit-badge source">{{ scheduleAuditSourceLabel(entry.source) }}</span>
+              <span v-if="entry.actorName || entry.actorId" class="audit-actor">{{ entry.actorName || entry.actorId }}</span>
+            </div>
+            <p v-if="formatAuditTransition(entry)" class="audit-diff">{{ formatAuditTransition(entry) }}</p>
+            <p v-if="entry.note" class="audit-note">{{ entry.note }}</p>
+          </li>
+        </ol>
+      </details>
+    </section>
+
     <section v-if="task.recovery?.attempts || task.checkpoint" class="detail-section meta-list">
       <p v-if="task.recovery?.attempts"><Icon name="refresh" :size="14" />自动恢复 {{ task.recovery.attempts }} 次 · {{ task.recovery.reason }}</p>
       <p v-if="task.checkpoint"><Icon name="clock" :size="14" />恢复点：{{ task.checkpoint }}</p>
     </section>
     <p v-if="isChildRun && task.silent && task.status === 'done' && !task.result && !task.deliverableFiles?.length && !task.preview" class="detail-note silent-run-note"><Icon name="eye-off" :size="14" />本次定时巡检未发现需要汇报的变更（静默结束）。可点击下方「执行记录」核查具体检查步骤。</p>
-    <p v-else-if="!isTemplate && !task.result && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
+    <p v-else-if="!isTemplate && !(isChildRun && task.status === 'deferred') && !task.result && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
 
     <footer class="detail-foot">
       <button v-if="task.workSession" type="button" @click="emit('inspect', task.workSession)"><Icon name="code" :size="15" />{{ isTemplate ? '历史执行记录' : '执行记录' }}</button>
       <button v-if="task.computerSession" type="button" @click="emit('inspect', task.computerSession)"><Icon name="globe" :size="15" />浏览器记录</button>
       <span class="spacer"></span>
       <span v-if="isTemplate && task.status === 'deferred'" class="hint">每次到点都会创建独立执行记录，历史上下文互不干扰。</span>
+      <span v-else-if="isChildRun && task.status === 'deferred'" class="hint">仅影响本次执行，不改动模板周期；无需在此等待，热心市民会按恢复点继续检查。</span>
       <span v-else-if="task.status === 'deferred'" class="hint">无需在此等待，热心市民会按恢复点继续检查。</span>
       <template v-if="!readonly">
         <button v-if="!ended || (isTemplate && hasActiveChild)" type="button" :disabled="busy" @click="run('stop')"><Icon name="stop" :size="14" />{{ isTemplate ? (hasActiveChild ? '停止定时与当前执行' : '停止定时') : '停止任务' }}</button>
@@ -720,10 +872,34 @@ async function runScheduleAction(action) {
 .schedule-meta-cell .meta-v { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .schedule-active-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; height: auto; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border)); border-radius: var(--r-md); background: var(--accent-softer); color: var(--text); font-size: 12px; font-weight: 500; text-align: left; }
 .schedule-active-banner.warn { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
-.schedule-active-banner .banner-link { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; color: var(--accent-text); font-weight: 600; }
-.schedule-supplements { font-size: 12px; color: var(--text-2); }
-.schedule-supplements summary { cursor: pointer; color: var(--muted); }
+.schedule-active-banner.deferred { align-items: flex-start; border-color: var(--border-strong); background: var(--surface); color: var(--text); }
+.schedule-active-banner .banner-main { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.schedule-active-banner .banner-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text); }
+.schedule-active-banner .banner-head strong { font-weight: 600; }
+.schedule-active-banner .banner-pill { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.schedule-active-banner .banner-pill.handoff, .crumb-pill.handoff { background: var(--warn-soft); color: var(--warn); }
+.schedule-active-banner .banner-meta { color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.schedule-active-banner .banner-checkpoint { color: var(--muted); font-size: 11.5px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
+.schedule-active-banner .banner-link { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; color: var(--accent-text); font-weight: 600; flex: none; }
+.schedule-child-wait { display: grid; gap: 5px; padding: 10px 14px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface-2); font-size: 12px; }
+.child-wait-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text); }
+.child-wait-head strong { font-weight: 600; }
+.child-wait-meta { margin: 0; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.child-wait-hint { margin: 0; color: var(--muted); font-size: 11.5px; }
+.schedule-supplements, .schedule-audit { font-size: 12px; color: var(--text-2); }
+.schedule-supplements summary, .schedule-audit summary { cursor: pointer; color: var(--muted); }
 .schedule-supplements ol { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+.schedule-audit-list { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.schedule-audit-item { display: grid; gap: 3px; padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
+.audit-row-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; }
+.audit-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.audit-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 500; }
+.audit-badge.action { background: var(--accent-soft); color: var(--accent-text); }
+.audit-badge.action.blocked { background: var(--warn-soft); color: var(--warn); }
+.audit-badge.source { background: var(--surface-3); color: var(--text-2); }
+.audit-actor { color: var(--muted); font-size: 11px; }
+.audit-diff { margin: 0; color: var(--text); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.audit-note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 .schedule-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--border); }
 .schedule-err { margin: 0; color: var(--danger); font-size: 12px; }
 .silent-run-note { padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--r-md); background: var(--surface-2); }

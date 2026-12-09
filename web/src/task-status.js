@@ -66,6 +66,7 @@ export function scheduleTemplateStatusLabel(task, activeRun) {
     if (needsAttention(activeStatus)) return taskLabel(activeStatus);
     if (isRunningTask(activeStatus)) return "执行中";
     if (activeStatus === "queued") return "准备执行";
+    if (activeStatus === "deferred") return "本轮等待外部结果";
   }
   if (task?.status === "deferred") return "待触发";
   if (task?.status === "stopped") return "已暂停";
@@ -105,3 +106,28 @@ export function formatScheduleStatsSummary(stats) {
   }
   return parts.join(" · ");
 }
+
+export const SCHEDULE_AUDIT_SOURCE_LABELS = {
+  ui_schedule: "日程表",
+  ui_control: "任务操作",
+  chat_intake: "对话识别",
+  model_chat: "对话工具",
+  model_task: "任务工具",
+  system: "系统调度",
+};
+
+export const SCHEDULE_AUDIT_ACTION_LABELS = {
+  create: "创建规则",
+  update_rule: "修改规则",
+  pause: "暂停定时",
+  resume: "恢复定时",
+  reschedule: "调整时间",
+  supplement: "补充指令",
+  run_now: "立即触发",
+  chat_overwrite_blocked: "拦截对话覆盖",
+  exhausted: "周期结束",
+  wake_skip: "唤醒顺延",
+};
+
+export const scheduleAuditSourceLabel = (source) => SCHEDULE_AUDIT_SOURCE_LABELS[source] || source || "未知来源";
+export const scheduleAuditActionLabel = (action) => SCHEDULE_AUDIT_ACTION_LABELS[action] || action || "变更";

@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { beijingDateTime, beijingParts, beijingTimestamp } from "../../shared/time";
 import {
+  formatRepeatLabel,
   MAX_SCHEDULE_INTERVAL_MINUTES,
   MIN_SCHEDULE_INTERVAL_MINUTES,
   nextRepeatDue,
@@ -132,7 +133,11 @@ const PART = "(凌晨|早上|上午|中午|下午|晚上)";
 const HM = "(\\d{1,2})\\s*(?:[:：点时])\\s*(\\d{1,2})?";
 const EMBEDDED_RE = /（[^（）\n]*）|\([^()\n]*\)|「[^「」\n]*」|『[^『』\n]*』|“[^“”\n]*”|"[^"\n]*"|‘[^‘’\n]*’|'[^'\n]*'|`[^`\n]*`/g;
 const NEGATION_RE = /不要每|别再每|不用每|取消每|不再每/;
-const BAD_BEFORE_RE = /(?:不要|别再|不用|无需|不必|取消|停止|不再|非|不是|如|例如|比如|类似|包括|包含|所谓|写明|关于|查清|查询|了解|统计|说明|规则|额度|上限|周期|频率|支持|是否)\s*[：:是为]?\s*$/;
+const QUESTION_CLAUSE_RE =
+  /(?:为什么|为何|咋回事|怎么会|怎么变成|怎么还是|凭什么|难道|是不是)|(?:吗|呢)\s*[？?]?$|[？?]\s*$/;
+const META_BEFORE_RE =
+  /(?:目前|原本|原来|之前|以前|现在(?:是|变成|改成)|这个定时|该定时|这条定时|定时规则|为什么|为何|咋回事|怎么会|怎么变成|怎么还是|凭什么|难道|是不是)/;
+const BAD_BEFORE_RE = /(?:不要|别再|不用|无需|不必|取消|停止|不再|非|不是|如|例如|比如|类似|包括|包含|所谓|写明|关于|查清|查询|了解|统计|说明|规则|额度|上限|周期|频率|支持|是否|改成|改为|调整为|修改为|换成)\s*[：:是为]?\s*$/;
 const BAD_AFTER_RE = /^\s*(?:的|内|里|中|间|制|档|配额|额度|上限|下限|限制|限额|限流|次数|条|个|元|美元|美金|积分|tokens?|prompts?|requests?|rpm|tpm|qps|失败|报错|异常|超时|过期|刷新|重置|清零|扣费|计费|结算|发放|变化|变动|波动|涨|跌|触发|产生|生成|出现|发布|上线|截止|前|之前|以前|以内)/i;
 const STRUCTURED_BRIEF_RE = /(?:^|\s)[1-9][.、）)]\s*[\s\S]*?(?:^|\s)[2-9][.、）)]/;
 
@@ -153,7 +158,14 @@ function finish(source: string, masked: string, match: RegExpMatchArray, schedul
   const relEnd = masked.slice(index + phrase.length).search(/[。！？；;\n]/);
   const end = relEnd < 0 ? masked.length : index + phrase.length + relEnd;
   const before = masked.slice(start, index), after = masked.slice(index + phrase.length, end), clause = masked.slice(start, end);
-  if (BAD_BEFORE_RE.test(before) || NEGATION_RE.test(clause) || BAD_AFTER_RE.test(after)) return;
+  if (
+    BAD_BEFORE_RE.test(before) ||
+    META_BEFORE_RE.test(before) ||
+    NEGATION_RE.test(clause) ||
+    QUESTION_CLAUSE_RE.test(clause) ||
+    masked[end] === "？" ||
+    BAD_AFTER_RE.test(after)
+  ) return;
   if (/^\s*次(?:\s*$|\s*[^检查查看汇总提醒看跑执行同步汇报巡检确认盯跟进整理统计通知复查核对更新发拉抓部备清重叫告])/.test(after)) return;
   const short = [...source].length <= 120 && !STRUCTURED_BRIEF_RE.test(source);
   const lead = masked.slice(0, index).trim();
@@ -180,25 +192,47 @@ export function parseExplicitSchedule(text: string, now: number) {
   const masked = maskEmbedded(source);
   if (NEGATION_RE.test(masked)) return;
 
-  const matchers: [RegExp, (m: RegExpMatchArray) => ExplicitSchedule | undefined][] = [
-    [/每隔\s*几\s*分钟|每\s*几\s*分钟/, () => ({ dueAt: now + FEW_MINUTES * MINUTE, repeat: { kind: "interval", everyMinutes: FEW_MINUTES }, request: source })],
-    [/每隔\s*几\s*小时|每\s*几\s*小时/, () => ({ dueAt: now + FEW_HOURS * 60 * MINUTE, repeat: { kind: "interval", everyMinutes: FEW_HOURS * 60 }, request: source })],
-    [/每隔\s*(\d+)\s*分钟|每\s*(\d+)\s*分钟/, (m) => { const n = minutesOf(m[1] || m[2], MIN_SCHEDULE_INTERVAL_MINUTES); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; }],
-    [/每隔\s*(\d+)\s*小时|每\s*(\d+)\s*小时/, (m) => { const n = minutesOf(String(Number(m[1] || m[2]) * 60), MIN_SCHEDULE_INTERVAL_MINUTES); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; }],
-    [/(\d+)\s*分钟(?:后|之后)/, (m) => { const n = minutesOf(m[1]); return n ? { dueAt: now + n * MINUTE, request: source } : undefined; }],
-    [/(\d+)\s*小时(?:后|之后)/, (m) => { const n = minutesOf(String(Number(m[1]) * 60)); return n ? { dueAt: now + n * MINUTE, request: source } : undefined; }],
-    [new RegExp(`每天(?:\\s*${PART})?\\s*${HM}`), (m) => { const at = clock(m[1], m[2], m[3]); if (!at) return; const repeat: Repeat = { kind: "daily", time: at.time }; return { dueAt: nextDue(repeat, now), repeat, request: source }; }],
-    [new RegExp(`每\\s*(?:周|星期)([一二三四五六日天])(?:\\s*${PART})?(?:\\s*${HM})?`), (m) => { const day = WEEKDAY.indexOf(m[1] === "天" ? "日" : m[1]), at = clock(m[2], m[3], m[4]) || clock("早上", undefined, undefined); if (day < 0 || !at) return; const repeat: Repeat = { kind: "weekly", weekday: day, time: at.time }; return { dueAt: nextDue(repeat, now), repeat, request: source }; }],
-    [new RegExp(`(今天|明天|后天)(?:\\s*${PART})?(?:\\s*${HM})?`), (m) => { const at = clock(m[2], m[3], m[4]); if (!at) return; const p = beijingParts(now), shift = m[1] === "今天" ? 0 : m[1] === "明天" ? 1 : 2, dueAt = beijingTimestamp(p.year, p.month, p.day + shift, at.hour, at.minute); return dueAt > now ? { dueAt, request: source } : undefined; }],
-    [new RegExp(`(?:周|星期)([一二三四五六日天])(?:\\s*${PART})?(?:\\s*${HM})?`), (m) => { const day = WEEKDAY.indexOf(m[1] === "天" ? "日" : m[1]), at = clock(m[2], m[3], m[4]) || clock("早上", undefined, undefined); return day >= 0 && at ? { dueAt: nextClock(now, at.hour, at.minute, day), request: source } : undefined; }],
-    [/(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/, (m) => { const dueAt = beijingTimestamp(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])); return Number.isFinite(dueAt) && beijingDateTime(dueAt) === m[0] && dueAt > now ? { dueAt, request: source } : undefined; }],
+  type MatcherEntry = {
+    re: RegExp;
+    build: (m: RegExpMatchArray) => ExplicitSchedule | undefined;
+    isForbiddenShortInterval?: (m: RegExpMatchArray) => boolean;
+  };
+  const matchers: MatcherEntry[] = [
+    { re: /每隔\s*几\s*分钟|每\s*几\s*分钟/g, build: () => ({ dueAt: now + FEW_MINUTES * MINUTE, repeat: { kind: "interval", everyMinutes: FEW_MINUTES }, request: source }) },
+    { re: /每隔\s*几\s*小时|每\s*几\s*小时/g, build: () => ({ dueAt: now + FEW_HOURS * 60 * MINUTE, repeat: { kind: "interval", everyMinutes: FEW_HOURS * 60 }, request: source }) },
+    {
+      re: /每隔\s*(\d+)\s*分钟|每\s*(\d+)\s*分钟/g,
+      build: (m) => { const n = minutesOf(m[1] || m[2], MIN_SCHEDULE_INTERVAL_MINUTES); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; },
+      isForbiddenShortInterval: (m) => { const n = Number(m[1] || m[2]); return Number.isInteger(n) && n >= 0 && n < MIN_SCHEDULE_INTERVAL_MINUTES; },
+    },
+    { re: /每隔\s*(\d+)\s*小时|每\s*(\d+)\s*小时/g, build: (m) => { const n = minutesOf(String(Number(m[1] || m[2]) * 60), MIN_SCHEDULE_INTERVAL_MINUTES); return n ? { dueAt: now + n * MINUTE, repeat: { kind: "interval", everyMinutes: n }, request: source } : undefined; } },
+    { re: /(\d+)\s*分钟(?:后|之后)/g, build: (m) => { const n = minutesOf(m[1]); return n ? { dueAt: now + n * MINUTE, request: source } : undefined; } },
+    { re: /(\d+)\s*小时(?:后|之后)/g, build: (m) => { const n = minutesOf(String(Number(m[1]) * 60)); return n ? { dueAt: now + n * MINUTE, request: source } : undefined; } },
+    { re: new RegExp(`每天(?:\\s*${PART})?\\s*${HM}`, "g"), build: (m) => { const at = clock(m[1], m[2], m[3]); if (!at) return; const repeat: Repeat = { kind: "daily", time: at.time }; return { dueAt: nextDue(repeat, now), repeat, request: source }; } },
+    { re: new RegExp(`每\\s*(?:周|星期)([一二三四五六日天])(?:\\s*${PART})?(?:\\s*${HM})?`, "g"), build: (m) => { const day = WEEKDAY.indexOf(m[1] === "天" ? "日" : m[1]), at = clock(m[2], m[3], m[4]) || clock("早上", undefined, undefined); if (day < 0 || !at) return; const repeat: Repeat = { kind: "weekly", weekday: day, time: at.time }; return { dueAt: nextDue(repeat, now), repeat, request: source }; } },
+    { re: new RegExp(`(今天|明天|后天)(?:\\s*${PART})?(?:\\s*${HM})?`, "g"), build: (m) => { const at = clock(m[2], m[3], m[4]); if (!at) return; const p = beijingParts(now), shift = m[1] === "今天" ? 0 : m[1] === "明天" ? 1 : 2, dueAt = beijingTimestamp(p.year, p.month, p.day + shift, at.hour, at.minute); return dueAt > now ? { dueAt, request: source } : undefined; } },
+    { re: new RegExp(`(?:周|星期)([一二三四五六日天])(?:\\s*${PART})?(?:\\s*${HM})?`, "g"), build: (m) => { const day = WEEKDAY.indexOf(m[1] === "天" ? "日" : m[1]), at = clock(m[2], m[3], m[4]) || clock("早上", undefined, undefined); return day >= 0 && at ? { dueAt: nextClock(now, at.hour, at.minute, day), request: source } : undefined; } },
+    { re: /(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/g, build: (m) => { const dueAt = beijingTimestamp(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5])); return Number.isFinite(dueAt) && beijingDateTime(dueAt) === m[0] && dueAt > now ? { dueAt, request: source } : undefined; } },
   ];
-  for (const [re, build] of matchers) {
-    const m = masked.match(re);
-    if (!m) continue;
-    const schedule = build(m);
-    if (schedule) return finish(source, masked, m, schedule);
-    return;
+  const candidates: { index: number; priority: number; match: RegExpMatchArray; entry: MatcherEntry }[] = [];
+  for (let priority = 0; priority < matchers.length; priority++) {
+    const entry = matchers[priority];
+    for (const match of masked.matchAll(entry.re)) {
+      if (match.index !== undefined) candidates.push({ index: match.index, priority, match, entry });
+    }
+  }
+  candidates.sort((a, b) => a.index - b.index || a.priority - b.priority);
+  for (const { match, entry } of candidates) {
+    const schedule = entry.build(match);
+    if (schedule) {
+      const parsed = finish(source, masked, match, schedule);
+      if (parsed) return parsed;
+      continue;
+    }
+    // Reject explicitly requested < 10 min intervals instead of silently falling back to a later secondary time mention.
+    if (entry.isForbiddenShortInterval?.(match) && finish(source, masked, match, { dueAt: now, request: source })) {
+      return;
+    }
   }
   return;
 }
@@ -320,6 +354,7 @@ export function scheduleDigest(
       deliveredRuns?: number;
       activeRunId?: string;
       activeRunStatus?: string;
+      activeRunNextCheckAt?: number;
       latestRunId?: string;
       latestRunStatus?: string;
       latestRunSummary?: string;
@@ -335,8 +370,27 @@ export function scheduleDigest(
     repeat: task.schedule!.repeat || null,
     ...(task.schedule?.repeat ? { isScheduleTemplate: true } : {}),
     ...(task.scheduleStats?.totalRuns ? { totalRuns: task.scheduleStats.totalRuns, deliveredRuns: task.scheduleStats.deliveredRuns || 0 } : {}),
-    ...(task.scheduleStats?.activeRunId ? { activeRunId: task.scheduleStats.activeRunId, activeRunStatus: task.scheduleStats.activeRunStatus } : {}),
+    ...(task.scheduleStats?.activeRunId ? {
+      activeRunId: task.scheduleStats.activeRunId,
+      activeRunStatus: task.scheduleStats.activeRunStatus,
+      ...(task.scheduleStats.activeRunNextCheckAt ? { activeRunNextCheckAt: task.scheduleStats.activeRunNextCheckAt } : {}),
+    } : {}),
     ...(task.scheduleStats?.latestRunSummary ? { latestRunSummary: task.scheduleStats.latestRunSummary } : {}),
   }));
-  return `\n[用户点名的定时] ${JSON.stringify(rows)}\n周期定时模板到点由系统自动创建独立的单次执行子任务（全新上下文，共享工作目录与模板长期补充）；一次性定时到点执行原任务。不要新建职责或章程，不要另开相同定时，也不要用定时去扫描仓库、issue 或空闲时找活；修改长期规则、补充分支说明或停止定时请针对定时模板ID操作，查看某次具体执行报告用子任务ID。\n`;
+  return `\n[用户点名的定时] ${JSON.stringify(rows)}\n周期定时模板到点由系统自动创建独立的单次执行子任务（全新上下文，共享工作目录与模板长期补充）；一次性定时到点执行原任务。不要新建职责或章程，不要另开相同定时，也不要用定时去扫描仓库、issue 或空闲时找活；修改触发周期、时段或生效日期请引导用户在「日程表」编辑该定时模板；补充长期执行说明或停止/恢复定时请针对定时模板ID用 employee_task_manage(resume/stop) 操作，查看某次具体执行报告用子任务ID。\n`;
+}
+
+export function formatScheduleConflictNotice(
+  res?: {
+    conflict?: string;
+    taskId?: string;
+    existingRepeat?: Repeat | null;
+    requestedRepeat?: Repeat | null;
+  } | null,
+) {
+  if (res?.conflict !== "existing_recurring_schedule") return "";
+  const existingLabel = res.existingRepeat ? formatRepeatLabel(res.existingRepeat) : "原周期规则";
+  const requestedLabel = res.requestedRepeat ? formatRepeatLabel(res.requestedRepeat) : "";
+  const reqPart = requestedLabel && requestedLabel !== existingLabel ? `（本次消息提到「${requestedLabel}」）` : "";
+  return `\n[定时规则保护] 已存在同名周期定时模板 ${res.taskId || ""}（当前规则：${existingLabel}）${reqPart}；系统已保护该定时规则未被聊天消息静默覆盖或新建重复模板。请明确告知用户现有周期规则未改动；如需调整周期、时段或生效日期，请引导用户前往「日程表」直接编辑该定时模板；如仅需补充长期执行说明或暂停/恢复，请针对该模板 ID 使用 employee_task_manage(resume/stop)，切勿重复派单或声称已修改周期。\n`;
 }

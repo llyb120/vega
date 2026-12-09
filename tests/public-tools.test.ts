@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
-import { Tools } from "../server/core/tools";
+import { Tools, detectPureLongSleepCommand } from "../server/core/tools";
 import {
   ArgumentError, BROWSER_TOOLS, CHROME_TOOL_DEFINITIONS, STANDALONE_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type ToolContext,
 } from "../server/core/public-tools";
@@ -336,4 +336,76 @@ test("memory_propose uses MEMORY_CLAIM_MAX=300, vault_get exposes delivery='file
   assert.match(chatByName.employee_task_create.description, /定时模板/);
   assert.match(chatByName.employee_task_manage.description, /对定时模板调用/);
   assert.match(taskByName.task_reschedule.description, /不改动模板周期/);
+});
+
+test("recurringRun & recurringSpawn tool contexts hide/forbid rescheduling & delayed fan-out; agentChild & pure long bash sleep are blocked", async (t) => {
+  const names = (ctx: ToolContext) => employeeTools(ctx).map((d) => d.name);
+
+  // 1. Recurring run hides task_reschedule, omits runAt/delayMinutes on employee_task_create, and requires dedupeKey
+  const recCtx: ToolContext = { kind: "task", taskId: "child-1", recurringRun: true };
+  const recTools = employeeTools(recCtx);
+  assert.equal(names(recCtx).includes("task_reschedule"), false, "recurringRun must hide task_reschedule");
+  assert.equal(names(recCtx).includes("task_wait"), true, "recurringRun keeps bounded task_wait");
+  const recCreate = recTools.find((d) => d.name === "employee_task_create")!;
+  assert.equal((recCreate.parameters as any).properties.runAt, undefined);
+  assert.equal((recCreate.parameters as any).properties.delayMinutes, undefined);
+  assert.ok((recCreate.parameters as any).required.includes("dedupeKey"));
+  assert.throws(() => toInternal("task_reschedule", { delayMinutes: 1 }, recCtx), ArgumentError);
+  assert.throws(() => toInternal("employee_task_create", { instructions: "loop", dedupeKey: "k1", delayMinutes: 1 }, recCtx), ArgumentError);
+
+  // 2. Recurring spawn (T_spawn) hides both task_reschedule and employee_task_create
+  const spawnCtx: ToolContext = { kind: "task", taskId: "spawn-1", recurringSpawn: true };
+  assert.equal(names(spawnCtx).includes("task_reschedule"), false);
+  assert.equal(names(spawnCtx).includes("employee_task_create"), false);
+  assert.equal(names(spawnCtx).includes("task_wait"), true);
+  assert.throws(() => toInternal("task_reschedule", { delayMinutes: 1 }, spawnCtx), ArgumentError);
+  assert.throws(() => toInternal("employee_task_create", { instructions: "2hop", dedupeKey: "k2" }, spawnCtx), ArgumentError);
+
+  // 3. detectPureLongSleepCommand blocks pure >=30s sleep / infinite sleep loops while allowing short pauses & real commands
+  assert.ok(detectPureLongSleepCommand("sleep 60"));
+  assert.ok(detectPureLongSleepCommand("Start-Sleep -Seconds 45"));
+  assert.ok(detectPureLongSleepCommand("while true; do sleep 10; done"));
+  assert.equal(detectPureLongSleepCommand("sleep 5"), undefined);
+  assert.equal(detectPureLongSleepCommand("npm start & sleep 5 && curl http://localhost:3000/health"), undefined);
+
+  // 4. Runtime Tools.execute guards: agentChild read-only allowlist & task-session pure long sleep rejection
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  let execCalls = 0;
+  const fakeEmployee = {
+    employeeId: "e1",
+    async findTask() { return { id: "t1", status: "running" }; },
+    async execute(_caller: string, a: any) {
+      execCalls++;
+      return { value: { ok: true, action: a.action } };
+    },
+    async control() {
+      execCalls++;
+      return { ok: true };
+    },
+  };
+  const fakeEngine = {
+    store,
+    vault: new Vault(store),
+    mcpFor: () => ({}),
+    localAgents: { list: () => [], active: () => undefined },
+    runStates: new Map(),
+    redactors: new Map(),
+    employeeFor: async () => fakeEmployee,
+  } as any;
+  const cfg = { model: "", provider: {}, scenes: { lightweight: ["p/l"], coding: ["p/c"], computer: [] } } as any;
+
+  const agentSession = await store.newSession({ cwd: process.cwd(), employeeId: "e1", taskId: "t1", agentChild: true, scene: "coding" });
+  const agentTools = await Tools.create(fakeEngine, agentSession, cfg, new AbortController().signal, () => {});
+  const statusOk = await agentTools.execute({ id: "a1", name: "employee_status", arguments: {} }, {} as any);
+  assert.ok(!statusOk.error);
+  assert.equal(execCalls, 1);
+  await assert.rejects(agentTools.execute({ id: "a2", name: "task_reschedule", arguments: { delayMinutes: 1 } }, {} as any), /分身|子代理|只读|禁止/);
+  await assert.rejects(agentTools.execute({ id: "a3", name: "task_wait", arguments: { checkpoint: "wait" } }, {} as any), /分身|子代理|只读|禁止/);
+  await assert.rejects(agentTools.execute({ id: "a4", name: "employee_task_create", arguments: { instructions: "new" } }, {} as any), /分身|子代理|只读|禁止/);
+  assert.equal(execCalls, 1, "agentChild mutations must be rejected before reaching employee.execute");
+
+  const taskSession = await store.newSession({ cwd: process.cwd(), employeeId: "e1", taskId: "t1", scene: "coding" });
+  const taskTools = await Tools.create(fakeEngine, taskSession, cfg, new AbortController().signal, () => {});
+  await assert.rejects(taskTools.execute({ id: "b1", name: "bash", arguments: { command: "sleep 60" } }, {} as any), /sleep|休眠|定时|轮询/i);
 });

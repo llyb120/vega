@@ -490,3 +490,88 @@ test("in-page artifact images and exported/previewed HTML images open lightbox o
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test("exportResult is statically imported to avoid stale dynamic-chunk failures and chunk recovery reloads once cleanly", async () => {
+  for (const file of ["web/src/StepOutput.vue", "web/src/TaskDetail.vue", "web/src/ChatMessage.vue"]) {
+    const source = await readFile(file, "utf8");
+    assert.match(
+      source,
+      /import\s*\{[^}]*\bexportResult\b[^}]*\}\s*from\s*["']\.\/export-result\.js["']/,
+      `${file} should statically import exportResult so exports never fail on stale dynamic chunk hashes`,
+    );
+    assert.doesNotMatch(source, /import\(["']\.\/export-result\.js["']\)/, `${file} must not dynamically import export-result.js`);
+  }
+  const exportSource = await readFile("web/src/export-result.js", "utf8");
+  assert.match(exportSource, /withSuppressedChunkReload\(/, "optional fflate import should suppress full-page reload and fall back to zipStoreSync");
+  const mainSource = await readFile("web/src/main.js", "utf8");
+  assert.match(mainSource, /initChunkRecovery\(\)/, "main.js should register global Vite preload/chunk recovery");
+
+  const {
+    formatChunkLoadError,
+    initChunkRecovery,
+    isChunkLoadError,
+    tryReloadForChunkError,
+    withSuppressedChunkReload,
+  } = await import("../web/src/chunk-recovery.js");
+
+  assert.equal(isChunkLoadError(new TypeError("Failed to fetch dynamically imported module: https://example.com/vega/assets/export-result-B9mWe5w7.js")), true);
+  assert.equal(isChunkLoadError(new Error("Importing a module script failed.")), true);
+  assert.equal(isChunkLoadError(new Error("Unable to preload CSS for /assets/View-abc.css")), true);
+  assert.equal(isChunkLoadError(new Error("普通业务报错")), false);
+  assert.match(formatChunkLoadError(new TypeError("Failed to fetch dynamically imported module: https://x/a.js")), /请刷新页面后重试/);
+  assert.equal(formatChunkLoadError(new Error("权限不足")), "权限不足");
+
+  // Loop-safe one-shot reload with cooldown
+  const mem = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, v); },
+  };
+  let reloads = 0;
+  let now = 100_000;
+  const opts = { storage, reload: () => { reloads++; }, now: () => now, cooldownMs: 15_000 };
+  assert.equal(tryReloadForChunkError(opts), true);
+  assert.equal(reloads, 1);
+  // Rapid retry inside cooldown must NOT loop-reload
+  now += 2_000;
+  assert.equal(tryReloadForChunkError(opts), false);
+  assert.equal(reloads, 1);
+  // After cooldown passes, another stale-chunk error can reload again
+  now += 20_000;
+  assert.equal(tryReloadForChunkError(opts), true);
+  assert.equal(reloads, 2);
+
+  // initChunkRecovery handles vite:preloadError, and respects withSuppressedChunkReload
+  const listeners = new Map<string, Set<(ev: any) => void>>();
+  const fakeTarget = {
+    addEventListener(type: string, fn: (ev: any) => void) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener(type: string, fn: (ev: any) => void) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  const dispatch = (type: string, ev: any) => {
+    for (const fn of listeners.get(type) || []) fn(ev);
+  };
+  now += 20_000;
+  const dispose = initChunkRecovery(fakeTarget, opts);
+  try {
+    // During suppressed optional import (e.g. fflate), must neither reload nor preventDefault
+    let preventedDuringSuppress = false;
+    await withSuppressedChunkReload(async () => {
+      dispatch("vite:preloadError", { preventDefault: () => { preventedDuringSuppress = true; } });
+    });
+    assert.equal(preventedDuringSuppress, false);
+    assert.equal(reloads, 2);
+
+    // Normal vite:preloadError reloads once and calls preventDefault()
+    let preventedNormal = false;
+    dispatch("vite:preloadError", { preventDefault: () => { preventedNormal = true; } });
+    assert.equal(preventedNormal, true);
+    assert.equal(reloads, 3);
+  } finally {
+    dispose();
+  }
+});

@@ -76,6 +76,7 @@ test("task-status helpers accurately distinguish recurring templates, one-shot s
   assert.equal(scheduleTemplateStatusLabel(tpl, null), "待触发");
   assert.equal(scheduleTemplateStatusTone(tpl, null), "info");
   assert.equal(scheduleTemplateStatusLabel(tpl, runningChild), "执行中");
+  assert.equal(scheduleTemplateStatusLabel(tpl, { ...runningChild, status: "deferred" }), "本轮等待外部结果");
   assert.equal(scheduleTemplateStatusLabel({ ...tpl, status: "stopped" }, null), "已暂停");
   assert.equal(scheduleTemplateStatusTone({ ...tpl, status: "stopped" }, null), "neutral");
 
@@ -410,10 +411,12 @@ test("Option B frontend UI wiring covers TaskDetail, ScheduleRunHistory, Employe
   assert(app.includes(":focused-task=\"employeeFocusedTask\"") && app.includes("@edit-schedule=\"editEmployeeSchedule\""));
 
   assert(detail.includes("<ScheduleRunHistory") && detail.includes("schedule-template-panel") && detail.includes("schedule-run-crumb"));
+  assert(detail.includes("下次周期触发（系统调度）") && detail.includes("本轮等待外部结果（不影响模板周期）") && detail.includes("定时规则变更记录"));
   assert(!detail.includes('name="close"'), "TaskDetail must never introduce a conflicting close icon");
   assert(history.includes("/schedules/") && history.includes("/runs?") && history.includes("beforeSeq") && history.includes("foldSilentRuns"));
 
   assert(schedule.includes("partitionScheduleDayItems") && schedule.includes("silent-day-bar"));
+  assert(schedule.includes("agenda-active-wait") && schedule.includes("agenda-audit-hint"));
   assert(schedule.includes("filterScheduleDayItems") && schedule.includes("sortScheduleDayItems") && schedule.includes("day-toolbar"));
   assert(schedule.includes("(!item.repeat && item.taskStatus === 'running')"), "recurring templates stay editable while a child runs");
   assert(schedule.includes("item.templateTaskId") && schedule.includes("查看本次详情") && schedule.includes("管理规则"));
@@ -458,6 +461,10 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
       latestRunStatus: "running",
     },
     scheduleSupplements: ["只汇报 P0/P1 级别异常"],
+    scheduleAudit: [
+      { at: now - 3600_000, source: "ui_schedule", action: "create", actorName: "alice", note: "创建每小时巡检" },
+      { at: now - 1800_000, source: "chat_intake", action: "chat_overwrite_blocked", actorName: "alice", note: "拦截聊天覆盖" },
+    ],
   };
   const activeChild = {
     id: "run-5",
@@ -512,7 +519,7 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
               { id: 'r1', kind: 'run', taskId: 'run-2', templateTaskId: 'tpl-1', runSeq: 2, silent: true, status: 'done', taskStatus: 'done', title: '线上告警巡检', text: '巡检', request: '', at: 1, time: '09:00', dueAt: 1, repeat: tpl.schedule.repeat, canEdit: false, paused: false },
               { id: 'r2', kind: 'run', taskId: 'run-3', templateTaskId: 'tpl-1', runSeq: 3, silent: true, status: 'done', taskStatus: 'done', title: '线上告警巡检', text: '巡检', request: '', at: 2, time: '10:00', dueAt: 2, repeat: tpl.schedule.repeat, canEdit: false, paused: false },
               { id: 'r3', kind: 'run', taskId: 'run-1', templateTaskId: 'tpl-1', runSeq: 1, delivered: true, silent: false, status: 'done', taskStatus: 'done', title: '线上告警巡检', text: '巡检', request: '', at: 3, time: '11:00', dueAt: 3, repeat: tpl.schedule.repeat, result: '发现 P0', canEdit: false, paused: false },
-              { id: 's1', kind: 'scheduled', taskId: 'tpl-1', status: 'deferred', taskStatus: 'running', title: '线上告警巡检', text: '巡检', request: '', at: 4, time: '12:00', dueAt: tpl.schedule.dueAt, repeat: tpl.schedule.repeat, canEdit: true, paused: false },
+              { id: 's1', kind: 'scheduled', taskId: 'tpl-1', status: 'deferred', taskStatus: 'running', title: '线上告警巡检', text: '巡检', request: '', at: 4, time: '12:00', dueAt: tpl.schedule.dueAt, repeat: tpl.schedule.repeat, activeRunId: 'run-5', activeRunStatus: 'deferred', activeRunNextCheckAt: ${now + 300_000}, activeRunWaitCount: 1, activeRunCheckpoint: '等待外部作业 job-5', lastAudit: tpl.scheduleAudit[1], canEdit: true, paused: false },
             ],
           };
         }
@@ -556,6 +563,8 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
         const scheduleCards = tasksHost.querySelectorAll('.schedule-group-card').length;
         const activeChildRows = tasksHost.querySelectorAll('.schedule-active-child').length;
         const hasTemplatePanel = !!tasksHost.querySelector('.schedule-template-panel');
+        const hasAuditDetails = !!tasksHost.querySelector('.schedule-audit');
+        const auditItemCount = tasksHost.querySelectorAll('.schedule-audit-list .schedule-audit-item').length;
         const hasSilentHintBar = !!tasksHost.querySelector('.silent-hint-bar');
         const notableRowCount = tasksHost.querySelectorAll('.run-history .run-row').length;
 
@@ -577,6 +586,8 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
 
         // Verify EmployeeSchedule day silent folding & editable recurring template while running
         const initialAgendaCards = schedHost.querySelectorAll('.agenda-card').length;
+        const hasAgendaActiveWait = !!schedHost.querySelector('.agenda-active-wait');
+        const hasAgendaAuditHint = !!schedHost.querySelector('.agenda-audit-hint');
         const hasDaySilentBar = !!schedHost.querySelector('.silent-day-bar');
         const editBtn = [...schedHost.querySelectorAll('.agenda-actions button')].find((b) => b.textContent.includes('编辑'));
         const editDisabledWhileChildRunning = editBtn ? editBtn.disabled : null;
@@ -658,9 +669,9 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
         const toolbarMobileOverflow = schedHost.querySelector('.day-toolbar').scrollWidth > schedHost.querySelector('.day-toolbar').clientWidth + 1;
 
         document.querySelector('#result').textContent = JSON.stringify({
-          scheduleCards, activeChildRows, hasTemplatePanel, hasSilentHintBar, notableRowCount,
+          scheduleCards, activeChildRows, hasTemplatePanel, hasAuditDetails, auditItemCount, hasSilentHintBar, notableRowCount,
           foldedSilentGroups, expandedSilentRows, hasChildCrumb, crumbText,
-          initialAgendaCards, hasDaySilentBar, editDisabledWhileChildRunning, expandedAgendaCards,
+          initialAgendaCards, hasAgendaActiveWait, hasAgendaAuditHint, hasDaySilentBar, editDisabledWhileChildRunning, expandedAgendaCards,
           sortMenuOpenCount, closedByEscape, closedByOutside, firstTimeDesc, firstRulesFirstKind,
           rulesOnlyCards, slashFocusedSearch, emptyFilteredText, resetAgendaCards,
           formOpenedCleanly, formClosedByEscape, toolbarDesktopOverflow, toolbarMobileOverflow,
@@ -698,6 +709,8 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
     assert.equal(parsed.scheduleCards, 1);
     assert.equal(parsed.activeChildRows, 1);
     assert.equal(parsed.hasTemplatePanel, true);
+    assert.equal(parsed.hasAuditDetails, true);
+    assert.equal(parsed.auditItemCount, 2);
     assert.equal(parsed.hasSilentHintBar, true);
     assert.equal(parsed.notableRowCount, 3); // activeChild (#5) + failed (#4) + delivered (#1)
     assert.equal(parsed.foldedSilentGroups, 1);
@@ -705,6 +718,8 @@ test("EmployeeTasks, TaskDetail, ScheduleRunHistory and EmployeeSchedule render 
     assert.equal(parsed.hasChildCrumb, true);
     assert(parsed.crumbText.includes("#1") && parsed.crumbText.includes("线上告警巡检"));
     assert.equal(parsed.initialAgendaCards, 2); // delivered run + scheduled template (2 silent folded!)
+    assert.equal(parsed.hasAgendaActiveWait, true);
+    assert.equal(parsed.hasAgendaAuditHint, true);
     assert.equal(parsed.hasDaySilentBar, true);
     assert.equal(parsed.editDisabledWhileChildRunning, false);
     assert.equal(parsed.expandedAgendaCards, 4);

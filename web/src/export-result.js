@@ -2,13 +2,19 @@ import { renderMarkdown } from "./markdown.js";
 import { formatBeijing } from "../../shared/time";
 import { canPreviewHtml, exportTitleOf, getPreviewCsrf, setPreviewCsrf } from "./export-meta.js";
 import { ARCHIVED_IMG, buildResultHtmlDocument, escapeXml, previewHtml, submitHtmlPreviewForm } from "./html-preview.js";
+import { withSuppressedChunkReload } from "./chunk-recovery.js";
 
 export { buildResultHtmlDocument, canPreviewHtml, exportTitleOf, previewHtml, setPreviewCsrf, submitHtmlPreviewForm };
 
 let cachedFflate = null;
 async function loadFflate() {
-  if (!cachedFflate) cachedFflate = await import("fflate");
-  return cachedFflate;
+  if (cachedFflate) return cachedFflate;
+  try {
+    cachedFflate = await withSuppressedChunkReload(() => import("fflate"));
+    return cachedFflate;
+  } catch {
+    return null;
+  }
 }
 
 const textEncoder = new TextEncoder();

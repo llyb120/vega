@@ -837,3 +837,45 @@ test("group members drawer scoped CSS never narrows .group-body when .group-pane
     "width cap only targets .group-work child, never .group-body itself",
   );
 });
+
+test("private chat and group chat inject [定时规则保护] on recurring schedule conflicts without overwriting templates", async () => {
+  const { engine, make, close } = await fixture();
+  try {
+    const a = await make("小A", "u1");
+    const emp = await engine.employee.for(a);
+    const chat = await emp.chat("u1");
+
+    // Create owner's private recurring schedule (60m)
+    const privTpl = await emp.createSchedule(
+      { title: "构建巡检", text: "检查构建", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "owner" },
+    );
+
+    // 1. Private chat conflict injects [定时规则保护] into dynamic prompt and leaves template at 60m
+    const seen = script(engine, { [a]: ["已了解，请到日程表编辑。", "群内已创建。", "群内规则受保护，请到日程表编辑。"] });
+    await engine.submitChat(chat.id, { role: "user", text: "请每隔 30 分钟检查构建", actorId: "u1" });
+    await settle(engine);
+    const privTurn = JSON.stringify(seen[0].messages);
+    assert.match(privTurn, /\[定时规则保护\]/);
+    const afterPriv = (await emp.findTask(privTpl.id))!;
+    assert.equal(afterPriv.schedule?.repeat?.kind === "interval" ? afterPriv.schedule.repeat.everyMinutes : 0, 60);
+    assert.equal(afterPriv.scheduleAudit?.at(-1)?.action, "chat_overwrite_blocked");
+
+    // 2. Group chat creates its own group-scoped schedule (isolated from private owner template) and blocks second group overwrite with [定时规则保护]
+    const group = await engine.groups.create(u1, { name: "定时群", users: ["u2"], employees: [a] });
+    await engine.groups.send(u2 as any, group.id, { text: "@小A 每隔 20 分钟检查构建" });
+    await settle(engine);
+    const groupTpl = (await emp.state()).tasks.find((t) => t.group?.groupId === group.id && t.schedule?.repeat);
+    assert.ok(groupTpl, "group schedule created in group scope");
+    assert.equal(groupTpl!.schedule?.byOwner, false);
+    assert.equal((await emp.findTask(privTpl.id))?.schedule?.byOwner, undefined, "guest group schedule must never downgrade private owner template");
+
+    await engine.groups.send(u1, group.id, { text: "@小A 每隔 45 分钟检查构建" });
+    await settle(engine);
+    const groupConflictTurn = JSON.stringify(seen.at(-1)!.messages);
+    assert.match(groupConflictTurn, /\[定时规则保护\]/);
+    const groupTplAfter = (await emp.findTask(groupTpl!.id))!;
+    assert.equal(groupTplAfter.schedule?.repeat?.kind === "interval" ? groupTplAfter.schedule.repeat.everyMinutes : 0, 20);
+    assert.equal(groupTplAfter.scheduleAudit?.at(-1)?.action, "chat_overwrite_blocked");
+  } finally { await close(); }
+});

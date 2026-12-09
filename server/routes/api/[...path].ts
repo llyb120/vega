@@ -980,13 +980,13 @@ export default defineEventHandler(async (event) => {
         }
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以管理定时会话");
         if (path.length === 3 && method === "POST")
-          return await employee.createSchedule(a, { name: user.username });
+          return await employee.createSchedule(a, { token: user.id, name: user.username, actorId: user.id });
         if (path.length === 5 && path[4] === "update" && method === "POST")
-          return await employee.updateSchedule(path[3], a);
+          return await employee.updateSchedule(path[3], a, Date.now(), { source: "ui_schedule", actorId: user.id, actorName: user.username });
         if (path.length === 5 && path[4] === "delete" && method === "POST")
           return await employee.deleteSchedule(path[3]);
         if (path.length === 5 && path[4] === "run" && method === "POST")
-          return await employee.runScheduleNow(path[3]);
+          return await employee.runScheduleNow(path[3], Date.now(), { source: "ui_schedule", actorId: user.id, actorName: user.username });
         check(false, 404, "Schedule route not found");
       }
       if (path[2] === "avatar") {
@@ -1209,7 +1209,7 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "control" && method === "POST") {
         if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
-        return await employee.control(a);
+        return await employee.control(a, undefined, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
       }
       if (path[2] === "transcript" && method === "POST") return await employee.transcript(a.threadId);
       if (path.length === 2 && method === "GET") {
@@ -1262,7 +1262,7 @@ export default defineEventHandler(async (event) => {
         // Same owner-only rule as the vault page: managing an employee does not open its vault.
         if (typeof a.action === "string" && a.action.startsWith("vault_")) check(await canConfigureEmployee(employee, user), 403, "只有创建者可以使用适用于这位热心市民的密码本条目");
         if (a.action === "memory_audit") check(await canConfigureEmployee(employee, user), 403, "只有创建者可以触发记忆审计");
-        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id });
+        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id, actorName: user.username, auditSource: "ui_control" });
         return result.secret ? JSON.parse(result.secret) : result.value;
       }
       check(false, 404, "Employee route not found");
@@ -1822,7 +1822,7 @@ export default defineEventHandler(async (event) => {
             ...v,
           })),
         };
-      if (path[1] === "control") return engine.employee.control(a);
+      if (path[1] === "control") return engine.employee.control(a, undefined, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
       if (path[1] === "takeover") {
         await engine.employee.takeover(a);
         return { ok: true };
@@ -1839,7 +1839,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[1] === "transcript")
         return await engine.employee.transcript(a.threadId);
-      const out = await engine.employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id });
+      const out = await engine.employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id, actorName: user.username, auditSource: "ui_control" });
       return out.secret ? JSON.parse(out.secret) : out.value;
     }
     if (path[0] === "chrome") {

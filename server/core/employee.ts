@@ -78,6 +78,7 @@ import {
   beijingDayRange,
   beijingMonthKey,
   buildMonthGrid,
+  formatRepeatLabel,
   formatScheduleRequest,
   nextRepeatDue,
   parseDateKey,
@@ -85,8 +86,12 @@ import {
   parseTimeKey,
   projectScheduleDay,
   summarizeScheduleRange,
+  type ScheduleAuditAction,
+  type ScheduleAuditEntry,
+  type ScheduleAuditSource,
   type ScheduleRunLike,
 } from "../../shared/schedule-calendar";
+export type { ScheduleAuditAction, ScheduleAuditEntry, ScheduleAuditSource };
 
 export type Execution = Pick<Session, "localAgent" | "localBrowser" | "clientId" | "clientName" | "browserClientId" | "localPlatform" | "ownerId" | "preferredClientId"> & { browserClientName?: string };
 export type Owner = { token: string; name: string };
@@ -128,6 +133,12 @@ export type AcknowledgedGitDivergence = {
   revision: number;
   at: number;
 };
+export type ScheduleAuditActor = {
+  source?: ScheduleAuditSource;
+  actorId?: string;
+  actorName?: string;
+  sessionId?: string;
+};
 export type ScheduleStats = {
   totalRuns: number;
   deliveredRuns: number;
@@ -135,6 +146,10 @@ export type ScheduleStats = {
   failedRuns: number;
   activeRunId?: string;
   activeRunStatus?: string;
+  activeRunNextCheckAt?: number;
+  activeRunCheckpoint?: string;
+  activeRunWaitCount?: number;
+  activeRunHandoffPending?: boolean;
   latestRunId?: string;
   latestRunSeq?: number;
   latestRunAt?: number;
@@ -142,6 +157,8 @@ export type ScheduleStats = {
   latestRunStatus?: string;
   latestRunSilent?: boolean;
   latestRunSummary?: string;
+  latestRunPendingCheckpoint?: string;
+  consecutiveHandoffs?: number;
   latestDeliveredRunId?: string;
   latestDeliveredAt?: number;
   latestDeliveredSummary?: string;
@@ -153,8 +170,16 @@ export type PriorScheduleRunSnapshot = {
   status?: string;
   silent?: boolean;
   summary?: string;
+  cycleHandedOff?: boolean;
+  pendingCheckpoint?: string;
 };
 export const SCHEDULE_SILENT_RUN_RETENTION = 50;
+export const SCHEDULE_AUDIT_MAX = 30;
+export const RECURRING_CHILD_MAX_WAITS = 6;
+export const RECURRING_CHILD_MAX_WAIT_SPAN_MS = 4 * 60 * 60_000;
+export const RECURRING_CHILD_MAX_BG_PARKS = 12;
+export const RECURRING_CHILD_MAX_SPAWNS = 5;
+export const RECURRING_MAX_CONSECUTIVE_HANDOFFS = 2;
 export type Task = Obj & TaskChainFields & {
   id: string;
   title?: string;
@@ -178,12 +203,16 @@ export type Task = Obj & TaskChainFields & {
   scheduleStats?: ScheduleStats;
   /** Bounded standing user supplements persisted on a recurring Schedule Template and inherited by future child runs. */
   scheduleSupplements?: string[];
+  /** Bounded audit history of schedule creation, rule edits, pause/resume, and blocked chat overwrites. */
+  scheduleAudit?: ScheduleAuditEntry[];
   /** Present on per-run child tasks spawned from a recurring Schedule Template. */
   scheduleTemplateId?: string;
   /** 1-based monotonic run sequence number under `scheduleTemplateId`. */
   runSeq?: number;
   /** Scheduled/manual trigger timestamp (ms) for a per-run child task. */
   scheduleFiredAt?: number;
+  /** Snapshot of template.schedule.dueAt known when this recurring child was spawned. */
+  scheduleNextDueAt?: number;
   scheduleTrigger?: "schedule" | "manual" | "queued_catchup";
   /** True when a recurring child run finished cleanly with no delivery (folded in UI/list, no chat spam). */
   silent?: boolean;
@@ -199,6 +228,12 @@ export type Task = Obj & TaskChainFields & {
   priorRun?: PriorScheduleRunSnapshot;
   /** Compact O(1) handoff summary from the previous run (used by prompt & vault credentialScope). */
   priorRunHandoff?: string;
+  /** Template ID when this ordinary task was spawned by a recurring run via employee_task_create. */
+  spawnedFromScheduleTemplateId?: string;
+  /** Spawn depth from a recurring run (1 for direct T_spawn; >=1 cannot re-spawn). */
+  spawnDepth?: number;
+  /** Chaining depth for task-created delayed tasks (depth >=1 cannot create another delayed task). */
+  delayedChainDepth?: number;
   /** 当前这一步还在跑时送到的事件，等这一步结束再吸收。 */
   inbox?: WorkEvent[];
   /** 启动或唤醒这一轮的事件，供事后核对。 */
@@ -209,6 +244,22 @@ export type Task = Obj & TaskChainFields & {
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
   waitStreak?: number;
+  /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
+  waitCount?: number;
+  /** Timestamp (ms) of the first task_wait deferral in this run. */
+  waitFirstAt?: number;
+  /** Distinguishes model task_wait from reschedule on deferred tasks. */
+  deferKind?: "task_wait" | "reschedule";
+  /** True when a recurring child parked cleanly to hand off at the next cycle boundary. */
+  waitYieldToNextCycle?: boolean;
+  /** True when a recurring child was auto-settled at a cycle boundary or wake skip. */
+  cycleHandedOff?: boolean;
+  /** Transient flag indicating whether this cycleHandedOff run carried its checkpoint forward. */
+  handoffCarried?: boolean;
+  /** Monotonic backgroundWait park count on recurring runs / spawned workers. */
+  bgParkCount?: number;
+  /** True when backgroundWait hit RECURRING_CHILD_MAX_BG_PARKS cap (blocks clean memory corroboration). */
+  bgParkCapped?: boolean;
   backgroundWait?: { token: string; session: string; ready?: boolean; steerWake?: boolean };
   /** Set when a long turn yielded its Control Slot at a clean turn boundary under contention. */
   quantumYield?: { at: number; deferOnce?: boolean };
@@ -449,6 +500,114 @@ const isLegacyInFlightCycle = (t: Task): boolean => {
   }
   return false;
 };
+/** True ONLY for model-initiated sleep (task_wait), never for active execution or OS/LLM transient parks. */
+const isModelDeferredChild = (t?: Task | null): boolean =>
+  Boolean(t && t.status === "deferred" && !t.backgroundWait && !t.backoffYield);
+/** True iff task_progress actually completed at least one new step (blocks cosmetic plan wording resets). */
+function planMadeForwardProgress(prev: Obj[] | undefined, next: Obj[] | undefined): boolean {
+  if (!Array.isArray(next) || !next.length) return false;
+  const prevDone = new Set(
+    (prev || []).filter((s) => s?.status === "completed").map((s) => String(s.content || "").trim()),
+  );
+  let nextDoneCount = 0;
+  for (const step of next) {
+    if (step?.status !== "completed") continue;
+    nextDoneCount++;
+    if (!prevDone.has(String(step.content || "").trim())) return true;
+  }
+  return nextDoneCount > prevDone.size;
+}
+/** Cycle-aware wait horizon: prevents both crossing nextDueAt and overnight polling after windowEnd. */
+function computeRecurringWaitDeadline(template: Task | undefined, child: Task, now: number) {
+  const firedAt = child.scheduleFiredAt || child.createdAt || now;
+  const liveDueAt =
+    template && !ended(template.status) && (template.schedule?.dueAt || 0) > 0
+      ? template.schedule!.dueAt
+      : 0;
+  const cycleBoundaryAt =
+    liveDueAt || (child.scheduleNextDueAt && child.scheduleNextDueAt > firedAt ? child.scheduleNextDueAt : 0);
+  const repeat = template?.schedule?.repeat || child.schedule?.repeat;
+  const cadenceCapMs =
+    repeat?.kind === "interval"
+      ? Math.min(
+          RECURRING_CHILD_MAX_WAIT_SPAN_MS,
+          Math.max(repeat.everyMinutes * 60_000, MIN_SCHEDULE_INTERVAL_MINUTES * 60_000),
+        )
+      : RECURRING_CHILD_MAX_WAIT_SPAN_MS;
+  const spanDeadlineAt = firedAt + cadenceCapMs;
+  const hardDeadlineAt = cycleBoundaryAt > 0 ? Math.min(cycleBoundaryAt, spanDeadlineAt) : spanDeadlineAt;
+  const isCycleBoundary = cycleBoundaryAt > 0 && hardDeadlineAt === cycleBoundaryAt;
+  return { hardDeadlineAt, isCycleBoundary, cycleBoundaryAt };
+}
+const NEXT_CYCLE_WAIT_RE =
+  /(?:等待|等|到)(?:下一?(?:次|轮|拍|个周期)|下次|下轮|下拍)(?:巡检|检查|排查|执行|触发|汇总|上报|同步|运行)?|(?:本(?:次|轮|拍)(?:巡检|检查)?(?:已结束|完成|无异常|无需交付|正常).*?(?:等待|下次|下轮|下拍|周期))|(?:下一(?:周期|拍|轮)再(?:查|看|检|巡))|(?:wait(?:ing)?\s+for\s+(?:the\s+)?next\s+(?:cycle|run|patrol|schedule|tick|interval))/i;
+const EXTERNAL_WAIT_ANCHOR_RE =
+  /(?:作业|任务\s*ID|job[\s_-]*\w+|build[\s_-]*\w+|pipeline|run_id|task_id|导出|构建|部署|审批单|工单|回执|澄清|回复|回调|webhook|接口返回|等待对方|已发送|已提交|https?:\/\/|#[0-9]+)/i;
+function looksLikeNextCycleWaitMisuse(checkpoint: string): boolean {
+  const text = String(checkpoint || "").trim();
+  if (!text) return false;
+  return NEXT_CYCLE_WAIT_RE.test(text) && !EXTERNAL_WAIT_ANCHOR_RE.test(text);
+}
+function canonicalRepeatKey(repeat?: Repeat | null): string {
+  if (!repeat) return "once";
+  const weekdays = Array.isArray(repeat.weekdays) ? [...new Set(repeat.weekdays)].sort((a, b) => a - b) : undefined;
+  const base = {
+    kind: repeat.kind,
+    ...(weekdays?.length ? { weekdays } : {}),
+    ...(repeat.startDate ? { startDate: repeat.startDate } : {}),
+    ...(repeat.endDate ? { endDate: repeat.endDate } : {}),
+  };
+  if (repeat.kind === "interval") {
+    return JSON.stringify({
+      ...base,
+      everyMinutes: repeat.everyMinutes,
+      ...(repeat.windowStart ? { windowStart: repeat.windowStart } : {}),
+      ...(repeat.windowEnd ? { windowEnd: repeat.windowEnd } : {}),
+    });
+  }
+  if (repeat.kind === "weekly") {
+    return JSON.stringify({ ...base, weekday: repeat.weekday, time: repeat.time });
+  }
+  return JSON.stringify({ ...base, time: repeat.time });
+}
+function sameRepeatRule(a?: Repeat | null, b?: Repeat | null): boolean {
+  return canonicalRepeatKey(a) === canonicalRepeatKey(b);
+}
+function scheduleAuditSnapshot(t: Task): { status?: string; dueAt?: number; repeat?: Repeat | null } {
+  return {
+    ...(t.status ? { status: t.status } : {}),
+    ...(typeof t.schedule?.dueAt === "number" ? { dueAt: t.schedule.dueAt } : {}),
+    ...(t.schedule ? { repeat: t.schedule.repeat ? clone(t.schedule.repeat) : null } : {}),
+  };
+}
+function appendScheduleAudit(
+  t: Task,
+  entry: {
+    at?: number;
+    source: ScheduleAuditSource;
+    action: ScheduleAuditAction;
+    actorId?: string;
+    actorName?: string;
+    sessionId?: string;
+    before?: { status?: string; dueAt?: number; repeat?: Repeat | null };
+    after?: { status?: string; dueAt?: number; repeat?: Repeat | null };
+    note?: string;
+  },
+) {
+  const item: ScheduleAuditEntry = {
+    at: entry.at ?? Date.now(),
+    source: entry.source,
+    action: entry.action,
+    ...(entry.actorId ? { actorId: entry.actorId } : {}),
+    ...(entry.actorName ? { actorName: entry.actorName } : {}),
+    ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+    ...(entry.before ? { before: clone(entry.before) } : {}),
+    ...(entry.after ? { after: clone(entry.after) } : {}),
+    ...(entry.note ? { note: clip(entry.note, 400) } : {}),
+  };
+  const next = [...(Array.isArray(t.scheduleAudit) ? t.scheduleAudit : []), item];
+  t.scheduleAudit = next.length > SCHEDULE_AUDIT_MAX ? next.slice(-SCHEDULE_AUDIT_MAX) : next;
+}
 const templateDisplayTitle = (t: Pick<Task, "title" | "text">): string => {
   const raw = String(t.title || t.text || "").replace(/\s+/g, " ").trim();
   return [...raw].length > 80 ? [...raw].slice(0, 80).join("") + "…" : raw;
@@ -500,6 +659,21 @@ export const taskSummary = (t: Task) =>
     isScheduleTemplate: isScheduleTemplate(t) || undefined,
     scheduleRepeat: isScheduleTemplate(t) ? t.schedule!.repeat : undefined,
     scheduleStats: isScheduleTemplate(t) ? t.scheduleStats : undefined,
+    nextScheduledFireAt: isScheduleTemplate(t) && !ended(t.status) && t.schedule?.dueAt ? at(t.schedule.dueAt) : undefined,
+    activeRun:
+      isScheduleTemplate(t) && t.scheduleStats?.activeRunId
+        ? Object.fromEntries(
+            Object.entries({
+              id: t.scheduleStats.activeRunId,
+              status: t.scheduleStats.activeRunStatus,
+              nextCheckAt: at(t.scheduleStats.activeRunNextCheckAt),
+              checkpoint: t.scheduleStats.activeRunCheckpoint,
+              waitCount: t.scheduleStats.activeRunWaitCount,
+              handoffPending: t.scheduleStats.activeRunHandoffPending || undefined,
+            }).filter(([, v]) => v !== undefined),
+          )
+        : undefined,
+    lastScheduleChange: t.scheduleAudit?.length ? t.scheduleAudit.at(-1) : undefined,
     scheduleTemplateId: t.scheduleTemplateId || undefined,
     runSeq: t.runSeq,
     silent: t.silent || undefined,
@@ -1520,9 +1694,12 @@ export class Employee {
     let hasDeferredQuantum = false;
     let nextWakeAt = Infinity;
     const activeChildrenByTemplate = new Map<string, Task>();
+    const templatesById = new Map<string, Task>();
     for (const task of probeTasks) {
       if (task.scheduleTemplateId && !ended(task.status)) {
         activeChildrenByTemplate.set(task.scheduleTemplateId, task);
+      } else if (isScheduleTemplate(task) && !isLegacyInFlightCycle(task)) {
+        templatesById.set(task.id, task);
       }
     }
     for (const task of probeTasks) {
@@ -1543,12 +1720,19 @@ export class Employee {
         if (ended(task.status)) continue;
         const activeChild = activeChildrenByTemplate.get(task.id);
         const due = task.schedule?.dueAt || 0;
+        const hasQueuedFire = Boolean(task.schedule?.queuedFire);
         if (activeChild) {
-          if (due > now) nextWakeAt = Math.min(nextWakeAt, due);
-          else if (due > 0) hasMaintenance = true;
+          if (isModelDeferredChild(activeChild) && !this.busy.has(activeChild.id) && (hasQueuedFire || (due > 0 && due <= now))) {
+            hasMaintenance = true;
+            hasPhase2 = true;
+          } else if (due > now) {
+            nextWakeAt = Math.min(nextWakeAt, due);
+          } else if (due > 0) {
+            hasMaintenance = true;
+          }
           continue;
         }
-        if (task.schedule?.queuedFire || (due > 0 && due <= now)) {
+        if (hasQueuedFire || (due > 0 && due <= now)) {
           hasPhase2 = true;
         } else if (due > now) {
           nextWakeAt = Math.min(nextWakeAt, due);
@@ -1558,12 +1742,24 @@ export class Employee {
       const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
       if (due && !["stopped", "cancelled", "sealed", "done"].includes(task.status)) {
         if (due > now) nextWakeAt = Math.min(nextWakeAt, due);
-        else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
+        else if (isLegacyInFlightCycle(task) && isModelDeferredChild(task) && !this.busy.has(task.id)) {
+          hasMaintenance = true;
+          hasPhase2 = true;
+        } else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
           hasMaintenance = true;
         }
       }
       const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
       if (this.busy.has(task.id) || !canStart || (task.backgroundWait && !task.backgroundWait.ready)) continue;
+      if (task.waitYieldToNextCycle && task.scheduleTemplateId) {
+        const parentTpl = templatesById.get(task.scheduleTemplateId);
+        const parentReady = Boolean(
+          parentTpl &&
+            !ended(parentTpl.status) &&
+            (Boolean(parentTpl.schedule?.queuedFire) || ((parentTpl.schedule?.dueAt || 0) > 0 && parentTpl.schedule!.dueAt <= now)),
+        );
+        if (parentReady) continue;
+      }
       const waitClient = (task.status === "recovering" ? task.recovery?.waitClient : undefined) || (task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined);
       if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
       if ((task.nextCheckAt || 0) > now) {
@@ -2664,12 +2860,14 @@ export class Employee {
                   const nextStatus = this.recover(t, "服务中断，原后台结果句柄已失效。原会话续做，先核对实际状态，不自动重跑已启动的操作。", now, undefined, "restart");
                   if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
                   else if (nextStatus === "waiting" && before !== "waiting") cappedWaiting.push(t.id);
+                  if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 }
               } else if (t.status === "running") {
                 const session = t.side === "computer" ? t.computerSession : t.workSession;
                 if (!this.busy.has(t.id) && !this.runtime.isRunning(session)) {
                   const nextStatus = this.recover(t, "服务中断：原会话续做，先检查外部状态；中断不代表提交/发送未执行。", now, undefined, "restart");
                   if (nextStatus === "waiting") cappedWaiting.push(t.id);
+                  if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 }
               }
             }
@@ -2941,9 +3139,31 @@ export class Employee {
       return t;
     if (action === "add") {
       assert(a.kind === "todo", "Task cannot create a second task of another kind");
+      assert(
+        !t.spawnedFromScheduleTemplateId && !(t.spawnDepth && t.spawnDepth >= 1),
+        "由周期定时子任务派生的任务不能再递归创建新任务",
+      );
+      if (t.scheduleTemplateId || t.schedule?.repeat) {
+        assert(
+          a.nextAt === undefined && a.nextCheckInMinutes === undefined,
+          "周期定时任务中不能通过创建延时任务绕过模板调度周期；请去掉 runAt/delayMinutes 或由定时模板驱动",
+        );
+        assert(
+          typeof a.key === "string" && a.key.trim().length > 0,
+          "周期定时任务派发独立任务时必须提供业务去重键 dedupeKey（避免重复周期反复建单）",
+        );
+      }
       return t;
     }
     if (action === "update") {
+      assert(
+        !t.scheduleTemplateId && !t.schedule?.repeat,
+        "周期定时任务的触发周期由系统模板统一驱动，不能调用 task_reschedule 改期；若本轮已结束请直接结束本轮，若需等待本轮已提交的外部异步作业请使用 task_wait",
+      );
+      assert(
+        !t.spawnedFromScheduleTemplateId,
+        "由周期定时任务派生的任务不能自我改期（避免变相轮询）；如需等待外部结果请使用 task_wait，或由用户手动调整",
+      );
       assert(
         a.id === t.id &&
           Object.keys(a).every((k) =>
@@ -2962,7 +3182,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { origin?: MemoryOrigin; sessionId?: string; actorId?: string },
+    execOpts?: { origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -2980,6 +3200,8 @@ export class Employee {
         : undefined);
     const effectiveOrigin: MemoryOrigin = caller ? "model_task" : (rawOrigin ?? "ui");
     const byUser = effectiveOrigin === "ui";
+    const auditSource: ScheduleAuditSource =
+      execOpts?.auditSource ?? (caller ? "model_task" : effectiveOrigin === "model_chat" ? "model_chat" : "ui_control");
     if (action === "memory_audit") {
       assert(byUser && !caller, "memory_audit is owner/UI only");
       const auditor = this.auditor;
@@ -3409,7 +3631,7 @@ export class Employee {
         t.progress ??= [];
         t.progress.push({ at: now, text: content });
         t.progress = t.progress.slice(-50);
-        if ((a.plan && JSON.stringify(t.plan || []) !== prevPlan) || a.stepOutput !== undefined) {
+        if ((a.plan && planMadeForwardProgress(prevPlanRows, t.plan)) || a.stepOutput !== undefined) {
           delete t.waitStreak;
         }
         if (!t.schedule?.repeat && t.checkpoint) {
@@ -3608,10 +3830,18 @@ export class Employee {
               );
               let source: Task | undefined;
               let relation: TaskEdgeKind | undefined;
+              const callerIsRecurring = Boolean(t && (t.scheduleTemplateId || t.schedule?.repeat));
               if (a.parentTaskId !== undefined && a.parentTaskId !== "") {
                 assert(typeof a.parentTaskId === "string", "parentTaskId must be a string");
                 source = this.task(s, a.parentTaskId);
                 assert(!source.dutyId && !source.fromDuty, "职责任务不能作为任务链父节点");
+                assert(!isScheduleTemplate(source), "周期定时模板不能作为普通任务链父节点；如需长期补充请向模板调用 resume，修改规则请在「日程表」编辑");
+                if (callerIsRecurring) {
+                  assert(
+                    !source.scheduleTemplateId && !source.spawnedFromScheduleTemplateId,
+                    "周期定时任务派发独立任务时不能以定时子任务或定时派生任务作为父节点建链",
+                  );
+                }
                 const effectiveStatus = source.status === "sealed" ? (source.sealedFrom || "sealed") : source.status;
                 const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(effectiveStatus);
                 const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
@@ -3659,6 +3889,19 @@ export class Employee {
                 s.tasks.filter((t) => !ended(t.status)).length < 100,
                 "Active task capacity reached",
               );
+              const requestedNextAt = requestedTime(a, now);
+              if (callerIsRecurring) {
+                const spawnedByCaller = s.tasks.filter((x) => x.origin === t!.id).length;
+                assert(
+                  spawnedByCaller < RECURRING_CHILD_MAX_SPAWNS,
+                  `单次周期执行最多派发 ${RECURRING_CHILD_MAX_SPAWNS} 条独立任务，已达上限`,
+                );
+              } else if (t && requestedNextAt > 0) {
+                assert(
+                  (t.delayedChainDepth || 0) < 1,
+                  "由任务创建的延时任务不能继续链式创建延时任务，避免隐式循环；如需周期执行请由用户在「日程表」配置",
+                );
+              }
               const chainMeta = source ? this.attachToChain(s, source, relation!, a.branchLabel, a.chainTitle) : undefined;
               const base = chainMeta?.parentId ? s.tasks.find((item) => item.id === chainMeta.parentId) : undefined;
               const anchor = base || source;
@@ -3711,7 +3954,14 @@ export class Employee {
                 key: a.key || "",
                 origin: source?.id || t?.id || "",
                 chatSource: t?.chatSource,
-                nextCheckAt: requestedTime(a, now),
+                nextCheckAt: requestedNextAt,
+                ...(callerIsRecurring
+                  ? {
+                      spawnedFromScheduleTemplateId: t!.scheduleTemplateId || t!.id,
+                      spawnDepth: (t!.spawnDepth || 0) + 1,
+                    }
+                  : {}),
+                ...(t && requestedNextAt > 0 ? { delayedChainDepth: (t.delayedChainDepth || 0) + 1 } : {}),
                 plan: [],
                 progress: [],
                 ...(chainMeta || {}),
@@ -3741,7 +3991,31 @@ export class Employee {
                 a.nextAt === undefined &&
                 a.nextCheckInMinutes === undefined;
               if (!onlyChainTitle) assert(!ended(task.status), "Task has ended");
+              const isRecurringTemplateTarget = isScheduleTemplate(task);
+              const isRecurringChildTarget = Boolean(task.scheduleTemplateId);
+              if (a.nextAt !== undefined || a.nextCheckInMinutes !== undefined) {
+                assert(
+                  !isRecurringTemplateTarget,
+                  "周期定时模板的触发周期由系统日程配置驱动，不能用 reschedule 改期；请在「日程表」编辑定时规则，或使用立即执行",
+                );
+                assert(
+                  !isRecurringChildTarget,
+                  "周期定时子任务的执行周期由所属模板统一调度，不能改期；本轮等待已提交的外部异步作业请使用 task_wait",
+                );
+                assert(
+                  !(caller && task.spawnedFromScheduleTemplateId),
+                  "由周期定时任务派生的任务不能自我改期（避免变相轮询）",
+                );
+              }
               if ("text" in a || "profile" in a) {
+                assert(
+                  !isRecurringTemplateTarget,
+                  "周期定时模板不能通过 update 改写指令或场景；请向模板补充长期说明（resume），或在「日程表」编辑模板规则",
+                );
+                assert(
+                  !isRecurringChildTarget,
+                  "周期定时子任务为单次执行快照，不可改写指令或场景",
+                );
                 assert(
                   !task.workSession &&
                     !task.computerSession &&
@@ -3749,6 +4023,7 @@ export class Employee {
                   "Started tasks cannot be rewritten",
                 );
                 assert(!task.dutyId, "Duty task follows the duty template");
+                const beforeTextSnap = task.schedule && !task.schedule.repeat ? scheduleAuditSnapshot(task) : undefined;
                 if ("text" in a) {
                   assert(content, "text required");
                   task.text = content;
@@ -3761,6 +4036,19 @@ export class Employee {
                   );
                   task.profile = value;
                 }
+                if (beforeTextSnap && "text" in a) {
+                  appendScheduleAudit(task, {
+                    at: now,
+                    source: auditSource,
+                    action: "update_rule",
+                    actorId: execOpts?.actorId || owner.token || undefined,
+                    actorName: execOpts?.actorName || owner.name || undefined,
+                    sessionId: execOpts?.sessionId,
+                    before: beforeTextSnap,
+                    after: scheduleAuditSnapshot(task),
+                    note: "更新一次性定时内容",
+                  });
+                }
               }
               if (a.title !== undefined) task.title = cleanTaskTitleArg(a.title);
               if (a.chainTitle !== undefined) this.syncChainTitle(s, task, a.chainTitle);
@@ -3770,14 +4058,30 @@ export class Employee {
                   !task.dutyId || caller,
                   "Duty-triggered tasks use task_wait rather than direct rescheduling",
                 );
+                const beforeSnap = task.schedule && !task.scheduleTemplateId ? scheduleAuditSnapshot(task) : undefined;
                 task.nextCheckAt = at;
                 if (task.schedule && !task.scheduleTemplateId) {
                   task.schedule.dueAt = at;
                 }
                 delete task.waitStreak;
+                delete task.waitYieldToNextCycle;
                 if (caller) {
                   task.status = "deferred";
+                  task.deferKind = "reschedule";
                   stop = true;
+                }
+                if (beforeSnap) {
+                  appendScheduleAudit(task, {
+                    at: now,
+                    source: auditSource,
+                    action: "reschedule",
+                    actorId: execOpts?.actorId || owner.token || undefined,
+                    actorName: execOpts?.actorName || owner.name || undefined,
+                    sessionId: execOpts?.sessionId,
+                    before: beforeSnap,
+                    after: scheduleAuditSnapshot(task),
+                    note: `改期至 ${beijingDateTime(at)}`,
+                  });
                 }
                 if (task.scheduleTemplateId) this.syncTemplateFromChild(s, task, now);
               }
@@ -3785,11 +4089,30 @@ export class Employee {
             }
             case "done": {
               const task = get();
+              assert(
+                !isScheduleTemplate(task),
+                "周期定时模板不能直接取消，请使用 stop 暂停后续定时，或在「日程表」中删除模板",
+              );
               assert(!this.busy.has(task.id), "Stop running task first");
+              const beforeCancelSnap = task.schedule && !task.scheduleTemplateId ? scheduleAuditSnapshot(task) : undefined;
               this.clearBackgroundWait(task);
               clearActionApprovalState(task);
               task.status = "cancelled";
               task.finishedAt = now;
+              delete task.waitYieldToNextCycle;
+              if (beforeCancelSnap) {
+                appendScheduleAudit(task, {
+                  at: now,
+                  source: auditSource,
+                  action: "pause",
+                  actorId: execOpts?.actorId || owner.token || undefined,
+                  actorName: execOpts?.actorName || owner.name || undefined,
+                  sessionId: execOpts?.sessionId,
+                  before: beforeCancelSnap,
+                  after: scheduleAuditSnapshot(task),
+                  note: "取消一次性定时任务",
+                });
+              }
               if (task.scheduleTemplateId) this.syncTemplateFromChild(s, task, now);
               const sessions = [...new Set([task.workSession, task.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
               this.store.afterCommit(() => {
@@ -3975,6 +4298,7 @@ export class Employee {
                 delete t.approvedPartial;
                 delete t.lastUnmet;
                 delete t.lastUnmetGuard;
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 this.note(s, t, "confirm", "系统", t.approval);
                 stop = true;
                 return { ok: true, status: "approval", next: "未完成的用户要求须经交代人确认，任务尚未交付；结束本轮等待批准。" };
@@ -4003,6 +4327,7 @@ export class Employee {
                 delete t.approvedPartial;
                 delete t.lastUnmet;
                 delete t.lastUnmetGuard;
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 this.note(s, t, "confirm", "系统", t.approval);
                 stop = true;
                 return {
@@ -4264,25 +4589,140 @@ export class Employee {
                 this.note(s, t, "help", "热心市民", t.waiting);
               }
               if (action === "defer") {
+                const isRecurringRun = Boolean(t.scheduleTemplateId || t.schedule?.repeat);
+                const isRecurringSpawn = Boolean(t.spawnedFromScheduleTemplateId);
+                const guardedWait = isRecurringRun || isRecurringSpawn;
+                if (guardedWait) {
+                  // 1. Session-gated zero-work guard (preserves direct employee.execute unit tests with no session)
+                  if (t.workSession) {
+                    const sessionRows = (await this.store.sharedMessages(t.workSession)).rows;
+                    if (sessionRows.some((m) => m.role === "user") && latestSubstantiveToolSeq(sessionRows) === 0) {
+                      return {
+                        ok: false,
+                        code: "recurring_wait_no_external_work",
+                        next: "当前为周期定时相关任务且本轮尚未执行任何外部操作/工具调用，不能直接调用 task_wait 挂起。请先执行实际检查或操作；若本轮无需交付则直接结束本轮，系统会按模板周期自动触发下一拍。",
+                      };
+                    }
+                  }
+                  // 2. Next-cycle self-scheduling misuse guard
+                  if (looksLikeNextCycleWaitMisuse(content)) {
+                    const tpl = t.scheduleTemplateId ? s.tasks.find((x) => x.id === t.scheduleTemplateId) : (t.schedule?.repeat ? t : undefined);
+                    const nextAtText = tpl?.schedule?.dueAt && tpl.schedule.dueAt > now ? beijingDateTime(tpl.schedule.dueAt) : "下一周期";
+                    return {
+                      ok: false,
+                      code: "recurring_wait_misuse",
+                      next: `当前为周期定时任务：本轮若已结束或无异常，严禁调用 task_wait 等待下一周期！请直接输出简短总结并结束本轮，系统将按模板配置在 ${nextAtText} 自动触发下一次独立执行。仅当本轮已提交具体外部异步作业/构建/导出/澄清请求并拿到回执需等其结果时，才允许调用 task_wait。`,
+                    };
+                  }
+                  // 3. Monotonic per-run wait budget (NEVER reset by task_progress)
+                  const usedWaits = t.waitCount || 0;
+                  if (usedWaits >= RECURRING_CHILD_MAX_WAITS) {
+                    return {
+                      ok: false,
+                      code: "recurring_wait_budget_exhausted",
+                      waitCount: usedWaits,
+                      maxWaits: RECURRING_CHILD_MAX_WAITS,
+                      next: `本轮执行的异步等待次数已达上限（${RECURRING_CHILD_MAX_WAITS} 次）。请根据当前已获结果收口：若已有结论请调用 task_complete 交付；若外部作业仍未结束，请将作业编号与检查方式写入 task_brief 后直接结束本轮，由下一周期接续核查；确需人工介入才调用 task_ask_user。`,
+                    };
+                  }
+                }
                 let waitMinutes: number | undefined;
-                const at = a.nextAt !== undefined
-                  ? requestedTime({ nextAt: a.nextAt }, now)
-                  : now + (waitMinutes = nextTaskWaitMinutes(t.waitStreak || 0)) * 60000;
+                let at: number;
+                if (a.nextAt !== undefined) {
+                  const requested = requestedTime({ nextAt: a.nextAt }, now);
+                  if (guardedWait) {
+                    const floorMin = nextTaskWaitMinutes(t.waitStreak || 0);
+                    const floorAt = now + floorMin * 60000;
+                    at = Math.max(requested, floorAt);
+                    if (at === floorAt && requested < floorAt) waitMinutes = floorMin;
+                  } else {
+                    at = Math.max(requested, now + 60000);
+                  }
+                } else {
+                  waitMinutes = nextTaskWaitMinutes(t.waitStreak || 0);
+                  at = now + waitMinutes * 60000;
+                }
                 assert(at, "task_wait requires a future resume time");
+                let handedOffAtCycleBoundary = false;
+                if (isRecurringSpawn) {
+                  const spawnDeadlineAt = (t.createdAt || now) + RECURRING_CHILD_MAX_WAIT_SPAN_MS;
+                  if (at >= spawnDeadlineAt) {
+                    return {
+                      ok: false,
+                      code: "recurring_wait_deadline_exceeded",
+                      deadlineAt: beijingDateTime(spawnDeadlineAt),
+                      next: `由周期任务派生的子事项最长异步等待窗口为 ${beijingDateTime(spawnDeadlineAt)}，下次复查时间已超出该上限。请根据当前状态收口（task_complete 交付，或确需人工处理时 task_ask_user）。`,
+                    };
+                  }
+                } else if (isRecurringRun) {
+                  const tpl = t.scheduleTemplateId ? s.tasks.find((x) => x.id === t.scheduleTemplateId) : t;
+                  const activeTpl = tpl && !ended(tpl.status) ? tpl : undefined;
+                  const cycleOverdue = Boolean(
+                    activeTpl &&
+                      t.scheduleTemplateId &&
+                      (Boolean(activeTpl.schedule?.queuedFire) || ((activeTpl.schedule?.dueAt || 0) > 0 && activeTpl.schedule!.dueAt <= now)),
+                  );
+                  if (cycleOverdue) {
+                    this.clearRecovery(t);
+                    t.checkpoint = content;
+                    t.status = "deferred";
+                    t.nextCheckAt = now;
+                    t.deferKind = "task_wait";
+                    t.waitYieldToNextCycle = true;
+                    t.waitFirstAt ||= now;
+                    t.waitCount = (t.waitCount || 0) + 1;
+                    t.waitStreak = (t.waitStreak || 0) + 1;
+                    if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+                    stop = true;
+                    return {
+                      ok: true,
+                      handedOffAtCycleBoundary: true,
+                      nextCheckAt: beijingDateTime(now),
+                      waitStreak: t.waitStreak,
+                      waitCount: t.waitCount,
+                      next: "已保存恢复点；下一周期触发时间已到，系统将立即收口本拍并将恢复点交接给新周期继续核查，请立即结束本轮。",
+                    };
+                  }
+                  const { hardDeadlineAt, isCycleBoundary, cycleBoundaryAt } = computeRecurringWaitDeadline(activeTpl, t, now);
+                  if (at >= hardDeadlineAt) {
+                    if (isCycleBoundary && t.scheduleTemplateId && cycleBoundaryAt > now) {
+                      at = cycleBoundaryAt;
+                      handedOffAtCycleBoundary = true;
+                    } else {
+                      return {
+                        ok: false,
+                        code: "recurring_wait_deadline_exceeded",
+                        deadlineAt: beijingDateTime(hardDeadlineAt),
+                        next: `本轮周期执行的等待窗口上限为 ${beijingDateTime(hardDeadlineAt)}，下次复查时间已超出该上限。请根据当前状态收口（task_complete 交付，或将未完结外部作业写入 task_brief 后直接结束本轮由后续周期跟进）。`,
+                      };
+                    }
+                  }
+                }
                 this.clearRecovery(t);
                 t.nextCheckAt = at;
                 t.checkpoint = content;
                 t.status = "deferred";
+                t.deferKind = "task_wait";
+                if (handedOffAtCycleBoundary) t.waitYieldToNextCycle = true;
+                else delete t.waitYieldToNextCycle;
+                if (guardedWait) {
+                  t.waitFirstAt ||= now;
+                  t.waitCount = (t.waitCount || 0) + 1;
+                }
                 t.waitStreak = (t.waitStreak || 0) + 1;
                 if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 stop = true;
                 return {
                   ok: true,
                   nextCheckAt: beijingDateTime(t.nextCheckAt),
-                  ...(waitMinutes !== undefined ? { delayMinutes: waitMinutes } : {}),
+                  ...(waitMinutes !== undefined && !handedOffAtCycleBoundary ? { delayMinutes: waitMinutes } : {}),
+                  ...(handedOffAtCycleBoundary ? { handedOffAtCycleBoundary: true } : {}),
                   waitStreak: t.waitStreak,
-                  next: "Saved; end this turn now. System resumes the same task/session; do not resubmit or poll." +
-                    (t.schedule?.repeat || t.scheduleTemplateId ? "（注意：当前为重复定时任务，task_wait 仅用于等待本拍内的外部异步作业/回复；若本拍已结束只需等下一周期，请直接结束本轮，勿调用 task_wait。）" : ""),
+                  ...(guardedWait ? { waitCount: t.waitCount } : {}),
+                  next: handedOffAtCycleBoundary
+                    ? `已保存恢复点；下次复查已触及下一周期边界（${beijingDateTime(at)}），系统将在到点时自动收口本拍并将恢复点交接给新周期继续检查，请立即结束本轮，勿再调用 task_wait 或 task_ask_user。`
+                    : "Saved; end this turn now. System resumes the same task/session; do not resubmit or poll." +
+                      (isRecurringRun ? "（注意：当前为重复定时任务，task_wait 仅用于等待本拍内的外部异步作业/回复；若本拍已结束只需等下一周期，请直接结束本轮，勿调用 task_wait。）" : ""),
                 };
               }
               if (action === "relay") {
@@ -4727,7 +5167,13 @@ export class Employee {
         return { data: im.data, ext: im.mime.split("/")[1] };
     }
   }
-  async control(a: Obj, owner: Owner = { token: "", name: "" }, echoChatReply = true, supplementSource?: string) {
+  async control(
+    a: Obj,
+    owner: Owner = { token: "", name: "" },
+    echoChatReply = true,
+    supplementSource?: string,
+    audit?: ScheduleAuditActor,
+  ) {
     let chatReply: { text: string; taskId: string } | undefined;
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const stoppedIds: string[] = [];
@@ -4805,6 +5251,7 @@ export class Employee {
                         "restart",
                       );
                       if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
+                      if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                     }
                   } else {
                     delete t.quantumYield;
@@ -4828,24 +5275,68 @@ export class Employee {
               } else {
                 // 唤醒时跳过睡眠期间错过的重复定时拍次，直接排到下一次未来触发时间（不补跑错过的每一拍）。
                 const now = Date.now();
+                const wakeCleanup: Array<{ pruneSessions: string[]; childId: string; sessions: string[] }> = [];
                 for (const t of s.tasks) {
                   if (!t.schedule?.repeat || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
                   const due = Math.min(t.schedule.dueAt || Infinity, t.nextCheckAt || Infinity);
                   if (due <= now || !(t.schedule.dueAt > 0)) {
-                    const upcoming = nextRepeatDue(t.schedule.repeat, now);
+                    const beforeSnap = scheduleAuditSnapshot(t);
                     delete t.schedule.queuedFire;
+                    if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+                      const activeChild = this.activeChildOf(s, t.id);
+                      if (activeChild && isModelDeferredChild(activeChild)) {
+                        wakeCleanup.push(
+                          this.autoSettleDeferredChild(s, t, activeChild, now, { reason: "wake_skip", clearQueuedFire: true }),
+                        );
+                      }
+                    }
+                    const upcoming = nextRepeatDue(t.schedule.repeat, now);
                     if (upcoming) {
                       t.schedule.dueAt = upcoming;
                       if (t.status === "deferred" || t.status === "failed") {
                         t.status = "deferred";
                         t.nextCheckAt = upcoming;
                       }
+                      appendScheduleAudit(t, {
+                        at: now,
+                        source: audit?.source || "system",
+                        action: "wake_skip",
+                        actorId: audit?.actorId,
+                        actorName: audit?.actorName,
+                        sessionId: audit?.sessionId,
+                        before: beforeSnap,
+                        after: scheduleAuditSnapshot(t),
+                        note: "唤醒跳过睡眠期间错过的定时拍次",
+                      });
                     } else if (t.status === "deferred" || t.status === "failed") {
                       t.status = "done";
                       t.nextCheckAt = 0;
                       t.finishedAt = now;
+                      appendScheduleAudit(t, {
+                        at: now,
+                        source: audit?.source || "system",
+                        action: "exhausted",
+                        actorId: audit?.actorId,
+                        actorName: audit?.actorName,
+                        sessionId: audit?.sessionId,
+                        before: beforeSnap,
+                        after: scheduleAuditSnapshot(t),
+                        note: "唤醒时周期生效范围已结束",
+                      });
                     }
                   }
+                }
+                if (wakeCleanup.length) {
+                  this.store.afterCommit(() => {
+                    for (const item of wakeCleanup) {
+                      this.releaseWorkspace(item.childId, false, undefined, true);
+                      if (item.sessions.length) void this.runtime.cleanupTaskBackground?.(item.sessions);
+                      for (const sid of item.pruneSessions) {
+                        void this.store.deleteSession(sid).catch(() => {});
+                        void this.store.remove(TASK_BRIEF_KIND, sid).catch(() => {});
+                      }
+                    }
+                  });
                 }
               }
               this.store.afterCommit(() => this.runtime.onSleepChanged?.(this.employeeId, nowSleeping));
@@ -4902,6 +5393,7 @@ export class Employee {
                 marker.ready = true;
                 target.status = "queued";
                 target.nextCheckAt = 0;
+                delete target.waitYieldToNextCycle;
                 target.waiting = "";
                 delete target.waitingAssist;
                 target.finishedAt = 0;
@@ -4919,6 +5411,7 @@ export class Employee {
               marker.steerWake = true;
               target.status = "queued";
               target.nextCheckAt = 0;
+              delete target.waitYieldToNextCycle;
               target.waiting = "";
               delete target.waitingAssist;
               target.finishedAt = 0;
@@ -4940,12 +5433,32 @@ export class Employee {
                 pendingSteer.current = { session, text, answer: target.answer || "" };
               return { ok: true, duplicate, next: duplicate ? "Supplement already recorded; continue the same task without repeating it or creating a new task" : "Supplement saved on this task; after the current tool or model output finishes, this same run follows it. Do not create a new task." };
             }
+            const nowSup = Date.now();
+            const preserveFutureOneShot =
+              Boolean(target.schedule && !target.schedule.repeat) &&
+              target.status === "deferred" &&
+              (target.schedule!.dueAt || 0) > nowSup &&
+              !target.workSession &&
+              !target.computerSession;
+            if (preserveFutureOneShot) {
+              target.nextCheckAt = target.schedule!.dueAt;
+              delete target.waitYieldToNextCycle;
+              target.waiting = "";
+              delete target.waitingAssist;
+              target.finishedAt = 0;
+              return {
+                ok: true,
+                duplicate,
+                next: `补充说明已记在一次性定时任务上，仍将于 ${beijingDateTime(target.schedule!.dueAt)} 到点执行。`,
+              };
+            }
             target.status = "queued";
             target.nextCheckAt = 0;
+            delete target.waitYieldToNextCycle;
             target.waiting = "";
             delete target.waitingAssist;
             target.finishedAt = 0;
-            if (target.scheduleTemplateId) this.syncTemplateFromChild(s, target, Date.now());
+            if (target.scheduleTemplateId) this.syncTemplateFromChild(s, target, nowSup);
             return { ok: true, duplicate };
           };
           if (a.action === "resume" && a.text) {
@@ -4954,9 +5467,18 @@ export class Employee {
               assert(t.status !== "done", "该有限周期定时已结束；如需新建周期定时请使用 employee_task_create 或日程表。");
               assert(t.status !== "cancelled", "已取消的定时模板不可原地恢复；如需重做请新建任务或定时。");
               const now = Date.now();
+              const beforeSnap = scheduleAuditSnapshot(t);
+              const wasStoppedOrFailed = t.status === "stopped" || t.status === "failed";
               const { next: nextSupplements, duplicate } = appendBoundedScheduleSupplement(t.scheduleSupplements, a.text);
               t.scheduleSupplements = nextSupplements;
-              if (t.status === "stopped" || t.status === "failed") {
+              if (wasStoppedOrFailed) {
+                if (t.schedule?.repeat?.kind === "interval") {
+                  assert(
+                    Number.isInteger(t.schedule.repeat.everyMinutes) &&
+                      t.schedule.repeat.everyMinutes >= MIN_SCHEDULE_INTERVAL_MINUTES,
+                    `间隔分钟数最低不能低于 ${MIN_SCHEDULE_INTERVAL_MINUTES} 分钟，请先编辑该定时任务调整间隔后再启用`,
+                  );
+                }
                 const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
                 assert(upcoming !== null, "该重复规则的生效日期范围已结束，请调整日期后再启用");
                 t.schedule!.dueAt = upcoming;
@@ -4965,6 +5487,17 @@ export class Employee {
                 t.finishedAt = 0;
                 delete t.schedule!.queuedFire;
               }
+              appendScheduleAudit(t, {
+                at: now,
+                source: audit?.source || "ui_control",
+                action: wasStoppedOrFailed ? "resume" : "supplement",
+                actorId: audit?.actorId || owner.token || undefined,
+                actorName: audit?.actorName || owner.name || undefined,
+                sessionId: audit?.sessionId,
+                before: beforeSnap,
+                after: scheduleAuditSnapshot(t),
+                note: clip(a.text.trim(), 200),
+              });
               const activeChild = this.activeChildOf(s, t.id);
               let forwardedChild = false;
               let childApprovalHeld = false;
@@ -5014,6 +5547,7 @@ export class Employee {
               t.waiting = "";
               delete t.waitingAssist;
               delete t.waitStreak;
+              delete t.waitYieldToNextCycle;
               t.approval = "";
               clearActionApprovalState(t);
               t.recovery = undefined;
@@ -5037,7 +5571,19 @@ export class Employee {
               if (isScheduleTemplate(t)) {
                 const activeChild = this.activeChildOf(s, t.id);
                 if (ended(t.status) && t.status !== "stopped" && !activeChild) return { ok: true, status: t.status };
+                const beforeSnap = scheduleAuditSnapshot(t);
                 const templateStopped = this.stopTaskInState(s, t, now);
+                appendScheduleAudit(t, {
+                  at: now,
+                  source: audit?.source || "ui_control",
+                  action: "pause",
+                  actorId: audit?.actorId || owner.token || undefined,
+                  actorName: audit?.actorName || owner.name || undefined,
+                  sessionId: audit?.sessionId,
+                  before: beforeSnap,
+                  after: scheduleAuditSnapshot(t),
+                  note: activeChild ? `停止定时模板及当前子执行 ${activeChild.id}` : "暂停定时模板",
+                });
                 stoppedIds.push(t.id);
                 if (activeChild) {
                   const childStopped = this.stopTaskInState(s, activeChild, now);
@@ -5068,7 +5614,21 @@ export class Employee {
                 break;
               }
               if (ended(t.status) && t.status !== "stopped") return { ok: true, status: t.status };
+              const beforeStopSnap = t.schedule && !t.scheduleTemplateId ? scheduleAuditSnapshot(t) : undefined;
               const resStop = this.stopTaskInState(s, t, now);
+              if (beforeStopSnap) {
+                appendScheduleAudit(t, {
+                  at: now,
+                  source: audit?.source || "ui_control",
+                  action: "pause",
+                  actorId: audit?.actorId || owner.token || undefined,
+                  actorName: audit?.actorName || owner.name || undefined,
+                  sessionId: audit?.sessionId,
+                  before: beforeStopSnap,
+                  after: scheduleAuditSnapshot(t),
+                  note: "暂停一次性定时任务",
+                });
+              }
               stoppedIds.push(t.id);
               if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
               if (resStop.wasActive) {
@@ -5133,6 +5693,7 @@ export class Employee {
               t.waiting = "";
               delete t.waitingAssist;
               delete t.waitStreak;
+              delete t.waitYieldToNextCycle;
               t.status = "queued";
               t.nextCheckAt = 0;
               if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
@@ -5174,6 +5735,7 @@ export class Employee {
                 t.status = "queued";
                 t.nextCheckAt = 0;
                 delete t.waitStreak;
+                delete t.waitYieldToNextCycle;
                 this.note(s, t, "approve", owner.name || "用户", t.answer);
                 chatReply = { text: "已批准执行", taskId: t.id };
               } else if (t.pendingActionApproval) {
@@ -5184,6 +5746,7 @@ export class Employee {
                 t.status = "queued";
                 t.nextCheckAt = 0;
                 delete t.waitStreak;
+                delete t.waitYieldToNextCycle;
                 t.answer =
                   `交代人拒绝了该高危 Git 操作（actionId=${rejectedAction.actionId}，${rejectedAction.summary}）；禁止重试或变相绕过该操作。请在不改写历史/不强推/不丢弃未提交改动的前提下选择安全替代方案（如改用全新分支名、保留现有分支或向用户说明），并保持原任务要求不变。`;
                 this.note(s, t, "answer", owner.name || "用户", t.answer);
@@ -5209,6 +5772,7 @@ export class Employee {
                 t.status = "queued";
                 t.nextCheckAt = 0;
                 delete t.waitStreak;
+                delete t.waitYieldToNextCycle;
                 t.answer = "交代人拒绝部分交付；原任务仍需完成，将未完成步骤恢复为 pending 并继续，确实受阻才请求补充。";
                 this.note(s, t, "answer", owner.name || "用户", t.answer);
                 chatReply = { text: "不接受部分交付，请继续原任务", taskId: t.id };
@@ -5243,7 +5807,15 @@ export class Employee {
                 "Only stopped/failed tasks may continue",
               );
               if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+                if (t.schedule?.repeat?.kind === "interval") {
+                  assert(
+                    Number.isInteger(t.schedule.repeat.everyMinutes) &&
+                      t.schedule.repeat.everyMinutes >= MIN_SCHEDULE_INTERVAL_MINUTES,
+                    `间隔分钟数最低不能低于 ${MIN_SCHEDULE_INTERVAL_MINUTES} 分钟，请先编辑该定时任务调整间隔后再启用`,
+                  );
+                }
                 const now = Date.now();
+                const beforeSnap = scheduleAuditSnapshot(t);
                 const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
                 assert(upcoming !== null, "该重复规则的生效日期范围已结束，请延长结束日期后再启用");
                 this.clearRecovery(t);
@@ -5253,6 +5825,18 @@ export class Employee {
                 t.nextCheckAt = upcoming;
                 t.finishedAt = 0;
                 delete t.waitStreak;
+                delete t.waitYieldToNextCycle;
+                appendScheduleAudit(t, {
+                  at: now,
+                  source: audit?.source || "ui_control",
+                  action: "resume",
+                  actorId: audit?.actorId || owner.token || undefined,
+                  actorName: audit?.actorName || owner.name || undefined,
+                  sessionId: audit?.sessionId,
+                  before: beforeSnap,
+                  after: scheduleAuditSnapshot(t),
+                  note: "重新启用定时模板",
+                });
                 break;
               }
               if (t.scheduleTemplateId) {
@@ -5264,6 +5848,7 @@ export class Employee {
               t.nextCheckAt = 0;
               t.finishedAt = 0;
               delete t.waitStreak;
+              delete t.waitYieldToNextCycle;
               t.answer =
                 "同一任务续做，保留原计划与会话；核对已发生的操作，不重做。上次结果：\n" +
                 (t.result || "");
@@ -5410,12 +5995,32 @@ export class Employee {
     return value;
   }
   /** 用户在对话里说清了时刻或周期时记下，到点由现有调度器续做同一条。认不出就什么都不建。 */
-  async acceptUserSchedule(text: string, now = Date.now(), byOwner = true) {
+  async acceptUserSchedule(
+    text: string,
+    now = Date.now(),
+    byOwner = true,
+    opts?: { groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
+  ) {
     const event = explicitScheduleEvent(text, now);
     if (!event) return;
     if ((await this.profile()).sleeping) return;
     if (!byOwner && event.schedule) event.schedule.byOwner = false;
-    return this.intake(event, now);
+    const rawIdentity = event.item.id;
+    if (opts?.groupId) {
+      event.item = { kind: "schedule", id: `g:${opts.groupId}:${rawIdentity}` };
+      event.id = `schedule:${event.item.id}:${event.schedule!.dueAt}`;
+    } else if (!byOwner) {
+      event.item = { kind: "schedule", id: `guest:${rawIdentity}` };
+      event.id = `schedule:${event.item.id}:${event.schedule!.dueAt}`;
+    }
+    return this.intake(event, now, {
+      rawIdentity,
+      groupId: opts?.groupId,
+      group: opts?.group,
+      actorId: opts?.actorId,
+      actorName: opts?.actorName,
+      sessionId: opts?.sessionId,
+    });
   }
   private async loadScheduleData(startMs: number, endMs: number): Promise<{ tasks: Task[]; runs: ScheduleRunLike[] }> {
     await this.profile();
@@ -5594,7 +6199,7 @@ export class Employee {
     return due;
   }
   /** 从日程表新建定时会话，直接接入现有任务调度器。 */
-  async createSchedule(a: Obj, owner: { name?: string } = {}, now = Date.now()) {
+  async createSchedule(a: Obj, owner: { token?: string; name?: string; actorId?: string } = {}, now = Date.now()) {
     assert(typeof a.text === "string" && a.text.trim() && a.text.length <= 8000, "请输入定时会话内容（1–8000 字）");
     assert(a.title === undefined || (typeof a.title === "string" && a.title.length <= 80), "标题长度不能超过 80 字");
     const text = a.text.trim();
@@ -5640,17 +6245,27 @@ export class Employee {
         inbox: [],
         waiting: "",
       };
+      appendScheduleAudit(task, {
+        at: now,
+        source: "ui_schedule",
+        action: "create",
+        actorId: owner.actorId || owner.token || s.ownerId || undefined,
+        actorName: owner.name || undefined,
+        after: scheduleAuditSnapshot(task),
+        note: `创建定时：${formatRepeatLabel(repeat)}`,
+      });
       s.tasks.push(task);
       return { id: task.id, status: task.status, schedule: task.schedule, dateKey: beijingDateKey(dueAt) };
     });
   }
   /** 编辑、暂停或重新启用一条定时会话。 */
-  async updateSchedule(taskId: string, a: Obj, now = Date.now()) {
+  async updateSchedule(taskId: string, a: Obj, now = Date.now(), audit?: ScheduleAuditActor) {
     return this.update((s) => {
       const t = this.task(s, taskId);
       assert(!t.scheduleTemplateId, `该任务为定时执行的单次记录，请编辑其所属定时模板 ${t.scheduleTemplateId}`);
       assert(!!t.schedule, "该任务不是定时会话");
       assert(t.status !== "sealed", SEALED_MESSAGE);
+      const beforeSnap = scheduleAuditSnapshot(t);
       const isTemplate = isScheduleTemplate(t) && !isLegacyInFlightCycle(t);
       const activeChild = isTemplate ? this.activeChildOf(s, t.id) : undefined;
       const hasEdits = "title" in a || "text" in a || "repeat" in a || a.date !== undefined || a.time !== undefined || a.dueAt !== undefined;
@@ -5663,6 +6278,17 @@ export class Employee {
           this.stopTaskInState(s, activeChild, now);
           this.syncTemplateFromChild(s, activeChild, now);
         }
+        appendScheduleAudit(t, {
+          at: now,
+          source: audit?.source || "ui_schedule",
+          action: "pause",
+          actorId: audit?.actorId || s.ownerId || undefined,
+          actorName: audit?.actorName,
+          sessionId: audit?.sessionId,
+          before: beforeSnap,
+          after: scheduleAuditSnapshot(t),
+          note: "在日程表暂停定时",
+        });
         return { id: t.id, status: t.status, schedule: t.schedule, dateKey: beijingDateKey(t.schedule.dueAt) };
       }
       // Recurring templates allow editing while a child run is active (applies cleanly to future runs); one-shot schedules block while running.
@@ -5719,13 +6345,24 @@ export class Employee {
           } else assert(false, "一次性定时会话已过期，请修改为未来的时间后再启用");
         }
       }
+      const clearQueuedOnEdit = hasTimeInput || "repeat" in a || a.enabled === false;
       t.schedule = {
         dueAt,
         ...(repeat ? { repeat } : {}),
         request: formatScheduleRequest(repeat, dueAt, t.text),
         ...(t.schedule.byOwner === false ? { byOwner: false } : {}),
-        ...(t.schedule.queuedFire && a.enabled !== false ? { queuedFire: t.schedule.queuedFire } : {}),
+        ...(t.schedule.queuedFire && !clearQueuedOnEdit ? { queuedFire: t.schedule.queuedFire } : {}),
       };
+      if (hasEdits) {
+        t.wake = {
+          id: `schedule:ui:${now}`,
+          kind: "schedule",
+          at: now,
+          text: [...t.schedule.request].slice(0, 200).join(""),
+          item: String(t.key || t.id),
+          userInitiated: true,
+        };
+      }
       if (a.enabled === false) {
         this.stopTaskInState(s, t, now);
         if (activeChild) {
@@ -5739,22 +6376,46 @@ export class Employee {
         t.waiting = "";
         delete t.waitingAssist;
         delete t.waitStreak;
+        delete t.waitYieldToNextCycle;
       }
+      appendScheduleAudit(t, {
+        at: now,
+        source: audit?.source || "ui_schedule",
+        action: !hasEdits && a.enabled === true ? "resume" : a.enabled === false ? "pause" : "update_rule",
+        actorId: audit?.actorId || s.ownerId || undefined,
+        actorName: audit?.actorName,
+        sessionId: audit?.sessionId,
+        before: beforeSnap,
+        after: scheduleAuditSnapshot(t),
+        note: hasEdits ? `更新规则：${formatRepeatLabel(repeat)}` : a.enabled === true ? "在日程表重新启用定时" : undefined,
+      });
       return { id: t.id, status: t.status, schedule: t.schedule, dateKey: beijingDateKey(dueAt) };
     });
   }
   /** 立即触发一条定时会话。周期定时模板会派生独立子任务而不打乱原有下次触发时刻。 */
-  async runScheduleNow(taskId: string, now = Date.now()) {
+  async runScheduleNow(taskId: string, now = Date.now(), audit?: ScheduleAuditActor) {
     return this.update((s) => {
       assert(!s.sleeping, "热心市民正在睡眠中，请先在设置中关闭睡眠模式后再执行");
       const t = this.task(s, taskId);
       assert(!t.scheduleTemplateId, `该任务为定时执行的单次记录，请从所属定时模板 ${t.scheduleTemplateId} 触发`);
       assert(!!t.schedule, "该任务不是定时会话");
       assert(t.status !== "sealed", SEALED_MESSAGE);
+      const beforeSnap = scheduleAuditSnapshot(t);
       if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
         const activeChild = this.activeChildOf(s, t.id);
         assert(!activeChild && !this.busy.has(t.id) && t.status !== "running", "定时会话正在执行中");
         const child = this.spawnScheduleChild(s, t, now, "manual", "queued");
+        appendScheduleAudit(t, {
+          at: now,
+          source: audit?.source || "ui_schedule",
+          action: "run_now",
+          actorId: audit?.actorId || s.ownerId || undefined,
+          actorName: audit?.actorName,
+          sessionId: audit?.sessionId,
+          before: beforeSnap,
+          after: scheduleAuditSnapshot(t),
+          note: `手动立即触发子执行 ${child.id} (#${child.runSeq})`,
+        });
         return { id: t.id, runTaskId: child.id, status: child.status, dateKey: beijingDateKey(now) };
       }
       assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行中");
@@ -5776,6 +6437,7 @@ export class Employee {
       t.waiting = "";
       delete t.waitingAssist;
       delete t.waitStreak;
+      delete t.waitYieldToNextCycle;
       t.wake = {
         id: `schedule:manual:${now}`,
         kind: "schedule",
@@ -5784,6 +6446,17 @@ export class Employee {
         item: String(t.key || t.id),
         userInitiated: true,
       };
+      appendScheduleAudit(t, {
+        at: now,
+        source: audit?.source || "ui_schedule",
+        action: "run_now",
+        actorId: audit?.actorId || s.ownerId || undefined,
+        actorName: audit?.actorName,
+        sessionId: audit?.sessionId,
+        before: beforeSnap,
+        after: scheduleAuditSnapshot(t),
+        note: "手动立即触发一次性定时",
+      });
       return { id: t.id, status: t.status, dateKey: beijingDateKey(now) };
     });
   }
@@ -5834,10 +6507,19 @@ export class Employee {
     return out;
   }
   /** 外部事件（点名、CI、评论、到点）接入已有任务。不新建执行器，也不轮询找活。 */
-  async intake(event: WorkEvent, now = event.at || Date.now()) {
-    return this.update((s) => this.applyEvent(s, event, now));
+  async intake(
+    event: WorkEvent,
+    now = event.at || Date.now(),
+    meta?: { rawIdentity?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
+  ) {
+    return this.update((s) => this.applyEvent(s, event, now, meta));
   }
-  private applyEvent(s: EmployeeState, event: WorkEvent, now: number) {
+  private applyEvent(
+    s: EmployeeState,
+    event: WorkEvent,
+    now: number,
+    meta?: { rawIdentity?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
+  ) {
     if (s.sleeping) return { action: "ignore" as const, reason: "sleeping" };
     if (event.schedule?.repeat?.kind === "interval") {
       assert(
@@ -5847,7 +6529,67 @@ export class Employee {
         `间隔分钟数需在 ${MIN_SCHEDULE_INTERVAL_MINUTES}–${MAX_SCHEDULE_INTERVAL_MINUTES} 之间（最低不能低于 ${MIN_SCHEDULE_INTERVAL_MINUTES} 分钟）`,
       );
     }
-    const views = s.tasks.map((task) => ({
+    const isScheduleEvent = event.item.kind === "schedule" && Boolean(event.schedule);
+    const matchesScheduleScope = (task: Task) => {
+      if (meta?.groupId) return task.group?.groupId === meta.groupId;
+      if (event.schedule?.byOwner === false) return !task.group?.groupId && task.schedule?.byOwner === false;
+      return !task.group?.groupId && task.schedule?.byOwner !== false;
+    };
+    if (isScheduleEvent && event.schedule?.repeat) {
+      const baseKey = workKey(event.item);
+      const rawId = meta?.rawIdentity || event.item.id;
+      const uiBaseKey = !meta?.groupId && event.schedule.byOwner !== false ? `schedule:${rawId}` : baseKey;
+      const existingRecurring = s.tasks.find(
+        (task) =>
+          !ended(task.status) &&
+          isScheduleTemplate(task) &&
+          matchesScheduleScope(task) &&
+          (task.key === baseKey ||
+            Boolean(task.key?.startsWith(`${uiBaseKey}-`)) ||
+            scheduleIdentity(task.text || "") === rawId),
+      );
+      if (existingRecurring) {
+        this.rememberEvent(existingRecurring, event, false);
+        if (sameRepeatRule(existingRecurring.schedule?.repeat, event.schedule.repeat)) {
+          return {
+            action: "leave" as const,
+            taskId: existingRecurring.id,
+            reason: "已存在相同周期的定时模板，未重复创建或覆盖",
+            status: existingRecurring.status,
+          };
+        }
+        const snap = scheduleAuditSnapshot(existingRecurring);
+        appendScheduleAudit(existingRecurring, {
+          at: now,
+          source: "chat_intake",
+          action: "chat_overwrite_blocked",
+          actorId: meta?.actorId,
+          actorName: meta?.actorName,
+          sessionId: meta?.sessionId,
+          before: snap,
+          after: snap,
+          note: `聊天消息尝试改为「${formatRepeatLabel(event.schedule.repeat)}」，已拦截并保留原规则「${formatRepeatLabel(existingRecurring.schedule?.repeat)}」`,
+        });
+        return {
+          action: "leave" as const,
+          taskId: existingRecurring.id,
+          status: existingRecurring.status,
+          conflict: "existing_recurring_schedule" as const,
+          existingRepeat: existingRecurring.schedule!.repeat,
+          requestedRepeat: event.schedule.repeat,
+          reason: `已存在同主题周期定时模板（${existingRecurring.id}，当前规则：${formatRepeatLabel(existingRecurring.schedule?.repeat)}），聊天消息不会自动覆盖；请前往「日程表」手动编辑。`,
+        };
+      }
+    }
+    const candidateTasks = isScheduleEvent
+      ? s.tasks.filter(
+          (task) =>
+            !task.scheduleTemplateId &&
+            Boolean(task.schedule?.repeat) === Boolean(event.schedule?.repeat) &&
+            matchesScheduleScope(task),
+        )
+      : s.tasks;
+    const views = candidateTasks.map((task) => ({
       id: task.id,
       key: task.key || "",
       status: task.status,
@@ -5862,7 +6604,7 @@ export class Employee {
     const plan = planIntake(views, event, now);
     const found = (taskId?: string) => s.tasks.find((task) => task.id === taskId);
     if (plan.action === "ignore") {
-      const existing = s.tasks.find((task) => task.key === workKey(event.item));
+      const existing = candidateTasks.find((task) => task.key === workKey(event.item));
       return { action: plan.action, taskId: existing?.id, reason: plan.reason, status: existing?.status };
     }
     if (plan.action === "leave") {
@@ -5872,6 +6614,10 @@ export class Employee {
     }
     if (plan.action === "attach" || plan.action === "queue-fire") {
       const task = found(plan.taskId)!;
+      if (plan.action === "queue-fire" && isScheduleTemplate(task) && event.userInitiated) {
+        this.rememberEvent(task, event, false);
+        return { action: "leave" as const, taskId: task.id, reason: "周期定时已有执行进行中，聊天消息不注入补跑", status: task.status };
+      }
       this.rememberEvent(task, event, true);
       if (plan.action === "queue-fire") {
         const schedule = task.schedule || event.schedule;
@@ -5916,6 +6662,7 @@ export class Employee {
         owner: parent.owner || { token: s.ownerId || "", name: "" },
         employeeId: this.employeeId,
         execution: childExecution,
+        ...(meta?.group ? { group: clone(meta.group) } : parent.group ? { group: clone(parent.group) } : {}),
         key: workKey(event.item),
         nextCheckAt: plan.nextCheckAt,
         plan: [],
@@ -5931,6 +6678,18 @@ export class Employee {
         origin: parent.id,
         ...chainMeta,
       };
+      if (child.schedule) {
+        appendScheduleAudit(child, {
+          at: now,
+          source: "chat_intake",
+          action: "create",
+          actorId: meta?.actorId,
+          actorName: meta?.actorName,
+          sessionId: meta?.sessionId,
+          after: scheduleAuditSnapshot(child),
+          note: `对话接入创建定时：${formatRepeatLabel(child.schedule.repeat)}`,
+        });
+      }
       s.tasks.push(child);
       return { action: "spawn_followup" as const, taskId: child.id, parentTaskId: parent.id, chainId: child.chainId, reason: plan.reason, status: child.status };
     }
@@ -5949,6 +6708,7 @@ export class Employee {
       owner: { token: s.ownerId || "", name: "" },
       employeeId: this.employeeId,
       execution: bound.execution,
+      ...(meta?.group ? { group: clone(meta.group) } : {}),
       key: workKey(event.item),
       nextCheckAt: plan.nextCheckAt,
       plan: [],
@@ -5961,6 +6721,18 @@ export class Employee {
       inbox: [],
       waiting: plan.status === "waiting" ? plan.reason : "",
     };
+    if (task.schedule) {
+      appendScheduleAudit(task, {
+        at: now,
+        source: "chat_intake",
+        action: "create",
+        actorId: meta?.actorId,
+        actorName: meta?.actorName,
+        sessionId: meta?.sessionId,
+        after: scheduleAuditSnapshot(task),
+        note: `对话接入创建定时：${formatRepeatLabel(task.schedule.repeat)}`,
+      });
+    }
     s.tasks.push(task);
     return { action: "start" as const, taskId: task.id, reason: plan.reason, status: task.status };
   }
@@ -6030,6 +6802,7 @@ export class Employee {
     target.nextCheckAt = 0;
     delete target.waitingAssist;
     delete target.waitStreak;
+    delete target.waitYieldToNextCycle;
     if (target.schedule) delete target.schedule.queuedFire;
     const stopSessions = [
       ...new Set(
@@ -6070,8 +6843,10 @@ export class Employee {
     const childId = id("t");
     const execution = template.execution ? clone(template.execution) : this.bindExecution(s).execution;
     const titleSnap = templateDisplayTitle(template);
+    const pendingCheckpoint = stats.latestRunPendingCheckpoint ? clip(stats.latestRunPendingCheckpoint, 800) : undefined;
+    delete stats.latestRunPendingCheckpoint;
     const priorRun: PriorScheduleRunSnapshot | undefined =
-      stats.latestRunId && stats.latestRunId !== childId && (stats.latestRunSummary || stats.latestRunStatus)
+      stats.latestRunId && stats.latestRunId !== childId && (stats.latestRunSummary || stats.latestRunStatus || pendingCheckpoint)
         ? {
             id: stats.latestRunId,
             ...(typeof stats.latestRunSeq === "number" ? { runSeq: stats.latestRunSeq } : {}),
@@ -6079,6 +6854,7 @@ export class Employee {
             ...(stats.latestRunStatus ? { status: stats.latestRunStatus } : {}),
             silent: Boolean(stats.latestRunSilent),
             ...(stats.latestRunSummary ? { summary: clip(stats.latestRunSummary, 400) } : {}),
+            ...(pendingCheckpoint ? { cycleHandedOff: true, pendingCheckpoint } : {}),
           }
         : undefined;
     const handoffBits: string[] = [];
@@ -6113,6 +6889,7 @@ export class Employee {
       scheduleTemplateId: template.id,
       runSeq,
       scheduleFiredAt: now,
+      ...(template.schedule?.dueAt && template.schedule.dueAt > now ? { scheduleNextDueAt: template.schedule.dueAt } : {}),
       scheduleTrigger: trigger,
       scheduleByOwner: template.schedule?.byOwner !== false && (!template.group || Boolean(template.group.byOwner)),
       scheduleRequest: template.schedule?.request || template.text,
@@ -6140,6 +6917,10 @@ export class Employee {
     stats.totalRuns = runSeq;
     stats.activeRunId = child.id;
     stats.activeRunStatus = child.status;
+    delete stats.activeRunNextCheckAt;
+    delete stats.activeRunCheckpoint;
+    delete stats.activeRunWaitCount;
+    delete stats.activeRunHandoffPending;
     stats.latestRunId = child.id;
     stats.latestRunSeq = runSeq;
     stats.latestRunAt = now;
@@ -6159,13 +6940,37 @@ export class Employee {
     if (!ended(child.status)) {
       stats.activeRunId = child.id;
       stats.activeRunStatus = child.status;
+      if (child.status === "deferred") {
+        if (typeof child.nextCheckAt === "number" && child.nextCheckAt > 0) stats.activeRunNextCheckAt = child.nextCheckAt;
+        else delete stats.activeRunNextCheckAt;
+        if (child.checkpoint) stats.activeRunCheckpoint = excerpt(child.checkpoint, 120);
+        else delete stats.activeRunCheckpoint;
+        if (typeof child.waitCount === "number" && child.waitCount > 0) stats.activeRunWaitCount = child.waitCount;
+        else delete stats.activeRunWaitCount;
+        if (child.waitYieldToNextCycle) stats.activeRunHandoffPending = true;
+        else delete stats.activeRunHandoffPending;
+      } else {
+        delete stats.activeRunNextCheckAt;
+        delete stats.activeRunCheckpoint;
+        delete stats.activeRunWaitCount;
+        delete stats.activeRunHandoffPending;
+      }
       if (stats.latestRunId === child.id) stats.latestRunStatus = child.status;
       if (["waiting", "approval"].includes(child.status) && template.schedule?.queuedFire) {
         delete template.schedule.queuedFire;
         if (template.schedule.repeat && !(template.schedule.dueAt > 0) && !ended(template.status)) {
+          const beforeSnap = scheduleAuditSnapshot(template);
           template.status = "done";
           template.nextCheckAt = 0;
           template.finishedAt = now;
+          appendScheduleAudit(template, {
+            at: now,
+            source: "system",
+            action: "exhausted",
+            before: beforeSnap,
+            after: scheduleAuditSnapshot(template),
+            note: "有限周期定时已到结束边界",
+          });
         }
       }
       return { pruneSessions: [], triggerCatchup: false };
@@ -6179,6 +6984,21 @@ export class Employee {
     if (stats.activeRunId === child.id) {
       delete stats.activeRunId;
       delete stats.activeRunStatus;
+      delete stats.activeRunNextCheckAt;
+      delete stats.activeRunCheckpoint;
+      delete stats.activeRunWaitCount;
+      delete stats.activeRunHandoffPending;
+    }
+    if (child.cycleHandedOff) {
+      stats.consecutiveHandoffs = (stats.consecutiveHandoffs || 0) + 1;
+      if (child.handoffCarried && child.checkpoint) {
+        stats.latestRunPendingCheckpoint = clip(String(child.checkpoint).trim(), 800);
+      } else {
+        delete stats.latestRunPendingCheckpoint;
+      }
+    } else {
+      delete stats.consecutiveHandoffs;
+      delete stats.latestRunPendingCheckpoint;
     }
     if (!stats.latestRunSeq || (child.runSeq || 0) >= stats.latestRunSeq) {
       stats.latestRunId = child.id;
@@ -6212,9 +7032,18 @@ export class Employee {
       !template.schedule.queuedFire &&
       !ended(template.status)
     ) {
+      const beforeSnap = scheduleAuditSnapshot(template);
       template.status = "done";
       template.nextCheckAt = 0;
       template.finishedAt = now;
+      appendScheduleAudit(template, {
+        at: now,
+        source: "system",
+        action: "exhausted",
+        before: beforeSnap,
+        after: scheduleAuditSnapshot(template),
+        note: "有限周期定时已完成全部拍次",
+      });
     }
     const pruneSessions: string[] = [];
     if (child.status === "done" && child.silent) {
@@ -6242,6 +7071,43 @@ export class Employee {
     }
     return { pruneSessions, triggerCatchup };
   }
+  /** Auto-settle a model-deferred (task_wait) recurring child at a cycle boundary or wake-skip, preserving bounded checkpoint handoff. */
+  private autoSettleDeferredChild(
+    s: EmployeeState,
+    template: Task,
+    child: Task,
+    now: number,
+    opts: { reason: "cycle_boundary" | "wake_skip"; clearQueuedFire?: boolean },
+  ): { pruneSessions: string[]; childId: string; sessions: string[] } {
+    const handoffCheckpoint = String(child.checkpoint || "").trim();
+    const stats = (template.scheduleStats = { ...emptyScheduleStats(), ...(template.scheduleStats || {}) });
+    const prevConsecutive = stats.consecutiveHandoffs || 0;
+    const canHandoff = Boolean(handoffCheckpoint) && prevConsecutive < RECURRING_MAX_CONSECUTIVE_HANDOFFS;
+    child.status = "done";
+    child.silent = true;
+    child.delivered = false;
+    child.finishedAt = now;
+    child.nextCheckAt = 0;
+    child.cycleHandedOff = true;
+    child.handoffCarried = canHandoff;
+    delete child.waitYieldToNextCycle;
+    child.result =
+      opts.reason === "wake_skip"
+        ? canHandoff
+          ? `热心市民睡眠期间已跨过定时周期，原异步等待已自动收口并交接给后续周期：\n${handoffCheckpoint}`
+          : "热心市民睡眠期间已跨过定时周期，原异步等待已自动收口。"
+        : canHandoff
+          ? `本轮周期已到达下一拍边界，原异步等待已自动收口并交接给下一拍：\n${handoffCheckpoint}`
+          : `本轮周期已到达下一拍边界，原异步等待已自动收口${handoffCheckpoint && !canHandoff ? "（连续跨周期交接已达上限，不再延续旧恢复点）" : ""}。`;
+    child.summary = excerpt(
+      canHandoff ? `异步等待跨周期交接：${handoffCheckpoint}` : "异步等待跨周期已自动收口",
+      200,
+    );
+    if (opts.clearQueuedFire && template.schedule) delete template.schedule.queuedFire;
+    const sync = this.syncTemplateFromChild(s, child, now);
+    const sessions = [...new Set([child.workSession, child.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
+    return { pruneSessions: sync.pruneSessions, childId: child.id, sessions };
+  }
   /** 重复周期的一轮结束：还是这一条，下一拍再做用户点名的那一件，不补跑错过的每一拍。 */
   private armSchedule(task: Task, now: number, boundarySeq = 0) {
     const schedule = task.schedule;
@@ -6249,9 +7115,18 @@ export class Employee {
     const upcoming = schedule.dueAt > now ? schedule.dueAt : nextRepeatDue(schedule.repeat, now);
     delete schedule.queuedFire;
     if (!upcoming) {
+      const beforeSnap = scheduleAuditSnapshot(task);
       task.status = "done";
       task.nextCheckAt = 0;
       task.finishedAt = now;
+      appendScheduleAudit(task, {
+        at: now,
+        source: "system",
+        action: "exhausted",
+        before: beforeSnap,
+        after: scheduleAuditSnapshot(task),
+        note: "有限周期定时已完成全部拍次",
+      });
       return;
     }
     schedule.dueAt = upcoming;
@@ -6275,6 +7150,14 @@ export class Employee {
     delete task.settleNudges;
     task.settlePreferred = false;
     delete task.waitStreak;
+    delete task.waitCount;
+    delete task.waitFirstAt;
+    delete task.deferKind;
+    delete task.waitYieldToNextCycle;
+    delete task.cycleHandedOff;
+    delete task.handoffCarried;
+    delete task.bgParkCount;
+    delete task.bgParkCapped;
     delete task.hadRecovery;
     delete task.toldUserAt;
     task.cycleBaselineRevision = task.revision || 0;
@@ -6354,9 +7237,12 @@ export class Employee {
       probeHasDeferredQuantum = false,
       needsTx = false;
     const probeActiveChildren = new Map<string, Task>();
+    const probeTemplates = new Map<string, Task>();
     for (const task of probeTasks) {
       if (task.scheduleTemplateId && !ended(task.status)) {
         probeActiveChildren.set(task.scheduleTemplateId, task);
+      } else if (isScheduleTemplate(task) && !isLegacyInFlightCycle(task)) {
+        probeTemplates.set(task.id, task);
       }
     }
     for (const task of probeTasks) {
@@ -6381,18 +7267,25 @@ export class Employee {
         if (ended(task.status)) continue;
         const activeChild = probeActiveChildren.get(task.id);
         const due = task.schedule?.dueAt || 0;
+        const hasQueuedFire = Boolean(task.schedule?.queuedFire);
         if (activeChild) {
-          if (due > now) probeNext = Math.min(probeNext, due);
-          else if (due > 0) needsTx = true;
+          if (isModelDeferredChild(activeChild) && !this.busy.has(activeChild.id) && (hasQueuedFire || (due > 0 && due <= now))) {
+            needsTx = true;
+            probeHasPhase2 = true;
+          } else if (due > now) {
+            probeNext = Math.min(probeNext, due);
+          } else if (due > 0) {
+            needsTx = true;
+          }
           continue;
         }
         const waitClient = task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined;
         if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
-        if (!task.schedule?.queuedFire && due > now) {
+        if (!hasQueuedFire && due > now) {
           probeNext = Math.min(probeNext, due);
           continue;
         }
-        if (!task.schedule?.queuedFire && due <= 0) continue;
+        if (!hasQueuedFire && due <= 0) continue;
         probeHasPhase2 = true;
         if (globalAvail <= 0) {
           probeGlobalContended = true;
@@ -6409,12 +7302,24 @@ export class Employee {
       const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
       if (due && !["stopped", "cancelled", "sealed", "done"].includes(task.status)) {
         if (due > now) probeNext = Math.min(probeNext, due);
-        else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
+        else if (isLegacyInFlightCycle(task) && isModelDeferredChild(task) && !this.busy.has(task.id)) {
+          needsTx = true;
+          probeHasPhase2 = true;
+        } else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
           needsTx = true;
         }
       }
       const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
       if (this.busy.has(task.id) || !canStart || (task.backgroundWait && !task.backgroundWait.ready)) continue;
+      if (task.waitYieldToNextCycle && task.scheduleTemplateId) {
+        const parentTpl = probeTemplates.get(task.scheduleTemplateId);
+        const parentReady = Boolean(
+          parentTpl &&
+            !ended(parentTpl.status) &&
+            (Boolean(parentTpl.schedule?.queuedFire) || ((parentTpl.schedule?.dueAt || 0) > 0 && parentTpl.schedule!.dueAt <= now)),
+        );
+        if (parentReady) continue;
+      }
       const waitClient = (task.status === "recovering" ? task.recovery?.waitClient : undefined) || (task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined);
       if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
       if ((task.nextCheckAt || 0) > now) {
@@ -6529,18 +7434,25 @@ export class Employee {
             changed = true;
           }
         }
-        // 只为已经记下的定时醒一次。正在跑的那一拍到点了就排队，不另开、不打断。
+        // 只为已经记下的定时醒一次。正在跑的那一拍到点了就排队，不另开、不打断；模型 task_wait 跨周期则自动收口并交接恢复点。
+        const autoSettledCleanup: Array<{ pruneSessions: string[]; childId: string; sessions: string[] }> = [];
         for (const t of s.tasks) {
           const due = t.schedule?.repeat ? t.schedule.dueAt || 0 : 0;
-          if (!due || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
+          const hasQueuedFire = Boolean(t.schedule?.repeat && t.schedule.queuedFire);
+          if ((!due && !hasQueuedFire) || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
           if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
             const activeChild = this.activeChildOf(s, t.id);
             if (activeChild) {
-              if (due > now) {
+              if (isModelDeferredChild(activeChild) && !this.busy.has(activeChild.id) && (hasQueuedFire || (due > 0 && due <= now))) {
+                autoSettledCleanup.push(this.autoSettleDeferredChild(s, t, activeChild, now, { reason: "cycle_boundary" }));
+                changed = true;
+              } else if (due > now) {
                 next = Math.min(next, due);
-              } else {
-                const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
-                const runnableChild = ["queued", "running", "recovering", "deferred"].includes(activeChild.status);
+              } else if (due > 0) {
+                const upcoming = nextRepeatDue(t.schedule!.repeat!, now, { fromSlot: true });
+                const runnableChild =
+                  ["queued", "running", "recovering"].includes(activeChild.status) ||
+                  (activeChild.status === "deferred" && (Boolean(activeChild.backgroundWait) || Boolean(activeChild.backoffYield)));
                 if (upcoming) {
                   t.schedule!.dueAt = upcoming;
                   t.nextCheckAt = upcoming;
@@ -6556,8 +7468,17 @@ export class Employee {
                       t.schedule!.queuedFire = { at: now, eventId: `schedule:${due}` };
                     }
                   } else {
+                    const beforeSnap = scheduleAuditSnapshot(t);
                     t.status = "done";
                     t.finishedAt = now;
+                    appendScheduleAudit(t, {
+                      at: now,
+                      source: "system",
+                      action: "exhausted",
+                      before: beforeSnap,
+                      after: scheduleAuditSnapshot(t),
+                      note: "有限周期定时已到达最后边界",
+                    });
                   }
                 }
                 changed = true;
@@ -6566,7 +7487,15 @@ export class Employee {
             continue;
           }
           if (due > now) next = Math.min(next, due);
-          else if (this.busy.has(t.id) || t.status === "running" || t.backgroundWait) {
+          else if (isLegacyInFlightCycle(t) && isModelDeferredChild(t) && !this.busy.has(t.id) && due > 0) {
+            delete t.waitStreak;
+            delete t.waitCount;
+            delete t.waitFirstAt;
+            delete t.deferKind;
+            delete t.waitYieldToNextCycle;
+            t.nextCheckAt = due;
+            changed = true;
+          } else if (this.busy.has(t.id) || t.status === "running" || t.backgroundWait) {
             if (!t.schedule!.queuedFire) {
               t.schedule!.queuedFire = { at: now, eventId: `schedule:${due}` };
               changed = true;
@@ -6610,15 +7539,24 @@ export class Employee {
             }
             const trigger = hasQueuedFire ? "queued_catchup" : "schedule";
             if (due <= now) {
-              const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
+              const upcoming = nextRepeatDue(t.schedule!.repeat!, now, { fromSlot: true });
               if (upcoming) {
                 t.schedule!.dueAt = upcoming;
                 t.nextCheckAt = upcoming;
                 next = Math.min(next, upcoming);
               } else {
+                const beforeSnap = scheduleAuditSnapshot(t);
                 t.status = "done";
                 t.nextCheckAt = 0;
                 t.finishedAt = now;
+                appendScheduleAudit(t, {
+                  at: now,
+                  source: "system",
+                  action: "exhausted",
+                  before: beforeSnap,
+                  after: scheduleAuditSnapshot(t),
+                  note: "有限周期定时已触发最后一次执行",
+                });
               }
             } else {
               t.nextCheckAt = due;
@@ -6637,6 +7575,15 @@ export class Employee {
           const canStart = ["queued", "deferred", "recovering"].includes(t.status) || (t.status === "failed" && !!t.schedule);
           if (this.busy.has(t.id) || !canStart || (t.backgroundWait && !t.backgroundWait.ready))
             continue;
+          if (t.waitYieldToNextCycle && t.scheduleTemplateId) {
+            const parentTpl = s.tasks.find((x) => x.id === t.scheduleTemplateId);
+            const parentReady = Boolean(
+              parentTpl &&
+                !ended(parentTpl.status) &&
+                (Boolean(parentTpl.schedule?.queuedFire) || ((parentTpl.schedule?.dueAt || 0) > 0 && parentTpl.schedule!.dueAt <= now)),
+            );
+            if (parentReady) continue;
+          }
           // 这台设备还没回连（或已待命）：不派发、不换设备、不改到服务端执行。
           const waitClient = (t.status === "recovering" ? t.recovery?.waitClient : undefined) || (t.deviceOnly && t.execution?.localAgent ? t.execution.clientId : undefined);
           if (waitClient && !this.waitClientReady(t.execution?.ownerId || s.ownerId, waitClient)) continue;
@@ -6726,6 +7673,7 @@ export class Employee {
           delete t.backgroundWait;
           delete t.quantumYield;
           delete t.backoffYield;
+          delete t.waitYieldToNextCycle;
           if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
           const scheduledFire =
             !!t.schedule &&
@@ -6744,7 +7692,7 @@ export class Employee {
             };
             t.proactive = true;
             if (t.schedule!.repeat) {
-              const upcoming = nextRepeatDue(t.schedule!.repeat, now);
+              const upcoming = nextRepeatDue(t.schedule!.repeat, now, { fromSlot: true });
               if (upcoming) {
                 t.schedule!.dueAt = upcoming;
                 next = Math.min(next, upcoming);
@@ -6765,6 +7713,18 @@ export class Employee {
           changed = true;
         }
         if (changed) await this.save(s);
+        if (autoSettledCleanup.length) {
+          this.store.afterCommit(() => {
+            for (const item of autoSettledCleanup) {
+              this.releaseWorkspace(item.childId, false, undefined, true);
+              if (item.sessions.length) void this.runtime.cleanupTaskBackground?.(item.sessions);
+              for (const sid of item.pruneSessions) {
+                void this.store.deleteSession(sid).catch(() => {});
+                void this.store.remove(TASK_BRIEF_KIND, sid).catch(() => {});
+              }
+            }
+          });
+        }
         if (updateContention) this.store.afterCommit(() => this.setSlotContention(resGlobalContended, resLocalContended));
       });
     } catch (error) {
@@ -6986,7 +7946,7 @@ export class Employee {
           ...(task.scheduleTrigger ? { trigger: task.scheduleTrigger } : {}),
         };
         const prior = task.priorRun;
-        if (prior && (prior.summary || prior.status)) {
+        if (prior && (prior.summary || prior.status || prior.pendingCheckpoint)) {
           handoffPayload.lastRun = {
             ...(prior.id ? { id: prior.id } : {}),
             ...(typeof prior.runSeq === "number" ? { runSeq: prior.runSeq } : {}),
@@ -6994,6 +7954,13 @@ export class Employee {
             ...(prior.status ? { status: prior.status } : {}),
             silent: Boolean(prior.silent),
             ...(prior.summary ? { summary: clip(prior.summary, 400) } : {}),
+            ...(prior.cycleHandedOff ? { cycleHandedOff: true } : {}),
+            ...(prior.pendingCheckpoint
+              ? {
+                  pendingCheckpoint: clip(prior.pendingCheckpoint, 800),
+                  handoffNote: "上轮异步等待触及周期边界并交接至此；先核查该外部作业是否已结束，勿重复提交，也勿无外部作业时继续 task_wait 轮询。",
+                }
+              : {}),
           };
         }
         if (stats?.latestDeliveredSummary) {
@@ -7222,15 +8189,38 @@ export class Employee {
                       t.queueReason = "收到用户新指令，跳过挂起立即续做（后台作业保持运行）。";
                       willPark = true;
                     } else {
-                      this.clearRecovery(t);
-                      const live: LiveSuspension = { session, token: parkToken || id("w"), wait: suspension };
-                      t.backgroundWait = { token: live.token, session };
-                      t.status = "deferred";
-                      t.nextCheckAt = 0;
-                      t.queueReason = result = "已让出执行名额，后台结果返回后在原会话续做。";
-                      noticeToEmit = await this.store.append(session, { role: "assistant", notice: true, text: result });
-                      liveToRegister = live;
-                      willPark = true;
+                      const isBgCappedScope = Boolean(t.scheduleTemplateId || t.schedule?.repeat || t.spawnedFromScheduleTemplateId);
+                      if (isBgCappedScope && (t.bgParkCount || 0) >= RECURRING_CHILD_MAX_BG_PARKS) {
+                        this.clearRecovery(t);
+                        delete t.backgroundWait;
+                        delete t.quantumYield;
+                        delete t.backoffYield;
+                        delete t.waitYieldToNextCycle;
+                        t.bgParkCapped = true;
+                        willPark = false;
+                        if (t.scheduleTemplateId || t.spawnedFromScheduleTemplateId) {
+                          t.status = "done";
+                          t.silent = Boolean(t.scheduleTemplateId);
+                          t.delivered = false;
+                          t.result = `本轮执行后台挂起次数已达上限（${RECURRING_CHILD_MAX_BG_PARKS} 次），已终止后台作业并自动结束本轮。`;
+                          t.summary = excerpt(t.result, 200);
+                        } else {
+                          t.result = `本轮周期执行后台挂起次数已达上限（${RECURRING_CHILD_MAX_BG_PARKS} 次），已终止后台作业并排到下一周期。`;
+                          const boundarySeq = session ? await this.store.lastSeq(session) : 0;
+                          this.armSchedule(t, Date.now(), boundarySeq);
+                        }
+                      } else {
+                        if (isBgCappedScope) t.bgParkCount = (t.bgParkCount || 0) + 1;
+                        this.clearRecovery(t);
+                        const live: LiveSuspension = { session, token: parkToken || id("w"), wait: suspension };
+                        t.backgroundWait = { token: live.token, session };
+                        t.status = "deferred";
+                        t.nextCheckAt = 0;
+                        t.queueReason = result = "已让出执行名额，后台结果返回后在原会话续做。";
+                        noticeToEmit = await this.store.append(session, { role: "assistant", notice: true, text: result });
+                        liveToRegister = live;
+                        willPark = true;
+                      }
                     }
                   } else if (this.absorbStep(t)) {
                     // 这一步已经结束，才吸收期间送到的事件或被错过的一拍。
@@ -7352,6 +8342,7 @@ export class Employee {
                     const cleanOwnerDone =
                       (!t.group || Boolean(t.group.byOwner)) &&
                       !t.hadRecovery &&
+                      !t.bgParkCapped &&
                       !(t.failures || 0) &&
                       !t.approvedPartial &&
                       !t.hadApprovedPartial &&
@@ -7429,7 +8420,7 @@ export class Employee {
                   }
                   if (wakeAtAfterCommit !== undefined) this.wake(wakeAtAfterCommit);
                   this.busy.delete(job.id);
-                  if (templateSync.triggerCatchup) this.schedule();
+                  if (templateSync.triggerCatchup || t.waitYieldToNextCycle) this.schedule();
                 });
         });
         parked = willPark;

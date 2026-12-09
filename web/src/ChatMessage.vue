@@ -15,6 +15,8 @@ import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
+import { exportResult } from "./export-result.js";
+import { formatChunkLoadError } from "./chunk-recovery.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
 import { quoteOf } from "../../shared/chat-quote";
@@ -166,11 +168,10 @@ async function runExport(format) {
   try {
     const resolved = await resolveExportTask();
     if (!resolved.markdown) throw Error("该任务暂无可导出的完整结果");
-    const { exportResult } = await import("./export-result.js");
     await exportResult(format, { title: exportTitleOf(resolved.task?.text || props.message.tasks?.[0]?.title), request: resolved.task?.text, markdown: resolved.markdown, archiveBase: archiveBase.value });
     exportOpen.value = false;
   } catch (error) {
-    exportError.value = error?.message || String(error);
+    exportError.value = formatChunkLoadError(error);
   } finally {
     exporting.value = false;
   }

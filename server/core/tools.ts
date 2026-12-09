@@ -152,6 +152,97 @@ import { collectStaticDirectory, type CollectedPreview } from "./previews";
 import { usageScope } from "./request-usage";
 
 const MARKDOWN_DELIVERABLE_EXT = /\.(?:md|markdown)$/i;
+const AGENT_CHILD_READONLY_ACTIONS = new Set([
+  "list",
+  "inspect",
+  "memory_search",
+  "vault_list",
+  "vault_get",
+]);
+
+function parseSleepSegmentSeconds(segment: string): number | undefined {
+  const s = segment.trim();
+  if (!s) return undefined;
+  const posix = /^sleep\s+(\d+(?:\.\d+)?)\s*([smhd]?)(?:\s*&)?$/i.exec(s);
+  if (posix) {
+    const val = Number(posix[1]);
+    if (!Number.isFinite(val)) return undefined;
+    const unit = (posix[2] || "s").toLowerCase();
+    const mult = unit === "d" ? 86400 : unit === "h" ? 3600 : unit === "m" ? 60 : 1;
+    return val * mult;
+  }
+  const psSec = /^start-sleep\s+(?:(?:-seconds|-sec|-s)\s+)?(\d+(?:\.\d+)?)$/i.exec(s);
+  if (psSec) {
+    const val = Number(psSec[1]);
+    return Number.isFinite(val) ? val : undefined;
+  }
+  const psMs = /^start-sleep\s+(?:-milliseconds|-ms)\s+(\d+(?:\.\d+)?)$/i.exec(s);
+  if (psMs) {
+    const val = Number(psMs[1]);
+    return Number.isFinite(val) ? val / 1000 : undefined;
+  }
+  const winTimeout = /^timeout(?:\.exe)?\s+(?:\/nobreak\s+)?\/t\s+(\d+)(?:\s+\/nobreak)?(?:\s*>\s*nul)?$/i.exec(s);
+  if (winTimeout) {
+    const val = Number(winTimeout[1]);
+    return Number.isFinite(val) ? val : undefined;
+  }
+  const py = /^python3?\s+-c\s+(['"])\s*import\s+time\s*;\s*time\.sleep\(\s*(\d+(?:\.\d+)?)\s*\)\s*;?\s*\1$/i.exec(s);
+  if (py) {
+    const val = Number(py[2]);
+    return Number.isFinite(val) ? val : undefined;
+  }
+  const node = /^node\s+-e\s+(['"])\s*setTimeout\s*\(\s*(?:\(\)\s*=>\s*\{\s*\}|function\s*\(\)\s*\{\s*\})\s*,\s*(\d+)\s*\)\s*;?\s*\1$/i.exec(s);
+  if (node) {
+    const val = Number(node[2]);
+    return Number.isFinite(val) ? val / 1000 : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Detect pure timer-sleep commands (>= 30s or infinite sleep loop) used to fake polling/delays in bash.
+ * Allows short startup pauses (< 30s) and real commands that happen to mention sleep in arguments.
+ */
+export function detectPureLongSleepCommand(rawCommand: string): { seconds: number; infinite?: boolean } | undefined {
+  let body = rawCommand.trim();
+  if (!body) return undefined;
+  for (let i = 0; i < 3; i++) {
+    const stripped = body.replace(/^(?:cd(?:\s+\/d)?|Set-Location)\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)\s*(?:&&|;)\s*/i, "");
+    if (stripped === body) break;
+    body = stripped.trim();
+  }
+  for (let i = 0; i < 3; i++) {
+    const stripped = body.replace(/\s*(?:&&|;)\s*(?:echo|printf|true|date|Write-Output|Write-Host)(?:\s+[^;&|]*)?$/i, "");
+    if (stripped === body) break;
+    body = stripped.trim();
+  }
+  if (!body) return undefined;
+  const posixLoop = /^(?:while\s+(?:true|:|\[\s*1\s*-eq\s*1\s*\])\s*;\s*do|for\s*\(\(\s*;\s*;\s*\)\)\s*;\s*do)\s+(.+?)\s*;?\s*done$/is.exec(body);
+  if (posixLoop) {
+    const innerSecs = parseSleepSegmentSeconds(posixLoop[1]);
+    if (innerSecs !== undefined && innerSecs >= 1) return { seconds: innerSecs, infinite: true };
+  }
+  const psLoop = /^while\s*\(\s*\$true\s*\)\s*\{\s*(.+?)\s*;?\s*\}$/is.exec(body);
+  if (psLoop) {
+    const innerSecs = parseSleepSegmentSeconds(psLoop[1]);
+    if (innerSecs !== undefined && innerSecs >= 1) return { seconds: innerSecs, infinite: true };
+  }
+  const direct = parseSleepSegmentSeconds(body);
+  if (direct !== undefined) return direct >= 30 ? { seconds: direct } : undefined;
+  if (!/[|<>`$()]/.test(body) && /(?:&&|;)/.test(body)) {
+    const parts = body.split(/\s*(?:&&|;)\s*/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      let total = 0;
+      for (const part of parts) {
+        const secs = parseSleepSegmentSeconds(part);
+        if (secs === undefined) return undefined;
+        total += secs;
+      }
+      if (total >= 30) return { seconds: total };
+    }
+  }
+  return undefined;
+}
 const MARKDOWN_IMG_FAST_NEEDLES = [
   Buffer.from("!["),
   Buffer.from("/api/files/"),
@@ -574,12 +665,26 @@ export class Tools {
     if (!this.session.employeeId && !this.session.taskId) return { kind: "normal" };
     if (!this.session.taskId) return { kind: "chat", member: !!await this.guestRequest(), group: !!this.session.groupId };
     const guestTask = Boolean(await this.guestRequest());
+    let recurringRun = false;
+    let recurringSpawn = false;
+    if (this.session.employeeId && typeof this.engine.employeeFor === "function") {
+      try {
+        const employee = await this.engine.employeeFor(this.session);
+        const currentTask = await employee.findTask(this.session.taskId);
+        if (currentTask) {
+          recurringRun = Boolean(currentTask.scheduleTemplateId || currentTask.schedule?.repeat);
+          recurringSpawn = Boolean((currentTask as { spawnedFromScheduleTemplateId?: string }).spawnedFromScheduleTemplateId);
+        }
+      } catch {}
+    }
     return {
       kind: "task",
       taskId: this.session.taskId,
       // Only the isolated relay session lacks task_complete; a main task that switched to computer in its own session still delivers.
       computer: this.session.scene === "computer" && !!this.session.relayComputer,
       ...(guestTask ? { member: true } : {}),
+      ...(recurringRun ? { recurringRun: true } : {}),
+      ...(recurringSpawn ? { recurringSpawn: true } : {}),
     };
   }
   /** Matches Nova turn.rs::sync_polaris_prompt: disable Polaris when lightweight model equals current model. */
@@ -1692,6 +1797,13 @@ export class Tools {
       assert(typeof a.command === "string" && a.command.trim(), "command required");
       if (this.vaultUsedInRun || this.credentials.length > 0) assertCredentialInput(a.command, "bash");
       assertShellCommand(a.command);
+      if (this.session.employeeId && this.session.taskId) {
+        const sleepHit = detectPureLongSleepCommand(a.command);
+        assert(
+          !sleepHit,
+          `任务会话禁止使用纯定时器休眠命令（${sleepHit?.infinite ? "死循环休眠" : `检测到约 ${Math.round(sleepHit?.seconds || 0)} 秒休眠`}）模拟轮询或延时等待；等待已提交的外部异步作业或澄清回复请使用 task_wait，周期定时任务本轮无需继续处理请直接结束本轮。`,
+        );
+      }
       resolvedEndpoint = await this.resolveEndpoint(a);
       const agent = resolvedEndpoint.agent;
       let scopeCwd: string | undefined;
@@ -2246,6 +2358,12 @@ export class Tools {
   }
   private async employee(internal: Internal, tool = "", publicArgs: Obj = {}): Promise<Outcome> {
     const a = internal.args;
+    if (this.session.agentChild) {
+      assert(
+        AGENT_CHILD_READONLY_ACTIONS.has(String(a.action || "")),
+        "子代理会话（spawn_agent）仅允许只读查询任务状态、记忆或密码本，禁止修改任务状态、改期、等待或派发新任务；请将核查结果汇报父会话处理。",
+      );
+    }
     this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId ? await this.engine.store.lastMessage(this.session.id, "user") : undefined;
@@ -2431,7 +2549,14 @@ export class Tools {
       }
       // shortcut: 没有客户端消息ID时用序号与毫秒时间区分清空后的消息；需严格跨清空幂等时改用持久消息ID。
       const sourceId = source?.seq ? `${this.session.id}:${source.clientMessageId ? `${source.actorId || ""}:${source.clientMessageId}` : `${source.seq}:${source.at || 0}`}` : undefined;
-      const value = await employee.control(a, undefined, false, sourceId);
+      const auditActorId = source?.actorId || source?.group?.from?.id || this.session.ownerId;
+      const auditActorName = source?.group?.from?.name;
+      const value = await employee.control(a, undefined, false, sourceId, {
+        source: "model_chat",
+        actorId: auditActorId,
+        ...(auditActorName ? { actorName: auditActorName } : {}),
+        sessionId: this.session.id,
+      });
       return { value, task: await taskLink(a.id, a.action !== "stop" && !value.duplicate) };
     }
     if (a.action === "vault_get") await employee.authorizeTask(this.session.taskId || "", a);
@@ -2480,6 +2605,8 @@ export class Tools {
     // Strip untrusted model-supplied source/origin fields; trust only host-derived execOpts.origin.
     const { source: _untrustedSource, origin: _untrustedOrigin, ...addArgs } = rawAddArgs;
     const execOrigin: MemoryOrigin = this.session.taskId ? "model_task" : "model_chat";
+    const auditActorId = source?.actorId || source?.group?.from?.id || this.session.ownerId;
+    const auditActorName = source?.group?.from?.name;
     const result = await employee.execute(
       this.session.taskId || "",
       { ...addArgs, ...(a.action === "add" && (!this.session.employeeId || this.session.taskId) ? { cwd: this.session.cwd } : {}) },
@@ -2489,8 +2616,10 @@ export class Tools {
       preview,
       {
         origin: execOrigin,
+        auditSource: execOrigin,
         sessionId: this.session.id,
-        actorId: source?.actorId || source?.group?.from?.id || this.session.ownerId,
+        actorId: auditActorId,
+        ...(auditActorName ? { actorName: auditActorName } : {}),
       },
     );
     if (a.action === "list" && a.id && result.value?.task?.schedule?.repeat && !result.value.task.scheduleTemplateId && !result.value.recentChildRuns) {

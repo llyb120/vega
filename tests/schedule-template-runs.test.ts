@@ -2,7 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
-import { Employee, isScheduleTemplate, SCHEDULE_SILENT_RUN_RETENTION } from "../server/core/employee";
+import {
+  Employee,
+  isScheduleTemplate,
+  RECURRING_CHILD_MAX_BG_PARKS,
+  RECURRING_CHILD_MAX_SPAWNS,
+  RECURRING_MAX_CONSECUTIVE_HANDOFFS,
+  SCHEDULE_SILENT_RUN_RETENTION,
+} from "../server/core/employee";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey, upsertTaskBriefNote } from "../server/core/phase-context";
 import { projectScheduleDay } from "../shared/schedule-calendar";
 import { beijingTimestamp } from "../shared/time";
@@ -754,6 +761,527 @@ test("Option B finite endDate exhaustion while activeChild runs avoids 1ms busy-
     assert.equal(tCNext.nextWakeAt, Infinity);
   } finally {
     hold.release();
+    await box.finish();
+  }
+});
+
+test("minute-55 Park-to-Handoff preserves in-cycle wait, auto-settles at cycle boundary with pendingCheckpoint prompt, and caps consecutiveHandoffs at 2", async () => {
+  const box = await makeHarness();
+  try {
+    const realNow = Date.now();
+    const due1 = realNow + 4 * MINUTE;
+    const tpl = await box.employee.createSchedule(
+      { title: "每小时报告构建", text: "巡检并构建周报", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "owner" },
+      realNow - 60 * MINUTE,
+    );
+    // Align template dueAt to realNow + 4m (simulating minute 56 of a 60-minute cycle)
+    await box.employee.update((s) => {
+      const t = box.employee.task(s, tpl.id);
+      t.schedule!.dueAt = due1;
+      t.nextCheckAt = due1;
+    });
+
+    // Spawn Child #1 manually into the running state with firedAt = realNow - 56m
+    let child1Id = "";
+    let step = 0;
+    box.employee.runtime.run = async (session, prompt) => {
+      step++;
+      box.sessions.push(session);
+      box.prompts.push(prompt);
+      const s = await box.store.session(session);
+      const tid = s.taskId!;
+      box.taskIds.push(tid);
+      await box.store.append(session, { role: "tool", name: "bash", callId: `c-${step}`, text: '{"jobId":"rpt-99"}' });
+      if (step === 1) {
+        child1Id = tid;
+        // Backdate firedAt to realNow - 56m so cycleBoundaryAt (due1 = realNow + 4m) is 4 minutes away
+        await box.employee.updateTask(tid, (t) => {
+          t.scheduleFiredAt = realNow - 56 * MINUTE;
+          t.createdAt = realNow - 56 * MINUTE;
+        }, { schedule: false, notify: false });
+        // Wait #1 (1m): realNow + 1m < due1 -> normal in-cycle wait!
+        const w1 = await box.employee.execute(tid, { action: "defer", text: "已提交报告导出 job_id=rpt-99，等待结果" });
+        assert.equal(w1.value.ok, true);
+        assert.equal(w1.value.handedOffAtCycleBoundary, undefined);
+      } else if (step === 2) {
+        // Wait #2 (5m): realNow + 5m >= due1 -> Park-to-Handoff at cycleBoundaryAt!
+        const w2 = await box.employee.execute(tid, { action: "defer", text: "导出 job_id=rpt-99 仍在生成，继续等待" });
+        assert.equal(w2.value.ok, true);
+        assert.equal(w2.value.handedOffAtCycleBoundary, true);
+      } else if (step === 3) {
+        // Child #2 spawned at due1 with pendingCheckpoint; simulate another Park-to-Handoff (consecutive #2)
+        await box.employee.updateTask(tid, (t) => {
+          t.scheduleFiredAt = realNow - 56 * MINUTE;
+        }, { schedule: false, notify: false });
+        await box.employee.update((st) => {
+          const parent = box.employee.task(st, tpl.id);
+          parent.schedule!.dueAt = Date.now() + 30_000;
+          parent.nextCheckAt = parent.schedule!.dueAt;
+        });
+        const w3 = await box.employee.execute(tid, { action: "defer", text: "导出 job_id=rpt-99 第二轮继续等待" });
+        assert.equal(w3.value.ok, true);
+        assert.equal(w3.value.handedOffAtCycleBoundary, true);
+      } else if (step === 4) {
+        // Child #3 spawned after 2nd consecutive handoff -> still sees pendingCheckpoint; now simulate 3rd handoff (capped!)
+        await box.employee.update((st) => {
+          const parent = box.employee.task(st, tpl.id);
+          parent.schedule!.dueAt = Date.now() + 30_000;
+          parent.nextCheckAt = parent.schedule!.dueAt;
+        });
+        const w4 = await box.employee.execute(tid, { action: "defer", text: "导出 job_id=rpt-99 第三轮继续等待" });
+        assert.equal(w4.value.ok, true);
+        assert.equal(w4.value.handedOffAtCycleBoundary, true);
+      }
+      // step === 5 (Child #4): finishes silently (normal finish resets consecutiveHandoffs)
+    };
+
+    // Start Child #1 via manual runNow (does not disturb due1)
+    await box.employee.runScheduleNow(tpl.id, realNow);
+    await box.employee.tick(realNow);
+    await until(() => step === 1 && box.employee.busy.size === 0);
+
+    const c1AfterW1 = (await box.employee.findTask(child1Id))!;
+    assert.equal(c1AfterW1.status, "deferred");
+    assert.equal(c1AfterW1.waitCount, 1);
+    const tplAfterW1 = (await box.employee.findTask(tpl.id))!;
+    assert.equal(tplAfterW1.schedule?.dueAt, due1, "in-cycle task_wait must NOT alter template dueAt");
+    assert.equal(tplAfterW1.scheduleStats?.activeRunStatus, "deferred");
+    assert.equal(tplAfterW1.scheduleStats?.activeRunWaitCount, 1);
+    assert.ok((tplAfterW1.scheduleStats?.activeRunNextCheckAt || 0) > 0);
+
+    // Wake Child #1 at its Wait #1 nextCheckAt -> triggers Wait #2 Park-to-Handoff at due1
+    await box.employee.tick(c1AfterW1.nextCheckAt);
+    await until(() => step === 2 && box.employee.busy.size === 0);
+
+    const c1Parked = (await box.employee.findTask(child1Id))!;
+    assert.equal(c1Parked.status, "deferred");
+    assert.equal(c1Parked.nextCheckAt, due1);
+    assert.equal(c1Parked.waitYieldToNextCycle, true);
+    assert.equal((await box.employee.findTask(tpl.id))?.scheduleStats?.activeRunHandoffPending, true);
+
+    // At due1 sharp: tick() auto-settles Child #1 (cycleHandedOff=true) and spawns Child #2 with pendingCheckpoint!
+    const tBoundary = await box.employee.tick(due1);
+    assert.equal(tBoundary.claimed, 1);
+    await until(() => step === 3 && box.employee.busy.size === 0);
+
+    const c1Settled = (await box.employee.findTask(child1Id))!;
+    assert.equal(c1Settled.status, "done");
+    assert.equal(c1Settled.silent, true);
+    assert.equal(c1Settled.cycleHandedOff, true);
+    assert.equal(c1Settled.handoffCarried, true);
+    assert.match(c1Settled.summary || "", /rpt-99/);
+
+    const h2 = parseHandoffPayload(box.prompts[2]);
+    assert.equal(h2.runSeq, 2);
+    assert.equal(h2.lastRun?.cycleHandedOff, true);
+    assert.match(h2.lastRun?.pendingCheckpoint || "", /rpt-99/);
+    assert.ok(h2.lastRun?.handoffNote, "handoff prompt must include anti-loop handoffNote");
+
+    // Cycle #3 (after 2nd consecutive handoff — still carried because prevConsecutive was 1 < 2)
+    const due2 = (await box.employee.findTask(tpl.id))!.schedule!.dueAt;
+    await box.employee.tick(due2);
+    await until(() => step === 4 && box.employee.busy.size === 0);
+    const h3 = parseHandoffPayload(box.prompts[3]);
+    assert.equal(h3.runSeq, 3);
+    assert.equal(h3.lastRun?.cycleHandedOff, true);
+    assert.match(h3.lastRun?.pendingCheckpoint || "", /第二轮继续等待/);
+
+    // Cycle #4 (after 3rd consecutive handoff — prevConsecutive === RECURRING_MAX_CONSECUTIVE_HANDOFFS (2), so handoffCarried=false!)
+    const due3 = (await box.employee.findTask(tpl.id))!.schedule!.dueAt;
+    await box.employee.tick(due3);
+    await until(() => step === 5 && box.employee.busy.size === 0);
+    assert.equal(RECURRING_MAX_CONSECUTIVE_HANDOFFS, 2);
+    const h4 = parseHandoffPayload(box.prompts[4]);
+    assert.equal(h4.runSeq, 4);
+    assert.equal(h4.lastRun?.pendingCheckpoint, undefined, "3rd consecutive handoff must stop carrying stale pendingCheckpoint");
+    // Normal finish on Child #4 resets consecutiveHandoffs
+    assert.equal((await box.employee.findTask(tpl.id))?.scheduleStats?.consecutiveHandoffs, undefined);
+  } finally {
+    await box.finish();
+  }
+});
+
+test("queuedFire + finite endDate (dueAt=0) child calling task_wait after crossing dueAt settles immediately with zero 1ms spin", async () => {
+  const box = await makeHarness();
+  let hold = gate();
+  try {
+    const start = beijingTimestamp(2026, 11, 8, 9, 55);
+    const slot1 = beijingTimestamp(2026, 11, 8, 10, 0);
+    const slot2 = beijingTimestamp(2026, 11, 8, 10, 30);
+
+    // Case A: Finite endDate final slot (dueAt=0 + queuedFire) -> Child #1 crosses slot2 while running, then calls task_wait
+    const tplFinite = await box.employee.createSchedule(
+      {
+        title: "有限窗口防自旋",
+        text: "检查构建",
+        repeat: { kind: "interval", everyMinutes: 30, startDate: "2026-12-08", endDate: "2026-12-08", windowStart: "10:00", windowEnd: "10:30" },
+      },
+      { name: "owner" },
+      start,
+    );
+
+    let runs = 0;
+    let firstChildId = "";
+    box.employee.runtime.run = async (session) => {
+      runs++;
+      const s = await box.store.session(session);
+      const tid = s.taskId!;
+      await box.store.append(session, { role: "tool", name: "bash", callId: `bf-${runs}`, text: '{"jobId":"j-1"}' });
+      if (runs === 1) {
+        firstChildId = tid;
+        await hold.promise;
+        // Now slot2 has already fired -> template has dueAt=0 & queuedFire! Calling task_wait must mark overdue handoff cleanly.
+        const deferRes = await box.employee.execute(tid, { action: "defer", text: "等待 job_id=j-1 完成" });
+        assert.equal(deferRes.value.ok, true);
+        assert.equal(deferRes.value.handedOffAtCycleBoundary, true);
+      } else {
+        await box.employee.execute(tid, { action: "complete", deliverableRef: [], text: "末拍已完成", summary: "末拍已完成" });
+      }
+    };
+
+    await box.employee.tick(slot1);
+    await until(() => runs === 1 && !!firstChildId);
+    // Cross final slot2 while Child #1 is still running -> dueAt=0, queuedFire set
+    await box.employee.tick(slot2);
+    const midTpl = (await box.employee.findTask(tplFinite.id))!;
+    assert.equal(midTpl.schedule?.dueAt, 0);
+    assert.ok(midTpl.schedule?.queuedFire);
+
+    hold.release();
+    await until(() => box.employee.busy.size === 0);
+    assert.equal((await box.employee.findTask(firstChildId))?.waitYieldToNextCycle, true);
+
+    // Next tick MUST auto-settle Child #1 via Loop 2 (even though dueAt === 0!) and spawn Child #2 catch-up, marking template done
+    const settleTick = await box.employee.tick(slot2 + 1000);
+    assert.equal(settleTick.claimed, 1);
+    await until(() => runs === 2 && box.employee.busy.size === 0);
+
+    const c1Final = (await box.employee.findTask(firstChildId))!;
+    assert.equal(c1Final.status, "done");
+    assert.equal(c1Final.cycleHandedOff, true);
+    const tplFinal = (await box.employee.findTask(tplFinite.id))!;
+    assert.equal(tplFinal.status, "done");
+    assert.equal(tplFinal.schedule?.queuedFire, undefined);
+    assert.equal(tplFinal.scheduleAudit?.at(-1)?.action, "exhausted");
+    const idleTick = await box.employee.tick(slot2 + 2000);
+    assert.equal(idleTick.claimed, 0);
+    assert.equal(idleTick.nextWakeAt, Infinity);
+
+    // Case B: Infinite interval (dueAt advanced to 12:00 > now + queuedFire) -> Child #1 calls task_wait -> Loop 2 settles & spawns Child #2 immediately (no 1ms spin on Child #1!)
+    hold = gate();
+    const tplInf = await box.employee.createSchedule(
+      { title: "无限周期防自旋", text: "巡检", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "owner" },
+      start,
+    );
+    let infRuns = 0;
+    let infChild1 = "";
+    let infChild2 = "";
+    box.employee.runtime.run = async (session) => {
+      infRuns++;
+      const s = await box.store.session(session);
+      const tid = s.taskId!;
+      await box.store.append(session, { role: "tool", name: "bash", callId: `bi-${infRuns}`, text: '{"jobId":"j-2"}' });
+      if (infRuns === 1) {
+        infChild1 = tid;
+        await hold.promise;
+        const r = await box.employee.execute(tid, { action: "defer", text: "等待 job_id=j-2 完成" });
+        assert.equal(r.value.ok, true);
+        assert.equal(r.value.handedOffAtCycleBoundary, true);
+      } else {
+        infChild2 = tid;
+      }
+    };
+    const d1 = tplInf.schedule!.dueAt;
+    await box.employee.tick(d1);
+    await until(() => infRuns === 1);
+    const d2 = (await box.employee.findTask(tplInf.id))!.schedule!.dueAt;
+    await box.employee.tick(d2); // advances dueAt to d3 > d2 and sets queuedFire!
+    assert.ok((await box.employee.findTask(tplInf.id))?.schedule?.queuedFire);
+    hold.release();
+    await until(() => box.employee.busy.size === 0);
+
+    const tInf = await box.employee.tick(d2 + 1000);
+    assert.equal(tInf.claimed, 1);
+    await until(() => infRuns === 2 && box.employee.busy.size === 0);
+    assert.notEqual(infChild2, infChild1, "must settle Child #1 and spawn fresh Child #2, never re-claim Child #1");
+    assert.equal((await box.employee.findTask(infChild1))?.cycleHandedOff, true);
+    assert.equal((await box.employee.findTask(infChild2))?.scheduleTrigger, "queued_catchup");
+  } finally {
+    hold.release();
+    await box.finish();
+  }
+});
+
+test("windowEnd 1-interval cap, sleep/wake stale child auto-settle without catch-up storm, restart persistence, and stop cascade mid-wait", async () => {
+  const box = await makeHarness();
+  try {
+    const now = Date.now();
+    // 1. Windowed 09:00-18:00 60m interval: run fired 59.5m ago with next slot 15h away -> rejects wait past firedAt + 60m
+    const winTpl = await box.employee.createSchedule(
+      { title: "日间巡检", text: "工作时段巡检", repeat: { kind: "interval", everyMinutes: 60, windowStart: "09:00", windowEnd: "18:00" } },
+      { name: "owner" },
+      now,
+    );
+    const winChildId = "t-win-child";
+    await box.employee.update((s) => {
+      const parent = box.employee.task(s, winTpl.id);
+      parent.schedule!.dueAt = now + 15 * 60 * MINUTE; // tomorrow 09:00
+      parent.nextCheckAt = parent.schedule!.dueAt;
+      s.tasks.push({
+        id: winChildId,
+        text: "工作时段巡检",
+        status: "running",
+        createdAt: now - 59.5 * MINUTE,
+        scheduleFiredAt: now - 59.5 * MINUTE,
+        scheduleTemplateId: winTpl.id,
+        scheduleNextDueAt: now + 15 * 60 * MINUTE,
+        runSeq: 1,
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "owner" },
+        employeeId: box.employee.employeeId,
+        plan: [],
+        progress: [],
+      });
+    });
+    box.employee.busy.set(winChildId, { computer: false, session: "" });
+    const overnightWait = await box.employee.execute(winChildId, { action: "defer", text: "等待构建 job_id=eod-1 完成" });
+    assert.equal(overnightWait.value.ok, false);
+    assert.equal(overnightWait.value.code, "recurring_wait_deadline_exceeded");
+    box.employee.busy.delete(winChildId);
+
+    // 2. Sleep/Wake across missed dueAt: auto-settles stale model-deferred child WITHOUT spawning a missed run, advances dueAt > now
+    await box.employee.update((s) => {
+      const parent = box.employee.task(s, winTpl.id);
+      parent.schedule!.dueAt = now - 30 * MINUTE;
+      parent.nextCheckAt = now - 30 * MINUTE;
+      parent.schedule!.queuedFire = { at: now - 30 * MINUTE, eventId: "schedule:missed" };
+      const c = box.employee.task(s, winChildId);
+      c.status = "deferred";
+      c.nextCheckAt = now - 20 * MINUTE;
+      c.checkpoint = "等待 job_id=eod-1";
+      c.waitCount = 2;
+      c.waitStreak = 2;
+    });
+    await box.employee.control({ action: "settings", sleeping: true });
+    await box.employee.control({ action: "settings", sleeping: false });
+    const wokenTpl = (await box.employee.findTask(winTpl.id))!;
+    const wokenChild = (await box.employee.findTask(winChildId))!;
+    assert.equal(wokenChild.status, "done");
+    assert.equal(wokenChild.cycleHandedOff, true);
+    assert.equal(wokenTpl.status, "deferred");
+    assert.equal(wokenTpl.schedule?.queuedFire, undefined, "wake-skip must clear queuedFire before syncTemplateFromChild");
+    assert.ok((wokenTpl.schedule?.dueAt || 0) > Date.now(), "wake-skip must advance template to a future slot");
+    assert.ok(wokenTpl.scheduleAudit?.some((e) => e.action === "wake_skip"));
+
+    // 3. Restart preserves waitCount/waitStreak on deferred child; stop/pause mid-wait cascades cleanly
+    const tpl2 = await box.employee.createSchedule(
+      { title: "重启与停止检查", text: "检查作业", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "owner" },
+      now,
+    );
+    const c2Id = "t-restart-child";
+    await box.employee.update((s) => {
+      s.tasks.push({
+        id: c2Id,
+        text: "检查作业",
+        status: "deferred",
+        createdAt: now,
+        scheduleFiredAt: now,
+        scheduleTemplateId: tpl2.id,
+        runSeq: 1,
+        nextCheckAt: now + 10 * MINUTE,
+        waitCount: 3,
+        waitStreak: 3,
+        waitYieldToNextCycle: true,
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "owner" },
+        employeeId: box.employee.employeeId,
+        plan: [],
+        progress: [],
+      });
+    });
+    await box.employee.start();
+    clearTimeout(box.employee.timer);
+    const afterBoot = (await box.employee.findTask(c2Id))!;
+    assert.equal(afterBoot.waitCount, 3, "restart must preserve monotonic waitCount");
+    assert.equal(afterBoot.waitStreak, 3, "restart must preserve waitStreak");
+
+    await box.employee.updateSchedule(tpl2.id, { enabled: false }, now + 5000);
+    assert.equal((await box.employee.findTask(tpl2.id))?.status, "stopped");
+    assert.equal((await box.employee.findTask(c2Id))?.status, "stopped", "pausing template mid-wait cascades stop to deferred child");
+    assert.equal((await box.employee.findTask(c2Id))?.waitYieldToNextCycle, undefined);
+  } finally {
+    await box.finish();
+  }
+});
+
+test("2-hop T_spawn closure, template manage guards, one-shot supplement preservation, and bgParkCount>=12 silent termination", async () => {
+  const box = await makeHarness();
+  try {
+    const now = Date.now();
+    const tpl = await box.employee.createSchedule(
+      { title: "工单巡检", text: "扫描新工单", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "owner" },
+      now,
+    );
+
+    // 1. employee_task_manage (execute update / done) hard-rejected on recurring templates
+    await assert.rejects(
+      box.employee.execute("", { action: "update", id: tpl.id, nextCheckInMinutes: 1 }),
+      /周期定时模板.*不能用 reschedule 改期/,
+    );
+    await assert.rejects(
+      box.employee.execute("", { action: "update", id: tpl.id, text: "偷偷改写指令" }),
+      /周期定时模板不能通过 update 改写/,
+    );
+    await assert.rejects(
+      box.employee.execute("", { action: "done", id: tpl.id }),
+      /周期定时模板不能直接取消/,
+    );
+
+    // 2. Future unstarted one-shot scheduled task preserves deferred+dueAt on supplement; started one-shot in task_wait wakes to queued
+    const oneShotFuture = await box.employee.createSchedule(
+      { title: "明日提醒", text: "发送周报", dueAt: now + 24 * 60 * MINUTE },
+      { name: "owner" },
+      now,
+    );
+    await box.employee.control({ action: "resume", id: oneShotFuture.id, text: "顺便附上本周图表" });
+    const osAfterSup = (await box.employee.findTask(oneShotFuture.id))!;
+    assert.equal(osAfterSup.status, "deferred", "unstarted future one-shot must stay deferred on supplement");
+    assert.equal(osAfterSup.nextCheckAt, oneShotFuture.schedule!.dueAt);
+
+    const startedSession = await box.store.newSession({ cwd: process.cwd(), employeeId: box.employee.employeeId, taskId: oneShotFuture.id });
+    await box.employee.updateTask(oneShotFuture.id, (t) => { t.workSession = startedSession.id; }, { schedule: false });
+    await box.employee.control({ action: "resume", id: oneShotFuture.id, text: "现在立即补充处理" });
+    assert.equal((await box.employee.findTask(oneShotFuture.id))?.status, "queued", "started one-shot in wait wakes immediately on supplement");
+
+    // 3. Recurring child employee_task_create rules & 2-hop T_spawn guards
+    const childId = "t-fanout-child";
+    await box.employee.update((s) => {
+      s.tasks.push({
+        id: childId,
+        text: "扫描新工单",
+        status: "running",
+        createdAt: now,
+        scheduleFiredAt: now,
+        scheduleTemplateId: tpl.id,
+        runSeq: 1,
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "owner" },
+        employeeId: box.employee.employeeId,
+        plan: [],
+        progress: [],
+      });
+    });
+    box.employee.busy.set(childId, { computer: false, session: "" });
+
+    // Reject missing dedupeKey, delayed add, and parentTaskId pointing to template
+    await assert.rejects(
+      box.employee.execute(childId, { action: "add", kind: "todo", text: "无去重键工单" }),
+      /dedupeKey/,
+    );
+    await assert.rejects(
+      box.employee.execute(childId, { action: "add", kind: "todo", text: "延时自循环", key: "k-delay", nextCheckInMinutes: 1 }),
+      /延时|runAt|delayMinutes/,
+    );
+    await assert.rejects(
+      box.employee.execute(childId, { action: "add", kind: "todo", text: "挂模板链", key: "k-parent", parentTaskId: tpl.id }),
+      /周期定时模板|父节点/,
+    );
+
+    // Legitimate fan-out up to RECURRING_CHILD_MAX_SPAWNS (5) succeeds and stamps provenance
+    const spawnedIds: string[] = [];
+    for (let i = 1; i <= RECURRING_CHILD_MAX_SPAWNS; i++) {
+      const res = await box.employee.execute(childId, { action: "add", kind: "todo", text: `处理工单 #${i}`, key: `tapd:${i}` });
+      spawnedIds.push(res.value.id);
+    }
+    await assert.rejects(
+      box.employee.execute(childId, { action: "add", kind: "todo", text: "第6个工单超限", key: "tapd:6" }),
+      new RegExp(`${RECURRING_CHILD_MAX_SPAWNS}`),
+    );
+    const tSpawn = (await box.employee.findTask(spawnedIds[0]))!;
+    assert.equal(tSpawn.spawnedFromScheduleTemplateId, tpl.id);
+    assert.equal(tSpawn.spawnDepth, 1);
+
+    // T_spawn blocks self task_reschedule and 2-hop employee_task_create, while keeping bounded task_wait
+    await box.employee.updateTask(tSpawn.id, (t) => { t.status = "running"; }, { schedule: false });
+    box.employee.busy.set(tSpawn.id, { computer: false, session: "" });
+    await assert.rejects(
+      box.employee.execute(tSpawn.id, { action: "update", id: tSpawn.id, nextCheckInMinutes: 1 }),
+      /派生|自我改期|轮询/,
+    );
+    await assert.rejects(
+      box.employee.execute(tSpawn.id, { action: "add", kind: "todo", text: "二跳派生", key: "tapd:nested" }),
+      /二跳|再次创建|派生/,
+    );
+    const spawnWaitOk = await box.employee.execute(tSpawn.id, { action: "defer", text: "等待 TAPD 工单 #1 回复" });
+    assert.equal(spawnWaitOk.value.ok, true);
+    assert.equal(spawnWaitOk.value.waitCount, 1);
+    box.employee.busy.delete(tSpawn.id);
+    box.employee.busy.delete(childId);
+
+    // 4. bgParkCount >= RECURRING_CHILD_MAX_BG_PARKS (12) settles recurring child silently with bgParkCapped=true (excluded from cleanOwnerDone corroboration)
+    await box.employee.update((s) => {
+      s.memories = [
+        {
+          id: "mem-bg-cap",
+          kind: "procedure",
+          claim: "测试 bgParkCapped 不背书记忆",
+          scope: "global",
+          scene: "any",
+          status: "active",
+          byUser: false,
+          source: "model",
+          createdAt: now - 1000,
+          updatedAt: now - 1000,
+          usefulness: 1,
+          usedCount: 0,
+        },
+      ];
+    });
+    const bgChildId = "t-bg-cap-child";
+    let cancelledSuspension = false;
+    await box.employee.update((s) => {
+      s.tasks.push({
+        id: bgChildId,
+        text: "后台睡眠绕过测试",
+        status: "running",
+        createdAt: now,
+        scheduleFiredAt: now,
+        scheduleTemplateId: tpl.id,
+        runSeq: 2,
+        bgParkCount: RECURRING_CHILD_MAX_BG_PARKS,
+        recalledMemoryIds: ["mem-bg-cap"],
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "owner" },
+        employeeId: box.employee.employeeId,
+        plan: [],
+        progress: [],
+      });
+    });
+    box.employee.runtime.run = async () => ({
+      kind: "background",
+      result: new Promise<string>(() => {}),
+      cancel: () => { cancelledSuspension = true; },
+    });
+    box.employee.busy.set(bgChildId, { computer: false, session: "" });
+    const bgJob = (await box.employee.findTask(bgChildId))!;
+    await box.employee.run(bgJob);
+    const bgSettled = (await box.employee.findTask(bgChildId))!;
+    assert.equal(bgSettled.status, "done");
+    assert.equal(bgSettled.silent, true);
+    assert.equal(bgSettled.bgParkCapped, true);
+    assert.equal(bgSettled.backgroundWait, undefined);
+    assert.equal(cancelledSuspension, true);
+    const mem = ((await box.employee.state()).memories as any[]).find((m) => m.id === "mem-bg-cap");
+    assert.deepEqual(mem?.stats?.corroboratedTaskIds || [], [], "bgParkCapped child must not corroborate memories");
+  } finally {
     await box.finish();
   }
 });

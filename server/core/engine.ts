@@ -89,7 +89,7 @@ import { Employee, formatMemoriesForPrompt, ended, isScheduleTemplate, taskSumma
 import { isAutoCleanableUnverified, memoryScore, migrateMemories, pruneMemories, recallMemories, type MemoryRecord, type MemoryScene } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
 import { sortChainTasks } from "../../shared/task-chain";
-import { scheduleDigest } from "./work-intake";
+import { formatScheduleConflictNotice, scheduleDigest } from "./work-intake";
 import { EmployeeBrowsers } from "./employee-browsers";
 import { NetworkRelay } from "./network-relay";
 import { LocalBrowsers } from "./local-browsers";
@@ -2583,8 +2583,19 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
       }
       if (input?.clientMessageId) onStart?.(); // Keep its submission reserved until the initial echo is stored.
-      if (input?.text && session.employeeId && !session.taskId && !session.groupId)
-        await (await this.employeeFor(session)).acceptUserSchedule(input.text);
+      let scheduleConflictNotice = "";
+      if (input?.text && session.employeeId && !session.taskId && !session.groupId) {
+        const schedRes = await (await this.employeeFor(session)).acceptUserSchedule(
+          input.text,
+          Date.now(),
+          true,
+          {
+            actorId: input.actorId || session.ownerId,
+            sessionId: session.id,
+          },
+        );
+        scheduleConflictNotice = formatScheduleConflictNotice(schedRes as any);
+      }
       tools = await Tools.create(this, session, config, control.signal, emit);
       tools.yieldBackground = scheduled;
       tools.actorId = input?.actorId;
@@ -3113,8 +3124,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (focusedTask) {
               if (isScheduleTemplate(focusedTask)) {
                 focusedGuidance = focusedTask.status === "stopped"
-                  ? `该任务是已暂停的周期定时模板（status=stopped）；查看其历史运行统计/共享简报/最近交付用 employee_task_inspect(taskId="${focusedTask.id}")，恢复或补充长期规则用 employee_task_manage(resume)（会重新排期并对后续每次触发生效）。`
-                  : `该任务是周期定时模板（status=${focusedTask.status}，每次到点自动派生独立的单次执行子任务，共享工作目录与长期补充）。查看模板状态、共享简报与最近交付用 employee_task_inspect(taskId="${focusedTask.id}")；调整长期规则/补充说明用 employee_task_manage(resume)（写入模板并同步给当前活跃子任务）；暂停整个定时（含停止当前运行中的子任务）用 employee_task_manage(stop)。`;
+                  ? `该任务是已暂停的周期定时模板（status=stopped）；查看其历史运行统计/共享简报/最近交付用 employee_task_inspect(taskId="${focusedTask.id}")，恢复或补充长期执行说明用 employee_task_manage(resume)（会重新排期并对后续每次触发生效）；修改触发周期、时段或生效日期请引导用户前往「日程表」编辑该定时模板，不要用 reschedule/update 改定时模板。`
+                  : `该任务是周期定时模板（status=${focusedTask.status}，每次到点自动派生独立的单次执行子任务，共享工作目录与长期补充）。查看模板状态、共享简报与最近交付用 employee_task_inspect(taskId="${focusedTask.id}")；补充长期执行说明用 employee_task_manage(resume)（写入模板并同步给当前活跃子任务）；暂停整个定时（含停止当前运行中的子任务）用 employee_task_manage(stop)；修改触发周期、时段或生效日期请引导用户前往「日程表」编辑，不要用 reschedule/update 改定时模板。`;
               }
               else if (focusedTask.status === "done") focusedGuidance = `该任务已完成并冻结，严禁调用 resume。若用户只是在追问结果细节、原因、改动内容或要求对已有产物做解释/总结/改写/提炼（即使引用标签带有 follow_up 亦以用户实际问题为准），请先依据下方交付内容或调用 employee_task_inspect(taskId="${focusedTask.id}") 只读查阅后直接回答，不要新建任务；仅当用户明确要求在此基础上做新的修改、补充执行、重新查证新现场或产出新交付物时，才调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="follow_up") 在任务链下新建后续任务${focusedChainable ? "" : "（若为职责任务则不可建链）"}。`;
               else if (focusedTask.status === "cancelled") focusedGuidance = `该任务已取消，不可原地 resume；若用户要求重新做，调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
@@ -3157,7 +3168,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               ? "\n[本轮工作位置] 用户明确要求在已选定的客户端执行。沟通仍在服务端；新任务会自动绑定该电脑，不要因为沟通会话在服务端而说看不到本机。离线时如实报告，不改用其他位置；已有任务不自动迁移，位置不符时先说明，不在原位置继续。\n" : "";
             const newTaskDirective = latestChat?.newTask
               ? "\n[本轮指令：/new 新任务] 用户明确要求用新任务执行本条请求（保留当前对话上下文，可参考上文及关联任务了解背景、单号和对象）。必须用 employee_task_create 新建独立任务执行，禁止用 employee_task_manage(resume) 续做之前的任务，也不要沿用旧任务的 dedupeKey；派单说明里把上下文中相关的背景、对象和最新要求写完整。\n" : "";
-            dynamic = memories + taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex)) + executionNodes + nativePlacement + newTaskDirective;
+            dynamic = memories + taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
             if (skillInstructions) dynamic += "\n" + skillInstructions;
           }
           dynamic += await tools.rules(model, assigned?.text);

@@ -88,6 +88,16 @@ test("explicit schedules parse one-shot times and repeating cadences, including 
     repeatOf("每隔 10 分钟检查构建", now).item.id,
     repeatOf("请每隔 15 分钟检查构建", now + 999).item.id,
   );
+
+  // Earliest valid cadence wins over later secondary minute/hour phrases (regression for matcher priority + early return)
+  const hourBeforeMin = repeatOf("每隔 1 小时检查一次，统计每 1 分钟的报错率", now);
+  assert.deepEqual(hourBeforeMin.schedule.repeat, { kind: "interval", everyMinutes: 60 });
+  const hourBefore15m = repeatOf("每 1 小时检查一次，每隔 15 分钟采样", now);
+  assert.deepEqual(hourBefore15m.schedule.repeat, { kind: "interval", everyMinutes: 60 });
+  const descriptiveShortBeforeHour = repeatOf("帮我检查构建，关注每 1 分钟的报错，每隔 1 小时巡检", now);
+  assert.deepEqual(descriptiveShortBeforeHour.schedule.repeat, { kind: "interval", everyMinutes: 60 });
+  // Explicitly requested forbidden <10m lead cadence must still be rejected instead of falling back to a later mention
+  assert.equal(parseExplicitSchedule("每隔 5 分钟检查构建，明天早上 9 点汇报", now), undefined);
 });
 
 test("schedule intake has no duty config, and 工作原则 stays", () => {
@@ -445,12 +455,14 @@ test("CI for an unknown item and an idle instruction do not start work", async (
     const first = await box.employee.acceptUserSchedule("每隔 10 分钟检查构建", now);
     const second = await box.employee.acceptUserSchedule("请每隔 15 分钟检查构建", now + 5000);
     const tasks = (await box.employee.state()).tasks;
-    assert.equal(second?.action, "resume");
+    assert.equal(second?.action, "leave", "chat intake must not silently overwrite an existing recurring template");
+    assert.equal((second as any)?.conflict, "existing_recurring_schedule");
     assert.equal(second?.taskId, first?.taskId);
     assert.equal(tasks.length, 1);
     assert.match(String(tasks[0].key), /^schedule:/);
     assert.equal(tasks[0].schedule?.repeat?.kind, "interval");
-    assert.equal(tasks[0].schedule?.repeat?.kind === "interval" ? tasks[0].schedule.repeat.everyMinutes : 0, 15);
+    assert.equal(tasks[0].schedule?.repeat?.kind === "interval" ? tasks[0].schedule.repeat.everyMinutes : 0, 10);
+    assert.equal(tasks[0].scheduleAudit?.at(-1)?.action, "chat_overwrite_blocked");
   } finally {
     await box.finish();
   }
@@ -551,6 +563,74 @@ test("multi-point brief mentioning 每 5 小时 creates a normal one-shot task; 
     assert.equal(delivery!.tasks?.[0]?.id, childRun.id);
     assert.equal((delivery!.tasks?.[0] as any)?.scheduleTemplateId, recTask.id);
     assert.equal((delivery!.tasks?.[0] as any)?.runSeq, 1);
+  } finally {
+    await box.finish();
+  }
+});
+
+test("casual cadence questions and edit requests never parse into spurious schedules; chat intake isolates scopes and blocks UI-template duplicates", async () => {
+  const now = beijingTimestamp(2026, 11, 8, 10, 0);
+  for (const casual of [
+    "为什么它每 30 分钟检查构建？",
+    "目前这个定时每 30 分钟检查构建吗？",
+    "把这个定时改成每 30 分钟",
+    "帮我把这个定时改成每 30 分钟检查构建",
+    "原本它每 30 分钟检查构建",
+    "之前是每 30 分钟检查构建",
+    "现在是每 30 分钟巡检一次吗",
+  ]) {
+    assert.equal(parseExplicitSchedule(casual, now), undefined, `should ignore casual/meta mention: ${casual}`);
+  }
+
+  const box = await harness();
+  try {
+    // 1. UI-created recurring template (key has random suffix `schedule:<hash>-<rand6>`) is protected from chat overwrite/duplication
+    const uiTpl = await box.employee.createSchedule(
+      { title: "构建巡检", text: "检查构建", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "owner" },
+      now,
+    );
+    const chatConflict = await box.employee.acceptUserSchedule("请每隔 30 分钟检查构建", now + 10_000, true, {
+      actorId: "u-owner",
+      sessionId: "s-chat",
+    });
+    assert.equal(chatConflict?.action, "leave");
+    assert.equal((chatConflict as any)?.conflict, "existing_recurring_schedule");
+    assert.equal(chatConflict?.taskId, uiTpl.id);
+    const afterUiConflict = (await box.employee.state()).tasks;
+    assert.equal(afterUiConflict.length, 1, "must not duplicate UI-created recurring template");
+    assert.equal(afterUiConflict[0].schedule?.repeat?.kind === "interval" ? afterUiConflict[0].schedule.repeat.everyMinutes : 0, 60);
+    assert.equal(afterUiConflict[0].scheduleAudit?.at(-1)?.action, "chat_overwrite_blocked");
+
+    // 2. Same-theme one-shot schedule does NOT overwrite or collide with the recurring template
+    const oneShot = await box.employee.acceptUserSchedule("明天早上 9 点检查构建", now + 20_000, true);
+    assert.equal(oneShot?.action, "start");
+    assert.notEqual(oneShot?.taskId, uiTpl.id);
+    const tplStillRecurring = (await box.employee.findTask(uiTpl.id))!;
+    assert.equal(tplStillRecurring.schedule?.repeat?.kind, "interval");
+
+    // 3. Group / non-owner guest scope is isolated from private owner template
+    const guestSched = await box.employee.acceptUserSchedule("每隔 20 分钟检查构建", now + 30_000, false, {
+      groupId: "g-ops",
+      group: { groupId: "g-ops", name: "运维群", hop: 0, requester: { kind: "user", id: "u-guest", name: "Bob" }, byOwner: false },
+      actorId: "u-guest",
+      actorName: "Bob",
+    });
+    assert.equal(guestSched?.action, "start");
+    assert.notEqual(guestSched?.taskId, uiTpl.id);
+    const guestTask = (await box.employee.findTask(guestSched!.taskId!))!;
+    assert.equal(guestTask.group?.groupId, "g-ops");
+    assert.equal(guestTask.schedule?.byOwner, false);
+    assert.equal((await box.employee.findTask(uiTpl.id))?.schedule?.byOwner, undefined, "private owner template untouched");
+
+    // 4. Repeating same schedule phrase in chat while an active child runs must NOT inject queuedFire
+    box.hold();
+    box.hold();
+    await box.employee.tick(uiTpl.schedule!.dueAt);
+    await until(() => box.started() >= 1 && Boolean(box.employee.busy.size));
+    const repeatWhileActive = await box.employee.acceptUserSchedule("每隔 60 分钟检查构建", uiTpl.schedule!.dueAt + 1000, true);
+    assert.equal(repeatWhileActive?.action, "leave");
+    assert.equal((await box.employee.findTask(uiTpl.id))?.schedule?.queuedFire, undefined, "chat repeat must not inject queuedFire");
   } finally {
     await box.finish();
   }

@@ -4,6 +4,7 @@ import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import {
   Employee,
+  RECURRING_CHILD_MAX_WAITS,
   TASK_WAIT_BACKOFF_MINUTES,
   nextTaskWaitMinutes,
   type EmployeeRuntime,
@@ -190,6 +191,149 @@ test("recurring task mid-cycle task_wait warns against silent-tick misuse and ti
     } finally {
       employee.closed = true;
     }
+  } finally {
+    employee.close();
+    await store.close();
+  }
+});
+
+test("CLS incident replay: recurring child blocks task_reschedule, fake/no-work task_wait, resumeAt/plan-tweak backoff bypass, and caps waitCount at 6", async () => {
+  const store = await Store.open(":memory:");
+  const runtime: EmployeeRuntime = {
+    run: async () => {},
+    cancel() {},
+    isRunning: () => false,
+    emit() {},
+    config: () => ({ scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } }),
+    isolated: true,
+  };
+  const employee = new Employee(store, new Vault(store), runtime);
+  employee.closed = true;
+  try {
+    const now = Date.now();
+    const tpl = await employee.createSchedule(
+      { title: "CLS 告警巡检", text: "每小时检查 CLS 日志", repeat: { kind: "interval", everyMinutes: 60 } },
+      { name: "owner" },
+      now,
+    );
+    const childId = "t-cls-child-1";
+    const childSession = await store.newSession({
+      title: "cls-child",
+      cwd: process.cwd(),
+      employeeId: employee.employeeId,
+      taskId: childId,
+      scene: "lightweight",
+      model: "fixture/model",
+    });
+    await store.append(childSession.id, { role: "user", text: "执行每小时 CLS 巡检" });
+    await employee.update((s) => {
+      s.tasks.push({
+        id: childId,
+        text: "每小时检查 CLS 日志",
+        status: "running",
+        createdAt: now,
+        scheduleFiredAt: now,
+        scheduleTemplateId: tpl.id,
+        scheduleNextDueAt: now + 60 * 60_000,
+        runSeq: 1,
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "owner" },
+        employeeId: employee.employeeId,
+        workSession: childSession.id,
+        plan: [],
+        progress: [],
+      });
+      const parent = employee.task(s, tpl.id);
+      parent.schedule!.dueAt = now + 180 * 60_000;
+      parent.nextCheckAt = parent.schedule!.dueAt;
+      parent.scheduleStats = { totalRuns: 1, deliveredRuns: 0, silentRuns: 0, failedRuns: 0, activeRunId: childId, activeRunStatus: "running" };
+    });
+    employee.busy.set(childId, { computer: false, session: childSession.id });
+
+    // 1. task_reschedule(delayMinutes=1) is hard-rejected on recurring child
+    await assert.rejects(
+      employee.execute(childId, { action: "update", id: childId, nextCheckInMinutes: 1 }),
+      /周期定时|不能改期|reschedule/i,
+    );
+
+    // 2. Zero-work guard rejects task_wait before any substantive tool call in the child session
+    const noWork = await employee.execute(childId, { action: "defer", text: "等待构建 job-42 完成" });
+    assert.equal(noWork.value.ok, false);
+    assert.equal(noWork.value.code, "recurring_wait_no_external_work");
+
+    // Record a substantive tool call so legitimate external waits are allowed
+    await store.append(childSession.id, { role: "tool", name: "bash", callId: "c1", text: '{"jobId":"build-42","status":"submitted"}' });
+
+    // 3. Fake next-cycle checkpoint ("等待下次巡检") is rejected with recurring_wait_misuse
+    for (const fake of ["等待下次巡检", "本轮巡检正常，等待下一周期再检查", "waiting for next cycle"]) {
+      const bad = await employee.execute(childId, { action: "defer", text: fake });
+      assert.equal(bad.value.ok, false, `fake checkpoint must be rejected: ${fake}`);
+      assert.equal(bad.value.code, "recurring_wait_misuse");
+    }
+
+    // 4. Genuine external checkpoint succeeds (Wait #1 = 1m)
+    const w1 = await employee.execute(childId, { action: "defer", text: "已提交构建任务 job_id=build-42，等待回调" });
+    assert.equal(w1.value.ok, true);
+    assert.equal(w1.value.delayMinutes, 1);
+    assert.equal(w1.value.waitCount, 1);
+
+    // 5. Cosmetic plan edit (no newly completed step) must NOT reset waitStreak
+    await markRunning(employee, childId);
+    await employee.execute(childId, {
+      action: "progress",
+      text: "初始化计划",
+      plan: [
+        { content: "提交构建", status: "in_progress" },
+        { content: "验收结果", status: "pending" },
+      ],
+    });
+    await employee.execute(childId, {
+      action: "progress",
+      text: "仅微调文案",
+      plan: [
+        { content: "提交构建（检查中）", status: "in_progress" },
+        { content: "验收结果", status: "pending" },
+      ],
+    });
+    // 6. resumeAt = now + 1m cannot bypass backoff floor (streak=1 -> floor is 5m!)
+    const beforeW2 = Date.now();
+    const soonBeijing = beijingDateTime(beforeW2 + 60_000);
+    const w2 = await employee.execute(childId, {
+      action: "defer",
+      text: "构建 job_id=build-42 仍在运行，继续等待",
+      nextAt: soonBeijing,
+    });
+    assert.equal(w2.value.ok, true);
+    assert.equal(w2.value.waitCount, 2);
+    assert.equal(w2.value.waitStreak, 2);
+    const childAfterW2 = (await employee.findTask(childId))!;
+    assert.ok(childAfterW2.nextCheckAt >= beforeW2 + 5 * 60_000 - 1500, "resumeAt must be clamped up to >= 5m backoff floor");
+
+    // 7. Monotonic waitCount caps at RECURRING_CHILD_MAX_WAITS (6) even when plan steps keep completing
+    for (let step = 3; step <= RECURRING_CHILD_MAX_WAITS; step++) {
+      await markRunning(employee, childId);
+      await employee.execute(childId, {
+        action: "progress",
+        text: `完成步骤 ${step}`,
+        plan: Array.from({ length: step }, (_, idx) => ({ content: `步骤-${idx + 1}`, status: "completed" })),
+      });
+      const wk = await employee.execute(childId, {
+        action: "defer",
+        text: `等待异步导出任务 job_id=exp-${step} 完成`,
+      });
+      assert.equal(wk.value.ok, true);
+      assert.equal(wk.value.waitCount, step);
+    }
+
+    await markRunning(employee, childId);
+    const overCap = await employee.execute(childId, {
+      action: "defer",
+      text: "等待异步导出任务 job_id=exp-7 完成",
+    });
+    assert.equal(overCap.value.ok, false);
+    assert.equal(overCap.value.code, "recurring_wait_budget_exhausted");
+    assert.equal(overCap.value.waitCount, RECURRING_CHILD_MAX_WAITS);
   } finally {
     employee.close();
     await store.close();
