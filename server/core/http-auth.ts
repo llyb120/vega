@@ -174,7 +174,12 @@ export async function gate(event: H3Event, path: string) {
   if ((path === "/api/local-agent/device/request" && event.method === "GET") || (path === "/api/local-agent/device/decision" && event.method === "POST")) return;
   const role = session.user.role;
   if (role === "admin") return;
+  if (path === "/api/employees/copy-targets") {
+    check(role !== "viewer", 403, "只读账号不能复制热心市民");
+    return;
+  }
   if (/^\/api\/employees(?:\/|$)/.test(path) && (role === "operator" || event.method === "GET")) return;
+  if (path === "/api/usage" && event.method === "GET") return;
   if (path === "/api/experiences" && event.method === "GET") return;
   if (
     (path === "/api/bootstrap" && event.method === "GET") ||
@@ -216,8 +221,12 @@ export async function gate(event: H3Event, path: string) {
     return;
   if (
     role === "operator" &&
-    path === "/api/providers/models" &&
-    event.method === "GET"
+    (
+      (path === "/api/me/config" && ["GET", "POST"].includes(event.method)) ||
+      (path === "/api/me/providers/discover" && event.method === "POST") ||
+      (path === "/api/me/providers/models" && event.method === "GET") ||
+      (path === "/api/providers/presets" && event.method === "GET")
+    )
   )
     return;
   throw new AuthError(403, "Administrator permission required");
@@ -259,13 +268,18 @@ export async function eventAllowed(user: User, value: any) {
       return false;
     }
   }
-  return user.role === "admin" || value.type === "config_changed";
+  return (
+    user.role === "admin" ||
+    value.type === "config_changed" ||
+    value.type === "bot_policy_changed"
+  );
 }
 export function httpError(error: any): never {
-  if (error.statusCode)
+  if (error?.statusCode)
     throw createError({
       statusCode: error.statusCode,
       statusMessage: error.message || error.statusMessage,
+      ...(error.data !== undefined ? { data: error.data } : {}),
     });
   throw createError({ statusCode: 400, statusMessage: "Invalid request" });
 }

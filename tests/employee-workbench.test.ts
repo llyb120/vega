@@ -933,10 +933,11 @@ test("engine preserves TimeoutError text when message is getter-only", () => {
   assert.throws(() => { error.message = "x"; }, /Cannot set property message/);
 });
 
-test("every account owns one employee from its first entry, and the last one cannot be deleted", async () => {
+test("every account owns one employee from its first entry; deleting the last one succeeds without automatic resurrection", async () => {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
+  await store.run("INSERT INTO web_users(id,username,password,role,createdAt) VALUES (?,?,?,?,?)", "alice", "alice", "unused", "operator", 1);
   const owned = async (ownerId: string) => {
     const found: Employee[] = [];
     for (const employee of await engine.employee.all())
@@ -951,10 +952,12 @@ test("every account owns one employee from its first entry, and the last one can
     assert.equal((await only.profile()).name, "热心市民小alice");
     await engine.employee.ensureOwned("alice", "alice");
     assert.deepEqual((await owned("alice")).map((employee) => employee.employeeId), [only.employeeId], "an account that already has one keeps it");
-    await assert.rejects(engine.removeEmployee(only.employeeId), /唯一的热心市民/);
-    assert.equal((await owned("alice")).length, 1);
-    const next = await engine.employee.for((await engine.employee.create({ name: "接班的热心市民" }, "alice")).id);
+    // Last-bot deletion is permitted and does not auto-resurrect on next ensureOwned.
     await engine.removeEmployee(only.employeeId);
+    assert.equal((await owned("alice")).length, 0);
+    await engine.employee.ensureOwned("alice", "alice");
+    assert.equal((await owned("alice")).length, 0, "ensureOwned must not resurrect after default bot was already provisioned");
+    const next = await engine.employee.for((await engine.employee.create({ name: "接班的热心市民" }, "alice")).id);
     assert.deepEqual((await owned("alice")).map((employee) => employee.employeeId), [next.employeeId]);
   } finally { await engine.close(); await store.close(); }
 });

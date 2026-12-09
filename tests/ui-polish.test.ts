@@ -712,7 +712,7 @@ test("ui_polish_agent: prompt, dual evidence extraction, session-export tracker,
   };
   const { matchingEntries, selectedLabel } = vm.runInNewContext(
     sceneSettingsSrc.slice(start, end) + "\n({ matchingEntries, selectedLabel })",
-    { entries },
+    { entries, props: { personal: false }, stripUserPrefix: (s: string) => s.replace(/^user:/, "") },
   );
   assert.deepEqual(
     Array.from(matchingEntries("ui_polish", ""), (r: any) => r.id),

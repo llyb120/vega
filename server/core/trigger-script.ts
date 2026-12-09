@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { check } from "./auth";
 import { externalCoding, sceneModels } from "./config";
+import { redactModelForViewer, sanitizeOpaqueProviderError } from "./user-config";
 import type { Engine } from "./engine";
 import type { Message } from "./store";
 import type { Tool } from "./provider";
@@ -1199,12 +1200,13 @@ export async function generateTriggerScript(
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
   check(prompt.length > 0 && prompt.length <= 4000, 400, "请填写 1–4000 字的脚本编写需求");
 
-  const config = await engine.config();
+  const isAdmin = await engine.isAdminUser(userId);
+  const config = await engine.configForUser(userId);
   let selections = sceneModels(config, "coding").filter(Boolean);
   if (!selections.length && externalCoding(config)) {
     selections = sceneModels(config, "lightweight").filter(Boolean);
   }
-  check(selections.length > 0, 400, "请先在「系统设置 → 场景模型」中配置编码模型");
+  check(selections.length > 0, 400, "请先在「设置 → 场景模型」中配置编码模型");
 
   const payload: Record<string, unknown> = { requirement: prompt };
   if (typeof input.name === "string" && input.name.trim()) payload.triggerName = input.name.trim().slice(0, 80);
@@ -1229,7 +1231,7 @@ export async function generateTriggerScript(
           undefined,
           undefined,
           false,
-          { userId },
+          { userId, task: "__trigger_script__", scene: "coding" },
           "coding",
         );
         const extracted = extractGeneratedScript(reply);
@@ -1248,7 +1250,7 @@ export async function generateTriggerScript(
           return {
             script: extracted.script,
             summary: extracted.summary || "已根据需求生成触发器脚本",
-            model: model.selection,
+            model: redactModelForViewer(model.selection, isAdmin, { ownerId: userId, viewerId: userId }) || "",
           };
         }
         if (attempt === 0) {
@@ -1264,6 +1266,9 @@ export async function generateTriggerScript(
       if (abort.aborted) throw error;
       lastError = error;
     }
+  }
+  if (!isAdmin && lastError && typeof lastError === "object" && (lastError as any).providerScope === "system") {
+    throw Error(sanitizeOpaqueProviderError(lastError, "system", false));
   }
   throw lastError || Error("编码模型生成脚本失败，请稍后重试");
 }

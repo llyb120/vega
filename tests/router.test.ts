@@ -50,7 +50,8 @@ test("server SPA fallback: app pages get index.html; API, assets, files and othe
 
 // The App.vue routing block, run against plain refs.
 const source = readFileSync("web/src/App.vue", "utf8");
-const block = source.slice(source.indexOf("function openGroup("), source.indexOf("async function groupClosed()")) + source.slice(source.indexOf("const pageTabs = ref("), source.indexOf("// Last, once all the state it reads exists."));
+const allowedSubBlock = source.slice(source.indexOf("function isAllowedSettingsSub("), source.indexOf("const canWriteCurrent ="));
+const block = allowedSubBlock + "\n" + source.slice(source.indexOf("function openGroup("), source.indexOf("async function groupClosed()")) + source.slice(source.indexOf("const pageTabs = ref("), source.indexOf("// Last, once all the state it reads exists."));
 function app(href: string, { admin = false, employees = ["ea", "eb"], groups = ["g1"] } = {}) {
   const history: string[] = [], location = new URL(href);
   const window = { location, history: {
@@ -156,12 +157,22 @@ test("task deep links enter the task view before employee loading finishes", asy
 
 test("App routing: unknown or forbidden ids and pages fall back to the default view with replaceState; old links normalize", async () => {
   for (const [href, path] of [
-    ["https://vega.test/groups/gone", "/employees/ea"], ["https://vega.test/settings/scenes", "/settings"],
+    ["https://vega.test/groups/gone", "/employees/ea"], ["https://vega.test/settings/scheduler", "/settings"],
     ["https://vega.test/employees/hidden/tasks", "/employees/ea/tasks"], ["https://vega.test/employees/ea/vault", "/employees/ea"],
     ["https://vega.test/?employee=eb", "/employees/eb"], ["https://vega.test/nope", "/employees/ea"], ["https://vega.test/", "/employees/ea"],
   ]) {
     const s = await boot(href);
     assert.deepEqual(s.history, ["replace " + path], href);
+  }
+  // Operators can access personal providers & scenes settings, while viewers cannot.
+  for (const sub of ["providers", "scenes"]) {
+    const op = await boot("https://vega.test/settings/" + sub);
+    assert.deepEqual([op.c.view.value, op.c.pageSub.value, op.location.pathname], ["settings", sub, "/settings/" + sub]);
+    assert.deepEqual(op.history, [], `operator keeps personal /settings/${sub}`);
+    const v = app("https://vega.test/settings/" + sub);
+    v.c.canExecute.value = false;
+    await v.c.applyRoute(parseRoute(v.location.href));
+    assert.equal(v.c.pageSub.value, "", `viewer is blocked from /settings/${sub}`);
   }
   const own = await boot("https://vega.test/settings/external-mcp");
   assert.deepEqual([own.c.view.value, own.c.pageSub.value, own.location.pathname], ["settings", "external-mcp", "/settings/external-mcp"]);

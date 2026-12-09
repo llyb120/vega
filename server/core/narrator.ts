@@ -64,7 +64,7 @@ export type NarratorTurn = {
  * fails (nothing is appended then, so the next judgement still sees the message as context).
  */
 export async function narrate(engine: Engine, turn: NarratorTurn, signal?: AbortSignal) {
-  const config = await engine.config(), selections = sceneModels(config, "lightweight").filter(Boolean);
+  const config = await engine.configForUser(turn.usage?.userId), selections = sceneModels(config, "lightweight").filter(Boolean);
   if (!selections.length) return undefined;
   const abort = signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000);
   const narratorCacheKey =
@@ -87,7 +87,7 @@ export async function narrate(engine: Engine, turn: NarratorTurn, signal?: Abort
         ? `${notes.since.length ? `[上次判断之后的群消息]\n${notes.since.join("\n")}\n` : ""}[新消息] ${turn.message}`
         : `[本群设定]\n${turn.setup}\n${notes.carry.length ? `[此前的群消息]\n${notes.carry.join("\n")}\n` : ""}[新消息] ${turn.message}` };
       reply = await engine.providers.chat(model, NARRATOR_SYSTEM, [...history, input], [routeTool as any], abort, undefined, session || undefined, narratorCacheKey, false,
-        turn.usage ? { ...turn.usage, session: session || turn.usage.session } : undefined);
+        turn.usage ? { ...turn.usage, session: session || turn.usage.session, task: turn.usage.task || "__narrator__", scene: "narrator" } : undefined, "narrator");
       break;
     } catch (error) { if (abort.aborted) throw error; failure = error; }
   }

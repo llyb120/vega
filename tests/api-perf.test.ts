@@ -198,7 +198,7 @@ test("static checks for blob caching, non-overlapping presence, and lazy image l
   assert.match(nitroConfig, /"\/assets\/\*\*":[\s\S]{0,160}immutable/);
 
   assert.match(apiRoute, /employee\.state\(\{\s*runs:\s*query\.get\("runs"\)\s*===\s*"1"\s*\}\)/);
-  assert.match(apiRoute, /\.map\(slimSession\)/);
+  assert.match(apiRoute, /\.map\(\(s\)\s*=>\s*redactSessionForViewer\(slimSession\(s\),/);
   assert.match(apiRoute, /versioned \? "private, max-age=31536000, immutable"/);
 });
 

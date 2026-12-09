@@ -2,8 +2,9 @@
 import Icon from "./Icon.vue";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { catalogContextModels, modelContext, parseContextTokens, serializeContextRules, validateContextRules } from "../../shared/context-rules";
+import { isPersonalBlockedPreset } from "../../shared/user-config";
 const confirm = window.confirm.bind(window);
-const props = defineProps({ api: Function, config: Object, userId: String });
+const props = defineProps({ api: Function, config: Object, userId: String, personal: Boolean });
 const emit = defineEmits(["saved", "error", "notice"]);
 const presets = ref([]),
   selected = ref(""),
@@ -43,12 +44,28 @@ const localSources = {
   workbuddy: "workbuddy",
   devin: "devin",
 };
-const buddy = computed(() => preset.value === "codebuddy"),
-  source = computed(() => buddy.value ? (site.value === "workbuddy" ? "workbuddy" : "codebuddy") : localSources[preset.value]),
-  webLogin = computed(() =>
-    ["codebuddy", "workbuddy", "devin"].includes(source.value),
+const availablePresets = computed(() =>
+    props.personal
+      ? presets.value.filter((p) => !isPersonalBlockedPreset(p.id))
+      : presets.value,
   ),
-  providers = computed(() => Object.entries(props.config.provider || {})),
+  buddy = computed(() => !props.personal && preset.value === "codebuddy"),
+  source = computed(() =>
+    props.personal
+      ? undefined
+      : buddy.value
+        ? site.value === "workbuddy"
+          ? "workbuddy"
+          : "codebuddy"
+        : localSources[preset.value],
+  ),
+  webLogin = computed(() =>
+    !props.personal && ["codebuddy", "workbuddy", "devin"].includes(source.value),
+  ),
+  discoverEndpoint = computed(() =>
+    props.personal ? "/me/providers/discover" : "/providers/discover",
+  ),
+  providers = computed(() => Object.entries(props.config?.provider || {})),
   visibleModels = computed(() =>
     Object.entries(modelMap.value).filter(([key, m]) =>
       (key + " " + (m.name || ""))
@@ -57,6 +74,7 @@ const buddy = computed(() => preset.value === "codebuddy"),
     ),
   );
 function savePending(attempt = login.value) {
+  if (props.personal) return;
   // Only the short-lived attempt is cached; codes, PKCE verifier and tokens stay off the browser.
   try {
     const key = "vega:provider-login:" + props.userId;
@@ -65,6 +83,7 @@ function savePending(attempt = login.value) {
   } catch {}
 }
 function restorePending() {
+  if (props.personal) return;
   try {
     const attempt = JSON.parse(
       sessionStorage.getItem("vega:provider-login:" + props.userId) || "null",
@@ -124,13 +143,14 @@ function edit(key, raw) {
   id.value = key || "provider-" + (providers.value.length + 1);
   draft.value = copy(raw || {});
   name.value = raw?.name || key || "";
-  preset.value = raw?.preset === "workbuddy" ? "codebuddy" : raw?.preset || "openai-compatible";
-  site.value = raw?.preset === "workbuddy" || raw?.options?.codebuddySource === "workbuddy" ? "workbuddy" : "global";
+  const rawPreset = raw?.preset === "workbuddy" ? "codebuddy" : raw?.preset || "openai-compatible";
+  preset.value = props.personal && isPersonalBlockedPreset(rawPreset) ? "openai-compatible" : rawPreset;
+  site.value = !props.personal && (raw?.preset === "workbuddy" || raw?.options?.codebuddySource === "workbuddy") ? "workbuddy" : "global";
   apiType.value = raw?.api || "openai-completions";
   baseURL.value =
     raw?.options?.baseURL ||
     raw?.baseURL ||
-    presets.value.find((p) => p.id === preset.value)?.baseURL ||
+    availablePresets.value.find((p) => p.id === preset.value)?.baseURL ||
     "";
   apiKey.value = raw?.options?.apiKey || raw?.apiKey || "";
   modelMap.value = flatten(raw?.models || {});
@@ -175,7 +195,7 @@ function flatten(models, prefix = "") {
 }
 function choosePreset() {
   site.value = "global";
-  const p = presets.value.find((p) => p.id === preset.value);
+  const p = availablePresets.value.find((p) => p.id === preset.value);
   baseURL.value = p?.baseURL || "";
   apiType.value = /minimax|kimi-code/.test(preset.value)
     ? "anthropic-messages"
@@ -239,7 +259,7 @@ async function run(fn) {
 async function discover() {
   await run(async () => {
     if (!/^[a-zA-Z0-9_.-]{1,80}$/.test(id.value)) throw Error("请填写服务商ID");
-    const result = await props.api("/providers/discover", "POST", {
+    const result = await props.api(discoverEndpoint.value, "POST", {
       id: id.value,
       provider: provider(),
     });
@@ -251,9 +271,20 @@ async function save() {
   await run(async () => {
     if (!/^[a-zA-Z0-9_.-]{1,80}$/.test(id.value))
       throw Error("服务商ID仅支持字母、数字、点、下划线和横线");
-    if (creating.value && props.config.provider?.[id.value])
+    if (creating.value && props.config?.provider?.[id.value])
       throw Error("服务商ID已存在");
-    const next = copy(props.config);
+    if (props.personal) {
+      const nextProvider = copy(props.config?.provider || {});
+      nextProvider[id.value] = provider();
+      const saved = await props.api("/me/config", "POST", { provider: nextProvider });
+      creating.value = false;
+      selected.value = id.value;
+      emit("saved", saved);
+      edit(id.value, saved.provider?.[id.value] || {});
+      emit("notice", "个人服务商已保存");
+      return;
+    }
+    const next = copy(props.config || {});
     next.provider ||= {};
     next.provider[id.value] = provider();
     const first = Object.keys(modelMap.value)[0];
@@ -267,12 +298,30 @@ async function save() {
   });
 }
 async function remove(key) {
-  if (!confirm("删除此服务商？使用它的场景模型也会移除。")) return;
+  const msg = props.personal
+    ? "删除此个人服务商？引用它的个人场景模型会自动移除（若该场景无其他个人模型将回退为复用管理员配置）。"
+    : "删除此服务商？使用它的场景模型也会移除。";
+  if (!confirm(msg)) return;
   await run(async () => {
-    const next = copy(props.config);
+    if (props.personal) {
+      const nextProvider = copy(props.config?.provider || {});
+      delete nextProvider[key];
+      const saved = await props.api("/me/config", "POST", { provider: nextProvider });
+      emit("saved", saved);
+      edit("", {});
+      emit("notice", "已删除个人服务商");
+      return;
+    }
+    const next = copy(props.config || {});
     delete next.provider[key];
-    for (const s in next.scenes || {})
-      next.scenes[s] = next.scenes[s].filter((m) => !m.startsWith(key + "/"));
+    for (const s in next.scenes || {}) {
+      if (Array.isArray(next.scenes[s])) {
+        next.scenes[s] = next.scenes[s].filter((row) => {
+          const m = typeof row === "string" ? row : row?.model || "";
+          return !m.startsWith(key + "/");
+        });
+      }
+    }
     if (next.model?.startsWith(key + "/")) next.model = "";
     emit("saved", await props.api("/config", "POST", next));
     edit("", {});
@@ -428,12 +477,12 @@ async function localImport() {
   });
 }
 watch(
-  () => props.config.provider,
+  () => props.config?.provider,
   () => {
     if (
       !creating.value &&
       selected.value &&
-      props.config.provider?.[selected.value] &&
+      props.config?.provider?.[selected.value] &&
       !login.value
     )
       edit(selected.value, props.config.provider[selected.value]);
@@ -447,10 +496,12 @@ onMounted(
       const first = providers.value[0];
       if (first) edit(...first);
       else edit("", {});
-      restorePending();
-      document.addEventListener("visibilitychange", resumeLogin);
-      window.addEventListener("pageshow", resumeLogin);
-      window.addEventListener("online", resumeLogin);
+      if (!props.personal) {
+        restorePending();
+        document.addEventListener("visibilitychange", resumeLogin);
+        window.addEventListener("pageshow", resumeLogin);
+        window.addEventListener("online", resumeLogin);
+      }
     }),
 );
 onBeforeUnmount(() => {
@@ -463,7 +514,8 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <section class="card provider-settings">
-    <div class="card-head row"><div><h3>服务商</h3><p class="hint">接入模型服务商，获取可用模型后在“场景模型”中分配。</p></div><button type="button" class="sm" :disabled="busy" @click="edit('', {})"><Icon name="plus" :size="14" />添加服务商</button></div>
+    <div class="card-head row"><div><h3>{{ personal ? "我的服务商" : "服务商" }}</h3><p class="hint">{{ personal ? "接入你自己的 API Key 模型服务商，获取可用模型后可在「我的场景模型」中分配。" : "接入模型服务商，获取可用模型后在“场景模型”中分配。" }}</p></div><button type="button" class="sm" :disabled="busy" @click="edit('', {})"><Icon name="plus" :size="14" />添加服务商</button></div>
+    <p v-if="personal && config?.reuseAdmin !== false" class="callout info reuse-tip"><Icon name="alert" :size="14" /><span>当前正在复用管理员配置；你仍可提前在这里配置个人服务商，随时到「我的场景模型」切换使用。</span></p>
     <div class="provider-layout">
       <aside class="provider-list" aria-label="服务商列表">
         <button v-for="[key, p] in providers" :key="key" type="button" :class="{ selected: selected === key && !creating }" :aria-current="selected === key && !creating ? 'true' : undefined" @click="edit(key, p)">
@@ -476,15 +528,15 @@ onBeforeUnmount(() => {
         <fieldset class="form-section">
           <legend>基本信息</legend>
           <div class="form-grid two">
-            <label>服务商类型<select v-model="preset" @change="choosePreset"><option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
-            <label>名称<input v-model="name" required placeholder="例如：我的 CodeBuddy" /></label>
+            <label>服务商类型<select v-model="preset" @change="choosePreset"><option v-for="p in availablePresets" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
+            <label>名称<input v-model="name" required :placeholder="personal ? '例如：我的 OpenAI' : '例如：我的 CodeBuddy'" /></label>
             <template v-if="!source">
               <label>接口格式<select v-model="apiType"><option v-for="[value, label] in protocols" :key="value" :value="value">{{ label }}</option></select></label>
               <label>API 地址<input v-model="baseURL" required type="url" placeholder="https://api.example.com/v1" /></label>
-              <label class="span-2">API Key<input v-model="apiKey" type="password" autocomplete="off" :placeholder="apiKey === '__stored_secret__' ? '已保存，留原值保留' : 'API Key 或 {env:NAME}'" /></label>
+              <label class="span-2">API Key<input v-model="apiKey" type="password" autocomplete="off" :placeholder="apiKey === '__stored_secret__' ? '已保存，留原值保留' : personal ? '输入 API Key（不支持环境变量模板）' : 'API Key 或 {env:NAME}'" /></label>
             </template>
           </div>
-          <div v-if="source" class="provider-login">
+          <div v-if="!personal && source" class="provider-login">
             <div class="login-actions">
               <select v-if="buddy" v-model="site" aria-label="登录通道" :disabled="busy || !!login"><option value="global">CodeBuddy 国际站</option><option value="cn">CodeBuddy 中国站</option><option value="workbuddy">WorkBuddy</option></select>
               <button v-if="webLogin" type="button" class="primary sm" :disabled="busy" @click="begin"><Icon name="key" :size="14" />{{ login ? "重新登录" : "登录 " + (name || source) }}</button>
@@ -568,6 +620,7 @@ onBeforeUnmount(() => {
   </section>
 </template>
 <style scoped>
+.reuse-tip { margin-bottom: 14px; }
 .provider-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 20px; }
 .provider-list { display: grid; align-content: start; gap: 2px; }
 .provider-list button { justify-content: flex-start; gap: 10px; width: 100%; height: auto; min-height: 44px; padding: 6px 8px; border: 1px solid transparent; background: transparent; font-weight: 400; text-align: left; }

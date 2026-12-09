@@ -11,19 +11,69 @@ import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
 import type { RequestUsage, UsageCounts, UsageScope } from "./request-usage";
 
-type UsageRow = UsageScope & UsageCounts & { at?: number; model?: string };
+type UsageRow = UsageScope & UsageCounts & {
+  at?: number;
+  model?: string;
+  teamId?: string;
+  providerScope?: "system" | "user";
+  providerUserId?: string;
+  provider?: string;
+  scene?: string;
+};
+export type UsageTotals = ReturnType<typeof usageTotals>;
+export type EmployeeMetaRow = {
+  id: string;
+  ownerId: string;
+  name: string;
+  createdAt: number;
+};
+export type UserBotLimitsRecord = {
+  userId: string;
+  canCreateBot: number | null;
+  maxBots: number | null;
+  defaultBotProvisioned: boolean;
+  updatedAt: number;
+};
 const usageFields = ["input", "output", "cacheRead", "cacheWrite", "total"];
 const feeFields = ["reportedNanos", "estimatedNanos"];
-const usageTotals = (row: Obj) => ({
-  n: Number(row.n) || 0, input: Number(row.input) || 0, output: Number(row.output) || 0,
-  cacheRead: Number(row.cacheRead) || 0, cacheWrite: Number(row.cacheWrite) || 0, total: Number(row.total) || 0,
+const usageTotals = (row?: Obj) => ({
+  n: Number(row?.n) || 0, input: Number(row?.input) || 0, output: Number(row?.output) || 0,
+  cacheRead: Number(row?.cacheRead) || 0, cacheWrite: Number(row?.cacheWrite) || 0, total: Number(row?.total) || 0,
   cost: {
-    reportedUsd: row.reportedNanos == null ? null : Number(row.reportedNanos) / 1e9,
-    estimatedUsd: row.estimatedNanos == null ? null : Number(row.estimatedNanos) / 1e9,
-    unknown: Number(row.unknownCost) || 0,
-    missingUsage: Number(row.missingUsage) || 0,
+    reportedUsd: row?.reportedNanos == null ? null : Number(row.reportedNanos) / 1e9,
+    estimatedUsd: row?.estimatedNanos == null ? null : Number(row.estimatedNanos) / 1e9,
+    unknown: Number(row?.unknownCost) || 0,
+    missingUsage: Number(row?.missingUsage) || 0,
   },
 });
+function inferUsageScene(rawScene: unknown, task: string): string {
+  if (typeof rawScene === "string" && rawScene.trim()) return rawScene.trim().slice(0, 64);
+  if (task === "__memory_audit__") return "memory-audit";
+  if (task === "__town_drama__") return "town-drama";
+  if (task === "__thoughts__") return "legacy-thoughts";
+  if (task === "__narrator__") return "narrator";
+  if (task === "__trigger_script__") return "trigger-script";
+  return "";
+}
+function inferUsageProvider(rawProvider: unknown, rawModel: unknown): string {
+  if (typeof rawProvider === "string" && rawProvider.trim()) return rawProvider.trim().slice(0, 128);
+  if (typeof rawModel !== "string" || !rawModel.trim()) return "";
+  const stripped = rawModel.startsWith("user:") ? rawModel.slice(5) : rawModel;
+  const slash = stripped.indexOf("/");
+  return (slash > 0 ? stripped.slice(0, slash) : stripped).slice(0, 128);
+}
+function extractUsageColumnMeta(row: { providerScope?: unknown; provider?: unknown; scene?: unknown; model?: unknown; task?: unknown }) {
+  const taskVal = typeof row.task === "string" ? row.task : "";
+  const providerScope: "system" | "user" =
+    row.providerScope === "user" || row.providerScope === "system"
+      ? row.providerScope
+      : typeof row.model === "string" && row.model.startsWith("user:")
+        ? "user"
+        : "system";
+  const provider = inferUsageProvider(row.provider, row.model);
+  const scene = inferUsageScene(row.scene, taskVal);
+  return { providerScope, provider, scene };
+}
 /** Unread counts stop here (the badge shows 99+). */
 export const UNREAD_MAX = 100;
 export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
@@ -197,9 +247,13 @@ const EXTRA_INDEXES: ReadonlyArray<readonly [name: string, table: string, sql: s
   ["token_usage_at", "token_usage", "CREATE INDEX token_usage_at ON token_usage(at)"],
   ["token_usage_user_task_emp", "token_usage", "CREATE INDEX token_usage_user_task_emp ON token_usage(user,at,task,employee)"],
   ["token_usage_at_user_task_emp", "token_usage", "CREATE INDEX token_usage_at_user_task_emp ON token_usage(at,user,task,employee)"],
+  ["employee_meta_owner", "employee_meta", "CREATE INDEX employee_meta_owner ON employee_meta(owner_id)"],
+  ["token_usage_scope_at", "token_usage", "CREATE INDEX token_usage_scope_at ON token_usage(provider_scope,at)"],
+  ["token_usage_user_scope_at", "token_usage", "CREATE INDEX token_usage_user_scope_at ON token_usage(user,provider_scope,at)"],
 ];
 function schema(d: Dialect) {
   const my = d === "mysql", K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
+  const scopeCol = my ? "VARCHAR(32)" : "TEXT", sceneCol = my ? "VARCHAR(64)" : "TEXT", providerCol = my ? "VARCHAR(128)" : "TEXT";
   const auto = my ? "BIGINT AUTO_INCREMENT PRIMARY KEY" : "INTEGER PRIMARY KEY", table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : "";
   return [
     `CREATE TABLE settings(name ${K} PRIMARY KEY,value ${T} NOT NULL)`,
@@ -227,7 +281,10 @@ function schema(d: Dialect) {
     `CREATE TABLE blob_access(blob_id ${K} NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,session ${K} NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(blob_id,session))`,
     "CREATE INDEX blob_access_session ON blob_access(session)",
     `CREATE TABLE blob_user_access(blob_id ${K} NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,user ${K} NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,PRIMARY KEY(blob_id,user))`,
-    `CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL,task ${K},employee ${K})`,
+    `CREATE TABLE user_bot_limits(user_id ${K} PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,can_create_bot ${I},max_bots ${I},default_bot_provisioned ${I} NOT NULL DEFAULT 0,updated_at ${I} NOT NULL DEFAULT 0)`,
+    `CREATE TABLE employee_meta(id ${K} PRIMARY KEY,owner_id ${K} NOT NULL,name ${K} NOT NULL,created_at ${I} NOT NULL)`,
+    `CREATE TABLE user_configs(user_id ${K} PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,data ${T} NOT NULL,updated ${I} NOT NULL)`,
+    `CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL,task ${K},employee ${K},provider_scope ${scopeCol},scene ${sceneCol},provider ${providerCol})`,
     "CREATE INDEX token_usage_user ON token_usage(user,at)",
     ...EXTRA_INDEXES.map(([, , sql]) => sql),
   ].map((statement) => (statement.startsWith("CREATE TABLE") ? statement + table : statement));
@@ -352,7 +409,7 @@ export function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef
 }
 
 export class Store {
-  private static readonly CACHED_SETTINGS = new Set(["config", "employee-capabilities:migrated", "employee:default-deleted"]);
+  private static readonly CACHED_SETTINGS = new Set(["config", "bot-policy", "employee-capabilities:migrated", "employee:default-deleted"]);
   private static readonly CACHED_OBJECT_KINDS = new Set(["user-work-principles", "employee-capabilities"]);
   private static readonly MISSING = Symbol("store-cache-missing");
   /** Screenshots, DOM records and oversized tool results live in files next to the database (see Files). */
@@ -360,6 +417,7 @@ export class Store {
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
   private settingsCache = new Map<string, any>();
   private objectCache = new Map<string, any>();
+  private userConfigCache = new Map<string, string | typeof Store.MISSING>();
   private cacheEpoch = 0;
   private tokenUsageReady = false;
   private tokenUsageInit?: Promise<void>;
@@ -401,14 +459,93 @@ export class Store {
       assert(version && Number(version.value) === SCHEMA, "Not a supported Vega database; existing data left unchanged");
       await this.ensureEmployeeTaskColumns();
       await this.ensureTokenUsageTable();
+      await this.ensureMultiFeatureSchema();
       await this.ensureIndexes();
       return;
     }
     await this.db.transaction(async () => {
       for (const statement of schema(this.db.dialect)) await this.db.exec(statement);
       await this.db.run("INSERT INTO settings VALUES(?,?)", ["schema", String(SCHEMA)]);
+      await this.db.run("INSERT INTO settings VALUES(?,?)", ["migration:bot-limits-v1", "true"]);
     });
     this.tokenUsageReady = true;
+  }
+  private async hasTable(table: string): Promise<boolean> {
+    const row = this.db.dialect === "sqlite"
+      ? await this.db.get("SELECT name FROM sqlite_schema WHERE type='table' AND name=?", [table])
+      : await this.db.get("SELECT table_name name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?", [table]);
+    return Boolean(row);
+  }
+  private async ensureMultiFeatureSchema() {
+    const my = this.db.dialect === "mysql";
+    const K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
+    const table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : "";
+    if (!(await this.hasTable("user_bot_limits"))) {
+      await this.db.exec(
+        `CREATE TABLE user_bot_limits(user_id ${K} PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,can_create_bot ${I},max_bots ${I},default_bot_provisioned ${I} NOT NULL DEFAULT 0,updated_at ${I} NOT NULL DEFAULT 0)${table}`,
+      );
+    }
+    if (!(await this.hasTable("employee_meta"))) {
+      await this.db.exec(
+        `CREATE TABLE employee_meta(id ${K} PRIMARY KEY,owner_id ${K} NOT NULL,name ${K} NOT NULL,created_at ${I} NOT NULL)${table}`,
+      );
+    }
+    if (!(await this.hasTable("user_configs"))) {
+      await this.db.exec(
+        `CREATE TABLE user_configs(user_id ${K} PRIMARY KEY REFERENCES web_users(id) ON DELETE CASCADE,data ${T} NOT NULL,updated ${I} NOT NULL)${table}`,
+      );
+    }
+    if (await this.get("migration:bot-limits-v1", false)) return;
+    await this.db.transaction(async () => {
+      if (await this.get("migration:bot-limits-v1", false)) return;
+      const now = Date.now();
+      const defaultDeleted = await this.get("employee:default-deleted", false);
+      if (!defaultDeleted) {
+        const legacyDefault = await this.db.get("SELECT value FROM settings WHERE name='employee'");
+        if (legacyDefault?.value) {
+          try {
+            const p = JSON.parse(String(legacyDefault.value));
+            let ownerId = typeof p?.ownerId === "string" ? p.ownerId : "";
+            if (!ownerId) {
+              const admin = await this.db.get("SELECT id FROM web_users WHERE role='admin' ORDER BY createdAt,id LIMIT 1");
+              ownerId = admin?.id ? String(admin.id) : "";
+            }
+            if (ownerId) {
+              const name = typeof p?.name === "string" && p.name.trim() ? p.name.trim() : "热心市民";
+              const createdAt = typeof p?.createdAt === "number" && Number.isFinite(p.createdAt) ? Math.trunc(p.createdAt) : 0;
+              await this.db.run(
+                "INSERT OR IGNORE INTO employee_meta(id,owner_id,name,created_at) VALUES(?,?,?,?)",
+                ["default", ownerId, name, createdAt],
+              );
+            }
+          } catch {}
+        }
+      }
+      const empRows = (await this.db.all("SELECT id,data FROM objects WHERE kind='employee'")) as { id: string; data: string }[];
+      for (const row of empRows) {
+        try {
+          const p = JSON.parse(row.data);
+          const ownerId = typeof p?.ownerId === "string" ? p.ownerId : "";
+          if (!ownerId) continue;
+          const name = typeof p?.name === "string" && p.name.trim() ? p.name.trim() : "热心市民";
+          const createdAt = typeof p?.createdAt === "number" && Number.isFinite(p.createdAt) ? Math.trunc(p.createdAt) : 0;
+          await this.db.run(
+            "INSERT OR IGNORE INTO employee_meta(id,owner_id,name,created_at) VALUES(?,?,?,?)",
+            [row.id, ownerId, name, createdAt],
+          );
+        } catch {}
+      }
+      const owners = (await this.db.all(
+        "SELECT DISTINCT m.owner_id ownerId FROM employee_meta m INNER JOIN web_users u ON u.id=m.owner_id",
+      )) as { ownerId: string }[];
+      for (const { ownerId } of owners) {
+        await this.db.run(
+          "INSERT INTO user_bot_limits(user_id,can_create_bot,max_bots,default_bot_provisioned,updated_at) VALUES(?,NULL,NULL,1,?) ON CONFLICT(user_id) DO UPDATE SET default_bot_provisioned=1,updated_at=excluded.updated_at",
+          [ownerId, now],
+        );
+      }
+      await this.put("migration:bot-limits-v1", true);
+    });
   }
   private async tableColumns(table: string): Promise<Set<string>> {
     if (this.db.dialect === "sqlite") {
@@ -499,6 +636,7 @@ export class Store {
     this.rowCache.clear();
     this.settingsCache.clear();
     this.objectCache.clear();
+    this.userConfigCache.clear();
     await this.db.close();
     // A throwaway database's files are as temporary as it is.
     if (this.temporary) await rm(this.files.root, { recursive: true, force: true });
@@ -508,6 +646,7 @@ export class Store {
     this.cacheEpoch++;
     this.settingsCache.clear();
     this.objectCache.clear();
+    this.userConfigCache.clear();
   }
   /** Run fn atomically, serialized with other transactions; nested calls become savepoints. */
   transaction<T>(fn: () => Promise<T>) { return this.db.transaction(fn); }
@@ -1602,29 +1741,177 @@ export class Store {
     const rows = await this.all("SELECT data FROM sessions WHERE source=? ORDER BY updated", source);
     return rows.map((row) => JSON.parse(row.data) as Session);
   }
+  async getUserConfigRaw(userId: string): Promise<string | undefined> {
+    if (!userId) return undefined;
+    if (!this.db.inTransaction) {
+      if (this.userConfigCache.has(userId)) {
+        const cached = this.userConfigCache.get(userId);
+        return cached === Store.MISSING ? undefined : cached;
+      }
+      const epoch = this.cacheEpoch;
+      const row = await this.one("SELECT data FROM user_configs WHERE user_id=?", userId);
+      const val = row ? String(row.data) : Store.MISSING;
+      if (!this.db.inTransaction && this.cacheEpoch === epoch) {
+        this.userConfigCache.set(userId, val);
+      }
+      return val === Store.MISSING ? undefined : val;
+    }
+    const row = await this.one("SELECT data FROM user_configs WHERE user_id=?", userId);
+    return row ? String(row.data) : undefined;
+  }
+  async setUserConfigRaw(userId: string, data: string, updated = Date.now()): Promise<void> {
+    await this.run(
+      "INSERT INTO user_configs(user_id,data,updated) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data,updated=excluded.updated",
+      userId,
+      data,
+      updated,
+    );
+    this.cacheEpoch++;
+    if (this.db.inTransaction) {
+      this.userConfigCache.delete(userId);
+      this.afterCommit(() => {
+        this.cacheEpoch++;
+        this.userConfigCache.set(userId, data);
+      });
+    } else {
+      this.userConfigCache.set(userId, data);
+    }
+  }
+  async deleteUserConfig(userId: string): Promise<void> {
+    await this.run("DELETE FROM user_configs WHERE user_id=?", userId);
+    this.cacheEpoch++;
+    if (this.db.inTransaction) {
+      this.userConfigCache.delete(userId);
+      this.afterCommit(() => {
+        this.cacheEpoch++;
+        this.userConfigCache.set(userId, Store.MISSING);
+      });
+    } else {
+      this.userConfigCache.set(userId, Store.MISSING);
+    }
+  }
+  async upsertEmployeeMeta(row: { id: string; ownerId: string; name: string; createdAt?: number }): Promise<void> {
+    const createdAt = typeof row.createdAt === "number" && Number.isFinite(row.createdAt) ? Math.trunc(row.createdAt) : Date.now();
+    await this.run(
+      "INSERT INTO employee_meta(id,owner_id,name,created_at) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET owner_id=excluded.owner_id,name=excluded.name",
+      row.id,
+      row.ownerId,
+      row.name,
+      createdAt,
+    );
+  }
+  async renameEmployeeMeta(id: string, name: string): Promise<void> {
+    await this.run("UPDATE employee_meta SET name=? WHERE id=?", name, id);
+  }
+  async deleteEmployeeMeta(id: string): Promise<void> {
+    await this.run("DELETE FROM employee_meta WHERE id=?", id);
+  }
+  async countEmployeeMeta(ownerId?: string): Promise<number> {
+    const row = ownerId !== undefined
+      ? await this.one("SELECT COUNT(*) n FROM employee_meta WHERE owner_id=?", ownerId)
+      : await this.one("SELECT COUNT(*) n FROM employee_meta");
+    return Number(row?.n) || 0;
+  }
+  async listEmployeeMeta(ownerId?: string): Promise<EmployeeMetaRow[]> {
+    const rows = (ownerId !== undefined
+      ? await this.all("SELECT id,owner_id,name,created_at FROM employee_meta WHERE owner_id=? ORDER BY created_at ASC,id ASC", ownerId)
+      : await this.all("SELECT id,owner_id,name,created_at FROM employee_meta ORDER BY created_at ASC,id ASC")) as any[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      ownerId: String(row.owner_id),
+      name: String(row.name),
+      createdAt: Number(row.created_at) || 0,
+    }));
+  }
+  async getUserBotLimits(userId: string): Promise<UserBotLimitsRecord | undefined> {
+    const row = await this.one(
+      "SELECT user_id,can_create_bot,max_bots,default_bot_provisioned,updated_at FROM user_bot_limits WHERE user_id=?",
+      userId,
+    );
+    if (!row) return undefined;
+    return {
+      userId: String(row.user_id),
+      canCreateBot: row.can_create_bot === null || row.can_create_bot === undefined ? null : Number(row.can_create_bot),
+      maxBots: row.max_bots === null || row.max_bots === undefined ? null : Number(row.max_bots),
+      defaultBotProvisioned: Boolean(Number(row.default_bot_provisioned)),
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+  async listAllUserBotLimits(): Promise<Map<string, UserBotLimitsRecord>> {
+    const rows = (await this.all(
+      "SELECT user_id,can_create_bot,max_bots,default_bot_provisioned,updated_at FROM user_bot_limits",
+    )) as any[];
+    const out = new Map<string, UserBotLimitsRecord>();
+    for (const row of rows) {
+      const userId = String(row.user_id);
+      out.set(userId, {
+        userId,
+        canCreateBot: row.can_create_bot === null || row.can_create_bot === undefined ? null : Number(row.can_create_bot),
+        maxBots: row.max_bots === null || row.max_bots === undefined ? null : Number(row.max_bots),
+        defaultBotProvisioned: Boolean(Number(row.default_bot_provisioned)),
+        updatedAt: Number(row.updated_at) || 0,
+      });
+    }
+    return out;
+  }
+  async upsertUserBotLimits(
+    userId: string,
+    patch: { canCreateBot?: number | null; maxBots?: number | null; defaultBotProvisioned?: boolean | 0 | 1 },
+  ): Promise<UserBotLimitsRecord> {
+    return await this.transaction(async () => {
+      const existing = await this.getUserBotLimits(userId);
+      const canCreateBot = patch.canCreateBot !== undefined ? patch.canCreateBot : (existing?.canCreateBot ?? null);
+      const maxBots = patch.maxBots !== undefined ? patch.maxBots : (existing?.maxBots ?? null);
+      const defaultBotProvisioned = patch.defaultBotProvisioned !== undefined
+        ? (patch.defaultBotProvisioned ? 1 : 0)
+        : (existing?.defaultBotProvisioned ? 1 : 0);
+      const updatedAt = Date.now();
+      await this.run(
+        "INSERT INTO user_bot_limits(user_id,can_create_bot,max_bots,default_bot_provisioned,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET can_create_bot=excluded.can_create_bot,max_bots=excluded.max_bots,default_bot_provisioned=excluded.default_bot_provisioned,updated_at=excluded.updated_at",
+        userId,
+        canCreateBot,
+        maxBots,
+        defaultBotProvisioned,
+        updatedAt,
+      );
+      return {
+        userId,
+        canCreateBot,
+        maxBots,
+        defaultBotProvisioned: Boolean(defaultBotProvisioned),
+        updatedAt,
+      };
+    });
+  }
   private async ensureTokenUsageTable() {
     if (this.tokenUsageReady) return;
     if (this.tokenUsageInit) return this.tokenUsageInit;
     const task = (async () => {
       const dialect = this.db.dialect;
       const my = dialect === "mysql", K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
+      const scopeCol = my ? "VARCHAR(32)" : "TEXT", sceneCol = my ? "VARCHAR(64)" : "TEXT", providerCol = my ? "VARCHAR(128)" : "TEXT";
       const exists = dialect === "sqlite"
         ? await this.one("SELECT name FROM sqlite_schema WHERE type='table' AND name='token_usage'")
         : await this.one("SELECT table_name name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='token_usage'");
       if (!exists) {
         const auto = my ? "BIGINT AUTO_INCREMENT PRIMARY KEY" : "INTEGER PRIMARY KEY";
-        const table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE utf8mb4_bin" : "";
-        await this.db.exec(`CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL,task ${K},employee ${K})${table}`);
+        const table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : "";
+        await this.db.exec(`CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL,task ${K},employee ${K},provider_scope ${scopeCol},scene ${sceneCol},provider ${providerCol})${table}`);
         await this.db.exec("CREATE INDEX token_usage_user ON token_usage(user,at)");
         await this.db.exec("CREATE INDEX token_usage_at ON token_usage(at)");
         await this.db.exec("CREATE INDEX token_usage_user_task_emp ON token_usage(user,at,task,employee)");
         await this.db.exec("CREATE INDEX token_usage_at_user_task_emp ON token_usage(at,user,task,employee)");
+        await this.db.exec("CREATE INDEX token_usage_scope_at ON token_usage(provider_scope,at)");
+        await this.db.exec("CREATE INDEX token_usage_user_scope_at ON token_usage(user,provider_scope,at)");
         this.tokenUsageReady = true;
         return;
       }
       const cols = await this.tableColumns("token_usage");
       if (!cols.has("task")) await this.db.exec(`ALTER TABLE token_usage ADD COLUMN task ${K}`);
       if (!cols.has("employee")) await this.db.exec(`ALTER TABLE token_usage ADD COLUMN employee ${K}`);
+      if (!cols.has("provider_scope")) await this.db.exec(`ALTER TABLE token_usage ADD COLUMN provider_scope ${scopeCol}`);
+      if (!cols.has("scene")) await this.db.exec(`ALTER TABLE token_usage ADD COLUMN scene ${sceneCol}`);
+      if (!cols.has("provider")) await this.db.exec(`ALTER TABLE token_usage ADD COLUMN provider ${providerCol}`);
       for (;;) {
         const batch = (await this.db.all("SELECT id,data FROM token_usage WHERE task IS NULL LIMIT 500")) as { id: number; data: string }[];
         if (!batch.length) break;
@@ -1641,6 +1928,22 @@ export class Store {
         });
         if (batch.length < 500) break;
       }
+      for (;;) {
+        const batch = (await this.db.all("SELECT id,task,data FROM token_usage WHERE provider_scope IS NULL LIMIT 500")) as { id: number; task: string | null; data: string }[];
+        if (!batch.length) break;
+        await this.db.transaction(async () => {
+          for (const row of batch) {
+            let parsed: Obj = {};
+            try { parsed = JSON.parse(row.data) || {}; } catch {}
+            const meta = extractUsageColumnMeta({ ...parsed, task: row.task ?? parsed.task });
+            await this.db.run(
+              "UPDATE token_usage SET provider_scope=?,scene=?,provider=? WHERE id=?",
+              [meta.providerScope, meta.scene, meta.provider, row.id],
+            );
+          }
+        });
+        if (batch.length < 500) break;
+      }
       this.tokenUsageReady = true;
     })();
     this.tokenUsageInit = task;
@@ -1651,24 +1954,32 @@ export class Store {
     }
   }
   async recordTokenUsage(row: UsageRow | (RequestUsage & { estimatedNanos?: number })) {
-    if (!row.userId) return;
+    const user = row.userId || (row as any).teamId || "__system__";
     const at = row.at || Date.now();
     const total = row.total ?? (row.input || 0) + (row.output || 0) + (row.cacheRead || 0) + (row.cacheWrite || 0);
     await this.ensureTokenUsageTable();
     const taskVal = typeof row.task === "string" ? row.task : "";
     const empVal = typeof row.employee === "string" ? row.employee : "";
+    const meta = extractUsageColumnMeta(row as Obj);
     await this.run(
-      "INSERT INTO token_usage(user,at,data,task,employee) VALUES(?,?,?,?,?)",
-      row.userId,
+      "INSERT INTO token_usage(user,at,data,task,employee,provider_scope,scene,provider) VALUES(?,?,?,?,?,?,?,?)",
+      user,
       at,
-      JSON.stringify({ ...row, at, total }),
+      JSON.stringify({ ...row, userId: row.userId || user, at, total, providerScope: meta.providerScope, scene: meta.scene || undefined, provider: meta.provider || undefined }),
       taskVal,
       empVal,
+      meta.providerScope,
+      meta.scene,
+      meta.provider,
     );
   }
-  private usageFilter(opts: { userId?: string; from?: number; to?: number }, withUser = true) {
+  private usageFilter(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user" }, withUser = true, withScope = true) {
     const params: unknown[] = [], where: string[] = [];
     if (withUser && opts.userId) { where.push("user=?"); params.push(opts.userId); }
+    if (withScope && (opts.providerScope === "system" || opts.providerScope === "user")) {
+      where.push("provider_scope=?");
+      params.push(opts.providerScope);
+    }
     if (opts.from) { where.push("at>=?"); params.push(opts.from); }
     if (opts.to) { where.push("at<=?"); params.push(opts.to); }
     return { filter: where.length ? " WHERE " + where.join(" AND ") : "", params };
@@ -1682,25 +1993,50 @@ export class Store {
       `SUM(CASE WHEN ${absent} THEN 1 ELSE 0 END) unknownCost`,
       `SUM(CASE WHEN ${this.json("$.usageComplete")} ${this.db.dialect === "mysql" ? "= 'false'" : "= 0"} THEN 1 ELSE 0 END) missingUsage`].join(",");
   }
+  async tokenUsageByProviderScope(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user" } = {}): Promise<{ system: UsageTotals; user: UsageTotals }> {
+    await this.ensureTokenUsageTable();
+    const { filter, params } = this.usageFilter(opts);
+    const rows = (await this.all(
+      `SELECT provider_scope,${this.usageTotalsSql()} FROM token_usage${filter} GROUP BY provider_scope`,
+      ...params,
+    )) as Obj[];
+    const byScope: { system: UsageTotals; user: UsageTotals } = {
+      system: usageTotals(),
+      user: usageTotals(),
+    };
+    for (const row of rows) {
+      const key = row.provider_scope === "user" ? "user" : "system";
+      byScope[key] = usageTotals(row);
+    }
+    return byScope;
+  }
   /** Totals for every row in the range, summed in SQL so a range never loads its rows into the process. */
-  async tokenUsageSummary(opts: { userId?: string; from?: number; to?: number } = {}) {
+  async tokenUsageSummary(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user"; includeScopeBreakdown?: boolean } = {}) {
     await this.ensureTokenUsageTable();
     const { filter, params } = this.usageFilter(opts);
     const scope = this.usageFilter(opts, false);
-    const [row, userRows] = await Promise.all([
+    const [row, userRows, byProviderScope] = await Promise.all([
       this.one(`SELECT ${this.usageTotalsSql()} FROM token_usage${filter}`, ...params),
       this.all(`SELECT DISTINCT user FROM token_usage${scope.filter} ORDER BY user`, ...scope.params),
+      opts.includeScopeBreakdown ? this.tokenUsageByProviderScope(opts) : Promise.resolve(undefined),
     ]);
-    return { ...usageTotals(row!), users: userRows.map((item) => String(item.user)) };
+    return {
+      ...usageTotals(row!),
+      users: userRows.map((item) => String(item.user)),
+      ...(byProviderScope ? { byProviderScope } : {}),
+    };
   }
   /** One page of per-task totals; grouping, ordering and paging all run in SQL using indexed task/employee columns. */
-  async tokenUsageTasks(opts: { userId?: string; from?: number; to?: number; page?: number; pageSize?: number } = {}) {
+  async tokenUsageTasks(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user"; page?: number; pageSize?: number; includeProviderScopes?: boolean } = {}) {
     await this.ensureTokenUsageTable();
     const { filter, params } = this.usageFilter(opts);
     const page = Math.max(Math.trunc(opts.page || 1), 1), pageSize = Math.min(Math.max(Math.trunc(opts.pageSize || 20), 1), 100);
     // Rows from plain chats have task='' and group by (user, '', employee) using indexed columns.
     const keys = ` FROM token_usage${filter} GROUP BY user,task,employee`;
-    const group = `SELECT user,task,employee,MIN(at) firstAt,MAX(at) lastAt,${this.usageTotalsSql()}${keys}`;
+    const scopeCols = opts.includeProviderScopes
+      ? ",MAX(CASE WHEN provider_scope='system' THEN 1 ELSE 0 END) hasSystem,MAX(CASE WHEN provider_scope='user' THEN 1 ELSE 0 END) hasUser"
+      : "";
+    const group = `SELECT user,task,employee,MIN(at) firstAt,MAX(at) lastAt,${this.usageTotalsSql()}${scopeCols}${keys}`;
     const pageSql = `SELECT g.* FROM (${group}) g LEFT JOIN employee_tasks t ON g.task!='' AND t.id=g.task ORDER BY (t.created IS NULL),t.created DESC,g.lastAt DESC,g.user,g.task,g.employee LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
     const countSql = `SELECT COUNT(*) n FROM (SELECT user,task,employee${keys}) g`;
     let rows: any[];
@@ -1721,6 +2057,7 @@ export class Store {
         user: String(row.user), task: row.task ? String(row.task) : "", employee: row.employee ? String(row.employee) : "",
         ...usageTotals(row),
         first: Number(row.firstAt), last: Number(row.lastAt),
+        ...(opts.includeProviderScopes ? { hasSystemScope: Boolean(Number(row.hasSystem)), hasUserScope: Boolean(Number(row.hasUser)) } : {}),
       })),
       total, page, pageSize,
     };

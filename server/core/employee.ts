@@ -20,6 +20,7 @@ import { materializePreview, removeTaskPreviews, type CollectedPreview, type Pre
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { Vault, VAULT_USAGE } from "./vault";
 import { requireSceneModel, schedulerLimits, type Config } from "./config";
+import { assertAndReserveBotInTx, BotLimitError, getBotCreationSnapshot, getBotPolicy } from "./bot-policy";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { extractGitAuditEvidence, type GitAuditEvidence } from "./agent-phase";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
@@ -921,6 +922,10 @@ export type EmployeeRuntime = {
   taskEvent?: (employeeId: string, event: EmployeeTaskTriggerEvent) => void;
   onSleepChanged?: (employeeId: string, sleeping: boolean) => void;
   config: () => Obj | Promise<Obj>;
+  /** Host-wide system config (used for global scheduler slot limits). Falls back to `config()`. */
+  systemConfig?: () => Obj | Promise<Obj>;
+  /** Effective config resolved for a specific owner user (personal override or opaque admin reuse). */
+  configForUser?: (userId?: string) => Obj | Promise<Obj>;
   isolated?: boolean;
   presence?: () => Promise<Presence>;
   /** 已连接的客户端。 */
@@ -1253,57 +1258,111 @@ export class Employee {
     const s = await this.profile();
     return user.role !== "viewer" && s.ownerId === user.id;
   }
-  async create(a: Obj, ownerId: string) {
+  async create(
+    a: Obj,
+    ownerId: string,
+    opts?: { actor?: { id: string; role: string; disabled?: boolean }; mode?: "create" | "auto" },
+  ) {
     assert(typeof a.name === "string" && a.name.trim() && a.name.length <= 80, "Employee name requires 1–80 characters");
     assert(a.avatar === undefined || isAvatarPreset(a.avatar), "Invalid employee avatar");
     assert(a.instruction === undefined || (typeof a.instruction === "string" && a.instruction.length <= 8000), "Invalid employee instruction");
     assert(a.cwd === undefined || (typeof a.cwd === "string" && a.cwd.length <= 4096), "Invalid cwd");
+    const mode = opts?.mode || "create";
+    const actor = opts?.actor || { id: ownerId, role: "operator" };
+    if (opts?.actor) {
+      const pre = await getBotCreationSnapshot(this.store, opts.actor);
+      if (!pre.canCreate) {
+        if (pre.reason === "user_quota_full") {
+          throw new BotLimitError(409, "USER_BOT_QUOTA_EXCEEDED", `你的热心市民数量已达上限（${pre.used}/${pre.limit}）`, pre);
+        }
+        if (pre.reason === "global_quota_full") {
+          throw new BotLimitError(409, "GLOBAL_BOT_QUOTA_EXCEEDED", `全站热心市民数量已达上限（${pre.globalUsed ?? 0}/${pre.globalLimit ?? 0}）`, pre);
+        }
+        throw new BotLimitError(
+          403,
+          "BOT_CREATE_FORBIDDEN",
+          pre.reason === "viewer"
+            ? "只读账号不能创建热心市民"
+            : pre.reason === "user_disabled"
+              ? "账号已停用，无法创建热心市民"
+              : pre.reason === "user_denied"
+                ? "管理员已限制你的热心市民创建权限"
+                : "管理员未开放热心市民创建权限",
+          pre,
+        );
+      }
+    }
     const employees = await this.all();
-    assert(employees.length < 50, "Employee capacity reached");
     let avatar = a.avatar || "";
     if (!avatar) {
-      const existing = await Promise.all(employees.map(async (employee) => {
-        const state = await employee.profile();
-        return resolvePixelAvatar(state.avatar, state.id);
-      }));
+      const profiles = await Promise.all(employees.map((employee) => employee.profile().catch(() => undefined)));
+      const ownerProfiles = profiles.filter((state): state is EmployeeProfile => Boolean(state && state.ownerId === ownerId));
+      const existing = ownerProfiles.map((state) => resolvePixelAvatar(state.avatar, state.id));
       const usedPresets = new Set(existing.map((pixel) => pixelAvatarPreset(pixel.role, pixel.color)));
       const usedRoles = new Set(existing.map((pixel) => pixel.role));
       const freshRolePresets = PIXEL_AVATAR_ROLES
         .filter((role) => !usedRoles.has(role.id))
         .map((role) => pixelAvatarPreset(role.id, role.defaultColor))
         .filter((preset) => !usedPresets.has(preset));
-      const available = freshRolePresets.length
-        ? freshRolePresets
-        : PIXEL_AVATAR_ROLES.flatMap((role) => PIXEL_AVATAR_COLORS.map((color) => pixelAvatarPreset(role.id, color.id))).filter((preset) => !usedPresets.has(preset));
-      assert(available.length, "No unused avatar combination available");
-      avatar = available[Math.floor(Math.random() * available.length)];
+      const allPresets = PIXEL_AVATAR_ROLES.flatMap((role) =>
+        PIXEL_AVATAR_COLORS.map((color) => pixelAvatarPreset(role.id, color.id)),
+      );
+      const unused = allPresets.filter((preset) => !usedPresets.has(preset));
+      const pool = freshRolePresets.length ? freshRolePresets : unused.length ? unused : allPresets;
+      avatar = pool[Math.floor(Math.random() * pool.length)];
     }
     const cloud = cloudFor({ ownerId });
     const key = id("e"), employee = new Employee(this.store, this.vaults, this.runtime, key, this.root || this);
-    await assertNameFree(this, a.name, { id: key, ownerId });
+    const trimmedName = a.name.trim();
+    await assertNameFree(this, trimmedName, { id: key, ownerId });
     // 云模式下新建的热心市民没有历史文件，一律落在用户私有工作区下的独立子目录，减少多 bot 间的目录与写锁冲突；存量 bot 保持原目录兼容。
-    const cwd = cloud ? await cloud.ensureDir(`bots/${key}`) : a.cwd || process.cwd();
+    const cwd = cloud ? join(await cloud.rootCwd(), botWorkspaceRel(key)) : a.cwd || process.cwd();
+    const createdAt = Date.now();
     const s = await this.store.transaction(async () => {
-      await assertNameFree(this, a.name, { id: key, ownerId });
+      await assertNameFree(this, trimmedName, { id: key, ownerId });
+      await assertAndReserveBotInTx(this.store, {
+        actor,
+        targetUserId: ownerId,
+        mode,
+        botId: key,
+        botName: trimmedName,
+        createdAt,
+      });
       const s = await employee.profile();
-      Object.assign(s, { name: a.name.trim(), avatar, instruction: a.instruction || "", ownerId, cwd, enabled: true, sleeping: false, workStart: "00:00", workEnd: "00:00" });
+      Object.assign(s, { name: trimmedName, avatar, instruction: a.instruction || "", ownerId, cwd, enabled: true, sleeping: false, workStart: "00:00", workEnd: "00:00" });
       await employee.save(s);
       await initEmployeeSoul(this.store, key, ownerId);
-      (this.root || this).members.set(key, employee);
       return s;
     });
+    (this.root || this).members.set(key, employee);
+    if (cloud) {
+      await cloud.ensureDir(botWorkspaceRel(key)).catch(() => {});
+    }
     await employee.emitChanged();
     return s;
   }
-  /** 每个账号至少有一位热心市民：首次进入时自动创建；Engine.removeEmployee 不允许删除最后一位。 */
+  /** 首次进入时按策略自动创建第一位热心市民；受限或已发放过（default_bot_provisioned=1）时静默跳过，不阻塞登录。 */
   ensureOwned(ownerId: string, username: string) {
     const root = this.root || this, running = root.ensuring.get(ownerId);
     if (running) return running;
     const task = (async () => {
+      const policy = await getBotPolicy(this.store);
+      if (!policy.autoCreateDefaultBot) return;
+      const limits = await this.store.getUserBotLimits(ownerId);
+      if (limits?.defaultBotProvisioned) return;
       const active = (await root.all()).filter((employee) => !employee.deleting);
       const profiles = await Promise.all(active.map((employee) => employee.profile().catch(() => undefined)));
-      if (profiles.some((p) => p?.ownerId === ownerId)) return;
-      await root.create({ name: defaultEmployeeName(username) }, ownerId);
+      if (profiles.some((p) => p?.ownerId === ownerId)) {
+        const userExists = await this.store.one("SELECT 1 FROM web_users WHERE id=?", ownerId);
+        if (userExists) await this.store.upsertUserBotLimits(ownerId, { defaultBotProvisioned: 1 });
+        return;
+      }
+      try {
+        await root.create({ name: defaultEmployeeName(username) }, ownerId, { mode: "auto" });
+      } catch (error) {
+        if (error instanceof BotLimitError) return;
+        throw error;
+      }
     })().finally(() => root.ensuring.delete(ownerId));
     root.ensuring.set(ownerId, task);
     return task;
@@ -1327,6 +1386,7 @@ export class Employee {
         await this.store.unset("employee");
         await this.store.put("employee:default-deleted", true);
       } else await this.store.remove("employee", this.employeeId);
+      await this.store.deleteEmployeeMeta(this.employeeId);
     });
     this.deleted = true;
     this.cancelSuspensions();
@@ -1554,7 +1614,7 @@ export class Employee {
       if (!employees.length || this.closed || this.isDraining()) return;
       this.priority.clear();
       const now = Date.now();
-      const limits = schedulerLimits(await this.runtime.config());
+      const limits = schedulerLimits(await (this.runtime.systemConfig ? this.runtime.systemConfig() : this.runtime.config()));
       const tickSafe = async (employee: Employee, opts: TickOptions): Promise<TickResult | undefined> => {
         if (this.closed || this.isDraining()) return undefined;
         try { return await employee.tick(now, opts); }
@@ -4706,8 +4766,12 @@ export class Employee {
               await assertNameFree(this, a.name, s);
               await this.runtime.groups?.checkName(this.employeeId, a.name.trim());
             }
+            const prevName = s.name;
             const prevInstruction = s.instruction;
             for (const key of ["name", "instruction", "cwd"] as const) if (key in a) s[key] = a[key].trim();
+            if ("name" in a && s.name !== prevName) {
+              await this.store.renameEmployeeMeta(this.employeeId, s.name);
+            }
             if ("instruction" in a && s.instruction !== prevInstruction) {
               this.store.afterCommit(() =>
                 this.auditor?.scheduleEmployeeAudit(this.employeeId, { principlesChanged: true, force: true }),
@@ -6248,7 +6312,7 @@ export class Employee {
       )
         await this.emitChanged();
     }
-    const limits = schedulerLimits(await this.runtime.config());
+    const limits = schedulerLimits(await (this.runtime.systemConfig ? this.runtime.systemConfig() : this.runtime.config()));
     const root = this.root || this;
     const globalAvail = limits.global - root.busyTotal();
     const localAvail = limits.perEmployee - this.busy.size;
@@ -6722,7 +6786,8 @@ export class Employee {
         planned = await this.findTask(job.id);
       assert(planned, "Task not found");
       const computer = planned.side === "computer",
-        cfg = await this.runtime.config();
+        cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined,
+        cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
       if (initial.sleeping || planned.status !== "running") return;
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
         const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });

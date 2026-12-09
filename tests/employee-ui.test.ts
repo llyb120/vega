@@ -96,6 +96,7 @@ test("employee deletion requires confirmation, removes only its own draft and ch
     employee: ref({ id: "ea", name: "Delete" }), selectedEmployee: ref("ea"), employeeDeleting: ref(false),
     user: ref({ id: "alice" }), employeeLoadVersion: 0, clearChatCache: async (...args: any[]) => cleared.push(args),
     employeeComposers: ref({ ea: { text: "delete draft" }, eb: { text: "keep draft" } }), employeeSession: ref(""), employeeTab: ref("settings"), employeeError: ref(""),
+    botCreation: ref(null),
     confirm: () => false, api: async (...args: any[]) => calls.push(args), toast() {},
   };
   context.loadEmployee = async () => { context.selectedEmployee.value = "eb"; context.employee.value = { id: "eb", name: "Keep" }; };

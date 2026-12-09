@@ -14,10 +14,10 @@ const RANGES = [
   { id: "custom", label: "自定义" },
 ];
 const emptyCost = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingUsage: 0 };
-const empty = { n: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, users: [], cost: emptyCost };
+const empty = { n: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, users: [], cost: emptyCost, byProviderScope: null };
 const stats = ref({ ...empty }), busy = ref(false), error = ref("");
 const page = ref({ tasks: [], total: 0, page: 1, pageSize: 20 });
-const userId = ref(""), range = ref("all"), isAdmin = ref(!!props.admin);
+const userId = ref(""), providerScope = ref("all"), range = ref("all"), isAdmin = ref(!!props.admin);
 const displayedRange = ref("全部");
 let latestRequest = 0;
 // Custom range: two Beijing calendar days (inclusive), as yyyy-mm-dd from the date inputs.
@@ -48,13 +48,14 @@ async function load(number = 1) {
   try {
     const query = new URLSearchParams({ page: String(number) });
     if (userId.value) query.set("userId", userId.value);
+    if (isAdmin.value && providerScope.value !== "all") query.set("providerScope", providerScope.value);
     const { from, to } = bounds();
     if (from !== undefined) query.set("from", String(from));
     if (to !== undefined) query.set("to", String(to));
     const result = await props.api("/usage?" + query.toString());
     if (requestId !== latestRequest) return;
     displayedRange.value = label;
-    stats.value = { ...empty, ...result, users: result.users || [] };
+    stats.value = { ...empty, ...result, cost: result.cost ? { ...emptyCost, ...result.cost } : emptyCost, users: result.users || [], byProviderScope: result.byProviderScope || null };
     isAdmin.value = !!result.admin;
     page.value = result.taskPage || { tasks: [], total: 0, page: 1, pageSize: 20 };
     // A range or user filter can shrink the list under the current page; fall back to the last one that exists.
@@ -98,6 +99,13 @@ onMounted(load);
               <option v-for="item in stats.users" :key="item.id" :value="item.id">{{ item.name + (item.id === selfId ? "（我）" : "") }}</option>
             </select>
           </label>
+          <label v-if="isAdmin" class="user-filter">配置来源
+            <select v-model="providerScope" :disabled="busy" @change="load()">
+              <option value="all">全部</option>
+              <option value="system">管理员配置</option>
+              <option value="user">个人配置</option>
+            </select>
+          </label>
           <button type="button" class="sm" :disabled="busy" @click="load(page.page)"><Icon name="refresh" :size="14" />刷新</button>
         </div>
       </div>
@@ -110,11 +118,15 @@ onMounted(load);
         <span class="hint">按北京时间日期，包含起止两天；只填一端也可以。</span>
       </div>
       <div class="usage-grid" aria-label="费用（美元）">
-        <article class="stat"><span class="hint">上游回报费用（USD）</span><strong>{{ formatCost(stats.cost.reportedUsd) }}</strong></article>
-        <article class="stat"><span class="hint">按用量估算（USD）</span><strong>{{ formatCost(stats.cost.estimatedUsd) }}</strong></article>
-        <article class="stat"><span class="hint">无法核算费用</span><strong>{{ formatTokens(stats.cost.unknown) }} 笔</strong></article>
+        <article class="stat"><span class="hint">上游回报费用（USD）</span><strong>{{ formatCost(stats.cost?.reportedUsd) }}</strong></article>
+        <article class="stat"><span class="hint">按用量估算（USD）</span><strong>{{ formatCost(stats.cost?.estimatedUsd) }}</strong></article>
+        <article class="stat"><span class="hint">无法核算费用</span><strong>{{ formatTokens(stats.cost?.unknown) }} 笔</strong></article>
       </div>
-      <p class="hint cost-note"><template v-if="stats.cost.unknown">费用不完整。历史无账单、缺价或缺用量的请求不按零计。 </template>上游回报不与同笔估算重复计入；估算基于模型目录价格，不等于账单。<template v-if="stats.cost.missingUsage">另有 {{ formatTokens(stats.cost.missingUsage) }} 笔请求未取得完整 Token 用量。</template></p>
+      <div v-if="isAdmin && stats.byProviderScope" class="scope-summary">
+        <span class="badge">管理员配置：{{ formatTokens(stats.byProviderScope.system?.total) }} tokens（{{ formatTokens(stats.byProviderScope.system?.n) }} 次）</span>
+        <span class="badge info">个人配置：{{ formatTokens(stats.byProviderScope.user?.total) }} tokens（{{ formatTokens(stats.byProviderScope.user?.n) }} 次）</span>
+      </div>
+      <p class="hint cost-note"><template v-if="stats.cost?.unknown">费用不完整。历史无账单、缺价或缺用量的请求不按零计。 </template><template v-if="!isAdmin">复用管理员配置产生的费用不向个人展示（显示为 —）。 </template>上游回报不与同笔估算重复计入；估算基于模型目录价格，不等于账单。<template v-if="stats.cost?.missingUsage">另有 {{ formatTokens(stats.cost?.missingUsage) }} 笔请求未取得完整 Token 用量。</template></p>
       <div class="usage-grid">
         <article class="stat"><span class="hint">合计</span><strong>{{ formatTokens(stats.total) }}</strong></article>
         <article class="stat"><span class="hint">输入</span><strong>{{ formatTokens(stats.input) }}</strong></article>
@@ -146,8 +158,10 @@ onMounted(load);
             <small v-if="row.cost" class="hint task-cost">
               <span v-if="row.cost.reportedUsd != null">回报 {{ formatCost(row.cost.reportedUsd) }}</span>
               <span v-if="row.cost.estimatedUsd != null">估算 {{ formatCost(row.cost.estimatedUsd) }}</span>
+              <span v-if="row.cost.reportedUsd == null && row.cost.estimatedUsd == null && !row.cost.unknown">费用 —</span>
               <span v-if="row.cost.unknown">{{ formatTokens(row.cost.unknown) }} 笔费用不完整</span>
             </small>
+            <small v-else class="hint task-cost"><span>费用 —</span></small>
           </span>
           <span v-if="isAdmin" class="truncate" role="cell">{{ row.userName }}</span>
           <span class="truncate" role="cell">{{ row.employeeName || (row.employee ? "热心市民已删除" : "—") }}</span>
@@ -179,6 +193,7 @@ onMounted(load);
 .usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin-top: 12px; }
 .stat { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
 .stat strong { font-size: 18px; overflow-wrap: anywhere; }
+.scope-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .cost-note { margin-top: 8px; }
 .task-cell { display: grid; min-width: 0; gap: 2px; }
 .task-cost { display: flex; flex-wrap: wrap; column-gap: 8px; overflow-wrap: anywhere; }

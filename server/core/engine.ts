@@ -35,7 +35,27 @@ import { rm, stat } from "node:fs/promises";
 import { keyDir } from "./key-files";
 import { basename, dirname, extname, resolve } from "node:path";
 import type { Store, Session, Message, Call, SceneFrame } from "./store";
-import type { Config, Model } from "./config";
+import type { Config, EffectiveConfig, Model } from "./config";
+import {
+  OPAQUE_ADMIN_MODEL_LABEL,
+  isUserScopedSelection,
+} from "../../shared/user-config";
+import {
+  getUserConfig,
+  getUserConfigView,
+  redactExecutorForViewer,
+  resolveEffectiveConfig,
+  sanitizeOpaqueProviderError,
+  saveUserConfig as saveUserConfigCore,
+  type SaveUserConfigInput,
+} from "./user-config";
+import {
+  CopyEmployeeError,
+  copyEmployeeToUser,
+  type CopyEmployeeActor,
+  type CopyEmployeeInput,
+  type CopyEmployeeResult,
+} from "./employee-copy";
 import type { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, type Emit } from "./provider";
@@ -432,6 +452,9 @@ export class Engine {
     backgroundAgentResult,
   ];
   private backgroundWrites = new Set<Promise<void>>();
+  private systemConfigVersion = 0;
+  private userConfigVersions = new Map<string, number>();
+  private effectiveConfigCache = new Map<string, { sysRaw: string; userRaw: string; cfg: EffectiveConfig }>();
   private taskbarPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private defsTokenCache = new WeakMap<object, number>();
   private batchSpawnCache = new WeakMap<Call[], { promptView?: Promise<Message[]>; dynamics?: Promise<Awaited<ReturnType<Store["dynamicPrompts"]>>> }>();
@@ -1127,7 +1150,9 @@ export class Engine {
           }
         }).catch(() => {});
       },
-      config: () => this.config(),
+      config: () => this.systemConfig(),
+      systemConfig: () => this.systemConfig(),
+      configForUser: (ownerId?: string) => this.configForUser(ownerId),
       isolated: true,
       // 指定 clientId 时返回那台已连接的客户端；不传则返回任一在线客户端（若在线）。
       client: (ownerId, clientId) => {
@@ -1234,7 +1259,7 @@ export class Engine {
       listOwnerEmployeeIds: (ownerId) => this.employee.listOwnerEmployeeIds(ownerId),
       getEffectivePrinciples: async (ownerId, instruction) =>
         effectiveWorkPrinciples(await getWorkPrinciples(this.store, ownerId), instruction),
-      getConfig: () => this.config(),
+      getConfig: (ownerId?: string) => this.configForUser(ownerId),
       resolveModel: (cfg, selection) => this.catalog.resolve(cfg, selection),
       chat: (model, system, messages, tools, signal, scope) =>
         this.providers.chat(model, system, messages, tools as any, signal, undefined, undefined, undefined, false, scope, "memory-audit"),
@@ -1280,19 +1305,109 @@ export class Engine {
     }
     return { nodes };
   }
-  async config(session?: Session): Promise<Config> {
+  async userRole(userId?: string): Promise<string | undefined> {
+    if (!userId) return undefined;
+    const row = (await this.store.one("SELECT role FROM web_users WHERE id=?", userId)) as
+      | { role?: string }
+      | undefined;
+    return row?.role ? String(row.role) : undefined;
+  }
+  async isAdminUser(userId?: string): Promise<boolean> {
+    if (!userId) return true;
+    const role = await this.userRole(userId);
+    if (role) return role === "admin";
+    const hasAnyUser = await this.store.one("SELECT 1 AS ok FROM web_users LIMIT 1");
+    return !hasAnyUser;
+  }
+  async systemConfig(): Promise<Config> {
     await migrateEmployeeCapabilities(this.store);
     const { image, mcp, skills, skillsDirectory, employeeId, workPrinciples, ...config } = await this.store.get<Config & { image?: unknown; workPrinciples?: unknown }>(
-          "config",
-          { model: "", provider: {} },
-        );
-    return session?.employeeId ? await employeeConfig(this.store, config, session.employeeId) : config;
+      "config",
+      { model: "", provider: {} },
+    );
+    return config;
+  }
+  async configForUser(userId?: string): Promise<EffectiveConfig> {
+    const sys = await this.systemConfig();
+    if (!userId) {
+      return await resolveEffectiveConfig(sys, null, undefined, this.store);
+    }
+    if (await this.isAdminUser(userId)) {
+      return await resolveEffectiveConfig(sys, null, userId, this.store);
+    }
+    const userRaw = (await this.store.getUserConfigRaw(userId)) || "";
+    if (!userRaw) {
+      return await resolveEffectiveConfig(sys, null, userId, this.store);
+    }
+    const sysRaw = JSON.stringify(sys);
+    const cached = this.effectiveConfigCache.get(userId);
+    if (cached && cached.sysRaw === sysRaw && cached.userRaw === userRaw) {
+      return {
+        ...cached.cfg,
+        scenes: { ...cached.cfg.scenes },
+      };
+    }
+    const userCfg = await getUserConfig(this.store, userId);
+    const effective = await resolveEffectiveConfig(sys, userCfg, userId, this.store);
+    this.effectiveConfigCache.delete(userId);
+    this.effectiveConfigCache.set(userId, { sysRaw, userRaw, cfg: effective });
+    if (this.effectiveConfigCache.size > 256) {
+      this.effectiveConfigCache.delete(this.effectiveConfigCache.keys().next().value!);
+    }
+    return {
+      ...effective,
+      scenes: { ...effective.scenes },
+    };
+  }
+  async config(session?: Session): Promise<EffectiveConfig> {
+    const base = session?.ownerId
+      ? await this.configForUser(session.ownerId)
+      : await resolveEffectiveConfig(await this.systemConfig(), null, undefined, this.store);
+    return session?.employeeId
+      ? ((await employeeConfig(this.store, base, session.employeeId)) as EffectiveConfig)
+      : base;
+  }
+  async userConfigView(userId: string) {
+    return await getUserConfigView(this.store, await this.systemConfig(), userId);
+  }
+  async saveUserConfig(userId: string, input: SaveUserConfigInput) {
+    const view = await saveUserConfigCore(this.store, userId, input, {
+      catalog: this.catalog,
+      systemConfig: await this.systemConfig(),
+    });
+    this.userConfigVersions.set(userId, (this.userConfigVersions.get(userId) || 0) + 1);
+    this.effectiveConfigCache.delete(userId);
+    this.emit({ type: "config_changed", targetUser: userId, data: { scope: "user" } });
+    if (!this.closing && !this.isDraining() && !this.employee.closed) this.employee.wake(Date.now());
+    return view;
+  }
+  async copyEmployee(
+    actor: CopyEmployeeActor,
+    sourceEmployeeId: string,
+    input: CopyEmployeeInput,
+  ): Promise<CopyEmployeeResult> {
+    let source: Employee;
+    try {
+      source = await this.employee.for(sourceEmployeeId);
+    } catch {
+      throw new CopyEmployeeError(404, "EMPLOYEE_NOT_FOUND", "未找到该热心市民");
+    }
+    return await copyEmployeeToUser(
+      {
+        store: this.store,
+        root: this.employee,
+        emit: (type, data) => this.emit({ type, data }),
+      },
+      actor,
+      source,
+      input,
+    );
   }
   async saveConfig(next: Config) {
     assert(next.mcp === undefined && next.skills === undefined && next.skillsDirectory === undefined && next.employeeId === undefined, "Skill 和 MCP 请在各位热心市民的能力配置中修改");
     assert(!Object.hasOwn(next, "workPrinciples"), "公共工作原则请在个人设置中修改");
     delete (next as Obj).image;
-    const previous = await this.config();
+    const previous = typeof this.systemConfig === "function" ? await this.systemConfig() : await this.config();
     if (next.codingExecutor === undefined) next.codingExecutor = previous.codingExecutor;
     validateCodingExecutor(next.codingExecutor);
     mergeSecrets(next, previous);
@@ -1346,8 +1461,10 @@ export class Engine {
     }
 
     await this.store.put("config", next);
-    this.emit({ type: "config_changed" });
-    if (!this.closing && !this.isDraining() && !this.employee.closed) this.employee.wake(Date.now());
+    this.systemConfigVersion = (this.systemConfigVersion || 0) + 1;
+    this.effectiveConfigCache?.clear();
+    this.emit({ type: "config_changed", data: { scope: "system" } });
+    if (!this.closing && !this.isDraining?.() && !this.employee?.closed) this.employee?.wake(Date.now());
     return maskedConfig(next);
   }
   /** Forward only committed, user-visible employee messages, never task-session internals. */
@@ -1801,13 +1918,6 @@ export class Engine {
     const sessions = [...sessionMap.values()];
     assert(!employee.deleting, "这位热心市民正在删除，请勿重复操作");
     assert(!employee.busy.size && !sessions.some((session) => this.active.has(session.id)), "这位热心市民还在工作，请先停止任务和当前对话，再删除");
-    // 每个账号至少保留一位；旧版未归属任何账号的热心市民不占名额。
-    if (ownerId) {
-      let kept = false;
-      for (const other of await this.employee.all())
-        if (!kept && other.employeeId !== key && !other.deleting && (await other.profile()).ownerId === ownerId) kept = true;
-      assert(kept, "这是你名下唯一的热心市民，不能删除。请先新建一位，或用「重置」清空当前任务和对话");
-    }
     employee.deleting = true;
     try {
       await beforeRemove();
@@ -2175,7 +2285,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           ],
           [],
           tools.signal,
-          undefined, undefined, undefined, false, usageScope(tools.session),
+          undefined, undefined, undefined, false, usageScope(tools.session), "auto-compact",
         );
         carry = summary.text || "";
       }
@@ -2238,6 +2348,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       for (const c of m.calls || []) pending.set(c.id, { call: c, seq: m.seq || 0, multiPhase: phaseCount > 1 });
       if (m.role === "tool") pending.delete(m.callId!);
     }
+    const parentSession = await this.store.session(session).catch(() => undefined);
+    const parentOwnerIsAdmin = !parentSession?.ownerId || (await this.isAdminUser(parentSession.ownerId));
     let childStages: Session[] | undefined;
     const claimedStages = new Set<string>();
     const redact = this.redactors.get(session) || new Redactor();
@@ -2278,10 +2390,18 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             },
             redact,
           ).catch(() => {});
+          const safeExecutor = usedModel
+            ? (parentOwnerIsAdmin
+              ? `model/${usedModel}`
+              : redactExecutorForViewer(`model/${usedModel}`, false, {
+                  ownerId: parentSession?.ownerId,
+                  viewerId: parentSession?.ownerId,
+                }) || `model/${OPAQUE_ADMIN_MODEL_LABEL}`)
+            : undefined;
           const receipt: Obj = {
             status: "error",
             interrupted: true,
-            ...(usedModel ? { executor: `model/${usedModel}` } : {}),
+            ...(safeExecutor ? { executor: safeExecutor } : {}),
             phaseSession: stage.id,
             error: "Interrupted before result was saved. It may have executed. Inspect actual state; do NOT replay automatically.",
             ...(crashDigest ? { result: crashDigest.summary, digest: crashDigest } : {}),
@@ -2533,13 +2653,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         const from = session!.scene || "", latest = await this.config(session!), ids = sceneModels(latest, f.scene!);
         const selections = [...new Set([...(f.model && (!mainTask || ids.includes(f.model)) ? [f.model] : []), ...ids])];
         let target: Model | undefined, why = selections.length ? "" : `场景「${f.scene}」未配置模型`;
+        const viewerIsAdmin = await this.isAdminUser(session!.ownerId);
         for (const selection of selections) {
           try {
             const candidate = await this.catalog.resolve(latest, selection);
             assert(f.scene !== "computer" || candidate.supportsImages, "Computer model must support images");
             target = candidate;
             break;
-          } catch (e: any) { why = e.message; }
+          } catch (e: any) {
+            why = sanitizeOpaqueProviderError(e, isUserScopedSelection(selection) ? "user" : "system", viewerIsAdmin);
+          }
         }
         if (!target && f.agent) {
           // The delegate already finished: resume at its caller, never grant coordinator powers to the delegate.
@@ -3235,10 +3358,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               byteLimitRetried = true;
               this.providers.resetCheckpoints(key);
               view = await projectView();
+              const isSystemModel =
+                model.providerScope === "system" || !isUserScopedSelection(model.selection);
               emit("retry", {
                 attempt: attempt + 1,
                 error: e.message,
                 reason: "上游模型响应超过字节上限，正在有限重试一次（再次超限将自动切换备选模型）",
+                ...(isSystemModel ? { providerScope: "system", kind: "byte_limit" } : {}),
               });
               await sleep(500, control.signal);
               continue;
@@ -3368,9 +3494,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 !session.agentChild &&
                 rtState.backoffYields < 5 &&
                 (delayMs >= 3000 || (consecutive5xx >= 2 && this.employee.hasSlotContentionFor(session.employeeId)));
-              if (shouldYieldBackoff) {
+          const rawRetryMeta = model.providerScope === "system" || !isUserScopedSelection(model.selection)
+            ? { providerScope: "system", status, kind: (e as any)?.kind }
+            : {};
+          if (shouldYieldBackoff) {
                 rtState.backoffYields++;
-                emit("retry", { attempt: attempt + 1, error: e.message, backoffYieldMs: delayMs });
+                emit("retry", { attempt: attempt + 1, error: e.message, backoffYieldMs: delayMs, ...rawRetryMeta });
                 return suspension = {
                   kind: "backoff",
                   nextCheckAt: Date.now() + delayMs,
@@ -3382,7 +3511,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                   cancel() {},
                 };
               }
-              emit("retry", { attempt: attempt + 1, error: e.message });
+              emit("retry", { attempt: attempt + 1, error: e.message, ...rawRetryMeta });
               await sleep(Math.min(delayMs, 30_000), control.signal);
               continue;
             }
@@ -3547,6 +3676,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             assert(mainTask || !frames.some((f) => f.scene === a.scene), "Already in this scene or it is already in the execution stack");
             let target: Model | undefined,
               lastError = "No available scene candidate";
+            const viewerIsAdmin = await this.isAdminUser(session.ownerId);
             const selections = returning >= 0 ? [...new Set([frames[returning].model, ...ids].filter((id): id is string => !!id))] : ids;
             for (const selection of selections) {
               try {
@@ -3558,7 +3688,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 target = candidate;
                 break;
               } catch (e: any) {
-                lastError = e.message;
+                lastError = sanitizeOpaqueProviderError(
+                  e,
+                  isUserScopedSelection(selection) ? "user" : "system",
+                  viewerIsAdmin,
+                );
               }
             }
             assert(target, lastError);
@@ -3598,7 +3732,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             };
             emit("scene", { scene: a.scene, model: target.selection });
           } catch (e: any) {
-            outcome = { value: { error: e.message }, text: String(e.message || e), error: true };
+            const viewerIsAdmin = await this.isAdminUser(session.ownerId);
+            const safeErr =
+              !viewerIsAdmin && (e?.providerScope === "system" || e instanceof ProviderError)
+                ? sanitizeOpaqueProviderError(e, e?.providerScope ?? "system", false)
+                : String(e?.message || e);
+            outcome = { value: { error: safeErr }, text: safeErr, error: true };
           }
           await this.outcome(key, call, outcome, emit, redact, true, undefined, session);
           continue;
@@ -3631,7 +3770,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             .map((i) => calls[i])
             .filter((c) => c.name === "browser_agent" || c.name === "ui_polish_agent");
           const browserPhaseCount = browserPhaseCalls.length;
-          const limits = schedulerLimits(latest);
+          const limits = schedulerLimits(await this.systemConfig());
           const otherBusy = Math.max(0, this.employee.busyTotal() - (session.taskId ? 1 : 0));
           const maxPhaseConcurrent = Math.max(2, Math.min(8, limits.global - otherBusy + 1));
           const browserScope = this.browserConcurrencyScope(session);
@@ -4029,7 +4168,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       }
     } catch (e: any) {
       const raw = e instanceof Error ? e : new Error(String(e));
-      const safe = String(redact.value(raw.message || String(raw)));
+      let safe = String(redact.value(raw.message || String(raw)));
+      const ownerIsAdmin = !session?.ownerId || (await this.isAdminUser(session.ownerId));
+      const isOpaqueSystemError =
+        !ownerIsAdmin &&
+        ((raw as any).providerScope === "system" ||
+          (raw instanceof ProviderError && raw.providerScope !== "user"));
+      if (isOpaqueSystemError) {
+        console.warn("[Vega] Opaque admin-config provider error:", safe);
+        safe = sanitizeOpaqueProviderError(raw, "system", false);
+      }
       error = raw.message === safe ? raw : Object.assign(new Error(safe), { name: raw.name, cause: raw });
       if (session?.employeeId && !session.taskId && !control.signal.aborted) {
         const failure = await this.store.append(key, { role: "assistant", text: `本轮未完成：${safe}\n已执行的操作仍保留，可补充消息继续。`, error: true });
@@ -4257,6 +4405,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           ? `场景「ui_polish」及回退场景（coding/computer）均未配置支持图片的模型，无法执行 ${specialist}；请在设置里为「UI 精调」或「浏览器操作」选择支持图片的模型。`
           : `场景「${targetScene}」未配置模型，无法执行 ${specialist}；请在设置里为该场景选择模型（${targetScene === "computer" ? "需支持图片，" : ""}与其他场景共用同一模型也可以）。这不是浏览器扩展连接问题。`,
       );
+      const phaseOwnerIsAdmin = await this.isAdminUser(session.ownerId);
       let target: Model | undefined, lastError = "No available scene candidate";
       for (const selection of ids) {
         try {
@@ -4270,7 +4419,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           target = candidate;
           break;
         } catch (e: any) {
-          lastError = e.message;
+          lastError = sanitizeOpaqueProviderError(
+            e,
+            isUserScopedSelection(selection) ? "user" : "system",
+            phaseOwnerIsAdmin,
+          );
         }
       }
       assert(target, lastError);
@@ -4464,7 +4617,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const usedModel = [...turnMessages].reverse().find((m) => m.role === "assistant" && m.model)?.model || target.selection;
       const rawFinalText = extractFinalPhaseText(turnMessages);
       const finalText = rawFinalText ? clip(redact.text(rawFinalText), 16000) : "";
-      const executor = `model/${usedModel}`;
+      const executor = phaseOwnerIsAdmin
+        ? `model/${usedModel}`
+        : redactExecutorForViewer(`model/${usedModel}`, false, {
+            ownerId: session.ownerId,
+            viewerId: session.ownerId,
+          }) || `model/${OPAQUE_ADMIN_MODEL_LABEL}`;
       const queued = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"queued"/.test(m.text || ""));
       const taskNotRunning = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"task_not_running"/.test(m.text || ""));
       const resumedMeta = resumed ? { resumed: true } : {};
@@ -4507,7 +4665,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           value: { status: phaseWaitClient ? "waiting_client" : "error", ...(phaseWaitClient ? { waitClient: phaseWaitClient } : {}), executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, error: phasePause, ...codeRestoreMeta, evidence },
         };
       } else if (runError && !steered) {
-        const safeError = clip(redact.text(String(runError?.message || runError)), 1000);
+        const isPhaseOpaqueErr =
+          !phaseOwnerIsAdmin &&
+          ((runError as any)?.providerScope === "system" ||
+            (runError instanceof ProviderError && runError.providerScope !== "user"));
+        const safeError = isPhaseOpaqueErr
+          ? sanitizeOpaqueProviderError(runError, "system", false)
+          : clip(redact.text(String(runError?.message || runError)), 1000);
         const crashDigest = !finalText
           ? extractPhaseCrashDigest(specialist, turnMessages, evidence, redact)
           : undefined;

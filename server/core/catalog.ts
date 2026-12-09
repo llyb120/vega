@@ -7,8 +7,15 @@ import { promisify } from "node:util";
 import presets from "../../shared/provider-presets.json";
 import snapshot from "../../shared/devin-models.json";
 import type { Store } from "./store";
-import type { Config, Model } from "./config";
+import type { Config, EffectiveConfig, Model } from "./config";
 import { isDeepseekFlash, modelEntries, resolveHeaders, resolveModel } from "./config";
+import {
+  isPersonalAllowedProtocol,
+  isPersonalBlockedPreset,
+  isUserScopedSelection,
+  stripUserPrefix,
+  toUserScopedSelection,
+} from "../../shared/user-config";
 import { catalogContextModels, modelContext, validateContextRules } from "../../shared/context-rules";
 import { Subscriptions } from "./subscriptions";
 import {
@@ -42,6 +49,7 @@ function execUnref(
 }
 type ModelsDev = { at: number; data: Obj };
 type CatalogEntry = { at: number; models: Obj; version?: string; raw?: Obj[] };
+export type ProviderCatalogScope = { scope: "system" } | { scope: "user"; userId: string };
 const METADATA_TTL_MS = 6 * 60 * 60 * 1000;
 const MODEL_MEM_TTL_MS = 60 * 1000;
 const MODEL_DISK_TTL_MS = 6 * 60 * 60 * 1000;
@@ -99,9 +107,28 @@ export class Catalog {
     public store: Store,
     public auth: Subscriptions,
   ) {}
-  async provider(raw: Obj, config: Config) {
+  async provider(raw: Obj, config: Config, scope?: ProviderCatalogScope) {
     validateContextRules(raw.contextRules);
     const p = clone(raw);
+    if (scope?.scope === "user") {
+      assert(
+        !isPersonalBlockedPreset(p.preset) && !p.localAuth && p.preset !== "workbuddy",
+        "个人配置不支持本地或订阅登录类服务商，请使用 API Key 方式接入",
+      );
+      const preset = presets.find((v) => v.id === p.preset);
+      p.options = { ...p.options };
+      if (!p.options.baseURL && !p.baseURL && preset)
+        p.options.baseURL = preset.baseURL;
+      p.api ??= /minimax|kimi-code/.test(p.preset || "")
+        ? "anthropic-messages"
+        : "openai-completions";
+      assert(
+        isPersonalAllowedProtocol(p.api),
+        `个人配置不支持协议 ${p.api}`,
+      );
+      p.models = modelEntries(p.models);
+      return p;
+    }
     // Keep legacy provider IDs/model references, but use one preset and an explicit login channel.
     if (p.preset === "workbuddy") {
       p.preset = "codebuddy";
@@ -144,18 +171,52 @@ export class Catalog {
     p.models = modelEntries(p.models);
     return p;
   }
-  identity(p: Obj) {
-    return createHash("sha256")
+  identity(p: Obj, scope?: ProviderCatalogScope) {
+    const isUser = scope?.scope === "user";
+    const allowEnvExpand = !isUser;
+    const rawKey = String(p.options?.apiKey || p.apiKey || "");
+    const headers = (() => {
+      try {
+        return resolveHeaders(p, undefined, undefined, { allowEnvExpand });
+      } catch {
+        return p.options?.headers ?? p.headers;
+      }
+    })();
+    const digest = createHash("sha256")
       .update(
         JSON.stringify({
+          scope: isUser ? "user" : "system",
+          userId: isUser ? scope.userId : undefined,
           api: p.api,
           base: p.options?.baseURL || p.baseURL,
-          key: expand(p.options?.apiKey || p.apiKey || ""),
-          headers: p.options?.headers,
+          key: allowEnvExpand ? expand(rawKey) : rawKey,
+          headers,
           options: p.options,
         }),
       )
       .digest("hex");
+    return isUser ? `user:${scope.userId}:${digest}` : `sys:${digest}`;
+  }
+  evictUserCache(userId: string) {
+    if (!userId) return;
+    const prefix = `user:${userId}:`;
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
+    for (const key of [...this.bgBackoff.keys()]) {
+      if (key.startsWith(prefix)) this.bgBackoff.delete(key);
+    }
+    for (const key of [...this.bgRefresh.keys()]) {
+      if (key.startsWith(prefix)) this.bgRefresh.delete(key);
+    }
+    for (const key of [...this.inflightModels.keys()]) {
+      if (key.startsWith(prefix)) this.inflightModels.delete(key);
+    }
+  }
+  async purgeUserCache(userId: string) {
+    if (!userId) return;
+    this.evictUserCache(userId);
+    await this.store.run("DELETE FROM objects WHERE kind='model-cache' AND id LIKE ?", `user:${userId}:%`);
   }
   private buildDevinCatalog(p: Obj, data: Obj, version: string) {
     const models: Obj = {};
@@ -194,10 +255,10 @@ export class Catalog {
     }
     return { models, version, raw };
   }
-  private triggerBackgroundRefresh(p: Obj, identity: string) {
+  private triggerBackgroundRefresh(p: Obj, identity: string, scope?: ProviderCatalogScope) {
     if (this.bgRefresh.has(identity) || this.inflightModels.has(identity)) return;
     if ((this.bgBackoff.get(identity) || 0) > Date.now()) return;
-    const task = this.fetchModels(p, identity, true, true)
+    const task = this.fetchModels(p, identity, true, true, scope)
       .then(() => {
         this.bgBackoff.delete(identity);
       })
@@ -212,19 +273,20 @@ export class Catalog {
   async models(
     p: Obj,
     force = false,
+    scope?: ProviderCatalogScope,
   ): Promise<{ models: Obj; version?: string; raw?: Obj[] }> {
-    const identity = this.identity(p);
+    const identity = this.identity(p, scope);
     const now = Date.now();
     // Check 60s in-memory cache first before touching persistent DB storage.
     const cached = this.cache.get(identity);
     if (!force && cached && now - cached.at < MODEL_MEM_TTL_MS) return cached;
-    const isDynamic = p.api === "codebuddy" || p.api === "devin";
+    const isDynamic = scope?.scope !== "user" && (p.api === "codebuddy" || p.api === "devin");
     if (!force) {
       const saved = await this.store.object<CatalogEntry>("model-cache", identity);
       if (saved && now - Number(saved.at || 0) < MODEL_DISK_TTL_MS) {
         this.cache.set(identity, saved);
         if (isDynamic && now - Number(saved.at || 0) >= MODEL_MEM_TTL_MS) {
-          this.triggerBackgroundRefresh(p, identity);
+          this.triggerBackgroundRefresh(p, identity, scope);
         }
         return saved;
       }
@@ -232,31 +294,39 @@ export class Catalog {
       const stale = cached || saved;
       if (isDynamic && stale && stale.models && Object.keys(stale.models).length > 0) {
         this.cache.set(identity, stale);
-        this.triggerBackgroundRefresh(p, identity);
+        this.triggerBackgroundRefresh(p, identity, scope);
         return stale;
       }
       // Cold-start devin: serve bundled snapshot immediately and probe CLI in background (never block 30s).
-      if (p.api === "devin") {
+      if (scope?.scope !== "user" && p.api === "devin") {
         const result: CatalogEntry = {
           at: now,
           ...this.buildDevinCatalog(p, clone(snapshot), "3000.11.228"),
         };
         this.cache.set(identity, result);
-        this.triggerBackgroundRefresh(p, identity);
+        this.triggerBackgroundRefresh(p, identity, scope);
         return result;
       }
     }
-    return await this.fetchModels(p, identity, force, false);
+    return await this.fetchModels(p, identity, force, false, scope);
   }
   private async fetchModels(
     p: Obj,
     identity: string,
     force: boolean,
     background: boolean,
+    scope?: ProviderCatalogScope,
   ): Promise<CatalogEntry> {
     if (!force) {
       const existing = this.inflightModels.get(identity);
       if (existing) return existing;
+    }
+    const isUser = scope?.scope === "user";
+    if (isUser) {
+      assert(
+        !p.localAuth && isPersonalAllowedProtocol(p.api),
+        "个人配置不支持本地或订阅登录类服务商",
+      );
     }
     const task = (async (): Promise<CatalogEntry> => {
       let models: Obj = {},
@@ -348,25 +418,31 @@ export class Catalog {
         version = built.version;
         raw = built.raw;
       } else {
-        let base = expand(p.options?.baseURL || p.baseURL || ""),
-          key = expand(p.options?.apiKey || p.apiKey || ""),
-          headers: Obj = resolveHeaders(p);
-        if (p.localAuth) {
+        const allowEnvExpand = !isUser;
+        const rawBase = String(p.options?.baseURL || p.baseURL || "");
+        const rawKey = String(p.options?.apiKey || p.apiKey || "");
+        let base = allowEnvExpand ? expand(rawBase) : rawBase,
+          key = allowEnvExpand ? expand(rawKey) : rawKey,
+          headers: Obj = resolveHeaders(p, undefined, undefined, { allowEnvExpand });
+        if (!isUser && p.localAuth) {
           const auth = await this.auth.credentials(p.localAuth);
           key = auth.key;
           headers = auth.headers;
         }
+        httpURL(base);
         let url =
           base.replace(/\/$/, "") +
           (p.api === "anthropic-messages" && !base.endsWith("/v1")
             ? "/v1/models"
             : "/models");
-        if (p.localAuth === "codex") url += "?client_version=0.134.0";
+        if (!isUser && p.localAuth === "codex") url += "?client_version=0.134.0";
         const budget = { bytes: 16 << 20 };
         const preset = presets.find((v) => v.id === p.preset);
         const needsMetadata =
           !!preset?.modelsDev ||
-          ["commandcode", "opendesign", "local-codex", "local-claude-code"].includes(p.preset);
+          (isUser
+            ? ["commandcode", "opendesign"].includes(p.preset)
+            : ["commandcode", "opendesign", "local-codex", "local-claude-code"].includes(p.preset));
         const metadata = await this.modelMetadata(needsMetadata);
         const entriesAll: Obj[] = [];
         let availability = true;
@@ -525,71 +601,157 @@ export class Catalog {
     );
     return uid;
   }
-  async resolve(config: Config, selection = config.model) {
-    const base = selection.split("/variant/")[0],
-      providerID = base.split("/")[0];
-    assert(config.provider?.[providerID], "Provider not configured");
-    const p = await this.provider(config.provider[providerID], config);
-    let dynamic: any;
-    if (
-      p.preset ||
-      ["codebuddy", "devin"].includes(p.api) ||
-      !Object.keys(p.models || {}).length
-    ) {
-      dynamic = await this.models(p);
-      p.models = { ...catalogContextModels(dynamic.models), ...modelEntries(p.models) };
-      if (p.api === "codebuddy") {
-        const alias = p.options.codebuddySource || "codebuddy";
-        // Old saved alias mappings must not override the current account's available default.
-        p.models[alias].localModel = dynamic.models[alias].localModel;
+  async resolve(config: Config | EffectiveConfig, selection = config.model) {
+    const effective = config as EffectiveConfig;
+    if (isUserScopedSelection(selection)) {
+      try {
+        const userId = effective._userId;
+        assert(userId, "User context required for personal model");
+        const bare = stripUserPrefix(selection);
+        const base = bare.split("/variant/")[0],
+          providerID = base.split("/")[0];
+        const rawProvider = effective._userProviders?.[providerID];
+        assert(rawProvider, "User provider not configured");
+        const scope: ProviderCatalogScope = { scope: "user", userId };
+        const p = await this.provider(rawProvider, config, scope);
+        if (p.preset || !Object.keys(p.models || {}).length) {
+          const dynamic = await this.models(p, false, scope);
+          p.models = { ...catalogContextModels(dynamic.models), ...modelEntries(p.models) };
+        }
+        const nextEffective: EffectiveConfig = {
+          ...effective,
+          _userProviders: { ...effective._userProviders, [providerID]: p },
+        };
+        return resolveModel(nextEffective, selection, { allowEnvExpand: false, allowLocalAuth: false });
+      } catch (err: any) {
+        if (err && typeof err === "object" && !err.providerScope) err.providerScope = "user";
+        throw err;
       }
     }
-    const effective = {
-        ...config,
-        provider: { ...config.provider, [providerID]: p },
-      },
-      model = resolveModel(effective, selection);
-    if (p.localAuth) {
-      const auth = await this.auth.credentials(p.localAuth);
-      model.apiKey = auth.key;
-      model.headers = auth.headers;
-    }
-    if (model.api === "codebuddy") {
-      dynamic ??= await this.models(p);
-      const info = dynamic.raw?.find((v: Obj) => v.id === model.id);
-      assert(info, "CodeBuddy model is unavailable");
-      model.options.__nativeSupportsToolCall = info.supportsToolCall;
-      const effort =
-        model.options.reasoningEffort || model.options.reasoning_effort;
-      if (effort)
-        assert(
-          info.reasoning?.supportedEfforts?.includes(effort) ||
-            (effort === "none" && info.reasoning?.canDisableThinking),
-          "CodeBuddy model does not support this reasoning effort",
-        );
-      model.maxOutputTokens = Math.min(
-        model.maxOutputTokens,
-        info.maxOutputTokens || Infinity,
-      );
-      model.headers = { ...model.headers, "X-Request-ID": randomUUID() };
+    try {
+      const base = selection.split("/variant/")[0],
+        providerID = base.split("/")[0];
+      const sysProviders = effective._systemProviders ?? config.provider;
+      assert(sysProviders?.[providerID], "Provider not configured");
+      const scope: ProviderCatalogScope = { scope: "system" };
+      const p = await this.provider(sysProviders[providerID], config, scope);
+      let dynamic: any;
       if (
-        model.options.reasoning_summary === undefined &&
-        (info.supportsReasoning || effort) &&
-        !["none", "off"].includes(effort)
-      )
-        model.options.reasoning_summary = "auto";
+        p.preset ||
+        ["codebuddy", "devin"].includes(p.api) ||
+        !Object.keys(p.models || {}).length
+      ) {
+        dynamic = await this.models(p, false, scope);
+        p.models = { ...catalogContextModels(dynamic.models), ...modelEntries(p.models) };
+        if (p.api === "codebuddy") {
+          const alias = p.options.codebuddySource || "codebuddy";
+          // Old saved alias mappings must not override the current account's available default.
+          p.models[alias].localModel = dynamic.models[alias].localModel;
+        }
+      }
+      const updatedProviders = { ...sysProviders, [providerID]: p };
+      const resolvedConfig: EffectiveConfig = effective._systemProviders
+        ? { ...effective, _systemProviders: updatedProviders }
+        : { ...config, provider: updatedProviders };
+      const model = resolveModel(resolvedConfig, selection);
+      if (p.localAuth) {
+        const auth = await this.auth.credentials(p.localAuth);
+        model.apiKey = auth.key;
+        model.headers = auth.headers;
+      }
+      if (model.api === "codebuddy") {
+        dynamic ??= await this.models(p, false, scope);
+        const info = dynamic.raw?.find((v: Obj) => v.id === model.id);
+        assert(info, "CodeBuddy model is unavailable");
+        model.options.__nativeSupportsToolCall = info.supportsToolCall;
+        const effort =
+          model.options.reasoningEffort || model.options.reasoning_effort;
+        if (effort)
+          assert(
+            info.reasoning?.supportedEfforts?.includes(effort) ||
+              (effort === "none" && info.reasoning?.canDisableThinking),
+            "CodeBuddy model does not support this reasoning effort",
+          );
+        model.maxOutputTokens = Math.min(
+          model.maxOutputTokens,
+          info.maxOutputTokens || Infinity,
+        );
+        model.headers = { ...model.headers, "X-Request-ID": randomUUID() };
+        if (
+          model.options.reasoning_summary === undefined &&
+          (info.supportsReasoning || effort) &&
+          !["none", "off"].includes(effort)
+        )
+          model.options.reasoning_summary = "auto";
+      }
+      if (model.api === "devin") {
+        dynamic ??= await this.models(p, false, scope);
+        model.id = this.devinModel(
+          dynamic.raw,
+          model.id,
+          model.options.reasoningEffort || model.options.reasoning_effort,
+        );
+        model.options.__devinVersion = dynamic.version;
+        model.options.requiresReasoningContentOnAssistantMessages ??= true;
+      }
+      return model;
+    } catch (err: any) {
+      if (err && typeof err === "object" && !err.providerScope) err.providerScope = "system";
+      throw err;
     }
-    if (model.api === "devin") {
-      dynamic ??= await this.models(p);
-      model.id = this.devinModel(
-        dynamic.raw,
-        model.id,
-        model.options.reasoningEffort || model.options.reasoning_effort,
-      );
-      model.options.__devinVersion = dynamic.version;
-      model.options.requiresReasoningContentOnAssistantMessages ??= true;
-    }
-    return model;
+  }
+  async listUserModels(
+    userConfig: { provider?: Record<string, Obj> },
+    userId: string,
+    force = false,
+  ) {
+    assert(userId, "userId required");
+    const scope: ProviderCatalogScope = { scope: "user", userId };
+    const dummyConfig: Config = { model: "", provider: {} };
+    const entries = Object.entries(userConfig?.provider || {});
+    const groups = await Promise.all(
+      entries.map(async ([id, raw]) => {
+        const rows: Obj[] = [];
+        try {
+          const p = await this.provider(raw, dummyConfig, scope);
+          let models = modelEntries(p.models);
+          if (p.preset || !Object.keys(models).length) {
+            models = { ...catalogContextModels((await this.models(p, force, scope)).models), ...models };
+          }
+          for (const [key, m] of Object.entries(models)) {
+            if (
+              raw.modelFilter?.length &&
+              !raw.modelFilter.some((v: string) =>
+                (key + " " + m.name).toLowerCase().includes(v.toLowerCase()),
+              )
+            )
+              continue;
+            const variants = Object.keys(m.variants || {});
+            if (isDeepseekFlash(m.localModel || key) && !variants.includes("niu-m")) variants.push("niu-m");
+            rows.push({
+              id: toUserScopedSelection(id, key),
+              displayId: `${id}/${key}`,
+              name: m.name || key,
+              variants,
+              api: m.api || p.api,
+              supportsImages:
+                m.supportsImages ??
+                m.modalities?.input?.includes("image") ??
+                false,
+              context: modelContext(p, key, m).context,
+              output: m.limit?.output,
+              provider: id,
+              providerScope: "user" as const,
+              available: true,
+            });
+          }
+        } catch (e: any) {
+          rows.push({ provider: id, providerScope: "user" as const, error: e.message, available: false });
+        }
+        return rows;
+      }),
+    );
+    return groups.flat();
   }
   async list(config: Config, force = false) {
     const entries = Object.entries(config.provider || {});

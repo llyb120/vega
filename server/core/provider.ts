@@ -18,6 +18,7 @@ import {
 } from "./util";
 import { devinStream } from "./devin";
 import { RequestMeter, type UsageScope, type UsageSink } from "./request-usage";
+import { isUserScopedSelection, type ProviderScope } from "../../shared/user-config";
 export type Tool = { name: string; description: string; parameters: Obj };
 export function normalizeUsage(api: string, u: Obj) {
   if (typeof u.input === "number" && typeof u.output === "number") return u;
@@ -70,12 +71,21 @@ export class RepetitionGuard {
 
 export type Emit = (type: string, data?: any) => void;
 export class ProviderError extends Error {
+  providerScope?: ProviderScope;
+  provider?: string;
+  modelSelection?: string;
   constructor(
     message: string,
     public status = 0,
     public kind?: "length" | "empty" | "repetitive" | "byte_limit" | "thinking_limit",
+    meta?: { providerScope?: ProviderScope; provider?: string; modelSelection?: string },
   ) {
     super(message);
+    if (meta) {
+      this.providerScope = meta.providerScope;
+      this.provider = meta.provider;
+      this.modelSelection = meta.modelSelection;
+    }
   }
 }
 function usableReply(reply: Message) {
@@ -944,7 +954,7 @@ export class Providers {
     const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
     const resolvedCalibration = typeof historyOptions === "number" ? historyOptions : calibration;
     const effectiveModel = modelWithAuxCacheRetention(model, session, tools, scene);
-    const meter = new RequestMeter(effectiveModel, usageScope, this.onRequestUsage);
+    const meter = new RequestMeter(effectiveModel, usageScope, this.onRequestUsage, scene);
     try {
       const reply = await this.generate(
         effectiveModel,
@@ -965,6 +975,14 @@ export class Providers {
       return reply;
     } catch (error) {
       this.queueMeterFinish(meter, signal.aborted ? "interrupted" : "failed");
+      if (error && typeof error === "object") {
+        const err = error as Record<string, any>;
+        err.providerScope ??=
+          effectiveModel.providerScope ??
+          (isUserScopedSelection(effectiveModel.selection) ? "user" : "system");
+        err.provider ??= effectiveModel.provider;
+        err.modelSelection ??= effectiveModel.selection;
+      }
       throw error;
     }
   }
@@ -1007,7 +1025,10 @@ export class Providers {
     }
     const resumable = !!session && responsesContinuationAllowed(model);
     const scope = resumable && hash({
-        scene, base: model.baseURL,
+        scene,
+        providerScope: model.providerScope || (isUserScopedSelection(model.selection) ? "user" : "system"),
+        providerUserId: model.providerUserId || "",
+        base: model.baseURL,
         model: model.id,
         system,
         tools,

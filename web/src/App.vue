@@ -49,6 +49,7 @@ const EmployeeMemories = defineVaporAsyncComponent(() => import("./EmployeeMemor
 const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
 const EmployeeSettings = defineVaporAsyncComponent(() => import("./EmployeeSettings.vue"));
 const EmployeeSummonOverlay = defineVaporAsyncComponent(() => import("./EmployeeSummonOverlay.vue"));
+const EmployeeCopyModal = defineVaporAsyncComponent(() => import("./EmployeeCopyModal.vue"));
 const GroupChat = defineVaporAsyncComponent(() => import("./GroupChat.vue"));
 const DebugSessions = defineVaporAsyncComponent(() => import("./DebugSessions.vue"));
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
@@ -187,6 +188,61 @@ const user = ref(null),
   authChecking = ref(true);
 const isAdmin = computed(() => user.value?.role === "admin"),
   canExecute = computed(() => !!user.value && user.value.role !== "viewer");
+const botCreation = ref(null);
+const canCreateBot = computed(() =>
+  botCreation.value ? Boolean(botCreation.value.canCreate) : canExecute.value,
+);
+const botCreateBlockedInfo = computed(() => {
+  const status = botCreation.value;
+  const reason = status?.reason || (!canExecute.value ? "viewer" : "");
+  if (reason === "viewer" || !canExecute.value) {
+    return {
+      title: "只读账号不能创建热心市民",
+      desc: "加入群聊后，可以查看群成员和热心市民之间的协作。",
+    };
+  }
+  if (reason === "user_disabled") {
+    return {
+      title: "当前账号已停用",
+      desc: "无法创建新的热心市民。",
+    };
+  }
+  if (reason === "policy_denied" || reason === "user_denied") {
+    return {
+      title: "当前账号暂无创建热心市民权限",
+      desc: "管理员暂未开放你的新建热心市民权限；你仍可继续使用已有热心市民或在群聊中协作，如需新增请联系管理员。",
+    };
+  }
+  if (reason === "user_quota_full") {
+    const used = status?.used ?? employees.value.length;
+    const limit = status?.limit ?? used;
+    return {
+      title: `已达到热心市民数量上限（${used} / ${limit}）`,
+      desc: "你名下的热心市民数量已满；如需新建，可先删除闲置热心市民释放名额，或联系管理员调高上限。",
+    };
+  }
+  if (reason === "global_quota_full") {
+    const used = status?.globalUsed ?? "";
+    const limit = status?.globalLimit ?? "";
+    const suffix = limit !== "" ? `（${used} / ${limit}）` : "";
+    return {
+      title: `全站热心市民总数已达上限${suffix}`,
+      desc: "站点热心市民总配额已满，请联系管理员清理闲置热心市民或调高全站上限。",
+    };
+  }
+  return {
+    title: "当前暂无法创建热心市民",
+    desc: "请联系管理员检查热心市民创建策略与配额设置。",
+  };
+});
+function isAllowedSettingsSub(sub) {
+  if (!sub) return true;
+  if (isAdmin.value) return true;
+  if (canExecute.value) {
+    return ["providers", "scenes", "vault", "external-mcp", "principles", "triggers"].includes(sub);
+  }
+  return ["vault", "external-mcp", "principles"].includes(sub);
+}
 const canWriteCurrent = computed(
   () =>
     canExecute.value &&
@@ -296,6 +352,7 @@ const employee = ref({
   employeeEvent = ref(null),
   employeeComposers = ref({}),
   creatingEmployee = ref(false),
+  copyModalOpen = ref(false),
   summonedEmployee = ref(null),
   newEmployeeName = ref(""),
   newEmployeeInstruction = ref(""),
@@ -312,7 +369,10 @@ const employee = ref({
   memoryID = ref(""),
   importance = ref(1),
   activeTaskCount = ref(null);
-watch(selectedEmployee, () => { workRailOpen.value = false; });
+watch(selectedEmployee, () => {
+  workRailOpen.value = false;
+  copyModalOpen.value = false;
+});
 watch(employeeTab, (tab, previous) => {
   if (user.value && selectedEmployee.value && (typeof routeReady === "undefined" || routeReady) && tab === "tasks" && previous !== "tasks") void refreshEmployee(false, { skipList: true });
 });
@@ -402,17 +462,18 @@ let browserAssistSeq = 0;
 let modelsLoaded = false;
 let modelsInFlight = null;
 async function loadModels(force = false) {
-  if (!isAdmin.value) {
+  if (!isAdmin.value && !canExecute.value) {
     catalogModels.value = [];
     modelsLoaded = false;
     return;
   }
   if (modelsLoaded && !force) return;
   if (modelsInFlight && !force) return modelsInFlight;
-  const req = api("/providers/models")
+  const endpoint = isAdmin.value ? "/providers/models" : "/me/providers/models";
+  const req = api(endpoint)
     .then((list) => {
-      if (isAdmin.value) {
-        catalogModels.value = list;
+      if (isAdmin.value || canExecute.value) {
+        catalogModels.value = Array.isArray(list) ? list : [];
         modelsLoaded = true;
       }
     })
@@ -422,8 +483,8 @@ async function loadModels(force = false) {
   modelsInFlight = req;
   return req;
 }
-watch([view, isAdmin, authenticated], ([nextView, admin, authed]) => {
-  if (authed && admin && nextView === "settings" && !modelsLoaded) {
+watch([view, isAdmin, canExecute, authenticated], ([nextView, admin, exec, authed]) => {
+  if (authed && (admin || exec) && nextView === "settings" && !modelsLoaded) {
     background(loadModels());
   }
 }, { immediate: true });
@@ -615,7 +676,11 @@ async function httpApi(path, method = "GET", data, options) {
         result.message ||
         (typeof result.error === "string" ? result.error : "") ||
         response.statusText,
-    ), { status: response.status });
+    ), {
+      status: response.status,
+      code: result.data?.code || result.code || "",
+      data: result.data ?? result,
+    });
   return result;
 }
 const inspectedSession = computed(() => view.value === "debug" ? pageSub.value : employeeSession.value);
@@ -843,6 +908,7 @@ function applyBootstrapData(b) {
   onlineClients.value = b.clients || [];
   clientListReady.value = true;
   config.value = b.config || {};
+  if (b.botCreation !== undefined) botCreation.value = b.botCreation || null;
   user.value = { ...b.user, avatar: b.avatar || "", cloudIsolated: b.cloudIsolated };
   if (b.cloudError) error.value = b.cloudError;
   if (!project.value || (b.cloudIsolated && project.value !== b.cwd && !project.value.startsWith(b.cwd + "/"))) project.value = b.cwd;
@@ -932,7 +998,7 @@ async function enter(result) {
 
   if (route.view === "group" && route.group && !groups.value.some((g) => g.id === route.group)) route = { view: "employee" };
   if (ADMIN_PAGES.includes(route.view) && !isAdmin.value) route = { view: "employee" };
-  if (route.view === "settings" && ((!isAdmin.value && route.sub && !["vault", "external-mcp", "principles", "triggers"].includes(route.sub)) || (route.sub === "triggers" && !canExecute.value))) route = { view: "settings" };
+  if (route.view === "settings" && !isAllowedSettingsSub(route.sub)) route = { view: "settings" };
 
   const defaultEmpId = employees.value[0]?.id || "";
   if (route.view === "employee" && !route.creating) {
@@ -963,7 +1029,7 @@ async function enter(result) {
     } else if (route.view === "chat") {
       view.value = "chat";
       if (!route.session || !sessions.value.some((s) => s.id === route.session)) current.value = null;
-    } else if (route.view === "employee" && route.creating && canExecute.value) {
+    } else if (route.view === "employee" && route.creating && canCreateBot.value) {
       creatingEmployee.value = true;
       employeeSession.value = "";
       view.value = "employee";
@@ -1071,6 +1137,8 @@ function resetLogin() {
   folds.value = [];
   running.value = {};
   config.value = {};
+  botCreation.value = null;
+  copyModalOpen.value = false;
   catalogModels.value = [];
   if (typeof modelsLoaded !== "undefined") modelsLoaded = false;
   if (typeof modelsInFlight !== "undefined") modelsInFlight = null;
@@ -1532,9 +1600,13 @@ function handleEvent(event) {
     if (event.session === current.value?.id) background(refreshCurrentSoon());
     return;
   }
+  if (event.type === "bot_policy_changed") {
+    background(bootstrapSoon());
+    return;
+  }
   if (event.type === "config_changed") {
     if (typeof modelsLoaded !== "undefined") modelsLoaded = false;
-    const shouldLoadModels = view.value === "settings" && (typeof isAdmin === "undefined" || isAdmin.value);
+    const shouldLoadModels = view.value === "settings" && (isAdmin.value || canExecute.value);
     background(shouldLoadModels ? Promise.all([bootstrapSoon(), loadModels(true)]) : bootstrapSoon());
     return;
   }
@@ -1629,6 +1701,9 @@ function handleEvent(event) {
       queueEmployeeRefresh({ skipList: patchedSidebar });
     } else if (!patchedSidebar) {
       background(refreshEmployeeListSoon());
+    }
+    if (event.data?.deleted || event.data?.created || event.data?.copied || (!patchedSidebar && !event.data?.reset)) {
+      background(bootstrapSoon());
     }
     return;
   }
@@ -1860,13 +1935,39 @@ async function chooseEmployee(id, taskId = "") {
 async function createEmployee() {
   if (employeeSaving.value) return;
   employeeSaving.value = true;
-  try { await attempt(async () => {
+  employeeError.value = "";
+  try {
     const created = await api("/employees", "POST", { name: newEmployeeName.value, instruction: newEmployeeInstruction.value, cwd: project.value });
     newEmployeeName.value = "";
     newEmployeeInstruction.value = "";
     summonedEmployee.value = created;
+    background(bootstrapSoon());
     await chooseEmployee(created.id);
-  }); } finally { employeeSaving.value = false; }
+  } catch (err) {
+    if (err?.aborted) return;
+    if (err?.status === 403 || err?.status === 409) {
+      const snap = err?.data?.botCreation || err?.data?.snapshot;
+      if (snap && typeof snap === "object") botCreation.value = snap;
+      else background(bootstrapSoon());
+    }
+    employeeError.value = err?.message || "创建热心市民失败";
+    error.value = employeeError.value;
+  } finally { employeeSaving.value = false; }
+}
+function onEmployeeCopied(res) {
+  const copiedToSelf = Boolean(res?.employee?.ownerId && res.employee.ownerId === user.value?.id);
+  if (copiedToSelf) {
+    background(Promise.all([refreshEmployeeListSoon(), bootstrapSoon()]));
+    toast(`已将「${res.employee.name}」克隆到你的热心市民列表`);
+  } else if (res?.employee?.targetUsername) {
+    background(bootstrapSoon());
+    toast(`已将「${res.employee.name}」复制给 ${res.employee.targetUsername}`);
+  }
+}
+function onSettingsSaved(nextConfig) {
+  config.value = nextConfig;
+  modelsLoaded = false;
+  if (isAdmin.value || canExecute.value) background(loadModels(true));
 }
 function finishSummon(openSettings = false) {
   const targetId = summonedEmployee.value?.id;
@@ -1878,7 +1979,9 @@ function finishSummon(openSettings = false) {
 async function deleteEmployee() {
   if (employeeDeleting.value || !employee.value.id) return;
   const id = employee.value.id, name = employee.value.name, owner = user.value.id;
-  if (!confirm(`永久删除「${name}」？\n\n将彻底清理这位热心市民的定时任务、任务、会话、记忆、技能/MCP，以及「设置 → 密码本」里仅授权给这位热心市民的条目；历史 Token 统计记录会保留。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。`)) return;
+  const cantRecreate = ["policy_denied", "user_denied", "viewer"].includes(botCreation.value?.reason || "");
+  const extraWarn = cantRecreate ? "\n\n注意：当前账号暂无新建热心市民权限，删除后如需新增需联系管理员。" : "";
+  if (!confirm(`永久删除「${name}」？\n\n将彻底清理这位热心市民的定时任务、任务、会话、记忆、技能/MCP，以及「设置 → 密码本」里仅授权给这位热心市民的条目；历史 Token 统计记录会保留。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。${extraWarn}`)) return;
   employeeDeleting.value = true;
   try {
     await api(`/employees/${id}/delete?confirmed=true`, "POST", {});
@@ -1892,6 +1995,7 @@ async function deleteEmployee() {
       employeeTab.value = "chat";
     }
     await loadEmployee();
+    background(bootstrapSoon());
     toast(`已删除「${name}」`);
   } catch (error) { employeeError.value = error.message; }
   finally { employeeDeleting.value = false; }
@@ -2154,8 +2258,8 @@ async function completeAssistFromBrowser({ taskId, reply }) {
   }
 }
 function openAssistSettings(sub) {
-  if (sub === "scenes" && !isAdmin.value) {
-    toast("场景模型需由管理员在「设置 → 场景模型」中配置");
+  if (sub === "scenes" && !isAdmin.value && !canExecute.value) {
+    toast("只读账号无法配置场景模型");
     return;
   }
   view.value = "settings";
@@ -2295,9 +2399,11 @@ function openPaletteTask({ taskId, employeeId, groupId }) {
 function navigateFromPalette(pageId) {
   if (!pageId) return;
   if (pageId === "create-employee") {
-    if (canExecute.value) {
+    if (canCreateBot.value) {
       creatingEmployee.value = true;
       openEmployee();
+    } else {
+      toast(botCreateBlockedInfo.value.title);
     }
     return;
   }
@@ -2413,15 +2519,15 @@ async function applyRoute(route) {
   try {
     if (route.view === "group" && route.group && !groups.value.some((g) => g.id === route.group)) route = { view: "employee" };
     if (ADMIN_PAGES.includes(route.view) && !isAdmin.value) route = { view: "employee" };
-    // 非管理员只保留个人设置；只读账号不能配置触发器。
-    if (route.view === "settings" && ((!isAdmin.value && route.sub && !["vault", "external-mcp", "principles", "triggers"].includes(route.sub)) || (route.sub === "triggers" && !canExecute.value))) route = { view: "settings" };
+    // 非管理员不可访问调度设置；只读账号不可访问服务商、场景模型与触发器。
+    if (route.view === "settings" && !isAllowedSettingsSub(route.sub)) route = { view: "settings" };
     if (route.view === "group") openGroup(route.group, route.groupTask);
     else if (route.view === "chat") {
       const session = route.session && sessions.value.find((s) => s.id === route.session);
       if (session) await attempt(() => selectSession(session));
       else { current.value = null; view.value = "chat"; }
     } else if (route.view !== "employee") view.value = route.view;
-    else if (route.creating && canExecute.value) { creatingEmployee.value = true; openEmployee(); }
+    else if (route.creating && canCreateBot.value) { creatingEmployee.value = true; openEmployee(); }
     else {
       const id = employees.value.some((e) => e.id === route.employee) ? route.employee : selectedEmployee.value;
       const taskId = route.session ? "" : route.task || "";
@@ -2497,6 +2603,8 @@ const unread = useUnread(
         :user="user"
         :is-admin="isAdmin"
         :can-execute="canExecute"
+        :can-create-bot="canCreateBot"
+        :bot-creation="botCreation"
         :groups="employeeGroups"
         :chats="groups"
         :selected-group="selectedGroup"
@@ -2513,7 +2621,7 @@ const unread = useUnread(
         @choose="chooseEmployee"
         @open-tasks="chooseEmployeeTasks"
         @open-group="openGroup"
-        @create="creatingEmployee = true; openEmployee()"
+        @create="if (canCreateBot) { creatingEmployee = true; openEmployee(); }"
         @navigate="view = $event"
         @logout="logout"
         @close="closeNavigation"
@@ -2645,18 +2753,32 @@ const unread = useUnread(
           </form>
         </div>
       </template>
-      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
+      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
       <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
       <EmployeeSessionView v-else-if="view === 'employee' && employeeSession" :api="api" :session-id="employeeSession" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="openEmployee()" @open="openEmployee($event)" />
       <section v-else-if="view === 'employee'" class="employee-workspace" :aria-busy="employeeDeleting">
         <template v-if="(creatingEmployee || !employees.length)">
-          <PageHeader :title="canExecute ? '召唤热心市民' : '热心市民'" :subtitle="canExecute ? '取个名字，交代工作方向，就可以开始了。' : ''" :back="employees.length ? '返回' : ''" @back="creatingEmployee = false" />
+          <PageHeader :title="canCreateBot ? '召唤热心市民' : '热心市民'" :subtitle="canCreateBot ? '取个名字，交代工作方向，就可以开始了。' : ''" :back="employees.length ? '返回' : ''" @back="creatingEmployee = false" />
           <div class="page-scroll create-page">
             <p v-if="employeeError" class="banner error" role="alert"><span>{{ employeeError }}</span><button class="icon" aria-label="关闭错误提示" @click="employeeError = ''"><Icon name="close" :size="14" /></button></p>
-            <div v-if="!canExecute" class="empty-state"><Icon name="users" :size="28" /><strong>只读账号不能创建热心市民</strong><span>加入群聊后，可以查看群成员和热心市民之间的协作。</span></div>
+            <div v-if="!canCreateBot" class="empty-state">
+              <Icon name="users" :size="28" />
+              <strong>{{ botCreateBlockedInfo.title }}</strong>
+              <span>{{ botCreateBlockedInfo.desc }}</span>
+              <button v-if="employees.length" type="button" class="sm" @click="creatingEmployee = false">返回已有热心市民</button>
+            </div>
             <form v-else class="card create-card" @submit.prevent="createEmployee">
-              <div class="create-head"><span class="create-icon" aria-hidden="true"><Icon name="users" :size="22" /></span><div><h3>你想交代哪些工作？</h3><p class="hint">仅你和管理员可见；要和其他用户或热心市民协作，可以创建群聊。</p></div></div>
+              <div class="create-head">
+                <span class="create-icon" aria-hidden="true"><Icon name="users" :size="22" /></span>
+                <div class="create-head-text">
+                  <div class="create-head-title">
+                    <h3>你想交代哪些工作？</h3>
+                    <span v-if="botCreation?.limit != null" class="badge info">已创建 {{ botCreation.used }} / {{ botCreation.limit }}</span>
+                  </div>
+                  <p class="hint">私聊、记忆与密码本仅你本人可见；要和其他用户或热心市民协作，可以创建群聊。</p>
+                </div>
+              </div>
               <div class="form-grid">
                 <label>热心市民的名字<input v-model="newEmployeeName" required maxlength="80" placeholder="例如：研发助手、运营搭档" autofocus /></label>
                 <label>工作方向<textarea v-model="newEmployeeInstruction" rows="5" maxlength="8000" placeholder="这位热心市民的专属工作原则，补充在公共工作原则之后。例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
@@ -2683,6 +2805,7 @@ const unread = useUnread(
             :work-open="workPanelVisible"
             :work-count="attentionTasks.length || activeTasks.length"
             @tab="employeeTabChanged"
+            @copy="copyModalOpen = true"
             @delete="deleteEmployee"
             @toggle-work="toggleWorkPanel"
             @menu="openNavigation"
@@ -2790,6 +2913,7 @@ const unread = useUnread(
               :resetting="employeeResetting"
               @save="saveEmployeeSettings"
               @toggle-sleep="toggleEmployeeSleep"
+              @copy="copyModalOpen = true"
               @delete="deleteEmployee"
               @reset="resetEmployee"
               @avatar="selectedEmployee === $event.employeeId && (employee.avatar = $event.avatar)"
@@ -2803,7 +2927,7 @@ const unread = useUnread(
       <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" />
       <BrowserView v-else-if="view === 'browser' && isAdmin" :api="api" :csrf="csrfToken" :active="view === 'browser'" />
       <ExperiencesView v-else-if="view === 'experiences'" :api="api" :tab="pageSub" @tab="setPageTab" />
-      <SettingsView v-else-if="view === 'settings'" :api="api" :config="config" :user-id="user.id" :models="catalogModels" :tab="pageSub" :admin="isAdmin" :can-execute="canExecute" :employees="myEmployees" @tab="setPageTab" @saved="config = $event" @error="error = $event" @notice="notice = $event" />
+      <SettingsView v-else-if="view === 'settings'" :api="api" :config="config" :user-id="user.id" :models="catalogModels" :tab="pageSub" :admin="isAdmin" :can-execute="canExecute" :employees="myEmployees" @tab="setPageTab" @saved="onSettingsSaved" @error="error = $event" @notice="notice = $event" />
     </section>
     <div v-if="takeoverRequests.length" class="takeover-stack" role="alertdialog" aria-modal="false" aria-label="热心市民申请控制 Chrome">
       <div class="takeover-card">
@@ -2839,6 +2963,7 @@ const unread = useUnread(
       :tasks="paletteTasks"
       :is-admin="isAdmin"
       :can-execute="canExecute"
+      :can-create-bot="canCreateBot"
       :selected-employee-id="selectedEmployee"
       :selected-group-id="selectedGroup"
       :current-view="view"
@@ -2851,6 +2976,16 @@ const unread = useUnread(
       @navigate="navigateFromPalette"
     />
     <EmployeeSummonOverlay v-if="summonedEmployee" :employee="summonedEmployee" @close="finishSummon(false)" @customize="finishSummon(true)" />
+    <EmployeeCopyModal
+      v-if="copyModalOpen"
+      :open="copyModalOpen"
+      :employee="employee"
+      :current-user="user"
+      :api="api"
+      :csrf-token="csrfToken"
+      @close="copyModalOpen = false"
+      @copied="onEmployeeCopied"
+    />
   </div>
 </template>
 
@@ -2904,7 +3039,9 @@ const unread = useUnread(
 .create-page { display: grid; align-content: start; justify-items: center; }
 .create-card { display: grid; gap: 18px; width: 100%; max-width: 600px; margin-top: 8px; padding: 24px; box-shadow: var(--sh-sm); }
 .create-head { display: flex; align-items: center; gap: 12px; }
-.create-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: var(--accent-soft); color: var(--accent); }
+.create-head-text { min-width: 0; flex: 1; }
+.create-head-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.create-icon { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: 12px; background: var(--accent-soft); color: var(--accent); }
 .create-head h3 { font-size: 18px; }
 .create-facts { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; color: var(--text-2); font-size: 12px; }
 .create-facts li { display: flex; align-items: center; gap: 8px; }

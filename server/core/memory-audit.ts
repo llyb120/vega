@@ -89,7 +89,7 @@ export type MemoryAuditorDeps = {
   getEffectivePrinciples: (ownerId: string, instruction: string) => Promise<string>;
   /** Optional model override (ideal for unit tests); otherwise uses getConfig + resolveModel + chat. */
   runModel?: (req: MemoryAuditModelRequest) => Promise<Message | undefined>;
-  getConfig?: () => Promise<Config>;
+  getConfig?: (ownerId?: string) => Promise<Config>;
   resolveModel?: (config: Config, selection: string) => Promise<any>;
   chat?: (
     model: any,
@@ -934,7 +934,7 @@ export class MemoryAuditor {
       }
     }
     if (!this.deps.getConfig || !this.deps.resolveModel || !this.deps.chat) return undefined;
-    const config = await this.deps.getConfig();
+    const config = await this.deps.getConfig(req.ownerId);
     const selections = auditModelSelections(config);
     for (const selection of selections) {
       if (abort.aborted) return undefined;

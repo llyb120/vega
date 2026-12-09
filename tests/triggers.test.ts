@@ -7,6 +7,7 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
+import { OPAQUE_ADMIN_MODEL_LABEL } from "../shared/user-config";
 import { postTrigger, publicAddress, triggersApi } from "../server/core/triggers";
 import { NARRATOR_SYSTEM } from "../server/core/narrator";
 import { formatRoute, parseRoute } from "../web/src/router.js";
@@ -513,9 +514,17 @@ test("one-click script generation calls the coding model and auto-repairs invali
     assert.equal(calls[0].model, "fixture/coder", "must use the coding scene model");
     assert.equal(calls[0].scene, "coding");
     assert.equal(calls[0].usage?.userId, alice.id);
-    assert.equal(generated.model, "fixture/coder");
+    assert.equal(generated.model, OPAQUE_ADMIN_MODEL_LABEL, "non-admin reusing admin config must not see admin model ID");
     assert.equal(generated.summary, "消息包含【告警】时异步推送企业微信文本消息");
     assert(!generated.script.startsWith("async function"));
+
+    // Admin calling generate-script still receives the raw admin model ID.
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "u_admin", "admin_u", "x", "admin", 0, Date.now(), 0);
+    const adminGenerated = await triggersApi(engine.triggers, { id: "u_admin", role: "admin" } as any, "POST", ["generate-script"], {
+      prompt: "当AI明确返回【告警】时异步推送企业微信消息",
+      name: "管理员告警推送",
+    }) as any;
+    assert.equal(adminGenerated.model, "fixture/coder");
 
     // Generated script works directly in dry-run test-script.
     const hit = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {

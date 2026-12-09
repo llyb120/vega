@@ -195,10 +195,13 @@ test("personal settings expose shared principles to everyone without changing pr
   const settings = readFileSync("web/src/SettingsView.vue", "utf8");
   const page = readFileSync("web/src/WorkPrinciplesSettings.vue", "utf8");
   const employee = readFileSync("web/src/EmployeeSettings.vue", "utf8");
-  const personal = settings.split("\n").find((line) => line.includes("const PERSONAL_SECTIONS")) || "";
+  const operatorSections = settings.split("\n").find((line) => line.includes("const OPERATOR_SECTIONS")) || "";
+  const viewerSections = settings.split("\n").find((line) => line.includes("const VIEWER_SECTIONS")) || "";
   const admin = settings.split("\n").find((line) => line.includes("const ADMIN_SECTIONS")) || "";
-  const adminOnly = settings.slice(settings.indexOf('<template v-if="admin">'), settings.indexOf("</template>"));
-  assert.match(personal, /\bPRINCIPLES\b/);
+  const adminOnlyStart = settings.indexOf('<template v-if="admin">');
+  const adminOnly = settings.slice(adminOnlyStart, settings.indexOf("</template>", adminOnlyStart));
+  assert.match(operatorSections, /\bPRINCIPLES\b/);
+  assert.match(viewerSections, /\bPRINCIPLES\b/);
   assert.match(admin, /\bPRINCIPLES\b/);
   assert.match(settings, /<WorkPrinciplesSettings\b/);
   assert.doesNotMatch(adminOnly, /WorkPrinciplesSettings/);

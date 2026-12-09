@@ -1,5 +1,5 @@
 <script setup vapor>
-import { onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import GroupAvatar from "./GroupAvatar.vue";
@@ -9,6 +9,8 @@ const props = defineProps({
   user: Object,
   isAdmin: Boolean,
   canExecute: Boolean,
+  canCreateBot: { type: Boolean, default: undefined },
+  botCreation: Object,
   groups: Array,
   chats: Array,
   selectedGroup: String,
@@ -68,6 +70,24 @@ function employeeLine(entry) {
   return "空闲";
 }
 const unreadLabel = (n) => n > 99 ? "99+" : String(n);
+const effectiveCanCreate = computed(() => {
+  if (props.botCreation) return Boolean(props.botCreation.canCreate);
+  if (props.canCreateBot !== undefined) return Boolean(props.canCreateBot);
+  return Boolean(props.canExecute);
+});
+const createQuotaFull = computed(() =>
+  props.botCreation?.reason === "user_quota_full" || props.botCreation?.reason === "global_quota_full",
+);
+const showCreateButton = computed(() =>
+  Boolean(props.canExecute) && (effectiveCanCreate.value || createQuotaFull.value),
+);
+const createButtonTitle = computed(() => {
+  const b = props.botCreation;
+  if (b?.reason === "user_quota_full") return `热心市民数量已达上限（${b.used}/${b.limit}）`;
+  if (b?.reason === "global_quota_full") return `全站热心市民数量已达上限（${b.globalUsed ?? 0}/${b.globalLimit ?? 0}）`;
+  if (b?.limit != null) return `召唤热心市民（${b.used}/${b.limit}）`;
+  return "召唤热心市民";
+});
 </script>
 <template>
   <div class="sidebar-inner">
@@ -81,7 +101,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
     <div class="sidebar-scroll">
       <div class="sidebar-section-head">
         <span class="nav-label">热心市民</span>
-        <button v-if="canExecute" type="button" class="icon sm add-employee" :class="{ active: creating }" aria-label="召唤热心市民" title="召唤热心市民" @click="emit('create')"><Icon name="plus" :size="16" /></button>
+        <button v-if="showCreateButton" type="button" class="icon sm add-employee" :class="{ active: creating }" :disabled="!effectiveCanCreate" :aria-label="createButtonTitle" :title="createButtonTitle" @click="effectiveCanCreate && emit('create')"><Icon name="plus" :size="16" /></button>
       </div>
       <template v-for="group in groups" :key="group.key">
         <div v-if="groups.length > 1" class="sidebar-group nav-label">{{ group.label }}</div>

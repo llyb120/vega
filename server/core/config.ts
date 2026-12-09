@@ -2,6 +2,13 @@ import type { Obj } from "./util";
 import { assert, expand, httpURL, object, clone } from "./util";
 import { validateMcpServer } from "../../shared/mcp-config";
 import { modelContext, validateContextRules } from "../../shared/context-rules";
+import {
+  isPersonalAllowedProtocol,
+  isUserScopedSelection,
+  stripUserPrefix,
+  type ProviderScope,
+  type SceneKey,
+} from "../../shared/user-config";
 export type SchedulerConfig = {
   /** Site-wide max concurrently running employee tasks. Default 3. */
   globalSlots?: number;
@@ -24,6 +31,12 @@ export type Config = {
   scheduler?: SchedulerConfig;
   codingExecutor?: "model" | "codex" | "antigravity";
 };
+export type EffectiveConfig = Config & {
+  _userId?: string;
+  _systemProviders?: Record<string, Obj>;
+  _userProviders?: Record<string, Obj>;
+  _sceneOrigin?: Record<SceneKey, "inherit" | "override">;
+};
 export const DEFAULT_GLOBAL_SLOTS = 3;
 export const DEFAULT_PER_EMPLOYEE_SLOTS = 3;
 /** Default context management mode is ACP; only explicit `"auto"` opts out. */
@@ -43,6 +56,8 @@ export function schedulerLimits(config: { scheduler?: SchedulerConfig } | null |
 }
 export type Model = {
   selection: string;
+  providerScope?: ProviderScope;
+  providerUserId?: string;
   provider: string;
   id: string;
   api: string;
@@ -82,7 +97,9 @@ export function resolveHeaders(
   provider: Obj,
   model?: Obj,
   variant?: string,
+  opts?: { allowEnvExpand?: boolean },
 ): Record<string, string> {
+  const allowEnvExpand = opts?.allowEnvExpand !== false;
   const headers: Record<string, string> = {};
   for (const scope of [
     provider?.headers,
@@ -106,7 +123,7 @@ export function resolveHeaders(
         typeof v === "string" && !/[\r\n]/.test(v),
         "Invalid provider headers",
       );
-      headers[k] = expand(v);
+      headers[k] = allowEnvExpand ? expand(v) : v;
     }
   }
   return headers;
@@ -227,17 +244,32 @@ export function requireSceneModel(config: Config, scene: string): string {
   assert(id, `场景「${scene}」未配置模型，请在设置里为该场景选择模型后再运行（不再使用默认模型回退）`);
   return id;
 }
-export function resolveModel(config: Config, selection = config.model): Model {
+export function resolveModel(
+  config: Config | EffectiveConfig,
+  selection = config.model,
+  resolveOpts?: { allowEnvExpand?: boolean; allowLocalAuth?: boolean },
+): Model {
+  const userScoped = isUserScopedSelection(selection);
+  const normalized = userScoped ? stripUserPrefix(selection) : selection;
   assert(
-    typeof selection === "string" && selection.includes("/"),
+    typeof normalized === "string" && normalized.includes("/"),
     "Select a configured provider/model",
   );
-  const [base, variant] = selection.split("/variant/");
+  const [base, variant] = normalized.split("/variant/");
   const index = base.indexOf("/"),
     provider = base.slice(0, index),
-    key = base.slice(index + 1),
-    p = config.provider?.[provider];
-  assert(p, `Provider not found: ${provider}`);
+    key = base.slice(index + 1);
+  const effective = config as EffectiveConfig;
+  const p = userScoped
+    ? effective._userProviders?.[provider]
+    : (effective._systemProviders ?? config.provider)?.[provider];
+  assert(p, userScoped ? `User provider not found: ${provider}` : `Provider not found: ${provider}`);
+  const allowEnvExpand = userScoped ? false : resolveOpts?.allowEnvExpand !== false;
+  const allowLocalAuth = userScoped ? false : resolveOpts?.allowLocalAuth !== false;
+  const maybeExpand = (value: string) => (allowEnvExpand ? expand(value) : value);
+  if (!allowLocalAuth) {
+    assert(!p.localAuth, "Local authentication providers are not permitted in personal configuration");
+  }
   const m = modelEntries(p.models)[key];
   assert(m, `Model not found: ${base}`);
   const modelId = String(m.localModel || key);
@@ -259,10 +291,16 @@ export function resolveModel(config: Config, selection = config.model): Model {
       ? "anthropic-messages"
       : "openai-completions");
   assert(protocols.includes(api), `Unsupported protocol ${api}`);
-  let baseURL = expand(opts.baseURL || opts.baseUrl || p.baseURL || "");
-  if (p.localAuth === "codex")
+  if (userScoped || !allowLocalAuth) {
+    assert(
+      isPersonalAllowedProtocol(api),
+      `Unsupported protocol for personal configuration: ${api}`,
+    );
+  }
+  let baseURL = maybeExpand(opts.baseURL || opts.baseUrl || p.baseURL || "");
+  if (allowLocalAuth && p.localAuth === "codex")
     baseURL = "https://chatgpt.com/backend-api/codex";
-  if (p.localAuth === "claude-code") baseURL = "https://api.anthropic.com";
+  if (allowLocalAuth && p.localAuth === "claude-code") baseURL = "https://api.anthropic.com";
   httpURL(baseURL);
   const contextWindow = modelContext(p, key, m).context,
     maxOutputTokens = m.limit?.output || m.maxOutputTokens || 32000;
@@ -273,7 +311,7 @@ export function resolveModel(config: Config, selection = config.model): Model {
       maxOutputTokens >= 1,
     "Invalid model token limits",
   );
-  const headers = resolveHeaders(p, m, variant);
+  const headers = resolveHeaders(p, m, variant, { allowEnvExpand });
   const opencodeGateway = isOpencodeGateway(p, baseURL);
   const explicitThinkingFormat = [
     m.variants?.[variant || ""],
@@ -288,11 +326,13 @@ export function resolveModel(config: Config, selection = config.model): Model {
   else if (opencodeGateway) opts.thinkingFormat = "opencode";
   return {
     selection,
+    providerScope: userScoped ? "user" : "system",
+    ...(userScoped && effective._userId ? { providerUserId: effective._userId } : {}),
     provider,
     id: m.localModel || key,
     api,
     baseURL: baseURL.replace(/\/$/, ""),
-    apiKey: expand(opts.apiKey || p.apiKey || ""),
+    apiKey: maybeExpand(opts.apiKey || p.apiKey || ""),
     headers,
     contextWindow,
     maxOutputTokens,
@@ -301,7 +341,7 @@ export function resolveModel(config: Config, selection = config.model): Model {
       m.supportsImages ?? m.modalities?.input?.includes("image") ?? false,
     supportsVideo:
       m.supportsVideo ?? m.modalities?.input?.includes("video") ?? false,
-    localAuth: p.localAuth,
+    localAuth: allowLocalAuth ? p.localAuth : undefined,
     opencodeGateway,
     options: opts,
   };
@@ -340,8 +380,11 @@ export function validateConfig(c: Config) {
 export function maskedConfig(config: Config) {
   const copy = clone(config);
   delete (copy as Obj).image;
+  const isSealedSecret = (v: any) =>
+    v && typeof v === "object" && !Array.isArray(v) && v.__enc === "v1" && typeof v.v === "string";
   const mask = (s: any) =>
-    typeof s === "string" && s && !s.includes("{env:") && !s.includes("${")
+    isSealedSecret(s) ||
+    (typeof s === "string" && s && !s.includes("{env:") && !s.includes("${"))
       ? "__stored_secret__"
       : s;
   for (const p of Object.values(copy.provider || {})) {

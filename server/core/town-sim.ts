@@ -980,7 +980,7 @@ export class TownSimulation {
       store: engine.store,
       catalog: engine.catalog,
       providers: engine.providers,
-      config: () => engine.config(),
+      config: (userId?: string) => (userId ? engine.configForUser(userId) : engine.systemConfig()),
       emit: (e) => engine.emit(e),
       now: this.clock,
     });

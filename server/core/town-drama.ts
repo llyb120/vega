@@ -778,7 +778,7 @@ export type DramaEngineHost = {
   store: Store;
   catalog: Catalog;
   providers: Providers;
-  config: () => Promise<Config>;
+  config: (userId?: string) => Promise<Config>;
   emit: (event: { type: string; data?: any }) => void;
   now?: () => number;
 };
@@ -1053,8 +1053,8 @@ export class TownDramaEngine {
     return false;
   }
 
-  async hasLightweightModel(): Promise<boolean> {
-    const config = await this.host.config().catch(() => ({ model: "", provider: {} }) as Config);
+  async hasLightweightModel(userId?: string): Promise<boolean> {
+    const config = await this.host.config(userId).catch(() => ({ model: "", provider: {} }) as Config);
     return sceneModels(config, "lightweight").filter(Boolean).length > 0;
   }
 
@@ -1063,7 +1063,7 @@ export class TownDramaEngine {
     userPrompt: string,
     opts: { userId?: string; timeoutMs?: number },
   ): Promise<{ args?: Obj; tokens: number }> {
-    const config = await this.host.config();
+    const config = await this.host.config(opts.userId);
     const selections = sceneModels(config, "lightweight").filter(Boolean);
     if (!selections.length) return { tokens: 0 };
     const abort = AbortSignal.timeout(opts.timeoutMs ?? 15_000);
@@ -1081,8 +1081,8 @@ export class TownDramaEngine {
           undefined,
           undefined,
           false,
-          opts.userId ? { userId: opts.userId, task: TOWN_DRAMA_USAGE_TASK } : undefined,
-          "lightweight",
+          { userId: opts.userId || "__system__", task: TOWN_DRAMA_USAGE_TASK, scene: "town-drama" },
+          "town-drama",
         );
         const call = reply.calls?.find((c) => c.name === tool.name);
         let parsed: Obj | undefined = call?.arguments;

@@ -1,10 +1,13 @@
 <script setup vapor>
 import Icon from "./Icon.vue";
 import { computed, ref, watch } from "vue";
-const props = defineProps({ api: Function, config: Object, models: Array });
-const emit = defineEmits(["saved", "error", "notice"]);
+import { stripUserPrefix } from "../../shared/user-config";
+const props = defineProps({ api: Function, config: Object, models: Array, personal: Boolean });
+const emit = defineEmits(["saved", "error", "notice", "open-providers"]);
 const executor = ref("model");
 const busy = ref(false),
+  reuseAdmin = ref(true),
+  sceneModes = ref({ lightweight: "inherit", coding: "inherit", computer: "inherit", ui_polish: "inherit" }),
   choices = ref({ lightweight: [], coding: [], computer: [], ui_polish: [] });
 const scenes = [
   ["lightweight", "沟通与任务起步"],
@@ -15,6 +18,10 @@ const scenes = [
 const visionOnlyScene = (key) => key === "computer" || key === "ui_polish";
 const optionalScene = (key) => key === "ui_polish";
 const variantName = (v) => (v === "niu-m" ? "Epic" : v);
+const adminSceneReady = computed(() => props.config?.adminSceneReady || {});
+function isInheriting(key) {
+  return !!props.personal && (reuseAdmin.value || sceneModes.value[key] !== "override");
+}
 function asRow(item) {
   if (!item) return { model: "", allowSpawn: false };
   if (typeof item === "string") return { model: item, allowSpawn: false };
@@ -24,18 +31,21 @@ const entries = computed(
   () =>
     props.models
       ?.filter((m) => m.id && m.available !== false)
-      .flatMap((m) => [
-        {
-          id: m.id,
-          name: (m.name || m.id) + " · " + m.id,
-          images: m.supportsImages,
-        },
-        ...(m.variants || []).map((v) => ({
-          id: m.id + "/variant/" + v,
-          name: (m.name || m.id) + " · " + variantName(v) + " · " + m.id,
-          images: m.supportsImages,
-        })),
-      ]) || [],
+      .flatMap((m) => {
+        const displayId = props.personal ? stripUserPrefix(m.id) : m.id;
+        return [
+          {
+            id: m.id,
+            name: (m.name || displayId) + " · " + displayId,
+            images: m.supportsImages,
+          },
+          ...(m.variants || []).map((v) => ({
+            id: m.id + "/variant/" + v,
+            name: (m.name || displayId) + " · " + variantName(v) + " · " + displayId,
+            images: m.supportsImages,
+          })),
+        ];
+      }) || [],
 );
 function matchingEntries(key, query) {
   const search = (query || "").trim().toLowerCase();
@@ -44,23 +54,78 @@ function matchingEntries(key, query) {
 }
 function selectedLabel(key, model) {
   const needsImages = key === "computer" || key === "ui_polish";
-  return entries.value.find((m) => m.id === model && (!needsImages || m.images))?.name || model + "（暂不可用）";
+  const displayId = props.personal ? stripUserPrefix(model) : model;
+  return entries.value.find((m) => m.id === model && (!needsImages || m.images))?.name || displayId + "（暂不可用）";
 }
 const incomplete = computed(() =>
   scenes
-    .filter(([key]) => !optionalScene(key) && !(key === "coding" && executor.value !== "model") && !choices.value[key].some((row) => row.model))
+    .filter(([key]) => {
+      if (props.personal) {
+        if (reuseAdmin.value || sceneModes.value[key] !== "override") return false;
+        return !optionalScene(key) && !choices.value[key].some((row) => row.model);
+      }
+      return !optionalScene(key) && !(key === "coding" && executor.value !== "model") && !choices.value[key].some((row) => row.model);
+    })
     .map(([, label]) => label),
 );
 watch(
-  () => props.config,
+  () => [props.config, props.personal],
   () => {
-    executor.value = props.config.codingExecutor || "model";
+    if (props.personal) {
+      executor.value = "model";
+      reuseAdmin.value = props.config?.reuseAdmin !== false;
+      const nextModes = {};
+      const nextChoices = {};
+      for (const [key] of scenes) {
+        const raw = props.config?.scenes?.[key];
+        nextModes[key] = raw && !Array.isArray(raw) && raw.mode === "override" ? "override" : "inherit";
+        const list = raw && !Array.isArray(raw) ? (raw.models || []) : Array.isArray(raw) ? raw : [];
+        nextChoices[key] = list.map(asRow);
+      }
+      sceneModes.value = nextModes;
+      choices.value = nextChoices;
+      return;
+    }
+    executor.value = props.config?.codingExecutor || "model";
     choices.value = Object.fromEntries(
-      scenes.map(([key]) => [key, (props.config.scenes?.[key] || []).map(asRow)]),
+      scenes.map(([key]) => {
+        const raw = props.config?.scenes?.[key];
+        const list = Array.isArray(raw) ? raw : [];
+        return [key, list.map(asRow)];
+      }),
     );
   },
   { immediate: true },
 );
+function setSceneMode(key, mode) {
+  if (!props.personal) return;
+  if (mode === "override") {
+    reuseAdmin.value = false;
+    sceneModes.value = { ...sceneModes.value, [key]: "override" };
+    if (!choices.value[key].length && entries.value.length) {
+      choices.value[key] = [{ model: "", allowSpawn: false }];
+    }
+  } else {
+    sceneModes.value = { ...sceneModes.value, [key]: "inherit" };
+  }
+}
+function switchToCustom() {
+  reuseAdmin.value = false;
+}
+async function enableReuseAdmin() {
+  if (!props.personal || busy.value) return;
+  busy.value = true;
+  try {
+    const saved = await props.api("/me/config", "POST", { reuseAdmin: true });
+    reuseAdmin.value = true;
+    emit("saved", saved);
+    emit("notice", "已一键复用管理员配置（你的个人服务商与自定义场景已保留）");
+  } catch (e) {
+    emit("error", e.message);
+  } finally {
+    busy.value = false;
+  }
+}
 function move(key, n, delta) {
   const list = [...choices.value[key]];
   [list[n], list[n + delta]] = [list[n + delta], list[n]];
@@ -80,7 +145,47 @@ function setAllowSpawn(key, n, allowSpawn) {
 async function save() {
   busy.value = true;
   try {
-    const next = JSON.parse(JSON.stringify(props.config));
+    if (props.personal) {
+      if (reuseAdmin.value) {
+        const saved = await props.api("/me/config", "POST", { reuseAdmin: true });
+        emit("saved", saved);
+        emit("notice", "已保存：当前复用管理员配置");
+        return;
+      }
+      if (incomplete.value.length) {
+        emit("error", "以下自定义场景尚未选择个人模型，请选择模型或切换为「复用管理员配置」：" + incomplete.value.join("、"));
+        return;
+      }
+      const allInherit = scenes.every(([key]) => sceneModes.value[key] !== "override");
+      const scenesPayload = Object.fromEntries(
+        scenes.map(([key]) => [
+          key,
+          {
+            mode: sceneModes.value[key] === "override" ? "override" : "inherit",
+            models: [
+              ...new Map(
+                choices.value[key]
+                  .filter((row) => row.model)
+                  .map((row) => [
+                    row.model,
+                    visionOnlyScene(key) || !row.allowSpawn
+                      ? row.model
+                      : { model: row.model, allowSpawn: true },
+                  ]),
+              ).values(),
+            ],
+          },
+        ]),
+      );
+      const saved = await props.api("/me/config", "POST", {
+        reuseAdmin: allInherit,
+        scenes: scenesPayload,
+      });
+      emit("saved", saved);
+      emit("notice", allInherit ? "已保存：全部场景复用管理员配置" : "个人场景模型已保存");
+      return;
+    }
+    const next = JSON.parse(JSON.stringify(props.config || {}));
     delete next.model;
     next.codingExecutor = executor.value;
     next.scenes = Object.fromEntries(
@@ -104,49 +209,141 @@ async function save() {
 </script>
 <template>
   <section class="card">
-    <div class="card-head row"><div><h3>场景模型</h3><p class="hint">轻量与浏览器场景使用模型；编码场景也可以直接交给工作区所在端的 CLI。</p></div><button class="primary sm" :disabled="busy" @click="save">保存场景</button></div>
-    <p v-if="incomplete.length" class="callout warn"><Icon name="alert" :size="14" /><span>尚未配置：{{ incomplete.join("、") }}。配齐前系统不会启动对应场景。</span></p>
-    <p v-if="!entries.length" class="callout info"><Icon name="alert" :size="14" /><span>先添加服务商并获取模型。</span></p>
+    <div class="card-head row">
+      <div>
+        <h3>{{ personal ? "我的场景模型" : "场景模型" }}</h3>
+        <p class="hint">{{ personal ? "支持按场景使用你的个人模型，或随时一键复用管理员配置。" : "轻量与浏览器场景使用模型；编码场景也可以直接交给工作区所在端的 CLI。" }}</p>
+      </div>
+      <button class="primary sm" :disabled="busy" @click="save">保存场景</button>
+    </div>
+
+    <div v-if="personal" class="reuse-banner" :class="reuseAdmin ? 'ok' : 'custom'">
+      <div class="reuse-banner-copy">
+        <span class="reuse-banner-icon" aria-hidden="true"><Icon :name="reuseAdmin ? 'check' : 'layers'" :size="16" /></span>
+        <div>
+          <strong>{{ reuseAdmin ? "当前正在复用管理员配置" : "自定义场景配置模式" }}</strong>
+          <p class="hint">
+            {{
+              reuseAdmin
+                ? "所有场景均自动复用管理员配置。仅可复用，管理员的具体服务商、模型名称与密钥对你不可见。"
+                : "可为任意场景单独选择个人模型或复用管理员配置；随时可一键恢复复用（已保存的个人服务商与场景选择会保留）。"
+            }}
+          </p>
+        </div>
+      </div>
+      <div class="reuse-banner-actions">
+        <button v-if="reuseAdmin" type="button" class="sm" :disabled="busy" @click="switchToCustom">切换为自定义配置</button>
+        <button v-else type="button" class="primary sm" :disabled="busy" @click="enableReuseAdmin"><Icon name="refresh" :size="14" />一键复用管理员配置</button>
+      </div>
+    </div>
+
+    <p v-if="incomplete.length" class="callout warn"><Icon name="alert" :size="14" /><span>{{ personal ? "以下自定义场景尚未选择个人模型：" + incomplete.join("、") + "。请添加模型或切换为复用管理员配置。" : "尚未配置：" + incomplete.join("、") + "。配齐前系统不会启动对应场景。" }}</span></p>
+    <p v-if="!personal && !entries.length" class="callout info"><Icon name="alert" :size="14" /><span>先添加服务商并获取模型。</span></p>
+
     <div class="scene-grid">
       <article v-for="[key, label] in scenes" :key="key" class="scene-item">
-        <header><h4>{{ label }}</h4><span class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : (key === 'ui_polish' ? '自动回退' : '未配置') }}</span></header>
+        <header>
+          <div class="scene-title">
+            <h4>{{ label }}</h4>
+            <span v-if="!personal" class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : (key === 'ui_polish' ? '自动回退' : '未配置') }}</span>
+            <span v-else class="hint">{{ isInheriting(key) ? '复用管理员' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个个人模型' : (key === 'ui_polish' ? '自动回退' : '未选模型') }}</span>
+          </div>
+          <div v-if="personal" class="mode-switch" role="group" :aria-label="label + '模型来源'">
+            <button
+              type="button"
+              class="sm"
+              :class="{ active: isInheriting(key) }"
+              :aria-pressed="isInheriting(key)"
+              :disabled="busy"
+              @click="setSceneMode(key, 'inherit')"
+            >复用管理员配置</button>
+            <button
+              type="button"
+              class="sm"
+              :class="{ active: !isInheriting(key) }"
+              :aria-pressed="!isInheriting(key)"
+              :disabled="busy"
+              @click="setSceneMode(key, 'override')"
+            >使用我的模型</button>
+          </div>
+        </header>
         <p v-if="key === 'lightweight'" class="hint">新任务与沟通会话从这里起步；留空则无法运行。</p>
         <p v-else-if="key === 'coding'" class="hint">实际进入编码工作时才升级；后续按需求继续编码或回到轻量，原任务历史不变。</p>
         <p v-else-if="key === 'computer'" class="hint">仅显示支持图片的模型；留空则无法启动浏览器执行。电脑场景不能开启分身。</p>
         <p v-else-if="key === 'ui_polish'" class="hint">可选：用于前端界面样式、布局与视觉调优/核验（仅显示支持图片的模型，不能开启分身）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>
-        <label v-if="key === 'coding'">执行方式 <select v-model="executor"><option value="model">Vega 模型</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI（反重力）</option></select></label>
-        <p v-if="key === 'coding' && executor !== 'model'" class="hint">请在工作区所在机器安装并登录 {{ executor === 'codex' ? 'codex' : 'agy' }}，加入执行账号的 PATH。编码交接会发送给该 CLI；不会自动切换设备或回退到模型。</p>
-        <ol v-if="key !== 'coding' || executor === 'model'" class="scene-rows">
-          <li v-for="(selection, n) in choices[key]" :key="n" class="scene-row">
-            <span class="scene-rank">{{ n + 1 }}</span>
-            <div class="model-picker">
-              <input v-model="selection.query" type="search" :aria-label="'搜索' + label + '模型' + (n + 1)" placeholder="搜索模型名称或 ID" />
-              <select :value="selection.model" :aria-label="label + '模型' + (n + 1)" @change="setModel(key, n, $event.target.value)">
-                <option value="">选择模型</option>
-                <option v-if="selection.model && !matchingEntries(key, selection.query).some((m) => m.id === selection.model)" :value="selection.model">{{ selectedLabel(key, selection.model) }}</option>
-                <option v-if="selection.query && !matchingEntries(key, selection.query).length" disabled>没有匹配的模型</option>
-                <option v-for="m in matchingEntries(key, selection.query)" :key="m.id" :value="m.id">{{ m.name }}</option>
-              </select>
-            </div>
-            <label v-if="!visionOnlyScene(key)" class="spawn-toggle"><input type="checkbox" :checked="selection.allowSpawn" @change="setAllowSpawn(key, n, $event.target.checked)" />允许开启分身</label>
-            <span class="row-actions">
-              <button type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + label + '模型'" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
-              <button type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + label + '模型'" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>
-              <button type="button" class="icon sm" :aria-label="'移除' + label + '模型'" @click="choices[key].splice(n, 1)"><Icon name="close" :size="14" /></button>
-            </span>
-          </li>
-        </ol>
-        <button v-if="key !== 'coding' || executor === 'model'" type="button" class="sm ghost add-model" @click="choices[key].push({ model: '', allowSpawn: false })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
+
+        <template v-if="isInheriting(key)">
+          <p v-if="adminSceneReady[key] === true" class="opaque-status ok">
+            <Icon name="check" :size="14" />
+            <span>已复用管理员配置（可用）· 管理员具体服务商、模型与密钥不可见</span>
+          </p>
+          <p v-else-if="adminSceneReady[key] === false" class="opaque-status warn">
+            <Icon name="alert" :size="14" />
+            <span>管理员暂未配置此场景（暂不可用，可切换为「使用我的模型」）</span>
+          </p>
+          <p v-else class="opaque-status">
+            <Icon name="lock" :size="14" />
+            <span>已复用管理员配置 · 管理员具体服务商、模型与密钥不可见</span>
+          </p>
+        </template>
+
+        <template v-else>
+          <label v-if="!personal && key === 'coding'">执行方式 <select v-model="executor"><option value="model">Vega 模型</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI（反重力）</option></select></label>
+          <p v-if="!personal && key === 'coding' && executor !== 'model'" class="hint">请在工作区所在机器安装并登录 {{ executor === 'codex' ? 'codex' : 'agy' }}，加入执行账号的 PATH。编码交接会发送给该 CLI；不会自动切换设备或回退到模型。</p>
+          <div v-if="personal && !entries.length" class="personal-empty-models">
+            <span class="hint">你还没有配置个人服务商模型。请先添加个人服务商并获取模型，或切回「复用管理员配置」。</span>
+            <button type="button" class="sm" @click="emit('open-providers')"><Icon name="server" :size="13" />前往「我的服务商」</button>
+          </div>
+          <template v-else-if="key !== 'coding' || executor === 'model'">
+            <ol class="scene-rows">
+              <li v-for="(selection, n) in choices[key]" :key="n" class="scene-row">
+                <span class="scene-rank">{{ n + 1 }}</span>
+                <div class="model-picker">
+                  <input v-model="selection.query" type="search" :aria-label="'搜索' + label + '模型' + (n + 1)" placeholder="搜索模型名称或 ID" />
+                  <select :value="selection.model" :aria-label="label + '模型' + (n + 1)" @change="setModel(key, n, $event.target.value)">
+                    <option value="">选择模型</option>
+                    <option v-if="selection.model && !matchingEntries(key, selection.query).some((m) => m.id === selection.model)" :value="selection.model">{{ selectedLabel(key, selection.model) }}</option>
+                    <option v-if="selection.query && !matchingEntries(key, selection.query).length" disabled>没有匹配的模型</option>
+                    <option v-for="m in matchingEntries(key, selection.query)" :key="m.id" :value="m.id">{{ m.name }}</option>
+                  </select>
+                </div>
+                <label v-if="!visionOnlyScene(key)" class="spawn-toggle"><input type="checkbox" :checked="selection.allowSpawn" @change="setAllowSpawn(key, n, $event.target.checked)" />允许开启分身</label>
+                <span class="row-actions">
+                  <button type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + label + '模型'" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
+                  <button type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + label + '模型'" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>
+                  <button type="button" class="icon sm" :aria-label="'移除' + label + '模型'" @click="choices[key].splice(n, 1)"><Icon name="close" :size="14" /></button>
+                </span>
+              </li>
+            </ol>
+            <button type="button" class="sm ghost add-model" @click="choices[key].push({ model: '', allowSpawn: false })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
+          </template>
+        </template>
       </article>
     </div>
   </section>
 </template>
 <style scoped>
 .callout { margin-bottom: 14px; }
+.reuse-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); }
+.reuse-banner.ok { border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); background: color-mix(in srgb, var(--ok-soft) 55%, var(--surface)); }
+.reuse-banner.custom { border-color: color-mix(in srgb, var(--accent) 30%, var(--border)); background: color-mix(in srgb, var(--accent-soft) 40%, var(--surface)); }
+.reuse-banner-copy { display: flex; align-items: flex-start; gap: 10px; flex: 1 1 280px; min-width: 0; }
+.reuse-banner-icon { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--surface); color: var(--accent); }
+.reuse-banner.ok .reuse-banner-icon { color: var(--ok); }
+.reuse-banner-copy strong { display: block; font-size: 13px; margin-bottom: 2px; }
+.reuse-banner-actions { display: flex; gap: 6px; flex: none; }
 .scene-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .scene-item { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); }
-.scene-item header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.scene-item header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.scene-title { display: flex; align-items: baseline; gap: 8px; }
 .scene-item h4 { font-size: 13px; }
+.mode-switch { display: inline-flex; padding: 2px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); gap: 2px; }
+.mode-switch button { min-height: 26px; padding: 0 10px; border: 0; background: transparent; color: var(--text-2); font-size: 11.5px; font-weight: 500; }
+.mode-switch button.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.opaque-status { display: flex; align-items: center; gap: 8px; margin: 2px 0 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); color: var(--text-2); font-size: 12px; }
+.opaque-status.ok { border-color: color-mix(in srgb, var(--ok) 30%, var(--border)); color: var(--ok); }
+.opaque-status.warn { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
+.personal-empty-models { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--r-md); background: var(--surface); }
 .scene-rows { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .scene-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .scene-rank { display: grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--surface-3); color: var(--muted); font-size: 11px; font-weight: 600; }

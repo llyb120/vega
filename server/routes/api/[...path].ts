@@ -73,6 +73,17 @@ import { parseStage, Context } from "../../core/context";
 import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
 import { maskedConfig, mergeSecrets, modelEntries, resolveContextMode } from "../../core/config";
+import { BotLimitError, getBotCreationSnapshot, getBotPolicy, saveBotPolicy } from "../../core/bot-policy";
+import { CopyEmployeeError, listCopyTargets } from "../../core/employee-copy";
+import {
+  getUserConfig,
+  listUserCatalogModels,
+  prepareUserProviderForDiscover,
+  redactMessageForViewer,
+  redactSessionForViewer,
+  unsealUserProviders,
+} from "../../core/user-config";
+import { isUserScopedSelection } from "../../../shared/user-config";
 import type { BlobStreamSource, FileStreamSource, Session } from "../../core/store";
 import type { ChatTaskRef } from "../../../shared/chat-quote";
 import presets from "../../../shared/provider-presets.json";
@@ -301,8 +312,9 @@ async function buildBootstrap(
   store: ReturnType<typeof app>["store"],
   auth: ReturnType<typeof app>["auth"],
   user: User,
-  opts?: { skipEnsureOwned?: boolean },
+  opts?: { skipEnsureOwned?: boolean; skipBotCreation?: boolean },
 ) {
+  const isAdmin = user.role === "admin";
   const activeKeys = [...engine.active.keys()];
   const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime] = await Promise.all([
     !opts?.skipEnsureOwned && user.role !== "viewer"
@@ -314,15 +326,17 @@ async function buildBootstrap(
           try { return { cwd: await cloudFor({ ownerId: user.id })?.cwd() || process.cwd(), cloudError: "" }; }
           catch (error: any) { return { cwd: "", cloudError: "云端工作区初始化失败，云端执行已禁止：" + String(error.message) }; }
         })(),
-    user.role === "admin" ? store.plainSessions() : store.sessionsBy("owner", user.id),
+    isAdmin ? store.plainSessions() : store.sessionsBy("owner", user.id),
     store.sessionsByIds(activeKeys),
     store.object<{ avatar: string }>("user-avatar", user.id),
-    engine.config(),
+    isAdmin ? engine.systemConfig() : engine.userConfigView(user.id),
     engine.clientsView(user.id),
   ]);
+  // Read botCreation AFTER ensureOwned settles so first-login auto-provisioned bots are reflected in used/canCreate.
+  const botCreation = opts?.skipBotCreation ? undefined : await getBotCreationSnapshot(store, user);
   const sessions = rawSessions
-    .filter((s) => !s.taskId && !s.employeeId && !s.groupId && (s.ownerId === user.id || (user.role === "admin" && !s.ownerId)))
-    .map(slimSession);
+    .filter((s) => !s.taskId && !s.employeeId && !s.groupId && (s.ownerId === user.id || (isAdmin && !s.ownerId)))
+    .map((s) => redactSessionForViewer(slimSession(s), isAdmin, user.id));
   const runningEntries = (await Promise.all(activeKeys.map(async (key) => {
     const session = activeSessions.get(key);
     if (!session || session.taskId) return undefined;
@@ -330,14 +344,12 @@ async function buildBootstrap(
   }))).filter((entry): entry is readonly [string, true] => !!entry);
   return {
     user,
+    botCreation,
     // Admins also see unowned conversations; everyone else only their own (indexed by owner).
     sessions,
     running: Object.fromEntries(runningEntries),
     avatar: avatarObj?.avatar || "",
-    config:
-      user.role === "admin"
-        ? maskedConfig(cfg)
-        : { model: cfg.model, provider: {} },
+    config: isAdmin ? maskedConfig(cfg as any) : cfg,
     cloudIsolated: cloudEnabled(),
     cwd: cwdResult.cwd,
     ...(cwdResult.cloudError ? { cloudError: cwdResult.cloudError } : {}),
@@ -373,8 +385,9 @@ function slimMessage(message: Record<string, any>) {
   const { opaque: _opaque, signature: _signature, ...rest } = message;
   return rest;
 }
-async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: Session, query: URLSearchParams, canWrite: boolean) {
+async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: Session, query: URLSearchParams, canWrite: boolean, viewer: User) {
   const store = engine.store, key = session.id;
+  const isAdmin = viewer.role === "admin";
   // Full session export (unpaginated): include isolated child phase transcripts alongside the coordinator transcript.
   const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
   const isBeforePage = query.has("before");
@@ -391,7 +404,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     needFoldsAndFire ? store.all("SELECT data FROM folds WHERE session=?", key) : Promise.resolve([]),
     needFoldsAndFire ? engine.fire.forSession(key) : Promise.resolve(undefined),
     needContext
-      ? engine.config().then((cfg) => Context.open(store, key, resolveContextMode(cfg), session.scene)).then((ctx) => ctx.status())
+      ? engine.systemConfig().then((cfg) => Context.open(store, key, resolveContextMode(cfg), session.scene)).then((ctx) => ctx.status())
       : Promise.resolve(undefined),
   ]);
   const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));
@@ -424,11 +437,22 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   });
   const childPhases = fullExport && !session.phaseRole ? siblings.filter((item) => item.phaseRole) : [];
   const phaseTranscripts = childPhases.length
-    ? Object.fromEntries(await Promise.all(childPhases.map(async (item) => [item.id, await store.messages(item.id)])))
+    ? Object.fromEntries(await Promise.all(childPhases.map(async (item) => {
+        const rows = await store.messages(item.id);
+        const ownerId = item.ownerId ?? session.ownerId;
+        return [
+          item.id,
+          isAdmin ? rows : rows.map((m) => redactMessageForViewer(m, false, { ownerId, viewerId: viewer.id })),
+        ];
+      })))
     : undefined;
-  const messages = fullExport ? history.messages : history.messages.map(slimMessage);
+  const rawMessages = fullExport ? history.messages : history.messages.map(slimMessage);
+  const messages = isAdmin
+    ? rawMessages
+    : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: session.ownerId, viewerId: viewer.id }));
+  const outSession = fullExport ? session : slimSession(session);
   return {
-    session: fullExport ? session : slimSession(session),
+    session: isAdmin ? outSession : redactSessionForViewer(outSession, false, viewer.id),
     parentSession: parent ? { id: parent.id, title: parent.title || "主会话", status: engine.active.has(parent.id) ? "running" : "idle", executionTarget: parent.localAgent ? "client" : "cloud", ...(parent.clientName ? { clientName: parent.clientName } : {}) } : undefined,
     agentSessions,
     ...(phaseTranscripts ? { phaseTranscripts } : {}),
@@ -461,11 +485,14 @@ export default defineEventHandler(async (event) => {
       if (!me?.user) return me;
       try {
         const [bootstrap, employees, groups] = await Promise.all([
-          buildBootstrap(engine, store, auth, me.user, { skipEnsureOwned: true }),
+          buildBootstrap(engine, store, auth, me.user, { skipEnsureOwned: true, skipBotCreation: true }),
           listOwnedEmployees(engine, store, me.user, { ensureOwned: me.user.role !== "viewer" }),
           engine.groups.list(me.user),
         ]);
-        return { ...me, bootstrap, employees, groups };
+        // Compute botCreation after listOwnedEmployees (and its ensureOwned) has committed.
+        const botCreation = await getBotCreationSnapshot(store, me.user);
+        bootstrap.botCreation = botCreation;
+        return { ...me, botCreation, bootstrap, employees, groups };
       } catch (e: any) {
         if (e.statusCode) throw e;
         throw createError({ statusCode: 400, statusMessage: String(e.message || e).slice(0, 1000), data: { error: e.message } });
@@ -640,8 +667,27 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, statusMessage: "Not found" });
   }
   try {
-    if (["config", "providers", "skills", "employee", "admin"].includes(path[0]))
+    const allowOperatorPresets =
+      path[0] === "providers" &&
+      path[1] === "presets" &&
+      path.length === 2 &&
+      method === "GET" &&
+      user.role === "operator";
+    if (
+      !allowOperatorPresets &&
+      ["config", "providers", "skills", "employee", "admin", "bot-policy"].includes(path[0])
+    )
       check(user.role === "admin", 403, "Administrator permission required");
+    if (path[0] === "bot-policy" && path.length === 1) {
+      setHeader(event, "Cache-Control", "no-store");
+      if (method === "GET") return await getBotPolicy(store);
+      if (method === "POST") {
+        const saved = await saveBotPolicy(store, a);
+        engine.emit({ type: "bot_policy_changed" });
+        return saved;
+      }
+      check(false, 405, "Method not allowed");
+    }
     if (path[0] === "admin") {
       if (path[1] === "drain" && path.length === 2) {
         check(method === "POST", 405, "POST required");
@@ -695,7 +741,7 @@ export default defineEventHandler(async (event) => {
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
-        return await sessionRecord(engine, session, getRequestURL(event).searchParams, false);
+        return await sessionRecord(engine, session, getRequestURL(event).searchParams, false, user);
       }
       const query = getRequestURL(event).searchParams;
       const paged = query.has("limit") || query.has("offset") || query.get("paged") === "1";
@@ -846,8 +892,16 @@ export default defineEventHandler(async (event) => {
         }
         if (method === "POST") {
           check(user.role !== "viewer", 403, "Execution permission required");
-          return await engine.employee.create(a, user.id);
+          const created = await engine.employee.create(a, user.id, { actor: user, mode: "create" });
+          engine.emit({ type: "bot_policy_changed", targetUser: user.id });
+          return created;
         }
+      }
+      if (path[1] === "copy-targets" && path.length === 2) {
+        check(method === "GET", 405, "GET required");
+        check(user.role !== "viewer", 403, "只读账号不能复制热心市民");
+        setHeader(event, "Cache-Control", "no-store");
+        return { users: await listCopyTargets(store) };
       }
       const employee = (await engine.employee.all()).find((employee) => employee.employeeId === path[1]);
       // Group members see each other's employee avatars.
@@ -858,6 +912,20 @@ export default defineEventHandler(async (event) => {
       // Marking the chat read is reading: read-only accounts may do it.
       if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") return { seq: profile.chatSession ? await store.markRead(user.id, profile.chatSession) : 0 };
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
+      if (path[2] === "copy" && path.length === 3 && method === "POST") {
+        check(typeof a.targetUserId === "string" && a.targetUserId.trim().length > 0, 400, "targetUserId required");
+        const result = await engine.copyEmployee(user, employee.employeeId, {
+          targetUserId: a.targetUserId.trim(),
+          name: typeof a.name === "string" ? a.name : undefined,
+          includeSkills: typeof a.includeSkills === "boolean" ? a.includeSkills : undefined,
+          includeMcp: typeof a.includeMcp === "boolean" ? a.includeMcp : undefined,
+          includeMcpSecrets: typeof a.includeMcpSecrets === "boolean" ? a.includeMcpSecrets : undefined,
+          includeMemories: typeof a.includeMemories === "boolean" ? a.includeMemories : undefined,
+          bypassQuota: typeof a.bypassQuota === "boolean" ? a.bypassQuota : undefined,
+        });
+        engine.emit({ type: "bot_policy_changed", targetUser: result.employee.ownerId });
+        return result;
+      }
       if (["capabilities", "skills", "mcp"].includes(path[2]))
         return await employeeCapabilities(employee, user, method, path.slice(2), a, {
           origin: publicOrigin(event),
@@ -999,6 +1067,7 @@ export default defineEventHandler(async (event) => {
           const live = app().employeeLives.get(employee.employeeId);
           if (live) { await live.close(); app().employeeLives.delete(employee.employeeId); }
         });
+        if (profile.ownerId) engine.emit({ type: "bot_policy_changed", targetUser: profile.ownerId });
         return { ok: true };
       }
       if (path[2] === "reset" && path.length === 3 && method === "POST") {
@@ -1031,8 +1100,20 @@ export default defineEventHandler(async (event) => {
           ),
         ];
         const taskStatus = referencedTaskIds.length ? await employee.taskStatusMap(referencedTaskIds) : {};
-        const messages = fullExport ? history.messages : history.messages.map(slimMessage);
-        return { session: fullExport ? session : slimSession(session), ...history, messages, taskStatus, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
+        const isAdmin = user.role === "admin";
+        const rawMessages = fullExport ? history.messages : history.messages.map(slimMessage);
+        const messages = isAdmin
+          ? rawMessages
+          : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
+        const outSession = fullExport ? session : slimSession(session);
+        return {
+          session: isAdmin ? outSession : redactSessionForViewer(outSession, false, user.id),
+          ...history,
+          messages,
+          taskStatus,
+          running: engine.active.has(session.id),
+          ...(moodWeather ? { moodWeather } : {}),
+        };
       }
       if (path[2] === "messages" && method === "POST") {
         check(a.clientMessageId === undefined || (typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId)), 400, "Invalid message ID");
@@ -1340,6 +1421,36 @@ export default defineEventHandler(async (event) => {
       }
       check(false, 404, "Workspace route not found");
     }
+    if (path[0] === "me" && path[1] === "config" && path.length === 2) {
+      check(user.role !== "viewer", 403, "只读账号不能管理个人模型配置");
+      setHeader(event, "Cache-Control", "no-store");
+      if (method === "GET") return await engine.userConfigView(user.id);
+      if (method === "POST") return await engine.saveUserConfig(user.id, a);
+      check(false, 405, "Method not allowed");
+    }
+    if (path[0] === "me" && path[1] === "providers") {
+      check(user.role !== "viewer", 403, "只读账号不能管理个人服务商");
+      setHeader(event, "Cache-Control", "no-store");
+      if (path[2] === "discover" && path.length === 3 && method === "POST") {
+        check(
+          a.provider &&
+            typeof a.id === "string" &&
+            /^[a-zA-Z0-9_.-]{1,80}$/.test(a.id),
+          400,
+          "服务商信息无效",
+        );
+        const prepared = await prepareUserProviderForDiscover(store, user.id, a.id, a.provider);
+        const p = await engine.catalog.provider(prepared, { model: "", provider: {} }, { scope: "user", userId: user.id });
+        const fetched = await engine.catalog.models(p, true, { scope: "user", userId: user.id });
+        const models = { ...fetched.models, ...modelEntries(p.models) };
+        return { models };
+      }
+      if (path[2] === "models" && path.length === 3 && method === "GET") {
+        const force = getRequestURL(event).searchParams.get("force") === "true";
+        return await listUserCatalogModels(store, engine.catalog, user.id, force);
+      }
+      check(false, 404, "Personal provider route not found");
+    }
     if (path[0] === "me" && path[1] === "external-mcp")
       return await externalMcpApi(engine, user, method, path.slice(2), a, publicOrigin(event));
     if (path[0] === "me" && path[1] === "triggers")
@@ -1350,7 +1461,7 @@ export default defineEventHandler(async (event) => {
       if (method === "GET" && path.length === 2) return { entries: await vault.list() };
       if (method === "POST" && path.length === 2) {
         if (a.employees !== undefined) {
-          assert(Array.isArray(a.employees) && a.employees.length <= 50 && a.employees.every((value) => typeof value === "string" && value), "employees 必须是热心市民 ID 数组");
+          assert(Array.isArray(a.employees) && a.employees.length <= 500 && a.employees.every((value) => typeof value === "string" && value), "employees 必须是热心市民 ID 数组");
           const mine = new Set((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map((employee) => employee.employeeId));
           assert((a.employees as string[]).every((value) => mine.has(value)), "只能选择你名下的热心市民");
         }
@@ -1385,7 +1496,23 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "sessions") {
       if (path.length === 1 && method === "POST") {
         assert(!a.model || typeof a.model === "string", "Invalid model");
-        if (a.model) await engine.catalog.resolve(await engine.config(), a.model);
+        if (a.model) {
+          if (user.role === "admin") {
+            await engine.catalog.resolve(await engine.systemConfig(), a.model);
+          } else {
+            check(
+              isUserScopedSelection(a.model),
+              400,
+              "只能显式指定自己的个人模型，留空将按场景配置自动选择",
+            );
+            const rawUserCfg = await getUserConfig(store, user.id);
+            const unsealed = await unsealUserProviders(store, user.id, rawUserCfg.provider);
+            await engine.catalog.resolve(
+              { model: "", provider: {}, _userId: user.id, _userProviders: unsealed },
+              a.model,
+            );
+          }
+        }
         assert(a.clientId === undefined || (typeof a.clientId === "string" && /^[a-f0-9-]{32,36}$/.test(a.clientId)), "Invalid client ID");
         // 网站不再提供服务端/客户端切换；未指定时普通会话在服务端创建。显式 localAgent 仅供兼容接口。
         const localAgent = a.localAgent === true,
@@ -1393,7 +1520,7 @@ export default defineEventHandler(async (event) => {
         assert(!localAgent || agent, "客户端未连接或存在多个客户端，请选择在线执行客户端");
         // 浏览器位置与执行位置解耦：显式要求本机执行的兼容会话，默认也用这台客户端的浏览器。
         const localBrowser = !!agent && (agent.browser || "local") !== "cloud";
-        return await store.newSession({
+        const created = await store.newSession({
                   cwd: localAgent ? agent!.cwd : a.cwd,
                   localAgent,
                   ...(localBrowser ? { localBrowser, browserClientId: agent!.clientId } : {}),
@@ -1405,6 +1532,7 @@ export default defineEventHandler(async (event) => {
                   title: a.title,
                   readOnly: a.readOnly === true,
                 });
+        return redactSessionForViewer(created, user.role === "admin", user.id);
       }
       const key = path[1],
         session = await auth.session(user, key, method !== "GET");
@@ -1414,7 +1542,7 @@ export default defineEventHandler(async (event) => {
         check(false, 404, "Private sessions cannot be shared");
 
       if (path.length === 2 && method === "GET")
-        return await sessionRecord(engine, session, getRequestURL(event).searchParams, !session.taskId && !session.agentChild && !session.phaseRole && auth.canWrite(user, session));
+        return await sessionRecord(engine, session, getRequestURL(event).searchParams, !session.taskId && !session.agentChild && !session.phaseRole && auth.canWrite(user, session), user);
       if (path[2] === "delete" && path.length === 3 && method === "POST") {
         const family = await store.sessionFamily(key);
         assert(
@@ -1431,7 +1559,7 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "execution" && method === "POST")
         return await engine.switchExecution(key, a.localAgent, a.clientId, user.id);
       if (path[2] === "stage" && method === "POST")
-        return await store.stage(key, a.inheritModel === true);
+        return redactSessionForViewer(await store.stage(key, a.inheritModel === true), user.role === "admin", user.id);
       if (path[2] === "cancel" && method === "POST") {
         assert(!session.taskId, "Use employee controls to stop tasks");
         await engine.fire.pause(key);
@@ -1492,24 +1620,28 @@ export default defineEventHandler(async (event) => {
           !engine.active.has(key),
           "Wait until the session stops before forking",
         );
-        return await store.fork(key);
+        return redactSessionForViewer(await store.fork(key), user.role === "admin", user.id);
       }
     }
     if (path[0] === "usage" && method === "GET") {
       const query = getRequestURL(event).searchParams;
+      const isAdmin = user.role === "admin";
       const requested = query.get("userId") || undefined;
-      const userId = user.role === "admin" ? requested : user.id;
-      if (user.role !== "admin") check(!requested || requested === user.id, 403, "只能查看自己的用量");
+      const userId = isAdmin ? requested : user.id;
+      if (!isAdmin) check(!requested || requested === user.id, 403, "只能查看自己的用量");
+      const rawScope = (query.get("providerScope") || "").trim();
+      check(!rawScope || rawScope === "all" || rawScope === "system" || rawScope === "user", 400, "Invalid providerScope");
+      const providerScope = rawScope === "system" || rawScope === "user" ? rawScope : undefined;
       const from = query.get("from") ? Number(query.get("from")) : undefined;
       const to = query.get("to") ? Number(query.get("to")) : undefined;
       const [summary, tasks] = await Promise.all([
-        store.tokenUsageSummary({ userId, from, to }),
-        store.tokenUsageTasks({ userId, from, to, page: Number(query.get("page")) || 1 }),
+        store.tokenUsageSummary({ userId, from, to, providerScope, includeScopeBreakdown: true }),
+        store.tokenUsageTasks({ userId, from, to, providerScope, page: Number(query.get("page")) || 1, includeProviderScopes: !isAdmin }),
       ]);
       // The filter lists account names, not opaque ids; only administrators may see other accounts at all.
       const neededUserIds = [...new Set([
         user.id,
-        ...(user.role === "admin" ? summary.users : []),
+        ...(isAdmin ? summary.users : []),
         ...tasks.tasks.map((row) => row.user),
       ].filter(Boolean))];
       const employeeIds = [...new Set(tasks.tasks.map((row) => row.employee).filter(Boolean))];
@@ -1524,24 +1656,45 @@ export default defineEventHandler(async (event) => {
       ]);
       const names = new Map(userRows.map((row) => [String(row.id), String(row.username)]));
       const employees = new Map<string, string>(employeeEntries);
+      const MASKED_COST = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingUsage: 0 };
       const rows = tasks.tasks.map((row) => {
-        const linkedTask = row.task ? tasksById.get(row.task)?.task : undefined;
+        const { hasSystemScope, hasUserScope: _hasUserScope, ...cleanRow } = row as typeof row & {
+          hasSystemScope?: boolean;
+          hasUserScope?: boolean;
+        };
+        const linkedTask = cleanRow.task ? tasksById.get(cleanRow.task)?.task : undefined;
         return {
-          ...row,
-          userName: names.get(row.user) || row.user,
-          employeeName: employees.get(row.employee) || "",
-          text: row.task === LEGACY_THOUGHTS_USAGE_TASK
+          ...cleanRow,
+          cost: !isAdmin && hasSystemScope ? { ...MASKED_COST } : cleanRow.cost,
+          userName: names.get(cleanRow.user) || cleanRow.user,
+          employeeName: employees.get(cleanRow.employee) || "",
+          text: cleanRow.task === LEGACY_THOUGHTS_USAGE_TASK
             ? "思绪（历史）"
             : String(linkedTask?.text || "").slice(0, 200),
           ...(linkedTask?.scheduleTemplateId ? { scheduleTemplateId: linkedTask.scheduleTemplateId } : {}),
           ...(typeof linkedTask?.runSeq === "number" ? { runSeq: linkedTask.runSeq } : {}),
         };
       });
+      const byProviderScope = summary.byProviderScope
+        ? (isAdmin
+            ? summary.byProviderScope
+            : {
+                system: { ...summary.byProviderScope.system, cost: { ...MASKED_COST } },
+                user: summary.byProviderScope.user,
+              })
+        : undefined;
+      const topCost = isAdmin
+        ? summary.cost
+        : providerScope === "system"
+          ? { ...MASKED_COST }
+          : (summary.byProviderScope?.user?.cost ? { ...summary.byProviderScope.user.cost } : { ...MASKED_COST });
       return {
         ...summary,
-        users: (user.role === "admin" ? summary.users : [user.id]).map((id) => ({ id, name: names.get(id) || id })),
+        cost: topCost,
+        ...(byProviderScope ? { byProviderScope } : {}),
+        users: (isAdmin ? summary.users : [user.id]).map((id) => ({ id, name: names.get(id) || id })),
         taskPage: { tasks: rows, total: tasks.total, page: tasks.page, pageSize: tasks.pageSize },
-        self: user.id, admin: user.role === "admin",
+        self: user.id, admin: isAdmin,
       };
     }
     if (path[0] === "config" && path.length === 1 && method === "POST")
@@ -1555,9 +1708,10 @@ export default defineEventHandler(async (event) => {
           400,
           "服务商信息无效",
         );
+        const sysCfg = await engine.systemConfig();
         const raw = structuredClone(a.provider);
-        mergeSecrets(raw, (await engine.config()).provider?.[a.id]);
-        const p = await engine.catalog.provider(raw, await engine.config()),
+        mergeSecrets(raw, sysCfg.provider?.[a.id]);
+        const p = await engine.catalog.provider(raw, sysCfg),
           fetched = await engine.catalog.models(p, true),
           models = { ...fetched.models, ...modelEntries(p.models) };
         return { models };
@@ -1573,7 +1727,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[1] === "models")
         return await engine.catalog.list(
-          await engine.config(),
+          await engine.systemConfig(),
           a.force === true ||
             getRequestURL(event).searchParams.get("force") === "true",
         );
@@ -1607,7 +1761,7 @@ export default defineEventHandler(async (event) => {
         throw Error("Unknown subscription action");
       }
       if (path[1] === "import" && method === "POST") {
-        const cfg = await engine.config(),
+        const cfg = await engine.systemConfig(),
           key = a.id || a.source;
         assert(
           [
@@ -1730,6 +1884,13 @@ export default defineEventHandler(async (event) => {
       statusMessage: "API route not found",
     });
   } catch (e: any) {
+    if (e instanceof BotLimitError || e instanceof CopyEmployeeError) {
+      throw createError({
+        statusCode: e.statusCode,
+        statusMessage: String(e.message || "").slice(0, 1000),
+        data: e.data,
+      });
+    }
     if (e.statusCode) throw e;
     throw createError({
       statusCode: 400,
@@ -1837,7 +1998,12 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
             if (found && found.employee === employee.employeeId) task.status = found.task.status;
           }
       }
-      return { thread, title: profile.name, avatar: profile.avatar || "", running: engine.active.has(session.id), readSeq, ...page, messages: (page.messages || []).map(slimMessage) };
+      const isAdmin = user.role === "admin";
+      const rawMessages = (page.messages || []).map(slimMessage);
+      const messages = isAdmin
+        ? rawMessages
+        : rawMessages.map((m) => redactMessageForViewer(m, false, { ownerId: profile.ownerId, viewerId: user.id }));
+      return { thread, title: profile.name, avatar: profile.avatar || "", running: engine.active.has(session.id), readSeq, ...page, messages };
     }
     const group = await engine.groups.mine(user, id);
     if (receiptFor !== undefined) return receipt(group.session, receiptFor);
@@ -1851,7 +2017,20 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       ...(view.employees || []).map((p) => ["employee:" + p.id, { avatar: p.avatar || "" }]),
       ...(view.users || []).map((p) => ["user:" + p.id, { avatar: p.avatar || "" }]),
     ]);
-    return { thread, title: group.name, authors, running: Object.values(group.memberSessions || {}).some((s) => engine.active.has(String(s))), readSeq, ...page, messages: (page.messages || []).map(slimMessage) };
+    const isAdmin = user.role === "admin";
+    const employeeOwners = new Map((view.employees || []).map((p) => [p.id, p.ownerId]));
+    const rawGroupMessages = (page.messages || []).map(slimMessage);
+    const messages = isAdmin
+      ? rawGroupMessages
+      : rawGroupMessages.map((m) => {
+          const ownerId = m?.author?.kind === "employee"
+            ? (employeeOwners.get(m.author.id) ?? "__unknown__")
+            : m?.author?.kind === "user"
+              ? m.author.id
+              : undefined;
+          return redactMessageForViewer(m, false, { ownerId, viewerId: user.id });
+        });
+    return { thread, title: group.name, authors, running: Object.values(group.memberSessions || {}).some((s) => engine.active.has(String(s))), readSeq, ...page, messages };
   }
   if (op === "read") {
     assert(a.through === undefined || Number.isSafeInteger(a.through) && a.through >= 0, "Invalid read cursor");
@@ -2064,7 +2243,19 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
         groups.view(group, user),
         groups.taskInfo(group, page.messages),
       ]);
-      const messages = fullExport ? page.messages : page.messages.map(slimMessage);
+      const isAdmin = user.role === "admin";
+      const employeeOwners = new Map((view.employees || []).map((p) => [p.id, p.ownerId]));
+      const rawMessages = fullExport ? page.messages : page.messages.map(slimMessage);
+      const messages = isAdmin
+        ? rawMessages
+        : rawMessages.map((m) => {
+            const ownerId = m?.author?.kind === "employee"
+              ? (employeeOwners.get(m.author.id) ?? "__unknown__")
+              : m?.author?.kind === "user"
+                ? m.author.id
+                : undefined;
+            return redactMessageForViewer(m, false, { ownerId, viewerId: user.id });
+          });
       return { ...page, messages, group: view, taskStatus, taskMeta };
     }
     if (method === "POST") {

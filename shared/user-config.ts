@@ -1,0 +1,103 @@
+export type ProviderScope = "system" | "user";
+
+export type SceneKey = "lightweight" | "coding" | "computer" | "ui_polish";
+
+export type UserSceneMode = "inherit" | "override";
+
+export type SceneModelRow = string | { model: string; allowSpawn?: boolean };
+
+export const OPAQUE_ADMIN_MODEL_LABEL = "管理员配置";
+export const OPAQUE_OTHER_USER_MODEL_LABEL = "个人配置";
+export const USER_MODEL_PREFIX = "user:";
+
+export const PERSONAL_BLOCKED_PRESETS = [
+  "local-codex",
+  "local-claude-code",
+  "codebuddy",
+  "workbuddy",
+  "devin",
+  "server-support",
+] as const;
+
+export const PERSONAL_ALLOWED_PROTOCOLS = [
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+] as const;
+
+export const USER_SCENE_KEYS: readonly SceneKey[] = [
+  "lightweight",
+  "coding",
+  "computer",
+  "ui_polish",
+] as const;
+
+export type UserSceneConfig = {
+  mode: UserSceneMode;
+  models?: SceneModelRow[];
+};
+
+export type UserConfig = {
+  version: 1;
+  reuseAdmin: boolean;
+  provider: Record<string, Record<string, any>>;
+  scenes: Partial<Record<SceneKey, UserSceneConfig>>;
+  updatedAt?: number;
+};
+
+export type AdminSceneReady = Record<SceneKey, boolean>;
+
+export type UserConfigView = {
+  reuseAdmin: boolean;
+  provider: Record<string, Record<string, any>>;
+  scenes: Record<SceneKey, { mode: UserSceneMode; models: SceneModelRow[] }>;
+  adminSceneReady: AdminSceneReady;
+};
+
+const BLOCKED_PRESET_SET = new Set<string>(PERSONAL_BLOCKED_PRESETS);
+const ALLOWED_PROTOCOL_SET = new Set<string>(PERSONAL_ALLOWED_PROTOCOLS);
+
+export function isUserScopedSelection(sel?: string | null): boolean {
+  return typeof sel === "string" && sel.startsWith(USER_MODEL_PREFIX);
+}
+
+export function isAdminScopedSelection(sel?: string | null): boolean {
+  return (
+    typeof sel === "string" &&
+    sel.length > 0 &&
+    !sel.startsWith(USER_MODEL_PREFIX) &&
+    !sel.startsWith("cli/") &&
+    sel !== OPAQUE_ADMIN_MODEL_LABEL &&
+    sel !== OPAQUE_OTHER_USER_MODEL_LABEL
+  );
+}
+
+export function stripUserPrefix(sel: string): string {
+  return sel.startsWith(USER_MODEL_PREFIX) ? sel.slice(USER_MODEL_PREFIX.length) : sel;
+}
+
+export function toUserScopedSelection(
+  providerId: string,
+  modelId: string,
+  variant?: string,
+): string {
+  const cleanProvider = stripUserPrefix(providerId);
+  return `${USER_MODEL_PREFIX}${cleanProvider}/${modelId}${variant ? `/variant/${variant}` : ""}`;
+}
+
+export function isPersonalBlockedPreset(preset?: string | null): boolean {
+  return typeof preset === "string" && BLOCKED_PRESET_SET.has(preset);
+}
+
+export function isPersonalAllowedProtocol(api?: string | null): boolean {
+  return typeof api === "string" && ALLOWED_PROTOCOL_SET.has(api);
+}
+
+export function defaultUserConfig(): UserConfig {
+  return {
+    version: 1,
+    reuseAdmin: true,
+    provider: {},
+    scenes: {},
+  };
+}

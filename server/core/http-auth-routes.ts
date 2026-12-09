@@ -1,6 +1,13 @@
-import { type H3Event, getCookie } from "h3";
+import { type H3Event, getCookie, getRequestURL } from "h3";
 import { app } from "./application";
 import { check, type Principal } from "./auth";
+import {
+  evaluateBotCreation,
+  getBotCreationSnapshot,
+  getBotPolicy,
+  parseUserBotLimitsPatch,
+} from "./bot-policy";
+import { dbToCanCreateOverride } from "../../shared/bot-policy";
 import {
   COOKIE,
   setLogin,
@@ -71,12 +78,135 @@ export async function authRoute(event: H3Event, path: string[]) {
     }
     const p = principal(event);
     check(p.user.role === "admin", 403, "Administrator permission required");
-    if (event.method === "GET" && path.length === 1)
-      return { users: await auth.users() };
+    const { store, engine } = app();
+    if (event.method === "GET" && path.length === 1) {
+      const [users, botPolicy, limitsByUser, allMeta] = await Promise.all([
+        auth.users(),
+        getBotPolicy(store),
+        store.listAllUserBotLimits(),
+        store.listEmployeeMeta(),
+      ]);
+      const countByUser = new Map<string, number>();
+      for (const row of allMeta) {
+        countByUser.set(row.ownerId, (countByUser.get(row.ownerId) || 0) + 1);
+      }
+      const globalUsed = allMeta.length;
+      return {
+        botPolicy,
+        users: users.map((u) => {
+          const limits = limitsByUser.get(u.id);
+          const botCount = countByUser.get(u.id) || 0;
+          const snap = evaluateBotCreation(u, botPolicy, limits, botCount, globalUsed);
+          return {
+            ...u,
+            botCount,
+            canCreateBotOverride: dbToCanCreateOverride(limits?.canCreateBot ?? null),
+            maxBotsOverride: limits?.maxBots ?? null,
+            effectiveCanCreateBot: snap.canCreate,
+            effectiveMaxBots: snap.limit,
+          };
+        }),
+      };
+    }
     if (event.method === "POST" && path.length === 1)
       return { user: await auth.add(await bodyJSON(event, 4096)) };
     if (event.method === "POST" && path.length === 3 && path[2] === "update")
       return { user: await auth.update(path[1], await bodyJSON(event, 4096)) };
+    if (event.method === "POST" && path.length === 3 && path[2] === "bot-limits") {
+      const targetId = decodeURIComponent(path[1]);
+      const targetUser = await auth.user(targetId);
+      check(targetUser, 404, "User not found");
+      const patch = parseUserBotLimitsPatch(await bodyJSON(event, 4096));
+      const saved = await store.upsertUserBotLimits(targetId, patch);
+      // Do NOT revoke targetUser's web sessions — bot-limit changes apply immediately via SSE/DB without kicking out active users.
+      engine.emit({ type: "bot_policy_changed", targetUser: targetId });
+      const botCreation = await getBotCreationSnapshot(store, targetUser);
+      return {
+        userId: targetId,
+        canCreateBotOverride: dbToCanCreateOverride(saved.canCreateBot),
+        maxBotsOverride: saved.maxBots,
+        effectiveCanCreateBot: botCreation.canCreate,
+        effectiveMaxBots: botCreation.limit,
+        botCreation,
+      };
+    }
+    if (event.method === "GET" && path.length === 3 && path[2] === "employees") {
+      const targetId = decodeURIComponent(path[1]);
+      const targetUser = await auth.user(targetId);
+      check(targetUser, 404, "User not found");
+      const metaRows = await store.listEmployeeMeta(targetId);
+      const employeeIds = metaRows.map((row) => row.id);
+      const [countsByEmployee, allEmployees] = await Promise.all([
+        store.employeeTaskCountsByEmployees(employeeIds),
+        engine.employee.all(),
+      ]);
+      const loaded = new Map(allEmployees.map((emp) => [emp.employeeId, emp]));
+      const employees = await Promise.all(
+        metaRows.map(async (row) => {
+          const emp = loaded.get(row.id);
+          let sleeping = false;
+          if (emp && !emp.deleting) {
+            try {
+              sleeping = Boolean((await emp.profile()).sleeping);
+            } catch {}
+          }
+          const counts = countsByEmployee.get(row.id) || {
+            activeTasks: 0,
+            runningTasks: 0,
+            inProgressTasks: 0,
+            attentionTasks: 0,
+            waitingTasks: 0,
+          };
+          return {
+            id: row.id,
+            name: row.name,
+            ownerId: row.ownerId,
+            createdAt: row.createdAt,
+            sleeping,
+            activeTasks: counts.activeTasks,
+          };
+        }),
+      );
+      return { userId: targetId, employees };
+    }
+    if (
+      event.method === "POST" &&
+      path.length === 5 &&
+      path[2] === "employees" &&
+      path[4] === "delete"
+    ) {
+      const targetId = decodeURIComponent(path[1]);
+      const empId = decodeURIComponent(path[3]);
+      check(
+        getRequestURL(event).searchParams.get("confirmed") === "true",
+        400,
+        "请确认永久删除这位热心市民",
+      );
+      const targetUser = await auth.user(targetId);
+      check(targetUser, 404, "User not found");
+      const employee = (await engine.employee.all()).find(
+        (item) => item.employeeId === empId,
+      );
+      check(employee, 404, "Employee not found");
+      check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
+      const profile = await employee.profile();
+      check(profile.ownerId === targetId, 404, "Employee not found");
+      check(
+        !employee.busy.size &&
+          !(profile.chatSession && engine.active.has(profile.chatSession)),
+        409,
+        "请先停止这位热心市民的任务和当前对话，再删除",
+      );
+      await engine.removeEmployee(employee.employeeId, async () => {
+        const live = app().employeeLives.get(employee.employeeId);
+        if (live) {
+          await live.close();
+          app().employeeLives.delete(employee.employeeId);
+        }
+      });
+      engine.emit({ type: "bot_policy_changed", targetUser: targetId });
+      return { ok: true, id: employee.employeeId, userId: targetId };
+    }
     check(false, 404, "User management route not found");
   } catch (error) {
     httpError(error);

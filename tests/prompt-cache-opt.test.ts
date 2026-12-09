@@ -565,6 +565,7 @@ test("C6.2 & C6.3: polaris and narrator emit consistent prompt_cache_key; one-sh
   let openCalls = 0;
   const narratorEngine: any = {
     config: async () => ({ scenes: { lightweight: ["p/m"] } }),
+    configForUser: async () => ({ scenes: { lightweight: ["p/m"] } }),
     catalog: {
       resolve: async () => resolveModel({ model: "p/m", provider: { p: { api: "openai-completions", baseURL: "https://x.test", models: { m: { limit: { context: 128000, output: 8192 } } } } } }),
     },

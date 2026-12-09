@@ -256,7 +256,7 @@ export type SessionExportOptions = {
  * Guarantees sub-second TTFB, constant memory regardless of session size, and zero full-body JSON.stringify.
  */
 export function createSessionExportStream(
-  engine: Pick<Engine, "store" | "active" | "fire" | "config">,
+  engine: Pick<Engine, "store" | "active" | "fire" | "config"> & { systemConfig?: () => Promise<any> },
   session: Session,
   options: SessionExportOptions = {},
 ): { stream: Readable; gzip: boolean; abort: () => void } {
@@ -318,7 +318,7 @@ export function createSessionExportStream(
       let metaChunk = `,"folds":${JSON.stringify(folds)},"fire":${JSON.stringify(fire ?? null)}`;
 
       if (messageCount <= contextMaxMessages) {
-        const mode = resolveContextMode(await engine.config());
+        const mode = resolveContextMode(await (engine.systemConfig ? engine.systemConfig() : engine.config()));
         const context = await (await Context.open(store, key, mode)).status();
         if (isAborted()) return;
         metaChunk += `,"context":${JSON.stringify(context)}`;

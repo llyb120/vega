@@ -29,6 +29,7 @@ const props = defineProps({
   pages: { type: Array, default: () => [] },
   isAdmin: Boolean,
   canExecute: { type: Boolean, default: true },
+  canCreateBot: { type: Boolean, default: undefined },
   selectedEmployeeId: String,
   selectedGroupId: String,
   currentView: String,
@@ -65,9 +66,14 @@ const defaultPages = computed(() => {
     { id: "chat", label: "普通对话", subtitle: "打开独立对话会话", icon: "chat", keywords: "chat session duihua" },
     { id: "settings", label: "设置", subtitle: "偏好、凭据、MCP 与触发器设置", icon: "settings", keywords: "settings config shezhi" },
   ];
-  if (props.canExecute) {
+  const allowCreateBot = props.canCreateBot !== undefined ? props.canCreateBot : props.canExecute;
+  if (allowCreateBot) {
     list.push(
       { id: "create-employee", label: "新建热心市民", subtitle: "召唤一位新的热心市民", icon: "plus", keywords: "new create employee summon xinjian" },
+    );
+  }
+  if (props.canExecute) {
+    list.push(
       { id: "create-group", label: "发起群聊", subtitle: "拉起多成员与热心市民协作群", icon: "users", keywords: "new group chat qunliao" },
     );
   }

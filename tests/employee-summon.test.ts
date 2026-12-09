@@ -112,6 +112,11 @@ test("createEmployee triggers the summon overlay and finishSummon optionally ope
     selectedEmployee: ref(""),
     employee: ref({ id: "", canManage: true }),
     employeeTab: ref("chat"),
+    employeeError: ref(""),
+    error: ref(""),
+    botCreation: ref(null),
+    background: () => {},
+    bootstrapSoon: () => {},
     attempt: async (fn: () => Promise<void>) => await fn(),
     api: async () => ({ id: "e-new", name: "研发搭档", avatar: "pixel:coder:blue", instruction: "先读代码再改" }),
     chooseEmployee: async (id: string) => {

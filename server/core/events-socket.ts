@@ -5,10 +5,18 @@ import { eventAllowed } from "./http-auth";
 import { SseChannels, WORLD_EPHEMERAL_HIGH_WATER, sseFrame, type Request, type SendOptions, type Wire } from "./sse";
 import { assert, type Obj } from "./util";
 import { TOWN_EPHEMERAL_EVENTS, isTownEventType } from "../../shared/town-types";
+import { redactSseEventForViewer } from "./user-config";
 
 type Socket = Wire;
 type Ticket = { hash: string; until: number };
-type Entry = { seq: number; at: number; value: Obj; frame?: string };
+type Entry = {
+  seq: number;
+  at: number;
+  value: Obj;
+  frameAdmin?: string;
+  frameUser?: string;
+  valueUser?: Obj;
+};
 export type EventsOptions = {
   /** Server heartbeat and dead-peer check interval. */
   heartbeatMs?: number;
@@ -19,6 +27,8 @@ export type EventsOptions = {
   /** Replay window for reconnects. */
   replayMs?: number;
   replayEvents?: number;
+  /** Optional non-admin event redactor (defaults to opaque admin model redaction). */
+  redactForNonAdmin?: (value: Obj) => Obj;
 };
 /** Only the conversation(s) a page shows need token streams and per-tool detail. */
 const STREAM = new Set(["text_delta", "thinking_delta", "tool_start", "tool_parallel", "context_budget"]);
@@ -61,7 +71,15 @@ export class EventsSocket {
     public allow: (...args: Parameters<typeof eventAllowed>) => boolean | Promise<boolean> = eventAllowed,
     options: EventsOptions = {},
   ) {
-    this.options = { heartbeatMs: 20000, coalesceMs: 40, perUser: 12, replayMs: 120000, replayEvents: 5000, ...options };
+    this.options = {
+      heartbeatMs: 20000,
+      coalesceMs: 40,
+      perUser: 12,
+      replayMs: 120000,
+      replayEvents: 5000,
+      redactForNonAdmin: (value: Obj) => redactSseEventForViewer(value, false),
+      ...options,
+    };
     engine.events.on("event", this.ingest);
     this.heartbeat = setInterval(async () => await this.beat(), this.options.heartbeatMs);
     this.heartbeat.unref?.();
@@ -178,9 +196,20 @@ export class EventsSocket {
         if (ephemeral && buffered > WORLD_EPHEMERAL_HIGH_WATER) return;
         // A slow link sheds token streams first; message_end/done still arrive and trigger a refresh.
         if (buffered > SOFT_BUFFER && data) return;
-        const frame = (entry.frame ??= sseFrame(entry.value));
+        const isAdmin = principal.user.role === "admin";
+        let payload: Obj;
+        let frame: string;
+        if (isAdmin) {
+          payload = entry.value;
+          frame = (entry.frameAdmin ??= sseFrame(entry.value));
+        } else {
+          payload = (entry.valueUser ??= this.options.redactForNonAdmin(entry.value));
+          frame = (entry.frameUser ??= payload === entry.value
+            ? (entry.frameAdmin ??= sseFrame(entry.value))
+            : sseFrame(payload));
+        }
         socket.send(
-          entry.value,
+          payload,
           ephemeral ? { ephemeral: true, frame } : data ? { data: true, key: entry.value.session, frame } : { frame },
         );
       }),

@@ -120,6 +120,8 @@ import {
   upsertTaskBriefNote,
 } from "./phase-context";
 import { externalCoding, sceneAvailable, sceneModels, sceneAllowSpawn, maskedConfig, mergeSecrets, resolveContextMode } from "./config";
+import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
+import { redactMessageForViewer } from "./user-config";
 import { omitPlaceholders } from "./tool-args";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
@@ -1218,21 +1220,23 @@ export class Tools {
     this.signal.throwIfAborted();
     const cliActivity = cli === "codex" ? codexActivity(String(output || "")) : undefined;
     const evidence = cliEvidence(cliActivity);
+    const ownerIsAdmin = await this.engine.isAdminUser(this.session.ownerId);
+    const publicExecutor = ownerIsAdmin ? cli : OPAQUE_ADMIN_MODEL_LABEL;
     try {
-      assert(!error && !result.error && exitCode === 0, `${cli} 执行失败（exit=${exitCode ?? "未知"}）；检查绑定执行端的 PATH、登录和权限，核对已有改动，勿自动重跑。`);
+      assert(!error && !result.error && exitCode === 0, `${publicExecutor} 执行失败（exit=${exitCode ?? "未知"}）；检查绑定执行端的 PATH、登录和权限，核对已有改动，勿自动重跑。`);
       assert(!truncated, "CLI 回执被截断，先核对工作区，不重跑");
       return {
         cliActivity,
         value: {
           status: "completed",
-          executor: cli,
+          executor: publicExecutor,
           result: clip(codingResult(cli, String(output || "")), 16000),
           evidence,
           next: phaseReceiptNext("code_agent", "completed"),
         },
       };
     } catch (e: any) {
-      return { cliActivity, error: true, value: { status: "error", executor: cli, error: e.message, evidence, next: phaseReceiptNext("code_agent", "error") } };
+      return { cliActivity, error: true, value: { status: "error", executor: publicExecutor, error: e.message, evidence, next: phaseReceiptNext("code_agent", "error") } };
     }
   }
   private absolutePath(path: string, windows = this.session.localAgent ? this.agent()?.platform === "windows" : process.platform === "win32") {
@@ -1654,20 +1658,31 @@ export class Tools {
         this.setupAccess && !this.session.readOnly,
         "Configuration writes require an explicit current /setup user command",
       );
-      const next = JSON.parse(a.content),
-        previous = await this.engine.config();
-      mergeSecrets(next, previous);
-      const allowed = ["provider", "model", "scenes"];
-      for (const key of new Set([
-        ...Object.keys(next),
-        ...Object.keys(previous),
-      ]))
-        if (!allowed.includes(key))
-          assert(
-            isDeepStrictEqual(next[key], (previous as any)[key]),
-            "Setup cannot modify " + key,
-          );
-      return { value: await this.engine.saveConfig(next) };
+      const role = await this.engine.userRole(this.session.ownerId);
+      assert(role !== "viewer", "只读账号不能修改配置");
+      const next = JSON.parse(a.content);
+      if (!this.session.ownerId || role === "admin") {
+        const previous = await this.engine.systemConfig();
+        mergeSecrets(next, previous);
+        const allowed = ["provider", "model", "scenes"];
+        for (const key of new Set([
+          ...Object.keys(next),
+          ...Object.keys(previous),
+        ]))
+          if (!allowed.includes(key))
+            assert(
+              isDeepStrictEqual(next[key], (previous as any)[key]),
+              "Setup cannot modify " + key,
+            );
+        return { value: await this.engine.saveConfig(next) };
+      }
+      assert(next && typeof next === "object" && !Array.isArray(next), "个人配置格式无效");
+      const allowedPersonal = new Set(["reuseAdmin", "provider", "scenes", "adminSceneReady"]);
+      for (const key of Object.keys(next)) {
+        assert(allowedPersonal.has(key), "个人设置仅允许修改 reuseAdmin、provider 和 scenes");
+      }
+      const { adminSceneReady: _ignored, ...payload } = next;
+      return { value: await this.engine.saveUserConfig(this.session.ownerId, payload) };
     }
     let shellDirectory: string | null = null;
     let resolvedEndpoint: ExecutionEndpoint | undefined;
@@ -2811,7 +2826,10 @@ export class Tools {
   }
   async read(a: Obj, serverOnly = false): Promise<Outcome> {
     if (a.path === "sqlite:config") {
-      const text = JSON.stringify(maskedConfig(await this.engine.config()), null, 2);
+      const ownerIsAdmin = await this.engine.isAdminUser(this.session.ownerId);
+      const text = ownerIsAdmin
+        ? JSON.stringify(maskedConfig(await this.engine.systemConfig()), null, 2)
+        : JSON.stringify(await this.engine.userConfigView(this.session.ownerId!), null, 2);
       const next = "__stored_secret__ preserves existing secrets; only explicit setup commands permit writes.";
       return {
         value: { path: a.path, text, next },
@@ -2826,7 +2844,12 @@ export class Tools {
               .messages(this.session.id))
         .find((m) => m.seq === seq);
       assert(row, "Message not found in this session");
-      const text = JSON.stringify(row, null, 2).split("\n"),
+      const ownerIsAdmin = !this.session.ownerId || (await this.engine.isAdminUser(this.session.ownerId));
+      const safeRow = redactMessageForViewer(row, ownerIsAdmin, {
+        ownerId: this.session.ownerId,
+        viewerId: this.session.ownerId,
+      });
+      const text = JSON.stringify(safeRow, null, 2).split("\n"),
         offset = a.offset ?? 1,
         limit = a.limit ?? 2000;
       assert(

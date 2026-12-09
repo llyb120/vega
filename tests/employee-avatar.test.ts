@@ -50,6 +50,7 @@ import {
 } from "../web/src/pixel-avatar.js";
 import { updateEmployeeAvatar } from "../server/core/employee-avatar";
 import { Employee, type EmployeeRuntime } from "../server/core/employee";
+import { saveBotPolicy } from "../server/core/bot-policy";
 import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 
@@ -394,7 +395,7 @@ test("new employees automatically get diverse unused pixel citizens without chan
     const legacy = await root.create({ name: "Legacy" }, "owner");
     await (await root.for(legacy.id)).update((state) => { state.avatar = ""; });
     const before = await Promise.all((await root.all()).map(async (employee) => await employee.state()));
-    const used = new Set(before.map((state) => {
+    const used = new Set(before.filter((state) => state.ownerId === "owner").map((state) => {
       const pixel = resolvePixelAvatar(state.avatar, state.id);
       return pixelAvatarPreset(pixel.role, pixel.color);
     }));
@@ -412,7 +413,11 @@ test("new employees automatically get diverse unused pixel citizens without chan
     const reopened = new Employee(store, root.vault, root.runtime);
     for (const state of created) assert.equal((await (await reopened.for(state.id)).state()).avatar, state.avatar);
     assert.equal((await (await reopened.for(selected.id)).state()).avatar, "pixel:doctor:teal");
-    await assert.rejects(async () => await root.create({ name: "Full" }, "owner"), /capacity/);
+    // Hardcoded 50-bot limit was replaced by configurable bot-policy globalMaxBots.
+    const extra = await root.create({ name: "FiftyFirst" }, "owner");
+    assert(parsePixelAvatar(extra.avatar));
+    await saveBotPolicy(store, { globalMaxBots: (await store.countEmployeeMeta()) });
+    await assert.rejects(async () => await root.create({ name: "Full" }, "owner"), /上限/);
   } finally { root.close(); await store.close(); }
 });
 

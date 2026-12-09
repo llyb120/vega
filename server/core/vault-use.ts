@@ -74,7 +74,7 @@ export async function verifyVaultUse(
   opts?: { attemptTimeoutMs?: number; totalBudgetMs?: number },
 ) {
   assert(typeof context.purpose === "string" && context.purpose.trim() && context.purpose.length <= 8000, "Vault purpose required (1–8000 characters)");
-  const config = await engine.config(), selections = sceneModels(config, "lightweight").filter(Boolean);
+  const config = await engine.configForUser(usage?.userId), selections = sceneModels(config, "lightweight").filter(Boolean);
   assert(selections.length > 0, "请先配置轻量模型，以核对密码本使用条件");
   const attemptTimeoutMs = Math.max(100, opts?.attemptTimeoutMs ?? VAULT_VERIFY_TIMEOUT_MS);
   const totalBudgetMs = Math.max(attemptTimeoutMs, opts?.totalBudgetMs ?? VAULT_VERIFY_TOTAL_BUDGET_MS);
@@ -102,7 +102,8 @@ export async function verifyVaultUse(
         undefined,
         undefined,
         false,
-        usage,
+        usage ? { ...usage, scene: "vault-use" } : undefined,
+        "vault-use",
       );
       break;
     } catch (error) {

@@ -1,12 +1,29 @@
 import type { Model } from "./config";
 import type { Session } from "./store";
 import { object, request, type Obj } from "./util";
+import { isUserScopedSelection, type ProviderScope } from "../../shared/user-config";
 
-export type UsageScope = { userId?: string; session?: string; employee?: string; task?: string };
-export const usageScope = (session: Session): UsageScope => ({ userId: session.ownerId, session: session.id, employee: session.employeeId, task: session.taskId });
+export type UsageScope = {
+  userId?: string;
+  teamId?: string;
+  session?: string;
+  employee?: string;
+  task?: string;
+  scene?: string;
+};
+export const usageScope = (session: Session): UsageScope => ({
+  userId: session.ownerId,
+  session: session.id,
+  employee: session.employeeId,
+  task: session.taskId,
+  scene: session.scene,
+});
 export type UsageCounts = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number; reasoningTokens?: number };
 export type RequestUsage = UsageScope & UsageCounts & {
   requestId: string; at: number; model: string; modelId: string;
+  provider?: string;
+  providerScope?: ProviderScope;
+  providerUserId?: string;
   status?: number; outcome: "completed" | "failed" | "interrupted";
   usageComplete: boolean; reportedNanos?: number;
 };
@@ -41,13 +58,13 @@ export function reportedCost(origin: string, usage: Obj) {
 /** One receipt per explicit inference request. Fallback POSTs replace a settled attempt, not a turn total. */
 export class RequestMeter {
   private active?: { requestId: string; at: number; modelId: string; raw: Obj; final: boolean; status?: number; origin?: string };
-  constructor(private model: Model, private scope?: UsageScope, private save?: UsageSink) {}
+  constructor(private model: Model, private scope?: UsageScope, private save?: UsageSink, private scene?: string) {}
 
   async send(url: string, init: RequestInit) {
     init.signal?.throwIfAborted();
     if (this.active) await this.finish("failed");
     init.signal?.throwIfAborted();
-    if (this.scope?.userId && this.save)
+    if ((this.scope?.userId || this.scope?.teamId) && this.save)
       this.active = { requestId: crypto.randomUUID(), at: Date.now(), modelId: this.model.id, raw: {}, final: false };
     const response = await request(url, init, 0);
     if (this.active) {
@@ -82,7 +99,26 @@ export class RequestMeter {
     const usageComplete = final && counts.input !== undefined && counts.output !== undefined &&
       counts.total === counts.input + counts.output + (counts.cacheRead || 0) + (counts.cacheWrite || 0);
     const reportedNanos = final ? reportedCost(origin || "", raw) : undefined;
-    try { await this.save?.({ ...this.scope, ...counts, requestId, at, model: this.model.selection, modelId, status, outcome, usageComplete, reportedNanos }); }
+    const providerScope: ProviderScope = this.model.providerScope ?? (isUserScopedSelection(this.model.selection) ? "user" : "system");
+    const effectiveScene = this.scene || this.scope?.scene;
+    try {
+      await this.save?.({
+        ...this.scope,
+        ...counts,
+        requestId,
+        at,
+        model: this.model.selection,
+        modelId,
+        provider: this.model.provider,
+        providerScope,
+        ...(this.model.providerUserId ? { providerUserId: this.model.providerUserId } : {}),
+        ...(effectiveScene ? { scene: effectiveScene } : {}),
+        status,
+        outcome,
+        usageComplete,
+        reportedNanos,
+      });
+    }
     catch {
       // Metering must not turn a finished model response into a retry (or hide the original error).
       console.error("[Vega] Failed to persist model request usage", requestId);

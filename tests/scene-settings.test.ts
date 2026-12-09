@@ -13,7 +13,10 @@ test("scene model search filters names, ids and variants without weakening the v
     { id: "beta/vision", name: "Vision · beta/vision", images: true },
     { id: "beta/vision/variant/high", name: "Vision · high · beta/vision", images: true },
   ] };
-  const { matchingEntries, selectedLabel } = vm.runInNewContext(source.slice(start, end) + "\n({ matchingEntries, selectedLabel })", { entries });
+  const { matchingEntries, selectedLabel } = vm.runInNewContext(
+    source.slice(start, end) + "\n({ matchingEntries, selectedLabel })",
+    { entries, props: { personal: false }, stripUserPrefix: (s: string) => s.replace(/^user:/, "") },
+  );
   const ids = (key: string, query: string) => Array.from(matchingEntries(key, query), (row: any) => row.id);
   assert.deepEqual(ids("coding", "  ALPHA "), ["alpha/chat"]);
   assert.deepEqual(ids("coding", "variant/high"), ["beta/vision/variant/high"]);

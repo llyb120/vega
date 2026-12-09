@@ -23,9 +23,10 @@ const emit = defineEmits(["saved", "error", "notice", "tab"]);
 const TRIGGERS = ["triggers", "触发器", "zap", "热心市民发送消息、任务结论或生成新产物时调用接口"];
 const PRINCIPLES = ["principles", "公共工作原则", "scroll", "当前账号名下的热心市民共用"];
 const ADMIN_SECTIONS = [["providers", "服务商", "server", "模型服务商与可用模型"], ["scenes", "场景模型", "layers", "不同工作场景使用的模型"], ["scheduler", "任务调度", "tasks", "全站和每位热心市民的并发上限"], PRINCIPLES, ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], TRIGGERS];
-const PERSONAL_SECTIONS = [["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], PRINCIPLES, TRIGGERS];
-const sections = computed(() => (props.admin ? ADMIN_SECTIONS : PERSONAL_SECTIONS).filter(([id]) => id !== "triggers" || props.canExecute));
-const first = computed(() => props.admin ? "providers" : "vault");
+const OPERATOR_SECTIONS = [["providers", "我的服务商", "server", "配置个人模型服务商与可用模型"], ["scenes", "我的场景模型", "layers", "配置个人场景模型，或一键复用管理员配置"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], PRINCIPLES, TRIGGERS];
+const VIEWER_SECTIONS = [["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], PRINCIPLES];
+const sections = computed(() => (props.admin ? ADMIN_SECTIONS : props.canExecute ? OPERATOR_SECTIONS : VIEWER_SECTIONS));
+const first = computed(() => (props.admin || props.canExecute ? "providers" : "vault"));
 // The open section lives in the address (/settings/scenes) so refresh keeps it.
 const section = ref("providers");
 const visited = ref(new Set());
@@ -54,9 +55,11 @@ watch(section, (id) => {
       </button>
     </nav>
     <div class="settings-content">
+      <template v-if="admin || canExecute">
+        <div v-if="visited.has('providers')" v-show="section === 'providers'"><ProviderSettings :api="api" :config="config" :user-id="userId" :personal="!admin" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+        <div v-if="visited.has('scenes')" v-show="section === 'scenes'"><SceneSettings :api="api" :config="config" :models="models" :personal="!admin" @saved="emit('saved', $event)" @open-providers="section = 'providers'" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+      </template>
       <template v-if="admin">
-        <div v-if="visited.has('providers')" v-show="section === 'providers'"><ProviderSettings :api="api" :config="config" :user-id="userId" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
-        <div v-if="visited.has('scenes')" v-show="section === 'scenes'"><SceneSettings :api="api" :config="config" :models="models" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
         <div v-if="visited.has('scheduler')" v-show="section === 'scheduler'"><SchedulerSettings :api="api" :config="config" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
       </template>
       <div v-if="visited.has('principles')" v-show="section === 'principles'"><WorkPrinciplesSettings :key="userId" :api="api" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>

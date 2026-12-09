@@ -124,7 +124,7 @@ export class Vault {
     assert(
       declared === undefined ||
         (Array.isArray(declared) &&
-          declared.length <= 50 &&
+          declared.length <= 500 &&
           declared.every((value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 64)),
       "Invalid vault employees",
     );

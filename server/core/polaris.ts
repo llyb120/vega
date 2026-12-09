@@ -32,9 +32,13 @@ export const POLARIS_DISABLED_NOTE =
 export const POLARIS_ENABLED_NOTE =
   "[Polaris 状态] 轻量模型与当前模型不同，Polaris 可用，按系统中的检索规则使用：跨文件定位、理解或改造优先一次调用 polaris(task=完整目标)，勿先用 bash 串行 grep/sed 摸底。";
 
-/** Matches Nova turn.rs::same_polaris_model (provider + model id, ignoring thinking level/variant). */
+/** Matches Nova turn.rs::same_polaris_model (provider scope + owner + provider + model id, ignoring thinking level/variant). */
 export function samePolarisModel(current?: Model, lightweight?: Model): boolean {
   if (!current?.provider || !current?.id || !lightweight?.provider || !lightweight?.id) return false;
+  const curScope = current.providerScope ?? (current.selection?.startsWith("user:") ? "user" : "system");
+  const lwScope = lightweight.providerScope ?? (lightweight.selection?.startsWith("user:") ? "user" : "system");
+  if (curScope !== lwScope) return false;
+  if (curScope === "user" && (current.providerUserId || "") !== (lightweight.providerUserId || "")) return false;
   return current.provider === lightweight.provider && current.id === lightweight.id;
 }
 
@@ -72,6 +76,8 @@ function polarisThinkingKey(model: Model): string {
     .update(
       JSON.stringify({
         selection: model.selection,
+        providerScope: model.providerScope || "system",
+        providerUserId: model.providerUserId || "",
         api: model.api,
         baseURL: model.baseURL,
         thinkingFormat: model.options?.thinkingFormat,

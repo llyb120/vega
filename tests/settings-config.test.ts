@@ -37,8 +37,9 @@ test("model discovery uses the draft key or retains the unchanged saved key in e
       draft: { value: masked }, id: { value: "p" }, name: { value: "Provider" },
       preset: { value: "openai-compatible" }, apiType: { value: "openai-completions" },
       baseURL: { value: "https://provider.example/v1" }, source: { value: undefined },
-      // provider() reads these two computed values from ProviderSettings.vue (buddy = preset is CodeBuddy, site = login channel).
+      // provider() reads these computed values from ProviderSettings.vue (buddy = preset is CodeBuddy, site = login channel, discoverEndpoint = admin/personal route).
       buddy: { get value() { return scope.preset.value === "codebuddy"; } }, site: { value: "global" },
+      discoverEndpoint: { value: "/providers/discover" },
       apiKey: { value: masked.options?.apiKey || masked.apiKey || "" },
       modelMap: { value: {} }, contextRules: { value: [] }, options: { value: "{}" }, headers: { value: "{}" },
       catalogContextModels, serializeContextRules,
@@ -212,7 +213,9 @@ test("the vault belongs to every account's settings; MCP and skill editors stay 
   assert(!capabilities.includes("不推荐使用 Skill 或 MCP") && !capabilities.includes("capabilities-warning"));
   assert(!settings.includes("saveMcp") && !settings.includes("/skills/upload"));
   assert(capabilities.includes('v-if="canEdit"') && capabilities.includes("v-else") && capabilities.includes("尚未配置 MCP"));
-  assert.match(settings, /props\.admin \? ADMIN_SECTIONS : PERSONAL_SECTIONS/);
+  assert.match(settings, /props\.admin \? ADMIN_SECTIONS : props\.canExecute \? OPERATOR_SECTIONS : VIEWER_SECTIONS/);
+  assert.match(settings, /<ProviderSettings[^>]*:personal="!admin"/);
+  assert.match(settings, /<SceneSettings[^>]*:personal="!admin"/);
   assert.match(settings, /<VaultSettings :api="api" :user-id="userId" :employees="employees \|\| \[\]"/);
   assert.match(vaultSettings, /const base = "\/me\/vault"/);
   assert.match(vaultSettings, /@click="edit\(item\)"/);

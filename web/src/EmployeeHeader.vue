@@ -16,7 +16,7 @@ defineProps({
   workOpen: Boolean,
   workCount: Number,
 });
-const emit = defineEmits(["tab", "delete", "toggle-work", "menu"]);
+const emit = defineEmits(["tab", "copy", "delete", "toggle-work", "menu"]);
 const menu = ref(null);
 const icons = { chat: "chat", tasks: "tasks", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings" };
 function close(target) { if (target?.value) target.value.open = false; }
@@ -69,6 +69,7 @@ onBeforeUnmount(detachMenuListeners);
           <div class="popover-meta" :title="employee.instruction || '把目标交给我，任务由我安排。'">
             <p class="popover-meta-text">{{ employee.instruction || '把目标交给我，任务由我安排。' }}</p>
           </div>
+          <button type="button" role="menuitem" @click="close(menu); emit('copy')"><Icon name="copy" :size="16" /><span>复制给他人</span></button>
           <button type="button" role="menuitem" @click="close(menu); emit('tab', 'settings')"><Icon name="settings" :size="16" /><span>热心市民设置</span></button>
           <button type="button" role="menuitem" class="danger-item" :disabled="deleting" @click="close(menu); emit('delete')"><Icon name="trash" :size="16" /><span>{{ deleting ? '正在删除…' : '删除热心市民' }}</span></button>
         </div>

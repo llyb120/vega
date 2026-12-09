@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatarPicker from "./EmployeeAvatarPicker.vue";
 const props = defineProps({ employee: Object, api: Function, saving: Boolean, sleepSaving: Boolean, deleting: Boolean, resetting: String });
-const emit = defineEmits(["save", "toggle-sleep", "delete", "reset", "avatar", "cancel", "dirty"]);
+const emit = defineEmits(["save", "toggle-sleep", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
 
 const draftName = ref("");
 const draftInstruction = ref("");
@@ -148,6 +148,13 @@ defineExpose({ dirty, reset: syncFromProp });
       </div>
       <div class="side">
         <EmployeeAvatarPicker :key="employee.id" :api="api" :employee-id="employee.id" :name="employee.name" :avatar="employee.avatar" @change="emit('avatar', $event)" />
+        <section class="card copy-card">
+          <div class="card-head">
+            <h3>复制热心市民</h3>
+            <p class="hint">将这位热心市民的人设、头像、技能、MCP 配置与记忆一键复制给其他成员（或自己）。密码本、OAuth 个人授权与聊天/任务记录不会被复制。</p>
+          </div>
+          <button type="button" class="sm" :disabled="deleting || !!resetting" @click="emit('copy')"><Icon name="copy" :size="14" />复制给他人</button>
+        </section>
         <section class="card danger-zone">
           <div class="card-head"><h3>危险操作</h3><p class="hint">清空聊天只删除对话记录。重置会停止并清空所有会话和任务，保留记忆、工作原则、热心市民设置、密码本和浏览器登录。删除会彻底清理定时任务、任务、会话、记忆、技能/MCP 与仅授权给这位热心市民的密码本条目，保留 Token 统计记录。项目文件不会删除。</p></div>
           <div class="danger-actions">
