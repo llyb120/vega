@@ -1,9 +1,9 @@
-// Per-user preference for the group work panel map view ("territory" vs "star").
+// Per-user preference for the group work panel view ("territory" | "star" | "list").
 // Stored in localStorage keyed by user identity so each logged-in user resumes
-// their last selected map across reloads and group switches without leaking across accounts.
+// their last selected view across reloads and group switches without leaking across accounts.
 
 export const DEFAULT_GROUP_MAP_MODE = "territory";
-export const GROUP_MAP_MODES = Object.freeze(["territory", "star"]);
+export const GROUP_MAP_MODES = Object.freeze(["territory", "star", "list"]);
 export const GROUP_MAP_PREF_PREFIX = "vega:group-map-mode:";
 
 function defaultStorage() {
@@ -20,7 +20,7 @@ function defaultStorage() {
  * @param {string | null} [fallback]
  */
 export function normalizeGroupMapMode(mode, fallback = DEFAULT_GROUP_MAP_MODE) {
-  return mode === "territory" || mode === "star" ? mode : fallback;
+  return mode === "territory" || mode === "star" || mode === "list" ? mode : fallback;
 }
 
 /**
@@ -54,16 +54,16 @@ export function groupMapPrefKey(user) {
 }
 
 /**
- * Load the user's preferred group map mode from storage, falling back safely to "territory".
+ * Load the user's preferred group work panel mode from storage, falling back safely to "territory".
  * @param {unknown} user
  * @param {{ getItem(key: string): string | null } | null} [storage]
- * @returns {"territory" | "star"}
+ * @returns {"territory" | "star" | "list"}
  */
 export function loadGroupMapMode(user, storage = defaultStorage()) {
   const key = groupMapPrefKey(user);
   if (!key || typeof storage?.getItem !== "function") return DEFAULT_GROUP_MAP_MODE;
   try {
-    return /** @type {"territory" | "star"} */ (
+    return /** @type {"territory" | "star" | "list"} */ (
       normalizeGroupMapMode(storage.getItem(key), DEFAULT_GROUP_MAP_MODE)
     );
   } catch {
@@ -108,13 +108,13 @@ export function createGroupMapModeController(initialUser = null, options = {}) {
   };
 
   let currentUserKey = groupMapUserKey(initialUser);
-  /** @type {"territory" | "star"} */
+  /** @type {"territory" | "star" | "list"} */
   let currentMode = currentUserKey
     ? loadGroupMapMode(currentUserKey, resolveStorage())
     : DEFAULT_GROUP_MAP_MODE;
-  /** @type {"territory" | "star" | null} */
+  /** @type {"territory" | "star" | "list" | null} */
   let pendingAnonymousMode = null;
-  /** @type {{ userKey: string; mode: "territory" | "star" } | null} */
+  /** @type {{ userKey: string; mode: "territory" | "star" | "list" } | null} */
   let unsavedExplicitMode = null;
 
   /**
@@ -151,12 +151,12 @@ export function createGroupMapModeController(initialUser = null, options = {}) {
   }
 
   /**
-   * Record an explicit map mode selection ("territory" or "star") by the user.
+   * Record an explicit work panel mode selection ("territory" | "star" | "list") by the user.
    * @param {unknown} mode
    * @param {unknown} [user]
    */
   function selectMode(mode, user) {
-    const normalized = /** @type {"territory" | "star" | null} */ (
+    const normalized = /** @type {"territory" | "star" | "list" | null} */ (
       normalizeGroupMapMode(mode, null)
     );
     if (!normalized) return currentMode;

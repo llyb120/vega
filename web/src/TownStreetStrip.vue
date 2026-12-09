@@ -44,12 +44,15 @@ const activeCount = ref(0);
 const urgentNpcs = shallowRef([]);
 
 const VIEWPORT_HEARTBEAT_MS = 60_000;
+const VIEWPORT_REQUEST_TIMEOUT_MS = 12_000;
+const VIEWPORT_RETRY_DELAY_MS = 1_200;
 let engine = null;
 let mountToken = 0;
 let snapshotToken = 0;
 let disposed = false;
 let clockTimer = 0;
 let viewportHeartbeatTimer = 0;
+let viewportRetryTimer = 0;
 let lastViewportPayloadKey = "";
 let lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
 
@@ -152,8 +155,14 @@ function getStripViewportSummary() {
   };
 }
 
-async function reportViewport(summary, { force = false, allowDuringUnmount = false } = {}) {
+function clearViewportRetry() {
+  clearTimeout(viewportRetryTimer);
+  viewportRetryTimer = 0;
+}
+
+async function reportViewport(summary, { force = false, allowDuringUnmount = false, isRetry = false } = {}) {
   if ((disposed && !allowDuringUnmount) || !props.api || !props.groupId) return;
+  const targetGroupId = props.groupId;
   const visible = !allowDuringUnmount && isStripViewportVisible();
   const hidden = summary?.hidden !== undefined ? Boolean(summary.hidden) : !visible;
   const mode = hidden ? "classic" : (summary?.mode || "strip");
@@ -162,13 +171,29 @@ async function reportViewport(summary, { force = false, allowDuringUnmount = fal
     hidden,
     mode,
   };
-  const key = `${props.groupId}|${JSON.stringify(payload)}`;
+  const key = `${targetGroupId}|${JSON.stringify(payload)}`;
   if (!force && key === lastViewportPayloadKey) return;
+  clearViewportRetry();
   try {
-    await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/viewport`, "POST", payload);
-    if (!disposed) lastViewportPayloadKey = key;
-  } catch {
-    // Keep lastViewportPayloadKey untouched on transient failure so subsequent heartbeats retry cleanly
+    await props.api(
+      `/groups/${encodeURIComponent(targetGroupId)}/town/viewport`,
+      "POST",
+      payload,
+      { timeout: VIEWPORT_REQUEST_TIMEOUT_MS },
+    );
+    if (!disposed && props.groupId === targetGroupId) lastViewportPayloadKey = key;
+  } catch (err) {
+    // Keep lastViewportPayloadKey untouched on transient failure so subsequent heartbeats retry cleanly.
+    // After an HTTP/2 ping failure or brief network blip, retry once on a fresh connection.
+    const online = typeof navigator === "undefined" || navigator.onLine !== false;
+    if (!disposed && !allowDuringUnmount && !isRetry && online && props.groupId === targetGroupId && err?.network && !err?.aborted) {
+      clearViewportRetry();
+      viewportRetryTimer = setTimeout(() => {
+        viewportRetryTimer = 0;
+        if (disposed || props.groupId !== targetGroupId) return;
+        void reportViewport(getStripViewportSummary(), { force: true, isRetry: true });
+      }, VIEWPORT_RETRY_DELAY_MS);
+    }
   }
 }
 
@@ -323,6 +348,7 @@ watch(displayGroupName, (nextName) => {
 
 watch(() => props.groupId, (gid) => {
   snapshotToken++;
+  clearViewportRetry();
   lastViewportPayloadKey = "";
   lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
   snapshot.value = null;
@@ -404,6 +430,7 @@ onBeforeUnmount(() => {
   mountToken++;
   snapshotToken++;
   clearTimeout(clockTimer);
+  clearViewportRetry();
   clearInterval(viewportHeartbeatTimer);
   viewportHeartbeatTimer = 0;
   document.removeEventListener("visibilitychange", onVisibilityChange);

@@ -149,12 +149,24 @@ test("an idle extra lane is closed again, and the channel reports its whole back
   assert.equal(wire(only, request).buffered, 2 << 20);
 });
 
-test("openStream sets SSE headers without HTTP/2-forbidden Connection header", () => {
+test("openStream sets SSE headers without HTTP/2-forbidden Connection header and configures socket keepalive", () => {
   const headers = new Map<string, string>();
+  const calls: string[] = [];
+  const socket = {
+    setTimeout(ms: number) { calls.push(`socket.setTimeout(${ms})`); },
+    setKeepAlive(enable: boolean, delay: number) { calls.push(`socket.setKeepAlive(${enable},${delay})`); },
+    setNoDelay(enable: boolean) { calls.push(`socket.setNoDelay(${enable})`); },
+  };
   const event: any = {
     node: {
+      req: {
+        socket,
+        setTimeout(ms: number) { calls.push(`req.setTimeout(${ms})`); },
+      },
       res: {
         writableLength: 0,
+        socket,
+        setTimeout(ms: number) { calls.push(`res.setTimeout(${ms})`); },
         setHeader(name: string, value: string) { headers.set(name.toLowerCase(), value); },
         getHeader(name: string) { return headers.get(name.toLowerCase()); },
         once() {},
@@ -164,7 +176,30 @@ test("openStream sets SSE headers without HTTP/2-forbidden Connection header", (
   const { body } = openStream(event);
   body.destroy();
   assert.equal(headers.get("content-type"), "text/event-stream; charset=utf-8");
-  assert.equal(headers.get("cache-control"), "no-store");
+  assert.equal(headers.get("cache-control"), "no-store, no-transform");
   assert.equal(headers.get("x-accel-buffering"), "no");
   assert.equal(headers.has("connection"), false, "Connection hop-by-hop header is forbidden under HTTP/2");
+  assert.deepEqual(calls, [
+    "req.setTimeout(0)",
+    "res.setTimeout(0)",
+    "socket.setTimeout(0)",
+    "socket.setKeepAlive(true,15000)",
+    "socket.setNoDelay(true)",
+  ]);
+
+  // Also tolerates minimal mocked events without req/socket.
+  const minimalHeaders = new Map<string, string>();
+  const minimalEvent: any = {
+    node: {
+      res: {
+        writableLength: 0,
+        setHeader(name: string, value: string) { minimalHeaders.set(name.toLowerCase(), value); },
+        getHeader(name: string) { return minimalHeaders.get(name.toLowerCase()); },
+        once() {},
+      },
+    },
+  };
+  const minimal = openStream(minimalEvent);
+  minimal.body.destroy();
+  assert.equal(minimalHeaders.get("cache-control"), "no-store, no-transform");
 });

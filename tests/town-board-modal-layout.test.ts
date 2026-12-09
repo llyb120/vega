@@ -254,3 +254,40 @@ test("TownTavernModal prevents horizontal overflow on chat log pane and header",
   assertDecl(TAVERN_MODAL, css, ".log-composer textarea", "min-width", /^0$/);
   assertDecl(TAVERN_MODAL, css, ".start-btn", "flex", /^none$/);
 });
+
+test("TownNpcDrawer task list prevents horizontal clipping, clamps titles, and keeps timestamps visible", () => {
+  const drawerPath = "web/src/TownNpcDrawer.vue";
+  const src = readFileSync(drawerPath, "utf8");
+  const css = extractScopedCss(drawerPath, src);
+
+  assertDecl(drawerPath, css, ".scroll-pane", "min-width", /^0$/);
+  assertDecl(drawerPath, css, ".scroll-pane", "overflow-x", /^hidden$/);
+  assertDecl(drawerPath, css, ".drawer-task-list", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
+  assertDecl(drawerPath, css, ".drawer-task-list", "min-width", /^0$/);
+  assertDecl(drawerPath, css, ".drawer-task-card", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
+  assertDecl(drawerPath, css, ".drawer-task-card", "min-width", /^0$/);
+  assertDecl(drawerPath, css, ".drawer-task-card", "max-width", /^100%$/);
+  assertDecl(drawerPath, css, ".drawer-task-card", "overflow", /^hidden$/);
+  assertDecl(drawerPath, css, ".dt-top", "min-width", /^0$/);
+  assertDecl(drawerPath, css, ".dt-top time", "flex", /^none$/);
+  assertDecl(drawerPath, css, ".dt-title-btn", "width", /^100%$/);
+  assertDecl(drawerPath, css, ".dt-title-btn", "min-width", /^0$/);
+  assertDecl(drawerPath, css, ".dt-title-text", "-webkit-line-clamp", /^2$/);
+  assertDecl(drawerPath, css, ".dt-title-text", "overflow-wrap", /^anywhere$/);
+  assert.match(src, /groupTasksByChain\(/, "TownNpcDrawer tasks tab must group task chains");
+  assert.doesNotMatch(src, /task\.updatedAt/, "TownNpcDrawer must sort/format using finishedAt || createdAt instead of nonexistent updatedAt");
+});
+
+test("TownBoardModal ended tasks show status/time, group chains, and sort by finishedAt", () => {
+  const src = readFileSync(BOARD_MODAL, "utf8");
+  const css = extractScopedCss(BOARD_MODAL, src);
+
+  assertDecl(BOARD_MODAL, css, ".done-status", "flex", /^none$/);
+  assertDecl(BOARD_MODAL, css, ".done-status", "white-space", /^nowrap$/);
+  assertDecl(BOARD_MODAL, css, ".done-time", "flex", /^none$/);
+  assertDecl(BOARD_MODAL, css, ".done-time", "white-space", /^nowrap$/);
+  assertDecl(BOARD_MODAL, css, ".done-chain-card", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
+  assertDecl(BOARD_MODAL, css, ".done-chain-card", "min-width", /^0$/);
+  assert.match(src, /groupTasksByChain\(/, "TownBoardModal must group ended task chains");
+  assert.doesNotMatch(src, /\.updatedAt/, "TownBoardModal must sort/format using finishedAt || createdAt instead of nonexistent updatedAt");
+});

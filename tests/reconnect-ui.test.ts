@@ -50,12 +50,13 @@ function mount(): any {
   };
   context.resetLogin = () => { context.authenticated.value = false; context.closed = true; };
   context.SseSocket = vm.runInNewContext(transport + "\n({ SseSocket })", context).SseSocket;
-  const methods = vm.runInNewContext(source.slice(source.indexOf("function isChatSend("), source.indexOf("async function attempt(")) + "\n({api, httpApi, connectEvents, recoverEvents})", context);
+  const methods = vm.runInNewContext(source.slice(source.indexOf("function isChatSend("), source.indexOf("async function attempt(")) + "\n({api, httpApi, connectEvents, recoverEvents, syncEventSubscriptions})", context);
   // One SSE event on the newest stream; the reader may not be attached yet, the stream buffers it.
   const feed = (s: ReturnType<typeof mount>, value: any, stream = s.sockets.at(-1)) => stream.controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
+  const feedRaw = (s: ReturnType<typeof mount>, raw: string, stream = s.sockets.at(-1)) => stream.controller.enqueue(encoder.encode(raw));
   const drop = (s: ReturnType<typeof mount>, stream = s.sockets.at(-1)) => stream.controller.error(Error("network"));
   const watchdog = () => [...timers.values()].find((timer) => timer.ms === 75000);
-  return { ...methods, context, calls, sockets, timers, intervals, listeners, handled, feed, drop, watchdog, advance: (ms: number) => { now += ms; } };
+  return { ...methods, context, calls, sockets, timers, intervals, listeners, handled, feed, feedRaw, drop, watchdog, advance: (ms: number) => { now += ms; } };
 }
 async function connected(s: ReturnType<typeof mount>, ready: any = { type: "ready", epoch: "e1", seq: 0, replayed: false }) {
   const before = s.sockets.length;
@@ -210,6 +211,54 @@ test("returning to a tab after a long silence reconnects at once", async () => {
   s.context.document.hidden = false;
   s.listeners.visibilitychange(); await tick(); await tick();
   assert.equal(s.sockets.length, 2);
+});
+
+test("SSE keepalive comments refresh stream activity and wake-up after >30s silence reconnects proactively", async () => {
+  const s = mount();
+  await connected(s);
+  // Raw SSE comment (`: keepalive`) arrives at t=26s: must update lastEventAt and re-arm the 75s watchdog.
+  s.advance(25000);
+  s.feedRaw(s, ": keepalive\n\n");
+  await tick();
+  assert.equal(s.context.lastEventAt, 26000);
+  assert.equal(s.watchdog()!.ms, 75000);
+  // Foreground return 20s after the keepalive (<30s wake threshold) keeps the live stream intact.
+  s.advance(20000);
+  s.context.document.hidden = false;
+  s.listeners.visibilitychange(); await tick(); await tick();
+  assert.equal(s.sockets.length, 1);
+  // Foreground return after another 15s (35s since last bytes, >30s wake threshold, <75s watchdog) reconnects proactively.
+  s.advance(15000);
+  s.listeners.visibilitychange(); await tick(); await tick();
+  assert.equal(s.sockets.length, 2);
+});
+
+test("stalled /events/subscribe requests time out after 12s and fall back to reconnecting SSE", async () => {
+  const s = mount();
+  await connected(s);
+  s.feed(s, { type: "channel", channel: "chan-live" });
+  await tick();
+  const baseFetch = s.context.fetch;
+  let subscribeSignal: AbortSignal | undefined;
+  s.context.fetch = (url: any, init: any = {}) => {
+    if (String(url).includes("/api/events/subscribe")) {
+      subscribeSignal = init.signal;
+      return new Promise((_resolve, reject) => {
+        subscribeSignal!.addEventListener("abort", () => reject(Error("aborted")), { once: true });
+      });
+    }
+    return baseFetch(url, init);
+  };
+  s.context.current.value = { id: "chat-2" };
+  s.syncEventSubscriptions();
+  await tick();
+  assert(subscribeSignal, "subscribe POST must carry an abort signal");
+  const subTimeout = [...s.timers.values()].find((timer) => timer.ms === 12000);
+  assert(subTimeout, "subscribe POST must time out after 12000ms");
+  subTimeout.fn();
+  for (let i = 0; i < 20 && s.sockets.length < 2; i++) await tick();
+  assert.equal(subscribeSignal.aborted, true);
+  assert.equal(s.sockets.length, 2, "timed-out subscribe falls back to reconnecting SSE");
 });
 
 test("offline waits for network restoration; authentication failure is not hidden or retried", async () => {

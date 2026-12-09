@@ -343,6 +343,7 @@ function memberSummaryCounts(member) {
 
 function onKeydown(e) {
   if (e.key === "Escape") {
+    if (typeof document !== "undefined" && document.querySelector(".town-task-backdrop, .vega-lightbox")) return;
     e.preventDefault();
     e.stopPropagation();
     emit("close");

@@ -819,7 +819,7 @@ test("GroupStarMap & shell integration static contracts: Vapor SFC, star-* defs,
   assert.match(groupChat, /:map-kind="workMode"/, "GroupChat passes :map-kind to GroupWork");
   assert.match(groupWork, /defineVaporAsyncComponent\(\(\) => import\("\.\/GroupStarMap\.vue"\)\)/, "GroupWork lazy-loads GroupStarMap in Vapor mode");
   assert.match(groupWork, /<GroupStarMap/, "GroupWork mounts GroupStarMap");
-  assert.match(groupWork, /:title="mapKind === 'star' \? '返回星空图' : '返回疆域图'"/, "TaskDetail back button reflects active map kind");
+  assert.match(groupWork, /:title="mapKind === 'star' \? '返回星空图' : mapKind === 'list' \? '返回任务面板' : '返回疆域图'"/, "TaskDetail back button reflects active panel kind");
 });
 
 // =========================================================================

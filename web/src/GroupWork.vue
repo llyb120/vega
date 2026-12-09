@@ -3,11 +3,12 @@ import { computed, defineVaporAsyncComponent, onBeforeUnmount, onMounted, ref, w
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
+import GroupTaskListPanel from "./GroupTaskListPanel.vue";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainTasks } from "../../shared/task-chain";
 const GroupTerritoryMap = defineVaporAsyncComponent(() => import("./GroupTerritoryMap.vue"));
 const GroupStarMap = defineVaporAsyncComponent(() => import("./GroupStarMap.vue"));
-// The group's 工作面板: Voronoi territory map (州/治所 = bots, 郡 = task chains, 县 = tasks) & Stellaris star map.
+// The group's 工作面板: Voronoi territory map, Stellaris star map, and traditional task list panel.
 // Clicking any city/star opens its existing TaskDetail beside the topic chat; clicking a bot's 治所/母星系 filters chat to that bot.
 const props = defineProps({
   group: Object,
@@ -43,6 +44,11 @@ const selected = ref(null);
 const detailLoading = ref(false);
 const error = ref("");
 const searchOpen = ref(false);
+const searchFilter = ref("all");
+function openSearch(initial = "all") {
+  searchFilter.value = initial || "all";
+  searchOpen.value = true;
+}
 const owned = () => props.members?.some((member) => member.mine && member.id === selectedKey.value?.member);
 const searchEntries = computed(() => (props.members || []).flatMap((member) => (member.tasks || []).map((task) => ({ task, memberId: member.id, memberName: member.name }))));
 const searchMembers = computed(() => (props.members || []).map((member) => ({ id: member.id, name: member.name })));
@@ -166,7 +172,7 @@ watch(
   ([key, kind]) => {
     if (!key) {
       if (kind === "star") starMounted.value = true;
-      else territoryMounted.value = true;
+      else if (kind === "territory") territoryMounted.value = true;
     }
   },
   { immediate: true },
@@ -182,17 +188,17 @@ onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
-  <aside ref="workEl" class="group-work" :class="{ 'map-main': !selectedKey, fullscreen: fullscreen && !selectedKey }" aria-label="工作面板">
+  <aside ref="workEl" class="group-work" :class="{ 'map-main': !selectedKey && mapKind !== 'list', 'list-mode': !selectedKey && mapKind === 'list', fullscreen: fullscreen && !selectedKey && mapKind !== 'list' }" aria-label="工作面板">
     <template v-if="selectedKey">
       <header class="panel-head">
-        <button type="button" class="icon sm" aria-label="返回任务列表" :title="mapKind === 'star' ? '返回星空图' : '返回疆域图'" @click="emit('exit')"><Icon name="back" :size="16" /></button>
+        <button type="button" class="icon sm" aria-label="返回任务列表" :title="mapKind === 'star' ? '返回星空图' : mapKind === 'list' ? '返回任务面板' : '返回疆域图'" @click="emit('exit')"><Icon name="back" :size="16" /></button>
         <h3>任务详情</h3>
-        <button type="button" class="panel-search-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="searchOpen = true">
+        <button type="button" class="panel-search-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="openSearch()">
           <Icon name="search" :size="13" />
           <span>搜索任务</span>
           <kbd class="shortcut-kbd">Ctrl K</kbd>
         </button>
-        <button type="button" class="icon sm" aria-label="关闭任务详情" :title="mapKind === 'star' ? '关闭任务详情，返回星空图' : '关闭任务详情，返回疆域图'" @click="handleHeaderClose"><Icon name="close" :size="16" /></button>
+        <button type="button" class="icon sm" aria-label="关闭任务详情" :title="mapKind === 'star' ? '关闭任务详情，返回星空图' : mapKind === 'list' ? '关闭任务详情，返回任务面板' : '关闭任务详情，返回疆域图'" @click="handleHeaderClose"><Icon name="close" :size="16" /></button>
       </header>
       <div v-if="error" class="banner error" role="alert">
         <span>{{ error }}</span>
@@ -237,17 +243,25 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
           @select-task="emit('select', $event)"
           @select-bot="emit('select-bot', $event)"
           @toggle-fullscreen="emit('toggle-fullscreen')"
-          @open-search="searchOpen = true"
+          @open-search="openSearch()"
           @close="emit('close')"
         />
       </div>
     </template>
+    <GroupTaskListPanel
+      v-if="!selectedKey && mapKind === 'list'"
+      :members="members"
+      :loading="loading"
+      @select-task="emit('select', $event)"
+      @open-search="openSearch($event)"
+      @close="emit('close')"
+    />
     <TaskSearchModal
       :open="searchOpen"
       :entries="searchEntries"
       :members="searchMembers"
       :search-remote="api && groupId ? searchRemote : undefined"
-      initial-filter="all"
+      :initial-filter="searchFilter"
       @close="searchOpen = false"
       @select="selectFromSearch"
     />
@@ -255,6 +269,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 </template>
 <style scoped>
 .group-work { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; width: clamp(440px, 66%, 1280px); max-width: calc(100% - 340px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
+.group-work.list-mode { width: clamp(380px, 50%, 880px); }
 .group-work.map-main.fullscreen { flex: 1; width: 100%; max-width: none; border-left: 0; }
 .map-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
@@ -273,5 +288,5 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .access-note { flex: none; align-items: center; margin: 0; padding: 10px 16px 0; }
 .panel-scroll.detail:has(.task-detail.browser-mode) .access-note { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
-@media (max-width: 767px) { .group-work, .group-work.map-main { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; max-width: none; border-left: 0; box-shadow: var(--sh-lg); } }
+@media (max-width: 767px) { .group-work, .group-work.map-main, .group-work.list-mode { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; max-width: none; border-left: 0; box-shadow: var(--sh-lg); } }
 </style>

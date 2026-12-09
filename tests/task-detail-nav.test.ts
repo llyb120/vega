@@ -152,7 +152,13 @@ test("all TaskDetail hosts are audited and align top-right close with back navig
     .filter((file) => file.endsWith(".vue") && file !== "TaskDetail.vue")
     .filter((file) => readFileSync(join("web/src", file), "utf8").includes("TaskDetail.vue"))
     .sort();
-  assert.deepEqual(hosts, ["EmployeeTasks.vue", "GroupWork.vue", "WorkPanel.vue"]);
+  assert.deepEqual(hosts, ["EmployeeTasks.vue", "GroupChat.vue", "GroupWork.vue", "WorkPanel.vue"]);
+
+  // GroupChat town TaskDetail overlay aligns left back button and top-right close with closeTownTask (returning to underlying Town modal).
+  const groupChatSource = readFileSync("web/src/GroupChat.vue", "utf8");
+  const townTaskHeader = sliceBetween(groupChatSource, '<header class="town-task-head">', "</header>");
+  assert(townTaskHeader.includes('class="sm ghost town-task-back-btn"'), "GroupChat town TaskDetail renders explicit back button when opened from a Town modal");
+  assert(townTaskHeader.includes('@click="closeTownTask"'), "GroupChat town TaskDetail routes both back and top-right close through closeTownTask");
 
   // TaskDetail itself has no close button; EmployeeTasks only uses TaskDetail's mobile back button.
   assert(!taskDetailSource.includes('name="close"'), "TaskDetail.vue should not render a conflicting close button");
@@ -164,8 +170,8 @@ test("all TaskDetail hosts are audited and align top-right close with back navig
   assert(groupDetailHeader.includes('aria-label="返回任务列表"'), "GroupWork preserves left back button");
   assert(groupDetailHeader.includes('aria-label="关闭任务详情"'), "GroupWork labels top-right close for task detail");
   assert(
-    groupDetailHeader.includes(":title=\"mapKind === 'star' ? '关闭任务详情，返回星空图' : '关闭任务详情，返回疆域图'\""),
-    "GroupWork tooltip indicates returning to the active map",
+    groupDetailHeader.includes(":title=\"mapKind === 'star' ? '关闭任务详情，返回星空图' : mapKind === 'list' ? '关闭任务详情，返回任务面板' : '关闭任务详情，返回疆域图'\""),
+    "GroupWork tooltip indicates returning to the active panel",
   );
   assert(groupDetailHeader.includes('@click="handleHeaderClose"'), "GroupWork routes top-right close through handleHeaderClose");
   assert(!groupDetailHeader.includes("emit('close')"), "GroupWork detail header must not close the entire panel directly");

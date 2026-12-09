@@ -94,7 +94,7 @@ test("the control channel is announced before the verified grant is reused, so n
   const response = await f.open();
   assert.equal(response.status, 200);
   assert.match(String(response.headers.get("content-type")), /text\/event-stream/);
-  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("cache-control"), "no-store, no-transform");
   assert.equal(response.headers.get("x-accel-buffering"), "no");
   const channel = stream(response);
   await until(() => channel.frames.length > 0);

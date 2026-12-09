@@ -274,12 +274,21 @@ export class SseChannels {
 /** Adapts one H3 response into a lane sink, so the rest of the server never touches HTTP headers. */
 export function openStream(event: H3Event) {
   setHeader(event, "Content-Type", "text/event-stream; charset=utf-8");
-  setHeader(event, "Cache-Control", "no-store");
+  setHeader(event, "Cache-Control", "no-store, no-transform");
   // HTTP/2 forbids the hop-by-hop Connection header (RFC 9113 §8.2.2); HTTP/1.1 keeps connections alive by default.
   // nginx buffers proxied responses by default; a buffered event stream is not realtime.
   setHeader(event, "X-Accel-Buffering", "no");
   const body = new PassThrough({ highWaterMark: 16 * 1024 });
+  const req = event.node?.req;
   const response = event.node.res;
+  // Disable Node's default request/response/socket idle timeouts and enable TCP keepalive + TCP_NODELAY
+  // so intermediaries and HTTP/2 gateways see steady traffic on long-lived SSE streams.
+  req?.setTimeout?.(0);
+  response?.setTimeout?.(0);
+  const socket = req?.socket || response?.socket;
+  socket?.setTimeout?.(0);
+  socket?.setKeepAlive?.(true, KEEPALIVE_MS);
+  socket?.setNoDelay?.(true);
   const sink: Sink = {
     write(chunk) {
       if (body.writableEnded || body.destroyed) return false;

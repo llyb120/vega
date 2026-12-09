@@ -68,6 +68,7 @@ test("normalizeGroupMapMode and user key extraction validate inputs safely", () 
   assert.equal(DEFAULT_GROUP_MAP_MODE, "territory");
   assert.equal(normalizeGroupMapMode("territory"), "territory");
   assert.equal(normalizeGroupMapMode("star"), "star");
+  assert.equal(normalizeGroupMapMode("list"), "list");
   assert.equal(normalizeGroupMapMode("STAR"), "territory");
   assert.equal(normalizeGroupMapMode("unknown"), "territory");
   assert.equal(normalizeGroupMapMode("", null), null);
@@ -297,7 +298,7 @@ test("GroupChat.vue wires per-user map mode persistence across mount, toggle, gr
       clearTimeout() {},
     };
     const state = vm.runInNewContext(
-      `${initSlice}\n${toggleAndWatchSlice}\n({ work, workMode, toggleWork, toggleStarMap })`,
+      `${initSlice}\n${toggleAndWatchSlice}\n({ work, workMode, mapFullscreen, toggleWork, toggleStarMap, toggleTaskPanel })`,
       context,
     );
     return { props, ...state };
@@ -358,5 +359,16 @@ test("GroupChat.vue wires per-user map mode persistence across mount, toggle, gr
     gcAsyncClicked.props.user = { id: "alice" }; // Alice previously saved territory
     assert.equal(gcAsyncClicked.workMode.value, "star", "explicit click must not be clobbered by async user load");
     assert.equal(storage.getItem(groupMapPrefKey("alice")), "star");
+
+    // 10. Traditional task panel ("list") toggles, clears fullscreen, persists per user, and toggles off cleanly
+    gcAsyncClicked.mapFullscreen.value = true;
+    gcAsyncClicked.toggleTaskPanel();
+    assert.equal(gcAsyncClicked.work.value, true);
+    assert.equal(gcAsyncClicked.workMode.value, "list");
+    assert.equal(gcAsyncClicked.mapFullscreen.value, false);
+    assert.equal(storage.getItem(groupMapPrefKey("alice")), "list");
+    gcAsyncClicked.toggleTaskPanel();
+    assert.equal(gcAsyncClicked.work.value, false);
+    assert.equal(storage.getItem(groupMapPrefKey("alice")), "list");
   });
 });

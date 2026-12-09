@@ -126,7 +126,7 @@ const activeBotId = computed(() => history.value?.botId || "");
 const activeBot = computed(() => (group.value?.employees || []).find((e) => e.id === activeBotId.value) || null);
 const activeKey = computed(() => activeTopic.value?.taskId ? `topic:${activeTopic.value.taskId}` : activeBotId.value ? `bot:${activeBotId.value}` : "");
 const switching = computed(() => historyKey.value !== activeKey.value);
-const mapMode = computed(() => work.value && !!group.value && !topic.value && !panel.value);
+const mapMode = computed(() => work.value && workMode.value !== "list" && !!group.value && !topic.value && !panel.value);
 
 const workTaskLookup = computed(() => {
   const map = new Map();
@@ -1319,6 +1319,18 @@ function toggleStarMap() {
   panel.value = false;
   if (topic.value) exitTask();
 }
+function toggleTaskPanel() {
+  if (work.value && workMode.value === "list") {
+    work.value = false;
+    mapFullscreen.value = false;
+    return;
+  }
+  workMode.value = mapModePref.selectMode("list", props.user);
+  mapFullscreen.value = false;
+  work.value = true;
+  panel.value = false;
+  if (topic.value) exitTask();
+}
 
 watch(() => groupMapUserKey(props.user), () => {
   workMode.value = mapModePref.syncUser(props.user);
@@ -1404,7 +1416,7 @@ watch(
 );
 
 // Town TaskDetail modal overlay (used when clicking urgent [!], Board, NPC Drawer, Trophy or Street Strip alerts)
-const townTaskKey = ref(null); // { employeeId, taskId, title? }
+const townTaskKey = ref(null); // { employeeId, taskId, title?, returnLabel? }
 const townTaskDetail = ref(null);
 const townTaskLoading = ref(false);
 const townTaskError = ref("");
@@ -1473,7 +1485,10 @@ function openTownTask(selection) {
     error.value = "未找到该任务对应的热心市民";
     return;
   }
-  townTaskKey.value = { employeeId, taskId: selection.taskId, title: selection.title || "" };
+  const returnLabel = typeof selection.returnLabel === "string"
+    ? selection.returnLabel
+    : (selection.preserveReturn ? (townTaskKey.value?.returnLabel || "") : "");
+  townTaskKey.value = { employeeId, taskId: selection.taskId, title: selection.title || "", returnLabel };
   void loadTownTaskDetail();
 }
 
@@ -1513,7 +1528,7 @@ async function controlTownTask(action, text) {
     });
     if (townTaskKey.value?.taskId === key.taskId) {
       if (action === "remove") closeTownTask();
-      else if (action === "redispatch" && result?.id) openTownTask({ employeeId: key.employeeId, taskId: result.id });
+      else if (action === "redispatch" && result?.id) openTownTask({ employeeId: key.employeeId, taskId: result.id, preserveReturn: true });
       else await loadTownTaskDetail();
     }
     void run(loadWork);
@@ -1526,7 +1541,7 @@ async function controlTownTask(action, text) {
 
 function selectTownChainTask(taskId) {
   const member = (workMembers.value || []).find((m) => (m.tasks || []).some((t) => t.id === taskId));
-  openTownTask({ employeeId: member?.id || townTaskKey.value?.employeeId, taskId });
+  openTownTask({ employeeId: member?.id || townTaskKey.value?.employeeId, taskId, preserveReturn: true });
 }
 
 watch(workMembers, () => {
@@ -1548,8 +1563,9 @@ function onStageShortcut(event) {
     return;
   }
   if (event.key === "Escape" && townTaskKey.value) {
-    if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
+    if (typeof document !== "undefined" && document.querySelector(".vega-lightbox, .town-task-modal [role='menu']")) return;
     event.preventDefault();
+    event.stopImmediatePropagation();
     event.stopPropagation();
     closeTownTask();
   }
@@ -1658,6 +1674,7 @@ onBeforeUnmount(() => {
           <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" aria-label="群成员与公告" title="群成员与公告" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
           <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" aria-label="疆域图" title="疆域图" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
           <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" aria-label="星空图" title="星空图" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
+          <button type="button" class="sm" :class="{ active: work && workMode === 'list' }" :aria-expanded="work && workMode === 'list'" aria-label="任务面板" title="传统任务面板" @click="toggleTaskPanel"><Icon name="tasks" :size="15" /><span class="hide-mobile">任务面板</span></button>
         </PageHeader>
         <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
         <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
@@ -1889,7 +1906,18 @@ onBeforeUnmount(() => {
         <section class="town-task-modal" role="dialog" aria-modal="true" aria-label="任务详情与战术支援">
           <header class="town-task-head">
             <div class="town-task-title">
-              <span>📜</span>
+              <button
+                v-if="townTaskKey.returnLabel"
+                type="button"
+                class="sm ghost town-task-back-btn"
+                :aria-label="townTaskKey.returnLabel"
+                :title="`${townTaskKey.returnLabel} (Esc)`"
+                @click="closeTownTask"
+              >
+                <Icon name="back" :size="14" />
+                <span>{{ townTaskKey.returnLabel }}</span>
+              </button>
+              <span v-else aria-hidden="true">📜</span>
               <h3>{{ townTaskDetail ? taskDisplayTitle(townTaskDetail) : (townTaskKey.title || "任务详情") }}</h3>
             </div>
             <div class="town-task-head-actions">
@@ -1902,7 +1930,13 @@ onBeforeUnmount(() => {
                 <Icon name="external" :size="13" />
                 <span>在市民页打开</span>
               </button>
-              <button type="button" class="icon sm" aria-label="关闭任务详情" title="关闭 (Esc)" @click="closeTownTask">
+              <button
+                type="button"
+                class="icon sm"
+                :aria-label="townTaskKey.returnLabel || '关闭任务详情'"
+                :title="townTaskKey.returnLabel ? `${townTaskKey.returnLabel} (Esc)` : '关闭 (Esc)'"
+                @click="closeTownTask"
+              >
                 <Icon name="close" :size="15" />
               </button>
             </div>
@@ -1951,8 +1985,12 @@ onBeforeUnmount(() => {
 .town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid rgba(15, 23, 42, 0.08); background: rgba(248, 250, 252, 0.92); color: #15181e; }
 [data-town-theme="dark"] .town-task-modal { border-color: rgba(148, 174, 240, 0.18); box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68); }
 [data-town-theme="dark"] .town-task-head { background: rgba(15, 20, 36, 0.94); color: #eef2ff; border-bottom-color: rgba(148, 174, 240, 0.14); }
-.town-task-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.town-task-title { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
 .town-task-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.town-task-back-btn { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 10px 0 6px; border: 1px solid rgba(15, 23, 42, 0.12); border-radius: 999px; background: rgba(255, 255, 255, 0.86); color: #1f2937; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.town-task-back-btn:hover { border-color: rgba(40, 96, 225, 0.35); background: #ffffff; color: #1c4cbc; }
+[data-town-theme="dark"] .town-task-back-btn { border-color: rgba(148, 174, 240, 0.22); background: rgba(30, 41, 66, 0.85); color: #e2e8f0; }
+[data-town-theme="dark"] .town-task-back-btn:hover { border-color: rgba(122, 162, 255, 0.48); background: rgba(40, 56, 90, 0.95); color: #ffffff; }
 .town-task-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .town-task-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
 .town-task-loading { padding: 36px; text-align: center; color: var(--muted); font-size: 13px; }
@@ -2120,6 +2158,10 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
     width: 40px;
     min-width: 40px;
     min-height: 40px;
+  }
+  .town-task-back-btn {
+    min-height: 38px;
+    padding: 0 12px 0 8px;
   }
 }
 </style>

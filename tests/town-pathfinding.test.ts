@@ -128,7 +128,7 @@ test("frontend Living Theater keepalive heartbeat, unmount hygiene, and lossless
   assert.match(pixelTown, /allowDuringUnmount\s*=\s*false/, "GroupPixelTown must allow unmount hidden report before disposal");
   assert.match(
     pixelTown,
-    /await props\.api\([^\n]*\/town\/viewport[^\n]*\);\s*if \(!disposed\) lastViewportPayloadKey = key;/,
+    /await props\.api\([\s\S]*?\/town\/viewport[\s\S]*?\);\s*if \(!disposed(?:\s*&&\s*props\.groupId\s*===\s*targetGroupId)?\) lastViewportPayloadKey = key;/,
     "lastViewportPayloadKey must update only after POST succeeds",
   );
   assert.match(pixelTown, /ev\.__townQueue && Array\.isArray\(ev\.events\)/, "GroupPixelTown must drain queued Town SSE bursts losslessly");

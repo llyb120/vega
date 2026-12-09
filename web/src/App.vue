@@ -663,7 +663,7 @@ function syncEventSubscriptions() {
   }
   const seq = ++subscribeSeq;
   subscribedKey = key;
-  void httpApi("/events/subscribe", "POST", town ? { channel, sessions: ids, town } : { channel, sessions: ids })
+  void httpApi("/events/subscribe", "POST", town ? { channel, sessions: ids, town } : { channel, sessions: ids }, { timeout: 12000 })
     .then(() => {
       if (generation === eventGeneration && eventsReady && currentSubscriptionKey() !== subscribedKey) {
         syncEventSubscriptions();
@@ -724,6 +724,11 @@ function openEventSocket(url, generation) {
   eventsSocket = ws;
   let readyAt = 0;
   watchSilence(ws, generation);
+  ws.onactivity = () => {
+    if (generation !== eventGeneration) return;
+    lastEventAt = Date.now();
+    watchSilence(ws, generation);
+  };
   ws.onmessage = ({ value }) => {
     if (generation !== eventGeneration) return;
     if (!value) {
@@ -807,7 +812,8 @@ if (typeof townSubscribedGroup !== "undefined") {
 }
 function recoverEvents() {
   if (document.hidden || !authenticated.value || closed) return;
-  if (!eventsReady || Date.now() - lastEventAt > EVENT_SILENCE_MS) connectEvents();
+  const wakeSilenceMs = Math.min(EVENT_SILENCE_MS, 30000);
+  if (!eventsReady || Date.now() - lastEventAt > wakeSilenceMs) connectEvents();
 }
 onMounted(() => {
   window.addEventListener("online", recoverEvents);

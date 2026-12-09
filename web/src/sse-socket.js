@@ -57,7 +57,7 @@ export class SseSocket {
     this.csrf = csrf || "";
     this.readyState = SseSocket.CONNECTING;
     this.bufferedAmount = 0;
-    this.onopen = this.onmessage = this.onerror = this.onclose = null;
+    this.onopen = this.onmessage = this.onerror = this.onclose = this.onactivity = null;
     this.channel = "";
     this.channelWait = null;
     this.channelReady = null;
@@ -88,7 +88,14 @@ export class SseSocket {
         this.onopen?.({});
       }
       // 没有 closed 帧就断流，等同于 1006：整条通道结束，由调用方决定重连。
-      await readEvents(response, (data) => this.receive(data), { signal: controller.signal });
+      await readEvents(response, (data) => this.receive(data), {
+        signal: controller.signal,
+        onByte: () => {
+          if (!this.finished && !controller.signal.aborted) {
+            try { this.onactivity?.(); } catch {}
+          }
+        },
+      });
       if (this.finished || controller.signal.aborted) return;
       this.finish(1006, "");
     } catch (error) {

@@ -8,7 +8,8 @@ import {
   formatRelativeAge,
 } from "./town-ui.js";
 import { taskDisplayTitle } from "./conversation.js";
-import { taskLabel, taskTone, needsAttention, isEnded } from "./task-status";
+import { taskLabel, taskTone, needsAttention, isEnded, shortTime } from "./task-status";
+import { chainEdgeLabel, groupTasksByChain } from "../../shared/task-chain";
 
 const props = defineProps({
   api: Function,
@@ -35,6 +36,8 @@ const selectedAssignees = ref([...(props.initialAssigneeIds || [])]);
 const posting = ref(false);
 const error = ref("");
 const claimingTaskIds = ref(new Set());
+const showAllEnded = ref(false);
+const toggledDoneChains = ref(new Map());
 
 watch(() => props.initialPrompt, (val) => {
   if (val) boardText.value = val;
@@ -61,12 +64,59 @@ const allGroupTasks = computed(() => {
     }
   }
   const rank = (t) => (needsAttention(t.status) ? 0 : !isEnded(t.status) ? 1 : 2);
-  return out.sort((a, b) => rank(a) - rank(b) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+  return out.sort((a, b) => rank(a) - rank(b) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
 });
 
 const activeRealTasks = computed(() => allGroupTasks.value.filter((t) => !isEnded(t.status)));
-const completedRealTasks = computed(() => allGroupTasks.value.filter((t) => t.status === "done" || t.status === "sealed").slice(0, 12));
+const endedRealTasks = computed(() => allGroupTasks.value.filter((t) => isEnded(t.status)));
+const endedGroupedTasks = computed(() => {
+  // Group ended tasks by (employeeId + chainId) so follow-ups/retries of the same requirement collapse cleanly.
+  const byMember = new Map();
+  for (const task of endedRealTasks.value) {
+    let list = byMember.get(task.employeeId);
+    if (!list) byMember.set(task.employeeId, list = []);
+    list.push(task);
+  }
+  const allByMember = new Map();
+  for (const task of allGroupTasks.value) {
+    let list = allByMember.get(task.employeeId);
+    if (!list) allByMember.set(task.employeeId, list = []);
+    list.push(task);
+  }
+  const groups = [];
+  for (const [memberId, list] of byMember.entries()) {
+    for (const group of groupTasksByChain(list, allByMember.get(memberId) || list)) {
+      const head = group.kind === "single" ? group.task : group.headTask;
+      groups.push({
+        ...group,
+        key: group.kind === "single" ? `done-${memberId}:${group.task.id}` : `done-chain-${memberId}:${group.chainId}`,
+        employeeId: memberId,
+        employeeName: head.employeeName,
+        employeeAvatar: head.employeeAvatar,
+        sortAt: head.finishedAt || head.createdAt || 0,
+      });
+    }
+  }
+  return groups.sort((a, b) => b.sortAt - a.sortAt);
+});
+const visibleEndedGroups = computed(() =>
+  showAllEnded.value ? endedGroupedTasks.value : endedGroupedTasks.value.slice(0, 12),
+);
 const urgentTaskCount = computed(() => activeRealTasks.value.filter((t) => needsAttention(t.status)).length);
+
+function isDoneChainExpanded(key) {
+  return Boolean(toggledDoneChains.value.get(key));
+}
+function toggleDoneChain(key) {
+  const next = new Map(toggledDoneChains.value);
+  next.set(key, !next.get(key));
+  toggledDoneChains.value = next;
+}
+function doneEdgeText(node) {
+  const label = chainEdgeLabel(node.edgeKind);
+  if (!label) return "";
+  return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
+}
 
 function toggleAssignee(id) {
   selectedAssignees.value = selectedAssignees.value.includes(id)
@@ -133,6 +183,7 @@ function onBoardKeydown(e) {
 
 function onGlobalKeydown(e) {
   if (e.key === "Escape") {
+    if (typeof document !== "undefined" && document.querySelector(".town-task-backdrop, .vega-lightbox")) return;
     e.preventDefault();
     e.stopPropagation();
     emit("close");
@@ -253,37 +304,98 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
               </div>
               <p class="slip-title" :title="task.displayTitle">{{ task.displayTitle }}</p>
               <div class="slip-foot">
-                <span>{{ formatRelativeAge(task.updatedAt || task.createdAt) }}</span>
+                <span>{{ formatRelativeAge(task.finishedAt || task.createdAt) }}</span>
                 <span class="slip-action">{{ needsAttention(task.status) ? "立即处理 →" : "查看详情 →" }}</span>
               </div>
             </article>
           </div>
         </section>
 
-        <section v-if="completedRealTasks.length" class="quest-section">
-          <h3 class="section-title">近期已完成（可一键留念入荣誉架）</h3>
+        <section v-if="endedGroupedTasks.length" class="quest-section">
+          <div class="section-head">
+            <h3 class="section-title">近期已结束 ({{ endedRealTasks.length }}，已完成可一键留念入荣誉架)</h3>
+            <button
+              v-if="endedGroupedTasks.length > 12"
+              type="button"
+              class="done-more-btn"
+              @click="showAllEnded = !showAllEnded"
+            >
+              {{ showAllEnded ? "收起" : `展开全部 (${endedGroupedTasks.length})` }}
+            </button>
+          </div>
           <div class="done-list">
-            <div v-for="task in completedRealTasks" :key="'done-' + task.employeeId + ':' + task.id" class="done-row">
-              <button
-                type="button"
-                class="done-main"
-                :title="task.employeeName + ' · ' + task.displayTitle"
-                @click="emit('open-task', { employeeId: task.employeeId, taskId: task.id, title: task.displayTitle })"
-              >
-                <span class="chip-ava"><EmployeeAvatar :employee-id="task.employeeId" :name="task.employeeName" :avatar="task.employeeAvatar" /></span>
-                <span class="done-text truncate"><strong>{{ task.employeeName }}</strong> · {{ task.displayTitle }}</span>
-              </button>
-              <button
-                v-if="!readonly"
-                type="button"
-                class="trophy-claim-btn"
-                :class="{ claimed: claimedTaskIds.has(task.id) }"
-                :disabled="claimedTaskIds.has(task.id) || claimingTaskIds.has(task.id)"
-                @click="claimTaskTrophy(task)"
-              >
-                {{ claimedTaskIds.has(task.id) ? "🏆 已入架" : claimingTaskIds.has(task.id) ? "镌刻中…" : "🏆 留念" }}
-              </button>
-            </div>
+            <template v-for="group in visibleEndedGroups" :key="group.key">
+              <div v-if="group.kind === 'single'" class="done-row">
+                <button
+                  type="button"
+                  class="done-main"
+                  :title="group.task.employeeName + ' · ' + group.task.displayTitle"
+                  @click="emit('open-task', { employeeId: group.task.employeeId, taskId: group.task.id, title: group.task.displayTitle })"
+                >
+                  <span class="chip-ava"><EmployeeAvatar :employee-id="group.task.employeeId" :name="group.task.employeeName" :avatar="group.task.employeeAvatar" /></span>
+                  <span class="done-status" :class="'tone-' + taskTone(group.task.status)">{{ taskLabel(group.task.status) }}</span>
+                  <span class="done-text truncate"><strong>{{ group.task.employeeName }}</strong> · {{ group.task.chainTitle || group.task.displayTitle }}</span>
+                  <time class="done-time">{{ shortTime(group.task.finishedAt || group.task.createdAt) }}</time>
+                </button>
+                <button
+                  v-if="(group.task.status === 'done' || group.task.status === 'sealed') && !readonly"
+                  type="button"
+                  class="trophy-claim-btn"
+                  :class="{ claimed: claimedTaskIds.has(group.task.id) }"
+                  :disabled="claimedTaskIds.has(group.task.id) || claimingTaskIds.has(group.task.id)"
+                  @click="claimTaskTrophy(group.task)"
+                >
+                  {{ claimedTaskIds.has(group.task.id) ? "🏆 已入架" : claimingTaskIds.has(group.task.id) ? "镌刻中…" : "🏆 留念" }}
+                </button>
+              </div>
+              <div v-else class="done-chain-card">
+                <div class="done-row done-chain-row">
+                  <button
+                    type="button"
+                    class="done-main"
+                    :aria-expanded="isDoneChainExpanded(group.key)"
+                    :title="group.employeeName + ' · ' + (group.chainTitle || group.headTask.displayTitle)"
+                    @click="toggleDoneChain(group.key)"
+                  >
+                    <span class="chip-ava"><EmployeeAvatar :employee-id="group.employeeId" :name="group.employeeName" :avatar="group.employeeAvatar" /></span>
+                    <span class="done-status" :class="'tone-' + taskTone(group.headTask.status)">{{ taskLabel(group.headTask.status) }}</span>
+                    <span class="done-text truncate"><strong>{{ group.employeeName }}</strong> · {{ group.chainTitle || group.headTask.displayTitle }}</span>
+                    <span class="done-chain-pill">任务链 · {{ group.count }} 节点</span>
+                    <time class="done-time">{{ shortTime(group.headTask.finishedAt || group.headTask.createdAt) }}</time>
+                    <Icon :name="isDoneChainExpanded(group.key) ? 'down' : 'right'" :size="13" />
+                  </button>
+                </div>
+                <div v-if="isDoneChainExpanded(group.key)" class="done-chain-nodes">
+                  <div v-for="node in group.nodes" :key="node.id" class="done-chain-node-row">
+                    <template v-if="!node.missing && node.task">
+                      <button
+                        type="button"
+                        class="done-chain-node-main"
+                        :title="node.task.displayTitle"
+                        @click="emit('open-task', { employeeId: node.task.employeeId, taskId: node.task.id, title: node.task.displayTitle })"
+                      >
+                        <span v-if="node.task.chainSeq" class="done-node-seq">#{{ node.task.chainSeq }}</span>
+                        <span v-if="doneEdgeText(node)" class="done-node-edge">{{ doneEdgeText(node) }}</span>
+                        <span class="done-node-title truncate">{{ node.task.displayTitle }}</span>
+                        <span class="done-status" :class="'tone-' + taskTone(node.task.status)">{{ taskLabel(node.task.status) }}</span>
+                        <time class="done-time">{{ shortTime(node.task.finishedAt || node.task.createdAt) }}</time>
+                      </button>
+                      <button
+                        v-if="(node.task.status === 'done' || node.task.status === 'sealed') && !readonly"
+                        type="button"
+                        class="trophy-claim-btn"
+                        :class="{ claimed: claimedTaskIds.has(node.task.id) }"
+                        :disabled="claimedTaskIds.has(node.task.id) || claimingTaskIds.has(node.task.id)"
+                        @click="claimTaskTrophy(node.task)"
+                      >
+                        {{ claimedTaskIds.has(node.task.id) ? "🏆 已入架" : claimingTaskIds.has(node.task.id) ? "镌刻中…" : "🏆 留念" }}
+                      </button>
+                    </template>
+                    <span v-else class="done-chain-missing">已删除的前置任务</span>
+                  </div>
+                </div>
+              </div>
+            </template>
           </div>
         </section>
       </div>
@@ -757,6 +869,24 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   font-weight: 600;
   color: #2860e1;
 }
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.done-more-btn {
+  flex: none;
+  min-height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.85);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+}
 .done-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -791,6 +921,20 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   color: #15181e;
   font-size: 12.5px;
 }
+.done-status {
+  flex: none;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
+}
+.done-status.tone-ok { background: rgba(22, 131, 74, 0.12); color: #15803d; }
+.done-status.tone-warn { background: #dc2626; color: #ffffff; }
+.done-status.tone-danger { background: rgba(220, 38, 38, 0.12); color: #b91c1c; }
+.done-status.tone-info { background: rgba(40, 96, 225, 0.12); color: #1c4cbc; }
 .done-text {
   flex: 1 1 0%;
   min-width: 0;
@@ -798,6 +942,102 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: left;
+}
+.done-time {
+  flex: none;
+  white-space: nowrap;
+  font-size: 11px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+.done-chain-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 11px;
+  background: #ffffff;
+}
+.done-chain-row {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.done-chain-pill {
+  flex: none;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(40, 96, 225, 0.1);
+  color: #1c4cbc;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.done-chain-nodes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  min-width: 0;
+  padding: 6px 10px 8px 18px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(248, 250, 252, 0.65);
+}
+.done-chain-node-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.done-chain-node-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #1e293b;
+  font-size: 12px;
+  justify-content: flex-start;
+}
+.done-chain-node-main:hover:not(:disabled) {
+  background: rgba(40, 96, 225, 0.08);
+}
+.done-node-seq {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+.done-node-edge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
+  font-size: 10px;
+  font-weight: 600;
+}
+.done-node-title {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.done-chain-missing {
+  font-size: 11px;
+  color: #94a3b8;
+  font-style: italic;
+  padding: 2px 6px;
 }
 .trophy-claim-btn {
   flex: none;
@@ -874,10 +1114,50 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 [data-town-theme="dark"] .glass-composer,
 [data-town-theme="dark"] .task-slip,
 [data-town-theme="dark"] .done-row,
+[data-town-theme="dark"] .done-chain-card,
 [data-town-theme="dark"] .board-empty {
   background: rgba(26, 34, 56, 0.78);
   border-color: rgba(148, 174, 240, 0.14);
   color: #eef2ff;
+}
+[data-town-theme="dark"] .done-chain-row {
+  background: transparent;
+}
+[data-town-theme="dark"] .done-chain-nodes {
+  background: rgba(14, 19, 34, 0.65);
+  border-top-color: rgba(148, 174, 240, 0.12);
+}
+[data-town-theme="dark"] .done-chain-node-main {
+  color: #dce5fa;
+}
+[data-town-theme="dark"] .done-chain-node-main:hover:not(:disabled) {
+  background: rgba(122, 162, 255, 0.16);
+}
+[data-town-theme="dark"] .done-chain-pill {
+  background: rgba(122, 162, 255, 0.18);
+  color: #a9c4ff;
+}
+[data-town-theme="dark"] .done-time,
+[data-town-theme="dark"] .done-node-seq {
+  color: #94a3c4;
+}
+[data-town-theme="dark"] .done-node-edge,
+[data-town-theme="dark"] .done-status {
+  background: rgba(148, 174, 240, 0.14);
+  color: #cbd5f0;
+}
+[data-town-theme="dark"] .done-status.tone-ok {
+  background: rgba(74, 222, 128, 0.16);
+  color: #86efac;
+}
+[data-town-theme="dark"] .done-status.tone-danger {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+}
+[data-town-theme="dark"] .done-more-btn {
+  background: rgba(26, 34, 56, 0.86);
+  border-color: rgba(148, 174, 240, 0.2);
+  color: #cbd5f0;
 }
 [data-town-theme="dark"] .task-slip.urgent {
   background: rgba(220, 38, 38, 0.14);

@@ -157,6 +157,8 @@ const currentLayout = shallowRef(
 );
 
 const VIEWPORT_HEARTBEAT_MS = 60_000;
+const VIEWPORT_REQUEST_TIMEOUT_MS = 12_000;
+const VIEWPORT_RETRY_DELAY_MS = 1_200;
 let engine = null;
 let preFocusCamera = null;
 let mountToken = 0;
@@ -171,6 +173,7 @@ let pendingPaintResolve = null;
 let disposed = false;
 let clockTimer = 0;
 let viewportHeartbeatTimer = 0;
+let viewportRetryTimer = 0;
 
 const groupName = computed(() => resolveGroupDisplayName(props.group, snapshot.value));
 const entryLoadingText = computed(() => formatTownEntryLoadingText(groupName.value));
@@ -490,8 +493,14 @@ function buildLiveSnapshotForEngine() {
   };
 }
 
-async function reportViewport(summary, { force = false, allowDuringUnmount = false } = {}) {
+function clearViewportRetry() {
+  clearTimeout(viewportRetryTimer);
+  viewportRetryTimer = 0;
+}
+
+async function reportViewport(summary, { force = false, allowDuringUnmount = false, isRetry = false } = {}) {
   if ((disposed && !allowDuringUnmount) || !props.api || !props.groupId) return;
+  const targetGroupId = props.groupId;
   const payload = {
     ...summary,
     focusedNpcId: selectedNpcId.value || null,
@@ -500,13 +509,32 @@ async function reportViewport(summary, { force = false, allowDuringUnmount = fal
       : (!props.active || anyModalOpen.value || (typeof document !== "undefined" && document.hidden)),
     mode: summary?.mode || "town",
   };
-  const key = `${props.groupId}|${JSON.stringify(payload)}`;
+  const key = `${targetGroupId}|${JSON.stringify(payload)}`;
   if (!force && key === lastViewportPayloadKey) return;
+  clearViewportRetry();
   try {
-    await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/viewport`, "POST", payload);
-    if (!disposed) lastViewportPayloadKey = key;
-  } catch {
-    // Do not poison lastViewportPayloadKey on transient errors so retries/heartbeats succeed
+    await props.api(
+      `/groups/${encodeURIComponent(targetGroupId)}/town/viewport`,
+      "POST",
+      payload,
+      { timeout: VIEWPORT_REQUEST_TIMEOUT_MS },
+    );
+    if (!disposed && props.groupId === targetGroupId) lastViewportPayloadKey = key;
+  } catch (err) {
+    // Do not poison lastViewportPayloadKey on transient errors so retries/heartbeats succeed.
+    // After an HTTP/2 ping failure or brief network blip, retry once on a fresh connection.
+    const online = typeof navigator === "undefined" || navigator.onLine !== false;
+    if (!disposed && !allowDuringUnmount && !isRetry && online && props.groupId === targetGroupId && err?.network && !err?.aborted) {
+      clearViewportRetry();
+      viewportRetryTimer = setTimeout(() => {
+        viewportRetryTimer = 0;
+        if (disposed || props.groupId !== targetGroupId) return;
+        const nextSummary = isViewportHeartbeatActive()
+          ? getCurrentViewportSummary()
+          : { hidden: true, mode: "town" };
+        void reportViewport(nextSummary, { force: true, isRetry: true });
+      }, VIEWPORT_RETRY_DELAY_MS);
+    }
   }
 }
 
@@ -979,11 +1007,11 @@ function openUnreadEmployee(employeeId) {
 function onChronicleOpenTask(payload) {
   const taskId = payload?.taskId || payload?.id;
   if (!taskId) return;
-  activeModal.value = "";
   emit("open-task", {
     employeeId: payload?.employeeId || "",
     taskId,
     title: payload?.title || "",
+    returnLabel: "返回晨报",
   });
 }
 
@@ -1346,6 +1374,7 @@ watch(() => groupMapUserKey(props.user), () => {
 
 watch(() => props.groupId, (gid) => {
   snapshotToken++;
+  clearViewportRetry();
   lastViewportPayloadKey = "";
   lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
   recentBubbleIds.clear();
@@ -1458,6 +1487,7 @@ onBeforeUnmount(() => {
   snapshotToken++;
   cancelPendingPaint();
   clearTimeout(clockTimer);
+  clearViewportRetry();
   clearInterval(viewportHeartbeatTimer);
   viewportHeartbeatTimer = 0;
   document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -1865,7 +1895,7 @@ defineExpose({ openNpcDrawer });
       :initial-kind="mapModalKind"
       :focused-bot-id="selectedNpcId"
       @close="activeModal = ''"
-      @select-task="emit('open-task', $event)"
+      @select-task="emit('open-task', { ...$event, returnLabel: mapModalKind === 'star' ? '返回星图' : '返回疆域图' })"
       @select-bot="onMapSelectBot"
       @refresh-work="emit('refresh-work')"
     />
@@ -1894,7 +1924,7 @@ defineExpose({ openNpcDrawer });
       @close="closeNpcDrawer"
       @sheet-height-change="onDrawerSheetHeight"
       @fly-to="engine?.flyToNpc($event)"
-      @open-task="emit('open-task', $event)"
+      @open-task="emit('open-task', { ...$event, returnLabel: '返回同事面板' })"
       @select-npc="openNpcDrawer($event)"
       @trophy-claimed="upsertTrophy"
       @group-message-sent="emit('refresh-group')"
@@ -1917,7 +1947,7 @@ defineExpose({ openNpcDrawer });
       :initial-prompt="boardInitialPrompt"
       :readonly="readonly"
       @close="activeModal = ''"
-      @open-task="activeModal = ''; emit('open-task', $event)"
+      @open-task="emit('open-task', { ...$event, returnLabel: '返回任务看板' })"
       @posted="emit('refresh-group'); emit('refresh-work')"
       @trophy-claimed="upsertTrophy"
       @notice="emit('notice', $event)"
@@ -1939,7 +1969,7 @@ defineExpose({ openNpcDrawer });
       @close="activeModal = ''"
       @send-group-message="emit('refresh-group')"
       @open-classic="activeModal = ''; emit('switch-classic')"
-      @open-task="activeModal = ''; emit('open-task', $event)"
+      @open-task="emit('open-task', { ...$event, returnLabel: '返回群聊记录' })"
       @open-employee="openNpcDrawer($event)"
     />
 
@@ -1967,7 +1997,7 @@ defineExpose({ openNpcDrawer });
       :work-members="workMembers"
       :readonly="readonly"
       @close="activeModal = ''"
-      @open-task="activeModal = ''; emit('open-task', $event)"
+      @open-task="emit('open-task', { ...$event, returnLabel: '返回荣誉架' })"
       @claimed="upsertTrophy"
       @notice="emit('notice', $event)"
     />

@@ -574,3 +574,64 @@ test("Real group name propagation on frame 0 with zero hardcoded '织星工作�
     assert.match(esrc, /setGroupName\s*\(/, `${ep} must expose setGroupName(name)`);
   }
 });
+
+test("Opening TaskDetail from Town modals preserves underlying modal, shows explicit back button, and isolates Escape", () => {
+  const pixelTown = readFileSync("web/src/GroupPixelTown.vue", "utf8");
+  // Must NOT clear activeModal when opening a task from Board, Tavern, Chronicle, or Trophy modals
+  assert.doesNotMatch(pixelTown, /@open-task="activeModal = '';/, "Town modals must stay mounted behind TaskDetail so closing returns directly");
+  const chronicleOpenTaskMatch = pixelTown.match(/function onChronicleOpenTask\([^)]*\)\s*\{[\s\S]*?\r?\n\}/);
+  assert.ok(chronicleOpenTaskMatch, "onChronicleOpenTask must exist");
+  assert.doesNotMatch(chronicleOpenTaskMatch[0], /activeModal\.value\s*=\s*""/, "onChronicleOpenTask must keep TownChronicleModal mounted underneath");
+  assert.match(pixelTown, /<TownBoardModal[\s\S]*?returnLabel:\s*'返回任务看板'/, "TownBoardModal must pass 返回任务看板 returnLabel");
+  assert.match(pixelTown, /<TownTavernModal[\s\S]*?returnLabel:\s*'返回群聊记录'/, "TownTavernModal must pass 返回群聊记录 returnLabel");
+  assert.match(pixelTown, /<TownTrophyModal[\s\S]*?returnLabel:\s*'返回荣誉架'/, "TownTrophyModal must pass 返回荣誉架 returnLabel");
+  assert.match(chronicleOpenTaskMatch[0], /returnLabel:\s*"返回晨报"/, "TownChronicleModal must pass 返回晨报 returnLabel");
+
+  const groupChat = readFileSync("web/src/GroupChat.vue", "utf8");
+  assert.match(groupChat, /class="sm ghost town-task-back-btn"/, "TaskDetail header must render explicit return button when returnLabel is set");
+  assert.match(groupChat, /v-if="townTaskKey\.returnLabel"/, "back button must render conditionally from townTaskKey.returnLabel");
+  assert.match(groupChat, /preserveReturn:\s*true/, "navigating within task chain or redispatch must preserve returnLabel");
+  assert.match(groupChat, /event\.stopImmediatePropagation\(\)/, "Escape closing TaskDetail must not bubble to sibling window listeners");
+
+  for (const modalPath of [
+    "web/src/TownBoardModal.vue",
+    "web/src/TownTavernModal.vue",
+    "web/src/TownChronicleModal.vue",
+    "web/src/TownTrophyModal.vue",
+    "web/src/TownMapModal.vue",
+    "web/src/TownNpcDrawer.vue",
+  ]) {
+    const src = readFileSync(modalPath, "utf8");
+    assert.match(src, /\.town-task-backdrop/, `${modalPath} Escape handler must yield when TaskDetail overlay is open`);
+  }
+});
+
+test("Classic mode keeps office thumbnail strip in chat column and adds traditional task panel toggle", () => {
+  const groupChat = readFileSync("web/src/GroupChat.vue", "utf8");
+  assert.match(
+    groupChat,
+    /@click="toggleTaskPanel"><Icon name="tasks" :size="15" \/><span class="hide-mobile">任务面板<\/span><\/button>/,
+    "GroupChat classic header must expose traditional 任务面板 button alongside 疆域图 & 星空图",
+  );
+  // TownStreetStrip stays inside .group-chat (classic left chat column) without .classic-right-pane wrapper
+  const chatSectionMatch = groupChat.match(/<section[\s\S]*?class="group-chat"[\s\S]*?<\/section>/);
+  assert.ok(chatSectionMatch, "GroupChat must render .group-chat section");
+  assert.match(chatSectionMatch[0], /<TownStreetStrip/, "TownStreetStrip must stay inside .group-chat");
+  assert.doesNotMatch(groupChat, /classic-right-pane/, "GroupChat must not wrap right pane in .classic-right-pane");
+
+  const groupWork = readFileSync("web/src/GroupWork.vue", "utf8");
+  assert.match(groupWork, /import GroupTaskListPanel from "\.\/GroupTaskListPanel\.vue";/);
+  assert.match(groupWork, /<GroupTaskListPanel[\s\S]*?v-if="!selectedKey && mapKind === 'list'"/);
+  assert.match(groupWork, /\.group-work\.list-mode\s*\{[^}]*width:\s*clamp\(380px,\s*50%,\s*880px\)/);
+});
+
+test("Town viewport reporting enforces request timeout, single guarded network retry, and timer cleanup", () => {
+  for (const path of ["web/src/GroupPixelTown.vue", "web/src/TownStreetStrip.vue"]) {
+    const src = readFileSync(path, "utf8");
+    assert.match(src, /const VIEWPORT_REQUEST_TIMEOUT_MS = 12_000;/, `${path} must define 12s viewport request timeout`);
+    assert.match(src, /\{\s*timeout:\s*VIEWPORT_REQUEST_TIMEOUT_MS\s*\}/, `${path} must pass timeout option to /town/viewport POST`);
+    assert.match(src, /err\?\.network && !err\?\.aborted/, `${path} must retry only on transient network errors`);
+    assert.match(src, /isRetry:\s*true/, `${path} must cap viewport retry to a single retry`);
+    assert.match(src, /onBeforeUnmount\(\(\) => \{[\s\S]*?clearViewportRetry\(\)/, `${path} must clear pending viewport retry timer on unmount`);
+  }
+});

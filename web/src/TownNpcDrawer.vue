@@ -22,7 +22,8 @@ import { chatCardVisibility, continuesPrevious, taskDisplayTitle } from "./conve
 import { groupMembers } from "./group.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { commandTextForBot, hasActionModifier, isImeEvent } from "./mention.js";
-import { taskLabel, taskTone, needsAttention, isEnded } from "./task-status";
+import { taskLabel, taskTone, needsAttention, isEnded, shortTime } from "./task-status";
+import { chainEdgeLabel, groupTasksByChain } from "../../shared/task-chain";
 import { theme } from "./theme.js";
 import {
   formatNpcRestBadge,
@@ -283,8 +284,32 @@ const empTasks = computed(() => {
     displayTitle: taskDisplayTitle(t),
   }));
   const rank = (t) => (needsAttention(t.status) ? 0 : !isEnded(t.status) ? 1 : 2);
-  return rows.sort((a, b) => rank(a) - rank(b) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+  return rows.sort((a, b) => rank(a) - rank(b) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
 });
+
+const groupedEmpTasks = computed(() => groupTasksByChain(empTasks.value));
+const toggledTaskChains = ref(new Map());
+function isTaskChainExpanded(group) {
+  return toggledTaskChains.value.has(group.chainId)
+    ? toggledTaskChains.value.get(group.chainId)
+    : (group.hasActive || group.hasAttention);
+}
+function toggleTaskChain(chainId, current) {
+  const next = new Map(toggledTaskChains.value);
+  next.set(chainId, !current);
+  toggledTaskChains.value = next;
+}
+function taskChainEdgeText(node) {
+  const label = chainEdgeLabel(node.edgeKind);
+  if (!label) return "";
+  return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
+}
+function taskPreviewNote(task) {
+  if (!task) return "";
+  if (task.status === "waiting") return task.waiting || "";
+  if (task.status === "approval") return task.approval || "";
+  return task.summary || task.progress?.at(-1)?.text || task.queueReason || "";
+}
 
 const groupTasks = computed(() => {
   const out = [];
@@ -905,7 +930,7 @@ async function claimTaskTrophy(task) {
 
 function onKeydown(e) {
   if (e.key === "Escape") {
-    if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
+    if (typeof document !== "undefined" && document.querySelector(".town-task-backdrop, .vega-lightbox")) return;
     e.preventDefault();
     e.stopPropagation();
     emit("close");
@@ -1236,44 +1261,99 @@ onBeforeUnmount(() => {
         <p>前往任务看板发布新需求，或在对话中直接 @{{ npcName }} 安排工作即可。</p>
       </div>
       <div v-else class="drawer-task-list">
-        <article
-          v-for="task in empTasks"
-          :key="task.id"
-          class="drawer-task-card"
-          :class="{ urgent: needsAttention(task.status) }"
-        >
-          <div class="dt-top" @click="emit('open-task', { employeeId, taskId: task.id, title: task.displayTitle })">
-            <span class="dt-status" :class="'tone-' + taskTone(task.status)">
-              <template v-if="needsAttention(task.status)">[!] </template>{{ taskLabel(task.status) }}
-            </span>
-            <time>{{ formatRelativeAge(task.updatedAt || task.createdAt) }}</time>
-          </div>
-          <button
-            type="button"
-            class="dt-title-btn"
-            @click="emit('open-task', { employeeId, taskId: task.id, title: task.displayTitle })"
+        <template v-for="group in groupedEmpTasks" :key="group.kind === 'single' ? group.task.id : 'chain-' + group.chainId">
+          <article
+            v-if="group.kind === 'single'"
+            class="drawer-task-card"
+            :class="{ urgent: needsAttention(group.task.status) }"
           >
-            {{ task.displayTitle }}
-          </button>
-          <div class="dt-actions">
+            <div class="dt-top" @click="emit('open-task', { employeeId, taskId: group.task.id, title: group.task.displayTitle })">
+              <span class="dt-status" :class="'tone-' + taskTone(group.task.status)">
+                <template v-if="needsAttention(group.task.status)">[!] </template>{{ taskLabel(group.task.status) }}
+              </span>
+              <time :title="formatRelativeAge(group.task.finishedAt || group.task.createdAt)">{{ shortTime(group.task.finishedAt || group.task.createdAt) }}</time>
+            </div>
             <button
               type="button"
-              class="glass-sm-btn"
-              @click="emit('open-task', { employeeId, taskId: task.id, title: task.displayTitle })"
+              class="dt-title-btn"
+              :title="group.task.displayTitle"
+              @click="emit('open-task', { employeeId, taskId: group.task.id, title: group.task.displayTitle })"
             >
-              {{ needsAttention(task.status) ? "立即处理 →" : "查看任务详情" }}
+              <span class="dt-title-text">{{ group.task.displayTitle }}</span>
             </button>
+            <p v-if="taskPreviewNote(group.task)" class="dt-note" :title="taskPreviewNote(group.task)">{{ taskPreviewNote(group.task) }}</p>
+            <div class="dt-actions">
+              <button
+                type="button"
+                class="glass-sm-btn"
+                @click="emit('open-task', { employeeId, taskId: group.task.id, title: group.task.displayTitle })"
+              >
+                {{ needsAttention(group.task.status) ? "立即处理 →" : "查看任务详情" }}
+              </button>
+              <button
+                v-if="(group.task.status === 'done' || group.task.status === 'sealed') && !readonly"
+                type="button"
+                class="amber-sm-btn"
+                :disabled="claimedTaskIds.has(group.task.id) || claimingIds.has(group.task.id)"
+                @click="claimTaskTrophy(group.task)"
+              >
+                {{ claimedTaskIds.has(group.task.id) ? "🏆 已入纪念架" : claimingIds.has(group.task.id) ? "镌刻中…" : "🏆 留念入架" }}
+              </button>
+            </div>
+          </article>
+          <article
+            v-else
+            class="drawer-task-card drawer-chain-card"
+            :class="{ urgent: group.hasAttention }"
+          >
             <button
-              v-if="(task.status === 'done' || task.status === 'sealed') && !readonly"
               type="button"
-              class="amber-sm-btn"
-              :disabled="claimedTaskIds.has(task.id) || claimingIds.has(task.id)"
-              @click="claimTaskTrophy(task)"
+              class="dt-chain-head"
+              :aria-expanded="isTaskChainExpanded(group)"
+              @click="toggleTaskChain(group.chainId, isTaskChainExpanded(group))"
             >
-              {{ claimedTaskIds.has(task.id) ? "🏆 已入纪念架" : claimingIds.has(task.id) ? "镌刻中…" : "🏆 留念入架" }}
+              <div class="dt-top">
+                <span class="dt-status" :class="'tone-' + taskTone(group.headTask.status)">
+                  <template v-if="group.hasAttention">[!] </template>{{ taskLabel(group.headTask.status) }}
+                </span>
+                <span class="dt-chain-meta">
+                  <span class="dt-chain-pill">任务链 · {{ group.count }} 节点</span>
+                  <time>{{ shortTime(group.headTask.finishedAt || group.headTask.createdAt) }}</time>
+                  <Icon :name="isTaskChainExpanded(group) ? 'down' : 'right'" :size="13" />
+                </span>
+              </div>
+              <span class="dt-title-text" :title="group.chainTitle || group.headTask.displayTitle">{{ group.chainTitle || group.headTask.displayTitle }}</span>
             </button>
-          </div>
-        </article>
+            <div v-if="isTaskChainExpanded(group)" class="dt-chain-nodes">
+              <div v-for="node in group.nodes" :key="node.id" class="dt-chain-node-row">
+                <template v-if="!node.missing && node.task">
+                  <button
+                    type="button"
+                    class="dt-chain-node-btn"
+                    :title="node.task.displayTitle"
+                    @click="emit('open-task', { employeeId, taskId: node.task.id, title: node.task.displayTitle })"
+                  >
+                    <span v-if="node.task.chainSeq" class="dt-chain-seq">#{{ node.task.chainSeq }}</span>
+                    <span v-if="taskChainEdgeText(node)" class="dt-chain-edge">{{ taskChainEdgeText(node) }}</span>
+                    <span class="dt-chain-node-title">{{ node.task.displayTitle }}</span>
+                    <span class="dt-chain-node-status" :class="'tone-' + taskTone(node.task.status)">{{ taskLabel(node.task.status) }}</span>
+                  </button>
+                  <button
+                    v-if="(node.task.status === 'done' || node.task.status === 'sealed') && !readonly"
+                    type="button"
+                    class="amber-sm-btn dt-node-trophy"
+                    :disabled="claimedTaskIds.has(node.task.id) || claimingIds.has(node.task.id)"
+                    :title="claimedTaskIds.has(node.task.id) ? '已入纪念架' : '留念入架'"
+                    @click="claimTaskTrophy(node.task)"
+                  >
+                    {{ claimedTaskIds.has(node.task.id) ? "🏆" : "🏆 留念" }}
+                  </button>
+                </template>
+                <span v-else class="dt-chain-missing">已删除的前置任务</span>
+              </div>
+            </div>
+          </article>
+        </template>
       </div>
     </div>
 
@@ -1879,7 +1959,9 @@ onBeforeUnmount(() => {
   color: #64748b;
 }
 .scroll-pane {
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 14px 16px 18px;
   gap: 16px;
 }
@@ -1913,11 +1995,17 @@ onBeforeUnmount(() => {
 }
 .drawer-task-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
 }
 .drawer-task-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 12px 13px;
   border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 12px;
@@ -1932,11 +2020,20 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
   font-size: 11px;
   color: #64748b;
   cursor: pointer;
 }
+.dt-top time {
+  flex: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .dt-status {
+  flex: none;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: 999px;
   font-weight: 600;
@@ -1946,8 +2043,13 @@ onBeforeUnmount(() => {
 .dt-status.tone-warn { background: #dc2626; color: #ffffff; }
 .dt-status.tone-info { background: rgba(40, 96, 225, 0.12); color: #1c4cbc; }
 .dt-status.tone-ok { background: rgba(22, 131, 74, 0.12); color: #15803d; }
+.dt-status.tone-danger { background: rgba(220, 38, 38, 0.12); color: #b91c1c; }
 .dt-title-btn {
-  justify-content: flex-start;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1958,6 +2060,146 @@ onBeforeUnmount(() => {
   text-align: left;
   white-space: normal;
   line-height: 1.45;
+}
+.dt-title-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.45;
+}
+.dt-note {
+  margin: 0;
+  min-width: 0;
+  font-size: 11.5px;
+  color: #64748b;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.dt-chain-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #15181e;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  white-space: normal;
+}
+.dt-chain-head:hover:not(:disabled) {
+  background: transparent;
+}
+.dt-chain-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 500;
+}
+.dt-chain-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(40, 96, 225, 0.1);
+  color: #1c4cbc;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dt-chain-nodes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+}
+.dt-chain-node-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dt-chain-node-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(248, 250, 252, 0.9);
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 500;
+  justify-content: flex-start;
+  overflow: hidden;
+}
+.dt-chain-node-btn:hover:not(:disabled) {
+  background: rgba(40, 96, 225, 0.09);
+  color: #15181e;
+}
+.dt-chain-seq {
+  flex: none;
+  color: #64748b;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.dt-chain-edge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
+  font-size: 10px;
+  font-weight: 600;
+}
+.dt-chain-node-title {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.dt-chain-node-status {
+  flex: none;
+  font-size: 10.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+.dt-chain-node-status.tone-ok { color: #15803d; }
+.dt-chain-node-status.tone-warn { color: #dc2626; }
+.dt-chain-node-status.tone-info { color: #1c4cbc; }
+.dt-chain-node-status.tone-danger { color: #b91c1c; }
+.dt-node-trophy {
+  flex: none;
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+.dt-chain-missing {
+  font-size: 11px;
+  color: #94a3b8;
+  font-style: italic;
+  padding: 2px 6px;
 }
 .dt-actions {
   display: flex;
@@ -2191,12 +2433,37 @@ onBeforeUnmount(() => {
 }
 [data-town-theme="dark"] .name-row h2,
 [data-town-theme="dark"] .dt-title-btn,
+[data-town-theme="dark"] .dt-chain-head,
 [data-town-theme="dark"] .tl-head,
 [data-town-theme="dark"] .ep-text,
 [data-town-theme="dark"] .view-who,
 [data-town-theme="dark"] .drawer-chat-empty strong,
 [data-town-theme="dark"] .drawer-typing-head strong {
   color: #eef2ff;
+}
+[data-town-theme="dark"] .dt-note,
+[data-town-theme="dark"] .dt-chain-meta,
+[data-town-theme="dark"] .dt-chain-seq {
+  color: #94a3c4;
+}
+[data-town-theme="dark"] .dt-chain-pill {
+  background: rgba(122, 162, 255, 0.18);
+  color: #a9c4ff;
+}
+[data-town-theme="dark"] .dt-chain-nodes {
+  border-top-color: rgba(148, 174, 240, 0.14);
+}
+[data-town-theme="dark"] .dt-chain-node-btn {
+  background: rgba(15, 20, 36, 0.72);
+  color: #dce5fa;
+}
+[data-town-theme="dark"] .dt-chain-node-btn:hover:not(:disabled) {
+  background: rgba(122, 162, 255, 0.16);
+  color: #ffffff;
+}
+[data-town-theme="dark"] .dt-chain-edge {
+  background: rgba(148, 174, 240, 0.14);
+  color: #cbd5f0;
 }
 [data-town-theme="dark"] .life-beat-card {
   border-color: rgba(74, 222, 128, 0.24);
