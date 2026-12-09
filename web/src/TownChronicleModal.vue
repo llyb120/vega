@@ -3,24 +3,16 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import { theme } from "./theme.js";
-import {
-  CHRONICLE_KIND_META,
-  formatChronicleWeather,
-  formatShortTownDate,
-  getZoneLabel,
-} from "./town-ui.js";
 
 const props = defineProps({
   api: Function,
   groupId: String,
   groupName: String,
-  latestChronicle: Object,
   employees: { type: Array, default: () => [] },
 });
 
 const emit = defineEmits([
   "close",
-  "focus-story",
   "open-task",
   "open-chat",
   "focus-npc",
@@ -37,21 +29,18 @@ const TASK_MOMENT_KINDS = new Set([
 
 const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
+const RECENT_DAYS = 3;
+const RECENT_LIMIT = 30;
 const LOOKBACK_OPTIONS = [
-  { id: "today", label: "今天", days: 7, limit: 80 },
-  { id: "7d", label: "近7天", days: 7, limit: 80 },
-  { id: "14d", label: "近14天", days: 14, limit: 120 },
+  { id: "today", label: "今天", days: 1, limit: 24 },
+  { id: "recent", label: "近3天", days: RECENT_DAYS, limit: RECENT_LIMIT },
 ];
 
-const activeView = ref("moments"); // "moments" | "archive"
 const selectedEmployeeId = ref("");
 const taskOnly = ref(false);
-const lookbackWindow = ref("7d");
+const lookbackWindow = ref("recent");
 const glanceExpanded = ref(true);
-const editorialExpanded = ref(false);
 
-const issues = shallowRef(props.latestChronicle ? [props.latestChronicle] : []);
-const activeIndex = ref(0);
 const moments = shallowRef([]);
 const memberSummaries = shallowRef([]);
 const stats = shallowRef(null);
@@ -62,7 +51,7 @@ const error = ref("");
 
 let fetchToken = 0;
 let hasMarkedRead = false;
-let loadedDays = 7;
+let loadedDays = RECENT_DAYS;
 
 const empMap = computed(() => {
   const map = new Map();
@@ -72,9 +61,6 @@ const empMap = computed(() => {
   }
   return map;
 });
-
-const latestIssue = computed(() => issues.value[0] || props.latestChronicle || null);
-const activeIssue = computed(() => issues.value[activeIndex.value] || latestIssue.value || null);
 
 function formatBeijingDayKey(ms) {
   const d = new Date(ms + 8 * 3_600_000);
@@ -273,12 +259,9 @@ async function fetchChronicles({ forceMarkRead = false } = {}) {
     loadedOnce.value = true;
     // Defensive fallback if an older backend ever returns a bare TownChronicle[] array.
     if (Array.isArray(res)) {
-      issues.value = res;
-      if (activeIndex.value >= res.length) activeIndex.value = 0;
       moments.value = [];
       memberSummaries.value = [];
       stats.value = null;
-      if (res.length > 0) activeView.value = "archive";
       if (!hasMarkedRead) {
         hasMarkedRead = true;
         emit("marked-read");
@@ -286,10 +269,6 @@ async function fetchChronicles({ forceMarkRead = false } = {}) {
       return;
     }
     if (res && typeof res === "object") {
-      if (Array.isArray(res.chronicles)) {
-        issues.value = res.chronicles;
-        if (activeIndex.value >= res.chronicles.length) activeIndex.value = 0;
-      }
       moments.value = Array.isArray(res.moments) ? res.moments : [];
       memberSummaries.value = Array.isArray(res.memberSummaries) ? res.memberSummaries : [];
       stats.value = res.stats && typeof res.stats === "object" ? res.stats : null;
@@ -300,7 +279,7 @@ async function fetchChronicles({ forceMarkRead = false } = {}) {
     }
   } catch (e) {
     if (token !== fetchToken) return;
-    error.value = e?.message || "加载工作室晨报失败";
+    error.value = e?.message || "加载团队朋友圈失败";
   } finally {
     if (token === fetchToken) loading.value = false;
   }
@@ -310,7 +289,6 @@ function selectMember(employeeId) {
   const next = employeeId && selectedEmployeeId.value === employeeId ? "" : employeeId || "";
   if (next === selectedEmployeeId.value) return;
   selectedEmployeeId.value = next;
-  activeView.value = "moments";
   void fetchChronicles();
 }
 
@@ -326,10 +304,10 @@ function selectLookback(id) {
 
 function resetFilters() {
   const hadEmployee = Boolean(selectedEmployeeId.value);
-  const needDaysRefetch = loadedDays !== 7;
+  const needDaysRefetch = loadedDays !== RECENT_DAYS;
   selectedEmployeeId.value = "";
   taskOnly.value = false;
-  lookbackWindow.value = "7d";
+  lookbackWindow.value = "recent";
   if (hadEmployee || needDaysRefetch) {
     void fetchChronicles();
   }
@@ -361,35 +339,6 @@ function memberSummaryCounts(member) {
   if (member.attentionCount > 0) parts.push({ tone: "attention", text: `待关注 ${member.attentionCount}` });
   if (member.failedCount > 0) parts.push({ tone: "failed", text: `异常 ${member.failedCount}` });
   return parts;
-}
-
-function storyActors(item) {
-  return (item.involvedEmployeeIds || [])
-    .map((id) => {
-      const emp = empMap.value.get(id);
-      if (!emp) return null;
-      return { id, name: emp.name, avatar: emp.avatar || "" };
-    })
-    .filter(Boolean);
-}
-
-function kindInfo(kind) {
-  return CHRONICLE_KIND_META[kind] || CHRONICLE_KIND_META.quirk;
-}
-
-function clickStory(item) {
-  const leadId =
-    item.involvedEmployeeIds?.find((id) => empMap.value.has(id)) ||
-    item.involvedEmployeeIds?.[0] ||
-    "";
-  const draft =
-    item.chatPromptHint || `刚在《工作室晨报》看到「${item.headline}」，来聊聊当时发生了什么！`;
-  emit("focus-story", {
-    employeeId: leadId,
-    zone: item.zone,
-    draft,
-    headline: item.headline,
-  });
 }
 
 function onKeydown(e) {
@@ -427,33 +376,10 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="cover-actions">
-            <div class="view-seg" role="tablist" aria-label="晨报视图切换">
-              <button
-                type="button"
-                role="tab"
-                class="view-seg-btn"
-                :class="{ active: activeView === 'moments' }"
-                :aria-selected="activeView === 'moments'"
-                @click="activeView = 'moments'"
-              >
-                动态流
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="view-seg-btn"
-                :class="{ active: activeView === 'archive' }"
-                :aria-selected="activeView === 'archive'"
-                @click="activeView = 'archive'"
-              >
-                往期简报
-                <span v-if="issues.length > 0" class="seg-count">{{ issues.length }}</span>
-              </button>
-            </div>
             <button
               type="button"
               class="glass-close-btn"
-              aria-label="关闭晨报"
+              aria-label="关闭团队朋友圈"
               title="关闭 (Esc)"
               @click="emit('close')"
             >
@@ -465,16 +391,10 @@ onBeforeUnmount(() => {
         <div class="cover-main">
           <div class="cover-title-block">
             <h1>{{ groupName }}</h1>
-            <p class="cover-sub">
-              {{
-                activeView === "moments"
-                  ? "记录每位成员的任务交付、推进进展与团队日常"
-                  : activeIssue?.subtitle || "团队交付进展、茶水间趣闻与工作室精选简报"
-              }}
-            </p>
+            <p class="cover-sub">记录每位成员近期的任务交付、推进进展与团队日常</p>
           </div>
 
-          <div v-if="activeView === 'moments'" class="stat-pills" aria-label="今日任务统计">
+          <div class="stat-pills" aria-label="今日任务统计">
             <span class="stat-pill is-done">
               <span class="stat-dot" aria-hidden="true"></span>
               今日完成 <strong>{{ headerStats.completedToday }}</strong>
@@ -491,15 +411,11 @@ onBeforeUnmount(() => {
               待关注 <strong>{{ headerStats.attentionCount }}</strong>
             </span>
           </div>
-
-          <span v-else-if="activeIssue?.weatherSummary" class="weather-pill">
-            {{ formatChronicleWeather(activeIssue.weatherSummary) }}
-          </span>
         </div>
       </header>
 
       <!-- MOMENTS FILTER TOOLBAR -->
-      <div v-if="activeView === 'moments'" class="moments-toolbar">
+      <div class="moments-toolbar">
         <div
           v-if="memberSummaries.length > 0"
           class="member-strip"
@@ -609,20 +525,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ARCHIVE ISSUE RAIL -->
-      <nav v-else-if="issues.length > 1" class="issue-rail" aria-label="往期晨报">
-        <button
-          v-for="(issue, idx) in issues"
-          :key="issue.id"
-          type="button"
-          class="issue-tab"
-          :class="{ active: idx === activeIndex }"
-          @click="activeIndex = idx"
-        >
-          第 {{ issue.issueNumber }} 期 · 第 {{ issue.townDay }} 日
-        </button>
-      </nav>
-
       <!-- MAIN SCROLL BODY -->
       <div class="moments-body">
         <div v-if="error" class="moments-error" role="alert">
@@ -630,58 +532,14 @@ onBeforeUnmount(() => {
           <button type="button" class="retry-btn" @click="fetchChronicles()">重试</button>
         </div>
 
-        <!-- ==================== MOMENTS VIEW ==================== -->
-        <template v-if="activeView === 'moments'">
-          <!-- Collapsible 1-line Editorial Callout when latest chronicle exists -->
-          <div v-if="latestIssue" class="editorial-callout" :class="{ expanded: editorialExpanded }">
-            <div class="editorial-bar">
-              <button
-                type="button"
-                class="editorial-toggle"
-                :aria-expanded="editorialExpanded"
-                @click="editorialExpanded = !editorialExpanded"
-              >
-                <span class="editorial-kicker">第 {{ latestIssue.issueNumber }} 期简报</span>
-                <span class="editorial-title">{{ latestIssue.title }}</span>
-                <span v-if="latestIssue.weatherSummary" class="editorial-weather hide-xs">
-                  {{ formatChronicleWeather(latestIssue.weatherSummary) }}
-                </span>
-                <Icon
-                  :name="editorialExpanded ? 'down' : 'right'"
-                  :size="13"
-                  class="editorial-chevron"
-                />
-              </button>
-              <button
-                type="button"
-                class="editorial-jump"
-                @click="activeIndex = 0; activeView = 'archive'"
-              >
-                查看简报
-              </button>
-            </div>
+        <!-- Initial Loading Skeleton -->
+        <div v-if="loading && !loadedOnce" class="moments-empty">
+          <span class="spinner" aria-hidden="true"></span>
+          <strong>正在整理团队朋友圈…</strong>
+          <p>同步成员近期任务交付与工作室动态</p>
+        </div>
 
-            <div v-if="editorialExpanded" class="editorial-detail">
-              <p v-if="latestIssue.subtitle" class="editorial-sub">{{ latestIssue.subtitle }}</p>
-              <ul v-if="(latestIssue.items || []).length > 0" class="editorial-bullets">
-                <li v-for="story in (latestIssue.items || []).slice(0, 3)" :key="story.id">
-                  <button type="button" class="editorial-bullet-btn" @click="clickStory(story)">
-                    <span>{{ kindInfo(story.kind).icon }}</span>
-                    <span class="editorial-bullet-text">{{ story.headline }}</span>
-                  </button>
-                </li>
-              </ul>
-            </div>
-          </div>
-
-          <!-- Initial Loading Skeleton -->
-          <div v-if="loading && !loadedOnce" class="moments-empty">
-            <span class="spinner" aria-hidden="true"></span>
-            <strong>正在整理团队朋友圈…</strong>
-            <p>同步成员近期任务交付与工作室动态</p>
-          </div>
-
-          <template v-else>
+        <template v-else>
             <!-- Single-member focused summary card -->
             <section
               v-if="activeMember"
@@ -833,22 +691,13 @@ onBeforeUnmount(() => {
                     : "成员认领与交付群任务、解锁荣誉或互相交流后，这里会自动生成简洁的动态流。"
                 }}
               </p>
-              <div class="empty-actions">
+              <div v-if="hasActiveFilter" class="empty-actions">
                 <button
-                  v-if="hasActiveFilter"
                   type="button"
                   class="empty-btn is-primary"
                   @click="resetFilters"
                 >
                   查看全部
-                </button>
-                <button
-                  v-if="issues.length > 0"
-                  type="button"
-                  class="empty-btn"
-                  @click="activeView = 'archive'"
-                >
-                  浏览往期简报
                 </button>
               </div>
             </div>
@@ -1086,80 +935,6 @@ onBeforeUnmount(() => {
                 </div>
               </section>
             </div>
-          </template>
-        </template>
-
-        <!-- ==================== ARCHIVE VIEW (往期简报) ==================== -->
-        <template v-else>
-          <div v-if="loading && !activeIssue" class="moments-empty">
-            <span class="spinner" aria-hidden="true"></span>
-            <strong>正在整理往期工作室简报…</strong>
-          </div>
-
-          <div v-else-if="!activeIssue" class="moments-empty">
-            <span class="empty-stamp" aria-hidden="true">📰</span>
-            <strong>暂无往期简报</strong>
-            <p>
-              离屏一段时间返回或度过一个完整周期后，系统会自动汇编一期工作室简报归档在此。
-            </p>
-            <button type="button" class="empty-btn is-primary" @click="activeView = 'moments'">
-              返回动态流
-            </button>
-          </div>
-
-          <div v-else class="stories-layout">
-            <div class="headline-banner">
-              <span class="headline-kicker">
-                第 {{ activeIssue.issueNumber }} 期 · 第 {{ activeIssue.townDay }} 日
-              </span>
-              <h2>{{ activeIssue.title }}</h2>
-              <time>{{ formatShortTownDate(activeIssue.createdAt) }}</time>
-            </div>
-
-            <div v-if="(activeIssue.items || []).length === 0" class="moments-empty is-compact">
-              <p>本期简报暂无专栏条目，可切换至「动态流」查看具体任务进展。</p>
-            </div>
-
-            <div v-else class="stories-grid">
-              <article
-                v-for="item in activeIssue.items || []"
-                :key="item.id"
-                class="story-card"
-                tabindex="0"
-                @click="clickStory(item)"
-                @keydown.enter="clickStory(item)"
-              >
-                <div class="story-top">
-                  <span class="story-kind" :class="'tone-' + kindInfo(item.kind).tone">
-                    {{ kindInfo(item.kind).icon }} {{ kindInfo(item.kind).label }}
-                  </span>
-                  <span class="story-zone">{{ getZoneLabel(item.zone) }}</span>
-                </div>
-
-                <h3 class="story-headline">{{ item.headline }}</h3>
-                <p class="story-body">{{ item.body }}</p>
-
-                <footer class="story-foot">
-                  <div class="story-portraits">
-                    <div v-for="actor in storyActors(item)" :key="actor.id" class="portrait-pill">
-                      <span class="mini-avatar">
-                        <EmployeeAvatar
-                          :employee-id="actor.id"
-                          :name="actor.name"
-                          :avatar="actor.avatar"
-                        />
-                      </span>
-                      <span>{{ actor.name }}</span>
-                    </div>
-                  </div>
-                  <span class="chat-link-cta">
-                    去聊当事人
-                    <Icon name="right" :size="12" />
-                  </span>
-                </footer>
-              </article>
-            </div>
-          </div>
         </template>
       </div>
     </section>
@@ -1253,41 +1028,6 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex: none;
-}
-.view-seg {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px;
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.78);
-}
-.view-seg-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 25px;
-  min-height: 25px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: #475569;
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
-}
-.view-seg-btn.active {
-  background: #1e293b;
-  color: #ffffff;
-  font-weight: 600;
-}
-.seg-count {
-  font-size: 10px;
-  opacity: 0.78;
-  font-variant-numeric: tabular-nums;
 }
 .glass-close-btn {
   display: inline-grid;
@@ -1390,20 +1130,6 @@ onBeforeUnmount(() => {
 }
 .stat-pill.is-attention .stat-dot {
   background: #f59e0b;
-}
-.weather-pill {
-  flex: none;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding: 3.5px 10px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.86);
-  font-size: 11.5px;
-  font-weight: 500;
-  color: #475569;
-  white-space: nowrap;
 }
 
 /* Toolbar: Member Strip + Quick Filters */
@@ -1642,126 +1368,6 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
-}
-
-/* Collapsible Editorial Callout */
-.editorial-callout {
-  min-width: 0;
-  max-width: 100%;
-  margin-bottom: 12px;
-  border: 1px solid rgba(40, 96, 225, 0.14);
-  border-radius: 11px;
-  background: rgba(239, 246, 255, 0.56);
-  overflow: hidden;
-}
-.editorial-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-  padding: 6px 10px;
-}
-.editorial-toggle {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: #1e293b;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-.editorial-kicker {
-  flex: none;
-  padding: 1.5px 7px;
-  border-radius: 999px;
-  background: rgba(40, 96, 225, 0.12);
-  color: #1c4cbc;
-  font-size: 10.5px;
-  font-weight: 600;
-}
-.editorial-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 600;
-}
-.editorial-weather {
-  flex: none;
-  font-size: 11px;
-  color: #64748b;
-}
-.editorial-chevron {
-  flex: none;
-  color: #64748b;
-}
-.editorial-jump {
-  flex: none;
-  padding: 2.5px 8px;
-  border: 1px solid rgba(40, 96, 225, 0.22);
-  border-radius: 999px;
-  background: #ffffff;
-  color: #1c4cbc;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.editorial-jump:hover {
-  background: #eff6ff;
-}
-.editorial-detail {
-  padding: 0 12px 10px;
-  border-top: 1px solid rgba(40, 96, 225, 0.08);
-}
-.editorial-sub {
-  margin: 7px 0 6px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  font-size: 12px;
-  color: #475569;
-  line-height: 1.5;
-}
-.editorial-bullets {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
-  min-width: 0;
-}
-.editorial-bullet-btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-width: 0;
-  padding: 3px 6px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #334155;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-.editorial-bullet-btn:hover {
-  background: rgba(40, 96, 225, 0.08);
-  color: #1c4cbc;
-}
-.editorial-bullet-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Team Glance Card ("每个人做了什么") */
@@ -2514,237 +2120,6 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
-/* Archive View (往期简报) */
-.issue-rail {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 8px 20px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
-  background: rgba(248, 250, 252, 0.72);
-}
-.issue-rail::-webkit-scrollbar {
-  display: none;
-}
-.issue-tab {
-  flex: none;
-  min-height: 27px;
-  padding: 0 11px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.85);
-  color: #475569;
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.issue-tab.active {
-  border-color: rgba(40, 96, 225, 0.36);
-  background: #2860e1;
-  color: #ffffff;
-  font-weight: 600;
-}
-.stories-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
-  min-width: 0;
-}
-.headline-banner {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-  padding: 12px 15px;
-  border: 1px solid rgba(40, 96, 225, 0.18);
-  border-radius: 13px;
-  background: linear-gradient(135deg, rgba(235, 241, 255, 0.72) 0%, rgba(248, 250, 252, 0.92) 100%);
-}
-.headline-kicker {
-  flex: none;
-  white-space: nowrap;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: #2860e1;
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 600;
-}
-.headline-banner h2 {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  font-size: 15px;
-  font-weight: 700;
-  color: #15181e;
-}
-.headline-banner time {
-  flex: none;
-  white-space: nowrap;
-  font-family: var(--mono);
-  font-size: 11px;
-  color: #64748b;
-}
-.stories-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr));
-  gap: 12px;
-  min-width: 0;
-}
-.story-card {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  padding: 14px 15px;
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  border-radius: 13px;
-  background: #ffffff;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
-  cursor: pointer;
-  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
-}
-.story-card:hover,
-.story-card:focus-visible {
-  transform: translateY(-2px);
-  border-color: rgba(40, 96, 225, 0.34);
-  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.09);
-  outline: none;
-}
-.story-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-.story-kind {
-  flex: none;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-}
-.story-kind.tone-blue,
-.story-kind.tone-gold {
-  background: rgba(40, 96, 225, 0.1);
-  color: #1c4cbc;
-}
-.story-kind.tone-rose {
-  background: rgba(225, 29, 72, 0.1);
-  color: #be123c;
-}
-.story-kind.tone-amber {
-  background: rgba(217, 119, 6, 0.12);
-  color: #b45309;
-}
-.story-kind.tone-teal {
-  background: rgba(14, 116, 144, 0.1);
-  color: #0e7490;
-}
-.story-kind.tone-sage {
-  background: rgba(22, 131, 74, 0.11);
-  color: #15803d;
-}
-.story-zone {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  font-weight: 500;
-  color: #64748b;
-}
-.story-headline {
-  margin: 0;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  font-size: 14px;
-  font-weight: 700;
-  color: #15181e;
-  line-height: 1.4;
-}
-.story-body {
-  margin: 0;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  font-size: 12.5px;
-  color: #475569;
-  line-height: 1.62;
-  flex: 1;
-}
-.story-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-  padding-top: 9px;
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
-}
-.story-portraits {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.portrait-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  min-width: 0;
-  overflow: hidden;
-  padding: 2px 8px 2px 3px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 999px;
-  background: rgba(248, 250, 252, 0.9);
-  font-size: 11px;
-  font-weight: 600;
-  color: #334155;
-}
-.portrait-pill > span:last-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.mini-avatar {
-  display: inline-grid;
-  flex: none;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  overflow: hidden;
-}
-.chat-link-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex: none;
-  margin-left: auto;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: #2860e1;
-  white-space: nowrap;
-}
-
 /* ==================== DARK GLASS THEME (ink-dark) ==================== */
 [data-town-theme="dark"] .moments-modal {
   background: rgba(16, 22, 38, 0.96);
@@ -2770,14 +2145,10 @@ onBeforeUnmount(() => {
 [data-town-theme="dark"] .glance-sub,
 [data-town-theme="dark"] .glance-toggle-label,
 [data-town-theme="dark"] .focus-activity,
-[data-town-theme="dark"] .editorial-weather,
-[data-town-theme="dark"] .editorial-chevron,
 [data-town-theme="dark"] .task-card-top,
 [data-town-theme="dark"] .task-card-meta,
 [data-town-theme="dark"] .meta-location,
 [data-town-theme="dark"] .meta-peers,
-[data-town-theme="dark"] .headline-banner time,
-[data-town-theme="dark"] .story-zone,
 [data-town-theme="dark"] .moments-empty p {
   color: #94a3c4;
 }
@@ -2787,24 +2158,10 @@ onBeforeUnmount(() => {
 [data-town-theme="dark"] .glance-head,
 [data-town-theme="dark"] .moment-text,
 [data-town-theme="dark"] .task-card-title,
-[data-town-theme="dark"] .moments-empty strong,
-[data-town-theme="dark"] .headline-banner h2,
-[data-town-theme="dark"] .story-headline {
+[data-town-theme="dark"] .moments-empty strong {
   color: #eef2ff;
 }
-[data-town-theme="dark"] .view-seg {
-  border-color: rgba(148, 174, 240, 0.16);
-  background: rgba(255, 255, 255, 0.05);
-}
-[data-town-theme="dark"] .view-seg-btn {
-  color: #b7c4e0;
-}
-[data-town-theme="dark"] .view-seg-btn.active {
-  background: #3b6ef5;
-  color: #ffffff;
-}
 [data-town-theme="dark"] .glass-close-btn,
-[data-town-theme="dark"] .weather-pill,
 [data-town-theme="dark"] .refresh-btn,
 [data-town-theme="dark"] .empty-btn:not(.is-primary) {
   background: rgba(255, 255, 255, 0.05);
@@ -2905,33 +2262,6 @@ onBeforeUnmount(() => {
   border-color: rgba(248, 113, 113, 0.4);
   color: #fecaca;
 }
-[data-town-theme="dark"] .editorial-callout {
-  border-color: rgba(122, 162, 255, 0.22);
-  background: rgba(40, 62, 114, 0.22);
-}
-[data-town-theme="dark"] .editorial-toggle {
-  color: #e2e8f0;
-}
-[data-town-theme="dark"] .editorial-kicker {
-  background: rgba(122, 162, 255, 0.2);
-  color: #b4cbff;
-}
-[data-town-theme="dark"] .editorial-jump {
-  background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(122, 162, 255, 0.3);
-  color: #b4cbff;
-}
-[data-town-theme="dark"] .editorial-detail {
-  border-top-color: rgba(122, 162, 255, 0.14);
-}
-[data-town-theme="dark"] .editorial-sub,
-[data-town-theme="dark"] .editorial-bullet-btn {
-  color: #cbd5f0;
-}
-[data-town-theme="dark"] .editorial-bullet-btn:hover {
-  background: rgba(122, 162, 255, 0.14);
-  color: #ffffff;
-}
 
 [data-town-theme="dark"] .team-glance-card,
 [data-town-theme="dark"] .member-focus-card {
@@ -2951,8 +2281,7 @@ onBeforeUnmount(() => {
 }
 [data-town-theme="dark"] .glance-latest,
 [data-town-theme="dark"] .task-card-summary,
-[data-town-theme="dark"] .social-comment-line,
-[data-town-theme="dark"] .story-body {
+[data-town-theme="dark"] .social-comment-line {
   color: #b7c4e0;
 }
 [data-town-theme="dark"] .focus-action-btn:not(.is-primary) {
@@ -3061,65 +2390,6 @@ onBeforeUnmount(() => {
   background: rgba(148, 174, 240, 0.11);
 }
 
-[data-town-theme="dark"] .issue-rail {
-  background: rgba(14, 19, 34, 0.72);
-  border-bottom-color: rgba(148, 174, 240, 0.12);
-}
-[data-town-theme="dark"] .issue-tab {
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(148, 174, 240, 0.16);
-  color: #cbd5f0;
-}
-[data-town-theme="dark"] .issue-tab.active {
-  background: #3b6ef5;
-  border-color: rgba(122, 162, 255, 0.45);
-  color: #ffffff;
-}
-[data-town-theme="dark"] .headline-banner {
-  border-color: rgba(122, 162, 255, 0.24);
-  background: linear-gradient(135deg, rgba(40, 62, 114, 0.34) 0%, rgba(24, 32, 54, 0.72) 100%);
-}
-[data-town-theme="dark"] .story-card {
-  background: rgba(26, 34, 56, 0.78);
-  border-color: rgba(148, 174, 240, 0.14);
-  box-shadow: 0 4px 16px rgba(2, 5, 14, 0.3);
-}
-[data-town-theme="dark"] .story-card:hover {
-  border-color: rgba(122, 162, 255, 0.44);
-}
-[data-town-theme="dark"] .story-foot {
-  border-top-color: rgba(148, 174, 240, 0.12);
-}
-[data-town-theme="dark"] .portrait-pill {
-  background: rgba(14, 19, 34, 0.75);
-  border-color: rgba(148, 174, 240, 0.16);
-  color: #dce5fa;
-}
-[data-town-theme="dark"] .story-kind.tone-blue,
-[data-town-theme="dark"] .story-kind.tone-gold {
-  background: rgba(122, 162, 255, 0.18);
-  color: #a9c4ff;
-}
-[data-town-theme="dark"] .story-kind.tone-rose {
-  background: rgba(251, 113, 133, 0.18);
-  color: #fda4af;
-}
-[data-town-theme="dark"] .story-kind.tone-amber {
-  background: rgba(251, 191, 36, 0.18);
-  color: #fde68a;
-}
-[data-town-theme="dark"] .story-kind.tone-teal {
-  background: rgba(56, 189, 248, 0.18);
-  color: #7dd3fc;
-}
-[data-town-theme="dark"] .story-kind.tone-sage {
-  background: rgba(74, 222, 128, 0.16);
-  color: #86efac;
-}
-[data-town-theme="dark"] .chat-link-cta {
-  color: #7aa2ff;
-}
-
 /* ==================== MOBILE / NARROW (<=767px full-bleed + 390px safe) ==================== */
 @media (max-width: 767px) {
   .town-modal-backdrop {
@@ -3138,9 +2408,6 @@ onBeforeUnmount(() => {
   .moments-toolbar {
     padding: 9px max(14px, env(safe-area-inset-right, 0px)) 9px max(14px, env(safe-area-inset-left, 0px));
   }
-  .issue-rail {
-    padding: 8px max(14px, env(safe-area-inset-right, 0px)) 8px max(14px, env(safe-area-inset-left, 0px));
-  }
   .moments-body {
     padding: 12px max(14px, env(safe-area-inset-right, 0px)) max(18px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
   }
@@ -3154,11 +2421,6 @@ onBeforeUnmount(() => {
     height: 40px;
     min-height: 40px;
   }
-  .view-seg-btn {
-    height: 36px;
-    min-height: 36px;
-    padding: 0 11px;
-  }
   .member-chip {
     height: 40px;
     min-height: 40px;
@@ -3169,10 +2431,8 @@ onBeforeUnmount(() => {
     min-height: 36px;
     padding: 0 9px;
   }
-  .issue-tab,
   .empty-btn,
   .focus-action-btn,
-  .editorial-jump,
   .retry-btn {
     min-height: 40px;
     height: auto;
@@ -3232,9 +2492,6 @@ onBeforeUnmount(() => {
   .moment-text {
     font-size: 13.5px;
   }
-  .stories-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (pointer: coarse) {
@@ -3244,17 +2501,14 @@ onBeforeUnmount(() => {
     height: 40px;
     min-height: 40px;
   }
-  .view-seg-btn,
   .filter-seg-btn,
   .window-btn {
     min-height: 36px;
     height: 36px;
   }
   .member-chip,
-  .issue-tab,
   .empty-btn,
   .focus-action-btn,
-  .editorial-jump,
   .retry-btn,
   .moment-link-btn,
   .clear-member-btn {

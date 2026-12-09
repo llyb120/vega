@@ -108,7 +108,6 @@ const view3dLocked = ref(loadOffice3dViewLocked(props.user));
 const snapshot = shallowRef(null);
 const npcs = shallowRef([]);
 const trophies = shallowRef([]);
-const latestChronicle = shallowRef(null);
 const unreadChronicle = ref(false);
 const activeWorldEvent = shallowRef(null);
 const latestBoardReactions = shallowRef(null);
@@ -427,7 +426,6 @@ function applySnapshotData(snap) {
   npcs.value = Array.isArray(snap.npcs) ? snap.npcs : [];
   npcsMovementDirty = false;
   trophies.value = Array.isArray(snap.trophies) ? snap.trophies : [];
-  latestChronicle.value = snap.latestChronicle || null;
   unreadChronicle.value = Boolean(snap.unreadChronicle);
 
   syncLayout(snap.groupId || props.groupId, layoutCitizenCount.value, { pushToEngine: true });
@@ -1030,15 +1028,6 @@ function openUnreadEmployee(employeeId) {
   emit("open-private-employee", employeeId);
 }
 
-function onChronicleStoryFocus({ employeeId, zone, draft }) {
-  activeModal.value = "";
-  if (employeeId) {
-    openNpcDrawer(employeeId, { tab: "chat", draft });
-  } else if (zone) {
-    engine?.flyToZone(zone);
-  }
-}
-
 function onChronicleOpenTask(payload) {
   const taskId = payload?.taskId || payload?.id;
   if (!taskId) return;
@@ -1357,7 +1346,6 @@ function handleTownEvent(ev) {
   }
 
   if (ev.type === "town_chronicle" && ev.data?.chronicle) {
-    latestChronicle.value = ev.data.chronicle;
     unreadChronicle.value = true;
     engine?.applyEvent(ev);
     return;
@@ -2043,10 +2031,8 @@ defineExpose({ openNpcDrawer });
       :api="api"
       :group-id="groupId"
       :group-name="groupName"
-      :latest-chronicle="latestChronicle"
       :employees="mergedEmployees"
       @close="activeModal = ''"
-      @focus-story="onChronicleStoryFocus"
       @open-task="onChronicleOpenTask"
       @open-chat="onChronicleOpenChat"
       @focus-npc="onChronicleFocusNpc"

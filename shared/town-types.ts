@@ -564,9 +564,9 @@ export type TownMomentsStats = {
 
 export type TownChroniclesOptions = {
   markRead?: boolean;
-  /** Lookback window in days for ended tasks & historical items (default 7, clamped 1..30). Open tasks are always kept. */
+  /** Lookback window in days for ended tasks & recent items (default 3, clamped 1..30). Open tasks are always kept. */
   days?: number;
-  /** Max moments returned (default 80, clamped 1..120). */
+  /** Max moments returned (default 30, clamped 1..60). */
   limit?: number;
   /** Optional filter returning only moments authored by or involving this employee; `memberSummaries` and `stats` stay full-group. */
   employeeId?: string;

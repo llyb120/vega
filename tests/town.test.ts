@@ -2495,3 +2495,181 @@ test("getSnapshot and updateSettings clear sticky hidden/classic pause while hid
     await close();
   }
 });
+
+test("Moments feed throttles frequent ambient chatter, deduplicates repeated encounters & parrot comments, and excludes older archive digests", async () => {
+  let fakeNow = beijingTimestamp(2026, 11, 9, 10, 23); // 10:23 CST
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
+  try {
+    const empA = await makeEmp("情报开发", "u1");
+    const empB = await makeEmp("情报告警闭环员", "u1");
+    const empC = await makeEmp("solo巡检员", "u1");
+    const group = await engine.groups.create(u1, { name: "反刷屏测试群", employees: [empA, empB, empC] });
+
+    // 1) Seed rapid burst mirroring user screenshot: 2 encounters + 2 street bubbles within 3 minutes
+    await appendEpisodicEntry(
+      store,
+      empA,
+      {
+        groupId: group.id,
+        kind: "encounter",
+        zone: "tavern",
+        peers: [empB],
+        summary: "在茶水间咖啡吧遇到情报告警闭环员：上午专注时段，两人在咖啡吧交换换盆与换键帽的手酸心得。",
+      },
+      { now: fakeNow - 3 * 60_000 },
+    );
+    await appendEpisodicEntry(
+      store,
+      empB,
+      {
+        groupId: group.id,
+        kind: "encounter",
+        zone: "tavern",
+        peers: [empA],
+        summary: "在茶水间咖啡吧遇到情报开发：上午专注时段，两人在咖啡吧交换换盆与换键帽的手酸心得。",
+      },
+      { now: fakeNow - 3 * 60_000 },
+    );
+    await appendEpisodicEntry(
+      store,
+      empA,
+      {
+        groupId: group.id,
+        kind: "activity",
+        zone: "tavern",
+        summary: "在茶水间咖啡吧随口念叨：「清晨光线清清爽爽的，先给工位绿植喷点水」",
+      },
+      { now: fakeNow - 2 * 60_000 },
+    );
+    await appendEpisodicEntry(
+      store,
+      empA,
+      {
+        groupId: group.id,
+        kind: "encounter",
+        zone: "tavern",
+        peers: [empB],
+        summary: "在茶水间咖啡吧遇到情报告警闭环员：在茶水间咖啡吧聊起情报开发的「给工位多肉换盆」近况",
+      },
+      { now: fakeNow - 1 * 60_000 },
+    );
+    await appendEpisodicEntry(
+      store,
+      empB,
+      {
+        groupId: group.id,
+        kind: "encounter",
+        zone: "tavern",
+        peers: [empA],
+        summary: "在茶水间咖啡吧遇到情报开发：在茶水间咖啡吧聊起情报开发的「给工位多肉换盆」近况",
+      },
+      { now: fakeNow - 1 * 60_000 },
+    );
+    await appendEpisodicEntry(
+      store,
+      empA,
+      {
+        groupId: group.id,
+        kind: "activity",
+        zone: "tavern",
+        summary: "在茶水间咖啡吧随口念叨：「十点多的风从窗缝溜进来，热的捧着正好」",
+      },
+      { now: fakeNow - 50_000 },
+    );
+
+    // 2) Solo employee with 5 ambient bubbles in 10 minutes -> must collapse to at most 1 freshest ambient card today
+    for (let i = 0; i < 5; i++) {
+      await appendEpisodicEntry(
+        store,
+        empC,
+        {
+          groupId: group.id,
+          kind: "activity",
+          zone: "plaza",
+          summary: `在休息区沙发随口念叨：「第 ${i + 1} 句日常念叨」`,
+        },
+        { now: fakeNow - (10 - i * 2) * 60_000 },
+      );
+    }
+
+    // 3) Seed 3 chronicles: 2 older (>24h ago) + 1 fresh (2h ago) -> at most 1 recent digest card!
+    await store.save("town-chronicle", `g:${group.id}:ch_old_2`, {
+      version: 1,
+      id: "ch_old_2",
+      groupId: group.id,
+      issueNumber: 1,
+      townDay: 1,
+      title: "往期第 1 期",
+      subtitle: "两天前的旧简报",
+      weatherSummary: "sun",
+      items: [{ id: "i1", headline: "旧头条1", body: "旧正文1", zone: "plaza", involvedEmployeeIds: [empA], kind: "social" }],
+      source: "template",
+      createdAt: fakeNow - 48 * 60 * 60_000,
+    });
+    await store.save("town-chronicle", `g:${group.id}:ch_old_1`, {
+      version: 1,
+      id: "ch_old_1",
+      groupId: group.id,
+      issueNumber: 2,
+      townDay: 2,
+      title: "往期第 2 期",
+      subtitle: "一天多前的旧简报",
+      weatherSummary: "sun",
+      items: [{ id: "i2", headline: "旧头条2", body: "旧正文2", zone: "plaza", involvedEmployeeIds: [empA], kind: "social" }],
+      source: "template",
+      createdAt: fakeNow - 26 * 60 * 60_000,
+    });
+    await store.save("town-chronicle", `g:${group.id}:ch_recent`, {
+      version: 1,
+      id: "ch_recent",
+      groupId: group.id,
+      issueNumber: 3,
+      townDay: 3,
+      title: "近期第 3 期",
+      subtitle: "两小时前的新简报",
+      weatherSummary: "sun",
+      items: [{ id: "i3", headline: "最新头条", body: "最新正文", zone: "plaza", involvedEmployeeIds: [empA], kind: "social" }],
+      source: "template",
+      createdAt: fakeNow - 2 * 60 * 60_000,
+    });
+
+    const res = await engine.town.getChronicles(u1, group.id);
+    const encForAB = res.moments.filter((m) => m.kind === "encounter");
+    assert.equal(encForAB.length, 1, "repeated encounters for same pair within 2h must collapse to 1 newest card");
+    assert(encForAB[0].text.includes("给工位多肉换盆"), "must keep the newest encounter");
+    assert(!encForAB[0].text.includes("：在茶水间咖啡吧"), "must strip duplicated zone prefix from encounter summary");
+    assert(encForAB[0].likes?.includes("情报告警闭环员"), "peer like must stay preserved");
+    assert.equal(encForAB[0].comments?.length ?? 0, 0, "parrot-duplicate peer encounter summary must NOT render as a comment");
+
+    const memForA = res.moments.filter((m) => m.kind === "memory" && m.authorId === empA);
+    assert.equal(memForA.length, 0, "ambient street bubbles within 60m of an encounter by the same employee must be suppressed");
+
+    const memForC = res.moments.filter((m) => m.kind === "memory" && m.authorId === empC);
+    assert.equal(memForC.length, 1, "solo idle employee must surface at most 1 ambient card per day");
+    assert(memForC[0].text.includes("第 5 句日常念叨"), "must keep the freshest ambient entry");
+
+    const digests = res.moments.filter((m) => m.kind === "digest");
+    assert.equal(digests.length, 1, "must surface at most 1 recent digest (excluding >24h historical chronicles)");
+    assert.equal(digests[0].id, "digest:ch_recent");
+
+    // 4) generateStreetBubble must throttle episodic persistence within 30 minutes while still emitting live canvas bubbles
+    const town = await engine.town.ensureTownState(group.id, fakeNow);
+    const worldC = await engine.town.ensureNpcWorld(group.id, empC, fakeNow);
+    const soulC = await ensureSoul(store, empC, fakeNow);
+    const beforeEp = await getEpisodicEntries(store, empC, { now: fakeNow, groupId: group.id });
+    const bubble1 = await engine.town.drama.generateStreetBubble({
+      groupId: group.id,
+      town,
+      townHour: 10.5,
+      actor: { employeeId: empC, name: "solo巡检员", soul: soulC, mood: "serene", world: worldC },
+      paused: false,
+      verifyState: async () => true,
+      onTokensUsed: async () => {},
+    });
+    assert.ok(bubble1, "live street bubble must still emit for canvas");
+    const afterEp = await getEpisodicEntries(store, empC, { now: fakeNow, groupId: group.id });
+    assert.equal(afterEp.length, beforeEp.length, "street bubble within 30m of recent activity must not spam episodic memory");
+  } finally {
+    await close();
+  }
+});

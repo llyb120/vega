@@ -196,7 +196,7 @@ test("TownTrophyModal prevents horizontal blowout in claim form select and troph
   assertDecl(TROPHY_MODAL, css, ".actor-chip", "min-width", /^0$/);
 });
 
-test("TownChronicleModal prevents horizontal blowout in Moments feed and chronicle archive cards", () => {
+test("TownChronicleModal prevents horizontal blowout in recent Moments feed", () => {
   const src = readFileSync(CHRONICLE_MODAL, "utf8");
   const css = extractScopedCss(CHRONICLE_MODAL, src);
 
@@ -218,7 +218,6 @@ test("TownChronicleModal prevents horizontal blowout in Moments feed and chronic
   assertDecl(CHRONICLE_MODAL, css, ".moments-error", "overflow-wrap", /^anywhere$/);
   assertDecl(CHRONICLE_MODAL, css, ".moments-empty", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
   assertDecl(CHRONICLE_MODAL, css, ".moments-empty", "overflow-wrap", /^anywhere$/);
-  assertDecl(CHRONICLE_MODAL, css, ".editorial-bullets", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
   assertDecl(CHRONICLE_MODAL, css, ".member-focus-card", "min-width", /^0$/);
   assertDecl(CHRONICLE_MODAL, css, ".member-focus-card", "overflow", /^hidden$/);
   assertDecl(CHRONICLE_MODAL, css, ".moment-row", "min-width", /^0$/);
@@ -232,19 +231,6 @@ test("TownChronicleModal prevents horizontal blowout in Moments feed and chronic
   assertDecl(CHRONICLE_MODAL, css, ".task-card-summary", "min-width", /^0$/);
   assertDecl(CHRONICLE_MODAL, css, ".task-card-summary", "overflow-wrap", /^anywhere$/);
   assertDecl(CHRONICLE_MODAL, css, ".moment-social", "min-width", /^0$/);
-
-  assertDecl(CHRONICLE_MODAL, css, ".stories-layout", "grid-template-columns", /minmax\(\s*0\s*,\s*1fr\s*\)/);
-  assertDecl(CHRONICLE_MODAL, css, ".stories-layout", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".headline-banner h2", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".headline-banner h2", "overflow-wrap", /^anywhere$/);
-  assertDecl(CHRONICLE_MODAL, css, ".stories-grid", "grid-template-columns", /minmax\(\s*min\(\s*270px\s*,\s*100%\s*\)\s*,\s*1fr\s*\)/);
-  assertDecl(CHRONICLE_MODAL, css, ".stories-grid", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".story-card", "min-width", /^0$/);
-  assertDecl(CHRONICLE_MODAL, css, ".story-card", "overflow", /^hidden$/);
-  assertDecl(CHRONICLE_MODAL, css, ".story-headline", "overflow-wrap", /^anywhere$/);
-  assertDecl(CHRONICLE_MODAL, css, ".story-body", "overflow-wrap", /^anywhere$/);
-  assertDecl(CHRONICLE_MODAL, css, ".portrait-pill", "max-width", /^100%$/);
-  assertDecl(CHRONICLE_MODAL, css, ".chat-link-cta", "flex", /^none$/);
 });
 
 test("TownTavernModal prevents horizontal overflow on chat log pane and header", () => {

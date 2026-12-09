@@ -50,6 +50,7 @@ import {
   appendEpisodicEntry,
   containsSensitiveSecret,
   ensureNpcLifeState,
+  getEpisodicEntries,
   getPersonalLifeArc,
   sanitizeTownText,
 } from "./town-memory";
@@ -77,6 +78,7 @@ export const MAX_ACTIVE_RUMORS = 8;
 export const MAX_RUMOR_HOP = 3;
 export const RUMOR_TTL_MS = 36 * 60 * 60 * 1000;
 export const MAX_TAVERN_TOPICS = 12;
+export const AMBIENT_BUBBLE_EPISODIC_COOLDOWN_MS = 30 * 60_000; // Prevent transient 35s-90s bubbles from flooding episodic memory & Moments
 
 export const TIER_COOLDOWN_MS: Record<VividnessTier, number> = {
   off: Number.POSITIVE_INFINITY,
@@ -1188,17 +1190,32 @@ export class TownDramaEngine {
       createdAt: now,
     };
     this.host.emit({ type: "npc_bubble", data: { groupId: input.groupId, bubble } });
-    await appendEpisodicEntry(
-      this.host.store,
-      input.actor.employeeId,
-      {
-        groupId: input.groupId,
-        kind: "activity",
-        zone: input.actor.world.zone,
-        summary: `在${TOWN_ZONE_LABELS[input.actor.world.zone]}随口念叨：「${clipText(text, 34)}」`,
-      },
-      { now, redactor: input.redactor },
+    // Only record occasional ambient street bubbles into Tier 1 episodic memory so transient chatter
+    // neither evicts real milestones nor floods the Moments feed.
+    const recentEpisodic = await getEpisodicEntries(this.host.store, input.actor.employeeId, {
+      now,
+      groupId: input.groupId,
+      limit: 6,
+    });
+    const hasRecentAmbient = recentEpisodic.some(
+      (e) =>
+        e.groupId === input.groupId &&
+        (e.kind === "activity" || e.kind === "encounter") &&
+        now - e.at < AMBIENT_BUBBLE_EPISODIC_COOLDOWN_MS,
     );
+    if (!hasRecentAmbient) {
+      await appendEpisodicEntry(
+        this.host.store,
+        input.actor.employeeId,
+        {
+          groupId: input.groupId,
+          kind: "activity",
+          zone: input.actor.world.zone,
+          summary: `在${TOWN_ZONE_LABELS[input.actor.world.zone]}随口念叨：「${clipText(text, 34)}」`,
+        },
+        { now, redactor: input.redactor },
+      );
+    }
     return bubble;
   }
 
@@ -1465,6 +1482,15 @@ export class TownDramaEngine {
 
     // 3) Write Tier 1 episodic entries for BOTH participants
     const zoneName = TOWN_ZONE_LABELS[actorA.world.zone];
+    const zonePrefix = `在${zoneName}`;
+    const stripZoneDup = (raw: string) => {
+      const trimmed = raw.trim();
+      return trimmed.startsWith(zonePrefix) && trimmed.length > zonePrefix.length
+        ? trimmed.slice(zonePrefix.length).trim()
+        : trimmed;
+    };
+    const summaryA = stripZoneDup(momentSummary || lines[0].text);
+    const summaryB = stripZoneDup(momentSummary || lines[1].text);
     await Promise.all([
       appendEpisodicEntry(
         this.host.store,
@@ -1475,7 +1501,7 @@ export class TownDramaEngine {
           zone: actorA.world.zone,
           peers: [actorB.employeeId],
           rumorId: rumorSpread?.rumorId,
-          summary: `在${zoneName}遇到${actorB.name}：${clipText(momentSummary || lines[0].text, 64)}`,
+          summary: `在${zoneName}遇到${actorB.name}：${clipText(summaryA, 64)}`,
         },
         { now, redactor: input.redactor },
       ),
@@ -1490,7 +1516,7 @@ export class TownDramaEngine {
           rumorId: rumorSpread?.rumorId,
           summary: rumorSpread
             ? `在${zoneName}听${actorA.name}聊起「${clipText(rumorSpread.text, 54)}」`
-            : `在${zoneName}遇到${actorA.name}：${clipText(momentSummary || lines[1].text, 64)}`,
+            : `在${zoneName}遇到${actorA.name}：${clipText(summaryB, 64)}`,
         },
         { now, redactor: input.redactor },
       ),

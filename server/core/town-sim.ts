@@ -162,7 +162,7 @@ const DEFAULT_OPTS = {
   viewerIdleMs: 5 * 60_000,
   offlineThresholdMs: 2 * 60 * 60_000,
   chronicleMinIntervalMs: 4 * 60 * 60_000,
-  encounterCooldownMs: 90_000,
+  encounterCooldownMs: 5 * 60_000,
 };
 
 export const WEATHER_MIN_INTERVAL_MS = 20 * 60_000;
@@ -1967,7 +1967,7 @@ export class TownSimulation {
     }
 
     // 2) Otherwise trigger a solo ambient bubble for an eligible visible NPC
-    const speaker = free.find((w) => now - w.world.lastBubbleAt >= 35_000);
+    const speaker = free.find((w) => now - w.world.lastBubbleAt >= 90_000);
     if (!speaker) return;
     speaker.world.lastBubbleAt = now;
     await this.saveNpcWorld(speaker.world);
@@ -3403,9 +3403,29 @@ export class TownSimulation {
       });
     }
 
-    // 3) Group-scoped episodic memories & encounters (STRICT privacy: exclude private 1v1 chat_note and non-group entries!)
+    // 3) Group-scoped episodic memories & encounters (STRICT privacy + anti-spam curation!)
     const rumorById = new Map(rumorBoard.rumors.map((r) => [r.id, r]));
-    const encounterMap = new Map<string, TownMomentItem>();
+    type RawEncounterEntry = {
+      emp: (typeof employees)[number];
+      peers: Array<(typeof employees)[number]>;
+      participantIds: string[];
+      pairKey: string;
+      ts: number;
+      text: string;
+      zone?: TownZoneId;
+      location: string;
+      rumorId?: string;
+    };
+    type RawMemoryEntry = {
+      emp: (typeof employees)[number];
+      entry: (typeof episodicLists)[number][number];
+      ts: number;
+      text: string;
+      zone?: TownZoneId;
+      location: string;
+    };
+    const rawEncountersByPair = new Map<string, RawEncounterEntry[]>();
+    const rawMemories: RawMemoryEntry[] = [];
 
     for (let i = 0; i < employees.length; i++) {
       const emp = employees[i];
@@ -3422,8 +3442,10 @@ export class TownSimulation {
         const ts = positiveTs(entry.at);
         if (!ts || ts < cutoffMs) continue;
 
-        const text = cleanMomentText(entry.summary, 130);
-        if (!text) continue;
+        const zone: TownZoneId | undefined = entry.zone && isTownZoneId(entry.zone) ? entry.zone : undefined;
+        const location = zone ? TOWN_ZONE_LABELS[zone] : "工作室";
+        const rawText = cleanMomentText(entry.summary, 130);
+        if (!rawText) continue;
 
         if (entry.kind === "task_milestone") {
           const nearTaskDone = empCounts?.doneTimestamps.some((t) => Math.abs(t - ts) <= 10 * 60_000);
@@ -3431,130 +3453,243 @@ export class TownSimulation {
           if (nearTaskDone || nearTrophy) continue;
         }
 
-        const zone: TownZoneId | undefined = entry.zone && isTownZoneId(entry.zone) ? entry.zone : undefined;
-        const location = zone ? TOWN_ZONE_LABELS[zone] : "工作室";
-
         if (entry.kind === "encounter") {
+          const text = dedupeEncounterZonePrefix(rawText, zone ? TOWN_ZONE_LABELS[zone] : undefined);
           const peers = (entry.peers || [])
             .filter((pid) => pid !== emp.id)
             .map((pid) => empMap.get(pid))
             .filter((p): p is NonNullable<typeof p> => Boolean(p));
           const participantIds = [emp.id, ...peers.map((p) => p.id)].sort();
-          const bucket = Math.floor(ts / (5 * 60_000));
-          const dedupeId = `enc:${participantIds.join("+")}:${bucket}`;
-          const existing = encounterMap.get(dedupeId);
-          if (existing) {
-            // Merge the peer's distinct perspective as a grounded comment & participant/like.
-            if (!existing.participants) {
-              const lead = empMap.get(existing.authorId);
-              existing.participants = lead
-                ? [{ id: lead.id, name: lead.name, ...(lead.avatar ? { avatar: lead.avatar } : {}) }]
-                : [];
-            }
-            if (!existing.participants.some((p) => p.id === emp.id)) {
-              existing.participants.push({ id: emp.id, name: emp.name, ...(emp.avatar ? { avatar: emp.avatar } : {}) });
-            }
-            if (existing.authorId !== emp.id) {
-              const likes = new Set(existing.likes || []);
-              likes.add(emp.name);
-              existing.likes = [...likes];
-            }
-            if (
-              existing.authorId !== emp.id &&
-              normalizeForCompare(text) !== normalizeForCompare(existing.text) &&
-              (existing.comments?.length || 0) < 2 &&
-              !existing.comments?.some((c) => c.authorId === emp.id)
-            ) {
-              existing.comments = [...(existing.comments || []), { authorId: emp.id, authorName: emp.name, text, ts }];
-            }
-            if (ts > existing.ts) {
-              existing.ts = ts;
-              existing.dayKey = beijingDayKey(ts);
-            }
-            continue;
-          }
-
-          const participants: TownMomentParticipant[] | undefined =
-            peers.length > 0
-              ? [
-                  { id: emp.id, name: emp.name, ...(emp.avatar ? { avatar: emp.avatar } : {}) },
-                  ...peers.map((p) => ({ id: p.id, name: p.name, ...(p.avatar ? { avatar: p.avatar } : {}) })),
-                ]
-              : undefined;
-          const likes = peers.length > 0 ? peers.map((p) => p.name) : undefined;
-          const mood = moodFor(emp.id, ts);
-          const encItem: TownMomentItem = {
-            id: dedupeId,
-            dayKey: beijingDayKey(ts),
+          const pairKey = participantIds.join("+");
+          const list = rawEncountersByPair.get(pairKey) || [];
+          list.push({
+            emp,
+            peers,
+            participantIds,
+            pairKey,
             ts,
-            authorId: emp.id,
-            authorName: emp.name,
-            authorAvatar: emp.avatar || "",
-            kind: "encounter",
-            tag: "同事互动",
             text,
+            zone,
             location,
-            ...(mood ? { mood } : {}),
-            ...(zone ? { zone } : {}),
-            ...(likes?.length ? { likes } : {}),
-            ...(participants ? { participants } : {}),
-          };
-          encounterMap.set(dedupeId, encItem);
+            rumorId: entry.rumorId,
+          });
+          rawEncountersByPair.set(pairKey, list);
           continue;
         }
 
-        // Other safe group episodic entries -> "memory"
-        const tag =
-          entry.kind === "world_event"
-            ? "工作室动态"
-            : entry.kind === "board_reaction"
-              ? "看板回应"
-              : "办公动态";
-        const comments: TownMomentComment[] = [];
-        if (entry.rumorId) {
-          const rumor = rumorById.get(entry.rumorId);
-          if (rumor) {
-            const hops = Object.values(rumor.holders || {})
-              .filter((h) => h.employeeId !== emp.id && h.hop > 0 && empMap.has(h.employeeId))
-              .sort((a, b) => a.heardAt - b.heardAt);
-            for (const h of hops) {
-              const peer = empMap.get(h.employeeId)!;
-              const hopText = cleanMomentText(h.versionText, 88);
-              if (hopText && normalizeForCompare(hopText) !== normalizeForCompare(text)) {
-                comments.push({ authorId: peer.id, authorName: peer.name, text: hopText, ts: h.heardAt });
-                if (comments.length >= 2) break;
-              }
+        rawMemories.push({ emp, entry, ts, text: rawText, zone, location });
+      }
+    }
+
+    // 3a) Cluster mirrored pair perspectives (different authors within ENCOUNTER_MERGE_WINDOW_MS),
+    // then rate-limit encounters newest-first so repetitive pair/member chatter never floods the feed.
+    type EncounterCluster = {
+      pairKey: string;
+      participantIds: string[];
+      firstTs: number;
+      latestTs: number;
+      entries: RawEncounterEntry[];
+      authorIds: Set<string>;
+    };
+    const encounterClusters: EncounterCluster[] = [];
+    for (const [pairKey, list] of rawEncountersByPair.entries()) {
+      list.sort((a, b) => a.ts - b.ts || (rosterIndex.get(a.emp.id) ?? 0) - (rosterIndex.get(b.emp.id) ?? 0));
+      for (const item of list) {
+        const last = encounterClusters.at(-1);
+        if (
+          last &&
+          last.pairKey === pairKey &&
+          item.ts - last.firstTs <= ENCOUNTER_MERGE_WINDOW_MS &&
+          !last.authorIds.has(item.emp.id)
+        ) {
+          last.entries.push(item);
+          last.authorIds.add(item.emp.id);
+          if (item.ts > last.latestTs) last.latestTs = item.ts;
+        } else {
+          encounterClusters.push({
+            pairKey,
+            participantIds: item.participantIds,
+            firstTs: item.ts,
+            latestTs: item.ts,
+            entries: [item],
+            authorIds: new Set([item.emp.id]),
+          });
+        }
+      }
+    }
+    encounterClusters.sort((a, b) => b.latestTs - a.latestTs || a.pairKey.localeCompare(b.pairKey));
+
+    const acceptedPairTs = new Map<string, number[]>();
+    const acceptedEmpEncounterTs = new Map<string, number[]>();
+    const acceptedEncounterRumorIds = new Set<string>();
+
+    for (const cluster of encounterClusters) {
+      const ts = cluster.latestTs;
+      const pairPrev = acceptedPairTs.get(cluster.pairKey) || [];
+      if (pairPrev.some((t) => Math.abs(t - ts) < ENCOUNTER_PAIR_COOLDOWN_MS)) continue;
+      const empBlocked = cluster.participantIds.some((eid) => {
+        const prev = acceptedEmpEncounterTs.get(eid) || [];
+        return prev.length >= MAX_ENCOUNTERS_PER_EMP || prev.some((t) => Math.abs(t - ts) < ENCOUNTER_EMP_COOLDOWN_MS);
+      });
+      if (empBlocked) continue;
+
+      const lead = cluster.entries[0];
+      const participantMap = new Map<string, TownMomentParticipant>();
+      participantMap.set(lead.emp.id, {
+        id: lead.emp.id,
+        name: lead.emp.name,
+        ...(lead.emp.avatar ? { avatar: lead.emp.avatar } : {}),
+      });
+      for (const peer of lead.peers) {
+        if (!participantMap.has(peer.id)) {
+          participantMap.set(peer.id, {
+            id: peer.id,
+            name: peer.name,
+            ...(peer.avatar ? { avatar: peer.avatar } : {}),
+          });
+        }
+      }
+      const likesSet = new Set<string>(lead.peers.map((p) => p.name));
+      const comments: TownMomentComment[] = [];
+
+      for (const other of cluster.entries.slice(1)) {
+        if (!participantMap.has(other.emp.id)) {
+          participantMap.set(other.emp.id, {
+            id: other.emp.id,
+            name: other.emp.name,
+            ...(other.emp.avatar ? { avatar: other.emp.avatar } : {}),
+          });
+        }
+        if (other.emp.id !== lead.emp.id) {
+          likesSet.add(other.emp.name);
+          if (
+            comments.length < 2 &&
+            !comments.some((c) => c.authorId === other.emp.id) &&
+            !isRedundantEncounterComment(lead.text, other.text)
+          ) {
+            comments.push({
+              authorId: other.emp.id,
+              authorName: other.emp.name,
+              text: other.text,
+              ts: other.ts,
+            });
+          }
+        }
+      }
+
+      const participants = participantMap.size > 1 ? [...participantMap.values()] : undefined;
+      const likes = likesSet.size > 0 ? [...likesSet] : undefined;
+      const mood = moodFor(lead.emp.id, ts);
+      const dedupeId = `enc:${cluster.pairKey}:${Math.floor(cluster.firstTs / ENCOUNTER_MERGE_WINDOW_MS)}`;
+      addOrKeepMoment({
+        id: dedupeId,
+        dayKey: beijingDayKey(ts),
+        ts,
+        authorId: lead.emp.id,
+        authorName: lead.emp.name,
+        authorAvatar: lead.emp.avatar || "",
+        kind: "encounter",
+        tag: "同事互动",
+        text: lead.text,
+        location: lead.location,
+        ...(mood ? { mood } : {}),
+        ...(lead.zone ? { zone: lead.zone } : {}),
+        ...(likes?.length ? { likes } : {}),
+        ...(comments.length ? { comments } : {}),
+        ...(participants ? { participants } : {}),
+      });
+
+      pairPrev.push(ts);
+      acceptedPairTs.set(cluster.pairKey, pairPrev);
+      for (const eid of cluster.participantIds) {
+        const list = acceptedEmpEncounterTs.get(eid) || [];
+        list.push(ts);
+        acceptedEmpEncounterTs.set(eid, list);
+      }
+      for (const item of cluster.entries) {
+        if (item.rumorId) acceptedEncounterRumorIds.add(item.rumorId);
+      }
+    }
+
+    // 3b) Curate remaining group episodic entries newest-first with strict anti-spam spacing for ambient chatter.
+    rawMemories.sort((a, b) => b.ts - a.ts || a.entry.id.localeCompare(b.entry.id));
+    const acceptedBoardReactionTs = new Map<string, number[]>();
+    const acceptedAmbientTs = new Map<string, number[]>();
+    const acceptedAmbientDays = new Map<string, Set<string>>();
+
+    for (const { emp, entry, ts, text, zone, location } of rawMemories) {
+      const dayKey = beijingDayKey(ts);
+      if (entry.kind === "board_reaction") {
+        const prev = acceptedBoardReactionTs.get(emp.id) || [];
+        if (prev.some((t) => Math.abs(t - ts) < BOARD_REACTION_COOLDOWN_MS)) continue;
+        prev.push(ts);
+        acceptedBoardReactionTs.set(emp.id, prev);
+      } else if (entry.kind !== "world_event" && entry.kind !== "task_milestone") {
+        // Casual ambient chatter (`activity` / `rumor_heard` / etc.): strictly capped & spaced.
+        if (entry.kind === "rumor_heard" && entry.rumorId && acceptedEncounterRumorIds.has(entry.rumorId)) {
+          continue;
+        }
+        const prevAmbient = acceptedAmbientTs.get(emp.id) || [];
+        const prevDays = acceptedAmbientDays.get(emp.id) || new Set<string>();
+        const prevEncounters = acceptedEmpEncounterTs.get(emp.id) || [];
+        if (prevAmbient.length >= MAX_AMBIENT_PER_EMP_TOTAL) continue;
+        if (prevDays.has(dayKey)) continue;
+        if (prevAmbient.some((t) => Math.abs(t - ts) < AMBIENT_MOMENT_COOLDOWN_MS)) continue;
+        if (prevEncounters.some((t) => Math.abs(t - ts) < CHATTER_MIX_COOLDOWN_MS)) continue;
+        prevAmbient.push(ts);
+        acceptedAmbientTs.set(emp.id, prevAmbient);
+        prevDays.add(dayKey);
+        acceptedAmbientDays.set(emp.id, prevDays);
+      }
+
+      const tag =
+        entry.kind === "world_event"
+          ? "工作室动态"
+          : entry.kind === "board_reaction"
+            ? "看板回应"
+            : "办公动态";
+      const comments: TownMomentComment[] = [];
+      if (entry.rumorId) {
+        const rumor = rumorById.get(entry.rumorId);
+        if (rumor) {
+          const hops = Object.values(rumor.holders || {})
+            .filter((h) => h.employeeId !== emp.id && h.hop > 0 && empMap.has(h.employeeId))
+            .sort((a, b) => a.heardAt - b.heardAt);
+          for (const h of hops) {
+            const peer = empMap.get(h.employeeId)!;
+            const hopText = cleanMomentText(h.versionText, 88);
+            if (hopText && normalizeForCompare(hopText) !== normalizeForCompare(text)) {
+              comments.push({ authorId: peer.id, authorName: peer.name, text: hopText, ts: h.heardAt });
+              if (comments.length >= 2) break;
             }
           }
         }
-        const mood = moodFor(emp.id, ts);
-        addOrKeepMoment({
-          id: `mem:${emp.id}:${entry.id}`,
-          dayKey: beijingDayKey(ts),
-          ts,
-          authorId: emp.id,
-          authorName: emp.name,
-          authorAvatar: emp.avatar || "",
-          kind: "memory",
-          tag,
-          text,
-          location,
-          ...(mood ? { mood } : {}),
-          ...(zone ? { zone } : {}),
-          ...(comments.length ? { comments } : {}),
-        });
       }
-    }
-    for (const item of encounterMap.values()) {
-      addOrKeepMoment(item);
+      const mood = moodFor(emp.id, ts);
+      addOrKeepMoment({
+        id: `mem:${emp.id}:${entry.id}`,
+        dayKey,
+        ts,
+        authorId: emp.id,
+        authorName: emp.name,
+        authorAvatar: emp.avatar || "",
+        kind: "memory",
+        tag,
+        text,
+        location,
+        ...(mood ? { mood } : {}),
+        ...(zone ? { zone } : {}),
+        ...(comments.length ? { comments } : {}),
+      });
     }
 
-    // 4) Recent chronicle issues as compact group digest cards (up to 5 within window)
+    // 4) At most 1 latest chronicle issue as a compact group digest card ONLY when recent (within 24h & lookback window)
+    const digestCutoffMs = Math.max(cutoffMs, now - DIGEST_RECENT_WINDOW_MS);
     let digestsAdded = 0;
     for (const ch of chronicles) {
-      if (digestsAdded >= 5) break;
+      if (digestsAdded >= 1) break;
       const ts = positiveTs(ch.createdAt);
-      if (!ts || ts < cutoffMs) continue;
+      if (!ts || ts < digestCutoffMs) continue;
       const headlines = (ch.items || [])
         .map((it) => cleanMomentText(it.headline, 44))
         .filter(Boolean)
@@ -4183,10 +4318,21 @@ export class TownSimulation {
 // Zero-Token Moments (`朋友圈`) Helpers
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MOMENT_DAYS = 7;
+const DEFAULT_MOMENT_DAYS = 3;
 const MAX_MOMENT_DAYS = 30;
-const DEFAULT_MOMENT_LIMIT = 80;
-const MAX_MOMENT_LIMIT = 120;
+const DEFAULT_MOMENT_LIMIT = 30;
+const MAX_MOMENT_LIMIT = 60;
+
+// Curation & anti-spam spacing for social/ambient Moments (factual tasks & trophies are never throttled)
+const ENCOUNTER_MERGE_WINDOW_MS = 90_000;
+const ENCOUNTER_PAIR_COOLDOWN_MS = 2 * 60 * 60_000;
+const ENCOUNTER_EMP_COOLDOWN_MS = 60 * 60_000;
+const MAX_ENCOUNTERS_PER_EMP = 2;
+const AMBIENT_MOMENT_COOLDOWN_MS = 3 * 60 * 60_000;
+const CHATTER_MIX_COOLDOWN_MS = 60 * 60_000;
+const MAX_AMBIENT_PER_EMP_TOTAL = 2;
+const BOARD_REACTION_COOLDOWN_MS = 30 * 60_000;
+const DIGEST_RECENT_WINDOW_MS = 24 * 60 * 60_000;
 
 const MOMENT_MOOD_LABELS: Record<MoodWeatherId, string> = {
   sparkle_sun: "✨ 晴空万里",
@@ -4235,6 +4381,34 @@ function beijingDayKey(ts: number): string {
 
 function normalizeForCompare(text: string): string {
   return text.replace(/[\s，。！？、；：,.!?;:「」『』""''（）()]/g, "").toLowerCase();
+}
+
+function dedupeEncounterZonePrefix(text: string, zoneName?: string): string {
+  if (!zoneName) return text;
+  const dup = `：在${zoneName}`;
+  const idx = text.indexOf(dup);
+  if (idx > 0 && text.startsWith(`在${zoneName}遇到`) && idx + dup.length < text.length) {
+    return `${text.slice(0, idx + 1)}${text.slice(idx + dup.length)}`;
+  }
+  return text;
+}
+
+function encounterBodyForCompare(text: string): string {
+  const stripped = text.replace(/^在[^：:\s]{1,24}遇到[^：:\s]{1,32}[：:]\s*/, "");
+  return normalizeForCompare(stripped || text);
+}
+
+function isRedundantEncounterComment(leadText: string, peerText: string): boolean {
+  const leadNorm = normalizeForCompare(leadText);
+  const peerNorm = normalizeForCompare(peerText);
+  if (!peerNorm || peerNorm === leadNorm) return true;
+  const leadBody = encounterBodyForCompare(leadText);
+  const peerBody = encounterBodyForCompare(peerText);
+  if (!peerBody || peerBody === leadBody) return true;
+  if (leadBody.length >= 8 && peerBody.length >= 8 && (leadBody.includes(peerBody) || peerBody.includes(leadBody))) {
+    return true;
+  }
+  return false;
 }
 
 function extractTextField(value: unknown): string {

@@ -469,12 +469,12 @@ test("Bottom dock unread bot shortcuts & TownChronicleModal event contracts", ()
   assert.doesNotMatch(pixelTown, /micro-dot/, "must never reintroduce forbidden micro-dot class");
 });
 
-test("TownChronicleModal Moments feed UI, filters, legacy fallback, emits, and theme/mobile contracts", () => {
+test("TownChronicleModal Moments feed UI, recent-only filters, legacy fallback, emits, and theme/mobile contracts", () => {
   const chronicle = readFileSync("web/src/TownChronicleModal.vue", "utf8");
   assert.match(chronicle, /^<script setup vapor>/m, "must use Vue 3.6 Vapor");
   assert.match(chronicle, /import EmployeeAvatar from "\.\/EmployeeAvatar\.vue";/, "must render member avatars with EmployeeAvatar");
   // Emits aligned with GroupPixelTown host contract
-  for (const ev of ["close", "focus-story", "open-task", "open-chat", "focus-npc", "marked-read"]) {
+  for (const ev of ["close", "open-task", "open-chat", "focus-npc", "marked-read"]) {
     assert.match(chronicle, new RegExp(`["']${ev}["']`), `TownChronicleModal must declare/emit ${ev}`);
   }
   // Consumes locked TownChroniclesResponse + defensive bare-array legacy fallback
@@ -486,18 +486,18 @@ test("TownChronicleModal Moments feed UI, filters, legacy fallback, emits, and t
   assert.match(chronicle, /res\.moments/, "must read response moments");
   assert.match(chronicle, /res\.memberSummaries/, "must read response memberSummaries");
   assert.match(chronicle, /res\.stats/, "must read response stats");
-  // Required Moments UX surfaces & labels
+  // Required recent-only Moments UX surfaces & labels (archive/往期 UI removed)
   assert.match(chronicle, /晨报 · 团队朋友圈/, "header badge must identify Moments morning brief");
   assert.match(chronicle, /今日完成/, "header must display completedToday stat");
   assert.match(chronicle, /进行中/, "header must display runningCount stat");
   assert.match(chronicle, /待关注/, "header must display attentionCount stat");
-  assert.match(chronicle, /动态流/, "must offer 动态流 default tab");
-  assert.match(chronicle, /往期简报/, "must preserve 往期简报 archive tab");
-  assert.match(chronicle, /editorial-callout/, "must include collapsible editorial callout when latest chronicle exists");
+  assert.doesNotMatch(chronicle, /往期简报/, "must not show 往期简报 archive tab or view");
+  assert.doesNotMatch(chronicle, /editorial-callout/, "must not show archive editorial callout");
+  assert.doesNotMatch(chronicle, /近14天|近7天/, "must only expose compact recent lookback windows");
   assert.match(chronicle, /全部动态/, "must offer 全部动态 filter");
   assert.match(chronicle, /仅看任务/, "must offer 仅看任务 toggle");
-  assert.match(chronicle, /近7天/, "must offer 近7天 lookback option");
-  assert.match(chronicle, /近14天/, "must offer 近14天 lookback option");
+  assert.match(chronicle, /今天/, "must offer 今天 lookback option");
+  assert.match(chronicle, /近3天/, "must offer 近3天 recent lookback option");
   assert.match(chronicle, /每个人做了什么/, "must include collapsible per-person glance in 全部 mode");
   assert.match(chronicle, /class="member-focus-card"/, "must show focused member summary card when filtered");
   assert.match(chronicle, /moment-task-card is-clickable/, "openable tasks must render interactive task card button");
