@@ -6,7 +6,10 @@
 //   - ZERO `ctx.createLinearGradient` / `ctx.createRadialGradient`
 //   - ZERO per-frame object / array allocations
 
-import { getOffice25DCharacterSheets } from "./office-assets-25d.js";
+import {
+  getOffice25DCharacterSheets,
+  getTintedOffice25DCharacterSheets,
+} from "./office-assets-25d.js";
 import {
   OFFICE_25D_CHARACTER_IDS,
   resolveCharacterSheetId25D,
@@ -100,6 +103,21 @@ const COL_SPARKLE_GOLD = "#ffe26a";
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function isStudioResident25D(a) {
+  return Boolean(
+    !a ||
+    a.kind === "resident" ||
+    (typeof a.id === "string" && a.id.startsWith("resident:")),
+  );
+}
+
+function getActorCharacterSheets25D(a, charId) {
+  if (isStudioResident25D(a) || !a.hex) {
+    return getOffice25DCharacterSheets(charId);
+  }
+  return getTintedOffice25DCharacterSheets(charId, a.hex);
 }
 
 /**
@@ -1951,7 +1969,7 @@ export function drawColleague25D(ctx, a, env) {
   // Primary Path: AI-Drawn Illustrated Manga Sprite Sheets (4x3 Walk / 4x2 Actions)
   // ============================================================================
   const charId = resolveCharacterSheetId25D(a);
-  const sheets = typeof ctx.drawImage === "function" ? getOffice25DCharacterSheets(charId) : null;
+  const sheets = typeof ctx.drawImage === "function" ? getActorCharacterSheets25D(a, charId) : null;
   if (
     sheets &&
     selectSpriteFrame25D(
@@ -2030,8 +2048,8 @@ export function drawColleague25D(ctx, a, env) {
     // 2. Compute exact source slice & footY-grounded destination rect (~106-110 visual world px tall!)
     const cols = (meta && meta.cols > 0) ? meta.cols : 4;
     const rows = (meta && meta.rows > 0) ? meta.rows : (frame.isAction ? 2 : 3);
-    const natW = img.naturalWidth || (cols * ((meta && meta.cellW) || 160));
-    const natH = img.naturalHeight || (rows * ((meta && meta.cellH) || 192));
+    const natW = img.naturalWidth || img.width || (cols * ((meta && meta.cellW) || 160));
+    const natH = img.naturalHeight || img.height || (rows * ((meta && meta.cellH) || 192));
     const cellW = natW / cols;
     const cellH = natH / rows;
     const metaCellH = (meta && meta.cellH > 0) ? meta.cellH : cellH;
@@ -2693,7 +2711,7 @@ export function drawLyingColleagueOnBed25D(ctx, a, bed, env) {
   // Primary Path: Illustrated Manga Sprite Head/Upper-Body Crop on Pillow
   // ============================================================================
   const charId = resolveCharacterSheetId25D(a);
-  const sheets = typeof ctx.drawImage === "function" ? getOffice25DCharacterSheets(charId) : null;
+  const sheets = typeof ctx.drawImage === "function" ? getActorCharacterSheets25D(a, charId) : null;
   const srcImg = sheets ? (sheets.walkImg || sheets.actionsImg) : null;
   const srcMeta = sheets ? (sheets.walkImg ? sheets.walkMeta : sheets.actionsMeta) : null;
 
@@ -2701,8 +2719,8 @@ export function drawLyingColleagueOnBed25D(ctx, a, bed, env) {
     const isWalk = srcImg === sheets.walkImg;
     const cols = (srcMeta && srcMeta.cols > 0) ? srcMeta.cols : 4;
     const rows = (srcMeta && srcMeta.rows > 0) ? srcMeta.rows : (isWalk ? 3 : 2);
-    const natW = srcImg.naturalWidth || (cols * ((srcMeta && srcMeta.cellW) || 160));
-    const natH = srcImg.naturalHeight || (rows * ((srcMeta && srcMeta.cellH) || 192));
+    const natW = srcImg.naturalWidth || srcImg.width || (cols * ((srcMeta && srcMeta.cellW) || 160));
+    const natH = srcImg.naturalHeight || srcImg.height || (rows * ((srcMeta && srcMeta.cellH) || 192));
     const cellW = natW / cols;
     const cellH = natH / rows;
     const metaCellH = (srcMeta && srcMeta.cellH > 0) ? srcMeta.cellH : cellH;

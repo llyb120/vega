@@ -1156,6 +1156,8 @@ def cmd_manifest(args: argparse.Namespace) -> int:
             if f.suffix.lower() not in (".webp", ".png"):
                 continue
             stem = f.stem
+            if stem.endswith("_walk_mask") or stem.endswith("_actions_mask"):
+                continue
             if stem.endswith("_walk"):
                 cid, kind = stem[:-5], "walk"
                 def_cols, def_rows = 4, 3
@@ -1191,6 +1193,10 @@ def cmd_manifest(args: argparse.Namespace) -> int:
                     "cellH": cell_h,
                     "footY": cell_h - 10,
                 }
+            # Attach optional garment recolor mask if present alongside sheet
+            mask_file = chars_dir / f"{stem}_mask.webp"
+            if mask_file.exists():
+                rec[f"{kind}Mask"] = f"{url_prefix}/characters/{mask_file.name}"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1203,6 +1209,1014 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         "props": len(manifest["props"]),
         "characters": len(manifest["characters"]),
     }, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Color-Space, Cyan-Key Recolor Mask, & 3-Stop Anime Cel-Ramp Helpers
+# ---------------------------------------------------------------------------
+
+PIXEL_AVATAR_COLORS: List[Tuple[str, str]] = [
+    ("black", "#1d1d21"),
+    ("brown", "#94603d"),
+    ("red", "#f2374a"),
+    ("orange", "#ff6b25"),
+    ("amber", "#ffa424"),
+    ("green", "#1cc46f"),
+    ("teal", "#0fb4a3"),
+    ("blue", "#3878fb"),
+    ("purple", "#9b4ff0"),
+    ("pink", "#f2389d"),
+    ("gray", "#7c7c84"),
+    ("sky", "#30b4f0"),
+]
+
+CANONICAL_AVATAR_ROLES: List[str] = [
+    "coder", "doctor", "chef", "artist", "scientist",
+    "astronaut", "barista", "detective", "musician", "firefighter",
+    "teacher", "gardener", "photographer", "courier", "wizard",
+    "athlete", "pilot", "mechanic", "baker", "ninja",
+]
+
+
+def rgb_to_hsv_np(rgb01: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized RGB [0..1] -> (H in [0,360), S in [0,1], V in [0,1], C=max-min in [0,1])."""
+    r = rgb01[..., 0]
+    g = rgb01[..., 1]
+    b = rgb01[..., 2]
+    mx = np.max(rgb01, axis=-1)
+    mn = np.min(rgb01, axis=-1)
+    df = mx - mn
+    h = np.zeros_like(mx)
+    nz = df > 1e-6
+    rm = nz & (mx == r)
+    gm = nz & (mx == g) & (~rm)
+    bm = nz & (~rm) & (~gm)
+    h[rm] = (60.0 * ((g[rm] - b[rm]) / df[rm]) + 360.0) % 360.0
+    h[gm] = (60.0 * ((b[gm] - r[gm]) / df[gm]) + 120.0) % 360.0
+    h[bm] = (60.0 * ((r[bm] - g[bm]) / df[bm]) + 240.0) % 360.0
+    s = np.where(mx > 1e-6, df / np.maximum(mx, 1e-6), 0.0)
+    return h, s, mx, df
+
+
+def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(1e-6, edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def hue_band_weight(h: np.ndarray, lo: float, hi: float, soft: float = 12.0) -> np.ndarray:
+    """
+    Smooth circular hue-band weight in [0, 1].
+    Supports wrap-around bands where lo > hi (e.g. lo=342, hi=18 for crimson red).
+    """
+    lo = lo % 360.0
+    hi = hi % 360.0
+    if lo <= hi:
+        inside = (h >= lo) & (h <= hi)
+        d_lo = (lo - h) % 360.0
+        d_hi = (h - hi) % 360.0
+    else:
+        inside = (h >= lo) | (h <= hi)
+        d_lo = (lo - h) % 360.0
+        d_hi = (h - hi) % 360.0
+    dist = np.where(inside, 0.0, np.minimum(d_lo, d_hi))
+    if soft <= 1e-5:
+        return np.where(inside, 1.0, 0.0).astype(np.float32)
+    t = np.clip(1.0 - dist / soft, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def build_anime_color_ramp(hex_color: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Exact 3-stop anime cel-shading ramp matching web/src/avatar-recolor.js:
+      - Near-black (#1d1d21): lifted to slate-charcoal (#222433 / #363a4c / #565d78)
+        so cel folds stay crisp above #2d2226 espresso ink.
+      - Standard/vivid colors: cool plum-slate shadow mix(#442e48, 0.34),
+        warm NW cream highlight mix(#fff9ee, 0.32).
+    """
+    rgb = np.array(parse_hex_color(hex_color), dtype=np.float32)
+    lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
+    sat = (float(np.max(rgb)) - float(np.min(rgb))) / max(1.0, float(np.max(rgb)))
+    if lum < 0.16 and sat < 0.18:
+        shadow = np.array([0x22, 0x24, 0x33], dtype=np.float32)
+        mid = np.array([0x36, 0x3A, 0x4C], dtype=np.float32)
+        hi = np.array([0x56, 0x5D, 0x78], dtype=np.float32)
+        return shadow, mid, hi
+    plum = np.array([0x44, 0x2E, 0x48], dtype=np.float32)
+    cream = np.array([0xFF, 0xF9, 0xEE], dtype=np.float32)
+    shadow = rgb * (1.0 - 0.34) + plum * 0.34
+    hi = rgb * (1.0 - 0.32) + cream * 0.32
+    return shadow, rgb, hi
+
+
+def recolor_rgba_with_mask_np(
+    base_rgba: np.ndarray,
+    mask_u8: np.ndarray,
+    hex_color: str,
+    l_shadow: float = 0.28,
+    l_mid: float = 0.62,
+    l_hi: float = 0.86,
+) -> np.ndarray:
+    """
+    Apply 3-stop anime cel-ramp recoloring using grayscale mask (0..255).
+    Unmasked pixels (mask == 0) and alpha are preserved bit-exact.
+    """
+    out = base_rgba.astype(np.float32).copy()
+    m = (mask_u8.astype(np.float32) / 255.0)[..., None]
+    active = mask_u8 > 0
+    if not np.any(active):
+        return base_rgba.copy()
+
+    shadow, mid, hi = build_anime_color_ramp(hex_color)
+    rgb = out[..., :3]
+    lum = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]) / 255.0
+
+    t_lo = np.clip((lum - l_shadow) / max(1e-5, l_mid - l_shadow), 0.0, 1.0)[..., None]
+    t_hi = np.clip((lum - l_mid) / max(1e-5, l_hi - l_mid), 0.0, 1.0)[..., None]
+    recol_lo = shadow * (1.0 - t_lo) + mid * t_lo
+    recol_hi = mid * (1.0 - t_hi) + hi * t_hi
+    recol = np.where((lum <= l_mid)[..., None], recol_lo, recol_hi)
+
+    blended = rgb * (1.0 - m) + recol * m
+    out[..., :3] = np.where(active[..., None], blended, rgb)
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+def calibrate_and_neutralize_masked_fabric(
+    rgba_u8: np.ndarray,
+    mask_f: np.ndarray,
+    target_mid: float = 0.62,
+    despill_hue_range: Optional[Tuple[float, float]] = (150.0, 226.0),
+    neutralize: bool = True,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """
+    Calibrate luminance of masked fabric so core median sits cleanly at `target_mid` (0.62)
+    while preserving hand-drawn cel shadow folds & highlights, and strip key-hue chroma
+    (plus 2px edge despill right outside the mask boundary so zero cyan/key fringes leak!).
+    """
+    arr = rgba_u8.astype(np.float32)
+    rgb01 = arr[..., :3] / 255.0
+    alpha = arr[..., 3]
+    lum = 0.299 * rgb01[..., 0] + 0.587 * rgb01[..., 1] + 0.114 * rgb01[..., 2]
+
+    core = (mask_f >= 0.78) & (alpha >= 180.0)
+    if not np.any(core):
+        core = (mask_f >= 0.40) & (alpha >= 120.0)
+
+    if np.any(core):
+        l_core = lum[core]
+        ref_mid = float(np.percentile(l_core, 60))
+        p10 = float(np.percentile(l_core, 10))
+        p90 = float(np.percentile(l_core, 90))
+        spread = max(0.06, p90 - p10)
+    else:
+        ref_mid, p10, p90, spread = target_mid, 0.40, 0.75, 0.35
+
+    if not neutralize:
+        return rgba_u8.copy(), {
+            "neutralized": False,
+            "refMid": round(ref_mid, 4),
+            "p10": round(p10, 4),
+            "p90": round(p90, 4),
+        }
+
+    # Preserve cel fold contrast while mapping ref_mid -> target_mid (0.62)
+    gain = float(np.clip(0.24 / spread, 0.85, 1.55))
+    # When ref_mid is already near target_mid (e.g. cyan key ~0.58..0.64), keep gain close to 1.0
+    if abs(ref_mid - target_mid) < 0.08:
+        gain = min(gain, 1.12)
+    l_cal = np.clip(target_mid + (lum - ref_mid) * gain, 0.24, 0.92)
+
+    m = np.clip(mask_f, 0.0, 1.0)[..., None]
+    gray = np.repeat(l_cal[..., None], 3, axis=-1)
+    out_rgb01 = rgb01 * (1.0 - m) + gray * m
+
+    # 2px boundary despill to kill JPEG 4:2:0 key-hue chroma bleed onto adjacent ink/white/skin
+    if despill_hue_range is not None and np.any(mask_f > 0.30):
+        lo_h, hi_h = despill_hue_range
+        edge_ring = ndimage.binary_dilation(mask_f > 0.30, iterations=2) & (mask_f < 0.88) & (alpha > 8.0)
+        if np.any(edge_ring):
+            h_e, s_e, _, c_e = rgb_to_hsv_np(out_rgb01)
+            hw = hue_band_weight(h_e, lo_h, hi_h, soft=14.0)
+            cast_strength = np.where(edge_ring, hw * smoothstep(0.05, 0.22, s_e) * smoothstep(0.02, 0.12, c_e), 0.0)
+            # Desaturate only the residual key-hue cast toward pixel's own luminance
+            lum_e = 0.299 * out_rgb01[..., 0] + 0.587 * out_rgb01[..., 1] + 0.114 * out_rgb01[..., 2]
+            gray_e = np.repeat(lum_e[..., None], 3, axis=-1)
+            w = np.clip(cast_strength * 0.92, 0.0, 1.0)[..., None]
+            out_rgb01 = out_rgb01 * (1.0 - w) + gray_e * w
+
+    out_u8 = rgba_u8.copy()
+    vis = alpha > 0.0
+    out_u8[vis, :3] = np.clip(np.round(out_rgb01[vis] * 255.0), 0, 255).astype(np.uint8)
+    out_u8[~vis, :3] = 0
+    return out_u8, {
+        "neutralized": True,
+        "refMid": round(ref_mid, 4),
+        "p10": round(p10, 4),
+        "p90": round(p90, 4),
+        "gain": round(gain, 3),
+    }
+
+
+def extract_cyan_mask(
+    rgba_u8: np.ndarray,
+    hue_lo: float = 166.0,
+    hue_hi: float = 210.0,
+    hue_soft: float = 12.0,
+    sat_lo: float = 0.22,
+    sat_hi: float = 0.40,
+    chroma_lo: float = 0.11,
+    chroma_hi: float = 0.22,
+    lum_lo: float = 0.20,
+    lum_hi: float = 0.31,
+    min_area: int = 28,
+) -> np.ndarray:
+    """
+    High-precision cyan-key garment mask extraction (float32 0..1):
+      - Isolates vivid turquoise-cyan fabric pixels around #00C8E0
+      - Excludes #2d2226 dark ink outlines via smooth Rec.709 luminance ramp (L709 > 0.20)
+        and absolute chroma threshold (prevents dark shadow noise false positives)
+      - Drops tiny isolated stray specks via 8-connected component area filter
+    """
+    rgb01 = rgba_u8[..., :3].astype(np.float32) / 255.0
+    alpha = rgba_u8[..., 3].astype(np.float32)
+
+    h, s, _, c = rgb_to_hsv_np(rgb01)
+    l709 = 0.2126 * rgb01[..., 0] + 0.7152 * rgb01[..., 1] + 0.0722 * rgb01[..., 2]
+
+    w_hue = hue_band_weight(h, hue_lo, hue_hi, soft=hue_soft)
+    w_sat = smoothstep(sat_lo, sat_hi, s)
+    w_chr = smoothstep(chroma_lo, chroma_hi, c)
+    w_ink = smoothstep(lum_lo, lum_hi, l709)
+    w_alp = smoothstep(10.0, 40.0, alpha)
+
+    m = (w_hue * w_sat * w_chr * w_ink * w_alp).astype(np.float32)
+
+    # Morphological speck removal on core mask while preserving 2px AA rim of valid regions
+    core = m > 0.35
+    if min_area > 1 and np.any(core):
+        struct8 = np.ones((3, 3), dtype=int)
+        lbl, ncomp = ndimage.label(core, structure=struct8)
+        if ncomp > 0:
+            counts = np.bincount(lbl.ravel())
+            keep = counts >= min_area
+            keep[0] = False
+            kept_core = keep[lbl]
+            keep_zone = ndimage.binary_dilation(kept_core, iterations=2)
+            m = np.where(keep_zone, m, 0.0).astype(np.float32)
+
+    return m
+
+
+def segment_grid_cells_paired(
+    rgba_img: Image.Image,
+    mask_u8: np.ndarray,
+    cols: int,
+    rows: int,
+    min_comp_ratio: float = 0.0005,
+    max_detach_px: int = 96,
+) -> Tuple[List[List[Optional[Tuple[Image.Image, Image.Image]]]], Dict[str, Any]]:
+    """
+    Segment a transparent sprite/avatar sheet AND its pixel-aligned grayscale mask
+    into a `rows x cols` grid using valley-refined cuts and whole-component grouping.
+    Guarantees 100% identical crop coordinates for base RGBA and mask.
+    """
+    arr = np.asarray(rgba_img, dtype=np.uint8)
+    h, w, _ = arr.shape
+    alpha = arr[..., 3]
+    fg = alpha > 14
+
+    x_cuts = find_split_cuts(fg, cols, axis=1)
+    y_cuts = find_split_cuts(fg, rows, axis=0)
+
+    struct8 = np.ones((3, 3), dtype=int)
+    labeled, ncomp = ndimage.label(fg, structure=struct8)
+    slices = ndimage.find_objects(labeled)
+
+    avg_cell_area = (w / max(1, cols)) * (h / max(1, rows))
+    min_px = max(12, int(round(avg_cell_area * min_comp_ratio)))
+
+    cell_comps: List[List[List[int]]] = [[[] for _ in range(cols)] for _ in range(rows)]
+    comp_areas = np.bincount(labeled.ravel()) if ncomp > 0 else np.zeros(1, dtype=int)
+
+    for cid in range(1, ncomp + 1):
+        area = int(comp_areas[cid])
+        if area < min_px:
+            continue
+        sl = slices[cid - 1]
+        if sl is None:
+            continue
+        ys, xs = sl
+        sub = labeled[ys, xs] == cid
+        cy_local, cx_local = ndimage.center_of_mass(sub)
+        cy = ys.start + float(cy_local)
+        cx = xs.start + float(cx_local)
+
+        c_idx = min(cols - 1, max(0, int(np.searchsorted(x_cuts, cx, side="right") - 1)))
+        r_idx = min(rows - 1, max(0, int(np.searchsorted(y_cuts, cy, side="right") - 1)))
+        cell_comps[r_idx][c_idx].append(cid)
+
+    grid: List[List[Optional[Tuple[Image.Image, Image.Image]]]] = [[None for _ in range(cols)] for _ in range(rows)]
+    occupied = 0
+
+    for r in range(rows):
+        for c in range(cols):
+            cids = cell_comps[r][c]
+            if not cids:
+                rx0, rx1 = x_cuts[c], x_cuts[c + 1]
+                ry0, ry1 = y_cuts[r], y_cuts[r + 1]
+                sub_a = alpha[ry0:ry1, rx0:rx1]
+                if int(np.sum(sub_a > 20)) < min_px:
+                    continue
+                ys_nz, xs_nz = np.where(sub_a > 12)
+                y0, y1 = ry0 + int(ys_nz.min()), ry0 + int(ys_nz.max()) + 1
+                x0, x1 = rx0 + int(xs_nz.min()), rx0 + int(xs_nz.max()) + 1
+                crop_rgba = arr[y0:y1, x0:x1].copy()
+                crop_mask = mask_u8[y0:y1, x0:x1].copy()
+                grid[r][c] = (Image.fromarray(crop_rgba, "RGBA"), Image.fromarray(crop_mask, "L"))
+                occupied += 1
+                continue
+
+            main_cid = max(cids, key=lambda k: int(comp_areas[k]))
+            main_sl = slices[main_cid - 1]
+            my0, my1 = main_sl[0].start, main_sl[0].stop
+            mx0, mx1 = main_sl[1].start, main_sl[1].stop
+            main_area = int(comp_areas[main_cid])
+
+            kept = [main_cid]
+            for cid in cids:
+                if cid == main_cid:
+                    continue
+                sl = slices[cid - 1]
+                y0, y1 = sl[0].start, sl[0].stop
+                x0, x1 = sl[1].start, sl[1].stop
+                dx = max(0, x0 - mx1, mx0 - x1)
+                dy = max(0, y0 - my1, my0 - y1)
+                dist = math.hypot(dx, dy)
+                if int(comp_areas[cid]) >= main_area * 0.05 or dist <= max_detach_px:
+                    kept.append(cid)
+
+            uy0 = min(slices[k - 1][0].start for k in kept)
+            uy1 = max(slices[k - 1][0].stop for k in kept)
+            ux0 = min(slices[k - 1][1].start for k in kept)
+            ux1 = max(slices[k - 1][1].stop for k in kept)
+
+            sub_lbl = labeled[uy0:uy1, ux0:ux1]
+            keep_mask = np.isin(sub_lbl, kept)
+            keep_mask_aa = ndimage.binary_dilation(keep_mask, iterations=1)
+
+            crop_rgba = arr[uy0:uy1, ux0:ux1].copy()
+            crop_rgba[~keep_mask_aa, :] = 0
+            crop_mask = mask_u8[uy0:uy1, ux0:ux1].copy()
+            crop_mask[~keep_mask_aa] = 0
+
+            nz_y, nz_x = np.where(crop_rgba[..., 3] > 8)
+            if len(nz_y) == 0:
+                continue
+            y0, y1 = int(nz_y.min()), int(nz_y.max()) + 1
+            x0, x1 = int(nz_x.min()), int(nz_x.max()) + 1
+            crop_rgba = crop_rgba[y0:y1, x0:x1]
+            crop_mask = crop_mask[y0:y1, x0:x1]
+            grid[r][c] = (Image.fromarray(crop_rgba, "RGBA"), Image.fromarray(crop_mask, "L"))
+            occupied += 1
+
+    meta = {
+        "xCuts": x_cuts,
+        "yCuts": y_cuts,
+        "occupiedCells": occupied,
+        "totalCells": rows * cols,
+    }
+    return grid, meta
+
+
+def save_mask_webp(mask_u8: np.ndarray, out_path: Path, lossless: bool = True, quality: int = 96) -> None:
+    """Save grayscale mask as crisp RGB-grayscale WebP (lossless by default: tiny + zero ringing)."""
+    rgb_mask = np.repeat(mask_u8[..., None], 3, axis=-1)
+    im = Image.fromarray(rgb_mask, "RGB")
+    save_webp_or_png(im, out_path, quality=quality, lossless=lossless)
+
+
+def render_12color_qa_strip(
+    orig_cell_rgba: Optional[Image.Image],
+    base_rgba: Image.Image,
+    mask_u8: np.ndarray,
+    label: str,
+    tile_size: int = 160,
+) -> Image.Image:
+    """
+    Build a labeled visual QA contact strip showing:
+      [Raw] [Mask] [Neutral] + all 12 PIXEL_AVATAR_COLORS cel-ramp recolored on soft pastel badge!
+    """
+    base_fit = base_rgba.resize((tile_size, tile_size), Image.Resampling.LANCZOS)
+    mask_fit = np.asarray(Image.fromarray(mask_u8, "L").resize((tile_size, tile_size), Image.Resampling.LANCZOS), dtype=np.uint8)
+    base_arr = np.asarray(base_fit, dtype=np.uint8)
+
+    tiles: List[Tuple[str, Image.Image]] = []
+    if orig_cell_rgba is not None:
+        raw_fit = orig_cell_rgba.copy()
+        raw_fit.thumbnail((tile_size, tile_size), Image.Resampling.LANCZOS)
+        raw_bg = make_checkerboard(tile_size, tile_size, sq=8)
+        raw_bg.alpha_composite(raw_fit, ((tile_size - raw_fit.width) // 2, tile_size - raw_fit.height))
+        tiles.append(("raw", raw_bg))
+
+    mask_rgb = Image.fromarray(np.repeat(mask_fit[..., None], 3, axis=-1), "RGB").convert("RGBA")
+    tiles.append(("mask", mask_rgb))
+
+    neut_bg = make_checkerboard(tile_size, tile_size, sq=8)
+    neut_bg.alpha_composite(base_fit)
+    tiles.append(("neutral", neut_bg))
+
+    for cid, hex_col in PIXEL_AVATAR_COLORS:
+        rec = recolor_rgba_with_mask_np(base_arr, mask_fit, hex_col)
+        # Soft light-theme pastel backdrop matching PixelAvatar.vue (shadeHex 0.87)
+        r, g, b = parse_hex_color(hex_col)
+        bg_r = int(round(r * 0.13 + 255 * 0.87))
+        bg_g = int(round(g * 0.13 + 255 * 0.87))
+        bg_b = int(round(b * 0.13 + 255 * 0.87))
+        card = Image.new("RGBA", (tile_size, tile_size), (bg_r, bg_g, bg_b, 255))
+        card.alpha_composite(Image.fromarray(rec, "RGBA"))
+        tiles.append((f"{cid} {hex_col}", card))
+
+    cols = 5
+    rows = math.ceil(len(tiles) / cols)
+    pad = 8
+    lbl_h = 22
+    cw = tile_size + pad * 2
+    ch = tile_size + pad * 2 + lbl_h
+    sheet = Image.new("RGBA", (cols * cw, rows * ch + 28), (242, 243, 248, 255))
+    draw = ImageDraw.Draw(sheet)
+    draw.text((10, 6), f"QA 12-Color Cel-Ramp Strip: {label}", fill=(30, 30, 42, 255))
+
+    for idx, (tname, tim) in enumerate(tiles):
+        rr, cc = divmod(idx, cols)
+        ox = cc * cw + pad
+        oy = 28 + rr * ch + pad
+        sheet.alpha_composite(tim, (ox, oy))
+        draw.rectangle([ox - 1, oy - 1, ox + tile_size, oy + tile_size], outline=(180, 184, 198, 255), width=1)
+        draw.text((ox + 2, oy + tile_size + 4), tname, fill=(32, 32, 44, 255))
+    return sheet
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 6: avatar (4x2 cyan-key manga avatar -> portrait + anim + masks)
+# ---------------------------------------------------------------------------
+
+def cmd_avatar(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    role = args.role.strip()
+
+    raw = Image.open(in_path)
+    clean_rgba, bg_info = remove_background(
+        raw,
+        bg_mode=args.bg_mode,
+        bg_hex=args.bg_hex,
+        hard_tol=args.hard_tol,
+        soft_tol=args.soft_tol,
+        inner_hole_tol=args.inner_hole_tol,
+        trim_border=args.trim_border,
+        min_speck_px=args.min_speck_px,
+        despill_strength=args.despill,
+        aggressive_magenta=args.aggressive_magenta,
+    )
+
+    clean_arr = np.asarray(clean_rgba, dtype=np.uint8)
+    raw_h, raw_w = clean_arr.shape[:2]
+    area_scale = (raw_h * raw_w) / float(1344 * 756)
+    min_mask_area = max(10, int(round(args.min_mask_area * area_scale)))
+
+    # 1. Extract high-precision cyan-key garment mask at full raw resolution
+    mask_f = extract_cyan_mask(
+        clean_arr,
+        hue_lo=args.hue_lo,
+        hue_hi=args.hue_hi,
+        hue_soft=args.hue_soft,
+        sat_lo=args.sat_lo,
+        sat_hi=args.sat_hi,
+        lum_lo=args.lum_lo,
+        lum_hi=args.lum_hi,
+        min_area=min_mask_area,
+    )
+    mask_full_u8 = np.clip(np.round(mask_f * 255.0), 0, 255).astype(np.uint8)
+
+    # 2. Neutralize masked fabric pixels + calibrate luminance around L_mid = 0.62 + 2px cyan despill
+    neut_arr, cal_info = calibrate_and_neutralize_masked_fabric(
+        clean_arr,
+        mask_f,
+        target_mid=args.target_l_mid,
+        despill_hue_range=(args.hue_lo - 16.0, args.hue_hi + 16.0),
+        neutralize=True,
+    )
+    neut_img = Image.fromarray(neut_arr, "RGBA")
+
+    # 3. Segment all 8 cells (4x2) keeping exact pixel alignment between base & mask
+    cols, rows = args.cols, args.rows
+    cell_size = args.cell_size
+    portrait_size = args.portrait_size
+    pad_x = args.pad_x
+    pad_top = args.pad_top
+    pad_bottom = args.pad_bottom
+
+    grid, seg_meta = segment_grid_cells_paired(
+        neut_img,
+        mask_full_u8,
+        cols=cols,
+        rows=rows,
+        max_detach_px=args.max_detach_px,
+    )
+    # Also grab raw un-neutralized cell [0,0] for optional QA strip comparison
+    raw_grid_00 = None
+    if args.qa_strip:
+        raw_grid, _ = segment_grid_cells_paired(clean_rgba, mask_full_u8, cols=cols, rows=rows, max_detach_px=args.max_detach_px)
+        if raw_grid[0][0] is not None:
+            raw_grid_00 = raw_grid[0][0][0]
+
+    dims: List[Tuple[int, int]] = []
+    for r in range(rows):
+        for c in range(cols):
+            if grid[r][c] is not None:
+                im_c = grid[r][c][0]
+                dims.append((im_c.width, im_c.height))
+    if not dims:
+        print(f"ERROR: No avatar cells detected in {in_path}", file=sys.stderr)
+        return 2
+
+    max_w = max(d[0] for d in dims)
+    max_h = max(d[1] for d in dims)
+    med_h = float(np.median([d[1] for d in dims]))
+
+    usable_w = max(8, cell_size - 2 * pad_x)
+    usable_h = max(8, cell_size - pad_top - pad_bottom)
+    target_scale = min(
+        (usable_h * args.fill_ratio) / max(1.0, med_h),
+        usable_h / max(1.0, float(max_h)),
+        usable_w / max(1.0, float(max_w)),
+    )
+
+    anim_sheet = Image.new("RGBA", (cols * cell_size, rows * cell_size), (0, 0, 0, 0))
+    anim_mask_sheet = np.zeros((rows * cell_size, cols * cell_size), dtype=np.uint8)
+
+    def place_bust_cell(
+        base_cell: Image.Image,
+        mask_cell: Image.Image,
+        tw: int,
+        th: int,
+        scale: float,
+        px_pad: int,
+        pb_pad: int,
+    ) -> Tuple[Image.Image, np.ndarray]:
+        nw = max(1, int(round(base_cell.width * scale)))
+        nh = max(1, int(round(base_cell.height * scale)))
+        r_base = base_cell.resize((nw, nh), Image.Resampling.LANCZOS)
+        r_mask = mask_cell.resize((nw, nh), Image.Resampling.LANCZOS)
+
+        # Center horizontally on the upper head mass (top 52%) so waving hands/props don't jerk the face!
+        ra = np.asarray(r_base, dtype=np.float32)[..., 3]
+        head_end = max(1, int(round(nh * 0.52)))
+        head_a = ra[:head_end, :]
+        if float(np.sum(head_a)) > 1.0:
+            xs = np.arange(nw, dtype=np.float32)[None, :]
+            cx_head = float(np.sum(head_a * xs) / np.sum(head_a))
+        else:
+            cx_head = nw * 0.5
+        cx_anchor = 0.68 * cx_head + 0.32 * (nw * 0.5)
+        paste_x = int(round((tw * 0.5) - cx_anchor))
+        paste_x = max(px_pad, min(tw - nw - px_pad, paste_x))
+
+        # Lock bust baseline flush to bottom of cell (zero floating torso cutoff!)
+        paste_y = int(round((th - pb_pad) - nh))
+        paste_y = max(1, min(th - nh, paste_y))
+
+        out_rgba = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        out_rgba.alpha_composite(r_base, (paste_x, paste_y))
+
+        out_m = np.zeros((th, tw), dtype=np.uint8)
+        rm_arr = np.asarray(r_mask, dtype=np.uint8)
+        # Zero mask on transparent pixels after Lanczos resampling
+        rb_a = np.asarray(r_base, dtype=np.uint8)[..., 3]
+        rm_clean = np.where(rb_a >= 12, rm_arr, 0).astype(np.uint8)
+        out_m[paste_y : paste_y + nh, paste_x : paste_x + nw] = rm_clean
+        return out_rgba, out_m
+
+    for r in range(rows):
+        for c in range(cols):
+            pair = grid[r][c]
+            if pair is None:
+                continue
+            c_rgba, c_mask = place_bust_cell(
+                pair[0], pair[1], cell_size, cell_size, target_scale, pad_x, pad_bottom
+            )
+            anim_sheet.alpha_composite(c_rgba, (c * cell_size, r * cell_size))
+            anim_mask_sheet[r * cell_size : (r + 1) * cell_size, c * cell_size : (c + 1) * cell_size] = c_mask
+
+    # 4. Extract crisp high-res 256x256 portrait directly from full-res cell [0, 0]
+    pair00 = grid[0][0]
+    if pair00 is None:
+        print(f"ERROR: Cell [0,0] empty in {in_path}", file=sys.stderr)
+        return 2
+    p00_base, p00_mask = pair00
+    p_pad_x = max(4, int(round(portrait_size * 0.03)))
+    p_pad_top = max(6, int(round(portrait_size * 0.045)))
+    p_scale = min(
+        (portrait_size - 2 * p_pad_x) / max(1.0, float(p00_base.width)),
+        (portrait_size - p_pad_top - pad_bottom) / max(1.0, float(p00_base.height)),
+    )
+    portrait_img, portrait_mask_u8 = place_bust_cell(
+        p00_base, p00_mask, portrait_size, portrait_size, p_scale, p_pad_x, pad_bottom
+    )
+
+    # Save all 4 WebP deliverables
+    p_path = out_dir / f"{role}_portrait.webp"
+    pm_path = out_dir / f"{role}_portrait_mask.webp"
+    a_path = out_dir / f"{role}_anim.webp"
+    am_path = out_dir / f"{role}_anim_mask.webp"
+
+    save_webp_or_png(portrait_img, p_path, quality=args.quality, lossless=args.lossless)
+    save_mask_webp(portrait_mask_u8, pm_path, lossless=True)
+    save_webp_or_png(anim_sheet, a_path, quality=args.quality, lossless=args.lossless)
+    save_mask_webp(anim_mask_sheet, am_path, lossless=True)
+
+    # Compute mask & ink sanity metrics
+    p_arr = np.asarray(portrait_img, dtype=np.uint8)
+    p_opaque = p_arr[..., 3] >= 180
+    p_masked = p_opaque & (portrait_mask_u8 >= 128)
+    p_l709 = (0.2126 * p_arr[..., 0] + 0.7152 * p_arr[..., 1] + 0.0722 * p_arr[..., 2]) / 255.0
+    p_ink = p_opaque & (p_l709 < 0.16)
+    p_ink_masked = p_ink & (portrait_mask_u8 >= 160)
+
+    if args.qa_strip:
+        qa_path = Path(args.qa_strip)
+        qa_path.parent.mkdir(parents=True, exist_ok=True)
+        strip = render_12color_qa_strip(raw_grid_00, portrait_img, portrait_mask_u8, label=role, tile_size=160)
+        strip.save(qa_path, format="PNG")
+
+    if args.preview:
+        prev_path = Path(args.preview)
+        prev_path.parent.mkdir(parents=True, exist_ok=True)
+        board = make_checkerboard(anim_sheet.width, anim_sheet.height, sq=10)
+        board.alpha_composite(anim_sheet)
+        draw = ImageDraw.Draw(board)
+        for c in range(cols + 1):
+            x = min(anim_sheet.width - 1, c * cell_size)
+            draw.line([(x, 0), (x, anim_sheet.height)], fill=(0, 180, 255, 190), width=1)
+        for r in range(rows + 1):
+            y = min(anim_sheet.height - 1, r * cell_size)
+            draw.line([(0, y), (anim_sheet.width, y)], fill=(0, 180, 255, 190), width=1)
+        board.save(prev_path, format="PNG")
+
+    print(json.dumps({
+        "ok": True,
+        "role": role,
+        "occupied": seg_meta["occupiedCells"],
+        "portrait": str(p_path),
+        "portraitMask": str(pm_path),
+        "anim": str(a_path),
+        "animMask": str(am_path),
+        "maskCoveragePct": round(100.0 * float(np.sum(p_masked)) / max(1, int(np.sum(p_opaque))), 2),
+        "darkInkLeakPct": round(100.0 * float(np.sum(p_ink_masked)) / max(1, int(np.sum(p_ink))), 2),
+        "calibration": cal_info,
+        "bg": bg_info,
+        "sizesKB": {
+            "portrait": round(p_path.stat().st_size / 1024.0, 1),
+            "portraitMask": round(pm_path.stat().st_size / 1024.0, 1),
+            "anim": round(a_path.stat().st_size / 1024.0, 1),
+            "animMask": round(am_path.stat().st_size / 1024.0, 1),
+        },
+        "qaStrip": args.qa_strip or None,
+    }, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 7: avatar-manifest (compile web/public/avatars/manga/manifest.json)
+# ---------------------------------------------------------------------------
+
+def cmd_avatar_manifest(args: argparse.Namespace) -> int:
+    root = Path(args.root)
+    out_path = Path(args.output) if args.output else (root / "manifest.json")
+    url_prefix = args.url_prefix.rstrip("/")
+
+    roles_map: Dict[str, Any] = {}
+    role_ids: List[str] = []
+    if root.exists():
+        found = set()
+        for f in sorted(root.iterdir()):
+            if f.name.endswith("_portrait.webp"):
+                found.add(f.name[: -len("_portrait.webp")])
+        # Emit canonical roles in canonical order first, then any extras sorted
+        for r in CANONICAL_AVATAR_ROLES:
+            if r in found:
+                role_ids.append(r)
+        for r in sorted(found):
+            if r not in role_ids:
+                role_ids.append(r)
+
+    for role in role_ids:
+        p = root / f"{role}_portrait.webp"
+        pm = root / f"{role}_portrait_mask.webp"
+        a = root / f"{role}_anim.webp"
+        am = root / f"{role}_anim_mask.webp"
+        if p.exists() and pm.exists() and a.exists() and am.exists():
+            roles_map[role] = {
+                "portrait": f"{url_prefix}/{p.name}",
+                "portraitMask": f"{url_prefix}/{pm.name}",
+                "anim": f"{url_prefix}/{a.name}",
+                "animMask": f"{url_prefix}/{am.name}",
+            }
+
+    manifest = {
+        "version": 1,
+        "portraitSize": args.portrait_size,
+        "animCols": args.anim_cols,
+        "animRows": args.anim_rows,
+        "cellSize": args.cell_size,
+        "roles": roles_map,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    missing = [r for r in CANONICAL_AVATAR_ROLES if r not in roles_map]
+    print(json.dumps({
+        "ok": True,
+        "output": str(out_path),
+        "rolesCount": len(roles_map),
+        "missingCanonical": missing,
+    }, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 8: office-masks (12 existing 2.5D employee character garment masks)
+# ---------------------------------------------------------------------------
+
+# Per-character garment extraction profiles tuned directly to the 12 illustrated 2.5D sheets.
+# Each profile specifies one or more HSV+L+vertical-zone rules (in normalized cell Y [0..1])
+# so skin, hair, eyes, dark espresso ink, shoes, and unrelated garments stay 100% excluded.
+OFFICE_25D_GARMENT_PROFILES: Dict[str, Dict[str, Any]] = {
+    "coder_m": {
+        # Navy blue hoodie (torso + sleeves; excludes gray pants & dark hair)
+        "neutralize": True,
+        "despillHue": (195.0, 245.0),
+        "rules": [
+            {"h": (195.0, 242.0), "hSoft": 12.0, "s": (0.20, 0.34), "c": (0.07, 0.14), "l": (0.18, 0.25), "lMax": 0.72, "y": (0.48, 0.80)},
+        ],
+    },
+    "designer_f": {
+        # Terracotta studio apron (torso+hem; strictly below chestnut hair y>0.52 and above boots y<0.85)
+        "neutralize": True,
+        "despillHue": (350.0, 32.0),
+        "rules": [
+            {"h": (356.0, 28.0), "hSoft": 10.0, "s": (0.34, 0.48), "c": (0.16, 0.28), "l": (0.28, 0.38), "lMax": 0.72, "y": (0.52, 0.85)},
+        ],
+    },
+    "scientist_f": {
+        # Mint-teal turtleneck inside white lab coat (torso center)
+        "neutralize": True,
+        "despillHue": (145.0, 205.0),
+        "rules": [
+            {"h": (150.0, 200.0), "hSoft": 12.0, "s": (0.15, 0.26), "c": (0.08, 0.16), "l": (0.30, 0.40), "lMax": 0.86, "y": (0.48, 0.78)},
+        ],
+    },
+    "strategist_m": {
+        # Camel trench coat + burgundy tie (below chin y>0.50, above boots y<0.85; hands are higher V>0.82 peach)
+        "neutralize": True,
+        "despillHue": (12.0, 48.0),
+        "rules": [
+            # Camel trench coat fabric (solid warm tan; exclude bright peach hands via lMax=0.76 + lower hue bound 20 deg)
+            {"h": (20.0, 48.0), "hSoft": 8.0, "s": (0.18, 0.30), "c": (0.10, 0.18), "l": (0.28, 0.38), "lMax": 0.76, "y": (0.50, 0.85)},
+            # Burgundy necktie
+            {"h": (338.0, 12.0), "hSoft": 10.0, "s": (0.28, 0.42), "c": (0.10, 0.18), "l": (0.20, 0.28), "lMax": 0.56, "y": (0.50, 0.70)},
+        ],
+    },
+    "musician_f": {
+        # Mustard-amber cropped varsity jacket torso (excludes cream sleeves, charcoal skirt, purple hair)
+        "neutralize": True,
+        "despillHue": (16.0, 52.0),
+        "rules": [
+            {"h": (18.0, 48.0), "hSoft": 10.0, "s": (0.34, 0.48), "c": (0.18, 0.30), "l": (0.36, 0.46), "lMax": 0.82, "y": (0.51, 0.74), "excludeSkin": True},
+        ],
+    },
+    "mentor_f": {
+        # Sage green knit vest (completely distinct from brown hair & tan skirt)
+        "neutralize": True,
+        "despillHue": (58.0, 145.0),
+        "rules": [
+            {"h": (62.0, 138.0), "hSoft": 12.0, "s": (0.16, 0.28), "c": (0.08, 0.16), "l": (0.26, 0.36), "lMax": 0.80, "y": (0.48, 0.78)},
+        ],
+    },
+    "maker_m": {
+        # Indigo denim overalls (torso + legs; excludes terracotta shirt & brown hair/boots)
+        "neutralize": True,
+        "despillHue": (190.0, 245.0),
+        "rules": [
+            {"h": (192.0, 240.0), "hSoft": 12.0, "s": (0.22, 0.36), "c": (0.09, 0.18), "l": (0.19, 0.28), "lMax": 0.72, "y": (0.48, 0.90)},
+        ],
+    },
+    "runner_m": {
+        # Crimson red sport jacket shoulders/sleeves/hem (excludes reddish-brown hair y<0.50 & shoes y>0.83)
+        "neutralize": True,
+        "despillHue": (338.0, 18.0),
+        "rules": [
+            {"h": (340.0, 14.0), "hSoft": 10.0, "s": (0.40, 0.56), "c": (0.20, 0.32), "l": (0.22, 0.32), "lMax": 0.68, "y": (0.50, 0.80)},
+        ],
+    },
+    "barista_m": {
+        # Warm café apron (torso+upper legs; strictly below chin/mustache y>0.52 & above dark shoes y<0.86)
+        # Keep original warm brown intact so untinted resident:tavern_keeper retains his signature brown apron!
+        "neutralize": False,
+        "despillHue": None,
+        "minArea": 36,
+        "rules": [
+            {"h": (10.0, 36.0), "hSoft": 8.0, "s": (0.30, 0.42), "c": (0.13, 0.22), "l": (0.22, 0.30), "lMax": 0.54, "y": (0.52, 0.86), "excludeSkin": True},
+        ],
+    },
+    "barista_f": {
+        # Forest green cafe apron + green cafe cap!
+        "neutralize": True,
+        "despillHue": (60.0, 155.0),
+        "rules": [
+            {"h": (65.0, 150.0), "hSoft": 14.0, "s": (0.18, 0.30), "c": (0.07, 0.14), "l": (0.20, 0.28), "lMax": 0.72, "y": (0.04, 0.34)},
+            {"h": (65.0, 150.0), "hSoft": 14.0, "s": (0.18, 0.30), "c": (0.07, 0.14), "l": (0.20, 0.28), "lMax": 0.72, "y": (0.50, 0.86)},
+        ],
+    },
+    "explorer_f": {
+        # Cognac leather aviator jacket (torso+sleeves y=0.50..0.77; excludes blonde hair & brown boots y>0.82!)
+        "neutralize": True,
+        "despillHue": (4.0, 36.0),
+        "rules": [
+            {"h": (6.0, 32.0), "hSoft": 10.0, "s": (0.36, 0.50), "c": (0.16, 0.26), "l": (0.22, 0.30), "lMax": 0.64, "y": (0.50, 0.78), "excludeSkin": True},
+        ],
+    },
+    "tech_m": {
+        # Vivid cyan techwear hood collar lining, sleeve trim, and sneaker accents
+        "neutralize": True,
+        "despillHue": (165.0, 215.0),
+        "rules": [
+            {"h": (168.0, 210.0), "hSoft": 12.0, "s": (0.26, 0.42), "c": (0.10, 0.20), "l": (0.22, 0.32), "lMax": 0.84, "y": (0.46, 0.96)},
+        ],
+    },
+}
+
+
+def extract_office_garment_mask(
+    rgba_u8: np.ndarray,
+    profile: Dict[str, Any],
+    cols: int,
+    rows: int,
+    min_area: int = 10,
+) -> np.ndarray:
+    """Extract per-cell garment mask (float32 0..1) from an existing 2.5D office character sheet."""
+    h_img, w_img = rgba_u8.shape[:2]
+    cell_h = h_img / float(rows)
+    rgb01 = rgba_u8[..., :3].astype(np.float32) / 255.0
+    alpha = rgba_u8[..., 3].astype(np.float32)
+
+    h, s, v, c = rgb_to_hsv_np(rgb01)
+    l709 = 0.2126 * rgb01[..., 0] + 0.7152 * rgb01[..., 1] + 0.0722 * rgb01[..., 2]
+    w_alp = smoothstep(16.0, 50.0, alpha)
+
+    # Normalized local Y inside each sprite grid cell (0=cell top, 1=cell bottom)
+    ys = np.arange(h_img, dtype=np.float32)
+    y_norm = ((ys % cell_h) / cell_h)[:, None]
+
+    # Soft peach-skin exclusion mask for warm-colored garments (trench coat, mustard jacket, apron, cognac jacket)
+    # Anime skin in these sheets sits at H=[12..34], high V (>0.74), moderate-low S (<0.36)
+    is_skin = (
+        hue_band_weight(h, 10.0, 36.0, soft=8.0)
+        * smoothstep(0.71, 0.80, v)
+        * (1.0 - smoothstep(0.28, 0.42, s))
+    )
+
+    combined = np.zeros((h_img, w_img), dtype=np.float32)
+    for rule in profile["rules"]:
+        h0, h1 = rule["h"]
+        s0, s1 = rule["s"]
+        c0, c1 = rule["c"]
+        l0, l1 = rule["l"]
+        l_max = float(rule.get("lMax", 0.90))
+        y0, y1 = rule["y"]
+
+        w_h = hue_band_weight(h, h0, h1, soft=float(rule.get("hSoft", 12.0)))
+        w_s = smoothstep(s0, s1, s)
+        w_c = smoothstep(c0, c1, c)
+        w_l = smoothstep(l0, l1, l709) * (1.0 - smoothstep(l_max, l_max + 0.08, l709))
+        w_y = smoothstep(y0 - 0.02, y0 + 0.015, y_norm) * (1.0 - smoothstep(y1 - 0.015, y1 + 0.02, y_norm))
+        w_rule = w_h * w_s * w_c * w_l * w_y * w_alp
+        if rule.get("excludeSkin"):
+            w_rule = w_rule * (1.0 - is_skin)
+        combined = np.maximum(combined, w_rule)
+
+    # Clean isolated tiny specks while retaining 1-2px AA boundary of real garment components
+    core = combined > 0.35
+    if min_area > 1 and np.any(core):
+        struct8 = np.ones((3, 3), dtype=int)
+        lbl, ncomp = ndimage.label(core, structure=struct8)
+        if ncomp > 0:
+            counts = np.bincount(lbl.ravel())
+            keep = counts >= min_area
+            keep[0] = False
+            kept = keep[lbl]
+            keep_zone = ndimage.binary_dilation(kept, iterations=2)
+            combined = np.where(keep_zone, combined, 0.0).astype(np.float32)
+
+    return combined
+
+
+def cmd_office_masks(args: argparse.Namespace) -> int:
+    root = Path(args.root)
+    chars_dir = root / "characters"
+    backup_dir = Path(args.backup_dir) if args.backup_dir else None
+    qa_dir = Path(args.qa_dir) if args.qa_dir else None
+    if qa_dir:
+        qa_dir.mkdir(parents=True, exist_ok=True)
+    if backup_dir:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+    target_ids = (
+        [c.strip() for c in args.chars.split(",") if c.strip()]
+        if args.chars
+        else list(OFFICE_25D_GARMENT_PROFILES.keys())
+    )
+
+    summary: List[Dict[str, Any]] = []
+    for cid in target_ids:
+        if cid not in OFFICE_25D_GARMENT_PROFILES:
+            print(f"WARNING: Unknown character profile {cid}, skipping", file=sys.stderr)
+            continue
+        profile = OFFICE_25D_GARMENT_PROFILES[cid]
+        do_neutralize = bool(profile.get("neutralize", True)) and (not args.no_neutralize)
+
+        char_stats: Dict[str, Any] = {"id": cid, "neutralized": do_neutralize}
+        for kind, cols, rows in (("walk", 4, 3), ("actions", 4, 2)):
+            sheet_path = chars_dir / f"{cid}_{kind}.webp"
+            mask_path = chars_dir / f"{cid}_{kind}_mask.webp"
+            if not sheet_path.exists():
+                print(f"ERROR: Missing {sheet_path}", file=sys.stderr)
+                return 2
+
+            # Always read from pristine backup if present so re-runs are 100% idempotent!
+            src_path = sheet_path
+            if backup_dir:
+                bak_path = backup_dir / f"{cid}_{kind}.webp"
+                if bak_path.exists():
+                    src_path = bak_path
+                else:
+                    bak_path.write_bytes(sheet_path.read_bytes())
+
+            orig_im = Image.open(src_path).convert("RGBA")
+            orig_arr = np.asarray(orig_im, dtype=np.uint8)
+
+            mask_f = extract_office_garment_mask(orig_arr, profile, cols=cols, rows=rows, min_area=int(profile.get("minArea", 10)))
+            mask_u8 = np.clip(np.round(mask_f * 255.0), 0, 255).astype(np.uint8)
+
+            out_arr, cal_info = calibrate_and_neutralize_masked_fabric(
+                orig_arr,
+                mask_f,
+                target_mid=0.62,
+                despill_hue_range=profile.get("despillHue"),
+                neutralize=do_neutralize,
+            )
+
+            save_mask_webp(mask_u8, mask_path, lossless=True)
+            if do_neutralize:
+                save_webp_or_png(Image.fromarray(out_arr, "RGBA"), sheet_path, quality=args.quality, lossless=False)
+            elif src_path != sheet_path:
+                # Restore pristine original if --no-neutralize or profile['neutralize']=False
+                sheet_path.write_bytes(src_path.read_bytes())
+
+            opaque = orig_arr[..., 3] >= 128
+            masked = opaque & (mask_u8 >= 96)
+            cov_pct = round(100.0 * float(np.sum(masked)) / max(1, int(np.sum(opaque))), 2)
+            char_stats[kind] = {
+                "coveragePct": cov_pct,
+                "maskKB": round(mask_path.stat().st_size / 1024.0, 1),
+                "cal": cal_info,
+            }
+
+            if qa_dir and kind == "walk":
+                cell_orig = orig_im.crop((0, 0, orig_im.width // cols, orig_im.height // rows))
+                cell_base = Image.fromarray(out_arr[: orig_im.height // rows, : orig_im.width // cols], "RGBA")
+                cell_mask = mask_u8[: orig_im.height // rows, : orig_im.width // cols]
+                # Pad 160x192 cell into square 192x192 for clean QA strip
+                def to_sq(im_in: Image.Image) -> Image.Image:
+                    sq = Image.new("RGBA", (192, 192), (0, 0, 0, 0))
+                    sq.alpha_composite(im_in, ((192 - im_in.width) // 2, 192 - im_in.height))
+                    return sq
+                sq_mask = np.zeros((192, 192), dtype=np.uint8)
+                ox = (192 - cell_mask.shape[1]) // 2
+                oy = 192 - cell_mask.shape[0]
+                sq_mask[oy : oy + cell_mask.shape[0], ox : ox + cell_mask.shape[1]] = cell_mask
+                strip = render_12color_qa_strip(to_sq(cell_orig), to_sq(cell_base), sq_mask, label=f"2.5D {cid}", tile_size=144)
+                strip.save(qa_dir / f"qa_office_{cid}.png", format="PNG")
+
+        summary.append(char_stats)
+
+    # Recompile office-25d/manifest.json automatically with walkMask/actionsMask
+    if not args.skip_manifest:
+        m_args = argparse.Namespace(root=str(root), output=str(root / "manifest.json"), url_prefix="/office-25d")
+        cmd_manifest(m_args)
+
+    print(json.dumps({"ok": True, "count": len(summary), "characters": summary}, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1296,6 +2310,56 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--output", default=None, help="Output manifest.json path")
     pm.add_argument("--url-prefix", default="/office-25d", help="Public URL prefix for src paths")
     pm.set_defaults(func=cmd_manifest)
+
+    # avatar
+    pa = sub.add_parser("avatar", help="Process 4x2 cyan-key manga avatar sheet -> portrait + anim + masks")
+    pa.add_argument("input", help="Input raw 4x2 manga avatar sheet (.jpg/.png)")
+    pa.add_argument("out_dir", help="Output directory (e.g. web/public/avatars/manga)")
+    pa.add_argument("--role", required=True, help="Canonical role ID (e.g. coder, doctor, artist)")
+    pa.add_argument("--cols", type=int, default=4, help="Grid columns (default: 4)")
+    pa.add_argument("--rows", type=int, default=2, help="Grid rows (default: 2)")
+    pa.add_argument("--cell-size", type=int, default=192, help="Output anim cell size (default: 192 -> 768x384)")
+    pa.add_argument("--portrait-size", type=int, default=256, help="Output portrait size (default: 256)")
+    pa.add_argument("--pad-x", type=int, default=4, help="Horizontal cell padding (px)")
+    pa.add_argument("--pad-top", type=int, default=8, help="Top cell padding (px)")
+    pa.add_argument("--pad-bottom", type=int, default=0, help="Bottom bust baseline padding (px)")
+    pa.add_argument("--fill-ratio", type=float, default=0.95, help="Target median height fill ratio")
+    pa.add_argument("--max-detach-px", type=int, default=96, help="Keep detached sparkles/props within N px")
+    pa.add_argument("--hue-lo", type=float, default=166.0, help="Cyan key lower hue bound (deg)")
+    pa.add_argument("--hue-hi", type=float, default=210.0, help="Cyan key upper hue bound (deg)")
+    pa.add_argument("--hue-soft", type=float, default=12.0, help="Hue edge feather width (deg)")
+    pa.add_argument("--sat-lo", type=float, default=0.22, help="Lower saturation ramp bound")
+    pa.add_argument("--sat-hi", type=float, default=0.40, help="Upper saturation ramp bound")
+    pa.add_argument("--lum-lo", type=float, default=0.20, help="Dark ink exclusion lower luminance (Rec.709)")
+    pa.add_argument("--lum-hi", type=float, default=0.31, help="Dark ink exclusion upper luminance (Rec.709)")
+    pa.add_argument("--target-l-mid", type=float, default=0.62, help="Calibrated neutralized midtone luminance")
+    pa.add_argument("--min-mask-area", type=int, default=28, help="Min cyan component area at 1344x756")
+    pa.add_argument("--qa-strip", default=None, help="Optional 12-color cel-ramp QA preview PNG path")
+    pa.add_argument("--preview", default=None, help="Optional checkerboard 4x2 anim QA preview PNG path")
+    add_chroma_args(pa)
+    pa.set_defaults(func=cmd_avatar)
+
+    # avatar-manifest
+    pam = sub.add_parser("avatar-manifest", help="Compile web/public/avatars/manga/manifest.json")
+    pam.add_argument("root", help="Avatar output directory (e.g. web/public/avatars/manga)")
+    pam.add_argument("--output", default=None, help="Output manifest.json path")
+    pam.add_argument("--url-prefix", default="/avatars/manga", help="Public URL prefix")
+    pam.add_argument("--portrait-size", type=int, default=256)
+    pam.add_argument("--anim-cols", type=int, default=4)
+    pam.add_argument("--anim-rows", type=int, default=2)
+    pam.add_argument("--cell-size", type=int, default=192)
+    pam.set_defaults(func=cmd_avatar_manifest)
+
+    # office-masks
+    po = sub.add_parser("office-masks", help="Extract & neutralize 12 employee 2.5D office garment masks + update manifest")
+    po.add_argument("root", nargs="?", default="web/public/office-25d", help="Office 2.5D root dir")
+    po.add_argument("--chars", default="", help="Optional comma-separated character IDs subset")
+    po.add_argument("--backup-dir", default=None, help="Pristine original WebP backup directory for idempotent reruns")
+    po.add_argument("--qa-dir", default=None, help="Optional directory to emit 12-color QA strips per character")
+    po.add_argument("--quality", type=int, default=92, help="WebP quality for neutralized base sheets")
+    po.add_argument("--no-neutralize", action="store_true", help="Keep base sheets untouched, emit masks only")
+    po.add_argument("--skip-manifest", action="store_true", help="Skip recompiling office-25d/manifest.json")
+    po.set_defaults(func=cmd_office_masks)
 
     return parser
 

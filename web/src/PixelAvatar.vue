@@ -1,5 +1,6 @@
 <script>
 import { ref as createModuleRef } from "vue";
+import { initMangaAvatarAssets } from "./pixel-avatar.js";
 
 // Track the most recently chosen clip per role across instances so different employees with the same role vary too.
 const lastClipByRole = new Map();
@@ -29,7 +30,7 @@ function unobserveVisibility(el) {
   sharedObserver?.unobserve(el);
 }
 
-// Single shared theme tracker so cached static SVG <img> & animated <canvas> backgrounds stay in sync with light / ink-dark switches.
+// Single shared theme tracker so cached static <img> & animated <canvas> backgrounds stay in sync with light / ink-dark switches.
 const readDocumentTheme = () =>
   typeof document !== "undefined" && document.documentElement?.getAttribute("data-theme") === "ink-dark"
     ? "ink-dark"
@@ -47,20 +48,35 @@ function ensureThemeObserver() {
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 }
 
+// Single shared reactive ticker bumped whenever manga portrait/anim WebPs finish decoding.
+const mangaAssetVersion = createModuleRef(0);
+let mangaAssetsSubscribed = false;
+
+function ensureMangaAssets() {
+  if (mangaAssetsSubscribed) return;
+  mangaAssetsSubscribed = true;
+  initMangaAvatarAssets(() => {
+    mangaAssetVersion.value++;
+  });
+}
+
 const BLEND_MS = 120;
+const MANGA_CLIP_PLAYBACK_SCALE = 0.52;
 </script>
 <script setup vapor>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   DEFAULT_POSE,
   blendFluidPoses,
-  drawChibiCanvas,
+  drawMangaAvatarCanvas,
   evaluateFluidClip,
   evaluateFluidIdle,
   getAvatarBadgeColors,
   getPixelAvatarImageUrl,
   getPixelSprite,
+  hasMangaAnimReady,
   pickRandomAnimation,
+  preloadMangaRole,
 } from "./pixel-avatar.js";
 
 const props = defineProps({ role: String, hex: String, animate: Boolean, clip: String });
@@ -70,7 +86,11 @@ const badgeColors = computed(() => getAvatarBadgeColors(props.hex || "#3878fb"))
 const color = computed(() => badgeColors.value.color);
 const activeClipId = ref("idle");
 const frameIndex = ref(0);
-const staticSrc = computed(() => (props.animate ? "" : getPixelAvatarImageUrl(sprite.value.id, color.value, activeTheme.value)));
+const staticSrc = computed(() => {
+  if (props.animate) return "";
+  void mangaAssetVersion.value;
+  return getPixelAvatarImageUrl(sprite.value.id, color.value, activeTheme.value);
+});
 const root = ref(null);
 const playing = ref(false);
 const reduced = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -83,15 +103,16 @@ let observedCanvas = null;
 let lastOwnClipId = "";
 let canvasBackingPx = 256;
 
-// Continuous 60fps pixel-art animation state machine:
+// Continuous 60fps manga animation state machine:
 // mode: "idle" | "blend_in" | "clip" | "blend_out"
 let mode = "idle";
 let phaseStart = 0;
-let idleRestDuration = 1600;
+let idleRestDuration = 1500;
 let activeClipObj = null;
 let blendFromPose = null;
 let blendToPose = null;
 let lastRenderedPose = null;
+let lastRenderedMeta = { timeSec: 0, clipId: "idle", clipProgress: 0 };
 
 function nowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
@@ -102,9 +123,8 @@ function measureCanvasResolution(canvas) {
   const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
   const cssSize = rect && rect.width > 0 ? Math.max(rect.width, rect.height) : 64;
   const dpr = typeof window !== "undefined" && window.devicePixelRatio ? Math.min(window.devicePixelRatio, 3) : 2;
-  // Exact integer multiple of 64 (128, 192, 256, 320, 384) for 100% crisp nearest-neighbor pixel blocks!
-  const mult = Math.max(2, Math.min(6, Math.ceil((cssSize * dpr) / 64)));
-  return mult * 64;
+  // Smooth supersampled resolution (>=192px matching native 192×192 manga sprite cells, capped at 512px).
+  return Math.max(192, Math.min(512, Math.ceil(cssSize * dpr)));
 }
 
 function syncCanvasBacking(canvas) {
@@ -119,20 +139,29 @@ function syncCanvasBacking(canvas) {
   return false;
 }
 
-function paintPose(pose) {
+function paintPose(pose, timeSec = nowMs() / 1000, clipId = activeClipId.value, clipProgress = 0) {
   const canvas = root.value;
   if (!canvas || !pose) return;
   lastRenderedPose = pose;
+  lastRenderedMeta = { timeSec, clipId, clipProgress };
   if (canvas.width !== canvasBackingPx || canvas.height !== canvasBackingPx) {
     canvas.width = canvasBackingPx;
     canvas.height = canvasBackingPx;
   }
   const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
   if (!ctx) return;
-  const scale = canvasBackingPx / 64;
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  ctx.imageSmoothingEnabled = false;
-  drawChibiCanvas(ctx, sprite.value, color.value, pose, activeTheme.value);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
+  const mangaFrame = drawMangaAvatarCanvas(ctx, sprite.value, color.value, pose, activeTheme.value, {
+    size: canvasBackingPx,
+    timeSec,
+    clipId,
+    clipProgress,
+  });
+  if (hasMangaAnimReady(sprite.value.id) && frameIndex.value !== mangaFrame) {
+    frameIndex.value = mangaFrame;
+  }
 }
 
 function chooseClip() {
@@ -157,27 +186,28 @@ function beginClip(clipObj, now, immediate = false) {
   frameIndex.value = 0;
   emit("clip", { id: clipObj.id, name: clipObj.name });
 
+  const timeSec = now / 1000;
   if (immediate || !lastRenderedPose) {
     mode = "clip";
     phaseStart = now;
-    const pose = evaluateFluidClip(clipObj, 0, now / 1000);
-    paintPose(pose);
+    const pose = evaluateFluidClip(clipObj, 0, timeSec);
+    paintPose(pose, timeSec, clipObj.id, 0);
     return;
   }
 
   blendFromPose = lastRenderedPose;
-  blendToPose = evaluateFluidClip(clipObj, 0, now / 1000);
+  blendToPose = evaluateFluidClip(clipObj, 0, timeSec);
   mode = "blend_in";
   phaseStart = now;
-  paintPose(blendFromPose);
+  paintPose(blendFromPose, timeSec, clipObj.id, 0);
 }
 
 function beginIdleRest(now, shortRest = false) {
   activeClipObj = null;
   activeClipId.value = "idle";
   frameIndex.value = 0;
-  // Brisk, alert 1.4–2.0s breathing + blinking rest between whimsical gags (500ms when looping a forced preview clip).
-  idleRestDuration = shortRest ? 500 : (1400 + Math.round(Math.random() * 600));
+  // Brisk, alert 1.3–1.9s breathing + blinking rest between clips (450ms when looping a forced preview clip).
+  idleRestDuration = shortRest ? 450 : (1300 + Math.round(Math.random() * 600));
   mode = "idle";
   phaseStart = now;
 }
@@ -195,36 +225,45 @@ function tick(now) {
       mode = "clip";
       phaseStart = now;
       const pose = evaluateFluidClip(activeClipObj, 0, timeSec);
-      if (frameIndex.value !== pose.frameIndex) frameIndex.value = pose.frameIndex;
-      paintPose(pose);
+      if (!hasMangaAnimReady(sprite.value.id) && frameIndex.value !== pose.frameIndex) {
+        frameIndex.value = pose.frameIndex;
+      }
+      paintPose(pose, timeSec, activeClipObj.id, 0);
     } else {
-      paintPose(blendFluidPoses(blendFromPose, blendToPose, elapsed / BLEND_MS));
+      paintPose(blendFluidPoses(blendFromPose, blendToPose, elapsed / BLEND_MS), timeSec, activeClipObj.id, 0);
     }
   } else if (mode === "clip") {
-    const totalMs = activeClipObj.totalMs || 8000;
-    if (elapsed >= totalMs) {
-      blendFromPose = evaluateFluidClip(activeClipObj, totalMs, timeSec);
+    const rawTotalMs = activeClipObj.totalMs || 8000;
+    const effectiveTotalMs = hasMangaAnimReady(sprite.value.id)
+      ? Math.max(3600, Math.round(rawTotalMs * MANGA_CLIP_PLAYBACK_SCALE))
+      : rawTotalMs;
+    if (elapsed >= effectiveTotalMs) {
+      blendFromPose = evaluateFluidClip(activeClipObj, rawTotalMs, timeSec);
       blendToPose = evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0);
       mode = "blend_out";
       phaseStart = now;
-      paintPose(blendFromPose);
+      paintPose(blendFromPose, timeSec, activeClipObj.id, 1);
     } else {
-      const pose = evaluateFluidClip(activeClipObj, elapsed, timeSec);
-      if (frameIndex.value !== pose.frameIndex) frameIndex.value = pose.frameIndex;
-      paintPose(pose);
+      const progress = elapsed / effectiveTotalMs;
+      const mappedMs = progress * rawTotalMs;
+      const pose = evaluateFluidClip(activeClipObj, mappedMs, timeSec);
+      if (!hasMangaAnimReady(sprite.value.id) && frameIndex.value !== pose.frameIndex) {
+        frameIndex.value = pose.frameIndex;
+      }
+      paintPose(pose, timeSec, activeClipObj.id, progress);
     }
   } else if (mode === "blend_out") {
     if (elapsed >= BLEND_MS) {
       beginIdleRest(now, !!props.clip);
-      paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0));
+      paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0), timeSec, "idle", 0);
     } else {
-      paintPose(blendFluidPoses(blendFromPose, blendToPose, elapsed / BLEND_MS));
+      paintPose(blendFluidPoses(blendFromPose, blendToPose, elapsed / BLEND_MS), timeSec, "idle", 0);
     }
   } else {
     if (elapsed >= idleRestDuration) {
       beginClip(chooseClip(), now, false);
     } else {
-      paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, elapsed));
+      paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, elapsed), timeSec, "idle", 0);
     }
   }
 
@@ -272,7 +311,7 @@ function attachObservers() {
     if (!resizeObserver) {
       resizeObserver = new ResizeObserver(() => {
         if (root.value && syncCanvasBacking(root.value) && lastRenderedPose) {
-          paintPose(lastRenderedPose);
+          paintPose(lastRenderedPose, lastRenderedMeta.timeSec, lastRenderedMeta.clipId, lastRenderedMeta.clipProgress);
         }
       });
     }
@@ -287,10 +326,11 @@ function sync() {
     stopLoop();
     return;
   }
+  preloadMangaRole(sprite.value.id, true);
   if (root.value) syncCanvasBacking(root.value);
   if (!play) {
     stopLoop();
-    paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0));
+    paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0), nowMs() / 1000, "idle", 0);
     return;
   }
   if (playing.value) return;
@@ -315,16 +355,27 @@ watch(() => props.clip, () => {
 watch(() => sprite.value.id, () => {
   lastOwnClipId = "";
   lastRenderedPose = null;
+  preloadMangaRole(sprite.value.id, !!props.animate);
   if (playing.value) beginClip(chooseClip(), nowMs(), true);
-  else if (props.animate) paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0));
+  else if (props.animate) paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0), nowMs() / 1000, "idle", 0);
 });
 
 watch([color, activeTheme], () => {
-  if (props.animate && lastRenderedPose) paintPose(lastRenderedPose);
+  if (props.animate && lastRenderedPose) {
+    paintPose(lastRenderedPose, lastRenderedMeta.timeSec, lastRenderedMeta.clipId, lastRenderedMeta.clipProgress);
+  }
+});
+
+watch(mangaAssetVersion, () => {
+  if (props.animate && !playing.value && lastRenderedPose) {
+    paintPose(lastRenderedPose, lastRenderedMeta.timeSec, lastRenderedMeta.clipId, lastRenderedMeta.clipProgress);
+  }
 });
 
 onMounted(() => {
   ensureThemeObserver();
+  ensureMangaAssets();
+  preloadMangaRole(sprite.value.id, !!props.animate);
   attachObservers();
   sync();
 });
@@ -370,5 +421,5 @@ onBeforeUnmount(() => {
   ></canvas>
 </template>
 <style scoped>
-.pixel-avatar { display: block; width: 100%; height: 100%; border-radius: inherit; image-rendering: pixelated; }
+.pixel-avatar { display: block; width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
 </style>

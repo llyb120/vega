@@ -29,6 +29,9 @@ import {
   NUMERIC_CHANNELS,
   PIXEL_SPRITES,
   PIXEL_ROLE_IDS,
+  MANGA_ANIM_FRAMES,
+  getRoleClips,
+  selectMangaFrameForPose,
   renderPixelFrame,
   evaluateFluidClip,
   evaluateFluidIdle,
@@ -82,11 +85,21 @@ test("all 12 zodiac presets are real square WebP assets and avatar URLs never ac
   }
 });
 
-test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snappy 9.8-12.2s clips (>=18 pts, snap+vibe), crisp pixel-art SVG/Canvas parity, zero turnScaleX, and fast cold init", () => {
-  assert.equal(PIXEL_GRID_SIZE, 64, "64×64 native FC pixel-art grid");
+test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame manga choreography, smooth high-DPI rendering, theme-aware caching, and fast cold init", () => {
+  assert.equal(PIXEL_GRID_SIZE, 64, "64×64 logical coordinate space for fallback SVG & FX scaling");
   assert.deepEqual([...RIG_PARTS], ["head", "torso", "armL", "armR", "legL", "legR", "prop"]);
   assert.deepEqual([...RIG_ANGLES], ["front", "side", "back"]);
-  assert(HEAD_EXPRESSIONS.length >= 15, "exposes 15+ distinct Kunio-kun pixel facial expressions");
+  assert.deepEqual([...MANGA_ANIM_FRAMES], [
+    "idle_neutral",
+    "idle_blink",
+    "talk_smile",
+    "work_focus",
+    "action_windup",
+    "action_peak",
+    "shock_panic",
+    "celebrate_star",
+  ]);
+  assert(HEAD_EXPRESSIONS.length >= 15, "exposes 15+ distinct facial expressions");
   assert(PIXEL_AVATAR_ROLES.length >= 20 && PIXEL_AVATAR_COLORS.length >= 12);
   assert.equal(new Set(PIXEL_AVATAR_ROLES.map(role => role.id)).size, PIXEL_AVATAR_ROLES.length);
   const females = PIXEL_AVATAR_ROLES.filter(role => role.gender === "female");
@@ -95,7 +108,7 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
   assert.deepEqual(PIXEL_AVATAR_GENDERS.map(g => g.id), ["all", "female", "male"]);
   assert.deepEqual(PIXEL_ROLE_IDS, PIXEL_AVATAR_ROLES.map(role => role.id));
 
-  // 0. Source invariants: ZERO paper-flat turnScaleX, authentic crisp pixelated Canvas/SVG rendering, and optimistic picker UI
+  // 0. Source invariants: ZERO paper-flat turnScaleX, smooth high-DPI manga Canvas/<img> rendering (no pixelated/crispEdges), and optimistic picker UI
   for (const file of [
     "web/src/chibi-timeline.js",
     "web/src/chibi-renderer.js",
@@ -107,10 +120,20 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
     assert.equal(/\bturnScaleX\s*[:=]/.test(src), false, `${file} must never squash characters with paper-flat turnScaleX`);
   }
   const avatarVueSrc = readFileSync("web/src/PixelAvatar.vue", "utf8");
-  assert(avatarVueSrc.includes("imageSmoothingEnabled = false"), "PixelAvatar.vue disables canvas smoothing for razor-sharp FC pixels");
-  assert(avatarVueSrc.includes("image-rendering: pixelated"), "PixelAvatar.vue uses pixelated CSS rendering");
+  assert(avatarVueSrc.includes("imageSmoothingEnabled = true"), "PixelAvatar.vue enables high-quality canvas smoothing for illustrated manga art");
+  assert.equal(avatarVueSrc.includes("image-rendering: pixelated"), false, "PixelAvatar.vue must not force pixelated CSS rendering on manga portraits");
+  assert(avatarVueSrc.includes("initMangaAvatarAssets"), "PixelAvatar.vue wires manga avatar asset preloading");
+  assert(avatarVueSrc.includes("drawMangaAvatarCanvas"), "PixelAvatar.vue renders animated manga canvas frames");
+  assert(avatarVueSrc.includes("IntersectionObserver"), "PixelAvatar.vue pauses off-screen animated avatars");
+  assert(avatarVueSrc.includes("prefers-reduced-motion"), "PixelAvatar.vue honors prefers-reduced-motion");
+  assert(avatarVueSrc.includes("ink-dark"), "PixelAvatar.vue tracks ink-dark theme switches");
+
   const avatarJsSrc = readFileSync("web/src/pixel-avatar.js", "utf8");
-  assert(avatarJsSrc.includes('shape-rendering="crispEdges"'), "static SVG URLs render crispEdges pixel art");
+  assert.equal(avatarJsSrc.includes('shape-rendering="crispEdges"'), false, "static SVG fallback avoids crispEdges pixel aliasing");
+  assert(avatarJsSrc.includes("getTintedMangaPortraitUrl"), "pixel-avatar.js serves cached 12-color tinted manga portrait URLs");
+  assert(avatarJsSrc.includes("getTintedMangaAnimCanvas"), "pixel-avatar.js blits cached 12-color tinted 4x2 manga anim sheets");
+  assert(avatarJsSrc.includes("drawMangaComicFx"), "pixel-avatar.js renders crisp manga comic FX overlays");
+
   const pickerSrc = readFileSync("web/src/EmployeeAvatarPicker.vue", "utf8");
   assert(pickerSrc.includes("optimisticAvatar"), "EmployeeAvatarPicker uses optimistic UI for instant switching");
 
@@ -135,6 +158,7 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
   assert.notEqual(darkUrl, lightUrl, "ink-dark and light themes produce distinct cached SVG URLs");
 
   const allClipSignatures = new Set<string>();
+  const usedMangaFrames = new Set<number>();
   let totalClips = 0;
   let clipsUsingYawRight = 0;
   let clipsUsingYawLeft = 0;
@@ -142,6 +166,15 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
   let clipsTurningMultiAxis = 0;
   let clipsUsingSnap = 0;
   let clipsUsingVibe = 0;
+
+  // Verify idle blink choreography cycles cleanly between neutral (0) and blink (1)
+  const idleFramesSeen = new Set<number>();
+  for (let t = 0; t < 3.6; t += 0.05) {
+    const f = selectMangaFrameForPose({ isIdle: true }, t, "idle", 0);
+    assert(f === 0 || f === 1, `idle frame must be 0 or 1, got ${f}`);
+    idleFramesSeen.add(f);
+  }
+  assert(idleFramesSeen.has(0) && idleFramesSeen.has(1), "idle choreography must include both neutral (0) and blink (1)");
 
   for (const role of PIXEL_AVATAR_ROLES) {
     const sprite = (PIXEL_SPRITES as Record<string, any>)[role.id];
@@ -151,11 +184,12 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
     assert(sprite.spec && typeof sprite.spec.coat === "string" && typeof sprite.spec.hairStyle === "string", `${role.id} defines declarative chibi spec`);
     assert(role.actions.length >= 5, `${role.id} defines >= 5 actions in shared metadata`);
     assert.equal(sprite.animations.length, 5, `${role.id} has 5 independent fluid animations`);
+    assert.deepEqual(getRoleClips(role.id), sprite.animations, `${role.id} getRoleClips matches sprite.animations`);
     assert.deepEqual(sprite.actions, [...role.actions], `${role.id} sprite actions match shared metadata 100%`);
     assert.equal(new Set(sprite.animations.map((c: any) => c.id)).size, 5, `${role.id} clip ids are unique`);
     assert.equal(new Set(sprite.animations.map((c: any) => c.name)).size, 5, `${role.id} clip names are unique`);
 
-    // Verify volumetric palette shading & idle 64×64 pixel-art SVG quality (>= 15 crisp pixel-run layers)
+    // Verify volumetric palette shading & idle fallback SVG quality (>= 15 valid layers)
     const basePal = sprite.palette("#3878fb");
     const sidePal = shadePaletteForAngle(basePal, "side");
     const backPal = shadePaletteForAngle(basePal, "back");
@@ -166,9 +200,9 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
     assert.equal(idleRendered.width, PIXEL_GRID_SIZE);
     assert.equal(idleRendered.height, PIXEL_GRID_SIZE);
     assert.match(idleRendered.bg, /^#[0-9a-f]{6}$/);
-    assert(idleRendered.layers.length >= 15, `${role.id} idle pixel SVG renders >= 15 crisp pixel layers (got ${idleRendered.layers.length})`);
+    assert(idleRendered.layers.length >= 15, `${role.id} idle fallback SVG renders >= 15 layers (got ${idleRendered.layers.length})`);
     for (const layer of idleRendered.layers) {
-      assert.match(layer.d, /^M\d+ \d+h\d+v1h-\d+z/, `${role.id} valid crisp horizontal pixel-run SVG path`);
+      assert.match(layer.d, /^M/, `${role.id} valid SVG path command`);
       assert.match(layer.fill, /^(#[0-9a-fA-F]{6}|rgba?\()/, `${role.id} valid SVG fill`);
     }
 
@@ -204,6 +238,9 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
       for (let i = 0; i <= SAMPLES; i++) {
         const ms = (i / SAMPLES) * clipObj.totalMs;
         const pose = evaluateFluidClip(clipObj, ms, ms / 1000);
+        const mangaFrame = selectMangaFrameForPose(pose, ms / 1000, clipObj.id, i / SAMPLES);
+        assert(Number.isInteger(mangaFrame) && mangaFrame >= 0 && mangaFrame < MANGA_ANIM_FRAMES.length, `${role.id}:${clipObj.id} valid manga frame index ${mangaFrame}`);
+        usedMangaFrames.add(mangaFrame);
         for (const ch of NUMERIC_CHANNELS) {
           assert(Number.isFinite((pose as any)[ch]), `${role.id}:${clipObj.id}@${ms.toFixed(0)}ms channel ${ch} is finite`);
         }
@@ -290,6 +327,7 @@ test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snap
 
   assert.equal(totalClips, 100, "20 professions × 5 occupation animations = 100 total clips");
   assert.equal(allClipSignatures.size, totalClips, "every single occupation animation clip across all 20 roles is unique");
+  assert.equal(usedMangaFrames.size, MANGA_ANIM_FRAMES.length, `all 8 illustrated manga frames (0..7) are actively choreographed across clips (used: ${[...usedMangaFrames].sort().join(",")})`);
   assert(clipsUsingSnap >= 90, `expected broad punchy snap usage across 100 clips (got ${clipsUsingSnap})`);
   assert(clipsUsingVibe >= 90, `expected broad high-energy vibe flurry usage across 100 clips (got ${clipsUsingVibe})`);
   assert(clipsUsingYawRight >= 45, `expected rich volumetric right-3/4 turns across 100 clips (got ${clipsUsingYawRight})`);

@@ -862,7 +862,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
           throw '__STOP__';
         }
         check(!!svg && svg.querySelectorAll('.capital-hit').length === 3, 'all 3 bot capitals render on map');
-        check(svg.querySelectorAll('.capital-pixel-glyph path').length >= 15, 'capitals render each bot pixel character instead of a castle');
+        check(svg.querySelectorAll('.capital-pixel-glyph image[href]').length === 3, 'capitals render each bot manga portrait image instead of a castle');
         check(svg.querySelectorAll('.city-hit').length === 11, 'all 11 task cities render on map');
         check(svg.querySelectorAll('.march-road.active').length >= 3, 'active running + deferred root & chain tasks show animated attacking dashed roads');
         check(svg.querySelectorAll('.marching-ring').length === 3, 'running + deferred tasks render pulsing attacking city rings');

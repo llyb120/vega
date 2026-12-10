@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "portraitSize": 256,
+  "animCols": 4,
+  "animRows": 2,
+  "cellSize": 192,
+  "roles": {
+    "coder": {
+      "portrait": "/avatars/manga/coder_portrait.webp",
+      "portraitMask": "/avatars/manga/coder_portrait_mask.webp",
+      "anim": "/avatars/manga/coder_anim.webp",
+      "animMask": "/avatars/manga/coder_anim_mask.webp"
+    },
+    "doctor": {
+      "portrait": "/avatars/manga/doctor_portrait.webp",
+      "portraitMask": "/avatars/manga/doctor_portrait_mask.webp",
+      "anim": "/avatars/manga/doctor_anim.webp",
+      "animMask": "/avatars/manga/doctor_anim_mask.webp"
+    },
+    "chef": {
+      "portrait": "/avatars/manga/chef_portrait.webp",
+      "portraitMask": "/avatars/manga/chef_portrait_mask.webp",
+      "anim": "/avatars/manga/chef_anim.webp",
+      "animMask": "/avatars/manga/chef_anim_mask.webp"
+    },
+    "artist": {
+      "portrait": "/avatars/manga/artist_portrait.webp",
+      "portraitMask": "/avatars/manga/artist_portrait_mask.webp",
+      "anim": "/avatars/manga/artist_anim.webp",
+      "animMask": "/avatars/manga/artist_anim_mask.webp"
+    },
+    "scientist": {
+      "portrait": "/avatars/manga/scientist_portrait.webp",
+      "portraitMask": "/avatars/manga/scientist_portrait_mask.webp",
+      "anim": "/avatars/manga/scientist_anim.webp",
+      "animMask": "/avatars/manga/scientist_anim_mask.webp"
+    },
+    "astronaut": {
+      "portrait": "/avatars/manga/astronaut_portrait.webp",
+      "portraitMask": "/avatars/manga/astronaut_portrait_mask.webp",
+      "anim": "/avatars/manga/astronaut_anim.webp",
+      "animMask": "/avatars/manga/astronaut_anim_mask.webp"
+    },
+    "barista": {
+      "portrait": "/avatars/manga/barista_portrait.webp",
+      "portraitMask": "/avatars/manga/barista_portrait_mask.webp",
+      "anim": "/avatars/manga/barista_anim.webp",
+      "animMask": "/avatars/manga/barista_anim_mask.webp"
+    },
+    "detective": {
+      "portrait": "/avatars/manga/detective_portrait.webp",
+      "portraitMask": "/avatars/manga/detective_portrait_mask.webp",
+      "anim": "/avatars/manga/detective_anim.webp",
+      "animMask": "/avatars/manga/detective_anim_mask.webp"
+    },
+    "musician": {
+      "portrait": "/avatars/manga/musician_portrait.webp",
+      "portraitMask": "/avatars/manga/musician_portrait_mask.webp",
+      "anim": "/avatars/manga/musician_anim.webp",
+      "animMask": "/avatars/manga/musician_anim_mask.webp"
+    },
+    "firefighter": {
+      "portrait": "/avatars/manga/firefighter_portrait.webp",
+      "portraitMask": "/avatars/manga/firefighter_portrait_mask.webp",
+      "anim": "/avatars/manga/firefighter_anim.webp",
+      "animMask": "/avatars/manga/firefighter_anim_mask.webp"
+    },
+    "teacher": {
+      "portrait": "/avatars/manga/teacher_portrait.webp",
+      "portraitMask": "/avatars/manga/teacher_portrait_mask.webp",
+      "anim": "/avatars/manga/teacher_anim.webp",
+      "animMask": "/avatars/manga/teacher_anim_mask.webp"
+    },
+    "gardener": {
+      "portrait": "/avatars/manga/gardener_portrait.webp",
+      "portraitMask": "/avatars/manga/gardener_portrait_mask.webp",
+      "anim": "/avatars/manga/gardener_anim.webp",
+      "animMask": "/avatars/manga/gardener_anim_mask.webp"
+    },
+    "photographer": {
+      "portrait": "/avatars/manga/photographer_portrait.webp",
+      "portraitMask": "/avatars/manga/photographer_portrait_mask.webp",
+      "anim": "/avatars/manga/photographer_anim.webp",
+      "animMask": "/avatars/manga/photographer_anim_mask.webp"
+    },
+    "courier": {
+      "portrait": "/avatars/manga/courier_portrait.webp",
+      "portraitMask": "/avatars/manga/courier_portrait_mask.webp",
+      "anim": "/avatars/manga/courier_anim.webp",
+      "animMask": "/avatars/manga/courier_anim_mask.webp"
+    },
+    "wizard": {
+      "portrait": "/avatars/manga/wizard_portrait.webp",
+      "portraitMask": "/avatars/manga/wizard_portrait_mask.webp",
+      "anim": "/avatars/manga/wizard_anim.webp",
+      "animMask": "/avatars/manga/wizard_anim_mask.webp"
+    },
+    "athlete": {
+      "portrait": "/avatars/manga/athlete_portrait.webp",
+      "portraitMask": "/avatars/manga/athlete_portrait_mask.webp",
+      "anim": "/avatars/manga/athlete_anim.webp",
+      "animMask": "/avatars/manga/athlete_anim_mask.webp"
+    },
+    "pilot": {
+      "portrait": "/avatars/manga/pilot_portrait.webp",
+      "portraitMask": "/avatars/manga/pilot_portrait_mask.webp",
+      "anim": "/avatars/manga/pilot_anim.webp",
+      "animMask": "/avatars/manga/pilot_anim_mask.webp"
+    },
+    "mechanic": {
+      "portrait": "/avatars/manga/mechanic_portrait.webp",
+      "portraitMask": "/avatars/manga/mechanic_portrait_mask.webp",
+      "anim": "/avatars/manga/mechanic_anim.webp",
+      "animMask": "/avatars/manga/mechanic_anim_mask.webp"
+    },
+    "baker": {
+      "portrait": "/avatars/manga/baker_portrait.webp",
+      "portraitMask": "/avatars/manga/baker_portrait_mask.webp",
+      "anim": "/avatars/manga/baker_anim.webp",
+      "animMask": "/avatars/manga/baker_anim_mask.webp"
+    },
+    "ninja": {
+      "portrait": "/avatars/manga/ninja_portrait.webp",
+      "portraitMask": "/avatars/manga/ninja_portrait_mask.webp",
+      "anim": "/avatars/manga/ninja_anim.webp",
+      "animMask": "/avatars/manga/ninja_anim_mask.webp"
+    }
+  }
+}

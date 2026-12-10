@@ -2,9 +2,6 @@
 // Persist per-group territory map view state across unmount/remount (e.g. opening a task detail and returning,
 // closing/reopening the work panel, or switching groups) so the map returns to the exact pre-entry state.
 const savedGroupViewState = new Map();
-// Cache parsed SVG pixel-avatar frames across re-renders (role|hex -> { layers })
-const pixelFrameCache = new Map();
-const PIXEL_FRAME_CACHE_MAX = 128;
 // Cache base jigsaw piece Path2D objects so repeat tile flips skip re-parsing cubic Bezier strings
 const jigsawPathCache = new Map();
 const JIGSAW_PATH_CACHE_MAX = 512;
@@ -16,7 +13,7 @@ import { theme } from "./theme.js";
 import { taskDisplayTitle } from "./conversation.js";
 import { resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
-import { PIXEL_GRID_SIZE, renderPixelFrame } from "./pixel-avatar.js";
+import { getPixelAvatarImageUrl, initMangaAvatarAssets } from "./pixel-avatar.js";
 import { createMapCamera } from "./use-map-camera.js";
 import {
   DETAIL_ZOOM_ENTER,
@@ -153,6 +150,7 @@ let pendingFocusSync = false;
 let noteTimer;
 let resizeObserver;
 let intersectionObserver;
+let unsubscribeMangaAvatars = null;
 let activeFlipCancel = null;
 let flipToken = 0;
 
@@ -1574,6 +1572,9 @@ function syncFocusedBot() {
       cap.daisOuter.setAttribute("stroke-width", isFocusedBot ? "2" : "1.35");
       cap.daisOuter.setAttribute("stroke-opacity", isFocusedBot ? "0.95" : "0.62");
       cap.compassTicks.setAttribute("fill-opacity", isFocusedBot ? "0.9" : "0.65");
+      if (cap.portraitRimEl) {
+        cap.portraitRimEl.setAttribute("stroke-width", isFocusedBot ? "2.4" : "1.85");
+      }
       cap.plateRect.classList.toggle("focused-plate", isFocusedBot);
       cap.plateRect.setAttribute(
         "fill",
@@ -2041,15 +2042,15 @@ function buildTopoFeatures(defs, layout, mode, seedOffset, taskById, junColors) 
   defs.appendChild(topo);
 }
 
-function getCachedPixelFrame(role, hex) {
-  const key = `${role || ""}|${hex || ""}`;
-  let frame = pixelFrameCache.get(key);
-  if (!frame) {
-    frame = renderPixelFrame(role, hex, 0, "idle");
-    if (pixelFrameCache.size >= PIXEL_FRAME_CACHE_MAX) pixelFrameCache.clear();
-    pixelFrameCache.set(key, frame);
+function refreshCapitalPortraits() {
+  if (!cachedWorldRoot?.isConnected || !renderIndex.capitals.size) return;
+  for (const cap of renderIndex.capitals.values()) {
+    if (!cap.portraitImgEl) continue;
+    const nextUrl = getPixelAvatarImageUrl(cap.portraitRole, cap.portraitHex, cap.portraitTheme);
+    if (nextUrl && cap.portraitImgEl.getAttribute("href") !== nextUrl) {
+      cap.portraitImgEl.setAttribute("href", nextUrl);
+    }
   }
-  return frame;
 }
 
 function patchVolatileTaskDetails(provList, taskList) {
@@ -2255,6 +2256,9 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   addMarker("arr-active", mode === "dark" ? "#60a5fa" : "#2860e1");
   addMarker("arr-retry", mode === "dark" ? "#fbbf24" : "#d97706");
   addMarker("arr-relay", mode === "dark" ? "#f472b6" : "#be185d");
+  const capitalPortraitClip = svgNode("clipPath", { id: "clip-capital-portrait" });
+  capitalPortraitClip.appendChild(svgNode("circle", { cx: 0, cy: -4, r: 24.8 }));
+  defs.appendChild(capitalPortraitClip);
   buildTopoFeatures(defs, layout, mode, seedOffset, taskById, junColors);
 
   const root = svgNode("g", { id: "worldRoot" });
@@ -3006,18 +3010,46 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       }),
     );
 
-    const spriteSize = 62;
-    const spriteScale = spriteSize / PIXEL_GRID_SIZE;
-    const pixelFrame = getCachedPixelFrame(prov.pixel?.role, prov.pixel?.hex || prov.hex);
-    const spriteG = svgNode("g", {
-      transform: `translate(${(-spriteSize / 2).toFixed(2)}, ${(-spriteSize / 2 - 4).toFixed(2)}) scale(${spriteScale.toFixed(5)})`,
-      "shape-rendering": "crispEdges",
+    const portraitSize = 50;
+    const portraitY = -29;
+    const avatarTheme = mode === "dark" ? "ink-dark" : "light";
+    const portraitRole = prov.pixel?.role || "";
+    const portraitHex = prov.pixel?.hex || prov.hex || "#3878fb";
+    const portraitUrl = getPixelAvatarImageUrl(portraitRole, portraitHex, avatarTheme);
+    const portraitWrap = svgNode("g", {
+      class: "capital-portrait-wrap",
       ...(prov.sleeping ? { opacity: "0.7" } : {}),
     });
-    for (const layer of pixelFrame.layers) {
-      spriteG.appendChild(svgNode("path", { d: layer.d, fill: layer.fill }));
-    }
-    glyph.appendChild(spriteG);
+    const portraitRimEl = svgNode("circle", {
+      cx: 0,
+      cy: -4,
+      r: 25.5,
+      fill: mode === "dark" ? "#1a2138" : "#f8fafc",
+      stroke: pal.border,
+      "stroke-width": isFocusedBot ? 2.4 : 1.85,
+    });
+    portraitWrap.appendChild(portraitRimEl);
+    const portraitImgEl = svgNode("image", {
+      href: portraitUrl,
+      x: (-portraitSize / 2).toFixed(2),
+      y: portraitY.toFixed(2),
+      width: portraitSize,
+      height: portraitSize,
+      preserveAspectRatio: "xMidYMid slice",
+      "clip-path": "url(#clip-capital-portrait)",
+    });
+    portraitWrap.appendChild(portraitImgEl);
+    portraitWrap.appendChild(
+      svgNode("circle", {
+        cx: 0,
+        cy: -4,
+        r: 24.8,
+        fill: "none",
+        stroke: mode === "dark" ? "rgba(255, 255, 255, 0.22)" : "rgba(255, 255, 255, 0.72)",
+        "stroke-width": 1.1,
+      }),
+    );
+    glyph.appendChild(portraitWrap);
 
     if (prov.sleeping) {
       glyph.appendChild(svgNode("circle", { cx: 22, cy: -20, r: 7.5, fill: "#64748b", stroke: "#fff", "stroke-width": 1.4 }));
@@ -3087,6 +3119,11 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       capEntry.ringBefore = glyph;
       capEntry.daisOuter = daisOuter;
       capEntry.compassTicks = compassTicks;
+      capEntry.portraitRimEl = portraitRimEl;
+      capEntry.portraitImgEl = portraitImgEl;
+      capEntry.portraitRole = portraitRole;
+      capEntry.portraitHex = portraitHex;
+      capEntry.portraitTheme = avatarTheme;
       capEntry.plateRect = plateRect;
       capEntry.plateTitle = plateTitle;
       capEntry.plateSub = plateSub;
@@ -4057,6 +4094,9 @@ onMounted(() => {
     });
     resizeObserver.observe(vp);
   }
+  unsubscribeMangaAvatars = initMangaAvatarAssets(() => {
+    refreshCapitalPortraits();
+  });
   if (props.active) {
     const rect = measureViewportRect();
     if (rect) lastObservedSize = { width: rect.width, height: rect.height };
@@ -4088,6 +4128,8 @@ onBeforeUnmount(() => {
   intersectionObserver?.disconnect();
   intersectionObserver = null;
   resizeObserver?.disconnect();
+  unsubscribeMangaAvatars?.();
+  unsubscribeMangaAvatars = null;
 });
 </script>
 

@@ -5,8 +5,11 @@
 // In Node (e.g. `npx.cmd tsx --test`), `Image` is undefined so `initOffice25DAssets`
 // cleanly no-ops and all getters return `null`, letting callers use lightweight fallbacks.
 
+import { recolorCanvasWithMask } from "./avatar-recolor.js";
+
 const DEFAULT_MANIFEST_URL = "/office-25d/manifest.json";
 const ASSET_BASE_PREFIX = "/office-25d/";
+const TINTED_CHARS_CACHE_MAX = 48;
 
 let started = false;
 let manifestData = null;
@@ -19,7 +22,8 @@ const backdropsMap = new Map(); // themeId -> HTMLImageElement
 const vistasMap = new Map();    // vistaId -> HTMLImageElement
 const rugsMap = new Map();      // rugId -> HTMLImageElement
 const propsMap = new Map();     // propId -> { img: HTMLImageElement, meta: object }
-const charsMap = new Map();     // charId -> { walkImg, walkMeta, actionsImg, actionsMeta }
+const charsMap = new Map();     // charId -> { walkImg, walkMaskImg, walkMeta, actionsImg, actionsMaskImg, actionsMeta, revision }
+const tintedCharsCache = new Map(); // `${charId}|${hex}` -> { rev, sheets }
 
 const stats = {
   total: 0,
@@ -27,6 +31,26 @@ const stats = {
   failed: 0,
   ready: false,
 };
+
+function normalizeOptionalHex(hex) {
+  if (typeof hex !== "string") return "";
+  const trimmed = hex.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const r = trimmed[1];
+    const g = trimmed[2];
+    const b = trimmed[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return "";
+}
+
+function invalidateTintedCharCache(charId) {
+  const prefix = `${charId}|`;
+  for (const key of tintedCharsCache.keys()) {
+    if (key.startsWith(prefix)) tintedCharsCache.delete(key);
+  }
+}
 
 function canLoadInBrowser() {
   return typeof Image !== "undefined" && typeof fetch === "function";
@@ -210,7 +234,7 @@ function ingestManifest(data) {
     }
   }
 
-  // 5. Illustrated character walk + multi-action sprite sheets
+  // 5. Illustrated character walk + multi-action sprite sheets (plus optional garment recolor masks)
   if (data.characters && typeof data.characters === "object") {
     for (const [charId, entry] of Object.entries(data.characters)) {
       if (!entry || typeof entry !== "object") continue;
@@ -218,9 +242,12 @@ function ingestManifest(data) {
       if (!record) {
         record = {
           walkImg: null,
+          walkMaskImg: null,
           walkMeta: entry.walk ? normalizeSheetMeta(entry.walk, 4, 3, null) : null,
           actionsImg: null,
+          actionsMaskImg: null,
           actionsMeta: entry.actions ? normalizeSheetMeta(entry.actions, 4, 2, null) : null,
+          revision: 0,
         };
         charsMap.set(charId, record);
       }
@@ -230,6 +257,19 @@ function ingestManifest(data) {
         loadImage(walkRaw?.src, (img) => {
           record.walkImg = img;
           record.walkMeta = normalizeSheetMeta(walkRaw, 4, 3, img);
+          record.revision++;
+          invalidateTintedCharCache(charId);
+        });
+      }
+
+      const walkMaskSrc = typeof entry.walkMask === "string"
+        ? entry.walkMask
+        : (entry.walkMask?.src || entry.walk?.mask || entry.walk?.maskSrc || "");
+      if (walkMaskSrc) {
+        loadImage(walkMaskSrc, (img) => {
+          record.walkMaskImg = img;
+          record.revision++;
+          invalidateTintedCharCache(charId);
         });
       }
 
@@ -238,6 +278,19 @@ function ingestManifest(data) {
         loadImage(actRaw?.src, (img) => {
           record.actionsImg = img;
           record.actionsMeta = normalizeSheetMeta(actRaw, 4, 2, img);
+          record.revision++;
+          invalidateTintedCharCache(charId);
+        });
+      }
+
+      const actionsMaskSrc = typeof entry.actionsMask === "string"
+        ? entry.actionsMask
+        : (entry.actionsMask?.src || entry.actions?.mask || entry.actions?.maskSrc || "");
+      if (actionsMaskSrc) {
+        loadImage(actionsMaskSrc, (img) => {
+          record.actionsMaskImg = img;
+          record.revision++;
+          invalidateTintedCharCache(charId);
         });
       }
     }
@@ -333,6 +386,61 @@ export function getOffice25DCharacterSheets(charId) {
   const entry = charsMap.get(charId);
   if (!entry || (!entry.walkImg && !entry.actionsImg)) return null;
   return entry;
+}
+
+/**
+ * Return `{ walkImg, walkMeta, actionsImg, actionsMeta }` with garment recoloring applied
+ * via `recolorCanvasWithMask` (bounded LRU cache, max 48 entries, keyed by `${charId}|${hex}`).
+ * Falls back transparently to the raw untinted sheets if `hex` is absent/invalid, `charId`
+ * belongs to a fixed studio resident (`resident_*`), masks are absent/unloaded, or in Node.
+ */
+export function getTintedOffice25DCharacterSheets(charId, hex) {
+  const entry = getOffice25DCharacterSheets(charId);
+  if (!entry) return null;
+
+  const normHex = normalizeOptionalHex(hex);
+  if (!normHex || charId.startsWith("resident_")) {
+    return entry;
+  }
+
+  const hasWalkMask = Boolean(entry.walkImg && entry.walkMaskImg);
+  const hasActionsMask = Boolean(entry.actionsImg && entry.actionsMaskImg);
+  if (!hasWalkMask && !hasActionsMask) {
+    return entry;
+  }
+
+  const key = `${charId}|${normHex}`;
+  const cached = tintedCharsCache.get(key);
+  if (cached && cached.rev === entry.revision) {
+    if (tintedCharsCache.size > 1) {
+      tintedCharsCache.delete(key);
+      tintedCharsCache.set(key, cached);
+    }
+    return cached.sheets;
+  }
+
+  const tintedWalk = hasWalkMask
+    ? (recolorCanvasWithMask(entry.walkImg, entry.walkMaskImg, normHex) || entry.walkImg)
+    : entry.walkImg;
+  const tintedActions = hasActionsMask
+    ? (recolorCanvasWithMask(entry.actionsImg, entry.actionsMaskImg, normHex) || entry.actionsImg)
+    : entry.actionsImg;
+
+  const sheets = {
+    walkImg: tintedWalk,
+    walkMeta: entry.walkMeta,
+    actionsImg: tintedActions,
+    actionsMeta: entry.actionsMeta,
+  };
+
+  if (tintedCharsCache.has(key)) tintedCharsCache.delete(key);
+  while (tintedCharsCache.size >= TINTED_CHARS_CACHE_MAX) {
+    const oldestKey = tintedCharsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    tintedCharsCache.delete(oldestKey);
+  }
+  tintedCharsCache.set(key, { rev: entry.revision, sheets });
+  return sheets;
 }
 
 export function getOffice25DAssetStats() {

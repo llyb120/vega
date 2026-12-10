@@ -330,6 +330,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/barista_f_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/barista_f_walk.webp",
         "cols": 4,
@@ -337,7 +338,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/barista_f_walk_mask.webp"
     },
     "barista_m": {
       "actions": {
@@ -348,6 +350,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/barista_m_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/barista_m_walk.webp",
         "cols": 4,
@@ -355,7 +358,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/barista_m_walk_mask.webp"
     },
     "coder_m": {
       "actions": {
@@ -366,6 +370,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/coder_m_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/coder_m_walk.webp",
         "cols": 4,
@@ -373,7 +378,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/coder_m_walk_mask.webp"
     },
     "designer_f": {
       "actions": {
@@ -384,6 +390,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/designer_f_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/designer_f_walk.webp",
         "cols": 4,
@@ -391,7 +398,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/designer_f_walk_mask.webp"
     },
     "explorer_f": {
       "actions": {
@@ -402,6 +410,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/explorer_f_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/explorer_f_walk.webp",
         "cols": 4,
@@ -409,7 +418,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/explorer_f_walk_mask.webp"
     },
     "maker_m": {
       "actions": {
@@ -420,6 +430,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/maker_m_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/maker_m_walk.webp",
         "cols": 4,
@@ -427,7 +438,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/maker_m_walk_mask.webp"
     },
     "mentor_f": {
       "actions": {
@@ -438,6 +450,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/mentor_f_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/mentor_f_walk.webp",
         "cols": 4,
@@ -445,7 +458,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/mentor_f_walk_mask.webp"
     },
     "musician_f": {
       "actions": {
@@ -456,6 +470,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/musician_f_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/musician_f_walk.webp",
         "cols": 4,
@@ -463,7 +478,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/musician_f_walk_mask.webp"
     },
     "resident_maid_f": {
       "actions": {
@@ -510,6 +526,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/runner_m_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/runner_m_walk.webp",
         "cols": 4,
@@ -517,7 +534,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/runner_m_walk_mask.webp"
     },
     "scientist_f": {
       "actions": {
@@ -528,6 +546,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/scientist_f_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/scientist_f_walk.webp",
         "cols": 4,
@@ -535,7 +554,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/scientist_f_walk_mask.webp"
     },
     "strategist_m": {
       "actions": {
@@ -546,6 +566,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/strategist_m_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/strategist_m_walk.webp",
         "cols": 4,
@@ -553,7 +574,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/strategist_m_walk_mask.webp"
     },
     "tech_m": {
       "actions": {
@@ -564,6 +586,7 @@
         "cellH": 192,
         "footY": 182
       },
+      "actionsMask": "/office-25d/characters/tech_m_actions_mask.webp",
       "walk": {
         "src": "/office-25d/characters/tech_m_walk.webp",
         "cols": 4,
@@ -571,7 +594,8 @@
         "cellW": 160,
         "cellH": 192,
         "footY": 182
-      }
+      },
+      "walkMask": "/office-25d/characters/tech_m_walk_mask.webp"
     }
   }
 }

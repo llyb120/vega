@@ -1,7 +1,6 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import Icon from "./Icon.vue";
-import PixelAvatar from "./PixelAvatar.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import MoodWeather from "./MoodWeather.vue";
 import ChatMessage from "./ChatMessage.vue";
@@ -30,7 +29,6 @@ import {
   formatRelativeAge,
   formatShortTownDate,
   getActivityLabel,
-  getPixelPropsForAvatar,
   getRoleTitle,
   getZoneLabel,
   isSeriousContextText,
@@ -265,7 +263,6 @@ const files = computed({ get: () => currentComposer.value.attachments, set: (v) 
 const quoted = computed({ get: () => currentComposer.value.quote, set: (v) => { currentComposer.value.quote = v; } });
 const taskRefs = computed({ get: () => currentComposer.value.taskRefs || [], set: (v) => { currentComposer.value.taskRefs = v; } });
 
-const pixelInfo = computed(() => getPixelPropsForAvatar(npcAvatar.value, employeeId.value));
 const roleTitle = computed(() => getRoleTitle(npcAvatar.value, employeeId.value));
 const groupMentionMembers = computed(() => groupMembers(props.group, props.user?.id));
 const resolvedAvatars = computed(() => {
@@ -1012,7 +1009,7 @@ onBeforeUnmount(() => {
       <!-- Refined Modern Glass Colleague Header -->
     <header class="drawer-header">
       <div class="portrait-frame" :class="{ calm: seriousWorkLock }">
-        <PixelAvatar :role="pixelInfo.role" :hex="pixelInfo.hex" :animate="portraitAnimate" />
+        <EmployeeAvatar :employee-id="employeeId" :avatar="npcAvatar" :name="npcName" :animate="portraitAnimate" />
         <span v-if="seriousWorkLock && !isSleeping && !isScheduledResting" class="calm-badge" title="正在处理严肃事务，立绘已切换为专注倾听态">专注</span>
         <span v-else-if="isSleeping" class="calm-badge sleep" title="手动休眠中">💤</span>
         <span v-else-if="isScheduledResting" class="calm-badge rest" :title="restBadgeText">{{ restState === "nap" ? "😴" : "🌙" }}</span>
