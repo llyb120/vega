@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
+import { DEFAULT_PHASE_BUDGET, type PhaseBudgetOverride } from "./config";
 import { CHROME_TOOLS, LEGACY_CHROME_TOOLS } from "./public-tools";
 import { inspectDangerousGitCommand, type GitGuardHit } from "./shell-policy";
 import type { Message } from "./store";
@@ -29,7 +31,7 @@ export const isUiPolishToolName = (name: string) => UI_POLISH_TOOLS.has(name);
 
 export type PhaseRole = "code_agent" | "browser_agent" | "ui_polish_agent";
 export type AgentPhaseRole = PhaseRole;
-export type PhaseStatus = "completed" | "blocked" | "error" | "interrupted_by_steer";
+export type PhaseStatus = "completed" | "blocked" | "error" | "interrupted_by_steer" | "paused_for_lock";
 export type PhaseVerificationStatus = "verified" | "unverified" | "not_applicable";
 export type PhaseVerification = {
   verificationStatus: PhaseVerificationStatus;
@@ -606,12 +608,98 @@ export function extractPhaseEvidence(
   };
 }
 
+export type LoopGuardSnapshot = {
+  version: 1;
+  staleNavCounts: Array<[string, number]>;
+  consecutiveWaitOnly: number;
+  consecutiveBashPollOnly: number;
+  history: Array<{
+    callSig: string;
+    outcomeSig: string;
+    errSig: string;
+    hadError: boolean;
+    hadMutation: boolean;
+    label: string;
+    passiveView: boolean;
+    navOnly: boolean;
+  }>;
+  revisitWindow: Array<{
+    sig: string;
+    mutated: boolean;
+    passiveView?: boolean;
+    callSig?: string;
+  }>;
+};
+
 export type LoopGuardOptions = {
   threshold?: number;
   browserNav?: boolean;
+  initialSnapshot?: LoopGuardSnapshot;
 };
 
 const normLoopUrl = (url: unknown) => String(url || "").trim().replace(/#.*$/, "");
+
+function shortHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+/** Normalize volatile browser text (timestamps, clocks, durations, hashes, random file URLs, long numeric IDs) while preserving short structural labels. */
+function normalizeVolatileBrowserText(raw: string, opts?: { stripElementTags?: boolean }): string {
+  let out = String(raw || "")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<ts>")
+    .replace(/\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b/g, "<date>")
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[AP]M)?\b/gi, "<time>")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|msecs?|milliseconds?|secs?|seconds?|mins?|minutes?|hrs?|hours?|s)\b/gi, "<dur>")
+    .replace(/\d+(?:\.\d+)?\s*(?:毫秒|秒前|秒钟前|秒|分钟前|分钟|小时前)/g, "<dur>")
+    .replace(/\/api\/files\/[^\s"'<>)]+/g, "<file>")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<uuid>")
+    .replace(/\b[0-9a-f]{12,}\b/gi, "<hex>")
+    .replace(/\b\d{6,}\b/g, "<num>");
+  if (opts?.stripElementTags) {
+    out = out.replace(/\[\d+\]/g, "[#]");
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
+
+function detectCoarseLangSig(v: Record<string, any>, sample: string): string {
+  const explicit = clean(v.lang || v.locale || "", 24).toLowerCase();
+  const tags: string[] = [];
+  if (explicit) tags.push(`lang:${explicit}`);
+  if (/[\u4e00-\u9fff]/.test(sample)) tags.push("han");
+  if (/[\u3040-\u30ff]/.test(sample)) tags.push("kana");
+  if (/[\uac00-\ud7af]/.test(sample)) tags.push("hangul");
+  if (/[\u0400-\u04ff]/.test(sample)) tags.push("cyrillic");
+  if (/[\u0600-\u06ff]/.test(sample)) tags.push("arabic");
+  if (/[A-Za-z]{3,}/.test(sample)) tags.push("latin");
+  return tags.join(",");
+}
+
+function coarseBrowserStateSig(v: Record<string, any>, mutationEpoch: number): string {
+  const normTitle = normalizeVolatileBrowserText(String(v.title || v.pageTitle || "")).slice(0, 80);
+  let headingText = "";
+  if (Array.isArray(v.pages)) {
+    const heads: string[] = [];
+    for (const p of v.pages) {
+      if (!p || typeof p !== "object" || p.isSubframe || (p.frameId && p.frameId !== "main") || p.parentFrameId) continue;
+      if (Array.isArray(p.headings)) {
+        for (const h of p.headings) {
+          const t = typeof h?.text === "string" ? h.text.trim() : "";
+          if (t) heads.push(t);
+          if (heads.length >= 3) break;
+        }
+      }
+      if (!heads.length && typeof p.visibleText === "string" && p.visibleText.trim()) {
+        heads.push(p.visibleText.slice(0, 120));
+      }
+      if (heads.length >= 3) break;
+    }
+    headingText = heads.join(" | ");
+  }
+  const structRaw = headingText || String(v.text || "").slice(0, 160);
+  const structSig = normalizeVolatileBrowserText(structRaw).slice(0, 80);
+  const langSig = detectCoarseLangSig(v, `${normTitle} ${structSig}`);
+  return `${mutationEpoch}|${normTitle}|${langSig}|${structSig}`;
+}
 
 function stableLoopJson(value: unknown, maxLen = 600): string {
   const seen = new WeakSet<object>();
@@ -683,29 +771,44 @@ function outcomeFingerprint(
   const v = outcome?.value;
   const errText = err ? clean(v?.error || v?.reason || v?.status || v || "error", 160) : "";
   if (isBrowserToolName(call.name) && v && typeof v === "object") {
-    const text = String(v.text || "");
-    const elements = String(v.elements || "");
+    const normText = normalizeVolatileBrowserText(String(v.text || ""));
+    const normElements = normalizeVolatileBrowserText(String(v.elements || ""), { stripElementTags: true });
+    const normTitle = normalizeVolatileBrowserText(String(v.title || "")).slice(0, 120);
+    const normLoadingHint = v.loadingHint ? normalizeVolatileBrowserText(String(v.loadingHint)).slice(0, 80) : "";
     const pages = Array.isArray(v.pages)
-      ? v.pages.slice(0, 4).map((p: any) => ({
-          url: normLoopUrl(p?.url),
-          len: String(p?.visibleText || "").length,
-          head: String(p?.visibleText || "").slice(0, 80),
-        }))
+      ? v.pages.slice(0, 4).map((p: any) => {
+          const vis = normalizeVolatileBrowserText(String(p?.visibleText || ""));
+          return {
+            url: normLoopUrl(p?.url),
+            len: Math.floor(vis.length / 32),
+            head: vis.slice(0, 80),
+          };
+        })
       : undefined;
+    const actionErrors = Array.isArray(v.actions)
+      ? v.actions
+          .filter((a: any) => a && (a.error || a.ok === false))
+          .slice(0, 4)
+          .map((a: any) => normalizeErrorText(a.error || a.reason || a.op || a.action || "action_failed", 80))
+      : undefined;
+    const evalResult =
+      call.name === "browser_eval" && (v.value !== undefined || v.result !== undefined)
+        ? normalizeVolatileBrowserText(stableLoopJson(v.value !== undefined ? v.value : v.result, 240)).slice(0, 120)
+        : undefined;
     return JSON.stringify({
       err,
       ...(err ? { errText } : {}),
       tab: v.tabTag ?? v.tab ?? "",
       url: normLoopUrl(v.url),
-      title: String(v.title || "").slice(0, 120),
-      ok: v.ok,
-      loadingHint: v.loadingHint ? String(v.loadingHint).slice(0, 80) : "",
+      title: normTitle,
+      ...(v.ok === false ? { ok: false } : {}),
+      loadingHint: normLoadingHint,
       mediaReady: v.mediaReady ?? null,
       ...(v.downloadId ? { downloadId: String(v.downloadId) } : {}),
       ...(v.savedPath ? { savedPath: String(v.savedPath) } : {}),
       ...(v.downloadMode ? { downloadMode: String(v.downloadMode) } : {}),
       ...(typeof v.resumeAttempts === "number" ? { resumeAttempts: v.resumeAttempts } : {}),
-      ...(v.rangeFallbackError ? { rangeFallbackError: String(v.rangeFallbackError).slice(0, 120) } : {}),
+      ...(v.rangeFallbackError ? { rangeFallbackError: normalizeErrorText(v.rangeFallbackError, 120) } : {}),
       ...(v.download && typeof v.download === "object"
         ? {
             downloadState: v.download.state,
@@ -729,13 +832,14 @@ function outcomeFingerprint(
             })),
           }
         : {}),
-      textLen: text.length,
-      textHead: text.slice(0, 120),
-      textTail: text.slice(-120),
-      elemLen: elements.length,
-      elemHead: elements.slice(0, 120),
+      textLen: Math.floor(normText.length / 32),
+      textHead: normText.slice(0, 120),
+      textTail: normText.slice(-120),
+      elemLen: Math.floor(normElements.length / 32),
+      elemHead: normElements.slice(0, 120),
       ...(pages ? { pages } : {}),
-      ...(Array.isArray(v.actions) ? { actions: v.actions } : {}),
+      ...(actionErrors?.length ? { actionErrors } : {}),
+      ...(evalResult !== undefined ? { evalResult } : {}),
     });
   }
   if (isUiPolishToolName(call.name) && v && typeof v === "object") {
@@ -841,9 +945,10 @@ function isPassiveObserveBatch(calls: readonly { name: string }[]): boolean {
 export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
   const threshold = Math.max(2, opts.threshold ?? 4);
   const browserNav = opts.browserNav ?? false;
-  const staleNavCounts = new Map<string, number>();
-  let consecutiveWaitOnly = 0;
-  let consecutiveBashPollOnly = 0;
+  const snap = opts.initialSnapshot?.version === 1 ? opts.initialSnapshot : undefined;
+  const staleNavCounts = new Map<string, number>(Array.isArray(snap?.staleNavCounts) ? snap.staleNavCounts : []);
+  let consecutiveWaitOnly = Number.isFinite(snap?.consecutiveWaitOnly) ? Math.max(0, Math.floor(snap!.consecutiveWaitOnly)) : 0;
+  let consecutiveBashPollOnly = Number.isFinite(snap?.consecutiveBashPollOnly) ? Math.max(0, Math.floor(snap!.consecutiveBashPollOnly)) : 0;
   const history: {
     callSig: string;
     outcomeSig: string;
@@ -853,7 +958,13 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
     label: string;
     passiveView: boolean;
     navOnly: boolean;
-  }[] = [];
+  }[] = Array.isArray(snap?.history) ? snap.history.slice(-36).map((e) => ({ ...e })) : [];
+  const revisitWindow: {
+    sig: string;
+    mutated: boolean;
+    passiveView?: boolean;
+    callSig?: string;
+  }[] = Array.isArray(snap?.revisitWindow) ? snap.revisitWindow.slice(-24).map((e) => ({ ...e })) : [];
 
   const isWaitStep = (step: any) => step && (step.op === "wait" || step.action === "wait");
   const isPassiveStep = (step: any) => step && (step.op === "wait" || step.op === "scroll" || step.action === "wait" || step.action === "scroll");
@@ -863,10 +974,21 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
     consecutiveWaitOnly = 0;
     consecutiveBashPollOnly = 0;
     history.length = 0;
+    revisitWindow.length = 0;
   };
+
+  const snapshot = (): LoopGuardSnapshot => ({
+    version: 1,
+    staleNavCounts: [...staleNavCounts.entries()],
+    consecutiveWaitOnly,
+    consecutiveBashPollOnly,
+    history: history.map((e) => ({ ...e })),
+    revisitWindow: revisitWindow.map((e) => ({ ...e })),
+  });
 
   return {
     reset,
+    snapshot,
     observe(
       calls: readonly { name: string; arguments?: Record<string, any> }[],
       outcomes: readonly { value?: any; error?: boolean }[],
@@ -951,6 +1073,8 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
       const navOnly = isBrowserNavOnlyBatch(calls);
       history.push({ callSig, outcomeSig, errSig, hadError, hadMutation, label, passiveView, navOnly });
       if (history.length > 36) history.shift();
+      revisitWindow.push({ sig: `${callSig}\0${outcomeSig}`, mutated: hadMutation, passiveView, callSig });
+      if (revisitWindow.length > 24) revisitWindow.shift();
 
       const n = history.length;
 
@@ -1014,6 +1138,27 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
         }
       }
 
+      // 24-turn sliding-window set-revisit detector: catches non-periodic / period>=5 revisit stalls with zero mutations.
+      if (revisitWindow.length >= 20) {
+        const tail20 = revisitWindow.slice(-20);
+        const allSinglePassiveView = tail20.every((e) => e.passiveView && e.callSig === callSig);
+        if (!allSinglePassiveView && !tail20.some((e) => e.mutated)) {
+          const seen = new Set<string>();
+          for (let i = 0; i < revisitWindow.length - 20; i++) {
+            seen.add(revisitWindow[i].sig);
+          }
+          let revisits = 0;
+          for (const entry of tail20) {
+            if (seen.has(entry.sig)) revisits++;
+            else seen.add(entry.sig);
+          }
+          if (revisits / tail20.length >= 0.8) {
+            const pct = Math.round((revisits / tail20.length) * 100);
+            return `最近 20 轮无有效变更且 ${revisits}/20（${pct}%）重复访问已出现过的工具调用与结果组合（疑似非周期原地打转）`;
+          }
+        }
+      }
+
       // Consecutive identical normalized error-only turns (even when arguments/temp paths/line numbers vary).
       if (errSig && n >= threshold) {
         const tail = history.slice(n - threshold);
@@ -1039,28 +1184,129 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
   };
 }
 
-export function createBrowserLoopGuard(threshold = 4) {
-  return createToolLoopGuard({ threshold, browserNav: true });
+export function createBrowserLoopGuard(threshold = 4, initialSnapshot?: LoopGuardSnapshot) {
+  return createToolLoopGuard({ threshold, browserNav: true, initialSnapshot });
 }
 
-export const DEFAULT_PHASE_MAX_DURATION_MS = 18 * 60_000;
-export const DEFAULT_PHASE_MAX_TOKENS = 3_500_000;
+export const DEFAULT_PHASE_MAX_DURATION_MS = DEFAULT_PHASE_BUDGET.checkpointDurationMs;
+export const DEFAULT_PHASE_MAX_TOKENS = DEFAULT_PHASE_BUDGET.uncachedCheckpointTokens;
 
-export type ProgressWatchdogOptions = {
+const ROLE_WATCHDOG_DEFAULTS: Record<PhaseRole, { nudgeAfter: number; breakAfterNudge: number }> = {
+  browser_agent: { nudgeAfter: 12, breakAfterNudge: 8 },
+  code_agent: { nudgeAfter: 16, breakAfterNudge: 10 },
+  ui_polish_agent: { nudgeAfter: 18, breakAfterNudge: 10 },
+};
+
+const STALL_NUDGE_BREAK_TURNS = 8;
+const STALL_NUDGE_BREAK_EFFECTIVE_TOKENS = 120_000;
+
+export type UsageTokenBreakdown = {
+  rawTotal: number;
+  nonCached: number;
+  cacheRead: number;
+  effective: number;
+};
+
+/** Compute raw, non-cached, cacheRead, and cache-weighted effective tokens from normalized/raw provider usage or a plain number. */
+export function usageTokenBreakdown(usage: unknown, cacheReadWeight = 0.1): UsageTokenBreakdown {
+  const weight = Number.isFinite(cacheReadWeight) && cacheReadWeight >= 0 ? Math.min(1, cacheReadWeight) : 0.1;
+  if (typeof usage === "number") {
+    const n = Number.isFinite(usage) && usage > 0 ? Math.round(usage) : 0;
+    return { rawTotal: n, nonCached: n, cacheRead: 0, effective: n };
+  }
+  if (!usage || typeof usage !== "object") {
+    return { rawTotal: 0, nonCached: 0, cacheRead: 0, effective: 0 };
+  }
+  const u = usage as Record<string, any>;
+  const pos = (v: unknown) => {
+    const n = Number(v ?? 0);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  };
+  const rawInput = pos(u.input ?? u.input_tokens ?? u.prompt_tokens);
+  const output = pos(u.output ?? u.output_tokens ?? u.completion_tokens);
+  const cacheRead = pos(
+    u.cacheRead ??
+    u.cache_read ??
+    u.cache_read_input_tokens ??
+    u.input_tokens_details?.cached_tokens ??
+    u.prompt_tokens_details?.cached_tokens ??
+    u.prompt_cache_hit_tokens,
+  );
+  const cacheWrite = pos(u.cacheWrite ?? u.cache_write ?? u.cache_creation_input_tokens);
+  // Raw OpenAI / DeepSeek usage fields report gross input inclusive of cached tokens, whereas
+  // Vega-normalized `u.input` and Anthropic `input_tokens` + `cache_read_input_tokens` are additive.
+  const isInclusiveInput =
+    u.input === undefined &&
+    cacheRead > 0 &&
+    (u.prompt_tokens !== undefined ||
+      u.prompt_tokens_details?.cached_tokens !== undefined ||
+      u.input_tokens_details?.cached_tokens !== undefined ||
+      u.prompt_cache_hit_tokens !== undefined);
+  const input = isInclusiveInput ? Math.max(0, rawInput - cacheRead) : rawInput;
+  const componentSum = input + output + cacheRead + cacheWrite;
+  const direct = pos(u.totalTokens ?? u.total_tokens);
+  if (componentSum === 0 && rawInput === 0) {
+    return { rawTotal: direct, nonCached: direct, cacheRead: 0, effective: direct };
+  }
+  const nonCached = input + output + cacheWrite;
+  const rawTotal = direct > 0 ? direct : componentSum;
+  const effective = nonCached + Math.round(cacheRead * weight);
+  return { rawTotal, nonCached, cacheRead, effective };
+}
+
+export function usageTotalTokens(usage: unknown): number {
+  return usageTokenBreakdown(usage).rawTotal;
+}
+
+export type WatchdogTurnSample = {
+  milestone: boolean;
+  progressed: boolean;
+  effectiveTokens: number;
+};
+
+export type WatchdogSnapshot = {
+  version: 1;
+  role: PhaseRole;
+  elapsedMs: number;
+  rawTotalTokens: number;
+  cacheReadTokens: number;
+  effectiveTokens: number;
+  stagnantEffectiveTokens: number;
+  extensionsUsed: number;
+  nextDurationMs: number;
+  nextEffectiveTokens: number;
+  uncachedThreshold: number;
+  noProgressTurns: number;
+  nudgedAt: number;
+  readOnlyStreak: number;
+  readOnlyNudged: boolean;
+  budgetNudged: boolean;
+  stallNudged: boolean;
+  turnsSinceStallNudge: number;
+  effTokensSinceStallNudge: number;
+  mutationEpoch: number;
+  turnWindow: WatchdogTurnSample[];
+  seenTargets: string[];
+  seenBrowserUrls: string[];
+};
+
+export type ProgressWatchdogOptions = PhaseBudgetOverride & {
   role: PhaseRole;
   readOnly?: boolean;
-  /** Turns without substantive progress before emitting a gentle nudge (defaults: code=16, browser=12). */
+  /** Turns without substantive progress before emitting a gentle nudge (defaults: browser=12, code=16, ui_polish=18). */
   nudgeAfter?: number;
-  /** Additional turns without progress after nudge before circuit-breaking (defaults: code=10, browser=8). */
+  /** Additional turns without progress after nudge before circuit-breaking (defaults: browser=8, code=10, ui_polish=10). */
   breakAfterNudge?: number;
   /** Consecutive read-only exploration turns in writable code_agent before nudging convergence (default: 28). */
   readOnlyNudgeAfter?: number;
-  /** Soft wall-clock checkpoint limit in ms for a single phase run (default: 18 min; 0 disables). */
+  /** Legacy soft wall-clock checkpoint limit in ms (backward-compatible alias for checkpointDurationMs; 0 disables). */
   maxDurationMs?: number;
-  /** Soft cumulative token budget checkpoint limit for a single phase run (default: 3.5M; 0 disables). */
+  /** Legacy soft cumulative token checkpoint limit (backward-compatible alias for checkpointEffectiveTokens; 0 disables). */
   maxTokens?: number;
   /** Injectable clock for deterministic testing (default: Date.now). */
   now?: () => number;
+  /** Serialized watchdog state restored across resumePhase / recovery boundaries. */
+  initialSnapshot?: WatchdogSnapshot;
 };
 
 export type ProgressWatchdogVerdict =
@@ -1068,66 +1314,140 @@ export type ProgressWatchdogVerdict =
   | { action: "nudge"; reason: string }
   | { action: "break"; reason: string }
   | {
+      action: "extend";
+      reason: string;
+      trigger: "duration" | "tokens";
+      elapsedMs: number;
+      totalTokens: number;
+      effectiveTokens: number;
+      extensionsUsed: number;
+      nextDurationMs: number;
+      nextEffectiveTokens: number;
+    }
+  | {
       action: "checkpoint";
       reason: string;
       trigger: "duration" | "tokens";
       elapsedMs: number;
       totalTokens: number;
+      effectiveTokens: number;
+      extensionsUsed: number;
     };
 
 const GIT_PROGRESS_RE = /\bgit\s+(?:(?:-C\s+\S+\s+)*)(?:commit|push|merge|cherry-pick|rebase|apply|am|worktree\s+add|switch\s+-c|checkout\s+-b|tag)\b/i;
 const SHELL_READ_ONLY_RE = /^(?:rg|grep|egrep|fgrep|git\s+(?:(?:-C\s+\S+\s+)*)(?:status|diff|log|show|branch|rev-parse|ls-files|ls-remote|worktree\s+list|var|merge-tree)|sed|awk|cat|head|tail|nl|wc|find|ls|dir|pwd|ps|which|where|test|stat|file|tree)\b/i;
 
-function usageTotalTokens(usage: unknown): number {
-  if (typeof usage === "number") return Number.isFinite(usage) && usage > 0 ? Math.round(usage) : 0;
-  if (!usage || typeof usage !== "object") return 0;
-  const u = usage as Record<string, any>;
-  const direct = Number(u.totalTokens ?? u.total_tokens ?? 0);
-  if (Number.isFinite(direct) && direct > 0) return Math.round(direct);
-  const sum =
-    (Number(u.input ?? u.input_tokens ?? u.prompt_tokens ?? 0) || 0) +
-    (Number(u.output ?? u.output_tokens ?? u.completion_tokens ?? 0) || 0) +
-    (Number(u.cacheRead ?? u.cache_read_input_tokens ?? 0) || 0) +
-    (Number(u.cacheWrite ?? u.cache_creation_input_tokens ?? 0) || 0);
-  return Number.isFinite(sum) && sum > 0 ? Math.round(sum) : 0;
-}
-
 /**
- * Progress-based watchdog with soft duration/token checkpointing:
- * - Genuine forward progress resets the stall counter, so multi-step tasks don't trip prematurely;
- * - Zero-progress stalls, file edit-revert thrashing, or endless read-only spinning nudge once, then circuit-break;
- * - Soft wall-clock duration and cumulative token budget limits trigger a clean partial-progress checkpoint
- *   with a `resumePhase` hint so no single subagent phase can run away unchecked.
+ * Progress-driven watchdog with cache-weighted effective token budgets and unlimited healthy auto-extension:
+ * - Layer 1: detects zero-progress stalls, file edit-revert thrashing, endless read-only spinning, low 20-turn milestone rates, and stagnant effective-token spend;
+ * - Layer 2: weights cached prompt reads (`cacheReadWeight`, default 0.1) with a soft low-cache floor for uncached providers;
+ * - Layer 3: auto-extends duration and effective-token budgets seamlessly whenever progress is healthy (`maxExtensions=0` = unlimited), and triggers a clean checkpoint only when progress slows or an explicit cap is hit.
  */
 export function createProgressWatchdog(opts: ProgressWatchdogOptions) {
   const role = opts.role;
   const readOnly = !!opts.readOnly;
-  const nudgeAfter = Math.max(3, opts.nudgeAfter ?? 16);
-  const breakAfterNudge = Math.max(2, opts.breakAfterNudge ?? 10);
+  const roleDefaults = ROLE_WATCHDOG_DEFAULTS[role] || ROLE_WATCHDOG_DEFAULTS.code_agent;
+  const nudgeAfter = Math.max(3, opts.nudgeAfter ?? roleDefaults.nudgeAfter);
+  const breakAfterNudge = Math.max(2, opts.breakAfterNudge ?? roleDefaults.breakAfterNudge);
   const readOnlyNudgeAfter = Math.max(6, opts.readOnlyNudgeAfter ?? 28);
   const clock = opts.now ?? Date.now;
-  const startedAt = clock();
-  const maxDurationMs =
-    opts.maxDurationMs === undefined
-      ? DEFAULT_PHASE_MAX_DURATION_MS
-      : Math.max(0, opts.maxDurationMs);
-  const maxTokens =
-    opts.maxTokens === undefined
-      ? DEFAULT_PHASE_MAX_TOKENS
-      : Math.max(0, opts.maxTokens);
 
-  let noProgressTurns = 0;
-  let nudgedAt = 0;
-  let readOnlyStreak = 0;
-  let readOnlyNudged = false;
-  let totalTokens = 0;
-  let budgetNudged = false;
-  const seenTargets = new Set<string>();
+  const hasAdaptiveOption =
+    opts.checkpointDurationMs !== undefined ||
+    opts.checkpointEffectiveTokens !== undefined ||
+    opts.uncachedCheckpointTokens !== undefined ||
+    opts.extendDurationMs !== undefined ||
+    opts.extendEffectiveTokens !== undefined ||
+    opts.maxExtensions !== undefined ||
+    opts.stagnantEffectiveTokens !== undefined ||
+    opts.minHealthyMilestoneRate !== undefined ||
+    opts.minStallMilestoneRate !== undefined ||
+    opts.cacheReadWeight !== undefined ||
+    opts.initialSnapshot !== undefined;
+  const legacyFixedBudgetMode =
+    !hasAdaptiveOption && (opts.maxDurationMs !== undefined || opts.maxTokens !== undefined);
+
+  const initialDurationMs = Math.max(
+    0,
+    opts.checkpointDurationMs ?? opts.maxDurationMs ?? DEFAULT_PHASE_BUDGET.checkpointDurationMs,
+  );
+  const initialEffectiveTokens = Math.max(
+    0,
+    opts.checkpointEffectiveTokens ?? opts.maxTokens ?? DEFAULT_PHASE_BUDGET.checkpointEffectiveTokens,
+  );
+  const initialUncachedTokens = (() => {
+    if (initialEffectiveTokens <= 0) return 0;
+    if (opts.uncachedCheckpointTokens !== undefined) return Math.max(0, opts.uncachedCheckpointTokens);
+    if (legacyFixedBudgetMode) return 0;
+    if (opts.maxTokens !== undefined && opts.checkpointEffectiveTokens === undefined && opts.maxTokens < DEFAULT_PHASE_BUDGET.uncachedCheckpointTokens) {
+      return 0;
+    }
+    if (opts.checkpointEffectiveTokens !== undefined && opts.checkpointEffectiveTokens < DEFAULT_PHASE_BUDGET.checkpointEffectiveTokens) {
+      return 0;
+    }
+    return DEFAULT_PHASE_BUDGET.uncachedCheckpointTokens;
+  })();
+
+  const extendDurationMs =
+    opts.extendDurationMs === undefined ? DEFAULT_PHASE_BUDGET.extendDurationMs : Math.max(0, opts.extendDurationMs);
+  const extendEffectiveTokens =
+    opts.extendEffectiveTokens === undefined
+      ? DEFAULT_PHASE_BUDGET.extendEffectiveTokens
+      : Math.max(0, opts.extendEffectiveTokens);
+  const maxExtensions =
+    opts.maxExtensions === undefined
+      ? DEFAULT_PHASE_BUDGET.maxExtensions
+      : Math.max(0, Math.floor(opts.maxExtensions));
+  const stagnantCap =
+    opts.stagnantEffectiveTokens === undefined
+      ? DEFAULT_PHASE_BUDGET.stagnantEffectiveTokens
+      : Math.max(0, opts.stagnantEffectiveTokens);
+  const minHealthyMilestoneRate =
+    opts.minHealthyMilestoneRate === undefined
+      ? DEFAULT_PHASE_BUDGET.minHealthyMilestoneRate
+      : Math.max(0, Math.min(1, opts.minHealthyMilestoneRate));
+  const minStallMilestoneRate =
+    opts.minStallMilestoneRate === undefined
+      ? DEFAULT_PHASE_BUDGET.minStallMilestoneRate
+      : Math.max(0, Math.min(1, opts.minStallMilestoneRate));
+  const cacheReadWeight =
+    opts.cacheReadWeight === undefined
+      ? DEFAULT_PHASE_BUDGET.cacheReadWeight
+      : Math.max(0, Math.min(1, opts.cacheReadWeight));
+
+  const snap = opts.initialSnapshot?.version === 1 ? opts.initialSnapshot : undefined;
+  const startedAt = clock() - Math.max(0, Number(snap?.elapsedMs || 0));
+
+  let noProgressTurns = Math.max(0, Number(snap?.noProgressTurns || 0));
+  let nudgedAt = Math.max(0, Number(snap?.nudgedAt || 0));
+  let readOnlyStreak = Math.max(0, Number(snap?.readOnlyStreak || 0));
+  let readOnlyNudged = Boolean(snap?.readOnlyNudged);
+  let rawTotalTokens = Math.max(0, Number(snap?.rawTotalTokens || 0));
+  let cacheReadTokens = Math.max(0, Number(snap?.cacheReadTokens || 0));
+  let effectiveTokens = Math.max(0, Number(snap?.effectiveTokens || 0));
+  let stagnantEffectiveTokens = Math.max(0, Number(snap?.stagnantEffectiveTokens || 0));
+  let turnEffectiveDelta = 0;
+  let extensionsUsed = Math.max(0, Math.floor(Number(snap?.extensionsUsed || 0)));
+  let nextDurationMs = snap ? Math.max(0, Number(snap.nextDurationMs)) : initialDurationMs;
+  let nextEffectiveTokens = snap ? Math.max(0, Number(snap.nextEffectiveTokens)) : initialEffectiveTokens;
+  let uncachedThreshold = snap ? Math.max(0, Number(snap.uncachedThreshold)) : initialUncachedTokens;
+  let budgetNudged = Boolean(snap?.budgetNudged);
+  let stallNudged = Boolean(snap?.stallNudged);
+  let turnsSinceStallNudge = Math.max(0, Number(snap?.turnsSinceStallNudge || 0));
+  let effTokensSinceStallNudge = Math.max(0, Number(snap?.effTokensSinceStallNudge || 0));
+  let mutationEpoch = Math.max(0, Number(snap?.mutationEpoch || 0));
+  const turnWindow: WatchdogTurnSample[] = Array.isArray(snap?.turnWindow)
+    ? snap.turnWindow.slice(-20).map((t) => ({
+        milestone: Boolean(t?.milestone),
+        progressed: Boolean(t?.progressed),
+        effectiveTokens: Math.max(0, Number(t?.effectiveTokens || 0)),
+      }))
+    : [];
+
+  const seenTargets = new Set<string>(Array.isArray(snap?.seenTargets) ? snap.seenTargets.slice(-4000) : []);
   const fileStateHistory = new Map<string, string[]>();
   const fileThrashCount = new Map<string, number>();
-  const browserUrlState = new Map<string, string>();
-  const seenBrowserUrls = new Set<string>();
-  const seenBrowserShots = new Set<string>();
+  const seenBrowserUrls = new Set<string>(Array.isArray(snap?.seenBrowserUrls) ? snap.seenBrowserUrls.slice(-2000) : []);
 
   const rememberTarget = (key: string): boolean => {
     if (!key || seenTargets.has(key)) return false;
@@ -1139,50 +1459,147 @@ export function createProgressWatchdog(opts: ProgressWatchdogOptions) {
     return true;
   };
 
+  const rememberBrowserUrl = (key: string): boolean => {
+    if (!key || seenBrowserUrls.has(key)) return false;
+    seenBrowserUrls.add(key);
+    if (seenBrowserUrls.size > 2000) {
+      const oldest = seenBrowserUrls.values().next().value;
+      if (oldest) seenBrowserUrls.delete(oldest);
+    }
+    return true;
+  };
+
   const reset = () => {
     noProgressTurns = 0;
     nudgedAt = 0;
     readOnlyStreak = 0;
     readOnlyNudged = false;
+    stallNudged = false;
+    turnsSinceStallNudge = 0;
+    effTokensSinceStallNudge = 0;
+    stagnantEffectiveTokens = 0;
   };
 
   const recordUsage = (usage: unknown) => {
-    const added = usageTotalTokens(usage);
-    if (added > 0) totalTokens += added;
-    return totalTokens;
+    const bd = usageTokenBreakdown(usage, cacheReadWeight);
+    if (bd.rawTotal > 0) rawTotalTokens += bd.rawTotal;
+    if (bd.cacheRead > 0) cacheReadTokens += bd.cacheRead;
+    if (bd.effective > 0) {
+      effectiveTokens += bd.effective;
+      turnEffectiveDelta += bd.effective;
+    }
+    return rawTotalTokens;
+  };
+
+  const currentMilestoneRate = () => {
+    if (!turnWindow.length) return 0;
+    let count = 0;
+    for (const entry of turnWindow) if (entry.milestone) count++;
+    return count / turnWindow.length;
+  };
+
+  const effectiveTokenThreshold = (): number => {
+    if (nextEffectiveTokens <= 0) return 0;
+    const lowCache = rawTotalTokens > 0 && cacheReadTokens / rawTotalTokens < 0.1;
+    if (lowCache && uncachedThreshold > 0) {
+      return Math.max(nextEffectiveTokens, uncachedThreshold);
+    }
+    return nextEffectiveTokens;
+  };
+
+  const isHealthyForExtension = (): boolean => {
+    if (legacyFixedBudgetMode) return false;
+    if (stallNudged || nudgedAt > 0) return false;
+    if (noProgressTurns > 2) return false;
+    if (!turnWindow.length) return false;
+    let milestones = 0;
+    for (const entry of turnWindow) if (entry.milestone) milestones++;
+    if (milestones < 1) return false;
+    if (milestones / turnWindow.length < minHealthyMilestoneRate) return false;
+    if (maxExtensions > 0 && extensionsUsed >= maxExtensions) return false;
+    return true;
   };
 
   const checkBudget = (nowMs = clock()): ProgressWatchdogVerdict => {
     const elapsedMs = Math.max(0, nowMs - startedAt);
-    if (maxDurationMs > 0 && elapsedMs >= maxDurationMs) {
-      const elapsedMin = Math.max(1, Math.round(elapsedMs / 60_000));
-      const capMin = Math.max(1, Math.round(maxDurationMs / 60_000));
-      return {
-        action: "checkpoint",
-        trigger: "duration",
-        elapsedMs,
-        totalTokens,
-        reason: `连续运行已达 ${elapsedMin} 分钟（软上限 ${capMin} 分钟），触发阶段检查点收尾；请汇总已完成进度与剩余项，主控可通过 resumePhase 复用本阶段上下文续做`,
-      };
-    }
-    if (maxTokens > 0 && totalTokens >= maxTokens) {
-      const usedM = (totalTokens / 1_000_000).toFixed(2);
-      const capM = (maxTokens / 1_000_000).toFixed(2);
+    const tokenThreshold = effectiveTokenThreshold();
+    const durationHit = nextDurationMs > 0 && elapsedMs >= nextDurationMs;
+    const tokensHit = tokenThreshold > 0 && effectiveTokens >= tokenThreshold;
+
+    if (durationHit || tokensHit) {
+      const trigger: "duration" | "tokens" = durationHit ? "duration" : "tokens";
+      const canExtendTrigger =
+        isHealthyForExtension() &&
+        ((trigger === "duration" && extendDurationMs > 0) ||
+          (trigger === "tokens" && extendEffectiveTokens > 0));
+      if (canExtendTrigger) {
+        if (nextDurationMs > 0 && extendDurationMs > 0) {
+          nextDurationMs = durationHit
+            ? Math.max(nextDurationMs + extendDurationMs, elapsedMs + extendDurationMs)
+            : nextDurationMs + extendDurationMs;
+        }
+        if (nextEffectiveTokens > 0 && extendEffectiveTokens > 0) {
+          nextEffectiveTokens = tokensHit
+            ? Math.max(nextEffectiveTokens + extendEffectiveTokens, effectiveTokens + extendEffectiveTokens)
+            : nextEffectiveTokens + extendEffectiveTokens;
+          if (uncachedThreshold > 0) {
+            uncachedThreshold = tokensHit
+              ? Math.max(uncachedThreshold + extendEffectiveTokens, effectiveTokens + extendEffectiveTokens)
+              : uncachedThreshold + extendEffectiveTokens;
+          }
+        }
+        extensionsUsed++;
+        budgetNudged = false;
+        const nextTok = effectiveTokenThreshold();
+        const ratePct = Math.round(currentMilestoneRate() * 100);
+        return {
+          action: "extend",
+          trigger,
+          elapsedMs,
+          totalTokens: rawTotalTokens,
+          effectiveTokens,
+          extensionsUsed,
+          nextDurationMs,
+          nextEffectiveTokens: nextTok,
+          reason: `进展健康（近 ${turnWindow.length} 轮里程碑率 ${ratePct}%），自动续期第 ${extensionsUsed} 次（下一检查点：${Math.round(nextDurationMs / 60_000)} 分钟 / ${(nextTok / 1_000_000).toFixed(2)}M 等效 tokens）`,
+        };
+      }
+      if (trigger === "duration") {
+        const elapsedMin = Math.max(1, Math.round(elapsedMs / 60_000));
+        const capMin = Math.max(1, Math.round(nextDurationMs / 60_000));
+        return {
+          action: "checkpoint",
+          trigger: "duration",
+          elapsedMs,
+          totalTokens: rawTotalTokens,
+          effectiveTokens,
+          extensionsUsed,
+          reason: `连续运行已达 ${elapsedMin} 分钟（软上限 ${capMin} 分钟），触发阶段检查点收尾；请汇总已完成进度与剩余项，主控可通过 resumePhase 复用本阶段上下文续做`,
+        };
+      }
+      const usedM = (effectiveTokens / 1_000_000).toFixed(2);
+      const capM = (tokenThreshold / 1_000_000).toFixed(2);
       return {
         action: "checkpoint",
         trigger: "tokens",
         elapsedMs,
-        totalTokens,
-        reason: `累计消耗约 ${usedM}M tokens（软上限 ${capM}M tokens），触发阶段检查点收尾；请汇总已完成进度与剩余项，主控可通过 resumePhase 复用本阶段上下文续做`,
+        totalTokens: rawTotalTokens,
+        effectiveTokens,
+        extensionsUsed,
+        reason: `累计消耗约 ${usedM}M 等效 tokens（软上限 ${capM}M tokens），触发阶段检查点收尾；请汇总已完成进度与剩余项，主控可通过 resumePhase 复用本阶段上下文续做`,
       };
     }
-    if (!budgetNudged) {
-      const nearDuration = maxDurationMs > 0 && elapsedMs >= maxDurationMs * 0.8;
-      const nearTokens = maxTokens > 0 && totalTokens >= maxTokens * 0.8;
+
+    const willExtendIfHit =
+      isHealthyForExtension() &&
+      ((nextDurationMs > 0 && extendDurationMs > 0) || (tokenThreshold > 0 && extendEffectiveTokens > 0));
+    if (!budgetNudged && (legacyFixedBudgetMode || !willExtendIfHit)) {
+      const nearDuration = nextDurationMs > 0 && elapsedMs >= nextDurationMs * 0.8;
+      const nearTokens = tokenThreshold > 0 && effectiveTokens >= tokenThreshold * 0.8;
       if (nearDuration || nearTokens) {
         budgetNudged = true;
         const elapsedMin = (elapsedMs / 60_000).toFixed(1);
-        const usedM = (totalTokens / 1_000_000).toFixed(2);
+        const usedM = (effectiveTokens / 1_000_000).toFixed(2);
         return {
           action: "nudge",
           reason: `已接近单阶段预算检查点（已运行 ${elapsedMin} 分钟 / 累计约 ${usedM}M tokens）；请优先收敛当前子目标并准备结构化进度汇报，未完成项可交回主控通过 resumePhase 续做`,
@@ -1192,35 +1609,233 @@ export function createProgressWatchdog(opts: ProgressWatchdogOptions) {
     return { action: "ok" };
   };
 
+  const evaluateUiOrBrowserCall = (
+    call: { name: string; arguments?: Record<string, any> },
+    outcome: { value?: any; error?: boolean } | undefined,
+  ): { milestone: boolean; weakProgress: boolean; mutated: boolean } => {
+    const args = call.arguments || {};
+    const v = outcome?.value;
+    if (outcome?.error || !v || typeof v !== "object") return { milestone: false, weakProgress: false, mutated: false };
+
+    if (isUiPolishToolName(call.name)) {
+      if (call.name === "ui_visual_diff") {
+        const fp =
+          v.metrics && typeof v.metrics === "object"
+            ? `ui:diff:${mutationEpoch}:${stableLoopJson(
+                {
+                  design: args.design,
+                  actual: args.actual,
+                  w: v.metrics.width,
+                  h: v.metrics.height,
+                  diff: v.metrics.pixelDiffRatio,
+                  edge: v.metrics.edgeSimilarity,
+                  ssim: v.metrics.structuralSimilarity,
+                },
+                240,
+              )}`
+            : `ui:diff:${mutationEpoch}:${outcomeFingerprint(call, outcome).slice(0, 240)}`;
+        return { milestone: rememberTarget(fp), weakProgress: false, mutated: false };
+      }
+      if (call.name === "ui_capture_element") {
+        const pageUrl = normLoopUrl(v.pageUrl || "");
+        const fp = `ui:capture:${mutationEpoch}:${stableLoopJson(
+          {
+            selector: v.selector || args.selector || "",
+            pageUrl,
+            url: pageUrl ? "" : normLoopUrl(v.url || ""),
+            rect: v.rect ?? null,
+            w: v.pixelWidth ?? null,
+            h: v.pixelHeight ?? null,
+          },
+          240,
+        )}`;
+        return { milestone: rememberTarget(fp), weakProgress: false, mutated: false };
+      }
+      if (call.name === "ui_sample_pixels") {
+        const pageUrl = normLoopUrl(v.pageUrl || "");
+        const fp = `ui:sample:${mutationEpoch}:${stableLoopJson(
+          {
+            selector: v.selector || args.selector || "",
+            image: v.image || args.image || args.imagePath || "",
+            pageUrl,
+            url: pageUrl ? "" : normLoopUrl(v.url || ""),
+            points: v.points ?? v.samples ?? null,
+          },
+          240,
+        )}`;
+        return { milestone: rememberTarget(fp), weakProgress: false, mutated: false };
+      }
+      if (call.name === "ui_spec_check") {
+        const fp = `ui:spec:${mutationEpoch}:${stableLoopJson(
+          {
+            mode: v.mode || args.mode || "assert",
+            summary: v.summary ?? null,
+            selector: args.selector || "",
+            url: normLoopUrl(v.pageUrl || v.url || ""),
+          },
+          240,
+        )}`;
+        return { milestone: rememberTarget(fp), weakProgress: false, mutated: false };
+      }
+      const fp = `ui:${call.name}:${mutationEpoch}:${outcomeFingerprint(call, outcome).slice(0, 240)}`;
+      if (call.name === "ui_style_patch" || call.name === "ui_snapshot_sandbox") {
+        const op = String(args.op || v.op || (call.name === "ui_style_patch" ? "apply" : ""));
+        const isMut =
+          (call.name === "ui_style_patch" && (op === "apply" || op === "patch")) ||
+          (call.name === "ui_snapshot_sandbox" && (op === "patch" || op === "capture"));
+        const isNovel = rememberTarget(fp);
+        return { milestone: isNovel || op === "apply" || op === "patch", weakProgress: false, mutated: isMut };
+      }
+      return { milestone: rememberTarget(fp), weakProgress: false, mutated: false };
+    }
+
+    if (isBrowserToolName(call.name)) {
+      let milestone = false;
+      let weakProgress = false;
+      if (call.name === "browser_eval") {
+        const payload = v.value !== undefined ? v.value : v.result !== undefined ? v.result : v.text ?? null;
+        const evalKey = `eval:${mutationEpoch}:${shortHash(
+          stableLoopJson(
+            {
+              tab: v.tabTag ?? v.tab ?? args.tab ?? "",
+              url: normLoopUrl(v.url || ""),
+              code: String(args.code || args.expression || ""),
+              val: normalizeVolatileBrowserText(stableLoopJson(payload, 800)),
+            },
+            1600,
+          ),
+        )}`;
+        if (rememberTarget(evalKey)) milestone = true;
+      } else if (call.name === "browser_download") {
+        const dlId = String(v.downloadId ?? v.download?.id ?? "");
+        const dlPath = clean(v.savedPath || v.download?.path || "", 260);
+        const dlState = String(v.download?.state || (dlPath ? "complete" : ""));
+        const dlBytesBucket = Math.floor(Number(v.download?.bytesReceived || 0) / 65536);
+        if (dlId || dlPath || dlState) {
+          if (rememberTarget(`download:${dlId}:${dlPath}:${dlState}:${dlBytesBucket}`)) milestone = true;
+        }
+      } else if (call.name === "browser_debug") {
+        const dbgKey = `debug:${String(args.kind || args.action || "all")}:${shortHash(
+          normalizeVolatileBrowserText(
+            stableLoopJson(
+              {
+                tab: v.tabTag ?? v.tab ?? args.tab ?? "",
+                downloads: v.downloads,
+                console: v.console,
+                network: v.network,
+                errors: v.errors,
+                entries: v.entries,
+                summary: v.summary,
+                text: v.text,
+              },
+              1200,
+            ),
+          ),
+        )}`;
+        if (rememberTarget(dbgKey)) milestone = true;
+      }
+
+      const url = normLoopUrl(v.url || v.pageUrl);
+      const isErrorPage =
+        !url || url === "about:blank" || CHROME_ERROR_RE.test(`${url} ${v.title || ""} ${v.stamp || ""}`);
+      const steps = Array.isArray(args.steps) ? args.steps : Array.isArray(args.actions) ? args.actions : [];
+      const waitOnly =
+        (call.name === "browser_act" || call.name === "chrome_act") &&
+        steps.length > 0 &&
+        steps.every((s: any) => s && (s.op === "wait" || s.action === "wait"));
+
+      if (!isErrorPage && !waitOnly) {
+        const stateSig = coarseBrowserStateSig(v, mutationEpoch);
+        const urlKey = `${url}\0${stateSig}`;
+        if (rememberBrowserUrl(urlKey)) {
+          milestone = true;
+        }
+        // Fine-grained DOM/tail/element changes on an already-seen (url, coarseStateSig) count only as
+        // weak progress (resetting noProgressTurns without inflating milestoneRate or resetting stagnant tokens).
+        const stateFp = outcomeFingerprint(call, outcome);
+        if (rememberTarget(`bstate:${mutationEpoch}:${url}:${shortHash(stateFp)}`)) {
+          weakProgress = true;
+        }
+        // Raw browser_act / chrome_act per-action screenshot filenames MUST NOT count as milestones.
+        const isActTool = call.name === "browser_act" || call.name === "chrome_act";
+        if (!isActTool && Array.isArray(v.images) && v.images.some((im: any) => typeof im?.url === "string" && im.url && !im.unchanged)) {
+          const shotKind = args.annotate === false ? "clean" : String(args.capture?.kind || "view");
+          if (rememberTarget(`bshot:${mutationEpoch}:${url}:${stateSig}:${shotKind}`)) {
+            milestone = true;
+          }
+        }
+      }
+      return { milestone, weakProgress, mutated: false };
+    }
+
+    return { milestone: false, weakProgress: false, mutated: false };
+  };
+
+  const snapshot = (): WatchdogSnapshot => ({
+    version: 1,
+    role,
+    elapsedMs: Math.max(0, clock() - startedAt),
+    rawTotalTokens,
+    cacheReadTokens,
+    effectiveTokens,
+    stagnantEffectiveTokens,
+    extensionsUsed,
+    nextDurationMs,
+    nextEffectiveTokens,
+    uncachedThreshold,
+    noProgressTurns,
+    nudgedAt,
+    readOnlyStreak,
+    readOnlyNudged,
+    budgetNudged,
+    stallNudged,
+    turnsSinceStallNudge,
+    effTokensSinceStallNudge,
+    mutationEpoch,
+    turnWindow: turnWindow.map((t) => ({ ...t })),
+    seenTargets: [...seenTargets],
+    seenBrowserUrls: [...seenBrowserUrls],
+  });
+
   return {
     reset,
     recordUsage,
     checkBudget,
+    snapshot,
     stats: () => ({
       noProgressTurns,
       readOnlyStreak,
-      nudged: nudgedAt > 0,
+      nudged: nudgedAt > 0 || stallNudged,
+      stallNudged,
       elapsedMs: Math.max(0, clock() - startedAt),
-      totalTokens,
+      totalTokens: rawTotalTokens,
+      rawTotalTokens,
+      cacheReadTokens,
+      effectiveTokens,
+      stagnantEffectiveTokens,
+      milestoneRate: currentMilestoneRate(),
+      extensionsUsed,
       budgetNudged,
-      maxDurationMs,
-      maxTokens,
+      maxDurationMs: nextDurationMs,
+      maxTokens: effectiveTokenThreshold(),
+      nextDurationMs,
+      nextEffectiveTokens: effectiveTokenThreshold(),
     }),
     observe(
       calls: readonly { name: string; arguments?: Record<string, any> }[],
       outcomes: readonly { value?: any; error?: boolean }[],
-      meta?: { now?: number; tokens?: number },
+      meta?: { now?: number; tokens?: number; usage?: unknown },
     ): ProgressWatchdogVerdict {
-      if (meta?.tokens) recordUsage(meta.tokens);
-      const budgetBefore = checkBudget(meta?.now);
-      if (budgetBefore.action === "checkpoint") return budgetBefore;
-      if (!calls.length) return budgetBefore;
+      if (meta?.usage !== undefined) recordUsage(meta.usage);
+      else if (meta?.tokens) recordUsage(meta.tokens);
+      if (!calls.length) return checkBudget(meta?.now);
+
+      let milestone = false;
+      let novelDiscovery = false;
+      let weakProgress = false;
+      let thrashingFile = "";
 
       if (role === "code_agent" || role === "ui_polish_agent") {
-        let substantiveProgress = false;
-        let novelDiscovery = false;
-        let thrashingFile = "";
-
         for (let i = 0; i < calls.length; i++) {
           const call = calls[i];
           const args = call.arguments || {};
@@ -1247,91 +1862,44 @@ export function createProgressWatchdog(opts: ProgressWatchdogOptions) {
                 fileThrashCount.set(path, count);
                 if (count >= 2) thrashingFile = path;
               } else {
-                substantiveProgress = true;
+                milestone = true;
+                mutationEpoch++;
               }
             } else {
-              substantiveProgress = true;
+              milestone = true;
+              mutationEpoch++;
             }
             continue;
           }
 
-          if (role === "ui_polish_agent" && !failed && v && typeof v === "object") {
-            if (isUiPolishToolName(call.name)) {
-              let fp = `ui:${call.name}:${outcomeFingerprint(call, outcome).slice(0, 240)}`;
-              if (call.name === "ui_visual_diff" && v.metrics && typeof v.metrics === "object") {
-                // Ignore random generated sideBySide/diff filenames so repeating the same visual diff metrics does not reset the watchdog.
-                fp = `ui:diff:${stableLoopJson({
-                  design: args.design,
-                  actual: args.actual,
-                  w: v.metrics.width,
-                  h: v.metrics.height,
-                  diff: v.metrics.pixelDiffRatio,
-                  edge: v.metrics.edgeSimilarity,
-                  ssim: v.metrics.structuralSimilarity,
-                }, 240)}`;
-              } else if (call.name === "ui_capture_element") {
-                fp = `ui:capture:${stableLoopJson({
-                  selector: v.selector || args.selector,
-                  url: normLoopUrl(v.pageUrl),
-                  rect: v.rect,
-                }, 240)}`;
-              }
-              if (call.name === "ui_style_patch" || call.name === "ui_snapshot_sandbox") {
-                if (rememberTarget(fp) || args.op === "apply" || args.op === "patch") substantiveProgress = true;
-              } else if (rememberTarget(fp)) {
-                substantiveProgress = true;
-              }
-              continue;
-            }
-            if (isBrowserToolName(call.name)) {
-              const url = normLoopUrl(v.url);
-              const isErrorPage = !url || url === "about:blank" || CHROME_ERROR_RE.test(`${url} ${v.title || ""} ${v.stamp || ""}`);
-              if (!isErrorPage && !seenBrowserUrls.has(url)) {
-                seenBrowserUrls.add(url);
-                substantiveProgress = true;
-              }
-              const stateFp = outcomeFingerprint(call, outcome);
-              if (!isErrorPage && browserUrlState.get(url) !== stateFp) {
-                browserUrlState.set(url, stateFp);
-                const steps = Array.isArray(args.steps) ? args.steps : Array.isArray(args.actions) ? args.actions : [];
-                const waitOnly = (call.name === "browser_act" || call.name === "chrome_act") && steps.length > 0 && steps.every((s: any) => s && (s.op === "wait" || s.action === "wait"));
-                if (!waitOnly) substantiveProgress = true;
-              }
-              if (Array.isArray(v.images)) {
-                for (const im of v.images) {
-                  const shot = typeof im?.url === "string" ? im.url : "";
-                  if (shot && !im.unchanged && !seenBrowserShots.has(shot)) {
-                    seenBrowserShots.add(shot);
-                    novelDiscovery = true;
-                  }
-                }
-              }
-              continue;
-            }
+          if (role === "ui_polish_agent" && !failed && (isUiPolishToolName(call.name) || isBrowserToolName(call.name))) {
+            const res = evaluateUiOrBrowserCall(call, outcome);
+            if (res.mutated) mutationEpoch++;
+            if (res.milestone) milestone = true;
+            else if (res.weakProgress) weakProgress = true;
+            continue;
           }
 
           if ((call.name === "bash" || call.name === "bash_poll") && !failed) {
             if (v?.running) {
-              // Newly backgrounded long command counts as progress once; repeated polling of the same running job does not.
               if (call.name === "bash" && typeof v.jobId === "number" && rememberTarget(`bg:${v.jobId}`)) {
-                substantiveProgress = true;
+                milestone = true;
               }
               continue;
             }
             const rawCmd = call.name === "bash" ? String(args.command || "") : `poll:${args.job_id ?? v?.jobId ?? ""}`;
             const cmd = summarizeShellCommand(rawCmd, 200);
             if (call.name === "bash_poll" && typeof v?.exitCode === "number" && v.exitCode === 0) {
-              substantiveProgress = true;
+              milestone = true;
               continue;
             }
             if (isCheckCommand(cmd) || GIT_PROGRESS_RE.test(rawCmd)) {
-              substantiveProgress = true;
+              milestone = true;
               continue;
             }
             if (!SHELL_READ_ONLY_RE.test(cmd) && cmd) {
-              // Non-read-only command succeeded (e.g., mkdir, script execution, codegen).
               if (rememberTarget(`cmd:${cmd}:${outcomeFingerprint(call, outcome).slice(0, 120)}`)) {
-                substantiveProgress = true;
+                milestone = true;
               }
               continue;
             }
@@ -1362,125 +1930,152 @@ export function createProgressWatchdog(opts: ProgressWatchdogOptions) {
             if (rememberTarget(`${call.name}:${clean(args.id || "", 80)}`)) novelDiscovery = true;
           }
         }
-
-        if (thrashingFile) {
-          return {
-            action: "break",
-            reason: `同一文件反复修改并回退震荡（${thrashingFile}），未形成收敛改动`,
-          };
+        if (readOnly && novelDiscovery) {
+          milestone = true;
         }
+      } else {
+        // browser_agent progress detection
+        for (let i = 0; i < calls.length; i++) {
+          const call = calls[i];
+          const args = call.arguments || {};
+          const outcome = outcomes[i];
+          const v = outcome?.value;
+          if (outcome?.error || !v || typeof v !== "object") continue;
 
-        if (substantiveProgress) {
-          reset();
-          return budgetBefore;
-        }
-
-        if (novelDiscovery) {
-          if (readOnly) {
-            reset();
-            return budgetBefore;
+          if (isUiPolishToolName(call.name) || isBrowserToolName(call.name)) {
+            const res = evaluateUiOrBrowserCall(call, outcome);
+            if (res.milestone) milestone = true;
+            else if (res.weakProgress) weakProgress = true;
+            continue;
           }
-          readOnlyStreak++;
-          if (readOnlyStreak < readOnlyNudgeAfter) {
-            noProgressTurns = 0;
-            nudgedAt = 0;
-            return budgetBefore;
-          }
-          if (!readOnlyNudged) {
-            readOnlyNudged = true;
-            noProgressTurns = nudgeAfter;
-            nudgedAt = nudgeAfter;
-            return {
-              action: "nudge",
-              reason: `已连续 ${readOnlyStreak} 轮仅做只读探测，未产生文件改动或验证里程碑；若已有足够信息请立即动手实施（可同轮并发多个 edit/read），或直接汇总结论交回主控`,
-            };
-          }
-          noProgressTurns++;
-        } else {
-          noProgressTurns++;
-        }
 
-        if (nudgedAt === 0 && noProgressTurns >= nudgeAfter) {
-          nudgedAt = noProgressTurns;
-          return {
-            action: "nudge",
-            reason: `连续 ${noProgressTurns} 轮未产生有效代码改动、测试通过或新探索信息；请立即改变策略，或先收尾当前已完成成果并以 [BLOCKED] 交回主控`,
-          };
-        }
-        if (nudgedAt > 0 && noProgressTurns >= nudgedAt + breakAfterNudge) {
-          return {
-            action: "break",
-            reason: `连续 ${noProgressTurns} 轮无实质进展（提醒后仍持续 ${noProgressTurns - nudgedAt} 轮未推进）`,
-          };
-        }
-        return budgetBefore;
-      }
-
-      // browser_agent progress detection
-      let browserProgress = false;
-      for (let i = 0; i < calls.length; i++) {
-        const call = calls[i];
-        const args = call.arguments || {};
-        const outcome = outcomes[i];
-        const v = outcome?.value;
-        if (outcome?.error || !v || typeof v !== "object") continue;
-
-        const url = normLoopUrl(v.url);
-        const isErrorPage = !url || url === "about:blank" || CHROME_ERROR_RE.test(`${url} ${v.title || ""} ${v.stamp || ""}`);
-        if (!isErrorPage && !seenBrowserUrls.has(url)) {
-          seenBrowserUrls.add(url);
-          browserProgress = true;
-        }
-        const stateFp = outcomeFingerprint(call, outcome);
-        if (!isErrorPage) {
-          const prevFp = browserUrlState.get(url);
-          if (prevFp !== stateFp) {
-            browserUrlState.set(url, stateFp);
-            const steps = Array.isArray(args.steps) ? args.steps : Array.isArray(args.actions) ? args.actions : [];
-            const waitOnly = (call.name === "browser_act" || call.name === "chrome_act") && steps.length > 0 && steps.every((s: any) => s && (s.op === "wait" || s.action === "wait"));
-            if (!waitOnly) browserProgress = true;
-          }
-        }
-        if (Array.isArray(v.images)) {
-          for (const im of v.images) {
-            const shot = typeof im?.url === "string" ? im.url : "";
-            if (shot && !im.unchanged && !seenBrowserShots.has(shot)) {
-              seenBrowserShots.add(shot);
-              browserProgress = true;
+          if (call.name === "read") {
+            const cropKey = args.crop && typeof args.crop === "object"
+              ? `${args.crop.x ?? ""},${args.crop.y ?? ""},${args.crop.width ?? ""},${args.crop.height ?? ""}`
+              : "";
+            const readKey = `read:${clean(args.path || "", 240)}:${clean(args.sheet || "", 60)}:${args.offset ?? 0}:${args.limit ?? 0}:${cropKey}`;
+            if (rememberTarget(readKey)) {
+              milestone = true;
             }
           }
         }
-        if (call.name === "read") {
-          const cropKey = args.crop && typeof args.crop === "object"
-            ? `${args.crop.x ?? ""},${args.crop.y ?? ""},${args.crop.width ?? ""},${args.crop.height ?? ""}`
-            : "";
-          const readKey = `read:${clean(args.path || "", 240)}:${clean(args.sheet || "", 60)}:${args.offset ?? 0}:${args.limit ?? 0}:${cropKey}`;
-          if (rememberTarget(readKey)) {
-            browserProgress = true;
+      }
+
+      if (thrashingFile) {
+        return {
+          action: "break",
+          reason: `同一文件反复修改并回退震荡（${thrashingFile}），未形成收敛改动`,
+        };
+      }
+
+      // Record turn sample & stagnant effective tokens BEFORE evaluating stall or budget thresholds.
+      const deltaEff = turnEffectiveDelta;
+      turnEffectiveDelta = 0;
+      const progressed = milestone || novelDiscovery || weakProgress;
+      turnWindow.push({ milestone, progressed, effectiveTokens: deltaEff });
+      if (turnWindow.length > 20) turnWindow.shift();
+
+      let readOnlyJustNudged = false;
+      let boundedReadOnlyExploration = false;
+      if (milestone) {
+        reset();
+      } else {
+        if (novelDiscovery) {
+          readOnlyStreak++;
+          if (readOnlyStreak < readOnlyNudgeAfter) {
+            boundedReadOnlyExploration = true;
+            noProgressTurns = 0;
+            nudgedAt = 0;
+          } else if (!readOnlyNudged) {
+            readOnlyNudged = true;
+            noProgressTurns = nudgeAfter;
+            nudgedAt = nudgeAfter;
+            readOnlyJustNudged = true;
+          } else {
+            noProgressTurns++;
+          }
+        } else if (weakProgress) {
+          noProgressTurns = 0;
+          nudgedAt = 0;
+        } else {
+          noProgressTurns++;
+        }
+        // Bounded legitimate read-only exploration is governed by readOnlyNudgeAfter rather than
+        // tripping stagnantEffectiveTokens early on uncached providers.
+        if (!boundedReadOnlyExploration) {
+          stagnantEffectiveTokens += deltaEff;
+          if (stallNudged) {
+            turnsSinceStallNudge++;
+            effTokensSinceStallNudge += deltaEff;
           }
         }
       }
 
-      if (browserProgress) {
-        reset();
-        return budgetBefore;
-      }
-
-      noProgressTurns++;
-      if (nudgedAt === 0 && noProgressTurns >= nudgeAfter) {
-        nudgedAt = noProgressTurns;
+      // Hard stall breaks take priority over budget extensions.
+      if (
+        stallNudged &&
+        !boundedReadOnlyExploration &&
+        (turnsSinceStallNudge >= STALL_NUDGE_BREAK_TURNS ||
+          (stagnantCap > 0 && effTokensSinceStallNudge >= STALL_NUDGE_BREAK_EFFECTIVE_TOKENS))
+      ) {
+        const effK = Math.round(effTokensSinceStallNudge / 1000);
         return {
-          action: "nudge",
-          reason: `连续 ${noProgressTurns} 轮未获取到新页面、新状态变化或新证据；请立即调整操作方式，或汇总当前已核实事实并以 [BLOCKED] 交回主控`,
+          action: "break",
+          reason: `低进展提醒后连续 ${turnsSinceStallNudge} 轮（约 ${effK}K 等效 tokens）仍无新里程碑进展`,
         };
       }
       if (nudgedAt > 0 && noProgressTurns >= nudgedAt + breakAfterNudge) {
         return {
           action: "break",
-          reason: `连续 ${noProgressTurns} 轮无新页面或状态进展（提醒后仍持续 ${noProgressTurns - nudgedAt} 轮未推进）`,
+          reason:
+            role === "browser_agent"
+              ? `连续 ${noProgressTurns} 轮无新页面或状态进展（提醒后仍持续 ${noProgressTurns - nudgedAt} 轮未推进）`
+              : `连续 ${noProgressTurns} 轮无实质进展（提醒后仍持续 ${noProgressTurns - nudgedAt} 轮未推进）`,
         };
       }
-      return budgetBefore;
+
+      // Low-progress-rate / stagnant-effective-tokens stall nudge (updates stallNudged before budget check).
+      let stallNudgeVerdict: ProgressWatchdogVerdict | null = null;
+      if (readOnlyJustNudged) {
+        stallNudgeVerdict = {
+          action: "nudge",
+          reason: `已连续 ${readOnlyStreak} 轮仅做只读探测，未产生文件改动或验证里程碑；若已有足够信息请立即动手实施（可同轮并发多个 edit/read），或直接汇总结论交回主控`,
+        };
+      } else if (!stallNudged && nudgedAt === 0 && !milestone && !boundedReadOnlyExploration) {
+        const rate = currentMilestoneRate();
+        const lowRate = minStallMilestoneRate > 0 && turnWindow.length >= 20 && rate < minStallMilestoneRate;
+        const stagnantHit = stagnantCap > 0 && stagnantEffectiveTokens >= stagnantCap;
+        if (lowRate || stagnantHit) {
+          stallNudged = true;
+          turnsSinceStallNudge = 0;
+          effTokensSinceStallNudge = 0;
+          const detail = stagnantHit
+            ? `已连续消耗约 ${Math.round(stagnantEffectiveTokens / 1000)}K 等效 tokens 仍无新里程碑进展`
+            : `最近 20 轮里程碑进展率仅 ${Math.round(rate * 100)}%（低于 ${Math.round(minStallMilestoneRate * 100)}%）`;
+          stallNudgeVerdict = {
+            action: "nudge",
+            reason: `${detail}；请立即改变策略产出可验证里程碑，或先汇总已核实结果以 [BLOCKED] 交回主控`,
+          };
+        }
+      }
+      if (!stallNudgeVerdict && !stallNudged && nudgedAt === 0 && noProgressTurns >= nudgeAfter) {
+        nudgedAt = noProgressTurns;
+        stallNudgeVerdict = {
+          action: "nudge",
+          reason:
+            role === "browser_agent"
+              ? `连续 ${noProgressTurns} 轮未获取到新页面、新状态变化或新证据；请立即调整操作方式，或汇总当前已核实事实并以 [BLOCKED] 交回主控`
+              : `连续 ${noProgressTurns} 轮未产生有效代码改动、测试通过或新探索信息；请立即改变策略，或先收尾当前已完成成果并以 [BLOCKED] 交回主控`,
+        };
+      }
+
+      // Evaluate budget AFTER recording the turn's progress and stall state.
+      const budgetVerdict = checkBudget(meta?.now);
+      if (budgetVerdict.action === "checkpoint" || budgetVerdict.action === "extend") {
+        return budgetVerdict;
+      }
+      if (stallNudgeVerdict) return stallNudgeVerdict;
+      return budgetVerdict;
     },
   };
 }
@@ -1915,10 +2510,12 @@ export function mergeEvidenceFilesChanged(
   }
 }
 
-const UNMET_CHECK_LABELS: Record<string, string> = {
+export const UNMET_CHECK_LABELS: Record<string, string> = {
   no_browser_or_ui_tool_used: "未调用任何浏览器或 UI 量化工具（无页面访问、抓图、视觉对比、热注入或 Spec 断言证据）",
   no_browser_evidence: "未记录任何已访问页面或截图取证",
   no_check_command_after_edit: "已改动文件但尚未运行并通过任何构建/测试/静态检查命令",
+  phase_checkpointed: "检查点未跑完",
+  phase_incomplete: "阶段未完成",
 };
 
 /**
@@ -1928,7 +2525,17 @@ const UNMET_CHECK_LABELS: Record<string, string> = {
 export function evaluatePhaseVerification(
   role: PhaseRole,
   evidence: PhaseEvidence,
+  opts?: { checkpointed?: boolean; status?: PhaseStatus | "queued" },
 ): PhaseVerification {
+  const status = opts?.status;
+  if (status === "paused_for_lock" || status === "queued") {
+    if (opts?.checkpointed) {
+      return { verificationStatus: "unverified", unmetChecks: ["phase_checkpointed"] };
+    }
+    return { verificationStatus: "not_applicable", unmetChecks: [] };
+  }
+
+  let base: PhaseVerification;
   if (role === "ui_polish_agent") {
     const u = evidence as Partial<UiPolishPhaseEvidence>;
     const hasVisualOrBrowserEvidence =
@@ -1939,27 +2546,38 @@ export function evaluatePhaseVerification(
       (u.snapshots?.length || 0) > 0 ||
       (u.patchesApplied || 0) > 0 ||
       (u.screenshots?.length || 0) > 0;
-    return hasVisualOrBrowserEvidence
+    base = hasVisualOrBrowserEvidence
       ? { verificationStatus: "verified", unmetChecks: [] }
       : { verificationStatus: "unverified", unmetChecks: ["no_browser_or_ui_tool_used"] };
-  }
-  if (role === "browser_agent") {
+  } else if (role === "browser_agent") {
     const b = evidence as Partial<BrowserPhaseEvidence>;
     const hasBrowserEvidence =
       (b.visitedUrls?.length || 0) > 0 ||
       (b.screenshots?.length || 0) > 0;
-    return hasBrowserEvidence
+    base = hasBrowserEvidence
       ? { verificationStatus: "verified", unmetChecks: [] }
       : { verificationStatus: "unverified", unmetChecks: ["no_browser_evidence"] };
+  } else {
+    const c = evidence as Partial<CodePhaseEvidence>;
+    if ((c.filesChanged?.length || 0) === 0) {
+      base = { verificationStatus: "not_applicable", unmetChecks: [] };
+    } else if ((c.passedChecks || 0) === 0) {
+      base = { verificationStatus: "unverified", unmetChecks: ["no_check_command_after_edit"] };
+    } else {
+      base = { verificationStatus: "verified", unmetChecks: [] };
+    }
   }
-  const c = evidence as Partial<CodePhaseEvidence>;
-  if ((c.filesChanged?.length || 0) === 0) {
-    return { verificationStatus: "not_applicable", unmetChecks: [] };
+
+  const extraUnmet: string[] = [];
+  if (opts?.checkpointed) extraUnmet.push("phase_checkpointed");
+  if (status === "blocked" || status === "error" || status === "interrupted_by_steer") {
+    extraUnmet.push("phase_incomplete");
   }
-  if ((c.passedChecks || 0) === 0) {
-    return { verificationStatus: "unverified", unmetChecks: ["no_check_command_after_edit"] };
-  }
-  return { verificationStatus: "verified", unmetChecks: [] };
+  if (!extraUnmet.length) return base;
+  return {
+    verificationStatus: "unverified",
+    unmetChecks: [...new Set([...base.unmetChecks, ...extraUnmet])],
+  };
 }
 
 /**
@@ -2301,6 +2919,9 @@ export function phaseReceiptNext(
     opts?.verification?.verificationStatus === "unverified"
       ? ` 注意：宿主核验标记本阶段为 unverified（未满足校验项：${opts.verification.unmetChecks.join(", ") || "unspecified"}）；请勿将其视为已完成全部验证，按需传 ${resumeRef} 补验或在后续步骤显式核验。`
       : "";
+  if (status === "paused_for_lock") {
+    return `${base} 本阶段因工作区写入锁已同步退出暂停，当前并未在后台运行；仅父任务在等待工作区锁释放，锁释放恢复后主控必须显式传 ${resumeRef} 复用本阶段上下文续做。`;
+  }
   if (opts?.checkpointed) {
     return `${base} 本阶段已达到软预算检查点并保留了结构化阶段进展；请先查看 result/evidence（必要时调 ${inspectRef} 读全细节），确认剩余项后优先传 ${resumeRef} 复用原阶段上下文继续，避免从零重跑。${unverifiedHint}`;
   }

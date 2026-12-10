@@ -6,7 +6,24 @@ export const UNMET_CHECK_LABELS = Object.freeze({
   no_browser_or_ui_tool_used: "未视觉验证",
   no_browser_evidence: "未浏览器取证",
   no_check_command_after_edit: "未运行校验",
+  phase_checkpointed: "检查点未跑完",
+  phase_incomplete: "阶段未完成",
 });
+
+export function phaseStatusLabel(phase) {
+  const status = phase?.status;
+  if (status === "paused_for_lock" || status === "queued") {
+    return phase?.resumedBySeq ? "已暂停→已续做" : "锁暂停";
+  }
+  const map = {
+    returned: "已交回",
+    blocked: "受阻交回",
+    interrupted: "插话中断",
+    error: "调用失败",
+    unconfirmed: "尚无返回记录",
+  };
+  return map[status] || status || "";
+}
 
 const EMPTY_KIND_LABELS = Object.freeze({
   silent_thinking: "静默思考无输出",
@@ -30,6 +47,7 @@ export function unmetCheckLabels(checks) {
 }
 
 export function phaseVerificationInfo(phase) {
+  if (phase?.status === "paused_for_lock" || phase?.status === "queued") return null;
   const status = phase?.verificationStatus;
   if (status === "unverified") {
     const labels = unmetCheckLabels(phase?.unmetChecks);
@@ -107,7 +125,7 @@ export function phaseDiagnosticsSummary(phase) {
 }
 
 export function agentPhases(messages) {
-  const phases = new Map(), pending = new Map();
+  const phases = new Map(), pending = new Map(), resumeTargets = new WeakMap();
   let legacy;
   const keyFor = (seq, callId) => callId ? `${seq}:${callId}` : String(seq);
   const phaseFor = (seq, name, callId) => {
@@ -125,6 +143,9 @@ export function agentPhases(messages) {
         const p = phaseFor(m.seq, call.name, multi ? call.id : undefined);
         p.callId = call.id;
         p.task = call.arguments?.task;
+        if (typeof call.arguments?.resumePhase === "string" && call.arguments.resumePhase.trim()) {
+          resumeTargets.set(p, call.arguments.resumePhase.trim());
+        }
         p.rows.push(m);
         pending.set(call.id, p);
       }
@@ -156,10 +177,22 @@ export function agentPhases(messages) {
       const receipt = parse(m.text);
       p.executor = receipt?.executor;
       if (typeof receipt?.phaseSession === "string") p.phaseSession = receipt.phaseSession;
+      if (receipt?.checkpointed === true) p.checkpointed = true;
+      const checkpointTrigger =
+        typeof receipt?.checkpointTrigger === "string" && receipt.checkpointTrigger
+          ? receipt.checkpointTrigger
+          : typeof receipt?.checkpoint?.trigger === "string" && receipt.checkpoint.trigger
+            ? receipt.checkpoint.trigger
+            : undefined;
+      if (checkpointTrigger) p.checkpointTrigger = checkpointTrigger;
+      if (receipt?.budgetStats && typeof receipt.budgetStats === "object" && !Array.isArray(receipt.budgetStats)) {
+        p.budgetStats = receipt.budgetStats;
+      }
       if (receipt?.evidence && typeof receipt.evidence === "object") p.evidence = receipt.evidence;
       if (typeof receipt?.result === 'string') p.resultSeq = m.seq;
-      if (typeof receipt?.verificationStatus === "string") p.verificationStatus = receipt.verificationStatus;
-      if (Array.isArray(receipt?.unmetChecks)) {
+      const isLockPaused = receipt?.status === "paused_for_lock" || receipt?.status === "queued";
+      if (!isLockPaused && typeof receipt?.verificationStatus === "string") p.verificationStatus = receipt.verificationStatus;
+      if (!isLockPaused && Array.isArray(receipt?.unmetChecks)) {
         const checks = receipt.unmetChecks.filter((c) => typeof c === "string" && c.trim());
         if (checks.length) p.unmetChecks = checks;
       }
@@ -170,14 +203,41 @@ export function agentPhases(messages) {
       if (typeof receipt?.resultArchivePath === "string" && receipt.resultArchivePath) {
         p.resultArchivePath = receipt.resultArchivePath;
       }
-      if (m.error) p.status = receipt?.status === "queued" ? "queued" : "error";
+      if (receipt?.status === "paused_for_lock") {
+        p.status = "paused_for_lock";
+        delete p.verificationStatus;
+        delete p.unmetChecks;
+      } else if (receipt?.status === "queued") {
+        p.status = "queued";
+        delete p.verificationStatus;
+        delete p.unmetChecks;
+      } else if (m.error) p.status = "error";
       else if (receipt?.status === "blocked") p.status = "blocked";
       else if (receipt?.status === "interrupted_by_steer") p.status = "interrupted";
       else if (receipt?.executor) p.status = "returned";
       else if (!m.agentPhase && receipt?.scene === scenes.get(p.name)) legacy = p;
     }
   }
-  return [...phases.values()];
+  const ordered = [...phases.values()];
+  const pendingPausedBySession = new Map();
+  for (const entry of ordered) {
+    const targetSession = entry.phaseSession || resumeTargets.get(entry);
+    if (targetSession) {
+      const pausedList = pendingPausedBySession.get(targetSession);
+      if (pausedList?.length) {
+        for (const paused of pausedList) {
+          if (paused !== entry) paused.resumedBySeq = entry.seq;
+        }
+        pendingPausedBySession.delete(targetSession);
+      }
+    }
+    if ((entry.status === "paused_for_lock" || entry.status === "queued") && entry.phaseSession) {
+      const list = pendingPausedBySession.get(entry.phaseSession) || [];
+      list.push(entry);
+      pendingPausedBySession.set(entry.phaseSession, list);
+    }
+  }
+  return ordered;
 }
 
 export function phaseIndex(messages) {

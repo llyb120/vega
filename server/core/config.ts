@@ -15,6 +15,46 @@ export type SchedulerConfig = {
   /** Per-employee max concurrently running tasks. Default 3. */
   perEmployeeSlots?: number;
 };
+export type PhaseBudgetRole = "code_agent" | "browser_agent" | "ui_polish_agent";
+export type PhaseBudgetOverride = {
+  /** Initial soft wall-clock checkpoint duration in ms (default 20 min; 0 disables). */
+  checkpointDurationMs?: number;
+  /** Initial soft effective-token checkpoint threshold (default 1.5M; 0 disables). */
+  checkpointEffectiveTokens?: number;
+  /** Soft token floor when provider cache-read ratio is below 10% (default 3.5M). */
+  uncachedCheckpointTokens?: number;
+  /** Wall-clock extension step when progress is healthy (default 10 min). */
+  extendDurationMs?: number;
+  /** Effective-token extension step when progress is healthy (default 1.0M). */
+  extendEffectiveTokens?: number;
+  /** Max auto-extensions (default 0 = unlimited while progress stays healthy; positive caps count). */
+  maxExtensions?: number;
+  /** Effective tokens spent without a milestone before triggering a stall nudge (default 250K; 0 disables). */
+  stagnantEffectiveTokens?: number;
+  /** Minimum recent milestone rate [0,1] required to qualify for healthy budget auto-extension (default 0.25). */
+  minHealthyMilestoneRate?: number;
+  /** Minimum 20-turn milestone rate [0,1] below which low-progress stall nudges fire (default 0.15). */
+  minStallMilestoneRate?: number;
+  /** Weight applied to cacheRead tokens when computing effective tokens [0,1] (default 0.1). */
+  cacheReadWeight?: number;
+};
+export type PhaseBudgetsConfig = PhaseBudgetOverride & {
+  roles?: Partial<Record<PhaseBudgetRole, PhaseBudgetOverride>>;
+};
+export type ResolvedPhaseBudget = Required<PhaseBudgetOverride>;
+export const PHASE_BUDGET_ROLES: readonly PhaseBudgetRole[] = ["code_agent", "browser_agent", "ui_polish_agent"] as const;
+export const DEFAULT_PHASE_BUDGET: Readonly<ResolvedPhaseBudget> = Object.freeze({
+  checkpointDurationMs: 20 * 60_000,
+  checkpointEffectiveTokens: 1_500_000,
+  uncachedCheckpointTokens: 3_500_000,
+  extendDurationMs: 10 * 60_000,
+  extendEffectiveTokens: 1_000_000,
+  maxExtensions: 0,
+  stagnantEffectiveTokens: 250_000,
+  minHealthyMilestoneRate: 0.25,
+  minStallMilestoneRate: 0.15,
+  cacheReadWeight: 0.1,
+});
 export type SceneModelRow = string | { model: string; allowSpawn?: boolean };
 export type SceneModelSelection = { model: string; allowSpawn: boolean };
 export type Config = {
@@ -29,6 +69,7 @@ export type Config = {
   skillsDirectory?: string;
   ponytail?: string;
   scheduler?: SchedulerConfig;
+  phaseBudgets?: PhaseBudgetsConfig;
   codingExecutor?: "model" | "codex" | "antigravity";
 };
 export type EffectiveConfig = Config & {
@@ -52,6 +93,110 @@ export function schedulerLimits(config: { scheduler?: SchedulerConfig } | null |
   return {
     global: clamp(config?.scheduler?.globalSlots, DEFAULT_GLOBAL_SLOTS),
     perEmployee: clamp(config?.scheduler?.perEmployeeSlots, DEFAULT_PER_EMPLOYEE_SLOTS),
+  };
+}
+
+const PHASE_BUDGET_NON_NEG_KEYS = [
+  "checkpointDurationMs",
+  "checkpointEffectiveTokens",
+  "uncachedCheckpointTokens",
+  "extendDurationMs",
+  "extendEffectiveTokens",
+  "stagnantEffectiveTokens",
+] as const;
+
+const PHASE_BUDGET_RATIO_KEYS = [
+  "minHealthyMilestoneRate",
+  "minStallMilestoneRate",
+  "cacheReadWeight",
+] as const;
+
+function pickPhaseBudgetOverride(raw: unknown): PhaseBudgetOverride {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const src = raw as Record<string, unknown>;
+  const out: PhaseBudgetOverride = {};
+  for (const key of PHASE_BUDGET_NON_NEG_KEYS) {
+    if (src[key] === undefined) continue;
+    const n = Number(src[key]);
+    if (Number.isFinite(n) && n >= 0) out[key] = Math.round(n);
+  }
+  if (src.maxExtensions !== undefined) {
+    const n = Number(src.maxExtensions);
+    if (Number.isInteger(n) && n >= 0) out.maxExtensions = n;
+  }
+  for (const key of PHASE_BUDGET_RATIO_KEYS) {
+    if (src[key] === undefined) continue;
+    const n = Number(src[key]);
+    if (Number.isFinite(n) && n >= 0 && n <= 1) out[key] = n;
+  }
+  return out;
+}
+
+/** Validate a `Config.phaseBudgets` object (throws descriptive assertion errors on malformed fields). */
+export function validatePhaseBudgets(value: unknown) {
+  if (value === undefined) return;
+  assert(value && typeof value === "object" && !Array.isArray(value), "phaseBudgets must be an object");
+  const checkOverride = (obj: unknown, prefix: string) => {
+    assert(obj && typeof obj === "object" && !Array.isArray(obj), `${prefix} must be an object`);
+    const rec = obj as Record<string, unknown>;
+    for (const key of PHASE_BUDGET_NON_NEG_KEYS) {
+      if (rec[key] === undefined) continue;
+      assert(typeof rec[key] === "number" && Number.isFinite(rec[key]) && (rec[key] as number) >= 0, `${prefix}.${key} must be a non-negative number`);
+    }
+    if (rec.maxExtensions !== undefined) {
+      assert(
+        typeof rec.maxExtensions === "number" && Number.isInteger(rec.maxExtensions) && rec.maxExtensions >= 0,
+        `${prefix}.maxExtensions must be a non-negative integer`,
+      );
+    }
+    for (const key of PHASE_BUDGET_RATIO_KEYS) {
+      if (rec[key] === undefined) continue;
+      assert(
+        typeof rec[key] === "number" && Number.isFinite(rec[key]) && (rec[key] as number) >= 0 && (rec[key] as number) <= 1,
+        `${prefix}.${key} must be a number between 0 and 1`,
+      );
+    }
+  };
+  checkOverride(value, "phaseBudgets");
+  const roles = (value as Record<string, unknown>).roles;
+  if (roles !== undefined) {
+    assert(roles && typeof roles === "object" && !Array.isArray(roles), "phaseBudgets.roles must be an object");
+    for (const [role, override] of Object.entries(roles as Record<string, unknown>)) {
+      assert((PHASE_BUDGET_ROLES as readonly string[]).includes(role), `Invalid phaseBudgets role: ${role}`);
+      if (override !== undefined) checkOverride(override, `phaseBudgets.roles.${role}`);
+    }
+  }
+}
+
+/** Normalize and preserve valid `phaseBudgets` settings for config load/save pipelines. */
+export function normalizePhaseBudgets(value: unknown): PhaseBudgetsConfig | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const base = pickPhaseBudgetOverride(value);
+  const rawRoles = (value as Record<string, unknown>).roles;
+  let roles: Partial<Record<PhaseBudgetRole, PhaseBudgetOverride>> | undefined;
+  if (rawRoles && typeof rawRoles === "object" && !Array.isArray(rawRoles)) {
+    const cleaned: Partial<Record<PhaseBudgetRole, PhaseBudgetOverride>> = {};
+    for (const role of PHASE_BUDGET_ROLES) {
+      const ov = pickPhaseBudgetOverride((rawRoles as Record<string, unknown>)[role]);
+      if (Object.keys(ov).length) cleaned[role] = ov;
+    }
+    if (Object.keys(cleaned).length) roles = cleaned;
+  }
+  const merged: PhaseBudgetsConfig = { ...base, ...(roles ? { roles } : {}) };
+  return Object.keys(merged).length ? merged : undefined;
+}
+
+/** Resolve effective phase budget thresholds for a specialist role (defaults <- top-level <- role override). */
+export function resolvePhaseBudget(
+  config: { phaseBudgets?: PhaseBudgetsConfig } | null | undefined,
+  role?: PhaseBudgetRole,
+): ResolvedPhaseBudget {
+  const root = pickPhaseBudgetOverride(config?.phaseBudgets);
+  const roleOverride = role ? pickPhaseBudgetOverride(config?.phaseBudgets?.roles?.[role]) : {};
+  return {
+    ...DEFAULT_PHASE_BUDGET,
+    ...root,
+    ...roleOverride,
   };
 }
 export type Model = {
@@ -348,6 +493,7 @@ export function resolveModel(
 }
 export function validateConfig(c: Config) {
   validateCodingExecutor(c.codingExecutor);
+  validatePhaseBudgets(c.phaseBudgets);
   for (const p of Object.values(c.provider || {})) validateContextRules(p.contextRules);
   if (c.model) resolveModel(c);
   assert(

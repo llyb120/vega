@@ -245,7 +245,7 @@ test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen 
   assert.equal(sessionFrozenToolRules(browserPhaseSession, { hasWorkspaceProbe: false }), "");
 });
 
-test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1..6, batch-evicts to 2 on Turn 7, honors trimImages & openai-responses parity", async (t) => {
+test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1..10, batch-evicts to 2 on Turn 11, honors trimImages & openai-responses parity", async (t) => {
   const store = await Store.open(":memory:");
   t.after(() => store.close());
   const session = await store.newSession({ cwd: process.cwd(), scene: "computer", title: "hysteresis" });
@@ -273,12 +273,12 @@ test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1.
 
   await store.append(session.id, { role: "user", text: "browse" });
   const views: Message[][] = [];
-  for (let n = 1; n <= 6; n++) {
+  for (let n = 1; n <= 10; n++) {
     await appendBrowserTurn(n);
     const v = await ctx.promptView();
     views.push(v);
     const keptImgs = v.flatMap((m) => (m.images || []).map((im) => im.path));
-    assert.equal(keptImgs.length, n, `Turn ${n} retains all ${n} screenshots up to HIGH=6`);
+    assert.equal(keptImgs.length, n, `Turn ${n} retains all ${n} screenshots up to HIGH=10`);
     if (n > 1) {
       assert.deepEqual(
         v.slice(0, views[n - 2].length),
@@ -288,20 +288,20 @@ test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1.
     }
   }
 
-  // Turn 7 exceeds HIGH=6 -> batch-evict turns 1..5 in one step, keeping 6 & 7.
-  await appendBrowserTurn(7);
-  const turn7 = await ctx.promptView();
+  // Turn 11 exceeds HIGH=10 -> batch-evict turns 1..9 in one step, keeping 10 & 11.
+  await appendBrowserTurn(11);
+  const turn11 = await ctx.promptView();
   assert.deepEqual(
-    turn7.flatMap((m) => (m.images || []).map((im) => im.path)),
-    ["/shot-6.jpg", "/shot-7.jpg"],
+    turn11.flatMap((m) => (m.images || []).map((im) => im.path)),
+    ["/shot-10.jpg", "/shot-11.jpg"],
   );
   // Persisted eviction watermark survives Context reload.
   const reloaded = await Context.open(store, session.id, "acp", "computer");
-  assert.deepEqual(await reloaded.promptView(), turn7);
+  assert.deepEqual(await reloaded.promptView(), turn11);
 
-  // Turns 8..11 stay 100% byte-identical on prefix with zero re-eviction!
-  let prev = turn7;
-  for (let n = 8; n <= 11; n++) {
+  // Turns 12..19 stay 100% byte-identical on prefix with zero re-eviction!
+  let prev = turn11;
+  for (let n = 12; n <= 19; n++) {
     await appendBrowserTurn(n);
     const v = await reloaded.promptView();
     assert.deepEqual(v.slice(0, prev.length), prev, `Turn ${n} prefix stays byte-identical after batch eviction`);
@@ -377,11 +377,11 @@ test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1.
     ["/r3.jpg", "/r4.jpg"],
   );
 
-  // Global image cap across multiple tabs never exceeds 6 images.
+  // Global image cap across multiple tabs never exceeds default 10 images (and honors explicit overrides).
   const watermarks: HistoryEvictionState = { dom: {}, images: {} };
   const multiRows: Message[] = [];
   let seq = 1;
-  for (let n = 1; n <= 8; n++) {
+  for (let n = 1; n <= 14; n++) {
     const tab = n % 2 === 0 ? "TabA" : "TabB";
     multiRows.push(
       { seq: seq++, role: "assistant", calls: [{ id: `m-${n}`, name: "browser_view", arguments: {} }] },
@@ -396,8 +396,19 @@ test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1.
     );
     const out = promptHistory(multiRows, { hysteresis: { watermarks } });
     const count = out.reduce((sum, m) => sum + (m.images?.length || 0), 0);
-    assert(count <= 6, `global retained image count ${count} must never exceed 6 at turn ${n}`);
+    assert(count <= 10, `global retained image count ${count} must never exceed 10 at turn ${n}`);
+    if (n === 11) {
+      assert.equal(count, 2, "crossing default global maxTotalImages=10 batch-evicts down to low=2");
+    }
   }
+
+  // Explicit high/maxTotalImages overrides remain honored cleanly.
+  const customWatermarks: HistoryEvictionState = { dom: {}, images: {} };
+  const customOut = promptHistory(multiRows.slice(0, 14), {
+    hysteresis: { watermarks: customWatermarks, high: 6, low: 2, maxTotalImages: 6 },
+  });
+  const customCount = customOut.reduce((sum, m) => sum + (m.images?.length || 0), 0);
+  assert.equal(customCount, 2, "explicit maxTotalImages=6 override evicts 7-turn multi-tab history down to low=2");
 });
 
 test("C6.1: openai-responses skips previous_response_id upfront on stateless hosts/options and caches 404 failures process-wide", async (t) => {

@@ -37,7 +37,26 @@ async function fixture() {
 const legacy = (name: string, args: any) => name === "employee" ? employeeCall(args) : name === "chrome" ? chromeCall(args) : { name, arguments: args };
 const call = (id: string, name: string, args: any) => ({ role: "assistant", calls: [{ id, ...legacy(name, args) }] });
 const verified = () => call("verify", "employee", { action: "progress", text: "verified authorized goal", plan: [{ content: "verify goal", status: "completed" }] });
-const completed = () => call("complete", "employee", { action: "complete", deliverableRef: [], text: "goal verified", summary: "已验证完成。" });
+const completed = (rows?: any[]) => {
+  const prev = rows?.findLast((r: any) => r.role === "tool" && r.name === "task_complete");
+  if (prev && !prev.error && prev.text?.includes("outline_review_required")) {
+    const parsed = parseToolJson(prev.text);
+    if (Array.isArray(parsed.changedSteps) && parsed.changedSteps.length) {
+      return call("complete-reviewed", "employee", {
+        action: "complete",
+        deliverableRef: [],
+        text: "goal verified",
+        summary: "已验证完成。",
+        outlineReview: parsed.changedSteps.map((requirement: string) => ({
+          requirement,
+          status: "not_applicable",
+          evidence: "已在主控确认该阶段状态与边界并如实汇总。",
+        })),
+      });
+    }
+  }
+  return call("complete", "employee", { action: "complete", deliverableRef: [], text: "goal verified", summary: "已验证完成。" });
+};
 
 test("employee chat receives low-risk defaults without losing explicit device constraints or approval boundaries", async () => {
   const { store, engine, employee } = await fixture();
@@ -124,10 +143,10 @@ for (const cli of [false, true]) test(`coding returns to lightweight before brow
         if (!isExitCheck) assert(rows.some(r => r.text?.includes("verify hover")));
         return { role: "assistant", text: isExitCheck ? "hover verification result (confirmed)" : "hover verification result" };
       }
-      return requests.at(-2) === "p/vision" ? verified() : completed();
+      return requests.at(-2) === "p/vision" ? verified() : completed(rows);
     };
     assert.equal((await segment(await add("fix and verify"))).status, "done");
-    assert.deepEqual(requests, ["p/light", "p/light", ...cli ? [] : ["p/code"], "p/light", "p/vision", "p/vision", "p/light", "p/light"]);
+    assert.deepEqual(requests, ["p/light", "p/light", ...cli ? [] : ["p/code"], "p/light", "p/vision", "p/vision", "p/light", "p/light", "p/light"]);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
 
@@ -159,10 +178,10 @@ for (const cli of [false, true]) test(`lightweight coordinates browser findings,
         assert(rows.some(r => r.role === 'tool' && !r.error && r.text?.includes('recheck hover')));
         return { role: 'assistant', text: 'hover verified' };
       }
-      return route.at(-2) === 'p/vision' ? verified() : completed();
+      return route.at(-2) === 'p/vision' ? verified() : completed(rows);
     };
     assert.equal((await segment(await add('verify and repair hover'))).status, 'done');
-    assert.deepEqual(route, ['p/light', 'p/vision', 'p/vision', 'p/light', cli ? 'cli' : 'p/code', 'p/light', 'p/vision', 'p/light', 'p/light']);
+    assert.deepEqual(route, ['p/light', 'p/vision', 'p/vision', 'p/light', cli ? 'cli' : 'p/code', 'p/light', 'p/vision', 'p/light', 'p/light', 'p/light']);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
 
@@ -263,7 +282,7 @@ test("browser_agent fail-fast reports blocked status and error evidence when sit
         assert.match(receipt.next, /受阻交回/);
         return verified();
       }
-      return completed();
+      return completed(rows);
     };
     const result = await segment(await add("核查官网定价"));
     assert.equal(result.status, "done");
@@ -333,7 +352,7 @@ test("even a coding-profile task starts lightweight and routes coding and browse
       return { role: "assistant", text: "浏览器已验证（已确认边界）" };
     }
     assert.equal(model.selection, "p/light");
-    return phase === 6 ? verified() : completed();
+    return phase === 6 ? verified() : completed(messages);
   };
   try {
     let job = await add("实现功能并在浏览器验证", "coding");
@@ -344,7 +363,7 @@ test("even a coding-profile task starts lightweight and routes coding and browse
     assert.equal(job.status, "done");
     assert.equal(job.workSession, work);
     assert.equal((await store.sessions()).filter(s => !s.phaseRole).length, 1, "one coordinator session");
-    assert.deepEqual(selected, ["p/light", "p/code", "p/light", "p/vision", "p/vision", "p/light", "p/light"]);
+    assert.deepEqual(selected, ["p/light", "p/code", "p/light", "p/vision", "p/vision", "p/light", "p/light", "p/light"]);
     assert.deepEqual((await employee.state()).runs.map(run => run.scene), ["lightweight"], "one continuous work session run");
 
     let requests = 0;
@@ -523,7 +542,7 @@ test("mid-phase user steer interrupts an active browser_agent cleanly and hands 
       assert(messages.some(m => m.role === "user" && m.text?.includes("改查另一个页面")));
       return verified();
     }
-    return completed();
+    return completed(messages);
   };
   try {
     const added = await add("页面巡检");
@@ -638,7 +657,10 @@ test("attached log scenario: lightweight task whose model is shared with compute
   // One image-capable model serves lightweight and computer, as in the reported deployment.
   const config = await engine.config(); config.scenes!.lightweight = ["p/vision"]; config.scenes!.computer = ["p/vision"]; await store.put("config", config);
   let driver = 0;
-  (engine as any).chromeFor = async () => { driver++; return { execute: async () => ({ connected: true }) }; };
+  (engine as any).chromeFor = async () => {
+    driver++;
+    return { execute: async () => ({ connected: true, tabs: [{ tag: "T1", url: "https://www.baidu.com/", title: "百度一下", active: true }] }) };
+  };
   const selected: string[] = []; let phase = 0, work = "";
   engine.providers.chat = async (model, system, messages, definitions) => {
     selected.push(model.selection);
@@ -736,7 +758,7 @@ test("lightweight and computer on different models: browser_agent uses vision mo
     assert(definitions.some(tool => tool.name === "task_complete"));
     const receipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.name === "browser_agent")!.text!);
     assert.equal(receipt.status, "completed");
-    return phase === 4 ? verified() : completed();
+    return phase === 4 ? verified() : completed(messages);
   };
   try {
     const job = await segment(await add("打开网页核实"));
@@ -776,7 +798,7 @@ test("one model for every scene: lightweight coordinator delegates code_agent th
   const { store, engine, add, segment } = await fixture();
   const config = await engine.config(); config.scenes = { lightweight: ["p/vision"], coding: ["p/vision"], computer: ["p/vision"] }; await store.put("config", config);
   let phase = 0;
-  engine.providers.chat = async (model, _system, _messages, definitions) => {
+  engine.providers.chat = async (model, _system, messages, definitions) => {
     assert.equal(model.selection, "p/vision");
     const names = definitions.map(tool => tool.name);
     if (phase++ === 0) {
@@ -796,8 +818,9 @@ test("one model for every scene: lightweight coordinator delegates code_agent th
       assert(!names.includes("write") && !names.includes("bash") && chromeNames(definitions).length > 0 && !names.includes("task_complete"));
       return { role: "assistant", text: "浏览器验收通过。" };
     }
-    if (phase === 5) return verified();
-    return completed();
+    if (phase === 5) return { role: "assistant", text: "浏览器验收通过（已确认边界）。" };
+    if (phase === 6) return verified();
+    return completed(messages);
   };
   try {
     const job = await segment(await add("改代码并在浏览器验证", "coding"));
@@ -819,6 +842,9 @@ test("Fork-Join phase barrier: mixed coordinator + concurrent code_agent/browser
   let releaseBoth!: () => void;
   let arrived = 0;
   const barrier = new Promise<void>((resolve) => { releaseBoth = resolve; });
+  (engine as any).chromeFor = async () => ({
+    execute: async () => ({ tabs: [{ tag: "T1", url: "https://example.test/pricing", title: "Pricing", active: true }] }),
+  });
   let coordTurn = 0;
   engine.providers.chat = async (model, _system, messages) => {
     if (model.selection === "p/light") {
@@ -860,12 +886,18 @@ test("Fork-Join phase barrier: mixed coordinator + concurrent code_agent/browser
       }
       throw Error("unexpected extra coordinator turn " + coordTurn);
     }
+    if (model.selection === "p/vision" && messages.some(m => m.role === "tool" && m.name === "browser_tabs")) {
+      return { role: "assistant", text: "定价页面已核对。" };
+    }
     activeSpecialists++;
     peakSpecialists = Math.max(peakSpecialists, activeSpecialists);
     if (++arrived === 2) releaseBoth();
     await barrier;
     activeSpecialists--;
-    return { role: "assistant", text: model.selection === "p/code" ? "服务端配置已核对。" : "定价页面已核对。" };
+    if (model.selection === "p/vision") {
+      return { role: "assistant", calls: [{ id: "fj-tabs", name: "browser_tabs", arguments: { action: "list" } }] };
+    }
+    return { role: "assistant", text: "服务端配置已核对。" };
   };
   try {
     const job = await segment(await add("并发检查代码与网页"));
@@ -909,7 +941,7 @@ test("browser_agent host circuit breaker halts after 2 consecutive ERR_SOCKS err
         assert.match(receipt.result, /\[BLOCKED\]/);
         return verified();
       }
-      return completed();
+      return completed(messages);
     }
     browserTurn++;
     if (browserTurn <= 2) {
@@ -970,7 +1002,7 @@ test("queued same-batch browser_agent short-circuits after an earlier phase trip
         assert.match(r3.result, /短路跳过/);
         return verified();
       }
-      return completed();
+      return completed(messages);
     }
     const text = String(messages.find((m) => m.role === "user")?.text || "");
     const t = (turns.get(sessionId!) || 0) + 1;
@@ -1139,12 +1171,18 @@ test("concurrent browser_agent phases run in parallel with runtime per-session t
 
 test("complex browser_agent phase has no artificial turn limit and finishes multi-step collection with host-verified evidence", async () => {
   const { store, engine, add, segment } = await fixture();
+  let viewCalls = 0;
   (engine as any).chromeFor = async () => ({
-    execute: async () => ({
-      tabTag: "C2-ok",
-      tabs: [{ tag: "C2-ok", url: "https://cursor.com/pricing", title: "Cursor · Pricing", active: true }],
-      pages: [{ url: "https://cursor.com/pricing", headings: [{ level: "H1", text: "Pricing" }], visibleText: "Teams $30/$100/$200" }],
-    }),
+    execute: async () => {
+      const idx = ++viewCalls;
+      const url = idx === 1 ? "https://cursor.com/pricing" : `https://cursor.com/pricing/panel-${idx}`;
+      return {
+        tabTag: "C2-ok",
+        url,
+        tabs: [{ tag: "C2-ok", url, title: `Cursor · Pricing #${idx}`, active: true }],
+        pages: [{ url, headings: [{ level: "H1", text: `Pricing #${idx}` }], visibleText: `Teams $30/$100/$200 panel=${idx}` }],
+      };
+    },
   });
   let coordTurn = 0, browserTurn = 0;
   engine.providers.chat = async (model, _system, messages, definitions) => {
@@ -1218,7 +1256,7 @@ test("browser_agent loop guard trips after repeated stale navigation without sho
         assert.equal(sibReceipt.circuitBroken, undefined);
         return verified();
       }
-      return completed();
+      return completed(messages);
     }
 
     const promptText = String(messages.find(m => m.role === "user")?.text || "");
@@ -1264,7 +1302,7 @@ test("code_agent loop guard trips on repeated identical failing tool calls and f
         assert.match(receipt.result, /\[BLOCKED\]/);
         return verified();
       }
-      return completed();
+      return completed(messages);
     }
     codeTurn++;
     if (codeTurn <= 4) {
@@ -1358,7 +1396,7 @@ test("code_agent applies 3-tier OOM stop-loss (remind -> ban retries -> circuit 
       assert.match(receipt.result, /^\[BLOCKED\]/);
       assert(Array.isArray(receipt.oomBlocked) && receipt.oomBlocked.length >= 1);
       assert(typeof receipt.restorePoint === "string" && receipt.restorePoint.includes("OOM禁区"));
-      return coordTurn === 2 ? verified() : completed();
+      return coordTurn === 2 ? verified() : completed(messages);
     }
 
     codeTurn++;
@@ -1491,7 +1529,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
         const receipts = rows.filter((r) => r.role === "tool" && r.name === "browser_agent").map((r) => parseToolJson(r.text!));
         assert.equal(receipts.length, 5);
         assert(receipts.every((r) => r.status === "completed"));
-        return coordinatorTurn === 2 ? verified() : completed();
+        return coordinatorTurn === 2 ? verified() : completed(rows);
       }
       assert.equal(model.selection, "p/vision");
       if (rows.some((r) => r.runtime === "dynamic" && r.text?.includes("[宿主收口自检]"))) {

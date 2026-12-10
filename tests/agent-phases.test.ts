@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { agentPhases, phaseIndex } from '../web/src/agent-phases.js';
 import { codexActivity } from '../server/core/coding-cli';
-import { buildCodeCheckpointLedger, classifyPhaseStatus, cliEvidence, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isLoginBlockedPhase, normalizeErrorText, phaseReceiptNext, specialistSystemPrompt, summarizeShellCommand } from '../server/core/agent-phase';
+import { buildCodeCheckpointLedger, classifyPhaseStatus, cliEvidence, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isLoginBlockedPhase, normalizeErrorText, phaseReceiptNext, specialistSystemPrompt, summarizeShellCommand, usageTokenBreakdown, usageTotalTokens } from '../server/core/agent-phase';
 import { CHROME_GATE_RULE, CHROME_RULES, CODING_RULES, EMPLOYEE_SCENE_RULES, IMAGE_MARKDOWN_RULES } from '../server/core/prompt';
 import { Redactor } from '../server/core/util';
 
@@ -556,4 +556,605 @@ test('intentional bash_poll(kill=true) cleanup is not counted as failedCommands 
     assert.equal((extracted.evidence as any).failedCommands, 0, `${role}: intentional kill must not increment failedCommands`);
     assert.equal(extracted.hasHardError, false, `${role}: intentional kill must not set hasHardError`);
   }
+});
+
+test('usageTokenBreakdown computes cache-weighted effective tokens across object shapes, aliases, and numbers', () => {
+  assert.deepEqual(usageTokenBreakdown(250_000), {
+    rawTotal: 250_000,
+    nonCached: 250_000,
+    cacheRead: 0,
+    effective: 250_000,
+  });
+  assert.deepEqual(
+    usageTokenBreakdown({ input: 10_000, output: 2_000, cacheRead: 200_000, cacheWrite: 8_000, totalTokens: 220_000 }),
+    {
+      rawTotal: 220_000,
+      nonCached: 20_000,
+      cacheRead: 200_000,
+      effective: 40_000,
+    },
+  );
+  assert.deepEqual(
+    usageTokenBreakdown(
+      { input_tokens: 5_000, output_tokens: 1_000, cache_read_input_tokens: 100_000, cache_creation_input_tokens: 4_000 },
+      0.2,
+    ),
+    {
+      rawTotal: 110_000,
+      nonCached: 10_000,
+      cacheRead: 100_000,
+      effective: 30_000,
+    },
+  );
+  assert.deepEqual(usageTokenBreakdown({ total_tokens: 90_000 }), {
+    rawTotal: 90_000,
+    nonCached: 90_000,
+    cacheRead: 0,
+    effective: 90_000,
+  });
+  // OpenAI / Responses / DeepSeek inclusive gross input fields must subtract cacheRead so effective never double-counts or exceeds rawTotal.
+  assert.deepEqual(
+    usageTokenBreakdown({
+      prompt_tokens: 100_000,
+      completion_tokens: 500,
+      prompt_tokens_details: { cached_tokens: 80_000 },
+      total_tokens: 100_500,
+    }),
+    {
+      rawTotal: 100_500,
+      nonCached: 20_500,
+      cacheRead: 80_000,
+      effective: 28_500,
+    },
+  );
+  assert.deepEqual(
+    usageTokenBreakdown({
+      input_tokens: 100_000,
+      output_tokens: 500,
+      input_tokens_details: { cached_tokens: 80_000 },
+    }),
+    {
+      rawTotal: 100_500,
+      nonCached: 20_500,
+      cacheRead: 80_000,
+      effective: 28_500,
+    },
+  );
+  assert.deepEqual(
+    usageTokenBreakdown({
+      prompt_tokens: 100_000,
+      completion_tokens: 500,
+      prompt_cache_hit_tokens: 80_000,
+    }),
+    {
+      rawTotal: 100_500,
+      nonCached: 20_500,
+      cacheRead: 80_000,
+      effective: 28_500,
+    },
+  );
+  assert.equal(usageTotalTokens({ input: 10_000, output: 2_000, cacheRead: 200_000, cacheWrite: 8_000 }), 220_000);
+});
+
+test('createToolLoopGuard 24-turn set-revisit detector catches non-periodic loops and restores via snapshot()', () => {
+  // Irregular revisits over 5 distinct read-only states (not periodic 1..4): breaks once >=80% of last 20 revisit.
+  const guard = createToolLoopGuard({ threshold: 4 });
+  const pattern = [0, 1, 2, 3, 4, 0, 2, 4, 1, 3, 0, 3, 1, 4, 2, 1, 0, 4, 3, 2, 0];
+  let hit: string | null = null;
+  for (let i = 0; i < 12; i++) {
+    const id = pattern[i];
+    assert.equal(
+      guard.observe(
+        [{ name: 'read', arguments: { path: `/repo/f${id}.ts`, offset: 1 } }],
+        [{ value: { path: `/repo/f${id}.ts`, text: `content-${id}` } }],
+      ),
+      null,
+    );
+  }
+  // Snapshot and restore mid-run to verify cross-resume continuity.
+  const restored = createToolLoopGuard({ threshold: 4, initialSnapshot: guard.snapshot() });
+  for (let i = 12; i < pattern.length; i++) {
+    const id = pattern[i];
+    hit = restored.observe(
+      [{ name: 'read', arguments: { path: `/repo/f${id}.ts`, offset: 1 } }],
+      [{ value: { path: `/repo/f${id}.ts`, text: `content-${id}` } }],
+    );
+    if (hit) break;
+  }
+  assert.match(String(hit), /最近 20 轮无有效变更且/);
+
+  // A mutating tool call inside the last 20 turns prevents false set-revisit breaks.
+  const mutGuard = createToolLoopGuard({ threshold: 4 });
+  for (let i = 0; i < 21; i++) {
+    if (i === 10) {
+      assert.equal(
+        mutGuard.observe(
+          [{ name: 'edit', arguments: { path: '/repo/mut.ts', edits: [{ oldText: 'a', newText: 'b' }] } }],
+          [{ value: { path: '/repo/mut.ts', diff: '+b' } }],
+        ),
+        null,
+      );
+      continue;
+    }
+    const id = pattern[i % pattern.length];
+    assert.equal(
+      mutGuard.observe(
+        [{ name: 'read', arguments: { path: `/repo/f${id}.ts`, offset: 1 } }],
+        [{ value: { path: `/repo/f${id}.ts`, text: `content-${id}` } }],
+      ),
+      null,
+    );
+  }
+});
+
+test('createProgressWatchdog ignores raw browser_act screenshots & volatile noise, counts cross-locale revisits and novel browser/UI milestones', () => {
+  // 1. Blind browser_act click loop with unique screenshot URLs, volatile timestamps, and changing actions timings MUST stall & break (default browser_agent 12/8).
+  const blindDog = createProgressWatchdog({ role: 'browser_agent' });
+  // Turn 1: initial page visit (milestone)
+  assert.equal(
+    blindDog.observe(
+      [{ name: 'browser_tabs', arguments: { action: 'goto', url: 'https://app.test/panel' } }],
+      [{ value: { url: 'https://app.test/panel', title: 'Panel', text: 'Updated at 2026-12-10 14:20:00 (120ms) id=987654321' } }],
+    ).action,
+    'ok',
+  );
+  // Turns 2..12: 11 blind clicks with brand-new screenshot filenames + volatile clock/actions -> no progress!
+  for (let i = 1; i <= 11; i++) {
+    const v = blindDog.observe(
+      [{ name: 'browser_act', arguments: { steps: [{ op: 'click', id: 7 }] } }],
+      [{
+        value: {
+          ok: true,
+          url: 'https://app.test/panel',
+          title: 'Panel',
+          text: `Updated at 2026-12-10 14:20:${String(i).padStart(2, '0')} (${120 + i}ms) id=${987654321 + i}`,
+          actions: [{ op: 'click', durationMs: 40 + i, screenshot: `/api/files/act-shot-${i}.jpg` }],
+          images: [{ url: `/api/files/act-shot-${i}.jpg` }],
+        },
+      }],
+    );
+    assert.equal(v.action, 'ok', `turn ${i + 1} before default browser nudgeAfter=12`);
+  }
+  const blindNudge = blindDog.observe(
+    [{ name: 'browser_act', arguments: { steps: [{ op: 'click', id: 7 }] } }],
+    [{
+      value: {
+        ok: true,
+        url: 'https://app.test/panel',
+        title: 'Panel',
+        text: 'Updated at 2026-12-10 14:21:12 (222ms) id=999999999',
+        actions: [{ op: 'click', durationMs: 99 }],
+        images: [{ url: '/api/files/act-shot-nudge.jpg' }],
+      },
+    }],
+  );
+  assert.equal(blindNudge.action, 'nudge', 'default browser_agent must nudge on 12th no-progress turn');
+  for (let i = 1; i <= 7; i++) {
+    assert.equal(
+      blindDog.observe(
+        [{ name: 'browser_act', arguments: { steps: [{ op: 'click', id: 7 }] } }],
+        [{ value: { ok: true, url: 'https://app.test/panel', title: 'Panel', text: 'Updated at 2026-12-10 14:22:00 (100ms) id=123456789', images: [{ url: `/api/files/after-${i}.jpg` }] } }],
+      ).action,
+      'ok',
+    );
+  }
+  const blindBreak = blindDog.observe(
+    [{ name: 'browser_act', arguments: { steps: [{ op: 'click', id: 7 }] } }],
+    [{ value: { ok: true, url: 'https://app.test/panel', title: 'Panel', text: 'Updated at 2026-12-10 14:22:30 (110ms) id=123456780', images: [{ url: '/api/files/after-8.jpg' }] } }],
+  );
+  assert.equal(blindBreak.action, 'break', 'default browser_agent must break 8 turns after nudge');
+
+  // 2. Cross-locale revisits of the exact same URL + novel browser_eval / browser_download / browser_debug / ui_capture_element / ui_sample_pixels / ui_spec_check count as milestones.
+  const mileDog = createProgressWatchdog({ role: 'browser_agent', nudgeAfter: 3, breakAfterNudge: 2 });
+  assert.equal(
+    mileDog.observe(
+      [{ name: 'browser_tabs', arguments: { action: 'goto', url: 'https://app.test/dashboard' } }],
+      [{ value: { url: 'https://app.test/dashboard', title: 'Dashboard', lang: 'en', text: 'Revenue Overview Active Users' } }],
+    ).action,
+    'ok',
+  );
+  // Same URL revisited in Chinese & Japanese locales -> both count as milestones (noProgressTurns stays 0)
+  assert.equal(
+    mileDog.observe(
+      [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+      [{ value: { url: 'https://app.test/dashboard', title: '数据看板', lang: 'zh-CN', text: '营收概览 活跃用户' } }],
+    ).action,
+    'ok',
+  );
+  assert.equal(mileDog.stats().noProgressTurns, 0);
+  assert.equal(
+    mileDog.observe(
+      [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+      [{ value: { url: 'https://app.test/dashboard', title: 'Dashboard', lang: 'ja', text: '売上概要 アクティブユーザー' } }],
+    ).action,
+    'ok',
+  );
+  assert.equal(mileDog.stats().noProgressTurns, 0);
+
+  // Novel browser_eval, browser_download, browser_debug, ui_capture_element, ui_sample_pixels, ui_spec_check
+  const milestoneCalls: Array<[any, any]> = [
+    [{ name: 'browser_eval', arguments: { code: 'document.querySelectorAll("tr").length' } }, { value: { ok: true, value: 42 } }],
+    [{ name: 'browser_download', arguments: { url: 'https://app.test/export.xlsx' } }, { value: { downloadId: 'dl-1', savedPath: '/tmp/export.xlsx' } }],
+    [{ name: 'browser_debug', arguments: { kind: 'network', tab: 'C1' } }, { value: { network: [{ url: '/api/v1/stats', status: 500 }] } }],
+    [{ name: 'ui_capture_element', arguments: { selector: '.chart' } }, { value: { pageUrl: 'https://app.test/dashboard', url: '/api/files/cap-1.png', selector: '.chart', pixelWidth: 800, pixelHeight: 400 } }],
+    [{ name: 'ui_sample_pixels', arguments: { selector: '.chart' } }, { value: { pageUrl: 'https://app.test/dashboard', selector: '.chart', points: [{ x: 10, y: 10, hex: '#112233' }] } }],
+    [{ name: 'ui_spec_check', arguments: { mode: 'assert' } }, { value: { mode: 'assert', summary: { passed: 4, failed: 0, blocked: 0, total: 4 } } }],
+  ];
+  for (const [c, o] of milestoneCalls) {
+    assert.equal(mileDog.observe([c], [o]).action, 'ok');
+    assert.equal(mileDog.stats().noProgressTurns, 0, `${c.name} must count as a milestone`);
+  }
+  assert.equal(mileDog.stats().milestoneRate, 1);
+
+  // 3. Post-edit revisit of the same URL in ui_polish_agent counts as a milestone after edit bumps mutationEpoch.
+  const uiDog = createProgressWatchdog({ role: 'ui_polish_agent', nudgeAfter: 3, breakAfterNudge: 2 });
+  assert.equal(
+    uiDog.observe(
+      [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+      [{ value: { url: 'https://app.test/card', title: 'Card', text: 'Card Heading' } }],
+    ).action,
+    'ok',
+  );
+  // Repeating identical view before any edit does not count as progress
+  assert.equal(
+    uiDog.observe(
+      [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+      [{ value: { url: 'https://app.test/card', title: 'Card', text: 'Card Heading' } }],
+    ).action,
+    'ok',
+  );
+  assert.equal(uiDog.stats().noProgressTurns, 1);
+  // Edit file -> bumps mutationEpoch
+  assert.equal(
+    uiDog.observe(
+      [{ name: 'edit', arguments: { path: '/repo/card.scss', edits: [{ oldText: '1px', newText: '2px' }] } }],
+      [{ value: { path: '/repo/card.scss', diff: '+2px' } }],
+    ).action,
+    'ok',
+  );
+  // Re-visit same URL after edit -> counts as a fresh milestone!
+  assert.equal(
+    uiDog.observe(
+      [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+      [{ value: { url: 'https://app.test/card', title: 'Card', text: 'Card Heading' } }],
+    ).action,
+    'ok',
+  );
+  assert.equal(uiDog.stats().noProgressTurns, 0);
+});
+
+test('createProgressWatchdog Layer 2/3: unlimited healthy auto-extension, low-cache floor, stagnant-token & low-rate stalls, and snapshot/restore', () => {
+  // 1. Unlimited healthy auto-extension (maxExtensions: 0) extends across multiple duration & effective-token boundaries, evaluating budget AFTER recording progress.
+  let now = 1_000_000;
+  const healthyDog = createProgressWatchdog({
+    role: 'code_agent',
+    checkpointDurationMs: 20 * 60_000,
+    checkpointEffectiveTokens: 1_500_000,
+    uncachedCheckpointTokens: 3_500_000,
+    extendDurationMs: 10 * 60_000,
+    extendEffectiveTokens: 1_000_000,
+    maxExtensions: 0,
+    now: () => now,
+  });
+
+  // Turn 1 hits budget immediately ON a milestone turn -> because budget is evaluated AFTER progress, Turn 1 is healthy and EXTENDS instead of checkpointing!
+  now += 20 * 60_000;
+  const ext1 = healthyDog.observe(
+    [{ name: 'edit', arguments: { path: '/repo/m1.ts', edits: [{ oldText: 'a', newText: 'b' }] } }],
+    [{ value: { path: '/repo/m1.ts', diff: '+b' } }],
+    { usage: { input: 100_000, output: 20_000, cacheRead: 1_000_000, cacheWrite: 50_000 } }, // effective = 270k, cacheRead ratio > 10%
+  );
+  assert.equal(ext1.action, 'extend');
+  if (ext1.action === 'extend') {
+    assert.equal(ext1.trigger, 'duration');
+    assert.equal(ext1.extensionsUsed, 1);
+    assert.equal(ext1.nextDurationMs, 30 * 60_000);
+    assert.equal(ext1.nextEffectiveTokens, 2_500_000);
+    assert.equal(ext1.effectiveTokens, 270_000);
+  }
+
+  // Snapshot and restore into a brand-new watchdog instance; verify 2nd & 3rd extensions succeed seamlessly (unlimited).
+  const restoredDog = createProgressWatchdog({
+    role: 'code_agent',
+    checkpointDurationMs: 20 * 60_000,
+    checkpointEffectiveTokens: 1_500_000,
+    uncachedCheckpointTokens: 3_500_000,
+    extendDurationMs: 10 * 60_000,
+    extendEffectiveTokens: 1_000_000,
+    maxExtensions: 0,
+    now: () => now,
+    initialSnapshot: healthyDog.snapshot(),
+  });
+  assert.equal(restoredDog.stats().extensionsUsed, 1);
+  assert.equal(restoredDog.stats().effectiveTokens, 270_000);
+
+  // Trigger token extension (2.5M effective reached with >10% cacheRead)
+  restoredDog.recordUsage({ input: 1_800_000, output: 100_000, cacheRead: 4_000_000, cacheWrite: 0 }); // +2.3M effective -> total 2.57M
+  const ext2 = restoredDog.observe(
+    [{ name: 'edit', arguments: { path: '/repo/m2.ts', edits: [{ oldText: 'a', newText: 'c' }] } }],
+    [{ value: { path: '/repo/m2.ts', diff: '+c' } }],
+  );
+  assert.equal(ext2.action, 'extend');
+  if (ext2.action === 'extend') {
+    assert.equal(ext2.trigger, 'tokens');
+    assert.equal(ext2.extensionsUsed, 2);
+    assert.equal(ext2.nextEffectiveTokens, 3_570_000);
+  }
+
+  now += 20 * 60_000; // elapsed = 40m >= 40m
+  const ext3 = restoredDog.observe(
+    [{ name: 'edit', arguments: { path: '/repo/m3.ts', edits: [{ oldText: 'a', newText: 'd' }] } }],
+    [{ value: { path: '/repo/m3.ts', diff: '+d' } }],
+  );
+  assert.equal(ext3.action, 'extend');
+  if (ext3.action === 'extend') {
+    assert.equal(ext3.extensionsUsed, 3);
+  }
+
+  // 2. Explicit positive maxExtensions cap is respected (1 extension, then checkpoint on 2nd crossing).
+  let nowCap = 5_000_000;
+  const cappedDog = createProgressWatchdog({
+    role: 'code_agent',
+    checkpointDurationMs: 10 * 60_000,
+    checkpointEffectiveTokens: 0,
+    extendDurationMs: 5 * 60_000,
+    maxExtensions: 1,
+    now: () => nowCap,
+  });
+  nowCap += 10 * 60_000;
+  assert.equal(
+    cappedDog.observe(
+      [{ name: 'edit', arguments: { path: '/repo/c1.ts', edits: [{ oldText: '1', newText: '2' }] } }],
+      [{ value: { path: '/repo/c1.ts', diff: '+2' } }],
+    ).action,
+    'extend',
+  );
+  nowCap += 5 * 60_000;
+  const capHit = cappedDog.observe(
+    [{ name: 'edit', arguments: { path: '/repo/c2.ts', edits: [{ oldText: '1', newText: '3' }] } }],
+    [{ value: { path: '/repo/c2.ts', diff: '+3' } }],
+  );
+  assert.equal(capHit.action, 'checkpoint');
+  if (capHit.action === 'checkpoint') {
+    assert.equal(capHit.trigger, 'duration');
+    assert.equal(capHit.extensionsUsed, 1);
+  }
+
+  // 3. Unhealthy run (noProgressTurns > 2) checkpoints instead of extending even when maxExtensions=0.
+  let nowUnhealthy = 8_000_000;
+  const unhealthyDog = createProgressWatchdog({
+    role: 'browser_agent',
+    checkpointDurationMs: 10 * 60_000,
+    checkpointEffectiveTokens: 0,
+    extendDurationMs: 5 * 60_000,
+    maxExtensions: 0,
+    now: () => nowUnhealthy,
+  });
+  unhealthyDog.observe(
+    [{ name: 'browser_tabs', arguments: { action: 'goto', url: 'https://a.test/1' } }],
+    [{ value: { url: 'https://a.test/1', title: 'A', text: 'hello' } }],
+  );
+  for (let i = 0; i < 3; i++) {
+    unhealthyDog.observe(
+      [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+      [{ value: { url: 'https://a.test/1', title: 'A', text: 'hello' } }],
+    );
+  }
+  nowUnhealthy += 10 * 60_000;
+  const unhealthyHit = unhealthyDog.observe(
+    [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+    [{ value: { url: 'https://a.test/1', title: 'A', text: 'hello' } }],
+  );
+  assert.equal(unhealthyHit.action, 'checkpoint');
+
+  // 4. Low-cache floor: when cacheRead/rawTotal < 0.10, effective token threshold rises to uncachedCheckpointTokens (3.5M).
+  const lowCacheDog = createProgressWatchdog({
+    role: 'code_agent',
+    checkpointDurationMs: 0,
+    checkpointEffectiveTokens: 1_500_000,
+    uncachedCheckpointTokens: 3_500_000,
+    extendEffectiveTokens: 1_000_000,
+    maxExtensions: 0,
+  });
+  lowCacheDog.recordUsage({ input: 2_000_000, output: 100_000, cacheRead: 0 }); // 2.1M > 1.5M, but < 3.5M low-cache floor!
+  assert.equal(
+    lowCacheDog.observe(
+      [{ name: 'edit', arguments: { path: '/repo/lc1.ts', edits: [{ oldText: 'a', newText: 'b' }] } }],
+      [{ value: { path: '/repo/lc1.ts', diff: '+b' } }],
+    ).action,
+    'ok',
+  );
+  lowCacheDog.recordUsage({ input: 1_400_000, output: 100_000, cacheRead: 0 }); // 3.6M >= 3.5M floor -> extends to 4.6M!
+  const lcExt = lowCacheDog.observe(
+    [{ name: 'edit', arguments: { path: '/repo/lc2.ts', edits: [{ oldText: 'a', newText: 'c' }] } }],
+    [{ value: { path: '/repo/lc2.ts', diff: '+c' } }],
+  );
+  assert.equal(lcExt.action, 'extend');
+  if (lcExt.action === 'extend') {
+    assert.equal(lcExt.trigger, 'tokens');
+    assert.equal(lcExt.nextEffectiveTokens, 4_600_000);
+  }
+
+  // 5. Stagnant effective-token stall trigger: >= 250K effective tokens with 0 milestones emits 1 nudge, then breaks after +120K effective tokens (or 8 turns) without milestone.
+  const stagDog = createProgressWatchdog({
+    role: 'browser_agent',
+    checkpointDurationMs: 0,
+    checkpointEffectiveTokens: 0,
+    stagnantEffectiveTokens: 250_000,
+  });
+  stagDog.observe(
+    [{ name: 'browser_tabs', arguments: { action: 'goto', url: 'https://s.test/p' } }],
+    [{ value: { url: 'https://s.test/p', title: 'P', text: 'same' } }],
+  );
+  const stagNudge = stagDog.observe(
+    [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+    [{ value: { url: 'https://s.test/p', title: 'P', text: 'same' } }],
+    { usage: { input: 240_000, output: 20_000, cacheRead: 0 } }, // 260K stagnant effective -> nudge
+  );
+  assert.equal(stagNudge.action, 'nudge');
+  assert.equal(stagDog.stats().stagnantEffectiveTokens, 260_000);
+  const stagBreak = stagDog.observe(
+    [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+    [{ value: { url: 'https://s.test/p', title: 'P', text: 'same' } }],
+    { usage: { input: 110_000, output: 15_000, cacheRead: 0 } }, // +125K >= 120K with 0 milestones -> break!
+  );
+  assert.equal(stagBreak.action, 'break');
+
+  // 6. Low 20-turn milestoneRate (< 0.15) nudges even when milestones reset noProgressTurns, then breaks after 8 non-milestone turns.
+  const rateDog = createProgressWatchdog({
+    role: 'browser_agent',
+    checkpointDurationMs: 0,
+    checkpointEffectiveTokens: 0,
+    stagnantEffectiveTokens: 0,
+    nudgeAfter: 15,
+    breakAfterNudge: 10,
+    minStallMilestoneRate: 0.15,
+  });
+  // 2 milestones (turns 1 & 11) + 18 non-milestone turns -> rate = 2/20 = 0.10 < 0.15 on turn 20 -> nudge!
+  for (let t = 1; t <= 20; t++) {
+    const isMilestone = t === 1 || t === 11;
+    const verdict = rateDog.observe(
+      [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+      [{ value: { url: isMilestone ? `https://r.test/${t}` : 'https://r.test/1', title: 'R', text: isMilestone ? `fresh-${t}` : 'fresh-1' } }],
+    );
+    if (t < 20) assert.equal(verdict.action, 'ok', `turn ${t} should be ok`);
+    else assert.equal(verdict.action, 'nudge', 'turn 20 with 10% milestone rate must nudge');
+  }
+  for (let t = 1; t <= 7; t++) {
+    assert.equal(
+      rateDog.observe(
+        [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+        [{ value: { url: 'https://r.test/1', title: 'R', text: 'fresh-1' } }],
+      ).action,
+      'ok',
+    );
+  }
+  const rateBreak = rateDog.observe(
+    [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+    [{ value: { url: 'https://r.test/1', title: 'R', text: 'fresh-1' } }],
+  );
+  assert.equal(rateBreak.action, 'break', '8 non-milestone turns after low-rate nudge must break');
+
+  // 7. Browser same-URL jitter (altering textTail/elements while coarseBrowserStateSig is unchanged) counts only as weakProgress:
+  // resets noProgressTurns but does NOT inflate milestoneRate, DOES accumulate stagnantEffectiveTokens, and cannot infinitely extend under maxExtensions: 0.
+  let jitterNow = 10_000_000;
+  const jitterDog = createProgressWatchdog({
+    role: 'browser_agent',
+    checkpointDurationMs: 10 * 60_000,
+    checkpointEffectiveTokens: 0,
+    extendDurationMs: 5 * 60_000,
+    maxExtensions: 0,
+    stagnantEffectiveTokens: 250_000,
+    now: () => jitterNow,
+  });
+  const stableHeader = 'Dashboard Navigation Overview Settings Analytics Reports Metrics Summary Header '.repeat(2);
+  assert.equal(
+    jitterDog.observe(
+      [{ name: 'browser_tabs', arguments: { action: 'goto', url: 'https://app.test/spa' } }],
+      [{ value: { url: 'https://app.test/spa', title: 'SPA', text: `${stableHeader} tail-0`, elements: 'btn-0' } }],
+    ).action,
+    'ok',
+  );
+  // 4 jitter turns on same URL/header/title with changing textTail & elements + 70K effective tokens each -> 280K stagnant -> nudge!
+  let jitterNudge: any;
+  for (let i = 1; i <= 4; i++) {
+    jitterNudge = jitterDog.observe(
+      [{ name: 'browser_act', arguments: { steps: [{ op: 'click', id: i }] } }],
+      [{ value: { url: 'https://app.test/spa', title: 'SPA', text: `${stableHeader} dropdown-item-${i}`, elements: `opt-${i}` } }],
+      { usage: { input: 70_000, output: 0, cacheRead: 0 } },
+    );
+  }
+  assert.equal(jitterDog.stats().noProgressTurns, 0, 'weakProgress keeps noProgressTurns at 0');
+  assert.equal(jitterDog.stats().stagnantEffectiveTokens, 280_000, 'weakProgress must NOT reset stagnantEffectiveTokens');
+  assert.equal(jitterNudge.action, 'nudge', 'jitter loop must stall-nudge on stagnant effective tokens');
+  // Budget hit while jittering must checkpoint, NOT extend!
+  jitterNow += 10 * 60_000;
+  const jitterCkpt = jitterDog.observe(
+    [{ name: 'browser_act', arguments: { steps: [{ op: 'click', id: 9 }] } }],
+    [{ value: { url: 'https://app.test/spa', title: 'SPA', text: `${stableHeader} dropdown-item-9`, elements: 'opt-9' } }],
+    { usage: { input: 10_000, output: 0, cacheRead: 0 } },
+  );
+  assert.equal(jitterCkpt.action, 'checkpoint', 'jitter loop must checkpoint rather than auto-extending');
+
+  // 8. Writable code_agent legitimate novel file reads on an uncached provider (~60K/turn) must NOT falsely stall/break before readOnlyNudgeAfter.
+  const exploreDog = createProgressWatchdog({
+    role: 'code_agent',
+    readOnly: false,
+    readOnlyNudgeAfter: 12,
+    checkpointDurationMs: 0,
+    checkpointEffectiveTokens: 0,
+    stagnantEffectiveTokens: 250_000,
+  });
+  for (let i = 0; i < 10; i++) {
+    const v = exploreDog.observe(
+      [{ name: 'read', arguments: { path: `/repo/src/mod${i}.ts`, offset: 1, limit: 100 } }],
+      [{ value: { path: `/repo/src/mod${i}.ts` } }],
+      { usage: { input: 60_000, output: 1_000, cacheRead: 0 } }, // 610K total across 10 legitimate reads
+    );
+    assert.equal(v.action, 'ok', `legitimate read ${i + 1} (< readOnlyNudgeAfter) must not break on uncached stagnant cap`);
+  }
+  assert.equal(exploreDog.stats().stagnantEffectiveTokens, 0);
+  // Zero-discovery repeated read of same file/offset immediately accumulates stagnant tokens and nudges!
+  let spinVerdict: any;
+  for (let i = 0; i < 5; i++) {
+    spinVerdict = exploreDog.observe(
+      [{ name: 'read', arguments: { path: '/repo/src/mod0.ts', offset: 1, limit: 100 } }],
+      [{ value: { path: '/repo/src/mod0.ts' } }],
+      { usage: { input: 60_000, output: 0, cacheRead: 0 } },
+    );
+  }
+  assert.equal(spinVerdict.action, 'nudge', 'zero-discovery spinning must still trip stagnantEffectiveTokens');
+
+  // 9. Single-turn leapfrog jump (> 1 extension step) advances next threshold past current + extendStep (no back-to-back double extension).
+  let leapNow = 20_000_000;
+  const leapDog = createProgressWatchdog({
+    role: 'code_agent',
+    checkpointDurationMs: 20 * 60_000,
+    checkpointEffectiveTokens: 1_500_000,
+    uncachedCheckpointTokens: 0,
+    extendDurationMs: 10 * 60_000,
+    extendEffectiveTokens: 1_000_000,
+    maxExtensions: 0,
+    now: () => leapNow,
+  });
+  leapNow += 35 * 60_000; // leaps 15m past 20m cap in a single slow turn!
+  const leapDur = leapDog.observe(
+    [{ name: 'edit', arguments: { path: '/repo/l1.ts', edits: [{ oldText: 'a', newText: 'b' }] } }],
+    [{ value: { path: '/repo/l1.ts', diff: '+b' } }],
+  );
+  assert.equal(leapDur.action, 'extend');
+  if (leapDur.action === 'extend') {
+    assert.equal(leapDur.extensionsUsed, 1);
+    assert.equal(leapDur.nextDurationMs, 45 * 60_000, 'duration must leap past elapsedMs + extendDurationMs');
+  }
+  leapNow += 1 * 60_000; // 36m < 45m -> MUST be ok, not a double-extension!
+  assert.equal(
+    leapDog.observe(
+      [{ name: 'edit', arguments: { path: '/repo/l2.ts', edits: [{ oldText: 'a', newText: 'c' }] } }],
+      [{ value: { path: '/repo/l2.ts', diff: '+c' } }],
+    ).action,
+    'ok',
+  );
+  assert.equal(leapDog.stats().extensionsUsed, 1);
+
+  // Token leapfrog (> 1 extend step in single turn)
+  leapDog.recordUsage({ input: 4_200_000, output: 0, cacheRead: 0 }); // jumps far past 2.5M
+  const leapTok = leapDog.observe(
+    [{ name: 'edit', arguments: { path: '/repo/l3.ts', edits: [{ oldText: 'a', newText: 'd' }] } }],
+    [{ value: { path: '/repo/l3.ts', diff: '+d' } }],
+  );
+  assert.equal(leapTok.action, 'extend');
+  if (leapTok.action === 'extend') {
+    assert.equal(leapTok.extensionsUsed, 2);
+    assert.equal(leapTok.nextEffectiveTokens, 5_200_000, 'tokens must leap past effectiveTokens + extendEffectiveTokens');
+  }
+  leapDog.recordUsage({ input: 100_000, output: 0, cacheRead: 0 }); // 4.3M < 5.2M -> ok, no double extension!
+  assert.equal(
+    leapDog.observe(
+      [{ name: 'edit', arguments: { path: '/repo/l4.ts', edits: [{ oldText: 'a', newText: 'e' }] } }],
+      [{ value: { path: '/repo/l4.ts', diff: '+e' } }],
+    ).action,
+    'ok',
+  );
+  assert.equal(leapDog.stats().extensionsUsed, 2);
 });

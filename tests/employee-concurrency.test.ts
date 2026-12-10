@@ -50,6 +50,21 @@ test("a lightweight shell query releases its workspace lease before later model 
         return { role: "assistant", text: "code.txt written" };
       }
     }
+    const prevComplete = messages.findLast(m => m.role === "tool" && m.name === "task_complete");
+    if (prevComplete && !prevComplete.error && prevComplete.text?.includes("outline_review_required")) {
+      const parsed = JSON.parse(prevComplete.text.replace(/^\[m\d+\]\s*/, ""));
+      return call("done-reviewed", "employee", {
+        action: "complete",
+        deliverableRef: [],
+        text: "verified result",
+        summary: "已验证。",
+        outlineReview: (parsed.changedSteps || []).map((requirement: string) => ({
+          requirement,
+          status: "not_applicable",
+          evidence: "已确认写入阶段边界并完成核对。",
+        })),
+      });
+    }
     return employee.task(await employee.state(), id).plan?.length
       ? call("done", "employee", { action: "complete", deliverableRef: [], text: "verified result", summary: "已验证。" })
       : call("plan", "employee", { action: "progress", text: "verified", plan: [{ content: "verify", status: "completed" }] });
@@ -104,7 +119,14 @@ test("a sibling Git worktree and read-only probes run in parallel; an overlappin
     const receipts = messages.filter(message => message.role === "tool");
     const successful = (name: string) => receipts.some(message => message.name === name && !message.error);
     if (id !== jobs.summary && model.selection === "p/light") {
-      if (!successful("code_agent")) return call(id + "-code-" + attempt, "code_agent", { task: "按任务范围核对和操作当前工作区" });
+      if (!successful("code_agent")) {
+        const pausedReceipt = receipts.findLast(m => m.name === "code_agent" && m.text?.includes("paused_for_lock"));
+        const resumePhase = pausedReceipt ? JSON.parse(pausedReceipt.text!.replace(/^\[m\d+\]\s*/, "")).phaseSession : undefined;
+        return call(id + "-code-" + attempt, "code_agent", {
+          task: "按任务范围核对和操作当前工作区",
+          ...(resumePhase ? { resumePhase } : {}),
+        });
+      }
     } else if (id === jobs.writer) {
       if (!successful("write")) return call("write-once", "write", { path: join(cwd, "shared.txt"), content: "A verified" });
       entered = true;
@@ -138,6 +160,21 @@ test("a sibling Git worktree and read-only probes run in parallel; an overlappin
       if (!successful("write")) return call("write-worktree", "write", { path: join(worktree, "shared.txt"), content: "linked checkout" });
       return { role: "assistant", text: "topic done" };
     } else assert.equal(model.selection, "p/light");
+    const prevComplete = receipts.findLast(m => m.name === "task_complete");
+    if (prevComplete && !prevComplete.error && prevComplete.text?.includes("outline_review_required")) {
+      const parsed = JSON.parse(prevComplete.text.replace(/^\[m\d+\]\s*/, ""));
+      return call("done-reviewed", "employee", {
+        action: "complete",
+        deliverableRef: [],
+        text: "verified actual result",
+        summary: "已验证。",
+        outlineReview: (parsed.changedSteps || []).map((requirement: string) => ({
+          requirement,
+          status: "not_applicable",
+          evidence: "已确认写入阶段边界并完成核对。",
+        })),
+      });
+    }
     return task.plan?.every((step: any) => step.status === "completed") && task.plan.length
       ? call("done", "employee", { action: "complete", deliverableRef: [], text: "verified actual result", summary: "已验证。" })
       : call("plan", "employee", { action: "progress", text: "verified actual result", plan: [{ content: "verify authorized result", status: "completed" }] });
@@ -153,7 +190,7 @@ test("a sibling Git worktree and read-only probes run in parallel; an overlappin
     assert.equal(blocked.status, "queued");
     assert.equal(blocked.recovery, undefined);
     assert.equal(blocked.failures || 0, 0);
-    assert((await store.messages(originalSession)).some(message => message.role === "tool" && message.name === "code_agent" && message.text?.includes('"status":"queued"')));
+    assert((await store.messages(originalSession)).some(message => message.role === "tool" && message.name === "code_agent" && message.text?.includes('"status":"paused_for_lock"')));
     await assert.rejects(readFile(join(nested, "stamp.txt")), { code: "ENOENT" });
     await until(async () => { const state = await employee.state(); return [jobs.reader, jobs.summary].every((id) => employee.task(state, id).status === "done"); }, "read and summary tasks finish while writer is still active");
     await add("topic"); await engine.employee.drain();
@@ -244,7 +281,11 @@ test("browser_agent in a parallel batch is not blocked by a sibling code_agent h
             ],
           };
         }
-        if (!successful("code_agent")) return call("m-code-retry", "code_agent", { task: "write after lock" });
+        if (!successful("code_agent")) {
+          const pausedReceipt = receipts.findLast((m) => m.name === "code_agent" && m.text?.includes("paused_for_lock"));
+          const resumePhase = pausedReceipt ? JSON.parse(pausedReceipt.text!.replace(/^\[m\d+\]\s*/, "")).phaseSession : undefined;
+          return call("m-code-retry", "code_agent", { task: "write after lock", ...(resumePhase ? { resumePhase } : {}) });
+        }
       } else if (session.phaseRole === "code_agent") {
         if (!successful("write")) return call("m-write", "write", { path: join(cwd, "after.txt"), content: "ok" });
         return { role: "assistant", text: "code done" };
@@ -255,6 +296,21 @@ test("browser_agent in a parallel batch is not blocked by a sibling code_agent h
         if (!successful("browser_tabs")) return call("m-tabs", "browser_tabs", { action: "list" });
         return { role: "assistant", text: "browser inspected https://example.test/dashboard" };
       }
+    }
+    const prevComplete = receipts.findLast((m) => m.name === "task_complete");
+    if (prevComplete && !prevComplete.error && prevComplete.text?.includes("outline_review_required")) {
+      const parsed = JSON.parse(prevComplete.text.replace(/^\[m\d+\]\s*/, ""));
+      return call(id + "-done-reviewed", "employee", {
+        action: "complete",
+        deliverableRef: [],
+        text: "done",
+        summary: "完成",
+        outlineReview: (parsed.changedSteps || []).map((requirement: string) => ({
+          requirement,
+          status: "not_applicable",
+          evidence: "已确认写入阶段边界并完成核对。",
+        })),
+      });
     }
     const task = employee.task(await employee.state(), id);
     return task.plan?.length
@@ -277,7 +333,7 @@ test("browser_agent in a parallel batch is not blocked by a sibling code_agent h
     assert.ok(browserReceipt && !browserReceipt.error, "browser_agent completes with evidence while code_agent queues");
     assert.match(browserReceipt!.text || "", /browser inspected/);
     const codeReceipt = parentMsgs.find((m) => m.role === "tool" && m.name === "code_agent");
-    assert.ok(codeReceipt?.error && codeReceipt.text?.includes('"status":"queued"'));
+    assert.ok(codeReceipt?.error && codeReceipt.text?.includes('"status":"paused_for_lock"'));
 
     releaseWriter();
     await until(async () => {

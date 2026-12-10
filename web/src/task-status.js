@@ -131,3 +131,33 @@ export const SCHEDULE_AUDIT_ACTION_LABELS = {
 
 export const scheduleAuditSourceLabel = (source) => SCHEDULE_AUDIT_SOURCE_LABELS[source] || source || "未知来源";
 export const scheduleAuditActionLabel = (action) => SCHEDULE_AUDIT_ACTION_LABELS[action] || action || "变更";
+
+export const isPartialDelivery = (task) => task?.deliveryQuality === "partial";
+export const deliveryQualityLabel = (quality) => (quality === "partial" ? "部分交付" : "");
+
+export const PLAN_STEP_GATE_LABELS = {
+  clarify: "需澄清",
+  approval: "需审批",
+  verify: "需核验",
+  confirm: "需确认",
+  user_confirm: "需用户确认",
+  external_wait: "等外部回应",
+  review: "需复核",
+  handoff: "需交接",
+};
+
+export function planStepGateLabel(gate) {
+  if (!gate) return "";
+  if (typeof gate === "string") {
+    const key = gate.trim();
+    return key ? (PLAN_STEP_GATE_LABELS[key] || key) : "";
+  }
+  if (typeof gate === "object") {
+    const raw = gate.label || gate.kind || gate.type || "";
+    if (typeof raw === "string" && raw.trim()) {
+      const key = raw.trim();
+      return PLAN_STEP_GATE_LABELS[key] || key;
+    }
+  }
+  return gate === true ? "门禁" : "";
+}

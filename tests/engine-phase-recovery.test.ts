@@ -493,7 +493,7 @@ test("P1-2 + session-export: oversized (>32 KiB) phase receipt compacts via comp
     assert.equal(receipt.status, "blocked");
     assert.equal(receipt.executor, "model/p/vision");
     assert.equal(receipt.verificationStatus, "unverified");
-    assert.deepEqual(receipt.unmetChecks, ["no_browser_or_ui_tool_used"]);
+    assert.deepEqual(receipt.unmetChecks, ["no_browser_or_ui_tool_used", "phase_incomplete"]);
     assert.equal(receipt.diagnostics?.emptyRetries, 1);
     assert.deepEqual(receipt.diagnostics?.emptyKinds, ["silent_thinking"]);
     assert.equal(receipt.resultArchived, true);
@@ -513,7 +513,7 @@ test("P1-2 + session-export: oversized (>32 KiB) phase receipt compacts via comp
     const phaseEntry = exported.agentPhases[0];
     assert.equal(phaseEntry.phaseSession, stageId);
     assert.equal(phaseEntry.verificationStatus, "unverified");
-    assert.deepEqual(phaseEntry.unmetChecks, ["no_browser_or_ui_tool_used"]);
+    assert.deepEqual(phaseEntry.unmetChecks, ["no_browser_or_ui_tool_used", "phase_incomplete"]);
     assert.equal(phaseEntry.diagnostics?.emptyRetries, 1);
     assert.deepEqual(phaseEntry.diagnostics?.emptyKinds, ["silent_thinking"]);
     assert.equal(phaseEntry.resultArchived, true);

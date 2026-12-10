@@ -39,11 +39,22 @@ const SEARCH = { content: "在百度搜索「你好」并核实结果页", statu
 
 /** First delivery: search done in the computer scene of the task's own work session. */
 async function delivered(f: Awaited<ReturnType<typeof fixture>>) {
+  (f.engine as any).chromeFor = async () => ({
+    execute: async () => ({
+      url: "https://www.baidu.com/s?wd=%E4%BD%A0%E5%A5%BD",
+      tabs: [{ tag: "T1", url: "https://www.baidu.com/s?wd=%E4%BD%A0%E5%A5%BD", title: "你好_百度搜索", active: true }],
+    }),
+  });
   let phase = 0;
-  f.engine.providers.chat = async (model) => {
+  f.engine.providers.chat = async (model, _sys, messages) => {
     if (phase++ === 0) return call("browser", "browser_agent", { task: "百度搜索你好" });
-    if (model.selection === "p/vision") return { role: "assistant", text: "已搜索你好，结果页首条为百度百科" };
-    return phase === 3 ? progress("p1", [SEARCH]) : complete("c1", "已搜索你好，结果页首条为百度百科");
+    if (model.selection === "p/vision") {
+      if (!messages.some((m) => m.role === "tool" && m.name === "browser_tabs")) {
+        return call("tabs", "browser_tabs", { action: "open", url: "https://www.baidu.com/s?wd=%E4%BD%A0%E5%A5%BD" });
+      }
+      return { role: "assistant", text: "已搜索你好，结果页首条为百度百科" };
+    }
+    return phase === 4 ? progress("p1", [SEARCH]) : complete("c1", "已搜索你好，结果页首条为百度百科");
   };
   const job = await f.segment(await f.add("在服务端浏览器百度搜索「你好」"));
   assert.equal(job.status, "done");

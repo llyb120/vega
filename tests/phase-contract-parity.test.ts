@@ -14,6 +14,7 @@ import {
   snapshotGitWorktree,
   specialistSystemPrompt,
   UI_POLISH_TOOLS,
+  UNMET_CHECK_LABELS,
   type BrowserPhaseEvidence,
   type CodePhaseEvidence,
   type UiPolishPhaseEvidence,
@@ -520,4 +521,71 @@ test("recordPhaseInBrief persists verificationStatus, unmetChecks, and ui_polish
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("evaluatePhaseVerification enforces honest unverified status on checkpointed & incomplete phases and clears lock-paused", () => {
+  assert.equal(UNMET_CHECK_LABELS.phase_checkpointed, "检查点未跑完");
+  assert.equal(UNMET_CHECK_LABELS.phase_incomplete, "阶段未完成");
+
+  const verifiedCodeEv: CodePhaseEvidence = {
+    filesChanged: ["/repo/a.ts"],
+    commands: [{ command: "npm test", exitCode: 0 }],
+    failedCommands: 0,
+    passedChecks: 1,
+  };
+  const verifiedBrowserEv: BrowserPhaseEvidence = {
+    visitedUrls: [{ url: "https://example.test/page" }],
+    tabs: [],
+    screenshots: [],
+    documentPaths: [],
+    errors: [],
+  };
+
+  // Omitted opts keeps exact legacy behavior
+  assert.deepEqual(evaluatePhaseVerification("code_agent", verifiedCodeEv), {
+    verificationStatus: "verified",
+    unmetChecks: [],
+  });
+
+  // checkpointed: true must NEVER return false-green "verified"
+  assert.deepEqual(
+    evaluatePhaseVerification("code_agent", verifiedCodeEv, { checkpointed: true, status: "completed" }),
+    { verificationStatus: "unverified", unmetChecks: ["phase_checkpointed"] },
+  );
+  assert.deepEqual(
+    evaluatePhaseVerification("browser_agent", verifiedBrowserEv, { checkpointed: true }),
+    { verificationStatus: "unverified", unmetChecks: ["phase_checkpointed"] },
+  );
+  // Combines missing evidence checks with phase_checkpointed
+  assert.deepEqual(
+    evaluatePhaseVerification(
+      "code_agent",
+      { filesChanged: ["/repo/a.ts"], commands: [], failedCommands: 0 },
+      { checkpointed: true, status: "completed" },
+    ),
+    { verificationStatus: "unverified", unmetChecks: ["no_check_command_after_edit", "phase_checkpointed"] },
+  );
+
+  // Incomplete statuses (blocked / error / interrupted_by_steer) must return unverified with phase_incomplete
+  for (const status of ["blocked", "error", "interrupted_by_steer"] as const) {
+    assert.deepEqual(
+      evaluatePhaseVerification("browser_agent", verifiedBrowserEv, { status }),
+      { verificationStatus: "unverified", unmetChecks: ["phase_incomplete"] },
+    );
+  }
+
+  // paused_for_lock & legacy queued return not_applicable (no false-green or false-unverified)
+  assert.deepEqual(
+    evaluatePhaseVerification("code_agent", verifiedCodeEv, { status: "paused_for_lock" }),
+    { verificationStatus: "not_applicable", unmetChecks: [] },
+  );
+  assert.deepEqual(
+    evaluatePhaseVerification("code_agent", verifiedCodeEv, { status: "queued" }),
+    { verificationStatus: "not_applicable", unmetChecks: [] },
+  );
+
+  const pausedNext = phaseReceiptNext("code_agent", "paused_for_lock", { phaseSession: "ps-1" });
+  assert.match(pausedNext, /已同步退出暂停/);
+  assert.match(pausedNext, /并未在后台运行/);
+  assert.match(pausedNext, /必须显式传 resumePhase="ps-1"/);
 });

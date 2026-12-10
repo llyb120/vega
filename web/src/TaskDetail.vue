@@ -14,10 +14,12 @@ import { formatRepeatLabel } from "../../shared/schedule-calendar";
 import {
   formatScheduleStatsSummary,
   isEnded,
+  isPartialDelivery,
   isRunningTask,
   isScheduleRun,
   isScheduleTemplate,
   planProgress,
+  planStepGateLabel,
   scheduleAuditActionLabel,
   scheduleAuditSourceLabel,
   scheduleRunStatusLabel,
@@ -506,6 +508,7 @@ async function runScheduleAction(action) {
     <header class="detail-head">
       <div class="detail-badges">
         <span :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
+        <span v-if="isPartialDelivery(task)" class="badge warn" title="该任务以部分交付方式完成，存在未覆盖或未验证项">部分交付</span>
         <span v-if="isTemplate && repeatRuleLabel" class="badge info"><Icon name="repeat" :size="12" />{{ repeatRuleLabel }}</span>
         <span v-if="task.execution" class="badge"><Icon :name="task.execution.localAgent || task.execution.localBrowser ? 'laptop' : 'server'" :size="12" />文件系统 {{ task.execution?.localAgent ? (task.execution.clientName || '已绑定设备') : (clients?.length ? '云端（可本机协同）' : '云端') }} · 浏览器 {{ task.execution?.localBrowser ? (task.execution.browserClientName || task.execution.clientName || '已绑定设备') : '云端' }}</span>
         <time class="detail-time">{{ formatBeijing(task.scheduleFiredAt || task.createdAt) }}</time>
@@ -698,7 +701,7 @@ async function runScheduleAction(action) {
       <h3>执行计划<span class="plan-count">{{ progress.done }}/{{ progress.total }}</span></h3>
       <div class="plan-bar" role="progressbar" :aria-valuenow="progress.percent" aria-valuemin="0" aria-valuemax="100" :aria-label="`任务进度 ${progress.percent}%`"><span :style="{ width: progress.percent + '%' }"></span></div>
       <ol class="plan">
-        <li v-for="(step, index) in task.plan" :key="index" :class="step.status"><span class="step-mark" :title="taskLabel(step.status)"><Icon v-if="stepIcon[step.status]" :name="stepIcon[step.status]" :size="12" /></span><span>{{ step.content }}</span></li>
+        <li v-for="(step, index) in task.plan" :key="index" :class="step.status"><span class="step-mark" :title="taskLabel(step.status)"><Icon v-if="stepIcon[step.status]" :name="stepIcon[step.status]" :size="12" /></span><span class="step-text">{{ step.content }}<span v-if="planStepGateLabel(step.gate)" class="step-gate">{{ planStepGateLabel(step.gate) }}</span></span></li>
       </ol>
     </section>
 
@@ -847,6 +850,8 @@ async function runScheduleAction(action) {
 .plan-bar span { display: block; height: 100%; border-radius: 2px; background: var(--accent); transition: width .3s; }
 .plan { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .plan li { display: flex; align-items: flex-start; gap: 10px; padding: 5px 0; color: var(--text-2); line-height: 1.5; }
+.step-text { flex: 1; min-width: 0; }
+.step-gate { display: inline-flex; align-items: center; margin-left: 6px; padding: 0 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 10.5px; font-weight: 500; line-height: 1.5; vertical-align: baseline; }
 .step-mark { display: grid; place-items: center; flex: none; width: 18px; height: 18px; margin-top: 1px; border: 1.5px solid var(--border-strong); border-radius: 50%; color: #fff; }
 .plan li.completed { color: var(--muted); }
 .plan li.completed .step-mark { border-color: var(--ok); background: var(--ok); }

@@ -309,6 +309,29 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
           }],
         };
       }
+      if (coordinatorTurns === 5) {
+        const prevComplete = messages.findLast((m) => m.role === "tool" && m.name === "task_complete");
+        const parsed = JSON.parse(prevComplete!.text!.replace(/^\[m\d+\]\s*/, ""));
+        assert.equal(parsed.code, "outline_review_required");
+        assert(Array.isArray(parsed.phaseAuditAnomalies) && parsed.phaseAuditAnomalies.length >= 1);
+        return {
+          role: "assistant",
+          calls: [{
+            id: "done-reviewed",
+            name: "task_complete",
+            arguments: {
+              summary: "全部完成",
+              evidence: "part1.ts 与 part2.ts 均已写入并核验",
+              deliverableRefs: [],
+              outlineReview: parsed.changedSteps.map((requirement: string) => ({
+                requirement,
+                status: "not_applicable",
+                evidence: "已在阶段边界确认未运行构建校验与模拟浏览说明。",
+              })),
+            },
+          }],
+        };
+      }
       throw Error(`unexpected coordinator turn ${coordinatorTurns}`);
     }
 
@@ -496,6 +519,27 @@ test("resumePhase rejects mismatched role/foreign session and legacy parent mess
         assert.equal(badTool?.error, true);
         badResumeErr = badTool?.text || "";
         return call("good-code", "code_agent", { task: "用 search_context 查父会话" });
+      }
+      const prevComplete = messages.findLast((m) => m.role === "tool" && m.name === "task_complete");
+      if (prevComplete && !prevComplete.error && prevComplete.text?.includes("outline_review_required")) {
+        const parsed = JSON.parse(prevComplete.text.replace(/^\[m\d+\]\s*/, ""));
+        return {
+          role: "assistant",
+          calls: [{
+            id: "done-reviewed",
+            name: "task_complete",
+            arguments: {
+              summary: "边界验证通过",
+              evidence: "ok",
+              deliverableRefs: [],
+              outlineReview: parsed.changedSteps.map((requirement: string) => ({
+                requirement,
+                status: "not_applicable",
+                evidence: "仅用于跨阶段标记测试，无需浏览器截图。",
+              })),
+            },
+          }],
+        };
       }
       return {
         role: "assistant",
@@ -725,6 +769,150 @@ test("inspectTaskContext supports Option B schedule templates (overview/brief/de
     assert.equal(migTx.value.delegatedFromTemplate, "tpl-99");
     assert(migTx.text.includes("检测到 api-gateway 出现 12 次 timeout"));
     assert(!migTx.text.includes("OLD_LEGACY_TRANSCRIPT_MARKER"));
+  } finally {
+    await store.close();
+  }
+});
+
+test("recordPhaseInBrief handles checkpointed resume merging, paused_for_lock verification clearing, and status rendering in buildPhaseContextBrief", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "vega-brief-ckpt-"));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const store = await Store.open(":memory:");
+  try {
+    const parent = await store.newSession({ cwd, title: "Checkpoint & Lock Test", scene: "lightweight" });
+
+    // 1. Checkpointed browser phase starts unverified(phase_checkpointed) and shows 状态=checkpointed in brief
+    await recordPhaseInBrief(store, parent.id, {
+      phaseSession: "br-ckpt-1",
+      role: "browser_agent",
+      seq: 10,
+      status: "completed",
+      checkpointed: true,
+      checkpointTrigger: "duration",
+      budgetStats: { elapsedMs: 1_200_000, effectiveTokens: 900_000, rawTotalTokens: 4_000_000, extensionsUsed: 1 },
+      task: "巡检多语言页面",
+      result: "已完成前半部分页面核对",
+      evidence: {
+        visitedUrls: [{ url: "https://app.test/en" }],
+        tabs: [],
+        screenshots: [{ url: "/api/files/s1.jpg" }],
+        documentPaths: [],
+        errors: [],
+      },
+    });
+    // 2. Lock-paused code phase omits/clears verificationStatus & unmetChecks even if stale verification passed
+    await recordPhaseInBrief(store, parent.id, {
+      phaseSession: "cd-lock-1",
+      role: "code_agent",
+      seq: 12,
+      status: "paused_for_lock",
+      verification: { verificationStatus: "unverified", unmetChecks: ["no_check_command_after_edit"] },
+      task: "修改配置文件",
+      result: "等待工作区写锁",
+      evidence: { filesChanged: ["/repo/cfg.ts"], commands: [], failedCommands: 0 },
+    });
+
+    let brief = await loadTaskBrief(store, parent.id);
+    assert.equal(brief.phases[0].checkpointed, true);
+    assert.equal(brief.phases[0].checkpointTrigger, "duration");
+    assert.deepEqual(brief.phases[0].budgetStats, {
+      elapsedMs: 1_200_000,
+      effectiveTokens: 900_000,
+      rawTotalTokens: 4_000_000,
+      extensionsUsed: 1,
+    });
+    assert.equal(brief.phases[0].verificationStatus, "unverified");
+    assert.deepEqual(brief.phases[0].unmetChecks, ["phase_checkpointed"]);
+
+    assert.equal(brief.phases[1].status, "paused_for_lock");
+    assert.equal(brief.phases[1].verificationStatus, undefined);
+    assert.equal(brief.phases[1].unmetChecks, undefined);
+
+    const renderedBeforeResume = await buildPhaseContextBrief(store, parent.id, {
+      currentPhaseSession: "other-stage",
+      role: "code_agent",
+    });
+    assert(renderedBeforeResume.includes("状态=checkpointed(duration)"));
+    assert(renderedBeforeResume.includes("状态=paused_for_lock"));
+
+    // 3. Resumed browser phase finishes cleanly -> clears checkpointed, merges evidence, re-evaluates to verified!
+    await recordPhaseInBrief(store, parent.id, {
+      phaseSession: "br-ckpt-1",
+      role: "browser_agent",
+      seq: 18,
+      status: "completed",
+      checkpointed: false,
+      budgetStats: { elapsedMs: 1_500_000, effectiveTokens: 1_100_000, rawTotalTokens: 5_200_000, extensionsUsed: 2 },
+      task: "完成剩余页面核对",
+      result: "全部页面已核对完成",
+      evidence: {
+        visitedUrls: [{ url: "https://app.test/zh" }],
+        tabs: [],
+        screenshots: [{ url: "/api/files/s2.jpg" }],
+        documentPaths: [],
+        errors: [],
+      },
+    });
+    // 4. Resumed code phase runs check command after prior edit -> merges filesChanged + passedChecks -> verified!
+    await recordPhaseInBrief(store, parent.id, {
+      phaseSession: "cd-lock-1",
+      role: "code_agent",
+      seq: 20,
+      status: "completed",
+      task: "续做并运行校验",
+      result: "全部测试通过",
+      evidence: { filesChanged: [], commands: [{ command: "npm test", exitCode: 0 }], failedCommands: 0, passedChecks: 1 },
+      codeLedger: { filesChanged: [{ path: "/repo/cfg.ts", edits: 1 }], passedChecks: ["npm test"], oomBlocked: [], failedChecks: [] },
+    });
+
+    brief = await loadTaskBrief(store, parent.id);
+    assert.equal(brief.phases[0].checkpointed, undefined);
+    assert.equal(brief.phases[0].checkpointTrigger, undefined);
+    assert.equal(brief.phases[0].verificationStatus, "verified");
+    assert.equal(brief.phases[0].unmetChecks, undefined);
+    assert.equal(brief.phases[0].visitedUrls?.length, 2);
+    assert.equal(brief.phases[0].screenshots?.length, 2);
+    assert.equal(brief.phases[0].budgetStats?.extensionsUsed, 2);
+
+    assert.equal(brief.phases[1].status, "completed");
+    assert.equal(brief.phases[1].verificationStatus, "verified");
+    assert.equal(brief.phases[1].unmetChecks, undefined);
+    assert.deepEqual(brief.phases[1].filesChanged, ["/repo/cfg.ts"]);
+    assert.deepEqual(brief.phases[1].passedChecks, ["npm test"]);
+
+    // 5. Resumed run that edits a NEW file with 0 fresh checks invalidates stale Run-1 passedChecks (no false-green "verified").
+    await recordPhaseInBrief(store, parent.id, {
+      phaseSession: "cd-lock-1",
+      role: "code_agent",
+      seq: 24,
+      status: "completed",
+      task: "再改一个文件但未跑校验",
+      result: "已改 extra.ts",
+      evidence: { filesChanged: ["/repo/extra.ts"], commands: [], failedCommands: 0 },
+      // Even if cumulative codeLedger still carries Run-1's old "npm test", Run-2 itself ran 0 checks after editing!
+      codeLedger: { filesChanged: [{ path: "/repo/cfg.ts", edits: 1 }, { path: "/repo/extra.ts", edits: 1 }], passedChecks: ["npm test"], oomBlocked: [], failedChecks: [] },
+    });
+    brief = await loadTaskBrief(store, parent.id);
+    assert.equal(brief.phases[1].verificationStatus, "unverified");
+    assert.deepEqual(brief.phases[1].unmetChecks, ["no_check_command_after_edit"]);
+    assert.equal(brief.phases[1].passedChecks, undefined);
+    assert.deepEqual(brief.phases[1].filesChanged, ["/repo/cfg.ts", "/repo/extra.ts"]);
+
+    // Subsequent test-only resume run promotes accumulated edits back to verified.
+    await recordPhaseInBrief(store, parent.id, {
+      phaseSession: "cd-lock-1",
+      role: "code_agent",
+      seq: 26,
+      status: "completed",
+      task: "补跑校验",
+      result: "校验通过",
+      evidence: { filesChanged: [], commands: [{ command: "npm test", exitCode: 0 }], failedCommands: 0, passedChecks: 1 },
+      codeLedger: { filesChanged: [{ path: "/repo/cfg.ts", edits: 1 }, { path: "/repo/extra.ts", edits: 1 }], passedChecks: ["npm test"], oomBlocked: [], failedChecks: [] },
+    });
+    brief = await loadTaskBrief(store, parent.id);
+    assert.equal(brief.phases[1].verificationStatus, "verified");
+    assert.equal(brief.phases[1].unmetChecks, undefined);
+    assert.deepEqual(brief.phases[1].passedChecks, ["npm test"]);
   } finally {
     await store.close();
   }

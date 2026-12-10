@@ -6,6 +6,7 @@ import {
   messageDiagnosticsLabel,
   phaseDiagnosticsSummary,
   phaseIndex,
+  phaseStatusLabel,
   phaseVerificationInfo,
   unmetCheckLabel,
   unmetCheckLabels,
@@ -15,6 +16,8 @@ test("unmetCheckLabel maps known verification codes to Chinese labels and falls 
   assert.equal(unmetCheckLabel("no_browser_or_ui_tool_used"), "未视觉验证");
   assert.equal(unmetCheckLabel("no_browser_evidence"), "未浏览器取证");
   assert.equal(unmetCheckLabel("no_check_command_after_edit"), "未运行校验");
+  assert.equal(unmetCheckLabel("phase_checkpointed"), "检查点未跑完");
+  assert.equal(unmetCheckLabel("phase_incomplete"), "阶段未完成");
   assert.equal(unmetCheckLabel("future_custom_check"), "future_custom_check");
   assert.equal(unmetCheckLabel("  "), "");
   assert.equal(unmetCheckLabel(null), "");
@@ -185,4 +188,34 @@ test("AgentPhaseDetails.vue renders verification badges, diagnostics pill, and a
   assert.match(src, /loading="lazy"/);
   assert.match(src, /decoding="async"/);
   assert.match(src, /:archive-base="archiveBase"/);
+  assert.match(src, /phaseStatusLabel/);
+  assert.match(src, /resumedBySeq/);
+  assert.match(src, /phase\.checkpointed/);
+});
+
+test("phaseStatusLabel and phaseVerificationInfo render paused_for_lock, resumedBySeq, and checkpoint/incomplete badges", () => {
+  assert.equal(phaseStatusLabel({ status: "paused_for_lock" }), "锁暂停");
+  assert.equal(phaseStatusLabel({ status: "queued" }), "锁暂停");
+  assert.equal(phaseStatusLabel({ status: "paused_for_lock", resumedBySeq: 14 }), "已暂停→已续做");
+  assert.equal(phaseStatusLabel({ status: "queued", resumedBySeq: 18 }), "已暂停→已续做");
+  assert.equal(phaseStatusLabel({ status: "returned" }), "已交回");
+
+  assert.equal(
+    phaseVerificationInfo({ status: "paused_for_lock", verificationStatus: "unverified", unmetChecks: ["phase_incomplete"] }),
+    null,
+  );
+  const ckptInfo = phaseVerificationInfo({
+    status: "returned",
+    verificationStatus: "unverified",
+    unmetChecks: ["phase_checkpointed"],
+  });
+  assert.equal(ckptInfo?.tone, "warn");
+  assert.equal(ckptInfo?.label, "检查点未跑完");
+
+  const incInfo = phaseVerificationInfo({
+    status: "blocked",
+    verificationStatus: "unverified",
+    unmetChecks: ["phase_incomplete"],
+  });
+  assert.equal(incInfo?.label, "阶段未完成");
 });

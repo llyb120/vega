@@ -12,6 +12,7 @@ import { existsSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import { CHAIN_TMP_DIR, cloudFor, isChainWorkspace, isCloudContainerRoot, type CloudRuntime } from "./cloud";
 import { join, resolve, dirname, extname, win32, posix } from "node:path";
+import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
@@ -21,7 +22,9 @@ import {
   inspectDangerousGitCommand,
   inspectGitSyncOperations,
   extractGitSshCommand,
+  isMutatingGitCommand,
   isReadOnlyShellProbe,
+  parseShellSegmentsForWriteCheck,
   type GitSyncOp,
 } from "./shell-policy";
 import {
@@ -125,7 +128,7 @@ import { redactMessageForViewer } from "./user-config";
 import { omitPlaceholders } from "./tool-args";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
-import type { TaskGroup } from "./employee";
+import { activeBlockingGate, type TaskGroup } from "./employee";
 import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, chromeRules, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
@@ -160,6 +163,116 @@ const AGENT_CHILD_READONLY_ACTIONS = new Set([
   "vault_list",
   "vault_get",
 ]);
+
+function normalizeGatePath(raw: string, windows: boolean): string {
+  const cleaned = raw.replaceAll("\\", "/").replace(/\/+$/, "");
+  return windows ? cleaned.toLowerCase() : cleaned;
+}
+
+function isInsideGateDir(target: string, dir: string): boolean {
+  if (!dir) return false;
+  return target === dir || target.startsWith(dir + "/");
+}
+
+/**
+ * True when `targetPath` targets explicit temporary scratch space (`<cwd>/.tmp/...` or an external temp dir
+ * outside the active task workspace `cwd`), so plan-gate steps writing temp payloads are never self-blocked
+ * while repo/workspace writes remain strictly gated (even in tests whose `cwd` lives under `os.tmpdir()`).
+ */
+export function isPlanGateScratchPath(
+  targetPath: string,
+  cwd: string | undefined,
+  windows: boolean,
+  extraTmpDirs: readonly string[] = [],
+): boolean {
+  if (typeof targetPath !== "string" || !targetPath.trim()) return false;
+  const pathApi = windows ? win32 : posix;
+  const resolvedTarget = normalizeGatePath(pathApi.resolve(cwd || ".", targetPath), windows);
+  const normCwd = cwd ? normalizeGatePath(pathApi.resolve(cwd), windows) : "";
+  if (normCwd) {
+    const chainTmp = normalizeGatePath(pathApi.resolve(normCwd, CHAIN_TMP_DIR), windows);
+    if (isInsideGateDir(resolvedTarget, chainTmp)) return true;
+    if (isInsideGateDir(resolvedTarget, normCwd)) return false;
+  }
+  const tmpCandidates = [
+    "/tmp",
+    "/var/tmp",
+    tmpdir(),
+    process.env.TMPDIR,
+    process.env.TEMP,
+    process.env.TMP,
+    ...extraTmpDirs,
+  ];
+  for (const rawTmp of tmpCandidates) {
+    if (typeof rawTmp !== "string" || !rawTmp.trim()) continue;
+    const normTmp = normalizeGatePath(pathApi.resolve(rawTmp), windows);
+    if (normTmp && normTmp !== "/" && isInsideGateDir(resolvedTarget, normTmp)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findGitSubcommand(args: readonly string[]): string | undefined {
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === "-C" || a === "-c" || a === "--git-dir" || a === "--work-tree" || a === "--namespace") {
+      i += 2;
+      continue;
+    }
+    if (
+      (a.startsWith("-C") && a.length > 2) ||
+      (a.startsWith("-c") && a.length > 2) ||
+      a.startsWith("--git-dir=") ||
+      a.startsWith("--work-tree=") ||
+      a.startsWith("--namespace=") ||
+      a === "--no-pager" ||
+      a === "-P" ||
+      a === "--no-optional-locks" ||
+      a === "--bare"
+    ) {
+      i++;
+      continue;
+    }
+    if (a.startsWith("-")) return undefined;
+    return a.toLowerCase();
+  }
+  return undefined;
+}
+
+/**
+ * True when a bash command performs a repo/branch-mutating Git operation (checkout/switch/worktree/commit/push/
+ * merge/rebase/cherry-pick/reset/add/apply/stash/pull/etc.) while allowing read-only Git probes and pure `git fetch`.
+ */
+export function isGitRepoMutatingForPlanGate(command: string, windows: boolean): boolean {
+  if (!isMutatingGitCommand(command, { windows })) return false;
+  const segments = parseShellSegmentsForWriteCheck(command, { windows });
+  if (!segments) return true;
+  const quotePosix = (tok: string) => `'${tok.replace(/'/g, `'\\''`)}'`;
+  for (const seg of segments) {
+    let i = 0;
+    while (i < seg.length) {
+      const raw = seg[i];
+      const low = raw.toLowerCase();
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw) || ["do", "then", "else", "elif", "!", "if", "while", "until", "{", "nohup", "time", "command", "env"].includes(low)) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    const tokens = seg.slice(i);
+    if (!tokens.length) continue;
+    const base = tokens[0].toLowerCase().replace(/^.*[/\\]/, "");
+    if (base !== "git" && base !== "git.exe") continue;
+    const gitArgs = tokens.slice(1);
+    const sub = findGitSubcommand(gitArgs);
+    if (sub === "fetch") continue;
+    const rebuilt = `git ${gitArgs.map(quotePosix).join(" ")}`;
+    if (isMutatingGitCommand(rebuilt, { windows: false })) return true;
+  }
+  return false;
+}
 
 function parseSleepSegmentSeconds(segment: string): number | undefined {
   const s = segment.trim();
@@ -1171,6 +1284,15 @@ export class Tools {
               resumePhase: resumePhaseProp,
               contextRefs: contextRefsProp,
               ...EXECUTION_TARGET_PROPS,
+              ...(name === "code_agent"
+                ? {
+                    readOnly: {
+                      type: "boolean",
+                      description:
+                        "可选：true 表示本阶段仅执行只读代码调研/审查/定位（子阶段不开放 write/edit/bash，仅保留 read/polaris/workspace_probe/mcp/上下文工具），即使当前计划存在未关闭门禁也不会被阻塞。",
+                    },
+                  }
+                : {}),
               ...(name !== "browser_agent"
                 ? {
                     cwd: {
@@ -1310,7 +1432,17 @@ export class Tools {
           return taskNotRunningOutcome(e.taskStatus);
         throw e;
       }
-      if (!claimed) return { stop: true, error: true, value: { status: "queued", next: "等待工作区，CLI 尚未执行" } };
+      if (!claimed) {
+        return {
+          stop: true,
+          error: true,
+          value: {
+            status: "paused_for_lock",
+            autoResumesPhase: false,
+            next: "工作区写入锁被其他任务占用，外部编码 CLI 已同步退出暂停、并未在后台执行；父任务等待锁释放唤醒后请显式重新调用 code_agent 继续。",
+          },
+        };
+      }
     }
     this.signal.throwIfAborted();
     const args = { command, timeout: 600 };
@@ -1656,7 +1788,17 @@ export class Tools {
       && this.session.employeeId
       && this.session.taskId
       && (await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId))?.workspaceWait;
-    if (waiting) return { value: { status: "queued", reason: "同任务其他写入操作正等待工作区锁，任务已暂停，本步未执行；资源释放后自动续做。" }, error: true, stop: true };
+    if (waiting) {
+      return {
+        value: {
+          status: "paused_for_lock",
+          autoResumesPhase: false,
+          reason: "同任务其他写入操作正等待工作区锁，本步已同步暂停未执行（当前不在后台运行）；父任务等待锁释放唤醒后需显式续做。",
+        },
+        error: true,
+        stop: true,
+      };
+    }
     if (internal) {
       const result = internal.tool === "chrome" ? await this.chrome(a) : await this.employee(internal, call.name, rest);
       if (result.secret && a.action === "vault_get") {
@@ -1972,6 +2114,50 @@ export class Tools {
       resolvedEndpoint = await this.resolveEndpoint(a, a.path);
       this.absolutePath(a.path, resolvedEndpoint.windows);
     }
+    if (this.session.employeeId && this.session.taskId && typeof this.engine.employeeFor === "function") {
+      let planGateToolLabel: string | undefined;
+      if (call.name === "edit") {
+        const cloudTmp = !resolvedEndpoint?.agent && resolvedEndpoint?.cloud && typeof resolvedEndpoint.cloud.identity === "function"
+          ? (await resolvedEndpoint.cloud.identity().catch(() => undefined))?.tmp
+          : undefined;
+        if (!isPlanGateScratchPath(a.path, resolvedEndpoint?.cwd || this.session.cwd, !!resolvedEndpoint?.windows, cloudTmp ? [cloudTmp] : [])) {
+          planGateToolLabel = `edit(${a.path})`;
+        }
+      } else if (call.name === "write" && a.path !== "sqlite:config") {
+        const cloudTmp = !resolvedEndpoint?.agent && resolvedEndpoint?.cloud && typeof resolvedEndpoint.cloud.identity === "function"
+          ? (await resolvedEndpoint.cloud.identity().catch(() => undefined))?.tmp
+          : undefined;
+        if (!isPlanGateScratchPath(a.path, resolvedEndpoint?.cwd || this.session.cwd, !!resolvedEndpoint?.windows, cloudTmp ? [cloudTmp] : [])) {
+          planGateToolLabel = `write(${a.path})`;
+        }
+      } else if (call.name === "bash" && isGitRepoMutatingForPlanGate(String(a.command || ""), !!resolvedEndpoint?.windows)) {
+        planGateToolLabel = `bash(${clip(String(a.command || "").trim(), 120)})`;
+      }
+      if (planGateToolLabel) {
+        const emp = await this.engine.employeeFor(this.session).catch(() => undefined);
+        const task = emp ? await emp.findTask(this.session.taskId).catch(() => undefined) : undefined;
+        const gate = activeBlockingGate(task);
+        if (gate) {
+          const gateKindLabel = gate.gate === "user_confirm" ? "用户确认" : "外部等待";
+          const reason = `当前计划第 ${gate.step} 步为未关闭的${gateKindLabel}门禁（${gate.content}），且后续步骤 [${gate.downstreamSteps.join(", ")}] 依赖该门禁，禁止在门禁关闭前执行仓库/分支写入操作（${planGateToolLabel}）。`;
+          const next = gate.gate === "external_wait"
+            ? `请先完成第 ${gate.step} 步外部等待门禁（可调用 task_wait(forStep=${gate.step}, ...) 挂起等待，或在收到外部回应并通过只读/外部工具核查后用 task_progress 标为 completed；若该条件未触发则标为 cancelled）。只读探测、外部 CLI/HTTP/MCP 及 $TMPDIR 临时文件不受阻塞。`
+            : `请先调用 task_ask_user 或 task_request_approval 完成第 ${gate.step} 步用户确认门禁，收到确认后再用 task_progress 关闭门禁并继续写入操作。`;
+          return {
+            error: true,
+            value: {
+              code: "plan_gate_blocked",
+              gateStep: gate.step,
+              gateType: gate.gate,
+              gateContent: gate.content,
+              downstreamSteps: gate.downstreamSteps,
+              reason,
+              next,
+            },
+          };
+        }
+      }
+    }
     const needsWorkspaceLock = ["write", "edit"].includes(call.name) || (call.name === "bash" && !isReadOnlyShellProbe(a.command, { windows: resolvedEndpoint!.windows }));
     if (needsWorkspaceLock && this.session.employeeId && this.session.taskId) {
       const employee = await this.engine.employeeFor(this.session);
@@ -1990,7 +2176,18 @@ export class Tools {
           return taskNotRunningOutcome(e.taskStatus);
         throw e;
       }
-      if (!claimed) return { value: { status: "queued", reason: (await employee.findTask(this.session.taskId))?.queueReason || "工作区写入占用，任务已暂停，本步未执行。", next: "System resumes the same task after the workspace is released; recheck current files before continuing, never replay completed operations." }, error: true, stop: true };
+      if (!claimed) {
+        return {
+          value: {
+            status: "paused_for_lock",
+            autoResumesPhase: false,
+            reason: (await employee.findTask(this.session.taskId))?.queueReason || "工作区写入锁被占用，本步已同步退出暂停且未执行。",
+            next: "Workspace write lock is held by another task; this step exited synchronously without executing and is NOT running in the background. When the parent task resumes after lock release, recheck current files and explicitly continue (or call resumePhase) without replaying completed operations.",
+          },
+          error: true,
+          stop: true,
+        };
+      }
       this.signal.throwIfAborted();
     }
     if (["write", "edit"].includes(call.name)) {
@@ -2366,7 +2563,7 @@ export class Tools {
         "子代理会话（spawn_agent）仅允许只读查询任务状态、记忆或密码本，禁止修改任务状态、改期、等待或派发新任务；请将核查结果汇报父会话处理。",
       );
     }
-    this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
+    this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId ? await this.engine.store.lastMessage(this.session.id, "user") : undefined;
     const taskLink = async (id: string, replace = false, existing = false) => {

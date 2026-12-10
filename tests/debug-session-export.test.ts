@@ -269,6 +269,84 @@ test("PhaseIndexTracker matches web phaseIndex() across modern, parallel, and le
   assert.deepEqual(tracker.finish(), phaseIndex(messages));
 });
 
+test("PhaseIndexTracker and phaseIndex() share exact parity for paused_for_lock, legacy queued, resumedBySeq, checkpointed, and budgetStats", () => {
+  const messages: any[] = [
+    { seq: 1, role: "user", text: "run phases" },
+    { seq: 2, role: "assistant", calls: [{ id: "p1", name: "code_agent", arguments: { task: "edit a.ts" } }] },
+    {
+      seq: 3,
+      role: "tool",
+      agentPhase: { seq: 2, name: "code_agent" },
+      name: "code_agent",
+      callId: "p1",
+      text: JSON.stringify({
+        status: "paused_for_lock",
+        executor: "model/p/code",
+        phaseSession: "stage-lock-1",
+        verificationStatus: "unverified",
+        unmetChecks: ["no_check_command_after_edit"],
+      }),
+    },
+    { seq: 4, role: "assistant", calls: [{ id: "p2", name: "code_agent", arguments: { task: "resume edit a.ts", resumePhase: "stage-lock-1" } }] },
+    {
+      seq: 5,
+      role: "tool",
+      agentPhase: { seq: 4, name: "code_agent" },
+      name: "code_agent",
+      callId: "p2",
+      text: JSON.stringify({
+        status: "completed",
+        executor: "model/p/code",
+        phaseSession: "stage-lock-1",
+        checkpointed: true,
+        checkpointTrigger: "tokens",
+        budgetStats: { elapsedMs: 600_000, effectiveTokens: 1_550_000, rawTotalTokens: 6_200_000, extensionsUsed: 1 },
+        verificationStatus: "unverified",
+        unmetChecks: ["phase_checkpointed"],
+        result: "checkpointed progress",
+      }),
+    },
+    { seq: 6, role: "assistant", calls: [{ id: "q1", name: "code_agent", arguments: { task: "legacy queued" } }] },
+    {
+      seq: 7,
+      role: "tool",
+      agentPhase: { seq: 6, name: "code_agent" },
+      name: "code_agent",
+      callId: "q1",
+      error: true,
+      text: JSON.stringify({ status: "queued", executor: "model/p/code", phaseSession: "stage-legacy-q" }),
+    },
+    // In-flight resume referencing legacy queued phaseSession via call.arguments.resumePhase (no tool receipt yet)
+    { seq: 8, role: "assistant", calls: [{ id: "q2", name: "code_agent", arguments: { task: "resume queued", resumePhase: "stage-legacy-q" } }] },
+  ];
+
+  const tracker = new PhaseIndexTracker();
+  for (const m of messages) tracker.push(m, m.seq);
+  const exported = tracker.finish();
+  const web = phaseIndex(messages);
+  assert.deepEqual(exported, web);
+
+  assert.equal(exported[0].status, "paused_for_lock");
+  assert.equal(exported[0].resumedBySeq, 4);
+  assert.equal(exported[0].verificationStatus, undefined);
+  assert.equal(exported[0].unmetChecks, undefined);
+
+  assert.equal(exported[1].status, "returned");
+  assert.equal(exported[1].checkpointed, true);
+  assert.equal(exported[1].checkpointTrigger, "tokens");
+  assert.deepEqual(exported[1].budgetStats, {
+    elapsedMs: 600_000,
+    effectiveTokens: 1_550_000,
+    rawTotalTokens: 6_200_000,
+    extensionsUsed: 1,
+  });
+  assert.deepEqual(exported[1].unmetChecks, ["phase_checkpointed"]);
+
+  assert.equal(exported[2].status, "queued");
+  assert.equal(exported[2].resumedBySeq, 8);
+  assert.equal(exported[3].status, "unconfirmed");
+});
+
 test("server streaming export emits complete compatible JSON with child phaseTranscripts, gzip, and sub-second TTFB", async (t) => {
   const store = await Store.open(":memory:");
   t.after(async () => await store.close());

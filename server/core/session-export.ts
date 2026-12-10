@@ -25,7 +25,7 @@ type LightMessage = {
   name?: string;
   phaseReturned?: boolean;
   error?: boolean;
-  calls?: { id: string; name: string; task?: unknown }[];
+  calls?: { id: string; name: string; task?: unknown; resumePhase?: string }[];
 };
 
 type PhaseEntry = {
@@ -36,6 +36,10 @@ type PhaseEntry = {
   status: string;
   executor?: unknown;
   phaseSession?: string;
+  resumedBySeq?: number;
+  checkpointed?: boolean;
+  checkpointTrigger?: string;
+  budgetStats?: Record<string, unknown>;
   evidence?: Record<string, unknown>;
   verificationStatus?: string;
   unmetChecks?: string[];
@@ -64,7 +68,14 @@ function toLightMessage(m: Message, seq: number): LightMessage {
     ? m.calls.map((c) => ({
         id: c.id,
         name: c.name,
-        ...(PHASE_SCENES.has(c.name) ? { task: c.arguments?.task } : {}),
+        ...(PHASE_SCENES.has(c.name)
+          ? {
+              task: c.arguments?.task,
+              ...(typeof c.arguments?.resumePhase === "string" && c.arguments.resumePhase.trim()
+                ? { resumePhase: c.arguments.resumePhase.trim() }
+                : {}),
+            }
+          : {}),
       }))
     : undefined;
   return {
@@ -90,6 +101,7 @@ function toLightMessage(m: Message, seq: number): LightMessage {
 export class PhaseIndexTracker {
   private phases = new Map<string, PhaseEntry>();
   private pending = new Map<string, PhaseEntry>();
+  private resumeTargets = new WeakMap<PhaseEntry, string>();
   private legacy?: PhaseEntry;
   private buffered?: LightMessage;
 
@@ -124,7 +136,26 @@ export class PhaseIndexTracker {
       this.process(this.buffered, undefined);
       this.buffered = undefined;
     }
-    return [...this.phases.values()];
+    const ordered = [...this.phases.values()];
+    const pendingPausedBySession = new Map<string, PhaseEntry[]>();
+    for (const entry of ordered) {
+      const targetSession = entry.phaseSession || this.resumeTargets.get(entry);
+      if (targetSession) {
+        const pausedList = pendingPausedBySession.get(targetSession);
+        if (pausedList?.length) {
+          for (const paused of pausedList) {
+            if (paused !== entry) paused.resumedBySeq = entry.seq;
+          }
+          pendingPausedBySession.delete(targetSession);
+        }
+      }
+      if ((entry.status === "paused_for_lock" || entry.status === "queued") && entry.phaseSession) {
+        const list = pendingPausedBySession.get(entry.phaseSession) || [];
+        list.push(entry);
+        pendingPausedBySession.set(entry.phaseSession, list);
+      }
+    }
+    return ordered;
   }
 
   private process(m: LightMessage, next: LightMessage | undefined) {
@@ -139,6 +170,7 @@ export class PhaseIndexTracker {
         const p = this.phaseFor(m.seq, call.name, multi ? call.id : undefined);
         p.callId = call.id;
         p.task = call.task;
+        if (call.resumePhase) this.resumeTargets.set(p, call.resumePhase);
         p.messageSeqs.push(m.seq);
         this.pending.set(call.id, p);
       }
@@ -178,9 +210,21 @@ export class PhaseIndexTracker {
       const receipt = parseJsonSafe(m.text);
       p.executor = receipt?.executor;
       if (typeof receipt?.phaseSession === "string") p.phaseSession = receipt.phaseSession;
+      if (receipt?.checkpointed === true) p.checkpointed = true;
+      const checkpointTrigger =
+        typeof receipt?.checkpointTrigger === "string" && receipt.checkpointTrigger
+          ? receipt.checkpointTrigger
+          : typeof receipt?.checkpoint?.trigger === "string" && receipt.checkpoint.trigger
+            ? receipt.checkpoint.trigger
+            : undefined;
+      if (checkpointTrigger) p.checkpointTrigger = checkpointTrigger;
+      if (receipt?.budgetStats && typeof receipt.budgetStats === "object" && !Array.isArray(receipt.budgetStats)) {
+        p.budgetStats = receipt.budgetStats;
+      }
       if (receipt?.evidence && typeof receipt.evidence === "object") p.evidence = receipt.evidence;
-      if (typeof receipt?.verificationStatus === "string") p.verificationStatus = receipt.verificationStatus;
-      if (Array.isArray(receipt?.unmetChecks)) {
+      const isLockPaused = receipt?.status === "paused_for_lock" || receipt?.status === "queued";
+      if (!isLockPaused && typeof receipt?.verificationStatus === "string") p.verificationStatus = receipt.verificationStatus;
+      if (!isLockPaused && Array.isArray(receipt?.unmetChecks)) {
         const unmet = receipt.unmetChecks.filter((item: unknown): item is string => typeof item === "string" && item.length > 0);
         if (unmet.length) p.unmetChecks = unmet;
       }
@@ -192,7 +236,15 @@ export class PhaseIndexTracker {
         p.resultArchivePath = receipt.resultArchivePath;
       }
       if (typeof receipt?.result === "string") p.resultSeq = m.seq;
-      if (m.error) p.status = receipt?.status === "queued" ? "queued" : "error";
+      if (receipt?.status === "paused_for_lock") {
+        p.status = "paused_for_lock";
+        delete p.verificationStatus;
+        delete p.unmetChecks;
+      } else if (receipt?.status === "queued") {
+        p.status = "queued";
+        delete p.verificationStatus;
+        delete p.unmetChecks;
+      } else if (m.error) p.status = "error";
       else if (receipt?.status === "blocked") p.status = "blocked";
       else if (receipt?.status === "interrupted_by_steer") p.status = "interrupted";
       else if (receipt?.executor) p.status = "returned";

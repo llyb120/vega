@@ -4,7 +4,16 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { buildMcpConfig, extractMcpEntries, validateMcpServer } from "../shared/mcp-config";
 import { catalogContextModels, modelContext, serializeContextRules } from "../shared/context-rules";
-import { maskedConfig, mergeSecrets } from "../server/core/config";
+import {
+  DEFAULT_PHASE_BUDGET,
+  maskedConfig,
+  mergeSecrets,
+  normalizePhaseBudgets,
+  resolvePhaseBudget,
+  validateConfig,
+  validatePhaseBudgets,
+  type Config,
+} from "../server/core/config";
 import { Vault } from "../server/core/vault";
 import { Store } from "../server/core/store";
 
@@ -284,4 +293,77 @@ test("vault adds multiple entries and edits only the chosen one without exposing
     vaultFunction("reset", { form, blank: () => ({ type: "login", name: "", condition: "", content: "", scope: "all", employees: [] }) })();
     assert.equal((form.value as any).id, undefined);
   } finally { await store.close(); }
+});
+
+test("phaseBudgets resolves defaults, top-level, and per-role overrides and preserves config across validation/masking", () => {
+  // 1. Defaults when omitted or null
+  assert.deepEqual(resolvePhaseBudget(undefined, "code_agent"), DEFAULT_PHASE_BUDGET);
+  assert.equal(DEFAULT_PHASE_BUDGET.checkpointDurationMs, 20 * 60_000);
+  assert.equal(DEFAULT_PHASE_BUDGET.checkpointEffectiveTokens, 1_500_000);
+  assert.equal(DEFAULT_PHASE_BUDGET.uncachedCheckpointTokens, 3_500_000);
+  assert.equal(DEFAULT_PHASE_BUDGET.extendDurationMs, 10 * 60_000);
+  assert.equal(DEFAULT_PHASE_BUDGET.extendEffectiveTokens, 1_000_000);
+  assert.equal(DEFAULT_PHASE_BUDGET.maxExtensions, 0);
+  assert.equal(DEFAULT_PHASE_BUDGET.stagnantEffectiveTokens, 250_000);
+  assert.equal(DEFAULT_PHASE_BUDGET.minHealthyMilestoneRate, 0.25);
+  assert.equal(DEFAULT_PHASE_BUDGET.minStallMilestoneRate, 0.15);
+  assert.equal(DEFAULT_PHASE_BUDGET.cacheReadWeight, 0.1);
+
+  // 2. Top-level overrides + per-role overrides merge in precedence order
+  const cfg: Config = {
+    model: "",
+    provider: {},
+    phaseBudgets: {
+      checkpointDurationMs: 25 * 60_000,
+      checkpointEffectiveTokens: 2_000_000,
+      maxExtensions: 0,
+      cacheReadWeight: 0.15,
+      roles: {
+        browser_agent: {
+          checkpointEffectiveTokens: 1_200_000,
+          maxExtensions: 3,
+          minHealthyMilestoneRate: 0.3,
+        },
+        ui_polish_agent: {
+          extendDurationMs: 15 * 60_000,
+        },
+      },
+    },
+  };
+  assert.doesNotThrow(() => validateConfig(cfg));
+  const codeBudget = resolvePhaseBudget(cfg, "code_agent");
+  assert.equal(codeBudget.checkpointDurationMs, 25 * 60_000);
+  assert.equal(codeBudget.checkpointEffectiveTokens, 2_000_000);
+  assert.equal(codeBudget.cacheReadWeight, 0.15);
+  assert.equal(codeBudget.maxExtensions, 0);
+
+  const browserBudget = resolvePhaseBudget(cfg, "browser_agent");
+  assert.equal(browserBudget.checkpointDurationMs, 25 * 60_000);
+  assert.equal(browserBudget.checkpointEffectiveTokens, 1_200_000);
+  assert.equal(browserBudget.maxExtensions, 3);
+  assert.equal(browserBudget.minHealthyMilestoneRate, 0.3);
+  assert.equal(browserBudget.cacheReadWeight, 0.15);
+
+  const uiBudget = resolvePhaseBudget(cfg, "ui_polish_agent");
+  assert.equal(uiBudget.extendDurationMs, 15 * 60_000);
+  assert.equal(uiBudget.checkpointEffectiveTokens, 2_000_000);
+
+  // 3. Config masking, secret merging, and normalization preserve phaseBudgets cleanly
+  const masked = maskedConfig(cfg);
+  assert.deepEqual(masked.phaseBudgets, cfg.phaseBudgets);
+  mergeSecrets(masked, cfg);
+  assert.deepEqual(masked.phaseBudgets, cfg.phaseBudgets);
+  assert.deepEqual(normalizePhaseBudgets(cfg.phaseBudgets), cfg.phaseBudgets);
+  assert.equal(normalizePhaseBudgets({}), undefined);
+
+  // 4. Invalid values fail validatePhaseBudgets and safely fall back in resolvePhaseBudget
+  assert.throws(() => validatePhaseBudgets({ checkpointDurationMs: -1 }), /non-negative/);
+  assert.throws(() => validatePhaseBudgets({ maxExtensions: 1.5 }), /non-negative integer/);
+  assert.throws(() => validatePhaseBudgets({ cacheReadWeight: 1.5 }), /between 0 and 1/);
+  assert.throws(() => validatePhaseBudgets({ roles: { unknown_role: {} } }), /Invalid phaseBudgets role/);
+  const fallback = resolvePhaseBudget(
+    { phaseBudgets: { checkpointDurationMs: -10, cacheReadWeight: 2, maxExtensions: -1 } as any },
+    "code_agent",
+  );
+  assert.deepEqual(fallback, DEFAULT_PHASE_BUDGET);
 });

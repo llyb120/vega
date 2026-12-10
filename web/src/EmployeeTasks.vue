@@ -7,6 +7,7 @@ import { formatRepeatLabel } from "../../shared/schedule-calendar";
 import {
   formatScheduleStatsSummary,
   isEnded,
+  isPartialDelivery,
   isRunningTask,
   isScheduleRun,
   isScheduleTemplate,
@@ -443,7 +444,7 @@ onBeforeUnmount(() => {
               <span class="task-main">
                 <span v-if="isScheduleRun(group.task)" class="schedule-run-pill"><Icon name="repeat" :size="11" />定时 #{{ group.task.runSeq || '?' }}<template v-if="group.task.templateTitle"> · {{ group.task.templateTitle }}</template></span>
                 <strong>{{ taskDisplayTitle(group.task) }}</strong>
-                <span class="task-meta"><span :class="['status-text', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task.status)]">{{ isScheduleRun(group.task) ? scheduleRunStatusLabel(group.task) : taskLabel(group.task.status) }}</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time></span>
+                <span class="task-meta"><span :class="['status-text', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task.status)]">{{ isScheduleRun(group.task) ? scheduleRunStatusLabel(group.task) : taskLabel(group.task.status) }}</span><span v-if="isPartialDelivery(group.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time></span>
                 <span v-if="needsAttention(group.task.status)" class="task-ask"><span class="clamp">{{ group.task.status === 'approval' ? group.task.approval : group.task.waiting }}</span></span>
                 <span v-else-if="group.task.progress?.length" class="task-note">{{ group.task.progress.at(-1).text }}</span>
               </span>
@@ -522,7 +523,7 @@ onBeforeUnmount(() => {
                       <span v-if="edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                       <strong>{{ taskDisplayTitle(node.task) || node.task.text }}</strong>
                     </span>
-                    <span class="task-meta"><span :class="['status-text', taskTone(node.task.status)]">{{ taskLabel(node.task.status) }}</span><span>{{ location(node.task) }}</span><time>{{ shortTime(node.task.createdAt) }}</time></span>
+                    <span class="task-meta"><span :class="['status-text', taskTone(node.task.status)]">{{ taskLabel(node.task.status) }}</span><span v-if="isPartialDelivery(node.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(node.task) }}</span><time>{{ shortTime(node.task.createdAt) }}</time></span>
                   </span>
                 </button>
                 <span v-else class="chain-missing-node">已删除的前置任务</span>
@@ -595,6 +596,7 @@ onBeforeUnmount(() => {
 .status-text.warn { color: var(--warn); }
 .status-text.ok { color: var(--ok); }
 .status-text.danger { color: var(--danger); }
+.partial-delivery-pill { padding: 0 5px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); font-size: 10.5px; font-weight: 600; }
 .task-ask .clamp, .task-note { display: -webkit-box; overflow: hidden; font-size: 12px; line-height: 1.5; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .task-ask { margin-top: 2px; padding: 4px 8px; border-radius: var(--r-sm); background: var(--warn-soft); color: var(--warn); }
 .task-note { color: var(--text-2); }

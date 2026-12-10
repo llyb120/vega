@@ -7,7 +7,7 @@ import { LocalAgents, LocalAgentUnavailable, localCwdExists } from "./local-agen
 import { TaskHandoffs, type HandoffRecord } from "./handoffs";
 import { dropEmployeeExternalMcp } from "./external-mcp";
 import { builtinCommand, expandBuiltin } from "./builtins";
-import { externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
+import { externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
 import { effectiveWorkPrinciples, getWorkPrinciples, migrateWorkPrinciples } from "./work-principles";
 import { repairOrphanedGroupTasks } from "./group-task-repair";
 import { validateContextRules } from "../../shared/context-rules";
@@ -23,10 +23,10 @@ import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
 import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, FROZEN_SYSTEM_VERSION, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, dynamicAnchor, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
-import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type PhaseRole, type PhaseVerification } from "./agent-phase";
+import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
-import { buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND } from "./phase-context";
+import { buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
 import { isMutatingGitCommand, isReadOnlyShellProbe } from "./shell-policy";
 import { SUBAGENT_GUIDE, CHILD_DYNAMIC_TAIL, isAgentTool, formatAgentHandoff, inheritView, withoutOpenTail, reserveAgent, beginAgent, finishAgent, interruptAgent, cancelSessionAgents, resumeSessionAgents, takeReadyAgents, hasPendingAgents, awaitPendingAgents, waitUntilAgentReady, backgroundAgentResult, runningAgents, type AgentChild } from "./spawn-agent";
 import { BASH_YIELD_SECS, awaitAnyPendingBash, awaitPendingBash, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, pendingBashFinished, setBashSessionActiveCheck, takeFinishedBashAll, waitBashReady } from "./bash-jobs";
@@ -87,7 +87,7 @@ import { mcpSessionKey, Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
-import { Employee, formatMemoriesForPrompt, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
+import { Employee, activeBlockingGate, formatMemoriesForPrompt, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
 import { isAutoCleanableUnverified, memoryScore, migrateMemories, pruneMemories, recallMemories, type MemoryRecord, type MemoryScene } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
 import { sortChainTasks } from "../../shared/task-chain";
@@ -426,16 +426,38 @@ export type AgentEvent = {
   data?: any;
 };
 type TurnState = { control: AbortController; steer: Message[]; context?: Context; phase?: Message["agentPhase"]; wakeBackground?: () => void };
+const PHASE_WATCHDOG_KIND = "phase-watchdog";
+type PersistedPhaseWatchdogState = {
+  loopGuard?: LoopGuardSnapshot;
+  watchdog?: WatchdogSnapshot;
+  updatedAt: number;
+};
 type RunPhaseOptions = {
   parentRedact?: Redactor;
   notice?: string;
   hasMountedRefs?: boolean;
   startSeq?: number;
   gitBefore?: Map<string, string> | null;
+  initialLoopGuardSnapshot?: LoopGuardSnapshot;
+  initialWatchdogSnapshot?: WatchdogSnapshot;
   onEmptyRetry?: (elapsedMs: number, emptyKind?: EmptyKind) => void;
   onPause?: (reason: string, waitClient?: string) => void;
   onCircuitBreak?: (reason: string, opts?: { shareAcrossBatch?: boolean }) => void;
-  onCheckpoint?: (reason: string, info: { trigger: "duration" | "tokens"; elapsedMs: number; totalTokens: number }) => void;
+  onCheckpoint?: (
+    reason: string,
+    info: {
+      trigger: "duration" | "tokens";
+      elapsedMs: number;
+      totalTokens: number;
+      effectiveTokens?: number;
+      extensionsUsed?: number;
+    },
+  ) => void;
+  onPhaseStats?: (stats: {
+    budgetStats?: TaskBriefPhaseBudgetStats;
+    loopGuardSnapshot?: LoopGuardSnapshot;
+    watchdogSnapshot?: WatchdogSnapshot;
+  }) => void;
 };
 export class Engine {
   events = new EventEmitter();
@@ -450,7 +472,53 @@ export class Engine {
   /** Optional explicit override for max concurrent browser phases (e.g. tests or multi-browser setups). */
   maxBrowserConcurrentOverride?: number;
   /** Optional overrides for phase ProgressWatchdog soft duration/token checkpoints (e.g. deterministic tests). */
-  phaseWatchdogOptions?: { maxDurationMs?: number; maxTokens?: number; now?: () => number };
+  phaseWatchdogOptions?: Partial<Omit<ProgressWatchdogOptions, "role" | "readOnly" | "initialSnapshot">>;
+  private buildPhaseWatchdogOptions(
+    cfg: Config,
+    role: PhaseRole,
+    readOnly: boolean,
+    initialSnapshot?: WatchdogSnapshot,
+  ): ProgressWatchdogOptions {
+    const override = this.phaseWatchdogOptions || {};
+    const hasExplicitLegacyOverride =
+      (override.maxTokens !== undefined && override.checkpointEffectiveTokens === undefined) ||
+      (override.maxDurationMs !== undefined && override.checkpointDurationMs === undefined);
+    const hasAdaptiveOverride =
+      override.checkpointDurationMs !== undefined ||
+      override.checkpointEffectiveTokens !== undefined ||
+      override.uncachedCheckpointTokens !== undefined ||
+      override.extendDurationMs !== undefined ||
+      override.extendEffectiveTokens !== undefined ||
+      override.maxExtensions !== undefined ||
+      override.stagnantEffectiveTokens !== undefined ||
+      override.minHealthyMilestoneRate !== undefined ||
+      override.minStallMilestoneRate !== undefined ||
+      override.cacheReadWeight !== undefined;
+    if (hasExplicitLegacyOverride && !hasAdaptiveOverride && !cfg.phaseBudgets) {
+      return {
+        role,
+        readOnly,
+        ...(role === "ui_polish_agent" ? { nudgeAfter: 18, breakAfterNudge: 10 } : {}),
+        ...override,
+        ...(initialSnapshot ? { initialSnapshot } : {}),
+      };
+    }
+    const budget = resolvePhaseBudget(cfg, role);
+    return {
+      ...budget,
+      role,
+      readOnly,
+      ...(role === "ui_polish_agent" ? { nudgeAfter: 18, breakAfterNudge: 10 } : {}),
+      ...override,
+      ...(override.maxDurationMs !== undefined && override.checkpointDurationMs === undefined
+        ? { checkpointDurationMs: override.maxDurationMs }
+        : {}),
+      ...(override.maxTokens !== undefined && override.checkpointEffectiveTokens === undefined
+        ? { checkpointEffectiveTokens: override.maxTokens }
+        : {}),
+      ...(initialSnapshot ? { initialSnapshot } : {}),
+    };
+  }
   providers = new Providers();
   tokenBudget!: TokenBudgetGuard;
   readonly backgroundResults: ((session: string) => BackgroundResult | undefined)[] = [
@@ -1993,6 +2061,7 @@ export class Engine {
                   await this.store.remove("context-state", session.id);
                   await this.store.deleteDynamicPrompts(session.id);
                   await this.store.remove(TASK_BRIEF_KIND, session.id);
+                  await this.store.remove(PHASE_WATCHDOG_KIND, session.id);
                   await this.store.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + session.id);
                   this.providers.reset(session.id);
                 }
@@ -2727,19 +2796,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           taskId: session.taskId,
           redactor: redact,
           loopGuard: session.phaseRole === "browser_agent"
-            ? createBrowserLoopGuard()
+            ? createBrowserLoopGuard(4, phaseOpts?.initialLoopGuardSnapshot)
             : session.phaseRole === "ui_polish_agent"
-              ? createToolLoopGuard({ browserNav: true, threshold: 5 })
+              ? createToolLoopGuard({ browserNav: true, threshold: 5, initialSnapshot: phaseOpts?.initialLoopGuardSnapshot })
               : session.phaseRole === "code_agent"
-                ? createToolLoopGuard({ browserNav: false, threshold: 4 })
-                : createToolLoopGuard({ browserNav: false, threshold: 5 }),
+                ? createToolLoopGuard({ browserNav: false, threshold: 4, initialSnapshot: phaseOpts?.initialLoopGuardSnapshot })
+                : createToolLoopGuard({ browserNav: false, threshold: 5, initialSnapshot: phaseOpts?.initialLoopGuardSnapshot }),
           progressWatchdog: session.phaseRole
-            ? createProgressWatchdog({
-                role: session.phaseRole,
-                readOnly: !!session.readOnly,
-                ...(session.phaseRole === "ui_polish_agent" ? { nudgeAfter: 18, breakAfterNudge: 10 } : {}),
-                ...(this.phaseWatchdogOptions || {}),
-              })
+            ? createProgressWatchdog(
+                this.buildPhaseWatchdogOptions(config, session.phaseRole, !!session.readOnly, phaseOpts?.initialWatchdogSnapshot),
+              )
             : undefined,
           effortGovernor: new EffortGovernor(),
           failedModels: new Set<string>(),
@@ -4135,11 +4201,31 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
             } else if (progressWatchdog) {
               const verdict = progressWatchdog.observe(reply.calls, outcomes);
-              if (verdict.action === "nudge") {
+              if (verdict.action === "extend") {
+                emit("phase_progress", {
+                  phase: session.phaseRole,
+                  phaseSession: session.id,
+                  action: "extend",
+                  trigger: verdict.trigger,
+                  elapsedMs: verdict.elapsedMs,
+                  totalTokens: verdict.totalTokens,
+                  effectiveTokens: verdict.effectiveTokens,
+                  extensionsUsed: verdict.extensionsUsed,
+                  nextDurationMs: verdict.nextDurationMs,
+                  nextEffectiveTokens: verdict.nextEffectiveTokens,
+                  reason: verdict.reason,
+                });
+              } else if (verdict.action === "nudge") {
                 pendingLoopNotice = `[宿主进度提醒] 浏览器阶段${verdict.reason}。`;
               } else if (verdict.action === "checkpoint") {
                 forceWrapUpReason = `[宿主检查点] 浏览器阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻输出结构化阶段进度检查点：1）已完成并核验的页面事实与截图；2）尚未完成的剩余项与精确接续入口；3）提醒主控可通过 resumePhase 复用本阶段上下文续做。`;
-                phaseOpts?.onCheckpoint?.(verdict.reason, { trigger: verdict.trigger, elapsedMs: verdict.elapsedMs, totalTokens: verdict.totalTokens });
+                phaseOpts?.onCheckpoint?.(verdict.reason, {
+                  trigger: verdict.trigger,
+                  elapsedMs: verdict.elapsedMs,
+                  totalTokens: verdict.totalTokens,
+                  effectiveTokens: verdict.effectiveTokens,
+                  extensionsUsed: verdict.extensionsUsed,
+                });
               } else if (verdict.action === "break") {
                 forceWrapUpReason = `[宿主熔断] 浏览器阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇总当前已核实的事实、截图与未完成项交回主控。`;
                 phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
@@ -4159,11 +4245,31 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
             } else if (progressWatchdog) {
               const verdict = progressWatchdog.observe(reply.calls, outcomes);
-              if (verdict.action === "nudge") {
+              if (verdict.action === "extend") {
+                emit("phase_progress", {
+                  phase: session.phaseRole,
+                  phaseSession: session.id,
+                  action: "extend",
+                  trigger: verdict.trigger,
+                  elapsedMs: verdict.elapsedMs,
+                  totalTokens: verdict.totalTokens,
+                  effectiveTokens: verdict.effectiveTokens,
+                  extensionsUsed: verdict.extensionsUsed,
+                  nextDurationMs: verdict.nextDurationMs,
+                  nextEffectiveTokens: verdict.nextEffectiveTokens,
+                  reason: verdict.reason,
+                });
+              } else if (verdict.action === "nudge") {
                 pendingLoopNotice = `[宿主进度提醒] 编码阶段${verdict.reason}。`;
               } else if (verdict.action === "checkpoint") {
                 forceWrapUpReason = `[宿主检查点] 编码阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻输出结构化阶段进度检查点：1）已完成的文件改动与验证命令结果；2）尚未完成的剩余项与精确接续入口；3）提醒主控可通过 resumePhase 复用本阶段上下文续做。`;
-                phaseOpts?.onCheckpoint?.(verdict.reason, { trigger: verdict.trigger, elapsedMs: verdict.elapsedMs, totalTokens: verdict.totalTokens });
+                phaseOpts?.onCheckpoint?.(verdict.reason, {
+                  trigger: verdict.trigger,
+                  elapsedMs: verdict.elapsedMs,
+                  totalTokens: verdict.totalTokens,
+                  effectiveTokens: verdict.effectiveTokens,
+                  extensionsUsed: verdict.extensionsUsed,
+                });
               } else if (verdict.action === "break") {
                 forceWrapUpReason = `[宿主熔断] 编码阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇报已完成改动、验证情况与未完成项交回主控。`;
                 phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
@@ -4195,11 +4301,31 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
             } else if (progressWatchdog) {
               const verdict = progressWatchdog.observe(reply.calls, outcomes);
-              if (verdict.action === "nudge") {
+              if (verdict.action === "extend") {
+                emit("phase_progress", {
+                  phase: session.phaseRole,
+                  phaseSession: session.id,
+                  action: "extend",
+                  trigger: verdict.trigger,
+                  elapsedMs: verdict.elapsedMs,
+                  totalTokens: verdict.totalTokens,
+                  effectiveTokens: verdict.effectiveTokens,
+                  extensionsUsed: verdict.extensionsUsed,
+                  nextDurationMs: verdict.nextDurationMs,
+                  nextEffectiveTokens: verdict.nextEffectiveTokens,
+                  reason: verdict.reason,
+                });
+              } else if (verdict.action === "nudge") {
                 pendingLoopNotice = `[宿主进度提醒] UI 精调阶段${verdict.reason}。`;
               } else if (verdict.action === "checkpoint") {
                 forceWrapUpReason = `[宿主检查点] UI 精调阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻输出结构化阶段进度检查点：1）已完成的样式改动、抓图与量化 Diff/Spec 指标；2）尚未完成的剩余项与精确接续入口；3）提醒主控可通过 resumePhase 复用本阶段上下文续做。`;
-                phaseOpts?.onCheckpoint?.(verdict.reason, { trigger: verdict.trigger, elapsedMs: verdict.elapsedMs, totalTokens: verdict.totalTokens });
+                phaseOpts?.onCheckpoint?.(verdict.reason, {
+                  trigger: verdict.trigger,
+                  elapsedMs: verdict.elapsedMs,
+                  totalTokens: verdict.totalTokens,
+                  effectiveTokens: verdict.effectiveTokens,
+                  extensionsUsed: verdict.extensionsUsed,
+                });
               } else if (verdict.action === "break") {
                 forceWrapUpReason = `[宿主熔断] UI 精调阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇总当前已完成样式改动、Diff/断言进展与剩余阻碍交回主控。`;
                 phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
@@ -4501,6 +4627,25 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
         signal?.removeEventListener("abort", abort);
         this.active.delete(key);
+        if (session?.phaseRole && phaseOpts?.onPhaseStats) {
+          const liveRt = this.runStates.get(key);
+          if (liveRt) {
+            const st = liveRt.progressWatchdog?.stats();
+            const budgetStats: TaskBriefPhaseBudgetStats | undefined = st
+              ? {
+                  elapsedMs: st.elapsedMs,
+                  effectiveTokens: st.effectiveTokens,
+                  rawTotalTokens: st.rawTotalTokens,
+                  extensionsUsed: st.extensionsUsed,
+                }
+              : undefined;
+            phaseOpts.onPhaseStats({
+              budgetStats,
+              loopGuardSnapshot: liveRt.loopGuard.snapshot(),
+              watchdogSnapshot: liveRt.progressWatchdog?.snapshot(),
+            });
+          }
+        }
         if (!isCooperativeYield || error || control.signal.aborted) {
           this.runStates.delete(key);
           this.redactors.delete(key);
@@ -4584,6 +4729,35 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const assignedTask = session.taskId
         ? (await this.store.employeeTask(session.taskId))?.task
         : undefined;
+      const cli = specialist === "code_agent" && externalCoding(latestConfig);
+      const phaseReadOnly = Boolean(
+        session.readOnly || (specialist === "code_agent" && call.arguments?.readOnly === true && !cli),
+      );
+      if ((specialist === "code_agent" || specialist === "ui_polish_agent") && !phaseReadOnly && assignedTask) {
+        const gate = activeBlockingGate(assignedTask);
+        if (gate) {
+          const gateKindLabel = gate.gate === "user_confirm" ? "用户确认" : "外部等待";
+          const reason = `当前计划第 ${gate.step} 步为未关闭的${gateKindLabel}门禁（${gate.content}），且后续步骤 [${gate.downstreamSteps.join(", ")}] 依赖该门禁，禁止在门禁关闭前启动可写 ${specialist}。`;
+          const next = specialist === "code_agent"
+            ? `请先完成第 ${gate.step} 步门禁（${gate.gate === "external_wait" ? `可用 task_wait(forStep=${gate.step}, ...) 挂起等待，或在核查到外部回应后用 task_progress 关闭` : "用 task_ask_user 或 task_request_approval 等待用户确认"}）；若仅需只读调研代码而不做任何修改，可传 code_agent(readOnly=true, ...)。`
+            : `请先完成第 ${gate.step} 步门禁（${gate.gate === "external_wait" ? `可用 task_wait(forStep=${gate.step}, ...) 挂起等待，或在核查到外部回应后用 task_progress 关闭` : "用 task_ask_user 或 task_request_approval 等待用户确认"}）后再启动 ${specialist}。`;
+          return {
+            outcome: {
+              error: true,
+              value: {
+                code: "plan_gate_blocked",
+                gateStep: gate.step,
+                gateType: gate.gate,
+                gateContent: gate.content,
+                downstreamSteps: gate.downstreamSteps,
+                reason,
+                next,
+              },
+            },
+            stop: false,
+          };
+        }
+      }
       const mountedRefs = rawContextRefs !== undefined
         ? await resolveContextRefs(this.store, session, rawContextRefs, { task: assignedTask, redact })
         : "";
@@ -4597,7 +4771,6 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         (typeof call.arguments?.target === "string" && call.arguments.target.trim())
         || (typeof call.arguments?.clientId === "string" && call.arguments.clientId.trim()),
       );
-      const cli = specialist === "code_agent" && externalCoding(latestConfig);
       if (cli) {
         const cliEndpoint = await tools.resolveEndpoint(call.arguments, rawPhaseCwd, rawPhaseCwd);
         const cliGitBefore =
@@ -4620,17 +4793,21 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
         let cliVerification: PhaseVerification | undefined;
         if (outcome.value && typeof outcome.value === "object") {
+          const cliStatus = String(outcome.value.status || (outcome.error ? "error" : "completed"));
           outcome.value.executionTarget = cliEndpoint.side;
           if (cliEndpoint.clientId) {
             outcome.value.clientId = cliEndpoint.clientId;
             if (cliEndpoint.clientName) outcome.value.clientName = cliEndpoint.clientName;
           }
-          if (outcome.value.evidence && typeof outcome.value.evidence === "object") {
+          if (cliStatus === "paused_for_lock" || cliStatus === "queued") {
+            delete outcome.value.verificationStatus;
+            delete outcome.value.unmetChecks;
+          } else if (outcome.value.evidence && typeof outcome.value.evidence === "object") {
             if (cliGitBefore && cliEndpoint.cwd && cliEndpoint.side !== "client" && !session.readOnly) {
               const cliGitChanged = await diffGitWorktreeFiles(cliGitBefore, cliEndpoint.cwd).catch(() => []);
               if (cliGitChanged.length) mergeEvidenceFilesChanged(outcome.value.evidence, cliGitChanged);
             }
-            cliVerification = evaluatePhaseVerification(specialist, outcome.value.evidence);
+            cliVerification = evaluatePhaseVerification(specialist, outcome.value.evidence, { status: cliStatus as any });
             outcome.value.verificationStatus = cliVerification.verificationStatus;
             outcome.value.unmetChecks = cliVerification.unmetChecks;
           }
@@ -4760,7 +4937,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         existing.phaseCallId = call.id;
         if (phaseTaskSummary) existing.phaseTask = phaseTaskSummary;
         existing.model = target.selection;
-        existing.readOnly = !!session.readOnly;
+        existing.readOnly = phaseReadOnly;
         existing.cwd = resumeEndpoint.cwd;
         existing.localAgent = resumeEndpoint.side === "client";
         existing.localBrowser = browserBinding.localBrowser;
@@ -4791,7 +4968,14 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           clientName: phaseEndpoint.clientName,
           browserClientId: browserBinding.browserClientId,
         });
+        if (phaseReadOnly && !stage.readOnly) {
+          stage.readOnly = true;
+          await this.store.saveSession(stage);
+        }
       }
+      const savedPhaseWatchdog = resumed
+        ? await this.store.object<PersistedPhaseWatchdogState>(PHASE_WATCHDOG_KIND, stage.id).catch(() => undefined)
+        : undefined;
       let phasePause: string | undefined,
         phaseWaitClient: string | undefined,
         circuitBroken = false,
@@ -4799,7 +4983,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         shareCircuitBreakAcrossBatch = false,
         checkpointed = false,
         checkpointReason = "",
-        checkpointInfo: { trigger: "duration" | "tokens"; elapsedMs: number; totalTokens: number } | undefined,
+        checkpointInfo: {
+          trigger: "duration" | "tokens";
+          elapsedMs: number;
+          totalTokens: number;
+          effectiveTokens?: number;
+          extensionsUsed?: number;
+        } | undefined,
+        phaseBudgetStats: TaskBriefPhaseBudgetStats | undefined,
+        latestLoopGuardSnapshot: LoopGuardSnapshot | undefined,
+        latestWatchdogSnapshot: WatchdogSnapshot | undefined,
         runError: any;
 
       const gitBefore =
@@ -4828,6 +5021,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             hasMountedRefs: Boolean(mountedRefs),
             startSeq,
             gitBefore,
+            initialLoopGuardSnapshot: savedPhaseWatchdog?.loopGuard,
+            initialWatchdogSnapshot: savedPhaseWatchdog?.watchdog,
             onEmptyRetry: (elapsedMs, emptyKind) => {
               phaseDiag.emptyRetries++;
               phaseDiag.totalRetryLatencyMs += Math.max(0, Math.round(elapsedMs));
@@ -4849,6 +5044,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               checkpointed = true;
               checkpointReason = reason;
               checkpointInfo = info;
+            },
+            onPhaseStats: (stats) => {
+              phaseBudgetStats = stats.budgetStats;
+              latestLoopGuardSnapshot = stats.loopGuardSnapshot;
+              latestWatchdogSnapshot = stats.watchdogSnapshot;
             },
           },
         );
@@ -4879,6 +5079,57 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         emit("scene", { scene: session.scene, model: session.model, returned: true, callId: call.id });
       }
 
+      if (latestLoopGuardSnapshot || latestWatchdogSnapshot) {
+        // Preserve cross-resume memory (seen targets/URLs, turnWindow, token/time totals, revisitWindow/history)
+        // while clearing per-run break latches so resuming via resumePhase with new guidance never immediately
+        // re-breaks on a Run 2 Turn 1 orientation tool call.
+        const persistedLoopGuard: LoopGuardSnapshot | undefined = latestLoopGuardSnapshot
+          ? {
+              ...latestLoopGuardSnapshot,
+              consecutiveWaitOnly: 0,
+              consecutiveBashPollOnly: 0,
+              ...(circuitBroken ? { staleNavCounts: [] } : {}),
+            }
+          : undefined;
+        let persistedWatchdog: WatchdogSnapshot | undefined = latestWatchdogSnapshot
+          ? {
+              ...latestWatchdogSnapshot,
+              noProgressTurns: 0,
+              nudgedAt: 0,
+              stallNudged: false,
+              turnsSinceStallNudge: 0,
+              effTokensSinceStallNudge: 0,
+              readOnlyStreak: 0,
+              readOnlyNudged: false,
+            }
+          : undefined;
+        if (checkpointed && persistedWatchdog) {
+          const resolvedBudget = resolvePhaseBudget(latestConfig, specialist);
+          const stepDur = this.phaseWatchdogOptions?.extendDurationMs ?? resolvedBudget.extendDurationMs;
+          const stepTok = this.phaseWatchdogOptions?.extendEffectiveTokens ?? resolvedBudget.extendEffectiveTokens;
+          const durSlice = stepDur > 0 ? stepDur : (this.phaseWatchdogOptions?.checkpointDurationMs ?? this.phaseWatchdogOptions?.maxDurationMs ?? resolvedBudget.checkpointDurationMs);
+          const tokSlice = stepTok > 0 ? stepTok : (this.phaseWatchdogOptions?.checkpointEffectiveTokens ?? this.phaseWatchdogOptions?.maxTokens ?? resolvedBudget.checkpointEffectiveTokens);
+          persistedWatchdog = {
+            ...persistedWatchdog,
+            nextDurationMs: persistedWatchdog.nextDurationMs > 0 && durSlice > 0
+              ? Math.max(persistedWatchdog.nextDurationMs, persistedWatchdog.elapsedMs + durSlice)
+              : persistedWatchdog.nextDurationMs,
+            nextEffectiveTokens: persistedWatchdog.nextEffectiveTokens > 0 && tokSlice > 0
+              ? Math.max(persistedWatchdog.nextEffectiveTokens, persistedWatchdog.effectiveTokens + tokSlice)
+              : persistedWatchdog.nextEffectiveTokens,
+            uncachedThreshold: persistedWatchdog.uncachedThreshold > 0 && tokSlice > 0
+              ? Math.max(persistedWatchdog.uncachedThreshold, persistedWatchdog.effectiveTokens + tokSlice)
+              : persistedWatchdog.uncachedThreshold,
+            budgetNudged: false,
+          };
+        }
+        await this.store.save(PHASE_WATCHDOG_KIND, stage.id, {
+          ...(persistedLoopGuard ? { loopGuard: persistedLoopGuard } : {}),
+          ...(persistedWatchdog ? { watchdog: persistedWatchdog } : {}),
+          updatedAt: Date.now(),
+        } as PersistedPhaseWatchdogState).catch(() => {});
+      }
+
       const steered = isSteered();
       if (control.signal.aborted && !steered) throw control.signal.reason || runError || Error("Cancelled");
 
@@ -4889,7 +5140,6 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         const gitChanged = await diffGitWorktreeFiles(gitBefore, stage.cwd).catch(() => []);
         if (gitChanged.length) mergeEvidenceFilesChanged(evidence, gitChanged);
       }
-      const verification = evaluatePhaseVerification(specialist, evidence);
       const phaseDiagnosticsMeta =
         phaseDiag.emptyRetries > 0
           ? {
@@ -4917,9 +5167,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ownerId: session.ownerId,
             viewerId: session.ownerId,
           }) || `model/${OPAQUE_ADMIN_MODEL_LABEL}`;
-      const queued = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"queued"/.test(m.text || ""));
+      const pausedForLock = turnMessages.some(
+        (m) => m.role === "tool" && m.error && /"status":"(?:paused_for_lock|queued)"/.test(m.text || ""),
+      );
       const taskNotRunning = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"task_not_running"/.test(m.text || ""));
       const resumedMeta = resumed ? { resumed: true } : {};
+      const budgetMeta = phaseBudgetStats ? { budgetStats: phaseBudgetStats } : {};
       const executionMeta = {
         executionTarget: stage.localAgent ? "client" : "cloud",
         ...(stage.localAgent && stage.clientId ? { clientId: stage.clientId } : {}),
@@ -4929,34 +5182,50 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       let outcome: Outcome;
       let briefStatus = "completed";
       let briefResult = finalText;
-      if (queued) {
-        briefStatus = "queued";
-        briefResult = finalText || "工作区写入占用，任务已排队。";
+      let verification: PhaseVerification | undefined;
+      if (pausedForLock) {
+        briefStatus = "paused_for_lock";
+        briefResult = finalText || "工作区写入锁被占用，阶段已同步暂停退出，等待父任务获取锁后显式 resumePhase 续做。";
+        verification = undefined;
         outcome = {
           error: true,
           stop: true,
           cliActivity: activity,
-          value: { status: "queued", executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, ...phaseDiagnosticsMeta, ...codeRestoreMeta, evidence, next: `工作区写入占用，任务已排队，资源释放后自动续做（续做时可传 resumePhase="${stage.id}" 复用现场）。` },
+          value: {
+            status: "paused_for_lock",
+            autoResumesPhase: false,
+            executor,
+            phaseSession: stage.id,
+            ...executionMeta,
+            ...resumedMeta,
+            ...phaseDiagnosticsMeta,
+            ...budgetMeta,
+            ...codeRestoreMeta,
+            evidence,
+            next: phaseReceiptNext(specialist, "paused_for_lock", { phaseSession: stage.id }),
+          },
         };
       } else if (taskNotRunning) {
         briefStatus = "error";
         briefResult = "任务当前已不在运行中，本步未执行。";
+        verification = evaluatePhaseVerification(specialist, evidence, { checkpointed, status: "error" });
         outcome = {
           error: true,
           stop: true,
           cliActivity: activity,
-          value: { status: "error", executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, ...phaseDiagnosticsMeta, error: briefResult, ...codeRestoreMeta, evidence },
+          value: { status: "error", executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, ...phaseDiagnosticsMeta, ...budgetMeta, error: briefResult, ...codeRestoreMeta, evidence },
         };
       } else if (phasePause) {
         briefStatus = "error";
         briefResult = phasePause;
+        verification = evaluatePhaseVerification(specialist, evidence, { checkpointed, status: "error" });
         outcome = {
           error: true,
           stop: true,
           pause: phasePause,
           ...(phaseWaitClient ? { waitClient: phaseWaitClient } : {}),
           cliActivity: activity,
-          value: { status: phaseWaitClient ? "waiting_client" : "error", ...(phaseWaitClient ? { waitClient: phaseWaitClient } : {}), executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, ...phaseDiagnosticsMeta, error: phasePause, ...codeRestoreMeta, evidence },
+          value: { status: phaseWaitClient ? "waiting_client" : "error", ...(phaseWaitClient ? { waitClient: phaseWaitClient } : {}), executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, ...phaseDiagnosticsMeta, ...budgetMeta, error: phasePause, ...codeRestoreMeta, evidence },
         };
       } else if (runError && !steered) {
         if (isTokenBudgetTrippedError(runError)) throw runError;
@@ -4972,6 +5241,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           : undefined;
         briefStatus = "error";
         briefResult = finalText || crashDigest?.summary || safeError;
+        verification = evaluatePhaseVerification(specialist, evidence, { checkpointed, status: "error" });
         outcome = {
           error: true,
           cliActivity: activity,
@@ -4984,6 +5254,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ...executionMeta,
             ...resumedMeta,
             ...phaseDiagnosticsMeta,
+            ...budgetMeta,
+            ...(checkpointed
+              ? {
+                  checkpointed: true,
+                  ...(checkpointInfo?.trigger ? { checkpointTrigger: checkpointInfo.trigger } : {}),
+                  checkpointReason,
+                  ...(checkpointInfo ? { checkpoint: checkpointInfo } : {}),
+                }
+              : {}),
             error: safeError,
             ...(finalText
               ? { result: finalText }
@@ -5004,6 +5283,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         const status = circuitBroken
           ? "blocked"
           : classifyPhaseStatus(specialist, finalText, evidence, { steered });
+        verification = evaluatePhaseVerification(specialist, evidence, { checkpointed, status });
         const checkpointDigest = checkpointed && !finalText
           ? extractPhaseCrashDigest(specialist, turnMessages, evidence, redact)
           : undefined;
@@ -5041,10 +5321,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ...executionMeta,
             ...resumedMeta,
             ...phaseDiagnosticsMeta,
+            ...budgetMeta,
             ...(circuitBroken ? { circuitBroken: true } : {}),
             ...(checkpointed
               ? {
                   checkpointed: true,
+                  ...(checkpointInfo?.trigger ? { checkpointTrigger: checkpointInfo.trigger } : {}),
                   checkpointReason,
                   ...(checkpointInfo ? { checkpoint: checkpointInfo } : {}),
                   ...(checkpointDigest ? { digest: checkpointDigest } : {}),
@@ -5075,7 +5357,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           executionTarget: stage.localAgent ? "client" : "cloud",
           ...(stage.localAgent && stage.clientName ? { clientName: stage.clientName } : {}),
           status: briefStatus,
-          verification,
+          ...(!pausedForLock && checkpointed ? { checkpointed: true } : {}),
+          ...(!pausedForLock && checkpointed && checkpointInfo?.trigger ? { checkpointTrigger: checkpointInfo.trigger } : {}),
+          ...(phaseBudgetStats ? { budgetStats: phaseBudgetStats } : {}),
+          verification: pausedForLock ? undefined : verification,
           task,
           result: briefResult,
           evidence,

@@ -216,13 +216,15 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   }
   if (task) {
     out.push(tool("task_progress",
-      "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。简单一步任务可不建计划直接交付；多步骤或复杂任务用 plan 追踪，推进时保持已有步骤 content 不变、只改 status，真实验证成功才标 completed，受阻标 blocked，不把 task_complete 列入计划。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
+      "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。简单一步任务可不建计划直接交付；多步骤或复杂任务用 plan 追踪，推进时保持已有步骤 content 不变、只改 status，真实验证成功才标 completed，受阻标 blocked，不把 task_complete 列入计划。若用户指令或工作原则要求先等待外部回复或先经用户确认再实施，将门禁步骤单独建项并标 gate（external_wait / user_confirm），下游步骤用 dependsOn 声明 1-based 前置序号。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
       { message: str("当前进度，1–400 字", { minLength: 1, maxLength: 400 }),
         title: str("可选：简短明确的任务标题（1–80 字），如在读取需求单/文档真实标题后补充或更新，方便任务列表与 # 引用区分", { minLength: 1, maxLength: 80 }),
         chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」；执行任一任务链节点时均可整体调整并同步到该链全部节点，便于地图全览展示", { minLength: 1, maxLength: 80 }),
         plan: { type: "array", minItems: 1, maxItems: 50, description: "完整计划，包括未来步骤", items: obj({
           content: str("步骤描述，1–500 字", { minLength: 1, maxLength: 500 }),
           status: str("", { enum: ["pending", "in_progress", "completed", "failed", "blocked", "cancelled"] }),
+          dependsOn: { type: "array", minItems: 1, maxItems: 50, items: int("依赖的前置步骤序号（从 1 开始）", { minimum: 1, maximum: 50 }), description: "可选：本步骤依赖的前置步骤 1-based 序号列表（须无环）；前置步骤全部 completed 或 cancelled 前，本步骤不可推进为 in_progress 或 completed" },
+          gate: str("可选：门禁类型；external_wait 表示需等待外部异步回应/作业结果，user_confirm 表示需用户确认/审批。存在未关闭门禁且有下游依赖步骤时，系统会拦截仓库/分支写入直至门禁满足或取消", { enum: ["external_wait", "user_confirm"] }),
         }, ["content", "status"]) },
         tellUser: { type: "boolean", description: "true 时把 message 发到沟通会话（纯文字、不挂任务卡）。写成跟人同步进度的自然短句，例如「百度搜「你好」的结果页出来了」，不要「已派单/阶段完成」这类公文腔，也不要流水账或每步工具结果。task_ask_user / task_request_approval 与最终交付另走通知并挂任务卡。每个任务最多 12 次，超出不发送（toldUser=false，进度仍保存）。省略为 false；同时给 stepOutput 时只发送产物，不重复发送进度。" },
         stepOutput: obj({
@@ -324,7 +326,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         (ctx.recurringRun || ctx.recurringSpawn
           ? "在周期定时执行中，task_wait 仅限等待已提交的外部异步作业或澄清回复，受单轮退避阶梯、最大等待次数与本周期截止时间约束（触及下次触发点时会自动交接给下轮执行），绝不影响模板触发周期。必须单独调用。"
           : "普通任务不限自动退避复查次数（达到 60 分钟上限后持续每 60 分钟复查）；没有外部结果、只是把本任务改到以后做用 task_reschedule。必须单独调用。"),
-      { checkpoint: str("恢复点，1–8000 字", { minLength: 1, maxLength: 8000 }), resumeAt: beijing("可选：明确约定的北京时间；常规等待请省略以使用系统退避"), delayMinutes: int("可选/兼容参数：省略或传入均由系统按 1→5→10→15→30→60 分钟退避安排", { minimum: 1, maximum: 10080 }) },
+      { checkpoint: str("恢复点，1–8000 字", { minLength: 1, maxLength: 8000 }), resumeAt: beijing("可选：明确约定的北京时间；常规等待请省略以使用系统退避"), delayMinutes: int("可选/兼容参数：省略或传入均由系统按 1→5→10→15→30→60 分钟退避安排", { minimum: 1, maximum: 10080 }), forStep: int("可选：对应的计划步骤序号（1-based，须指向 gate=\"external_wait\" 步骤）；省略且仅有一个活跃 external_wait 门禁时自动绑定", { minimum: 1, maximum: 50 }) },
       ["checkpoint"]));
     if (!ctx.computer) {
       // Browser work uses same-session switch_scene(scene=computer); isolated task_relay_computer is retired.
@@ -342,6 +344,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
           files: { type: "array", minItems: 1, maxItems: 16, items: str("当前工作区或云端个人目录内的交付文件绝对路径", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
+          caveats: { type: "array", minItems: 1, maxItems: 12, items: str("未验证、受限或延后项说明，1–240 字", { minLength: 1, maxLength: 240 }), description: "可选：精简列出本次交付中未验证、受环境限制或延后处理的注意事项（非空时系统将标注本次交付为部分交付）" },
           preview: previewSpec("纯前端静态网页/应用产物目录（含入口 HTML 与相对路径资源）：系统快照托管为鉴权沙盒预览并在聊天与任务详情提供「新窗口打开」。未指定外部目标主机/平台时，直接用此字段交付或发布静态网页，勿在执行环境自起常驻服务替代") }));
     }
   }
@@ -487,12 +490,12 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
     }
     case "task_wait": {
       if (a.resumeAt !== undefined && a.delayMinutes !== undefined) throw new ArgumentError("参数.resumeAt 和 参数.delayMinutes 最多填一个");
-      return employee(defined({ action: "defer", text: a.checkpoint, nextAt: a.resumeAt, nextCheckInMinutes: a.delayMinutes }));
+      return employee(defined({ action: "defer", text: a.checkpoint, nextAt: a.resumeAt, nextCheckInMinutes: a.delayMinutes, forStep: a.forStep }));
     }
     case "task_relay_computer": return employee({ action: "relay", scene: "computer", text: a.handoff });
     case "task_complete": {
       if (a.evidence === undefined && a.outlineReviewRetry === undefined) throw new ArgumentError("参数 缺少必填字段 evidence（仅补交复核缺项时可省略）");
-      return employee(defined({ action: "complete", text: a.evidence, summary: a.summary, chainTitle: a.chainTitle, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, files: a.files, preview: a.preview }));
+      return employee(defined({ action: "complete", text: a.evidence, summary: a.summary, chainTitle: a.chainTitle, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, files: a.files, caveats: a.caveats, preview: a.preview }));
     }
     case "memory_search": return employee(defined({ action: "memory_search", query: a.query, status: a.status, memoryScene: a.memoryScene }));
     case "memory_propose": return employee(defined({ action: "memory_propose", claim: a.claim, memoryKind: a.memoryKind, scope: a.scope, tags: a.tags, memoryScene: a.memoryScene, evidence: a.evidence, id: a.memoryId, pinned: a.pinned }));

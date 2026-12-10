@@ -147,7 +147,8 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
       assert.equal(model.selection, "p/light", "coordinator remains in lightweight after specialist error");
       const errReceipt = lastTool(messages, "browser_agent");
       assert(errReceipt.error && errReceipt.text.includes("rate_limit_reached"), errReceipt.text);
-      return call("retry-browser", "browser_agent", { task: "重新只读勘察 TAPD 与 DataBrain 并截图" });
+      const errParsed = JSON.parse(errReceipt.text.replace(/^\[m\d+\]\s*/, ""));
+      return call("retry-browser", "browser_agent", { task: "重新只读勘察 TAPD 与 DataBrain 并截图", resumePhase: errParsed.phaseSession });
     }
     if (phase === 5) {
       assert.equal(model.selection, "p/vision");

@@ -16,6 +16,9 @@ export const BROWSER_DOM_KEEP_MIN = 2;
 export const BROWSER_IMAGE_KEEP_MIN = 2;
 export const UI_VISUAL_IMAGE_KEEP_MIN = 3;
 export const READ_IMAGE_KEEP_MIN = 3;
+export const HISTORY_HYSTERESIS_HIGH_DEFAULT = 10;
+export const HISTORY_HYSTERESIS_LOW_DEFAULT = 2;
+export const HISTORY_MAX_TOTAL_IMAGES_DEFAULT = 10;
 
 /**
  * Compute how many oldest items to prune so the cutoff only advances in discrete steps of `stride`,
@@ -161,13 +164,13 @@ export type HistoryEvictionState = {
 
 export type HistoryHysteresisOptions = {
   watermarks: HistoryEvictionState;
-  /** Retain up to `high` un-evicted results per stream before batch-evicting down to `low` (default 6). */
+  /** Retain up to `high` un-evicted results per stream before batch-evicting down to `low` (default 10). */
   high?: number;
   /** Number of recent results retained per stream after a batch eviction (default 2). */
   low?: number;
   /** Number of recent visual results retained for `ui_capture_element`/`ui_visual_diff` after batch eviction (default 3). */
   uiLow?: number;
-  /** Global cap on retained browser/appuse/uiVisual images across all streams (default 6). */
+  /** Global cap on retained browser/appuse/uiVisual images across all streams (default 10). */
   maxTotalImages?: number;
   /** Called whenever any stream watermark advances so callers can persist eviction state. */
   onAdvance?: () => void;
@@ -220,82 +223,7 @@ export function promptHistory(
   }
   close();
   if (options.hysteresis) {
-    const low = Math.max(1, options.hysteresis.low ?? 2);
-    const high = options.trimImages ? low : Math.max(low, options.hysteresis.high ?? 6);
-    const wm = options.hysteresis.watermarks.dom;
-    type DomItem = { index: number; seq: number; kind: "browser" | "appuse"; parsed: { prefix: string; value: Obj } };
-    const streams = new Map<string, DomItem[]>();
-    for (let i = 0; i < rows.length; i++) {
-      const m = rows[i];
-      if (m.role !== "tool") continue;
-      const browser = isBrowserToolName(m.name || ""),
-        appuse = !browser && isAppuseToolName(m.name || "");
-      if (!browser && !appuse) continue;
-      const parsed = resultBody(m),
-        value = parsed?.value;
-      if (!value) continue;
-      const seq = m.seq ?? (i + 1);
-      if (browser) {
-        const tab = value.tabTag ?? value.tab;
-        const hasDom = Boolean(
-          value.pages?.length ||
-            value.frameStream?.length ||
-            typeof value.elements === "string" ||
-            typeof value.text === "string" ||
-            (value.archivePath && value.documentPath && value.preview),
-        );
-        if (tab && hasDom) {
-          const key = `browser:${tab}`;
-          let list = streams.get(key);
-          if (!list) streams.set(key, list = []);
-          list.push({ index: i, seq, kind: "browser", parsed: parsed! });
-        }
-      } else {
-        const hasControls = Boolean(
-          (Array.isArray(value.elements) && value.elements.length) ||
-            typeof value.elements === "string" ||
-            (Array.isArray(value.items) && value.items.length),
-        );
-        if (!hasControls) continue;
-        const stream =
-          value.images?.[0]?.frameStream ||
-          value.images?.[0]?.imageId ||
-          (value.windowId != null ? `win-${value.windowId}` : "desktop");
-        const key = `appuse:${stream}`;
-        let list = streams.get(key);
-        if (!list) streams.set(key, list = []);
-        list.push({ index: i, seq, kind: "appuse", parsed: parsed! });
-      }
-    }
-    for (const [key, items] of streams) {
-      let cut = wm[key] ?? 0;
-      const active = items.filter((it) => it.seq > cut);
-      if (active.length > high) {
-        const nextCut = active[active.length - low - 1].seq;
-        if (nextCut > cut) {
-          wm[key] = nextCut;
-          cut = nextCut;
-          options.hysteresis.onAdvance?.();
-        }
-      }
-      for (const it of items) {
-        if (it.seq > cut) continue;
-        const m = rows[it.index];
-        const value = it.parsed.value;
-        if (it.kind === "browser") {
-          const { pages: _pages, frameStream: _frameStream, preview: _preview, elements: _elements, text: _text, ...rest } = value;
-          rest.domOmitted = rest.documentPath
-            ? `[DOM 已移出上下文：${rest.documentPath}，需要时用 read 分页读回]`
-            : "该标签仅保留最近两次 DOM；旧观察正文已省略。";
-          rows[it.index] = { ...m, text: it.parsed.prefix + JSON.stringify(rest) };
-        } else {
-          const { elements: _elements, items: _items, ...rest } = value;
-          rest.elementsOmitted = "仅保留最近两次桌面控件清单；旧控件列表已省略。";
-          rows[it.index] = { ...m, text: it.parsed.prefix + JSON.stringify(rest) };
-        }
-      }
-    }
-    return historyImages(rows, options);
+    return projectHysteresis(rows, options, true);
   }
   const domEntries = new Map<
     string,
@@ -779,133 +707,293 @@ function omitRowImages(
   };
 }
 
-export function historyImages(
-  input: Message[],
-  options: HistoryProjectionOptions = {},
+type DomHysteresisItem = {
+  index: number;
+  seq: number;
+  kind: "browser" | "appuse";
+  parsed: { prefix: string; value: Obj };
+};
+
+type ImageHysteresisItem = {
+  index: number;
+  seq: number;
+  key: string;
+  kind: ImageKind;
+  parsed: { prefix: string; value: Obj } | undefined;
+  imageCount: number;
+};
+
+function appuseStreamKey(value: Obj | undefined, rowImages?: Message["images"]): string {
+  const stream =
+    value?.images?.[0]?.frameStream ||
+    (rowImages?.[0] as Obj | undefined)?.frameStream ||
+    value?.images?.[0]?.imageId ||
+    (value?.windowId != null ? `win-${value.windowId}` : "desktop");
+  return `appuse:${String(stream)}`;
+}
+
+function advanceStreamWatermark(
+  wm: Record<string, number>,
+  key: string,
+  items: Array<{ seq: number }>,
+  keepCount: number,
+): boolean {
+  const cut = wm[key] ?? 0;
+  const active = items.filter((it) => it.seq > cut);
+  if (active.length <= keepCount) return false;
+  const nextCut = active[active.length - keepCount - 1].seq;
+  if (nextCut <= cut) return false;
+  wm[key] = nextCut;
+  return true;
+}
+
+function resolveHysteresisBounds(options: HistoryProjectionOptions) {
+  const h = options.hysteresis!;
+  const low = Math.max(1, h.low ?? HISTORY_HYSTERESIS_LOW_DEFAULT);
+  const uiLow = Math.max(1, h.uiLow ?? UI_VISUAL_IMAGE_KEEP_MIN);
+  const readLow = options.trimImages ? Math.min(2, READ_IMAGE_KEEP_MIN) : READ_IMAGE_KEEP_MIN;
+  const rawHigh = h.high ?? HISTORY_HYSTERESIS_HIGH_DEFAULT;
+  const high = options.trimImages ? low : Math.max(low, rawHigh);
+  const uiHigh = options.trimImages ? uiLow : Math.max(uiLow, rawHigh);
+  const readHigh = options.trimImages ? readLow : Math.max(readLow, rawHigh);
+  const rawMaxTotal = h.maxTotalImages ?? Math.max(HISTORY_MAX_TOTAL_IMAGES_DEFAULT, high);
+  const maxTotalImages = options.trimImages ? low : Math.max(low, rawMaxTotal);
+  return { low, uiLow, readLow, high, uiHigh, readHigh, maxTotalImages };
+}
+
+/**
+ * Stepped hysteresis projection with lockstep DOM/image watermark co-advancement.
+ * Whenever a stream's DOM count, its image count, or the global retained image cap crosses `high`,
+ * both `watermarks.dom` and `watermarks.images` advance monotonically down to `low` on the same turn
+ * so mid-history prefix mutations coalesce instead of firing out of phase on back-to-back turns.
+ */
+function projectHysteresis(
+  rows: Message[],
+  options: HistoryProjectionOptions,
+  includeDom: boolean,
 ): Message[] {
-  if (options.skipImageTrim) return input;
-  const rows = [...input];
-  if (options.hysteresis) {
-    const low = Math.max(1, options.hysteresis.low ?? BROWSER_IMAGE_KEEP_MIN);
-    const uiLow = Math.max(1, options.hysteresis.uiLow ?? UI_VISUAL_IMAGE_KEEP_MIN);
-    const readLow = options.trimImages ? Math.min(2, READ_IMAGE_KEEP_MIN) : READ_IMAGE_KEEP_MIN;
-    const high = options.trimImages ? low : Math.max(low, options.hysteresis.high ?? 6);
-    const uiHigh = options.trimImages ? uiLow : Math.max(uiLow, options.hysteresis.high ?? 6);
-    const readHigh = options.trimImages ? readLow : Math.max(readLow, options.hysteresis.high ?? 6);
-    const maxTotalImages = options.trimImages ? low : Math.max(low, options.hysteresis.maxTotalImages ?? 6);
-    const wm = options.hysteresis.watermarks.images;
-    type ImageItem = {
-      index: number;
-      seq: number;
-      key: string;
-      kind: ImageKind;
-      parsed: { prefix: string; value: Obj } | undefined;
-      imageCount: number;
+  const bounds = resolveHysteresisBounds(options);
+  const domWm = options.hysteresis!.watermarks.dom;
+  const imgWm = options.hysteresis!.watermarks.images;
+  const includeImages = !options.skipImageTrim;
+
+  const domStreams = includeDom ? new Map<string, DomHysteresisItem[]>() : undefined;
+  const imageStreams = includeImages ? new Map<string, ImageHysteresisItem[]>() : undefined;
+  const mediaIndices: number[] = [];
+  const otherIndices: number[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i];
+    if (m.role !== "tool") continue;
+    const name = m.name || "";
+    const browser = isBrowserToolName(name);
+    const appuse = !browser && isAppuseToolName(name);
+    const uiVisual = !browser && !appuse && isUiPolishVisualToolName(name);
+    const isRead = !browser && !appuse && !uiVisual && name === "read";
+    const hasImages = Boolean(m.images?.length);
+    const seq = m.seq ?? (i + 1);
+
+    let parsed: { prefix: string; value: Obj } | undefined;
+    let parsedReady = false;
+    const getParsed = () => {
+      if (!parsedReady) {
+        parsed = resultBody(m);
+        parsedReady = true;
+      }
+      return parsed;
     };
-    const streams = new Map<string, ImageItem[]>();
-    const mediaIndices: number[] = [];
-    const otherIndices: number[] = [];
-    for (let i = 0; i < rows.length; i++) {
-      const m = rows[i];
-      if (m.role !== "tool" || !m.images?.length) continue;
-      const chrome = isBrowserToolName(m.name || ""),
-        appuse = !chrome && isAppuseToolName(m.name || ""),
-        uiVisual = !chrome && !appuse && isUiPolishVisualToolName(m.name || ""),
-        isRead = !chrome && !appuse && !uiVisual && m.name === "read";
-      if (!chrome && !appuse && !uiVisual && !isRead) {
+
+    if (domStreams && (browser || appuse)) {
+      const p = getParsed();
+      const value = p?.value;
+      if (value) {
+        if (browser) {
+          const tab = value.tabTag ?? value.tab;
+          const hasDom = Boolean(
+            value.pages?.length ||
+              value.frameStream?.length ||
+              typeof value.elements === "string" ||
+              typeof value.text === "string" ||
+              (value.archivePath && value.documentPath && value.preview),
+          );
+          if (tab && hasDom) {
+            const key = `browser:${tab}`;
+            let list = domStreams.get(key);
+            if (!list) domStreams.set(key, (list = []));
+            list.push({ index: i, seq, kind: "browser", parsed: p! });
+          }
+        } else {
+          const hasControls = Boolean(
+            (Array.isArray(value.elements) && value.elements.length) ||
+              typeof value.elements === "string" ||
+              (Array.isArray(value.items) && value.items.length),
+          );
+          if (hasControls) {
+            const key = appuseStreamKey(value, m.images);
+            let list = domStreams.get(key);
+            if (!list) domStreams.set(key, (list = []));
+            list.push({ index: i, seq, kind: "appuse", parsed: p! });
+          }
+        }
+      }
+    }
+
+    if (imageStreams && hasImages) {
+      if (!browser && !appuse && !uiVisual && !isRead) {
         otherIndices.push(i);
         continue;
       }
-      const kind: ImageKind = chrome
+      const kind: ImageKind = browser
         ? "chrome"
         : appuse
           ? "appuse"
           : uiVisual
             ? "uiVisual"
             : "read";
-      const parsed = resultBody(m);
+      const p = getParsed();
       const mediaUrl =
-        chrome && parsed?.value?.mediaReady && typeof parsed.value.url === "string"
-          ? parsed.value.url.trim().replace(/#.*$/, "")
+        browser && p?.value?.mediaReady && typeof p.value.url === "string"
+          ? p.value.url.trim().replace(/#.*$/, "")
           : "";
       if (mediaUrl) {
         mediaIndices.push(i);
         continue;
       }
-      const key = chrome
-        ? `browser:${String(parsed?.value.tabTag ?? parsed?.value.tab ?? "")}`
+      const key = browser
+        ? `browser:${String(p?.value.tabTag ?? p?.value.tab ?? "")}`
         : uiVisual
           ? `ui:${m.name}`
           : isRead
             ? "read"
-            : `appuse:${String(
-                parsed?.value.images?.[0]?.frameStream ??
-                  (m.images[0] as Obj)?.frameStream ??
-                  parsed?.value.images?.[0]?.imageId ??
-                  (parsed?.value.windowId != null ? `win-${parsed.value.windowId}` : "desktop"),
-              )}`;
-      let list = streams.get(key);
-      if (!list) streams.set(key, list = []);
+            : appuseStreamKey(p?.value, m.images);
+      let list = imageStreams.get(key);
+      if (!list) imageStreams.set(key, (list = []));
       list.push({
         index: i,
-        seq: m.seq ?? (i + 1),
+        seq,
         key,
         kind,
-        parsed,
-        imageCount: m.images.length,
+        parsed: p,
+        imageCount: m.images!.length,
       });
     }
-    // 1. Per-stream stepped hysteresis: retain up to `high`, batch-evict down to `low`.
-    for (const [key, items] of streams) {
-      const kind = items[0].kind;
-      const streamLow = kind === "uiVisual" ? uiLow : kind === "read" ? readLow : low;
-      const streamHigh = kind === "uiVisual" ? uiHigh : kind === "read" ? readHigh : high;
-      let cut = wm[key] ?? 0;
+  }
+
+  let advanced = false;
+  const triggeredStreams = new Set<string>();
+  let globalImageTriggered = false;
+
+  // 1. Per-stream DOM hysteresis: retain up to `high`, batch-evict down to `low`.
+  if (domStreams) {
+    for (const [key, items] of domStreams) {
+      const cut = domWm[key] ?? 0;
       const active = items.filter((it) => it.seq > cut);
-      if (active.length > streamHigh) {
-        const nextCut = active[active.length - streamLow - 1].seq;
-        if (nextCut > cut) {
-          wm[key] = nextCut;
-          cut = nextCut;
-          options.hysteresis.onAdvance?.();
+      if (active.length > bounds.high) {
+        if (advanceStreamWatermark(domWm, key, items, bounds.low)) {
+          advanced = true;
+          triggeredStreams.add(key);
         }
       }
     }
-    // 2. Global retained image cap across browser/appuse/uiVisual streams: batch-evict oldest surviving results when total > maxTotalImages.
-    const surviving: ImageItem[] = [];
-    for (const items of streams.values()) {
+  }
+
+  if (imageStreams) {
+    // 2. Per-stream image hysteresis + lockstep co-advancement for streams whose DOM just triggered.
+    for (const [key, items] of imageStreams) {
+      const kind = items[0].kind;
+      const streamLow = kind === "uiVisual" ? bounds.uiLow : kind === "read" ? bounds.readLow : bounds.low;
+      const streamHigh = kind === "uiVisual" ? bounds.uiHigh : kind === "read" ? bounds.readHigh : bounds.high;
+      const cut = imgWm[key] ?? 0;
+      const active = items.filter((it) => it.seq > cut);
+      const crossedHigh = active.length > streamHigh;
+      if (crossedHigh || triggeredStreams.has(key)) {
+        if (advanceStreamWatermark(imgWm, key, items, streamLow)) {
+          advanced = true;
+          if (crossedHigh) triggeredStreams.add(key);
+        }
+      }
+    }
+
+    // 3. Global retained image cap across browser/appuse/uiVisual streams: batch-evict oldest surviving results when total > maxTotalImages.
+    const surviving: ImageHysteresisItem[] = [];
+    for (const items of imageStreams.values()) {
       for (const it of items) {
         if (it.kind === "read") continue;
-        if (it.seq > (wm[it.key] ?? 0)) surviving.push(it);
+        if (it.seq > (imgWm[it.key] ?? 0)) surviving.push(it);
       }
     }
     surviving.sort((a, b) => a.seq - b.seq || a.index - b.index);
     let totalImages = surviving.reduce((sum, it) => sum + it.imageCount, 0);
-    if (totalImages > maxTotalImages) {
-      const targetImages = Math.min(low, maxTotalImages);
+    if (totalImages > bounds.maxTotalImages) {
+      const targetImages = Math.min(bounds.low, bounds.maxTotalImages);
       for (let k = 0; k < surviving.length - 1 && totalImages > targetImages; k++) {
         const it = surviving[k];
-        if (it.seq > (wm[it.key] ?? 0)) {
-          wm[it.key] = it.seq;
-          options.hysteresis.onAdvance?.();
+        if (it.seq > (imgWm[it.key] ?? 0)) {
+          imgWm[it.key] = it.seq;
+          advanced = true;
+          globalImageTriggered = true;
+          triggeredStreams.add(it.key);
         }
         totalImages -= it.imageCount;
       }
     }
-    // 3. Apply eviction for all items at or below their stream's monotonic watermark.
-    for (const items of streams.values()) {
+  }
+
+  // 4. Lockstep DOM co-advancement whenever a stream's images crossed `high` or the global image cap evicted.
+  if (domStreams) {
+    for (const [key, items] of domStreams) {
+      if (!globalImageTriggered && !triggeredStreams.has(key)) continue;
+      if (advanceStreamWatermark(domWm, key, items, bounds.low)) {
+        advanced = true;
+      }
+    }
+  }
+
+  if (advanced) options.hysteresis!.onAdvance?.();
+
+  // 5. Apply DOM omission for all items at or below their stream's monotonic DOM watermark.
+  const domOmittedIndices = new Set<number>();
+  if (domStreams) {
+    for (const [key, items] of domStreams) {
+      const cut = domWm[key] ?? 0;
+      if (cut <= 0) continue;
       for (const it of items) {
-        if (it.seq > (wm[it.key] ?? 0)) continue;
+        if (it.seq > cut) continue;
         const m = rows[it.index];
+        const value = it.parsed.value;
+        if (it.kind === "browser") {
+          const { pages: _pages, frameStream: _frameStream, preview: _preview, elements: _elements, text: _text, ...rest } = value;
+          rest.domOmitted = rest.documentPath
+            ? `[DOM 已移出上下文：${rest.documentPath}，需要时用 read 分页读回]`
+            : "该标签仅保留最近两次 DOM；旧观察正文已省略。";
+          rows[it.index] = { ...m, text: it.parsed.prefix + JSON.stringify(rest) };
+        } else {
+          const { elements: _elements, items: _items, ...rest } = value;
+          rest.elementsOmitted = "仅保留最近两次桌面控件清单；旧控件列表已省略。";
+          rows[it.index] = { ...m, text: it.parsed.prefix + JSON.stringify(rest) };
+        }
+        domOmittedIndices.add(it.index);
+      }
+    }
+  }
+
+  if (imageStreams) {
+    // 6. Apply image omission for all items at or below their stream's monotonic image watermark.
+    for (const items of imageStreams.values()) {
+      for (const it of items) {
+        if (it.seq > (imgWm[it.key] ?? 0)) continue;
+        const m = rows[it.index];
+        const freshParsed = domOmittedIndices.has(it.index) ? resultBody(m) : it.parsed;
         rows[it.index] = omitRowImages(
           m,
           m.images!.map(() => false),
           it.kind,
-          it.parsed,
+          freshParsed,
         );
       }
     }
-    // 4. Preserve standalone mediaReady docs (up to 6 distinct URLs per tab).
+
+    // 7. Preserve standalone mediaReady docs (up to 6 distinct URLs per tab).
     if (mediaIndices.length) {
       const mediaTabs = new Map<string, { paths: Set<string>; mediaUrls: Set<string> }>();
       for (let k = mediaIndices.length - 1; k >= 0; k--) {
@@ -914,16 +1002,19 @@ export function historyImages(
         const parsed = resultBody(m);
         const key = `browser:${String(parsed?.value.tabTag ?? parsed?.value.tab ?? "")}`;
         let tab = mediaTabs.get(key);
-        if (!tab) mediaTabs.set(key, tab = { paths: new Set(), mediaUrls: new Set() });
+        if (!tab) mediaTabs.set(key, (tab = { paths: new Set(), mediaUrls: new Set() }));
         const mediaUrl = String(parsed?.value.url || "").trim().replace(/#.*$/, "");
         const allowMedia = !tab.mediaUrls.has(mediaUrl) && tab.mediaUrls.size < 6;
         const keep = m.images!.map((image) => allowMedia && !(image.path && tab.paths.has(image.path)));
-        m.images!.forEach((image, j) => { if (keep[j] && image.path) tab.paths.add(image.path); });
+        m.images!.forEach((image, j) => {
+          if (keep[j] && image.path) tab.paths.add(image.path);
+        });
         if (keep.some(Boolean)) tab.mediaUrls.add(mediaUrl);
         if (!keep.every(Boolean)) rows[idx] = omitRowImages(m, keep, "chrome", parsed);
       }
     }
-    // 5. Trim non-browser/appuse/uiVisual/read tool images only when trimImages is active.
+
+    // 8. Trim non-browser/appuse/uiVisual/read tool images only when trimImages is active.
     if (options.trimImages && otherIndices.length > 2) {
       for (let k = 0; k < otherIndices.length - 2; k++) {
         const idx = otherIndices[k];
@@ -931,7 +1022,19 @@ export function historyImages(
         rows[idx] = omitRowImages(m, m.images!.map(() => false), "other", undefined);
       }
     }
-    return rows;
+  }
+
+  return rows;
+}
+
+export function historyImages(
+  input: Message[],
+  options: HistoryProjectionOptions = {},
+): Message[] {
+  if (options.skipImageTrim) return input;
+  const rows = [...input];
+  if (options.hysteresis) {
+    return projectHysteresis(rows, options, false);
   }
   type Entry = {
     idx: number;

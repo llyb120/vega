@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue';
 import MessageText from './MessageText.vue';
 import { formatToolText, formatToolValue } from './tool-format.js';
 import { openImageFromEvent } from './image-lightbox.js';
-import { messageDiagnosticsLabel, phaseDiagnosticsSummary, phaseVerificationInfo } from './agent-phases.js';
+import { messageDiagnosticsLabel, phaseDiagnosticsSummary, phaseStatusLabel, phaseVerificationInfo } from './agent-phases.js';
 
 const props = defineProps({
   phase: { type: Object, required: true },
@@ -42,7 +42,7 @@ const cliResult = computed(() => {
 });
 const verification = computed(() => phaseVerificationInfo(props.phase));
 const diagnostics = computed(() => phaseDiagnosticsSummary(props.phase));
-const statuses = { returned: '已交回', blocked: '受阻交回', interrupted: '插话中断', error: '调用失败', queued: '等待工作区', unconfirmed: '尚无返回记录' };
+const statusLabel = computed(() => phaseStatusLabel(props.phase));
 
 function onImageClick(event) {
   if (event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -55,13 +55,13 @@ function onImageClick(event) {
   <details class="agent-phase" :class="phase.name" :open="open" @toggle="open = $event.target.open">
     <summary>
       <strong>{{ phase.name === 'code_agent' ? '编码阶段' : phase.name === 'ui_polish_agent' ? 'UI 精调阶段' : '浏览器阶段' }}</strong> · {{ phase.task || '查看执行详情' }}
-      <small>{{ statuses[phase.status] || phase.status }}</small>
+      <small>{{ statusLabel }}</small>
       <span v-if="verification" class="badge phase-badge" :class="verification.tone" :title="verification.title">{{ verification.label }}</span>
       <span v-if="diagnostics" class="badge phase-badge phase-diag" :title="diagnostics.title">{{ diagnostics.label }}</span>
     </summary>
     <section v-if="open">
       <p class="hint">
-        {{ phase.name }} · 委托 #{{ phase.seq }}<template v-if="phase.executor"> · {{ phase.executor }}</template>
+        {{ phase.name }} · 委托 #{{ phase.seq }}<template v-if="phase.executor"> · {{ phase.executor }}</template><template v-if="phase.resumedBySeq"> · 已在 #{{ phase.resumedBySeq }} 续做</template><template v-if="phase.checkpointed"> · 检查点收尾<template v-if="phase.checkpointTrigger">（{{ phase.checkpointTrigger }}）</template></template>
         <button v-if="phase.phaseSession" type="button" class="sm ghost phase-open" @click="emit('open', phase.phaseSession)">查看完整子阶段</button>
       </p>
       <p v-if="!phase.callId" class="hint">当前页不含委托起点，可向上加载更早记录。</p>

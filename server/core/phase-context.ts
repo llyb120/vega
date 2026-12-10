@@ -1,5 +1,6 @@
 import {
   buildCodeCheckpointLedger,
+  evaluatePhaseVerification,
   extractFinalPhaseText,
   extractPhaseEvidence,
   type BrowserPhaseEvidence,
@@ -7,6 +8,7 @@ import {
   type CodePhaseEvidence,
   type PhaseEvidence,
   type PhaseRole,
+  type PhaseStatus,
   type PhaseVerification,
   type PhaseVerificationStatus,
   type UiPolishPhaseEvidence,
@@ -40,6 +42,13 @@ export type TaskBriefNote = {
   updatedAt: number;
 };
 
+export type TaskBriefPhaseBudgetStats = {
+  elapsedMs: number;
+  effectiveTokens: number;
+  rawTotalTokens: number;
+  extensionsUsed: number;
+};
+
 export type TaskBriefPhaseEntry = {
   phaseSession: string;
   role: PhaseRole;
@@ -48,6 +57,9 @@ export type TaskBriefPhaseEntry = {
   executionTarget?: "cloud" | "client";
   clientName?: string;
   status: string;
+  checkpointed?: boolean;
+  checkpointTrigger?: "duration" | "tokens";
+  budgetStats?: TaskBriefPhaseBudgetStats;
   verificationStatus?: PhaseVerificationStatus;
   unmetChecks?: string[];
   taskSummary: string;
@@ -220,6 +232,62 @@ export async function deleteTaskBriefNote(
   return { brief, removed };
 }
 
+function sanitizeBudgetStats(raw: unknown): TaskBriefPhaseBudgetStats | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const num = (v: unknown) => {
+    const n = Number(v ?? 0);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : 0;
+  };
+  return {
+    elapsedMs: num(r.elapsedMs),
+    effectiveTokens: num(r.effectiveTokens),
+    rawTotalTokens: num(r.rawTotalTokens),
+    extensionsUsed: num(r.extensionsUsed),
+  };
+}
+
+function isLockPausedStatus(status: string | undefined): boolean {
+  return status === "paused_for_lock" || status === "queued";
+}
+
+function buildMergedEvidenceForVerification(
+  role: PhaseRole,
+  merged: TaskBriefPhaseEntry,
+  latestCodeEv?: CodePhaseEvidence,
+): PhaseEvidence {
+  const passedCount = Math.max(merged.passedChecks?.length || 0, Number(latestCodeEv?.passedChecks || 0));
+  if (role === "code_agent") {
+    return {
+      filesChanged: merged.filesChanged || [],
+      commands: latestCodeEv?.commands || [],
+      failedCommands: latestCodeEv?.failedCommands || 0,
+      ...(passedCount > 0 ? { passedChecks: passedCount } : {}),
+    };
+  }
+  const baseBrowser: BrowserPhaseEvidence = {
+    visitedUrls: merged.visitedUrls || [],
+    tabs: merged.tabs || [],
+    screenshots: merged.screenshots || [],
+    documentPaths: merged.documentPaths || [],
+    errors: merged.errors || [],
+  };
+  if (role === "browser_agent") return baseBrowser;
+  return {
+    filesChanged: merged.filesChanged || [],
+    commands: latestCodeEv?.commands || [],
+    failedCommands: latestCodeEv?.failedCommands || 0,
+    ...(passedCount > 0 ? { passedChecks: passedCount } : {}),
+    ...baseBrowser,
+    captures: Array.from({ length: merged.captures || 0 }, () => ({ selector: "", url: "" })),
+    diffs: Array.from({ length: merged.diffs || 0 }, () => ({ url: "" })),
+    specChecks: Array.from({ length: merged.specChecks || 0 }, () => ({ passed: 0, failed: 0, blocked: 0, total: 0 })),
+    patchesApplied: merged.patchesApplied || 0,
+    patchesActive: 0,
+    snapshots: Array.from({ length: merged.snapshots || 0 }, (_, idx) => ({ id: String(idx), url: "" })),
+  };
+}
+
 export async function recordPhaseInBrief(
   store: Store,
   parentSession: string,
@@ -232,6 +300,9 @@ export async function recordPhaseInBrief(
     executionTarget?: "cloud" | "client";
     clientName?: string;
     status: string;
+    checkpointed?: boolean;
+    checkpointTrigger?: "duration" | "tokens";
+    budgetStats?: TaskBriefPhaseBudgetStats;
     verification?: PhaseVerification;
     verificationStatus?: PhaseVerificationStatus;
     unmetChecks?: string[];
@@ -248,6 +319,13 @@ export async function recordPhaseInBrief(
   const codeEv = hasCode ? (entry.evidence as CodePhaseEvidence | undefined) : undefined;
   const browserEv = hasBrowser ? (entry.evidence as BrowserPhaseEvidence | undefined) : undefined;
   const uiEv = entry.role === "ui_polish_agent" ? (entry.evidence as Partial<UiPolishPhaseEvidence> | undefined) : undefined;
+  const lockPaused = isLockPausedStatus(entry.status);
+  const latestCheckpointed = Boolean(entry.checkpointed);
+  const checkpointTrigger =
+    latestCheckpointed && (entry.checkpointTrigger === "duration" || entry.checkpointTrigger === "tokens")
+      ? entry.checkpointTrigger
+      : undefined;
+  const budgetStats = sanitizeBudgetStats(entry.budgetStats);
 
   const filesChanged = uniqStrings(
     [
@@ -256,14 +334,41 @@ export async function recordPhaseInBrief(
     ],
     40,
   );
-  const passedChecks = uniqStrings(entry.codeLedger?.passedChecks || [], 12);
+  const fallbackPassedChecks =
+    !entry.codeLedger?.passedChecks?.length && codeEv?.passedChecks && codeEv.passedChecks > 0
+      ? (codeEv.commands || [])
+          .filter((c) => c.exitCode === 0 && !c.error)
+          .map((c) => oneLine(c.command, 120, redact))
+      : [];
+  const passedChecks = uniqStrings(
+    [...(entry.codeLedger?.passedChecks || []), ...fallbackPassedChecks],
+    12,
+  );
   const oomBlocked = uniqStrings(entry.codeLedger?.oomBlocked || [], 8);
   const failedChecks = uniqStrings(entry.codeLedger?.failedChecks || [], 8);
-  const verificationStatus = entry.verification?.verificationStatus ?? entry.verificationStatus;
-  const rawUnmet = entry.verification?.unmetChecks ?? entry.unmetChecks;
-  const unmetChecks = Array.isArray(rawUnmet)
-    ? uniqStrings(rawUnmet.map((s) => oneLine(s, 80, redact)), 12)
-    : undefined;
+
+  let verificationStatus: PhaseVerificationStatus | undefined;
+  let unmetChecks: string[] | undefined;
+  if (!lockPaused) {
+    verificationStatus = entry.verification?.verificationStatus ?? entry.verificationStatus;
+    const rawUnmet = entry.verification?.unmetChecks ?? entry.unmetChecks;
+    unmetChecks = Array.isArray(rawUnmet)
+      ? uniqStrings(rawUnmet.map((s) => oneLine(s, 80, redact)), 12)
+      : undefined;
+    if (latestCheckpointed) {
+      if (entry.evidence) {
+        const evalRes = evaluatePhaseVerification(entry.role, entry.evidence, {
+          checkpointed: true,
+          status: entry.status as PhaseStatus,
+        });
+        verificationStatus = evalRes.verificationStatus;
+        unmetChecks = uniqStrings([...(unmetChecks || []), ...evalRes.unmetChecks], 12);
+      } else {
+        verificationStatus = "unverified";
+        unmetChecks = uniqStrings([...(unmetChecks || []), "phase_checkpointed"], 12);
+      }
+    }
+  }
   const uiCaptures = Array.isArray(uiEv?.captures) ? uiEv!.captures.length : undefined;
   const uiDiffs = Array.isArray(uiEv?.diffs) ? uiEv!.diffs.length : undefined;
   const uiSpecChecks = Array.isArray(uiEv?.specChecks) ? uiEv!.specChecks.length : undefined;
@@ -278,8 +383,11 @@ export async function recordPhaseInBrief(
     ...(entry.executionTarget ? { executionTarget: entry.executionTarget } : {}),
     ...(entry.clientName ? { clientName: entry.clientName } : {}),
     status: entry.status,
-    ...(verificationStatus ? { verificationStatus } : {}),
-    ...(unmetChecks?.length ? { unmetChecks } : {}),
+    ...(latestCheckpointed ? { checkpointed: true } : {}),
+    ...(checkpointTrigger ? { checkpointTrigger } : {}),
+    ...(budgetStats ? { budgetStats } : {}),
+    ...(!lockPaused && verificationStatus ? { verificationStatus } : {}),
+    ...(!lockPaused && unmetChecks?.length ? { unmetChecks } : {}),
     taskSummary: oneLine(entry.task, 240, redact),
     resultSummary: safeText(entry.result, 700, redact),
     ...(filesChanged.length ? { filesChanged } : {}),
@@ -327,21 +435,27 @@ export async function recordPhaseInBrief(
       const mergedSpecChecks = sumOpt(prev.specChecks, nextEntry.specChecks);
       const mergedPatchesApplied = sumOpt(prev.patchesApplied, nextEntry.patchesApplied);
       const mergedSnapshots = sumOpt(prev.snapshots, nextEntry.snapshots);
+      const mergedFiles = uniqStrings([...(prev.filesChanged || []), ...(nextEntry.filesChanged || [])], 40);
+      const prevPassedSet = new Set(prev.passedChecks || []);
+      const latestEditedFiles = (codeEv?.filesChanged?.length || 0) > 0;
+      const latestHasFreshCheck = Boolean(
+        (codeEv?.passedChecks && codeEv.passedChecks > 0) ||
+          (entry.codeLedger?.passedChecks || []).some((c) => !prevPassedSet.has(c)),
+      );
+      const stalePriorChecksInvalidated = latestEditedFiles && !latestHasFreshCheck;
+      const mergedPassed = stalePriorChecksInvalidated
+        ? []
+        : uniqStrings([...(prev.passedChecks || []), ...(nextEntry.passedChecks || [])], 12);
+      const mergedOom = uniqStrings([...(prev.oomBlocked || []), ...(nextEntry.oomBlocked || [])], 8);
       const merged: TaskBriefPhaseEntry = {
         ...prev,
         ...nextEntry,
         taskSummary: prev.taskSummary && nextEntry.taskSummary && prev.taskSummary !== nextEntry.taskSummary
           ? clip(`${prev.taskSummary} → ${nextEntry.taskSummary}`, 280)
           : (nextEntry.taskSummary || prev.taskSummary),
-        ...(uniqStrings([...(prev.filesChanged || []), ...(nextEntry.filesChanged || [])], 40).length
-          ? { filesChanged: uniqStrings([...(prev.filesChanged || []), ...(nextEntry.filesChanged || [])], 40) }
-          : {}),
-        ...(uniqStrings([...(prev.passedChecks || []), ...(nextEntry.passedChecks || [])], 12).length
-          ? { passedChecks: uniqStrings([...(prev.passedChecks || []), ...(nextEntry.passedChecks || [])], 12) }
-          : {}),
-        ...(uniqStrings([...(prev.oomBlocked || []), ...(nextEntry.oomBlocked || [])], 8).length
-          ? { oomBlocked: uniqStrings([...(prev.oomBlocked || []), ...(nextEntry.oomBlocked || [])], 8) }
-          : {}),
+        ...(mergedFiles.length ? { filesChanged: mergedFiles } : {}),
+        ...(mergedPassed.length ? { passedChecks: mergedPassed } : {}),
+        ...(mergedOom.length ? { oomBlocked: mergedOom } : {}),
         ...(mergedUrls.size ? { visitedUrls: [...mergedUrls.values()].slice(-16) } : {}),
         ...(mergedTabs.size ? { tabs: [...mergedTabs.values()].slice(-8) } : {}),
         ...(mergedShots.length ? { screenshots: mergedShots } : {}),
@@ -352,9 +466,32 @@ export async function recordPhaseInBrief(
         ...(mergedPatchesApplied !== undefined ? { patchesApplied: mergedPatchesApplied } : {}),
         ...(mergedSnapshots !== undefined ? { snapshots: mergedSnapshots } : {}),
       };
-      // Clear stale unmetChecks when a resumed run explicitly reports a clean verification status.
-      if (verificationStatus && (!unmetChecks || !unmetChecks.length)) {
+      if (stalePriorChecksInvalidated) {
+        delete merged.passedChecks;
+      }
+      // Update checkpoint flags strictly to the latest run's value (clear if resumed run finished cleanly).
+      if (latestCheckpointed) {
+        merged.checkpointed = true;
+        if (checkpointTrigger) merged.checkpointTrigger = checkpointTrigger;
+        else delete merged.checkpointTrigger;
+      } else {
+        delete merged.checkpointed;
+        delete merged.checkpointTrigger;
+      }
+      if (budgetStats) merged.budgetStats = budgetStats;
+
+      if (lockPaused) {
+        delete merged.verificationStatus;
         delete merged.unmetChecks;
+      } else {
+        const mergedEvidence = buildMergedEvidenceForVerification(entry.role, merged, codeEv);
+        const reEvaluated = evaluatePhaseVerification(entry.role, mergedEvidence, {
+          checkpointed: latestCheckpointed,
+          status: entry.status as PhaseStatus,
+        });
+        merged.verificationStatus = reEvaluated.verificationStatus;
+        if (reEvaluated.unmetChecks.length) merged.unmetChecks = reEvaluated.unmetChecks;
+        else delete merged.unmetChecks;
       }
       current.phases[existingIdx] = merged;
     } else {
@@ -393,16 +530,29 @@ function derivePhasesFromParentMessages(parentRows: readonly Message[], redact?:
     const info = m.callId ? callArgs.get(m.callId) : undefined;
     const role = m.name as PhaseRole;
     const ev = parsed?.evidence && typeof parsed.evidence === "object" ? parsed.evidence : undefined;
+    const derivedStatus = String(parsed?.status || (m.error ? "error" : "completed"));
+    const derivedLockPaused = isLockPausedStatus(derivedStatus);
+    const derivedCheckpointed = parsed?.checkpointed === true;
+    const derivedTrigger =
+      derivedCheckpointed && (parsed?.checkpointTrigger === "duration" || parsed?.checkpointTrigger === "tokens")
+        ? parsed.checkpointTrigger
+        : derivedCheckpointed && (parsed?.checkpoint?.trigger === "duration" || parsed?.checkpoint?.trigger === "tokens")
+          ? parsed.checkpoint.trigger
+          : undefined;
+    const derivedBudget = sanitizeBudgetStats(parsed?.budgetStats);
     const entry: TaskBriefPhaseEntry = {
       phaseSession: psid,
       role,
       seq: info?.seq || m.seq || 0,
       ...(m.callId ? { callId: m.callId } : {}),
-      status: String(parsed?.status || (m.error ? "error" : "completed")),
-      ...(parsed?.verificationStatus === "verified" || parsed?.verificationStatus === "unverified" || parsed?.verificationStatus === "not_applicable"
+      status: derivedStatus,
+      ...(derivedCheckpointed ? { checkpointed: true } : {}),
+      ...(derivedTrigger ? { checkpointTrigger: derivedTrigger } : {}),
+      ...(derivedBudget ? { budgetStats: derivedBudget } : {}),
+      ...(!derivedLockPaused && (parsed?.verificationStatus === "verified" || parsed?.verificationStatus === "unverified" || parsed?.verificationStatus === "not_applicable")
         ? { verificationStatus: parsed.verificationStatus }
         : {}),
-      ...(Array.isArray(parsed?.unmetChecks) && parsed.unmetChecks.length
+      ...(!derivedLockPaused && Array.isArray(parsed?.unmetChecks) && parsed.unmetChecks.length
         ? { unmetChecks: uniqStrings(parsed.unmetChecks.map((s: any) => oneLine(s, 80, redact)), 12) }
         : {}),
       taskSummary: oneLine(info?.task || "", 240, redact),
@@ -695,6 +845,8 @@ export async function buildPhaseContextBrief(
     }
     for (const p of recent) {
       const meta: string[] = [];
+      if (p.checkpointed) meta.push(`状态=checkpointed${p.checkpointTrigger ? `(${p.checkpointTrigger})` : ""}`);
+      else if (isLockPausedStatus(p.status)) meta.push("状态=paused_for_lock");
       if (p.executionTarget) meta.push(p.executionTarget === "client" ? `端=本机(${p.clientName || "client"})` : "端=云端");
       if (p.verificationStatus === "unverified") meta.push(`校验=unverified${p.unmetChecks?.length ? `(${p.unmetChecks.join(",")})` : ""}`);
       if (p.filesChanged?.length) meta.push(`改文件=${p.filesChanged.length}`);
@@ -854,6 +1006,9 @@ export async function executePhaseContextTool(
         phaseSession: p.phaseSession,
         role: p.role,
         status: p.status,
+        ...(p.checkpointed ? { checkpointed: true } : {}),
+        ...(p.checkpointTrigger ? { checkpointTrigger: p.checkpointTrigger } : {}),
+        ...(p.budgetStats ? { budgetStats: p.budgetStats } : {}),
         ...(p.verificationStatus ? { verificationStatus: p.verificationStatus } : {}),
         ...(p.unmetChecks?.length ? { unmetChecks: p.unmetChecks } : {}),
         taskSummary: p.taskSummary,

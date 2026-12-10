@@ -301,7 +301,27 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
     } else if (calls === 5) completion(res, { tool_calls: [call("verified", "employee", {
       action: "progress", text: "checked job123", plan: [{ content: "check job123", status: "completed" }],
     })] });
-    else completion(res, { tool_calls: [call("complete", "employee", { action: "complete", deliverableRef: [], text: "job123 complete; verified original job status" })] });
+    else if (calls === 6) completion(res, { tool_calls: [call("complete", "employee", { action: "complete", deliverableRef: [], text: "job123 complete; verified original job status" })] });
+    else {
+      const lastComplete = [...(q.messages || [])].reverse().find((m: any) => m.role === "tool" && typeof m.content === "string" && m.content.includes("outline_review_required"));
+      assert(lastComplete, "unverified browser_agent phase must trigger host phase audit outline_review_required");
+      const parsed = JSON.parse(String(lastComplete.content).replace(/^\[m\d+\]\s*/, ""));
+      assert(Array.isArray(parsed.changedSteps) && parsed.changedSteps.length >= 1);
+      completion(res, {
+        tool_calls: [
+          call("complete-reviewed", "employee", {
+            action: "complete",
+            deliverableRef: [],
+            text: "job123 complete; verified original job status",
+            outlineReview: parsed.changedSteps.map((requirement: string) => ({
+              requirement,
+              status: "not_applicable",
+              evidence: "mock browser_agent returned text-only boundary confirmation",
+            })),
+          }),
+        ],
+      });
+    }
   });
   const e = await setup(url),
     cfg = await e.config();
@@ -341,8 +361,8 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
   const allSessions = await e.store.sessions();
   assert.equal(allSessions.filter((s) => !s.phaseRole).length, 1, "one coordinator session");
   assert.equal(allSessions.filter((s) => s.phaseRole === "browser_agent").length, 1, "one isolated browser_agent phase session");
-  // 1 browser_agent call + vision specialist (with 1-shot exit self-check) + defer, then deferred resume + progress + complete.
-  assert.equal(calls, 6);
+  // 1 browser_agent call + vision specialist (with 1-shot exit self-check) + defer, then deferred resume + progress + complete + phase-audit outlineReview complete.
+  assert.equal(calls, 7);
   assert.equal(e.employee.busy.size, 0);
 });
 test("all Vue components use Vapor compiler, not VDOM fallback", () => {

@@ -3,7 +3,16 @@ import assert from "node:assert/strict";
 import { Store, type Message } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import { Employee } from "../server/core/employee";
-import { promptHistory, historyImages, epochPruneCount, HISTORY_RETENTION_EPOCH } from "../server/core/history";
+import {
+  promptHistory,
+  historyImages,
+  epochPruneCount,
+  HISTORY_RETENTION_EPOCH,
+  HISTORY_HYSTERESIS_HIGH_DEFAULT,
+  HISTORY_HYSTERESIS_LOW_DEFAULT,
+  HISTORY_MAX_TOTAL_IMAGES_DEFAULT,
+  type HistoryEvictionState,
+} from "../server/core/history";
 test("completed records and business keys are not silently deleted when history exceeds200", async () => {
   const store = await Store.open(":memory:"),
     employee = new Employee(store, new Vault(store), {
@@ -289,4 +298,527 @@ test("historyImages applies bounded epoch retention to read-tool images even wit
     tight.flatMap((m) => (m.images || []).map((im) => im.path)),
     ["/tmp/shot-9.png", "/tmp/shot-10.png"],
   );
+});
+
+test("hysteresis lockstep co-advances DOM and image watermarks on the same turn for mixed image-only, DOM-only, and ui_capture_element streams", () => {
+  assert.equal(HISTORY_HYSTERESIS_HIGH_DEFAULT, 10);
+  assert.equal(HISTORY_HYSTERESIS_LOW_DEFAULT, 2);
+  assert.equal(HISTORY_MAX_TOTAL_IMAGES_DEFAULT, 10);
+
+  const countActiveDom = (projected: Message[], tab: string) =>
+    projected.filter((m) => {
+      if (m.role !== "tool" || !m.text) return false;
+      try {
+        const v = JSON.parse(m.text);
+        return (v.tabTag ?? v.tab) === tab && (typeof v.elements === "string" || typeof v.text === "string");
+      } catch {
+        return false;
+      }
+    }).length;
+
+  // (1) Early image-only browser_tabs(open) (archived, no DOM) + DOM+image browser_act turns:
+  // previously images evicted on Turn 7 and DOM evicted on Turn 8 (back-to-back cache busts).
+  // Now both wait through Turn 10 and evict in lockstep on Turn 11, with ZERO mutation on Turn 12.
+  {
+    const wm: HistoryEvictionState = { dom: {}, images: {} };
+    const rows: Message[] = [{ seq: 1, role: "user", text: "walkthrough" }];
+    let seq = 2;
+    let advanceCalls = 0;
+
+    // Turn 1: archived browser_tabs(open) -> image present, DOM omitted by compaction fallback.
+    rows.push(
+      { seq: seq++, role: "assistant", calls: [{ id: "open-1", name: "browser_tabs", arguments: { action: "open" } }] },
+      {
+        seq: seq++,
+        role: "tool",
+        callId: "open-1",
+        name: "browser_tabs",
+        text: JSON.stringify({
+          tabTag: "C1",
+          contextCompacted: true,
+          evidenceOmitted: true,
+          images: [{ path: "/open-1.jpg", url: "/api/files/open-1.jpg" }],
+        }),
+        images: [{ mime: "image/jpeg", path: "/open-1.jpg" }],
+      },
+    );
+    let prev = promptHistory(rows, { hysteresis: { watermarks: wm, onAdvance: () => { advanceCalls++; } } });
+    assert.equal(advanceCalls, 0);
+
+    // Turns 2..10: 9 DOM+image browser_act calls -> total 10 images, 9 DOM, zero prefix mutations.
+    for (let t = 2; t <= 10; t++) {
+      rows.push(
+        { seq: seq++, role: "assistant", calls: [{ id: `act-${t}`, name: "browser_act", arguments: {} }] },
+        {
+          seq: seq++,
+          role: "tool",
+          callId: `act-${t}`,
+          name: "browser_act",
+          text: JSON.stringify({
+            tabTag: "C1",
+            elements: `[1] button "B${t}"`,
+            text: `body ${t}`,
+            images: [{ path: `/act-${t}.jpg`, url: `/api/files/act-${t}.jpg` }],
+          }),
+          images: [{ mime: "image/jpeg", path: `/act-${t}.jpg` }],
+        },
+      );
+      const cur = promptHistory(rows, { hysteresis: { watermarks: wm, onAdvance: () => { advanceCalls++; } } });
+      assert.deepEqual(cur.slice(0, prev.length), prev, `Turn ${t} must keep previous prefix byte-identical`);
+      prev = cur;
+    }
+    assert.equal(advanceCalls, 0);
+    assert.equal(wm.dom["browser:C1"] ?? 0, 0);
+    assert.equal(wm.images["browser:C1"] ?? 0, 0);
+
+    // Turn 11: images reach 11 (> HIGH=10) while DOM is only 10 (<= 10) -> BOTH co-advance on Turn 11!
+    rows.push(
+      { seq: seq++, role: "assistant", calls: [{ id: "act-11", name: "browser_act", arguments: {} }] },
+      {
+        seq: seq++,
+        role: "tool",
+        callId: "act-11",
+        name: "browser_act",
+        text: JSON.stringify({
+          tabTag: "C1",
+          elements: `[1] button "B11"`,
+          text: "body 11",
+          images: [{ path: "/act-11.jpg", url: "/api/files/act-11.jpg" }],
+        }),
+        images: [{ mime: "image/jpeg", path: "/act-11.jpg" }],
+      },
+    );
+    const turn11 = promptHistory(rows, { hysteresis: { watermarks: wm, onAdvance: () => { advanceCalls++; } } });
+    assert.equal(advanceCalls, 1, "lockstep co-advancement triggers one combined advance callback");
+    assert.equal(wm.dom["browser:C1"], wm.images["browser:C1"], "DOM and image watermarks advance in lockstep");
+    assert.ok(wm.dom["browser:C1"] > 0);
+    assert.deepEqual(
+      turn11.flatMap((m) => (m.images || []).map((im) => im.path)),
+      ["/act-10.jpg", "/act-11.jpg"],
+      "low=2 recent images stay intact",
+    );
+    assert.equal(countActiveDom(turn11, "C1"), 2, "low=2 recent DOM snapshots stay intact");
+    // Evicted browser_act row must carry BOTH domOmitted and imagesOmitted (no stale-parse clobbering!).
+    const evictedAct = JSON.parse(turn11.find((m) => m.callId === "act-2")!.text!);
+    assert.equal(evictedAct.elements, undefined);
+    assert.equal(evictedAct.text, undefined);
+    assert.ok(evictedAct.domOmitted, "evicted row preserves domOmitted");
+    assert.ok(evictedAct.imagesOmitted, "evicted row preserves imagesOmitted alongside domOmitted");
+
+    // Turn 12: ZERO prefix mutation (no delayed DOM eviction on the next turn!).
+    rows.push(
+      { seq: seq++, role: "assistant", calls: [{ id: "act-12", name: "browser_act", arguments: {} }] },
+      {
+        seq: seq++,
+        role: "tool",
+        callId: "act-12",
+        name: "browser_act",
+        text: JSON.stringify({
+          tabTag: "C1",
+          elements: `[1] button "B12"`,
+          text: "body 12",
+          images: [{ path: "/act-12.jpg", url: "/api/files/act-12.jpg" }],
+        }),
+        images: [{ mime: "image/jpeg", path: "/act-12.jpg" }],
+      },
+    );
+    const turn12 = promptHistory(rows, { hysteresis: { watermarks: wm, onAdvance: () => { advanceCalls++; } } });
+    assert.deepEqual(turn12.slice(0, turn11.length), turn11, "Turn 12 prefix stays byte-identical after Turn 11 lockstep eviction");
+    assert.equal(advanceCalls, 1);
+  }
+
+  // (2) Mirror case: early DOM-only browser_view (no image) + DOM+image turns -> DOM crossing high co-advances images!
+  {
+    const wm: HistoryEvictionState = { dom: {}, images: {} };
+    const rows: Message[] = [{ seq: 1, role: "user", text: "dom-first" }];
+    let seq = 2;
+    rows.push(
+      { seq: seq++, role: "assistant", calls: [{ id: "dom-1", name: "browser_view", arguments: {} }] },
+      {
+        seq: seq++,
+        role: "tool",
+        callId: "dom-1",
+        name: "browser_view",
+        text: JSON.stringify({ tabTag: "C2", elements: "[1] link", text: "dom-only" }),
+      },
+    );
+    for (let t = 2; t <= 11; t++) {
+      rows.push(
+        { seq: seq++, role: "assistant", calls: [{ id: `v-${t}`, name: "browser_view", arguments: {} }] },
+        {
+          seq: seq++,
+          role: "tool",
+          callId: `v-${t}`,
+          name: "browser_view",
+          text: JSON.stringify({
+            tabTag: "C2",
+            elements: `[1] btn ${t}`,
+            text: `body ${t}`,
+            images: [{ path: `/v-${t}.jpg` }],
+          }),
+          images: [{ mime: "image/jpeg", path: `/v-${t}.jpg` }],
+        },
+      );
+    }
+    // At Turn 11: DOM = 11 (> 10), images = 10 (<= 10) -> DOM trigger co-advances images down to low=2 on Turn 11!
+    const turn11 = promptHistory(rows, { hysteresis: { watermarks: wm } });
+    assert.equal(wm.dom["browser:C2"], wm.images["browser:C2"]);
+    assert.equal(countActiveDom(turn11, "C2"), 2);
+    assert.deepEqual(
+      turn11.flatMap((m) => (m.images || []).map((im) => im.path)),
+      ["/v-10.jpg", "/v-11.jpg"],
+    );
+
+    // Turn 12 must NOT trigger a delayed image eviction.
+    rows.push(
+      { seq: seq++, role: "assistant", calls: [{ id: "v-12", name: "browser_view", arguments: {} }] },
+      {
+        seq: seq++,
+        role: "tool",
+        callId: "v-12",
+        name: "browser_view",
+        text: JSON.stringify({
+          tabTag: "C2",
+          elements: "[1] btn 12",
+          text: "body 12",
+          images: [{ path: "/v-12.jpg" }],
+        }),
+        images: [{ mime: "image/jpeg", path: "/v-12.jpg" }],
+      },
+    );
+    const turn12 = promptHistory(rows, { hysteresis: { watermarks: wm } });
+    assert.deepEqual(turn12.slice(0, turn11.length), turn11);
+  }
+
+  // (3) Cross-stream ui_capture_element + browser_view hitting global maxTotalImages=10 ->
+  // global cap eviction co-advances browser:C3 DOM down to low=2 on the same turn!
+  {
+    const wm: HistoryEvictionState = { dom: {}, images: {} };
+    const rows: Message[] = [{ seq: 1, role: "user", text: "ui-polish" }];
+    let seq = 2;
+    rows.push(
+      { seq: seq++, role: "assistant", calls: [{ id: "ui-1", name: "ui_capture_element", arguments: {} }] },
+      {
+        seq: seq++,
+        role: "tool",
+        callId: "ui-1",
+        name: "ui_capture_element",
+        text: JSON.stringify({ path: "/ui-1.png", images: [{ path: "/ui-1.png" }] }),
+        images: [{ mime: "image/png", path: "/ui-1.png" }],
+      },
+    );
+    for (let t = 1; t <= 10; t++) {
+      rows.push(
+        { seq: seq++, role: "assistant", calls: [{ id: `b-${t}`, name: "browser_view", arguments: {} }] },
+        {
+          seq: seq++,
+          role: "tool",
+          callId: `b-${t}`,
+          name: "browser_view",
+          text: JSON.stringify({
+            tabTag: "C3",
+            elements: `[1] el ${t}`,
+            text: `dom ${t}`,
+            images: [{ path: `/b-${t}.jpg` }],
+          }),
+          images: [{ mime: "image/jpeg", path: `/b-${t}.jpg` }],
+        },
+      );
+    }
+    // 1 ui image + 10 browser images = 11 > maxTotalImages(10); browser DOM alone is 10 (<= 10).
+    const turn11 = promptHistory(rows, { hysteresis: { watermarks: wm } });
+    assert.ok((wm.images["ui:ui_capture_element"] ?? 0) > 0, "ui_capture_element evicted by global cap");
+    assert.equal(wm.dom["browser:C3"], wm.images["browser:C3"], "global image cap co-advances browser DOM in lockstep");
+    assert.equal(countActiveDom(turn11, "C3"), 2);
+    assert.deepEqual(
+      turn11.flatMap((m) => (m.images || []).map((im) => im.path)),
+      ["/b-9.jpg", "/b-10.jpg"],
+    );
+
+    // Next turn stays 100% byte-identical on prefix.
+    rows.push(
+      { seq: seq++, role: "assistant", calls: [{ id: "b-11", name: "browser_view", arguments: {} }] },
+      {
+        seq: seq++,
+        role: "tool",
+        callId: "b-11",
+        name: "browser_view",
+        text: JSON.stringify({
+          tabTag: "C3",
+          elements: "[1] el 11",
+          text: "dom 11",
+          images: [{ path: "/b-11.jpg" }],
+        }),
+        images: [{ mime: "image/jpeg", path: "/b-11.jpg" }],
+      },
+    );
+    const turn12 = promptHistory(rows, { hysteresis: { watermarks: wm } });
+    assert.deepEqual(turn12.slice(0, turn11.length), turn11);
+  }
+});
+
+test("60-turn mixed browser sequence sharply reduces prefix mutations, eliminates back-to-back cache busts, and preserves monotonicity + low=2", () => {
+  const runSequence = (opts?: { high?: number; low?: number; maxTotalImages?: number }) => {
+    const wm: HistoryEvictionState = { dom: {}, images: {} };
+    const rows: Message[] = [{ seq: 1, role: "user", text: "60-turn browser audit" }];
+    let seq = 2;
+    let prev: Message[] | undefined;
+    const mutationTurns: number[] = [];
+    const prevDomWm: Record<string, number> = {};
+    const prevImgWm: Record<string, number> = {};
+    const everOmittedDom = new Set<string>();
+    const everOmittedImg = new Set<string>();
+
+    for (let turn = 1; turn <= 60; turn++) {
+      if (turn === 1) {
+        // Archived browser_tabs(open): image-only without DOM (real-world phase offset trigger).
+        rows.push(
+          { seq: seq++, role: "assistant", calls: [{ id: `t-${turn}`, name: "browser_tabs", arguments: { action: "open" } }] },
+          {
+            seq: seq++,
+            role: "tool",
+            callId: `t-${turn}`,
+            name: "browser_tabs",
+            text: JSON.stringify({
+              tabTag: "C1",
+              contextCompacted: true,
+              evidenceOmitted: true,
+              images: [{ path: `/t-${turn}.jpg` }],
+            }),
+            images: [{ mime: "image/jpeg", path: `/t-${turn}.jpg` }],
+          },
+        );
+      } else if (turn % 15 === 0) {
+        // Occasional ui_capture_element image-only turn on a separate stream.
+        rows.push(
+          { seq: seq++, role: "assistant", calls: [{ id: `t-${turn}`, name: "ui_capture_element", arguments: {} }] },
+          {
+            seq: seq++,
+            role: "tool",
+            callId: `t-${turn}`,
+            name: "ui_capture_element",
+            text: JSON.stringify({ path: `/ui-${turn}.png`, images: [{ path: `/ui-${turn}.png` }] }),
+            images: [{ mime: "image/png", path: `/ui-${turn}.png` }],
+          },
+        );
+      } else {
+        rows.push(
+          { seq: seq++, role: "assistant", calls: [{ id: `t-${turn}`, name: "browser_act", arguments: {} }] },
+          {
+            seq: seq++,
+            role: "tool",
+            callId: `t-${turn}`,
+            name: "browser_act",
+            text: JSON.stringify({
+              tabTag: "C1",
+              elements: `[1] btn ${turn}`,
+              text: `page ${turn}`,
+              images: [{ path: `/t-${turn}.jpg` }],
+            }),
+            images: [{ mime: "image/jpeg", path: `/t-${turn}.jpg` }],
+          },
+        );
+      }
+
+      const projected = promptHistory(rows, { hysteresis: { watermarks: wm, ...opts } });
+      if (prev) {
+        const prefixMutated = JSON.stringify(projected.slice(0, prev.length)) !== JSON.stringify(prev);
+        if (prefixMutated) mutationTurns.push(turn);
+      }
+      prev = projected;
+
+      // Monotonicity check on watermarks.
+      for (const [k, v] of Object.entries(wm.dom)) {
+        assert(v >= (prevDomWm[k] ?? 0), `DOM watermark ${k} decreased: ${v} < ${prevDomWm[k]}`);
+        prevDomWm[k] = v;
+      }
+      for (const [k, v] of Object.entries(wm.images)) {
+        assert(v >= (prevImgWm[k] ?? 0), `image watermark ${k} decreased: ${v} < ${prevImgWm[k]}`);
+        prevImgWm[k] = v;
+      }
+
+      // Previously omitted items must never reappear.
+      let activeDom = 0;
+      let activeImg = 0;
+      for (const m of projected) {
+        if (m.role !== "tool" || !m.callId) continue;
+        const parsed = m.text ? JSON.parse(m.text) : {};
+        if (parsed.domOmitted) {
+          everOmittedDom.add(m.callId);
+        } else if (typeof parsed.elements === "string") {
+          assert(!everOmittedDom.has(m.callId), `compacted DOM ${m.callId} reappeared on turn ${turn}`);
+          activeDom++;
+        }
+        if (parsed.imagesOmitted) {
+          everOmittedImg.add(m.callId);
+        } else if (m.images?.length) {
+          assert(!everOmittedImg.has(m.callId), `compacted image ${m.callId} reappeared on turn ${turn}`);
+          activeImg += m.images.length;
+        }
+      }
+      const cap = opts?.maxTotalImages ?? HISTORY_MAX_TOTAL_IMAGES_DEFAULT;
+      assert(activeImg <= cap, `active images ${activeImg} exceeded cap ${cap} on turn ${turn}`);
+      if (turn >= 3) {
+        assert(activeDom >= (opts?.low ?? 2), `at least low recent DOM items must stay intact on turn ${turn} (got ${activeDom})`);
+        assert(activeImg >= (opts?.low ?? 2), `at least low recent image items must stay intact on turn ${turn} (got ${activeImg})`);
+      }
+    }
+
+    // Idempotency check on final projected view.
+    assert.deepEqual(promptHistory(prev!, { hysteresis: { watermarks: wm, ...opts } }), prev);
+    return { mutationTurns, wm };
+  };
+
+  // Default widened stride (high=10 -> low=2, stride=9) + lockstep: only 6 mutations across 60 turns (vs 22 previously)!
+  const wide = runSequence();
+  assert.deepEqual(wide.mutationTurns, [11, 20, 29, 38, 47, 56]);
+  for (let i = 1; i < wide.mutationTurns.length; i++) {
+    assert(wide.mutationTurns[i] - wide.mutationTurns[i - 1] >= 8, "zero back-to-back alternating prefix mutations");
+  }
+
+  // Explicit override (high=6 -> low=2, maxTotalImages=6): still honors explicit options AND eliminates back-to-back pairs (11 vs 22)!
+  const explicit6 = runSequence({ high: 6, low: 2, maxTotalImages: 6 });
+  assert.deepEqual(explicit6.mutationTurns, [7, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57]);
+});
+
+test("hysteresis preserves <= low DOM items when images evict and self-heals legacy desynced watermarks monotonically", () => {
+  // Case A: Tab has 11 image-only turns and only 1 DOM turn -> image eviction must NOT evict the sole DOM item.
+  {
+    const wm: HistoryEvictionState = { dom: {}, images: {} };
+    const rows: Message[] = [{ seq: 1, role: "user", text: "few-dom" }];
+    let seq = 2;
+    for (let t = 1; t <= 11; t++) {
+      rows.push(
+        { seq: seq++, role: "assistant", calls: [{ id: `f-${t}`, name: "browser_act", arguments: {} }] },
+        {
+          seq: seq++,
+          role: "tool",
+          callId: `f-${t}`,
+          name: "browser_act",
+          text: JSON.stringify({
+            tabTag: "C1",
+            ...(t === 2 ? { elements: "[1] sole dom", text: "keep me" } : { contextCompacted: true }),
+            images: [{ path: `/f-${t}.jpg` }],
+          }),
+          images: [{ mime: "image/jpeg", path: `/f-${t}.jpg` }],
+        },
+      );
+    }
+    const out = promptHistory(rows, { hysteresis: { watermarks: wm } });
+    assert.ok((wm.images["browser:C1"] ?? 0) > 0);
+    assert.equal(wm.dom["browser:C1"] ?? 0, 0, "must not advance DOM watermark when active DOM count <= low");
+    const domRow = JSON.parse(out.find((m) => m.callId === "f-2")!.text!);
+    assert.equal(domRow.elements, "[1] sole dom");
+    assert.equal(domRow.domOmitted, undefined);
+    assert.ok(domRow.imagesOmitted, "image on f-2 is evicted while sole DOM remains intact");
+  }
+
+  // Case B: Legacy session with desynced persisted watermarks { dom: 10, images: 0 } self-heals monotonically.
+  {
+    const wm: HistoryEvictionState = { dom: { "browser:C1": 10 }, images: { "browser:C1": 0 } };
+    const rows: Message[] = [{ seq: 1, role: "user", text: "legacy" }];
+    let seq = 2;
+    for (let t = 1; t <= 11; t++) {
+      rows.push(
+        { seq: seq++, role: "assistant", calls: [{ id: `l-${t}`, name: "browser_view", arguments: {} }] },
+        {
+          seq: seq++,
+          role: "tool",
+          callId: `l-${t}`,
+          name: "browser_view",
+          text: JSON.stringify({
+            tabTag: "C1",
+            elements: `[1] el ${t}`,
+            text: `body ${t}`,
+            images: [{ path: `/l-${t}.jpg` }],
+          }),
+          images: [{ mime: "image/jpeg", path: `/l-${t}.jpg` }],
+        },
+      );
+    }
+    const out = promptHistory(rows, { hysteresis: { watermarks: wm } });
+    assert.ok(wm.dom["browser:C1"] >= 10, "DOM watermark stays monotonic");
+    assert.equal(wm.dom["browser:C1"], wm.images["browser:C1"], "desynced legacy watermarks re-sync on first eviction");
+    assert.deepEqual(
+      out.flatMap((m) => (m.images || []).map((im) => im.path)),
+      ["/l-10.jpg", "/l-11.jpg"],
+    );
+  }
+
+  // Case C: Multi-tab global image cap co-advances DOM on all tabs down to low=2 without next-turn mutation;
+  // appuse controls+images also lockstep on the same turn.
+  {
+    const wm: HistoryEvictionState = { dom: {}, images: {} };
+    const rows: Message[] = [{ seq: 1, role: "user", text: "multi-tab-and-appuse" }];
+    let seq = 2;
+    for (let t = 1; t <= 11; t++) {
+      const tab = t % 2 === 1 ? "TabA" : "TabB";
+      rows.push(
+        { seq: seq++, role: "assistant", calls: [{ id: `mt-${t}`, name: "browser_view", arguments: {} }] },
+        {
+          seq: seq++,
+          role: "tool",
+          callId: `mt-${t}`,
+          name: "browser_view",
+          text: JSON.stringify({
+            tabTag: tab,
+            elements: `[1] ${tab}-${t}`,
+            text: `body ${t}`,
+            images: [{ path: `/${tab}-${t}.jpg` }],
+          }),
+          images: [{ mime: "image/jpeg", path: `/${tab}-${t}.jpg` }],
+        },
+      );
+    }
+    const turn11 = promptHistory(rows, { hysteresis: { watermarks: wm } });
+    assert.ok((wm.dom["browser:TabA"] ?? 0) > 0, "TabA DOM co-advances on global image cap");
+    assert.ok((wm.dom["browser:TabB"] ?? 0) > 0, "TabB DOM co-advances on global image cap");
+    assert.equal(turn11.flatMap((m) => m.images || []).length, 2, "global cap retains 2 newest images");
+    const domByTab = (tab: string) =>
+      turn11.filter((m) => m.role === "tool" && m.text && JSON.parse(m.text).tabTag === tab && typeof JSON.parse(m.text).elements === "string").length;
+    assert.equal(domByTab("TabA"), 2, "TabA retains low=2 recent DOM items");
+    assert.equal(domByTab("TabB"), 2, "TabB retains low=2 recent DOM items");
+
+    // Direct historyImages with hysteresis also uses default high=10 / maxTotalImages=10.
+    const imgOnlyWm: HistoryEvictionState = { dom: {}, images: {} };
+    const at10 = historyImages(rows.slice(0, 21), { hysteresis: { watermarks: imgOnlyWm } });
+    assert.equal(at10.flatMap((m) => m.images || []).length, 10);
+    const at11 = historyImages(rows, { hysteresis: { watermarks: imgOnlyWm } });
+    assert.equal(at11.flatMap((m) => m.images || []).length, 2);
+
+    // Appuse image-only + controls+image lockstep on monitor-0.
+    const appWm: HistoryEvictionState = { dom: {}, images: {} };
+    const appRows: Message[] = [{ seq: 1, role: "user", text: "desktop" }];
+    let aSeq = 2;
+    appRows.push(
+      { seq: aSeq++, role: "assistant", calls: [{ id: "ap-1", name: "appuse_view", arguments: {} }] },
+      {
+        seq: aSeq++,
+        role: "tool",
+        callId: "ap-1",
+        name: "appuse_view",
+        text: JSON.stringify({ images: [{ frameStream: "monitor-0", path: "/ap-1.jpg" }] }),
+        images: [{ mime: "image/jpeg", path: "/ap-1.jpg" }],
+      },
+    );
+    for (let t = 2; t <= 11; t++) {
+      appRows.push(
+        { seq: aSeq++, role: "assistant", calls: [{ id: `ap-${t}`, name: "appuse_view", arguments: {} }] },
+        {
+          seq: aSeq++,
+          role: "tool",
+          callId: `ap-${t}`,
+          name: "appuse_view",
+          text: JSON.stringify({
+            elements: [`[1] ctrl ${t}`],
+            images: [{ frameStream: "monitor-0", path: `/ap-${t}.jpg` }],
+          }),
+          images: [{ mime: "image/jpeg", path: `/ap-${t}.jpg` }],
+        },
+      );
+    }
+    const appOut = promptHistory(appRows, { hysteresis: { watermarks: appWm } });
+    assert.equal(appWm.dom["appuse:monitor-0"], appWm.images["appuse:monitor-0"], "appuse controls and images advance in lockstep");
+    assert.equal(appOut.flatMap((m) => m.images || []).length, 2);
+  }
 });
