@@ -339,6 +339,7 @@ test("transient employee and toast error banners auto-dismiss and clear on tab s
     pageSub,
     user: ref({ id: "alice" }),
     workRailOpen: ref(false),
+    copyModalOpen: ref(false),
     refreshEmployee: async () => {},
     setTimeout: (fn: () => void, ms: number) => {
       const id = nextId++;
@@ -352,7 +353,7 @@ test("transient employee and toast error banners auto-dismiss and clear on tab s
   const snippet =
     between("const ALERT_DISMISS_MS =", "const sessions = ref") +
     "\n" +
-    between("watch(selectedEmployee, () => { workRailOpen.value = false; });", "let eventsSocket,") +
+    between("watch(selectedEmployee, () => {", "let eventsSocket,") +
     "\n" +
     between("let routeReady = false, routing = 0;", "function syncRoute(") +
     "\n({ setReady: (v) => { routeReady = v; } })";

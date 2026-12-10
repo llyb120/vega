@@ -231,6 +231,15 @@ const isSleeping = computed(() => {
 });
 const isRunningInGroup = computed(() => Boolean(props.group?.running?.includes(employeeId.value)));
 const canStopReply = computed(() => !props.readonly && (isMine.value || Boolean(props.group?.isCreator)));
+let stoppingReplyTimer = 0;
+function clearStoppingReply() {
+  clearTimeout(stoppingReplyTimer);
+  stoppingReplyTimer = 0;
+  stoppingReply.value = false;
+}
+watch([isRunningInGroup, employeeId], ([active, id], [, prevId]) => {
+  if (!active || id !== prevId) clearStoppingReply();
+});
 
 const restState = computed(() => {
   if (isSleeping.value) return "none";
@@ -882,14 +891,18 @@ async function stopGroupReply() {
   if (!canStopReply.value || stoppingReply.value || !props.groupId || !employeeId.value) return;
   stoppingReply.value = true;
   errorMsg.value = "";
+  clearTimeout(stoppingReplyTimer);
+  stoppingReplyTimer = setTimeout(() => {
+    clearStoppingReply();
+  }, 10000);
   try {
     await props.api(`/groups/${encodeURIComponent(props.groupId)}/cancel`, "POST", {
       employeeId: employeeId.value,
     });
+    if (!isRunningInGroup.value) clearStoppingReply();
   } catch (e) {
-    errorMsg.value = e?.message || "停止回复失败";
-  } finally {
-    stoppingReply.value = false;
+    clearStoppingReply();
+    if (!e?.aborted) errorMsg.value = e?.message || "停止回复失败";
   }
 }
 
@@ -963,6 +976,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   disposed = true;
+  clearStoppingReply();
   clearTimeout(sheetTransitionTimer);
   if (sheetResizeObserver) {
     try { sheetResizeObserver.disconnect(); } catch {}

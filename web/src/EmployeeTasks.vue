@@ -21,6 +21,7 @@ import {
   taskTone,
 } from "./task-status";
 import { buildScheduleAwareGroups } from "./schedule-runs";
+import { reconcileOptimisticStatus } from "./stop-task-state.js";
 import { chainEdgeLabel, chainTasks } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
 const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
@@ -58,8 +59,13 @@ function applyOptimistic(tasks) {
 }
 
 const rawAll = computed(() => [...(props.running || []), ...(props.attention || []), ...(props.waiting || []), ...(props.history || [])]);
-watch(rawAll, () => {
-  if (optimisticStatus.value.size) optimisticStatus.value = new Map();
+const serverTasksForReconcile = computed(() => props.focusedTask?.id ? [...rawAll.value, props.focusedTask] : rawAll.value);
+const preservedFocusedTask = ref(null);
+watch(serverTasksForReconcile, () => {
+  if (optimisticStatus.value.size) {
+    const next = reconcileOptimisticStatus(optimisticStatus.value, serverTasksForReconcile.value, busyTaskIds.value);
+    if (next !== optimisticStatus.value) optimisticStatus.value = next;
+  }
   if (optimisticRemoved.value.size) {
     const existingIds = new Set(rawAll.value.map((t) => t.id));
     const stillRemoved = new Set([...optimisticRemoved.value].filter((id) => existingIds.has(id)));
@@ -92,7 +98,27 @@ const all = computed(() => [...runningList.value, ...attentionList.value, ...wai
 const searchEntries = computed(() => all.value.map((task) => ({ task })));
 const searchInitialFilter = computed(() => (props.filter === "history" ? "ended" : props.filter || "all"));
 const grouped = computed(() => buildScheduleAwareGroups(visible.value, all.value, { keepAttentionChildSingle: props.filter === "attention" }));
-const selected = computed(() => props.focus ? (all.value.find((task) => task.id === props.focus) || (props.focusedTask?.id === props.focus ? props.focusedTask : undefined)) : (twoPane.value ? visible.value[0] : null));
+const resolvedFocusedTask = computed(() => {
+  const base = props.focusedTask?.id === props.focus
+    ? props.focusedTask
+    : (preservedFocusedTask.value?.id === props.focus ? preservedFocusedTask.value : undefined);
+  if (!base || optimisticRemoved.value.has(base.id)) return undefined;
+  const override = optimisticStatus.value.get(base.id);
+  return override ? { ...base, status: override } : base;
+});
+const selected = computed(() => props.focus ? (all.value.find((task) => task.id === props.focus) || (typeof resolvedFocusedTask !== "undefined" ? resolvedFocusedTask.value : (props.focusedTask?.id === props.focus ? props.focusedTask : undefined))) : (twoPane.value ? visible.value[0] : null));
+watch([() => props.focus, rawAll, () => props.focusedTask], ([focusId, list, focused]) => {
+  if (!focusId || optimisticRemoved.value.has(focusId)) {
+    preservedFocusedTask.value = null;
+    return;
+  }
+  const match = list.find((task) => task.id === focusId) || (focused?.id === focusId ? focused : null);
+  if (match) {
+    preservedFocusedTask.value = match;
+  } else if (preservedFocusedTask.value?.id !== focusId) {
+    preservedFocusedTask.value = null;
+  }
+}, { immediate: true });
 const selectedActiveScheduleRun = computed(() => {
   if (!selected.value || !isScheduleTemplate(selected.value)) return null;
   return all.value.find((t) => isScheduleRun(t) && t.scheduleTemplateId === selected.value.id && !isEnded(t.status)) || null;
@@ -261,6 +287,8 @@ async function handleTaskAction(task, action, answer) {
       if (hadPrev) revert.set(task.id, prevStatus);
       else revert.delete(task.id);
       optimisticStatus.value = revert;
+    } else if (action === "remove" && ok !== false && preservedFocusedTask.value?.id === task.id) {
+      preservedFocusedTask.value = null;
     }
     return ok;
   } catch (e) {
@@ -275,6 +303,10 @@ async function handleTaskAction(task, action, answer) {
     const doneBusy = new Set(busyTaskIds.value);
     doneBusy.delete(task.id);
     busyTaskIds.value = doneBusy;
+    if (optimisticStatus.value.size) {
+      const reconciled = reconcileOptimisticStatus(optimisticStatus.value, serverTasksForReconcile.value, doneBusy);
+      if (reconciled !== optimisticStatus.value) optimisticStatus.value = reconciled;
+    }
   }
 }
 
@@ -344,6 +376,7 @@ watch(() => props.employeeId, () => {
   searchOpen.value = false;
   optimisticStatus.value = new Map();
   optimisticRemoved.value = new Set();
+  preservedFocusedTask.value = null;
 });
 watch(() => props.focus, async (id) => {
   if (!id) return;

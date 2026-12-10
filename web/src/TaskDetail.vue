@@ -36,7 +36,7 @@ import { parseTaskResultSections } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
 const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed"]);
-const busy = ref(false), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
+const busy = ref(false), activeAction = ref(""), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
 let settleNoticeTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
 const activeView = ref(props.initialView === "browser" && canShowBrowser.value ? "browser" : "detail");
@@ -44,6 +44,7 @@ const browserTarget = ref(null), assistDismissed = ref(false);
 let browserTargetSeq = 0;
 const suggestions = computed(() => props.task.memorySuggestions || []);
 watch(() => props.task.id, () => {
+  activeAction.value = "";
   scheduleBusy.value = "";
   scheduleError.value = "";
   exportOpen.value = false;
@@ -340,7 +341,7 @@ const childTriggerLabel = computed(() =>
       ? "顺延补跑"
       : "",
 );
-const resumable = computed(() => !isTemplate.value && ["failed", "stopped"].includes(props.task.status));
+const resumable = computed(() => !isTemplate.value && activeAction.value !== "stop" && ["failed", "stopped"].includes(props.task.status));
 const progress = computed(() => planProgress(props.task.plan));
 const mergedStepOutputs = computed(() => {
   const groups = new Map();
@@ -424,8 +425,12 @@ async function submitAnswer(text) {
 async function run(action) {
   if (busy.value) return;
   busy.value = true;
+  activeAction.value = action;
   try { await props.act(action); }
-  finally { busy.value = false; }
+  finally {
+    busy.value = false;
+    activeAction.value = "";
+  }
 }
 async function renameChainTitle(nextTitle) {
   if (busy.value || props.readonly || !props.act || !nextTitle) return;
@@ -791,7 +796,7 @@ async function runScheduleAction(action) {
       <span v-else-if="isChildRun && task.status === 'deferred'" class="hint">仅影响本次执行，不改动模板周期；无需在此等待，热心市民会按恢复点继续检查。</span>
       <span v-else-if="task.status === 'deferred'" class="hint">无需在此等待，热心市民会按恢复点继续检查。</span>
       <template v-if="!readonly">
-        <button v-if="!ended || (isTemplate && hasActiveChild)" type="button" :disabled="busy" @click="run('stop')"><Icon name="stop" :size="14" />{{ isTemplate ? (hasActiveChild ? '停止定时与当前执行' : '停止定时') : '停止任务' }}</button>
+        <button v-if="!ended || (isTemplate && hasActiveChild) || activeAction === 'stop'" type="button" :class="{ stopping: activeAction === 'stop' }" :disabled="busy" :aria-busy="activeAction === 'stop'" @click="run('stop')"><span v-if="activeAction === 'stop'" class="spinner stop-spinner" aria-hidden="true"></span><Icon v-else name="stop" :size="14" />{{ activeAction === 'stop' ? '停止中…' : (isTemplate ? (hasActiveChild ? '停止定时与当前执行' : '停止定时') : '停止任务') }}</button>
         <button v-if="resumable" type="button" class="primary" :disabled="busy" @click="run('resume')"><Icon name="play" :size="14" />继续任务</button>
         <button v-if="!isTemplate && task.status === 'done'" type="button" class="primary" :disabled="busy" @click="emit('quote-task', { task, intent: 'follow_up' })"><Icon name="reply" :size="14" />基于此交付继续</button>
         <button v-if="!isTemplate && (task.status === 'cancelled' || resumable)" type="button" :class="{ primary: task.status === 'cancelled' }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />分支重做</button>
@@ -870,6 +875,7 @@ async function runScheduleAction(action) {
 .result-evidence-body :deep(.markdown-body li) { margin: 4px 0; }
 .result-evidence-body :deep(.markdown-body li:first-child) { margin-top: 0; }
 .result-evidence-body :deep(.markdown-body li:last-child) { margin-bottom: 0; }
+.stop-spinner { width: 12px; height: 12px; border-width: 1.8px; }
 .meta-list { gap: 4px; }
 .meta-list p { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .meta-list .icon-svg { margin-top: 2px; }

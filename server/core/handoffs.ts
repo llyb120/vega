@@ -127,13 +127,23 @@ const sameSkipped = (left: CheckpointSkip[] = [], right: CheckpointSkip[] = []) 
   const reasons = new Map(right.map((item) => [item.path, item.reason]));
   return left.every((item) => reasons.get(item.path) === item.reason);
 };
-async function runPool<T>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<void>) {
+async function runPool<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal,
+) {
   if (!items.length) return;
+  signal?.throwIfAborted();
   let next = 0;
   let failed: unknown;
   const worker = async () => {
     while (next < items.length) {
       if (failed !== undefined) return;
+      if (signal?.aborted) {
+        if (failed === undefined) failed = signal.reason ?? new Error("Aborted");
+        return;
+      }
       const index = next++;
       try {
         await fn(items[index], index);
@@ -146,6 +156,8 @@ async function runPool<T>(items: readonly T[], limit: number, fn: (item: T, inde
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   if (failed !== undefined) throw failed;
 }
+const scanSignal = (signal?: AbortSignal) =>
+  signal ? AbortSignal.any([signal, AbortSignal.timeout(SCAN_TIMEOUT_MS)]) : AbortSignal.timeout(SCAN_TIMEOUT_MS);
 
 type AutoCloudEntry = { taskId: string; ownerId: string; employeeId: string; clientId: string };
 type PreloadedClients = {
@@ -900,16 +912,45 @@ export class TaskHandoffs {
   private fresh(taskId: string, employeeId: string, ownerId: string, source: "manual" | "auto"): HandoffRecord {
     return { taskId, employeeId, ownerId, where: "local", phase: "ready", epoch: 0, source, at: Date.now(), base: [] };
   }
-  private async exclusive<T>(taskId: string, run: () => Promise<T>): Promise<T> {
+  private async exclusive<T>(taskId: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     const previous = this.locks.get(taskId) || Promise.resolve();
-    const current = previous.then(run, run);
+    const guarded = () => {
+      signal?.throwIfAborted();
+      return run();
+    };
+    const current = previous.then(guarded, guarded);
     const tail = current.catch(() => {});
     this.locks.set(taskId, tail);
-    try {
-      return await current;
-    } finally {
+    const cleanup = () => {
       if (this.locks.get(taskId) === tail) this.locks.delete(taskId);
+    };
+    if (!signal) {
+      try {
+        return await current;
+      } finally {
+        cleanup();
+      }
     }
+    void tail.finally(cleanup);
+    return await new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      current.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
   }
   private async cloudRoot(cloud: CloudRuntime, taskId: string) {
     return this.ensureCloudDir(cloud, CLOUD_ROOT + "/" + taskId);
@@ -994,10 +1035,15 @@ export class TaskHandoffs {
    * 本机仍在执行时，把工作区相对已确认基线的增量推进到云端影子副本。
    * 只更新文件基线，不切换执行权，也不增加执行代次。客户端不在线就什么都不确认。
    */
-  async checkpoint(employeeId: string, taskId: string, opts: { note?: string } = {}) {
+  async checkpoint(employeeId: string, taskId: string, opts: { note?: string; signal?: AbortSignal } = {}) {
+    const signal = opts.signal;
+    signal?.throwIfAborted();
     return this.exclusive(taskId, async () => {
+      signal?.throwIfAborted();
       const employee = await this.deps.employeeFor(employeeId);
+      signal?.throwIfAborted();
       const { task, ownerId: profileOwnerId } = await this.loadTask(employee, taskId);
+      signal?.throwIfAborted();
       if (["done", "failed", "cancelled", "sealed"].includes(task.status)) return;
       if (task.execution?.localAgent !== true) return;
       const ownerId = profileOwnerId || task.execution?.ownerId || task.owner?.token || "";
@@ -1007,9 +1053,12 @@ export class TaskHandoffs {
       const agent = this.deps.agents.active(ownerId, clientId);
       if (!cloud || !agent) return;
       const record = (await this.record(taskId)) || this.fresh(taskId, employeeId, ownerId, "manual");
-      const scanned = await this.scanDelta(agent, task.cwd, record.base || [], cloud, taskId);
+      signal?.throwIfAborted();
+      const scanned = await this.scanDelta(agent, task.cwd, record.base || [], cloud, taskId, signal);
+      signal?.throwIfAborted();
       const note = opts.note !== undefined ? this.clipNote(opts.note) : this.stepNote(task);
-      const saved = await this.storeCheckpoint(cloud, taskId, record, scanned.files, scanned.contents, scanned.pack, scanned.skipped, note, record.epoch);
+      const saved = await this.storeCheckpoint(cloud, taskId, record, scanned.files, scanned.contents, scanned.pack, scanned.skipped, note, record.epoch, signal);
+      signal?.throwIfAborted();
       if (!saved.changed && record.checkpoint) return record;
       const previousShadow = record.shadowCwd;
       const next: HandoffRecord = {
@@ -1023,7 +1072,7 @@ export class TaskHandoffs {
       await this.saveRecord(taskId, next);
       if (previousShadow && previousShadow !== saved.shadowCwd) await this.dropShadow(cloud, previousShadow);
       return next;
-    });
+    }, signal);
   }
 
   private clipNote(value: unknown) {
@@ -1160,41 +1209,54 @@ export class TaskHandoffs {
     await remove.call(cloud.fs, cwd, { recursive: true, force: true }).catch(() => {});
   }
   /** 把已确认清单写成新的影子目录；内容按摘要存一份，相同内容不重复写。失败则不改已保存的检查点。 */
-  private async materialize(cloud: CloudRuntime, taskId: string, seq: number, files: HandoffFile[], contents: Map<string, Buffer>) {
+  private async materialize(cloud: CloudRuntime, taskId: string, seq: number, files: HandoffFile[], contents: Map<string, Buffer>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const id = this.safeTask(taskId);
     const objects = await this.cloudDir(cloud, CHECKPOINT_ROOT + "/" + id + "/objects");
+    signal?.throwIfAborted();
     const shadow = await this.cloudDir(cloud, CHECKPOINT_ROOT + "/" + id + "/s" + seq);
-    const written = new Map<string, Buffer>();
-    const needRead: HandoffFile[] = [];
-    const newBlobs = new Map<string, Buffer>();
-    for (const file of files) {
-      if (!allowed(file.path) || !/^[0-9a-f]{64}$/.test(file.hash)) throw Error("检查点清单无效");
-      let data = contents.get(file.path);
-      if (data && hash(data) !== file.hash) data = undefined;
-      if (!data) {
-        needRead.push(file);
-      } else {
-        if (!newBlobs.has(file.hash)) newBlobs.set(file.hash, data);
-        written.set(file.path, data);
+    try {
+      signal?.throwIfAborted();
+      const written = new Map<string, Buffer>();
+      const needRead: HandoffFile[] = [];
+      const newBlobs = new Map<string, Buffer>();
+      for (const file of files) {
+        if (!allowed(file.path) || !/^[0-9a-f]{64}$/.test(file.hash)) throw Error("检查点清单无效");
+        let data = contents.get(file.path);
+        if (data && hash(data) !== file.hash) data = undefined;
+        if (!data) {
+          needRead.push(file);
+        } else {
+          if (!newBlobs.has(file.hash)) newBlobs.set(file.hash, data);
+          written.set(file.path, data);
+        }
       }
+      // Always verify full SHA-256 on objects read back during materialize().
+      await runPool(needRead, CLOUD_IO_CONCURRENCY, async (file) => {
+        signal?.throwIfAborted();
+        const stored = Buffer.from(await cloud.fs.readFile(join(objects, file.hash)));
+        if (hash(stored) !== file.hash || stored.length !== file.size) throw Error("检查点内容与摘要不一致");
+        written.set(file.path, stored);
+      }, signal);
+      // Deduplicate writes per unique content hash before writing concurrently.
+      await runPool([...newBlobs.entries()], CLOUD_IO_CONCURRENCY, async ([fileHash, data]) => {
+        signal?.throwIfAborted();
+        if (!(await this.blobReady(cloud, objects, fileHash, data.length))) {
+          signal?.throwIfAborted();
+          await cloud.fs.writeFile(join(objects, fileHash), data, { mode: 0o600 });
+          await this.recordWrittenBlob(cloud, objects, fileHash, data.length);
+        }
+      }, signal);
+      await this.writeCloud(cloud, shadow, written, signal);
+      signal?.throwIfAborted();
+      return shadow;
+    } catch (err) {
+      if (signal?.aborted) await this.dropShadow(cloud, shadow).catch(() => {});
+      throw err;
     }
-    // Always verify full SHA-256 on objects read back during materialize().
-    await runPool(needRead, CLOUD_IO_CONCURRENCY, async (file) => {
-      const stored = Buffer.from(await cloud.fs.readFile(join(objects, file.hash)));
-      if (hash(stored) !== file.hash || stored.length !== file.size) throw Error("检查点内容与摘要不一致");
-      written.set(file.path, stored);
-    });
-    // Deduplicate writes per unique content hash before writing concurrently.
-    await runPool([...newBlobs.entries()], CLOUD_IO_CONCURRENCY, async ([fileHash, data]) => {
-      if (!(await this.blobReady(cloud, objects, fileHash, data.length))) {
-        await cloud.fs.writeFile(join(objects, fileHash), data, { mode: 0o600 });
-        await this.recordWrittenBlob(cloud, objects, fileHash, data.length);
-      }
-    });
-    await this.writeCloud(cloud, shadow, written);
-    return shadow;
   }
-  private async storeCheckpoint(cloud: CloudRuntime, taskId: string, record: HandoffRecord, files: HandoffFile[], contents: Map<string, Buffer>, pack: CheckpointPack, skipped: CheckpointSkip[], note: string | undefined, epoch: number) {
+  private async storeCheckpoint(cloud: CloudRuntime, taskId: string, record: HandoffRecord, files: HandoffFile[], contents: Map<string, Buffer>, pack: CheckpointPack, skipped: CheckpointSkip[], note: string | undefined, epoch: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const listed = [...skipped].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     const current = record.checkpoint;
     const reusable = !!record.shadowCwd && !!current && !pack.written.length && !pack.removed.length && sameFiles(current.files, files);
@@ -1205,7 +1267,7 @@ export class TaskHandoffs {
       return { shadowCwd: record.shadowCwd!, checkpoint, changed: true as const };
     }
     const seq = (current?.seq || 0) + 1;
-    const shadowCwd = await this.materialize(cloud, taskId, seq, files, contents);
+    const shadowCwd = await this.materialize(cloud, taskId, seq, files, contents, signal);
     const checkpoint: FileCheckpoint = { seq, at: Date.now(), epoch, note, files, pack, skipped: listed.length ? listed : undefined };
     return { shadowCwd, checkpoint, changed: true as const };
   }
@@ -1247,11 +1309,14 @@ export class TaskHandoffs {
     return Buffer.from(await cloud.fs.readFile(full));
   }
   /** 相对已确认基线只读取变化的文件。超限文件跳过，不让整次检查点失败。 */
-  private async scanDelta(agent: Agent, cwd: string, base: HandoffFile[], cloud: CloudRuntime, taskId: string) {
-    const listed: Obj = await this.deps.agents.request(agent, "file", { op: "list", cwd, path: "." }, AbortSignal.timeout(SCAN_TIMEOUT_MS));
+  private async scanDelta(agent: Agent, cwd: string, base: HandoffFile[], cloud: CloudRuntime, taskId: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const listed: Obj = await this.deps.agents.request(agent, "file", { op: "list", cwd, path: "." }, scanSignal(signal));
+    signal?.throwIfAborted();
     assert(!listed.error, String(listed.error || "无法读取本地工作区"));
     assert(Array.isArray(listed.files), "本地工作区清单无效");
     const objects = await this.cloudDir(cloud, CHECKPOINT_ROOT + "/" + this.safeTask(taskId) + "/objects");
+    signal?.throwIfAborted();
     const known = new Map(base.map((file) => [file.path, file]));
     const seen = new Set<string>();
     const skipped: CheckpointSkip[] = [];
@@ -1292,14 +1357,17 @@ export class TaskHandoffs {
     // Check reusable object blobs in parallel using fast stat+cache validation.
     const reusable = new Set<string>();
     await runPool(reuseCheck, CLOUD_IO_CONCURRENCY, async (old) => {
+      signal?.throwIfAborted();
       if (await this.blobReady(cloud, objects, old.hash, old.size)) reusable.add(old.path);
-    });
+    }, signal);
 
     // Pipeline local-agent reads with bounded concurrency (below local-agent's 16-op cap).
     const toRead = candidates.filter((c) => !c.canReuse || !reusable.has(c.path));
     const readOutcomes = new Map<string, { data?: Buffer; skipReason?: string }>();
     await runPool(toRead, AGENT_IO_CONCURRENCY, async (candidate) => {
-      const read: Obj = await this.deps.agents.request(agent, "file", { op: "read", cwd, path: candidate.path }, AbortSignal.timeout(SCAN_TIMEOUT_MS));
+      signal?.throwIfAborted();
+      const read: Obj = await this.deps.agents.request(agent, "file", { op: "read", cwd, path: candidate.path }, scanSignal(signal));
+      signal?.throwIfAborted();
       if (read.error || typeof read.content !== "string") {
         readOutcomes.set(candidate.path, { skipReason: "无法读取" });
         return;
@@ -1310,7 +1378,7 @@ export class TaskHandoffs {
         return;
       }
       readOutcomes.set(candidate.path, { data });
-    });
+    }, signal);
 
     const entries: { path: string; data?: Buffer; size?: number; hash?: string }[] = [];
     const readData = new Map<string, Buffer>();
@@ -1336,11 +1404,13 @@ export class TaskHandoffs {
     if (holdCandidates.length) {
       const holdReady = new Set<string>();
       await runPool(holdCandidates, CLOUD_IO_CONCURRENCY, async (old) => {
+        signal?.throwIfAborted();
         if (await this.blobReady(cloud, objects, old.hash, old.size)) holdReady.add(old.path);
-      });
+      }, signal);
       for (const old of holdCandidates) if (holdReady.has(old.path)) hold.push(old.path);
     }
 
+    signal?.throwIfAborted();
     const plan = checkpointPlan(entries, base, LIMITS, hold);
     const confirmed = new Map(plan.files.map((file) => [file.path, file]));
     const contents = new Map<string, Buffer>();
@@ -1407,7 +1477,8 @@ export class TaskHandoffs {
     await walk(cwd);
     return { files: manifest([...contents].map(([path, data]) => ({ path, data }))), contents };
   }
-  private async writeCloud(cloud: CloudRuntime, cwd: string, contents: Map<string, Buffer>) {
+  private async writeCloud(cloud: CloudRuntime, cwd: string, contents: Map<string, Buffer>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const dirs = new Set<string>();
     const files: [string, Buffer][] = [];
     for (const [path, data] of contents) {
@@ -1418,11 +1489,13 @@ export class TaskHandoffs {
       files.push([full, data]);
     }
     await runPool([...dirs], CLOUD_IO_CONCURRENCY, async (dir) => {
+      signal?.throwIfAborted();
       await cloud.fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    });
+    }, signal);
     await runPool(files, CLOUD_IO_CONCURRENCY, async ([full, data]) => {
+      signal?.throwIfAborted();
       await cloud.fs.writeFile(full, data, { mode: 0o600 });
-    });
+    }, signal);
   }
   /** Apply `remote` changes to the client workspace; conflicts keep both copies. */
   private async applyLocal(agent: Agent, cwd: string, base: HandoffFile[], remote: { files: HandoffFile[]; contents: Map<string, Buffer> }, source: "cloud" | "local") {

@@ -4162,17 +4162,37 @@ export async function shell(
       cleanupWait();
     }
   };
+  const waitCloseBounded = async (graceMs = 2000) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        closed,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, graceMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!finished) {
+      parent.removeEventListener("abort", abort);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref?.();
+    }
+  };
   await wait(yieldMs);
   if (finished) return finishValue(exitCode, fail);
   if (parent.aborted) {
     abort();
-    await closed;
+    await waitCloseBounded(2000);
     return finishValue(-1, "Cancelled/timeout");
   }
   const elapsed = Date.now() - started;
   if (elapsed >= hardMs || (!shrunk && yieldMs >= hardMs)) {
     abort();
-    await closed;
+    await waitCloseBounded(2000);
     return finishValue(-1, `命令超过 ${timeout}s 未结束，已终止`);
   }
   // Still running past yield window: move to the background and return jobId.

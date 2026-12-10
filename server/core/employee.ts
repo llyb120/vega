@@ -1160,7 +1160,19 @@ export type UpdateTaskOptions = {
 
 export class Employee {
   busy = new Map<string, { computer: boolean; session: string; outlineDraft?: OutlineDraft }>();
+  private stoppingTasks = new Map<string, number>();
   writers = new Map<string, WorkspaceWriter>();
+  private markStoppingTask(taskId: string) {
+    this.stoppingTasks.set(taskId, (this.stoppingTasks.get(taskId) || 0) + 1);
+  }
+  private unmarkStoppingTask(taskId: string) {
+    const next = (this.stoppingTasks.get(taskId) || 0) - 1;
+    if (next <= 0) this.stoppingTasks.delete(taskId);
+    else this.stoppingTasks.set(taskId, next);
+  }
+  private isStoppingTask(taskId: string) {
+    return (this.stoppingTasks.get(taskId) || 0) > 0;
+  }
   private workspaceWaiters = new Set<() => void>();
   private suspensions = new Map<string, LiveSuspension>();
   private globalContendedEmployees = new Set<string>();
@@ -5239,8 +5251,84 @@ export class Employee {
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
     const releaseCleanup = a.action === "resume" && typeof a.id === "string" ? await this.runtime.holdTaskCleanup?.(a.id) : undefined;
     let value: any;
+    const preMarkedStopIds: string[] = [];
+    let preTask: Task | undefined;
+    let preWasActive = false;
+    let useTargetedStop = false;
     try {
-      value = await this.update(async (s) => {
+      if (a.action === "stop") {
+        assert(!this.deleting, "Employee is being deleted");
+        // Synchronous 0ms pre-abort for active in-memory busy session BEFORE any DB read/writer lock.
+        if (typeof a.id === "string" && a.id && !owner.token) {
+          const busyEntry = this.busy.get(a.id);
+          if (busyEntry) {
+            this.markStoppingTask(a.id);
+            preMarkedStopIds.push(a.id);
+            if (busyEntry.session) this.runtime.cancel(busyEntry.session);
+          }
+        }
+        preTask = typeof a.id === "string" && a.id ? await this.findTask(a.id) : undefined;
+        assert(preTask, "Task not found");
+        assert(
+          !owner.token || preTask.owner.token === owner.token,
+          "Only the assigning member may control this task",
+        );
+        preWasActive = !ended(preTask.status);
+        // Pre-abort any additional persisted sessions outside Db.writer so cancellation starts immediately even if Db.writer is busy.
+        if (preWasActive || preTask.status === "stopped") {
+          const preSessions = new Set<string>();
+          const markAndCollect = (tid: string, taskRec?: Task) => {
+            if (!preMarkedStopIds.includes(tid)) {
+              this.markStoppingTask(tid);
+              preMarkedStopIds.push(tid);
+            }
+            const busySession = this.busy.get(tid)?.session;
+            if (busySession) preSessions.add(busySession);
+            if (taskRec?.workSession) preSessions.add(taskRec.workSession);
+            if (taskRec?.computerSession) preSessions.add(taskRec.computerSession);
+            if (taskRec?.backgroundWait?.session) preSessions.add(taskRec.backgroundWait.session);
+          };
+          markAndCollect(preTask.id, preTask);
+          if (isScheduleTemplate(preTask) && preTask.scheduleStats?.activeRunId) {
+            const activeChildId = preTask.scheduleStats.activeRunId;
+            const activeChild = await this.findTask(activeChildId);
+            markAndCollect(activeChildId, activeChild);
+          }
+          for (const sid of preSessions) this.runtime.cancel(sid);
+        }
+        useTargetedStop = !isScheduleTemplate(preTask) && !preTask.scheduleTemplateId && !preTask.schedule;
+      }
+      if (useTargetedStop && preTask) {
+        value = await this.updateTask(
+          preTask.id,
+          async (t) => {
+            stoppedIds.length = 0;
+            assert(
+              !owner.token || t.owner.token === owner.token,
+              "Only the assigning member may control this task",
+            );
+            if (ended(t.status) && t.status !== "stopped") return { ok: true, status: t.status };
+            const now = Date.now();
+            const resStop = this.stopTask(t, now);
+            stoppedIds.push(t.id);
+            if (resStop.wasActive || preWasActive) {
+              const prof = await this.profile();
+              const requesterId = t.group
+                ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
+                : prof.ownerId || undefined;
+              await observeTaskOutcome(this.store, {
+                employeeId: this.employeeId,
+                ownerId: prof.ownerId,
+                userId: requesterId,
+                outcome: "stopped",
+              }).catch(() => {});
+            }
+            return { ok: true };
+          },
+          { schedule: true, notify: true },
+        );
+      } else {
+        value = await this.update(async (s) => {
           pendingSteer.current = undefined;
           stoppedIds.length = 0;
           if (a.action === "settings") {
@@ -5998,7 +6086,11 @@ export class Employee {
           }
           return { ok: true };
         });
-    } finally { releaseCleanup?.(); }
+      }
+    } finally {
+      for (const tid of preMarkedStopIds) this.unmarkStoppingTask(tid);
+      releaseCleanup?.();
+    }
     if (cleanupChain) {
       await this.removeUnreferencedChainDir(cleanupChain.ownerId, cleanupChain.cwd, cleanupChain.remaining);
     }
@@ -6019,15 +6111,17 @@ export class Employee {
         !sessions.some((session) => this.runtime.isRunning(session)) &&
         ![...(this.root || this).writers.values()].some((lease) => watchIds.includes(lease.taskId) && lease.until);
       const idle = stopped();
-      const deadline = Date.now() + 1500;
-      while (!stopped() && Date.now() < deadline) await sleep(25);
+      const deadline = Date.now() + 250;
+      while (!stopped() && Date.now() < deadline) await sleep(15);
       const current = await this.findTask(a.id);
       assert(current, "Task not found");
       const executionStopped = stopped() && ended(current.status);
       // 停在两步之间才做文件检查点。这一轮还在跑就被打断时，不把写到一半的结果当成已确认基线。
-      if (idle && executionStopped) {
-        try { await this.runtime.checkpointWorkspace?.(this.employeeId, task.id); }
-        catch { /* 检查点失败不改变已经停住的任务 */ }
+      // Run fire-and-forget in background so stopping a local-agent task never hangs HTTP 200 on slow file scans.
+      if (idle && executionStopped && current.status === "stopped" && this.runtime.checkpointWorkspace) {
+        void Promise.resolve(this.runtime.checkpointWorkspace(this.employeeId, task.id)).catch((err) => {
+          console.warn(`[Vega] 停止任务 ${task.id} 后后台工作区检查点失败：`, err);
+        });
       }
       const childHint = current.scheduleTemplateId
         ? `（仅停止了本次执行；周期定时模板 ${current.scheduleTemplateId} 仍处于启用状态，如需暂停后续周期请停止该模板。）`
@@ -6855,7 +6949,7 @@ export class Employee {
   private activeChildOf(s: EmployeeState, templateId: string): Task | undefined {
     return s.tasks.find((c) => c.scheduleTemplateId === templateId && !ended(c.status));
   }
-  private stopTaskInState(s: EmployeeState, target: Task, now: number): { sessions: string[]; wasActive: boolean } {
+  private stopTask(target: Task, now: number): { sessions: string[]; wasActive: boolean } {
     const wasActive = !ended(target.status);
     target.status = "stopped";
     target.nextCheckAt = 0;
@@ -6884,6 +6978,9 @@ export class Employee {
     });
     if (!this.busy.has(target.id)) target.finishedAt = now;
     return { sessions: stopSessions, wasActive };
+  }
+  private stopTaskInState(_s: EmployeeState, target: Task, now: number): { sessions: string[]; wasActive: boolean } {
+    return this.stopTask(target, now);
   }
   /** Spawn an independent immutable per-run child task for a recurring Schedule Template (shared workspace, fresh workSession). */
   private spawnScheduleChild(
@@ -7820,6 +7917,7 @@ export class Employee {
       lastReply: Message | undefined,
       suspension: void | TaskSuspension = undefined,
       error: any;
+    let startedRun = false;
     let stopMonitor = () => {};
     try {
       const initial = await this.profile(),
@@ -7828,7 +7926,7 @@ export class Employee {
       const computer = planned.side === "computer",
         cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined,
         cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
-      if (initial.sleeping || planned.status !== "running") return;
+      if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id)) return;
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
         const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });
         if (cloud) {
@@ -7899,12 +7997,15 @@ export class Employee {
         quoteSeq: rowsBefore.findLast((message) => message.taskInput?.quoteSeq !== undefined)?.taskInput?.quoteSeq,
       };
       // C3.3: merge run startup + recalledMemoryIds/memory-prune into ONE targeted transaction (no full tasks/runs load).
-      const { profile, task, cited, input, supplement, memories } = await this.store.transaction(async () => {
+      const startup = await this.store.transaction(async () => {
         const now = Date.now();
         const prof = await this.profile();
         const row = await this.store.employeeTask(job.id);
         assert(row && row.employee === this.employeeId, "Task not found");
         const current = row.task as Task;
+        if (current.status !== "running" || this.isStoppingTask(current.id)) {
+          return { aborted: true as const };
+        }
         if (lostSession) current.previousSessions = [...(current.previousSessions || []), lostSession].slice(-3);
         for (const note of notes) current.checkpoint = (current.checkpoint || "") + "\n" + note;
         if (computer) current.computerSession = session;
@@ -7975,8 +8076,11 @@ export class Employee {
           for (const old of runIds.slice(0, runIds.length - 200)) await this.store.deleteEmployeeRun(old.id);
         }
         this.store.afterCommit(() => { void this.emitChanged(); });
-        return { profile: prof, task: current, cited: quoted, input: taskInput, supplement: deltaSupplement, memories: recalledMemories };
+        return { aborted: false as const, profile: prof, task: current, cited: quoted, input: taskInput, supplement: deltaSupplement, memories: recalledMemories };
       });
+      if (startup.aborted) return;
+      startedRun = true;
+      const { profile, task, cited, input, supplement, memories } = startup;
       if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const snapshot = JSON.stringify({ plan: task.plan, planRevision: task.planRevision || 0, revision: task.revision || 0, progress: task.progress?.at(-1), checkpoint: task.checkpoint, stepOutputs: task.stepOutputs?.map(({ step, label, session, ref, files }: Obj) => ({ step, label: clip(label, 100), session, ref, files: files?.map((file: FileRef) => file.name) })) });
       const memoryBlock = formatMemoriesForPrompt(memories);
@@ -8149,7 +8253,7 @@ export class Employee {
       // A supplement that landed while this prompt was built still belongs to this run.
       const live = await this.findTask(job.id);
       assert(live, "Task not found");
-      if (live.status !== "running") return;
+      if (live.status !== "running" || this.isStoppingTask(job.id)) return;
       if (live.supplementPending && (live.answer || "") !== input.answer) {
         const delta = (live.answer || "").startsWith(input.answer) ? (live.answer || "").slice(input.answer.length).trim() : (live.answer || "").trim();
         if (delta) {
@@ -8207,7 +8311,13 @@ export class Employee {
                 let noticeToEmit: Message | undefined;
                 let wakeAtAfterCommit: number | undefined;
                 if (t.status === "running") {
-                  if (this.stopping || this.root?.stopping) {
+                  if (this.isStoppingTask(t.id)) {
+                    // control(stop) pre-aborted this run before its DB commit landed; do not misclassify as a fault/recovery.
+                    t.status = "stopped";
+                    t.nextCheckAt = 0;
+                    t.result = "用户停止：续做前核对外部操作，不要重放。";
+                    t.finishedAt = Date.now();
+                  } else if (this.stopping || this.root?.stopping) {
                     t.status = "running";
                   } else if (s.sleeping) {
                     // Employee was put to sleep: cancel gracefully without triggering false fault recovery or error noise.
@@ -8515,9 +8625,10 @@ export class Employee {
       if (parked || slept) return;
       const [postProfile, task] = await Promise.all([this.profile(), this.findTask(job.id)]);
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
-      if (session && task) {
+      if (startedRun && session && task) {
         const conclusion = task.status === "done"
           ? (task.deliverable ? task.deliverable + "\n\n---\n\n**结论**\n\n" + (task.summary || task.completion || "已完成。") : task.summary || task.result || "已完成，详情见任务。")
+          : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")
           : task.status === "approval" ? "等待你确认：" + task.approval
           : task.status === "waiting" ? "需要你处理：" + task.waiting
           : task.status === "deferred" && repeatDelivered ? (task.summary || task.result || "本轮已完成。") + "\n\n" + task.checkpoint

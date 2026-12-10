@@ -5,6 +5,7 @@ import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import GroupTaskListPanel from "./GroupTaskListPanel.vue";
 import { taskDisplayTitle } from "./conversation.js";
+import { stopTaskFeedbackMessage } from "./stop-task-state.js";
 import { chainTasks } from "../../shared/task-chain";
 const GroupTerritoryMap = defineVaporAsyncComponent(() => import("./GroupTerritoryMap.vue"));
 const GroupStarMap = defineVaporAsyncComponent(() => import("./GroupStarMap.vue"));
@@ -32,6 +33,7 @@ const emit = defineEmits([
   "inspect",
   "close",
   "changed",
+  "notice",
   "quote-task",
   "open-browser",
   "open-settings",
@@ -94,14 +96,20 @@ async function control(action, text) {
   error.value = "";
   try {
     const result = await props.api(taskPath(key), "POST", { action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
+    if (action === "stop") {
+      emit("notice", stopTaskFeedbackMessage(result));
+    }
     if (selectedKey.value === key) {
       if (action === "remove") emit("exit", true);
-      else if (action === "redispatch" && result.id) open({ id: key.member }, { id: result.id, text: selected.value?.text });
+      else if (action === "redispatch" && result?.id) open({ id: key.member }, { id: result.id, text: selected.value?.text });
       else await loadDetail();
     }
     emit("changed");
     return true;
-  } catch (e) { if (selectedKey.value === key) error.value = e.message; return false; }
+  } catch (e) {
+    if (selectedKey.value === key && !e?.aborted) error.value = e?.message || (action === "stop" ? "停止任务失败，请稍后重试" : "操作失败");
+    return false;
+  }
 }
 async function renameChain({ employeeId, taskId, chainTitle }) {
   if (!props.api || !props.groupId || !employeeId || !taskId) return false;

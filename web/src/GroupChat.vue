@@ -36,6 +36,7 @@ import {
 import { theme } from "./theme.js";
 import { chainTasks } from "../../shared/task-chain";
 import { needsAttention } from "./task-status";
+import { stopTaskFeedbackMessage } from "./stop-task-state.js";
 import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { mentionSignature } from "./markdown.js";
@@ -96,6 +97,24 @@ const dissolving = ref(false);
 const removingUserIds = ref(new Set());
 const removingEmployeeIds = ref(new Set());
 const stoppingIds = ref(new Set());
+const stoppingTimers = new Map();
+function clearStoppingId(id) {
+  const timer = stoppingTimers.get(id);
+  if (timer) {
+    clearTimeout(timer);
+    stoppingTimers.delete(id);
+  }
+  if (stoppingIds.value.has(id)) {
+    const after = new Set(stoppingIds.value);
+    after.delete(id);
+    stoppingIds.value = after;
+  }
+}
+function clearAllStoppingIds() {
+  for (const timer of stoppingTimers.values()) clearTimeout(timer);
+  stoppingTimers.clear();
+  if (stoppingIds.value.size) stoppingIds.value = new Set();
+}
 
 let errorTimer;
 watch(error, (text) => {
@@ -524,6 +543,13 @@ watch(lastSeq, (seq) => { if (!activeTopic.value && !activeBotId.value && settle
 watch(shown, (rows) => { if (props.groupId && !activeTopic.value && !activeBotId.value) markSeen(props.user?.id, props.groupId, rows.at(-1)?.message.seq); });
 
 const runningMembers = computed(() => (group.value?.employees || []).filter((e) => group.value.running?.includes(e.id) && (!activeTopic.value || activeTopic.value.employeeId === e.id) && (!activeBotId.value || activeBotId.value === e.id)));
+watch(runningMembers, (list) => {
+  if (!stoppingIds.value.size) return;
+  const activeIds = new Set((list || []).map((e) => e.id));
+  for (const id of [...stoppingIds.value]) {
+    if (!activeIds.has(id)) clearStoppingId(id);
+  }
+});
 const stoppableRunningMembers = computed(() => runningMembers.value.filter((e) => canStop(e) && !readonly.value));
 const available = computed(() => (props.myEmployees || []).filter((e) => !group.value?.employees.some((m) => m.id === e.id)));
 const invitable = computed(() => directory.value.filter((u) => !group.value?.users.some((m) => m.id === u.id)));
@@ -1168,15 +1194,22 @@ async function removeUser(u) {
 
 async function stop(e) {
   if (!e?.id || stoppingIds.value.has(e.id)) return;
+  const id = e.id;
   const next = new Set(stoppingIds.value);
-  next.add(e.id);
+  next.add(id);
   stoppingIds.value = next;
+  clearTimeout(stoppingTimers.get(id));
+  stoppingTimers.set(id, setTimeout(() => {
+    clearStoppingId(id);
+  }, 10000));
   try {
-    await run(() => props.api(`/groups/${props.groupId}/cancel`, "POST", { employeeId: e.id }));
-  } finally {
-    const after = new Set(stoppingIds.value);
-    after.delete(e.id);
-    stoppingIds.value = after;
+    await props.api(`/groups/${props.groupId}/cancel`, "POST", { employeeId: id });
+    if (!runningMembers.value.some((m) => m.id === id)) {
+      clearStoppingId(id);
+    }
+  } catch (err) {
+    clearStoppingId(id);
+    if (!err?.aborted) error.value = err?.message || "停止回复失败";
   }
 }
 
@@ -1295,12 +1328,18 @@ function openTask(message, taskId) {
 }
 
 // 工作面板: the group's tasks by member, fetched when work panel is open or pixel town stage is active.
+let workReq = 0;
 async function loadWork() {
   if (!props.groupId || (!work.value && stageMode.value !== "town")) return;
   const id = props.groupId;
+  const req = ++workReq;
   workLoading.value = true;
-  try { const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`); if (props.groupId === id) workMembers.value = result.members || []; }
-  finally { workLoading.value = false; }
+  try {
+    const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`);
+    if (props.groupId === id && req === workReq) workMembers.value = result.members || [];
+  } finally {
+    if (req === workReq) workLoading.value = false;
+  }
 }
 function toggleWork() {
   if (work.value && workMode.value === "territory") {
@@ -1346,6 +1385,8 @@ watch([() => props.groupId, historyKey], ([id], [previousId]) => {
     clearTimeout(revisionTimer);
     revisionTimer = null;
     historyRequest++;
+    if (typeof workReq === "number") workReq++;
+    if (typeof clearAllStoppingIds === "function") clearAllStoppingIds();
     historyLoading.value = false;
     hydrated.value = false;
     history.value = mainHistory = topicHistory = botHistory = null;
@@ -1531,6 +1572,9 @@ async function controlTownTask(action, text) {
       ...(action === "redispatch" ? { confirmed: true } : {}),
       ...(action === "seal" ? { manual: true } : {}),
     });
+    if (action === "stop") {
+      showNotice(stopTaskFeedbackMessage(result));
+    }
     if (townTaskKey.value?.taskId === key.taskId) {
       if (action === "remove") closeTownTask();
       else if (action === "redispatch" && result?.id) openTownTask({ employeeId: key.employeeId, taskId: result.id, preserveReturn: true });
@@ -1539,7 +1583,7 @@ async function controlTownTask(action, text) {
     void run(loadWork);
     return true;
   } catch (e) {
-    townTaskError.value = e?.message || "操作失败";
+    if (!e?.aborted) townTaskError.value = e?.message || (action === "stop" ? "停止任务失败，请稍后重试" : "操作失败");
     return false;
   }
 }
@@ -1607,7 +1651,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true;
   historyRequest++;
+  workReq++;
   townTaskReq++;
+  clearAllStoppingIds();
   clearTimeout(errorTimer);
   clearTimeout(noticeTimer);
   clearTimeout(revisionTimer);
@@ -1834,7 +1880,7 @@ onBeforeUnmount(() => {
           </form>
         </section>
         <template v-if="stageMode === 'classic'">
-          <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
+          <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @notice="showNotice" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         </template>
         <div
           v-if="panel && group"

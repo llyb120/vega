@@ -100,6 +100,25 @@ function taskMeta(task) {
   const where = task.execution?.localAgent ? task.execution.clientName || "客户端" : "服务端";
   return task.group?.name ? `群聊「${task.group.name}」 · ${where}` : where;
 }
+async function refreshSelectedTask(taskId) {
+  if (!taskId || !props.api || !props.employeeId) return;
+  const seq = ++fetchSelectedSeq;
+  loadingSelected.value = true;
+  try {
+    const task = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`);
+    if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+    fetchedSelected.value = task || null;
+    if (!task) selectedId.value = "";
+  } catch (e) {
+    if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+    if (e?.status === 403 || e?.status === 404 || !fetchedSelected.value) {
+      fetchedSelected.value = null;
+      selectedId.value = "";
+    }
+  } finally {
+    if (seq === fetchSelectedSeq) loadingSelected.value = false;
+  }
+}
 function selectTask(taskId, view = "detail") {
   initialTaskView.value = view;
   selectedId.value = taskId || "";
@@ -110,23 +129,29 @@ function selectTask(taskId, view = "detail") {
     return;
   }
   if (typeof fullAllTasks !== "undefined" && !fullAllTasks.value.some((t) => t.id === taskId) && props.api && props.employeeId) {
-    const seq = ++fetchSelectedSeq;
-    loadingSelected.value = true;
-    void props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`)
-      .then((task) => {
-        if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
-        fetchedSelected.value = task || null;
-        if (!task) selectedId.value = "";
-      })
-      .catch(() => {
-        if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
-        fetchedSelected.value = null;
-        selectedId.value = "";
-      })
-      .finally(() => {
-        if (seq === fetchSelectedSeq) loadingSelected.value = false;
-      });
+    void refreshSelectedTask(taskId);
   }
+}
+async function handleDetailAction(action, answer) {
+  const target = selected.value;
+  if (!target || !props.act) return false;
+  const taskId = target.id;
+  if (action !== "remove" && !fetchedSelected.value) {
+    fetchedSelected.value = action === "stop" ? { ...target, status: "stopped" } : target;
+  }
+  const ok = await props.act(target, action, answer);
+  if (action === "remove") {
+    if (ok !== false && selectedId.value === taskId) exitDetail();
+    return ok;
+  }
+  if (selectedId.value === taskId) {
+    if (fullAllTasks.value.some((t) => t.id === taskId)) {
+      if (fetchedSelected.value?.id === taskId) fetchedSelected.value = null;
+    } else {
+      await refreshSelectedTask(taskId);
+    }
+  }
+  return ok;
 }
 function exitDetail() {
   selectTask("");
@@ -268,7 +293,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
         :initial-view="initialTaskView"
         :readonly="readonly"
         :can-manage-schedule="canManageSchedule"
-        :act="(action, answer) => act(selected, action, answer)"
+        :act="handleDetailAction"
         :clients="clients"
         :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined"
         :save-memory="saveMemory"

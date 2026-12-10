@@ -78,7 +78,16 @@ export async function bounded(
     reader.releaseLock();
   }
 }
-export async function readPrefix(response: Response, max = 4096) {
+export async function readPrefix(
+  response: Response,
+  max = 4096,
+  signal?: AbortSignal,
+  idleMs?: number,
+) {
+  if (signal?.aborted) {
+    void response.body?.cancel().catch(() => {});
+    signal.throwIfAborted();
+  }
   if (!response.body || max <= 0) {
     await response.body?.cancel().catch(() => {});
     return Buffer.alloc(0);
@@ -88,7 +97,10 @@ export async function readPrefix(response: Response, max = 4096) {
   let size = 0;
   try {
     while (size < max) {
-      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      const { value, done } = signal || idleMs
+        ? await readChunk(reader, signal, idleMs)
+        : await reader.read();
       if (done) break;
       const remaining = max - size;
       if (value.length > remaining) {
@@ -101,8 +113,14 @@ export async function readPrefix(response: Response, max = 4096) {
     }
     return Buffer.concat(chunks, size);
   } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    if (signal?.aborted) {
+      void reader.cancel().catch(() => {}).finally(() => {
+        try { reader.releaseLock(); } catch {}
+      });
+    } else {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 }
 export async function request(

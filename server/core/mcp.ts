@@ -46,6 +46,24 @@ type ToolList = Awaited<ReturnType<Client["listTools"]>>;
 type Catalog = { page?: ToolList; pending?: Promise<ToolList>; refs: Map<string, string> };
 type Page = { server: string; client: Client; catalog: Catalog; query: string; rows: Obj[]; remote?: string };
 const timeout = (value: number, fallback: number) => Number.isSafeInteger(value) && value > 0 ? Math.min(120000, value) : fallback;
+const MCP_CLOSE_TIMEOUT_MS = 2500;
+function raceTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), Math.max(0, ms));
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+function safeCloseClient(client: Client): Promise<void> {
+  try {
+    return Promise.resolve(client.close()).then(() => undefined, () => undefined);
+  } catch {
+    return Promise.resolve();
+  }
+}
 const connectTimeoutCodes = new Set(["UND_ERR_CONNECT_TIMEOUT"]);
 const connectFailedCodes = new Set(["ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH"]);
 const transportCodes = new Set(["ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
@@ -93,6 +111,7 @@ export class MCP {
     }
   }
   private readonly lifetime = new AbortController();
+  private closing?: Promise<void>;
   private readonly secrets = new Set<string>();
   private mask?: RegExp;
   constructor(
@@ -265,11 +284,12 @@ export class MCP {
     try {
       await client.connect(transport, { timeout: ms, signal: startup });
       startup.throwIfAborted();
+      this.lifetime.signal.throwIfAborted();
       this.connections.set(name, client);
       client.onclose = () => this.forget(name, client);
       return client;
     } catch (error) {
-      await client.close().catch(() => {});
+      await raceTimeout(safeCloseClient(client), MCP_CLOSE_TIMEOUT_MS);
       startup.throwIfAborted();
       throw error;
     } finally { startup.removeEventListener("abort", abort); }
@@ -279,15 +299,30 @@ export class MCP {
     this.connections.delete(name);
     this.invalidateCatalog(client);
   }
-  async close() {
+  close(timeoutMs = MCP_CLOSE_TIMEOUT_MS): Promise<void> {
+    if (this.closing) return this.closing;
+    this.closing = this.closeInternal(timeoutMs);
+    return this.closing;
+  }
+  private async closeInternal(timeoutMs: number): Promise<void> {
     this.lifetime.abort();
-    await Promise.allSettled([...this.connecting.values()]);
+    const pendingConnects = [...this.connecting.values()];
     const clients = [...this.connections.values()];
     this.connections.clear();
     this.described.clear();
     this.reviewKeys.clear();
     this.pages.clear();
-    await Promise.all(clients.map((client) => client.close().catch(() => {})));
+    const work = Promise.allSettled([
+      ...pendingConnects,
+      ...clients.map((client) => safeCloseClient(client)),
+    ]).then(async () => {
+      if (this.connections.size > 0) {
+        const extra = [...this.connections.values()];
+        this.connections.clear();
+        await Promise.allSettled(extra.map((client) => safeCloseClient(client)));
+      }
+    });
+    await raceTimeout(work, timeoutMs);
   }
 
   private async operation<T>(name: string, op: Operation, fresh: boolean, signal: AbortSignal | undefined, work: (client: Client, options: Options, step: Step) => Promise<T>, expected?: Client): Promise<T> {

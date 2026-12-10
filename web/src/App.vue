@@ -15,6 +15,7 @@ import ResourcesView from "./ResourcesView.vue";
 import { SseSocket } from "./sse-socket.js";
 import { formatBeijing } from "../../shared/time";
 import { isRunningTask, isWaitingTask, needsAttention } from "./task-status";
+import { stopTaskFeedbackMessage } from "./stop-task-state.js";
 import EmployeeChat from "./EmployeeChat.vue";
 import { clearChatCache, pruneChatCache } from "./chat-cache.js";
 import { mergeMessages } from "./chat-history.js";
@@ -428,6 +429,41 @@ function resolveTakeover(req, accepted) {
 const isRunning = computed(
   () => current.value && running.value[current.value.id],
 );
+const stoppingSession = ref(false);
+let stoppingSessionTimer = 0;
+watch([isRunning, () => current.value?.id], ([active, id], [, prevId]) => {
+  if (!active || id !== prevId) {
+    clearTimeout(stoppingSessionTimer);
+    stoppingSessionTimer = 0;
+    stoppingSession.value = false;
+  }
+});
+async function cancelCurrentSession() {
+  const sessionId = current.value?.id;
+  if (!sessionId || stoppingSession.value) return false;
+  stoppingSession.value = true;
+  clearTimeout(stoppingSessionTimer);
+  stoppingSessionTimer = setTimeout(() => {
+    stoppingSessionTimer = 0;
+    stoppingSession.value = false;
+  }, 10000);
+  try {
+    await api(`/sessions/${encodeURIComponent(sessionId)}/cancel`, "POST", {});
+    toast("已发送停止请求");
+    if (!isRunning.value) {
+      clearTimeout(stoppingSessionTimer);
+      stoppingSessionTimer = 0;
+      stoppingSession.value = false;
+    }
+    return true;
+  } catch (e) {
+    clearTimeout(stoppingSessionTimer);
+    stoppingSessionTimer = 0;
+    stoppingSession.value = false;
+    if (!e?.aborted) error.value = e?.message || "停止失败，请稍后重试";
+    return false;
+  }
+}
 const rootSessions = computed(() =>
   sessions.value.filter((s) => !s.stageSource),
 );
@@ -627,14 +663,27 @@ function date(at) {
 function isChatSend(path, method, data) {
   return method === "POST" && /^\/employees\/[^/]+\/messages$/.test(path) && !!data?.clientMessageId;
 }
+function isControlOrCancel(path, method) {
+  return method === "POST" && (
+    /\/(?:control|cancel)(?:\?|$)/.test(path) ||
+    /^\/groups\/[^/]+\/tasks\/[^/]+\/[^/?]+(?:\?|$)/.test(path)
+  );
+}
 async function httpApi(path, method = "GET", data, options) {
   const normalizedMethod = String(method || "GET").toUpperCase();
   if (normalizedMethod !== "GET" && normalizedMethod !== "POST") {
     throw Error(`Unsupported HTTP method: ${normalizedMethod}`);
   }
   let response, result, timer;
+  let timedOut = false;
   const callerSignal = options?.signal;
-  const timeout = options?.timeout ?? (path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (normalizedMethod === "GET" || isChatSend(path, normalizedMethod, data)) ? 30000 : 0);
+  const timeout = options?.timeout ?? (
+    path === "/events" ? 15000
+      : path === "/employee/activity" ? 8000
+      : isControlOrCancel(path, normalizedMethod) ? 20000
+      : (normalizedMethod === "GET" || isChatSend(path, normalizedMethod, data)) ? 30000
+      : 0
+  );
   // Older mobile WebViews support AbortController but not AbortSignal.timeout / AbortSignal.any.
   const controller = (timeout || callerSignal) ? new AbortController() : undefined;
   const onCallerAbort = () => controller?.abort();
@@ -646,7 +695,7 @@ async function httpApi(path, method = "GET", data, options) {
       }
       callerSignal.addEventListener("abort", onCallerAbort, { once: true });
     }
-    if (controller && timeout) timer = setTimeout(() => controller.abort(), timeout);
+    if (controller && timeout) timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
     response = await fetch(`/api${path}`, {
       method: normalizedMethod,
       credentials: "same-origin",
@@ -664,6 +713,9 @@ async function httpApi(path, method = "GET", data, options) {
   } catch (err) {
     if (callerSignal?.aborted || err?.aborted) {
       throw Object.assign(Error("请求已取消"), { aborted: true, name: "AbortError" });
+    }
+    if (timedOut) {
+      throw Object.assign(Error("请求超时，请稍后重试"), { network: true, timeout: true, status: response?.status });
     }
     throw Object.assign(Error("网络暂时不可用，请稍后重试"), { network: true, status: response?.status });
   } finally {
@@ -886,6 +938,7 @@ onMounted(() => {
   document.addEventListener("visibilitychange", recoverEvents);
 });
 onBeforeUnmount(() => {
+  clearTimeout(stoppingSessionTimer);
   window.removeEventListener("online", recoverEvents);
   document.removeEventListener("visibilitychange", recoverEvents);
 });
@@ -1808,9 +1861,11 @@ function selectedNow(session) {
   return current.value?.id === session;
 }
 let employeeLoadVersion = 0;
+let employeeLoadEpoch = 0;
 let employeeFetchController = null;
 let employeeInFlightKey = "";
 let employeeInFlightPromise = null;
+let employeeInFlightEpoch = 0;
 function prepareEmployee(id) {
   const entry = employees.value.find((item) => item.id === id);
   if (!entry) return;
@@ -1823,10 +1878,13 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
   const owner = user.value.id;
   const includeOutputs = employeeTab.value === "tasks";
   const skipList = opts?.skipList === true && !!selectedEmployee.value && employees.value.some((entry) => entry.id === selectedEmployee.value);
+  const fresh = opts?.fresh === true;
+  if (fresh) employeeLoadEpoch++;
+  const epoch = employeeLoadEpoch;
   const finishedLimit = typeof employeeFinishedLimit !== "undefined" ? employeeFinishedLimit.value : 50;
   const includeAllTasks = typeof employeeIncludeAllTasks !== "undefined" && employeeIncludeAllTasks.value;
-  const dedupKey = `${owner}:${selectedEmployee.value}:${includeOutputs ? 1 : 0}:${skipList ? 1 : 0}:${finishedLimit}:${includeAllTasks ? 1 : 0}`;
-  if (!forceReplace && employeeInFlightPromise && employeeInFlightKey === dedupKey) {
+  const dedupKey = `${epoch}:${owner}:${selectedEmployee.value}:${includeOutputs ? 1 : 0}:${skipList ? 1 : 0}:${finishedLimit}:${includeAllTasks ? 1 : 0}`;
+  if (!forceReplace && !fresh && employeeInFlightPromise && employeeInFlightKey === dedupKey && employeeInFlightEpoch === epoch) {
     return employeeInFlightPromise;
   }
   const request = ++employeeLoadVersion;
@@ -1838,8 +1896,14 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
   const run = (async () => {
     let id = selectedEmployee.value;
     if (!skipList) {
-      const list = await api("/employees", "GET", undefined, reqOpts);
-      if (user.value?.id !== owner || request !== employeeLoadVersion) return;
+      let list;
+      try {
+        list = await api("/employees", "GET", undefined, reqOpts);
+      } catch (e) {
+        if (e?.aborted) return;
+        throw e;
+      }
+      if (user.value?.id !== owner || request !== employeeLoadVersion || epoch < employeeLoadEpoch) return;
       void pruneChatCache(owner, list.map((entry) => entry.id));
       employees.value = list.map(wrapRow);
       activeTaskCount.value = list.reduce((count, item) => count + (item.activeTasks || 0), 0);
@@ -1862,14 +1926,14 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
     } catch (e) {
       if (e?.aborted) return;
       if (skipList && (e?.status === 403 || e?.status === 404)) {
-        if (user.value?.id === owner && request === employeeLoadVersion) {
-          return await loadEmployee(passive, forceReplace, { skipList: false });
+        if (user.value?.id === owner && request === employeeLoadVersion && epoch === employeeLoadEpoch) {
+          return await loadEmployee(passive, forceReplace, { skipList: false, fresh });
         }
         return;
       }
       throw e;
     }
-    if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || includeOutputs !== (employeeTab.value === "tasks")) return;
+    if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || epoch < employeeLoadEpoch || includeOutputs !== (employeeTab.value === "tasks")) return;
     if (forceReplace || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
     else {
       employee.value.tasks = data.tasks;
@@ -1882,18 +1946,26 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.avatar = data.avatar;
       employee.value.runtime = data.runtime;
     }
-    if (typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id) {
-      const focusedId = employeeFocusedTask.value.id;
-      if ((data.tasks || []).some((entry) => entry.id === focusedId)) {
-        employeeFocusedTask.value = null;
-      } else if (employeeTaskFocus.value === focusedId) {
-        void api(`/employees/${encodeURIComponent(id)}/tasks/${encodeURIComponent(focusedId)}`)
-          .then((fresh) => {
-            if (selectedEmployee.value === id && employeeTaskFocus.value === focusedId) {
-              employeeFocusedTask.value = fresh?.id === focusedId ? fresh : null;
-            }
-          })
-          .catch(() => {});
+    if (typeof employeeFocusedTask !== "undefined" && typeof employeeTaskFocus !== "undefined") {
+      const focusedId = employeeTaskFocus.value || employeeFocusedTask.value?.id || "";
+      if (focusedId && Array.isArray(data?.tasks)) {
+        if (data.tasks.some((entry) => entry.id === focusedId)) {
+          if (employeeFocusedTask.value?.id === focusedId) employeeFocusedTask.value = null;
+        } else if (employeeTaskFocus.value === focusedId) {
+          const fetchEpoch = employeeLoadEpoch;
+          void api(`/employees/${encodeURIComponent(id)}/tasks/${encodeURIComponent(focusedId)}`)
+            .then((freshTask) => {
+              if (selectedEmployee.value === id && employeeTaskFocus.value === focusedId && fetchEpoch === employeeLoadEpoch) {
+                employeeFocusedTask.value = freshTask?.id === focusedId ? freshTask : null;
+              }
+            })
+            .catch((err) => {
+              if (selectedEmployee.value === id && employeeTaskFocus.value === focusedId && (err?.status === 403 || err?.status === 404)) {
+                employeeFocusedTask.value = null;
+                employeeTaskFocus.value = "";
+              }
+            });
+        }
       }
     }
   })();
@@ -1901,10 +1973,12 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
     if (employeeInFlightPromise === tracked) {
       employeeInFlightPromise = null;
       employeeInFlightKey = "";
+      employeeInFlightEpoch = 0;
     }
   });
   employeeInFlightKey = dedupKey;
   employeeInFlightPromise = tracked;
+  employeeInFlightEpoch = epoch;
   return tracked;
 }
 
@@ -2037,13 +2111,22 @@ async function resetEmployee(scope) {
   finally { employeeResetting.value = ""; }
 }
 async function employeeTaskAction(task, action, text) {
-  return attempt(async () => {
-    if (action === "remove" && !confirm("永久删除此任务记录？")) return;
-    if (action === "redispatch" && !confirm("重新派发为新任务？此前外部操作不会回滚。")) return;
-    if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return;
-    await control({ id: task.id, action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
-    return true;
+  if (action === "remove" && !confirm("永久删除此任务记录？")) return false;
+  if (action === "redispatch" && !confirm("重新派发为新任务？此前外部操作不会回滚。")) return false;
+  if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
+  const payload = {
+    id: task.id,
+    action: action === "reject" ? "approve" : action,
+    ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
+    ...(text ? { text } : {}),
+    ...(action === "redispatch" ? { confirmed: true } : {}),
+    ...(action === "seal" ? { manual: true } : {}),
+  };
+  const ok = await attempt(async () => {
+    const res = await control(payload, action === "stop" ? { forceReplace: false, skipList: true, fresh: true } : { fresh: true });
+    return res !== false;
   });
+  return ok === true;
 }
 async function handoffTask(task, clientId) {
   const owner = selectedEmployee.value;
@@ -2340,16 +2423,39 @@ onMounted(() => document.addEventListener("visibilitychange", onEmployeeRefreshV
 onBeforeUnmount(() => document.removeEventListener("visibilitychange", onEmployeeRefreshVisibility));
 async function employeeAction(data) {
   const result = await employeeApi("/employee", "POST", data);
-  await loadEmployee(false, false, { skipList: true });
+  await loadEmployee(false, false, { skipList: true, fresh: true });
   return result;
 }
 async function control(data, opts = {}) {
-  await employeeApi("/employee/control", "POST", data);
-  if (data?.action === "remove" && typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id === data.id) {
-    employeeFocusedTask.value = null;
+  const isStop = data?.action === "stop";
+  let result;
+  try {
+    result = await employeeApi("/employee/control", "POST", data);
+  } catch (e) {
+    if (e?.aborted) return false;
+    error.value = e?.message || (isStop ? "停止任务失败，请稍后重试" : "操作失败，请稍后重试");
+    return false;
+  }
+  employeeLoadEpoch++;
+  if (data?.action === "remove") {
+    if (typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id === data.id) {
+      employeeFocusedTask.value = null;
+    }
     if (employeeTaskFocus.value === data.id) employeeTaskFocus.value = "";
   }
-  await loadEmployee(false, opts.forceReplace === true, { skipList: opts.skipList === true });
+  const loadOpts = {
+    skipList: isStop ? (opts.skipList !== false) : (opts.skipList === true),
+    fresh: true,
+  };
+  try {
+    await loadEmployee(false, opts.forceReplace === true, loadOpts);
+  } catch (e) {
+    if (!e?.aborted && !e?.network) error.value = e?.message || "刷新任务状态失败";
+  }
+  if (isStop) {
+    toast(stopTaskFeedbackMessage(result));
+  }
+  return result ?? true;
 }
 async function saveMemory(data) {
   return attempt(async () => {
@@ -2376,12 +2482,12 @@ async function saveEmployeeSettings(payload) {
   const nextName = payload && typeof payload === "object" && "name" in payload ? payload.name : employee.value.name;
   const nextInstruction = payload && typeof payload === "object" && "instruction" in payload ? payload.instruction : employee.value.instruction;
   try { await attempt(async () => {
-    await control({
+    const ok = await control({
       action: "settings",
       name: nextName,
       instruction: nextInstruction,
     }, { forceReplace: true });
-    toast("热心市民的设置已保存");
+    if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
 }
 async function toggleEmployeeSleep(next) {
@@ -2389,7 +2495,8 @@ async function toggleEmployeeSleep(next) {
   const id = employee.value.id;
   employeeSleepSaving.value = true;
   try { await attempt(async () => {
-    await control({ action: "settings", sleeping: !!next }, { forceReplace: true, skipList: true });
+    const ok = await control({ action: "settings", sleeping: !!next }, { forceReplace: true, skipList: true });
+    if (ok === false) return;
     const idx = employees.value.findIndex((e) => e.id === id);
     if (idx >= 0) {
       const nextList = employees.value.slice();
@@ -2768,7 +2875,7 @@ const unread = useUnread(
               <button type="button" class="attach icon" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" @click="imageInput.click()"><Icon name="paperclip" /></button>
               <input ref="imageInput" type="file" multiple hidden @change="upload" />
               <span class="hint">Enter 发送 · Shift + Enter 换行</span>
-              <button v-if="isRunning" type="button" class="danger-text" @click="attempt(() => api(`/sessions/${current.id}/cancel`, 'POST', {}))"><Icon name="stop" :size="14" />停止</button>
+              <button v-if="isRunning" type="button" class="danger-text" :disabled="stoppingSession" :aria-busy="stoppingSession" @click="cancelCurrentSession"><Icon name="stop" :size="14" />{{ stoppingSession ? '停止中…' : '停止' }}</button>
               <button class="primary" :disabled="sending || uploading || (!draft.trim() && !attachments.length)">{{ uploading ? `上传中 ${uploadProgress}%…` : sending ? "提交中…" : isRunning ? "补充约束" : "发送" }}<Icon name="send" :size="14" /></button>
             </div>
           </form>

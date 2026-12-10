@@ -1080,7 +1080,7 @@ export class Providers {
       continuation &&
       [400, 404, 409, 422].includes(response.status)
     ) {
-      meter.observeError(await readPrefix(response, 4096));
+      meter.observeError(await readPrefix(response, 4096, signal));
       recordNegativeContinuation(model);
       delete body.previous_response_id;
       body.input = (await bodyFor(
@@ -1112,7 +1112,7 @@ export class Providers {
       model.api === "anthropic-messages" &&
       signedRows
     ) {
-      const bytes = await readPrefix(response, 4096);
+      const bytes = await readPrefix(response, 4096, signal);
       meter.observeError(bytes);
       if (/invalid.*signature/i.test(bytes.toString())) {
         const unsigned = messages.map((m) => ({
@@ -1141,7 +1141,7 @@ export class Providers {
         });
     }
     if (!response.ok) {
-      const bytes = await readPrefix(response, 4096);
+      const bytes = await readPrefix(response, 4096, signal);
       meter.observeError(bytes);
       const data = bytes.toString()
         .split(model.apiKey || "\u0000")

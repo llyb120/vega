@@ -573,6 +573,7 @@ export class Engine {
   executionSwitches = new Set<string>();
   desktopObservations = new DesktopObservations();
   mcpSessions = new Map<string, { key: string; employeeId?: string; client: MCP; rootId?: string; unshared?: boolean }>();
+  private releasingSessions = new Map<string, Promise<void>>();
   private mcpOAuthVersions = new Map<string, number>();
   mcpOAuth: McpOAuthManager;
   uiPatches = new UiPatchRegistry();
@@ -1013,27 +1014,38 @@ export class Engine {
     if (toClose.length) await Promise.all(toClose.map((client) => client.close().catch(() => {})));
   }
   async releaseSession(key: string) {
-    this.desktopObservations.forget(key);
-    const toClose: MCP[] = [];
-    const seen = new Set<MCP>();
-    const take = (mapKey: string) => {
-      const entry = this.mcpSessions.get(mapKey);
-      if (!entry) return;
-      this.mcpSessions.delete(mapKey);
-      if (!seen.has(entry.client)) {
-        seen.add(entry.client);
-        toClose.push(entry.client);
+    const inflight = this.releasingSessions.get(key);
+    if (inflight) return inflight;
+    const work = (async () => {
+      this.desktopObservations.forget(key);
+      const toClose: MCP[] = [];
+      const seen = new Set<MCP>();
+      const take = (mapKey: string) => {
+        const entry = this.mcpSessions.get(mapKey);
+        if (!entry) return;
+        this.mcpSessions.delete(mapKey);
+        if (!seen.has(entry.client)) {
+          seen.add(entry.client);
+          toClose.push(entry.client);
+        }
+      };
+      take(key);
+      take(`${key}:cloud`);
+      take(`${key}:client`);
+      for (const [mapKey, entry] of [...this.mcpSessions]) {
+        if (entry.rootId === key) take(mapKey);
       }
-    };
-    take(key);
-    take(`${key}:cloud`);
-    take(`${key}:client`);
-    for (const [mapKey, entry] of [...this.mcpSessions]) {
-      if (entry.rootId === key) take(mapKey);
+      if (!this.active.has(key)) this.clearRunState(key);
+      const pending: Promise<unknown>[] = [this.localBrowsers.release(key, true).catch(() => {})];
+      for (const client of toClose) pending.push(client.close().catch(() => {}));
+      await Promise.all(pending);
+    })();
+    this.releasingSessions.set(key, work);
+    try {
+      await work;
+    } finally {
+      if (this.releasingSessions.get(key) === work) this.releasingSessions.delete(key);
     }
-    if (!this.active.has(key)) this.clearRunState(key);
-    await this.localBrowsers.release(key, true);
-    if (toClose.length) await Promise.all(toClose.map((client) => client.close().catch(() => {})));
   }
 
   async switchExecution(key: string, localAgent: boolean, clientId?: string, requestingUser?: string) {
@@ -1729,21 +1741,37 @@ export class Engine {
     this.runStates.delete(session);
     this.redactors.delete(session);
   }
-  async terminateTaskBackground(sessions: readonly (string | undefined)[]) {
+  async terminateTaskBackground(sessions: readonly (string | undefined)[], reason = "Cancelled by user") {
+    const rootSessions = new Set<string>();
     const allSessions = new Set<string>();
+    const childSessionIds = new Set<string>();
     const unsettledChildren: Session[] = [];
+    const queue: string[] = [];
     for (const s of sessions) {
-      if (!s) continue;
+      if (!s || rootSessions.has(s)) continue;
+      rootSessions.add(s);
       allSessions.add(s);
-      const children = await this.store.sessionsByStageSource(s).catch(() => [] as Session[]);
+      queue.push(s);
+    }
+    for (let i = 0; i < queue.length; i++) {
+      const parentId = queue[i];
+      const children = await this.store.sessionsByStageSource(parentId).catch(() => [] as Session[]);
       for (const child of children) {
-        allSessions.add(child.id);
-        if (child.phaseParent === s && child.turnInProgress) unsettledChildren.push(child);
+        if (!allSessions.has(child.id)) {
+          allSessions.add(child.id);
+          queue.push(child.id);
+        }
+        if (!rootSessions.has(child.id)) childSessionIds.add(child.id);
+        if (child.phaseParent === parentId && child.turnInProgress) unsettledChildren.push(child);
       }
     }
     for (const sid of allSessions) {
       cancelSessionBash(sid);
       cancelSessionAgents(sid);
+      if (childSessionIds.has(sid)) {
+        const activeChild = this.active.get(sid);
+        if (activeChild) activeChild.control.abort(Error(reason));
+      }
       if (!this.active.has(sid)) this.clearRunState(sid);
     }
     for (const child of unsettledChildren) {
@@ -2530,11 +2558,46 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     // A member's turn in a group chat: its latest text goes to the group when the turn ends.
     let said = "", hop = input?.hop || 0, answered = false, turnStarted = false, townPrivateUserText = "";
     let workspaceDirty = false;
+    const ABORT_CHECKPOINT_GRACE_MS = 250;
     let pendingCheckpoint: Promise<void> | undefined;
+    const waitCheckpoint = async (current: Promise<void>) => {
+      if (control.signal.aborted) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            current,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, ABORT_CHECKPOINT_GRACE_MS);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        await Promise.race([
+          current,
+          new Promise<void>((resolve) => {
+            onAbort = () => {
+              timer = setTimeout(resolve, ABORT_CHECKPOINT_GRACE_MS);
+              timer.unref?.();
+            };
+            control.signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (onAbort) control.signal.removeEventListener("abort", onAbort);
+      }
+    };
     const awaitPendingCheckpoint = async () => {
       const current = pendingCheckpoint;
       if (!current) return;
-      await current;
+      await waitCheckpoint(current);
       if (pendingCheckpoint === current) pendingCheckpoint = undefined;
     };
     const scheduleConfirmWorkspace = async (outcomes: Outcome[], wait: boolean) => {
@@ -2561,7 +2624,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       void safeTask.finally(() => {
         if (pendingCheckpoint === safeTask) pendingCheckpoint = undefined;
       });
-      if (wait) await safeTask;
+      if (wait) {
+        await waitCheckpoint(safeTask);
+        if (control.signal.aborted && pendingCheckpoint === safeTask) pendingCheckpoint = undefined;
+      }
     };
     try {
       session = await this.store.session(key);
@@ -3699,6 +3765,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (cli) {
               assert(typeof a.message === "string" && redact.text(a.message) === a.message, "编码交接不能包含临时凭据");
               await awaitPendingCheckpoint();
+              control.signal.throwIfAborted();
               emit("scene", { scene: "coding", executor: cli, model: `cli/${cli}` });
               try {
                 outcome = await tools.runCodingCLI(cli, a.message);
@@ -3818,25 +3885,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           const maxPhaseConcurrent = Math.max(2, Math.min(8, limits.global - otherBusy + 1));
           const browserScope = this.browserConcurrencyScope(session);
           let maxBrowserConcurrent = this.resolveMaxBrowserConcurrent(session, maxPhaseConcurrent, browserPhaseCalls);
-          let activePhases = 0, activeBrowserPhases = 0;
-          const phaseQueue: (() => void)[] = [];
-          const browserPhaseQueue: (() => void)[] = [];
-          const acquirePhase = async () => activePhases >= maxPhaseConcurrent ? await new Promise<void>((r) => phaseQueue.push(r)) : void activePhases++;
-          const releasePhase = () => { const next = phaseQueue.shift(); if (next) next(); else activePhases--; };
-          const acquireBrowserPhase = async () => {
-            if (activeBrowserPhases >= maxBrowserConcurrent) {
-              await new Promise<void>((r) => browserPhaseQueue.push(r));
-            } else {
-              activeBrowserPhases++;
-            }
-          };
-          const releaseBrowserPhase = () => {
-            activeBrowserPhases--;
-            while (activeBrowserPhases < maxBrowserConcurrent && browserPhaseQueue.length > 0) {
-              activeBrowserPhases++;
-              browserPhaseQueue.shift()!();
-            }
-          };
+          const phasePool = new AbortableSlotQueue(maxPhaseConcurrent);
+          const browserPhasePool = new AbortableSlotQueue(maxBrowserConcurrent);
+          const acquirePhase = () => phasePool.acquire(control.signal);
+          const releasePhase = () => phasePool.release();
+          const acquireBrowserPhase = () => browserPhasePool.acquire(control.signal);
+          const releaseBrowserPhase = () => browserPhasePool.release();
           const groupControl = new AbortController();
           const onParentAbort = () => groupControl.abort(control.signal.reason);
           control.signal.addEventListener("abort", onParentAbort, { once: true });
@@ -3853,6 +3907,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             try {
               await acquirePhase();
               try {
+                control.signal.throwIfAborted();
                 if (isBrowser && browserCircuitBreakReason) {
                   return {
                     value: {
@@ -3877,6 +3932,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 if (isBrowser && res.cdpContention) {
                   if (this.recordBrowserCdpContention(browserScope, runConcurrently, res.cdpContentionReason || "CDP 主线程超时")) {
                     maxBrowserConcurrent = 1;
+                    browserPhasePool.setLimit(1);
                   }
                 }
                 if (isBrowser && res.circuitBroken && res.shareCircuitBreakAcrossBatch !== false) browserCircuitBreakReason = res.circuitBreakReason || "连续网络/页面加载失败";
@@ -3891,6 +3947,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         try {
           if (pendingCheckpoint && this.callsMayMutateLocalWorkspace(session, calls)) {
             await awaitPendingCheckpoint();
+            control.signal.throwIfAborted();
           }
           outcomes = await this.batch(tools, calls, model, offered, (i, outcome) => {
             if (outcome.secret) {
@@ -4248,12 +4305,17 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           await this.recoverPending(key, abortReason, abortReason === "error" ? String(error?.message || error || "") : undefined);
         }
         try { await tools?.close(workspaceIdle); }
-        finally { await this.localBrowsers.release(key); this.taskTabs.retry(); }
-        if (control.signal.aborted) {
-          cancelSessionBash(key);
-          cancelSessionAgents(key);
-          await this.releaseSession(key);
-        } else if (session?.agentChild || session?.phaseParent) {
+        finally {
+          if (control.signal.aborted) {
+            cancelSessionBash(key);
+            cancelSessionAgents(key);
+            await this.releaseSession(key);
+          } else {
+            await this.localBrowsers.release(key).catch(() => {});
+          }
+          this.taskTabs.retry();
+        }
+        if (!control.signal.aborted && (session?.agentChild || session?.phaseParent)) {
           await this.releaseUnsharedMcp(key);
         }
         if (session && original) {
@@ -5386,7 +5448,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           return restoreNotes.length ? restoreNotes.join(" | ") : undefined;
         })();
     try {
-      await this.handoffs.checkpoint(session.employeeId, session.taskId, note ? { note } : undefined);
+      await this.handoffs.checkpoint(session.employeeId, session.taskId, { ...(note ? { note } : {}), signal });
       return true;
     } catch {
       /* 没确认成功就保持上一份基线 */
@@ -5436,17 +5498,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         text: `${standalone.name} must be called alone; this batch was not executed`,
         error: true,
       } : denied(c.name));
-    let running = 0;
-    const waiters: (() => void)[] = [];
-    const acquire = async () => {
-      if (running >= 8) await new Promise<void>((yes) => waiters.push(yes));
-      else running++;
-    };
-    const release = () => {
-      const next = waiters.shift();
-      if (next) next();
-      else running--;
-    };
+    const slotPool = new AbortableSlotQueue(8);
+    const acquire = () => slotPool.acquire(tools.signal);
+    const release = () => slotPool.release();
     tools.batchCalls = calls;
     tools.batchOutcomes = output;
     const batchYield = calls.length > 1 ? new BatchYieldCoordinator(calls.length) : undefined;
@@ -5551,6 +5605,78 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     }
     if (budgetTrippedError) throw budgetTrippedError;
     return output;
+  }
+}
+
+/** Abort-aware FIFO concurrency slot pool supporting dynamic limit reductions (e.g. browser CDP contention fallback). */
+export class AbortableSlotQueue {
+  private active = 0;
+  private waiters: {
+    resolve: () => void;
+    reject: (reason: unknown) => void;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  }[] = [];
+
+  constructor(private limit: number) {}
+
+  get activeCount() {
+    return this.active;
+  }
+
+  get queuedCount() {
+    return this.waiters.length;
+  }
+
+  setLimit(nextLimit: number) {
+    this.limit = Math.max(1, nextLimit);
+    this.drain();
+  }
+
+  async acquire(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.active < this.limit && this.waiters.length === 0) {
+      this.active++;
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter: (typeof this.waiters)[number] = { resolve, reject, signal };
+      if (signal) {
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(signal.reason ?? new Error("Aborted"));
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+      }
+      this.waiters.push(waiter);
+      this.drain();
+    });
+  }
+
+  release() {
+    if (this.active > 0) this.active--;
+    this.drain();
+  }
+
+  private drain() {
+    while (this.active < this.limit && this.waiters.length > 0) {
+      const waiter = this.waiters.shift()!;
+      if (waiter.signal && waiter.onAbort) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+      if (waiter.signal?.aborted) {
+        waiter.reject(waiter.signal.reason ?? new Error("Aborted"));
+        continue;
+      }
+      this.active++;
+      waiter.resolve();
+    }
   }
 }
 const EFFORT_STEPS = ["low", "medium", "high"] as const;
