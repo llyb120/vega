@@ -284,6 +284,10 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
       assert(!JSON.stringify(q.messages).includes("Chrome result"), "the browser specialist starts before any Chrome result");
       completion(res, { content: "Chrome result" });
     } else if (calls === 3) {
+      assert.equal(q.model, "vision");
+      assert(JSON.stringify(q.messages).includes("[宿主收口自检]"), "unverified browser_agent receives 1-shot host exit self-check nudge");
+      completion(res, { content: "Chrome result" });
+    } else if (calls === 4) {
       assert(JSON.stringify(q.messages).includes("Chrome result"));
       completion(res, {
         tool_calls: [
@@ -294,7 +298,7 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
           }),
         ],
       });
-    } else if (calls === 4) completion(res, { tool_calls: [call("verified", "employee", {
+    } else if (calls === 5) completion(res, { tool_calls: [call("verified", "employee", {
       action: "progress", text: "checked job123", plan: [{ content: "check job123", status: "completed" }],
     })] });
     else completion(res, { tool_calls: [call("complete", "employee", { action: "complete", deliverableRef: [], text: "job123 complete; verified original job status" })] });
@@ -337,8 +341,8 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
   const allSessions = await e.store.sessions();
   assert.equal(allSessions.filter((s) => !s.phaseRole).length, 1, "one coordinator session");
   assert.equal(allSessions.filter((s) => s.phaseRole === "browser_agent").length, 1, "one isolated browser_agent phase session");
-  // 1 browser_agent call + vision specialist + defer, then deferred resume + progress + complete.
-  assert.equal(calls, 5);
+  // 1 browser_agent call + vision specialist (with 1-shot exit self-check) + defer, then deferred resume + progress + complete.
+  assert.equal(calls, 6);
   assert.equal(e.employee.busy.size, 0);
 });
 test("all Vue components use Vapor compiler, not VDOM fallback", () => {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Message, Call, Store } from "./store";
+import type { Message, Call, Store, EmptyKind } from "./store";
 import { historyImages, type HistoryProjectionOptions } from "./history";
 import type { Model } from "./config";
 import { wireOptions } from "./config";
@@ -75,23 +75,52 @@ export class ProviderError extends Error {
   providerScope?: ProviderScope;
   provider?: string;
   modelSelection?: string;
+  emptyKind?: EmptyKind;
+  outputTokens?: number;
   constructor(
     message: string,
     public status = 0,
     public kind?: "length" | "empty" | "repetitive" | "byte_limit" | "thinking_limit",
-    meta?: { providerScope?: ProviderScope; provider?: string; modelSelection?: string },
+    meta?: {
+      providerScope?: ProviderScope;
+      provider?: string;
+      modelSelection?: string;
+      emptyKind?: EmptyKind;
+      outputTokens?: number;
+    },
   ) {
     super(message);
     if (meta) {
       this.providerScope = meta.providerScope;
       this.provider = meta.provider;
       this.modelSelection = meta.modelSelection;
+      this.emptyKind = meta.emptyKind;
+      this.outputTokens = meta.outputTokens;
     }
   }
 }
-function usableReply(reply: Message) {
-  if (!reply.text?.trim() && !reply.calls?.length)
-    throw new ProviderError("模型只返回了思考内容或空白，没有回复正文或工具调用", 0, "empty");
+export function usableReply(reply: Message) {
+  if (!reply.text?.trim() && !reply.calls?.length) {
+    const rawOut =
+      reply.usage?.output ??
+      reply.usage?.output_tokens ??
+      reply.usage?.completion_tokens ??
+      0;
+    const outputTokens =
+      Number.isFinite(Number(rawOut)) && Number(rawOut) > 0
+        ? Math.round(Number(rawOut))
+        : 0;
+    const emptyKind: EmptyKind =
+      outputTokens > 0 || !!reply.thinking?.trim()
+        ? "silent_thinking"
+        : "zero_output";
+    throw new ProviderError(
+      "模型只返回了思考内容或空白，没有回复正文或工具调用",
+      0,
+      "empty",
+      { emptyKind, outputTokens },
+    );
+  }
   return reply;
 }
 
@@ -1486,6 +1515,7 @@ export class Providers {
         calls.push({ id: f.id, name: f.name, arguments: args });
       }
       result.calls = calls;
+      if (finish) result.finishReason = String(finish);
       if (model.api === "anthropic-messages")
         result.opaque = [...blocks]
           .sort(([a], [b]) => a - b)
@@ -1579,12 +1609,17 @@ export class Providers {
       );
       const m = choice.message;
       r.text = m.content || "";
-      r.thinking = m.reasoning_content || "";
+      r.thinking = m.reasoning_content || m.reasoning || "";
       r.calls = (m.tool_calls || []).map((c: Obj) => ({
         id: c.id,
         name: c.function.name,
         arguments: nativeArguments(c.function.arguments, deferToolErrors),
       }));
+    }
+    const finishReason =
+      data.stop_reason || data.choices?.[0]?.finish_reason || data.status;
+    if (typeof finishReason === "string" && finishReason) {
+      r.finishReason = finishReason;
     }
     for (const call of r.calls!) {
       if (deferToolErrors && (!call.arguments || typeof call.arguments !== "object" || Array.isArray(call.arguments)))

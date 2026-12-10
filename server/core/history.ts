@@ -90,9 +90,32 @@ const privateTools = new Set(["bash", "bash_poll", "read", "glob", "grep", "writ
 // Keep partial/uncertain outcomes even when the full result is archived before projection.
 function receiptFields(value: Obj | undefined) {
   const fields: Obj = {};
-  for (const k of ["status", "inputAttempted", "completedActions", "verification", "exitCode", "jobId", "error", "reason", "observationError"]) {
+  for (const k of [
+    "status",
+    "phaseSession",
+    "executor",
+    "verificationStatus",
+    "restorePoint",
+    "inputAttempted",
+    "completedActions",
+    "verification",
+    "exitCode",
+    "jobId",
+    "error",
+    "reason",
+    "observationError",
+  ]) {
     const v = value?.[k];
-    if (typeof v === "boolean" || typeof v === "number" || typeof v === "string") fields[k] = typeof v === "string" ? v.slice(0, 240) : v;
+    if (typeof v === "boolean" || typeof v === "number" || typeof v === "string") {
+      const cap = k === "restorePoint" ? 480 : 240;
+      fields[k] = typeof v === "string" ? v.slice(0, cap) : v;
+    }
+  }
+  if (Array.isArray(value?.unmetChecks)) {
+    fields.unmetChecks = value.unmetChecks
+      .filter((item: unknown): item is string => typeof item === "string")
+      .slice(0, 12)
+      .map((item: string) => item.slice(0, 120));
   }
   return fields;
 }
@@ -477,10 +500,218 @@ export function compactBrowserResult(
   }
 }
 
+function safeSliceEnd(text: string, end: number): number {
+  if (end <= 0) return 0;
+  if (end >= text.length) return text.length;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) return end - 1;
+  return end;
+}
+
+function fitPhaseResultJson(
+  base: Obj,
+  rawResult: string | undefined,
+  archivePath: string,
+  maxBytes: number,
+): string | undefined {
+  if (rawResult === undefined) {
+    const out = JSON.stringify(base);
+    return Buffer.byteLength(out, "utf8") <= maxBytes ? out : undefined;
+  }
+  const emptyObj: Obj = { ...base, result: "" };
+  const emptyJson = JSON.stringify(emptyObj);
+  if (Buffer.byteLength(emptyJson, "utf8") > maxBytes) return undefined;
+
+  const fullSuffix = `\n\n…[阶段正文已截断归档，完整内容见 ${archivePath}，可用 read 按 offset/limit 或 phase_context(op="read_phase") 读取]`;
+  const shortSuffix = "\n…[archived]";
+  const suffix =
+    Buffer.byteLength(JSON.stringify({ ...base, result: fullSuffix }), "utf8") <= maxBytes
+      ? fullSuffix
+      : Buffer.byteLength(JSON.stringify({ ...base, result: shortSuffix }), "utf8") <= maxBytes
+        ? shortSuffix
+        : "";
+
+  let lo = 0;
+  let hi = rawResult.length;
+  let best = JSON.stringify({ ...base, result: suffix });
+  while (lo <= hi) {
+    const mid = safeSliceEnd(rawResult, (lo + hi) >> 1);
+    const candidate = JSON.stringify({ ...base, result: rawResult.slice(0, mid) + suffix });
+    if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+      best = candidate;
+      const nextLo = mid + 1;
+      lo = nextLo > (lo + hi) >> 1 ? nextLo : ((lo + hi) >> 1) + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function trimEvidenceForBudget(evidence: Obj, keep: number, strCap: number): Obj {
+  const out: Obj = {};
+  for (const [k, v] of Object.entries(evidence)) {
+    if (Array.isArray(v)) {
+      const sliced = keep <= 0 ? [] : v.slice(-keep);
+      out[k] = sliced.map((item) => {
+        if (typeof item === "string") return item.length > strCap ? item.slice(0, strCap) + "…" : item;
+        if (item && typeof item === "object") {
+          const copy: Obj = {};
+          for (const [ik, iv] of Object.entries(item)) {
+            copy[ik] = typeof iv === "string" && iv.length > strCap ? iv.slice(0, strCap) + "…" : iv;
+          }
+          return copy;
+        }
+        return item;
+      });
+    } else if (typeof v === "string") {
+      out[k] = v.length > strCap ? v.slice(0, strCap) + "…" : v;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+const SACRED_PHASE_KEYS = [
+  "phaseSession",
+  "executor",
+  "status",
+  "verificationStatus",
+  "unmetChecks",
+  "restorePoint",
+  "checkpointed",
+  "executionTarget",
+  "resumed",
+  "diagnostics",
+  "resultArchived",
+  "resultArchivePath",
+  "truncated",
+  "archiveWarning",
+] as const;
+
+/**
+ * Compact an oversized phase receipt (> maxBytes) while preserving top-level structural
+ * metadata (`phaseSession`, `executor`, `status`, `verificationStatus`, `unmetChecks`,
+ * `restorePoint`, `evidence`, `cliActivity`, `diagnostics`, etc.) and truncating `result`
+ * to fit strictly within `maxBytes` UTF-8 bytes.
+ */
+export function compactPhaseResult(
+  raw: string,
+  archivePath: string,
+  maxBytes = TOOL_OUTPUT_CONTEXT_MAX_BYTES,
+  warning?: string,
+): string | undefined {
+  if (typeof raw !== "string" || Buffer.byteLength(raw, "utf8") <= maxBytes) return undefined;
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof parsed.phaseSession !== "string" ||
+    !parsed.phaseSession
+  ) {
+    return undefined;
+  }
+
+  const rawResult = typeof parsed.result === "string" ? parsed.result : undefined;
+  const compacted: Obj = { ...parsed };
+  delete compacted.result;
+  compacted.resultArchived = true;
+  compacted.resultArchivePath = archivePath;
+  compacted.truncated = true;
+  if (warning) compacted.archiveWarning = warning;
+
+  const tryFit = (obj: Obj) => fitPhaseResultJson(obj, rawResult, archivePath, maxBytes);
+
+  let fitted = tryFit(compacted);
+  if (fitted) return fitted;
+
+  // Step A: drop redundant crash digest if present.
+  if ("digest" in compacted) {
+    delete compacted.digest;
+    fitted = tryFit(compacted);
+    if (fitted) return fitted;
+  }
+
+  // Step B: progressively trim cliActivity.steps while keeping omitted count accurate.
+  if (compacted.cliActivity && typeof compacted.cliActivity === "object" && Array.isArray(compacted.cliActivity.steps)) {
+    const origSteps = compacted.cliActivity.steps as any[];
+    const origOmitted = Number(compacted.cliActivity.omitted) || 0;
+    for (const keep of [Math.floor(origSteps.length / 2), 16, 8, 4, 0]) {
+      if (keep >= origSteps.length) continue;
+      compacted.cliActivity = {
+        steps: keep > 0 ? origSteps.slice(-keep) : [],
+        omitted: origOmitted + (origSteps.length - keep),
+      };
+      fitted = tryFit(compacted);
+      if (fitted) return fitted;
+    }
+  }
+
+  // Step C: conservatively trim evidence arrays/strings while preserving core structure.
+  if (compacted.evidence && typeof compacted.evidence === "object" && !Array.isArray(compacted.evidence)) {
+    const origEvidence = compacted.evidence as Obj;
+    for (const [keep, strCap] of [
+      [12, 240],
+      [6, 160],
+      [3, 120],
+      [1, 80],
+      [0, 60],
+    ] as const) {
+      compacted.evidence = trimEvidenceForBudget(origEvidence, keep, strCap);
+      fitted = tryFit(compacted);
+      if (fitted) return fitted;
+    }
+  }
+
+  // Step D: trim `next` and drop non-sacred keys while still preserving sacred phase fields.
+  if (typeof compacted.next === "string" && compacted.next.length > 200) {
+    compacted.next = compacted.next.slice(0, 200) + "…";
+    fitted = tryFit(compacted);
+    if (fitted) return fitted;
+  }
+
+  const minimal: Obj = {};
+  for (const k of SACRED_PHASE_KEYS) {
+    if (compacted[k] !== undefined) minimal[k] = compacted[k];
+  }
+  fitted = tryFit(minimal);
+  if (fitted) return fitted;
+
+  // Step E: extreme budget fallback — keep sacred identifiers even if maxBytes is tiny.
+  const core: Obj = {
+    phaseSession: compacted.phaseSession,
+    ...(compacted.executor !== undefined ? { executor: compacted.executor } : {}),
+    ...(compacted.status !== undefined ? { status: compacted.status } : {}),
+    ...(compacted.verificationStatus !== undefined ? { verificationStatus: compacted.verificationStatus } : {}),
+    ...(compacted.unmetChecks !== undefined ? { unmetChecks: compacted.unmetChecks } : {}),
+    ...(compacted.restorePoint !== undefined ? { restorePoint: compacted.restorePoint } : {}),
+    resultArchived: true,
+    resultArchivePath: archivePath,
+    truncated: true,
+  };
+  const coreFitted = tryFit(core);
+  if (coreFitted) return coreFitted;
+  if (typeof core.restorePoint === "string") {
+    core.restorePoint = core.restorePoint.slice(0, 120);
+  }
+  return tryFit(core) ?? JSON.stringify(rawResult !== undefined ? { ...core, result: "" } : core);
+}
+
 /** Text kept in context for an oversized JSON result. Browser/desktop results use structured compaction. */
 export function archivedResult(name: string, value: Obj, raw: string, archivePath: string, warning?: string) {
   if ((isBrowserToolName(name) || isAppuseToolName(name)) && value && typeof value === "object") {
     return compactBrowserResult(value, TOOL_OUTPUT_CONTEXT_MAX_BYTES, archivePath, warning);
+  }
+  if (value && typeof value === "object" && typeof value.phaseSession === "string" && value.phaseSession) {
+    const compacted = compactPhaseResult(raw, archivePath, TOOL_OUTPUT_CONTEXT_MAX_BYTES, warning);
+    if (compacted) return compacted;
   }
   const tail = { archivePath, truncated: true, ...(warning ? { archiveWarning: warning } : {}), next: "完整结果已保存于 archivePath，用 read 按 offset/limit 分页读，hasMore 时从 nextOffset 继续" };
   return JSON.stringify({ ...receiptFields(value), preview: clip(raw, 32000), ...tail });

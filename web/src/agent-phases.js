@@ -1,6 +1,111 @@
 // A phase is a view of existing, permission-filtered transcript rows, not another session.
 const scenes = new Map([["code_agent", "coding"], ["browser_agent", "computer"], ["ui_polish_agent", "ui_polish"]]);
 const parse = (text) => { try { return JSON.parse(text); } catch { return null; } };
+
+export const UNMET_CHECK_LABELS = Object.freeze({
+  no_browser_or_ui_tool_used: "未视觉验证",
+  no_browser_evidence: "未浏览器取证",
+  no_check_command_after_edit: "未运行校验",
+});
+
+const EMPTY_KIND_LABELS = Object.freeze({
+  silent_thinking: "静默思考无输出",
+  zero_output: "零输出",
+});
+
+export function unmetCheckLabel(code) {
+  if (typeof code !== "string") return "";
+  const trimmed = code.trim();
+  return trimmed ? (UNMET_CHECK_LABELS[trimmed] || trimmed) : "";
+}
+
+export function unmetCheckLabels(checks) {
+  if (!Array.isArray(checks) || !checks.length) return [];
+  const out = [];
+  for (const item of checks) {
+    const label = unmetCheckLabel(item);
+    if (label && !out.includes(label)) out.push(label);
+  }
+  return out;
+}
+
+export function phaseVerificationInfo(phase) {
+  const status = phase?.verificationStatus;
+  if (status === "unverified") {
+    const labels = unmetCheckLabels(phase?.unmetChecks);
+    const label = labels.length ? labels.join(" · ") : "未验证";
+    const codes = Array.isArray(phase?.unmetChecks) ? phase.unmetChecks.filter((c) => typeof c === "string" && c.trim()) : [];
+    const title = codes.length ? `验证未满足：${labels.join("、")} (${codes.join(", ")})` : "该阶段未通过宿主验证检查";
+    return { status, tone: "warn", label, labels, title };
+  }
+  if (status === "verified") {
+    return { status, tone: "ok", label: "已验证", labels: [], title: "宿主核验已包含对应验证证据" };
+  }
+  return null;
+}
+
+function formatRetryMeta(emptyRetries, latencyMs, kinds, extra = []) {
+  const details = [];
+  const kindLabels = [];
+  for (const k of kinds) {
+    if (typeof k !== "string" || !k.trim()) continue;
+    const label = EMPTY_KIND_LABELS[k.trim()] || k.trim();
+    if (!kindLabels.includes(label)) kindLabels.push(label);
+  }
+  if (kindLabels.length) details.push(kindLabels.join(" / "));
+  if (typeof latencyMs === "number" && Number.isFinite(latencyMs) && latencyMs > 0) {
+    details.push(`耗时 ${(latencyMs / 1000).toFixed(1)}s`);
+  }
+  for (const item of extra) if (item) details.push(item);
+  const label = `含 ${emptyRetries} 次空回复重试`;
+  const title = details.length ? `${label}（${details.join("，")}）` : label;
+  return { emptyRetries, label, title };
+}
+
+export function messageDiagnosticsLabel(diagnostics) {
+  if (!diagnostics || typeof diagnostics !== "object") return null;
+  const emptyRetries = Number(diagnostics.emptyRetries || 0);
+  if (!Number.isFinite(emptyRetries) || emptyRetries <= 0) return null;
+  const extra = [];
+  if (typeof diagnostics.attempts === "number" && diagnostics.attempts > 1) extra.push(`共 ${diagnostics.attempts} 次尝试`);
+  if (typeof diagnostics.finishReason === "string" && diagnostics.finishReason) extra.push(`finish=${diagnostics.finishReason}`);
+  return formatRetryMeta(
+    emptyRetries,
+    diagnostics.retryLatencyMs,
+    diagnostics.emptyKind ? [diagnostics.emptyKind] : [],
+    extra,
+  );
+}
+
+export function phaseDiagnosticsSummary(phase) {
+  const diag = phase?.diagnostics;
+  if (diag && typeof diag === "object" && !Array.isArray(diag)) {
+    const emptyRetries = Number(diag.emptyRetries || 0);
+    if (Number.isFinite(emptyRetries) && emptyRetries > 0) {
+      const kinds = Array.isArray(diag.emptyKinds) ? diag.emptyKinds : [];
+      return formatRetryMeta(emptyRetries, diag.totalRetryLatencyMs, kinds);
+    }
+  }
+  if (Array.isArray(phase?.rows) && phase.rows.length) {
+    let emptyRetries = 0;
+    let totalRetryLatencyMs = 0;
+    const kinds = [];
+    for (const m of phase.rows) {
+      if (m?.role !== "assistant" || !m.diagnostics || typeof m.diagnostics !== "object") continue;
+      const retries = Number(m.diagnostics.emptyRetries || 0);
+      if (Number.isFinite(retries) && retries > 0) {
+        emptyRetries += retries;
+        if (typeof m.diagnostics.retryLatencyMs === "number" && Number.isFinite(m.diagnostics.retryLatencyMs) && m.diagnostics.retryLatencyMs > 0) {
+          totalRetryLatencyMs += m.diagnostics.retryLatencyMs;
+        }
+        if (typeof m.diagnostics.emptyKind === "string" && m.diagnostics.emptyKind) kinds.push(m.diagnostics.emptyKind);
+      }
+    }
+    if (emptyRetries > 0) return formatRetryMeta(emptyRetries, totalRetryLatencyMs, kinds);
+  }
+  return null;
+}
+
 export function agentPhases(messages) {
   const phases = new Map(), pending = new Map();
   let legacy;
@@ -53,6 +158,18 @@ export function agentPhases(messages) {
       if (typeof receipt?.phaseSession === "string") p.phaseSession = receipt.phaseSession;
       if (receipt?.evidence && typeof receipt.evidence === "object") p.evidence = receipt.evidence;
       if (typeof receipt?.result === 'string') p.resultSeq = m.seq;
+      if (typeof receipt?.verificationStatus === "string") p.verificationStatus = receipt.verificationStatus;
+      if (Array.isArray(receipt?.unmetChecks)) {
+        const checks = receipt.unmetChecks.filter((c) => typeof c === "string" && c.trim());
+        if (checks.length) p.unmetChecks = checks;
+      }
+      if (receipt?.diagnostics && typeof receipt.diagnostics === "object" && !Array.isArray(receipt.diagnostics)) {
+        p.diagnostics = receipt.diagnostics;
+      }
+      if (receipt?.resultArchived === true) p.resultArchived = true;
+      if (typeof receipt?.resultArchivePath === "string" && receipt.resultArchivePath) {
+        p.resultArchivePath = receipt.resultArchivePath;
+      }
       if (m.error) p.status = receipt?.status === "queued" ? "queued" : "error";
       else if (receipt?.status === "blocked") p.status = "blocked";
       else if (receipt?.status === "interrupted_by_steer") p.status = "interrupted";

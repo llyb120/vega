@@ -7,7 +7,7 @@ import { readPath, textSlice } from "../server/core/file-read";
 import { builtinCommand, expandBuiltin } from "../server/core/builtins";
 import { Store } from "../server/core/store";
 import { Context } from "../server/core/context";
-import { Engine, recoveryModel } from "../server/core/engine";
+import { Engine } from "../server/core/engine";
 import { Tools } from "../server/core/tools";
 import { ProviderError } from "../server/core/provider";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -42,7 +42,7 @@ async function engine() {
   await store.put("config", config);
   return { e, store, config };
 }
-test("output-length recovery lowers effort only once and never replays already completed mutations", async () => {
+test("output-length error never downgrades thinking effort and never replays already completed mutations", async () => {
   const { e, store, config } = await engine(),
     dir = await mkdtemp(join(tmpdir(), "vega-recovery-")),
     session = await store.newSession({ cwd: dir });
@@ -62,40 +62,30 @@ test("output-length recovery lowers effort only once and never replays already c
           {
             id: "write",
             name: "write",
-            arguments: { path: "once", content: "only once" },
+            arguments: { path: join(dir, "once"), content: "only once" },
           },
         ],
       };
-    if (n === 2) throw new ProviderError("length", 0, "length");
-    return {
-      role: "assistant",
-      text: "done",
-      usage: { input: 100, output: 2 },
-    };
+    throw new ProviderError("length", 0, "length");
   };
   try {
-    await e.run(session.id, { role: "user", text: "do work" });
+    await assert.rejects(e.run(session.id, { role: "user", text: "do work" }), /length/);
     assert.equal(writes, 1);
-    assert.deepEqual(efforts, ["high", "high", "low"]);
+    assert.deepEqual(efforts, ["high", "high"]);
     assert.equal(await readFile(join(dir, "once"), "utf8"), "only once");
     assert.equal(config.provider.p.models.m.options.reasoningEffort, "high");
-    const model = resolveModel(config, config.scenes.lightweight[0]);
-    model.api = "anthropic-messages";
-    model.options.supportsThinkingToggle = true;
-    assert.equal(recoveryModel(model)?.options.reasoningEffort, "none");
-    model.options.reasoningEffort = "none";
-    assert.equal(recoveryModel(model), undefined);
   } finally {
     await e.close();
     await store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("empty employee chat generations recover with the same request and never replay a delegated task", async () => {
+test("empty employee chat generations recover with preserved thinking, unchanged system cache, tail hint, and never replay a delegated task", async () => {
   const { e, store, config } = await engine();
   const employee = await e.employee.for((await e.employee.create({ name: "Assistant" }, "owner")).id);
   const session = await employee.chat("owner");
   let requests = 0, dispatches = 0;
+  let baselineSystem = "";
   const retries: any[] = [];
   e.events.on("event", (event) => {
     if (event.type === "tool_start" && event.data.name === "employee_task_create") dispatches++;
@@ -103,13 +93,17 @@ test("empty employee chat generations recover with the same request and never re
   });
   e.providers.chat = async (model, system, messages) => {
     requests++;
+    if (!baselineSystem) baselineSystem = system;
+    assert.equal(system, baselineSystem, "empty retry must not mutate system prompt (preserve cache prefix)");
+    assert.equal(model.options.reasoningEffort, "high", "empty retry must preserve original thinking effort");
     assert(messages.some((message) => message.role === "user" && message.text?.includes("handle this screenshot") && message.images?.length), JSON.stringify(messages.map((message) => ({ role: message.role, text: message.text?.slice(0, 250), images: message.images }))));
-    if (requests === 1 || requests === 3) throw new ProviderError("thinking only", 0, "empty");
-    assert.equal(model.options.reasoningEffort, "low");
-    assert(system.includes("未返回正文或工具调用"));
-    if (requests === 2) return { role: "assistant", calls: [{ id: "delegate-once", ...employeeCall({ action: "add", kind: "todo", text: "authorized work" }) }] };
+    if (requests === 1 || requests === 3) throw new ProviderError("thinking only", 0, "empty", { emptyKind: "silent_thinking", outputTokens: 256 });
+    const tail = messages.at(-1);
+    assert.equal(tail?.role, "user", "recovery hint must be appended as transient tail user message");
+    assert(tail?.text?.includes("未返回正文或工具调用"), "tail user message must carry recovery hint");
+    if (requests === 2) return { role: "assistant", finishReason: "tool_calls", calls: [{ id: "delegate-once", ...employeeCall({ action: "add", kind: "todo", text: "authorized work" }) }] };
     assert(messages.some((message) => message.role === "tool" && message.callId === "delegate-once"));
-    return { role: "assistant", text: "已创建任务，后续在任务页跟进。" };
+    return { role: "assistant", finishReason: "stop", text: "已创建任务，后续在任务页跟进。" };
   };
   try {
     await e.run(session.id, { role: "user", text: "handle this screenshot", images: [{ mime: "image/png", data: "fixture" }] });
@@ -117,12 +111,18 @@ test("empty employee chat generations recover with the same request and never re
     assert.equal(retries.length, 2, "one recovery for each distinct empty generation, not a repeated tool batch");
     assert.equal(dispatches, 1);
     assert.equal((await employee.state()).tasks.length, 1);
-    assert.equal((await store.messages(session.id)).at(-1)?.text, "已创建任务，后续在任务页跟进。");
+    const saved = await store.messages(session.id);
+    assert.equal(saved.at(-1)?.text, "已创建任务，后续在任务页跟进。");
+    assert.equal(saved.at(-1)?.diagnostics?.attempts, 2);
+    assert.equal(saved.at(-1)?.diagnostics?.emptyRetries, 1);
+    assert.equal(saved.at(-1)?.diagnostics?.emptyKind, "silent_thinking");
+    assert.equal(saved.at(-1)?.diagnostics?.finishReason, "stop");
+    assert(!saved.some((m) => m.role === "user" && m.text?.includes("未返回正文或工具调用")), "transient recovery hint must not be persisted");
     assert.equal(config.provider.p.models.m.options.reasoningEffort, "high");
   } finally { await e.close(); await store.close(); }
 });
 
-test("repeated thinking-only failures stop after one recovery and remain visible in employee chat history", async () => {
+test("repeated thinking-only failures stop after two retries and remain visible in employee chat history", async () => {
   const { e, store } = await engine();
   const employee = await e.employee.for((await e.employee.create({ name: "Assistant" }, "owner")).id);
   const session = await employee.chat("owner");
@@ -132,12 +132,14 @@ test("repeated thinking-only failures stop after one recovery and remain visible
   e.providers.chat = async () => { requests++; throw new ProviderError("thinking only", 0, "empty"); };
   try {
     await assert.rejects(e.run(session.id, { role: "user", text: "please handle this" }), /thinking only/);
-    assert.equal(requests, 2);
+    assert.equal(requests, 3);
     assert.equal((await employee.state()).tasks.length, 0, "thinking is never evidence that a task was created");
-    const failure = (await store.messages(session.id)).at(-1)!;
-    assert.equal(failure.role, "assistant");
-    assert.equal(failure.error, true);
-    assert.match(failure.text!, /本轮未完成/);
+    const history = await store.messages(session.id);
+    const failure = history.find((m) => m.role === "assistant" && m.error);
+    assert.ok(failure, "failure assistant message must be persisted in employee chat history");
+    assert.equal(failure!.role, "assistant");
+    assert.equal(failure!.error, true);
+    assert.match(failure!.text!, /本轮未完成/);
     assert(events.some((event) => event.type === "message_end" && event.data.error));
     assert.equal(events.at(-1).type, "done");
     assert.equal(events.at(-1).data.error, true);
@@ -243,7 +245,7 @@ test("removed image service is hidden and unavailable while reading image pixels
   };
   await store.put("config", legacy);
   const model = resolveModel(config, config.scenes.lightweight[0]),
-    session = await store.newSession({ cwd: dir }),
+    session = await store.newSession({ cwd: dir, scene: "computer" }),
     tools = await Tools.create(e, session, await e.config(), new AbortController().signal, () => {});
   try {
     assert(!("image" in await e.config()));
@@ -272,13 +274,12 @@ test("removed image service is hidden and unavailable while reading image pixels
       "base64",
     );
     await writeFile(join(dir, "photo.png"), image);
-    const read = await tools.read({ path: "photo.png" });
+    const read = await tools.read({ path: join(dir, "photo.png") });
     assert.equal(read.images?.[0].mime, "image/png");
-    assert.equal(read.value.url, "/api/blobs/" + read.images![0].blobId);
+    assert.equal(read.value.url, read.images![0].url);
+    assert.match(read.value.url, /^\/api\/files\//);
     assert.equal(
-      Buffer.from((await store.blobData(read.images![0].blobId!))!.data).toString(
-        "base64",
-      ),
+      (await readFile(read.images![0].path!)).toString("base64"),
       image.toString("base64"),
     );
     const id = await store.blob("image/png", image);

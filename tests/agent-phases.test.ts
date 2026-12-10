@@ -60,6 +60,8 @@ test('isolated phase evidence extraction captures host-verified code/browser pro
       { command: 'cd /repo && npm run lint', exitCode: 1, error: 'lint failed' },
     ],
     failedCommands: 1,
+    passedChecks: 1,
+    failedChecks: 1,
   });
   assert.equal(code.activity.steps.length, 3);
   assert.equal(cliEvidence(code.activity).failedCommands, 1);

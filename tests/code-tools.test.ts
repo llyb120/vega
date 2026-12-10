@@ -495,7 +495,7 @@ test("Polaris sanitizer preserves strings, strips comments/trailing commas, retr
       res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: payload }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
       return;
     }
-    // Turn 2 errors -> Polaris should still return turn 1's accumulated selection
+    // Turn 2 errors (HTTP 500) -> Polaris retries up to 2x (3 attempts) before returning turn 1's accumulated selection
     res.statusCode = 500;
     res.end(JSON.stringify({ error: { message: "transient upstream error" } }));
   });
@@ -525,7 +525,8 @@ test("Polaris sanitizer preserves strings, strips comments/trailing commas, retr
 
     const out = await tools.execute({ id: "p-rec", name: "polaris", arguments: { root: dir, task: "find coreFn" } }, model);
     assert.equal(out.error, undefined);
-    assert.equal(calls, 3);
+    // 1 invalid JSON + 1 valid turn-1 + 3 attempts (initial + 2 bounded retries) on HTTP 500
+    assert.equal(calls, 5);
     assert.deepEqual(out.value.files, [coreFile]);
     assert.match(out.text!, /Polaris 耗时/);
     assert.match(out.text!, /1\|export function coreFn\(\)/);

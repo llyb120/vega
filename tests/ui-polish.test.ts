@@ -800,7 +800,16 @@ test("end-to-end Engine: coordinator dispatches ui_polish_agent with fallback vi
 
       return { role: "assistant", text: "样式已按设计稿 1:1 对齐并核验通过。" };
     }
-    // Step 3: coordinator receives ui_polish_agent receipt and wraps up
+    if (step === 3) {
+      // Bounded 1-shot P0-2 host exit self-check nudge (0 browser/ui_* tool calls recorded)
+      assert.equal(model.selection, "p/vision");
+      assert.ok(
+        _messages.some((m) => m.runtime === "dynamic" && m.text?.includes("[宿主收口自检]") && m.text?.includes("no_browser_or_ui_tool_used")),
+        "unverified ui_polish_agent exit must receive bounded host self-check nudge",
+      );
+      return { role: "assistant", text: "样式已按设计稿 1:1 对齐（未调用浏览器工具，已确认边界）。" };
+    }
+    // Step 4: coordinator receives ui_polish_agent receipt and wraps up
     return { role: "assistant", text: "UI 精调阶段已完成，面板样式已还原。" };
   };
 
@@ -812,7 +821,7 @@ test("end-to-end Engine: coordinator dispatches ui_polish_agent with fallback vi
     emp.busy.set(job.id, { computer: false, session: "" });
     await emp.run(emp.task(await emp.state(), job.id));
 
-    assert.equal(step, 3, "expected coordinator -> ui_polish_agent -> coordinator flow");
+    assert.equal(step, 4, "expected coordinator -> ui_polish_agent (with 1-shot exit self-check) -> coordinator flow");
     assert.ok(leakedStageId, "stage session id should have been recorded");
     assert.equal(engine.uiPatches.activeCount(leakedStageId), 0, "engine must auto-clear active live CSS patches when ui_polish_agent exits");
     assert.equal(clearedViaCdp, true, "CDP stylesheet must have been emptied on auto-cleanup");
@@ -823,6 +832,8 @@ test("end-to-end Engine: coordinator dispatches ui_polish_agent with fallback vi
     assert.ok(receiptMsg, "coordinator must persist ui_polish_agent tool receipt");
     const parsed = JSON.parse(receiptMsg!.text || "{}");
     assert.equal(parsed.status, "completed");
+    assert.equal(parsed.verificationStatus, "unverified");
+    assert.deepEqual(parsed.unmetChecks, ["no_browser_or_ui_tool_used"]);
     assert.equal(parsed.phaseSession, leakedStageId);
     assert.equal(parsed.executor, "model/p/vision");
   } finally {

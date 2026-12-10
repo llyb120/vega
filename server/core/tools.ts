@@ -127,7 +127,7 @@ import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, che
 import type { Session, Call, Message } from "./store";
 import type { TaskGroup } from "./employee";
 import type { Engine, BatchYieldCoordinator } from "./engine";
-import { APPUSE_RULES, CHROME_GATE_RULE, CHROME_RULES, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
+import { APPUSE_RULES, CHROME_GATE_RULE, chromeRules, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
 import { DesktopExperiences } from "./experiences";
 import { Context, formatContextToolText } from "./context";
@@ -724,7 +724,7 @@ export class Tools {
     const polarisRule = polarisState === "disabled" ? POLARIS_DISABLED_NOTE : polarisState === "enabled" ? POLARIS_ENABLED_NOTE : "";
     // Isolated phase specialists receive only the rules for their own scoped tools, never coordinator lifecycle boilerplate.
     if (this.session.phaseRole) {
-      if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(CHROME_RULES);
+      if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(chromeRules(names));
       if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
       if (polarisRule) parts.push(polarisRule);
       if (names.has("mcp") && (this.session.employeeId || this.session.taskId)) {
@@ -738,7 +738,7 @@ export class Tools {
       }
       return parts.length ? "\n" + parts.join("\n") : "";
     }
-    if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(CHROME_RULES);
+    if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(chromeRules(names));
     else if (names.has("browser_agent")) parts.push(CHROME_GATE_RULE);
     if ([...names].some((n) => APPUSE_TOOLS.has(n))) parts.push(APPUSE_RULES);
     if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
@@ -960,7 +960,7 @@ export class Tools {
       ),
       schema(
         "search_context",
-        "Search compressed summaries and original text. Pass scope='parent'|'phases'|'all' to search the coordinator session and/or sibling/prior code_agent & browser_agent phases for already-fetched specs, IDs, files, or findings.",
+        "Search compressed summaries and original text. Pass scope='parent'|'phases'|'all' to search the coordinator session and/or sibling/prior code_agent, browser_agent & ui_polish_agent phases for already-fetched specs, IDs, files, or findings.",
         {
           query: string,
           scope: { type: "string", enum: ["self", "parent", "phases", "all"] },
@@ -1195,7 +1195,7 @@ export class Tools {
       defs.push(
         schema(
           "phase_context",
-          "Read-only cross-phase context inspector. Use op='list' to see all prior phases & shared brief keys; op='read_phase' with phaseSession & section='result'|'evidence'|'transcript' to read a prior code_agent/browser_agent's full output; op='read_parent' with kind='mcp'|'step_outputs'|'user_messages' or positions/query to read coordinator messages (e.g. already-fetched TAPD specs or reports) without re-fetching.",
+          "Read-only cross-phase context inspector. Use op='list' to see all prior phases & shared brief keys; op='read_phase' with phaseSession & section='result'|'evidence'|'transcript' to read a prior code_agent/browser_agent/ui_polish_agent's full output; op='read_parent' with kind='mcp'|'step_outputs'|'user_messages' or positions/query to read coordinator messages (e.g. already-fetched TAPD specs or reports) without re-fetching.",
           {
             op: { type: "string", enum: ["list", "read_phase", "read_parent"] },
             phaseSession: string,
@@ -1211,7 +1211,7 @@ export class Tools {
         ),
         schema(
           "task_brief",
-          "Shared structured fact blackboard across coordinator, code_agent, and browser_agent for this task. Store settled requirements, event/ID tables, repo/branch/baseline maps, and verified test matrices (never credentials) so later phases inherit them automatically instead of re-investigating. op='read' returns all notes & phase index; op='set' upserts by key; op='delete' removes an obsolete key.",
+          "Shared structured fact blackboard across coordinator, code_agent, browser_agent, and ui_polish_agent for this task. Store settled requirements, event/ID tables, repo/branch/baseline maps, and verified test matrices (never credentials) so later phases inherit them automatically instead of re-investigating. op='read' returns all notes & phase index; op='set' upserts by key; op='delete' removes an obsolete key.",
           {
             op: { type: "string", enum: this.session.readOnly ? ["read"] : ["read", "set", "delete"] },
             key: { type: "string", description: "Short stable key like requirement, ogdb_rules, repo_map, test_matrix" },

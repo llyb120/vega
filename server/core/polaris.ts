@@ -13,11 +13,26 @@ import { extractOutline, runGlob, runGrep } from "./code-search";
 import { sceneModels, type Config, type Model } from "./config";
 import type { Engine } from "./engine";
 import { localRead, type Agent, type LocalAgents } from "./local-agent";
-import { absoluteFilePath, assert, clip, type Obj } from "./util";
+import { ProviderError } from "./provider";
+import { absoluteFilePath, assert, clip, ResponseByteLimitError, sleep, type Obj } from "./util";
 import type { UsageScope } from "./request-usage";
 import { isTokenBudgetTrippedError } from "./token-budget";
 
 const MAX_TURNS = 3;
+const POLARIS_MAX_CHAT_RETRIES = 2;
+const POLARIS_RETRY_DELAYS_MS = [400, 1000] as const;
+
+export function isPolarisRetryableError(e: any): boolean {
+  if (!e || isTokenBudgetTrippedError(e)) return false;
+  if (e instanceof ResponseByteLimitError || e?.code === "RESPONSE_BYTE_LIMIT") return true;
+  if (e?.kind === "empty" || e?.kind === "byte_limit") return true;
+  const status = e instanceof ProviderError ? e.status : (typeof e?.status === "number" ? e.status : 0);
+  if (status === 408 || status === 429 || status >= 500) return true;
+  if (e instanceof ProviderError) return false;
+  return /ECONNRESET|fetch failed|truncated|unexpected EOF|upstream_error|no usable text|Response exceeds byte limit|Stream idle|timed out|HTTP response headers timed out/i.test(
+    String(e?.message || ""),
+  );
+}
 export const MAX_ASSEMBLED_BYTES = 220 * 1024;
 const COMPACT_DELIVERY_MAX_BYTES = 10 * 1024 - 256;
 const COMPACT_BRIEF_MAX_BYTES = 4_200;
@@ -543,6 +558,7 @@ export async function runPolaris(opts: {
   usage?: UsageScope;
   compact?: boolean;
   deprioritizeFiles?: Iterable<string>;
+  retryDelaysMs?: readonly number[];
 }): Promise<Obj> {
   const startedAt = Date.now();
   const compact = opts.compact === true;
@@ -812,39 +828,60 @@ export async function runPolaris(opts: {
   let turnsUsed = 0;
   let parseRetries = 0;
 
+  const retryDelays = opts.retryDelaysMs ?? POLARIS_RETRY_DELAYS_MS;
+
   for (let turn = 0; turn < MAX_TURNS; turn++) {
     opts.signal.throwIfAborted();
     turnsUsed = turn + 1;
-    let reply: { text?: string };
-    try {
-      reply = await opts.engine.providers.chat(
-        activeModel,
-        systemPrompt,
-        messages as any,
-        [],
-        opts.signal,
-        undefined,
-        "",
-        polarisCacheKey,
-        false,
-        opts.usage,
-        "polaris",
-      );
-    } catch (e: any) {
-      if (isTokenBudgetTrippedError(e)) throw e;
-      if (tryingThinkingOff && !opts.signal.aborted && rejectsThinkingOff(String(e?.message || e))) {
-        thinkingOffDenied.set(thinkingKey, true);
-        activeModel = baseModel;
-        tryingThinkingOff = false;
-        turn--;
-        continue;
-      }
-      if (selections.size > 0 && !opts.signal.aborted) {
-        brief = brief || `轻量模型后续轮次报错（${e?.message || e}），返回已收集源码。`;
+    let reply!: { text?: string };
+    let switchedOffThinkingProbe = false;
+    let partialBreak = false;
+    for (let retry = 0; ; retry++) {
+      opts.signal.throwIfAborted();
+      try {
+        reply = await opts.engine.providers.chat(
+          activeModel,
+          systemPrompt,
+          messages as any,
+          [],
+          opts.signal,
+          undefined,
+          "",
+          polarisCacheKey,
+          false,
+          opts.usage,
+          "polaris",
+        );
         break;
+      } catch (e: any) {
+        if (isTokenBudgetTrippedError(e) || opts.signal.aborted) throw e;
+        if (tryingThinkingOff && rejectsThinkingOff(String(e?.message || e))) {
+          thinkingOffDenied.set(thinkingKey, true);
+          activeModel = baseModel;
+          tryingThinkingOff = false;
+          switchedOffThinkingProbe = true;
+          break;
+        }
+        if (retry < POLARIS_MAX_CHAT_RETRIES && isPolarisRetryableError(e)) {
+          const delayMs = retryDelays.length
+            ? retryDelays[Math.min(retry, retryDelays.length - 1)]
+            : 0;
+          if (delayMs > 0) await sleep(delayMs, opts.signal);
+          continue;
+        }
+        if (selections.size > 0) {
+          brief = brief || `轻量模型后续轮次报错（${e?.message || e}），返回已收集源码。`;
+          partialBreak = true;
+          break;
+        }
+        throw e;
       }
-      throw e;
     }
+    if (switchedOffThinkingProbe) {
+      turn--;
+      continue;
+    }
+    if (partialBreak) break;
     const rawText = reply.text || "";
     messages.push({ role: "assistant", text: rawText });
     const step = parseStep(rawText);

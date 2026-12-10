@@ -92,6 +92,14 @@ export type DynamicPromptRecord = {
   snapshots: Record<string, Message[]>;
   latest?: string;
 };
+export type EmptyKind = "silent_thinking" | "zero_output";
+export type MessageDiagnostics = {
+  attempts: number;
+  emptyRetries?: number;
+  emptyKind?: EmptyKind;
+  retryLatencyMs?: number;
+  finishReason?: string;
+};
 export type Part = { type: string; [key: string]: any };
 export type Message = {
   seq?: number;
@@ -160,6 +168,8 @@ export type Message = {
   error?: boolean;
   model?: string;
   usage?: any;
+  finishReason?: string;
+  diagnostics?: MessageDiagnostics;
   at?: number;
 };
 export type Call = { id: string; name: string; arguments: Record<string, any> };

@@ -120,13 +120,14 @@ for (const cli of [false, true]) test(`coding returns to lightweight before brow
         return call("browser", "browser_agent", { task: "verify hover on updated build" });
       }
       if (model.selection === "p/vision") {
-        assert(rows.some(r => r.text?.includes("verify hover")));
-        return { role: "assistant", text: "hover verification result" };
+        const isExitCheck = rows.at(-1)?.runtime === "dynamic" && rows.at(-1)?.text?.includes("[宿主收口自检]");
+        if (!isExitCheck) assert(rows.some(r => r.text?.includes("verify hover")));
+        return { role: "assistant", text: isExitCheck ? "hover verification result (confirmed)" : "hover verification result" };
       }
       return requests.at(-2) === "p/vision" ? verified() : completed();
     };
     assert.equal((await segment(await add("fix and verify"))).status, "done");
-    assert.deepEqual(requests, ["p/light", "p/light", ...cli ? [] : ["p/code"], "p/light", "p/vision", "p/light", "p/light"]);
+    assert.deepEqual(requests, ["p/light", "p/light", ...cli ? [] : ["p/code"], "p/light", "p/vision", "p/vision", "p/light", "p/light"]);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
 
@@ -275,15 +276,20 @@ test('a specialist cannot take over coordinator work when its return model disap
   const { store, engine, add, segment } = await fixture();
   try {
     let requests = 0;
-    engine.providers.chat = async model => {
+    engine.providers.chat = async (model, _sys, rows) => {
       if (++requests === 1) return call('inspect', 'browser_agent', { task: 'inspect only' });
-      assert.equal(requests, 2);
+      if (requests === 2) {
+        assert.equal(model.selection, 'p/vision');
+        const cfg = await engine.config(); cfg.scenes!.lightweight = []; await store.put('config', cfg);
+        return { role: 'assistant', text: 'saved browser finding' };
+      }
+      assert.equal(requests, 3);
       assert.equal(model.selection, 'p/vision');
-      const cfg = await engine.config(); cfg.scenes!.lightweight = []; await store.put('config', cfg);
+      assert(rows.at(-1)?.text?.includes('[宿主收口自检]'));
       return { role: 'assistant', text: 'saved browser finding' };
     };
     const result = await segment(await add('inspect then coordinate'));
-    assert.equal(requests, 2);
+    assert.equal(requests, 3);
     assert.match(result.result, /无法返回轻量主控/);
     assert.equal((await store.session(result.workSession)).scene, 'lightweight');
     assert((await store.messages(result.workSession)).some(r => r.agentPhase?.name === 'browser_agent' && r.text?.includes('saved browser finding')));
@@ -321,8 +327,13 @@ test("even a coding-profile task starts lightweight and routes coding and browse
       assert(definitions.some(tool => tool.name === "browser_tabs"));
       return { role: "assistant", text: "浏览器已验证" };
     }
+    if (phase === 5) {
+      assert.equal(model.selection, "p/vision");
+      assert(messages.at(-1)?.text?.includes("[宿主收口自检]"));
+      return { role: "assistant", text: "浏览器已验证（已确认边界）" };
+    }
     assert.equal(model.selection, "p/light");
-    return phase === 5 ? verified() : completed();
+    return phase === 6 ? verified() : completed();
   };
   try {
     let job = await add("实现功能并在浏览器验证", "coding");
@@ -333,7 +344,7 @@ test("even a coding-profile task starts lightweight and routes coding and browse
     assert.equal(job.status, "done");
     assert.equal(job.workSession, work);
     assert.equal((await store.sessions()).filter(s => !s.phaseRole).length, 1, "one coordinator session");
-    assert.deepEqual(selected, ["p/light", "p/code", "p/light", "p/vision", "p/light", "p/light"]);
+    assert.deepEqual(selected, ["p/light", "p/code", "p/light", "p/vision", "p/vision", "p/light", "p/light"]);
     assert.deepEqual((await employee.state()).runs.map(run => run.scene), ["lightweight"], "one continuous work session run");
 
     let requests = 0;
@@ -716,11 +727,16 @@ test("lightweight and computer on different models: browser_agent uses vision mo
       assert(!definitions.some(tool => tool.name === "bash" || tool.name === "task_complete"));
       return { role: "assistant", text: "网页核实通过。" };
     }
+    if (phase === 3) {
+      assert.equal(model.selection, "p/vision");
+      assert(messages.at(-1)?.text?.includes("[宿主收口自检]"));
+      return { role: "assistant", text: "网页核实通过（已确认边界）。" };
+    }
     assert.equal(model.selection, "p/light");
     assert(definitions.some(tool => tool.name === "task_complete"));
     const receipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.name === "browser_agent")!.text!);
     assert.equal(receipt.status, "completed");
-    return phase === 3 ? verified() : completed();
+    return phase === 4 ? verified() : completed();
   };
   try {
     const job = await segment(await add("打开网页核实"));
@@ -1478,6 +1494,9 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
         return coordinatorTurn === 2 ? verified() : completed();
       }
       assert.equal(model.selection, "p/vision");
+      if (rows.some((r) => r.runtime === "dynamic" && r.text?.includes("[宿主收口自检]"))) {
+        return { role: "assistant", text: "confirmed unverified exit" };
+      }
       noticesSeen.push(rows.some((r) => r.runtime === "dynamic" && r.text?.includes("[并发标签隔离]")));
       activeBrowsers++;
       peakBrowsers = Math.max(peakBrowsers, activeBrowsers);

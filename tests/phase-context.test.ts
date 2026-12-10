@@ -365,6 +365,10 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
       if (codeStageTurns === 5) {
         return { role: "assistant", text: "第二段已完成，part2.ts 已写入。" };
       }
+      if (codeStageTurns === 6) {
+        assert(messages.at(-1)?.text?.includes("[宿主收口自检]") && messages.at(-1)?.text?.includes("no_check_command_after_edit"));
+        return { role: "assistant", text: "第二段已完成，part2.ts 已写入（未执行构建校验，已确认边界）。" };
+      }
       throw Error(`unexpected code_agent turn ${codeStageTurns}`);
     }
     throw Error("unexpected role");

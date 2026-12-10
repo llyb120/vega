@@ -37,6 +37,11 @@ type PhaseEntry = {
   executor?: unknown;
   phaseSession?: string;
   evidence?: Record<string, unknown>;
+  verificationStatus?: string;
+  unmetChecks?: string[];
+  diagnostics?: Record<string, unknown>;
+  resultArchived?: boolean;
+  resultArchivePath?: string;
   resultSeq?: number;
   messageSeqs: number[];
 };
@@ -174,6 +179,18 @@ export class PhaseIndexTracker {
       p.executor = receipt?.executor;
       if (typeof receipt?.phaseSession === "string") p.phaseSession = receipt.phaseSession;
       if (receipt?.evidence && typeof receipt.evidence === "object") p.evidence = receipt.evidence;
+      if (typeof receipt?.verificationStatus === "string") p.verificationStatus = receipt.verificationStatus;
+      if (Array.isArray(receipt?.unmetChecks)) {
+        const unmet = receipt.unmetChecks.filter((item: unknown): item is string => typeof item === "string" && item.length > 0);
+        if (unmet.length) p.unmetChecks = unmet;
+      }
+      if (receipt?.diagnostics && typeof receipt.diagnostics === "object" && !Array.isArray(receipt.diagnostics)) {
+        p.diagnostics = receipt.diagnostics;
+      }
+      if (receipt?.resultArchived === true) p.resultArchived = true;
+      if (typeof receipt?.resultArchivePath === "string" && receipt.resultArchivePath) {
+        p.resultArchivePath = receipt.resultArchivePath;
+      }
       if (typeof receipt?.result === "string") p.resultSeq = m.seq;
       if (m.error) p.status = receipt?.status === "queued" ? "queued" : "error";
       else if (receipt?.status === "blocked") p.status = "blocked";

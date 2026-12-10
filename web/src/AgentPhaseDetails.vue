@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import MessageText from './MessageText.vue';
 import { formatToolText, formatToolValue } from './tool-format.js';
 import { openImageFromEvent } from './image-lightbox.js';
+import { messageDiagnosticsLabel, phaseDiagnosticsSummary, phaseVerificationInfo } from './agent-phases.js';
 
 const props = defineProps({
   phase: { type: Object, required: true },
@@ -30,9 +31,17 @@ function onSubToggle(key, isOpen) {
 }
 
 const cliResult = computed(() => {
-  const receipt = props.phase.rows.find(m => m.seq === props.phase.resultSeq);
-  return receipt ? JSON.parse(receipt.text).result : '';
+  const receipt = props.phase.rows?.find(m => m.seq === props.phase.resultSeq);
+  if (!receipt?.text) return '';
+  try {
+    const parsed = JSON.parse(receipt.text);
+    return typeof parsed?.result === 'string' ? parsed.result : '';
+  } catch {
+    return '';
+  }
 });
+const verification = computed(() => phaseVerificationInfo(props.phase));
+const diagnostics = computed(() => phaseDiagnosticsSummary(props.phase));
 const statuses = { returned: '已交回', blocked: '受阻交回', interrupted: '插话中断', error: '调用失败', queued: '等待工作区', unconfirmed: '尚无返回记录' };
 
 function onImageClick(event) {
@@ -44,13 +53,21 @@ function onImageClick(event) {
 </script>
 <template>
   <details class="agent-phase" :class="phase.name" :open="open" @toggle="open = $event.target.open">
-    <summary><strong>{{ phase.name === 'code_agent' ? '编码阶段' : phase.name === 'ui_polish_agent' ? 'UI 精调阶段' : '浏览器阶段' }}</strong> · {{ phase.task || '查看执行详情' }} <small>{{ statuses[phase.status] || phase.status }}</small></summary>
+    <summary>
+      <strong>{{ phase.name === 'code_agent' ? '编码阶段' : phase.name === 'ui_polish_agent' ? 'UI 精调阶段' : '浏览器阶段' }}</strong> · {{ phase.task || '查看执行详情' }}
+      <small>{{ statuses[phase.status] || phase.status }}</small>
+      <span v-if="verification" class="badge phase-badge" :class="verification.tone" :title="verification.title">{{ verification.label }}</span>
+      <span v-if="diagnostics" class="badge phase-badge phase-diag" :title="diagnostics.title">{{ diagnostics.label }}</span>
+    </summary>
     <section v-if="open">
       <p class="hint">
         {{ phase.name }} · 委托 #{{ phase.seq }}<template v-if="phase.executor"> · {{ phase.executor }}</template>
         <button v-if="phase.phaseSession" type="button" class="sm ghost phase-open" @click="emit('open', phase.phaseSession)">查看完整子阶段</button>
       </p>
       <p v-if="!phase.callId" class="hint">当前页不含委托起点，可向上加载更早记录。</p>
+      <p v-if="phase.resultArchived" class="hint phase-archived">
+        <strong>完整正文已归档</strong><template v-if="phase.resultArchivePath">：<code>{{ phase.resultArchivePath }}</code></template>（下方展示截取预览）
+      </p>
       <div v-if="phase.evidence" class="phase-evidence">
         <p v-if="phase.evidence.filesChanged?.length" class="hint"><strong>改动文件：</strong><code>{{ phase.evidence.filesChanged.join('、') }}</code></p>
         <p v-if="phase.evidence.visitedUrls?.length" class="hint"><strong>访问页面：</strong>{{ phase.evidence.visitedUrls.map(u => u.url).join('、') }}</p>
@@ -69,9 +86,10 @@ function onImageClick(event) {
           />
         </div>
       </div>
-      <template v-for="m in phase.rows" :key="m.seq">
+      <template v-for="m in phase.rows || []" :key="m.seq">
         <template v-if="!m.phaseReturned && m.seq !== phase.seq">
           <MessageText v-if="m.role === 'assistant' && m.text" :text="m.displayText || m.text" :archive-base="archiveBase" />
+          <p v-if="m.role === 'assistant' && messageDiagnosticsLabel(m.diagnostics)" class="hint phase-msg-diag" :title="messageDiagnosticsLabel(m.diagnostics).title">{{ messageDiagnosticsLabel(m.diagnostics).label }}</p>
           <details
             v-for="c in m.calls || []"
             :key="c.id"
@@ -112,4 +130,9 @@ function onImageClick(event) {
 .agent-phase.ui_polish_agent { border-left-color: #db2777; }
 summary { cursor: pointer; } small { color: var(--muted); } section { margin-top: .5rem; } pre { white-space: pre-wrap; tab-size: 4; } img { max-width: 100%; max-height: 360px; cursor: zoom-in; }
 .phase-open { margin-left: .5rem; } .phase-evidence { margin: .4rem 0; } .phase-err { color: var(--danger, #c93b6b); } .phase-shots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: .3rem; }
+.phase-badge { margin-left: .4rem; vertical-align: middle; }
+.phase-diag { font-weight: 400; color: var(--text-2); }
+.phase-archived { margin: .35rem 0; padding: .35rem .55rem; border: 1px solid var(--warn-border); border-radius: var(--r-sm); background: var(--warn-soft); color: var(--warn); }
+.phase-archived code { color: inherit; }
+.phase-msg-diag { margin: .15rem 0 .35rem; font-size: 11px; }
 </style>

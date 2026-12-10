@@ -7,6 +7,9 @@ import {
   type CodePhaseEvidence,
   type PhaseEvidence,
   type PhaseRole,
+  type PhaseVerification,
+  type PhaseVerificationStatus,
+  type UiPolishPhaseEvidence,
 } from "./agent-phase";
 import type { Task } from "./employee";
 import type { Message, Session, Store } from "./store";
@@ -45,6 +48,8 @@ export type TaskBriefPhaseEntry = {
   executionTarget?: "cloud" | "client";
   clientName?: string;
   status: string;
+  verificationStatus?: PhaseVerificationStatus;
+  unmetChecks?: string[];
   taskSummary: string;
   resultSummary: string;
   filesChanged?: string[];
@@ -56,6 +61,11 @@ export type TaskBriefPhaseEntry = {
   screenshots?: { url: string }[];
   documentPaths?: string[];
   errors?: string[];
+  captures?: number;
+  diffs?: number;
+  specChecks?: number;
+  patchesApplied?: number;
+  snapshots?: number;
   updatedAt: number;
 };
 
@@ -222,6 +232,9 @@ export async function recordPhaseInBrief(
     executionTarget?: "cloud" | "client";
     clientName?: string;
     status: string;
+    verification?: PhaseVerification;
+    verificationStatus?: PhaseVerificationStatus;
+    unmetChecks?: string[];
     task: string;
     result: string;
     evidence?: PhaseEvidence;
@@ -234,6 +247,7 @@ export async function recordPhaseInBrief(
   const hasBrowser = entry.role === "browser_agent" || entry.role === "ui_polish_agent";
   const codeEv = hasCode ? (entry.evidence as CodePhaseEvidence | undefined) : undefined;
   const browserEv = hasBrowser ? (entry.evidence as BrowserPhaseEvidence | undefined) : undefined;
+  const uiEv = entry.role === "ui_polish_agent" ? (entry.evidence as Partial<UiPolishPhaseEvidence> | undefined) : undefined;
 
   const filesChanged = uniqStrings(
     [
@@ -245,6 +259,16 @@ export async function recordPhaseInBrief(
   const passedChecks = uniqStrings(entry.codeLedger?.passedChecks || [], 12);
   const oomBlocked = uniqStrings(entry.codeLedger?.oomBlocked || [], 8);
   const failedChecks = uniqStrings(entry.codeLedger?.failedChecks || [], 8);
+  const verificationStatus = entry.verification?.verificationStatus ?? entry.verificationStatus;
+  const rawUnmet = entry.verification?.unmetChecks ?? entry.unmetChecks;
+  const unmetChecks = Array.isArray(rawUnmet)
+    ? uniqStrings(rawUnmet.map((s) => oneLine(s, 80, redact)), 12)
+    : undefined;
+  const uiCaptures = Array.isArray(uiEv?.captures) ? uiEv!.captures.length : undefined;
+  const uiDiffs = Array.isArray(uiEv?.diffs) ? uiEv!.diffs.length : undefined;
+  const uiSpecChecks = Array.isArray(uiEv?.specChecks) ? uiEv!.specChecks.length : undefined;
+  const uiPatchesApplied = typeof uiEv?.patchesApplied === "number" ? uiEv.patchesApplied : undefined;
+  const uiSnapshots = Array.isArray(uiEv?.snapshots) ? uiEv!.snapshots.length : undefined;
 
   const nextEntry: TaskBriefPhaseEntry = {
     phaseSession: entry.phaseSession,
@@ -254,6 +278,8 @@ export async function recordPhaseInBrief(
     ...(entry.executionTarget ? { executionTarget: entry.executionTarget } : {}),
     ...(entry.clientName ? { clientName: entry.clientName } : {}),
     status: entry.status,
+    ...(verificationStatus ? { verificationStatus } : {}),
+    ...(unmetChecks?.length ? { unmetChecks } : {}),
     taskSummary: oneLine(entry.task, 240, redact),
     resultSummary: safeText(entry.result, 700, redact),
     ...(filesChanged.length ? { filesChanged } : {}),
@@ -265,6 +291,11 @@ export async function recordPhaseInBrief(
     ...(browserEv?.screenshots?.length ? { screenshots: browserEv.screenshots.slice(-8).map((s) => ({ url: s.url })) } : {}),
     ...(browserEv?.documentPaths?.length ? { documentPaths: browserEv.documentPaths.slice(0, 8) } : {}),
     ...(browserEv?.errors?.length ? { errors: browserEv.errors.slice(0, 6) } : {}),
+    ...(uiCaptures ? { captures: uiCaptures } : {}),
+    ...(uiDiffs ? { diffs: uiDiffs } : {}),
+    ...(uiSpecChecks ? { specChecks: uiSpecChecks } : {}),
+    ...(uiPatchesApplied ? { patchesApplied: uiPatchesApplied } : {}),
+    ...(uiSnapshots ? { snapshots: uiSnapshots } : {}),
     updatedAt: now,
   };
 
@@ -287,7 +318,16 @@ export async function recordPhaseInBrief(
         12,
       ).map((url) => ({ url }));
       const mergedDocs = uniqStrings([...(prev.documentPaths || []), ...(nextEntry.documentPaths || [])], 10);
-      current.phases[existingIdx] = {
+      const sumOpt = (a?: number, b?: number) => {
+        const total = (a || 0) + (b || 0);
+        return total > 0 ? total : undefined;
+      };
+      const mergedCaptures = sumOpt(prev.captures, nextEntry.captures);
+      const mergedDiffs = sumOpt(prev.diffs, nextEntry.diffs);
+      const mergedSpecChecks = sumOpt(prev.specChecks, nextEntry.specChecks);
+      const mergedPatchesApplied = sumOpt(prev.patchesApplied, nextEntry.patchesApplied);
+      const mergedSnapshots = sumOpt(prev.snapshots, nextEntry.snapshots);
+      const merged: TaskBriefPhaseEntry = {
         ...prev,
         ...nextEntry,
         taskSummary: prev.taskSummary && nextEntry.taskSummary && prev.taskSummary !== nextEntry.taskSummary
@@ -306,7 +346,17 @@ export async function recordPhaseInBrief(
         ...(mergedTabs.size ? { tabs: [...mergedTabs.values()].slice(-8) } : {}),
         ...(mergedShots.length ? { screenshots: mergedShots } : {}),
         ...(mergedDocs.length ? { documentPaths: mergedDocs } : {}),
+        ...(mergedCaptures !== undefined ? { captures: mergedCaptures } : {}),
+        ...(mergedDiffs !== undefined ? { diffs: mergedDiffs } : {}),
+        ...(mergedSpecChecks !== undefined ? { specChecks: mergedSpecChecks } : {}),
+        ...(mergedPatchesApplied !== undefined ? { patchesApplied: mergedPatchesApplied } : {}),
+        ...(mergedSnapshots !== undefined ? { snapshots: mergedSnapshots } : {}),
       };
+      // Clear stale unmetChecks when a resumed run explicitly reports a clean verification status.
+      if (verificationStatus && (!unmetChecks || !unmetChecks.length)) {
+        delete merged.unmetChecks;
+      }
+      current.phases[existingIdx] = merged;
     } else {
       current.phases.push(nextEntry);
     }
@@ -349,6 +399,12 @@ function derivePhasesFromParentMessages(parentRows: readonly Message[], redact?:
       seq: info?.seq || m.seq || 0,
       ...(m.callId ? { callId: m.callId } : {}),
       status: String(parsed?.status || (m.error ? "error" : "completed")),
+      ...(parsed?.verificationStatus === "verified" || parsed?.verificationStatus === "unverified" || parsed?.verificationStatus === "not_applicable"
+        ? { verificationStatus: parsed.verificationStatus }
+        : {}),
+      ...(Array.isArray(parsed?.unmetChecks) && parsed.unmetChecks.length
+        ? { unmetChecks: uniqStrings(parsed.unmetChecks.map((s: any) => oneLine(s, 80, redact)), 12) }
+        : {}),
       taskSummary: oneLine(info?.task || "", 240, redact),
       resultSummary: safeText(parsed?.result || parsed?.error || "", 700, redact),
       ...(Array.isArray(ev?.filesChanged) && ev.filesChanged.length ? { filesChanged: ev.filesChanged.slice(0, 30) } : {}),
@@ -358,6 +414,11 @@ function derivePhasesFromParentMessages(parentRows: readonly Message[], redact?:
       ...(Array.isArray(ev?.screenshots) && ev.screenshots.length ? { screenshots: ev.screenshots.slice(-8).map((s: any) => ({ url: String(s?.url || "") })).filter((s: any) => s.url) } : {}),
       ...(Array.isArray(ev?.documentPaths) && ev.documentPaths.length ? { documentPaths: ev.documentPaths.slice(0, 8) } : {}),
       ...(Array.isArray(ev?.errors) && ev.errors.length ? { errors: ev.errors.slice(0, 6) } : {}),
+      ...(Array.isArray(ev?.captures) && ev.captures.length ? { captures: ev.captures.length } : {}),
+      ...(Array.isArray(ev?.diffs) && ev.diffs.length ? { diffs: ev.diffs.length } : {}),
+      ...(Array.isArray(ev?.specChecks) && ev.specChecks.length ? { specChecks: ev.specChecks.length } : {}),
+      ...(typeof ev?.patchesApplied === "number" && ev.patchesApplied > 0 ? { patchesApplied: ev.patchesApplied } : {}),
+      ...(Array.isArray(ev?.snapshots) && ev.snapshots.length ? { snapshots: ev.snapshots.length } : {}),
       updatedAt: m.at || 0,
     };
     bySession.set(psid, entry);
@@ -635,10 +696,16 @@ export async function buildPhaseContextBrief(
     for (const p of recent) {
       const meta: string[] = [];
       if (p.executionTarget) meta.push(p.executionTarget === "client" ? `端=本机(${p.clientName || "client"})` : "端=云端");
+      if (p.verificationStatus === "unverified") meta.push(`校验=unverified${p.unmetChecks?.length ? `(${p.unmetChecks.join(",")})` : ""}`);
       if (p.filesChanged?.length) meta.push(`改文件=${p.filesChanged.length}`);
       if (p.visitedUrls?.length) meta.push(`URL=${p.visitedUrls.slice(0, 3).map((u) => u.url).join(", ")}`);
       if (p.tabs?.length) meta.push(`tabs=${p.tabs.slice(-3).map((t) => `${t.tabTag}`).join(",")}`);
       if (p.screenshots?.length) meta.push(`截图=${p.screenshots.length}`);
+      if (p.captures) meta.push(`抓图=${p.captures}`);
+      if (p.diffs) meta.push(`对比=${p.diffs}`);
+      if (p.specChecks) meta.push(`断言=${p.specChecks}`);
+      if (p.patchesApplied) meta.push(`热注入=${p.patchesApplied}`);
+      if (p.snapshots) meta.push(`沙箱=${p.snapshots}`);
       if (p.documentPaths?.length) meta.push(`文档=${p.documentPaths.length}`);
       const metaText = meta.length ? ` | ${meta.join("；")}` : "";
       const summary = oneLine(p.resultSummary, 280, redact);
@@ -787,11 +854,18 @@ export async function executePhaseContextTool(
         phaseSession: p.phaseSession,
         role: p.role,
         status: p.status,
+        ...(p.verificationStatus ? { verificationStatus: p.verificationStatus } : {}),
+        ...(p.unmetChecks?.length ? { unmetChecks: p.unmetChecks } : {}),
         taskSummary: p.taskSummary,
         resultPreview: oneLine(p.resultSummary, 200, redact),
         filesChanged: p.filesChanged?.length || 0,
         visitedUrls: p.visitedUrls?.length || 0,
         screenshots: p.screenshots?.length || 0,
+        ...(p.captures ? { captures: p.captures } : {}),
+        ...(p.diffs ? { diffs: p.diffs } : {}),
+        ...(p.specChecks ? { specChecks: p.specChecks } : {}),
+        ...(p.patchesApplied ? { patchesApplied: p.patchesApplied } : {}),
+        ...(p.snapshots ? { snapshots: p.snapshots } : {}),
       })),
       stepOutputs: Array.isArray(opts.task?.stepOutputs)
         ? (opts.task!.stepOutputs as any[]).map((s) => ({ step: s?.step, label: s?.label, ref: s?.ref, chars: String(s?.text || "").length }))

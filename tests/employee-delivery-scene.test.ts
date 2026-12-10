@@ -21,7 +21,17 @@ async function fixture(scenes = { lightweight: ["p/light"], coding: ["p/code"], 
   const employee = await engine.employee.for((await engine.employee.create({ name: "Delivery employee" }, "owner")).id);
   const chat = await employee.chat("owner");
   const driver: string[] = [];
-  (engine as any).chromeFor = async () => ({ execute: async (_owner: string, _cwd: string, a: any) => { driver.push(a.operation || "op"); return { connected: true }; } });
+  (engine as any).chromeFor = async () => ({
+    execute: async (_owner: string, _cwd: string, a: any) => {
+      driver.push(a.operation || "op");
+      return {
+        connected: true,
+        url: "https://example.test/page",
+        title: "Example Page",
+        tabs: [{ tag: "T1", url: "https://example.test/page", title: "Example Page", active: true }],
+      };
+    },
+  });
   const add = async (text: string) => {
     const created = await employee.execute("", { action: "add", kind: "todo", text });
     return employee.task(await employee.state(), created.value.id);
