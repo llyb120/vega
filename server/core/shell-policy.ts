@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { assert } from "./util";
 
 export const SHELL_POLICY_ERROR = "禁止通过命令执行网页交互或控制真实桌面；允许在原绑定客户端用命令冷启动 Chrome（不携带导航 URL），随后必须通过 browser_* 工具的扩展通道操作网页。网页填框和回车应使用 browser_act 的 fill/type/press，员工主会话先 switch_scene(scene=computer)。Chrome 已启动后扩展仍不可用，或需要原生对话框时请停止并交给用户处理，不得换脚本、编码、辅助程序或场景绕行。";
@@ -13,6 +14,792 @@ const desktopAutomation = new RegExp([
 ].join("|"), "i");
 
 const SAFE_READONLY_ABS_PREFIXES = ["/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"];
+const CHAIN_WORKSPACE_SUBPATH_RE = /^(.*\/bots\/[a-zA-Z0-9_-]{1,100}\/chains\/[a-zA-Z0-9_-]{1,100})(?:\/.*)?$/;
+const CHAIN_WORKSPACE_EXACT_RE = /\/bots\/[a-zA-Z0-9_-]{1,100}\/chains\/[a-zA-Z0-9_-]{1,100}$/;
+const MULTI_PATH_MUTATION_CMDS = new Set(["cp", "mv", "ln", "rsync", "scp"]);
+
+function normalizeChainDirIfInside(path: string): string {
+  if (!path.startsWith("/")) return path;
+  const resolved = posix.resolve(path);
+  const match = CHAIN_WORKSPACE_SUBPATH_RE.exec(resolved);
+  if (match) return match[1];
+  return hasPathTraversal(path) ? resolved : path;
+}
+
+function extractTmpLockTarget(absPath: string): string | null {
+  if (!absPath.startsWith("/")) return null;
+  const resolved = posix.resolve(absPath);
+  if (!resolved.startsWith("/tmp/")) return null;
+  const parts = resolved.slice("/tmp/".length).split("/").filter(Boolean);
+  return parts.length ? `/tmp/${parts[0]}` : null;
+}
+
+function isWordBoundaryChar(ch: string | undefined): boolean {
+  return ch === undefined || /[\s;&|()<>]/.test(ch);
+}
+
+/**
+ * Parse one shell word starting at `start`, expanding known POSIX `$VAR` / `${VAR}` bindings outside single quotes.
+ * Returns `value: null` when the word contains command substitutions, unknown variables, or unterminated quotes,
+ * while still advancing `end` accurately across the word.
+ */
+function parseShellWord(
+  s: string,
+  start: number,
+  vars: ReadonlyMap<string, string>,
+  windows: boolean,
+): { value: string | null; end: number; raw: string; quoted: boolean } | null {
+  if (start >= s.length || isWordBoundaryChar(s[start])) return null;
+  let i = start;
+  let out = "";
+  let unresolved = false;
+  let quoted = false;
+  let quote: "" | "'" | '"' = "";
+
+  const tryExpandPosixVar = (): boolean => {
+    if (s[i + 1] === "(") {
+      unresolved = true;
+      const end = findCommandSubEnd(s, i + 2, false);
+      i = end >= 0 ? end + 1 : s.length;
+      return true;
+    }
+    if (s[i + 1] === "{") {
+      const braced = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(s.slice(i));
+      if (braced) {
+        if (vars.has(braced[1])) out += vars.get(braced[1])!;
+        else unresolved = true;
+        i += braced[0].length;
+        return true;
+      }
+      unresolved = true;
+      const close = s.indexOf("}", i + 2);
+      i = close >= 0 ? close + 1 : s.length;
+      return true;
+    }
+    const simple = /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(s.slice(i));
+    if (simple) {
+      if (vars.has(simple[1])) out += vars.get(simple[1])!;
+      else unresolved = true;
+      i += simple[0].length;
+      return true;
+    }
+    if (/^\$[0-9@*#?$-]/.test(s.slice(i))) {
+      unresolved = true;
+      i += 2;
+      return true;
+    }
+    return false;
+  };
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (windows && ch === "'" && s[i + 1] === "'") {
+        out += "'";
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        quote = "";
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (windows) {
+        if (ch === "`" && i + 1 < s.length) {
+          out += s[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === "$") {
+          unresolved = true;
+          i++;
+          continue;
+        }
+      } else {
+        if (ch === "\\" && i + 1 < s.length) {
+          out += s[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === "`") {
+          unresolved = true;
+          const end = s.indexOf("`", i + 1);
+          i = end > i ? end + 1 : s.length;
+          continue;
+        }
+        if (ch === "$" && tryExpandPosixVar()) continue;
+      }
+      if (ch === '"') {
+        quote = "";
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // Outside quotes
+    if (isWordBoundaryChar(ch)) break;
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      quoted = true;
+      i++;
+      continue;
+    }
+    if (windows) {
+      if (ch === "`" && i + 1 < s.length) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === "$") {
+        unresolved = true;
+        i++;
+        continue;
+      }
+    } else {
+      if (ch === "\\" && i + 1 < s.length) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        unresolved = true;
+        const end = s.indexOf("`", i + 1);
+        i = end > i ? end + 1 : s.length;
+        continue;
+      }
+      if (ch === "$" && tryExpandPosixVar()) continue;
+    }
+    out += ch;
+    i++;
+  }
+  if (quote !== "") unresolved = true;
+  return { value: unresolved ? null : out, end: i, raw: s.slice(start, i), quoted };
+}
+
+/**
+ * Strip safe leading comments, `set -...`, `export VAR=...`, and bare `VAR=...` preamble statements
+ * (terminated by `;`, `&&`, or newline) while recording resolved literal variable bindings.
+ */
+function stripLeadingPreamble(
+  command: string,
+  windows: boolean,
+  vars: Map<string, string>,
+): { script: string; strippedVars: Set<string> } {
+  let script = command.trim();
+  const strippedVars = new Set<string>();
+  for (;;) {
+    if (!windows) {
+      const strippedComment = script.replace(/^#[^\r\n]*(?:\r?\n)\s*/, "");
+      if (strippedComment !== script) { script = strippedComment; continue; }
+    }
+    const strippedSet = script.replace(/^set(?:[ \t]+(?:-[a-z]+(?:[ \t]+[a-z]+)?))+[ \t]*(?:&&|;|\r?\n)\s*/, "");
+    if (strippedSet !== script) { script = strippedSet; continue; }
+    if (!windows) {
+      let pos = 0;
+      const expMatch = /^export[ \t]+/.exec(script);
+      if (expMatch) pos = expMatch[0].length;
+      const pending: Array<{ name: string; value: string | null }> = [];
+      let valid = false;
+      while (pos < script.length) {
+        const assign = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(script.slice(pos));
+        if (!assign) break;
+        const name = assign[1];
+        const valStart = pos + assign[0].length;
+        let value: string | null = "";
+        let nextPos = valStart;
+        if (valStart < script.length && !isWordBoundaryChar(script[valStart])) {
+          const tempVars = new Map(vars);
+          for (const item of pending) {
+            if (item.value !== null) tempVars.set(item.name, item.value);
+            else tempVars.delete(item.name);
+          }
+          const word = parseShellWord(script, valStart, tempVars, false);
+          if (!word) break;
+          value = word.value;
+          nextPos = word.end;
+        }
+        pending.push({ name, value });
+        pos = nextPos;
+        const sep = /^[ \t]*(?:&&|;|\r?\n)\s*/.exec(script.slice(pos));
+        if (sep) {
+          pos += sep[0].length;
+          valid = true;
+          break;
+        }
+        const ws = /^[ \t]+/.exec(script.slice(pos));
+        if (!ws) break;
+        pos += ws[0].length;
+      }
+      // Only strip assignments whose values resolved statically; keep dynamic assignments
+      // (e.g. `D=$(mktemp -d);` or `D=$(rm -rf ...);`) intact for full downstream inspection.
+      if (valid && pending.length > 0 && pending.every((item) => item.value !== null)) {
+        for (const item of pending) {
+          vars.set(item.name, item.value!);
+          strippedVars.add(item.name);
+        }
+        script = script.slice(pos);
+        continue;
+      }
+    }
+    break;
+  }
+  return { script, strippedVars };
+}
+
+function hasUnexpandedPosixDollar(text: string): boolean {
+  if (!text.includes("$")) return false;
+  let quote: "" | "'" | '"' = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) { i++; continue; }
+    if (quote === '"') {
+      if (ch === '"') { quote = ""; continue; }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "$" && /^\$(?:\{|[A-Za-z0-9_@*#?$-]|\()/.test(text.slice(i))) return true;
+  }
+  return false;
+}
+
+function hasTrackedVarReassignment(text: string, vars: ReadonlyMap<string, string>): boolean {
+  if (!vars.size) return false;
+  for (const match of text.matchAll(/(?:^|[;&|(\s])([A-Za-z_][A-Za-z0-9_]*)=/g)) {
+    if (vars.has(match[1])) return true;
+  }
+  return false;
+}
+
+/**
+ * Strip POSIX heredoc body lines so embedded script source (e.g. `cat > $TMPDIR/q.mjs <<'EOF' ... EOF`)
+ * is not misparsed as shell redirections or shell `cd` commands.
+ * Unterminated heredocs or unquoted heredocs containing command substitutions mark `unsafe: true`.
+ */
+function stripPosixHeredocBodies(script: string): { text: string; unsafe: boolean } {
+  const lines = script.split("\n");
+  const out: string[] = [];
+  const pending: Array<{ delim: string; stripTabs: boolean; quoted: boolean }> = [];
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const rawLine = lines[lineIdx];
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (pending.length > 0) {
+      const active = pending[0];
+      const checkLine = active.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (checkLine === active.delim) {
+        pending.shift();
+      } else if (!active.quoted && (line.includes("$(") || line.includes("`"))) {
+        return { text: script, unsafe: true };
+      }
+      continue;
+    }
+
+    out.push(rawLine);
+    let quote: "" | "'" | '"' = "";
+    let inToken = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (quote === "'") {
+        if (ch === "'") quote = "";
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === "\\" && i + 1 < line.length) { i++; continue; }
+        if (ch === '"') quote = "";
+        continue;
+      }
+      if (!inToken && ch === "#") break;
+      if (ch === "\\" && i + 1 < line.length) { inToken = true; i++; continue; }
+      if (ch === "'" || ch === '"') { quote = ch; inToken = true; continue; }
+      if (ch === " " || ch === "\t" || ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")") {
+        inToken = false;
+        continue;
+      }
+      if (ch === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+        const stripTabs = line[i + 2] === "-";
+        let j = i + (stripTabs ? 3 : 2);
+        while (j < line.length && (line[j] === " " || line[j] === "\t")) j++;
+        let delim = "";
+        let delimQuoted = false;
+        let dq: "" | "'" | '"' = "";
+        while (j < line.length) {
+          const c = line[j];
+          if (dq === "'") {
+            if (c === "'") { dq = ""; j++; continue; }
+            delim += c; j++; continue;
+          }
+          if (dq === '"') {
+            if (c === "\\" && j + 1 < line.length) { delim += line[j + 1]; j += 2; continue; }
+            if (c === '"') { dq = ""; j++; continue; }
+            delim += c; j++; continue;
+          }
+          if (isWordBoundaryChar(c)) break;
+          if (c === "'" || c === '"') { dq = c; delimQuoted = true; j++; continue; }
+          if (c === "\\" && j + 1 < line.length) { delimQuoted = true; delim += line[j + 1]; j += 2; continue; }
+          delim += c;
+          j++;
+        }
+        if (!delim || dq !== "") return { text: script, unsafe: true };
+        pending.push({ delim, stripTabs, quoted: delimQuoted });
+        i = j - 1;
+        inToken = false;
+        continue;
+      }
+      inToken = true;
+    }
+  }
+  if (pending.length > 0) return { text: script, unsafe: true };
+  return { text: out.join("\n"), unsafe: false };
+}
+
+/** Expand known `$VAR` / `${VAR}` bindings in POSIX script text outside single quotes. */
+function expandKnownVarsInPosixText(text: string, vars: ReadonlyMap<string, string>): string {
+  if (!vars.size || !text.includes("$")) return text;
+  let out = "";
+  let quote: "" | "'" | '"' = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = "";
+      out += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      out += ch + text[i + 1];
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') { quote = ""; out += ch; continue; }
+    } else {
+      if (ch === "'" || ch === '"') { quote = ch; out += ch; continue; }
+    }
+    if (ch === "$") {
+      if (text[i + 1] === "{") {
+        const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(text.slice(i));
+        if (m && vars.has(m[1])) {
+          out += vars.get(m[1])!;
+          i += m[0].length - 1;
+          continue;
+        }
+      } else {
+        const m = /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(text.slice(i));
+        if (m && vars.has(m[1])) {
+          out += vars.get(m[1])!;
+          i += m[0].length - 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+type PosixWriteSegmentItem =
+  | { kind: "scope_push" }
+  | { kind: "scope_pop" }
+  | {
+      kind: "segment";
+      tokens: string[];
+      unresolvedTokens: boolean;
+      writeRedirects: Array<string | null>;
+      hasTraversal: boolean;
+      hasHome: boolean;
+      hasMutatingNested: boolean;
+    };
+
+function hasPathTraversal(text: string): boolean {
+  return /(?:^|[/\\])\.\.(?:$|[/\\])/.test(text);
+}
+
+function hasTildeHomeRef(text: string): boolean {
+  return /^~(?:\/|$)/.test(text);
+}
+
+/**
+ * Parse a heredoc-stripped POSIX script into command segments while separating output redirections
+ * from read-only segments and checking nested command substitutions for mutations.
+ */
+function parsePosixWriteSegments(
+  script: string,
+  initialVars: ReadonlyMap<string, string>,
+): PosixWriteSegmentItem[] | null {
+  const s = script.trim();
+  if (!s) return [];
+  const vars = new Map(initialVars);
+  const items: PosixWriteSegmentItem[] = [];
+  let tokens: string[] = [];
+  let writeRedirects: Array<string | null> = [];
+  let unresolvedTokens = false;
+  let hasTraversal = false;
+  let hasHome = false;
+  let hasMutatingNested = false;
+  let i = 0;
+
+  const flushSegment = () => {
+    if (!tokens.length && !writeRedirects.length && !hasHome && !hasMutatingNested) return;
+    // Track mid-script simple variable assignments (`OUT=$TMPDIR/a.txt`) when there are no redirects.
+    if (!writeRedirects.length && !hasMutatingNested && tokens.length >= 1) {
+      const startIdx = tokens[0] === "export" && tokens.length >= 2 ? 1 : 0;
+      const allAssigns = tokens.slice(startIdx).every((tok) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+      if (allAssigns) {
+        for (const tok of tokens.slice(startIdx)) {
+          const eq = tok.indexOf("=");
+          const name = tok.slice(0, eq);
+          if (unresolvedTokens) vars.delete(name);
+          else vars.set(name, tok.slice(eq + 1));
+        }
+        tokens = [];
+        writeRedirects = [];
+        unresolvedTokens = false;
+        hasTraversal = false;
+        hasHome = false;
+        hasMutatingNested = false;
+        return;
+      }
+    }
+    items.push({
+      kind: "segment",
+      tokens,
+      unresolvedTokens,
+      writeRedirects,
+      hasTraversal,
+      hasHome,
+      hasMutatingNested,
+    });
+    tokens = [];
+    writeRedirects = [];
+    unresolvedTokens = false;
+    hasTraversal = false;
+    hasHome = false;
+    hasMutatingNested = false;
+  };
+
+  const inspectNested = (inner: string) => {
+    if (!isReadOnlyShellProbe(inner, { windows: false })) {
+      hasMutatingNested = true;
+    }
+  };
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === " " || ch === "\t") { i++; continue; }
+    if (ch === "#") {
+      flushSegment();
+      while (i < s.length && s[i] !== "\n" && s[i] !== "\r") i++;
+      continue;
+    }
+    if (ch === "\\" && (s[i + 1] === "\n" || (s[i + 1] === "\r" && s[i + 2] === "\n"))) {
+      i += s[i + 1] === "\r" ? 3 : 2;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n" || ch === ";") {
+      flushSegment();
+      i++;
+      continue;
+    }
+    if (ch === "|" || ch === "&") {
+      // Check `&>` / `&>>` combined stdout+stderr redirection before treating `&` as a separator.
+      if (ch === "&" && s[i + 1] === ">") {
+        const opLen = s[i + 2] === ">" ? 3 : 2;
+        let j = i + opLen;
+        while (j < s.length && (s[j] === " " || s[j] === "\t")) j++;
+        const target = parseShellWord(s, j, vars, false);
+        if (!target) return null;
+        if (target.value !== "/dev/null") {
+          writeRedirects.push(target.value);
+          if ((target.value && hasPathTraversal(target.value)) || hasPathTraversal(target.raw)) hasTraversal = true;
+          if (!target.quoted && hasTildeHomeRef(target.raw)) hasHome = true;
+        }
+        i = target.end;
+        continue;
+      }
+      flushSegment();
+      if (s[i + 1] === ch) i += 2;
+      else i++;
+      continue;
+    }
+    if (ch === "(") {
+      flushSegment();
+      items.push({ kind: "scope_push" });
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      flushSegment();
+      items.push({ kind: "scope_pop" });
+      i++;
+      continue;
+    }
+    if (ch === "{" || ch === "}") {
+      flushSegment();
+      i++;
+      continue;
+    }
+
+    // Input redirections (`<<`, `<<-`, `<<<`, `<`) — consume target without adding to writeRedirects.
+    if (ch === "<" || (ch >= "0" && ch <= "9" && s[i + 1] === "<")) {
+      let j = ch === "<" ? i : i + 1;
+      if (s[j + 1] === "<") j += s[j + 2] === "<" || s[j + 2] === "-" ? 3 : 2;
+      else j += 1;
+      while (j < s.length && (s[j] === " " || s[j] === "\t")) j++;
+      const target = parseShellWord(s, j, vars, false);
+      if (!target) { i = j; continue; }
+      if (!target.quoted && hasTildeHomeRef(target.raw)) hasHome = true;
+      i = target.end;
+      continue;
+    }
+
+    // Output redirections (`>`, `>>`, `>|`, `1>`, `2>`, `2>&1`, `1>&2`, etc.)
+    const redirMatch = /^(?:[0-9]?(?:>&[0-9]|>>?\|?))/.exec(s.slice(i));
+    if (redirMatch && (ch === ">" || (ch >= "0" && ch <= "9" && s[i + 1] === ">"))) {
+      const op = redirMatch[0];
+      if (op.includes(">&")) {
+        i += op.length;
+        continue;
+      }
+      let j = i + op.length;
+      while (j < s.length && (s[j] === " " || s[j] === "\t")) j++;
+      const target = parseShellWord(s, j, vars, false);
+      if (!target) return null;
+      if (target.value !== "/dev/null") {
+        writeRedirects.push(target.value);
+        if ((target.value && hasPathTraversal(target.value)) || hasPathTraversal(target.raw)) hasTraversal = true;
+        if (!target.quoted && hasTildeHomeRef(target.raw)) hasHome = true;
+      }
+      i = target.end;
+      continue;
+    }
+
+    // Command/argument word
+    const wordStart = i;
+    // Inspect any $(...) or backticks inside this word for nested mutations before consuming.
+    let scan = wordStart;
+    let scanQ: "" | "'" | '"' = "";
+    while (scan < s.length) {
+      const c = s[scan];
+      if (scanQ === "'") {
+        if (c === "'") scanQ = "";
+        scan++;
+        continue;
+      }
+      if (scanQ === '"') {
+        if (c === "\\" && scan + 1 < s.length) { scan += 2; continue; }
+        if (c === "$" && s[scan + 1] === "(") {
+          const end = findCommandSubEnd(s, scan + 2, false);
+          if (end >= 0) { inspectNested(s.slice(scan + 2, end)); scan = end + 1; continue; }
+          hasMutatingNested = true;
+          break;
+        }
+        if (c === "`") {
+          const end = s.indexOf("`", scan + 1);
+          if (end > scan) { inspectNested(s.slice(scan + 1, end)); scan = end + 1; continue; }
+          hasMutatingNested = true;
+          break;
+        }
+        if (c === '"') scanQ = "";
+        scan++;
+        continue;
+      }
+      if (isWordBoundaryChar(c)) break;
+      if (c === "\\" && scan + 1 < s.length) { scan += 2; continue; }
+      if (c === "'" || c === '"') { scanQ = c; scan++; continue; }
+      if (c === "$" && s[scan + 1] === "(") {
+        const end = findCommandSubEnd(s, scan + 2, false);
+        if (end >= 0) { inspectNested(s.slice(scan + 2, end)); scan = end + 1; continue; }
+        hasMutatingNested = true;
+        break;
+      }
+      if (c === "`") {
+        const end = s.indexOf("`", scan + 1);
+        if (end > scan) { inspectNested(s.slice(scan + 1, end)); scan = end + 1; continue; }
+        hasMutatingNested = true;
+        break;
+      }
+      scan++;
+    }
+    const word = parseShellWord(s, wordStart, vars, false);
+    if (!word) return null;
+    if (word.value === null) {
+      unresolvedTokens = true;
+      tokens.push(word.raw);
+    } else {
+      tokens.push(word.value);
+      if (hasPathTraversal(word.value)) hasTraversal = true;
+    }
+    if (!word.quoted && hasTildeHomeRef(word.raw)) hasHome = true;
+    i = word.end;
+  }
+  flushSegment();
+  return items;
+}
+
+/**
+ * Segment-aware POSIX write-target analysis for cloud `scopeCwd` confinement:
+ * distinguishes actual write targets (output redirects & mutating commands) from read-only external
+ * `cd` / path references (e.g. `cat > $TMPDIR/q.mjs ...; cd /app/.output/server && node $TMPDIR/q.mjs`).
+ */
+function analyzePosixWriteTargets(
+  cleanedScript: string,
+  vars: ReadonlyMap<string, string>,
+  base: string,
+  containerRoot: boolean,
+): string | null {
+  const items = parsePosixWriteSegments(cleanedScript, vars);
+  if (!items || !items.length) return null;
+  const insideBase = (p: string) => p === base || p.startsWith(base + "/");
+  const cwdStack: Array<string | null> = [base];
+  const writeTargets = new Set<string>();
+
+  for (const item of items) {
+    if (item.kind === "scope_push") {
+      cwdStack.push(cwdStack[cwdStack.length - 1]);
+      continue;
+    }
+    if (item.kind === "scope_pop") {
+      if (cwdStack.length > 1) cwdStack.pop();
+      continue;
+    }
+    if (item.hasHome || item.hasMutatingNested) return null;
+
+    const currentDir = cwdStack[cwdStack.length - 1];
+    const stripped = stripCommandPrefixes(item.tokens);
+    const cmd = stripped[0]?.toLowerCase().replace(/^.*[/\\]/, "") || "";
+    const args = stripped.slice(1);
+
+    const isCd = CD_COMMAND_NAMES.has(cmd);
+    const hasRedirects = item.writeRedirects.length > 0;
+    const isMut = !isCd && isMutatingSegment(item.tokens);
+
+    if (hasRedirects || isMut) {
+      // Any mutation after leaving `base` (e.g. `echo ok && cd /tmp && touch a`) fails confinement conservatively;
+      // for non-container chain workspaces, subdirectories inside `base` (e.g. `cd $WS/shots && curl -o ...`) stay confined.
+      if (!currentDir || (containerRoot ? currentDir !== base : !insideBase(currentDir))) return null;
+      if (item.hasTraversal) return null;
+
+      for (const target of item.writeRedirects) {
+        if (!target) return null;
+        if (target.startsWith("/")) {
+          const resolved = posix.resolve(target);
+          if (insideBase(resolved)) {
+            if (containerRoot) {
+              const child = extractChildProjectDir(base, resolved);
+              if (!child) return null;
+              writeTargets.add(child);
+            } else {
+              writeTargets.add(base);
+            }
+          } else {
+            const tmpTarget = extractTmpLockTarget(resolved);
+            if (!tmpTarget) return null;
+            writeTargets.add(tmpTarget);
+          }
+        } else {
+          if (containerRoot && target.includes("/")) return null;
+          writeTargets.add(base);
+        }
+      }
+
+      if (isMut) {
+        if (item.unresolvedTokens) return null;
+        const baseAbsPaths: string[] = [];
+        const tmpAbsPaths: string[] = [];
+        let hasRelativeNonFlag = false;
+        let hasRelativeSubdir = false;
+
+        for (let idx = 0; idx < args.length; idx++) {
+          const arg = args[idx];
+          if (!arg) continue;
+          if (/^[a-z][a-z0-9+.-]*:\/\//i.test(arg)) continue;
+          // Handle `git -C <dir>` explicitly on mutating git commands.
+          if ((cmd === "git" || cmd === "git.exe") && (arg === "-C" || (arg.startsWith("-C") && arg.length > 2))) {
+            const dirArg = arg === "-C" ? args[++idx] : arg.slice(2);
+            if (!dirArg || !dirArg.startsWith("/")) return null;
+            const resolved = posix.resolve(dirArg);
+            if (!insideBase(resolved)) return null;
+            baseAbsPaths.push(resolved);
+            continue;
+          }
+          let candidate: string | null = null;
+          const eqIdx = arg.indexOf("=/");
+          if (arg.startsWith("/")) {
+            candidate = arg;
+          } else if (eqIdx >= 0) {
+            candidate = arg.slice(eqIdx + 1);
+          } else if (arg.startsWith("-")) {
+            if (/^-[oO]\//.test(arg)) candidate = arg.slice(2);
+          } else {
+            hasRelativeNonFlag = true;
+            if (/^(?:\.\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]/.test(arg)) hasRelativeSubdir = true;
+          }
+          if (candidate) {
+            if (candidate === "/dev/null" || SAFE_READONLY_ABS_PREFIXES.some((pre) => candidate!.startsWith(pre))) {
+              continue;
+            }
+            const resolved = posix.resolve(candidate);
+            if (insideBase(resolved)) {
+              baseAbsPaths.push(resolved);
+            } else {
+              const tmpTarget = extractTmpLockTarget(resolved);
+              if (tmpTarget) tmpAbsPaths.push(tmpTarget);
+              else return null;
+            }
+          }
+        }
+
+        if (tmpAbsPaths.length > 0 && baseAbsPaths.length === 0) {
+          for (const tp of tmpAbsPaths) writeTargets.add(tp);
+          if (MULTI_PATH_MUTATION_CMDS.has(cmd) && hasRelativeNonFlag) {
+            writeTargets.add(base);
+          }
+        } else if (containerRoot) {
+          if (baseAbsPaths.length > 0) {
+            for (const p of baseAbsPaths) {
+              const child = extractChildProjectDir(base, p);
+              if (!child) return null;
+              writeTargets.add(child);
+            }
+          } else if (hasRelativeSubdir) {
+            return null;
+          } else {
+            writeTargets.add(base);
+          }
+        } else {
+          writeTargets.add(base);
+        }
+      }
+    }
+
+    if (isCd) {
+      if (cmd === "pushd") {
+        cwdStack[cwdStack.length - 1] = null;
+      } else {
+        const dirArg = args.find((a) => !a.startsWith("-"));
+        if (dirArg && dirArg.startsWith("/") && !hasPathTraversal(dirArg)) {
+          cwdStack[cwdStack.length - 1] = posix.resolve(dirArg);
+        } else {
+          cwdStack[cwdStack.length - 1] = null;
+        }
+      }
+    }
+  }
+
+  return writeTargets.size === 1 ? [...writeTargets][0] : null;
+}
 
 function extractChildProjectDir(base: string, target: string): string | null {
   if (target === base) return null;
@@ -35,80 +822,122 @@ function extractChildProjectDir(base: string, target: string): string | null {
 // Extracts an explicit leading target directory for workspace locking and rejects relative/wrong-platform
 // directory changes (`cd` / `Set-Location` / `git -C`). Pathless, piped, and compound commands return null
 // and fall back to device-scoped locking — unless `scopeCwd` is supplied for a cloud-isolated workspace
-// and the command is provably confined to `scopeCwd` (no `..`, `~`, external paths, or mid-command `cd`).
+// and the command's write targets are provably confined to `scopeCwd` or an isolated `/tmp/<name>` target.
 export function explicitShellDirectory(
   command: string,
   windows: boolean,
   scopeCwd?: string,
   opts?: { containerRoot?: boolean },
 ): string | null {
-  let script = command.trim();
-  // Strip safe leading shell option / simple export preamble before checking leading cd / git -C.
-  for (;;) {
-    const strippedSet = script.replace(/^set(?:[ \t]+(?:-[a-z]+(?:[ \t]+[a-z]+)?))+[ \t]*(?:&&|;|\r?\n)\s*/, "");
-    if (strippedSet !== script) { script = strippedSet; continue; }
-    const strippedExport = !windows
-      ? script.replace(/^export[ \t]+[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|[^;&|\r\n$`]+)[ \t]*(?:&&|;|\r?\n)\s*/, "")
-      : script;
-    if (strippedExport !== script) { script = strippedExport; continue; }
-    break;
+  const base = scopeCwd?.replace(/\/+$/, "");
+  const vars = new Map<string, string>();
+  if (!windows && base && !opts?.containerRoot && CHAIN_WORKSPACE_EXACT_RE.test(base)) {
+    const chainTmp = `${base}/.tmp`;
+    vars.set("TMPDIR", chainTmp);
+    vars.set("TMP", chainTmp);
+    vars.set("TEMP", chainTmp);
   }
+  const { script, strippedVars } = stripLeadingPreamble(command, windows, vars);
   const absolute = windows ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i : /^\//;
   const error = "切换目录（cd / Set-Location / git -C）必须使用执行端的绝对路径，不依赖隐式当前目录。本步未执行";
   const prefix = /^(?:cd[ \t]+(?:-[LP][ \t]+)?(?:--[ \t]+)?|Set-Location[ \t]+(?:-LiteralPath[ \t]+|-Path[ \t]+)?|git[ \t]+-C[ \t]+)/i.exec(script);
   if (prefix) {
-    const arg = /^(?:'([^']+)'|"([^"$`]+)"|([^\s;&|"'$`]+))(?=$|[\s;&|])/.exec(script.slice(prefix[0].length));
-    const path = arg && (arg[1] || arg[2] || arg[3]);
-    assert(path && absolute.test(path), error);
-    return path;
+    const word = parseShellWord(script, prefix[0].length, vars, windows);
+    const validEnd = word && (word.end >= script.length || /[\s;&|]/.test(script[word.end]));
+    const path = validEnd ? word.value : null;
+    if (path && absolute.test(path)) {
+      return windows ? path : normalizeChainDirIfInside(path);
+    }
+    // Dynamic/variable-expanded `cd` arguments (e.g. `cd $UNKNOWN/foo`, `export WS=rel; cd $WS/shots`, `WS=/a; cd $OTHER/b`)
+    // fall back safely to `null`; only literal relative or wrong-platform leading `cd` rejects.
+    if (word && /[$`]/.test(word.raw)) return null;
+    assert(false, error);
   }
   if (!windows) {
-    const tmpMkdir = /^mkdir[ \t]+-p[ \t]+(?:'([^']+)'|"([^"$`]+)"|([^\s;&|"'$`]+))[ \t]*(?:&&|;|\r?\n)/.exec(script);
-    const tmpDir = tmpMkdir && (tmpMkdir[1] || tmpMkdir[2] || tmpMkdir[3]);
-    if (tmpDir && /^\/tmp\/[^/\s]+/.test(tmpDir) && !/(?:^|[/\s'"])\.\.(?:$|[/\s'"])/.test(script)) {
-      const withoutUrls = script.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`]+/gi, " ");
-      if (!/(?:^|[\s'"=<>])~(?:\/|[\s'"`]|$)/.test(withoutUrls)) {
-        const absRefs = [...withoutUrls.matchAll(/(?:^|[\s=<>])['"]?(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
-        if (absRefs.length > 0 && absRefs.every((p) => p === "/tmp" || p.startsWith("/tmp/") || p === "/dev/null")) {
-          return tmpDir;
+    // Support leading `mkdir -p <absDir> && cd <absDir>` (including leading var bindings like `D=/root/task; mkdir -p $D/shots && cd $D/shots`).
+    const mkPrefix = /^mkdir[ \t]+-p[ \t]+/.exec(script);
+    if (mkPrefix) {
+      const mkWord = parseShellWord(script, mkPrefix[0].length, vars, false);
+      if (mkWord) {
+        const afterMk = script.slice(mkWord.end);
+        const cdFollow = /^[ \t]*(?:&&|;|\r?\n)[ \t]*cd[ \t]+(?:-[LP][ \t]+)?(?:--[ \t]+)?/.exec(afterMk);
+        if (cdFollow) {
+          const cdWord = parseShellWord(afterMk, cdFollow[0].length, vars, false);
+          const validCdEnd = cdWord && (cdWord.end >= afterMk.length || /[\s;&|]/.test(afterMk[cdWord.end]));
+          const cdPath = validCdEnd ? cdWord.value : null;
+          if (cdPath && absolute.test(cdPath) && mkWord.value && absolute.test(mkWord.value)) {
+            const mkNorm = posix.resolve(mkWord.value);
+            const cdNorm = posix.resolve(cdPath);
+            if (mkNorm === cdNorm || mkNorm.startsWith(cdNorm + "/")) return normalizeChainDirIfInside(cdNorm);
+            if (cdNorm.startsWith(mkNorm + "/")) return normalizeChainDirIfInside(mkNorm);
+          }
+        }
+        // Isolated `/tmp/<subdir>` mkdir scripts without touching paths outside `/tmp`.
+        const tmpDir = mkWord.value;
+        const sepAfterMk = /^[ \t]*(?:&&|;|\r?\n)/.test(afterMk);
+        if (sepAfterMk && tmpDir && /^\/tmp\/[^/\s]+/.test(tmpDir)) {
+          const strippedTmp = stripPosixHeredocBodies(script);
+          if (!strippedTmp.unsafe) {
+            const expandedTmp = expandKnownVarsInPosixText(strippedTmp.text, vars);
+            if (!/(?:^|[/\s'"])\.\.(?:$|[/\s'"])/.test(expandedTmp)) {
+              const withoutUrls = expandedTmp.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`]+/gi, " ");
+              const hasTmpMidDirChange = /(?:^|[;&|(\r\n])[ \t]*(?:cd|pushd|git[ \t]+-C)\b/i.test(withoutUrls);
+              if (!hasTmpMidDirChange && !/(?:^|[\s'"=<>])~(?:\/|[\s'"`]|$)/.test(withoutUrls)) {
+                const absRefs = [...withoutUrls.matchAll(/(?:^|[\s=<>])['"]?(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
+                if (absRefs.length > 0 && absRefs.every((p) => p === "/tmp" || p.startsWith("/tmp/") || p === "/dev/null")) {
+                  return tmpDir;
+                }
+              }
+            }
+          }
         }
       }
     }
-    const base = scopeCwd?.replace(/\/+$/, "");
     if (base && base.startsWith("/") && base.length > 1) {
-      const withoutUrls = script.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`]+/gi, " ");
-      const hasTraversal = /(?:^|[/\s'"=])\.\.(?:$|[/\s'"])/.test(withoutUrls);
-      const hasHome = /(?:^|[\s'"=<>])~(?:\/|[\s'"`]|$)/.test(withoutUrls);
-      const hasMidDirChange = /(?:^|[;&|(\r\n])[ \t]*(?:cd|pushd|git[ \t]+-C)\b/i.test(withoutUrls);
-      if (!hasTraversal && !hasHome && !hasMidDirChange) {
-        const insideBase = (p: string) => p === base || p.startsWith(base + "/");
-        const redirects = [...withoutUrls.matchAll(/>+?[ \t]*['"]?(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
-        const redirectsSafe = redirects.every((p) => p === "/dev/null" || insideBase(p));
-        const absRefs = [...withoutUrls.matchAll(/(?:^|[\s=<>])['"]?(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
-        const refsSafe = absRefs.every((p) => p === "/dev/null" || insideBase(p) || SAFE_READONLY_ABS_PREFIXES.some((pre) => p.startsWith(pre)));
-        if (redirectsSafe && refsSafe) {
-          if (!opts?.containerRoot) return base;
-          // For a multi-task container root (e.g. user workspace root), avoid claiming the container root
-          // when the command actually targets a specific child project directory or unknown relative subpaths.
-          const scopedRefs = [...redirects, ...absRefs].filter(
-            (p) => p !== "/dev/null" && !SAFE_READONLY_ABS_PREFIXES.some((pre) => p.startsWith(pre)),
-          );
-          if (scopedRefs.length > 0) {
-            const children = new Set<string>();
-            for (const ref of scopedRefs) {
-              const child = extractChildProjectDir(base, ref);
-              if (!child) return null;
-              children.add(child);
+      const stripped = stripPosixHeredocBodies(script);
+      if (stripped.unsafe) return null;
+      const expanded = expandKnownVarsInPosixText(stripped.text, vars);
+      const canUseFastPath =
+        !(strippedVars.size > 0 && hasUnexpandedPosixDollar(expanded)) &&
+        !hasTrackedVarReassignment(stripped.text, vars);
+      if (canUseFastPath) {
+        const withoutUrls = expanded.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`]+/gi, " ");
+        const hasTraversal = /(?:^|[/\s'"=])\.\.(?:$|[/\s'"])/.test(withoutUrls);
+        const hasHome = /(?:^|[\s'"=<>])~(?:\/|[\s'"`]|$)/.test(withoutUrls);
+        const hasMidDirChange = /(?:^|[;&|(\r\n])[ \t]*(?:cd|pushd|git[ \t]+-C)\b/i.test(withoutUrls);
+        if (!hasTraversal && !hasHome && !hasMidDirChange) {
+          const insideBase = (p: string) => p === base || p.startsWith(base + "/");
+          const redirects = [...withoutUrls.matchAll(/>+?[ \t]*['"]?(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
+          const redirectsSafe = redirects.every((p) => p === "/dev/null" || insideBase(p));
+          const absRefs = [...withoutUrls.matchAll(/(?:^|[\s=<>])['"]?(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
+          const refsSafe = absRefs.every((p) => p === "/dev/null" || insideBase(p) || SAFE_READONLY_ABS_PREFIXES.some((pre) => p.startsWith(pre)));
+          if (redirectsSafe && refsSafe) {
+            if (!opts?.containerRoot) return base;
+            // For a multi-task container root (e.g. user workspace root), avoid claiming the container root
+            // when the command actually targets a specific child project directory or unknown relative subpaths.
+            const scopedRefs = [...redirects, ...absRefs].filter(
+              (p) => p !== "/dev/null" && !SAFE_READONLY_ABS_PREFIXES.some((pre) => p.startsWith(pre)),
+            );
+            if (scopedRefs.length > 0) {
+              const children = new Set<string>();
+              for (const ref of scopedRefs) {
+                const child = extractChildProjectDir(base, ref);
+                if (!child) return null;
+                children.add(child);
+              }
+              if (children.size === 1) return [...children][0];
+              return null;
             }
-            if (children.size === 1) return [...children][0];
-            return null;
+            // No absolute workspace refs: allow container-root scoping only for flat commands (no relative subpaths like foo/bar).
+            const withoutSafeDevNull = withoutUrls.replace(/\b[12]?>>?[ \t]*\/dev\/null\b/g, " ");
+            const hasRelativeSubdirRef = /(?:^|[\s=<>'"])(?:\.\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]/.test(withoutSafeDevNull);
+            if (!hasRelativeSubdirRef) return base;
           }
-          // No absolute workspace refs: allow container-root scoping only for flat commands (no relative subpaths like foo/bar).
-          const withoutSafeDevNull = withoutUrls.replace(/\b[12]?>>?[ \t]*\/dev\/null\b/g, " ");
-          const hasRelativeSubdirRef = /(?:^|[\s=<>'"])(?:\.\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]/.test(withoutSafeDevNull);
-          if (!hasRelativeSubdirRef) return base;
         }
       }
+      // Segment-level write-target confinement: allows read-only external `cd`/reads while confining
+      // actual writes (e.g. `$TMPDIR/q.mjs` or `/tmp/an.mjs`) without escalating to wildcard locks.
+      return analyzePosixWriteTargets(stripped.text, vars, base, !!opts?.containerRoot);
     }
   }
   return null;

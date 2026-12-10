@@ -2162,14 +2162,20 @@ export class Tools {
     if (needsWorkspaceLock && this.session.employeeId && this.session.taskId) {
       const employee = await this.engine.employeeFor(this.session);
       const paths = resolvedEndpoint!.windows ? win32 : posix;
-      const directory = call.name === "bash" ? shellDirectory : paths.dirname(a.path);
+      const resolvedTarget = call.name === "bash" ? "" : paths.resolve(a.path);
+      const isDirectTmpFile = !resolvedEndpoint!.windows && call.name !== "bash" && paths.dirname(resolvedTarget) === "/tmp";
+      const directory = call.name === "bash"
+        ? shellDirectory
+        : isDirectTmpFile
+          ? resolvedTarget
+          : paths.dirname(resolvedTarget);
       let claimed: boolean;
       try {
         claimed = await employee.claimWorkspace(
           this.session,
           this.session.scene === "coding" || this.session.scene === "ui_polish" || call.name !== "bash",
           directory ?? null,
-          { ...(call.name === "bash" ? { transientIfContainer: true } : {}), endpoint: resolvedEndpoint, signal: this.signal },
+          { ...(call.name === "bash" || isDirectTmpFile ? { transientIfContainer: true } : {}), endpoint: resolvedEndpoint, signal: this.signal },
         );
       } catch (e: any) {
         if (e instanceof TaskNotRunningError || e?.code === "TASK_NOT_RUNNING")

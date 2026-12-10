@@ -434,10 +434,13 @@ export type EmployeeProfile = Omit<EmployeeState, "tasks" | "runs">;
 type WorkspaceLockEndpoint = {
   side: "cloud" | "client";
   clientId?: string;
+  cwd?: string;
   cloud?: { owner: string; rootCwd: () => Promise<string>; fs: { realpath: (p: string) => Promise<string> } };
   windows?: boolean;
 };
-// Opaque shell commands may write anywhere on their execution device (or within the owner's isolated cloud workspace).
+// Opaque shell commands may write anywhere on their execution device (or within the owner's isolated cloud workspace),
+// except cloud tasks running inside an isolated task-chain workspace (`bots/<id>/chains/<wsId>`) fall back to their
+// own chain directory instead of escalating to an owner-wide wildcard lock across sibling bots/chains.
 const resolveWorkspaceLock = async (
   session: Session,
   directory: string | null,
@@ -447,11 +450,18 @@ const resolveWorkspaceLock = async (
   const clientId = endpoint ? endpoint.clientId : session.clientId;
   const cloud = endpoint ? (isClient ? undefined : endpoint.cloud) : cloudFor(session);
   const scope = (isClient ? "client:" + clientId : cloud ? "server:" + cloud.owner : "server") + "\0";
-  if (directory === null) return { key: scope, scope, container: false, tempDir: false };
+  let effectiveDirectory = directory;
+  if (effectiveDirectory === null && !isClient && cloud) {
+    const fallbackCwd = endpoint?.cwd ?? session.cwd;
+    if (isChainWorkspace(fallbackCwd)) {
+      effectiveDirectory = fallbackCwd;
+    }
+  }
+  if (effectiveDirectory === null) return { key: scope, scope, container: false, tempDir: false };
   const windows = endpoint?.windows !== undefined
     ? endpoint.windows
     : ["win32", "windows"].includes(isClient ? session.localPlatform || process.platform : process.platform);
-  let path = (windows ? win32 : posix).resolve(directory);
+  let path = (windows ? win32 : posix).resolve(effectiveDirectory);
   if (!isClient) try { path = await (cloud ? cloud.fs.realpath(path) : realpath(path)); } catch {}
   const normalized = windows ? path.toLowerCase() : path;
   let container = false;
@@ -462,6 +472,7 @@ const resolveWorkspaceLock = async (
     } catch {}
   }
   const tempDir = !windows && (normalized === "/tmp" || normalized.startsWith("/tmp/"));
+  if (!windows && normalized === "/tmp") container = true;
   return { key: scope + normalized, scope, container, tempDir };
 };
 function workspaceKeyContains(parentKey: string, childKey: string) {

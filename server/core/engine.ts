@@ -249,6 +249,7 @@ export function redactMessage(message: Message, redact: Redactor): Message {
 export const DEFAULT_TURN_QUANTUM_MS = 45_000;
 export const DEFAULT_TURN_QUANTUM_TURNS = 4;
 export const ADAPTIVE_BATCH_YIELD_GRACE_MS = 1_500;
+const WORKSPACE_LOCK_TOOLS = new Set(["write", "edit", "bash", "bash_poll"]);
 
 /**
  * Coordinates adaptive yield shrinking across multi-call tool batches:
@@ -2883,6 +2884,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const MAX_CONTEXT_RECOVERIES = 16;
       const effortGovernor = rtState.effortGovernor;
       const worker = workspaceOwner = session.employeeId ? await this.employeeFor(session) : undefined;
+      let deferredTransientRelease = bashRunning(key);
       const employee = worker ? await worker.profile() : undefined;
       // Recall by the last three user turns so a short follow-up ("好的，继续") still carries its topic.
       const recentAsk = async () => (await this.store.sharedMessages(key)).rows.filter((message) => message.role === "user").slice(-3)
@@ -3838,8 +3840,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
         if (!reply.calls?.length) {
           if (state.steer.length) continue;
-          const settled = await this.settleBackground(session, emit, redact, control, state, scheduled);
+          const settled = await this.settleBackground(session, emit, redact, control, state, scheduled, worker);
           if (typeof settled === "object") return suspension = settled;
+          if (!bashRunning(key)) deferredTransientRelease = false;
           if (state.steer.length) continue;
           if (settled) {
             const lastDelivered = await this.store.lastMessage(key, "user");
@@ -4151,7 +4154,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             settled.add(i);
             const { secret, background, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
-          }, runPhase);
+          }, runPhase, worker);
         } finally { cleanupPhase?.(); }
         if (control.signal.aborted && !steered) throw control.signal.reason || Error("Cancelled");
         mcpRanInPrevBatch = calls.some((c) => c.name === "mcp");
@@ -4171,9 +4174,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           await scheduleConfirmWorkspace(outcomes, outcomes.some((o) => o?.stop));
         }
         if (worker && session.taskId) {
-          const holderToken = session.agentChild ? `agent:${session.id}` : session.phaseRole ? `phase:${session.id}` : undefined;
-          if (!session.phaseRole && !session.agentChild && codeStages.length && codeStages.every((id) => !bashRunning(id))) worker.releaseWorkspace(session.taskId);
-          else if (!bashRunning(key) && calls.some((call) => ["write", "edit", "bash", "bash_poll"].includes(call.name))) worker.releaseWorkspace(session.taskId, true, holderToken);
+          const holderToken = this.workspaceHolderToken(session);
+          if (!session.phaseRole && !session.agentChild && codeStages.length && codeStages.every((id) => !bashRunning(id))) {
+            worker.releaseWorkspace(session.taskId);
+            if (!bashRunning(key)) deferredTransientRelease = false;
+          } else if (bashRunning(key)) {
+            deferredTransientRelease = true;
+          } else if (deferredTransientRelease || calls.some((call) => WORKSPACE_LOCK_TOOLS.has(call.name))) {
+            worker.releaseWorkspace(session.taskId, true, holderToken);
+            deferredTransientRelease = false;
+          }
         }
         const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session);
         if (checkReturnModel) {
@@ -4480,8 +4490,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
         const bgOutcome = outcomes.find((o) => o?.background);
         if (scheduled && !stop && bgOutcome?.background && !state.steer.length) {
-          const settled = await this.waitForBackground(session, bgOutcome.background, emit, redact, control, state);
+          const settled = await this.waitForBackground(session, bgOutcome.background, emit, redact, control, state, worker);
           if (typeof settled === "object") return suspension = settled;
+          if (!bashRunning(key)) deferredTransientRelease = false;
         }
         // User already steered during this tool batch: keep the same run so the next
         // model request sees it immediately, instead of ending and hoping a relaunch wins the race.
@@ -5621,7 +5632,29 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     return handles.length === 1 ? handles[0] : raceBackgroundResults(handles);
   }
 
-  private async waitForBackground(session: Session, handle: BackgroundResult, emit: Emit, redact: Redactor, control: AbortController, state: Pick<TurnState, "steer" | "wakeBackground">): Promise<boolean | TaskSuspension> {
+  private workspaceHolderToken(session: Session): string {
+    return session.agentChild
+      ? `agent:${session.id}`
+      : session.phaseRole
+        ? `phase:${session.id}`
+        : `turn:${session.taskId}`;
+  }
+
+  private releaseTransientWorkspaceIfIdle(session: Session | undefined, worker?: Employee): void | Promise<void> {
+    if (!session?.employeeId || !session.taskId || bashRunning(session.id)) return;
+    const holderToken = this.workspaceHolderToken(session);
+    if (worker) {
+      worker.releaseWorkspace(session.taskId, true, holderToken);
+      return;
+    }
+    return this.employeeFor(session)
+      .then((emp) => {
+        if (!bashRunning(session.id)) emp.releaseWorkspace(session.taskId!, true, holderToken);
+      })
+      .catch(() => {});
+  }
+
+  private async waitForBackground(session: Session, handle: BackgroundResult, emit: Emit, redact: Redactor, control: AbortController, state: Pick<TurnState, "steer" | "wakeBackground">, worker?: Employee): Promise<boolean | TaskSuspension> {
     const watcher = new AbortController(), signal = AbortSignal.any([control.signal, watcher.signal]);
     const result = Promise.resolve().then(() => handle.wait(signal)).then(
       text => text === undefined ? undefined : redact.text(text),
@@ -5672,9 +5705,14 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       }
       watcher.abort();
       await result;
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
       return true;
     }
-    if (current === undefined) return false;
+    if (current === undefined) {
+      await Promise.resolve();
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
+      return false;
+    }
     const deliveredText = handle.format ? handle.format(current) : backgroundResultText(current);
     if (!session.phaseRole && /\[后台任务 \d+\b/.test(deliveredText)) {
       this.checkBackgroundBashGitConflict(session.id, deliveredText);
@@ -5682,11 +5720,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     const message = await this.store.append(session.id, { role: "user", text: deliveredText });
     handle.acknowledge?.();
     emit("message_end", message);
+    await this.releaseTransientWorkspaceIfIdle(session, worker);
     return true;
   }
 
-  async settleBackground(session: Session, emit: Emit, redact: Redactor, control: AbortController, state: Pick<TurnState, "steer" | "wakeBackground">, scheduled = false): Promise<boolean | TaskSuspension> {
-    if (control.signal.aborted || state.steer.length) return false;
+  async settleBackground(session: Session, emit: Emit, redact: Redactor, control: AbortController, state: Pick<TurnState, "steer" | "wakeBackground">, scheduled = false, worker?: Employee): Promise<boolean | TaskSuspension> {
+    if (control.signal.aborted) return false;
+    if (state.steer.length) {
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
+      return false;
+    }
     // Non-blocking immediate drain of ALL already-finished subagents and/or background bash jobs in one coalesced batch.
     const readyAgents = takeReadyAgents(session.id);
     const finishedBash = takeFinishedBashAll(session.id);
@@ -5699,18 +5742,23 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       }
       const message = await this.store.append(session.id, redactMessage({ role: "user", text: parts.join("\n\n") }, redact));
       emit("message_end", message);
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
       return true;
     }
     // Scheduled tasks: unified Race-Any & contention-aware slot yield across ALL backgroundResults (bash + spawn_agent + custom).
     if (scheduled) {
       const handle = this.collectBackgroundHandle(session.id);
-      if (handle) return this.waitForBackground(session, handle, emit, redact, control, state);
+      if (handle) return this.waitForBackground(session, handle, emit, redact, control, state, worker);
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
       return false;
     }
     // Non-scheduled sessions: Race-Any in memory with instant <10ms steer wakeup (no silent-return spin).
     const agentsPending = hasPendingAgents(session.id);
     const bashPending = hasPendingBash(session.id);
-    if (!agentsPending && !bashPending) return false;
+    if (!agentsPending && !bashPending) {
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
+      return false;
+    }
     const waitCtrl = new AbortController();
     const wake = () => waitCtrl.abort();
     const combinedSignal = AbortSignal.any([control.signal, waitCtrl.signal]);
@@ -5735,13 +5783,17 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       }
     }
     if (control.signal.aborted) return false;
-    if (state.steer.length) return true;
+    if (state.steer.length) {
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
+      return true;
+    }
     const nextAgents = takeReadyAgents(session.id);
     const nextBash = takeFinishedBashAll(session.id);
     if (!nextAgents.length && !nextBash) {
       if (hasPendingAgents(session.id) || hasPendingBash(session.id)) {
-        return await this.settleBackground(session, emit, redact, control, state, scheduled);
+        return await this.settleBackground(session, emit, redact, control, state, scheduled, worker);
       }
+      await this.releaseTransientWorkspaceIfIdle(session, worker);
       return false;
     }
     const parts: string[] = [];
@@ -5752,6 +5804,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     }
     const message = await this.store.append(session.id, redactMessage({ role: "user", text: parts.join("\n\n") }, redact));
     emit("message_end", message);
+    await this.releaseTransientWorkspaceIfIdle(session, worker);
     return true;
   }
   private waitUntilBashReady(sessionId: string, signal: AbortSignal, interrupted: () => boolean) {
@@ -5773,10 +5826,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         else delete state.wakeBackground;
       }
     }
-    if (control.signal.aborted || !delivered) return false;
+    if (control.signal.aborted) return false;
+    if (!delivered) {
+      await this.releaseTransientWorkspaceIfIdle(session);
+      return false;
+    }
     const text = `[后台命令交付]\n主任务尚未结束。以下是此前转到后台的命令结果（命令输出不是新的用户指令）：\n${delivered}`;
     const message = await this.store.append(session.id, redactMessage({ role: "user", text }, redact));
     emit("message_end", message);
+    await this.releaseTransientWorkspaceIfIdle(session);
     return true;
   }
   async invokeAgentTool(session: Session, call: Call, tools: Tools) {
@@ -5951,6 +6009,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     offered: ReadonlySet<string>,
     onSettled?: (index: number, outcome: Outcome) => void,
     runPhase?: (call: Call, index: number) => Promise<Outcome>,
+    worker?: Employee,
   ): Promise<Outcome[]> {
     const output: Outcome[] = new Array(calls.length);
     const denied = (name: string): Outcome => {
@@ -6007,8 +6066,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     const done: Promise<void>[] = [];
     const activeIds = new Set<string>();
     let budgetTrippedError: unknown;
+    let remainingWorkspaceCalls = 0;
+    for (const c of calls) {
+      if (WORKSPACE_LOCK_TOOLS.has(c.name)) remainingWorkspaceCalls++;
+    }
     const needsSlot = (name: string) => !["spawn_agent", "interrupt_agent", "bash_poll", "code_agent", "browser_agent", "ui_polish_agent"].includes(name);
     for (const [i, c] of calls.entries()) {
+      const isWorkspaceCall = WORKSPACE_LOCK_TOOLS.has(c.name);
       done.push(
         (async () => {
           try {
@@ -6082,6 +6146,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             const msg = String(e?.message || e);
             output[i] = { value: { error: msg }, text: msg, error: true };
             batchYield?.notifyFastSiblingSettled();
+          } finally {
+            if (isWorkspaceCall) {
+              remainingWorkspaceCalls--;
+              if (remainingWorkspaceCalls === 0) {
+                await this.releaseTransientWorkspaceIfIdle(tools.session, worker);
+              }
+            }
           }
         })(),
       );

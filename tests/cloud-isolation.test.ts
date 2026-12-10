@@ -255,12 +255,42 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     assert.equal(await bobBot.claimWorkspace(sessionBob, true, null), true);
     assert.equal(await bobBot.claimWorkspace(sessionBob, true, bobBotProfile.cwd), true);
 
-    // Same user: Alice's opaque lock (directory=null) still conservatively blocks Alice's sibling bot.
+    // Same user: non-chain bot-root opaque lock (directory=null) still conservatively blocks Alice's sibling bot.
     assert.equal(await aliceBotB.claimWorkspace(sessionB, true, aliceBotBProfile.cwd), false);
     assert.ok((await aliceBotB.findTask(taskBId))?.workspaceWait);
 
     aliceBotA.releaseWorkspace(taskAId);
     bobBot.releaseWorkspace(taskBobId);
+
+    // Cloud task-chain workspaces: opaque fallback (directory=null) locks each task's own chain dir instead of owner-wide wildcard.
+    const chainTaskAId = (await aliceBotA.execute("", { action: "add", kind: "todo", text: "alice chain a" })).value.id;
+    const chainTaskBId = (await aliceBotB.execute("", { action: "add", kind: "todo", text: "alice chain b" })).value.id;
+    const chainDirA = await new CloudRuntime("alice").ensureDir(`bots/${aliceBotAProfile.id}/chains/${chainTaskAId}`);
+    const chainDirB = await new CloudRuntime("alice").ensureDir(`bots/${aliceBotBProfile.id}/chains/${chainTaskBId}`);
+    const sharedRepo = await new CloudRuntime("alice").ensureDir("shared-repo");
+    await aliceBotA.update((state) => { aliceBotA.task(state, chainTaskAId).status = "running"; });
+    await aliceBotB.update((state) => { aliceBotB.task(state, chainTaskBId).status = "running"; });
+    const chainSessionA = await store.newSession({ ownerId: "alice", employeeId: aliceBotAProfile.id, taskId: chainTaskAId, cwd: chainDirA });
+    const chainSessionB = await store.newSession({ ownerId: "alice", employeeId: aliceBotBProfile.id, taskId: chainTaskBId, cwd: chainDirB });
+
+    assert.equal(await aliceBotA.claimWorkspace(chainSessionA, true, null), true);
+    assert.equal(await aliceBotB.claimWorkspace(chainSessionB, true, null), true);
+    assert.equal(engine.employee.writers.has("server:alice\0"), false, "chain tasks must not escalate to owner-wide wildcard lock");
+
+    // Same two bots explicitly targeting the same shared repo still collide and serialize.
+    assert.equal(await aliceBotA.claimWorkspace(chainSessionA, true, sharedRepo), true);
+    assert.equal(await aliceBotB.claimWorkspace(chainSessionB, true, sharedRepo), false);
+    assert.ok((await aliceBotB.findTask(chainTaskBId))?.workspaceWait);
+
+    // Two tasks sharing the same chain dir (e.g. parent + follow-up/subtask) still serialize on opaque fallback.
+    const followChainTaskId = (await aliceBotA.execute("", { action: "add", kind: "todo", text: "alice chain a child", parentTaskId: chainTaskAId, relation: "subtask" })).value.id;
+    await aliceBotA.update((state) => { aliceBotA.task(state, followChainTaskId).status = "running"; });
+    const followChainSession = await store.newSession({ ownerId: "alice", employeeId: aliceBotAProfile.id, taskId: followChainTaskId, cwd: chainDirA });
+    assert.equal(await aliceBotA.claimWorkspace(followChainSession, true, null), false);
+    assert.ok((await aliceBotA.findTask(followChainTaskId))?.workspaceWait);
+
+    aliceBotA.releaseWorkspace(chainTaskAId);
+    aliceBotB.releaseWorkspace(chainTaskBId);
   });
   await t.test("task-chain isolation: independent chains isolate dirs/locks/TMPDIR, chained edges inherit, memories stay bot-scoped, and cleanup/GC is ref-counted", async (sub) => {
     const config = { model: "fixture/model", provider: { fixture: { baseURL: "https://unused.test", models: { model: {} } } }, scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } };
