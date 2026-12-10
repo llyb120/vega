@@ -298,10 +298,23 @@ test("task_wait vs task_ask_user guidance stays generic and prefers scheduled sl
   }
   assert.match(waitDesc, /1→5→10→15→30→60/);
   assert.match(waitDesc, /发送报错、提交结果不明或已有明确证据/);
+  assert.match(waitDesc, /不要自行在 checkpoint 编造/);
+  assert.match(waitDesc, /task_progress.*非阻塞告知/);
+  assert.match(waitDesc, /普通任务不限自动退避复查次数/);
+  assert(!/最大等待次数/.test(waitDesc), "normal tasks should not be shown recurring wait-count cap wording");
+  assert(!/持续无回复时在后续唤醒中再按 checkpoint 升级/.test(waitDesc));
+  const recWaitDesc = employeeTools({ kind: "task", taskId: "child-1", recurringRun: true }).find((t) => t.name === "task_wait")!.description;
+  assert.match(recWaitDesc, /最大等待次数与本周期截止时间约束/);
   assert.match(EMPLOYEE_TASK_RULES, /发送失败、提交结果不明或有明确证据/);
+  assert.match(EMPLOYEE_TASK_RULES, /普通任务不限自动复查次数/);
+  assert.match(EMPLOYEE_TASK_RULES, /切勿自行在 checkpoint 编造/);
+  assert(!/持续无回复再在后续唤醒中升级/.test(EMPLOYEE_TASK_RULES));
+  assert.match(EMPLOYEE_DECISION_RULES, /后续复查尚无回复\/作业仍在进行中/);
   assert.match(askDesc, /task_wait 自动休眠并定时复查/);
   assert.match(askDesc, /不要仅因接口回执不含下游通知送达或已读证明/);
-  assert(!/TAPD|notify=1/i.test(askDesc));
+  assert.match(askDesc, /复查数次尚无回复\/作业仍在进行中/);
+  assert(!/TAPD|notify=1|Alinea/i.test(askDesc));
+  assert(!/TAPD|notify=1|Alinea/i.test(waitDesc));
 });
 
 test("memory_propose uses MEMORY_CLAIM_MAX=300, vault_get exposes delivery='file', and task_wait/outlineReview schemas include clarified guidance", () => {

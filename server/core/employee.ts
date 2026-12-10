@@ -8078,7 +8078,13 @@ export class Employee {
           prompt += "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
         }
       } else if (task.checkpoint) {
-        prompt += "\n提交过的作业和同一轮澄清只检查原结果、不重复发送；有新疑点可发新一轮澄清并保存新回执。";
+        const isRecurringWait = Boolean(task.scheduleTemplateId || task.schedule?.repeat || task.spawnedFromScheduleTemplateId);
+        const recurringBudgetExhausted = isRecurringWait && (task.waitCount || 0) >= RECURRING_CHILD_MAX_WAITS;
+        const isTaskWaitWake = (task.waitStreak || 0) > 0 && !recurringBudgetExhausted;
+        const waitContinuation = isTaskWaitWake
+          ? `若仍无回复或外部作业仍在进行中且未触及用户/工作原则明确约定的截止或升级条件，直接继续调用 task_wait 自动退避复查（已连续等待 ${task.waitStreak} 次、下一档退避 ${nextTaskWaitMinutes(task.waitStreak || 0)} 分钟${isRecurringWait ? "" : "，普通任务不限自动复查次数"}），勿仅因暂未回复改调 task_ask_user 中断等待（阶段进展可用 task_progress 非阻塞告知）；`
+          : "";
+        prompt += `\n提交过的作业和同一轮澄清只检查原结果、不重复发送；${waitContinuation}有新疑点可发新一轮澄清并保存新回执。`;
       }
       const after = rowsBefore.at(-1)?.seq || 0;
       // Attachments the work session has not been given yet.

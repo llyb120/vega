@@ -339,3 +339,55 @@ test("CLS incident replay: recurring child blocks task_reschedule, fake/no-work 
     await store.close();
   }
 });
+
+test("task_wait wakeup prompt reminds the model to stay on backoff instead of interrupting the user", async () => {
+  const store = await Store.open(":memory:");
+  let capturedPrompt = "";
+  const runtime: EmployeeRuntime = {
+    run: async (session, prompt) => {
+      capturedPrompt = prompt;
+      await store.append(session, { role: "user", text: prompt });
+      await employee.execute(id, { action: "defer", text: "已提交澄清，继续退避等待" });
+    },
+    cancel() {},
+    isRunning: () => false,
+    emit() {},
+    config: () => ({ scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } }),
+    isolated: true,
+  };
+  const employee = new Employee(store, new Vault(store), runtime);
+  employee.closed = true;
+  const id = (await employee.execute("", { action: "add", kind: "todo", text: "跟进外部澄清" })).value.id;
+  try {
+    // First run calls task_wait (waitStreak -> 1).
+    let job = (await employee.findTask(id))!;
+    await employee.update((s) => { employee.task(s, id).status = "running"; });
+    employee.busy.set(id, { computer: false, session: "" });
+    await (employee as any).run(job);
+
+    // Second run wakes up from task_wait: prompt must carry single-line backoff continuation guidance.
+    capturedPrompt = "";
+    job = (await employee.findTask(id))!;
+    await employee.update((s) => { employee.task(s, id).status = "running"; });
+    employee.busy.set(id, { computer: false, session: "" });
+    await (employee as any).run(job);
+
+    assert.match(capturedPrompt, /\n提交过的作业和同一轮澄清只检查原结果、不重复发送；[^\n]*继续调用 task_wait 自动退避复查（已连续等待 1 次、下一档退避 5 分钟，普通任务不限自动复查次数）[^\n]*勿仅因暂未回复改调 task_ask_user/);
+
+    // When a recurring task has exhausted its per-run wait cap, the wakeup prompt must NOT ask it to call task_wait again.
+    capturedPrompt = "";
+    await employee.update((s) => {
+      const t = employee.task(s, id);
+      t.scheduleTemplateId = "tpl-1";
+      t.waitCount = RECURRING_CHILD_MAX_WAITS;
+      t.status = "running";
+    });
+    job = (await employee.findTask(id))!;
+    employee.busy.set(id, { computer: false, session: "" });
+    await (employee as any).run(job);
+    assert.doesNotMatch(capturedPrompt, /继续调用 task_wait 自动退避复查/);
+  } finally {
+    employee.close();
+    await store.close();
+  }
+});
