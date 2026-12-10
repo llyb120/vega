@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { renderMarkdown, renderInline, filesArchiveBase } from "../web/src/markdown.js";
+import {
+  formatEvidenceMarkdown,
+  parseTaskResultSections,
+  splitTopLevelSemicolons,
+} from "../web/src/task-result-format.js";
 import { 
   toolCaption,
   formatDuration,
@@ -452,4 +457,144 @@ test("inline-code archive screenshot paths, disk paths and ellipsized task names
     assert(!renderMarkdown(literal, { archiveBase: base }).html.includes("<img"), literal);
   }
   assert(!renderMarkdown(`\`\`\`txt\n/api/files/employees/e1/t1/${first}\n\`\`\``).html.includes("<img"));
+});
+
+test("markdown supports H1-H6 headings, italic, bold-italic, nested emphasis, and strikethrough without corrupting identifiers or date ranges", () => {
+  const { html: headings } = renderMarkdown("# H1\n## H2\n### H3\n#### H4\n##### H5\n###### H6");
+  for (let level = 1; level <= 6; level++) {
+    assert(headings.includes(`<h${level}>H${level}</h${level}>`), `missing h${level}: ${headings}`);
+  }
+
+  assert.equal(renderInline("*italic* and **bold** and ***bold italic***"), "<em>italic</em> and <strong>bold</strong> and <strong><em>bold italic</em></strong>");
+  assert.equal(renderInline("**bold with *nested* italic**"), "<strong>bold with <em>nested</em> italic</strong>");
+  assert.equal(renderInline("**bold with *nested***"), "<strong>bold with <em>nested</em></strong>");
+  assert.equal(renderInline("中文**加粗*斜体*加粗**中文"), "中文<strong>加粗<em>斜体</em>加粗</strong>中文");
+  assert.equal(renderInline("2 * 3 * 4 = 24"), "2 * 3 * 4 = 24");
+
+  // Underscores inside technical identifiers must NEVER become italic.
+  assert.equal(
+    renderInline("iterations_get stories_get iteration_id tapd_field_detail_get custom_field_two v_status"),
+    "iterations_get stories_get iteration_id tapd_field_detail_get custom_field_two v_status",
+  );
+
+  // Double-tilde strikethrough works; single-tilde ranges stay literal.
+  assert.equal(renderInline("~~deprecated~~ and 2026-12-14~2026-12-25 and ~10~20"), "<del>deprecated</del> and 2026-12-14~2026-12-25 and ~10~20");
+  assert.equal(renderInline("~~**removed bold**~~"), "<del><strong>removed bold</strong></del>");
+});
+
+test("markdown supports double-backtick inline code, backslash escapes, and balanced parentheses in link URLs", () => {
+  assert.equal(renderInline("`` a `b` ``"), "<code>a `b`</code>");
+  assert.equal(renderInline("`` `inner` ``"), "<code>`inner`</code>");
+  assert.equal(renderInline("``a `b` ``"), "<code>a `b` </code>");
+
+  // Backslash escapes prevent formatting/code/links/strikethrough, while \\ escapes backslash itself.
+  assert.equal(renderInline("\\*not italic\\* \\`not code\\` \\~\\~not strike\\~\\~"), "*not italic* `not code` ~~not strike~~");
+  assert.equal(renderInline("\\\\*italic*"), "\\<em>italic</em>");
+  assert.equal(renderInline("\\\\`code`"), "\\<code>code</code>");
+  const escapedLink = renderInline("\\[label\\](https://example.com)");
+  assert(!escapedLink.includes(">label</a>"), `escaped brackets must not form a markdown link: ${escapedLink}`);
+
+  // Balanced parentheses inside [label](url).
+  const wiki = renderInline("详见 [Foo (bar)](https://en.wikipedia.org/wiki/Foo_(bar)) 说明");
+  assert.equal(
+    wiki,
+    '详见 <a href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer">Foo (bar)</a> 说明',
+  );
+  const nestedParens = renderInline("[Spec](https://example.com/a_(b_(c)))");
+  assert.equal(
+    nestedParens,
+    '<a href="https://example.com/a_(b_(c))" target="_blank" rel="noopener noreferrer">Spec</a>',
+  );
+  // Emphasis inside link label works while unsafe protocols stay blocked.
+  assert.equal(
+    renderInline("[**重要** *说明*](https://example.com/doc)"),
+    '<a href="https://example.com/doc" target="_blank" rel="noopener noreferrer"><strong>重要</strong> <em>说明</em></a>',
+  );
+  assert(!renderInline("[xss](javascript:alert(1))").includes("<a "));
+});
+
+test("markdown supports task checkboxes, nested lists, and indented continuation lines with XSS safety", () => {
+  const md = [
+    "- [x] 已完成 **步骤**",
+    "- [ ] 待处理 *事项* <script>alert(1)</script>",
+    "- 一级项",
+    "  续行说明（不拆成独立段落）",
+    "  - 二级无序 A",
+    "  - 二级无序 B",
+    "    1. 三级有序 1",
+    "    2. 三级有序 2",
+    "- 一级项二",
+  ].join("\n");
+  const { html } = renderMarkdown(md);
+  assert(!html.includes("<script>"), "XSS script tag must be escaped");
+  assert(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert(html.includes('<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled checked>已完成 <strong>步骤</strong></li>'), html);
+  assert(html.includes('<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled>待处理 <em>事项</em> &lt;script&gt;alert(1)&lt;/script&gt;</li>'), html);
+  assert(html.includes("<li>一级项<br>续行说明（不拆成独立段落）<ul><li>二级无序 A</li><li>二级无序 B<ol><li>三级有序 1</li><li>三级有序 2</li></ol></li></ul></li><li>一级项二</li>"), html);
+  assert(!html.includes("<p>续行说明"), "indented continuation line must not break out into a <p>");
+});
+
+test("parseTaskResultSections splits deliverable/summary from 验证证据 and formats dense telemetry cleanly", () => {
+  const historical = [
+    "确认这是迭代卡片：`情报 (1214-1225) w52`，项目 20427644，周期 2026-12-14 至 2026-12-25，下辖 12 条需求单。",
+    "",
+    "---",
+    "",
+    "**验证证据**",
+    "",
+    "Tapd 读取：iterations_get 返回迭代 1120427644（2026-12-14~2026-12-25；含 12 条），stories_get 补齐 4 条；1 条 v_status=done 跳过；建任务（11 条，分支 version/261225/feat/ai-native-<需求ID>）：P0 1120427644140527111→t7b8c9d0",
+  ].join("\n");
+
+  const parsed = parseTaskResultSections(historical);
+  assert(parsed.mainContent.startsWith("确认这是迭代卡片："));
+  assert(!parsed.mainContent.includes("验证证据"));
+  assert.equal(parsed.evidenceCount, 3);
+  assert.deepEqual(parsed.evidenceContent.split("\n"), [
+    "- Tapd 读取：iterations_get 返回迭代 1120427644（2026-12-14~2026-12-25；含 12 条），stories_get 补齐 4 条",
+    "- 1 条 v_status=done 跳过",
+    "- 建任务（11 条，分支 version/261225/feat/ai-native-<需求ID>）：P0 1120427644140527111→t7b8c9d0",
+  ]);
+
+  // Top-level semicolon splitter ignores semicolons inside parens, brackets, and inline code.
+  assert.deepEqual(
+    splitTopLevelSemicolons("第一项（含；分号）；`code；inside`；【括号；内】；末项"),
+    ["第一项（含；分号）", "`code；inside`", "【括号；内】", "末项"],
+  );
+
+  // Already-structured Markdown evidence stays untouched.
+  const structuredMd = "- 已执行单测\n- 已校验产物";
+  assert.deepEqual(formatEvidenceMarkdown(structuredMd), { markdown: structuredMd, count: 0 });
+
+  // Structured task object with summary + completion (no deliverable) separates summary and evidence.
+  const fromStructured = parseTaskResultSections({
+    status: "done",
+    summary: "已为 11 条待开发需求批量建任务。",
+    completion: "Tapd 读取：12 条；跳过 1 条已完成；建任务 11 条",
+    result: "Tapd 读取：12 条；跳过 1 条已完成；建任务 11 条",
+  });
+  assert.equal(fromStructured.mainContent, "已为 11 条待开发需求批量建任务。");
+  assert.equal(fromStructured.evidenceCount, 3);
+  assert.equal(fromStructured.evidenceContent, "- Tapd 读取：12 条\n- 跳过 1 条已完成\n- 建任务 11 条");
+
+  // Evidence-only task yields empty mainContent so TaskDetail expands <details> by default.
+  const evidenceOnly = parseTaskResultSections({
+    status: "done",
+    completion: "步骤 A 完成；步骤 B 验证通过",
+    result: "步骤 A 完成；步骤 B 验证通过",
+  });
+  assert.equal(evidenceOnly.mainContent, "");
+  assert.equal(evidenceOnly.evidenceCount, 2);
+
+  // Failed task reasons are never collapsed as evidence.
+  const failed = parseTaskResultSections({
+    status: "failed",
+    result: "执行失败\n\n---\n\n**验证证据**\n\n堆栈信息",
+  });
+  assert.equal(failed.evidenceContent, "");
+  assert(failed.mainContent.includes("执行失败"));
+
+  // Divider inside fenced code block does not split the main content.
+  const fenced = parseTaskResultSections("说明\n\n```md\n---\n\n**验证证据**\n\n示例\n```");
+  assert.equal(fenced.evidenceContent, "");
+  assert(fenced.mainContent.includes("示例"));
 });

@@ -149,8 +149,206 @@ function imgTag(url, alt = "存档图片") {
   return `<img src="${escape(url)}" alt="${escape(alt)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`;
 }
 
-function formatBold(value) {
-  return String(value).replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+function formatEmphasis(value) {
+  const text = String(value);
+  if (!text.includes("*") && !text.includes("~~")) return text;
+  const nodes = [];
+  let plainStart = 0;
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i];
+    if (ch === "*" || ch === "~") {
+      let end = i + 1;
+      while (end < text.length && text[end] === ch) end++;
+      const len = end - i;
+      // Single `~` (e.g. 2026-12-14~2026-12-25) and 3+ `~` stay literal.
+      if (ch === "~" && len !== 2) {
+        i = end;
+        continue;
+      }
+      const prev = i > 0 ? text[i - 1] : "";
+      const next = end < text.length ? text[end] : "";
+      const canOpen = Boolean(next) && !/\s/.test(next);
+      const canClose = Boolean(prev) && !/\s/.test(prev);
+      if (canOpen || canClose) {
+        if (i > plainStart) nodes.push({ type: "text", text: text.slice(plainStart, i) });
+        nodes.push({ type: "delim", ch, len, origLen: len, canOpen, canClose, openTags: [], closeTags: [] });
+        plainStart = end;
+      }
+      i = end;
+    } else {
+      i++;
+    }
+  }
+  if (plainStart < text.length) nodes.push({ type: "text", text: text.slice(plainStart) });
+
+  const openers = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.type !== "delim") continue;
+    while (node.canClose && node.len > 0) {
+      let matchIdx = -1;
+      for (let k = openers.length - 1; k >= 0; k--) {
+        const candidate = nodes[openers[k]];
+        if (candidate.ch !== node.ch || candidate.len <= 0) continue;
+        // CommonMark Rule 9/10 for `*`: prevent intraword `*` from splitting `**...**`.
+        if (
+          node.ch === "*" &&
+          ((node.canOpen && node.canClose) || (candidate.canOpen && candidate.canClose)) &&
+          (candidate.origLen + node.origLen) % 3 === 0 &&
+          (candidate.origLen % 3 !== 0 || node.origLen % 3 !== 0)
+        ) {
+          continue;
+        }
+        matchIdx = k;
+        break;
+      }
+      if (matchIdx === -1) break;
+      const opener = nodes[openers[matchIdx]];
+      let use, tag;
+      if (node.ch === "~") {
+        use = 2;
+        tag = "del";
+      } else {
+        use = (opener.len === 3 && node.len === 3) ? 1 : (opener.len >= 2 && node.len >= 2 ? 2 : 1);
+        tag = use === 2 ? "strong" : "em";
+      }
+      opener.openTags.unshift(`<${tag}>`);
+      node.closeTags.push(`</${tag}>`);
+      opener.len -= use;
+      node.len -= use;
+      openers.splice(matchIdx + 1);
+      if (opener.len === 0) openers.splice(matchIdx, 1);
+    }
+    if (node.canOpen && node.len > 0) {
+      openers.push(i);
+    }
+  }
+
+  let out = "";
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.type === "text") {
+      out += node.text;
+    } else {
+      if (node.closeTags.length) out += node.closeTags.join("");
+      if (node.len > 0) out += node.ch.repeat(node.len);
+      if (node.openTags.length) out += node.openTags.join("");
+    }
+  }
+  return out;
+}
+
+function isPrecededByOddBackslashes(str, index) {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && str[i] === "\\"; i--) count++;
+  return count % 2 === 1;
+}
+
+function extractInlineCode(text, protect) {
+  if (!text.includes("`")) return text;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "`") {
+      out += text[i++];
+      continue;
+    }
+    if (isPrecededByOddBackslashes(text, i)) {
+      out += text[i++];
+      continue;
+    }
+    let openEnd = i + 1;
+    while (openEnd < text.length && text[openEnd] === "`") openEnd++;
+    const tickLen = openEnd - i;
+
+    let closeStart = -1;
+    for (let j = openEnd; j < text.length; ) {
+      if (text[j] === "\n") break;
+      if (text[j] !== "`") { j++; continue; }
+      let runEnd = j + 1;
+      while (runEnd < text.length && text[runEnd] === "`") runEnd++;
+      if (runEnd - j === tickLen) {
+        closeStart = j;
+        break;
+      }
+      j = runEnd;
+    }
+
+    if (closeStart === -1) {
+      out += text.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+    let code = text.slice(openEnd, closeStart);
+    if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code)) {
+      code = code.slice(1, -1);
+    }
+    const src = inlineCodeImageURL(code);
+    out += src ? protect(imgTag(src), code) : protect(`<code>${escape(code)}</code>`, code);
+    i = closeStart + tickLen;
+  }
+  return out;
+}
+
+function isSafeLinkUrl(escapedUrl) {
+  if (!escapedUrl || escapedUrl.includes(MARK)) return false;
+  if (/^\/preview\/pv-[a-f\d]{32}(?:\/[^\s\u0000]*)?$/.test(escapedUrl)) return true;
+  if (!/^https?:\/\/[^\s\u0000]+$/i.test(escapedUrl)) return false;
+  const raw = escapedUrl.replace(/&amp;/g, "&");
+  if (raw.includes("\\")) return false;
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && !!parsed.hostname && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function replaceMarkdownLinks(escaped, fragments, protect) {
+  if (!escaped.includes("](")) return escaped;
+  let out = "";
+  let i = 0;
+  while (i < escaped.length) {
+    if (escaped[i] !== "[") {
+      out += escaped[i++];
+      continue;
+    }
+    let closeBracket = -1;
+    for (let j = i + 1; j < escaped.length; j++) {
+      const ch = escaped[j];
+      if (ch === "\n" || ch === "[") break;
+      if (ch === "]") { closeBracket = j; break; }
+    }
+    if (closeBracket <= i + 1 || escaped[closeBracket + 1] !== "(") {
+      out += escaped[i++];
+      continue;
+    }
+    let depth = 0;
+    let closeParen = -1;
+    for (let j = closeBracket + 2; j < escaped.length; j++) {
+      const ch = escaped[j];
+      if (/\s/.test(ch) || ch === MARK || ch === "<" || ch === ">" || ch === '"') break;
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        if (depth === 0) { closeParen = j; break; }
+        depth--;
+      }
+    }
+    if (closeParen === -1) {
+      out += escaped[i++];
+      continue;
+    }
+    const label = escaped.slice(i + 1, closeBracket);
+    const url = escaped.slice(closeBracket + 2, closeParen);
+    if (!isSafeLinkUrl(url)) {
+      out += escaped[i++];
+      continue;
+    }
+    const renderedLabel = formatEmphasis(label).replace(TOKEN, (_, idx) => fragments[idx].html);
+    out += protect(`<a href="${url}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`, label);
+    i = closeParen + 1;
+  }
+  return out;
 }
 
 function parseBareUrl(escapedCandidate) {
@@ -189,14 +387,11 @@ export function renderInline(text) {
     fragments.push({ html, plain });
     return MARK + (fragments.length - 1) + MARK;
   };
-  let source = String(text).replace(/\u0000/g, "")
-    .replace(/`([^`\n]+)`/g, (_, code) => {
-      const src = inlineCodeImageURL(code);
-      return src ? protect(imgTag(src), code) : protect(`<code>${escape(code)}</code>`, code);
-    })
+  let source = extractInlineCode(String(text).replace(/\u0000/g, ""), protect)
     .replace(
       /!\[([^\]\n]*)\]\([ \t]*(?:<([^<>\n]+)>|((?:\\[()\\]|[^()\s\\]|\([^()\s]*\))+))(?:[ \t]+(?:"([^"\n]*)"|'([^'\n]*)'))?[ \t]*\)/g,
-      (match, alt, bracketed, bare, doubleTitle, singleTitle) => {
+      (match, alt, bracketed, bare, doubleTitle, singleTitle, offset, str) => {
+        if (isPrecededByOddBackslashes(str, offset)) return match;
         const url = imageURL((bracketed || bare).replace(/\\([()\\])/g, "$1"));
         if (!url) return protect(escape(match), match);
         alt = alt.replace(TOKEN, (_, i) => fragments[i].plain);
@@ -218,14 +413,8 @@ export function renderInline(text) {
       return prefix + protect(link ? `<a class="mention" href="/employees/${encodeURIComponent(id)}" data-employee="${escape(id)}">@${escape(name)}</a>` : `<span class="mention">@${escape(name)}</span>`, "@" + name);
     });
   }
-  const escaped = escape(source)
-    .replace(
-      /\[([^\]\n]+)\]\((https?:\/\/[^\s)\u0000]+|\/preview\/pv-[a-f\d]{32}(?:\/[^\s)\u0000]*)?)\)/g,
-      (_, label, url) => {
-        const renderedLabel = formatBold(label).replace(TOKEN, (_, i) => fragments[i].html);
-        return protect(`<a href="${url}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`, label);
-      },
-    )
+  source = source.replace(/\\([\\*`[\]~])/g, (_, ch) => protect(escape(ch), ch));
+  const escaped = replaceMarkdownLinks(escape(source), fragments, protect)
     .replace(
       /(^|[^\w/@=&])(https?:\/\/(?:&amp;|[^\s<>&"'\u0000。，；！？、）】》”’])+)/gi,
       (match, prefix, candidate, offset, str) => {
@@ -237,7 +426,7 @@ export function renderInline(text) {
         return prefix + protect(`<a href="${parsed.href}" target="_blank" rel="noopener noreferrer">${parsed.href}</a>`, parsed.href) + parsed.suffix;
       },
     );
-  return formatBold(escaped).replace(TOKEN, (_, i) => fragments[i].html);
+  return formatEmphasis(escaped).replace(TOKEN, (_, i) => fragments[i].html);
 }
 
 function tableRow(line) {
@@ -347,21 +536,25 @@ export function renderMarkdown(text, options = {}) {
   return result;
 }
 
+function indentWidth(leading) {
+  let width = 0;
+  for (let i = 0; i < leading.length; i++) {
+    width += leading[i] === "\t" ? 4 : 1;
+  }
+  return width;
+}
+
 function renderBlocks(text) {
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n"),
     html = [],
     codes = [];
   let paragraph = [],
-    list = "",
+    listStack = [],
     quote = [];
-  const flush = () => {
+  const flushParagraphAndQuote = () => {
     if (paragraph.length) {
       html.push(`<p>${paragraph.map(renderInline).join("<br>")}</p>`);
       paragraph = [];
-    }
-    if (list) {
-      html.push(`</${list}>`);
-      list = "";
     }
     if (quote.length) {
       html.push(
@@ -369,6 +562,17 @@ function renderBlocks(text) {
       );
       quote = [];
     }
+  };
+  const closeListTo = (depth = 0) => {
+    while (listStack.length > depth) {
+      const top = listStack.pop();
+      if (top.liOpen) html.push("</li>");
+      html.push(`</${top.tag}>`);
+    }
+  };
+  const flush = () => {
+    flushParagraphAndQuote();
+    closeListTo(0);
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -392,7 +596,7 @@ function renderBlocks(text) {
       flush();
       continue;
     }
-    const heading = line.match(/^\s{0,3}(#{1,4})\s+(.+)$/);
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
     if (heading) {
       flush();
       html.push(`<h${heading[1].length}>${renderInline(heading[2])}</h${heading[1].length}>`);
@@ -403,24 +607,49 @@ function renderBlocks(text) {
       html.push("<hr>");
       continue;
     }
-    const unordered = line.match(/^\s*[-*+]\s+(.+)$/),
-      ordered = line.match(/^\s*(\d+)[.)]\s+(.+)$/);
+    const unordered = line.match(/^([ \t]*)[-*+]\s+(.+)$/),
+      ordered = line.match(/^([ \t]*)(\d+)[.)]\s+(.+)$/);
     if (unordered || ordered) {
       const tag = unordered ? "ul" : "ol",
-        item = unordered ? unordered[1] : ordered[2];
-      if (paragraph.length || quote.length || (list && list !== tag)) flush();
-      if (!list) {
-        // Keep the author's numbering when a list resumes after other blocks ("4. …" after bullets).
-        const start = ordered ? Number(ordered[1]) : 1;
-        html.push(start !== 1 ? `<ol start="${start}">` : `<${tag}>`);
-        list = tag;
+        indent = indentWidth(unordered ? unordered[1] : ordered[1]),
+        item = unordered ? unordered[2] : ordered[3],
+        start = ordered ? Number(ordered[2]) : 1;
+      if (paragraph.length || quote.length) flushParagraphAndQuote();
+      while (listStack.length && listStack[listStack.length - 1].indent > indent) {
+        closeListTo(listStack.length - 1);
       }
-      html.push(`<li>${renderInline(item)}</li>`);
+      const top = listStack[listStack.length - 1];
+      if (!top || indent > top.indent) {
+        // Keep the author's numbering when a list resumes after other blocks ("4. …" after bullets).
+        html.push(tag === "ol" && start !== 1 ? `<ol start="${start}">` : `<${tag}>`);
+        listStack.push({ tag, indent, liOpen: false });
+      } else if (top.tag !== tag) {
+        closeListTo(listStack.length - 1);
+        html.push(tag === "ol" && start !== 1 ? `<ol start="${start}">` : `<${tag}>`);
+        listStack.push({ tag, indent, liOpen: false });
+      } else if (top.liOpen) {
+        html.push("</li>");
+        top.liOpen = false;
+      }
+      const taskMatch = item.match(/^\[([ xX])\](?:\s+(.*)|$)/);
+      if (taskMatch) {
+        const checked = taskMatch[1].toLowerCase() === "x";
+        html.push(`<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? " checked" : ""}>${renderInline(taskMatch[2] || "")}`);
+      } else {
+        html.push(`<li>${renderInline(item)}`);
+      }
+      listStack[listStack.length - 1].liOpen = true;
       continue;
     }
     const quoted = line.match(/^\s*>\s?(.*)$/);
     if (quoted) {
-      if (paragraph.length || list) flush();
+      if (paragraph.length || listStack.length) {
+        if (paragraph.length) {
+          html.push(`<p>${paragraph.map(renderInline).join("<br>")}</p>`);
+          paragraph = [];
+        }
+        closeListTo(0);
+      }
       quote.push(quoted[1]);
       continue;
     }
@@ -443,7 +672,7 @@ function renderBlocks(text) {
       const body = [];
       i++;
       while (i + 1 < lines.length) {
-        if (/^\s{0,3}(?:```|#{1,4}\s|>|[-*+]\s|\d+[.)]\s)/.test(lines[i + 1])) break;
+        if (/^\s{0,3}(?:```|#{1,6}\s|>|[-*+]\s|\d+[.)]\s)/.test(lines[i + 1])) break;
         const cells = tableRow(lines[i + 1]);
         if (!cells) break;
         body.push(row(cells, "td"));
@@ -452,7 +681,16 @@ function renderBlocks(text) {
       html.push(`<div class="markdown-table" role="region" aria-label="表格" tabindex="0"><table><thead>${row(header, "th")}</thead><tbody>${body.join("")}</tbody></table></div>`);
       continue;
     }
-    if (list || quote.length) flush();
+    if (listStack.length) {
+      const top = listStack[listStack.length - 1];
+      const lineIndent = indentWidth(line.match(/^([ \t]*)/)[1]);
+      if (top.liOpen && lineIndent > top.indent) {
+        html.push(`<br>${renderInline(line.trim())}`);
+        continue;
+      }
+      closeListTo(0);
+    }
+    if (quote.length) flushParagraphAndQuote();
     paragraph.push(line);
   }
   flush();

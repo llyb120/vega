@@ -5,7 +5,7 @@ import {
 } from "../../shared/time";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
-import type { Store, Session, Message, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
+import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { withoutStepOutputs } from "./chat-page";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
@@ -837,6 +837,19 @@ const TELL_USER_MAX = 12;
 /** Intermediate plan steps whose wording clearly declares a standalone report/test-case/step artifact. */
 const STEP_ARTIFACT_HINT = /(?:产出|输出|撰写|编写|提交|交付|生成|导出).{0,20}(?:调研报告|分析报告|测试报告|验收报告|设计报告|报告|测试用例|用例设计|设计文档|方案文档|步骤产物|阶段产物)|(?:本步骤产物|步骤产物|阶段产物)/;
 const authored = (m: Message | undefined) => !!m && m.role === "assistant" && !!m.model && !m.error && !!String(m.text || "").trim();
+const DELIVERY_CLOSEOUT_TOOLS = new Set(["task_progress", "task_complete", "memory_propose", "memory_manage"]);
+const isDeliveryCloseoutCall = (call: Call | undefined) => {
+  if (!call?.name) return false;
+  if (DELIVERY_CLOSEOUT_TOOLS.has(call.name)) return true;
+  if (call.name === "employee") {
+    const act = String(call.arguments?.action || "");
+    return !act || ["progress", "complete", "memory_propose", "remember"].includes(act);
+  }
+  return false;
+};
+/** Assistant narration turns that invoke non-delivery execution tools are mid-task status notes, not final deliverables. */
+const isAutoDeliverableCandidate = (m: Message) =>
+  !m.calls?.length || m.calls.every((call) => isDeliveryCloseoutCall(call));
 const preview = (m: Message) => {
   const text = String(m.text).trim().replace(/\s+/g, " ");
   const chars = [...text];
@@ -867,11 +880,11 @@ const deliveryWindow = (t: Task) => ({
   since: Math.max(t.deliveries?.at(-1)?.finishedAt || 0, t.cycleBoundaryAt || 0),
   sinceSeq: t.cycleBoundarySeq || 0,
 });
-/** A reply this long is a delivery body rather than a note; also the threshold for the stale-citation upgrade. */
+/** A reply this long is a delivery body rather than a note; also the threshold for auto-pick and stale-citation upgrade. */
 const BODY_CHARS = 300;
 const bodyLength = (m: Message) => [...String(m.text || "").trim()].length;
 /** Prefer the newest substantial authored body when the model omits deliverableRefs. */
-const latestBody = (candidates: Message[], minChars = 80) =>
+const latestBody = (candidates: Message[], minChars = BODY_CHARS) =>
   [...candidates].reverse().find((m) => bodyLength(m) >= minChars);
 /** Resolve complete.deliverableRef: undefined = auto-pick, [] = no separate body, else cited messages in order.
  *  Tool-result seqs with textRef are remapped to that assistant body (models often confuse receipt # with textRef).
@@ -880,12 +893,19 @@ const latestBody = (candidates: Message[], minChars = 80) =>
 export const resolveDeliverable = (messages: readonly Message[], ref: unknown, opts: { since?: number; sinceSeq?: number; confirmEmpty?: number; excludeAuto?: number[]; stepOutputs?: { ref: number; text?: string }[] } = {}): { declared: boolean; refs: number[]; texts: string[]; error?: string; later: Message[]; remapped?: string[]; auto?: boolean; upgraded?: boolean; emptyGuard?: number } => {
   const { candidates, list } = candidateList(messages, opts.since, opts.sinceSeq);
   // An already published step output is not a final body, even if the model writes it again under a new seq.
+  // Intermediate tool-calling narration turns (invoking non-delivery tools) are also excluded from automatic picking.
   const publishedTexts = new Set((opts.stepOutputs || []).map((output) => output.text?.trim()).filter(Boolean));
-  const finalCandidates = candidates.filter((message) => !opts.excludeAuto?.includes(message.seq!) && !publishedTexts.has(message.text!.trim()));
-  const retry = `请用合法正文编号立即再调 task_complete（例如 deliverableRefs:[${candidates.at(-1)?.seq ?? "…"}]）；不要改用 task_progress 重贴同一交付。本任务可引用：${list}`;
-  // Omitted refs: auto-pick the latest substantial body, or [] when there is none (pure evidence delivery).
+  const finalCandidates = candidates.filter(
+    (message) =>
+      isAutoDeliverableCandidate(message) &&
+      !opts.excludeAuto?.includes(message.seq!) &&
+      !publishedTexts.has(message.text!.trim()),
+  );
+  const preferredRef = finalCandidates.at(-1)?.seq ?? candidates.at(-1)?.seq ?? "…";
+  const retry = `请用合法正文编号立即再调 task_complete（例如 deliverableRefs:[${preferredRef}]）；不要改用 task_progress 重贴同一交付。本任务可引用：${list}`;
+  // Omitted refs: auto-pick the latest substantial final body (>= BODY_CHARS), or [] when there is none (pure evidence delivery).
   if (ref === undefined || ref === null || ref === "") {
-    const latest = latestBody(finalCandidates);
+    const latest = latestBody(finalCandidates, BODY_CHARS);
     if (!latest) return { declared: false, refs: [], texts: [], later: [], auto: true };
     return { declared: false, refs: [latest.seq!], texts: [String(latest.text).trim()], later: [], auto: true };
   }
@@ -4195,7 +4215,7 @@ export class Employee {
               const sessionRows = t.workSession ? (await this.store.sharedMessages(t.workSession)).rows : [];
               const stepOutputs = (t.stepOutputs || []).filter((output: Obj) => output.session === t.workSession);
               const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
-              const latestSavedBody = latestBody(candidateList(sessionRows, since, sinceSeq).candidates, BODY_CHARS);
+              const latestSavedBody = latestBody(candidateList(sessionRows, since, sinceSeq).candidates.filter(isAutoDeliverableCandidate), BODY_CHARS);
               const bodySavedHint = latestSavedBody
                 ? `\n提示：你写出的正文（#${latestSavedBody.seq}，${bodyLength(latestSavedBody)}字）已原样保存，修正参数重试时请直接传 deliverableRefs:[${latestSavedBody.seq}]（或省略），严禁重写正文。`
                 : "";
@@ -8323,7 +8343,14 @@ export class Employee {
                   } else if (t.completion) {
                     this.clearRecovery(t);
                     t.status = "done";
-                    result = t.deliverable ? t.deliverable + "\n\n---\n\n**验证证据**\n\n" + t.completion : t.completion;
+                    const deliverableText = String(t.deliverable || "").trim();
+                    const summaryText = String(t.summary || "").trim();
+                    const completionText = String(t.completion || "").trim();
+                    result = deliverableText
+                      ? deliverableText + "\n\n---\n\n**验证证据**\n\n" + t.completion
+                      : summaryText && summaryText !== completionText
+                        ? summaryText + "\n\n---\n\n**验证证据**\n\n" + t.completion
+                        : t.completion;
                     t.result = result;
                     t.settlePreferred = false;
                     delete t.deliverableNeeded;
@@ -8516,7 +8543,7 @@ export class Employee {
           ? task.summary || task.result || "已完成，详情见任务。"
           : task.waiting || task.approval || "需要处理。";
         const chars = [...String(full)];
-        const body = (delivered && chars.length > 400 ? chars.slice(0, 400).join("") + "…" : String(full)) + (delivered && task.deliverable ? "\n\n完整交付物见任务详情。" : "");
+        const body = (delivered && chars.length > 400 ? chars.slice(0, 400).join("") + "…" : String(full)) + (delivered && task.deliverable?.trim() ? "\n\n完整交付物见任务详情。" : "");
         const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;
         const assistImages = !delivered && task.status === "waiting" && task.waitingAssist?.images?.length
           ? task.waitingAssist.images

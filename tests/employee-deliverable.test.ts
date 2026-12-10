@@ -185,3 +185,104 @@ test("recurring task armSchedule advances cycleBoundarySeq across both delivered
     await store.close();
   }
 });
+
+test("omitted deliverableRefs and emptyGuard ignore intermediate tool-calling narration and short prose (< BODY_CHARS)", () => {
+  const midNarration111 =
+    "确认这是迭代卡片：`情报 (1214-1225) w52`，项目 20427644，周期 2026-12-14 至 2026-12-25，下辖 12 条需求单。我再补齐 4 条描述被截断的需求，以便写清每个需求的推进方式。";
+  const midNarrationLong =
+    "正在拉取剩余需求的详细字段并逐条创建独立开发任务，下面先核对每一条需求单的分支规范与验收清单。".repeat(8);
+  const shortFinalProse = "已为本迭代创建 11 条独立开发任务并全部排队执行，稍后在群内同步各需求的进展。";
+  const rows: any[] = [
+    { seq: 1, role: "user", text: "拆解迭代 w52 并为每条需求单创建任务" },
+    { seq: 2, role: "assistant", model: "m", text: midNarration111, calls: [{ id: "t1", name: "stories_get", arguments: { id: "112" } }] },
+    { seq: 3, role: "tool", name: "stories_get", text: '{"ok":true}' },
+    { seq: 4, role: "assistant", model: "m", text: midNarrationLong, calls: [{ id: "t2", name: "employee_task_create", arguments: { instructions: "req1" } }] },
+    { seq: 5, role: "tool", name: "employee_task_create", text: '{"id":"t1"}' },
+    { seq: 6, role: "assistant", model: "m", text: shortFinalProse },
+    { seq: 7, role: "assistant", model: "m", text: "", calls: [{ id: "c", ...employeeCall({ action: "complete" }) }] },
+  ];
+
+  // Omitted deliverableRefs must NOT hijack 111-char narration, 350+ char execution-tool narration, or <300-char prose
+  const auto = resolveDeliverable(rows, undefined);
+  assert.equal(auto.error, undefined);
+  assert.deepEqual(auto.refs, []);
+  assert.deepEqual(auto.texts, []);
+
+  // Explicit [] must NOT falsely trigger emptyGuard for intermediate execution-tool narration
+  const explicitEmpty = resolveDeliverable(rows, []);
+  assert.equal(explicitEmpty.error, undefined);
+  assert.deepEqual(explicitEmpty.refs, []);
+
+  // Explicit citation of a mid-task message still works if deliberately requested
+  const explicit = resolveDeliverable(rows, [2]);
+  assert.equal(explicit.error, undefined);
+  assert.deepEqual(explicit.texts, [midNarration111]);
+
+  // A genuine final prose message >= 300 chars (no execution tool calls) IS still auto-picked
+  const longFinal = "# 迭代拆解总结\n\n" + "需求开发方案与分支规范详细说明，含回滚与测试检查项。".repeat(15);
+  const withFinal = [...rows.slice(0, 6), { seq: 7, role: "assistant", model: "m", text: longFinal }, rows[6]];
+  const picked = resolveDeliverable(withFinal, undefined);
+  assert.equal(picked.error, undefined);
+  assert.deepEqual(picked.refs, [7]);
+  assert.deepEqual(picked.texts, [longFinal.trim()]);
+});
+
+test("task.result assembles summary + 验证证据 + completion when deliverable is absent without false hasDeliverable", async () => {
+  const store = await Store.open(":memory:");
+  const midNarration111 =
+    "确认这是迭代卡片：`情报 (1214-1225) w52`，项目 20427644，周期 2026-12-14 至 2026-12-25，下辖 12 条需求单。我再补齐 4 条描述被截断的需求，以便写清每个需求的推进方式。";
+  const evidence = "iterations_get=ok；已为 11 条需求单调用 employee_task_create 建单。";
+  const summary = "已为迭代 w52 拆分并创建 11 条需求开发任务。";
+  const runtime: EmployeeRuntime = {
+    run: async (session) => {
+      await store.append(session, { role: "assistant", model: "m", text: midNarration111, calls: [{ id: "g1", name: "stories_get", arguments: {} }] });
+      await store.append(session, { role: "tool", name: "stories_get", text: '{"ok":true}' });
+      const res = await employee.execute(taskId, {
+        action: "complete",
+        text: evidence,
+        summary,
+      });
+      assert.equal(res.value.ok, true);
+    },
+    cancel() {},
+    isRunning: () => false,
+    emit() {},
+    config: () => ({ scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } }),
+    isolated: true,
+  };
+  const employee = new Employee(store, new Vault(store), runtime);
+  employee.closed = true;
+  const chat = await employee.chat("u1");
+  const created = await employee.execute("", { action: "add", kind: "todo", text: "拆解迭代 w52" });
+  const taskId = created.value.id;
+  try {
+    await employee.update((s) => { employee.task(s, taskId).status = "running"; });
+    employee.busy.set(taskId, { computer: false, session: "" });
+    await employee.run(employee.task(await employee.state(), taskId));
+
+    const done = employee.task(await employee.state(), taskId);
+    assert.equal(done.status, "done");
+    assert.equal(done.deliverable, "", "111-char mid-task tool narration must not hijack deliverable");
+    assert.equal(done.result, `${summary}\n\n---\n\n**验证证据**\n\n${evidence}`);
+    assert(!done.result.includes(midNarration111));
+
+    const chatDelivery = (await store.messages(chat.id)).find((m) => m.delivery)!;
+    assert.ok(chatDelivery);
+    assert.equal(chatDelivery.hasDeliverable, undefined, "no false hasDeliverable when only summary + evidence");
+    assert(!String(chatDelivery.text).includes("完整交付物见任务详情"), "chat must not falsely promise a separate deliverable");
+
+    // When summary === completion, task.result stays deduplicated
+    const created2 = await employee.execute("", { action: "add", kind: "todo", text: "简单核查" });
+    const tid2 = created2.value.id;
+    runtime.run = async () => {
+      await employee.execute(tid2, { action: "complete", deliverableRef: [], text: "服务 200 OK。", summary: "服务 200 OK。" });
+    };
+    await employee.update((s) => { employee.task(s, tid2).status = "running"; });
+    employee.busy.set(tid2, { computer: false, session: "" });
+    await employee.run(employee.task(await employee.state(), tid2));
+    assert.equal(employee.task(await employee.state(), tid2).result, "服务 200 OK。");
+  } finally {
+    employee.close();
+    await store.close();
+  }
+});

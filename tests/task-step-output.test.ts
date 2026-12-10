@@ -98,7 +98,8 @@ test("步骤产物可在任务运行中完整交给用户，之后继续任务�
     assert.equal(finished.stepOutputs[1].text, verification, "同一任务可以有多个独立成果");
     assert.equal((await employee.findTask(created.value.id))!.stepOutputs.length, 2, "产物已保存在任务记录中");
     assert.equal(finished.deliverable, "", "已发出的步骤产物不会被误判为最终正文");
-    assert.equal(finished.result, "已执行并核对测试结果。");
+    assert.equal(finished.completion, "已执行并核对测试结果。");
+    assert.equal(finished.result, "测试完成。\n\n---\n\n**验证证据**\n\n已执行并核对测试结果。");
     assert.equal((await store.messages(chat.id)).filter((item) => item.stepOutput).length, 2);
   } finally { release(); await engine.close(); await store.close(); }
 });

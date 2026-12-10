@@ -1,0 +1,176 @@
+const HAS_BLOCK_MD_RE = /^\s*(?:```|#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s|\|[^|\n]+\|)/;
+const OPEN_PARENS = new Set(["(", "（"]);
+const CLOSE_PARENS = new Set([")", "）"]);
+const OPEN_BRACKETS = new Set(["[", "【", "「", "『"]);
+const CLOSE_BRACKETS = new Set(["]", "】", "」", "』"]);
+
+/**
+ * Split a single line on top-level Chinese semicolons (`；`), ignoring semicolons
+ * nested inside inline code spans, parentheses, brackets, or Chinese quotes.
+ */
+export function splitTopLevelSemicolons(line) {
+  const text = String(line || "");
+  if (!text.includes("；")) return text.trim() ? [text.trim()] : [];
+  const parts = [];
+  let start = 0;
+  let codeTicks = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quoteOpen = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < text.length && text[i + run] === "`") run++;
+      if (codeTicks === 0) codeTicks = run;
+      else if (codeTicks === run) codeTicks = 0;
+      i += run - 1;
+      continue;
+    }
+    if (codeTicks > 0) continue;
+    if (OPEN_PARENS.has(ch)) { parenDepth++; continue; }
+    if (CLOSE_PARENS.has(ch)) { if (parenDepth > 0) parenDepth--; continue; }
+    if (OPEN_BRACKETS.has(ch)) { bracketDepth++; continue; }
+    if (CLOSE_BRACKETS.has(ch)) { if (bracketDepth > 0) bracketDepth--; continue; }
+    if (ch === "“") { quoteOpen = true; continue; }
+    if (ch === "”") { quoteOpen = false; continue; }
+    if (ch === "；" && parenDepth === 0 && bracketDepth === 0 && !quoteOpen) {
+      const segment = text.slice(start, i).trim();
+      if (segment) parts.push(segment);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Format dense unformatted telemetry/evidence strings into scannable Markdown bullets
+ * while preserving already structured Markdown (lists, headings, tables, code fences, blockquotes).
+ */
+export function formatEvidenceMarkdown(raw) {
+  const normalized = String(raw || "").replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return { markdown: "", count: 0 };
+
+  const rawLines = normalized.split("\n");
+  if (rawLines.some((line) => HAS_BLOCK_MD_RE.test(line))) {
+    return { markdown: normalized, count: 0 };
+  }
+
+  const hasBlankParagraphs = /\n[ \t]*\n/.test(normalized);
+  const nonEmptyLines = rawLines.map((line) => line.trim()).filter(Boolean);
+  let didSplitSemicolon = false;
+  const items = [];
+
+  for (const line of nonEmptyLines) {
+    const split = splitTopLevelSemicolons(line);
+    if (split.length > 1) didSplitSemicolon = true;
+    for (const part of split) {
+      const cleaned = part.replace(/^[•·]\s+/, "").trim();
+      if (cleaned) items.push(cleaned);
+    }
+  }
+
+  if (didSplitSemicolon && items.length > 1) {
+    return {
+      markdown: items.map((item) => `- ${item}`).join("\n"),
+      count: items.length,
+    };
+  }
+  if (!hasBlankParagraphs && nonEmptyLines.length > 1) {
+    const lineItems = nonEmptyLines.map((line) => line.replace(/^[•·]\s+/, "").trim()).filter(Boolean);
+    if (lineItems.length > 1) {
+      return {
+        markdown: lineItems.map((item) => `- ${item}`).join("\n"),
+        count: lineItems.length,
+      };
+    }
+  }
+  return { markdown: normalized, count: 1 };
+}
+
+function findEvidenceDivider(text) {
+  const lines = text.split("\n");
+  let inFence = false;
+  let lastMatch = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^[ \t]*---[ \t]*$/.test(line)) {
+      let next = i + 1;
+      while (next < lines.length && !lines[next].trim()) next++;
+      if (next < lines.length && /^[ \t]*\*\*验证证据\*\*[ \t]*$/.test(lines[next])) {
+        lastMatch = { hrLine: i, headingLine: next };
+      }
+    }
+  }
+
+  if (lastMatch) {
+    const main = lines.slice(0, lastMatch.hrLine).join("\n").trim();
+    const evidence = lines.slice(lastMatch.headingLine + 1).join("\n").trim();
+    return { matched: true, main, evidence };
+  }
+
+  if (lines.length && /^[ \t]*\*\*验证证据\*\*[ \t]*$/.test(lines[0])) {
+    return {
+      matched: true,
+      main: "",
+      evidence: lines.slice(1).join("\n").trim(),
+    };
+  }
+
+  return { matched: false, main: text.trim(), evidence: "" };
+}
+
+/**
+ * Split a task result string (or task object) into prominent `mainContent` and
+ * optional structured `evidenceContent` for TaskDetail rendering.
+ */
+export function parseTaskResultSections(input) {
+  const isObj = Boolean(input && typeof input === "object");
+  const rawResult = String(isObj ? (input.result ?? "") : (input ?? "")).replace(/\r\n?/g, "\n");
+  const trimmedResult = rawResult.trim();
+
+  if (!trimmedResult) {
+    return { mainContent: "", evidenceRaw: "", evidenceContent: "", evidenceCount: 0 };
+  }
+
+  if (isObj && input.status === "failed") {
+    return { mainContent: trimmedResult, evidenceRaw: "", evidenceContent: "", evidenceCount: 0 };
+  }
+
+  const split = findEvidenceDivider(rawResult);
+  if (split.matched) {
+    const formatted = formatEvidenceMarkdown(split.evidence);
+    return {
+      mainContent: split.main,
+      evidenceRaw: split.evidence,
+      evidenceContent: formatted.markdown,
+      evidenceCount: formatted.count,
+    };
+  }
+
+  if (isObj) {
+    const deliverable = String(input.deliverable || "").trim();
+    const summary = String(input.summary || "").trim();
+    const completion = String(input.completion || "").replace(/\r\n?/g, "\n").trim();
+    if (!deliverable && completion && trimmedResult === completion) {
+      const formatted = formatEvidenceMarkdown(completion);
+      return {
+        mainContent: summary && summary !== completion ? summary : "",
+        evidenceRaw: completion,
+        evidenceContent: formatted.markdown,
+        evidenceCount: formatted.count,
+      };
+    }
+  }
+
+  return { mainContent: trimmedResult, evidenceRaw: "", evidenceContent: "", evidenceCount: 0 };
+}

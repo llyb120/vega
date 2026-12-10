@@ -276,7 +276,9 @@ test("task delivery quotes its originating chat message, carries a task link and
     await employee.run((await employee.state()).tasks[0]);
     job = (await employee.state()).tasks[0];
     assert.equal(job.status, "done");
-    assert.equal(job.result, full.trim());
+    assert.equal(job.deliverable, "");
+    assert.equal(job.completion, full.trim());
+    assert.equal(job.result, "**结论**：地址已确认。\n- 未修改配置或重试请求。\n\n---\n\n**验证证据**\n\n" + full.trim());
     const conclusion = (await store.messages(job.workSession)).at(-1)!;
     assert.equal(conclusion.role, "assistant");
     assert.equal(conclusion.text, "**结论**：地址已确认。\n- 未修改配置或重试请求。");

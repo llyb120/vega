@@ -75,7 +75,7 @@ body { margin: 0; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: 
 #app { position: fixed; top: var(--app-top, 0px); left: 0; right: 0; height: var(--app-height, 100dvh); }
 @media (pointer: coarse) { html, body, #app { touch-action: pan-x pan-y; } }
 ::selection { color: #fff; background: var(--accent); }
-h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+h1, h2, h3, h4, h5, h6 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
 p { margin: 0; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -150,7 +150,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .hint { font-size: 12px; line-height: 1.55; }
 .error { color: var(--danger); font-size: 12px; }
 .notice { color: var(--accent-text); }
-.mono { font-family: var(--mono); font-size: 12px; }
+.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .pill, .badge {
   display: inline-flex; align-items: center; gap: 5px; flex: none;
@@ -396,22 +396,28 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .tool-thought pre { margin-left: 2px; }
 
 /* ---------- Markdown ---------- */
-.markdown { font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.markdown { font-size: 14px; line-height: 1.65; overflow-wrap: break-word; }
 .markdown-body > :first-child { margin-top: 0; }
 .markdown-body > :last-child { margin-bottom: 0; }
 .markdown-body p { margin: 0 0 8px; }
-.markdown-body :is(h1, h2, h3, h4) { margin: 14px 0 6px; line-height: 1.35; }
+.markdown-body :is(h1, h2, h3, h4, h5, h6) { margin: 14px 0 6px; line-height: 1.35; }
 .markdown-body h1 { font-size: 18px; }
 .markdown-body h2 { font-size: 16px; }
 .markdown-body h3, .markdown-body h4 { font-size: 14px; }
+.markdown-body h5 { font-size: 13px; }
+.markdown-body h6 { font-size: 12.5px; color: var(--text-2); }
 .markdown-body ul, .markdown-body ol { margin: 0 0 8px; padding-left: 20px; }
 .markdown-body li { margin: 2px 0; }
+.markdown-body li > ul, .markdown-body li > ol { margin: 4px 0 2px; }
+.markdown-body li.task-list-item { list-style: none; margin-left: -18px; }
+.markdown-body .task-checkbox { width: 14px; height: 14px; margin: 0 6px 0 0; vertical-align: -2px; pointer-events: none; }
+.markdown-body del { color: var(--muted); text-decoration: line-through; }
 .markdown-body blockquote { margin: 0 0 8px; padding: 0 0 0 12px; border-left: 3px solid var(--border-strong); color: var(--text-2); }
 .markdown-body hr { margin: 14px 0; border: 0; border-top: 1px solid var(--border); }
-.markdown-body a { border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+.markdown-body a { border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); overflow-wrap: anywhere; }
 .markdown-body a:hover { text-decoration: none; border-bottom-color: var(--accent); }
-.markdown-body code { font-size: .88em; }
-.markdown-body :is(p, li, h3, h4, td, th) code { padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: #3a3f8f; }
+.markdown-body code { font-size: .88em; overflow-wrap: anywhere; }
+.markdown-body :is(p, li, h1, h2, h3, h4, h5, h6, td, th, blockquote) code { padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: #3a3f8f; }
 .markdown-table { width: 100%; margin: 8px 0 10px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-md); }
 .markdown-table table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: 13px; }
 .markdown-table th, .markdown-table td { min-width: 80px; max-width: 40ch; padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
@@ -792,7 +798,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 }
 
 /* 暗色：Markdown */
-:root[data-theme="ink-dark"] .markdown-body :is(p, li, h3, h4, td, th) code {
+:root[data-theme="ink-dark"] .markdown-body :is(p, li, h1, h2, h3, h4, h5, h6, td, th, blockquote) code {
   background: var(--bg-code-inline);
   color: var(--text);
   box-shadow: 0 0 0 1px var(--border);

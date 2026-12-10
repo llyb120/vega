@@ -17,19 +17,25 @@ function absoluteBlobSrc(html, origin = typeof location !== "undefined" ? locati
 
 // Mirrors the app's .markdown-body styles (style.css) so exports read like the result did on screen.
 const PRINT_CSS = `
-body{font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1b1f2a;margin:24px auto;padding:0 24px;max-width:960px;overflow-wrap:anywhere}
+body{font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1b1f2a;margin:24px auto;padding:0 24px;max-width:960px;overflow-wrap:break-word}
 .doc-title{font-size:20px;line-height:1.4;margin:0 0 12px}
 .markdown-body>:first-child{margin-top:0}
 .markdown-body>:last-child{margin-bottom:0}
 p{margin:0 0 8px}
-h1,h2,h3,h4{line-height:1.35;margin:14px 0 6px}
+h1,h2,h3,h4,h5,h6{line-height:1.35;margin:14px 0 6px}
 .markdown-body h1{font-size:18px}
 .markdown-body h2{font-size:16px}
 .markdown-body h3,.markdown-body h4{font-size:14px}
+.markdown-body h5{font-size:13px}
+.markdown-body h6{font-size:12.5px;color:#4b5568}
 ul,ol{margin:0 0 8px;padding-left:20px}
 li{margin:2px 0}
+li>ul,li>ol{margin:4px 0 2px}
+li.task-list-item{list-style:none;margin-left:-18px}
+.task-checkbox{width:14px;height:14px;margin:0 6px 0 0;vertical-align:-2px;pointer-events:none}
+del{color:#7a8090;text-decoration:line-through}
 hr{margin:14px 0;border:0;border-top:1px solid #e3e6ee}
-a{color:#2860e1}
+a{color:#2860e1;overflow-wrap:anywhere}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{border:1px solid #d0d5e0;padding:6px 10px;text-align:left;vertical-align:top}
 th{background:#f3f5fa;font-weight:600}
@@ -37,8 +43,8 @@ img{max-width:100%;height:auto;display:block;margin:8px 0;border-radius:8px}
 .markdown-body img{cursor:zoom-in;transition:opacity .15s,box-shadow .15s}
 .markdown-body img:hover{box-shadow:0 0 0 2px rgba(40,96,225,.28)}
 .markdown-body a img{cursor:pointer}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.88em}
-:is(p,li,h3,h4,td,th,blockquote) code{background:#eef0f7;color:#3a3f8f;padding:1px 5px;border-radius:4px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.88em;overflow-wrap:anywhere}
+:is(p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote) code{background:#eef0f7;color:#3a3f8f;padding:1px 5px;border-radius:4px}
 pre{background:#1b1f2a;color:#e3e7f2;padding:10px 12px;margin:0;overflow:auto;border-radius:0 0 8px 8px;white-space:pre-wrap}
 .code-block{margin:8px 0;break-inside:avoid}
 .code-head{background:#2a2f3d;color:#aab1c4;font-size:12px;padding:4px 12px;border-radius:8px 8px 0 0}

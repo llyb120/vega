@@ -114,7 +114,7 @@ test("omitted deliverableRefs pick the latest substantial body during complete",
     const created = await employee.execute("", { action: "add", kind: "todo", text: "Write list" });
     employee.busy.set(created.value.id, { computer: false, session: "" });
     const session = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: created.value.id, scene: "lightweight", model: "fixture/model", ownerId: "owner" });
-    const body = "# 清单\n" + "条目一。\n".repeat(40);
+    const body = "# 清单\n" + "条目一。\n".repeat(65);
     await store.append(session.id, { role: "assistant", model: "fixture/model", text: body });
     await employee.update((state) => {
       Object.assign(state.tasks[0], {

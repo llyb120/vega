@@ -32,6 +32,7 @@ import { previewHtml } from "./html-preview.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
+import { parseTaskResultSections } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
 const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed"]);
@@ -364,7 +365,12 @@ const mergedStepOutputs = computed(() => {
   });
 });
 const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
-const exportMarkdown = computed(() => String(props.task.result || props.task.completion || props.task.summary || "").trim());
+const parsedResult = computed(() => parseTaskResultSections(props.task));
+const exportMarkdown = computed(() => {
+  const { mainContent, evidenceRaw } = parsedResult.value;
+  if (mainContent && evidenceRaw) return `${mainContent}\n\n---\n\n**验证证据**\n\n${evidenceRaw}`;
+  return String(props.task.result || props.task.completion || props.task.summary || "").trim();
+});
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, props.task?.id));
 const canExport = computed(() => !!exportMarkdown.value);
 const canPreview = computed(() => canPreviewHtml(exportMarkdown.value));
@@ -719,7 +725,18 @@ async function runScheduleAction(action) {
         </div>
       </div>
       <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
-      <div class="result-box" :class="{ failed: task.status === 'failed' }"><MessageText :text="task.result" :archive-base="archiveBase" /></div>
+      <div class="result-box" :class="{ failed: task.status === 'failed' }">
+        <MessageText v-if="parsedResult.mainContent" :text="parsedResult.mainContent" :archive-base="archiveBase" />
+        <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
+          <summary class="result-evidence-summary">
+            <span class="result-evidence-label">验证证据</span>
+            <span v-if="parsedResult.evidenceCount > 1" class="result-evidence-count">{{ parsedResult.evidenceCount }} 项</span>
+          </summary>
+          <div class="result-evidence-body">
+            <MessageText :text="parsedResult.evidenceContent" :archive-base="archiveBase" />
+          </div>
+        </details>
+      </div>
     </section>
 
     <section v-if="!readonly && task.status === 'done' && suggestions.length && saveMemory" class="detail-section settle">
@@ -788,7 +805,7 @@ async function runScheduleAction(action) {
   </article>
 </template>
 <style scoped>
-.task-detail { display: flex; flex-direction: column; gap: 16px; min-height: 100%; padding: 20px 24px 0; outline: none; overflow-wrap: anywhere; }
+.task-detail { display: flex; flex-direction: column; gap: 16px; min-height: 100%; padding: 20px 24px 0; outline: none; overflow-wrap: break-word; }
 .task-detail.browser-mode { flex: 1 1 0; height: 100%; min-height: 400px; padding: 0; gap: 0; overflow: hidden; }
 .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 20px; }
 .task-detail.browser-mode:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 0; }
@@ -839,6 +856,20 @@ async function runScheduleAction(action) {
 .result-box.failed { border-color: var(--danger-border); background: var(--danger-soft); }
 .result-box :deep(.markdown-table) { max-width: 100%; }
 .result-box :deep(.markdown-body img) { max-width: 100%; height: auto; }
+.result-evidence { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); overflow: hidden; }
+.result-evidence:first-child { margin-top: 0; }
+.result-evidence-summary { display: flex; align-items: center; gap: 6px; padding: 8px 12px; color: var(--text-2); font-size: 12px; font-weight: 600; cursor: pointer; user-select: none; list-style: none; }
+.result-evidence-summary::-webkit-details-marker { display: none; }
+.result-evidence-summary::before { content: "▸"; font-size: 10px; color: var(--muted); }
+.result-evidence[open] > .result-evidence-summary::before { content: "▾"; }
+.result-evidence-summary:hover { color: var(--text); }
+.result-evidence-count { margin-left: auto; padding: 1px 6px; border-radius: 999px; background: var(--surface-3); color: var(--muted); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.result-evidence-body { padding: 10px 12px; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--surface) 64%, var(--surface-2)); color: var(--text-2); }
+.result-evidence-body :deep(.markdown) { font-size: 12.5px; line-height: 1.6; }
+.result-evidence-body :deep(.markdown-body ul), .result-evidence-body :deep(.markdown-body ol) { margin: 0; padding-left: 18px; }
+.result-evidence-body :deep(.markdown-body li) { margin: 4px 0; }
+.result-evidence-body :deep(.markdown-body li:first-child) { margin-top: 0; }
+.result-evidence-body :deep(.markdown-body li:last-child) { margin-bottom: 0; }
 .meta-list { gap: 4px; }
 .meta-list p { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .meta-list .icon-svg { margin-top: 2px; }
