@@ -42,6 +42,79 @@ function canLoadInBrowser() {
   return typeof Image !== "undefined" && typeof fetch === "function";
 }
 
+function nowMsSafe() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function sanitizeRoleId(role) {
+  if (typeof role !== "string") return "";
+  const trimmed = role.trim();
+  return /^[a-z0-9_-]+$/i.test(trimmed) ? trimmed : "";
+}
+
+function getOrCreateRoleRecord(roleId, entry = null, defaults = null) {
+  const safeRole = sanitizeRoleId(roleId);
+  if (!safeRole) return null;
+  const cols = Number.isFinite(defaults?.cols) && defaults.cols > 0 ? defaults.cols : 4;
+  const rows = Number.isFinite(defaults?.rows) && defaults.rows > 0 ? defaults.rows : 2;
+  const cellSize = Number.isFinite(defaults?.cellSize) && defaults.cellSize > 0 ? defaults.cellSize : 192;
+
+  const existing = roleRecords.get(safeRole);
+  if (existing) {
+    if (entry && typeof entry === "object") {
+      if (Number.isFinite(entry.animCols) && entry.animCols > 0) existing.cols = entry.animCols;
+      else if (defaults?.cols) existing.cols = cols;
+      if (Number.isFinite(entry.animRows) && entry.animRows > 0) existing.rows = entry.animRows;
+      else if (defaults?.rows) existing.rows = rows;
+      if (Number.isFinite(entry.cellSize) && entry.cellSize > 0) existing.cellSize = entry.cellSize;
+      else if (defaults?.cellSize) existing.cellSize = cellSize;
+
+      if (!existing.portraitStarted) {
+        existing.portraitSrc = extractSrc(entry.portrait) || existing.portraitSrc;
+        existing.portraitMaskSrc = extractSrc(entry.portraitMask) || existing.portraitMaskSrc;
+      }
+      if (!existing.animStarted) {
+        existing.animSrc = extractSrc(entry.anim) || existing.animSrc;
+        existing.animMaskSrc = extractSrc(entry.animMask) || existing.animMaskSrc;
+      }
+      existing.inManifest = true;
+    }
+    return existing;
+  }
+
+  const record = {
+    role: safeRole,
+    inManifest: Boolean(entry && typeof entry === "object"),
+    portraitSrc: (entry && extractSrc(entry.portrait)) || `${ASSET_BASE_PREFIX}${safeRole}_portrait.webp`,
+    portraitMaskSrc: (entry && extractSrc(entry.portraitMask)) || `${ASSET_BASE_PREFIX}${safeRole}_portrait_mask.webp`,
+    animSrc: (entry && extractSrc(entry.anim)) || `${ASSET_BASE_PREFIX}${safeRole}_anim.webp`,
+    animMaskSrc: (entry && extractSrc(entry.animMask)) || `${ASSET_BASE_PREFIX}${safeRole}_anim_mask.webp`,
+    cols: Number.isFinite(entry?.animCols) && entry.animCols > 0 ? entry.animCols : cols,
+    rows: Number.isFinite(entry?.animRows) && entry.animRows > 0 ? entry.animRows : rows,
+    cellSize: Number.isFinite(entry?.cellSize) && entry.cellSize > 0 ? entry.cellSize : cellSize,
+    portraitStarted: false,
+    portraitRequestedAt: 0,
+    portraitDone: false,
+    portraitFailed: false,
+    portraitImg: null,
+    portraitMaskDone: false,
+    portraitMaskFailed: false,
+    portraitMaskImg: null,
+    animStarted: false,
+    animRequestedAt: 0,
+    animDone: false,
+    animFailed: false,
+    animImg: null,
+    animMaskDone: false,
+    animMaskFailed: false,
+    animMaskImg: null,
+  };
+  roleRecords.set(safeRole, record);
+  return record;
+}
+
 function lruGet(map, key) {
   const val = map.get(key);
   if (val === undefined) return undefined;
@@ -102,7 +175,7 @@ function notifyListeners() {
   });
 }
 
-function loadImage(src, onSettled) {
+function loadImage(src, onSettled, priority = "low") {
   const url = resolveAssetUrl(src);
   if (!url) {
     stats.total++;
@@ -115,6 +188,13 @@ function loadImage(src, onSettled) {
   stats.total++;
   const img = new Image();
   img.decoding = "async";
+  if (priority) {
+    try {
+      if ("fetchPriority" in img) img.fetchPriority = priority;
+    } catch {
+      // Ignore environments where fetchPriority is read-only or unsupported.
+    }
+  }
 
   let settled = false;
   const finish = (ok) => {
@@ -142,16 +222,17 @@ function loadImage(src, onSettled) {
   img.src = url;
 }
 
-function startPortraitLoad(record) {
+function startPortraitLoad(record, priority = "low") {
   if (!record || record.portraitStarted) return;
   record.portraitStarted = true;
+  record.portraitRequestedAt = nowMsSafe();
 
   if (record.portraitSrc) {
     loadImage(record.portraitSrc, (img, failed) => {
       record.portraitImg = img;
       record.portraitDone = true;
       record.portraitFailed = failed;
-    });
+    }, priority);
   } else {
     record.portraitDone = true;
     record.portraitFailed = true;
@@ -162,22 +243,23 @@ function startPortraitLoad(record) {
       record.portraitMaskImg = img;
       record.portraitMaskDone = true;
       record.portraitMaskFailed = failed;
-    });
+    }, priority);
   } else {
     record.portraitMaskDone = true;
   }
 }
 
-function startAnimLoad(record) {
+function startAnimLoad(record, priority = "low") {
   if (!record || record.animStarted) return;
   record.animStarted = true;
+  record.animRequestedAt = nowMsSafe();
 
   if (record.animSrc) {
     loadImage(record.animSrc, (img, failed) => {
       record.animImg = img;
       record.animDone = true;
       record.animFailed = failed;
-    });
+    }, priority);
   } else {
     record.animDone = true;
     record.animFailed = true;
@@ -188,7 +270,7 @@ function startAnimLoad(record) {
       record.animMaskImg = img;
       record.animMaskDone = true;
       record.animMaskFailed = failed;
-    });
+    }, priority);
   } else {
     record.animMaskDone = true;
   }
@@ -212,53 +294,35 @@ function ingestManifest(data) {
 
   for (const [roleId, entry] of Object.entries(rolesObj)) {
     if (!entry || typeof entry !== "object") continue;
-    const record = {
-      role: roleId,
-      portraitSrc: extractSrc(entry.portrait),
-      portraitMaskSrc: extractSrc(entry.portraitMask),
-      animSrc: extractSrc(entry.anim),
-      animMaskSrc: extractSrc(entry.animMask),
-      cols: Number.isFinite(entry.animCols) && entry.animCols > 0 ? entry.animCols : cols,
-      rows: Number.isFinite(entry.animRows) && entry.animRows > 0 ? entry.animRows : rows,
-      cellSize: Number.isFinite(entry.cellSize) && entry.cellSize > 0 ? entry.cellSize : cellSize,
-      portraitStarted: false,
-      portraitDone: false,
-      portraitFailed: false,
-      portraitImg: null,
-      portraitMaskDone: false,
-      portraitMaskFailed: false,
-      portraitMaskImg: null,
-      animStarted: false,
-      animDone: false,
-      animFailed: false,
-      animImg: null,
-      animMaskDone: false,
-      animMaskFailed: false,
-      animMaskImg: null,
-    };
-    roleRecords.set(roleId, record);
+    getOrCreateRoleRecord(roleId, entry, { cols, rows, cellSize });
   }
 
   // 1. Prioritize any anim sheets requested before manifest settled.
   for (const roleId of priorityAnimRoles) {
     const rec = roleRecords.get(roleId);
     if (rec) {
-      startPortraitLoad(rec);
-      startAnimLoad(rec);
+      startPortraitLoad(rec, "high");
+      startAnimLoad(rec, "high");
     }
   }
 
-  // 2. Load all 20 lightweight portraits + masks immediately (~0.5MB total) so static grids appear crisp fast.
+  // 2. Load remaining lightweight portraits + masks in background so grids appear crisp fast.
   for (const record of roleRecords.values()) {
-    startPortraitLoad(record);
+    if (record.inManifest) startPortraitLoad(record, "low");
   }
 
-  // 3. Kick off remaining 4×2 anim sheets after portraits queue (tiny microtask yield lets portrait fetches claim priority).
-  Promise.resolve().then(() => {
+  // 3. Defer remaining unrequested 4×2 anim sheets slightly so prioritized portraits claim bandwidth first.
+  const kickRemainingAnims = () => {
     for (const record of roleRecords.values()) {
-      startAnimLoad(record);
+      if (record.inManifest) startAnimLoad(record, "low");
     }
-  });
+  };
+  if (typeof setTimeout === "function") {
+    const timer = setTimeout(kickRemainingAnims, 120);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  } else {
+    Promise.resolve().then(kickRemainingAnims);
+  }
 
   updateReadyFlag();
   notifyListeners();
@@ -314,15 +378,55 @@ export function initMangaAvatarAssets(onLoaded) {
   return unsubscribe;
 }
 
-/** Request prioritized decoding of a role's portrait (and optionally 4×2 anim sheet). */
+/** Request prioritized decoding of a role's portrait (and optionally 4×2 anim sheet) with zero manifest waterfall. */
 export function preloadMangaRole(role, includeAnim = false) {
-  if (!canLoadInBrowser() || typeof role !== "string" || !role) return;
+  if (!canLoadInBrowser()) return;
+  const safeRole = sanitizeRoleId(role);
+  if (!safeRole) return;
   if (!started) initMangaAvatarAssets();
-  if (includeAnim) priorityAnimRoles.add(role);
-  const rec = roleRecords.get(role);
+  if (includeAnim) priorityAnimRoles.add(safeRole);
+  const rec = getOrCreateRoleRecord(safeRole);
   if (!rec) return;
-  startPortraitLoad(rec);
-  if (includeAnim) startAnimLoad(rec);
+  startPortraitLoad(rec, "high");
+  if (includeAnim) startAnimLoad(rec, "high");
+}
+
+/**
+ * Inspect whether a role's illustrated manga portrait is ready, actively decoding in-flight
+ * (within `graceMs`), failed, or timed out. Safe in Node (always reports `loading: false`).
+ */
+export function getMangaAvatarLoadState(role, graceMs = 1500) {
+  if (!canLoadInBrowser()) {
+    return { ready: false, loading: false, failed: false, timedOut: false, remainingMs: 0 };
+  }
+  const safeRole = sanitizeRoleId(role);
+  if (!safeRole) {
+    return { ready: false, loading: false, failed: true, timedOut: false, remainingMs: 0 };
+  }
+  const rec = roleRecords.get(safeRole);
+  if (rec && rec.portraitImg && rec.portraitMaskDone) {
+    return { ready: true, loading: false, failed: false, timedOut: false, remainingMs: 0 };
+  }
+  if (rec && rec.portraitDone && (rec.portraitFailed || !rec.portraitImg)) {
+    return { ready: false, loading: false, failed: true, timedOut: false, remainingMs: 0 };
+  }
+  if (!rec || !rec.portraitStarted) {
+    if (manifestSettled && !rec) {
+      return { ready: false, loading: false, failed: true, timedOut: false, remainingMs: 0 };
+    }
+    return { ready: false, loading: false, failed: false, timedOut: false, remainingMs: 0 };
+  }
+  const limit = Number.isFinite(graceMs) && graceMs > 0 ? graceMs : 1500;
+  const elapsed = Math.max(0, nowMsSafe() - (rec.portraitRequestedAt || 0));
+  const remainingMs = Math.max(0, limit - elapsed);
+  const timedOut = remainingMs <= 0;
+  return {
+    ready: false,
+    loading: !timedOut,
+    failed: false,
+    timedOut,
+    remainingMs,
+  };
 }
 
 export function getMangaAvatarManifest() {
@@ -382,6 +486,15 @@ function mixRgbToCss(rgbA, weightA, rgbB, alpha = 1) {
   const g = Math.round(rgbA[1] * weightA + rgbB[1] * wb);
   const b = Math.round(rgbA[2] * weightA + rgbB[2] * wb);
   return alpha < 1 ? `rgba(${r}, ${g}, ${b}, ${alpha})` : `rgb(${r}, ${g}, ${b})`;
+}
+
+/** Return the exact CSS backdrop color matching `drawMangaAvatarBackdrop` for zero-pop loading placeholders. */
+export function getMangaAvatarBackdropCss(hex = "#3878fb", theme = "light") {
+  const color = normalizeAvatarHex(hex);
+  const rgb = hexToRgb(color);
+  return theme === "ink-dark"
+    ? mixRgbToCss(rgb, 0.24, [26, 33, 56])
+    : shadeRgbToCss(rgb, 0.87);
 }
 
 /**

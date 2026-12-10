@@ -58,6 +58,7 @@ export function createMapCamera(options = {}) {
     snapToDevicePixel = false,
     enforceCoverMinScale = false, // boolean | (() => boolean)
     enablePan = true, // boolean | (() => boolean)
+    enableZoom = true, // boolean | (() => boolean)
     isActive = () => true,
     getWorldBounds = null, // () => { width, height, padX?, padY? } | { minX, minY, maxX, maxY, padX?, padY? } | null
     getFocusBounds = null, // () => { minX, minY, maxX, maxY, padX?, padY? } | { width, height, padX?, padY? } | null
@@ -120,6 +121,10 @@ export function createMapCamera(options = {}) {
 
   function isPanEnabled() {
     return typeof enablePan === "function" ? Boolean(enablePan()) : Boolean(enablePan);
+  }
+
+  function isZoomEnabled() {
+    return typeof enableZoom === "function" ? Boolean(enableZoom()) : Boolean(enableZoom);
   }
 
   function getEffectiveMinScale(rectOverride = null) {
@@ -538,6 +543,7 @@ export function createMapCamera(options = {}) {
   }
 
   function startPinch() {
+    if (!isZoomEnabled() && !isPanEnabled()) return;
     const pts = [...activePointers.values()];
     if (pts.length < 2) return;
     const rect = getViewportRect(true);
@@ -595,6 +601,14 @@ export function createMapCamera(options = {}) {
 
     // Two-finger pinch-to-zoom (+ pan only when pan is enabled)
     if (activePointers.size >= 2 && pinchStart) {
+      const zoomAllowed = isZoomEnabled();
+      const panAllowed = isPanEnabled();
+      if (!zoomAllowed && !panAllowed) {
+        pinchStart = null;
+        setDragging(false);
+        setPointerInteracting(false);
+        return;
+      }
       const [a, b] = [...activePointers.values()];
       const curDist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
       const curMidX = (a.x + b.x) / 2 - pinchStart.left;
@@ -602,9 +616,10 @@ export function createMapCamera(options = {}) {
       const rect = getViewportRect();
       const minS = getEffectiveMinScale(rect);
       const maxS = Math.max(minS, currentMaxScale);
-      const nextScale = clamp(pinchStart.scale * (curDist / pinchStart.dist), minS, maxS);
+      const nextScale = zoomAllowed
+        ? clamp(pinchStart.scale * (curDist / pinchStart.dist), minS, maxS)
+        : pinchStart.scale;
       const ratio = nextScale / pinchStart.scale;
-      const panAllowed = isPanEnabled();
       const anchorX = panAllowed ? curMidX : pinchStart.midX;
       const anchorY = panAllowed ? curMidY : pinchStart.midY;
       const rawX = anchorX - (pinchStart.midX - pinchStart.camX) * ratio;
@@ -778,7 +793,7 @@ export function createMapCamera(options = {}) {
   }
 
   function onWheel(e) {
-    if (!isActive()) return;
+    if (!isActive() || !isZoomEnabled()) return;
     e.preventDefault();
     lastTap = null;
     onGestureStart?.("wheel");
@@ -1185,6 +1200,7 @@ export function createMapCamera(options = {}) {
     },
     isClickSuppressed,
     isPanEnabled,
+    isZoomEnabled,
     getLastTouchAt() {
       return lastTouchAt;
     },

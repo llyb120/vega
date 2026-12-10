@@ -6,7 +6,7 @@
 //   WebP data URLs (`avatar-assets.js`), with an instant lightweight Vector SVG fallback before load or in Node.
 // - 60fps Animated `<canvas>` (`drawMangaAvatarCanvas` / `drawChibiCanvas`): blits pre-tinted 4×2 (768×384)
 //   illustrated manga sprite sheets (`0..7`) at 0ms/frame recolor cost, choreographing all 5 named clips per role
-//   with lively squash/stretch/tilt/vibe transforms and 30 crisp manga comic FX overlays!
+//   with deliberate 4-beat anime storyboards, silky Live2D breathing/sway (strictly unflipped), and gentle comic FX.
 
 import {
   PIXEL_AVATAR_COLORS,
@@ -394,137 +394,256 @@ export function getPixelAvatarImageUrl(roleId, hex = "#3878fb", theme = "light")
 }
 
 // ============================================================================
-// 8-Frame Illustrated Manga Choreography + 30 Crisp Manga Comic FX Overlays
+// 8-Frame Illustrated Manga Storyboards + Gentle Margin-Anchored Comic FX
 // ============================================================================
 
 const PEAK_FX_SET = new Set(["fire", "zap", "laser", "rainbow", "lightbulb", "boom"]);
 const CELEBRATE_FX_SET = new Set(["confetti", "halo", "check"]);
 const PANIC_FX_SET = new Set(["ghost"]);
+const AMBIENT_FX2_SET = new Set([
+  "sparkles", "stars", "hearts", "petals", "leaves", "snow",
+  "bubbles", "notes", "steam", "check", "glint", "halo",
+]);
+
+/**
+ * Deliberate 4-beat anime storyboard boundaries (`prog ∈ [0, 1]`).
+ * At PixelAvatar's ~5.4s–6.0s clip cadence, each beat holds calmly for ~1.24s–1.57s
+ * so every illustrated expression reads clearly with zero rapid frame flickering.
+ */
+const STORYBOARD_BEATS = Object.freeze([0.23, 0.48, 0.74, 1.01]);
+const POSE_ENTRY_SETTLE_SPAN = 0.032; // ~180ms ease-out settle at ~5.6s clip playback
+
+/**
+ * Hand-curated 4-beat anime storyboards (`起承转合`) across all 20 roles × 5 clips (100 unique clips).
+ * Frame indices map to `MANGA_ANIM_FRAMES`:
+ *   0: idle_neutral  | 1: idle_blink   | 2: talk_smile  | 3: work_focus
+ *   4: action_windup | 5: action_peak  | 6: shock_panic | 7: celebrate_star
+ *
+ * Every role's 5 clips have distinct, thematic non-flickering arcs and cover all 8 frames (`0..7`).
+ */
+const CLIP_STORYBOARDS = Object.freeze({
+  // coder — 键盘起火啦 / 咖啡升天 / 玄学求通过 / 蓝屏魂飞 / 橡皮鸭捉虫
+  typing:     [3, 5, 6, 7],
+  coffee:     [1, 4, 5, 7],
+  deploy:     [3, 1, 7, 2],
+  bsod:       [3, 6, 1, 0],
+  debug:      [2, 4, 5, 7],
+
+  // doctor — 听诊蹦迪 / 天书狂草 / 巨型糖丸 / 爱之电击 / 续命吊瓶
+  heartbeat:  [4, 5, 2, 7],
+  chart:      [3, 4, 6, 2],
+  remedy:     [2, 3, 5, 7],
+  defib:      [4, 6, 5, 7],
+  coffee_iv:  [1, 6, 5, 0],
+
+  // chef — 颠锅炒星星 / 撒盐撒出雪 / 中华小当家 / 无影雕萝卜 / 帽里藏小猫
+  wok:        [3, 4, 5, 7],
+  salt:       [4, 5, 6, 2],
+  taste:      [4, 5, 1, 7],
+  chop:       [3, 4, 5, 2],
+  hat_pop:    [0, 6, 1, 7],
+
+  // artist — 甩笔彩虹雨 / 灵感撞飞帽 / 调色变魔术 / 灵魂简笔画 / 颜料变猫胡
+  splash:     [3, 4, 5, 7],
+  eureka:     [1, 6, 5, 7],
+  palette:    [3, 5, 2, 7],
+  portrait:   [2, 3, 4, 7],
+  paint_face: [3, 6, 2, 0],
+
+  // scientist — 药水长蘑菇 / 镜片反白光 / 炸出毛绒头 / 迷你口袋版 / 公式飘成河
+  flask:      [3, 5, 6, 7],
+  atom:       [0, 4, 5, 7],
+  boom:       [3, 4, 6, 2],
+  shrink:     [4, 6, 1, 2],
+  eureka_eq:  [3, 4, 5, 7],
+
+  // astronaut — 失重翻跟头 / 太空钓鱼乐 / 背包喷彩虹 / 外星碰拳礼 / 月球太空步
+  float:      [4, 6, 5, 7],
+  wave:       [2, 3, 5, 7],
+  boost:      [3, 4, 5, 7],
+  alien:      [0, 6, 2, 7],
+  moonwalk:   [2, 4, 1, 7],
+
+  // barista — 拉花拉出猫 / 咖啡豆蹦迪 / 圣光手冲壶 / 奶泡变云朵 / 浓缩瞬间醒
+  latte:      [3, 4, 5, 7],
+  grind:      [3, 6, 4, 2],
+  serve:      [3, 4, 1, 7],
+  foam:       [2, 3, 5, 7],
+  espresso:   [1, 6, 5, 0],
+
+  // detective — 放大镜找猫 / 真相只有一个 / 问号排排站 / 泡泡烟斗术 / 秒戴假胡子
+  inspect:    [3, 4, 6, 2],
+  aha:        [3, 4, 5, 7],
+  clues:      [0, 3, 4, 2],
+  pipe:       [4, 1, 2, 7],
+  disguise:   [2, 4, 6, 7],
+
+  // musician — 吉他弹飞音 / 耳机摇摆魂 / 电吉他召唤 / 飙高音震云 / 节奏摇摇乐
+  strum:      [4, 5, 2, 7],
+  bass:       [3, 1, 4, 7],
+  solo:       [3, 4, 5, 7],
+  mic:        [2, 5, 6, 7],
+  headbang:   [0, 3, 5, 2],
+
+  // firefighter — 水炮变彩虹 / 头盔迪斯科 / 浓烟里吃面 / 云梯摘星星 / 泡沫堆雪人
+  hose:       [3, 4, 5, 7],
+  siren:      [2, 5, 1, 7],
+  victory:    [6, 3, 1, 7],
+  ladder:     [4, 5, 7, 2],
+  extinguish: [3, 4, 6, 0],
+
+  // teacher — 头顶巨灯泡 / 书页变纸鹤 / 暴风贴红花 / 粉笔神射手 / 推镜发圣光
+  lecture:    [2, 3, 5, 7],
+  books:      [3, 4, 5, 7],
+  goldstar:   [4, 5, 7, 2],
+  chalk:      [3, 4, 6, 7],
+  glasses:    [0, 1, 4, 5],
+
+  // gardener — 浇水长巨花 / 修剪变小鸭 / 蝴蝶偷草帽 / 拔出巨萝卜 / 洒水造彩虹
+  bloom:      [3, 4, 5, 7],
+  prune:      [3, 5, 2, 7],
+  butterfly:  [0, 6, 2, 1],
+  carrot:     [4, 6, 5, 7],
+  rainbow:    [3, 1, 5, 7],
+
+  // photographer — 闪光变墨镜 / 蹲姿找机位 / 看片冒星星 / 连拍飘胶卷 / 比耶自拍光
+  flash:      [3, 5, 6, 7],
+  focus:      [2, 3, 4, 5],
+  review:     [4, 1, 2, 7],
+  burst:      [3, 4, 5, 7],
+  selfie:     [0, 2, 5, 7],
+
+  // courier — 风火轮送达 / 扫码出烟花 / 五星好评雨 / 杂技顶高箱 / 按铃叫醒猫
+  dash:       [4, 5, 7, 2],
+  scan:       [3, 5, 7, 2],
+  fivestar:   [2, 5, 1, 7],
+  stack:      [4, 6, 5, 7],
+  horn:       [0, 3, 6, 2],
+
+  // wizard — 星阵召彩虹 / 魔球变泡泡 / 帽尖放烟花 / 失手变青蛙 / 扫帚慢悠飞
+  cast:       [3, 4, 5, 7],
+  orb:        [3, 1, 5, 2],
+  meteor:     [4, 5, 7, 2],
+  frog:       [4, 6, 1, 2],
+  broom:      [0, 2, 5, 7],
+
+  // athlete — 指尖转火球 / 弹跳摘云朵 / 捧杯下彩带 / 慢动作暴扣 / 爆气变太阳
+  dribble:    [3, 4, 5, 7],
+  warmup:     [2, 4, 5, 7],
+  trophy:     [5, 1, 7, 2],
+  dunk:       [4, 5, 6, 7],
+  flex:       [0, 4, 5, 7],
+
+  // pilot — 墨镜反星光 / 纸飞机冲天 / 塔台报天气 / 云海兜个风 / 稳如老机长
+  salute:     [2, 4, 5, 7],
+  takeoff:    [3, 4, 5, 7],
+  radio:      [3, 2, 1, 7],
+  barrel:     [4, 5, 6, 7],
+  turbulence: [0, 6, 4, 7],
+
+  // mechanic — 扳手拧星星 / 齿轮奏交响 / 一敲就修好 / 电钻雕爱心 / 机油画腮红
+  wrench:     [3, 4, 5, 7],
+  gears:      [3, 5, 2, 7],
+  greenlight: [4, 6, 5, 7],
+  drill:      [3, 4, 1, 7],
+  oil:        [0, 6, 2, 7],
+
+  // baker — 堆出三层塔 / 打发云朵霜 / 面包香起飞 / 甩饼飞上天 / 糖粉变雪人
+  frosting:   [3, 4, 5, 7],
+  whisk:      [3, 5, 2, 7],
+  fresh:      [5, 1, 2, 7],
+  dough:      [4, 5, 6, 7],
+  sugar:      [0, 3, 6, 2],
+
+  // ninja — 手里剑折纸 / 烟雾遁喝茶 / 影分身猜拳 / 替身变萌桩 / 火球烤红薯
+  shuriken:   [3, 4, 5, 7],
+  smoke:      [4, 1, 2, 0],
+  shadowstep: [4, 5, 2, 7],
+  log:        [3, 6, 2, 7],
+  fireball:   [4, 5, 1, 7],
+});
+
+function getStoryboardBeatIndex(prog) {
+  for (let i = 0; i < STORYBOARD_BEATS.length - 1; i++) {
+    if (prog < STORYBOARD_BEATS[i]) return i;
+  }
+  return STORYBOARD_BEATS.length - 1;
+}
 
 /**
  * Map a 60fps evaluated clip/idle pose onto one of the 8 illustrated manga sprite frames (`0..7`):
  *   0: idle_neutral  | 1: idle_blink   | 2: talk_smile  | 3: work_focus
  *   4: action_windup | 5: action_peak  | 6: shock_panic | 7: celebrate_star
  *
- * Uses each clip's rich multi-act expression, vibe, prop, jump, and FX signals plus
- * brisk rhythmic frame alternation on high-energy beats so all 5 clips per role feel
- * distinctly choreographed, expressive, and genuinely alive!
+ * Uses deliberate 4-beat anime storyboard timing (`~1.25s–1.57s` hold per expressive pose,
+ * crisp `0.16s` natural idle eye-blinks) with ZERO rapid frame flickering or strobing.
  */
 export function selectMangaFrameForPose(pose, timeSec = 0, clipId = "", clipProgress = 0) {
   const p = pose || DEFAULT_POSE;
   const t = Number.isFinite(timeSec) ? timeSec : 0;
 
-  // Natural living idle blink cycle (single blink every 3.4s, cute double-blink every 3rd cycle).
+  // Natural living idle eye-blink (calm neutral hold with a crisp 160ms blink every 3.4s).
   if (p.isIdle || !clipId || clipId === "idle") {
     const cycle = ((t % 3.4) + 3.4) % 3.4;
-    const cycleIdx = Math.floor(Math.max(0, t) / 3.4);
-    if (cycle < 0.145) return 1;
-    if (cycleIdx % 3 === 2 && cycle > 0.25 && cycle < 0.37) return 1;
+    if (cycle >= 2.18 && cycle < 2.34) return 1;
     return 0;
   }
 
-  const expr = p.expr || "calm";
-  const vibe = p.vibe || "";
-  const vibeAmp = Number.isFinite(p.vibeAmp) ? p.vibeAmp : 0;
-  const fx = (p.fxIntensity || 0) > 0.3 ? (p.fx || "") : "";
-  const fx2 = (p.fx2Intensity || 0) > 0.3 ? (p.fx2 || "") : "";
   const prog = clamp(Number.isFinite(clipProgress) ? clipProgress : 0, 0, 1);
 
-  // Gentle settle into neutral at the very tail of a clip.
-  if (prog >= 0.95) return 0;
-
-  // 1. Sleepy / eyes closed / deep serene blink
-  if ((p.eyeOpen !== undefined && p.eyeOpen < 0.35) || expr === "sleepy") {
-    return 1;
+  // Primary path: deliberate 4-beat anime storyboard for all 100 role clips (zero flickering).
+  if (Object.prototype.hasOwnProperty.call(CLIP_STORYBOARDS, clipId)) {
+    const board = CLIP_STORYBOARDS[clipId];
+    return board[getStoryboardBeatIndex(prog)];
   }
 
-  // 2. Comic shock / panic / cry / dizzy / soul-out
+  // Flicker-free deterministic fallback for custom/synthetic clip identifiers.
+  const expr = p.expr || "calm";
+  const fx = (p.fxIntensity || 0) > 0.3 ? (p.fx || "") : "";
+  const fx2 = (p.fx2Intensity || 0) > 0.3 ? (p.fx2 || "") : "";
+
+  if ((p.eyeOpen !== undefined && p.eyeOpen < 0.35) || expr === "sleepy" || expr === "bliss") {
+    return 1;
+  }
   if (
     expr === "shock" ||
     expr === "cry" ||
     expr === "dizzy" ||
     PANIC_FX_SET.has(fx) ||
-    PANIC_FX_SET.has(fx2) ||
-    (expr === "sweat" && (vibe === "shake" || vibe === "sprint" || fx === "exclaim" || fx2 === "exclaim"))
+    PANIC_FX_SET.has(fx2)
   ) {
-    if (vibeAmp >= 0.65 && (vibe === "shake" || vibe === "sprint")) {
-      return Math.floor(t * 6.5) % 2 === 0 ? 6 : 4;
-    }
     return 6;
   }
-
-  // 3. Celebration / starry / hearts / wink / triumphant finale
   if (
     expr === "starry" ||
     expr === "heart" ||
     expr === "wink" ||
     CELEBRATE_FX_SET.has(fx) ||
-    CELEBRATE_FX_SET.has(fx2) ||
-    (expr === "bliss" && ((p.y ?? 0) < -1.5 || vibeAmp >= 0.45 || fx === "hearts" || fx2 === "hearts"))
+    CELEBRATE_FX_SET.has(fx2)
   ) {
-    if (vibeAmp >= 0.65 && (vibe === "hop" || vibe === "bounce" || vibe === "wave")) {
-      return Math.floor(t * 4.5) % 2 === 0 ? 7 : 2;
-    }
     return 7;
   }
-
-  // 4. Calm bliss (eyes gently closed savoring coffee/aroma/music)
-  if (expr === "bliss") {
-    return 1;
-  }
-
-  // 5. Signature profession gag peak (high energy, leap, fierce focus, explosive FX)
   if (
     expr === "angry" ||
     expr === "glint" ||
     (p.y ?? 0) < -3.2 ||
-    vibe === "chop" ||
-    vibe === "strum" ||
-    vibe === "sprint" ||
     PEAK_FX_SET.has(fx) ||
-    PEAK_FX_SET.has(fx2) ||
-    (vibeAmp >= 0.85 && prog > 0.22 && prog < 0.82)
+    PEAK_FX_SET.has(fx2)
   ) {
-    if (vibeAmp >= 0.55) {
-      return Math.floor(t * 6.0) % 2 === 0 ? 5 : 4;
-    }
     return 5;
   }
-
-  // 6. Focused work with prop (typing, deadpan focus, steady craft)
-  if (vibe === "type" || expr === "deadpan" || expr === "sweat") {
-    if (vibe === "type" && vibeAmp >= 0.5) {
-      return Math.floor(t * 5.8) % 2 === 0 ? 3 : 4;
-    }
+  if (expr === "deadpan" || expr === "sweat" || p.vibe === "type") {
     return 3;
   }
-
-  // 7. Energetic / mischievous windup & playful motion
-  if (
-    expr === "smug" ||
-    vibe === "stir" ||
-    vibe === "bounce" ||
-    vibe === "hop" ||
-    vibe === "wave" ||
-    Math.abs(p.lean ?? 0) > 6.5 ||
-    Math.abs(p.yaw ?? 0) > 0.5
-  ) {
-    if (vibeAmp >= 0.5 && (vibe === "stir" || vibe === "bounce" || vibe === "hop")) {
-      return Math.floor(t * 5.0) % 2 === 0 ? 4 : 3;
-    }
+  if (expr === "smug") {
     return 4;
   }
-
-  // 8. Cheerful smile / talking
   if (expr === "happy" || (p.mouthOpen ?? 0) > 0.22) {
     return 2;
   }
-
-  // 9. Active prop in hand mid-clip -> focused work pose
   if ((p.propOpacity ?? 0) > 0.45 && prog > 0.04 && prog < 0.88) {
     return 3;
   }
-
   return 0;
 }
 
@@ -595,17 +714,17 @@ function drawMangaHeart(ctx, x, y, r, fill, lw) {
 }
 
 /**
- * Draw crisp espresso-ink-outlined manga comic FX overlays around the avatar margins
- * (keeping the character's face clean and unobstructed!).
+ * Draw tasteful, smooth, margin-anchored manga comic FX overlays around the avatar corners
+ * (keeping the character's face clean and unobstructed; zero high-frequency strobe or shadowBlur).
  * Covers all 30 clip FX names across the 20 professions.
  */
 export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec, hex = "#3878fb", theme = "light") {
   if (!fxName || intensity <= 0.04) return;
   const u = size / 64; // 1 logical unit in 64-space -> scaled crisply to backing pixels
-  const lw = Math.max(1.0, u * 0.95);
-  const alpha = clamp(intensity, 0, 1);
-  const ox = clamp((fxX || 0) * 0.45, -10, 10) * u;
-  const oy = clamp((fxY || 0) * 0.45, -10, 10) * u;
+  const lw = Math.max(0.9, u * 0.85);
+  const alpha = clamp(intensity, 0, 1) * 0.88;
+  const ox = clamp((fxX || 0) * 0.12, -2.5, 2.5) * u;
+  const oy = clamp((fxY || 0) * 0.12, -2.5, 2.5) * u;
   const t = Number.isFinite(timeSec) ? timeSec : 0;
 
   ctx.save();
@@ -615,91 +734,94 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
   switch (fxName) {
     case "sparkles": {
-      const p1 = 0.82 + 0.24 * Math.sin(t * 7.2);
-      const p2 = 0.82 + 0.24 * Math.cos(t * 6.4 + 1.1);
-      drawFourPointSparkle(ctx, 11 * u + ox * 0.3, 12 * u + oy * 0.3, 5.4 * u * p1, 1.7 * u * p1, "#ffd95e", MANGA_INK, lw);
-      drawFourPointSparkle(ctx, 53 * u + ox * 0.3, 14 * u + oy * 0.3, 4.6 * u * p2, 1.5 * u * p2, "#fff7df", MANGA_INK, lw * 0.9);
-      drawFourPointSparkle(ctx, 51 * u, 44 * u, 3.2 * u * p1, 1.1 * u * p1, "#ffd95e", MANGA_INK, lw * 0.8);
+      const p1 = 0.88 + 0.14 * Math.sin(t * 2.6);
+      const p2 = 0.88 + 0.14 * Math.cos(t * 2.3 + 1.1);
+      drawFourPointSparkle(ctx, 10.5 * u + ox * 0.2, 11.5 * u + oy * 0.2, 4.3 * u * p1, 1.4 * u * p1, "#ffd95e", MANGA_INK, lw * 0.9);
+      drawFourPointSparkle(ctx, 53.5 * u + ox * 0.2, 13.5 * u + oy * 0.2, 3.8 * u * p2, 1.2 * u * p2, "#fff7df", MANGA_INK, lw * 0.85);
+      drawFourPointSparkle(ctx, 52.5 * u, 46 * u, 2.6 * u * p1, 0.9 * u * p1, "#ffd95e", MANGA_INK, lw * 0.75);
       break;
     }
 
     case "stars": {
-      for (let i = 0; i < 3; i++) {
-        const ang = t * 4.2 + (i * TWO_PI) / 3;
-        const sx = 32 * u + Math.cos(ang) * 21 * u + ox * 0.25;
-        const sy = 11.5 * u + Math.sin(ang) * 4.8 * u + oy * 0.25;
-        const r = (3.8 + (i % 2) * 0.9) * u;
-        drawFivePointStar(ctx, sx, sy, r, r * 0.46, t * 2.4 + i, i === 1 ? "#fff4c2" : "#ffd54f", MANGA_INK, lw * 0.9);
+      const spots = [
+        { x: 10.5, y: 12.5, r: 3.6, col: "#ffd54f", ph: 0 },
+        { x: 53.5, y: 13.5, r: 3.3, col: "#fff4c2", ph: 2.1 },
+        { x: 52.5, y: 46.5, r: 2.6, col: "#ffd54f", ph: 4.2 },
+      ];
+      for (let i = 0; i < spots.length; i++) {
+        const sp = spots[i];
+        const pulse = 0.88 + 0.14 * Math.sin(t * 2.4 + sp.ph);
+        const bobY = Math.sin(t * 1.8 + sp.ph) * 1.1 * u;
+        const r = sp.r * u * pulse;
+        drawFivePointStar(ctx, sp.x * u + ox * 0.15, sp.y * u + bobY + oy * 0.15, r, r * 0.46, t * 0.9 + i, sp.col, MANGA_INK, lw * 0.85);
       }
       break;
     }
 
     case "hearts": {
       for (let i = 0; i < 3; i++) {
-        const phase = (t * 0.9 + i * 0.33) % 1;
-        const side = i === 1 ? 52 : i === 0 ? 11 : 46;
-        const hx = side * u + Math.sin(t * 4.5 + i * 2) * 2.4 * u + ox * 0.2;
-        const hy = (24 - phase * 16) * u + oy * 0.2;
+        const phase = (t * 0.45 + i * 0.33) % 1;
+        const side = i === 1 ? 53.5 : i === 0 ? 10 : 51;
+        const hx = side * u + Math.sin(t * 2.0 + i * 2) * 1.3 * u + ox * 0.15;
+        const hy = (24 - phase * 14) * u + oy * 0.15;
         ctx.globalAlpha = alpha * Math.sin(phase * Math.PI);
-        drawMangaHeart(ctx, hx, hy, (3.4 + (i === 0 ? 0.7 : 0)) * u, i === 1 ? "#ff85b3" : "#ff4d84", lw * 0.85);
+        drawMangaHeart(ctx, hx, hy, (2.9 + (i === 0 ? 0.5 : 0)) * u, i === 1 ? "#ff85b3" : "#ff4d84", lw * 0.8);
       }
       break;
     }
 
     case "sweat": {
-      const drop = ((t * 1.45) % 1);
-      const dx = 51.5 * u + ox * 0.15;
-      const dy = (14.5 + drop * 6.5) * u + oy * 0.15;
+      const drop = (t * 0.62) % 1;
+      const dx = 53 * u + ox * 0.12;
+      const dy = (13.5 + drop * 4.5) * u + oy * 0.12;
       ctx.globalAlpha = alpha * (1 - drop * 0.25);
       ctx.beginPath();
-      ctx.moveTo(dx, dy - 5.2 * u);
-      ctx.quadraticCurveTo(dx + 4.0 * u, dy + 0.8 * u, dx, dy + 4.0 * u);
-      ctx.quadraticCurveTo(dx - 4.0 * u, dy + 0.8 * u, dx, dy - 5.2 * u);
+      ctx.moveTo(dx, dy - 4.4 * u);
+      ctx.quadraticCurveTo(dx + 3.4 * u, dy + 0.7 * u, dx, dy + 3.4 * u);
+      ctx.quadraticCurveTo(dx - 3.4 * u, dy + 0.7 * u, dx, dy - 4.4 * u);
       ctx.closePath();
       ctx.fillStyle = "#79d8ff";
       ctx.fill();
       ctx.strokeStyle = MANGA_INK;
-      ctx.lineWidth = lw;
+      ctx.lineWidth = lw * 0.9;
       ctx.stroke();
       ctx.fillStyle = "#ffffff";
       ctx.beginPath();
-      ctx.arc(dx - 1.1 * u, dy + 0.4 * u, 1.0 * u, 0, TWO_PI);
+      ctx.arc(dx - 0.9 * u, dy + 0.35 * u, 0.85 * u, 0, TWO_PI);
       ctx.fill();
       break;
     }
 
     case "exclaim": {
-      const pop = 0.9 + 0.14 * Math.sin(t * 16);
-      const cx = 52 * u + ox * 0.2;
-      const cy = 14 * u + oy * 0.2;
+      const pop = 0.95 + 0.05 * Math.sin(t * 3.0);
+      const cx = 53 * u + ox * 0.15;
+      const cy = 13 * u + oy * 0.15;
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(0.14);
-      ctx.scale(pop, pop);
-      // Impact spikes
+      ctx.rotate(0.12);
+      ctx.scale(pop * 0.86, pop * 0.86);
       ctx.strokeStyle = "#ffd644";
-      ctx.lineWidth = lw * 1.15;
+      ctx.lineWidth = lw * 1.05;
       for (let i = 0; i < 3; i++) {
         const a = -0.9 + i * 0.65;
         ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * 5.2 * u, Math.sin(a) * 5.2 * u);
-        ctx.lineTo(Math.cos(a) * 8.2 * u, Math.sin(a) * 8.2 * u);
+        ctx.moveTo(Math.cos(a) * 5.0 * u, Math.sin(a) * 5.0 * u);
+        ctx.lineTo(Math.cos(a) * 7.6 * u, Math.sin(a) * 7.6 * u);
         ctx.stroke();
       }
-      // Bold ! bar
       ctx.fillStyle = "#ff4b55";
       ctx.strokeStyle = MANGA_INK;
       ctx.lineWidth = lw;
       ctx.beginPath();
-      ctx.moveTo(-2.1 * u, -6.5 * u);
-      ctx.lineTo(2.1 * u, -6.5 * u);
-      ctx.lineTo(1.2 * u, 1.5 * u);
-      ctx.lineTo(-1.2 * u, 1.5 * u);
+      ctx.moveTo(-2.0 * u, -6.0 * u);
+      ctx.lineTo(2.0 * u, -6.0 * u);
+      ctx.lineTo(1.1 * u, 1.3 * u);
+      ctx.lineTo(-1.1 * u, 1.3 * u);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(0, 4.5 * u, 1.7 * u, 0, TWO_PI);
+      ctx.arc(0, 4.2 * u, 1.55 * u, 0, TWO_PI);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
@@ -707,14 +829,14 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
     }
 
     case "question": {
-      const tilt = Math.sin(t * 6) * 0.14;
+      const tilt = Math.sin(t * 2.2) * 0.08;
       ctx.save();
-      ctx.translate(51.5 * u + ox * 0.2, 14 * u + oy * 0.2);
+      ctx.translate(53 * u + ox * 0.15, 13 * u + oy * 0.15);
       ctx.rotate(tilt);
-      ctx.font = `900 ${Math.round(14 * u)}px system-ui, -apple-system, sans-serif`;
+      ctx.font = `900 ${Math.round(12.5 * u)}px system-ui, -apple-system, sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.lineWidth = lw * 2.1;
+      ctx.lineWidth = lw * 1.9;
       ctx.strokeStyle = MANGA_INK;
       ctx.strokeText("?", 0, 0);
       ctx.fillStyle = "#ffbe3d";
@@ -725,30 +847,27 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
     case "fire": {
       const flames = [
-        { x: 10 * u, y: 58 * u, s: 1.0, ph: 0 },
-        { x: 54 * u, y: 58 * u, s: 1.15, ph: 1.8 },
-        { x: 46 * u, y: 60 * u, s: 0.8, ph: 3.1 },
+        { x: 9 * u, y: 59 * u, s: 0.85, ph: 0 },
+        { x: 55 * u, y: 59 * u, s: 0.92, ph: 1.8 },
       ];
       for (const fl of flames) {
-        const flick = Math.sin(t * 18 + fl.ph) * 2.2 * u;
-        const h = (13.5 * fl.s + Math.cos(t * 14 + fl.ph) * 2.0) * u;
-        const w = 6.2 * fl.s * u;
-        // Outer vermilion flame
+        const flick = Math.sin(t * 3.6 + fl.ph) * 1.1 * u;
+        const h = (10.5 * fl.s + Math.cos(t * 3.0 + fl.ph) * 1.0) * u;
+        const w = 5.0 * fl.s * u;
         ctx.beginPath();
         ctx.moveTo(fl.x - w, fl.y);
         ctx.quadraticCurveTo(fl.x - w * 0.9, fl.y - h * 0.65, fl.x + flick, fl.y - h);
         ctx.quadraticCurveTo(fl.x + w * 0.9, fl.y - h * 0.65, fl.x + w, fl.y);
         ctx.closePath();
-        ctx.fillStyle = "#ff5a1f";
+        ctx.fillStyle = "#ff6830";
         ctx.fill();
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw;
+        ctx.lineWidth = lw * 0.9;
         ctx.stroke();
-        // Warm yellow inner tongue
         ctx.beginPath();
-        ctx.moveTo(fl.x - w * 0.48, fl.y);
-        ctx.quadraticCurveTo(fl.x - w * 0.35, fl.y - h * 0.42, fl.x + flick * 0.5, fl.y - h * 0.62);
-        ctx.quadraticCurveTo(fl.x + w * 0.35, fl.y - h * 0.42, fl.x + w * 0.48, fl.y);
+        ctx.moveTo(fl.x - w * 0.45, fl.y);
+        ctx.quadraticCurveTo(fl.x - w * 0.32, fl.y - h * 0.42, fl.x + flick * 0.5, fl.y - h * 0.6);
+        ctx.quadraticCurveTo(fl.x + w * 0.32, fl.y - h * 0.42, fl.x + w * 0.45, fl.y);
         ctx.closePath();
         ctx.fillStyle = "#ffd644";
         ctx.fill();
@@ -758,16 +877,16 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
     case "steam": {
       ctx.strokeStyle = theme === "ink-dark" ? "#fff6e6" : "#ffffff";
-      ctx.lineWidth = lw * 1.45;
+      ctx.lineWidth = lw * 1.35;
       for (let i = 0; i < 3; i++) {
-        const ph = (t * 0.85 + i * 0.33) % 1;
-        const sx = (45 + i * 5) * u + ox * 0.2;
-        const sy = (30 - ph * 18) * u + oy * 0.2;
-        const wave = Math.sin(ph * TWO_PI + i) * 2.4 * u;
-        ctx.globalAlpha = alpha * Math.sin(ph * Math.PI) * 0.9;
+        const ph = (t * 0.52 + i * 0.33) % 1;
+        const sx = (48 + i * 3.8) * u + ox * 0.12;
+        const sy = (28 - ph * 15) * u + oy * 0.12;
+        const wave = Math.sin(ph * TWO_PI + i) * 1.7 * u;
+        ctx.globalAlpha = alpha * Math.sin(ph * Math.PI) * 0.85;
         ctx.beginPath();
-        ctx.moveTo(sx, sy + 5 * u);
-        ctx.quadraticCurveTo(sx + wave, sy + 1 * u, sx - wave * 0.6, sy - 4 * u);
+        ctx.moveTo(sx, sy + 4.5 * u);
+        ctx.quadraticCurveTo(sx + wave, sy + 1 * u, sx - wave * 0.6, sy - 3.5 * u);
         ctx.stroke();
       }
       break;
@@ -777,15 +896,15 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
     case "foam": {
       const fill = fxName === "foam" ? "#eef8ff" : "#f2efe9";
       for (let i = 0; i < 4; i++) {
-        const ph = (t * 0.95 + i * 0.25) % 1;
-        const side = i % 2 === 0 ? 11 + i * 3 : 53 - i * 2;
-        const px = side * u + Math.sin(ph * Math.PI + i) * 3 * u;
-        const py = (48 - ph * 22) * u;
-        const rad = (2.8 + ph * 3.6) * u;
-        ctx.globalAlpha = alpha * (1 - ph) * 0.92;
+        const ph = (t * 0.52 + i * 0.25) % 1;
+        const side = i % 2 === 0 ? 8.5 + i * 1.2 : 55.5 - i * 1.2;
+        const px = side * u + Math.sin(ph * Math.PI + i) * 1.8 * u;
+        const py = (49 - ph * 19) * u;
+        const rad = (2.3 + ph * 2.6) * u;
+        ctx.globalAlpha = alpha * (1 - ph) * 0.82;
         ctx.fillStyle = fill;
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 0.85;
+        ctx.lineWidth = lw * 0.8;
         ctx.beginPath();
         ctx.arc(px, py, rad, 0, TWO_PI);
         ctx.fill();
@@ -796,19 +915,20 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
     case "confetti": {
       const palette = ["#ff4d7d", "#ffd23f", "#3bd189", "#48a6ff", "#b06eff"];
-      for (let i = 0; i < 8; i++) {
-        const ph = (t * 0.85 + i * 0.13) % 1;
-        const cx = ((i * 19 + 7) % 54 + 5) * u + Math.sin(t * 5 + i) * 3 * u;
-        const cy = (4 + ph * 52) * u;
+      const marginX = [7, 11, 14, 50, 53, 57];
+      for (let i = 0; i < marginX.length; i++) {
+        const ph = (t * 0.44 + i * 0.17) % 1;
+        const cx = marginX[i] * u + Math.sin(t * 2.1 + i) * 1.8 * u;
+        const cy = (6 + ph * 48) * u;
         ctx.save();
         ctx.translate(cx, cy);
-        ctx.rotate(t * 6 + i * 1.1);
+        ctx.rotate(t * 1.8 + i * 1.1);
         ctx.globalAlpha = alpha * Math.sin(ph * Math.PI);
         ctx.fillStyle = palette[i % palette.length];
-        ctx.fillRect(-2.1 * u, -1.1 * u, 4.2 * u, 2.2 * u);
+        ctx.fillRect(-1.8 * u, -0.95 * u, 3.6 * u, 1.9 * u);
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 0.55;
-        ctx.strokeRect(-2.1 * u, -1.1 * u, 4.2 * u, 2.2 * u);
+        ctx.lineWidth = lw * 0.5;
+        ctx.strokeRect(-1.8 * u, -0.95 * u, 3.6 * u, 1.9 * u);
         ctx.restore();
       }
       break;
@@ -816,20 +936,20 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
     case "zzz": {
       const letters = ["Z", "z", "z"];
-      ctx.font = `900 ${Math.round(9.5 * u)}px system-ui, -apple-system, sans-serif`;
+      ctx.font = `900 ${Math.round(8.8 * u)}px system-ui, -apple-system, sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       for (let i = 0; i < 3; i++) {
-        const ph = (t * 0.55 + i * 0.33) % 1;
-        const zx = (45 + ph * 11) * u;
-        const zy = (24 - ph * 17) * u;
-        const sc = 0.72 + ph * 0.45;
+        const ph = (t * 0.42 + i * 0.33) % 1;
+        const zx = (47 + ph * 9) * u;
+        const zy = (23 - ph * 15) * u;
+        const sc = 0.72 + ph * 0.36;
         ctx.save();
         ctx.translate(zx, zy);
         ctx.scale(sc, sc);
         ctx.globalAlpha = alpha * Math.sin(ph * Math.PI);
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 1.8;
+        ctx.lineWidth = lw * 1.7;
         ctx.strokeText(letters[i], 0, 0);
         ctx.fillStyle = "#b8d6ff";
         ctx.fillText(letters[i], 0, 0);
@@ -842,83 +962,82 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
     case "musicbars": {
       const symbols = ["♪", "♫", "♪"];
       const cols = ["#ff5c93", "#40c9ff", "#ffd23f"];
-      ctx.font = `800 ${Math.round(11 * u)}px system-ui, -apple-system, sans-serif`;
+      ctx.font = `800 ${Math.round(10 * u)}px system-ui, -apple-system, sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       for (let i = 0; i < 3; i++) {
-        const ph = (t * 0.9 + i * 0.33) % 1;
-        const nx = (i === 1 ? 53 : i === 0 ? 11 : 49) * u + Math.sin(t * 5 + i) * 2.2 * u;
-        const ny = (26 - ph * 17) * u;
+        const ph = (t * 0.5 + i * 0.33) % 1;
+        const nx = (i === 1 ? 54 : i === 0 ? 10 : 51) * u + Math.sin(t * 2.2 + i) * 1.5 * u;
+        const ny = (25 - ph * 15) * u;
         ctx.globalAlpha = alpha * Math.sin(ph * Math.PI);
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 1.8;
+        ctx.lineWidth = lw * 1.7;
         ctx.strokeText(symbols[i], nx, ny);
         ctx.fillStyle = cols[i];
         ctx.fillText(symbols[i], nx, ny);
       }
       if (fxName === "musicbars") {
-        ctx.globalAlpha = alpha * 0.92;
+        ctx.globalAlpha = alpha * 0.85;
         for (let b = 0; b < 4; b++) {
-          const bh = (3.5 + Math.abs(Math.sin(t * 10 + b * 1.3)) * 7.5) * u;
-          const bx = (6 + b * 3.4) * u;
+          const bh = (2.8 + (0.5 + 0.5 * Math.sin(t * 3.4 + b * 1.2)) * 5.2) * u;
+          const bx = (5.5 + b * 3.0) * u;
           ctx.fillStyle = cols[b % cols.length];
-          ctx.fillRect(bx, 58 * u - bh, 2.4 * u, bh);
+          ctx.fillRect(bx, 58.5 * u - bh, 2.1 * u, bh);
           ctx.strokeStyle = MANGA_INK;
-          ctx.lineWidth = lw * 0.6;
-          ctx.strokeRect(bx, 58 * u - bh, 2.4 * u, bh);
+          ctx.lineWidth = lw * 0.55;
+          ctx.strokeRect(bx, 58.5 * u - bh, 2.1 * u, bh);
         }
       }
       break;
     }
 
     case "lightbulb": {
-      const bx = 51 * u;
-      const by = 13 * u;
-      const pulse = 0.92 + 0.12 * Math.sin(t * 10);
+      const bx = 53 * u;
+      const by = 12 * u;
+      const pulse = 0.95 + 0.05 * Math.sin(t * 2.8);
       ctx.save();
       ctx.translate(bx, by);
-      ctx.scale(pulse, pulse);
-      // Warm rays
+      ctx.scale(pulse * 0.88, pulse * 0.88);
       ctx.strokeStyle = "#ffd644";
-      ctx.lineWidth = lw * 1.1;
+      ctx.lineWidth = lw * 1.05;
       for (let i = 0; i < 6; i++) {
         const a = -Math.PI + (i * Math.PI) / 5;
         ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * 5.8 * u, Math.sin(a) * 5.8 * u);
-        ctx.lineTo(Math.cos(a) * 8.6 * u, Math.sin(a) * 8.6 * u);
+        ctx.moveTo(Math.cos(a) * 5.4 * u, Math.sin(a) * 5.4 * u);
+        ctx.lineTo(Math.cos(a) * 7.8 * u, Math.sin(a) * 7.8 * u);
         ctx.stroke();
       }
       ctx.fillStyle = "#ffe66d";
       ctx.strokeStyle = MANGA_INK;
       ctx.lineWidth = lw;
       ctx.beginPath();
-      ctx.arc(0, -1 * u, 4.4 * u, 0, TWO_PI);
+      ctx.arc(0, -1 * u, 4.0 * u, 0, TWO_PI);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = "#c8cedc";
-      ctx.fillRect(-2.1 * u, 3.0 * u, 4.2 * u, 2.6 * u);
-      ctx.strokeRect(-2.1 * u, 3.0 * u, 4.2 * u, 2.6 * u);
+      ctx.fillRect(-1.9 * u, 2.7 * u, 3.8 * u, 2.3 * u);
+      ctx.strokeRect(-1.9 * u, 2.7 * u, 3.8 * u, 2.3 * u);
       ctx.restore();
       break;
     }
 
     case "zap": {
       const bolts = [
-        [10 * u, 8 * u, 1],
-        [54 * u, 11 * u, -1],
+        [9.5 * u, 9 * u, 1],
+        [54.5 * u, 11 * u, -1],
       ];
       for (const [bx, by, dir] of bolts) {
-        const j = Math.sin(t * 28 + bx) * 1.4 * u;
+        const sway = Math.sin(t * 3.6 + bx) * 0.55 * u;
         ctx.beginPath();
-        ctx.moveTo(bx + j, by);
-        ctx.lineTo(bx - 3.5 * dir * u, by + 6 * u);
-        ctx.lineTo(bx + 1.2 * dir * u, by + 6.5 * u);
-        ctx.lineTo(bx - 2.6 * dir * u, by + 13 * u);
+        ctx.moveTo(bx + sway, by);
+        ctx.lineTo(bx - 2.8 * dir * u, by + 5.2 * u);
+        ctx.lineTo(bx + 1.0 * dir * u, by + 5.7 * u);
+        ctx.lineTo(bx - 2.1 * dir * u, by + 11 * u);
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 2.5;
+        ctx.lineWidth = lw * 2.1;
         ctx.stroke();
         ctx.strokeStyle = "#ffe44d";
-        ctx.lineWidth = lw * 1.2;
+        ctx.lineWidth = lw * 1.05;
         ctx.stroke();
       }
       break;
@@ -926,16 +1045,16 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
     case "code": {
       const tokens = ["</>", "{ }", "01"];
-      ctx.font = `800 ${Math.round(6.8 * u)}px ui-monospace, SFMono-Regular, monospace`;
+      ctx.font = `800 ${Math.round(6.4 * u)}px ui-monospace, SFMono-Regular, monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       for (let i = 0; i < 3; i++) {
-        const ph = (t * 0.95 + i * 0.33) % 1;
-        const cx = (i === 1 ? 52 : i === 0 ? 12 : 49) * u;
-        const cy = (28 - ph * 19) * u;
+        const ph = (t * 0.5 + i * 0.33) % 1;
+        const cx = (i === 1 ? 53 : i === 0 ? 11 : 50.5) * u;
+        const cy = (27 - ph * 17) * u;
         ctx.globalAlpha = alpha * Math.sin(ph * Math.PI);
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 1.7;
+        ctx.lineWidth = lw * 1.6;
         ctx.strokeText(tokens[i], cx, cy);
         ctx.fillStyle = i === 1 ? "#7effb2" : "#6ce5ff";
         ctx.fillText(tokens[i], cx, cy);
@@ -944,80 +1063,81 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
     }
 
     case "check": {
-      const cx = 52 * u;
-      const cy = 13 * u;
-      const sc = 0.92 + 0.1 * Math.sin(t * 8);
+      const cx = 53 * u;
+      const cy = 12 * u;
+      const sc = 0.96 + 0.04 * Math.sin(t * 2.6);
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.scale(sc, sc);
+      ctx.scale(sc * 0.88, sc * 0.88);
       ctx.fillStyle = "#22c55e";
       ctx.strokeStyle = MANGA_INK;
       ctx.lineWidth = lw;
       ctx.beginPath();
-      ctx.arc(0, 0, 6.2 * u, 0, TWO_PI);
+      ctx.arc(0, 0, 5.6 * u, 0, TWO_PI);
       ctx.fill();
       ctx.stroke();
       ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = lw * 1.6;
+      ctx.lineWidth = lw * 1.5;
       ctx.beginPath();
-      ctx.moveTo(-2.7 * u, 0.2 * u);
-      ctx.lineTo(-0.5 * u, 2.5 * u);
-      ctx.lineTo(3.2 * u, -2.2 * u);
+      ctx.moveTo(-2.4 * u, 0.2 * u);
+      ctx.lineTo(-0.4 * u, 2.2 * u);
+      ctx.lineTo(2.9 * u, -2.0 * u);
       ctx.stroke();
       ctx.restore();
       break;
     }
 
     case "ghost": {
-      const ph = (t * 0.7) % 1;
-      const gx = (48 + Math.sin(t * 4) * 3) * u;
-      const gy = (26 - ph * 16) * u;
-      ctx.globalAlpha = alpha * Math.sin(ph * Math.PI) * 0.92;
+      const ph = (t * 0.44) % 1;
+      const gx = (52 + Math.sin(t * 2.0) * 1.6) * u;
+      const gy = (25 - ph * 14) * u;
+      ctx.globalAlpha = alpha * Math.sin(ph * Math.PI) * 0.88;
       ctx.beginPath();
-      ctx.arc(gx, gy - 2 * u, 4.4 * u, Math.PI, 0);
-      ctx.lineTo(gx + 4.4 * u, gy + 5 * u);
-      ctx.quadraticCurveTo(gx + 2 * u, gy + 2.5 * u, gx, gy + 5 * u);
-      ctx.quadraticCurveTo(gx - 2 * u, gy + 2.5 * u, gx - 4.4 * u, gy + 5 * u);
+      ctx.arc(gx, gy - 1.8 * u, 3.8 * u, Math.PI, 0);
+      ctx.lineTo(gx + 3.8 * u, gy + 4.2 * u);
+      ctx.quadraticCurveTo(gx + 1.8 * u, gy + 2.2 * u, gx, gy + 4.2 * u);
+      ctx.quadraticCurveTo(gx - 1.8 * u, gy + 2.2 * u, gx - 3.8 * u, gy + 4.2 * u);
       ctx.closePath();
       ctx.fillStyle = "#dff6ff";
       ctx.fill();
       ctx.strokeStyle = MANGA_INK;
-      ctx.lineWidth = lw * 0.9;
+      ctx.lineWidth = lw * 0.85;
       ctx.stroke();
       ctx.fillStyle = MANGA_INK;
       ctx.beginPath();
-      ctx.arc(gx - 1.5 * u, gy - 2 * u, 0.85 * u, 0, TWO_PI);
-      ctx.arc(gx + 1.5 * u, gy - 2 * u, 0.85 * u, 0, TWO_PI);
+      ctx.arc(gx - 1.3 * u, gy - 1.8 * u, 0.75 * u, 0, TWO_PI);
+      ctx.arc(gx + 1.3 * u, gy - 1.8 * u, 0.75 * u, 0, TWO_PI);
       ctx.fill();
       break;
     }
 
     case "halo": {
-      const hy = (7.2 + Math.sin(t * 4.5) * 1.1) * u;
+      const hy = (6.6 + Math.sin(t * 2.2) * 0.65) * u;
+      ctx.globalAlpha = alpha * 0.85;
       ctx.strokeStyle = MANGA_INK;
-      ctx.lineWidth = lw * 2.4;
+      ctx.lineWidth = lw * 2.1;
       ctx.beginPath();
-      ctx.ellipse(32 * u, hy, 13 * u, 3.2 * u, 0, 0, TWO_PI);
+      ctx.ellipse(32 * u, hy, 11.5 * u, 2.6 * u, 0, 0, TWO_PI);
       ctx.stroke();
       ctx.strokeStyle = "#ffe066";
-      ctx.lineWidth = lw * 1.3;
+      ctx.lineWidth = lw * 1.15;
       ctx.beginPath();
-      ctx.ellipse(32 * u, hy, 13 * u, 3.2 * u, 0, 0, TWO_PI);
+      ctx.ellipse(32 * u, hy, 11.5 * u, 2.6 * u, 0, 0, TWO_PI);
       ctx.stroke();
       break;
     }
 
     case "aura": {
       ctx.strokeStyle = normalizeAvatarHex(hex);
-      ctx.lineWidth = lw * 1.35;
-      for (let i = 0; i < 6; i++) {
-        const ph = (t * 1.6 + i * 0.17) % 1;
-        const side = i < 3 ? 6 + i * 4.2 : 58 - (i - 3) * 4.2;
-        const ay = (58 - ph * 46) * u;
-        ctx.globalAlpha = alpha * Math.sin(ph * Math.PI) * 0.8;
+      ctx.lineWidth = lw * 1.2;
+      for (let i = 0; i < 4; i++) {
+        const ph = (t * 0.62 + i * 0.25) % 1;
+        const side = i < 2 ? 6.5 + i * 3.5 : 57.5 - (i - 2) * 3.5;
+        const ay = (56 - ph * 42) * u;
+        ctx.globalAlpha = alpha * Math.sin(ph * Math.PI) * 0.62;
         ctx.beginPath();
-        ctx.moveTo(side * u, ay + 6 * u);
-        ctx.lineTo(side * u, ay - 4 * u);
+        ctx.moveTo(side * u, ay + 5 * u);
+        ctx.lineTo(side * u, ay - 3.5 * u);
         ctx.stroke();
       }
       break;
@@ -1025,11 +1145,12 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
     case "rainbow": {
       const bands = ["#ff5c7c", "#ffb347", "#ffe45e", "#4cd97b", "#48b6ff"];
-      ctx.lineWidth = lw * 1.6;
+      ctx.globalAlpha = alpha * 0.62;
+      ctx.lineWidth = lw * 1.35;
       for (let i = 0; i < bands.length; i++) {
         ctx.strokeStyle = bands[i];
         ctx.beginPath();
-        ctx.arc(32 * u, 30 * u, (27.5 - i * 1.8) * u, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.arc(32 * u, 31 * u, (28.5 - i * 1.55) * u, Math.PI * 1.15, Math.PI * 1.85);
         ctx.stroke();
       }
       break;
@@ -1037,14 +1158,14 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 
     case "bubbles": {
       for (let i = 0; i < 4; i++) {
-        const ph = (t * 0.75 + i * 0.25) % 1;
-        const bx = (i % 2 === 0 ? 10 + i * 2 : 52 - i * 2) * u + Math.sin(t * 4 + i) * 2 * u;
-        const by = (46 - ph * 34) * u;
-        const br = (2.2 + (i % 3) * 1.1) * u;
+        const ph = (t * 0.48 + i * 0.25) % 1;
+        const bx = (i % 2 === 0 ? 9 + i * 1.5 : 55 - i * 1.5) * u + Math.sin(t * 2.0 + i) * 1.2 * u;
+        const by = (47 - ph * 32) * u;
+        const br = (2.0 + (i % 3) * 0.85) * u;
         ctx.globalAlpha = alpha * Math.sin(ph * Math.PI);
         ctx.fillStyle = "rgba(185, 236, 255, 0.55)";
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 0.8;
+        ctx.lineWidth = lw * 0.75;
         ctx.beginPath();
         ctx.arc(bx, by, br, 0, TWO_PI);
         ctx.fill();
@@ -1061,22 +1182,23 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
     case "leaves":
     case "snow": {
       const col = fxName === "petals" ? "#ffa6c8" : fxName === "leaves" ? "#56c970" : "#ffffff";
-      for (let i = 0; i < 6; i++) {
-        const ph = (t * 0.65 + i * 0.17) % 1;
-        const px = ((i * 17 + 8) % 52 + 6) * u + Math.sin(t * 3.5 + i * 1.4) * 4 * u;
-        const py = (4 + ph * 52) * u;
+      const marginX = [7.5, 12, 15, 49, 52, 56.5];
+      for (let i = 0; i < marginX.length; i++) {
+        const ph = (t * 0.42 + i * 0.17) % 1;
+        const px = marginX[i] * u + Math.sin(t * 1.9 + i * 1.4) * 2.0 * u;
+        const py = (5 + ph * 50) * u;
         ctx.save();
         ctx.translate(px, py);
-        ctx.rotate(t * 2.5 + i);
+        ctx.rotate(t * 1.3 + i);
         ctx.globalAlpha = alpha * Math.sin(ph * Math.PI);
         ctx.fillStyle = col;
         ctx.strokeStyle = MANGA_INK;
-        ctx.lineWidth = lw * 0.65;
+        ctx.lineWidth = lw * 0.6;
         ctx.beginPath();
         if (fxName === "snow") {
-          ctx.arc(0, 0, 2.0 * u, 0, TWO_PI);
+          ctx.arc(0, 0, 1.8 * u, 0, TWO_PI);
         } else {
-          ctx.ellipse(0, 0, 2.8 * u, 1.5 * u, 0, 0, TWO_PI);
+          ctx.ellipse(0, 0, 2.4 * u, 1.3 * u, 0, 0, TWO_PI);
         }
         ctx.fill();
         ctx.stroke();
@@ -1086,47 +1208,46 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
     }
 
     case "glint": {
-      const p = 0.75 + 0.35 * Math.sin(t * 11);
-      drawFourPointSparkle(ctx, 48 * u, 16 * u, 8.2 * u * p, 1.6 * u * p, "#fffdf5", MANGA_INK, lw * 0.85);
-      drawFourPointSparkle(ctx, 14 * u, 12 * u, 4.4 * u * (1.5 - p * 0.5), 1.1 * u, "#ffe57a", MANGA_INK, lw * 0.75);
+      const p = 0.84 + 0.16 * Math.sin(t * 3.0);
+      drawFourPointSparkle(ctx, 52 * u, 13 * u, 5.8 * u * p, 1.3 * u * p, "#fffdf5", MANGA_INK, lw * 0.8);
+      drawFourPointSparkle(ctx, 11 * u, 12.5 * u, 3.8 * u * (1.84 - p), 1.0 * u, "#ffe57a", MANGA_INK, lw * 0.7);
       break;
     }
 
     case "radar":
     case "soundwave": {
       ctx.strokeStyle = fxName === "radar" ? "#38e89a" : "#ff8f3f";
-      ctx.lineWidth = lw * 1.25;
+      ctx.lineWidth = lw * 1.15;
       for (let i = 0; i < 3; i++) {
-        const ph = (t * 1.25 + i * 0.33) % 1;
-        ctx.globalAlpha = alpha * (1 - ph);
+        const ph = (t * 0.65 + i * 0.33) % 1;
+        ctx.globalAlpha = alpha * (1 - ph) * 0.85;
         ctx.beginPath();
-        ctx.arc(54 * u, 20 * u, (4 + ph * 11) * u, Math.PI * 0.65, Math.PI * 1.35);
+        ctx.arc(56 * u, 18 * u, (3.5 + ph * 9) * u, Math.PI * 0.7, Math.PI * 1.3);
         ctx.stroke();
       }
       break;
     }
 
     case "laser": {
-      const flash = 0.7 + 0.3 * Math.sin(t * 24);
-      ctx.globalAlpha = alpha * flash;
-      ctx.strokeStyle = "#ff4575";
-      ctx.lineWidth = lw * 2.6;
+      const shimmer = 0.76 + 0.2 * Math.sin(t * 3.4);
+      ctx.globalAlpha = alpha * shimmer * 0.8;
+      ctx.strokeStyle = "#ff5c8a";
+      ctx.lineWidth = lw * 1.9;
       ctx.beginPath();
-      ctx.moveTo(4 * u, 16 * u);
-      ctx.lineTo(60 * u, 10 * u);
+      ctx.moveTo(8 * u, 7.5 * u);
+      ctx.lineTo(56 * u, 6.0 * u);
       ctx.stroke();
       ctx.strokeStyle = "#fff8dc";
-      ctx.lineWidth = lw * 1.0;
+      ctx.lineWidth = lw * 0.8;
       ctx.beginPath();
-      ctx.moveTo(4 * u, 16 * u);
-      ctx.lineTo(60 * u, 10 * u);
+      ctx.moveTo(8 * u, 7.5 * u);
+      ctx.lineTo(56 * u, 6.0 * u);
       ctx.stroke();
       break;
     }
 
     default: {
-      // Gentle default sparkle for any custom FX identifier.
-      drawFourPointSparkle(ctx, 52 * u, 13 * u, 4.2 * u, 1.4 * u, "#ffd95e", MANGA_INK, lw * 0.8);
+      drawFourPointSparkle(ctx, 53 * u, 12.5 * u, 3.8 * u, 1.2 * u, "#ffd95e", MANGA_INK, lw * 0.75);
       break;
     }
   }
@@ -1137,10 +1258,11 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
 /**
  * Draw one 60fps animated frame of an illustrated manga avatar onto `ctx`.
  * - Primary path: composites the theme-adaptive backdrop + rim halo, blits the pre-tinted
- *   4×2 manga anim sprite cell (`0..7`) with lively squash/stretch/tilt/vibe transforms &
- *   afterimage trails, and renders crisp manga comic FX overlays (`fx` + `fx2`).
- * - Intermediate fallback (portrait loaded, anim sheet still decoding): animates the crisp
- *   tinted portrait bust seamlessly so there is zero flash!
+ *   4×2 manga anim sprite cell (`0..7`) with silky Live2D-style breathing, gentle sway,
+ *   and a soft 180ms pose-entry settle (strictly unflipped `scaleX > 0`, zero twitching/jitter!),
+ *   plus tasteful corner-anchored manga comic FX overlays.
+ * - Intermediate fallback (portrait loaded, anim sheet still decoding): applies the same gentle
+ *   Live2D breathing/sway to the crisp tinted portrait bust so there is zero pop!
  * - Pre-load / headless Node fallback: delegates cleanly to lightweight procedural vector rendering.
  *
  * Returns the selected manga frame index (`0..7`).
@@ -1155,7 +1277,7 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   const size = Number.isFinite(options?.size) && options.size > 0 ? options.size : 64;
   const timeSec = Number.isFinite(options?.timeSec) ? options.timeSec : 0;
   const clipId = typeof options?.clipId === "string" ? options.clipId : "";
-  const clipProgress = Number.isFinite(options?.clipProgress) ? options.clipProgress : 0;
+  const clipProgress = clamp(Number.isFinite(options?.clipProgress) ? options.clipProgress : 0, 0, 1);
 
   const animSheet = getTintedMangaAnimCanvas(roleId, color);
   const animPair = animSheet ? getMangaAnimPair(roleId) : null;
@@ -1181,52 +1303,49 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   ctx.save();
   drawMangaAvatarBackdrop(ctx, size, color, normalizedTheme);
 
-  // 2. Smooth 60fps squash/stretch, breath, tilt, bounce & energetic vibe micro-motion.
+  // 2. Silky Live2D-style motion: strictly unflipped (`sx > 0`), zero vibe jitter, zero wild tilt/squash.
+  //    Uses continuous shared phase frequencies across idle and clips so state handoffs have zero pop.
   const isIdle = !!pose.isIdle || !clipId || clipId === "idle";
-  const breath = Math.sin(timeSec * 2.5);
-  const vibe = pose.vibe || "";
-  const vibeAmp = Number.isFinite(pose.vibeAmp) ? clamp(pose.vibeAmp, 0, 1.4) : 0;
+  const clipEnvelope = isIdle ? 0 : Math.min(1, clipProgress / 0.04, (1 - clipProgress) / 0.04);
+  const energy = 0.55 + 0.45 * clipEnvelope;
 
-  let vibeDx = 0;
-  let vibeDy = 0;
-  let vibeRot = 0;
-  let vibeSx = 1;
-  let vibeSy = 1;
+  // Calm breathing (`scaleY: 0.992..1.008`, `scaleX: 0.996..1.004`)
+  const breath = Math.sin(timeSec * 2.1);
+  const breathSx = 1 - breath * 0.004;
+  const breathSy = 1 + breath * 0.008;
 
-  if (!isIdle && vibeAmp > 0.02) {
-    if (vibe === "shake") {
-      vibeDx = Math.sin(timeSec * 52) * 1.9 * vibeAmp * u;
-      vibeRot = Math.cos(timeSec * 46) * 0.045 * vibeAmp;
-    } else if (vibe === "type" || vibe === "chop") {
-      vibeDy = Math.abs(Math.sin(timeSec * 26)) * -1.4 * vibeAmp * u;
-      vibeRot = Math.sin(timeSec * 26) * 0.03 * vibeAmp;
-    } else if (vibe === "bounce" || vibe === "hop" || vibe === "strum") {
-      const b = Math.abs(Math.sin(timeSec * 14));
-      vibeDy = -b * 2.6 * vibeAmp * u;
-      vibeSx = 1 + (0.5 - b) * 0.06 * vibeAmp;
-      vibeSy = 1 + (b - 0.5) * 0.07 * vibeAmp;
-    } else if (vibe === "sprint") {
-      vibeDy = Math.abs(Math.sin(timeSec * 22)) * -2.2 * vibeAmp * u;
-      vibeDx = Math.sin(timeSec * 11) * 1.5 * vibeAmp * u;
-    } else if (vibe === "stir" || vibe === "wave") {
-      vibeRot = Math.sin(timeSec * 11) * 0.06 * vibeAmp;
-      vibeDx = Math.sin(timeSec * 11) * 1.2 * vibeAmp * u;
+  // Gentle sinusoidal head/body sway (`rot <= ±0.032 rad`, `offsetX <= ±1.15px`, `offsetY <= ±1.6px`)
+  const swayPrimary = Math.sin(timeSec * 1.35);
+  const swaySecondary = Math.sin(timeSec * 0.72 + 0.9);
+  const rotRad = clamp((swayPrimary * 0.024 + swaySecondary * 0.008) * energy, -0.035, 0.035);
+  const offsetX = clamp((swayPrimary * 0.85 + swaySecondary * 0.3) * energy, -1.4, 1.4) * u;
+  const swayY = (-breath * 1.15 + Math.cos(timeSec * 1.35) * 0.45) * energy;
+
+  // Soft 180ms ease-out pose-entry settle (`1.035 -> 1.0`, zero bounce or jitter!)
+  let popScale = 1;
+  let popLiftY = 0;
+  if (!isIdle && Object.prototype.hasOwnProperty.call(CLIP_STORYBOARDS, clipId)) {
+    const beatIdx = getStoryboardBeatIndex(clipProgress);
+    const beatStart = beatIdx === 0 ? 0 : STORYBOARD_BEATS[beatIdx - 1];
+    const dt = clipProgress - beatStart;
+    if (dt >= 0 && dt < POSE_ENTRY_SETTLE_SPAN) {
+      const s = dt / POSE_ENTRY_SETTLE_SPAN;
+      const ease = beatIdx === 0
+        ? Math.sin(s * Math.PI) * (1 - s * 0.25)
+        : (1 - s) * (1 - s) * (1 - s);
+      popScale = 1 + 0.035 * ease;
+      popLiftY = -0.55 * ease;
     }
   }
 
-  const baseDx = clamp(pose.x ?? 0, -7, 7) * 0.62 * u;
-  const baseDy = clamp(pose.y ?? 0, -10.5, 4.5) * 0.56 * u;
-  const idleDy = isIdle ? breath * 0.55 * u : 0;
-  const idleRot = isIdle ? Math.sin(timeSec * 1.35) * 0.014 : 0;
-  const rotRad = clamp(((pose.lean ?? 0) * 0.48 + (pose.headTilt ?? 0) * 0.34), -13, 13) * (Math.PI / 180) + idleRot + vibeRot;
-
-  const baseScale = clamp(pose.scale ?? 1, 0.82, 1.14);
-  const sx = clamp((pose.squashX ?? 1) * baseScale * vibeSx * (isIdle ? 1 - breath * 0.008 : 1), 0.86, 1.16);
-  const sy = clamp((pose.squashY ?? 1) * baseScale * vibeSy * (isIdle ? 1 + breath * 0.016 : 1), 0.85, 1.16);
+  const offsetY = clamp(swayY + popLiftY, -2.4, 2.4) * u;
+  // Strictly positive unflipped scaleX & scaleY — NEVER mirror horizontally!
+  const sx = Math.abs(clamp(breathSx * popScale, 0.99, 1.05));
+  const sy = Math.abs(clamp(breathSy * popScale, 0.99, 1.05));
 
   const pivotX = size * 0.5;
   const pivotY = size * 0.94;
-  // Slightly inset draw box (96%) so high-energy leaps & tilts keep clean headroom inside rounded cards.
+  // Slightly inset draw box (96%) so breathing & gentle sway keep clean headroom inside rounded cards.
   const drawW = size * 0.96;
   const drawH = size * 0.96;
   const drawX = -drawW * 0.5;
@@ -1235,63 +1354,57 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   ctx.imageSmoothingEnabled = true;
   if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
 
-  const drawSpriteOnce = (offsetX, offsetY, alphaMul) => {
-    ctx.save();
-    if (alphaMul < 1) ctx.globalAlpha = alphaMul;
-    ctx.translate(pivotX + baseDx + vibeDx + offsetX, pivotY + baseDy + idleDy + vibeDy + offsetY);
-    ctx.rotate(rotRad);
-    ctx.scale(sx, sy);
+  // 3. Draw primary illustrated manga character (single clean pass, strictly unflipped)
+  ctx.save();
+  ctx.translate(pivotX + offsetX, pivotY + offsetY);
+  ctx.rotate(rotRad);
+  ctx.scale(sx, sy);
 
-    if (animSheet && animPair) {
-      const cols = animPair.cols || 4;
-      const rows = animPair.rows || 2;
-      const cw = animSheet.width / cols;
-      const ch = animSheet.height / rows;
-      const col = frameIdx % cols;
-      const row = Math.floor(frameIdx / cols) % rows;
-      ctx.drawImage(animSheet, col * cw, row * ch, cw, ch, drawX, drawY, drawW, drawH);
-    } else if (portraitBust) {
-      ctx.drawImage(portraitBust, 0, 0, portraitBust.width, portraitBust.height, drawX, drawY, drawW, drawH);
-    }
-    ctx.restore();
-  };
-
-  // 3. Speed afterimage echoes during dash/flash moments (e.g. ninja shadowstep, coder panic)
-  const afterimage = clamp(pose.afterimage ?? 0, 0, 1);
-  if (!isIdle && afterimage > 0.25) {
-    const trailDir = baseDx >= 0 ? -1 : 1;
-    drawSpriteOnce(trailDir * 5.2 * u, 1.2 * u, afterimage * 0.22);
-    drawSpriteOnce(trailDir * 2.6 * u, 0.5 * u, afterimage * 0.34);
+  if (animSheet && animPair) {
+    const cols = animPair.cols || 4;
+    const rows = animPair.rows || 2;
+    const cw = animSheet.width / cols;
+    const ch = animSheet.height / rows;
+    const col = frameIdx % cols;
+    const row = Math.floor(frameIdx / cols) % rows;
+    ctx.drawImage(animSheet, col * cw, row * ch, cw, ch, drawX, drawY, drawW, drawH);
+  } else if (portraitBust) {
+    ctx.drawImage(portraitBust, 0, 0, portraitBust.width, portraitBust.height, drawX, drawY, drawW, drawH);
   }
+  ctx.restore();
 
-  // 4. Primary illustrated manga character
-  drawSpriteOnce(0, 0, 1);
-
-  // 5. Comic petrify / gloom wash (e.g. coder:bsod 蓝屏魂飞)
+  // 4. Subtle comic gloom wash for BSOD/stun moments (smooth, face-safe)
   const petrify = clamp(pose.petrify ?? 0, 0, 1);
   if (!isIdle && petrify > 0.25) {
     ctx.save();
-    ctx.fillStyle = `rgba(52, 76, 128, ${(petrify * 0.28).toFixed(3)})`;
+    ctx.fillStyle = `rgba(52, 76, 128, ${(petrify * 0.18).toFixed(3)})`;
     ctx.fillRect(0, 0, size, size);
-    ctx.strokeStyle = `rgba(38, 48, 86, ${(petrify * 0.55).toFixed(3)})`;
-    ctx.lineWidth = Math.max(1, u * 0.85);
-    for (let i = 0; i < 6; i++) {
-      const lx = (7 + i * 10) * u;
+    ctx.strokeStyle = `rgba(38, 48, 86, ${(petrify * 0.42).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1, u * 0.8);
+    for (let i = 0; i < 5; i++) {
+      const lx = (8 + i * 12) * u;
       ctx.beginPath();
       ctx.moveTo(lx, 0);
-      ctx.lineTo(lx, (13 + (i % 2) * 5) * u);
+      ctx.lineTo(lx, (9 + (i % 2) * 3.5) * u);
       ctx.stroke();
     }
     ctx.restore();
   }
 
-  // 6. Crisp manga comic FX overlays (`fx` and `fx2`)
+  // 5. Tasteful margin-anchored manga comic FX overlays (`fx` + soft ambient `fx2`)
   if (!isIdle) {
-    if (pose.fx && (pose.fxIntensity ?? 0) > 0.04) {
-      drawMangaComicFx(ctx, pose.fx, pose.fxIntensity, pose.fxX, pose.fxY, size, timeSec, color, normalizedTheme);
+    const fxScale = clipEnvelope;
+    if (pose.fx && (pose.fxIntensity ?? 0) > 0.04 && fxScale > 0.02) {
+      drawMangaComicFx(ctx, pose.fx, pose.fxIntensity * fxScale, pose.fxX, pose.fxY, size, timeSec, color, normalizedTheme);
     }
-    if (pose.fx2 && (pose.fx2Intensity ?? 0) > 0.04) {
-      drawMangaComicFx(ctx, pose.fx2, pose.fx2Intensity, pose.fx2X, pose.fx2Y, size, timeSec, color, normalizedTheme);
+    if (
+      pose.fx2 &&
+      pose.fx2 !== pose.fx &&
+      AMBIENT_FX2_SET.has(pose.fx2) &&
+      (pose.fx2Intensity ?? 0) > 0.04 &&
+      fxScale > 0.02
+    ) {
+      drawMangaComicFx(ctx, pose.fx2, pose.fx2Intensity * fxScale * 0.55, pose.fx2X, pose.fx2Y, size, timeSec, color, normalizedTheme);
     }
   }
 

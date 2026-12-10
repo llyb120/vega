@@ -96,6 +96,8 @@ const officeStylePref = createOfficeStyleController(props.user);
 const initialStyle = normalizeOfficeStyle(props.officeStyle, null) || officeStylePref.getStyle();
 const requestedStyle = ref(initialStyle);
 const activeEngineStyle = ref(initialStyle);
+const stage25dReady = ref(typeof Image === "undefined" || initialStyle !== "25d");
+const stage25dLoadPct = ref(stage25dReady.value ? 100 : 0);
 
 const activePreset = ref("overview");
 
@@ -818,6 +820,13 @@ const engineCallbacks = {
   onViewportChange(summary) {
     void reportViewport(summary);
   },
+  onAssetLoadState(state) {
+    if (!state || activeEngineStyle.value !== "25d") return;
+    stage25dReady.value = Boolean(state.ready);
+    if (Number.isFinite(state.pct)) {
+      stage25dLoadPct.value = Math.max(0, Math.min(100, Math.round(state.pct)));
+    }
+  },
 };
 
 function cancelPendingPaint() {
@@ -865,6 +874,13 @@ async function mountOfficeEngine(targetStyle) {
   cancelPendingPaint();
   destroyEngine();
   switchingStyle.value = true;
+  if (desired === "pixel") {
+    stage25dReady.value = true;
+    stage25dLoadPct.value = 100;
+  } else if (typeof Image !== "undefined") {
+    stage25dReady.value = false;
+    stage25dLoadPct.value = 0;
+  }
 
   try {
     let factory = null;
@@ -893,6 +909,7 @@ async function mountOfficeEngine(targetStyle) {
       groupName: groupName.value,
       layoutSeed: 0,
       citizenCount: layoutCitizenCount.value,
+      initialEmployees: props.group?.employees || [],
       residentMode: residentMode.value,
       showResidents: residentMode.value !== "off",
       residents: TOWN_RESIDENTS,
@@ -915,6 +932,18 @@ async function mountOfficeEngine(targetStyle) {
     if (liveSnap) {
       engine.applySnapshot(liveSnap);
     }
+    if (resolved === "25d") {
+      const loadState = engine.getAssetLoadState?.();
+      if (loadState) {
+        stage25dReady.value = Boolean(loadState.ready);
+        if (Number.isFinite(loadState.pct)) {
+          stage25dLoadPct.value = Math.max(0, Math.min(100, Math.round(loadState.pct)));
+        }
+      } else if (typeof Image === "undefined") {
+        stage25dReady.value = true;
+        stage25dLoadPct.value = 100;
+      }
+    }
     if (selectedNpcId.value) {
       engine.setSelectedNpcId(selectedNpcId.value);
       engine.setFocusedNpcId(selectedNpcId.value);
@@ -933,6 +962,7 @@ async function mountOfficeEngine(targetStyle) {
     }
   } catch (e) {
     if (!disposed && token === mountToken) {
+      stage25dReady.value = true;
       loadError.value = e?.message || "工作室视图引擎初始化失败";
     }
   } finally {
@@ -1515,8 +1545,37 @@ defineExpose({ openNpcDrawer });
       :class="{ 'is-pixel': activeEngineStyle === 'pixel' }"
     ></canvas>
 
+    <!-- 2.5D Illustrated Studio Loading Curtain (fades out cleanly once active assets settle; HUD stays usable) -->
+    <div
+      v-if="activeEngineStyle === '25d'"
+      class="stage-25d-curtain"
+      :class="{ 'is-ready': stage25dReady }"
+      :aria-hidden="stage25dReady ? 'true' : undefined"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="curtain-card">
+        <div class="curtain-icon-wrap" aria-hidden="true">
+          <svg class="curtain-studio-svg" viewBox="0 0 48 48" fill="none">
+            <rect class="curtain-frame" x="6" y="10" width="36" height="28" rx="7" stroke="currentColor" stroke-width="2.2" />
+            <path class="curtain-roof" d="M12 29L20.5 20.5L26.5 26.5L32 21L36 25" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+            <circle class="curtain-sun" cx="31.5" cy="17" r="2.6" fill="currentColor" />
+          </svg>
+        </div>
+        <p class="curtain-title">正在布置漫画工作室…</p>
+        <p v-if="groupName" class="curtain-sub truncate">{{ groupName }}</p>
+        <div class="curtain-progress-track" aria-hidden="true">
+          <span class="curtain-progress-fill" :style="{ width: Math.max(12, stage25dLoadPct) + '%' }"></span>
+        </div>
+      </div>
+    </div>
+
     <!-- Loading / Style Switch Pill -->
-    <div v-if="(loading && !snapshot) || switchingStyle" class="stage-loading-pill" role="status">
+    <div
+      v-if="((loading && !snapshot) || switchingStyle) && !(activeEngineStyle === '25d' && !stage25dReady)"
+      class="stage-loading-pill"
+      role="status"
+    >
       <span class="spinner" aria-hidden="true"></span>
       <span>{{ switchingStyle && snapshot ? `切换至 ${OFFICE_ENGINE_STYLE_META[requestedStyle]?.shortLabel || "工作室"} 视角…` : entryLoadingText }}</span>
     </div>
@@ -1756,7 +1815,7 @@ defineExpose({ openNpcDrawer });
                 </button>
                 <button type="button" class="pop-action-row" @click="resetTownCamera">
                   <Icon name="refresh" :size="14" />
-                  <span>重置镜头与缩放</span>
+                  <span>重置镜头视角</span>
                 </button>
                 <button
                   type="button"
@@ -2022,6 +2081,105 @@ defineExpose({ openNpcDrawer });
 }
 .office-stage[data-town-theme="dark"] {
   background: #0d1321;
+}
+.office-stage[data-office-style="25d"] {
+  background: #f3efe7;
+}
+.office-stage[data-office-style="25d"][data-town-theme="dark"] {
+  background: #161b26;
+}
+
+.stage-25d-curtain {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #f3efe7;
+  color: #2d2226;
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 220ms ease-out, visibility 220ms ease-out;
+}
+.stage-25d-curtain.is-ready {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.curtain-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(260px, calc(100% - 32px));
+  padding: 22px 24px 20px;
+  border-radius: 18px;
+  border: 1px solid rgba(45, 34, 38, 0.08);
+  background: rgba(255, 253, 249, 0.78);
+  box-shadow: 0 12px 32px rgba(45, 34, 38, 0.06);
+  text-align: center;
+}
+.curtain-icon-wrap {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: rgba(40, 96, 225, 0.09);
+  color: #2860e1;
+  animation: curtainStudioFloat 2s ease-in-out infinite;
+}
+.curtain-studio-svg {
+  width: 30px;
+  height: 30px;
+}
+.curtain-title {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #2d2226;
+}
+.curtain-sub {
+  margin: 0;
+  max-width: 100%;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: rgba(45, 34, 38, 0.56);
+}
+.curtain-progress-track {
+  width: 156px;
+  height: 4px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: rgba(45, 34, 38, 0.09);
+  overflow: hidden;
+}
+.curtain-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3878fb, #60a5fa);
+  transition: width 180ms ease-out;
+}
+@keyframes curtainStudioFloat {
+  0%, 100% {
+    transform: translateY(0);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translateY(-2.5px);
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-25d-curtain {
+    transition: opacity 100ms ease-out, visibility 100ms ease-out;
+  }
+  .curtain-icon-wrap {
+    animation: none;
+  }
 }
 
 .town-overlays-layer {
@@ -2913,6 +3071,31 @@ button.urgent-pill:hover:not(:disabled) {
 }
 
 /* Harmonized Vega Starlight Dark Glass Theme (ink-dark) */
+[data-town-theme="dark"] .stage-25d-curtain {
+  background: #161b26;
+  color: #eef2ff;
+}
+[data-town-theme="dark"] .curtain-card {
+  border-color: rgba(148, 174, 240, 0.14);
+  background: rgba(24, 31, 48, 0.76);
+  box-shadow: 0 14px 36px rgba(3, 6, 16, 0.42);
+}
+[data-town-theme="dark"] .curtain-icon-wrap {
+  background: rgba(122, 162, 255, 0.14);
+  color: #7aa2ff;
+}
+[data-town-theme="dark"] .curtain-title {
+  color: #eef2ff;
+}
+[data-town-theme="dark"] .curtain-sub {
+  color: rgba(203, 213, 240, 0.65);
+}
+[data-town-theme="dark"] .curtain-progress-track {
+  background: rgba(148, 174, 240, 0.16);
+}
+[data-town-theme="dark"] .curtain-progress-fill {
+  background: linear-gradient(90deg, #60a5fa, #93c5fd);
+}
 [data-town-theme="dark"] .glass-pill,
 [data-town-theme="dark"] .glass-seg,
 [data-town-theme="dark"] .quick-dispatch-bar,

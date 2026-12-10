@@ -5009,7 +5009,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     } else if (isCameraDragging) {
       canvas.style.cursor = "grabbing";
     } else {
-      canvas.style.cursor = stripMode || camera?.isPanEnabled?.() ? "grab" : "default";
+      canvas.style.cursor = stripMode && camera?.isPanEnabled?.() ? "grab" : "default";
     }
   }
 
@@ -5023,12 +5023,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     inertiaPointers: "all",
     snapToDevicePixel: true,
     elasticGive: 68,
-    enablePan: () => {
-      if (stripMode) return true;
-      const vis = camera?.getVisibleWorldBounds?.();
-      if (!vis) return false;
-      return vis.width < WORLD_W - 4 || vis.height < WORLD_H - 4;
-    },
+    enablePan: () => Boolean(stripMode),
+    enableZoom: () => Boolean(stripMode),
     isActive: () => !destroyed && !paused,
     getViewportInsets: () => viewportInsets,
     getWorldBounds: () => {
@@ -5067,7 +5063,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       return Boolean(pickAt(e.clientX, e.clientY, isTouch));
     },
     onDoubleTap: (clientX, clientY, e) => {
-      if (stripMode) return;
+      if (stripMode || !camera.isZoomEnabled?.()) return;
       const isTouch = e?.pointerType === "touch";
       if (pickAt(clientX, clientY, isTouch)) return;
       const rect = camera.getViewportRect();

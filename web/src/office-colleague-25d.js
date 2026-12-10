@@ -7,8 +7,10 @@
 //   - ZERO per-frame object / array allocations
 
 import {
+  getOffice25DCharacterFadeAlpha,
   getOffice25DCharacterSheets,
   getTintedOffice25DCharacterSheets,
+  isOffice25DCharacterLoading,
 } from "./office-assets-25d.js";
 import {
   OFFICE_25D_CHARACTER_IDS,
@@ -2101,6 +2103,10 @@ export function drawColleague25D(ctx, a, env) {
 
     ctx.save();
     ctx.translate(cx, cy);
+    if (env.suppressProceduralFallback) {
+      const fadeAlpha = getOffice25DCharacterFadeAlpha(charId, 180);
+      if (fadeAlpha < 1) ctx.globalAlpha *= fadeAlpha;
+    }
     if (a.sleeping) ctx.globalAlpha *= 0.86;
 
     ctx.save();
@@ -2151,6 +2157,45 @@ export function drawColleague25D(ctx, a, env) {
     drawTaskProgressBar(ctx, baseX, baseY, a, simTime, reducedMotion, scale, true, isDesk);
 
     return cy;
+  }
+
+  // ============================================================================
+  // Browser Mid-Session Loading Guard: soft grounded shadow only (zero stick-figure flash!)
+  // ============================================================================
+  if (env.suppressProceduralFallback && isOffice25DCharacterLoading(charId, 1200)) {
+    const airLift = isWalking
+      ? Math.abs(sinWalk) * (a.running ? 2.6 : 1.55) * scale
+      : 0;
+    const seatLift = (isStool ? 11.0
+      : isDesk ? 1.8
+        : (isMeet || isBistro) ? 5.0
+          : isSofa ? 4.0
+            : isPouf ? 2.0
+              : 0) * scale;
+    drawFloorShadowAndRings(
+      ctx,
+      baseX,
+      baseY,
+      isSeated,
+      isDesk,
+      isStool,
+      isWalking,
+      sinWalk,
+      flipX,
+      airLift,
+      simTime,
+      reducedMotion,
+      isSelected,
+      isHovered,
+      isPinned,
+      isUrgent,
+      a.hex || pal.accent,
+      nightFactor,
+      darkUi,
+      scale,
+      true,
+    );
+    return baseY - seatLift - airLift;
   }
 
   // ============================================================================
@@ -2743,6 +2788,10 @@ export function drawLyingColleagueOnBed25D(ctx, a, bed, env) {
     const coolStrength = Math.max(nightF, darkUi ? 0.45 : 0);
 
     ctx.save();
+    if (env.suppressProceduralFallback) {
+      const fadeAlpha = getOffice25DCharacterFadeAlpha(charId, 180);
+      if (fadeAlpha < 1) ctx.globalAlpha *= fadeAlpha;
+    }
     ctx.translate(headX, headY + breath * 0.45 * scale);
     ctx.rotate(dirSign > 0 ? -0.18 : 0.18);
     ctx.scale(scale, scale);
@@ -2842,6 +2891,10 @@ export function drawLyingColleagueOnBed25D(ctx, a, bed, env) {
     } else {
       drawBuiltinMangaZzz(ctx, zX, zY, simTime, a.phaseOffset || 0, false, scale);
     }
+    return;
+  }
+
+  if (env.suppressProceduralFallback && isOffice25DCharacterLoading(charId, 1200)) {
     return;
   }
 

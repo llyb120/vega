@@ -25,11 +25,16 @@ import {
   pickResidentLine as defaultPickResidentLine,
 } from "../../shared/town-residents";
 import { resolveTownAvatar as defaultResolveTownAvatar } from "./chibi-locomotion.js";
-import { initOffice25DAssets } from "./office-assets-25d.js";
+import {
+  getOffice25DSceneLoadState,
+  initOffice25DAssets,
+  prioritizeOffice25DScene,
+} from "./office-assets-25d.js";
 import {
   assignDistinctCharacterSheets25D,
   drawColleague25D,
   drawLyingColleagueOnBed25D,
+  resolveCharacterSheetId25D,
   resolveColleaguePalette25D,
 } from "./office-colleague-25d.js";
 import {
@@ -1318,6 +1323,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     scale: 1,
     zoom: 1,
     nightFactor: 0,
+    suppressProceduralFallback: false,
   };
 
   const bedSleeperEnvScratch = {
@@ -1336,6 +1342,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     simTime: 0,
     scale: 1,
     drawFloatingZzz: null,
+    suppressProceduralFallback: false,
   };
 
   const sceneStateScratch = {
@@ -1398,16 +1405,157 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let lastViewportSummaryKey = "";
   let stripUserInteractedAt = 0;
 
-  // Trigger asset preload immediately & request repaint whenever any sprite/backdrop decodes
-  const unsubscribeAssets = typeof initOffice25DAssets === "function"
-    ? initOffice25DAssets(() => {
-        if (destroyed) return;
-        needsAssetRepaint = true;
-        if (!running && !paused && canvasCssW > 0 && canvasCssH > 0) {
-          renderFrame(nowMsSafe());
+  // Browser asset readiness & curtain reveal state (Node stays immediately ready!)
+  const isBrowserAssetMode = typeof Image !== "undefined" && typeof fetch === "function";
+  const activeCharIdsScratch = [];
+  const activeCharIdSetScratch = new Set();
+  const revealedSceneKeys = new Set();
+  const revealedWithEmployeesKeys = new Set();
+  let activeSceneKey = "";
+  let sceneReady = !isBrowserAssetMode;
+  let revealAlpha = sceneReady ? 1 : 0;
+  let revealStartMs = 0;
+  let lastAssetLoadState = {
+    ready: sceneReady,
+    loaded: 0,
+    total: 0,
+    pct: sceneReady ? 100 : 0,
+    timedOut: false,
+  };
+  let lastEmittedLoadKey = "";
+  let unsubscribeAssets = null;
+
+  function resolveLayoutVistaId(lay) {
+    return lay?.theme?.vista || lay?.theme?.exteriorView || lay?.exteriorView || "city";
+  }
+
+  function emitAssetLoadState(state, force = false) {
+    lastAssetLoadState = state;
+    const cb = callbacks.onAssetLoadState || options.onAssetLoadState;
+    if (typeof cb !== "function") return;
+    const key = `${state.ready ? 1 : 0}|${state.loaded}|${state.total}|${state.pct}|${state.timedOut ? 1 : 0}`;
+    if (!force && key === lastEmittedLoadKey) return;
+    lastEmittedLoadKey = key;
+    try {
+      cb({
+        ready: Boolean(state.ready),
+        loaded: state.loaded,
+        total: state.total,
+        pct: state.pct,
+        timedOut: Boolean(state.timedOut),
+      });
+    } catch {
+      // Never allow UI callback errors to break engine render loop.
+    }
+  }
+
+  function collectActiveCharIdsForAssets() {
+    activeCharIdsScratch.length = 0;
+    activeCharIdSetScratch.clear();
+    let employeeCount = 0;
+    for (const a of actors.values()) {
+      if (a.kind === "employee") employeeCount++;
+      const cid = a.sheetId || resolveCharacterSheetId25D(a);
+      if (cid && !activeCharIdSetScratch.has(cid)) {
+        activeCharIdSetScratch.add(cid);
+        activeCharIdsScratch.push(cid);
+      }
+    }
+    if (employeeCount === 0 && Array.isArray(options.initialEmployees) && options.initialEmployees.length > 0) {
+      const proxies = [];
+      for (let i = 0; i < options.initialEmployees.length; i++) {
+        const emp = options.initialEmployees[i];
+        const empId = emp?.employeeId || emp?.id;
+        if (!empId) continue;
+        const app = resolveActorAppearance(emp.avatar, empId, null);
+        proxies.push({
+          id: empId,
+          kind: "employee",
+          avatar: emp.avatar || "",
+          roleId: app.roleId,
+          gender: app.gender,
+          seed: hashStr(empId),
+        });
+      }
+      if (proxies.length > 0) {
+        assignDistinctCharacterSheets25D(proxies);
+        for (let i = 0; i < proxies.length; i++) {
+          const cid = resolveCharacterSheetId25D(proxies[i]);
+          if (cid && !activeCharIdSetScratch.has(cid)) {
+            activeCharIdSetScratch.add(cid);
+            activeCharIdsScratch.push(cid);
+          }
         }
-      })
-    : null;
+      }
+    }
+    return activeCharIdsScratch;
+  }
+
+  function syncSceneAssetPriority({ prioritize = true, forceEmit = false, allowRelockForInitialEmployees = false } = {}) {
+    if (!isBrowserAssetMode) {
+      sceneReady = true;
+      revealAlpha = 1;
+      emitAssetLoadState({ ready: true, loaded: 0, total: 0, pct: 100, timedOut: false }, forceEmit);
+      return lastAssetLoadState;
+    }
+
+    const themeId = layout?.themeId || "nordic";
+    const vistaId = resolveLayoutVistaId(layout);
+    const charIds = collectActiveCharIdsForAssets();
+    const hasEmployees = countRealCitizens() > 0;
+    if (prioritize && typeof prioritizeOffice25DScene === "function") {
+      prioritizeOffice25DScene({ themeId, vistaId, charIds });
+    }
+
+    const loadState = typeof getOffice25DSceneLoadState === "function"
+      ? getOffice25DSceneLoadState({ themeId, vistaId, charIds })
+      : { ready: true, loaded: 0, total: 0, pct: 100, timedOut: false };
+
+    const nextKey = `${themeId}|${vistaId}`;
+    if (allowRelockForInitialEmployees && hasEmployees && !revealedWithEmployeesKeys.has(nextKey) && !loadState.ready) {
+      revealedSceneKeys.delete(nextKey);
+      sceneReady = false;
+      revealAlpha = 0;
+      revealStartMs = 0;
+    }
+
+    if (nextKey !== activeSceneKey) {
+      activeSceneKey = nextKey;
+      const alreadyRevealed = hasEmployees
+        ? revealedWithEmployeesKeys.has(nextKey)
+        : revealedSceneKeys.has(nextKey);
+      if (loadState.ready || alreadyRevealed) {
+        sceneReady = true;
+        revealedSceneKeys.add(nextKey);
+        if (hasEmployees) revealedWithEmployeesKeys.add(nextKey);
+        revealAlpha = 1;
+        revealStartMs = 0;
+      } else {
+        sceneReady = false;
+        revealAlpha = 0;
+        revealStartMs = 0;
+      }
+    } else if (!sceneReady && loadState.ready) {
+      sceneReady = true;
+      revealedSceneKeys.add(nextKey);
+      if (hasEmployees) revealedWithEmployeesKeys.add(nextKey);
+      if (reducedMotion) {
+        revealAlpha = 1;
+        revealStartMs = 0;
+      } else {
+        revealAlpha = 0;
+        revealStartMs = nowMsSafe();
+      }
+    } else if (sceneReady && hasEmployees && loadState.ready) {
+      revealedWithEmployeesKeys.add(nextKey);
+    }
+
+    const effectiveState = sceneReady && !loadState.ready
+      ? { ...loadState, ready: true, pct: 100 }
+      : loadState;
+    emitAssetLoadState(effectiveState, forceEmit);
+    return effectiveState;
+  }
 
   // ============================================================================
   // Camera Setup (`createMapCamera` on 2048×1152 3/4 Manga Diorama Space)
@@ -1422,12 +1570,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
     wheelCommitDelay: 110,
     inertiaPointers: "all",
     snapToDevicePixel: false,
-    enablePan: () => {
-      if (stripMode) return true;
-      const vis = camera?.getVisibleWorldBounds?.();
-      if (!vis) return false;
-      return vis.width < DIORAMA_BOUNDS.width - 4 || vis.height < DIORAMA_BOUNDS.height - 4;
-    },
+    enablePan: () => Boolean(stripMode),
+    enableZoom: () => Boolean(stripMode),
     elasticGive: () => (stripMode ? 72 : 0),
     enforceCoverMinScale: () => !stripMode,
     isActive: () => !destroyed && !paused,
@@ -1472,11 +1616,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
     },
     onTap: (e) => {
+      if (!sceneReady) return false;
       const isTouch = e?.pointerType === "touch";
       return Boolean(pickAt(e.clientX, e.clientY, isTouch));
     },
     onDoubleTap: (clientX, clientY, e) => {
-      if (stripMode) return;
+      if (stripMode || !camera.isZoomEnabled?.()) return;
       const isTouch = e?.pointerType === "touch";
       if (pickAt(clientX, clientY, isTouch)) return;
       const rect = camera.getViewportRect();
@@ -1545,7 +1690,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const availH = Math.max(80, h - padY);
     const coreScale = Math.min(availW / DIORAMA_BOUNDS.width, availH / DIORAMA_BOUNDS.height);
     const coverMin = computeCoverMinScale(rect);
-    return clamp(Math.max(coverMin, coreScale * 1.035), coverMin, Math.max(2.2, coverMin));
+    return clamp(Math.max(coverMin, coreScale), coverMin, Math.max(2.2, coverMin));
   }
 
   function syncCameraScaleLimits(rect) {
@@ -2635,6 +2780,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (!nextLayout || typeof nextLayout !== "object" || !nextLayout.desks) return;
     initLayoutSystems(nextLayout, true);
     syncResidents(nowMsSafe());
+    syncSceneAssetPriority({ prioritize: true });
     scheduleViewportSummary();
   }
 
@@ -2689,6 +2835,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (typeof snapshot.unreadChronicle === "boolean") townState.unreadChronicle = snapshot.unreadChronicle;
     if (Array.isArray(snapshot.trophies)) trophies = snapshot.trophies.slice();
 
+    const prevEmployeeCount = countRealCitizens();
     if (Array.isArray(snapshot.npcs)) {
       const seen = new Set();
       for (const npc of snapshot.npcs) {
@@ -2712,6 +2859,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
 
     syncResidents(nowMs);
+    const nextEmployeeCount = countRealCitizens();
+    syncSceneAssetPriority({
+      prioritize: true,
+      allowRelockForInitialEmployees: prevEmployeeCount === 0 && nextEmployeeCount > 0,
+    });
     scheduleViewportSummary();
   }
 
@@ -2750,7 +2902,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
             triggerConfetti(wp.x, wp.y, 22);
           }
         }
-        if (rosterChanged) assignDistinctCharacterSheets25D(actors.values());
+        if (rosterChanged) {
+          assignDistinctCharacterSheets25D(actors.values());
+          syncSceneAssetPriority({ prioritize: true });
+        }
         break;
       }
       case "npc_bubble": {
@@ -3436,6 +3591,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     colleagueEnvScratch.scale = depthScale;
     colleagueEnvScratch.zoom = cam.scale;
     colleagueEnvScratch.nightFactor = lit.nightFactor;
+    colleagueEnvScratch.suppressProceduralFallback = isBrowserAssetMode;
 
     const cy = drawColleague25D(ctx, a, colleagueEnvScratch);
     const effFootY = Number.isFinite(cy) ? cy : wy;
@@ -3466,6 +3622,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     bedSleeperEnvScratch.simTime = simTime;
     bedSleeperEnvScratch.scale = 1;
     bedSleeperEnvScratch.drawFloatingZzz = drawFloatingZzz;
+    bedSleeperEnvScratch.suppressProceduralFallback = isBrowserAssetMode;
 
     drawLyingColleagueOnBed25D(ctx, a, bed, bedSleeperEnvScratch);
 
@@ -4091,6 +4248,29 @@ export function createOfficeEngine25D(canvas, options = {}) {
     needsAssetRepaint = false;
     trophyScreenHits.length = 0;
 
+    // Browser loading curtain: NEVER draw ugly procedural vector fallback boxes/stick-figures
+    // while active illustrated WebP scene assets are still decoding!
+    if (isBrowserAssetMode && !sceneReady) {
+      syncSceneAssetPriority({ prioritize: false });
+      if (!sceneReady) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = cachedInkDark ? "#161b26" : "#f3efe7";
+        ctx.fillRect(0, 0, canvasCssW, canvasCssH);
+        return;
+      }
+    }
+
+    if (isBrowserAssetMode && revealAlpha < 1) {
+      if (reducedMotion || revealStartMs <= 0) {
+        revealAlpha = 1;
+      } else {
+        const u = clamp((nowMs - revealStartMs) / 240, 0, 1);
+        revealAlpha = u >= 1 ? 1 : 1 - Math.pow(1 - u, 3);
+      }
+    }
+
     const invScale = cam.scale > 0 ? 1 / cam.scale : 1;
     visMinX = -cam.x * invScale;
     visMaxX = (canvasCssW - cam.x) * invScale;
@@ -4156,6 +4336,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
 
     drawScreenOverlayUI(nowMs);
+
+    if (isBrowserAssetMode && revealAlpha < 0.999) {
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = clamp(1 - revealAlpha, 0, 1);
+      ctx.fillStyle = cachedInkDark ? "#161b26" : "#f3efe7";
+      ctx.fillRect(0, 0, canvasCssW, canvasCssH);
+      ctx.restore();
+    }
   }
 
   function tick(nowMs) {
@@ -4373,7 +4563,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function onCanvasClick(e) {
-    if (camera.isClickSuppressed()) return;
+    if (!sceneReady || camera.isClickSuppressed()) return;
     const isTouch = e?.pointerType === "touch" || (camera.getLastTouchAt() > 0 && nowMsSafe() - camera.getLastTouchAt() < 600);
     const hit = pickAt(e.clientX, e.clientY, isTouch);
     if (!hit) {
@@ -4429,7 +4619,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function getIdleCanvasCursor() {
     if (isCameraDragging) return "grabbing";
-    return stripMode || camera.isPanEnabled?.() ? "grab" : "default";
+    return stripMode && camera.isPanEnabled?.() ? "grab" : "default";
   }
 
   function syncCanvasCursor() {
@@ -4440,6 +4630,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function onCanvasPointerMove(e) {
     if (e.pointerType === "touch") return;
+    if (!sceneReady) return;
     const rect = camera.getViewportRect();
     lastPointerLocal = {
       x: rect ? e.clientX - rect.left : e.clientX,
@@ -4800,6 +4991,17 @@ export function createOfficeEngine25D(canvas, options = {}) {
   reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
 
   syncResidents(nowMsSafe());
+  syncSceneAssetPriority({ prioritize: true, forceEmit: true });
+  unsubscribeAssets = typeof initOffice25DAssets === "function"
+    ? initOffice25DAssets(() => {
+        if (destroyed) return;
+        needsAssetRepaint = true;
+        syncSceneAssetPriority({ prioritize: false });
+        if (!running && !paused && canvasCssW > 0 && canvasCssH > 0) {
+          renderFrame(nowMsSafe());
+        }
+      })
+    : null;
   resize();
   if (typeof document === "undefined" || !document.hidden) {
     startLoop();
@@ -5010,6 +5212,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
     },
     setCallbacks(nextCallbacks) {
       callbacks = nextCallbacks || {};
+      emitAssetLoadState(lastAssetLoadState, true);
+    },
+    getAssetLoadState() {
+      return { ...lastAssetLoadState };
     },
     getViewportSummary,
     getState() {

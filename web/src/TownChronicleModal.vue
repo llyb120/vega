@@ -771,21 +771,22 @@ onBeforeUnmount(() => {
                         @click="openTask(moment.task)"
                       >
                         <span class="task-card-top">
-                          <span class="task-status-badge">
+                          <span class="task-card-top-left">
+                            <span class="task-status-badge">
+                              <span
+                                class="task-status-dot"
+                                :class="'kind-' + (moment.kind || 'task_created')"
+                                aria-hidden="true"
+                              ></span>
+                              <span>{{ moment.task.statusLabel }}</span>
+                            </span>
                             <span
-                              class="task-status-dot"
-                              :class="'kind-' + (moment.kind || 'task_created')"
-                              aria-hidden="true"
-                            ></span>
-                            <span>{{ moment.task.statusLabel }}</span>
+                              v-if="moment.task.scheduleTemplateId && moment.task.runSeq != null"
+                              class="task-run-seq"
+                            >
+                              #{{ moment.task.runSeq }}
+                            </span>
                           </span>
-                          <span
-                            v-if="moment.task.scheduleTemplateId && moment.task.runSeq != null"
-                            class="task-run-seq"
-                          >
-                            #{{ moment.task.runSeq }}
-                          </span>
-                          <span class="task-card-spacer"></span>
                           <span class="task-open-hint">
                             详情
                             <Icon name="right" :size="12" />
@@ -815,19 +816,21 @@ onBeforeUnmount(() => {
                         :class="'kind-' + (moment.kind || 'task_created')"
                       >
                         <div class="task-card-top">
-                          <span class="task-status-badge">
+                          <span class="task-card-top-left">
+                            <span class="task-status-badge">
+                              <span
+                                class="task-status-dot"
+                                :class="'kind-' + (moment.kind || 'task_created')"
+                                aria-hidden="true"
+                              ></span>
+                              <span>{{ moment.task.statusLabel }}</span>
+                            </span>
                             <span
-                              class="task-status-dot"
-                              :class="'kind-' + (moment.kind || 'task_created')"
-                              aria-hidden="true"
-                            ></span>
-                            <span>{{ moment.task.statusLabel }}</span>
-                          </span>
-                          <span
-                            v-if="moment.task.scheduleTemplateId && moment.task.runSeq != null"
-                            class="task-run-seq"
-                          >
-                            #{{ moment.task.runSeq }}
+                              v-if="moment.task.scheduleTemplateId && moment.task.runSeq != null"
+                              class="task-run-seq"
+                            >
+                              #{{ moment.task.runSeq }}
+                            </span>
                           </span>
                         </div>
                         <strong class="task-card-title">{{ moment.task.title }}</strong>
@@ -1388,13 +1391,22 @@ onBeforeUnmount(() => {
   gap: 8px;
   width: 100%;
   min-width: 0;
+  min-height: 0;
   padding: 9px 12px;
   border: 0;
+  border-radius: 0;
   background: transparent;
   color: #0f172a;
   font-size: 12.5px;
   font-weight: 600;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
   cursor: pointer;
+}
+.glance-head:hover {
+  background: rgba(15, 23, 42, 0.03);
+  color: #0f172a;
 }
 .glance-title {
   display: inline-flex;
@@ -1423,16 +1435,22 @@ onBeforeUnmount(() => {
 .glance-row {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 8px;
   width: 100%;
   min-width: 0;
+  min-height: 0;
   padding: 7px 12px;
   border: 0;
   border-bottom: 1px solid rgba(15, 23, 42, 0.045);
+  border-radius: 0;
   background: transparent;
   color: #1e293b;
   font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
   text-align: left;
+  white-space: normal;
   cursor: pointer;
   transition: background 0.12s ease;
 }
@@ -1441,6 +1459,7 @@ onBeforeUnmount(() => {
 }
 .glance-row:hover {
   background: rgba(255, 255, 255, 0.86);
+  color: #1e293b;
 }
 .glance-row.is-quiet {
   opacity: 0.72;
@@ -1605,15 +1624,21 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 .clear-member-btn {
+  min-height: 0;
+  height: auto;
   padding: 2px 6px;
   border: 0;
+  border-radius: 4px;
   background: transparent;
   color: #576b95;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.35;
   cursor: pointer;
 }
 .clear-member-btn:hover {
+  background: transparent;
+  color: #2860e1;
   text-decoration: underline;
 }
 
@@ -1704,6 +1729,7 @@ onBeforeUnmount(() => {
 .moment-content {
   flex: 1;
   min-width: 0;
+  max-width: 100%;
 }
 .moment-head {
   display: flex;
@@ -1711,22 +1737,32 @@ onBeforeUnmount(() => {
   gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
-  margin-bottom: 4px;
+  margin-bottom: 5px;
 }
 .moment-author-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
   min-width: 0;
   max-width: 100%;
+  min-height: 0;
+  height: auto;
   overflow-wrap: anywhere;
   padding: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
   color: #576b95;
   font-size: 14px;
   font-weight: 700;
   line-height: 1.3;
+  text-align: left;
+  white-space: normal;
   cursor: pointer;
 }
 .moment-author-btn:hover {
+  background: transparent;
+  color: #576b95;
   text-decoration: underline;
 }
 .moment-author-system {
@@ -1793,29 +1829,41 @@ onBeforeUnmount(() => {
 
 .moment-text {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
   color: #15181e;
   font-size: 14px;
-  line-height: 1.55;
+  line-height: 1.6;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Compact Structured Task Card */
 .moment-task-card {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: 5px;
   width: 100%;
   min-width: 0;
   max-width: 100%;
+  min-height: 0;
+  height: auto;
+  box-sizing: border-box;
   overflow: hidden;
-  margin-top: 8px;
+  margin-top: 10px;
   padding: 10px 12px;
   border: 1px solid rgba(15, 23, 42, 0.08);
   border-left: 3px solid #94a3b8;
   border-radius: 10px;
   background: #f5f6f8;
   color: #1e293b;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
   text-align: left;
+  white-space: normal;
   transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .moment-task-card.kind-task_done {
@@ -1838,8 +1886,15 @@ onBeforeUnmount(() => {
 }
 .moment-task-card.is-clickable:hover {
   background: #eef2f7;
-  border-color: rgba(40, 96, 225, 0.24);
+  border-top-color: rgba(40, 96, 225, 0.24);
+  border-right-color: rgba(40, 96, 225, 0.24);
+  border-bottom-color: rgba(40, 96, 225, 0.24);
+  color: #1e293b;
   box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
+}
+.moment-task-card.is-clickable:active {
+  background: #e6ecf5;
+  color: #1e293b;
 }
 .moment-task-card.is-clickable:focus-visible {
   outline: 2px solid #2860e1;
@@ -1852,11 +1907,21 @@ onBeforeUnmount(() => {
 .task-card-top {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #64748b;
+}
+.task-card-top-left {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
-  font-size: 11px;
-  color: #64748b;
 }
 .task-status-badge {
   display: inline-flex;
@@ -1864,10 +1929,12 @@ onBeforeUnmount(() => {
   gap: 5px;
   font-weight: 600;
   color: #334155;
+  white-space: nowrap;
 }
 .task-status-dot {
   width: 6.5px;
   height: 6.5px;
+  flex: none;
   border-radius: 999px;
   background: #94a3b8;
 }
@@ -1894,42 +1961,52 @@ onBeforeUnmount(() => {
   font-family: var(--mono);
   font-size: 10px;
   font-weight: 600;
-}
-.task-card-spacer {
-  flex: 1;
+  white-space: nowrap;
 }
 .task-open-hint {
   display: inline-flex;
   align-items: center;
   gap: 1px;
+  flex: none;
+  margin-left: auto;
   color: #576b95;
   font-weight: 600;
+  white-space: nowrap;
 }
 .task-card-title {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+  width: 100%;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   overflow-wrap: anywhere;
   word-break: break-word;
+  white-space: normal;
+  text-align: left;
   font-size: 13px;
   font-weight: 600;
   color: #0f172a;
-  line-height: 1.4;
+  line-height: 1.45;
 }
 .task-card-summary {
   margin: 0;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+  width: 100%;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   overflow-wrap: anywhere;
   word-break: break-word;
+  white-space: normal;
+  text-align: left;
   font-size: 12px;
+  font-weight: 400;
   color: #475569;
-  line-height: 1.45;
+  line-height: 1.5;
 }
 .task-card-meta {
   display: flex;
@@ -1937,21 +2014,29 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  width: 100%;
   min-width: 0;
-  margin-top: 1px;
+  margin-top: 2px;
+  text-align: left;
+  white-space: normal;
   font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
   color: #64748b;
 }
 .task-step-info {
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
 }
 .task-artifact-pill {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex: none;
   padding: 1px 6px;
   border-radius: 999px;
   background: rgba(40, 96, 225, 0.08);
@@ -1995,16 +2080,21 @@ onBeforeUnmount(() => {
   flex: none;
 }
 .moment-link-btn {
-  padding: 1px 2px;
+  min-height: 0;
+  height: auto;
+  padding: 2px 3px;
   border: 0;
+  border-radius: 4px;
   background: transparent;
   color: #576b95;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1.35;
   white-space: nowrap;
   cursor: pointer;
 }
 .moment-link-btn:hover {
+  background: transparent;
   text-decoration: underline;
   color: #2860e1;
 }
@@ -2273,12 +2363,17 @@ onBeforeUnmount(() => {
 [data-town-theme="dark"] .focus-meta-row {
   border-top-color: rgba(148, 174, 240, 0.1);
 }
+[data-town-theme="dark"] .glance-head:hover {
+  background: rgba(148, 174, 240, 0.06);
+  color: #eef2ff;
+}
 [data-town-theme="dark"] .glance-row {
   border-bottom-color: rgba(148, 174, 240, 0.07);
   color: #dce5fa;
 }
 [data-town-theme="dark"] .glance-row:hover {
   background: rgba(148, 174, 240, 0.07);
+  color: #dce5fa;
 }
 [data-town-theme="dark"] .glance-latest,
 [data-town-theme="dark"] .task-card-summary,
@@ -2356,6 +2451,15 @@ onBeforeUnmount(() => {
 [data-town-theme="dark"] .comment-author {
   color: #8fb2f0;
 }
+[data-town-theme="dark"] .moment-author-btn:hover {
+  background: transparent;
+  color: #a9c6ff;
+}
+[data-town-theme="dark"] .moment-link-btn:hover,
+[data-town-theme="dark"] .clear-member-btn:hover {
+  background: transparent;
+  color: #b4cbff;
+}
 [data-town-theme="dark"] .moment-author-system {
   color: #cbd5f0;
 }
@@ -2371,6 +2475,11 @@ onBeforeUnmount(() => {
   border-top-color: rgba(122, 162, 255, 0.36);
   border-right-color: rgba(122, 162, 255, 0.36);
   border-bottom-color: rgba(122, 162, 255, 0.36);
+  color: #e2e8f0;
+}
+[data-town-theme="dark"] .moment-task-card.is-clickable:active {
+  background: rgba(148, 174, 240, 0.18);
+  color: #e2e8f0;
 }
 [data-town-theme="dark"] .task-status-badge {
   color: #dce5fa;
