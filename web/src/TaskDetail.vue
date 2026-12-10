@@ -782,8 +782,11 @@ async function runScheduleAction(action) {
     </section>
 
     <section v-if="task.recovery?.attempts || task.checkpoint" class="detail-section meta-list">
-      <p v-if="task.recovery?.attempts"><Icon name="refresh" :size="14" />自动恢复 {{ task.recovery.attempts }} 次 · {{ task.recovery.reason }}</p>
-      <p v-if="task.checkpoint"><Icon name="clock" :size="14" />恢复点：{{ task.checkpoint }}</p>
+      <p v-if="task.recovery?.attempts" class="meta-item"><Icon name="refresh" :size="14" /><span>自动恢复 {{ task.recovery.attempts }} 次 · {{ task.recovery.reason }}</span></p>
+      <div v-if="task.checkpoint" class="meta-checkpoint">
+        <div class="meta-checkpoint-head"><Icon name="clock" :size="14" /><span>恢复点</span></div>
+        <MessageText class="meta-checkpoint-body" :text="task.checkpoint" :archive-base="archiveBase" />
+      </div>
     </section>
     <p v-if="isChildRun && task.silent && task.status === 'done' && !task.result && !task.deliverableFiles?.length && !task.preview" class="detail-note silent-run-note"><Icon name="eye-off" :size="14" />本次定时巡检未发现需要汇报的变更（静默结束）。可点击下方「执行记录」核查具体检查步骤。</p>
     <p v-else-if="!isTemplate && !(isChildRun && task.status === 'deferred') && !task.result && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
@@ -876,9 +879,19 @@ async function runScheduleAction(action) {
 .result-evidence-body :deep(.markdown-body li:first-child) { margin-top: 0; }
 .result-evidence-body :deep(.markdown-body li:last-child) { margin-bottom: 0; }
 .stop-spinner { width: 12px; height: 12px; border-width: 1.8px; }
-.meta-list { gap: 4px; }
-.meta-list p { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); font-size: 12px; line-height: 1.55; }
-.meta-list .icon-svg { margin-top: 2px; }
+.meta-list { gap: 6px; }
+.meta-list > .meta-item { display: flex; align-items: flex-start; gap: 6px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.meta-list .icon-svg { flex: none; margin-top: 2px; }
+.meta-checkpoint { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.meta-checkpoint-head { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1.4; }
+.meta-checkpoint-head .icon-svg { margin-top: 0; }
+.meta-checkpoint-body { min-width: 0; color: var(--text-2); font-size: 12px; line-height: 1.6; }
+.meta-checkpoint-body :deep(.markdown-body) { overflow-wrap: anywhere; }
+.meta-checkpoint-body :deep(.markdown-body p) { margin: 0 0 6px; }
+.meta-checkpoint-body :deep(.markdown-body > :last-child) { margin-bottom: 0; }
+.meta-checkpoint-body :deep(.markdown-body ul),
+.meta-checkpoint-body :deep(.markdown-body ol) { margin: 0 0 6px; padding-left: 18px; }
+.meta-checkpoint-body :deep(.markdown-body pre) { overflow-x: auto; max-width: 100%; }
 .detail-foot { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: auto; margin-inline: -24px; padding: 12px 24px max(12px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); background: var(--surface); }
 .detail-foot:not(:has(button, .hint)) { display: none; }
 .detail-foot .spacer { flex: 1; }

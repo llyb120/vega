@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-const fields = ["task.text", "task.approval", "task.waiting", "task.progress.at(-1).text", "item.text"];
+const fields = ["task.text", "task.approval", "task.waiting", "task.progress.at(-1).text", "item.text", "task.checkpoint"];
 
 test("task descriptions, requests and progress use the shared Markdown renderer", async () => {
   const source = await readFile("web/src/TaskDetail.vue", "utf8");
@@ -30,6 +30,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
     progress: [{ text: `**历史进展**\n![历史截图](${url})` }, { text: `**当前进展**\n![最新截图](${url})` }],
     stepOutputs: [{ step: 1, label: "设计测试用例", text: `**步骤产物**\n\n1. 正常场景\n2. 边界场景\n\n![步骤截图](${url})` }],
     result: `**验证结果**\n![结果截图](${url})`,
+    checkpoint: `**恢复点摘要**，检查 \`curl -s "http://example.test/?t=1"\` 与 \`?t=时间戳\`\n![恢复截图](${url})`,
   };
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <div id="app"></div><div id="group-app"></div><div id="chat-app"></div><div id="legacy-app"></div><pre id="result"></pre>
@@ -55,6 +56,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
           history: !!host.querySelector('.progress-history .markdown strong'),
           output: !!host.querySelector('.step-output .markdown strong') && host.querySelectorAll('.step-output .markdown ol li').length === 2,
           result: !!host.querySelector('.detail-section > .result-box .markdown strong'),
+          checkpoint: !!host.querySelector('.meta-checkpoint .markdown strong') && host.querySelectorAll('.meta-checkpoint .markdown code').length === 2,
           images: images.map(image => ({ path: new URL(image.src).pathname, width: image.naturalWidth })),
           layouts: [],
         };
@@ -163,11 +165,11 @@ test("task Markdown and archived images render inside desktop and narrow detail 
     assert(match?.[1], "the actual TaskDetail component must finish rendering");
     const result = JSON.parse(match[1]);
     assert(!result.error, result.error);
-    for (const field of ["heading", "requests", "latest", "history", "output", "result", "approval", "liveGroupOutput", "separateOutput", "legacyOutput", "fileLink", "exportOnlyOutput", "exportMarkdown", "mergedOutput", "mergedFiles", "mergedExport"]) assert.equal(result[field], true, field + (field === "liveGroupOutput" ? ": " + JSON.stringify(result.groupDebug) : ""));
+    for (const field of ["heading", "requests", "latest", "history", "output", "result", "checkpoint", "approval", "liveGroupOutput", "separateOutput", "legacyOutput", "fileLink", "exportOnlyOutput", "exportMarkdown", "mergedOutput", "mergedFiles", "mergedExport"]) assert.equal(result[field], true, field + (field === "liveGroupOutput" ? ": " + JSON.stringify(result.groupDebug) : ""));
     assert.equal(result.approvalImage, 512);
     assert.equal(result.bodyWeight, "400");
     assert.equal(result.list, 2);
-    assert.equal(result.images.length, 8);
+    assert.equal(result.images.length, 9);
     assert(result.images.every((image: { path: string; width: number }) => image.path === url && image.width === 512));
     for (const layout of result.layouts) assert.deepEqual(layout.overflow, [], JSON.stringify(layout));
   } finally {
