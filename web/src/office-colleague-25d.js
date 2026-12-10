@@ -1671,6 +1671,7 @@ function resolveDirection25D(a, env, isWalking) {
  * @param {boolean} reducedMotion
  * @param {any} out
  * @param {string | null} [heldProp]
+ * @param {boolean} [inTransit]
  */
 export function selectSpriteFrame25D(
   sheets,
@@ -1690,6 +1691,7 @@ export function selectSpriteFrame25D(
   reducedMotion,
   out,
   heldProp = null,
+  inTransit = false,
 ) {
   const walkImg = sheets.walkImg;
   const walkMeta = sheets.walkMeta;
@@ -1698,6 +1700,7 @@ export function selectSpriteFrame25D(
   const sideMirror = dir === "left" ? -1 : 1;
   const isSeatedSeat =
     !isWalking &&
+    !inTransit &&
     (seatKind === "sit_desk" ||
       seatKind === "sit_stool" ||
       seatKind === "sit_meet" ||
@@ -1732,8 +1735,31 @@ export function selectSpriteFrame25D(
     return true;
   }
 
+  // 1b. Temporarily paused mid-transit (e.g. crowded doorway yield past grace window) -> calm neutral Col 1!
+  //     NEVER flash destination seated/emote `actions` poses before the actor actually arrives and stops.
+  if (inTransit && walkImg) {
+    out.img = walkImg;
+    out.meta = walkMeta;
+    out.isAction = false;
+    out.col = 1;
+    if (dir === "up") {
+      out.row = 2;
+      out.mirrorX = 1;
+    } else if (dir === "right") {
+      out.row = 1;
+      out.mirrorX = 1;
+    } else if (dir === "left") {
+      out.row = 1;
+      out.mirrorX = -1;
+    } else {
+      out.row = 0;
+      out.mirrorX = 1;
+    }
+    return true;
+  }
+
   // 2. Urgent / celebration standing emotes (calmly grounded when alert!)
-  if (actionsImg && !isWalking) {
+  if (actionsImg && !isWalking && !inTransit) {
     if (isAlert) {
       out.img = actionsImg;
       out.meta = actionsMeta;
@@ -1755,7 +1781,7 @@ export function selectSpriteFrame25D(
   }
 
   // 3. Computer desk work (`sit_desk`) & south-side meeting seat facing north -> BACK-FACING neutral (`walk` Row 2, Col 1)!
-  if (!isWalking && (seatKind === "sit_desk" || (seatKind === "sit_meet" && dir === "up"))) {
+  if (!isWalking && !inTransit && (seatKind === "sit_desk" || (seatKind === "sit_meet" && dir === "up"))) {
     if (walkImg) {
       out.img = walkImg;
       out.meta = walkMeta;
@@ -1814,7 +1840,7 @@ export function selectSpriteFrame25D(
   }
 
   // 5. Standing expressive actions (Row 1 of `actions` sheet — strictly standing feet on floor!)
-  if (!isWalking && !isSeatedSeat && actionsImg) {
+  if (!isWalking && !inTransit && !isSeatedSeat && actionsImg) {
     if (isChat) {
       out.img = actionsImg;
       out.meta = actionsMeta;
@@ -1926,7 +1952,10 @@ export function drawColleague25D(ctx, a, env) {
   const isWalking = env.isMoving !== undefined
     ? Boolean(env.isMoving)
     : (Boolean(a.moving) || seatKind === "walk");
-  const isSeated = !isWalking && (
+  const inTransit = env.inTransit !== undefined
+    ? Boolean(env.inTransit)
+    : Boolean(a.moving);
+  const isSeated = !isWalking && !inTransit && (
     seatKind === "sit_desk" ||
     seatKind === "sit_stool" ||
     seatKind === "sit_meet" ||
@@ -1934,24 +1963,24 @@ export function drawColleague25D(ctx, a, env) {
     seatKind === "sit_pouf" ||
     seatKind === "sit_bistro"
   );
-  const isDesk = !isWalking && seatKind === "sit_desk";
-  const isStool = !isWalking && seatKind === "sit_stool";
-  const isMeet = !isWalking && seatKind === "sit_meet";
-  const isBistro = !isWalking && seatKind === "sit_bistro";
-  const isSofa = !isWalking && seatKind === "sit_sofa";
-  const isPouf = !isWalking && seatKind === "sit_pouf";
+  const isDesk = !isWalking && !inTransit && seatKind === "sit_desk";
+  const isStool = !isWalking && !inTransit && seatKind === "sit_stool";
+  const isMeet = !isWalking && !inTransit && seatKind === "sit_meet";
+  const isBistro = !isWalking && !inTransit && seatKind === "sit_bistro";
+  const isSofa = !isWalking && !inTransit && seatKind === "sit_sofa";
+  const isPouf = !isWalking && !inTransit && seatKind === "sit_pouf";
   const dir = resolveDirection25D(a, env, isWalking);
   const isFront = isDesk
     ? false
     : (a.face === "SW" || a.face === "SE" || (!a.face && dir !== "up") || dir === "down" || dir === "left" || dir === "right");
   const flipX = (dir === "right" || a.face === "SE" || a.face === "NE") ? 1 : -1;
 
-  const isCheer = !isWalking && activity === "cheer_deliver";
-  const isAlert = !isWalking && (isUrgent || activity === "alert_help");
-  const isNap = !isWalking && (isScheduledDoze || activity === "nap" || activity === "sleep" || Boolean(a.sleeping) || activity === "sleeping_mode");
-  const isChat = !isWalking && (activity === "chat_pair" || activity === "talking_to_player" || (a.waveTimer || 0) > 0);
+  const isCheer = !isWalking && !inTransit && activity === "cheer_deliver";
+  const isAlert = !isWalking && !inTransit && (isUrgent || activity === "alert_help");
+  const isNap = !isWalking && !inTransit && (isScheduledDoze || activity === "nap" || activity === "sleep" || Boolean(a.sleeping) || activity === "sleeping_mode");
+  const isChat = !isWalking && !inTransit && (activity === "chat_pair" || activity === "talking_to_player" || (a.waveTimer || 0) > 0);
   const isDeskWork = isDesk && activity === "work_desk";
-  const isWorking = isDesk || activity === "work_desk" || activity === "inspect_board" || activity === "read_memory";
+  const isWorking = !inTransit && (isDesk || activity === "work_desk" || activity === "inspect_board" || activity === "read_memory");
 
   const phase = a.phaseOffset || 0;
   const breath = reducedMotion ? 0 : Math.sin(simTime * (isScheduledDoze ? 1.35 : 1.75) + phase);
@@ -1966,6 +1995,8 @@ export function drawColleague25D(ctx, a, env) {
   const runMul = a.running ? 1.24 : 1.0;
   const sinWalk = isWalking ? Math.sin(walkCyc) : 0;
   const cosWalk = isWalking ? Math.cos(walkCyc) : 0;
+  // C-infinity continuous sinusoidal stride lift (0 at wide stride Col 0/2, 1 at passing Col 1/3, zero boundary cusps)
+  const walkBob01 = (isWalking && !reducedMotion) ? (0.5 - 0.5 * Math.sin(walkCyc * 2)) : 0;
 
   // ============================================================================
   // Primary Path: AI-Drawn Illustrated Manga Sprite Sheets (4x3 Walk / 4x2 Actions)
@@ -1992,6 +2023,7 @@ export function drawColleague25D(ctx, a, env) {
       reducedMotion,
       SPRITE_FRAME_SCRATCH,
       a.heldProp || null,
+      inTransit,
     )
   ) {
     const frame = SPRITE_FRAME_SCRATCH;
@@ -1999,8 +2031,9 @@ export function drawColleague25D(ctx, a, env) {
     const meta = frame.meta;
 
     // NO non-walking actor state (alert, cheer_deliver, wake, idle) EVER jumps or hops vertically!
+    // Walking uses continuous C-infinity sinusoidal bob (<= 1.75px run / <= 1.35px walk) with zero cusps.
     const airLift = isWalking
-      ? Math.abs(sinWalk) * (a.running ? 2.6 : 1.55) * scale
+      ? walkBob01 * (a.running ? 1.75 : 1.35) * scale
       : 0;
     const bobY = airLift;
 
@@ -2073,10 +2106,13 @@ export function drawColleague25D(ctx, a, env) {
     let leanRad = 0;
 
     if (isWalking) {
-      const land = Math.abs(cosWalk);
-      squashY = 1 - land * 0.014;
-      squashX = 1 + land * 0.009;
-      leanRad = (dir === "left" ? -1 : dir === "right" ? 1 : 0) * (a.running ? 0.036 : 0.018);
+      const land = reducedMotion ? 0 : (1 - walkBob01);
+      squashY = 1 - land * 0.011;
+      squashX = 1 + land * 0.007;
+      const leanDir = Number.isFinite(env.walkLean)
+        ? env.walkLean
+        : (dir === "left" ? -1 : dir === "right" ? 1 : 0);
+      leanRad = reducedMotion ? 0 : leanDir * (a.running ? 0.026 : 0.014);
     } else if (isDesk || isDeskWork) {
       // Calm, cozy focused breathing (~0.995..1.005) — ZERO rapid frame jitter or twitchy tapping!
       const workBreath = reducedMotion ? 0 : Math.sin(simTime * 1.55 + phase);
@@ -2164,7 +2200,7 @@ export function drawColleague25D(ctx, a, env) {
   // ============================================================================
   if (env.suppressProceduralFallback && isOffice25DCharacterLoading(charId, 1200)) {
     const airLift = isWalking
-      ? Math.abs(sinWalk) * (a.running ? 2.6 : 1.55) * scale
+      ? walkBob01 * (a.running ? 1.75 : 1.35) * scale
       : 0;
     const seatLift = (isStool ? 11.0
       : isDesk ? 1.8
@@ -2203,7 +2239,7 @@ export function drawColleague25D(ctx, a, env) {
   // ============================================================================
   // Only active walking lifts feet — NO non-walking state (alert, cheer, wake, idle) ever hops vertically!
   const airLift = isWalking
-    ? Math.abs(sinWalk) * (a.running ? 3.5 : 2.4)
+    ? walkBob01 * (a.running ? 1.8 : 1.45)
     : 0;
   const bobY = airLift + (isWalking || isCheer || isAlert ? 0 : breath * 0.45);
 

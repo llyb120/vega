@@ -81,6 +81,15 @@ export {
   WORLD_W,
   gridToWorld25D,
   worldToGrid25D,
+  WALK_MOVING_GRACE_SEC,
+  WALK_MIN_SPEED_PX_SEC,
+  WALK_CYCLE_RATE,
+  RUN_CYCLE_RATE,
+  FACING_AXIS_HYSTERESIS,
+  FACING_MIN_DWELL_SEC,
+  updateWalkingFacing25D,
+  initWalkStartState25D,
+  stepActorLocomotion25D,
 };
 
 // ============================================================================
@@ -90,6 +99,14 @@ export {
 const DAY_CYCLE_DEFAULT_MS = 86_400_000; // Real-world 24h wall-clock cycle default
 const NPC_BASE_WALK_SPEED = 46; // canonical 16px-tile logical px/sec (~2.87 tiles/sec)
 const NPC_RUN_SPEED = 76;
+const WALK_MOVING_GRACE_SEC = 0.16; // 160ms moving-state grace across tiny dt ticks, corners & brief yields
+const WALK_MIN_SPEED_PX_SEC = 4.0; // true velocity threshold (movedDist / max(dt, 1e-4))
+const WALK_CYCLE_RATE = 9.1; // ~5.79 frames/sec matched cleanly to 46 px/sec walking speed
+const RUN_CYCLE_RATE = 12.2; // ~7.77 frames/sec matched cleanly to 76 px/sec running speed
+const FACING_AXIS_HYSTERESIS = 1.28; // 28% preference for current axis (zero 45° diagonal tie flip)
+const FACING_MIN_DWELL_SEC = 0.16; // 160ms minimum facing dwell while walking (bypassed on ~180° reversal)
+const FACING_SMOOTH_RATE = 10.0; // exponential heading filter (~100ms time constant)
+const FACING_REVERSAL_DOT = -0.75; // cosine threshold for true ~180° path reversal
 const VIEWPORT_DEBOUNCE_MS = 2000;
 
 const MAX_PARTICLES = 320;
@@ -390,12 +407,264 @@ function dirFromDelta(dx, dy, fallback = "down") {
   return dy >= 0 ? "down" : "up";
 }
 
+function dirUnitX(dir) {
+  return dir === "right" ? 1 : dir === "left" ? -1 : 0;
+}
+
+function dirUnitY(dir) {
+  return dir === "down" ? 1 : dir === "up" ? -1 : 0;
+}
+
 // Legacy `face` tag retained cleanly for colleague sprite compatibility
 function dirToCompatFace(dir) {
   if (dir === "up") return "NE";
   if (dir === "left") return "NW";
   if (dir === "right") return "SE";
   return "SW";
+}
+
+const WALK_LOOKAHEAD_SCRATCH = { x: 0, y: 0 };
+
+function computePathLookahead25D(actor, lookaheadPx, out) {
+  out.x = 0;
+  out.y = 0;
+  const path = actor?.path;
+  if (!path || !path.length) return out;
+  let cx = actor.x;
+  let cy = actor.y;
+  let rem = lookaheadPx;
+  for (let i = actor.pathIdx || 0; i < path.length && rem > 0.01; i++) {
+    const wp = path[i];
+    if (!wp) break;
+    const dx = wp.x - cx;
+    const dy = wp.y - cy;
+    const d = Math.hypot(dx, dy);
+    if (d <= 1e-4) continue;
+    if (d >= rem) {
+      out.x += (dx / d) * rem;
+      out.y += (dy / d) * rem;
+      rem = 0;
+    } else {
+      out.x += dx;
+      out.y += dy;
+      rem -= d;
+      cx = wp.x;
+      cy = wp.y;
+    }
+  }
+  return out;
+}
+
+/**
+ * Smoothly updates an actor's walking facing direction (`actor.dir` & `actor.face`) using
+ * a filtered heading vector `(smoothVx, smoothVy)`, 1.28x axis hysteresis, and 160ms minimum
+ * facing dwell (bypassed on walk start or true ~180° path reversal). Zero heap allocations.
+ */
+function updateWalkingFacing25D(actor, dx, dy, dt, isStartingWalk = false) {
+  if (!actor) return "down";
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-5) return actor.dir || "down";
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const cur = actor.dir || "down";
+  const dot = ux * dirUnitX(cur) + uy * dirUnitY(cur);
+  const isReversal = !isStartingWalk && dot < FACING_REVERSAL_DOT;
+
+  const prevVx = Number.isFinite(actor.smoothVx) ? actor.smoothVx : 0;
+  const prevVy = Number.isFinite(actor.smoothVy) ? actor.smoothVy : 0;
+  if (isStartingWalk || isReversal || (Math.abs(prevVx) < 1e-4 && Math.abs(prevVy) < 1e-4)) {
+    actor.smoothVx = ux;
+    actor.smoothVy = uy;
+  } else {
+    const alpha = 1 - Math.exp(-Math.max(dt, 0.001) * FACING_SMOOTH_RATE);
+    actor.smoothVx = prevVx + (ux - prevVx) * alpha;
+    actor.smoothVy = prevVy + (uy - prevVy) * alpha;
+  }
+
+  const svx = actor.smoothVx;
+  const svy = actor.smoothVy;
+  const ax = Math.abs(svx);
+  const ay = Math.abs(svy);
+  if (ax < 0.05 && ay < 0.05) return cur;
+
+  let nextDir = cur;
+  if (isStartingWalk) {
+    // On walk start from rest, prefer horizontal slightly on exact 45° diagonals (crisp 3/4 side walk)
+    if (ax >= ay * 0.95) nextDir = svx >= 0 ? "right" : "left";
+    else nextDir = svy >= 0 ? "down" : "up";
+  } else if (isReversal) {
+    // Immediate clean reversal on ~180° turn-around
+    if (ax >= ay) nextDir = svx >= 0 ? "right" : "left";
+    else nextDir = svy >= 0 ? "down" : "up";
+  } else if (cur === "left" || cur === "right") {
+    if (ay > ax * FACING_AXIS_HYSTERESIS && ay > 0.15) {
+      nextDir = svy >= 0 ? "down" : "up";
+    } else if ((cur === "right" && svx < -0.22) || (cur === "left" && svx > 0.22)) {
+      nextDir = svx >= 0 ? "right" : "left";
+    }
+  } else {
+    if (ax > ay * FACING_AXIS_HYSTERESIS && ax > 0.15) {
+      nextDir = svx >= 0 ? "right" : "left";
+    } else if ((cur === "down" && svy < -0.22) || (cur === "up" && svy > 0.22)) {
+      nextDir = svy >= 0 ? "down" : "up";
+    }
+  }
+
+  if (nextDir !== cur) {
+    if (isStartingWalk || isReversal || (actor.dirHoldTimer || 0) <= 0) {
+      actor.dir = nextDir;
+      actor.face = dirToCompatFace(nextDir);
+      actor.dirHoldTimer = FACING_MIN_DWELL_SEC;
+    }
+  } else if (isStartingWalk) {
+    actor.face = dirToCompatFace(cur);
+    actor.dirHoldTimer = FACING_MIN_DWELL_SEC;
+  }
+
+  return actor.dir;
+}
+
+/**
+ * Initializes locomotion state when a path is assigned so Frame 0 immediately faces the real
+ * travel direction (when starting from rest) and never resets walkCycle or flickers mid-walk.
+ */
+function initWalkStartState25D(actor, wasMoving = false) {
+  if (!actor) return;
+  const hasPath = Boolean(actor.path && actor.path.length > 0 && (actor.pathIdx || 0) < actor.path.length);
+  actor.moving = hasPath;
+  if (!hasPath) {
+    actor.isActuallyMoving = false;
+    actor.movingGraceTimer = 0;
+    actor.smoothVx = 0;
+    actor.smoothVy = 0;
+    return;
+  }
+  actor.isActuallyMoving = true;
+  actor.movingGraceTimer = WALK_MOVING_GRACE_SEC;
+  computePathLookahead25D(actor, 24, WALK_LOOKAHEAD_SCRATCH);
+  if (Math.hypot(WALK_LOOKAHEAD_SCRATCH.x, WALK_LOOKAHEAD_SCRATCH.y) > 1e-4) {
+    updateWalkingFacing25D(actor, WALK_LOOKAHEAD_SCRATCH.x, WALK_LOOKAHEAD_SCRATCH.y, 0.016, !wasMoving);
+  }
+}
+
+/**
+ * Advances one actor along its A* path for a simulation step `dt` with continuous corner
+ * carryover, true-velocity `isActuallyMoving` detection, 160ms moving grace hold, monotonic
+ * `walkCycle` progression, smoothed facing hysteresis, and continuous body lean.
+ * Returns `true` strictly on the frame the actor completes final arrival. Zero allocations.
+ */
+function stepActorLocomotion25D(actor, dt, nowMs, ts = 16, anchors = null) {
+  const safeDt = Math.max(dt || 0, 0);
+  if (actor.dirHoldTimer > 0) {
+    actor.dirHoldTimer = Math.max(0, actor.dirHoldTimer - safeDt);
+  }
+
+  if (actor.moving && (!actor.path || actor.pathIdx >= actor.path.length)) {
+    actor.moving = false;
+    actor.isActuallyMoving = false;
+    actor.movingGraceTimer = 0;
+    actor.running = false;
+    actor.smoothVx = 0;
+    actor.smoothVy = 0;
+  }
+
+  let arrivedFinal = false;
+
+  if (actor.moving && actor.pathIdx < actor.path.length) {
+    const yieldUntil = actor.yieldUntilMs || 0;
+    if (nowMs >= yieldUntil) {
+      const prevX = actor.x;
+      const prevY = actor.y;
+      const wasWalking = Boolean(actor.isActuallyMoving);
+      const speed = actor.running ? NPC_RUN_SPEED : NPC_BASE_WALK_SPEED;
+      let remaining = speed * safeDt;
+      let stepsGuard = 0;
+
+      while (remaining > 1e-5 && actor.pathIdx < actor.path.length && stepsGuard++ < 16) {
+        const wp = actor.path[actor.pathIdx];
+        if (!wp) {
+          actor.pathIdx = actor.path.length;
+          arrivedFinal = true;
+          break;
+        }
+        const dx = wp.x - actor.x;
+        const dy = wp.y - actor.y;
+        const dist = Math.hypot(dx, dy);
+
+        if (dist <= remaining) {
+          actor.x = wp.x;
+          actor.y = wp.y;
+          remaining -= dist;
+          actor.pathIdx++;
+          const doorRank = anchors && typeof anchors.touchDoorway === "function"
+            ? anchors.touchDoorway(actor.id, wp.tx, wp.ty, nowMs, 700)
+            : 0;
+          if (actor.pathIdx >= actor.path.length) {
+            arrivedFinal = true;
+            break;
+          }
+          if (doorRank > 0 && !actor.running) {
+            actor.yieldUntilMs = nowMs + Math.min(500, doorRank * 220);
+            break;
+          }
+        } else {
+          actor.x += (dx / dist) * remaining;
+          actor.y += (dy / dist) * remaining;
+          remaining = 0;
+        }
+      }
+
+      actor.gx = actor.x / ts;
+      actor.gy = actor.y / ts;
+
+      if (arrivedFinal) {
+        actor.moving = false;
+        actor.isActuallyMoving = false;
+        actor.movingGraceTimer = 0;
+        actor.running = false;
+        actor.smoothVx = 0;
+        actor.smoothVy = 0;
+        actor.dirHoldTimer = 0;
+        actor.dir = actor.reservation?.facing || actor.dir;
+        actor.face = dirToCompatFace(actor.dir);
+      } else {
+        const netDx = actor.x - prevX;
+        const netDy = actor.y - prevY;
+        const movedDist = Math.hypot(netDx, netDy);
+        const actualSpeed = movedDist / Math.max(safeDt, 1e-4);
+
+        if (actualSpeed >= WALK_MIN_SPEED_PX_SEC) {
+          actor.movingGraceTimer = WALK_MOVING_GRACE_SEC;
+          actor.isActuallyMoving = true;
+          actor.walkCycle = (actor.walkCycle || 0) + safeDt * (actor.running ? RUN_CYCLE_RATE : WALK_CYCLE_RATE);
+          updateWalkingFacing25D(actor, netDx, netDy, safeDt, !wasWalking);
+        } else {
+          actor.movingGraceTimer = Math.max(0, (actor.movingGraceTimer || 0) - safeDt);
+          actor.isActuallyMoving = actor.movingGraceTimer > 0;
+        }
+      }
+    } else {
+      // Yielding briefly at a crowded doorway: hold walking state across <= 160ms grace
+      actor.movingGraceTimer = Math.max(0, (actor.movingGraceTimer || 0) - safeDt);
+      actor.isActuallyMoving = actor.movingGraceTimer > 0;
+    }
+  } else {
+    actor.isActuallyMoving = false;
+    actor.movingGraceTimer = 0;
+    actor.smoothVx = 0;
+    actor.smoothVy = 0;
+  }
+
+  // Smooth continuous walking body lean (-1 left, +1 right, 0 up/down/idle) — zero pops on turns
+  const targetLean = actor.isActuallyMoving
+    ? (actor.dir === "left" ? -1 : actor.dir === "right" ? 1 : 0)
+    : 0;
+  const leanAlpha = 1 - Math.exp(-Math.max(safeDt, 0.001) * 12.0);
+  const nextLean = lerp(Number.isFinite(actor.walkLean) ? actor.walkLean : 0, targetLean, leanAlpha);
+  actor.walkLean = targetLean === 0 && Math.abs(nextLean) < 0.005 ? 0 : nextLean;
+
+  return arrivedFinal;
 }
 
 function drawRoundedRectPath(g, x, y, w, h, radii) {
@@ -1308,6 +1577,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
     wy: 0,
     dir: "down",
     seatKind: "stand",
+    isMoving: false,
+    inTransit: false,
+    walkLean: 0,
     activity: "idle",
     simTime: 0,
     walkCycle: 0,
@@ -1805,6 +2077,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
         a.pathIdx = 0;
         a.moving = false;
         a.isActuallyMoving = false;
+        a.movingGraceTimer = 0;
+        a.dirHoldTimer = 0;
+        a.smoothVx = 0;
+        a.smoothVy = 0;
+        a.walkLean = 0;
         a.running = false;
       }
     }
@@ -2197,6 +2474,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
         pathIdx: 0,
         moving: false,
         isActuallyMoving: false,
+        movingGraceTimer: 0,
+        dirHoldTimer: 0,
+        smoothVx: 0,
+        smoothVy: 0,
+        walkLean: 0,
         running: false,
         yieldUntilMs: 0,
         isAmbientRoaming: false,
@@ -2435,6 +2717,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
       actor.pathIdx = 0;
       actor.moving = false;
       actor.isActuallyMoving = false;
+      actor.movingGraceTimer = 0;
+      actor.dirHoldTimer = 0;
+      actor.smoothVx = 0;
+      actor.smoothVy = 0;
       actor.dir = rec.facing || actor.dir;
       actor.face = dirToCompatFace(actor.dir);
       return;
@@ -2445,12 +2731,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
       out: actor.path,
     });
     actor.pathIdx = 0;
-    actor.moving = actor.path.length > 0;
-    actor.isActuallyMoving = actor.moving;
+    initWalkStartState25D(actor, prevMoving);
   }
 
   function commandActorToReservation(actor, rec, run = false) {
     if (!actor || !rec || !pathfinder) return;
+    const prevMoving = actor.moving;
     actor.zone = rec.zone;
     actor.slotId = rec.slotId;
     actor.requestedZone = rec.zone;
@@ -2460,14 +2746,32 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (actor.kind === "employee") {
       actor.isAmbientRoaming = false;
     }
+    const dist = Math.hypot(rec.x - actor.x, rec.y - actor.y);
+    if (dist < 2.5) {
+      const ts = layout.tileSize || 16;
+      actor.x = rec.x;
+      actor.y = rec.y;
+      actor.gx = actor.x / ts;
+      actor.gy = actor.y / ts;
+      actor.path.length = 0;
+      actor.pathIdx = 0;
+      actor.moving = false;
+      actor.isActuallyMoving = false;
+      actor.movingGraceTimer = 0;
+      actor.dirHoldTimer = 0;
+      actor.smoothVx = 0;
+      actor.smoothVy = 0;
+      actor.dir = rec.facing || actor.dir;
+      actor.face = dirToCompatFace(actor.dir);
+      return;
+    }
     const curTile = pathfinder.worldToTile(actor.x, actor.y);
     pathfinder.findPath(curTile.tx, curTile.ty, rec.tx, rec.ty, {
       simplify: true,
       out: actor.path,
     });
     actor.pathIdx = 0;
-    actor.moving = actor.path.length > 0;
-    actor.isActuallyMoving = actor.moving;
+    initWalkStartState25D(actor, prevMoving);
   }
 
   function countRealCitizens() {
@@ -3078,59 +3382,17 @@ export function createOfficeEngine25D(canvas, options = {}) {
       a.typingPhase += dt * (a.activity === "work_desk" && !a.moving ? 2.2 : 1.4);
       if (a.zone === "tavern" && !a.moving) barActive = true;
 
-      a.isActuallyMoving = false;
-      if (a.moving && (!a.path || a.pathIdx >= a.path.length)) {
-        a.moving = false;
-        a.running = false;
-      }
-
-      if (a.moving && a.pathIdx < a.path.length) {
-        if (nowMs >= a.yieldUntilMs) {
-          const wp = a.path[a.pathIdx];
-          const dx = wp.x - a.x;
-          const dy = wp.y - a.y;
-          const dist = Math.hypot(dx, dy);
-          const speed = a.running ? NPC_RUN_SPEED : NPC_BASE_WALK_SPEED;
-          const step = speed * dt;
-
-          if (dist <= step) {
-            a.x = wp.x;
-            a.y = wp.y;
-            a.pathIdx++;
-            const doorRank = anchors.touchDoorway(a.id, wp.tx, wp.ty, nowMs, 700);
-            if (doorRank > 0 && !a.running) {
-              a.yieldUntilMs = nowMs + Math.min(500, doorRank * 220);
-            }
-            if (a.pathIdx >= a.path.length) {
-              a.moving = false;
-              a.isActuallyMoving = false;
-              a.running = false;
-              if (a.kind === "employee" && a.isAmbientRoaming) {
-                a.isAmbientRoaming = false;
-                a.nextAmbientRoamAt = simTime + 18 + Math.random() * 26;
-              }
-              a.dir = a.reservation?.facing || a.dir;
-              a.face = dirToCompatFace(a.dir);
-              if (a.zone === "tavern") {
-                a.carryCup = true;
-                brewBoostTimer = Math.max(brewBoostTimer, 4.5);
-              } else if (a.activity === "work_desk") {
-                a.carryCup = false;
-              }
-            } else if (dist > 1e-4) {
-              a.isActuallyMoving = true;
-              a.walkCycle += dt * (a.running ? 14.0 : 9.6);
-            }
-          } else {
-            a.x += (dx / dist) * step;
-            a.y += (dy / dist) * step;
-            a.isActuallyMoving = true;
-            a.walkCycle += dt * (a.running ? 14.0 : 9.6);
-            a.dir = dirFromDelta(dx, dy, a.dir);
-            a.face = dirToCompatFace(a.dir);
-          }
-          a.gx = a.x / ts;
-          a.gy = a.y / ts;
+      const arrivedFinal = stepActorLocomotion25D(a, dt, nowMs, ts, anchors);
+      if (arrivedFinal) {
+        if (a.kind === "employee" && a.isAmbientRoaming) {
+          a.isAmbientRoaming = false;
+          a.nextAmbientRoamAt = simTime + 18 + Math.random() * 26;
+        }
+        if (a.zone === "tavern") {
+          a.carryCup = true;
+          brewBoostTimer = Math.max(brewBoostTimer, 4.5);
+        } else if (a.activity === "work_desk") {
+          a.carryCup = false;
         }
       }
 
@@ -3569,6 +3831,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const wy = ptScratchA.y;
     const depthScale = computeActorDepthScale(a, seatKind);
 
+    const inTransit = Boolean(a.moving && a.path && a.pathIdx < a.path.length);
     colleagueEnvScratch.baseX = wx;
     colleagueEnvScratch.baseY = wy;
     colleagueEnvScratch.wx = wx;
@@ -3576,6 +3839,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
     colleagueEnvScratch.dir = a.dir || "down";
     colleagueEnvScratch.seatKind = seatKind;
     colleagueEnvScratch.isMoving = Boolean(a.moving && a.isActuallyMoving);
+    colleagueEnvScratch.inTransit = inTransit;
+    colleagueEnvScratch.walkLean = Number.isFinite(a.walkLean) ? a.walkLean : 0;
     colleagueEnvScratch.activity = a.activity || "idle";
     colleagueEnvScratch.simTime = simTime;
     colleagueEnvScratch.walkCycle = a.walkCycle || 0;

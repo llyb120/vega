@@ -15,6 +15,16 @@ import {
   resolveColleaguePalette25D,
   selectSpriteFrame25D,
 } from "../web/src/office-colleague-25d.js";
+import {
+  FACING_MIN_DWELL_SEC,
+  WALK_CYCLE_RATE,
+  WALK_MOVING_GRACE_SEC,
+  createOfficeEngine25D,
+  initWalkStartState25D,
+  stepActorLocomotion25D,
+  updateWalkingFacing25D,
+} from "../web/src/office-engine-25d.js";
+import { generateOfficeLayout } from "../shared/office-layout";
 
 const SKIN_HEX: Record<string, string> = {
   fair: "#fae2cf",
@@ -722,5 +732,521 @@ test("polish invariants: back-facing calm desk work, zero alert jumping, zero ai
     cheerEnv.simTime = t;
     const cy = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, cheerActor, cheerEnv);
     assert.equal(cy, cheerCy0, `cheer_deliver cy must remain calmly grounded with ZERO vertical jump (t=${t}: ${cy} !== ${cheerCy0})`);
+  }
+});
+
+function createWalkTestActor(overrides: Record<string, any> = {}) {
+  return {
+    id: "emp-walk-test",
+    kind: "employee",
+    x: 100,
+    y: 100,
+    gx: 100 / 16,
+    gy: 100 / 16,
+    dir: "up",
+    face: "NE",
+    path: [] as Array<{ tx: number; ty: number; x: number; y: number }>,
+    pathIdx: 0,
+    moving: false,
+    isActuallyMoving: false,
+    movingGraceTimer: 0,
+    dirHoldTimer: 0,
+    smoothVx: 0,
+    smoothVy: 0,
+    walkLean: 0,
+    running: false,
+    yieldUntilMs: 0,
+    walkCycle: 0,
+    reservation: { facing: "down" },
+    ...overrides,
+  };
+}
+
+test("walking regression (a): tiny dt frames, coincident waypoint corners & brief doorway yields never snap to 1-frame idle", () => {
+  const actor = createWalkTestActor({
+    x: 104,
+    y: 104,
+    dir: "up",
+    path: [
+      { tx: 6, ty: 6, x: 104, y: 104 }, // coincident zero-dist waypoint!
+      { tx: 9, ty: 6, x: 152, y: 104 },
+      { tx: 9, ty: 9, x: 152, y: 152 },
+    ],
+  });
+
+  // Walk start immediately aligns Frame 0 facing to travel path ("right", not stale desk "up")
+  initWalkStartState25D(actor, false);
+  assert.equal(actor.moving, true);
+  assert.equal(actor.isActuallyMoving, true);
+  assert.equal(actor.dir, "right", "Frame 0 of walk start must immediately face travel direction, never stale seat facing");
+
+  let nowMs = 1000;
+  const tinyDts = [0.001, 0.002, 0.003, 0.0015, 0.004, 0.016, 0.002, 0.016, 0.001];
+  for (let i = 0; i < 65; i++) {
+    const dt = tinyDts[i % tinyDts.length];
+    nowMs += dt * 1000;
+    const arrived = stepActorLocomotion25D(actor, dt, nowMs, 16, null);
+    if (arrived) break;
+    assert.equal(
+      actor.isActuallyMoving,
+      true,
+      `Frame ${i} (dt=${dt}): isActuallyMoving must stay true across tiny dt ticks & corners`,
+    );
+  }
+  assert.equal(actor.moving, true, "Actor should still be mid-path before doorway yield check");
+
+  // Trigger a short doorway yield (100ms < 160ms movingGraceTimer): must hold walking state continuously
+  actor.yieldUntilMs = nowMs + 100;
+  for (let i = 0; i < 6; i++) {
+    const dt = 0.016;
+    nowMs += dt * 1000;
+    stepActorLocomotion25D(actor, dt, nowMs, 16, null);
+    assert.equal(actor.isActuallyMoving, true, `Short yield (${(i + 1) * 16}ms) must stay in walking state via grace timer`);
+  }
+
+  // Trigger a longer doorway yield (260ms > 160ms grace): settles smoothly to neutral pause, NEVER actions sheet!
+  actor.yieldUntilMs = nowMs + 260;
+  let droppedAfterGrace = false;
+  const walkImg = { naturalWidth: 640, naturalHeight: 576 };
+  const actionsImg = { naturalWidth: 640, naturalHeight: 384 };
+  const sheets = {
+    walkImg,
+    walkMeta: { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 },
+    actionsImg,
+    actionsMeta: { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 },
+  };
+  const out = { img: null as any, meta: null as any, col: -1, row: -1, mirrorX: 1, isAction: false };
+  for (let i = 0; i < 16; i++) {
+    const dt = 0.016;
+    nowMs += dt * 1000;
+    stepActorLocomotion25D(actor, dt, nowMs, 16, null);
+    if (!actor.isActuallyMoving) {
+      droppedAfterGrace = true;
+      for (const act of ["work_desk", "sit_coffee", "chat_pair", "cheer_deliver", "alert_help", "inspect_board"] as const) {
+        selectSpriteFrame25D(
+          sheets, actor.dir, act, "stand",
+          false, false, act === "cheer_deliver", act === "alert_help", act === "chat_pair", false,
+          actor.walkCycle, 0, 2.0, 0, false, out, "servingTray", true,
+        );
+        assert.equal(out.img, walkImg, `Mid-transit pause (${act}) MUST stay on walkImg, never flash actionsImg`);
+        assert.equal(out.col, 1, `Mid-transit pause (${act}) MUST settle cleanly on neutral Col 1`);
+        assert.equal(out.isAction, false);
+      }
+    }
+  }
+  assert.equal(droppedAfterGrace, true, `Stationary doorway yield > ${WALK_MOVING_GRACE_SEC * 1000}ms should cleanly transition to neutral pause`);
+});
+
+test("walking regression (b): 45-degree diagonal paths across IEEE-754 boundaries & A* turns have zero 1-frame dir flicker", () => {
+  // Pure 45° diagonal crossing IEEE-754 power-of-2 boundary (x crosses 256 while y stays in 128..256)
+  const diagActor = createWalkTestActor({
+    x: 248,
+    y: 120,
+    dir: "down",
+    path: [{ tx: 22, ty: 14, x: 360, y: 232 }],
+  });
+  initWalkStartState25D(diagActor, false);
+  const initialDir = diagActor.dir;
+  let nowMs = 2000;
+  let flips = 0;
+  let prevDir = initialDir;
+  for (let f = 0; f < 220; f++) {
+    nowMs += 16;
+    const arrived = stepActorLocomotion25D(diagActor, 0.016, nowMs, 16, null);
+    if (arrived) break;
+    if (diagActor.dir !== prevDir) {
+      flips++;
+      prevDir = diagActor.dir;
+    }
+  }
+  assert.equal(flips, 0, `Pure 45° diagonal walk across IEEE-754 boundary must produce ZERO dir flips, got ${flips}`);
+
+  // Zigzag + 90-degree corner path: every facing change during walking must dwell >= FACING_MIN_DWELL_SEC
+  const cornerActor = createWalkTestActor({
+    x: 80,
+    y: 80,
+    dir: "right",
+    path: [
+      { tx: 10, ty: 5, x: 160, y: 80 },  // 80px right
+      { tx: 10, ty: 6, x: 160, y: 84 },  // tiny 4px down blip (< 90ms) -> filtered out!
+      { tx: 14, ty: 6, x: 224, y: 84 },  // 64px right
+      { tx: 14, ty: 12, x: 224, y: 180 }, // 96px genuine 90° down turn
+      { tx: 18, ty: 12, x: 288, y: 180 }, // 64px genuine 90° right turn
+    ],
+  });
+  initWalkStartState25D(cornerActor, false);
+  let elapsed = 0;
+  let lastChangeAt = 0;
+  prevDir = cornerActor.dir;
+  const dirChanges: Array<{ from: string; to: string; dwellSec: number }> = [];
+  for (let f = 0; f < 500; f++) {
+    const dt = 0.016;
+    elapsed += dt;
+    nowMs += 16;
+    const arrived = stepActorLocomotion25D(cornerActor, dt, nowMs, 16, null);
+    if (arrived) break;
+    if (cornerActor.dir !== prevDir) {
+      dirChanges.push({ from: prevDir, to: cornerActor.dir, dwellSec: elapsed - lastChangeAt });
+      prevDir = cornerActor.dir;
+      lastChangeAt = elapsed;
+    }
+  }
+  assert.ok(dirChanges.length >= 2, `Expected genuine 90° turns to register, got ${JSON.stringify(dirChanges)}`);
+  for (const ch of dirChanges) {
+    assert.ok(
+      ch.dwellSec >= FACING_MIN_DWELL_SEC - 1e-6,
+      `Direction change ${ch.from}->${ch.to} flickered after only ${(ch.dwellSec * 1000).toFixed(1)}ms (< ${FACING_MIN_DWELL_SEC * 1000}ms)`,
+    );
+  }
+
+  // True 180-degree path reversal immediately turns without lag
+  const revActor = createWalkTestActor({ dir: "right", smoothVx: 1, smoothVy: 0, dirHoldTimer: 0.14 });
+  updateWalkingFacing25D(revActor, -16, 0, 0.016, false);
+  assert.equal(revActor.dir, "left", "True 180° reversal must turn immediately despite active dwell timer");
+});
+
+test("walking regression (c): mid-walk applySnapshot never clobbers walking dir, resets walkCycle, or flashes seated/action pose", () => {
+  const layout = generateOfficeLayout("walk-snap-test", 42, 4);
+  const canvasListeners = new Map<string, Array<(ev: any) => void>>();
+  const { ctx } = createStrictMockCtx(false);
+  const engineCtx: any = {
+    ...ctx,
+    clearRect() {},
+    measureText(t: string) {
+      return { width: String(t || "").length * 6 };
+    },
+    drawImage() {},
+    strokeRect() {},
+    roundRect() {},
+    createPattern() {
+      return null;
+    },
+  };
+  const mockCanvas: any = {
+    width: 1200,
+    height: 700,
+    style: { width: "", height: "", cursor: "default" },
+    getContext() {
+      return engineCtx;
+    },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 1200, height: 700 };
+    },
+    addEventListener(type: string, fn: (ev: any) => void) {
+      if (!canvasListeners.has(type)) canvasListeners.set(type, []);
+      canvasListeners.get(type)!.push(fn);
+    },
+    removeEventListener() {},
+    setPointerCapture() {},
+    hasPointerCapture() {
+      return false;
+    },
+    releasePointerCapture() {},
+  };
+
+  const rafHolder: { cb: ((t: number) => void) | null } = { cb: null };
+  const origRaf = (globalThis as any).requestAnimationFrame;
+  const origCancelRaf = (globalThis as any).cancelAnimationFrame;
+  (globalThis as any).requestAnimationFrame = (cb: (t: number) => void) => {
+    rafHolder.cb = cb;
+    return 1;
+  };
+  (globalThis as any).cancelAnimationFrame = () => {
+    rafHolder.cb = null;
+  };
+
+  try {
+    let lastHover: any = null;
+    const engine = createOfficeEngine25D(mockCanvas, {
+      layout,
+      showResidents: false,
+    });
+    engine.setCallbacks({
+      onHoverChange(h: any) {
+        lastHover = h;
+      },
+    });
+    engine.applySnapshot({
+      groupId: "walk-snap-test",
+      town: { layoutSeed: 42, townHour: 11, weather: "sun", residentMode: "off" },
+      npcs: [
+        {
+          employeeId: "emp-walker",
+          name: "Walker",
+          avatar: "pixel:coder:blue",
+          zone: "plaza",
+          activity: "idle",
+          priority: "autonomous",
+          stateVersion: 1,
+        },
+      ],
+    });
+
+    // Command employee from plaza across office to workshop desk
+    engine.applySnapshot({
+      groupId: "walk-snap-test",
+      town: { layoutSeed: 42, townHour: 11, weather: "sun", residentMode: "off" },
+      npcs: [
+        {
+          employeeId: "emp-walker",
+          name: "Walker",
+          avatar: "pixel:coder:blue",
+          zone: "workshop",
+          activity: "work_desk",
+          priority: "task_running",
+          stateVersion: 2,
+        },
+      ],
+    });
+
+    // Tick once so screenBox is populated, then resolve the live actor reference via pickAt
+    let simMs = 5000;
+    if (rafHolder.cb) rafHolder.cb(simMs);
+    engine.setHoveredNpc("emp-walker");
+    assert.ok(lastHover && Number.isFinite(lastHover.clientX) && Number.isFinite(lastHover.clientY), "Expected hover screenBox for emp-walker");
+    const picked = engine.pickAt(lastHover.clientX, lastHover.clientY);
+    assert.ok(picked && picked.id === "emp-walker" && picked.data, "Expected pickAt to resolve live emp-walker actor");
+    const liveActor = picked.data;
+    assert.equal(liveActor.moving, true, "emp-walker should be actively walking from plaza to workshop");
+
+    // Advance mid-walk and bombard with periodic snapshots carrying conflicting facing & destination activities
+    let snapshotChecks = 0;
+    let prevWalkCycle = liveActor.walkCycle;
+    let prevX = liveActor.x;
+    let prevY = liveActor.y;
+    for (let f = 0; f < 40; f++) {
+      simMs += 16;
+      if (rafHolder.cb) rafHolder.cb(simMs);
+      if (!liveActor.moving) break;
+
+      assert.equal(liveActor.isActuallyMoving, true, `Frame ${f}: actor mid-walk must keep isActuallyMoving=true`);
+      assert.ok(liveActor.walkCycle > prevWalkCycle, `Frame ${f}: walkCycle must advance monotonically mid-walk`);
+      const stepDist = Math.hypot(liveActor.x - prevX, liveActor.y - prevY);
+      assert.ok(stepDist > 0.1 && stepDist < 4.0, `Frame ${f}: unexpected position jump (${stepDist.toFixed(3)}px)`);
+      prevWalkCycle = liveActor.walkCycle;
+      prevX = liveActor.x;
+      prevY = liveActor.y;
+
+      if (f === 6 || f === 14 || f === 22) {
+        const beforeDir = liveActor.dir;
+        const beforeCycle = liveActor.walkCycle;
+        const beforeX = liveActor.x;
+        const beforeY = liveActor.y;
+        const conflictingFacing = beforeDir === "up" ? "down" : beforeDir === "left" ? "right" : "up";
+
+        engine.applySnapshot({
+          groupId: "walk-snap-test",
+          town: { layoutSeed: 42, townHour: 11, weather: "sun", residentMode: "off" },
+          npcs: [
+            {
+              employeeId: "emp-walker",
+              name: "Walker",
+              avatar: "pixel:coder:blue",
+              zone: "workshop",
+              activity: f === 14 ? "cheer_deliver" : f === 22 ? "chat_pair" : "work_desk",
+              facing: conflictingFacing,
+              priority: "task_running",
+              stateVersion: 2,
+            },
+          ],
+        });
+
+        assert.equal(liveActor.dir, beforeDir, `Mid-walk applySnapshot (frame ${f}) MUST NOT overwrite walking dir with server facing=${conflictingFacing}`);
+        assert.equal(liveActor.walkCycle, beforeCycle, `Mid-walk applySnapshot (frame ${f}) MUST NOT reset walkCycle`);
+        assert.equal(liveActor.x, beforeX, `Mid-walk applySnapshot (frame ${f}) MUST NOT snap x`);
+        assert.equal(liveActor.y, beforeY, `Mid-walk applySnapshot (frame ${f}) MUST NOT snap y`);
+        assert.equal(liveActor.moving, true, `Mid-walk applySnapshot (frame ${f}) MUST preserve moving=true`);
+        assert.equal(liveActor.isActuallyMoving, true, `Mid-walk applySnapshot (frame ${f}) MUST preserve isActuallyMoving=true`);
+        snapshotChecks++;
+      }
+    }
+
+    assert.ok(snapshotChecks >= 2, `Expected >= 2 mid-walk applySnapshot assertions while in transit, got ${snapshotChecks}`);
+    engine.destroy();
+  } finally {
+    (globalThis as any).requestAnimationFrame = origRaf;
+    (globalThis as any).cancelAnimationFrame = origCancelRaf;
+  }
+
+  // Also verify drawColleague25D & selectSpriteFrame25D strictly refuse seated/action frames while inTransit=true
+  const { ctx: strictCtx, counters } = createStrictMockCtx(true);
+  const transitActor = buildActorForRole("coder", "blue", 1);
+  transitActor.moving = true;
+  transitActor.activity = "work_desk";
+  transitActor.urgent = true;
+  transitActor.waveTimer = 1.2;
+  const transitEnv = {
+    baseX: 320,
+    baseY: 220,
+    dir: "right",
+    seatKind: "sit_desk",
+    isMoving: false,
+    inTransit: true,
+    walkLean: 0.5,
+    activity: "cheer_deliver",
+    simTime: 2.0,
+    walkCycle: 1.8,
+    reducedMotion: false,
+    lit: { nightFactor: 0, duskFactor: 0, sunAlpha: 0.25, lampGlow: 0.05, screenGlow: 0.1, interiorWarmLift: 0 },
+    darkUi: false,
+    isSelected: false,
+    isHovered: false,
+    isPinned: false,
+    isScheduledDoze: false,
+    drawFloatingZzz: () => {},
+  };
+  const cy = drawColleague25D(strictCtx as unknown as CanvasRenderingContext2D, transitActor, transitEnv);
+  assert.ok(Math.abs(cy - 220) < 0.6, `inTransit actor must NOT receive seated seatLift (5px) even if stale seatKind/activity is present, got cy=${cy}`);
+  transitEnv.reducedMotion = true;
+  assert.equal(drawColleague25D(strictCtx as unknown as CanvasRenderingContext2D, transitActor, transitEnv), 220);
+
+  const walkImg = { naturalWidth: 640, naturalHeight: 576 };
+  const actionsImg = { naturalWidth: 640, naturalHeight: 384 };
+  const sheets = {
+    walkImg,
+    walkMeta: { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 },
+    actionsImg,
+    actionsMeta: { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 },
+  };
+  const out = { img: null as any, meta: null as any, col: -1, row: -1, mirrorX: 1, isAction: false };
+  selectSpriteFrame25D(
+    sheets, "right", "work_desk", "sit_desk",
+    false, false, true, true, true, true,
+    1.8, 0, 2.0, 0, false, out, "servingTray", true,
+  );
+  assert.equal(out.img, walkImg, "inTransit pause must NEVER flash actionsImg");
+  assert.equal(out.row, 1, "inTransit pause must preserve travel row (right=1), never back-facing desk Row 2");
+  assert.equal(out.col, 1, "inTransit pause must hold calm neutral Col 1");
+  assert.equal(counters.shadowBlurSets, 0);
+  assert.equal(counters.gradientCalls, 0);
+  assert.equal(counters.nonFiniteArgs, 0);
+});
+
+test("walking regression (d): walk cycle cadence is continuous, monotonic (~5.5-6.5 fps), with C-infinity smooth bob <= 1.8px", () => {
+  const fps = WALK_CYCLE_RATE / (Math.PI * 0.5);
+  assert.ok(fps >= 5.5 && fps <= 6.5, `Natural walk cadence must sit in 5.5..6.5 fps, got ${fps.toFixed(2)} fps`);
+
+  const actor = createWalkTestActor({
+    x: 64,
+    y: 128,
+    dir: "right",
+    walkCycle: 0.05,
+    path: [{ tx: 22, ty: 8, x: 360, y: 128 }],
+  });
+  initWalkStartState25D(actor, false);
+
+  const walkImg = { naturalWidth: 640, naturalHeight: 576 };
+  const actionsImg = { naturalWidth: 640, naturalHeight: 384 };
+  const sheets = {
+    walkImg,
+    walkMeta: { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 },
+    actionsImg,
+    actionsMeta: { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 },
+  };
+  const out = { img: null as any, meta: null as any, col: -1, row: -1, mirrorX: 1, isAction: false };
+  const { ctx } = createStrictMockCtx(true);
+  const renderActor = buildActorForRole("coder", "blue", 0);
+  renderActor.moving = true;
+
+  let prevCycle = actor.walkCycle;
+  let prevCol = -1;
+  const colTransitions: Array<[number, number]> = [];
+  let maxBob = 0;
+  let nowMs = 3000;
+
+  for (let f = 0; f < 140; f++) {
+    nowMs += 16;
+    const arrived = stepActorLocomotion25D(actor, 0.016, nowMs, 16, null);
+    if (arrived) break;
+    assert.ok(actor.walkCycle > prevCycle, `walkCycle must advance strictly monotonically (frame ${f})`);
+    prevCycle = actor.walkCycle;
+
+    selectSpriteFrame25D(
+      sheets, actor.dir, "stroll", "walk",
+      true, false, false, false, false, false,
+      actor.walkCycle, 0, f * 0.016, 0, false, out, null, true,
+    );
+    assert.equal(out.img, walkImg);
+    assert.equal(out.row, 1);
+    if (prevCol !== -1 && out.col !== prevCol) {
+      assert.equal(
+        out.col,
+        (prevCol + 1) & 3,
+        `Walk frame column must progress monotonically 0->1->2->3->0, jumped ${prevCol}->${out.col}`,
+      );
+      colTransitions.push([prevCol, out.col]);
+    }
+    prevCol = out.col;
+
+    const cy = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, renderActor, {
+      baseX: 200,
+      baseY: 200,
+      dir: actor.dir,
+      seatKind: "walk",
+      isMoving: true,
+      inTransit: true,
+      walkCycle: actor.walkCycle,
+      walkLean: actor.walkLean,
+      simTime: f * 0.016,
+      reducedMotion: false,
+      lit: { nightFactor: 0, duskFactor: 0, sunAlpha: 0.25, lampGlow: 0.05, screenGlow: 0.1, interiorWarmLift: 0 },
+      darkUi: false,
+      isSelected: false,
+      isHovered: false,
+      isPinned: false,
+      isScheduledDoze: false,
+      drawFloatingZzz: () => {},
+    });
+    const bob = 200 - cy;
+    assert.ok(bob >= -1e-6 && bob <= 1.8 + 1e-6, `Walk bob must stay within [0, 1.8px], got ${bob.toFixed(4)}px`);
+    if (bob > maxBob) maxBob = bob;
+  }
+
+  assert.ok(colTransitions.length >= 8, `Expected multiple full 4-frame walk cycles, got ${colTransitions.length} transitions`);
+  assert.ok(maxBob > 1.0 && maxBob <= 1.8, `Expected smooth gentle walk bob in (1.0, 1.8]px, got ${maxBob.toFixed(3)}px`);
+
+  // Verify C-infinity continuity across exact walk frame boundaries (0, pi/2, pi, 3pi/2)
+  const eps = 1e-4;
+  for (const boundary of [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5]) {
+    const cyMinus = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, renderActor, {
+      baseX: 200,
+      baseY: 200,
+      dir: "right",
+      seatKind: "walk",
+      isMoving: true,
+      inTransit: true,
+      walkCycle: boundary - eps,
+      simTime: 1,
+      reducedMotion: false,
+      lit: { nightFactor: 0, duskFactor: 0, sunAlpha: 0.25, lampGlow: 0.05, screenGlow: 0.1, interiorWarmLift: 0 },
+      darkUi: false,
+      isSelected: false,
+      isHovered: false,
+      isPinned: false,
+      isScheduledDoze: false,
+      drawFloatingZzz: () => {},
+    });
+    const cyPlus = drawColleague25D(ctx as unknown as CanvasRenderingContext2D, renderActor, {
+      baseX: 200,
+      baseY: 200,
+      dir: "right",
+      seatKind: "walk",
+      isMoving: true,
+      inTransit: true,
+      walkCycle: boundary + eps,
+      simTime: 1,
+      reducedMotion: false,
+      lit: { nightFactor: 0, duskFactor: 0, sunAlpha: 0.25, lampGlow: 0.05, screenGlow: 0.1, interiorWarmLift: 0 },
+      darkUi: false,
+      isSelected: false,
+      isHovered: false,
+      isPinned: false,
+      isScheduledDoze: false,
+      drawFloatingZzz: () => {},
+    });
+    assert.ok(
+      Math.abs(cyPlus - cyMinus) < 0.01,
+      `Walk bob must be continuous across frame boundary ${boundary.toFixed(3)}: delta=${Math.abs(cyPlus - cyMinus)}`,
+    );
   }
 });
