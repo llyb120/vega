@@ -18,6 +18,7 @@ import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
+import { check } from "./auth";
 import { Vault, VAULT_USAGE } from "./vault";
 import { requireSceneModel, schedulerLimits, type Config } from "./config";
 import { assertAndReserveBotInTx, BotLimitError, getBotCreationSnapshot, getBotPolicy } from "./bot-policy";
@@ -204,6 +205,8 @@ export type Task = Obj & TaskChainFields & {
   deviceOnly?: boolean;
   /** Set when the task was started from a group chat (groups.ts): where its notices go and who asked for it. */
   group?: TaskGroup;
+  /** Recorded DM chatSource seqs (persisted across subsequent chatSource updates so task topic keeps all kickoffs). */
+  chatSourceSeqs?: number[];
   /** Images and files of the messages that started or supplemented the task; each run passes on the new ones. */
   attachments?: { images: NonNullable<Message["images"]>; files: NonNullable<Message["files"]> };
   /** 用户点名的定时。没有它，调度器不会为了找活而醒来。 */
@@ -1691,7 +1694,11 @@ export class Employee {
   async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean): Promise<boolean> {
     if (!(group && await this.runtime.groups?.post(group, this.employeeId, message, wake))) {
       if (!chatSession) return false;
-      const saved = await this.store.append(chatSession, message);
+      const topicTaskId = message.topicTaskId ?? (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
+      const saved = await this.store.append(chatSession, {
+        ...message,
+        ...(topicTaskId ? { topicTaskId } : {}),
+      });
       this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
       // Session-scoped signal so other open chats refresh without waiting for employee_changed.
       this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", undefined, chatSession));
@@ -2507,11 +2514,186 @@ export class Employee {
   }
   /** Batch task status map scoped to this employee (used by chat delivery bubbles to avoid false "deleted" state). */
   async taskStatusMap(ids: string[]): Promise<Record<string, string>> {
+    const { taskStatus } = await this.taskInfoMap(ids);
+    return taskStatus;
+  }
+  /** Batch task status + compact topic metadata scoped to this employee in a single DB query (SQLite + MySQL safe). */
+  async taskInfoMap(ids: string[]): Promise<{
+    taskStatus: Record<string, string>;
+    taskMeta: Record<string, { id: string; title: string; status: string; chainId?: string; chainSeq?: number }>;
+  }> {
     const found = await this.store.employeeTasksByIds(ids);
-    const out: Record<string, string> = {};
+    const taskStatus: Record<string, string> = {};
+    const taskMeta: Record<string, { id: string; title: string; status: string; chainId?: string; chainSeq?: number }> = {};
     for (const [taskId, entry] of found) {
       if (entry.employee === this.employeeId && typeof entry.task?.status === "string") {
-        out[taskId] = entry.task.status;
+        taskStatus[taskId] = entry.task.status;
+        const rawTitle = String(entry.task.title || entry.task.text || "").replace(/\s+/g, " ").trim();
+        taskMeta[taskId] = {
+          id: taskId,
+          title: rawTitle ? [...rawTitle].slice(0, 80).join("") : taskId,
+          status: entry.task.status,
+          ...(entry.task.chainId ? { chainId: entry.task.chainId } : {}),
+          ...(typeof entry.task.chainSeq === "number" ? { chainSeq: entry.task.chainSeq } : {}),
+        };
+      }
+    }
+    return { taskStatus, taskMeta };
+  }
+  /** Collect DM conversation messages belonging to a specific task (and its same-employee task chain), mirroring Groups.topicMessages. */
+  async topicMessages(rawTaskId: string): Promise<Message[]> {
+    const taskId = typeof rawTaskId === "string" ? rawTaskId.trim() : "";
+    check(taskId && taskId.length <= 128, 400, "Invalid task ID");
+    const task = await this.findTask(taskId);
+    check(task, 404, "任务话题不存在");
+    const profile = await this.profile();
+    if (!profile.chatSession) return [];
+    const { rows } = await this.store.sharedMessages(profile.chatSession);
+    if (!rows.length) return [];
+
+    // 1. Expand chain siblings belonging to this employee (same group scope as target task).
+    const chainIds = new Set<string>([task.id]);
+    const chainTasks: Task[] = [task];
+    const targetGroupId = task.group?.groupId || "";
+    if (task.chainId) {
+      const siblings = await this.store.employeeTasksByChain(this.employeeId, task.chainId);
+      for (const s of siblings) {
+        if ((s.group?.groupId || "") !== targetGroupId) continue;
+        if (!chainIds.has(s.id)) {
+          chainIds.add(s.id);
+          chainTasks.push(s);
+        }
+      }
+    }
+
+    const bySeq = new Map<number, Message>();
+    for (const m of rows) if (typeof m.seq === "number") bySeq.set(m.seq, m);
+
+    const otherTopic = (m: Message) =>
+      Boolean(m.topicTaskId && !chainIds.has(m.topicTaskId)) ||
+      Boolean(m.tasks?.length && !m.tasks.some((c) => chainIds.has(c.id)));
+    const belongs = (m: Message) =>
+      Boolean(m.topicTaskId && chainIds.has(m.topicTaskId)) ||
+      Boolean(m.tasks?.some((c) => chainIds.has(c.id))) ||
+      Boolean(m.taskRefs?.length === 1 && chainIds.has(m.taskRefs[0].id)) ||
+      Boolean(m.quote?.taskId && chainIds.has(m.quote.taskId) && !otherTopic(m));
+
+    // 2. Seed from chatSourceSeqs & chatSource across chain tasks.
+    const related = new Set<number>();
+    for (const ct of chainTasks) {
+      if (Array.isArray(ct.chatSourceSeqs)) {
+        for (const seq of ct.chatSourceSeqs) if (typeof seq === "number" && seq > 0) related.add(seq);
+      }
+      if (ct.chatSource?.session === profile.chatSession && typeof ct.chatSource.seq === "number" && ct.chatSource.seq > 0) {
+        related.add(ct.chatSource.seq);
+      }
+    }
+
+    // 3. Recover DM turns whose tool calls/receipts created, managed, or inspected a task in chainIds.
+    const hasSeedBeforeCreate = [...related].some((seq) => {
+      const m = bySeq.get(seq);
+      return m && (!m.at || !task.createdAt || m.at <= task.createdAt + 5000);
+    });
+    const receiptIds = new Set<string>(chainIds);
+    if (!hasSeedBeforeCreate && task.origin) receiptIds.add(String(task.origin));
+    const callArgsById = new Map<string, Obj>();
+    let scanUserSeq: number | undefined;
+    for (const m of rows) {
+      if (m.role === "user") {
+        scanUserSeq = m.seq;
+        callArgsById.clear();
+        continue;
+      }
+      if (m.role === "assistant" && Array.isArray(m.calls)) {
+        for (const c of m.calls) {
+          if (c?.id && c.arguments && typeof c.arguments === "object") callArgsById.set(c.id, c.arguments);
+        }
+        continue;
+      }
+      if (
+        m.role === "tool" &&
+        !m.error &&
+        scanUserSeq !== undefined &&
+        ["employee_task_create", "employee_task_manage", "employee_task_inspect", "employee"].includes(m.name || "")
+      ) {
+        let matchedReceipt = false;
+        const callArgs = m.callId ? callArgsById.get(m.callId) : undefined;
+        const argId = typeof callArgs?.taskId === "string" ? callArgs.taskId : typeof callArgs?.id === "string" ? callArgs.id : "";
+        if (argId && chainIds.has(argId)) matchedReceipt = true;
+        if (!matchedReceipt && typeof m.text === "string" && m.text.trim().startsWith("{")) {
+          try {
+            const parsed = JSON.parse(m.text);
+            const resId = typeof parsed?.id === "string" ? parsed.id : typeof parsed?.task?.id === "string" ? parsed.task.id : "";
+            if (resId && (chainIds.has(resId) || (parsed?.exists !== true && receiptIds.has(resId)))) {
+              matchedReceipt = true;
+            }
+          } catch { /* ignore non-JSON tool output */ }
+        }
+        if (matchedReceipt) {
+          const userMsg = bySeq.get(scanUserSeq);
+          if (userMsg && !otherTopic(userMsg)) related.add(scanUserSeq);
+        }
+      }
+    }
+
+    // 4. Direct membership & 1-hop backward reference walk (replyToSeq / quote.seq).
+    for (const m of rows) {
+      if (typeof m.seq === "number" && belongs(m)) related.add(m.seq);
+    }
+    for (const seq of [...related]) {
+      const m = bySeq.get(seq);
+      if (!m) continue;
+      for (const ref of [m.replyToSeq, m.quote?.seq]) {
+        const earlier = typeof ref === "number" ? bySeq.get(ref) : undefined;
+        if (earlier && !earlier.notice && !otherTopic(earlier)) related.add(ref!);
+      }
+    }
+
+    // 5. Historical DM turn-reply inclusion: attach the assistant's immediate reply message(s) to any related user turn.
+    let activeUserSeq: number | undefined;
+    for (const m of rows) {
+      if (m.role === "user") {
+        activeUserSeq = m.seq;
+        continue;
+      }
+      if (
+        activeUserSeq !== undefined &&
+        related.has(activeUserSeq) &&
+        m.role === "assistant" &&
+        !m.delivery &&
+        !m.progress &&
+        !m.notice &&
+        !otherTopic(m) &&
+        typeof m.seq === "number" &&
+        (Boolean(m.text?.trim()) || Boolean(m.images?.length) || Boolean(m.files?.length))
+      ) {
+        related.add(m.seq);
+      }
+    }
+
+    // 6. Forward closure + strip hidden tool/tool-only rows so pagination returns visible topic bubbles cleanly.
+    const isHiddenToolRow = (m: Message) =>
+      m.role === "tool" ||
+      m.role === "system" ||
+      (m.role === "assistant" && !m.notice && !m.delivery && !m.progress && !m.text?.trim() && !m.images?.length && !m.files?.length && !m.tasks?.length);
+
+    const out: Message[] = [];
+    for (const m of rows) {
+      if (isHiddenToolRow(m)) continue;
+      if (m.notice) {
+        if (m.newTask && m.topicTaskId && chainIds.has(m.topicTaskId)) out.push(m);
+        continue;
+      }
+      const seq = m.seq;
+      const linked =
+        (seq !== undefined && related.has(seq)) ||
+        (!otherTopic(m) && (
+          (m.quote?.seq !== undefined && related.has(m.quote.seq)) ||
+          (m.replyToSeq !== undefined && related.has(m.replyToSeq))
+        ));
+      if (linked) {
+        if (seq !== undefined) related.add(seq);
+        out.push(m);
       }
     }
     return out;
@@ -4155,7 +4337,7 @@ export class Employee {
         if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : `Progress saved; continue the current step${stepOutputHint}${wholesaleOverwriteWarn}` };
         t.toldUserAt = [...told, now];
         const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
-        pendingTell = { session: chatSession || "", message: { role: "assistant", text: content, quote, progress: true, topicTaskId: t.group ? t.id : undefined }, group: t.group };
+        pendingTell = { session: chatSession || "", message: { role: "assistant", text: content, quote, progress: true, topicTaskId: t.id }, group: t.group };
         return { ok: true, toldUser: true, ...reviewHint, next: nextHint };
       };
       // C3.1: single-task progress without chainTitle uses targeted updateTask (no full-history load or drain()).
@@ -5591,10 +5773,12 @@ export class Employee {
           message.role === "user" && (message.displayText || message.text) === trimmed
         );
     if (existing) return existing;
+    const topicTaskId = delivery.topicTaskId ?? (delivery.tasks?.length === 1 ? delivery.tasks[0].id : undefined);
     const saved = await this.store.append(chatSession, {
           role: "user",
           text: trimmed,
           quote: await this.store.quote(chatSession, delivery.seq),
+          ...(topicTaskId ? { topicTaskId } : {}),
         });
     this.runtime.emit("user", undefined, chatSession);
     return saved;

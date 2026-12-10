@@ -1120,23 +1120,29 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "chat" && method === "GET") {
         const query = getRequestURL(event).searchParams;
+        const hasTopicTaskId = query.has("topicTaskId");
+        const rawTopicTaskId = hasTopicTaskId ? (query.get("topicTaskId")?.trim() || "") : "";
         const session = await employee.chat(user.id);
-        const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
+        const scoped = hasTopicTaskId ? await employee.topicMessages(rawTopicTaskId) : undefined;
+        const fullExport = !hasTopicTaskId && !query.has("limit") && !query.has("before") && !query.has("after");
         const [history, moodWeather] = await Promise.all([
-          chatHistory(store, session.id, query),
+          chatHistory(store, session.id, query, scoped),
           employeeMoodWeather(store, employee.employeeId, profile.ownerId, user.id).catch(() => undefined),
         ]);
         const referencedTaskIds = [
-          ...new Set(
-            (history.messages || []).flatMap((m: any) => [
+          ...new Set([
+            ...(rawTopicTaskId ? [rawTopicTaskId] : []),
+            ...(history.messages || []).flatMap((m: any) => [
               ...(Array.isArray(m.tasks) ? m.tasks.map((t: any) => t?.id) : []),
               ...(Array.isArray(m.taskRefs) ? m.taskRefs.map((r: any) => r?.id) : []),
               m.quote?.taskId,
               m.topicTaskId,
-            ]).filter((id: unknown): id is string => typeof id === "string" && !!id),
-          ),
+            ]),
+          ].filter((id: unknown): id is string => typeof id === "string" && !!id)),
         ];
-        const taskStatus = referencedTaskIds.length ? await employee.taskStatusMap(referencedTaskIds) : {};
+        const { taskStatus, taskMeta } = referencedTaskIds.length
+          ? await employee.taskInfoMap(referencedTaskIds)
+          : { taskStatus: {}, taskMeta: {} };
         const isAdmin = user.role === "admin";
         const rawMessages = fullExport ? history.messages : history.messages.map(slimMessage);
         const messages = isAdmin
@@ -1148,12 +1154,21 @@ export default defineEventHandler(async (event) => {
           ...history,
           messages,
           taskStatus,
+          taskMeta,
           running: engine.active.has(session.id),
           ...(moodWeather ? { moodWeather } : {}),
         };
       }
       if (path[2] === "messages" && method === "POST") {
         check(a.clientMessageId === undefined || (typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId)), 400, "Invalid message ID");
+        let topicTaskId: string | undefined;
+        if (a.topicTaskId !== undefined && a.topicTaskId !== null && a.topicTaskId !== "") {
+          check(typeof a.topicTaskId === "string" && a.topicTaskId.trim().length >= 1 && a.topicTaskId.trim().length <= 128, 400, "Invalid topicTaskId");
+          const trimmedTopic = a.topicTaskId.trim();
+          const topicTask = await employee.findTask(trimmedTopic);
+          check(!!topicTask, 404, "任务话题不存在");
+          topicTaskId = topicTask!.id;
+        }
         const session = await employee.chat(user.id);
         // /new [text]: run as a new independent task while keeping the conversation context.
         const command = newCommand(a.text);
@@ -1164,14 +1179,19 @@ export default defineEventHandler(async (event) => {
           if (alone) {
             check(!engine.active.has(session.id), 409, "对话仍在进行，请先停止后再标记新任务");
             if (a.clientMessageId && await store.clientMessage(session.id, user.id, a.clientMessageId)) return { id: session.id, newTask: true };
-            await engine.markNewTask(session.id, { actorId: user.id, clientMessageId: a.clientMessageId });
+            await engine.markNewTask(session.id, {
+              actorId: user.id,
+              clientMessageId: a.clientMessageId,
+              ...(topicTaskId ? { topicTaskId } : {}),
+            });
             return { id: session.id, newTask: true };
           }
           newTask = true;
           a = { ...a, text: command.rest };
         } else {
           const last = (await store.messagePage(session.id, { limit: 10 })).messages
-            .filter((m) => !m.delivery && !m.progress && !m.stepOutput).at(-1);
+            .filter((m) => !m.delivery && !m.progress && !m.stepOutput && (topicTaskId ? m.topicTaskId === topicTaskId : !m.topicTaskId))
+            .at(-1);
           if (last?.notice && last?.newTask && (!last.actorId || last.actorId === user.id)) newTask = true;
         }
         let taskRefs: ChatTaskRef[] | undefined;
@@ -1213,9 +1233,10 @@ export default defineEventHandler(async (event) => {
         const message = {
           ...await inputMessage(a, store, session.id, user.id), actorId: user.id,
           ...(newTask ? { newTask: true } : {}),
+          ...(topicTaskId ? { topicTaskId } : {}),
           ...(taskRefs ? { taskRefs } : {}),
           clientMessageId: a.clientMessageId,
-          clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || []])).digest("hex") : undefined,
+          clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || [], topicTaskId ?? null])).digest("hex") : undefined,
         };
         await engine.submitChat(session.id, message);
         return { id: session.id, ...(sleeping ? { sleeping: true } : {}) };

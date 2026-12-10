@@ -353,6 +353,9 @@ const employee = ref({
   debugRevision = ref(0),
   employees = shallowRef([]),
   selectedEmployee = ref(""),
+  selectedChatTaskId = ref(""),
+  selectedChatTopicMeta = ref(null),
+  selectedChatTopicTick = ref(0),
   // 群聊: the viewer's groups (sidebar), the open one ("" with view "group" = the create form) and its live revision.
   groups = shallowRef([]),
   selectedGroup = ref(""),
@@ -424,7 +427,38 @@ function resetEmployeeVisitedTabs(initialTab = employeeTab.value) {
   visitedEmployeeTabs.value = new Set(initialTab && initialTab !== "browser" ? [initialTab] : []);
 }
 watch(employeeTab, (tab) => { markEmployeeTabVisited(tab); }, { immediate: true });
-watch(selectedEmployee, () => { resetEmployeeVisitedTabs(employeeTab.value); });
+watch(selectedEmployee, () => {
+  resetEmployeeVisitedTabs(employeeTab.value);
+  selectedChatTaskId.value = "";
+  selectedChatTopicMeta.value = null;
+});
+const selectedChatTopic = computed(() => {
+  const id = selectedChatTaskId.value;
+  if (!id) return null;
+  const task = employeeTaskById.value?.get(id);
+  const title = task
+    ? String(task.title || task.text || "").replace(/\s+/g, " ").trim()
+    : (selectedChatTopicMeta.value?.id === id ? selectedChatTopicMeta.value.title : "");
+  return { taskId: id, title: title || id, openTick: selectedChatTopicTick.value };
+});
+function onWorkPanelSelectTask(taskId) {
+  const next = typeof taskId === "string" ? taskId : "";
+  selectedChatTaskId.value = next;
+  if (next) selectedChatTopicTick.value++;
+  else selectedChatTopicMeta.value = null;
+}
+function openChatTaskTopic(id, meta) {
+  const taskId = typeof id === "string" ? id : id?.taskId || id?.id || "";
+  if (!taskId) {
+    onWorkPanelSelectTask("");
+    return;
+  }
+  if (meta?.title) selectedChatTopicMeta.value = { id: taskId, title: String(meta.title) };
+  employeeTab.value = "chat";
+  if (wide.value) workPanelHidden.value = false;
+  selectedChatTaskId.value = taskId;
+  selectedChatTopicTick.value++;
+}
 
 const paletteOpen = ref(false);
 const takeoverRequests = ref([]);
@@ -3015,7 +3049,7 @@ const unread = useUnread(
             :class="{ 'panel-inline': wide && workPanelVisible }"
           >
             <div class="chat-main">
-              <button v-if="attentionTasks.length && !workPanelVisible" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openEmployeeTask(attentionTasks[0].id) : showTasks('attention')">
+              <button v-if="attentionTasks.length && !workPanelVisible" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openChatTaskTopic(attentionTasks[0].id) : showTasks('attention')">
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
@@ -3036,14 +3070,16 @@ const unread = useUnread(
                 :event="employeeEvent"
                 :tasks="employee.tasks"
                 :task-by-id="employeeTaskById"
+                :selected-task="selectedChatTopic"
                 :remember="employee.canManage ? saveMemory : undefined"
-                @task="openEmployeeTask"
+                @task="openChatTaskTopic"
+                @exit-topic="onWorkPanelSelectTask('')"
                 @open-settings="employeeTab = 'settings'"
                 @wake="toggleEmployeeSleep(false)"
               />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :overlay="!wide" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
+            <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
           </div>
           <div v-if="employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="view === 'employee' && !employeeSession && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">

@@ -15,7 +15,7 @@ import {
 import ComposerQuote from "./ComposerQuote.vue";
 import ComposerTaskRefs from "./ComposerTaskRefs.vue";
 import MentionTextarea from "./MentionTextarea.vue";
-import { employeeChatMessages, continuesPrevious, chatCardVisibility } from "./conversation";
+import { employeeChatMessages, continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor, taskDisplayTitle } from "./conversation";
 import { createChatHistory, loadStepOutput, mergeMessages } from "./chat-history.js";
 import { createChatCache } from "./chat-cache.js";
 import { markSeen, seenSeq } from "./seen.js";
@@ -42,11 +42,12 @@ const props = defineProps({
   canManage: Boolean,
   tasks: Array,
   taskById: Object,
+  selectedTask: Object,
   remember: Function,
   active: { type: Boolean, default: true },
   onWake: [Function, Array],
 });
-const emit = defineEmits(["task", "open-settings", "wake"]);
+const emit = defineEmits(["task", "exit-topic", "open-settings", "wake"]);
 
 const messages = shallowRef([]);
 const olderReferences = shallowRef([]);
@@ -77,10 +78,27 @@ function showNotice(text) {
 }
 
 const artifactSession = ref("");
-const draft = computed({ get: () => props.composer.text, set: (text) => { props.composer.text = text; } });
-const files = computed({ get: () => props.composer.attachments, set: (items) => { props.composer.attachments = items; } });
-const quoted = computed({ get: () => props.composer.quote, set: (quote) => { props.composer.quote = quote; } });
-const taskRefs = computed({ get: () => props.composer.taskRefs || [], set: (items) => { props.composer.taskRefs = items; } });
+const draft = computed({ get: () => activeComposer().text, set: (text) => { activeComposer().text = text; } });
+const files = computed({ get: () => activeComposer().attachments, set: (items) => { activeComposer().attachments = items; } });
+const quoted = computed({ get: () => activeComposer().quote, set: (quote) => { activeComposer().quote = quote; } });
+const taskRefs = computed({ get: () => activeComposer().taskRefs || [], set: (items) => { activeComposer().taskRefs = items; } });
+
+const viewMode = ref("main");
+const topicState = ref({ taskId: "", messages: [], hasMore: false, loaded: false, lastSeq: 0, loading: false, olderError: "" });
+const topicDrafts = ref({});
+const selectedTopic = computed(() => (props.selectedTask?.taskId ? props.selectedTask : null));
+const inTopic = computed(() => Boolean(selectedTopic.value && viewMode.value === "topic"));
+const activeTopic = computed(() => (inTopic.value ? selectedTopic.value : null));
+const activeTopicId = computed(() => activeTopic.value?.taskId || "");
+const switchingTopic = computed(() => inTopic.value && topicState.value.taskId !== activeTopicId.value);
+const activeMessages = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value ? topicState.value.messages : []) : messages.value));
+const activeHasMore = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value && topicState.value.hasMore) : hasMore.value));
+function activeComposer() {
+  const tid = activeTopicId.value;
+  if (!tid) return props.composer;
+  if (!topicDrafts.value[tid]) topicDrafts.value[tid] = { text: "", attachments: [], quote: undefined, taskRefs: [] };
+  return topicDrafts.value[tid];
+}
 
 watch(() => props.composer?.focusTick, (v) => { if (v) void nextTick(() => input.value?.focus()); });
 const sleepRangeLabel = computed(() =>
@@ -120,10 +138,13 @@ let disposed = false, turn = 0;
 
 // Uninterrupted target-scoped outbox persisted in sharedOutboxStore across tab switches/unmounts.
 const outboxCtrl = useOutbox({
-  key: () => (props.employeeId ? "emp:" + props.employeeId : ""),
+  key: () => {
+    if (!props.employeeId) return "";
+    return activeTopicId.value ? `emp:${props.employeeId}:topic:${activeTopicId.value}` : `emp:${props.employeeId}`;
+  },
   store: sharedOutboxStore,
   readonly: () => props.readonly,
-  messages,
+  messages: activeMessages,
   running,
   markUnconfirmedOnIdle: true,
   send: async (message) => {
@@ -135,6 +156,7 @@ const outboxCtrl = useOutbox({
       clientMessageId: message.clientMessageId,
       ...(message.quote ? { quoteSeq: message.quote.seq } : {}),
       ...(message.taskRefs?.length ? { taskRefs: message.taskRefs.map(({ id, intent }) => ({ id, ...(intent ? { intent } : {}) })) } : {}),
+      ...(message.topicTaskId ? { topicTaskId: message.topicTaskId } : {}),
     });
   },
   onSent: async (_message, _result, ctx) => {
@@ -154,8 +176,11 @@ const outboxCtrl = useOutbox({
 });
 const outbox = outboxCtrl.items;
 
-const visible = computed(() => employeeChatMessages(messages.value));
+const visible = computed(() => inTopic.value
+  ? employeeChatMessages(topicState.value.taskId === activeTopicId.value ? topicState.value.messages : [])
+  : employeeChatMessages(messages.value));
 const serverTaskStatus = ref({});
+const serverTaskMeta = ref({});
 const taskStatus = computed(() => {
   const merged = { ...serverTaskStatus.value };
   for (const task of props.tasks || []) {
@@ -171,7 +196,7 @@ const effectiveTaskById = computed(() => {
 });
 
 const mergedRows = computed(() => {
-  const base = olderReferences.value.length
+  const base = !inTopic.value && olderReferences.value.length
     ? mergeMessages(employeeChatMessages(olderReferences.value), visible.value)
     : visible.value;
   return outboxCtrl.merge(base);
@@ -180,13 +205,14 @@ const mergedRows = computed(() => {
 // 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
 const newFrom = seenSeq(props.userId, props.employeeId);
 const markGone = ref(false);
-const newAt = computed(() => newFrom > 0 ? mergedRows.value.findIndex((message) => message.seq > newFrom) : -1);
+const newAt = computed(() => !inTopic.value && newFrom > 0 ? mergedRows.value.findIndex((message) => message.seq > newFrom) : -1);
 
 const displayed = computed(() => {
   const rows = mergedRows.value;
   const firstWindowSeq = visible.value[0]?.seq ?? Infinity;
   const cards = chatCardVisibility(rows, taskStatus.value);
   const dividerIdx = newAt.value;
+  const showTopicStripe = !inTopic.value && typeof buildTopicContext === "function";
   const continuedFlags = rows.map((message, index) => {
     if (index === 0 || (dividerIdx > 0 && index === dividerIdx)) return false;
     const previous = rows[index - 1];
@@ -202,14 +228,15 @@ const displayed = computed(() => {
         ? (nextContinued ? "middle" : "last")
         : (nextContinued ? "first" : "single");
     const key = String(message.clientMessageId || message.seq || message.liveKey || index);
-    return { message, index, key, continued, groupPos, cards: cards[index] };
+    const topicContext = showTopicStripe ? buildTopicContext(message) : undefined;
+    return { message, index, key, continued, groupPos, cards: cards[index], topicContext };
   });
 });
 
 const lastSeq = computed(() => messages.value.at(-1)?.seq || 0);
 let settled = false, baseSeq = 0;
 watch(lastSeq, (seq) => { if (settled && seq > baseSeq) markGone.value = true; });
-watch(visible, (rows) => markSeen(props.userId, props.employeeId, rows.at(-1)?.seq));
+watch(visible, (rows) => { if (!inTopic.value) markSeen(props.userId, props.employeeId, rows.at(-1)?.seq); });
 const typingContinued = computed(() => continuesPrevious(displayed.value.at(-1)?.message, { role: "assistant" }));
 
 // Lightweight windowed virtualization for long chat histories (> 120 rows).
@@ -385,10 +412,317 @@ function mergeServerTaskStatus(map) {
   serverTaskStatus.value = { ...serverTaskStatus.value, ...map };
 }
 
+function mergeServerTaskMeta(map) {
+  if (!map || typeof map !== "object") return;
+  const entries = Object.entries(map);
+  if (!entries.length) return;
+  serverTaskMeta.value = { ...serverTaskMeta.value, ...map };
+}
+
+const selectedTopicTitle = computed(() => {
+  const tid = selectedTopic.value?.taskId;
+  if (!tid) return "";
+  const live = effectiveTaskById.value instanceof Map ? effectiveTaskById.value.get(tid) : effectiveTaskById.value?.[tid];
+  const meta = serverTaskMeta.value[tid];
+  return taskDisplayTitle(live || meta || selectedTopic.value?.title || tid);
+});
+
+function buildTopicContext(message) {
+  const taskId = messageTaskId(message);
+  if (!taskId) return undefined;
+  const live = effectiveTaskById.value instanceof Map ? effectiveTaskById.value.get(taskId) : effectiveTaskById.value?.[taskId];
+  const meta = serverTaskMeta.value[taskId] || live;
+  const linked = message.tasks?.find((task) => task.id === taskId);
+  const title = taskDisplayTitle(meta || linked || "");
+  const status = taskStatus.value[taskId] ?? meta?.status ?? (props.tasks ? "deleted" : linked?.status);
+  return { id: taskId, title, status, color: taskAccentColor(taskId) };
+}
+
+const TOPIC_PAGE_SIZE = 60;
+const MAX_TOPIC_CACHE = 16;
+const topicCache = new Map();
+let topicLoadSeq = 0;
+let topicEventTouch = 0;
+let mainDirty = false;
+let topicDirty = false;
+function markMainDirty() { mainDirty = true; }
+function markTopicDirty() { topicDirty = true; }
+const topicScrollKey = (tid) => (tid && scrollKey() ? `${scrollKey()}:topic:${tid}` : scrollKey());
+const currentScrollKey = () => (inTopic.value ? topicScrollKey(activeTopicId.value) : scrollKey());
+
+function rememberTopicCache(taskId, entry) {
+  if (!taskId) return;
+  if (topicCache.has(taskId)) topicCache.delete(taskId);
+  topicCache.set(taskId, entry);
+  if (topicCache.size > MAX_TOPIC_CACHE) {
+    const oldest = topicCache.keys().next().value;
+    if (oldest !== undefined) topicCache.delete(oldest);
+  }
+}
+
+function resetVirtualWindow() {
+  measuredHeights.clear();
+  vStart.value = 0;
+  vEnd.value = 0;
+  prevDisplayedLen = 0;
+  prevFirstDisplayedKey = "";
+  heightVersion.value++;
+}
+
+function handleInvalidTopic(taskId) {
+  if (taskId) topicCache.delete(taskId);
+  topicLoadSeq++;
+  viewMode.value = "main";
+  topicState.value = { taskId: "", messages: [], hasMore: false, loaded: false, lastSeq: 0, loading: false, olderError: "" };
+  resetVirtualWindow();
+  emit("exit-topic");
+}
+
+function topicChatPath(taskId, query) {
+  return `/employees/${props.employeeId}/chat?topicTaskId=${encodeURIComponent(taskId)}&${query}&stepSummaries=1`;
+}
+
+async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply, syncRunning = true } = {}) {
+  if (!taskId || !props.employeeId || disposed) {
+    apply?.([]);
+    return;
+  }
+  const req = ++topicLoadSeq;
+  const touch = topicEventTouch;
+  const cached = !forceFull ? topicCache.get(taskId) : undefined;
+  const isCurrent = () => !disposed && req === topicLoadSeq && inTopic.value && activeTopicId.value === taskId;
+  if (cached) {
+    topicState.value = {
+      taskId,
+      messages: cached.messages,
+      hasMore: cached.hasMore,
+      loaded: true,
+      lastSeq: cached.lastSeq,
+      loading: true,
+      olderError: "",
+    };
+    if (resetScroll) {
+      await nextTick();
+      if (!isCurrent()) return;
+      const saved = getEmployeeScroll(topicScrollKey(taskId));
+      if (saved != null) await stick.restoreScrollPosition(saved);
+      else {
+        pinVirtualTail();
+        await stick.scrollToBottom({ force: true });
+      }
+      if (virtualActive.value) scheduleVirtualSync();
+    }
+  } else {
+    topicState.value = { taskId, messages: [], hasMore: false, loaded: false, lastSeq: 0, loading: true, olderError: "" };
+  }
+  const prevTop = transcript.value?.scrollTop ?? 0;
+  const prevRunning = running.value;
+  const prevVisibleCount = visible.value.length;
+  const last = cached?.lastSeq || 0;
+  let usedIncremental = false;
+  try {
+    let res;
+    if (last > 0) {
+      usedIncremental = true;
+      res = await props.api(topicChatPath(taskId, `after=${last}`));
+      if (!isCurrent()) return;
+      if (Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last) {
+        usedIncremental = false;
+        res = await props.api(topicChatPath(taskId, `limit=${TOPIC_PAGE_SIZE}`));
+        if (!isCurrent()) return;
+      }
+    } else {
+      res = await props.api(topicChatPath(taskId, `limit=${TOPIC_PAGE_SIZE}`));
+      if (!isCurrent()) return;
+    }
+    mergeServerTaskStatus(res?.taskStatus);
+    mergeServerTaskMeta(res?.taskMeta);
+    if (res?.session?.id) artifactSession.value = res.session.id;
+    const incoming = res?.messages || [];
+    const merged = usedIncremental
+      ? (incoming.length ? mergeMessages(topicState.value.messages, incoming) : topicState.value.messages)
+      : incoming;
+    const nextHasMore = usedIncremental ? topicState.value.hasMore : Boolean(res?.hasMore);
+    const serverLast = Number.isSafeInteger(res?.lastSeq) ? res.lastSeq : 0;
+    const nextLastSeq = usedIncremental
+      ? Math.max(merged.at(-1)?.seq || 0, serverLast, last)
+      : Math.max(merged.at(-1)?.seq || 0, serverLast);
+    topicState.value = {
+      taskId,
+      messages: merged,
+      hasMore: nextHasMore,
+      loaded: true,
+      lastSeq: nextLastSeq,
+      loading: false,
+      olderError: "",
+    };
+    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq });
+    if (syncRunning && touch === topicEventTouch && typeof res?.running === "boolean") {
+      running.value = res.running;
+    }
+    apply?.(incoming);
+    ready = true;
+    if (!cached && resetScroll) {
+      await nextTick();
+      if (!isCurrent()) return;
+      const saved = getEmployeeScroll(topicScrollKey(taskId));
+      if (saved != null) await stick.restoreScrollPosition(saved);
+      else {
+        pinVirtualTail();
+        await stick.scrollToBottom({ force: true });
+      }
+      if (virtualActive.value) scheduleVirtualSync();
+      await fillViewport();
+    } else {
+      const addedVisible = Math.max(0, visible.value.length - prevVisibleCount);
+      const grew = addedVisible > 0 || (incoming.length > 0 && nextLastSeq > last) || (!prevRunning && running.value);
+      const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
+      if (grew) {
+        if (stick.stickToBottom.value && stayed) {
+          pinVirtualTail();
+          await stick.scrollToBottom();
+        } else if (addedVisible > 0) {
+          void stick.notifyNewMessages(addedVisible);
+        }
+      }
+    }
+  } catch (e) {
+    if (!isCurrent()) return;
+    topicState.value = { ...topicState.value, loading: false, loaded: true };
+    if ([400, 403, 404].includes(e?.status)) {
+      handleInvalidTopic(taskId);
+      apply?.([]);
+      return;
+    }
+    if (!e?.network) {
+      error.value = e?.message || String(e);
+      apply?.([]);
+    }
+  }
+}
+
+async function refreshTopic(apply, syncRunning = true) {
+  const taskId = activeTopicId.value;
+  if (!taskId || disposed) {
+    apply?.([]);
+    return;
+  }
+  mainDirty = true;
+  if (topicState.value.taskId !== taskId || !topicState.value.loaded) {
+    return loadTopic(taskId, { resetScroll: false, apply, syncRunning });
+  }
+  const req = ++topicLoadSeq;
+  const touch = topicEventTouch;
+  const isCurrent = () => !disposed && req === topicLoadSeq && inTopic.value && activeTopicId.value === taskId;
+  const last = topicState.value.lastSeq || 0;
+  const prevTop = transcript.value?.scrollTop ?? 0;
+  const prevRunning = running.value;
+  const prevVisibleCount = visible.value.length;
+  let usedIncremental = last > 0;
+  try {
+    let res = await props.api(topicChatPath(taskId, usedIncremental ? `after=${last}` : `limit=${TOPIC_PAGE_SIZE}`));
+    if (!isCurrent()) return;
+    if (usedIncremental && Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last) {
+      usedIncremental = false;
+      res = await props.api(topicChatPath(taskId, `limit=${TOPIC_PAGE_SIZE}`));
+      if (!isCurrent()) return;
+    }
+    mergeServerTaskStatus(res?.taskStatus);
+    mergeServerTaskMeta(res?.taskMeta);
+    if (res?.session?.id) artifactSession.value = res.session.id;
+    const incoming = res?.messages || [];
+    const merged = usedIncremental
+      ? (incoming.length ? mergeMessages(topicState.value.messages, incoming) : topicState.value.messages)
+      : incoming;
+    const nextHasMore = usedIncremental ? topicState.value.hasMore : Boolean(res?.hasMore);
+    const serverLast = Number.isSafeInteger(res?.lastSeq) ? res.lastSeq : 0;
+    const nextLastSeq = usedIncremental
+      ? Math.max(merged.at(-1)?.seq || 0, serverLast, last)
+      : Math.max(merged.at(-1)?.seq || 0, serverLast);
+    topicState.value = {
+      taskId,
+      messages: merged,
+      hasMore: nextHasMore,
+      loaded: true,
+      lastSeq: nextLastSeq,
+      loading: false,
+      olderError: "",
+    };
+    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq });
+    if (syncRunning && touch === topicEventTouch && typeof res?.running === "boolean") {
+      running.value = res.running;
+    }
+    apply?.(incoming);
+    const addedVisible = Math.max(0, visible.value.length - prevVisibleCount);
+    const grew = addedVisible > 0 || (incoming.length > 0 && nextLastSeq > last) || (!prevRunning && running.value);
+    const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
+    if (grew) {
+      if (stick.stickToBottom.value && stayed) {
+        pinVirtualTail();
+        await stick.scrollToBottom();
+      } else if (addedVisible > 0) {
+        void stick.notifyNewMessages(addedVisible);
+      }
+    }
+  } catch (e) {
+    if (!isCurrent()) return;
+    if ([400, 403, 404].includes(e?.status)) {
+      handleInvalidTopic(taskId);
+      apply?.([]);
+      return;
+    }
+    if (!e?.network) {
+      error.value = e?.message || String(e);
+      apply?.([]);
+    }
+  }
+}
+
+async function chooseView(nextMode) {
+  const target = nextMode === "topic" && selectedTopic.value ? "topic" : "main";
+  if (viewMode.value === target) return;
+  saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
+  viewMode.value = target;
+  resetVirtualWindow();
+  if (target === "topic" && selectedTopic.value?.taskId) {
+    topicDirty = false;
+    await loadTopic(selectedTopic.value.taskId, { resetScroll: true });
+    return;
+  }
+  await nextTick();
+  if (disposed || viewMode.value !== "main") return;
+  const saved = getEmployeeScroll(scrollKey());
+  if (saved != null) await stick.restoreScrollPosition(saved);
+  else {
+    pinVirtualTail();
+    await stick.scrollToBottom({ force: true });
+  }
+  if (virtualActive.value) scheduleVirtualSync();
+  if (mainDirty) {
+    mainDirty = false;
+    await refresh();
+  }
+}
+
+function openMessageTask(taskId) {
+  if (!taskId) return;
+  if (selectedTopic.value?.taskId === taskId) {
+    if (viewMode.value !== "topic") void chooseView("topic");
+    return;
+  }
+  emit("task", taskId);
+}
+
+function exitTopic() {
+  if (inTopic.value) saveEmployeeScroll(topicScrollKey(activeTopicId.value), stick.saveScrollPosition());
+  emit("exit-topic");
+}
+
 const history = createChatHistory({
   api: async (path, ...args) => {
     const res = await props.api(path + "&stepSummaries=1", ...args);
     mergeServerTaskStatus(res?.taskStatus);
+    mergeServerTaskMeta(res?.taskMeta);
     return res;
   },
   path: () => `/employees/${props.employeeId}/chat`,
@@ -465,24 +799,29 @@ async function revealSeqInDom(seq) {
   return findMessageEl(seq);
 }
 
-async function jumpTo(seq) {
+async function jumpTo(seq, fromTopic = false) {
   if (!Number.isSafeInteger(seq) || seq < 1 || seq === Number.MAX_SAFE_INTEGER) return;
   await nextTick();
   let target = await revealSeqInDom(seq);
   // Page linearly at most 3 pages; older quotes are fetched directly by seq anchor.
   let pages = 0;
-  while (!target && pages < MAX_JUMP_PAGES && hasMore.value && (messages.value[0]?.seq ?? Infinity) > seq && !disposed) {
-    const first = messages.value[0]?.seq;
+  while (!target && pages < MAX_JUMP_PAGES && activeHasMore.value && (activeMessages.value[0]?.seq ?? Infinity) > seq && !disposed) {
+    const first = activeMessages.value[0]?.seq;
     await loadOlder();
     pages++;
     target = await revealSeqInDom(seq);
-    if (messages.value[0]?.seq === first) break;
+    if (activeMessages.value[0]?.seq === first) break;
   }
-  if (!target && !disposed) {
+  if (!target && inTopic.value && !fromTopic && !disposed) {
+    await chooseView("main");
+    return jumpTo(seq, true);
+  }
+  if (!target && !inTopic.value && !disposed) {
     try {
       const page = await props.api(`/employees/${props.employeeId}/chat?before=${seq + 1}&limit=1&stepSummaries=1`);
       if (disposed) return;
       mergeServerTaskStatus(page?.taskStatus);
+      mergeServerTaskMeta(page?.taskMeta);
       const source = page?.messages?.find((row) => row.seq === seq);
       if (source) {
         olderReferences.value = mergeMessages(olderReferences.value, [source]);
@@ -509,7 +848,38 @@ function jumpToBottom() {
 
 /** Prepend one older page while keeping the message under the reader's eyes exactly where it was. */
 async function loadOlder() {
-  if (loadingOlder.value || !hasMore.value || disposed) return;
+  if (loadingOlder.value || !activeHasMore.value || disposed) return;
+  if (inTopic.value) {
+    const taskId = activeTopicId.value;
+    const first = topicState.value.messages[0]?.seq;
+    if (!taskId || !first || topicState.value.taskId !== taskId) return;
+    loadingOlder.value = true;
+    topicState.value = { ...topicState.value, olderError: "" };
+    try {
+      const res = await props.api(topicChatPath(taskId, `before=${first}&limit=${TOPIC_PAGE_SIZE}`));
+      if (disposed || !inTopic.value || activeTopicId.value !== taskId || topicState.value.messages[0]?.seq !== first) return;
+      mergeServerTaskStatus(res?.taskStatus);
+      mergeServerTaskMeta(res?.taskMeta);
+      await stick.preservePosition(async () => {
+        const merged = mergeMessages(res?.messages || [], topicState.value.messages);
+        const nextHasMore = (res?.messages?.length || 0) > 0 && Boolean(res?.hasMore);
+        const nextLastSeq = Math.max(topicState.value.lastSeq || 0, merged.at(-1)?.seq || 0);
+        topicState.value = { ...topicState.value, messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq };
+        rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq });
+      });
+    } catch (e) {
+      if (!disposed && !e?.network) {
+        if ([400, 403, 404].includes(e?.status)) handleInvalidTopic(taskId);
+        else {
+          topicState.value = { ...topicState.value, olderError: e?.message || String(e) };
+          error.value = e?.message || String(e);
+        }
+      }
+    } finally {
+      loadingOlder.value = false;
+    }
+    return;
+  }
   loadingOlder.value = true;
   try {
     await stick.preservePosition(async () => {
@@ -522,12 +892,12 @@ async function loadOlder() {
 const OLDER_THRESHOLD = 600;
 async function fillViewport() {
   // A page of raw messages may hold few visible bubbles (tool calls are hidden); keep paging until the view can scroll.
-  for (let guard = 0; guard < 20 && hasMore.value && !disposed; guard++) {
+  for (let guard = 0; guard < 20 && activeHasMore.value && !disposed; guard++) {
     const el = transcript.value;
     if (el && el.scrollHeight > el.clientHeight + OLDER_THRESHOLD) break;
-    const first = messages.value[0]?.seq;
+    const first = activeMessages.value[0]?.seq;
     await loadOlder();
-    if (messages.value[0]?.seq === first) break;
+    if (activeMessages.value[0]?.seq === first) break;
   }
 }
 
@@ -537,12 +907,28 @@ function onScroll() {
   const el = transcript.value;
   if (!el) return;
   if (virtualActive.value) scheduleVirtualSync();
-  if (!ready || el.scrollTop >= OLDER_THRESHOLD || !hasMore.value || loadingOlder.value) return;
-  const first = messages.value[0]?.seq;
-  void loadOlder().then(() => { if (!disposed && messages.value[0]?.seq !== first) onScroll(); });
+  if (!ready || el.scrollTop >= OLDER_THRESHOLD || !activeHasMore.value || loadingOlder.value) return;
+  if (inTopic.value && topicState.value.olderError) return;
+  const first = activeMessages.value[0]?.seq;
+  void loadOlder().then(() => { if (!disposed && activeMessages.value[0]?.seq !== first) onScroll(); });
 }
 
 async function load() {
+  if (selectedTopic.value?.taskId) {
+    viewMode.value = "topic";
+    ready = true;
+    hydrated.value = true;
+    mainDirty = true;
+    void loadTopic(selectedTopic.value.taskId, { resetScroll: true });
+    void history.load().then(() => {
+      if (!disposed) {
+        artifactSession.value = history.session || artifactSession.value;
+        settled = true;
+        baseSeq = lastSeq.value;
+      }
+    }).catch(() => {});
+    return;
+  }
   let cached = false, cachedTop = 0;
   const savedScroll = getEmployeeScroll(scrollKey());
   try {
@@ -551,6 +937,7 @@ async function load() {
       hydrated.value = true;
       artifactSession.value = history.session;
       ready = true;
+      if (inTopic.value) return;
       if (savedScroll != null) {
         await stick.restoreScrollPosition(savedScroll);
       } else {
@@ -563,19 +950,21 @@ async function load() {
     artifactSession.value = history.session;
     hydrated.value = true;
     if (disposed) return;
-    if (savedScroll != null && !cached) {
-      await stick.restoreScrollPosition(savedScroll);
-      if (virtualActive.value) scheduleVirtualSync();
-    } else if (savedScroll == null) {
-      const stayedAtBottom = !transcript.value || transcript.value.scrollTop >= cachedTop - 4;
-      if (!cached || (stick.stickToBottom.value && stayedAtBottom)) {
-        pinVirtualTail();
-        await stick.scrollToBottom({ force: !cached });
+    if (!inTopic.value) {
+      if (savedScroll != null && !cached) {
+        await stick.restoreScrollPosition(savedScroll);
+        if (virtualActive.value) scheduleVirtualSync();
+      } else if (savedScroll == null) {
+        const stayedAtBottom = !transcript.value || transcript.value.scrollTop >= cachedTop - 4;
+        if (!cached || (stick.stickToBottom.value && stayedAtBottom)) {
+          pinVirtualTail();
+          await stick.scrollToBottom({ force: !cached });
+        }
       }
     }
     ready = true;
     settled = true; baseSeq = lastSeq.value;
-    await fillViewport();
+    if (!inTopic.value) await fillViewport();
   } catch (e) {
     hydrated.value = true;
     if (!disposed && !e.network) error.value = e.message;
@@ -584,6 +973,9 @@ async function load() {
 
 /** Fetch only messages after the newest one we hold; `apply` runs in the same tick as the merge. */
 async function refresh(apply, syncRunning = true) {
+  if (inTopic.value && typeof refreshTopic === "function") {
+    return refreshTopic(apply, syncRunning);
+  }
   const prevTop = transcript.value?.scrollTop ?? 0;
   const prevRunning = running.value;
   const prevVisibleCount = visible.value.length;
@@ -592,6 +984,7 @@ async function refresh(apply, syncRunning = true) {
     const added = await history.newer(apply, syncRunning);
     artifactSession.value = history.session;
     if (disposed) return;
+    if (typeof markTopicDirty === "function" && added?.length) markTopicDirty();
     const addedVisible = Math.max(0, visible.value.length - prevVisibleCount);
     const grew = addedVisible > 0 || (added?.length > 0 && history.lastSeq() > prevLastSeq) || (!prevRunning && running.value);
     const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
@@ -631,7 +1024,7 @@ const {
   drop,
   cancelUpload,
 } = useAttachmentInput(async (picked, ctx) => {
-  const composer = props.composer;
+  const composer = activeComposer();
   error.value = "";
   try {
     const items = await readAttachments(picked, composer.attachments, { signal: ctx.signal, onProgress: ctx.onProgress });
@@ -662,22 +1055,26 @@ function removeComposerFile(index) {
 }
 
 async function send() {
-  if (props.readonly || uploading.value || (!draft.value.trim() && !files.value.length)) return;
+  if (props.readonly || uploading.value || switchingTopic.value || (!draft.value.trim() && !files.value.length)) return;
   error.value = "";
   const items = [...files.value];
   const refs = [...taskRefs.value];
   const payload = attachmentPayload(items);
+  const tid = activeTopicId.value;
   const draftMsg = {
     role: "user",
     text: draft.value,
     ...payload,
     quote: quoted.value,
     ...(refs.length ? { taskRefs: refs } : {}),
-    afterSeq: history.lastSeq(),
+    ...(tid ? { topicTaskId: tid } : {}),
+    afterSeq: tid ? (topicState.value.lastSeq || 0) : history.lastSeq(),
     _employeeId: props.employeeId,
   };
   try {
     const sendingPromise = outboxCtrl.enqueue(draftMsg);
+    if (tid && typeof markMainDirty === "function") markMainDirty();
+    else if (!tid && typeof markTopicDirty === "function") markTopicDirty();
     draft.value = "";
     clearAttachments(files.value);
     files.value = [];
@@ -781,11 +1178,11 @@ watch(() => props.revision, () => {
 
 watch(() => props.active, async (isActive, wasActive) => {
   if (wasActive && !isActive) {
-    saveEmployeeScroll(scrollKey(), stick.saveScrollPosition());
+    saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
     return;
   }
   if (isActive && wasActive === false) {
-    const saved = getEmployeeScroll(scrollKey());
+    const saved = getEmployeeScroll(currentScrollKey());
     if (saved != null) {
       await stick.restoreScrollPosition(saved);
     } else {
@@ -800,12 +1197,50 @@ watch(() => props.active, async (isActive, wasActive) => {
   }
 });
 
+watch(
+  () => [props.selectedTask?.taskId || "", props.selectedTask?.openTick || 0],
+  async ([nextId, nextTickVal], [prevId, prevTickVal]) => {
+    if (nextId) {
+      if (nextId === prevId && viewMode.value === "topic" && nextTickVal === prevTickVal) return;
+      saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
+      viewMode.value = "topic";
+      resetVirtualWindow();
+      await loadTopic(nextId, { resetScroll: true });
+      return;
+    }
+    if (prevId) {
+      const wasInTopic = viewMode.value === "topic";
+      if (wasInTopic) saveEmployeeScroll(topicScrollKey(prevId), stick.saveScrollPosition());
+      topicLoadSeq++;
+      viewMode.value = "main";
+      topicState.value = { taskId: "", messages: [], hasMore: false, loaded: false, lastSeq: 0, loading: false, olderError: "" };
+      if (wasInTopic) {
+        resetVirtualWindow();
+        await nextTick();
+        if (disposed || viewMode.value !== "main") return;
+        const saved = getEmployeeScroll(scrollKey());
+        if (saved != null) await stick.restoreScrollPosition(saved);
+        else {
+          pinVirtualTail();
+          await stick.scrollToBottom({ force: true });
+        }
+        if (virtualActive.value) scheduleVirtualSync();
+        if (mainDirty) {
+          mainDirty = false;
+          await refresh();
+        }
+      }
+    }
+  },
+);
+
 // `message_end` and `done` arrive in the same tick through one shared ref; a pre-flush watcher would only see
 // the last of them, so every event is handled synchronously as it is assigned.
+watch(() => props.event, () => { topicEventTouch++; }, { flush: "sync" });
 watch(() => props.event, handleEvent, { flush: "sync" });
 onMounted(load);
 onBeforeUnmount(() => {
-  saveEmployeeScroll(scrollKey(), stick.saveScrollPosition());
+  saveEmployeeScroll(currentScrollKey(), stick.saveScrollPosition());
   disposed = true;
   clearTimeout(errorTimer);
   clearTimeout(noticeTimer);
@@ -852,11 +1287,23 @@ function getEmployeeScroll(key) {
       <button v-if="canManage && !readonly" type="button" class="sm primary wake-btn" :disabled="waking" :aria-busy="waking" @click="wakeEmployee"><Icon name="sun" :size="13" />{{ waking ? '正在叫醒…' : '一键叫醒' }}</button>
       <button v-if="canManage" type="button" class="link sm" @click="emit('open-settings')">前往设置</button>
     </p>
+    <nav v-if="selectedTopic" class="chat-topic-tabs" aria-label="对话视图">
+      <button type="button" :aria-pressed="!inTopic" @click="chooseView('main')">全部对话</button>
+      <button type="button" class="topic-tab" :aria-pressed="inTopic" :aria-busy="topicState.loading && inTopic" :title="selectedTopicTitle" @click="chooseView('topic')">
+        <span>{{ topicState.loading && switchingTopic ? '加载话题…' : '话题' }}</span>
+        <span v-if="selectedTopicTitle" class="topic-title">{{ selectedTopicTitle }}</span>
+      </button>
+      <button type="button" class="icon sm topic-close" aria-label="退出任务话题" title="返回全部对话并关闭任务详情" @click="exitTopic"><Icon name="close" :size="13" /></button>
+    </nav>
     <div class="chat-stage">
-      <div ref="transcript" class="chat-scroll" aria-live="polite" @scroll.passive="onScroll">
+      <div ref="transcript" class="chat-scroll" aria-live="polite" :aria-busy="inTopic && topicState.loading && !topicState.loaded" @scroll.passive="onScroll">
         <div class="chat-column">
-          <div v-if="hasMore" class="chat-older" :aria-busy="loadingOlder"><span v-if="loadingOlder" class="spinner" aria-label="正在加载更早的消息"></span><span v-else>上滑查看更早的消息</span></div>
-          <div v-if="hydrated && !messages.length && !outbox.length && !running" class="chat-welcome">
+          <div v-if="activeHasMore" class="chat-older" :aria-busy="loadingOlder">
+            <span v-if="loadingOlder" class="spinner" aria-label="正在加载更早的消息"></span>
+            <button v-else-if="inTopic && topicState.olderError" type="button" class="ghost sm" @click="loadOlder">加载失败，点击重试</button>
+            <span v-else>上滑查看更早的消息</span>
+          </div>
+          <div v-if="!inTopic && hydrated && !messages.length && !outbox.length && !running" class="chat-welcome">
             <h3>今天，想交给{{ name }}什么？</h3>
             <p>直接告诉我目标。我会安排任务、跟进结果，需要你决定时再回来找你。</p>
             <div v-if="!readonly" class="welcome-prompts">
@@ -864,6 +1311,7 @@ function getEmployeeScroll(key) {
               <button type="button" @click="draft = '目前有哪些任务需要我处理？'; input?.focus()"><Icon name="tasks" :size="15" />看看工作进度</button>
             </div>
           </div>
+          <p v-if="inTopic && topicState.loaded && !switchingTopic && !displayed.length && !outbox.length && !running" class="chat-notice topic-empty">还没有关联对话，可以直接在此围绕该任务讨论或补充。</p>
           <div v-if="virtualTopHeight > 0" class="virtual-spacer" :style="{ height: virtualTopHeight + 'px' }" aria-hidden="true"></div>
           <div ref="listEl" class="chat-list">
             <div v-for="row in renderedRows" :key="row.key" class="chat-row" :data-v-key="row.key">
@@ -877,6 +1325,7 @@ function getEmployeeScroll(key) {
                 :mood-weather="row.index === lastBotAvatarIndex ? moodWeather : ''"
                 :hidden-task-ids="row.cards?.hiddenTaskIds"
                 :hide-step-output="row.cards?.hideStepOutput"
+                :topic-context="row.topicContext"
                 :name="name"
                 :avatar="avatar"
                 :self-tint="selfTint"
@@ -892,7 +1341,7 @@ function getEmployeeScroll(key) {
                 @quote="quoteMessage"
                 @refill="refillMessage"
                 @jump="jumpTo"
-                @task="emit('task', $event)"
+                @task="openMessageTask"
                 @retry="retry"
               />
             </div>
@@ -918,7 +1367,7 @@ function getEmployeeScroll(key) {
     </div>
     <p v-if="readonly" class="readonly-note"><Icon name="lock" :size="14" />当前账号只能查看这位热心市民的对话和任务。</p>
     <form v-else class="chat-composer" :class="{ dragging }" @paste="paste" @submit.prevent="send">
-      <ComposerTaskRefs :refs="taskRefs" @open="emit('task', $event)" @remove="removeTaskRef" />
+      <ComposerTaskRefs :refs="taskRefs" @open="openMessageTask" @remove="removeTaskRef" />
       <ComposerQuote v-if="quoted" :quote="quoted" :name="name" @jump="jumpTo" @remove="quoted = undefined" />
       <div v-if="uploading" class="upload-bar" role="status" aria-live="polite">
         <span class="spinner mini-spinner" aria-hidden="true"></span>
@@ -939,11 +1388,11 @@ function getEmployeeScroll(key) {
       <div class="composer-row">
         <input ref="fileInput" type="file" hidden multiple @change="upload" />
         <button type="button" class="icon attach" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /></button>
-        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" placeholder="告诉我目标，输入 # 可引用任务，/ 查看命令…" @keydown="keydown" @pick-task="addTaskRef" />
+        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" :placeholder="inTopic ? '回复当前任务话题，输入 # 可引用任务…' : '告诉我目标，输入 # 可引用任务，/ 查看命令…'" @keydown="keydown" @pick-task="addTaskRef" />
         <button v-if="running" type="button" class="stop" :disabled="stopping" :aria-busy="stopping" title="停止本轮" @click="stop"><Icon name="stop" :size="14" /><span>{{ stopping ? '停止中…' : '停止本轮' }}</span></button>
-        <button class="primary send" :disabled="uploading || (!draft.trim() && !files.length)" :aria-label="uploading ? '正在上传附件' : '发送'" :title="uploading ? '正在上传附件，请稍候…' : '发送'"><span v-if="uploading" class="spinner send-spinner" aria-hidden="true"></span><Icon v-else name="send" :size="18" /></button>
+        <button class="primary send" :disabled="uploading || switchingTopic || (!draft.trim() && !files.length)" :aria-label="uploading ? '正在上传附件' : '发送'" :title="uploading ? '正在上传附件，请稍候…' : '发送'"><span v-if="uploading" class="spinner send-spinner" aria-hidden="true"></span><Icon v-else name="send" :size="18" /></button>
       </div>
-      <p class="composer-hint"># 引用任务 · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行</p>
+      <p class="composer-hint">{{ inTopic ? '发送到当前任务话题，同步显示在全部对话 · # 引用任务 · /new 用新任务执行 · Enter 发送 · Shift + Enter 换行' : '# 引用任务 · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行' }}</p>
     </form>
   </section>
 </template>
@@ -952,6 +1401,13 @@ function getEmployeeScroll(key) {
 .employee-chat > .banner { flex: none; }
 .sleep-strip { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; flex: none; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 12px; }
 .wake-btn { gap: 5px; }
+.chat-topic-tabs { display: flex; flex: none; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--chat-surface, var(--surface)); }
+.chat-topic-tabs button { min-height: 28px; padding: 0 8px; border-color: transparent; background: transparent; font-size: 12px; }
+.chat-topic-tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.topic-tab { display: inline-flex; align-items: center; gap: 6px; justify-content: start; min-width: 0; max-width: 42rem; }
+.topic-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
+.topic-close { margin-left: auto; flex: none; color: var(--muted); }
+.topic-empty { padding: 24px 0 8px; }
 .chat-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; }
 .chat-column { max-width: 820px; margin: 0 auto; padding: 16px 24px 8px; }

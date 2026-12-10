@@ -2384,6 +2384,13 @@ export class Tools {
             ? (await this.engine.store.message(this.session.id, previousSource.seq))?.group : undefined;
           const seqs = task.group.sourceSeqs || (legacy?.groupId === source.group.groupId ? [legacy.seq] : []);
           if (!seqs.includes(source.group.seq)) task.group.sourceSeqs = [...seqs, source.group.seq];
+        } else if (!source.group) {
+          const prevSeqs = Array.isArray(task.chatSourceSeqs)
+            ? task.chatSourceSeqs
+            : previousSource?.session === this.session.id && typeof previousSource.seq === "number"
+              ? [previousSource.seq]
+              : [];
+          if (!prevSeqs.includes(source.seq)) task.chatSourceSeqs = [...prevSeqs, source.seq];
         }
         if (existing) return;
         if (replace || !task.chatSource) task.chatSource = { session: this.session.id, seq: source.seq };

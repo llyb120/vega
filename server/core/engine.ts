@@ -2635,6 +2635,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (control.signal.aborted && pendingCheckpoint === safeTask) pendingCheckpoint = undefined;
       }
     };
+    let dmTurnUserSeq = 0;
+    let dmTurnTopicTaskId: string | undefined;
+    const dmTurnTaskIds = new Set<string>();
     try {
       session = await this.store.session(key);
       if (session.employeeId) {
@@ -3087,6 +3090,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               : [];
             const memories = formatMemoriesForPrompt(recalledForPrompt);
             latestChat = worker && !session.taskId ? latestUser : undefined;
+            if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
+              dmTurnUserSeq = latestChat.seq;
+              dmTurnTopicTaskId = latestChat.topicTaskId;
+              dmTurnTaskIds.clear();
+            }
             if (worker && !session.taskId && !session.groupId && latestUser?.seq && latestUser.seq !== soulObservedSeq && latestUser.runtime !== "turn_aborted") {
               soulObservedSeq = latestUser.seq;
               townPrivateUserText = String(latestUser.text || "");
@@ -3102,9 +3110,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             const groupId = session.groupId;
             const sourceGroup = groupId && latestChat?.group?.groupId === groupId ? await this.groups.get(groupId) : undefined;
             const groupMessage = sourceGroup && latestChat?.group ? await this.store.message(sourceGroup.session, latestChat.group.seq) : undefined;
-            const topicTaskId = sourceGroup && latestChat?.group?.topicTaskId;
+            const topicTaskId = sourceGroup ? latestChat?.group?.topicTaskId : (!groupId ? latestChat?.topicTaskId : undefined);
             const matchScope = groupId ? employeeState?.tasks.filter((task) => task.group?.groupId === groupId) : employeeState?.tasks;
-            const topicTask = topicTaskId ? matchScope?.find((task) => task.id === topicTaskId) : undefined;
+            const topicTask = topicTaskId
+              ? (matchScope?.find((task) => task.id === topicTaskId) ?? (!groupId && worker ? await worker.findTask(topicTaskId) : undefined))
+              : undefined;
             const explicitRefs = (latestChat?.taskRefs || []).filter((ref) => !!ref?.id);
             const singleRef = !topicTask && explicitRefs.length === 1 ? explicitRefs[0] : undefined;
             const quoted = !groupId && latestChat?.quote ? await this.store.message(key, latestChat.quote.seq) : undefined;
@@ -3285,7 +3295,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               retryOf: t.retryOf,
               text: [...t.text].slice(0, 60).join(""),
             }));
-            const focusLabel = topicTask ? "[本次话题关联群任务]" : singleRef ? "[本次 # 显式引用任务]" : "[本次引用关联任务]";
+            const focusLabel = topicTask ? (groupId ? "[本次话题关联群任务]" : "[本次话题关联任务]") : singleRef ? "[本次 # 显式引用任务]" : "[本次引用关联任务]";
             const focusKind = topicTask ? "话题" : singleRef ? "显式引用" : "引用消息";
             const taskContext = focusedTaskId
               ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...taskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([taskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} 关联任务不存在或不可访问时如实说明，不用相似任务替代；需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
@@ -3722,15 +3732,32 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               }
             : undefined;
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics, ...replyWithoutDiag } = reply;
+        const isEmployeeDm = Boolean(session.employeeId && !session.taskId && !session.groupId);
+        const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
+        const dmTopicTaskId = isEmployeeDm
+          ? (dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
+          : undefined;
         const savedReply = await this.store.append(key, {
           ...redactMessage(replyWithoutDiag, redact),
           ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
           ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
           agentPhase: state.phase,
           ...(reply.calls?.length ? { toolScene: session.scene } : {}),
+          ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
+          ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
         });
-        if (session.employeeId && !session.taskId && !session.groupId) this.employeeMessage(session.employeeId, key, savedReply);
-        emit("message_end", reply);
+        if (isEmployeeDm) this.employeeMessage(session.employeeId!, key, savedReply);
+        emit(
+          "message_end",
+          dmReplyToSeq || dmTopicTaskId
+            ? {
+                ...reply,
+                ...(savedReply.seq ? { seq: savedReply.seq } : {}),
+                ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
+                ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
+              }
+            : reply,
+        );
         if (session.groupId && !session.taskId && reply.text?.trim()) said = String(redact.value(reply.text));
         if (!reply.calls?.length && worker && session.groupId && !session.taskId && !state.steer.length) {
           // The member's answer goes into the group (and on to whoever it @mentions).
@@ -4250,6 +4277,22 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             }
           }
         }
+        // Track single-task DM tool actions so the assistant's follow-up text reply inherits topicTaskId cleanly.
+        if (session.employeeId && !session.taskId && !session.groupId) {
+          for (let i = 0; i < reply.calls.length; i++) {
+            const c = reply.calls[i];
+            const out = outcomes[i];
+            if (!c || out?.error) continue;
+            if (!["employee_task_create", "employee_task_manage", "employee_task_inspect", "employee"].includes(c.name)) continue;
+            const touchedId =
+              (typeof out?.value?.id === "string" && out.value.id) ||
+              (typeof out?.value?.task?.id === "string" && out.value.task.id) ||
+              (typeof c.arguments?.taskId === "string" && c.arguments.taskId) ||
+              (typeof c.arguments?.id === "string" && c.arguments.id) ||
+              "";
+            if (touchedId) dmTurnTaskIds.add(touchedId);
+          }
+        }
         // Delivered: terminate any leftover background bash (waitable + detached) and subagents, and return scene.
         const completeIdx = reply.calls.findIndex((c) => c.name === "task_complete");
         if (completeIdx >= 0 && outcomes[completeIdx]?.stop && !outcomes[completeIdx].error) {
@@ -4361,7 +4404,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       }
       error = raw.message === safe ? raw : Object.assign(new Error(safe), { name: raw.name, cause: raw });
       if (session?.employeeId && !session.taskId && !control.signal.aborted) {
-        const failure = await this.store.append(key, { role: "assistant", text: `本轮未完成：${safe}\n已执行的操作仍保留，可补充消息继续。`, error: true });
+        const errReplyTo = !session.groupId && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
+        const errTopicTaskId = !session.groupId ? (dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined)) : undefined;
+        const failure = await this.store.append(key, {
+          role: "assistant",
+          text: `本轮未完成：${safe}\n已执行的操作仍保留，可补充消息继续。`,
+          error: true,
+          ...(errReplyTo ? { replyToSeq: errReplyTo } : {}),
+          ...(errTopicTaskId ? { topicTaskId: errTopicTaskId } : {}),
+        });
         emit("message_end", failure);
       }
       // The group hears that this member's turn broke off.

@@ -39,8 +39,9 @@ const props = defineProps({
   saveMemory: Function,
   overlay: Boolean,
   canOpenBrowser: Boolean,
+  focus: { type: String, default: "" },
 });
-const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed"]);
+const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "select"]);
 const panelEl = ref(null);
 const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), fetchedSelected = ref(null), loadingSelected = ref(false), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
 let fetchSelectedSeq = 0;
@@ -214,8 +215,7 @@ async function searchRemote(q, status, _memberId, includeSilent) {
 }
 function selectFromSearch(hit) {
   if (!hit?.taskId) return;
-  if (fullAllTasks.value.some((t) => t.id === hit.taskId)) selectTask(hit.taskId);
-  else emit("open", hit.taskId);
+  selectTask(hit.taskId);
 }
 function onAnswerKeydown(event, task) {
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
@@ -263,6 +263,14 @@ function onGlobalKeydown(event) {
   }
 }
 watch(selected, (task) => { if (selectedId.value && !task && !loadingSelected.value) exitDetail(); });
+watch(selectedId, (id) => {
+  if (id !== (props.focus || "")) emit("select", id);
+});
+watch(() => props.focus, (next) => {
+  const id = typeof next === "string" ? next : "";
+  if (id === selectedId.value) return;
+  selectTask(id);
+}, { immediate: true });
 watch(() => props.employeeId, () => { exitDetail(); filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); });
