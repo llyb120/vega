@@ -322,6 +322,18 @@ const live = ref(""),
 
   config = ref({}),
   tokenBudget = ref(null);
+const circuitBreakerBannerText = computed(() => {
+  if (!isAdmin.value) {
+    return "系统每日预算已达上限，大模型调用已暂停，请联系管理员手动恢复。";
+  }
+  if (tokenBudget.value?.trippedMetric === "cost") {
+    return "今日费用预算已达上限，全站大模型调用已熔断，请手动启动后恢复。";
+  }
+  if (tokenBudget.value?.trippedMetric === "tokens") {
+    return "今日 Token 预算已达上限，全站大模型调用已熔断，请手动启动后恢复。";
+  }
+  return "每日预算已触发熔断，全站大模型调用已暂停。";
+});
 const employee = ref({
     tasks: [],
     memories: [],
@@ -2358,7 +2370,7 @@ function openAssistSettings(sub) {
     return;
   }
   if (sub === "token-budget" && !isAdmin.value) {
-    toast("仅管理员可管理 Token 预算设置");
+    toast("仅管理员可管理预算与熔断设置");
     return;
   }
   view.value = "settings";
@@ -2756,7 +2768,7 @@ const unread = useUnread(
     <section class="workspace" :inert="navigationOpen">
       <div v-if="tokenBudget?.tripped" class="circuit-breaker-banner" role="alert">
         <Icon name="alert" :size="15" />
-        <span>{{ isAdmin ? "Token 预算已触发熔断，全站大模型调用已暂停。" : "系统每日 Token 预算已达上限，大模型调用已暂停，请联系管理员手动恢复。" }}</span>
+        <span>{{ circuitBreakerBannerText }}</span>
         <button v-if="isAdmin && !(view === 'settings' && pageSub === 'token-budget')" type="button" class="sm primary" @click="openAssistSettings('token-budget')">前往设置 · 手动启动</button>
       </div>
       <template v-if="view === 'chat'">

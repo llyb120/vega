@@ -2,18 +2,24 @@ import {
   DEFAULT_TOKEN_BUDGET_STATE,
   TOKEN_BUDGET_ERROR_CODE,
   TOKEN_BUDGET_SETTING_KEY,
-  TOKEN_BUDGET_TRIPPED_MESSAGE,
   beijingDayWindow,
   computeTokenBudgetStatus,
+  formatTokenBudgetTrippedMessage,
+  formatUsdAmount,
+  nanosToUsd,
   normalizeTokenBudgetState,
+  usdToNanos,
   validateDailyTokenLimit,
+  validateTokenBudgetPatch,
+  type TokenBudgetPatch,
   type TokenBudgetResumeResult,
   type TokenBudgetState,
   type TokenBudgetStatus,
+  type TokenBudgetTrippedMetric,
 } from "../../shared/token-budget";
 import { check } from "./auth";
 import { Mutex } from "./db";
-import type { Store } from "./store";
+import type { DailyTokenUsageTotals, Store } from "./store";
 
 export class TokenBudgetTrippedError extends Error {
   readonly status = 503 as const;
@@ -31,7 +37,7 @@ export class TokenBudgetTrippedError extends Error {
   };
 
   constructor(snapshot: TokenBudgetStatus, message?: string) {
-    const text = message || TOKEN_BUDGET_TRIPPED_MESSAGE;
+    const text = message || formatTokenBudgetTrippedMessage(snapshot.trippedMetric);
     super(text);
     this.name = "TokenBudgetTrippedError";
     this.snapshot = snapshot;
@@ -54,25 +60,116 @@ export function isTokenBudgetTrippedError(error: unknown): error is TokenBudgetT
   );
 }
 
-export function parseTokenBudgetPatch(input: Record<string, unknown>): { dailyLimit: number | null } {
-  check(input && typeof input === "object" && !Array.isArray(input), 400, "Invalid token budget payload");
-  const keys = Object.keys(input);
-  for (const key of keys) {
-    check(key === "dailyLimit", 400, `Unsupported token budget field: ${key}`);
-  }
-  check(Object.hasOwn(input, "dailyLimit"), 400, "dailyLimit is required");
-  const validated = validateDailyTokenLimit(input.dailyLimit);
+export function parseTokenBudgetPatch(input: Record<string, unknown>): TokenBudgetPatch {
+  const validated = validateTokenBudgetPatch(input);
   check(validated.ok, 400, validated.ok ? "" : validated.error);
-  return { dailyLimit: validated.value };
+  return validated.value;
 }
 
-function formatTrippedReason(effectiveUsed: number, dailyLimit: number, activeResumeOffset: number): string {
-  const usedStr = effectiveUsed.toLocaleString("en-US");
-  const limitStr = dailyLimit.toLocaleString("en-US");
-  return activeResumeOffset > 0
+type BudgetBreach = {
+  trippedMetric: TokenBudgetTrippedMetric;
+  tokenBreached: boolean;
+  costBreached: boolean;
+  effectiveUsed: number;
+  activeResumeOffset: number;
+  effectiveCostNanos: number;
+  limitCostNanos: number | null;
+  activeResumeCostOffsetNanos: number;
+};
+
+function evaluateBudgetBreach(
+  state: TokenBudgetState,
+  totals: Pick<DailyTokenUsageTotals, "total" | "totalCostNanos">,
+  dayKey: string,
+): BudgetBreach | null {
+  const safeTotal = Math.max(0, Math.trunc(Number(totals.total) || 0));
+  const activeResumeOffset =
+    state.resumeDay === dayKey ? Math.max(0, Math.trunc(Number(state.resumeOffset) || 0)) : 0;
+  const effectiveUsed = Math.max(0, safeTotal - activeResumeOffset);
+  const tokenBreached = state.dailyLimit !== null && effectiveUsed >= state.dailyLimit;
+
+  const safeCostNanos = Math.max(0, Math.trunc(Number(totals.totalCostNanos) || 0));
+  const activeResumeCostOffsetNanos =
+    state.resumeDay === dayKey ? Math.max(0, Math.trunc(Number(state.resumeCostOffsetNanos) || 0)) : 0;
+  const effectiveCostNanos = Math.max(0, safeCostNanos - activeResumeCostOffsetNanos);
+  const limitCostNanos = state.dailyCostLimitUsd === null ? null : usdToNanos(state.dailyCostLimitUsd);
+  const costBreached = limitCostNanos !== null && limitCostNanos > 0 && effectiveCostNanos >= limitCostNanos;
+
+  if (!tokenBreached && !costBreached) return null;
+  const trippedMetric: TokenBudgetTrippedMetric = tokenBreached ? "tokens" : "cost";
+  return {
+    trippedMetric,
+    tokenBreached,
+    costBreached,
+    effectiveUsed,
+    activeResumeOffset,
+    effectiveCostNanos,
+    limitCostNanos,
+    activeResumeCostOffsetNanos,
+  };
+}
+
+function formatTrippedReason(state: TokenBudgetState, breach: BudgetBreach): string {
+  if (breach.tokenBreached && breach.costBreached && state.dailyLimit !== null && state.dailyCostLimitUsd !== null) {
+    const usedTok = breach.effectiveUsed.toLocaleString("en-US");
+    const limitTok = state.dailyLimit.toLocaleString("en-US");
+    const usedUsd = formatUsdAmount(nanosToUsd(breach.effectiveCostNanos));
+    const limitUsd = formatUsdAmount(state.dailyCostLimitUsd);
+    return breach.activeResumeOffset > 0 || breach.activeResumeCostOffsetNanos > 0
+      ? `本轮计入 Token（${usedTok} / ${limitTok}）与费用（${usedUsd} / ${limitUsd}）均达到每日预算上限，已自动触发熔断`
+      : `今日 Token 消耗（${usedTok} / ${limitTok}）与费用消费（${usedUsd} / ${limitUsd}）均达到每日预算上限，已自动触发熔断`;
+  }
+  if (breach.costBreached && state.dailyCostLimitUsd !== null) {
+    const usedUsd = formatUsdAmount(nanosToUsd(breach.effectiveCostNanos));
+    const limitUsd = formatUsdAmount(state.dailyCostLimitUsd);
+    return breach.activeResumeCostOffsetNanos > 0
+      ? `本轮计入费用（${usedUsd}）达到每日金额预算上限（${limitUsd}），已自动触发熔断`
+      : `今日费用消费（${usedUsd}）达到每日金额预算上限（${limitUsd}），已自动触发熔断`;
+  }
+  const usedStr = breach.effectiveUsed.toLocaleString("en-US");
+  const limitStr = (state.dailyLimit ?? 0).toLocaleString("en-US");
+  return breach.activeResumeOffset > 0
     ? `本轮计入 Token（${usedStr}）达到每日预算上限（${limitStr}），已自动触发熔断`
     : `今日 Token 消耗（${usedStr}）达到每日预算上限（${limitStr}），已自动触发熔断`;
 }
+
+function applyTrip(state: TokenBudgetState, breach: BudgetBreach, now: number, dayKey: string): TokenBudgetState {
+  return {
+    ...state,
+    tripped: true,
+    trippedAt: now,
+    trippedDay: dayKey,
+    trippedMetric: breach.trippedMetric,
+    trippedUsedTokens: breach.tokenBreached ? breach.effectiveUsed : null,
+    trippedLimitTokens: breach.tokenBreached ? state.dailyLimit : null,
+    trippedUsedCostUsd: breach.costBreached ? nanosToUsd(breach.effectiveCostNanos) : null,
+    trippedLimitCostUsd: breach.costBreached ? state.dailyCostLimitUsd : null,
+    trippedReason: formatTrippedReason(state, breach),
+    updatedAt: now,
+  };
+}
+
+function statusFromTotals(
+  state: TokenBudgetState,
+  totals: DailyTokenUsageTotals,
+  now: number,
+): TokenBudgetStatus {
+  return computeTokenBudgetStatus(state, totals.total, totals.missingUsage, now, {
+    reportedNanos: totals.reportedNanos,
+    estimatedNanos: totals.estimatedNanos,
+    totalCostNanos: totals.totalCostNanos,
+    unknownCost: totals.unknownCost,
+  });
+}
+
+const ZERO_DAY_TOTALS: DailyTokenUsageTotals = {
+  total: 0,
+  missingUsage: 0,
+  reportedNanos: 0,
+  estimatedNanos: 0,
+  totalCostNanos: 0,
+  unknownCost: 0,
+};
 
 export type TokenBudgetGuardOptions = {
   now?: () => number;
@@ -81,12 +178,10 @@ export type TokenBudgetGuardOptions = {
   onResumed?: (result: TokenBudgetResumeResult) => void;
 };
 
-type CachedDayTotals = {
+type CachedDayTotals = DailyTokenUsageTotals & {
   dayKey: string;
   dayStartAt: number;
   nextResetAt: number;
-  total: number;
-  missingUsage: number;
 };
 
 export class TokenBudgetGuard {
@@ -136,6 +231,10 @@ export class TokenBudgetGuard {
     return Boolean(this.stateCache?.tripped);
   }
 
+  private hasAnyLimit(state: TokenBudgetState): boolean {
+    return state.dailyLimit !== null || state.dailyCostLimitUsd !== null;
+  }
+
   async hydrate(): Promise<TokenBudgetState> {
     return await this.mutex.run(async () => {
       const state = await this.loadStateFresh();
@@ -162,8 +261,7 @@ export class TokenBudgetGuard {
     const totals = await this.store.dailyTokenUsageTotals(win.dayStartAt, win.nextResetAt);
     const entry: CachedDayTotals = {
       ...win,
-      total: totals.total,
-      missingUsage: totals.missingUsage,
+      ...totals,
     };
     if (this.dayHydrationEpoch === epoch) {
       this.cachedDay = entry;
@@ -185,13 +283,19 @@ export class TokenBudgetGuard {
       const state = await this.loadStateFresh();
       this.stateCache = state;
       const day = await this.queryDayTotals(now);
-      return computeTokenBudgetStatus(state, day.total, day.missingUsage, now);
+      return statusFromTotals(state, day, now);
     });
   }
 
-  async saveLimit(rawLimit: unknown): Promise<TokenBudgetStatus> {
-    const validated = validateDailyTokenLimit(rawLimit);
-    check(validated.ok, 400, validated.ok ? "" : validated.error);
+  async saveLimit(rawPatch: TokenBudgetPatch | number | string | null): Promise<TokenBudgetStatus> {
+    let patch: TokenBudgetPatch;
+    if (rawPatch !== null && typeof rawPatch === "object" && !Array.isArray(rawPatch)) {
+      patch = parseTokenBudgetPatch(rawPatch as Record<string, unknown>);
+    } else {
+      const validated = validateDailyTokenLimit(rawPatch);
+      check(validated.ok, 400, validated.ok ? "" : validated.error);
+      patch = { dailyLimit: validated.value };
+    }
     await this.flushUsage?.().catch(() => {});
 
     const status = await this.mutex.run(async () => {
@@ -202,33 +306,27 @@ export class TokenBudgetGuard {
         const win = beijingDayWindow(now);
         const totals = await this.store.dailyTokenUsageTotals(win.dayStartAt, win.nextResetAt);
 
-        const next: TokenBudgetState = {
+        let next: TokenBudgetState = {
           ...current,
-          dailyLimit: validated.value,
+          ...(patch.dailyLimit !== undefined ? { dailyLimit: patch.dailyLimit } : {}),
+          ...(patch.dailyCostLimitUsd !== undefined ? { dailyCostLimitUsd: patch.dailyCostLimitUsd } : {}),
           updatedAt: now,
         };
 
         // Saving a new limit NEVER auto-clears an active circuit breaker.
-        // If not tripped and the new limit is already <= current effective usage, trip immediately.
-        const preview = computeTokenBudgetStatus(next, totals.total, totals.missingUsage, now);
-        if (!next.tripped && next.dailyLimit !== null && preview.effectiveUsed >= next.dailyLimit) {
-          next.tripped = true;
-          next.trippedAt = now;
-          next.trippedDay = win.dayKey;
-          next.trippedUsedTokens = preview.effectiveUsed;
-          next.trippedLimitTokens = next.dailyLimit;
-          next.trippedReason = formatTrippedReason(
-            preview.effectiveUsed,
-            next.dailyLimit,
-            preview.activeResumeOffset,
-          );
+        // If not tripped and either dimension is already >= its limit, trip immediately.
+        if (!next.tripped) {
+          const breach = evaluateBudgetBreach(next, totals, win.dayKey);
+          if (breach) {
+            next = applyTrip(next, breach, now, win.dayKey);
+          }
         }
 
         await this.store.put(TOKEN_BUDGET_SETTING_KEY, next);
         return {
           state: next,
-          day: { ...win, total: totals.total, missingUsage: totals.missingUsage },
-          status: computeTokenBudgetStatus(next, totals.total, totals.missingUsage, now),
+          day: { ...win, ...totals },
+          status: statusFromTotals(next, totals, now),
         };
       });
 
@@ -256,25 +354,36 @@ export class TokenBudgetGuard {
           return {
             changed: false,
             state: current,
-            day: { ...win, total: totals.total, missingUsage: totals.missingUsage },
+            day: { ...win, ...totals },
             resumeResult: {
-              ...computeTokenBudgetStatus(current, totals.total, totals.missingUsage, now),
+              ...statusFromTotals(current, totals, now),
               baselineReset: false,
+              tokenBaselineReset: false,
+              costBaselineReset: false,
             } satisfies TokenBudgetResumeResult,
           };
         }
 
-        const needsBaselineReset = current.dailyLimit !== null && totals.total >= current.dailyLimit;
+        const limitCostNanos = current.dailyCostLimitUsd === null ? null : usdToNanos(current.dailyCostLimitUsd);
+        const tokenBaselineReset = current.dailyLimit !== null && totals.total >= current.dailyLimit;
+        const costBaselineReset =
+          limitCostNanos !== null && limitCostNanos > 0 && totals.totalCostNanos >= limitCostNanos;
+        const baselineReset = tokenBaselineReset || costBaselineReset;
+
         const next: TokenBudgetState = {
           ...current,
           tripped: false,
           trippedAt: null,
           trippedDay: null,
+          trippedMetric: null,
           trippedReason: null,
           trippedUsedTokens: null,
           trippedLimitTokens: null,
-          resumeDay: needsBaselineReset ? win.dayKey : null,
-          resumeOffset: needsBaselineReset ? totals.total : 0,
+          trippedUsedCostUsd: null,
+          trippedLimitCostUsd: null,
+          resumeDay: baselineReset ? win.dayKey : null,
+          resumeOffset: tokenBaselineReset ? totals.total : 0,
+          resumeCostOffsetNanos: costBaselineReset ? totals.totalCostNanos : 0,
           resumedAt: now,
           resumedBy: String(actor || "admin").trim().slice(0, 128) || "admin",
           updatedAt: now,
@@ -284,10 +393,12 @@ export class TokenBudgetGuard {
         return {
           changed: true,
           state: next,
-          day: { ...win, total: totals.total, missingUsage: totals.missingUsage },
+          day: { ...win, ...totals },
           resumeResult: {
-            ...computeTokenBudgetStatus(next, totals.total, totals.missingUsage, now),
-            baselineReset: needsBaselineReset,
+            ...statusFromTotals(next, totals, now),
+            baselineReset,
+            tokenBaselineReset,
+            costBaselineReset,
           } satisfies TokenBudgetResumeResult,
         };
       });
@@ -311,45 +422,33 @@ export class TokenBudgetGuard {
       const current = await this.loadStateFresh();
       const win = beijingDayWindow(now);
       const totals = await this.store.dailyTokenUsageTotals(win.dayStartAt, win.nextResetAt);
-      const preview = computeTokenBudgetStatus(current, totals.total, totals.missingUsage, now);
+      const preview = statusFromTotals(current, totals, now);
 
       if (current.tripped) {
         return {
           trippedNow: false,
           state: current,
-          day: { ...win, total: totals.total, missingUsage: totals.missingUsage },
+          day: { ...win, ...totals },
           status: preview,
         };
       }
-      if (current.dailyLimit === null || preview.effectiveUsed < current.dailyLimit) {
+      const breach = evaluateBudgetBreach(current, totals, win.dayKey);
+      if (!breach) {
         return {
           trippedNow: false,
           state: current,
-          day: { ...win, total: totals.total, missingUsage: totals.missingUsage },
+          day: { ...win, ...totals },
           status: preview,
         };
       }
 
-      const next: TokenBudgetState = {
-        ...current,
-        tripped: true,
-        trippedAt: now,
-        trippedDay: win.dayKey,
-        trippedUsedTokens: preview.effectiveUsed,
-        trippedLimitTokens: current.dailyLimit,
-        trippedReason: formatTrippedReason(
-          preview.effectiveUsed,
-          current.dailyLimit,
-          preview.activeResumeOffset,
-        ),
-        updatedAt: now,
-      };
+      const next = applyTrip(current, breach, now, win.dayKey);
       await this.store.put(TOKEN_BUDGET_SETTING_KEY, next);
       return {
         trippedNow: true,
         state: next,
-        day: { ...win, total: totals.total, missingUsage: totals.missingUsage },
-        status: computeTokenBudgetStatus(next, totals.total, totals.missingUsage, now),
+        day: { ...win, ...totals },
+        status: statusFromTotals(next, totals, now),
       };
     });
 
@@ -359,7 +458,7 @@ export class TokenBudgetGuard {
   }
 
   async assertCanInvoke(): Promise<void> {
-    if (this.stateCache && !this.stateCache.tripped && this.stateCache.dailyLimit === null) {
+    if (this.stateCache && !this.stateCache.tripped && !this.hasAnyLimit(this.stateCache)) {
       return;
     }
 
@@ -367,17 +466,17 @@ export class TokenBudgetGuard {
       const now = this.now();
       const day = this.cachedDay && this.cachedDay.dayKey === beijingDayWindow(now).dayKey
         ? this.cachedDay
-        : { total: 0, missingUsage: 0 };
-      const status = computeTokenBudgetStatus(this.stateCache, day.total, day.missingUsage, now);
+        : ZERO_DAY_TOTALS;
+      const status = statusFromTotals(this.stateCache, day, now);
       throw new TokenBudgetTrippedError(status);
     }
 
     const initialState = await this.mutex.run(() => this.ensureState());
-    if (!initialState.tripped && initialState.dailyLimit === null) {
+    if (!initialState.tripped && !this.hasAnyLimit(initialState)) {
       return;
     }
 
-    if (!initialState.tripped && initialState.dailyLimit !== null) {
+    if (!initialState.tripped && this.hasAnyLimit(initialState)) {
       // Drain in-flight background usage accounting from the preceding turn before allowing the next LLM call.
       await this.flushUsage?.().catch(() => {});
     }
@@ -389,13 +488,13 @@ export class TokenBudgetGuard {
       const now = this.now();
       const state = await this.ensureState();
       const day = await this.ensureDayTotals(now);
-      const status = computeTokenBudgetStatus(state, day.total, day.missingUsage, now);
+      const status = statusFromTotals(state, day, now);
 
       if (state.tripped) {
         trippedError = new TokenBudgetTrippedError(status);
         return;
       }
-      if (state.dailyLimit !== null && status.effectiveUsed >= state.dailyLimit) {
+      if (evaluateBudgetBreach(state, day, day.dayKey)) {
         const res = await this.tripInTransactionIfNeeded();
         if (res.trippedNow) notifyStatus = res.status;
         if (res.status.tripped) {
@@ -409,18 +508,18 @@ export class TokenBudgetGuard {
   }
 
   async observeUsage(): Promise<TokenBudgetStatus | undefined> {
-    if (this.stateCache && (this.stateCache.tripped || this.stateCache.dailyLimit === null)) {
+    if (this.stateCache && (this.stateCache.tripped || !this.hasAnyLimit(this.stateCache))) {
       return undefined;
     }
 
     let notifyStatus: TokenBudgetStatus | undefined;
     const status = await this.mutex.run(async () => {
       const state = await this.ensureState();
-      if (state.tripped || state.dailyLimit === null) return undefined;
+      if (state.tripped || !this.hasAnyLimit(state)) return undefined;
       const now = this.now();
       const day = await this.ensureDayTotals(now);
-      const currentStatus = computeTokenBudgetStatus(state, day.total, day.missingUsage, now);
-      if (currentStatus.effectiveUsed < state.dailyLimit) return currentStatus;
+      const currentStatus = statusFromTotals(state, day, now);
+      if (!evaluateBudgetBreach(state, day, day.dayKey)) return currentStatus;
 
       const res = await this.tripInTransactionIfNeeded();
       if (res.trippedNow) notifyStatus = res.status;

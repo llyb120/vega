@@ -9,14 +9,25 @@ import type { AddressInfo } from "node:net";
 import { createApp, toNodeListener } from "h3";
 import {
   DEFAULT_TOKEN_BUDGET_STATE,
+  MAX_DAILY_COST_LIMIT_USD,
+  MIN_DAILY_COST_LIMIT_USD,
+  TOKEN_BUDGET_COST_TRIPPED_MESSAGE,
   TOKEN_BUDGET_ERROR_CODE,
   TOKEN_BUDGET_MAX_DAILY,
   TOKEN_BUDGET_MIN_DAILY,
+  TOKEN_BUDGET_TOKENS_TRIPPED_MESSAGE,
+  TOKEN_BUDGET_TRIPPED_MESSAGE,
   beijingDayWindow,
   computeTokenBudgetStatus,
+  formatTokenBudgetTrippedMessage,
   formatTokenCountChinese,
+  formatUsdAmount,
+  nanosToUsd,
   normalizeTokenBudgetState,
+  parseTokenBudgetPatch as sharedParseTokenBudgetPatch,
   summarizeTokenBudget,
+  usdToNanos,
+  validateDailyCostLimitUsd,
   validateDailyTokenLimit,
 } from "../shared/token-budget";
 import {
@@ -143,24 +154,104 @@ test("shared token-budget validation, normalization, Beijing day boundaries & Ch
     assert.equal(res.ok, false, `expected invalid for ${String(invalid)}`);
   }
 
-  assert.throws(() => parseTokenBudgetPatch({} as any), /dailyLimit is required/);
+  assert.throws(() => parseTokenBudgetPatch({} as any), /dailyLimit|dailyCostLimitUsd/);
   assert.throws(() => parseTokenBudgetPatch({ dailyLimit: 100, extra: 1 } as any), /Unsupported/);
   assert.throws(() => parseTokenBudgetPatch({ dailyLimit: 0 } as any));
   assert.deepEqual(parseTokenBudgetPatch({ dailyLimit: null }), { dailyLimit: null });
   assert.deepEqual(parseTokenBudgetPatch({ dailyLimit: 1000 }), { dailyLimit: 1000 });
+  assert.deepEqual(parseTokenBudgetPatch({ dailyCostLimitUsd: 12.5 }), { dailyCostLimitUsd: 12.5 });
+  assert.deepEqual(parseTokenBudgetPatch({ dailyLimit: 5000, dailyCostLimitUsd: null }), {
+    dailyLimit: 5000,
+    dailyCostLimitUsd: null,
+  });
+  assert.deepEqual(sharedParseTokenBudgetPatch({ dailyCostLimitUsd: "0.0045" }), { dailyCostLimitUsd: 0.0045 });
+  assert.throws(() => sharedParseTokenBudgetPatch({}), (err: any) => err.statusCode === 400);
+
+  // Monetary budget validation, nanodollar conversion & USD formatting
+  assert.equal(MAX_DAILY_COST_LIMIT_USD, 1_000_000);
+  assert.equal(usdToNanos(0), 0);
+  assert.equal(usdToNanos(-5), 0);
+  assert.equal(usdToNanos(Number.NaN), 0);
+  assert.equal(usdToNanos(0.1 + 0.2), 300_000_000);
+  assert.equal(usdToNanos(12.34), 12_340_000_000);
+  assert.equal(usdToNanos(MAX_DAILY_COST_LIMIT_USD), 1_000_000_000_000_000);
+  assert.equal(Number.isSafeInteger(usdToNanos(MAX_DAILY_COST_LIMIT_USD)), true);
+  assert.equal(nanosToUsd(0), 0);
+  assert.equal(nanosToUsd(-10), 0);
+  assert.equal(nanosToUsd(300_000_000), 0.3);
+  assert.equal(nanosToUsd(4_500_000), 0.0045);
+
+  assert.deepEqual(validateDailyCostLimitUsd(null), { ok: true, value: null });
+  assert.deepEqual(validateDailyCostLimitUsd(""), { ok: true, value: null });
+  assert.deepEqual(validateDailyCostLimitUsd("   "), { ok: true, value: null });
+  assert.deepEqual(validateDailyCostLimitUsd(MIN_DAILY_COST_LIMIT_USD), { ok: true, value: 0.000001 });
+  assert.deepEqual(validateDailyCostLimitUsd(0.0045), { ok: true, value: 0.0045 });
+  assert.deepEqual(validateDailyCostLimitUsd("12.34"), { ok: true, value: 12.34 });
+  assert.deepEqual(validateDailyCostLimitUsd(".5"), { ok: true, value: 0.5 });
+  assert.deepEqual(validateDailyCostLimitUsd(12.3456789), { ok: true, value: 12.345679 });
+  assert.deepEqual(validateDailyCostLimitUsd(MAX_DAILY_COST_LIMIT_USD), { ok: true, value: MAX_DAILY_COST_LIMIT_USD });
+  for (const invalidCost of [
+    0,
+    -1,
+    -0.01,
+    1e-8,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    MAX_DAILY_COST_LIMIT_USD + 0.01,
+    true,
+    false,
+    undefined,
+    {},
+    [],
+    "0",
+    "-5",
+    "abc",
+    "1e5",
+    "$10",
+  ]) {
+    const res = validateDailyCostLimitUsd(invalidCost);
+    assert.equal(res.ok, false, `expected invalid cost for ${String(invalidCost)}`);
+  }
+
+  assert.equal(formatUsdAmount(0), "$0.00");
+  assert.equal(formatUsdAmount(12.34), "$12.34");
+  assert.equal(formatUsdAmount(0.5), "$0.50");
+  assert.equal(formatUsdAmount(0.0045), "$0.0045");
+  assert.equal(formatUsdAmount(0.000001), "$0.000001");
+  assert.equal(formatUsdAmount(1000), "$1,000.00");
+  assert.equal(formatUsdAmount(-1.5), "-$1.50");
+
+  assert.equal(formatTokenBudgetTrippedMessage("tokens"), TOKEN_BUDGET_TOKENS_TRIPPED_MESSAGE);
+  assert.equal(formatTokenBudgetTrippedMessage("cost"), TOKEN_BUDGET_COST_TRIPPED_MESSAGE);
+  assert.equal(formatTokenBudgetTrippedMessage(null), TOKEN_BUDGET_TRIPPED_MESSAGE);
 
   assert.deepEqual(normalizeTokenBudgetState(null), DEFAULT_TOKEN_BUDGET_STATE);
   assert.deepEqual(
     normalizeTokenBudgetState({
       dailyLimit: 0,
+      dailyCostLimitUsd: -5,
       tripped: false,
       trippedAt: 12345,
       trippedDay: "2026-12-09",
       resumeDay: "bad-day",
       resumeOffset: 999,
+      resumeCostOffsetNanos: 12345,
     }),
     DEFAULT_TOKEN_BUDGET_STATE,
   );
+  // Backward-compatible legacy tripped state derives trippedMetric = "tokens" when trippedLimitTokens != null
+  const legacyTripped = normalizeTokenBudgetState({
+    dailyLimit: 1000,
+    tripped: true,
+    trippedAt: 12345,
+    trippedDay: "2026-12-09",
+    trippedUsedTokens: 1200,
+    trippedLimitTokens: 1000,
+  });
+  assert.equal(legacyTripped.trippedMetric, "tokens");
+  assert.equal(legacyTripped.dailyCostLimitUsd, null);
+  assert.equal(legacyTripped.resumeCostOffsetNanos, 0);
 
   // Beijing midnight boundary: 2026-12-09 23:59:59.999 CST = 2026-12-09T15:59:59.999Z
   const beforeMidnight = Date.UTC(2026, 11, 9, 15, 59, 59, 999);
@@ -179,10 +270,18 @@ test("shared token-budget validation, normalization, Beijing day boundaries & Ch
   assert.equal(formatTokenCountChinese(120_000_000), "1.2 亿");
 
   const status = computeTokenBudgetStatus(
-    { ...DEFAULT_TOKEN_BUDGET_STATE, dailyLimit: 1000, tripped: true, trippedAt: 1234 },
+    {
+      ...DEFAULT_TOKEN_BUDGET_STATE,
+      dailyLimit: 1000,
+      dailyCostLimitUsd: 5,
+      tripped: true,
+      trippedAt: 1234,
+      trippedMetric: "tokens",
+    },
     1200,
     1,
     beforeMidnight,
+    { reportedNanos: 1_500_000_000, estimatedNanos: 500_000_000, totalCostNanos: 2_000_000_000, unknownCost: 1 },
   );
   assert.deepEqual(summarizeTokenBudget(status, false), { tripped: true, trippedAt: 1234 });
   assert.deepEqual(summarizeTokenBudget(status, true), {
@@ -191,6 +290,10 @@ test("shared token-budget validation, normalization, Beijing day boundaries & Ch
     dailyLimit: 1000,
     effectiveUsed: 1200,
     todayTotal: 1200,
+    dailyCostLimitUsd: 5,
+    effectiveCostUsd: 2,
+    todayCostUsd: 2,
+    trippedMetric: "tokens",
   });
 });
 
@@ -1119,4 +1222,276 @@ test("HTTP E2E: admin token-budget endpoints, non-admin 403, 503 chat fast-fail,
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.equal(llm.count(), 2, "LLM calls must work again after admin manual resume");
+  await instance.engine.providers.flushUsage();
+
+  // --- Monetary (USD) Budget HTTP E2E checks ---
+  assert.equal((await admin.post("/token-budget", {})).status, 400);
+  assert.equal((await admin.post("/token-budget", { dailyCostLimitUsd: 0 })).status, 400);
+  assert.equal((await admin.post("/token-budget", { dailyCostLimitUsd: -1 })).status, 400);
+  assert.equal((await admin.post("/token-budget", { dailyCostLimitUsd: 1_000_001 })).status, 400);
+  assert.equal((await admin.post("/token-budget", { dailyCostLimitUsd: 5, extra: true })).status, 400);
+
+  // Partial patch: set cost limit only -> preserves existing dailyLimit (100)
+  const costOnly = await admin.post("/token-budget", { dailyCostLimitUsd: 1.5 });
+  assert.equal(costOnly.status, 200);
+  assert.equal(costOnly.body.dailyLimit, 100);
+  assert.equal(costOnly.body.dailyCostLimitUsd, 1.5);
+
+  // Partial patch: raise dailyLimit only -> preserves dailyCostLimitUsd (1.5)
+  const tokenOnly = await admin.post("/token-budget", { dailyLimit: 50_000 });
+  assert.equal(tokenOnly.status, 200);
+  assert.equal(tokenOnly.body.dailyLimit, 50_000);
+  assert.equal(tokenOnly.body.dailyCostLimitUsd, 1.5);
+
+  // Dual patch: update both together (resume if currently tripped from msgAfterResume)
+  if (tokenOnly.body.tripped) {
+    await admin.post("/token-budget/resume", {});
+  }
+  const dualSaved = await admin.post("/token-budget", { dailyLimit: 100_000, dailyCostLimitUsd: 0.5 });
+  assert.equal(dualSaved.status, 200);
+  assert.equal(dualSaved.body.dailyLimit, 100_000);
+  assert.equal(dualSaved.body.dailyCostLimitUsd, 0.5);
+  assert.equal(dualSaved.body.tripped, false);
+
+  // Record $0.75 spend (750,000,000 nanos, 100 tokens << 100,000) -> cost trips!
+  await instance.store.recordTokenUsage({
+    userId: aliceUser.id,
+    at: Date.now(),
+    input: 60,
+    output: 40,
+    total: 100,
+    reportedNanos: 750_000_000,
+  });
+  await instance.engine.tokenBudget.observeUsage();
+
+  // Admin bootstrap exposes cost fields; non-admin strictly sees { tripped, trippedAt }
+  const adminCostBoot = await admin.get("/bootstrap");
+  assert.equal(adminCostBoot.status, 200);
+  assert.equal(adminCostBoot.body.tokenBudget.tripped, true);
+  assert.equal(adminCostBoot.body.tokenBudget.trippedMetric, "cost");
+  assert.equal(adminCostBoot.body.tokenBudget.dailyCostLimitUsd, 0.5);
+  assert.equal(adminCostBoot.body.tokenBudget.todayCostUsd, 0.75);
+  assert.equal(adminCostBoot.body.tokenBudget.effectiveCostUsd, 0.75);
+
+  const aliceCostBoot = await alice.get("/bootstrap");
+  assert.equal(aliceCostBoot.status, 200);
+  assert.deepEqual(Object.keys(aliceCostBoot.body.tokenBudget).sort(), ["tripped", "trippedAt"]);
+  assert.equal(aliceCostBoot.body.tokenBudget.tripped, true);
+
+  // Non-admin chat fails fast with HTTP 503, cost tripped message, and zero leaked limits
+  const blockedByCost = await alice.post(`/sessions/${sessionId}/messages`, { text: "blocked by cost" });
+  assert.equal(blockedByCost.status, 503);
+  assert.equal(blockedByCost.body?.data?.code, TOKEN_BUDGET_ERROR_CODE);
+  assert.equal(blockedByCost.body?.data?.error, TOKEN_BUDGET_COST_TRIPPED_MESSAGE);
+  assert.equal("dailyCostLimitUsd" in (blockedByCost.body?.data?.snapshot || {}), false);
+
+  // Admin resume returns independent baseline reset flags (cost reset only, token NOT reset!)
+  const costResumed = await admin.post("/token-budget/resume", {});
+  assert.equal(costResumed.status, 200);
+  assert.equal(costResumed.body.tripped, false);
+  assert.equal(costResumed.body.baselineReset, true);
+  assert.equal(costResumed.body.tokenBaselineReset, false);
+  assert.equal(costResumed.body.costBaselineReset, true);
+  assert.equal(costResumed.body.effectiveCostUsd, 0);
+  assert.equal(costResumed.body.remainingCostUsd, 0.5);
+  assert.equal(costResumed.body.activeResumeOffset, 0);
+});
+
+// ============================================================================
+// 8. Daily Monetary (USD) Budget: exact nanodollar trip, dual OR-trip,
+//    independent resume baselines, unknownCost tracking & day rollover
+// ============================================================================
+
+test("monetary budget uses exact integer nanodollar comparison, tracks unknownCost, and trips cost-only breaker", async (t) => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+
+  const now = beijingTimestamp(2026, 11, 9, 11, 0);
+  const guard = new TokenBudgetGuard(store, { now: () => now });
+  t.after(() => guard.detach());
+
+  // Set ONLY monetary limit ($0.30 = 300,000,000 nanos); dailyLimit stays null!
+  const saved = await guard.saveLimit({ dailyCostLimitUsd: 0.3 });
+  assert.equal(saved.dailyLimit, null);
+  assert.equal(saved.dailyCostLimitUsd, 0.3);
+  assert.equal(saved.tripped, false);
+  assert.equal(saved.remainingCostUsd, 0.3);
+  assert.equal(saved.costPercent, 0);
+
+  // Record 2 x $0.10 (reported + estimated) plus 1 unknown-cost row
+  await store.recordTokenUsage({ userId: "alice", at: now, input: 100, output: 50, total: 150, reportedNanos: 100_000_000 });
+  await store.recordTokenUsage({ userId: "bob", at: now + 1000, input: 80, output: 20, total: 100, estimatedNanos: 100_000_000 });
+  await store.recordTokenUsage({ userId: "alice", at: now + 2000, input: 10, output: 10, total: 20 });
+  await guard.observeUsage();
+  await guard.assertCanInvoke();
+
+  let st = await guard.getStatus();
+  assert.equal(st.tripped, false);
+  assert.equal(st.todayCostUsd, 0.2);
+  assert.equal(st.todayReportedCostUsd, 0.1);
+  assert.equal(st.todayEstimatedCostUsd, 0.1);
+  assert.equal(st.todayUnknownCost, 1);
+  assert.equal(st.effectiveCostUsd, 0.2);
+  assert.equal(st.remainingCostUsd, 0.1);
+
+  // Add 99,999,999 nanos (total 299,999,999 < 300,000,000): must NOT trip yet!
+  // Also include both reportedNanos and estimatedNanos on this row to prove no double-counting!
+  await store.recordTokenUsage({
+    userId: "alice",
+    at: now + 3000,
+    input: 50,
+    output: 50,
+    total: 100,
+    reportedNanos: 99_999_999,
+    estimatedNanos: 50_000_000,
+  });
+  await guard.observeUsage();
+  await guard.assertCanInvoke();
+  st = await guard.getStatus();
+  assert.equal(st.tripped, false);
+  assert.equal(st.todayCostUsd, 0.299999999);
+  assert.equal(st.remainingCostUsd, 0.000000001);
+
+  // Add 1 more nano -> exact 300,000,000 === usdToNanos(0.3) -> TRIPS!
+  await store.recordTokenUsage({
+    userId: "alice",
+    at: now + 4000,
+    input: 1,
+    output: 1,
+    total: 2,
+    estimatedNanos: 1,
+  });
+  await guard.observeUsage();
+  st = await guard.getStatus();
+  assert.equal(st.tripped, true);
+  assert.equal(st.trippedMetric, "cost");
+  assert.equal(st.trippedUsedCostUsd, 0.3);
+  assert.equal(st.trippedLimitCostUsd, 0.3);
+  assert.equal(st.trippedUsedTokens, null);
+  assert.equal(st.trippedLimitTokens, null);
+  assert.match(String(st.trippedReason || ""), /\$0\.30/);
+  assert.equal(st.costPercent, 100);
+  assert.equal(st.remainingCostUsd, 0);
+
+  await assert.rejects(
+    () => guard.assertCanInvoke(),
+    (err: any) => {
+      assert.ok(isTokenBudgetTrippedError(err));
+      assert.equal(err.statusCode, 503);
+      assert.equal(err.message, TOKEN_BUDGET_COST_TRIPPED_MESSAGE);
+      return true;
+    },
+  );
+});
+
+test("dual token+cost OR-trip, lowering cost limit trips immediately, independent resume baselines & Beijing day rollover", async (t) => {
+  // Scenario A: Cost exhausted while token limit is NOT exhausted
+  {
+    const store = await Store.open(":memory:");
+    t.after(() => store.close());
+
+    let currentNow = beijingTimestamp(2026, 11, 9, 10, 0);
+    const guard = new TokenBudgetGuard(store, { now: () => currentNow });
+    t.after(() => guard.detach());
+
+    await guard.saveLimit({ dailyLimit: 10_000, dailyCostLimitUsd: 1.0 });
+    await store.recordTokenUsage({ userId: "alice", at: currentNow, input: 300, output: 200, total: 500, reportedNanos: 1_200_000_000 });
+    await guard.observeUsage();
+
+    let st = await guard.getStatus();
+    assert.equal(st.tripped, true);
+    assert.equal(st.trippedMetric, "cost");
+    assert.equal(st.trippedUsedCostUsd, 1.2);
+    assert.equal(st.trippedLimitCostUsd, 1.0);
+
+    // Manual resume resets ONLY cost baseline (tokens stayed 500 < 10,000!)
+    const r1 = await guard.resume("admin");
+    assert.equal(r1.tripped, false);
+    assert.equal(r1.trippedMetric, null);
+    assert.equal(r1.trippedUsedCostUsd, null);
+    assert.equal(r1.trippedLimitCostUsd, null);
+    assert.equal(r1.baselineReset, true);
+    assert.equal(r1.tokenBaselineReset, false);
+    assert.equal(r1.costBaselineReset, true);
+    assert.equal(r1.activeResumeOffset, 0);
+    assert.equal(r1.effectiveUsed, 500);
+    assert.equal(r1.remaining, 9_500);
+    assert.equal(r1.activeResumeCostOffsetUsd, 1.2);
+    assert.equal(r1.effectiveCostUsd, 0);
+    assert.equal(r1.remainingCostUsd, 1.0);
+
+    // Spend $0.60 more (effectiveCostUsd = $0.60 < $1.00) -> still running
+    await store.recordTokenUsage({ userId: "alice", at: currentNow + 1000, input: 100, output: 0, total: 100, estimatedNanos: 600_000_000 });
+    await guard.observeUsage();
+    st = await guard.getStatus();
+    assert.equal(st.tripped, false);
+    assert.equal(st.effectiveUsed, 600);
+    assert.equal(st.effectiveCostUsd, 0.6);
+
+    // Lowering cost limit below effectiveCostUsd ($0.50 <= $0.60) immediately trips, preserving dailyLimit!
+    const lowered = await guard.saveLimit({ dailyCostLimitUsd: 0.5 });
+    assert.equal(lowered.dailyLimit, 10_000, "partial patch must preserve dailyLimit");
+    assert.equal(lowered.dailyCostLimitUsd, 0.5);
+    assert.equal(lowered.tripped, true);
+    assert.equal(lowered.trippedMetric, "cost");
+    assert.equal(lowered.trippedUsedCostUsd, 0.6);
+    assert.equal(lowered.trippedLimitCostUsd, 0.5);
+
+    // Raising cost limit above today's total ($5.00 > $1.80) does NOT auto-clear tripped
+    const raised = await guard.saveLimit({ dailyCostLimitUsd: 5.0 });
+    assert.equal(raised.tripped, true);
+
+    // Resuming now does NOT need any baseline reset since todayTotal=600 < 10000 and todayCost=$1.80 < $5.00
+    const r2 = await guard.resume("admin");
+    assert.equal(r2.tripped, false);
+    assert.equal(r2.baselineReset, false);
+    assert.equal(r2.tokenBaselineReset, false);
+    assert.equal(r2.costBaselineReset, false);
+    assert.equal(r2.activeResumeCostOffsetUsd, 0);
+    assert.equal(r2.effectiveCostUsd, 1.8);
+    assert.equal(r2.remainingCostUsd, 3.2);
+
+    // Next Beijing day rollover resets cost spend & offset cleanly
+    currentNow = beijingTimestamp(2026, 11, 10, 8, 0);
+    const nextDay = await guard.getStatus();
+    assert.equal(nextDay.dayKey, "2026-12-10");
+    assert.equal(nextDay.todayCostUsd, 0);
+    assert.equal(nextDay.effectiveCostUsd, 0);
+    assert.equal(nextDay.activeResumeCostOffsetUsd, 0);
+    assert.equal(nextDay.remainingCostUsd, 5.0);
+  }
+
+  // Scenario B: Token exhausted while cost limit is NOT exhausted
+  {
+    const store = await Store.open(":memory:");
+    t.after(() => store.close());
+
+    const currentNow = beijingTimestamp(2026, 11, 9, 16, 0);
+    const guard = new TokenBudgetGuard(store, { now: () => currentNow });
+    t.after(() => guard.detach());
+
+    await guard.saveLimit({ dailyLimit: 100, dailyCostLimitUsd: 10.0 });
+    await store.recordTokenUsage({ userId: "alice", at: currentNow, input: 100, output: 20, total: 120, reportedNanos: 500_000_000 });
+    await guard.observeUsage();
+
+    const tripped = await guard.getStatus();
+    assert.equal(tripped.tripped, true);
+    assert.equal(tripped.trippedMetric, "tokens");
+    assert.equal(tripped.trippedUsedTokens, 120);
+    assert.equal(tripped.trippedLimitTokens, 100);
+    assert.equal(tripped.trippedUsedCostUsd, null);
+
+    // Resume resets ONLY token baseline; cost stays at $0.50 / $10.00 (remaining $9.50)
+    const resumed = await guard.resume("admin");
+    assert.equal(resumed.tripped, false);
+    assert.equal(resumed.baselineReset, true);
+    assert.equal(resumed.tokenBaselineReset, true);
+    assert.equal(resumed.costBaselineReset, false);
+    assert.equal(resumed.activeResumeOffset, 120);
+    assert.equal(resumed.effectiveUsed, 0);
+    assert.equal(resumed.remaining, 100);
+    assert.equal(resumed.activeResumeCostOffsetUsd, 0);
+    assert.equal(resumed.effectiveCostUsd, 0.5);
+    assert.equal(resumed.remainingCostUsd, 9.5);
+  }
 });

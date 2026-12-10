@@ -19,6 +19,17 @@ type UsageRow = UsageScope & UsageCounts & {
   providerUserId?: string;
   provider?: string;
   scene?: string;
+  reportedNanos?: number;
+  estimatedNanos?: number;
+  usageComplete?: boolean;
+};
+export type DailyTokenUsageTotals = {
+  total: number;
+  missingUsage: number;
+  reportedNanos: number;
+  estimatedNanos: number;
+  totalCostNanos: number;
+  unknownCost: number;
 };
 export type UsageTotals = ReturnType<typeof usageTotals>;
 export type EmployeeMetaRow = {
@@ -2054,16 +2065,32 @@ export class Store {
     });
   }
   /** Fast indexed daily sum over `[fromMs, toExclusiveMs)` using `token_usage_at`. */
-  async dailyTokenUsageTotals(fromMs: number, toExclusiveMs: number): Promise<{ total: number; missingUsage: number }> {
+  async dailyTokenUsageTotals(fromMs: number, toExclusiveMs: number): Promise<DailyTokenUsageTotals> {
     await this.ensureTokenUsageTable();
+    const isMysql = this.db.dialect === "mysql";
+    const moneyType = isMysql ? "DECIMAL(30,0)" : "INTEGER";
+    const reportedRaw = this.json("$.reportedNanos");
+    const estimatedRaw = this.json("$.estimatedNanos");
+    const reportedExpr = `CAST(${reportedRaw} AS ${moneyType})`;
+    const estimatedExpr = `CAST(${estimatedRaw} AS ${moneyType})`;
     const row = await this.one(
-      `SELECT COALESCE(SUM(${this.json("$.total")}),0) total, COALESCE(SUM(CASE WHEN ${this.json("$.usageComplete")} ${this.db.dialect === "mysql" ? "= 'false'" : "= 0"} THEN 1 ELSE 0 END),0) missingUsage FROM token_usage WHERE at>=? AND at<?`,
+      `SELECT COALESCE(SUM(${this.json("$.total")}),0) total,` +
+        ` COALESCE(SUM(CASE WHEN ${this.json("$.usageComplete")} ${isMysql ? "= 'false'" : "= 0"} THEN 1 ELSE 0 END),0) missingUsage,` +
+        ` COALESCE(SUM(${reportedExpr}),0) reportedNanos,` +
+        ` COALESCE(SUM(${estimatedExpr}),0) estimatedNanos,` +
+        ` COALESCE(SUM(COALESCE(${reportedExpr},${estimatedExpr},0)),0) totalCostNanos,` +
+        ` COALESCE(SUM(CASE WHEN ${reportedRaw} IS NULL AND ${estimatedRaw} IS NULL THEN 1 ELSE 0 END),0) unknownCost` +
+        ` FROM token_usage WHERE at>=? AND at<?`,
       fromMs,
       toExclusiveMs,
     );
     return {
       total: Number(row?.total) || 0,
       missingUsage: Number(row?.missingUsage) || 0,
+      reportedNanos: Number(row?.reportedNanos) || 0,
+      estimatedNanos: Number(row?.estimatedNanos) || 0,
+      totalCostNanos: Number(row?.totalCostNanos) || 0,
+      unknownCost: Number(row?.unknownCost) || 0,
     };
   }
   private usageFilter(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user" }, withUser = true, withScope = true) {

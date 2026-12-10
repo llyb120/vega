@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Db, type Conn, type Op } from "../server/core/db";
 import { Store } from "../server/core/store";
 
 test("token usage is recorded per user and totalled over the whole range in SQL", async () => {
@@ -74,5 +75,240 @@ test("opening an existing SCHEMA 6 database still gains the token_usage table wi
     assert.equal(table!.name, "token_usage");
   } finally {
     await store.close();
+  }
+});
+
+test("dailyTokenUsageTotals aggregates tokens, reported/estimated/totalCostNanos without double-counting, unknownCost and missingUsage in SQLite", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const fromMs = 1_760_000_000_000;
+    const toExclusiveMs = fromMs + 86_400_000;
+
+    // Empty window
+    assert.deepEqual(await store.dailyTokenUsageTotals(fromMs, toExclusiveMs), {
+      total: 0,
+      missingUsage: 0,
+      reportedNanos: 0,
+      estimatedNanos: 0,
+      totalCostNanos: 0,
+      unknownCost: 0,
+    });
+
+    // Out-of-window rows (before start and exactly at exclusive end)
+    await store.recordTokenUsage({ userId: "alice", at: fromMs - 1, total: 999, reportedNanos: 999_000_000 });
+    await store.recordTokenUsage({ userId: "alice", at: toExclusiveMs, total: 888, estimatedNanos: 888_000_000 });
+
+    // Row 1: reportedNanos only
+    await store.recordTokenUsage({ userId: "alice", at: fromMs, input: 100, output: 50, total: 150, reportedNanos: 500_000_000, usageComplete: true });
+    // Row 2: estimatedNanos only
+    await store.recordTokenUsage({ userId: "bob", at: fromMs + 1000, input: 60, output: 40, total: 100, estimatedNanos: 250_000_000, usageComplete: true });
+    // Row 3: BOTH reportedNanos & estimatedNanos -> totalCostNanos uses COALESCE(reported, estimated, 0) = 300M (zero double-counting!)
+    await store.recordTokenUsage({ userId: "alice", at: fromMs + 2000, input: 20, output: 30, total: 50, reportedNanos: 300_000_000, estimatedNanos: 200_000_000, usageComplete: true });
+    // Row 4: free model with reportedNanos = 0 -> NOT unknownCost
+    await store.recordTokenUsage({ userId: "alice", at: fromMs + 3000, input: 10, output: 10, total: 20, reportedNanos: 0, usageComplete: true });
+    // Row 5: neither reported nor estimated, and usageComplete = false -> unknownCost + missingUsage
+    await store.recordTokenUsage({ userId: "bob", at: fromMs + 4000, input: 5, total: 5, usageComplete: false });
+    // Row 6: neither reported nor estimated, usageComplete = true -> unknownCost only
+    await store.recordTokenUsage({ userId: "alice", at: fromMs + 5000, input: 15, output: 10, total: 25, usageComplete: true });
+
+    const totals = await store.dailyTokenUsageTotals(fromMs, toExclusiveMs);
+    assert.deepEqual(totals, {
+      total: 350,
+      missingUsage: 1,
+      reportedNanos: 800_000_000,
+      estimatedNanos: 450_000_000,
+      totalCostNanos: 1_050_000_000,
+      unknownCost: 2,
+    });
+  } finally {
+    await store.close();
+  }
+});
+
+test("dailyTokenUsageTotals generates MySQL-safe DECIMAL(30,0) / JSON_UNQUOTE(JSON_EXTRACT) SQL and parses stringified BigInt numbers", async () => {
+  const captured: Array<{ op: Op; sql: string; params: unknown[] }> = [];
+
+  class MockMysqlDb extends Db {
+    readonly dialect = "mysql" as const;
+    protected async direct(op: Op, sql: string, params: unknown[]) {
+      captured.push({ op, sql, params });
+      if (/FROM\s+information_schema\.tables/i.test(sql)) {
+        return [{ table_name: "token_usage" }];
+      }
+      if (/FROM\s+information_schema\.columns/i.test(sql)) {
+        return [
+          { name: "id" },
+          { name: "user" },
+          { name: "at" },
+          { name: "data" },
+          { name: "task" },
+          { name: "employee" },
+          { name: "provider_scope" },
+          { name: "scene" },
+          { name: "provider" },
+        ];
+      }
+      if (/FROM\s+token_usage\s+WHERE\s+at>=\?\s+AND\s+at<\?/i.test(sql)) {
+        // Simulate mysql2 with supportBigNumbers: true returning stringified numbers/decimals
+        return [
+          {
+            total: "123456",
+            missingUsage: "2",
+            reportedNanos: "500000000",
+            estimatedNanos: "250000000",
+            totalCostNanos: "750000000",
+            unknownCost: "3",
+          },
+        ];
+      }
+      return [];
+    }
+    protected async acquire(): Promise<Conn> {
+      return { query: (op, sql, params) => this.direct(op, sql, params) };
+    }
+    async close() {}
+  }
+
+  const db = new MockMysqlDb();
+  const store = new (Store as any)(db, process.cwd(), false) as Store;
+  const fromMs = 1_760_000_000_000;
+  const toExclusiveMs = fromMs + 86_400_000;
+
+  const totals = await store.dailyTokenUsageTotals(fromMs, toExclusiveMs);
+  assert.deepEqual(totals, {
+    total: 123456,
+    missingUsage: 2,
+    reportedNanos: 500_000_000,
+    estimatedNanos: 250_000_000,
+    totalCostNanos: 750_000_000,
+    unknownCost: 3,
+  });
+
+  const queryEntry = captured.find((c) => /FROM\s+token_usage\s+WHERE\s+at>=\?\s+AND\s+at<\?/i.test(c.sql));
+  assert.ok(queryEntry, "expected dailyTokenUsageTotals SELECT query");
+  assert.deepEqual(queryEntry.params, [fromMs, toExclusiveMs]);
+  assert.match(queryEntry.sql, /JSON_UNQUOTE\(JSON_EXTRACT\(data,'\$\.total'\)\)/);
+  assert.match(queryEntry.sql, /JSON_UNQUOTE\(JSON_EXTRACT\(data,'\$\.usageComplete'\)\)\s*=\s*'false'/);
+  assert.match(queryEntry.sql, /CAST\(JSON_UNQUOTE\(JSON_EXTRACT\(data,'\$\.reportedNanos'\)\) AS DECIMAL\(30,0\)\)/);
+  assert.match(queryEntry.sql, /CAST\(JSON_UNQUOTE\(JSON_EXTRACT\(data,'\$\.estimatedNanos'\)\) AS DECIMAL\(30,0\)\)/);
+  assert.match(
+    queryEntry.sql,
+    /COALESCE\(CAST\(JSON_UNQUOTE\(JSON_EXTRACT\(data,'\$\.reportedNanos'\)\) AS DECIMAL\(30,0\)\),CAST\(JSON_UNQUOTE\(JSON_EXTRACT\(data,'\$\.estimatedNanos'\)\) AS DECIMAL\(30,0\)\),0\)/,
+  );
+  assert.doesNotMatch(queryEntry.sql, /\bjson_extract\(/, "MySQL query must not contain SQLite json_extract");
+  assert.doesNotMatch(queryEntry.sql, /\bAS\s+INTEGER\b/i, "MySQL query must use DECIMAL(30,0), not INTEGER");
+});
+
+test("Store listUngroupedEmployeeTasks & backfillEmployeeTaskGroup work atomically on SQLite and emit pure ANSI SQL on MySQL", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const now = 1_760_000_000_000;
+    const since = now - 10_000;
+
+    // 1. Old inactive ungrouped task (outside window -> excluded)
+    await store.putEmployeeTask("emp-1", "t-old-done", false, since - 5000, JSON.stringify({ id: "t-old-done", createdAt: since - 5000 }));
+    // 2. Old ACTIVE ungrouped task (outside window, active=1 -> INCLUDED and ordered first!)
+    await store.putEmployeeTask("emp-1", "t-old-active", true, since - 3000, JSON.stringify({ id: "t-old-active", createdAt: since - 3000 }));
+    // 3. Recent ACTIVE ungrouped task (matches BOTH queries -> deduped once!)
+    await store.putEmployeeTask("emp-1", "t-recent-active", true, now - 2000, JSON.stringify({ id: "t-recent-active", createdAt: now - 2000 }));
+    // 4. Two recent inactive tasks with identical created timestamp -> preserve seq ASC
+    await store.putEmployeeTask("emp-1", "t-same-a", false, now - 1000, JSON.stringify({ id: "t-same-a", createdAt: now - 1000 }));
+    await store.putEmployeeTask("emp-1", "t-same-b", false, now - 1000, JSON.stringify({ id: "t-same-b", createdAt: now - 1000 }));
+    // 5. Already grouped task -> excluded
+    await store.putEmployeeTask("emp-1", "t-grouped", true, now - 500, JSON.stringify({ id: "t-grouped", createdAt: now - 500, group: { groupId: "g-1" } }));
+    // 6. Other employee's ungrouped task -> excluded
+    await store.putEmployeeTask("emp-2", "t-other-emp", true, now - 500, JSON.stringify({ id: "t-other-emp", createdAt: now - 500 }));
+
+    const list = await store.listUngroupedEmployeeTasks("emp-1", since, 500);
+    assert.deepEqual(
+      list.map((r) => ({ id: r.id, employee: r.employee, created: r.created, active: r.active })),
+      [
+        { id: "t-old-active", employee: "emp-1", created: since - 3000, active: 1 },
+        { id: "t-recent-active", employee: "emp-1", created: now - 2000, active: 1 },
+        { id: "t-same-a", employee: "emp-1", created: now - 1000, active: 0 },
+        { id: "t-same-b", employee: "emp-1", created: now - 1000, active: 0 },
+      ],
+    );
+
+    // Atomic backfill succeeds once, then idempotently returns false
+    const updated1 = await store.backfillEmployeeTaskGroup("t-recent-active", "emp-1", (task) => ({
+      groupId: "g-1",
+      data: JSON.stringify({ ...task, group: { groupId: "g-1", name: "测试群" } }),
+    }));
+    assert.equal(updated1, true);
+
+    const updated2 = await store.backfillEmployeeTaskGroup("t-recent-active", "emp-1", (task) => ({
+      groupId: "g-2",
+      data: JSON.stringify({ ...task, group: { groupId: "g-2" } }),
+    }));
+    assert.equal(updated2, false, "already grouped row must not be overwritten");
+
+    // Wrong employee or null mutate returns false
+    assert.equal(
+      await store.backfillEmployeeTaskGroup("t-same-a", "emp-2", (task) => ({ groupId: "g-1", data: JSON.stringify(task) })),
+      false,
+    );
+    assert.equal(await store.backfillEmployeeTaskGroup("t-same-a", "emp-1", () => null), false);
+
+    // Backfilled task now appears in employeeGroupTasks and disappears from listUngroupedEmployeeTasks
+    const groupTasks = await store.employeeGroupTasks("g-1", "emp-1");
+    assert.ok(groupTasks.some((r) => r.id === "t-recent-active"));
+    const afterList = await store.listUngroupedEmployeeTasks("emp-1", since, 500);
+    assert.equal(afterList.some((r) => r.id === "t-recent-active"), false);
+  } finally {
+    await store.close();
+  }
+
+  // MySQL mock verification for listUngroupedEmployeeTasks & backfillEmployeeTaskGroup
+  const mysqlSql: string[] = [];
+  class MockAnsiMysqlDb extends Db {
+    readonly dialect = "mysql" as const;
+    protected async direct(op: Op, sql: string, _params: unknown[]) {
+      mysqlSql.push(sql);
+      if (op === "all" && /FROM\s+employee_tasks\s+WHERE\s+group_id\s+IS\s+NULL/i.test(sql)) {
+        return [
+          {
+            seq: "12",
+            id: "t-my-1",
+            employee: "emp-1",
+            created: "1760000001000",
+            active: "1",
+            data: JSON.stringify({ id: "t-my-1" }),
+          },
+        ];
+      }
+      if (op === "all" && /SELECT\s+data,\s*group_id\s+FROM\s+employee_tasks/i.test(sql)) {
+        return [{ data: JSON.stringify({ id: "t-my-1" }), group_id: null }];
+      }
+      if (op === "run" && /^UPDATE\s+employee_tasks\s+SET\s+data=\?,\s*group_id=\?/i.test(sql)) {
+        return { changes: 1, lastId: 0 };
+      }
+      return [];
+    }
+    protected async acquire(): Promise<Conn> {
+      return { query: (op, sql, params) => this.direct(op, sql, params) };
+    }
+    async close() {}
+  }
+
+  const mysqlStore = new (Store as any)(new MockAnsiMysqlDb(), process.cwd(), false) as Store;
+  const mysqlList = await mysqlStore.listUngroupedEmployeeTasks("emp-1", 1_760_000_000_000, 100);
+  assert.deepEqual(mysqlList, [
+    {
+      id: "t-my-1",
+      employee: "emp-1",
+      created: 1_760_000_001_000,
+      active: 1,
+      data: JSON.stringify({ id: "t-my-1" }),
+    },
+  ]);
+  const mysqlUpdated = await mysqlStore.backfillEmployeeTaskGroup("t-my-1", "emp-1", (task) => ({
+    groupId: "g-my",
+    data: JSON.stringify({ ...task, group: { groupId: "g-my" } }),
+  }));
+  assert.equal(mysqlUpdated, true);
+  assert.ok(mysqlSql.some((s) => /^UPDATE\s+employee_tasks\s+SET\s+data=\?,\s*group_id=\?\s+WHERE\s+id=\?\s+AND\s+employee=\?\s+AND\s+group_id\s+IS\s+NULL$/i.test(s)));
+  for (const s of mysqlSql) {
+    assert.doesNotMatch(s, /\b(?:json_extract|PRAGMA|GLOB|INSERT\s+OR|ON\s+CONFLICT)\b/i, `Non-ANSI SQL: ${s}`);
   }
 });

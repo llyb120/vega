@@ -24,7 +24,7 @@ const props = defineProps({
 const emit = defineEmits(["saved", "error", "notice", "tab", "budget-updated"]);
 const TRIGGERS = ["triggers", "触发器", "zap", "热心市民发送消息、任务结论或生成新产物时调用接口"];
 const PRINCIPLES = ["principles", "公共工作原则", "scroll", "当前账号名下的热心市民共用"];
-const ADMIN_SECTIONS = [["providers", "服务商", "server", "模型服务商与可用模型"], ["scenes", "场景模型", "layers", "不同工作场景使用的模型"], ["scheduler", "任务调度", "tasks", "全站和每位热心市民的并发上限"], ["token-budget", "Token 预算", "shield", "每日 Token 预算上限与熔断保护"], PRINCIPLES, ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], TRIGGERS];
+const ADMIN_SECTIONS = [["providers", "服务商", "server", "模型服务商与可用模型"], ["scenes", "场景模型", "layers", "不同工作场景使用的模型"], ["scheduler", "任务调度", "tasks", "全站和每位热心市民的并发上限"], ["token-budget", "预算与熔断", "shield", "每日 Token 与金额（USD）预算上限与熔断保护"], PRINCIPLES, ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], TRIGGERS];
 const OPERATOR_SECTIONS = [["providers", "我的服务商", "server", "配置个人模型服务商与可用模型"], ["scenes", "我的场景模型", "layers", "配置个人场景模型，或一键复用管理员配置"], ["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], PRINCIPLES, TRIGGERS];
 const VIEWER_SECTIONS = [["vault", "密码本", "key", "加密保存账号、密钥和 SSH 私钥，可指定适用的热心市民"], ["external-mcp", "对外 MCP", "plug", "让外部客户端与热心市民或群聊对话"], PRINCIPLES];
 const sections = computed(() => (props.admin ? ADMIN_SECTIONS : props.canExecute ? OPERATOR_SECTIONS : VIEWER_SECTIONS));

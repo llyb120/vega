@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 import { beijingDateTime, beijingParts, beijingTimestamp, formatBeijing } from "../../shared/time";
+import { formatUsdAmount } from "../../shared/token-budget";
 const props = defineProps({ api: Function, admin: Boolean, selfId: String, tokenBudget: Object });
 const emit = defineEmits(["open-budget"]);
 // Presets count natural days in Beijing time: 今天 is one day, the rest run back from today's midnight.
@@ -80,6 +81,35 @@ const numbers = new Intl.NumberFormat("zh-CN");
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 });
 const formatTokens = (n) => numbers.format(n || 0);
 const formatCost = (n) => n == null ? "—" : money.format(n);
+const formatBudgetUsd = (n) => formatUsdAmount(Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0);
+const hasBudgetChip = computed(() =>
+  Boolean(
+    props.tokenBudget
+    && (props.tokenBudget.tripped || props.tokenBudget.dailyLimit != null || props.tokenBudget.dailyCostLimitUsd != null),
+  ),
+);
+const trippedBudgetChipLabel = computed(() => {
+  if (props.tokenBudget?.trippedMetric === "cost") return "每日费用预算已熔断 · 前往手动启动";
+  if (props.tokenBudget?.trippedMetric === "tokens") return "每日 Token 预算已熔断 · 前往手动启动";
+  return "每日预算已熔断 · 前往手动启动";
+});
+const activeBudgetChipLabel = computed(() => {
+  const b = props.tokenBudget;
+  if (!b) return "";
+  const hasToken = b.dailyLimit != null;
+  const hasCost = b.dailyCostLimitUsd != null;
+  const effectiveCost = b.effectiveCostUsd ?? b.todayCostUsd ?? 0;
+  if (hasToken && hasCost) {
+    return `每日上限 ${formatTokens(b.dailyLimit)} tokens · 费用 ${formatBudgetUsd(effectiveCost)} / ${formatBudgetUsd(b.dailyCostLimitUsd)} · 预算设置`;
+  }
+  if (hasCost) {
+    return `今日费用 ${formatBudgetUsd(effectiveCost)} / ${formatBudgetUsd(b.dailyCostLimitUsd)} · 预算设置`;
+  }
+  if (hasToken) {
+    return `每日上限 ${formatTokens(b.dailyLimit)} tokens · 预算设置`;
+  }
+  return "";
+});
 const taskLabel = (row) => row.text || (row.task ? "任务记录已删除" : "普通会话");
 onMounted(load);
 </script>
@@ -123,7 +153,7 @@ onMounted(load);
         <article class="stat"><span class="hint">按用量估算（USD）</span><strong>{{ formatCost(stats.cost?.estimatedUsd) }}</strong></article>
         <article class="stat"><span class="hint">无法核算费用</span><strong>{{ formatTokens(stats.cost?.unknown) }} 笔</strong></article>
       </div>
-      <div v-if="isAdmin && (stats.byProviderScope || (tokenBudget && (tokenBudget.tripped || tokenBudget.dailyLimit != null)))" class="scope-summary">
+      <div v-if="isAdmin && (stats.byProviderScope || hasBudgetChip)" class="scope-summary">
         <template v-if="stats.byProviderScope">
           <span class="badge">管理员配置：{{ formatTokens(stats.byProviderScope.system?.total) }} tokens（{{ formatTokens(stats.byProviderScope.system?.n) }} 次）</span>
           <span class="badge info">个人配置：{{ formatTokens(stats.byProviderScope.user?.total) }} tokens（{{ formatTokens(stats.byProviderScope.user?.n) }} 次）</span>
@@ -134,15 +164,15 @@ onMounted(load);
           class="sm danger budget-chip"
           @click="emit('open-budget')"
         >
-          <span class="dot danger pulse" aria-hidden="true"></span>每日预算已熔断 · 前往手动启动
+          <span class="dot danger pulse" aria-hidden="true"></span>{{ trippedBudgetChipLabel }}
         </button>
         <button
-          v-else-if="tokenBudget?.dailyLimit != null"
+          v-else-if="hasBudgetChip"
           type="button"
           class="sm budget-chip"
           @click="emit('open-budget')"
         >
-          <Icon name="shield" :size="12" />每日上限 {{ formatTokens(tokenBudget.dailyLimit) }} tokens · 预算设置
+          <Icon name="shield" :size="12" />{{ activeBudgetChipLabel }}
         </button>
       </div>
       <p class="hint cost-note"><template v-if="stats.cost?.unknown">费用不完整。历史无账单、缺价或缺用量的请求不按零计。 </template><template v-if="!isAdmin">复用管理员配置产生的费用不向个人展示（显示为 —）。 </template>上游回报不与同笔估算重复计入；估算基于模型目录价格，不等于账单。<template v-if="stats.cost?.missingUsage">另有 {{ formatTokens(stats.cost?.missingUsage) }} 笔请求未取得完整 Token 用量。</template></p>

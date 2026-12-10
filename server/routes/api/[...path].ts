@@ -698,7 +698,7 @@ export default defineEventHandler(async (event) => {
         if (method === "GET") return await engine.tokenBudget.getStatus();
         if (method === "POST") {
           const patch = parseTokenBudgetPatch(a);
-          return await engine.tokenBudget.saveLimit(patch.dailyLimit);
+          return await engine.tokenBudget.saveLimit(patch);
         }
         check(false, 405, "Method not allowed");
       }
