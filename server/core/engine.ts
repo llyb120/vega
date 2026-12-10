@@ -1173,9 +1173,12 @@ export class Engine {
       taskEvent: (employeeId, event) => this.employeeTaskEvent(employeeId, event),
       onSleepChanged: (employeeId, sleeping) => {
         if (sleeping) {
+          this.memoryAuditor?.cancelEmployee(employeeId);
           void this.store.sessionsBy("employee", employeeId).then((sessions) => {
             for (const session of sessions) this.cancel(session.id, "热心市民已进入睡眠模式");
           }).catch(() => {});
+        } else {
+          this.memoryAuditor?.scheduleEmployeeAudit(employeeId);
         }
         void this.groups.all().then((groups) => {
           for (const g of groups) {
@@ -2634,6 +2637,18 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     };
     try {
       session = await this.store.session(key);
+      if (session.employeeId) {
+        const emp = await this.employee.for(session.employeeId).catch(() => undefined);
+        if (emp && (await emp.profile().catch(() => undefined))?.sleeping) {
+          // Dekker guard after `this.active.set(key, state)`: close the startup race window if sleep started mid-launch.
+          if (!session.groupId && !session.taskId && !session.phaseRole && !session.agentChild && input && (input.text || input.images?.length || input.files?.length)) {
+            const saved = await this.store.append(key, { ...input, role: "user" });
+            emit("user", saved);
+          }
+          onStart?.();
+          return;
+        }
+      }
       const cloud = cloudFor(session);
       if (cloud) {
         // Communication sessions have no workspace execution binding; task sessions keep their original cwd.
@@ -4448,9 +4463,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (session?.employeeId && session.taskId && !session.phaseRole && !session.agentChild && !session.localAgent && !this.closing) void this.handoffs.backHome(session.ownerId).catch(() => {});
         // 掉线的那一轮刚结束：确认接到云端（clients_changed 可能早于本轮收尾，那次会因仍在执行而放弃）。
         if (!session?.phaseRole && !session?.agentChild && clientAway && cloudFor({ ownerId: clientAway.ownerId }) && !this.closing) void this.handoffs.clientsGone(clientAway.clientId, clientAway.ownerId).catch(() => {});
-        if (continued.length && !this.closing && !this.isDraining()) {
-          // History already holds the steered messages; a fresh run picks them up as context.
-          void this.run(key).catch(() => {});
+        if (continued.length && !this.closing && !this.isDraining() && !control.signal.aborted) {
+          let employeeSleeping = false;
+          if (session?.employeeId) {
+            const emp = await this.employee.for(session.employeeId).catch(() => undefined);
+            employeeSleeping = Boolean(emp && (await emp.profile().catch(() => undefined))?.sleeping);
+          }
+          if (!employeeSleeping) {
+            // History already holds the steered messages; a fresh run picks them up as context.
+            void this.run(key).catch(() => {});
+          }
         }
         // A member turn that ended without a final reply (a tool stopped it) still reports what it did; either way
         // the group's "typing" state changes.

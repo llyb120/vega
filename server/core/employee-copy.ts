@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { isAvatarPreset, PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
-import { normalizeSleepSchedule } from "../../shared/sleep-schedule";
+import { evaluateSleepWindow, normalizeSleepSchedule } from "../../shared/sleep-schedule";
 import { validateMcpServer } from "../../shared/mcp-config";
 import type { BotCreationStatus } from "../../shared/bot-policy";
 import { type Role, type User } from "./auth";
@@ -853,8 +853,10 @@ export async function copyEmployeeToUser(
       });
 
       // Persist clean EmployeeProfile (strictly excluding chatSession, executionCwds, handoffPolicy, host cwd, tasks, runs).
-      // Copy sleepSchedule (cloned) while resetting runtime sleep state (sleeping: false, sleepSource/sleepWakeUntil omitted).
+      // Copy sleepSchedule (cloned), syncing initial sleeping state immediately if copied inside an active sleep window.
       const copiedSleepSchedule = normalizeSleepSchedule(latestSource.sleepSchedule);
+      const copiedSleepWin = copiedSleepSchedule?.enabled ? evaluateSleepWindow(copiedSleepSchedule, now) : undefined;
+      const copiedSleeping = Boolean(copiedSleepWin?.inWindow);
       const newProfile: EmployeeProfile = {
         id: newBotId,
         name: finalName,
@@ -862,7 +864,8 @@ export async function copyEmployeeToUser(
         instruction: latestSource.instruction || "",
         ownerId: targetUserId,
         enabled: true,
-        sleeping: false,
+        sleeping: copiedSleeping,
+        ...(copiedSleeping ? { sleepSource: "schedule" as const } : {}),
         ...(copiedSleepSchedule ? { sleepSchedule: { ...copiedSleepSchedule } } : {}),
         public: false,
         workStart: "00:00",

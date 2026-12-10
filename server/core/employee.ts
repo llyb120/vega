@@ -1178,6 +1178,7 @@ const SLEEP_TIMER_MIN_MS = 250;
 export class Employee {
   busy = new Map<string, { computer: boolean; session: string; outlineDraft?: OutlineDraft }>();
   private stoppingTasks = new Map<string, number>();
+  private sleepCancelledTasks = new Set<string>();
   writers = new Map<string, WorkspaceWriter>();
   private markStoppingTask(taskId: string) {
     this.stoppingTasks.set(taskId, (this.stoppingTasks.get(taskId) || 0) + 1);
@@ -2958,10 +2959,10 @@ export class Employee {
           });
       if (cappedWaiting.length) await this.notifyRecoveryLimit(cappedWaiting);
       if (ownBoot) for (const employee of (await this.all()).filter((employee) => employee !== this)) await employee.start();
+      if (ownBoot && !root.closed && !root.stopping) await root.reconcileSleepSchedules();
     } finally {
       if (ownBoot) root.starting = false;
     }
-    if (ownBoot && !root.closed && !root.stopping) await root.reconcileSleepSchedules();
     if (!root.starting) this.schedule();
   }
   /** Enter deploy drain mode: stop starting new queued/scheduled tasks while letting active tasks finish cleanly. */
@@ -3048,36 +3049,60 @@ export class Employee {
       this.takeovers.clear();
       const sessionsToCancel = new Set<string>();
       const taskIdsToRelease: string[] = [];
+      const cappedWaiting: string[] = [];
       for (const t of s.tasks) {
         if (t.backgroundWait) {
-          if (t.backgroundWait.session) sessionsToCancel.add(t.backgroundWait.session);
-          if (t.workSession) sessionsToCancel.add(t.workSession);
-          if (t.computerSession) sessionsToCancel.add(t.computerSession);
+          const alreadyReady = Boolean(t.backgroundWait.ready);
+          if (!alreadyReady) {
+            if (t.backgroundWait.session) sessionsToCancel.add(t.backgroundWait.session);
+            if (t.workSession) sessionsToCancel.add(t.workSession);
+            if (t.computerSession) sessionsToCancel.add(t.computerSession);
+          }
           delete t.backgroundWait;
           delete t.quantumYield;
           delete t.backoffYield;
           taskIdsToRelease.push(t.id);
           if (!ended(t.status)) {
-            const due = t.nextCheckAt || 0;
-            const nextStatus = this.recover(
-              t,
-              "热心市民进入睡眠模式，已终止原后台作业；唤醒后在原会话核对实际状态继续，不自动重跑已启动的操作。",
-              now,
-              undefined,
-              "restart",
-            );
-            if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
-            if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+            if (alreadyReady) {
+              // Background result already landed in the session; queue cleanly for wake without burning restart recovery.
+              t.status = "queued";
+              t.nextCheckAt = 0;
+              t.queueReason = "后台结果已返回，因热心市民进入睡眠模式暂缓继续；唤醒后立即续做。";
+              if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+            } else {
+              const due = t.nextCheckAt || 0;
+              const before = t.status;
+              const nextStatus = this.recover(
+                t,
+                "热心市民进入睡眠模式，已终止原后台作业；唤醒后在原会话核对实际状态继续，不自动重跑已启动的操作。",
+                now,
+                undefined,
+                "restart",
+              );
+              if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
+              else if (nextStatus === "waiting" && before !== "waiting") cappedWaiting.push(t.id);
+              if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+            }
           }
         } else {
           delete t.quantumYield;
-          delete t.backoffYield;
-          if (this.busy.has(t.id) || t.status === "running") {
+          // Preserve backoffYield on deferred 429/5xx tasks so wake_skip never misclassifies them as task_wait children.
+          if (t.status !== "deferred") delete t.backoffYield;
+          if (this.busy.has(t.id)) {
+            this.sleepCancelledTasks.add(t.id);
             const activeSession = this.busy.get(t.id)?.session;
             if (activeSession) sessionsToCancel.add(activeSession);
             if (t.workSession) sessionsToCancel.add(t.workSession);
             if (t.computerSession) sessionsToCancel.add(t.computerSession);
             taskIdsToRelease.push(t.id);
+          } else if (t.status === "running") {
+            if (t.workSession) sessionsToCancel.add(t.workSession);
+            if (t.computerSession) sessionsToCancel.add(t.computerSession);
+            taskIdsToRelease.push(t.id);
+            t.status = "queued";
+            t.nextCheckAt = 0;
+            t.queueReason = "热心市民已进入睡眠模式，唤醒后继续。";
+            if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
           }
         }
       }
@@ -3087,6 +3112,7 @@ export class Employee {
         if (sessionsToCancel.size) void this.runtime.cleanupTaskBackground?.([...sessionsToCancel]);
         for (const tid of taskIdsToRelease) this.releaseWorkspace(tid, false, undefined, true);
         this.clearSlotContention();
+        if (cappedWaiting.length) void this.notifyRecoveryLimit(cappedWaiting);
       });
     } else {
       // 唤醒时跳过睡眠期间错过的重复定时拍次，直接排到下一次未来触发时间（不补跑错过的每一拍）。
@@ -3231,7 +3257,7 @@ export class Employee {
     if (changed) {
       this.store.afterCommit(() => {
         void this.emitChanged();
-        if (sleepFlipped) this.schedule();
+        if (sleepFlipped && !(this.root || this).starting) this.schedule();
       });
     }
 
@@ -5725,11 +5751,6 @@ export class Employee {
             if ("name" in a && s.name !== prevName) {
               await this.store.renameEmployeeMeta(this.employeeId, s.name);
             }
-            if ("instruction" in a && s.instruction !== prevInstruction) {
-              this.store.afterCommit(() =>
-                this.auditor?.scheduleEmployeeAudit(this.employeeId, { principlesChanged: true, force: true }),
-              );
-            }
             if (hasSleepSchedule) {
               if (nextSleepSchedule === null) {
                 delete s.sleepSchedule;
@@ -5769,6 +5790,11 @@ export class Employee {
               }
             }
             const nowSleeping = Boolean(s.sleeping);
+            if ("instruction" in a && s.instruction !== prevInstruction && !nowSleeping) {
+              this.store.afterCommit(() =>
+                this.auditor?.scheduleEmployeeAudit(this.employeeId, { principlesChanged: true, force: true }),
+              );
+            }
             if (wasSleeping !== nowSleeping) {
               this.applySleepTransition(s, nowSleeping, now, audit);
             }
@@ -8221,7 +8247,7 @@ export class Employee {
       const computer = planned.side === "computer",
         cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined,
         cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
-      if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id)) return;
+      if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id) || this.sleepCancelledTasks.has(planned.id)) return;
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
         const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });
         if (cloud) {
@@ -8298,7 +8324,7 @@ export class Employee {
         const row = await this.store.employeeTask(job.id);
         assert(row && row.employee === this.employeeId, "Task not found");
         const current = row.task as Task;
-        if (current.status !== "running" || this.isStoppingTask(current.id)) {
+        if (prof.sleeping || current.status !== "running" || this.isStoppingTask(current.id) || this.sleepCancelledTasks.has(current.id)) {
           return { aborted: true as const };
         }
         if (lostSession) current.previousSessions = [...(current.previousSessions || []), lostSession].slice(-3);
@@ -8546,9 +8572,9 @@ export class Employee {
       };
       for (const x of [...attach.images, ...attach.files]) if (x.blobId && !x.url) await this.store.grantBlob(x.blobId, session);
       // A supplement that landed while this prompt was built still belongs to this run.
-      const live = await this.findTask(job.id);
+      const [live, liveProf] = await Promise.all([this.findTask(job.id), this.profile()]);
       assert(live, "Task not found");
-      if (live.status !== "running" || this.isStoppingTask(job.id)) return;
+      if (liveProf.sleeping || live.status !== "running" || this.isStoppingTask(job.id) || this.sleepCancelledTasks.has(job.id)) return;
       if (live.supplementPending && (live.answer || "") !== input.answer) {
         const delta = (live.answer || "").startsWith(input.answer) ? (live.answer || "").slice(input.answer.length).trim() : (live.answer || "").trim();
         if (delta) {
@@ -8593,6 +8619,7 @@ export class Employee {
                     this.releaseWorkspace(job.id, false, undefined, true);
                     if (suspension && session) void this.runtime.cleanupTaskBackground?.([session]);
                     this.busy.delete(job.id);
+                    this.sleepCancelledTasks.delete(job.id);
                   });
                   return;
                 }
@@ -8614,14 +8641,14 @@ export class Employee {
                     t.finishedAt = Date.now();
                   } else if (this.stopping || this.root?.stopping) {
                     t.status = "running";
-                  } else if (s.sleeping) {
-                    // Employee was put to sleep: cancel gracefully without triggering false fault recovery or error noise.
+                  } else if (s.sleeping || this.sleepCancelledTasks.has(t.id)) {
+                    // Employee was put to sleep (or woken right after sleep abort): cancel gracefully without triggering false fault recovery or error noise.
                     delete t.backgroundWait;
                     delete t.quantumYield;
                     delete t.backoffYield;
                     t.status = "queued";
                     t.nextCheckAt = 0;
-                    t.queueReason = "热心市民已进入睡眠模式，唤醒后继续。";
+                    t.queueReason = s.sleeping ? "热心市民已进入睡眠模式，唤醒后继续。" : "热心市民刚结束睡眠，即将继续执行。";
                     willSleep = true;
                   } else if (error && isTokenBudgetTrippedError(error)) {
                     // Token budget circuit breaker tripped: pause task cleanly without burning fault attempts or tainting memories.
@@ -8905,13 +8932,15 @@ export class Employee {
                     }
                   }
                   if (wakeAtAfterCommit !== undefined) this.wake(wakeAtAfterCommit);
+                  const wasSleepCancelled = this.sleepCancelledTasks.delete(job.id);
                   this.busy.delete(job.id);
-                  if (templateSync.triggerCatchup || t.waitYieldToNextCycle) this.schedule();
+                  if (templateSync.triggerCatchup || t.waitYieldToNextCycle || (wasSleepCancelled && !s.sleeping)) this.schedule();
                 });
         });
         parked = willPark;
         slept = willSleep;
       } finally {
+        this.sleepCancelledTasks.delete(job.id);
         if (!parked) {
           if (parkToken) this.unpinParkedWorkspace(job.id, parkToken, false);
           suspension?.cancel();

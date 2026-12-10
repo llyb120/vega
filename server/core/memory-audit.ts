@@ -601,6 +601,27 @@ export class MemoryAuditor {
     return false;
   }
 
+  /** Cancel any pending or in-flight rule/correction audits for a single employee (e.g. when entering sleep). */
+  cancelEmployee(employeeId: string): void {
+    if (!employeeId) return;
+    const pending = this.debounceTimers.get(employeeId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.debounceTimers.delete(employeeId);
+    }
+    this.rerunAfter.delete(employeeId);
+    const directAbort = this.inFlightAbort.get(employeeId);
+    if (directAbort) {
+      try { directAbort.abort(); } catch { /* ignore */ }
+    }
+    const corrPrefix = `corr:${employeeId}:`;
+    for (const [key, ctrl] of this.inFlightAbort) {
+      if (key.startsWith(corrPrefix)) {
+        try { ctrl.abort(); } catch { /* ignore */ }
+      }
+    }
+  }
+
   scheduleEmployeeAudit(
     employeeId: string,
     opts: QueuedAuditOpts = {},
@@ -712,8 +733,7 @@ export class MemoryAuditor {
     staleRetryDepth: number,
   ): Promise<MemoryAuditRunResult | undefined> {
     const snap = await this.deps.getEmployeeSnapshot(employeeId);
-    if (!snap || snap.deleting || snap.resetting || this.closed) return undefined;
-    if (snap.sleeping && !opts.force && !opts.principlesChanged) return undefined;
+    if (!snap || snap.deleting || snap.resetting || snap.sleeping || this.closed) return undefined;
 
     const effectivePrinciples = await this.deps.getEffectivePrinciples(snap.ownerId, snap.instruction);
     const rulesFingerprint = computeMemoryRulesFingerprint(effectivePrinciples);
@@ -862,7 +882,7 @@ export class MemoryAuditor {
     candidateIds: readonly string[],
   ): Promise<CorrectionAuditResult | undefined> {
     const snap = await this.deps.getEmployeeSnapshot(employeeId);
-    if (!snap || snap.deleting || snap.resetting) return undefined;
+    if (!snap || snap.deleting || snap.resetting || snap.sleeping) return undefined;
     const wanted = new Set(candidateIds);
     const candidates = (snap.memories || []).filter(
       (m) => wanted.has(m.id) && m.status === "active" && isAutoCleanableUnverified(m),

@@ -1965,7 +1965,8 @@ export class TownSimulation {
       if (
         clock.townDay > town.lastChronicleTownDay &&
         town.lastChronicleAt > 0 &&
-        now - town.lastChronicleAt >= this.opts.chronicleMinIntervalMs
+        now - town.lastChronicleAt >= this.opts.chronicleMinIntervalMs &&
+        worlds.some((w) => !w.emp.sleeping)
       ) {
         void this.scheduleChronicleGeneration(group, town, clock.townDay, undefined, now);
       }
@@ -2324,8 +2325,8 @@ export class TownSimulation {
     await this.store.save(TOWN_STATE_KIND, `g:${group.id}`, town);
 
     // Decouple LLM chronicle generation from GET /town/snapshot: dispatch asynchronously with per-group dedupe lock
-    // and deliver via existing `town_chronicle` SSE push when ready.
-    if (now - town.lastChronicleAt >= 60_000) {
+    // and deliver via existing `town_chronicle` SSE push when ready. Skip when all employees in the group are sleeping.
+    if (now - town.lastChronicleAt >= 60_000 && employees.some((e) => !e.sleeping)) {
       void this.scheduleChronicleGeneration(group, town, clock.townDay, offlineHours, now);
     }
     return undefined;
@@ -2337,9 +2338,10 @@ export class TownSimulation {
     townDay: number,
     offlineHours?: number,
     now = this.now(),
-  ): Promise<TownChronicle> {
+  ): Promise<TownChronicle | undefined> {
     const people = await this.engine.groups.people(group);
-    const employees = people.filter((p) => p.kind === "employee");
+    const employees = people.filter((p) => p.kind === "employee" && !p.sleeping);
+    if (employees.length === 0) return undefined;
     const [existingChronicles, rumors, trophies] = await Promise.all([
       listChronicles(this.store, group.id, 30),
       loadRumorBoard(this.store, group.id, now),

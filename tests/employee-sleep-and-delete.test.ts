@@ -17,6 +17,7 @@ import { TASK_BRIEF_KIND, upsertTaskBriefNote } from "../server/core/phase-conte
 import { externalMcpApi } from "../server/core/external-mcp";
 import { baseRecord } from "../server/core/employee-rows";
 import { copyEmployeeToUser } from "../server/core/employee-copy";
+import { MemoryAuditor } from "../server/core/memory-audit";
 import { initialize } from "../server/core/application";
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
@@ -719,15 +720,66 @@ test("manual sleep is never auto-woken by schedule end, saving schedule inside w
     assert.equal((await bot.profile()).sleeping, true);
     assert.equal((await bot.profile()).sleepSource, "manual");
 
-    // 4. Re-enable schedule while awake, wake manually inside window so sleepWakeUntil is set, then verify copyEmployeeToUser
+    // 4. Verify copyEmployeeToUser clones sleepSchedule deterministically (outside-window -> awake; inside-window -> immediately sleeping)
+    const pad2Copy = (n: number) => String(n).padStart(2, "0");
+    const copyNow = Date.now();
+    const outStart = beijingParts(copyNow + 2 * 60 * 60_000);
+    const outEnd = beijingParts(copyNow + 4 * 60 * 60_000);
+    const outsideSchedule = {
+      enabled: true,
+      start: `${pad2Copy(outStart.hour)}:${pad2Copy(outStart.minute)}`,
+      end: `${pad2Copy(outEnd.hour)}:${pad2Copy(outEnd.minute)}`,
+    };
     await bot.control(
-      { action: "settings", sleeping: false },
+      { action: "settings", sleeping: false, sleepSchedule: outsideSchedule },
       undefined,
       true,
       undefined,
       undefined,
-      tAfterEnd,
+      copyNow,
     );
+    const copiedOutside = await copyEmployeeToUser(
+      { store, root: engine.employee },
+      { id: "u1", role: "operator", username: "alice" },
+      bot,
+      { targetUserId: "u2" },
+    );
+    const copiedBotOutside = await engine.employee.for(copiedOutside.employee.id);
+    const copiedProfileOutside = await copiedBotOutside.profile();
+    assert.equal(copiedProfileOutside.sleeping, false);
+    assert.equal(copiedProfileOutside.sleepSource, undefined);
+    assert.equal(copiedProfileOutside.sleepWakeUntil, undefined);
+    assert.deepEqual(copiedProfileOutside.sleepSchedule, outsideSchedule);
+
+    const inStart = beijingParts(copyNow - 30 * 60_000);
+    const inEnd = beijingParts(copyNow + 30 * 60_000);
+    const insideSchedule = {
+      enabled: true,
+      start: `${pad2Copy(inStart.hour)}:${pad2Copy(inStart.minute)}`,
+      end: `${pad2Copy(inEnd.hour)}:${pad2Copy(inEnd.minute)}`,
+    };
+    await bot.control(
+      { action: "settings", sleepSchedule: insideSchedule },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      copyNow,
+    );
+    const copiedInside = await copyEmployeeToUser(
+      { store, root: engine.employee },
+      { id: "u1", role: "operator", username: "alice" },
+      bot,
+      { targetUserId: "u2" },
+    );
+    const copiedBotInside = await engine.employee.for(copiedInside.employee.id);
+    const copiedProfileInside = await copiedBotInside.profile();
+    assert.equal(copiedProfileInside.sleeping, true, "在激活睡眠时段内复制出的 bot 应立即进入定时睡眠");
+    assert.equal(copiedProfileInside.sleepSource, "schedule");
+    assert.equal(copiedProfileInside.sleepWakeUntil, undefined);
+    assert.deepEqual(copiedProfileInside.sleepSchedule, insideSchedule);
+
+    // Restore schedule on `bot` for step 5 raw JSON verification
     await bot.control(
       { action: "settings", sleepSchedule: { enabled: true, start: "23:00", end: "08:00" } },
       undefined,
@@ -736,19 +788,6 @@ test("manual sleep is never auto-woken by schedule end, saving schedule inside w
       undefined,
       tInside,
     );
-    // Bot is sleeping with schedule; copy to bob should clone sleepSchedule and reset sleeping/sleepSource/sleepWakeUntil
-    const copied = await copyEmployeeToUser(
-      { store, root: engine.employee },
-      { id: "u1", role: "operator", username: "alice" },
-      bot,
-      { targetUserId: "u2" },
-    );
-    const copiedBot = await engine.employee.for(copied.employee.id);
-    const copiedProfile = await copiedBot.profile();
-    assert.equal(copiedProfile.sleeping, false);
-    assert.equal(copiedProfile.sleepSource, undefined);
-    assert.equal(copiedProfile.sleepWakeUntil, undefined);
-    assert.deepEqual(copiedProfile.sleepSchedule, { enabled: true, start: "23:00", end: "08:00" });
 
     // 5. Verify Store persistence JSON record (identical structure for SQLite & MySQL text columns, zero DDL migration)
     const rawRow = (await store.one("SELECT data FROM objects WHERE kind='employee' AND id=?", bot.employeeId)) as { data: string };
@@ -941,4 +980,268 @@ test("HTTP POST /api/employees/:id/control & GET /api/employees/:id persist slee
   const afterClearDetail = (await (await fetch(`${base}/api/employees/${empId}`, { headers })).json()) as any;
   assert.equal(afterClearDetail.sleepSchedule, undefined);
   assert.equal(afterClearDetail.sleepWakeUntil, undefined);
+});
+
+test("sleep audit regressions: boot race (BUG-1), run/steer races (BUG-2/3), backoffYield preservation (BUG-4), rapid toggle (BUG-5), memory/town leaks (BUG-6), and edge cases", async () => {
+  const { store, engine } = await createFixture();
+  await seedUser(store, "u1", "alice");
+
+  let llmCalls = 0;
+  const origChat = engine.providers.chat.bind(engine.providers);
+  engine.providers.chat = (async (...args: Parameters<typeof engine.providers.chat>) => {
+    llmCalls += 1;
+    return origChat(...args);
+  }) as typeof engine.providers.chat;
+
+  try {
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const nowTs = Date.now();
+    const activeStart = beijingParts(nowTs - 30 * 60_000);
+    const activeEnd = beijingParts(nowTs + 30 * 60_000);
+    const activeWindow = {
+      enabled: true,
+      start: `${pad2(activeStart.hour)}:${pad2(activeStart.minute)}`,
+      end: `${pad2(activeEnd.hour)}:${pad2(activeEnd.minute)}`,
+    };
+    const pastStart = beijingParts(nowTs - 3 * 60 * 60_000);
+    const pastEnd = beijingParts(nowTs - 1 * 60 * 60_000);
+    const endedWindow = {
+      enabled: true,
+      start: `${pad2(pastStart.hour)}:${pad2(pastStart.minute)}`,
+      end: `${pad2(pastEnd.hour)}:${pad2(pastEnd.minute)}`,
+    };
+
+    // --- BUG-1: Multi-employee Employee.start() must finish reconcileSleepSchedules() BEFORE root.starting clears ---
+    const botA = await engine.employee.for(
+      (await engine.employee.create({ name: "早醒市民A", instruction: "测试启动顺序" }, "u1")).id,
+    );
+    const botB = await engine.employee.for(
+      (await engine.employee.create({ name: "睡眠市民B", instruction: "测试启动不抢跑" }, "u1")).id,
+    );
+    await botA.updateProfile((p) => {
+      p.sleeping = true;
+      p.sleepSource = "schedule";
+      p.sleepSchedule = endedWindow;
+    });
+    await botB.updateProfile((p) => {
+      p.sleeping = false;
+      p.sleepSchedule = activeWindow;
+    });
+    const botBTask = (await botB.execute("", { action: "add", kind: "todo", text: "睡眠期重启不应被抢跑" })).value.id;
+    let botBDispatched = 0;
+    const origBotBRun = (botB as any).run.bind(botB);
+    (botB as any).run = async (...args: any[]) => {
+      botBDispatched += 1;
+      return origBotBRun(...args);
+    };
+    await engine.employee.start();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal((await botA.profile()).sleeping, false, "botA 已过睡眠时段应自动醒来");
+    assert.equal((await botB.profile()).sleeping, true, "botB 在睡眠时段内应先进入睡眠");
+    assert.equal(botBDispatched, 0, "BUG-1: botB 在启动对账完成前绝不能被 drain 抢跑任务");
+    assert.equal((await botB.findTask(botBTask))?.status, "queued");
+    engine.employee.close();
+    // Restore non-stopping state for subsequent isolated unit checks while keeping background drain paused.
+    engine.employee.stopping = false;
+    (botB as any).run = origBotBRun;
+
+    // --- BUG-4 + Edge Cases: backoffYield preserved across sleep/wake_skip, backgroundWait.ready unpenalized, orphan running -> queued ---
+    const botC = await engine.employee.for(
+      (await engine.employee.create({ name: "定时退避市民C", instruction: "测试退避与边界" }, "u1")).id,
+    );
+    const tplId = (await botC.execute("", { action: "add", kind: "todo", text: "每小时巡检" })).value.id;
+    const childId = (await botC.execute("", { action: "add", kind: "todo", text: "巡检子任务" })).value.id;
+    const readyBgId = (await botC.execute("", { action: "add", kind: "todo", text: "后台已就绪任务" })).value.id;
+    const orphanRunId = (await botC.execute("", { action: "add", kind: "todo", text: "孤儿运行任务" })).value.id;
+    const t0 = Date.parse("2026-12-01T22:50:00+08:00");
+    await botC.update((s) => {
+      const tpl = s.tasks.find((t) => t.id === tplId)!;
+      tpl.schedule = {
+        request: "每小时巡检",
+        repeat: { kind: "interval", everyMinutes: 60 },
+        dueAt: t0 + 3_600_000,
+      };
+      tpl.status = "deferred";
+      tpl.nextCheckAt = t0 + 3_600_000;
+      tpl.activeChildId = childId;
+
+      const child = s.tasks.find((t) => t.id === childId)!;
+      child.scheduleTemplateId = tplId;
+      child.runSeq = 1;
+      child.status = "deferred";
+      child.backoffYield = true;
+      child.nextCheckAt = t0 + 10_000;
+
+      const readyBg = s.tasks.find((t) => t.id === readyBgId)!;
+      readyBg.status = "deferred";
+      readyBg.backgroundWait = { token: "w-ready", session: "s-ready", ready: true };
+
+      const orphan = s.tasks.find((t) => t.id === orphanRunId)!;
+      orphan.status = "running";
+    });
+    // Enter sleep at 23:00
+    await botC.control({ action: "settings", sleeping: true }, undefined, true, undefined, undefined, t0 + 10 * 60_000);
+    const childWhileSleeping = (await botC.findTask(childId))!;
+    assert.equal(childWhileSleeping.status, "deferred");
+    assert.equal(childWhileSleeping.backoffYield, true, "BUG-4: 429/5xx 退避子任务进睡眠必须保留 backoffYield");
+
+    const readyBgWhileSleeping = (await botC.findTask(readyBgId))!;
+    assert.equal(readyBgWhileSleeping.status, "queued", "已就绪 backgroundWait 进睡眠应直接排队，不扣恢复次数");
+    assert.equal(readyBgWhileSleeping.hadRecovery, undefined);
+    assert.equal(readyBgWhileSleeping.recovery, undefined);
+
+    const orphanWhileSleeping = (await botC.findTask(orphanRunId))!;
+    assert.equal(orphanWhileSleeping.status, "queued", "无 busy 的孤儿 running 任务进睡眠应立即回退 queued");
+
+    // Wake after crossing multiple missed schedule cycles
+    await botC.control({ action: "settings", sleeping: false }, undefined, true, undefined, undefined, t0 + 4 * 3_600_000);
+    const childAfterWake = (await botC.findTask(childId))!;
+    assert.equal(childAfterWake.status, "deferred", "BUG-4: 唤醒后 429 退避子任务绝不能被 wake_skip 误杀成 done");
+    assert.equal(childAfterWake.backoffYield, true);
+
+    // --- BUG-2 & BUG-5: Engine.run Dekker guard + Employee.run rapid sleep->wake toggle (zero fault, zero LLM) ---
+    const botD = await engine.employee.for(
+      (await engine.employee.create({ name: "竞态市民D", instruction: "测试竞态与快切" }, "u1")).id,
+    );
+    const dmSession = (await store.newSession({ title: "DM", employeeId: botD.employeeId, ownerId: "u1", cwd: process.cwd() })).id;
+    await botD.control({ action: "settings", sleeping: true }, undefined, true);
+    const callsBeforeDekker = llmCalls;
+    await engine.run(dmSession, { role: "user", text: "睡眠空窗消息" });
+    assert.equal(llmCalls, callsBeforeDekker, "BUG-2: Engine.run 在睡眠态绝不能发 LLM 调用");
+    const dmMsgs = (await store.sharedMessages(dmSession)).rows;
+    assert.equal(dmMsgs.some((m) => m.role === "user" && m.text === "睡眠空窗消息"), true, "私聊消息仍应落库保存");
+
+    // BUG-5: Task aborted by sleep, then immediately woken before Employee.run finally runs -> 0 failures, queued cleanly
+    await botD.control({ action: "settings", sleeping: false }, undefined, true);
+    const toggleTaskId = (await botD.execute("", { action: "add", kind: "todo", text: "快切睡眠再唤醒任务" })).value.id;
+    let releaseAbort!: () => void;
+    const waitAbort = new Promise<void>((r) => { releaseAbort = r; });
+    let runEntered!: () => void;
+    const waitEntered = new Promise<void>((r) => { runEntered = r; });
+    const savedRuntimeRun = (botD as any).runtime.run;
+    (botD as any).runtime.run = async () => {
+      runEntered();
+      await waitAbort;
+      throw Object.assign(new Error("热心市民已进入睡眠模式"), { name: "AbortError" });
+    };
+    try {
+      await botD.update((s) => { s.tasks.find((t) => t.id === toggleTaskId)!.status = "running"; });
+      botD.busy.set(toggleTaskId, { computer: false, session: "" });
+      const runJob = (await botD.findTask(toggleTaskId))!;
+      const runPromise = (botD as any).run(runJob);
+      await waitEntered;
+      // Enter sleep (marks sleepCancelledTasks) then immediately wake BEFORE runPromise unwinds
+      await botD.control({ action: "settings", sleeping: true }, undefined, true);
+      await botD.control({ action: "settings", sleeping: false }, undefined, true);
+      releaseAbort();
+      await runPromise;
+      const afterToggle = (await botD.findTask(toggleTaskId))!;
+      assert.equal(afterToggle.status, "queued", "BUG-5: 快速睡眠再叫醒后应平滑排队而非失败");
+      assert.equal(afterToggle.failures || 0, 0, "BUG-5: 不得误增 failures");
+      assert.equal(afterToggle.recovery, undefined, "BUG-5: 不得消耗 faultAttempts");
+    } finally {
+      (botD as any).runtime.run = savedRuntimeRun;
+    }
+
+    // --- BUG-3: Active chat turn with queued state.steer aborted by sleep MUST NOT relaunch engine.run() ---
+    const botE = await engine.employee.for(
+      (await engine.employee.create({ name: "追问市民E", instruction: "测试 steer 泄漏" }, "u1")).id,
+    );
+    const steerSession = (await store.newSession({ title: "SteerDM", employeeId: botE.employeeId, ownerId: "u1", cwd: process.cwd() })).id;
+    let chatTurnCount = 0;
+    let firstChatStarted!: () => void;
+    const waitFirstChat = new Promise<void>((r) => { firstChatStarted = r; });
+    engine.providers.chat = (async (_model: any, _system: any, _msgs: any, _tools: any, signal: AbortSignal) => {
+      chatTurnCount += 1;
+      if (chatTurnCount === 1) {
+        firstChatStarted();
+        await new Promise<void>((_res, rej) => {
+          signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+        });
+      }
+      return { text: "不应在睡眠态输出", calls: [] };
+    }) as any;
+    const firstTurn = engine.run(steerSession, { role: "user", text: "第一句" });
+    await waitFirstChat;
+    engine.steer(steerSession, { role: "user", text: "睡眠前追问" });
+    await botE.control({ action: "settings", sleeping: true }, undefined, true);
+    await firstTurn.catch(() => {});
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(chatTurnCount, 1, "BUG-3: 睡眠中止后，state.steer 落库绝不能在睡眠态重拉第二轮 LLM");
+    const steerRows = (await store.sharedMessages(steerSession)).rows;
+    assert.equal(steerRows.some((m) => m.text === "睡眠前追问"), true, "追问消息仍应持久化到历史记录");
+
+    // --- BUG-6a: MemoryAuditor must NOT invoke LLM on sleeping bots (even on principlesChanged/force/correction) ---
+    let auditLlmCalls = 0;
+    const auditor = new MemoryAuditor(
+      {
+        getEmployeeSnapshot: async (eid) => {
+          const emp = await engine.employee.for(eid);
+          const p = await emp.profile();
+          return {
+            id: eid,
+            ownerId: p.ownerId || "u1",
+            instruction: p.instruction || "",
+            sleeping: Boolean(p.sleeping),
+            memories: [
+              {
+                id: "m-sleep-1",
+                kind: "preference",
+                scope: "global",
+                scene: "any",
+                claim: "测试未校验记忆",
+                status: "active",
+                confidence: 0.7,
+                createdAt: nowTs,
+                updatedAt: nowTs,
+                usedCount: 0,
+                usefulness: 0,
+                links: {},
+                source: "model" as const,
+              },
+            ],
+          };
+        },
+        updateProfile: async () => true,
+        getEffectivePrinciples: async () => "最新全局原则",
+        listOwnerEmployeeIds: async () => [botE.employeeId],
+        runModel: async () => {
+          auditLlmCalls += 1;
+          return { role: "assistant", text: "", calls: [] };
+        },
+      },
+      { cooldownMs: 0, debounceMs: 0 },
+    );
+    try {
+      const r1 = await auditor.auditEmployeeNow(botE.employeeId, { principlesChanged: true, force: true });
+      const r2 = await auditor.auditAgainstCorrection(botE.employeeId, "你记错了", ["m-sleep-1"]);
+      assert.equal(r1, undefined);
+      assert.equal(r2, undefined);
+      assert.equal(auditLlmCalls, 0, "BUG-6a: 睡眠中的 bot 不得触发 MemoryAuditor 规则或纠错 LLM 审计");
+    } finally {
+      await auditor.close();
+    }
+
+    // --- BUG-6b: TownSimulation.generateChronicleForGroup skips LLM when all group bots are sleeping ---
+    const sleepGroupSummary = await engine.groups.create(
+      { id: "u1", role: "operator" },
+      { name: "全员睡眠群", employees: [botE.employeeId] },
+    );
+    const sleepGroup = (await engine.groups.get(sleepGroupSummary.id))!;
+    const town = await engine.town.ensureTownState(sleepGroup.id, nowTs);
+    let dramaChronicleCalls = 0;
+    const origGenChronicle = (engine.town as any).drama.generateChronicle.bind((engine.town as any).drama);
+    (engine.town as any).drama.generateChronicle = async (...args: any[]) => {
+      dramaChronicleCalls += 1;
+      return origGenChronicle(...args);
+    };
+    const skippedChronicle = await engine.town.generateChronicleForGroup(sleepGroup, town, 2, 4, nowTs);
+    assert.equal(skippedChronicle, undefined, "BUG-6b: 全员睡眠群不应生成虚构活动编年史");
+    assert.equal(dramaChronicleCalls, 0, "BUG-6b: 全员睡眠群不得触发编年史 LLM 调用");
+  } finally {
+    engine.providers.chat = origChat;
+    engine.employee.closed = true;
+    await engine.close();
+    await store.close();
+  }
 });
