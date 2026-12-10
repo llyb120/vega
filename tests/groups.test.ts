@@ -879,3 +879,79 @@ test("private chat and group chat inject [定时规则保护] on recurring sched
     assert.equal(groupTplAfter.scheduleAudit?.at(-1)?.action, "chat_overwrite_blocked");
   } finally { await close(); }
 });
+
+test("group chat task creation sets group atomically and spawned subtasks route delivery to group, not personal DM", async () => {
+  const { store, engine, make, close } = await fixture();
+  try {
+    const a = await make("小A", "u1");
+    const emp = await engine.employee.for(a);
+    const dmChat = await emp.chat("u1");
+    const group = await engine.groups.create(u1, { name: "研发群", users: ["u2"], employees: [a] });
+
+    const changed: string[] = [];
+    const origChanged = engine.groups.changed.bind(engine.groups);
+    engine.groups.changed = (gid: string) => { changed.push(gid); origChanged(gid); };
+
+    // Group chat direct creation sets task.group atomically inside execute() before taskLink
+    const seen = script(engine, {
+      [a]: [
+        { calls: [{ id: "g-add", name: "employee_task_create", arguments: { instructions: "拆分迭代需求", dedupeKey: "iter-w52" } }] },
+        "已接收迭代拆分任务。",
+      ],
+    });
+    await engine.groups.send(u2 as any, group.id, { text: "@小A 拆分迭代需求" });
+    await settleRuns(engine);
+    assert.equal(seen.length, 2);
+    const parent = (await emp.state()).tasks.find((t) => t.key === "iter-w52")!;
+    assert.equal(parent.group?.groupId, group.id);
+    assert.equal(parent.group?.byOwner, false);
+    assert(changed.includes(group.id), "group_changed emitted on group chat task creation");
+
+    // Simulate recurring child run in group spawning a follow-up task -> inherits group + schedule spawn metadata
+    const childRunId = "t-sched-child";
+    const childRunSession = await store.newSession({ employeeId: a, taskId: childRunId, ownerId: "u1", cwd: process.cwd() });
+    await emp.update((state) => {
+      state.tasks.push({
+        ...parent,
+        id: childRunId,
+        key: "",
+        status: "running",
+        workSession: childRunSession.id,
+        scheduleTemplateId: "tpl-group-1",
+      });
+    });
+    emp.busy.set(childRunId, { computer: false, session: childRunSession.id });
+    const config = await engine.config(), model = await engine.catalog.resolve(config, "fixture/model");
+    const childTools = await Tools.create(engine, childRunSession, config, new AbortController().signal, () => {});
+    const spawned = await childTools.execute(
+      { id: "spawn-from-sched", name: "employee_task_create", arguments: { instructions: "需求 112 开发", dedupeKey: "story-112" } },
+      model,
+    );
+    emp.busy.delete(childRunId);
+    const subTask = (await emp.findTask(spawned.value.id))!;
+    assert.equal(subTask.group?.groupId, group.id);
+    assert.equal(subTask.group?.byOwner, false);
+    assert.equal(subTask.spawnedFromScheduleTemplateId, "tpl-group-1");
+    assert.equal(subTask.spawnDepth, 1);
+
+    // Run spawned subtask to completion: delivery must go to group chat, NOT employee personal DM
+    emp.runtime.run = async () => {
+      await emp.execute(subTask.id, {
+        action: "complete",
+        deliverableRef: [],
+        text: "已在测试分支实现需求 112 并通过单测。",
+        summary: "需求 112 已完成开发与验证。",
+      });
+    };
+    await emp.update((state) => { emp.task(state, subTask.id).status = "running"; });
+    emp.busy.set(subTask.id, { computer: false, session: "" });
+    await emp.run(emp.task(await emp.state(), subTask.id));
+
+    const dmMsgs = await store.messages(dmChat.id);
+    assert.equal(dmMsgs.length, 0, "spawned group subtask delivery must NEVER leak to employee personal DM");
+    const grpMsgs = await groupMessages(engine, group.id);
+    const deliveredMsg = grpMsgs.find((m) => m.delivery && m.tasks?.some((t) => t.id === subTask.id));
+    assert.ok(deliveredMsg, "spawned group subtask delivers directly to group chat");
+    assert.match(deliveredMsg!.text || "", /需求 112 已完成开发与验证/);
+  } finally { await close(); }
+});

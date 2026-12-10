@@ -9,6 +9,7 @@ import { dropEmployeeExternalMcp } from "./external-mcp";
 import { builtinCommand, expandBuiltin } from "./builtins";
 import { externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
 import { effectiveWorkPrinciples, getWorkPrinciples, migrateWorkPrinciples } from "./work-principles";
+import { repairOrphanedGroupTasks } from "./group-task-repair";
 import { validateContextRules } from "../../shared/context-rules";
 
 import { employeeConfig, migrateEmployeeCapabilities } from "./employee-capabilities";
@@ -1103,6 +1104,7 @@ export class Engine {
     await engine.tokenBudget.hydrate();
     await migrateVaultOwnership(store);
     await migrateWorkPrinciples(store);
+    await repairOrphanedGroupTasks(store);
     await engine.fire.recover();
     return engine;
   }

@@ -117,7 +117,13 @@ test("group chat task commands enforce the same authority and never replace the 
     await tools.execute({ id: "requester-stop", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "stop" } } }, model);
     assert.equal((await employee.findTask(shared.id))!.status, "stopped");
     await employee.update((state) => { employee.task(state, "task-private").key = "private-key"; });
-    await assert.rejects(tools.execute({ id: "private-dedupe", name: "employee_task_create", arguments: { instructions: "新请求", dedupeKey: "private-key" } }, model), /不能通过去重键接管/);
+    const scoped = await tools.execute({ id: "private-dedupe", name: "employee_task_create", arguments: { instructions: "新请求", dedupeKey: "private-key" } }, model);
+    assert.notEqual(scoped.value.id, "task-private", "group dedupeKey must be isolated from private tasks");
+    assert.equal(scoped.value.exists, undefined);
+    const createdInGroup = (await employee.findTask(scoped.value.id))!;
+    assert.equal(createdInGroup.group?.groupId, group.id);
+    assert.equal(createdInGroup.group?.byOwner, false);
+    assert.equal(createdInGroup.group?.requester.id, requester.id);
     assert.equal((await employee.findTask("task-private"))!.group, undefined);
     await assert.rejects(tools.execute({ id: "private-stop", name: "employee_task_manage", arguments: { taskId: "task-private", request: { command: "stop" } } }, model), /群任务不存在/);
   } finally { await close(); }
@@ -142,4 +148,168 @@ test("task screenshots are shared only within that task and current group member
     await store.save("group", group.id, stored);
     assert(!await auth.canFile(member as any, parts), "removing the employee revokes access to its task files");
   } finally { await close(); }
+});
+
+test("running group task batch-spawning subtasks inherits group, preserves guest restrictions, and isolates scopes", async () => {
+  const { store, engine, employee, group, shared, close } = await fixture();
+  try {
+    const otherGroup = await engine.groups.create(member, { name: "另一个群", users: [owner.id, requester.id] });
+    await engine.groups.addEmployee(owner, otherGroup.id, employee.employeeId);
+    const config = await engine.config(), model = await engine.catalog.resolve(config, "fixture/model");
+
+    // Prepare a running non-owner group parent task with sourceSeqs
+    const parentWork = await store.newSession({ employeeId: employee.employeeId, taskId: shared.id, ownerId: owner.id, cwd: process.cwd() });
+    await employee.update((state) => {
+      Object.assign(employee.task(state, shared.id), {
+        status: "running",
+        workSession: parentWork.id,
+        group: { ...shared.group!, hop: 2, sourceSeqs: [7, 11] },
+      });
+      employee.task(state, "task-private").key = "shared-dedupe";
+      state.tasks.push({
+        ...shared,
+        id: "task-other-group",
+        text: "B群任务",
+        key: "shared-dedupe",
+        group: { groupId: otherGroup.id, name: otherGroup.name, hop: 0, requester: { kind: "user", id: requester.id, name: "requester" }, byOwner: false },
+      });
+    });
+    employee.busy.set(shared.id, { computer: false, session: parentWork.id });
+
+    const changedGroups: string[] = [];
+    const origChanged = engine.groups.changed.bind(engine.groups);
+    engine.groups.changed = (gid: string) => { changedGroups.push(gid); origChanged(gid); };
+
+    const parentTools = await Tools.create(engine, parentWork, config, new AbortController().signal, () => {});
+    const spawnedIds: string[] = [];
+    for (let i = 1; i <= 3; i++) {
+      const res = await parentTools.execute(
+        {
+          id: `batch-${i}`,
+          name: "employee_task_create",
+          arguments: {
+            instructions: `需求 #${i} 开发`,
+            dedupeKey: i === 1 ? "shared-dedupe" : `req-${i}`,
+          },
+        },
+        model,
+      );
+      assert.equal(res.value.exists, undefined, `subtask ${i} should not collide across scopes`);
+      spawnedIds.push(res.value.id);
+    }
+    // Model-supplied untrusted group/groupId args are rejected by public schema AND ignored by employee.execute()
+    await assert.rejects(
+      parentTools.execute({ id: "bad-group-arg", name: "employee_task_create", arguments: { instructions: "伪造群", group: { groupId: otherGroup.id }, groupId: otherGroup.id } }, model),
+      /不接受字段/,
+    );
+    const directUntrusted = await employee.execute(shared.id, {
+      action: "add",
+      kind: "todo",
+      text: "直接调用忽略伪造 group",
+      group: { groupId: otherGroup.id, name: otherGroup.name, hop: 0, requester: { kind: "user", id: owner.id, name: "owner" }, byOwner: true },
+      groupId: otherGroup.id,
+    });
+    assert.equal((await employee.findTask(directUntrusted.value.id))!.group?.groupId, group.id, "employee.execute ignores untrusted a.group/a.groupId");
+    assert.equal((await employee.findTask(directUntrusted.value.id))!.group?.byOwner, false);
+
+    assert.equal(changedGroups.filter((gid) => gid === group.id).length, 4, "group_changed fires for each spawned task (3 batch + 1 direct)");
+    const dbGroupRows = await store.employeeGroupTasks(group.id);
+    const board = await engine.groups.tasks(requester, group.id);
+    const boardIds = new Set(board.members.flatMap((m) => m.tasks.map((t) => t.id)));
+    const search = await engine.groups.searchTasks(requester, group.id, "需求");
+    const searchIds = new Set(search.hits.map((item) => item.id));
+
+    for (const sid of spawnedIds) {
+      const child = (await employee.findTask(sid))!;
+      assert.deepEqual(child.group, {
+        groupId: group.id,
+        name: group.name,
+        hop: 2,
+        requester: { kind: "user", id: requester.id, name: "requester" },
+        byOwner: false,
+        sourceSeqs: [7, 11],
+      }, "spawned task inherits parent group metadata verbatim and ignores untrusted args");
+      assert(dbGroupRows.some((r) => r.id === sid), "employee_tasks.group_id is populated");
+      assert(boardIds.has(sid), "visible in groups.tasks");
+      assert(searchIds.has(sid), "visible in groups.searchTasks");
+      const detail = await engine.groups.task(requester, group.id, employee.employeeId, sid);
+      assert.equal(detail.canControl, true, "non-owner requester retains control of spawned tasks");
+      // Parent task can inspect spawned child
+      const inspected = await parentTools.execute({ id: `inspect-${sid}`, name: "employee_task_inspect", arguments: { taskId: sid } }, model);
+      assert.equal(inspected.value.taskId, sid);
+    }
+
+    // Non-owner privilege preservation in spawned subtask session: guestRequest() returns requester and memory_* is blocked
+    const childWork = await store.newSession({ employeeId: employee.employeeId, taskId: spawnedIds[0], ownerId: owner.id, cwd: process.cwd() });
+    const childTools = await Tools.create(engine, childWork, config, new AbortController().signal, () => {});
+    assert.equal((await childTools.guestRequest())?.id, requester.id);
+    const childToolNames = (await childTools.definitions(model)).map((t) => t.name);
+    assert.equal(childToolNames.some((n) => n.startsWith("memory_")), false, "memory_* tools are withheld from non-owner spawned group tasks");
+    await assert.rejects(
+      childTools.execute({ id: "mem-propose", name: "memory_propose", arguments: { claim: "escalate", memoryKind: "environment" } }, model),
+      /Tool unavailable in this scene|长期记忆仅归属用户可用/,
+    );
+    await assert.rejects(
+      childTools.execute({ id: "mem-search", name: "memory_search", arguments: { query: "test" } }, model),
+      /Tool unavailable in this scene|长期记忆仅归属用户可用/,
+    );
+
+    // Cross-group / personal parentTaskId rejected from running group task and from group chat (even by owner)
+    await assert.rejects(
+      parentTools.execute({ id: "cross-priv", name: "employee_task_create", arguments: { instructions: "跨范围建链", parentTaskId: "task-private" } }, model),
+      /前置任务不属于本群/,
+    );
+    await assert.rejects(
+      parentTools.execute({ id: "cross-grp", name: "employee_task_create", arguments: { instructions: "跨群建链", parentTaskId: "task-other-group" } }, model),
+      /前置任务不属于本群/,
+    );
+    const groupChat = await store.newSession({ employeeId: employee.employeeId, groupId: group.id, ownerId: owner.id });
+    await store.append(groupChat.id, { role: "user", text: "owner msg", group: { groupId: group.id, name: group.name, seq: 9, from: { kind: "user", id: owner.id, name: "owner" }, byOwner: true } });
+    const ownerGroupTools = await Tools.create(engine, groupChat, config, new AbortController().signal, () => {});
+    await assert.rejects(
+      ownerGroupTools.execute({ id: "owner-cross", name: "employee_task_create", arguments: { instructions: "群主跨群建链", parentTaskId: "task-private" } }, model),
+      /前置任务不属于本群/,
+    );
+
+    // employee_status (list) is scoped to current group in both group chat and running group task
+    const listFromTask = await parentTools.execute({ id: "list-task", name: "employee_status", arguments: {} }, model);
+    assert(listFromTask.value.tasks.every((item: any) => !["task-private", "task-other-group"].includes(item.id)));
+    assert(spawnedIds.every((sid) => listFromTask.value.tasks.some((item: any) => item.id === sid)));
+    await assert.rejects(
+      parentTools.execute({ id: "list-priv", name: "employee_status", arguments: { taskId: "task-private" } }, model),
+      /不属于当前群聊/,
+    );
+    const listFromChat = await ownerGroupTools.execute({ id: "list-chat", name: "employee_status", arguments: {} }, model);
+    assert(listFromChat.value.tasks.every((item: any) => !["task-private", "task-other-group"].includes(item.id)));
+
+    // Personal DM and running personal task keep group === undefined and ignore untrusted group/groupId args
+    const dmSession = await employee.chat(owner.id);
+    await store.append(dmSession.id, { role: "user", text: "私聊派单" });
+    const dmTools = await Tools.create(engine, dmSession, config, new AbortController().signal, () => {});
+    const dmCreated = await dmTools.execute(
+      { id: "dm-add", name: "employee_task_create", arguments: { instructions: "私聊新任务", dedupeKey: "req-2" } },
+      model,
+    );
+    const dmTask = (await employee.findTask(dmCreated.value.id))!;
+    assert.equal(dmTask.group, undefined, "personal DM task never leaks into a group");
+    assert.equal((await store.employeeGroupTasks(group.id)).some((r) => r.id === dmTask.id), false);
+    const dmDirectUntrusted = await employee.execute("", {
+      action: "add",
+      kind: "todo",
+      text: "私聊直接调用忽略伪造 group",
+      group: { groupId: group.id, name: group.name, hop: 0, requester: { kind: "user", id: owner.id, name: "owner" }, byOwner: true },
+      groupId: group.id,
+    });
+    assert.equal((await employee.findTask(dmDirectUntrusted.value.id))!.group, undefined);
+
+    const personalWork = await store.newSession({ employeeId: employee.employeeId, taskId: "task-private", ownerId: owner.id, cwd: process.cwd() });
+    await employee.update((state) => { Object.assign(employee.task(state, "task-private"), { status: "running", workSession: personalWork.id }); });
+    employee.busy.set("task-private", { computer: false, session: personalWork.id });
+    const personalTools = await Tools.create(engine, personalWork, config, new AbortController().signal, () => {});
+    const personalChild = await personalTools.execute(
+      { id: "priv-spawn", name: "employee_task_create", arguments: { instructions: "私聊子任务" } },
+      model,
+    );
+    assert.equal((await employee.findTask(personalChild.value.id))!.group, undefined, "running personal task spawns personal tasks only");
+  } finally { employee.busy.clear(); await close(); }
 });

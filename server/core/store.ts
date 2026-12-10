@@ -1269,6 +1269,78 @@ export class Store {
       groupId,
     )) as { id: string; employee: string; data: string }[];
   }
+  /** Ungrouped tasks for an employee: recent window (by created>=sinceMs, bounded by limit) merged & deduped with all active ungrouped tasks, ordered by created ASC, seq ASC. Pure ANSI SQL (SQLite + MySQL). */
+  async listUngroupedEmployeeTasks(
+    employeeId: string,
+    sinceMs: number,
+    limit = 500,
+  ): Promise<Array<{ id: string; employee: string; created: number; active: number; data: string }>> {
+    const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 500));
+    const [recentRows, activeRows] = await Promise.all([
+      safeLimit > 0
+        ? (this.all(
+            "SELECT seq, id, employee, created, active, data FROM employee_tasks WHERE group_id IS NULL AND employee=? AND created>=? ORDER BY created ASC, seq ASC LIMIT ?",
+            employeeId,
+            sinceMs,
+            safeLimit,
+          ) as Promise<any[]>)
+        : Promise.resolve([] as any[]),
+      this.all(
+        "SELECT seq, id, employee, created, active, data FROM employee_tasks WHERE group_id IS NULL AND employee=? AND active=1 ORDER BY created ASC, seq ASC",
+        employeeId,
+      ) as Promise<any[]>,
+    ]);
+    const byId = new Map<string, { seq: number; id: string; employee: string; created: number; active: number; data: string }>();
+    for (const row of [...recentRows, ...activeRows]) {
+      const rowId = String(row.id);
+      if (byId.has(rowId)) continue;
+      byId.set(rowId, {
+        seq: Number(row.seq) || 0,
+        id: rowId,
+        employee: String(row.employee),
+        created: Number(row.created) || 0,
+        active: Number(row.active) || 0,
+        data: String(row.data),
+      });
+    }
+    return [...byId.values()]
+      .sort((a, b) => (a.created - b.created) || (a.seq - b.seq))
+      .map(({ id, employee, created, active, data }) => ({ id, employee, created, active, data }));
+  }
+  /** Atomically backfill group attribution onto an ungrouped employee task (pure ANSI SQL, SQLite + MySQL safe). */
+  async backfillEmployeeTaskGroup(
+    taskId: string,
+    employeeId: string,
+    mutate: (task: Record<string, unknown>) => { data: string; groupId: string } | null,
+  ): Promise<boolean> {
+    return await this.transaction(async () => {
+      const row = await this.one(
+        "SELECT data, group_id FROM employee_tasks WHERE id=? AND employee=?",
+        taskId,
+        employeeId,
+      );
+      if (!row || (row.group_id !== null && row.group_id !== undefined)) return false;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(row.data));
+      } catch {
+        return false;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+      const next = mutate(parsed as Record<string, unknown>);
+      if (!next || typeof next.data !== "string" || typeof next.groupId !== "string" || !next.groupId) {
+        return false;
+      }
+      const res = await this.run(
+        "UPDATE employee_tasks SET data=?, group_id=? WHERE id=? AND employee=? AND group_id IS NULL",
+        next.data,
+        next.groupId,
+        taskId,
+        employeeId,
+      );
+      return (Number(res?.changes) || 0) > 0;
+    });
+  }
   /** Batch-fetch specific tasks by unique id without loading an employee's full task or run history. */
   async employeeTasksByIds(ids: readonly string[]): Promise<Map<string, { employee: string; task: any }>> {
     const unique = [...new Set(ids.filter(Boolean))];

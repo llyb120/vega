@@ -2741,6 +2741,7 @@ export class Employee {
       const prevBackgroundWait = Boolean(task.backgroundWait);
       const prevQuantumYield = Boolean(task.quantumYield);
       const prevBackoffYield = Boolean(task.backoffYield);
+      const prevGroupId = task.group?.groupId || "";
       const value = await fn(task);
       const after = JSON.stringify(task);
       if (after !== before) {
@@ -2750,9 +2751,14 @@ export class Employee {
         if (statusChanged && taskTabsFinished(task.status)) {
           this.store.afterCommit(() => this.runtime.taskFinished?.(task.id));
         }
-        if (statusChanged && task.group?.groupId) {
-          const gid = task.group.groupId;
-          this.store.afterCommit(() => this.runtime.groups?.changed(gid));
+        const nextGroupId = task.group?.groupId || "";
+        if (statusChanged || prevGroupId !== nextGroupId) {
+          const gids = new Set([prevGroupId, nextGroupId].filter(Boolean));
+          if (gids.size) {
+            this.store.afterCommit(() => {
+              for (const gid of gids) this.runtime.groups?.changed(gid);
+            });
+          }
         }
         const enteredSchedulable = statusChanged && ["queued", "deferred", "recovering"].includes(task.status);
         shouldSchedule = opts?.schedule === true || enteredSchedulable || (
@@ -3189,7 +3195,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string },
+    execOpts?: { origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -3768,15 +3774,24 @@ export class Employee {
             get = () => this.task(s, a.id);
           switch (action) {
             case "list": {
+              const scopeGroupId = (t ? t.group?.groupId : (execOpts?.group?.groupId || execOpts?.groupId)) || "";
               // Overview for the model: task summaries only; one task's full record on request.
               if (a.id) {
                 const found = get();
+                if (scopeGroupId) {
+                  assert(found.group?.groupId === scopeGroupId, "该任务不属于当前群聊，不能在群聊中查看");
+                }
                 const taskView = found.deliverable && found.completion && typeof found.result === "string"
                   ? (() => { const { result: _dup, ...rest } = found; return rest; })()
                   : found;
                 const recentChildRuns = isScheduleTemplate(found)
                   ? s.tasks
-                      .filter((c) => c.scheduleTemplateId === found.id && (a.includeSilent === true || !(c.silent && c.status === "done")))
+                      .filter(
+                        (c) =>
+                          c.scheduleTemplateId === found.id &&
+                          (!scopeGroupId || c.group?.groupId === scopeGroupId) &&
+                          (a.includeSilent === true || !(c.silent && c.status === "done")),
+                      )
                       .slice(-10)
                       .map(taskSummary)
                   : undefined;
@@ -3794,18 +3809,22 @@ export class Employee {
               const scope = a.status === "active" ? (t: Task) => !ended(t.status) : a.status === "ended" ? (t: Task) => ended(t.status) : () => true;
               const templateFilter = typeof a.templateId === "string" && a.templateId.trim() ? a.templateId.trim() : "";
               const includeSilent = a.includeSilent === true;
-              const matched = s.tasks.filter((t) => {
-                if (!scope(t)) return false;
-                if (a.key && t.key !== a.key) return false;
+              const matched = s.tasks.filter((item) => {
+                if (scopeGroupId && item.group?.groupId !== scopeGroupId) return false;
+                if (!scope(item)) return false;
+                if (a.key && item.key !== a.key) return false;
                 if (templateFilter) {
-                  if (t.scheduleTemplateId !== templateFilter) return false;
-                  if (!includeSilent && t.silent && t.status === "done") return false;
+                  if (item.scheduleTemplateId !== templateFilter) return false;
+                  if (!includeSilent && item.silent && item.status === "done") return false;
                   return true;
                 }
                 // Default overview hides ended recurring child runs so hourly runs never starve the 50-item task list.
-                if (!includeSilent && t.scheduleTemplateId && ended(t.status)) return false;
+                if (!includeSilent && item.scheduleTemplateId && ended(item.status)) return false;
                 return true;
               });
+              const scopedTaskIds = scopeGroupId
+                ? new Set(s.tasks.filter((item) => item.group?.groupId === scopeGroupId).map((item) => item.id))
+                : undefined;
               return {
                 employeeId: this.employeeId,
                 name: s.name,
@@ -3815,7 +3834,7 @@ export class Employee {
                 taskCount: matched.length,
                 tasks: matched.slice(-TASK_LIST_LIMIT).map(taskSummary),
                 recentRuns: s.runs
-                  .filter((r) => !caller || r.taskId === caller)
+                  .filter((r) => (!caller || r.taskId === caller) && (!scopedTaskIds || scopedTaskIds.has(r.taskId)))
                   .slice(-10),
                 memories: searchMemories(s.memories as MemoryRecord[], String(a.query || a.text || ""), { status: "all", limit: 30 }),
                 pendingMemories: searchMemories(s.memories as MemoryRecord[], "", { status: "pending", limit: 30 }),
@@ -3835,12 +3854,18 @@ export class Employee {
                 !a.key || (typeof a.key === "string" && [...a.key].length <= 200),
                 "key exceeds 200",
               );
+              const targetGroup: TaskGroup | undefined = t
+                ? (t.group ? clone(t.group) : undefined)
+                : (execOpts?.group ? clone(execOpts.group) : undefined);
               let source: Task | undefined;
               let relation: TaskEdgeKind | undefined;
               const callerIsRecurring = Boolean(t && (t.scheduleTemplateId || t.schedule?.repeat));
               if (a.parentTaskId !== undefined && a.parentTaskId !== "") {
                 assert(typeof a.parentTaskId === "string", "parentTaskId must be a string");
                 source = this.task(s, a.parentTaskId);
+                if (targetGroup) {
+                  assert(source.group?.groupId === targetGroup.groupId, "前置任务不属于本群，不能跨群建链");
+                }
                 assert(!source.dutyId && !source.fromDuty, "职责任务不能作为任务链父节点");
                 assert(!isScheduleTemplate(source), "周期定时模板不能作为普通任务链父节点；如需长期补充请向模板调用 resume，修改规则请在「日程表」编辑");
                 if (callerIsRecurring) {
@@ -3860,6 +3885,9 @@ export class Employee {
                     relation = "retry";
                   } else if (nonSealedAncestor && requestedRel && ["follow_up", "fork", "subtask"].includes(requestedRel)) {
                     source = nonSealedAncestor;
+                    if (targetGroup) {
+                      assert(source.group?.groupId === targetGroup.groupId, "前置任务不属于本群，不能跨群建链");
+                    }
                     relation = requestedRel;
                   } else {
                     assert(false, SEALED_MESSAGE);
@@ -3869,7 +3897,10 @@ export class Employee {
                 }
                 assert(["follow_up", "retry", "fork", "subtask"].includes(relation!), "Invalid relation");
               }
-              const sameKey = a.key ? s.tasks.filter((item) => item.key === a.key) : [];
+              const targetGroupId = targetGroup?.groupId || "";
+              const sameKey = a.key
+                ? s.tasks.filter((item) => item.key === a.key && (item.group?.groupId || "") === targetGroupId)
+                : [];
               const activeOld = sameKey.find((item) => !ended(item.status));
               if (activeOld) {
                 return {
@@ -3958,6 +3989,7 @@ export class Employee {
                 employeeId: this.employeeId,
                 execution,
                 deviceOnly: t?.deviceOnly || boundExecution?.deviceOnly,
+                ...(targetGroup ? { group: targetGroup } : {}),
                 key: a.key || "",
                 origin: source?.id || t?.id || "",
                 chatSource: t?.chatSource,

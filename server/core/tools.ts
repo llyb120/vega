@@ -125,6 +125,7 @@ import { redactMessageForViewer } from "./user-config";
 import { omitPlaceholders } from "./tool-args";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
+import type { TaskGroup } from "./employee";
 import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, CHROME_RULES, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
@@ -2436,6 +2437,11 @@ export class Tools {
       assert(targetTemplate, "Schedule template not found");
       if (this.session.groupId) {
         assert(targetTemplate.group?.groupId === this.session.groupId, "该定时模板不属于当前群聊，不能在群聊中查看");
+      } else if (this.session.taskId) {
+        const callerTask = await employee.findTask(this.session.taskId);
+        if (callerTask?.group?.groupId) {
+          assert(targetTemplate.group?.groupId === callerTask.group.groupId, "该定时模板不属于当前群聊，不能跨范围查看");
+        }
       }
       const filter = a.includeSilent === true ? "all" : "notable";
       const page = typeof (employee as any).scheduleRuns === "function"
@@ -2526,8 +2532,15 @@ export class Tools {
       if (source?.newTask) assert(false, "用户本轮使用了 /new，明确要求开启全新独立任务，不要传 parentTaskId 挂入旧任务链。");
       const parent = await employee.findTask(a.parentTaskId);
       assert(parent, "parentTaskId 不属于当前热心市民");
-      if (source?.group && !source.group.byOwner) {
+      if (source?.group) {
         assert(parent.group?.groupId === source.group.groupId, "前置任务不属于本群，不能跨群建链");
+      } else if (!this.session.taskId && this.session.groupId) {
+        assert(parent.group?.groupId === this.session.groupId, "前置任务不属于本群，不能跨群建链");
+      } else if (this.session.taskId) {
+        const callerTask = await employee.findTask(this.session.taskId);
+        if (callerTask?.group?.groupId) {
+          assert(parent.group?.groupId === callerTask.group.groupId, "前置任务不属于本群，不能跨群建链");
+        }
       }
     }
     const chatClientId = !this.session.groupId && source?.actorId === this.session.ownerId ? source?.chatClientId : undefined;
@@ -2600,11 +2613,27 @@ export class Tools {
         },
       };
     }
+    const execGroup: TaskGroup | undefined = !this.session.taskId && source?.group
+      ? {
+          groupId: source.group.groupId,
+          name: source.group.name,
+          hop: source.hop || 0,
+          requester: source.group.from,
+          byOwner: source.group.byOwner,
+          ...(source.group.seq ? { sourceSeqs: [source.group.seq] } : {}),
+        }
+      : undefined;
+    const targetGroupId = execGroup?.groupId || "";
     const rawAddArgs = a.action === "add" && a.kind === "todo" && source?.newTask && a.key &&
-      (await employee.state({ runs: false })).tasks.some((t) => t.key === a.key && !(t.chatSource?.session === this.session.id && t.chatSource?.seq === source.seq))
+      (await employee.state({ runs: false })).tasks.some(
+        (t) =>
+          t.key === a.key &&
+          (t.group?.groupId || "") === targetGroupId &&
+          !(t.chatSource?.session === this.session.id && t.chatSource?.seq === source.seq),
+      )
       ? { ...a, key: undefined } : a;
-    // Strip untrusted model-supplied source/origin fields; trust only host-derived execOpts.origin.
-    const { source: _untrustedSource, origin: _untrustedOrigin, ...addArgs } = rawAddArgs;
+    // Strip untrusted model-supplied source/origin/group fields; trust only host-derived execOpts.
+    const { source: _untrustedSource, origin: _untrustedOrigin, group: _untrustedGroup, groupId: _untrustedGroupId, ...addArgs } = rawAddArgs;
     const execOrigin: MemoryOrigin = this.session.taskId ? "model_task" : "model_chat";
     const auditActorId = source?.actorId || source?.group?.from?.id || this.session.ownerId;
     const auditActorName = source?.group?.from?.name;
@@ -2621,6 +2650,8 @@ export class Tools {
         sessionId: this.session.id,
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),
+        ...(execGroup ? { group: execGroup } : {}),
+        ...(!this.session.taskId && this.session.groupId ? { groupId: this.session.groupId } : {}),
       },
     );
     if (a.action === "list" && a.id && result.value?.task?.schedule?.repeat && !result.value.task.scheduleTemplateId && !result.value.recentChildRuns) {
