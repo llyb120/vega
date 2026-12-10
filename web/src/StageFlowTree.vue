@@ -39,7 +39,7 @@ const expandedChunks = ref(new Set());
 
 // Real filtering & search state
 const searchQuery = ref("");
-const filterKind = ref(""); // '' | 'browser_agent' | 'code_agent' | 'ui_polish_agent' | 'agent'
+const filterKind = ref(""); // '' | 'browser_agent' | 'code_agent' | 'ui_polish_agent'
 const onlyParallel = ref(false);
 const onlyRunning = ref(false);
 const onlyResumed = ref(false);
@@ -59,10 +59,9 @@ const ROLE_META = {
   browser_agent: { label: "浏览器", accent: "#0284c7", soft: "#e0f2fe", border: "#bae6fd" },
   code_agent: { label: "编码", accent: "#059669", soft: "#ecfdf5", border: "#a7f3d0" },
   ui_polish_agent: { label: "UI 精调", accent: "#db2777", soft: "#fdf2f8", border: "#fbcfe8" },
-  agent: { label: "分身", accent: "#7c3aed", soft: "#f5f3ff", border: "#ddd6fe" },
   collapsed: { label: "已折叠", accent: "#64748b", soft: "#f1f5f9", border: "#cbd5e1" },
 };
-const roleOf = (kind) => ROLE_META[kind] || ROLE_META.agent;
+const roleOf = (kind) => ROLE_META[kind] || ROLE_META.main;
 
 const PHASE_STATUS_META = {
   done: { label: "已完成", tone: "ok" },
@@ -90,22 +89,18 @@ const currentSessionId = computed(() => expandedStages.value.find((s) => s.curre
 const totalChildCount = computed(() => Math.max(0, expandedStages.value.length - (rootStage.value ? 1 : 0)));
 
 const counts = computed(() => {
-  const c = { browser_agent: 0, code_agent: 0, ui_polish_agent: 0, agent: 0, running: 0, parallelWaves: 0, resumed: 0 };
+  const c = { browser_agent: 0, code_agent: 0, ui_polish_agent: 0, running: 0, parallelWaves: 0, resumed: 0 };
   const list = expandedStages.value || [];
   const root = rootStage.value;
-  const byId = new Map(list.map((s) => [s.id, s]));
   const seqCounts = new Map();
   for (const s of list) {
     if (s.kind === "browser_agent") c.browser_agent++;
     else if (s.kind === "code_agent") c.code_agent++;
     else if (s.kind === "ui_polish_agent") c.ui_polish_agent++;
-    else if (s.kind !== "main") c.agent++;
     if (s.status === "running" || s.status === "working" || s.running) c.running++;
     if (s.resumed) c.resumed++;
-    if (root && s.id !== root.id && !(s.parentId && s.parentId !== root.id && byId.has(s.parentId))) {
-      if (Number.isFinite(s.phaseSeq)) {
-        seqCounts.set(s.phaseSeq, (seqCounts.get(s.phaseSeq) || 0) + 1);
-      }
+    if (root && s.id !== root.id && Number.isFinite(s.phaseSeq)) {
+      seqCounts.set(s.phaseSeq, (seqCounts.get(s.phaseSeq) || 0) + 1);
     }
   }
   for (const n of seqCounts.values()) {
@@ -187,7 +182,6 @@ function formatChunkMeta(chunk) {
   if (kinds.browser_agent) parts.push(`浏览器 ${kinds.browser_agent}`);
   if (kinds.code_agent) parts.push(`编码 ${kinds.code_agent}`);
   if (kinds.ui_polish_agent) parts.push(`UI 精调 ${kinds.ui_polish_agent}`);
-  if (kinds.agent) parts.push(`分身 ${kinds.agent}`);
   if (chunk.parallelWaves) parts.push(`含 ${chunk.parallelWaves} 组并发`);
   const t1 = formatStageTime(chunk.timeStart);
   const t2 = formatStageTime(chunk.timeEnd);
@@ -467,14 +461,7 @@ function drawRoleGlyph(ctx, kind, cx, cy, color) {
   ctx.lineWidth = 1.45;
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  if (kind === "main") {
-    ctx.beginPath();
-    ctx.arc(cx, cy, 4.6, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(cx, cy, 1.9, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (kind === "browser_agent") {
+  if (kind === "browser_agent") {
     ctx.beginPath();
     ctx.arc(cx, cy, 5, 0, Math.PI * 2);
     ctx.stroke();
@@ -517,12 +504,11 @@ function drawRoleGlyph(ctx, kind, cx, cy, color) {
     ctx.stroke();
   } else {
     ctx.beginPath();
-    ctx.moveTo(cx, cy - 4.8);
-    ctx.lineTo(cx + 4, cy);
-    ctx.lineTo(cx, cy + 4.8);
-    ctx.lineTo(cx - 4, cy);
-    ctx.closePath();
+    ctx.arc(cx, cy, 4.6, 0, Math.PI * 2);
     ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 1.9, 0, Math.PI * 2);
+    ctx.fill();
   }
   ctx.restore();
 }
@@ -879,9 +865,7 @@ function draw() {
       ctx.font = dense
         ? "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif"
         : "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
-      const primaryLine = node.kind === "browser_agent" || node.kind === "code_agent" || node.kind === "ui_polish_agent"
-        ? `${meta.label}阶段`
-        : (node.summary || node.label);
+      const primaryLine = `${meta.label}阶段`;
       const topRightUsed = seqPillW + (resumePillW ? resumePillW + 4 : 0);
       const clippedPrimary = clipText(ctx, primaryLine, Math.max(40, availW - topRightUsed - 6));
       ctx.fillText(clippedPrimary, textX, node.y + node.h * 0.36);
@@ -1372,14 +1356,6 @@ watch(() => props.open, (isOpen) => {
         @click="toggleFilter('ui_polish_agent')"
       ><i aria-hidden="true"></i>UI 精调 {{ counts.ui_polish_agent }}</button>
       <button
-        v-if="counts.agent"
-        type="button"
-        class="legend-pill agent"
-        :class="{ active: filterKind === 'agent' }"
-        title="仅看分身阶段"
-        @click="toggleFilter('agent')"
-      ><i aria-hidden="true"></i>分身 {{ counts.agent }}</button>
-      <button
         v-if="counts.parallelWaves"
         type="button"
         class="legend-pill parallel"
@@ -1592,29 +1568,6 @@ watch(() => props.open, (isOpen) => {
                     <p v-if="item.summary" class="list-summary">{{ item.summary }}</p>
                   </div>
                 </button>
-                <div v-if="item.children?.length" class="list-nested">
-                  <button
-                    v-for="child in item.children"
-                    :key="child.id"
-                    type="button"
-                    class="list-stage-btn nested"
-                    :class="[child.kind, { current: child.current, running: child.running }]"
-                    :data-current="child.current ? 'true' : undefined"
-                    :title="child.summary || child.fullTitle"
-                    @click="openStage(child)"
-                  >
-                    <span class="list-accent" :style="{ background: roleOf(child.kind).accent }" aria-hidden="true"></span>
-                    <div class="list-stage-body">
-                      <div class="list-row-top">
-                        <span class="list-role-tag" :style="{ color: roleOf(child.kind).accent }">{{ child.label }}</span>
-                        <span v-if="child.running" class="list-state live">执行中</span>
-                        <span v-else-if="child.current" class="list-state cur">当前</span>
-                        <time v-if="child.updated" class="list-time">{{ formatStageTime(child.updated) }}</time>
-                      </div>
-                      <p v-if="child.summary" class="list-summary">{{ child.summary }}</p>
-                    </div>
-                  </button>
-                </div>
               </template>
             </div>
           </div>
@@ -1646,36 +1599,13 @@ watch(() => props.open, (isOpen) => {
                   <p v-if="item.summary" class="list-summary">{{ item.summary }}</p>
                 </div>
               </button>
-              <div v-if="item.children?.length" class="list-nested">
-                <button
-                  v-for="child in item.children"
-                  :key="child.id"
-                  type="button"
-                  class="list-stage-btn nested"
-                  :class="[child.kind, { current: child.current, running: child.running }]"
-                  :data-current="child.current ? 'true' : undefined"
-                  :title="child.summary || child.fullTitle"
-                  @click="openStage(child)"
-                >
-                  <span class="list-accent" :style="{ background: roleOf(child.kind).accent }" aria-hidden="true"></span>
-                  <div class="list-stage-body">
-                    <div class="list-row-top">
-                      <span class="list-role-tag" :style="{ color: roleOf(child.kind).accent }">{{ child.label }}</span>
-                      <span v-if="child.running" class="list-state live">执行中</span>
-                      <span v-else-if="child.current" class="list-state cur">当前</span>
-                      <time v-if="child.updated" class="list-time">{{ formatStageTime(child.updated) }}</time>
-                    </div>
-                    <p v-if="child.summary" class="list-summary">{{ child.summary }}</p>
-                  </div>
-                </button>
-              </div>
             </template>
           </div>
         </template>
       </div>
     </div>
 
-    <nav class="sr-only" aria-label="会话与分身">
+    <nav class="sr-only" aria-label="会话与阶段">
       <button
         v-for="item in expandedStages"
         :key="item.id"
@@ -1852,14 +1782,12 @@ watch(() => props.open, (isOpen) => {
 .legend-pill.browser i { background: #0284c7; }
 .legend-pill.code i { background: #059669; }
 .legend-pill.ui-polish i { background: #db2777; }
-.legend-pill.agent i { background: #7c3aed; }
 .legend-pill.live i { background: #10b981; }
 .legend-pill.parallel { border-style: dashed; }
 .legend-pill.resumed { border-color: var(--warn-border); color: var(--warn); }
 .legend-pill.active.browser { border-color: #38bdf8; background: color-mix(in srgb, #0284c7 16%, var(--surface)); color: #38bdf8; }
 .legend-pill.active.code { border-color: #34d399; background: color-mix(in srgb, #059669 16%, var(--surface)); color: #34d399; }
 .legend-pill.active.ui-polish { border-color: #f472b6; background: color-mix(in srgb, #db2777 16%, var(--surface)); color: #f472b6; }
-.legend-pill.active.agent { border-color: #a78bfa; background: color-mix(in srgb, #7c3aed 16%, var(--surface)); color: #a78bfa; }
 .legend-pill.active.parallel { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); border-style: solid; }
 .legend-pill.active.resumed { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
 .legend-pill.active.live { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
@@ -2141,12 +2069,10 @@ watch(() => props.open, (isOpen) => {
 .list-stage-btn.browser_agent.current { border-color: #0284c7; background: color-mix(in srgb, #0284c7 14%, var(--surface)); }
 .list-stage-btn.code_agent.current { border-color: #059669; background: color-mix(in srgb, #059669 14%, var(--surface)); }
 .list-stage-btn.ui_polish_agent.current { border-color: #db2777; background: color-mix(in srgb, #db2777 14%, var(--surface)); }
-.list-stage-btn.agent.current { border-color: #7c3aed; background: color-mix(in srgb, #7c3aed 14%, var(--surface)); }
 .list-stage-btn.same-session { border-style: dashed; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
 .list-stage-btn.browser_agent.same-session { border-color: #0284c7; background: color-mix(in srgb, #0284c7 8%, var(--surface)); }
 .list-stage-btn.code_agent.same-session { border-color: #059669; background: color-mix(in srgb, #059669 8%, var(--surface)); }
 .list-stage-btn.ui_polish_agent.same-session { border-color: #db2777; background: color-mix(in srgb, #db2777 8%, var(--surface)); }
-.list-stage-btn.agent.same-session { border-color: #7c3aed; background: color-mix(in srgb, #7c3aed 8%, var(--surface)); }
 .list-accent {
   position: absolute;
   top: 0;
@@ -2219,14 +2145,6 @@ watch(() => props.open, (isOpen) => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.list-nested {
-  margin-left: 14px;
-  padding-left: 8px;
-  border-left: 1.5px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
 }
 .list-empty {
   display: flex;

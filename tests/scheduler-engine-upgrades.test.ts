@@ -26,13 +26,6 @@ import {
   retainRemoteBashExecution,
   type BashJob,
 } from "../server/core/bash-jobs";
-import {
-  beginAgent,
-  finishAgent,
-  hasPendingAgents,
-  resetAgents,
-  runningAgents,
-} from "../server/core/spawn-agent";
 import { Tools } from "../server/core/tools";
 import { sleep } from "../server/core/util";
 
@@ -73,7 +66,6 @@ async function createFixture(
   scheduler = { globalSlots: 1, perEmployeeSlots: 1 },
 ) {
   resetBashJobs();
-  resetAgents();
   const cwd = await mkdtemp(join(tmpdir(), "vega-sched-up-"));
   const store = await Store.open(":memory:");
   const engine = await Engine.create(
@@ -84,8 +76,8 @@ async function createFixture(
   engine.employee.closed = true;
   await store.put("config", {
     scenes: {
-      lightweight: [{ model: "p/light", allowSpawn: true }],
-      coding: [{ model: "p/code", allowSpawn: true }],
+      lightweight: ["p/light"],
+      coding: ["p/code"],
     },
     provider: {
       p: {
@@ -103,7 +95,6 @@ async function createFixture(
     await engine.close();
     await store.close();
     resetBashJobs();
-    resetAgents();
     await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const makeEmployee = async (name: string, ownerId = "owner1", dir = cwd) => {
@@ -417,7 +408,7 @@ test("adaptive grace in waitForBackground shrinks to 250ms when oldest pending o
 // 3. Ref-Counted Multi-Directory Workspace Locks + Windows Shell Policy + Handoff Ordering
 // ---------------------------------------------------------------------------
 
-test("multi-directory workspace locks retain dir A when dir B is claimed, protect parent locks on agentChild exit, and allow Windows robocopy /L read-only probes", { timeout: 12000 }, async (t) => {
+test("multi-directory workspace locks retain dir A when dir B is claimed and allow Windows robocopy /L read-only probes", { timeout: 12000 }, async (t) => {
   const { engine, store, cwd, makeEmployee } = await createFixture(t, { globalSlots: 2, perEmployeeSlots: 2 });
   const emp = await makeEmployee("Lock Bot", "u1");
   const dirA = join(cwd, "dir-a");
@@ -434,28 +425,12 @@ test("multi-directory workspace locks retain dir A when dir B is claimed, protec
 
   const s1 = await store.newSession({ cwd: dirA, ownerId: "u1", employeeId: emp.employeeId, taskId: t1, scene: "coding" });
   const s2 = await store.newSession({ cwd: dirA, ownerId: "u1", employeeId: emp.employeeId, taskId: t2, scene: "coding" });
-  const childSession = await store.newSession({ cwd: dirB, ownerId: "u1", employeeId: emp.employeeId, taskId: t1, scene: "coding", agentChild: true });
 
   // Claim dirA then dirB for t1: dirA MUST remain locked!
   assert.equal(await emp.claimWorkspace(s1, true, dirA), true);
   assert.equal(await emp.claimWorkspace(s1, true, dirB), true);
   assert.equal(engine.employee.writers.size, 2, "both dirA and dirB must remain concurrently locked");
   assert.equal(await emp.claimWorkspace(s2, true, dirA), false, "t2 must be blocked on dirA even after t1 claimed dirB");
-
-  // Park t1 in backgroundWait: agentChild MUST still be allowed to claim a workspace lock without TaskNotRunningError!
-  await emp.update((s) => {
-    const task = emp.task(s, t1);
-    task.status = "deferred";
-    task.backgroundWait = { token: "bg-lock", session: s1.id };
-  });
-  const dirC = join(cwd, "dir-c");
-  await mkdir(dirC, { recursive: true });
-  assert.equal(await emp.claimWorkspace(childSession, true, dirC), true, "agentChild must be allowed to claim workspace while parent is parked in backgroundWait");
-  assert.equal(engine.employee.writers.size, 3);
-
-  // Releasing agentChild's holderToken must ONLY release dirC, never touching parent's dirA/dirB!
-  emp.releaseWorkspace(t1, false, `agent:${childSession.id}`);
-  assert.equal(engine.employee.writers.size, 2, "agentChild release must not drop parent locks on dirA and dirB");
 
   // Windows read-only probe check via Tools: robocopy /L and PowerShell backtick probe must NOT grab workspace locks!
   const winClientId = "11111111-1111-1111-1111-111111111111";
@@ -643,7 +618,7 @@ test("Yield Point 1 yields Control Slot at turn boundary under contention, prese
 });
 
 // ---------------------------------------------------------------------------
-// 5. Yield Point 2 — Adaptive Batch Yield, bash(background: true), bash_poll, _after, Race-Any + spawn_agent
+// 5. Yield Point 2 — Adaptive Batch Yield, bash(background: true), bash_poll, _after, Race-Any
 // ---------------------------------------------------------------------------
 
 test("Adaptive Batch Yield shrinks slow bash to ~1.5s once fast sibling settles, and _after skips when prerequisite backgrounds", { timeout: 15000 }, async (t) => {
@@ -734,65 +709,6 @@ test("bash(background: true) starts immediately as waitable auto-delivery job an
   assert.equal(guard.observe([{ name: "bash_poll", arguments: { job_id: job!.id, wait: 5 } }], [{ value: { running: true, output: "step 2" } }]), null);
   const verdict = guard.observe([{ name: "bash_poll", arguments: { job_id: job!.id, wait: 0 } }], [{ value: { running: true, output: "step 3" } }]);
   assert.ok(verdict && verdict.includes("bash_poll"), "loopGuard must catch 3 consecutive running bash_poll turns");
-});
-
-test("unified Race-Any multiplexes spawn_agent + bash, allows pure spawn_agent slot yield under contention, and eliminates silent spin", { timeout: 12000 }, async (t) => {
-  const { engine, store, makeEmployee, start } = await createFixture(t, { globalSlots: 1, perEmployeeSlots: 1 });
-  const emp = await makeEmployee("Spawn Yield Bot", "u1");
-  const parentId = (await emp.execute("", { action: "add", kind: "todo", text: "spawn parent" })).value.id as string;
-  const contenderId = (await emp.execute("", { action: "add", kind: "todo", text: "urgent contender" })).value.id as string;
-
-  let parentSession = "";
-  let spawned = false;
-  let contenderFinishedWhileParked = false;
-  const childPath = "/root/worker_one";
-  let slowJob: BashJob | undefined;
-
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
-    const tid = (await store.session(sessionId!)).taskId!;
-    if (tid === parentId) {
-      parentSession ||= sessionId!;
-      if (!spawned) {
-        spawned = true;
-        // Register BOTH an aged running spawn_agent AND a slower waitable bash job.
-        beginAgent(sessionId!, {
-          name: "worker_one",
-          sessionId: "child-stage-1",
-          path: childPath,
-          status: "running",
-          running: true,
-          cancelled: false,
-          startedAt: Date.now() - 20_000,
-        });
-        slowJob = createBashJob({
-          session: sessionId!,
-          waitable: true,
-          timeoutSecs: 120,
-          startedAt: Date.now() - 20_000,
-          kill: () => {},
-        });
-        return { role: "assistant", text: "waiting for spawn_agent + slow bash" };
-      }
-      if (messages.some((m) => m.text?.includes("worker_one_conclusion"))) {
-        if ((await emp.findTask(contenderId))?.status === "done") contenderFinishedWhileParked = true;
-        return finish(tid, messages);
-      }
-      return { role: "assistant", text: "still waiting" };
-    }
-    return finish(tid, messages);
-  };
-
-  await start();
-  // Parent yields its slot under contention while spawn_agent + bash are running; contender finishes!
-  await until(async () => (await emp.findTask(contenderId))?.status === "done" && !emp.busy.has(parentId), "contender must finish while spawn_agent parent is parked");
-  assert.equal((await emp.findTask(parentId))?.status, "deferred");
-
-  // Finish spawn_agent FIRST while slow bash is STILL running -> Race-Any delivers spawn_agent immediately without waiting for slow bash!
-  finishAgent(parentSession, childPath, "completed", "worker_one_conclusion", "child-stage-1");
-  await until(async () => (await emp.findTask(parentId))?.status === "done", "parent must wake from Race-Any spawn_agent completion and finish");
-  assert.equal(contenderFinishedWhileParked, true);
-  // On task_complete, the still-running slow bash job must have been automatically terminated!
-  assert.equal(slowJob!.cancelled, true, "task_complete must terminate leftover waitable bash jobs");
 });
 
 // ---------------------------------------------------------------------------
@@ -939,17 +855,15 @@ test("instant steer interrupts in-memory settleBackground / deliverPendingBash i
   completeBashJob(job, { output: "done", exitCode: 0 });
 });
 
-test("task_complete terminates detached bash jobs and spawn_agent children; clientInUse checks remote jobs; prompt/public-tools hygiene verified", { timeout: 12000 }, async (t) => {
-  const { engine, store, makeEmployee, start } = await createFixture(t, { globalSlots: 1, perEmployeeSlots: 1 });
+test("task_complete terminates detached and waitable bash jobs; clientInUse checks remote jobs; prompt/public-tools hygiene verified", { timeout: 12000 }, async (t) => {
+  const { engine, makeEmployee, start } = await createFixture(t, { globalSlots: 1, perEmployeeSlots: 1 });
   const emp = await makeEmployee("Cleanup Bot", "u1");
   const taskId = (await emp.execute("", { action: "add", kind: "todo", text: "cleanup test" })).value.id as string;
 
   let detachedKilled = false;
-  let agentAborted = false;
-  let workSessionId = "";
+  let waitableJob: BashJob | undefined;
 
   engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
-    workSessionId ||= sessionId!;
     if (!messages.some((m) => m.callId === taskId + "-plan")) {
       createBashJob({
         session: sessionId!,
@@ -957,16 +871,11 @@ test("task_complete terminates detached bash jobs and spawn_agent children; clie
         timeoutSecs: 300,
         kill: () => { detachedKilled = true; },
       });
-      const childAbort = new AbortController();
-      childAbort.signal.addEventListener("abort", () => { agentAborted = true; });
-      beginAgent(sessionId!, {
-        name: "orphan_child",
-        sessionId: "orphan-stage",
-        path: "/root/orphan_child",
-        status: "running",
-        running: true,
-        cancelled: false,
-        abort: childAbort,
+      waitableJob = createBashJob({
+        session: sessionId!,
+        waitable: true,
+        timeoutSecs: 300,
+        kill: () => {},
       });
       return verified(taskId);
     }
@@ -976,9 +885,7 @@ test("task_complete terminates detached bash jobs and spawn_agent children; clie
   await start();
   await until(async () => (await emp.findTask(taskId))?.status === "done", "task must complete");
   assert.equal(detachedKilled, true, "task_complete must kill detached bash jobs");
-  assert.equal(agentAborted, true, "task_complete must abort running spawn_agent children");
-  assert.equal(hasPendingAgents(workSessionId), false);
-  assert.equal(runningAgents(workSessionId).length, 0);
+  assert.equal(waitableJob!.cancelled, true, "task_complete must terminate leftover waitable bash jobs");
 
   // clientInUse checks hasActiveRemoteJobsForClient even for hybrid cloud sessions!
   const remoteJob = createBashJob({
@@ -1019,7 +926,7 @@ test("task_complete terminates detached bash jobs and spawn_agent children; clie
 });
 
 // ---------------------------------------------------------------------------
-// 8. Additional Edge-Case Coverage (Uncontended Quantum, 5xx Backoff, Pure Spawn Yield,
+// 8. Additional Edge-Case Coverage (Uncontended Quantum, 5xx Backoff,
 //    Remote Adaptive Batch Yield + bash_poll cliff removal, live.ready Resume Race, Engine.close)
 // ---------------------------------------------------------------------------
 
@@ -1077,53 +984,6 @@ test("Yield Point 4 yields Control Slot silently on 2 consecutive 5xx errors whi
   await emp.update((s) => { emp.task(s, flakyId).nextCheckAt = Date.now(); });
   await until(async () => (await emp.findTask(flakyId))?.status === "done", "flaky task resumes and completes");
   assert.equal(healthyFinishedFirst, true);
-});
-
-test("pure spawn_agent wait (with no bash job) yields Control Slot under contention and wakes on finishAgent", { timeout: 12000 }, async (t) => {
-  const { engine, store, makeEmployee, start } = await createFixture(t, { globalSlots: 1, perEmployeeSlots: 1 });
-  const emp = await makeEmployee("Pure Spawn Bot", "u1");
-  const parentId = (await emp.execute("", { action: "add", kind: "todo", text: "pure spawn task" })).value.id as string;
-  const contenderId = (await emp.execute("", { action: "add", kind: "todo", text: "contender task" })).value.id as string;
-
-  let parentSession = "";
-  let spawned = false;
-  let sawAgentDelivery = false;
-
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
-    const tid = (await store.session(sessionId!)).taskId!;
-    if (tid === parentId) {
-      parentSession ||= sessionId!;
-      if (!spawned) {
-        spawned = true;
-        beginAgent(sessionId!, {
-          name: "solo_child",
-          sessionId: "solo-child-stage",
-          path: "/root/solo_child",
-          status: "running",
-          running: true,
-          cancelled: false,
-          startedAt: Date.now() - 20_000,
-        });
-        return { role: "assistant", text: "waiting for solo child" };
-      }
-      if (messages.some((m) => m.text?.includes("solo_child_done"))) {
-        sawAgentDelivery = true;
-        return finish(tid, messages);
-      }
-      return { role: "assistant", text: "still waiting" };
-    }
-    return finish(tid, messages);
-  };
-
-  await start();
-  await until(
-    async () => (await emp.findTask(contenderId))?.status === "done" && (await emp.findTask(parentId))?.status === "deferred",
-    "pure spawn_agent parent must park and let contender finish",
-  );
-
-  finishAgent(parentSession, "/root/solo_child", "completed", "solo_child_done", "solo-child-stage");
-  await until(async () => (await emp.findTask(parentId))?.status === "done", "parent wakes and completes on finishAgent");
-  assert.equal(sawAgentDelivery, true);
 });
 
 test("bash_poll(wait: 5) on scheduled task hands off event-driven without 15s cliff, and remote adaptiveYield sends exec_yield_now on sibling settle", { timeout: 12000 }, async (t) => {

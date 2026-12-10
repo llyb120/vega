@@ -567,23 +567,27 @@ test("terminateTaskBackground aborts active child and grandchild sessions withou
 
   const root = await store.newSession({ title: "root", cwd: process.cwd(), scene: "lightweight" });
   const phaseChild = await store.phaseStage(root, "code_agent", "coding", "p/m", 1, "c1", "child phase");
-  const agentGrandchild = await store.agentStage(phaseChild, "nested-helper");
+  const browserChild = await store.phaseStage(root, "browser_agent", "computer", "p/m", 1, "c2", "browser phase");
+  const nestedGrandchild = await store.newSession({ title: "nested-stage", cwd: process.cwd(), stageSource: phaseChild.id });
   const unrelated = await store.newSession({ title: "unrelated", cwd: process.cwd() });
 
   const rootAc = new AbortController();
   const childAc = new AbortController();
+  const browserAc = new AbortController();
   const grandAc = new AbortController();
   const otherAc = new AbortController();
 
   engine.active.set(root.id, { control: rootAc, steer: [] });
   engine.active.set(phaseChild.id, { control: childAc, steer: [] });
-  engine.active.set(agentGrandchild.id, { control: grandAc, steer: [] });
+  engine.active.set(browserChild.id, { control: browserAc, steer: [] });
+  engine.active.set(nestedGrandchild.id, { control: grandAc, steer: [] });
   engine.active.set(unrelated.id, { control: otherAc, steer: [] });
 
   await engine.terminateTaskBackground([root.id]);
 
-  assert.equal(childAc.signal.aborted, true, "active direct child session must be aborted");
-  assert.equal(grandAc.signal.aborted, true, "active grandchild session must be aborted");
+  assert.equal(childAc.signal.aborted, true, "active direct phase child session must be aborted");
+  assert.equal(browserAc.signal.aborted, true, "active sibling phase child session must be aborted");
+  assert.equal(grandAc.signal.aborted, true, "active nested stageSource grandchild session must be aborted");
   assert.equal(rootAc.signal.aborted, false, "root session must not be self-aborted (safe for task_complete)");
   assert.equal(otherAc.signal.aborted, false, "unrelated active session must not be touched");
 });

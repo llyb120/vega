@@ -4,7 +4,7 @@ export type SceneKey = "lightweight" | "coding" | "computer" | "ui_polish";
 
 export type UserSceneMode = "inherit" | "override";
 
-export type SceneModelRow = string | { model: string; allowSpawn?: boolean };
+export type SceneModelRow = string | { model: string };
 
 export const OPAQUE_ADMIN_MODEL_LABEL = "管理员配置";
 export const OPAQUE_OTHER_USER_MODEL_LABEL = "个人配置";

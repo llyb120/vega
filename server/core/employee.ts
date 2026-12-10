@@ -1559,7 +1559,7 @@ export type EmployeeRuntime = {
   run: (session: string, text: string, signal?: AbortSignal, input?: Message["taskInput"], attach?: Pick<Message, "images" | "files">) => Promise<void | TaskSuspension>;
   cancel: (session: string) => void;
   isRunning: (session: string) => boolean;
-  /** Optional check for active background jobs or spawned subagents on task sessions. */
+  /** Optional check for active background jobs on task sessions. */
   hasActiveBackground?: (sessions: string[]) => boolean;
   /** Terminate active background jobs/agents and clear session runtime state on terminal transitions. */
   cleanupTaskBackground?: (sessions: string[]) => void | Promise<void>;
@@ -2640,10 +2640,10 @@ export class Employee {
     if (!session.taskId || session.readOnly) return true;
     const { key, container, tempDir } = await resolveWorkspaceLock(session, directory, opts?.endpoint);
     const effectiveHold = hold && !(opts?.transientIfContainer && (container || tempDir));
-    const holderToken = opts?.holderToken || (session.agentChild ? `agent:${session.id}` : session.phaseRole ? `phase:${session.id}` : `turn:${session.taskId}`);
+    const holderToken = opts?.holderToken || (session.phaseRole ? `phase:${session.id}` : `turn:${session.taskId}`);
     const task = await this.findTask(session.taskId);
     assert(task, "Task not found");
-    const allowedWhileParked = (!!session.agentChild || !!session.phaseRole) && !ended(task.status) && !!task.backgroundWait;
+    const allowedWhileParked = !!session.phaseRole && !ended(task.status) && !!task.backgroundWait;
     if (task.status !== "running" && !allowedWhileParked) throw new TaskNotRunningError(task.status);
     const writers = (this.root || this).writers;
     // Fast-path: if this running task already holds a covering persistent lease, skip conflict scan & state writes.
@@ -2680,7 +2680,7 @@ export class Employee {
       if (!conflicts.length) {
         const fresh = await this.findTask(task.id);
         assert(fresh, "Task not found");
-        const freshAllowedWhileParked = (!!session.agentChild || !!session.phaseRole) && !ended(fresh.status) && !!fresh.backgroundWait;
+        const freshAllowedWhileParked = !!session.phaseRole && !ended(fresh.status) && !!fresh.backgroundWait;
         if (fresh.status !== "running" && !freshAllowedWhileParked) throw new TaskNotRunningError(fresh.status);
       }
     }
@@ -2694,7 +2694,7 @@ export class Employee {
         holderKey: conflict.holderKey,
         container,
       });
-      // Do not overwrite parent's backgroundWait state when a background subagent/phase hits a conflict.
+      // Do not overwrite parent's backgroundWait state when a background phase hits a conflict.
       if (allowedWhileParked && task.status !== "running") return false;
       let notRunning: string | undefined;
       let parkedConflict = false;
@@ -2702,7 +2702,7 @@ export class Employee {
         task.id,
         (current) => {
           if (current.status !== "running") {
-            if ((!!session.agentChild || !!session.phaseRole) && !ended(current.status) && !!current.backgroundWait) {
+            if (!!session.phaseRole && !ended(current.status) && !!current.backgroundWait) {
               parkedConflict = true;
               return;
             }
@@ -2818,7 +2818,7 @@ export class Employee {
       }
       lease.holders?.delete(`turn:${taskId}`);
       if ((lease.holders?.size || 0) > 0 && !transientOnly) {
-        const hasChildHolder = [...(lease.holders || [])].some((h) => h.startsWith("agent:") || h.startsWith("phase:"));
+        const hasChildHolder = [...(lease.holders || [])].some((h) => h.startsWith("phase:"));
         if (hasChildHolder) continue;
       }
       if (lease.executions?.size || lease.until || lease.parkedForToken) { lease.release = true; continue; }

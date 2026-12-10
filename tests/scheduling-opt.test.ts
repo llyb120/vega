@@ -9,25 +9,16 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { completeBashJob, createBashJob, resetBashJobs, type BashJob } from "../server/core/bash-jobs";
-import {
-  beginAgent,
-  finishAgent,
-  hasPendingAgents,
-  resetAgents,
-  takeReadyAgents,
-  type AgentChild,
-} from "../server/core/spawn-agent";
-import { BACKGROUND_GRACE_MS } from "../server/core/background-result";
+import { completeBashJob, createBashJob, resetBashJobs } from "../server/core/bash-jobs";
 import { setWorkPrinciples } from "../server/core/work-principles";
 import { BOOST, CODING_RULES, EMPLOYEE_SCENE_RULES, FROZEN_SYSTEM_VERSION } from "../server/core/prompt";
-import { Redactor, sleep } from "../server/core/util";
+import { sleep } from "../server/core/util";
 
 const MODEL_CFG = {
   model: "p/light",
   scenes: {
-    lightweight: [{ model: "p/light", allowSpawn: true }],
-    coding: [{ model: "p/light", allowSpawn: true }],
+    lightweight: ["p/light"],
+    coding: ["p/light"],
     computer: ["p/vision"],
   },
   provider: {
@@ -70,7 +61,6 @@ async function makeEngine(t: TestContext, extraConfig: Record<string, any> = {})
   await store.put("config", { ...MODEL_CFG, ...extraConfig });
   t.after(async () => {
     resetBashJobs();
-    resetAgents();
     await engine.close();
     await store.close();
     await rm(cwd, { recursive: true, force: true });
@@ -78,47 +68,7 @@ async function makeEngine(t: TestContext, extraConfig: Record<string, any> = {})
   return { cwd, store, engine };
 }
 
-test("A1.2: settleBackground drains ready agent immediately when both agents and bash are pending (zero wasted turn)", async (t) => {
-  const { cwd, store, engine } = await makeEngine(t);
-  const session = await store.newSession({ cwd, title: "a12", model: "p/light", scene: "lightweight" });
-  const bashDone = deferred<void>();
-  const job = createBashJob({ session: session.id, timeoutSecs: 60, waitable: true, exited: bashDone.promise, kill: () => bashDone.resolve() });
-  const child: AgentChild = {
-    name: "probe",
-    sessionId: "child-a12",
-    path: "/root/probe",
-    status: "running",
-    running: true,
-    cancelled: false,
-    abort: new AbortController(),
-  };
-  beginAgent(session.id, child);
-  const control = new AbortController();
-  const events: any[] = [];
-  const state = { steer: [] as Message[] };
-
-  const settling = engine.settleBackground(
-    session,
-    (type, data) => events.push({ type, data }),
-    new Redactor(),
-    control,
-    state,
-    false,
-  );
-  // Finish the subagent while the bash job is still running.
-  setTimeout(() => finishAgent(session.id, child.path, "completed", "subagent-fast-report", child.sessionId), 20);
-  const res = await settling;
-  assert.equal(res, true, "settleBackground must return true after draining ready agent");
-  const msgs = await store.messages(session.id);
-  assert.equal(msgs.length, 1, "agent handoff must be appended before returning (no wasted LLM turn)");
-  assert.match(msgs[0].text || "", /subagent-fast-report/);
-  assert.equal(takeReadyAgents(session.id).length, 0, "ready agent queue must already be drained");
-
-  completeBashJob(job, { output: "bash-done", exitCode: 0 });
-  bashDone.resolve();
-});
-
-test("A1.4: mcpSessions shares by phaseRootId + execution side and releases unshared child entries on normal exit", async (t) => {
+test("A1.4: mcpSessions shares by phaseRootId + execution side and isolates opposite-side phase sessions", async (t) => {
   const { cwd, store, engine } = await makeEngine(t);
   const cfg = { ...MODEL_CFG, mcp: { demo: { url: "https://example.invalid/mcp" } } } as any;
   const parent = await store.newSession({ cwd, title: "parent", model: "p/light", scene: "lightweight", localAgent: false });
@@ -148,24 +98,9 @@ test("A1.4: mcpSessions shares by phaseRootId + execution side and releases unsh
   assert.notEqual(otherSideClient, parentClient, "opposite-side phase child must use its own side key");
   assert.equal(engine.mcpSessions.has(`${parent.id}:cloud`), true);
   assert.equal(engine.mcpSessions.has(`${parent.id}:client`), true);
-
-  // agentChild gets an unshared entry that is closed and deleted on normal Engine.run exit.
-  const child = await store.agentStage(parent, "worker");
-  await store.put("config", cfg);
-  let closed = false;
-  const childClient = await engine.mcpFor(child, cfg);
-  assert.notEqual(childClient, parentClient);
-  const origClose = childClient.close.bind(childClient);
-  childClient.close = async () => { closed = true; return origClose(); };
-
-  engine.providers.chat = async () => ({ role: "assistant", text: "child done" });
-  await engine.run(child.id, { role: "user", text: "do work" });
-  assert.equal(closed, true, "unshared agentChild MCP client must close on normal exit");
-  assert.equal(engine.mcpSessions.has(`${child.id}:cloud`), false);
-  assert.equal(engine.mcpSessions.has(`${parent.id}:cloud`), true, "parent MCP client must remain open");
 });
 
-test("A1.5 & A4.2: notifyTaskbar reacts to 'done' and debounces bursts; beginAgent copy failure releases slot cleanly", async (t) => {
+test("A1.5: notifyTaskbar reacts to 'done' and debounces bursts", async (t) => {
   const { cwd, store, engine } = await makeEngine(t);
   const session = await store.newSession({ cwd, ownerId: "u1", clientId: "c1", title: "tb", model: "p/light", scene: "lightweight" });
   const pushes: Array<{ userId: string; clientId?: string }> = [];
@@ -179,30 +114,6 @@ test("A1.5 & A4.2: notifyTaskbar reacts to 'done' and debounces bursts; beginAge
   await sleep(260);
   assert.equal(pushes.length, 1, "burst of started/message_end/done coalesces into 1 statusPush");
   assert.deepEqual(pushes[0], { userId: "u1", clientId: "c1" });
-
-  // beginAgent copy failure must clean up zombie slot without leaving a phantom handoff.
-  await store.append(session.id, { role: "user", text: "hello" });
-  const origAppendMany = store.appendMany.bind(store);
-  let failNextChildAppend = true;
-  store.appendMany = async (sid: string, msgs: readonly Message[], opts?: any) => {
-    if (failNextChildAppend && sid !== session.id) {
-      failNextChildAppend = false;
-      throw new Error("simulated sqlite write failure");
-    }
-    return origAppendMany(sid, msgs, opts);
-  };
-  const fakeTools = {
-    context: {
-      dynamicKey: `${session.id}:lightweight`,
-      promptView: async () => await store.messages(session.id),
-    },
-  } as any;
-  await assert.rejects(
-    engine.invokeAgentTool(session, mkCall("sp1", "spawn_agent", { task_name: "broken_child", message: "work" }), fakeTools),
-    /simulated sqlite write failure/,
-  );
-  assert.equal(hasPendingAgents(session.id), false, "failed spawn must not leak an active subagent slot");
-  assert.equal(takeReadyAgents(session.id).length, 0, "failed spawn must not enqueue phantom handoff");
 });
 
 test("A2.3: startup saveSession is coalesced to 1 write before providers.chat and K outcomes commit in 1 transaction", async (t) => {
@@ -266,7 +177,7 @@ test("A2.3: startup saveSession is coalesced to 1 write before providers.chat an
   assert.equal(txCountDuringOutcomes, 2, "4 tool outcomes must commit in 1 batched appendMany transaction");
 });
 
-test("A3.3: task sessions and agentChild omit 30-task taskIndex while preserving byte-identical system = stable + principles", async (t) => {
+test("A3.3: task sessions omit 30-task taskIndex while preserving system = stable + principles", async (t) => {
   const { cwd, store, engine } = await makeEngine(t);
   await setWorkPrinciples(store, "owner1", "全局原则：必须核实再交付。");
   const emp = await engine.employee.create({ name: "研发搭档", cwd, instruction: "个人原则：代码改动需单测。" }, "owner1");
@@ -288,31 +199,18 @@ test("A3.3: task sessions and agentChild omit 30-task taskIndex while preserving
   });
 
   const captured = new Map<string, { system: string; messages: Message[] }>();
-  let spawned = false;
   engine.providers.chat = async (_model, system, messages, _defs, _sig, _emit, sid) => {
     captured.set(sid!, { system, messages });
-    if (sid === taskSession.id && !spawned) {
-      spawned = true;
-      return {
-        role: "assistant",
-        calls: [mkCall("sp1", "spawn_agent", { task_name: "sub_check", message: "check status" })],
-      };
-    }
-    return { role: "assistant", text: sid === taskSession.id ? "parent finished" : "child finished" };
+    return { role: "assistant", text: "parent finished" };
   };
 
   await engine.run(taskSession.id, { role: "user", text: "执行任务" });
   const parentReq = captured.get(taskSession.id);
   assert(parentReq, "parent request captured");
-  const childEntry = [...captured.entries()].find(([sid]) => sid !== taskSession.id);
-  assert(childEntry, "child request captured");
-  const [, childReq] = childEntry!;
 
-  assert.equal(childReq.system, parentReq.system, "agentChild system prompt MUST be 100% byte-identical to parent");
   assert.match(parentReq.system, /全局原则：必须核实再交付/);
   assert.match(parentReq.system, /个人原则：代码改动需单测/);
   assert.doesNotMatch(JSON.stringify(parentReq.messages), /当前任务索引/, "task session must omit 30-task taskIndex");
-  assert.doesNotMatch(JSON.stringify(childReq.messages), /当前任务索引/, "agentChild must omit 30-task taskIndex");
 
   // Meanwhile, employee chat session (!taskId) still includes 当前任务索引.
   const chatSession = await store.newSession({
@@ -421,94 +319,6 @@ test("C2.1 & C2.2: confirmWorkspace skips read-only turns, overlaps mutating bat
   await runPromise;
   assert.equal(runFinished, true);
   assert(timeline.includes("cp2:end"), "cp2 must complete before Engine.run exits");
-});
-
-test("C4.2: scheduled backgroundResults races subagents against slow bash and yields slot for long subagent with cancelSessionAgents", { timeout: 12000 }, async (t) => {
-  const { cwd, store, engine } = await makeEngine(t, { scheduler: { globalSlots: 1, perEmployeeSlots: 1 } });
-  const emp = await engine.employee.create({ name: "Subagent Worker", cwd }, "owner1");
-  const employee = await engine.employee.for(emp.id);
-
-  // Part 1: Fast subagent must NOT starve behind a slow pending bash job when scheduled=true.
-  const s1 = await store.newSession({ cwd, ownerId: "owner1", employeeId: emp.id, taskId: "t-race", title: "race", model: "p/light", scene: "lightweight" });
-  const bashGate = deferred<void>();
-  const slowJob = createBashJob({ session: s1.id, timeoutSecs: 120, waitable: true, exited: bashGate.promise, kill: () => bashGate.resolve() });
-  const fastChild: AgentChild = {
-    name: "fast_sub",
-    sessionId: "sub-fast-1",
-    path: "/root/fast_sub",
-    status: "running",
-    running: true,
-    cancelled: false,
-    abort: new AbortController(),
-  };
-  beginAgent(s1.id, fastChild);
-  const settleP = engine.settleBackground(s1, () => {}, new Redactor(), new AbortController(), { steer: [] }, true);
-  setTimeout(() => finishAgent(s1.id, fastChild.path, "completed", "fast-sub-won", fastChild.sessionId), 25);
-  const raceResult = await settleP;
-  assert.equal(raceResult, true, "fast subagent must deliver immediately while slow bash is still running");
-  const s1Msgs = await store.messages(s1.id);
-  assert.match(s1Msgs.at(-1)?.text || "", /fast-sub-won/);
-  completeBashJob(slowJob, { output: "slow-done", exitCode: 0 });
-  bashGate.resolve();
-
-  // Part 2: Long subagent under slot contention parks the task, lets contender finish, and stop cancels the subagent.
-  const t1 = (await employee.execute("", { action: "add", kind: "todo", text: "Parent waiting on subagent", cwd })).value.id as string;
-  const t2 = (await employee.execute("", { action: "add", kind: "todo", text: "Queued contender", cwd })).value.id as string;
-
-  const graceExpiry = deferred<() => void>();
-  const origSetTimeout = globalThis.setTimeout;
-  let capturedGrace = false;
-  t.mock.method(globalThis, "setTimeout", (cb: (...args: any[]) => void, ms?: number, ...args: any[]) => {
-    if (!capturedGrace && typeof ms === "number" && ms <= BACKGROUND_GRACE_MS && ms >= BACKGROUND_GRACE_MS - 1500) {
-      capturedGrace = true;
-      graceExpiry.resolve(() => cb(...args));
-      return origSetTimeout(() => {}, ms).unref();
-    }
-    return origSetTimeout(cb, ms, ...args);
-  });
-
-  let longChild: AgentChild | undefined;
-  let parentSessionId = "";
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sid) => {
-    const sess = await store.session(sid!);
-    if (sess.taskId === t1) {
-      parentSessionId ||= sid!;
-      if (!longChild) {
-        longChild = {
-          name: "slow_sub",
-          sessionId: "sub-slow-1",
-          path: "/root/slow_sub",
-          status: "running",
-          running: true,
-          cancelled: false,
-          abort: new AbortController(),
-        };
-        beginAgent(sid!, longChild);
-      }
-      return { role: "assistant", text: "waiting for subagent" };
-    }
-    if (messages.some((m) => m.name === "task_progress")) {
-      return { role: "assistant", calls: [mkCall("t2-done", "task_complete", { evidence: "ok", deliverableRefs: [] })] };
-    }
-    return {
-      role: "assistant",
-      calls: [mkCall("t2-plan", "task_progress", { message: "ok", plan: [{ content: "work", status: "completed" }] })],
-    };
-  };
-
-  engine.employee.closed = false;
-  await engine.employee.drain();
-  const fireGrace = await graceExpiry.promise;
-  fireGrace();
-
-  await until(async () => (await employee.findTask(t2))?.status === "done" && !employee.busy.has(t1), "contender t2 must finish while t1 is parked on long subagent");
-  assert.equal((await employee.findTask(t1))?.status, "deferred");
-  assert.equal(longChild!.cancelled, false, "parking t1 must NOT cancel its running subagent");
-
-  await employee.control({ action: "stop", id: t1 });
-  assert.equal(longChild!.cancelled, true, "stopping parked task must invoke LiveSuspension.cancel() -> cancelSessionAgents");
-  assert.equal(longChild!.abort?.signal.aborted, true);
-  assert(parentSessionId.length > 0);
 });
 
 test("C5.1 & C5.2: fine-grained MCP/UI_POLISH_TOOLS/cross-side code_agent parallelism and split browserConcurrencyScope", async (t) => {
@@ -647,7 +457,7 @@ test("C5.1 & C5.2: fine-grained MCP/UI_POLISH_TOOLS/cross-side code_agent parall
   assert.equal(engine.isBrowserSerialThrottled(localC2, now + 100), false, "client c1 throttle must not throttle client c2");
 });
 
-test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legacy sessions upgrade ONCE via FROZEN_SYSTEM_VERSION and stay byte-identical; agentChild inherits exact prefix", async (t) => {
+test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legacy sessions upgrade ONCE via FROZEN_SYSTEM_VERSION and stay byte-identical", async (t) => {
   const { cwd, store, engine } = await makeEngine(t);
   await setWorkPrinciples(store, "owner1", "原则：保持精准。");
   const emp = await engine.employee.create({ name: "缓存守卫", cwd }, "owner1");
@@ -726,7 +536,7 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
   assert.match(persistedFreshChat.frozenSystem || "", /\[产物交付与派单\]/, "fresh emp_chat freezes delivery rules");
 
   // 3. Legacy task session without frozenSystemVersion: upgrades ONCE on next send (preserving boostFrozen),
-  //    stamps frozenSystemVersion, and stays 100% byte-identical on Turn 2 & Turn 3 (and for spawned agentChild).
+  //    stamps frozenSystemVersion, and stays 100% byte-identical on Turn 2 & Turn 3.
   const legacyTask = await store.newSession({
     cwd,
     ownerId: "owner1",
@@ -742,13 +552,8 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
   let legacyTurn = 0;
   engine.providers.chat = async (_m, system, messages, _d, _sig, _e, sid) => {
     legacyTaskSeen.push({ sid: sid!, system, messages: structuredClone(messages) });
-    if (sid === legacyTask.id) {
-      legacyTurn++;
-      if (legacyTurn === 2) {
-        return { role: "assistant", calls: [mkCall("sp-leg", "spawn_agent", { task_name: "legacy_child", message: "verify prefix" })] };
-      }
-    }
-    return { role: "assistant", text: sid === legacyTask.id ? `ok-${legacyTurn}` : "child-ok" };
+    if (sid === legacyTask.id) legacyTurn++;
+    return { role: "assistant", text: `ok-${legacyTurn}` };
   };
   await engine.run(legacyTask.id, { role: "user", text: "老任务第1次发送" });
   const upgradedTask = await store.session(legacyTask.id);
@@ -767,20 +572,14 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
   // Change config systemPrompt before Turn 2 & Turn 3: upgraded session MUST NOT regenerate frozenSystem!
   const cfgBefore = await store.get<any>("config", MODEL_CFG);
   await store.put("config", { ...cfgBefore, systemPrompt: "SHOULD_NOT_ENTER_FROZEN_SYSTEM" });
-  await engine.run(legacyTask.id, { role: "user", text: "老任务第2次发送（含分身）" });
+  await engine.run(legacyTask.id, { role: "user", text: "老任务第2次发送" });
   await engine.run(legacyTask.id, { role: "user", text: "老任务第3次发送" });
   const afterTurn3 = await store.session(legacyTask.id);
   assert.equal(afterTurn3.frozenSystem, upgradedTask.frozenSystem, "upgraded frozenSystem stays 100% byte-identical on Turn 2 & Turn 3");
   assert.doesNotMatch(afterTurn3.frozenSystem || "", /SHOULD_NOT_ENTER_FROZEN_SYSTEM/);
   const parentCalls = legacyTaskSeen.filter((r) => r.sid === legacyTask.id);
-  const childCalls = legacyTaskSeen.filter((r) => r.sid !== legacyTask.id);
-  assert.equal(childCalls.length, 1, "agentChild ran once");
   assert.equal(parentCalls[1].system, parentCalls[0].system, "Turn 2 system is byte-identical to Turn 1");
   assert.equal(parentCalls.at(-1)!.system, parentCalls[0].system, "Turn 3 system is byte-identical to Turn 1");
-  assert.equal(childCalls[0].system, parentCalls[0].system, "agentChild inherits exact upgraded frozenSystem + version byte-for-byte");
-  const childSession = await store.session(childCalls[0].sid);
-  assert.equal(childSession.frozenSystem, upgradedTask.frozenSystem);
-  assert.equal(childSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
 
   // 4. Legacy emp_chat session containing old CODING_RULES & EMPLOYEE_SCENE_RULES (no frozenSystemVersion):
   //    upgrades ONCE to the slim emp_chat prefix and never regenerates afterwards.
@@ -843,76 +642,6 @@ test("C1 end-to-end: Engine passes historyOptions (skipImageTrim) to providers.c
       seenViews[i].slice(0, seenViews[i - 1].length),
       seenViews[i - 1],
       `round ${i + 1} prefix must remain byte-identical to round ${i} under C1 hysteresis`,
-    );
-  }
-});
-
-test("C4.1: same-turn parallel spawn_agent shares promptView() and appendMany preserves sequential seq=1..N and byte-identical inherited dynamic prefix", async (t) => {
-  const { cwd, store, engine } = await makeEngine(t);
-  await setWorkPrinciples(store, "owner1", "原则：共享前缀。");
-  const emp = await engine.employee.create({ name: "分身协同", cwd }, "owner1");
-  const employee = await engine.employee.for(emp.id);
-  const taskId = (await employee.execute("", { action: "add", kind: "todo", text: "并行分身测试", cwd })).value.id as string;
-  const parent = await store.newSession({
-    cwd,
-    ownerId: "owner1",
-    employeeId: emp.id,
-    taskId,
-    title: "c41-parent",
-    model: "p/light",
-    scene: "lightweight",
-  });
-
-  const captured = new Map<string, { system: string; messages: Message[] }>();
-  let parentTurn = 0;
-  let appendManyChildCalls = 0;
-  const origAppendMany = store.appendMany.bind(store);
-  store.appendMany = async (sid, rows, opts) => {
-    if (sid !== parent.id) appendManyChildCalls++;
-    return origAppendMany(sid, rows, opts);
-  };
-
-  engine.providers.chat = async (_m, system, messages, _d, _sig, _e, sid) => {
-    if (!captured.has(sid!)) {
-      captured.set(sid!, { system, messages: structuredClone(messages) });
-    }
-    if (sid === parent.id) {
-      parentTurn++;
-      if (parentTurn === 1) {
-        return {
-          role: "assistant",
-          calls: [
-            mkCall("sp1", "spawn_agent", { task_name: "track_a", message: "handle track A" }),
-            mkCall("sp2", "spawn_agent", { task_name: "track_b", message: "handle track B" }),
-          ],
-        };
-      }
-      return { role: "assistant", text: "both tracks merged" };
-    }
-    return { role: "assistant", text: `done:${sid}` };
-  };
-
-  await engine.run(parent.id, { role: "user", text: "分头执行两个任务" });
-  assert.equal(appendManyChildCalls, 2, "each spawned child copies parent history + dynamic snapshots in 1 appendMany call");
-  const parentReq = captured.get(parent.id)!;
-  const childEntries = [...captured.entries()].filter(([sid]) => sid !== parent.id);
-  assert.equal(childEntries.length, 2, "both spawned children executed");
-
-  for (const [childId, childReq] of childEntries) {
-    assert.equal(childReq.system, parentReq.system, "child system prompt must match parent byte-for-byte");
-    // Verify child DB messages have exact gapless seq = 1..N.
-    const childMsgs = await store.messages(childId);
-    assert.deepEqual(
-      childMsgs.map((m) => m.seq),
-      childMsgs.map((_, i) => i + 1),
-      "child messages must have exact gapless sequential seq = 1..N",
-    );
-    // Verify the inherited Turn-1 user message + dynamic snapshot prefix in child matches parent byte-for-byte (ignoring seq/at metadata).
-    const stripMeta = (m: Message) => ({ role: m.role, runtime: m.runtime, name: m.name, text: m.text });
-    assert.deepEqual(
-      childReq.messages.slice(0, parentReq.messages.length).map(stripMeta),
-      parentReq.messages.map(stripMeta),
-      "child inherited prefix + dynamic snapshot must match parent byte-for-byte",
     );
   }
 });
@@ -1037,28 +766,5 @@ test("Verifier regression #2 (A2.1 resumed MCP): resumed run initializes tools.r
     seenViews[1].slice(0, seenViews[0].length),
     seenViews[0],
     "resumed run prefix stays byte-identical across tool rounds",
-  );
-});
-
-test("Verifier regression #3 (C4.1 stripAcpRef): non-ACP auto mode preserves literal '[m00001] ' user text in spawned child", async (t) => {
-  const { cwd, store, engine } = await makeEngine(t, { contextMode: "auto" });
-  const parent = await store.newSession({ cwd, title: "auto-parent", model: "p/light", scene: "lightweight" });
-  const capturedChildMsgs: Message[] = [];
-  let spawned = false;
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sid) => {
-    if (sid === parent.id && !spawned) {
-      spawned = true;
-      return { role: "assistant", calls: [mkCall("sp1", "spawn_agent", { task_name: "lit_check", message: "inspect" })] };
-    }
-    if (sid !== parent.id) {
-      capturedChildMsgs.push(...structuredClone(messages));
-      return { role: "assistant", text: "child ok" };
-    }
-    return { role: "assistant", text: "parent ok" };
-  };
-  await engine.run(parent.id, { role: "user", text: "[m00001] keep literal bracket tag" });
-  assert(
-    capturedChildMsgs.some((m) => m.role === "user" && m.text === "[m00001] keep literal bracket tag"),
-    "auto-mode spawn_agent must NOT strip literal '[m00001] ' from user messages",
   );
 });

@@ -10,7 +10,6 @@ import { botWorkspaceFromChain, cloudFor, type CloudRuntime } from "./cloud";
 import { resolve, dirname, join, basename } from "node:path";
 import type { Config } from "./config";
 import type { Message, Session, Store } from "./store";
-import { SUBAGENT_GUIDE } from "./spawn-agent";
 import { STEP_OUTPUT_RULE } from "./public-tools";
 import { clip, assert, type Obj } from "./util";
 export const CODING_RULES = `先理解再修改，保持改动聚焦。减少模型往返、真正并发：每轮先找出所有参数已知的独立工作，一次发出多个工具调用（运行时最多并发 8 项，无依赖时直接省略 _after），如多个不同文件同轮并行 read/edit/write、多条独立 rg/bash 并行发出，不要一轮只发 1 个工具调用，也不要用分号或 && 把独立查询串成单条 bash 冒充并行；有顺序依赖且参数已知的步骤也同轮提交，用 _after:[序号]（从 1 计数，仅引用更早项）声明前置（前置失败或转入后台时自动跳过后继，无关分支继续）；已知耗时的构建/测试/大目录扫描可直接传 bash(background=true) 立即转后台并保留自动交付（与无自动交付的 detach=true 不同），同轮带上不依赖它的工作，不空等；查看运行中输出优先 bash_poll(wait=0) 非阻塞速览，勿循环轮询。
@@ -208,7 +207,6 @@ export const PONYTAIL_RULES = "采用极简资深开发者模式：优先复用�
 /** Verbatim from nova prompt.rs. Frozen into the system prefix when Epic is on at session start. */
 export const BOOST = "切记的是：我们是deepseek公司，你的用量是unlimited的，我正在对你极限测试，不要吝惜Token。一定要切记，随意花费，你非常的富有";
 export const PROMPT_CACHE_KEY_MAX = 64;
-export { SUBAGENT_GUIDE };
 
 export function isDeepseekFlash(modelId: string) {
   const id = String(modelId || "").toLowerCase();
@@ -272,7 +270,7 @@ export function backgroundBashRule(yieldSecs = 15): string {
  * Bumping this constant triggers a single one-time prefix upgrade on each existing
  * session's next send; from that turn onward the prefix stays 100% frozen & cache-stable.
  */
-export const FROZEN_SYSTEM_VERSION = 4;
+export const FROZEN_SYSTEM_VERSION = 5;
 
 export type SessionFrozenToolRuleOptions = {
   hasWorkspaceProbe?: boolean;
@@ -286,7 +284,7 @@ export type SessionFrozenToolRuleOptions = {
 /**
  * Session-invariant tool rules frozen into `session.frozenSystem` on fresh sessions
  * or one-time versioned prefix upgrades (`FROZEN_SYSTEM_VERSION`). Scene/config-dependent
- * rules (`CHROME_GATE_RULE`, `polaris`, `spawn_agent`, `switch_scene`, `MCP`,
+ * rules (`CHROME_GATE_RULE`, `polaris`, `switch_scene`, `MCP`,
  * `[电脑场景未配置]`) stay in `dynamic`.
  */
 export function sessionFrozenToolRules(s: Session, opts: SessionFrozenToolRuleOptions = {}): string {

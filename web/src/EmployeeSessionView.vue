@@ -141,7 +141,7 @@ async function refresh() {
       sessionPath() + (initial ? "?limit=" + CHAT_PAGE_SIZE : "?after=" + last),
     );
     if (current !== version || request !== refreshVersion) return;
-    if (!result.session.taskId && !result.session.agentChild && !result.session.phaseRole && !(props.debug && (result.session.employeeId || result.session.groupId))) throw Error("这不是热心市民的会话");
+    if (!result.session.taskId && !result.session.phaseRole && !(props.debug && (result.session.employeeId || result.session.groupId))) throw Error("这不是热心市民的会话");
     if (!initial && Number.isSafeInteger(result.lastSeq) && result.lastSeq < last) {
       record.value = null;
       messages.value = [];
@@ -199,7 +199,7 @@ async function loadOlder() {
       sessionPath() + "?before=" + first + "&limit=" + CHAT_PAGE_SIZE,
     );
     if (request !== version || messages.value[0]?.seq !== first) return;
-    if (!result.session.taskId && !result.session.agentChild && !result.session.phaseRole && !(props.debug && (result.session.employeeId || result.session.groupId))) throw Error("这不是热心市民的会话");
+    if (!result.session.taskId && !result.session.phaseRole && !(props.debug && (result.session.employeeId || result.session.groupId))) throw Error("这不是热心市民的会话");
     const height = el?.scrollHeight ?? 0, top = el?.scrollTop ?? 0;
     messages.value = mergeMessages(result.messages || [], messages.value);
     hasMore.value = !!result.hasMore;
@@ -267,7 +267,7 @@ const stages = computed(() => {
   if (!rec?.session) return [];
   const current = rec.session;
   const parent = rec.parentSession;
-  const agents = rec.agentSessions || [];
+  const phases = rec.agentSessions || [];
   const callTaskById = new Map();
   const callTaskBySeq = new Map();
   for (const m of messages.value || []) {
@@ -285,7 +285,7 @@ const stages = computed(() => {
     }
   }
   const items = [];
-  const main = parent || (current.agentChild || current.phaseRole ? null : current);
+  const main = parent || (current.phaseRole ? null : current);
   if (main) {
     items.push({
       id: main.id,
@@ -295,53 +295,49 @@ const stages = computed(() => {
       executionTarget: main.executionTarget || (main.localAgent ? "client" : "cloud"),
       ...(main.clientName ? { clientName: main.clientName } : {}),
       phaseSeq: null,
-      parentId: null,
       status: main.id === current.id ? (running.value ? "running" : "idle") : main.status,
       updated: main.createdAt || main.updated || 0,
       current: main.id === current.id,
     });
   }
-  for (const agent of agents) {
-    if (items.some((item) => item.id === agent.id)) continue;
-    const role = agent.phaseRole || "agent";
-    const roleLabel = agent.phaseRole === "code_agent" ? "编码" : agent.phaseRole === "ui_polish_agent" ? "UI 精调" : "浏览器";
-    const label = agent.phaseRole ? `${roleLabel} #${agent.phaseSeq || ""}` : (agent.title || agent.agentName || "分身");
-    const taskSummary = agent.taskSummary
-      || (agent.phaseCallId ? callTaskById.get(agent.phaseCallId) : "")
-      || (agent.phaseRole && Number.isFinite(agent.phaseSeq) ? callTaskBySeq.get(`${role}:${agent.phaseSeq}`) : "")
+  for (const phase of phases) {
+    if (!phase.phaseRole || items.some((item) => item.id === phase.id)) continue;
+    const role = phase.phaseRole;
+    const roleLabel = role === "code_agent" ? "编码" : role === "ui_polish_agent" ? "UI 精调" : "浏览器";
+    const label = `${roleLabel} #${phase.phaseSeq || ""}`;
+    const taskSummary = phase.taskSummary
+      || (phase.phaseCallId ? callTaskById.get(phase.phaseCallId) : "")
+      || (Number.isFinite(phase.phaseSeq) ? callTaskBySeq.get(`${role}:${phase.phaseSeq}`) : "")
       || "";
-    const phaseRuns = Array.isArray(agent.phaseRuns) && agent.phaseRuns.length
-      ? agent.phaseRuns.map((run) => ({
+    const phaseRuns = Array.isArray(phase.phaseRuns) && phase.phaseRuns.length
+      ? phase.phaseRuns.map((run) => ({
           ...run,
           taskSummary: run.taskSummary
             || (run.callId ? callTaskById.get(run.callId) : "")
-            || (agent.phaseRole && Number.isFinite(run.seq) ? callTaskBySeq.get(`${role}:${run.seq}`) : "")
+            || (Number.isFinite(run.seq) ? callTaskBySeq.get(`${role}:${run.seq}`) : "")
             || "",
         }))
       : undefined;
     items.push({
-      id: agent.id,
+      id: phase.id,
       title: label,
-      fullTitle: agent.title || label,
+      fullTitle: phase.title || label,
       taskSummary,
-      resultSummary: agent.resultSummary || "",
-      phaseStatus: agent.phaseStatus || "",
-      executionTarget: agent.executionTarget || (agent.localAgent ? "client" : "cloud"),
-      ...(agent.clientName ? { clientName: agent.clientName } : {}),
+      resultSummary: phase.resultSummary || "",
+      phaseStatus: phase.phaseStatus || "",
+      executionTarget: phase.executionTarget || (phase.localAgent ? "client" : "cloud"),
+      ...(phase.clientName ? { clientName: phase.clientName } : {}),
       ...(phaseRuns ? { phaseRuns } : {}),
       kind: role,
-      phaseSeq: Number.isFinite(agent.phaseSeq) ? agent.phaseSeq : null,
-      parentId: agent.parentId || null,
-      status: agent.id === current.id ? (running.value ? "running" : agent.status) : agent.status,
-      updated: agent.updated || agent.createdAt || 0,
-      current: agent.id === current.id,
+      phaseSeq: Number.isFinite(phase.phaseSeq) ? phase.phaseSeq : null,
+      status: phase.id === current.id ? (running.value ? "running" : phase.status) : phase.status,
+      updated: phase.updated || phase.createdAt || 0,
+      current: phase.id === current.id,
     });
   }
-  if ((current.agentChild || current.phaseRole) && !items.some((item) => item.id === current.id)) {
+  if (current.phaseRole && !items.some((item) => item.id === current.id)) {
     const currentRoleLabel = current.phaseRole === "code_agent" ? "编码" : current.phaseRole === "ui_polish_agent" ? "UI 精调" : "浏览器";
-    const label = current.phaseRole
-      ? `${currentRoleLabel} #${current.phaseSeq || ""}`
-      : (current.title || current.agentName || "分身");
+    const label = `${currentRoleLabel} #${current.phaseSeq || ""}`;
     items.push({
       id: current.id,
       title: label,
@@ -350,9 +346,8 @@ const stages = computed(() => {
       executionTarget: current.localAgent ? "client" : "cloud",
       ...(current.clientName ? { clientName: current.clientName } : {}),
       ...(Array.isArray(current.phaseRuns) && current.phaseRuns.length ? { phaseRuns: current.phaseRuns } : {}),
-      kind: current.phaseRole || "agent",
+      kind: current.phaseRole,
       phaseSeq: Number.isFinite(current.phaseSeq) ? current.phaseSeq : null,
-      parentId: current.spawnParent || current.phaseParent || current.stageSource || null,
       status: running.value ? "running" : "idle",
       updated: current.createdAt || 0,
       current: true,
@@ -374,7 +369,7 @@ watch(() => props.model, async (model) => {
 onBeforeUnmount(() => { version++; });
 </script>
 <template>
-  <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : session?.agentChild ? '分身只读记录' : '只读执行记录')" :back="debug ? '调试会话' : '返回工作区'" @back="emit('back')">
+  <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="debug ? '调试会话' : '返回工作区'" @back="emit('back')">
     <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
     <button v-if="messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
     <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" title="仅显示失败/报错项" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>

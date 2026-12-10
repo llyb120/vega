@@ -637,24 +637,23 @@ test("Bug 1: settleBackground fast-path and non-scheduled path release transient
   assert.equal(await engine.settleBackground(sessionA, () => {}, redact, control, state, true), true);
   assert.equal(hasLock(taskA), false, "fast-path settleBackground must release transient lock");
 
-  // 2) Non-scheduled path (e.g., agentChild session): transient lock releases on completion.
-  const childSession = await store.newSession({
+  // 2) Non-scheduled path (e.g., direct / non-scheduled session): transient lock releases on completion.
+  const directSession = await store.newSession({
     cwd,
     employeeId: employee.employeeId,
     taskId: taskA,
     scene: "lightweight",
-    agentChild: true,
   });
-  assert.equal(await employee.claimWorkspace(childSession, false, cwd), true);
+  assert.equal(await employee.claimWorkspace(directSession, false, cwd), true);
   const ex2 = deferred<void>();
-  const j2 = createBashJob({ session: childSession.id, timeoutSecs: 60, waitable: true, exited: ex2.promise, kill() { ex2.resolve(); } });
-  const nonSched = engine.settleBackground(childSession, () => {}, redact, control, state, false);
+  const j2 = createBashJob({ session: directSession.id, timeoutSecs: 60, waitable: true, exited: ex2.promise, kill() { ex2.resolve(); } });
+  const nonSched = engine.settleBackground(directSession, () => {}, redact, control, state, false);
   await sleep(20);
   assert.equal(hasLock(taskA), true);
-  completeBashJob(j2, { output: "child bg done", exitCode: 0 });
+  completeBashJob(j2, { output: "direct bg done", exitCode: 0 });
   ex2.resolve();
   assert.equal(await nonSched, true);
-  assert.equal(hasLock(taskA), false, "non-scheduled settleBackground must release child's transient lock");
+  assert.equal(hasLock(taskA), false, "non-scheduled settleBackground must release transient lock");
 
   // 3) Persistent coding/write lock (hold=true) MUST be preserved by settleBackground.
   const codingSession = await store.newSession({ cwd, employeeId: employee.employeeId, taskId: taskA, scene: "coding" });

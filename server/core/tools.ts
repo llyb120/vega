@@ -122,7 +122,7 @@ import {
   templateBriefKey,
   upsertTaskBriefNote,
 } from "./phase-context";
-import { externalCoding, sceneAvailable, sceneModels, sceneAllowSpawn, maskedConfig, mergeSecrets, resolveContextMode } from "./config";
+import { externalCoding, sceneAvailable, sceneModels, maskedConfig, mergeSecrets, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { redactMessageForViewer } from "./user-config";
 import { omitPlaceholders } from "./tool-args";
@@ -156,13 +156,6 @@ import { collectStaticDirectory, type CollectedPreview } from "./previews";
 import { usageScope } from "./request-usage";
 
 const MARKDOWN_DELIVERABLE_EXT = /\.(?:md|markdown)$/i;
-const AGENT_CHILD_READONLY_ACTIONS = new Set([
-  "list",
-  "inspect",
-  "memory_search",
-  "vault_list",
-  "vault_get",
-]);
 
 function normalizeGatePath(raw: string, windows: boolean): string {
   const cleaned = raw.replaceAll("\\", "/").replace(/\/+$/, "");
@@ -407,7 +400,6 @@ import {
   killBashJobAsync,
   pollBash,
 } from "./bash-jobs";
-import { agentTools, isAgentTool } from "./spawn-agent";
 import { BACKGROUND_GRACE_MS, type BackgroundResult } from "./background-result";
 import { TaskNotRunningError } from "./employee";
 
@@ -525,7 +517,6 @@ export class Tools {
   yieldBackground = false;
   actorId?: string;
   batchCalls?: Call[];
-  batchOutcomes?: Outcome[];
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
   private vaultUsedInRun = false;
@@ -563,7 +554,6 @@ export class Tools {
   public get offersPhaseTools(): boolean {
     return (this.session.scene || "lightweight") === "lightweight"
       && !this.activePhaseRole
-      && !this.session.agentChild
       && !this.session.relayComputer
       && !(this.session.employeeId && !this.session.taskId)
       && !this.session.sceneStack?.length;
@@ -876,7 +866,7 @@ export class Tools {
       }
     }
     if (polarisRule) parts.push(polarisRule);
-    if (ctx.kind !== "chat" && !this.session.readOnly && !this.session.agentChild && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
+    if (ctx.kind !== "chat" && !this.session.readOnly && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
       parts.push("[电脑场景未配置] 设置里没有为 computer 场景选择模型，所以本会话无法进入电脑场景，不能派发浏览器阶段。需要网页/浏览器操作时如实说明“computer 场景未配置模型（需选择支持图片的模型，可与其他场景共用同一个）”，请用户到设置里补上（任务中用 task_ask_user）；这不是浏览器扩展连接问题，不要让用户重连扩展，也不要用 bash 或脚本绕行。");
     if (names.has("code_agent")) {
       const cli = externalCoding(this.config);
@@ -888,7 +878,7 @@ export class Tools {
       const mainTask = !!this.session.taskId && !isolatedComputer;
       const allowed = ["lightweight", "coding", "computer"].filter((scene) => {
         if (scene === this.session.scene || (this.session.scene !== "lightweight" && scene !== "lightweight")) return false;
-        if (!sceneAvailable(this.config, scene) || (scene === "coding" && externalCoding(this.config) && (this.session.readOnly || this.session.agentChild))) return false;
+        if (!sceneAvailable(this.config, scene) || (scene === "coding" && externalCoding(this.config) && this.session.readOnly)) return false;
         if (!mainTask && scene === "lightweight") return false;
         if (!mainTask && this.sceneStack.includes(scene)) return false;
         if (this.session.readOnly && scene === "computer") return false;
@@ -900,9 +890,6 @@ export class Tools {
     }
     if (ctx.kind === "normal" && names.has("employee_status")) parts.push(NORMAL_SESSION_EMPLOYEE_RULES);
     if (ctx.kind === "chat") parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
-    if (names.has("spawn_agent")) parts.push(!this.session.agentChild && sceneAllowSpawn(this.config, this.session.scene || "lightweight", model?.selection || this.session.model)
-      ? "[分身权限] 当前场景的所选模型允许分身；工具定义保持稳定，执行时仍会核对最新配置。"
-      : "[分身权限] 当前场景、模型或分身身份不允许派生；工具仅为缓存前缀稳定而保留，不要调用。切场景后按当时配置重新判断。");
     return parts.length ? "\n" + parts.join("\n") : "";
   }
   async definitions(_model?: Model): Promise<Tool[]> {
@@ -927,7 +914,6 @@ export class Tools {
       : undefined;
     const cacheKey = JSON.stringify([
       this.activePhaseRole || "",
-      !!this.session.agentChild,
       !!this.session.readOnly,
       this.session.employeeId || "",
       this.session.taskId || "",
@@ -941,9 +927,9 @@ export class Tools {
       ctx,
     ]);
     if (this.defsCache?.key === cacheKey) return this.defsCache.defs as Tool[];
-    const uiPolish = this.activePhaseRole === "ui_polish_agent" && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
-    const browserAgent = this.activePhaseRole === "browser_agent" && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
-    const browser = (this.session.scene === "computer" || uiPolish) && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
+    const uiPolish = this.activePhaseRole === "ui_polish_agent" && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
+    const browserAgent = this.activePhaseRole === "browser_agent" && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
+    const browser = (this.session.scene === "computer" || uiPolish) && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
     const defs: Tool[] = [
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
       ...(uiPolish
@@ -1252,8 +1238,6 @@ export class Tools {
     // 与 Nova 一样按用途拆成窄工具：窄 schema 才不会被模型随手塞进无关字段（旧单个 appuse 就因此整批退回）。
     if (this.session.localAgent && this.session.localPlatform === "windows" && !this.session.readOnly && !this.activePhaseRole)
       defs.push(...appuseTools());
-    // Listing is not authorization: keep the schema stable across scene/model policy changes.
-    if (!this.session.readOnly && !this.activePhaseRole) defs.push(...agentTools());
     if (this.offersPhaseTools) {
       let offeredPhase = false;
       const resumePhaseProp = {
@@ -1406,7 +1390,7 @@ export class Tools {
   /** Synchronous phase handoff. Use the resolved execution endpoint, not host credentials or a second model. */
   async runCodingCLI(cli: CodingCLI, handoff: string, endpoint?: ExecutionEndpoint): Promise<Outcome> {
     await this.engine.tokenBudget.assertCanInvoke();
-    assert(!this.session.readOnly && !this.session.agentChild && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
+    assert(!this.session.readOnly && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
     const resolved = endpoint || await this.resolveEndpoint();
     const agent = resolved.agent;
     const cloud = resolved.cloud;
@@ -2274,19 +2258,6 @@ export class Tools {
           : { jobId: result.jobId, output: result.text, exitCode: result.exitCode };
       return { value, text: formatBashText(value), error: result.status === "finished" && !!result.error };
     }
-    if (isAgentTool(call.name)) {
-      if (this.session.agentChild) {
-        const msg = `${call.name} 仅在主会话中可用；分身不能再派生分身`;
-        return { value: { error: msg }, text: msg, error: true };
-      }
-      if (this.session.scene === "computer") {
-        const msg = "电脑场景不能开启分身";
-        return { value: { error: msg }, text: msg, error: true };
-      }
-      assert(!this.session.readOnly && !(this.session.employeeId && !this.session.taskId)
-        && sceneAllowSpawn(await this.engine.config(this.session), this.session.scene || "lightweight", model.selection || this.session.model), "当前场景的所选模型未开放分身");
-      return { value: await this.engine.invokeAgentTool(this.session, call, this) };
-    }
     let compressArgs: Obj | undefined;
     if (call.name === "compress") {
       const summaries = (a.ranges || [a]).map((r: Obj) => ({
@@ -2563,12 +2534,6 @@ export class Tools {
   }
   private async employee(internal: Internal, tool = "", publicArgs: Obj = {}): Promise<Outcome> {
     const a = internal.args;
-    if (this.session.agentChild) {
-      assert(
-        AGENT_CHILD_READONLY_ACTIONS.has(String(a.action || "")),
-        "子代理会话（spawn_agent）仅允许只读查询任务状态、记忆或密码本，禁止修改任务状态、改期、等待或派发新任务；请将核查结果汇报父会话处理。",
-      );
-    }
     this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId ? await this.engine.store.lastMessage(this.session.id, "user") : undefined;
@@ -2895,7 +2860,6 @@ export class Tools {
   }
   /** Guard the driver as well as the tool list; never connect on behalf of another scene. */
   private assertBrowserScene(tool = "browser_*") {
-    if (this.session.agentChild) throw new Error("分身不能占用浏览器，也不能抢占父会话的 Chrome 会话；不要调用 browser_*。");
     if (this.session.scene === "computer" || this.session.scene === "ui_polish") return;
     const configured = sceneModels(this.config, "computer").length > 0;
     throw new Error(configured

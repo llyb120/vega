@@ -8,7 +8,6 @@ import sharp from "sharp";
 import {
   SCENE_KEYS,
   isVisionRequiredScene,
-  sceneAllowSpawn,
   sceneAvailable,
   uiPolishCandidateModels,
   uiPolishPrimaryModel,
@@ -568,20 +567,6 @@ test("ui_polish scene config: vision-only validation, no spawn, and explicit -> 
     /must support images/i,
   );
 
-  // Rejects allowSpawn in ui_polish
-  assert.throws(
-    () =>
-      validateConfig(
-        makeConfig({
-          lightweight: ["p1/text-only"],
-          coding: ["p1/text-only"],
-          computer: ["p1/vision-comp"],
-          ui_polish: [{ model: "p1/vision-ui", allowSpawn: true }],
-        }),
-      ),
-    /cannot enable/i,
-  );
-
   // Priority 1: explicit scenes.ui_polish wins
   const cfgExplicit = makeConfig({
     lightweight: ["p1/text-only"],
@@ -590,7 +575,6 @@ test("ui_polish scene config: vision-only validation, no spawn, and explicit -> 
     ui_polish: ["p1/vision-ui"],
   });
   validateConfig(cfgExplicit);
-  assert.equal(sceneAllowSpawn(cfgExplicit, "ui_polish"), false);
   assert.equal(uiPolishPrimaryModel(cfgExplicit), "p1/vision-ui");
   assert.equal(boundSceneModel(cfgExplicit, { scene: "ui_polish" }), "p1/vision-ui");
 
@@ -697,7 +681,7 @@ test("ui_polish_agent: prompt, dual evidence extraction, session-export tracker,
   assert.equal(expanded[1].title, "UI 精调 #3");
   assert.equal(expanded[2].title, "UI 精调 #6");
   assert.equal(filterStages(stages, { kind: "ui_polish_agent" }).length, 3); // root + 2 runs
-  assert.equal(filterStages(stages, { kind: "agent" }).length, 1); // root only; ui_polish_agent not misclassified as agent
+  assert.equal(filterStages(stages, { kind: "code_agent" }).length, 1); // root only; ui_polish_agent not misclassified as code_agent
 
   // SceneSettings.vue filters ui_polish to vision-only models and keeps it optional
   const sceneSettingsSrc = await readFile("web/src/SceneSettings.vue", "utf8");

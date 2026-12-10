@@ -245,13 +245,12 @@ test("stage flow tree adapts left-to-right vs top-to-bottom and groups concurren
     { id: "b29", title: "浏览器 #29", kind: "browser_agent", phaseSeq: 29, status: "idle", updated: 2000 },
     { id: "c29", title: "编码 #29", kind: "code_agent", phaseSeq: 29, status: "running", updated: 2001, current: true },
     { id: "b84", title: "浏览器 #84", kind: "browser_agent", phaseSeq: 84, status: "idle", updated: 3000 },
-    { id: "sub1", title: "子分身", kind: "agent", parentId: "b84", status: "idle", updated: 3001 },
   ];
 
   // Narrow width -> top-to-bottom vertical layout with side-by-side concurrent cards.
   const vert = layoutStageFlow(stages, { width: 320, height: 500, direction: "auto" });
   assert.equal(vert.direction, "vertical");
-  assert.equal(vert.nodes.length, 6);
+  assert.equal(vert.nodes.length, 5);
   assert.equal(vert.parallelGroups.length, 1);
   assert.equal(vert.parallelGroups[0].count, 2);
   assert.equal(vert.parallelGroups[0].seq, 29);
@@ -300,7 +299,7 @@ test("stage flow filtering, history folding, compact density, list view, and sta
       current: i === 40,
     });
   }
-  // Add a concurrent sibling on #930 (i = 15) and a nested sub-agent under s-39
+  // Add a concurrent sibling on #930 (i = 15)
   manyStages.push({
     id: "s-15-par",
     title: "浏览器 #930",
@@ -310,17 +309,8 @@ test("stage flow filtering, history folding, compact density, list view, and sta
     status: "idle",
     updated: 1_700_000_000_000 + 15 * 60_000 + 500,
   });
-  manyStages.push({
-    id: "sub-39",
-    title: "子分身校验",
-    taskSummary: "核对截图产物",
-    kind: "agent",
-    parentId: "s-39",
-    status: "idle",
-    updated: 1_700_000_000_000 + 39 * 60_000 + 500,
-  });
 
-  // 1) Real filtering by role, seq, keyword, parallel, running, and nested ancestor preservation
+  // 1) Real filtering by role, seq, keyword, parallel, and running
   const onlyCode = filterStages(manyStages, { kind: "code_agent" });
   assert(onlyCode.some((s: any) => s.id === "root"), "root stays anchored");
   assert(onlyCode.filter((s: any) => s.id !== "root").every((s: any) => s.kind === "code_agent"));
@@ -330,9 +320,6 @@ test("stage flow filtering, history folding, compact density, list view, and sta
 
   const byResult = filterStages(manyStages, { query: "接口超时" });
   assert.deepEqual(byResult.map((s: any) => s.id), ["root", "s-25"]);
-
-  const byNested = filterStages(manyStages, { query: "截图产物" });
-  assert.deepEqual(byNested.map((s: any) => s.id), ["root", "s-39", "sub-39"], "matching nested stage retains its parent chain");
 
   const parOnly = filterStages(manyStages, { onlyParallel: true });
   assert.deepEqual(parOnly.map((s: any) => s.id), ["root", "s-15", "s-15-par"]);

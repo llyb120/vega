@@ -15,7 +15,6 @@ const scenes = [
   ["computer", "浏览器操作"],
   ["ui_polish", "UI 视觉精调"],
 ];
-const visionOnlyScene = (key) => key === "computer" || key === "ui_polish";
 const optionalScene = (key) => key === "ui_polish";
 const variantName = (v) => (v === "niu-m" ? "Epic" : v);
 const adminSceneReady = computed(() => props.config?.adminSceneReady || {});
@@ -23,9 +22,9 @@ function isInheriting(key) {
   return !!props.personal && (reuseAdmin.value || sceneModes.value[key] !== "override");
 }
 function asRow(item) {
-  if (!item) return { model: "", allowSpawn: false };
-  if (typeof item === "string") return { model: item, allowSpawn: false };
-  return { model: item.model || "", allowSpawn: !!item.allowSpawn };
+  if (!item) return { model: "" };
+  if (typeof item === "string") return { model: item };
+  return { model: item.model || "" };
 }
 const entries = computed(
   () =>
@@ -103,7 +102,7 @@ function setSceneMode(key, mode) {
     reuseAdmin.value = false;
     sceneModes.value = { ...sceneModes.value, [key]: "override" };
     if (!choices.value[key].length && entries.value.length) {
-      choices.value[key] = [{ model: "", allowSpawn: false }];
+      choices.value[key] = [{ model: "" }];
     }
   } else {
     sceneModes.value = { ...sceneModes.value, [key]: "inherit" };
@@ -136,12 +135,6 @@ function setModel(key, n, model) {
   list[n] = { ...list[n], model };
   choices.value[key] = list;
 }
-function setAllowSpawn(key, n, allowSpawn) {
-  if (visionOnlyScene(key)) return;
-  const list = [...choices.value[key]];
-  list[n] = { ...list[n], allowSpawn: !!allowSpawn };
-  choices.value[key] = list;
-}
 async function save() {
   busy.value = true;
   try {
@@ -163,16 +156,11 @@ async function save() {
           {
             mode: sceneModes.value[key] === "override" ? "override" : "inherit",
             models: [
-              ...new Map(
+              ...new Set(
                 choices.value[key]
-                  .filter((row) => row.model)
-                  .map((row) => [
-                    row.model,
-                    visionOnlyScene(key) || !row.allowSpawn
-                      ? row.model
-                      : { model: row.model, allowSpawn: true },
-                  ]),
-              ).values(),
+                  .map((row) => row.model)
+                  .filter(Boolean),
+              ),
             ],
           },
         ]),
@@ -191,7 +179,7 @@ async function save() {
     next.scenes = Object.fromEntries(
       scenes.map(([key]) => [
         key,
-        [...new Map(choices.value[key].filter((row) => row.model).map((row) => [row.model, visionOnlyScene(key) || !row.allowSpawn ? row.model : { model: row.model, allowSpawn: true }])).values()],
+        [...new Set(choices.value[key].map((row) => row.model).filter(Boolean))],
       ]),
     );
     if (incomplete.value.length) {
@@ -269,8 +257,8 @@ async function save() {
         </header>
         <p v-if="key === 'lightweight'" class="hint">新任务与沟通会话从这里起步；留空则无法运行。</p>
         <p v-else-if="key === 'coding'" class="hint">实际进入编码工作时才升级；后续按需求继续编码或回到轻量，原任务历史不变。</p>
-        <p v-else-if="key === 'computer'" class="hint">仅显示支持图片的模型；留空则无法启动浏览器执行。电脑场景不能开启分身。</p>
-        <p v-else-if="key === 'ui_polish'" class="hint">可选：用于前端界面样式、布局与视觉调优/核验（仅显示支持图片的模型，不能开启分身）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>
+        <p v-else-if="key === 'computer'" class="hint">仅显示支持图片的模型；留空则无法启动浏览器执行。</p>
+        <p v-else-if="key === 'ui_polish'" class="hint">可选：用于前端界面样式、布局与视觉调优/核验（仅显示支持图片的模型）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>
 
         <template v-if="isInheriting(key)">
           <p v-if="adminSceneReady[key] === true" class="opaque-status ok">
@@ -307,7 +295,6 @@ async function save() {
                     <option v-for="m in matchingEntries(key, selection.query)" :key="m.id" :value="m.id">{{ m.name }}</option>
                   </select>
                 </div>
-                <label v-if="!visionOnlyScene(key)" class="spawn-toggle"><input type="checkbox" :checked="selection.allowSpawn" @change="setAllowSpawn(key, n, $event.target.checked)" />允许开启分身</label>
                 <span class="row-actions">
                   <button type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + label + '模型'" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
                   <button type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + label + '模型'" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>
@@ -315,7 +302,7 @@ async function save() {
                 </span>
               </li>
             </ol>
-            <button type="button" class="sm ghost add-model" @click="choices[key].push({ model: '', allowSpawn: false })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
+            <button type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
           </template>
         </template>
       </article>
@@ -354,12 +341,9 @@ async function save() {
 .row-actions .icon { color: var(--muted); }
 .flip { transform: rotate(180deg); }
 .add-model { justify-self: start; color: var(--accent-text); }
-.spawn-toggle { display: flex; align-items: center; gap: 4px; flex: none; color: var(--text-2); font-size: 12px; white-space: nowrap; }
-.spawn-toggle input { margin: 0; }
 @media (max-width: 767px) {
   .scene-item { padding: 12px; }
   .scene-row { flex-wrap: wrap; }
   .model-picker { flex-basis: calc(100% - 26px); }
-  .spawn-toggle { margin-left: 26px; }
 }
 </style>

@@ -6,6 +6,8 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
+import { Tools } from "../server/core/tools";
+import { resolveModel } from "../server/core/config";
 import { ProviderError } from "../server/core/provider";
 import type { Task } from "../server/core/employee";
 import { EMPLOYEE_DECISION_RULES } from "../server/core/prompt";
@@ -206,7 +208,7 @@ test("isolated browser and code phases return structured evidence without pollut
           return call("browser", "browser_agent", { task: "inspect existing evidence" });
         case 2:
           assert.equal(model.selection, "p/vision");
-          assert(!names.some(n => ["bash", "bash_poll", "write", "edit", "code_agent", "browser_agent", "switch_scene", "task_progress", "task_complete", "spawn_agent", "employee_task_create"].includes(n)), "browser_agent strictly drops bash and task lifecycle tools");
+          assert(!names.some(n => ["bash", "bash_poll", "write", "edit", "code_agent", "browser_agent", "switch_scene", "task_progress", "task_complete", "employee_task_create"].includes(n)), "browser_agent strictly drops bash and task lifecycle tools");
           assert(names.includes("browser_tabs") && names.includes("read") && names.includes("vault_get"));
           assert(!system.includes("首次执行先用task_progress"), "specialist does not inherit coordinator boilerplate");
           return call("nav", "browser_tabs", { action: "open", url: "https://cursor.com/pricing" });
@@ -229,7 +231,7 @@ test("isolated browser and code phases return structured evidence without pollut
         }
         case 5:
           assert.equal(model.selection, "p/code");
-          assert(!names.some(n => ["browser_tabs", "chrome_navigate", "code_agent", "browser_agent", "switch_scene", "task_progress", "task_complete", "spawn_agent", "employee_task_create"].includes(n)));
+          assert(!names.some(n => ["browser_tabs", "chrome_navigate", "code_agent", "browser_agent", "switch_scene", "task_progress", "task_complete", "employee_task_create"].includes(n)));
           assert(names.includes("read") && names.includes("edit") && names.includes("bash"));
           return { role: "assistant", text: "coding finding" };
         case 6: {
@@ -1551,6 +1553,31 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
     assert.equal(completedBrowsers, 5);
     assert.equal(peakBrowsers, 3, "same-batch browser_agent concurrency must overlap up to 3 without overloading a single Chrome");
     assert.deepEqual(noticesSeen, [true, true, true, true, true]);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});
+
+test("switch_scene.enum stays immutable mid-session across scene transitions", async () => {
+  const { store, engine } = await fixture();
+  try {
+    const cfg = await store.get<any>("config", {});
+    const model = resolveModel(cfg, "p/code");
+    const mid = await store.newSession({
+      title: "mid",
+      scene: "coding",
+      model: "p/code",
+      sceneEnumFrozen: ["lightweight", "coding", "computer"],
+    });
+    const midTools = await Tools.create(engine, mid, cfg, new AbortController().signal, () => {});
+    mid.scene = "computer";
+    mid.sceneStack = [{ scene: "coding" }];
+    const before = (await midTools.definitions(model)).find((t) => t.name === "switch_scene")!.parameters.properties.scene.enum;
+    mid.scene = "lightweight";
+    const after = (await midTools.definitions(model)).find((t) => t.name === "switch_scene")!.parameters.properties.scene.enum;
+    assert.deepEqual(before, ["lightweight", "coding", "computer"]);
+    assert.deepEqual(after, before, "switch_scene.enum must not change mid-session");
   } finally {
     await engine.close();
     await store.close();

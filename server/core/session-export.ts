@@ -408,10 +408,7 @@ export function createSessionExportStream(
       if (!(await writeChunk(raw, `,"agentPhases":${JSON.stringify(agentPhases)}`, isAborted))) return;
 
       if (!session.phaseRole) {
-        const parentId =
-          session.spawnParent ||
-          session.phaseParent ||
-          (session.agentChild ? session.stageSource : undefined);
+        const parentId = session.phaseParent;
         const rootId = parentId || key;
         const siblings = await store.sessionsByStageSource(rootId);
         if (isAborted()) return;

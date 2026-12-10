@@ -337,28 +337,17 @@ export async function unsealUserProviders(
   return copy;
 }
 
-function normalizeUserSceneModelRow(row: SceneModelRow | null | undefined, scene: SceneKey): SceneModelRow | undefined {
+function normalizeUserSceneModelRow(row: SceneModelRow | null | undefined, scene: SceneKey): string | undefined {
   if (row == null) return undefined;
-  assert(
-    !isVisionRequiredScene(scene) || typeof row !== "object" || !(row as any).allowSpawn,
-    scene === "computer" ? "电脑场景不能开启分身" : "UI 视觉精调场景不能开启分身",
-  );
   const sel = sceneModelSelection(row, scene);
   if (!sel) return undefined;
   const rawModel = sel.model;
-  let normalized: string;
-  if (isUserScopedSelection(rawModel)) {
-    normalized = rawModel;
-  } else {
-    const slashIdx = rawModel.indexOf("/");
-    assert(slashIdx > 0, `模型标识格式无效：${rawModel}`);
-    const prefix = rawModel.slice(0, slashIdx);
-    assert(!prefix.includes(":"), `个人自定义场景只能绑定你自己的个人模型：${rawModel}`);
-    normalized = `${USER_MODEL_PREFIX}${rawModel}`;
-  }
-  return sel.allowSpawn && !isVisionRequiredScene(scene)
-    ? { model: normalized, allowSpawn: true }
-    : normalized;
+  if (isUserScopedSelection(rawModel)) return rawModel;
+  const slashIdx = rawModel.indexOf("/");
+  assert(slashIdx > 0, `模型标识格式无效：${rawModel}`);
+  const prefix = rawModel.slice(0, slashIdx);
+  assert(!prefix.includes(":"), `个人自定义场景只能绑定你自己的个人模型：${rawModel}`);
+  return `${USER_MODEL_PREFIX}${rawModel}`;
 }
 
 export async function getUserConfig(store: Store, userId: string): Promise<UserConfig> {
@@ -456,13 +445,14 @@ export async function saveUserConfig(
     if (incoming === undefined) {
       const prevScene = previous.scenes?.[key];
       if (prevScene) {
-        // Prune rows pointing to deleted personal providers if providers changed.
-        const filtered = (prevScene.models || []).filter((row) => {
-          const sel = sceneModelSelection(row, key);
-          if (!sel) return false;
-          const pid = stripUserPrefix(sel.model).split("/")[0];
-          return Boolean(mergedProviders[pid]);
-        });
+        // Prune rows pointing to deleted personal providers if providers changed, and normalize legacy objects.
+        const filtered = (prevScene.models || [])
+          .map((row) => sceneModelSelection(row, key)?.model)
+          .filter((model): model is string => {
+            if (!model) return false;
+            const pid = stripUserPrefix(model).split("/")[0];
+            return Boolean(mergedProviders[pid]);
+          });
         const prunedToEmpty =
           prevScene.mode === "override" && (prevScene.models?.length || 0) > 0 && filtered.length === 0;
         nextScenes[key] = {
@@ -475,7 +465,7 @@ export async function saveUserConfig(
     if (Array.isArray(incoming)) {
       const models = incoming
         .map((row) => normalizeUserSceneModelRow(row, key))
-        .filter((row): row is SceneModelRow => row !== undefined);
+        .filter((row): row is string => row !== undefined);
       nextScenes[key] = {
         mode: models.length > 0 ? "override" : "inherit",
         models,
@@ -489,13 +479,12 @@ export async function saveUserConfig(
     );
     const rawList = Array.isArray(incoming.models) ? incoming.models : [];
     const seen = new Set<string>();
-    const models: SceneModelRow[] = [];
+    const models: string[] = [];
     for (const row of rawList) {
       const normalized = normalizeUserSceneModelRow(row, key);
       if (!normalized) continue;
-      const modelId = typeof normalized === "string" ? normalized : normalized.model;
-      if (seen.has(modelId)) continue;
-      seen.add(modelId);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
       models.push(normalized);
     }
     nextScenes[key] = { mode: incoming.mode, models };

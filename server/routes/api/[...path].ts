@@ -353,7 +353,7 @@ async function buildBootstrap(
   // Read botCreation AFTER ensureOwned settles so first-login auto-provisioned bots are reflected in used/canCreate.
   const botCreation = opts?.skipBotCreation ? undefined : await getBotCreationSnapshot(store, user);
   const sessions = rawSessions
-    .filter((s) => !s.taskId && !s.employeeId && !s.groupId && (s.ownerId === user.id || (isAdmin && !s.ownerId)))
+    .filter((s) => !s.taskId && !s.employeeId && !s.groupId && !(s as any).agentChild && (s.ownerId === user.id || (isAdmin && !s.ownerId)))
     .map((s) => redactSessionForViewer(slimSession(s), isAdmin, user.id));
   const runningEntries = (await Promise.all(activeKeys.map(async (key) => {
     const session = activeSessions.get(key);
@@ -410,10 +410,10 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   // Full session export (unpaginated): include isolated child phase transcripts alongside the coordinator transcript.
   const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
   const isBeforePage = query.has("before");
-  const isWorkSession = Boolean(session.taskId || session.employeeId || session.groupId || session.agentChild || session.phaseRole);
+  const isWorkSession = Boolean(session.taskId || session.employeeId || session.groupId || session.phaseRole);
   const needContext = query.get("context") === "1" || (fullExport || (!query.has("after") && !isBeforePage && !isWorkSession));
   const needFoldsAndFire = fullExport || (!isBeforePage && !isWorkSession);
-  const parentId = session.spawnParent || session.phaseParent || (session.agentChild || session.phaseRole ? session.stageSource : undefined);
+  const parentId = session.phaseParent || (session.phaseRole ? session.stageSource : undefined);
   const rootId = parentId || key;
   const [history, parent, siblings, brief, foldRows, fire, context] = await Promise.all([
     chatHistory(store, key, query),
@@ -427,7 +427,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
       : Promise.resolve(undefined),
   ]);
   const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));
-  const agentSessions = siblings.filter((item) => item.agentChild || item.phaseRole).map((item) => {
+  const agentSessions = siblings.filter((item) => item.phaseRole).map((item) => {
     const isActive = engine.active.has(item.id);
     const briefEntry = briefBySession.get(item.id);
     const taskSummary = item.phaseTask || briefEntry?.taskSummary || "";
@@ -437,7 +437,6 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     return {
       id: item.id,
       title: item.title,
-      agentName: item.agentName,
       phaseRole: item.phaseRole,
       phaseSeq: item.phaseSeq,
       phaseCallId: item.phaseCallId,
@@ -448,7 +447,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
       ...(taskSummary ? { taskSummary } : {}),
       ...(resultSummary ? { resultSummary } : {}),
       ...(briefEntry?.status && !isActive ? { phaseStatus: briefEntry.status } : {}),
-      parentId: item.spawnParent || item.phaseParent || item.stageSource,
+      parentId: item.phaseParent || item.stageSource,
       status: isActive ? "running" : "idle",
       running: isActive,
       updated: item.createdAt,
@@ -1612,7 +1611,7 @@ export default defineEventHandler(async (event) => {
         check(false, 404, "Private sessions cannot be shared");
 
       if (path.length === 2 && method === "GET")
-        return await sessionRecord(engine, session, getRequestURL(event).searchParams, !session.taskId && !session.agentChild && !session.phaseRole && auth.canWrite(user, session), user);
+        return await sessionRecord(engine, session, getRequestURL(event).searchParams, !session.taskId && !(session as any).agentChild && !session.phaseRole && auth.canWrite(user, session), user);
       if (path[2] === "delete" && path.length === 3 && method === "POST") {
         const family = await store.sessionFamily(key);
         assert(
@@ -1637,7 +1636,7 @@ export default defineEventHandler(async (event) => {
         return { ok: true };
       }
       if (["messages", "steer"].includes(path[2]) && method === "POST") {
-        assert(!session.agentChild && !session.phaseRole, "分身或阶段子记录只读，不能继续发消息");
+        assert(!(session as any).agentChild && !session.phaseRole, "阶段子记录只读，不能继续发消息");
         assert(!session.taskId, "Use employee controls to resume tasks");
         await engine.tokenBudget.assertCanInvoke();
         const message = await inputMessage(a, store, key, user.id);

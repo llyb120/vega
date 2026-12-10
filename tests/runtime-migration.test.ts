@@ -1,4 +1,4 @@
-import { test, afterEach } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store, type Message } from "../server/core/store";
 import { Engine } from "../server/core/engine";
@@ -10,12 +10,10 @@ import { Context, estimate } from "../server/core/context";
 import { attachDynamic } from "../server/core/prompt";
 import { ProviderError, bodyFor } from "../server/core/provider";
 import { resolveModel } from "../server/core/config";
-import { beginAgent, reserveAgent, resetAgents, takeReadyAgents, finishAgent, type AgentChild } from "../server/core/spawn-agent";
 
-afterEach(resetAgents);
 const config: any = {
   contextMode: "acp",
-  scenes: { lightweight: ["p/m"], coding: [{ model: "p/m", allowSpawn: true }], computer: ["p/m"] },
+  scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
   provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: {
     m: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } },
   } } },
@@ -29,28 +27,6 @@ async function fixture(t: any) {
   t.after(async () => { await engine.close(); await store.close(); });
   return { store, engine, session };
 }
-
-for (const cleanup of [false, true]) test(`parent ${cleanup ? "cleanup" : "provider"} failure cancels children and discards their late results`, async (t) => {
-  const { engine, session } = await fixture(t);
-  const child: AgentChild = { name: "probe", path: "/root/probe", sessionId: "child", status: "running", running: true, cancelled: false, abort: new AbortController() };
-  beginAgent(session.id, child);
-  engine.providers.chat = async () => {
-    if (!cleanup) throw new ProviderError("fixture failure", 400);
-    return { role: "assistant", text: "done" };
-  };
-  const release = engine.localBrowsers.release;
-  if (cleanup) {
-    // Avoid waiting for the deliberately unfinished child at the ordinary no-tool exit.
-    engine.settleBackground = async () => false;
-    engine.localBrowsers.release = async () => { engine.localBrowsers.release = release; throw Error("fixture cleanup failure"); };
-  }
-  await assert.rejects(engine.run(session.id, { role: "user", text: "inspect" }), /fixture/);
-  assert.equal(child.abort!.signal.aborted, true);
-  assert.equal(child.cancelled, true);
-  assert.throws(() => reserveAgent(session.id, "new", "must not start"), /调度已停止/);
-  finishAgent(session.id, child.path, "completed", "late");
-  assert.deepEqual(takeReadyAgents(session.id), []);
-});
 
 test("restart closes pending calls once and gives the model a turn marker, without changing user messages", async (t) => {
   const { store, engine, session } = await fixture(t);

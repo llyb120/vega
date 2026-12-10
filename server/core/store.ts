@@ -204,23 +204,17 @@ export type Session = {
   relayComputer?: boolean;
   /** Employee main task: scenes to return to (caller work in `resume`), kept across runs so a 429/stop/resume does not drop them. */
   sceneStack?: SceneFrame[];
-  /** Frozen OpenAI-compatible prompt cache key (parent's key is reused by 分身). */
+  /** Frozen OpenAI-compatible prompt cache key. */
   promptCacheKey?: string;
   /** Frozen stable system prefix for this session (including Epic BOOST if it was on at start). */
   frozenSystem?: string;
   /** Version stamp of `frozenSystem`; mismatch triggers a single one-time prefix upgrade. */
   frozenSystemVersion?: number;
   boostFrozen?: boolean;
-  /** Legacy schema flag; no longer grants permission (checked against the current scene). */
-  allowSpawnFrozen?: boolean;
   /** Persisted before a run; a restart can mark an interrupted turn even without pending tool calls. */
   turnInProgress?: boolean;
   /** Frozen switch_scene.enum for this session (configured scenes at start; not mutated mid-session). */
   sceneEnumFrozen?: string[];
-  /** Parent session id when this is a 分身 Stage. */
-  spawnParent?: string;
-  agentName?: string;
-  agentChild?: boolean;
   /** Parent session id when this is an isolated code_agent / browser_agent / ui_polish_agent phase session. */
   phaseParent?: string;
   phaseRole?: "code_agent" | "browser_agent" | "ui_polish_agent";
@@ -1733,38 +1727,6 @@ export class Store {
           model: inherit ? source.model : undefined,
           readOnly: source.readOnly,
         });
-  }
-  /** Read-only 分身 Stage for a parent session, including task/employee parents. Does not replace /stage. */
-  async agentStage(source: Session, name: string) {
-    return await this.newSession({
-      cwd: source.cwd,
-      title: `[分身] ${name}`,
-      stageSource: source.id,
-      spawnParent: source.id,
-      agentName: name,
-      agentChild: true,
-      ownerId: source.ownerId,
-      employeeId: source.employeeId,
-      taskId: source.taskId,
-      localAgent: source.localAgent,
-      localBrowser: source.localBrowser,
-      localPlatform: source.localPlatform,
-      clientId: source.clientId,
-      clientName: source.clientName,
-      browserClientId: source.browserClientId,
-      preferredClientId: source.preferredClientId,
-      executionCwds: source.executionCwds,
-      readerIds: source.readerIds,
-      model: source.model,
-      scene: source.scene,
-      promptCacheKey: source.promptCacheKey || source.id,
-      frozenSystem: source.frozenSystem,
-      frozenSystemVersion: source.frozenSystemVersion,
-      boostFrozen: source.boostFrozen,
-      allowSpawnFrozen: source.allowSpawnFrozen,
-      sceneEnumFrozen: source.sceneEnumFrozen,
-      readOnly: false,
-    });
   }
   /** Isolated specialist phase session (code_agent / browser_agent / ui_polish_agent), sharing task files, tabs and workspace lock with its coordinator. */
   async phaseStage(

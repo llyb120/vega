@@ -100,7 +100,7 @@ export type HandoffDeps = {
   employeeFor: (employeeId: string) => Promise<Employee>;
   agents: LocalAgents;
   isRunning: (session?: string) => boolean;
-  /** Optional check for active background bash jobs or spawned subagents on task sessions. */
+  /** Optional check for active background bash jobs on task sessions. */
   hasActiveBackground?: (sessions: string[]) => boolean;
   cloud: (ownerId: string) => CloudRuntime | undefined;
   browsers: { local: (session: Session) => Promise<Chrome>; cloud: (session: Session) => Promise<Chrome> };

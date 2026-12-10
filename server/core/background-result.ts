@@ -10,7 +10,7 @@ export type BackgroundResult = {
   acknowledge?(): void;
   /** Optional start timestamp (ms) of the oldest pending operation, used for adaptive grace under contention. */
   oldestStartedAt?: number;
-  /** Optional custom formatter when the result already carries its own delivery envelope (e.g. spawn_agent or coalesced multi-source batch). */
+  /** Optional custom formatter when the result already carries its own delivery envelope (e.g. coalesced multi-source batch). */
   format?(text?: string): string;
 };
 
@@ -34,7 +34,7 @@ export type TaskSuspension = Pick<BackgroundResult, "acknowledge" | "format"> & 
 };
 
 /**
- * Race-Any multiplexer across multiple BackgroundResult handles (e.g. bash + spawn_agent).
+ * Race-Any multiplexer across multiple BackgroundResult handles (e.g. background bash and custom sources).
  * Delivers whichever handle(s) finish first in a coalesced batch, and only acknowledges the
  * delivered winner(s) so still-running peers remain intact for subsequent turns.
  */

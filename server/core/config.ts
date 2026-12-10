@@ -55,8 +55,8 @@ export const DEFAULT_PHASE_BUDGET: Readonly<ResolvedPhaseBudget> = Object.freeze
   minStallMilestoneRate: 0.15,
   cacheReadWeight: 0.1,
 });
-export type SceneModelRow = string | { model: string; allowSpawn?: boolean };
-export type SceneModelSelection = { model: string; allowSpawn: boolean };
+export type SceneModelRow = string | { model: string };
+export type SceneModelSelection = { model: string };
 export type Config = {
   model: string;
   provider: Record<string, Obj>;
@@ -317,13 +317,12 @@ export function isDeepseekFlash(modelId: string) {
 export function variantLabel(variant: string) {
   return variant === "niu-m" ? "Epic" : variant;
 }
-/** Normalize a scene row from the legacy string or { model, allowSpawn? } shape. */
-export function sceneModelSelection(row: SceneModelRow | null | undefined, scene?: string): SceneModelSelection | undefined {
+/** Normalize a scene row from a model string or legacy { model } object shape. */
+export function sceneModelSelection(row: SceneModelRow | null | undefined, _scene?: string): SceneModelSelection | undefined {
   if (row == null) return;
   const model = typeof row === "string" ? row.trim() : String((row as any).model || "").trim();
   if (!model) return;
-  const allowSpawn = !isVisionRequiredScene(scene || "") && typeof row === "object" && !!(row as any).allowSpawn;
-  return { model, allowSpawn };
+  return { model };
 }
 export function sceneModelRows(config: Config | { scenes?: Record<string, SceneModelRow[]> } | null | undefined, scene: string): SceneModelSelection[] {
   const ids = config?.scenes?.[scene];
@@ -377,12 +376,6 @@ export function sceneAvailable(config: Config, scene: string) {
     return !!uiPolishPrimaryModel(config) || !!sceneModels(config, "ui_polish").length || !!sceneModels(config, "computer").length;
   }
   return (scene === "coding" && !!externalCoding(config)) || !!sceneModels(config, scene).length;
-}
-export function sceneAllowSpawn(config: Config, scene: string, selection?: string) {
-  if (isVisionRequiredScene(scene)) return false;
-  const rows = sceneModelRows(config, scene);
-  const row = selection ? rows.find((item) => item.model === selection) : rows[0];
-  return !!row?.allowSpawn;
 }
 export function requireSceneModel(config: Config, scene: string): string {
   const id = sceneModels(config, scene)[0];
@@ -507,10 +500,6 @@ export function validateConfig(c: Config) {
       "Invalid scene",
     );
     for (const row of models) {
-      assert(
-        !isVisionRequiredScene(scene) || typeof row !== "object" || !row || !(row as any).allowSpawn,
-        scene === "computer" ? "Computer scene cannot enable 分身" : "UI polish scene cannot enable 分身",
-      );
       const selection = sceneModelSelection(row, scene);
       if (!selection) continue;
       const m = resolveModel(c, selection.model);

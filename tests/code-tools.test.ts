@@ -32,17 +32,6 @@ import { sessionFrozenToolRules } from "../server/core/prompt";
 import { Context, formatContextToolText } from "../server/core/context";
 import { RepetitionGuard } from "../server/core/provider";
 import { completeBashJob, createBashJob, resetBashJobs, takeFinishedBashAll } from "../server/core/bash-jobs";
-import {
-  agentPath,
-  beginAgent,
-  cancelSessionAgents,
-  finishAgent,
-  interruptAgent,
-  reserveAgent,
-  resetAgents,
-  resumeSessionAgents,
-  takeReadyAgents,
-} from "../server/core/spawn-agent";
 import { buildCodeCheckpointLedger, extractPhaseEvidence, specialistSystemPrompt } from "../server/core/agent-phase";
 import { CODING_RULES, EMPLOYEE_MEMORY_RULES } from "../server/core/prompt";
 import { timelineOf, processLiveLines, toolKind, toolCaption, groupToolSteps } from "../web/src/conversation.js";
@@ -539,28 +528,7 @@ test("Polaris sanitizer preserves strings, strips comments/trailing commas, retr
   }
 });
 
-test("spawn-agent finishAgent guards against stale child identity and agent-phase parses plain-text bash receipts", () => {
-  resetAgents();
-  try {
-    const parent = "p-race";
-    reserveAgent(parent, "worker", "first");
-    beginAgent(parent, { name: "worker", sessionId: "s-old", path: agentPath("worker"), status: "running", running: true, cancelled: false });
-    // Stale sessionId cannot finish or evict the active child
-    finishAgent(parent, agentPath("worker"), "completed", "stale", "s-other");
-    assert.equal(takeReadyAgents(parent).length, 0);
-
-    // Invalid target prefix like /rootworker is rejected cleanly
-    assert.throws(() => interruptAgent(parent, "/rootworker"), /无效的分身名称/);
-
-    // Cancel marks running child discarded so resuming does not leak its stale completion
-    cancelSessionAgents(parent);
-    resumeSessionAgents(parent);
-    finishAgent(parent, agentPath("worker"), "interrupted", "late", "s-old");
-    assert.equal(takeReadyAgents(parent).length, 0);
-  } finally {
-    resetAgents();
-  }
-
+test("agent-phase extracts evidence and checkpoint ledger from plain-text bash receipts", () => {
   // agent-phase extracts evidence and checkpoint ledger from plain-text bash/edit messages
   const stageMessages: any[] = [
     {

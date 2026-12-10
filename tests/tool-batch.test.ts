@@ -9,7 +9,7 @@ import type { Call } from "../server/core/store";
 // batch 只用到 session/signal/execute 和 this.emit：用最小替身覆盖调度，不建整个 Engine。
 const call = (id: string, name: string, args: Record<string, any> = {}): Call => ({ id, name, arguments: args });
 function run(calls: Call[], execute: (call: Call) => Promise<any>, cwd = process.cwd(), onSettled?: any) {
-  const engine = { emit: () => {} } as any;
+  const engine = { emit: () => {}, releaseTransientWorkspaceIfIdle: async () => {} } as any;
   const tools = { session: { id: "s", cwd, localAgent: true }, signal: new AbortController().signal, execute } as any;
   return Engine.prototype.batch.call(engine, tools, calls, {} as any, new Set(calls.map((c) => c.name)), onSettled) as Promise<any[]>;
 }
@@ -42,7 +42,7 @@ test("a delayed dependency cannot overbook a slot handed to an existing waiter",
   assert(!results.some(result => result.error));
 });
 
-test("screen resources stay ordered and UI/MCP/agent outcomes cannot authorize automatic dependents", async () => {
+test("screen resources stay ordered and UI/MCP outcomes cannot authorize automatic dependents", async () => {
   const order: string[] = [];
   await run([call("web", "browser_act"), call("desktop", "appuse_act")], async c => {
     order.push(c.id + ":start");
@@ -50,7 +50,7 @@ test("screen resources stay ordered and UI/MCP/agent outcomes cannot authorize a
     order.push(c.id + ":end"); return { value: {} };
   });
   assert.deepEqual(order, ["web:start", "web:end", "desktop:start", "desktop:end"]);
-  for (const name of ["browser_view", "appuse_view", "spawn_agent", "mcp"]) {
+  for (const name of ["browser_view", "appuse_view", "mcp"]) {
     let inputs = 0;
     const outcomes = await run([call("observe", name), call("write", "write", { path: "x", _after: [1] })], async () => { inputs++; return { value: {} }; });
     assert.equal(inputs, 1);
@@ -117,7 +117,7 @@ test("cancellation and a suspended call run nothing further", async () => {
     signal: aborted.signal,
     execute: async () => (executed++, { value: {} }),
   } as any;
-  const out = await Engine.prototype.batch.call({ emit: () => {} } as any, tools, [call("a", "read", { path: "x" })], {} as any, new Set(["read"]));
+  const out = await Engine.prototype.batch.call({ emit: () => {}, releaseTransientWorkspaceIfIdle: async () => {} } as any, tools, [call("a", "read", { path: "x" })], {} as any, new Set(["read"]));
   assert.equal(executed, 0);
   assert.equal(out[0].error, true);
 
@@ -127,7 +127,7 @@ test("cancellation and a suspended call run nothing further", async () => {
   assert.match(stop[1].value.error, /suspended/);
 });
 
-test("distinct new files, remote localAgent files, bash_poll jobs, and spawn_agent tasks run in parallel while same-target calls stay ordered", async () => {
+test("distinct new files, remote localAgent files, and bash_poll jobs run in parallel while same-target calls stay ordered", async () => {
   const dir = await mkdtemp(join(tmpdir(), "vega-batch-par-"));
   try {
     // 1. Server-side creation of two distinct brand-new files in the same directory runs in parallel.
@@ -135,7 +135,7 @@ test("distinct new files, remote localAgent files, bash_poll jobs, and spawn_age
     const serverTools = (exec: (call: Call) => Promise<any>) =>
       ({ session: { id: "s", cwd: dir, localAgent: false }, signal: new AbortController().signal, execute: exec }) as any;
     await Engine.prototype.batch.call(
-      { emit: () => {} } as any,
+      { emit: () => {}, releaseTransientWorkspaceIfIdle: async () => {} } as any,
       serverTools(async () => {
         peak = Math.max(peak, ++active);
         await new Promise((yes) => setTimeout(yes, 15));
@@ -154,7 +154,7 @@ test("distinct new files, remote localAgent files, bash_poll jobs, and spawn_age
     // 2. Creating the exact same brand-new file twice stays strictly ordered.
     const sameNewOrder: string[] = [];
     await Engine.prototype.batch.call(
-      { emit: () => {} } as any,
+      { emit: () => {}, releaseTransientWorkspaceIfIdle: async () => {} } as any,
       serverTools(async (c) => {
         sameNewOrder.push(c.id + ":start");
         await new Promise((yes) => setTimeout(yes, 10));
@@ -222,7 +222,7 @@ test("distinct new files, remote localAgent files, bash_poll jobs, and spawn_age
 
 test("polaris/read/task_progress run in parallel and emit tool_parallel while staying ordered with mutations", async () => {
   const events: any[] = [];
-  const engine = { emit: (e: any) => events.push(e) } as any;
+  const engine = { emit: (e: any) => events.push(e), releaseTransientWorkspaceIfIdle: async () => {} } as any;
   let active = 0;
   let peak = 0;
   const tools = {
@@ -264,7 +264,7 @@ test("polaris/read/task_progress run in parallel and emit tool_parallel while st
     },
   } as any;
   await Engine.prototype.batch.call(
-    { emit: () => {} } as any,
+    { emit: () => {}, releaseTransientWorkspaceIfIdle: async () => {} } as any,
     orderedTools,
     [
       call("e1", "edit", { path: "/repo/a.ts", edits: [] }),

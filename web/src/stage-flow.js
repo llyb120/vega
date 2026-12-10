@@ -4,7 +4,6 @@
  *   `"horizontal"` (LR), and `"vertical"` (TB).
  * - Represents concurrent stages (sharing the same `phaseSeq`) as explicit fork/merge parallel groups
  *   (side-by-side in TB mode, stacked vertically in LR mode) with dashed group bounds.
- * - Nests child sub-agents underneath their parent stage.
  * - Supports real stage filtering/search, compact density, and collapsible historical wave buckets
  *   so large sessions with dozens/hundreds of stages stay easy to navigate without endless scrolling.
  */
@@ -40,7 +39,6 @@ const ROLE_SEARCH_LABELS = {
   browser_agent: "浏览器",
   code_agent: "编码",
   ui_polish_agent: "UI 精调",
-  agent: "分身",
 };
 
 function isRunning(stage) {
@@ -48,14 +46,14 @@ function isRunning(stage) {
 }
 
 function stageKind(stage) {
-  return stage?.kind || stage?.phaseRole || "agent";
+  return stage?.kind || stage?.phaseRole || "";
 }
 
 function shortTitle(stage) {
   const raw = String(stage.title || "").trim();
   const kind = stageKind(stage);
   if (kind === "main") return raw || "主控会话";
-  return raw || (kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : kind === "ui_polish_agent" ? "UI 精调" : "分身");
+  return raw || ROLE_SEARCH_LABELS[kind] || "阶段";
 }
 
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -74,7 +72,7 @@ export function stageSummaryText(stage, rootTitle = "") {
   const full = String(stage?.fullTitle || stage?.title || "").replace(/\s+/g, " ").trim();
   const cleaned = full.replace(/^\[(?:浏览器|编码|UI\s*精调)阶段\]\s*/, "").trim();
   if (!cleaned) return "";
-  if (/^(?:浏览器|编码|UI\s*精调|分身)(?:阶段)?(?:\s*#?\d+)?$/.test(cleaned)) return "";
+  if (/^(?:浏览器|编码|UI\s*精调)(?:阶段)?(?:\s*#?\d+)?$/.test(cleaned)) return "";
   if (rootTitle && cleaned === String(rootTitle).replace(/\s+/g, " ").trim()) return "";
   return cleaned;
 }
@@ -163,7 +161,7 @@ export function expandPhaseRuns(rawStages, opts = {}) {
     const isSessionCurrent = Boolean(s.current);
     const isSessionRunning = isRunning(s);
     const kind = stageKind(s);
-    const rolePrefix = kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : kind === "ui_polish_agent" ? "UI 精调" : "分身";
+    const rolePrefix = ROLE_SEARCH_LABELS[kind] || "阶段";
     const runIds = runs.map((_, idx) => (idx === 0 ? sessionId : `${sessionId}::run:${idx}`));
     const hasExplicitSelected = isSessionCurrent && selectedRunId && runIds.includes(selectedRunId);
 
@@ -211,7 +209,7 @@ export function expandPhaseRuns(rawStages, opts = {}) {
 
 /**
  * Filter stages by role kind, running state, parallel wave membership, resume lineage, and text/#seq query.
- * Always keeps the root (`main`) stage and ancestor chains of matched nested sub-agents.
+ * Always keeps the root (`main`) stage.
  * @param {Array<object>} rawStages
  * @param {{ kind?: string, query?: string, onlyParallel?: boolean, onlyRunning?: boolean, onlyResumed?: boolean }} [criteria]
  */
@@ -226,9 +224,8 @@ export function filterStages(rawStages, criteria = {}) {
   if (!kind && !query && !onlyParallel && !onlyRunning && !onlyResumed) return list;
 
   const root = list.find((s) => stageKind(s) === "main") || list[0];
-  const byId = new Map(list.map((s) => [s.id, s]));
 
-  // Detect parallel phaseSeqs among top-level (non-nested) children
+  // Detect parallel phaseSeqs among phase stages
   const seqCounts = new Map();
   const resumedSessionIds = new Set();
   for (const s of list) {
@@ -236,7 +233,6 @@ export function filterStages(rawStages, criteria = {}) {
     if (s.resumed || (Number.isFinite(s.runCount) && s.runCount > 1)) {
       resumedSessionIds.add(s.sessionId || s.id);
     }
-    if (s.parentId && s.parentId !== root.id && byId.has(s.parentId)) continue;
     if (Number.isFinite(s.phaseSeq)) {
       seqCounts.set(s.phaseSeq, (seqCounts.get(s.phaseSeq) || 0) + 1);
     }
@@ -248,13 +244,7 @@ export function filterStages(rawStages, criteria = {}) {
 
   const matchesStage = (s) => {
     const k = stageKind(s);
-    if (kind) {
-      if (kind === "agent") {
-        if (k === "main" || k === "browser_agent" || k === "code_agent" || k === "ui_polish_agent") return false;
-      } else if (k !== kind) {
-        return false;
-      }
-    }
+    if (kind && k !== kind) return false;
     if (onlyRunning && !isRunning(s)) return false;
     if (onlyParallel) {
       if (!Number.isFinite(s.phaseSeq) || !parallelSeqs.has(s.phaseSeq)) return false;
@@ -273,7 +263,7 @@ export function filterStages(rawStages, criteria = {}) {
         s.fullTitle,
         s.taskSummary,
         s.resultSummary,
-        ROLE_SEARCH_LABELS[k] || ROLE_SEARCH_LABELS.agent,
+        ROLE_SEARCH_LABELS[k] || "",
         seqStr ? `#${seqStr}` : "",
         seqStr,
         s.resumed ? "续做 resume" : "",
@@ -288,20 +278,7 @@ export function filterStages(rawStages, criteria = {}) {
     return true;
   };
 
-  const keptIds = new Set([root.id]);
-  for (const s of list) {
-    if (s.id === root.id) continue;
-    if (!matchesStage(s)) continue;
-    let cur = s;
-    const guard = new Set();
-    while (cur && !guard.has(cur.id)) {
-      guard.add(cur.id);
-      keptIds.add(cur.id);
-      cur = cur.parentId ? byId.get(cur.parentId) : null;
-    }
-  }
-
-  return list.filter((s) => keptIds.has(s.id));
+  return list.filter((s) => s.id === root.id || matchesStage(s));
 }
 
 function buildWaves(rawStages) {
@@ -329,23 +306,10 @@ function buildWaves(rawStages) {
 
   const rootStage = stages.find((s) => s.kind === "main") || stages[0];
   const children = stages.filter((s) => s.id !== rootStage.id);
-  const childIds = new Set(children.map((s) => s.id));
-
-  const nestedByParent = new Map();
-  const topChildren = [];
-  for (const child of children) {
-    if (child.parentId && child.parentId !== rootStage.id && childIds.has(child.parentId)) {
-      if (!nestedByParent.has(child.parentId)) nestedByParent.set(child.parentId, []);
-      nestedByParent.get(child.parentId).push(child);
-    } else {
-      topChildren.push(child);
-    }
-  }
-  topChildren.sort(orderCompare);
-  for (const list of nestedByParent.values()) list.sort(orderCompare);
+  children.sort(orderCompare);
 
   const waves = [];
-  for (const item of topChildren) {
+  for (const item of children) {
     const seq = Number.isFinite(item.phaseSeq) ? item.phaseSeq : null;
     const prev = waves.at(-1);
     if (seq !== null && prev && prev.seq === seq) {
@@ -356,42 +320,31 @@ function buildWaves(rawStages) {
   }
 
   const currentId = stages.find((s) => s.current)?.id || rootStage.id;
-  const containsCurrent = (item) =>
-    item.id === currentId || (nestedByParent.get(item.id) || []).some(containsCurrent);
-  const containsRunning = (item) =>
-    item.running || (nestedByParent.get(item.id) || []).some(containsRunning);
+  const isCurrent = (item) => item.id === currentId;
+  const isItemRunning = (item) => item.running;
 
   let activeWaveIndex = -1;
   for (let wi = 0; wi < waves.length; wi++) {
-    if (waves[wi].items.some(containsCurrent)) {
+    if (waves[wi].items.some(isCurrent)) {
       activeWaveIndex = wi;
       break;
     }
   }
 
-  return { stages, rootStage, nestedByParent, waves, currentId, activeWaveIndex, containsCurrent, containsRunning };
+  return { stages, rootStage, waves, currentId, activeWaveIndex, isCurrent, isItemRunning };
 }
 
-function countNestedStages(item, nestedByParent) {
-  const children = nestedByParent.get(item.id) || [];
-  let total = 1;
-  for (const c of children) total += countNestedStages(c, nestedByParent);
-  return total;
-}
-
-function collectKinds(item, nestedByParent, tally) {
+function collectKinds(item, tally) {
   if (item.kind === "browser_agent") tally.browser_agent++;
   else if (item.kind === "code_agent") tally.code_agent++;
   else if (item.kind === "ui_polish_agent") tally.ui_polish_agent++;
-  else if (item.kind !== "main") tally.agent++;
-  for (const c of nestedByParent.get(item.id) || []) collectKinds(c, nestedByParent, tally);
 }
 
 /**
  * Partition waves into expanded waves and collapsible historical chunks when `collapseHistory` is enabled.
  */
 function foldHistoricalWaves(built, opts) {
-  const { waves, activeWaveIndex, nestedByParent, containsRunning } = built;
+  const { waves, activeWaveIndex, isItemRunning } = built;
   const collapseHistory = Boolean(opts.collapseHistory);
   const keepTail = Math.max(2, Number(opts.keepTail) || DEFAULT_KEEP_TAIL);
   const chunkSize = Math.max(5, Number(opts.chunkSize) || DEFAULT_FOLD_CHUNK);
@@ -402,7 +355,7 @@ function foldHistoricalWaves(built, opts) {
   // Determine which wave indices can be folded (outside tail, not running, not adjacent to current wave)
   const foldableFlags = waves.map((wave, wi) => {
     if (wi >= waves.length - keepTail) return false;
-    if (wave.items.some(containsRunning)) return false;
+    if (wave.items.some(isItemRunning)) return false;
     if (activeWaveIndex >= 0 && Math.abs(wi - activeWaveIndex) <= 1) return false;
     return true;
   });
@@ -470,12 +423,12 @@ function foldHistoricalWaves(built, opts) {
       let timeStart = 0;
       let timeEnd = 0;
       let parallelWaves = 0;
-      const kinds = { browser_agent: 0, code_agent: 0, ui_polish_agent: 0, agent: 0 };
+      const kinds = { browser_agent: 0, code_agent: 0, ui_polish_agent: 0 };
       for (const w of slice) {
         if (w.items.length > 1) parallelWaves++;
         for (const item of w.items) {
-          stageCount += countNestedStages(item, nestedByParent);
-          collectKinds(item, nestedByParent, kinds);
+          stageCount += 1;
+          collectKinds(item, kinds);
           if (Number.isFinite(item.phaseSeq)) {
             if (seqStart === null || item.phaseSeq < seqStart) seqStart = item.phaseSeq;
             if (seqEnd === null || item.phaseSeq > seqEnd) seqEnd = item.phaseSeq;
@@ -516,20 +469,19 @@ function foldHistoricalWaves(built, opts) {
 }
 
 /**
- * Structured wave list for compact directory/list view (mirrors flow wave grouping, nesting & optional history folding).
+ * Structured wave list for compact directory/list view (mirrors flow wave grouping & optional history folding).
  * @param {Array<object>} rawStages
  * @param {{ newestFirst?: boolean, collapseHistory?: boolean, keepTail?: number, chunkSize?: number, expandedChunks?: Set<string> | string[] }} [opts]
  */
 export function buildStageList(rawStages, opts = {}) {
   const built = buildWaves(rawStages);
   if (!built) return { root: null, waves: [], foldableWaveCount: 0, collapsedStageCount: 0 };
-  const { rootStage, nestedByParent, containsCurrent, containsRunning } = built;
+  const { rootStage, isCurrent, isItemRunning } = built;
   const { entries, foldableWaveCount, collapsedStageCount } = foldHistoricalWaves(built, opts);
 
-  const attachChildren = (item) => ({
+  const toListItem = (item) => ({
     ...item,
     summary: stageSummaryText(item, rootStage.fullTitle),
-    children: (nestedByParent.get(item.id) || []).map(attachChildren),
   });
 
   const listWaves = entries.map((entry) => {
@@ -540,14 +492,14 @@ export function buildStageList(rawStages, opts = {}) {
       };
     }
     const { wave, origIndex } = entry;
-    const items = wave.items.map(attachChildren);
+    const items = wave.items.map(toListItem);
     return {
       collapsed: false,
       key: `wave-${wave.seq ?? origIndex}-${items[0]?.id || origIndex}`,
       seq: wave.seq,
       parallel: items.length > 1,
-      running: wave.items.some(containsRunning),
-      hasCurrent: wave.items.some(containsCurrent),
+      running: wave.items.some(isItemRunning),
+      hasCurrent: wave.items.some(isCurrent),
       items,
     };
   });
@@ -580,7 +532,7 @@ function resumeFields(item) {
 }
 
 function layoutVertical(built, viewportWidth, opts = {}) {
-  const { rootStage, nestedByParent, currentId, activeWaveIndex, containsCurrent } = built;
+  const { rootStage, currentId, activeWaveIndex, isCurrent } = built;
   const { entries, foldableWaveCount, collapsedStageCount, collapsedChunks } = foldHistoricalWaves(built, opts);
 
   const compact = Boolean(opts.compact);
@@ -588,7 +540,6 @@ function layoutVertical(built, viewportWidth, opts = {}) {
   const rootH = compact ? COMPACT_ROOT_H : ROOT_H;
   const waveGap = compact ? COMPACT_WAVE_GAP : WAVE_GAP;
   const mergeDrop = compact ? COMPACT_MERGE_DROP : MERGE_DROP;
-  const nestedGap = compact ? 6 : 10;
 
   const nodes = [];
   const edges = [];
@@ -624,55 +575,6 @@ function layoutVertical(built, viewportWidth, opts = {}) {
   let cursorY = rootNode.y + rootNode.h + waveGap;
   let lastSpineY = rootNode.y + rootNode.h;
   let maxX = rootNode.x + rootNode.w + PAD_X;
-
-  const placeNested = (parentNode, list, depth) => {
-    for (const child of list) {
-      const indent = Math.min(depth, 2) * 18;
-      const x = Math.min(parentNode.x + indent + 16, contentLeft + 36);
-      const w = Math.max(140, viewportWidth - x - PAD_X);
-      const y = cursorY;
-      const node = {
-        id: child.id,
-        stage: child,
-        kind: child.kind,
-        label: child.label,
-        fullTitle: child.fullTitle,
-        summary: stageSummaryText(child, rootStage.fullTitle),
-        seq: Number.isFinite(child.phaseSeq) ? child.phaseSeq : null,
-        running: child.running,
-        current: child.current,
-        ...resumeFields(child),
-        x,
-        y,
-        w,
-        h: Math.max(32, nodeH - 4),
-        depth,
-        parallel: false,
-      };
-      nodes.push(node);
-      nodeById.set(node.id, node);
-      maxX = Math.max(maxX, node.x + node.w + PAD_X);
-
-      const fromX = parentNode.x + 14;
-      const fromY = parentNode.y + parentNode.h;
-      const toX = node.x;
-      const toY = node.y + node.h / 2;
-      edges.push({
-        kind: child.kind,
-        type: "nested",
-        active: node.current || parentNode.current,
-        running: node.running,
-        from: { x: fromX, y: fromY },
-        c1: { x: fromX, y: toY },
-        c2: { x: fromX + (toX - fromX) * 0.55, y: toY },
-        to: { x: toX, y: toY },
-      });
-
-      cursorY += node.h + nestedGap;
-      const grandChildren = nestedByParent.get(child.id);
-      if (grandChildren?.length) placeNested(node, grandChildren, depth + 1);
-    }
-  };
 
   for (let ei = 0; ei < entries.length; ei++) {
     const entry = entries[ei];
@@ -794,7 +696,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
       edges.push({
         kind: item.kind,
         type: "branch",
-        active: containsCurrent(item),
+        active: isCurrent(item),
         running: node.running,
         from: { x: SPINE_X, y: Math.max(lastSpineY, midY - 12) },
         c1: { x: SPINE_X, y: midY },
@@ -814,13 +716,6 @@ function layoutVertical(built, viewportWidth, opts = {}) {
 
       lastSpineY = midY;
       cursorY = node.y + node.h + waveGap;
-
-      const sub = nestedByParent.get(item.id);
-      if (sub?.length) {
-        cursorY -= Math.max(0, waveGap - nestedGap);
-        placeNested(node, sub, 2);
-        cursorY += Math.max(0, waveGap - nestedGap);
-      }
     } else {
       const forkY = cursorY - 2;
       edges.push({
@@ -887,7 +782,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
         edges.push({
           kind: item.kind,
           type: "fork",
-          active: containsCurrent(item),
+          active: isCurrent(item),
           running: node.running,
           from: { x: SPINE_X, y: forkY },
           c1: { x: SPINE_X + (toX - SPINE_X) * 0.48, y: forkY },
@@ -907,7 +802,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
         count: wave.items.length,
         seq: wave.seq,
         running: waveHasRunning,
-        active: wave.items.some(containsCurrent),
+        active: wave.items.some(isCurrent),
       });
 
       const mergeY = groupBottom + mergeDrop;
@@ -949,11 +844,6 @@ function layoutVertical(built, viewportWidth, opts = {}) {
 
       lastSpineY = mergeY;
       cursorY = mergeY + waveGap;
-
-      for (const node of placedInWave) {
-        const sub = nestedByParent.get(node.id);
-        if (sub?.length) placeNested(node, sub, 2);
-      }
     }
   }
 
@@ -974,7 +864,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
 }
 
 function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
-  const { rootStage, nestedByParent, currentId, activeWaveIndex, containsCurrent } = built;
+  const { rootStage, currentId, activeWaveIndex, isCurrent } = built;
   const { entries, foldableWaveCount, collapsedStageCount, collapsedChunks } = foldHistoricalWaves(built, opts);
   const compact = Boolean(opts.compact);
   const hNodeW = compact ? 142 : H_NODE_W;
@@ -1131,46 +1021,6 @@ function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
 
       cursorX = node.x + node.w;
       maxY = Math.max(maxY, node.y + node.h + PAD_Y);
-
-      // Nested sub-agents drop below the parent card cleanly
-      const sub = nestedByParent.get(item.id);
-      if (sub?.length) {
-        let subY = node.y + node.h + 14;
-        for (const child of sub) {
-          const cNode = {
-            id: child.id,
-            stage: child,
-            kind: child.kind,
-            label: child.label,
-            fullTitle: child.fullTitle,
-            summary: stageSummaryText(child, rootStage.fullTitle),
-            seq: Number.isFinite(child.phaseSeq) ? child.phaseSeq : null,
-            running: child.running,
-            current: child.current,
-            ...resumeFields(child),
-            x: node.x + 12,
-            y: subY,
-            w: hNodeW - 12,
-            h: H_NODE_H - 4,
-            depth: 2,
-            parallel: false,
-          };
-          nodes.push(cNode);
-          nodeById.set(cNode.id, cNode);
-          edges.push({
-            kind: child.kind,
-            type: "nested",
-            active: cNode.current || node.current,
-            running: cNode.running,
-            from: { x: node.x + node.w / 2, y: node.y + node.h },
-            c1: { x: node.x + node.w / 2, y: cNode.y + cNode.h / 2 },
-            c2: { x: cNode.x - 8, y: cNode.y + cNode.h / 2 },
-            to: { x: cNode.x, y: cNode.y + cNode.h / 2 },
-          });
-          subY += cNode.h + 10;
-          maxY = Math.max(maxY, subY + PAD_Y);
-        }
-      }
     } else {
       // Horizontal parallel diamond: fork junction -> vertically stacked concurrent lanes -> merge junction
       const forkX = cursorX + H_FORK_LEAD;
@@ -1235,7 +1085,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
         edges.push({
           kind: item.kind,
           type: "fork",
-          active: containsCurrent(item),
+          active: isCurrent(item),
           running: node.running,
           from: { x: forkX, y: spineY },
           c1: { x: forkX + (cardX - forkX) * 0.55, y: spineY },
@@ -1253,7 +1103,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
         count: wave.items.length,
         seq: wave.seq,
         running: waveHasRunning,
-        active: wave.items.some(containsCurrent),
+        active: wave.items.some(isCurrent),
       });
 
       const mergeX = groupX + groupW + H_MERGE_TRAIL;

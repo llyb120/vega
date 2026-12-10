@@ -6,14 +6,25 @@ import { buildMcpConfig, extractMcpEntries, validateMcpServer } from "../shared/
 import { catalogContextModels, modelContext, serializeContextRules } from "../shared/context-rules";
 import {
   DEFAULT_PHASE_BUDGET,
+  isDeepseekFlash,
   maskedConfig,
   mergeSecrets,
   normalizePhaseBudgets,
+  resolveModel,
   resolvePhaseBudget,
+  sceneModelRows,
+  sceneModels,
   validateConfig,
   validatePhaseBudgets,
+  variantLabel,
   type Config,
 } from "../server/core/config";
+import { Catalog } from "../server/core/catalog";
+import { Chrome } from "../server/core/chrome";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import { Engine } from "../server/core/engine";
+import { Subscriptions } from "../server/core/subscriptions";
+import { saveUserConfig } from "../server/core/user-config";
 import { Vault } from "../server/core/vault";
 import { Store } from "../server/core/store";
 
@@ -366,4 +377,111 @@ test("phaseBudgets resolves defaults, top-level, and per-role overrides and pres
     "code_agent",
   );
   assert.deepEqual(fallback, DEFAULT_PHASE_BUDGET);
+});
+
+test("DeepSeek Flash gets an Epic niu-m variant; other DeepSeek models do not", async () => {
+  assert.equal(variantLabel("niu-m"), "Epic");
+  assert.equal(isDeepseekFlash("deepseek-flash"), true);
+  const store = await Store.open(":memory:");
+  const catalog = new Catalog(store, new Subscriptions(store, ""));
+  try {
+    const c = {
+      model: "p/deepseek-flash",
+      provider: {
+        p: {
+          api: "openai-completions",
+          baseURL: "https://fixture.test/v1",
+          models: {
+            "deepseek-flash": { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+            "deepseek-chat": { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+          },
+        },
+      },
+    } as Config;
+    const listed = await catalog.list(c);
+    const flash = listed.find((m: any) => m.id === "p/deepseek-flash");
+    const chat = listed.find((m: any) => m.id === "p/deepseek-chat");
+    assert(flash?.variants?.includes("niu-m"), `Epic variant missing: ${JSON.stringify(listed)}`);
+    assert(!chat?.variants?.includes("niu-m"), "Epic is only for DeepSeek Flash");
+    const epic = resolveModel(c, "p/deepseek-flash/variant/niu-m");
+    assert.equal(epic.options.reasoningEffort, "max");
+  } finally {
+    await store.close();
+  }
+});
+
+test("legacy { model, allowSpawn: true } scene rows load cleanly and normalize back to plain model strings on save", async () => {
+  const provider = {
+    p: {
+      api: "openai-completions" as const,
+      baseURL: "https://fixture.test/v1",
+      models: {
+        m: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } },
+      },
+    },
+  };
+  const legacyCfg = {
+    model: "",
+    scenes: {
+      lightweight: [{ model: "p/m", allowSpawn: true } as any],
+      coding: [{ model: "p/m", allowSpawn: true } as any],
+      computer: [{ model: "p/m", allowSpawn: true } as any],
+    },
+    provider,
+  } as Config;
+
+  // 1. Tolerant read helpers parse legacy { model, allowSpawn: true } objects without failing.
+  assert.deepEqual(sceneModelRows(legacyCfg, "coding"), [{ model: "p/m" }]);
+  assert.deepEqual(sceneModels(legacyCfg, "lightweight"), ["p/m"]);
+  assert.doesNotThrow(() => validateConfig(legacyCfg));
+
+  // 2. Admin Engine.saveConfig and personal saveUserConfig normalize legacy rows to plain strings.
+  const store = await Store.open(":memory:");
+  const catalog = new Catalog(store, new Subscriptions(store, ""));
+  const engine = await Engine.create(store, catalog, new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    const savedAdmin = await engine.saveConfig(structuredClone(legacyCfg));
+    assert.deepEqual(savedAdmin.scenes?.lightweight, ["p/m"]);
+    assert.deepEqual(savedAdmin.scenes?.coding, ["p/m"]);
+    assert.deepEqual(savedAdmin.scenes?.computer, ["p/m"]);
+    const persistedAdmin = await store.get<Config>("config", {} as Config);
+    assert.deepEqual(persistedAdmin.scenes?.coding, ["p/m"]);
+
+    await store.run(
+      "INSERT INTO web_users(id,username,password,role,disabled,createdAt,lastLogin) VALUES(?,?,?,?,0,?,0)",
+      "user-legacy",
+      "legacyuser",
+      "hash",
+      "operator",
+      Date.now(),
+    );
+    const savedPersonal = await saveUserConfig(
+      store,
+      "user-legacy",
+      {
+        reuseAdmin: false,
+        provider: {
+          p: {
+            api: "openai-completions",
+            baseURL: "https://fixture.test/v1",
+            apiKey: "sk-test",
+            models: { m: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } },
+          },
+        },
+        scenes: {
+          lightweight: { mode: "override", models: [{ model: "p/m", allowSpawn: true } as any] },
+          coding: [{ model: "p/m", allowSpawn: true } as any],
+          computer: { mode: "override", models: [{ model: "p/m", allowSpawn: true } as any] },
+        },
+      },
+      { catalog, systemConfig: persistedAdmin },
+    );
+    assert.deepEqual(savedPersonal.scenes.lightweight.models, ["user:p/m"]);
+    assert.deepEqual(savedPersonal.scenes.coding.models, ["user:p/m"]);
+    assert.deepEqual(savedPersonal.scenes.computer.models, ["user:p/m"]);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
 });

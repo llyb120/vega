@@ -219,7 +219,7 @@ test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen 
   assert.match(taskDynRefreshed, /rule-v2/, "explicit invalidation picks up edited AGENTS.md immediately");
 
   // A3.5: sessionFrozenToolRules freezes static tool rules for all sessions (fresh or one-time versioned upgrade).
-  assert.equal(FROZEN_SYSTEM_VERSION, 4);
+  assert.equal(FROZEN_SYSTEM_VERSION, 5);
   const frozenTaskRules = sessionFrozenToolRules(taskSession, {
     hasWorkspaceProbe: true,
     hasPhaseDelegation: true,

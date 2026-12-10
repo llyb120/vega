@@ -1,5 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp, toNodeListener } from "h3";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
@@ -8,6 +14,9 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { resolveModel } from "../server/core/config";
+import { initialize } from "../server/core/application";
+import authMiddleware from "../server/middleware/auth";
+import apiHandler from "../server/routes/api/[...path]";
 
 test("ordinary conversations do not depend on employee state, schedule or task runtime; explicit delegation stays independent", async () => {
   const store = await Store.open(":memory:"),
@@ -111,5 +120,99 @@ test("ordinary conversations do not depend on employee state, schedule or task r
     engine.employee.state = originalState;
     await engine.close();
     await store.close();
+  }
+});
+
+test("legacy persisted agentChild session stays filtered from bootstrap and remains read-only on API routes", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-legacy-agent-child-"));
+  const dbPath = join(dir, "vega.sqlite");
+  const token = randomBytes(16).toString("hex");
+
+  const seed = await Store.open(dbPath);
+  await seed.put("models.dev", { at: Date.now(), data: {} });
+  await seed.close();
+
+  const savedEnv = {
+    VEGA_DB: process.env.VEGA_DB,
+    VEGA_TOKEN: process.env.VEGA_TOKEN,
+    VEGA_CHROMIUM_EXTERNAL: process.env.VEGA_CHROMIUM_EXTERNAL,
+    VEGA_PUBLIC_URL: process.env.VEGA_PUBLIC_URL,
+  };
+  process.env.VEGA_DB = dbPath;
+  process.env.VEGA_TOKEN = token;
+  process.env.VEGA_CHROMIUM_EXTERNAL = "1";
+  delete process.env.VEGA_PUBLIC_URL;
+
+  const application = await initialize("", "");
+  const h3App = createApp();
+  h3App.use(authMiddleware);
+  h3App.use("/api", apiHandler);
+  const server = createServer(toNodeListener(h3App));
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  const base = `http://127.0.0.1:${(server.address() as any).port}`;
+
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((yes) => server.close(() => yes()));
+    application.eventsSocket.closeAll();
+    application.clientSockets.closeAll();
+    await application.browserLive.close();
+    await application.headless.close();
+    await application.engine.close();
+    await application.store.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const setupRes = await fetch(`${base}/api/auth/setup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: base },
+    body: JSON.stringify({ setupToken: token, username: "admin", password: "legacy-agent-child-password-123" }),
+  });
+  assert.equal(setupRes.status, 200);
+  const cookie = setupRes.headers.get("set-cookie")!.split(";")[0];
+  const setupBody = (await setupRes.json()) as any;
+  const adminId = setupBody.user.id as string;
+  const csrf = setupBody.csrfToken as string;
+  const headers = { "Content-Type": "application/json", Cookie: cookie, "X-CSRF-Token": csrf, Origin: base };
+
+  const normalSession = await application.store.newSession({
+    title: "ordinary-chat",
+    ownerId: adminId,
+    readOnly: false,
+  });
+  const legacyChild = await application.store.newSession({
+    title: "[分身] legacy",
+    ownerId: adminId,
+    readOnly: false,
+    agentChild: true,
+  } as any);
+
+  // 1. Plain bootstrap excludes legacy agentChild sessions while keeping ordinary sessions.
+  const bootRes = await fetch(`${base}/api/bootstrap`, { headers: { Cookie: cookie } });
+  assert.equal(bootRes.status, 200);
+  const bootBody = (await bootRes.json()) as any;
+  assert.equal(bootBody.sessions.some((s: any) => s.id === normalSession.id), true);
+  assert.equal(bootBody.sessions.some((s: any) => s.id === legacyChild.id), false, "legacy agentChild session must be filtered from bootstrap");
+
+  // 2. Direct session lookup marks legacy agentChild non-writable.
+  const getRes = await fetch(`${base}/api/sessions/${legacyChild.id}`, { headers: { Cookie: cookie } });
+  assert.equal(getRes.status, 200);
+  const getBody = (await getRes.json()) as any;
+  assert.equal(getBody.canWrite, false, "legacy agentChild session must report canWrite: false");
+
+  // 3. POST /messages and POST /steer reject writes to legacy agentChild sessions.
+  for (const action of ["messages", "steer"]) {
+    const res = await fetch(`${base}/api/sessions/${legacyChild.id}/${action}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "should be rejected" }),
+    });
+    assert.equal(res.status, 400, `POST /sessions/:id/${action} must reject legacy agentChild`);
+    const errText = await res.text();
+    assert.match(errText, /只读|不能继续发消息/);
   }
 });

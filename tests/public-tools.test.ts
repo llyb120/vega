@@ -351,7 +351,7 @@ test("memory_propose uses MEMORY_CLAIM_MAX=300, vault_get exposes delivery='file
   assert.match(taskByName.task_reschedule.description, /不改动模板周期/);
 });
 
-test("recurringRun & recurringSpawn tool contexts hide/forbid rescheduling & delayed fan-out; agentChild & pure long bash sleep are blocked", async (t) => {
+test("recurringRun & recurringSpawn tool contexts hide/forbid rescheduling & delayed fan-out; pure long bash sleep is blocked", async (t) => {
   const names = (ctx: ToolContext) => employeeTools(ctx).map((d) => d.name);
 
   // 1. Recurring run hides task_reschedule, omits runAt/delayMinutes on employee_task_create, and requires dedupeKey
@@ -381,19 +381,16 @@ test("recurringRun & recurringSpawn tool contexts hide/forbid rescheduling & del
   assert.equal(detectPureLongSleepCommand("sleep 5"), undefined);
   assert.equal(detectPureLongSleepCommand("npm start & sleep 5 && curl http://localhost:3000/health"), undefined);
 
-  // 4. Runtime Tools.execute guards: agentChild read-only allowlist & task-session pure long sleep rejection
+  // 4. Runtime Tools.execute guard: task-session pure long sleep rejection
   const store = await Store.open(":memory:");
   t.after(() => store.close());
-  let execCalls = 0;
   const fakeEmployee = {
     employeeId: "e1",
     async findTask() { return { id: "t1", status: "running" }; },
     async execute(_caller: string, a: any) {
-      execCalls++;
       return { value: { ok: true, action: a.action } };
     },
     async control() {
-      execCalls++;
       return { ok: true };
     },
   };
@@ -407,16 +404,6 @@ test("recurringRun & recurringSpawn tool contexts hide/forbid rescheduling & del
     employeeFor: async () => fakeEmployee,
   } as any;
   const cfg = { model: "", provider: {}, scenes: { lightweight: ["p/l"], coding: ["p/c"], computer: [] } } as any;
-
-  const agentSession = await store.newSession({ cwd: process.cwd(), employeeId: "e1", taskId: "t1", agentChild: true, scene: "coding" });
-  const agentTools = await Tools.create(fakeEngine, agentSession, cfg, new AbortController().signal, () => {});
-  const statusOk = await agentTools.execute({ id: "a1", name: "employee_status", arguments: {} }, {} as any);
-  assert.ok(!statusOk.error);
-  assert.equal(execCalls, 1);
-  await assert.rejects(agentTools.execute({ id: "a2", name: "task_reschedule", arguments: { delayMinutes: 1 } }, {} as any), /分身|子代理|只读|禁止/);
-  await assert.rejects(agentTools.execute({ id: "a3", name: "task_wait", arguments: { checkpoint: "wait" } }, {} as any), /分身|子代理|只读|禁止/);
-  await assert.rejects(agentTools.execute({ id: "a4", name: "employee_task_create", arguments: { instructions: "new" } }, {} as any), /分身|子代理|只读|禁止/);
-  assert.equal(execCalls, 1, "agentChild mutations must be rejected before reaching employee.execute");
 
   const taskSession = await store.newSession({ cwd: process.cwd(), employeeId: "e1", taskId: "t1", scene: "coding" });
   const taskTools = await Tools.create(fakeEngine, taskSession, cfg, new AbortController().signal, () => {});
