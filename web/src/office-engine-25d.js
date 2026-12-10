@@ -1678,11 +1678,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let stripUserInteractedAt = 0;
 
   // Browser asset readiness & curtain reveal state (Node stays immediately ready!)
-  const isBrowserAssetMode = typeof Image !== "undefined" && typeof fetch === "function";
+  const isBrowserAssetMode = typeof Image !== "undefined";
   const activeCharIdsScratch = [];
   const activeCharIdSetScratch = new Set();
+  const activeTintedCharIdsScratch = [];
+  const activeTintedCharIdSetScratch = new Set();
   const revealedSceneKeys = new Set();
   const revealedWithEmployeesKeys = new Set();
+  let hasAppliedSnapshot = false;
   let activeSceneKey = "";
   let sceneReady = !isBrowserAssetMode;
   let revealAlpha = sceneReady ? 1 : 0;
@@ -1724,16 +1727,25 @@ export function createOfficeEngine25D(canvas, options = {}) {
   function collectActiveCharIdsForAssets() {
     activeCharIdsScratch.length = 0;
     activeCharIdSetScratch.clear();
+    activeTintedCharIdsScratch.length = 0;
+    activeTintedCharIdSetScratch.clear();
     let employeeCount = 0;
     for (const a of actors.values()) {
-      if (a.kind === "employee") employeeCount++;
+      const isEmp = a.kind === "employee";
+      if (isEmp) employeeCount++;
       const cid = a.sheetId || resolveCharacterSheetId25D(a);
-      if (cid && !activeCharIdSetScratch.has(cid)) {
-        activeCharIdSetScratch.add(cid);
-        activeCharIdsScratch.push(cid);
+      if (cid) {
+        if (!activeCharIdSetScratch.has(cid)) {
+          activeCharIdSetScratch.add(cid);
+          activeCharIdsScratch.push(cid);
+        }
+        if (isEmp && !cid.startsWith("resident_") && !activeTintedCharIdSetScratch.has(cid)) {
+          activeTintedCharIdSetScratch.add(cid);
+          activeTintedCharIdsScratch.push(cid);
+        }
       }
     }
-    if (employeeCount === 0 && Array.isArray(options.initialEmployees) && options.initialEmployees.length > 0) {
+    if (employeeCount === 0 && !hasAppliedSnapshot && Array.isArray(options.initialEmployees) && options.initialEmployees.length > 0) {
       const proxies = [];
       for (let i = 0; i < options.initialEmployees.length; i++) {
         const emp = options.initialEmployees[i];
@@ -1753,9 +1765,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
         assignDistinctCharacterSheets25D(proxies);
         for (let i = 0; i < proxies.length; i++) {
           const cid = resolveCharacterSheetId25D(proxies[i]);
-          if (cid && !activeCharIdSetScratch.has(cid)) {
-            activeCharIdSetScratch.add(cid);
-            activeCharIdsScratch.push(cid);
+          if (cid) {
+            if (!activeCharIdSetScratch.has(cid)) {
+              activeCharIdSetScratch.add(cid);
+              activeCharIdsScratch.push(cid);
+            }
+            if (!cid.startsWith("resident_") && !activeTintedCharIdSetScratch.has(cid)) {
+              activeTintedCharIdSetScratch.add(cid);
+              activeTintedCharIdsScratch.push(cid);
+            }
           }
         }
       }
@@ -1774,13 +1792,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const themeId = layout?.themeId || "nordic";
     const vistaId = resolveLayoutVistaId(layout);
     const charIds = collectActiveCharIdsForAssets();
+    const tintedCharIds = activeTintedCharIdsScratch;
     const hasEmployees = countRealCitizens() > 0;
     if (prioritize && typeof prioritizeOffice25DScene === "function") {
-      prioritizeOffice25DScene({ themeId, vistaId, charIds });
+      prioritizeOffice25DScene({ themeId, vistaId, charIds, tintedCharIds });
     }
 
     const loadState = typeof getOffice25DSceneLoadState === "function"
-      ? getOffice25DSceneLoadState({ themeId, vistaId, charIds })
+      ? getOffice25DSceneLoadState({ themeId, vistaId, charIds, tintedCharIds })
       : { ready: true, loaded: 0, total: 0, pct: 100, timedOut: false };
 
     const nextKey = `${themeId}|${vistaId}`;
@@ -2789,8 +2808,20 @@ export function createOfficeEngine25D(canvas, options = {}) {
     return def.id === "resident:tavern_keeper";
   }
 
-  function syncResidents(nowMs = nowMsSafe()) {
+  function countEffectiveCitizensForResidents() {
     const realCount = countRealCitizens();
+    if (realCount > 0 || hasAppliedSnapshot) return realCount;
+    if (!Array.isArray(options.initialEmployees)) return 0;
+    let initCount = 0;
+    for (let i = 0; i < options.initialEmployees.length; i++) {
+      const emp = options.initialEmployees[i];
+      if (emp && (emp.employeeId || emp.id)) initCount++;
+    }
+    return initCount > 0 ? initCount : options.initialEmployees.length;
+  }
+
+  function syncResidents(nowMs = nowMsSafe()) {
+    const realCount = countEffectiveCitizensForResidents();
     for (const def of residentDefs) {
       if (shouldShowResidentDef(def, realCount)) {
         const existing = actors.get(def.id);
@@ -3141,6 +3172,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     const prevEmployeeCount = countRealCitizens();
     if (Array.isArray(snapshot.npcs)) {
+      hasAppliedSnapshot = true;
       const seen = new Set();
       for (const npc of snapshot.npcs) {
         if (!npc || !npc.employeeId) continue;
@@ -3475,7 +3507,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
           if (text) {
             pushBubble({ actorId: a.id, style: "speech", text, durationMs: 4200, priority: 1 }, nowMs);
           }
-          const quietAutoKeeper = residentMode === "auto" && countRealCitizens() >= 3 && a.id === "resident:tavern_keeper";
+          const quietAutoKeeper = residentMode === "auto" && countEffectiveCitizensForResidents() >= 3 && a.id === "resident:tavern_keeper";
           a.nextResidentBubbleAt = nowMs + (quietAutoKeeper ? 40000 : 19000) + (a.seed % 14000);
         }
       } else if (a.kind === "employee" && simTime >= a.nextAmbientRoamAt && isAmbientRoamEligible(a)) {

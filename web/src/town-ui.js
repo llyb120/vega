@@ -320,3 +320,124 @@ export function trophySpriteStyle(atlasData, iconId, size = 48) {
     imageRendering: "pixelated",
   };
 }
+
+export const TOWN_SNAPSHOT_CACHE_MAX = 24;
+
+/**
+ * Create a bounded LRU Map cache for `/town/snapshot` SWR hydration.
+ * Keeps up to `maxEntries` (default 24) most recently used groups in memory.
+ */
+export function createTownSnapshotCache(maxEntries = TOWN_SNAPSHOT_CACHE_MAX) {
+  const limit = Number.isFinite(Number(maxEntries)) && Number(maxEntries) > 0
+    ? Math.floor(Number(maxEntries))
+    : TOWN_SNAPSHOT_CACHE_MAX;
+  const map = new Map();
+
+  function normalizeKey(groupId) {
+    return String(groupId || "").trim();
+  }
+
+  return {
+    get(groupId) {
+      const key = normalizeKey(groupId);
+      if (!key || !map.has(key)) return null;
+      const entry = map.get(key);
+      // Touch for true LRU ordering
+      map.delete(key);
+      map.set(key, entry);
+      return entry;
+    },
+    set(groupId, snapshot) {
+      const key = normalizeKey(groupId);
+      if (!key || !snapshot || typeof snapshot !== "object") return null;
+      if (map.has(key)) map.delete(key);
+      map.set(key, snapshot);
+      while (map.size > limit) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+      return snapshot;
+    },
+    patch(groupId, updater) {
+      const key = normalizeKey(groupId);
+      if (!key || !map.has(key)) return null;
+      const current = map.get(key);
+      const next = typeof updater === "function" ? updater(current) : updater;
+      if (!next || typeof next !== "object") return current;
+      map.delete(key);
+      map.set(key, next);
+      return next;
+    },
+    has(groupId) {
+      const key = normalizeKey(groupId);
+      return Boolean(key && map.has(key));
+    },
+    delete(groupId) {
+      const key = normalizeKey(groupId);
+      if (!key) return false;
+      return map.delete(key);
+    },
+    clear() {
+      map.clear();
+    },
+    keys() {
+      return [...map.keys()];
+    },
+    get size() {
+      return map.size;
+    },
+  };
+}
+
+/** Shared module-level SWR cache so switching back to a visited group renders immediately. */
+export const townSnapshotCache = createTownSnapshotCache(TOWN_SNAPSHOT_CACHE_MAX);
+
+/**
+ * Deterministic, order-independent signature of a group's employee roster (`id:sleeping`).
+ * Returns `null` when `group` is unhydrated (`null`, mismatched `groupId`, or summary without `employees`).
+ */
+export function buildGroupEmployeesSignature(group, groupId = "") {
+  if (!group || typeof group !== "object") return null;
+  const expectedGid = String(groupId || "").trim();
+  const actualGid = String(group.id || "").trim();
+  if (expectedGid && actualGid && actualGid !== expectedGid) return null;
+  if (!Array.isArray(group.employees)) return null;
+  const entries = [];
+  for (let i = 0; i < group.employees.length; i++) {
+    const e = group.employees[i];
+    const id = String(e?.id ?? e?.employeeId ?? "").trim();
+    if (!id) continue;
+    entries.push(`${id}:${e.sleeping ? 1 : 0}`);
+  }
+  entries.sort();
+  return entries.join(",");
+}
+
+/**
+ * Decide whether an update to `props.group?.employees` should trigger a fresh `/town/snapshot` fetch.
+ * Suppresses redundant fetches during `null -> initial group` hydration and preserves in-flight requests.
+ * @param {{
+ *   groupId?: string | null,
+ *   prevSig?: string | null,
+ *   nextSig?: string | null,
+ *   snapshotInFlight?: boolean,
+ *   snapshotSig?: string | null,
+ * }} opts
+ */
+export function shouldRefetchSnapshotForEmployees({
+  groupId,
+  prevSig = null,
+  nextSig = null,
+  snapshotInFlight = false,
+  snapshotSig = null,
+}) {
+  if (!groupId) return false;
+  if (nextSig === null) return false;
+  if (prevSig === null) {
+    if (snapshotInFlight) return false;
+    if (snapshotSig === null || snapshotSig === nextSig) return false;
+    return true;
+  }
+  return nextSig !== prevSig;
+}

@@ -959,6 +959,10 @@ export class TownSimulation {
   private recentUpstreamErrors: number[] = [];
   /** Per-group in-flight guard so overlapping 5s ticks never race concurrent LLM drama calls. */
   private dramaInFlight = new Set<string>();
+  /** Per-group in-flight guard so concurrent snapshots/ticks never fire duplicate chronicle LLM calls. */
+  private chronicleInFlight = new Set<string>();
+  /** Active background chronicle promises per groupId (awaitable via `waitForPendingChronicle`). */
+  private chroniclePromises = new Map<string, Promise<TownChronicle | undefined>>();
   /** Short in-memory trail of last 2 visited zones per `groupId:employeeId` to prevent A↔B ping-pong. */
   private recentZoneTrail = new Map<string, TownZoneId[]>();
   /** Epoch ms when an NPC entered its current zone (survives same-zone slot rotation & encounters). */
@@ -1018,6 +1022,8 @@ export class TownSimulation {
     this.viewers.clear();
     this.groupTurnLocks.clear();
     this.dramaInFlight.clear();
+    this.chronicleInFlight.clear();
+    this.chroniclePromises.clear();
     this.recentZoneTrail.clear();
     this.zoneEnteredAt.clear();
   }
@@ -1174,6 +1180,7 @@ export class TownSimulation {
   }
 
   private async recordDramaTokens(groupId: string, tokens: number): Promise<void> {
+    if (this.closed) return;
     const now = this.now();
     await this.store.transaction(async () => {
       const town = await this.ensureTownState(groupId, now);
@@ -1273,6 +1280,7 @@ export class TownSimulation {
 
   private async collectEmployeeTasks(groupId: string, employeeIds: string[]): Promise<Map<string, { active?: Task; attention?: Task; recentDone?: Task }>> {
     const out = new Map<string, { active?: Task; attention?: Task; recentDone?: Task }>();
+    if (!employeeIds.length) return out;
     const allEmployees = await this.engine.employee.all();
     const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
 
@@ -1819,9 +1827,7 @@ export class TownSimulation {
         town.lastChronicleAt > 0 &&
         now - town.lastChronicleAt >= this.opts.chronicleMinIntervalMs
       ) {
-        void this.generateChronicleForGroup(group, town, clock.townDay, undefined, now).catch((err) => {
-          if (!this.closed) console.warn(`[TownSim] chronicle generation failed for group=${groupId}:`, err);
-        });
+        void this.scheduleChronicleGeneration(group, town, clock.townDay, undefined, now);
       }
     }
 
@@ -2007,104 +2013,160 @@ export class TownSimulation {
   }
 
   // -------------------------------------------------------------------------
-  // Offline Fast-Forward Catch-Up (<20ms) + 《工作室简报》
+  // Offline Fast-Forward Catch-Up (<20ms) + Async 《工作室简报》 Dispatch
   // -------------------------------------------------------------------------
 
-  async fastForwardOfflineIfNeeded(group: Group, town: TownState, now = this.now()): Promise<TownChronicle | undefined> {
+  isChronicleInFlight(groupId: string): boolean {
+    return this.chronicleInFlight.has(groupId);
+  }
+
+  /** Wait for any background chronicle generation (for one group, or all groups) to settle. */
+  async waitForPendingChronicle(groupId?: string): Promise<TownChronicle | undefined> {
+    if (groupId !== undefined) {
+      const pending = this.chroniclePromises.get(groupId);
+      return pending ? await pending : undefined;
+    }
+    if (!this.chroniclePromises.size) return undefined;
+    const settled = await Promise.all([...this.chroniclePromises.values()]);
+    return settled.at(-1);
+  }
+
+  private scheduleChronicleGeneration(
+    group: Group,
+    town: TownState,
+    townDay: number,
+    offlineHours?: number,
+    now = this.now(),
+  ): Promise<TownChronicle | undefined> | undefined {
+    const groupId = group.id;
+    if (this.closed) return undefined;
+    if (this.chronicleInFlight.has(groupId)) {
+      return this.chroniclePromises.get(groupId);
+    }
+    this.chronicleInFlight.add(groupId);
+    const townCopy: TownState = {
+      ...town,
+      budget: { ...town.budget },
+      recentCompletions: [...town.recentCompletions],
+    };
+    const promise = this.generateChronicleForGroup(group, townCopy, townDay, offlineHours, now)
+      .catch((err) => {
+        if (!this.closed) console.warn(`[TownSim] chronicle generation failed for group=${groupId}:`, err);
+        return undefined;
+      })
+      .finally(() => {
+        this.chronicleInFlight.delete(groupId);
+        if (this.chroniclePromises.get(groupId) === promise) {
+          this.chroniclePromises.delete(groupId);
+        }
+      });
+    this.chroniclePromises.set(groupId, promise);
+    return promise;
+  }
+
+  async fastForwardOfflineIfNeeded(
+    group: Group,
+    town: TownState,
+    now = this.now(),
+    prefetchedPeople?: Awaited<ReturnType<Engine["groups"]["people"]>>,
+  ): Promise<TownChronicle | undefined> {
     const offlineMs = now - (town.lastActiveAt || now);
     if (offlineMs < this.opts.offlineThresholdMs) return undefined;
     const offlineHours = offlineMs / 3_600_000;
     const clock = computeTownClock(town.clockAnchorMs, now, town.dayCycleMs);
 
-    const people = await this.engine.groups.people(group);
+    const people = prefetchedPeople ?? (await this.engine.groups.people(group));
     const employees = people.filter((p) => p.kind === "employee");
-    const trophies = await this.loadTrophyShelf(group.id);
     const viewerOnline = !this.isGroupPaused(group.id, now);
 
     // Deterministic <20ms fast-forward of all NPC needs, personal life arcs & realistic positions
     const empIds = employees.map((e) => e.id);
-    const taskMap = await this.collectEmployeeTasks(group.id, empIds);
+    const [trophies, taskMap] = await Promise.all([
+      this.loadTrophyShelf(group.id),
+      this.collectEmployeeTasks(group.id, empIds),
+    ]);
     const scheduledRest = scheduledRestForHour(clock.townHour);
-    const updatedWorlds: Array<{ employeeId: string; sleeping: boolean; world: NpcWorldState }> = [];
-    for (const emp of employees) {
-      const [soul, world] = await Promise.all([
-        ensureSoul(this.store, emp.id, now),
-        this.ensureNpcWorld(group.id, emp.id, now),
-      ]);
-      await ensureNpcLifeState(this.store, emp.id, {
-        now,
-        personality: soul.personality,
-        traits: soul.traits,
-      });
-      const mood = resolveEffectiveMood(soul, undefined, now);
-      if (world.wakeOverrideUntil !== undefined && world.wakeOverrideUntil <= now) {
-        world.wakeOverrideUntil = undefined;
-      }
-      const empTasks = taskMap.get(emp.id);
-      if (emp.sleeping) {
-        world.zone = "residence";
-        world.activity = "sleeping_mode";
-        world.slotId = semanticSlotId("residence", "sleeping_mode", emp.id);
-        world.priority = "sleeping";
-        world.restState = "none";
-        world.bedId = undefined;
-      } else if (empTasks?.attention) {
-        world.zone = "plaza";
-        world.activity = "alert_help";
-        world.slotId = semanticSlotId("plaza", "alert_help", emp.id);
-        world.priority = "task_attention";
-        world.restState = "none";
-        world.bedId = undefined;
-      } else if (empTasks?.active) {
-        const isExpedition = /browser|网页|抓取|巡检|站点/i.test(empTasks.active.text || "");
-        world.zone = isExpedition ? "gate" : "workshop";
-        world.activity = "work_desk";
-        world.slotId = semanticSlotId(world.zone, "work_desk", emp.id);
-        world.priority = "task_running";
-        world.restState = "none";
-        world.bedId = undefined;
-      } else {
-        world.needs = {
-          energy: clamp(65 + (stableHash(`${emp.id}:${clock.townDay}:e`) % 28), 30, 98),
-          social: clamp(45 + (stableHash(`${emp.id}:${clock.townDay}:s`) % 40), 20, 95),
-          focus: clamp(55 + (stableHash(`${emp.id}:${clock.townDay}:f`) % 35), 25, 95),
-          curiosity: clamp(50 + (stableHash(`${emp.id}:${clock.townDay}:c`) % 40), 25, 95),
-        };
-        if (scheduledRest !== "none" && !isWakeOverrideActive(world, now)) {
-          world.zone = "bedroom";
-          world.activity = scheduledRest === "sleep" ? "sleep" : "nap";
-          world.priority = "scheduled_rest";
-          world.restState = scheduledRest;
-          world.slotId = semanticSlotId("bedroom", world.activity, emp.id);
-        } else {
-          const picked = selectAutonomousIntent({
-            employeeId: emp.id,
-            soul,
-            mood: mood.id,
-            moodValence: mood.valence,
-            moodArousal: mood.arousal,
-            needs: world.needs,
-            townHour: clock.townHour,
-            weather: town.weather,
-            activeEvent: town.activeEvent,
-            hasTrophies: trophies.trophies.length > 0,
-            viewerOnline,
-            wakeOverrideActive: isWakeOverrideActive(world, now),
-            seed: clock.townDay,
-          });
-          world.zone = picked.zone;
-          world.activity = picked.activity;
-          world.slotId = picked.slotId;
-          world.priority = "autonomous";
-          world.restState = resolveRestState(world);
-          world.bedId = undefined;
+    const updatedWorlds = await Promise.all(
+      employees.map(async (emp) => {
+        const [soul, world] = await Promise.all([
+          ensureSoul(this.store, emp.id, now),
+          this.ensureNpcWorld(group.id, emp.id, now),
+        ]);
+        await ensureNpcLifeState(this.store, emp.id, {
+          now,
+          personality: soul.personality,
+          traits: soul.traits,
+        });
+        const mood = resolveEffectiveMood(soul, undefined, now);
+        if (world.wakeOverrideUntil !== undefined && world.wakeOverrideUntil <= now) {
+          world.wakeOverrideUntil = undefined;
         }
-      }
-      world.stateVersion += 1;
-      world.lastMovedAt = now;
-      world.updatedAt = now;
-      updatedWorlds.push({ employeeId: emp.id, sleeping: Boolean(emp.sleeping), world });
-    }
+        const empTasks = taskMap.get(emp.id);
+        if (emp.sleeping) {
+          world.zone = "residence";
+          world.activity = "sleeping_mode";
+          world.slotId = semanticSlotId("residence", "sleeping_mode", emp.id);
+          world.priority = "sleeping";
+          world.restState = "none";
+          world.bedId = undefined;
+        } else if (empTasks?.attention) {
+          world.zone = "plaza";
+          world.activity = "alert_help";
+          world.slotId = semanticSlotId("plaza", "alert_help", emp.id);
+          world.priority = "task_attention";
+          world.restState = "none";
+          world.bedId = undefined;
+        } else if (empTasks?.active) {
+          const isExpedition = /browser|网页|抓取|巡检|站点/i.test(empTasks.active.text || "");
+          world.zone = isExpedition ? "gate" : "workshop";
+          world.activity = "work_desk";
+          world.slotId = semanticSlotId(world.zone, "work_desk", emp.id);
+          world.priority = "task_running";
+          world.restState = "none";
+          world.bedId = undefined;
+        } else {
+          world.needs = {
+            energy: clamp(65 + (stableHash(`${emp.id}:${clock.townDay}:e`) % 28), 30, 98),
+            social: clamp(45 + (stableHash(`${emp.id}:${clock.townDay}:s`) % 40), 20, 95),
+            focus: clamp(55 + (stableHash(`${emp.id}:${clock.townDay}:f`) % 35), 25, 95),
+            curiosity: clamp(50 + (stableHash(`${emp.id}:${clock.townDay}:c`) % 40), 25, 95),
+          };
+          if (scheduledRest !== "none" && !isWakeOverrideActive(world, now)) {
+            world.zone = "bedroom";
+            world.activity = scheduledRest === "sleep" ? "sleep" : "nap";
+            world.priority = "scheduled_rest";
+            world.restState = scheduledRest;
+            world.slotId = semanticSlotId("bedroom", world.activity, emp.id);
+          } else {
+            const picked = selectAutonomousIntent({
+              employeeId: emp.id,
+              soul,
+              mood: mood.id,
+              moodValence: mood.valence,
+              moodArousal: mood.arousal,
+              needs: world.needs,
+              townHour: clock.townHour,
+              weather: town.weather,
+              activeEvent: town.activeEvent,
+              hasTrophies: trophies.trophies.length > 0,
+              viewerOnline,
+              wakeOverrideActive: isWakeOverrideActive(world, now),
+              seed: clock.townDay,
+            });
+            world.zone = picked.zone;
+            world.activity = picked.activity;
+            world.slotId = picked.slotId;
+            world.priority = "autonomous";
+            world.restState = resolveRestState(world);
+            world.bedId = undefined;
+          }
+        }
+        world.stateVersion += 1;
+        world.lastMovedAt = now;
+        world.updatedAt = now;
+        return { employeeId: emp.id, sleeping: Boolean(emp.sleeping), world };
+      }),
+    );
 
     assignRestSlots(updatedWorlds, { now });
     enforceLateNightAwakeGuardrail(updatedWorlds, { townHour: clock.townHour, viewerOnline, now });
@@ -2120,8 +2182,12 @@ export class TownSimulation {
     town.lastActiveAt = now;
     await this.store.save(TOWN_STATE_KIND, `g:${group.id}`, town);
 
-    if (now - town.lastChronicleAt < 60_000) return undefined;
-    return await this.generateChronicleForGroup(group, town, clock.townDay, offlineHours, now);
+    // Decouple LLM chronicle generation from GET /town/snapshot: dispatch asynchronously with per-group dedupe lock
+    // and deliver via existing `town_chronicle` SSE push when ready.
+    if (now - town.lastChronicleAt >= 60_000) {
+      void this.scheduleChronicleGeneration(group, town, clock.townDay, offlineHours, now);
+    }
+    return undefined;
   }
 
   async generateChronicleForGroup(
@@ -2228,11 +2294,21 @@ export class TownSimulation {
       onTokensUsed: (tokens) => this.recordDramaTokens(group.id, tokens),
     });
 
-    town.lastChronicleAt = now;
-    town.lastChronicleTownDay = townDay;
+    if (this.closed) return chronicle;
+
+    // Merge chronicle metadata inside a transaction so background completion never clobbers concurrent town edits.
+    await this.store.transaction(async () => {
+      const latest = await this.ensureTownState(group.id, now);
+      latest.lastChronicleAt = Math.max(latest.lastChronicleAt || 0, now);
+      latest.lastChronicleTownDay = Math.max(latest.lastChronicleTownDay || 0, townDay);
+      latest.latestChronicleId = chronicle.id;
+      latest.updatedAt = Math.max(latest.updatedAt || 0, now);
+      await this.store.save(TOWN_STATE_KIND, `g:${group.id}`, latest);
+    });
+    town.lastChronicleAt = Math.max(town.lastChronicleAt || 0, now);
+    town.lastChronicleTownDay = Math.max(town.lastChronicleTownDay || 0, townDay);
     town.latestChronicleId = chronicle.id;
-    town.updatedAt = now;
-    await this.store.save(TOWN_STATE_KIND, `g:${group.id}`, town);
+    town.updatedAt = Math.max(town.updatedAt || 0, now);
     return chronicle;
   }
 
@@ -2246,15 +2322,17 @@ export class TownSimulation {
     // Register active town presence on snapshot open (clearing stale hidden/classic state from prior unmount)
     this.touchActiveViewer(viewer.id, groupId, now);
 
-    const town = await this.ensureTownState(groupId, now);
-    await this.fastForwardOfflineIfNeeded(group, town, now).catch(() => {});
+    const [town, people] = await Promise.all([
+      this.ensureTownState(groupId, now),
+      this.engine.groups.people(group),
+    ]);
+    await this.fastForwardOfflineIfNeeded(group, town, now, people).catch(() => {});
 
     const clock = computeTownClock(town.clockAnchorMs, now, town.dayCycleMs);
-    const people = await this.engine.groups.people(group);
     const employees = people.filter((p) => p.kind === "employee");
     const empIds = employees.map((e) => e.id);
 
-    const [weathers, taskMap, bonds, rumorBoard, trophyShelf, chronicles, readMark, hasModel] =
+    const [weathers, taskMap, bonds, rumorBoard, trophyShelf, chronicles, readMark, hasModel, worlds] =
       await Promise.all([
         employeeMoodWeathers(this.store, employees, viewer.id, now).catch(() => new Map<string, MoodWeatherId>()),
         this.collectEmployeeTasks(groupId, empIds),
@@ -2264,45 +2342,45 @@ export class TownSimulation {
         listChronicles(this.store, groupId, 1),
         this.store.object<{ issueId: string }>(TOWN_CHRONICLE_READ_KIND, `${viewer.id}:${groupId}`),
         this.drama.hasLightweightModel(),
+        Promise.all(employees.map((emp) => this.ensureNpcWorld(groupId, emp.id, now))),
       ]);
 
     const viewerOnline = !this.isGroupPaused(groupId, now);
-    const stepEntries: Array<{
-      emp: (typeof employees)[number];
-      mood: ReturnType<typeof resolveEffectiveMood>;
-      life: NpcLifeState;
-      world: NpcWorldState;
-      changed: boolean;
-    }> = [];
+    // Parallel per-employee soul + life-arc reads (runs after `employeeMoodWeathers` to avoid SOUL_KIND init race,
+    // while strictly preserving deterministic `employees` ordering).
+    const employeeStates = await Promise.all(
+      employees.map(async (emp, idx) => {
+        const soul = await ensureSoul(this.store, emp.id, now);
+        const life = await ensureNpcLifeState(this.store, emp.id, {
+          now,
+          personality: soul.personality,
+          traits: soul.traits,
+        });
+        const mood = resolveEffectiveMood(soul, undefined, now);
+        return { emp, soul, mood, life, world: worlds[idx] };
+      }),
+    );
 
-    for (const emp of employees) {
-      const [soul, world] = await Promise.all([
-        ensureSoul(this.store, emp.id, now),
-        this.ensureNpcWorld(groupId, emp.id, now),
-      ]);
-      const life = await ensureNpcLifeState(this.store, emp.id, {
-        now,
-        personality: soul.personality,
-        traits: soul.traits,
-      });
-      const mood = resolveEffectiveMood(soul, undefined, now);
-      const step = await this.evaluateNpcStep({
-        groupId,
-        town,
-        townHour: clock.townHour,
-        employeeId: emp.id,
-        sleeping: Boolean(emp.sleeping),
-        soul,
-        mood,
-        world,
-        tasks: taskMap.get(emp.id),
-        hasTrophies: trophyShelf.trophies.length > 0,
-        viewerOnline,
-        dtMs: 0,
-        now,
-      });
-      stepEntries.push({ emp, mood, life, world: step.world, changed: step.changed });
-    }
+    const stepEntries = await Promise.all(
+      employeeStates.map(async ({ emp, soul, mood, life, world }) => {
+        const step = await this.evaluateNpcStep({
+          groupId,
+          town,
+          townHour: clock.townHour,
+          employeeId: emp.id,
+          sleeping: Boolean(emp.sleeping),
+          soul,
+          mood,
+          world,
+          tasks: taskMap.get(emp.id),
+          hasTrophies: trophyShelf.trophies.length > 0,
+          viewerOnline,
+          dtMs: 0,
+          now,
+        });
+        return { emp, mood, life, world: step.world, changed: step.changed };
+      }),
+    );
 
     // Deterministic conflict-free bedroom bed assignment (overflows excess idle bots to lounge sofa slots)
     const bedChangedIds = new Set(
@@ -2319,11 +2397,15 @@ export class TownSimulation {
       ),
     );
 
+    const dirtyEntries = stepEntries.filter(
+      (entry) => entry.changed || bedChangedIds.has(entry.emp.id) || wokenIds.has(entry.emp.id),
+    );
+    if (dirtyEntries.length > 0) {
+      await Promise.all(dirtyEntries.map((entry) => this.saveNpcWorld(entry.world)));
+    }
+
     const npcs: TownNpcSnapshot[] = [];
     for (const entry of stepEntries) {
-      if (entry.changed || bedChangedIds.has(entry.emp.id) || wokenIds.has(entry.emp.id)) {
-        await this.saveNpcWorld(entry.world);
-      }
       const tasks = taskMap.get(entry.emp.id);
       const taskSummary = this.toTaskSummary(tasks?.attention || tasks?.active);
       const restState = entry.emp.sleeping ? "none" : resolveRestState(entry.world);

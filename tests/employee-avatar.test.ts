@@ -134,6 +134,11 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
   assert(avatarJsSrc.includes("getTintedMangaAnimCanvas"), "pixel-avatar.js blits cached 12-color tinted 4x2 manga anim sheets");
   assert(avatarJsSrc.includes("drawMangaComicFx"), "pixel-avatar.js renders crisp manga comic FX overlays");
 
+  const avatarAssetsSrc = readFileSync("web/src/avatar-assets.js", "utf8");
+  assert(avatarAssetsSrc.includes("MANGA_AVATAR_MANIFEST"), "avatar-assets.js bundles MANGA_AVATAR_MANIFEST inline (zero manifest RTT)");
+  assert.equal(avatarAssetsSrc.includes("kickRemainingAnims"), false, "avatar-assets.js must not eagerly preload all 20 anim sheets on startup");
+  assert.equal(avatarAssetsSrc.includes("fetch(DEFAULT_MANIFEST_URL)"), false, "avatar-assets.js must not fetch manifest.json over HTTP");
+
   const pickerSrc = readFileSync("web/src/EmployeeAvatarPicker.vue", "utf8");
   assert(pickerSrc.includes("optimisticAvatar"), "EmployeeAvatarPicker uses optimistic UI for instant switching");
 

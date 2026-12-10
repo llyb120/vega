@@ -100,61 +100,60 @@ function getMeetingRoomTrackRect(mr) {
  * Aspect-safe 9-slice straight-edged rectangular rug blitter (zero allocations, zero stretch!).
  * Keeps corners & perimeter trim crisp at 1:1 proportions and seamlessly tiles the woven interior
  * along the long axis whenever the target rect's aspect differs significantly from the sprite's natural aspect.
+ * Draws directly from a sub-rectangle `(sx, sy, sw, sh)` in the shared `props_rugs` WebP atlas.
  */
-function drawAspectSafeRectRug(ctx, img, x, y, w, h, alpha = 0.94, allowRotate90 = true) {
-  const imgW = img.naturalWidth || 0;
-  const imgH = img.naturalHeight || 0;
-  if (!(imgW > 0) || !(imgH > 0) || !(w > 4) || !(h > 4)) return;
+function drawAspectSafeRectRug(ctx, img, sx, sy, sw, sh, x, y, w, h, alpha = 0.94, allowRotate90 = true) {
+  if (!(sw > 0) || !(sh > 0) || !(w > 4) || !(h > 4)) return;
 
   ctx.save();
   ctx.globalAlpha = alpha;
 
   // Match sprite orientation to portrait vs landscape zone rects before slicing so weave stays 1:1!
-  if (allowRotate90 && h > w * 1.06 && imgW > imgH * 1.06) {
+  if (allowRotate90 && h > w * 1.06 && sw > sh * 1.06) {
     ctx.translate(x + w * 0.5, y + h * 0.5);
     ctx.rotate(Math.PI * 0.5);
-    drawAspectSafeRectRugLocal(ctx, img, imgW, imgH, -h * 0.5, -w * 0.5, h, w);
+    drawAspectSafeRectRugLocal(ctx, img, sx, sy, sw, sh, -h * 0.5, -w * 0.5, h, w);
   } else {
-    drawAspectSafeRectRugLocal(ctx, img, imgW, imgH, x, y, w, h);
+    drawAspectSafeRectRugLocal(ctx, img, sx, sy, sw, sh, x, y, w, h);
   }
 
   ctx.restore();
 }
 
-function drawAspectSafeRectRugLocal(ctx, img, imgW, imgH, x, y, w, h) {
-  const natAspect = imgW / Math.max(1, imgH);
+function drawAspectSafeRectRugLocal(ctx, img, sx, sy, sw, sh, x, y, w, h) {
+  const natAspect = sw / Math.max(1, sh);
   const dstAspect = w / Math.max(1, h);
   const distortion = dstAspect > natAspect ? dstAspect / natAspect : natAspect / dstAspect;
 
   // Within <= 1.28x of natural aspect ratio: single fast blit preserves exact illustrated proportions
-  if (distortion <= 1.28 || imgW < 64 || imgH < 64) {
-    ctx.drawImage(img, x, y, w, h);
+  if (distortion <= 1.28 || sw < 64 || sh < 64) {
+    ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h);
     return;
   }
 
   // 9-slice border preservation + proportional mirrored center weave tiling (zero stretching!)
   // Matches the crisp ~14-16px straight perimeter trim on our 522×278 modern rugs (including 5px alpha margin)
-  const sb = Math.max(10, Math.round(Math.min(imgW, imgH) * 0.065));
-  const innerSrcW = Math.max(16, imgW - sb * 2);
-  const innerSrcH = Math.max(16, imgH - sb * 2);
-  const baseScale = Math.min(w / imgW, h / imgH);
+  const sb = Math.max(10, Math.round(Math.min(sw, sh) * 0.065));
+  const innerSrcW = Math.max(16, sw - sb * 2);
+  const innerSrcH = Math.max(16, sh - sb * 2);
+  const baseScale = Math.min(w / sw, h / sh);
   const db = clamp(Math.round(sb * baseScale * 1.15), 8, Math.min(18, w * 0.16, h * 0.16));
   const innerDstW = Math.max(1, w - db * 2);
   const innerDstH = Math.max(1, h - db * 2);
 
   // 4 corners (1:1 aspect)
-  ctx.drawImage(img, 0, 0, sb, sb, x, y, db, db);
-  ctx.drawImage(img, imgW - sb, 0, sb, sb, x + w - db, y, db, db);
-  ctx.drawImage(img, 0, imgH - sb, sb, sb, x, y + h - db, db, db);
-  ctx.drawImage(img, imgW - sb, imgH - sb, sb, sb, x + w - db, y + h - db, db, db);
+  ctx.drawImage(img, sx, sy, sb, sb, x, y, db, db);
+  ctx.drawImage(img, sx + sw - sb, sy, sb, sb, x + w - db, y, db, db);
+  ctx.drawImage(img, sx, sy + sh - sb, sb, sb, x, y + h - db, db, db);
+  ctx.drawImage(img, sx + sw - sb, sy + sh - sb, sb, sb, x + w - db, y + h - db, db, db);
 
   // Top & bottom border strips
-  ctx.drawImage(img, sb, 0, innerSrcW, sb, x + db, y, innerDstW, db);
-  ctx.drawImage(img, sb, imgH - sb, innerSrcW, sb, x + db, y + h - db, innerDstW, db);
+  ctx.drawImage(img, sx + sb, sy, innerSrcW, sb, x + db, y, innerDstW, db);
+  ctx.drawImage(img, sx + sb, sy + sh - sb, innerSrcW, sb, x + db, y + h - db, innerDstW, db);
 
   // Left & right border strips
-  ctx.drawImage(img, 0, sb, sb, innerSrcH, x, y + db, db, innerDstH);
-  ctx.drawImage(img, imgW - sb, sb, sb, innerSrcH, x + w - db, y + db, db, innerDstH);
+  ctx.drawImage(img, sx, sy + sb, sb, innerSrcH, x, y + db, db, innerDstH);
+  ctx.drawImage(img, sx + sw - sb, sy + sb, sb, innerSrcH, x + w - db, y + db, db, innerDstH);
 
   // Center interior: tile seamlessly along long axis so woven texture stays crisp & unstretched!
   const srcInnerAspect = innerSrcW / innerSrcH;
@@ -175,12 +174,12 @@ function drawAspectSafeRectRugLocal(ctx, img, imgW, imgH, x, y, w, h) {
       const dx = x + db + tx * tileW;
       const flipX = (tx & 1) === 1;
       if (!flipX && !flipY) {
-        ctx.drawImage(img, sb, sb, innerSrcW, innerSrcH, dx, dy, tileW + 0.5, tileH + 0.5);
+        ctx.drawImage(img, sx + sb, sy + sb, innerSrcW, innerSrcH, dx, dy, tileW + 0.5, tileH + 0.5);
       } else {
         ctx.save();
         ctx.translate(dx + (flipX ? tileW : 0), dy + (flipY ? tileH : 0));
         ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
-        ctx.drawImage(img, sb, sb, innerSrcW, innerSrcH, 0, 0, tileW + 0.5, tileH + 0.5);
+        ctx.drawImage(img, sx + sb, sy + sb, innerSrcW, innerSrcH, 0, 0, tileW + 0.5, tileH + 0.5);
         ctx.restore();
       }
     }
@@ -188,9 +187,14 @@ function drawAspectSafeRectRugLocal(ctx, img, imgW, imgH, x, y, w, h) {
 }
 
 function drawRugSpriteOrFallback(ctx, rugId, x, y, w, h, fallbackKind, themeColors, allowRotate90 = false) {
-  const img = getOffice25DRug(rugId);
+  const rug = getOffice25DRug(rugId);
+  const img = rug?.img || rug;
   if (img && img.complete && img.naturalWidth > 0) {
-    drawAspectSafeRectRug(ctx, img, x, y, w, h, 0.93, allowRotate90);
+    const sx = Number.isFinite(rug?.sx) ? rug.sx : 0;
+    const sy = Number.isFinite(rug?.sy) ? rug.sy : 0;
+    const sw = Number.isFinite(rug?.sw) && rug.sw > 0 ? rug.sw : img.naturalWidth;
+    const sh = Number.isFinite(rug?.sh) && rug.sh > 0 ? rug.sh : img.naturalHeight;
+    drawAspectSafeRectRug(ctx, img, sx, sy, sw, sh, x, y, w, h, 0.93, allowRotate90);
     return;
   }
 
@@ -266,16 +270,21 @@ function drawWorkspaceZoneMat(ctx, minGx, maxGx, minGy, maxGy, themeId) {
   const h = ry1 - ry0;
   if (!(w > 16) || !(h > 16)) return;
 
-  // Prefer the straight parallel-edged modern office `rug_workspace.webp` with aspect-safe 9-slice + orientation match!
-  const rugImg = getOffice25DRug("workspace");
+  // Prefer the straight parallel-edged modern office `workspace` rug from the propsRugs atlas with aspect-safe 9-slice + orientation match!
+  const rug = getOffice25DRug("workspace");
+  const rugImg = rug?.img || rug;
   if (rugImg && rugImg.complete && rugImg.naturalWidth > 0) {
+    const sx = Number.isFinite(rug?.sx) ? rug.sx : 0;
+    const sy = Number.isFinite(rug?.sy) ? rug.sy : 0;
+    const sw = Number.isFinite(rug?.sw) && rug.sw > 0 ? rug.sw : rugImg.naturalWidth;
+    const sh = Number.isFinite(rug?.sh) && rug.sh > 0 ? rug.sh : rugImg.naturalHeight;
     // Subtle soft contact edge beneath carpet
     ctx.save();
     ctx.fillStyle = "rgba(38, 30, 26, 0.055)";
     ctx.fillRect(rx0 + 1.5, ry0 + 2, w, h);
     ctx.restore();
     // Calm, refined opacity so daylight shafts & room wood/stone harmonize smoothly with the mat
-    drawAspectSafeRectRug(ctx, rugImg, rx0, ry0, w, h, 0.84, true);
+    drawAspectSafeRectRug(ctx, rugImg, sx, sy, sw, sh, rx0, ry0, w, h, 0.84, true);
     return;
   }
 
@@ -1214,13 +1223,21 @@ function drawDirectionalGroundShadow(ctx, item, ds = 1) {
   ctx.fill();
 }
 
+const PROP_METRICS_SCRATCH = { drawW: 0, drawH: 0, ax: 0.5, ay: 0.98 };
+
 function drawSpriteProp(ctx, item, entry, scaleX = 1, scaleY = 1) {
   const img = entry.img;
   const meta = entry.meta;
-  const imgW = meta?.width || img.naturalWidth || 1;
-  const imgH = meta?.height || img.naturalHeight || 1;
-  const ax = meta?.anchorX != null ? (meta.anchorX > 1 ? meta.anchorX / imgW : meta.anchorX) : 0.5;
-  const ay = meta?.anchorY != null ? (meta.anchorY > 1 ? meta.anchorY / imgH : meta.anchorY) : 0.98;
+  const sx = Number.isFinite(entry.sx) ? entry.sx : 0;
+  const sy = Number.isFinite(entry.sy) ? entry.sy : 0;
+  const sw = Number.isFinite(entry.sw) && entry.sw > 0 ? entry.sw : (img.naturalWidth || 1);
+  const sh = Number.isFinite(entry.sh) && entry.sh > 0 ? entry.sh : (img.naturalHeight || 1);
+  const imgW = entry.origWidth || meta?.width || sw;
+  const imgH = entry.origHeight || meta?.height || sh;
+  const rawAx = entry.anchorX ?? meta?.anchorX;
+  const rawAy = entry.anchorY ?? meta?.anchorY;
+  const ax = rawAx != null ? (rawAx > 1 ? rawAx / imgW : rawAx) : 0.5;
+  const ay = rawAy != null ? (rawAy > 1 ? rawAy / imgH : rawAy) : 0.98;
   const natAspect = imgW / Math.max(1, imgH);
 
   let drawW;
@@ -1246,10 +1263,14 @@ function drawSpriteProp(ctx, item, entry, scaleX = 1, scaleY = 1) {
   ctx.translate(item.wx, item.wy);
   if (item.flipX) ctx.scale(-scaleX, scaleY);
   else if (scaleX !== 1 || scaleY !== 1) ctx.scale(scaleX, scaleY);
-  ctx.drawImage(img, -drawW * ax, -drawH * ay, drawW, drawH);
+  ctx.drawImage(img, sx, sy, sw, sh, -drawW * ax, -drawH * ay, drawW, drawH);
   ctx.restore();
 
-  return { drawW, drawH, ax, ay };
+  PROP_METRICS_SCRATCH.drawW = drawW;
+  PROP_METRICS_SCRATCH.drawH = drawH;
+  PROP_METRICS_SCRATCH.ax = ax;
+  PROP_METRICS_SCRATCH.ay = ay;
+  return PROP_METRICS_SCRATCH;
 }
 
 function drawGlassWallH(ctx, ex, _themeColors) {

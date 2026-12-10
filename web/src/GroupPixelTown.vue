@@ -31,12 +31,15 @@ import {
   OFFICE_CAMERA_PRESETS,
   RESIDENT_MODE_OPTIONS,
   VIVIDNESS_OPTIONS,
+  buildGroupEmployeesSignature,
   formatOfficeFloorplanLabel,
   formatTownEntryLoadingText,
   formatTownHour,
   getDayPhaseInfo,
   getWeatherInfo,
   resolveGroupDisplayName,
+  shouldRefetchSnapshotForEmployees,
+  townSnapshotCache,
 } from "./town-ui.js";
 import { needsAttention } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
@@ -85,9 +88,16 @@ const emit = defineEmits([
 
 const openNavigation = inject("openNavigation", null);
 
+function resolveResidentModeFromTown(t) {
+  if (!t) return "auto";
+  if (t.residentMode === "auto" || t.residentMode === "all" || t.residentMode === "off") return t.residentMode;
+  return t.showResidents === false ? "off" : "auto";
+}
+
 const stageEl = ref(null);
 const stageCanvas = ref(null);
-const loading = ref(true);
+const initialCachedSnapshot = props.groupId ? townSnapshotCache.get(props.groupId) : null;
+const loading = ref(!initialCachedSnapshot);
 const switchingStyle = ref(false);
 const loadError = ref("");
 
@@ -102,23 +112,35 @@ const stage25dLoadPct = ref(stage25dReady.value ? 100 : 0);
 const activePreset = ref("overview");
 
 // Low-frequency UI state (NEVER 60fps Canvas coordinates!)
-const snapshot = shallowRef(null);
-const npcs = shallowRef([]);
-const trophies = shallowRef([]);
-const unreadChronicle = ref(false);
-const activeWorldEvent = shallowRef(null);
+const snapshot = shallowRef(initialCachedSnapshot);
+const npcs = shallowRef(
+  Array.isArray(initialCachedSnapshot?.npcs) ? initialCachedSnapshot.npcs.map((n) => ({ ...n })) : [],
+);
+const trophies = shallowRef(
+  Array.isArray(initialCachedSnapshot?.trophies) ? [...initialCachedSnapshot.trophies] : [],
+);
+const unreadChronicle = ref(Boolean(initialCachedSnapshot?.unreadChronicle));
+const activeWorldEvent = shallowRef(initialCachedSnapshot?.town?.activeEvent || null);
 const latestBoardReactions = shallowRef(null);
 
 const initClock = computeTownClock(Date.now());
 const townHour = ref(initClock.townHour);
-const townDay = ref(initClock.townDay);
+const townDay = ref(
+  Number.isFinite(initialCachedSnapshot?.town?.townDay)
+    ? initialCachedSnapshot.town.townDay
+    : initClock.townDay,
+);
 const dayPhase = ref(initClock.dayPhase);
-const weather = ref("partly_cloudy");
-const vividness = ref(DEFAULT_VIVIDNESS_TIER);
-const residentMode = ref("auto"); // "auto" | "all" | "off"
-const budgetInfo = shallowRef(null);
+const weather = ref(initialCachedSnapshot?.town?.weather || "partly_cloudy");
+const vividness = ref(initialCachedSnapshot?.town?.vividness || DEFAULT_VIVIDNESS_TIER);
+const residentMode = ref(resolveResidentModeFromTown(initialCachedSnapshot?.town)); // "auto" | "all" | "off"
+const budgetInfo = shallowRef(initialCachedSnapshot?.town?.budget || null);
 const savingSettings = ref(false);
-const scheduledRest = ref("none"); // "none" | "nap" | "sleep"
+const scheduledRest = ref(
+  initialCachedSnapshot?.town?.scheduledRest === "nap" || initialCachedSnapshot?.town?.scheduledRest === "sleep"
+    ? initialCachedSnapshot.town.scheduledRest
+    : "none",
+); // "none" | "nap" | "sleep"
 const wakingAll = ref(false);
 const wakingNpcId = ref("");
 
@@ -150,7 +172,11 @@ function computeDeskTier(count) {
 
 const layoutCitizenCount = computed(() => {
   const snapCount = Array.isArray(npcs.value) ? npcs.value.length : 0;
-  const groupCount = Array.isArray(props.group?.employees) ? props.group.employees.length : 0;
+  const matchedGroup =
+    props.group && (!props.group.id || !props.groupId || props.group.id === props.groupId)
+      ? props.group
+      : null;
+  const groupCount = Array.isArray(matchedGroup?.employees) ? matchedGroup.employees.length : 0;
   return Math.max(1, snapCount || groupCount || 4);
 });
 
@@ -165,6 +191,10 @@ let engine = null;
 let preFocusCamera = null;
 let mountToken = 0;
 let snapshotToken = 0;
+let snapshotFetchInFlight = false;
+let snapshotFetchGroupId = "";
+let lastGroupEmployeesGroupId = props.groupId || "";
+let lastGroupEmployeesSig = buildGroupEmployeesSignature(props.group, props.groupId);
 let npcsMovementDirty = false;
 let lastViewportPayloadKey = "";
 let lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
@@ -399,13 +429,38 @@ function scheduleClockTick() {
   }, delayMs);
 }
 
-function resolveResidentModeFromTown(t) {
-  if (!t) return "auto";
-  if (t.residentMode === "auto" || t.residentMode === "all" || t.residentMode === "off") return t.residentMode;
-  return t.showResidents === false ? "off" : "auto";
+function syncSnapshotCache(gid = props.groupId, extra = {}) {
+  const targetGid = String(gid || "").trim();
+  const base = snapshot.value;
+  if (!targetGid || !base) return;
+  if (base.groupId && base.groupId !== targetGid) return;
+  const cachedSnap = {
+    ...base,
+    groupId: targetGid,
+    groupName: groupName.value || base.groupName || "",
+    npcs: Array.isArray(npcs.value) ? npcs.value.map((n) => ({ ...n })) : [],
+    trophies: Array.isArray(trophies.value) ? [...trophies.value] : [],
+    unreadChronicle: Boolean(unreadChronicle.value),
+    ...(extra.latestChronicle !== undefined ? { latestChronicle: extra.latestChronicle } : {}),
+    town: base.town
+      ? {
+          ...base.town,
+          groupId: targetGid,
+          townDay: townDay.value,
+          weather: weather.value,
+          vividness: vividness.value,
+          residentMode: residentMode.value,
+          showResidents: residentMode.value !== "off",
+          scheduledRest: scheduledRest.value,
+          activeEvent: activeWorldEvent.value,
+          budget: budgetInfo.value || base.town.budget,
+        }
+      : base.town,
+  };
+  townSnapshotCache.set(targetGid, cachedSnap);
 }
 
-function applySnapshotData(snap) {
+function applySnapshotData(snap, { persistCache = true } = {}) {
   if (!snap) return;
   snapshot.value = snap;
   if (snap.town) {
@@ -421,12 +476,16 @@ function applySnapshotData(snap) {
   } else {
     syncWallClock();
   }
-  npcs.value = Array.isArray(snap.npcs) ? snap.npcs : [];
+  npcs.value = Array.isArray(snap.npcs) ? snap.npcs.map((n) => ({ ...n })) : [];
   npcsMovementDirty = false;
-  trophies.value = Array.isArray(snap.trophies) ? snap.trophies : [];
+  trophies.value = Array.isArray(snap.trophies) ? [...snap.trophies] : [];
   unreadChronicle.value = Boolean(snap.unreadChronicle);
 
-  syncLayout(snap.groupId || props.groupId, layoutCitizenCount.value, { pushToEngine: true });
+  const targetGid = snap.groupId || props.groupId;
+  if (persistCache && targetGid) {
+    syncSnapshotCache(targetGid);
+  }
+  syncLayout(targetGid, layoutCitizenCount.value, { pushToEngine: true });
   engine?.setResidentMode(residentMode.value);
   const resolvedName = resolveGroupDisplayName(props.group, snap);
   engine?.applySnapshot(resolvedName ? { ...snap, groupName: resolvedName } : snap);
@@ -434,11 +493,14 @@ function applySnapshotData(snap) {
 
 async function fetchSnapshot() {
   if (!props.api || !props.groupId) return;
+  const targetGroupId = props.groupId;
   const reqToken = ++snapshotToken;
+  snapshotFetchInFlight = true;
+  snapshotFetchGroupId = targetGroupId;
   loading.value = !snapshot.value;
   loadError.value = "";
   try {
-    const snap = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/snapshot`);
+    const snap = await props.api(`/groups/${encodeURIComponent(targetGroupId)}/town/snapshot`);
     if (disposed || reqToken !== snapshotToken) return;
     if (snap) {
       applySnapshotData(snap);
@@ -449,6 +511,9 @@ async function fetchSnapshot() {
   } catch (e) {
     if (!disposed && reqToken === snapshotToken) loadError.value = e?.message || "加载工作室状态失败";
   } finally {
+    if (reqToken === snapshotToken) {
+      snapshotFetchInFlight = false;
+    }
     if (!disposed && reqToken === snapshotToken) loading.value = false;
   }
 }
@@ -903,13 +968,17 @@ async function mountOfficeEngine(targetStyle) {
     if (disposed || token !== mountToken || !factory) return;
 
     const layout = syncLayout(props.groupId, layoutCitizenCount.value, { pushToEngine: false });
+    const matchedGroupEmployees =
+      props.group && (!props.group.id || !props.groupId || props.group.id === props.groupId) && Array.isArray(props.group.employees)
+        ? props.group.employees
+        : [];
     const options = {
       layout,
       groupId: props.groupId || layout.groupId,
       groupName: groupName.value,
       layoutSeed: 0,
       citizenCount: layoutCitizenCount.value,
-      initialEmployees: props.group?.employees || [],
+      initialEmployees: matchedGroupEmployees.length ? matchedGroupEmployees : (npcs.value || []),
       residentMode: residentMode.value,
       showResidents: residentMode.value !== "off",
       residents: TOWN_RESIDENTS,
@@ -1001,6 +1070,7 @@ async function updateTownSetting(patch) {
       residentMode.value = resolveResidentModeFromTown(res);
       engine?.setResidentMode(residentMode.value);
       if (res.budget) budgetInfo.value = res.budget;
+      syncSnapshotCache(props.groupId);
     }
     if (isViewportHeartbeatActive()) {
       void reportViewport(getCurrentViewportSummary(), { force: true });
@@ -1068,6 +1138,14 @@ function onChronicleFocusNpc(payload) {
   engine?.flyToNpc(employeeId);
 }
 
+function onChronicleMarkedRead() {
+  unreadChronicle.value = false;
+  if (snapshot.value) {
+    snapshot.value = { ...snapshot.value, unreadChronicle: false };
+  }
+  syncSnapshotCache(props.groupId);
+}
+
 function upsertTrophy(trophy) {
   if (!trophy?.id) return;
   const list = [...(trophies.value || [])];
@@ -1075,6 +1153,7 @@ function upsertTrophy(trophy) {
   if (idx >= 0) list[idx] = trophy;
   else list.push(trophy);
   trophies.value = list;
+  syncSnapshotCache(props.groupId);
   engine?.triggerConfetti();
 }
 
@@ -1221,6 +1300,7 @@ function mergeNpcIntents(intents) {
       snapshot.value = { ...snapshot.value, npcs: curList };
     }
   }
+  syncSnapshotCache(props.groupId);
 }
 
 async function handleWakeNpc(payload) {
@@ -1309,6 +1389,8 @@ function handleTownEvent(ev) {
     }
     if (Array.isArray(ev.data.intents) && ev.data.intents.length) {
       mergeNpcIntents(ev.data.intents);
+    } else {
+      syncSnapshotCache(props.groupId);
     }
     engine?.applyEvent(ev);
     return;
@@ -1345,6 +1427,7 @@ function handleTownEvent(ev) {
     }
     if (ev.data.weather) weather.value = ev.data.weather;
     syncWallClock(ev.data.townDay);
+    syncSnapshotCache(props.groupId);
     engine?.applyEvent(ev);
     if (ev.data.event?.effect === "fireworks") engine?.triggerFireworks();
     else if (ev.data.event?.effect === "confetti") engine?.triggerConfetti();
@@ -1353,6 +1436,14 @@ function handleTownEvent(ev) {
 
   if (ev.type === "town_chronicle" && ev.data?.chronicle) {
     unreadChronicle.value = true;
+    if (snapshot.value) {
+      snapshot.value = {
+        ...snapshot.value,
+        latestChronicle: ev.data.chronicle,
+        unreadChronicle: true,
+      };
+    }
+    syncSnapshotCache(props.groupId, { latestChronicle: ev.data.chronicle });
     engine?.applyEvent(ev);
     return;
   }
@@ -1393,7 +1484,10 @@ watch(() => props.officeStyle, (nextPropStyle) => {
   }
 });
 
-watch(() => groupMapUserKey(props.user), () => {
+watch(() => groupMapUserKey(props.user), (nextKey, prevKey) => {
+  if (prevKey && nextKey !== prevKey) {
+    townSnapshotCache.clear();
+  }
   if (normalizeOfficeStyle(props.officeStyle, null)) return;
   const synced = officeStylePref.syncUser(props.user);
   if (synced !== requestedStyle.value) {
@@ -1402,8 +1496,15 @@ watch(() => groupMapUserKey(props.user), () => {
   }
 });
 
-watch(() => props.groupId, (gid) => {
+watch(() => props.groupId, (gid, prevGid) => {
+  if (prevGid && snapshot.value) {
+    syncSnapshotCache(prevGid);
+  }
   snapshotToken++;
+  snapshotFetchInFlight = false;
+  snapshotFetchGroupId = "";
+  lastGroupEmployeesGroupId = gid || "";
+  lastGroupEmployeesSig = buildGroupEmployeesSignature(props.group, gid);
   clearViewportRetry();
   lastViewportPayloadKey = "";
   lastTownEventSeq = props.townEvent?.__townQueue ? (Number(props.townEvent.seq) || 0) : 0;
@@ -1411,7 +1512,6 @@ watch(() => props.groupId, (gid) => {
   npcsMovementDirty = false;
   wakingAll.value = false;
   wakingNpcId.value = "";
-  scheduledRest.value = "none";
   preFocusCamera = null;
   selectedNpcId.value = "";
   mobileDrawerSheetHeight.value = 0;
@@ -1421,8 +1521,21 @@ watch(() => props.groupId, (gid) => {
   quickDraft.value = "";
   latestBoardReactions.value = null;
   activePreset.value = "overview";
-  snapshot.value = null;
-  syncLayout(gid, layoutCitizenCount.value, { pushToEngine: true });
+  loadError.value = "";
+
+  const cached = gid ? townSnapshotCache.get(gid) : null;
+  if (cached) {
+    loading.value = false;
+    applySnapshotData(cached, { persistCache: false });
+  } else {
+    scheduledRest.value = "none";
+    snapshot.value = null;
+    npcs.value = [];
+    trophies.value = [];
+    unreadChronicle.value = false;
+    activeWorldEvent.value = null;
+    syncLayout(gid, layoutCitizenCount.value, { pushToEngine: true });
+  }
   syncViewportHeartbeat();
   void fetchSnapshot();
 });
@@ -1432,9 +1545,31 @@ watch(groupName, (nextName) => {
 });
 
 watch(
-  () => (props.group?.employees || []).map((e) => `${e.id}:${e.sleeping ? 1 : 0}`).join(","),
-  (sig, prev) => {
-    if (prev !== undefined && sig !== prev && props.groupId) {
+  () => buildGroupEmployeesSignature(props.group, props.groupId),
+  (nextSig) => {
+    const gid = props.groupId || "";
+    if (!gid) {
+      lastGroupEmployeesGroupId = "";
+      lastGroupEmployeesSig = null;
+      return;
+    }
+    const prevSig = lastGroupEmployeesGroupId === gid ? lastGroupEmployeesSig : null;
+    lastGroupEmployeesGroupId = gid;
+    if (nextSig === null) return;
+    lastGroupEmployeesSig = nextSig;
+    const snapshotSig =
+      snapshot.value && (!snapshot.value.groupId || snapshot.value.groupId === gid)
+        ? buildGroupEmployeesSignature({ employees: snapshot.value.npcs })
+        : null;
+    if (
+      shouldRefetchSnapshotForEmployees({
+        groupId: gid,
+        prevSig,
+        nextSig,
+        snapshotInFlight: snapshotFetchInFlight && snapshotFetchGroupId === gid,
+        snapshotSig,
+      })
+    ) {
       void fetchSnapshot();
     }
   },
@@ -1509,12 +1644,16 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (props.groupId && snapshot.value) {
+    syncSnapshotCache(props.groupId);
+  }
   if (props.groupId) {
     void reportViewport({ hidden: true, mode: "classic" }, { force: true, allowDuringUnmount: true });
   }
   disposed = true;
   mountToken++;
   snapshotToken++;
+  snapshotFetchInFlight = false;
   cancelPendingPaint();
   clearTimeout(clockTimer);
   clearViewportRetry();
@@ -2046,7 +2185,7 @@ defineExpose({ openNpcDrawer });
         @open-task="onChronicleOpenTask"
         @open-chat="onChronicleOpenChat"
         @focus-npc="onChronicleFocusNpc"
-        @marked-read="unreadChronicle = false"
+        @marked-read="onChronicleMarkedRead"
       />
 
       <!-- STUDIO TROPHY DISPLAY SHELF MODAL -->

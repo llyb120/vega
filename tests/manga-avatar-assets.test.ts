@@ -67,8 +67,14 @@ function rgbDist(a: readonly [number, number, number], b: readonly [number, numb
   return Math.sqrt(dr * dr + dg * dg + db * db);
 }
 
-test("manga avatar manifest.json schema covers all 20 roles with portrait, anim, and mask paths", () => {
+test("manga avatar manifest.json and bundled MANGA_AVATAR_MANIFEST cover all 20 roles with portrait, anim, and mask paths", async () => {
   const manifest = loadJson(MANGA_MANIFEST_PATH);
+  const { MANGA_AVATAR_MANIFEST } = await import("../web/src/manga-avatar-manifest.js");
+  assert.deepEqual(
+    MANGA_AVATAR_MANIFEST,
+    manifest,
+    "bundled web/src/manga-avatar-manifest.js must match web/public/avatars/manga/manifest.json exactly",
+  );
   assert.ok(Number.isInteger(manifest.version) && manifest.version >= 1, `Invalid manifest version: ${manifest.version}`);
   assert.equal(manifest.portraitSize, 256, `portraitSize must be 256, got ${manifest.portraitSize}`);
   assert.equal(manifest.animCols, 4, `animCols must be 4, got ${manifest.animCols}`);
@@ -406,9 +412,106 @@ test("avatar-assets.js loads safely in Node without DOM/Image and exposes expect
 
   const unsub = mod.initMangaAvatarAssets(() => {});
   if (typeof unsub === "function") unsub();
+  assert.ok(mod.getMangaAvatarManifest()?.roles?.coder, "inlined MANGA_AVATAR_MANIFEST is synchronously available");
   assert.equal(mod.getMangaPortraitPair("coder"), null);
   assert.equal(mod.getMangaAnimPair("coder"), null);
   assert.equal(mod.hasMangaAvatarReady("coder"), false);
+  assert.equal(mod.hasMangaAnimReady("coder"), false);
+});
+
+test("avatar-assets.js eliminates the 81-file preload storm: zero manifest fetch, zero eager portraits/anims, strictly on-demand loading", async () => {
+  const mod = await import("../web/src/avatar-assets.js");
+  const origImage = (globalThis as any).Image;
+  const origFetch = (globalThis as any).fetch;
+  let fetchCalls = 0;
+
+  const requestedUrls: string[] = [];
+  const pending: Array<{ src: string; resolve: () => void }> = [];
+
+  class FakeAvatarImage {
+    _src = "";
+    decoding = "auto";
+    fetchPriority = "auto";
+    naturalWidth = 0;
+    naturalHeight = 0;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    get src() { return this._src; }
+    set src(val: string) {
+      this._src = val;
+      requestedUrls.push(val);
+      pending.push({
+        src: val,
+        resolve: () => {
+          this.naturalWidth = val.includes("_anim") ? 768 : 256;
+          this.naturalHeight = val.includes("_anim") ? 384 : 256;
+          this.onload?.();
+        },
+      });
+    }
+  }
+
+  try {
+    mod._resetMangaAvatarAssetsForTests();
+    (globalThis as any).Image = FakeAvatarImage;
+    (globalThis as any).fetch = () => {
+      fetchCalls++;
+      throw new Error("manifest.json fetch must never be called");
+    };
+
+    const unsub = mod.initMangaAvatarAssets(() => {});
+    // Wait past the old +120ms kickRemainingAnims timer
+    await new Promise((r) => setTimeout(r, 180));
+
+    assert.equal(fetchCalls, 0, "initMangaAvatarAssets must not fetch manifest.json");
+    assert.equal(
+      requestedUrls.length,
+      0,
+      `initMangaAvatarAssets must NOT eagerly fetch portraits or anim sheets, got ${requestedUrls.length}: ${requestedUrls.join(", ")}`,
+    );
+
+    // Pure readiness checks must NOT trigger network loads
+    assert.equal(mod.hasMangaAvatarReady("coder"), false);
+    assert.equal(mod.hasMangaAnimReady("coder"), false);
+    assert.equal(requestedUrls.length, 0);
+
+    // Requesting a single role's portrait loads ONLY that role's portrait + portrait_mask (no anim, no other roles!)
+    mod.preloadMangaRole("coder", false);
+    assert.deepEqual(
+      [...requestedUrls].sort(),
+      ["/avatars/manga/coder_portrait.webp", "/avatars/manga/coder_portrait_mask.webp"],
+      "preloadMangaRole(role, false) must fetch ONLY that role's portrait and mask",
+    );
+
+    // Shimmer loading state preserved while in-flight
+    const loadingState = mod.getMangaAvatarLoadState("coder", 1500);
+    assert.equal(loadingState.loading, true);
+    assert.equal(loadingState.ready, false);
+
+    // Resolve portrait + portraitMask
+    for (const item of pending.splice(0)) item.resolve();
+    const readyState = mod.getMangaAvatarLoadState("coder", 1500);
+    assert.equal(readyState.ready, true);
+    assert.equal(readyState.loading, false);
+    assert.equal(mod.hasMangaAvatarReady("coder"), true);
+    assert.equal(mod.hasMangaAnimReady("coder"), false);
+    assert.equal(requestedUrls.some((u) => u.includes("_anim")), false, "no anim sheets loaded before requested");
+
+    // Requesting animated clip loads ONLY that role's anim + anim_mask strictly on demand
+    assert.equal(mod.getMangaAnimPair("coder"), null);
+    assert.equal(requestedUrls.length, 4);
+    assert.ok(requestedUrls.includes("/avatars/manga/coder_anim.webp"));
+    assert.ok(requestedUrls.includes("/avatars/manga/coder_anim_mask.webp"));
+    for (const item of pending.splice(0)) item.resolve();
+    assert.equal(mod.hasMangaAnimReady("coder"), true);
+    assert.ok(mod.getMangaAnimPair("coder")?.baseImg);
+
+    unsub();
+  } finally {
+    mod._resetMangaAvatarAssetsForTests();
+    (globalThis as any).Image = origImage;
+    (globalThis as any).fetch = origFetch;
+  }
 });
 
 test("2.5D office employee characters expose valid walk/actions garment recolor masks matching sheet dimensions", async () => {

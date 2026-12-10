@@ -398,7 +398,9 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
 
     // Sticky bed assignment on subsequent tick (no shuffling!) + 0 LLM drama tokens while resting
     const bedMapBefore = new Map(noonBedHolders.map((n) => [n.employeeId, n.bedId]));
-    llmCalls = 0; // exclude offline-return Studio Briefing from 10:00 -> 12:15 (>2h offline jump)
+    // Wait for background offline-return Studio Briefing from 10:00 -> 12:15 (>2h offline jump) before resetting counter
+    await engine.town.waitForPendingChronicle(group.id);
+    llmCalls = 0;
     fakeNow = beijingTimestamp(2026, 11, 6, 12, 20);
     await engine.town.tickGroup(group.id, fakeNow);
     for (const [eid, bid] of bedMapBefore) {
@@ -458,7 +460,9 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
     assert.equal(snapNight.npcs.find((x) => x.employeeId === busyRunId)?.priority, "task_running");
 
     // Still 0 LLM drama calls at night while idle bots sleep!
-    llmCalls = 0; // exclude offline-return Studio Briefing from 13:30 -> 23:30 (>2h offline jump)
+    // Wait for background offline-return Studio Briefing from 13:30 -> 23:30 (>2h offline jump) before resetting counter
+    await engine.town.waitForPendingChronicle(group.id);
+    llmCalls = 0;
     await engine.town.tickGroup(group.id, fakeNow + 5_000);
     await sleep(15);
     assert.equal(llmCalls, 0, "night sleepers must consume 0 LLM drama tokens");
@@ -1404,14 +1408,29 @@ test("disabled side quests (legacy rows ignored safely), trophies (real task anc
     const trDup = await engine.town.claimTrophy(u1, group.id, { taskId: "t_real_web_1" });
     assert.equal(trDup.id, tr1.id, "claiming trophy twice for same taskId should deduplicate");
 
-    // 3) Offline fast-forward (>= 2h offline) generates 《工作室简报》 and writes involved NPCs' episodic ring!
+    // 3) Offline fast-forward (>= 2h offline) dispatches 《工作室简报》 asynchronously in background,
+    // emits `town_chronicle` SSE, and writes involved NPCs' episodic ring without blocking getSnapshot!
     fakeNow += 3 * 60 * 60_000; // jump 3 real hours
+    const chronicleEvents: any[] = [];
+    const onChronEv = (ev: any) => {
+      if (ev.type === "town_chronicle") chronicleEvents.push(ev);
+    };
+    engine.events.on("event", onChronEv);
     const snapBack = await engine.town.getSnapshot(u1, group.id);
-    assert(snapBack.latestChronicle, "returning after 3 real hours should publish a Studio Briefing");
-    assert(snapBack.latestChronicle.title.includes("工作室简报"));
-    assert.equal(snapBack.unreadChronicle, true);
-    assert(snapBack.latestChronicle.items.length >= 2);
-    const involvedId = snapBack.latestChronicle.items[0].involvedEmployeeIds[0];
+    assert.equal(snapBack.groupId, group.id);
+    const publishedChronicle = await engine.town.waitForPendingChronicle(group.id);
+    engine.events.off("event", onChronEv);
+    assert(publishedChronicle, "returning after 3 real hours should publish a Studio Briefing in background");
+    assert(
+      chronicleEvents.some((e) => e.data?.groupId === group.id && e.data?.chronicle?.id === publishedChronicle.id),
+      "background Studio Briefing must push town_chronicle SSE upon completion",
+    );
+    assert(publishedChronicle.title.includes("工作室简报"));
+    assert(publishedChronicle.items.length >= 2);
+    const snapAfterChronicle = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapAfterChronicle.latestChronicle?.id, publishedChronicle.id);
+    assert.equal(snapAfterChronicle.unreadChronicle, true);
+    const involvedId = publishedChronicle.items[0].involvedEmployeeIds[0];
     if (involvedId) {
       const ep = await getEpisodicEntries(store, involvedId, { now: fakeNow, groupId: group.id });
       assert(ep.some((e) => e.kind === "chronicle"), "briefing item must sync into involved NPC's episodic ring");
@@ -1420,7 +1439,7 @@ test("disabled side quests (legacy rows ignored safely), trophies (real task anc
     assert(unreadCheck.chronicles.length >= 1);
     assert.equal(unreadCheck.unread, true);
     assert(Array.isArray(unreadCheck.moments) && unreadCheck.moments.length >= 1);
-    assert(unreadCheck.moments.some((m) => m.kind === "digest" && m.id === `digest:${snapBack.latestChronicle!.id}`));
+    assert(unreadCheck.moments.some((m) => m.kind === "digest" && m.id === `digest:${publishedChronicle.id}`));
     const readChronicles = await engine.town.getChronicles(u1, group.id, { markRead: true });
     assert(readChronicles.chronicles.length >= 1);
     assert.equal(readChronicles.unread, false);
@@ -2669,6 +2688,143 @@ test("Moments feed throttles frequent ambient chatter, deduplicates repeated enc
     assert.ok(bubble1, "live street bubble must still emit for canvas");
     const afterEp = await getEpisodicEntries(store, empC, { now: fakeNow, groupId: group.id });
     assert.equal(afterEp.length, beforeEp.length, "street bubble within 30m of recent activity must not spam episodic memory");
+  } finally {
+    await close();
+  }
+});
+
+test("getSnapshot returns immediately without awaiting slow/hanging chronicle LLM, deduplicates concurrent runs, preserves SSE push & recovers from errors", async () => {
+  let fakeNow = beijingTimestamp(2026, 11, 10, 10, 0); // 10:00 CST
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: true, now: () => fakeNow });
+  try {
+    const empIds: string[] = [];
+    for (let i = 1; i <= 6; i++) {
+      empIds.push(await makeEmp(`并发行者${i}`, "u1"));
+    }
+    const group = await engine.groups.create(u1, { name: "异步简报低延迟组", employees: empIds });
+
+    // Initial snapshot seeds town & NPC worlds cleanly
+    const initSnap = await engine.town.getSnapshot(u1, group.id);
+    assert.deepEqual(
+      initSnap.npcs.map((n) => n.employeeId),
+      empIds,
+      "parallelized getSnapshot must preserve exact deterministic employee ordering",
+    );
+
+    // Install a hanging LLM mock to prove getSnapshot() NEVER awaits chronicle LLM calls
+    let llmCalls = 0;
+    let releaseLlm!: () => void;
+    let failNextLlm = false;
+    const firstLlmStarted = new Promise<void>((yes) => {
+      engine.providers.chat = (async () => {
+        llmCalls += 1;
+        if (failNextLlm) {
+          throw new Error("simulated chronicle upstream timeout");
+        }
+        if (llmCalls === 1) yes();
+        await new Promise<void>((resolve) => {
+          releaseLlm = resolve;
+        });
+        return {
+          role: "assistant",
+          calls: [
+            {
+              id: "c_chronicle_async",
+              name: "emit_chronicle",
+              arguments: {
+                title: "《工作室简报》第 1 期",
+                subtitle: "离线三小时后的温暖播报",
+                items: [
+                  {
+                    headline: "咖啡吧新品手冲试喝",
+                    body: "大家在茶水间围着老麦尝了新到的埃塞水洗豆，气氛很轻松。",
+                    zone: "tavern",
+                    involvedEmployeeIds: [empIds[0], empIds[1]],
+                    kind: "social",
+                  },
+                  {
+                    headline: "战略室看板整理完毕",
+                    body: "研发节奏稳步推进，午后任务看板条理清晰。",
+                    zone: "guild_board",
+                    involvedEmployeeIds: [empIds[2]],
+                    kind: "work",
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }) as any;
+    });
+
+    const chronicleEvents: any[] = [];
+    engine.events.on("event", (ev) => {
+      if (ev.type === "town_chronicle" && ev.data?.groupId === group.id) {
+        chronicleEvents.push(ev.data.chronicle);
+      }
+    });
+
+    // Jump 3 real hours offline (>= offlineThresholdMs) & fire TWO concurrent getSnapshot() requests
+    fakeNow += 3 * 60 * 60_000;
+    const t0 = Date.now();
+    const [snap1, snap2] = await Promise.all([
+      engine.town.getSnapshot(u1, group.id),
+      engine.town.getSnapshot(u1, group.id),
+    ]);
+    const elapsedMs = Date.now() - t0;
+
+    // Both snapshots must resolve immediately while the LLM promise is STILL hanging!
+    assert.equal(snap1.npcs.length, 6);
+    assert.deepEqual(snap1.npcs.map((n) => n.employeeId), empIds);
+    assert.deepEqual(snap2.npcs.map((n) => n.employeeId), empIds);
+    assert.equal(chronicleEvents.length, 0, "LLM is still hanging so chronicle has not completed yet");
+    assert.equal(engine.town.isChronicleInFlight(group.id), true, "background chronicle lock must be active");
+    assert(elapsedMs < 2_000, `getSnapshot should return promptly without blocking on LLM, took ${elapsedMs}ms`);
+
+    await firstLlmStarted;
+    assert.equal(llmCalls, 1, "concurrent getSnapshot calls must dedupe to a single background chronicle LLM request");
+
+    // Even a rapid overlapping fastForwardOfflineIfNeeded call while LLM is in-flight must NOT fire a 2nd LLM call
+    const rawGroup = (await engine.groups.get(group.id))!;
+    const staleTown = await engine.town.ensureTownState(group.id, fakeNow);
+    staleTown.lastActiveAt = fakeNow - 4 * 60 * 60_000;
+    await engine.town.fastForwardOfflineIfNeeded(rawGroup, staleTown, fakeNow);
+    await sleep(10);
+    assert.equal(llmCalls, 1, "in-flight per-group dedupe Set must block overlapping background chronicle triggers");
+
+    // Concurrent settings mutation while chronicle LLM is in-flight must NOT be clobbered when chronicle finishes!
+    await engine.town.updateSettings(u1, group.id, { vividness: "vivid" });
+
+    // Release hanging LLM and verify clean background completion + SSE push + metadata persistence
+    releaseLlm();
+    const published = await engine.town.waitForPendingChronicle(group.id);
+    assert(published, "background chronicle should resolve cleanly once LLM finishes");
+    assert.equal(published.source, "llm");
+    assert.equal(engine.town.isChronicleInFlight(group.id), false, "dedupe lock must release in finally");
+    assert.equal(chronicleEvents.length, 1, "background chronicle must preserve town_chronicle SSE push");
+    assert.equal(chronicleEvents[0].id, published.id);
+
+    const townAfter = await engine.town.ensureTownState(group.id, fakeNow);
+    assert.equal(townAfter.vividness, "vivid", "background chronicle save must not clobber concurrent settings update");
+    assert.equal(townAfter.latestChronicleId, published.id);
+
+    const snapAfter = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapAfter.latestChronicle?.id, published.id);
+    assert.equal(snapAfter.unreadChronicle, true);
+
+    // Error resilience: if background LLM rejects, getSnapshot still succeeds & dedupe lock cleanly releases
+    failNextLlm = true;
+    fakeNow += 3 * 60 * 60_000;
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const snapOnErr = await engine.town.getSnapshot(u1, group.id);
+      assert.equal(snapOnErr.npcs.length, 6);
+      await engine.town.waitForPendingChronicle(group.id);
+      assert.equal(engine.town.isChronicleInFlight(group.id), false, "dedupe lock must release even after LLM error");
+    } finally {
+      console.warn = origWarn;
+    }
   } finally {
     await close();
   }

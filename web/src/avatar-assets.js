@@ -1,14 +1,15 @@
-// Browser-safe, Node-safe preloader & bounded LRU cache for 2D Illustrated Manga Avatars.
-// Loads `/avatars/manga/manifest.json` and decodes `<role>_portrait.webp` + `_mask`
-// and 4×2 `<role>_anim.webp` + `_mask`, applying 3-stop cel-ramp mask recoloring once per
+// Browser-safe, Node-safe on-demand loader & bounded LRU cache for 2D Illustrated Manga Avatars.
+// Bundles `MANGA_AVATAR_MANIFEST` inline (zero manifest HTTP RTT) and decodes
+// `<role>_portrait.webp` + `_mask` and 4×2 `<role>_anim.webp` + `_mask` STRICTLY ON DEMAND
+// when a specific role is requested/rendered, applying 3-stop cel-ramp mask recoloring once per
 // `(role, hex)` and caching the resulting offscreen `<canvas>` / WebP data URLs.
 //
 // In Node (e.g. `npx.cmd tsx --test`), `Image` is undefined so `initMangaAvatarAssets`
 // cleanly no-ops and all asset getters return `null` / `""` / `false`.
 
 import { hexToRgb, normalizeAvatarHex, recolorCanvasWithMask } from "./avatar-recolor.js";
+import { MANGA_AVATAR_MANIFEST } from "./manga-avatar-manifest.js";
 
-const DEFAULT_MANIFEST_URL = "/avatars/manga/manifest.json";
 const ASSET_BASE_PREFIX = "/avatars/manga/";
 
 const MAX_TRANSPARENT_PORTRAIT_CACHE = 64;
@@ -17,8 +18,8 @@ const MAX_PORTRAIT_URL_CACHE = 128;
 const MAX_ANIM_CANVAS_CACHE = 24;
 
 let started = false;
-let manifestData = null;
-let manifestSettled = false;
+let manifestData = MANGA_AVATAR_MANIFEST;
+let manifestSettled = true;
 let notifyScheduled = false;
 
 const listeners = new Set();
@@ -35,11 +36,11 @@ const stats = {
   total: 0,
   loaded: 0,
   failed: 0,
-  ready: false,
+  ready: true,
 };
 
 function canLoadInBrowser() {
-  return typeof Image !== "undefined" && typeof fetch === "function";
+  return typeof Image !== "undefined";
 }
 
 function nowMsSafe() {
@@ -52,6 +53,12 @@ function sanitizeRoleId(role) {
   if (typeof role !== "string") return "";
   const trimmed = role.trim();
   return /^[a-z0-9_-]+$/i.test(trimmed) ? trimmed : "";
+}
+
+function extractSrc(entry) {
+  if (typeof entry === "string") return entry;
+  if (entry && typeof entry === "object" && typeof entry.src === "string") return entry.src;
+  return "";
 }
 
 function getOrCreateRoleRecord(roleId, entry = null, defaults = null) {
@@ -115,6 +122,22 @@ function getOrCreateRoleRecord(roleId, entry = null, defaults = null) {
   return record;
 }
 
+function seedRoleRecordsFromManifest(data) {
+  if (!data || typeof data !== "object") return;
+  const cols = Number.isFinite(data.animCols) && data.animCols > 0 ? data.animCols : 4;
+  const rows = Number.isFinite(data.animRows) && data.animRows > 0 ? data.animRows : 2;
+  const cellSize = Number.isFinite(data.cellSize) && data.cellSize > 0 ? data.cellSize : 192;
+  const rolesObj = data.roles && typeof data.roles === "object" ? data.roles : {};
+
+  for (const [roleId, entry] of Object.entries(rolesObj)) {
+    if (!entry || typeof entry !== "object") continue;
+    getOrCreateRoleRecord(roleId, entry, { cols, rows, cellSize });
+  }
+}
+
+// Register all manifest role metadata synchronously at import time (ZERO image fetches).
+seedRoleRecordsFromManifest(manifestData);
+
 function lruGet(map, key) {
   const val = map.get(key);
   if (val === undefined) return undefined;
@@ -138,22 +161,21 @@ function resolveAssetUrl(src) {
   if (typeof src !== "string" || !src) return "";
   const trimmed = src.trim();
   if (!trimmed) return "";
+  let url = trimmed;
   if (
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("data:") ||
-    trimmed.startsWith("blob:")
+    !trimmed.startsWith("/") &&
+    !trimmed.startsWith("http://") &&
+    !trimmed.startsWith("https://") &&
+    !trimmed.startsWith("data:") &&
+    !trimmed.startsWith("blob:")
   ) {
-    return trimmed;
+    url = ASSET_BASE_PREFIX + trimmed.replace(/^\.\//, "");
   }
-  return ASSET_BASE_PREFIX + trimmed.replace(/^\.\//, "");
-}
-
-function extractSrc(entry) {
-  if (typeof entry === "string") return entry;
-  if (entry && typeof entry === "object" && typeof entry.src === "string") return entry.src;
-  return "";
+  const ver = manifestData?.assetVersion;
+  if (ver && !url.startsWith("data:") && !url.startsWith("blob:") && !url.includes("?")) {
+    url = `${url}?v=${encodeURIComponent(String(ver))}`;
+  }
+  return url;
 }
 
 function updateReadyFlag() {
@@ -176,6 +198,7 @@ function notifyListeners() {
 }
 
 function loadImage(src, onSettled, priority = "low") {
+  if (!canLoadInBrowser()) return;
   const url = resolveAssetUrl(src);
   if (!url) {
     stats.total++;
@@ -186,6 +209,7 @@ function loadImage(src, onSettled, priority = "low") {
   }
 
   stats.total++;
+  updateReadyFlag();
   const img = new Image();
   img.decoding = "async";
   if (priority) {
@@ -222,8 +246,8 @@ function loadImage(src, onSettled, priority = "low") {
   img.src = url;
 }
 
-function startPortraitLoad(record, priority = "low") {
-  if (!record || record.portraitStarted) return;
+function startPortraitLoad(record, priority = "high") {
+  if (!canLoadInBrowser() || !record || record.portraitStarted) return;
   record.portraitStarted = true;
   record.portraitRequestedAt = nowMsSafe();
 
@@ -249,8 +273,8 @@ function startPortraitLoad(record, priority = "low") {
   }
 }
 
-function startAnimLoad(record, priority = "low") {
-  if (!record || record.animStarted) return;
+function startAnimLoad(record, priority = "high") {
+  if (!canLoadInBrowser() || !record || record.animStarted) return;
   record.animStarted = true;
   record.animRequestedAt = nowMsSafe();
 
@@ -276,61 +300,11 @@ function startAnimLoad(record, priority = "low") {
   }
 }
 
-function ingestManifest(data) {
-  if (!data || typeof data !== "object") {
-    manifestSettled = true;
-    updateReadyFlag();
-    notifyListeners();
-    return;
-  }
-
-  manifestData = data;
-  manifestSettled = true;
-
-  const cols = Number.isFinite(data.animCols) && data.animCols > 0 ? data.animCols : 4;
-  const rows = Number.isFinite(data.animRows) && data.animRows > 0 ? data.animRows : 2;
-  const cellSize = Number.isFinite(data.cellSize) && data.cellSize > 0 ? data.cellSize : 192;
-  const rolesObj = data.roles && typeof data.roles === "object" ? data.roles : {};
-
-  for (const [roleId, entry] of Object.entries(rolesObj)) {
-    if (!entry || typeof entry !== "object") continue;
-    getOrCreateRoleRecord(roleId, entry, { cols, rows, cellSize });
-  }
-
-  // 1. Prioritize any anim sheets requested before manifest settled.
-  for (const roleId of priorityAnimRoles) {
-    const rec = roleRecords.get(roleId);
-    if (rec) {
-      startPortraitLoad(rec, "high");
-      startAnimLoad(rec, "high");
-    }
-  }
-
-  // 2. Load remaining lightweight portraits + masks in background so grids appear crisp fast.
-  for (const record of roleRecords.values()) {
-    if (record.inManifest) startPortraitLoad(record, "low");
-  }
-
-  // 3. Defer remaining unrequested 4×2 anim sheets slightly so prioritized portraits claim bandwidth first.
-  const kickRemainingAnims = () => {
-    for (const record of roleRecords.values()) {
-      if (record.inManifest) startAnimLoad(record, "low");
-    }
-  };
-  if (typeof setTimeout === "function") {
-    const timer = setTimeout(kickRemainingAnims, 120);
-    if (timer && typeof timer.unref === "function") timer.unref();
-  } else {
-    Promise.resolve().then(kickRemainingAnims);
-  }
-
-  updateReadyFlag();
-  notifyListeners();
-}
-
 /**
- * Idempotent asset initializer for 2D illustrated manga avatars.
- * Safe no-op in Node environments where `Image` or `fetch` are unavailable.
+ * Idempotent asset subscriber for 2D illustrated manga avatars.
+ * Uses the inline-bundled `MANGA_AVATAR_MANIFEST` (zero `manifest.json` HTTP RTT) and does NOT
+ * eagerly preload all 20 roles or `*_anim` sheets — portraits & anims load strictly on demand.
+ * Safe no-op in Node environments where `Image` is unavailable.
  * Returns an unsubscribe callback to detach `onLoaded`.
  */
 export function initMangaAvatarAssets(onLoaded) {
@@ -359,36 +333,24 @@ export function initMangaAvatarAssets(onLoaded) {
   }
 
   started = true;
-  fetch(DEFAULT_MANIFEST_URL)
-    .then((res) => {
-      if (!res || !res.ok) {
-        throw new Error(`HTTP ${res ? res.status : "ERR"}`);
-      }
-      return res.json();
-    })
-    .then((json) => {
-      ingestManifest(json);
-    })
-    .catch(() => {
-      manifestSettled = true;
-      updateReadyFlag();
-      notifyListeners();
-    });
-
+  seedRoleRecordsFromManifest(manifestData);
+  updateReadyFlag();
   return unsubscribe;
 }
 
-/** Request prioritized decoding of a role's portrait (and optionally 4×2 anim sheet) with zero manifest waterfall. */
+/** Request prioritized on-demand decoding of a single role's portrait (and optionally 4×2 anim sheet). */
 export function preloadMangaRole(role, includeAnim = false) {
   if (!canLoadInBrowser()) return;
   const safeRole = sanitizeRoleId(role);
   if (!safeRole) return;
   if (!started) initMangaAvatarAssets();
-  if (includeAnim) priorityAnimRoles.add(safeRole);
-  const rec = getOrCreateRoleRecord(safeRole);
+  const rec = roleRecords.get(safeRole);
   if (!rec) return;
   startPortraitLoad(rec, "high");
-  if (includeAnim) startAnimLoad(rec, "high");
+  if (includeAnim) {
+    priorityAnimRoles.add(safeRole);
+    startAnimLoad(rec, "high");
+  }
 }
 
 /**
@@ -437,7 +399,12 @@ export function getMangaAvatarManifest() {
 export function getMangaPortraitPair(role) {
   if (typeof role !== "string" || !role) return null;
   const rec = roleRecords.get(role);
-  if (!rec || !rec.portraitImg || !rec.portraitMaskDone) return null;
+  if (!rec) return null;
+  if (!rec.portraitStarted && canLoadInBrowser()) {
+    if (!started) initMangaAvatarAssets();
+    startPortraitLoad(rec, "high");
+  }
+  if (!rec.portraitImg || !rec.portraitMaskDone) return null;
   return {
     baseImg: rec.portraitImg,
     maskImg: rec.portraitMaskImg,
@@ -448,11 +415,12 @@ export function getMangaPortraitPair(role) {
 export function getMangaAnimPair(role) {
   if (typeof role !== "string" || !role) return null;
   const rec = roleRecords.get(role);
-  if (!rec) {
-    if (canLoadInBrowser()) preloadMangaRole(role, true);
-    return null;
+  if (!rec) return null;
+  if (!rec.animStarted && canLoadInBrowser()) {
+    if (!started) initMangaAvatarAssets();
+    priorityAnimRoles.add(role);
+    startAnimLoad(rec, "high");
   }
-  if (!rec.animStarted) startAnimLoad(rec);
   if (!rec.animImg || !rec.animMaskDone) return null;
   return {
     baseImg: rec.animImg,
@@ -464,11 +432,15 @@ export function getMangaAnimPair(role) {
 }
 
 export function hasMangaAvatarReady(role) {
-  return !!getMangaPortraitPair(role);
+  if (typeof role !== "string" || !role) return false;
+  const rec = roleRecords.get(role);
+  return Boolean(rec && rec.portraitImg && rec.portraitMaskDone);
 }
 
 export function hasMangaAnimReady(role) {
-  return !!getMangaAnimPair(role);
+  if (typeof role !== "string" || !role) return false;
+  const rec = roleRecords.get(role);
+  return Boolean(rec && rec.animImg && rec.animMaskDone);
 }
 
 function shadeRgbToCss(rgb, amount) {
@@ -661,4 +633,21 @@ export function getMangaAvatarAssetStats() {
     portraitUrlCacheSize: portraitUrlCache.size,
     animCanvasCacheSize: animCanvasCache.size,
   };
+}
+
+/** Internal test helper to reset module-level loader state cleanly between unit tests. */
+export function _resetMangaAvatarAssetsForTests() {
+  started = false;
+  manifestData = MANGA_AVATAR_MANIFEST;
+  manifestSettled = true;
+  notifyScheduled = false;
+  listeners.clear();
+  roleRecords.clear();
+  priorityAnimRoles.clear();
+  clearMangaAvatarCaches();
+  stats.total = 0;
+  stats.loaded = 0;
+  stats.failed = 0;
+  stats.ready = true;
+  seedRoleRecordsFromManifest(manifestData);
 }

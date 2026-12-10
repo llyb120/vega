@@ -1,29 +1,35 @@
 // Browser-safe, Node-safe asset manifest & WebP image loader for the 2.5D Manga Diorama.
-// Loads `/office-25d/manifest.json` and decodes backdrops, exterior vistas, zone rugs,
-// depth-sorted props, and illustrated character walk/action sprite sheets with zero-waterfall
-// active-scene prioritization and idle background prefetch for unused themes/characters.
+// Bundles `OFFICE_25D_MANIFEST` inline (zero manifest HTTP RTT), loads all 34 props + 4 rugs
+// in a single `atlas/props_rugs.webp` request with zero-GC cached descriptors, gates
+// `stage25dReady` strictly on `backdrop + vista + propsRugs atlas + active chars' walk
+// (+ walkMask for tinted employees)`, streams active chars' `actions` + `actionsMask` right
+// after curtain reveal, and bounds all background requests to <= 3 concurrent in-flight.
 //
 // In Node (e.g. `npx.cmd tsx --test`), `Image` is undefined so `initOffice25DAssets`
 // cleanly no-ops and all getters return `null`, letting callers use lightweight fallbacks.
 
 import { recolorCanvasWithMask } from "./avatar-recolor.js";
+import { OFFICE_25D_MANIFEST } from "./office-25d-manifest.js";
 
-const DEFAULT_MANIFEST_URL = "/office-25d/manifest.json";
 const ASSET_BASE_PREFIX = "/office-25d/";
 const TINTED_CHARS_CACHE_MAX = 48;
 const SCENE_STALL_TIMEOUT_MS = 4500;
 const SCENE_HARD_MAX_DEADLINE_MS = 18000;
-const DEFERRED_PREFETCH_DELAY_MS = 400;
-const ESTIMATED_RUGS_AND_PROPS = 39; // 5 rugs + 34 props
+const DEFERRED_PREFETCH_DELAY_MS = 600;
+const MAX_BACKGROUND_CONCURRENCY = 3;
 
 let started = false;
-let manifestData = null;
-let manifestSettled = false;
+let manifestData = OFFICE_25D_MANIFEST;
+let manifestSettled = true;
 let notifyScheduled = false;
 
 let activeThemeId = "";
 let activeVistaId = "";
 const activeCharIds = new Set();
+const currentSceneCharIds = new Set();
+const currentSceneTintedCharIds = new Set();
+const activeTintedCharIds = new Set();
+let hasExplicitSceneTinted = false;
 
 let deferredScheduled = false;
 let deferredTimer = null;
@@ -33,20 +39,28 @@ const sceneGraceStartByKey = new Map(); // `${themeId}|${vistaId}` -> startMs
 
 const listeners = new Set();
 
-const imageStates = new Map(); // resolvedUrl -> { state: "loading"|"loaded"|"failed", img, callbacks: Set<fn>, firstRequestedAt }
+const imageStates = new Map(); // resolvedUrl -> { state: "loading"|"loaded"|"failed", img, priority, firstRequestedAt, callbacks: Set<fn>, failCallbacks: Set<fn> }
 const backdropsMap = new Map(); // themeId -> HTMLImageElement
 const vistasMap = new Map();    // vistaId -> HTMLImageElement
-const rugsMap = new Map();      // rugId -> HTMLImageElement
-const propsMap = new Map();     // propId -> { img: HTMLImageElement, meta: object }
-const charsMap = new Map();     // charId -> { walkImg, walkMaskImg, walkMeta, actionsImg, actionsMaskImg, actionsMeta, revision, firstRequestedAt, loadedAt, walkFailed, actionsFailed }
+let propsRugsAtlasImg = null;
+let propsRugsPopulatedForImg = null;
+const rugsMap = new Map();      // rugId -> { img, sx, sy, sw, sh, origWidth, origHeight }
+const propsMap = new Map();     // propId -> { img, sx, sy, sw, sh, origWidth, origHeight, anchorX, anchorY, meta }
+const charsMap = new Map();     // charId -> record
 const charFirstRequestedAt = new Map(); // charId -> ms
-const tintedCharsCache = new Map(); // `${charId}|${hex}` -> { rev, sheets }
+const tintedCharsCache = new Map(); // `${charId}|${hex}` -> { walkRev, actionsRev, tintedWalk, tintedActions, sheets }
+
+// Bounded background request queue (max MAX_BACKGROUND_CONCURRENCY in-flight, paused while critical scene loads)
+const bgQueue = []; // { url, tier, onReadyList, onFailedList }
+const bgQueuedByUrl = new Map(); // url -> item
+const bgInFlightUrls = new Set();
+let pumpingBgQueue = false;
 
 const stats = {
   total: 0,
   loaded: 0,
   failed: 0,
-  ready: false,
+  ready: true,
 };
 
 function nowMsSafe() {
@@ -79,31 +93,46 @@ function isSafeAssetId(id) {
   return typeof id === "string" && /^[a-z0-9_-]+$/i.test(id);
 }
 
-function invalidateTintedCharCache(charId) {
-  const prefix = `${charId}|`;
-  for (const key of tintedCharsCache.keys()) {
-    if (key.startsWith(prefix)) tintedCharsCache.delete(key);
-  }
+function isResidentOnlyByDefault(charId) {
+  return typeof charId === "string" && (charId.startsWith("resident_") || charId === "barista_m");
 }
 
 function canLoadInBrowser() {
-  return typeof Image !== "undefined" && typeof fetch === "function";
+  return typeof Image !== "undefined";
+}
+
+function appendAssetVersion(url) {
+  const ver = manifestData?.assetVersion;
+  if (!ver || !url || url.startsWith("data:") || url.startsWith("blob:") || url.includes("?")) {
+    return url;
+  }
+  return `${url}?v=${encodeURIComponent(String(ver))}`;
 }
 
 function resolveAssetUrl(src) {
   if (typeof src !== "string" || !src) return "";
   const trimmed = src.trim();
   if (!trimmed) return "";
+  let url = trimmed;
   if (
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("data:") ||
-    trimmed.startsWith("blob:")
+    !trimmed.startsWith("/") &&
+    !trimmed.startsWith("http://") &&
+    !trimmed.startsWith("https://") &&
+    !trimmed.startsWith("data:") &&
+    !trimmed.startsWith("blob:")
   ) {
-    return trimmed;
+    url = ASSET_BASE_PREFIX + trimmed.replace(/^\.\//, "");
   }
-  return ASSET_BASE_PREFIX + trimmed.replace(/^\.\//, "");
+  return appendAssetVersion(url);
+}
+
+function resolvePropsRugsAtlasUrl() {
+  const atlasEntry = manifestData?.atlas?.propsRugs;
+  if (!atlasEntry) return "";
+  const rawSrc = typeof atlasEntry === "string"
+    ? atlasEntry
+    : (atlasEntry.src || atlasEntry.file || "");
+  return rawSrc ? resolveAssetUrl(rawSrc) : "";
 }
 
 function resolveBackdropUrl(themeId) {
@@ -114,7 +143,7 @@ function resolveBackdropUrl(themeId) {
     const src = typeof entry === "string" ? entry : entry?.src;
     if (src) return resolveAssetUrl(src);
   }
-  return isSafeAssetId(clean) ? `${ASSET_BASE_PREFIX}scenes/backdrop_${clean}.webp` : "";
+  return isSafeAssetId(clean) ? resolveAssetUrl(`${ASSET_BASE_PREFIX}scenes/backdrop_${clean}.webp`) : "";
 }
 
 function resolveVistaUrl(vistaId) {
@@ -125,7 +154,7 @@ function resolveVistaUrl(vistaId) {
     const src = typeof entry === "string" ? entry : entry?.src;
     if (src) return resolveAssetUrl(src);
   }
-  return isSafeAssetId(clean) ? `${ASSET_BASE_PREFIX}scenes/vista_${clean}.webp` : "";
+  return isSafeAssetId(clean) ? resolveAssetUrl(`${ASSET_BASE_PREFIX}scenes/vista_${clean}.webp`) : "";
 }
 
 function extractCharSrcs(entry) {
@@ -215,25 +244,121 @@ function normalizeSheetMeta(raw, defaultCols, defaultRows, img) {
   };
 }
 
-function normalizePropMeta(raw, img) {
-  const width = Number.isFinite(raw?.width) && raw.width > 0
-    ? raw.width
-    : (img && img.naturalWidth > 0 ? img.naturalWidth : 0);
-  const height = Number.isFinite(raw?.height) && raw.height > 0
-    ? raw.height
-    : (img && img.naturalHeight > 0 ? img.naturalHeight : 0);
-  const anchorX = Number.isFinite(raw?.anchorX) ? raw.anchorX : 0.5;
-  const anchorY = Number.isFinite(raw?.anchorY) ? raw.anchorY : 0.92;
-  return {
-    src: raw?.src || "",
-    width,
-    height,
-    anchorX,
-    anchorY,
-  };
+function ensureCharRecord(charId, entry) {
+  let record = charsMap.get(charId);
+  const walkRaw = entry?.walk ? (typeof entry.walk === "string" ? { src: entry.walk } : entry.walk) : null;
+  const actRaw = entry?.actions ? (typeof entry.actions === "string" ? { src: entry.actions } : entry.actions) : null;
+  if (!record) {
+    record = {
+      walkImg: null,
+      walkMaskImg: null,
+      walkMeta: normalizeSheetMeta(walkRaw || { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 }, 4, 3, null),
+      actionsImg: null,
+      actionsMaskImg: null,
+      actionsMeta: normalizeSheetMeta(actRaw || { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 }, 4, 2, null),
+      revision: 0,
+      walkRev: 0,
+      actionsRev: 0,
+      loadedAt: 0,
+      needsMasks: false,
+      walkStarted: false,
+      walkMaskStarted: false,
+      actionsStarted: false,
+      actionsMaskStarted: false,
+      walkFailed: false,
+      walkMaskFailed: false,
+      actionsFailed: false,
+      actionsMaskFailed: false,
+    };
+    charsMap.set(charId, record);
+  } else if (entry && typeof entry === "object") {
+    if (walkRaw) record.walkMeta = normalizeSheetMeta(walkRaw, 4, 3, record.walkImg);
+    if (actRaw) record.actionsMeta = normalizeSheetMeta(actRaw, 4, 2, record.actionsImg);
+  }
+  return record;
+}
+
+function seedCharRecordsFromManifest(data) {
+  if (!data?.characters || typeof data.characters !== "object") return;
+  for (const [charId, entry] of Object.entries(data.characters)) {
+    if (entry && typeof entry === "object") {
+      ensureCharRecord(charId, entry);
+    }
+  }
+}
+
+// Pre-register all character sheet metadata synchronously at module import (ZERO network requests).
+seedCharRecordsFromManifest(manifestData);
+
+function populatePropsAndRugsFromAtlas(img, atlasUrl) {
+  if (!img || propsRugsPopulatedForImg === img) return;
+  propsRugsPopulatedForImg = img;
+
+  const rugsObj = manifestData?.rugs;
+  if (rugsObj && typeof rugsObj === "object") {
+    for (const [id, entry] of Object.entries(rugsObj)) {
+      if (id === "bedroom" || id === "rug_bedroom") continue;
+      const rect = entry?.rect;
+      if (!rect || !(rect.w > 0) || !(rect.h > 0)) continue;
+      const origWidth = Number.isFinite(entry.origWidth) && entry.origWidth > 0
+        ? entry.origWidth
+        : (Number.isFinite(entry.width) && entry.width > 0 ? entry.width : rect.w);
+      const origHeight = Number.isFinite(entry.origHeight) && entry.origHeight > 0
+        ? entry.origHeight
+        : (Number.isFinite(entry.height) && entry.height > 0 ? entry.height : rect.h);
+      rugsMap.set(id, {
+        img,
+        sx: rect.x,
+        sy: rect.y,
+        sw: rect.w,
+        sh: rect.h,
+        origWidth,
+        origHeight,
+      });
+    }
+  }
+
+  const propsObj = manifestData?.props;
+  if (propsObj && typeof propsObj === "object") {
+    for (const [id, entry] of Object.entries(propsObj)) {
+      const rect = entry?.rect;
+      if (!rect || !(rect.w > 0) || !(rect.h > 0)) continue;
+      const origWidth = Number.isFinite(entry.origWidth) && entry.origWidth > 0
+        ? entry.origWidth
+        : (Number.isFinite(entry.width) && entry.width > 0 ? entry.width : rect.w);
+      const origHeight = Number.isFinite(entry.origHeight) && entry.origHeight > 0
+        ? entry.origHeight
+        : (Number.isFinite(entry.height) && entry.height > 0 ? entry.height : rect.h);
+      const anchorX = Number.isFinite(entry.anchorX) ? entry.anchorX : 0.5;
+      const anchorY = Number.isFinite(entry.anchorY) ? entry.anchorY : 0.92;
+      propsMap.set(id, {
+        img,
+        sx: rect.x,
+        sy: rect.y,
+        sw: rect.w,
+        sh: rect.h,
+        origWidth,
+        origHeight,
+        anchorX,
+        anchorY,
+        meta: {
+          src: atlasUrl,
+          width: origWidth,
+          height: origHeight,
+          sx: rect.x,
+          sy: rect.y,
+          sw: rect.w,
+          sh: rect.h,
+          anchorX,
+          anchorY,
+        },
+      });
+    }
+  }
 }
 
 function loadImage(src, onReady, priority = "low", onFailed = null) {
+  if (!canLoadInBrowser()) return;
   const url = resolveAssetUrl(src);
   if (!url) {
     if (typeof onFailed === "function") onFailed();
@@ -262,6 +387,7 @@ function loadImage(src, onReady, priority = "low", onFailed = null) {
   }
 
   stats.total++;
+  updateReadyFlag();
   const img = new Image();
   img.decoding = "async";
   if (priority === "high" || priority === "low") {
@@ -313,8 +439,7 @@ function loadImage(src, onReady, priority = "low", onFailed = null) {
     entry.failCallbacks.clear();
     lastNetworkProgressAt = nowMsSafe();
     updateReadyFlag();
-    maybeScheduleDeferred();
-    rescheduleActiveGraceTimer();
+    onSceneProgress();
     notifyListeners();
   };
 
@@ -334,8 +459,7 @@ function loadImage(src, onReady, priority = "low", onFailed = null) {
     entry.failCallbacks.clear();
     lastNetworkProgressAt = nowMsSafe();
     updateReadyFlag();
-    maybeScheduleDeferred();
-    rescheduleActiveGraceTimer();
+    onSceneProgress();
     notifyListeners();
   };
 
@@ -348,6 +472,19 @@ function loadImage(src, onReady, priority = "low", onFailed = null) {
   };
   img.onerror = markFailed;
   img.src = url;
+}
+
+function loadPropsRugsAtlas(priority = "high") {
+  const url = resolvePropsRugsAtlasUrl();
+  if (!url) return;
+  loadImage(
+    url,
+    (img) => {
+      propsRugsAtlasImg = img;
+      populatePropsAndRugsFromAtlas(img, url);
+    },
+    priority,
+  );
 }
 
 function loadBackdropById(themeId, priority = "high") {
@@ -370,131 +507,252 @@ function loadVistaById(vistaId, priority = "high") {
   }, priority);
 }
 
-function ensureCharRecord(charId, entry) {
-  let record = charsMap.get(charId);
-  const walkRaw = entry?.walk ? (typeof entry.walk === "string" ? { src: entry.walk } : entry.walk) : null;
-  const actRaw = entry?.actions ? (typeof entry.actions === "string" ? { src: entry.actions } : entry.actions) : null;
-  if (!record) {
-    record = {
-      walkImg: null,
-      walkMaskImg: null,
-      walkMeta: normalizeSheetMeta(walkRaw || { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 }, 4, 3, null),
-      actionsImg: null,
-      actionsMaskImg: null,
-      actionsMeta: normalizeSheetMeta(actRaw || { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 }, 4, 2, null),
-      revision: 0,
-      loadedAt: 0,
-      walkStarted: false,
-      walkMaskStarted: false,
-      actionsStarted: false,
-      actionsMaskStarted: false,
-      walkFailed: false,
-      actionsFailed: false,
-    };
-    charsMap.set(charId, record);
-  } else if (entry && typeof entry === "object") {
-    if (walkRaw) record.walkMeta = normalizeSheetMeta(walkRaw, 4, 3, record.walkImg);
-    if (actRaw) record.actionsMeta = normalizeSheetMeta(actRaw, 4, 2, record.actionsImg);
+function invokeCallbackList(list, arg) {
+  for (let i = 0; i < list.length; i++) {
+    try {
+      list[i](arg);
+    } catch {
+      // ignore callback errors
+    }
   }
-  return record;
 }
 
-function loadCharacterById(charId, priority = "high") {
+function enqueueBackgroundTask(src, onReady, onFailed = null, tier = 1) {
+  if (!canLoadInBrowser()) return;
+  const url = resolveAssetUrl(src);
+  if (!url) {
+    if (typeof onFailed === "function") onFailed();
+    return;
+  }
+
+  const existing = imageStates.get(url);
+  if (existing) {
+    if (existing.state === "loaded" && existing.img) {
+      if (typeof onReady === "function") onReady(existing.img);
+    } else if (existing.state === "failed") {
+      if (typeof onFailed === "function") onFailed();
+    } else {
+      if (typeof onReady === "function") existing.callbacks.add(onReady);
+      if (typeof onFailed === "function") existing.failCallbacks.add(onFailed);
+    }
+    return;
+  }
+
+  const queued = bgQueuedByUrl.get(url);
+  if (queued) {
+    if (typeof onReady === "function") queued.onReadyList.push(onReady);
+    if (typeof onFailed === "function") queued.onFailedList.push(onFailed);
+    if (tier < queued.tier) {
+      queued.tier = tier;
+      const idx = bgQueue.indexOf(queued);
+      if (idx > 0) {
+        bgQueue.splice(idx, 1);
+        insertBgQueueItem(queued);
+      }
+    }
+    pumpBackgroundQueue();
+    return;
+  }
+
+  const item = {
+    url,
+    tier,
+    onReadyList: typeof onReady === "function" ? [onReady] : [],
+    onFailedList: typeof onFailed === "function" ? [onFailed] : [],
+  };
+  bgQueuedByUrl.set(url, item);
+  insertBgQueueItem(item);
+  pumpBackgroundQueue();
+}
+
+function insertBgQueueItem(item) {
+  if (item.tier === 0) {
+    let pos = bgQueue.length;
+    for (let i = 0; i < bgQueue.length; i++) {
+      if (bgQueue[i].tier > 0) {
+        pos = i;
+        break;
+      }
+    }
+    bgQueue.splice(pos, 0, item);
+  } else {
+    bgQueue.push(item);
+  }
+}
+
+function isSceneReadyForBackgroundWork() {
+  if (!activeThemeId && !activeVistaId && currentSceneCharIds.size === 0) {
+    return true;
+  }
+  return getOffice25DSceneLoadState().ready;
+}
+
+function pumpBackgroundQueue() {
+  if (!canLoadInBrowser() || pumpingBgQueue) return;
+  if (bgQueue.length === 0) return;
+  if (!isSceneReadyForBackgroundWork()) return;
+
+  pumpingBgQueue = true;
+  try {
+    while (bgInFlightUrls.size < MAX_BACKGROUND_CONCURRENCY && bgQueue.length > 0) {
+      if (!isSceneReadyForBackgroundWork()) break;
+      const item = bgQueue.shift();
+      bgQueuedByUrl.delete(item.url);
+
+      const existing = imageStates.get(item.url);
+      if (existing) {
+        if (existing.state === "loaded" && existing.img) {
+          invokeCallbackList(item.onReadyList, existing.img);
+        } else if (existing.state === "failed") {
+          invokeCallbackList(item.onFailedList);
+        } else {
+          for (let i = 0; i < item.onReadyList.length; i++) existing.callbacks.add(item.onReadyList[i]);
+          for (let i = 0; i < item.onFailedList.length; i++) existing.failCallbacks.add(item.onFailedList[i]);
+        }
+        continue;
+      }
+
+      bgInFlightUrls.add(item.url);
+      loadImage(
+        item.url,
+        (img) => {
+          bgInFlightUrls.delete(item.url);
+          invokeCallbackList(item.onReadyList, img);
+          pumpBackgroundQueue();
+        },
+        "low",
+        () => {
+          bgInFlightUrls.delete(item.url);
+          invokeCallbackList(item.onFailedList);
+          pumpBackgroundQueue();
+        },
+      );
+    }
+  } finally {
+    pumpingBgQueue = false;
+  }
+}
+
+function loadCharacterCriticalById(charId, needsMasks, priority = "high") {
   if (typeof charId !== "string" || !charId) return;
   const entry = manifestData?.characters?.[charId] || null;
   if (manifestSettled && manifestData?.characters && !entry) return;
-  const { walkSrc, walkMaskSrc, actionsSrc, actionsMaskSrc } = resolveCharSrcsById(charId);
-  if (!walkSrc && !actionsSrc) return;
+  const { walkSrc, walkMaskSrc } = resolveCharSrcsById(charId);
+  if (!walkSrc) return;
 
   if (!charFirstRequestedAt.has(charId)) {
     charFirstRequestedAt.set(charId, nowMsSafe());
   }
   const record = ensureCharRecord(charId, entry);
-
-  if (walkSrc) {
-    if (!record.walkStarted) {
-      record.walkStarted = true;
-      loadImage(
-        walkSrc,
-        (img) => {
-          const curEntry = manifestData?.characters?.[charId];
-          const walkRaw = curEntry?.walk
-            ? (typeof curEntry.walk === "string" ? { src: curEntry.walk } : curEntry.walk)
-            : { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 };
-          record.walkImg = img;
-          record.walkMeta = normalizeSheetMeta(walkRaw, 4, 3, img);
-          if (!record.loadedAt) record.loadedAt = nowMsSafe();
-          record.revision++;
-          invalidateTintedCharCache(charId);
-        },
-        priority,
-        () => {
-          record.walkFailed = true;
-        },
-      );
-    } else if (priority === "high") {
-      loadImage(walkSrc, null, "high");
-    }
+  const shouldFetchMasks = Boolean(needsMasks && !charId.startsWith("resident_"));
+  if (shouldFetchMasks) {
+    record.needsMasks = true;
   }
 
-  if (walkMaskSrc) {
+  if (!record.walkStarted) {
+    record.walkStarted = true;
+    loadImage(
+      walkSrc,
+      (img) => {
+        const curEntry = manifestData?.characters?.[charId];
+        const walkRaw = curEntry?.walk
+          ? (typeof curEntry.walk === "string" ? { src: curEntry.walk } : curEntry.walk)
+          : { cols: 4, rows: 3, cellW: 160, cellH: 192, footY: 182 };
+        record.walkImg = img;
+        record.walkMeta = normalizeSheetMeta(walkRaw, 4, 3, img);
+        if (!record.loadedAt) record.loadedAt = nowMsSafe();
+        record.walkRev++;
+        record.revision++;
+      },
+      priority,
+      () => {
+        record.walkFailed = true;
+      },
+    );
+  } else if (priority === "high") {
+    loadImage(walkSrc, null, "high");
+  }
+
+  if (shouldFetchMasks && walkMaskSrc) {
     if (!record.walkMaskStarted) {
       record.walkMaskStarted = true;
       loadImage(
         walkMaskSrc,
         (img) => {
           record.walkMaskImg = img;
+          record.walkRev++;
           record.revision++;
-          invalidateTintedCharCache(charId);
         },
         priority,
+        () => {
+          record.walkMaskFailed = true;
+          record.walkRev++;
+          record.revision++;
+        },
       );
     } else if (priority === "high") {
       loadImage(walkMaskSrc, null, "high");
     }
   }
+}
 
-  if (actionsSrc) {
-    if (!record.actionsStarted) {
-      record.actionsStarted = true;
-      loadImage(
-        actionsSrc,
-        (img) => {
-          const curEntry = manifestData?.characters?.[charId];
-          const actRaw = curEntry?.actions
-            ? (typeof curEntry.actions === "string" ? { src: curEntry.actions } : curEntry.actions)
-            : { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 };
-          record.actionsImg = img;
-          record.actionsMeta = normalizeSheetMeta(actRaw, 4, 2, img);
-          if (!record.loadedAt) record.loadedAt = nowMsSafe();
-          record.revision++;
-          invalidateTintedCharCache(charId);
-        },
-        priority,
-        () => {
-          record.actionsFailed = true;
-        },
-      );
-    } else if (priority === "high") {
-      loadImage(actionsSrc, null, "high");
-    }
+function enqueueCharacterActionsById(charId, needsMasks) {
+  if (!canLoadInBrowser() || typeof charId !== "string" || !charId) return;
+  const entry = manifestData?.characters?.[charId] || null;
+  if (manifestSettled && manifestData?.characters && !entry) return;
+  const { actionsSrc, actionsMaskSrc } = resolveCharSrcsById(charId);
+  const record = ensureCharRecord(charId, entry);
+  const shouldFetchMasks = Boolean((needsMasks || record.needsMasks) && !charId.startsWith("resident_"));
+  if (shouldFetchMasks) {
+    record.needsMasks = true;
   }
 
-  if (actionsMaskSrc) {
-    if (!record.actionsMaskStarted) {
-      record.actionsMaskStarted = true;
-      loadImage(
-        actionsMaskSrc,
-        (img) => {
-          record.actionsMaskImg = img;
-          record.revision++;
-          invalidateTintedCharCache(charId);
-        },
-        priority,
-      );
-    } else if (priority === "high") {
-      loadImage(actionsMaskSrc, null, "high");
-    }
+  if (actionsSrc && !record.actionsStarted) {
+    record.actionsStarted = true;
+    enqueueBackgroundTask(
+      actionsSrc,
+      (img) => {
+        const curEntry = manifestData?.characters?.[charId];
+        const actRaw = curEntry?.actions
+          ? (typeof curEntry.actions === "string" ? { src: curEntry.actions } : curEntry.actions)
+          : { cols: 4, rows: 2, cellW: 160, cellH: 192, footY: 182 };
+        record.actionsImg = img;
+        record.actionsMeta = normalizeSheetMeta(actRaw, 4, 2, img);
+        if (!record.loadedAt) record.loadedAt = nowMsSafe();
+        record.actionsRev++;
+        record.revision++;
+      },
+      () => {
+        record.actionsFailed = true;
+      },
+      0,
+    );
+  }
+
+  if (shouldFetchMasks && actionsMaskSrc && !record.actionsMaskStarted) {
+    record.actionsMaskStarted = true;
+    enqueueBackgroundTask(
+      actionsMaskSrc,
+      (img) => {
+        record.actionsMaskImg = img;
+        record.actionsRev++;
+        record.revision++;
+      },
+      () => {
+        record.actionsMaskFailed = true;
+        record.actionsRev++;
+        record.revision++;
+      },
+      0,
+    );
+  }
+}
+
+function enqueueActiveCharActions() {
+  for (const cid of currentSceneCharIds) {
+    const needsMask = !cid.startsWith("resident_") &&
+      (currentSceneTintedCharIds.has(cid) || activeTintedCharIds.has(cid));
+    enqueueCharacterActionsById(cid, needsMask);
   }
 }
 
@@ -502,26 +760,37 @@ function queueDeferredAssets() {
   deferredTimer = null;
   if (!canLoadInBrowser() || !manifestData) return;
 
+  // Gently warm unused theme backdrops and vistas through the concurrency-limited queue (max 3 in-flight).
+  // Unused characters (`resident_maid_f`, `resident_postman_m`, unused employees, and resident-only
+  // `barista_m` masks) are NEVER prefetched unconditionally — they load strictly on demand.
   if (manifestData.backdrops && typeof manifestData.backdrops === "object") {
     for (const id of Object.keys(manifestData.backdrops)) {
-      loadBackdropById(id, "low");
+      if (backdropsMap.has(id)) continue;
+      const url = resolveBackdropUrl(id);
+      if (url) {
+        enqueueBackgroundTask(url, (img) => {
+          backdropsMap.set(id, img);
+        }, null, 1);
+      }
     }
   }
   if (manifestData.vistas && typeof manifestData.vistas === "object") {
     for (const id of Object.keys(manifestData.vistas)) {
-      loadVistaById(id, "low");
+      if (vistasMap.has(id)) continue;
+      const url = resolveVistaUrl(id);
+      if (url) {
+        enqueueBackgroundTask(url, (img) => {
+          vistasMap.set(id, img);
+        }, null, 1);
+      }
     }
   }
-  if (manifestData.characters && typeof manifestData.characters === "object") {
-    for (const charId of Object.keys(manifestData.characters)) {
-      loadCharacterById(charId, "low");
-    }
-  }
+  pumpBackgroundQueue();
   updateReadyFlag();
 }
 
 function maybeScheduleDeferred() {
-  if (!canLoadInBrowser() || !manifestData || deferredScheduled) return;
+  if (!canLoadInBrowser() || !manifestData) return;
   const activeState = getOffice25DSceneLoadState();
   if (!activeState.ready) return;
 
@@ -529,6 +798,13 @@ function maybeScheduleDeferred() {
     clearTimeout(graceTimer);
     graceTimer = null;
   }
+
+  // Immediately stream active scene characters' `actions` (+ `actionsMask` for tinted employees)
+  // via the bounded concurrency-3 background queue without blocking curtain reveal.
+  enqueueActiveCharActions();
+  pumpBackgroundQueue();
+
+  if (deferredScheduled) return;
   deferredScheduled = true;
   deferredTimer = setTimeout(() => {
     deferredTimer = null;
@@ -567,7 +843,7 @@ function scheduleGraceTimerForScene(sceneKey) {
 }
 
 function rescheduleActiveGraceTimer() {
-  if (!canLoadInBrowser() || (!activeThemeId && !activeVistaId && activeCharIds.size === 0)) return;
+  if (!canLoadInBrowser() || (!activeThemeId && !activeVistaId && currentSceneCharIds.size === 0)) return;
   const sceneKey = `${activeThemeId}|${activeVistaId}`;
   if (!sceneGraceStartByKey.has(sceneKey)) return;
   const st = getOffice25DSceneLoadState();
@@ -581,81 +857,16 @@ function rescheduleActiveGraceTimer() {
   scheduleGraceTimerForScene(sceneKey);
 }
 
-function ingestManifest(data) {
-  lastNetworkProgressAt = nowMsSafe();
-  if (!data || typeof data !== "object") {
-    manifestSettled = true;
-    updateReadyFlag();
-    notifyListeners();
-    return;
-  }
-
-  manifestData = data;
-  manifestSettled = true;
-
-  // Pre-register character metadata records without kicking off unused sheet downloads yet.
-  if (data.characters && typeof data.characters === "object") {
-    for (const [charId, entry] of Object.entries(data.characters)) {
-      if (entry && typeof entry === "object") {
-        ensureCharRecord(charId, entry);
-      }
-    }
-  }
-
-  const hasExplicitScene = Boolean(activeThemeId || activeVistaId || activeCharIds.size > 0);
-
-  // 1. Active theme backdrop + active exterior vista (deduplicated against zero-waterfall speculative fetches)
-  if (activeThemeId) {
-    loadBackdropById(activeThemeId, "high");
-  }
-  if (activeVistaId) {
-    loadVistaById(activeVistaId, "high");
-  }
-
-  // 2. Active characters currently in the scene (walk + actions + masks) BEFORE decorative props!
-  if (activeCharIds.size > 0) {
-    for (const charId of activeCharIds) {
-      loadCharacterById(charId, "high");
-    }
-  }
-
-  // 3. All 5 zone floor rugs (high priority for complete room framing)
-  if (data.rugs && typeof data.rugs === "object") {
-    for (const [id, entry] of Object.entries(data.rugs)) {
-      const src = typeof entry === "string" ? entry : entry?.src;
-      loadImage(src, (img) => {
-        rugsMap.set(id, img);
-      }, "high");
-    }
-  }
-
-  // 4. All 34 layered furniture & props (high priority)
-  if (data.props && typeof data.props === "object") {
-    for (const [id, entry] of Object.entries(data.props)) {
-      const metaObj = typeof entry === "string" ? { src: entry } : entry;
-      loadImage(metaObj?.src, (img) => {
-        propsMap.set(id, {
-          img,
-          meta: normalizePropMeta(metaObj, img),
-        });
-      }, "high");
-    }
-  }
-
-  // If initialized standalone without an active scene hint, queue remaining assets directly
-  if (!hasExplicitScene) {
-    queueDeferredAssets();
-  }
-
-  updateReadyFlag();
+function onSceneProgress() {
   maybeScheduleDeferred();
   rescheduleActiveGraceTimer();
-  notifyListeners();
+  pumpBackgroundQueue();
 }
 
 /**
  * Idempotent asset initializer for the 2.5D Manga Diorama.
- * Safe no-op in Node environments where `Image` or `fetch` are unavailable.
+ * Uses inline `OFFICE_25D_MANIFEST` (zero `manifest.json` HTTP RTT).
+ * Safe no-op in Node environments where `Image` is unavailable.
  * Returns an unsubscribe callback to detach `onLoaded` on engine destroy.
  */
 export function initOffice25DAssets(onLoaded) {
@@ -684,32 +895,20 @@ export function initOffice25DAssets(onLoaded) {
   }
 
   started = true;
-  fetch(DEFAULT_MANIFEST_URL)
-    .then((res) => {
-      if (!res || !res.ok) {
-        throw new Error(`HTTP ${res ? res.status : "ERR"}`);
-      }
-      return res.json();
-    })
-    .then((json) => {
-      ingestManifest(json);
-    })
-    .catch(() => {
-      manifestSettled = true;
-      updateReadyFlag();
-      notifyListeners();
-    });
-
+  seedCharRecordsFromManifest(manifestData);
+  loadPropsRugsAtlas("high");
+  updateReadyFlag();
   return unsubscribe;
 }
 
 /**
  * Zero-waterfall scene prioritizer.
- * Immediately starts fetching the active theme's backdrop + exterior vista in parallel with
- * `manifest.json` using deterministic URLs & `fetchPriority = "high"`, and prioritizes ONLY
- * active scene characters while deferring unused themes/characters until after `ready: true`.
+ * Immediately starts fetching ONLY the critical-path assets (`backdrop + vista + propsRugs atlas +
+ * active chars' walk [+ walkMask for tinted employees]`) with `fetchPriority = "high"`.
+ * Streams active chars' `actions` (+ `actionsMask` for tinted employees) and idle theme assets
+ * afterward through a concurrency-3 background queue without blocking curtain reveal.
  */
-export function prioritizeOffice25DScene({ themeId, vistaId, charIds } = {}) {
+export function prioritizeOffice25DScene({ themeId, vistaId, charIds, tintedCharIds, employeeCharIds } = {}) {
   if (!canLoadInBrowser()) return;
 
   if (!started) initOffice25DAssets();
@@ -720,46 +919,70 @@ export function prioritizeOffice25DScene({ themeId, vistaId, charIds } = {}) {
   if (cleanTheme) activeThemeId = cleanTheme;
   if (cleanVista) activeVistaId = cleanVista;
 
-  const sceneKey = `${activeThemeId}|${activeVistaId}`;
+  const explicitTinted = Array.isArray(tintedCharIds)
+    ? tintedCharIds
+    : (Array.isArray(employeeCharIds) ? employeeCharIds : null);
+  if (explicitTinted !== null) {
+    hasExplicitSceneTinted = true;
+  }
+
   let addedAnyNewChar = false;
   if (Array.isArray(charIds)) {
+    currentSceneCharIds.clear();
+    currentSceneTintedCharIds.clear();
+    const explicitSet = explicitTinted ? new Set(explicitTinted) : null;
     for (let i = 0; i < charIds.length; i++) {
       const cid = charIds[i];
-      if (typeof cid === "string" && cid) {
-        if (!activeCharIds.has(cid)) {
-          activeCharIds.add(cid);
-          addedAnyNewChar = true;
-        }
-        if (!charFirstRequestedAt.has(cid)) {
-          charFirstRequestedAt.set(cid, now);
-        }
+      if (typeof cid !== "string" || !cid) continue;
+      currentSceneCharIds.add(cid);
+      if (!activeCharIds.has(cid)) {
+        activeCharIds.add(cid);
+        addedAnyNewChar = true;
+      }
+      if (!charFirstRequestedAt.has(cid)) {
+        charFirstRequestedAt.set(cid, now);
+      }
+      const isTinted = explicitSet !== null
+        ? (!cid.startsWith("resident_") && explicitSet.has(cid))
+        : !isResidentOnlyByDefault(cid);
+      if (isTinted) {
+        currentSceneTintedCharIds.add(cid);
+        activeTintedCharIds.add(cid);
+      }
+    }
+  } else if (explicitTinted !== null) {
+    currentSceneTintedCharIds.clear();
+    for (let i = 0; i < explicitTinted.length; i++) {
+      const cid = explicitTinted[i];
+      if (typeof cid === "string" && cid && !cid.startsWith("resident_")) {
+        currentSceneTintedCharIds.add(cid);
+        activeTintedCharIds.add(cid);
       }
     }
   }
+
   if (addedAnyNewChar) {
     lastNetworkProgressAt = Math.max(lastNetworkProgressAt, now);
   }
 
-  // Speculatively start active backdrop, vista, AND active characters IMMEDIATELY in parallel with manifest.json!
+  const sceneKey = `${activeThemeId}|${activeVistaId}`;
+
+  // Critical path: active backdrop + active vista + single propsRugs atlas + active chars' walk (+ walkMask for tinted employees)
   if (activeThemeId) loadBackdropById(activeThemeId, "high");
   if (activeVistaId) loadVistaById(activeVistaId, "high");
-  if (Array.isArray(charIds)) {
-    for (let i = 0; i < charIds.length; i++) {
-      const cid = charIds[i];
-      if (typeof cid === "string" && cid) {
-        loadCharacterById(cid, "high");
-      }
-    }
-  } else {
-    for (const cid of activeCharIds) {
-      loadCharacterById(cid, "high");
-    }
+  loadPropsRugsAtlas("high");
+
+  for (const cid of currentSceneCharIds) {
+    const needsMask = !cid.startsWith("resident_") &&
+      (currentSceneTintedCharIds.has(cid) || activeTintedCharIds.has(cid));
+    loadCharacterCriticalById(cid, needsMask, "high");
   }
 
   const currentState = getOffice25DSceneLoadState({
     themeId: activeThemeId,
     vistaId: activeVistaId,
     charIds: Array.isArray(charIds) ? charIds : undefined,
+    tintedCharIds: explicitTinted || undefined,
   });
   if (!currentState.ready) {
     scheduleGraceTimerForScene(sceneKey);
@@ -768,55 +991,59 @@ export function prioritizeOffice25DScene({ themeId, vistaId, charIds } = {}) {
   }
 }
 
-function collectRequiredUrlsForScene(themeId, vistaId, charIds) {
+function collectRequiredUrlsForScene(themeId, vistaId, charIds, tintedCharIds = null) {
   const urls = new Set();
   const backdropUrl = resolveBackdropUrl(themeId);
   if (backdropUrl) urls.add(backdropUrl);
   const vistaUrl = resolveVistaUrl(vistaId);
   if (vistaUrl) urls.add(vistaUrl);
+  const atlasUrl = resolvePropsRugsAtlasUrl();
+  if (atlasUrl) urls.add(atlasUrl);
+
+  const explicitTintedSet = Array.isArray(tintedCharIds) ? new Set(tintedCharIds) : null;
 
   for (let i = 0; i < charIds.length; i++) {
     const cid = charIds[i];
     if (typeof cid !== "string" || !cid) continue;
-    const { walkSrc, walkMaskSrc, actionsSrc, actionsMaskSrc } = resolveCharSrcsById(cid);
+    const { walkSrc, walkMaskSrc } = resolveCharSrcsById(cid);
     if (walkSrc) urls.add(resolveAssetUrl(walkSrc));
-    if (walkMaskSrc) urls.add(resolveAssetUrl(walkMaskSrc));
-    if (actionsSrc) urls.add(resolveAssetUrl(actionsSrc));
-    if (actionsMaskSrc) urls.add(resolveAssetUrl(actionsMaskSrc));
-  }
-
-  if (manifestData) {
-    if (manifestData.rugs && typeof manifestData.rugs === "object") {
-      for (const entry of Object.values(manifestData.rugs)) {
-        const u = resolveAssetUrl(typeof entry === "string" ? entry : entry?.src);
-        if (u) urls.add(u);
-      }
-    }
-    if (manifestData.props && typeof manifestData.props === "object") {
-      for (const entry of Object.values(manifestData.props)) {
-        const u = resolveAssetUrl(typeof entry === "string" ? entry : entry?.src);
-        if (u) urls.add(u);
-      }
+    const needsMask = !cid.startsWith("resident_") && (
+      explicitTintedSet !== null
+        ? explicitTintedSet.has(cid)
+        : (hasExplicitSceneTinted
+            ? currentSceneTintedCharIds.has(cid)
+            : (activeTintedCharIds.has(cid) || !isResidentOnlyByDefault(cid)))
+    );
+    if (needsMask && walkMaskSrc) {
+      urls.add(resolveAssetUrl(walkMaskSrc));
     }
   }
   return urls;
 }
 
 /**
- * Inspect active-scene readiness: `{ ready, loaded, total, pct, timedOut }`.
+ * Inspect active-scene critical-path readiness: `{ ready, loaded, total, pct, timedOut }`.
+ * Gates strictly on `backdrop + vista + propsRugs atlas + active chars' walk (+ walkMask for tinted employees)`
+ * — never blocks on `actions`/`actionsMask`, unused themes, or unused characters.
  * In Node (`typeof Image === "undefined"`), immediately returns `{ ready: true, ... }`.
  */
-export function getOffice25DSceneLoadState({ themeId, vistaId, charIds } = {}) {
+export function getOffice25DSceneLoadState({ themeId, vistaId, charIds, tintedCharIds, employeeCharIds } = {}) {
   if (!canLoadInBrowser()) {
     return { ready: true, loaded: 0, total: 0, pct: 100, timedOut: false };
   }
 
   const effTheme = stripPrefix(themeId || activeThemeId, "backdrop_");
   const effVista = stripPrefix(vistaId || activeVistaId, "vista_");
-  const effChars = Array.isArray(charIds) ? charIds : [...activeCharIds];
+  const effChars = Array.isArray(charIds) ? charIds : [...currentSceneCharIds];
+  const explicitTinted = Array.isArray(tintedCharIds)
+    ? tintedCharIds
+    : (Array.isArray(employeeCharIds) ? employeeCharIds : null);
+  if (explicitTinted !== null) {
+    hasExplicitSceneTinted = true;
+  }
   const sceneKey = `${effTheme}|${effVista}`;
 
-  const requiredUrls = collectRequiredUrlsForScene(effTheme, effVista, effChars);
+  const requiredUrls = collectRequiredUrlsForScene(effTheme, effVista, effChars, explicitTinted);
   let settledUrls = 0;
   for (const url of requiredUrls) {
     const st = imageStates.get(url);
@@ -825,11 +1052,8 @@ export function getOffice25DSceneLoadState({ themeId, vistaId, charIds } = {}) {
     }
   }
 
-  const manifestStep = manifestSettled ? 1 : 0;
-  const estimatedPending = manifestSettled ? 0 : ESTIMATED_RUGS_AND_PROPS;
-  const total = requiredUrls.size + 1 + estimatedPending;
-  const loaded = settledUrls + manifestStep;
-
+  const total = requiredUrls.size;
+  const loaded = settledUrls;
   const allSettled = manifestSettled && settledUrls >= requiredUrls.size;
   const graceStart = sceneGraceStartByKey.get(sceneKey) || 0;
   const now = nowMsSafe();
@@ -864,13 +1088,20 @@ export function isOffice25DCharacterLoading(charId, graceMs = 1500) {
 
   const now = nowMsSafe();
   let reqAt = charFirstRequestedAt.get(charId);
+  const needsMask = !charId.startsWith("resident_") &&
+    (activeTintedCharIds.has(charId) || !isResidentOnlyByDefault(charId));
   if (!reqAt) {
     reqAt = now;
     charFirstRequestedAt.set(charId, now);
     activeCharIds.add(charId);
-    loadCharacterById(charId, "high");
-  } else if (!entry || (!entry.walkStarted && !entry.actionsStarted)) {
-    loadCharacterById(charId, "high");
+    currentSceneCharIds.add(charId);
+    if (needsMask) {
+      currentSceneTintedCharIds.add(charId);
+      activeTintedCharIds.add(charId);
+    }
+    loadCharacterCriticalById(charId, needsMask, "high");
+  } else if (!entry || !entry.walkStarted) {
+    loadCharacterCriticalById(charId, needsMask, "high");
   }
 
   const { walkSrc, actionsSrc } = resolveCharSrcsById(charId);
@@ -905,6 +1136,10 @@ export function getOffice25DManifest() {
   return manifestData;
 }
 
+export function getOffice25DPropsRugsAtlas() {
+  return propsRugsAtlasImg;
+}
+
 function lookupWithPrefix(map, id, prefix) {
   if (typeof id !== "string" || !id) return null;
   const direct = map.get(id);
@@ -923,10 +1158,15 @@ export function getOffice25DVista(vistaId) {
   return lookupWithPrefix(vistasMap, vistaId, "vista_");
 }
 
+/** Return zero-GC cached atlas descriptor `{ img, sx, sy, sw, sh, origWidth, origHeight }` for a zone rug. */
 export function getOffice25DRug(rugId) {
+  if (typeof rugId !== "string" || !rugId || rugId === "bedroom" || rugId === "rug_bedroom") {
+    return null;
+  }
   return lookupWithPrefix(rugsMap, rugId, "rug_");
 }
 
+/** Return zero-GC cached atlas descriptor `{ img, sx, sy, sw, sh, origWidth, origHeight, anchorX, anchorY, meta }` for a prop. */
 export function getOffice25DProp(propId) {
   if (typeof propId !== "string" || !propId) return null;
   return propsMap.get(propId) || null;
@@ -942,8 +1182,9 @@ export function getOffice25DCharacterSheets(charId) {
 /**
  * Return `{ walkImg, walkMeta, actionsImg, actionsMeta }` with garment recoloring applied
  * via `recolorCanvasWithMask` (bounded LRU cache, max 48 entries, keyed by `${charId}|${hex}`).
- * Falls back transparently to the raw untinted sheets if `hex` is absent/invalid, `charId`
- * belongs to a fixed studio resident (`resident_*`), masks are absent/unloaded, or in Node.
+ * Recolors `walk` and `actions` independently (1× per sheet, never re-recoloring `walk` when
+ * `actions` arrives) and holds `actionsImg` until `actionsMaskImg` settles whenever `walkImg` is
+ * already available (preventing untinted gray flashes while actions stream in).
  */
 export function getTintedOffice25DCharacterSheets(charId, hex) {
   const entry = getOffice25DCharacterSheets(charId);
@@ -954,50 +1195,112 @@ export function getTintedOffice25DCharacterSheets(charId, hex) {
     return entry;
   }
 
+  // If a char previously loaded without masks (e.g. resident `barista_m`) is now used by a tinted employee,
+  // lazily trigger mask loading on demand.
+  const { walkMaskSrc, actionsMaskSrc } = resolveCharSrcsById(charId);
+  if (canLoadInBrowser()) {
+    if (!entry.needsMasks) {
+      entry.needsMasks = true;
+      activeTintedCharIds.add(charId);
+    }
+    if (walkMaskSrc && !entry.walkMaskStarted) {
+      entry.walkMaskStarted = true;
+      loadImage(
+        walkMaskSrc,
+        (img) => {
+          entry.walkMaskImg = img;
+          entry.walkRev++;
+          entry.revision++;
+        },
+        "high",
+        () => {
+          entry.walkMaskFailed = true;
+          entry.walkRev++;
+          entry.revision++;
+        },
+      );
+    }
+    if (actionsMaskSrc && entry.actionsStarted && !entry.actionsMaskStarted) {
+      enqueueCharacterActionsById(charId, true);
+    }
+  }
+
   const hasWalkMask = Boolean(entry.walkImg && entry.walkMaskImg);
   const hasActionsMask = Boolean(entry.actionsImg && entry.actionsMaskImg);
-  if (!hasWalkMask && !hasActionsMask) {
+  const actionsMaskPending = Boolean(
+    entry.actionsImg &&
+    !entry.actionsMaskImg &&
+    !entry.actionsMaskFailed &&
+    actionsMaskSrc &&
+    entry.walkImg,
+  );
+
+  if (!hasWalkMask && !hasActionsMask && !actionsMaskPending) {
     return entry;
   }
 
   const key = `${charId}|${normHex}`;
-  const cached = tintedCharsCache.get(key);
-  if (cached && cached.rev === entry.revision) {
+  let cached = tintedCharsCache.get(key);
+  if (cached) {
     if (tintedCharsCache.size > 1) {
       tintedCharsCache.delete(key);
       tintedCharsCache.set(key, cached);
     }
-    return cached.sheets;
+  } else {
+    while (tintedCharsCache.size >= TINTED_CHARS_CACHE_MAX) {
+      const oldestKey = tintedCharsCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      tintedCharsCache.delete(oldestKey);
+    }
+    cached = {
+      walkRev: -1,
+      actionsRev: -1,
+      tintedWalk: null,
+      tintedActions: null,
+      sheets: {
+        walkImg: null,
+        walkMeta: entry.walkMeta,
+        actionsImg: null,
+        actionsMeta: entry.actionsMeta,
+      },
+    };
+    tintedCharsCache.set(key, cached);
   }
 
-  let tintedWalk = entry.walkImg;
-  let tintedActions = entry.actionsImg;
-  try {
+  if (cached.walkRev !== entry.walkRev) {
     if (hasWalkMask) {
-      tintedWalk = recolorCanvasWithMask(entry.walkImg, entry.walkMaskImg, normHex) || entry.walkImg;
+      try {
+        cached.tintedWalk = recolorCanvasWithMask(entry.walkImg, entry.walkMaskImg, normHex) || entry.walkImg;
+      } catch {
+        cached.tintedWalk = entry.walkImg;
+      }
+    } else {
+      cached.tintedWalk = entry.walkImg;
     }
+    cached.walkRev = entry.walkRev;
+  }
+
+  if (cached.actionsRev !== entry.actionsRev) {
     if (hasActionsMask) {
-      tintedActions = recolorCanvasWithMask(entry.actionsImg, entry.actionsMaskImg, normHex) || entry.actionsImg;
+      try {
+        cached.tintedActions = recolorCanvasWithMask(entry.actionsImg, entry.actionsMaskImg, normHex) || entry.actionsImg;
+      } catch {
+        cached.tintedActions = entry.actionsImg;
+      }
+    } else if (actionsMaskPending) {
+      // Keep neutral tinted `walkImg` frame until `actionsMaskImg` settles (zero untinted gray flash).
+      cached.tintedActions = null;
+    } else {
+      cached.tintedActions = entry.actionsImg;
     }
-  } catch {
-    return entry;
+    cached.actionsRev = entry.actionsRev;
   }
 
-  const sheets = {
-    walkImg: tintedWalk,
-    walkMeta: entry.walkMeta,
-    actionsImg: tintedActions,
-    actionsMeta: entry.actionsMeta,
-  };
-
-  if (tintedCharsCache.has(key)) tintedCharsCache.delete(key);
-  while (tintedCharsCache.size >= TINTED_CHARS_CACHE_MAX) {
-    const oldestKey = tintedCharsCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    tintedCharsCache.delete(oldestKey);
-  }
-  tintedCharsCache.set(key, { rev: entry.revision, sheets });
-  return sheets;
+  cached.sheets.walkImg = cached.tintedWalk;
+  cached.sheets.walkMeta = entry.walkMeta;
+  cached.sheets.actionsImg = cached.tintedActions;
+  cached.sheets.actionsMeta = entry.actionsMeta;
+  return cached.sheets;
 }
 
 export function getOffice25DAssetStats() {
@@ -1006,5 +1309,53 @@ export function getOffice25DAssetStats() {
     loaded: stats.loaded,
     failed: stats.failed,
     ready: stats.ready,
+    inFlightBackground: bgInFlightUrls.size,
+    queuedBackground: bgQueue.length,
   };
+}
+
+/** Internal test helper to reset module-level loader state cleanly between unit tests. */
+export function _resetOffice25DAssetsForTests() {
+  if (deferredTimer) {
+    clearTimeout(deferredTimer);
+    deferredTimer = null;
+  }
+  if (graceTimer) {
+    clearTimeout(graceTimer);
+    graceTimer = null;
+  }
+  started = false;
+  manifestData = OFFICE_25D_MANIFEST;
+  manifestSettled = true;
+  notifyScheduled = false;
+  activeThemeId = "";
+  activeVistaId = "";
+  activeCharIds.clear();
+  currentSceneCharIds.clear();
+  currentSceneTintedCharIds.clear();
+  activeTintedCharIds.clear();
+  hasExplicitSceneTinted = false;
+  deferredScheduled = false;
+  lastNetworkProgressAt = 0;
+  sceneGraceStartByKey.clear();
+  listeners.clear();
+  imageStates.clear();
+  backdropsMap.clear();
+  vistasMap.clear();
+  propsRugsAtlasImg = null;
+  propsRugsPopulatedForImg = null;
+  rugsMap.clear();
+  propsMap.clear();
+  charsMap.clear();
+  charFirstRequestedAt.clear();
+  tintedCharsCache.clear();
+  bgQueue.length = 0;
+  bgQueuedByUrl.clear();
+  bgInFlightUrls.clear();
+  pumpingBgQueue = false;
+  stats.total = 0;
+  stats.loaded = 0;
+  stats.failed = 0;
+  stats.ready = true;
+  seedCharRecordsFromManifest(manifestData);
 }

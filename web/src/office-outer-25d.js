@@ -2879,13 +2879,15 @@ export function drawMangaBackdrop25D(ctx, layout, state = {}) {
 function drawHangingPendantLamp(ctx, wx, wy, lampIntensity, pal, pendantEntry, anchorTopY = 184) {
   if (pendantEntry?.img && pendantEntry.img.complete && pendantEntry.img.naturalWidth > 0) {
     const img = pendantEntry.img;
-    const imgW = img.naturalWidth;
-    const imgH = img.naturalHeight;
+    const sx = Number.isFinite(pendantEntry.sx) ? pendantEntry.sx : 0;
+    const sy = Number.isFinite(pendantEntry.sy) ? pendantEntry.sy : 0;
+    const sw = Number.isFinite(pendantEntry.sw) && pendantEntry.sw > 0 ? pendantEntry.sw : img.naturalWidth;
+    const sh = Number.isFinite(pendantEntry.sh) && pendantEntry.sh > 0 ? pendantEntry.sh : img.naturalHeight;
     // Crop below the sprite's baked top rosette so a continuous slim brass rod anchors cleanly to the ceiling header beam!
-    const cropTop = Math.round(imgH * 0.15);
-    const cropH = Math.max(1, imgH - cropTop);
+    const cropTop = Math.round(sh * 0.15);
+    const cropH = Math.max(1, sh - cropTop);
     const drawH = 38;
-    const drawW = clamp(drawH * (imgW / cropH), 22, 34);
+    const drawW = clamp(drawH * (sw / cropH), 22, 34);
     const shadeTopY = wy - drawH + 8;
 
     // Small architectural ceiling canopy cap anchored flush to the header beam + slender suspension rod
@@ -2903,7 +2905,7 @@ function drawHangingPendantLamp(ctx, wx, wy, lampIntensity, pal, pendantEntry, a
       ctx.lineTo(wx, shadeTopY + 4);
       ctx.stroke();
     }
-    ctx.drawImage(img, 0, cropTop, imgW, cropH, wx - drawW * 0.5, shadeTopY, drawW, drawH);
+    ctx.drawImage(img, sx, sy + cropTop, sw, cropH, wx - drawW * 0.5, shadeTopY, drawW, drawH);
   } else {
     const cordTopY = anchorTopY;
     ctx.strokeStyle = MANGA_INK_SOFT;

@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "assetVersion": "177a3f2f",
   "projection": {
     "worldW": 2048,
     "worldH": 1152,
@@ -8,6 +9,15 @@
     "elevY": 38,
     "originX": 196,
     "originY": 168
+  },
+  "atlas": {
+    "propsRugs": {
+      "file": "atlas/props_rugs.webp",
+      "src": "/office-25d/atlas/props_rugs.webp",
+      "width": 1024,
+      "height": 1528,
+      "padding": 4
+    }
   },
   "backdrops": {
     "coastal": {
@@ -34,290 +44,589 @@
   "vistas": {
     "bamboo": {
       "src": "/office-25d/scenes/vista_bamboo.webp",
-      "width": 1600,
-      "height": 560
+      "width": 1248,
+      "height": 437
     },
     "city": {
       "src": "/office-25d/scenes/vista_city.webp",
-      "width": 1600,
-      "height": 560
+      "width": 1248,
+      "height": 437
     },
     "ocean": {
       "src": "/office-25d/scenes/vista_ocean.webp",
-      "width": 1600,
-      "height": 560
+      "width": 1248,
+      "height": 437
     },
     "twilight_city": {
       "src": "/office-25d/scenes/vista_twilight_city.webp",
-      "width": 1600,
-      "height": 560
+      "width": 1248,
+      "height": 437
     }
   },
   "rugs": {
-    "bedroom": {
-      "src": "/office-25d/scenes/rug_bedroom.webp",
-      "width": 520,
-      "height": 217
-    },
     "cafe": {
-      "src": "/office-25d/scenes/rug_cafe.webp",
       "width": 522,
-      "height": 278
+      "height": 278,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 4,
+        "y": 4,
+        "w": 522,
+        "h": 278
+      },
+      "origWidth": 522,
+      "origHeight": 278
     },
     "lounge": {
-      "src": "/office-25d/scenes/rug_lounge.webp",
       "width": 522,
-      "height": 278
+      "height": 278,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 4,
+        "y": 286,
+        "w": 522,
+        "h": 278
+      },
+      "origWidth": 522,
+      "origHeight": 278
     },
     "meeting": {
-      "src": "/office-25d/scenes/rug_meeting.webp",
       "width": 522,
-      "height": 277
+      "height": 277,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 4,
+        "y": 850,
+        "w": 522,
+        "h": 277
+      },
+      "origWidth": 522,
+      "origHeight": 277
     },
     "workspace": {
-      "src": "/office-25d/scenes/rug_workspace.webp",
       "width": 522,
-      "height": 278
+      "height": 278,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 4,
+        "y": 568,
+        "w": 522,
+        "h": 278
+      },
+      "origWidth": 522,
+      "origHeight": 278
     }
   },
   "props": {
     "bar_stool_a": {
-      "src": "/office-25d/props/bar_stool_a.webp",
-      "width": 139,
-      "height": 228,
+      "width": 66,
+      "height": 108,
       "anchorX": 0.5,
-      "anchorY": 0.9825
+      "anchorY": 0.9825,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 634,
+        "y": 1305,
+        "w": 66,
+        "h": 108
+      },
+      "origWidth": 139,
+      "origHeight": 228
     },
     "bar_stool_b": {
-      "src": "/office-25d/props/bar_stool_b.webp",
-      "width": 135,
-      "height": 228,
+      "width": 64,
+      "height": 108,
       "anchorX": 0.5,
-      "anchorY": 0.9825
+      "anchorY": 0.9825,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 562,
+        "y": 1368,
+        "w": 64,
+        "h": 108
+      },
+      "origWidth": 135,
+      "origHeight": 228
     },
     "bed_duvet": {
-      "src": "/office-25d/props/bed_duvet.webp",
-      "width": 246,
-      "height": 222,
+      "width": 120,
+      "height": 108,
       "anchorX": 0.5,
-      "anchorY": 0.982
+      "anchorY": 0.982,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 438,
+        "y": 1368,
+        "w": 120,
+        "h": 108
+      },
+      "origWidth": 246,
+      "origHeight": 222
     },
     "bed_frame": {
-      "src": "/office-25d/props/bed_frame.webp",
-      "width": 227,
-      "height": 317,
+      "width": 120,
+      "height": 168,
       "anchorX": 0.5,
-      "anchorY": 0.9874
+      "anchorY": 0.9874,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 4,
+        "y": 1317,
+        "w": 120,
+        "h": 168
+      },
+      "origWidth": 227,
+      "origHeight": 317
     },
     "bistro_table": {
-      "src": "/office-25d/props/bistro_table.webp",
-      "width": 228,
-      "height": 250,
+      "width": 150,
+      "height": 164,
       "anchorX": 0.5,
-      "anchorY": 0.984
+      "anchorY": 0.984,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 128,
+        "y": 1317,
+        "w": 150,
+        "h": 164
+      },
+      "origWidth": 228,
+      "origHeight": 250
     },
     "bookshelf_tall": {
-      "src": "/office-25d/props/bookshelf_tall.webp",
-      "width": 210,
-      "height": 315,
+      "width": 125,
+      "height": 188,
       "anchorX": 0.5,
-      "anchorY": 0.9873
+      "anchorY": 0.9873,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 857,
+        "y": 196,
+        "w": 125,
+        "h": 188
+      },
+      "origWidth": 210,
+      "origHeight": 315
     },
     "chair_swivel_back": {
-      "src": "/office-25d/props/chair_swivel_back.webp",
-      "width": 184,
-      "height": 273,
+      "width": 78,
+      "height": 116,
       "anchorX": 0.5,
-      "anchorY": 0.9853
+      "anchorY": 0.9853,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 926,
+        "y": 1316,
+        "w": 78,
+        "h": 116
+      },
+      "origWidth": 184,
+      "origHeight": 273
     },
     "chair_swivel_seat": {
-      "src": "/office-25d/props/chair_swivel_seat.webp",
-      "width": 187,
-      "height": 228,
+      "width": 88,
+      "height": 107,
       "anchorX": 0.5,
-      "anchorY": 0.9825
+      "anchorY": 0.9825,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 704,
+        "y": 1368,
+        "w": 88,
+        "h": 107
+      },
+      "origWidth": 187,
+      "origHeight": 228
     },
     "coat_parcel_rack": {
-      "src": "/office-25d/props/coat_parcel_rack.webp",
-      "width": 232,
-      "height": 318,
+      "width": 128,
+      "height": 175,
       "anchorX": 0.5,
-      "anchorY": 0.9874
+      "anchorY": 0.9874,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 502,
+        "y": 1189,
+        "w": 128,
+        "h": 175
+      },
+      "origWidth": 232,
+      "origHeight": 318
     },
     "coffee_counter": {
-      "src": "/office-25d/props/coffee_counter.webp",
-      "width": 341,
-      "height": 262,
+      "width": 323,
+      "height": 248,
       "anchorX": 0.5,
-      "anchorY": 0.9847
+      "anchorY": 0.9847,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 530,
+        "y": 172,
+        "w": 323,
+        "h": 248
+      },
+      "origWidth": 341,
+      "origHeight": 262
     },
     "coffee_table": {
-      "src": "/office-25d/props/coffee_table.webp",
-      "width": 290,
-      "height": 151,
+      "width": 184,
+      "height": 96,
       "anchorX": 0.5,
-      "anchorY": 0.9735
+      "anchorY": 0.9735,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 836,
+        "y": 660,
+        "w": 184,
+        "h": 96
+      },
+      "origWidth": 290,
+      "origHeight": 151
     },
     "desk_coder": {
-      "src": "/office-25d/props/desk_coder.webp",
-      "width": 368,
-      "height": 281,
+      "width": 208,
+      "height": 159,
       "anchorX": 0.5,
-      "anchorY": 0.9858
+      "anchorY": 0.9858,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 798,
+        "y": 1013,
+        "w": 208,
+        "h": 159
+      },
+      "origWidth": 368,
+      "origHeight": 281
     },
     "desk_cozy": {
-      "src": "/office-25d/props/desk_cozy.webp",
-      "width": 368,
-      "height": 285,
+      "width": 208,
+      "height": 161,
       "anchorX": 0.5,
-      "anchorY": 0.986
+      "anchorY": 0.986,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 798,
+        "y": 848,
+        "w": 208,
+        "h": 161
+      },
+      "origWidth": 368,
+      "origHeight": 285
     },
     "desk_designer": {
-      "src": "/office-25d/props/desk_designer.webp",
-      "width": 368,
-      "height": 278,
+      "width": 208,
+      "height": 157,
       "anchorX": 0.5,
-      "anchorY": 0.9856
+      "anchorY": 0.9856,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 530,
+        "y": 1028,
+        "w": 208,
+        "h": 157
+      },
+      "origWidth": 368,
+      "origHeight": 278
     },
     "filing_cabinet": {
-      "src": "/office-25d/props/filing_cabinet.webp",
-      "width": 120,
-      "height": 228,
+      "width": 72,
+      "height": 136,
       "anchorX": 0.5,
-      "anchorY": 0.9825
+      "anchorY": 0.9825,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 926,
+        "y": 1176,
+        "w": 72,
+        "h": 136
+      },
+      "origWidth": 120,
+      "origHeight": 228
     },
     "floor_lamp": {
-      "src": "/office-25d/props/floor_lamp.webp",
-      "width": 240,
-      "height": 270,
+      "width": 168,
+      "height": 189,
       "anchorX": 0.5,
-      "anchorY": 0.9852
+      "anchorY": 0.9852,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 841,
+        "y": 424,
+        "w": 168,
+        "h": 189
+      },
+      "origWidth": 240,
+      "origHeight": 270
     },
     "meeting_chair": {
-      "src": "/office-25d/props/meeting_chair.webp",
-      "width": 176,
-      "height": 228,
+      "width": 86,
+      "height": 112,
       "anchorX": 0.5,
-      "anchorY": 0.9825
+      "anchorY": 0.9825,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 634,
+        "y": 1189,
+        "w": 86,
+        "h": 112
+      },
+      "origWidth": 176,
+      "origHeight": 228
     },
     "meeting_table": {
-      "src": "/office-25d/props/meeting_table.webp",
-      "width": 364,
-      "height": 222,
+      "width": 302,
+      "height": 184,
       "anchorX": 0.5,
-      "anchorY": 0.982
+      "anchorY": 0.982,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 530,
+        "y": 660,
+        "w": 302,
+        "h": 184
+      },
+      "origWidth": 364,
+      "origHeight": 222
     },
     "nightstand": {
-      "src": "/office-25d/props/nightstand.webp",
-      "width": 190,
-      "height": 286,
+      "width": 66,
+      "height": 100,
       "anchorX": 0.5,
-      "anchorY": 0.986
+      "anchorY": 0.986,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 630,
+        "y": 1417,
+        "w": 66,
+        "h": 100
+      },
+      "origWidth": 190,
+      "origHeight": 286
     },
     "pendant_lamp": {
-      "src": "/office-25d/props/pendant_lamp.webp",
-      "width": 143,
-      "height": 252,
+      "width": 51,
+      "height": 89,
       "anchorX": 0.5,
-      "anchorY": 0.9841
+      "anchorY": 0.9841,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 742,
+        "y": 1028,
+        "w": 51,
+        "h": 89
+      },
+      "origWidth": 143,
+      "origHeight": 252
     },
     "plant_bamboo": {
-      "src": "/office-25d/props/plant_bamboo.webp",
-      "width": 171,
-      "height": 264,
+      "width": 118,
+      "height": 182,
       "anchorX": 0.5,
-      "anchorY": 0.9848
+      "anchorY": 0.9848,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 159,
+        "y": 1131,
+        "w": 118,
+        "h": 182
+      },
+      "origWidth": 171,
+      "origHeight": 264
     },
     "plant_fiddle": {
-      "src": "/office-25d/props/plant_fiddle.webp",
-      "width": 138,
-      "height": 264,
+      "width": 95,
+      "height": 182,
       "anchorX": 0.5,
-      "anchorY": 0.9848
+      "anchorY": 0.9848,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 403,
+        "y": 1131,
+        "w": 95,
+        "h": 182
+      },
+      "origWidth": 138,
+      "origHeight": 264
     },
     "plant_monstera": {
-      "src": "/office-25d/props/plant_monstera.webp",
-      "width": 219,
-      "height": 264,
+      "width": 151,
+      "height": 182,
       "anchorX": 0.5,
-      "anchorY": 0.9848
+      "anchorY": 0.9848,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 4,
+        "y": 1131,
+        "w": 151,
+        "h": 182
+      },
+      "origWidth": 219,
+      "origHeight": 264
     },
     "plant_olive": {
-      "src": "/office-25d/props/plant_olive.webp",
-      "width": 171,
-      "height": 264,
+      "width": 118,
+      "height": 182,
       "anchorX": 0.5,
-      "anchorY": 0.9848
+      "anchorY": 0.9848,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 281,
+        "y": 1131,
+        "w": 118,
+        "h": 182
+      },
+      "origWidth": 171,
+      "origHeight": 264
     },
     "pouf_a": {
-      "src": "/office-25d/props/pouf_a.webp",
-      "width": 238,
-      "height": 192,
+      "width": 88,
+      "height": 71,
       "anchorX": 0.5,
-      "anchorY": 0.9792
+      "anchorY": 0.9792,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 931,
+        "y": 760,
+        "w": 88,
+        "h": 71
+      },
+      "origWidth": 238,
+      "origHeight": 192
     },
     "pouf_b": {
-      "src": "/office-25d/props/pouf_b.webp",
-      "width": 244,
-      "height": 214,
+      "width": 87,
+      "height": 76,
       "anchorX": 0.5,
-      "anchorY": 0.9813
+      "anchorY": 0.9813,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 796,
+        "y": 1368,
+        "w": 87,
+        "h": 76
+      },
+      "origWidth": 244,
+      "origHeight": 214
     },
     "snack_credenza": {
-      "src": "/office-25d/props/snack_credenza.webp",
       "width": 307,
       "height": 232,
       "anchorX": 0.5,
-      "anchorY": 0.9828
+      "anchorY": 0.9828,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 530,
+        "y": 424,
+        "w": 307,
+        "h": 232
+      },
+      "origWidth": 307,
+      "origHeight": 232
     },
     "sofa_plush_a": {
-      "src": "/office-25d/props/sofa_plush_a.webp",
-      "width": 386,
-      "height": 193,
+      "width": 328,
+      "height": 164,
       "anchorX": 0.5,
-      "anchorY": 0.9793
+      "anchorY": 0.9793,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 530,
+        "y": 4,
+        "w": 328,
+        "h": 164
+      },
+      "origWidth": 386,
+      "origHeight": 193
     },
     "sofa_plush_b": {
-      "src": "/office-25d/props/sofa_plush_b.webp",
-      "width": 289,
-      "height": 193,
+      "width": 264,
+      "height": 176,
       "anchorX": 0.5,
-      "anchorY": 0.9793
+      "anchorY": 0.9793,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 530,
+        "y": 848,
+        "w": 264,
+        "h": 176
+      },
+      "origWidth": 289,
+      "origHeight": 193
     },
     "sprint_board": {
-      "src": "/office-25d/props/sprint_board.webp",
-      "width": 282,
-      "height": 297,
-      "anchorX": 0.5,
-      "anchorY": 0.9865
-    },
-    "studio_cat_sit": {
-      "src": "/office-25d/props/studio_cat_sit.webp",
-      "width": 202,
-      "height": 258,
-      "anchorX": 0.5,
-      "anchorY": 0.9845
-    },
-    "studio_cat_sleep": {
-      "src": "/office-25d/props/studio_cat_sleep.webp",
-      "width": 264,
+      "width": 152,
       "height": 160,
       "anchorX": 0.5,
-      "anchorY": 0.975
+      "anchorY": 0.9865,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 282,
+        "y": 1317,
+        "w": 152,
+        "h": 160
+      },
+      "origWidth": 282,
+      "origHeight": 297
+    },
+    "studio_cat_sit": {
+      "width": 65,
+      "height": 83,
+      "anchorX": 0.5,
+      "anchorY": 0.9845,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 887,
+        "y": 1436,
+        "w": 65,
+        "h": 83
+      },
+      "origWidth": 202,
+      "origHeight": 258
+    },
+    "studio_cat_sleep": {
+      "width": 91,
+      "height": 55,
+      "anchorX": 0.5,
+      "anchorY": 0.975,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 836,
+        "y": 760,
+        "w": 91,
+        "h": 55
+      },
+      "origWidth": 264,
+      "origHeight": 160
     },
     "trophy_shelf": {
-      "src": "/office-25d/props/trophy_shelf.webp",
-      "width": 216,
-      "height": 315,
+      "width": 129,
+      "height": 188,
       "anchorX": 0.5,
-      "anchorY": 0.9873
+      "anchorY": 0.9873,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 862,
+        "y": 4,
+        "w": 129,
+        "h": 188
+      },
+      "origWidth": 216,
+      "origHeight": 315
     },
     "whiteboard": {
-      "src": "/office-25d/props/whiteboard.webp",
-      "width": 282,
-      "height": 295,
+      "width": 180,
+      "height": 188,
       "anchorX": 0.5,
-      "anchorY": 0.9864
+      "anchorY": 0.9864,
+      "atlas": "propsRugs",
+      "rect": {
+        "x": 742,
+        "y": 1176,
+        "w": 180,
+        "h": 188
+      },
+      "origWidth": 282,
+      "origHeight": 295
     }
   },
   "characters": {

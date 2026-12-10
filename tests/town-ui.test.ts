@@ -25,8 +25,11 @@ import {
   OFFICE_CAMERA_PRESETS,
   RESIDENT_MODE_OPTIONS,
   REST_STATE_META,
+  TOWN_SNAPSHOT_CACHE_MAX,
   TOWN_WEATHER_META,
   VIVIDNESS_OPTIONS,
+  buildGroupEmployeesSignature,
+  createTownSnapshotCache,
   formatChronicleWeather,
   formatNpcRestBadge,
   formatOfficeFloorplanLabel,
@@ -42,6 +45,7 @@ import {
   getZoneLabel,
   isSeriousContextText,
   resolveGroupDisplayName,
+  shouldRefetchSnapshotForEmployees,
   trophySpriteStyle,
 } from "../web/src/town-ui.js";
 import { generateOfficeLayout } from "../shared/office-layout";
@@ -643,4 +647,169 @@ test("Town viewport reporting enforces request timeout, single guarded network r
     assert.match(src, /isRetry:\s*true/, `${path} must cap viewport retry to a single retry`);
     assert.match(src, /onBeforeUnmount\(\(\) => \{[\s\S]*?clearViewportRetry\(\)/, `${path} must clear pending viewport retry timer on unmount`);
   }
+});
+
+test("Client SWR town snapshot LRU cache (hit/update/patch/eviction) and duplicate-fetch suppression", () => {
+  assert.equal(TOWN_SNAPSHOT_CACHE_MAX, 24);
+  const cache = createTownSnapshotCache(3);
+
+  // Ignores empty keys and non-object values cleanly
+  assert.equal(cache.get(""), null);
+  assert.equal(cache.set("", { groupId: "g1" }), null);
+  assert.equal(cache.set("g1", null as any), null);
+  assert.equal(cache.size, 0);
+
+  // Fill to capacity (3), touch g1 so g2 becomes LRU oldest, then insert g4 -> evicts g2!
+  const snap1 = { groupId: "g1", npcs: [{ employeeId: "e1", sleeping: false }], town: { weather: "sun" } };
+  const snap2 = { groupId: "g2", npcs: [{ employeeId: "e2", sleeping: false }], town: { weather: "rain" } };
+  const snap3 = { groupId: "g3", npcs: [{ employeeId: "e3", sleeping: false }], town: { weather: "snow" } };
+  const snap4 = { groupId: "g4", npcs: [{ employeeId: "e4", sleeping: false }], town: { weather: "breeze" } };
+
+  cache.set("g1", snap1);
+  cache.set("g2", snap2);
+  cache.set("g3", snap3);
+  assert.equal(cache.size, 3);
+  assert.deepEqual(cache.keys(), ["g1", "g2", "g3"]);
+
+  // Reading g1 refreshes its LRU recency
+  assert.equal(cache.get("g1"), snap1);
+  assert.deepEqual(cache.keys(), ["g2", "g3", "g1"]);
+
+  // Adding g4 evicts g2 (least recently used), keeping g3, g1, g4
+  cache.set("g4", snap4);
+  assert.equal(cache.size, 3);
+  assert.equal(cache.has("g2"), false);
+  assert.equal(cache.get("g2"), null);
+  assert.deepEqual(cache.keys(), ["g3", "g1", "g4"]);
+
+  // Patch updates cached snapshot in place & bumps LRU recency
+  const patched = cache.patch("g3", (cur: any) => ({ ...cur, unreadChronicle: true }));
+  assert.equal(patched?.unreadChronicle, true);
+  assert.equal(cache.get("g3")?.unreadChronicle, true);
+  assert.deepEqual(cache.keys(), ["g1", "g4", "g3"]);
+
+  // Default bounded capacity caps cleanly at 24 groups
+  const bounded24 = createTownSnapshotCache();
+  for (let i = 1; i <= 30; i++) {
+    bounded24.set(`grp_${i}`, { groupId: `grp_${i}`, npcs: [] });
+  }
+  assert.equal(bounded24.size, 24);
+  assert.equal(bounded24.has("grp_1"), false);
+  assert.equal(bounded24.has("grp_6"), false);
+  assert.equal(bounded24.has("grp_7"), true);
+  assert.equal(bounded24.has("grp_30"), true);
+
+  bounded24.delete("grp_30");
+  assert.equal(bounded24.size, 23);
+  bounded24.clear();
+  assert.equal(bounded24.size, 0);
+
+  // Stable order-independent employee roster signature
+  assert.equal(buildGroupEmployeesSignature(null, "g1"), null);
+  assert.equal(buildGroupEmployeesSignature({ id: "g1", name: "Summary Only" }, "g1"), null);
+  assert.equal(buildGroupEmployeesSignature({ id: "g_other", employees: [{ id: "e1", sleeping: false }] }, "g1"), null);
+  assert.equal(buildGroupEmployeesSignature({ id: "g1", employees: [] }, "g1"), "");
+  assert.equal(
+    buildGroupEmployeesSignature(
+      { id: "g1", employees: [{ id: "e2", sleeping: false }, { id: "e1", sleeping: true }] },
+      "g1",
+    ),
+    "e1:1,e2:0",
+  );
+  assert.equal(
+    buildGroupEmployeesSignature(
+      { id: "g1", employees: [{ id: "e1", sleeping: true }, { id: "e2", sleeping: false }] },
+      "g1",
+    ),
+    "e1:1,e2:0",
+  );
+
+  // Duplicate-fetch suppression on initial `null -> initial group` hydration
+  assert.equal(
+    shouldRefetchSnapshotForEmployees({
+      groupId: "g1",
+      prevSig: null,
+      nextSig: "e1:0,e2:0",
+      snapshotInFlight: true,
+      snapshotSig: null,
+    }),
+    false,
+    "must NOT discard an already in-flight initial fetch when props.group hydrates from null",
+  );
+  assert.equal(
+    shouldRefetchSnapshotForEmployees({
+      groupId: "g1",
+      prevSig: null,
+      nextSig: "e1:0,e2:0",
+      snapshotInFlight: false,
+      snapshotSig: "e1:0,e2:0",
+    }),
+    false,
+    "must NOT refetch when initial hydration matches the already-loaded snapshot roster",
+  );
+  assert.equal(
+    shouldRefetchSnapshotForEmployees({
+      groupId: "g1",
+      prevSig: null,
+      nextSig: "e1:0,e2:0",
+      snapshotInFlight: false,
+      snapshotSig: "e1:0",
+    }),
+    true,
+    "should refetch if settled snapshot roster differs from initial hydrated group roster",
+  );
+  assert.equal(
+    shouldRefetchSnapshotForEmployees({
+      groupId: "g1",
+      prevSig: "e1:0,e2:0",
+      nextSig: null,
+      snapshotInFlight: false,
+      snapshotSig: "e1:0,e2:0",
+    }),
+    false,
+    "must NOT refetch during transitional null/unhydrated group state",
+  );
+  assert.equal(
+    shouldRefetchSnapshotForEmployees({
+      groupId: "g1",
+      prevSig: "e1:0,e2:0",
+      nextSig: "e1:0,e2:0",
+      snapshotInFlight: false,
+      snapshotSig: "e1:0,e2:0",
+    }),
+    false,
+    "must NOT refetch when employee roster & sleeping flags are unchanged",
+  );
+  assert.equal(
+    shouldRefetchSnapshotForEmployees({
+      groupId: "g1",
+      prevSig: "e1:0,e2:0",
+      nextSig: "e1:1,e2:0",
+      snapshotInFlight: false,
+      snapshotSig: "e1:0,e2:0",
+    }),
+    true,
+    "must refetch when an employee sleeping state meaningfully changes",
+  );
+  assert.equal(
+    shouldRefetchSnapshotForEmployees({
+      groupId: "g1",
+      prevSig: "",
+      nextSig: "e1:0",
+      snapshotInFlight: false,
+      snapshotSig: "",
+    }),
+    true,
+    "must refetch when an employee is added to a previously hydrated empty group",
+  );
+
+  // Verify GroupPixelTown.vue wiring for SWR hydration, cache updates, user-switch clear, and duplicate-fetch guard
+  const pixelTown = readFileSync("web/src/GroupPixelTown.vue", "utf8");
+  assert.match(pixelTown, /townSnapshotCache/, "GroupPixelTown must use module-level townSnapshotCache");
+  assert.match(pixelTown, /const initialCachedSnapshot = props\.groupId \? townSnapshotCache\.get\(props\.groupId\) : null;/);
+  assert.match(pixelTown, /const loading = ref\(!initialCachedSnapshot\);/, "cached mount must start with loading=false (no entry pill)");
+  assert.match(pixelTown, /const cached = gid \? townSnapshotCache\.get\(gid\) : null;[\s\S]*?loading\.value = false;[\s\S]*?applySnapshotData\(cached, \{ persistCache: false \}\);/, "group switch cache hit must hydrate immediately with loading=false");
+  assert.match(pixelTown, /townSnapshotCache\.clear\(\)/, "user switch must clear SWR snapshot cache");
+  assert.match(pixelTown, /buildGroupEmployeesSignature\(props\.group, props\.groupId\)/, "employee watcher must compute sorted stable signature");
+  assert.match(pixelTown, /shouldRefetchSnapshotForEmployees\(/, "employee watcher must guard against duplicate initial/transitional fetches");
 });
