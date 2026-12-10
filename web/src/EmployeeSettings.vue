@@ -2,13 +2,50 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatarPicker from "./EmployeeAvatarPicker.vue";
-const props = defineProps({ employee: Object, api: Function, saving: Boolean, sleepSaving: Boolean, deleting: Boolean, resetting: String });
-const emit = defineEmits(["save", "toggle-sleep", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
+import {
+  DEFAULT_SLEEP_SCHEDULE,
+  formatSleepScheduleRange,
+  isValidClockHHMM,
+  validateSleepSchedule,
+} from "../../shared/sleep-schedule";
+const props = defineProps({
+  employee: Object,
+  api: Function,
+  saving: Boolean,
+  sleepSaving: Boolean,
+  sleepScheduleSaving: Boolean,
+  deleting: Boolean,
+  resetting: String,
+});
+const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
 
 const draftName = ref("");
 const draftInstruction = ref("");
 const leaveConfirm = ref(false);
 let savedRef = null;
+
+const draftSleepEnabled = ref(DEFAULT_SLEEP_SCHEDULE.enabled);
+const draftSleepStart = ref(DEFAULT_SLEEP_SCHEDULE.start);
+const draftSleepEnd = ref(DEFAULT_SLEEP_SCHEDULE.end);
+const nowTs = ref(Date.now());
+let lastSyncedSchedule = { ...DEFAULT_SLEEP_SCHEDULE };
+let savedScheduleRef = null;
+let clockTimer = 0;
+
+function normalizedSavedSchedule(emp) {
+  const raw = emp?.sleepSchedule;
+  return {
+    enabled: Boolean(raw?.enabled),
+    start: isValidClockHHMM(raw?.start) ? raw.start : DEFAULT_SLEEP_SCHEDULE.start,
+    end: isValidClockHHMM(raw?.end) ? raw.end : DEFAULT_SLEEP_SCHEDULE.end,
+  };
+}
+
+function isScheduleDraftModifiedFromSync() {
+  if (draftSleepEnabled.value !== lastSyncedSchedule.enabled) return true;
+  if (!draftSleepEnabled.value) return false;
+  return draftSleepStart.value !== lastSyncedSchedule.start || draftSleepEnd.value !== lastSyncedSchedule.end;
+}
 
 function syncFromProp() {
   draftName.value = props.employee?.name ?? "";
@@ -16,14 +53,113 @@ function syncFromProp() {
   leaveConfirm.value = false;
 }
 
+function syncSleepScheduleFromProp() {
+  const saved = normalizedSavedSchedule(props.employee);
+  lastSyncedSchedule = { ...saved };
+  draftSleepEnabled.value = saved.enabled;
+  draftSleepStart.value = saved.start;
+  draftSleepEnd.value = saved.end;
+}
+
 const dirty = computed(() =>
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
 );
 
+const sleepScheduleDirty = computed(() => {
+  const saved = normalizedSavedSchedule(props.employee);
+  if (draftSleepEnabled.value !== saved.enabled) return true;
+  if (!draftSleepEnabled.value) return false;
+  return draftSleepStart.value !== saved.start || draftSleepEnd.value !== saved.end;
+});
+
+const sleepBusy = computed(() => Boolean(props.sleepSaving || props.sleepScheduleSaving || props.deleting || props.resetting));
+
+const savedScheduleRange = computed(() => formatSleepScheduleRange(props.employee?.sleepSchedule));
+
+const isManuallyWokenThisWindow = computed(() => {
+  const until = Number(props.employee?.sleepWakeUntil);
+  return Boolean(
+    !props.employee?.sleeping
+    && props.employee?.sleepSchedule?.enabled
+    && Number.isFinite(until)
+    && until > nowTs.value,
+  );
+});
+
+const sleepStatus = computed(() => {
+  if (props.employee?.sleeping && props.employee?.sleepSource === "schedule") {
+    const range = savedScheduleRange.value;
+    return {
+      tone: "is-sleeping",
+      label: range ? `定时睡眠中 ${range}` : "定时睡眠中",
+    };
+  }
+  if (props.employee?.sleeping) {
+    return { tone: "is-sleeping", label: "睡眠中" };
+  }
+  if (isManuallyWokenThisWindow.value) {
+    return { tone: "is-woken", label: "已手动叫醒 · 本时段不自动休眠" };
+  }
+  if (props.employee?.sleepSchedule?.enabled) {
+    const range = savedScheduleRange.value;
+    return {
+      tone: "is-scheduled",
+      label: range ? `已开启定时睡眠 · ${range}` : "已开启定时睡眠",
+    };
+  }
+  return { tone: "is-working", label: "正常工作中" };
+});
+
+const effectiveDraftSchedule = computed(() => {
+  const saved = normalizedSavedSchedule(props.employee);
+  if (!draftSleepEnabled.value) {
+    return {
+      enabled: false,
+      start: isValidClockHHMM(draftSleepStart.value) ? draftSleepStart.value : saved.start,
+      end: isValidClockHHMM(draftSleepEnd.value) ? draftSleepEnd.value : saved.end,
+    };
+  }
+  return {
+    enabled: true,
+    start: draftSleepStart.value,
+    end: draftSleepEnd.value,
+  };
+});
+
+const scheduleValidation = computed(() => validateSleepSchedule(effectiveDraftSchedule.value));
+
+const isOvernightDraft = computed(() =>
+  Boolean(
+    draftSleepEnabled.value
+    && scheduleValidation.value.ok
+    && draftSleepStart.value > draftSleepEnd.value,
+  ),
+);
+
+const draftRangeLabel = computed(() =>
+  draftSleepEnabled.value && scheduleValidation.value.ok
+    ? formatSleepScheduleRange(scheduleValidation.value.value)
+    : "",
+);
+
+const schedulePreviewText = computed(() => {
+  if (!draftSleepEnabled.value || !scheduleValidation.value.ok) return "";
+  const { start, end } = scheduleValidation.value.value;
+  const span = start > end ? `${start} 至次日 ${end}` : `${start} 至 ${end}`;
+  return `每日 ${span} 自动进入睡眠，在群里会直接回卧室睡觉；睡眠期间可随时点击「一键叫醒」手动关闭睡眠。`;
+});
+
+const canSaveSleepSchedule = computed(() =>
+  Boolean(!sleepBusy.value && sleepScheduleDirty.value && scheduleValidation.value.ok),
+);
+
 watch(() => props.employee?.id, () => {
   savedRef = null;
+  savedScheduleRef = null;
+  nowTs.value = Date.now();
   syncFromProp();
+  syncSleepScheduleFromProp();
 }, { immediate: true });
 
 watch(
@@ -32,6 +168,25 @@ watch(
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
       syncFromProp();
+    }
+  },
+);
+
+watch(
+  () => [
+    props.employee,
+    props.employee?.sleeping,
+    props.employee?.sleepSource,
+    props.employee?.sleepWakeUntil,
+    props.employee?.sleepSchedule?.enabled,
+    props.employee?.sleepSchedule?.start,
+    props.employee?.sleepSchedule?.end,
+  ],
+  ([emp]) => {
+    nowTs.value = Date.now();
+    if ((savedScheduleRef && emp !== savedScheduleRef) || !isScheduleDraftModifiedFromSync() || !sleepScheduleDirty.value) {
+      savedScheduleRef = null;
+      syncSleepScheduleFromProp();
     }
   },
 );
@@ -65,6 +220,12 @@ function onSave() {
   }
 }
 
+function onSaveSleepSchedule() {
+  if (!canSaveSleepSchedule.value || !scheduleValidation.value.ok) return;
+  savedScheduleRef = props.employee;
+  emit("save-sleep-schedule", { ...scheduleValidation.value.value });
+}
+
 function onCancel() {
   if (dirty.value) {
     leaveConfirm.value = true;
@@ -94,13 +255,17 @@ function onKeydown(event) {
 onMounted(() => {
   window.addEventListener("beforeunload", onBeforeUnload);
   window.addEventListener("keydown", onKeydown);
+  clockTimer = window.setInterval(() => {
+    nowTs.value = Date.now();
+  }, 30_000);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("beforeunload", onBeforeUnload);
   window.removeEventListener("keydown", onKeydown);
+  clearInterval(clockTimer);
 });
 
-defineExpose({ dirty, reset: syncFromProp });
+defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedule: syncSleepScheduleFromProp });
 </script>
 <template>
   <div class="page-scroll settings-page">
@@ -128,8 +293,11 @@ defineExpose({ dirty, reset: syncFromProp });
         <section class="card sleep-card" :class="{ active: !!employee.sleeping }">
           <div class="sleep-row">
             <div class="card-head sleep-head">
-              <h3>睡眠模式 <span v-if="employee.sleeping" class="sleep-badge">睡眠中</span></h3>
-              <p class="hint">开启后，这位热心市民进入完全休眠：发送私聊或群聊消息不会触发回复，定时任务与待办任务不会启动。关闭后自动唤醒。</p>
+              <h3>
+                <span>睡眠模式与定时睡眠</span>
+                <span class="sleep-badge" :class="sleepStatus.tone">{{ sleepStatus.label }}</span>
+              </h3>
+              <p class="hint">开启后，这位热心市民进入完全休眠：发送私聊或群聊消息不会触发回复，定时任务与待办任务不会启动，并在群里直接回卧室睡觉。关闭后立即唤醒。</p>
             </div>
             <button
               type="button"
@@ -137,13 +305,85 @@ defineExpose({ dirty, reset: syncFromProp });
               class="sleep-switch"
               :aria-checked="!!employee.sleeping"
               :aria-label="employee.sleeping ? '关闭睡眠模式' : '开启睡眠模式'"
-              :disabled="sleepSaving || deleting || !!resetting"
+              :disabled="sleepBusy"
               @click="emit('toggle-sleep', !employee.sleeping)"
             >
               <span class="switch-track" :class="{ on: !!employee.sleeping }" aria-hidden="true"><span class="switch-thumb"></span></span>
               <span>{{ sleepSaving ? '切换中…' : employee.sleeping ? '已开启' : '已关闭' }}</span>
             </button>
           </div>
+
+          <div v-if="employee.sleeping" class="sleep-wake-callout" role="status">
+            <div class="sleep-wake-copy">
+              <Icon name="moon" :size="16" />
+              <span v-if="employee.sleepSource === 'schedule'">
+                当前处于定时睡眠时段{{ savedScheduleRange ? `（${savedScheduleRange}）` : '' }}，热心市民正在卧室安睡。点击一键叫醒将立即恢复工作，且本时段内不再自动休眠。
+              </span>
+              <span v-else>
+                当前处于手动睡眠中，热心市民正在卧室安睡。点击一键叫醒即可立即关闭睡眠模式并恢复工作。
+              </span>
+            </div>
+            <button
+              type="button"
+              class="primary wake-now-btn"
+              :disabled="sleepBusy"
+              @click="emit('toggle-sleep', false)"
+            >
+              <Icon name="sun" :size="15" />
+              <span>{{ sleepSaving ? '正在叫醒…' : '一键叫醒' }}</span>
+            </button>
+          </div>
+
+          <div v-else-if="isManuallyWokenThisWindow" class="sleep-woken-banner" role="status">
+            <Icon name="sun" :size="14" />
+            <span>已手动叫醒，当前定时睡眠时段内不会再次自动休眠；下一睡眠时段到达时将恢复自动睡眠。</span>
+          </div>
+
+          <form class="sleep-schedule-box" @submit.prevent="onSaveSleepSchedule">
+            <div class="sleep-schedule-head">
+              <label class="check sleep-schedule-toggle">
+                <input v-model="draftSleepEnabled" type="checkbox" :disabled="sleepBusy" />
+                <span>开启定时自动睡眠（北京时间）</span>
+              </label>
+              <span v-if="sleepScheduleDirty" class="dirty-badge">未保存</span>
+            </div>
+
+            <div v-if="draftSleepEnabled" class="sleep-schedule-body">
+              <div class="sleep-time-row">
+                <label class="sleep-time-field">
+                  <span>开始时间</span>
+                  <input v-model="draftSleepStart" type="time" required :disabled="sleepBusy" />
+                </label>
+                <span class="sleep-time-sep" aria-hidden="true">至</span>
+                <label class="sleep-time-field">
+                  <span>结束时间</span>
+                  <input v-model="draftSleepEnd" type="time" required :disabled="sleepBusy" />
+                </label>
+                <span v-if="draftRangeLabel" class="sleep-range-pill" :class="{ overnight: isOvernightDraft }">
+                  <Icon name="clock" :size="12" />
+                  <span>{{ draftRangeLabel }}</span>
+                </span>
+              </div>
+
+              <p v-if="!scheduleValidation.ok" class="sleep-validation-error" role="alert">
+                <Icon name="alert" :size="14" />
+                <span>{{ scheduleValidation.error }}</span>
+              </p>
+              <p v-else class="sleep-preview-text">
+                {{ schedulePreviewText }}
+              </p>
+            </div>
+            <p v-else class="hint sleep-disabled-hint">
+              关闭后不会按固定时段自动进入睡眠，仍可随时使用上方开关手动切换睡眠状态。
+            </p>
+
+            <div class="actions end sleep-schedule-actions">
+              <button v-if="sleepScheduleDirty" type="button" class="ghost sm" :disabled="sleepBusy" @click="syncSleepScheduleFromProp">重置</button>
+              <button type="submit" class="primary sm" :disabled="!canSaveSleepSchedule">
+                {{ sleepScheduleSaving ? '保存中…' : '保存睡眠时段' }}
+              </button>
+            </div>
+          </form>
         </section>
       </div>
       <div class="side">
@@ -172,24 +412,53 @@ defineExpose({ dirty, reset: syncFromProp });
 .main-col, .side { display: grid; gap: 16px; }
 .main-col > .card + .card, .side > .card + .card { margin-top: 0; }
 .card-head { display: grid; gap: 2px; margin-bottom: 14px; }
-.card-head h3 { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.card-head h3 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; }
 .dirty-badge { padding: 1px 7px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); font-size: 11px; font-weight: 500; }
 .unsaved-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding: 8px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-md); background: var(--warn-soft); color: var(--warn); font-size: 12px; }
 .unsaved-actions { display: flex; align-items: center; gap: 6px; }
 .form-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.sleep-card { display: grid; gap: 14px; }
 .sleep-card.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface)); }
-.sleep-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.sleep-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .sleep-head { margin-bottom: 0; }
-.sleep-badge { padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 11px; font-weight: 500; }
+.sleep-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; line-height: 1.4; }
+.sleep-badge.is-sleeping { background: var(--accent-soft); color: var(--accent-text); }
+.sleep-badge.is-woken { background: var(--warn-soft); color: var(--warn); }
+.sleep-badge.is-scheduled { background: var(--accent-softer); color: var(--accent-text); }
+.sleep-badge.is-working { background: var(--ok-soft); color: var(--ok); }
 .sleep-switch { display: inline-flex; align-items: center; gap: 8px; flex: none; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
 .sleep-switch:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); }
 .switch-track { position: relative; display: inline-flex; align-items: center; width: 32px; height: 18px; padding: 2px; border-radius: 999px; background: var(--border-strong); transition: background .16s ease; }
 .switch-track.on { background: var(--accent); }
 .switch-thumb { width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgb(15 23 42 / 22%); transition: transform .16s ease; }
 .switch-track.on .switch-thumb { transform: translateX(14px); }
+.sleep-wake-callout { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border)); border-radius: var(--r-md); background: var(--surface); }
+.sleep-wake-copy { display: flex; align-items: flex-start; gap: 8px; flex: 1 1 260px; min-width: 0; color: var(--text-2); font-size: 12px; line-height: 1.55; }
+.sleep-wake-copy .icon-svg { margin-top: 2px; color: var(--accent); }
+.wake-now-btn { flex: none; min-height: 34px; padding: 0 16px; font-weight: 600; }
+.sleep-woken-banner { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-md); background: var(--warn-soft); color: var(--warn); font-size: 12px; line-height: 1.5; }
+.sleep-schedule-box { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--border); }
+.sleep-schedule-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.sleep-schedule-toggle { font-size: 13px; font-weight: 500; }
+.sleep-schedule-body { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.sleep-time-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.sleep-time-field { display: flex; flex-direction: column; gap: 5px; flex: 0 1 150px; min-width: 128px; }
+.sleep-time-field input[type="time"] { font-variant-numeric: tabular-nums; }
+.sleep-time-sep { display: inline-flex; align-items: center; height: var(--control-h); color: var(--muted); font-size: 12px; }
+.sleep-range-pill { display: inline-flex; align-items: center; gap: 5px; height: var(--control-h); padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.sleep-range-pill.overnight { border-color: color-mix(in srgb, var(--accent) 30%, var(--border)); background: var(--accent-softer); color: var(--accent-text); }
+.sleep-validation-error { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--danger-border); border-radius: var(--r-sm); background: var(--danger-soft); color: var(--danger); font-size: 12px; }
+.sleep-preview-text { color: var(--text-2); font-size: 12px; line-height: 1.55; }
+.sleep-disabled-hint { margin: 0; }
+.sleep-schedule-actions { padding-top: 2px; }
 .danger-zone { border-color: var(--danger-border); }
 .danger-zone h3 { color: var(--danger); }
 .danger-actions { display: grid; gap: 8px; }
 @media (max-width: 1023px) { .settings-grid { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 639px) { .sleep-row { flex-direction: column; align-items: flex-start; } }
+@media (max-width: 639px) {
+  .sleep-row { flex-direction: column; align-items: flex-start; }
+  .sleep-wake-callout { align-items: stretch; }
+  .wake-now-btn { width: 100%; }
+  .sleep-time-field { flex: 1 1 120px; }
+}
 </style>

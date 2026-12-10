@@ -93,6 +93,14 @@ import {
   type ScheduleRunLike,
 } from "../../shared/schedule-calendar";
 export type { ScheduleAuditAction, ScheduleAuditEntry, ScheduleAuditSource };
+import {
+  evaluateSleepWindow,
+  normalizeSleepSchedule,
+  validateSleepSchedule,
+  type EmployeeSleepSchedule,
+  type SleepSource,
+} from "../../shared/sleep-schedule";
+export type { EmployeeSleepSchedule, SleepSource };
 
 export type Execution = Pick<Session, "localAgent" | "localBrowser" | "clientId" | "clientName" | "browserClientId" | "localPlatform" | "ownerId" | "preferredClientId"> & { browserClientName?: string };
 export type Owner = { token: string; name: string };
@@ -343,6 +351,12 @@ export type EmployeeState = {
   enabled: boolean;
   /** 睡眠模式：开启后不回复任何私聊/群聊消息、不启动定时与待办任务。 */
   sleeping?: boolean;
+  /** 可配置的每日定时睡眠时段（北京时间 HH:MM，支持跨零点）。 */
+  sleepSchedule?: EmployeeSleepSchedule;
+  /** 当前睡眠来源：manual=手动开启，schedule=定时时段触发。 */
+  sleepSource?: SleepSource;
+  /** 手动一键叫醒覆盖截止时间戳（ms）：在该时间前当前睡眠时段不会再次自动休眠。 */
+  sleepWakeUntil?: number;
   public: boolean;
   workStart: string;
   workEnd: string;
@@ -1158,6 +1172,9 @@ export type UpdateTaskOptions = {
   notify?: boolean;
 };
 
+const SLEEP_TIMER_MAX_MS = 30 * 60_000;
+const SLEEP_TIMER_MIN_MS = 250;
+
 export class Employee {
   busy = new Map<string, { computer: boolean; session: string; outlineDraft?: OutlineDraft }>();
   private stoppingTasks = new Map<string, number>();
@@ -1202,6 +1219,8 @@ export class Employee {
   resetting = false;
   deleted = false;
   timer?: ReturnType<typeof setTimeout>;
+  private sleepTimer?: ReturnType<typeof setTimeout>;
+  private sleepReconcileChain: Promise<void> = Promise.resolve();
   closed = false;
   takeovers = new Map<string, { until: number; accepted: boolean }>();
   lastActivity = Date.now();
@@ -1608,6 +1627,7 @@ export class Employee {
     root.priority.delete(this.employeeId);
     this.clearSlotContention();
     root.members.delete(this.employeeId);
+    void root.armSleepTimer();
     this.runtime.emit("employee_changed", { employeeId: this.employeeId, deleted: true, ownerId: state.ownerId });
   }
   /** Reset wipes tasks and runs. 工作原则、记忆和设置留下。不保留职责配置。 */
@@ -2576,6 +2596,24 @@ export class Employee {
     // Legacy availability fields no longer gate employees. Due work is an explicit schedule on a task.
     state.enabled = true;
     state.sleeping = Boolean(state.sleeping);
+    if (state.sleepSchedule !== undefined) {
+      const normalizedSchedule = normalizeSleepSchedule(state.sleepSchedule);
+      if (normalizedSchedule) state.sleepSchedule = normalizedSchedule;
+      else delete state.sleepSchedule;
+    }
+    if (state.sleeping) {
+      if (state.sleepSource !== "manual" && state.sleepSource !== "schedule") {
+        state.sleepSource = "manual";
+      }
+      delete state.sleepWakeUntil;
+    } else {
+      delete state.sleepSource;
+      if (typeof state.sleepWakeUntil === "number" && Number.isFinite(state.sleepWakeUntil) && state.sleepWakeUntil > 0) {
+        state.sleepWakeUntil = Math.trunc(state.sleepWakeUntil);
+      } else {
+        delete state.sleepWakeUntil;
+      }
+    }
     state.workStart = state.workEnd = "00:00";
     Object.assign(state, { id: this.employeeId, name: state.name || fallback.name, instruction: state.instruction || "", ownerId: state.ownerId || "" });
     const droppedDuties = "duties" in state;
@@ -2923,6 +2961,7 @@ export class Employee {
     } finally {
       if (ownBoot) root.starting = false;
     }
+    if (ownBoot && !root.closed && !root.stopping) await root.reconcileSleepSchedules();
     if (!root.starting) this.schedule();
   }
   /** Enter deploy drain mode: stop starting new queued/scheduled tasks while letting active tasks finish cleanly. */
@@ -2947,10 +2986,300 @@ export class Employee {
     this.stopping = true;
     clearTimeout(this.timer);
     this.wakeAt = Infinity;
+    clearTimeout(this.sleepTimer);
+    this.sleepTimer = undefined;
     this.clearSlotContention();
     for (const run of this.busy.values()) this.runtime.cancel(run.session);
     this.cancelSuspensions();
     if (!this.root) for (const employee of this.members.values()) employee.close();
+  }
+  private scheduleSleepTimer(earliestNext: number, now: number) {
+    const root = this.root || this;
+    clearTimeout(root.sleepTimer);
+    root.sleepTimer = undefined;
+    if (root.closed || root.stopping || !Number.isFinite(earliestNext)) return;
+    const delay = Math.max(SLEEP_TIMER_MIN_MS, Math.min(earliestNext - now, SLEEP_TIMER_MAX_MS));
+    root.sleepTimer = outsideTransaction(() =>
+      setTimeout(() => {
+        root.sleepTimer = undefined;
+        if (root.closed || root.stopping) return;
+        void root.reconcileSleepSchedules().catch((error) => {
+          root.runtime.emit("employee_error", { employeeId: root.employeeId, message: String(error?.message || error) });
+        });
+      }, delay),
+    );
+    root.sleepTimer.unref?.();
+  }
+  /** Scan all enabled sleep schedules and arm the root sleepTimer without mutating employee states. */
+  async armSleepTimer(now = Date.now()): Promise<number | null> {
+    const root = this.root || this;
+    if (root.closed || root.stopping) {
+      clearTimeout(root.sleepTimer);
+      root.sleepTimer = undefined;
+      return null;
+    }
+    const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+    let earliestNext = Infinity;
+    const employees = (await root.all()).filter((e) => !e.deleting && !e.deleted && !e.resetting);
+    for (const emp of employees) {
+      let prof: EmployeeProfile;
+      try { prof = await emp.profile(); } catch { continue; }
+      if (!prof.sleepSchedule?.enabled) continue;
+      const win = evaluateSleepWindow(prof.sleepSchedule, ts);
+      if (!win.enabled) continue;
+      if (win.nextTransitionAt !== null && Number.isFinite(win.nextTransitionAt)) {
+        earliestNext = Math.min(earliestNext, win.nextTransitionAt);
+      }
+      if (typeof prof.sleepWakeUntil === "number" && prof.sleepWakeUntil > ts) {
+        earliestNext = Math.min(earliestNext, prof.sleepWakeUntil);
+      }
+    }
+    root.scheduleSleepTimer(earliestNext, ts);
+    return Number.isFinite(earliestNext) ? earliestNext : null;
+  }
+  /** Shared sleep-entry / sleep-exit side effects used by both manual settings and scheduled transitions. */
+  private applySleepTransition(
+    s: EmployeeState,
+    nextSleeping: boolean,
+    now: number,
+    audit?: ScheduleAuditActor,
+  ) {
+    if (nextSleeping) {
+      this.takeovers.clear();
+      const sessionsToCancel = new Set<string>();
+      const taskIdsToRelease: string[] = [];
+      for (const t of s.tasks) {
+        if (t.backgroundWait) {
+          if (t.backgroundWait.session) sessionsToCancel.add(t.backgroundWait.session);
+          if (t.workSession) sessionsToCancel.add(t.workSession);
+          if (t.computerSession) sessionsToCancel.add(t.computerSession);
+          delete t.backgroundWait;
+          delete t.quantumYield;
+          delete t.backoffYield;
+          taskIdsToRelease.push(t.id);
+          if (!ended(t.status)) {
+            const due = t.nextCheckAt || 0;
+            const nextStatus = this.recover(
+              t,
+              "热心市民进入睡眠模式，已终止原后台作业；唤醒后在原会话核对实际状态继续，不自动重跑已启动的操作。",
+              now,
+              undefined,
+              "restart",
+            );
+            if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
+            if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+          }
+        } else {
+          delete t.quantumYield;
+          delete t.backoffYield;
+          if (this.busy.has(t.id) || t.status === "running") {
+            const activeSession = this.busy.get(t.id)?.session;
+            if (activeSession) sessionsToCancel.add(activeSession);
+            if (t.workSession) sessionsToCancel.add(t.workSession);
+            if (t.computerSession) sessionsToCancel.add(t.computerSession);
+            taskIdsToRelease.push(t.id);
+          }
+        }
+      }
+      this.store.afterCommit(() => {
+        this.cancelSuspensions();
+        for (const sid of sessionsToCancel) this.runtime.cancel(sid);
+        if (sessionsToCancel.size) void this.runtime.cleanupTaskBackground?.([...sessionsToCancel]);
+        for (const tid of taskIdsToRelease) this.releaseWorkspace(tid, false, undefined, true);
+        this.clearSlotContention();
+      });
+    } else {
+      // 唤醒时跳过睡眠期间错过的重复定时拍次，直接排到下一次未来触发时间（不补跑错过的每一拍）。
+      const wakeCleanup: Array<{ pruneSessions: string[]; childId: string; sessions: string[] }> = [];
+      for (const t of s.tasks) {
+        if (!t.schedule?.repeat || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
+        const due = Math.min(t.schedule.dueAt || Infinity, t.nextCheckAt || Infinity);
+        if (due <= now || !(t.schedule.dueAt > 0)) {
+          const beforeSnap = scheduleAuditSnapshot(t);
+          delete t.schedule.queuedFire;
+          if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+            const activeChild = this.activeChildOf(s, t.id);
+            if (activeChild && isModelDeferredChild(activeChild)) {
+              wakeCleanup.push(
+                this.autoSettleDeferredChild(s, t, activeChild, now, { reason: "wake_skip", clearQueuedFire: true }),
+              );
+            }
+          }
+          const upcoming = nextRepeatDue(t.schedule.repeat, now);
+          if (upcoming) {
+            t.schedule.dueAt = upcoming;
+            if (t.status === "deferred" || t.status === "failed") {
+              t.status = "deferred";
+              t.nextCheckAt = upcoming;
+            }
+            appendScheduleAudit(t, {
+              at: now,
+              source: audit?.source || "system",
+              action: "wake_skip",
+              actorId: audit?.actorId,
+              actorName: audit?.actorName,
+              sessionId: audit?.sessionId,
+              before: beforeSnap,
+              after: scheduleAuditSnapshot(t),
+              note: "唤醒跳过睡眠期间错过的定时拍次",
+            });
+          } else if (t.status === "deferred" || t.status === "failed") {
+            t.status = "done";
+            t.nextCheckAt = 0;
+            t.finishedAt = now;
+            appendScheduleAudit(t, {
+              at: now,
+              source: audit?.source || "system",
+              action: "exhausted",
+              actorId: audit?.actorId,
+              actorName: audit?.actorName,
+              sessionId: audit?.sessionId,
+              before: beforeSnap,
+              after: scheduleAuditSnapshot(t),
+              note: "唤醒时周期生效范围已结束",
+            });
+          }
+        }
+      }
+      if (wakeCleanup.length) {
+        this.store.afterCommit(() => {
+          for (const item of wakeCleanup) {
+            this.releaseWorkspace(item.childId, false, undefined, true);
+            if (item.sessions.length) void this.runtime.cleanupTaskBackground?.(item.sessions);
+            for (const sid of item.pruneSessions) {
+              void this.store.deleteSession(sid).catch(() => {});
+              void this.store.remove(TASK_BRIEF_KIND, sid).catch(() => {});
+            }
+          }
+        });
+      }
+    }
+    this.store.afterCommit(() => this.runtime.onSleepChanged?.(this.employeeId, nextSleeping));
+  }
+  private async reconcileOwnSleepSchedule(now: number): Promise<{
+    transitioned: boolean;
+    sleeping: boolean;
+    sleepSource?: SleepSource;
+    nextTransitionAt: number | null;
+  }> {
+    if (this.deleting || this.deleted || this.resetting) {
+      return { transitioned: false, sleeping: false, nextTransitionAt: null };
+    }
+    const prof = await this.profile();
+    const win = evaluateSleepWindow(prof.sleepSchedule, now);
+    const wakeExpired = typeof prof.sleepWakeUntil === "number" && (!win.enabled || now >= prof.sleepWakeUntil);
+    const wakeOverrideActive = typeof prof.sleepWakeUntil === "number" && win.enabled && now < prof.sleepWakeUntil;
+    const shouldSleep = win.enabled && win.inWindow && !prof.sleeping && !wakeOverrideActive;
+    const shouldWake = (!win.enabled || !win.inWindow) && Boolean(prof.sleeping) && prof.sleepSource === "schedule";
+
+    let nextAt = win.nextTransitionAt;
+    if (wakeOverrideActive && prof.sleepWakeUntil !== undefined && (nextAt === null || prof.sleepWakeUntil < nextAt)) {
+      nextAt = prof.sleepWakeUntil;
+    }
+
+    if (!wakeExpired && !shouldSleep && !shouldWake) {
+      return {
+        transitioned: false,
+        sleeping: Boolean(prof.sleeping),
+        sleepSource: prof.sleepSource,
+        nextTransitionAt: nextAt,
+      };
+    }
+
+    let changed = false;
+    let sleepFlipped = false;
+    let finalSleeping = Boolean(prof.sleeping);
+    let finalSource: SleepSource | undefined = prof.sleepSource;
+    let finalNextAt = nextAt;
+
+    await this.store.transaction(async () => {
+      if (this.deleting || this.deleted || this.resetting) return;
+      const s = await this.state();
+      const wasSleeping = Boolean(s.sleeping);
+      const curWin = evaluateSleepWindow(s.sleepSchedule, now);
+      if (typeof s.sleepWakeUntil === "number" && (!curWin.enabled || now >= s.sleepWakeUntil)) {
+        delete s.sleepWakeUntil;
+        changed = true;
+      }
+      const curOverrideActive = typeof s.sleepWakeUntil === "number" && curWin.enabled && now < s.sleepWakeUntil;
+      if (curWin.enabled && curWin.inWindow) {
+        if (!s.sleeping && !curOverrideActive) {
+          s.sleeping = true;
+          s.sleepSource = "schedule";
+          delete s.sleepWakeUntil;
+          changed = true;
+        }
+      } else if (s.sleeping && s.sleepSource === "schedule") {
+        s.sleeping = false;
+        delete s.sleepSource;
+        changed = true;
+      }
+      const nowSleeping = Boolean(s.sleeping);
+      if (wasSleeping !== nowSleeping) {
+        sleepFlipped = true;
+        this.applySleepTransition(s, nowSleeping, now, { source: "system" });
+      }
+      finalSleeping = nowSleeping;
+      finalSource = s.sleepSource;
+      finalNextAt = curWin.nextTransitionAt;
+      if (curOverrideActive && s.sleepWakeUntil !== undefined && (finalNextAt === null || s.sleepWakeUntil < finalNextAt)) {
+        finalNextAt = s.sleepWakeUntil;
+      }
+      if (changed) await this.save(s);
+    });
+
+    if (changed) {
+      this.store.afterCommit(() => {
+        void this.emitChanged();
+        if (sleepFlipped) this.schedule();
+      });
+    }
+
+    return {
+      transitioned: sleepFlipped,
+      sleeping: finalSleeping,
+      sleepSource: finalSource,
+      nextTransitionAt: finalNextAt,
+    };
+  }
+  /** Reconcile all employees' configured sleep schedules at `now` and re-arm the dedicated root sleepTimer. */
+  async reconcileSleepSchedules(now = Date.now()): Promise<{
+    transitioned: Array<{ employeeId: string; sleeping: boolean; sleepSource?: SleepSource }>;
+    nextTransitionAt: number | null;
+  }> {
+    const root = this.root || this;
+    const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+    const run = async () => {
+      const employees = (await root.all()).filter((e) => !e.deleting && !e.deleted && !e.resetting);
+      const transitioned: Array<{ employeeId: string; sleeping: boolean; sleepSource?: SleepSource }> = [];
+      let earliestNext = Infinity;
+      for (const emp of employees) {
+        try {
+          const res = await emp.reconcileOwnSleepSchedule(ts);
+          if (res.transitioned) {
+            transitioned.push({
+              employeeId: emp.employeeId,
+              sleeping: res.sleeping,
+              ...(res.sleepSource ? { sleepSource: res.sleepSource } : {}),
+            });
+          }
+          if (res.nextTransitionAt !== null && Number.isFinite(res.nextTransitionAt)) {
+            earliestNext = Math.min(earliestNext, res.nextTransitionAt);
+          }
+        } catch (error: any) {
+          if (emp.deleting || emp.deleted) continue;
+          root.runtime.emit("employee_error", { employeeId: emp.employeeId, message: String(error?.message || error) });
+        }
+      }
+      root.scheduleSleepTimer(earliestNext, ts);
+      return {
+        transitioned,
+        nextTransitionAt: Number.isFinite(earliestNext) ? earliestNext : null,
+      };
+    };
+    const next = root.sleepReconcileChain.then(run, run);
+    root.sleepReconcileChain = next.then(() => undefined, () => undefined);
+    return next;
   }
   /** Wait for all in-flight employee.run() invocations and busy slots to settle (used by Engine.close() and admin drain). */
   async waitIdle(timeoutMs = 10_000): Promise<boolean> {
@@ -3051,11 +3380,25 @@ export class Employee {
     const runtime = this.runtime, emit = runtime.emit; // the listener at the time of the change
     let counts: { activeTasks: number; runningTasks: number; inProgressTasks: number; attentionTasks: number; waitingTasks: number };
     let sleeping = false;
+    let sleepSchedule: EmployeeSleepSchedule | null = null;
+    let sleepSource: SleepSource | null = null;
+    let sleepWakeUntil: number | null = null;
     try {
       counts = await this.store.employeeTaskCounts(this.employeeId);
-      sleeping = Boolean((await this.profile()).sleeping);
+      const prof = await this.profile();
+      sleeping = Boolean(prof.sleeping);
+      sleepSchedule = prof.sleepSchedule ? { ...prof.sleepSchedule } : null;
+      sleepSource = prof.sleepSource ?? null;
+      sleepWakeUntil = prof.sleepWakeUntil ?? null;
     } catch { return; }
-    emit.call(runtime, "employee_changed", { employeeId: this.employeeId, sleeping, ...counts });
+    emit.call(runtime, "employee_changed", {
+      employeeId: this.employeeId,
+      sleeping,
+      sleepSchedule,
+      sleepSource,
+      sleepWakeUntil,
+      ...counts,
+    });
   }
   schedule() {
     const root = this.root || this;
@@ -5244,6 +5587,7 @@ export class Employee {
     echoChatReply = true,
     supplementSource?: string,
     audit?: ScheduleAuditActor,
+    now = Date.now(),
   ) {
     let chatReply: { text: string; taskId: string } | undefined;
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
@@ -5334,11 +5678,25 @@ export class Employee {
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
             const wasSleeping = Boolean(s.sleeping);
-            for (const k of ["public", "sleeping"])
-              if (k in a) {
-                assert(typeof a[k] === "boolean", "Boolean setting required");
-                (s as any)[k] = a[k];
+            const hasSleeping = "sleeping" in a;
+            const hasSleepSchedule = "sleepSchedule" in a;
+            if ("public" in a) {
+              assert(typeof a.public === "boolean", "Boolean setting required");
+              s.public = a.public;
+            }
+            if (hasSleeping) {
+              assert(typeof a.sleeping === "boolean", "Boolean setting required");
+            }
+            let nextSleepSchedule: EmployeeSleepSchedule | null | undefined;
+            if (hasSleepSchedule) {
+              if (a.sleepSchedule === null) {
+                nextSleepSchedule = null;
+              } else {
+                const validated = validateSleepSchedule(a.sleepSchedule);
+                assert(validated.ok, validated.ok ? "" : validated.error);
+                nextSleepSchedule = validated.value;
               }
+            }
             for (const [k, min, max] of [
               ["idleMinutes", 0, 120],
               ["takeoverSeconds", 1, 120],
@@ -5372,123 +5730,60 @@ export class Employee {
                 this.auditor?.scheduleEmployeeAudit(this.employeeId, { principlesChanged: true, force: true }),
               );
             }
-            const nowSleeping = Boolean(s.sleeping);
-            if (wasSleeping !== nowSleeping) {
-              if (nowSleeping) {
-                this.takeovers.clear();
-                const now = Date.now();
-                const sessionsToCancel = new Set<string>();
-                const taskIdsToRelease: string[] = [];
-                for (const t of s.tasks) {
-                  if (t.backgroundWait) {
-                    if (t.backgroundWait.session) sessionsToCancel.add(t.backgroundWait.session);
-                    if (t.workSession) sessionsToCancel.add(t.workSession);
-                    if (t.computerSession) sessionsToCancel.add(t.computerSession);
-                    delete t.backgroundWait;
-                    delete t.quantumYield;
-                    delete t.backoffYield;
-                    taskIdsToRelease.push(t.id);
-                    if (!ended(t.status)) {
-                      const due = t.nextCheckAt || 0;
-                      const nextStatus = this.recover(
-                        t,
-                        "热心市民进入睡眠模式，已终止原后台作业；唤醒后在原会话核对实际状态继续，不自动重跑已启动的操作。",
-                        now,
-                        undefined,
-                        "restart",
-                      );
-                      if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
-                      if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
-                    }
-                  } else {
-                    delete t.quantumYield;
-                    delete t.backoffYield;
-                    if (this.busy.has(t.id) || t.status === "running") {
-                      const activeSession = this.busy.get(t.id)?.session;
-                      if (activeSession) sessionsToCancel.add(activeSession);
-                      if (t.workSession) sessionsToCancel.add(t.workSession);
-                      if (t.computerSession) sessionsToCancel.add(t.computerSession);
-                      taskIdsToRelease.push(t.id);
-                    }
-                  }
-                }
-                this.store.afterCommit(() => {
-                  this.cancelSuspensions();
-                  for (const sid of sessionsToCancel) this.runtime.cancel(sid);
-                  if (sessionsToCancel.size) void this.runtime.cleanupTaskBackground?.([...sessionsToCancel]);
-                  for (const tid of taskIdsToRelease) this.releaseWorkspace(tid, false, undefined, true);
-                  this.clearSlotContention();
-                });
-              } else {
-                // 唤醒时跳过睡眠期间错过的重复定时拍次，直接排到下一次未来触发时间（不补跑错过的每一拍）。
-                const now = Date.now();
-                const wakeCleanup: Array<{ pruneSessions: string[]; childId: string; sessions: string[] }> = [];
-                for (const t of s.tasks) {
-                  if (!t.schedule?.repeat || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
-                  const due = Math.min(t.schedule.dueAt || Infinity, t.nextCheckAt || Infinity);
-                  if (due <= now || !(t.schedule.dueAt > 0)) {
-                    const beforeSnap = scheduleAuditSnapshot(t);
-                    delete t.schedule.queuedFire;
-                    if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
-                      const activeChild = this.activeChildOf(s, t.id);
-                      if (activeChild && isModelDeferredChild(activeChild)) {
-                        wakeCleanup.push(
-                          this.autoSettleDeferredChild(s, t, activeChild, now, { reason: "wake_skip", clearQueuedFire: true }),
-                        );
-                      }
-                    }
-                    const upcoming = nextRepeatDue(t.schedule.repeat, now);
-                    if (upcoming) {
-                      t.schedule.dueAt = upcoming;
-                      if (t.status === "deferred" || t.status === "failed") {
-                        t.status = "deferred";
-                        t.nextCheckAt = upcoming;
-                      }
-                      appendScheduleAudit(t, {
-                        at: now,
-                        source: audit?.source || "system",
-                        action: "wake_skip",
-                        actorId: audit?.actorId,
-                        actorName: audit?.actorName,
-                        sessionId: audit?.sessionId,
-                        before: beforeSnap,
-                        after: scheduleAuditSnapshot(t),
-                        note: "唤醒跳过睡眠期间错过的定时拍次",
-                      });
-                    } else if (t.status === "deferred" || t.status === "failed") {
-                      t.status = "done";
-                      t.nextCheckAt = 0;
-                      t.finishedAt = now;
-                      appendScheduleAudit(t, {
-                        at: now,
-                        source: audit?.source || "system",
-                        action: "exhausted",
-                        actorId: audit?.actorId,
-                        actorName: audit?.actorName,
-                        sessionId: audit?.sessionId,
-                        before: beforeSnap,
-                        after: scheduleAuditSnapshot(t),
-                        note: "唤醒时周期生效范围已结束",
-                      });
-                    }
-                  }
-                }
-                if (wakeCleanup.length) {
-                  this.store.afterCommit(() => {
-                    for (const item of wakeCleanup) {
-                      this.releaseWorkspace(item.childId, false, undefined, true);
-                      if (item.sessions.length) void this.runtime.cleanupTaskBackground?.(item.sessions);
-                      for (const sid of item.pruneSessions) {
-                        void this.store.deleteSession(sid).catch(() => {});
-                        void this.store.remove(TASK_BRIEF_KIND, sid).catch(() => {});
-                      }
-                    }
-                  });
+            if (hasSleepSchedule) {
+              if (nextSleepSchedule === null) {
+                delete s.sleepSchedule;
+              } else if (nextSleepSchedule) {
+                s.sleepSchedule = { ...nextSleepSchedule };
+              }
+              delete s.sleepWakeUntil;
+              if (!hasSleeping) {
+                const win = evaluateSleepWindow(s.sleepSchedule, now);
+                if (win.enabled && win.inWindow && !s.sleeping) {
+                  s.sleeping = true;
+                  s.sleepSource = "schedule";
+                } else if ((!win.enabled || !win.inWindow) && s.sleeping && s.sleepSource === "schedule") {
+                  s.sleeping = false;
+                  delete s.sleepSource;
                 }
               }
-              this.store.afterCommit(() => this.runtime.onSleepChanged?.(this.employeeId, nowSleeping));
             }
-            return { ok: true, sleeping: nowSleeping };
+            if (hasSleeping) {
+              if (a.sleeping === true) {
+                s.sleeping = true;
+                s.sleepSource = "manual";
+                delete s.sleepWakeUntil;
+              } else {
+                s.sleeping = false;
+                delete s.sleepSource;
+                if (s.sleepSchedule?.enabled) {
+                  const win = evaluateSleepWindow(s.sleepSchedule, now);
+                  if (win.inWindow && win.windowEndAt) {
+                    s.sleepWakeUntil = win.windowEndAt;
+                  } else {
+                    delete s.sleepWakeUntil;
+                  }
+                } else {
+                  delete s.sleepWakeUntil;
+                }
+              }
+            }
+            const nowSleeping = Boolean(s.sleeping);
+            if (wasSleeping !== nowSleeping) {
+              this.applySleepTransition(s, nowSleeping, now, audit);
+            }
+            if (hasSleepSchedule || hasSleeping) {
+              this.store.afterCommit(() => {
+                void (this.root || this).armSleepTimer(now);
+              });
+            }
+            return {
+              ok: true,
+              sleeping: nowSleeping,
+              sleepSchedule: s.sleepSchedule ? { ...s.sleepSchedule } : null,
+              sleepSource: s.sleepSource ?? null,
+              sleepWakeUntil: s.sleepWakeUntil ?? null,
+            };
           }
           if (a.action === "fire") assert(false, "职责配置已移除");
           let t = this.task(s, a.id);

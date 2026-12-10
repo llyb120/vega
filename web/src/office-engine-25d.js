@@ -2199,7 +2199,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function isActorScheduledResting(a) {
-    return Boolean(a && a.kind === "employee" && !a.sleeping && (a.restState === "nap" || a.restState === "sleep"));
+    return Boolean(
+      a &&
+        a.kind === "employee" &&
+        (a.restState === "nap" || a.restState === "sleep" || (a.sleeping && a.activity === "sleep")),
+    );
   }
 
   function getActorRestingBed(a) {
@@ -2424,8 +2428,18 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const residentAnchor = kind === "resident"
         ? (layout.residentAnchors || []).find((r) => r.residentId === id)
         : null;
-      const startZone = residentAnchor?.zone || data.zone || data.homeZone || "plaza";
-      const rawPrefSlot = residentAnchor?.slotId || data.slotId || data.homeSlotId || null;
+      const isManualSleep = kind === "employee" && Boolean(data.sleeping);
+      const rawInitRest = kind === "employee" ? normalizeRestState(data.restState) : "none";
+      const initRestState = kind === "employee"
+        ? (rawInitRest !== "none"
+            ? rawInitRest
+            : (isManualSleep || data.activity === "sleep" ? "sleep" : data.activity === "nap" ? "nap" : "none"))
+        : "none";
+      const initBedId = kind === "employee" && initRestState !== "none" && data.bedId
+        ? String(data.bedId)
+        : null;
+      const startZone = residentAnchor?.zone || data.zone || (initBedId ? "bedroom" : null) || data.homeZone || "plaza";
+      const rawPrefSlot = residentAnchor?.slotId || data.slotId || (initBedId ? `bedroom_${initBedId}` : null) || data.homeSlotId || null;
       const prefSlot = kind === "resident" && String(rawPrefSlot || "").startsWith("bedroom_bed_") ? null : rawPrefSlot;
       const rec = anchors.reserve(id, {
         zone: kind === "resident" && startZone === "bedroom" ? "plaza" : startZone,
@@ -2439,12 +2453,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
       const modernMeta = kind === "resident" ? MODERN_RESIDENT_META[id] : null;
       const normalizedPriority = data.priority === "side_quest" ? "autonomous" : (data.priority || "autonomous");
-      const isManualSleep = kind === "employee" && Boolean(data.sleeping);
-      const initRestState = kind === "employee" && !isManualSleep ? normalizeRestState(data.restState) : "none";
-      const initBedId = kind === "employee" && !isManualSleep && initRestState !== "none" && data.bedId
-        ? String(data.bedId)
-        : null;
-      const initWakeUntil = kind === "employee" && Number.isFinite(data.wakeOverrideUntil)
+      const initWakeUntil = kind === "employee" && !isManualSleep && Number.isFinite(data.wakeOverrideUntil)
         ? data.wakeOverrideUntil
         : null;
       const startActivity = data.activity || data.defaultActivity || "idle";
@@ -2542,20 +2551,21 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     if (data.sleeping !== undefined) actor.sleeping = Boolean(data.sleeping);
     if (actor.kind === "employee") {
-      if (actor.sleeping) {
+      if (data.restState !== undefined) {
+        actor.restState = normalizeRestState(data.restState);
+      } else if (actor.sleeping) {
+        actor.restState = "sleep";
+      } else if (prevSleeping && !actor.sleeping && data.activity !== "sleep" && data.activity !== "nap") {
         actor.restState = "none";
-        actor.bedId = null;
-      } else {
-        if (data.restState !== undefined) {
-          actor.restState = normalizeRestState(data.restState);
-        }
-        if (data.bedId !== undefined) {
-          actor.bedId = data.bedId ? String(data.bedId) : null;
-        } else if (actor.restState === "none") {
-          actor.bedId = null;
-        }
       }
-      if (data.wakeOverrideUntil !== undefined) {
+      if (data.bedId !== undefined) {
+        actor.bedId = data.bedId ? String(data.bedId) : null;
+      } else if (actor.restState === "none") {
+        actor.bedId = null;
+      }
+      if (actor.sleeping) {
+        actor.wakeOverrideUntil = null;
+      } else if (data.wakeOverrideUntil !== undefined) {
         actor.wakeOverrideUntil = Number.isFinite(data.wakeOverrideUntil) ? data.wakeOverrideUntil : null;
       }
     } else {
@@ -2587,6 +2597,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       actor.priority === "task_running" ||
       actor.priority === "task_attention" ||
       actor.priority === "talking_to_player" ||
+      actor.priority === "sleeping" ||
       actor.priority === "scheduled_rest" ||
       actor.priority === "encounter" ||
       actor.priority === "board_watch" ||
@@ -3892,6 +3903,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     const cy = drawColleague25D(ctx, a, colleagueEnvScratch);
     const effFootY = Number.isFinite(cy) ? cy : wy;
+    // Overflow sleeping bots (>4 beds, resting on lounge sofa) also display peaceful floating Zzz.
+    if (a.sleeping && !a.moving && isActorScheduledResting(a) && !a.urgent) {
+      drawFloatingZzz(wx + 12 * depthScale, effFootY - 90 * depthScale, a.phaseOffset || 0, 0.88 * depthScale);
+    }
 
     // Sprite is ~106-110 * depthScale visual world px tall grounded at effFootY -> center at effFootY - 50 * depthScale
     const scr = worldToScreen(wx, effFootY - 50 * depthScale);
@@ -4773,7 +4788,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
           ? `任务：${a.task.title.slice(0, 14)}`
           : restBed
             ? `${restBed.label} · ${a.restState === "nap" ? "午休中" : "安睡中"}`
-            : (ACTIVITY_LABELS_OFFICE[a.activity] || zoneLabel);
+            : (a.activity === "sleep" && a.zone !== "bedroom" ? "正在休息区安睡" : (ACTIVITY_LABELS_OFFICE[a.activity] || zoneLabel));
       return {
         kind: a.kind === "resident" ? "resident" : "npc",
         id: a.id,

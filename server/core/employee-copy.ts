@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { isAvatarPreset, PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
+import { normalizeSleepSchedule } from "../../shared/sleep-schedule";
 import { validateMcpServer } from "../../shared/mcp-config";
 import type { BotCreationStatus } from "../../shared/bot-policy";
 import { type Role, type User } from "./auth";
@@ -852,6 +853,8 @@ export async function copyEmployeeToUser(
       });
 
       // Persist clean EmployeeProfile (strictly excluding chatSession, executionCwds, handoffPolicy, host cwd, tasks, runs).
+      // Copy sleepSchedule (cloned) while resetting runtime sleep state (sleeping: false, sleepSource/sleepWakeUntil omitted).
+      const copiedSleepSchedule = normalizeSleepSchedule(latestSource.sleepSchedule);
       const newProfile: EmployeeProfile = {
         id: newBotId,
         name: finalName,
@@ -860,6 +863,7 @@ export async function copyEmployeeToUser(
         ownerId: targetUserId,
         enabled: true,
         sleeping: false,
+        ...(copiedSleepSchedule ? { sleepSchedule: { ...copiedSleepSchedule } } : {}),
         public: false,
         workStart: "00:00",
         workEnd: "00:00",
@@ -899,6 +903,9 @@ export async function copyEmployeeToUser(
       store.afterCommit(() => {
         if (!root.members.has(newBotId)) {
           root.members.set(newBotId, new Employee(store, root.vaults, root.runtime, newBotId, root));
+        }
+        if (copiedSleepSchedule?.enabled) {
+          void root.armSleepTimer();
         }
       });
     });

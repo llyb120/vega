@@ -66,6 +66,8 @@ import {
   type TownMomentParticipant,
   type TownMomentTaskCard,
   type TownNpcDossier,
+  type TownNpcSleepSchedule,
+  type TownNpcSleepSource,
   type TownNpcSnapshot,
   type TownRumorView,
   type TownSettingsPatch,
@@ -200,15 +202,19 @@ const BACK_TO_BED_RE = /(?:回|去)(?:卧室|床上)?(?:继续)?(?:睡(?:觉|一
 const WAKE_COFFEE_RE = /咖啡|茶水间|喝杯|美式|拿铁|提神|续杯/;
 
 export function resolveRestState(world: Pick<NpcWorldState, "activity" | "priority">): NpcRestState {
-  if (world.priority === "sleeping" || world.activity === "sleeping_mode") return "none";
-  if (world.activity === "sleep") return "sleep";
+  if (world.priority === "sleeping" || world.activity === "sleeping_mode" || world.activity === "sleep") return "sleep";
   if (world.activity === "nap") return "nap";
   return "none";
 }
 
 function isRestingWorld(world: Pick<NpcWorldState, "activity" | "priority">): boolean {
-  if (world.priority === "sleeping" || world.activity === "sleeping_mode") return false;
-  return world.priority === "scheduled_rest" || world.activity === "nap" || world.activity === "sleep";
+  return (
+    world.priority === "sleeping" ||
+    world.priority === "scheduled_rest" ||
+    world.activity === "sleeping_mode" ||
+    world.activity === "nap" ||
+    world.activity === "sleep"
+  );
 }
 
 function isWakeOverrideActive(world: Pick<NpcWorldState, "wakeOverrideUntil">, now: number): boolean {
@@ -245,8 +251,10 @@ function isTaskActiveOrPending(task: Task): boolean {
 /**
  * Deterministic, sticky, strictly conflict-free bedroom bed allocation with graceful lounge overflow.
  * - Guarantees at most 1 NPC per bed (`bed_1`..`bed_<bedCount>`).
- * - Immediately releases `bedId` for any awake, working, or manually sleeping NPC.
- * - Excess resting NPCs beyond `bedCount` overflow onto distinct lounge/residence sofa & pouf slots.
+ * - Gives `entry.sleeping === true` bots (manual or scheduled hibernation) top priority for bedroom beds
+ *   ahead of casual town nappers (`scheduled_rest` / `nap` / night `sleep`).
+ * - Immediately releases `bedId` for any awake or working NPC.
+ * - Excess sleeping/resting NPCs beyond `bedCount` overflow onto distinct `residence_sleep_1..4` & lounge slots.
  */
 export function assignRestSlots(
   entries: ReadonlyArray<{ employeeId: string; sleeping: boolean; world: NpcWorldState }>,
@@ -257,14 +265,15 @@ export function assignRestSlots(
   const validBedSet = new Set<string>(validBeds);
   const changedIds: string[] = [];
 
-  const resters: Array<{ employeeId: string; world: NpcWorldState }> = [];
+  const resters: Array<{ employeeId: string; sleeping: boolean; world: NpcWorldState }> = [];
   for (const entry of entries) {
     const { world } = entry;
-    const expectedRest = entry.sleeping ? "none" : resolveRestState(world);
+    const isHardSleeping = Boolean(entry.sleeping || world.priority === "sleeping");
+    const expectedRest: NpcRestState = isHardSleeping ? "sleep" : resolveRestState(world);
     const wantsBed =
-      !entry.sleeping &&
-      (world.priority === "scheduled_rest" ||
-        (world.zone === "bedroom" && (world.activity === "nap" || world.activity === "sleep")));
+      isHardSleeping ||
+      world.priority === "scheduled_rest" ||
+      (world.zone === "bedroom" && (world.activity === "nap" || world.activity === "sleep"));
     if (!wantsBed) {
       let dirty = false;
       if (world.bedId !== undefined) {
@@ -282,7 +291,7 @@ export function assignRestSlots(
       }
       continue;
     }
-    resters.push({ employeeId: entry.employeeId, world });
+    resters.push({ employeeId: entry.employeeId, sleeping: isHardSleeping, world });
   }
 
   if (!resters.length) return changedIds;
@@ -291,35 +300,71 @@ export function assignRestSlots(
   const usedOverflow = new Set<string>();
   const assigned = new Map<string, { zone: TownZoneId; slotId: string; bedId?: string }>();
 
-  // Pass 1: Keep existing valid bed claims (lowest stableHash wins if stale DB duplicated a bed)
-  const holders = resters
-    .filter((r) => r.world.bedId && validBedSet.has(r.world.bedId))
-    .sort((a, b) => {
-      const bi = validBeds.indexOf(a.world.bedId as any) - validBeds.indexOf(b.world.bedId as any);
-      if (bi !== 0) return bi;
-      const hd = stableHash(a.employeeId) - stableHash(b.employeeId);
-      return hd !== 0 ? hd : a.employeeId.localeCompare(b.employeeId);
-    });
-  for (const h of holders) {
+  const sleepingResters = resters.filter((r) => r.sleeping);
+  const casualResters = resters.filter((r) => !r.sleeping);
+  const casualHeldBeds = new Set<string>();
+  for (const c of casualResters) {
+    if (c.world.bedId && validBedSet.has(c.world.bedId)) casualHeldBeds.add(c.world.bedId);
+  }
+
+  const sortBedHolders = (list: typeof resters) =>
+    list
+      .filter((r) => r.world.bedId && validBedSet.has(r.world.bedId))
+      .sort((a, b) => {
+        const bi = validBeds.indexOf(a.world.bedId as any) - validBeds.indexOf(b.world.bedId as any);
+        if (bi !== 0) return bi;
+        const hd = stableHash(a.employeeId) - stableHash(b.employeeId);
+        return hd !== 0 ? hd : a.employeeId.localeCompare(b.employeeId);
+      });
+
+  const sortUnassigned = (list: typeof resters) =>
+    list
+      .filter((r) => !assigned.has(r.employeeId))
+      .sort((a, b) => {
+        const diff = (a.world.needs.energy ?? 50) - (b.world.needs.energy ?? 50);
+        if (Math.abs(diff) > 0.001) return diff;
+        const hd = stableHash(a.employeeId) - stableHash(b.employeeId);
+        return hd !== 0 ? hd : a.employeeId.localeCompare(b.employeeId);
+      });
+
+  const stillNeedOverflow: typeof resters = [];
+
+  // Tier 1 (Top Priority): `sleeping === true` bots keep existing bed claims first, then claim empty beds
+  // before preempting casual nappers when all 4 beds are full; >4 sleepers overflow to `residence_sleep_1..4`.
+  for (const h of sortBedHolders(sleepingResters)) {
     const bid = h.world.bedId!;
     if (usedBeds.has(bid)) continue;
     usedBeds.add(bid);
     assigned.set(h.employeeId, { zone: "bedroom", slotId: `bedroom_${bid}`, bedId: bid });
   }
+  for (const item of sortUnassigned(sleepingResters)) {
+    const freeBed =
+      validBeds.find((bid) => !usedBeds.has(bid) && !casualHeldBeds.has(bid)) ||
+      validBeds.find((bid) => !usedBeds.has(bid));
+    if (freeBed) {
+      usedBeds.add(freeBed);
+      assigned.set(item.employeeId, { zone: "bedroom", slotId: `bedroom_${freeBed}`, bedId: freeBed });
+    } else {
+      const existingOverflow = REST_OVERFLOW_SLOTS.find(
+        (s) => s.slotId === item.world.slotId && s.zone === item.world.zone && !usedOverflow.has(s.slotId),
+      );
+      if (existingOverflow) {
+        usedOverflow.add(existingOverflow.slotId);
+        assigned.set(item.employeeId, { zone: existingOverflow.zone, slotId: existingOverflow.slotId, bedId: undefined });
+      } else {
+        stillNeedOverflow.push(item);
+      }
+    }
+  }
 
-  // Pass 2: Assign remaining resters (tiredest first, then deterministic hash) to free beds, then lounge overflow
-  const unassigned = resters
-    .filter((r) => !assigned.has(r.employeeId))
-    .sort((a, b) => {
-      const diff = (a.world.needs.energy ?? 50) - (b.world.needs.energy ?? 50);
-      if (Math.abs(diff) > 0.001) return diff;
-      const hd = stableHash(a.employeeId) - stableHash(b.employeeId);
-      return hd !== 0 ? hd : a.employeeId.localeCompare(b.employeeId);
-    });
-
-  // Preserve valid unused overflow slots when all beds are already full
-  const stillNeedOverflow: typeof unassigned = [];
-  for (const item of unassigned) {
+  // Tier 2: Casual scheduled/autonomous resters keep surviving valid bed claims, then take remaining free beds.
+  for (const h of sortBedHolders(casualResters)) {
+    const bid = h.world.bedId!;
+    if (usedBeds.has(bid)) continue;
+    usedBeds.add(bid);
+    assigned.set(h.employeeId, { zone: "bedroom", slotId: `bedroom_${bid}`, bedId: bid });
+  }
+  for (const item of sortUnassigned(casualResters)) {
     const freeBed = validBeds.find((bid) => !usedBeds.has(bid));
     if (freeBed) {
       usedBeds.add(freeBed);
@@ -348,16 +393,25 @@ export function assignRestSlots(
 
   for (const item of resters) {
     const target = assigned.get(item.employeeId)!;
-    const expectedRest = resolveRestState(item.world);
+    const expectedRest: NpcRestState = item.sleeping ? "sleep" : resolveRestState(item.world);
+    const nextAct: NpcActivity = item.sleeping ? "sleep" : item.world.activity;
     const prevZone = item.world.zone;
     const prevSlot = item.world.slotId;
     const prevBed = item.world.bedId;
     const prevRest = item.world.restState;
-    if (prevZone !== target.zone || prevSlot !== target.slotId || prevBed !== target.bedId || prevRest !== expectedRest) {
+    const prevAct = item.world.activity;
+    if (
+      prevZone !== target.zone ||
+      prevSlot !== target.slotId ||
+      prevBed !== target.bedId ||
+      prevRest !== expectedRest ||
+      prevAct !== nextAct
+    ) {
       item.world.zone = target.zone;
       item.world.slotId = target.slotId;
       item.world.bedId = target.bedId;
       item.world.restState = expectedRest;
+      item.world.activity = nextAct;
       item.world.stateVersion += 1;
       item.world.lastMovedAt = opts.now;
       item.world.updatedAt = opts.now;
@@ -651,7 +705,7 @@ function semanticSlotId(zone: TownZoneId, activity: NpcActivity, employeeId: str
     case "guild_board": return `board_watch_${idx}`;
     case "workshop": return `workshop_desk_${idx}`;
     case "library": return `library_desk_${idx}`;
-    case "residence": return activity === "sleeping_mode" ? `residence_sleep_${idx}` : `residence_porch_${idx}`;
+    case "residence": return activity === "sleeping_mode" || activity === "sleep" || activity === "nap" ? `residence_sleep_${idx}` : `residence_porch_${idx}`;
     case "bedroom": return activity === "sleep" || activity === "nap" ? `bedroom_bed_${idx}` : `bedroom_idle_${(baseIdx % 2) + 1}`;
     case "plaza": return activity === "alert_help" ? `plaza_alert_${idx}` : `plaza_spot_${idx}`;
     case "gate": return `gate_dock_${idx}`;
@@ -1125,12 +1179,14 @@ export class TownSimulation {
   private toIntentUpdate(
     world: NpcWorldState,
     now: number,
-    extra: Partial<Pick<NpcIntentUpdate, "moodWeather" | "task">> = {},
+    extra: Partial<Pick<NpcIntentUpdate, "sleeping" | "moodWeather" | "task">> = {},
   ): NpcIntentUpdate {
-    const restState = resolveRestState(world);
-    const wakeUntil = isWakeOverrideActive(world, now) ? world.wakeOverrideUntil! : null;
+    const sleeping = extra.sleeping !== undefined ? extra.sleeping : world.priority === "sleeping";
+    const restState = sleeping ? "sleep" : resolveRestState(world);
+    const wakeUntil = !sleeping && isWakeOverrideActive(world, now) ? world.wakeOverrideUntil! : null;
     return {
       employeeId: world.employeeId,
+      sleeping,
       zone: world.zone,
       slotId: world.slotId,
       activity: world.activity,
@@ -1278,8 +1334,64 @@ export class TownSimulation {
   // Real Task Collector (Read-Only Bridge)
   // -------------------------------------------------------------------------
 
-  private async collectEmployeeTasks(groupId: string, employeeIds: string[]): Promise<Map<string, { active?: Task; attention?: Task; recentDone?: Task }>> {
-    const out = new Map<string, { active?: Task; attention?: Task; recentDone?: Task }>();
+  private extractSleepMeta(raw: unknown): {
+    sleepSource?: TownNpcSleepSource;
+    sleepSchedule?: TownNpcSleepSchedule;
+    sleepWakeUntil?: number;
+  } {
+    if (!raw || typeof raw !== "object") return {};
+    const rec = raw as Record<string, unknown>;
+    const out: {
+      sleepSource?: TownNpcSleepSource;
+      sleepSchedule?: TownNpcSleepSchedule;
+      sleepWakeUntil?: number;
+    } = {};
+    if (rec.sleepSource === "manual" || rec.sleepSource === "schedule") {
+      out.sleepSource = rec.sleepSource;
+    }
+    if (rec.sleepSchedule && typeof rec.sleepSchedule === "object") {
+      const sc = rec.sleepSchedule as Record<string, unknown>;
+      if (typeof sc.enabled === "boolean" && typeof sc.start === "string" && typeof sc.end === "string") {
+        out.sleepSchedule = { enabled: sc.enabled, start: sc.start, end: sc.end };
+      }
+    }
+    if (typeof rec.sleepWakeUntil === "number" && Number.isFinite(rec.sleepWakeUntil)) {
+      out.sleepWakeUntil = rec.sleepWakeUntil;
+    }
+    return out;
+  }
+
+  private async collectEmployeeTasks(
+    groupId: string,
+    employeeIds: string[],
+  ): Promise<
+    Map<
+      string,
+      {
+        active?: Task;
+        attention?: Task;
+        recentDone?: Task;
+        sleepMeta: {
+          sleepSource?: TownNpcSleepSource;
+          sleepSchedule?: TownNpcSleepSchedule;
+          sleepWakeUntil?: number;
+        };
+      }
+    >
+  > {
+    const out = new Map<
+      string,
+      {
+        active?: Task;
+        attention?: Task;
+        recentDone?: Task;
+        sleepMeta: {
+          sleepSource?: TownNpcSleepSource;
+          sleepSchedule?: TownNpcSleepSchedule;
+          sleepWakeUntil?: number;
+        };
+      }
+    >();
     if (!employeeIds.length) return out;
     const allEmployees = await this.engine.employee.all();
     const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
@@ -1297,7 +1409,7 @@ export class TownSimulation {
         const attention = pool.find(isTaskAttention);
         const active = pool.find(isTaskActiveOrPending);
         const recentDone = pool.find((t) => t.status === "done");
-        out.set(empId, { active, attention, recentDone });
+        out.set(empId, { active, attention, recentDone, sleepMeta: this.extractSleepMeta(state) });
       }),
     );
     return out;
@@ -1345,6 +1457,7 @@ export class TownSimulation {
     townHour: number;
     employeeId: string;
     sleeping: boolean;
+    sleepWakeUntil?: number;
     soul: EmployeeSoul;
     mood: { id: MoodId; valence: number; arousal: number };
     world: NpcWorldState;
@@ -1421,7 +1534,15 @@ export class TownSimulation {
     }
 
     const scheduledRest = scheduledRestForHour(input.townHour);
-    const wakeActive = isWakeOverrideActive(world, now);
+    const hasActiveSleepWakeUntil =
+      typeof input.sleepWakeUntil === "number" && Number.isFinite(input.sleepWakeUntil) && input.sleepWakeUntil > now;
+    if (prevPrio === "sleeping" && !input.sleeping && scheduledRest !== "none") {
+      // When an employee wakes from manual/scheduled hibernation during a town rest window,
+      // grant a wake override so they immediately get out of bed in the studio instead of staying tucked in.
+      const wakeTarget = hasActiveSleepWakeUntil ? input.sleepWakeUntil! : now + DEFAULT_WAKE_OVERRIDE_MS;
+      world.wakeOverrideUntil = Math.max(world.wakeOverrideUntil || 0, wakeTarget);
+    }
+    const wakeActive = isWakeOverrideActive(world, now) || hasActiveSleepWakeUntil;
 
     let nextZone: TownZoneId = world.zone;
     let nextAct: NpcActivity = world.activity;
@@ -1433,10 +1554,26 @@ export class TownSimulation {
 
     // --- HARD PREEMPTION HIERARCHY (NEVER overridden by Utility AI or scheduled rest) ---
     if (input.sleeping) {
+      // Employee hibernation (manual or scheduled sleep window): go straight to bedroom beds with top priority,
+      // overflowing gracefully to `residence_sleep_1..4` sofas via `assignRestSlots` when >4 bots sleep.
       nextPrio = "sleeping";
-      nextZone = "residence";
-      nextAct = "sleeping_mode";
-      nextSlot = semanticSlotId("residence", "sleeping_mode", input.employeeId);
+      nextAct = "sleep";
+      if (world.bedId) {
+        nextZone = "bedroom";
+        nextSlot = `bedroom_${world.bedId}`;
+        nextBedId = world.bedId;
+      } else if (
+        prevPrio === "sleeping" &&
+        REST_OVERFLOW_SLOTS.some((s) => s.zone === world.zone && s.slotId === world.slotId)
+      ) {
+        nextZone = world.zone;
+        nextSlot = world.slotId;
+        nextBedId = undefined;
+      } else {
+        nextZone = "bedroom";
+        nextSlot = semanticSlotId("bedroom", "sleep", input.employeeId);
+        nextBedId = undefined;
+      }
     } else if (input.tasks?.attention) {
       nextPrio = "task_attention";
       nextZone = "plaza";
@@ -1570,7 +1707,7 @@ export class TownSimulation {
       }
     }
 
-    const nextRest = input.sleeping ? "none" : resolveRestState({ activity: nextAct, priority: nextPrio });
+    const nextRest = input.sleeping ? "sleep" : resolveRestState({ activity: nextAct, priority: nextPrio });
     const currentTask = input.tasks?.attention || input.tasks?.active;
     world.activeTaskId = currentTask?.id;
     world.activeTaskStatus = currentTask?.status;
@@ -1683,16 +1820,18 @@ export class TownSimulation {
       const weather = moodToWeather(mood.id);
       if (!emp.sleeping) moodWeathers.push(weather);
 
+      const empTaskInfo = taskMap.get(emp.id);
       const res = await this.evaluateNpcStep({
         groupId,
         town,
         townHour: clock.townHour,
         employeeId: emp.id,
         sleeping: Boolean(emp.sleeping),
+        sleepWakeUntil: empTaskInfo?.sleepMeta?.sleepWakeUntil,
         soul,
         mood,
         world,
-        tasks: taskMap.get(emp.id),
+        tasks: empTaskInfo,
         hasTrophies: trophies.trophies.length > 0,
         viewerOnline,
         dtMs,
@@ -1734,6 +1873,7 @@ export class TownSimulation {
         const taskInfo = taskMap.get(entry.emp.id);
         intents.push(
           this.toIntentUpdate(entry.world, now, {
+            sleeping: Boolean(entry.emp.sleeping),
             moodWeather: entry.moodWeather,
             task: this.toTaskSummary(taskInfo?.attention || taskInfo?.active) ?? null,
           }),
@@ -2102,13 +2242,14 @@ export class TownSimulation {
           world.wakeOverrideUntil = undefined;
         }
         const empTasks = taskMap.get(emp.id);
+        const sleepWakeActive =
+          typeof empTasks?.sleepMeta?.sleepWakeUntil === "number" && empTasks.sleepMeta.sleepWakeUntil > now;
         if (emp.sleeping) {
-          world.zone = "residence";
-          world.activity = "sleeping_mode";
-          world.slotId = semanticSlotId("residence", "sleeping_mode", emp.id);
+          world.zone = "bedroom";
+          world.activity = "sleep";
+          world.slotId = world.bedId ? `bedroom_${world.bedId}` : semanticSlotId("bedroom", "sleep", emp.id);
           world.priority = "sleeping";
-          world.restState = "none";
-          world.bedId = undefined;
+          world.restState = "sleep";
         } else if (empTasks?.attention) {
           world.zone = "plaza";
           world.activity = "alert_help";
@@ -2131,7 +2272,7 @@ export class TownSimulation {
             focus: clamp(55 + (stableHash(`${emp.id}:${clock.townDay}:f`) % 35), 25, 95),
             curiosity: clamp(50 + (stableHash(`${emp.id}:${clock.townDay}:c`) % 40), 25, 95),
           };
-          if (scheduledRest !== "none" && !isWakeOverrideActive(world, now)) {
+          if (scheduledRest !== "none" && !isWakeOverrideActive(world, now) && !sleepWakeActive) {
             world.zone = "bedroom";
             world.activity = scheduledRest === "sleep" ? "sleep" : "nap";
             world.priority = "scheduled_rest";
@@ -2363,16 +2504,18 @@ export class TownSimulation {
 
     const stepEntries = await Promise.all(
       employeeStates.map(async ({ emp, soul, mood, life, world }) => {
+        const empTaskInfo = taskMap.get(emp.id);
         const step = await this.evaluateNpcStep({
           groupId,
           town,
           townHour: clock.townHour,
           employeeId: emp.id,
           sleeping: Boolean(emp.sleeping),
+          sleepWakeUntil: empTaskInfo?.sleepMeta?.sleepWakeUntil,
           soul,
           mood,
           world,
-          tasks: taskMap.get(emp.id),
+          tasks: empTaskInfo,
           hasTrophies: trophyShelf.trophies.length > 0,
           viewerOnline,
           dtMs: 0,
@@ -2408,8 +2551,9 @@ export class TownSimulation {
     for (const entry of stepEntries) {
       const tasks = taskMap.get(entry.emp.id);
       const taskSummary = this.toTaskSummary(tasks?.attention || tasks?.active);
-      const restState = entry.emp.sleeping ? "none" : resolveRestState(entry.world);
-      const wakeUntil = isWakeOverrideActive(entry.world, now) ? entry.world.wakeOverrideUntil : undefined;
+      const sleepMeta = tasks?.sleepMeta;
+      const restState = entry.emp.sleeping ? "sleep" : resolveRestState(entry.world);
+      const wakeUntil = !entry.emp.sleeping && isWakeOverrideActive(entry.world, now) ? entry.world.wakeOverrideUntil : undefined;
 
       npcs.push({
         employeeId: entry.emp.id,
@@ -2418,6 +2562,9 @@ export class TownSimulation {
         ownerId: entry.emp.ownerId || "",
         mine: entry.emp.ownerId === viewer.id,
         sleeping: Boolean(entry.emp.sleeping),
+        ...(sleepMeta?.sleepSource ? { sleepSource: sleepMeta.sleepSource } : {}),
+        ...(sleepMeta?.sleepSchedule ? { sleepSchedule: sleepMeta.sleepSchedule } : {}),
+        ...(sleepMeta?.sleepWakeUntil ? { sleepWakeUntil: sleepMeta.sleepWakeUntil } : {}),
         moodWeather: weathers.get(entry.emp.id) || moodToWeather(entry.mood.id),
         zone: entry.world.zone,
         slotId: entry.world.slotId,
@@ -2754,8 +2901,8 @@ export class TownSimulation {
         slotId: world.slotId,
         activity: world.activity,
         priority: world.priority,
-        restState: "none",
-        bedId: null,
+        restState: resolveRestState(world),
+        bedId: world.bedId ?? null,
         wakeOverrideUntil: null,
         stateVersion: world.stateVersion,
       };
@@ -2983,6 +3130,9 @@ export class TownSimulation {
   ): Promise<boolean> {
     const world = await this.ensureNpcWorld(groupId, employeeId, now);
     if (world.priority === "sleeping" || world.activity === "sleeping_mode") return false;
+    const empHandle = await this.engine.employee.for(employeeId).catch(() => undefined);
+    const empProfile = empHandle ? await empHandle.profile().catch(() => undefined) : undefined;
+    if (empProfile?.sleeping) return false;
     const town = await this.ensureTownState(groupId, now);
     const clock = computeTownClock(town.clockAnchorMs, now, town.dayCycleMs);
     const prevRest = resolveRestState(world);
@@ -3849,11 +3999,11 @@ export class TownSimulation {
         const world = worldMap.get(`g:${groupId}:${emp.id}`);
         const latestTaskTitle = c?.latestActiveTitle || c?.latestAnyTitle;
         const latestActivity = emp.sleeping
-          ? NPC_ACTIVITY_LABELS.sleeping_mode
+          ? (world?.zone === "bedroom" || world?.bedId ? "正在卧室安睡中" : "正在安睡中")
           : world?.activity
             ? NPC_ACTIVITY_LABELS[world.activity]
             : undefined;
-        const restState: NpcRestState = emp.sleeping ? "none" : (world?.restState ?? "none");
+        const restState: NpcRestState = emp.sleeping ? "sleep" : (world?.restState ?? "none");
         return {
           employeeId: emp.id,
           name: emp.name,
@@ -3919,14 +4069,19 @@ export class TownSimulation {
     assert(target, "这位同事不在当前工作群中");
 
     const peerMap = new Map(people.filter((p) => p.kind === "employee").map((e) => [e.id, e]));
-    const [soul, userBond, world, groupBonds, episodic, trophyShelf] = await Promise.all([
+    const [soul, userBond, world, groupBonds, episodic, trophyShelf, empState] = await Promise.all([
       ensureSoul(this.store, employeeId, now),
       this.store.object<EmployeeBond>(BOND_KIND, bondStorageId(employeeId, peerKeyForUser(viewer.id))),
       this.ensureNpcWorld(groupId, employeeId, now),
       listGroupNpcBonds(this.store, groupId),
       getEpisodicEntries(this.store, employeeId, { now, groupId, limit: 10 }),
       this.loadTrophyShelf(groupId),
+      this.engine.employee
+        .for(employeeId)
+        .then((e) => e.state({ runs: false }))
+        .catch(() => undefined),
     ]);
+    const sleepMeta = this.extractSleepMeta(empState);
     const life = await ensureNpcLifeState(this.store, employeeId, {
       now,
       personality: soul.personality,
@@ -4003,15 +4158,20 @@ export class TownSimulation {
       avatar: target.avatar,
       mine: target.ownerId === viewer.id,
       sleeping: Boolean(target.sleeping),
+      ...(sleepMeta.sleepSource ? { sleepSource: sleepMeta.sleepSource } : {}),
+      ...(sleepMeta.sleepSchedule ? { sleepSchedule: sleepMeta.sleepSchedule } : {}),
+      ...(sleepMeta.sleepWakeUntil ? { sleepWakeUntil: sleepMeta.sleepWakeUntil } : {}),
       moodWeather: moodToWeather(mood.id),
       moodLabel: MOOD_FRIENDLY_LABELS[mood.id] || "状态平稳",
       zone: world.zone,
       zoneLabel: TOWN_ZONE_LABELS[world.zone],
       slotId: world.slotId,
       activity: world.activity,
-      activityLabel: NPC_ACTIVITY_LABELS[world.activity],
-      restState: target.sleeping ? "none" : resolveRestState(world),
-      ...(world.bedId && !target.sleeping ? { bedId: world.bedId } : {}),
+      activityLabel: target.sleeping
+        ? (world.zone === "bedroom" || world.bedId ? "正在卧室安睡中" : "正在安睡中")
+        : NPC_ACTIVITY_LABELS[world.activity],
+      restState: target.sleeping ? "sleep" : resolveRestState(world),
+      ...(world.bedId ? { bedId: world.bedId } : {}),
       ...(isWakeOverrideActive(world, now) && !target.sleeping ? { wakeOverrideUntil: world.wakeOverrideUntil } : {}),
       relationshipTitle: STAGE_TITLES[stage] || "同组伙伴",
       coopJournal,
@@ -4296,34 +4456,111 @@ export class TownSimulation {
       }
 
       // Immediately refresh this group's live intent if anyone is watching;
-      // even when paused, immediately clear bed & wake persisted state when an active/attention task starts!
+      // even when paused, immediately emit `npc_intent` when `sleeping` flips (walk straight to/from bed!)
+      // and clear bed & wake persisted state when an active/attention task starts!
+      const empSleepMeta = this.extractSleepMeta(state);
       if (!this.isGroupPaused(group.id, now)) {
         await this.tickGroup(group.id, now).catch(() => {});
-      } else if (!state.sleeping && (hasAttentionTask || activeTask)) {
+      } else {
         const world = await this.ensureNpcWorld(group.id, employeeId, now);
-        if (isRestingWorld(world) || world.bedId) {
-          const prevRest = resolveRestState(world);
-          const task = attentionTask || activeTask!;
-          if (attentionTask) {
-            world.priority = "task_attention";
-            world.zone = "plaza";
-            world.activity = "alert_help";
+        const targetSleeping = Boolean(state.sleeping);
+        const needsSleepSync =
+          targetSleeping !== (world.priority === "sleeping") ||
+          (targetSleeping && (world.activity !== "sleep" || world.restState !== "sleep"));
+
+        if (needsSleepSync) {
+          const people = await this.engine.groups.people(group);
+          const groupEmps = people.filter((p) => p.kind === "employee");
+          const peerEntries = await Promise.all(
+            groupEmps.map(async (member) => ({
+              employeeId: member.id,
+              sleeping: member.id === employeeId ? targetSleeping : Boolean(member.sleeping),
+              world: member.id === employeeId ? world : await this.ensureNpcWorld(group.id, member.id, now),
+            })),
+          );
+          if (targetSleeping) {
+            world.priority = "sleeping";
+            world.activity = "sleep";
+            world.restState = "sleep";
+            world.zone = "bedroom";
+            world.slotId = world.bedId ? `bedroom_${world.bedId}` : semanticSlotId("bedroom", "sleep", employeeId);
+            world.companionId = undefined;
+            world.wakeOverrideUntil = undefined;
+            world.stateVersion += 1;
+            world.lastMovedAt = now;
+            world.updatedAt = now;
           } else {
-            const isExpedition = /browser|网页|抓取|巡检|站点/i.test(task.text || "");
-            world.priority = "task_running";
-            world.zone = isExpedition ? "gate" : "workshop";
-            world.activity = "work_desk";
+            const task = attentionTask || activeTask;
+            if (attentionTask) {
+              world.priority = "task_attention";
+              world.zone = "plaza";
+              world.activity = "alert_help";
+              world.activeTaskId = attentionTask.id;
+              world.activeTaskStatus = attentionTask.status;
+            } else if (activeTask) {
+              const isExpedition = /browser|网页|抓取|巡检|站点/i.test(activeTask.text || "");
+              world.priority = "task_running";
+              world.zone = isExpedition ? "gate" : "workshop";
+              world.activity = "work_desk";
+              world.activeTaskId = activeTask.id;
+              world.activeTaskStatus = activeTask.status;
+            } else {
+              const [soul, trophies] = await Promise.all([
+                ensureSoul(this.store, employeeId, now),
+                this.loadTrophyShelf(group.id),
+              ]);
+              const mood = resolveEffectiveMood(soul, undefined, now);
+              const picked = selectAutonomousIntent({
+                employeeId,
+                soul,
+                mood: mood.id,
+                moodValence: mood.valence,
+                moodArousal: mood.arousal,
+                needs: world.needs,
+                townHour: clock.townHour,
+                weather: town.weather,
+                activeEvent: town.activeEvent,
+                hasTrophies: trophies.trophies.length > 0,
+                viewerOnline: false,
+                wakeOverrideActive: true,
+                now,
+              });
+              world.priority = "autonomous";
+              world.zone = picked.zone;
+              world.activity = picked.activity;
+              world.slotId = picked.slotId;
+              world.activeTaskId = undefined;
+              world.activeTaskStatus = undefined;
+            }
+            if (!world.slotId || !slotBelongsToZone(world.slotId, world.zone)) {
+              world.slotId = semanticSlotId(world.zone, world.activity, employeeId);
+            }
+            world.companionId = undefined;
+            world.restState = "none";
+            world.bedId = undefined;
+            const hasSleepWake =
+              typeof empSleepMeta.sleepWakeUntil === "number" && empSleepMeta.sleepWakeUntil > now;
+            if (scheduledRestForHour(clock.townHour) !== "none" || hasSleepWake) {
+              world.wakeOverrideUntil = Math.max(
+                world.wakeOverrideUntil || 0,
+                hasSleepWake ? empSleepMeta.sleepWakeUntil! : now + DEFAULT_WAKE_OVERRIDE_MS,
+              );
+            }
+            if (task) {
+              world.activeTaskId = task.id;
+              world.activeTaskStatus = task.status;
+            }
+            world.stateVersion += 1;
+            world.lastMovedAt = now;
+            world.updatedAt = now;
           }
-          world.slotId = semanticSlotId(world.zone, world.activity, employeeId);
-          world.restState = "none";
-          world.bedId = undefined;
-          world.wakeOverrideUntil = Math.max(world.wakeOverrideUntil || 0, now + DEFAULT_WAKE_OVERRIDE_MS);
-          world.activeTaskId = task.id;
-          world.activeTaskStatus = task.status;
-          world.stateVersion += 1;
-          world.lastMovedAt = now;
-          world.updatedAt = now;
-          await this.saveNpcWorld(world);
+
+          const bedChangedIds = new Set(assignRestSlots(peerEntries, { now }));
+          const changedPeers = peerEntries.filter(
+            (entry) => entry.employeeId === employeeId || bedChangedIds.has(entry.employeeId),
+          );
+          await Promise.all(changedPeers.map((entry) => this.saveNpcWorld(entry.world)));
+          const activeOrAttnTask = attentionTask || activeTask;
           this.engine.emit({
             type: "npc_intent",
             data: {
@@ -4332,14 +4569,57 @@ export class TownSimulation {
               townDay: clock.townDay,
               dayPhase: clock.dayPhase,
               weather: town.weather,
-              intents: [this.toIntentUpdate(world, now, { task: this.toTaskSummary(task) ?? null })],
+              intents: changedPeers.map((entry) =>
+                this.toIntentUpdate(entry.world, now, {
+                  sleeping: entry.sleeping,
+                  ...(entry.employeeId === employeeId
+                    ? { task: this.toTaskSummary(activeOrAttnTask) ?? null }
+                    : {}),
+                }),
+              ),
             },
           });
-          this.emitWakeBubble(group.id, world, {
-            prevRest: prevRest === "none" ? "sleep" : prevRest,
-            source: "task",
-            now,
-          });
+        } else if (!targetSleeping && (hasAttentionTask || activeTask)) {
+          if (isRestingWorld(world) || world.bedId) {
+            const prevRest = resolveRestState(world);
+            const task = attentionTask || activeTask!;
+            if (attentionTask) {
+              world.priority = "task_attention";
+              world.zone = "plaza";
+              world.activity = "alert_help";
+            } else {
+              const isExpedition = /browser|网页|抓取|巡检|站点/i.test(task.text || "");
+              world.priority = "task_running";
+              world.zone = isExpedition ? "gate" : "workshop";
+              world.activity = "work_desk";
+            }
+            world.slotId = semanticSlotId(world.zone, world.activity, employeeId);
+            world.restState = "none";
+            world.bedId = undefined;
+            world.wakeOverrideUntil = Math.max(world.wakeOverrideUntil || 0, now + DEFAULT_WAKE_OVERRIDE_MS);
+            world.activeTaskId = task.id;
+            world.activeTaskStatus = task.status;
+            world.stateVersion += 1;
+            world.lastMovedAt = now;
+            world.updatedAt = now;
+            await this.saveNpcWorld(world);
+            this.engine.emit({
+              type: "npc_intent",
+              data: {
+                groupId: group.id,
+                townHour: clock.townHour,
+                townDay: clock.townDay,
+                dayPhase: clock.dayPhase,
+                weather: town.weather,
+                intents: [this.toIntentUpdate(world, now, { sleeping: false, task: this.toTaskSummary(task) ?? null })],
+              },
+            });
+            this.emitWakeBubble(group.id, world, {
+              prevRest: prevRest === "none" ? "sleep" : prevRest,
+              source: "task",
+              now,
+            });
+          }
         }
       }
     }

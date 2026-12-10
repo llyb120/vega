@@ -32,9 +32,17 @@ export async function loadRows(store: Store, employee: string, state: Obj, opts?
   return state;
 }
 
-/** The employee record without its row-backed lists, for the employee table. */
+/**
+ * The employee record without its row-backed lists, for the employee table.
+ * Persists JSON profile fields (including sleepSchedule, sleepSource, sleepWakeUntil)
+ * identically in SQLite and MySQL text columns without DDL migration.
+ */
 export function baseRecord(state: Obj) {
-  return Object.fromEntries(Object.keys(state).filter((key) => key !== "tasks" && key !== "runs").map((key) => [key, state[key]]));
+  return Object.fromEntries(
+    Object.keys(state)
+      .filter((key) => key !== "tasks" && key !== "runs" && state[key] !== undefined)
+      .map((key) => [key, state[key]]),
+  );
 }
 
 /** Returns the tasks whose status changed (or that were added), and the removed tasks. */

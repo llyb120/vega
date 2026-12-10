@@ -24,6 +24,7 @@ import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { isImeEvent, hasActionModifier } from "./mention.js";
+import { formatSleepScheduleRange } from "../../shared/sleep-schedule";
 
 const props = defineProps({
   api: Function,
@@ -36,6 +37,8 @@ const props = defineProps({
   composer: Object,
   readonly: Boolean,
   sleeping: Boolean,
+  sleepSource: String,
+  sleepSchedule: Object,
   canManage: Boolean,
   tasks: Array,
   taskById: Object,
@@ -80,6 +83,18 @@ const quoted = computed({ get: () => props.composer.quote, set: (quote) => { pro
 const taskRefs = computed({ get: () => props.composer.taskRefs || [], set: (items) => { props.composer.taskRefs = items; } });
 
 watch(() => props.composer?.focusTick, (v) => { if (v) void nextTick(() => input.value?.focus()); });
+const sleepRangeLabel = computed(() =>
+  props.sleepSource === "schedule" ? formatSleepScheduleRange(props.sleepSchedule) : "",
+);
+const sleepBannerText = computed(() => {
+  if (props.sleepSource === "schedule") {
+    const range = sleepRangeLabel.value;
+    return range
+      ? `当前处于定时睡眠模式（${range}），发送消息不会回复，定时任务已暂停。`
+      : "当前处于定时睡眠模式，发送消息不会回复，定时任务已暂停。";
+  }
+  return "当前处于睡眠模式，发送消息不会回复，定时任务已暂停。";
+});
 let wakeTimer;
 watch(() => props.sleeping, (isSleeping) => {
   if (!isSleeping) {
@@ -704,7 +719,7 @@ async function wakeEmployee() {
   try {
     if (props.api && props.employeeId) {
       await props.api(`/employees/${props.employeeId}/control`, "POST", { action: "settings", sleeping: false });
-      showNotice("已唤醒热心市民");
+      showNotice("已一键叫醒热心市民");
     } else {
       emit("open-settings");
     }
@@ -833,8 +848,8 @@ function getEmployeeScroll(key) {
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="sleeping" class="sleep-strip" role="status">
-      <span>当前处于睡眠模式，发送消息不会回复，定时任务已暂停。</span>
-      <button v-if="canManage && !readonly" type="button" class="sm primary wake-btn" :disabled="waking" :aria-busy="waking" @click="wakeEmployee"><Icon name="sun" :size="13" />{{ waking ? '正在唤醒…' : '立即唤醒' }}</button>
+      <span>{{ sleepBannerText }}</span>
+      <button v-if="canManage && !readonly" type="button" class="sm primary wake-btn" :disabled="waking" :aria-busy="waking" @click="wakeEmployee"><Icon name="sun" :size="13" />{{ waking ? '正在叫醒…' : '一键叫醒' }}</button>
       <button v-if="canManage" type="button" class="link sm" @click="emit('open-settings')">前往设置</button>
     </p>
     <div class="chat-stage">

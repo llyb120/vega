@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { createApp, toNodeListener } from "h3";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
@@ -10,6 +15,20 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { TASK_BRIEF_KIND, upsertTaskBriefNote } from "../server/core/phase-context";
 import { externalMcpApi } from "../server/core/external-mcp";
+import { baseRecord } from "../server/core/employee-rows";
+import { copyEmployeeToUser } from "../server/core/employee-copy";
+import { initialize } from "../server/core/application";
+import authMiddleware from "../server/middleware/auth";
+import apiHandler from "../server/routes/api/[...path]";
+import { beijingParts } from "../shared/time";
+import {
+  DEFAULT_SLEEP_SCHEDULE,
+  evaluateSleepWindow,
+  formatSleepScheduleRange,
+  isValidClockHHMM,
+  normalizeSleepSchedule,
+  validateSleepSchedule,
+} from "../shared/sleep-schedule";
 
 async function createFixture() {
   const store = await Store.open(":memory:");
@@ -335,4 +354,591 @@ test("UI wiring includes sleep switch, sleep indicators, and deleted-bot token s
   assert.match(chatVue, /当前处于睡眠模式/);
   assert.match(scheduleVue, /所有定时任务在睡眠期间不会启动/);
   assert.match(tokenVue, /热心市民已删除/);
+});
+
+test("shared/sleep-schedule validates formats, rejects start===end, formats ranges, and evaluates overnight & same-day Beijing windows", () => {
+  assert.deepEqual(DEFAULT_SLEEP_SCHEDULE, { enabled: false, start: "23:00", end: "08:00" });
+
+  // Strict HH:MM validation
+  assert.equal(isValidClockHHMM("00:00"), true);
+  assert.equal(isValidClockHHMM("23:59"), true);
+  assert.equal(isValidClockHHMM("08:05"), true);
+  assert.equal(isValidClockHHMM("8:05"), false);
+  assert.equal(isValidClockHHMM("24:00"), false);
+  assert.equal(isValidClockHHMM("12:60"), false);
+  assert.equal(isValidClockHHMM("23:00:00"), false);
+  assert.equal(isValidClockHHMM(2300), false);
+
+  // validateSleepSchedule
+  const eqRejected = validateSleepSchedule({ enabled: true, start: "23:00", end: "23:00" });
+  assert.equal(eqRejected.ok, false);
+  if (!eqRejected.ok) assert.equal(eqRejected.error, "睡眠开始时间和结束时间不能相同");
+
+  assert.equal(validateSleepSchedule({ enabled: true, start: "25:00", end: "08:00" }).ok, false);
+  assert.equal(validateSleepSchedule({ enabled: true, start: "23:00", end: "8:00" }).ok, false);
+  assert.equal(validateSleepSchedule({ enabled: "yes", start: "23:00", end: "08:00" }).ok, false);
+  assert.equal(validateSleepSchedule(null).ok, false);
+
+  const validOvernight = validateSleepSchedule({ enabled: true, start: "23:00", end: "08:00" });
+  assert.deepEqual(validOvernight, { ok: true, value: { enabled: true, start: "23:00", end: "08:00" } });
+
+  const validDisabled = validateSleepSchedule({ enabled: false, start: "23:00", end: "23:00" });
+  assert.deepEqual(validDisabled, { ok: true, value: { enabled: false, start: "23:00", end: "23:00" } });
+
+  // normalizeSleepSchedule
+  assert.deepEqual(normalizeSleepSchedule({ enabled: true, start: "23:00", end: "08:00" }), {
+    enabled: true,
+    start: "23:00",
+    end: "08:00",
+  });
+  assert.equal(normalizeSleepSchedule({ enabled: true, start: "23:00", end: "23:00" }), undefined);
+  assert.equal(normalizeSleepSchedule({ enabled: true, start: "bad", end: "08:00" }), undefined);
+  assert.equal(normalizeSleepSchedule(undefined), undefined);
+
+  // formatSleepScheduleRange
+  assert.equal(formatSleepScheduleRange({ enabled: true, start: "23:00", end: "08:00" }), "23:00–次日 08:00");
+  assert.equal(formatSleepScheduleRange({ enabled: false, start: "23:00", end: "00:00" }), "23:00–次日 00:00");
+  assert.equal(formatSleepScheduleRange({ enabled: true, start: "13:00", end: "15:00" }), "13:00–15:00");
+  assert.equal(formatSleepScheduleRange(null), "");
+
+  // Overnight window: 23:00 – 08:00 Beijing time (UTC+8), including year boundary
+  const overnight = { enabled: true, start: "23:00", end: "08:00" };
+  const beforeStart = Date.parse("2026-12-31T22:59:59+08:00");
+  const atStart = Date.parse("2026-12-31T23:00:00+08:00");
+  const beforeMidnight = Date.parse("2026-12-31T23:45:00+08:00");
+  const afterMidnight = Date.parse("2027-01-01T02:15:00+08:00");
+  const atEnd = Date.parse("2027-01-01T08:00:00+08:00");
+  const nextNightStart = Date.parse("2027-01-01T23:00:00+08:00");
+
+  assert.deepEqual(evaluateSleepWindow(overnight, beforeStart), {
+    enabled: true,
+    inWindow: false,
+    windowStartAt: null,
+    windowEndAt: null,
+    nextTransitionAt: atStart,
+  });
+  assert.deepEqual(evaluateSleepWindow(overnight, atStart), {
+    enabled: true,
+    inWindow: true,
+    windowStartAt: atStart,
+    windowEndAt: atEnd,
+    nextTransitionAt: atEnd,
+  });
+  assert.deepEqual(evaluateSleepWindow(overnight, beforeMidnight), {
+    enabled: true,
+    inWindow: true,
+    windowStartAt: atStart,
+    windowEndAt: atEnd,
+    nextTransitionAt: atEnd,
+  });
+  assert.deepEqual(evaluateSleepWindow(overnight, afterMidnight), {
+    enabled: true,
+    inWindow: true,
+    windowStartAt: atStart,
+    windowEndAt: atEnd,
+    nextTransitionAt: atEnd,
+  });
+  assert.deepEqual(evaluateSleepWindow(overnight, atEnd), {
+    enabled: true,
+    inWindow: false,
+    windowStartAt: null,
+    windowEndAt: null,
+    nextTransitionAt: nextNightStart,
+  });
+
+  // Same-day window: 13:00 – 15:00 Beijing time
+  const sameDay = { enabled: true, start: "13:00", end: "15:00" };
+  const s12 = Date.parse("2026-12-01T12:30:00+08:00");
+  const s13 = Date.parse("2026-12-01T13:00:00+08:00");
+  const s14 = Date.parse("2026-12-01T14:20:00+08:00");
+  const s15 = Date.parse("2026-12-01T15:00:00+08:00");
+  const sNext13 = Date.parse("2026-12-02T13:00:00+08:00");
+
+  assert.deepEqual(evaluateSleepWindow(sameDay, s12), {
+    enabled: true,
+    inWindow: false,
+    windowStartAt: null,
+    windowEndAt: null,
+    nextTransitionAt: s13,
+  });
+  assert.deepEqual(evaluateSleepWindow(sameDay, s14), {
+    enabled: true,
+    inWindow: true,
+    windowStartAt: s13,
+    windowEndAt: s15,
+    nextTransitionAt: s15,
+  });
+  assert.deepEqual(evaluateSleepWindow(sameDay, s15), {
+    enabled: true,
+    inWindow: false,
+    windowStartAt: null,
+    windowEndAt: null,
+    nextTransitionAt: sNext13,
+  });
+
+  // Disabled schedule
+  assert.deepEqual(evaluateSleepWindow({ enabled: false, start: "23:00", end: "08:00" }, beforeMidnight), {
+    enabled: false,
+    inWindow: false,
+    windowStartAt: null,
+    windowEndAt: null,
+    nextTransitionAt: null,
+  });
+});
+
+test("scheduled auto-sleep cancels active tasks, auto-wake skips missed recurring ticks, and one-click manual wake overrides only the current window", async () => {
+  const { store, engine } = await createFixture();
+  try {
+    await seedUser(store, "u1", "alice");
+    const bot = await engine.employee.for(
+      (await engine.employee.create({ name: "规律市民", instruction: "按时作息" }, "u1")).id,
+    );
+
+    const cancelledSessions: string[] = [];
+    const sleepCallbacks: Array<{ employeeId: string; sleeping: boolean }> = [];
+    const emittedChanges: any[] = [];
+
+    const origCancel = engine.employee.runtime.cancel;
+    const origOnSleep = engine.employee.runtime.onSleepChanged;
+    const origEmit = engine.employee.runtime.emit;
+    engine.employee.runtime.cancel = (sid: string) => {
+      cancelledSessions.push(sid);
+      origCancel(sid);
+    };
+    engine.employee.runtime.onSleepChanged = (employeeId: string, sleeping: boolean) => {
+      sleepCallbacks.push({ employeeId, sleeping });
+      origOnSleep?.(employeeId, sleeping);
+    };
+    engine.employee.runtime.emit = (type: string, data?: any, session?: string) => {
+      if (type === "employee_changed" && data?.employeeId === bot.employeeId) emittedChanges.push(data);
+      origEmit(type, data, session);
+    };
+
+    const tDay1_2200 = Date.parse("2026-12-01T22:00:00+08:00");
+    const tDay1_2300 = Date.parse("2026-12-01T23:00:00+08:00");
+    const tDay1_2330 = Date.parse("2026-12-01T23:30:00+08:00");
+    const tDay2_0200 = Date.parse("2026-12-02T02:00:00+08:00");
+    const tDay2_0800 = Date.parse("2026-12-02T08:00:00+08:00");
+    const tDay2_2300 = Date.parse("2026-12-02T23:00:00+08:00");
+    const tDay3_0800 = Date.parse("2026-12-03T08:00:00+08:00");
+
+    // 1. Configure overnight schedule (23:00–08:00) outside window (22:00)
+    const setRes = await bot.control(
+      { action: "settings", sleepSchedule: { enabled: true, start: "23:00", end: "08:00" } },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tDay1_2200,
+    );
+    assert.equal(setRes.sleeping, false);
+    assert.deepEqual(setRes.sleepSchedule, { enabled: true, start: "23:00", end: "08:00" });
+    assert.equal(setRes.sleepSource, null);
+
+    // Prepare an active running task + a daily 03:00 schedule that will be missed overnight
+    const activeTodo = await bot.execute("", { action: "add", kind: "todo", text: "夜间构建任务" });
+    const workSess = await store.newSession({ title: "工作", employeeId: bot.employeeId, taskId: activeTodo.value.id, ownerId: "u1" });
+    await bot.update((s) => {
+      const task = s.tasks.find((item) => item.id === activeTodo.value.id)!;
+      task.status = "running";
+      task.workSession = workSess.id;
+    });
+    bot.busy.set(activeTodo.value.id, { computer: false, session: workSess.id });
+    engine.employee.writers.set("server\0/tmp/sleep-auto", { taskId: activeTodo.value.id, hold: true });
+
+    const dailySched = await bot.createSchedule(
+      { title: "凌晨巡检", text: "凌晨三点巡检", date: "2026-12-02", time: "03:00", repeat: { kind: "daily", time: "03:00" } },
+      { name: "alice" },
+      tDay1_2200,
+    );
+
+    // 2. Reconcile at 23:00 -> auto-enters scheduled sleep, cancels active session, releases workspace
+    const recEnter = await engine.employee.reconcileSleepSchedules(tDay1_2300);
+    assert.equal(recEnter.transitioned.length, 1);
+    assert.deepEqual(recEnter.transitioned[0], { employeeId: bot.employeeId, sleeping: true, sleepSource: "schedule" });
+    assert.equal(recEnter.nextTransitionAt, tDay2_0800);
+
+    const sleepingProf = await bot.profile();
+    assert.equal(sleepingProf.sleeping, true);
+    assert.equal(sleepingProf.sleepSource, "schedule");
+    assert.equal(sleepingProf.sleepWakeUntil, undefined);
+    assert.ok(cancelledSessions.includes(workSess.id), "进入定时睡眠时必须取消活跃任务会话");
+    assert.equal(engine.employee.writers.size, 0, "进入定时睡眠时必须释放工作区写锁");
+    assert.ok(sleepCallbacks.some((c) => c.employeeId === bot.employeeId && c.sleeping === true));
+    bot.busy.delete(activeTodo.value.id);
+
+    // Let async emitChanged settle
+    await new Promise((r) => setTimeout(r, 20));
+    const latestChange = emittedChanges.at(-1);
+    assert.equal(latestChange?.sleeping, true);
+    assert.equal(latestChange?.sleepSource, "schedule");
+    assert.deepEqual(latestChange?.sleepSchedule, { enabled: true, start: "23:00", end: "08:00" });
+
+    // 3. Reconcile at 08:00 -> auto-wakes & wake_skip advances missed 03:00 recurring schedule to next day
+    const recWake = await engine.employee.reconcileSleepSchedules(tDay2_0800);
+    assert.equal(recWake.transitioned.length, 1);
+    assert.deepEqual(recWake.transitioned[0], { employeeId: bot.employeeId, sleeping: false });
+    assert.equal(recWake.nextTransitionAt, tDay2_2300);
+
+    const wokenProf = await bot.profile();
+    assert.equal(wokenProf.sleeping, false);
+    assert.equal(wokenProf.sleepSource, undefined);
+    const schedAfterAutoWake = bot.task(await bot.state(), dailySched.id);
+    assert.equal(schedAfterAutoWake.status, "deferred");
+    assert.equal(schedAfterAutoWake.schedule?.dueAt, Date.parse("2026-12-03T03:00:00+08:00"));
+    assert.ok(
+      schedAfterAutoWake.scheduleAudit?.some((a) => a.action === "wake_skip"),
+      "自动唤醒后错过的重复定时任务应记录 wake_skip",
+    );
+
+    // 4. Next night: enter sleep at 23:00 (Day 1 -> retest Day 1 23:00 -> 23:30 manual wake -> Day 2 02:00 -> Day 2 08:00 -> Day 2 23:00)
+    await engine.employee.reconcileSleepSchedules(tDay1_2300);
+    assert.equal((await bot.profile()).sleeping, true);
+
+    // One-click manual wake ("一键叫醒") at 23:30 inside the active window
+    const manualWakeRes = await bot.control(
+      { action: "settings", sleeping: false },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tDay1_2330,
+    );
+    assert.equal(manualWakeRes.sleeping, false);
+    assert.equal(manualWakeRes.sleepSource, null);
+    assert.equal(manualWakeRes.sleepWakeUntil, tDay2_0800);
+
+    const overrideProf = await bot.profile();
+    assert.equal(overrideProf.sleeping, false);
+    assert.equal(overrideProf.sleepWakeUntil, tDay2_0800);
+
+    // Repeated reconciles through the rest of the window (before & after midnight) MUST keep bot awake!
+    const recMid1 = await engine.employee.reconcileSleepSchedules(tDay1_2330 + 15 * 60_000);
+    assert.equal(recMid1.transitioned.length, 0);
+    assert.equal((await bot.profile()).sleeping, false);
+
+    const recMid2 = await engine.employee.reconcileSleepSchedules(tDay2_0200);
+    assert.equal(recMid2.transitioned.length, 0);
+    assert.equal((await bot.profile()).sleeping, false);
+    assert.equal((await bot.profile()).sleepWakeUntil, tDay2_0800);
+
+    // At 08:00 (window end): sleepWakeUntil expires and is cleared
+    const recEnd = await engine.employee.reconcileSleepSchedules(tDay2_0800);
+    assert.equal(recEnd.transitioned.length, 0);
+    assert.equal((await bot.profile()).sleeping, false);
+    assert.equal((await bot.profile()).sleepWakeUntil, undefined);
+
+    // At NEXT night's 23:00: bot automatically sleeps again!
+    const recNextNight = await engine.employee.reconcileSleepSchedules(tDay2_2300);
+    assert.equal(recNextNight.transitioned.length, 1);
+    assert.equal((await bot.profile()).sleeping, true);
+    assert.equal((await bot.profile()).sleepSource, "schedule");
+    assert.equal(recNextNight.nextTransitionAt, tDay3_0800);
+  } finally {
+    engine.employee.closed = true;
+    await engine.close();
+    await store.close();
+  }
+});
+
+test("manual sleep is never auto-woken by schedule end, saving schedule inside window immediately sleeps, disabling schedule wakes scheduled sleep only, and copy clones sleepSchedule cleanly", async () => {
+  const { store, engine } = await createFixture();
+  try {
+    await seedUser(store, "u1", "alice");
+    await seedUser(store, "u2", "bob");
+    const bot = await engine.employee.for(
+      (await engine.employee.create({ name: "夜猫子", instruction: "测试作息" }, "u1")).id,
+    );
+
+    const tInside = Date.parse("2026-12-01T23:30:00+08:00");
+    const tAfterEnd = Date.parse("2026-12-02T09:00:00+08:00");
+
+    // 1. Saving enabled schedule while currently INSIDE window immediately puts bot into scheduled sleep
+    const saveInside = await bot.control(
+      { action: "settings", sleepSchedule: { enabled: true, start: "23:00", end: "08:00" } },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tInside,
+    );
+    assert.equal(saveInside.sleeping, true);
+    assert.equal(saveInside.sleepSource, "schedule");
+    assert.equal((await bot.profile()).sleeping, true);
+    assert.equal((await bot.profile()).sleepSource, "schedule");
+
+    // 2. Disabling schedule while sleepSource === "schedule" immediately wakes bot
+    const disableSched = await bot.control(
+      { action: "settings", sleepSchedule: { enabled: false, start: "23:00", end: "08:00" } },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tInside,
+    );
+    assert.equal(disableSched.sleeping, false);
+    assert.equal(disableSched.sleepSource, null);
+    assert.equal((await bot.profile()).sleeping, false);
+
+    // 3. Turn on schedule again (auto-sleeps), then manually turn sleep ON -> converts to sleepSource: "manual"
+    await bot.control(
+      { action: "settings", sleepSchedule: { enabled: true, start: "23:00", end: "08:00" } },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tInside,
+    );
+    const manualOn = await bot.control(
+      { action: "settings", sleeping: true },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tInside,
+    );
+    assert.equal(manualOn.sleeping, true);
+    assert.equal(manualOn.sleepSource, "manual");
+
+    // Passing schedule end (09:00) MUST NOT auto-wake manual sleep!
+    const recAfterEnd = await engine.employee.reconcileSleepSchedules(tAfterEnd);
+    assert.equal(recAfterEnd.transitioned.length, 0);
+    const stillManual = await bot.profile();
+    assert.equal(stillManual.sleeping, true);
+    assert.equal(stillManual.sleepSource, "manual");
+
+    // Disabling schedule while manually sleeping MUST also keep it manually sleeping!
+    await bot.control(
+      { action: "settings", sleepSchedule: { enabled: false, start: "23:00", end: "08:00" } },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tAfterEnd,
+    );
+    assert.equal((await bot.profile()).sleeping, true);
+    assert.equal((await bot.profile()).sleepSource, "manual");
+
+    // 4. Re-enable schedule while awake, wake manually inside window so sleepWakeUntil is set, then verify copyEmployeeToUser
+    await bot.control(
+      { action: "settings", sleeping: false },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tAfterEnd,
+    );
+    await bot.control(
+      { action: "settings", sleepSchedule: { enabled: true, start: "23:00", end: "08:00" } },
+      undefined,
+      true,
+      undefined,
+      undefined,
+      tInside,
+    );
+    // Bot is sleeping with schedule; copy to bob should clone sleepSchedule and reset sleeping/sleepSource/sleepWakeUntil
+    const copied = await copyEmployeeToUser(
+      { store, root: engine.employee },
+      { id: "u1", role: "operator", username: "alice" },
+      bot,
+      { targetUserId: "u2" },
+    );
+    const copiedBot = await engine.employee.for(copied.employee.id);
+    const copiedProfile = await copiedBot.profile();
+    assert.equal(copiedProfile.sleeping, false);
+    assert.equal(copiedProfile.sleepSource, undefined);
+    assert.equal(copiedProfile.sleepWakeUntil, undefined);
+    assert.deepEqual(copiedProfile.sleepSchedule, { enabled: true, start: "23:00", end: "08:00" });
+
+    // 5. Verify Store persistence JSON record (identical structure for SQLite & MySQL text columns, zero DDL migration)
+    const rawRow = (await store.one("SELECT data FROM objects WHERE kind='employee' AND id=?", bot.employeeId)) as { data: string };
+    assert.ok(rawRow?.data);
+    const parsedJson = JSON.parse(rawRow.data);
+    assert.deepEqual(parsedJson.sleepSchedule, { enabled: true, start: "23:00", end: "08:00" });
+    assert.equal(parsedJson.sleepSource, "schedule");
+    assert.equal("tasks" in parsedJson, false);
+    assert.equal("runs" in parsedJson, false);
+    assert.equal("sleepWakeUntil" in parsedJson, false);
+
+    // Verify baseRecord strips tasks/runs and undefined fields cleanly
+    const base = baseRecord({ id: "e1", sleeping: false, sleepSource: undefined, sleepSchedule: { enabled: true, start: "23:00", end: "08:00" }, tasks: [], runs: [] });
+    assert.deepEqual(base, { id: "e1", sleeping: false, sleepSchedule: { enabled: true, start: "23:00", end: "08:00" } });
+
+    // 6. Verify Employee.start() reconciles an offline sleep window immediately on boot and close() clears sleepTimer cleanly
+    const bootBot = await engine.employee.for(
+      (await engine.employee.create({ name: "重启恢复市民", instruction: "测试启动对账" }, "u1")).id,
+    );
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const nowTs = Date.now();
+    const sParts = beijingParts(nowTs - 30 * 60_000);
+    const eParts = beijingParts(nowTs + 30 * 60_000);
+    await bootBot.updateProfile((p) => {
+      p.sleeping = false;
+      p.sleepSchedule = {
+        enabled: true,
+        start: `${pad2(sParts.hour)}:${pad2(sParts.minute)}`,
+        end: `${pad2(eParts.hour)}:${pad2(eParts.minute)}`,
+      };
+    });
+    assert.equal((await bootBot.profile()).sleeping, false);
+    await engine.employee.start();
+    const afterBootProf = await bootBot.profile();
+    assert.equal(afterBootProf.sleeping, true, "Employee.start() 启动时应立即对账已进入的睡眠时段");
+    assert.equal(afterBootProf.sleepSource, "schedule");
+    engine.employee.close();
+  } finally {
+    engine.employee.closed = true;
+    await engine.close();
+    await store.close();
+  }
+});
+
+test("HTTP POST /api/employees/:id/control & GET /api/employees/:id persist sleepSchedule, handle immediate window entry, one-click wake, and validation errors", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-sleep-http-"));
+  const dbPath = join(dir, "sleep.db");
+  const token = randomBytes(24).toString("base64url");
+
+  // Seed fresh cached models.dev metadata so initialize() never makes outbound requests.
+  const seed = await Store.open(dbPath);
+  await seed.put("models.dev", { at: Date.now(), data: {} });
+  await seed.close();
+
+  const savedEnv = {
+    VEGA_DB: process.env.VEGA_DB,
+    VEGA_TOKEN: process.env.VEGA_TOKEN,
+    VEGA_CHROMIUM_EXTERNAL: process.env.VEGA_CHROMIUM_EXTERNAL,
+    VEGA_PUBLIC_URL: process.env.VEGA_PUBLIC_URL,
+  };
+  process.env.VEGA_DB = dbPath;
+  process.env.VEGA_TOKEN = token;
+  process.env.VEGA_CHROMIUM_EXTERNAL = "1";
+  delete process.env.VEGA_PUBLIC_URL;
+
+  const application = await initialize("", "");
+  const h3App = createApp();
+  h3App.use(authMiddleware);
+  h3App.use("/api", apiHandler);
+  const server = createServer(toNodeListener(h3App));
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  const base = `http://127.0.0.1:${(server.address() as any).port}`;
+
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((yes) => server.close(() => yes()));
+    application.eventsSocket.closeAll();
+    application.clientSockets.closeAll();
+    await application.browserLive.close();
+    await application.headless.close();
+    await application.engine.close();
+    await application.store.close();
+    await rm(dir, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  // Setup admin user & create an employee
+  const setupRes = await fetch(`${base}/api/auth/setup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: base },
+    body: JSON.stringify({ setupToken: token, username: "admin", password: "sleep-http-password-123" }),
+  });
+  assert.equal(setupRes.status, 200);
+  const cookie = setupRes.headers.get("set-cookie")!.split(";")[0];
+  const csrf = ((await setupRes.json()) as any).csrfToken;
+  const headers = { "Content-Type": "application/json", Cookie: cookie, "X-CSRF-Token": csrf, Origin: base };
+
+  const createdRes = await fetch(`${base}/api/employees`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ name: "定时睡眠市民", instruction: "测试定时睡眠接口" }),
+  });
+  assert.equal(createdRes.status, 200);
+  const created = (await createdRes.json()) as any;
+  const empId = created.id as string;
+
+  // 1. Validation error when start === end
+  const badRes = await fetch(`${base}/api/employees/${empId}/control`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "settings", sleepSchedule: { enabled: true, start: "22:00", end: "22:00" } }),
+  });
+  assert.equal(badRes.status, 400);
+  const badBody = (await badRes.json()) as any;
+  assert.match(String(badBody.statusMessage || badBody.data?.error || badBody.message || ""), /睡眠开始时间和结束时间不能相同/);
+
+  // 2. Construct a sleep window guaranteed to cover right now in Beijing time ([now - 60m, now + 60m])
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const nowTs = Date.now();
+  const startParts = beijingParts(nowTs - 60 * 60_000);
+  const endParts = beijingParts(nowTs + 60 * 60_000);
+  const activeSchedule = {
+    enabled: true,
+    start: `${pad2(startParts.hour)}:${pad2(startParts.minute)}`,
+    end: `${pad2(endParts.hour)}:${pad2(endParts.minute)}`,
+  };
+
+  // Saving active window immediately enters scheduled sleep
+  const saveRes = await fetch(`${base}/api/employees/${empId}/control`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "settings", sleepSchedule: activeSchedule }),
+  });
+  assert.equal(saveRes.status, 200);
+  const saveBody = (await saveRes.json()) as any;
+  assert.equal(saveBody.ok, true);
+  assert.equal(saveBody.sleeping, true);
+  assert.equal(saveBody.sleepSource, "schedule");
+  assert.deepEqual(saveBody.sleepSchedule, activeSchedule);
+
+  // GET /api/employees/:id & GET /api/employees expose sleepSchedule & sleepSource
+  const getRes = await fetch(`${base}/api/employees/${empId}`, { headers });
+  assert.equal(getRes.status, 200);
+  const empDetail = (await getRes.json()) as any;
+  assert.equal(empDetail.sleeping, true);
+  assert.equal(empDetail.sleepSource, "schedule");
+  assert.deepEqual(empDetail.sleepSchedule, activeSchedule);
+
+  const listRes = await fetch(`${base}/api/employees`, { headers });
+  assert.equal(listRes.status, 200);
+  const listBody = (await listRes.json()) as any[];
+  const listed = listBody.find((e) => e.id === empId);
+  assert.ok(listed);
+  assert.equal(listed.sleeping, true);
+  assert.equal(listed.sleepSource, "schedule");
+  assert.deepEqual(listed.sleepSchedule, activeSchedule);
+
+  // 3. One-click manual wake ("一键叫醒") sets sleepWakeUntil > now and keeps schedule enabled
+  const wakeRes = await fetch(`${base}/api/employees/${empId}/control`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "settings", sleeping: false }),
+  });
+  assert.equal(wakeRes.status, 200);
+  const wakeBody = (await wakeRes.json()) as any;
+  assert.equal(wakeBody.sleeping, false);
+  assert.equal(wakeBody.sleepSource, null);
+  assert.ok(typeof wakeBody.sleepWakeUntil === "number" && wakeBody.sleepWakeUntil > Date.now());
+
+  const afterWakeDetail = (await (await fetch(`${base}/api/employees/${empId}`, { headers })).json()) as any;
+  assert.equal(afterWakeDetail.sleeping, false);
+  assert.equal(afterWakeDetail.sleepSource, undefined);
+  assert.equal(afterWakeDetail.sleepWakeUntil, wakeBody.sleepWakeUntil);
+  assert.deepEqual(afterWakeDetail.sleepSchedule, activeSchedule);
+
+  // 4. Clearing schedule with null works cleanly
+  const clearRes = await fetch(`${base}/api/employees/${empId}/control`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "settings", sleepSchedule: null }),
+  });
+  assert.equal(clearRes.status, 200);
+  const clearBody = (await clearRes.json()) as any;
+  assert.equal(clearBody.sleepSchedule, null);
+  assert.equal(clearBody.sleepWakeUntil, null);
+
+  const afterClearDetail = (await (await fetch(`${base}/api/employees/${empId}`, { headers })).json()) as any;
+  assert.equal(afterClearDetail.sleepSchedule, undefined);
+  assert.equal(afterClearDetail.sleepWakeUntil, undefined);
 });

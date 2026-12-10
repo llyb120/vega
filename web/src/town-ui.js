@@ -15,6 +15,7 @@ import {
 } from "../../shared/office-layout";
 import { getPixelSprite } from "./pixel-avatar.js";
 import { resolvePixelAvatar } from "../../shared/employee-avatars";
+import { formatSleepScheduleRange } from "../../shared/sleep-schedule";
 
 export {
   TOWN_TROPHY_ICONS,
@@ -72,6 +73,30 @@ export function formatNpcRestBadge(npc) {
     return `${meta.icon} ${meta.longLabel}（${bedLabel}）`;
   }
   return `${meta.icon} ${meta.overflowLabel}`;
+}
+
+export function formatNpcSleepStatus(npc) {
+  if (!npc || !npc.sleeping) return "";
+  const bedLabel = getBedLabel(npc.bedId);
+  const base = bedLabel
+    ? `🌙 正在卧室安睡（${bedLabel}）`
+    : npc.zone === "residence"
+      ? "🌙 正在休闲区安睡"
+      : "🌙 正在卧室安睡";
+  if (npc.sleepSource === "schedule") {
+    const range = formatSleepScheduleRange(npc.sleepSchedule);
+    return range ? `${base} · 定时睡眠 ${range}` : `${base} · 定时睡眠中`;
+  }
+  return base;
+}
+
+export function formatNpcSleepPill(npc) {
+  if (!npc || !npc.sleeping) return "";
+  if (npc.sleepSource === "schedule") {
+    const range = formatSleepScheduleRange(npc.sleepSchedule);
+    return range ? `定时睡眠 ${range}` : "定时睡眠中";
+  }
+  return "睡眠中";
 }
 
 export function getOfficeArchetypeShortLabel(archetypeId) {

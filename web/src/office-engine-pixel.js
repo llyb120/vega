@@ -5152,12 +5152,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   }
 
   function isActorResting(a) {
-    if (!a || a.kind === "resident" || a.sleeping) return false;
+    if (!a || a.kind === "resident") return false;
     return a.restState === "nap" || a.restState === "sleep" || a.activity === "nap" || a.activity === "sleep";
   }
 
   function getActorBed(a) {
-    if (!a || a.kind !== "employee" || a.sleeping || !a.bedId) return null;
+    if (!a || a.kind !== "employee" || !a.bedId) return null;
     return findBedById(a.bedId);
   }
 
@@ -5388,12 +5388,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const isResident = kind === "resident";
       const isManualSleep = !isResident && Boolean(data.sleeping);
       const startActivity = data.activity || data.defaultActivity || "idle";
-      const startRestState = isResident || isManualSleep
+      const rawStartRest = !isResident && data.restState !== undefined ? normalizeRestState(data.restState) : "none";
+      const startRestState = isResident
         ? "none"
-        : (data.restState !== undefined
-            ? normalizeRestState(data.restState)
-            : (startActivity === "sleep" ? "sleep" : startActivity === "nap" ? "nap" : "none"));
-      const startBedId = !isResident && !isManualSleep && typeof data.bedId === "string" && data.bedId
+        : (rawStartRest !== "none"
+            ? rawStartRest
+            : (isManualSleep || startActivity === "sleep" ? "sleep" : startActivity === "nap" ? "nap" : "none"));
+      const startBedId = !isResident && startRestState !== "none" && typeof data.bedId === "string" && data.bedId
         ? data.bedId
         : null;
       const startBed = startBedId ? findBedById(startBedId) : null;
@@ -5403,7 +5404,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         if (startZone === "bedroom") startZone = "plaza";
         if (isBedSlotId(prefSlot)) prefSlot = null;
       }
-      const startWakeOverride = !isResident && Number.isFinite(data.wakeOverrideUntil)
+      const startWakeOverride = !isResident && !isManualSleep && Number.isFinite(data.wakeOverrideUntil)
         ? data.wakeOverrideUntil
         : null;
       const rec = anchors.reserve(id, {
@@ -5506,24 +5507,33 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const nextActivity = data.activity || actor.serverActivity || actor.activity;
     let nextRestState = actor.restState;
     let nextBedId = actor.bedId;
-    if (isResident || actor.sleeping) {
+    if (isResident) {
       nextRestState = "none";
       nextBedId = null;
       actor.wakeOverrideUntil = null;
     } else {
       if (data.restState !== undefined) {
         nextRestState = normalizeRestState(data.restState);
+      } else if (actor.sleeping) {
+        nextRestState = "sleep";
       } else if (data.activity !== undefined) {
         if (nextActivity === "sleep") nextRestState = "sleep";
         else if (nextActivity === "nap") nextRestState = "nap";
         else if (nextRestState !== "none") nextRestState = "none";
+      } else if (prevSleeping && !actor.sleeping) {
+        nextRestState = "none";
       }
       if ("bedId" in data) {
         nextBedId = typeof data.bedId === "string" && data.bedId ? data.bedId : null;
-      } else if (nextRestState === "none" && data.activity !== undefined && nextActivity !== "nap" && nextActivity !== "sleep") {
+      } else if (
+        nextRestState === "none" &&
+        ((data.activity !== undefined && nextActivity !== "nap" && nextActivity !== "sleep") || (prevSleeping && !actor.sleeping))
+      ) {
         nextBedId = null;
       }
-      if ("wakeOverrideUntil" in data) {
+      if (actor.sleeping) {
+        actor.wakeOverrideUntil = null;
+      } else if ("wakeOverrideUntil" in data) {
         actor.wakeOverrideUntil = Number.isFinite(data.wakeOverrideUntil) ? data.wakeOverrideUntil : null;
       }
     }
@@ -5540,9 +5550,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     actor.priority = data.priority || actor.priority;
     actor.urgent = isRealTaskUrgent({ ...data, activity: nextActivity, priority: actor.priority }, actor.task, actor.priority);
 
-    const nextResting = !isResident && !actor.sleeping &&
+    const nextResting = !isResident &&
       (nextRestState === "nap" || nextRestState === "sleep" || nextActivity === "nap" || nextActivity === "sleep");
-    const justWokeUp = !isResident && prevResting && !nextResting && !actor.sleeping;
+    const justWokeUp = !isResident && prevResting && !nextResting;
 
     const hasBackendChange =
       fromIntent ||
@@ -5557,6 +5567,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       actor.priority === "task_running" ||
       actor.priority === "task_attention" ||
       actor.priority === "talking_to_player" ||
+      actor.priority === "sleeping" ||
       actor.priority === "scheduled_rest" ||
       actor.priority === "encounter" ||
       actor.priority === "board_watch" ||
@@ -8508,7 +8519,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     // Overhead status badges & floating `Zzz` for overflow seated resting Bots
     const bob = reducedMotion ? 0 : Math.round(Math.sin(nowMs * 0.0055 + a.seed) * 1.3);
-    if (a.sleeping) {
+    if (overflowResting && !a.urgent) {
+      drawFloatingPixelZzz(cx + 3, drawY + 2, a.seed, nowMs, a.restState === "sleep" || a.sleeping);
+    } else if (a.sleeping) {
       const mx = cx + 5;
       const my = drawY + 2 + bob;
       wctx.fillStyle = ink;
@@ -8519,8 +8532,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillRect(mx + 1, my + 1, 3, 3);
       wctx.fillStyle = "#1e294b";
       wctx.fillRect(mx + 3, my + 1, 2, 2);
-    } else if (overflowResting && !a.urgent) {
-      drawFloatingPixelZzz(cx + 3, drawY + 2, a.seed, nowMs, a.restState === "sleep");
     } else if (a.urgent) {
       const bx = cx - 4;
       const by = drawY - 10 + bob;
@@ -8650,7 +8661,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const br = layout.bedroom;
     if (br) {
       for (const a of actors.values()) {
-        if (a.kind !== "employee" || a.sleeping) continue;
+        if (a.kind !== "employee") continue;
         if (isActorResting(a) && (a.zone === "bedroom" || a.bedId)) {
           frameBedroomRestingCount++;
         }
@@ -9751,10 +9762,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         : camera.worldToScreen(bestActor.x, bestActor.y - 30);
       const baseLabel = bestActor.task?.title
         ? bestActor.task.title.slice(0, 14)
-        : (NPC_ACTIVITY_LABELS[bestActor.activity] ||
-            (bestActor.restState === "sleep" ? "正在卧室安睡" : bestActor.restState === "nap" ? "正在午休小憩" : "") ||
-            OFFICE_ZONE_LABELS[bestActor.zone] ||
-            "");
+        : (!bestBed && bestActor.activity === "sleep" && bestActor.zone !== "bedroom"
+            ? "正在休息区安睡"
+            : (NPC_ACTIVITY_LABELS[bestActor.activity] ||
+                (bestActor.restState === "sleep" ? "正在卧室安睡" : bestActor.restState === "nap" ? "正在午休小憩" : "") ||
+                OFFICE_ZONE_LABELS[bestActor.zone] ||
+                ""));
       const actLabel = bestBed && !bestActor.task?.title
         ? `${baseLabel || "正在休息"} · ${bestBed.label || bestBed.id}`
         : baseLabel;

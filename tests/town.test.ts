@@ -25,6 +25,7 @@ import { Redactor, sleep } from "../server/core/util";
 import { ensureSoul, initEmployeeSoul, observeTaskOutcome } from "../server/core/soul";
 import { beijingTimestamp } from "../shared/time";
 import { generateOfficeLayout } from "../shared/office-layout";
+import { createOfficeEngine25D } from "../web/src/office-engine-25d.js";
 import { TOWN_RESIDENT_BY_ID, pickResidentLine } from "../shared/town-residents";
 import {
   DEFAULT_VIVIDNESS_TIER,
@@ -83,6 +84,7 @@ import {
   TownSimulation,
   WEATHER_MAX_INTERVAL_MS,
   WEATHER_MIN_INTERVAL_MS,
+  assignRestSlots,
   computeNextAmbientWeather,
   enforceLateNightAwakeGuardrail,
   nextWeatherIntervalMs,
@@ -222,8 +224,11 @@ test("cozy pre-bedtime late-night awake guardrail caps casual autonomous nap rat
     assert.equal(awakeNpcs.length, 8);
     assert(nappingCount <= 2, `expected <= 25% (<=2/8) casual napping at 22:00 when viewer online, got ${nappingCount}`);
     const manualSleeper = snap.npcs.find((n) => n.employeeId === sleepingId);
-    assert.equal(manualSleeper?.activity, "sleeping_mode", "manual sleeping mode must stay untouched");
-    assert.equal(manualSleeper?.restState, "none", "manual sleeping mode must stay distinct from scheduled restState");
+    assert.equal(manualSleeper?.priority, "sleeping", "sleeping bot keeps hard sleeping priority");
+    assert.equal(manualSleeper?.zone, "bedroom", "sleeping bot goes directly to bedroom");
+    assert.equal(manualSleeper?.activity, "sleep", "sleeping bot directly sleeps in bed");
+    assert.equal(manualSleeper?.restState, "sleep", "sleeping bot exposes restState='sleep' for bed rendering");
+    assert.ok(manualSleeper?.bedId && /^bed_[1-4]$/.test(manualSleeper.bedId), "sleeping bot claims a bedroom bed");
 
     // Pure check: 3 awake NPCs -> 0 napping (floor(0.75) = 0 <= 25%); offline viewer -> guardrail skipped
     const mkWorld = (id: string, energy: number): NpcWorldState => ({
@@ -345,7 +350,8 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
     });
     await engine.town.updateSettings(u1, group.id, { vividness: "vivid" });
 
-    // 2) Normal work hours (10:00 CST): all 7 idle bots awake, restState="none", zero beds claimed
+    // 2) Normal work hours (10:00 CST): all 7 idle bots awake, restState="none", zero beds claimed;
+    //    sleeping bot goes directly into a bedroom bed even during daytime!
     const snapWork = await engine.town.getSnapshot(u1, group.id);
     assert.equal(snapWork.town.scheduledRest, "none");
     for (const id of empIds) {
@@ -354,8 +360,14 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
       assert.equal(n.restState, "none");
       assert.equal(n.bedId, undefined);
     }
+    const workManual = snapWork.npcs.find((x) => x.employeeId === manualSleepId)!;
+    assert.equal(workManual.priority, "sleeping");
+    assert.equal(workManual.zone, "bedroom");
+    assert.equal(workManual.activity, "sleep");
+    assert.equal(workManual.restState, "sleep");
+    assert.ok(workManual.bedId && /^bed_[1-4]$/.test(workManual.bedId), "sleeping bot claims a bedroom bed during daytime");
 
-    // 3) Noon nap (12:15 CST): 7 idle bots nap — 4 on unique bedroom beds, 3 overflow to lounge sofa/rest slots!
+    // 3) Noon nap (12:15 CST): sleeping bot keeps top-priority bed (1 bed), 7 idle bots nap — 3 take remaining beds, 4 overflow to lounge/residence!
     fakeNow = beijingTimestamp(2026, 11, 6, 12, 15);
     const snapNoon = await engine.town.getSnapshot(u1, group.id);
     assert.equal(snapNoon.town.scheduledRest, "nap");
@@ -365,25 +377,25 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
       assert.equal(n.activity, "nap");
       assert.equal(n.restState, "nap");
     }
-    const noonBedHolders = noonIdle.filter((n) => n.bedId);
+    const nManual = snapNoon.npcs.find((x) => x.employeeId === manualSleepId)!;
+    const noonBedHolders = [...noonIdle, nManual].filter((n) => n.bedId);
     const noonOverflow = noonIdle.filter((n) => !n.bedId);
-    assert.equal(noonBedHolders.length, 4, "exactly 4 idle bots should claim the 4 bedroom beds");
+    assert.equal(noonBedHolders.length, 4, "all 4 bedroom beds should be claimed (1 sleeping bot + 3 casual nappers)");
     assert.equal(new Set(noonBedHolders.map((n) => n.bedId)).size, 4, "all 4 bedIds must be strictly unique");
     for (const bh of noonBedHolders) {
       assert.equal(bh.zone, "bedroom");
       assert.equal(bh.slotId, `bedroom_${bh.bedId}`);
     }
-    assert.equal(noonOverflow.length, 3, "excess 3 idle bots should overflow onto lounge/residence slots");
-    assert.equal(new Set(noonOverflow.map((n) => n.slotId)).size, 3, "overflow rest slots must be distinct");
+    assert.equal(noonOverflow.length, 4, "excess 4 idle bots should overflow onto lounge/residence slots");
+    assert.equal(new Set(noonOverflow.map((n) => n.slotId)).size, 4, "overflow rest slots must be distinct");
     for (const ov of noonOverflow) {
       assert.ok(ov.zone === "residence" || ov.zone === "plaza", `overflow zone must be residence/plaza, got ${ov.zone}`);
     }
 
-    // Busy bots NEVER nap; manual sleeping bot stays sleeping_mode & never steals a bed!
+    // Busy bots NEVER nap; sleeping bot stays in bedroom bed with hard sleeping priority!
     const nRun = snapNoon.npcs.find((x) => x.employeeId === busyRunId)!;
     const nWait = snapNoon.npcs.find((x) => x.employeeId === busyWaitId)!;
     const nQueue = snapNoon.npcs.find((x) => x.employeeId === busyQueueId)!;
-    const nManual = snapNoon.npcs.find((x) => x.employeeId === manualSleepId)!;
     assert.equal(nRun.priority, "task_running");
     assert.equal(nRun.restState, "none");
     assert.equal(nRun.bedId, undefined);
@@ -392,9 +404,10 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
     assert.equal(nQueue.priority, "task_running");
     assert.equal(nQueue.restState, "none");
     assert.equal(nManual.priority, "sleeping");
-    assert.equal(nManual.activity, "sleeping_mode");
-    assert.equal(nManual.restState, "none");
-    assert.equal(nManual.bedId, undefined);
+    assert.equal(nManual.zone, "bedroom");
+    assert.equal(nManual.activity, "sleep");
+    assert.equal(nManual.restState, "sleep");
+    assert.equal(nManual.bedId, workManual.bedId, "sleeping bot keeps its bed sticky across noon nap");
 
     // Sticky bed assignment on subsequent tick (no shuffling!) + 0 LLM drama tokens while resting
     const bedMapBefore = new Map(noonBedHolders.map((n) => [n.employeeId, n.bedId]));
@@ -455,8 +468,10 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
     const snapNight = await engine.town.getSnapshot(u1, group.id);
     assert.equal(snapNight.town.scheduledRest, "sleep");
     const nightIdle = empIds.map((id) => snapNight.npcs.find((x) => x.employeeId === id)!);
+    const nightManual = snapNight.npcs.find((x) => x.employeeId === manualSleepId)!;
     assert.equal(nightIdle.filter((n) => n.activity === "sleep" && n.restState === "sleep").length, 7);
-    assert.equal(new Set(nightIdle.filter((n) => n.bedId).map((n) => n.bedId)).size, 4);
+    assert.equal(new Set([...nightIdle, nightManual].filter((n) => n.bedId).map((n) => n.bedId)).size, 4);
+    assert.ok(nightManual.bedId && /^bed_[1-4]$/.test(nightManual.bedId));
     assert.equal(snapNight.npcs.find((x) => x.employeeId === busyRunId)?.priority, "task_running");
 
     // Still 0 LLM drama calls at night while idle bots sleep!
@@ -505,11 +520,13 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
     assert.equal(maxWake.alreadyAwake, true);
     assert.equal(maxWake.wakeOverrideUntil, fakeNow + MAX_WAKE_OVERRIDE_MS);
 
-    // Manual sleeping employee is NOT mutated by wakeNpc
+    // Manual sleeping employee is NOT mutated by wakeNpc and stays tucked in bed
     const manualWake = await engine.town.wakeNpc(u1, group.id, manualSleepId);
     assert.equal(manualWake.ok, true);
     assert.equal(manualWake.woken, false);
     assert.equal(manualWake.manualSleeping, true);
+    assert.equal(manualWake.restState, "sleep");
+    assert.ok(manualWake.bedId && /^bed_[1-4]$/.test(manualWake.bedId));
     assert.equal((await wManual.profile()).sleeping, true);
 
     // Freed beds are picked up on next tick by waiting overflow bots (keeping 4 beds full & unique)
@@ -519,7 +536,12 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
     const stillSleeping = empIds
       .filter((id) => id !== holderA.employeeId && id !== holderB.employeeId)
       .map((id) => afterWakeSnap.npcs.find((x) => x.employeeId === id)!);
-    assert.equal(stillSleeping.filter((n) => n.bedId).length, 4, "overflow bots move into the freed beds");
+    const afterWakeManual = afterWakeSnap.npcs.find((x) => x.employeeId === manualSleepId)!;
+    assert.equal(
+      [...stillSleeping, afterWakeManual].filter((n) => n.bedId).length,
+      4,
+      "overflow bots move into the freed beds while sleeping bot retains its bed",
+    );
 
     // 7) Auto-wake on new task start (observeEmployeeChanged)
     const sleeperForTask = stillSleeping.find((n) => n.bedId)!;
@@ -587,7 +609,7 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
     assert.ok(allWake.wokenIds.length >= 1);
     assert.deepEqual(allWake.skippedManualSleepingIds, [manualSleepId]);
 
-    // 13) Morning wake-up at 07:30 CST
+    // 13) Morning wake-up at 07:30 CST (casual night sleepers wake; profile.sleeping bot stays tucked in bed!)
     fakeNow = beijingTimestamp(2026, 11, 7, 7, 30);
     const snapMorning = await engine.town.getSnapshot(u1, group.id);
     assert.equal(snapMorning.town.scheduledRest, "none");
@@ -597,6 +619,11 @@ test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30),
       assert.equal(n.restState, "none");
       assert.equal(n.bedId, undefined);
     }
+    const morningManual = snapMorning.npcs.find((x) => x.employeeId === manualSleepId)!;
+    assert.equal(morningManual.priority, "sleeping");
+    assert.equal(morningManual.zone, "bedroom");
+    assert.equal(morningManual.restState, "sleep");
+    assert.ok(morningManual.bedId && /^bed_[1-4]$/.test(morningManual.bedId));
   } finally {
     await close();
   }
@@ -806,15 +833,17 @@ test("hard task preemption (sleeping > attention > running > talking_to_player) 
     assert.equal(wA?.zone, "plaza");
     assert.equal(wA?.activity, "alert_help");
 
-    // 3) Manual sleeping beats everything -> residence / sleeping_mode (distinct from nap)
+    // 3) Employee sleeping beats everything -> bedroom / sleep with assigned bed (hard-preempts tasks)
     await workerA.update((st) => {
       st.sleeping = true;
     });
     await engine.town.tickGroup(group.id, fakeNow + 2000);
     wA = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empA}`);
     assert.equal(wA?.priority, "sleeping");
-    assert.equal(wA?.zone, "residence");
-    assert.equal(wA?.activity, "sleeping_mode");
+    assert.equal(wA?.zone, "bedroom");
+    assert.equal(wA?.activity, "sleep");
+    assert.equal(wA?.restState, "sleep");
+    assert.ok(wA?.bedId && /^bed_[1-4]$/.test(wA.bedId));
 
     // 4) Private chat lock (`talking_to_player`) + zero-token Chat->World intent detector
     await engine.town.observePrivateChatStart(empB, fakeNow + 3000);
@@ -2828,4 +2857,424 @@ test("getSnapshot returns immediately without awaiting slow/hanging chronicle LL
   } finally {
     await close();
   }
+});
+
+test("in-group direct-to-bed sleeping: top bed priority over casual nappers, >4 sofa overflow, hard-sleep protections, paused observeEmployeeChanged npc_intent & sleep metadata", async () => {
+  // 1) Pure assignRestSlots priority & >4 overflow verification
+  const nowNoon = beijingTimestamp(2026, 11, 8, 12, 15);
+  const mkRestWorld = (id: string, prio: "sleeping" | "scheduled_rest", bedId?: string): NpcWorldState => ({
+    version: 1,
+    groupId: "g_sleep_prio",
+    employeeId: id,
+    zone: "bedroom",
+    slotId: bedId ? `bedroom_${bedId}` : "bedroom_bed_1",
+    activity: prio === "sleeping" ? "sleep" : "nap",
+    priority: prio,
+    restState: prio === "sleeping" ? "sleep" : "nap",
+    bedId,
+    needs: { energy: 50, social: 50, focus: 50, curiosity: 50 },
+    stateVersion: 1,
+    lastMovedAt: nowNoon,
+    lastEncounterAt: 0,
+    lastBubbleAt: 0,
+    updatedAt: nowNoon,
+  });
+
+  // 4 casual nappers already hold bed_1..bed_4; a 5th bot enters sleeping=true -> preempts a bed!
+  const casualEntries = [1, 2, 3, 4].map((i) => ({
+    employeeId: `nap_${i}`,
+    sleeping: false,
+    world: mkRestWorld(`nap_${i}`, "scheduled_rest", `bed_${i}`),
+  }));
+  const newSleeper = {
+    employeeId: "hib_1",
+    sleeping: true,
+    world: mkRestWorld("hib_1", "sleeping"),
+  };
+  assignRestSlots([...casualEntries, newSleeper], { now: nowNoon });
+  assert.equal(newSleeper.world.zone, "bedroom");
+  assert.equal(newSleeper.world.restState, "sleep");
+  assert.equal(newSleeper.world.activity, "sleep");
+  assert.ok(newSleeper.world.bedId && /^bed_[1-4]$/.test(newSleeper.world.bedId), "sleeping bot must preempt a bed ahead of casual nappers");
+  const bumpedCasuals = casualEntries.filter((c) => !c.world.bedId);
+  assert.equal(bumpedCasuals.length, 1, "exactly 1 casual napper should overflow to lounge sofa");
+  assert.equal(bumpedCasuals[0].world.zone, "residence");
+  assert.ok(bumpedCasuals[0].world.slotId?.startsWith("residence_sleep_"));
+  assert.equal(new Set([...casualEntries, newSleeper].filter((e) => e.world.bedId).map((e) => e.world.bedId)).size, 4);
+
+  // 6 simultaneous sleeping bots -> 4 claim bed_1..bed_4 in bedroom, 2 overflow cleanly to residence_sleep_1..4 with restState="sleep"!
+  const sixSleepers = [1, 2, 3, 4, 5, 6].map((i) => ({
+    employeeId: `slp_${i}`,
+    sleeping: true,
+    world: mkRestWorld(`slp_${i}`, "sleeping"),
+  }));
+  assignRestSlots(sixSleepers, { now: nowNoon });
+  const inBeds = sixSleepers.filter((s) => s.world.bedId);
+  const onSofas = sixSleepers.filter((s) => !s.world.bedId);
+  assert.equal(inBeds.length, 4);
+  assert.equal(new Set(inBeds.map((s) => s.world.bedId)).size, 4);
+  for (const s of inBeds) {
+    assert.equal(s.world.zone, "bedroom");
+    assert.equal(s.world.activity, "sleep");
+    assert.equal(s.world.restState, "sleep");
+    assert.equal(s.world.slotId, `bedroom_${s.world.bedId}`);
+  }
+  assert.equal(onSofas.length, 2);
+  assert.equal(new Set(onSofas.map((s) => s.world.slotId)).size, 2);
+  for (const s of onSofas) {
+    assert.equal(s.world.zone, "residence");
+    assert.equal(s.world.activity, "sleep");
+    assert.equal(s.world.restState, "sleep");
+    assert.ok(/^residence_sleep_[1-4]$/.test(s.world.slotId || ""), `expected residence_sleep_1..4, got ${s.world.slotId}`);
+  }
+
+  // 2) Full TownSimulation integration: paused observeEmployeeChanged, sleep metadata, hard-sleep protections & wake-out-of-bed
+  let fakeNow = beijingTimestamp(2026, 11, 8, 14, 0); // 14:00 CST (normal daytime work hours)
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
+  try {
+    const empIds: string[] = [];
+    for (let i = 0; i < 6; i++) empIds.push(await makeEmp(`安睡员${i + 1}`, "u1"));
+    const group = await engine.groups.create(u1, { name: "直接去睡觉测试群", employees: empIds });
+
+    // Confirm group viewport is PAUSED (no active viewers reported yet!)
+    assert.equal(engine.town.isGroupPaused(group.id, fakeNow), true);
+
+    const events: any[] = [];
+    engine.events.on("event", (ev) => events.push(ev));
+
+    // Flip empIds[0] to sleeping=true with schedule metadata while group viewport is PAUSED -> MUST still emit npc_intent straight into bed!
+    const emp0 = await engine.employee.for(empIds[0]);
+    await emp0.update((st) => {
+      st.sleeping = true;
+      (st as any).sleepSource = "schedule";
+      (st as any).sleepSchedule = { enabled: true, start: "23:00", end: "08:00" };
+    });
+    await engine.town.observeEmployeeChanged(empIds[0], fakeNow);
+
+    const sleepIntentEv = events.find(
+      (e) =>
+        e.type === "npc_intent" &&
+        e.data?.groupId === group.id &&
+        e.data?.intents?.some((it: any) => it.employeeId === empIds[0]),
+    );
+    assert.ok(sleepIntentEv, "observeEmployeeChanged must emit npc_intent even when group viewport is paused");
+    const sleepIntent = sleepIntentEv.data.intents.find((it: any) => it.employeeId === empIds[0]);
+    assert.equal(sleepIntent.sleeping, true);
+    assert.equal(sleepIntent.priority, "sleeping");
+    assert.equal(sleepIntent.zone, "bedroom");
+    assert.equal(sleepIntent.activity, "sleep");
+    assert.equal(sleepIntent.restState, "sleep");
+    assert.ok(sleepIntent.bedId && /^bed_[1-4]$/.test(sleepIntent.bedId));
+
+    // Hard-sleep protections remain 100% intact:
+    // - non-owner & owner wakeNpc refuse to wake profile.sleeping bot
+    const wakeSingle = await engine.town.wakeNpc(u1, group.id, empIds[0]);
+    assert.equal(wakeSingle.woken, false);
+    assert.equal(wakeSingle.manualSleeping, true);
+    assert.equal(wakeSingle.restState, "sleep");
+    assert.equal(wakeSingle.bedId, sleepIntent.bedId);
+    // - wakeAllNpcs skips profile.sleeping bot
+    const wakeAll = await engine.town.wakeAllNpcs(u1, group.id);
+    assert.deepEqual(wakeAll.skippedManualSleepingIds, [empIds[0]]);
+    // - observeGroupMemberTurn (autoWakeEmployeeInGroup) refuses to wake sleeping bot
+    engine.town.observeGroupMemberTurn(group.id, 1001, empIds[0]);
+    await sleep(25);
+    let w0 = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empIds[0]}`);
+    assert.equal(w0?.priority, "sleeping");
+    assert.equal(w0?.bedId, sleepIntent.bedId);
+    // - observePrivateChatStart refuses to pull sleeping bot out of bed
+    await engine.town.observePrivateChatStart(empIds[0], fakeNow + 1000);
+    w0 = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empIds[0]}`);
+    assert.equal(w0?.priority, "sleeping");
+    assert.equal(w0?.zone, "bedroom");
+    assert.equal(w0?.bedId, sleepIntent.bedId);
+
+    // Put all 6 bots to sleep -> snapshot & dossier show 4 in bedroom beds + 2 on residence sofas + sleep metadata copied!
+    for (let i = 1; i < empIds.length; i++) {
+      const h = await engine.employee.for(empIds[i]);
+      await h.update((st) => {
+        st.sleeping = true;
+        (st as any).sleepSource = "manual";
+      });
+    }
+    const snapAllSleep = await engine.town.getSnapshot(u1, group.id);
+    const snapInBeds = snapAllSleep.npcs.filter((n) => n.bedId);
+    const snapOverflow = snapAllSleep.npcs.filter((n) => !n.bedId);
+    assert.equal(snapInBeds.length, 4);
+    assert.equal(new Set(snapInBeds.map((n) => n.bedId)).size, 4);
+    assert.equal(snapOverflow.length, 2);
+    for (const n of snapOverflow) {
+      assert.equal(n.sleeping, true);
+      assert.equal(n.priority, "sleeping");
+      assert.equal(n.zone, "residence");
+      assert.equal(n.activity, "sleep");
+      assert.equal(n.restState, "sleep");
+      assert.ok(/^residence_sleep_[1-4]$/.test(n.slotId || ""));
+    }
+    const snap0 = snapAllSleep.npcs.find((n) => n.employeeId === empIds[0])!;
+    assert.equal(snap0.sleepSource, "schedule");
+    assert.deepEqual(snap0.sleepSchedule, { enabled: true, start: "23:00", end: "08:00" });
+
+    // Dossier copies sleep metadata, exposes bedId + restState="sleep", and uses cozy bedroom vs sofa copy
+    const dossierBed = await engine.town.getNpcDossier(u1, group.id, empIds[0]);
+    assert.equal(dossierBed.sleeping, true);
+    assert.equal(dossierBed.restState, "sleep");
+    assert.equal(dossierBed.bedId, snap0.bedId);
+    assert.equal(dossierBed.sleepSource, "schedule");
+    assert.deepEqual(dossierBed.sleepSchedule, { enabled: true, start: "23:00", end: "08:00" });
+    assert.equal(dossierBed.activityLabel, "正在卧室安睡中");
+
+    const dossierSofa = await engine.town.getNpcDossier(u1, group.id, snapOverflow[0].employeeId);
+    assert.equal(dossierSofa.sleeping, true);
+    assert.equal(dossierSofa.zone, "residence");
+    assert.equal(dossierSofa.restState, "sleep");
+    assert.equal(dossierSofa.bedId, undefined);
+    assert.equal(dossierSofa.activityLabel, "正在安睡中");
+
+    // Flip empIds[0] awake (sleeping: true -> false) DURING night rest window (23:30) while paused ->
+    // MUST emit npc_intent waking them OUT of bed (not stuck in scheduled_rest!) and promote an overflow sleeper into the freed bed!
+    fakeNow = beijingTimestamp(2026, 11, 8, 23, 30);
+    engine.town.reportViewport(u1.id, group.id, { hidden: true, mode: "town" });
+    assert.equal(engine.town.isGroupPaused(group.id, fakeNow), true);
+    const wakeUntilTs = beijingTimestamp(2026, 11, 9, 8, 0);
+    await emp0.update((st) => {
+      st.sleeping = false;
+      (st as any).sleepSource = undefined;
+      (st as any).sleepWakeUntil = wakeUntilTs;
+    });
+    events.length = 0;
+    await engine.town.observeEmployeeChanged(empIds[0], fakeNow);
+
+    const wakeIntentEv = events.find(
+      (e) =>
+        e.type === "npc_intent" &&
+        e.data?.groupId === group.id &&
+        e.data?.intents?.some((it: any) => it.employeeId === empIds[0]),
+    );
+    assert.ok(wakeIntentEv, "waking from sleep must emit npc_intent even when viewport is paused");
+    const wakeIntent = wakeIntentEv.data.intents.find((it: any) => it.employeeId === empIds[0]);
+    assert.equal(wakeIntent.sleeping, false);
+    assert.notEqual(wakeIntent.priority, "sleeping");
+    assert.notEqual(wakeIntent.zone, "bedroom");
+    assert.equal(wakeIntent.restState, "none");
+    assert.equal(wakeIntent.bedId, null);
+    assert.ok((wakeIntent.wakeOverrideUntil || 0) >= wakeUntilTs, "one-click wake override should keep bot out of bed through night window");
+
+    // Snapshot after wake keeps empIds[0] awake with sleepWakeUntil intact while 4 of remaining 5 sleepers hold all 4 beds!
+    const snapAfterWake = await engine.town.getSnapshot(u1, group.id);
+    const woken0 = snapAfterWake.npcs.find((n) => n.employeeId === empIds[0])!;
+    assert.equal(woken0.sleeping, false);
+    assert.equal(woken0.restState, "none");
+    assert.equal(woken0.bedId, undefined);
+    assert.equal(woken0.sleepWakeUntil, wakeUntilTs);
+    assert.equal(snapAfterWake.npcs.filter((n) => n.bedId).length, 4, "freed bed is claimed by an overflow sleeper");
+  } finally {
+    await close();
+  }
+});
+
+test("2.5D & Pixel engines + GroupPixelTown render sleeping bots tucked in bedroom beds with Zzz and smoothly walk them out on wake", () => {
+  const layout = generateOfficeLayout("sleep-bed-25d-test", 0, 6);
+  let shadowBlurSets = 0;
+  let gradientCalls = 0;
+  const noop = () => {};
+  const ctx: any = {
+    fillStyle: "#000",
+    strokeStyle: "#000",
+    lineWidth: 1,
+    lineCap: "butt",
+    lineJoin: "miter",
+    globalAlpha: 1,
+    font: "12px sans-serif",
+    textAlign: "left",
+    textBaseline: "alphabetic",
+    imageSmoothingEnabled: true,
+    save: noop,
+    restore: noop,
+    scale: noop,
+    translate: noop,
+    rotate: noop,
+    setTransform: noop,
+    transform: noop,
+    beginPath: noop,
+    closePath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    quadraticCurveTo: noop,
+    bezierCurveTo: noop,
+    arc: noop,
+    ellipse: noop,
+    rect: noop,
+    roundRect: noop,
+    clip: noop,
+    fill: noop,
+    stroke: noop,
+    fillRect: noop,
+    strokeRect: noop,
+    clearRect: noop,
+    fillText: noop,
+    strokeText: noop,
+    drawImage: noop,
+    setLineDash: noop,
+    measureText: (t: string) => ({ width: String(t || "").length * 6 }),
+    createPattern: () => null,
+    createLinearGradient: () => {
+      gradientCalls++;
+      return { addColorStop: noop };
+    },
+    createRadialGradient: () => {
+      gradientCalls++;
+      return { addColorStop: noop };
+    },
+  };
+  Object.defineProperty(ctx, "shadowBlur", {
+    get: () => 0,
+    set: (v: number) => {
+      if (v && v > 0) shadowBlurSets++;
+    },
+  });
+
+  const mockCanvas: any = {
+    width: 1200,
+    height: 700,
+    style: { width: "", height: "", cursor: "default" },
+    getContext: () => ctx,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1200, height: 700 }),
+    addEventListener: noop,
+    removeEventListener: noop,
+    setPointerCapture: noop,
+    hasPointerCapture: () => false,
+    releasePointerCapture: noop,
+  };
+
+  const rafHolder: { cb: ((t: number) => void) | null } = { cb: null };
+  const origRaf = (globalThis as any).requestAnimationFrame;
+  const origCancelRaf = (globalThis as any).cancelAnimationFrame;
+  (globalThis as any).requestAnimationFrame = (cb: (t: number) => void) => {
+    rafHolder.cb = cb;
+    return 1;
+  };
+  (globalThis as any).cancelAnimationFrame = () => {
+    rafHolder.cb = null;
+  };
+
+  try {
+    let lastHover: any = null;
+    const engine = createOfficeEngine25D(mockCanvas, { layout, showResidents: false });
+    engine.setCallbacks({
+      onHoverChange(h: any) {
+        lastHover = h;
+      },
+    });
+
+    engine.applySnapshot({
+      groupId: "sleep-bed-25d-test",
+      town: { layoutSeed: 0, townHour: 15, weather: "sun", residentMode: "off" },
+      npcs: [
+        {
+          employeeId: "emp-bed-sleeper",
+          name: "床睡bot",
+          avatar: "pixel:coder:blue",
+          sleeping: true,
+          zone: "bedroom",
+          slotId: "bedroom_bed_1",
+          activity: "sleep",
+          priority: "sleeping",
+          restState: "sleep",
+          bedId: "bed_1",
+          stateVersion: 1,
+        },
+        {
+          employeeId: "emp-sofa-sleeper",
+          name: "沙发睡bot",
+          avatar: "pixel:designer:amber",
+          sleeping: true,
+          zone: "residence",
+          slotId: "residence_sleep_1",
+          activity: "sleep",
+          priority: "sleeping",
+          restState: "sleep",
+          stateVersion: 1,
+        },
+      ],
+    });
+
+    let simMs = 5000;
+    if (rafHolder.cb) rafHolder.cb(simMs);
+
+    // 1) Bed sleeper retains sleeping=true, restState="sleep", bedId="bed_1" and renders tucked in bed_1
+    engine.setHoveredNpc("emp-bed-sleeper");
+    assert.ok(lastHover && Number.isFinite(lastHover.clientX) && Number.isFinite(lastHover.clientY));
+    const bedPick = engine.pickAt(lastHover.clientX, lastHover.clientY);
+    assert.ok(bedPick && bedPick.id === "emp-bed-sleeper");
+    assert.equal(bedPick.data.sleeping, true);
+    assert.equal(bedPick.data.restState, "sleep");
+    assert.equal(bedPick.data.bedId, "bed_1");
+    assert.equal(bedPick.data.zone, "bedroom");
+    assert.match(String(bedPick.subtitle || ""), /1号床 · 安睡中/);
+
+    // 2) Overflow sofa sleeper retains sleeping=true, restState="sleep", bedId=null in residence
+    engine.setHoveredNpc("emp-sofa-sleeper");
+    const sofaPick = engine.pickAt(lastHover.clientX, lastHover.clientY);
+    assert.ok(sofaPick && sofaPick.id === "emp-sofa-sleeper");
+    assert.equal(sofaPick.data.sleeping, true);
+    assert.equal(sofaPick.data.restState, "sleep");
+    assert.equal(sofaPick.data.bedId, null);
+    assert.equal(sofaPick.data.zone, "residence");
+    assert.equal(sofaPick.subtitle, "正在休息区安睡");
+
+    // 3) Wake transition (sleeping: true -> false via npc_intent) smoothly triggers exit-from-bed walk without freezing!
+    const prevX = bedPick.data.x;
+    const prevY = bedPick.data.y;
+    engine.applyEvent({
+      type: "npc_intent",
+      data: {
+        groupId: "sleep-bed-25d-test",
+        townHour: 15,
+        townDay: 1,
+        dayPhase: "day",
+        weather: "sun",
+        intents: [
+          {
+            employeeId: "emp-bed-sleeper",
+            sleeping: false,
+            zone: "workshop",
+            slotId: "workshop_desk_1",
+            activity: "work_desk",
+            priority: "autonomous",
+            restState: "none",
+            bedId: null,
+            stateVersion: 2,
+          },
+        ],
+      },
+    });
+    assert.equal(bedPick.data.sleeping, false);
+    assert.equal(bedPick.data.restState, "none");
+    assert.equal(bedPick.data.bedId, null);
+    assert.ok(bedPick.data.wakeBounceTimer > 0, "waking from bed should trigger smooth wake bounce");
+    assert.equal(bedPick.data.moving, true, "woken bot should smoothly start walking out of bedroom toward workshop");
+    assert.ok(Math.hypot(bedPick.data.x - prevX, bedPick.data.y - prevY) < 32, "waking from bed must not teleport across the map");
+
+    // Step a few frames and ensure zero shadowBlur and zero per-frame gradients
+    for (let f = 0; f < 6; f++) {
+      simMs += 16;
+      if (rafHolder.cb) rafHolder.cb(simMs);
+    }
+    assert.equal(shadowBlurSets, 0, "2.5D engine must keep zero shadowBlur");
+    assert.equal(gradientCalls, 0, "2.5D engine must keep zero per-frame gradients");
+    engine.destroy();
+  } finally {
+    (globalThis as any).requestAnimationFrame = origRaf;
+    (globalThis as any).cancelAnimationFrame = origCancelRaf;
+  }
+
+  // Static contract check for Pixel engine & GroupPixelTown.vue direct-to-bed behavior
+  const pixelSrc = readFileSync("web/src/office-engine-pixel.js", "utf8");
+  assert.doesNotMatch(pixelSrc, /if \(a\.kind !== "employee" \|\| a\.sleeping\) continue;/, "pixel bed loop must include sleeping employees");
+  assert.doesNotMatch(pixelSrc, /if \(isResident \|\| actor\.sleeping\)\s*\{\s*nextRestState = "none";/, "pixel upsertActor must preserve restState & bedId for sleeping employees");
+
+  const townVueSrc = readFileSync("web/src/GroupPixelTown.vue", "utf8");
+  assert.match(townVueSrc, /intent\.sleeping !== undefined/, "GroupPixelTown mergeNpcIntents must sync intent.sleeping");
+  assert.match(townVueSrc, /zone:\s*isSleeping \? "bedroom" : "plaza"/, "GroupPixelTown sleeping fallback must default to bedroom");
 });

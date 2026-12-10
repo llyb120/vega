@@ -346,6 +346,7 @@ const employee = ref({
   employeeScheduleEditTaskId = ref(""),
   employeeSaving = ref(false),
   employeeSleepSaving = ref(false),
+  employeeSleepScheduleSaving = ref(false),
   employeeDeleting = ref(false), employeeResetting = ref(""),
   workRailOpen = ref(false),
   employeeMenu = ref(null),
@@ -1748,6 +1749,15 @@ function handleEvent(event) {
       if (employeeSession.value) employeeSessionVersion.value++;
       if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
     }
+    const sleepPatch = {};
+    if (typeof event.data?.sleeping === "boolean") sleepPatch.sleeping = event.data.sleeping;
+    if (event.data && "sleepSchedule" in event.data) sleepPatch.sleepSchedule = event.data.sleepSchedule;
+    if (event.data && "sleepSource" in event.data) sleepPatch.sleepSource = event.data.sleepSource;
+    if (event.data && "sleepWakeUntil" in event.data) sleepPatch.sleepWakeUntil = event.data.sleepWakeUntil;
+    const hasSleepPatch = Object.keys(sleepPatch).length > 0;
+    if (forCurrent && hasSleepPatch && employee.value?.id && (!event.data?.employeeId || employee.value.id === event.data.employeeId)) {
+      Object.assign(employee.value, sleepPatch);
+    }
     let patchedSidebar = false;
     if (typeof event.data?.activeTasks === "number" && event.data?.employeeId) {
       // Keep the sidebar row live: its count and "working" avatar follow task status without refetching /api/employees.
@@ -1761,7 +1771,7 @@ function handleEvent(event) {
           inProgressTasks: event.data.inProgressTasks ?? entry.inProgressTasks,
           attentionTasks: event.data.attentionTasks ?? entry.attentionTasks,
           waitingTasks: event.data.waitingTasks ?? entry.waitingTasks,
-          ...(typeof event.data.sleeping === "boolean" ? { sleeping: event.data.sleeping } : {}),
+          ...sleepPatch,
         };
         const wrap = typeof shallowReactive === "function" ? shallowReactive : (row) => row;
         const nextList = employees.value.slice();
@@ -1770,6 +1780,15 @@ function handleEvent(event) {
         patchedSidebar = true;
       }
       activeTaskCount.value = employees.value.reduce((count, e) => count + (e.activeTasks || 0), 0);
+    } else if (hasSleepPatch && event.data?.employeeId) {
+      const idx = employees.value.findIndex((e) => e.id === event.data.employeeId);
+      if (idx >= 0) {
+        const wrap = typeof shallowReactive === "function" ? shallowReactive : (row) => row;
+        const nextList = employees.value.slice();
+        nextList[idx] = wrap({ ...employees.value[idx], ...sleepPatch });
+        employees.value = nextList;
+        patchedSidebar = true;
+      }
     }
     if (forCurrent) {
       queueEmployeeRefresh({ skipList: patchedSidebar });
@@ -1957,6 +1976,10 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.execution = data.execution;
       employee.value.avatar = data.avatar;
       employee.value.runtime = data.runtime;
+      employee.value.sleeping = data.sleeping;
+      employee.value.sleepSchedule = data.sleepSchedule;
+      employee.value.sleepSource = data.sleepSource;
+      employee.value.sleepWakeUntil = data.sleepWakeUntil;
     }
     if (typeof employeeFocusedTask !== "undefined" && typeof employeeTaskFocus !== "undefined") {
       const focusedId = employeeTaskFocus.value || employeeFocusedTask.value?.id || "";
@@ -2502,21 +2525,55 @@ async function saveEmployeeSettings(payload) {
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
 }
+function syncEmployeeSleepToList(id) {
+  const idx = employees.value.findIndex((e) => e.id === id);
+  if (idx < 0) return;
+  const nextList = employees.value.slice();
+  nextList[idx] = shallowReactive({
+    ...nextList[idx],
+    sleeping: !!employee.value.sleeping,
+    sleepSchedule: employee.value.sleepSchedule,
+    sleepSource: employee.value.sleepSource,
+    sleepWakeUntil: employee.value.sleepWakeUntil,
+  });
+  employees.value = nextList;
+}
 async function toggleEmployeeSleep(next) {
-  if (employeeSleepSaving.value || employeeDeleting.value || !employee.value.id) return;
+  if (employeeSleepSaving.value || employeeSleepScheduleSaving.value || employeeDeleting.value || !employee.value.id) return;
   const id = employee.value.id;
   employeeSleepSaving.value = true;
   try { await attempt(async () => {
     const ok = await control({ action: "settings", sleeping: !!next }, { forceReplace: true, skipList: true });
     if (ok === false) return;
-    const idx = employees.value.findIndex((e) => e.id === id);
-    if (idx >= 0) {
-      const nextList = employees.value.slice();
-      nextList[idx] = shallowReactive({ ...nextList[idx], sleeping: !!next });
-      employees.value = nextList;
+    syncEmployeeSleepToList(id);
+    if (next) {
+      toast("已开启睡眠模式，所有功能已暂停");
+    } else if (Number(employee.value.sleepWakeUntil) > Date.now()) {
+      toast("已叫醒热心市民，本时段内不再自动休眠");
+    } else {
+      toast("已叫醒热心市民");
     }
-    toast(next ? "已开启睡眠模式，所有功能已暂停" : "已关闭睡眠模式，热心市民已唤醒");
   }); } finally { employeeSleepSaving.value = false; }
+}
+async function saveEmployeeSleepSchedule(sleepSchedule) {
+  if (employeeSleepScheduleSaving.value || employeeSleepSaving.value || employeeDeleting.value || !employee.value.id) return;
+  const id = employee.value.id;
+  const wasSleeping = !!employee.value.sleeping;
+  employeeSleepScheduleSaving.value = true;
+  try { await attempt(async () => {
+    const ok = await control({ action: "settings", sleepSchedule }, { forceReplace: true, skipList: true });
+    if (ok === false) return;
+    syncEmployeeSleepToList(id);
+    if (!wasSleeping && employee.value.sleeping) {
+      toast("已保存睡眠时段，热心市民已自动进入睡眠");
+    } else if (wasSleeping && !employee.value.sleeping) {
+      toast("已保存睡眠时段，热心市民已自动唤醒");
+    } else if (!sleepSchedule?.enabled) {
+      toast("已关闭定时睡眠");
+    } else {
+      toast("已保存睡眠时段");
+    }
+  }); } finally { employeeSleepScheduleSaving.value = false; }
 }
 
 function openPaletteTask({ taskId, employeeId, groupId }) {
@@ -2970,6 +3027,8 @@ const unread = useUnread(
                 :avatar="employee.avatar"
                 :readonly="!canExecute"
                 :sleeping="!!employee.sleeping"
+                :sleep-source="employee.sleepSource"
+                :sleep-schedule="employee.sleepSchedule"
                 :can-manage="!!employee.canManage"
                 :active="view === 'employee' && !creatingEmployee && !employeeSession && employeeTab === 'chat'"
                 :composer="employeeComposers[selectedEmployee]"
@@ -3049,10 +3108,12 @@ const unread = useUnread(
               :api="api"
               :saving="employeeSaving"
               :sleep-saving="employeeSleepSaving"
+              :sleep-schedule-saving="employeeSleepScheduleSaving"
               :deleting="employeeDeleting"
               :resetting="employeeResetting"
               @save="saveEmployeeSettings"
               @toggle-sleep="toggleEmployeeSleep"
+              @save-sleep-schedule="saveEmployeeSleepSchedule"
               @copy="copyModalOpen = true"
               @delete="deleteEmployee"
               @reset="resetEmployee"

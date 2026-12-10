@@ -700,6 +700,14 @@ export type TownBubblePayload = {
   createdAt: number;
 };
 
+export type TownNpcSleepSource = "manual" | "schedule";
+
+export type TownNpcSleepSchedule = {
+  enabled: boolean;
+  start: string;
+  end: string;
+};
+
 export type TownNpcSnapshot = {
   employeeId: string;
   name: string;
@@ -707,12 +715,18 @@ export type TownNpcSnapshot = {
   ownerId: string;
   mine: boolean;
   sleeping: boolean;
+  /** Origin of current employee hibernation (`"manual"` toggle vs `"schedule"` sleep window). */
+  sleepSource?: TownNpcSleepSource;
+  /** Configured daily employee sleep window (HH:MM Beijing time), if any. */
+  sleepSchedule?: TownNpcSleepSchedule;
+  /** Epoch ms until which scheduled auto-sleep is suppressed after one-click manual wake-up. */
+  sleepWakeUntil?: number;
   moodWeather: MoodWeatherId;
   zone: TownZoneId;
   slotId?: string;
   activity: NpcActivity;
   priority: NpcPriority;
-  /** Scheduled/active rest state (`"none" | "nap" | "sleep"`), separate from manual `sleeping` mode. */
+  /** Active rest/sleep visual state (`"none" | "nap" | "sleep"`), used for both scheduled rest and employee hibernation. */
   restState?: NpcRestState;
   /** Claimed bedroom bed ID (`"bed_1".."bed_4"`) when occupying a bed in `bedroom`. */
   bedId?: string;
@@ -805,11 +819,13 @@ export type TownViewportSummary = {
 
 export type NpcIntentUpdate = {
   employeeId: string;
+  /** Employee hibernation state (`profile.sleeping`), emitted so live group stages immediately reflect sleep/wake flips. */
+  sleeping?: boolean;
   zone: TownZoneId;
   slotId?: string;
   activity: NpcActivity;
   priority: NpcPriority;
-  /** Scheduled/active rest state (`"none" | "nap" | "sleep"`), separate from manual `sleeping` mode. */
+  /** Active rest/sleep visual state (`"none" | "nap" | "sleep"`), used for both scheduled rest and employee hibernation. */
   restState?: NpcRestState;
   /** Claimed bedroom bed ID (`"bed_1".."bed_4"`), or `null` when explicitly cleared. */
   bedId?: string | null;
@@ -1016,6 +1032,9 @@ export type TownNpcDossier = {
   avatar: string;
   mine: boolean;
   sleeping: boolean;
+  sleepSource?: TownNpcSleepSource;
+  sleepSchedule?: TownNpcSleepSchedule;
+  sleepWakeUntil?: number;
   moodWeather: MoodWeatherId;
   moodLabel: string;
   zone: TownZoneId;

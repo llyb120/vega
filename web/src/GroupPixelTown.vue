@@ -233,6 +233,7 @@ const styleOptions = computed(() =>
 const mergedEmployees = computed(() => {
   const byId = new Map();
   for (const e of props.group?.employees || []) {
+    const isSleeping = Boolean(e.sleeping);
     byId.set(e.id, {
       employeeId: e.id,
       id: e.id,
@@ -240,11 +241,12 @@ const mergedEmployees = computed(() => {
       avatar: e.avatar || "",
       ownerId: e.ownerId || "",
       mine: Boolean(e.mine),
-      sleeping: Boolean(e.sleeping),
+      sleeping: isSleeping,
       moodWeather: e.moodWeather || "",
-      zone: "plaza",
-      activity: e.sleeping ? "sleeping_mode" : "idle",
-      priority: e.sleeping ? "sleeping" : "autonomous",
+      zone: isSleeping ? "bedroom" : "plaza",
+      activity: isSleeping ? "sleep" : "idle",
+      priority: isSleeping ? "sleeping" : "autonomous",
+      restState: isSleeping ? "sleep" : "none",
     });
   }
   for (const n of npcs.value || []) {
@@ -341,6 +343,12 @@ const runningCount = computed(() =>
 const restingCount = computed(() =>
   mergedEmployees.value.filter(
     (n) => !n.sleeping && (n.restState === "nap" || n.restState === "sleep"),
+  ).length,
+);
+
+const sleepingOrRestingCount = computed(() =>
+  mergedEmployees.value.filter(
+    (n) => Boolean(n.sleeping) || n.restState === "nap" || n.restState === "sleep",
   ).length,
 );
 
@@ -767,8 +775,8 @@ function handleZoneSelect(zoneObj) {
       applyCameraPreset("bedroom");
       emit(
         "notice",
-        restingCount.value > 0
-          ? `🌙 温馨卧室 · 当前有 ${restingCount.value} 位同事正在休息`
+        sleepingOrRestingCount.value > 0
+          ? `🌙 温馨卧室 · 当前有 ${sleepingOrRestingCount.value} 位同事正在休息`
           : "🛏️ 温馨卧室 · 午休与夜间会自动休息，有任务不会打断",
       );
       return;
@@ -1209,11 +1217,13 @@ function mergeNpcIntents(intents) {
       continue;
     }
     const nextTask = intent.task !== undefined ? (intent.task || undefined) : cur.task;
+    const nextSleeping = intent.sleeping !== undefined ? Boolean(intent.sleeping) : Boolean(cur.sleeping);
     const nextRest = intent.restState !== undefined ? (intent.restState || "none") : (cur.restState || "none");
     const nextBed = intent.bedId !== undefined ? (intent.bedId || null) : (cur.bedId || null);
     const nextWake = intent.wakeOverrideUntil !== undefined ? (intent.wakeOverrideUntil || null) : (cur.wakeOverrideUntil || null);
     if (
-      cur.priority !== intent.priority
+      Boolean(cur.sleeping) !== nextSleeping
+      || cur.priority !== intent.priority
       || (cur.restState || "none") !== nextRest
       || (cur.bedId || null) !== nextBed
       || (cur.wakeOverrideUntil || null) !== nextWake
@@ -1243,6 +1253,7 @@ function mergeNpcIntents(intents) {
       }
       byId.set(intent.employeeId, {
         ...cur,
+        ...(intent.sleeping !== undefined ? { sleeping: Boolean(intent.sleeping) } : {}),
         zone: intent.zone,
         slotId: intent.slotId,
         activity: intent.activity,

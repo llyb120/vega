@@ -305,7 +305,22 @@ async function listOwnedEmployees(
       ? await store.unread(user.id, s.chatSession, { lastSeq, readSeq })
       : 0;
     const counts = countsByEmployee.get(employee.employeeId) || { activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 };
-    return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: true, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread, canManage, ...counts };
+    return {
+      id: s.id,
+      name: s.name,
+      avatar: s.avatar || "",
+      instruction: s.instruction,
+      ownerId: s.ownerId,
+      mine: true,
+      sleeping: Boolean(s.sleeping),
+      ...(s.sleepSchedule ? { sleepSchedule: s.sleepSchedule } : {}),
+      ...(s.sleepSource ? { sleepSource: s.sleepSource } : {}),
+      ...(s.sleepWakeUntil ? { sleepWakeUntil: s.sleepWakeUntil } : {}),
+      chatSession: s.chatSession || "",
+      unread,
+      canManage,
+      ...counts,
+    };
   }));
 }
 
@@ -1273,6 +1288,10 @@ export default defineEventHandler(async (event) => {
         const tasks = query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
         return {
           ...visible,
+          sleeping: Boolean(state.sleeping),
+          ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
+          ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
+          ...(state.sleepWakeUntil ? { sleepWakeUntil: state.sleepWakeUntil } : {}),
           tasks,
           totalFinishedTasks,
           hasMoreFinishedTasks,
@@ -1982,6 +2001,9 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
         : 0;
       return {
         thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: true, sleeping: Boolean(s.sleeping),
+        ...(s.sleepSchedule ? { sleepSchedule: s.sleepSchedule } : {}),
+        ...(s.sleepSource ? { sleepSource: s.sleepSource } : {}),
+        ...(s.sleepWakeUntil ? { sleepWakeUntil: s.sleepWakeUntil } : {}),
         unread, lastViewedAt: s.chatSession && unread ? await store.lastViewedAt(user.id, s.chatSession, lastAt, unread, readSeq) : lastAt,
         running: !!s.chatSession && engine.active.has(s.chatSession),
         runningTasks: counts.runningTasks,

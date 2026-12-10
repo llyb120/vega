@@ -26,6 +26,8 @@ import { chainEdgeLabel, groupTasksByChain } from "../../shared/task-chain";
 import { theme } from "./theme.js";
 import {
   formatNpcRestBadge,
+  formatNpcSleepPill,
+  formatNpcSleepStatus,
   formatRelativeAge,
   formatShortTownDate,
   getActivityLabel,
@@ -263,8 +265,44 @@ const wakeOverrideUntil = computed(() => {
   const raw = props.npc?.wakeOverrideUntil !== undefined ? props.npc.wakeOverrideUntil : dossier.value?.wakeOverrideUntil;
   return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
 });
+const sleepSource = computed(() => {
+  if (!isSleeping.value) return undefined;
+  return props.npc?.sleepSource ?? dossier.value?.sleepSource ?? groupEmp.value?.sleepSource;
+});
+const sleepSchedule = computed(() =>
+  props.npc?.sleepSchedule ?? dossier.value?.sleepSchedule ?? groupEmp.value?.sleepSchedule ?? null,
+);
+const sleepBedId = computed(() => {
+  const raw = props.npc?.bedId !== undefined ? props.npc.bedId : dossier.value?.bedId;
+  return raw ? String(raw) : null;
+});
+const sleepStatusText = computed(() =>
+  formatNpcSleepStatus({
+    sleeping: isSleeping.value,
+    zone: props.npc?.zone ?? dossier.value?.zone,
+    bedId: sleepBedId.value,
+    sleepSource: sleepSource.value,
+    sleepSchedule: sleepSchedule.value,
+  }),
+);
+const sleepPillText = computed(() =>
+  formatNpcSleepPill({
+    sleeping: isSleeping.value,
+    sleepSource: sleepSource.value,
+    sleepSchedule: sleepSchedule.value,
+  }),
+);
 const isRecentlyWoken = computed(() => !isSleeping.value && !isScheduledResting.value && wakeOverrideUntil.value > Date.now());
 const canWakeScheduledRest = computed(() => !props.readonly && !isSleeping.value && isScheduledResting.value);
+
+watch(
+  () => Boolean(groupEmp.value?.sleeping ?? props.npc?.sleeping),
+  (serverVal) => {
+    if (localSleeping.value !== null && localSleeping.value === serverVal) {
+      localSleeping.value = null;
+    }
+  },
+);
 
 const currentComposer = computed(() => getComposerFor(employeeId.value));
 const draft = computed({ get: () => currentComposer.value.text, set: (v) => { currentComposer.value.text = v; } });
@@ -908,6 +946,7 @@ async function stopGroupReply() {
 
 async function toggleSleep(next) {
   if (!isMine.value || sleepSaving.value || !employeeId.value) return;
+  const wasScheduled = sleepSource.value === "schedule";
   sleepSaving.value = true;
   errorMsg.value = "";
   try {
@@ -917,9 +956,15 @@ async function toggleSleep(next) {
     });
     localSleeping.value = Boolean(next);
     emit("employee-updated", employeeId.value);
-    emit("notice", next ? "已开启休眠模式，成员前往休憩角休息" : "已唤醒成员，返回工作室继续协作");
+    if (next) {
+      emit("notice", "已开启睡眠模式，成员已前往卧室安睡");
+    } else if (wasScheduled) {
+      emit("notice", "已一键叫醒成员，本时段内不再自动休眠");
+    } else {
+      emit("notice", "已一键叫醒成员，返回工作室继续协作");
+    }
   } catch (e) {
-    errorMsg.value = e?.message || "切换休眠状态失败";
+    errorMsg.value = e?.message || "切换睡眠状态失败";
   } finally {
     sleepSaving.value = false;
   }
@@ -1025,7 +1070,7 @@ onBeforeUnmount(() => {
       <div class="portrait-frame" :class="{ calm: seriousWorkLock }">
         <EmployeeAvatar :employee-id="employeeId" :avatar="npcAvatar" :name="npcName" :animate="portraitAnimate" />
         <span v-if="seriousWorkLock && !isSleeping && !isScheduledResting" class="calm-badge" title="正在处理严肃事务，立绘已切换为专注倾听态">专注</span>
-        <span v-else-if="isSleeping" class="calm-badge sleep" title="手动休眠中">💤</span>
+        <span v-else-if="isSleeping" class="calm-badge sleep" :title="sleepStatusText || '正在卧室安睡'">🌙</span>
         <span v-else-if="isScheduledResting" class="calm-badge rest" :title="restBadgeText">{{ restState === "nap" ? "😴" : "🌙" }}</span>
       </div>
 
@@ -1039,7 +1084,7 @@ onBeforeUnmount(() => {
         <div class="status-pills">
           <span class="zone-pill">📍 {{ activeZoneLabel }}</span>
           <span class="act-pill">{{ activeActivityLabel }}</span>
-          <span v-if="isSleeping" class="manual-sleep-pill" title="手动开启的休眠模式（非定时作息），可在私聊页手动解除">手动休眠中</span>
+          <span v-if="isSleeping" class="manual-sleep-pill" :title="sleepStatusText">{{ sleepPillText }}</span>
           <span v-else-if="isRecentlyWoken" class="woken-pill">⏰ 已叫醒 · 暂不自动休息</span>
           <span v-if="dossier?.relationshipTitle" class="rel-pill">✦ {{ dossier.relationshipTitle }}</span>
         </div>
@@ -1059,8 +1104,20 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <!-- Cozy Scheduled-Rest Status & Wake-Up Bar (hidden during manual hibernation or normal work) -->
-    <div v-if="isScheduledResting" class="rest-status-bar" role="status">
+    <!-- Hard Sleep Mode Status & Owner One-Click Wake Bar (mutually exclusive with scheduled town rest) -->
+    <div v-if="isSleeping" class="drawer-sleep-strip" role="status">
+      <div class="drawer-sleep-info">
+        <span class="drawer-sleep-title">{{ sleepStatusText }}</span>
+        <span class="drawer-sleep-sub">{{ npcName }} 当前处于睡眠模式，暂不响应群内消息</span>
+      </div>
+      <button v-if="isMine && !readonly" type="button" class="sleep-wake-btn" :disabled="sleepSaving" @click="toggleSleep(false)">
+        <Icon name="sun" :size="13" />
+        <span>{{ sleepSaving ? "叫醒中…" : "一键叫醒" }}</span>
+      </button>
+    </div>
+
+    <!-- Cozy Scheduled-Rest Status & Wake-Up Bar (hidden during hibernation or normal work) -->
+    <div v-else-if="isScheduledResting" class="rest-status-bar" role="status">
       <span class="rest-status-pill">{{ restBadgeText }}</span>
       <div v-if="canWakeScheduledRest" class="rest-wake-actions">
         <button
@@ -1114,13 +1171,6 @@ onBeforeUnmount(() => {
         <span class="group-at-badge">群聊 @{{ npcName }}</span>
         <span class="group-at-tip">发往「{{ group?.name || "当前群聊" }}」并自动 @，非私聊</span>
         <span v-if="!isMine" class="guest-tag">其他成员邀请</span>
-      </div>
-
-      <div v-if="isSleeping" class="drawer-sleep-strip" role="status">
-        <span>💤 {{ npcName }} 当前处于睡眠模式，暂不响应群内消息</span>
-        <button v-if="isMine && !readonly" type="button" class="sleep-wake-btn" :disabled="sleepSaving" @click="toggleSleep(false)">
-          {{ sleepSaving ? "唤醒中…" : "立即唤醒" }}
-        </button>
       </div>
 
       <div class="drawer-chat-stage">
@@ -1774,23 +1824,53 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 7px 14px;
-  border-bottom: 1px solid rgba(51, 65, 85, 0.12);
-  background: rgba(241, 245, 249, 0.85);
-  color: #475569;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-bottom: 1px solid rgba(79, 70, 229, 0.16);
+  background: linear-gradient(90deg, rgba(238, 242, 255, 0.92) 0%, rgba(241, 245, 249, 0.92) 100%);
+  color: #334155;
   font-size: 11.5px;
   flex: none;
 }
-.sleep-wake-btn {
-  min-height: 24px;
-  padding: 0 9px;
-  border: 1px solid rgba(40, 96, 225, 0.3);
-  border-radius: 999px;
-  background: rgba(40, 96, 225, 0.09);
-  color: #1c4cbc;
-  font-size: 11px;
+.drawer-sleep-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.drawer-sleep-title {
+  color: #312e81;
+  font-size: 12px;
   font-weight: 600;
+}
+.drawer-sleep-sub {
+  color: #64748b;
+  font-size: 11px;
+}
+.sleep-wake-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid rgba(40, 96, 225, 0.45);
+  border-radius: 999px;
+  background: #2860e1;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.sleep-wake-btn:hover:not(:disabled) {
+  background: #1f51c4;
+  transform: translateY(-0.5px);
+}
+.sleep-wake-btn:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
 }
 .drawer-chat-stage {
   position: relative;
@@ -2504,14 +2584,23 @@ onBeforeUnmount(() => {
   border-color: rgba(148, 174, 240, 0.12);
 }
 [data-town-theme="dark"] .drawer-sleep-strip {
-  background: rgba(30, 41, 59, 0.72);
-  border-bottom-color: rgba(148, 174, 240, 0.14);
+  background: linear-gradient(90deg, rgba(49, 46, 129, 0.46) 0%, rgba(30, 41, 59, 0.8) 100%);
+  border-bottom-color: rgba(129, 140, 248, 0.24);
   color: #cbd5e1;
 }
+[data-town-theme="dark"] .drawer-sleep-title {
+  color: #e0e7ff;
+}
+[data-town-theme="dark"] .drawer-sleep-sub {
+  color: #94a3c4;
+}
 [data-town-theme="dark"] .sleep-wake-btn {
-  border-color: rgba(122, 162, 255, 0.36);
-  background: rgba(122, 162, 255, 0.16);
-  color: #c7d9ff;
+  border-color: rgba(122, 162, 255, 0.48);
+  background: #3b72f6;
+  color: #ffffff;
+}
+[data-town-theme="dark"] .sleep-wake-btn:hover:not(:disabled) {
+  background: #2860e1;
 }
 [data-town-theme="dark"] .drawer-composer-row {
   background: rgba(18, 24, 41, 0.92);
