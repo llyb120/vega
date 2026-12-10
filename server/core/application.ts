@@ -13,6 +13,7 @@ import { EventsSocket } from "./events-socket";
 import { ClientSockets } from "./client-socket";
 import { PreviewTokens } from "./previews";
 import { startBackgroundBlobMigration } from "./blob-migration";
+import { startBackgroundTokenUsageCostBackfill } from "./token-usage-backfill";
 import { closeAllForShutdown } from "./sse";
 
 type SignalTarget = Pick<NodeJS.Process, "prependListener" | "off" | "listenerCount">;
@@ -29,6 +30,7 @@ export type PreShutdownResources = {
   employeeLives: Map<string, { close(): Promise<void> }>;
   headless: { close(): Promise<void> };
   store: { close(): Promise<void> };
+  stopBackground?: () => void;
 };
 
 export function createShutdownLifecycle(
@@ -60,6 +62,7 @@ export function createShutdownLifecycle(
     if (streamsClosed) return;
     streamsClosed = true;
     // Pause new turns/tasks immediately while HTTP sockets drain before Nitro's close hook runs.
+    try { resources.stopBackground?.(); } catch {}
     try { resources.engine.beginDrain?.(); } catch {}
     try { resources.engine.employee.beginDrain?.(); } catch {}
     // Emit `retry:` and end every active SSE response BEFORE Nitro's http-graceful-shutdown
@@ -132,6 +135,7 @@ export type Application = {
   previewTokens: PreviewTokens;
   lockLost: boolean;
   lockLostReason?: string;
+  stopBackground?: () => void;
 };
 let application: Application | undefined;
 export function shouldExitOnLockLost(env = process.env): boolean {
@@ -179,12 +183,14 @@ export async function initialize(pageScript: string, livePageScript: string) {
     bridge = new ChromeBridge(false, pageScript),
     chrome = new Chrome(store, bridge, pageScript, "experience", livePageScript),
     engine = await Engine.create(store, catalog, chrome);
+  const backgroundAbort = new AbortController();
   const lockState: {
     lockLost: boolean;
     lockLostReason?: string;
     engine: Engine;
   } = { lockLost: false, engine };
   store.db.onLockLost = (reason) => {
+    backgroundAbort.abort();
     handleLockLost(lockState, reason);
     if (application) {
       application.lockLost = true;
@@ -220,6 +226,7 @@ export async function initialize(pageScript: string, livePageScript: string) {
     previewTokens: new PreviewTokens(),
     lockLost: lockState.lockLost,
     lockLostReason: lockState.lockLostReason,
+    stopBackground: () => backgroundAbort.abort(),
   };
   const dbPath = defaultDbPath();
   if (!cloudEnabled()) {
@@ -245,7 +252,12 @@ export async function initialize(pageScript: string, livePageScript: string) {
   application.clientSockets.runtime = {
     view: (userId) => engine.clientsView(userId),
   };
-  startBackgroundBlobMigration(store);
+  startBackgroundBlobMigration(store, backgroundAbort.signal);
+  startBackgroundTokenUsageCostBackfill(store, catalog, {
+    signal: backgroundAbort.signal,
+    shouldStop: () => lockState.lockLost,
+    tokenBudget: engine.tokenBudget,
+  });
   return application;
 }
 export async function employeeLive(employeeId?: string) {

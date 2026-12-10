@@ -87,17 +87,24 @@ export class Catalog {
     return this.metadataRefresh;
   }
 
+  isMetadataStale(metadata: ModelsDev | null) {
+    return !metadata || Date.now() - metadata.at >= METADATA_TTL_MS;
+  }
+
+  priceLookupFor(data: Obj) {
+    if (this.priceIndex?.data !== data) this.priceIndex = { data, lookup: modelPriceIndex(data) };
+    return this.priceIndex.lookup;
+  }
+
   async requestEstimate(usage: RequestUsage) {
     if (usage.reportedNanos !== undefined || !usage.usageComplete) return;
     const metadata = await this.modelMetadata();
-    if (this.refreshPrices && (!metadata || Date.now() - metadata.at >= METADATA_TTL_MS)) {
+    if (this.refreshPrices && this.isMetadataStale(metadata)) {
       // Use the last quote without waiting on a network refresh in the model's path.
       void this.modelMetadata(true);
     }
-    // shortcut: use the most recent available catalog and store the estimate at settlement; do not retroactively price old receipts.
     if (!metadata) return;
-    if (this.priceIndex?.data !== metadata.data) this.priceIndex = { data: metadata.data, lookup: modelPriceIndex(metadata.data) };
-    return estimateCost(this.priceIndex.lookup(usage.modelId), usage);
+    return estimateCost(this.priceLookupFor(metadata.data)(usage.modelId), usage);
   }
   cache = new Map<string, CatalogEntry>();
   private inflightModels = new Map<string, Promise<CatalogEntry>>();

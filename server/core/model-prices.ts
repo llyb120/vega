@@ -7,17 +7,78 @@ const modelName = (value: string) => value.trim().toLowerCase();
 const bare = (value: string) => modelName(value).split("/").at(-1)!;
 const knownVariant = /(?:\[1m\]|-1m|-fast|-paid|:free)$/;
 
+/**
+ * Official models.dev provider IDs for each canonical model author, in preference order.
+ * The canonical author itself is always preferred first when present; aliases cover authors
+ * whose first-party pricing lives under a vendor-specific or regional provider key.
+ */
+const OWNER_PROVIDERS: Readonly<Record<string, readonly string[]>> = {
+  tencent: ["tencent", "tencent-tokenhub", "tencent-token-plan"],
+  "bytedance-seed": ["bytedance-seed", "volcengine"],
+  amazon: ["amazon", "amazon-bedrock"],
+  fireworks: ["fireworks", "fireworks-ai"],
+  huawei: ["huawei", "huawei-maas"],
+  alibaba: ["alibaba", "alibaba-cn"],
+  minimax: ["minimax", "minimax-cn"],
+  moonshotai: ["moonshotai", "moonshotai-cn"],
+  zhipuai: ["zhipuai", "zai"],
+  stepfun: ["stepfun", "stepfun-ai"],
+  xiaomi: ["xiaomi", "xiaomi-token-plan-sgp", "xiaomi-token-plan-cn"],
+};
+
+const PROVIDER_AUTHORS = new Map<string, string[]>();
+for (const [author, providers] of Object.entries(OWNER_PROVIDERS)) {
+  for (const provider of providers) {
+    const list = PROVIDER_AUTHORS.get(provider) || [];
+    list.push(author);
+    PROVIDER_AUTHORS.set(provider, list);
+  }
+}
+
+const ownerProviders = (author: string): readonly string[] => OWNER_PROVIDERS[author] ?? [author];
+
 /** Prefer model-owner rates over reseller catalog rates. Equal-rank disagreements are not estimates. */
 export function modelPriceIndex(catalog: unknown) {
   const rates = new Map<string, Quote>();
   const rows = Object.entries(object(catalog)).flatMap(([owner, provider]) => Object.entries(object(provider?.models))
     .map(([id, value]) => ({ owner: modelName(owner), id: modelName(id), canonical: typeof value?.canonical_model_id === "string" ? modelName(value.canonical_model_id) : "", price: object(value?.cost) })));
+  const knownCanonicals = new Set<string>();
+  for (const row of rows) if (row.canonical) knownCanonicals.add(row.canonical);
+  // First-party entries in models.dev frequently omit canonical_model_id on their own SKU while resellers set it.
+  for (const row of rows) {
+    if (row.canonical) continue;
+    const authors = PROVIDER_AUTHORS.get(row.owner) ?? [row.owner];
+    for (const author of authors) {
+      const candidate = `${author}/${row.id}`;
+      if (knownCanonicals.has(candidate)) {
+        row.canonical = candidate;
+        break;
+      }
+    }
+  }
   const priced = rows.filter((row) => Object.keys(row.price).length);
   const byCanonical = new Map<string, typeof rows>();
   for (const row of priced) if (row.canonical) {
     const group = byCanonical.get(row.canonical) || [];
     group.push(row);
     byCanonical.set(row.canonical, group);
+  }
+  const officialByCanonical = new Map<string, typeof rows>();
+  const officialProviderByCanonical = new Map<string, string>();
+  for (const [canonical, group] of byCanonical.entries()) {
+    const [author, ...parts] = canonical.split("/"), canonicalId = parts.join("/");
+    for (const provider of ownerProviders(author)) {
+      const items = group.filter((item) => item.owner === provider);
+      if (!items.length) continue;
+      officialProviderByCanonical.set(canonical, provider);
+      const exact = items.find((item) => item.id === canonicalId || `${item.owner}/${item.id}` === canonical)
+        ?? (canonical === "deepseek/deepseek-v4.1-flash-1017" ? items.find((item) => item.id === "deepseek-flash") : undefined)
+        ?? (provider === "amazon-bedrock"
+          ? items.find((item) => item.id === `${author}.${canonicalId}` || item.id === `${author}.${canonicalId}-v1:0` || item.id === `global.${author}.${canonicalId}`)
+          : undefined);
+      officialByCanonical.set(canonical, exact ? [exact] : items);
+      break;
+    }
   }
   const put = (id: string, price: Obj, rank: number) => {
     if (!id) return;
@@ -26,7 +87,7 @@ export function modelPriceIndex(catalog: unknown) {
     else if (rank === previous.rank && !isDeepStrictEqual(previous.price, price)) previous.price = undefined;
   };
   for (const row of rows) {
-    const owner = row.canonical.split("/")[0], own = row.owner === owner;
+    const own = Boolean(row.canonical) && officialProviderByCanonical.get(row.canonical) === row.owner;
     if (Object.keys(row.price).length) {
       put(row.id, row.price, own ? 3 : 1);
       put(bare(row.id), row.price, own ? 3 : 1);
@@ -34,11 +95,8 @@ export function modelPriceIndex(catalog: unknown) {
     }
     const group = byCanonical.get(row.canonical);
     if (!group) continue;
-    const [author, ...parts] = row.canonical.split("/"), canonicalId = parts.join("/");
-    const official = group.filter((item) => item.owner === author);
-    const exact = official.find((item) => item.id === canonicalId || `${item.owner}/${item.id}` === row.canonical)
-      ?? (row.canonical === "deepseek/deepseek-v4.1-flash-1017" ? official.find((item) => item.id === "deepseek-flash") : undefined);
-    for (const item of exact ? [exact] : official.length ? official : group) {
+    const official = officialByCanonical.get(row.canonical) ?? [];
+    for (const item of official.length ? official : group) {
       const rank = official.length ? 2 : 1;
       put(row.canonical, item.price, rank);
       put(bare(row.canonical), item.price, rank);

@@ -2140,6 +2140,50 @@ export class Store {
     }
     return byScope;
   }
+  /** Keyset-paginated scan of complete token_usage rows missing both reportedNanos and estimatedNanos. */
+  async listMissingTokenUsageCosts(
+    afterId = 0,
+    limit = 200,
+  ): Promise<Array<{ id: number; at: number; data: string | Obj }>> {
+    await this.ensureTokenUsageTable();
+    const safeAfterId = Math.max(0, Math.trunc(Number(afterId) || 0));
+    const safeLimit = Math.min(Math.max(Math.trunc(limit || 200), 1), 1000);
+    const isMysql = this.db.dialect === "mysql";
+    const reportedRaw = this.json("$.reportedNanos");
+    const estimatedRaw = this.json("$.estimatedNanos");
+    const completeRaw = this.json("$.usageComplete");
+    const reportedNull = isMysql ? `(${reportedRaw} IS NULL OR ${reportedRaw} = 'null')` : `${reportedRaw} IS NULL`;
+    const estimatedNull = isMysql ? `(${estimatedRaw} IS NULL OR ${estimatedRaw} = 'null')` : `${estimatedRaw} IS NULL`;
+    const completeTrue = isMysql ? `${completeRaw} = 'true'` : `${completeRaw} = 1`;
+    const rows = (await this.all(
+      `SELECT id,at,data FROM token_usage WHERE id>? AND ${reportedNull} AND ${estimatedNull} AND ${completeTrue} ORDER BY id ASC LIMIT ${safeLimit}`,
+      safeAfterId,
+    )) as Array<{ id: number | string; at: number | string; data: string | Obj }>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      at: Number(row.at) || 0,
+      data: row.data,
+    }));
+  }
+  /** Conditionally persist backfilled estimatedNanos without overwriting already settled cost fields. */
+  async backfillTokenUsageEstimates(updates: ReadonlyArray<{ id: number; data: string }>): Promise<number> {
+    if (!updates.length) return 0;
+    await this.ensureTokenUsageTable();
+    const isMysql = this.db.dialect === "mysql";
+    const reportedRaw = this.json("$.reportedNanos");
+    const estimatedRaw = this.json("$.estimatedNanos");
+    const reportedNull = isMysql ? `(${reportedRaw} IS NULL OR ${reportedRaw} = 'null')` : `${reportedRaw} IS NULL`;
+    const estimatedNull = isMysql ? `(${estimatedRaw} IS NULL OR ${estimatedRaw} = 'null')` : `${estimatedRaw} IS NULL`;
+    const sql = `UPDATE token_usage SET data=? WHERE id=? AND ${reportedNull} AND ${estimatedNull}`;
+    return await this.transaction(async () => {
+      let changed = 0;
+      for (const item of updates) {
+        const res = await this.run(sql, item.data, item.id);
+        if (res.changes > 0) changed += res.changes;
+      }
+      return changed;
+    });
+  }
   /** Totals for every row in the range, summed in SQL so a range never loads its rows into the process. */
   async tokenUsageSummary(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user"; includeScopeBreakdown?: boolean } = {}) {
     await this.ensureTokenUsageTable();
