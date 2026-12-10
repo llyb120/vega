@@ -5,6 +5,15 @@ import EmployeeAvatar from "./EmployeeAvatar.vue";
 import GroupAvatar from "./GroupAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
+import {
+  applySidebarOrder,
+  emptySidebarOrder,
+  loadSidebarOrder,
+  reorderSidebarIds,
+  resolveDropPosition,
+  saveSidebarOrder,
+  sidebarOrderUserKey,
+} from "./sidebar-order.js";
 const props = defineProps({
   user: Object,
   isAdmin: Boolean,
@@ -50,7 +59,181 @@ function bindClientPopover(active) {
   }
 }
 watch(clientOpen, (open) => bindClientPopover(open));
-onBeforeUnmount(() => bindClientPopover(false));
+const currentUserKey = computed(() => sidebarOrderUserKey(props.user));
+const savedOrder = ref(loadSidebarOrder(props.user));
+const dragState = ref(null);
+const dropTarget = ref(null);
+let suppressClick = false;
+let suppressClickTimer;
+function clearSuppressClick() {
+  suppressClick = false;
+  clearTimeout(suppressClickTimer);
+  suppressClickTimer = undefined;
+}
+function resetDragState() {
+  dragState.value = null;
+  dropTarget.value = null;
+}
+function sameIdList(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+const orderedEmployeeGroups = computed(() =>
+  (props.groups || []).map((group) => ({
+    ...group,
+    entries: applySidebarOrder(group.entries || [], savedOrder.value.employees),
+  })),
+);
+const orderedEmployees = computed(() =>
+  orderedEmployeeGroups.value.flatMap((group) => group.entries),
+);
+const orderedGroups = computed(() =>
+  applySidebarOrder(props.chats || [], savedOrder.value.groups),
+);
+watch(currentUserKey, (nextKey, prevKey) => {
+  if (nextKey === prevKey) return;
+  resetDragState();
+  savedOrder.value = nextKey ? loadSidebarOrder(nextKey) : emptySidebarOrder();
+});
+watch([orderedEmployees, orderedGroups], () => {
+  const active = dragState.value;
+  if (!active) return;
+  const exists =
+    active.section === "employees"
+      ? orderedEmployees.value.some((entry) => entry.id === active.id)
+      : orderedGroups.value.some((chat) => chat.id === active.id);
+  if (!exists) resetDragState();
+});
+function isDraggingItem(section, groupKey, id) {
+  const active = dragState.value;
+  return Boolean(active && active.section === section && active.groupKey === groupKey && active.id === id);
+}
+function isDropIndicator(section, groupKey, id, position) {
+  const target = dropTarget.value;
+  return Boolean(
+    target &&
+    target.section === section &&
+    target.groupKey === groupKey &&
+    target.id === id &&
+    target.position === position,
+  );
+}
+function onItemDragStart(event, section, groupKey, id) {
+  if (!id) return;
+  clearSuppressClick();
+  dragState.value = { section, groupKey, id };
+  dropTarget.value = null;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    try {
+      event.dataTransfer.setData("application/x-vega-sidebar-item", JSON.stringify({ section, groupKey, id }));
+    } catch {}
+  }
+}
+function onItemDragOver(event, section, groupKey, targetId) {
+  const active = dragState.value;
+  if (!active || active.section !== section || active.groupKey !== groupKey) {
+    if (dropTarget.value) dropTarget.value = null;
+    return;
+  }
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  if (active.id === targetId) {
+    if (dropTarget.value) dropTarget.value = null;
+    return;
+  }
+  const rect = event.currentTarget?.getBoundingClientRect?.();
+  const position = resolveDropPosition(event.clientY, rect);
+  const prev = dropTarget.value;
+  if (
+    !prev ||
+    prev.section !== section ||
+    prev.groupKey !== groupKey ||
+    prev.id !== targetId ||
+    prev.position !== position
+  ) {
+    dropTarget.value = { section, groupKey, id: targetId, position };
+  }
+}
+function onItemDragLeave(event, section, groupKey, targetId) {
+  const current = event.currentTarget;
+  const related = event.relatedTarget;
+  if (current && typeof Node !== "undefined" && related instanceof Node && current.contains(related)) return;
+  const target = dropTarget.value;
+  if (target && target.section === section && target.groupKey === groupKey && target.id === targetId) {
+    dropTarget.value = null;
+  }
+}
+function onItemDrop(event, section, groupKey, targetId) {
+  const active = dragState.value;
+  if (!active || active.section !== section || active.groupKey !== groupKey) {
+    resetDragState();
+    return;
+  }
+  event.preventDefault();
+  if (active.id === targetId) {
+    resetDragState();
+    return;
+  }
+  const currentTarget = dropTarget.value;
+  const position =
+    currentTarget &&
+    currentTarget.section === section &&
+    currentTarget.groupKey === groupKey &&
+    currentTarget.id === targetId
+      ? currentTarget.position
+      : resolveDropPosition(event.clientY, event.currentTarget?.getBoundingClientRect?.());
+
+  if (section === "employees") {
+    const group = orderedEmployeeGroups.value.find((g) => g.key === groupKey);
+    if (group) {
+      const visibleIds = group.entries.map((entry) => entry.id);
+      const nextGroupIds = reorderSidebarIds(visibleIds, active.id, targetId, position);
+      if (!sameIdList(visibleIds, nextGroupIds)) {
+        const nextEmployees = orderedEmployeeGroups.value.flatMap((g) =>
+          g.key === groupKey ? nextGroupIds : g.entries.map((entry) => entry.id),
+        );
+        const nextOrder = { employees: nextEmployees, groups: savedOrder.value.groups };
+        savedOrder.value = nextOrder;
+        saveSidebarOrder(props.user, nextOrder);
+      }
+    }
+  } else if (section === "groups") {
+    const visibleIds = orderedGroups.value.map((chat) => chat.id);
+    const nextGroupIds = reorderSidebarIds(visibleIds, active.id, targetId, position);
+    if (!sameIdList(visibleIds, nextGroupIds)) {
+      const nextOrder = { employees: savedOrder.value.employees, groups: nextGroupIds };
+      savedOrder.value = nextOrder;
+      saveSidebarOrder(props.user, nextOrder);
+    }
+  }
+  resetDragState();
+}
+function onItemDragEnd() {
+  resetDragState();
+  suppressClick = true;
+  clearTimeout(suppressClickTimer);
+  suppressClickTimer = setTimeout(() => {
+    suppressClick = false;
+    suppressClickTimer = undefined;
+  }, 120);
+}
+function onEmployeeClick(id) {
+  if (suppressClick) return;
+  emit("choose", id);
+}
+function onGroupClick(id) {
+  if (suppressClick) return;
+  emit("open-group", id);
+}
+onBeforeUnmount(() => {
+  bindClientPopover(false);
+  clearSuppressClick();
+  resetDragState();
+});
 const localClientSettings = typeof window !== "undefined" ? window.__VEGA_LOCAL_CLIENT__?.settingsUrl || "" : "";
 function openLocalSettings() {
   if (!localClientSettings) return;
@@ -103,17 +286,32 @@ const createButtonTitle = computed(() => {
         <span class="nav-label">热心市民</span>
         <button v-if="showCreateButton" type="button" class="icon sm add-employee" :class="{ active: creating }" :disabled="!effectiveCanCreate" :aria-label="createButtonTitle" :title="createButtonTitle" @click="effectiveCanCreate && emit('create')"><Icon name="plus" :size="16" /></button>
       </div>
-      <template v-for="group in groups" :key="group.key">
-        <div v-if="groups.length > 1" class="sidebar-group nav-label">{{ group.label }}</div>
+      <template v-for="group in orderedEmployeeGroups" :key="group.key">
+        <div v-if="orderedEmployeeGroups.length > 1" class="sidebar-group nav-label">{{ group.label }}</div>
         <button
           v-for="entry in group.entries"
           :key="entry.id"
           type="button"
-          class="nav-item employee-item"
-          :class="{ active: view === 'employee' && !creating && selectedEmployee === entry.id }"
+          draggable="true"
+          data-sidebar-section="employees"
+          :data-sidebar-id="entry.id"
+          class="nav-item employee-item sortable-item"
+          :class="{
+            active: view === 'employee' && !creating && selectedEmployee === entry.id,
+            'is-dragging': isDraggingItem('employees', group.key, entry.id),
+            'drop-before': isDropIndicator('employees', group.key, entry.id, 'before'),
+            'drop-after': isDropIndicator('employees', group.key, entry.id, 'after'),
+          }"
           :aria-current="view === 'employee' && !creating && selectedEmployee === entry.id ? 'page' : undefined"
           :title="entry.name + ' · ' + employeeLine(entry)"
-          @click="emit('choose', entry.id)"
+          @pointerdown="clearSuppressClick"
+          @click="onEmployeeClick(entry.id)"
+          @dragstart="onItemDragStart($event, 'employees', group.key, entry.id)"
+          @dragenter="onItemDragOver($event, 'employees', group.key, entry.id)"
+          @dragover="onItemDragOver($event, 'employees', group.key, entry.id)"
+          @dragleave="onItemDragLeave($event, 'employees', group.key, entry.id)"
+          @drop="onItemDrop($event, 'employees', group.key, entry.id)"
+          @dragend="onItemDragEnd"
         >
           <span class="nav-avatar"><EmployeeAvatar :employee-id="entry.id" :name="entry.name" :avatar="entry.avatar" :animate="!entry.sleeping && !!entry.runningTasks" /><span v-if="employeeTone(entry)" :class="['avatar-dot', employeeTone(entry)]" aria-hidden="true"></span></span>
           <span class="nav-text nav-label"><strong class="truncate">{{ entry.name }}</strong><small :class="employeeTone(entry)">{{ employeeLine(entry) }}</small></span>
@@ -133,27 +331,42 @@ const createButtonTitle = computed(() => {
           <span v-else-if="waitingOf(entry)" class="count nav-label">{{ waitingOf(entry) }}</span>
         </button>
       </template>
-      <p v-if="!groups.length" class="sidebar-empty nav-label">还没有热心市民</p>
+      <p v-if="!orderedEmployeeGroups.length" class="sidebar-empty nav-label">还没有热心市民</p>
 
       <div class="sidebar-section-head">
         <span class="nav-label">群聊</span>
         <button v-if="user?.role !== 'viewer'" type="button" class="icon sm add-employee" :class="{ active: view === 'group' && !selectedGroup }" aria-label="发起群聊" title="发起群聊" @click="emit('open-group', '')"><Icon name="plus" :size="16" /></button>
       </div>
       <button
-        v-for="chat in chats"
+        v-for="chat in orderedGroups"
         :key="chat.id"
         type="button"
-        class="nav-item employee-item"
-        :class="{ active: view === 'group' && selectedGroup === chat.id }"
+        draggable="true"
+        data-sidebar-section="groups"
+        :data-sidebar-id="chat.id"
+        class="nav-item employee-item sortable-item"
+        :class="{
+          active: view === 'group' && selectedGroup === chat.id,
+          'is-dragging': isDraggingItem('groups', 'groups', chat.id),
+          'drop-before': isDropIndicator('groups', 'groups', chat.id, 'before'),
+          'drop-after': isDropIndicator('groups', 'groups', chat.id, 'after'),
+        }"
         :aria-current="view === 'group' && selectedGroup === chat.id ? 'page' : undefined"
         :title="chat.name"
-        @click="emit('open-group', chat.id)"
+        @pointerdown="clearSuppressClick"
+        @click="onGroupClick(chat.id)"
+        @dragstart="onItemDragStart($event, 'groups', 'groups', chat.id)"
+        @dragenter="onItemDragOver($event, 'groups', 'groups', chat.id)"
+        @dragover="onItemDragOver($event, 'groups', 'groups', chat.id)"
+        @dragleave="onItemDragLeave($event, 'groups', 'groups', chat.id)"
+        @drop="onItemDrop($event, 'groups', 'groups', chat.id)"
+        @dragend="onItemDragEnd"
       >
         <span class="nav-avatar group-nav-avatar"><GroupAvatar :group="chat" /><span v-if="chat.running?.length" class="avatar-dot info" aria-hidden="true"></span></span>
         <span class="nav-text nav-label"><strong class="truncate">{{ chat.name }}</strong><small class="truncate">{{ chat.running?.length ? '热心市民回复中…' : chat.lastText || `${chat.users.length} 位用户 · ${chat.employees.length} 位热心市民` }}</small></span>
         <span v-if="chat.unread" class="unread" :aria-label="chat.unread + ' 条未读消息'">{{ unreadLabel(chat.unread) }}</span>
       </button>
-      <p v-if="!chats?.length" class="sidebar-empty nav-label">与同事和热心市民一起协作</p>
+      <p v-if="!orderedGroups.length" class="sidebar-empty nav-label">与同事和热心市民一起协作</p>
 
       <template v-if="view === 'chat' && sessions?.length">
         <div class="sidebar-section-head"><span class="nav-label">历史会话</span><span class="count nav-label">{{ sessions.length }}</span></div>
@@ -221,6 +434,25 @@ const createButtonTitle = computed(() => {
 .nav-item.active { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, var(--sh-sm)); }
 .nav-item.active::after { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--nav-bar-bg, var(--accent)); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 52%, transparent); opacity: var(--nav-bar-on, 0); pointer-events: none; }
 .employee-item { min-height: 44px; margin: 1px 0; }
+.sortable-item { cursor: grab; user-select: none; transition: background .12s, border-color .12s, color .12s, box-shadow .12s, opacity .14s ease; }
+.sortable-item:active:not(:disabled), .sortable-item.is-dragging { cursor: grabbing; }
+.sortable-item.is-dragging { opacity: .42; }
+.sortable-item :deep(img) { pointer-events: none; -webkit-user-drag: none; user-select: none; }
+.sortable-item.drop-before::before,
+.sortable-item.drop-after::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent), 0 0 8px color-mix(in srgb, var(--accent) 45%, transparent);
+  pointer-events: none;
+  z-index: 2;
+}
+.sortable-item.drop-before::before { top: -1px; }
+.sortable-item.drop-after::before { bottom: -1px; }
 .nav-avatar, .nav-icon { position: relative; display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 8px; }
 .nav-avatar { background: var(--accent-soft); color: var(--accent-text); font-size: 12px; font-weight: 600; }
 .nav-icon { color: var(--muted); }
