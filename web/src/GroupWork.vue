@@ -216,7 +216,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
         <p v-if="detailLoading && !selected" class="panel-empty">正在读取任务…</p>
         <template v-if="selected">
           <p class="panel-empty access-note"><Icon name="lock" :size="12" />{{ selected.canControl ? '你可以操作此任务' : '只读 · 仅任务发起人或热心市民的归属用户可操作' }}<button v-if="owned()" type="button" class="link" @click="emit('open', { employeeId: selectedKey.member, taskId: selectedKey.task })">打开任务会话</button></p>
-          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :api="api" :csrf="csrf" :readonly="!selected.canControl" :act="control" :can-open-browser="owned() && !!selected.canControl" @inspect="emit('inspect', $event)" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" />
+          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :api="api" :csrf="csrf" :readonly="!selected.canControl" :act="control" :can-open-browser="owned() && !!selected.canControl" @inspect="emit('inspect', { employeeId: selectedKey.member, taskId: selectedKey.task, session: $event })" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" />
         </template>
       </div>
     </template>

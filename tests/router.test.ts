@@ -72,7 +72,7 @@ function app(href: string, { admin = false, employees = ["ea", "eb"], groups = [
     openEmployee: (session = "") => { c.employeeSession.value = session; c.view.value = "employee"; },
     openEmployeeTask: async (id: string) => { if (id === "t1") { c.employeeTab.value = "tasks"; c.employeeTaskFocus.value = id; } },
   };
-  Object.assign(c, vm.runInNewContext(block + "\n({ applyRoute, routeChanged, syncRoute, closeClientAuthorization, openGroup, setGroupTask, setPageTab, pageSub, routePath, start() { routeReady = true; } })", c));
+  Object.assign(c, vm.runInNewContext(block + "\n({ applyRoute, routeChanged, syncRoute, closeClientAuthorization, openGroup, setGroupTask, navigateRecord, setPageTab, pageSub, routePath, start() { routeReady = true; } })", c));
   return { c, history, location };
 }
 async function boot(href: string, options?: any) {
@@ -126,6 +126,29 @@ test("App routing: group task links restore in the group, follow history, and cl
   const blocked = await boot(base + first, { groups: [] });
   assert.equal(blocked.c.view.value, "employee");
   assert.equal(blocked.c.selectedGroupTask.value, null);
+});
+
+test("execution records: switching stages and returning preserves the originating bot and task", async () => {
+  const base = "https://vega.test";
+  const groupTask = "/groups/g1/tasks/eb/t1";
+  const group = await boot(base + groupTask);
+  group.c.setGroupTask({ employeeId: "eb", taskId: "t1", session: "root" }); await nextTick();
+  group.c.navigateRecord("phase/2"); await nextTick();
+  assert.equal(group.location.pathname, groupTask + "/sessions/phase%2F2");
+  const restored = await boot(group.location.href);
+  restored.c.navigateRecord("phase3"); await nextTick();
+  restored.c.navigateRecord(); await nextTick();
+  assert.equal(restored.location.pathname, groupTask);
+  assert.equal(restored.c.selectedEmployee.value, "ea", "the unrelated private workspace is never used for group records");
+
+  const employee = await boot(base + "/employees/eb/tasks/t1");
+  employee.c.openEmployee("root"); await nextTick();
+  employee.c.navigateRecord("phase2"); await nextTick();
+  assert.equal(employee.location.pathname, "/employees/eb/sessions/phase2");
+  employee.location.href = base + "/employees/eb/sessions/root";
+  await employee.c.applyRoute(parseRoute(employee.location.href));
+  employee.c.navigateRecord(); await nextTick();
+  assert.equal(employee.location.pathname, "/employees/eb/tasks/t1", "history between stages must not clear the underlying task");
 });
 
 test("client authorization survives login route initialization until the user closes it", async () => {

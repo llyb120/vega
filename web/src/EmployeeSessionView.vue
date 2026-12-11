@@ -13,6 +13,7 @@ const StageFlowTree = defineVaporAsyncComponent(() => import("./StageFlowTree.vu
 const props = defineProps({
   api: Function,
   sessionId: String,
+  backLabel: String,
   revision: Number,
   debug: Boolean,
   admin: Boolean,
@@ -369,7 +370,7 @@ watch(() => props.model, async (model) => {
 onBeforeUnmount(() => { version++; });
 </script>
 <template>
-  <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="debug ? '调试会话' : '返回工作区'" @back="emit('back')">
+  <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="backLabel || (debug ? '调试会话' : '返回工作区')" @back="emit('back')">
     <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
     <button v-if="messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
     <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" title="仅显示失败/报错项" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>

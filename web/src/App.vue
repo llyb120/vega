@@ -783,7 +783,7 @@ async function httpApi(path, method = "GET", data, options) {
     });
   return result;
 }
-const inspectedSession = computed(() => view.value === "debug" ? pageSub.value : employeeSession.value);
+const inspectedSession = computed(() => view.value === "debug" ? pageSub.value : view.value === "group" ? selectedGroupTask.value?.session : employeeSession.value);
 const inspectedModel = ref("");
 watch(inspectedSession, () => { inspectedModel.value = ""; }, { flush: "sync" });
 // Token streams and per-tool detail are pushed only for the conversations on screen.
@@ -1343,6 +1343,10 @@ const chatOutbox = useOutbox({
 const { items: chatOutboxItems } = chatOutbox;
 async function selectSession(session) {
   if (session.taskId) {
+    if (session.employeeId && session.employeeId !== selectedEmployee.value && employees.value.some((e) => e.id === session.employeeId)) {
+      // chooseEmployee sets the workspace synchronously; do not wait for its refresh before opening the record.
+      void chooseEmployee(session.employeeId, session.taskId);
+    }
     openEmployee(session.id);
     return;
   }
@@ -1755,7 +1759,7 @@ function handleEvent(event) {
         event.type,
       )
     ) {
-      if (event.session === employeeSession.value)
+      if (event.session === inspectedSession.value)
         employeeSessionVersion.value++;
       queueEmployeeRefresh({ skipList: true });
     }
@@ -2729,6 +2733,11 @@ function setGroupTask(task, replace = false) {
   selectedGroupTask.value = task;
   if (replace) syncRoute(true);
 }
+function navigateRecord(session = "") {
+  if (view.value !== "group") return openEmployee(session);
+  const { employeeId, taskId } = selectedGroupTask.value;
+  setGroupTask({ employeeId, taskId, ...(session ? { session } : {}) });
+}
 function closeClientAuthorization() {
   clientAuthorization.value = "";
   window.history.replaceState(null, "", routePath.value || "/");
@@ -2751,7 +2760,7 @@ async function applyRoute(route) {
       const id = employees.value.some((e) => e.id === route.employee) ? route.employee : selectedEmployee.value;
       const taskId = route.session ? "" : route.task || "";
       if (id && (id !== selectedEmployee.value || creatingEmployee.value || employee.value.id !== id)) await chooseEmployee(id, taskId);
-      else { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : "chat"; view.value = "employee"; }
+      else if (!route.session || view.value !== "employee") { creatingEmployee.value = false; employeeSession.value = ""; employeeTaskFocus.value = taskId; employeeTab.value = taskId ? "tasks" : "chat"; view.value = "employee"; }
       if (id && selectedEmployee.value === id) {
         if (route.session) openEmployee(route.session);
         else if (route.task) await openEmployeeTask(route.task);
@@ -2977,10 +2986,10 @@ const unread = useUnread(
           </form>
         </div>
       </template>
-      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
+      <GroupChat v-else-if="view === 'group' && !selectedGroupTask?.session" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="setGroupTask($event)" @read="unread.groupRead" />
       <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
-      <EmployeeSessionView v-else-if="view === 'employee' && employeeSession" :api="api" :session-id="employeeSession" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="openEmployee()" @open="openEmployee($event)" />
+      <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
       <section v-else-if="view === 'employee'" class="employee-workspace" :aria-busy="employeeDeleting">
         <template v-if="(creatingEmployee || !employees.length)">
           <PageHeader :title="canCreateBot ? '召唤热心市民' : '热心市民'" :subtitle="canCreateBot ? '取个名字，交代工作方向，就可以开始了。' : ''" :back="employees.length ? '返回' : ''" @back="creatingEmployee = false" />

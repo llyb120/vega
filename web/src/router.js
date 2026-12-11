@@ -26,8 +26,8 @@ export function parseRoute(href = "/") {
     if (EMPLOYEE_TABS.includes(sub) && !extra) return { view: "employee", employee: id, tab: sub };
     return { view: "employee", employee: id };
   }
-  if (root === "groups" && id && id !== "new" && sub === "tasks" && extra && rest.length === 1)
-    return { view: "group", group: id, groupTask: { employeeId: extra, taskId: rest[0] } };
+  if (root === "groups" && id && id !== "new" && sub === "tasks" && extra && (rest.length === 1 || (rest.length === 3 && rest[1] === "sessions")))
+    return { view: "group", group: id, groupTask: { employeeId: extra, taskId: rest[0], ...(rest[2] ? { session: rest[2] } : {}) } };
   // Opening the task list or member panel alone doesn't change the URL.
   if (root === "groups" && id && !extra) return { view: "group", group: id === "new" ? "" : id };
   if (root === "chat" && !sub) return id ? { view: "chat", session: id } : { view: "chat" };
@@ -49,7 +49,9 @@ export function formatRoute(route) {
   if (view === "group") {
     if (!group) return "/groups/new";
     const base = "/groups/" + encode(group);
-    return groupTask?.employeeId && groupTask.taskId ? base + "/tasks/" + encode(groupTask.employeeId) + "/" + encode(groupTask.taskId) : base;
+    if (!groupTask?.employeeId || !groupTask.taskId) return base;
+    const taskPath = base + "/tasks/" + encode(groupTask.employeeId) + "/" + encode(groupTask.taskId);
+    return groupTask.session ? taskPath + "/sessions/" + encode(groupTask.session) : taskPath;
   }
   if (view === "chat") return session ? "/chat/" + encode(session) : "/chat";
   if (!PAGES.includes(view)) return "/";
