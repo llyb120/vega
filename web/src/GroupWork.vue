@@ -196,7 +196,7 @@ onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
-  <aside ref="workEl" class="group-work" :class="{ 'map-main': !selectedKey && mapKind !== 'list', 'list-mode': !selectedKey && mapKind === 'list', fullscreen: fullscreen && !selectedKey && mapKind !== 'list' }" aria-label="工作面板">
+  <aside ref="workEl" class="group-work" :class="{ 'map-main': !selectedKey && mapKind !== 'list', fullscreen: fullscreen && !selectedKey && mapKind !== 'list' }" aria-label="工作面板">
     <template v-if="selectedKey">
       <header class="panel-head">
         <button type="button" class="icon sm" aria-label="返回任务列表" :title="mapKind === 'star' ? '返回星空图' : mapKind === 'list' ? '返回任务面板' : '返回疆域图'" @click="emit('exit')"><Icon name="back" :size="16" /></button>
@@ -277,7 +277,6 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 </template>
 <style scoped>
 .group-work { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; width: clamp(440px, 66%, 1280px); max-width: calc(100% - 340px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
-.group-work.list-mode { width: clamp(380px, 50%, 880px); }
 .group-work.map-main.fullscreen { flex: 1; width: 100%; max-width: none; border-left: 0; }
 .map-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
@@ -296,5 +295,5 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .access-note { flex: none; align-items: center; margin: 0; padding: 10px 16px 0; }
 .panel-scroll.detail:has(.task-detail.browser-mode) .access-note { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
-@media (max-width: 767px) { .group-work, .group-work.map-main, .group-work.list-mode { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; max-width: none; border-left: 0; box-shadow: var(--sh-lg); } }
+@media (max-width: 767px) { .group-work, .group-work.map-main { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; max-width: none; border-left: 0; box-shadow: var(--sh-lg); } }
 </style>

@@ -635,7 +635,7 @@ test("Classic mode keeps office thumbnail strip in chat column and adds traditio
   const groupWork = readFileSync("web/src/GroupWork.vue", "utf8");
   assert.match(groupWork, /import GroupTaskListPanel from "\.\/GroupTaskListPanel\.vue";/);
   assert.match(groupWork, /<GroupTaskListPanel[\s\S]*?v-if="!selectedKey && mapKind === 'list'"/);
-  assert.match(groupWork, /\.group-work\.list-mode\s*\{[^}]*width:\s*clamp\(380px,\s*50%,\s*880px\)/);
+  assert.doesNotMatch(groupWork, /\.group-work\.list-mode\s*\{[^}]*width:/, "Task list must use the same panel width as task detail");
 });
 
 test("Town viewport reporting enforces request timeout, single guarded network retry, and timer cleanup", () => {
