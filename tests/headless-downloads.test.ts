@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { prepareHeadlessDownloads } from "../shared/headless-downloads.mjs";
 import { privateDownloadReceipt } from "../server/core/private-downloads";
-import { rangeDownload } from "../server/core/range-download";
+import { createHttpRangeByteSource, rangeDownload } from "../server/core/range-download";
 import { configureHeadlessDownloadBehavior, exportCopyScript, HeadlessBrowser } from "../server/core/headless";
 import { readPath } from "../server/core/file-read";
 import { Chrome } from "../server/core/chrome";
@@ -547,4 +547,490 @@ test("private headless Chrome saves both a native attachment and a picker export
   await evaluate(`(async () => {const h = await showSaveFilePicker({suggestedName:'copy.txt'}); const w = await h.createWritable(); await w.write('abc'); await w.seek(1); await w.write('X'); await w.close()})()`);
   await verify("copy.txt", "aXc");
   assert.deepEqual(await evaluate(`(async () => {const w = await (await showSaveFilePicker()).createWritable(); await w.write('partial'); await w.abort(); return Array.fromAsync((await navigator.storage.getDirectory()).keys());})()`), []);
+});
+
+test("concurrent rangeDownload (concurrency 4) survives TCP drops, one shared 403 signature refresh and 503 retries with an exact byte hash", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-range-conc-")), dir = join(root, "downloads");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(dir, { recursive: true });
+
+  const payload = randomBytes(3 * 1024 * 1024);
+  const expectedSha = createHash("sha256").update(payload).digest("hex");
+  let token = 1;
+  let expired = false;
+  let served = 0;
+  let dropped = false;
+  let flaked = false;
+  let inFlight = 0;
+  let peakInFlight = 0;
+
+  const server = createServer((req, res) => {
+    const url = req.url || "/";
+    if (url === "/attach/big.xlsx") {
+      res.writeHead(302, { Location: `/signed/big.xlsx?sig=v${token}` });
+      res.end();
+      return;
+    }
+    if (!url.startsWith("/signed/big.xlsx")) { res.writeHead(404); res.end(); return; }
+    const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ""));
+    if (!m) { res.writeHead(400); res.end("range required"); return; }
+    // The first signed URL expires; a freshly re-resolved one must be accepted (the refresh is shared).
+    if (url.includes("sig=v1") && expired) {
+      res.writeHead(403);
+      res.end("expired");
+      return;
+    }
+    const start = Number(m[1]);
+    const end = Math.min(payload.length - 1, Number(m[2]));
+    const slice = payload.subarray(start, end + 1);
+
+    // Mid-chunk TCP drop once.
+    if (!dropped && start >= Math.floor(payload.length * 0.1)) {
+      dropped = true;
+      res.writeHead(206, {
+        "Content-Type": "application/octet-stream",
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+        "Content-Length": String(slice.length),
+      });
+      res.write(slice.subarray(0, Math.floor(slice.length / 2)));
+      res.socket?.destroy();
+      return;
+    }
+    // Transient 503 once.
+    if (!flaked && start >= Math.floor(payload.length * 0.6)) {
+      flaked = true;
+      res.writeHead(503);
+      res.end("try later");
+      return;
+    }
+
+    inFlight++;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+    const finish = () => {
+      inFlight--;
+      // Let a few chunks through so the multi-worker overlap is observable, then expire the signature.
+      if (!expired && served >= 10) {
+        expired = true;
+        token = 2;
+      }
+      served++;
+      res.writeHead(206, {
+        "Content-Type": "application/octet-stream",
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="big-with-charts.xlsx"',
+        "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+        "Content-Length": String(slice.length),
+      });
+      res.end(slice);
+    };
+    // A small delay keeps parallel workers genuinely overlapping so concurrency is measurable.
+    setTimeout(finish, 20);
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  const result = await rangeDownload({
+    url: `${origin}/attach/big.xlsx`,
+    directory: dir,
+    chunkBytes: 64 * 1024,
+    concurrency: 4,
+    retryBaseMs: 10,
+  });
+  assert.equal(result.usedRange, true);
+  assert.equal(result.bytesReceived, payload.length);
+  assert.equal(result.totalBytes, payload.length);
+  assert.equal(result.urlRefreshes, 1, "a 403 signature expiry must be refreshed exactly once across concurrent workers");
+  assert.ok(result.chunkRetries >= 2, `dropped and flaky chunks must be retried (got ${result.chunkRetries})`);
+  assert.ok(peakInFlight >= 2, `chunks must download concurrently, peak in flight was ${peakInFlight}`);
+  assert.ok(result.savedPath.endsWith("big-with-charts.xlsx"));
+  assert.equal(createHash("sha256").update(await readFile(result.savedPath)).digest("hex"), expectedSha);
+
+  // Default maxBytes must accept far more than the old 128 MiB cutoff (it is now 512 MiB).
+  const oversized = createServer((_req, res) => {
+    res.writeHead(206, {
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes 0-0/${192 << 20}`,
+      "Content-Length": "1",
+    });
+    res.end(Buffer.from([0]));
+  });
+  await new Promise<void>((yes) => oversized.listen(0, "127.0.0.1", yes));
+  t.after(() => { oversized.closeAllConnections(); oversized.close(); });
+  const oversizedOrigin = `http://127.0.0.1:${(oversized.address() as { port: number }).port}`;
+  // The probe passes the size guard; the download then fails on its first real chunk instead of a 128 MiB cap.
+  await assert.rejects(
+    rangeDownload({ url: `${oversizedOrigin}/huge.xlsx`, directory: dir, retryBaseMs: 5 }),
+    (err: Error) => !/exceeds maximum downloadable size/.test(err.message),
+  );
+});
+test("browser_download accelerate=true and a slow in_progress takeover both switch to concurrent HTTP Range and cancel the Chrome stream", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-dl-accel-")), dir = join(root, "downloads");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(dir, { recursive: true });
+  const payload = randomBytes(512 * 1024);
+  const expectedSha = createHash("sha256").update(payload).digest("hex");
+
+  const server = createServer((req, res) => {
+    const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ""));
+    if (!m) { res.writeHead(400); res.end(); return; }
+    const start = Number(m[1]);
+    const end = Math.min(payload.length - 1, Number(m[2]));
+    const slice = payload.subarray(start, end + 1);
+    res.writeHead(206, {
+      "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+      "Content-Length": String(slice.length),
+    });
+    res.end(slice);
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const fileUrl = `${origin}/export/big.xlsx`;
+
+  const cancelled: string[] = [];
+  const ops: string[] = [];
+  const makeBridge = (state: string, startTime: string, totalBytes: number, bytesReceived: number) => ({
+    request: async (op: string) => {
+      ops.push(op);
+      if (op === "download") {
+        return {
+          downloadId: "900",
+          download: { id: "900", url: fileUrl, finalUrl: fileUrl, state, canResume: false, bytesReceived, totalBytes, startTime, error: state === "interrupted" ? "NETWORK_FAILED" : null },
+          downloads: [],
+        };
+      }
+      if (op === "cookies_export") return { cookies: [] };
+      if (op === "tabs") return { tabs: [] };
+      if (op === "download_cancel") { cancelled.push("bridge"); return { ok: true, cancelled: true }; }
+      if (op === "downloads") {
+        return { downloads: [{ id: "900", url: fileUrl, finalUrl: fileUrl, state, canResume: false, bytesReceived, totalBytes, startTime, path: join(dir, "big.xlsx") }] };
+      }
+      return {};
+    },
+  }) as any;
+
+  const run = async (bridge: any, args: any) => {
+    const chrome = new Chrome({} as any, bridge, "");
+    chrome.downloadReceipt = (res, id) => privateDownloadReceipt(res, id, dir);
+    chrome.downloadTarget = { directory: dir };
+    chrome.cancelDownloadBestEffort = async (id: string) => { cancelled.push(id); };
+    return chrome.execute("s1", root, { operation: "browser_download", url: fileUrl, ...args });
+  };
+
+  try {
+    // 1) Explicit accelerate=true on an in-progress download -> range_accelerated, without ever starting Chrome's
+    //    own transfer (no `download` op = no waiting window, no second competing stream).
+    cancelled.length = 0;
+    ops.length = 0;
+    const accelerated = await run(makeBridge("in_progress", new Date().toISOString(), 96 << 20, 4096), { accelerate: true, waitMs: 15000 });
+    assert.equal(accelerated.downloadMode, "range_accelerated");
+    assert.equal(accelerated.saved, true);
+    assert.equal(createHash("sha256").update(await readFile(accelerated.savedPath)).digest("hex"), expectedSha);
+    assert.ok(!ops.includes("download"), `accelerate=true must not start a Chrome download (ops: ${ops.join(",")})`);
+
+    // 1b) accelerate=true with only a url (no downloadId) also skips Chrome entirely.
+    cancelled.length = 0;
+    ops.length = 0;
+    const urlBridge = {
+      request: async (op: string) => {
+        ops.push(op);
+        if (op === "cookies_export") return { cookies: [] };
+        if (op === "tabs") return { tabs: [] };
+        return {};
+      },
+    } as any;
+    const chromeUrl = new Chrome({} as any, urlBridge, "");
+    chromeUrl.downloadReceipt = (res, id) => privateDownloadReceipt(res, id, dir);
+    chromeUrl.downloadTarget = { directory: dir };
+    chromeUrl.cancelDownloadBestEffort = async (id: string) => { cancelled.push(id); };
+    const urlAccelerated = await chromeUrl.execute("s1", root, { operation: "browser_download", url: fileUrl, accelerate: true, waitMs: 15000 });
+    assert.equal(urlAccelerated.downloadMode, "range_accelerated");
+    assert.equal(createHash("sha256").update(await readFile(urlAccelerated.savedPath)).digest("hex"), expectedSha);
+    assert.ok(!ops.includes("download"), `url+accelerate must not start a Chrome download (ops: ${ops.join(",")})`);
+    // No downloadId was involved, so there is no browser stream to release.
+    assert.deepEqual(cancelled, []);
+
+    // 2) Slow big in_progress download is taken over automatically (no accelerate flag needed).
+    cancelled.length = 0;
+    const slow = await run(makeBridge("in_progress", new Date(Date.now() - 120_000).toISOString(), 96 << 20, 1024 * 1024), { waitMs: 15000 });
+    assert.equal(slow.downloadMode, "range_accelerated");
+    assert.deepEqual(cancelled, ["900"]);
+
+    // 3) A Range-less server leaves the original in_progress receipt untouched (never cancels).
+    const plain = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(payload.length) });
+      res.end(Buffer.from(payload));
+    });
+    await new Promise<void>((yes) => plain.listen(0, "127.0.0.1", yes));
+    t.after(() => { plain.closeAllConnections(); plain.close(); });
+    const plainOrigin = `http://127.0.0.1:${(plain.address() as { port: number }).port}`;
+    const plainUrl = `${plainOrigin}/export/slow.bin`;
+    const plainBridge = {
+      request: async (op: string) => {
+        if (op === "download") {
+          return {
+            downloadId: "901",
+            download: { id: "901", url: plainUrl, finalUrl: plainUrl, state: "in_progress", canResume: true, bytesReceived: 1024, totalBytes: 96 << 20, startTime: new Date(Date.now() - 120_000).toISOString() },
+            downloads: [{ id: "901", url: plainUrl, finalUrl: plainUrl, state: "in_progress", canResume: true, bytesReceived: 1024, totalBytes: 96 << 20, path: join(dir, "slow.bin") }],
+          };
+        }
+        if (op === "cookies_export") return { cookies: [] };
+        if (op === "tabs") return { tabs: [] };
+        if (op === "downloads") return { downloads: [{ id: "901", url: plainUrl, finalUrl: plainUrl, state: "in_progress", canResume: true, bytesReceived: 1024, totalBytes: 96 << 20, path: join(dir, "slow.bin") }] };
+        return {};
+      },
+    } as any;
+    cancelled.length = 0;
+    const chrome = new Chrome({} as any, plainBridge, "");
+    chrome.downloadReceipt = (res, id) => privateDownloadReceipt(res, id, dir);
+    chrome.downloadTarget = { directory: dir };
+    const kept = await chrome.execute("s1", root, { operation: "browser_download", url: plainUrl, waitMs: 15000 });
+    assert.equal(kept.downloadMode, undefined, "no-range servers must not report accelerated mode");
+    assert.match(String(kept.notice || ""), /in_progress/);
+    assert.match(String(kept.rangeFallbackError || ""), /Range|range/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("privateDownloadReceipt steers a slow in-progress .xlsx to browser_download(sheet=…) and other big files to accelerate=true", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-dl-hint-")), dir = join(root, "downloads");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(dir, { recursive: true });
+
+  const xlsx = await privateDownloadReceipt(
+    {
+      downloads: [{
+        id: "31",
+        state: "in_progress",
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        path: join(dir, "walkthrough.xlsx"),
+        bytesReceived: 5 << 20,
+        totalBytes: 64 << 20,
+      }],
+    },
+    "31",
+    dir,
+  );
+  assert.match(xlsx.notice, /readable=false/);
+  assert.match(xlsx.notice, /browser_download\(downloadId="31", sheet="目标页签名"\)/);
+  assert.match(xlsx.notice, /sheet="\*"/);
+
+  const listHint = await privateDownloadReceipt(
+    {
+      downloads: [{
+        id: "32",
+        state: "in_progress",
+        url: "https://example.test/export/records.zip",
+        bytesReceived: 1 << 20,
+        totalBytes: 40 << 20,
+      }],
+    },
+    undefined,
+    dir,
+  );
+  assert.match(listHint.notice, /browser_download\(downloadId="32", accelerate=true\)/);
+
+  // A stalled record (all bytes received, stuck in in_progress) must not advise another transfer.
+  const stalled = await privateDownloadReceipt(
+    {
+      downloads: [{
+        id: "34",
+        state: "in_progress",
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        path: join(dir, "stalled.xlsx"),
+        bytesReceived: 40 << 20,
+        totalBytes: 40 << 20,
+      }],
+    },
+    "34",
+    dir,
+  );
+  assert.match(stalled.notice, /已接收全部字节/);
+  assert.doesNotMatch(stalled.notice, /sheet=|accelerate=true/);
+
+  // Small downloads keep the old wording only.
+  const small = await privateDownloadReceipt(
+    { downloads: [{ id: "33", state: "in_progress", path: join(dir, "tiny.txt"), bytesReceived: 10, totalBytes: 100 }] },
+    "33",
+    dir,
+  );
+  assert.doesNotMatch(small.notice, /sheet=|accelerate=true/);
+});
+
+test("browser_act Ctrl+C falls back to the full clipboard reader (not readText) and persists imageBlobs as savedImages without base64", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-clip-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = await Store.open(":memory:");
+  t.after(async () => await store.close());
+  const session = await store.newSession({ cwd: root, scene: "computer" });
+
+  const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: { r: 10, g: 200, b: 10 } } }).png().toBuffer();
+  const base64 = png.toString("base64");
+  const evalCodes: string[] = [];
+  const bridge = {
+    request: async (op: string, args: any) => {
+      if (op === "act") {
+        // Extension returns no clipboard of its own, so the server must read it back itself.
+        return { ok: true, completed: 1, actions: [{ action: "press" }], tabTag: "C1-x" };
+      }
+      if (op === "eval") {
+        evalCodes.push(String(args.code));
+        return {
+          ok: true,
+          value: {
+            text: "a\tb",
+            htmlImages: ["https://example.test/shot.png"],
+            imageBlobs: [{ mime: "image/png", base64 }],
+          },
+        };
+      }
+      if (op === "cdp") return {};
+      return {};
+    },
+  } as any;
+  const chrome = new Chrome(store, bridge, "");
+  // browser_act needs an explicit tab, as it would have from a preceding browser_view.
+  const out = await chrome.execute(session.id, root, {
+    operation: "browser_act",
+    tab: "C1-clip",
+    steps: [{ op: "press", key: "Ctrl+C" }],
+  });
+  assert.ok(evalCodes.length >= 1, "clipboard must be read back through eval");
+  assert.ok(
+    evalCodes.some((code) => code.includes("readClipboardPayload") && code.includes("imageBlobs")),
+    "the fallback must use the full clipboard reader, not navigator.clipboard.readText()",
+  );
+  assert.deepEqual(out.clipboard.htmlImages, ["https://example.test/shot.png"]);
+  assert.equal(out.clipboard.imageBlobs, undefined, "raw base64 must never reach the model context");
+  assert.equal(out.clipboard.savedImages.length, 1);
+  assert.match(out.clipboard.savedImages[0].url, /^\/api\/files\/.*\.png$/);
+  const saved = await store.files.read(out.clipboard.savedImages[0].path);
+  assert.equal(saved.length, png.length);
+
+  // A failed clipboard read must report unavailable, never an empty text payload or a bare { ok: false }.
+  for (const failure of [
+    { evalReply: { ok: false, error: "clipboard blocked" } },
+    { evalReply: { ok: true, value: { ok: false, error: "clipboard unavailable" } } },
+  ]) {
+    const failBridge = {
+      request: async (op: string) => {
+        if (op === "act") return { ok: true, completed: 1, actions: [{ action: "press" }], tabTag: "C1-x" };
+        if (op === "eval") return failure.evalReply;
+        if (op === "cdp") return {};
+        return {};
+      },
+    } as any;
+    const failChrome = new Chrome(store, failBridge, "");
+    const failed = await failChrome.execute(session.id, root, {
+      operation: "browser_act",
+      tab: "C1-clip",
+      steps: [{ op: "press", key: "Ctrl+C" }],
+    });
+    assert.equal(failed.clipboard.unavailable, true, `expected unavailable for ${JSON.stringify(failure)}`);
+    assert.equal(failed.clipboard.text, undefined);
+    assert.match(String(failed.clipboard.notice), /剪贴板读取失败/);
+  }
+});
+test("rangeDownload refuses a redirect loop in one chunk instead of following it forever", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-range-loop-")), dir = join(root, "downloads");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(dir, { recursive: true });
+  const payload = randomBytes(64 * 1024);
+  let ringHits = 0;
+
+  const server = createServer((req, res) => {
+    const url = req.url || "/";
+    const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ""));
+    // The 0-0 probe must succeed so the guard under test is the per-chunk one inside fetchChunk.
+    if (m && Number(m[1]) === 0) {
+      const end = Math.min(payload.length - 1, Number(m[2]));
+      const slice = payload.subarray(0, end + 1);
+      res.writeHead(206, {
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes 0-${end}/${payload.length}`,
+        "Content-Length": String(slice.length),
+      });
+      res.end(slice);
+      return;
+    }
+    // Every real chunk request is redirected into a ring that always points at itself with a fresh nonce.
+    if (m) {
+      ringHits++;
+      res.writeHead(302, { Location: `/ring?n=${ringHits}` });
+      res.end();
+      return;
+    }
+    res.writeHead(400);
+    res.end("range required");
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  await assert.rejects(
+    rangeDownload({ url: `${origin}/start.bin`, directory: dir, chunkBytes: 4096, retryBaseMs: 5 }),
+    /Too many redirects during range request/,
+  );
+  // The ring must be cut by the per-chunk budget, and must never be retried round after round.
+  assert.ok(ringHits > 0, "the chunk path must have been exercised");
+  assert.ok(ringHits < 60, `redirect loop should be bounded, got ${ringHits} hops`);
+});
+
+test("createHttpRangeByteSource bounds concurrent reads by the total fetch budget and reports a failed signature refresh", async t => {
+  const payload = randomBytes(1024 * 1024);
+  let expired = false;
+  let simultaneous = 0;
+  let peakSimultaneous = 0;
+
+  const server = createServer((req, res) => {
+    const url = req.url || "/";
+    if (url === "/signed.xlsx") {
+      res.writeHead(302, { Location: "/data.xlsx" });
+      res.end();
+      return;
+    }
+    const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ""));
+    if (!m) { res.writeHead(400); res.end(); return; }
+    if (expired) { res.writeHead(403); res.end("expired"); return; }
+    const start = Number(m[1]);
+    const end = Math.min(payload.length - 1, Number(m[2]));
+    const slice = payload.subarray(start, end + 1);
+    simultaneous++;
+    peakSimultaneous = Math.max(peakSimultaneous, simultaneous);
+    setTimeout(() => {
+      simultaneous--;
+      res.writeHead(206, {
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+        "Content-Length": String(slice.length),
+      });
+      res.end(slice);
+    }, 10);
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  // 1) A budget smaller than 4 concurrent reads must reject the extra reservations up front.
+  const squeezed = await createHttpRangeByteSource({
+    url: `${origin}/signed.xlsx`,
+    chunkBytes: 64 * 1024,
+    concurrency: 4,
+    maxTotalFetchedBytes: 128 * 1024,
+  });
+  assert.equal(squeezed.usedRange, true);
+  await assert.rejects(squeezed.source.read(0, 512 * 1024), /budget exceeded/);
+  // The budget guard must fire before the wire: peak concurrency stays inside the configured limit.
+  assert.ok(peakSimultaneous <= 4, `concurrency must stay bounded, peaked at ${peakSimultaneous}`);
+
+  // 2) A failing signature refresh reports the real HTTP status instead of retrying a dead URL.
+  const refreshed = await createHttpRangeByteSource({ url: `${origin}/signed.xlsx`, chunkBytes: 64 * 1024 });
+  await refreshed.source.read(0, 4096);
+  expired = true;
+  await assert.rejects(refreshed.source.read(8192, 4096), /refresh failed with HTTP 403|HTTP 403/);
 });

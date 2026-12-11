@@ -92,6 +92,7 @@ import { KeyFiles, gitSshCommand, keyDir } from "./key-files";
 import { relayShellEnvironment } from "./relay-proxy";
 import { AttachmentFiles, ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName } from "./attachments";
 import { extForMime } from "./files";
+import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
 import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
@@ -151,7 +152,7 @@ import {
   resolveExecutionEndpoint,
   type ExecutionEndpoint,
 } from "./execution-router";
-import { absoluteFilePath, assert, clip, id, Redactor, workspaceFile, type Obj } from "./util";
+import { absoluteFilePath, assert, clip, httpURL, id, Redactor, workspaceFile, type Obj } from "./util";
 import { collectStaticDirectory, type CollectedPreview } from "./previews";
 import { usageScope } from "./request-usage";
 
@@ -980,7 +981,7 @@ export class Tools {
       ),
       schema(
         "read",
-        "Read an absolute file path or server archive. Text: 1-based offset/limit or multiple ranges. Images: pixels, width/height and optional crop. Animated GIF/WebP: contact sheet or 1-based frame + crop. Video: timestamped overview or frames at timestamps / startSec–endSec (maxFrames). .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Employee skills and their bundled scripts/references use `sqlite:skill/<name>` and `sqlite:skill/<name>/<relative-path>` (never guess disk paths under `workspace/bots/.../skills` or `~/skills/<hash>`). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        "Read an absolute file path or server archive. Text: 1-based offset/limit or multiple ranges. Images: pixels, width/height and optional crop. Animated GIF/WebP: contact sheet or 1-based frame + crop. Video: timestamped overview or frames at timestamps / startSec–endSec (maxFrames). .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). An `http(s)://...xlsx` link is read the same way over HTTP Range without downloading the whole book (`sheet=\"*\"` lists every sheet with a text index and defers images); when it needs a browser login use `browser_download` instead. Employee skills and their bundled scripts/references use `sqlite:skill/<name>` and `sqlite:skill/<name>/<relative-path>` (never guess disk paths under `workspace/bots/.../skills` or `~/skills/<hash>`). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
         {
           path: string,
           offset: positive,
@@ -3021,7 +3022,8 @@ export class Tools {
   }
   private async chrome(a: Obj): Promise<Outcome> {
     this.assertBrowserScene();
-    // 任务会话首次用浏览器前，把同账号其它在线端在授权站点上的登录态补到本端（补齐不删，失败不阻断）。
+    // Task sessions first inherit the same account's login state on authorized sites from other online devices
+    // (add-only, never blocking on failure).
     if (this.session.taskId) {
       try { await this.engine.handoffs.ensureBrowserState(this.session); }
       catch (error: any) { console.warn("[Vega] browser login state sync skipped", { session: this.session.id, reason: String(error?.message || error).slice(0, 200) }); }
@@ -3039,6 +3041,10 @@ export class Tools {
       return { value: { connected: false, privateBrowser: "start_failed", ...failure } };
     }
     this.usedBrowsers.add(browser);
+    // An .xlsx target is answered straight from HTTP Range reads: no whole-file download before the first row.
+    if (a.operation === "browser_download" && typeof a.sheet === "string" && a.sheet.trim()) {
+      return await this.remoteRangeXlsx(browser, a);
+    }
     const result = await browser.execute(
       this.session.id,
       this.session.cwd,
@@ -3085,6 +3091,54 @@ export class Tools {
       return { value: head, images };
     }
     return { value: result, images };
+  }
+  /**
+   * Remote single-sheet `.xlsx` read: resolve the download's local file (when already finalized) or its full URL plus
+   * the browser's cookies/Referer, then parse only the requested worksheet over HTTP Range and release a slow
+   * in-flight Chrome download once the ranged read has succeeded.
+   */
+  private async remoteRangeXlsx(browser: Awaited<ReturnType<Engine["chromeFor"]>>, a: Obj): Promise<Outcome> {
+    const ctx = await browser.resolveDownloadContext(
+      this.session.id,
+      { url: a.url, downloadId: a.downloadId, tab: a.tab },
+      this.signal,
+    );
+    const sheetParam = a.sheet.trim() === "*" ? undefined : a.sheet.trim();
+    if (ctx.localPath) return this.read({ path: ctx.localPath, sheet: sheetParam, offset: a.offset, limit: a.limit });
+
+    const remote = await createHttpRangeByteSource({
+      url: ctx.url!,
+      cookies: ctx.cookies,
+      referer: ctx.referer,
+      proxy: ctx.proxy,
+      signal: this.signal,
+    });
+    const displayPath = remote.suggestedName || (ctx.downloadId ? `download:${ctx.downloadId}.xlsx` : ctx.url!);
+    const outcome = await this.readXlsxSource(remote.source, displayPath, {
+      sheet: sheetParam,
+      offset: a.offset,
+      limit: a.limit,
+    });
+
+    // Free the browser's slow stream only once the ranged read actually succeeded.
+    if (remote.usedRange && ctx.downloadId && ctx.downloadItem?.state === "in_progress" && Number(ctx.downloadItem?.totalBytes || 0) >= 16 << 20) {
+      await browser.cancelDownloadBestEffort(ctx.downloadId, this.signal);
+    }
+
+    outcome.value = {
+      ...outcome.value,
+      remoteRangeXlsx: true,
+      ...(ctx.downloadId ? { downloadId: ctx.downloadId } : {}),
+      totalBytes: remote.totalBytes,
+      bytesFetched: remote.stats.bytesFetched,
+      rangeRequests: remote.stats.requests,
+      usedRange: remote.usedRange,
+    };
+    const tip = ctx.downloadId
+      ? `\n[远程 Range 按需读取完成：整包 ${remote.totalBytes} 字节，仅拉取 ${remote.stats.bytesFetched} 字节（${remote.stats.requests} 次 Range 请求）${remote.usedRange && ctx.downloadItem?.state === "in_progress" ? "，已释放原慢速浏览器下载" : ""}；原图请直接 read 上方的 /api/files/... 路径。]`
+      : `\n[远程 Range 按需读取完成：整包 ${remote.totalBytes} 字节，仅拉取 ${remote.stats.bytesFetched} 字节（${remote.stats.requests} 次 Range 请求）；原图请直接 read 上方的 /api/files/... 路径。]`;
+    if (typeof outcome.text === "string") outcome.text += tip;
+    return outcome;
   }
   async read(a: Obj, serverOnly = false): Promise<Outcome> {
     if (a.path === "sqlite:config") {
@@ -3198,6 +3252,41 @@ export class Tools {
     {
       const absolute = /^https?:\/\/[^/?#]+(\/api\/(?:files|blobs)\/[^?#]*)/i.exec(a.path);
       if (absolute) a = { ...a, path: absolute[1] };
+    }
+    if (/^https?:\/\//i.test(a.path) && !/^https?:\/\/[^/?#]+\/api\/(?:files|blobs)\//i.test(a.path)) {
+      // Remote http(s) .xlsx: read it sheet-by-sheet over HTTP Range instead of downloading the whole book.
+      const remoteSheet = typeof a.sheet === "string" && a.sheet.trim() ? a.sheet.trim() : "";
+      let pathname = "";
+      try { pathname = new URL(a.path).pathname.toLowerCase(); } catch {}
+      if (isXlsxExtension(extname(pathname)) || remoteSheet) {
+        httpURL(a.path);
+        let remote: Awaited<ReturnType<typeof createHttpRangeByteSource>>;
+        try {
+          remote = await createHttpRangeByteSource({ url: a.path, signal: this.signal });
+        } catch (error: any) {
+          const message = String(error?.message || error);
+          if (/HTTP (401|403)\b/.test(message)) {
+            throw Error(
+              "该远程 .xlsx 需要登录态或签名已失效，请通过 browser_agent 使用 browser_download(url=..., sheet=...) 携带浏览器登录态按需读取",
+            );
+          }
+          throw error;
+        }
+        const outcome = await this.readXlsxSource(remote.source, remote.suggestedName || a.path, a);
+        // Same structured transport metadata the browser_download sheet path reports, so both entry points read alike.
+        outcome.value = {
+          ...outcome.value,
+          remoteRangeXlsx: true,
+          totalBytes: remote.totalBytes,
+          bytesFetched: remote.stats.bytesFetched,
+          rangeRequests: remote.stats.requests,
+          usedRange: remote.usedRange,
+        };
+        if (typeof outcome.text === "string") {
+          outcome.text += `\n[远程 Range 按需读取完成：整包 ${remote.totalBytes} 字节，仅拉取 ${remote.stats.bytesFetched} 字节（${remote.stats.requests} 次 Range 请求）；原图请直接 read 上方的 /api/files/... 路径。]`;
+        }
+        return outcome;
+      }
     }
     if (a.path.startsWith("/api/blobs/")) {
       const id = decodeURIComponent(a.path.slice("/api/blobs/".length).split("/")[0] || "");
@@ -3493,7 +3582,9 @@ export class Tools {
     a: Obj,
   ): Promise<Outcome> {
     assert(!parseImageCrop(a.crop), "crop is only supported for image files; inspect an extracted /api/blobs/... image ref instead");
-    const sheetQuery = typeof a.sheet === "string" ? a.sheet.trim() : "";
+    // `sheet="*"` means "list every sheet plus a text index" — the full-workbook mode, with media deferred on big books.
+    const rawSheet = typeof a.sheet === "string" ? a.sheet.trim() : "";
+    const sheetQuery = rawSheet === "*" ? "" : rawSheet;
     const wb = await parseXlsxSource(source, { sheet: sheetQuery || undefined });
 
     // Only materialize media keys already selected & decompressed for this query.

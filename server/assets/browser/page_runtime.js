@@ -930,9 +930,31 @@
     return urls;
   }
 
+  const CLIPBOARD_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp'];
+  const CLIPBOARD_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+  const CLIPBOARD_MAX_IMAGES = 4;
+
+  /** Pull inline `data:image/(png|jpeg|webp);base64,` payloads out of clipboard HTML (e.g. copied table cells). */
+  function extractHtmlImageBlobs(html, sink) {
+    if (!html || typeof html !== 'string') return;
+    const re = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+    let m;
+    while ((m = re.exec(html)) && sink.length < CLIPBOARD_MAX_IMAGES) {
+      const raw = (m[1] || m[2] || '').trim();
+      const dm = /^data:(image\/(?:png|jpeg|webp));base64,([\s\S]+)$/i.exec(raw);
+      if (!dm) continue;
+      const base64 = dm[2].replace(/\s+/g, '');
+      // Placeholder/1x1 spacer images are noise; 128 base64 chars are far below any usable screenshot.
+      if (base64.length < 128) continue;
+      if ((base64.length * 3) / 4 > CLIPBOARD_MAX_IMAGE_BYTES) continue;
+      sink.push({ mime: dm[1].toLowerCase(), base64 });
+    }
+  }
+
   async function readClipboardPayload() {
     let text = '';
     let htmlImages = [];
+    const imageBlobs = [];
     let readOk = false;
     let errMsg = '';
     if (navigator.clipboard?.read) {
@@ -951,7 +973,24 @@
             for (const u of imgs) {
               if (!htmlImages.includes(u) && htmlImages.length < 60) htmlImages.push(u);
             }
+            extractHtmlImageBlobs(html, imageBlobs);
             readOk = true;
+          }
+          // Real binary images (screenshots pasted from a capture tool) arrive as their own ClipboardItem types.
+          const imageType = item.types.find(t => CLIPBOARD_IMAGE_MIMES.includes(t));
+          if (imageType && imageBlobs.length < CLIPBOARD_MAX_IMAGES) {
+            try {
+              const blob = await item.getType(imageType);
+              if (blob.size > 0 && blob.size <= CLIPBOARD_MAX_IMAGE_BYTES) {
+                const buf = new Uint8Array(await blob.arrayBuffer());
+                let bin = '';
+                for (let i = 0; i < buf.length; i += 0x8000) {
+                  bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+                }
+                imageBlobs.push({ mime: imageType, base64: btoa(bin) });
+                readOk = true;
+              }
+            } catch {}
           }
         }
       } catch (e) {
@@ -975,6 +1014,7 @@
       text: truncated ? text.slice(0, MAX_TEXT) : text,
       ...(truncated ? { truncated: true, totalChars } : {}),
       ...(htmlImages.length ? { htmlImages } : {}),
+      ...(imageBlobs.length ? { imageBlobs } : {}),
     };
   }
 

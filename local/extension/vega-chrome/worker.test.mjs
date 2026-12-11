@@ -1206,6 +1206,38 @@ test('download op auto-resumes recoverable interruptions with backoff and suppor
   assert.equal(resumed.resumeAttempts, 1);
 });
 
+test('download_cancel cancels only an in-progress download and ignores already finished records', async () => {
+  const items = new Map();
+  const cancelCalls = [];
+  items.set(501, { id: 501, url: 'https://tapd.example/big.xlsx', filename: '/tmp/downloads/big.xlsx', state: 'in_progress', bytesReceived: 10, totalBytes: 100, paused: false, canResume: true, exists: false, error: '', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', incognito: false, startTime: new Date().toISOString(), endTime: '' });
+  items.set(502, { ...items.get(501), id: 502, state: 'complete', bytesReceived: 100, exists: true });
+  const { scope } = createHarness({
+    downloads: {
+      search: async q => (q.id !== undefined ? (items.has(q.id) ? [{ ...items.get(q.id) }] : []) : [...items.values()]),
+      cancel: async id => {
+        cancelCalls.push(id);
+        (scope.downloadCancelled ||= []).push(id);
+      },
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+
+  // The result crosses a vm realm boundary, so compare by value rather than by reference.
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const running = plain(await scope.__exec('download_cancel', { downloadId: '501' }));
+  assert.deepEqual(running, { ok: true, downloadId: '501', cancelled: true });
+  assert.deepEqual(cancelCalls, [501]);
+
+  // A finished download must never be cancelled, and unknown ids are reported as not cancelled.
+  assert.deepEqual(plain(await scope.__exec('download_cancel', { downloadId: '502' })), { ok: true, downloadId: '502', cancelled: false });
+  assert.deepEqual(plain(await scope.__exec('download_cancel', { downloadId: '999' })), { ok: true, downloadId: '999', cancelled: false });
+  assert.deepEqual(cancelCalls, [501]);
+
+  await assert.rejects(scope.__exec('download_cancel', { downloadId: 'bad-id' }), /正整数/);
+  await assert.rejects(scope.__exec('download_cancel', {}), /正整数/);
+});
+
 test('ws transport executes different-tab commands and concurrent opens in parallel while serializing same-tab commands', async () => {
   const tabsList = [
     { id: 11, windowId: 5, url: 'https://a.example', title: 'A', active: true, status: 'complete', groupId: -1, incognito: false },

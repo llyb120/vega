@@ -5,6 +5,7 @@ import https from "node:https";
 import { connect as netConnect, type Socket } from "node:net";
 import { basename, extname, join, resolve } from "node:path";
 import { connect as tlsConnect } from "node:tls";
+import type { XlsxByteSource } from "./xlsx";
 import { assert, httpURL, sleep } from "./util";
 
 export type BrowserCookie = {
@@ -31,6 +32,10 @@ export type RangeDownloadOptions = {
   userAgent?: string;
   proxy?: string;
   chunkBytes?: number;
+  /** Bounded parallel chunk workers; clamped to 1..8 (default 4). */
+  concurrency?: number;
+  /** Refuse to download the whole body when the server does not support Range requests. */
+  requireRange?: boolean;
   maxChunkRetries?: number;
   maxUrlRefreshes?: number;
   requestTimeoutMs?: number;
@@ -53,13 +58,36 @@ export type RangeDownloadResult = {
   usedRange: boolean;
 };
 
-const DEFAULT_CHUNK_BYTES = 1 << 20; // 1 MiB
-const DEFAULT_MAX_BYTES = 128 << 20; // 128 MiB
+const DEFAULT_CHUNK_BYTES = 2 << 20; // 2 MiB
+const DEFAULT_MAX_BYTES = 512 << 20; // 512 MiB (aligned with MAX_XLSX_FILE_BYTES in tools.ts)
+const DEFAULT_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 8;
+const DEFAULT_REMOTE_CHUNK_BYTES = 4 << 20; // 4 MiB
+const DEFAULT_REMOTE_MAX_FETCH_BYTES = 160 << 20; // 160 MiB
 const DEFAULT_MAX_CHUNK_RETRIES = 4;
 const DEFAULT_MAX_URL_REFRESHES = 3;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_RETRY_BASE_MS = 300;
 const MAX_REDIRECTS = 10;
+/** Only small random-access reads are cached so a workbook scan cannot pin hundreds of MiB. */
+const REMOTE_CACHE_SEGMENT_BYTES = 2 << 20;
+const REMOTE_CACHE_TOTAL_BYTES = 32 << 20;
+
+function clampConcurrency(value?: number): number {
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n) || n < 1) return DEFAULT_CONCURRENCY;
+  return Math.min(MAX_CONCURRENCY, n);
+}
+
+/** True when the value is a usable absolute http(s) URL (guards against a bogus refresh result). */
+function httpUrlSafe(value: unknown): value is string {
+  if (typeof value !== "string" || !value) return false;
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
@@ -443,7 +471,20 @@ function isRetryableError(err: unknown): boolean {
   const msg = String((err as Error)?.message || err || "");
   if (/aborted/i.test(msg)) return false;
   if (/exceeded maximum allowed size/i.test(msg)) return false;
+  // Deterministic failures: retrying burns the whole backoff budget (≈4.5s) for an outcome that cannot change.
+  if (/Too many redirects/i.test(msg)) return false;
+  if (/Unexpected HTTP 4\d\d/i.test(msg)) return false;
+  if (/Signed URL refresh failed with HTTP 4\d\d/i.test(msg)) return false;
+  if (/budget exceeded/i.test(msg)) return false;
   return true;
+}
+
+/** Thrown instead of silently streaming the whole body when `requireRange` is set. */
+export class RangeNotSupportedError extends Error {
+  constructor(message = "Remote server does not support HTTP Range requests") {
+    super(message);
+    this.name = "RangeNotSupportedError";
+  }
 }
 
 /**
@@ -526,6 +567,14 @@ export async function rangeDownload(options: RangeDownloadOptions): Promise<Rang
 
   // Case A: Server does not support Range (returned full 200 OK on probe).
   if (probe.status === 200 || !probe.acceptsRanges || probe.totalBytes <= 0) {
+    // Callers that must not stream the whole body (slow downloads we only want to peek at) bail out here.
+    if (options.requireRange) {
+      throw new RangeNotSupportedError(
+        probe.status === 200
+          ? "Remote server answered the Range probe with 200 (full body), so ranged downloading is unavailable"
+          : "Remote server did not report a usable byte range for ranged downloading",
+      );
+    }
     let body = probe.body;
     const expected = probe.totalBytes;
     if (expected > 0 && body.length !== expected) {
@@ -586,43 +635,80 @@ export async function rangeDownload(options: RangeDownloadOptions): Promise<Rang
   let written = 0;
   const collectedChunks: Buffer[] = [];
   let handle: filesystem.FileHandle | undefined;
+  // One shared refresh promise so a 403 signature expiry is re-resolved exactly once for all workers.
+  let refreshPromise: Promise<void> | undefined;
+  const control = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, control.signal]) : control.signal;
+
+  const writeAt = async (buf: Buffer, offset: number) => {
+    if (!handle) return;
+    let pos = 0;
+    while (pos < buf.length) {
+      const res = await handle.write(buf, pos, buf.length - pos, offset + pos);
+      pos += res.bytesWritten;
+    }
+  };
+
+  const refreshActiveUrl = async (failedUrl: string): Promise<string> => {
+    if (activeUrl !== failedUrl) return activeUrl;
+    if (urlRefreshes >= maxUrlRefreshes) return activeUrl;
+    refreshPromise ||= (async () => {
+      const refreshed = await probeWithRedirects(originalUrl, {
+        cookies: options.cookies,
+        referer: options.referer,
+        userAgent: options.userAgent,
+        proxy: options.proxy,
+        timeoutMs,
+        maxBytes: chunkBytes + 65536,
+        signal,
+        rangeHeader: "bytes=0-0",
+      });
+      // Only a real success may replace the working URL; a failed re-resolve (e.g. the origin is 403 too) must
+      // keep the old one so the caller reports the actual HTTP status instead of retrying a bogus URL.
+      if ((refreshed.status === 206 || refreshed.status === 200) && httpUrlSafe(refreshed.finalUrl)) {
+        activeUrl = refreshed.finalUrl;
+        urlRefreshes++;
+        return;
+      }
+      throw new Error(`Signed URL refresh failed with HTTP ${refreshed.status}`);
+    })().finally(() => {
+      refreshPromise = undefined;
+    });
+    await refreshPromise;
+    return activeUrl;
+  };
 
   try {
     if (typeof fs.open === "function") {
       handle = await fs.open(partPath, "w");
     }
 
-    const writeChunkData = async (buf: Buffer, offset: number) => {
-      if (handle) {
-        let pos = 0;
-        while (pos < buf.length) {
-          const res = await handle.write(buf, pos, buf.length - pos, offset + pos);
-          pos += res.bytesWritten;
-        }
-      } else {
-        collectedChunks.push(buf);
-      }
-      written += buf.length;
-    };
-
     // Reuse bytes already received from the 0-0 probe.
+    let headBytes = 0;
     if (probe.body.length > 0) {
       const usable = probe.body.subarray(0, Math.min(probe.body.length, totalBytes));
-      await writeChunkData(usable, 0);
+      await writeAt(usable, 0);
+      if (!handle) collectedChunks.push(usable);
+      headBytes = usable.length;
+      written += usable.length;
       chunkCount++;
     }
 
-    while (written < totalBytes) {
-      options.signal?.throwIfAborted();
-      const start = written;
-      const end = Math.min(totalBytes - 1, start + chunkBytes - 1);
+    type ChunkTask = { index: number; start: number; end: number };
+    const tasks: ChunkTask[] = [];
+    for (let start = headBytes; start < totalBytes; start += chunkBytes) {
+      tasks.push({ index: tasks.length, start, end: Math.min(totalBytes - 1, start + chunkBytes - 1) });
+    }
+    const orderedChunks: Buffer[] = new Array(tasks.length);
+
+    const fetchChunk = async (task: ChunkTask): Promise<Buffer> => {
+      const { start, end } = task;
       const expectedLen = end - start + 1;
-
-      let chunkBuf: Buffer | undefined;
       let lastErr: Error | undefined;
-
+      // Per-chunk redirect budget: `attempt--` below must not turn a redirect loop into an infinite loop.
+      let redirects = 0;
       for (let attempt = 0; attempt <= maxChunkRetries; attempt++) {
-        options.signal?.throwIfAborted();
+        signal.throwIfAborted();
         try {
           const headers: Record<string, string> = {
             Accept: "*/*",
@@ -640,41 +726,35 @@ export async function rangeDownload(options: RangeDownloadOptions): Promise<Rang
             proxy: options.proxy,
             timeoutMs,
             maxBodyBytes: expectedLen + 65536,
-            signal: options.signal,
+            signal,
           });
 
           // Handle 302 redirect on a chunk request.
           if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.location) {
+            if (++redirects > MAX_REDIRECTS) throw new Error("Too many redirects during range request");
             const loc = Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location;
             activeUrl = httpURL(new URL(loc, activeUrl).href).href;
-            attempt--; // Follow redirect without burning a retry if bounded by urlRefreshes
-            if (++urlRefreshes > maxUrlRefreshes + MAX_REDIRECTS) {
-              throw new Error("Too many redirects during chunk download");
-            }
+            attempt--; // Follow redirect without burning a retry
             continue;
           }
 
-          // Handle expired temporary signed URL (403 / 410) by re-resolving original URL for fresh 302 Location.
-          if ((res.status === 403 || res.status === 410) && activeUrl !== originalUrl && urlRefreshes < maxUrlRefreshes) {
-            urlRefreshes++;
-            const refreshed = await probeWithRedirects(originalUrl, {
-              cookies: options.cookies,
-              referer: options.referer,
-              userAgent: options.userAgent,
-              proxy: options.proxy,
-              timeoutMs,
-              maxBytes: chunkBytes + 65536,
-              signal: options.signal,
-              rangeHeader: `bytes=${start}-${start}`,
-            });
-            if (refreshed.finalUrl) activeUrl = refreshed.finalUrl;
-            if (refreshed.status === 206 || refreshed.status === 200) {
+          // Handle expired temporary signed URL (403 / 410) by re-resolving the original URL for a fresh 302
+          // Location. Concurrent workers share one refresh: only the first failure re-resolves and increments.
+          if (res.status === 403 || res.status === 410) {
+            if (activeUrl === originalUrl) {
+              throw new Error(`Unexpected HTTP ${res.status} on chunk ${start}-${end}`);
+            }
+            const failedUrl = activeUrl;
+            const refreshedUrl = await refreshActiveUrl(failedUrl);
+            if (refreshedUrl !== failedUrl) {
               chunkRetries++;
               continue;
             }
-            lastErr = new Error(`Signed URL refresh failed with HTTP ${refreshed.status}`);
-            if (!RETRYABLE_HTTP_STATUSES.has(refreshed.status)) break;
-          } else if (res.status === 206) {
+            lastErr = new Error(`Signed URL refresh failed after HTTP ${res.status}`);
+            break;
+          }
+
+          if (res.status === 206) {
             const cr = parseContentRange(
               Array.isArray(res.headers["content-range"]) ? res.headers["content-range"][0] : res.headers["content-range"],
             );
@@ -684,31 +764,47 @@ export async function rangeDownload(options: RangeDownloadOptions): Promise<Rang
             if (res.body.length !== expectedLen) {
               throw new Error(`Short chunk read: got ${res.body.length}/${expectedLen} bytes`);
             }
-            chunkBuf = res.body;
-            break;
-          } else if (RETRYABLE_HTTP_STATUSES.has(res.status)) {
-            lastErr = new Error(`HTTP ${res.status} on chunk ${start}-${end}`);
-          } else if (!(res.status === 403 || res.status === 410)) {
-            throw new Error(`Unexpected HTTP ${res.status} on chunk ${start}-${end}`);
-          } else if (!lastErr) {
+            return res.body;
+          }
+
+          if (!RETRYABLE_HTTP_STATUSES.has(res.status)) {
             throw new Error(`Unexpected HTTP ${res.status} on chunk ${start}-${end}`);
           }
+          lastErr = new Error(`HTTP ${res.status} on chunk ${start}-${end}`);
         } catch (err: any) {
+          if (control.signal.aborted) throw err;
           lastErr = err instanceof Error ? err : new Error(String(err));
           if (!isRetryableError(lastErr)) throw lastErr;
         }
 
         if (attempt < maxChunkRetries) {
           chunkRetries++;
-          await sleep(retryBaseMs * (1 << attempt), options.signal);
+          await sleep(retryBaseMs * (1 << attempt), signal);
         }
       }
+      throw lastErr || new Error(`Failed to download chunk ${start}-${end}`);
+    };
 
-      if (!chunkBuf) {
-        throw lastErr || new Error(`Failed to download chunk ${start}-${end}`);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < tasks.length) {
+        const task = tasks[cursor++];
+        const buf = await fetchChunk(task);
+        await writeAt(buf, task.start);
+        if (!handle) orderedChunks[task.index] = buf;
+        written += buf.length;
+        chunkCount++;
       }
-      await writeChunkData(chunkBuf, start);
-      chunkCount++;
+    };
+
+    // Any unrecoverable chunk failure cancels its siblings and removes the partial file.
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(clampConcurrency(options.concurrency), Math.max(1, tasks.length)) }, worker),
+      );
+    } catch (err) {
+      control.abort();
+      throw err;
     }
 
     assert(written === totalBytes, `Download size mismatch (${written}/${totalBytes})`);
@@ -716,7 +812,7 @@ export async function rangeDownload(options: RangeDownloadOptions): Promise<Rang
       await handle.close();
       handle = undefined;
     } else {
-      await fs.writeFile(partPath, Buffer.concat(collectedChunks, written));
+      await fs.writeFile(partPath, Buffer.concat([...collectedChunks, ...orderedChunks.filter(Boolean)], written));
     }
     await fs.rename(partPath, savedPath);
 
@@ -737,4 +833,316 @@ export async function rangeDownload(options: RangeDownloadOptions): Promise<Rang
     await fs.rm(partPath, { force: true }).catch(() => {});
     throw err;
   }
+}
+
+export type HttpRangeByteSourceOptions = {
+  url: string;
+  cookies?: BrowserCookie[];
+  referer?: string;
+  userAgent?: string;
+  proxy?: string;
+  chunkBytes?: number;
+  concurrency?: number;
+  maxChunkRetries?: number;
+  maxUrlRefreshes?: number;
+  requestTimeoutMs?: number;
+  maxBytes?: number;
+  /** Total bytes this source may pull over the wire before refusing (protects against scanning a whole workbook). */
+  maxTotalFetchedBytes?: number;
+  retryBaseMs?: number;
+  signal?: AbortSignal;
+};
+
+export type HttpRangeByteSourceResult = {
+  source: XlsxByteSource;
+  url: string;
+  finalUrl: string;
+  totalBytes: number;
+  mime: string;
+  suggestedName?: string;
+  usedRange: boolean;
+  stats: { requests: number; bytesFetched: number; cacheHits: number; chunkRetries: number; urlRefreshes: number };
+};
+
+/**
+ * Generic random-access byte source over HTTP: probes with `Range: bytes=0-3`, then serves `read(offset, length)`
+ * from ranged GETs with caching, bounded concurrency, retries, redirects and shared 302 signature refresh.
+ * Falls back to an in-memory source when the server ignores Range and the whole body fits the fetch budget.
+ */
+export async function createHttpRangeByteSource(
+  options: HttpRangeByteSourceOptions,
+): Promise<HttpRangeByteSourceResult> {
+  const originalUrl = httpURL(options.url).href;
+  const chunkBytes = Math.max(4096, options.chunkBytes ?? DEFAULT_REMOTE_CHUNK_BYTES);
+  const concurrency = clampConcurrency(options.concurrency);
+  const maxChunkRetries = Math.max(0, options.maxChunkRetries ?? DEFAULT_MAX_CHUNK_RETRIES);
+  const maxUrlRefreshes = Math.max(0, options.maxUrlRefreshes ?? DEFAULT_MAX_URL_REFRESHES);
+  const timeoutMs = Math.max(1000, options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+  const maxBytes = Math.max(chunkBytes, options.maxBytes ?? DEFAULT_MAX_BYTES);
+  const maxTotalFetchedBytes = Math.max(chunkBytes, options.maxTotalFetchedBytes ?? DEFAULT_REMOTE_MAX_FETCH_BYTES);
+  const retryBaseMs = Math.max(10, options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS);
+  const stats = { requests: 0, bytesFetched: 0, cacheHits: 0, chunkRetries: 0, urlRefreshes: 0 };
+
+  let activeUrl = originalUrl;
+  let refreshPromise: Promise<void> | undefined;
+  let probe!: ProbeResult;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      probe = await probeWithRedirects(originalUrl, {
+        cookies: options.cookies,
+        referer: options.referer,
+        userAgent: options.userAgent,
+        proxy: options.proxy,
+        timeoutMs,
+        maxBytes: Math.min(maxBytes, maxTotalFetchedBytes),
+        signal: options.signal,
+        rangeHeader: "bytes=0-3",
+      });
+      activeUrl = probe.finalUrl;
+      stats.requests++;
+      if (RETRYABLE_HTTP_STATUSES.has(probe.status) && attempt < maxChunkRetries) {
+        stats.chunkRetries++;
+        await sleep(retryBaseMs * (1 << attempt), options.signal);
+        continue;
+      }
+      break;
+    } catch (err) {
+      if (attempt >= maxChunkRetries || !isRetryableError(err)) throw err;
+      stats.chunkRetries++;
+      await sleep(retryBaseMs * (1 << attempt), options.signal);
+    }
+  }
+
+  if (probe.status === 416 && probe.totalBytes === 0) throw new Error("Remote file is empty");
+
+  // Range support: 206 with a real total size. Small tail-friendly head bytes come with the probe for free.
+  if (probe.status === 206 && probe.acceptsRanges && probe.totalBytes > 0) {
+    const totalBytes = probe.totalBytes;
+    assert(totalBytes <= maxBytes, `Remote file exceeds maximum readable size (${totalBytes} > ${maxBytes})`);
+    const cache: Array<{ start: number; data: Uint8Array }> = [];
+    let cacheBytes = 0;
+    const head = probe.body.subarray(0, Math.min(probe.body.length, totalBytes));
+    if (head.length) {
+      cache.push({ start: 0, data: head });
+      cacheBytes += head.length;
+    }
+    stats.bytesFetched += head.length;
+
+    const refreshActiveUrl = async (failedUrl: string): Promise<string> => {
+      if (activeUrl !== failedUrl || stats.urlRefreshes >= maxUrlRefreshes) return activeUrl;
+      refreshPromise ||= (async () => {
+        const refreshed = await probeWithRedirects(originalUrl, {
+          cookies: options.cookies,
+          referer: options.referer,
+          userAgent: options.userAgent,
+          proxy: options.proxy,
+          timeoutMs,
+          maxBytes: chunkBytes + 65536,
+          signal: options.signal,
+          rangeHeader: "bytes=0-0",
+        });
+        stats.requests++;
+        // Only a genuine success replaces the working URL, otherwise the caller reports the real HTTP status.
+        if ((refreshed.status === 206 || refreshed.status === 200) && httpUrlSafe(refreshed.finalUrl)) {
+          activeUrl = refreshed.finalUrl;
+          stats.urlRefreshes++;
+          return;
+        }
+        throw new Error(`Signed URL refresh failed with HTTP ${refreshed.status}`);
+      })().finally(() => {
+        refreshPromise = undefined;
+      });
+      await refreshPromise;
+      return activeUrl;
+    };
+
+    // Bytes already promised to in-flight requests, so concurrent reads cannot jointly overshoot the budget.
+    let inFlightBytes = 0;
+
+    const fetchRange = async (start: number, end: number, abort?: AbortSignal): Promise<Buffer> => {
+      const expectedLen = end - start + 1;
+      const sig = abort && options.signal ? AbortSignal.any([options.signal, abort]) : (abort || options.signal);
+      if (stats.bytesFetched + inFlightBytes + expectedLen > maxTotalFetchedBytes) {
+        throw new Error(
+          `Remote range read budget exceeded (${stats.bytesFetched + inFlightBytes + expectedLen} > ${maxTotalFetchedBytes} bytes); pass a narrower sheet selection`,
+        );
+      }
+      inFlightBytes += expectedLen;
+      let lastErr: Error | undefined;
+      try {
+      // Per-range redirect budget: `attempt--` below must not turn a redirect loop into an infinite loop.
+      let redirects = 0;
+      for (let attempt = 0; attempt <= maxChunkRetries; attempt++) {
+        sig?.throwIfAborted();
+        try {
+          const headers: Record<string, string> = {
+            Accept: "*/*",
+            "Accept-Encoding": "identity",
+            Range: `bytes=${start}-${end}`,
+            ...(options.userAgent ? { "User-Agent": options.userAgent } : {}),
+          };
+          const cookie = cookieHeaderForUrl(activeUrl, options.cookies);
+          if (cookie) headers.Cookie = cookie;
+          if (options.referer && new URL(activeUrl).origin === new URL(originalUrl).origin) {
+            headers.Referer = options.referer;
+          }
+          const res = await requestOnce(activeUrl, headers, {
+            proxy: options.proxy,
+            timeoutMs,
+            maxBodyBytes: expectedLen + 65536,
+            signal: sig,
+          });
+          stats.requests++;
+
+          if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.location) {
+            if (++redirects > MAX_REDIRECTS) throw new Error("Too many redirects during range request");
+            const loc = Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location;
+            activeUrl = httpURL(new URL(loc, activeUrl).href).href;
+            attempt--;
+            continue;
+          }
+          if (res.status === 403 || res.status === 410) {
+            if (activeUrl === originalUrl) throw new Error(`Unexpected HTTP ${res.status} on bytes ${start}-${end}`);
+            const failedUrl = activeUrl;
+            const refreshedUrl = await refreshActiveUrl(failedUrl);
+            if (refreshedUrl !== failedUrl) {
+              stats.chunkRetries++;
+              continue;
+            }
+            lastErr = new Error(`Signed URL refresh failed after HTTP ${res.status}`);
+            break;
+          }
+          if (res.status === 206) {
+            const cr = parseContentRange(
+              Array.isArray(res.headers["content-range"]) ? res.headers["content-range"][0] : res.headers["content-range"],
+            );
+            if (cr && (cr.start !== start || (cr.total >= 0 && cr.total !== totalBytes))) {
+              throw new Error(`Content-Range mismatch: expected start=${start}/${totalBytes}, got ${cr.start}/${cr.total}`);
+            }
+            if (res.body.length !== expectedLen) {
+              throw new Error(`Short range read: got ${res.body.length}/${expectedLen} bytes`);
+            }
+            stats.bytesFetched += res.body.length;
+            return res.body;
+          }
+          if (!RETRYABLE_HTTP_STATUSES.has(res.status)) {
+            throw new Error(`Unexpected HTTP ${res.status} on bytes ${start}-${end}`);
+          }
+          lastErr = new Error(`HTTP ${res.status} on bytes ${start}-${end}`);
+        } catch (err: any) {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          if (!isRetryableError(lastErr)) throw lastErr;
+        }
+        if (attempt < maxChunkRetries) {
+          stats.chunkRetries++;
+          await sleep(retryBaseMs * (1 << attempt), sig);
+        }
+      }
+      throw lastErr || new Error(`Failed to read bytes ${start}-${end}`);
+      } finally {
+        inFlightBytes -= expectedLen;
+      }
+    };
+
+    const rememberSegment = (chunk: Buffer, start: number) => {
+      if (chunk.length > REMOTE_CACHE_SEGMENT_BYTES) return;
+      cache.push({ start, data: chunk });
+      cacheBytes += chunk.length;
+      // Oldest-first eviction (FIFO) keeps the cache bounded while favoring recent zip directory / sheet reads.
+      while (cacheBytes > REMOTE_CACHE_TOTAL_BYTES && cache.length > 1) {
+        const dropped = cache.shift()!;
+        cacheBytes -= dropped.data.length;
+      }
+    };
+
+    const source: XlsxByteSource = {
+      size: totalBytes,
+      async read(offset: number, length: number): Promise<Uint8Array> {
+        const start = Math.max(0, Math.min(totalBytes, Math.floor(offset)));
+        const end = Math.max(start, Math.min(totalBytes, start + Math.max(0, Math.floor(length))));
+        if (end <= start) return new Uint8Array(0);
+        for (const segment of cache) {
+          const segEnd = segment.start + segment.data.length;
+          if (segment.start <= start && segEnd >= end) {
+            stats.cacheHits++;
+            return segment.data.subarray(start - segment.start, end - segment.start);
+          }
+        }
+        const expectedLen = end - start;
+        if (expectedLen <= chunkBytes) {
+          const buf = await fetchRange(start, end - 1);
+          rememberSegment(buf, start);
+          return buf;
+        }
+        const parts: Buffer[] = [];
+        const spans: Array<{ index: number; start: number; end: number }> = [];
+        for (let s = start; s < end; s += chunkBytes) {
+          spans.push({ index: spans.length, start: s, end: Math.min(end, s + chunkBytes) });
+        }
+        let cursor = 0;
+        // One failed span cancels its in-flight siblings instead of letting them finish a doomed read.
+        const batch = new AbortController();
+        try {
+          await Promise.all(
+            Array.from({ length: Math.min(concurrency, spans.length) }, async () => {
+              while (cursor < spans.length) {
+                const span = spans[cursor++];
+                const buf = await fetchRange(span.start, span.end - 1, batch.signal);
+                rememberSegment(buf, span.start);
+                parts[span.index] = buf;
+              }
+            }),
+          );
+        } catch (err) {
+          batch.abort();
+          throw err;
+        }
+        return Buffer.concat(parts.filter(Boolean), expectedLen);
+      },
+    };
+
+    return {
+      source,
+      url: originalUrl,
+      finalUrl: activeUrl,
+      totalBytes,
+      mime: probe.mime,
+      ...(probe.suggestedName ? { suggestedName: probe.suggestedName } : {}),
+      usedRange: true,
+      stats,
+    };
+  }
+
+  // Server ignored Range (200 with the full body already in hand) — use it in memory when it fits the budget.
+  if (probe.status === 200) {
+    const body = probe.body;
+    stats.bytesFetched += body.length;
+    const declared = probe.totalBytes > 0 ? probe.totalBytes : body.length;
+    const budget = Math.min(maxBytes, maxTotalFetchedBytes);
+    assert(
+      Math.max(declared, body.length) <= budget,
+      `Remote server ignored HTTP Range and the full body (${Math.max(declared, body.length)} bytes) exceeds the fetch budget (${budget} bytes)`,
+    );
+    if (declared > body.length) throw new Error(`Incomplete non-range read (${body.length}/${declared} bytes)`);
+    const buffer = Buffer.from(body);
+    return {
+      source: {
+        size: buffer.length,
+        async read(offset: number, length: number): Promise<Uint8Array> {
+          const start = Math.max(0, Math.min(buffer.length, Math.floor(offset)));
+          const end = Math.max(start, Math.min(buffer.length, start + Math.max(0, Math.floor(length))));
+          return buffer.subarray(start, end);
+        },
+      },
+      url: originalUrl,
+      finalUrl: activeUrl,
+      totalBytes: buffer.length,
+      mime: probe.mime,
+      ...(probe.suggestedName ? { suggestedName: probe.suggestedName } : {}),
+      usedRange: false,
+      stats,
+    };
+  }
+
+  throw new Error(`Remote range probe failed with HTTP ${probe.status}`);
 }

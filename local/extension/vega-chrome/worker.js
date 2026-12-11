@@ -1865,6 +1865,22 @@ async function executeCommand(op, args = {}, meta = {}) {
       notice,
     };
   }
+  if (op === 'download_cancel') {
+    const downloadId = checkDownloadId(args.downloadId);
+    let cancelled = false;
+    if (chrome.downloads?.cancel) {
+      const found = await chrome.downloads.search({ id: downloadId }).catch(() => []);
+      const item = found?.[0];
+      // Only in-flight jobs are cancelled; an already finished/cancelled record is reported as-is.
+      if (item?.state === 'in_progress') {
+        try {
+          await chrome.downloads.cancel(downloadId);
+          cancelled = true;
+        } catch {}
+      }
+    }
+    return { ok: true, downloadId: String(downloadId), cancelled };
+  }
   if (op === 'open' || op === 'new_tab') {
     if (args.incognito !== undefined && typeof args.incognito !== 'boolean') throw Error('incognito必须为boolean');
     const url = args.url ? checkUrl(args.url) : 'about:blank';

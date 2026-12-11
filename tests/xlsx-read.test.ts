@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
 import { strToU8, zipSync } from "fflate";
 import sharp from "sharp";
 import { createBufferXlsxSource, formatXlsxMarkdown, parseXlsxBuffer, parseXlsxSource, type XlsxByteSource } from "../server/core/xlsx";
@@ -14,6 +16,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { createProgressWatchdog, specialistSystemPrompt } from "../server/core/agent-phase";
+import { EMPLOYEE_SCENE_RULES } from "../server/core/prompt";
 
 async function makePng(width: number, height: number, r: number, g: number, b: number): Promise<Uint8Array> {
   const buf = await sharp({
@@ -465,4 +468,313 @@ test("browser_agent prompt forbids CSV fallback for sheets with images and requi
   const prompt = specialistSystemPrompt("browser_agent", {});
   assert.match(prompt, /严禁改选导出 `\.csv`/);
   assert.match(prompt, /必须再次调用 `browser_debug\(kind="downloads"\)` 复查/);
+});
+
+/** Workbook with a heavy unrelated tab, a target tab with one screenshot, and stored media so sizes stay real. */
+async function buildRemoteRangeWorkbook(): Promise<Uint8Array> {
+  const targetPng = await makePng(120, 60, 200, 30, 30);
+  // 300 KiB of incompressible noise stands in for hundreds of historical screenshots on an unrelated tab.
+  const noise = randomBytes(300 * 1024);
+  const hugePng = new Uint8Array(targetPng.length + noise.length);
+  hugePng.set(targetPng, 0);
+  hugePng.set(noise, targetPng.length);
+
+  const files: Record<string, Uint8Array> = {
+    "xl/workbook.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="历史归档" sheetId="1" r:id="rId1"/>
+    <sheet name="Top charts走查单" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`),
+    "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>`),
+    "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>历史</t></is></c></row></sheetData>
+  <drawing r:id="rIdD1"/>
+</worksheet>`),
+    "xl/worksheets/_rels/sheet1.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdD1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+</Relationships>`),
+    "xl/drawings/drawing1.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>1</xdr:col><xdr:row>0</xdr:row></xdr:from>
+    <xdr:to><xdr:col>2</xdr:col><xdr:row>1</xdr:row></xdr:to>
+    <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Huge"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdHuge"/></xdr:blipFill></xdr:pic>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>`),
+    "xl/drawings/_rels/drawing1.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdHuge" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/huge.png"/>
+</Relationships>`),
+    "xl/worksheets/sheet2.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>组件</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>问题</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>截图</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>折线图</t></is></c>
+      <c r="B2" t="inlineStr"><is><t>hover 线不统一</t></is></c>
+    </row>
+  </sheetData>
+  <drawing r:id="rIdD2"/>
+</worksheet>`),
+    "xl/worksheets/_rels/sheet2.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdD2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing2.xml"/>
+</Relationships>`),
+    "xl/drawings/drawing2.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>2</xdr:col><xdr:row>1</xdr:row></xdr:from>
+    <xdr:to><xdr:col>3</xdr:col><xdr:row>2</xdr:row></xdr:to>
+    <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Target"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdTarget"/></xdr:blipFill></xdr:pic>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>`),
+    "xl/drawings/_rels/drawing2.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdTarget" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/target.png"/>
+</Relationships>`),
+    "xl/media/huge.png": hugePng,
+    "xl/media/target.png": targetPng,
+  };
+  // >500 media entries is what makes a full-workbook read defer images instead of decompressing them.
+  for (let i = 0; i < 501; i++) files[`xl/media/hist-${i}.png`] = targetPng;
+  return zipSync(files, { level: 0 });
+}
+test("browser_download(sheet=…) reads a slow in-progress .xlsx remotely over HTTP Range, lists all sheets, then materializes only the target sheet images", async (t) => {
+  const archive = await buildRemoteRangeWorkbook();
+  const dir = await mkdtemp(join(tmpdir(), "vega-xlsx-range-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+
+  let token = 1;
+  let served = 0;
+  const cancelled: string[] = [];
+  const server = createServer((req, res) => {
+    const url = req.url || "/";
+    if (url === "/file/big.xlsx") {
+      res.writeHead(302, { Location: `/signed/big.xlsx?sig=v${token}` });
+      res.end();
+      return;
+    }
+    if (url.startsWith("/signed/big.xlsx")) {
+      // The first signed URL expires as soon as the reader starts paging, forcing one refresh.
+      if (url.includes("sig=v1") && served >= 2) {
+        token = 2;
+        res.writeHead(403);
+        res.end("expired");
+        return;
+      }
+      const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ""));
+      if (!m) {
+        res.writeHead(200, { "Content-Length": String(archive.length), "Content-Type": "application/octet-stream" });
+        res.end(Buffer.from(archive));
+        return;
+      }
+      served++;
+      const start = Number(m[1]);
+      const end = Math.min(archive.length - 1, Number(m[2]));
+      const slice = Buffer.from(archive).subarray(start, end + 1);
+      res.writeHead(206, {
+        "Content-Type": "application/octet-stream",
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes ${start}-${end}/${archive.length}`,
+        "Content-Length": String(slice.length),
+      });
+      res.end(slice);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  const cfg: any = {
+    scenes: { lightweight: ["fixture/light"], computer: ["fixture/light"] },
+    provider: {
+      fixture: {
+        api: "openai-completions",
+        baseURL: "http://127.0.0.1:1",
+        models: { light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text", "image"] } } },
+      },
+    },
+  };
+  await store.put("config", cfg);
+  const session = await store.newSession({ cwd: dir, scene: "computer", model: "fixture/light" });
+
+  // The browser knows the slow in-progress download and hands out its full URL plus session cookies.
+  const inProgressItem = {
+    id: "4242",
+    state: "in_progress",
+    url: `${origin}/file/big.xlsx`,
+    finalUrl: `${origin}/file/big.xlsx`,
+    bytesReceived: 64 * 1024,
+    totalBytes: 96 << 20,
+    startTime: new Date(Date.now() - 120_000).toISOString(),
+  };
+  (engine as any).chromeFor = async () => ({
+    execute: async () => ({ ok: true }),
+    resolveDownloadContext: async () => ({
+      url: `${origin}/file/big.xlsx`,
+      cookies: [],
+      referer: `${origin}/docs`,
+      downloadId: "4242",
+      downloadItem: inProgressItem,
+    }),
+    cancelDownloadBestEffort: async (id: string) => { cancelled.push(id); },
+  });
+
+  const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
+  const model = await engine.catalog.resolve(cfg, "fixture/light");
+  try {
+    // 1) sheet="*" lists every sheet with a text index and defers images (no whole-file transfer).
+    const listing = await tools.execute(
+      { id: "dl-star", name: "browser_download", arguments: { downloadId: "4242", sheet: "*" } },
+      model,
+    );
+    assert.equal(listing.error, undefined);
+    assert.equal(listing.value.remoteRangeXlsx, true);
+    assert.equal(listing.value.usedRange, true);
+    assert.equal(listing.value.downloadId, "4242");
+    assert.ok(listing.value.bytesFetched < archive.byteLength, `remote listing should transfer less than the whole book (${listing.value.bytesFetched}/${archive.byteLength})`);
+    assert.match(listing.value.text, /历史归档/);
+    assert.match(listing.value.text, /Top charts走查单/);
+    assert.equal(listing.value.imageCount, 0);
+    assert.match(listing.value.text, /pass sheet="Top charts走查单" to load/);
+
+    // 2) Reading the target sheet pulls its text + high-res image and releases the slow browser stream.
+    cancelled.length = 0;
+    served = 0;
+    token = 1;
+    const target = await tools.execute(
+      { id: "dl-target", name: "browser_download", arguments: { downloadId: "4242", sheet: "Top charts走查单" } },
+      model,
+    );
+    assert.equal(target.error, undefined);
+    assert.deepEqual(target.value.selectedSheets, ["Top charts走查单"]);
+    assert.equal(target.value.imageCount, 1);
+    assert.ok(
+      target.value.bytesFetched < archive.byteLength / 2,
+      `target sheet read must skip the unrelated tab's media (${target.value.bytesFetched}/${archive.byteLength})`,
+    );
+    const fileMatch = /\/api\/files\/[A-Za-z0-9_./%-]+\.(?:png|jpe?g|webp)/.exec(target.value.text);
+    assert.ok(fileMatch, "target sheet image should be materialized as an inspectable file url");
+    const imgRes = await tools.execute({ id: "dl-img", name: "read", arguments: { path: fileMatch![0] } }, model);
+    assert.equal(imgRes.value.width, 120);
+    assert.equal(imgRes.value.height, 60);
+    assert.deepEqual(cancelled, ["4242"], "successful ranged read must release the slow Chrome download");
+    assert.match(String(target.text || ""), /远程 Range 按需读取完成/);
+
+    // 3) A plain read() of the same http(s) .xlsx also uses Range instead of the whole body.
+    served = 0;
+    token = 1;
+    const direct = await tools.read({ path: `${origin}/file/big.xlsx`, sheet: "Top charts走查单" });
+    assert.equal(direct.value.format, "xlsx");
+    assert.equal(direct.value.imageCount, 1);
+    // The direct read reports the same transport metadata as browser_download(sheet=...).
+    assert.equal(direct.value.remoteRangeXlsx, true);
+    assert.equal(direct.value.usedRange, true);
+    assert.equal(direct.value.totalBytes, archive.byteLength);
+    assert.ok(
+      direct.value.bytesFetched < archive.byteLength / 2,
+      `direct read must skip the unrelated tab's media (${direct.value.bytesFetched}/${archive.byteLength})`,
+    );
+    assert.match(String(direct.text || ""), /远程 Range 按需读取完成/);
+
+    // 4) HTTP 401/403 on a protected direct link produces the actionable browser_agent hint.
+    const forbidden = createServer((_req, res) => { res.writeHead(403); res.end("nope"); });
+    await new Promise<void>((yes) => forbidden.listen(0, "127.0.0.1", yes));
+    t.after(() => { forbidden.closeAllConnections(); forbidden.close(); });
+    const forbiddenOrigin = `http://127.0.0.1:${(forbidden.address() as { port: number }).port}`;
+    await assert.rejects(
+      tools.read({ path: `${forbiddenOrigin}/secret.xlsx`, sheet: "1" }),
+      /需要登录态或签名已失效.*browser_download\(url=\.\.\., sheet=\.\.\.\)/,
+    );
+
+    // 5) A server without Range support still parses a small workbook from the full 200 body.
+    const small = await buildRemoteRangeWorkbook();
+    const plain = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(small.length) });
+      res.end(Buffer.from(small));
+    });
+    await new Promise<void>((yes) => plain.listen(0, "127.0.0.1", yes));
+    t.after(() => { plain.closeAllConnections(); plain.close(); });
+    const plainOrigin = `http://127.0.0.1:${(plain.address() as { port: number }).port}`;
+    const degraded = await tools.read({ path: `${plainOrigin}/plain.xlsx`, sheet: "Top charts走查单" });
+    assert.equal(degraded.value.format, "xlsx");
+    assert.deepEqual(degraded.value.selectedSheets, ["Top charts走查单"]);
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("prompt guardrails push sheet-by-sheet remote .xlsx reading, forbid CSV for image sheets, and keep sharp originals in the loop", () => {
+  // Lightweight orchestrator: an xlsx link is read on demand instead of downloaded whole.
+  assert.match(EMPLOYEE_SCENE_RULES, /拿到大型 \.xlsx\/\.xlsm 工作簿直链时无需先整包下载/);
+  assert.match(EMPLOYEE_SCENE_RULES, /read\(path="https:\/\/\.\.\.", sheet="目标页签名或序号"\)/);
+  assert.match(EMPLOYEE_SCENE_RULES, /先传 sheet="\*" 列出全部页签与文字索引/);
+
+  // browser_agent delegation: never ask for CSV when images matter, never accept low-res guessing.
+  assert.match(EMPLOYEE_SCENE_RULES, /主控严禁要求导出 \.csv/);
+  assert.match(EMPLOYEE_SCENE_RULES, /browser_download\(downloadId=\.\.\., sheet="目标页签名"\)/);
+  assert.match(EMPLOYEE_SCENE_RULES, /严禁凭缩略图脑补条目开工/);
+  assert.match(EMPLOYEE_SCENE_RULES, /clipboard\.htmlImages \/ clipboard\.savedImages/);
+
+  // ui_polish_agent delegation: hand over the extracted high-res original before editing.
+  assert.match(EMPLOYEE_SCENE_RULES, /派发 ui_polish_agent 时应把原图路径挂进 task\/contextRefs/);
+
+  // browser_agent system prompt keeps its existing assertions and gains the sheet-by-sheet path.
+  const browserPrompt = specialistSystemPrompt("browser_agent", {});
+  assert.match(browserPrompt, /严禁改选导出 `\.csv`/);
+  assert.match(browserPrompt, /必须再次调用 `browser_debug\(kind="downloads"\)` 复查/);
+  assert.match(browserPrompt, /即使上游指令误写导出 CSV 也必须改导出 `\.xlsx`/);
+  assert.match(browserPrompt, /browser_download\(downloadId=\.\.\., sheet="目标页签名"\)` 远程按需解析/);
+  assert.match(browserPrompt, /accelerate=true/);
+  assert.match(browserPrompt, /clipboard\.savedImages/);
+  assert.match(browserPrompt, /严禁靠 3x 裁切低清缩略图猜测/);
+
+  // ui_polish_agent must read the design original before touching styles.
+  const polishPrompt = specialistSystemPrompt("ui_polish_agent", {});
+  assert.match(polishPrompt, /先 `read` 对应高清原图核对框选位置与对照样式，严禁仅凭文字摘要猜改/);
+});
+
+test("browser_download progress guard treats different sheets, offsets and accelerate as real progress on the same downloadId", () => {
+  const guard = createProgressWatchdog({ role: "browser_agent", nudgeAfter: 1, breakAfterNudge: 1 });
+  const result = { value: { downloadId: "77", download: { id: "77", state: "in_progress" } } };
+  // Tracked through noProgressTurns: a milestone resets it, a repeated identical call increments it.
+  const observe = (args: Record<string, unknown>) => {
+    guard.observe([{ name: "browser_download", arguments: args }], [result]);
+    return guard.stats().noProgressTurns;
+  };
+
+  assert.equal(observe({ downloadId: "77", sheet: "*" }), 0);
+  // Same downloadId, different sheet: still progress.
+  assert.equal(observe({ downloadId: "77", sheet: "Top charts走查单" }), 0);
+  // Paging a long sheet: still progress.
+  assert.equal(observe({ downloadId: "77", sheet: "Top charts走查单", offset: 400 }), 0);
+  // Accelerating the same download: still progress.
+  assert.equal(observe({ downloadId: "77", accelerate: true }), 0);
+  // A byte-for-byte repeat is not progress.
+  assert.equal(observe({ downloadId: "77", accelerate: true }), 1);
 });

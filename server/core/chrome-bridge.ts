@@ -12,7 +12,7 @@ const LONG_OPS = new Set([
 ]);
 const MED_OPS = new Set([
   "cdp", "devtools", "debug", "select_tab", "close_tab", "back", "forward",
-  "stop", "downloads", "cursor_hide", "reload_ext", "set_proxy", "tabs", "status", "connect",
+  "stop", "downloads", "download_cancel", "cursor_hide", "reload_ext", "set_proxy", "tabs", "status", "connect",
 ]);
 
 const MIN_CDP_TIMEOUT_MS = 1000;

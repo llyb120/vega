@@ -41,6 +41,29 @@ function isStalledFullBytes(row: Obj | undefined): boolean {
   return Number.isFinite(received) && Number.isFinite(total) && total > 0 && received >= total;
 }
 
+/** Office spreadsheet rows, matched by MIME or by any known file path/URL of the record. */
+export function isXlsxDownloadRow(row: Obj): boolean {
+  const mime = String(row?.mime || "").toLowerCase();
+  if (mime.includes("spreadsheetml") || mime.includes("ms-excel")) return true;
+  // The right boundary tolerates Content-Disposition style suffixes (?query, #hash, quotes, &a=b, %2E encoded params).
+  return [row?.path, row?.pendingPath, row?.url, row?.finalUrl].some(
+    (value) => typeof value === "string" && /\.xls[xm](?:$|[?#\s"'&%])/i.test(value),
+  );
+}
+
+/** Guidance appended to in-progress receipts so a slow export is read on demand instead of waited out. */
+function progressGuidance(row: Obj): string {
+  const total = Number(row?.totalBytes) || 0;
+  const received = Number(row?.bytesReceived) || 0;
+  if (isXlsxDownloadRow(row) && (total >= 8 << 20 || received >= 4 << 20)) {
+    return `也可以无需等整包下完：直接调用 browser_download(downloadId="${row.id}", sheet="目标页签名") 远程按需解析单工作表并提取高清原图（不确定页签名先传 sheet="*" 列出全部页签与文字索引）。`;
+  }
+  if (!isXlsxDownloadRow(row) && total >= 16 << 20) {
+    return `也可直接调用 browser_download(downloadId="${row.id}", accelerate=true) 切换服务端并发分片加速下载。`;
+  }
+  return "";
+}
+
 // Lists are browser-wide. Only verify the exact record requested, never guess which click created it.
 export async function privateDownloadReceipt(result: Obj, id: unknown, directory: string, fs = filesystem): Promise<Obj> {
   const rawDownloads: Obj[] | undefined = Array.isArray(result.downloads) ? result.downloads : undefined;
@@ -65,7 +88,8 @@ export async function privateDownloadReceipt(result: Obj, id: unknown, directory
         ? ' 注意：存在已收齐字节但仍停留在 state=in_progress 的下载（文件尚未完成重命名/落盘，readable=false），切勿对 pendingPath 调用 read，也严禁切换 target="client"；请稍等数秒后用 downloadId 复查，若持续未变为 complete 请标为未确认并改用接口/页面证据。'
         : ' 注意：state=in_progress 的下载尚未落盘（readable=false），切勿提前调用 read，也不要切换 target="client"；请稍等数秒后用 downloadId 复查直到 state=complete。'
       : "";
-    return { ...receipt, notice: `${result.notice || ""} 按时间和文件名确认后，用 downloadId 核实文件是否仍在私有目录。${inProgressHint}` };
+    const guidance = inProgressRows.filter((row: Obj) => !isStalledFullBytes(row)).map(progressGuidance).find(Boolean) || "";
+    return { ...receipt, notice: `${result.notice || ""} 按时间和文件名确认后，用 downloadId 核实文件是否仍在私有目录。${inProgressHint}${guidance}` };
   }
   if (item.state === "interrupted") {
     const bytesReceived = Number(item.bytesReceived) || 0;
@@ -95,11 +119,13 @@ export async function privateDownloadReceipt(result: Obj, id: unknown, directory
     const received = Number(item.bytesReceived) || 0;
     const total = Number.isFinite(Number(item.totalBytes)) ? Number(item.totalBytes) : -1;
     const stalled = isStalledFullBytes(item);
+    // Already-complete bytes waiting on a rename get no download advice: the transfer is over.
+    const guidance = stalled ? "" : progressGuidance(item);
     return {
       ...receipt,
       notice: stalled
-        ? `下载 ${item.id} 已接收全部字节（${received}/${total}），但 Chrome 状态仍为 in_progress、尚未完成落盘（readable=false${item.hasPartialFile ? "，目录中仅存在 .crdownload 临时文件" : ""}）。切勿对 pendingPath 调用 read，也严禁传 target="client"；可稍后复查 downloadId，若长时间未变为 complete 请如实标注未确认。`
-        : `下载 ${item.id} 仍在进行中（state=${item.state || "in_progress"}，进度 ${received}/${total} 字节，readable=false），尚未落盘。请勿调用 read 或切换 target="client"，稍后继续用 downloadId 复查。`,
+        ? `下载 ${item.id} 已接收全部字节（${received}/${total}），但 Chrome 状态仍为 in_progress、尚未完成落盘（readable=false${item.hasPartialFile ? "，目录中仅存在 .crdownload 临时文件" : ""}）。切勿对 pendingPath 调用 read，也严禁传 target="client"；可稍后复查 downloadId，若长时间未变为 complete 请如实标注未确认。${guidance}`
+        : `下载 ${item.id} 仍在进行中（state=${item.state || "in_progress"}，进度 ${received}/${total} 字节，readable=false），尚未落盘。请勿调用 read 或切换 target="client"，稍后继续用 downloadId 复查。${guidance}`,
     };
   }
   const path = item.path;

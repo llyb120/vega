@@ -6,7 +6,11 @@ import sharp from "sharp";
 import type { Store } from "./store";
 import { ChromeBridge } from "./chrome-bridge";
 import { Experiences } from "./experiences";
-import { rangeDownload, type BrowserCookie, type RangeDownloadFs } from "./range-download";
+import { extForMime } from "./files";
+import { isXlsxDownloadRow } from "./private-downloads";
+import { rangeDownload, type BrowserCookie, type RangeDownloadFs, type RangeDownloadResult } from "./range-download";
+import * as filesystem from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 
 function sanitizedStepName(s: string) {
   return s.replace(/\s+/g, " ").trim().replace(/\b\d{4,}\b/g, "#").slice(0, 48);
@@ -52,11 +56,115 @@ type Observation = {
   screenshot: boolean;
 };
 
+/**
+ * Clipboard read expression reused by both the legacy `act` path and `browser_act`. It prefers the page runtime's own
+ * `readClipboardPayload()` (text + htmlImages + binary imageBlobs) and otherwise inlines the same logic.
+ */
+const CLIPBOARD_READ_EXPRESSION = `(async () => {
+  if (typeof __novaBrowser !== "undefined" && typeof __novaBrowser?.readClipboardPayload === "function") {
+    return await __novaBrowser.readClipboardPayload();
+  }
+  let text = "";
+  const htmlImages = [];
+  const imageBlobs = [];
+  let ok = false;
+  const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp"];
+  if (navigator.clipboard?.read) {
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        if (!text && item.types.includes("text/plain")) {
+          text = await (await item.getType("text/plain")).text();
+          ok = true;
+        }
+        if (item.types.includes("text/html")) {
+          const html = await (await item.getType("text/html")).text();
+          const re = /<img\\b[^>]*\\bsrc\\s*=\\s*(?:"([^"]+)"|'([^']+)')/gi;
+          let m;
+          while ((m = re.exec(html)) && htmlImages.length < 60) {
+            const raw = (m[1] || m[2] || "").trim();
+            if (!raw || raw.startsWith("data:image/gif;base64,R0lGOD")) continue;
+            const dm = /^data:(image\\/(?:png|jpeg|webp));base64,([\\s\\S]+)$/i.exec(raw);
+            if (dm) {
+              const b64 = dm[2].replace(/\\s+/g, "");
+              if (b64.length >= 128 && (b64.length * 3) / 4 <= 8 * 1024 * 1024 && imageBlobs.length < 4) {
+                imageBlobs.push({ mime: dm[1].toLowerCase(), base64: b64 });
+              }
+              continue;
+            }
+            try {
+              const resolved = new URL(raw, location.href).href;
+              if (/^https?:\\/\\//i.test(resolved) && !htmlImages.includes(resolved)) htmlImages.push(resolved);
+            } catch {}
+          }
+          ok = true;
+        }
+        const imageType = item.types.find((t) => IMAGE_MIMES.includes(t));
+        if (imageType && imageBlobs.length < 4) {
+          try {
+            const blob = await item.getType(imageType);
+            if (blob.size > 0 && blob.size <= 8 * 1024 * 1024) {
+              const buf = new Uint8Array(await blob.arrayBuffer());
+              let bin = "";
+              for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+              imageBlobs.push({ mime: imageType, base64: btoa(bin) });
+              ok = true;
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+  if (!ok && navigator.clipboard?.readText) {
+    try { text = await navigator.clipboard.readText(); ok = true; } catch {}
+  }
+  const MAX = 128 * 1024;
+  const truncated = text.length > MAX;
+  return {
+    text: truncated ? text.slice(0, MAX) : text,
+    ...(truncated ? { truncated: true, totalChars: text.length } : {}),
+    ...(htmlImages.length ? { htmlImages } : {}),
+    ...(imageBlobs.length ? { imageBlobs } : {}),
+  };
+})()`;
+
 /** Default navigation settle bound while the page is still loading. */
 export const NAVIGATION_SETTLE_MS = 4000;
 
 /** Attempts at observing a tab while a navigation keeps replacing its frames or contexts. */
 export const CONTEXT_RETRIES = 4;
+
+/** Server-side Range engine settings for accelerated / sticky-slow downloads. */
+const DEFAULT_DOWNLOAD_CONCURRENCY = 4;
+const DEFAULT_DOWNLOAD_MAX_BYTES = 512 << 20;
+/** Office workbooks above this size are better read sheet-by-sheet than downloaded whole. */
+const SLOW_XLSX_MAX_BYTES = 128 << 20;
+const SLOW_DOWNLOAD_MIN_BYTES = 16 << 20;
+const SLOW_DOWNLOAD_MIN_SECONDS = 5;
+const SLOW_DOWNLOAD_RATE_BYTES_PER_SEC = 512 * 1024;
+const SLOW_DOWNLOAD_MIN_REMAINING_SECONDS = 60;
+
+/**
+ * Heuristic for "this download will not finish in a useful time": big enough to matter, measurable (started a
+ * while ago), slow on average, and with more than a minute still to go at the current rate.
+ */
+function isSlowLargeDownload(dl: Obj): boolean {
+  const totalBytes = Number(dl?.totalBytes);
+  const bytesReceived = Number(dl?.bytesReceived) || 0;
+  if (!Number.isFinite(totalBytes) || totalBytes < SLOW_DOWNLOAD_MIN_BYTES) return false;
+  // Reuse the shared workbook predicate so legacy binary .xls is never treated as a big .xlsx.
+  if (isXlsxDownloadRow(dl) && totalBytes > SLOW_XLSX_MAX_BYTES) return false;
+  if (totalBytes > DEFAULT_DOWNLOAD_MAX_BYTES) return false;
+  const startedAt = Number.isFinite(Number(dl?.startTime)) && Number(dl?.startTime) > 0
+    ? Number(dl.startTime)
+    : Date.parse(String(dl?.startTime || "")) || 0;
+  const elapsedSec = (Date.now() - startedAt) / 1000;
+  if (!startedAt || elapsedSec < SLOW_DOWNLOAD_MIN_SECONDS) return false;
+  const rate = bytesReceived / elapsedSec;
+  if (rate >= SLOW_DOWNLOAD_RATE_BYTES_PER_SEC) return false;
+  return (totalBytes - bytesReceived) / Math.max(1, rate) > SLOW_DOWNLOAD_MIN_REMAINING_SECONDS;
+}
+
 /** CDP errors meaning the frame or its execution context went away (a navigation), not that the page failed. */
 export const contextLost = (message?: string) =>
   /Cannot find context with specified id|Execution context was destroyed|No frame for given id|Cannot find default execution context|Inspected target navigated or closed/i.test(String(message || ""));
@@ -343,6 +451,124 @@ export class Chrome {
     } catch {}
     return undefined;
   }
+
+  /** Best-effort cancel of a still-running Chrome download so a server-side reader can free the bandwidth. */
+  async cancelDownloadBestEffort(downloadId: string, signal?: AbortSignal): Promise<void> {
+    if (!downloadId) return;
+    await this.bridge
+      .request(
+        "download_cancel",
+        { downloadId },
+        AbortSignal.any([AbortSignal.timeout(3000), ...(signal ? [signal] : [])]),
+      )
+      .catch(() => {});
+  }
+
+  /**
+   * Resolve where a download lives and how to fetch it with the current browser session: either an already
+   * finalized local file, or the full remote URL plus matching cookies, Referer and proxy.
+   */
+  async resolveDownloadContext(
+    owner: string,
+    args: { url?: string; downloadId?: string; tab?: string },
+    signal: AbortSignal,
+  ): Promise<{
+    url?: string;
+    localPath?: string;
+    cookies: BrowserCookie[];
+    referer?: string;
+    proxy?: string;
+    downloadId?: string;
+    downloadItem?: Obj;
+  }> {
+    const directory = this.downloadTarget?.directory;
+    const fs = this.downloadTarget?.fs || filesystem;
+    let downloadId: string | undefined;
+    if (args.downloadId !== undefined && args.downloadId !== null && String(args.downloadId).trim() !== "") {
+      const raw = String(args.downloadId).trim();
+      assert(/^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) && Number(raw) > 0, "downloadId 必须为正整数字符串");
+      downloadId = raw;
+    }
+    const explicitUrl = typeof args.url === "string" && args.url.trim() ? httpURL(args.url).href : undefined;
+    assert(downloadId || explicitUrl, "downloadId 或 url 至少需要一个");
+
+    let item: Obj | undefined;
+    if (downloadId) {
+      const found = await this.bridge.request("downloads", { downloadId }, signal);
+      const rows: Obj[] = Array.isArray(found?.downloads) ? found.downloads : found?.download ? [found.download] : [];
+      item = rows.find((row: Obj) => String(row?.id) === downloadId);
+      if (item?.state === "complete" && typeof item.path === "string" && item.path) {
+        const inDir = directory ? dirname(resolve(item.path)) === resolve(directory) : true;
+        if (inDir) {
+          const stored = await fs.stat(resolve(item.path)).catch(() => undefined);
+          if (stored?.isFile()) {
+            return { localPath: item.path, downloadId, downloadItem: item, cookies: [], referer: undefined, proxy: undefined };
+          }
+        }
+      }
+    }
+
+    const fromItem = typeof item?.finalUrl === "string" && /^https?:\/\//i.test(item.finalUrl)
+      ? item.finalUrl
+      : typeof item?.url === "string" && /^https?:\/\//i.test(item.url)
+        ? item.url
+        : undefined;
+    const url = explicitUrl || fromItem;
+    if (!url) {
+      assert(!item?.urlTruncated, "该下载记录的直链已被截断，请重新提供完整 url 后再按需读取");
+      throw Error("未获取到该下载记录的完整 http(s) 直链，请传入 url 后重试");
+    }
+
+    const [cookieRes, referer, proxy] = await Promise.all([
+      this.bridge
+        .request("cookies_export", {}, AbortSignal.any([AbortSignal.timeout(5000), signal]))
+        .catch(() => ({ cookies: [] })),
+      this.resolveDownloadReferer(owner, args.tab, signal),
+      this.downloadTarget?.proxy ? this.downloadTarget.proxy().catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    return {
+      url,
+      cookies: Array.isArray(cookieRes?.cookies) ? cookieRes.cookies : [],
+      referer,
+      proxy,
+      ...(downloadId ? { downloadId } : {}),
+      ...(item ? { downloadItem: item } : {}),
+    };
+  }
+
+  /** Shared shape for a download completed by the server-side Range engine instead of Chrome. */
+  private rangeReceipt(
+    rangeRes: RangeDownloadResult,
+    downloadId: string,
+    mode: "range_fallback" | "range_accelerated",
+    extra: Obj = {},
+  ): Obj {
+    const mapped = {
+      id: downloadId,
+      url: rangeRes.url,
+      finalUrl: rangeRes.finalUrl,
+      path: rangeRes.savedPath,
+      state: "complete",
+      bytesReceived: rangeRes.bytesReceived,
+      totalBytes: rangeRes.totalBytes,
+      error: null,
+      canResume: false,
+      exists: true,
+      mime: rangeRes.mime,
+    };
+    return {
+      scope: "browser",
+      queriedAt: Date.now(),
+      downloadId,
+      download: mapped,
+      downloads: [mapped],
+      downloadMode: mode,
+      chunkCount: rangeRes.chunkCount,
+      chunkRetries: rangeRes.chunkRetries,
+      urlRefreshes: rangeRes.urlRefreshes,
+      ...extra,
+    };
+  }
   private async download(owner: string, args: Obj, signal: AbortSignal) {
     const hasDownloadId = args.downloadId !== undefined && args.downloadId !== null && String(args.downloadId).trim() !== "";
     const hasUrl = typeof args.url === "string" && args.url.trim().length > 0;
@@ -371,6 +597,71 @@ export class Chrome {
       assert(Number.isFinite(waitMs) && waitMs >= 0 && waitMs <= 20000, "waitMs 须在 0–20000 之间");
       payload.waitMs = Math.round(waitMs);
     }
+
+    // Explicit opt-in: skip Chrome's single stream entirely and fetch with concurrent Range workers right away.
+    // This must run before the Chrome download so an accelerate call never starts (and waits on) a second transfer.
+    let accelerateError: string | undefined;
+    if (args.accelerate === true && this.downloadTarget?.directory) {
+      try {
+        const ctx = await this.resolveDownloadContext(
+          owner,
+          { url, downloadId: payload.downloadId, tab: args.tab },
+          signal,
+        );
+        const downloadId = String(ctx.downloadId || payload.downloadId || `range-${id()}`);
+        // Already finalized on disk: report it as complete instead of starting any transfer.
+        if (ctx.localPath) {
+          const item = ctx.downloadItem || {};
+          const saved = {
+            id: downloadId,
+            url: item.url ?? url,
+            finalUrl: item.finalUrl ?? item.url ?? url,
+            path: ctx.localPath,
+            state: "complete",
+            bytesReceived: Number(item.bytesReceived) || 0,
+            totalBytes: Number(item.totalBytes) || 0,
+            error: null,
+            canResume: false,
+            exists: true,
+            ...(item.mime ? { mime: item.mime } : {}),
+          };
+          const already: Obj = {
+            scope: "browser",
+            queriedAt: Date.now(),
+            downloadId,
+            download: saved,
+            downloads: [saved],
+            downloadMode: "range_accelerated",
+            notice: "该下载已完整落在私有下载目录，未重复发起任何下载；可直接用 read 读取保存路径。",
+          };
+          return this.downloadReceipt ? this.downloadReceipt(already, downloadId) : already;
+        }
+        const rangeRes = await rangeDownload({
+          url: ctx.url!,
+          directory: this.downloadTarget.directory,
+          filename: payload.filename,
+          cookies: ctx.cookies,
+          referer: ctx.referer,
+          proxy: ctx.proxy,
+          concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+          maxBytes: DEFAULT_DOWNLOAD_MAX_BYTES,
+          signal,
+          fs: this.downloadTarget.fs,
+        });
+        if (ctx.downloadId && ctx.downloadItem?.state === "in_progress") {
+          await this.cancelDownloadBestEffort(ctx.downloadId, signal);
+        }
+        const accelerated = this.rangeReceipt(rangeRes, downloadId, "range_accelerated", {
+          notice:
+            "已按要求切换服务端并发 HTTP Range 分片下载完成，原慢速 Chrome 任务已尽力释放；可直接用 read 读取保存路径。",
+        });
+        return this.downloadReceipt ? this.downloadReceipt(accelerated, downloadId) : accelerated;
+      } catch (accelerateErr: any) {
+        // Fall back to the normal Chrome path below and report why acceleration was skipped.
+        accelerateError = String(accelerateErr?.message || accelerateErr);
+      }
+    }
+
     let result: Obj;
     try {
       result = await this.bridge.request("download", payload, signal);
@@ -381,6 +672,7 @@ export class Chrome {
       }
       throw error;
     }
+    if (accelerateError) result = { ...result, rangeFallbackError: accelerateError };
 
     // Automatic HTTP Range chunked fallback when Chrome download fails (canResume=false or auto-resumes exhausted).
     const dl = result?.download;
@@ -388,6 +680,7 @@ export class Chrome {
       url ||
       (typeof dl?.url === "string" && /^https?:\/\//i.test(dl.url) ? dl.url : undefined) ||
       (typeof dl?.finalUrl === "string" && /^https?:\/\//i.test(dl.finalUrl) ? dl.finalUrl : undefined);
+
     if (dl?.state === "interrupted" && this.downloadTarget?.directory && fallbackUrl) {
       try {
         const [cookieRes, referer, proxy] = await Promise.all([
@@ -405,42 +698,69 @@ export class Chrome {
           cookies,
           referer,
           proxy,
+          concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+          maxBytes: DEFAULT_DOWNLOAD_MAX_BYTES,
           signal,
           fs: this.downloadTarget.fs,
         });
         const downloadId = String(result.downloadId || dl.id || `range-${id()}`);
-        const mapped = {
-          id: downloadId,
-          url: rangeRes.url,
-          finalUrl: rangeRes.finalUrl,
-          path: rangeRes.savedPath,
-          state: "complete",
-          bytesReceived: rangeRes.bytesReceived,
-          totalBytes: rangeRes.totalBytes,
-          error: null,
-          canResume: false,
-          exists: true,
-          mime: rangeRes.mime,
-        };
-        const fallbackResult: Obj = {
-          scope: "browser",
-          queriedAt: Date.now(),
-          downloadId,
-          download: mapped,
-          downloads: [mapped],
-          downloadMode: "range_fallback",
-          chunkCount: rangeRes.chunkCount,
-          chunkRetries: rangeRes.chunkRetries,
-          urlRefreshes: rangeRes.urlRefreshes,
+        const fallbackResult = this.rangeReceipt(rangeRes, downloadId, "range_fallback", {
           resumeAttempts: Number(result.resumeAttempts) || 0,
           previousChromeError: dl.error || null,
           notice: "Chrome 单流下载中断，已自动通过 HTTP Range 分片兜底完成下载，可直接用 read 读取保存路径。",
-        };
+        });
         return this.downloadReceipt ? this.downloadReceipt(fallbackResult, downloadId) : fallbackResult;
       } catch (fallbackErr: any) {
         result = {
           ...result,
           rangeFallbackError: String(fallbackErr?.message || fallbackErr),
+        };
+      }
+    }
+
+    // Slow big download still running in Chrome: try the server-side Range engine and, when it wins, cancel the
+    // browser's stream so both transfers do not compete for bandwidth. Any failure leaves Chrome untouched.
+    const slowTakeover =
+      dl?.state === "in_progress" &&
+      args.waitMs !== 0 &&
+      !!this.downloadTarget?.directory &&
+      !!fallbackUrl &&
+      !dl.urlTruncated &&
+      isSlowLargeDownload(dl);
+    if (slowTakeover) {
+      try {
+        const [cookieRes, referer, proxy] = await Promise.all([
+          this.bridge
+            .request("cookies_export", {}, AbortSignal.any([AbortSignal.timeout(5000), signal]))
+            .catch(() => ({ cookies: [] })),
+          this.resolveDownloadReferer(owner, args.tab, signal),
+          this.downloadTarget!.proxy ? this.downloadTarget!.proxy().catch(() => undefined) : Promise.resolve(undefined),
+        ]);
+        const rangeRes = await rangeDownload({
+          url: fallbackUrl!,
+          directory: this.downloadTarget!.directory,
+          filename: payload.filename,
+          cookies: Array.isArray(cookieRes?.cookies) ? cookieRes.cookies : [],
+          referer,
+          proxy,
+          requireRange: true,
+          concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+          maxBytes: DEFAULT_DOWNLOAD_MAX_BYTES,
+          signal,
+          fs: this.downloadTarget!.fs,
+        });
+        const downloadId = String(result.downloadId || dl.id || `range-${id()}`);
+        await this.cancelDownloadBestEffort(downloadId, signal);
+        const accelerated = this.rangeReceipt(rangeRes, downloadId, "range_accelerated", {
+          resumeAttempts: Number(result.resumeAttempts) || 0,
+          notice:
+            "检测到该下载长时间低速，已自动切换服务端并发 HTTP Range 分片完成，并已尽力取消原浏览器慢速任务；可直接用 read 读取保存路径。",
+        });
+        return this.downloadReceipt ? this.downloadReceipt(accelerated, downloadId) : accelerated;
+      } catch (takeoverErr: any) {
+        result = {
+          ...result,
+          rangeFallbackError: String(takeoverErr?.message || takeoverErr),
         };
       }
     }
@@ -643,6 +963,31 @@ export class Chrome {
   }
   /** Screenshot files go to the owner's directory: the session (task) or the user's browser view. */
   private async fileOwner(owner: string) { return owner.startsWith("browser-view:") ? owner : await this.store.session(owner); }
+  /**
+   * Persist clipboard image payloads into `media/clip-*` and always strip the raw base64: those bytes must never
+   * reach the model context, only the resulting `/api/files/...` refs a `read` call can fetch.
+   */
+  private async materializeClipboardImages(owner: string, clipboard: Obj): Promise<Obj> {
+    const blobs = Array.isArray(clipboard?.imageBlobs) ? clipboard.imageBlobs : [];
+    if (!blobs.length) return clipboard;
+    const { imageBlobs: _drop, ...rest } = clipboard;
+    if (!this.store?.files) return rest;
+    const savedImages: Obj[] = [];
+    try {
+      // fileOwner handles the `browser-view:` owner form used by the live browser view.
+      const target = await this.fileOwner(owner);
+      for (const blob of blobs) {
+        const mime = String(blob?.mime || "").toLowerCase();
+        const data = Buffer.from(String(blob?.base64 || ""), "base64");
+        if (!/^image\/(png|jpeg|webp)$/.test(mime) || !data.length) continue;
+        const path = await this.store.files.write(target, join("media", `clip-${id()}${extForMime(mime, ".png")}`), data);
+        savedImages.push({ mime, path, url: this.store.files.url(path) });
+      }
+    } catch {
+      // Storing is best-effort: an unwritable archive must not fail the action that produced the clipboard.
+    }
+    return savedImages.length ? { ...rest, savedImages } : rest;
+  }
   /**
    * File name of an image or DOM record. The browser view only ever needs the current frame, so it overwrites one
    * file per tab (and tile); sessions keep every capture by id for read-back.
@@ -1260,6 +1605,7 @@ export class Chrome {
     progress: Obj,
     signal: AbortSignal,
     credentials: CredentialBinding[] = [],
+    owner = "",
   ) {
     signal.throwIfAborted();
     const tag = o.tabTag,
@@ -1484,46 +1830,12 @@ export class Chrome {
             const copied = await this.evaluate(
               tag,
               o.frames[progress.focus?.frame || 0],
-              `(async () => {
-                let text = "";
-                const htmlImages = [];
-                let ok = false;
-                if (navigator.clipboard?.read) {
-                  try {
-                    const items = await navigator.clipboard.read();
-                    for (const item of items) {
-                      if (!text && item.types.includes("text/plain")) {
-                        text = await (await item.getType("text/plain")).text();
-                        ok = true;
-                      }
-                      if (item.types.includes("text/html")) {
-                        const html = await (await item.getType("text/html")).text();
-                        const re = /<img\\b[^>]*\\bsrc\\s*=\\s*(?:"([^"]+)"|'([^']+)')/gi;
-                        let m;
-                        while ((m = re.exec(html)) && htmlImages.length < 60) {
-                          const raw = (m[1] || m[2] || "").trim();
-                          if (!raw || raw.startsWith("data:image/gif;base64,R0lGOD")) continue;
-                          try {
-                            const resolved = new URL(raw, location.href).href;
-                            if (/^https?:\\/\\//i.test(resolved) && !htmlImages.includes(resolved)) htmlImages.push(resolved);
-                          } catch {}
-                        }
-                        ok = true;
-                      }
-                    }
-                  } catch {}
-                }
-                if (!ok) text = await navigator.clipboard.readText();
-                const MAX = 128 * 1024;
-                const truncated = text.length > MAX;
-                return {
-                  text: truncated ? text.slice(0, MAX) : text,
-                  ...(truncated ? { truncated: true, totalChars: text.length } : {}),
-                  ...(htmlImages.length ? { htmlImages } : {}),
-                };
-              })()`,
+              CLIPBOARD_READ_EXPRESSION,
             );
-            progress.clipboard = copied && typeof copied === "object" ? copied : { text: String(copied ?? "") };
+            progress.clipboard = await this.materializeClipboardImages(
+              owner,
+              copied && typeof copied === "object" ? copied : { text: String(copied ?? "") },
+            );
           } catch {
             progress.clipboard = {
               unavailable: true,
@@ -2219,22 +2531,46 @@ export class Chrome {
           if (args.notes !== undefined) out.notes = args.notes;
           if (openedVisible.length) out.openedTabs = compactBrowserTabs(openedVisible);
           if (res.clipboard && typeof res.clipboard === "object") {
-            out.clipboard = res.clipboard;
+            out.clipboard = await this.materializeClipboardImages(owner, res.clipboard);
           } else if (res.ok && mappedSteps.some((s) => s.op === "press" && /^(Ctrl|Control|Meta|Cmd)\+C$/i.test(String(s.key || "")))) {
+            // The extension skipped the copy readback: grant clipboard access and read the full payload
+            // (text + htmlImages + binary imageBlobs) instead of degrading to plain readText().
+            const copyHint = "若为在线表格，请优先通过菜单导出为 .xlsx 后用 read 读取，或 browser_download(downloadId=..., sheet=...) 远程按需解析";
             try {
-              const clipRes = await this.bridge.request("eval", { tabTag: finalTag, code: "navigator.clipboard.readText()", withView: false }, AbortSignal.timeout(1500));
-              if (clipRes?.ok && typeof clipRes.value === "string") {
-                out.clipboard = { text: clipRes.value };
+              let origin: string | undefined;
+              try {
+                const u = new URL(String(prevSnap?.url || ""));
+                if (u.protocol === "http:" || u.protocol === "https:") origin = u.origin;
+              } catch {}
+              if (origin) {
+                await this.cdp(finalTag, "Browser.grantPermissions", {
+                  permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+                  origin,
+                }).catch(() => {});
+              }
+              const clipRes = await this.bridge.request(
+                "eval",
+                { tabTag: finalTag, code: CLIPBOARD_READ_EXPRESSION, withView: false },
+                AbortSignal.timeout(4000),
+              );
+              const value = clipRes?.value;
+              // Three failure shapes must surface as unavailable, never as an empty or `{ ok: false }` clipboard:
+              // the bridge rejected the eval, the page runtime reported ok=false, or no value came back at all.
+              const failed = clipRes?.ok === false || (value && typeof value === "object" && value.ok === false) || !value;
+              if (failed) {
+                const reason = clipRes?.error
+                  || (value && typeof value === "object" ? value.error : undefined)
+                  || "permission denied";
+                out.clipboard = { unavailable: true, notice: `剪贴板读取失败（${reason}）；${copyHint}` };
               } else {
-                out.clipboard = {
-                  unavailable: true,
-                  notice: `剪贴板读取失败（${clipRes?.error || "permission denied"}）；若为在线表格，请优先通过菜单导出为 .xlsx 后用 read 读取`,
-                };
+                out.clipboard = typeof value === "object"
+                  ? await this.materializeClipboardImages(owner, value)
+                  : { text: String(value) };
               }
             } catch (e: any) {
               out.clipboard = {
                 unavailable: true,
-                notice: `剪贴板读取失败（${String(e?.message || e || "timeout")}）；若为在线表格，请优先通过菜单导出为 .xlsx 后用 read 读取`,
+                notice: `剪贴板读取失败（${String(e?.message || e || "timeout")}）；${copyHint}`,
               };
             }
           }
@@ -2293,6 +2629,7 @@ export class Chrome {
           tab: args.tab,
           filename: args.filename,
           waitMs: args.waitMs,
+          accelerate: args.accelerate,
         }, signal);
       }
 
@@ -2662,7 +2999,7 @@ export class Chrome {
     }
     for (const [index, action] of actions.entries()) {
       try {
-        await this.action(o, action, a, cwd, progress, signal, credentials);
+        await this.action(o, action, a, cwd, progress, signal, credentials, owner);
         progress.completed++;
         if (index + 1 < actions.length) {
           await discover();

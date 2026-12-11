@@ -97,7 +97,7 @@
   },
   {
     "name": "browser_act",
-    "description": "在当前绑定（或指定）标签页上按顺序执行 1–12 个指针与键盘动作。页面内所有点击、聚焦输入、悬停、拖拽、滚动均通过可见的虚拟鼠标指针完成：优先使用截图/列表里的元素编号 id，Canvas 或无 DOM 区域可直接传截图像素坐标 x/y（与最新截图 1:1 对齐）。type 传入 id 或 x/y 时会自动移动指针点击聚焦、默认清空原值（clear=false 可追加）、支持 submit=true 输入后直接回车。下拉框/筛选弹层没有确认按钮时，用 op=\"dismiss\" 自动点击弹层外安全空白处收起并使选择生效（若未关闭自动补发 Escape）。同屏确定步骤合并到一次 steps 批量执行，完成后自动返回最新状态与新截图。Canvas 表格含图片时必须导出为 .xlsx（勿改选 .csv，CSV 会丢失全部嵌入图片），再用 read(path=\"...xlsx\", sheet=...) 按页签按需解析文字与嵌入原图；禁止导出时可用 press Ctrl+C 读取剪贴板 TSV 与 HTML 图片直链。",
+    "description": "在当前绑定（或指定）标签页上按顺序执行 1–12 个指针与键盘动作。页面内所有点击、聚焦输入、悬停、拖拽、滚动均通过可见的虚拟鼠标指针完成：优先使用截图/列表里的元素编号 id，Canvas 或无 DOM 区域可直接传截图像素坐标 x/y（与最新截图 1:1 对齐）。type 传入 id 或 x/y 时会自动移动指针点击聚焦、默认清空原值（clear=false 可追加）、支持 submit=true 输入后直接回车。下拉框/筛选弹层没有确认按钮时，用 op=\"dismiss\" 自动点击弹层外安全空白处收起并使选择生效（若未关闭自动补发 Escape）。同屏确定步骤合并到一次 steps 批量执行，完成后自动返回最新状态与新截图。Canvas 表格含图片时必须导出为 .xlsx（勿改选 .csv，CSV 会丢失全部嵌入图片），再用 read(path=\"...xlsx\", sheet=...) 按页签按需解析文字与嵌入原图；若大表仍在缓慢下载，直接调 browser_download(downloadId=..., sheet=\"目标页签名\") 远程按需解析单页签与高清原图（不确定页签名先传 sheet=\"*\"），或传 accelerate=true 切换并发分片加速；禁止导出时可用 press Ctrl+C 读取剪贴板 TSV 与 HTML 图片直链。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -196,7 +196,7 @@
   },
   {
     "name": "browser_download",
-    "description": "通过授权 Chrome 携带当前浏览器登录态/Cookie 静默下载指定 http(s) 原文件（如原图、PDF、附件等）到浏览器下载目录，支持瞬时断网自动断点续传、显式传入 downloadId 续传已中断/暂停任务，以及不可续传时的 HTTP Range 分片兜底；等待完成后返回实际保存路径与状态（可直接用 read 查看，超大图可传 read.crop 局部裁剪看细节）。网址只用用户给的或页面观察里已有的链接，不猜。若大文件在等待窗口内未下完，会返回 downloadId 和当前进度，稍后用 browser_debug(kind=\"downloads\", downloadId=...) 查询进度，不要重复发起下载。",
+    "description": "通过授权 Chrome 携带当前浏览器登录态/Cookie 静默下载指定 http(s) 原文件（如原图、PDF、附件等）到浏览器下载目录，支持瞬时断网自动断点续传、显式传入 downloadId 续传已中断/暂停任务，以及不可续传时的 HTTP Range 分片兜底；等待完成后返回实际保存路径与状态（可直接用 read 查看，超大图可传 read.crop 局部裁剪看细节）。目标为 .xlsx/.xlsm 工作簿（含超大表格或正在缓慢下载的 downloadId）时可传 sheet 不经整包落盘直接按需远程解析指定工作表并提取高清原图；传 accelerate=true 则立即改用服务端并发 HTTP Range 分片下载。网址只用用户给的或页面观察里已有的链接，不猜。若大文件在等待窗口内未下完，会返回 downloadId 和当前进度，稍后用 browser_debug(kind=\"downloads\", downloadId=...) 查询进度，不要重复发起下载。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -228,6 +228,26 @@
           "minimum": 0,
           "maximum": 20000,
           "description": "可选：发起或续传下载后最多等待完成的毫秒数，默认 15000；超时未完成不会取消下载"
+        },
+        "sheet": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "可选：目标为 .xlsx/.xlsm 工作簿（含超大表格或正在缓慢下载的 downloadId）时，无需等待整包落盘，直接通过 HTTP Range 携带当前浏览器登录态按需远程解析指定工作表（传页签名或 1-based 序号）并仅提取该页签的高清原图供 read 查看；不确定页签名时可传 \"*\" 列出全部页签与文字索引（延迟加载图片）"
+        },
+        "accelerate": {
+          "type": "boolean",
+          "description": "可选：为 true 时，对大文件或慢速进行中的 downloadId 立即切换服务端并发 HTTP Range 分片下载（最高 512 MiB），完成后自动取消原慢速 Chrome 任务"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "可选：仅配合 sheet 对超长工作表输出分页续读（1-based 起始行）"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "可选：仅配合 sheet 控制返回行数"
         }
       },
       "required": [],
