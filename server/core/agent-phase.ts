@@ -263,6 +263,7 @@ export function extractPhaseEvidence(
   const screenshotMap = new Map<string, { url: string; path?: string }>();
   const docPaths = new Set<string>();
   const tabErrors = new Map<string, string>();
+  const tabViewErrors = new Map<string, string>();
   const globalErrors = new Set<string>();
 
   const isNoiseUrl = (u: string) => /\/service_worker\/|sw_iframe\.html/i.test(u);
@@ -459,6 +460,14 @@ export function extractPhaseEvidence(
 
     if (isBrowserToolName(name)) {
       const tabTag = typeof parsed?.tabTag === "string" ? parsed.tabTag : typeof parsed?.tab === "string" ? parsed.tab : undefined;
+      if (typeof parsed?.viewError === "string" && parsed.viewError) {
+        const msg = `${name}: ${clean(parsed.viewError, 240, redact)}`;
+        if (tabTag) tabViewErrors.set(tabTag, msg);
+        else if (globalErrors.size < 12) globalErrors.add(msg);
+      } else if (tabTag && ((typeof parsed?.snapshotId === "string" && parsed.snapshotId) || typeof parsed?.observeMs === "number")) {
+        // A real view on the same tab proves the earlier timeout was transient.
+        tabViewErrors.delete(tabTag);
+      }
       if (Array.isArray(parsed?.tabs)) {
         for (const tab of parsed.tabs) {
           if (!tab || typeof tab !== "object") continue;
@@ -553,7 +562,7 @@ export function extractPhaseEvidence(
     }
   }
 
-  const errors = [...new Set([...tabErrors.values(), ...globalErrors])].slice(0, 12);
+  const errors = [...new Set([...tabErrors.values(), ...tabViewErrors.values(), ...globalErrors])].slice(0, 12);
   const allShots = [...screenshotMap.values()];
   const assistantText = messages
     .filter((m) => m.role === "assistant" && typeof m.text === "string" && m.text)

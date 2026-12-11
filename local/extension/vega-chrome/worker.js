@@ -776,7 +776,8 @@ async function evalFrame(tabId, cdpSessionId, frameId, expression, opts = {}) {
 
 async function waitForLoad(tabId, budgetMs = 7000, expiresAt) {
   const st = getState(tabId);
-  const exp = typeof expiresAt === 'object' ? expiresAt?.expiresAt : expiresAt;
+  const budget = asBudget(expiresAt);
+  const exp = budget.expiresAt;
   const hardCap = exp ? Math.max(Date.now() + 500, exp - 5000) : Date.now() + budgetMs;
   const deadline = Math.min(Date.now() + budgetMs, hardCap);
   const navDeadline = Math.min(deadline, Date.now() + Math.max(1500, Math.floor(budgetMs * 0.65)));
@@ -789,7 +790,8 @@ async function waitForLoad(tabId, budgetMs = 7000, expiresAt) {
         await attach(tab, expiresAt).catch(() => null);
       }
       if (!attached.has(tabId)) break;
-      const rs = await cdp(tabId, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true, silent: true }, null, 1500)
+      // Native timeout keeps a wedged renderer from leaving an unbounded evaluation queued behind the probe.
+      const rs = await cdp(tabId, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true, silent: true, timeout: 1500 }, null, 1500)
         .then(r => r?.result?.value).catch(() => 'complete');
       if (rs === 'complete') break;
     }
@@ -801,12 +803,18 @@ async function waitForLoad(tabId, budgetMs = 7000, expiresAt) {
   }
   if (attached.has(tabId)) {
     if (!st.mainFrameId) {
-      const tree = await cdp(tabId, 'Page.getFrameTree', {}, null, 1500).catch(() => null);
+      const tree = await cdp(tabId, 'Page.getFrameTree', {}, null, Math.min(1500, Math.max(300, deadline - Date.now()))).catch(() => null);
       st.mainFrameId = tree?.frameTree?.frame?.id || '';
     }
     if (st.mainFrameId) {
-      const remain = Math.max(220, Math.min(4500, deadline - Date.now()));
-      await evalFrame(tabId, null, st.mainFrameId, `typeof __novaBrowser.waitContent === 'function' ? __novaBrowser.waitContent(${remain}) : __novaBrowser.waitQuiet(80, 220)`).catch(() => {});
+      const left = deadline - Date.now();
+      if (left > 80) {
+        const remain = Math.max(220, Math.min(4500, left));
+        const evalCap = Math.max(400, Math.min(remain + 1200, budget.remaining(remain + 1200, scaledReserve(budget, 500))));
+        const cdpCap = Math.max(300, Math.min(remain + 600, evalCap));
+        // Budget-bound the settle probe; omitting these opts fell back to a 10s eval with no CDP timeout.
+        await evalFrame(tabId, null, st.mainFrameId, `typeof __novaBrowser.waitContent === 'function' ? __novaBrowser.waitContent(${remain}) : __novaBrowser.waitQuiet(80, 220)`, { timeoutMs: evalCap, cdpTimeoutMs: cdpCap, budget, skipCursor: true }).catch(() => {});
+      }
     }
   }
 }
@@ -905,6 +913,33 @@ async function runWindowShot(tab, fn, budget = null) {
   }
 }
 
+// Read-only observe timeouts are not action hazards: classify the real browser context (single content tab? still loading?) instead of warning about replay.
+async function formatReadOnlyViewTimeout(tab, err, fallbackMethod = '') {
+  const method = extractTimeoutMethod(err) || fallbackMethod;
+  const suffix = method ? ` (${method})` : '';
+  const freshTab = await Promise.resolve(chrome.tabs?.get?.(tab?.id)).catch(() => null);
+  const allTabs = await Promise.resolve(chrome.tabs?.query?.({})).catch(() => null);
+  const contentTabs = Array.isArray(allTabs)
+    ? allTabs.filter(t => {
+        const u = String(t?.url || t?.pendingUrl || '').trim();
+        return u && u !== 'about:blank' && permittedUrl(u);
+      }).length
+    : null;
+  const targetTab = freshTab || tab;
+  const tabLoading = Boolean(targetTab && ((targetTab.status && targetTab.status !== 'complete') || targetTab.pendingUrl));
+  if (contentTabs !== null && contentTabs <= 1) {
+    if (tabLoading) {
+      return `Chrome 调试命令响应超时（当前仅此 1 个内容标签且仍处于加载中，非多标签并发争抢；页面脚本初始化阻塞主线程或资源加载卡住）；只读观察未修改页面，若已是单标签串行仍超时，请优先排查目标页面加载或脚本状态${suffix}`;
+    }
+    return `Chrome 调试命令响应超时（当前仅此 1 个内容标签，非多标签并发争抢；目标页面渲染主线程持续无响应，常见于脚本死循环、持续重渲染或重型同步计算）；只读观察未修改页面，单标签串行下复现请优先排查目标页面自身或近期前端代码变更${suffix}`;
+  }
+  const stateParts = [];
+  if (tabLoading) stateParts.push('标签仍在加载中');
+  if (contentTabs !== null && contentTabs > 1) stateParts.push(`当前共有 ${contentTabs} 个内容标签`);
+  const detail = stateParts.length ? `（${stateParts.join('，')}）` : '';
+  return `Chrome 调试命令响应超时${detail}（页面渲染主线程无响应，可能是目标页面脚本阻塞主线程，或并发/同源标签过多导致争抢）；只读观察未修改页面，可先关闭无关标签并改为单标签串行复测，若单标签仍超时则属于目标页面自身主线程阻塞${suffix}`;
+}
+
 async function tryView(tab, viewOpts, budget) {
   try {
     const view = await doView(tab, viewOpts, budget);
@@ -917,12 +952,25 @@ async function tryView(tab, viewOpts, budget) {
 
 async function doView(tab, opts = {}, budgetOrExpiresAt) {
   const budget = asBudget(budgetOrExpiresAt);
-  const st = await attach(tab, budget);
+  // Only read-only timeout failures get the context-aware copy; everything else propagates unchanged.
+  const readOnlyTimeout = async (err, fallbackMethod = '') => (/响应超时|timeout/i.test(String(err?.message || err))
+    ? Error(await formatReadOnlyViewTimeout(tab, err, fallbackMethod))
+    : err);
+  let st;
+  try {
+    st = await attach(tab, budget);
+  } catch (err) {
+    throw await readOnlyTimeout(err);
+  }
   const skipCursor = Boolean(opts.skipCursor) || isHeadlessRuntime();
   if (!skipCursor) st.cursorActive = true;
   if (!st.mainFrameId) {
-    const tree = await cdp(tab.id, 'Page.getFrameTree', {}, null, budget.remaining(4000, scaledReserve(budget, 200)));
-    st.mainFrameId = tree?.frameTree?.frame?.id || '';
+    try {
+      const tree = await cdp(tab.id, 'Page.getFrameTree', {}, null, budget.remaining(4000, scaledReserve(budget, 200)));
+      st.mainFrameId = tree?.frameTree?.frame?.id || '';
+    } catch (err) {
+      throw await readOnlyTimeout(err, 'Page.getFrameTree');
+    }
   }
   if (!skipCursor) {
     await evalCursor(
@@ -949,12 +997,17 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
     idOffset: 0,
   });
   const obsTimeout = budget.remaining(10000, scaledReserve(budget, 300));
-  const mainVal = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.observe(${obsArg})`, {
-    timeoutMs: obsTimeout,
-    cdpTimeoutMs: obsTimeout,
-    budget,
-    skipCursor,
-  });
+  let mainVal;
+  try {
+    mainVal = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.observe(${obsArg})`, {
+      timeoutMs: obsTimeout,
+      cdpTimeoutMs: obsTimeout,
+      budget,
+      skipCursor,
+    });
+  } catch (err) {
+    throw await readOnlyTimeout(err, 'Runtime.evaluate');
+  }
   const items = Array.isArray(mainVal?.items) ? [...mainVal.items] : [];
   let text = mainVal?.text || '';
   let overlay = mainVal?.overlay ?? null;

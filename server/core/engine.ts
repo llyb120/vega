@@ -4997,13 +4997,27 @@ export class Engine {
         redact,
       ).catch(() => {});
 
-      const cdpContentionReason = (specialist === "browser_agent" || specialist === "ui_polish_agent")
-        ? detectCdpContentionReason(evidence, briefResult)
+      const cdpTimeout = (specialist === "browser_agent" || specialist === "ui_polish_agent")
+        ? classifyBrowserCdpTimeout(evidence, briefResult, { concurrentBrowser })
         : undefined;
-      if (cdpContentionReason && outcome.value && typeof outcome.value === "object") {
-        (outcome.value as Obj).cdpContention = true;
-        if (concurrentBrowser && typeof (outcome.value as Obj).next === "string") {
-          (outcome.value as Obj).next = `${(outcome.value as Obj).next}（检测到并行 CDP 渲染主线程过载：${cdpContentionReason}，宿主已自动将后续浏览器阶段临时降级为单标签串行，建议减少同批并发或关闭空闲标签后继续。）`;
+      if (cdpTimeout && outcome.value && typeof outcome.value === "object") {
+        const value = outcome.value as Obj;
+        if (cdpTimeout.kind === "contention") {
+          value.cdpContention = true;
+          if (concurrentBrowser && typeof value.next === "string") {
+            value.next = `${value.next}（检测到并行 CDP 渲染主线程过载：${cdpTimeout.reason}，宿主已自动将后续浏览器阶段临时降级为单标签串行，建议减少同批并发或关闭空闲标签后继续。）`;
+          }
+        } else if (cdpTimeout.kind === "single_tab_hang") {
+          // Already single-tab: serial throttling would only burn retries against a wedged page.
+          value.pageMainThreadBlocked = true;
+          if (typeof value.next === "string") {
+            value.next = `${value.next}（检测到单标签页面渲染主线程持续无响应：${cdpTimeout.reason}。当前浏览器无多标签并发争抢，请优先排查目标页面自身阻塞——如脚本死循环、持续重渲染、重型同步计算或刚变更的前端代码——切勿仅按通道故障盲目等待重试。）`;
+          }
+        } else {
+          value.cdpContention = true;
+          if (typeof value.next === "string") {
+            value.next = `${value.next}（检测到页面渲染主线程 CDP 响应超时：${cdpTimeout.reason}。可能由多标签/后台页面争抢，或目标页面自身主线程阻塞（死循环、持续重渲染、加载卡死）引起；建议关闭无关标签后单标签复测，若单标签仍超时则优先排查目标页面或近期代码变更，切勿盲目等待。）`;
+          }
         }
       }
 
@@ -5015,7 +5029,7 @@ export class Engine {
         stageId: stage.id,
         isCode: specialist === "code_agent" || specialist === "ui_polish_agent",
         ...(circuitBroken ? { circuitBroken: true, circuitBreakReason, shareCircuitBreakAcrossBatch } : {}),
-        ...(cdpContentionReason ? { cdpContention: true, cdpContentionReason } : {}),
+        ...(cdpTimeout && cdpTimeout.kind !== "single_tab_hang" ? { cdpContention: true, cdpContentionReason: cdpTimeout.reason } : {}),
       };
     } catch (e: any) {
       if (isTokenBudgetTrippedError(e)) throw e;
@@ -5945,15 +5959,39 @@ async function conflicts(
 }
 
 const CDP_CONTENTION_RE = /Page\.createIsolatedWorld|Runtime\.evaluate|Chrome 调试命令响应超时|页面主线程繁忙|轻量页面探测超过.*超时|\{"code"\s*:\s*-32603\s*,\s*"message"\s*:\s*"Internal error"\}/i;
+// resultText is model prose: a bare method mention is not evidence, only an explicit timeout/busy signal or a method named next to a failure.
+const CDP_TIMEOUT_SIGNAL_RE = /Chrome 调试命令响应超时|页面主线程繁忙|轻量页面探测超过.*超时|\{"code"\s*:\s*-32603\s*,\s*"message"\s*:\s*"Internal error"\}/i;
+const CDP_METHOD_RE = /Page\.createIsolatedWorld|Runtime\.evaluate/i;
+const CDP_FAILURE_RE = /超时|timeout|失败|error/i;
 export function detectCdpContentionReason(evidence: Obj | undefined, resultText: string): string | undefined {
   const errors = Array.isArray(evidence?.errors) ? evidence!.errors : [];
   for (const item of errors) {
     const s = String(item || "");
     if (CDP_CONTENTION_RE.test(s)) return s.slice(0, 160);
   }
-  if (resultText && CDP_CONTENTION_RE.test(resultText)) {
-    const m = resultText.match(CDP_CONTENTION_RE);
-    return m ? m[0] : "CDP 主线程超时";
+  if (resultText) {
+    for (const line of String(resultText).split(/\r?\n/)) {
+      if (CDP_TIMEOUT_SIGNAL_RE.test(line) || (CDP_METHOD_RE.test(line) && CDP_FAILURE_RE.test(line))) return line.trim().slice(0, 160);
+    }
   }
   return undefined;
+}
+
+export type BrowserCdpTimeoutKind = "contention" | "single_tab_hang" | "ambiguous";
+export type BrowserCdpTimeoutDiagnosis = { kind: BrowserCdpTimeoutKind; reason: string };
+const SINGLE_TAB_CONFIRMED_RE = /当前仅此\s*1\s*个内容标签|非多标签并发争抢/i;
+/** Split a CDP timeout into real contention / extension-confirmed single-tab hang / undecidable (keeps serial throttling). */
+export function classifyBrowserCdpTimeout(
+  evidence: Obj | undefined,
+  resultText: string,
+  opts?: { concurrentBrowser?: boolean },
+): BrowserCdpTimeoutDiagnosis | undefined {
+  const reason = detectCdpContentionReason(evidence, resultText);
+  if (!reason) return undefined;
+  if (opts?.concurrentBrowser) return { kind: "contention", reason };
+  const errors = Array.isArray(evidence?.errors) ? evidence!.errors : [];
+  const confirmed = SINGLE_TAB_CONFIRMED_RE.test(reason)
+    || errors.some((e: unknown) => SINGLE_TAB_CONFIRMED_RE.test(String(e || "")))
+    || SINGLE_TAB_CONFIRMED_RE.test(String(resultText || ""));
+  return { kind: confirmed ? "single_tab_hang" : "ambiguous", reason };
 }

@@ -4,13 +4,13 @@ import { resolveContextMode, type Model } from "../server/core/config";
 import { Context, estimate } from "../server/core/context";
 import { outputBudget } from "../server/core/provider";
 import { Store, type Message } from "../server/core/store";
-import { Engine, detectCdpContentionReason } from "../server/core/engine";
+import { Engine, classifyBrowserCdpTimeout, detectCdpContentionReason } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
-import { createProgressWatchdog } from "../server/core/agent-phase";
+import { createProgressWatchdog, extractPhaseEvidence } from "../server/core/agent-phase";
 
 test("resolveContextMode defaults to acp when omitted and normalizes the retired auto mode", async () => {
   assert.equal(resolveContextMode(undefined), "acp");
@@ -232,4 +232,60 @@ test("ui_polish_agent progress watchdog does not reset on repeated identical ui_
   assert.equal(wd.observe([call], [makeOutcome(4)]).action, "nudge");
   assert.equal(wd.observe([call], [makeOutcome(5)]).action, "ok");
   assert.equal(wd.observe([call], [makeOutcome(6)]).action, "break");
+});
+
+test("classifyBrowserCdpTimeout splits contention / single-tab hang / ambiguous and ignores prose method mentions", () => {
+  const singleTabError = "Chrome 调试命令响应超时（当前仅此 1 个内容标签，非多标签并发争抢；目标页面渲染主线程持续无响应）；只读观察未修改页面 (Runtime.evaluate)";
+
+  // 1) Concurrent batches are real contention even when the payload looks single-tab.
+  assert.deepEqual(
+    classifyBrowserCdpTimeout({ errors: [singleTabError] }, "", { concurrentBrowser: true }),
+    { kind: "contention", reason: singleTabError },
+  );
+
+  // 2) Extension-confirmed single content tab -> page hang, not channel contention.
+  assert.equal(classifyBrowserCdpTimeout({ errors: [singleTabError] }, "")?.kind, "single_tab_hang");
+  assert.equal(classifyBrowserCdpTimeout({ errors: [] }, "Chrome 调试命令响应超时（当前仅此 1 个内容标签）")?.kind, "single_tab_hang");
+
+  // 3) Unproven context keeps serial throttling.
+  assert.equal(classifyBrowserCdpTimeout({ errors: ["Chrome 调试命令响应超时 (Page.createIsolatedWorld)"] }, "")?.kind, "ambiguous");
+  assert.equal(classifyBrowserCdpTimeout({ errors: ["404 Not Found"] }, "ok"), undefined);
+
+  // 4) Prose that merely names a CDP method must not look like a timeout.
+  assert.equal(detectCdpContentionReason({ errors: [] }, "我用 Runtime.evaluate 读取了 window.echarts，页面正常。"), undefined);
+  assert.equal(detectCdpContentionReason({ errors: [] }, "Page.createIsolatedWorld 已创建隔离上下文"), undefined);
+  assert.equal(detectCdpContentionReason({ errors: [] }, "Runtime.evaluate 读取失败：超时")?.includes("Runtime.evaluate"), true);
+  assert.ok(detectCdpContentionReason({ errors: [] }, "Chrome 调试命令响应超时 (Runtime.evaluate)"));
+});
+
+test("extractPhaseEvidence records unrecovered viewError per tab and clears it after a real observe", () => {
+  const rows: any[] = [
+    { seq: 1, role: "assistant", calls: [{ id: "o1", name: "browser_tabs", arguments: { action: "open", url: "https://heavy.example/charts" } }] },
+    { seq: 2, role: "tool", callId: "o1", name: "browser_tabs", text: JSON.stringify({
+      tabTag: "C1-x",
+      tabs: [{ tag: "C1-x", url: "https://heavy.example/charts", title: "Charts", active: true }],
+      viewError: "Chrome 调试命令响应超时（当前仅此 1 个内容标签，非多标签并发争抢）(Runtime.evaluate)",
+    }) },
+    // browser_tabs(list) carries no view payload: it must not clear the pending view error.
+    { seq: 3, role: "assistant", calls: [{ id: "o2", name: "browser_tabs", arguments: { action: "list" } }] },
+    { seq: 4, role: "tool", callId: "o2", name: "browser_tabs", text: JSON.stringify({ tabTag: "C1-x", tabs: [{ tag: "C1-x", url: "https://heavy.example/charts", active: true }] }) },
+  ];
+  const pending = extractPhaseEvidence("browser_agent", rows as any);
+  assert.ok((pending.evidence as any).errors.some((e: string) => /browser_tabs: .*响应超时/.test(e)), `viewError must surface in evidence.errors, got ${JSON.stringify((pending.evidence as any).errors)}`);
+  assert.equal(pending.hasHardError, true);
+
+  // A real observation on the same tab proves the timeout was transient.
+  const recovered = extractPhaseEvidence("browser_agent", [...rows,
+    { seq: 5, role: "assistant", calls: [{ id: "v1", name: "browser_view", arguments: { tab: "C1-x" } }] },
+    { seq: 6, role: "tool", callId: "v1", name: "browser_view", text: JSON.stringify({ tabTag: "C1-x", url: "https://heavy.example/charts", snapshotId: "s1", observeMs: 4, items: [], text: "ok" }) },
+  ] as any);
+  assert.deepEqual((recovered.evidence as any).errors, [], "successful observe must clear the same-tab view error");
+  assert.equal(recovered.hasHardError, false);
+
+  // An error without a tabTag has nowhere to recover from, so it stays global.
+  const global = extractPhaseEvidence("browser_agent", [
+    { seq: 1, role: "assistant", calls: [{ id: "g1", name: "browser_act", arguments: { actions: [] } }] },
+    { seq: 2, role: "tool", callId: "g1", name: "browser_act", text: JSON.stringify({ viewError: "Chrome 调试命令响应超时 (Page.createIsolatedWorld)" }) },
+  ] as any);
+  assert.ok((global.evidence as any).errors.some((e: string) => /browser_act: Chrome 调试命令响应超时/.test(e)));
 });

@@ -1913,3 +1913,94 @@ test('op=eval supports guarded world="main" omitting contextId while keeping iso
   // 3) Invalid world throws explicitly.
   await assert.rejects(scope.__exec('eval', { tabTag: tag, code: '1', world: 'unsafe' }), /world/);
 });
+
+test('waitForLoad bounds readyState probe and waitContent with the command budget instead of defaulting to 10s', async () => {
+  const evalParams = [];
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.evaluate') evalParams.push(params);
+      return undefined;
+    },
+  });
+  const delays = [];
+  const origSetTimeout = scope.setTimeout;
+  scope.setTimeout = (fn, ms, ...rest) => {
+    delays.push(ms);
+    return origSetTimeout(fn, ms, ...rest);
+  };
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__attach = attach; globalThis.__waitForLoad = waitForLoad; globalThis.__budget = createCommandBudget;', scope);
+  const tab = { id: 11, windowId: 5, url: 'https://example.com', title: 'Example', active: true, status: 'complete', groupId: -1, incognito: false };
+  const budget = scope.__budget(Date.now() + 6000);
+  await scope.__attach(tab, budget);
+
+  evalParams.length = 0;
+  delays.length = 0;
+  await scope.__waitForLoad(11, 7000, budget);
+
+  const probe = evalParams.find(p => String(p?.expression || '') === 'document.readyState');
+  assert.ok(probe, 'readyState probe must run before the settle eval');
+  assert.equal(probe.timeout, 1500, 'readyState probe must carry its own native CDP timeout');
+
+  const settle = evalParams.find(p => String(p?.expression || '').includes('__novaBrowser.waitContent('));
+  assert.ok(settle, 'attached tab must run the settle eval');
+  assert.ok(Number.isFinite(settle.timeout) && settle.timeout > 0, 'settle eval must carry a native CDP timeout');
+  assert.ok(!delays.some(d => d >= 9000), `settle eval must not fall back to the 10s default timer, saw ${JSON.stringify(delays)}`);
+  // A tight expiry must shrink the settle eval instead of letting it run for the full default.
+  const tight = scope.__budget(Date.now() + 1600);
+  evalParams.length = 0;
+  await scope.__waitForLoad(11, 7000, tight);
+  const bounded = evalParams.find(p => String(p?.expression || '').includes('__novaBrowser.waitContent('));
+  assert.ok(bounded && bounded.timeout < settle.timeout, `tight budget must shrink the settle timeout (${bounded?.timeout} vs ${settle.timeout})`);
+});
+
+test('doView read-only timeouts describe the real browser context instead of a replay warning', async () => {
+  const tab = { id: 11, windowId: 5, url: 'https://heavy.example/charts', title: 'Heavy', active: true, groupId: -1, incognito: false };
+  const run = async (tabsList, status) => {
+    const { scope } = createHarness({
+      tabs: {
+        query: async () => tabsList.map(t => ({ ...t })),
+        get: async id => ({ ...tabsList.find(t => t.id === id), status }),
+      },
+      onCdp: async (method) => {
+        if (method === 'Runtime.evaluate') throw Error('Chrome 调试命令响应超时；结果可能已执行，请先观察，不要重放动作 (Runtime.evaluate)');
+        return undefined;
+      },
+    });
+    const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+    runInNewContext(src + '\nglobalThis.__doView = doView;', scope);
+    try {
+      await scope.__doView({ ...tab, status }, { screenshot: false }, { expiresAt: Date.now() + 5000 });
+      assert.fail('doView must reject on observe timeout');
+    } catch (err) {
+      return String(err?.message || err);
+    }
+  };
+
+  // 1) Single content tab, fully loaded: names the page itself as the likely blocker.
+  const single = await run([tab], 'complete');
+  assert.match(single, /当前仅此 1 个内容标签/);
+  assert.match(single, /非多标签并发争抢/);
+  assert.match(single, /只读观察未修改页面/);
+  assert.match(single, /单标签串行/);
+  assert.match(single, /\(Runtime\.evaluate\)/);
+  assert.ok(!single.includes('不要重放动作'), 'read-only timeout must not warn about replaying actions');
+
+  // 2) Single content tab still loading: says so instead of blaming the page scripts.
+  const loading = await run([tab], 'loading');
+  assert.match(loading, /当前仅此 1 个内容标签且仍处于加载中/);
+  assert.match(loading, /非多标签并发争抢/);
+  assert.match(loading, /\(Runtime\.evaluate\)/);
+
+  // 3) Multiple content tabs: reports the real count and suggests closing the unrelated ones.
+  const many = await run([
+    tab,
+    { ...tab, id: 12, url: 'https://a.example/one', title: 'A' },
+    { ...tab, id: 13, url: 'https://b.example/two', title: 'B' },
+    { ...tab, id: 14, url: 'about:blank', title: '' },
+  ], 'complete');
+  assert.match(many, /当前共有 3 个内容标签/);
+  assert.match(many, /关闭无关标签/);
+  assert.match(many, /单标签串行复测/);
+  assert.match(many, /\(Runtime\.evaluate\)/);
+});
