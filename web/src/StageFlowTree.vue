@@ -5,6 +5,7 @@ import { formatBeijing } from "../../shared/time";
 import {
   HORIZONTAL_THRESHOLD,
   buildStageList,
+  computeStageTooltipTop,
   expandPhaseRuns,
   filterStages,
   formatStageTime,
@@ -24,6 +25,7 @@ const asideEl = ref(null);
 const canvasEl = ref(null);
 const viewportEl = ref(null);
 const listWrapEl = ref(null);
+const tooltipEl = ref(null);
 
 const panelWidth = ref(0); // 0 = adaptive default width from CSS / available container space
 const viewWidth = ref(304);
@@ -50,7 +52,9 @@ const zoom = ref(1);
 const scrollY = ref(0);
 const scrollX = ref(0);
 const hovered = ref(null);
-const tooltipPos = ref({ x: 0, y: 0 });
+const tooltipTop = ref(0);
+const tooltipPlacement = ref("above");
+const tooltipMeasured = ref(false);
 const dragging = ref(false);
 const resizing = ref(false);
 
@@ -1100,6 +1104,40 @@ function onPointerDown(e) {
   canvasEl.value?.setPointerCapture?.(e.pointerId);
 }
 
+function syncTooltipPosition() {
+  const node = hovered.value;
+  const ttEl = tooltipEl.value;
+  const aside = asideEl.value;
+  const vp = viewportEl.value;
+  if (viewMode.value !== "flow" || !node || !ttEl || !aside || !vp) return;
+  const asideRect = aside.getBoundingClientRect();
+  const vpRect = vp.getBoundingClientRect();
+  const ttHeight = ttEl.getBoundingClientRect().height || ttEl.offsetHeight || 0;
+  const z = zoom.value;
+  const pos = computeStageTooltipTop({
+    nodeTop: node.y * z - scrollY.value,
+    nodeBottom: (node.y + node.h) * z - scrollY.value,
+    canvasTop: vpRect.top - asideRect.top - (aside.clientTop || 0),
+    canvasHeight: vpRect.height || viewHeight.value,
+    containerHeight: aside.clientHeight || asideRect.height,
+    tooltipHeight: ttHeight,
+  });
+  tooltipTop.value = pos.top;
+  tooltipPlacement.value = pos.placement;
+  tooltipMeasured.value = true;
+}
+
+function updateHoverFromEvent(e) {
+  const { gx, gy } = eventToGraph(e);
+  const hit = hitTestStageNode(layout.value, gx, gy);
+  if (hit?.id !== hovered.value?.id) {
+    hovered.value = hit;
+    scheduleDraw();
+  } else if (hit) {
+    syncTooltipPosition();
+  }
+}
+
 function onPointerMove(e) {
   if (pointerState && pointerState.id === e.pointerId) {
     if (pointerState.mode === "vscroll") {
@@ -1131,14 +1169,11 @@ function onPointerMove(e) {
       return;
     }
   }
-  const { gx, gy, lx, ly } = eventToGraph(e);
+  const { gx, gy } = eventToGraph(e);
   const hit = hitTestStageNode(layout.value, gx, gy);
   if (hit?.id !== hovered.value?.id) {
     hovered.value = hit;
     scheduleDraw();
-  }
-  if (hit) {
-    tooltipPos.value = { x: lx, y: Math.max(82, Math.min(viewHeight.value - 10, ly - 10)) };
   }
 }
 
@@ -1174,6 +1209,7 @@ function onWheel(e) {
   if (e.ctrlKey || e.metaKey) {
     e.preventDefault();
     setZoom(zoom.value + (e.deltaY < 0 ? 0.1 : -0.1));
+    updateHoverFromEvent(e);
     return;
   }
   e.preventDefault();
@@ -1191,6 +1227,7 @@ function onWheel(e) {
     scrollX.value += e.deltaX;
   }
   clampScroll();
+  updateHoverFromEvent(e);
   scheduleDraw();
 }
 
@@ -1204,6 +1241,7 @@ function syncViewportSize() {
     viewHeight.value = rect.height;
     clampScroll();
     if (effectiveDirection.value !== prevDir) centerOnCurrent();
+    if (hovered.value) nextTick(() => syncTooltipPosition());
     scheduleDraw();
   }
 }
@@ -1243,8 +1281,21 @@ watch(currentStageId, () => {
   });
 });
 
-watch(layout, () => {
+watch(hovered, (node) => {
+  if (!node) {
+    tooltipMeasured.value = false;
+    return;
+  }
+  nextTick(() => syncTooltipPosition());
+});
+
+watch(layout, (nextLayout) => {
   clampScroll();
+  if (hovered.value) {
+    const fresh = nextLayout.nodes?.find((n) => n.id === hovered.value.id) || null;
+    hovered.value = fresh;
+    if (fresh) nextTick(() => syncTooltipPosition());
+  }
   scheduleDraw();
 });
 
@@ -1255,6 +1306,8 @@ watch(() => props.open, (isOpen) => {
       centerOnCurrent();
       scheduleDraw();
     }, 0);
+  } else {
+    hovered.value = null;
   }
 });
 </script>
@@ -1456,38 +1509,40 @@ watch(() => props.open, (isOpen) => {
         <p>没有匹配的阶段</p>
         <button type="button" class="tool-chip" @click="clearFilters">清空筛选</button>
       </div>
+    </div>
 
-      <div
-        v-if="hovered"
-        class="flow-tooltip"
-        :style="{ top: tooltipPos.y + 'px' }"
-        role="tooltip"
-      >
-        <template v-if="hovered.kind === 'collapsed'">
-          <div class="tooltip-head">
-            <span class="tooltip-role">历史分组</span>
-            <span class="tooltip-cur">点击展开</span>
-          </div>
-          <p class="tooltip-title">{{ hovered.fullTitle || hovered.label }}</p>
-          <p class="tooltip-sub">{{ formatChunkMeta(hovered) }}</p>
-        </template>
-        <template v-else>
-          <div class="tooltip-head">
-            <span class="tooltip-role" :style="{ color: roleOf(hovered.kind).accent }">{{ roleOf(hovered.kind).label }}</span>
-            <span v-if="targetBadgeText(hovered.stage, true)" class="tooltip-target" :class="targetSideOf(hovered.stage)">{{ targetBadgeText(hovered.stage, true) }}</span>
-            <span v-if="hovered.seq !== null" class="tooltip-seq">#{{ hovered.seq }}</span>
-            <span v-if="hovered.parallel" class="tooltip-par">并发</span>
-            <span v-if="resumeBadgeText(hovered)" class="tooltip-resume" :class="{ resumed: hovered.resumed }">{{ resumeBadgeText(hovered) }}</span>
-            <span v-if="hovered.running" class="tooltip-live">执行中</span>
-            <span v-else-if="hovered.current" class="tooltip-cur">当前查看</span>
-            <span v-else-if="phaseStatusLabel(hovered.stage.phaseStatus)" class="tooltip-status">{{ phaseStatusLabel(hovered.stage.phaseStatus) }}</span>
-          </div>
-          <p class="tooltip-title">{{ hovered.summary || hovered.fullTitle || hovered.label }}</p>
-          <p v-if="resumeChainText(hovered)" class="tooltip-chain">同会话调度：{{ resumeChainText(hovered) }}（第 {{ hovered.runIndex }}/{{ hovered.runCount }} 轮）</p>
-          <p v-if="hovered.stage.resultSummary" class="tooltip-result">{{ hovered.stage.resultSummary }}</p>
-          <time v-if="hovered.stage.updated" class="tooltip-time">{{ formatBeijing(hovered.stage.updated) }}</time>
-        </template>
-      </div>
+    <div
+      v-if="viewMode === 'flow' && hovered"
+      ref="tooltipEl"
+      class="flow-tooltip"
+      :class="{ 'is-below': tooltipPlacement === 'below', 'is-measuring': !tooltipMeasured }"
+      :style="{ top: tooltipTop + 'px' }"
+      role="tooltip"
+    >
+      <template v-if="hovered.kind === 'collapsed'">
+        <div class="tooltip-head">
+          <span class="tooltip-role">历史分组</span>
+          <span class="tooltip-cur">点击展开</span>
+        </div>
+        <p class="tooltip-title">{{ hovered.fullTitle || hovered.label }}</p>
+        <p class="tooltip-sub">{{ formatChunkMeta(hovered) }}</p>
+      </template>
+      <template v-else>
+        <div class="tooltip-head">
+          <span class="tooltip-role" :style="{ color: roleOf(hovered.kind).accent }">{{ roleOf(hovered.kind).label }}</span>
+          <span v-if="targetBadgeText(hovered.stage, true)" class="tooltip-target" :class="targetSideOf(hovered.stage)">{{ targetBadgeText(hovered.stage, true) }}</span>
+          <span v-if="hovered.seq !== null" class="tooltip-seq">#{{ hovered.seq }}</span>
+          <span v-if="hovered.parallel" class="tooltip-par">并发</span>
+          <span v-if="resumeBadgeText(hovered)" class="tooltip-resume" :class="{ resumed: hovered.resumed }">{{ resumeBadgeText(hovered) }}</span>
+          <span v-if="hovered.running" class="tooltip-live">执行中</span>
+          <span v-else-if="hovered.current" class="tooltip-cur">当前查看</span>
+          <span v-else-if="phaseStatusLabel(hovered.stage.phaseStatus)" class="tooltip-status">{{ phaseStatusLabel(hovered.stage.phaseStatus) }}</span>
+        </div>
+        <p class="tooltip-title">{{ hovered.summary || hovered.fullTitle || hovered.label }}</p>
+        <p v-if="resumeChainText(hovered)" class="tooltip-chain">同会话调度：{{ resumeChainText(hovered) }}（第 {{ hovered.runIndex }}/{{ hovered.runCount }} 轮）</p>
+        <p v-if="hovered.stage.resultSummary" class="tooltip-result">{{ hovered.stage.resultSummary }}</p>
+        <time v-if="hovered.stage.updated" class="tooltip-time">{{ formatBeijing(hovered.stage.updated) }}</time>
+      </template>
     </div>
 
     <!-- Compact Directory / List View -->
@@ -1895,14 +1950,18 @@ watch(() => props.open, (isOpen) => {
   position: absolute;
   left: 10px;
   right: 10px;
-  z-index: 5;
+  z-index: 15;
+  max-height: calc(100% - 16px);
+  overflow: hidden;
   pointer-events: none;
   padding: 8px 10px;
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 9px;
   background: color-mix(in srgb, var(--surface) 96%, transparent);
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12);
-  transform: translateY(-100%);
+}
+.flow-tooltip.is-measuring {
+  visibility: hidden;
 }
 .tooltip-head {
   display: flex;

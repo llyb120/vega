@@ -9,6 +9,7 @@ import { filesArchiveBase } from "../web/src/markdown.js";
 import {
   HORIZONTAL_THRESHOLD,
   buildStageList,
+  computeStageTooltipTop,
   expandPhaseRuns,
   filterStages,
   hitTestStageNode,
@@ -448,4 +449,68 @@ test("resumed stages preserve chronological dispatch interleaving, resume lineag
   // Searching #10 matches run 1 cleanly without losing its original summary
   const searchFirst = filterStages(expanded, { query: "#10" });
   assert.deepEqual(searchFirst.filter((s: any) => s.kind !== "main").map((s: any) => s.phaseSeq), [10]);
+});
+
+test("stage flow tooltip flips below near the top edge and stays unclipped across viewport heights", () => {
+  // 1) Near top of canvas (e.g. second node right under toolbar): cannot fit above inside canvas -> flips below cleanly
+  const nearTop = computeStageTooltipTop({
+    nodeTop: 88,
+    nodeBottom: 132,
+    canvasTop: 148,
+    canvasHeight: 480,
+    containerHeight: 628,
+    tooltipHeight: 156,
+  });
+  assert.equal(nearTop.placement, "below");
+  assert.equal(nearTop.top, 148 + 132 + 8);
+  assert(nearTop.top >= 148 + 8 && nearTop.top + 156 <= 628 - 8);
+
+  // 2) Near bottom of canvas: fits cleanly above the hovered node inside canvas
+  const nearBottom = computeStageTooltipTop({
+    nodeTop: 400,
+    nodeBottom: 444,
+    canvasTop: 148,
+    canvasHeight: 480,
+    containerHeight: 628,
+    tooltipHeight: 156,
+  });
+  assert.equal(nearBottom.placement, "above");
+  assert.equal(nearBottom.top, 148 + 400 - 8 - 156);
+  assert(nearBottom.top >= 148 + 8);
+
+  // 3) Short canvas where neither above nor below fits inside canvas alone, but panel header space fits above without clipping
+  const shortCanvas = computeStageTooltipTop({
+    nodeTop: 90,
+    nodeBottom: 134,
+    canvasTop: 148,
+    canvasHeight: 240,
+    containerHeight: 388,
+    tooltipHeight: 220,
+  });
+  assert.equal(shortCanvas.placement, "above");
+  assert.equal(shortCanvas.top, 148 + 90 - 8 - 220);
+  assert(shortCanvas.top >= 8 && shortCanvas.top + 220 <= 388 - 8);
+
+  // 4) Extreme tiny container where tooltip exceeds remaining side space -> clamped inside panel bounds
+  const tinyPanel = computeStageTooltipTop({
+    nodeTop: 10,
+    nodeBottom: 54,
+    canvasTop: 148,
+    canvasHeight: 112,
+    containerHeight: 260,
+    tooltipHeight: 200,
+  });
+  assert(tinyPanel.top >= 8, "never clipped above panel top");
+  assert(tinyPanel.top + 200 <= 260 - 8, "never clipped below panel bottom");
+
+  // 5) StageFlowTree.vue renders tooltip outside overflow:hidden canvas wrap and uses computeStageTooltipTop
+  const treeSource = readFileSync("web/src/StageFlowTree.vue", "utf8");
+  assert(treeSource.includes("computeStageTooltipTop"));
+  const canvasWrapIdx = treeSource.indexOf('class="flow-canvas-wrap"');
+  const tooltipIdx = treeSource.indexOf('class="flow-tooltip"');
+  const listWrapIdx = treeSource.indexOf('class="flow-list-wrap"');
+  assert(canvasWrapIdx > 0 && tooltipIdx > canvasWrapIdx && tooltipIdx < listWrapIdx);
+  const betweenCanvasAndTooltip = treeSource.slice(canvasWrapIdx, tooltipIdx);
+  assert(betweenCanvasAndTooltip.includes("</div>\n\n    <div") || betweenCanvasAndTooltip.includes("</div>\r\n\r\n    <div"));
+  assert(!treeSource.includes("transform: translateY(-100%)"));
 });

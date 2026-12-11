@@ -1202,3 +1202,57 @@ export function hitTestStageNode(layout, x, y) {
   }
   return null;
 }
+
+/**
+ * Compute vertical placement for the floating stage tooltip inside the flow aside panel.
+ * Prefers staying inside the canvas viewport (above the hovered node first, flipping below
+ * when near the top edge), and falls back to the full aside panel bounds when the canvas
+ * is too short so the tooltip is never clipped by the toolbar or canvas overflow.
+ *
+ * @param {{
+ *   nodeTop: number,
+ *   nodeBottom: number,
+ *   canvasTop?: number,
+ *   canvasHeight: number,
+ *   containerHeight?: number,
+ *   tooltipHeight: number,
+ *   gap?: number,
+ *   pad?: number,
+ * }} params
+ * @returns {{ top: number, placement: 'above' | 'below' }}
+ */
+export function computeStageTooltipTop(params) {
+  const cTop = Math.max(0, Number(params?.canvasTop) || 0);
+  const cH = Math.max(0, Number(params?.canvasHeight) || 0);
+  const totalH = Math.max(cTop + cH, Number(params?.containerHeight) || 0);
+  const ttH = Math.max(0, Number(params?.tooltipHeight) || 0);
+  const gap = Number.isFinite(params?.gap) ? params.gap : 8;
+  const pad = Number.isFinite(params?.pad) ? params.pad : 8;
+
+  const visTop = Math.max(0, Math.min(cH, Number(params?.nodeTop) || 0));
+  const visBottom = Math.max(visTop, Math.min(cH, Number(params?.nodeBottom) || 0));
+
+  const canvasMinY = cTop + pad;
+  const canvasMaxY = cTop + cH - pad;
+  const panelMinY = pad;
+  const panelMaxY = Math.max(pad, totalH - pad);
+
+  const aboveTop = cTop + visTop - gap - ttH;
+  const belowTop = cTop + visBottom + gap;
+
+  const fitsCanvas = (top) => top >= canvasMinY && top + ttH <= canvasMaxY;
+  const fitsPanel = (top) => top >= panelMinY && top + ttH <= panelMaxY;
+
+  if (fitsCanvas(aboveTop)) return { top: Math.round(aboveTop), placement: "above" };
+  if (fitsCanvas(belowTop)) return { top: Math.round(belowTop), placement: "below" };
+  if (fitsPanel(aboveTop)) return { top: Math.round(aboveTop), placement: "above" };
+  if (fitsPanel(belowTop)) return { top: Math.round(belowTop), placement: "below" };
+
+  const spaceAbove = cTop + visTop - panelMinY;
+  const spaceBelow = panelMaxY - (cTop + visBottom);
+  const placement = spaceBelow >= spaceAbove ? "below" : "above";
+  const preferredTop = placement === "below" ? belowTop : aboveTop;
+  const maxTop = Math.max(panelMinY, panelMaxY - ttH);
+  const clampedTop = Math.max(panelMinY, Math.min(maxTop, preferredTop));
+  return { top: Math.round(clampedTop), placement };
+}
