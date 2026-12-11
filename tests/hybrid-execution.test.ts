@@ -14,6 +14,7 @@ import { resolveModel } from "../server/core/config";
 import { LocalAgents } from "../server/core/local-agent";
 import {
   formatExecutionNodesPrompt,
+  isCloudOnlyPath,
   resolveExecutionEndpoint,
 } from "../server/core/execution-router";
 import { loadTaskBrief } from "../server/core/phase-context";
@@ -476,28 +477,192 @@ test("same task can hold cloud and client workspace locks simultaneously while a
   worker.releaseWorkspace(t2.value.id);
 });
 
-test("formatExecutionNodesPrompt lists online nodes and guidance only for owner with available clients", () => {
+test("formatExecutionNodesPrompt explicitly reports 0 online clients when offline, lists online nodes when available, and hides info for guests", () => {
   const hub = new LocalAgents();
   try {
     const transport = { send() {}, close() {} };
     const session: any = { id: "s1", cwd: "/workspace", ownerId: "alice", preferredClientId: pcA.clientId };
-    assert.equal(formatExecutionNodesPrompt(session, hub), "");
 
+    // Option B: explicitly inform the model when 0 clients are online so it never guesses target="client".
+    const offlineText = formatExecutionNodesPrompt(session, hub);
+    assert.match(offlineText, /可用执行节点/);
+    assert.match(offlineText, /在线本机客户端：0 台/);
+    assert.match(offlineText, /严禁给任何工具或阶段传 target="client"/);
+
+    // Cloud-only client also reports 0 eligible clients.
+    hub.connect("alice", { ...pcA, prefer: "cloud" }, transport);
+    const cloudOnlyText = formatExecutionNodesPrompt(session, hub);
+    assert.match(cloudOnlyText, /在线可用本机客户端：0 台/);
+    assert.match(cloudOnlyText, /仅云端模式/);
+
+    // Eligible online client switches to hybrid collaboration prompt.
     hub.connect("alice", pcA, transport);
     const text = formatExecutionNodesPrompt(session, hub);
     assert.match(text, /可用执行节点（云端 \+ 本机混合协同）/);
     assert.match(text, /Office Win/);
     assert.match(text, /来源设备\/优先/);
     assert.match(text, /用户明确要求 worktree 时才用 worktree/);
+    assert.match(text, /严禁拿云端工作区路径/);
 
-    // Guest never sees owner's clients.
+    // Guest never sees owner's clients or offline status.
     assert.equal(formatExecutionNodesPrompt(session, hub, { guest: true }), "");
   } finally {
     hub.close();
   }
 });
 
-test("offline client during hybrid task parks task in recovering with waitClient and auto-wakes on reconnect", async (t) => {
+test("cloud-only paths are rejected when target=client even if a client is online", async (t) => {
+  const { dir, store, engine } = await fixture(t);
+  const hub = engine.localAgents;
+  hub.connect("alice", pcA, { send() {}, close() {} });
+  const session = await store.newSession({ cwd: dir, ownerId: "alice" });
+
+  assert.equal(isCloudOnlyPath("/device/workspace/.vega-users/u123/workspace/downloads/a.xlsx"), true);
+  assert.equal(isCloudOnlyPath("/workspace/.vega-users/u123/workspace/repo"), true);
+  assert.equal(isCloudOnlyPath("/api/files/employees/e1/t1/shot.jpg"), true);
+  assert.equal(isCloudOnlyPath("sqlite:blob/abc"), true);
+  assert.equal(isCloudOnlyPath("D:\\data\\info.txt"), false);
+  assert.equal(isCloudOnlyPath("/Users/dev/work/a.ts"), false);
+
+  await assert.rejects(
+    resolveExecutionEndpoint({
+      session,
+      hub,
+      args: { target: "client" },
+      pathHint: "/device/workspace/.vega-users/u123/workspace/downloads/following_company.xlsx.xlsx",
+    }),
+    /云端隔离工作区或服务端存档.*禁止传 target="client"/,
+  );
+  await assert.rejects(
+    resolveExecutionEndpoint({
+      session,
+      hub,
+      args: { target: "client" },
+      pathHint: ["D:\\data", "/api/blobs/blob-123"],
+    }),
+    /云端隔离工作区或服务端存档.*禁止传 target="client"/,
+  );
+});
+
+test("unbound cloud task calling target=client with 0 online clients returns normal tool error without hanging", async (t) => {
+  const { dir, store, engine } = await fixture(t);
+  const config = {
+    model: "fixture/model",
+    scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] },
+    provider: { fixture: { baseURL: "https://unused.test", models: { model: { modalities: { input: ["text", "image"] } } } } },
+  };
+  await store.put("config", config);
+  engine.catalog.resolve = async (_c, selection) => resolveModel(config, selection || "fixture/model");
+
+  const created = await engine.employee.create({ name: "CloudOnlyWorker", cwd: dir }, "alice");
+  const worker = await engine.employee.for(created.id);
+  const added = await worker.execute("", { action: "add", kind: "todo", text: "Pure cloud task" });
+  const taskId = added.value.id;
+  await worker.update((s) => { worker.task(s, taskId).status = "running"; });
+
+  const workSession = await store.newSession({ cwd: dir, ownerId: "alice", employeeId: worker.employeeId, taskId, scene: "lightweight" });
+  await worker.update((s) => { worker.task(s, taskId).workSession = workSession.id; });
+
+  // No client is online: model mistakenly tries read(target="client") on a cloud path and then bash(target="client").
+  // Both must return normal tool errors so the model recovers on cloud instead of parking the task!
+  let turn = 0;
+  const seenToolErrors: string[] = [];
+  engine.providers.chat = async (_model, _system, view: any[] = []) => {
+    turn++;
+    for (const m of view) {
+      if (m.role === "tool" && m.error && typeof m.text === "string") seenToolErrors.push(m.text);
+    }
+    if (turn === 1) {
+      return {
+        role: "assistant",
+        calls: [{ id: "bad-read", name: "read", arguments: { path: "/device/workspace/.vega-users/alice/workspace/downloads/a.xlsx", target: "client" } }],
+      };
+    }
+    if (turn === 2) {
+      return {
+        role: "assistant",
+        calls: [{ id: "bad-bash", name: "bash", arguments: { command: "echo hi", target: "client" } }],
+      };
+    }
+    return { role: "assistant", text: "已放弃客户端并继续在云端完成。" };
+  };
+  await engine.run(workSession.id, { role: "user", text: "Run cloud task" });
+
+  const after = await worker.findTask(taskId);
+  assert.equal(after?.status, "running", "unbound cloud task must NOT park in recovering when 0 clients are online");
+  assert.equal(after?.recovery?.waitClient, undefined);
+  assert.equal(turn, 3, "model must receive normal tool errors and keep running");
+  assert.ok(seenToolErrors.some((t) => /云端隔离工作区/.test(t)));
+  assert.ok(seenToolErrors.some((t) => /当前没有在线的本机客户端.*不会自动挂起/.test(t)));
+});
+
+test("cloud browser_agent phase with 0 online clients sees offline-client notice and never suspends main task on target=client read", async (t) => {
+  const { dir, store, engine } = await fixture(t);
+  const config = {
+    model: "fixture/model",
+    scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] },
+    provider: { fixture: { baseURL: "https://unused.test", models: { model: { modalities: { input: ["text", "image"] } } } } },
+  };
+  await store.put("config", config);
+  engine.catalog.resolve = async (_c, selection) => resolveModel(config, selection || "fixture/model");
+
+  const created = await engine.employee.create({ name: "BrowserPhaseGuard", cwd: dir }, "alice");
+  const worker = await engine.employee.for(created.id);
+  const added = await worker.execute("", { action: "add", kind: "todo", text: "Research page on cloud browser" });
+  const taskId = added.value.id;
+  await worker.update((s) => { worker.task(s, taskId).status = "running"; });
+
+  const workSession = await store.newSession({ cwd: dir, ownerId: "alice", employeeId: worker.employeeId, taskId, scene: "lightweight" });
+  await worker.update((s) => { worker.task(s, taskId).workSession = workSession.id; });
+
+  let coordTurn = 0;
+  let phaseTurn = 0;
+  let phaseSawOfflineNotice = false;
+  let phaseReceipt: any;
+  engine.providers.chat = async (_model, systemPrompt, view: any[] = []) => {
+    const isBrowserPhase = systemPrompt.includes("浏览器阶段专家（browser_agent）") || systemPrompt.includes("browser_agent");
+    const dynamicText = view.map((m: any) => String(m.text || "")).join("\n");
+    if (isBrowserPhase && !view.some((m: any) => m.role === "tool" && m.name === "browser_agent")) {
+      phaseTurn++;
+      if (dynamicText.includes("在线本机客户端：0 台")) phaseSawOfflineNotice = true;
+      if (phaseTurn === 1) {
+        return {
+          role: "assistant",
+          calls: [{
+            id: "phase-bad-read",
+            name: "read",
+            arguments: { path: "/device/workspace/.vega-users/alice/workspace/downloads/following_company.xlsx.xlsx", target: "client" },
+          }],
+        };
+      }
+      const errMsg = view.find((m: any) => m.role === "tool" && m.name === "read")?.text || "";
+      assert.doesNotMatch(errMsg, /waiting_client/);
+      assert.match(errMsg, /云端隔离工作区|没有在线的本机客户端/);
+      return { role: "assistant", text: "已在云端完成调研并标注下载文件未落盘。" };
+    }
+    coordTurn++;
+    if (coordTurn === 1) {
+      return {
+        role: "assistant",
+        calls: [{ id: "dispatch-browser", name: "browser_agent", arguments: { task: "Inspect page on cloud" } }],
+      };
+    }
+    const receiptMsg = view.find((m: any) => m.role === "tool" && m.name === "browser_agent")?.text || "";
+    try { phaseReceipt = JSON.parse(receiptMsg.replace(/^\[m\d+\]\s*/, "")); } catch {}
+    return { role: "assistant", text: "浏览器调研已完成，未误挂起。" };
+  };
+
+  await engine.run(workSession.id, { role: "user", text: "Start browser research" });
+
+  assert.equal(phaseSawOfflineNotice, true, "browser_agent dynamic prompt must explicitly state 0 online clients");
+  assert.equal(phaseTurn, 2, "browser_agent must survive the bad target=client error and finish normally");
+  assert.notEqual(phaseReceipt?.status, "waiting_client");
+  const after = await worker.findTask(taskId);
+  assert.equal(after?.status, "running");
+  assert.equal(after?.recovery?.waitClient, undefined);
+});
+
+test("offline bound browser client during hybrid task parks task in recovering with waitClient and auto-wakes on reconnect", async (t) => {
   const { dir, store, engine } = await fixture(t);
   const config = {
     model: "fixture/model",
@@ -509,47 +674,55 @@ test("offline client during hybrid task parks task in recovering with waitClient
 
   const created = await engine.employee.create({ name: "WaitClientWorker", cwd: dir }, "alice");
   const worker = await engine.employee.for(created.id);
-  const added = await worker.execute("", { action: "add", kind: "todo", text: "Develop on cloud then verify locally" });
+  const added = await worker.execute("", { action: "add", kind: "todo", text: "Develop on cloud with bound browser client" });
   const taskId = added.value.id;
   await worker.update((s) => { worker.task(s, taskId).status = "running"; });
 
-  const workSession = await store.newSession({ cwd: dir, ownerId: "alice", employeeId: worker.employeeId, taskId, scene: "lightweight" });
+  // Session explicitly bound to pcA's local browser: if pcA goes offline, waiting for pcA to reconnect is valid.
+  const workSession = await store.newSession({
+    cwd: dir,
+    ownerId: "alice",
+    employeeId: worker.employeeId,
+    taskId,
+    scene: "lightweight",
+    localBrowser: true,
+    browserClientId: pcA.clientId,
+  });
   await worker.update((s) => { worker.task(s, taskId).workSession = workSession.id; });
 
-  // No client is online yet: coordinator tries bash(target="client").
   engine.providers.chat = async () => ({
     role: "assistant",
     calls: [{ id: "need-local", name: "bash", arguments: { command: "git pull && npm test", target: "client" } }],
   });
   await engine.run(workSession.id, { role: "user", text: "Run local verification" });
 
-  // Task must park in recovering with waitClient="*" instead of failing or falling back to cloud.
+  // Bound hybrid task parks in recovering waiting for its specific bound client pcA.
   const parked = await worker.findTask(taskId);
   assert.equal(parked?.status, "recovering");
-  assert.equal(parked?.recovery?.waitClient, "*");
+  assert.equal(parked?.recovery?.waitClient, pcA.clientId);
   assert.match(String(parked?.queueReason || ""), /等待本机客户端上线/);
 
-  // While client is still offline, scheduler tick must NOT launch the task.
+  // While bound client is still offline, scheduler tick must NOT launch the task.
   let launched = 0;
   const origRun = worker.runtime.run;
   worker.runtime.run = async (...args) => { launched++; return origRun(...args); };
   engine.employee.closed = false;
   worker.closed = false;
   await worker.tick();
-  assert.equal(launched, 0, "must stay parked while no client is online");
+  assert.equal(launched, 0, "must stay parked while bound client is offline");
 
   // Connecting a cloud-only client (prefer="cloud") must NOT wake the task either.
   engine.localAgents.connect("alice", { ...pcA, prefer: "cloud" }, { send() {}, close() {} });
   await worker.tick();
   assert.equal(launched, 0, "cloud-only client must not satisfy waitClient");
 
-  // Switching the client to normal/hybrid wakes the task automatically on tick!
+  // Reconnecting pcA in normal/hybrid mode wakes the task automatically on tick!
   engine.providers.chat = async () => ({ role: "assistant", text: "Resumed after client connected" });
   engine.localAgents.connect("alice", pcA, { send() {}, close() {} });
   await worker.update((s) => { worker.task(s, taskId).nextCheckAt = 0; });
   await worker.tick();
   for (let i = 0; i < 40 && launched === 0; i++) await new Promise((r) => setTimeout(r, 20));
-  assert.equal(launched, 1, "task auto-wakes once an eligible client comes online");
+  assert.equal(launched, 1, "task auto-wakes once bound client comes online");
   engine.employee.closed = true;
 });
 

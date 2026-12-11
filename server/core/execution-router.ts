@@ -58,7 +58,7 @@ export const EXECUTION_TARGET_PROPS: Obj = {
   target: {
     type: "string",
     enum: ["cloud", "client"],
-    description: '可选：执行位置（"cloud" 云端或 "client" 客户端）；省略沿用当前会话端（详见上下文执行位置规则）。',
+    description: '可选：执行位置（"cloud"/"client"）；省略沿用当前端。仅上下文有在线客户端且需访问本机时可传 "client"，无客户端或云端路径禁用。',
   },
   clientId: {
     type: "string",
@@ -76,6 +76,25 @@ export function isServerArchivePath(value: unknown): boolean {
   if (!trimmed) return false;
   if (trimmed.startsWith("sqlite:") || trimmed.startsWith("/api/files/") || trimmed.startsWith("/api/blobs/")) return true;
   return /^https?:\/\/[^/?#]+\/api\/(?:files|blobs)\//i.test(trimmed);
+}
+
+/** True when a path unmistakably refers to the cloud-isolated user filesystem or server archive, never a local client path. */
+export function isCloudOnlyPath(value: unknown): boolean {
+  if (isServerArchivePath(value)) return true;
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().replaceAll("\\", "/");
+  if (!normalized || isWindowsDrivePath(normalized)) return false;
+  return /(?:^|\/)\.vega-users\/[a-zA-Z0-9_-]{1,100}(?:\/|$)/.test(normalized);
+}
+
+function findCloudOnlyPathHint(pathHint: unknown): string | undefined {
+  if (Array.isArray(pathHint)) {
+    for (const item of pathHint) {
+      if (typeof item === "string" && isCloudOnlyPath(item)) return item.trim();
+    }
+    return undefined;
+  }
+  return typeof pathHint === "string" && isCloudOnlyPath(pathHint) ? pathHint.trim() : undefined;
 }
 
 function hasWindowsDriveHint(pathHint: unknown): boolean {
@@ -132,9 +151,15 @@ function pickClient(opts: {
   assert(!guest, "群聊中非归属用户的消息不能访问归属用户的本机客户端。");
   assert(session.ownerId, "当前会话缺少归属账号，无法路由到本机客户端。");
 
-  const failOffline = (message: string, waitKey: string): never => {
+  const boundBrowserClientId = session.localBrowser ? (session.browserClientId || session.clientId) : undefined;
+  const failOffline = (message: string, waitKey: string, nonParkingMessage?: string): never => {
     if (pauseOnOffline) throw new LocalAgentUnavailable(message);
-    throw new ClientOfflineWaitError(message, waitKey);
+    // Only park the session waiting for reconnect when this session is explicitly bound to that client.
+    // Unbound cloud sessions with 0 online clients must receive a normal tool error instead of hanging.
+    if (boundBrowserClientId && waitKey === boundBrowserClientId) {
+      throw new ClientOfflineWaitError(message, waitKey);
+    }
+    throw new Error(nonParkingMessage || message);
   };
 
   if (requestedClientId) {
@@ -143,6 +168,7 @@ function pickClient(opts: {
       return failOffline(
         `指定的客户端（${requestedClientId}）当前未在线；本步未执行，不会改在云端或其他设备执行。`,
         requestedClientId,
+        `指定的客户端（${requestedClientId}）当前未在线；本步未执行，不会改在云端或其他设备执行，也不会自动挂起。请核对当前可用执行节点或继续在云端完成；仅当任务确实硬依赖该设备时，再通过 task_ask_user 请用户连接该客户端。`,
       );
     }
     if (agent.prefer === "cloud" && (!session.localAgent || session.clientId !== agent.clientId)) {
@@ -196,12 +222,15 @@ function pickClient(opts: {
 
   const defaultWaitKey = requireWindows
     ? "windows:*"
-    : (session.preferredClientId || "*");
+    : (boundBrowserClientId || session.preferredClientId || "*");
   return failOffline(
     requireWindows
       ? "目标路径指向 Windows 盘符，但当前没有在线的 Windows 客户端；本步未执行，不会改在云端执行。请先启动并连接本机客户端。"
       : "当前没有在线的本机客户端；本步未执行，不会改在云端执行。请先启动并连接本机客户端。",
     defaultWaitKey,
+    requireWindows
+      ? "目标路径指向 Windows 盘符，但当前没有在线的 Windows 客户端；本步未执行，不会改在云端执行，也不会自动挂起。若无需访问用户本机请改用云端路径；仅当任务确实硬依赖用户本机文件时，再通过 task_ask_user 请用户启动并连接本机 Windows 客户端。"
+      : '当前没有在线的本机客户端，禁止使用 target="client"；本步未执行，不会改在云端执行，也不会自动挂起。请继续在云端完成；仅当任务确实硬依赖用户本机环境且云端无法替代时，再通过 task_ask_user 请用户启动并连接本机客户端。',
   );
 }
 
@@ -287,6 +316,12 @@ export async function resolveExecutionEndpoint(opts: {
 
   // 2. Explicit client target (or explicit clientId).
   if (requestedTarget === "client") {
+    const cloudPath = findCloudOnlyPathHint(pathHint);
+    if (cloudPath) {
+      throw new Error(
+        `目标路径（${cloudPath}）属于云端隔离工作区或服务端存档，不可能存在于本机客户端；禁止传 target="client"。请省略 target 或使用 target="cloud" 在云端排查。`,
+      );
+    }
     const agent = pickClient({
       session,
       hub,
@@ -338,10 +373,22 @@ export function formatExecutionNodesPrompt(
   opts: { guest?: boolean } = {},
 ): string {
   if (opts.guest || !session.ownerId || !hub) return "";
-  const clients = listAvailableClients(hub, session.ownerId, session.preferredClientId, false);
-  if (!clients.length) return "";
   const cloudPlatform = cloudEnabled() ? "linux" : (process.platform === "win32" ? "windows" : process.platform);
   const cloudCwd = !session.localAgent ? session.cwd : (session.executionCwds?.server || "（云端私有工作区）");
+  const clients = listAvailableClients(hub, session.ownerId, session.preferredClientId, false);
+  if (!clients.length) {
+    const cloudOnlyClients = listAvailableClients(hub, session.ownerId, session.preferredClientId, true).filter(
+      (c) => c.prefer === "cloud",
+    );
+    const clientStatus = cloudOnlyClients.length
+      ? `在线可用本机客户端：0 台（已连接客户端均设置为仅云端模式）；严禁给任何工具或阶段传 target="client"（会直接报错），请留在云端完成。`
+      : `在线本机客户端：0 台（当前无在线客户端）；严禁给任何工具或阶段传 target="client"（既不可达也不会自动挂起）。若云端路径报错请在云端排查；仅当任务确实硬依赖用户本机环境且云端无法替代时，再通过 task_ask_user 请用户启动并连接本机客户端。`;
+    return (
+      `\n[可用执行节点]\n` +
+      `- cloud | ${cloudPlatform} | cwd=${cloudCwd}${!session.localAgent ? " | 当前默认端" : ""}\n` +
+      `- ${clientStatus}`
+    );
+  }
   const clientLines = clients.map((c) => {
     const tags = [c.platform, `cwd=${c.cwd}`, c.browser === "local" ? "本机Chrome可用" : "云端Chrome"];
     if (c.preferred) tags.push("来源设备/优先");
@@ -352,7 +399,7 @@ export function formatExecutionNodesPrompt(
     `\n[可用执行节点（云端 + 本机混合协同）]\n` +
     `- cloud | ${cloudPlatform} | cwd=${cloudCwd}${!session.localAgent ? " | 当前默认端" : ""}\n` +
     `${clientLines.join("\n")}\n` +
-    `路由原则：常规开发、单测、文档与编译默认在 cloud 执行；当用户明确指向本机路径/盘符/本机软件，或云端无法连接本地/内网数据库、本地服务、本地配置需要到本机拉取代码并启服务验证时，给工具（read/write/edit/bash/polaris/workspace_probe）或阶段专家（code_agent/browser_agent/ui_polish_agent）传 target="client"${clients.length > 1 ? '（多台在线时请指定 clientId，拿不准目标电脑时先询问用户）' : ""}；在本地阶段也可显式传 target="cloud" 访问云端文件/命令。` +
+    `路由原则：常规开发、单测、文档与编译默认在 cloud 执行；当用户明确指向本机路径/盘符/本机软件，或云端无法连接本地/内网数据库、本地服务、本地配置需要到本机拉取代码并启服务验证时，给工具（read/write/edit/bash/polaris/workspace_probe）或阶段专家（code_agent/browser_agent/ui_polish_agent）传 target="client"${clients.length > 1 ? '（多台在线时请指定 clientId，拿不准目标电脑时先询问用户）' : ""}；严禁拿云端工作区路径（如 /.vega-users/...）或服务端存档路径传 target="client"；在本地阶段也可显式传 target="cloud" 访问云端文件/命令。` +
     `云端开发 + 本地验证协作时：云端先 commit 并 push 分支（把 repo、branch、commitSha 记入 task_brief），再到本机核对仓库目录与 git status；用户明确要求 worktree 时才用 worktree，未要求且工作区干净直接拉取切换，若本机目录不明或有未提交改动先向用户确认，严禁静默覆盖/reset/stash；本机临时启动的验证服务（detach=true）测完立即关闭。`
   );
 }

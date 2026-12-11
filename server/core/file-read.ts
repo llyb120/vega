@@ -22,6 +22,17 @@ export async function readPath(cwd: string, input: string, fs = { stat }, home =
       if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e;
     }
   }
+  let hasCrdownload = false;
+  try {
+    hasCrdownload = (await fs.stat(first + ".crdownload")).isFile();
+  } catch (e: any) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") throw e;
+  }
+  if (hasCrdownload) {
+    throw Error(
+      `File not found (download still in progress: ${input}.crdownload exists, not finalized yet). Wait for state=complete in browser_debug(kind="downloads") instead of switching execution target.`,
+    );
+  }
   throw Error("File not found: " + input);
 }
 export function textSlice(content: string, offset = 1, limit = 2000, maxBytes = 50 * 1024) {

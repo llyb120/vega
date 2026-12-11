@@ -172,6 +172,27 @@ async function loadExtension(child: ChildProcess, path: string) {
   });
 }
 
+/** Explicitly allow silent downloads into `downloadPath` over the browser CDP pipe so --headless=new finalizes blob/HTTP exports cleanly. */
+export function configureHeadlessDownloadBehavior(child: ChildProcess, downloadPath: string): boolean {
+  const input = child.stdio[3] as Duplex | null;
+  const output = child.stdio[4] as Duplex | null;
+  if (!downloadPath || !input?.writable || input.destroyed) return false;
+  try {
+    // Keep the CDP reply pipe drained so later browser-level responses cannot stall the pipe buffer.
+    output?.resume?.();
+    input.write(
+      JSON.stringify({
+        id: 2,
+        method: "Browser.setDownloadBehavior",
+        params: { behavior: "allow", downloadPath, eventsEnabled: false },
+      }) + "\0",
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (error: any) { return error?.code === "EPERM"; } };
 
 // Every Chromium we spawned is its own process group (detached); killing the group takes renderers/zygote with it.
@@ -348,6 +369,7 @@ export class HeadlessBrowser {
         throw exited ? startupError(child.exitCode, child.signalCode, stderr, error)
           : Error(`热心市民使用的 Chromium 浏览器在 ${EXTENSION_STARTUP_MS / 1000} 秒内没有响应扩展加载命令（进程仍在运行）` + (tail ? "；stderr：" + tail : "；无错误输出"));
       }
+      if (this.downloadDirectory) configureHeadlessDownloadBehavior(child, this.downloadDirectory);
     }
   }
   async close() {

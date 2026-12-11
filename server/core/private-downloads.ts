@@ -2,12 +2,71 @@ import * as filesystem from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { Obj } from "./util";
 
+function isWithinDownloadDir(path: unknown, directory: string): path is string {
+  return typeof path === "string" && isAbsolute(path) && dirname(resolve(path)) === directory && path === resolve(path);
+}
+
+async function isRegularFile(path: string, fs: typeof filesystem): Promise<boolean> {
+  try {
+    return (await fs.lstat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function sanitizeDownloadRow(row: Obj, directory: string, fs: typeof filesystem): Promise<Obj> {
+  if (!row || typeof row !== "object" || row.state === "complete") return row;
+  const next: Obj = { ...row, readable: false };
+  const rawPath = row.path;
+  if (typeof rawPath === "string" && rawPath) {
+    const inDir = isWithinDownloadDir(rawPath, directory);
+    const finalized = inDir ? await isRegularFile(rawPath, fs) : false;
+    const hasPartialFile = inDir ? await isRegularFile(`${rawPath}.crdownload`, fs) : false;
+    if (!finalized) {
+      delete next.path;
+      next.pendingPath = rawPath;
+      next.exists = false;
+    }
+    if (hasPartialFile) next.hasPartialFile = true;
+  } else {
+    next.exists = false;
+  }
+  return next;
+}
+
+function isStalledFullBytes(row: Obj | undefined): boolean {
+  if (!row || row.state !== "in_progress") return false;
+  const received = Number(row.bytesReceived);
+  const total = Number(row.totalBytes);
+  return Number.isFinite(received) && Number.isFinite(total) && total > 0 && received >= total;
+}
+
 // Lists are browser-wide. Only verify the exact record requested, never guess which click created it.
 export async function privateDownloadReceipt(result: Obj, id: unknown, directory: string, fs = filesystem): Promise<Obj> {
-  const receipt = { ...result, directory };
-  if (!result.downloads?.length) return { ...receipt, notice: "未检测到匹配的下载记录；大表格/大文件页面可能仍在服务端打包生成（常需 10–30 秒），请先 wait 数秒后再次调用 browser_debug(kind=\"downloads\") 复查，切勿重复点击导出或过早放弃。" };
-  const item = id && result.downloads.find((row: Obj) => row.id === id);
-  if (!item) return { ...receipt, notice: `${result.notice || ""} 按时间和文件名确认后，用 downloadId 核实文件是否仍在私有目录。` };
+  const rawDownloads: Obj[] | undefined = Array.isArray(result.downloads) ? result.downloads : undefined;
+  const sanitizedDownloads = rawDownloads
+    ? await Promise.all(rawDownloads.map((row) => sanitizeDownloadRow(row, directory, fs)))
+    : rawDownloads;
+  const sanitizedSingle = result.download && typeof result.download === "object"
+    ? (sanitizedDownloads?.find((row) => row.id === result.download.id) ?? await sanitizeDownloadRow(result.download, directory, fs))
+    : result.download;
+  const receipt: Obj = {
+    ...result,
+    ...(sanitizedDownloads ? { downloads: sanitizedDownloads } : {}),
+    ...(result.download !== undefined ? { download: sanitizedSingle } : {}),
+    directory,
+  };
+  if (!sanitizedDownloads?.length) return { ...receipt, notice: "未检测到匹配的下载记录；大表格/大文件页面可能仍在服务端打包生成（常需 10–30 秒），请先 wait 数秒后再次调用 browser_debug(kind=\"downloads\") 复查，切勿重复点击导出或过早放弃。" };
+  const item: Obj | undefined = id ? sanitizedDownloads.find((row: Obj) => row.id === id) : undefined;
+  if (!item) {
+    const inProgressRows = sanitizedDownloads.filter((row: Obj) => row?.state === "in_progress");
+    const inProgressHint = inProgressRows.length
+      ? inProgressRows.some(isStalledFullBytes)
+        ? ' 注意：存在已收齐字节但仍停留在 state=in_progress 的下载（文件尚未完成重命名/落盘，readable=false），切勿对 pendingPath 调用 read，也严禁切换 target="client"；请稍等数秒后用 downloadId 复查，若持续未变为 complete 请标为未确认并改用接口/页面证据。'
+        : ' 注意：state=in_progress 的下载尚未落盘（readable=false），切勿提前调用 read，也不要切换 target="client"；请稍等数秒后用 downloadId 复查直到 state=complete。'
+      : "";
+    return { ...receipt, notice: `${result.notice || ""} 按时间和文件名确认后，用 downloadId 核实文件是否仍在私有目录。${inProgressHint}` };
+  }
   if (item.state === "interrupted") {
     const bytesReceived = Number(item.bytesReceived) || 0;
     const totalBytes = Number.isFinite(Number(item.totalBytes)) ? Number(item.totalBytes) : -1;
@@ -32,9 +91,19 @@ export async function privateDownloadReceipt(result: Obj, id: unknown, directory
       notice: `下载中断（error=${errorCode}，进度 ${progress} 字节，canResume=${canResume}，已自动续传 ${resumeAttempts} 次${rangeErr ? `，Range 分片兜底失败：${rangeErr}` : ""}）。${actionHint}`,
     };
   }
-  if (item.state !== "complete") return receipt;
+  if (item.state !== "complete") {
+    const received = Number(item.bytesReceived) || 0;
+    const total = Number.isFinite(Number(item.totalBytes)) ? Number(item.totalBytes) : -1;
+    const stalled = isStalledFullBytes(item);
+    return {
+      ...receipt,
+      notice: stalled
+        ? `下载 ${item.id} 已接收全部字节（${received}/${total}），但 Chrome 状态仍为 in_progress、尚未完成落盘（readable=false${item.hasPartialFile ? "，目录中仅存在 .crdownload 临时文件" : ""}）。切勿对 pendingPath 调用 read，也严禁传 target="client"；可稍后复查 downloadId，若长时间未变为 complete 请如实标注未确认。`
+        : `下载 ${item.id} 仍在进行中（state=${item.state || "in_progress"}，进度 ${received}/${total} 字节，readable=false），尚未落盘。请勿调用 read 或切换 target="client"，稍后继续用 downloadId 复查。`,
+    };
+  }
   const path = item.path;
-  if (typeof path !== "string" || !isAbsolute(path) || dirname(resolve(path)) !== directory || path !== resolve(path))
+  if (!isWithinDownloadDir(path, directory))
     return { ...receipt, saved: false, notice: "Chrome 报告下载完成，但路径不在当前下载目录（可能是历史记录）；未确认保存位置。" };
   try {
     if (!(await fs.lstat(directory)).isDirectory() || !(await fs.lstat(path)).isFile())

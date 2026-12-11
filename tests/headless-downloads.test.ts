@@ -8,7 +8,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { prepareHeadlessDownloads } from "../shared/headless-downloads.mjs";
 import { privateDownloadReceipt } from "../server/core/private-downloads";
 import { rangeDownload } from "../server/core/range-download";
-import { exportCopyScript, HeadlessBrowser } from "../server/core/headless";
+import { configureHeadlessDownloadBehavior, exportCopyScript, HeadlessBrowser } from "../server/core/headless";
+import { readPath } from "../server/core/file-read";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Store } from "../server/core/store";
@@ -201,6 +202,89 @@ test("privateDownloadReceipt surfaces structured interruption diagnostics and ac
   assert.equal(nonResumable.canResume, false);
   assert.match(nonResumable.notice, /登录态|权限/);
   assert.match(nonResumable.notice, /HTTP 403/);
+});
+
+test("privateDownloadReceipt masks unfinalized in_progress paths, flags crdownload, and guides models away from target=client", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-dl-inprog-")), dir = join(root, "downloads");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(dir, { recursive: true });
+  const planned = join(dir, "following_company.xlsx.xlsx");
+  await writeFile(planned + ".crdownload", "partial");
+
+  // List query (without downloadId): must move unfinalized path -> pendingPath, set exists=false & readable=false.
+  const listRes = await privateDownloadReceipt(
+    {
+      downloads: [
+        {
+          id: "13",
+          state: "in_progress",
+          path: planned,
+          bytesReceived: 15622,
+          totalBytes: 15622,
+          exists: true,
+        },
+      ],
+      notice: "Chrome base notice.",
+    },
+    undefined,
+    dir,
+  );
+  assert.equal(listRes.downloads[0].path, undefined);
+  assert.equal(listRes.downloads[0].pendingPath, planned);
+  assert.equal(listRes.downloads[0].exists, false);
+  assert.equal(listRes.downloads[0].readable, false);
+  assert.equal(listRes.downloads[0].hasPartialFile, true);
+  assert.match(listRes.notice, /readable=false/);
+  assert.match(listRes.notice, /严禁切换 target="client"/);
+
+  // Exact downloadId query while stalled at 100% bytes in_progress: clear diagnostic notice.
+  const oneRes = await privateDownloadReceipt(
+    {
+      downloads: [
+        {
+          id: "13",
+          state: "in_progress",
+          path: planned,
+          bytesReceived: 15622,
+          totalBytes: 15622,
+          exists: true,
+        },
+      ],
+    },
+    "13",
+    dir,
+  );
+  assert.equal(oneRes.downloads[0].path, undefined);
+  assert.equal(oneRes.downloads[0].pendingPath, planned);
+  assert.equal(oneRes.downloads[0].readable, false);
+  assert.match(oneRes.notice, /15622\/15622/);
+  assert.match(oneRes.notice, /\.crdownload/);
+  assert.match(oneRes.notice, /target="client"/);
+
+  // readPath also surfaces the in-progress .crdownload hint instead of bare File not found.
+  await assert.rejects(
+    readPath(dir, planned),
+    /File not found \(download still in progress: .*\.crdownload exists/,
+  );
+
+  // configureHeadlessDownloadBehavior sends Browser.setDownloadBehavior over the CDP pipe.
+  const written: string[] = [];
+  let resumed = false;
+  const fakeChild: any = {
+    stdio: [
+      null,
+      null,
+      null,
+      { writable: true, destroyed: false, write: (chunk: string) => { written.push(chunk); } },
+      { resume: () => { resumed = true; } },
+    ],
+  };
+  assert.equal(configureHeadlessDownloadBehavior(fakeChild, dir), true);
+  assert.equal(resumed, true);
+  assert.equal(written.length, 1);
+  const sent = JSON.parse(written[0].replace(/\0$/, ""));
+  assert.equal(sent.method, "Browser.setDownloadBehavior");
+  assert.deepEqual(sent.params, { behavior: "allow", downloadPath: dir, eventsEnabled: false });
 });
 
 test("rangeDownload recovers from mid-chunk TCP drops and 302 signed URL expiration with exact byte hash", async t => {
