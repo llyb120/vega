@@ -62,7 +62,6 @@ function ensureMangaAssets() {
 
 const BLEND_MS = 120;
 const MANGA_CLIP_PLAYBACK_SCALE = 0.52;
-const AVATAR_LOAD_GRACE_MS = 1500;
 const AVATAR_REVEAL_MS = 180;
 </script>
 <script setup vapor>
@@ -95,9 +94,7 @@ const badgeColors = computed(() => getAvatarBadgeColors(props.hex || "#3878fb"))
 const color = computed(() => badgeColors.value.color);
 const activeClipId = ref("idle");
 const frameIndex = ref(0);
-const graceExpired = ref(!isBrowser);
 const revealedFromShimmer = ref(false);
-let graceTimer = 0;
 let sawShimmerForRole = false;
 let canvasRevealStart = 0;
 
@@ -106,13 +103,19 @@ if (isBrowser) {
   preloadMangaRole(sprite.value.id, !!props.animate);
 }
 
-const showShimmer = computed(() => {
-  if (!isBrowser || graceExpired.value) return false;
+const loadState = computed(() => {
   void mangaAssetVersion.value;
+  if (!isBrowser) return { ready: false, loading: false, failed: false };
   const roleId = sprite.value.id;
-  if (hasMangaAvatarReady(roleId)) return false;
-  if (props.animate && hasMangaAnimReady(roleId)) return false;
-  return getMangaAvatarLoadState(roleId, AVATAR_LOAD_GRACE_MS).loading;
+  if (hasMangaAvatarReady(roleId) || (props.animate && hasMangaAnimReady(roleId))) {
+    return { ready: true, loading: false, failed: false };
+  }
+  return getMangaAvatarLoadState(roleId);
+});
+
+const showShimmer = computed(() => {
+  if (!isBrowser) return false;
+  return !loadState.value.ready && !loadState.value.failed;
 });
 
 if (showShimmer.value) {
@@ -124,7 +127,7 @@ const placeholderStyle = computed(() => ({
 }));
 
 const staticSrc = computed(() => {
-  if (props.animate || showShimmer.value) return "";
+  if (props.animate || !loadState.value.ready) return "";
   void mangaAssetVersion.value;
   return getPixelAvatarImageUrl(sprite.value.id, color.value, activeTheme.value);
 });
@@ -154,43 +157,6 @@ let lastRenderedMeta = { timeSec: 0, clipId: "idle", clipProgress: 0 };
 function nowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
-
-function clearGraceTimer() {
-  if (graceTimer) {
-    clearTimeout(graceTimer);
-    graceTimer = 0;
-  }
-}
-
-function syncGraceTimer(roleId) {
-  clearGraceTimer();
-  if (!isBrowser) {
-    graceExpired.value = true;
-    return;
-  }
-  const st = getMangaAvatarLoadState(roleId, AVATAR_LOAD_GRACE_MS);
-  if (st.ready || (props.animate && hasMangaAnimReady(roleId))) {
-    graceExpired.value = false;
-    return;
-  }
-  if (st.failed || st.timedOut || !st.loading) {
-    graceExpired.value = true;
-    return;
-  }
-  graceExpired.value = false;
-  sawShimmerForRole = true;
-  if (typeof setTimeout === "function") {
-    graceTimer = setTimeout(() => {
-      graceTimer = 0;
-      graceExpired.value = true;
-      if (props.animate && lastRenderedPose) {
-        paintPose(lastRenderedPose, lastRenderedMeta.timeSec, lastRenderedMeta.clipId, lastRenderedMeta.clipProgress);
-      }
-    }, Math.max(40, Math.ceil(st.remainingMs)));
-  }
-}
-
-syncGraceTimer(sprite.value.id);
 
 function measureCanvasResolution(canvas) {
   if (!canvas) return 256;
@@ -468,7 +434,6 @@ watch(() => sprite.value.id, (nextRole) => {
   revealedFromShimmer.value = false;
   canvasRevealStart = 0;
   preloadMangaRole(nextRole, !!props.animate);
-  syncGraceTimer(nextRole);
   if (playing.value) beginClip(chooseClip(), nowMs(), true);
   else if (props.animate) paintPose(evaluateFluidIdle(sprite.value.idlePose || DEFAULT_POSE, 0), nowMs() / 1000, "idle", 0);
 });
@@ -477,9 +442,10 @@ watch(showShimmer, (loading, prevLoading) => {
   if (loading) {
     sawShimmerForRole = true;
   } else if (prevLoading && sawShimmerForRole) {
-    revealedFromShimmer.value = true;
-    canvasRevealStart = playing.value ? nowMs() : 0;
-    clearGraceTimer();
+    if (loadState.value.ready) {
+      revealedFromShimmer.value = true;
+      canvasRevealStart = playing.value ? nowMs() : 0;
+    }
     if (props.animate && !playing.value && lastRenderedPose) {
       paintPose(lastRenderedPose, lastRenderedMeta.timeSec, lastRenderedMeta.clipId, lastRenderedMeta.clipProgress);
     }
@@ -493,9 +459,6 @@ watch([color, activeTheme], () => {
 });
 
 watch(mangaAssetVersion, () => {
-  if (hasMangaAvatarReady(sprite.value.id) || (props.animate && hasMangaAnimReady(sprite.value.id))) {
-    clearGraceTimer();
-  }
   if (props.animate && !playing.value && lastRenderedPose) {
     paintPose(lastRenderedPose, lastRenderedMeta.timeSec, lastRenderedMeta.clipId, lastRenderedMeta.clipProgress);
   }
@@ -505,13 +468,11 @@ onMounted(() => {
   ensureThemeObserver();
   ensureMangaAssets();
   preloadMangaRole(sprite.value.id, !!props.animate);
-  syncGraceTimer(sprite.value.id);
   attachObservers();
   sync();
 });
 
 onBeforeUnmount(() => {
-  clearGraceTimer();
   stopLoop();
   detachObservers();
   resizeObserver?.disconnect();
@@ -520,8 +481,8 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <span
-    v-if="!animate && showShimmer"
-    class="pixel-avatar pixel-avatar-shimmer"
+    v-if="!animate && !staticSrc"
+    :class="['pixel-avatar', showShimmer ? 'pixel-avatar-shimmer' : 'pixel-avatar-placeholder']"
     :style="placeholderStyle"
     :data-avatar-theme="activeTheme"
     :data-role="sprite.id"
@@ -529,7 +490,8 @@ onBeforeUnmount(() => {
     data-clip="idle"
     data-frame="0"
     :data-color="color"
-    data-loading="1"
+    :data-loading="showShimmer ? '1' : undefined"
+    :data-failed="loadState.failed ? '1' : undefined"
     aria-hidden="true"
   ></span>
   <img

@@ -1,7 +1,6 @@
-// Lightweight compatibility facade & declarative role factory for the Smooth Vector Chibi Engine.
-// Zero 64×64 pixel-grid allocation at runtime!
+// Lightweight role metadata, palette & declarative clip factory for Illustrated Manga Avatars.
+// Zero procedural 64×64 pixel-grid allocation at runtime!
 
-import { CHIBI_SKINS, buildChibiPalette, shadeHex } from "./chibi-renderer.js";
 import {
   DEFAULT_POSE,
   NUMERIC_CHANNELS,
@@ -13,20 +12,74 @@ import {
   fluidClip,
   normalizePose,
 } from "./chibi-timeline.js";
-import { shadePaletteForAngle } from "./pixel-rig-angles.js";
+import { mixHex, shadeHex, shadePaletteForAngle } from "./pixel-rig-angles.js";
+
+export const CHIBI_SKINS = Object.freeze({
+  fair:  { S: "#ffe3c4", s: "#e5a97e", sHi: "#fff4e6", P: "#ff7888", m: "#a83238" },
+  peach: { S: "#ffd0a4", s: "#de9664", sHi: "#ffe8d0", P: "#f86e7e", m: "#9e2d34" },
+  warm:  { S: "#f0b47c", s: "#c87f4a", sHi: "#ffd2a8", P: "#e8646c", m: "#8c282e" },
+  tan:   { S: "#d68f58", s: "#a86132", sHi: "#edb07e", P: "#d45c5e", m: "#782428" },
+  deep:  { S: "#b0683c", s: "#824220", sHi: "#cc8658", P: "#b44c4e", m: "#601c20" },
+});
+
+export function buildChibiPalette(spec = {}, hex = "#3878fb", petrify = 0) {
+  const color = /^#[0-9a-fA-F]{6}$/.test(hex || "") ? hex : "#3878fb";
+  const skin = typeof spec.skin === "string" ? (CHIBI_SKINS[spec.skin] || CHIBI_SKINS.peach) : (spec.skin || CHIBI_SKINS.peach);
+  const hairBase = spec.hairColor || "#2c201c";
+  const pal = {
+    O: "#2d2226",
+    E: "#161422",
+    S: skin.S,
+    s: skin.s,
+    sHi: skin.sHi || shadeHex(skin.S, 0.25),
+    P: skin.P,
+    m: skin.m,
+    H: hairBase,
+    h: spec.hairHi || shadeHex(hairBase, 0.36),
+    k: spec.hairShade || shadeHex(hairBase, -0.34),
+    A: color,
+    a: shadeHex(color, 0.34),
+    d: shadeHex(color, -0.32),
+    W: "#ffffff",
+    w: "#cfd9ec",
+    N: "#263252",
+    n: "#3d5280",
+    B: "#7d4424",
+    b: "#e0aa64",
+    G: "#98a8c2",
+    g: "#4e5c78",
+    Y: "#ffd028",
+    YD: "#d49418",
+    R: "#f02c3e",
+    RD: "#b41c2c",
+    OR: "#ff781c",
+    C: "#24dcfa",
+    V: "#22cf68",
+    VD: "#169448",
+    M: "#f24ca0",
+    BL: "#2674ff",
+  };
+  if (petrify > 0.02) {
+    const p = Math.min(1, petrify);
+    for (const key of ["S", "s", "sHi", "P", "H", "h", "k", "A", "a", "d", "N", "n", "B", "b"]) {
+      pal[key] = mixHex("#9ca6b8", p * 0.72, pal[key]);
+    }
+  }
+  return pal;
+}
 
 export {
-  CHIBI_SKINS,
   DEFAULT_POSE,
   NUMERIC_CHANNELS,
   VIBE_MODES,
   blendFluidPoses,
-  buildChibiPalette,
   computeFluidAirborneCamera,
   evaluateFluidClip,
   evaluateFluidIdle,
   fluidClip,
+  mixHex,
   normalizePose,
+  shadeHex,
   shadePaletteForAngle,
 };
 

@@ -4730,6 +4730,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   let isCameraDragging = false;
   let canvasCssW = 0;
   let canvasCssH = 0;
+  let lastStablePortrait = null;
   let simTime = 0;
   let lastFrameMs = 0;
   let rafId = 0;
@@ -5002,6 +5003,14 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     return { baseScale, minS, maxS };
   }
 
+  function isMobileInteractiveViewport(rect = null) {
+    if (stripMode) return true;
+    if (isMobilePerf) return true;
+    const w = rect?.width || canvasCssW || (typeof window !== "undefined" ? window.innerWidth : 0) || 960;
+    const h = rect?.height || canvasCssH || (typeof window !== "undefined" ? window.innerHeight : 0) || 640;
+    return w <= 767 || w < h;
+  }
+
   function syncCanvasCursor() {
     if (!canvas.style) return;
     if (hoveredHit) {
@@ -5009,7 +5018,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     } else if (isCameraDragging) {
       canvas.style.cursor = "grabbing";
     } else {
-      canvas.style.cursor = stripMode && camera?.isPanEnabled?.() ? "grab" : "default";
+      canvas.style.cursor = camera?.isPanEnabled?.() ? "grab" : "default";
     }
   }
 
@@ -5023,8 +5032,18 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     inertiaPointers: "all",
     snapToDevicePixel: true,
     elasticGive: 68,
-    enablePan: () => Boolean(stripMode),
-    enableZoom: () => Boolean(stripMode),
+    enablePan: () => {
+      if (stripMode) return true;
+      const rect = camera?.getViewportRect?.();
+      if (!isMobileInteractiveViewport(rect)) return false;
+      const vis = camera?.getVisibleWorldBounds?.();
+      if (!vis) return false;
+      const s = cam.scale || 1;
+      const effW = Math.max(1, vis.viewportWidth - viewportInsets.left - viewportInsets.right);
+      const effH = Math.max(1, vis.viewportHeight - viewportInsets.top - viewportInsets.bottom);
+      return effW / s < WORLD_W - 4 || effH / s < WORLD_H - 4;
+    },
+    enableZoom: () => Boolean(stripMode) || isMobileInteractiveViewport(camera?.getViewportRect?.()),
     isActive: () => !destroyed && !paused,
     getViewportInsets: () => viewportInsets,
     getWorldBounds: () => {
@@ -10034,22 +10053,24 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
   function flyToZone(zone) {
     const zInfo = layout.zones?.[zone];
-    const base = computeBaseOverviewScale(camera.getViewportRect());
-    const targetScale = stripMode ? cam.scale : Math.max(cam.scale, base * 1.48);
+    const rect = camera.getViewportRect();
+    const { baseScale, minS, maxS } = computeScaleLimits(rect);
+    const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, baseScale * 1.48), minS, maxS);
+    const flyOpts = { duration: 320, minScale: minS, maxScale: maxS };
     if (zInfo) {
       const pt = gridToPixel(zInfo.centerX, zInfo.centerY);
-      camera.flyTo(pt.x, pt.y, targetScale, { duration: 320 });
+      camera.flyTo(pt.x, pt.y, targetScale, flyOpts);
       return;
     }
     if (zone === "bedroom" && layout.bedroom) {
       const br = layout.bedroom;
       const pt = gridToPixel(br.gx + br.gw * 0.5, br.gy + br.gh * 0.5);
-      camera.flyTo(pt.x, pt.y, targetScale, { duration: 320 });
+      camera.flyTo(pt.x, pt.y, targetScale, flyOpts);
       return;
     }
     const center = anchors.getZoneCenterTile(zone);
     const wp = pathfinder.tileToWorld(center.tx, center.ty);
-    camera.flyTo(wp.x, wp.y, targetScale, { duration: 320 });
+    camera.flyTo(wp.x, wp.y, targetScale, flyOpts);
   }
 
   function flyToPreset(preset) {
@@ -10066,9 +10087,14 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       resetCamera(true);
       return;
     }
-    const base = computeBaseOverviewScale(camera.getViewportRect());
+    const rect = camera.getViewportRect();
+    const { baseScale, minS, maxS } = computeScaleLimits(rect);
     const pt = gridToPixel(p.gx, p.gy);
-    camera.flyTo(pt.x, pt.y, base * (p.zoom || 1.5), { duration: 320 });
+    camera.flyTo(pt.x, pt.y, clamp(baseScale * (p.zoom || 1.5), minS, maxS), {
+      duration: 320,
+      minScale: minS,
+      maxScale: maxS,
+    });
   }
 
   function getViewportSummary() {
@@ -10132,11 +10158,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       : { width: canvas.width || 960, height: canvas.height || 640 };
     const w = Math.max(1, Math.round(rect.width || canvas.clientWidth || canvas.width || 0));
     const h = Math.max(1, Math.round(rect.height || canvas.clientHeight || canvas.height || 0));
-    isMobilePerf = detectMobilePerf();
-    const nextDpr = Math.min(getMaxDpr(), (typeof window !== "undefined" && window.devicePixelRatio) || 1);
-    const firstResize = canvasCssW === 0 || canvasCssH === 0;
     const prevW = canvasCssW;
     const prevH = canvasCssH;
+    const wasInteractive = prevW > 0 && prevH > 0 ? isMobileInteractiveViewport({ width: prevW, height: prevH }) : false;
+    isMobilePerf = detectMobilePerf();
+    const nextDpr = Math.min(getMaxDpr(), (typeof window !== "undefined" && window.devicePixelRatio) || 1);
+    const firstResize = prevW === 0 || prevH === 0;
 
     canvasCssW = w;
     canvasCssH = h;
@@ -10150,13 +10177,33 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
     camera.measureViewportRect();
 
-    if (firstResize) {
+    const nowInteractive = isMobileInteractiveViewport({ width: w, height: h });
+    const nowPortrait = w < h;
+    const widthJumped = prevW > 0 && Math.abs(w - prevW) >= 80;
+    const orientationFlipped =
+      !stripMode && lastStablePortrait !== null && widthJumped && lastStablePortrait !== nowPortrait;
+    if (firstResize || widthJumped || lastStablePortrait === null) {
+      lastStablePortrait = nowPortrait;
+    }
+
+    if (firstResize || orientationFlipped || (wasInteractive && !nowInteractive && !stripMode && !focusedNpcId)) {
       resetCamera(false);
+      if (orientationFlipped && focusedNpcId && actors.has(focusedNpcId)) {
+        flyToNpc(focusedNpcId);
+      }
     } else if (prevW > 0 && prevH > 0) {
       const { minS, maxS } = computeScaleLimits({ width: w, height: h });
       camera.setScaleLimits(minS, maxS);
       cam.x += (w - prevW) * 0.5;
       cam.y += (h - prevH) * 0.5;
+      if (cam.scale < minS || cam.scale > maxS) {
+        const clampedS = clamp(cam.scale, minS, maxS);
+        const worldCx = (w * 0.5 - cam.x) / (cam.scale || 1);
+        const worldCy = (h * 0.5 - cam.y) / (cam.scale || 1);
+        cam.scale = clampedS;
+        cam.x = w * 0.5 - worldCx * cam.scale;
+        cam.y = h * 0.5 - worldCy * cam.scale;
+      }
       camera.clampToBounds();
     }
     syncCanvasCursor();

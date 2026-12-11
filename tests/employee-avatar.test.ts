@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import sharp from "sharp";
@@ -32,7 +32,6 @@ import {
   MANGA_ANIM_FRAMES,
   getRoleClips,
   selectMangaFrameForPose,
-  renderPixelFrame,
   evaluateFluidClip,
   evaluateFluidIdle,
   blendFluidPoses,
@@ -44,10 +43,7 @@ import {
   pickRandomAnimation,
   getPixelSprite,
   getPixelAvatarImageUrl,
-  clearPixelFrameCache,
-  getPixelFrameCacheSize,
-  clearPixelImageCache,
-  getPixelImageCacheSize,
+  drawMangaAvatarCanvas,
   shade,
   shadePaletteForAngle,
 } from "../web/src/pixel-avatar.js";
@@ -108,11 +104,12 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
   assert.deepEqual(PIXEL_AVATAR_GENDERS.map(g => g.id), ["all", "female", "male"]);
   assert.deepEqual(PIXEL_ROLE_IDS, PIXEL_AVATAR_ROLES.map(role => role.id));
 
-  // 0. Source invariants: ZERO paper-flat turnScaleX, smooth high-DPI manga Canvas/<img> rendering (no pixelated/crispEdges), and optimistic picker UI
+  // 0. Source invariants: legacy procedural pixel-avatar renderer is completely removed;
+  //    smooth high-DPI manga Canvas/<img> rendering only, zero timed fallback to old pixel art, optimistic picker UI
+  assert.equal(existsSync("web/src/chibi-renderer.js"), false, "legacy chibi-renderer.js must be removed");
+  assert.equal(existsSync("web/src/chibi-props.js"), false, "legacy chibi-props.js must be removed");
   for (const file of [
     "web/src/chibi-timeline.js",
-    "web/src/chibi-renderer.js",
-    "web/src/chibi-props.js",
     "web/src/pixel-avatar.js",
     "web/src/PixelAvatar.vue",
   ]) {
@@ -122,6 +119,7 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
   const avatarVueSrc = readFileSync("web/src/PixelAvatar.vue", "utf8");
   assert(avatarVueSrc.includes("imageSmoothingEnabled = true"), "PixelAvatar.vue enables high-quality canvas smoothing for illustrated manga art");
   assert.equal(avatarVueSrc.includes("image-rendering: pixelated"), false, "PixelAvatar.vue must not force pixelated CSS rendering on manga portraits");
+  assert.equal(avatarVueSrc.includes("AVATAR_LOAD_GRACE_MS"), false, "PixelAvatar.vue must not time out shimmer into old pixel fallback on slow networks");
   assert(avatarVueSrc.includes("initMangaAvatarAssets"), "PixelAvatar.vue wires manga avatar asset preloading");
   assert(avatarVueSrc.includes("drawMangaAvatarCanvas"), "PixelAvatar.vue renders animated manga canvas frames");
   assert(avatarVueSrc.includes("IntersectionObserver"), "PixelAvatar.vue pauses off-screen animated avatars");
@@ -129,7 +127,9 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
   assert(avatarVueSrc.includes("ink-dark"), "PixelAvatar.vue tracks ink-dark theme switches");
 
   const avatarJsSrc = readFileSync("web/src/pixel-avatar.js", "utf8");
-  assert.equal(avatarJsSrc.includes('shape-rendering="crispEdges"'), false, "static SVG fallback avoids crispEdges pixel aliasing");
+  assert.equal(avatarJsSrc.includes("chibi-renderer"), false, "pixel-avatar.js must not import removed legacy chibi-renderer");
+  assert.equal(avatarJsSrc.includes("drawProceduralChibiCanvas"), false, "pixel-avatar.js must not draw legacy procedural pixel avatars");
+  assert.equal(avatarJsSrc.includes("renderChibiToSvgPaths"), false, "pixel-avatar.js must not export legacy pixel SVG fallback");
   assert(avatarJsSrc.includes("getTintedMangaPortraitUrl"), "pixel-avatar.js serves cached 12-color tinted manga portrait URLs");
   assert(avatarJsSrc.includes("getTintedMangaAnimCanvas"), "pixel-avatar.js blits cached 12-color tinted 4x2 manga anim sheets");
   assert(avatarJsSrc.includes("drawMangaComicFx"), "pixel-avatar.js renders crisp manga comic FX overlays");
@@ -142,25 +142,30 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
   const pickerSrc = readFileSync("web/src/EmployeeAvatarPicker.vue", "utf8");
   assert(pickerSrc.includes("optimisticAvatar"), "EmployeeAvatarPicker uses optimistic UI for instant switching");
 
-  // 1. Measure fast cold init + idle 64×64 pixel-art SVG export across all 20 roles
-  clearPixelFrameCache();
-  clearPixelImageCache();
+  // 1. Cold init across all 20 roles is instant and NEVER synthesizes legacy pixel SVG URLs before manga decode
   const coldStart = performance.now();
-  const idleFrames = new Map<string, ReturnType<typeof renderPixelFrame>>();
   for (const role of PIXEL_AVATAR_ROLES) {
     const sp = getPixelSprite(role.id);
     assert.equal(sp.id, role.id);
-    const frame = renderPixelFrame(role.id, "#3878fb", 0, "idle");
     const url = getPixelAvatarImageUrl(role.id, "#3878fb", "light");
-    assert(url.startsWith("blob:") || url.startsWith("data:image/svg+xml"), `${role.id} produces valid SVG URL`);
-    idleFrames.set(role.id, frame);
+    assert.equal(url, "", `${role.id} returns empty string before manga portrait decodes (no legacy pixel SVG fallback)`);
   }
   const coldTotalMs = performance.now() - coldStart;
-  assert(coldTotalMs < 250, `cold init + idle pixel SVG export for all 20 roles must be fast (< 250ms, got ${coldTotalMs.toFixed(2)}ms)`);
-  assert.equal(getPixelImageCacheSize(), 20);
-  const darkUrl = getPixelAvatarImageUrl("coder", "#3878fb", "ink-dark");
-  const lightUrl = getPixelAvatarImageUrl("coder", "#3878fb", "light");
-  assert.notEqual(darkUrl, lightUrl, "ink-dark and light themes produce distinct cached SVG URLs");
+  assert(coldTotalMs < 250, `cold init across all 20 roles must be fast (< 250ms, got ${coldTotalMs.toFixed(2)}ms)`);
+  assert.equal(getPixelAvatarImageUrl("coder", "#3878fb", "ink-dark"), "");
+  assert.equal(getPixelAvatarImageUrl("unknown", "#3878fb", "light"), "");
+
+  // Headless drawMangaAvatarCanvas paints theme backdrop cleanly without throwing or invoking legacy pixel art
+  const fillRectCalls: number[] = [];
+  const mockCtx = {
+    fillStyle: "",
+    fillRect(x: number, y: number, w: number, h: number) { fillRectCalls.push(x, y, w, h); },
+    createRadialGradient() { return { addColorStop() {} }; },
+    save() {},
+    restore() {},
+  };
+  assert.equal(drawMangaAvatarCanvas(mockCtx as any, "coder", "#3878fb", null, "light", { size: 128 }), 0);
+  assert(fillRectCalls.length >= 4, "headless drawMangaAvatarCanvas renders clean manga studio backdrop");
 
   const allClipSignatures = new Set<string>();
   const usedMangaFrames = new Set<number>();
@@ -194,22 +199,12 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
     assert.equal(new Set(sprite.animations.map((c: any) => c.id)).size, 5, `${role.id} clip ids are unique`);
     assert.equal(new Set(sprite.animations.map((c: any) => c.name)).size, 5, `${role.id} clip names are unique`);
 
-    // Verify volumetric palette shading & idle fallback SVG quality (>= 15 valid layers)
+    // Verify volumetric palette shading
     const basePal = sprite.palette("#3878fb");
     const sidePal = shadePaletteForAngle(basePal, "side");
     const backPal = shadePaletteForAngle(basePal, "back");
     assert.notEqual(sidePal.A, basePal.A);
     assert.notEqual(backPal.A, sidePal.A);
-
-    const idleRendered = idleFrames.get(role.id)!;
-    assert.equal(idleRendered.width, PIXEL_GRID_SIZE);
-    assert.equal(idleRendered.height, PIXEL_GRID_SIZE);
-    assert.match(idleRendered.bg, /^#[0-9a-f]{6}$/);
-    assert(idleRendered.layers.length >= 15, `${role.id} idle fallback SVG renders >= 15 layers (got ${idleRendered.layers.length})`);
-    for (const layer of idleRendered.layers) {
-      assert.match(layer.d, /^M/, `${role.id} valid SVG path command`);
-      assert.match(layer.fill, /^(#[0-9a-fA-F]{6}|rgba?\()/, `${role.id} valid SVG fill`);
-    }
 
     // Verify 60fps idle breathing & untouched airborne camera at rest
     const idleBreath = evaluateFluidIdle(sprite.idlePose, 600);
@@ -367,25 +362,6 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
     chefWok.some((p) => Math.abs(p.yaw) >= 0.4) && chefWok.some((p) => p.prop === "wok") && chefWok.some((p) => p.prop === "plate" || p.prop2 === "plate"),
     "chef:wok showcases volumetric wok toss + golden plating finish",
   );
-
-  // Verify (role, clip, frame, hex) SVG frame cache & 3-arg backward-compatible API
-  clearPixelFrameCache();
-  assert.equal(getPixelFrameCacheSize(), 0);
-  const f1 = renderPixelFrame("coder", "#3878fb", 1, "typing");
-  const f1Again = renderPixelFrame("coder", "#3878fb", 1, "typing");
-  assert.equal(f1, f1Again, "identical (role, clip, frame, hex) returns exact cached object");
-  assert.equal(getPixelFrameCacheSize(), 1);
-  const fDiffHex = renderPixelFrame("coder", "#f2374a", 1, "typing");
-  const fDiffClip = renderPixelFrame("coder", "#3878fb", 1, "coffee");
-  const fDiffFrame = renderPixelFrame("coder", "#3878fb", 2, "typing");
-  const fIdle = renderPixelFrame("coder", "#3878fb", 0, "idle");
-  assert.notEqual(f1, fDiffHex);
-  assert.notEqual(f1, fDiffClip);
-  assert.notEqual(f1, fDiffFrame);
-  assert.notEqual(f1, fIdle);
-  assert.equal(getPixelFrameCacheSize(), 5);
-  assert(renderPixelFrame("coder", "#3878fb", 0).layers.length >= 15, "3-arg renderPixelFrame still works");
-  assert(renderPixelFrame("unknown", "#3878fb", 0).layers.length >= 15, "unknown role falls back gracefully");
 
   for (const value of [
     "pixel:", "pixel:coder", "pixel:coder:", "pixel:unknown:red", "pixel:coder:unknown",

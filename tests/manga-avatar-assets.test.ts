@@ -484,13 +484,13 @@ test("avatar-assets.js eliminates the 81-file preload storm: zero manifest fetch
     );
 
     // Shimmer loading state preserved while in-flight
-    const loadingState = mod.getMangaAvatarLoadState("coder", 1500);
+    const loadingState = mod.getMangaAvatarLoadState("coder");
     assert.equal(loadingState.loading, true);
     assert.equal(loadingState.ready, false);
 
     // Resolve portrait + portraitMask
     for (const item of pending.splice(0)) item.resolve();
-    const readyState = mod.getMangaAvatarLoadState("coder", 1500);
+    const readyState = mod.getMangaAvatarLoadState("coder");
     assert.equal(readyState.ready, true);
     assert.equal(readyState.loading, false);
     assert.equal(mod.hasMangaAvatarReady("coder"), true);
@@ -511,6 +511,132 @@ test("avatar-assets.js eliminates the 81-file preload storm: zero manifest fetch
     mod._resetMangaAvatarAssetsForTests();
     (globalThis as any).Image = origImage;
     (globalThis as any).fetch = origFetch;
+  }
+});
+
+test("avatar-assets.js weak-network queue caps concurrency <= 6, prioritizes active role, never times out shimmer, and auto-retries transient errors", async () => {
+  const mod = await import("../web/src/avatar-assets.js");
+  const origImage = (globalThis as any).Image;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+
+  const pending: Array<{ src: string; resolve: () => void; reject: () => void }> = [];
+  const requestedUrls: string[] = [];
+  const scheduledRetries: Array<() => void> = [];
+  let maxInFlight = 0;
+
+  class SlowFakeImage {
+    _src = "";
+    decoding = "auto";
+    fetchPriority = "auto";
+    naturalWidth = 0;
+    naturalHeight = 0;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    get src() { return this._src; }
+    set src(val: string) {
+      this._src = val;
+      requestedUrls.push(val);
+      const entry = {
+        src: val,
+        resolve: () => {
+          const idx = pending.indexOf(entry);
+          if (idx >= 0) pending.splice(idx, 1);
+          this.naturalWidth = val.includes("_anim") ? 768 : 256;
+          this.naturalHeight = val.includes("_anim") ? 384 : 256;
+          this.onload?.();
+        },
+        reject: () => {
+          const idx = pending.indexOf(entry);
+          if (idx >= 0) pending.splice(idx, 1);
+          this.onerror?.();
+        },
+      };
+      pending.push(entry);
+      if (pending.length > maxInFlight) maxInFlight = pending.length;
+    }
+  }
+
+  try {
+    mod._resetMangaAvatarAssetsForTests();
+    (globalThis as any).Image = SlowFakeImage;
+    (globalThis as any).setTimeout = ((fn: () => void) => {
+      scheduledRetries.push(fn);
+      return scheduledRetries.length;
+    }) as any;
+    (globalThis as any).clearTimeout = (() => {}) as any;
+
+    // 1) Mounting all 20 picker roles at once caps concurrent fetches <= 6 (3 portrait+mask pairs)
+    for (const role of PIXEL_AVATAR_ROLES) {
+      mod.preloadMangaRole(role.id, false);
+    }
+    assert.ok(maxInFlight <= 6 && maxInFlight > 0, `in-flight image fetches must cap at <= 6 (got ${maxInFlight})`);
+
+    // Promoting an unstarted role (e.g. clicking ninja while queued) jumps it ahead of remaining queued roles
+    mod.preloadMangaRole("ninja", true);
+    const firstItem = pending[0];
+    assert.ok(firstItem, "at least one request in flight");
+
+    // 2) Transient failure on slow network keeps loading=true, failed=false, timedOut=false and retries with _r=1
+    const failingRole = firstItem.src.split("/").pop()!.split("_")[0];
+    firstItem.reject();
+    const midRetryState = mod.getMangaAvatarLoadState(failingRole);
+    assert.equal(midRetryState.loading, true, "transient error must stay in loading/shimmer state during retry");
+    assert.equal(midRetryState.failed, false);
+    assert.equal(midRetryState.timedOut, false);
+    assert.equal(scheduledRetries.length, 1, "transient failure schedules automatic retry");
+
+    // Pump next slot -> promoted ninja starts immediately ahead of unpromoted roles!
+    assert.ok(
+      requestedUrls.some((u) => u.includes("ninja_portrait.webp")),
+      "promoted ninja role must jump ahead of queued grid cards",
+    );
+
+    // Trigger scheduled retry and let it succeed
+    const retryFn = scheduledRetries.shift()!;
+    retryFn();
+    // Drain all pending items until queue clears
+    let safety = 0;
+    while ((pending.length > 0 || scheduledRetries.length > 0) && safety++ < 200) {
+      while (scheduledRetries.length > 0) scheduledRetries.shift()!();
+      while (pending.length > 0) pending[0].resolve();
+    }
+    assert.ok(
+      requestedUrls.some((u) => u.includes("_r=1")),
+      "retry request appends _r=1 cache-buster",
+    );
+    assert.equal(mod.hasMangaAvatarReady(failingRole), true, "retried role recovers cleanly once retry succeeds");
+    assert.equal(mod.hasMangaAvatarReady("ninja"), true);
+    assert.equal(mod.hasMangaAnimReady("ninja"), true);
+    assert.ok(maxInFlight <= 6, `max concurrent fetches never exceeded 6 (got ${maxInFlight})`);
+
+    // 3) Exhausting all retries marks failed=true, and re-calling preloadMangaRole recovers cleanly
+    mod._resetMangaAvatarAssetsForTests();
+    requestedUrls.length = 0;
+    pending.length = 0;
+    scheduledRetries.length = 0;
+    mod.preloadMangaRole("doctor", false);
+    // Fail initial attempt + all 3 retries for doctor_portrait.webp
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const target = pending.find((p) => p.src.includes("doctor_portrait.webp"));
+      assert.ok(target, `doctor_portrait attempt ${attempt} should be queued`);
+      target.reject();
+      while (scheduledRetries.length > 0) scheduledRetries.shift()!();
+    }
+    const exhaustedState = mod.getMangaAvatarLoadState("doctor");
+    assert.equal(exhaustedState.failed, true, "exhausted retries report failed=true");
+    assert.equal(exhaustedState.loading, false);
+
+    // Re-requesting doctor resets failed state and succeeds when network returns
+    mod.preloadMangaRole("doctor", false);
+    assert.equal(mod.getMangaAvatarLoadState("doctor").loading, true, "re-preloading failed role re-enters loading state");
+    while (pending.length > 0) pending[0].resolve();
+    assert.equal(mod.hasMangaAvatarReady("doctor"), true, "role recovers after subsequent preload");
+  } finally {
+    mod._resetMangaAvatarAssetsForTests();
+    (globalThis as any).Image = origImage;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
   }
 });
 

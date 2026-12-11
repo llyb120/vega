@@ -13,6 +13,7 @@ import { theme } from "./theme.js";
 import { taskDisplayTitle } from "./conversation.js";
 import { resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
+import { getMangaAvatarBackdropCss } from "./avatar-assets.js";
 import { getPixelAvatarImageUrl, initMangaAvatarAssets } from "./pixel-avatar.js";
 import { createMapCamera } from "./use-map-camera.js";
 import {
@@ -3024,13 +3025,13 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       cx: 0,
       cy: -4,
       r: 25.5,
-      fill: mode === "dark" ? "#1a2138" : "#f8fafc",
+      fill: getMangaAvatarBackdropCss(portraitHex, avatarTheme),
       stroke: pal.border,
       "stroke-width": isFocusedBot ? 2.4 : 1.85,
     });
     portraitWrap.appendChild(portraitRimEl);
     const portraitImgEl = svgNode("image", {
-      href: portraitUrl,
+      ...(portraitUrl ? { href: portraitUrl } : {}),
       x: (-portraitSize / 2).toFixed(2),
       y: portraitY.toFixed(2),
       width: portraitSize,

@@ -12,6 +12,9 @@ import { MANGA_AVATAR_MANIFEST } from "./manga-avatar-manifest.js";
 
 const ASSET_BASE_PREFIX = "/avatars/manga/";
 
+const MAX_CONCURRENT_LOADS = 6;
+const RETRY_DELAYS_MS = Object.freeze([800, 2200, 5000]);
+
 const MAX_TRANSPARENT_PORTRAIT_CACHE = 64;
 const MAX_PORTRAIT_CANVAS_CACHE = 128;
 const MAX_PORTRAIT_URL_CACHE = 128;
@@ -21,10 +24,16 @@ let started = false;
 let manifestData = MANGA_AVATAR_MANIFEST;
 let manifestSettled = true;
 let notifyScheduled = false;
+let loaderGeneration = 0;
+let onlineListenerInstalled = false;
 
 const listeners = new Set();
 const roleRecords = new Map(); // role -> record
 const priorityAnimRoles = new Set();
+const loadQueue = [];
+const activeLoads = new Set();
+const offlineTasks = new Set();
+const failedRoles = new Set();
 
 // Bounded LRU caches
 const transparentPortraitCache = new Map(); // `${role}|${hex}` -> HTMLCanvasElement
@@ -138,6 +147,23 @@ function seedRoleRecordsFromManifest(data) {
 // Register all manifest role metadata synchronously at import time (ZERO image fetches).
 seedRoleRecordsFromManifest(manifestData);
 
+function evictRoleCaches(roleId) {
+  if (!roleId) return;
+  const prefix = `${roleId}|`;
+  for (const key of [...transparentPortraitCache.keys()]) {
+    if (key.startsWith(prefix)) transparentPortraitCache.delete(key);
+  }
+  for (const key of [...portraitCanvasCache.keys()]) {
+    if (key.startsWith(prefix)) portraitCanvasCache.delete(key);
+  }
+  for (const key of [...portraitUrlCache.keys()]) {
+    if (key.startsWith(prefix)) portraitUrlCache.delete(key);
+  }
+  for (const key of [...animCanvasCache.keys()]) {
+    if (key.startsWith(prefix)) animCanvasCache.delete(key);
+  }
+}
+
 function lruGet(map, key) {
   const val = map.get(key);
   if (val === undefined) return undefined;
@@ -197,10 +223,182 @@ function notifyListeners() {
   });
 }
 
-function loadImage(src, onSettled, priority = "low") {
+function appendRetryParam(url, attempt) {
+  if (!url || attempt <= 0 || url.startsWith("data:") || url.startsWith("blob:")) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}_r=${attempt}`;
+}
+
+function insertQueuedTask(task) {
+  if (task.priority === 0) {
+    let idx = 0;
+    while (idx < loadQueue.length && loadQueue[idx].priority === 0) idx++;
+    loadQueue.splice(idx, 0, task);
+  } else {
+    loadQueue.push(task);
+  }
+}
+
+function promoteRolePriority(roleId) {
+  if (!roleId || loadQueue.length === 0) return;
+  const promoted = [];
+  for (let i = loadQueue.length - 1; i >= 0; i--) {
+    if (loadQueue[i].role === roleId && loadQueue[i].priority > 0) {
+      const [item] = loadQueue.splice(i, 1);
+      item.priority = 0;
+      item.fetchPriority = "high";
+      promoted.unshift(item);
+    }
+  }
+  for (let i = 0; i < promoted.length; i++) {
+    insertQueuedTask(promoted[i]);
+  }
+}
+
+function onNetworkOnline() {
+  const gen = loaderGeneration;
+  if (offlineTasks.size > 0) {
+    const resuming = [...offlineTasks];
+    offlineTasks.clear();
+    for (const task of resuming) {
+      if (task.gen === gen && !task.settled) {
+        insertQueuedTask(task);
+      }
+    }
+    pumpLoadQueue();
+  }
+  if (failedRoles.size > 0) {
+    const roles = [...failedRoles];
+    failedRoles.clear();
+    let restarted = false;
+    for (const roleId of roles) {
+      const rec = roleRecords.get(roleId);
+      if (!rec) continue;
+      const includeAnim = priorityAnimRoles.has(roleId);
+      if (retryFailedRecord(rec, includeAnim, includeAnim ? 0 : 1)) {
+        restarted = true;
+      }
+    }
+    if (restarted) notifyListeners();
+  }
+}
+
+function ensureOnlineListener() {
+  if (onlineListenerInstalled || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  onlineListenerInstalled = true;
+  window.addEventListener("online", onNetworkOnline);
+}
+
+function detachOnlineListener() {
+  if (!onlineListenerInstalled || typeof window === "undefined" || typeof window.removeEventListener !== "function") return;
+  onlineListenerInstalled = false;
+  window.removeEventListener("online", onNetworkOnline);
+}
+
+function handleAttemptFailure(task) {
+  if (task.gen !== loaderGeneration || task.settled) {
+    activeLoads.delete(task);
+    pumpLoadQueue();
+    return;
+  }
+  activeLoads.delete(task);
+
+  if (task.attempt < RETRY_DELAYS_MS.length) {
+    const delay = RETRY_DELAYS_MS[task.attempt];
+    task.attempt++;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      offlineTasks.add(task);
+      ensureOnlineListener();
+    } else if (typeof setTimeout === "function") {
+      task.retryTimer = setTimeout(() => {
+        task.retryTimer = 0;
+        if (task.gen !== loaderGeneration || task.settled) return;
+        insertQueuedTask(task);
+        pumpLoadQueue();
+      }, delay);
+      if (typeof task.retryTimer?.unref === "function") task.retryTimer.unref();
+    } else {
+      insertQueuedTask(task);
+    }
+    pumpLoadQueue();
+    return;
+  }
+
+  task.settled = true;
+  stats.failed++;
+  if (task.role) {
+    failedRoles.add(task.role);
+    ensureOnlineListener();
+  }
+  task.onSettled(null, true);
+  updateReadyFlag();
+  notifyListeners();
+  pumpLoadQueue();
+}
+
+function startImageAttempt(task) {
+  if (!canLoadInBrowser() || task.gen !== loaderGeneration || task.settled) return;
+  activeLoads.add(task);
+  const img = new Image();
+  img.decoding = "async";
+  if (task.fetchPriority) {
+    try {
+      if ("fetchPriority" in img) img.fetchPriority = task.fetchPriority;
+    } catch {
+      // Ignore environments where fetchPriority is read-only or unsupported.
+    }
+  }
+
+  let attemptDone = false;
+  const onSuccess = () => {
+    if (attemptDone) return;
+    attemptDone = true;
+    if (task.gen !== loaderGeneration || task.settled) {
+      activeLoads.delete(task);
+      pumpLoadQueue();
+      return;
+    }
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      task.settled = true;
+      activeLoads.delete(task);
+      stats.loaded++;
+      task.onSettled(img, false);
+      updateReadyFlag();
+      notifyListeners();
+      pumpLoadQueue();
+    } else {
+      handleAttemptFailure(task);
+    }
+  };
+  const onError = () => {
+    if (attemptDone) return;
+    attemptDone = true;
+    handleAttemptFailure(task);
+  };
+
+  img.onload = () => {
+    if (typeof img.decode === "function") {
+      img.decode().then(onSuccess, onSuccess);
+    } else {
+      onSuccess();
+    }
+  };
+  img.onerror = onError;
+  img.src = appendRetryParam(task.baseUrl, task.attempt);
+}
+
+function pumpLoadQueue() {
   if (!canLoadInBrowser()) return;
-  const url = resolveAssetUrl(src);
-  if (!url) {
+  while (activeLoads.size < MAX_CONCURRENT_LOADS && loadQueue.length > 0) {
+    const next = loadQueue.shift();
+    if (!next || next.gen !== loaderGeneration || next.settled) continue;
+    startImageAttempt(next);
+  }
+}
+
+function loadImage(src, onSettled, priority = 1, role = "") {
+  if (!canLoadInBrowser()) return;
+  const baseUrl = resolveAssetUrl(src);
+  if (!baseUrl) {
     stats.total++;
     stats.failed++;
     updateReadyFlag();
@@ -210,94 +408,127 @@ function loadImage(src, onSettled, priority = "low") {
 
   stats.total++;
   updateReadyFlag();
-  const img = new Image();
-  img.decoding = "async";
-  if (priority) {
-    try {
-      if ("fetchPriority" in img) img.fetchPriority = priority;
-    } catch {
-      // Ignore environments where fetchPriority is read-only or unsupported.
-    }
-  }
-
-  let settled = false;
-  const finish = (ok) => {
-    if (settled) return;
-    settled = true;
-    if (ok && img.naturalWidth > 0 && img.naturalHeight > 0) {
-      stats.loaded++;
-      onSettled(img, false);
-    } else {
-      stats.failed++;
-      onSettled(null, true);
-    }
-    updateReadyFlag();
-    notifyListeners();
+  const task = {
+    gen: loaderGeneration,
+    role,
+    baseUrl,
+    priority: priority === 0 || priority === "high" ? 0 : 1,
+    fetchPriority: priority === 0 || priority === "high" ? "high" : "auto",
+    attempt: 0,
+    onSettled,
+    settled: false,
+    retryTimer: 0,
   };
-
-  img.onload = () => {
-    if (typeof img.decode === "function") {
-      img.decode().then(() => finish(true), () => finish(true));
-    } else {
-      finish(true);
-    }
-  };
-  img.onerror = () => finish(false);
-  img.src = url;
+  insertQueuedTask(task);
+  pumpLoadQueue();
 }
 
-function startPortraitLoad(record, priority = "high") {
-  if (!canLoadInBrowser() || !record || record.portraitStarted) return;
+function startPortraitLoad(record, priority = 1) {
+  if (!canLoadInBrowser() || !record) return false;
+  const prio = priority === 0 || priority === "high" ? 0 : 1;
+  const portraitNeedsRetry = record.portraitDone && (record.portraitFailed || !record.portraitImg);
+  const maskNeedsRetry = Boolean(record.portraitMaskSrc) && record.portraitMaskDone && record.portraitMaskFailed && !record.portraitMaskImg;
+
+  if (record.portraitStarted && !portraitNeedsRetry && !maskNeedsRetry) {
+    if (prio === 0) promoteRolePriority(record.role);
+    return false;
+  }
+
+  let queuedAny = false;
+  const isInitial = !record.portraitStarted;
   record.portraitStarted = true;
-  record.portraitRequestedAt = nowMsSafe();
-
-  if (record.portraitSrc) {
-    loadImage(record.portraitSrc, (img, failed) => {
-      record.portraitImg = img;
+  if (isInitial || portraitNeedsRetry) {
+    record.portraitRequestedAt = nowMsSafe();
+    record.portraitDone = false;
+    record.portraitFailed = false;
+    if (record.portraitSrc) {
+      queuedAny = true;
+      loadImage(record.portraitSrc, (img, failed) => {
+        record.portraitImg = img;
+        record.portraitDone = true;
+        record.portraitFailed = failed;
+      }, prio, record.role);
+    } else {
       record.portraitDone = true;
-      record.portraitFailed = failed;
-    }, priority);
-  } else {
-    record.portraitDone = true;
-    record.portraitFailed = true;
+      record.portraitFailed = true;
+    }
   }
 
-  if (record.portraitMaskSrc) {
-    loadImage(record.portraitMaskSrc, (img, failed) => {
-      record.portraitMaskImg = img;
+  if (isInitial || maskNeedsRetry) {
+    if (record.portraitMaskSrc) {
+      record.portraitMaskDone = false;
+      record.portraitMaskFailed = false;
+      queuedAny = true;
+      loadImage(record.portraitMaskSrc, (img, failed) => {
+        record.portraitMaskImg = img;
+        record.portraitMaskDone = true;
+        record.portraitMaskFailed = failed;
+        if (img) evictRoleCaches(record.role);
+      }, prio, record.role);
+    } else {
       record.portraitMaskDone = true;
-      record.portraitMaskFailed = failed;
-    }, priority);
-  } else {
-    record.portraitMaskDone = true;
+      record.portraitMaskFailed = false;
+    }
   }
+  return queuedAny;
 }
 
-function startAnimLoad(record, priority = "high") {
-  if (!canLoadInBrowser() || !record || record.animStarted) return;
+function startAnimLoad(record, priority = 0) {
+  if (!canLoadInBrowser() || !record) return false;
+  const prio = priority === 0 || priority === "high" ? 0 : 1;
+  const animNeedsRetry = record.animDone && (record.animFailed || !record.animImg);
+  const maskNeedsRetry = Boolean(record.animMaskSrc) && record.animMaskDone && record.animMaskFailed && !record.animMaskImg;
+
+  if (record.animStarted && !animNeedsRetry && !maskNeedsRetry) {
+    if (prio === 0) promoteRolePriority(record.role);
+    return false;
+  }
+
+  let queuedAny = false;
+  const isInitial = !record.animStarted;
   record.animStarted = true;
-  record.animRequestedAt = nowMsSafe();
-
-  if (record.animSrc) {
-    loadImage(record.animSrc, (img, failed) => {
-      record.animImg = img;
+  if (isInitial || animNeedsRetry) {
+    record.animRequestedAt = nowMsSafe();
+    record.animDone = false;
+    record.animFailed = false;
+    if (record.animSrc) {
+      queuedAny = true;
+      loadImage(record.animSrc, (img, failed) => {
+        record.animImg = img;
+        record.animDone = true;
+        record.animFailed = failed;
+      }, prio, record.role);
+    } else {
       record.animDone = true;
-      record.animFailed = failed;
-    }, priority);
-  } else {
-    record.animDone = true;
-    record.animFailed = true;
+      record.animFailed = true;
+    }
   }
 
-  if (record.animMaskSrc) {
-    loadImage(record.animMaskSrc, (img, failed) => {
-      record.animMaskImg = img;
+  if (isInitial || maskNeedsRetry) {
+    if (record.animMaskSrc) {
+      record.animMaskDone = false;
+      record.animMaskFailed = false;
+      queuedAny = true;
+      loadImage(record.animMaskSrc, (img, failed) => {
+        record.animMaskImg = img;
+        record.animMaskDone = true;
+        record.animMaskFailed = failed;
+        if (img) evictRoleCaches(record.role);
+      }, prio, record.role);
+    } else {
       record.animMaskDone = true;
-      record.animMaskFailed = failed;
-    }, priority);
-  } else {
-    record.animMaskDone = true;
+      record.animMaskFailed = false;
+    }
   }
+  return queuedAny;
+}
+
+function retryFailedRecord(record, includeAnim = false, priority = 1) {
+  let restarted = startPortraitLoad(record, priority);
+  if (includeAnim) {
+    restarted = startAnimLoad(record, 0) || restarted;
+  }
+  return restarted;
 }
 
 /**
@@ -346,18 +577,25 @@ export function preloadMangaRole(role, includeAnim = false) {
   if (!started) initMangaAvatarAssets();
   const rec = roleRecords.get(safeRole);
   if (!rec) return;
-  startPortraitLoad(rec, "high");
+  const hadFailed = rec.portraitFailed || (includeAnim && rec.animFailed);
+  const portraitQueued = startPortraitLoad(rec, includeAnim ? 0 : 1);
+  let animQueued = false;
   if (includeAnim) {
     priorityAnimRoles.add(safeRole);
-    startAnimLoad(rec, "high");
+    animQueued = startAnimLoad(rec, 0);
+  }
+  if (hadFailed && (portraitQueued || animQueued)) {
+    failedRoles.delete(safeRole);
+    notifyListeners();
   }
 }
 
 /**
- * Inspect whether a role's illustrated manga portrait is ready, actively decoding in-flight
- * (within `graceMs`), failed, or timed out. Safe in Node (always reports `loading: false`).
+ * Inspect whether a role's illustrated manga portrait is ready, actively queued/downloading/retrying,
+ * or permanently failed after retries. Never times out into legacy pixel art while still loading!
+ * Safe in Node (always reports `loading: false`).
  */
-export function getMangaAvatarLoadState(role, graceMs = 1500) {
+export function getMangaAvatarLoadState(role, _graceMs = 0) {
   if (!canLoadInBrowser()) {
     return { ready: false, loading: false, failed: false, timedOut: false, remainingMs: 0 };
   }
@@ -378,16 +616,12 @@ export function getMangaAvatarLoadState(role, graceMs = 1500) {
     }
     return { ready: false, loading: false, failed: false, timedOut: false, remainingMs: 0 };
   }
-  const limit = Number.isFinite(graceMs) && graceMs > 0 ? graceMs : 1500;
-  const elapsed = Math.max(0, nowMsSafe() - (rec.portraitRequestedAt || 0));
-  const remainingMs = Math.max(0, limit - elapsed);
-  const timedOut = remainingMs <= 0;
   return {
     ready: false,
-    loading: !timedOut,
+    loading: true,
     failed: false,
-    timedOut,
-    remainingMs,
+    timedOut: false,
+    remainingMs: 0,
   };
 }
 
@@ -402,7 +636,7 @@ export function getMangaPortraitPair(role) {
   if (!rec) return null;
   if (!rec.portraitStarted && canLoadInBrowser()) {
     if (!started) initMangaAvatarAssets();
-    startPortraitLoad(rec, "high");
+    startPortraitLoad(rec, 1);
   }
   if (!rec.portraitImg || !rec.portraitMaskDone) return null;
   return {
@@ -419,7 +653,7 @@ export function getMangaAnimPair(role) {
   if (!rec.animStarted && canLoadInBrowser()) {
     if (!started) initMangaAvatarAssets();
     priorityAnimRoles.add(role);
-    startAnimLoad(rec, "high");
+    startAnimLoad(rec, 0);
   }
   if (!rec.animImg || !rec.animMaskDone) return null;
   return {
@@ -637,6 +871,24 @@ export function getMangaAvatarAssetStats() {
 
 /** Internal test helper to reset module-level loader state cleanly between unit tests. */
 export function _resetMangaAvatarAssetsForTests() {
+  loaderGeneration++;
+  for (const task of loadQueue) {
+    if (task.retryTimer) clearTimeout(task.retryTimer);
+    task.settled = true;
+  }
+  for (const task of activeLoads) {
+    if (task.retryTimer) clearTimeout(task.retryTimer);
+    task.settled = true;
+  }
+  for (const task of offlineTasks) {
+    if (task.retryTimer) clearTimeout(task.retryTimer);
+    task.settled = true;
+  }
+  loadQueue.length = 0;
+  activeLoads.clear();
+  offlineTasks.clear();
+  failedRoles.clear();
+  detachOnlineListener();
   started = false;
   manifestData = MANGA_AVATAR_MANIFEST;
   manifestSettled = true;

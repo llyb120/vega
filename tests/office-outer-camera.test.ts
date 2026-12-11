@@ -1114,3 +1114,298 @@ test("3/4 manga diorama OUTER_RENDER_RECT (2048x1152), gridToWorld25D/worldToGri
     camera.destroy();
   }
 });
+
+test("2.5D (Option A cover) and Pixel lock PC desktop pan/zoom while unlocking mobile pan, pinch-zoom, double-tap, and orientation flips", () => {
+  function createInteractiveMockCanvas(initialW: number, initialH: number) {
+    const target = createMockTarget();
+    let cssW = initialW;
+    let cssH = initialH;
+    let backingW = initialW;
+    let backingH = initialH;
+    const noopCtx: Record<string, any> = {
+      imageSmoothingEnabled: false,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over",
+      font: "12px sans-serif",
+      textAlign: "left",
+      textBaseline: "alphabetic",
+      clearRect() {},
+      fillRect() {},
+      strokeRect() {},
+      drawImage() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      arcTo() {},
+      quadraticCurveTo() {},
+      bezierCurveTo() {},
+      arc() {},
+      ellipse() {},
+      rect() {},
+      clip() {},
+      fill() {},
+      stroke() {},
+      setLineDash() {},
+      setTransform() {},
+      translate() {},
+      scale() {},
+      rotate() {},
+      fillText() {},
+      measureText(str: string) {
+        return { width: String(str || "").length * 7 };
+      },
+      createLinearGradient() {
+        return { addColorStop() {} };
+      },
+      createRadialGradient() {
+        return { addColorStop() {} };
+      },
+    };
+    return {
+      ...target,
+      get width() { return backingW; },
+      set width(v: number) { backingW = v; },
+      get height() { return backingH; },
+      set height(v: number) { backingH = v; },
+      get clientWidth() { return cssW; },
+      get clientHeight() { return cssH; },
+      style: { cursor: "" },
+      setViewport(nextW: number, nextH: number) {
+        cssW = nextW;
+        cssH = nextH;
+      },
+      getContext() {
+        return noopCtx;
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: cssW, height: cssH };
+      },
+      setPointerCapture() {},
+      hasPointerCapture() {
+        return false;
+      },
+      releasePointerCapture() {},
+    };
+  }
+
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+
+  function makeMockWin(innerWidth: number, innerHeight: number, coarse: boolean) {
+    return {
+      ...createMockTarget(),
+      innerWidth,
+      innerHeight,
+      devicePixelRatio: coarse ? 2 : 1,
+      matchMedia: (q: string) => ({
+        matches: coarse && q.includes("coarse"),
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+    };
+  }
+
+  try {
+    const layout = generateOfficeLayout("mobile_camera_compat_test", 0, 4);
+
+    // --- 1) PC Desktop (1440x900, pointer: fine): BOTH 2.5D and Pixel keep pan & zoom strictly LOCKED ---
+    const pcWin = makeMockWin(1440, 900, false);
+    g.window = pcWin;
+
+    for (const [label, factory] of [
+      ["2.5D", createOfficeEngine25D],
+      ["Pixel", createOfficeEnginePixel],
+    ] as const) {
+      const c = createInteractiveMockCanvas(1440, 900);
+      const eng = factory(c as any, { layout });
+      const before = eng.getCamera();
+
+      // Mouse drag must NOT move camera on PC
+      c.dispatch("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 700, clientY: 450 });
+      pcWin.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 900, clientY: 450 });
+      pcWin.dispatch("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 900, clientY: 450 });
+      assert.equal(eng.getCamera().x, before.x, `${label} PC mouse drag must remain locked`);
+
+      // Mouse wheel must NOT zoom on PC
+      let wheelPrevented = false;
+      c.dispatch("wheel", {
+        clientX: 720,
+        clientY: 450,
+        deltaY: -120,
+        preventDefault() { wheelPrevented = true; },
+      });
+      assert.equal(wheelPrevented, false, `${label} PC wheel must stay ignored`);
+      assert.equal(eng.getCamera().scale, before.scale, `${label} PC wheel must not zoom`);
+
+      // Double-click must NOT zoom on PC
+      c.dispatch("pointerdown", { pointerId: 2, pointerType: "mouse", button: 0, clientX: 40, clientY: 40 });
+      pcWin.dispatch("pointerup", { pointerId: 2, pointerType: "mouse", clientX: 40, clientY: 40 });
+      c.dispatch("pointerdown", { pointerId: 3, pointerType: "mouse", button: 0, clientX: 40, clientY: 40 });
+      pcWin.dispatch("pointerup", { pointerId: 3, pointerType: "mouse", clientX: 40, clientY: 40 });
+      assert.equal(eng.getCamera().scale, before.scale, `${label} PC double-click must not zoom`);
+
+      eng.destroy();
+    }
+
+    // --- 2) Mobile Portrait (390x844, pointer: coarse): 2.5D Option A (cover min, pan + pinch-in + zero void) ---
+    const mobWin = makeMockWin(390, 844, true);
+    g.window = mobWin;
+
+    const c25 = createInteractiveMockCanvas(390, 844);
+    const eng25 = createOfficeEngine25D(c25 as any, { layout });
+    const start25 = eng25.getCamera();
+    const expectedCoverMin = 844 / 1152;
+    assert.ok(
+      Math.abs(start25.scale - expectedCoverMin) < 0.01,
+      `2.5D portrait starts at coverMin (~${expectedCoverMin.toFixed(3)}, got ${start25.scale.toFixed(3)})`,
+    );
+
+    // 2a) Single-finger touch drag smoothly pans east toward bedroom with zero void
+    c25.dispatch("pointerdown", { pointerId: 10, pointerType: "touch", clientX: 330, clientY: 420 });
+    mobWin.dispatch("pointermove", { pointerId: 10, pointerType: "touch", clientX: 40, clientY: 420 });
+    mobWin.dispatch("pointerup", { pointerId: 10, pointerType: "touch", clientX: 40, clientY: 420 });
+    const afterPan25 = eng25.getCamera();
+    assert.ok(afterPan25.x < start25.x - 180, `2.5D portrait touch pan must scroll east (from ${start25.x} to ${afterPan25.x})`);
+    assertZeroVoid(
+      {
+        minX: -afterPan25.x / afterPan25.scale,
+        maxX: (390 - afterPan25.x) / afterPan25.scale,
+        minY: -afterPan25.y / afterPan25.scale,
+        maxY: (844 - afterPan25.y) / afterPan25.scale,
+      },
+      OUTER_RENDER_RECT,
+      "2.5D portrait single-finger pan",
+    );
+
+    // 2b) Two-finger pinch-in zooms IN smoothly (> coverMin) while preserving zero void
+    c25.dispatch("pointerdown", { pointerId: 11, pointerType: "touch", clientX: 160, clientY: 420 });
+    c25.dispatch("pointerdown", { pointerId: 12, pointerType: "touch", clientX: 230, clientY: 420 });
+    mobWin.dispatch("pointermove", { pointerId: 11, pointerType: "touch", clientX: 90, clientY: 420 });
+    mobWin.dispatch("pointermove", { pointerId: 12, pointerType: "touch", clientX: 300, clientY: 420 });
+    mobWin.dispatch("pointerup", { pointerId: 11, pointerType: "touch", clientX: 90, clientY: 420 });
+    mobWin.dispatch("pointerup", { pointerId: 12, pointerType: "touch", clientX: 300, clientY: 420 });
+    const afterZoomIn25 = eng25.getCamera();
+    assert.ok(
+      afterZoomIn25.scale > start25.scale * 1.8,
+      `2.5D portrait pinch-out must zoom in smoothly (got ${afterZoomIn25.scale.toFixed(3)} vs ${start25.scale.toFixed(3)})`,
+    );
+    assertZeroVoid(
+      {
+        minX: -afterZoomIn25.x / afterZoomIn25.scale,
+        maxX: (390 - afterZoomIn25.x) / afterZoomIn25.scale,
+        minY: -afterZoomIn25.y / afterZoomIn25.scale,
+        maxY: (844 - afterZoomIn25.y) / afterZoomIn25.scale,
+      },
+      OUTER_RENDER_RECT,
+      "2.5D portrait pinch zoom-in",
+    );
+
+    // 2c) Two-finger pinch-out clamps strictly at coverMin (Option A: NEVER exposes black bars/void!)
+    c25.dispatch("pointerdown", { pointerId: 13, pointerType: "touch", clientX: 40, clientY: 420 });
+    c25.dispatch("pointerdown", { pointerId: 14, pointerType: "touch", clientX: 350, clientY: 420 });
+    mobWin.dispatch("pointermove", { pointerId: 13, pointerType: "touch", clientX: 185, clientY: 420 });
+    mobWin.dispatch("pointermove", { pointerId: 14, pointerType: "touch", clientX: 205, clientY: 420 });
+    mobWin.dispatch("pointerup", { pointerId: 13, pointerType: "touch", clientX: 185, clientY: 420 });
+    mobWin.dispatch("pointerup", { pointerId: 14, pointerType: "touch", clientX: 205, clientY: 420 });
+    const afterZoomOut25 = eng25.getCamera();
+    assert.ok(
+      afterZoomOut25.scale >= expectedCoverMin - 0.002,
+      `2.5D Option A pinch zoom-out must clamp at coverMin >= ${expectedCoverMin.toFixed(3)} (got ${afterZoomOut25.scale.toFixed(3)})`,
+    );
+    assertZeroVoid(
+      {
+        minX: -afterZoomOut25.x / afterZoomOut25.scale,
+        maxX: (390 - afterZoomOut25.x) / afterZoomOut25.scale,
+        minY: -afterZoomOut25.y / afterZoomOut25.scale,
+        maxY: (844 - afterZoomOut25.y) / afterZoomOut25.scale,
+      },
+      OUTER_RENDER_RECT,
+      "2.5D portrait Option A pinch zoom-out",
+    );
+
+    // 2d) Virtual keyboard shrink (390x844 -> 390x360, width unchanged) must NOT reset orientation,
+    //     while real rotation (390x360 -> 844x390, width changed >= 80) resets to landscape overview cleanly!
+    eng25.zoomBy(1.6, { animate: false });
+    const zoomedBeforeKb = eng25.getCamera().scale;
+    c25.setViewport(390, 360);
+    mobWin.innerWidth = 390;
+    mobWin.innerHeight = 360;
+    eng25.resize();
+    assert.ok(
+      Math.abs(eng25.getCamera().scale - zoomedBeforeKb) < 0.01,
+      "2.5D virtual keyboard resize must preserve current zoom",
+    );
+    c25.setViewport(844, 390);
+    mobWin.innerWidth = 844;
+    mobWin.innerHeight = 390;
+    eng25.resize();
+    const landscape25 = eng25.getCamera();
+    assert.ok(
+      landscape25.scale < 0.55,
+      `2.5D real orientation flip to 844x390 must re-fit landscape overview (got ${landscape25.scale.toFixed(3)})`,
+    );
+    eng25.destroy();
+
+    // --- 3) Mobile Portrait (390x844, pointer: coarse): Pixel unlocks pan + pinch zoom-out to 100% full width ---
+    const pixWin = makeMockWin(390, 844, true);
+    g.window = pixWin;
+
+    const cPix = createInteractiveMockCanvas(390, 844);
+    const engPix = createOfficeEnginePixel(cPix as any, { layout });
+    const startPix = engPix.getCamera();
+    assert.ok(startPix.scale >= 1.15 && startPix.scale <= 1.25, `Pixel portrait baseScale ~1.21 (got ${startPix.scale})`);
+
+    // 3a) Single-finger touch drag pans left/right smoothly
+    cPix.dispatch("pointerdown", { pointerId: 20, pointerType: "touch", clientX: 320, clientY: 420 });
+    pixWin.dispatch("pointermove", { pointerId: 20, pointerType: "touch", clientX: 60, clientY: 420 });
+    pixWin.dispatch("pointerup", { pointerId: 20, pointerType: "touch", clientX: 60, clientY: 420 });
+    assert.ok(engPix.getCamera().x < startPix.x - 150, "Pixel portrait touch drag must pan smoothly");
+
+    // 3b) Two-finger pinch-out reveals 100% studio width (~0.51)
+    cPix.dispatch("pointerdown", { pointerId: 21, pointerType: "touch", clientX: 50, clientY: 420 });
+    cPix.dispatch("pointerdown", { pointerId: 22, pointerType: "touch", clientX: 340, clientY: 420 });
+    pixWin.dispatch("pointermove", { pointerId: 21, pointerType: "touch", clientX: 165, clientY: 420 });
+    pixWin.dispatch("pointermove", { pointerId: 22, pointerType: "touch", clientX: 225, clientY: 420 });
+    pixWin.dispatch("pointerup", { pointerId: 21, pointerType: "touch", clientX: 165, clientY: 420 });
+    pixWin.dispatch("pointerup", { pointerId: 22, pointerType: "touch", clientX: 225, clientY: 420 });
+    const zoomedOutPix = engPix.getCamera();
+    assert.ok(
+      zoomedOutPix.scale < 0.65 && zoomedOutPix.scale >= 0.48,
+      `Pixel portrait pinch-out must reveal full studio width ~0.51 (got ${zoomedOutPix.scale.toFixed(3)})`,
+    );
+
+    // 3c) Two-finger pinch-in zooms in smoothly for detail
+    cPix.dispatch("pointerdown", { pointerId: 23, pointerType: "touch", clientX: 160, clientY: 420 });
+    cPix.dispatch("pointerdown", { pointerId: 24, pointerType: "touch", clientX: 230, clientY: 420 });
+    pixWin.dispatch("pointermove", { pointerId: 23, pointerType: "touch", clientX: 60, clientY: 420 });
+    pixWin.dispatch("pointermove", { pointerId: 24, pointerType: "touch", clientX: 330, clientY: 420 });
+    pixWin.dispatch("pointerup", { pointerId: 23, pointerType: "touch", clientX: 60, clientY: 420 });
+    pixWin.dispatch("pointerup", { pointerId: 24, pointerType: "touch", clientX: 330, clientY: 420 });
+    assert.ok(
+      engPix.getCamera().scale > 1.5,
+      `Pixel portrait pinch-in must zoom in smoothly (got ${engPix.getCamera().scale.toFixed(3)})`,
+    );
+
+    // 3d) Resizing from narrow/mobile zoomed-in back to desktop PC landscape resets cleanly and locks
+    cPix.setViewport(1440, 900);
+    g.window = makeMockWin(1440, 900, false);
+    engPix.resize();
+    const afterPcPix = engPix.getCamera();
+    assert.ok(
+      afterPcPix.scale > 1.5 && afterPcPix.scale < 2.2,
+      `Pixel resize back to PC 1440x900 must reset cleanly to desktop overview (got ${afterPcPix.scale.toFixed(3)})`,
+    );
+    engPix.destroy();
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+});

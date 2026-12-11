@@ -1666,6 +1666,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let visMinY = -Infinity;
   let visMaxY = Infinity;
   let hasMeasuredLayout = false;
+  let lastStablePortrait = null;
   let rafId = 0;
   let running = false;
   let paused = false;
@@ -1852,6 +1853,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
   // Camera Setup (`createMapCamera` on 2048×1152 3/4 Manga Diorama Space)
   // ============================================================================
 
+  function isMobileInteractiveViewport(rect = null) {
+    if (stripMode) return true;
+    if (isMobilePerf) return true;
+    const w = rect?.width || canvasCssW || (typeof window !== "undefined" ? window.innerWidth : 0) || 1280;
+    const h = rect?.height || canvasCssH || (typeof window !== "undefined" ? window.innerHeight : 0) || 720;
+    return w <= 767 || w < h;
+  }
+
   const camera = createMapCamera({
     minScale: 0.35,
     maxScale: 3.2,
@@ -1861,8 +1870,18 @@ export function createOfficeEngine25D(canvas, options = {}) {
     wheelCommitDelay: 110,
     inertiaPointers: "all",
     snapToDevicePixel: false,
-    enablePan: () => Boolean(stripMode),
-    enableZoom: () => Boolean(stripMode),
+    enablePan: () => {
+      if (stripMode) return true;
+      const rect = camera?.getViewportRect?.();
+      if (!isMobileInteractiveViewport(rect)) return false;
+      const vis = camera?.getVisibleWorldBounds?.();
+      if (!vis) return false;
+      const s = cam.scale || 1;
+      const effW = Math.max(1, vis.viewportWidth - viewportInsets.left - viewportInsets.right);
+      const effH = Math.max(1, vis.viewportHeight - viewportInsets.top - viewportInsets.bottom);
+      return effW / s < DIORAMA_BOUNDS.width - 4 || effH / s < DIORAMA_BOUNDS.height - 4;
+    },
+    enableZoom: () => Boolean(stripMode) || isMobileInteractiveViewport(camera?.getViewportRect?.()),
     elasticGive: () => (stripMode ? 72 : 0),
     enforceCoverMinScale: () => !stripMode,
     isActive: () => !destroyed && !paused,
@@ -1887,7 +1906,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
         padY: 0,
       };
     },
-    getFocusBounds: () => (stripMode ? null : CORE_FOCUS_RECT),
+    getFocusBounds: () => (
+      stripMode
+        ? null
+        : (isMobileInteractiveViewport(camera?.getViewportRect?.()) ? DIORAMA_BOUNDS : CORE_FOCUS_RECT)
+    ),
     onGesture: () => {
       stripUserInteractedAt = nowMsSafe();
       syncCanvasCursor();
@@ -4931,7 +4954,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function getIdleCanvasCursor() {
     if (isCameraDragging) return "grabbing";
-    return stripMode && camera.isPanEnabled?.() ? "grab" : "default";
+    return camera.isPanEnabled?.() ? "grab" : "default";
   }
 
   function syncCanvasCursor() {
@@ -5207,12 +5230,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const layoutReady = measuredW >= 20 && measuredH >= 20;
     const w = Math.max(1, Math.round(measuredW || canvas.width || 1280));
     const h = Math.max(1, Math.round(measuredH || canvas.height || 720));
+    const prevW = canvasCssW;
+    const prevH = canvasCssH;
+    const wasInteractive = prevW > 0 && prevH > 0 ? isMobileInteractiveViewport({ width: prevW, height: prevH }) : false;
     isMobilePerf = detectMobilePerf();
     const maxDpr = getMaxDpr();
     const nextDpr = Math.min(maxDpr, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
-    const needsInitialCamera = canvasCssW === 0 || canvasCssH === 0 || (!hasMeasuredLayout && layoutReady && stripUserInteractedAt === 0);
-    const prevW = canvasCssW;
-    const prevH = canvasCssH;
+    const needsInitialCamera = prevW === 0 || prevH === 0 || (!hasMeasuredLayout && layoutReady && stripUserInteractedAt === 0);
 
     canvasCssW = w;
     canvasCssH = h;
@@ -5227,8 +5251,20 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     camera.measureViewportRect();
 
-    if (needsInitialCamera) {
+    const nowInteractive = isMobileInteractiveViewport({ width: w, height: h });
+    const nowPortrait = w < h;
+    const widthJumped = prevW > 0 && Math.abs(w - prevW) >= 80;
+    const orientationFlipped =
+      !stripMode && lastStablePortrait !== null && widthJumped && lastStablePortrait !== nowPortrait;
+    if (needsInitialCamera || widthJumped || lastStablePortrait === null) {
+      lastStablePortrait = nowPortrait;
+    }
+
+    if (needsInitialCamera || orientationFlipped || (wasInteractive && !nowInteractive && !stripMode && !focusedNpcId)) {
       resetCamera(false);
+      if (orientationFlipped && focusedNpcId && actors.has(focusedNpcId)) {
+        flyToNpc(focusedNpcId);
+      }
     } else if (prevW > 0 && prevH > 0) {
       syncCameraScaleLimits({ width: w, height: h });
       cam.x += (w - prevW) * 0.5;

@@ -3,7 +3,8 @@
 //
 // Architecture:
 // - Static `<img>` & SVG `<image>` (`getPixelAvatarImageUrl`): uses cached 256×256 tinted manga portrait
-//   WebP data URLs (`avatar-assets.js`), with an instant lightweight Vector SVG fallback before load or in Node.
+//   WebP data URLs (`avatar-assets.js`), returning `""` while decoding so callers display a clean shimmer
+//   placeholder with zero legacy procedural pixel-avatar fallback.
 // - 60fps Animated `<canvas>` (`drawMangaAvatarCanvas` / `drawChibiCanvas`): blits pre-tinted 4×2 (768×384)
 //   illustrated manga sprite sheets (`0..7`) at 0ms/frame recolor cost, choreographing all 5 named clips per role
 //   with deliberate 4-beat anime storyboards, silky Live2D breathing/sway (strictly unflipped), and gentle comic FX.
@@ -13,8 +14,10 @@ import {
   PIXEL_AVATAR_ROLES,
 } from "../../shared/employee-avatars";
 import {
+  clearMangaAvatarCaches,
   drawMangaAvatarBackdrop,
   getMangaAnimPair,
+  getMangaAvatarAssetStats,
   getTintedMangaAnimCanvas,
   getTintedMangaPortraitUrl,
   getTransparentTintedPortraitCanvas,
@@ -26,13 +29,6 @@ import {
 import { normalizeAvatarHex as normalizeHexCore } from "./avatar-recolor.js";
 import {
   CHIBI_SKINS,
-  buildChibiPalette,
-  drawChibiCanvas as drawProceduralChibiCanvas,
-  mixHex,
-  renderChibiToSvgPaths,
-  shadeHex,
-} from "./chibi-renderer.js";
-import {
   COAT_STYLES,
   DEFAULT_POSE,
   HAIR_STYLES,
@@ -42,13 +38,16 @@ import {
   RIG_ANGLES,
   RIG_PARTS,
   blendFluidPoses,
+  buildChibiPalette,
   computeFluidAirborneCamera,
   evaluateFluidClip,
   evaluateFluidIdle,
   fluidClip,
   makeChibiRole,
+  mixHex,
   normalizePose,
   shade,
+  shadeHex,
   shadePaletteForAngle,
 } from "./pixel-rig.js";
 import { ROLE_FACTORIES_1, ROLE_IDS_1 } from "./pixel-roles-1.js";
@@ -70,10 +69,12 @@ export {
   RIG_PARTS,
   blendFluidPoses,
   buildChibiPalette,
+  clearMangaAvatarCaches,
   computeFluidAirborneCamera,
   evaluateFluidClip,
   evaluateFluidIdle,
   fluidClip,
+  getMangaAvatarAssetStats,
   hasMangaAnimReady,
   hasMangaAvatarReady,
   initMangaAvatarAssets,
@@ -81,7 +82,6 @@ export {
   mixHex,
   normalizePose,
   preloadMangaRole,
-  renderChibiToSvgPaths,
   shade,
   shadeHex,
   shadePaletteForAngle,
@@ -220,18 +220,6 @@ export function pickRandomAnimation(roleId, excludeClipId = "", random = Math.ra
   return pool[Math.floor(random() * pool.length)] || clips[0];
 }
 
-// Rendered vector SVG frame cache keyed strictly by (role, clip, frame, hex).
-const frameCache = new Map();
-const MAX_FRAME_CACHE = 1024;
-
-export function clearPixelFrameCache() {
-  frameCache.clear();
-}
-
-export function getPixelFrameCacheSize() {
-  return frameCache.size;
-}
-
 export function normalizeAvatarHex(hex) {
   return normalizeHexCore(hex);
 }
@@ -269,128 +257,22 @@ export function computeAirborneCamera(roleId, state, _pivotY = 58) {
   return computeFluidAirborneCamera(pose, hatTop);
 }
 
-/** Lightweight compat stubs. */
-export function composeKeyframe(_rig, keyframe) {
-  return keyframe || DEFAULT_POSE;
-}
-
-export function compileGrid() {
-  return [];
-}
-
 /**
- * Render (and cache) one lightweight fallback vector frame keyed by (role, clip, frame, hex).
- * Kept for instant pre-load SVG fallback and headless Node tests.
- */
-export function renderPixelFrame(roleId, hex = "#3878fb", frameIndex = 0, clipId = "") {
-  const sprite = getPixelSprite(roleId);
-  const color = normalizeAvatarHex(hex);
-
-  let pose, clipKey, index;
-  if (clipId === "idle") {
-    clipKey = "idle";
-    index = 0;
-    pose = sprite.idlePose || DEFAULT_POSE;
-  } else {
-    const active = clipId ? (sprite.animations.find((c) => c.id === clipId) || sprite.animations[0]) : sprite.animations[0];
-    clipKey = active.id;
-    const totalFrames = active.durations ? active.durations.length : 30;
-    index = ((frameIndex % totalFrames) + totalFrames) % totalFrames;
-    const totalMs = active.totalMs || 8000;
-    const elapsedMs = totalFrames > 1 ? (index / (totalFrames - 1)) * totalMs : 0;
-    pose = evaluateFluidClip(active, elapsedMs, elapsedMs / 1000);
-  }
-
-  const cacheKey = `${sprite.id}|${clipKey}|${index}|${color}`;
-  const cached = frameCache.get(cacheKey);
-  if (cached) return cached;
-
-  const layers = renderChibiToSvgPaths(sprite, color, pose);
-  const rendered = {
-    width: PIXEL_GRID_SIZE,
-    height: PIXEL_GRID_SIZE,
-    bg: shadeHex(color, 0.87),
-    border: shadeHex(color, 0.72),
-    layers,
-  };
-  if (frameCache.size >= MAX_FRAME_CACHE) frameCache.clear();
-  frameCache.set(cacheKey, rendered);
-  return rendered;
-}
-
-// Shared fallback SVG Blob / data URL cache for pre-load / Node static avatars, keyed by role|hex|theme.
-const MAX_IMAGE_CACHE = 512;
-const imageCache = new Map();
-
-function revokeIfBlob(url) {
-  if (typeof url === "string" && url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-    try { URL.revokeObjectURL(url); } catch {}
-  }
-}
-
-export function clearPixelImageCache() {
-  for (const url of imageCache.values()) revokeIfBlob(url);
-  imageCache.clear();
-}
-
-export function getPixelImageCacheSize() {
-  return imageCache.size;
-}
-
-/**
- * Return a cached URL for a static avatar portrait:
- * - In browser once `/avatars/manga/manifest.json` + `<role>_portrait.webp` + `_mask` decode:
- *   returns the crisp 256×256 tinted manga portrait WebP data URL (`avatar-assets.js`).
- * - Before decoding finishes or in headless Node tests:
- *   kicks off asset loading (no-op in Node) and returns a lightweight cached Vector SVG fallback URL
- *   so `getPixelAvatarImageUrl` is ALWAYS synchronous and never returns empty!
+ * Return a cached WebP data URL for a static illustrated manga portrait once decoded.
+ * Before decoding finishes (or in headless Node tests), kicks off on-demand manga portrait
+ * loading and returns `""` so callers keep a clean shimmer/backdrop placeholder and NEVER
+ * flash legacy procedural pixel avatars.
  */
 export function getPixelAvatarImageUrl(roleId, hex = "#3878fb", theme = "light") {
   const sprite = getPixelSprite(roleId);
   const color = normalizeAvatarHex(hex);
   const normalizedTheme = theme === "ink-dark" ? "ink-dark" : "light";
 
-  // 1. Primary path: crisp 256×256 illustrated manga portrait with 12-color cel-ramp mask & theme backdrop.
   const mangaUrl = getTintedMangaPortraitUrl(sprite.id, color, normalizedTheme);
   if (mangaUrl) return mangaUrl;
 
-  // Kick off background decode in browser (safe no-op in Node).
   preloadMangaRole(sprite.id, false);
-
-  // 2. Instant pre-load / headless Node fallback SVG URL.
-  const key = `${sprite.id}|${color}|${normalizedTheme}`;
-  const cached = imageCache.get(key);
-  if (cached) {
-    imageCache.delete(key);
-    imageCache.set(key, cached);
-    return cached;
-  }
-
-  const frame = renderPixelFrame(sprite.id, color, 0, "idle");
-  const bg = normalizedTheme === "ink-dark" ? mixHex(color, 0.24, "#1a2138") : frame.bg;
-  const rx = PIXEL_GRID_SIZE * 0.2125;
-  const paths = frame.layers.map((layer) => `<path d="${layer.d}" fill="${layer.fill}"/>`).join("");
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${PIXEL_GRID_SIZE} ${PIXEL_GRID_SIZE}" width="${PIXEL_GRID_SIZE}" height="${PIXEL_GRID_SIZE}">` +
-    `<rect x="0" y="0" width="${PIXEL_GRID_SIZE}" height="${PIXEL_GRID_SIZE}" rx="${rx}" fill="${bg}"/>` +
-    `<g>${paths}</g></svg>`;
-
-  let url;
-  if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-    url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
-  } else {
-    url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-  }
-
-  if (imageCache.size >= MAX_IMAGE_CACHE) {
-    const oldestKey = imageCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      revokeIfBlob(imageCache.get(oldestKey));
-      imageCache.delete(oldestKey);
-    }
-  }
-  imageCache.set(key, url);
-  return url;
+  return "";
 }
 
 // ============================================================================
@@ -1267,6 +1149,17 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
  *
  * Returns the selected manga frame index (`0..7`).
  */
+/**
+ * Draw one 60fps animated frame of an illustrated manga avatar onto `ctx`.
+ *
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {string|Record<string, any>} roleInput
+ * @param {string} [hex]
+ * @param {Record<string, any>|null} [poseInput]
+ * @param {string} [theme]
+ * @param {{ size?: number, timeSec?: number, clipId?: string, clipProgress?: number }|null} [options]
+ * @returns {number}
+ */
 export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput = null, theme = "light", options = null) {
   if (!ctx) return 0;
   const sprite = typeof roleInput === "string" ? getPixelSprite(roleInput) : (roleInput || getPixelSprite("coder"));
@@ -1283,16 +1176,10 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   const animPair = animSheet ? getMangaAnimPair(roleId) : null;
   const portraitBust = !animSheet ? getTransparentTintedPortraitCanvas(roleId, color) : null;
 
-  // Fallback when manga images are not yet decoded or running in Node tests.
+  // Before manga assets decode (or in Node), render clean theme-adaptive backdrop — never legacy pixel art.
   if (!animSheet && !portraitBust) {
     preloadMangaRole(roleId, true);
-    ctx.save();
-    if (size !== 64) {
-      const sc = size / 64;
-      ctx.scale(sc, sc);
-    }
-    drawProceduralChibiCanvas(ctx, sprite, color, pose, normalizedTheme);
-    ctx.restore();
+    drawMangaAvatarBackdrop(ctx, size, color, normalizedTheme);
     return 0;
   }
 
@@ -1413,9 +1300,7 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
 }
 
 /**
- * Unified animated Canvas renderer (backward-compatible signature with `chibi-renderer.js`).
- * Automatically renders crisp illustrated manga sprites when loaded and falls back cleanly
- * to the procedural vector renderer before load or in headless Node tests.
+ * Unified animated Canvas renderer for illustrated manga sprites.
  */
 export function drawChibiCanvas(ctx, role, hex = "#3878fb", poseInput = null, theme = "light", options = null) {
   return drawMangaAvatarCanvas(ctx, role, hex, poseInput, theme, options);
