@@ -23,7 +23,7 @@ const decisionTool = {
 
 /** Downgrade high/max reasoning effort to low for this short binary check so the judge does not burn 30s overthinking. */
 export function vaultJudgeModel(model: Model): Model {
-  if (!model?.reasoning || model.api === "devin" || !model.options) return model;
+  if (!model?.reasoning || !model.options) return model;
   const options = structuredClone(model.options);
   const current = String(options.reasoningEffort || options.reasoning_effort || options.reasoning?.effort || "").toLowerCase();
   if (["none", "off", "minimal", "low"].includes(current) || options.thinking?.type === "disabled") return model;

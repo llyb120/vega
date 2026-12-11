@@ -118,9 +118,6 @@ export function clearLogin(event: H3Event) {
 }
 export async function gate(event: H3Event, path: string) {
   const { auth, token } = app();
-  // OAuth returns cross-site without a website cookie; callback validates its one-time state.
-  if (path === "/api/providers/callback/devin" && event.method === "GET")
-    return;
   if ((path === "/api/local-agent/verify" || path === "/api/local-agent/device/start" || path === "/api/local-agent/device/token") && event.method === "POST") return;
   if ((path === "/api/local-agent/socket" || path === "/api/local-agent/relay") && ["GET", "POST"].includes(event.method)) return;
   // These native endpoints authenticate the device credential themselves (no website cookie).

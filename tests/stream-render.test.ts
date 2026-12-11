@@ -116,7 +116,7 @@ test("the inspected task shows the model that started, not a configured scene mo
   send("scene", { scene: "coding", model: "configured" });
   assert.equal(s.context.inspectedModel.value, "");
   send("tool_end", { call: { name: "switch_scene" } });
-  assert.equal(s.context.employeeSessionVersion.value, 1, "refresh the stored switch receipt before the next reply ends");
+  assert.equal(s.context.employeeSessionVersion.value, 0, "legacy tool receipts do not trigger scene refreshes");
   send("message_start", { model: "actual" });
   s.handleEvent({ type: "message_start", data: { model: "different" }, taskId: "other", session: "other" });
   assert.equal(s.context.inspectedModel.value, "actual");

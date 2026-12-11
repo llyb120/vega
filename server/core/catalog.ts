@@ -2,10 +2,7 @@ import { convertCatalog } from "./model-capabilities";
 import { estimateCost, modelPriceIndex } from "./model-prices";
 import type { RequestUsage } from "./request-usage";
 import { createHash, randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import presets from "../../shared/provider-presets.json";
-import snapshot from "../../shared/devin-models.json";
 import type { Store } from "./store";
 import type { Config, EffectiveConfig, Model } from "./config";
 import { isDeepseekFlash, modelEntries, resolveHeaders, resolveModel } from "./config";
@@ -30,23 +27,6 @@ import {
   request,
   type Obj,
 } from "./util";
-const exec = promisify(execFile);
-function execUnref(
-  file: string,
-  args: string[],
-  options: { timeout: number; maxBuffer: number; windowsHide: boolean },
-) {
-  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-    const child = execFile(file, args, options, (err, stdout, stderr) => {
-      if (err) reject(err);
-      else resolve({ stdout: String(stdout), stderr: String(stderr) });
-    });
-    child.unref();
-    (child.stdout as any)?.unref?.();
-    (child.stderr as any)?.unref?.();
-    (child.stdin as any)?.unref?.();
-  });
-}
 type ModelsDev = { at: number; data: Obj };
 type CatalogEntry = { at: number; models: Obj; version?: string; raw?: Obj[] };
 export type ProviderCatalogScope = { scope: "system" } | { scope: "user"; userId: string };
@@ -149,9 +129,9 @@ export class Catalog {
           ? "claude-code"
           : p.preset === "codebuddy"
             ? p.options?.codebuddySource === "workbuddy" ? "workbuddy" : "codebuddy"
-            : p.preset === "devin" ? "devin" : undefined;
+            : undefined;
     if (source) {
-      const local = await this.auth.load(source, await this.store.get("paths", {}));
+      const local = await this.auth.load(source);
       const subscription = !!local.localAuth;
       const options = { ...local.options, ...p.options };
       options.apiKey = local.options.apiKey;
@@ -225,43 +205,6 @@ export class Catalog {
     this.evictUserCache(userId);
     await this.store.run("DELETE FROM objects WHERE kind='model-cache' AND id LIKE ?", `user:${userId}:%`);
   }
-  private buildDevinCatalog(p: Obj, data: Obj, version: string) {
-    const models: Obj = {};
-    const raw: Obj[] = (data.families || []).filter((f: Obj) => f.slug !== "fusion");
-    for (const family of raw) {
-      const bundled = snapshot.families.find((f) => f.slug === family.slug);
-      for (const m of family.variants || [])
-        if (m.model_uid && m.model_uid !== "adaptive") {
-          const supportsImages =
-            m.supports_images ??
-            bundled?.variants?.find((v) => v.model_uid === m.model_uid)?.supports_images ??
-            bundled?.variants?.[0]?.supports_images ??
-            false;
-          models[m.model_uid] = {
-            name: m.label || m.model_uid,
-            limit: {
-              context: m.max_context_tokens || 128000,
-              output: Math.min(128000, m.max_output_tokens || 128000),
-            },
-            // CLI models list 不含模态；快照 supports_images 来自 ACP cognition.ai/supportsImages。
-            modalities: { input: supportsImages ? ["text", "image"] : ["text"] },
-            options: {
-              supportsReasoningEffort: false,
-              supportsThinkingToggle: false,
-            },
-          };
-        }
-    }
-    if (p.options?.devinModel && p.options.devinModel !== "adaptive") {
-      const uid = this.devinModel(raw, p.options.devinModel);
-      models.devin = {
-        ...models[uid],
-        localModel: uid,
-        name: "Devin（跟随 CLI 默认模型）",
-      };
-    }
-    return { models, version, raw };
-  }
   private triggerBackgroundRefresh(p: Obj, identity: string, scope?: ProviderCatalogScope) {
     if (this.bgRefresh.has(identity) || this.inflightModels.has(identity)) return;
     if ((this.bgBackoff.get(identity) || 0) > Date.now()) return;
@@ -287,7 +230,7 @@ export class Catalog {
     // Check 60s in-memory cache first before touching persistent DB storage.
     const cached = this.cache.get(identity);
     if (!force && cached && now - cached.at < MODEL_MEM_TTL_MS) return cached;
-    const isDynamic = scope?.scope !== "user" && (p.api === "codebuddy" || p.api === "devin");
+    const isDynamic = scope?.scope !== "user" && p.api === "codebuddy";
     if (!force) {
       const saved = await this.store.object<CatalogEntry>("model-cache", identity);
       if (saved && now - Number(saved.at || 0) < MODEL_DISK_TTL_MS) {
@@ -297,22 +240,12 @@ export class Catalog {
         }
         return saved;
       }
-      // Stale-while-revalidate for codebuddy/devin: serve stale cache immediately and refresh in background.
+      // Stale-while-revalidate for codebuddy: serve stale cache immediately and refresh in background.
       const stale = cached || saved;
       if (isDynamic && stale && stale.models && Object.keys(stale.models).length > 0) {
         this.cache.set(identity, stale);
         this.triggerBackgroundRefresh(p, identity, scope);
         return stale;
-      }
-      // Cold-start devin: serve bundled snapshot immediately and probe CLI in background (never block 30s).
-      if (scope?.scope !== "user" && p.api === "devin") {
-        const result: CatalogEntry = {
-          at: now,
-          ...this.buildDevinCatalog(p, clone(snapshot), "3000.11.228"),
-        };
-        this.cache.set(identity, result);
-        this.triggerBackgroundRefresh(p, identity, scope);
-        return result;
       }
     }
     return await this.fetchModels(p, identity, force, false, scope);
@@ -393,37 +326,6 @@ export class Catalog {
           name: "CodeBuddy / WorkBuddy（默认模型）",
           localModel: defaultID,
         };
-      } else if (p.api === "devin") {
-        let data: Obj = clone(snapshot);
-        version = "3000.11.228";
-        try {
-          const binary = p.options.devinCli || "devin";
-          const runExec = background ? execUnref : exec;
-          const [catalog, v] = await Promise.all([
-            runExec(binary, ["models", "list", "--format", "json"], {
-              timeout: 30000,
-              maxBuffer: 32 << 20,
-              windowsHide: true,
-            }),
-            runExec(binary, ["version"], {
-              timeout: 30000,
-              maxBuffer: 1024,
-              windowsHide: true,
-            }),
-          ]);
-          data = JSON.parse(catalog.stdout);
-          version = v.stdout.match(/\d+\.\d+\.\d+/)?.[0] || version;
-          assert(
-            Array.isArray(data.families) && data.families.length,
-            "Invalid Devin CLI catalog",
-          );
-        } catch {
-          /* The reference provider uses the bundled versioned catalog when CLI is absent. */
-        }
-        const built = this.buildDevinCatalog(p, data, version);
-        models = built.models;
-        version = built.version;
-        raw = built.raw;
       } else {
         const allowEnvExpand = !isUser;
         const rawBase = String(p.options?.baseURL || p.baseURL || "");
@@ -570,44 +472,6 @@ export class Catalog {
       if (this.inflightModels.get(identity) === task) this.inflightModels.delete(identity);
     }
   }
-  devinModel(families: Obj[], requested: string, effort?: string) {
-    let uid = requested;
-    const variants = families.flatMap((f) => f.variants || []);
-    if (!variants.some((v) => v.model_uid === uid)) {
-      const family = families.find(
-        (f) => f.slug === uid || f.aliases?.includes(uid),
-      );
-      if (family) uid = family.variants?.[0]?.model_uid;
-    }
-    assert(
-      uid !== "adaptive",
-      "Devin Adaptive is not implemented by the reference protocol; select a concrete model",
-    );
-    if (effort) {
-      assert(
-        ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(
-          effort,
-        ),
-        "Invalid Devin effort",
-      );
-      const suffix = uid.endsWith("-priority") ? "-priority" : "";
-      const base = uid.slice(0, uid.length - suffix.length || undefined);
-      assert(
-        /-(none|minimal|low|medium|high|xhigh|max)$/.test(base),
-        "Model does not support effort selection",
-      );
-      uid =
-        base.replace(
-          /-(none|minimal|low|medium|high|xhigh|max)$/,
-          "-" + effort,
-        ) + suffix;
-    }
-    assert(
-      variants.some((v) => v.model_uid === uid),
-      "Devin model/effort not found",
-    );
-    return uid;
-  }
   async resolve(config: Config | EffectiveConfig, selection = config.model) {
     const effective = config as EffectiveConfig;
     if (isUserScopedSelection(selection)) {
@@ -645,7 +509,7 @@ export class Catalog {
       let dynamic: any;
       if (
         p.preset ||
-        ["codebuddy", "devin"].includes(p.api) ||
+        p.api === "codebuddy" ||
         !Object.keys(p.models || {}).length
       ) {
         dynamic = await this.models(p, false, scope);
@@ -690,16 +554,6 @@ export class Catalog {
           !["none", "off"].includes(effort)
         )
           model.options.reasoning_summary = "auto";
-      }
-      if (model.api === "devin") {
-        dynamic ??= await this.models(p, false, scope);
-        model.id = this.devinModel(
-          dynamic.raw,
-          model.id,
-          model.options.reasoningEffort || model.options.reasoning_effort,
-        );
-        model.options.__devinVersion = dynamic.version;
-        model.options.requiresReasoningContentOnAssistantMessages ??= true;
       }
       return model;
     } catch (err: any) {

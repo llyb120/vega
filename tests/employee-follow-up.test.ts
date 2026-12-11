@@ -288,7 +288,7 @@ test("the communication session lists recent frozen done tasks and guides parent
     let seen = "";
     f.engine.providers.chat = async (_model, system, messages) => { seen = system + "\n" + JSON.stringify(messages); return { role: "assistant", text: "好的" }; };
     await f.engine.run(f.chat.id, { role: "user", text: "点一下第一条结果" });
-    const digest = seen.split("[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ")[1]?.split("\n")[0] || "";
+    const digest = seen.split("[当前任务索引] ")[1]?.split("\n")[0] || "";
     assert(digest.includes(recent.id));
     assert(digest.includes(old.id), "age does not exclude a task");
     assert.match(seen, /不要对 done 任务使用 resume/);
@@ -348,13 +348,13 @@ test("only unlinked or ambiguous quotes fall back to contextual task search", as
     }
     for (const input of prompts.slice(0, 2)) {
       assert(input.includes("[引用消息未唯一关联任务]"));
-      assert(input.includes("[当前活跃任务摘要]"));
+      assert(input.includes("[当前任务索引]"));
       assert(input.includes(first.id) && input.includes(second.id));
       assert(!input.includes("[本次引用关联任务]"));
     }
     const missing = prompts[2];
     assert.match(missing, /\[本次引用关联任务\] {"id":"missing-task","status":"unavailable"}/);
-    assert(!missing.includes("[当前活跃任务摘要]"));
+    assert(!missing.includes("[当前任务索引]"));
   } finally { await f.engine.close(); await f.store.close(); }
 });
 
@@ -498,8 +498,10 @@ test("follow-up question after recent delivery injects hot deliverable context, 
         assert.match(system, /employee_task_inspect/);
         // Hot recent-delivery context must be injected and recentDone must end with olderLong (most recently finished).
         assert.match(firstPrompt, new RegExp(`刚交付的已完成任务 ${olderLong.id}`));
-        const digestLine = firstPrompt.split("[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ")[1]?.split("\n")[0] || "[]";
-        const parsedDone = JSON.parse(digestLine);
+        const digestLine = firstPrompt.split("[当前任务索引] ")[1].split("\n")[0];
+        const { active, recentDone: parsedDone, other } = JSON.parse(digestLine);
+        const ids = [...active, ...parsedDone, ...other].map(t => t.id);
+        assert.equal(new Set(ids).size, ids.length);
         assert.equal(parsedDone.at(-1).id, olderLong.id, "recentDone is sorted by finishedAt");
         return { role: "assistant", calls: [{ id: "ins-1", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "search", query: "circuit_breaker" } }] };
       }

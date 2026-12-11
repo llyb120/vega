@@ -574,7 +574,7 @@ test("EventsSocket.publish serializes once across N channels, beat deduplicates 
 // ============================================================================
 // 4. Catalog model directory (#6 P0-1)
 // ============================================================================
-test("Catalog: list() runs providers concurrently, models() checks 60s memory cache before DB, codebuddy/devin use SWR without blocking", async () => {
+test("Catalog: list() runs providers concurrently, models() checks 60s memory cache before DB, codebuddy uses SWR without blocking", async () => {
   const store = await Store.open(":memory:");
   cleanup.push(() => store.close());
 
@@ -678,15 +678,6 @@ test("Catalog: list() runs providers concurrently, models() checks 60s memory ca
   assert(restartedCatalog.cache.get(id)?.models?.["cb-v2"], "background refresh must populate v2 into cache");
   assert.equal(codebuddyHits, 2);
 
-  // D) devin cold start (force = false) returns bundled snapshot immediately without blocking on missing/slow CLI.
-  const t2 = performance.now();
-  const devinRes = await restartedCatalog.models(
-    { api: "devin", options: { devinCli: "nonexistent-devin-cli-perf-test", devinModel: "adaptive" } },
-    false,
-  );
-  const devinMs = performance.now() - t2;
-  assert(Object.keys(devinRes.models).length > 0, "devin cold start must return bundled snapshot models");
-  assert(devinMs < 150, `devin cold start must return immediately without blocking (took ${Math.round(devinMs)}ms)`);
 });
 
 // ============================================================================

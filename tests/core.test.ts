@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import { Store } from "../server/core/store";
-import { Context, parseStage } from "../server/core/context";
+import { Context } from "../server/core/context";
 import { mutate } from "../server/core/tools";
 import { Vault } from "../server/core/vault";
 import {
@@ -127,7 +127,6 @@ test("SQLite reopen, independent Stage history, current source timeline", async 
   cleanup.push(async () => await s.close());
   assert.equal((await s.messages(stage.id)).length, 0);
   await s.append(first.id, { role: "user", text: "latest requirement" });
-  assert.match(await (await Context.open(s, first.id)).stage(), /latest requirement/);
   assert.deepEqual((await s.sessionFamily(first.id)).map((v) => v.id).sort(), [first.id, stage.id].sort());
   await s.deleteSession(first.id);
   await assert.rejects(async () => await s.session(stage.id), /Session not found/);
@@ -216,14 +215,6 @@ test("context protects tool pairs and current turn", async () => {
   await assert.rejects(async () =>
     await ctx.compress([{ startRef: "m00001", endRef: "m00001", summary: "split" }]),
   );
-  assert.deepEqual(parseStage("one /stage2 two"), {
-    current: "one",
-    prompt: "two",
-    index: 1,
-  });
-  assert.throws(() => parseStage("/stage0 bad"));
-  assert.throws(() => parseStage("/stage"));
-  assert.equal(parseStage("path/stage.txt"), null);
 });
 test("employee task permissions, key dedup, approval reuses original sessions", async () => {
   const e = await employee();

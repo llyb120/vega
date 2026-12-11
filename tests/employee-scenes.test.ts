@@ -423,18 +423,18 @@ test("an employee task can delegate coding, wait on external job, and delegate c
   } finally { await engine.close(); await store.close(); }
 });
 
-test("legacy sceneStack: explicitly returning to a retained lightweight caller preserves its pending work without a second automatic return", async () => {
+test("legacy caller frames stay inert and undeclared switches cannot change models", async () => {
   const { store, engine, employee, add, segment } = await fixture();
   let requests = 0;
   engine.providers.chat = async (model, _system, messages, definitions) => {
     if (requests++ === 0) {
       assert.equal(model.selection, "p/code");
-      assert(definitions.find(tool => tool.name === "switch_scene")?.parameters.properties.scene.enum.includes("lightweight"));
+      assert(!definitions.some(tool => tool.name === "switch_scene"));
       return call("return", "switch_scene", { scene: "lightweight", message: "编码已完成，转为普通查询与协调" });
     }
-    assert.equal(model.selection, "p/light");
+    assert.equal(model.selection, "p/code");
     const outcome = messages.findLast(message => message.role === "tool" && message.name === "switch_scene")!;
-    assert(outcome.text!.includes("job-retained") && outcome.text!.includes("不是新授权"));
+    assert(outcome.error);
     assert(requests <= 3, "explicit return cannot also replay the old automatic continuation");
     return requests === 2 ? verified() : completed();
   };
@@ -444,7 +444,7 @@ test("legacy sceneStack: explicitly returning to a retained lightweight caller p
     await employee.update(state => { employee.task(state, added.id).workSession = legacy.id; });
     const job = await segment(employee.task(await employee.state(), added.id));
     assert.equal(job.status, "done");
-    assert.equal((await store.session(job.workSession)).scene, "lightweight");
+    assert.equal((await store.session(job.workSession)).scene, "coding");
     assert.equal((await store.sessions()).length, 1);
     assert.equal(requests, 3);
   } finally { await engine.close(); await store.close(); }
@@ -491,34 +491,6 @@ test("employee execution refuses to start when the target scene has no model", a
   } finally { await engine.close(); await store.close(); }
 });
 
-test("legacy sceneStack: explicit caller work still resumes in order across coding and lightweight transitions", async () => {
-  const { store, engine, employee, add, segment } = await fixture();
-  const selected: string[] = []; let requests = 0;
-  engine.providers.chat = async (model, _system, messages) => {
-    selected.push(model.selection);
-    if (requests++ === 0) return call("light-block", "switch_scene", { scene: "lightweight", message: "先做普通协调", resume: "回到代码验证B" });
-    if (requests === 2) return { role: "assistant", text: "普通协调完成。" };
-    if (requests === 3) {
-      assert(messages.findLast(m => m.role === "user" && m.runtime !== "dynamic")!.text!.includes("回到代码验证B"));
-      return { role: "assistant", text: "代码验证已完成。" };
-    }
-    if (requests === 4) {
-      assert(messages.findLast(m => m.role === "user" && m.runtime !== "dynamic")!.text!.includes("最后核对原作业状态A"));
-      return verified();
-    }
-    assert(requests === 5);
-    return completed();
-  };
-  try {
-    const added = await add("编码与协调分段完成");
-    const legacy = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: added.id, ownerId: "owner", scene: "coding", model: "p/code", sceneStack: [{ scene: "lightweight", model: "p/light", resume: "最后核对原作业状态A" }] });
-    await employee.update(state => { employee.task(state, added.id).workSession = legacy.id; });
-    const job = await segment(employee.task(await employee.state(), added.id));
-    assert.equal(job.status, "done");
-    assert.deepEqual(selected, ["p/code", "p/light", "p/code", "p/light", "p/light"]);
-    assert.equal((await store.sessions()).length, 1);
-  } finally { await engine.close(); await store.close(); }
-});
 
 test("mid-phase user steer interrupts an active browser_agent cleanly and hands control back to coordinator", async () => {
   const { store, engine, add, segment } = await fixture();
@@ -692,7 +664,7 @@ test("attached log scenario: lightweight task whose model is shared with compute
     if (phase === 3) {
       // Inside isolated browser_agent child session
       assert.deepEqual(chromeNames(definitions), CHROME_TOOL_DEFINITIONS.map(tool => tool.name));
-      assert(JSON.stringify(messages).includes("[Chrome 规则]") && !JSON.stringify(messages).includes("[Chrome 场景]") && !system.includes("[Chrome 规则]") && !system.includes("[Chrome 场景]"), "full Chrome rules only in browser_agent dynamic segment");
+      assert(system.includes("[Chrome 规则]") && !JSON.stringify(messages).includes("[Chrome 场景]"), "specialist Chrome rules live in its stable system prefix");
       assert(!names.includes("bash") && !names.includes("write") && !names.includes("edit") && !names.includes("task_complete") && !names.includes("task_progress") && !names.includes("switch_scene"), "browser_agent has strict tool isolation");
       assert(!system.includes("[电脑场景未配置]"));
       return call("status", "browser_debug", { kind: "downloads" });
@@ -950,8 +922,7 @@ test("browser_agent host circuit breaker halts after 2 consecutive ERR_SOCKS err
       assert(definitions.some(d => d.name === "browser_tabs"));
       return { role: "assistant", text: "尝试打开第 " + browserTurn + " 个链接", calls: [{ id: "nav-" + browserTurn, name: "browser_tabs", arguments: { action: "open", url: `https://docs.cursor.com/p${browserTurn}` } }] };
     }
-    // Turn 3 must be forced wrap-up with empty definitions!
-    assert.deepEqual(definitions, [], "host circuit breaker must disable tools on forced wrap-up turn");
+    assert(definitions.some(d => d.name === "browser_tabs"), "wrap-up retains its cached schema; no further tool call may execute");
     assert(JSON.stringify(messages).includes("[宿主熔断]"));
     return { role: "assistant", text: "[BLOCKED] docs.cursor.com 连续 2 次 ERR_SOCKS_CONNECTION_FAILED，已停止重试。" };
   };
@@ -1016,7 +987,7 @@ test("queued same-batch browser_agent short-circuits after an earlier phase trip
     if (t <= 2) {
       return { role: "assistant", calls: [{ id: "nav-" + t, name: "browser_tabs", arguments: { action: "open", url: `https://docs.cursor.com/x${t}` } }] };
     }
-    assert.deepEqual(definitions, []);
+    assert(definitions.some(d => d.name === "browser_tabs"));
     setTimeout(releaseSecond, 20);
     return { role: "assistant", text: "[BLOCKED] 网络连接连续失败，已停止。" };
   };
@@ -1277,7 +1248,7 @@ test("browser_agent loop guard trips after repeated stale navigation without sho
       const url = urls[(t - 1) % urls.length];
       return { role: "assistant", calls: [{ id: "loop-" + t, name: "browser_tabs", arguments: { action: t === 1 ? "open" : "goto", url, tab: t === 1 ? "" : "C4-loop" } }] };
     }
-    assert.deepEqual(definitions, [], "loop guard must disable tools on forced wrap-up turn");
+    assert(definitions.some(d => d.name === "browser_tabs"));
     assert(JSON.stringify(messages).includes("[宿主熔断]"));
     return { role: "assistant", text: "[BLOCKED] 重复导航未取得新进展，建议主控改用 bash 下载原图后 read。" };
   };
@@ -1310,7 +1281,7 @@ test("code_agent loop guard trips on repeated identical failing tool calls and f
     if (codeTurn <= 4) {
       return { role: "assistant", calls: [{ id: "cd-" + codeTurn, name: "bash", arguments: { command: "git status" } }] };
     }
-    assert.deepEqual(definitions, [], "code_agent loop guard must disable tools on wrap-up turn");
+    assert(definitions.some(d => d.name === "read"));
     assert(JSON.stringify(messages).includes("[宿主熔断]"));
     return { role: "assistant", text: "[BLOCKED] bash 连续重复触发相同错误，交回主控。" };
   };
@@ -1331,7 +1302,7 @@ test("coordinator loop guard nudges first and forces wrap-up if loop persists", 
     if (turn <= 10) {
       return { role: "assistant", calls: [{ id: "b-" + turn, name: "bash", arguments: { command: "pwd" } }] };
     }
-    assert.deepEqual(definitions, [], "coordinator 2nd loop trip must disable tools and force wrap-up");
+    assert(definitions.some(d => d.name === "code_agent"));
     assert(payload.includes("[宿主熔断]"));
     return { role: "assistant", text: "检测到循环重复，已停止并汇报当前状态。" };
   };
@@ -1559,25 +1530,28 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
   }
 });
 
-test("switch_scene.enum stays immutable mid-session across scene transitions", async () => {
+test("phase and desktop tools survive config changes and cloud handoff", async () => {
   const { store, engine } = await fixture();
   try {
     const cfg = await store.get<any>("config", {});
     const model = resolveModel(cfg, "p/code");
     const mid = await store.newSession({
-      title: "mid",
-      scene: "coding",
+      title: "mid", cwd: process.cwd(),
+      scene: "lightweight", localAgent: true, localPlatform: "windows",
       model: "p/code",
       sceneEnumFrozen: ["lightweight", "coding", "computer"],
     });
     const midTools = await Tools.create(engine, mid, cfg, new AbortController().signal, () => {});
-    mid.scene = "computer";
-    mid.sceneStack = [{ scene: "coding" }];
-    const before = (await midTools.definitions(model)).find((t) => t.name === "switch_scene")!.parameters.properties.scene.enum;
-    mid.scene = "lightweight";
-    const after = (await midTools.definitions(model)).find((t) => t.name === "switch_scene")!.parameters.properties.scene.enum;
-    assert.deepEqual(before, ["lightweight", "coding", "computer"]);
-    assert.deepEqual(after, before, "switch_scene.enum must not change mid-session");
+    const before = await midTools.definitions(model);
+    assert(before.some(t => t.name === "appuse_view") && before.some(t => t.name === "code_agent"));
+    assert(!before.some(t => t.name === "switch_scene"));
+    cfg.scenes = {}; mid.localAgent = false; mid.localPlatform = undefined;
+    const after = await midTools.definitions(model);
+    assert.deepEqual(after, before);
+    assert.deepEqual((await store.session(mid.id)).phaseToolsFrozen, mid.phaseToolsFrozen);
+    assert.equal((await store.session(mid.id)).appuseFrozen, true);
+    assert.match(await midTools.rules(model), /阶段配置已变更/);
+    await assert.rejects(midTools.execute({id:"desk",name:"appuse_windows",arguments:{}}, model), /Windows 客户端/);
   } finally {
     await engine.close();
     await store.close();

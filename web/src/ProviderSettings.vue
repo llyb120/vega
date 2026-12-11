@@ -23,7 +23,6 @@ const presets = ref([]),
   editingModel = ref(""),
   site = ref("global"),
   login = ref(null),
-  pasted = ref(""),
   loginError = ref(""),
   headers = ref("{}"),
   options = ref("{}"),
@@ -42,7 +41,6 @@ const localSources = {
   "local-claude-code": "claude-code",
   codebuddy: "codebuddy",
   workbuddy: "workbuddy",
-  devin: "devin",
 };
 const availablePresets = computed(() =>
     props.personal
@@ -60,7 +58,7 @@ const availablePresets = computed(() =>
         : localSources[preset.value],
   ),
   webLogin = computed(() =>
-    !props.personal && ["codebuddy", "workbuddy", "devin"].includes(source.value),
+    !props.personal && ["codebuddy", "workbuddy"].includes(source.value),
   ),
   discoverEndpoint = computed(() =>
     props.personal ? "/me/providers/discover" : "/providers/discover",
@@ -93,7 +91,6 @@ function restorePending() {
       family = {
         codebuddy: ["codebuddy.cn", "codebuddy.ai"],
         workbuddy: ["workbuddy.cn"],
-        devin: ["devin.ai"],
       }[attempt.source];
     if (
       !family ||
@@ -388,7 +385,7 @@ async function finishLogin(attempt) {
   edit(attempt.id, result.config.provider[attempt.id]);
   emit("notice", "登录成功，模型已就绪");
 }
-async function poll(manual = false) {
+async function poll() {
   const attempt = login.value;
   if (!attempt || polling) return;
   polling = true;
@@ -399,7 +396,6 @@ async function poll(manual = false) {
           action: "poll",
           source: attempt.source,
           state: attempt.state,
-          pasted: manual ? pasted.value || undefined : undefined,
         });
     if (disposed || login.value !== attempt) return;
     if (result.complete) {
@@ -422,7 +418,7 @@ async function poll(manual = false) {
     polling = false;
   }
 }
-async function begin(manual = false) {
+async function begin() {
   if (busy.value) return;
   const requested = {
     source: source.value,
@@ -436,12 +432,10 @@ async function begin(manual = false) {
     try {
       stopPolling();
       loginError.value = "";
-      pasted.value = "";
       const result = await props.api("/providers/login", "POST", {
         action: "start",
         source: requested.source,
         site: requested.site,
-        manual: manual === true,
       });
       const attempt = {
         ...result,
@@ -549,14 +543,8 @@ onBeforeUnmount(() => {
               <div>
                 <p>请在新窗口完成登录，完成后这里会自动更新。</p>
                 <a :href="login.url" target="_blank" rel="noopener noreferrer">未打开窗口？点击继续登录 ↗</a>
-                <details v-if="login.source === 'devin'" :open="login.manual">
-                  <summary>{{ login.manual ? "登录后粘贴回调地址" : "没有自动返回？" }}</summary>
-                  <p class="hint">{{ login.manual ? "Devin 只允许跳回本机地址。登录完成后浏览器会跳到 127.0.0.1 开头的地址（页面打不开是正常的），把地址栏里的完整地址复制到这里。" : "复制登录后浏览器最后跳转的完整地址到这里。" }}</p>
-                  <button v-if="!login.manual" type="button" class="sm" @click="begin(true)">改用手动回调登录</button>
-                  <div class="inline-form"><input v-model="pasted" placeholder="粘贴本次登录的回调地址" autocomplete="off" /><button type="button" class="sm" @click="poll(true)">完成登录</button></div>
-                </details>
                 <p v-if="loginError" class="error" role="alert">{{ loginError }}</p>
-                <button type="button" class="sm" @click="poll(true)">检查登录结果</button>
+                <button type="button" class="sm" @click="poll()">检查登录结果</button>
               </div>
             </div>
           </div>

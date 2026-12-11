@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
-import { ConnectDecoder, decodeProto, envelope, fieldBytes, fieldNumber } from "../server/core/devin";
 import { bounded, classifyProviderResponse } from "../server/core/util";
 
 // Exercise the actual transport functions with a virtual clock, not a three-minute wall-clock wait.
@@ -111,23 +110,6 @@ test("180s of stream silence rejects as an idle timeout and cancels the read ins
   } finally { await reader.cancel(); reader.releaseLock(); }
 });
 
-test("native Devin uses the same header-only request mode rather than a 180s whole-body timer", async () => {
-  const state = transport();
-  const source = readFileSync("server/core/devin.ts", "utf8");
-  const compiled = ts.transpile(source.slice(source.indexOf("export async function devinStream(")).replace("export ", ""), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None });
-  const payload = Buffer.concat([envelope(Buffer.concat([fieldBytes(3, "native reply"), fieldNumber(5, 1)])), envelope(Buffer.from("{}"), 2)]);
-  const run = vm.runInNewContext(compiled + "\ndevinStream", {
-    URL, Buffer, assert, ConnectDecoder, decodeProto, readChunk: state.readChunk,
-    utf8: (value: Buffer) => value.toString("utf8"), encodeDevin: () => Buffer.alloc(0),
-    request: async (_url: string, _init: RequestInit, timeout: number) => {
-      assert.equal(timeout, 0, "native streaming must opt out of the non-stream total deadline");
-      return new Response(payload, { headers: { "Content-Type": "application/connect+proto" } });
-    },
-  });
-  const result = await run({ baseURL: "https://fixture.test", headers: {}, selection: "fixture/native" }, {}, "fixture", new AbortController().signal, () => {});
-  assert.equal(result.text, "native reply");
-  assert.equal(state.timers.size, 0);
-});
 
 test("user cancellation interrupts a silent stream immediately and cleans up its idle timer", async () => {
   const state = transport(), controller = new AbortController(), reason = Error("user cancelled");

@@ -1,12 +1,11 @@
 import { Vault } from "./vault";
 import { Mutex } from "./util";
-import { access, readFile, stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createServer } from "node:http";
 import TOML from "@iarna/toml";
 import { parse as jsonc } from "jsonc-parser";
 import type { Store } from "./store";
@@ -23,7 +22,6 @@ import {
 const exec = promisify(execFile);
 export const CODEX = "https://chatgpt.com/backend-api/codex",
   CLAUDE = "https://api.anthropic.com";
-const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64url");
 const readAsync = async (path: string, optional = false) => {
   try {
     const st = await stat(path);
@@ -52,11 +50,8 @@ export class Subscriptions {
       site: string;
       origin: string;
       created: number;
-      verifier?: string;
-      code?: string;
       close?: () => void;
       owner?: string;
-      callback?: string;
       complete?: boolean;
     }
   >();
@@ -119,7 +114,7 @@ export class Subscriptions {
       ? await this.vault.openObject(persisted.encrypted)
       : persisted;
     assert(saved, `Login to ${source} first`);
-    if (source !== "devin" && saved.auth.expiresAt <= Date.now() + 300000) {
+    if (saved.auth.expiresAt <= Date.now() + 300000) {
       assert(saved.auth.refreshToken, "Login expired; sign in again");
       assert(
         saved.origin === this.origin(source, saved.site),
@@ -147,7 +142,7 @@ export class Subscriptions {
   async loginStart(
     source: string,
     site = "global",
-    context: { callbackOrigin?: string; owner?: string } = {},
+    context: { owner?: string } = {},
   ) {
     for (const [key, p] of this.pending)
       if (Date.now() - p.created > 600000) {
@@ -155,70 +150,7 @@ export class Subscriptions {
         this.pending.delete(key);
       }
     if (this.pending.size >= 64) throw Error("待完成的登录过多，请稍后重试");
-    if (source === "devin") {
-      const state = b64(randomBytes(24)),
-        verifier = b64(randomBytes(48));
-      const pending = {
-        source,
-        site,
-        origin: "https://api.devin.ai",
-        created: Date.now(),
-        verifier,
-        code: "",
-        owner: context.owner,
-        callback: undefined as string | undefined,
-        close: undefined as (() => void) | undefined,
-      };
-      // Devin only accepts loopback redirect URIs ("Invalid redirect URI" otherwise), so the site's own
-      // callback works only when Vega itself is opened on localhost; anywhere else use the manual loopback flow.
-      const base = context.callbackOrigin ? httpURL(context.callbackOrigin) : undefined;
-      if (base?.search || base?.hash) throw Error("OAuth callback base must not contain a query or fragment");
-      const local = !!base && ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
-      if (local) {
-        pending.callback = base!.origin + base!.pathname.replace(/\/$/, "") + "/api/providers/callback/devin";
-      } else {
-        const server = createServer((req, res) => {
-          const u = new URL(req.url || "/", "http://127.0.0.1");
-          const valid =
-            u.pathname === "/callback" &&
-            u.searchParams.get("state") === state &&
-            u.searchParams.get("code");
-          res.writeHead(valid ? 200 : 400, {
-            "Content-Type": "text/plain; charset=utf-8",
-          });
-          res.end(valid ? "登录完成，请返回 Vega" : "Invalid login callback");
-          if (valid) pending.code = u.searchParams.get("code")!;
-        });
-        await new Promise<void>((yes, no) => {
-          server.once("error", no);
-          server.listen(0, "127.0.0.1", yes);
-        });
-        const port = (server.address() as any).port;
-        pending.callback = `http://127.0.0.1:${port}/callback`;
-        pending.close = () => server.close();
-      }
-      const expires = setTimeout(() => {
-        this.pending.get(state)?.close?.();
-        this.pending.delete(state);
-      }, 600000);
-      expires.unref();
-      const close = pending.close;
-      pending.close = () => {
-        clearTimeout(expires);
-        close?.();
-      };
-      this.pending.set(state, pending);
-      const url = new URL("https://app.devin.ai/auth/cli/continue");
-      for (const [k, v] of Object.entries({
-        redirect_uri: pending.callback!,
-        state,
-        prompt: "select_account",
-        code_challenge: b64(createHash("sha256").update(verifier).digest()),
-        code_challenge_method: "S256",
-      }))
-        url.searchParams.set(k, v);
-      return { state, url: url.href, manual: !local };
-    }
+    assert(["codebuddy", "workbuddy"].includes(source), "Unknown subscription source");
     const origin = this.origin(source, site);
     const data = await this.loginRequest(
       origin + "/v2/plugin/auth/state?platform=CLI",
@@ -259,23 +191,9 @@ export class Subscriptions {
       "X-No-Department-Info": "true",
     };
   }
-  receiveCallback(state: string, code: string) {
-    const pending = this.pending.get(state);
-    assert(
-      pending?.source === "devin" && Date.now() - pending.created < 600000,
-      "登录已过期，请重新开始",
-    );
-    assert(
-      typeof code === "string" && code.length > 0 && code.length <= 8192,
-      "授权码无效",
-    );
-    assert(!pending.code || pending.code === code, "该登录已有其他回调");
-    pending.code = code;
-  }
   async loginPoll(
     source: string,
     state: string,
-    pasted?: string,
     owner?: string,
   ) {
     let lock = this.loginLocks.get(state);
@@ -284,7 +202,7 @@ export class Subscriptions {
       this.loginLocks.set(state, lock);
     }
     try {
-      return await lock.run(() => this.pollLogin(source, state, pasted, owner));
+      return await lock.run(() => this.pollLogin(source, state, owner));
     } finally {
       if (!this.pending.has(state)) this.loginLocks.delete(state);
     }
@@ -292,7 +210,6 @@ export class Subscriptions {
   async pollLogin(
     source: string,
     state: string,
-    pasted?: string,
     owner?: string,
   ) {
     const p = this.pending.get(state);
@@ -304,33 +221,6 @@ export class Subscriptions {
       "Login state expired or belongs to another source",
     );
     if (p.complete) return true;
-    if (source === "devin") {
-      let code = p.code;
-      if (pasted) {
-        const url = new URL(pasted);
-        assert(url.searchParams.get("state") === state, "Wrong callback state");
-        code = url.searchParams.get("code") || "";
-      }
-      if (!code) return false;
-      this.pending.delete(state);
-      p.close?.();
-      const data = await this.loginRequest(
-        "https://api.devin.ai/auth/cli/token",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, code_verifier: p.verifier }),
-        },
-      );
-      assert(data.token, "Devin did not return a token");
-      await this.saveLogin("devin", {
-                windsurf_api_key: "devin-session-token$" + data.token,
-                api_server_url: "https://server.codeium.com",
-              });
-      this.pending.set(state, p);
-      this.completeLogin(state);
-      return true;
-    }
     const data = await this.loginRequest(
       p.origin + "/v2/plugin/auth/token?state=" + encodeURIComponent(state),
       { headers: this.noAuth() },
@@ -371,8 +261,6 @@ export class Subscriptions {
   completeLogin(state: string) {
     const p = this.pending.get(state)!;
     p.close?.();
-    delete p.code;
-    delete p.verifier;
     p.complete = true;
     // A mobile browser can lose a poll response while switching apps; never exchange its code twice.
     const expiry = setTimeout(
@@ -396,10 +284,10 @@ export class Subscriptions {
   close() {
     for (const p of this.pending.values()) p.close?.();
   }
-  async load(source: string, settings: Obj = {}): Promise<Obj> {
+  async load(source: string): Promise<Obj> {
     if (["codebuddy", "workbuddy"].includes(source))
       return this.buddy(source);
-    if (source === "devin") return this.devin(settings);
+    assert(["codex", "claude-code"].includes(source), "Unknown subscription source");
     return this.local(source);
   }
   async buddy(source: string) {
@@ -450,56 +338,6 @@ export class Subscriptions {
         codebuddySource: source,
         codebuddyModel: process.env[prefix + "_MODEL"],
         requiresReasoningContentOnAssistantMessages: true,
-      },
-      models: {},
-    };
-  }
-  async devin(settings: Obj) {
-    const configRoot =
-      process.platform === "win32"
-        ? process.env.APPDATA
-        : process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
-    const dataRoot =
-      process.platform === "win32"
-        ? process.env.APPDATA
-        : process.platform === "darwin"
-          ? join(homedir(), "Library/Application Support")
-          : process.env.XDG_DATA_HOME || join(homedir(), ".local/share");
-    let saved: Obj | undefined = await this.store.get<Obj | null>(
-          "subscription:devin",
-          null,
-        )
-      ? await this.saved("devin")
-      : undefined;
-    for (const root of saved ? [] : [configRoot, dataRoot])
-      if (root && await access(join(root, "devin/credentials.toml")).then(() => true, () => false)) {
-        saved = await parseTOMLAsync(join(root, "devin/credentials.toml"));
-        break;
-      }
-    saved ??= await this.saved("devin");
-    assert(
-      saved.windsurf_api_key,
-      "Devin credentials missing windsurf_api_key",
-    );
-    const url = httpURL(saved.api_server_url || "https://server.codeium.com");
-    assert(!url.search && !url.hash, "Invalid Devin endpoint");
-    const cfg = await localJSONAsync(
-      join(
-        process.env.DEVIN_CONFIG_HOME || configRoot || "",
-        "devin/config.json",
-      ),
-      true,
-    );
-    return {
-      name: "Devin（本地 API）",
-      api: "devin",
-      options: {
-        baseURL: url.href.replace(/\/$/, ""),
-        apiKey: saved.windsurf_api_key,
-        devinCli: settings.devinPath || "devin",
-        devinModel: process.env.DEVIN_MODEL || cfg.agent?.model || "adaptive",
-        supportsReasoningEffort: false,
-        supportsThinkingToggle: false,
       },
       models: {},
     };

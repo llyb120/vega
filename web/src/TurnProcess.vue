@@ -33,7 +33,7 @@ const label = computed(() =>
 const tokenTitle = computed(() => {
   const s = stats.value;
   if (!s.totalTokens) return undefined;
-  const input = Math.max(0, s.inputTokens - s.cacheReadTokens - s.cacheWriteTokens);
+  const input = Math.max(0, s.inputTokens);
   const parts = [`输入 ${formatTokens(input)}`, `输出 ${formatTokens(s.outputTokens)}`];
   if (s.cacheReadTokens) parts.push(`缓存输入 ${formatTokens(s.cacheReadTokens)}`);
   if (s.cacheWriteTokens) parts.push(`缓存写入 ${formatTokens(s.cacheWriteTokens)}`);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../server/core/store";
+import { Store, type Message } from "../server/core/store";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -315,7 +315,13 @@ test("tasks started from a group report there; a result goes back to the employe
     const memberSession = (await engine.groups.get(group.id))!.memberSessions[a];
     const tools = await Tools.create(engine, await store.session(memberSession), await engine.config(), new AbortController().signal, () => {});
     const names = (await tools.definitions({} as any)).map((t) => t.name);
-    assert(names.includes("employee_task_create") && names.includes("vault_get") && !names.includes("employee_duty_create") && !names.includes("memory_propose"), "group guest: tasks+vault, no duties/memory");
+    const guestSchema = JSON.stringify(await tools.definitions());
+    assert(names.includes("employee_task_create") && names.includes("vault_get") && names.includes("memory_propose"));
+    await assert.rejects(tools.execute({ id: "denied", name: "memory_search", arguments: {} }, {} as any), /仅归属用户/);
+    await assert.rejects(tools.execute({ id: "denied", name: "employee_task_manage", arguments: { taskId: task.id, request: { command: "cancel" } } }, {} as any), /非归属用户/);
+    const lastGuest = (await store.lastMessage(memberSession, "user"))!;
+    await store.append(memberSession, { role: "user", text: "owner", group: { ...lastGuest.group!, byOwner: true } });
+    assert.equal(JSON.stringify(await tools.definitions()), guestSchema);
     // The guest-started task uses its own vault too (tools shown, the runtime allows it, the prompt does not forbid it).
     const work = await store.newSession({ employeeId: a, taskId: task.id, cwd: task.cwd, ownerId: "u1" });
     await employeeA.update((state) => { const t = employeeA.task(state, task.id); t.status = "running"; t.workSession = work.id; });
@@ -601,8 +607,21 @@ test("an @mentioned member's assembled request: group rules after the general di
     const request = String(messages.findLast((m: any) => m.role === "user" && m.runtime !== "dynamic").text);
     assert.match(request, /\[需要你回应的是 #\d+，来自用户「alice」（你的归属用户）\]\n\[先核对分工\] 被 @ 不代表这件事归你。按群公告判断：分给其他热心市民（测试搭档）的工作，不要代为派单或执行。请在回复中「@名称」交给对应成员/);
     assert.equal(messages.at(-1).runtime, "dynamic", "runtime hints are a separate tail, not an edit of the group request");
-    assert(request.trimEnd().endsWith("群公告：如果要测试或者设计测试用例，找测试搭档"), "the bulletin is the last thing the member reads in its request");
-    assert.match(tools.find((t: any) => t.name === "employee_task_create").description, /群聊里只给按群公告归你的工作派单。其他热心市民负责的工作不要派单，直接在回复里 @ 对应成员。/);
+    assert.match(request, /按系统提示 \[群公告\]/);
+    assert.ok(!request.includes("群公告：如果要测试或者设计测试用例，找测试搭档"), "do not paste unchanged bulletin text on each request");
+    let updatedBulletins = 0;
+    engine.providers.chat = (async (_m: any, _s: string, rows: Message[]) => {
+      const latest = rows.findLast(row => row.role === "user" && row.runtime !== "dynamic");
+      if (latest?.text?.includes("新分工文本")) updatedBulletins++;
+      return { role: "assistant", text: "收到" };
+    }) as any;
+    await settle(engine);
+    await engine.groups.update(u1, group.id, { bulletin: "新分工文本" });
+    for (const text of ["@热心市民小甲 确认", "@热心市民小甲 继续"]) {
+      await engine.groups.send(u1, group.id, { text }); await settle(engine);
+    }
+    assert.equal(updatedBulletins, 1);
+    assert.doesNotMatch(tools.find((t: any) => t.name === "employee_task_create").description, /按群公告/, "group-specific rules belong in the prompt, not the shared tool schema");
   } finally { await close(); }
 });
 
@@ -760,6 +779,8 @@ test("/new in a group: keeps 旁白 and member context, arms /new alone without 
     assert.deepEqual([notice.notice, notice.newTask, notice.text], [true, true, NEW_TASK_NOTICE]);
     // /new <text>: keeps prior context and delivers newTask directive to the member.
     await engine.groups.send(u1, group.id, { text: "/new 小A 重新查一下上面的单子" });
+    // Narrator routing is queued after commit; an idle engine does not mean the member has seen this turn yet.
+    await until(() => seen.length >= 3);
     await settle(engine);
     const turn = JSON.stringify(seen.at(-1)!.messages);
     assert(turn.includes("旧话题") && turn.includes("重新查一下上面的单子"), "member keeps earlier conversation context");

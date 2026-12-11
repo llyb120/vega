@@ -1,7 +1,6 @@
 import { PassThrough, type Readable } from "node:stream";
 import { constants as zlibConstants, createGzip } from "node:zlib";
 import { Context } from "./context";
-import { resolveContextMode } from "./config";
 import type { Engine } from "./engine";
 import type { Message, Session, Store } from "./store";
 
@@ -387,8 +386,7 @@ export function createSessionExportStream(
       let metaChunk = `,"folds":${JSON.stringify(folds)},"fire":${JSON.stringify(fire ?? null)}`;
 
       if (messageCount <= contextMaxMessages) {
-        const mode = resolveContextMode(await (engine.systemConfig ? engine.systemConfig() : engine.config()));
-        const context = await (await Context.open(store, key, mode)).status();
+        const context = await (await Context.open(store, key)).status();
         if (isAborted()) return;
         metaChunk += `,"context":${JSON.stringify(context)}`;
       } else {

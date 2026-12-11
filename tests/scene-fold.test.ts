@@ -3,114 +3,18 @@ import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
 import { Context } from "../server/core/context";
 
-const bulky = (label: string) => JSON.stringify({ label, detail: "x".repeat(4000) });
-const PLAN = [
-  { content: "在服务端浏览器打开百度首页", status: "completed" },
-  { content: "回到编码修复页面脚本", status: "in_progress" },
-];
-
-async function session() {
-  const store = await Store.open(":memory:");
-  const { id } = await store.newSession({ scene: "lightweight" });
-  const add = (m: any) => store.append(id, m);
-  return { store, id, add };
-}
-const viewText = async (context: Context) => (await context.promptView()).map(m => m.text || "").join("\n");
-
-test("cross-scene projection keeps task goal, plan, artifacts and errors; returning restores the browser view", async () => {
-  const { store, id, add } = await session();
-  try {
-    await add({ role: "user", text: "任务：打开百度首页核实标题并截图，然后修复页面脚本；不得登录或搜索" });
-    await add({ role: "assistant", calls: [{ id: "p1", name: "task_progress", arguments: { message: "进入电脑场景", plan: PLAN } }] });
-    await add({ role: "tool", callId: "p1", name: "task_progress", text: '{"ok":true}' });
-    await add({ role: "assistant", calls: [{ id: "c1", name: "chrome_navigate", arguments: { url: "https://www.baidu.com/" } }] });
-    await add({ role: "tool", callId: "c1", name: "chrome_navigate", text: bulky("navigate"), images: [{ mime: "image/webp", url: "/api/files/shot-1.webp", path: "/data/files/shot-1.webp" }] });
-    await add({ role: "assistant", calls: [{ id: "c2", name: "chrome_act", arguments: { tabTag: "t1", actions: [{ type: "click", ref: "e9" }] } }] });
-    await add({ role: "tool", callId: "c2", name: "chrome_act", error: true, text: '{"status":"not_executed","reason":"ref e9 stale"}' + "y".repeat(3000) });
-    await add({ role: "assistant", text: "百度已打开，标题为「百度一下，你就知道」，截图已保存" });
-    await add({ role: "user", text: "现在回到代码修复" });
-    await add({ role: "assistant", calls: [{ id: "s1", name: "switch_scene", arguments: { scene: "coding", message: "修复页面脚本" } }] });
-
-    const context = await Context.open(store, id, "auto");
-    const before = (await store.messages(id)).map(m => ({ seq: m.seq, text: m.text }));
-    context.scene = "coding";
-    assert.equal((await context.folds()).length, 0);
-
-    const view = await viewText(context);
-    assert.match(view, /任务：打开百度首页核实标题并截图，然后修复页面脚本；不得登录或搜索/, "task goal and restrictions stay verbatim");
-    assert.match(view, /现在回到代码修复/, "latest user instruction stays");
-    const progress = (await context.promptView()).find(m => m.calls?.some(c => c.name === "task_progress"));
-    assert.deepEqual(progress?.calls?.[0].arguments.plan, PLAN, "plan-only progress is not browser process and stays unfolded");
-    assert.match(view, /\/api\/files\/shot-1\.webp/, "artifact reference survives the fold");
-    assert.match(view, /ref e9 stale/, "relevant error survives");
-    assert.match(view, /do not replay/);
-    assert.doesNotMatch(view, /x{1000}/, "bulky browser result is folded out of the prompt");
-
-    const recalled = await context.recall({ positions: [5] });
-    assert(recalled.messages.some(m => m.text?.includes("x".repeat(1000))));
-    context.scene = "computer";
-    assert.match(await viewText(context), /x{1000}/, "original browser result is back after decompress");
-    assert.deepEqual((await store.messages(id)).map(m => ({ seq: m.seq, text: m.text })), before, "canonical history is untouched");
-  } finally { await store.close(); }
-});
-
-test("entering computer hides coding payloads, not their receipts; recall returns the originals", async () => {
-  const { store, id, add } = await session();
-  try {
-    await add({ role: "user", text: "任务：修复构建后在浏览器验证首页" });
-    await add({ role: "assistant", toolScene: "coding", calls: [{ id: "b1", name: "bash", arguments: { command: "npm run build" } }] });
-    await add({ role: "tool", callId: "b1", name: "bash", text: bulky("build log") });
-    await add({ role: "assistant", toolScene: "coding", calls: [{ id: "e1", name: "edit", arguments: { path: "src/app.ts", edits: [{ oldText: "a", newText: "b" }] } }] });
-    await add({ role: "tool", callId: "e1", name: "edit", text: bulky("edit result") });
-    await add({ role: "assistant", text: "构建通过，修改已保存在 src/app.ts" });
-    await add({ role: "user", text: "去浏览器验证" });
-    await add({ role: "assistant", calls: [{ id: "s1", name: "switch_scene", arguments: { scene: "computer", message: "浏览器验证首页" } }] });
-
-    const context = await Context.open(store, id, "auto");
-    context.scene = "computer";
-    const view = await viewText(context);
-    assert.match(view, /任务：修复构建后在浏览器验证首页/);
-    assert.match(JSON.stringify(await context.promptView()), /npm run build/);
-    assert.doesNotMatch(view, /x{1000}/, "build log no longer occupies the browser prompt");
-
-    const recalled = await context.recall({ positions: [3] });
-    assert(JSON.stringify(recalled).includes("x".repeat(200)), "recall returns the original coding output");
-  } finally { await store.close(); }
-});
-
-test("a legacy read has no scene provenance and is not guessed from its model or tool name", async () => {
-  const { store, id, add } = await session();
-  try {
-    await add({ role: "user", text: "任务：整理日志" });
-    await add({ role: "assistant", calls: [{ id: "r1", name: "read", arguments: { path: "log.txt" } }] });
-    await add({ role: "tool", callId: "r1", name: "read", text: bulky("log") });
-    await add({ role: "assistant", text: "日志已读" });
-    await add({ role: "user", text: "继续" });
-    await add({ role: "assistant", calls: [{ id: "s1", name: "switch_scene", arguments: { scene: "lightweight", message: "整理" } }] });
-    const context = await Context.open(store, id, "auto");
-    context.scene = "lightweight";
-    assert.match(await viewText(context), /x{1000}/, "coding history stays visible when no browser process exists");
-  } finally { await store.close(); }
-});
-
-test("mixed batches keep the exact plan and paired receipts while dropping the foreign DOM", async () => {
-  const { store, id, add } = await session();
-  try {
-    await add({ role: "user", text: "任务：打开百度并记录进度" });
-    await add({ role: "assistant", calls: [
-      { id: "p1", name: "task_progress", arguments: { message: "百度已打开", plan: PLAN } },
-      { id: "c1", name: "chrome_inspect", arguments: { tabTag: "t1" } },
-    ] });
-    await add({ role: "tool", callId: "p1", name: "task_progress", text: '{"ok":true}' });
-    await add({ role: "tool", callId: "c1", name: "chrome_inspect", text: bulky("inspect") });
-    await add({ role: "assistant", text: "已核实" });
-    await add({ role: "user", text: "回到编码" });
-    await add({ role: "assistant", calls: [{ id: "s1", name: "switch_scene", arguments: { scene: "coding", message: "编码" } }] });
-    const context = await Context.open(store, id, "auto");
-    context.scene = "coding";
-    const view = await context.promptView();
-    assert.deepEqual(view.find(m => m.calls?.length)?.calls?.[0].arguments.plan, PLAN);
-    assert.deepEqual(view.filter(m => m.role === "tool").map(m => m.callId), ["p1", "c1", "s1"]);
-    assert(!JSON.stringify(view).includes("x".repeat(1000)));
-  } finally { await store.close(); }
+test("legacy toolScene does not rewrite shared history; all scenes address the same dynamic snapshot", async t => {
+  const store = await Store.open(":memory:"); t.after(() => store.close());
+  const session = await store.newSession({scene:"coding", sceneStack:[{scene:"computer"}], sceneEnumFrozen:["computer"]});
+  await store.saveDynamicPrompts(`${session.id}:coding`, { snapshots: { empty: [] }, latest:"old" });
+  const a = await Context.open(store, session.id);
+  assert.equal(a.dynamicKey, session.id);
+  assert.equal((await store.dynamicPrompts(a.dynamicKey))?.latest, "old");
+  const text = "result".repeat(100), opaque = [{type:"reasoning", encrypted_content:"same"}];
+  await store.append(session.id, {role:"assistant", model:"p/m", toolScene:"computer", thinking:"thought", signature:"signature", opaque, calls:[{id:"r",name:"read",arguments:{path:"file"}}]});
+  await store.append(session.id, {role:"tool", name:"read", callId:"r",text});
+  const before = await a.promptView(); a.scene = "computer";
+  assert.deepEqual(await a.promptView(), before);
+  assert.deepEqual(before[0].opaque, opaque); assert.equal(before[0].signature,"signature");
+  assert(before[1].text?.endsWith(text)); assert.equal(a.dynamicKey,session.id);
 });

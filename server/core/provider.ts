@@ -3,7 +3,7 @@ import type { Message, Call, Store, EmptyKind } from "./store";
 import { historyImages, type HistoryProjectionOptions } from "./history";
 import type { Model } from "./config";
 import { wireOptions } from "./config";
-import { attachDynamic, clampPromptCacheKey, dynamicBoundaryAnchor, type DynamicPromptMeta } from "./prompt";
+import { SYSTEM_TAIL, attachDynamic, clampPromptCacheKey, dynamicBoundaryAnchor, type DynamicSections, type DynamicPromptMeta } from "./prompt";
 import {
   assert,
   clip,
@@ -16,31 +16,13 @@ import {
   nativeArguments,
   type Obj,
 } from "./util";
-import { devinStream } from "./devin";
-import { RequestMeter, type UsageScope, type UsageSink } from "./request-usage";
+import { mergeUsageRaw, RequestMeter, usageCounts, type UsageScope, type UsageSink } from "./request-usage";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { isUserScopedSelection, type ProviderScope } from "../../shared/user-config";
 export type Tool = { name: string; description: string; parameters: Obj };
 export function normalizeUsage(api: string, u: Obj) {
-  if (typeof u.input === "number" && typeof u.output === "number") return u;
-  const output = u.output_tokens ?? u.completion_tokens ?? 0,
-    cacheRead =
-      u.cache_read_input_tokens ??
-      u.input_tokens_details?.cached_tokens ??
-      u.prompt_tokens_details?.cached_tokens ??
-      u.prompt_cache_hit_tokens ??
-      0,
-    cacheWrite = u.cache_creation_input_tokens ?? 0,
-    gross = u.input_tokens ?? u.prompt_tokens ?? 0,
-    input =
-      api === "anthropic-messages" ? gross : Math.max(0, gross - cacheRead);
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    totalTokens: u.total_tokens ?? input + output + cacheRead + cacheWrite,
-  };
+  const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, total } = usageCounts(api, u);
+  return { input, output, cacheRead, cacheWrite, totalTokens: total ?? input + output + cacheRead + cacheWrite };
 }
 export const REPETITIVE_OUTPUT_ERROR =
   "检测到模型输出长段机械重复，已停止本轮；请切换模型或从异常输出前分叉后继续。";
@@ -165,24 +147,89 @@ export function applyOpencodeSessionHeader(
     headers["x-opencode-session"] = crypto.randomUUID();
   }
 }
+class NegativeCache extends Map<string, number> {
+  denied(key: string) {
+    const at = this.get(key);
+    if (at === undefined) return false;
+    if (Date.now() - at < 60 * 60_000) return true;
+    this.delete(key);
+    return false;
+  }
+  deny(key: string) {
+    this.delete(key);
+    this.set(key, Date.now());
+    if (this.size > 256) this.delete(this.keys().next().value!);
+  }
+}
+const negativeContinuationCache = new NegativeCache();
+type CacheFeature = "24h" | "1h" | "multipart";
+const negativeCacheOptions = new NegativeCache();
+const capabilityKey = (model: Model, feature: CacheFeature) => `${feature}|${new URL(model.baseURL).origin}|${model.id}`;
+function needsOpenAICompletionsCacheControl(model: Model) {
+  if (model.api !== "openai-completions" || model.options.cacheRetention === "none") return false;
+  const url = new URL(model.baseURL);
+  const dashscope = /^alibaba(?:-|$)/.test(model.preset || "") || /^(?:[\w-]+\.)?dashscope(?:-intl)?\.aliyuncs\.com$/i.test(url.hostname);
+  return /claude/i.test(model.id) || (url.origin === "https://openrouter.ai" && /gemini/i.test(model.id)) ||
+    (dashscope && /^qwen(?:3(?:\.\d+)?)?-(?:plus|max|flash|coder-plus)(?:-|$)/i.test(model.id)) || model.options.explicitCacheControl === true;
+}
+function ephemeral(model: Model) {
+  const long = model.options.cacheRetention !== "short" && (model.options.supportsLongCacheRetention === true ||
+    new URL(model.baseURL).origin === "https://api.anthropic.com");
+  return long && !negativeCacheOptions.denied(capabilityKey(model, "1h")) ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+}
 function applyPromptCache(body: Obj, model: Model, cacheKey?: string) {
-  if (model.api === "codebuddy" || model.api === "anthropic-messages" || model.api === "devin") return;
+  if (model.options.cacheRetention === "none") {
+    delete body.prompt_cache_key;
+    delete body.prompt_cache_retention;
+    return;
+  }
+  if (model.api === "codebuddy" || model.api === "anthropic-messages") return;
   const key = clampPromptCacheKey(cacheKey);
   if (key) body.prompt_cache_key = key;
-  if (
-    key &&
-    model.options.supportsLongCacheRetention &&
-    model.options.cacheRetention !== "short" &&
-    model.localAuth !== "codex"
-  )
+  if (model.options.cacheRetention === "short" || model.localAuth === "codex" || negativeCacheOptions.denied(capabilityKey(model, "24h"))) {
+    delete body.prompt_cache_retention;
+  } else if ((new URL(model.baseURL).origin === "https://api.openai.com" && /^gpt-(?:5|4\.1)(?:[-.]|$)/i.test(model.id)) ||
+    (model.options.supportsLongCacheRetention === true && !needsOpenAICompletionsCacheControl(model))) {
     body.prompt_cache_retention = "24h";
-  if (model.localAuth === "codex") delete body.prompt_cache_retention;
+  }
 }
-
-const NEGATIVE_CONTINUATION_TTL_MS = 60 * 60 * 1000;
-const NEGATIVE_CONTINUATION_MAX = 256;
-const negativeContinuationCache = new Map<string, number>();
-const SHORT_CACHE_SCENES = new Set(["polaris", "acp-emergency", "vault-use"]);
+// Leave intermediate tool results alone: some gateways require strings for role=tool.
+function completionBoundaries(messages: Obj[]) {
+  const rows = messages[0].content.length ? [messages[0]] : [];
+  let remaining = 2;
+  for (let i = messages.length - 1; i > 0 && remaining; i--) {
+    const row = messages[i];
+    if (row.content?.length && (row.role === "user" || (row.role === "tool" && i === messages.length - 1))) {
+      rows.push(row);
+      remaining--;
+    }
+  }
+  return rows;
+}
+/** Mutate only markers present on this attempt. Re-use resolved images, signatures and continuation input. */
+function downgradeCacheBody(model: Model, body: Obj, error: string): CacheFeature | undefined {
+  if (body.prompt_cache_retention === "24h" && /prompt_cache_retention/i.test(error)) {
+    delete body.prompt_cache_retention;
+    return "24h";
+  }
+  if (model.api !== "anthropic-messages" && model.api !== "openai-completions") return;
+  const rows = model.api === "openai-completions" ? completionBoundaries(body.messages) : [];
+  const blocks: Obj[] = [...(Array.isArray(body.system) ? body.system : []), ...(body.tools || []),
+    ...body.messages.flatMap((row: Obj) => Array.isArray(row.content) ? row.content : [])];
+  if (/\bttl\b/i.test(error) && blocks.some(b => b?.cache_control?.ttl === "1h")) {
+    for (const b of blocks) if (b?.cache_control) delete b.cache_control.ttl;
+    return "1h";
+  }
+  if (/cache_control|content.{0,80}(?:must be|expected|should be).{0,20}string|invalid_request_error/i.test(error) && rows.some(row => Array.isArray(row.content) && row.content.at(-1)?.cache_control)) {
+    for (const row of rows) if (Array.isArray(row.content)) {
+      delete row.content.at(-1).cache_control;
+      if (row.content.length === 1 && row.content[0].type === "text") row.content = row.content[0].text;
+    }
+    return "multipart";
+  }
+}
+const SYSTEM_ONLY_SCENES = new Set(["memory-audit", "town-drama", "acp-emergency", "vault-use"]);
+const SHORT_CACHE_SCENES = new Set([...SYSTEM_ONLY_SCENES, "polaris", "narrator", "trigger-script"]);
 
 function continuationCapabilityKey(model: Model): string {
   let origin = model.baseURL || "";
@@ -207,22 +254,7 @@ export function responsesContinuationAllowed(model: Model): boolean {
       if (host === "api.openai.com") return false;
     } catch {}
   }
-  const key = continuationCapabilityKey(model);
-  const deniedAt = negativeContinuationCache.get(key);
-  if (deniedAt !== undefined) {
-    if (Date.now() - deniedAt < NEGATIVE_CONTINUATION_TTL_MS) return false;
-    negativeContinuationCache.delete(key);
-  }
-  return true;
-}
-
-function recordNegativeContinuation(model: Model): void {
-  const key = continuationCapabilityKey(model);
-  negativeContinuationCache.delete(key);
-  negativeContinuationCache.set(key, Date.now());
-  if (negativeContinuationCache.size > NEGATIVE_CONTINUATION_MAX) {
-    negativeContinuationCache.delete(negativeContinuationCache.keys().next().value!);
-  }
+  return !negativeContinuationCache.denied(continuationCapabilityKey(model));
 }
 
 function modelWithAuxCacheRetention(
@@ -231,17 +263,19 @@ function modelWithAuxCacheRetention(
   tools: Tool[],
   scene?: string,
 ): Model {
-  if (model.options.cacheRetention !== undefined) return model;
-  const isOneShotAux =
-    (scene && SHORT_CACHE_SCENES.has(scene)) ||
-    (!session && tools.length === 1 && tools[0]?.name === "check_credential_use");
-  if (!isOneShotAux) return model;
-  return { ...model, options: { ...model.options, cacheRetention: "short" } };
+  const systemOnly = SYSTEM_ONLY_SCENES.has(scene || "") || (!session && tools.length === 1 && tools[0]?.name === "check_credential_use");
+  if (!systemOnly && (!SHORT_CACHE_SCENES.has(scene || "") || model.options.cacheRetention !== undefined)) return model;
+  return { ...model, options: { ...model.options, cacheRetention: model.options.cacheRetention === "none" ? "none" : "short", cacheSystemOnly: systemOnly } };
 }
 const hash = (v: any) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
-const historyHash = (rows: Message[]) =>
-  hash(rows.map(({ seq, at, ...row }) => row));
+// Project the same fields as the Responses encoder; host annotations can arrive after the checkpoint.
+const historyHash = (rows: Message[], model: Model) => hash(rows.map(m => ({
+  role: m.role, text: m.text || "", callId: m.callId,
+  calls: m.calls?.length ? m.calls.map(({ id, name, arguments: args }) => [id, name, args]) : undefined,
+  reasoning: (m.model === model.selection ? m.opaque || [] : []).filter(v => v.type === "reasoning").map(({ id, ...wire }) => wire),
+  images: (m.images || []).map(im => model.supportsImages ? [im.mime, im.data || im.blobId || im.path || im.url] : null),
+})));
 const callID = (value: string) =>
   value.includes("|") ? "call_" + hash(value).slice(0, 24) : value;
 const responsesCallID = (value: string) => {
@@ -397,7 +431,7 @@ export async function bodyFor(
           content.push(
             ...(m.opaque || []).filter((v) =>
               ["thinking", "redacted_thinking"].includes(v.type),
-            ),
+            ).map(({ cache_control: _ignore, ...block }) => block),
           );
           if (
             m.thinking &&
@@ -519,18 +553,17 @@ export async function bodyFor(
       };
     }
     if (["adaptive", "enabled"].includes(body.thinking?.type) && !minimax) {
-      body.thinking.display ??= "summarized";
+      body.thinking = { ...body.thinking, display: body.thinking.display ?? "summarized" };
       delete body.temperature;
       delete body.top_p;
       delete body.top_k;
     }
     if (body.thinking?.type === "enabled") {
       if (budget <= 1024) delete body.thinking;
-      else
-        body.thinking.budget_tokens = Math.min(
-          budget - 1,
-          Math.max(1024, body.thinking.budget_tokens || 8192),
-        );
+      else {
+        const limit = Math.min(budget - 1, Math.max(1024, body.thinking.budget_tokens || 8192));
+        body.thinking = { ...body.thinking, budget_tokens: [31000, 24000, 16384, 8192, 4096, 2048, 1024].find(n => n <= limit) };
+      }
     }
     if (
       body.service_tier &&
@@ -538,22 +571,15 @@ export async function bodyFor(
     )
       delete body.service_tier;
     if (model.options.cacheRetention !== "none") {
-      const cache: Obj = { type: "ephemeral" };
-      if (
-        !model.localAuth &&
-        (new URL(model.baseURL).host === "api.anthropic.com" ||
-          model.options.supportsLongCacheRetention) &&
-        model.options.cacheRetention !== "short"
-      )
-        cache.ttl = "1h";
-      if (system)
-        body.system = [
-          { type: "text", text: system, cache_control: { ...cache } },
-        ];
+      const cache = ephemeral(model);
+      if (system) {
+        const split = system.indexOf(SYSTEM_TAIL);
+        body.system = [{ type: "text", text: split > 0 ? system.slice(0, split) : system, cache_control: { ...cache } }];
+        if (split > 0) body.system.push({ type: "text", text: system.slice(split) });
+      }
       if (body.tools?.length) body.tools.at(-1).cache_control = { ...cache };
-      const last = body.messages.at(-1);
-      if (last?.role === "user" && last.content?.length)
-        last.content.at(-1).cache_control = { ...cache };
+      if (!model.options.cacheSystemOnly) for (const row of messages.filter(row => row.role === "user" && row.content.length).slice(-2))
+        row.content.at(-1).cache_control = { ...cache };
     }
     return {
       path: model.baseURL.endsWith("/v1") ? "/messages" : "/v1/messages",
@@ -799,9 +825,16 @@ export async function bodyFor(
       "metadata",
       "prompt_cache_key",
       "prompt_cache_retention",
-      "__devinVersion",
     ])
       delete body[key];
+  }
+  if (needsOpenAICompletionsCacheControl(model) && !negativeCacheOptions.denied(capabilityKey(model, "multipart"))) {
+    const cache = ephemeral(model);
+    if (model.options.cacheSystemOnly && body.tools?.length) body.tools.at(-1).cache_control = { ...cache };
+    for (const row of completionBoundaries(messages).filter(row => !model.options.cacheSystemOnly || row.role === "system")) {
+      if (typeof row.content === "string") row.content = [{ type: "text", text: row.content }];
+      row.content.at(-1).cache_control = { ...cache };
+    }
   }
   applyPromptCache(body, model, cacheKey);
   return { path: "/chat/completions", body };
@@ -893,10 +926,11 @@ export class Providers {
         if (typeof persisted?.latest === "string" && persisted.latest && !current.meta.latest) {
           current.meta.latest = persisted.latest;
         }
+        current.meta.sections = persisted?.sections;
         current.hydrated = true;
         current.savedJson = JSON.stringify({
           snapshots: Object.fromEntries(current.snapshots),
-          ...(current.meta.latest ? { latest: current.meta.latest } : {}),
+          ...current.meta,
         });
       }
     }
@@ -911,18 +945,18 @@ export class Providers {
     const { anchor } = dynamicBoundaryAnchor(messages);
     return current.snapshots.has(anchor);
   }
-  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string) {
+  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string, sections?: DynamicSections, principles?: { frozen: string; current: string }) {
     const current = await this.hydrateDynamicEntry(store, session);
-    const result = this.dynamicPrompt(session, messages, text, notice, mcpCatalog);
-    const updated = this.dynamics.get(session) || current;
+    const result = attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta, sections, principles);
+    const updated = current;
     const record = {
       snapshots: Object.fromEntries(updated.snapshots),
-      ...(updated.meta.latest ? { latest: updated.meta.latest } : {}),
+      ...updated.meta,
     };
     const nextJson = JSON.stringify(record);
     if (nextJson !== updated.savedJson && (updated.snapshots.size > 0 || updated.meta.latest)) {
-      updated.savedJson = nextJson;
       await store.saveDynamicPrompts(session, record);
+      updated.savedJson = nextJson;
     }
     return result;
   }
@@ -1024,12 +1058,6 @@ export class Providers {
     historyOptions?: HistoryProjectionOptions, calibration?: number,
   ): Promise<Message> {
     const promptCacheKey = cacheKey || session;
-    if (model.api === "devin") {
-      const { body } = await bodyFor(model, system, messages, tools, this.resolveImage, promptCacheKey, undefined, historyOptions, calibration);
-      const reply = await devinStream(model, body, model.options.__devinVersion || "3000.11.228", signal, emit, deferToolErrors, meter);
-      signal.throwIfAborted();
-      return usableReply(reply);
-    }
     const headers: Obj = {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
@@ -1042,10 +1070,10 @@ export class Providers {
         else headers["x-api-key"] = model.apiKey;
       }
     } else if (model.apiKey) headers.Authorization = "Bearer " + model.apiKey;
-    if (model.api === "codebuddy") Object.assign(headers, codebuddyRequestHeaders(promptCacheKey || session || undefined));
-    else if (model.options.sendSessionAffinityHeaders && session)
-      headers["X-Session-ID"] = session;
-    applyOpencodeSessionHeader(headers, model, session || undefined);
+    if (model.api === "codebuddy") Object.assign(headers, codebuddyRequestHeaders(session || promptCacheKey || undefined)); // Conversation identity is not a shareable prefix shard.
+    if ((model.api === "codebuddy" || model.options.sendSessionAffinityHeaders) && promptCacheKey)
+      headers["X-Session-ID"] = promptCacheKey;
+    applyOpencodeSessionHeader(headers, model, promptCacheKey || undefined);
     if (model.id.endsWith("[1m]") && model.api === "anthropic-messages") {
       const key =
         Object.keys(headers).find(
@@ -1077,7 +1105,7 @@ export class Providers {
       previous = this.checkpoints.get(checkpointKey);
       if (!historyOptions?.skipImageTrim) messages = historyImages(messages, historyOptions);
       continuation = !!previous?.response && !previous.disabled && previous.count <= messages.length &&
-        historyHash(messages.slice(0, previous.count)) === previous.prefix;
+        historyHash(messages.slice(0, previous.count), model) === previous.prefix;
       this.checkpoints.delete(checkpointKey); // keep the most recently used scopes on eviction
       this.checkpoints.set(checkpointKey, {
         response: "",
@@ -1099,10 +1127,22 @@ export class Providers {
     const { path, body } = await bodyFor(model, system, continuation ? messages.slice(previous!.count) : messages,
       tools, this.resolveImage, promptCacheKey, continuation ? messages : undefined, bodyImageOpts, calibration);
     if (continuation) body.previous_response_id = previous!.response;
-    const send = (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => meter.send(model.baseURL + path, {
-      method: "POST", redirect,
-      headers, body: JSON.stringify(body), signal,
-    });
+    const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
+      const post = () => meter.send(model.baseURL + path, { method: "POST", redirect, headers, body: JSON.stringify(body), signal });
+      let res = await post();
+      const dropped: CacheFeature[] = [];
+      while (res.status === 400) {
+        const bytes = await readPrefix(res, 4096, signal);
+        const feature = downgradeCacheBody(model, body, bytes.toString());
+        if (!feature) return new Response(bytes, { status: res.status, headers: res.headers });
+        meter.observeError(bytes);
+        dropped.push(feature);
+        res = await post(); // Each feature can be removed at most once per body.
+      }
+      // A generic invalid_request_error may be unrelated; remember only a successful downgrade.
+      if (res.ok) for (const feature of dropped) negativeCacheOptions.deny(capabilityKey(model, feature));
+      return res;
+    };
     let response = await send(path, body);
     if (
       !response.ok &&
@@ -1110,7 +1150,7 @@ export class Providers {
       [400, 404, 409, 422].includes(response.status)
     ) {
       meter.observeError(await readPrefix(response, 4096, signal));
-      recordNegativeContinuation(model);
+      negativeContinuationCache.deny(continuationCapabilityKey(model));
       delete body.previous_response_id;
       body.input = (await bodyFor(
               model,
@@ -1176,7 +1216,7 @@ export class Providers {
         .split(model.apiKey || "\u0000")
         .join("[redacted]");
       throw new ProviderError(
-        `${model.localAuth || ["codebuddy", "devin"].includes(model.api) ? "Subscription authentication/upstream" : clip(data, 1000)} HTTP ${response.status}`.trim(),
+        `${model.localAuth || model.api === "codebuddy" ? "Subscription authentication/upstream" : clip(data, 1000)} HTTP ${response.status}`.trim(),
         response.status,
       );
     }
@@ -1282,6 +1322,10 @@ export class Providers {
       complete = true;
     } else {
       try {
+      const observe = (raw: unknown, modelId?: string, final = false) => {
+        meter.observe(raw, modelId, final);
+        if (raw) mergeUsageRaw(result.usage!, raw);
+      };
       for await (const frame of classified.stream) {
         emit("activity");
         if (!frame.data) continue;
@@ -1297,13 +1341,15 @@ export class Providers {
         }
         const type = data.type || frame.event;
         if (model.api === "anthropic-messages") {
-          if (type === "message_start") meter.observe(data.message?.usage, data.message?.model);
-          if (type === "message_delta") meter.observe(data.usage, undefined, !!data.delta?.stop_reason);
+          if (type === "message_start") observe(data.message?.usage, data.message?.model);
+          if (type === "message_delta") observe(data.usage, undefined, !!data.delta?.stop_reason);
         } else if (model.api === "openai-responses") {
-          meter.observe(data.response?.usage ?? data.usage, data.response?.model, ["response.completed", "response.failed", "response.incomplete"].includes(type));
+          const final = ["response.completed", "response.failed", "response.incomplete"].includes(type);
+          if (data.usage) observe(data.usage, data.response?.model, final);
+          observe(data.response?.usage, data.response?.model, final);
         } else {
           const choices = Array.isArray(data.choices) ? data.choices : [];
-          meter.observe(data.usage ?? data.error?.usage, data.model, !!finish || !choices.length || choices.some((choice: Obj) => !!choice.finish_reason));
+          observe(data.usage ?? data.error?.usage, data.model, !!finish || !choices.length || choices.some((choice: Obj) => !!choice.finish_reason));
         }
         if (data.error)
           throw new ProviderError(
@@ -1318,8 +1364,6 @@ export class Providers {
           );
         if (model.api === "anthropic-messages") {
           const index = data.index || 0;
-          if (type === "message_start")
-            Object.assign(result.usage, data.message?.usage);
           if (type === "content_block_start") {
             const block = data.content_block;
             blocks.set(index, block);
@@ -1351,10 +1395,7 @@ export class Providers {
               fragments.get(index)!.args += d.partial_json;
             }
           }
-          if (type === "message_delta") {
-            finish = data.delta?.stop_reason;
-            Object.assign(result.usage, data.usage);
-          }
+          if (type === "message_delta") finish = data.delta?.stop_reason;
           if (type === "message_stop") complete = true;
         } else if (model.api === "openai-responses") {
           if (type === "response.output_text.delta")
@@ -1401,7 +1442,6 @@ export class Providers {
             complete = true;
             finish = "stop";
             responseID = data.response.id || "";
-            result.usage = data.response.usage || {};
             if (!result.text)
               for (const item of data.response.output || [])
                 for (const c of item.content || [])
@@ -1436,7 +1476,6 @@ export class Providers {
               )}`,
             );
         } else {
-          if (data.usage) result.usage = data.usage;
           for (const choice of data.choices || []) {
             if (choice.index && choice.index !== 0) continue;
             const d = choice.delta || {};
@@ -1547,7 +1586,7 @@ export class Providers {
         const history = [...messages, result];
         state.response = responseID;
         state.count = history.length;
-        state.prefix = historyHash(history);
+        state.prefix = historyHash(history, model);
         state.at = performance.now();
       }
     }

@@ -15,7 +15,6 @@ export const PERSONAL_BLOCKED_PRESETS = [
   "local-claude-code",
   "codebuddy",
   "workbuddy",
-  "devin",
   "server-support",
 ] as const;
 

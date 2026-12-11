@@ -369,6 +369,7 @@ test("C5.2: runCodingCLI locks resolved cwd instead of whole-device null so sibl
       vault: new Vault(store),
       localAgents: { list: () => [], active: () => undefined },
       mcpFor: async () => new MCP({}, repoA),
+      tokenBudget: { assertCanInvoke: async () => {} },
       employeeFor: async () => fakeEmployee,
       handoffs: { commandSide: async () => undefined },
     } as any,
@@ -383,7 +384,8 @@ test("C5.2: runCodingCLI locks resolved cwd instead of whole-device null so sibl
     cwd: repoA,
     windows: process.platform === "win32",
   } as any);
-  assert.equal(outcome.value.status, "queued");
+  assert.equal(outcome.value.status, "paused_for_lock");
+  assert.equal(outcome.value.autoResumesPhase, false);
   assert.deepEqual(claimedDirs, [repoA], "runCodingCLI must lock scoped repoA cwd, not null");
   assert.notEqual(claimedDirs[0], repoB);
 });
@@ -477,7 +479,7 @@ test("C3.4: task_complete fallback cleans up pre-staged deliverable and preview 
     task.revision = 0;
   }, { schedule: false });
   employee.busy.set(taskId, { computer: false, session: session.id });
-  await store.append(session.id, { role: "assistant", model: "p/light", text: "初版交付说明正文：".repeat(20) });
+  await store.append(session.id, { role: "assistant", model: "p/light", text: "初版交付说明正文：".repeat(50) });
 
   const writtenPaths: string[] = [];
   let injectedNewBody = false;
@@ -488,7 +490,7 @@ test("C3.4: task_complete fallback cleans up pre-staged deliverable and preview 
     if (!injectedNewBody) {
       injectedNewBody = true;
       // Append a newer body while revision stays 0 so reuseStaged evaluates false in commit tx.
-      await store.append(session.id, { role: "assistant", model: "p/light", text: "更新后的最终交付正文：".repeat(25) });
+      await store.append(session.id, { role: "assistant", model: "p/light", text: "更新后的最终交付正文：".repeat(50) });
     }
     return writtenPath;
   };

@@ -95,7 +95,8 @@ test("the install prompt names the extracted directory and forbids installing th
   const text = browserExtensionPrompt(WINDOWS_PATH, { name: "本机" });
   assert(text.includes(WINDOWS_PATH), "the employee must get the exact directory to load");
   assert.match(text, /appuse/, "desktop input is the only allowed channel");
-  assert.match(text, /电脑场景/, "the task switches into the computer scene");
+  assert.match(text, /Windows 客户端的原生界面/);
+  assert.doesNotMatch(text, /switch_scene/);
   assert.match(text, /不要用 bash/);
   assert.match(text, /47753–47762/, "it must verify the connection on the Vega bridge ports");
   assert.doesNotMatch(text, /Nova/);

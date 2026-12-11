@@ -17,6 +17,7 @@ import { taskTabsFinished } from "./task-browser-tabs";
 import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
+import { promptRoute } from "./prompt-route";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { check } from "./auth";
 import { Vault, VAULT_USAGE } from "./vault";
@@ -1436,7 +1437,7 @@ export const profile = (s: string = "lightweight") =>
   )[s] ||
   s ||
   "lightweight";
-export const TASK_WAIT_BACKOFF_MINUTES = [1, 5, 10, 15, 30, 60] as const;
+export const TASK_WAIT_BACKOFF_MINUTES = [1, 3, 4, 10, 15, 30, 60] as const;
 export function nextTaskWaitMinutes(streak = 0): number {
   const index = Math.max(0, Math.min(Math.trunc(Number(streak) || 0), TASK_WAIT_BACKOFF_MINUTES.length - 1));
   return TASK_WAIT_BACKOFF_MINUTES[index];
@@ -5167,7 +5168,7 @@ export class Employee {
                   const value = profile(a.profile);
                   assert(
                     ["lightweight", "coding"].includes(value),
-                    "Tasks start in lightweight/coding; computer work uses switch_scene(scene=computer)",
+                    "Tasks start in lightweight/coding; browser work uses browser_agent",
                   );
                   task.profile = value;
                 }
@@ -5964,7 +5965,7 @@ export class Employee {
                 };
               }
               if (action === "relay") {
-                assert(false, "已停用 task_relay_computer：请同会话 switch_scene(scene=computer) 做网页操作，勿新开浏览器会话");
+                assert(false, "已停用 task_relay_computer：请委派 browser_agent 做网页操作");
               }
               stop = true;
               return {
@@ -9129,6 +9130,8 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
+            planned.scheduleTemplateId || planned.chainId || planned.id),
           employeeId: this.employeeId,
           ownerId: planned.execution?.ownerId || initial.ownerId || undefined,
           ...(computer ? { relayComputer: true } : {}),
@@ -9243,14 +9246,13 @@ export class Employee {
           for (const old of runIds.slice(0, runIds.length - 200)) await this.store.deleteEmployeeRun(old.id);
         }
         this.store.afterCommit(() => { void this.emitChanged(); });
-        return { aborted: false as const, profile: prof, task: current, cited: quoted, input: taskInput, supplement: deltaSupplement, memories: recalledMemories, resumedFromWorkspaceLock };
+        return { aborted: false as const, profile: prof, task: current, cited: quoted, input: taskInput, supplement: deltaSupplement, resumedFromWorkspaceLock };
       });
       if (startup.aborted) return;
       startedRun = true;
-      const { profile, task, cited, input, supplement, memories, resumedFromWorkspaceLock } = startup;
+      const { profile, task, cited, input, supplement, resumedFromWorkspaceLock } = startup;
       if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const snapshot = JSON.stringify({ plan: task.plan, planRevision: task.planRevision || 0, revision: task.revision || 0, progress: task.progress?.at(-1), checkpoint: task.checkpoint, stepOutputs: task.stepOutputs?.map(({ step, label, session, ref, files }: Obj) => ({ step, label: clip(label, 100), session, ref, files: files?.map((file: FileRef) => file.name) })) });
-      const memoryBlock = formatMemoriesForPrompt(memories);
       const isRecurringChild = Boolean(task.scheduleTemplateId);
       const ownerSchedule =
         (!!task.schedule && task.schedule.byOwner !== false && (!task.group || task.group.byOwner)) ||
@@ -9313,9 +9315,12 @@ export class Employee {
           `\n[定时任务上轮交接]（本次为独立全新上下文的第 #${task.runSeq || 1} 次执行，与历次执行共用同一工作目录与磁盘状态文件；可写入 task_brief 记录跨周期结构化状态，切勿写入凭据）\n` +
           clip(JSON.stringify(handoffPayload), 2800);
       }
-      const context = continuing
+      const compactWake = continuing && (resumedFromWorkspaceLock || (task.waitStreak || 0) > 0);
+      const context = compactWake
+        ? `[热心市民任务 ${task.id} · 复查] 沿用原会话，不重放已提交的操作。恢复点：${task.checkpoint || "见原会话"}`
+        : continuing
         ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n原始任务：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
-        : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}${memoryBlock}`;
+        : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}`;
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {

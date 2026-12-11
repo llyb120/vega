@@ -89,7 +89,6 @@ function resultBody(m: Message): { prefix: string; value: Obj } | undefined {
     return;
   }
 }
-const privateTools = new Set(["bash", "bash_poll", "read", "glob", "grep", "write", "edit", "mcp", "polaris", "recall", "search_context"]);
 // Keep partial/uncertain outcomes even when the full result is archived before projection.
 function receiptFields(value: Obj | undefined) {
   const fields: Obj = {};
@@ -122,44 +121,11 @@ function receiptFields(value: Obj | undefined) {
   }
   return fields;
 }
-/** Only the request view changes. Shared instructions, conclusions, plan and switch receipts stay verbatim. */
-export function sceneHistory(rows: Message[], scene?: string): Message[] {
-  const foreign = new Set<string>();
-  return rows.map(row => {
-    if (row.role === "tool") {
-      if (!foreign.delete(row.callId!)) return row;
-      const text = row.text || "";
-      if (!row.images?.length && text.length <= 480) return row;
-      const parsed = resultBody(row)?.value;
-      const receipt = receiptFields(parsed);
-      for (const k of ["tab", "tabTag", "documentPath", "archivePath"]) if (typeof parsed?.[k] === "string") receipt[k] = parsed[k];
-      const parsedImages = Array.isArray(parsed?.images) ? parsed.images : [];
-      const files = (parsedImages.length ? parsedImages : row.images || [])
-        .slice(-8)
-        .map((im: any) => im.url || im.path || im.blobId)
-        .filter(Boolean);
-      return { ...row, images: undefined, text: `[Scene receipt #${row.seq}; original: recall(positions:[${row.seq}]); do not replay] ` +
-        JSON.stringify({ ...receipt, ...(files?.length ? { files } : {}), ...(row.error || !Object.keys(receipt).length ? { excerpt: text.slice(0, 180) } : {}) }) };
-    }
-    foreign.clear();
-    if (!row.calls?.length) return row;
-    const { toolScene, ...m } = row;
-    if (!scene || toolScene === scene) return m;
-    let changed = false;
-    const calls = row.calls.map(c => {
-      // Legacy batches have no provenance: Chrome alone unambiguously identifies its scene.
-      if (!(toolScene ? privateTools.has(c.name) || isBrowserToolName(c.name) || c.name.startsWith("jianlai_") || c.name.startsWith("appuse_") : scene !== "computer" && isBrowserToolName(c.name))) return c;
-      foreign.add(c.id);
-      changed = true;
-      if (JSON.stringify(c.arguments).length <= 320) return c;
-      return { ...c, arguments: { archived: `see original batch #${row.seq}`, ...(typeof c.arguments.path === "string" ? { path: c.arguments.path.slice(0, 240) } : {}) } };
-    });
-    return changed ? { ...m, calls, thinking: undefined, opaque: undefined, signature: undefined } : m;
-  });
-}
 export type HistoryEvictionState = {
   dom: Record<string, number>;
   images: Record<string, number>;
+  other?: number;
+  media?: Record<string, number>;
 };
 
 export type HistoryHysteresisOptions = {
@@ -949,8 +915,6 @@ function projectHysteresis(
     }
   }
 
-  if (advanced) options.hysteresis!.onAdvance?.();
-
   // 5. Apply DOM omission for all items at or below their stream's monotonic DOM watermark.
   const domOmittedIndices = new Set<number>();
   if (domStreams) {
@@ -993,37 +957,50 @@ function projectHysteresis(
       }
     }
 
-    // 7. Preserve standalone mediaReady docs (up to 6 distinct URLs per tab).
+    // Deduplicate forward before applying watermarks: appending a repeat never changes an earlier row.
+    const wm = options.hysteresis!.watermarks;
     if (mediaIndices.length) {
-      const mediaTabs = new Map<string, { paths: Set<string>; mediaUrls: Set<string> }>();
-      for (let k = mediaIndices.length - 1; k >= 0; k--) {
-        const idx = mediaIndices[k];
+      const mediaWm = wm.media ??= {};
+      const mediaTabs = new Map<string, { paths: Set<string>; mediaUrls: Set<string>; unique: { idx: number; seq: number }[] }>();
+      for (const idx of mediaIndices) {
         const m = rows[idx];
         const parsed = resultBody(m);
         const key = `browser:${String(parsed?.value.tabTag ?? parsed?.value.tab ?? "")}`;
         let tab = mediaTabs.get(key);
-        if (!tab) mediaTabs.set(key, (tab = { paths: new Set(), mediaUrls: new Set() }));
+        if (!tab) mediaTabs.set(key, (tab = { paths: new Set(), mediaUrls: new Set(), unique: [] }));
         const mediaUrl = String(parsed?.value.url || "").trim().replace(/#.*$/, "");
-        const allowMedia = !tab.mediaUrls.has(mediaUrl) && tab.mediaUrls.size < 6;
+        const allowMedia = !tab.mediaUrls.has(mediaUrl);
         const keep = m.images!.map((image) => allowMedia && !(image.path && tab.paths.has(image.path)));
         m.images!.forEach((image, j) => {
           if (keep[j] && image.path) tab.paths.add(image.path);
         });
-        if (keep.some(Boolean)) tab.mediaUrls.add(mediaUrl);
+        if (keep.some(Boolean)) {
+          tab.mediaUrls.add(mediaUrl);
+          tab.unique.push({ idx, seq: m.seq ?? idx + 1 });
+        }
         if (!keep.every(Boolean)) rows[idx] = omitRowImages(m, keep, "chrome", parsed);
       }
-    }
-
-    // 8. Trim non-browser/appuse/uiVisual/read tool images only when trimImages is active.
-    if (options.trimImages && otherIndices.length > 2) {
-      for (let k = 0; k < otherIndices.length - 2; k++) {
-        const idx = otherIndices[k];
-        const m = rows[idx];
-        rows[idx] = omitRowImages(m, m.images!.map(() => false), "other", undefined);
+      for (const [key, tab] of mediaTabs) {
+        const active = tab.unique.filter(it => it.seq > (mediaWm[key] ?? 0));
+        if (active.length > (options.trimImages ? 2 : 10)) advanced = advanceStreamWatermark(mediaWm, key, active, options.trimImages ? 2 : 6) || advanced;
+        for (const { idx, seq } of tab.unique) if (seq <= (mediaWm[key] ?? 0)) {
+          const m = rows[idx];
+          rows[idx] = omitRowImages(m, m.images!.map(() => false), "chrome", resultBody(m));
+        }
       }
     }
+    const seqOf = (idx: number) => rows[idx].seq ?? idx + 1;
+    const active = otherIndices.filter(i => seqOf(i) > (wm.other ?? 0));
+    if (active.length > (options.trimImages ? 2 : 6)) {
+      wm.other = seqOf(active[active.length - 3]);
+      advanced = true;
+    }
+    for (const idx of otherIndices) if (seqOf(idx) <= (wm.other ?? 0)) {
+      const m = rows[idx];
+      rows[idx] = omitRowImages(m, m.images!.map(() => false), "other", undefined);
+    }
   }
-
+  if (advanced) options.hysteresis!.onAdvance?.();
   return rows;
 }
 
@@ -1109,18 +1086,20 @@ export function historyImages(
   for (const entries of mediaStreams.values()) {
     const mediaUrls = new Set<string>();
     const paths = new Set<string>();
-    for (let pos = entries.length - 1; pos >= 0; pos--) {
-      const entry = entries[pos];
+    const unique: Entry[] = [];
+    for (const entry of entries) {
       const m = rows[entry.idx];
-      const allowMedia = !mediaUrls.has(entry.mediaUrl!) && mediaUrls.size < 6;
+      const allowMedia = !mediaUrls.has(entry.mediaUrl!);
       m.images!.forEach((image, j) => {
         entry.keep[j] = allowMedia && !(image.path && paths.has(image.path));
       });
       m.images!.forEach((image, j) => {
         if (entry.keep[j] && image.path) paths.add(image.path);
       });
-      if (entry.keep.some(Boolean)) mediaUrls.add(entry.mediaUrl!);
+      if (entry.keep.some(Boolean)) { unique.push(entry); mediaUrls.add(entry.mediaUrl!); }
     }
+    const prune = epochPruneCount(unique.length, tight ? 2 : 6, 5, tight);
+    for (const entry of unique.slice(0, prune)) entry.keep.fill(false);
   }
 
   // Quantized epoch pruning per stream: keeps prefix immutable across turns within an epoch

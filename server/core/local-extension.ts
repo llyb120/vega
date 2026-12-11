@@ -11,7 +11,7 @@ export type ExtensionInstall = { employee: string; employeeId: string; session: 
 export function browserExtensionPrompt(path: string, client?: { name?: string }): string {
   return [
     "【本机客户端请求】用户在本地客户端「连接授权 → 授权 → 浏览器扩展」点了「更新浏览器扩展」：把 Vega Chrome 扩展装进这台电脑（" + (client?.name || "本机客户端") + "）的 Chrome。",
-    "这是已创建的本机任务：请在当前任务用 switch_scene(scene=computer) 进入电脑场景，再用 appuse 操作这台电脑。",
+    "这是已创建的本机任务：请在当前任务直接用 appuse 操作这台 Windows 客户端的原生界面，不委派给浏览器阶段。",
     "",
     "扩展目录（客户端已解压，选「加载已解压的扩展程序」时直接选它）：" + path,
     "",

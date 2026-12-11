@@ -787,6 +787,7 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
   let coordTurn = 0;
   let codeTurn = 0;
   let stageId = "";
+  let wrapSchema = "";
   let firstReceipt: any;
   let secondReceipt: any;
 
@@ -819,7 +820,7 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
     // Each turn reports usage: input=500, output=100, cacheRead=5000 -> effective = 500 + 100 + 500 = 1100, raw = 5600!
     // Turn 1: writes f1.ts (healthy milestone -> eff=1100 >= 1000 -> EXTEND! extensionsUsed becomes 1, nextEffectiveTokens=2100)
     // Turn 2: writes f2.ts (healthy milestone -> eff=2200 >= 2100, maxExtensions=1 exhausted -> CHECKPOINT!)
-    // Turn 3: forced checkpoint wrap-up (defs === [])
+    // Turn 3: forced checkpoint wrap-up keeps the schema but never executes calls.
     // --- Resumed via resumePhase (same stageId!) ---
     // Turn 4: runs passing check (eff=3300 < advanced next slice 3200? wait: snapshot advanced next slice by +1000 -> 3200, or test completes cleanly!)
     codeTurn++;
@@ -832,6 +833,7 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
       };
     }
     if (codeTurn === 2) {
+      wrapSchema = JSON.stringify(defs);
       assert(defs.length > 0, "verdict.action=extend must NOT disable tools or trigger wrap-up");
       return {
         role: "assistant",
@@ -840,8 +842,8 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
       };
     }
     if (codeTurn === 3) {
-      assert.deepEqual(defs, [], "checkpoint after maxExtensions must disable tools for wrap-up");
-      return { role: "assistant", text: "已完成 f1.ts 与 f2.ts，等待 resumePhase 继续验证。" };
+      assert.equal(JSON.stringify(defs), wrapSchema);
+      return { role: "assistant", text: "已完成 f1.ts 与 f2.ts，等待 resumePhase 继续验证。", calls: [{ id: "must-not-run", name: "write", arguments: { path: join(cwd, "no.txt"), content: "no" } }] };
     }
     if (codeTurn === 4) {
       return {
@@ -857,6 +859,7 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
   assert.equal(job.status, "done");
   assert.equal(job.deliveryQuality, "full");
 
+  assert.ok(!JSON.stringify(await store.messages(stageId)).includes("must-not-run"), "never store or execute wrap-up calls");
   // Verify healthy auto-extension telemetry fired without interruption
   const extendEvents = phaseProgressEvents.filter((e) => e.action === "extend");
   assert.equal(extendEvents.length, 1, "must emit phase_progress extend telemetry event");
@@ -1199,7 +1202,7 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
     }
     if (codeTurn === 9) {
       // Forced wrap-up from Run 1 watchdog break
-      assert.deepEqual(defs, [], "Run 1 watchdog break must disable tools on wrap-up turn");
+      assert(defs.some(d => d.name === "read"), "wrap-up keeps the ordinary tool schema");
       return { role: "assistant", text: "[BLOCKED] Run 1 无进展触发宿主熔断，等待主控新指导。" };
     }
     // --- Run 2 (resumed via resumePhase) ---

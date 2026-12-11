@@ -328,7 +328,7 @@ test(
       );
       assert.equal(employeeRecord.session.taskId, "employee-test-task");
       assert.equal(employeeRecord.canWrite, false);
-      for (const action of ["messages", "steer", "stage", "fork", "cancel"]) {
+      for (const action of ["messages", "steer", "fork", "cancel"]) {
         assert.equal(
           (
             await req(
@@ -429,25 +429,8 @@ test(
       assert(
         discovered.models["fixture-vision"].modalities.input.includes("image"),
       );
-      const attempt = await ok(
-          "/providers/login",
-          "POST",
-          { action: "start", source: "devin" },
-          admin,
-        ),
-        callback = new URL(attempt.url).searchParams.get("redirect_uri")!;
-      assert(callback.startsWith(base + "/api/providers/callback/devin"));
-      const rejected = await fetch(callback + "?state=wrong&code=fixture", {
-        headers: { "Sec-Fetch-Site": "cross-site" },
-      });
-      assert.equal(rejected.status, 400);
-      await rejected.text();
-      const accepted = await fetch(
-        callback + "?state=" + attempt.state + "&code=fixture",
-        { headers: { "Sec-Fetch-Site": "cross-site" } },
-      );
-      assert.equal(accepted.status, 200);
-      assert((await accepted.text()).includes("授权已收到"));
+      const retired = await req("/providers/login", "POST", { action: "start", source: "devin" }, admin);
+      assert(retired.r.status >= 400);
       const runner1 = (
         await ok(
           "/users",
@@ -967,9 +950,8 @@ test(
         (await req("/sessions/" + s1.id + "/delete", "POST", {}, v)).r.status,
         403,
       );
-      const stage = await ok("/sessions/" + s1.id + "/stage", "POST", {}, a),
-        fork = await ok("/sessions/" + s1.id + "/fork", "POST", {}, a);
-      assert.equal(stage.ownerId, runner1.id);
+      assert.equal((await req("/sessions/" + s1.id + "/stage", "POST", {}, a)).r.status, 404);
+      const fork = await ok("/sessions/" + s1.id + "/fork", "POST", {}, a);
       assert.equal(fork.ownerId, runner1.id);
       const streamB = await openStream(b),
         streamViewer = await openStream(v);

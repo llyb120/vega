@@ -28,19 +28,44 @@ export type RequestUsage = UsageScope & UsageCounts & {
   usageComplete: boolean; reportedNanos?: number;
 };
 export type UsageSink = (usage: RequestUsage) => Promise<void>;
-const tokens = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+function tokens(...values: unknown[]): number | undefined {
+  let zero: number | undefined;
+  for (const v of values) if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) {
+    if (v > 0) return v;
+    zero = 0;
+  }
+  return zero;
+}
+
+/** SSE usage frames are partial snapshots, not increments. Some gateways zero-fill the tail. */
+export function mergeUsageRaw(target: Obj, incoming: unknown) {
+  for (const [k, v] of Object.entries(object(incoming))) {
+    if (k.endsWith("_details")) {
+      if (v && typeof v === "object" && !Array.isArray(v)) target[k] = mergeUsageRaw(object(target[k]), v);
+    } else if (k === "currency" || k === "is_byok") {
+      if (v != null) target[k] = v;
+    } else if ((k === "cost" ? dollarNanos(v) : tokens(v)) !== undefined && (v !== 0 || !(target[k] > 0))) {
+      target[k] = v;
+    }
+  }
+  return target;
+}
 
 export function usageCounts(api: string, raw: Obj): UsageCounts {
-  const gross = tokens(raw.input ?? raw.input_tokens ?? raw.prompt_tokens), output = tokens(raw.output ?? raw.output_tokens ?? raw.completion_tokens);
-  const details = raw.input_tokens_details ?? raw.prompt_tokens_details;
-  const cacheRead = tokens(raw.cacheRead ?? raw.cache_read_input_tokens ?? details?.cached_tokens ?? raw.prompt_cache_hit_tokens ?? 0);
-  const cacheWrite = tokens(raw.cacheWrite ?? raw.cache_creation_input_tokens ?? details?.cache_write_tokens ?? 0);
-  const hit = (cacheRead ?? 0) + (cacheWrite ?? 0);
-  const input = gross === undefined || cacheRead === undefined || cacheWrite === undefined ? undefined
-    : api === "anthropic-messages" || raw.input !== undefined ? gross : hit <= gross ? gross - hit : undefined;
+  const gross = tokens(raw.input, raw.input_tokens, raw.prompt_tokens), output = tokens(raw.output, raw.output_tokens, raw.completion_tokens);
+  const a = raw.input_tokens_details, b = raw.prompt_tokens_details;
+  const cacheRead = tokens(raw.cacheRead, raw.cache_read_input_tokens, a?.cached_tokens, b?.cached_tokens,
+    raw.prompt_cache_hit_tokens, raw.cached_tokens, raw.cache_read_tokens, raw.cached_content_token_count, raw.cachedContentTokenCount) ?? 0;
+  const cacheWrite = tokens(raw.cacheWrite, raw.cache_creation_input_tokens, a?.cache_write_tokens, b?.cache_write_tokens,
+    a?.cache_creation_input_tokens, b?.cache_creation_input_tokens, raw.cache_creation_tokens) ?? 0;
+  const hit = cacheRead + cacheWrite, total = tokens(raw.total_tokens, raw.totalTokens);
+  const anthropicFields = tokens(raw.cache_read_input_tokens, raw.cache_creation_input_tokens, a?.cache_creation_input_tokens, b?.cache_creation_input_tokens) !== undefined;
+  const additive = api === "anthropic-messages" || raw.input !== undefined || (gross !== undefined &&
+    ((output !== undefined && hit > 0 && gross + hit + output === total) || (gross < hit && anthropicFields)));
+  const input = gross === undefined || additive ? gross : hit <= gross ? gross - hit : undefined;
   return { input, output, cacheRead, cacheWrite,
-    total: tokens(raw.total_tokens ?? raw.totalTokens) ?? (input !== undefined && output !== undefined ? input + hit + output : undefined),
-    reasoningTokens: tokens((raw.output_tokens_details ?? raw.completion_tokens_details)?.reasoning_tokens),
+    total: total ?? (input !== undefined && output !== undefined ? tokens(input + hit + output) : undefined),
+    reasoningTokens: tokens(raw.output_tokens_details?.reasoning_tokens, raw.completion_tokens_details?.reasoning_tokens),
   };
 }
 
@@ -78,7 +103,7 @@ export class RequestMeter {
     if (typeof modelId === "string" && /^[\w.:[\]+/-]{1,256}$/.test(modelId)) this.active.modelId = modelId;
     const raw = object(usage);
     if (!Object.keys(raw).length) return;
-    Object.assign(this.active.raw, raw);
+    mergeUsageRaw(this.active.raw, raw);
     this.active.final ||= final;
   }
   completeUsage() { if (this.active) this.active.final = true; }

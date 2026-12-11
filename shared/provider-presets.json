@@ -20,12 +20,6 @@
   {
     "baseURL": "",
     "modelsDev": false,
-    "name": "Devin（本地 API）",
-    "id": "devin"
-  },
-  {
-    "baseURL": "",
-    "modelsDev": false,
     "name": "CodeBuddy / WorkBuddy",
     "id": "codebuddy"
   },

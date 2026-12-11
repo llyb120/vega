@@ -27,9 +27,10 @@ async function fixture(t: import("node:test").TestContext, respond: (q: any) => 
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp?token=${querySecret}`;
-  const mcp = new MCP({ svc: { url, readOnlyTools, headers: { Authorization: `Bearer ${credential}`, ...(envHeader ? { "x-extra": "prefix-{env:VEGA_TEST_MCP_TOKEN}" } : {}) }, requestTimeoutMs: 1500 } }, process.cwd());
+  const config = { svc: { url, readOnlyTools, headers: { Authorization: `Bearer ${credential}`, ...(envHeader ? { "x-extra": "prefix-{env:VEGA_TEST_MCP_TOKEN}" } : {}) }, requestTimeoutMs: 1500 } };
+  const mcp = new MCP(config, process.cwd(), undefined, undefined, "employee-a");
   t.after(async () => { await mcp.close(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); });
-  return { mcp, requests };
+  return { mcp, requests, config };
 }
 
 test("MCP retries a transient first discovery only once and returns safe diagnostics", async (t) => {
@@ -263,6 +264,22 @@ test("a named MCP server warms once; reviewed reads skip remote preflight until 
   assert.deepEqual(mcp.catalogPreview(true), []);
   await assert.rejects(mcp.execute(call, true), preflightBlocked("definition_changed"));
   assert.equal(requests.filter(q => q.method === "tools/call").length, 2);
+});
+
+test("read-only schemas survive a new connection but are never a cached call grant", async t => {
+  let revision = "a";
+  const {mcp, requests, config} = await fixture(t, q => q.method === "tools/list" ? { tools:[{...tool, description:revision}] } : undefined, false, [tool.name]);
+  await mcp.execute({op:"list",server:"svc"});
+  await mcp.close();
+  const other = new MCP(config, process.cwd(), undefined, undefined, "employee-b");
+  assert.deepEqual(other.catalogPreview(true), []);
+  const same = new MCP(config, process.cwd(), undefined, undefined, "employee-a");
+  t.after(() => same.close());
+  const [row] = same.catalogPreview(true);
+  assert.equal(row.definition.description, "a");
+  revision = "b";
+  await assert.rejects(same.execute({op:"call",server:"svc",tool:tool.name,definitionRef:row.definitionRef}, true), preflightBlocked("definition_changed"));
+  assert.equal(requests.filter(r => r.method === "tools/call").length, 0);
 });
 
 test("MCP tells missing tools apart from stale describe records and changed connections", async (t) => {

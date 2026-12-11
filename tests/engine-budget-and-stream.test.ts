@@ -7,7 +7,6 @@ import {
   Context,
   ACP_NUDGE_CAP_TOKENS,
   ACP_STRONG_NUDGE_CAP_TOKENS,
-  ACP_AUTO_COMPACT_CAP_TOKENS,
   ACP_EMERGENCY_CAP_TOKENS,
   ACP_EMERGENCY_TARGET_CAP_TOKENS,
 } from "../server/core/context";
@@ -88,7 +87,6 @@ test("ACP caps nudge/auto/emergency thresholds on 1M-window models while preserv
     await ctx.configure(200_000, 32_000, 100, "p/small");
     assert.equal(ctx.nudgeAtTokens(), 90_000);
     assert.equal(ctx.strongNudgeAtTokens(), 150_000);
-    assert.equal(ctx.autoCompactAtTokens(), 168_000);
     assert.equal(ctx.emergencyAtTokens(), 167_744);
     assert.equal(ctx.emergencyTargetTokens(), 150_000);
 
@@ -96,14 +94,13 @@ test("ACP caps nudge/auto/emergency thresholds on 1M-window models while preserv
     await ctx.configure(1_050_000, 128_000, 100, "p/gpt-6.2-sol");
     assert.equal(ctx.nudgeAtTokens(), ACP_NUDGE_CAP_TOKENS);
     assert.equal(ctx.strongNudgeAtTokens(), ACP_STRONG_NUDGE_CAP_TOKENS);
-    assert.equal(ctx.autoCompactAtTokens(), ACP_AUTO_COMPACT_CAP_TOKENS);
     assert.equal(ctx.emergencyAtTokens(), ACP_EMERGENCY_CAP_TOKENS);
     assert.equal(ctx.emergencyTargetTokens(), ACP_EMERGENCY_TARGET_CAP_TOKENS);
     assert.equal((await ctx.budgetReport()).triggerTokens, ACP_EMERGENCY_CAP_TOKENS);
 
     const autoCtx = await Context.open(store, session.id, "auto");
     await autoCtx.configure(1_050_000, 128_000, 100, "p/gpt-6.2-sol");
-    assert.equal((await autoCtx.budgetReport()).triggerTokens, ACP_AUTO_COMPACT_CAP_TOKENS);
+    assert.equal((await autoCtx.budgetReport()).triggerTokens, ACP_EMERGENCY_CAP_TOKENS);
 
     // Populate ~190k tokens on a 1,050,000-window session -> nudge() must fire (not wait until 472.5k).
     await store.append(session.id, { role: "user", text: "audit styles" });
@@ -748,7 +745,7 @@ test("Engine phase watchdog token checkpoint cleanly wraps up with structured pa
   };
 
   await engine.run(parent.id, { role: "user", text: "start refactor" });
-  assert.equal(wrapUpToolsCount, 0, "checkpoint wrap-up turn must disable tools");
+  assert(wrapUpToolsCount > 0, "checkpoint wrap-up retains the frozen tool schema; the host rejects calls on that turn");
   const parentMsgs = await store.messages(parent.id);
   const receiptMsg = parentMsgs.find((m) => m.role === "tool" && m.callId === "p-ckpt");
   assert.ok(receiptMsg);

@@ -82,6 +82,7 @@ export class Fire {
       };
     root.readOnly = false;
     root.fireRoot = root.id;
+    root.promptCacheKey = `fire:${root.id}`;
     root.fireRole = "work";
     root.title = "[Fire] 目标 · " + [...goal].slice(0, 28).join("");
     await this.store.saveSession(root);
@@ -166,6 +167,7 @@ export class Fire {
                   model: root.model,
                   title: `[Fire] ${s.role === "judge" ? "判断" : "阶段"} ${s.attempt}`,
                   fireRoot: s.root,
+                  promptCacheKey: `fire:${s.root}`,
                   fireRole: s.role,
                   readOnly: false,
                 });

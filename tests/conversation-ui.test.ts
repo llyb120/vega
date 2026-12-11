@@ -5,10 +5,21 @@ import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { computed, nextTick, reactive, ref, shallowRef, watch } from "vue";
 import { createChatHistory, mergeMessages } from "../web/src/chat-history.js";
-import { employeeChatMessages, continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor, cleanTaskTitle, taskDisplayTitle } from "../web/src/conversation.js";
+import { turnStats, formatTokens, formatDuration, employeeChatMessages, continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor, cleanTaskTitle, taskDisplayTitle } from "../web/src/conversation.js";
 import { attachmentPayload, clearAttachments, isImage, useAttachmentInput } from "../web/src/attachments.js";
 import { createOutboxStore, useOutbox } from "../web/src/use-outbox.js";
 import { useStickBottom } from "../web/src/use-stick-bottom.js";
+
+test("TurnProcess tooltip displays net input and each cache bucket exactly once", () => {
+  const src = readFileSync("web/src/TurnProcess.vue", "utf8");
+  const stats = turnStats([{ usage: { input: 50, output: 4, cacheRead: 8000, cacheWrite: 100 } }, { usage: { input: 5, output: 3, totalTokens: 8 } }]);
+  assert.equal(stats.totalTokens, 8162);
+  const title = vm.runInNewContext(src.slice(src.indexOf("const stats ="), src.indexOf("</script>")) + "\ntokenTitle.value", {
+    computed, turnStats: () => stats, props: {}, formatTokens, formatDuration,
+  });
+  assert.match(src, /:title="tokenTitle"/);
+  assert.equal(title, "输入 55 / 输出 7 / 缓存输入 8.0k / 缓存写入 100 tokens");
+});
 
 const chat = readFileSync("web/src/EmployeeChat.vue", "utf8");
 const between = (start: string, end: string) => {

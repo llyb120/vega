@@ -99,7 +99,7 @@ const previewSpec = (description: string) => obj({
   entry: str("可选：入口 HTML 相对路径，默认 index.html", { minLength: 1, maxLength: 256 }),
   title: str("可选：预览卡片显示标题，1–120 字", { minLength: 1, maxLength: 120 }),
 }, ["dir"], description);
-const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。新主任务实际总是先用轻量模型判断，真正编码时在原会话用 switch_scene 升级", { enum: ["lightweight", "coding", "轻量化", "编码"] });
+const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。新主任务实际总是先用轻量模型判断，真正编码时委派 code_agent", { enum: ["lightweight", "coding", "轻量化", "编码"] });
 const vaultUrl = str("可选：当前页面或服务地址，辅助核对使用条件；通常自动参考当前浏览器观察", { minLength: 1, maxLength: 2048 });
 
 /** Branches of a request union, filtered to the commands visible in this context. */
@@ -161,7 +161,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       },
       ["taskId"]));
   }
-  if (!(task && ctx.recurringSpawn)) {
+  {
     const createProps: Record<string, any> = {
       instructions: instructions("任务目标、范围、明确约束和可感知的交付效果，保留用户原话；不写工具名/动作名，也不擅自预设未要求的底层实现或自起服务方案"),
       title: str("可选：简短明确的任务标题（1–80 字），例如「PC&Console 指标筛选埋点 (#1120427644140165979)」，便于任务列表和 # 引用快速区分；省略时自动从指令提取", { minLength: 1, maxLength: 80 }),
@@ -170,28 +170,19 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       relation: str("可选：与 parentTaskId 的关系：follow_up 基于已完成交付继续、retry 重做（自动挂到其父节点下作兄弟分支）、fork 分叉探索；省略时按来源状态自动推断", { enum: ["follow_up", "retry", "fork"] }),
       branchLabel: str("可选：分支短标签（1–80 字），如“改用方案B”“取消后重做”", { minLength: 1, maxLength: 80 }),
       dedupeKey: str(
-        ctx.recurringRun
-          ? "必填：业务唯一标识，≤200 字（如 issue:123 / tapd:需求ID）；周期定时子任务派发独立任务必须提供 dedupeKey 去重，避免每轮重复建单"
-          : "业务唯一标识，≤200 字；同 key 已有活跃任务时不新建，已有已结束任务且未传 parentTaskId 时也不新建。传 parentTaskId 建链时可沿用原 key，仅全新重做已完成的事时用新 key",
+        "业务唯一标识，≤200 字；同 key 已有活跃任务时不新建，已有已结束任务且未传 parentTaskId 时也不新建。传 parentTaskId 建链时可沿用原 key，仅全新重做已完成的事时用新 key",
         { minLength: 1, maxLength: 200 },
       ),
-      ...(!ctx.recurringRun ? { runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始") } : {}),
+      runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
     };
     out.push(tool("employee_task_create",
-      "给当前热心市民派一条新的独立任务，默认立即排队；给 runAt 或 delayMinutes（二选一）则到时再做；完成后自动收尾。全新的独立需求沟通会话可直接调用，不必先 employee_status；若疑似在追问前序已完成任务的结果、原因、细节或要求基于已有产物做总结/改写/提炼，先用 employee_task_inspect 只读核对原结果，能直接回答则不要调用本工具。派单同一条回复用人话说你在做什么并调用本工具，勿说「已派单/已安排」、勿复述。instructions 写用户目标、范围、明确约束和可感知的交付效果，执行任务的会话会自己选择实现方式与工具；不要照抄历史任务或旧记录里的工具名、动作名（执行端工具会变），也不要替用户擅自预设未要求的底层实现或运维方案（例如未指定外部目标主机/平台时，不要把自起本地端口服务、常驻进程或启停脚本写进要求——平台已内置报告导出、文件快照下载和纯前端静态网页预览托管），需要提到操作时写要达成的效果。已完成（done）、已取消（cancelled）和已封存（sealed）的任务不可原地重启或 resume；仅当确需基于已完成交付物继续修改、补充执行、重新采集未覆盖的新现场数据或延伸新产物，或对已取消/失败/停止/取消后封存的任务开分支重做时，才传 parentTaskId 和 relation（follow_up 后续 / retry 重做 / fork 分叉）纳入同一任务链（原封存节点保持只读不动，系统自动挂到未封存前置节点下），不要脱离任务链建孤立任务。dedupeKey 填业务唯一标识（如 tapd:需求ID），同 key 有进行中任务时不新建；仅存在已结束任务且未传 parentTaskId 时不新建并返回原任务，派单前不必先查重。要对查到的每一项各走一遍流程时，每项各建一条并用 dedupeKey 去重。用户明确说出的重复周期由系统记在定时模板上，每次到点自动创建独立子任务执行，不要为定时手工重复建单" +
-        (ctx.recurringRun
-          ? "；本任务属于周期定时执行，派发跟进独立任务必须提供业务唯一 dedupeKey 且不支持延时参数（runAt/delayMinutes），请勿借新建延时任务模拟轮询；本任务自己的步骤写进 task_progress，不要拆成新任务。"
-          : task
-            ? "；本任务自己的步骤写进 task_progress，不要拆成新任务。"
-            : ctx.group
-              ? "。群聊里只给按群公告归你的工作派单。其他热心市民负责的工作不要派单，直接在回复里 @ 对应成员。"
-              : "。"),
-      createProps,
-      ctx.recurringRun ? ["instructions", "dedupeKey"] : ["instructions"]));
+      "给当前热心市民派独立任务。instructions 写目标、授权边界和交付效果，不要照抄历史任务或旧记录里的工具名、动作名；平台已内置报告导出、文件下载与静态预览，不要把自起本地端口服务写成交付要求。追问已有结果先 employee_task_inspect，不另派单。已完成或封存任务不 resume；后续执行传 parentTaskId 和 relation 建链。dedupeKey 标识业务，派单前不必先查重。用户指定的重复周期由定时模板管理，不手动重复建单" +
+        (task ? "；本任务自己的步骤写进 task_progress，不要拆成新任务。" : "。"),
+      createProps, ["instructions"]));
   }
   if (!task) {
-    const allowed = ctx.kind === "chat" ? (ctx.member ? ["resume", "answer", "stop"] : TASK_COMMANDS) : ["update", "set_instructions", "set_profile", "reschedule", "cancel"];
+    const allowed = ctx.kind === "chat" ? TASK_COMMANDS : ["update", "set_instructions", "set_profile", "reschedule", "cancel"];
     out.push(tool("employee_task_manage",
       "管理一条指定任务（taskId），request.command 选一种：" + commands(allowed, [
         ["update", "一次改多项：instructions、title、chainTitle、profile、runAt 或 delayMinutes 中至少给一项，一起生效（任一项不合法则全部不改；内容和场景只能改尚未开始的任务；仅改 chainTitle 可整体统一任意任务链的需求名称；周期定时模板请勿用 update/reschedule 改周期或内容，修改周期请在「日程表」编辑，补充长期说明用 resume）"],
@@ -216,7 +207,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   }
   if (task) {
     out.push(tool("task_progress",
-      "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。简单一步任务可不建计划直接交付；多步骤或复杂任务用 plan 追踪，推进时保持已有步骤 content 不变、只改 status，真实验证成功才标 completed，受阻标 blocked，不把 task_complete 列入计划。若用户指令或工作原则要求先等待外部回复或先经用户确认再实施，将门禁步骤单独建项并标 gate（external_wait / user_confirm），下游步骤用 dependsOn 声明 1-based 前置序号。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
+      "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。完整替换当前任务计划；推进时保留步骤原文、只更新状态。明确的外部等待或确认用 gate 和 dependsOn 建模。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
       { message: str("当前进度，1–400 字", { minLength: 1, maxLength: 400 }),
         title: str("可选：简短明确的任务标题（1–80 字），如在读取需求单/文档真实标题后补充或更新，方便任务列表与 # 引用区分", { minLength: 1, maxLength: 80 }),
         chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」；执行任一任务链节点时均可整体调整并同步到该链全部节点，便于地图全览展示", { minLength: 1, maxLength: 80 }),
@@ -235,11 +226,9 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           preview: previewSpec("可选：阶段性的纯前端静态网页产物目录（含入口 HTML 与相对路径静态资源），系统快照托管为鉴权沙盒预览地址供已登录用户新窗口打开；仅作中间产物，最终主交付须在 task_complete.preview 提交，勿用无登录态浏览器猜测域名访问"),
         }, ["step"], `${STEP_OUTPUT_RULE} 明确填写 text、paths、preview 或正文 ref；系统单独展示并允许导出/下载/预览。已交付的产物不重复发送，已有最终报告覆盖的内容除非明确要求单独导出，否则省略。每任务最多 50 条。草稿、未执行或未验证项须如实说明。`) },
       ["message"]));
-    if (!ctx.recurringRun && !ctx.recurringSpawn) {
-      out.push(tool("task_reschedule",
+    out.push(tool("task_reschedule",
         "把当前任务整体改到以后再继续（例如用户要求晚点或明天再处理、要等的时间点还没到）：runAt 或 delayMinutes 二选一。任务转为延后并立即结束本轮，到时在原会话续做。只改本任务自己（仅用于普通任务或一次性定时任务，不改动模板周期）；在等已提交的外部作业结果、需要记下恢复点时用 task_wait。",
         { runAt: beijing("续做时间"), delayMinutes: delayMinutes("多久后续做") }));
-    }
     out.push(tool("task_request_approval",
       "请用户审批一项需要先确认、尚未授权或超出授权范围的不可逆或高危操作（支付、删除、未授权的对外发送、生产发布、强推/分支基线重置/删分支等高危 Git 操作、提交审批等）：request 写清是什么操作；若由运行时安全拦截（如 git_approval_required）返回了 actionId，务必一并传入 actionId 精确绑定该操作。任务挂起并立即结束本轮；批准后在原会话继续获批事项；若绑定了 actionId 被驳回，仅拒绝该高危操作并恢复原任务（改用安全替代方案，不取消整条任务），普通任务级审批被驳回则任务取消。常规开发分支的提交和普通推送，以及当前工作原则或归属用户任务/定时说明中已明确长期授权且免确认的指定发送/推送不需要审批（但常规授权绝不涵盖强推、改写分支历史/基线或删分支），不要反复调用本工具；缺信息用 task_ask_user。必须单独调用。",
       {
@@ -247,7 +236,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         actionId: str("可选：运行时安全拦截（如 git_approval_required）返回的 actionId，用于精确绑定本次待审批的高危操作，1–64 字", { minLength: 1, maxLength: 64 }),
       }, ["request"]));
     out.push(tool("task_ask_user",
-      "向交代人要只有他能提供的信息，或必须他处理的阻碍（短信/邮箱验证码、访问码、2FA/OTP、扫码登录、手动浏览器操作、多选决策或结构化表单等）：question 写清需要什么。滑块/拼图/旋转等视觉验证码先用 browser_act 拖拽，连续失败后再问，不要一上来就让用户代拖。任务挂起并立即结束本轮，回答后在原会话继续。能自己查到的不要问，低风险细节自行决定；要批准操作用 task_request_approval；等待已发出的外部作业或第三方回复用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就改用本工具中断自动退避等待（需同步阶段进展或中间产物时用 task_progress 非阻塞告知；仅当渠道不可达/发送失败、作业报错或被驳回、收到需交代人拍板或补充的新反馈，或已触及用户/工作原则明确约定的截止或升级条件时才调用本工具）。可按场景选填结构化协助字段以提供更好交互：kind（choice/qr_login/browser_action/verification/form/settings）、options（选项与推荐标记）、fields（结构化输入项）、images（二维码或当前页截图，系统也会自动补全）、browser（tabTag/url/title 以便一键跳到标签页）、quickActions（快捷回复按钮）、externalUrl 或 settingsRoute。必须单独调用。",
+      "遇到必须由用户提供的信息或处理的阻碍时提问并挂起，例如 OTP、扫码或决策。审批用 task_request_approval；等已提交作业或澄清用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就中断等待。可附选项、表单、截图或设置入口。必须单独调用。",
       {
         question: str("要对方补充或处理的内容，1–8000 字", { minLength: 1, maxLength: 8000 }),
         kind: str("可选：协助类型，默认 general", { enum: [...ASSIST_KINDS] }),
@@ -322,16 +311,14 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         settingsLabel: str("可选：设置跳转按钮文案，1–80 字", { minLength: 1, maxLength: 80 }),
       }, ["question"]));
     out.push(tool("task_wait",
-      "已提交的外部作业（构建、发布、导出等）或已发出的澄清/审批/协作请求需要等待结果时挂起当前任务：checkpoint 写作业编号或请求链接、已做的操作与回执、当前状态与检查方式（不含凭据；除非用户或工作原则明确约定了超时/截止升级条件，否则不要自行在 checkpoint 编造“复查 N 次或等待短时间无回复即升级问用户”等提前打断规则）。常规等待请省略时间参数，系统自动按阶梯退避定时复查（1→5→10→15→30→60 分钟，上限 60 分钟；连续无结果逐步拉长，取得进展或人工介入后重置；即使传入 delayMinutes 也会按系统退避阶梯执行）；仅在明确约定具体未来时间点（如业务截止时间或对方约定时间）时传 resumeAt（与 delayMinutes 最多填一个）。立即结束本轮并释放执行名额，到时在原会话续做，只检查原作业或回复，同一请求不要重发；复查仍无回复或外部作业仍在进行中属于正常等待态，应直接继续调用本工具沿退避阶梯自动复查，有部分回复先判断可独立继续的工作；若需向用户同步阶段性进展或中间产物，用 task_progress(tellUser=true 或 stepOutput) 非阻塞告知后继续等待。按渠道或接口规范（含对应的对象/通知参数）提交成功并拿到回执或读回已落库，即视为已发出，应直接用本工具休眠等待定时复查，不得仅因回执未返回“对方已收到提醒/已读”等下游送达证明，或复查数次尚无回复/作业仍在运行，就改调 task_ask_user 中断自动等待；仅当发送报错、提交结果不明或已有明确证据表明该渠道无法触达/无法触发真实提醒，或出现作业失败/被驳回、收到需交代人决策或补充的新反馈、已触及用户/工作原则明确约定的截止或升级条件时，才交由用户处理。有新疑点可发新一轮澄清并保存新回执。定时重复任务若本轮无新告警/无需交付且无需等外部异步结果，直接结束本轮即可（系统自动按周期安排下次触发），切勿调用本工具等待下一周期。" +
-        (ctx.recurringRun || ctx.recurringSpawn
-          ? "在周期定时执行中，task_wait 仅限等待已提交的外部异步作业或澄清回复，受单轮退避阶梯、最大等待次数与本周期截止时间约束（触及下次触发点时会自动交接给下轮执行），绝不影响模板触发周期。必须单独调用。"
-          : "普通任务不限自动退避复查次数（达到 60 分钟上限后持续每 60 分钟复查）；没有外部结果、只是把本任务改到以后做用 task_reschedule。必须单独调用。"),
-      { checkpoint: str("恢复点，1–8000 字", { minLength: 1, maxLength: 8000 }), resumeAt: beijing("可选：明确约定的北京时间；常规等待请省略以使用系统退避"), delayMinutes: int("可选/兼容参数：省略或传入均由系统按 1→5→10→15→30→60 分钟退避安排", { minimum: 1, maximum: 10080 }), forStep: int("可选：对应的计划步骤序号（1-based，须指向 gate=\"external_wait\" 步骤）；省略且仅有一个活跃 external_wait 门禁时自动绑定", { minimum: 1, maximum: 50 }) },
+      "已提交的外部作业（构建、发布、导出等）或已发出的澄清/审批/协作请求需要等待结果时挂起当前任务：checkpoint 写作业编号或请求链接、已做的操作与回执、当前状态与检查方式（不含凭据；除非用户或工作原则明确约定了超时/截止升级条件，否则不要自行在 checkpoint 编造“复查 N 次或等待短时间无回复即升级问用户”等提前打断规则）。常规等待请省略时间参数，系统自动按阶梯退避定时复查（1→3→4→10→15→30→60 分钟，上限 60 分钟；连续无结果逐步拉长，取得进展或人工介入后重置；即使传入 delayMinutes 也会按系统退避阶梯执行）；仅在明确约定具体未来时间点（如业务截止时间或对方约定时间）时传 resumeAt（与 delayMinutes 最多填一个）。立即结束本轮并释放执行名额，到时在原会话续做，只检查原作业或回复，同一请求不要重发；复查仍无回复或外部作业仍在进行中属于正常等待态，应直接继续调用本工具沿退避阶梯自动复查，有部分回复先判断可独立继续的工作；若需向用户同步阶段性进展或中间产物，用 task_progress(tellUser=true 或 stepOutput) 非阻塞告知后继续等待。按渠道或接口规范（含对应的对象/通知参数）提交成功并拿到回执或读回已落库，即视为已发出，应直接用本工具休眠等待定时复查，不得仅因回执未返回“对方已收到提醒/已读”等下游送达证明，或复查数次尚无回复/作业仍在运行，就改调 task_ask_user 中断自动等待；仅当发送报错、提交结果不明或已有明确证据表明该渠道无法触达/无法触发真实提醒，或出现作业失败/被驳回、收到需交代人决策或补充的新反馈、已触及用户/工作原则明确约定的截止或升级条件时，才交由用户处理。有新疑点可发新一轮澄清并保存新回执。定时重复任务若本轮无新告警/无需交付且无需等外部异步结果，直接结束本轮即可（系统自动按周期安排下次触发），切勿调用本工具等待下一周期。" +
+        "普通任务不限自动退避复查次数（达到 60 分钟上限后持续每 60 分钟复查）；没有外部结果、只是把本任务改到以后做用 task_reschedule。必须单独调用。",
+      { checkpoint: str("恢复点，1–8000 字", { minLength: 1, maxLength: 8000 }), resumeAt: beijing("可选：明确约定的北京时间；常规等待请省略以使用系统退避"), delayMinutes: int("可选/兼容参数：省略或传入均由系统按 1→3→4→10→15→30→60 分钟退避安排", { minimum: 1, maximum: 10080 }), forStep: int("可选：对应的计划步骤序号（1-based，须指向 gate=\"external_wait\" 步骤）；省略且仅有一个活跃 external_wait 门禁时自动绑定", { minimum: 1, maximum: 50 }) },
       ["checkpoint"]));
     if (!ctx.computer) {
-      // Browser work uses same-session switch_scene(scene=computer); isolated task_relay_computer is retired.
+      // Browser work uses browser_agent; isolated task_relay_computer is retired.
       out.push(tool("task_complete",
-        "交付并结束当前任务：未建计划的简单一步任务可直接凭真实 evidence 交付；已建计划或有补充/恢复的任务须全部步骤 completed 或 cancelled 且对应最新要求（in_progress 不能自动收尾）。可单独调用，或跟在 task_progress / memory_propose 后同拍按序收尾（不可与执行工具混批），正文可直接写在同一回复里。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 写核心结论/限制（建议 100–150 字，上限 400）；若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
+        "交付并结束当前任务。简单任务直接带 evidence；多步任务先核验计划与最新要求。仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 写核心结论/限制（建议 100–150 字，上限 400）；若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
         { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
           outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps。每项必须二选一填写 changedStep 或 requirement（不可都省、不可同填）；若本拍刚改计划且未知 changedSteps 序号，先等 task_progress 返回或直接填 requirement 原文。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({
             requirement: str("一项用户要求、工作原则或 changedSteps 原文（与 changedStep 二选一，不可都省、不可同填）", { minLength: 1, maxLength: 500 }),
@@ -348,7 +335,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           preview: previewSpec("纯前端静态网页/应用产物目录（含入口 HTML 与相对路径资源）：系统快照托管为鉴权沙盒预览并在聊天与任务详情提供「新窗口打开」。未指定外部目标主机/平台时，直接用此字段交付或发布静态网页，勿在执行环境自起常驻服务替代") }));
     }
   }
-  if (!ctx.member) {
+  {
     out.push(tool("memory_search",
       "检索当前热心市民的长期记忆（按相关度，默认最多 12 条）。写入或改动前先检索；status 过滤：all（默认）、active、draft、conflict、archived、pending（= draft + conflict）。",
       { query: str("检索词；省略按相关度列出", { maxLength: 2000 }),
@@ -428,6 +415,8 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
   const chrome = (args: Obj): Internal => ({ tool: "chrome", args });
   const employee = (args: Obj, target?: Internal["target"]): Internal => ({ tool: "employee", args, ...(target ? { target } : {}) });
   const defined = (o: Obj) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+  if (ctx.member && (name.startsWith("memory_") || (name === "employee_task_manage" && !["resume", "answer", "stop"].includes(a.request?.command))))
+    throw new ArgumentError("本轮非归属用户只能派单、查询、补充、续做和停止任务；长期记忆仅归属用户可用");
   if (BROWSER_TOOLS.has(name)) {
     return chrome({ operation: name, ...a });
   }

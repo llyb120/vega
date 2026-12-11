@@ -51,8 +51,8 @@ function makeBmp24(width: number, height: number, r: number, g: number, b: numbe
   return buf;
 }
 
-async function makeFixture() {
-  const store = await Store.open(":memory:");
+async function makeFixture(db = ":memory:") {
+  const store = await Store.open(db);
   const engine = await Engine.create(
     store,
     new Catalog(store, new Subscriptions(store, "")),
@@ -266,8 +266,11 @@ test("storeAttachments repairs truncated PNG, transcodes BMP, and rejects invali
   }
 });
 
-test("Engine recovers from HTTP 400 unsupported image by repairing historical truncated blob and caching across turns", async () => {
-  const { store, engine, close } = await makeFixture();
+test("Engine repairs the historical image once across a SQLite close/reopen and a fresh Engine", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-image-restart-"));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const db = join(dir, "fixture.sqlite");
+  let { store, engine, close } = await makeFixture(db);
   try {
     const session = await store.newSession({ scene: "lightweight" });
     const validPng = await sharp({
@@ -324,7 +327,16 @@ test("Engine recovers from HTTP 400 unsupported image by repairing historical tr
     await assert.rejects(sharp(seenImageBytes[0], { failOn: "truncated" }).stats());
     await sharp(seenImageBytes[1], { failOn: "truncated" }).stats();
 
-    // Subsequent turn reuses the cached repaired image immediately without hitting HTTP 400 again.
+    const repairs = (await store.object<any>("context-state", session.id)).sanitizedImages;
+    assert.equal(Object.keys(repairs).length, 1);
+    const [repair] = Object.values(repairs) as any[];
+    assert.deepEqual(Object.keys(repair).sort(), ["blobId", "mime"]);
+    assert.notEqual(repair.blobId, badBlobId);
+    const chat = engine.providers.chat;
+    await close();
+    ({ store, engine, close } = await makeFixture(db));
+    engine.providers.chat = chat;
+    // Persisted references, not the RAM copy, must prevent another 400.
     await engine.run(session.id, { role: "user", text: "Next step" });
     const reply2 = (await store.messages(session.id)).findLast((m) => m.role === "assistant");
     assert.equal(reply2?.text, "ok-3");
@@ -364,6 +376,11 @@ test("Engine Stage-2 HTTP 400 invalid-image recovery strips images when upstream
     assert.equal(reply?.text, "recovered-without-images");
     // Attempt 1: original image; Attempt 2 (Stage 1): sRGB re-encoded image; Attempt 3 (Stage 2): image stripped.
     assert.deepEqual(imageCounts, [1, 1, 0]);
+    const state = await store.object<any>("context-state", session.id);
+    assert.deepEqual(Object.values(state.sanitizedImages), [{ dropped: true }]);
+    engine.providers.reset(session.id);
+    await engine.run(session.id, {role: "user", text: "Continue"});
+    assert.deepEqual(imageCounts, [1, 1, 0, 0]);
   } finally {
     await close();
   }

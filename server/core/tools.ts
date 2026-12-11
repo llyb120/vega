@@ -94,7 +94,7 @@ import { AttachmentFiles, ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, 
 import { extForMime } from "./files";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
-import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
+import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
   UI_POLISH_READONLY_TOOLS,
   UI_POLISH_READONLY_TOOL_DEFINITIONS,
@@ -122,7 +122,7 @@ import {
   templateBriefKey,
   upsertTaskBriefNote,
 } from "./phase-context";
-import { externalCoding, sceneAvailable, sceneModels, maskedConfig, mergeSecrets, resolveContextMode } from "./config";
+import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { redactMessageForViewer } from "./user-config";
 import { omitPlaceholders } from "./tool-args";
@@ -424,6 +424,7 @@ export type Outcome = {
   background?: BackgroundResult;
   cliActivity?: Message["cliActivity"];
   secret?: string;
+  privateResultRef?: string;
   task?: NonNullable<Message["tasks"]>[number];
 };
 const schema = (
@@ -510,10 +511,27 @@ export function sessionExposesMcp(session: Pick<Session, "employeeId" | "taskId"
 export class Tools {
 
   mcpPrompt = "";
+  private listedMcpRefs?: Map<string, string>;
+  catalogForView(rows: Message[]) {
+    this.listedMcpRefs = undefined;
+    if (!this.mcpPrompt) return this.mcpPrompt;
+    const batch = rows.findLast(m => m.role === "assistant");
+    if (!batch?.calls?.some(c => c.name === "mcp" && c.arguments?.op === "list")) return this.mcpPrompt;
+    for (let i = rows.length - 1; i >= 0 && rows[i].role === "tool"; --i) {
+      const row = rows[i], call = batch.calls.find(c => c.id === row.callId && c.name === "mcp" && c.arguments?.op === "list");
+      if (!call || row.error || row.name !== "mcp") continue;
+      try {
+        const parsed = JSON.parse((row.text || "").replace(/^\[m\d+\]\s*/, ""));
+        for (const t of Array.isArray(parsed.tools) ? parsed.tools : []) if (t.definition && typeof t.definitionRef === "string") {
+          (this.listedMcpRefs ??= new Map()).set(JSON.stringify([call.arguments.server, t.name]), t.definitionRef);
+        }
+      } catch { /* Archived or clipped receipts do not replace discovery. */ }
+    }
+    return this.listedMcpRefs ? undefined : this.mcpPrompt;
+  }
   private offeredMcpRefs = new Map<string, string>();
   private defsCache?: { key: string; defs: readonly Tool[] };
   private _mcp?: MCP;
-  setupAccess?: "provider";
   yieldBackground = false;
   actorId?: string;
   batchCalls?: Call[];
@@ -530,8 +548,6 @@ export class Tools {
   private localSsh?: Promise<string>;
   /** Short-TTL `git ls-remote` cache for Git sync preflight (invalidated on fetch/push/branch ops). */
   private gitRemoteCache = new Map<string, GitPreflightCacheEntry>();
-  sceneStack: string[] = [];
-  specialist?: PhaseRole;
   get mcp(): MCP {
     return this._mcp!;
   }
@@ -549,14 +565,13 @@ export class Tools {
     this.defsCache = undefined;
   }
   private get activePhaseRole() {
-    return this.session.phaseRole || this.specialist;
+    return this.session.phaseRole;
   }
   public get offersPhaseTools(): boolean {
     return (this.session.scene || "lightweight") === "lightweight"
       && !this.activePhaseRole
       && !this.session.relayComputer
-      && !(this.session.employeeId && !this.session.taskId)
-      && !this.session.sceneStack?.length;
+      && !(this.session.employeeId && !this.session.taskId);
   }
   static async create(engine: Engine, session: Session, config: Config, signal: AbortSignal, emit: (type: string, data: any) => void) {
     const context = await Context.open(engine.store, session.id, resolveContextMode(config), session.scene);
@@ -765,21 +780,26 @@ export class Tools {
     return last?.group && !last.group.byOwner ? last.group.from : undefined;
   }
   /** Which employee/vault tools and branches this session may see; mirrors the runtime permission checks. */
-  async toolContext(): Promise<ToolContext> {
+  async toolContext(strict = false): Promise<ToolContext> {
     if (!this.session.employeeId && !this.session.taskId) return { kind: "normal" };
-    if (!this.session.taskId) return { kind: "chat", member: !!await this.guestRequest(), group: !!this.session.groupId };
-    const guestTask = Boolean(await this.guestRequest());
+    if (!this.session.taskId) {
+      const source = this.session.groupId && await this.engine.store.lastMessage(this.session.id, "user");
+      return { kind: "chat", member: !!this.session.groupId && (!source || source.group?.byOwner !== true), group: !!this.session.groupId };
+    }
+    let guestTask = false;
     let recurringRun = false;
     let recurringSpawn = false;
     if (this.session.employeeId && typeof this.engine.employeeFor === "function") {
       try {
         const employee = await this.engine.employeeFor(this.session);
         const currentTask = await employee.findTask(this.session.taskId);
+        if (strict) assert(currentTask, "Task permission context unavailable");
         if (currentTask) {
+          guestTask = !!currentTask.group && !currentTask.group.byOwner;
           recurringRun = Boolean(currentTask.scheduleTemplateId || currentTask.schedule?.repeat);
           recurringSpawn = Boolean((currentTask as { spawnedFromScheduleTemplateId?: string }).spawnedFromScheduleTemplateId);
         }
-      } catch {}
+      } catch (e) { if (strict) throw e; }
     }
     return {
       kind: "task",
@@ -826,9 +846,10 @@ export class Tools {
     const polarisState = names.has("polaris") ? await this.polarisStatus(model) : undefined;
     const polarisRule = polarisState === "disabled" ? POLARIS_DISABLED_NOTE : polarisState === "enabled" ? POLARIS_ENABLED_NOTE : "";
     // Isolated phase specialists receive only the rules for their own scoped tools, never coordinator lifecycle boilerplate.
+    const frozen = this.session.frozenPrefixLayout === 1;
     if (this.session.phaseRole) {
-      if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(chromeRules(names));
-      if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
+      if (!frozen && [...names].some((n) => CHROME_TOOLS.has(n))) parts.push(chromeRules(names));
+      if (!frozen && names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
       if (polarisRule) parts.push(polarisRule);
       if (names.has("mcp") && (this.session.employeeId || this.session.taskId)) {
         const mcp = await this.ensureMcp();
@@ -843,9 +864,9 @@ export class Tools {
     }
     if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(chromeRules(names));
     else if (names.has("browser_agent")) parts.push(CHROME_GATE_RULE);
-    if ([...names].some((n) => APPUSE_TOOLS.has(n))) parts.push(APPUSE_RULES);
-    if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
-    if (ctx.kind === "chat") {
+    if ([...names].some((n) => APPUSE_TOOLS.has(n)) && (!frozen || !this.session.frozenSystem?.includes(APPUSE_RULES))) parts.push(APPUSE_RULES);
+    if (names.has("vault_get") && (!frozen || !this.session.frozenSystem?.includes(VAULT_USAGE))) parts.push("[密码本] " + VAULT_USAGE);
+    if (!frozen && ctx.kind === "chat") {
       parts.push("[MCP] 沟通会话不直接调用外部 MCP。用户要求用 MCP 做事时，在派单文本中保留服务名和已授权的操作；任务执行时读取当前热心市民在「技能 / MCP」中保存的配置，不使用「对外 MCP」设置。");
     }
     if (ctx.kind === "task") {
@@ -872,46 +893,50 @@ export class Tools {
       const cli = externalCoding(this.config);
       if (cli) parts.push(`[编码执行器] code_agent 交由 ${cli} CLI。task 写明编码目标、约束、分支与验收条件；不传秘密或全部历史；完成后先核对 evidence，再按需调用 browser_agent 验收，失败不自动重试或改用模型开发。`);
     }
-    if (this.specialist) parts.push(`[${this.specialist}] 只做本次工具委托的阶段，直接回复结果、证据和未完成项即交回。需要另一阶段时报告定位与待办，由轻量主控决定是否调用；不要切换场景或交付整项任务。`);
-    if (names.has("switch_scene")) {
-      const isolatedComputer = !!this.session.taskId && this.session.scene === "computer" && !!this.session.relayComputer;
-      const mainTask = !!this.session.taskId && !isolatedComputer;
-      const allowed = ["lightweight", "coding", "computer"].filter((scene) => {
-        if (scene === this.session.scene || (this.session.scene !== "lightweight" && scene !== "lightweight")) return false;
-        if (!sceneAvailable(this.config, scene) || (scene === "coding" && externalCoding(this.config) && this.session.readOnly)) return false;
-        if (!mainTask && scene === "lightweight") return false;
-        if (!mainTask && this.sceneStack.includes(scene)) return false;
-        if (this.session.readOnly && scene === "computer") return false;
-        return true;
-      });
-      parts.push(allowed.length
-        ? `[场景切换] 当前在「${this.session.scene || "未设置"}」。此刻可切入：${allowed.join("、")}。工具 schema 的 enum 保持不变，能否切入以调用时校验为准。`
-        : `[场景切换] 当前在「${this.session.scene || "未设置"}」，此刻没有可切入的其他已配置场景。工具 schema 的 enum 保持不变。`);
-    }
+    const availability = this.availabilityRule();
+    if (availability) parts.push(availability);
     if (ctx.kind === "normal" && names.has("employee_status")) parts.push(NORMAL_SESSION_EMPLOYEE_RULES);
-    if (ctx.kind === "chat") parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
+    if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
+    if (ctx.recurringSpawn) parts.push("[周期派生任务] 禁止再次派单或 task_reschedule。");
+    else if (ctx.recurringRun) parts.push("[周期执行] task_wait 受最大等待次数与本周期截止时间约束。禁止 task_reschedule；独立派单须有业务 dedupeKey，不能延时。");
     return parts.length ? "\n" + parts.join("\n") : "";
+  }
+  availabilityRule() {
+    const notices: string[] = [];
+    if (this.offersPhaseTools && this.session.phaseToolsFrozen) {
+      const frozen = this.session.phaseToolsFrozen, available = this.availablePhaseTools();
+      const disabled = frozen.filter(n => !available.includes(n)), added = available.filter(n => !frozen.includes(n));
+      if (disabled.length) notices.push(`[阶段配置已变更] 当前不能调用：${disabled.join("、")}。`);
+      if (added.length) notices.push(`[阶段配置已变更] 新会话可用：${added.join("、")}；当前会话不增加工具。`);
+    }
+    if (this.session.appuseFrozen && !(this.session.localAgent && this.session.localPlatform === "windows")) notices.push("[桌面工具] 当前执行端不是 Windows 客户端，不能操作本机桌面。");
+    return notices.join("\n");
+  }
+  private freezeWrite?: Promise<void>;
+  coalesceSessionSave = false;
+  private availablePhaseTools() {
+    return Object.entries({ coding: "code_agent", computer: "browser_agent", ui_polish: "ui_polish_agent" })
+      .filter(([scene]) => sceneAvailable(this.config, scene) && (!this.session.readOnly || (scene === "coding" && !externalCoding(this.config))))
+      .map(([, name]) => name);
   }
   async definitions(_model?: Model): Promise<Tool[]> {
     const isolatedComputer = !!this.session.taskId && this.session.scene === "computer" && !!this.session.relayComputer;
-    const mainTask = !!this.session.taskId && !isolatedComputer;
-    // switch_scene.enum is frozen on first use so mid-session scene, stack, or config changes do not bust the tool-schema cache prefix.
-    // Current availability is described in rules() and enforced when the tool is called.
-    if (this.session.sceneEnumFrozen === undefined) {
-      const allowed = (mainTask ? ["lightweight", "coding", "computer"] : ["coding", "computer"])
-        .filter((scene) => sceneAvailable(this.config, scene));
-      this.session.sceneEnumFrozen = allowed;
+    const bindDesktop = !this.session.appuseFrozen && this.session.localAgent && this.session.localPlatform === "windows" && !this.session.readOnly && !this.activePhaseRole;
+    if (this.session.phaseToolsFrozen === undefined || bindDesktop) {
+      this.session.phaseToolsFrozen ??= this.offersPhaseTools ? this.availablePhaseTools() : [];
+      if (bindDesktop) this.session.appuseFrozen = true;
+      if (!this.coalesceSessionSave) this.freezeWrite = this.engine.store.saveSession(this.session);
     }
-    const ctx = !this.session.readOnly ? await this.toolContext() : undefined;
+    // Concurrent first calls must not overtake the first caller while its freeze is being persisted.
+    if (this.freezeWrite) {
+      const write = this.freezeWrite;
+      await write;
+      if (this.freezeWrite === write) this.freezeWrite = undefined;
+    }
+    const ctx = !this.session.readOnly ? {
+      kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
+    } : undefined; // Wire schemas are stable; executeInner uses the actual caller's ToolContext.
     const offersPhase = this.offersPhaseTools;
-    const phaseAvail = offersPhase
-      ? [
-          sceneAvailable(this.config, "coding"),
-          sceneAvailable(this.config, "computer"),
-          sceneAvailable(this.config, "ui_polish"),
-          this.session.readOnly ? Boolean(externalCoding(this.config)) : false,
-        ]
-      : undefined;
     const cacheKey = JSON.stringify([
       this.activePhaseRole || "",
       !!this.session.readOnly,
@@ -922,8 +947,7 @@ export class Tools {
       !!this.session.localAgent,
       this.session.localPlatform || "",
       offersPhase,
-      phaseAvail,
-      this.session.sceneEnumFrozen,
+      this.session.phaseToolsFrozen, this.session.appuseFrozen,
       ctx,
     ]);
     if (this.defsCache?.key === cacheKey) return this.defsCache.defs as Tool[];
@@ -956,7 +980,7 @@ export class Tools {
       ),
       schema(
         "read",
-        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Employee skills and their bundled scripts/references use `sqlite:skill/<name>` and `sqlite:skill/<name>/<relative-path>` (never guess disk paths under `workspace/bots/.../skills` or `~/skills/<hash>`). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        "Read an absolute file path or server archive. Text: 1-based offset/limit or multiple ranges. Images: pixels, width/height and optional crop. Animated GIF/WebP: contact sheet or 1-based frame + crop. Video: timestamped overview or frames at timestamps / startSec–endSec (maxFrames). .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Employee skills and their bundled scripts/references use `sqlite:skill/<name>` and `sqlite:skill/<name>/<relative-path>` (never guess disk paths under `workspace/bots/.../skills` or `~/skills/<hash>`). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
         {
           path: string,
           offset: positive,
@@ -1138,19 +1162,9 @@ export class Tools {
           },
           ["job_id"],
         ),
-        schema(
-          "switch_scene",
-          "Switch within SAME session/shared history. Call alone. coding for development; computer for Chrome (same session, no new browser session). Employee main tasks may use lightweight/coding/computer and return; other scenes see compact tool receipts, not large tool bodies. Pass verified facts, constraints and evidence refs in message; recall(positions) reads originals. resume only for concrete caller work, not repeating a summary: it survives interruptions, and a plain reply (no tool call) or task_complete in the callee scene returns there automatically. After delivery the session returns to the scene computer was entered from. Do not use task_relay_computer.",
-          {
-            scene: {
-              type: "string",
-              enum: ["lightweight", "coding", "computer"],
-            },
-            message: string,
-            resume: string,
-          },
-          ["scene", "message"],
-        ),
+      );
+    }
+    defs.push(
         schema(
           "compress",
           "Reversibly summarize finished ranges. Current/recent messages and tool pair boundaries are protected; originals remain in SQLite.",
@@ -1180,66 +1194,12 @@ export class Tools {
           ["block"],
         ),
       );
-      defs.push(...employeeTools(ctx!), ...vaultTools(ctx!));
-    }
-    const scenes = this.session.sceneEnumFrozen || [];
-    const switching = defs.find((t) => t.name === "switch_scene");
-    if (switching) {
-      if (!scenes.length) defs.splice(defs.indexOf(switching), 1);
-      else switching.parameters.properties.scene.enum = [...scenes];
-    }
-    if (this.session.readOnly) {
-      const readable = scenes.filter((scene) => scene === "coding" || (mainTask && scene === "lightweight"));
-      if (readable.length)
-        defs.push(
-          schema(
-            "switch_scene",
-            "Select the model needed for the actual work in this same session; all permissions remain read-only.",
-            {
-              scene: { type: "string", enum: readable },
-              message: string,
-              resume: string,
-            },
-            ["scene", "message"],
-          ),
-        );
-    }
-    if (this.session.readOnly) {
-      for (const name of ["compress", "decompress"])
-        if (!defs.some((t) => t.name === name))
-          defs.push(
-            schema(
-              name,
-              name === "compress"
-                ? "Compress finished context ranges without modifying canonical history."
-                : "Restore a compressed context block.",
-              name === "compress"
-                ? {
-                    ranges: {
-                      type: "array",
-                      items: {
-                        type: "object",
-                        properties: {
-                          startRef: string,
-                          endRef: string,
-                          summary: string,
-                          topic: string,
-                        },
-                        required: ["startRef", "endRef", "summary"],
-                      },
-                    },
-                  }
-                : { block: string },
-              [name === "compress" ? "ranges" : "block"],
-            ),
-          );
-    }
+    if (ctx) defs.push(...employeeTools(ctx), ...vaultTools(ctx));
     // 剑来用真实鼠标键盘操作本机桌面：只在 Windows 客户端、可写的会话里列出，不在服务端执行；阶段专家不操作原生桌面。
     // 与 Nova 一样按用途拆成窄工具：窄 schema 才不会被模型随手塞进无关字段（旧单个 appuse 就因此整批退回）。
-    if (this.session.localAgent && this.session.localPlatform === "windows" && !this.session.readOnly && !this.activePhaseRole)
+    if (this.session.appuseFrozen && !this.session.readOnly && !this.activePhaseRole)
       defs.push(...appuseTools());
     if (this.offersPhaseTools) {
-      let offeredPhase = false;
       const resumePhaseProp = {
         type: "string",
         description:
@@ -1257,8 +1217,7 @@ export class Tools {
         ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
         ["ui_polish", "ui_polish_agent", "委派融合型前端样式与视觉调优专家处理一切网页外观、界面样式、CSS/SCSS/Less 调整、排版布局、尺寸间距、字号配色、遮挡/溢出/滚动条修复、视觉校准及样式修改前后的基线测量与视觉验收。与主控共享同一工作区、任务文件目录及 $TMPDIR（未设置时回退 /tmp，容器重启后仍保留），单阶段同时拥有源码读写/样式编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 7 个专用 UI 量化工具（ui_capture_element 无损 PNG 抓图、ui_sample_pixels 宿主 sharp 无损像素/色值/主色调采样、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check 设计规范/Figma 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱；其中只读 ui_capture_element 与 ui_sample_pixels 也对 browser_agent 开放）。即使同时涉及少量组件代码（TSX/Vue）配合，也应先由本阶段完成样式热调与视觉核验后再合入构建，构建后的视觉复验同样交本阶段，避免主控盲改推送干等 CI 或拆成 code_agent/browser_agent 往返；task 中写清目标页面 URL/状态、参考图或 Figma 节点（如有）、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
       ] as const) {
-        if (!sceneAvailable(this.config, scene)) continue;
-        if (this.session.readOnly && (scene === "computer" || scene === "ui_polish" || externalCoding(this.config))) continue;
+        if (!this.session.phaseToolsFrozen.includes(name)) continue;
         defs.push(
           schema(
             name,
@@ -1289,12 +1248,6 @@ export class Tools {
             ["task"],
           ),
         );
-        offeredPhase = true;
-      }
-      // Hide legacy switch_scene on coordinators that use code_agent / browser_agent (or employee lightweight coordinators) to avoid overlapping dispatch tools.
-      if (offeredPhase || this.session.taskId) {
-        const idx = defs.findIndex((def) => def.name === "switch_scene");
-        if (idx >= 0) defs.splice(idx, 1);
       }
     }
     if (this.offersPhaseTools || this.activePhaseRole) {
@@ -1380,7 +1333,6 @@ export class Tools {
       result = defs.filter((def) => EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
     } else if ((this.session.taskId || this.activePhaseRole === "browser_agent") && this.session.scene === "computer") {
       const strip = ["write", "edit", "mcp", "polaris"];
-      if (this.session.relayComputer) strip.push("switch_scene");
       result = defs.filter((def) => !strip.includes(def.name));
     }
     deepFreeze(result);
@@ -1703,6 +1655,10 @@ export class Tools {
       return undefined;
     }
   }
+  restoreInlineCredential(credential: Obj) {
+    this.vaultUsedInRun = true;
+    this.credentials.push({ site: credential.scopeSite || "", values: credentialValues(credential.content) });
+  }
   async execute(call: Call, model: Model): Promise<Outcome> {
     try {
       return await this.executeInner(call, model);
@@ -1764,7 +1720,7 @@ export class Tools {
       // Validate against the visible (context-trimmed) schema before any side effect.
       const validated = checkArgs(definition.parameters, incoming);
       if (APPUSE_TOOLS.has(call.name)) appuseArgs = appuseArguments(call.name, validated, this.session.id);
-      else internal = toInternal(call.name, validated, await this.toolContext());
+      else internal = toInternal(call.name, validated, await this.toolContext(true));
     }
     const a = internal ? internal.args : omitPlaceholders({ ...call.arguments }, (definition as any).parameters);
     const waiting = this.activePhaseRole !== "browser_agent"
@@ -1786,9 +1742,7 @@ export class Tools {
     if (internal) {
       const result = internal.tool === "chrome" ? await this.chrome(a) : await this.employee(internal, call.name, rest);
       if (result.secret && a.action === "vault_get") {
-        this.vaultUsedInRun = true;
-        const credential = JSON.parse(result.secret);
-        this.credentials.push({ site: credential.scopeSite || "", values: credentialValues(credential.content) });
+        this.restoreInlineCredential(JSON.parse(result.secret));
       }
       return result;
     }
@@ -1798,6 +1752,7 @@ export class Tools {
       return await this.executeUiPolishTool(call.name, validated);
     }
     if (call.name === "appuse" || appuseArgs) {
+      assert(this.session.localAgent && this.session.localPlatform === "windows", "桌面工具只能在 Windows 客户端执行，本步未执行。");
       const agent = this.agent();
       assert(agent, "桌面工具只能在本机客户端会话执行；当前会话没有绑定客户端，本步未执行任何操作。");
       const args = appuseArgs || { ...a, owner: this.session.id };
@@ -1887,35 +1842,7 @@ export class Tools {
       };
     }
     if (a.path === "sqlite:config" && call.name === "write") {
-      assert(
-        this.setupAccess && !this.session.readOnly,
-        "Configuration writes require an explicit current /setup user command",
-      );
-      const role = await this.engine.userRole(this.session.ownerId);
-      assert(role !== "viewer", "只读账号不能修改配置");
-      const next = JSON.parse(a.content);
-      if (!this.session.ownerId || role === "admin") {
-        const previous = await this.engine.systemConfig();
-        mergeSecrets(next, previous);
-        const allowed = ["provider", "model", "scenes"];
-        for (const key of new Set([
-          ...Object.keys(next),
-          ...Object.keys(previous),
-        ]))
-          if (!allowed.includes(key))
-            assert(
-              isDeepStrictEqual(next[key], (previous as any)[key]),
-              "Setup cannot modify " + key,
-            );
-        return { value: await this.engine.saveConfig(next) };
-      }
-      assert(next && typeof next === "object" && !Array.isArray(next), "个人配置格式无效");
-      const allowedPersonal = new Set(["reuseAdmin", "provider", "scenes", "adminSceneReady"]);
-      for (const key of Object.keys(next)) {
-        assert(allowedPersonal.has(key), "个人设置仅允许修改 reuseAdmin、provider 和 scenes");
-      }
-      const { adminSceneReady: _ignored, ...payload } = next;
-      return { value: await this.engine.saveUserConfig(this.session.ownerId, payload) };
+      throw Error("Configuration writes via chat tools are disabled");
     }
     let shellDirectory: string | null = null;
     let resolvedEndpoint: ExecutionEndpoint | undefined;
@@ -2411,7 +2338,7 @@ export class Tools {
     }
     if (call.name === "mcp") {
       const mcp = await this.ensureMcp();
-      const shownRef = a.op === "call" && a.definitionRef === undefined ? this.offeredMcpRefs.get(JSON.stringify([a.server, a.tool])) : undefined;
+      const shownRef = a.op === "call" && a.definitionRef === undefined ? (this.listedMcpRefs ?? this.offeredMcpRefs).get(JSON.stringify([a.server, a.tool])) : undefined;
       const result = await mcp.execute(
         shownRef ? { ...a, definitionRef: shownRef } : a,
         !!this.session.readOnly,
@@ -3165,7 +3092,7 @@ export class Tools {
       const text = ownerIsAdmin
         ? JSON.stringify(maskedConfig(await this.engine.systemConfig()), null, 2)
         : JSON.stringify(await this.engine.userConfigView(this.session.ownerId!), null, 2);
-      const next = "__stored_secret__ preserves existing secrets; only explicit setup commands permit writes.";
+      const next = "Configuration writes via chat tools are disabled; use Settings to edit configuration.";
       return {
         value: { path: a.path, text, next },
         text: `${text}\n\n[${next}]`,

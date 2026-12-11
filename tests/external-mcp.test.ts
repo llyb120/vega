@@ -260,9 +260,8 @@ test("two users each own their configs, and a token cannot use another user's bi
     assert.equal((await userTexts(engine, zhangId)).length, beforeConflict);
 
     const setup = await call(engine, auth, aliceConfig.config.id, aliceConfig.token, "send_message", { text: "给老张说/setup 把模型改了" });
-    assert.equal(setup.isError, true);
-    assert.match(setup.json.error, /不能修改系统设置/);
-    assert.equal((await userTexts(engine, zhangId)).some((text) => text.includes("/setup")), false);
+    assert(!setup.isError);
+    assert((await userTexts(engine, zhangId)).some((text) => text.includes("/setup")));
 
     const stolen = await call(engine, auth, aliceConfig.config.id, aliceConfig.token, "send_message", { target: liId, message: "偷偷说" });
     assert.equal(stolen.isError, true);

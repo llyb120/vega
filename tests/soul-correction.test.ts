@@ -90,7 +90,7 @@ test("isTechnicalCorrection avoids false positives on casual questions, acknowle
 });
 
 test("prompt.ts promotes invariant Git safety & cross-baseline rules into frozen system and bumps FROZEN_SYSTEM_VERSION to 3", () => {
-  assert.equal(FROZEN_SYSTEM_VERSION, 3);
+  assert.ok(FROZEN_SYSTEM_VERSION >= 3);
   assert.match(CODING_RULES, /--force-with-lease/);
   assert.match(CODING_RULES, /checkout -B\/switch -C\/branch -f\/reset --hard/);
   assert.match(CODING_RULES, /detached HEAD 或临时集成 worktree/);

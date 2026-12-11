@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { mutate } from "../server/core/tools";
 import { Tools } from "../server/core/tools";
 import { Store } from "../server/core/store";
-import { Engine, EffortGovernor } from "../server/core/engine";
+import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -720,7 +720,7 @@ test("takeFinishedBashAll drains all finished jobs non-blockingly while leaving 
   }
 });
 
-test("RepetitionGuard, EffortGovernor, ACP emergency LLM summary, distinct context_budget, and compactBrowserResult", async () => {
+test("RepetitionGuard, ACP emergency LLM summary, distinct context_budget, and compactBrowserResult", async () => {
   // 1. RepetitionGuard catches 8 KiB exact cycle loops and allows normal text
   const g1 = new RepetitionGuard();
   assert.equal(g1.push("Normal varied prose and code lines.\n".repeat(400)), true); // exact 36-byte cycle > 8 KiB!
@@ -728,21 +728,7 @@ test("RepetitionGuard, EffortGovernor, ACP emergency LLM summary, distinct conte
   const varied = Array.from({ length: 400 }, (_, i) => `line ${i}: value=${i * 17}\n`).join("");
   assert.equal(g2.push(varied), false);
 
-  // 2. EffortGovernor demotes after 3 quiet heavy tool rounds and resets on explanation/error
-  const gov = new EffortGovernor();
-  const m: any = { selection: "p/m", reasoning: true, api: "openai-completions", options: { reasoningEffort: "high" } };
-  assert.equal(gov.observe(1500, true, false), false);
-  assert.equal(gov.observe(1500, true, false), false);
-  assert.equal(gov.observe(1500, true, false), true);
-  assert.equal(gov.apply(m).options.reasoningEffort, "medium");
-  assert.equal(gov.observe(1500, true, false), false);
-  assert.equal(gov.observe(1500, true, false), false);
-  assert.equal(gov.observe(1500, true, false), true);
-  assert.equal(gov.apply(m).options.reasoningEffort, "low");
-  gov.observe(1500, false, false); // non-quiet explanation resets immediately
-  assert.equal(gov.apply(m).options.reasoningEffort, "high");
-
-  // 3. ACP emergency LLM summary preflight + distinct context_budget breakdown
+  // 2. ACP emergency LLM summary preflight + distinct context_budget breakdown
   const store = await Store.open(":memory:");
   try {
     const session = await store.newSession();
@@ -769,7 +755,7 @@ test("RepetitionGuard, EffortGovernor, ACP emergency LLM summary, distinct conte
     await store.close();
   }
 
-  // 4. compactBrowserResult keeps valid JSON, metadata, and accurate table counts under 32 KiB
+  // 3. compactBrowserResult keeps valid JSON, metadata, and accurate table counts under 32 KiB
   const hugeBrowser = {
     snapshotId: "snap-1",
     status: "executed",

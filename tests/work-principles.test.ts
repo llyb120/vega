@@ -81,8 +81,9 @@ test("legacy site principles migrate to the first admin only and cannot be chang
 test("existing chats and tasks use the employee owner's current principles before the bot's own", async () => {
   const { store, engine, close } = await openEngine();
   try {
-    const seen: string[] = [];
-    engine.providers.chat = async (_model, system) => {
+    const seen: string[] = [], views: string[] = [];
+    engine.providers.chat = async (_model, system, rows) => {
+      views.push(rows.map(r => r.text).join("\n"));
       seen.push(system);
       return { role: "assistant", text: "好" };
     };
@@ -99,7 +100,8 @@ test("existing chats and tasks use the employee owner's current principles befor
     await setWorkPrinciples(store, "alice", "甲先核实");
     await setWorkPrinciples(store, "bob", "乙先列证据");
     await engine.run(existing, { role: "user", text: "继续" });
-    assert.ok(seen.at(-1)!.includes(policy("甲先核实\n\n只做私有")));
+    assert.equal(seen.at(-1), seen[0]);
+    assert.match(views.at(-1)!, /\[工作原则已更新\]\n甲先核实\n\n只做私有/);
     assert.doesNotMatch(seen.at(-1)!, /旧站点原则|乙先列证据/);
     assert.doesNotMatch((await store.session(existing)).frozenSystem!, /旧站点原则|甲先核实/);
 
@@ -152,6 +154,7 @@ test("group members use their own account rules; the shared narrator does not re
   const user = { id: "u1", role: "operator" }, guest = { id: "u2", role: "operator" };
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", user.id, "alice", "x", user.role, 0, Date.now(), 0);
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", guest.id, "bob", "x", guest.role, 0, Date.now(), 0);
+  const memberViews: string[] = [];
   const setups: any[] = [], memberSystems: string[] = [];
   engine.providers.chat = async (_model, system, messages) => {
     if (system === NARRATOR_SYSTEM) {
@@ -160,6 +163,7 @@ test("group members use their own account rules; the shared narrator does not re
       if (setup) setups.push(JSON.parse(setup));
       return { role: "assistant", calls: [{ id: "n", name: "route_message", arguments: { targets: ["研发搭档"], reason: "测试" } }] };
     }
+    memberViews.push(messages.map(m => m.text).join("\n"));
     memberSystems.push(system);
     return { role: "assistant", text: "收到" };
   };
@@ -182,7 +186,8 @@ test("group members use their own account rules; the shared narrator does not re
     await engine.groups.send(guest, group.id, { text: "再问一次谁来处理" });
     await settle(2);
     assert.equal(setups.length, 1, "saving personal rules does not change the shared narrator's setup");
-    assert.match(memberSystems[1]!, /\[工作原则\]\n甲先核实\n\n只做私有/);
+    assert.equal(memberSystems[1], memberSystems[0]);
+    assert.match(memberViews[1]!, /\[工作原则已更新\]\n甲先核实\n\n只做私有/);
     assert.doesNotMatch(memberSystems[1]!, /乙先列证据/);
     await engine.groups.send(user, group.id, { text: "@测试搭档 请确认" });
     await settle(3);

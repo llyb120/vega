@@ -128,7 +128,8 @@ test("steer is framed only in the model projection, retaining raw text, attribut
   const { store, engine, session } = await fixture(t);
   let phase = 0;
   engine.providers.chat = async (_model, _system, messages) => {
-    assert.equal(messages.at(-1)!.runtime, "dynamic");
+    assert.equal(messages.filter(m => m.runtime === "dynamic").length, 1, "unchanged dynamic context stays at its original anchor");
+    assert.equal(messages.at(-1)!.runtime, phase === 0 ? "dynamic" : "steer");
     if (++phase === 1) engine.steer(session.id, { role: "user", text: "改成只读，不要写入", actorId: "owner", clientMessageId: "supplement-id" });
     else {
       assert(messages.some(m => m.text?.includes("原目标")));

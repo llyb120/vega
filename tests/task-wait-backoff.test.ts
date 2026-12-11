@@ -34,16 +34,16 @@ async function markRunning(employee: Employee, id: string) {
   employee.busy.set(id, { computer: false, session: "" });
 }
 
-test("task_wait backoff ladder follows 1 -> 5 -> 10 -> 15 -> 30 -> 60 minutes and caps at 60", () => {
-  assert.deepEqual([...TASK_WAIT_BACKOFF_MINUTES], [1, 5, 10, 15, 30, 60]);
-  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7].map((streak) => nextTaskWaitMinutes(streak)), [1, 5, 10, 15, 30, 60, 60, 60]);
+test("task_wait backoff ladder follows 1 -> 3 -> 4 -> 10 -> 15 -> 30 -> 60 minutes and caps at 60", () => {
+  assert.deepEqual([...TASK_WAIT_BACKOFF_MINUTES], [1, 3, 4, 10, 15, 30, 60]);
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7].map((streak) => nextTaskWaitMinutes(streak)), [1, 3, 4, 10, 15, 30, 60, 60]);
   assert.equal(nextTaskWaitMinutes(-3), 1);
 });
 
 test("consecutive deferrals apply progressive backoff and ignore requested delayMinutes", async () => {
   const { store, employee, id } = await fixture();
   try {
-    const expected = [1, 5, 10, 15, 30, 60, 60];
+    const expected = [1, 3, 4, 10, 15, 30, 60, 60];
     for (let i = 0; i < expected.length; i++) {
       await markRunning(employee, id);
       const before = Date.now();
@@ -81,7 +81,7 @@ test("no-op progress preserves waitStreak while plan advancement resets backoff 
     // Repeating the same plan with no stepOutput must NOT reset waitStreak.
     await markRunning(employee, id);
     await employee.execute(id, { action: "progress", text: "仍在等待", plan: initialPlan });
-    assert.equal((await employee.execute(id, { action: "defer", text: "第2次等待" })).value.delayMinutes, 5);
+    assert.equal((await employee.execute(id, { action: "defer", text: "第2次等待" })).value.delayMinutes, 3);
 
     // Advancing the plan resets waitStreak so a later wait starts from 1 minute again.
     await markRunning(employee, id);
@@ -107,12 +107,12 @@ test("no-op progress preserves waitStreak while plan advancement resets backoff 
 test("user supplement, answer, and resume reset waitStreak back to 1 minute", async () => {
   const { store, employee, id } = await fixture();
   try {
-    // Advance streak to 2 (1m -> 5m)
+    // Advance streak to 2 (1m -> 3m)
     await markRunning(employee, id);
     await employee.execute(id, { action: "defer", text: "wait 1" });
     employee.busy.delete(id);
     await markRunning(employee, id);
-    assert.equal((await employee.execute(id, { action: "defer", text: "wait 2" })).value.delayMinutes, 5);
+    assert.equal((await employee.execute(id, { action: "defer", text: "wait 2" })).value.delayMinutes, 3);
     employee.busy.delete(id);
 
     // Non-duplicate supplement resets waitStreak
@@ -296,7 +296,7 @@ test("CLS incident replay: recurring child blocks task_reschedule, fake/no-work 
         { content: "验收结果", status: "pending" },
       ],
     });
-    // 6. resumeAt = now + 1m cannot bypass backoff floor (streak=1 -> floor is 5m!)
+    // 6. resumeAt = now + 1m cannot bypass backoff floor (streak=1 -> floor is 3m!)
     const beforeW2 = Date.now();
     const soonBeijing = beijingDateTime(beforeW2 + 60_000);
     const w2 = await employee.execute(childId, {
@@ -308,7 +308,7 @@ test("CLS incident replay: recurring child blocks task_reschedule, fake/no-work 
     assert.equal(w2.value.waitCount, 2);
     assert.equal(w2.value.waitStreak, 2);
     const childAfterW2 = (await employee.findTask(childId))!;
-    assert.ok(childAfterW2.nextCheckAt >= beforeW2 + 5 * 60_000 - 1500, "resumeAt must be clamped up to >= 5m backoff floor");
+    assert.ok(childAfterW2.nextCheckAt >= beforeW2 + 3 * 60_000 - 1500, "resumeAt must be clamped up to >= 3m backoff floor");
 
     // 7. Monotonic waitCount caps at RECURRING_CHILD_MAX_WAITS (6) even when plan steps keep completing
     for (let step = 3; step <= RECURRING_CHILD_MAX_WAITS; step++) {
@@ -372,7 +372,9 @@ test("task_wait wakeup prompt reminds the model to stay on backoff instead of in
     employee.busy.set(id, { computer: false, session: "" });
     await (employee as any).run(job);
 
-    assert.match(capturedPrompt, /\n提交过的作业和同一轮澄清只检查原结果、不重复发送；[^\n]*继续调用 task_wait 自动退避复查（已连续等待 1 次、下一档退避 5 分钟，普通任务不限自动复查次数）[^\n]*勿仅因暂未回复改调 task_ask_user/);
+    assert.ok(!capturedPrompt.includes("跟进外部澄清") && !capturedPrompt.includes("当前计划和恢复点"));
+    assert.match(capturedPrompt, /已提交澄清，继续退避等待/);
+    assert.match(capturedPrompt, /\n提交过的作业和同一轮澄清只检查原结果、不重复发送；[^\n]*继续调用 task_wait 自动退避复查（已连续等待 1 次、下一档退避 3 分钟，普通任务不限自动复查次数）[^\n]*勿仅因暂未回复改调 task_ask_user/);
 
     // When a recurring task has exhausted its per-run wait cap, the wakeup prompt must NOT ask it to call task_wait again.
     capturedPrompt = "";

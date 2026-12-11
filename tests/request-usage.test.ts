@@ -5,7 +5,8 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { estimateCost, modelPriceIndex } from "../server/core/model-prices";
 import { reportedCost, usageCounts, type RequestUsage } from "../server/core/request-usage";
-import { Providers } from "../server/core/provider";
+import { Providers, normalizeUsage } from "../server/core/provider";
+import { Context } from "../server/core/context";
 import { resolveModel } from "../server/core/config";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
@@ -57,6 +58,141 @@ test("official model IDs take precedence over channel prices and estimates apply
   assert.equal(reportedCost("https://openrouter.ai", { cost: 0.00215 }), 2150000);
   assert.equal(reportedCost("https://openrouter.ai", { cost: 0.00215, is_byok: true }), undefined);
   assert.equal(reportedCost("https://compatible.test", { cost: 0.00215 }), undefined);
+});
+
+test("usage aliases choose the first valid positive count across both details objects", () => {
+  for (const alias of ["cacheRead", "cache_read_input_tokens", "prompt_cache_hit_tokens", "cached_tokens", "cache_read_tokens", "cached_content_token_count", "cachedContentTokenCount"]) {
+    const raw = { cacheRead: 0, prompt_tokens: 9000, completion_tokens: 11, [alias]: 8000 };
+    assert.equal(usageCounts("openai-completions", raw).input, 1000, alias);
+    assert.equal(normalizeUsage("openai-completions", raw).cacheRead, 8000, alias);
+  }
+  for (const invalid of [-1, null, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "12", 0]) {
+    const raw = { input_tokens: invalid, prompt_tokens: 9000, cache_read_input_tokens: invalid,
+      cacheWrite: invalid, input_tokens_details: {}, prompt_tokens_details: { cached_tokens: 8000, cache_creation_input_tokens: 500 }, completion_tokens: 11 };
+    assert.deepEqual(normalizeUsage("openai-completions", raw), { input: 500, output: 11, cacheRead: 8000, cacheWrite: 500, totalTokens: 9011 });
+  }
+  assert.equal(usageCounts("openai-completions", { input: 100, cacheRead: 2, cacheWrite: 5 }).input, 100);
+  assert.equal(usageCounts("openai-completions", { input_tokens_details: { cached_tokens: 6 }, cached_tokens: 50 }).cacheRead, 6);
+  assert.equal(usageCounts("openai-completions", { cache_creation_input_tokens: 0, cache_creation_tokens: 17 }).cacheWrite, 17);
+  assert.equal(usageCounts("openai-completions", { cache_read_tokens: 0 }).cacheRead, 0);
+});
+
+for (const api of ["anthropic-messages", "openai-completions", "openai-responses"]) {
+  test(`${api}: partial SSE frames preserve earlier counts in message, receipt and context anchor`, async (t) => {
+    const open = { prompt_tokens: api === "openai-completions" ? 40 : 100, cache_read_input_tokens: 70, input_tokens_details: {}, prompt_tokens_details: { cache_creation_input_tokens: 10 }, output_tokens_details: { reasoning_tokens: 2 } };
+    const tail = { cache_read_input_tokens: api === "anthropic-messages" ? null : 0, prompt_tokens_details: { cache_creation_input_tokens: 0 }, output_tokens_details: {}, output_tokens: 4 };
+    const frames = api === "anthropic-messages" ? [
+      { type: "message_start", message: { usage: open } }, { type: "content_block_start", content_block: { type: "text", text: "ok" } },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: tail }, { type: "message_stop" },
+    ] : api === "openai-responses" ? [
+      { type: "response.created", response: { usage: open } }, { type: "response.output_text.delta", delta: "ok" },
+      { type: "response.completed", usage: tail, response: { id: "r", status: "completed", usage: {} } },
+    ] : [{ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }], usage: open }, { choices: [], usage: tail }];
+    const url = await fixture(t, (_body, res) => res.writeHead(200, { "Content-Type": "text/event-stream" }).end(frames.map(frame).join("") + "data: [DONE]\n\n"));
+    const rows: RequestUsage[] = [], p = new Providers();
+    p.onRequestUsage = async row => { rows.push(row); };
+    const messages = [{ role: "user", text: "one" }];
+    const reply = await p.chat(resolveModel(cfg(url, api)), "s", messages, [], AbortSignal.timeout(5000));
+    await p.flushUsage();
+    const input = api === "anthropic-messages" ? 100 : api === "openai-responses" ? 20 : 40;
+    assert.deepEqual(reply.usage, { input, output: 4, cacheRead: 70, cacheWrite: 10, totalTokens: input + 84 });
+    assert.deepEqual([rows.length, rows[0].input, rows[0].total, rows[0].usageComplete, rows[0].reasoningTokens], [1, input, input + 84, true, 2]);
+    const store = await Store.open(":memory:");
+    t.after(() => store.close());
+    const ctx = await Context.open(store, (await store.newSession()).id);
+    await ctx.recordUsage(messages, reply.usage!);
+    assert.equal((await ctx.state()).anchor?.actual, input + 80);
+  });
+}
+
+test("an explicit total disambiguates additive gateway counts even when gross covers the hits", () => {
+  for (const [total, input] of [[184, 100], [104, 20]]) {
+    const counts = usageCounts("openai-completions", { prompt_tokens: 100, completion_tokens: 4, cached_tokens: 70, cache_creation_tokens: 10, total_tokens: total });
+    assert.equal(counts.input, input);
+    assert.equal(counts.total, input + 84);
+  }
+});
+
+for (const feature of ["multipart", "1h", "24h"]) {
+  test(`400 rejection of ${feature} downgrades only that option and remembers origin/model across sessions`, async (t) => {
+    const api = feature === "1h" ? "anthropic-messages" : feature === "24h" ? "openai-responses" : "openai-completions";
+    const bodies: any[] = [], receipts: RequestUsage[] = [];
+    const url = await fixture(t, (body, res) => {
+      bodies.push(body);
+      const reject = feature === "multipart" ? Array.isArray(body.messages[0].content) : feature === "1h" ? body.system[0].cache_control.ttl : body.prompt_cache_retention;
+      if (reject) return json(res, { error: { message: { multipart: "content must be a string", "1h": "unexpected cache_control.ttl", "24h": "unknown prompt_cache_retention" }[feature] } }, 400);
+      json(res, feature === "multipart" ? done(raw) : feature === "1h" ? { content: [{ type: "text", text: "ok" }] } : { status: "completed", output: [{ content: [{ type: "output_text", text: "ok" }] }] });
+    });
+    const m = { ...resolveModel(cfg(url, api)), id: feature === "multipart" ? "my-claude" : "long", options: { supportsLongCacheRetention: feature !== "multipart" } };
+    const chat = async (id: string, session: string) => {
+      const p = new Providers();
+      p.onRequestUsage = async row => { receipts.push(row); };
+      await p.chat({ ...m, id }, "sys", feature === "1h" ? [{ role: "user", text: "first" }, { role: "assistant", text: "ok" }, { role: "user", text: "hi" }] : [{ role: "user", text: "hi" }], feature === "1h" ? [{ name: "read", description: "read", parameters: { type: "object" } }] : [], AbortSignal.timeout(5000), undefined, session, "affinity");
+      await p.flushUsage();
+    };
+    await chat(m.id, "first");
+    await chat(m.id, "second");
+    await chat(m.id + "-other", "third");
+    assert.deepEqual(receipts.map(r => r.status), [400, 200, 200, 400, 200]);
+    const otherOrigin = await fixture(t, (body, res) => {
+      assert.ok(feature === "multipart" ? Array.isArray(body.messages[0].content) : feature === "1h" ? body.system[0].cache_control.ttl : body.prompt_cache_retention);
+      json(res, {}, 403);
+    });
+    await assert.rejects(new Providers().chat({ ...m, baseURL: otherOrigin }, "sys", [], [], AbortSignal.timeout(5000)), /HTTP 403/);
+    assert.deepEqual(bodies[2], bodies[1]);
+    if (feature === "multipart") {
+      assert.deepEqual(bodies[1].messages, [{ role: "system", content: "sys" }, { role: "user", content: "hi" }]);
+      assert.equal(bodies[1].prompt_cache_key, "affinity");
+    } else if (feature === "1h") {
+      assert.deepEqual(bodies[1].system[0].cache_control, { type: "ephemeral" });
+      assert.equal(JSON.stringify(bodies[0]).match(/"ttl":"1h"/g)?.length, 4);
+      assert.equal(JSON.stringify(bodies[1]).includes('"ttl"'), false);
+      assert.deepEqual(bodies[1].messages[0].content[0].cache_control, { type: "ephemeral" });
+    } else {
+      assert.deepEqual(bodies[1], Object.fromEntries(Object.entries(bodies[0]).filter(([k]) => k !== "prompt_cache_retention")));
+    }
+  });
+}
+
+test("a failing multipart fallback does not poison the cache or loop on invalid_request_error", async (t) => {
+  const seen: boolean[] = [];
+  const url = await fixture(t, (body, res) => {
+    seen.push(Array.isArray(body.messages[0].content));
+    json(res, { error: { type: "invalid_request_error", message: "invalid model" } }, 400);
+  });
+  const m = { ...resolveModel(cfg(url)), id: "claude" };
+  for (let i = 0; i < 2; i++) await assert.rejects(new Providers().chat(m, "sys", [], [], AbortSignal.timeout(5000)), /invalid model/);
+  assert.deepEqual(seen, [true, false, true, false]);
+});
+
+test("heavy tool rounds keep reasoning, thinking and the real Responses checkpoint scope stable", async (t) => {
+  const bodies: any[] = [], keys: string[][] = [];
+  const url = await fixture(t, (body, res) => {
+    bodies.push(body);
+    const i = bodies.length;
+    const output = i <= 6 ? [{ type: "function_call", call_id: `c${i}`, name: "context_budget", arguments: "{}" }] : [{ content: [{ type: "output_text", text: "ok" }] }];
+    res.writeHead(200, { "Content-Type": "text/event-stream" }).end(frame({ type: "response.completed", response: { status: "completed", id: `r${i}`, output, usage: { input_tokens: 12000, output_tokens: i === 5 ? 400 : 1500 } } }));
+  });
+  const store = await Store.open(":memory:");
+  const config = cfg(url, "openai-responses");
+  Object.assign(config.provider.gateway.models.alias, { reasoning: true, options: { reasoningEffort: "high", thinking: { type: "enabled" } } });
+  await store.put("config", config);
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  t.after(async () => { await engine.close(); await store.close(); });
+  const session = await store.newSession({ ownerId: "alice" });
+  const chat = engine.providers.chat.bind(engine.providers);
+  engine.providers.chat = async (...args) => {
+    const reply = await chat(...args);
+    keys.push([...engine.providers.checkpoints.keys()]);
+    return reply;
+  };
+  await engine.run(session.id, { role: "user", text: "check budget" });
+  assert.equal(bodies.length, 7);
+  assert.equal(keys[0].length, 1);
+  for (const [i, b] of bodies.entries()) {
+    assert.deepEqual([b.reasoning.effort, b.thinking, keys[i]], ["high", { type: "enabled" }, keys[0]]);
+  }
 });
 
 test("Responses re-send without continuation settles two distinct attempts, even when the first has usage", async (t) => {

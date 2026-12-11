@@ -4,7 +4,6 @@ import { createServer } from "node:http";
 import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
 import { Store, type Message } from "../server/core/store";
 import { promptHistory, archivedResult } from "../server/core/history";
 import { Providers, ProviderError, bodyFor, type Tool } from "../server/core/provider";
@@ -13,14 +12,6 @@ import { readPrefix, classifyProviderResponse, looksLikeSsePrefix, ResponseByteL
 import { resolveModel, wireOptions } from "../server/core/config";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Catalog } from "../server/core/catalog";
-import {
-  ConnectDecoder,
-  decodeProto,
-  encodeDevin,
-  envelope,
-  fieldBytes,
-  fieldNumber,
-} from "../server/core/devin";
 import { Vault } from "../server/core/vault";
 const cleanup: (() => any)[] = [];
 afterEach(async () => {
@@ -56,6 +47,50 @@ const tool: Tool = {
     required: ["path"],
   },
 };
+test("completion cache markers use at most three safe boundaries and preserve multimodal content", async () => {
+  const rows: Message[] = ["old", "middle", "picture"].map(text => ({ role: "user", text }));
+  rows[2].images = [{ mime: "image/png", data: "AA==" }];
+  rows.push({ role: "assistant", calls: [{ id: "c", name: "read", arguments: {} }] }, { role: "tool", callId: "c", text: "receipt" });
+  const build = async (id: string, url: string, opts = {}, preset = "") => (await bodyFor({ ...model("openai-completions", url), id, options: opts, preset }, "sys", rows, [tool])).body;
+  for (const b of [await build("private/Claude", "https://custom.test"), await build("google/gemini", "https://openrouter.ai/api/v1"),
+    await build("qwen-plus", "https://dashscope.aliyuncs.com"), await build("qwen3-max", "https://dashscope-intl.aliyuncs.com"), await build("qwen-max", "https://proxy.test", {}, "alibaba-cn"),
+    await build("custom", "https://other.test", { explicitCacheControl: true })]) {
+    assert.equal(b.explicitCacheControl, undefined);
+    assert.equal(JSON.stringify(b).match(/"cache_control":/g)?.length, 3);
+    assert.deepEqual(b.messages[0].content, [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }]);
+    assert.equal(b.messages[1].content, "old");
+    assert.deepEqual(b.messages[3].content.at(-1), { type: "image_url", image_url: { url: "data:image/png;base64,AA==" }, cache_control: { type: "ephemeral" } });
+    assert.deepEqual(b.messages.at(-1), { role: "tool", tool_call_id: "c", content: [{ type: "text", text: "receipt", cache_control: { type: "ephemeral" } }] });
+  }
+  for (const b of [await build("private", "https://unknown.test"), await build("gemini", "https://openrouter.ai.proxy.test"),
+    await build("unlisted", "https://dashscope.aliyuncs.com"), await build("claude", "https://openrouter.ai", { explicitCacheControl: true, cacheRetention: "none" })]) {
+    assert.equal(b.messages[0].content, "sys");
+    assert.equal(b.messages.at(-1).content, "receipt");
+    assert.ok(!JSON.stringify(b).includes('"cache_control"'));
+  }
+});
+
+for (const api of ["openai-completions", "openai-responses"]) test(`${api}: automatic 24h is restricted to direct OpenAI; short/none/Codex win`, async () => {
+  const build = async (id: string, url = "https://api.openai.com/v1", options = {}, localAuth?: string) =>
+    (await bodyFor({ ...model(api, url), id, options, localAuth }, "sys", [], [], undefined, "key")).body;
+  for (const id of ["gpt-5", "gpt-5.4-mini", "gpt-4.1-nano"]) assert.equal((await build(id)).prompt_cache_retention, "24h");
+  for (const b of [await build("gpt-5", "https://proxy.test"), await build("gpt-4o"), await build("gpt-5", undefined, { cacheRetention: "short" }),
+    await build("gpt-5", undefined, { supportsLongCacheRetention: true }, "codex")]) {
+    assert.equal(b.prompt_cache_key, "key");
+    assert.equal(b.prompt_cache_retention, undefined);
+  }
+  const b = await build("gpt-5", undefined, { cacheRetention: "none", supportsLongCacheRetention: true });
+  assert.equal(b.prompt_cache_key, undefined);
+  assert.equal(b.prompt_cache_retention, undefined);
+});
+
+test("Anthropic none removes every marker including tools and user tail", async () => {
+  const m = model("anthropic-messages", "https://api.anthropic.com");
+  const b = (await bodyFor({ ...m, options: { cacheRetention: "none" } }, "sys", [{ role: "user", text: "u" }], [tool], undefined, "key")).body;
+  assert.equal(b.system, "sys");
+  assert.ok(!JSON.stringify(b).includes("cache_control"));
+});
+
 function model(api: string, url: string) {
   return resolveModel({
     model: "p/m",
@@ -76,8 +111,6 @@ function model(api: string, url: string) {
 test("thinking-only and blank replies are incomplete across native, streaming and JSON providers", async () => {
   const sse = (frames: any[]) => frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
   const cases: [string, string | Buffer, string][] = [
-    ["devin", Buffer.concat([envelope(Buffer.concat([fieldBytes(9, "I should create a task"), fieldNumber(5, 1)])), envelope(Buffer.from("{}"), 2)]), "application/connect+proto"],
-    ["devin", Buffer.concat([envelope(Buffer.concat([fieldBytes(9, "Output budget spent thinking"), fieldNumber(5, 3)])), envelope(Buffer.from("{}"), 2)]), "application/connect+proto"],
     ["openai-completions", sse([{ choices: [{ delta: { reasoning_content: "I should create a task", content: " \n\t" }, finish_reason: "stop" }] }]), "text/event-stream"],
     ["anthropic-messages", sse([{ type: "content_block_start", content_block: { type: "thinking", thinking: "I should create a task" } }, { type: "message_delta", delta: { stop_reason: "end_turn" } }, { type: "message_stop" }]), "text/event-stream"],
     ["openai-responses", sse([{ type: "response.completed", response: { status: "completed", output: [{ type: "reasoning", summary: [{ type: "summary_text", text: "I should create a task" }] }] } }]), "text/event-stream"],
@@ -591,165 +624,6 @@ test("native reasoning is replayed only to its source model and remains untouche
     assert.deepEqual(history, before);
   }
 });
-test("Devin model resolution enables native reasoning replay for configured models", async () => {
-  const store = await Store.open(":memory:");
-  cleanup.push(async () => await store.close());
-  const catalog = new Catalog(store, new Subscriptions(store, ""));
-  catalog.models = async () => ({
-    models: {}, raw: [{ variants: [{ model_uid: "m" }] }], version: "fixture-version",
-  });
-  const m = await catalog.resolve({
-    model: "p/m", provider: { p: { api: "devin", baseURL: "https://fixture.test", models: { m: {} } } },
-  });
-  assert.equal(m.options.requiresReasoningContentOnAssistantMessages, true);
-  const { body } = await bodyFor(m, "sys", [{ role: "assistant", text: "answer", thinking: "visible reasoning" }], []);
-  assert.equal(body.messages[1].reasoning_content, "visible reasoning");
-  const wire = encodeDevin(body, "fixture-key", "fixture-version");
-  const message = decodeProto(wire.subarray(5)).find(([f]) => f === 3)![1] as Buffer;
-  const thinking = decodeProto(message).find(([f]) => f === 5)![1] as Buffer;
-  assert.equal(thinking.toString(), "visible reasoning");
-});
-test("Devin protobuf request fields and fragmented gzip Connect trailer validation", () => {
-  const raw = encodeDevin(
-    {
-      model: "claude-model",
-      messages: [
-        { role: "system", content: "rules" },
-        { role: "user", content: "question" },
-        {
-          role: "assistant",
-          content: "",
-          reasoning_content: "fixture reasoning",
-          tool_calls: [
-            { id: "c", function: { name: "read", arguments: '{"path":"x"}' } },
-          ],
-        },
-        { role: "tool", tool_call_id: "c", content: "result" },
-      ],
-      tools: [
-        {
-          function: {
-            name: "read",
-            description: "read",
-            parameters: { type: "object" },
-          },
-        },
-      ],
-      max_tokens: 2000,
-    },
-    "secret-key",
-    "3000.11.205",
-  );
-  assert.equal(raw[0], 0);
-  const fields = decodeProto(raw.subarray(5));
-  assert(
-    fields.some(
-      ([f, v]) =>
-        f === 21 && Buffer.isBuffer(v) && v.toString() === "claude-model",
-    ),
-  );
-  const metadata = fields.find(([f]) => f === 1)![1] as Buffer;
-  assert(
-    decodeProto(metadata).some(
-      ([f, v]) =>
-        f === 3 && Buffer.isBuffer(v) && v.toString() === "secret-key",
-    ),
-  );
-  const thinking = fields.filter(([f]) => f === 3).flatMap(([, v]) => decodeProto(v as Buffer)).filter(([f]) => f === 5);
-  assert.equal(thinking.length, 1);
-  assert.equal((thinking[0][1] as Buffer).toString(), "fixture reasoning");
-  const text = fieldBytes(3, "answer"),
-    good = Buffer.concat([
-      envelope(gzipSync(text), 1),
-      envelope(Buffer.from("{}"), 2),
-    ]);
-  const decoder = new ConnectDecoder(),
-    frames: Buffer[] = [];
-  for (let i = 0; i < good.length; i++)
-    frames.push(...decoder.push(good.subarray(i, i + 1)));
-  decoder.finish();
-  assert.equal(frames.length, 1);
-  assert.deepEqual(frames[0], text);
-  const truncated = new ConnectDecoder();
-  truncated.push(envelope(text));
-  assert.throws(() => truncated.finish());
-  assert.throws(() =>
-    new ConnectDecoder().push(
-      envelope(Buffer.from('{"error":{"code":"unauthenticated"}}'), 2),
-    ),
-  );
-  assert.throws(() => decodeProto(Buffer.from([0])));
-  assert.throws(() =>
-    decodeProto(
-      Buffer.from([10, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]),
-    ),
-  );
-});
-test("Devin native HTTP stays strict by default and lets session turns defer undeclared calls", async () => {
-  const response = Buffer.concat([
-    envelope(
-      Buffer.concat([
-        fieldNumber(5, 10),
-        fieldBytes(
-          6,
-          Buffer.concat([
-            fieldBytes(1, "c"),
-            fieldBytes(2, "read"),
-            fieldBytes(3, '{"path":"x"}'),
-          ]),
-        ),
-      ]),
-    ),
-    envelope(Buffer.from("{}"), 2),
-  ]);
-  const url = await http(response, "application/connect+proto");
-  const m = model("devin", url);
-  m.options.__devinVersion = "3000.11.205";
-  m.apiKey = "key";
-  const result = await new Providers().chat(
-    m,
-    "sys",
-    [{ role: "user", text: "work" }],
-    [tool],
-    new AbortController().signal,
-  );
-  assert.equal(result.calls![0].name, "read");
-  const badURL = await http(
-    Buffer.concat([
-      envelope(
-        Buffer.concat([
-          fieldNumber(5, 10),
-          fieldBytes(
-            6,
-            Buffer.concat([
-              fieldBytes(1, "c"),
-              fieldBytes(2, "unknown"),
-              fieldBytes(3, "{}"),
-            ]),
-          ),
-        ]),
-      ),
-      envelope(Buffer.from("{}"), 2),
-    ]),
-    "application/connect+proto",
-  );
-  await assert.rejects(() =>
-    new Providers().chat(
-      { ...m, baseURL: badURL },
-      "sys",
-      [],
-      [tool],
-      new AbortController().signal,
-    ),
-  );
-  const deferred = await new Providers().chat({ ...m, baseURL: badURL }, "sys", [], [tool], new AbortController().signal, undefined, "", undefined, true);
-  assert.deepEqual(deferred.calls, [{ id: "c", name: "unknown", arguments: {} }]);
-  const longURL = await http(Buffer.concat([
-    envelope(Buffer.concat([fieldNumber(5, 10), fieldBytes(6, Buffer.concat([fieldBytes(1, "c"), fieldBytes(2, "x".repeat(257)), fieldBytes(3, "{}")] ))])),
-    envelope(Buffer.from("{}"), 2),
-  ]), "application/connect+proto");
-  await assert.rejects(new Providers().chat({ ...m, baseURL: longURL }, "sys", [], [tool], new AbortController().signal, undefined, "", undefined, true), /undeclared tool/);
-});
 test("CodeBuddy / WorkBuddy uses isolated Vega logins and ignores CLI state with a valid default fallback", async () => {
   const dir = await mkdtemp(join(tmpdir(), "vega-buddy-"));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
@@ -786,7 +660,7 @@ test("CodeBuddy / WorkBuddy uses isolated Vega logins and ignores CLI state with
       auth: { accessToken: source + "-key", expiresAt: Date.now() + 3600000 },
       account: { uid: source + "-user" },
     });
-    const p = await auth.load(source, { workbuddyPath: dir });
+    const p = await auth.load(source);
     assert.equal(p.options.apiKey, source + "-key");
     assert.equal(p.options.headers["X-User-Id"], source + "-user");
     assert.equal(p.options.headers["X-Product"], source === "workbuddy" ? "WorkBuddy" : "CodeBuddy");
@@ -842,41 +716,6 @@ test("CodeBuddy / WorkBuddy uses isolated Vega logins and ignores CLI state with
   assert.equal((await auth.load("workbuddy")).options.apiKey, "explicit-workbuddy");
 });
 
-test("Devin bundled catalog preserves ACP image capabilities", async () => {
-  const s = await Store.open(":memory:");
-  cleanup.push(async () => await s.close());
-  const catalog = new Catalog(s, new Subscriptions(s, "")),
-    result = await catalog.models(
-      {
-        api: "devin",
-        options: { devinCli: "missing-devin-test-binary", devinModel: "adaptive" },
-      },
-      true,
-    );
-  assert.deepEqual(result.models["swe-2-flash-medium"].modalities.input, ["text"]);
-  assert.deepEqual(result.models["deepseek-v4-pro-high"].modalities.input, ["text"]);
-  assert.deepEqual(result.models["glm-5-3-flash-max"].modalities.input, ["text", "image"]);
-  assert.deepEqual(result.models["claude-opus-5-5-medium"].modalities.input, ["text", "image"]);
-});
-
-test("Devin login callback requires matching state and PKCE is persisted only as pending memory", async () => {
-  const s = await Store.open(":memory:");
-  cleanup.push(async () => await s.close());
-  const auth = new Subscriptions(s, "");
-  cleanup.push(() => auth.close());
-  const start = await auth.loginStart("devin"),
-    url = new URL(start.url),
-    callback = url.searchParams.get("redirect_uri")!;
-  assert.equal(url.searchParams.get("code_challenge_method"), "S256");
-  const bad = await fetch(callback + "?state=wrong&code=bad");
-  assert.equal(bad.status, 400);
-  await bad.text();
-  const good = await fetch(callback + "?state=" + start.state + "&code=good");
-  assert.equal(good.status, 200);
-  await good.text();
-  assert.equal(auth.pending.get(start.state)?.code, "good");
-  assert(!JSON.stringify(await s.objects("model-cache")).includes("code_verifier"));
-});
 
 test("custom provider/model headers merge key-by-key, expand env, stringify primitives, and delete on null", () => {
   const prev = process.env.VEGA_TEST_CUSTOM_HEADER;

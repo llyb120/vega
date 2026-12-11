@@ -69,10 +69,10 @@ import { clientBaseName, clientPackage } from "../../core/client-package";
 import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
 import { assert, filterAsync, id, object, type Obj } from "../../core/util";
-import { parseStage, Context } from "../../core/context";
+import { Context } from "../../core/context";
 import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
-import { maskedConfig, mergeSecrets, modelEntries, resolveContextMode } from "../../core/config";
+import { maskedConfig, mergeSecrets, modelEntries } from "../../core/config";
 import { BotLimitError, getBotCreationSnapshot, getBotPolicy, saveBotPolicy } from "../../core/bot-policy";
 import { TokenBudgetTrippedError, parseTokenBudgetPatch } from "../../core/token-budget";
 import { summarizeTokenBudget } from "../../../shared/token-budget";
@@ -423,7 +423,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     needFoldsAndFire ? store.all("SELECT data FROM folds WHERE session=?", key) : Promise.resolve([]),
     needFoldsAndFire ? engine.fire.forSession(key) : Promise.resolve(undefined),
     needContext
-      ? engine.systemConfig().then((cfg) => Context.open(store, key, resolveContextMode(cfg), session.scene)).then((ctx) => ctx.status())
+      ? Context.open(store, key, undefined, session.scene).then((ctx) => ctx.status())
       : Promise.resolve(undefined),
   ]);
   const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));
@@ -1627,8 +1627,6 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "execution" && method === "POST")
         return await engine.switchExecution(key, a.localAgent, a.clientId, user.id);
-      if (path[2] === "stage" && method === "POST")
-        return redactSessionForViewer(await store.stage(key, a.inheritModel === true), user.role === "admin", user.id);
       if (path[2] === "cancel" && method === "POST") {
         assert(!session.taskId, "Use employee controls to stop tasks");
         await engine.fire.pause(key);
@@ -1659,20 +1657,8 @@ export default defineEventHandler(async (event) => {
           throw Error("/target must be used inside /fire");
         if (path[2] === "messages" && await engine.fire.resume(key, message))
           return { id: key, fire: await engine.fire.forSession(key) };
-        const stage = parseStage(message.text);
-        let target = key;
-        if (stage) {
-          assert(
-            !message.images?.length && !message.files?.length,
-            "/stage does not support attachments",
-          );
-          if (stage.current)
-            await engine.launch(key, { ...message, text: stage.current });
-          target = (await store.stage(key)).id;
-          message.text = stage.prompt;
-        }
-        await engine.launch(target, message);
-        return { id: target };
+        await engine.launch(key, message);
+        return { id: key };
       }
       if (path[2] === "rename" && method === "POST") {
         assert(
@@ -1804,7 +1790,6 @@ export default defineEventHandler(async (event) => {
       if (path[1] === "login") {
         if (a.action === "start")
           return await engine.catalog.auth.loginStart(a.source, a.site, {
-            callbackOrigin: a.manual === true ? undefined : publicSiteURL(event),
             owner: user.id,
           });
         if (a.action === "poll")
@@ -1812,7 +1797,6 @@ export default defineEventHandler(async (event) => {
             complete: await engine.catalog.auth.loginPoll(
               a.source,
               a.state,
-              a.pasted,
               user.id,
             ),
           };
@@ -1822,7 +1806,7 @@ export default defineEventHandler(async (event) => {
         }
         if (a.action === "status") {
           try {
-            await engine.catalog.auth.load(a.source, await store.get("paths", {}));
+            await engine.catalog.auth.load(a.source);
             return { available: true };
           } catch (e: any) {
             return { available: false, reason: e.message };
@@ -1839,7 +1823,6 @@ export default defineEventHandler(async (event) => {
             "claude-code",
             "codebuddy",
             "workbuddy",
-            "devin",
                       ].includes(a.source),
           "Unknown local source",
         );
@@ -1872,12 +1855,6 @@ export default defineEventHandler(async (event) => {
           config: maskedConfig(cfg),
           models: await engine.catalog.list(cfg),
         };
-      }
-      if (path[1] === "paths" && method === "POST") {
-        await store.put("paths", {
-                    devinPath: a.devinPath || "",
-                  });
-        return { ok: true };
       }
     }
     if (path[0] === "skills") check(false, 410, "请在对应热心市民的「技能 / MCP」页面管理技能");

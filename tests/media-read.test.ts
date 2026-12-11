@@ -137,8 +137,8 @@ process.stdout.write(readFileSync(join(base, file)));
   };
 }
 
-async function makeFixture(modelOptions: Record<string, any> = {}) {
-  const store = await Store.open(":memory:");
+async function makeFixture(modelOptions: Record<string, any> = {}, db = ":memory:") {
+  const store = await Store.open(db);
   const engine = await Engine.create(
     store,
     new Catalog(store, new Subscriptions(store, "")),
@@ -565,6 +565,7 @@ test("model capabilities, config, and provider bodyFor support native video_url"
   assert(Array.isArray(userContent));
   assert.deepEqual(userContent[1], {
     type: "video_url",
+    cache_control: { type: "ephemeral" },
     video_url: { url: `data:video/mp4;base64,${mp4B64}` },
   });
 });
@@ -614,9 +615,8 @@ test("Engine sends native video_url to video-capable models and automatically fa
   const restoreFfmpeg = await installFakeFfmpeg(root);
   t.after(restoreFfmpeg);
 
-  const { store, engine, close } = await makeFixture({
-    modalities: { input: ["text", "image", "video"] },
-  });
+  const db = join(root, "fixture.sqlite"), modelOptions = { modalities: { input: ["text", "image", "video"] } };
+  let { store, engine, close } = await makeFixture(modelOptions, db);
   try {
     const session = await store.newSession({ cwd: root, scene: "lightweight" });
     const stored = await storeAttachments(store, session.id, {
@@ -645,6 +645,15 @@ test("Engine sends native video_url to video-capable models and automatically fa
     assert.equal(attempts[1].hasVideos, false, "second attempt drops native video_url");
     assert.equal(attempts[1].hasImages, true, "second attempt injects contact sheet image");
     assert.match(attempts[1].text, /已自动生成带时间戳的关键帧总览图/);
+    assert.equal((await store.object<any>("context-state", session.id)).videoNativeFallback, true);
+    const chat = engine.providers.chat;
+    await close();
+    ({ store, engine, close } = await makeFixture(modelOptions, db));
+    engine.providers.chat = chat;
+    await engine.run(session.id, { role: "user", text: "继续" });
+    assert.equal(attempts.length, 3);
+    assert.equal(attempts[2].hasVideos, false);
+    assert.equal(attempts[2].hasImages, true);
   } finally {
     await close();
   }
@@ -750,29 +759,31 @@ test(
       const upBody = await upRes.text();
       assert.equal(upRes.status, 200, `upload failed: ${upBody}`);
       const uploaded = JSON.parse(upBody);
-      assert.match(uploaded.blobId, /^blob-[a-f\d]{32}$/);
+      assert.match(uploaded.url, /^\/api\/files\//);
       assert.equal(uploaded.name, "录制 demo.mp4");
       assert.equal(uploaded.mime, "video/mp4");
       assert.equal(uploaded.size, mp4.length);
 
-      // 2) Range request with ?inline=1 returns 206 Partial Content with video/mp4
-      const rangeRes = await fetch(`${base}/blobs/${uploaded.blobId}?inline=1`, {
-        headers: { Cookie: cookie, Range: "bytes=0-15" },
-      });
-      assert.equal(rangeRes.status, 206);
-      assert.equal(rangeRes.headers.get("content-type"), "video/mp4");
-      assert.equal(rangeRes.headers.get("accept-ranges"), "bytes");
-      assert.equal(rangeRes.headers.get("content-range"), `bytes 0-15/${mp4.length}`);
-      const partial = Buffer.from(await rangeRes.arrayBuffer());
-      assert.deepEqual(partial, mp4.subarray(0, 16));
-
-      // 3) Default download link (without ?inline=1) returns safe attachment download
-      const dlRes = await fetch(`${base}/blobs/${uploaded.blobId}?name=demo.mp4`, {
-        headers: { Cookie: cookie },
-      });
-      assert.equal(dlRes.status, 200);
-      assert.equal(dlRes.headers.get("content-type"), "application/octet-stream");
-      assert.match(dlRes.headers.get("content-disposition") || "", /^attachment;/);
+      // Binary uploads now return an archive URL. Test both archive and legacy blob readers.
+      const seed = await Store.open(db);
+      let blobId: string;
+      try {
+        blobId = await seed.blob("video/mp4", mp4);
+        await seed.grantBlobUser(blobId, JSON.parse(setupBody).user.id);
+      } finally { await seed.close(); }
+      for (const url of [new URL(uploaded.url, base).href, `${base}/blobs/${blobId}`]) {
+        const rangeRes = await fetch(`${url}?inline=1`, { headers: { Cookie: cookie, Range: "bytes=0-15" } });
+        assert.equal(rangeRes.status, 206);
+        assert.equal(rangeRes.headers.get("content-type"), "video/mp4");
+        assert.equal(rangeRes.headers.get("accept-ranges"), "bytes");
+        assert.equal(rangeRes.headers.get("content-range"), `bytes 0-15/${mp4.length}`);
+        assert.deepEqual(Buffer.from(await rangeRes.arrayBuffer()), mp4.subarray(0, 16));
+        const dlRes = await fetch(`${url}?name=demo.mp4`, { headers: { Cookie: cookie } });
+        assert.equal(dlRes.status, 200);
+        assert.equal(dlRes.headers.get("content-type"), "application/octet-stream");
+        assert.match(dlRes.headers.get("content-disposition") || "", /^attachment;/);
+        assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), mp4);
+      }
     } finally {
       await stopChild();
     }

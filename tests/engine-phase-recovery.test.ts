@@ -63,6 +63,44 @@ async function createPhaseTestEngine() {
   return { engine, store, config };
 }
 
+test("disabling coding during a run retains its offered schema but refuses to dispatch the frozen tool", async t => {
+  const {engine, store, config} = await createPhaseTestEngine();
+  t.after(async () => { await engine.close(); await store.close(); });
+  const parent = await store.newSession({scene:"lightweight", model:"p/light"});
+  let calls = 0;
+  engine.providers.chat = async (_m, _s, rows, tools, _sig, _emit, key) => {
+    assert.equal(key, parent.id); assert(tools.some(t => t.name === "code_agent"));
+    if (++calls === 1) {
+      await store.put("config", {...config, scenes:{...config.scenes, coding:[]}});
+      return {role:"assistant", calls:[{id:"inspect",name:"context_budget",arguments:{}}]};
+    }
+    if (calls === 2) return {role:"assistant",calls:[{id:"removed",name:"code_agent",arguments:{task:"run after removal"}}]};
+    const result = rows.findLast(r => r.callId === "removed");
+    assert(result?.error); assert.match(result.text || "", /未配置/);
+    return {role:"assistant",text:"stage disabled"};
+  };
+  await engine.run(parent.id,{role:"user",text:"inspect"});
+  assert.equal(calls,3); assert.deepEqual(await store.sessionsByStageSource(parent.id), []);
+});
+
+test("resumePhase cannot silently change a stage's read-only mode", async t => {
+  const { engine, store } = await createPhaseTestEngine();
+  t.after(async () => { await engine.close(); await store.close(); });
+  const parent = await store.newSession({scene: "lightweight", model: "p/light"});
+  const stage = await store.phaseStage(parent, "code_agent", "coding", "p/code", 1);
+  stage.readOnly = true; await store.saveSession(stage);
+  let turns = 0;
+  engine.providers.chat = async (_m, _s, rows, _d, _sig, _emit, sessionId) => {
+    assert.equal(sessionId, parent.id);
+    if (++turns === 1) return { role:"assistant", calls:[{id:"resume", name:"code_agent", arguments:{resumePhase:stage.id, task:"write a change"}}] };
+    const result = rows.findLast(m => m.callId === "resume");
+    assert(result?.error); assert.match(result.text || "", /只读模式.*开启新阶段/);
+    return {role:"assistant", text:"new stage required"};
+  };
+  await engine.run(parent.id, {role:"user", text:"continue"});
+  assert.equal(turns, 2); assert.equal((await store.session(stage.id)).readOnly, true);
+});
+
 async function runEmployeeTask(engine: Engine, store: Store, cwd: string, text: string) {
   const createdEmp = await engine.employee.create({ name: "Phase Recovery Emp", cwd }, "owner");
   const emp = await engine.employee.for(createdEmp.id);

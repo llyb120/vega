@@ -354,7 +354,11 @@ test("澄清等待多次续做保留原任务、工作原则和外部回执，�
     await employee.control({ action: "settings", instruction: "需求有疑问时在原单联系创建人，多轮澄清后开发" });
     runtime.run = async (session, prompt, _signal, input) => {
       phase++;
-      assert.match(prompt, /原始任务/);
+      if (phase === 1) assert.match(prompt, /原始任务/);
+      else {
+        assert.match(prompt, /复查.*沿用原会话/);
+        assert((await store.messages(session)).some(m => m.text?.includes("有疑问先在需求单联系创建人，确认后开发并验证")), "original task remains in the same transcript");
+      }
       assert.match((await employee.execute(id, { action: "list" })).value.instruction, /需求有疑问时在原单联系创建人/);
       await store.append(session, { role: "user", text: prompt, taskInput: input });
       if (phase === 1) {
@@ -766,7 +770,12 @@ test("重复定时任务周期结束重置 plan/baselinePlan/outline/toldUserAt�
     assert.equal(p3Dropped.value.outlineReviewRequired, true);
     assert.deepEqual(p3Dropped.value.changedSteps, ["修复 insights_cr10 500 缺陷"]);
     // Mid-cycle task_wait must preserve current cycle's plan & baselinePlan
-    await employee.execute(id, { action: "defer", text: "等外部构建" });
+    const wait = { action: "defer", text: "等外部构建 #42" };
+    assert.equal((await employee.execute(id, wait)).value.code, "recurring_wait_no_external_work");
+    const work = afterCycle1.workSession!;
+    await store.append(work, { role: "assistant", calls: [{ id: "build", name: "mcp", arguments: {op: "call", server: "ci", tool: "submit"} }] });
+    await store.append(work, { role: "tool", name: "mcp", callId: "build", text: "build #42 accepted" });
+    assert.equal((await employee.execute(id, wait)).value.ok, true);
     employee.busy.delete(id);
     const midWait = employee.task(await employee.state(), id);
     assert.equal(midWait.status, "deferred");
@@ -1266,7 +1275,7 @@ test("task_complete 宿主 Git 审计拦截 outlineReview 矛盾、分流未审�
   } finally { employee.close(); await store.close(); }
 });
 
-test("群聊非归属用户任务隐藏记忆工具、拒绝记忆调用并跳过交付自动抽取", async () => {
+test("群聊非归属用户任务保留记忆工具定义、拒绝记忆调用并跳过交付自动抽取", async () => {
   const { store, employee, id } = await fixture();
   try {
     const work = await store.newSession({ cwd: process.cwd(), scene: "coding", employeeId: employee.employeeId, taskId: id });
@@ -1297,14 +1306,14 @@ test("群聊非归属用户任务隐藏记忆工具、拒绝记忆调用并跳�
     assert.equal(ctx.kind, "task");
     assert.equal(ctx.member, true);
     const defs = await tools.definitions({} as any);
-    assert(!defs.some((d) => d.name.startsWith("memory_")), defs.map((d) => d.name).join(","));
+    assert(["memory_search", "memory_propose", "memory_manage"].every(name => defs.some(d => d.name === name)));
 
     await assert.rejects(
       employee.execute(id, { action: "memory_propose", claim: "以后统一用 YAML 格式交付", memoryKind: "preference" }),
       /归属用户/,
     );
     await assert.rejects(
-      tools.execute({ id: "mem-1", name: "memory_propose", arguments: { claim: "以后统一用 YAML 格式交付", kind: "preference" } }, {} as any),
+      tools.execute({ id: "mem-1", name: "memory_propose", arguments: { claim: "以后统一用 YAML 格式交付", memoryKind: "preference" } }, {} as any),
       /Tool unavailable|非归属用户|归属用户/,
     );
 

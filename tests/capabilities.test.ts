@@ -2,6 +2,18 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { convertCatalog } from "../server/core/model-capabilities";
 import { wireOptions } from "../server/core/config";
+test("multi-endpoint catalogs prefer native Claude and Responses families without inventing an endpoint", () => {
+  const all = ["/chat/completions", "/messages", "/responses"];
+  for (const [id, endpoints, api] of [
+    ["gateway/CLAUDE-sonnet", all, "anthropic-messages"], ["openai/gpt-5.4", all, "openai-responses"],
+    ["gpt-6-astra", all, "openai-responses"], ["gpt-6.1-sol", all, "openai-responses"], ["o3", all, "openai-responses"], ["openai/o4-mini", all, "openai-responses"],
+    ["gpt-6-astra", ["/chat/completions"], undefined], ["other", all, undefined], ["claude", ["/responses"], "openai-responses"],
+  ] as const) {
+    const model = convertCatalog({ data: [{ id, supported_endpoints: endpoints }] })[id];
+    assert.equal(model.api, api, id);
+  }
+});
+
 test("original CommandCode endpoint fixture: mixed protocols, agent-only filtering", () => {
   const models = convertCatalog({
     data: [

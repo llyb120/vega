@@ -309,7 +309,7 @@ test("Engine preserves byte-identical serialized prefix (including Epic BOOST dy
   assert.match(requests[0].messages[0].content, new RegExp(BOOST));
   assert.match(requests[0].messages[2].content, new RegExp(BOOST));
   assert.match(requests[1].messages[2].content, new RegExp(BOOST));
-  assert.match(requests[1].messages[5].content, new RegExp(BOOST));
+  assert.equal(requests[1].messages.at(-1).content, BOOST);
   assert.equal((await store.session(session.id)).frozenSystemVersion, FROZEN_SYSTEM_VERSION);
 
   // Also verify one-time legacy prefix upgrade stays 100% frozen across Engine restart.

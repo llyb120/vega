@@ -95,13 +95,12 @@ test("the next live or saved reply marks its actual model even when two scenes s
   const [waiting] = conversationTurns(messages, { running: true });
   assert.deepEqual(waiting.process.map((entry) => entry.kind), ["model", "process"], "the receipt alone does not prove the next model has run");
   const [streaming] = conversationTurns(messages, { running: true, model: "shared" });
-  assert.equal(streaming.process.at(-1)?.model, "shared");
-  assert.equal(streaming.lastProcessIndex, -1, "the next active tools must not attach to the previous model's tool group");
+  assert.equal(streaming.process.filter(entry => entry.kind === "model").length, 1, "no second marker for the same model");
   const [finished] = conversationTurns([...messages, { role: "assistant", seq: 3, model: "shared", thinking: "final check", text: "final" }]);
-  assert.deepEqual(finished.process.map((entry) => entry.kind), ["model", "process", "model", "process"]);
-  const entry = finished.process[3];
+  assert.deepEqual(finished.process.map((entry) => entry.kind), ["model", "process"]);
+  const entry = finished.process[1];
   assert("items" in entry && Array.isArray(entry.items));
-  assert.equal(entry.items[0].text, "final check");
+  assert.equal(entry.items.at(-1)?.text, "final check");
   assert.equal(finished.conclusion[0].message.text, "final");
 });
 

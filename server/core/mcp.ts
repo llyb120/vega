@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -89,6 +89,9 @@ export class MCPFailure extends Error {
   constructor(message: string, readonly diagnostic: Obj) { super(message); }
 }
 
+// Discovery hints only: never carry a reviewed connection binding into another session.
+const recentSchemas = new Map<string, { until: number; definitions: Map<string, { definition: Obj; digest: string }> }>();
+const SCHEMA_TTL = 5 * 60_000;
 export class MCP {
   readonly connections = new Map<string, Client>();
   private readonly connecting = new Map<string, Promise<Client>>();
@@ -96,16 +99,40 @@ export class MCP {
   private readonly pages = new Map<string, Page>();
   private readonly catalogs = new WeakMap<Client, Catalog>();
   private readonly reviewKeys = new Map<string, Buffer>();
+  private digest(fingerprint: string) { return createHash("sha256").update(fingerprint).digest("hex"); }
   // A ref proves this exact definition was returned on this session and server configuration; listing and guessing a call in the same batch is not enough.
   private definitionRef(server: string, fingerprint: string) {
+    return this.refForDigest(server, this.digest(fingerprint));
+  }
+  private refForDigest(server: string, digest: string) {
     let key = this.reviewKeys.get(server);
     if (!key) this.reviewKeys.set(server, key = randomBytes(32));
-    return createHmac("sha256", key).update(fingerprint).digest("base64url");
+    return createHmac("sha256", key).update(digest).digest("base64url");
+  }
+  private schemaKey(server: string) {
+    return createHash("sha256").update(JSON.stringify([this.schemaScope, this.cwd, server, this.config[server]])).digest("hex");
+  }
+  private softSchemas(server: string) {
+    if (!this.schemaScope) return;
+    const key = this.schemaKey(server), entry = recentSchemas.get(key);
+    if (entry && entry.until > Date.now()) return entry.definitions;
+    recentSchemas.delete(key);
+  }
+  private rememberSchema(server: string, def: Obj) {
+    if (!this.schemaScope || !this.isLocallyReadOnly(server, def.name) || Buffer.byteLength(JSON.stringify(def)) > 12 * 1024) return;
+    const key = this.schemaKey(server);
+    if (!this.softSchemas(server)) {
+      if (recentSchemas.size >= 128) recentSchemas.delete(recentSchemas.keys().next().value!);
+      recentSchemas.set(key, { until: Date.now() + SCHEMA_TTL, definitions: new Map() });
+    }
+    const defs = recentSchemas.get(key)!.definitions;
+    if (defs.size < 32 || defs.has(def.name)) defs.set(def.name, { definition: this.safe(def), digest: this.digest(definitionFingerprint(def)) });
   }
   private review(server: string, client: Client, def: Obj, budget: number) {
     if (Buffer.byteLength(JSON.stringify(def)) > budget) return;
     const review = { definition: this.safe(def), definitionRef: this.definitionRef(server, definitionFingerprint(def)) };
     if (Buffer.byteLength(JSON.stringify(review)) <= budget) {
+      this.rememberSchema(server, def);
       this.bind(client, def.name, review.definitionRef);
       return review;
     }
@@ -119,6 +146,7 @@ export class MCP {
     private readonly cwd: string,
     private readonly cloud?: CloudRuntime,
     private readonly oauth?: McpOAuthRuntime,
+    private readonly schemaScope?: string,
   ) {
     const secrets = new Set<string>();
     for (const cfg of Object.values(config)) {
@@ -179,7 +207,7 @@ export class MCP {
     if (!/\bmcp\b/i.test(text)) return;
     const name = Object.keys(this.config).find(key => this.config[key].enabled !== false && !this.warmed.has(key) &&
       new RegExp(`(?<![a-z0-9_.-])${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9_.-])`, "i").test(text));
-    if (!name) return;
+    if (!name || this.softSchemas(name)?.size) return;
     this.warmed.add(name);
     try {
       await this.operation(name, "list", false, signal, (client, options) =>
@@ -210,6 +238,17 @@ export class MCP {
         if (size > budget) continue;
         budget -= size;
         entries.push(entry);
+      }
+    }
+    for (const server of this.serviceNames()) {
+      if (this.catalogs.get(this.connections.get(server)!)?.page) continue;
+      for (const [tool, { definition, digest }] of this.softSchemas(server) || []) {
+        if (!this.isLocallyReadOnly(server, tool)) continue;
+        const entry = { server, tool, definition, definitionRef: this.refForDigest(server, digest) };
+        const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
+        if (size > budget) continue;
+        budget -= size;
+        entries.push(entry); // No bind: the first call must check the live definition.
       }
     }
     return entries;
@@ -263,7 +302,10 @@ export class MCP {
     const cfg = this.config[name], ms = timeout(cfg.startupTimeoutMs, 10000);
     const startup = AbortSignal.any([signal, AbortSignal.timeout(ms)]);
     const client = new Client({ name: "vega", version: "0.2.0" }, { capabilities: {} });
-    client.setNotificationHandler(ToolListChangedNotificationSchema, () => { this.invalidateCatalog(client); });
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      recentSchemas.delete(this.schemaKey(name));
+      this.invalidateCatalog(client);
+    });
     const expanded = (values: Obj) => Object.fromEntries(Object.entries(values || {}).map(([key, value]) => [key, this.cloud ? String(value) : expand(String(value))]));
     const launch = !cfg.url && this.cloud?.launch(cfg.command, cfg.args || [], cfg.cwd || this.cwd || (await this.cloud.identity()).cwd, expanded(cfg.env));
     const authProvider = cfg.url ? await this.oauth?.providerFor(name, cfg, (values) => this.addSecrets(values)) : undefined;
@@ -414,6 +456,7 @@ export class MCP {
       let grants = this.described.get(name);
       if (!grants) this.described.set(name, grants = new Map());
       const fingerprint = definitionFingerprint(def);
+      this.rememberSchema(name, def);
       grants.set(a.tool, fingerprint);
       this.bind(client, a.tool, this.definitionRef(name, fingerprint));
       return this.safe(def);
@@ -474,7 +517,10 @@ export class MCP {
     const saved = a.cursor === undefined ? undefined : this.pages.get(a.cursor);
     assert(a.cursor === undefined || (saved && saved.server === name && saved.query === query && this.connections.get(name) === saved.client), "Invalid or expired MCP discovery cursor; start a fresh list");
     const page = await this.operation(name, "list", !saved, signal, async (client, options) => {
-      if (!saved && !this.catalog(client).pending) this.invalidateCatalog(client);
+      if (!saved && !this.catalog(client).pending) {
+        recentSchemas.delete(this.schemaKey(name));
+        this.invalidateCatalog(client);
+      }
       const page: Page = saved || { server: name, client, catalog: this.catalog(client), query, rows: [] };
       assert(client === page.client, "MCP connection changed");
       if (!page.rows.length) {

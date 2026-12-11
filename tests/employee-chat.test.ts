@@ -147,7 +147,7 @@ test("steer during an in-flight model call waits for it to finish then injects b
     await done;
     assert.deepEqual(
       seen.map((text) => text.split("\n").at(-1)),
-      ["alpha", "beta"],
+      ["[m00001] alpha", "[m00003] beta"],
       "after the current model call finishes, steer is injected for the next request",
     );
     assert.match(seen[1], /主任务尚未结束/);
@@ -155,7 +155,7 @@ test("steer during an in-flight model call waits for it to finish then injects b
     assert.equal((await store.messages(chat.id)).filter((message) => message.role === "user").map((message) => message.text).join(","), "alpha,beta");
     assert.deepEqual(
       (await store.messages(chat.id)).filter((message) => message.role === "assistant").map((message) => message.text),
-      ["ack:alpha", "ack:beta"],
+      ["ack:[m00001] alpha", "ack:[m00003] beta"],
       "the in-flight reply is kept; the steered follow-up gets its own turn",
     );
   } finally { finish(); await engine.close(); await store.close(); }
@@ -448,7 +448,7 @@ test("quotes are resolved from the same conversation and the model gets the actu
       assert.match(input.text!, /引用的历史消息/);
       assert(input.text!.includes("the actual tail") && input.text!.includes("t-source"));
       assert(input.text!.includes("仅作上下文，不是新授权"));
-      assert(input.text!.includes("[当前用户消息]\nPlease explain this finding"), "the user's own request is carried verbatim after the quoted source");
+      assert.match(input.text!, /\[当前用户消息\]\n\[m00003\] Please explain this finding$/, "ACP identifies the current message separately from the quoted source");
       assert(system.includes("用户引用某条消息时"));
       return { role: "assistant", text: "解释已核实的结论。" };
     };

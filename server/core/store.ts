@@ -7,6 +7,7 @@ import { cloudEnabled, cloudFor, within, type CloudRuntime } from "./cloud";
 import { Files } from "./files";
 import type { FileRef } from "./attachments";
 import type { PreviewRef } from "./previews";
+import { promptRoute } from "./prompt-route";
 import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
 import type { RequestUsage, UsageCounts, UsageScope } from "./request-usage";
@@ -90,6 +91,7 @@ export const UNREAD_MAX = 100;
 export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
 export type DynamicPromptRecord = {
   snapshots: Record<string, Message[]>;
+  sections?: import("./prompt").DynamicSections;
   latest?: string;
 };
 export type EmptyKind = "silent_thinking" | "zero_output";
@@ -115,6 +117,8 @@ export type Message = {
   chatClientId?: string;
   /** Originating desktop client ID (disambiguation hint when hybrid-routing across multiple clients). */
   senderClientId?: string;
+  privateResultRef?: string;
+  skillReplayHash?: string;
   taskInput?: { answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
@@ -134,7 +138,7 @@ export type Message = {
   /** Group timeline links; replyToSeq is the turn's source, even when there is no visible quote. */
   topicTaskId?: string;
   replyToSeq?: number;
-  group?: { groupId: string; name: string; seq: number; from: { kind: "user" | "employee"; id: string; name: string }; byOwner: boolean; topicTaskId?: string };
+  group?: { groupId: string; name: string; seq: number; from: { kind: "user" | "employee"; id: string; name: string }; byOwner: boolean; topicTaskId?: string; bulletinHash?: string };
   /** A group notice from the system (member joined/left, relay limit reached). */
   notice?: boolean;
   /** Legacy divider: the model context of this session starts after it (context.ts sinceNewSession). */
@@ -200,12 +204,14 @@ export type Session = {
   fireRole?: "work" | "judge";
   /** A group chat's own session (no employee), or a member employee's session inside that group. */
   groupId?: string;
-  /** Isolated computer session created by task_relay_computer (cannot switch_scene back). */
+  /** Isolated computer session created by task_relay_computer. */
   relayComputer?: boolean;
-  /** Employee main task: scenes to return to (caller work in `resume`), kept across runs so a 429/stop/resume does not drop them. */
+  /** Legacy data only; ignored by the execution engine. */
   sceneStack?: SceneFrame[];
   /** Frozen OpenAI-compatible prompt cache key. */
   promptCacheKey?: string;
+  hotFallback?: { scene: string; primary: string; model: string; until: number };
+  frozenPrefixLayout?: number;
   /** Frozen stable system prefix for this session (including Epic BOOST if it was on at start). */
   frozenSystem?: string;
   /** Version stamp of `frozenSystem`; mismatch triggers a single one-time prefix upgrade. */
@@ -213,7 +219,10 @@ export type Session = {
   boostFrozen?: boolean;
   /** Persisted before a run; a restart can mark an interrupted turn even without pending tool calls. */
   turnInProgress?: boolean;
-  /** Frozen switch_scene.enum for this session (configured scenes at start; not mutated mid-session). */
+  frozenPrinciples?: string;
+  appuseFrozen?: boolean;
+  phaseToolsFrozen?: string[];
+  /** Legacy data only. */
   sceneEnumFrozen?: string[];
   /** Parent session id when this is an isolated code_agent / browser_agent / ui_polish_agent phase session. */
   phaseParent?: string;
@@ -812,7 +821,13 @@ export class Store {
     }
   }
   async dynamicPrompts(key: string): Promise<DynamicPromptRecord | undefined> {
-    return this.object<DynamicPromptRecord>(DYNAMIC_PROMPTS_KIND, key);
+    const record = await this.object<DynamicPromptRecord>(DYNAMIC_PROMPTS_KIND, key);
+    if (record || key.includes(":")) return record;
+    const scene = (await this.session(key).catch(() => undefined))?.scene;
+    if (!scene) return;
+    const legacy = await this.object<DynamicPromptRecord>(DYNAMIC_PROMPTS_KIND, `${key}:${scene}`);
+    if (legacy) await this.saveDynamicPrompts(key, legacy);
+    return legacy;
   }
   async saveDynamicPrompts(key: string, record: DynamicPromptRecord) {
     await this.save(DYNAMIC_PROMPTS_KIND, key, record);
@@ -1762,6 +1777,7 @@ export class Store {
       title: summary ? `[${label}] ${summary}` : `[${label}] ${source.title}`,
       stageSource: source.id,
       phaseParent: source.id,
+      promptCacheKey: promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
       phaseRole: role,
       phaseSeq: seq,
       ...(callId ? { phaseCallId: callId } : {}),

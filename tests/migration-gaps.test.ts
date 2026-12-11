@@ -161,7 +161,7 @@ test("cancelling a thinking-only generation never triggers recovery or creates a
   } finally { await e.close(); await store.close(); }
 });
 
-test("setup virtual config is explicit-authorized, section-scoped and secret-preserving", async () => {
+test("chat tools reject configuration writes and only /easy expands", async () => {
   const { e, store, config } = await engine(),
     session = await store.newSession(),
     model = resolveModel(config, config.scenes.lightweight[0]),
@@ -184,17 +184,6 @@ test("setup virtual config is explicit-authorized, section-scoped and secret-pre
         model,
       ),
     );
-    tools.setupAccess = "provider";
-    const result = await tools.execute(
-      {
-        id: "x",
-        name: "write",
-        arguments: { path: "sqlite:config", content: JSON.stringify(value) },
-      },
-      model,
-    );
-    assert.equal(result.value.provider.p.apiKey, "__stored_secret__");
-    assert.equal((await e.config()).provider.p.apiKey, "test-key");
     const bad = { ...value, systemPrompt: "injected" };
     await assert.rejects(() =>
       tools.execute(
@@ -208,24 +197,20 @@ test("setup virtual config is explicit-authorized, section-scoped and secret-pre
     );
     const read = await tools.read({ path: "sqlite:config" });
     assert(!read.value.text.includes("test-key"));
-    assert.equal(builtinCommand("/plan x")?.goal, "x");
+    assert.equal(builtinCommand("/plan x"), undefined);
     assert.throws(() => builtinCommand("/easy"));
     assert(
       expandBuiltin({
         role: "user",
         text: "[m00001] /plan build thing",
-      })?.includes("实施计划"),
+      })?.endsWith("/plan build thing"),
     );
     assert(
       expandBuiltin({ role: "user", text: "/easy fix type" })?.includes(
         "不要运行或新增测试",
       ),
     );
-    assert(
-      expandBuiltin({ role: "user", text: "/setup select a model" })?.includes(
-        "仅允许修改provider、model和scenes",
-      ),
-    );
+    assert.equal(expandBuiltin({ role: "user", text: "/setup select a model" }), "/setup select a model");
   } finally {
     await tools.close();
     await e.close();

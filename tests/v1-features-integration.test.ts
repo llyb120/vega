@@ -342,17 +342,14 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.ok(!cfgText.includes("gpt-5"), "sqlite:config read must never expose admin model");
     assert.ok(cfgText.includes("adminSceneReady"));
 
-    // Operator writing sqlite:config during /setup updates ONLY personal config, never admin system config
-    aliceTools.setupAccess = "provider";
-    const aliceCfgWrite = await aliceTools.execute(
+    await assert.rejects(() => aliceTools.execute(
       {
         id: "tc-write-alice",
         name: "write",
         arguments: { path: "sqlite:config", content: JSON.stringify({ reuseAdmin: true }) },
       },
       dummyModel,
-    );
-    assert.ok(!aliceCfgWrite.error, `operator sqlite:config personal write should succeed: ${JSON.stringify(aliceCfgWrite)}`);
+    ), /Configuration writes via chat tools are disabled/);
     const adminCfgAfterAliceWrite = await instance.engine.systemConfig();
     assert.equal(adminCfgAfterAliceWrite.provider?.openai?.apiKey, "sk-sys-ultra-secret-999");
 
@@ -367,7 +364,6 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     const viewerCfgText = String(viewerCfgRead.value?.text ?? viewerCfgRead.text ?? "");
     assert.ok(!viewerCfgText.includes("sk-sys-ultra-secret-999"));
     assert.ok(!viewerCfgText.includes("gpt-5"));
-    viewerTools.setupAccess = "provider";
     await assert.rejects(
       () =>
         viewerTools.execute(
@@ -378,7 +374,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
           },
           dummyModel,
         ),
-      /只读账号不能修改配置/,
+      /Configuration writes via chat tools are disabled/,
       "viewer must be blocked from writing sqlite:config",
     );
   } finally {

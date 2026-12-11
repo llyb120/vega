@@ -179,9 +179,8 @@ test("visible tools and branches follow session, scene and permission like the o
   assert(!commands({ kind: "normal" }, "employee_task_manage").includes("resume"), "resume/answer/stop are chat-only");
   assert(commands(chat, "employee_task_manage").includes("stop"));
   assert(names(chat).includes("memory_propose"), "owner chat exposes memory_propose");
-  assert.deepEqual(names({ kind: "chat", member: true }), ["employee_status", "employee_task_create", "employee_task_inspect", "employee_task_manage", "vault_get", "vault_list"]);
-  assert(!names({ kind: "chat", member: true }).includes("memory_propose"), "group guest has no memory tools");
-  assert(!/update|set_instructions|set_profile|reschedule|cancel/.test(commands({ kind: "chat", member: true }, "employee_task_manage")));
+  assert.deepEqual(employeeTools({ kind: "chat", member: true, group: true }), employeeTools(chat));
+  assert.throws(() => toInternal("memory_search", {}, { kind: "chat", member: true }), ArgumentError);
   const main = names({ kind: "task" });
   assert.deepEqual(main, ["employee_status", "employee_task_create", "employee_task_inspect", "memory_manage", "memory_propose", "memory_search", "task_ask_user", "task_complete", "task_progress", "task_request_approval", "task_reschedule", "task_wait", "vault_get", "vault_list"]);
   const computer = names({ kind: "task", computer: true });
@@ -263,12 +262,12 @@ test("dispatch and status descriptions steer away from copied tool names and red
   assert.deepEqual(Object.keys((status.parameters as any).properties), ["taskId", "templateId", "includeSilent", "dedupeKey", "status", "memoryQuery"]);
 });
 
-test("memory prompt: tool-list gate and owner remember-now rule", async () => {
+test("memory prompt: runtime permission gate and owner remember-now rule", async () => {
   const { readFileSync } = await import("node:fs");
   const prompt = readFileSync("server/core/prompt.ts", "utf8");
-  assert.match(prompt, /以本轮工具列表为准：有 memory_propose 就能写/);
+  assert.match(prompt, /非归属用户不可读取或写入记忆，即使工具表中保留记忆工具/);
   assert.match(prompt, /归属用户要求记住的跨会话偏好或事实/);
-  assert.match(prompt, /记忆工具仍按本轮列表使用/);
+  assert.match(prompt, /记忆工具仍按本轮权限使用/);
   assert(!/schema 无记忆写入权限/.test(prompt));
 });
 
@@ -296,7 +295,7 @@ test("task_wait vs task_ask_user guidance stays generic and prefers scheduled sl
     assert(!/未触达或不确定时如实告知/.test(text));
     assert(!/TAPD|notify=1/i.test(text));
   }
-  assert.match(waitDesc, /1→5→10→15→30→60/);
+  assert.match(waitDesc, /1→3→4→10→15→30→60/);
   assert.match(waitDesc, /发送报错、提交结果不明或已有明确证据/);
   assert.match(waitDesc, /不要自行在 checkpoint 编造/);
   assert.match(waitDesc, /task_progress.*非阻塞告知/);
@@ -304,7 +303,7 @@ test("task_wait vs task_ask_user guidance stays generic and prefers scheduled sl
   assert(!/最大等待次数/.test(waitDesc), "normal tasks should not be shown recurring wait-count cap wording");
   assert(!/持续无回复时在后续唤醒中再按 checkpoint 升级/.test(waitDesc));
   const recWaitDesc = employeeTools({ kind: "task", taskId: "child-1", recurringRun: true }).find((t) => t.name === "task_wait")!.description;
-  assert.match(recWaitDesc, /最大等待次数与本周期截止时间约束/);
+  assert.equal(recWaitDesc, waitDesc, "the recurring limit is described dynamically and enforced at execution");
   assert.match(EMPLOYEE_TASK_RULES, /发送失败、提交结果不明或有明确证据/);
   assert.match(EMPLOYEE_TASK_RULES, /普通任务不限自动复查次数/);
   assert.match(EMPLOYEE_TASK_RULES, /切勿自行在 checkpoint 编造/);
@@ -351,25 +350,19 @@ test("memory_propose uses MEMORY_CLAIM_MAX=300, vault_get exposes delivery='file
   assert.match(taskByName.task_reschedule.description, /不改动模板周期/);
 });
 
-test("recurringRun & recurringSpawn tool contexts hide/forbid rescheduling & delayed fan-out; pure long bash sleep is blocked", async (t) => {
+test("recurringRun & recurringSpawn share tool schemas but forbid rescheduling & delayed fan-out; pure long bash sleep is blocked", async (t) => {
   const names = (ctx: ToolContext) => employeeTools(ctx).map((d) => d.name);
 
-  // 1. Recurring run hides task_reschedule, omits runAt/delayMinutes on employee_task_create, and requires dedupeKey
+  // Wire schema is shared; toInternal must still reject every restricted operation.
   const recCtx: ToolContext = { kind: "task", taskId: "child-1", recurringRun: true };
-  const recTools = employeeTools(recCtx);
-  assert.equal(names(recCtx).includes("task_reschedule"), false, "recurringRun must hide task_reschedule");
-  assert.equal(names(recCtx).includes("task_wait"), true, "recurringRun keeps bounded task_wait");
-  const recCreate = recTools.find((d) => d.name === "employee_task_create")!;
-  assert.equal((recCreate.parameters as any).properties.runAt, undefined);
-  assert.equal((recCreate.parameters as any).properties.delayMinutes, undefined);
-  assert.ok((recCreate.parameters as any).required.includes("dedupeKey"));
+  assert.deepEqual(employeeTools(recCtx), employeeTools({ kind: "task" }));
+  assert.throws(() => toInternal("employee_task_create", { instructions: "loop" }, recCtx), ArgumentError);
   assert.throws(() => toInternal("task_reschedule", { delayMinutes: 1 }, recCtx), ArgumentError);
   assert.throws(() => toInternal("employee_task_create", { instructions: "loop", dedupeKey: "k1", delayMinutes: 1 }, recCtx), ArgumentError);
 
-  // 2. Recurring spawn (T_spawn) hides both task_reschedule and employee_task_create
+  // Recurring spawn cannot dispatch further tasks.
   const spawnCtx: ToolContext = { kind: "task", taskId: "spawn-1", recurringSpawn: true };
-  assert.equal(names(spawnCtx).includes("task_reschedule"), false);
-  assert.equal(names(spawnCtx).includes("employee_task_create"), false);
+  assert.deepEqual(employeeTools(spawnCtx), employeeTools({ kind: "task", member: true }));
   assert.equal(names(spawnCtx).includes("task_wait"), true);
   assert.throws(() => toInternal("task_reschedule", { delayMinutes: 1 }, spawnCtx), ArgumentError);
   assert.throws(() => toInternal("employee_task_create", { instructions: "2hop", dedupeKey: "k2" }, spawnCtx), ArgumentError);

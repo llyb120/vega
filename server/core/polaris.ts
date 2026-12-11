@@ -104,7 +104,7 @@ function polarisThinkingKey(model: Model): string {
 
 /** Disable thinking on the lightweight Polaris model when supported by the provider protocol. */
 export function polarisThinkingOffModel(model: Model): Model | undefined {
-  if (!model.reasoning || model.api === "devin") return undefined;
+  if (!model.reasoning) return undefined;
   const options = structuredClone(model.options || {});
   if (options.supportsThinkingToggle === false) return undefined;
   const current = options.reasoningEffort || options.reasoning_effort || options.reasoning?.effort;

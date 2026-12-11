@@ -473,9 +473,9 @@ test("one-click script generation calls the coding model and auto-repairs invali
     let liveNetworkCalled = false;
     engine.triggers.request = async () => { liveNetworkCalled = true; return { ok: true, status: 200, headers: {}, text: "{}" }; };
 
-    const calls: { model: string; scene?: string; usage?: any; messages: any[] }[] = [];
+    const calls: { model: string; cacheKey: string; scene?: string; usage?: any; messages: any[] }[] = [];
     engine.providers.chat = (async (model: any, _system: string, messages: any[], _tools: any, _sig: any, _emit: any, _sess: any, _cache: any, _defer: any, usage: any, scene?: string) => {
-      calls.push({ model: model.selection, scene, usage, messages: JSON.parse(JSON.stringify(messages)) });
+      calls.push({ model: model.selection, cacheKey: _cache, scene, usage, messages: JSON.parse(JSON.stringify(messages)) });
       // First attempt intentionally returns an unguarded JSON.parse that fails dry-run on plain text!
       if (calls.length === 1) {
         return {
@@ -512,7 +512,9 @@ test("one-click script generation calls the coding model and auto-repairs invali
     assert.equal(liveNetworkCalled, false, "script validation during generation must use dry-run http and never hit live network");
     assert.equal(calls.length, 2, "must auto-repair failed draft in one retry");
     assert.equal(calls[0].model, "fixture/coder", "must use the coding scene model");
-    assert.equal(calls[0].scene, "coding");
+    assert.equal(calls[0].scene, "trigger-script");
+    assert.match(calls[0].cacheKey, /^trigger-script:/);
+    assert.equal(calls[0].cacheKey, calls[1].cacheKey);
     assert.equal(calls[0].usage?.userId, alice.id);
     assert.equal(generated.model, OPAQUE_ADMIN_MODEL_LABEL, "non-admin reusing admin config must not see admin model ID");
     assert.equal(generated.summary, "消息包含【告警】时异步推送企业微信文本消息");

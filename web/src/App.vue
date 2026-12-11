@@ -512,12 +512,12 @@ async function cancelCurrentSession() {
   }
 }
 const rootSessions = computed(() =>
-  sessions.value.filter((s) => !s.stageSource),
+  sessions.value.filter((s) => !s.phaseRole),
 );
 const rootSession = computed(() => {
   let session = current.value;
   const seen = new Set();
-  while (session?.stageSource && !seen.has(session.id)) {
+  while (session?.phaseRole && session.stageSource && !seen.has(session.id)) {
     seen.add(session.id);
     session = sessions.value.find((s) => s.id === session.stageSource);
   }
@@ -528,7 +528,7 @@ const stagePath = computed(() => {
   const seen = new Set(path.map((s) => s.id));
   while (path.length) {
     const child = sessions.value.find(
-      (s) => s.stageSource === path.at(-1).id && !seen.has(s.id),
+      (s) => s.phaseRole && s.stageSource === path.at(-1).id && !seen.has(s.id),
     );
     if (!child) break;
     path.push(child);
@@ -1326,11 +1326,7 @@ const chatOutbox = useOutbox({
   },
   onSent: async (entry, result, ctx) => {
     if (current.value?.id === entry.sessionId) {
-      if (result?.id && result.id !== entry.sessionId) {
-        await Promise.all([bootstrap(), selectSession({ id: result.id })]);
-      } else {
-        await refreshCurrent();
-      }
+      await refreshCurrent();
       await scrollBottom();
     }
     const bucket = chatOutbox.store.bucket(ctx.key);
@@ -1659,7 +1655,6 @@ function handleEvent(event) {
   if (view.value === "group" && event.session && !event.taskId && DRAWER_CHAT_EVENT_TYPES.has(event.type)) {
     drawerEmployeeEvent.value = event;
   }
-  const switchFinished = event.type === "tool_end" && event.data?.call?.name === "switch_scene";
   if (event.session && event.session === inspectedSession.value) {
     if (event.type === "message_start") inspectedModel.value = event.data?.model || "";
     else if (["message_end", "scene", "error", "done"].includes(event.type)) inspectedModel.value = "";
@@ -1755,7 +1750,6 @@ function handleEvent(event) {
     return;
   }
   if (event.taskId) {
-    if (switchFinished && event.session === employeeSession.value) employeeSessionVersion.value++;
     if (
       ["started", "message_end", "compacted", "error", "done", "user", "steer"].includes(
         event.type,
@@ -1878,7 +1872,6 @@ function handleEvent(event) {
       activeTools.value = activeTools.value.filter(
         (t) => t.id !== event.data.call.id,
       );
-      if (switchFinished) background(refreshCurrentSoon());
       break;
     case "error":
       error.value = event.data;
@@ -2864,7 +2857,7 @@ const unread = useUnread(
       </div>
       <template v-if="view === 'chat'">
         <PageHeader :title="conversationTitle" :subtitle="current ? (current.cwd || project) : '随时开始一个新对话'">
-          <template #title-extra><span v-if="current?.stageSource" class="pill">Stage</span><span v-if="isRunning" class="pill green"><span class="dot ok pulse"></span>执行中</span></template>
+          <template #title-extra><span v-if="current?.phaseRole" class="pill">阶段记录</span><span v-if="isRunning" class="pill green"><span class="dot ok pulse"></span>执行中</span></template>
           <select v-if="stagePath.length > 1" class="stage-switch" aria-label="切换会话 Stage" :value="current?.id" @change="selectSession(stagePath.find((s) => s.id === $event.target.value))">
             <option :value="stagePath[0].id">主对话</option>
             <option v-for="(stage, i) in stagePath.slice(1)" :key="stage.id" :value="stage.id">Stage {{ i + 1 }} · {{ stage.title }}</option>

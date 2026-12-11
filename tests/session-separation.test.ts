@@ -68,7 +68,9 @@ test("ordinary conversations do not depend on employee state, schedule or task r
     const rules = await tools.rules(model);
     assert(rules.includes("普通会话"));
     assert(rules.includes("不受热心市民的启用状态或工作时间限制"));
-    assert((await tools.definitions(model)).some((tool) => tool.name === "browser_act"));
+    const normal = await tools.definitions(model);
+    assert(normal.some(tool => tool.name === "browser_agent"));
+    assert(!normal.some(tool => tool.name === "browser_act"), "only the browser specialist can act on pages");
     assert(!(await tools.definitions(model)).some((tool) => tool.name.startsWith("vault_")), "a plain session belongs to no employee and has no vault");
     assert(!rules.includes("[密码本]"));
     const readOnlyTools = await Tools.create(engine, await store.newSession({ title: "readonly", readOnly: true }), config, new AbortController().signal, () => {});
@@ -184,6 +186,9 @@ test("legacy persisted agentChild session stays filtered from bootstrap and rema
     ownerId: adminId,
     readOnly: false,
   });
+  const retiredStage = await fetch(`${base}/api/sessions/${normalSession.id}/stage`, {method:"POST", headers, body:"{}"});
+  assert.equal(retiredStage.status, 404);
+  assert.deepEqual(await application.store.sessionsByStageSource(normalSession.id), []);
   const legacyChild = await application.store.newSession({
     title: "[分身] legacy",
     ownerId: adminId,

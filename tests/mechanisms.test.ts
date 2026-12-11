@@ -16,7 +16,6 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Chrome } from "../server/core/chrome";
 import { Engine } from "../server/core/engine";
 import { compileScript, parse } from "@vue/compiler-sfc";
-import { envelope, fieldBytes, fieldNumber } from "../server/core/devin";
 import { chromeCall, employeeCall } from "./public-call";
 const cleanup: (() => any)[] = [];
 afterEach(async () => {
@@ -100,12 +99,12 @@ test("native thinking-only employee chat recovers once without scene downgrades 
   const url = await http(async (req: any, res: any) => {
     for await (const _chunk of req) { /* drain the binary fixture request */ }
     requests++;
-    const result = requests === 1 ? fieldBytes(9, "I need to respond") : fieldBytes(3, "收到，我会按你的要求处理。");
-    res.setHeader("Content-Type", "application/connect+proto");
-    res.end(Buffer.concat([envelope(Buffer.concat([result, fieldNumber(5, 1)])), envelope(Buffer.from("{}"), 2)]));
+    res.setHeader("Content-Type", "text/event-stream");
+    const delta = requests === 1 ? { reasoning_content: "I need to respond" } : { content: "收到，我会按你的要求处理。" };
+    res.end(`data: ${JSON.stringify({choices:[{delta, finish_reason:"stop"}]})}\n\ndata: [DONE]\n\n`);
   });
   const e = await setup(url), config = await e.config();
-  config.provider.p.api = "devin";
+  config.provider.p.api = "openai-completions";
   await e.store.put("config", config);
   e.catalog.resolve = async () => resolveModel(config);
   const employee = await e.employee.for((await e.employee.create({ name: "Native assistant" }, "owner")).id), session = await employee.chat("owner");

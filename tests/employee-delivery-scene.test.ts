@@ -219,7 +219,7 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
   } finally { await engine.close(); await store.close(); }
 });
 
-test("legacy sceneStack session stopped mid-computer and resumed: retained work survives, task_complete from computer returns to the caller first and is executed once", async () => {
+test("stopped legacy computer task resumes without reviving retired caller work", async () => {
   const { store, engine, employee, driver, add, segment, deliveries } = await fixture();
   let phase = 0, work = "", stopping: Promise<unknown> | undefined;
   engine.providers.chat = async (model, _system, messages) => {
@@ -234,13 +234,7 @@ test("legacy sceneStack session stopped mid-computer and resumed: retained work 
     if (phase === 3) return plan("completed");
     if (phase === 4) {
       assert.equal(model.selection, "p/vision");
-      return call("early", "employee", { action: "complete", text: "已截图。", summary: "已完成。" });
-    }
-    if (phase === 5) {
-      assert.equal(model.selection, "p/light", "returned to the caller before delivering");
-      assert(lastTool(messages, "task_complete").error);
-      const caller = messages.findLast(m => m.role === "user" && m.runtime !== "dynamic")!.text!;
-      assert(caller.includes("task_complete was not executed") && caller.includes("写出完整清单正文"));
+      assert(!messages.some(m => m.text?.includes("task_complete was not executed")));
       return { role: "assistant", text: BODY, calls: [{ id: "done", ...employeeCall({ action: "complete", text: "清单已写出。", summary: "清单已交付。" }) }] };
     }
     throw Error("unexpected extra model turn " + phase);
@@ -257,13 +251,12 @@ test("legacy sceneStack session stopped mid-computer and resumed: retained work 
     await employee.control({ action: "resume", id: job.id, text: "请继续" });
     job = await segment(employee.task(await employee.state(), job.id));
     assert.equal(job.status, "done");
-    assert.equal(phase, 5);
+    assert.equal(phase, 4);
     assert.equal(driver.length, 1);
     assert.equal(job.deliverable, BODY, "text written in the same message as task_complete is the delivered body");
     assert.equal((await store.messages(work)).filter(m => m.name === "task_complete" && !m.error).length, 1);
     assert.equal((await deliveries()).length, 1);
-    assert.equal((await store.session(work)).scene, "lightweight");
-    assert.equal((await store.session(work)).sceneStack, undefined);
+    assert.equal((await store.session(work)).scene, "computer");
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -305,7 +298,7 @@ test("legacy sceneStack: a plain reply mid-computer without caller work keeps th
     if (phase === 1) return { role: "assistant", text: "页面加载中。" };
     if (phase === 2) {
       assert.equal(model.selection, "p/vision", "browser capability is not hidden mid-work");
-      assert.match(JSON.stringify(messages), /任务交付后会话自动恢复到「lightweight」/);
+      assert.doesNotMatch(JSON.stringify(messages), /任务交付后会话自动恢复到「lightweight」/);
       return plan("completed");
     }
     if (phase === 3) return call("done", "employee", { action: "complete", text: "已打开。", summary: "已打开。" });
@@ -323,7 +316,7 @@ test("legacy sceneStack: a plain reply mid-computer without caller work keeps th
     await employee.update(state => { const t = employee.task(state, job.id); t.status = "queued"; t.nextCheckAt = 0; });
     job = await segment(employee.task(await employee.state(), job.id));
     assert.equal(job.status, "done");
-    assert.equal((await store.session(job.workSession!)).scene, "lightweight");
+    assert.equal((await store.session(job.workSession!)).scene, "computer");
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -334,14 +327,9 @@ test("legacy sceneStack: returning to a caller scene whose models were removed s
     phase++;
     if (phase === 1) {
       const config = await engine.config(); config.scenes!.lightweight = []; await store.put("config", config);
-      return { role: "assistant", text: "截图完成。" };
-    }
-    if (phase === 2) {
-      assert.equal(model.selection, "p/vision");
-      assert.match(messages.findLast(m => m.role === "user" && m.runtime !== "dynamic")!.text!, /无法返回「lightweight」（场景「lightweight」未配置模型），留在当前「computer」场景完成下面的调用方工作[\s\S]*整理结论/);
       return plan("completed");
     }
-    if (phase === 3) return call("done", "employee", { action: "complete", deliverableRef: [], text: "结论已整理。", summary: "完成。" });
+    if (phase === 2) return call("done", "employee", { action: "complete", deliverableRef: [], text: "结论已整理。", summary: "完成。" });
     throw Error("unexpected extra model turn " + phase);
   };
   withModel(engine);
@@ -351,10 +339,9 @@ test("legacy sceneStack: returning to a caller scene whose models were removed s
     await employee.update(state => { employee.task(state, added.id).workSession = legacy.id; });
     const job = await segment(employee.task(await employee.state(), added.id));
     assert.equal(job.status, "done");
-    assert.equal(phase, 3);
+    assert.equal(phase, 2);
     const session = await store.session(job.workSession!);
-    assert.equal(session.scene, "computer", "no origin model: stays where it can run");
-    assert.equal(session.sceneStack, undefined);
+    assert.equal(session.scene, "computer", "retired caller frames cannot switch models");
   } finally { await engine.close(); await store.close(); }
 });
 

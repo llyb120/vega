@@ -558,6 +558,22 @@ test("completed background write job sets live.ready and resumes original task B
 // 4. Yield Point 1 — Turn-Boundary Time-Slicing + RunRuntimeState Retention
 // ---------------------------------------------------------------------------
 
+test("large measured cache hits extend only the default quantum, never an operator limit", (t) => {
+  const engine = Object.create(Engine.prototype);
+  const ms = process.env.VEGA_TURN_QUANTUM_MS, turns = process.env.VEGA_TURN_QUANTUM_TURNS;
+  delete process.env.VEGA_TURN_QUANTUM_MS;
+  delete process.env.VEGA_TURN_QUANTUM_TURNS;
+  t.after(() => {
+    if (ms !== undefined) process.env.VEGA_TURN_QUANTUM_MS = ms;
+    if (turns !== undefined) process.env.VEGA_TURN_QUANTUM_TURNS = turns;
+  });
+  assert.deepEqual(engine.resolveTurnQuantum(19999), { maxMs: 45000, maxTurns: 4 });
+  assert.deepEqual(engine.resolveTurnQuantum(20000), { maxMs: 90000, maxTurns: 8 });
+  engine.turnQuantumTurns = 2;
+  engine.turnQuantumMs = 1000;
+  assert.deepEqual(engine.resolveTurnQuantum(99999), { maxMs: 1000, maxTurns: 2 });
+});
+
 test("Yield Point 1 yields Control Slot at turn boundary under contention, preserves RunRuntimeState, and runs straight through when uncontended", { timeout: 12000 }, async (t) => {
   const { engine, store, cwd, makeEmployee, start } = await createFixture(t, { globalSlots: 1, perEmployeeSlots: 1 });
   engine.turnQuantumTurns = 2;
@@ -901,7 +917,7 @@ test("task_complete terminates detached and waitable bash jobs; clientInUse chec
   completeBashJob(remoteJob, { output: "ok", exitCode: 0 });
   assert.equal(await engine.clientInUse("hybrid-client-99"), false, "clientInUse clears once remote job completes");
 
-  // Hygiene assertions: STANDALONE_TOOLS, attachDynamic boundary (isolated phase specialists do NOT re-anchor/duplicate dynamic; switch_scene does), CODING_RULES guidance.
+  // A retired tool receipt cannot create a dynamic boundary.
   assert.equal(STANDALONE_TOOLS.has("task_reschedule"), true);
   const snapshots = new Map<string, Message[]>();
   const rows: Message[] = [
@@ -918,7 +934,7 @@ test("task_complete terminates detached and waitable bash jobs; clientInUse chec
     { seq: 5, role: "tool", callId: "s1", name: "switch_scene", text: "switched" },
   ];
   const withSwitchDyn = attachDynamic(switchRows, "POST_SWITCH_DYNAMIC", snapshots);
-  assert.equal(withSwitchDyn.at(-1)?.text, "POST_SWITCH_DYNAMIC", "switch_scene remains a dynamic prompt boundary");
+  assert.notEqual(withSwitchDyn.at(-1)?.text, "POST_SWITCH_DYNAMIC", "legacy tool receipt is not a dynamic boundary");
   assert.match(CODING_RULES, /background=true/);
   assert.match(CODING_RULES, /bash_poll\(wait=0\)/);
   assert.match(CODING_RULES, /Windows/);

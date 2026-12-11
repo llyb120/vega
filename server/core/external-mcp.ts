@@ -331,8 +331,6 @@ export async function sendExternalMessage(engine: Engine, user: User, record: Ex
   const targets = await visibleTargets(engine, user, record);
   const text = textOf(input.message) || textOf(input.text);
   const { target, message } = interpretDelivery(text, textOf(input.target), targets);
-  // /setup 会打开全局配置写入。对外连接只负责把话送进现有对话，不能借此改设置或密码本。
-  check(!/^\s*\/setup(?:\s|$)/i.test(message), 400, "对外 MCP 不能修改系统设置或密码本");
   if (target.type === "group") {
     const saved = await engine.groups.send(user, target.id, { text: message, clientMessageId: id("m") });
     return {

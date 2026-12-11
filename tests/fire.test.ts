@@ -16,6 +16,7 @@ test("Fire executes independent work/judge stages, rejects unverifiable work and
         0,
         "A phase inherited another phase transcript",
       );
+      assert.equal((await store.session(session)).promptCacheKey, `fire:${root.id}`);
       prompts.push(message.text || "");
       await store.append(session, message);
       calls++;

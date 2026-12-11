@@ -206,22 +206,14 @@ export function convertCatalog(
         : (info?.tool_call ?? true);
     if (!toolCall) continue;
     const endpoints = entry.supported_endpoints;
-    const special = ["gpt-6-astra", "gpt-6.1-sol"].includes(
-      id.split("/").at(-1),
-    );
     let api: string | undefined;
-    if (Array.isArray(endpoints))
-      api =
-        endpoints.includes("/responses") && special
-          ? "openai-responses"
-          : endpoints.includes("/chat/completions") && !special
-            ? "openai-completions"
-            : endpoints.includes("/responses")
-              ? "openai-responses"
-              : endpoints.includes("/messages")
-                ? "anthropic-messages"
-                : undefined;
-    else api = npmAPI(providerInfo?.provider?.npm || npm);
+    if (Array.isArray(endpoints)) {
+      if (/claude/i.test(id) && endpoints.includes("/messages")) api = "anthropic-messages";
+      else if (/^(?:gpt-[56]|o[34])(?:[.:-]|$)/i.test(id.split("/").at(-1)) && endpoints.includes("/responses")) api = "openai-responses";
+      else if (endpoints.includes("/chat/completions")) api = "openai-completions";
+      else if (endpoints.includes("/responses")) api = "openai-responses";
+      else if (endpoints.includes("/messages")) api = "anthropic-messages";
+    } else api = npmAPI(providerInfo?.provider?.npm || npm);
     if (!api) continue;
     const model: Obj = {};
     if (api !== "openai-completions") model.api = api;

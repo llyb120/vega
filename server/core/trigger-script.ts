@@ -1222,6 +1222,7 @@ export async function generateTriggerScript(
     try {
       const model = await engine.catalog.resolve(config, selection);
       const messages: Message[] = [{ role: "user", text: JSON.stringify(payload, null, 2) }];
+      const cacheKey = `trigger-script:${crypto.randomUUID()}`;
       for (let attempt = 0; attempt < 2; attempt++) {
         const reply = await engine.providers.chat(
           model,
@@ -1231,10 +1232,10 @@ export async function generateTriggerScript(
           abort,
           undefined,
           undefined,
-          undefined,
+          cacheKey,
           false,
-          { userId, task: "__trigger_script__", scene: "coding" },
-          "coding",
+          { userId, task: "__trigger_script__", scene: "trigger-script" },
+          "trigger-script",
         );
         const extracted = extractGeneratedScript(reply);
         if (!extracted) {

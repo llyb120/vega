@@ -81,8 +81,8 @@ export type EffectiveConfig = Config & {
 export const DEFAULT_GLOBAL_SLOTS = 3;
 export const DEFAULT_PER_EMPLOYEE_SLOTS = 3;
 /** Default context management mode is ACP; only explicit `"auto"` opts out. */
-export function resolveContextMode(config?: { contextMode?: string } | null): "acp" | "auto" {
-  return config?.contextMode === "auto" ? "auto" : "acp";
+export function resolveContextMode(_config?: { contextMode?: string } | null): "acp" {
+  return "acp";
 }
 /** Clamp scheduler slot settings; invalid values fall back to defaults. */
 export function schedulerLimits(config: { scheduler?: SchedulerConfig } | null | undefined) {
@@ -204,6 +204,7 @@ export type Model = {
   providerScope?: ProviderScope;
   providerUserId?: string;
   provider: string;
+  preset?: string;
   id: string;
   api: string;
   baseURL: string;
@@ -303,7 +304,6 @@ export const protocols = [
   "openai-responses",
   "anthropic-messages",
   "codebuddy",
-  "devin",
 ];
 
 export const SCENE_KEYS = ["lightweight", "coding", "computer", "ui_polish"] as const;
@@ -467,6 +467,7 @@ export function resolveModel(
     providerScope: userScoped ? "user" : "system",
     ...(userScoped && effective._userId ? { providerUserId: effective._userId } : {}),
     provider,
+    ...(p.preset ? { preset: p.preset } : {}),
     id: m.localModel || key,
     api,
     baseURL: baseURL.replace(/\/$/, ""),
@@ -484,15 +485,28 @@ export function resolveModel(
     options: opts,
   };
 }
+export function normalizeLegacyConfig(config: Config): Config {
+  if (config.contextMode === "auto") config.contextMode = "acp";
+  const removed = new Set(Object.entries(config.provider || {}).filter(([, p]) => p?.api === "devin" || p?.preset === "devin" || p?.localAuth === "devin").map(([id]) => id));
+  if (!removed.size) return config;
+  config.provider = Object.fromEntries(Object.entries(config.provider).filter(([id]) => !removed.has(id)));
+  const keep = (selection?: string) => !removed.has((selection || "").split("/")[0]);
+  if (!keep(config.model)) config.model = "";
+  if (config.scenes) config.scenes = Object.fromEntries(Object.entries(config.scenes).map(([scene, rows]) =>
+    [scene, Array.isArray(rows) ? rows.filter(row => keep(sceneModelSelection(row)?.model)) : rows]));
+  return config;
+}
 export function validateConfig(c: Config) {
+  normalizeLegacyConfig(c);
   validateCodingExecutor(c.codingExecutor);
   validatePhaseBudgets(c.phaseBudgets);
   for (const p of Object.values(c.provider || {})) validateContextRules(p.contextRules);
   if (c.model) resolveModel(c);
   assert(
     !c.contextMode || ["auto", "acp"].includes(c.contextMode),
-    "contextMode must be auto or acp",
+    "Unknown context mode",
   );
+  if (c.contextMode === "auto") c.contextMode = "acp";
   for (const [scene, models] of Object.entries(c.scenes || {})) {
     assert(
       ["lightweight", "coding", "computer", "ui_polish"].includes(scene) &&
@@ -552,7 +566,7 @@ const aliases: Obj = {
 };
 const clientKeys = new Set([
   "__nativeSupportsToolCall",
-  "__devinVersion",
+  "cacheSystemOnly",
   "tokenizer",
   "responsesContinuation",
   "supportsPreviousResponseId",
@@ -566,6 +580,7 @@ const clientKeys = new Set([
   "supportsReasoningEffort",
   "supportsThinkingToggle",
   "supportsLongCacheRetention",
+  "explicitCacheControl",
   "requiresReasoningContentOnAssistantMessages",
   "sendSessionAffinityHeaders",
   "supportsImages",
@@ -575,9 +590,6 @@ const clientKeys = new Set([
   "codebuddyModel",
   "codebuddyPackage",
   "codebuddyProxy",
-  "devinCli",
-  "devinModel",
-  "devinProxy",
 ]);
 export function wireOptions(m: Model) {
   const opts: Obj = {};

@@ -47,6 +47,27 @@ import {
 } from "../server/core/soul";
 import { resolveContextRefs } from "../server/core/phase-context";
 
+test("auxiliary completion calls route by cacheKey and mark only reusable blocks for one-shot scenes", async t => {
+  const bodies: any[] = [], headers: any[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString())); headers.push(req.headers);
+    res.setHeader("content-type", "application/json"); res.end(JSON.stringify({choices:[{message:{content:"ok"},finish_reason:"stop"}]}));
+  });
+  server.listen(0,"127.0.0.1"); await once(server,"listening");
+  t.after(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+  const model = resolveModel({model:"p/m",provider:{p:{api:"openai-completions",baseURL:`http://127.0.0.1:${(server.address() as AddressInfo).port}`,models:{m:{}},options:{explicitCacheControl:true,sendSessionAffinityHeaders:true}}}});
+  model.opencodeGateway = true; model.options.thinkingFormat = "opencode";
+  const p = new Providers();
+  for (const scene of ["memory-audit", "town-drama", "trigger-script"]) await p.chat(model, "sys", [{role:"user",text:"unique"}], [{name:"inspect",description:"inspect",parameters:{type:"object"}}], AbortSignal.timeout(4000), undefined, "", "batch-key", false, undefined, scene);
+  for (const h of headers) { assert.equal(h["x-session-id"], "batch-key"); assert.equal(h["x-opencode-session"], "batch-key"); }
+  for (const b of bodies.slice(0,2)) {
+    assert(b.messages[0].content[0].cache_control && b.tools[0].cache_control);
+    assert(!JSON.stringify(b.messages[1]).includes("cache_control"));
+  }
+  assert(bodies[2].messages.at(-1).content.at(-1).cache_control);
+});
+
 test("A1.1: Catalog.models() returns warm 60s RAM cache before querying SQLite model-cache", async (t) => {
   const store = await Store.open(":memory:");
   t.after(() => store.close());
@@ -146,7 +167,7 @@ test("A3.2 & A2.1: attachDynamic skips code_agent/browser_agent re-anchoring, de
     name: "memory_propose",
     text: '{"status":"draft"}',
   });
-  assert.equal(await p.hasPersistedDynamicSnapshot(store, key, [u1, a1, r1, a2, r2, a3, r3]), false);
+  assert.equal(await p.hasPersistedDynamicSnapshot(store, key, [u1, a1, r1, a2, r2, a3, r3]), true);
   const afterMemSame = await p.dynamicPromptPersisted(store, key, [u1, a1, r1, a2, r2, a3, r3], "DYN-1\n\n" + BOOST);
   assert.deepEqual(afterMemSame.slice(0, afterBrowser.length), afterBrowser);
   assert.equal(afterMemSame.filter((m) => m.runtime === "dynamic").length, 1, "identical dynamic on tool boundary is deduped");
@@ -168,15 +189,15 @@ test("A3.2 & A2.1: attachDynamic skips code_agent/browser_agent re-anchoring, de
   const turn2 = await pRestarted.dynamicPromptPersisted(store, key, [u1, a1, r1, a2, r2, a3, r3, a4, r4, u2], "DYN-1\n\n" + BOOST);
   assert.deepEqual(turn2.slice(0, afterRead.length), afterRead);
   assert.equal(turn2.at(-1)?.runtime, "dynamic");
-  assert.equal(turn2.at(-1)?.text, "DYN-1\n\n" + BOOST);
+  assert.equal(turn2.at(-1)?.text, BOOST, "identical body is not needed for the per-turn reminder");
   assert.equal(turn2.filter((m) => m.runtime === "dynamic").length, 2);
 
-  // Direct attachDynamic with changed text on memory_propose still attaches the updated dynamic snapshot.
+  // Memory tools never rebuild the user boundary, even if volatile context changed.
   const snaps = new Map<string, Message[]>();
   const s1 = attachDynamic([u1], "DYN-A", snaps);
   const s2 = attachDynamic([u1, a3, r3], "DYN-B", snaps);
   assert.deepEqual(s2.slice(0, s1.length), s1);
-  assert.equal(s2.at(-1)?.text, "DYN-B");
+  assert.deepEqual(s2.at(-1), r3);
 });
 
 test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen tool rules preserve existing sessions, and AGENTS.md cache invalidates cleanly", async (t) => {
@@ -219,7 +240,7 @@ test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen 
   assert.match(taskDynRefreshed, /rule-v2/, "explicit invalidation picks up edited AGENTS.md immediately");
 
   // A3.5: sessionFrozenToolRules freezes static tool rules for all sessions (fresh or one-time versioned upgrade).
-  assert.equal(FROZEN_SYSTEM_VERSION, 5);
+  assert.equal(FROZEN_SYSTEM_VERSION, 6);
   const frozenTaskRules = sessionFrozenToolRules(taskSession, {
     hasWorkspaceProbe: true,
     hasPhaseDelegation: true,
@@ -376,6 +397,17 @@ test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1.
     (await ctx2.promptView()).flatMap((m) => (m.images || []).map((im) => im.path)),
     ["/r3.jpg", "/r4.jpg"],
   );
+
+  let hot = await ctx2.promptView();
+  for (let n = 5; n <= 8; n++) {
+    await store.appendMany(s2.id, [{ role: "assistant", calls: [{ id: `rc-${n}`, name: "browser_view", arguments: {} }] }, {
+      role: "tool", callId: `rc-${n}`, name: "browser_view", text: JSON.stringify({ tabTag: "T1", elements: `b${n}` }), images: [{ mime: "image/jpeg", path: `/r${n}.jpg` }],
+    }]);
+    const next = await ctx2.promptView();
+    assert.deepEqual(next.slice(0, hot.length), hot);
+    hot = next;
+  }
+  assert.equal(await ctx2.trimOldImages(), true, "a later emergency can shrink again");
 
   // Global image cap across multiple tabs never exceeds default 10 images (and honors explicit overrides).
   const watermarks: HistoryEvictionState = { dom: {}, images: {} };
@@ -534,6 +566,7 @@ test("C6.2 & C6.3: polaris and narrator emit consistent prompt_cache_key; one-sh
   assert.equal(sentBodies[1].system[0].cache_control.ttl, undefined, "polaris uses 5m ephemeral");
   assert.equal(sentBodies[2].system[0].cache_control.ttl, undefined, "acp-emergency uses 5m ephemeral");
   assert.equal(sentBodies[3].system[0].cache_control.ttl, undefined, "vault-use uses 5m ephemeral");
+  for (const b of sentBodies.slice(2, 4)) assert(!JSON.stringify(b.messages).includes("cache_control"));
 
   // 2. Polaris passes a consistent per-call cacheKey across multiple turns + short retention
   const dir = await mkdtemp(join(tmpdir(), "vega-polaris-cache-"));

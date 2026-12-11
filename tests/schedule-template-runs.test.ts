@@ -765,24 +765,24 @@ test("Option B finite endDate exhaustion while activeChild runs avoids 1ms busy-
   }
 });
 
-test("minute-55 Park-to-Handoff preserves in-cycle wait, auto-settles at cycle boundary with pendingCheckpoint prompt, and caps consecutiveHandoffs at 2", async () => {
+test("late-cycle Park-to-Handoff preserves in-cycle wait, auto-settles at cycle boundary with pendingCheckpoint prompt, and caps consecutiveHandoffs at 2", async () => {
   const box = await makeHarness();
   try {
     const realNow = Date.now();
-    const due1 = realNow + 4 * MINUTE;
+    const due1 = realNow + 2 * MINUTE;
     const tpl = await box.employee.createSchedule(
       { title: "每小时报告构建", text: "巡检并构建周报", repeat: { kind: "interval", everyMinutes: 60 } },
       { name: "owner" },
       realNow - 60 * MINUTE,
     );
-    // Align template dueAt to realNow + 4m (simulating minute 56 of a 60-minute cycle)
+    // Align template dueAt to realNow + 2m (simulating minute 58 of a 60-minute cycle)
     await box.employee.update((s) => {
       const t = box.employee.task(s, tpl.id);
       t.schedule!.dueAt = due1;
       t.nextCheckAt = due1;
     });
 
-    // Spawn Child #1 manually into the running state with firedAt = realNow - 56m
+    // Spawn Child #1 manually into the running state with firedAt = realNow - 58m
     let child1Id = "";
     let step = 0;
     box.employee.runtime.run = async (session, prompt) => {
@@ -795,17 +795,17 @@ test("minute-55 Park-to-Handoff preserves in-cycle wait, auto-settles at cycle b
       await box.store.append(session, { role: "tool", name: "bash", callId: `c-${step}`, text: '{"jobId":"rpt-99"}' });
       if (step === 1) {
         child1Id = tid;
-        // Backdate firedAt to realNow - 56m so cycleBoundaryAt (due1 = realNow + 4m) is 4 minutes away
+        // Leave room for the 1m wait but not the next 3m wait.
         await box.employee.updateTask(tid, (t) => {
-          t.scheduleFiredAt = realNow - 56 * MINUTE;
-          t.createdAt = realNow - 56 * MINUTE;
+          t.scheduleFiredAt = realNow - 58 * MINUTE;
+          t.createdAt = realNow - 58 * MINUTE;
         }, { schedule: false, notify: false });
         // Wait #1 (1m): realNow + 1m < due1 -> normal in-cycle wait!
         const w1 = await box.employee.execute(tid, { action: "defer", text: "已提交报告导出 job_id=rpt-99，等待结果" });
         assert.equal(w1.value.ok, true);
         assert.equal(w1.value.handedOffAtCycleBoundary, undefined);
       } else if (step === 2) {
-        // Wait #2 (5m): realNow + 5m >= due1 -> Park-to-Handoff at cycleBoundaryAt!
+        // Wait #2 (3m): realNow + 3m >= due1 -> Park-to-Handoff at cycleBoundaryAt!
         const w2 = await box.employee.execute(tid, { action: "defer", text: "导出 job_id=rpt-99 仍在生成，继续等待" });
         assert.equal(w2.value.ok, true);
         assert.equal(w2.value.handedOffAtCycleBoundary, true);

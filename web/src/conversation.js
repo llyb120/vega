@@ -179,7 +179,6 @@ export function timelineOf(messages, modelState = {}) {
   for (const m of messages) {
     if (m.role === "tool") {
       addProcess(withArgs(m, callById.get(m.callId)));
-      if (m.name === "switch_scene" && !m.error) modelState.current = "";
     } else {
       if (m.role === "assistant" && m.model && m.model !== modelState.current) {
         groups.push({ kind: "model", key: `model-${m.seq ?? groups.length}`, model: m.model });

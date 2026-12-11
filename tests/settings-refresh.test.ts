@@ -48,76 +48,14 @@ test("employee times are Beijing regardless of server timezone, including midnig
   }
 });
 
-test("Devin PKCE preserves the website callback path or falls back to manual loopback, and stays state/owner-bound", async () => {
-  const store = await Store.open(":memory:"),
-    auth = new Subscriptions(store, "");
-  let exchanges = 0;
-  auth.loginRequest = async (url, init) => {
-    assert.equal(url, "https://api.devin.ai/auth/cli/token");
-    const body = JSON.parse(String(init?.body));
-    assert.equal(body.code, "authorization-fixture");
-    assert(body.code_verifier);
-    exchanges++;
-    return { token: "session-secret-fixture" };
-  };
+test("retired subscriptions are never opened or refreshed", async () => {
+  const store = await Store.open(":memory:"), auth = new Subscriptions(store);
   try {
-    const publicStart = await auth.loginStart("devin", "global", {
-      callbackOrigin: "https://vega.example/vega",
-      owner: "admin-one",
-    });
-    // Devin rejects non-loopback redirect URIs, so a public origin falls back to the manual loopback flow.
-    assert.equal(publicStart.manual, true);
-    assert.match(
-      new URL(publicStart.url).searchParams.get("redirect_uri")!,
-      /^http:\/\/127\.0\.0\.1:\d+\/callback$/,
-    );
-    auth.pending.get(publicStart.state)?.close?.();
-    auth.pending.delete(publicStart.state);
-    const start = await auth.loginStart("devin", "global", {
-        callbackOrigin: "http://localhost:3000/apps/vega",
-        owner: "admin-one",
-      }),
-      url = new URL(start.url);
-    assert.equal(start.manual, false);
-    assert.equal(
-      url.searchParams.get("redirect_uri"),
-      "http://localhost:3000/apps/vega/api/providers/callback/devin",
-    );
-    assert.equal(url.searchParams.get("code_challenge_method"), "S256");
-    assert.throws(() =>
-      auth.receiveCallback("wrong-state", "authorization-fixture"),
-    );
-    auth.receiveCallback(start.state, "authorization-fixture");
-    await assert.rejects(() =>
-      auth.loginPoll("devin", start.state, undefined, "admin-two"),
-    );
-    assert.equal(
-      await auth.loginPoll("devin", start.state, undefined, "admin-one"),
-      true,
-    );
-    assert.equal(
-      await auth.loginPoll("devin", start.state, undefined, "admin-one"),
-      true,
-    );
-    assert.equal(exchanges, 1);
-    assert.equal(auth.pending.get(start.state)?.verifier, undefined);
-    await assert.rejects(() =>
-      auth.loginPoll("devin", start.state, undefined, "admin-two"),
-    );
-    assert(
-      !JSON.stringify(await store.get("subscription:devin", {})).includes(
-        "session-secret-fixture",
-      ),
-    );
-    const remote = await auth.load("devin");
-    assert.equal(
-      remote.options.apiKey,
-      "devin-session-token$session-secret-fixture",
-    );
-  } finally {
-    auth.close();
-    await store.close();
-  }
+    await store.put("subscription:devin", { obsolete: true });
+    await assert.rejects(auth.loginStart("devin"), /Unknown subscription/);
+    await assert.rejects(auth.load("devin"), /Unknown subscription/);
+    assert.equal(auth.pending.size, 0);
+  } finally { await store.close(); }
 });
 
 test("remote CodeBuddy polling preserves its site/source and accepts only official login domains", async () => {
@@ -141,20 +79,19 @@ test("remote CodeBuddy polling preserves its site/source and accepts only offici
   };
   try {
     const start = await auth.loginStart("codebuddy", "cn", {
-      callbackOrigin: "https://vega.example",
       owner: "admin",
     });
     assert(start.url.startsWith("https://auth.codebuddy.cn/"));
     await assert.rejects(() =>
-      auth.loginPoll("workbuddy", start.state, undefined, "admin"),
+      auth.loginPoll("workbuddy", start.state, "admin"),
     );
     assert.equal(
-      await auth.loginPoll("codebuddy", start.state, undefined, "admin"),
+      await auth.loginPoll("codebuddy", start.state, "admin"),
       true,
     );
     const calls = urls.length;
     assert.equal(
-      await auth.loginPoll("codebuddy", start.state, undefined, "admin"),
+      await auth.loginPoll("codebuddy", start.state, "admin"),
       true,
     );
     assert.equal(urls.length, calls);

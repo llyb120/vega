@@ -1544,16 +1544,8 @@ test(
       await evaluate(
         `document.querySelector('[aria-label="消息"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))`,
       );
-      await until(`document.querySelector('.stage-switch')?.value!==document.querySelector('.stage-switch option')?.value`);
-      assert.equal(
-        await evaluate(`document.querySelectorAll('.session-row').length`),
-        sessionCount,
-        "Stage stays inside its source conversation",
-      );
-      await evaluate(
-        `(()=>{const e=document.querySelector('.stage-switch');e.value=e.options[0].value;e.dispatchEvent(new Event('change',{bubbles:true}))})()`,
-      );
-      await until(`document.querySelector('.stage-switch').value===document.querySelector('.stage-switch option').value`);
+      await until(`document.querySelector('textarea[aria-label="消息"]').value===''`);
+      assert.equal(await evaluate(`document.querySelectorAll('.session-row').length`), sessionCount, "retired /stage is sent as plain text");
       await layout("desktop remains usable");
       await resize(320, 568);
       await tap('[aria-label="打开导航与会话"]');

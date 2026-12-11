@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { Providers, type Tool } from "../server/core/provider";
 import { nativeArguments } from "../server/core/util";
 import { resolveModel } from "../server/core/config";
-import { envelope, fieldBytes, fieldNumber } from "../server/core/devin";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
@@ -92,7 +91,6 @@ test("streaming, JSON and native providers defer bad arguments for sessions but 
     ["openai-responses", json({ status: "completed", output: [{ type: "function_call", call_id: "bad", name: "browser_view", arguments: raw }] }), raw],
     ["anthropic-messages", sse([{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "bad", name: "browser_view", input: {} } }, { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: raw } }, { type: "message_delta", delta: { stop_reason: "tool_use" } }, { type: "message_stop" }]), raw],
     ["anthropic-messages", json({ stop_reason: "tool_use", content: [{ type: "tool_use", id: "bad", name: "browser_view", input: null }] }), "null"],
-    ["devin", { type: "application/connect+proto", body: Buffer.concat([envelope(Buffer.concat([fieldNumber(5, 10), fieldBytes(6, Buffer.concat([fieldBytes(1, "bad"), fieldBytes(2, "browser_view"), fieldBytes(3, raw)]))])), envelope(Buffer.from("{}"), 2)]) }, raw],
   ];
   for (const [api, packet, expected] of cases) {
     const { url } = await http(t, [packet, packet]);
@@ -112,7 +110,6 @@ test("sessions still reject unfinished streams before dispatching any tool", asy
     ["openai-completions", { type: "text/event-stream", body: `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call("bad", tool.name, raw) }] } }] })}\n\n` }],
     ["openai-responses", sse([{ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "item-bad", call_id: "bad", name: tool.name, arguments: raw } }])],
     ["anthropic-messages", sse([{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "bad", name: tool.name, input: {} } }])],
-    ["devin", { type: "application/connect+proto", body: Buffer.concat([envelope(Buffer.concat([fieldNumber(5, 3), fieldBytes(6, Buffer.concat([fieldBytes(1, "bad"), fieldBytes(2, tool.name), fieldBytes(3, raw)]))])), envelope(Buffer.from("{}"), 2)]) }],
   ];
   for (const [api, packet] of incomplete) {
     const { url } = await http(t, [packet]);
@@ -181,7 +178,7 @@ test("malformed scene and completion calls cannot switch scenes or return to a c
   for (const id of ["scene-bad", "complete-bad"]) {
     const receipt = (await store.messages(session.id)).find(message => message.callId === id)!;
     assert.equal(receipt.error, true);
-    assert.match(receipt.text!, /本次调用未执行/);
+    assert.match(receipt.text!, id === "scene-bad" ? /未授权工具：switch_scene/ : /本次调用未执行/);
   }
   const saved = await store.session(session.id);
   assert.equal(saved.scene, "computer");

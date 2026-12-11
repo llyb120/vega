@@ -12,12 +12,12 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { createProgressWatchdog } from "../server/core/agent-phase";
 
-test("resolveContextMode defaults to acp when omitted and only opts into auto explicitly", async () => {
+test("resolveContextMode defaults to acp when omitted and normalizes the retired auto mode", async () => {
   assert.equal(resolveContextMode(undefined), "acp");
   assert.equal(resolveContextMode({}), "acp");
   assert.equal(resolveContextMode({ contextMode: "" }), "acp");
   assert.equal(resolveContextMode({ contextMode: "acp" }), "acp");
-  assert.equal(resolveContextMode({ contextMode: "auto" }), "auto");
+  assert.equal(resolveContextMode({ contextMode: "auto" }), "acp");
 
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));

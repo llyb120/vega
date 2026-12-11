@@ -255,7 +255,7 @@ test("model writes: environment is active at once, person_org waits for confirma
   assert(user.ok && user.memory.status === "active");
 });
 
-test("owner private chat definitions include memory_propose; guest chat context does not", async () => {
+test("owner and guest have a stable memory schema (authorization is enforced by the executor)", async () => {
   const { store, engine, employee, chat } = await fixture();
   try {
     const { Tools } = await import("../server/core/tools");
@@ -263,7 +263,7 @@ test("owner private chat definitions include memory_propose; guest chat context 
     const ownerNames = (await ownerTools.definitions({} as any)).map((t: { name: string }) => t.name);
     assert(ownerNames.includes("memory_propose") && ownerNames.includes("memory_search"), ownerNames.join(","));
     const { employeeTools } = await import("../server/core/public-tools");
-    assert(!employeeTools({ kind: "chat", member: true }).some((t) => t.name === "memory_propose"));
+    assert.deepEqual(employeeTools({ kind: "chat", member: true }), employeeTools({ kind: "chat", member: false }));
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -281,6 +281,7 @@ test("employee memory tools propose/search/resolve and refresh prompt in the sam
       if (phase === "propose") return action("propose", { action: "memory_propose", claim: "Project Aurora uses the east region.", memoryKind: "convention", source: "ui" });
       return action("update", { action: "memory_propose", id: memory, claim: "Project Aurora now uses the west region.", memoryKind: "convention", source: "ui" });
     }
+    assert.match(latest, /\[记忆已更新\]/, "a memory mutation appends the delta");
     if (phase === "propose") assert(requestText.includes("Project Aurora uses the east region."));
     if (phase === "update") {
       assert(requestText.includes("Project Aurora now uses the west region."));

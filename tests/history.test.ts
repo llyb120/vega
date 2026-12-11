@@ -187,7 +187,7 @@ test("historyImages retains up to 6 distinct mediaReady URLs in one tab while pr
 
   const projected = promptHistory(rows);
   const kept = projected.flatMap((m) => (m.images || []).map((im) => im.path));
-  assert.deepEqual(kept, ["m-1.jpg", "m-2.jpg", "m-3.jpg", "p-5.jpg", "p-6.jpg"]);
+  assert.deepEqual(kept, ["m-dup-old.jpg", "m-2.jpg", "m-3.jpg", "p-5.jpg", "p-6.jpg"]);
   assert.deepEqual(promptHistory(projected), projected);
 });
 
