@@ -454,7 +454,7 @@ export class Store {
    * Open the configured database: DB_TYPE=sqlite (default, file VEGA_DB or `target`) or DB_TYPE=mysql (see mysql.ts).
    * ":memory:" is a throwaway database (and file directory) removed on close, on either backend.
    */
-  static async open(target = defaultDbPath()) {
+  static async open(target = defaultDbPath(), mode: "normal" | "existing" | "upgrade-schema" = "normal") {
     const temporary = target === ":memory:";
     const files = temporary ? await mkdtemp(join(tmpdir(), "vega-files-")) : join(dirname(resolve(target)), "files");
     const fallbackFiles = temporary ? [] : legacyFilesRoots(files);
@@ -468,7 +468,7 @@ export class Store {
     }
     const store = new Store(db, files, temporary, fallbackFiles);
     try {
-      await store.prepareSchema();
+      await store.prepareSchema(mode);
       if (db.dialect === "sqlite" && !temporary) await chmod(target, 0o600);
     } catch (e) {
       await store.close();
@@ -476,23 +476,38 @@ export class Store {
     }
     return store;
   }
-  private async prepareSchema() {
+  private async prepareSchema(mode: "normal" | "existing" | "upgrade-schema") {
     const tables = Number((await this.db.get(this.db.dialect === "sqlite"
       ? "SELECT count(*) n FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
       : "SELECT count(*) n FROM information_schema.tables WHERE table_schema=DATABASE()"))!.n);
     if (tables) {
       const version = await this.db.get("SELECT value FROM settings WHERE name='schema'").catch(() => undefined);
       assert(version && Number(version.value) === SCHEMA, "Not a supported Vega database; existing data left unchanged");
-      await this.ensureEmployeeTaskColumns();
-      await this.ensureTokenUsageTable();
-      await this.ensureMultiFeatureSchema();
-      await this.ensureIndexes();
+      if (mode === "upgrade-schema") {
+        await this.ensureEmployeeTaskColumns();
+        await this.ensureTokenUsageTable();
+        await this.ensureMultiFeatureSchema();
+        await this.ensureIndexes();
+      } else {
+        // Different historical layouts shared schema number 6. Probe columns without scanning or updating rows.
+        const layoutError = "Incomplete schema 6; stop Vega, back up, then run npm run db:maintain -- upgrade-schema --apply";
+        await this.db.get(`SELECT t.status,t.group_id,t.chain_id,t.has_schedule,t.schedule_template_id,t.schedule_run_seq,t.is_silent,t.has_active_child,
+          u.task,u.employee,u.provider_scope,u.scene,u.provider,m.owner_id,l.default_bot_provisioned,c.user_id
+          FROM employee_tasks t,token_usage u,employee_meta m,user_bot_limits l,user_configs c WHERE 1=0`)
+          .catch((cause) => { throw new Error(layoutError, { cause }); });
+        assert(await this.get("migration:bot-limits-v1", false), layoutError);
+      }
+      this.tokenUsageReady = true;
       return;
     }
+    assert(mode === "normal", "Maintenance requires an existing nonempty Vega database");
     await this.db.transaction(async () => {
       for (const statement of schema(this.db.dialect)) await this.db.exec(statement);
       await this.db.run("INSERT INTO settings VALUES(?,?)", ["schema", String(SCHEMA)]);
       await this.db.run("INSERT INTO settings VALUES(?,?)", ["migration:bot-limits-v1", "true"]);
+      // A fresh store has no legacy data. An older release must not purge new blobs on rollback.
+      await this.put("blobs_migrated_v1", { at: Date.now(), migratedBlobs: 0, updatedRows: 0, missingBlobs: 0 });
+      await this.put("vault:owners", true);
     });
     this.tokenUsageReady = true;
   }

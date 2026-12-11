@@ -12,7 +12,6 @@ import { BrowserLive } from "./browser-live";
 import { EventsSocket } from "./events-socket";
 import { ClientSockets } from "./client-socket";
 import { PreviewTokens } from "./previews";
-import { startBackgroundBlobMigration } from "./blob-migration";
 import { startBackgroundTokenUsageCostBackfill } from "./token-usage-backfill";
 import { closeAllForShutdown } from "./sse";
 
@@ -252,7 +251,6 @@ export async function initialize(pageScript: string, livePageScript: string) {
   application.clientSockets.runtime = {
     view: (userId) => engine.clientsView(userId),
   };
-  startBackgroundBlobMigration(store, backgroundAbort.signal);
   startBackgroundTokenUsageCostBackfill(store, catalog, {
     signal: backgroundAbort.signal,
     shouldStop: () => lockState.lockLost,

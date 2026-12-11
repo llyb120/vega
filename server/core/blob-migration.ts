@@ -48,8 +48,7 @@ function isAbortLike(error: any, signal?: AbortSignal) {
 /**
  * One-time, idempotent, resumable migration that exports all historical `blobs` table rows to pure files
  * under their owning directories, rewrites references across DB tables, and empties `blobs` / `blob_access` /
- * `blob_user_access`. Designed to run asynchronously in the background after startup so it never blocks
- * server startup or Docker healthchecks.
+ * `blob_user_access`. For offline recovery of legacy data only; never run during server startup.
  */
 export async function migrateBlobsToFiles(
   store: Store,
@@ -613,23 +612,4 @@ export async function migrateBlobsToFiles(
     if (isAbortLike(error, signal)) return { aborted: true, completed: false, migratedBlobs, updatedRows, missingBlobs, transientErrors };
     throw error;
   }
-}
-
-/** Schedule the one-time background blob migration after server boot (never blocks healthcheck). */
-export function startBackgroundBlobMigration(store: Store, signal?: AbortSignal) {
-  const timer = setTimeout(() => {
-    void migrateBlobsToFiles(store, { signal }).then((res) => {
-      if (!res.skipped) {
-        console.info(
-          `[Vega] 历史 blob 自动迁移${res.completed ? "完成" : "暂停（下次启动续迁）"}：migratedBlobs=${res.migratedBlobs}, updatedRows=${res.updatedRows}, missingBlobs=${res.missingBlobs}, transientErrors=${res.transientErrors}`,
-        );
-      }
-    }).catch((error: any) => {
-      if (!isAbortLike(error, signal)) {
-        console.warn("[Vega] 历史 blob 自动迁移异常（将在下次启动自动重试）：", error?.message || error);
-      }
-    });
-  }, 500);
-  timer.unref?.();
-  return timer;
 }

@@ -190,8 +190,12 @@ test("upgrading a pre-feature SCHEMA 6 SQLite DB backfills employee_meta, defaul
     );
     raw.close();
 
-    // Open with Store -> runs ensureMultiFeatureSchema + ensureTokenUsageTable + ensureIndexes
-    const store = await Store.open(dbPath);
+    await assert.rejects(Store.open(dbPath), /Incomplete schema 6/);
+    const untouched = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(untouched.prepare("SELECT name FROM sqlite_schema WHERE name='employee_meta'").get(), undefined);
+    } finally { untouched.close(); }
+    const store = await Store.open(dbPath, "upgrade-schema");
     try {
       const schemaVersion = await store.one("SELECT value FROM settings WHERE name='schema'");
       assert.equal(String(schemaVersion!.value), "6");

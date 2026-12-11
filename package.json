@@ -14,6 +14,7 @@
     "build": "npm run build:web && nitro build",
     "build:mac-app": "bash scripts/build-macos-app.sh --out /Applications/Vega.app",
     "start": "node .output/server/index.mjs",
+    "db:maintain": "tsx scripts/db-maintain.ts",
     "test": "tsx --test tests/*.test.ts local/extension/vega-chrome/worker.test.mjs",
     "check": "tsc --noEmit"
   },

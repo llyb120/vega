@@ -237,7 +237,7 @@ async function safeSessionsByIds(store: Store, ids: readonly string[]): Promise<
 }
 
 /**
- * Safe, idempotent, SQLite+MySQL-compatible startup auto-repair for recent (and active)
+ * Offline, idempotent SQLite+MySQL repair for recent (and active)
  * orphaned group tasks whose `group` / `group_id` attribution was omitted when spawned.
  */
 export async function repairOrphanedGroupTasks(
@@ -677,7 +677,7 @@ export async function repairOrphanedGroupTasks(
           };
         });
       } catch {
-        // Never crash startup on individual row write failures.
+        // A single failed row does not stop the rest of the repair.
         updated = false;
       }
       if (updated) {

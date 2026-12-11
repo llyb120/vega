@@ -731,12 +731,12 @@ test("R5 & safety guards: missed taskLink recovery, untouched personal DM, delet
   }
 });
 
-test("Startup integration: Engine.create() automatically repairs orphaned group tasks before employee.start()", async () => {
+test("Engine.create leaves legacy rows untouched; explicit group repair restores orphaned tasks", async () => {
   const store = await Store.open(":memory:");
   let engine: Engine | undefined;
   try {
     // Bootstrap an employee and a group on a first engine, shut it down, then inject an orphan directly into DB
-    // and verify a fresh Engine.create() repairs it automatically on startup.
+    // and verify that only explicit maintenance repairs it.
     const bootstrap = await Engine.create(
       store,
       new Catalog(store, new Subscriptions(store, "")),
@@ -777,13 +777,20 @@ test("Startup integration: Engine.create() automatically repairs orphaned group 
 
     assert.equal((await readTaskRow(store, orphan.id))?.group_id, null);
 
-    // Fresh Engine.create() MUST trigger repairOrphanedGroupTasks(store) right away (even without calling employee.start()).
+    await store.run("UPDATE web_users SET role='admin' WHERE id=?", owner.id);
+    await store.put("config", { workPrinciples: "legacy" });
+    await store.unset("vault:owners");
+    await store.save("vault:legacy", "entry", { id: "entry" });
     engine = await Engine.create(
       store,
       new Catalog(store, new Subscriptions(store, "")),
       new Chrome(store, new ChromeBridge(), ""),
     );
     engine.employee.closed = true;
+    assert.equal((await readTaskRow(store, orphan.id))?.group_id, null);
+    assert.equal((await store.get("config", { workPrinciples: "" })).workPrinciples, "legacy");
+    assert.ok(await store.object("vault:legacy", "entry"));
+    await repairOrphanedGroupTasks(store);
 
     const repairedRow = await readTaskRow(store, orphan.id);
     assert.equal(repairedRow?.group_id, group.id);

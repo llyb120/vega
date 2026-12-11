@@ -230,7 +230,7 @@ test("Employee.accessible and manageable read profile only without loading tasks
   }
 });
 
-test("composite indexes cover hot queries and self-heal when reopening existing SCHEMA 6 databases", { skip: process.env.DB_TYPE === "mysql" && "SQLite query plan test" }, async () => {
+test("composite indexes cover hot queries; restoring missing SCHEMA 6 indexes requires explicit maintenance", { skip: process.env.DB_TYPE === "mysql" && "SQLite query plan test" }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "vega-idx-"));
   const dbPath = join(dir, "vega.db");
   try {
@@ -264,6 +264,12 @@ test("composite indexes cover hot queries and self-heal when reopening existing 
     }
 
     store = await Store.open(dbPath);
+    try {
+      assert.equal(await store.one("SELECT name FROM sqlite_schema WHERE name='token_usage_at'"), undefined);
+    } finally {
+      await store.close();
+    }
+    store = await Store.open(dbPath, "upgrade-schema");
     try {
       const idx = new Set(
         ((await store.all("SELECT name FROM sqlite_schema WHERE type='index'")) as any[]).map((r) => String(r.name)),

@@ -962,7 +962,7 @@ test("every account owns one employee from its first entry; deleting the last on
   } finally { await engine.close(); await store.close(); }
 });
 
-test("startup names the built-in employee and upgrades old default names without changing custom names", async () => {
+test("provisioning names the built-in employee; startup preserves existing employee names", async () => {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   try {
@@ -982,8 +982,8 @@ test("startup names the built-in employee and upgrades old default names without
     const conflicting = await root.create({ name: "bob 的牛马" }, "other-id");
     const reserved = await root.create({ name: "热心市民小bob" }, "other-id");
     await root.start(); root.close();
-    assert.equal((await root.profile()).name, "热心市民小first.admin");
-    assert.equal((await (await root.for(legacy.id)).profile()).name, "热心市民小alice");
+    assert.equal((await root.profile()).name, "默认牛马");
+    assert.equal((await (await root.for(legacy.id)).profile()).name, "alice 的牛马");
     assert.equal((await (await root.for(custom.id)).profile()).name, "研发搭档");
     assert.equal((await (await root.for(conflicting.id)).profile()).name, "bob 的牛马");
     assert.equal((await (await root.for(reserved.id)).profile()).name, "热心市民小bob");

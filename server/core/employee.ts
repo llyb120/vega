@@ -552,7 +552,7 @@ function workspaceBusy(
   return !!workspaceConflict(writers, key, taskId, container);
 }
 const defaultEmployeeName = (username: string) => "热心市民小" + username;
-const LEGACY_ROOT_NAME = "默认牛马", LEGACY_NAME_SUFFIX = " 的牛马";
+const LEGACY_ROOT_NAME = "默认牛马";
 
 export const ended = (status: string) =>
   ["done", "failed", "stopped", "cancelled", "sealed"].includes(status);
@@ -3585,21 +3585,6 @@ export class Employee {
       this.stopping = false;
       this.deployDraining = false;
       if (!await this.store.get("employee:default-deleted", false) || this.root) await this.update(async (s) => {
-            // 只迁移旧版自动生成的名称；不改自定义名称，也不占用已有的同名成员。
-            const legacyRoot = this.employeeId === "default" && s.name === LEGACY_ROOT_NAME;
-            if (s.ownerId && (legacyRoot || s.name.endsWith(LEGACY_NAME_SUFFIX))) {
-              const owner = await this.store.one("SELECT username FROM web_users WHERE id=?", s.ownerId);
-              if (owner && (legacyRoot || s.name === owner.username + LEGACY_NAME_SUFFIX)) {
-                const name = defaultEmployeeName(owner.username);
-                try {
-                  await assertNameFree(this.root || this, name, s);
-                  await this.runtime.groups?.checkName(this.employeeId, name);
-                  s.name = name;
-                } catch (error) {
-                  console.warn("[Vega] 未能更新默认热心市民的名称：", error);
-                }
-              }
-            }
             const now = Date.now();
             for (const t of s.tasks) {
               if (t.backgroundWait && !t.backgroundWait.ready && !this.suspensions.has(t.id)) {

@@ -117,7 +117,8 @@ test("employee_tasks and token_usage indexed columns migrate & backfill idempote
   );
   raw.close();
 
-  const store = await Store.open(dbPath);
+  await assert.rejects(Store.open(dbPath), /Incomplete schema 6/);
+  const store = await Store.open(dbPath, "upgrade-schema");
   t.after(async () => {
     await store.close();
     await rm(dir, { recursive: true, force: true });

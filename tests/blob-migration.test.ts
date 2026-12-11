@@ -123,6 +123,8 @@ test("new avatars and skill assets write directly to disk with zero DB blob rows
 test("migrateBlobsToFiles exports all legacy raw & disk-ref blobs, rewrites all DB references, purges blob tables, and runs once idempotently", async () => {
   const { store, engine, auth, close } = await fixture();
   try {
+    assert.ok(await store.get(BLOBS_MIGRATED_KEY, null), "a new database needs no legacy migration");
+    await store.unset(BLOBS_MIGRATED_KEY); // Simulate a pre-migration backup.
     const webp = await sharp({ create: { width: 16, height: 16, channels: 3, background: "#22aa55" } }).webp().toBuffer();
     const png = await sharp({ create: { width: 12, height: 12, channels: 3, background: "#aa3322" } }).png().toBuffer();
 

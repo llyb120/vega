@@ -8,8 +8,7 @@ import { TaskHandoffs, type HandoffRecord } from "./handoffs";
 import { dropEmployeeExternalMcp } from "./external-mcp";
 import { expandBuiltin } from "./builtins";
 import { externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
-import { effectiveWorkPrinciples, getWorkPrinciples, migrateWorkPrinciples } from "./work-principles";
-import { repairOrphanedGroupTasks } from "./group-task-repair";
+import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { validateContextRules } from "../../shared/context-rules";
 
 import { employeeConfig, migrateEmployeeCapabilities } from "./employee-capabilities";
@@ -95,7 +94,7 @@ import { EmployeeBrowsers } from "./employee-browsers";
 import { NetworkRelay } from "./network-relay";
 import { LocalBrowsers } from "./local-browsers";
 import { TaskBrowserTabs } from "./task-browser-tabs";
-import { Vault, migrateVaultOwnership } from "./vault";
+import { Vault } from "./vault";
 import { Triggers } from "./triggers";
 import { generateTriggerScript, type TriggerArtifact, type TriggerArtifactFile, type TriggerArtifactPreview } from "./trigger-script";
 
@@ -1168,9 +1167,6 @@ export class Engine {
     await rm(keyDir(store.files.root), { recursive: true, force: true });
     await engine.vault.key();
     await engine.tokenBudget.hydrate();
-    await migrateVaultOwnership(store);
-    await migrateWorkPrinciples(store);
-    await repairOrphanedGroupTasks(store);
     await engine.fire.recover();
     return engine;
   }

@@ -36,7 +36,8 @@ test("an employee's task only resolves its owner's entries that apply to it", as
     assert.deepEqual(await listed(b), [theirs.id]);
     const account = await engine.vault.book("alice").list();
     assert.deepEqual(Object.fromEntries(account.map((entry: any) => [entry.id, entry.employees])), { [mine.id]: [a.employeeId], [shared.id]: undefined }, "the account book keeps the scope it was saved with");
-    assert(!JSON.stringify(account).includes("secret"), "the account listing never returns credentials");
+    assert(account.every((entry) => !("secret" in entry) && !("content" in entry)), "the account listing omits credential fields");
+    assert.doesNotMatch(JSON.stringify(account), /a-secret|b-secret|shared-secret/, "list metadata must not contain any fixture credential");
 
     const job = (await a.execute("", { action: "add", kind: "todo", text: "log in to A system" })).value.id;
     await a.update((state) => { state.tasks[0].status = "running"; });

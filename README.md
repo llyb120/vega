@@ -32,7 +32,11 @@ Node >=24.10，使用内置 `node:sqlite`，无需另装数据库。默认数据
 
 MySQL 需要 **8.0.19 及以上**（不支持 MariaDB），数据库须事先创建（建议 `CHARACTER SET utf8mb4`），首次启动自动建表。只支持单个 Vega 进程连接同一个库。`docker compose -f docker/docker-compose.mysql.yml up -d --build` 会连同一个 compose 文件里自带的 MySQL；用外部已有 MySQL 则 `docker build -f Dockerfile.mysql -t vega:mysql .`，镜像只默认 `DB_TYPE=mysql`、用户和库都是 `vega`，运行前必须用 `MYSQL_URL` 或 `MYSQL_HOST`（以及 `MYSQL_PORT`/`MYSQL_PASSWORD`）指向外部库。
 
-数据库结构版本为 6，**不做旧版本迁移**：版本不符的非空库会拒绝启动且不修改，请使用新库。
+数据库结构版本为 6。空库首次启动自动建表；已有库正常启动不再补列、补索引或迁移历史业务数据。版本不符的非空库会拒绝启动；较早的 schema 6 布局缺少所需表或列也会拒绝启动。Token 费用后台补算和中断任务恢复不受影响。
+
+**升级或恢复旧备份：** 先保留可恢复的数据库、附件和工作区快照，在隔离副本上验证。切换前检查 `settings` 的 `vault:owners` 和 `migration:bot-limits-v1` 为 `true`，旧 `config.workPrinciples` 无待迁文本，`blobs_migrated_v1` 已完成且 `missingBlobs` 为 0（或已核对缺失项），并抽查附件可读。不要通过手填标记或清空 blob 表跳过迁移。需要旧密码本、工作原则、自动名称或 blob 迁移时，先用保留的上一版部署（源码基线 `b3fc90e6`）在恢复副本上完成并核验，再切换新版。
+
+仅需修补旧 **schema 6** 表结构及其配套回填时，可手动执行 `npm run db:maintain -- upgrade-schema --apply`；仅修复群任务归属用 `npm run db:maintain -- repair-group-tasks --apply`（默认近 14 天及仍活跃的任务，不是全历史扫描）。两个命令都应在**停服并备份后**，从安装了开发依赖的同版本源码运行。显式设置目标 `VEGA_DB` / `VEGA_DATA_DIR`，或 `DB_TYPE=mysql` 和相应 MySQL 连接配置；命令不会启动服务。
 
 ## 实时通信
 
