@@ -906,6 +906,79 @@ test("overflow-aware adaptive enablePan stays locked on desktop overview and unl
   }
 });
 
+test("Pixel overview fits between the live controls without resetting a selected camera preset", () => {
+  const canvas = { ...createMockViewport(1280, 720), getContext: () => ({}) };
+  const office = createOfficeEnginePixel(canvas as unknown as HTMLCanvasElement, { groupId: "hud-fit" });
+  const assertClear = (top: number, bottom: number) => {
+    const { width, height } = canvas.getBoundingClientRect();
+    const { x, y, scale } = office.getCamera();
+    // Exclude the transparent canvas border and the shadow under the floor.
+    const roof = y + 10 * scale;
+    const floor = y + 368 * scale;
+    assert.ok(roof >= top - 1 && floor <= height - bottom + 1, "walls must clear both rows");
+    assert.ok(Math.abs(roof + floor - (height + top - bottom)) <= 2, "center in visible area");
+    if (width >= height) {
+      assert.ok(Math.abs(x + 368 * scale - width / 2) <= 1, "keep horizontal center");
+      assert.ok(x + 6 * scale >= 11 && x + 730 * scale <= width - 11, "include the whole east wing");
+      assert.ok(x + 6 * scale <= 13 || roof <= top + 1, "use the available width or height");
+    } else {
+      assert.ok(roof <= top + 1 && floor >= height - bottom - 1, "fill the portrait viewport vertically");
+    }
+  };
+  try {
+    office.setHudInsets({ top: 54, bottom: 62 });
+    for (const [w, h] of [[1280, 720], [1440, 900], [2560, 1440], [3840, 2160], [1024, 768]]) {
+      canvas.setSize(w, h);
+      office.resize();
+      assertClear(54, 62);
+    }
+    canvas.setSize(940, 600);
+    office.resize();
+    office.setHudInsets({ top: 106, bottom: 110 });
+    assertClear(106, 110);
+
+    const overview = office.getCamera().scale;
+    office.flyToPreset("desks");
+    const desks = office.getCamera().scale;
+    assert.ok(desks > overview);
+    office.setHudInsets({ top: 106, bottom: 157 });
+    assert.equal(office.getCamera().scale, desks, "a new unread row must preserve desk zoom");
+    office.resetCamera();
+    assertClear(106, 157);
+
+    // On a window resize the toolbar observer can fire before the canvas observer.
+    canvas.setSize(844, 390);
+    office.setHudInsets({ top: 80, bottom: 50 });
+    office.resize();
+    assertClear(80, 50);
+    canvas.setSize(390, 844);
+    office.resize();
+    office.setHudInsets({ top: 106, bottom: 157 });
+    assertClear(106, 157);
+    office.setHudInsets({ top: 108, bottom: 110 });
+    assertClear(108, 110);
+    // Classic, mirrored, atrium and panoramic desk arrangements.
+    for (const id of ["d0", "d2", "d6", "d8"]) {
+      const layout = generateOfficeLayout(id, 0, 6);
+      const hasVisibleDesk = () => {
+        const { x, scale } = office.getCamera();
+        return layout.desks.some((desk) =>
+          x + desk.gx * 16 * scale >= 0 && x + (desk.gx + desk.gw) * 16 * scale <= 390);
+      };
+      office.setLayout(layout);
+      assertClear(108, 110);
+      assert.ok(hasVisibleDesk(), "portrait opens on a full workstation, even in split layouts");
+      office.flyToPreset("desks");
+      assert.ok(hasVisibleDesk(), "the desk preset must not zoom into an aisle");
+      office.resetCamera();
+    }
+    office.zoomBy(0.1, { animate: false });
+    assert.ok(office.getCamera().scale * 736 <= 390, "can still zoom out to see the full width");
+  } finally {
+    office.destroy();
+  }
+});
+
 test("2.5D & Pixel engines expose setViewportInsets and apply portrait scale & mobile DPR caps cleanly", () => {
   function createMockCanvas(width: number, height: number) {
     const target = createMockTarget();

@@ -1,6 +1,6 @@
 // Production Flat Top-Down 3/4 Pixel Modern Office Engine for 「现代工作室 (Vega Modern Office)」.
 // Pure Canvas 2D offscreen pixel-baked engine (608 × 384 logical world @ 16px, nearest-neighbor blit
-// + crisp HiDPI frosted-glass speech bubbles, hover tags, and clickable offscreen [!] edge pointers).
+// + crisp HiDPI pixel speech bubbles, hover tags, and clickable offscreen [!] edge pointers).
 //
 // Extreme 60fps Zero-GC Architecture (< 2ms/frame with 20 citizens):
 //   - Static room floor, cutaway plinth, limestone strategy floor, speckled terrazzo & woven rug
@@ -11,7 +11,7 @@
 //     baked once into offscreen sprite canvases (pure `drawImage` at runtime).
 //   - ZERO per-frame `ctx.shadowBlur`, ZERO per-frame `createLinearGradient`/`createRadialGradient`
 //     (additive warm pendant cones, desk lamp halos, screen/holo glows & studio backdrop all use
-//     pre-baked glow stamps & cached 1×64 backdrop strip).
+//     pre-baked glow stamps & a cached pixel skyline).
 //   - Pre-allocated pooled Y-sort render queue with in-place insertion sort (zero closures/frame)
 //     + fixed Float32Array particle pool + DPR capped <= 2.
 
@@ -42,6 +42,7 @@ import {
   createTownPathfinder,
 } from "./town-pathfinding.js";
 import { createMapCamera } from "./use-map-camera.js";
+import { paintHangingPlant, paintRoofGarden, paintSkyline } from "./office-pixel-decor.js";
 
 // ============================================================================
 // Constants & Palette Helpers
@@ -51,12 +52,23 @@ const TILE = OFFICE_TILE_SIZE; // 16
 const MAIN_W = MAIN_OFFICE_PIXEL_WIDTH; // 608 (main 38-col studio footprint)
 const WORLD_W = OFFICE_PIXEL_WIDTH; // 736 (46-col L-shape incl. east-wing bedroom annex)
 const WORLD_H = OFFICE_PIXEL_HEIGHT; // 384
+// Bounds of the walls and front plinth in bakeRoomBaseCache. The soft drop
+// shadow can extend into the gutter between the room and the dispatch bar.
+const ROOM_LEFT = 6;
+const ROOM_TOP = 10;
+const ROOM_BOTTOM = 368;
+const ROOM_CENTER_Y = (ROOM_TOP + ROOM_BOTTOM) / 2;
 const DEFAULT_INK = "#2c2e38";
 const DAY_CYCLE_DEFAULT_MS = 86_400_000; // Real-world 24h wall-clock cycle default
 const VIEWPORT_DEBOUNCE_MS = 2000;
 
 const NPC_WALK_SPEED = 56; // logical px/sec (~3.5 tiles/sec)
 const NPC_RUN_SPEED = 86; // logical px/sec (~5.4 tiles/sec)
+const PIXEL_WALK_FRAME_DISTANCE = TILE / 2;
+const PIXEL_FACING_AXIS_HYSTERESIS = 1.28;
+const PIXEL_FACING_MIN_DWELL_SEC = 0.16;
+const PIXEL_FACING_SMOOTH_RATE = 10;
+const PIXEL_FACING_REVERSAL_DOT = -0.75;
 
 const MAX_PARTICLES = 340;
 const PARTICLE_STRIDE = 8; // x, y, vx, vy, life, maxLife, size, kindColor
@@ -429,10 +441,137 @@ function computeDeskTier(citizenCount) {
   return Math.max(4, Math.min(12, Math.ceil(n / 2) * 2));
 }
 
-function dirFromDelta(dx, dy, fallback = "down") {
-  if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return fallback;
-  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? "right" : "left";
-  return dy >= 0 ? "down" : "up";
+/**
+ * Keep a crisp four-way sprite facing stable when a path is diagonal or
+ * crosses a tile corner. The filtered heading and short dwell prevent a
+ * one-frame left/right or up/down flip caused by floating point noise.
+ */
+function updateWalkingFacingPixel(actor, dx, dy, dt, isStartingWalk = false) {
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-5) return;
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const cur = actor.dir || "down";
+  const dot = cur === "right" ? ux : cur === "left" ? -ux : cur === "down" ? uy : -uy;
+  const isReversal = !isStartingWalk && dot < PIXEL_FACING_REVERSAL_DOT;
+  const prevVx = Number.isFinite(actor.smoothVx) ? actor.smoothVx : 0;
+  const prevVy = Number.isFinite(actor.smoothVy) ? actor.smoothVy : 0;
+  if (isStartingWalk || isReversal || (Math.abs(prevVx) < 1e-4 && Math.abs(prevVy) < 1e-4)) {
+    actor.smoothVx = ux;
+    actor.smoothVy = uy;
+  } else {
+    const alpha = 1 - Math.exp(-Math.max(dt, 0.001) * PIXEL_FACING_SMOOTH_RATE);
+    actor.smoothVx = prevVx + (ux - prevVx) * alpha;
+    actor.smoothVy = prevVy + (uy - prevVy) * alpha;
+  }
+
+  const svx = actor.smoothVx;
+  const svy = actor.smoothVy;
+  const ax = Math.abs(svx);
+  const ay = Math.abs(svy);
+  if (ax < 0.05 && ay < 0.05) return;
+
+  let nextDir = cur;
+  if (isStartingWalk || isReversal) {
+    if (ax >= ay * 0.95) nextDir = svx >= 0 ? "right" : "left";
+    else nextDir = svy >= 0 ? "down" : "up";
+  } else if (cur === "left" || cur === "right") {
+    if (ay > ax * PIXEL_FACING_AXIS_HYSTERESIS && ay > 0.15) {
+      nextDir = svy >= 0 ? "down" : "up";
+    } else if ((cur === "right" && svx < -0.22) || (cur === "left" && svx > 0.22)) {
+      nextDir = svx >= 0 ? "right" : "left";
+    }
+  } else if (ax > ay * PIXEL_FACING_AXIS_HYSTERESIS && ax > 0.15) {
+    nextDir = svx >= 0 ? "right" : "left";
+  } else if ((cur === "down" && svy < -0.22) || (cur === "up" && svy > 0.22)) {
+    nextDir = svy >= 0 ? "down" : "up";
+  }
+
+  if (isStartingWalk || isReversal || (nextDir !== cur && actor.dirHoldTimer <= 0)) {
+    actor.dir = nextDir;
+    actor.dirHoldTimer = PIXEL_FACING_MIN_DWELL_SEC;
+  }
+}
+
+function stopPixelWalk(actor) {
+  actor.moving = false;
+  actor.running = false;
+  actor.yieldUntilMs = 0;
+  actor.dirHoldTimer = 0;
+  actor.smoothVx = 0;
+  actor.smoothVy = 0;
+  actor.dir = actor.reservation?.facing || actor.dir;
+}
+
+// All routes, including paired encounters and resident patrols, start here.
+export function initWalkStartStatePixel(actor) {
+  const wasMoving = actor.moving;
+  actor.pathIdx = 0;
+  const path = actor.path;
+  while (actor.pathIdx < path.length) {
+    const wp = path[actor.pathIdx];
+    if (Math.hypot(wp.x - actor.x, wp.y - actor.y) > 1e-5) break;
+    actor.pathIdx++;
+  }
+  if (actor.pathIdx === path.length) {
+    stopPixelWalk(actor);
+    return;
+  }
+  actor.moving = true;
+  // Keep gait and facing on a live re-route. An actor leaving a seat
+  // immediately faces the first actual step, even before the next tick.
+  if (!wasMoving) {
+    actor.yieldUntilMs = 0;
+    const wp = path[actor.pathIdx];
+    updateWalkingFacingPixel(actor, wp.x - actor.x, wp.y - actor.y, 0, true);
+  }
+}
+
+/**
+ * Carry the unused part of each step through turns. The animation advances
+ * by distance travelled, so a doorway wait holds the pose and never slides.
+ * @param {Pick<ReturnType<typeof createAnchorReservationRegistry>, "touchDoorway"> | null} [anchors]
+ */
+export function stepActorLocomotionPixel(actor, dt, nowMs, anchors = null) {
+  if (!actor.moving || dt <= 0) return false;
+  actor.dirHoldTimer = Math.max(0, actor.dirHoldTimer - dt);
+  if (nowMs < actor.yieldUntilMs) return false;
+
+  const prevX = actor.x;
+  const prevY = actor.y;
+  const step = (actor.running ? NPC_RUN_SPEED : NPC_WALK_SPEED) * dt;
+  let remaining = step;
+  while (remaining > 0 && actor.pathIdx < actor.path.length) {
+    const wp = actor.path[actor.pathIdx];
+    const dx = wp.x - actor.x;
+    const dy = wp.y - actor.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > remaining) {
+      actor.x += (dx / dist) * remaining;
+      actor.y += (dy / dist) * remaining;
+      remaining = 0;
+      break;
+    }
+    actor.x = wp.x;
+    actor.y = wp.y;
+    remaining -= dist;
+    actor.pathIdx++;
+    if (dist === 0) continue;
+    const rank = anchors?.touchDoorway(actor.id, wp.tx, wp.ty, nowMs, 700);
+    if (rank > 0 && !actor.running && actor.pathIdx < actor.path.length) {
+      actor.yieldUntilMs = nowMs + Math.min(500, rank * 240);
+      break;
+    }
+  }
+
+  actor.walkCycle += (step - remaining) / PIXEL_WALK_FRAME_DISTANCE;
+  if (actor.pathIdx >= actor.path.length) {
+    stopPixelWalk(actor);
+    return true;
+  }
+  updateWalkingFacingPixel(actor, actor.x - prevX, actor.y - prevY, dt);
+  return false;
 }
 
 // Real-world day phase boundaries locked per contract #89:
@@ -477,15 +616,22 @@ function rectsOverlap(a, b, pad = 4) {
   return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
 }
 
-function roundRectPath(c, x, y, w, h, r) {
-  const rad = Math.min(r, w * 0.5, h * 0.5);
-  c.beginPath();
-  c.moveTo(x + rad, y);
-  c.arcTo(x + w, y, x + w, y + h, rad);
-  c.arcTo(x + w, y + h, x, y + h, rad);
-  c.arcTo(x, y + h, x, y, rad);
-  c.arcTo(x, y, x + w, y, rad);
-  c.closePath();
+function pixelPanel(ctx, x, y, w, h, ink, fill, tailX = null) {
+  ctx.fillStyle = ink;
+  ctx.fillRect(x + 3, y, w - 6, h + 2);
+  ctx.fillRect(x, y + 3, w, h - 4);
+  ctx.fillStyle = fill;
+  ctx.fillRect(x + 4, y + 2, w - 8, h - 4);
+  ctx.fillRect(x + 2, y + 4, w - 4, h - 8);
+  if (tailX !== null) {
+    const tx = clamp(Math.round(tailX), x + 9, x + w - 9);
+    ctx.fillStyle = ink;
+    ctx.fillRect(tx - 5, y + h, 10, 4);
+    ctx.fillRect(tx - 3, y + h + 4, 6, 2);
+    ctx.fillStyle = fill;
+    ctx.fillRect(tx - 3, y + h - 2, 6, 4);
+    ctx.fillRect(tx - 1, y + h + 2, 2, 2);
+  }
 }
 
 function wrapTextLines(ctx, rawText, maxWidth, maxLines = 2, measureFn = null) {
@@ -1156,7 +1302,7 @@ const LIGHTING_KEYFRAMES = [
   },
   {
     h: 6.8,
-    bgTop: [226, 210, 216], bgMid: [244, 229, 218], bgBot: [230, 215, 206],
+    bgTop: [159, 172, 228], bgMid: [250, 206, 196], bgBot: [255, 237, 203],
     skyTop: [146, 182, 228], skyBot: [252, 210, 188],
     sunColor: [255, 226, 194], sunAlpha: 0.22, sunShift: 14,
     nightTint: [58, 38, 48, 0.07],
@@ -1166,7 +1312,7 @@ const LIGHTING_KEYFRAMES = [
   },
   {
     h: 8.8,
-    bgTop: [223, 236, 245], bgMid: [237, 233, 223], bgBot: [227, 219, 205],
+    bgTop: [125, 195, 239], bgMid: [186, 232, 244], bgBot: [255, 244, 211],
     skyTop: [152, 204, 240], skyBot: [240, 244, 236],
     sunColor: [255, 248, 220], sunAlpha: 0.25, sunShift: 18,
     nightTint: [18, 26, 48, 0.0],
@@ -1176,7 +1322,7 @@ const LIGHTING_KEYFRAMES = [
   },
   {
     h: 15.2,
-    bgTop: [242, 228, 207], bgMid: [238, 220, 194], bgBot: [223, 203, 179],
+    bgTop: [144, 196, 238], bgMid: [205, 230, 238], bgBot: [255, 224, 186],
     skyTop: [186, 210, 230], skyBot: [252, 228, 190],
     sunColor: [255, 224, 162], sunAlpha: 0.30, sunShift: 36,
     nightTint: [44, 28, 14, 0.03],
@@ -1186,7 +1332,7 @@ const LIGHTING_KEYFRAMES = [
   },
   {
     h: 18.2,
-    bgTop: [72, 58, 86], bgMid: [118, 84, 88], bgBot: [58, 45, 62],
+    bgTop: [80, 72, 140], bgMid: [175, 118, 152], bgBot: [255, 180, 125],
     skyTop: [68, 58, 108], skyBot: [244, 152, 108],
     sunColor: [255, 174, 118], sunAlpha: 0.20, sunShift: 50,
     nightTint: [38, 26, 48, 0.16],
@@ -1196,7 +1342,7 @@ const LIGHTING_KEYFRAMES = [
   },
   {
     h: 20.4,
-    bgTop: [34, 38, 62], bgMid: [50, 50, 76], bgBot: [28, 31, 52],
+    bgTop: [31, 38, 79], bgMid: [56, 68, 117], bgBot: [122, 112, 164],
     skyTop: [24, 35, 72], skyBot: [78, 70, 114],
     sunColor: [188, 172, 236], sunAlpha: 0.02, sunShift: 34,
     nightTint: [28, 28, 54, 0.22],
@@ -2773,10 +2919,10 @@ function bakeRoomBaseCache(rctx, layout) {
 
   const isAnnex = Boolean(layout.bedroom?.isAnnex);
   const mainW = layout.mainWidth || MAIN_W; // 608
-  const rx0 = 6;
-  const ry0 = 10;
+  const rx0 = ROOM_LEFT;
+  const ry0 = ROOM_TOP;
   const rw = mainW - 12; // 596 -> x = 6..602
-  const rh = 342; // y = 10..352
+  const rh = ROOM_BOTTOM - ROOM_TOP - 16; // y = 10..352, plus the front plinth
   const annexBr = isAnnex ? layout.bedroom : null;
   const ax0 = annexBr ? (annexBr.gx * TILE) | 0 : 0; // 592
   const ax1 = annexBr ? Math.min(WORLD_W - 6, (annexBr.gx + annexBr.gw) * TILE - 6) : 0; // 730
@@ -2788,15 +2934,11 @@ function bakeRoomBaseCache(rctx, layout) {
   rctx.fillStyle = "rgba(26, 30, 44, 0.08)";
   rctx.fillRect(14, 378, mainW - 28, 4);
 
-  // Matching floating drop-shadow + beveled cutaway plinth directly beneath East-Wing Bedroom Annex
-  // (leaves void below annex at x >= 602, y >= 232 100% transparent so studio backdrop shows through!)
+  // The planted roof below the bedroom is scenery, outside the navigation grid.
   if (annexBr) {
     const apx0 = rx0 + rw - 2; // 600 (tucks cleanly behind main right wall corner)
     const apw = ax1 - apx0;
-    rctx.fillStyle = "rgba(26, 30, 44, 0.14)";
-    rctx.fillRect(apx0 + 2, ay1 + 14, apw - 6, 8);
-    rctx.fillStyle = "rgba(26, 30, 44, 0.08)";
-    rctx.fillRect(apx0 + 4, ay1 + 22, apw - 10, 3);
+    paintRoofGarden(rctx, rx0 + rw, ay1 + 14, ax1, ROOM_BOTTOM, c, ink);
     rctx.fillStyle = c.plinthFront;
     rctx.fillRect(apx0, ay1, apw, 13);
     rctx.fillStyle = c.plinthDeep;
@@ -2889,6 +3031,23 @@ function bakeRoomBaseCache(rctx, layout) {
   rctx.fillRect(fx0 + 2, fy0 + 3, 2, fh - 3);
   rctx.fillRect(fx0 + fw - 4, fy0 + 3, 2, fh - 3);
 
+  // Woven chair mats visually group each workstation, including the denser 12-desk layout.
+  const mat = mixHex(craft.rugBase, craft.woodBase, 0.46);
+  const matEdge = mixHex(craft.rugOuterBorder, craft.woodLine, 0.38);
+  const matStitch = mixHex(mat, craft.rugFringe, 0.56);
+  for (const desk of layout.desks) {
+    const x = desk.gx * TILE - 2;
+    const y = desk.gy * TILE + 6;
+    rctx.fillStyle = matEdge;
+    rctx.fillRect(x, y + 2, 52, 30);
+    rctx.fillRect(x + 2, y, 48, 34);
+    rctx.fillStyle = mat;
+    rctx.fillRect(x + 1, y + 2, 50, 29);
+    rctx.fillRect(x + 2, y + 1, 48, 31);
+    rctx.fillStyle = matStitch;
+    for (let i = 4; i < 49; i += 4) rctx.fillRect(x + i, y + 29, 2, 1);
+  }
+
   // 2) Tier-2 Glass Strategy Room Inset Limestone / Tatami Flooring + Clean Bordered Oval Rug
   {
     const mr = layout.meetingRoom;
@@ -2955,6 +3114,14 @@ function bakeRoomBaseCache(rctx, layout) {
     rctx.fillStyle = craft.pantryGrout;
     for (let tx = ex; tx <= ex + ew; tx += tileSz) rctx.fillRect(tx, ey, 1, eh);
     for (let ty = ey; ty <= ey + eh; ty += tileSz) rctx.fillRect(ex, ty, ew, 1);
+    // Small glazed diamonds at the tile joins.
+    rctx.fillStyle = mixHex(craft.pantryGrout, craft.rugBase, 0.55);
+    for (let ty = ey + tileSz; ty < ey + eh; ty += tileSz) {
+      for (let tx = ex + tileSz; tx < ex + ew; tx += tileSz) {
+        rctx.fillRect(tx - 1, ty, 3, 1);
+        rctx.fillRect(tx, ty - 1, 1, 3);
+      }
+    }
     // Crisp 1px brushed-brass transition trim strip & soft outer shadow edge
     rctx.fillStyle = "rgba(38, 42, 56, 0.14)";
     rctx.fillRect(ex - 1, ey - 1, ew + 2, 1);
@@ -3401,6 +3568,11 @@ function bakeWindowFrameCache(fctx, layout) {
     return true;
   };
   const sillY = wy + wh - 1;
+  // Hang vines in open window bays only, clear of the clock, art and coffee shelf.
+  for (let bay = 0; bay < 9; bay += 2) {
+    const x = wx + bay * 64 + (bay % 4 ? 48 : 18);
+    if (isSpanClear(x - 12, x + 12)) paintHangingPlant(fctx, x, wy + 1, bay % 4 ? -1 : 1, ink);
+  }
   for (let bay = 0; bay < 8; bay++) {
     const bx = wx + 22 + bay * 64;
     if (bx + 18 >= wx + ww) break;
@@ -3850,13 +4022,10 @@ function bakeColleagueSprite(
   const isNap = mode === "nap";
 
   const step = isWalk ? (frameIdx % 4) : 0;
-  const bob = isWalk && (step === 1 || step === 3)
-    ? -1
-    : isCheer && frameIdx % 2 === 1
-      ? -2
-      : (mode === "idle" || mode === "sit") && frameIdx === 1
-        ? 1
-        : 0;
+  // Keep the head and planted foot steady. A whole-sprite pixel jump can
+  // reverse the apparent direction of a slow diagonal step at high zoom.
+  const bob = isCheer && frameIdx % 2 === 1 ? -1 : 0;
+  const shoulderLift = (mode === "idle" || mode === "sit") && frameIdx === 1 ? -1 : 0;
   const sitY = isSit ? 3 : 0;
   const hy = 5 + bob + sitY + (isNap ? 1 : 0);
   const ty = 15 + bob + sitY;
@@ -3869,12 +4038,12 @@ function bakeColleagueSprite(
     const lOff = step === 1 ? -1 : step === 3 ? 1 : 0;
     const rOff = -lOff;
     if (dir === "left" || dir === "right") {
-      const backX = 9 - lOff;
-      const frontX = 10 + lOff;
+      const backX = 9 - 2 * lOff;
+      const frontX = 10 + 2 * lOff;
       b.rect(backX, ty + 7, 3, 5, shadeHex(p.pants, -12));
-      b.rect(backX, ty + 11, 3, 2, "#3f4654");
+      b.rect(backX, ty + 11 + Math.min(0, rOff), 3, 2, "#3f4654");
       b.rect(frontX, ty + 7, 3, 5, p.pants);
-      b.rect(frontX, ty + 11, 4, 2, "#f3f1eb");
+      b.rect(frontX, ty + 11 + Math.min(0, lOff), 4, 2, "#f3f1eb");
     } else {
       b.rect(7, ty + 7 + Math.min(0, lOff), 3, 5, p.pants);
       b.rect(12, ty + 7 + Math.min(0, rOff), 3, 5, p.pants);
@@ -3961,6 +4130,7 @@ function bakeColleagueSprite(
 
   // ---- Arms & Hands ----
   const armSwing = isWalk ? (step === 1 ? 1 : step === 3 ? -1 : 0) : 0;
+  const armY = ty + shoulderLift;
   const typeL = isType ? (frameIdx % 2 === 0 ? -1 : 0) : 0;
   const typeR = isType ? (frameIdx % 2 === 1 ? -1 : 0) : 0;
   const waveR = isChat && frameIdx % 2 === 1 ? -2 : 0;
@@ -3971,21 +4141,21 @@ function bakeColleagueSprite(
     b.rect(16, ty - 3, 2, 5, p.outfitHi);
     b.rect(16, ty - 4, 2, 2, p.skin);
   } else if (dir === "down" || dir === "up") {
-    b.rect(4, ty + 1 + armSwing + typeL, 2, 5, p.outfitLo);
-    b.rect(4, ty + 5 + armSwing + typeL, 2, 2, p.skin);
-    b.rect(16, ty + 1 - armSwing + typeR + waveR, 2, 5, p.outfitLo);
-    b.rect(16, ty + 5 - armSwing + typeR + waveR, 2, 2, p.skin);
+    b.rect(4, armY + 1 + armSwing + typeL, 2, 5, p.outfitLo);
+    b.rect(4, armY + 5 + armSwing + typeL, 2, 2, p.skin);
+    b.rect(16, armY + 1 - armSwing + typeR + waveR, 2, 5, p.outfitLo);
+    b.rect(16, armY + 5 - armSwing + typeR + waveR, 2, 2, p.skin);
   } else if (dir === "left") {
-    b.rect(6, ty + 2 + armSwing, 2, 5, p.outfitHi);
-    b.rect(6, ty + 6 + armSwing, 2, 2, p.skin);
+    b.rect(6, armY + 2 + armSwing, 2, 5, p.outfitHi);
+    b.rect(6, armY + 6 + armSwing, 2, 2, p.skin);
   } else {
-    b.rect(14, ty + 2 + armSwing, 2, 5, p.outfitHi);
-    b.rect(14, ty + 6 + armSwing, 2, 2, p.skin);
+    b.rect(14, armY + 2 + armSwing, 2, 5, p.outfitHi);
+    b.rect(14, armY + 6 + armSwing, 2, 2, p.skin);
   }
 
   if (carryCup && !isType && !isCheer) {
     const mx = dir === "left" ? 3 : 16;
-    const my = ty + 3;
+    const my = armY + 3;
     b.rect(mx, my, 4, 4, "#ffffff");
     b.rect(mx + 1, my, 2, 1, "#7b4f32");
     b.px(mx + 3, my + 1, "#dce3ee");
@@ -4198,8 +4368,8 @@ function bakeColleagueSprite(
 
 const COLLEAGUE_CELL_W = 22;
 const COLLEAGUE_CELL_H = 30;
-const COLLEAGUE_FRAMES_PER_DIR = 27;
-const COLLEAGUE_ATLAS_W = COLLEAGUE_CELL_W * COLLEAGUE_FRAMES_PER_DIR; // 594
+const COLLEAGUE_FRAMES_PER_DIR = 31;
+const COLLEAGUE_ATLAS_W = COLLEAGUE_CELL_W * COLLEAGUE_FRAMES_PER_DIR;
 const COLLEAGUE_ATLAS_H = COLLEAGUE_CELL_H * 4; // 120
 
 function bakeColleagueSheet(profile, ink) {
@@ -4226,24 +4396,23 @@ function getColleagueFrameIdx(sheet, dir, mode, frameIdx, carryCup, forceBlink =
     canonDir = "right";
   }
 
-  // Back-facing (`up`) draws no eyes, so blink variants alias directly to frame 0 non-blink.
-  const effBlink = mode === "nap" ? true : (canonDir === "up" ? false : Boolean(forceBlink));
-  const f = mode === "nap" ? 0 : (forceBlink ? 0 : frameIdx);
+  // Blink and breathing are independent. Keep the exact same pose behind
+  // closed eyes, including when facing away or wearing opaque sunglasses.
+  const effBlink = mode === "nap" || (forceBlink && canonDir !== "up" && sheet.profile.eyeStyle !== "shades");
+  const f = frameIdx;
   let slot = 0;
-  if (mode === "idle") {
-    slot = carryCup ? (effBlink ? 5 : 3 + (f & 1)) : (effBlink ? 2 : (f & 1));
+  if (mode === "idle" || mode === "sit") {
+    slot = (mode === "sit" ? 16 : 0) + (carryCup ? 4 : 0) + (effBlink ? 2 : 0) + (f & 1);
   } else if (mode === "walk") {
-    slot = (carryCup ? 10 : 6) + (f & 3);
-  } else if (mode === "sit") {
-    slot = carryCup ? (effBlink ? 19 : 17 + (f & 1)) : (effBlink ? 16 : 14 + (f & 1));
+    slot = (carryCup ? 12 : 8) + (f & 3);
   } else if (mode === "type") {
-    slot = 20 + (f & 1);
-  } else if (mode === "chat") {
-    slot = 22 + (f & 1);
-  } else if (mode === "cheer") {
     slot = 24 + (f & 1);
+  } else if (mode === "chat") {
+    slot = 26 + (f & 1);
+  } else if (mode === "cheer") {
+    slot = 28 + (f & 1);
   } else {
-    slot = 26; // nap
+    slot = 30; // nap
   }
 
   if (!sheet.atlas || sheet.atlas.width === 0 || sheet.atlas.height === 0) {
@@ -4481,7 +4650,9 @@ const CITY_WINDOWS_LOFT = buildCityWindowBatches(true);
  *
  * @param {HTMLCanvasElement} canvas
  * @param {import("../../shared/office-layout").OfficeEngineOptions} [options={}]
- * @returns {import("../../shared/office-layout").OfficeEngineAPI}
+ * @returns {import("../../shared/office-layout").OfficeEngineAPI & {
+ *   setHudInsets(insets: { top: number, bottom: number }): void
+ * }}
  */
 export function createOfficeEnginePixel(canvas, options = {}) {
   if (!canvas || typeof canvas.getContext !== "function") {
@@ -4528,9 +4699,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   const sctx = sunbeamCache.getContext("2d", { alpha: true }) || createNoopCtx(WORLD_W, 120);
   sctx.imageSmoothingEnabled = false;
 
-  // Cached 1×64 outer backdrop strip (ZERO runtime gradient allocations EVER!)
-  const backdropStrip = makeOffscreenCanvas(1, 64);
-  const bctx = backdropStrip.getContext("2d") || createNoopCtx(1, 64);
+  const backdrop = makeOffscreenCanvas(1, 1);
+  const bctx = backdrop.getContext("2d") || createNoopCtx(1, 1);
   let lastBackdropKey = "";
 
   // Shared module-level read-only glow/vignette stamps, theme sprites & lazy 22×30 colleague sheets
@@ -4727,6 +4897,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   const getMaxDpr = () => (isMobilePerf ? 1.5 : 2);
   let dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, getMaxDpr());
   let viewportInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  let hudInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  // The mobile colleague sheet temporarily replaces the bottom controls.
+  const visibleInsets = () => (
+    stripMode || viewportInsets.top || viewportInsets.bottom || viewportInsets.left || viewportInsets.right
+      ? viewportInsets : hudInsets
+  );
   let isCameraDragging = false;
   let canvasCssW = 0;
   let canvasCssH = 0;
@@ -4974,21 +5150,46 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   // ==========================================================================
 
   function computeBaseOverviewScale(rect) {
-    const w = rect?.width || canvasCssW || 960;
-    const h = rect?.height || canvasCssH || 640;
+    const w = Math.round(rect?.width || canvasCssW || 960);
+    const h = Math.round(rect?.height || canvasCssH || 640);
     if (stripMode) {
       return clamp(h / 172, 0.85, 2.2);
     }
-    if (w < h) {
-      // Portrait viewport: raise overview scale so vertical letterboxing shrinks (~66% -> ~45%)
-      // while overflow-aware pan unlocks smooth left/right exploration and pinch-out reveals 100% width!
-      return clamp((h * 0.55) / WORLD_H, 0.95, 1.25);
+    const hudHeight = hudInsets.top + hudInsets.bottom;
+    if (hudHeight) {
+      const fitHeight = Math.max(1, h - hudHeight) / (ROOM_BOTTOM - ROOM_TOP);
+      // On phones, keep the full floor depth and pan between rooms. Pinching
+      // out can still reveal the entire floor plan, including the side wing.
+      if (w < h) return fitHeight;
+      const fitWidth = Math.max(1, w - 24) / (WORLD_W - 2 * ROOM_LEFT);
+      return Math.min(fitWidth, fitHeight);
     }
-    const padW = w < 640 ? 24 : 96;
+    // Embedded canvases without the studio controls use their own framing.
+    if (w < h) return Math.min(clamp((h * 0.55) / WORLD_H, 0.95, 1.25), h / WORLD_H);
     const padH = h < 480 ? 32 : 148;
-    const zW = Math.max(80, w - padW) / (WORLD_W - 12);
+    const zW = Math.max(80, w - 24) / (WORLD_W - 2 * ROOM_LEFT);
     const zH = Math.max(80, h - padH) / (WORLD_H - 12);
-    return clamp(Math.min(zW, zH), 0.75, 2.4);
+    return Math.max(0.75, Math.min(zW, zH));
+  }
+
+  function deskFocusX(width, scale) {
+    // In the split layout the shared preset is in the aisle. When the two
+    // banks won't fit, center the western bank instead of the empty aisle.
+    if (layout.archetypeId === "panoramic" && width / scale < MAIN_W - 4 * TILE) {
+      const west = layout.desks.filter((d) => d.gx * TILE < MAIN_W / 2);
+      if (west.length) {
+        const start = Math.min(...west.map((d) => d.gx));
+        const end = Math.max(...west.map((d) => d.gx + d.gw));
+        return (start + end) * TILE / 2;
+      }
+    }
+    return (layout.cameraPresets?.desks?.gx ?? MAIN_W / (2 * TILE)) * TILE;
+  }
+
+  function overviewCenterX(width, height, scale) {
+    if (stripMode || Math.round(width) >= Math.round(height) || !(hudInsets.top + hudInsets.bottom)) return WORLD_W / 2;
+    const half = Math.min(WORLD_W / 2, width / (2 * scale));
+    return clamp(deskFocusX(width, scale), half, WORLD_W - half);
   }
 
   function computeScaleLimits(rect) {
@@ -5039,13 +5240,14 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const vis = camera?.getVisibleWorldBounds?.();
       if (!vis) return false;
       const s = cam.scale || 1;
-      const effW = Math.max(1, vis.viewportWidth - viewportInsets.left - viewportInsets.right);
-      const effH = Math.max(1, vis.viewportHeight - viewportInsets.top - viewportInsets.bottom);
-      return effW / s < WORLD_W - 4 || effH / s < WORLD_H - 4;
+      const insets = visibleInsets();
+      const effW = Math.max(1, vis.viewportWidth - insets.left - insets.right);
+      const effH = Math.max(1, vis.viewportHeight - insets.top - insets.bottom);
+      return effW / s < WORLD_W - 2 * ROOM_LEFT - 4 || effH / s < ROOM_BOTTOM - ROOM_TOP - 4;
     },
     enableZoom: () => Boolean(stripMode) || isMobileInteractiveViewport(camera?.getViewportRect?.()),
     isActive: () => !destroyed && !paused,
-    getViewportInsets: () => viewportInsets,
+    getViewportInsets: visibleInsets,
     getWorldBounds: () => {
       if (stripMode) {
         return {
@@ -5056,6 +5258,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           padX: 16,
           padY: 8,
         };
+      }
+      if (hudInsets.top || hudInsets.bottom) {
+        return { minX: 0, maxX: WORLD_W, minY: ROOM_TOP, maxY: ROOM_BOTTOM, padX: 4 };
       }
       return { width: WORLD_W, height: WORLD_H, padX: 48, padY: 44 };
     },
@@ -5476,6 +5681,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         moving: false,
         running: false,
         yieldUntilMs: 0,
+        dirHoldTimer: 0,
+        smoothVx: 0,
+        smoothVy: 0,
         isAmbientRoaming: false,
         ambientRoamed: false,
         ambientStrollAway: false,
@@ -5730,8 +5938,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       actor.y = rec.y;
       actor.path.length = 0;
       actor.pathIdx = 0;
-      actor.moving = false;
-      actor.dir = rec.facing || actor.dir;
+      stopPixelWalk(actor);
       return;
     }
 
@@ -5739,12 +5946,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       simplify: true,
       out: actor.path,
     });
-    actor.pathIdx = 0;
-    actor.moving = actor.path.length > 0;
+    initWalkStartStatePixel(actor);
     if (!actor.moving && !opts.ambient) {
       actor.x = rec.x;
       actor.y = rec.y;
-      actor.dir = rec.facing || actor.dir;
     }
   }
 
@@ -5764,12 +5969,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       simplify: true,
       out: actor.path,
     });
-    actor.pathIdx = 0;
-    actor.moving = actor.path.length > 0;
+    initWalkStartStatePixel(actor);
     if (!actor.moving) {
       actor.x = rec.x;
       actor.y = rec.y;
-      actor.dir = rec.facing || actor.dir;
     }
   }
 
@@ -5868,11 +6071,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       a.reservation = rec;
       a.x = rec.x;
       a.y = rec.y;
-      a.dir = rec.facing || a.dir;
       a.path.length = 0;
       a.pathIdx = 0;
-      a.moving = false;
-      a.running = false;
+      stopPixelWalk(a);
     }
 
     syncResidents();
@@ -6136,6 +6337,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       for (const npc of npcList) {
         if (!npc || !npc.employeeId) continue;
         seen.add(npc.employeeId);
+        // A snapshot fetched before a live move can arrive after the intent.
+        const current = actors.get(npc.employeeId);
+        if (current && Number.isFinite(npc.stateVersion) && npc.stateVersion < current.stateVersion) continue;
         const actor = createOrUpdateActor(npc.employeeId, npc, "employee", nowMs);
         if (npc.activeBubble) {
           pushBubble({ ...npc.activeBubble, actorId: npc.employeeId }, nowMs);
@@ -6724,45 +6928,15 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         a.activeEncounter = false;
       }
       if (a.chatTimer > 0) a.chatTimer = Math.max(0, a.chatTimer - dtSec);
-      a.typingPhase += dtSec * (a.activity === "work_desk" ? 8.2 : 2.6);
+      a.typingPhase += dtSec * (a.activity === "work_desk" ? 5.6 : 2.6);
 
-      if (a.moving && a.pathIdx < a.path.length) {
-        if (nowMs < a.yieldUntilMs) continue;
-        const wp = a.path[a.pathIdx];
-        const dx = wp.x - a.x;
-        const dy = wp.y - a.y;
-        const dist = Math.hypot(dx, dy);
-        const speed = a.running ? NPC_RUN_SPEED : NPC_WALK_SPEED;
-        const step = speed * dtSec;
-
-        if (dist <= step) {
-          a.x = wp.x;
-          a.y = wp.y;
-          a.pathIdx++;
-          const doorRank = anchors.touchDoorway(a.id, wp.tx, wp.ty, nowMs, 700);
-          if (doorRank > 0 && !a.running) {
-            a.yieldUntilMs = nowMs + Math.min(500, doorRank * 240);
-          }
-          if (a.pathIdx >= a.path.length) {
-            a.moving = false;
-            a.running = false;
-            if (a.kind === "employee" && a.isAmbientRoaming) {
-              a.isAmbientRoaming = false;
-              a.nextAmbientRoamAt = simTime + 18 + Math.random() * 26;
-            }
-            a.dir = a.reservation?.facing || a.dir;
-            a.carryCup =
-              a.id === "resident:tavern_keeper" ||
-              a.zone === "tavern" ||
-              a.activity === "sit_coffee";
-            if (a.zone === "tavern") brewBoostUntil = Math.max(brewBoostUntil, nowMs + 4200);
-          }
-        } else {
-          a.x += (dx / dist) * step;
-          a.y += (dy / dist) * step;
-          a.walkCycle += dtSec * (a.running ? 13.5 : 9.2);
-          a.dir = dirFromDelta(dx, dy, a.dir);
+      if (a.moving && stepActorLocomotionPixel(a, dtSec, nowMs, anchors)) {
+        if (a.kind === "employee" && a.isAmbientRoaming) {
+          a.isAmbientRoaming = false;
+          a.nextAmbientRoamAt = simTime + 18 + Math.random() * 26;
         }
+        a.carryCup = a.id === "resident:tavern_keeper" || a.zone === "tavern" || a.activity === "sit_coffee";
+        if (a.zone === "tavern") brewBoostUntil = Math.max(brewBoostUntil, nowMs + 4200);
       }
 
       if (a.kind === "resident" && a.residentDef) {
@@ -8469,8 +8643,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     // Select crisp lazily-baked 22×30 colleague atlas cell (zero per-frame object allocation!)
     const blinkCycle = (simTime + (a.seed % 37) * 0.13) % 3.6;
     const isBlinking = !reducedMotion && blinkCycle > 3.44;
-    const breathFrame = reducedMotion ? 0 : ((simTime * 1.15 + (a.seed % 7)) | 0) & 1;
+    const breathFrame = reducedMotion ? 0 : ((simTime * 0.64 + (a.seed % 97) / 49) | 0) & 1;
     const overflowResting = !a.moving && isActorResting(a);
+    // Reservations only contain navigation fields. Seat and desk metadata
+    // come from the actual slot, and only apply once the actor arrives.
+    const slot = !a.moving && layout.slots[a.slotId];
 
     let frameIdx;
     if (a.moving) {
@@ -8481,16 +8658,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     } else if (a.activity === "cheer_deliver") {
       const f = reducedMotion ? 0 : ((simTime * 5) | 0) & 1;
       frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "cheer", f, false, false);
-    } else if (a.activity === "work_desk" && a.reservation?.slot?.deskId) {
+    } else if (a.activity === "work_desk" && slot?.deskId) {
       const f = reducedMotion ? 0 : (a.typingPhase | 0) & 1;
       frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "type", f, false, false);
-    } else if (a.reservation?.slot?.seated || a.activity === "sit_coffee") {
-      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "sit", isBlinking ? 0 : breathFrame, a.carryCup, isBlinking);
+    } else if (slot?.seated) {
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "sit", breathFrame, a.carryCup, isBlinking);
     } else if (a.activity === "chat_pair" || a.chatTimer > 0) {
       const f = reducedMotion ? 0 : ((simTime * 4.5) | 0) & 1;
       frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "chat", f, false, false);
     } else {
-      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "idle", isBlinking ? 0 : breathFrame, a.carryCup, isBlinking);
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "idle", breathFrame, a.carryCup, isBlinking);
     }
 
     const sx = (frameIdx % COLLEAGUE_FRAMES_PER_DIR) * COLLEAGUE_CELL_W;
@@ -9030,10 +9207,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     g2 = clamp(g2, 0, 255) | 0;
     b2 = clamp(b2, 0, 255) | 0;
 
-    // Re-bake 1×64 strip ONLY when quantized color changes (ZERO CanvasGradient allocations!)
-    const key = `${r0 >> 2},${g0 >> 2},${b0 >> 2}|${r1 >> 2},${g1 >> 2},${b1 >> 2}|${r2 >> 2},${g2 >> 2},${b2 >> 2}`;
+    // Bake at ~2 CSS pixels per texel, independent of DPR and camera scale.
+    const step = Math.max(2, canvasCssW / 960, canvasCssH / 600);
+    const w = Math.ceil(canvasCssW / step);
+    const h = Math.ceil(canvasCssH / step);
+    const dark = isNight || darkUi;
+    const key = `${w},${h},${dark},${stripMode}|${r0 >> 2},${g0 >> 2},${b0 >> 2}|${r1 >> 2},${g1 >> 2},${b1 >> 2}|${r2 >> 2},${g2 >> 2},${b2 >> 2}`;
     if (key !== lastBackdropKey) {
       lastBackdropKey = key;
+      if (backdrop.width !== w) backdrop.width = w;
+      if (backdrop.height !== h) backdrop.height = h;
       for (let y = 0; y < 64; y++) {
         const u = y / 63;
         let rr, gg, bb;
@@ -9049,12 +9232,14 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           bb = lerp(b1, b2, k) | 0;
         }
         bctx.fillStyle = `rgb(${rr},${gg},${bb})`;
-        bctx.fillRect(0, y, 1, 1);
+        bctx.fillRect(0, Math.floor(y * h / 64), w, Math.ceil(h / 64) + 1);
       }
+      if (!stripMode) paintSkyline(bctx, w, h, layout.seedHash, dark);
     }
 
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(backdrop, 0, 0, w, h, 0, 0, canvasCssW, canvasCssH);
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(backdropStrip, 0, 0, 1, 64, 0, 0, canvasCssW, canvasCssH);
     ctx.drawImage(isNight || darkUi ? glowStamps.vignetteDark : glowStamps.vignetteLight, 0, 0, 128, 128, 0, 0, canvasCssW, canvasCssH);
   }
 
@@ -9069,28 +9254,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     ctx.save();
     if (a >= 0.01) {
       ctx.beginPath();
-      if (annexBr) {
-        // True L-shaped building silhouette — leaves outer void below annex (x > 602, y > 222) clean backdrop!
-        const ax1 = Math.min(WORLD_W - 6, (annexBr.gx + annexBr.gw) * TILE - 6);
-        const ay1 = (annexBr.gy + annexBr.gh) * TILE + 13; // includes annex south cutaway plinth
-        const p0 = camera.worldToScreen(6, 10);
-        const p1 = camera.worldToScreen(ax1, 10);
-        const p2 = camera.worldToScreen(ax1, ay1);
-        const p3 = camera.worldToScreen(mainW - 6, ay1);
-        const p4 = camera.worldToScreen(mainW - 6, 368);
-        const p5 = camera.worldToScreen(6, 368);
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
-        ctx.lineTo(p2.x, p2.y);
-        ctx.lineTo(p3.x, p3.y);
-        ctx.lineTo(p4.x, p4.y);
-        ctx.lineTo(p5.x, p5.y);
-        ctx.closePath();
-      } else {
-        const outerTL = camera.worldToScreen(6, 10);
-        const outerBR = camera.worldToScreen(mainW - 6, 368);
-        ctx.rect(outerTL.x, outerTL.y, outerBR.x - outerTL.x, outerBR.y - outerTL.y);
-      }
+      // The planted roof shares the night grade, but not the warm indoor light.
+      const east = annexBr ? Math.min(WORLD_W, (annexBr.gx + annexBr.gw) * TILE) : mainW;
+      const outerTL = camera.worldToScreen(ROOM_LEFT, ROOM_TOP);
+      const outerBR = camera.worldToScreen(east - ROOM_LEFT, ROOM_BOTTOM);
+      ctx.rect(outerTL.x, outerTL.y, outerBR.x - outerTL.x, outerBR.y - outerTL.y);
       // Punch out main panoramic window + cozy east-wing bedroom window so night skies glow un-tinted!
       ctx.rect(winTL.x, winTL.y, winBR.x - winTL.x, winBR.y - winTL.y);
       if (annexBr?.window) {
@@ -9303,7 +9471,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   }
 
   // ==========================================================================
-  // Crisp HiDPI Screen-Space Frosted Bubbles, Hover Tags & Offscreen [!] Pointers
+  // HiDPI speech bubbles, hover tags and offscreen pointers
   // ==========================================================================
 
   function isUiDarkSurface(darkTheme = isDocumentDarkTheme()) {
@@ -9316,11 +9484,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   }
 
   function drawEdgePointer(ex, ey, angle, actor, nowMs, isDark) {
-    const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
+    const pulse = !reducedMotion && Math.sin(nowMs * 0.008) > 0;
     const label = `[!] ${actor.name}`;
     ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
     const tw = Math.ceil(measureTextWidth(ctx, label));
-    const pw = tw + 18;
+    const pw = Math.min(tw + 18, Math.max(32, canvasCssW - 40));
+    ex = clamp(ex, pw / 2 + 14, canvasCssW - pw / 2 - 14);
     const ph = 24;
     const rx = Math.round(ex - pw * 0.5);
     const ry = Math.round(ey - ph * 0.5);
@@ -9336,19 +9505,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     ctx.fill();
 
     ctx.save();
-    roundRectPath(ctx, rx, ry, pw, ph, 12);
-    ctx.fillStyle = isDark
-      ? (pulse > 0.5 ? "rgba(92, 22, 34, 0.96)" : "rgba(76, 18, 28, 0.96)")
-      : (pulse > 0.5 ? "rgba(254, 226, 226, 0.96)" : "rgba(255, 241, 242, 0.96)");
-    ctx.fill();
-    ctx.strokeStyle = "#f87171";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+    pixelPanel(ctx, rx, ry, pw, ph, isDark ? "#ff827a" : "#aa3444",
+      isDark ? (pulse ? "#681e36" : "#511d32") : (pulse ? "#ffddd1" : "#fff1df"));
 
     ctx.fillStyle = isDark ? "#fee2e2" : "#991b1b";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(label, ex, ey + 0.5);
+    ctx.fillText(label, ex, ey + 0.5, pw - 12);
     ctx.restore();
 
     edgePointerHits.push({
@@ -9361,7 +9524,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     });
   }
 
-  function drawFrostedOverlays(nowMs, darkTheme = isDocumentDarkTheme()) {
+  function drawPixelOverlays(nowMs, darkTheme = isDocumentDarkTheme()) {
     const vpW = canvasCssW;
     const vpH = canvasCssH;
     const isDark = isUiDarkSurface(darkTheme);
@@ -9369,32 +9532,28 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     placedBubbleRects.length = 0;
     bubbleCandidates.length = 0;
 
-    if (!stripMode) {
-      const dispatchW = Math.min(460, vpW - 24);
-      placedBubbleRects.push(
-        { x: 0, y: 0, w: Math.min(320, vpW * 0.42), h: 56 },
-        { x: Math.max(0, vpW - 260), y: 0, w: 260, h: 56 },
-        { x: Math.max(0, (vpW - dispatchW) * 0.5), y: Math.max(0, vpH - 68), w: dispatchW, h: 68 },
-      );
-    }
+    const insets = visibleInsets();
+    const top = stripMode ? 6 : insets.top || 56;
+    const bottom = vpH - (stripMode ? 6 : insets.bottom || 72);
+    if (bottom - top < 28) return;
 
     for (const a of actors.values()) {
       const sc = camera.worldToScreen(a.x, a.y);
-      const onScreen = sc.x >= 16 && sc.x <= vpW - 16 && sc.y >= 18 && sc.y <= vpH - 12;
+      const onScreen = sc.x >= 16 && sc.x <= vpW - 16 && sc.y >= top && sc.y <= bottom;
 
       if (!onScreen) {
         if (a.urgent) {
           const cx = vpW * 0.5;
-          const cy = vpH * 0.5;
+          const cy = (top + bottom) * 0.5;
           const dx = sc.x - cx;
           const dy = sc.y - cy;
           const marginX = 56;
-          const marginY = stripMode ? 22 : 56;
+          const marginY = Math.min(22, (bottom - top) / 2);
           const tx = dx !== 0 ? (dx > 0 ? (vpW - marginX - cx) / dx : (marginX - cx) / dx) : Infinity;
-          const ty = dy !== 0 ? (dy > 0 ? (vpH - marginY - cy) / dy : (marginY - cy) / dy) : Infinity;
+          const ty = dy !== 0 ? (dy > 0 ? (bottom - marginY - cy) / dy : (top + marginY - cy) / dy) : Infinity;
           const t = Math.min(Math.abs(tx), Math.abs(ty));
           const ex = clamp(cx + dx * t, marginX, vpW - marginX);
-          const ey = clamp(cy + dy * t, marginY, vpH - marginY);
+          const ey = clamp(cy + dy * t, top + marginY, bottom - marginY);
           drawEdgePointer(ex, ey, Math.atan2(dy, dx), a, nowMs, isDark);
         }
         continue;
@@ -9403,7 +9562,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const b = bubblesByActor.get(a.id);
       if (!a.urgent && !b) continue;
 
-      const atDesk = !a.moving && a.activity === "work_desk" && Boolean(a.reservation?.slot?.deskId);
+      const atDesk = !a.moving && a.activity === "work_desk" && Boolean(layout.slots[a.slotId]?.deskId);
       const visAnchor = getActorVisualAnchor(a);
       const yLift = visAnchor.inBed ? 18 : (atDesk ? 42 : 31);
       const anchor = camera.worldToScreen(visAnchor.x, visAnchor.y - yLift);
@@ -9462,14 +9621,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
         const baseX = c.anchorX - bw * 0.5;
         const baseY = c.anchorY - bh - 6;
-        const minY = stripMode ? 6 : 14;
-        const maxY = Math.max(minY, vpH - bh - (stripMode ? 6 : 72));
+        const maxY = Math.max(top, bottom - bh - 6);
 
         let chosen = null;
         for (let oi = 0; oi < BUBBLE_OFFSET_X.length; oi++) {
           const rect = {
-            x: clamp(baseX + BUBBLE_OFFSET_X[oi], 10, Math.max(10, vpW - bw - 10)),
-            y: clamp(baseY + bh * BUBBLE_OFFSET_Y_MULT[oi] + BUBBLE_OFFSET_Y_PAD[oi], minY, maxY),
+            x: Math.round(clamp(baseX + BUBBLE_OFFSET_X[oi], 10, Math.max(10, vpW - bw - 10))),
+            y: Math.round(clamp(baseY + bh * BUBBLE_OFFSET_Y_MULT[oi] + BUBBLE_OFFSET_Y_PAD[oi], top, maxY)),
             w: bw,
             h: bh,
           };
@@ -9489,27 +9647,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         placedBubbleRects.push(chosen);
 
         ctx.globalAlpha = c.alpha;
-        const rad = Math.min(14, chosen.h * 0.5);
-        roundRectPath(ctx, chosen.x, chosen.y + 2, chosen.w, chosen.h, rad);
-        ctx.fillStyle = isDark ? "rgba(4, 8, 20, 0.42)" : "rgba(24, 30, 44, 0.08)";
-        ctx.fill();
-
         const isUrgent = c.actor.urgent;
         const isThought = c.style === "thought";
-        roundRectPath(ctx, chosen.x, chosen.y, chosen.w, chosen.h, rad);
-        ctx.fillStyle = isUrgent
-          ? (isDark ? "rgba(78, 20, 32, 0.96)" : "rgba(255, 245, 245, 0.96)")
-          : isThought
-            ? (isDark ? "rgba(24, 36, 62, 0.93)" : "rgba(243, 248, 255, 0.94)")
-            : (isDark ? "rgba(21, 29, 49, 0.93)" : "rgba(255, 254, 251, 0.95)");
-        ctx.fill();
-        ctx.strokeStyle = isUrgent
-          ? (isDark ? "rgba(248, 113, 113, 0.88)" : "rgba(239, 68, 68, 0.78)")
-          : isThought
-            ? (isDark ? "rgba(162, 204, 255, 0.36)" : "rgba(56, 130, 214, 0.18)")
-            : (isDark ? "rgba(214, 226, 255, 0.30)" : "rgba(28, 34, 48, 0.12)");
-        ctx.lineWidth = isUrgent ? 1.4 : 1;
-        ctx.stroke();
+        const ink = isUrgent ? (isDark ? "#ff827a" : "#aa3444") : (isDark ? "#10182d" : "#38354b");
+        const fill = isUrgent ? (isDark ? "#511d32" : "#fff1df")
+          : isThought ? (isDark ? "#24385a" : "#e4f5ff") : (isDark ? "#293550" : "#fff8e6");
+        pixelPanel(ctx, chosen.x, chosen.y, chosen.w, chosen.h, ink, fill, c.anchorY > chosen.y + bh ? c.anchorX : null);
 
         if (isEmoteOnly) {
           drawPixelEmoteIcon(ctx, c.emote || "sparkle", chosen.x + chosen.w * 0.5, chosen.y + chosen.h * 0.5, 1.2, nowMs);
@@ -9520,9 +9663,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
             textX += 16;
           } else {
             ctx.fillStyle = c.actor.hex || "#2860e1";
-            ctx.beginPath();
-            ctx.arc(chosen.x + 12, chosen.y + chosen.h * 0.5, 3.2, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.fillRect(chosen.x + 9, chosen.y + chosen.h * 0.5 - 3, 6, 6);
             textX += 9;
           }
 
@@ -9541,7 +9682,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       ctx.restore();
     }
 
-    // Hover-Only Minimal Frosted Pill Tag (NO permanent dark nameplates!)
+    // Hover labels share the same clear area and frame as the speech bubbles.
     if (!camera.isInteracting() && hoveredHit && hoveredHit.target) {
       const ht = hoveredHit.target;
       const ax = Number.isFinite(ht.anchorX) ? ht.anchorX : vpW * 0.5;
@@ -9557,29 +9698,17 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const pw = Math.min(vpW - 24, 28 + titleW + subW);
       const ph = 26;
       const px = Math.round(clamp(ax - pw * 0.5, 10, Math.max(10, vpW - pw - 10)));
-      const py = Math.round(clamp(ay - ph - 10, stripMode ? 6 : 56, Math.max(6, vpH - ph - 12)));
-
-      roundRectPath(ctx, px, py + 2, pw, ph, 13);
-      ctx.fillStyle = isDark ? "rgba(4, 8, 20, 0.44)" : "rgba(24, 30, 44, 0.10)";
-      ctx.fill();
-
-      roundRectPath(ctx, px, py, pw, ph, 13);
-      ctx.fillStyle = isDark ? "rgba(20, 28, 48, 0.95)" : "rgba(255, 253, 250, 0.95)";
-      ctx.fill();
-      ctx.strokeStyle = isDark ? "rgba(210, 224, 255, 0.30)" : "rgba(28, 34, 48, 0.12)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
+      const py = Math.round(clamp(ay - ph - 10, top, bottom - ph - 2));
+      pixelPanel(ctx, px, py, pw, ph, isDark ? "#10182d" : "#38354b", isDark ? "#293550" : "#fff8e6");
 
       ctx.fillStyle = ht.color || layout.theme.colors.accent || "#2860e1";
-      ctx.beginPath();
-      ctx.arc(px + 12, py + ph * 0.5, 3.4, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.fillRect(px + 9, py + 10, 6, 6);
 
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.font = '620 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
       ctx.fillStyle = isDark ? "#f4f7ff" : "#171b24";
-      ctx.fillText(ht.title, px + 21, py + ph * 0.5 + 0.5);
+      ctx.fillText(ht.title, px + 21, py + ph * 0.5 + 0.5, pw - 28);
 
       if (subText) {
         ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
@@ -9630,8 +9759,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     // 4) Post-Shadow Pre-Baked Screen-Blend Emissive Glow Pass (ZERO per-frame gradients!)
     drawEmissiveLightPass(darkTheme);
 
-    // 5) Crisp HiDPI Frosted-Glass Speech Bubbles, Offscreen [!] Edge Pointers & Hover-Only Tag
-    drawFrostedOverlays(nowMs, darkTheme);
+    // 5) HiDPI speech bubbles, urgent pointers and hover labels
+    drawPixelOverlays(nowMs, darkTheme);
   }
 
   function tick(nowMs) {
@@ -9952,6 +10081,24 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   // Camera Presets, Fly-To & Viewport Summary
   // ==========================================================================
 
+  function isOverview(width, height) {
+    if (stripMode || focusedNpcId || camera.isInteracting() || !width || !height) return false;
+    const scale = computeBaseOverviewScale({ width, height });
+    const centerX = overviewCenterX(width, height, scale);
+    return Math.abs(cam.scale - scale) < 0.001 && Math.abs(cam.x + centerX * scale - width / 2) <= 1;
+  }
+
+  function setHudInsets({ top, bottom }) {
+    if (top === hudInsets.top && bottom === hudInsets.bottom) return;
+    // A toolbar reflow can be observed before the canvas resize in the same frame.
+    // Consume the size delta first so it isn't applied twice to the new camera.
+    resize();
+    const refit = isOverview(canvasCssW, canvasCssH);
+    hudInsets = { top, bottom, left: 0, right: 0 };
+    if (refit) resetCamera(false);
+    else camera.clampToBounds();
+  }
+
   function setViewportInsets(insets = {}) {
     const nextTop = Number.isFinite(insets?.top) ? Math.max(0, insets.top) : 0;
     const nextRight = Number.isFinite(insets?.right) ? Math.max(0, insets.right) : 0;
@@ -9977,9 +10124,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (!rect || rect.width < 20 || rect.height < 20) return;
     const { baseScale, minS, maxS } = computeScaleLimits(rect);
     camera.setScaleLimits(minS, maxS);
-    const cx = WORLD_W * 0.5;
-    const cy = stripMode ? 204 : WORLD_H * 0.5 + 4;
+    const cx = overviewCenterX(rect.width, rect.height, baseScale);
+    const cy = stripMode ? 204 : (hudInsets.top + hudInsets.bottom ? ROOM_CENTER_Y : WORLD_H / 2);
     camera.flyTo(cx, cy, baseScale, {
+      centerY: (rect.height + visibleInsets().top - visibleInsets().bottom) / 2,
       instant: !animate,
       duration: 300,
       minScale: minS,
@@ -10044,9 +10192,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, baseScale * 1.55), minS, maxS);
     const anchor = getActorVisualAnchor(a);
     const flyOpts = { duration: 320, minScale: minS, maxScale: maxS };
-    if (!stripMode && viewportInsets.bottom > 0 && rect && rect.height > 0) {
-      const clearH = Math.max(80, rect.height - viewportInsets.top - viewportInsets.bottom);
-      flyOpts.centerY = viewportInsets.top + clearH * 0.52;
+    const insets = visibleInsets();
+    if (!stripMode && insets.bottom > 0 && rect && rect.height > 0) {
+      const clearH = Math.max(80, rect.height - insets.top - insets.bottom);
+      flyOpts.centerY = insets.top + clearH * 0.52;
     }
     camera.flyTo(anchor.x, anchor.y - (anchor.inBed ? 4 : 10), targetScale, flyOpts);
   }
@@ -10090,7 +10239,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const rect = camera.getViewportRect();
     const { baseScale, minS, maxS } = computeScaleLimits(rect);
     const pt = gridToPixel(p.gx, p.gy);
-    camera.flyTo(pt.x, pt.y, clamp(baseScale * (p.zoom || 1.5), minS, maxS), {
+    const zoom = clamp(baseScale * (p.zoom || 1.5), minS, maxS);
+    const focusX = preset === "desks" && rect && rect.width < rect.height ? deskFocusX(rect.width, zoom) : pt.x;
+    camera.flyTo(focusX, pt.y, zoom, {
+      centerY: rect ? (rect.height + visibleInsets().top - visibleInsets().bottom) / 2 : undefined,
       duration: 320,
       minScale: minS,
       maxScale: maxS,
@@ -10186,7 +10338,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       lastStablePortrait = nowPortrait;
     }
 
-    if (firstResize || orientationFlipped || (wasInteractive && !nowInteractive && !stripMode && !focusedNpcId)) {
+    const refit = (w !== prevW || h !== prevH) && isOverview(prevW, prevH);
+    if (firstResize || refit || orientationFlipped || (wasInteractive && !nowInteractive && !stripMode && !focusedNpcId)) {
       resetCamera(false);
       if (orientationFlipped && focusedNpcId && actors.has(focusedNpcId)) {
         flyToNpc(focusedNpcId);
@@ -10292,7 +10445,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     releaseCanvas(roomCache);
     releaseCanvas(windowFrameCache);
     releaseCanvas(sunbeamCache);
-    releaseCanvas(backdropStrip);
+    releaseCanvas(backdrop);
   }
 
   // ==========================================================================
@@ -10318,6 +10471,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     flyToPreset,
     resetCamera,
     restoreCamera,
+    setHudInsets,
     setViewportInsets,
     zoomBy(factor, opts) {
       camera.zoomBy(factor, opts);

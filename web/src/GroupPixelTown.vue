@@ -146,6 +146,8 @@ const wakingNpcId = ref("");
 
 // Minimal Glass HUD popovers & Quick-Dispatch Bar
 const topHudRef = ref(null);
+const bottomHudRef = ref(null);
+let hudObserver = null;
 const alertPopoverOpen = ref(false);
 const settingsPopoverOpen = ref(false);
 const quickDraft = ref("");
@@ -636,6 +638,15 @@ function computeTopHudInsetPx() {
   return isCompactMobileViewport() ? 96 : 56;
 }
 
+function syncPixelHudInsets() {
+  if (!engine?.setHudInsets || !stageEl.value || !topHudRef.value || !bottomHudRef.value) return;
+  const stage = stageEl.value.getBoundingClientRect();
+  if (!stage.height) return;
+  const top = Math.ceil(topHudRef.value.getBoundingClientRect().bottom - stage.top) + 6;
+  const bottom = Math.ceil(stage.bottom - bottomHudRef.value.getBoundingClientRect().top) + 6;
+  engine.setHudInsets({ top, bottom });
+}
+
 function syncEngineViewportInsets() {
   if (!engine || typeof engine.setViewportInsets !== "function") return;
   if (selectedNpcId.value && isCompactMobileViewport()) {
@@ -863,6 +874,8 @@ function onQuickKeydown(event) {
 }
 
 function destroyEngine() {
+  hudObserver?.disconnect();
+  hudObserver = null;
   if (engine) {
     try {
       engine.destroy();
@@ -1024,6 +1037,14 @@ async function mountOfficeEngine(targetStyle) {
     if (selectedNpcId.value) {
       engine.setSelectedNpcId(selectedNpcId.value);
       engine.setFocusedNpcId(selectedNpcId.value);
+    }
+    if (resolved === "pixel") {
+      syncPixelHudInsets();
+      if (typeof ResizeObserver !== "undefined") {
+        hudObserver = new ResizeObserver(syncPixelHudInsets);
+        hudObserver.observe(topHudRef.value);
+        hudObserver.observe(bottomHudRef.value);
+      }
     }
     syncEngineViewportInsets();
     engine.resize();
@@ -1628,6 +1649,7 @@ function onViewportResize() {
   if (window.innerHeight > 500) {
     landscapeDockExpanded.value = false;
   }
+  syncPixelHudInsets();
   syncEngineViewportInsets();
 }
 
@@ -1754,7 +1776,7 @@ defineExpose({ openNpcDrawer });
             >
               <Icon name="menu" :size="16" />
             </button>
-            <span class="plaque-star" aria-hidden="true">✦</span>
+            <span class="plaque-star studio-glyph" aria-hidden="true">✦</span>
             <span v-if="groupName" class="plaque-name truncate">{{ groupName }}</span>
             <span v-if="groupName" class="plaque-sep hide-compact" aria-hidden="true">·</span>
             <span class="plaque-clock hide-compact">{{ clockText }}</span>
@@ -1794,6 +1816,7 @@ defineExpose({ openNpcDrawer });
               type="button"
               class="seg-pill-btn preset-btn"
               :class="{ active: activePreset === preset.id }"
+              :aria-pressed="activePreset === preset.id"
               :title="preset.title"
               @click="applyCameraPreset(preset.id)"
             >
@@ -1865,7 +1888,7 @@ defineExpose({ openNpcDrawer });
             title="翻阅《工作室晨报》"
             @click="openChronicle"
           >
-            <span aria-hidden="true">📰</span>
+            <span class="studio-glyph glyph-news" aria-hidden="true">📰</span>
             <span class="hide-sm">晨报</span>
             <span v-if="unreadChronicle" class="unread-dot" aria-label="有未读晨报"></span>
           </button>
@@ -1881,7 +1904,8 @@ defineExpose({ openNpcDrawer });
               title="工作室设置"
               @click="settingsPopoverOpen = !settingsPopoverOpen; alertPopoverOpen = false"
             >
-              <Icon name="settings" :size="15" />
+              <span v-if="activeEngineStyle === 'pixel'" class="studio-glyph glyph-settings" aria-hidden="true"></span>
+              <Icon v-else name="settings" :size="15" />
             </button>
 
             <div v-if="settingsPopoverOpen" class="hud-popover settings-popover" role="region" aria-label="工作室设置">
@@ -1994,6 +2018,7 @@ defineExpose({ openNpcDrawer });
 
     <!-- BOTTOM-CENTER GLASS HUD: Linear-Style Quick-Dispatch Bar + Subtle Micro-Chips -->
     <div
+      ref="bottomHudRef"
       class="hud-corner hud-bc"
       :class="{ 'has-unread': unreadChatBots.length > 0 }"
       :data-dock-expanded="landscapeDockExpanded ? '1' : '0'"
@@ -2020,6 +2045,7 @@ defineExpose({ openNpcDrawer });
             title="发布任务 (Enter)"
           >
             <span v-if="quickPosting" class="spinner mini-spin" aria-hidden="true"></span>
+            <span v-else-if="activeEngineStyle === 'pixel'" class="studio-glyph glyph-send" aria-hidden="true"></span>
             <Icon v-else name="send" :size="14" />
           </button>
         </form>
@@ -2040,25 +2066,25 @@ defineExpose({ openNpcDrawer });
       <nav class="micro-chip-row" :class="{ 'is-expanded': landscapeDockExpanded }" aria-label="工作室快捷入口">
         <div class="dock-static-chips">
           <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openBoard()">
-            <span aria-hidden="true">📋</span>
+            <span class="studio-glyph glyph-board" aria-hidden="true">📋</span>
             <span>看板</span>
           </button>
           <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTavern()">
-            <span aria-hidden="true">💬</span>
+            <span class="studio-glyph glyph-chat" aria-hidden="true">💬</span>
             <span class="chip-label-full">群聊记录</span>
             <span class="chip-label-short">群聊</span>
           </button>
           <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTownMap('territory')">
-            <span aria-hidden="true">🗺️</span>
+            <span class="studio-glyph glyph-map" aria-hidden="true">🗺️</span>
             <span class="chip-label-full">疆域图</span>
             <span class="chip-label-short">疆域</span>
           </button>
           <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTownMap('star')">
-            <span aria-hidden="true">✨</span>
+            <span class="studio-glyph glyph-star" aria-hidden="true">✨</span>
             <span>星图</span>
           </button>
           <button type="button" class="micro-chip" @click="landscapeDockExpanded = false; openTrophyShelf()">
-            <span aria-hidden="true">🏆</span>
+            <span class="studio-glyph glyph-trophy" aria-hidden="true">🏆</span>
             <span class="chip-label-full">荣誉架</span>
             <span class="chip-label-short">荣誉</span>
           </button>
@@ -3808,3 +3834,5 @@ button.urgent-pill:hover:not(:disabled) {
   }
 }
 </style>
+
+<style scoped src="./office-pixel-hud.css"></style>
