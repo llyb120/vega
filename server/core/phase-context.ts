@@ -272,20 +272,7 @@ function buildMergedEvidenceForVerification(
     documentPaths: merged.documentPaths || [],
     errors: merged.errors || [],
   };
-  if (role === "browser_agent") return baseBrowser;
-  return {
-    filesChanged: merged.filesChanged || [],
-    commands: latestCodeEv?.commands || [],
-    failedCommands: latestCodeEv?.failedCommands || 0,
-    ...(passedCount > 0 ? { passedChecks: passedCount } : {}),
-    ...baseBrowser,
-    captures: Array.from({ length: merged.captures || 0 }, () => ({ selector: "", url: "" })),
-    diffs: Array.from({ length: merged.diffs || 0 }, () => ({ url: "" })),
-    specChecks: Array.from({ length: merged.specChecks || 0 }, () => ({ passed: 0, failed: 0, blocked: 0, total: 0 })),
-    patchesApplied: merged.patchesApplied || 0,
-    patchesActive: 0,
-    snapshots: Array.from({ length: merged.snapshots || 0 }, (_, idx) => ({ id: String(idx), url: "" })),
-  };
+  return baseBrowser;
 }
 
 export async function recordPhaseInBrief(
@@ -483,6 +470,15 @@ export async function recordPhaseInBrief(
       if (lockPaused) {
         delete merged.verificationStatus;
         delete merged.unmetChecks;
+      } else if (entry.role === "ui_polish_agent") {
+        // Merged counters lose the ordering of edits, cleanup and live measurements.
+        const latest = entry.evidence && evaluatePhaseVerification(entry.role, entry.evidence, {
+          checkpointed: latestCheckpointed, status: entry.status as PhaseStatus,
+        });
+        merged.verificationStatus = verificationStatus ?? latest?.verificationStatus ?? "unverified";
+        const checks = unmetChecks ?? latest?.unmetChecks;
+        if (checks?.length) merged.unmetChecks = checks;
+        else delete merged.unmetChecks;
       } else {
         const mergedEvidence = buildMergedEvidenceForVerification(entry.role, merged, codeEv);
         const reEvaluated = evaluatePhaseVerification(entry.role, mergedEvidence, {

@@ -40,6 +40,7 @@ export type Group = {
   /** The last /new divider: the 旁白 and member turns see only group messages after it. */
   newSessionAt?: number;
 };
+class StaleNarration extends Error {}
 type Viewer = { id: string; role: string };
 type Person = { kind: "user" | "employee"; id: string; name: string; avatar: string; ownerId?: string; sleeping?: boolean };
 
@@ -664,7 +665,7 @@ export class Groups {
   private taskView(task: Task, mine: boolean, canControl: boolean): Obj & { canControl: boolean } {
     const shared = [
       "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist",
-      "partialDelivery", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
+      "partialDelivery", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
       "preview", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
     ];
@@ -1005,15 +1006,21 @@ export class Groups {
     // Bounded, so one stuck judgement cannot hold up every later message in this group.
     const bounded = () => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const controller = new AbortController();
       return Promise.race([
-        this.judge(group.id, employees, message),
+        this.judge(group.id, employees, message, controller.signal),
         new Promise<undefined>((_, no) => {
-          timer = setTimeout(() => no(Error("旁白超时")), NARRATOR_TIMEOUT_MS);
+          timer = setTimeout(() => {
+            const error = Error("旁白超时");
+            controller.abort(error);
+            no(error);
+          }, NARRATOR_TIMEOUT_MS);
           timer.unref?.();
         }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
     };
     const next = previous.then(bounded).catch(async (error: any) => {
+      if (error instanceof StaleNarration) return undefined;
       console.warn(`[Vega] 旁白 ${group.id} #${message.seq} 失败：${String(error?.stack || error)}`);
       await this.notice(group.id, `旁白没能判断这条消息该交给谁（${cut(String(error?.message || error), 120)}），需要回应时，请直接 @ 对应的热心市民。`);
       return undefined;
@@ -1027,9 +1034,11 @@ export class Groups {
     }
   }
   private narrating = new Map<string, Promise<unknown>>();
-  private async judge(groupId: string, employees: Person[], message: Message): Promise<{ group: Group; chosen: Person[]; reason: string } | undefined> {
+  private async judge(groupId: string, employees: Person[], message: Message, signal: AbortSignal): Promise<{ group: Group; chosen: Person[]; reason: string } | undefined> {
     const group = await this.get(groupId);
-    if (!group) return;
+    if (!group || (message.seq || 0) <= Math.max(group.newSessionAt || 0, group.narrator?.seq || 0)) return;
+    employees = employees.filter(p => group.employees.some(e => e.id === p.id));
+    if (!employees.length) return;
     // The group's shared narrator routes by member roles, not by accounts' personal work principles.
     const allEmployees = await this.engine.employee.all();
     const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
@@ -1049,26 +1058,31 @@ export class Groups {
       const page = after > floor ? await this.store.messagePage(group.session, { after }) : await this.store.messagePage(group.session, { before: message.seq, limit: limit * 3 });
       return page.messages.filter((m) => m.seq! > Math.max(after, floor) && m.seq! < message.seq! && !m.notice).slice(-limit).map((m) => line(m));
     };
-    let opened = "";
+    let replaced = "";
     const result = await narrate(this.engine, {
       session: known?.session || "", current: known?.basis === basis, setup, members, message: line(message, 4000),
       usage: { userId: group.creatorId, session: group.session, task: "__narrator__", scene: "narrator" },
       notes: async () => ({ since: known?.session ? await earlier(known.seq, NARRATOR.notes) : [], carry: await earlier(0, NARRATOR.carry) }),
-      open: async () => (opened = (await this.store.newSession({ title: "旁白：" + group.name, ownerId: group.creatorId, groupId: group.id })).id),
-    });
+      open: async () => (await this.store.newSession({ title: "旁白：" + group.name, ownerId: group.creatorId, groupId: group.id })).id,
+      record: async session => {
+        await this.change(group.id, current => {
+          signal.throwIfAborted();
+          if (current.newSessionAt !== group.newSessionAt || current.narrator?.seq !== known?.seq ||
+              current.narrator?.session !== known?.session || current.bulletin !== group.bulletin ||
+              employees.some(p => !current.employees.some(e => e.id === p.id))) throw new StaleNarration();
+          if (known?.session && known.session !== session) replaced = known.session;
+          current.narrator = { session, basis, seq: message.seq! };
+        });
+      },
+    }, signal);
+    signal.throwIfAborted();
     if (!result) {
       // Said every time: a missed one-time notice would leave the group silent with no clue why.
       console.warn(`[Vega] 旁白 ${group.id} #${message.seq}：未配置「沟通与任务起步」场景模型`);
       await this.notice(group.id, "未配置「沟通与任务起步」场景模型，旁白无法判断没有 @ 的消息该交给谁；请在系统设置 → 场景模型里选择，或直接 @ 热心市民。");
       return;
     }
-    const replaced = await this.change(group.id, async (g) => {
-      const old = g.narrator?.session;
-      g.narrator = { session: result.session, basis, seq: message.seq! };
-      return old && old !== result.session ? old : "";
-    });
     if (replaced) await this.dropSession(replaced);
-    if (opened && opened !== result.session) await this.dropSession(opened);
     // Never nobody: without a (valid) choice, the member who spoke last since the divider, else the first member.
     let chosen = employees.filter((p) => result.targets.some((t) => t.id === p.id)), fallback = "";
     if (!chosen.length) {

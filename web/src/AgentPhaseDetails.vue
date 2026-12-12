@@ -71,7 +71,7 @@ function onImageClick(event) {
       <div v-if="phase.evidence" class="phase-evidence">
         <p v-if="phase.evidence.filesChanged?.length" class="hint"><strong>改动文件：</strong><code>{{ phase.evidence.filesChanged.join('、') }}</code></p>
         <p v-if="phase.evidence.visitedUrls?.length" class="hint"><strong>访问页面：</strong>{{ phase.evidence.visitedUrls.map(u => u.url).join('、') }}</p>
-        <p v-if="phase.evidence.specChecks?.length" class="hint"><strong>Spec 断言：</strong>{{ phase.evidence.specChecks.map(s => `${s.preflight ? 'Pre-flight ' : ''}PASS ${s.passed} / FAIL ${s.failed}${s.blocked ? ` / BLOCKED ${s.blocked}` : ''}`).join('；') }}</p>
+        <p v-if="phase.evidence.specChecks?.length" class="hint"><strong>Spec 断言：</strong>{{ phase.evidence.specChecks.map(s => `${s.preflight ? 'Pre-flight ' : ''}PASS ${s.passed} / FAIL ${s.failed}${s.blocked ? ` / BLOCKED ${s.blocked}` : ''}${s.missing ? ` / MISSING ${s.missing}` : ''}`).join('；') }}</p>
         <p v-if="phase.evidence.errors?.length" class="hint phase-err"><strong>阻塞/错误：</strong>{{ phase.evidence.errors.join('；') }}</p>
         <div v-if="phase.evidence.screenshots?.length" class="phase-shots">
           <img

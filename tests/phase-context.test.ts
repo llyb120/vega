@@ -917,3 +917,19 @@ test("recordPhaseInBrief handles checkpointed resume merging, paused_for_lock ve
     await store.close();
   }
 });
+
+test("resumed UI polish retains historical counts but never carries a previous verification over a failed recheck", async t => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  const parent = await store.newSession({ title: "visual", cwd: process.cwd() });
+  const record = (seq: number, evidence: any) => recordPhaseInBrief(store, parent.id, {
+    phaseSession: "ui-resume", role: "ui_polish_agent", seq, status: "completed", task: "polish", result: "done", evidence,
+  });
+  await record(1, { captures: [{ url: "/before.png" }] });
+  await record(2, { specChecks: [{ passed: 0, total: 1, failed: 1 }] });
+  const { phases } = await loadTaskBrief(store, parent.id);
+  assert.equal(phases.length, 1);
+  assert.equal(phases[0].captures, 1);
+  assert.equal(phases[0].verificationStatus, "unverified");
+  assert.deepEqual(phases[0].unmetChecks, ["ui_spec_unresolved"]);
+});

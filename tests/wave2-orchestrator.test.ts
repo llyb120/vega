@@ -592,6 +592,9 @@ test("Lock-release wake injects paused_for_lock resumePhase notice, clears verif
   assert.equal(finished.deliveryQuality, "full");
   assert.equal(await readFile(join(cwd, "target.txt"), "utf8"), "ok");
 
+  // The next two turns are driven manually. A real drain could claim the
+  // requeued task before we inspect its first idle reminder.
+  engine.employee.closed = true;
   // Verify 2nd consecutive idle prose exit falls through to recover()
   const idle2 = await add("连续两次空转测试");
   await employee.update((s) => {

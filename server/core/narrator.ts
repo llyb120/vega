@@ -58,6 +58,8 @@ export type NarratorTurn = {
   usage?: UsageScope;
   /** Create a new hidden session. */
   open: () => Promise<string>;
+  /** Validate and update the routing cursor in the same transaction as the transcript. */
+  record?: (session: string) => Promise<void>;
 };
 
 /**
@@ -65,6 +67,7 @@ export type NarratorTurn = {
  * fails (nothing is appended then, so the next judgement still sees the message as context).
  */
 export async function narrate(engine: Engine, turn: NarratorTurn, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const config = await engine.configForUser(turn.usage?.userId), selections = sceneModels(config, "lightweight").filter(Boolean);
   if (!selections.length) return undefined;
   const abort = signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000);
@@ -87,8 +90,10 @@ export async function narrate(engine: Engine, turn: NarratorTurn, signal?: Abort
       input = { role: "user", text: session
         ? `${notes.since.length ? `[上次判断之后的群消息]\n${notes.since.join("\n")}\n` : ""}[新消息] ${turn.message}`
         : `[本群设定]\n${turn.setup}\n${notes.carry.length ? `[此前的群消息]\n${notes.carry.join("\n")}\n` : ""}[新消息] ${turn.message}` };
+      abort.throwIfAborted();
       reply = await engine.providers.chat(model, NARRATOR_SYSTEM, [...history, input], [routeTool as any], abort, undefined, session || undefined, narratorCacheKey, false,
         turn.usage ? { ...turn.usage, session: session || turn.usage.session, task: turn.usage.task || "__narrator__", scene: "narrator" } : undefined, "narrator");
+      abort.throwIfAborted();
       break;
     } catch (error) { if (abort.aborted || isTokenBudgetTrippedError(error)) throw error; failure = error; }
   }
@@ -101,10 +106,16 @@ export async function narrate(engine: Engine, turn: NarratorTurn, signal?: Abort
   const targets = turn.members.filter((m) => names.some((n: string) => nameKey(n.replace(/^@/, "")) === nameKey(m.name)));
   const reason = typeof args.reason === "string" ? args.reason.trim().slice(0, 200) : "";
   // Append-only: this turn's input, the answer and its result become the cached prefix of the next call.
-  if (!session) session = await turn.open();
-  await engine.store.append(session, input);
-  await engine.store.append(session, { ...reply, role: "assistant" });
-  for (const c of reply.calls || []) await engine.store.append(session, { role: "tool", callId: c.id, name: c.name,
+  const rows: Message[] = [input, { ...reply, role: "assistant" }];
+  for (const c of reply.calls || []) rows.push({ role: "tool", callId: c.id, name: c.name,
     text: c.name === routeTool.name ? (targets.length ? "已交给 " + targets.map((m) => m.name).join("、") : "未交给任何热心市民") : "未知工具" });
+  await engine.store.transaction(async () => {
+    abort.throwIfAborted();
+    if (!session) session = await turn.open();
+    await turn.record?.(session);
+    abort.throwIfAborted();
+    await engine.store.appendMany(session, rows);
+    abort.throwIfAborted();
+  });
   return { targets, reason, session };
 }

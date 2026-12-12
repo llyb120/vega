@@ -15,6 +15,7 @@ import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
+import { taskExportMarkdown } from "./task-result-format.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 import { openImageFromEvent } from "./image-lightbox.js";
@@ -77,7 +78,14 @@ const legacyOutput = computed(() => {
 });
 const loadedStep = ref(null), stepLoading = ref(false), stepError = ref("");
 const stepOutput = computed(() => loadedStep.value || (typeof props.message.stepOutput === "object" ? props.message.stepOutput : legacyOutput.value));
-const bodyText = computed(() => legacyOutput.value ? "步骤产物已保存。" : props.message.displayText || props.message.text);
+const receipt = computed(() => {
+  const m = props.message;
+  if (!m.delivery || m.role !== "assistant" || m.displayText) return null;
+  const match = /^\*\*(已交付|部分交付)\*\*\r?\n\r?\n/.exec(m.text || "");
+  if (!match) return null;
+  return { label: match[1], partial: match[1] === "部分交付", body: m.text.slice(match[0].length) };
+});
+const bodyText = computed(() => legacyOutput.value ? "步骤产物已保存。" : receipt.value?.body ?? (props.message.displayText || props.message.text));
 const copyableText = computed(() => String(props.message.displayText || props.message.text || "").trim());
 const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
 const sender = computed(() => props.message.author
@@ -136,7 +144,7 @@ const linkedTask = computed(() => taskInfoOf(props.message.tasks?.[0]?.id) || (l
 const exportMarkdown = computed(() => {
   const task = linkedTask.value;
   if (!task) return "";
-  return String(task.result || task.completion || "").trim();
+  return taskExportMarkdown(task);
 });
 const linkedTaskId = computed(() => linkedTask.value?.id || props.message.tasks?.[0]?.id);
 const linkedTaskSnapshot = computed(() => props.message.tasks?.[0]);
@@ -158,7 +166,7 @@ async function resolveExportTask() {
   if (!props.loadTask || !linkedTaskId.value) return { task: linkedTask.value, markdown: "" };
   const fresh = await props.loadTask(linkedTaskId.value);
   if (fresh?.id) loadedLinkedTask.value = fresh;
-  const md = String(fresh?.result || fresh?.completion || "").trim();
+  const md = taskExportMarkdown(fresh);
   return { task: fresh || linkedTask.value, markdown: md };
 }
 async function runExport(format) {
@@ -334,6 +342,11 @@ onBeforeUnmount(() => {
           <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ taskLabel(topicStatus) }}</span>
           <Icon v-if="!topicDeleted" name="right" :size="13" />
         </button>
+        <div v-if="receipt" class="chat-receipt" :class="{ partial: receipt.partial }">
+          <Icon :name="receipt.partial ? 'alert' : 'check'" :size="14" />{{ receipt.label }}
+          <span v-if="message.files?.length">{{ message.files.length }} 个文件</span>
+          <span v-if="message.preview?.url">网页预览</span>
+        </div>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
         <MessageText v-else-if="message.text" :text="bodyText" :streaming="message.streaming" :archive-base="archiveBase" />
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
@@ -388,6 +401,12 @@ onBeforeUnmount(() => {
   </article>
 </template>
 <style scoped>
+.chat-receipt { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 1px 0 6px; color: var(--accent); font-size: 12px; font-weight: 650; }
+.chat-receipt.partial { color: var(--warn); }
+.chat-bubble:has(.chat-receipt) :deep(.preview-card) { flex-wrap: wrap; }
+.chat-bubble:has(.chat-receipt) :deep(.preview-meta) { min-width: min(125px, 100%); }
+.chat-bubble:has(.chat-receipt) :deep(.preview-open) { margin-left: auto; }
+.chat-receipt span { padding-left: 8px; margin-left: 3px; border-left: 1px solid var(--border); color: var(--text-2); font-weight: 450; }
 .chat-message { position: relative; display: flex; align-items: flex-start; gap: var(--chat-gap); margin: 0 0 18px; min-width: 0; outline: none; }
 .chat-message:hover, .chat-message:focus-within { z-index: 4; }
 .chat-message.user { justify-content: flex-end; }

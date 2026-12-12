@@ -200,8 +200,6 @@ export type Session = {
   readOnly?: boolean;
   ownerId?: string;
   readerIds?: string[];
-  fireRoot?: string;
-  fireRole?: "work" | "judge";
   /** A group chat's own session (no employee), or a member employee's session inside that group. */
   groupId?: string;
   /** Isolated computer session created by task_relay_computer. */
@@ -1709,7 +1707,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, fireRoot: undefined, fireRole: undefined });
+      const copy = await this.newSession({ ...source, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];

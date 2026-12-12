@@ -412,16 +412,15 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   const isBeforePage = query.has("before");
   const isWorkSession = Boolean(session.taskId || session.employeeId || session.groupId || session.phaseRole);
   const needContext = query.get("context") === "1" || (fullExport || (!query.has("after") && !isBeforePage && !isWorkSession));
-  const needFoldsAndFire = fullExport || (!isBeforePage && !isWorkSession);
+  const needFolds = fullExport || (!isBeforePage && !isWorkSession);
   const parentId = session.phaseParent || (session.phaseRole ? session.stageSource : undefined);
   const rootId = parentId || key;
-  const [history, parent, siblings, brief, foldRows, fire, context] = await Promise.all([
+  const [history, parent, siblings, brief, foldRows, context] = await Promise.all([
     chatHistory(store, key, query),
     !isBeforePage && parentId && parentId !== key ? store.session(parentId).catch(() => undefined) : Promise.resolve(undefined),
     !isBeforePage ? store.sessionsByStageSource(rootId) : Promise.resolve([]),
     !isBeforePage ? loadTaskBrief(store, rootId).catch(() => undefined) : Promise.resolve(undefined),
-    needFoldsAndFire ? store.all("SELECT data FROM folds WHERE session=?", key) : Promise.resolve([]),
-    needFoldsAndFire ? engine.fire.forSession(key) : Promise.resolve(undefined),
+    needFolds ? store.all("SELECT data FROM folds WHERE session=?", key) : Promise.resolve([]),
     needContext
       ? Context.open(store, key, undefined, session.scene).then((ctx) => ctx.status())
       : Promise.resolve(undefined),
@@ -478,7 +477,6 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     ...history,
     messages,
     folds: foldRows.map((r) => JSON.parse(r.data)),
-    fire,
     running: engine.active.has(key),
     ...(context !== undefined ? { context } : {}),
   };
@@ -1615,10 +1613,7 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "delete" && path.length === 3 && method === "POST") {
         const family = await store.sessionFamily(key);
         assert(
-          (await filterAsync(family, async (s) =>
-            !engine.active.has(s.id) &&
-            (await engine.fire.forSession(s.id))?.status !== "running" &&
-            !s.taskId && !s.employeeId)).length === family.length,
+          family.every(s => !engine.active.has(s.id) && !s.taskId && !s.employeeId),
           "Cannot delete running or employee-owned session",
         );
         await store.deleteSession(key);
@@ -1629,7 +1624,6 @@ export default defineEventHandler(async (event) => {
         return await engine.switchExecution(key, a.localAgent, a.clientId, user.id);
       if (path[2] === "cancel" && method === "POST") {
         assert(!session.taskId, "Use employee controls to stop tasks");
-        await engine.fire.pause(key);
         engine.cancel(key);
         return { ok: true };
       }
@@ -1642,21 +1636,6 @@ export default defineEventHandler(async (event) => {
           engine.steer(key, message);
           return { ok: true };
         }
-        if (
-          path[2] === "messages" &&
-          /^\s*\/fire(?:\s|$)/i.test(message.text)
-        ) {
-          assert(!engine.active.has(key), "Session already running");
-          assert(!message.files?.length, "/fire does not support attachments");
-          return await engine.fire.start(key, message.text, message.images);
-        }
-        if (
-          path[2] === "messages" &&
-          /^\s*\/target(?:\s|$)/i.test(message.text)
-        )
-          throw Error("/target must be used inside /fire");
-        if (path[2] === "messages" && await engine.fire.resume(key, message))
-          return { id: key, fire: await engine.fire.forSession(key) };
         await engine.launch(key, message);
         return { id: key };
       }

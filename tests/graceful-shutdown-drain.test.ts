@@ -279,7 +279,7 @@ test("Employee deploy drain pauses new queued/scheduled tasks while letting acti
     // Queue a brand new task AND a due scheduled run while draining: neither may start.
     const secondTaskId = (await employee.execute("", { action: "add", kind: "todo", text: "queued during drain" })).value.id;
     const sched = await employee.createSchedule({ text: "due schedule during drain", repeat: { kind: "daily", time: "09:00" } }, { name: "u1" });
-    await employee.runScheduleNow(sched.id);
+    const manual = await employee.runScheduleNow(sched.id);
 
     await employee.drain();
     const tickRes = await employee.tick();
@@ -298,7 +298,11 @@ test("Employee deploy drain pauses new queued/scheduled tasks while letting acti
     const state = await employee.state();
     assert.equal(employee.task(state, firstTaskId).status, "done");
     assert.equal(employee.task(state, secondTaskId).status, "queued");
-    assert.equal(employee.task(state, sched.id).status, "queued");
+    assert.equal(employee.task(state, sched.id).status, "deferred");
+    assert.ok(manual.runTaskId);
+    const pendingRun = employee.task(state, manual.runTaskId);
+    assert.equal(pendingRun.scheduleTemplateId, sched.id);
+    assert.equal(pendingRun.status, "queued");
     assert.equal(ranPrompts.length, 1);
   } finally {
     employee.close();

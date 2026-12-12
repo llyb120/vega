@@ -16,7 +16,7 @@ function mount(handler: (path: string, method: string, data: any) => any = () =>
   const calls: any[] = [], readers: any[] = [];
   const context: any = {
     ref, computed, sessionRequest: 0, user: ref({ id: "alice" }), csrfToken: ref("alice-login"),
-    contextBudget: ref(null), fireState: ref(null), live: ref(""), thinking: ref(""), activeTools: ref([]), view: ref("chat"),
+    contextBudget: ref(null), live: ref(""), thinking: ref(""), activeTools: ref([]), view: ref("chat"),
     canWriteCurrent: ref(true), executionUnavailable: ref(false), uploading: ref(false), error: ref(""), notice: ref(""),
     project: ref("fixture"), executionLocal: ref(false), executionClientId: ref(""),
     sessionStorage: { setItem() {}, removeItem() {} }, closeNavigation() {}, transcript: ref(null), nextTick, seenSeq: () => 0, markSeen: () => {},

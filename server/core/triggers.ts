@@ -760,7 +760,8 @@ export class Triggers {
         matchesEventType(item, eventType) &&
         (!item.scope || item.scope.employees.includes(event.employeeId) || (!!event.groupId && item.scope.groups.includes(event.groupId))),
     );
-    await Promise.all(entries.map(async (entry) => {
+    // One failed subscription must not drop still-running siblings from pending during shutdown.
+    await Promise.allSettled(entries.map(async (entry) => {
       if ((entry.mode || "template") === "script") {
         const cacheKey = this.scriptKey(userId, entry.id);
         const cached = this.scriptMeta.get(cacheKey);

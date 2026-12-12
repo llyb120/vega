@@ -1157,7 +1157,8 @@ function formatSingleReceipt(job: BashJob, tailNote = ""): string {
     : `[后台任务 ${job.id} ${error ? "执行失败" : "已完成"}] exit=${job.exitCode ?? (error ? -1 : 0)}${tailNote}\n${safe(text)}`;
 }
 
-function collectFinishedBashBatch(session: string, consume: boolean): { text: string; ids: number[] } | undefined {
+/** Snapshot receipts without consuming them. Only acknowledge this exact batch after its message commits. */
+export function finishedBashBatch(session: string) {
   const allIds = pendingBashAll(session);
   if (!allIds.length) return undefined;
   const now = Date.now();
@@ -1172,20 +1173,26 @@ function collectFinishedBashBatch(session: string, consume: boolean): { text: st
   const remaining = allIds.length - ready.length;
   const note = remaining > 0 ? `（还有 ${remaining} 个后台任务仍在运行）` : "";
   const blocks: string[] = [];
-  const ids: number[] = [];
   for (let i = 0; i < ready.length; i++) {
     const job = ready[i];
-    ids.push(job.id);
     const tailNote = i === ready.length - 1 ? note : "";
     blocks.push(formatSingleReceipt(job, tailNote));
-    if (consume) consumeBashJob(job);
   }
-  return { text: blocks.join("\n\n"), ids };
+  return {
+    text: blocks.join("\n\n"),
+    acknowledge() {
+      for (const job of ready) {
+        if (jobs.get(job.id) === job && !job.dropped) consumeBashJob(job);
+      }
+    },
+  };
 }
 
 /** Non-blocking drain of ALL already-finished waitable bash jobs for a session (proactive batch delivery). */
 export function takeFinishedBashAll(session: string): string | undefined {
-  return collectFinishedBashBatch(session, true)?.text;
+  const batch = finishedBashBatch(session);
+  batch?.acknowledge();
+  return batch?.text;
 }
 
 /**
@@ -1256,6 +1263,7 @@ export function backgroundBashResult(session: string, id?: number, runningOnly =
     const job = jobs.get(id);
     if (!job?.waitable || job.session !== session || (runningOnly && terminal(job))) return;
     return {
+      oldestStartedAt: job.startedAt,
       wait: (signal) => readReceipt(job, 15, signal, undefined, false),
       acknowledge: () => consumeBashJob(job),
     };

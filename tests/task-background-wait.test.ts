@@ -9,9 +9,9 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { completeBashJob, createBashJob, type BashJob } from "../server/core/bash-jobs";
+import { completeBashJob, createBashJob, pendingBashAll, type BashJob } from "../server/core/bash-jobs";
 import { BACKGROUND_GRACE_MS } from "../server/core/background-result";
-import { sleep } from "../server/core/util";
+import { Redactor, sleep } from "../server/core/util";
 
 const until = async (condition: () => unknown, why: string) => {
   for (let i = 0; i < 800; i++) { if (await condition()) return; await sleep(10); }
@@ -211,6 +211,60 @@ test("contention-aware wait: no queued contender keeps slot in memory without pa
   assert.equal(rows.filter(m => m.role === "user" && m.text?.includes("续做，不是新派单")).length, 0, "Silent Wake must not append redundant resume boilerplate");
   assert.equal(rows.filter(m => m.text?.includes("event-delivered-result")).length, 1);
   assert.equal((await runs(first)).length, 2);
+});
+
+test("a withdrawn contender does not park the original wait at grace expiry", async t => {
+  const { engine, store, employee, cwd, add, start } = await fixture(t);
+  const session = await store.newSession({ cwd, employeeId: employee.employeeId });
+  const reply = deferred<string>();
+  engine.backgroundResults.push(id => id === session.id ? { wait: () => reply.promise } : undefined);
+  const busy = await add("already waiting");
+  const other = await add("changed my mind");
+  employee.busy.set(busy, { computer: false, session: session.id });
+  try {
+    await start();
+    assert.equal(employee.hasSlotContention(), true);
+    const window = waitWindow(t);
+    const wait = engine.settleBackground(session, () => {}, new Redactor(), new AbortController(), { steer: [] }, true);
+    const expire = await window;
+    await employee.updateTask(other, task => { task.status = "stopped"; });
+    await engine.employee.drain();
+    await until(() => !employee.hasSlotContention(), "contention should have cleared");
+    expire();
+    reply.resolve("still in the original turn");
+    assert.equal(await wait, true);
+    assert.match((await store.messages(session.id)).at(-1)!.text!, /original turn/);
+  } finally {
+    employee.busy.clear();
+  }
+});
+
+test("a rolled-back bash delivery keeps its receipts and commits only the captured batch", async t => {
+  const { engine, store, cwd } = await fixture(t);
+  const session = await store.newSession({ cwd });
+  const job = () => createBashJob({ session: session.id, waitable: true, timeoutSecs: 60, kill() {} });
+  const first = job(), second = job();
+  const events: string[] = [];
+  const deliver = () => engine.settleBackground(session, type => events.push(type), new Redactor(), new AbortController(), { steer: [] }, true);
+  completeBashJob(first, { output: "receipt A", exitCode: 0 });
+  await assert.rejects(store.transaction(async () => {
+    await deliver();
+    throw Error("rollback");
+  }), /rollback/);
+  assert.deepEqual(events, []);
+  assert.deepEqual(pendingBashAll(session.id), [first.id, second.id]);
+  await store.transaction(async () => {
+    await deliver();
+    completeBashJob(second, { output: "receipt B", exitCode: 0 });
+  });
+  assert.deepEqual(pendingBashAll(session.id), [second.id]);
+  await deliver();
+  assert.deepEqual(pendingBashAll(session.id), []);
+  assert.deepEqual(events, ["message_end", "message_end"]);
+  const rows = await store.messages(session.id);
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].text!, /receipt A/);
+  assert.match(rows[1].text!, /receipt B/);
 });
 
 test("restart recovers a persisted missing handle without resubmitting the operation", async t => {

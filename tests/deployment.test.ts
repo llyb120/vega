@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, rm, readFile, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { zipSync, strToU8 } from "fflate";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { existsSync } from "node:fs";
@@ -16,9 +17,7 @@ test(
     const dir = await mkdtemp(join(tmpdir(), "vega-deploy-"));
     let calls = 0;
     const mock = createServer(async (req, res) => {
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const body = JSON.parse(Buffer.concat(chunks).toString());
+      for await (const _ of req) { /* consume the request body */ }
       calls++;
       res.setHeader("Content-Type", "text/event-stream");
       const message =
@@ -31,7 +30,7 @@ test(
                   function: {
                     name: "write",
                     arguments: JSON.stringify({
-                      path: "result.txt",
+                      path: join(dir, "result.txt"),
                       content: "persisted once",
                     }),
                   },
@@ -39,11 +38,7 @@ test(
               ],
             }
           : {
-              content: JSON.stringify(body.messages || []).includes(
-                "独立验收者",
-              )
-                ? "Actual fixture verified\nFIRE_ACCEPTED"
-                : "Complete from deployed Nitro",
+              content: "Complete from deployed Nitro",
             };
       res.end(
         "data: " +
@@ -156,7 +151,8 @@ test(
         base + "/extension/vega-chrome/manifest.json",
       );
       assert.equal(extension.status, 200);
-      assert.equal((await extension.json()).version, "0.2.0");
+      const manifest = JSON.parse(await readFile("local/extension/vega-chrome/manifest.json", "utf8"));
+      assert.equal((await extension.json()).version, manifest.version);
       const signed = await api("/auth/setup", "POST", {
         setupToken: token,
         username: "deployed-admin",
@@ -240,52 +236,36 @@ test(
       });
       assert.equal(rejectedDuty.status, 400);
       await rejectedDuty.json();
-      const skillDir = join(dir, "fixture-skill");
-      await mkdir(join(skillDir, "scripts"), { recursive: true });
-      await writeFile(
-        join(skillDir, "SKILL.md"),
-        "---\nname: deployment-fixture\ndescription: only a smoke fixture\n---\nRead scripts/helper.mjs when explicitly asked.",
-      );
-      await writeFile(
-        join(skillDir, "scripts/helper.mjs"),
-        'console.log("retained fixture")',
-      );
-      const imported = await api("/skills", "POST", { path: skillDir });
+      const worker = await api("/employees", "POST", { name: "验收助手" });
+      const skillsPath = "/employees/" + worker.id + "/skills";
+      const content = Buffer.from(zipSync({
+        "SKILL.md": strToU8("---\nname: deployment-fixture\ndescription: only a smoke fixture\n---\nRead scripts/helper.mjs when explicitly asked."),
+        "scripts/helper.mjs": strToU8('console.log("retained fixture")'),
+      })).toString("base64");
+      const imported = await api(skillsPath + "/upload", "POST", { filename: "fixture.zip", content });
       assert(imported.files.includes("scripts/helper.mjs"));
-      assert(
-        (await api("/skills")).some(
-          (s: any) => s.name === "deployment-fixture",
-        ),
-      );
+      const checkSkill = async () => assert((await api(skillsPath + "/deployment-fixture")).files.includes("scripts/helper.mjs"));
+      await checkSkill();
       const budget = await api("/sessions/" + session.id);
       assert.equal(budget.context.window, 128000);
-      const fireSession = await api("/sessions", "POST", { cwd: dir });
-      await api(`/sessions/${fireSession.id}/messages`, "POST", {
-        text: "/fire inspect the existing local fixture\n/target real fixture is present",
-      });
-      let fire: any;
+      const ordinary = await api("/sessions", "POST", { cwd: dir });
+      const message = "/fire inspect the existing local fixture\n/target real fixture is present";
+      assert.deepEqual(await api(`/sessions/${ordinary.id}/messages`, "POST", { text: message }), { id: ordinary.id });
       for (let i = 0; i < 100; i++) {
-        fire = (await api("/sessions/" + fireSession.id)).fire;
-        if (fire?.status === "accepted") break;
-        assert(fire?.status !== "paused", JSON.stringify(fire));
+        const record = await api("/sessions/" + ordinary.id);
+        if (!record.running && record.messages.some((m: any) => m.role === "assistant")) break;
         await sleep(20);
       }
-      assert.equal(fire?.status, "accepted");
-      assert.equal(fire.phases.length, 2);
       await stop();
       await start();
       const restored = await api("/employee");
       assert(restored.tasks.some((t: any) => t.id === task.id));
       assert.equal(restored.duties, undefined);
-      assert.equal(
-        (await api("/sessions/" + fireSession.id)).fire.status,
-        "accepted",
-      );
-      assert(
-        (await api("/skills")).some(
-          (s: any) => s.name === "deployment-fixture",
-        ),
-      );
+      const history = await api("/sessions/" + ordinary.id);
+      assert.equal(history.messages.find((m: any) => m.role === "user")?.text, message);
+      assert.equal(history.messages.filter((m: any) => m.role === "assistant").length, 1);
+      assert.equal("fire" in history, false);
+      await checkSkill();
       assert.equal((await api("/sessions/" + session.id)).messages.length, 4);
     } finally {
       realtime?.abort();

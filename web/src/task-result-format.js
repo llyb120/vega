@@ -1,3 +1,5 @@
+import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
+
 const HAS_BLOCK_MD_RE = /^\s*(?:```|#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s|\|[^|\n]+\|)/;
 const OPEN_PARENS = new Set(["(", "（"]);
 const CLOSE_PARENS = new Set([")", "）"]);
@@ -173,4 +175,47 @@ export function parseTaskResultSections(input) {
   }
 
   return { mainContent: trimmedResult, evidenceRaw: "", evidenceContent: "", evidenceCount: 0 };
+}
+
+/** Preserve the archived markdown. Only move a known server-generated caveat block to the front. */
+export function deliveryView(task, parsed = parseTaskResultSections(task)) {
+  const failed = task?.status === "failed";
+  const caveats = failed ? [] : [...new Set((Array.isArray(task?.caveats) ? task.caveats : [])
+    .map(item => String(item || "").trim()).filter(Boolean))];
+  const partial = !failed && (task?.deliveryQuality === "partial" || caveats.length > 0);
+  const block = caveats.length ? "[注意事项 / 未验证项]\n" + caveats.map((text, i) => `${i + 1}. ${text}`).join("\n") : "";
+  const raw = parsed.evidenceRaw || (!failed && !task?.result ? String(task?.completion || "").replace(/\r\n?/g, "\n").trim() : "");
+  // Only unwrap full lines inserted by the server. Preserve similar text in the report.
+  const wrapped = "\n" + raw + "\n";
+  const evidence = block ? wrapped.replace("\n" + block + "\n", "\n").trim() : raw;
+  const summary = failed ? "" : String(task?.summary || "").replace(/\r\n?/g, "\n").trim();
+  const body = parsed.mainContent || (!failed && !task?.result ? String(task?.deliverable || "").trim() : "");
+  const main = evidence && body === summary && isDeliveryStatusOnly(body) && !task?.deliverable ? "" : body;
+  const distinct = summary && summary !== main && summary !== evidence &&
+    !main.startsWith(summary + "\n") && !isDeliveryStatusOnly(summary);
+  const lead = distinct ? summary : "";
+  const sections = evidence === parsed.evidenceRaw && main === parsed.mainContent ? parsed :
+    { mainContent: main, evidenceRaw: evidence, ...evidenceFields(evidence) };
+  return { lead, partial, caveats, sections };
+}
+
+function evidenceFields(raw) {
+  const { markdown, count } = formatEvidenceMarkdown(raw);
+  return { evidenceContent: markdown, evidenceCount: count };
+}
+
+/** Chat and task detail must export the same full text, including restrictions on partial deliveries. */
+export function taskExportMarkdown(task, view = deliveryView(task)) {
+  if (!task?.result && !task?.completion && !task?.deliverable) return "";
+  if (task.status === "failed") return String(task.result || task.completion || "").trim();
+  const { mainContent, evidenceRaw } = view.sections;
+  const parts = [view.lead];
+  if (view.partial) {
+    parts.push(["**部分交付**", ...view.caveats.map(item => "- " + item)].join("\n"));
+  }
+  if (mainContent && mainContent !== view.lead) parts.push(mainContent);
+  if (evidenceRaw && evidenceRaw !== mainContent && evidenceRaw !== view.lead) {
+    parts.push(parts.some(Boolean) ? "---\n\n**验证证据**\n\n" + evidenceRaw : evidenceRaw);
+  }
+  return parts.filter(Boolean).join("\n\n");
 }

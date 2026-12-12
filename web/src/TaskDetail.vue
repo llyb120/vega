@@ -34,7 +34,7 @@ import { previewHtml } from "./html-preview.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
-import { parseTaskResultSections } from "./task-result-format.js";
+import { deliveryView, parseTaskResultSections, taskExportMarkdown } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
 const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed"]);
@@ -368,12 +368,20 @@ const mergedStepOutputs = computed(() => {
   });
 });
 const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
-const parsedResult = computed(() => parseTaskResultSections(props.task));
-const exportMarkdown = computed(() => {
-  const { mainContent, evidenceRaw } = parsedResult.value;
-  if (mainContent && evidenceRaw) return `${mainContent}\n\n---\n\n**验证证据**\n\n${evidenceRaw}`;
-  return String(props.task.result || props.task.completion || props.task.summary || "").trim();
+const delivery = computed(() => deliveryView(props.task, parseTaskResultSections(props.task)));
+const parsedResult = computed(() => delivery.value.sections);
+const artifacts = computed(() => {
+  const seen = new Set();
+  const files = (props.task.deliverableFiles || []).filter(file => {
+    const key = file.blobId || file.url;
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { files, count: files.length + Number(!!props.task.preview?.url) };
 });
+const exportMarkdown = computed(() => taskExportMarkdown(props.task, delivery.value));
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, props.task?.id));
 const canExport = computed(() => !!exportMarkdown.value);
 const canPreview = computed(() => canPreviewHtml(exportMarkdown.value));
@@ -507,7 +515,7 @@ async function runScheduleAction(action) {
     </div>
     <header class="detail-head">
       <div class="detail-badges">
-        <span :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
+        <span v-if="task.status !== 'done' || !isPartialDelivery(task)" :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
         <span v-if="isPartialDelivery(task)" class="badge warn" title="该任务以部分交付方式完成，存在未覆盖或未验证项">部分交付</span>
         <span v-if="isTemplate && repeatRuleLabel" class="badge info"><Icon name="repeat" :size="12" />{{ repeatRuleLabel }}</span>
         <span v-if="task.execution" class="badge"><Icon :name="task.execution.localAgent || task.execution.localBrowser ? 'laptop' : 'server'" :size="12" />文件系统 {{ task.execution?.localAgent ? (task.execution.clientName || '已绑定设备') : (clients?.length ? '云端（可本机协同）' : '云端') }} · 浏览器 {{ task.execution?.localBrowser ? (task.execution.browserClientName || task.execution.clientName || '已绑定设备') : '云端' }}</span>
@@ -691,6 +699,50 @@ async function runScheduleAction(action) {
       @open-settings="emit('open-settings', $event)"
     ><MessageText :text="task.waiting" :archive-base="archiveBase" /></TaskAssistCard>
 
+    <section v-if="task.result || artifacts.count" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">
+      <div class="result-head">
+        <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
+        <div v-if="canExport" ref="exportWrap" class="result-export">
+          <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
+          <button v-if="canPreview" type="button" class="ghost sm result-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />报告预览</button>
+          <div v-if="exportOpen" class="result-export-menu" role="menu">
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('html')">HTML</button>
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('pdf')">PDF</button>
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('docx')">DOCX</button>
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('xlsx')">XLSX</button>
+          </div>
+        </div>
+      </div>
+      <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
+      <div class="result-box" :class="{ failed: task.status === 'failed' }">
+        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" :archive-base="archiveBase" />
+        <div v-if="delivery.partial" class="delivery-caveats">
+          <strong><Icon name="alert" :size="14" />未覆盖或待验证</strong>
+          <ul v-if="delivery.caveats.length">
+            <li v-for="item in delivery.caveats" :key="item">{{ item }}</li>
+          </ul>
+          <p v-else>本次仅完成部分要求，具体范围请核对执行计划和验证证据。</p>
+        </div>
+        <div v-if="artifacts.count" class="deliverable-artifacts">
+          <h4>交付产物 <span>{{ artifacts.count }}</span></h4>
+          <div class="deliverable-cards">
+            <PreviewCard v-if="task.preview?.url" :preview="task.preview" />
+            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" />
+          </div>
+        </div>
+        <MessageText v-if="parsedResult.mainContent" class="delivery-body" :text="parsedResult.mainContent" :archive-base="archiveBase" />
+        <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
+          <summary class="result-evidence-summary">
+            <span class="result-evidence-label">验证证据</span>
+            <span v-if="parsedResult.evidenceCount > 1" class="result-evidence-count">{{ parsedResult.evidenceCount }} 项</span>
+          </summary>
+          <div class="result-evidence-body">
+            <MessageText :text="parsedResult.evidenceContent" :archive-base="archiveBase" />
+          </div>
+        </details>
+      </div>
+    </section>
+
     <section v-if="task.progress?.length" class="detail-section">
       <h3>最新进展</h3>
       <MessageText class="progress-latest" :text="task.progress.at(-1).text" :archive-base="archiveBase" />
@@ -708,43 +760,6 @@ async function runScheduleAction(action) {
     <section v-if="mergedStepOutputs.length" class="detail-section step-outputs">
       <h3>步骤产物</h3>
       <StepOutput v-for="{ key, output } in mergedStepOutputs" :key="key" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
-    </section>
-
-    <section v-if="task.preview || task.deliverableFiles?.length" class="detail-section deliverable-artifacts">
-      <h3>交付产物</h3>
-      <div class="deliverable-cards">
-        <PreviewCard v-if="task.preview" :preview="task.preview" />
-        <FileCard v-for="(file, index) in task.deliverableFiles || []" :key="file.url || file.blobId || index" :file="file" />
-      </div>
-    </section>
-
-    <section v-if="task.result" class="detail-section">
-      <div class="result-head">
-        <h3>{{ task.status === 'failed' ? '失败原因' : '结果' }}</h3>
-        <div v-if="canExport" ref="exportWrap" class="result-export">
-          <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
-          <button v-if="canPreview" type="button" class="ghost sm result-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
-          <div v-if="exportOpen" class="result-export-menu" role="menu">
-            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('html')">HTML</button>
-            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('pdf')">PDF</button>
-            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('docx')">DOCX</button>
-            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('xlsx')">XLSX</button>
-          </div>
-        </div>
-      </div>
-      <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
-      <div class="result-box" :class="{ failed: task.status === 'failed' }">
-        <MessageText v-if="parsedResult.mainContent" :text="parsedResult.mainContent" :archive-base="archiveBase" />
-        <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
-          <summary class="result-evidence-summary">
-            <span class="result-evidence-label">验证证据</span>
-            <span v-if="parsedResult.evidenceCount > 1" class="result-evidence-count">{{ parsedResult.evidenceCount }} 项</span>
-          </summary>
-          <div class="result-evidence-body">
-            <MessageText :text="parsedResult.evidenceContent" :archive-base="archiveBase" />
-          </div>
-        </details>
-      </div>
     </section>
 
     <section v-if="!readonly && task.status === 'done' && suggestions.length && saveMemory" class="detail-section settle">
@@ -863,8 +878,26 @@ async function runScheduleAction(action) {
 .result-export-menu { display: flex; flex-wrap: wrap; gap: 4px; }
 .result-export-menu button { min-height: 28px; padding: 0 10px; border-color: var(--border); background: var(--surface); font-size: 12px; }
 .export-error { margin: 0; color: var(--danger); font-size: 12px; }
-.deliverable-cards { display: flex; flex-direction: column; gap: 6px; }
-.deliverable-cards :deep(.file-card), .deliverable-cards :deep(.preview-card) { margin-top: 0; }
+.delivery-panel { min-width: 0; }
+.delivery-title, .delivery-caveats strong { display: inline-flex; align-items: center; gap: 6px; }
+.delivery-title :deep(svg) { color: var(--accent); }
+.partial .delivery-title :deep(svg) { color: var(--warn); }
+.delivery-lead { font-size: 15px; line-height: 1.7; font-weight: 550; }
+.delivery-caveats { padding: 10px 12px; border-radius: var(--r-md); background: var(--warn-soft); font-size: 13px; line-height: 1.6; }
+.delivery-caveats strong { color: var(--warn); }
+.delivery-caveats ul { margin: 4px 0 0; padding-left: 18px; }
+.delivery-caveats p { margin: 4px 0 0; }
+.result-box > * + * { margin-top: 12px; }
+.result-box > .delivery-body:not(:first-child) { padding-top: 12px; border-top: 1px solid var(--border); }
+.deliverable-artifacts h4 { margin: 0 0 7px; font-size: 12px; color: var(--text-2); }
+.deliverable-artifacts h4 span { color: var(--muted); font-weight: 500; }
+.deliverable-cards { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
+.deliverable-cards :deep(.file-card), .deliverable-cards :deep(.preview-card) { margin-top: 0; min-height: 48px; max-width: none; min-width: 0; }
+.deliverable-cards :deep(.preview-card) { grid-column: 1 / -1; background: var(--accent-softer); border-color: var(--accent-soft); }
+.deliverable-cards :deep(.file-name), .deliverable-cards :deep(.preview-title) { white-space: normal; overflow-wrap: anywhere; }
+.deliverable-cards :deep(.file-name) { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.deliverable-cards :deep(.file-card:hover .file-name), .deliverable-cards :deep(.file-card:focus-visible .file-name) { -webkit-line-clamp: unset; }
+.deliverable-cards :deep(.file-video-wrap) { min-width: 0; max-width: 100%; }
 .result-box { padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); overflow-x: auto; }
 .result-box.failed { border-color: var(--danger-border); background: var(--danger-soft); }
 .result-box :deep(.markdown-table) { max-width: 100%; }

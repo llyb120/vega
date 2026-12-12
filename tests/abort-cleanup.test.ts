@@ -457,7 +457,8 @@ test("AbortableSlotQueue aborts queued waiters immediately without leaking activ
   assert.equal(browserPool.activeCount, 0);
 });
 
-test("engine.run aborts queued browser_agent phases immediately when parent signal aborts", async (t) => {
+for (const action of ["cancel", "steer"] as const) test(`engine.run stops queued phases on ${action}`, async (t) => {
+  const phaseName = action === "steer" ? "ui_polish_agent" : "browser_agent";
   const store = await Store.open(":memory:");
   const engine = await Engine.create(
     store,
@@ -523,13 +524,13 @@ test("engine.run aborts queued browser_agent phases immediately when parent sign
     return { outcome: { value: { status: "completed" } }, stop: false };
   };
 
-  (engine.providers as any).chat = async () => ({
+  (engine.providers as any).chat = async () => startedCallIds.length ? { role: "assistant", text: "updated", usage: {} } : ({
     role: "assistant",
     text: "",
     calls: [
-      { id: "bp-1", name: "browser_agent", arguments: { task: "visit page 1" } },
-      { id: "bp-2", name: "browser_agent", arguments: { task: "visit page 2" } },
-      { id: "bp-3", name: "browser_agent", arguments: { task: "visit page 3" } },
+      { id: "bp-1", name: phaseName, arguments: { task: "visit page 1" } },
+      { id: "bp-2", name: phaseName, arguments: { task: "visit page 2" } },
+      { id: "bp-3", name: phaseName, arguments: { task: "visit page 3" } },
     ],
     usage: {},
   });
@@ -541,8 +542,16 @@ test("engine.run aborts queued browser_agent phases immediately when parent sign
   assert.deepEqual(startedCallIds, ["bp-1"]);
 
   const t0 = Date.now();
-  engine.cancel(session.id, "Cancelled by user");
-  await assert.rejects(runPromise, /Cancelled by user/);
+  if (action === "cancel") {
+    engine.cancel(session.id, "Cancelled by user");
+    await assert.rejects(runPromise, /Cancelled by user/);
+  } else {
+    engine.steer(session.id, { role: "user", text: "stop polishing" });
+    await runPromise;
+    const rows = await store.messages(session.id);
+    assert.ok(rows.some(row => row.text === "updated"));
+    assert.ok(rows.some(row => row.callId === "bp-2" && row.text?.includes("interrupted_by_steer")));
+  }
   const dt = Date.now() - t0;
 
   assert(dt < 500, `queued browser phases must abort immediately, took ${dt}ms`);
@@ -678,4 +687,27 @@ test("Providers.chat cancels stalled non-200 error body read immediately when si
   );
   const dt = Date.now() - t0;
   assert(dt < 600, `Providers.chat must abort stalled non-200 readPrefix promptly, took ${dt}ms`);
+});
+
+test("session admission is exclusive and rechecks cancellation and drain after budget wait", async (t) => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  t.after(async () => { await engine.close(); await store.close(); });
+  const session = await store.newSession({ title: "admission", cwd: process.cwd() });
+  for (const action of ["cancel", "drain"]) {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entries = 0;
+    engine.tokenBudget.assertCanInvoke = async () => { entries++; await gate; };
+    const run = engine.run(session.id, { role: "user", text: "pending" });
+    await assert.rejects(engine.run(session.id), /already running/);
+    assert.equal(entries, 1);
+    if (action === "cancel") engine.cancel(session.id, "cancel admission");
+    else engine.beginDrain();
+    release();
+    await assert.rejects(run, /cancel admission|draining/);
+    assert.equal(engine.active.has(session.id), false);
+    assert.equal((await store.messages(session.id)).length, 0);
+  }
 });

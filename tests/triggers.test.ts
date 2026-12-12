@@ -164,6 +164,28 @@ test("committed private, group and task messages trigger once; users, notices an
   } finally { await close(); }
 });
 
+test("fallback task events follow the outer commit and finish preparation before shutdown drains triggers", async () => {
+  const { store, engine, close } = await fixture();
+  const sent: string[] = [];
+  try {
+    const employee = await engine.employee.create({ name: "任务通知" }, alice.id);
+    await engine.triggers.save(alice.id, { ...input, condition: "task_conclusion" });
+    engine.triggers.post = async (_url, _headers, body) => { sent.push(JSON.parse(body).text.content); };
+    const fire = (message: string) => engine.employeeTaskEvent(employee.id, {
+      taskId: "task", taskTitle: "test", taskStatus: "done", conclusion: "success", message,
+    });
+    await store.transaction(async () => {
+      await assert.rejects(store.transaction(async () => {
+        fire("rolled back");
+        throw Error("rollback");
+      }), /rollback/);
+      fire("committed");
+    });
+  } finally { await close(); }
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /committed/);
+});
+
 test("task messages include usable task links based on the owner's saved site", async () => {
   const { engine, close } = await fixture();
   try {

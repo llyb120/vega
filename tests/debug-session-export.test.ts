@@ -115,7 +115,6 @@ const fixture = () => ({
   ],
   folds: [{ id: "fold-fixture", summary: "折叠摘要", start: 1, end: 2 }],
   context: { mode: "acp", tokens: 1234 },
-  fire: null,
   running: true,
   canWrite: false,
 });
@@ -392,7 +391,6 @@ test("server streaming export emits complete compatible JSON with child phaseTra
   const engine: any = {
     store: delayedStore,
     active: new Set([main.id]),
-    fire: { forSession: async () => null },
     config: async () => ({ contextMode: "auto" }),
   };
 
@@ -447,7 +445,6 @@ test("streaming export handles large >50MiB sessions in batches without OOM and 
   const engine: any = {
     store,
     active: new Set(),
-    fire: { forSession: async () => null },
     config: async () => ({ contextMode: "auto" }),
   };
 

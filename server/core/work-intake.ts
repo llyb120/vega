@@ -307,15 +307,15 @@ export function planIntake(tasks: IntakeView[], event: WorkEvent, now: number): 
       return { action: "start", status: "deferred", nextCheckAt: event.schedule!.dueAt, reason: future(event, now) ? "已记下用户要求的定时" : "已记下用户要求的周期，到点再做" };
     return { action: "start", status: "queued", nextCheckAt: 0, reason: "用户明确要求现在做" };
   }
-  if (event.hold && !task.busy && task.status !== "running")
+  if (task.status === "sealed" || task.status === "stopped" || task.status === "cancelled" || task.status === "approval")
+    return { action: "leave", taskId: task.id, reason: "用户已停止、已封存或仍在等审批，不自动重启" };
+  if (event.hold && !task.busy && task.status !== "running" && task.status !== "done")
     return { action: "resume", taskId: task.id, status: "waiting", nextCheckAt: 0, reason: holdReason(event.hold) };
   if (task.busy || task.status === "running") {
     if (event.kind === "schedule" || event.schedule)
       return { action: "queue-fire", taskId: task.id, reason: "上一拍还在执行，这一拍不另开、不打断" };
     return { action: "attach", taskId: task.id, reason: "挂到正在执行的同一条任务，等这一步结束再吸收" };
   }
-  if (task.status === "sealed" || task.status === "stopped" || task.status === "cancelled" || task.status === "approval")
-    return { action: "leave", taskId: task.id, reason: "用户已停止、已封存或仍在等审批，不自动重启" };
   const due = event.kind === "schedule" || !!event.schedule;
   const fresh = isNewEvidence(same, event) || userAskedAgain(event);
   if (task.status === "done") {

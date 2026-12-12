@@ -311,8 +311,7 @@ function restoreDraft() {
   composer.value = drafts.get(id) || { text: "", attachments: [] };
   drafts.set(id, composer.value);
 }
-const contextBudget = ref(null),
-  fireState = ref(null);
+const contextBudget = ref(null);
 const live = ref(""),
   thinking = ref(""),
   model = ref(""),
@@ -1364,7 +1363,6 @@ async function selectSession(session) {
   messages.value = [];
   folds.value = [];
   contextBudget.value = null;
-  fireState.value = null;
   resetLive();
   activeTools.value = [];
   restoreDraft();
@@ -1377,7 +1375,6 @@ async function selectSession(session) {
     messages.value = v.messages || [];
     folds.value = v.folds || [];
     contextBudget.value = v.context;
-    fireState.value = v.fire;
     running.value[session.id] = v.running;
     await scrollBottom({ force: true });
   } catch (e) {
@@ -1411,7 +1408,6 @@ async function removeSession(s) {
       messages.value = [];
       folds.value = [];
       contextBudget.value = null;
-      fireState.value = null;
       resetLive();
       activeTools.value = [];
       restoreDraft();
@@ -1554,7 +1550,6 @@ async function refreshCurrent() {
   messages.value = nextMessages;
   folds.value = data.folds || [];
   if (data.context) contextBudget.value = data.context;
-  fireState.value = data.fire;
   running.value[current.value.id] = data.running;
   const added = nextMessages.length - prevLen;
   if (last && added > 0 && typeof chatScroll !== "undefined" && !chatScroll.stickToBottom.value) {
@@ -1716,26 +1711,6 @@ function handleEvent(event) {
     if (typeof modelsLoaded !== "undefined") modelsLoaded = false;
     const shouldLoadModels = view.value === "settings" && (isAdmin.value || canExecute.value);
     background(shouldLoadModels ? Promise.all([bootstrapSoon(), loadModels(true)]) : bootstrapSoon());
-    return;
-  }
-  if (event.type === "fire") {
-    const state = event.data;
-    if (
-      current.value &&
-      (current.value.id === state.root || current.value.fireRoot === state.root)
-    ) {
-      fireState.value = state;
-      background((async () => {
-        await bootstrapSoon();
-        if (state.latest !== current.value?.id) {
-          const text = draft.value,
-            files = attachments.value;
-          await selectSession({ id: state.latest });
-          draft.value = text;
-          attachments.value = files;
-        } else await refreshCurrentSoon();
-      })());
-    }
     return;
   }
   if (event.type === "context_budget" && event.session === current.value?.id) {
@@ -2884,10 +2859,6 @@ const unread = useUnread(
                 <button @click="draft = '请用 Chrome 查看当前标签页'"><Icon name="globe" /><span>探索网页<small>查看当前页面并提取有效信息</small></span></button>
                 <button v-if="isAdmin" @click="openEmployee()"><Icon name="users" /><span>交给热心市民<small>创建可持续推进的独立任务</small></span></button>
               </div>
-            </div>
-            <div v-if="fireState" class="context-note">
-              Fire · 第 {{ fireState.attempt }} 次 · {{ fireState.role === "judge" ? "独立验收" : "执行" }} · {{ fireState.status }}
-              <p v-if="fireState.reason">{{ fireState.reason }}</p>
             </div>
             <ConversationTimeline :key="current?.id ?? 'none'" :messages="messages" :new-from="newFrom" :running="!!isRunning" :live="live" :thinking="thinking" :active-tools="activeTools" :model="model" />
             <section v-for="item in chatOutboxItems" :key="item.clientMessageId" class="conversation-turn outbox-turn">

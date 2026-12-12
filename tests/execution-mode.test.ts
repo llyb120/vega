@@ -71,7 +71,7 @@ test("client hints follow only the working device and owner, refresh live and ne
   assert(!(await sessionPrompt({ ...office, localAgent: false }, config, store, officeHint)).includes(JSON.stringify(officeHint)));
 });
 
-test("client update idleness covers entire local turns, employee sessions and Fire chains", async (t) => {
+test("client update idleness covers entire local turns and employee sessions", async (t) => {
   const { engine, store } = await fixture(t);
   const ordinary = await store.newSession({ cwd: client.cwd, localAgent: true, clientId: client.clientId, ownerId: "alice" });
   const employee = await store.newSession({ cwd: client.cwd, localAgent: true, clientId: client.clientId, ownerId: "bob", employeeId: "worker", taskId: "task", scene: "computer" });
@@ -90,14 +90,8 @@ test("client update idleness covers entire local turns, employee sessions and Fi
       engine.active.delete(session.id);
       assert.equal(await engine.clientInUse(client.clientId), false);
     }
-    engine.fire.running.set(ordinary.id, Promise.resolve());
-    assert.equal(await engine.clientInUse(client.clientId), true, "Fire stays busy between phases even without an active model call");
-    engine.fire.running.delete(ordinary.id);
-    engine.fire.running.set(server.id, Promise.resolve());
-    assert.equal(await engine.clientInUse(client.clientId), false, "server-side Fire must not block this client");
   } finally {
     engine.active.clear();
-    engine.fire.running.clear();
   }
 });
 
@@ -133,7 +127,7 @@ test("manual switches validate destination paths, reset cached runtimes and reme
   };
   let closed = 0, reset = 0;
   engine.mcpSessions.set(session.id, { key: "old-runtime", client: { close: async () => { closed++; } } as any });
-  engine.providers.reset = (key) => { assert.equal(key, session.id); reset++; };
+  engine.providers.resetCheckpoints = (key) => { assert.equal(key, session.id); reset++; };
   const local = await engine.switchExecution(session.id, true);
   assert.equal(local.cwd, client.cwd);
   assert.equal(local.localAgent, true);
@@ -188,16 +182,12 @@ test("missing remembered directories recover to the destination root; offline sw
   assert.equal(engine.executionSwitches.size, 0);
 });
 
-test("execution changes cannot overlap a running turn, Fire, another switch or employee task", async (t) => {
+test("execution changes cannot overlap a running turn, another switch or employee task", async (t) => {
   const { engine, store } = await fixture(t), session = await store.newSession({ ownerId: "alice" });
   engine.localAgents.connect("alice", client);
   engine.active.set(session.id, { control: new AbortController(), steer: [] });
   await assert.rejects(engine.switchExecution(session.id, true), /当前轮执行结束/);
   engine.active.delete(session.id);
-  const forSession = engine.fire.forSession.bind(engine.fire);
-  engine.fire.forSession = () => ({ status: "running" }) as any;
-  await assert.rejects(engine.switchExecution(session.id, true), /当前轮执行结束/);
-  engine.fire.forSession = forSession;
   let finish!: (value: any) => void;
   engine.localAgents.request = async () => new Promise((resolve) => { finish = resolve; });
   const switching = engine.switchExecution(session.id, true);

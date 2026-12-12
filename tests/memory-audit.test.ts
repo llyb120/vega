@@ -451,3 +451,57 @@ test("MemoryAuditor debounces and coalesces scheduleEmployeeAudit calls and canc
     await auditor.close();
   }
 });
+
+test("memory audits bound model concurrency and cancel same-tick corrections during snapshot and FIFO wait", async () => {
+  const now = 1_750_000_000_000;
+  const memories: MemoryRecord[] = [];
+  const memory = proposeMemory(memories, { claim: "网关日志位于 /data/old", kind: "environment", origin: "model_chat" }, now);
+  assert(memory.ok);
+  const employees = Object.fromEntries(["a", "b", "c", "d"].map(id => [id, { id, ownerId: "u", instruction: "", memories: structuredClone(memories) }]));
+  const started: string[] = [];
+  const signals: AbortSignal[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const harness = createHarness({ now: () => now, employees, runModel: async req => {
+    started.push(req.employeeId);
+    signals.push(req.signal);
+    await gate;
+    return undefined;
+  } });
+  const auditor = new MemoryAuditor(harness.deps);
+  const correct = (id: string) => auditor.auditAgainstCorrection(id, "路径不对", [memory.memory.id]);
+  try {
+    const early = correct("d");
+    auditor.cancelEmployee("d");
+    await early;
+    assert.deepEqual(started, []);
+    const pending = [correct("a"), correct("a"), correct("b"), correct("c")];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(started, ["a", "a"]);
+    auditor.cancelEmployee("a");
+    auditor.cancelEmployee("b");
+    assert.ok(signals.every(s => s.aborted));
+    release();
+    await Promise.all(pending);
+    assert.deepEqual(started, ["a", "a", "c"]);
+  } finally {
+    release();
+    await auditor.close();
+  }
+});
+
+test("repeated audit events merge ids without sliding the deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 1_750_000_000_000;
+  const harness = createHarness({ employees: {}, now: () => now, runModel: async () => undefined });
+  const auditor = new MemoryAuditor(harness.deps, { debounceMs: 100 });
+  const batches: string[][] = [];
+  auditor.auditEmployeeNow = async (_id, opts) => { batches.push(opts?.memoryIds || []); return undefined; };
+  auditor.scheduleEmployeeAudit("a", { memoryIds: ["first"] });
+  now += 80;
+  t.mock.timers.tick(80);
+  auditor.scheduleEmployeeAudit("a", { memoryIds: ["last"] });
+  t.mock.timers.tick(20);
+  assert.deepEqual(batches, [["first", "last"]]);
+  await auditor.close();
+});

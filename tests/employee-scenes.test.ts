@@ -415,7 +415,7 @@ test("an employee task can delegate coding, wait on external job, and delegate c
     assert.equal((await store.session(session)).scene, "lightweight");
     await employee.control({ action: "resume", id: job.id, text: "现在再修改一处代码并验证" });
     job = await segment(job);
-    assert.equal(job.status, "done");
+    assert.equal(job.status, "done", JSON.stringify({ selected, recovery: job.recovery, result: job.result }));
     assert.equal(job.workSession, session);
     assert.equal((await store.sessions()).filter(s => !s.phaseRole).length, 1);
     assert.deepEqual(selected, ["p/light", "p/code", "p/light", "p/light", "p/light", "p/code", "p/light", "p/light"]);

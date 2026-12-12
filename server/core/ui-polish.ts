@@ -74,6 +74,12 @@ export type UiTabRef = {
 };
 
 /** Resolve and claim the target Chrome tab for `ui_*` tools. */
+export async function withUiTab<T>(chrome: Chrome, tag: string, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  const gate = chrome.tabGate?.(tag);
+  return gate ? gate.run(run, signal) : run();
+}
+
 export async function resolveUiTab(
   chrome: Chrome,
   owner: string,
@@ -85,17 +91,16 @@ export async function resolveUiTab(
   let url = "";
   let title = "";
 
-  const tabList = await chrome.bridge
-    .request("tabs", {}, AbortSignal.any([AbortSignal.timeout(8000), signal]))
-    .catch(() => ({ tabs: [] as Obj[] }));
+  signal.throwIfAborted();
+  const tabList = await chrome.bridge.request("tabs", {}, AbortSignal.any([AbortSignal.timeout(8000), signal]));
+  signal.throwIfAborted();
   const tabs: Obj[] = Array.isArray(tabList?.tabs) ? tabList.tabs : [];
 
   if (tag) {
     const found = tabs.find((t) => t?.tag === tag);
-    if (found) {
-      url = String(found.url || "");
-      title = String(found.title || "");
-    }
+    assert(found && found.controllable !== false, `标签页 ${tag} 已关闭或不可操作，请重新选择目标页面。`);
+    url = String(found.url || "");
+    title = String(found.title || "");
   } else {
     const blocked = hooks?.blockedTags
       ? await hooks.blockedTags(tabs.map((t) => String(t?.tag || "")).filter(Boolean))
@@ -106,14 +111,16 @@ export async function resolveUiTab(
       const holder = chrome.tabOwners.get(tTag);
       return !holder || holder === owner;
     });
-    const picked = visible.find((t) => t?.active && t?.controllable !== false) || visible.find((t) => t?.controllable !== false) || visible[0];
+    const picked = visible.find((t) => t?.active && t?.controllable !== false) || visible.find((t) => t?.controllable !== false);
     assert(picked?.tag, "当前没有可用的浏览器标签页；请先用 browser_tabs(action=\"open\") 打开目标页面。");
     tag = String(picked.tag);
     url = String(picked.url || "");
     title = String(picked.title || "");
   }
 
+  signal.throwIfAborted();
   await chrome.claimTab(owner, tag, hooks?.exclusive, hooks);
+  signal.throwIfAborted();
   chrome.activeTabs.set(owner, tag);
   await hooks?.used(tag).catch(() => {});
 
@@ -560,18 +567,10 @@ export type CaptureElementResult = {
   notice?: string;
 };
 
-export async function captureElement(
-  chrome: Chrome,
-  session: Session,
-  args: Obj,
-  signal: AbortSignal,
-  hooks?: TabHooks,
-  _opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
-): Promise<{ value: CaptureElementResult; images: { mime: string; path: string; url: string }[] }> {
-  const selector = String(args.selector || "").trim();
-  assert(selector, "selector 不能为空（可填 CSS 选择器或 \"viewport\"）");
-  const scaleRaw = args.scale === undefined ? 2 : Number(args.scale);
-  assert(Number.isFinite(scaleRaw) && scaleRaw >= 1 && scaleRaw <= 3, "scale 必须在 1 到 3 之间（默认 2，对应 Figma 2x）");
+/** Limit the tab and browser critical section to the live capture. PNG processing and disk I/O run off-lock. */
+async function captureLivePng(
+  chrome: Chrome, session: Session, args: Obj, selector: string, scaleRaw: number, signal: AbortSignal, hooks?: TabHooks,
+) {
   const scale = Math.round(scaleRaw * 100) / 100;
   const padding = args.padding === undefined ? 0 : Math.max(0, Math.min(200, Math.round(Number(args.padding) || 0)));
   const index = args.index === undefined ? 0 : Math.max(0, Math.round(Number(args.index) || 0));
@@ -582,7 +581,8 @@ export async function captureElement(
 
   const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
 
-  return await chrome.visualGate.run(async () => {
+  return await withUiTab(chrome, tab.tabTag, signal, () => chrome.visualGate.run(async () => {
+    signal.throwIfAborted();
     if (hideCursor) {
       chrome.bridge.hideCursor();
     }
@@ -624,6 +624,7 @@ export async function captureElement(
       scale: effectiveScale,
     };
 
+    signal.throwIfAborted();
     const shot = await chrome.cdp(
       tab.tabTag,
       "Page.captureScreenshot",
@@ -637,39 +638,58 @@ export async function captureElement(
       signal,
     );
     assert(typeof shot?.data === "string" && shot.data.length > 0, "Page.captureScreenshot 未返回图像数据");
-    const pngBuffer = Buffer.from(shot.data, "base64");
-    const meta = await sharp(pngBuffer, { limitInputPixels: 64_000_000 }).metadata();
-    const pixelWidth = Number(meta.width) || Math.round(clipW * effectiveScale);
-    const pixelHeight = Number(meta.height) || Math.round(clipH * effectiveScale);
+    return { tab, matchCount, matchedIndex, cssRect, clipRect, scale, effectiveScale, data: shot.data as string };
+  }, signal));
+}
 
-    const fileName = `ui-cap-${id()}.png`;
-    const filePath = await chrome.store.files.write(session, fileName, pngBuffer);
-    const fileUrl = chrome.store.files.url(filePath);
+export async function captureElement(
+  chrome: Chrome,
+  session: Session,
+  args: Obj,
+  signal: AbortSignal,
+  hooks?: TabHooks,
+  _opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
+): Promise<{ value: CaptureElementResult; images: { mime: string; path: string; url: string }[] }> {
+  const selector = String(args.selector || "").trim();
+  assert(selector, "selector 不能为空（可填 CSS 选择器或 \"viewport\"）");
+  const scaleRaw = args.scale === undefined ? 2 : Number(args.scale);
+  assert(Number.isFinite(scaleRaw) && scaleRaw >= 1 && scaleRaw <= 3, "scale 必须在 1 到 3 之间（默认 2，对应 Figma 2x）");
+  const { tab, matchCount, matchedIndex, cssRect, clipRect, scale, effectiveScale, data } =
+    await captureLivePng(chrome, session, args, selector, scaleRaw, signal, hooks);
+  signal.throwIfAborted();
+  const pngBuffer = Buffer.from(data, "base64");
+  const meta = await sharp(pngBuffer, { limitInputPixels: 64_000_000 }).metadata();
+  const pixelWidth = Number(meta.width) || Math.round(clipRect.width * effectiveScale);
+  const pixelHeight = Number(meta.height) || Math.round(clipRect.height * effectiveScale);
 
-    const result: CaptureElementResult = {
-      tabTag: tab.tabTag,
-      selector,
-      pageUrl: tab.url,
-      pageTitle: tab.title,
-      ...(matchCount > 1 || matchedIndex > 0 ? { matchCount, matchedIndex } : {}),
-      cssRect,
-      clipRect,
-      scale: effectiveScale,
-      pixelWidth,
-      pixelHeight,
-      format: "png",
-      lossless: true,
-      path: filePath,
-      url: fileUrl,
-      images: [{ mime: "image/png", path: filePath, url: fileUrl, width: pixelWidth, height: pixelHeight }],
-      ...(effectiveScale < scale ? { notice: `目标区域较大，scale 自动从 ${scale} 调整为 ${effectiveScale} 以满足 8192px 安全上限` } : {}),
-    };
+  signal.throwIfAborted();
+  const fileName = `ui-cap-${id()}.png`;
+  const filePath = await chrome.store.files.write(session, fileName, pngBuffer);
+  const fileUrl = chrome.store.files.url(filePath);
 
-    return {
-      value: result,
-      images: [{ mime: "image/png", path: filePath, url: fileUrl }],
-    };
-  });
+  const result: CaptureElementResult = {
+    tabTag: tab.tabTag,
+    selector,
+    pageUrl: tab.url,
+    pageTitle: tab.title,
+    ...(matchCount > 1 || matchedIndex > 0 ? { matchCount, matchedIndex } : {}),
+    cssRect,
+    clipRect,
+    scale: effectiveScale,
+    pixelWidth,
+    pixelHeight,
+    format: "png",
+    lossless: true,
+    path: filePath,
+    url: fileUrl,
+    images: [{ mime: "image/png", path: filePath, url: fileUrl, width: pixelWidth, height: pixelHeight }],
+    ...(effectiveScale < scale ? { notice: `目标区域较大，scale 自动从 ${scale} 调整为 ${effectiveScale} 以满足 8192px 安全上限` } : {}),
+  };
+
+  return {
+    value: result,
+    images: [{ mime: "image/png", path: filePath, url: fileUrl }],
+  };
 }
 
 // ---------- P1: ui_sample_pixels (Host-side lossless pixel/color/palette sampling via sharp) ----------
@@ -1080,115 +1100,55 @@ export async function sampleElementPixels(
   assert(selector, "selector 不能为空（可填 CSS 选择器或 \"viewport\"，或改传已有图片引用 image）");
   const scaleRaw = args.scale === undefined ? 1 : Number(args.scale);
   assert(Number.isFinite(scaleRaw) && scaleRaw >= 1 && scaleRaw <= 3, "scale 必须在 1 到 3 之间（默认 1）");
-  const scale = Math.round(scaleRaw * 100) / 100;
-  const padding = args.padding === undefined ? 0 : Math.max(0, Math.min(200, Math.round(Number(args.padding) || 0)));
-  const index = args.index === undefined ? 0 : Math.max(0, Math.round(Number(args.index) || 0));
-  const visibleOnly = args.visibleOnly !== false;
-  const hideCursor = args.hideCursor !== false;
-  const scrollIntoView = args.scrollIntoView !== false;
-  const captureBeyondViewport = args.captureBeyondViewport !== false;
-  const saveCapture = Boolean(args.saveCapture);
+  const { tab, matchCount, matchedIndex, cssRect, clipRect, scale, effectiveScale, data } =
+    await captureLivePng(chrome, session, args, selector, scaleRaw, signal, hooks);
+  signal.throwIfAborted();
+  const pngBuffer = Buffer.from(data, "base64");
 
-  const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
-
-  return await chrome.visualGate.run(async () => {
-    if (hideCursor) {
-      chrome.bridge.hideCursor();
-    }
-
-    const metrics = await chrome.cdp(tab.tabTag, "Page.getLayoutMetrics", {}, undefined, signal);
-    const vp = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport || {};
-    const scrollX = Number(vp.pageX ?? metrics?.layoutViewport?.pageX ?? 0) || 0;
-    const scrollY = Number(vp.pageY ?? metrics?.layoutViewport?.pageY ?? 0) || 0;
-    const vpW = Number(vp.clientWidth ?? metrics?.cssLayoutViewport?.clientWidth ?? 1280) || 1280;
-    const vpH = Number(vp.clientHeight ?? metrics?.cssLayoutViewport?.clientHeight ?? 800) || 800;
-
-    const resolved = await resolveElementRectForCapture(
-      chrome,
-      tab.tabTag,
-      selector,
-      { index, visibleOnly, scrollIntoView, metrics, vp, scrollX, scrollY, vpW, vpH },
-      signal,
-    );
-    const { cssRect, docX, docY, matchCount, matchedIndex } = resolved;
-
-    const baseX = captureBeyondViewport ? docX : cssRect.x;
-    const baseY = captureBeyondViewport ? docY : cssRect.y;
-    const clipX = Math.max(0, Math.floor(baseX - padding));
-    const clipY = Math.max(0, Math.floor(baseY - padding));
-    const clipW = Math.max(1, Math.ceil(cssRect.width + padding * 2));
-    const clipH = Math.max(1, Math.ceil(cssRect.height + padding * 2));
-
-    const maxEdge = Math.max(clipW, clipH);
-    const effectiveScale = maxEdge * scale > 8192 ? Math.max(1, Math.floor((8192 / maxEdge) * 100) / 100) : scale;
-
-    const clipRect = {
-      x: clipX,
-      y: clipY,
-      width: clipW,
-      height: clipH,
-      scale: effectiveScale,
-    };
-
-    const shot = await chrome.cdp(
-      tab.tabTag,
-      "Page.captureScreenshot",
-      {
-        format: "png",
-        fromSurface: true,
-        captureBeyondViewport,
-        clip: clipRect,
-      },
-      undefined,
-      signal,
-    );
-    assert(typeof shot?.data === "string" && shot.data.length > 0, "Page.captureScreenshot 未返回图像数据");
-    const pngBuffer = Buffer.from(shot.data, "base64");
-
-    const sampled = await samplePixelsFromBuffer(pngBuffer, {
-      points: Array.isArray(args.points) ? args.points : undefined,
-      rects: Array.isArray(args.rects) ? args.rects : undefined,
-      coordinateSpace: args.coordinateSpace,
-      cssWidth: clipW,
-      cssHeight: clipH,
-      topK: args.topK,
-      quantizeStep: args.quantizeStep,
-      backgroundHex: typeof args.backgroundHex === "string" ? args.backgroundHex : undefined,
-      backgroundTolerance: args.backgroundTolerance,
-    });
-
-    let saved: { path: string; url: string } | undefined;
-    if (saveCapture) {
-      const fileName = `ui-sample-${id()}.png`;
-      const filePath = await chrome.store.files.write(session, fileName, pngBuffer);
-      saved = { path: filePath, url: chrome.store.files.url(filePath) };
-    }
-
-    const result: SampleElementPixelsResult = {
-      tabTag: tab.tabTag,
-      selector,
-      pageUrl: tab.url,
-      pageTitle: tab.title,
-      ...(matchCount > 1 || matchedIndex > 0 ? { matchCount, matchedIndex } : {}),
-      cssRect,
-      clipRect,
-      scale: effectiveScale,
-      ...sampled,
-      ...(saved
-        ? {
-            path: saved.path,
-            url: saved.url,
-            images: [{ mime: "image/png", path: saved.path, url: saved.url, width: sampled.width, height: sampled.height }],
-          }
-        : {}),
-      ...(effectiveScale < scale ? { notice: `目标区域较大，scale 自动从 ${scale} 调整为 ${effectiveScale} 以满足 8192px 安全上限` } : {}),
-    };
-
-    return {
-      value: result,
-      ...(saved ? { images: [{ mime: "image/png", path: saved.path, url: saved.url }] } : {}),
-    };
+  const sampled = await samplePixelsFromBuffer(pngBuffer, {
+    points: Array.isArray(args.points) ? args.points : undefined,
+    rects: Array.isArray(args.rects) ? args.rects : undefined,
+    coordinateSpace: args.coordinateSpace,
+    cssWidth: clipRect.width,
+    cssHeight: clipRect.height,
+    topK: args.topK,
+    quantizeStep: args.quantizeStep,
+    backgroundHex: typeof args.backgroundHex === "string" ? args.backgroundHex : undefined,
+    backgroundTolerance: args.backgroundTolerance,
   });
+
+  let saved: { path: string; url: string } | undefined;
+  signal.throwIfAborted();
+  if (args.saveCapture) {
+    const fileName = `ui-sample-${id()}.png`;
+    const filePath = await chrome.store.files.write(session, fileName, pngBuffer);
+    saved = { path: filePath, url: chrome.store.files.url(filePath) };
+  }
+
+  const result: SampleElementPixelsResult = {
+    tabTag: tab.tabTag,
+    selector,
+    pageUrl: tab.url,
+    pageTitle: tab.title,
+    ...(matchCount > 1 || matchedIndex > 0 ? { matchCount, matchedIndex } : {}),
+    cssRect,
+    clipRect,
+    scale: effectiveScale,
+    ...sampled,
+    ...(saved
+      ? {
+          path: saved.path,
+          url: saved.url,
+          images: [{ mime: "image/png", path: saved.path, url: saved.url, width: sampled.width, height: sampled.height }],
+        }
+      : {}),
+    ...(effectiveScale < scale ? { notice: `目标区域较大，scale 自动从 ${scale} 调整为 ${effectiveScale} 以满足 8192px 安全上限` } : {}),
+  };
+
+  return {
+    value: result,
+    ...(saved ? { images: [{ mime: "image/png", path: saved.path, url: saved.url }] } : {}),
+  };
 }
 
 // ---------- P1: ui_style_patch (SCSS compile + Live CDP hot injection + auto-rollback) ----------
@@ -1329,7 +1289,8 @@ export class UiPatchRegistry {
   }): Promise<ActiveStylePatch> {
     const safeId = opts.patchId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "default";
     const k = this.key(opts.sessionId, opts.tabTag, safeId);
-    const existing = this.patches.get(k);
+    opts.signal.throwIfAborted();
+    let existing = this.patches.get(k);
     const cssHash = createHash("sha1").update(opts.css).digest("hex").slice(0, 12);
     const cssBytes = Buffer.byteLength(opts.css, "utf8");
     const preferred = opts.preferredMode || "cdp_stylesheet";
@@ -1337,24 +1298,29 @@ export class UiPatchRegistry {
     let usedMode: "cdp_stylesheet" | "style_tag" = preferred;
     let styleSheetId: string | undefined;
 
+    if (existing && existing.mode !== preferred) {
+      // Switching modes must never leave two overrides under a single registry key.
+      await this.removePatch(existing, opts.signal);
+      this.patches.delete(k);
+      existing = undefined;
+    }
+
+    // Remember the rollback handle before sending an operation whose acknowledgement may be lost.
+    const remember = () => {
+      const record: ActiveStylePatch = {
+        sessionId: opts.sessionId, tabTag: opts.tabTag, patchId: safeId, mode: usedMode,
+        ...(styleSheetId ? { styleSheetId } : {}),
+        ...(opts.scssPath ? { scssPath: opts.scssPath } : {}),
+        cssBytes, cssHash, appliedAt: Date.now(), chrome: opts.chrome,
+      };
+      this.patches.set(k, record);
+      return record;
+    };
     if (preferred === "cdp_stylesheet") {
       try {
         await enableCdpDomain(opts.chrome, opts.tabTag, "DOM.enable", opts.signal);
         await enableCdpDomain(opts.chrome, opts.tabTag, "CSS.enable", opts.signal);
-        if (existing?.mode === "cdp_stylesheet" && existing.styleSheetId) {
-          try {
-            await opts.chrome.cdp(
-              opts.tabTag,
-              "CSS.setStyleSheetText",
-              { styleSheetId: existing.styleSheetId, text: opts.css },
-              undefined,
-              opts.signal,
-            );
-            styleSheetId = existing.styleSheetId;
-          } catch {
-            // Frame may have navigated; recreate stylesheet below.
-          }
-        }
+        styleSheetId = existing?.styleSheetId;
         if (!styleSheetId) {
           const tree = await opts.chrome.cdp(opts.tabTag, "Page.getFrameTree", {}, undefined, opts.signal);
           const frameId = tree?.frameTree?.frame?.id;
@@ -1362,68 +1328,49 @@ export class UiPatchRegistry {
           const created = await opts.chrome.cdp(opts.tabTag, "CSS.createStyleSheet", { frameId }, undefined, opts.signal);
           styleSheetId = String(created?.styleSheetId || "");
           assert(styleSheetId, "CSS.createStyleSheet returned empty styleSheetId");
-          await opts.chrome.cdp(
-            opts.tabTag,
-            "CSS.setStyleSheetText",
-            { styleSheetId, text: opts.css },
-            undefined,
-            opts.signal,
-          );
         }
-        // Clean up any stale style_tag with the same patchId if mode switched.
-        if (existing?.mode === "style_tag") {
-          await this.removeStyleTag(opts.chrome, opts.tabTag, safeId, opts.signal).catch(() => {});
-        }
-        // Release DOM domain promptly after creating/updating the inspector stylesheet to prevent DOM mutation event storms.
-        await opts.chrome.cdp(opts.tabTag, "DOM.disable", {}, undefined, opts.signal).catch(() => {});
-      } catch {
-        // Fall back transparently to <style data-vega-ui-patch="..."> injection and release domains.
-        await cleanupCdpDomains(opts.chrome, opts.tabTag, { css: true, dom: true }, opts.signal);
+        opts.signal.throwIfAborted();
+        const record = remember();
+        await opts.chrome.cdp(opts.tabTag, "CSS.setStyleSheetText", { styleSheetId, text: opts.css }, undefined, opts.signal);
+        return record;
+      } catch (error) {
+        if (opts.signal.aborted || isCdpTimeoutError(error) || existing || styleSheetId) throw error;
         usedMode = "style_tag";
-        styleSheetId = undefined;
+      } finally {
+        await cleanupCdpDomains(opts.chrome, opts.tabTag, {
+          css: true, dom: true, preserveCssForPatch: this.hasCdpPatch(opts.sessionId, opts.tabTag),
+        }, opts.signal);
       }
     }
 
-    if (usedMode === "style_tag") {
-      await evalBounded(
-        opts.chrome,
-        opts.tabTag,
-        `(() => {
-          const id = ${JSON.stringify("vega-ui-patch-" + safeId)};
-          let el = document.getElementById(id);
-          if (!el) {
-            el = document.createElement("style");
-            el.id = id;
-            el.setAttribute("data-vega-ui-patch", ${JSON.stringify(safeId)});
-            (document.head || document.documentElement).appendChild(el);
-          }
-          el.textContent = ${JSON.stringify(opts.css)};
-          return true;
-        })()`,
-        opts.signal,
-        4000,
-      );
-      if (existing?.mode === "cdp_stylesheet" && existing.styleSheetId) {
-        await opts.chrome
-          .cdp(opts.tabTag, "CSS.setStyleSheetText", { styleSheetId: existing.styleSheetId, text: "" }, undefined, opts.signal)
-          .catch(() => {});
-      }
-    }
-
-    const record: ActiveStylePatch = {
-      sessionId: opts.sessionId,
-      tabTag: opts.tabTag,
-      patchId: safeId,
-      mode: usedMode,
-      ...(styleSheetId ? { styleSheetId } : {}),
-      ...(opts.scssPath ? { scssPath: opts.scssPath } : {}),
-      cssBytes,
-      cssHash,
-      appliedAt: Date.now(),
-      chrome: opts.chrome,
-    };
-    this.patches.set(k, record);
+    opts.signal.throwIfAborted();
+    const record = remember();
+    await evalBounded(
+      opts.chrome,
+      opts.tabTag,
+      `(() => {
+        const id = ${JSON.stringify("vega-ui-patch-" + safeId)};
+        let el = document.getElementById(id);
+        if (!el) {
+          el = document.createElement("style");
+          el.id = id;
+          el.setAttribute("data-vega-ui-patch", ${JSON.stringify(safeId)});
+          (document.head || document.documentElement).appendChild(el);
+        }
+        el.textContent = ${JSON.stringify(opts.css)};
+        return true;
+      })()`,
+      opts.signal,
+      4000,
+    );
     return record;
+  }
+
+  private async removePatch(p: ActiveStylePatch, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (p.mode === "style_tag") return this.removeStyleTag(p.chrome, p.tabTag, p.patchId, signal);
+    assert(p.styleSheetId, "Missing stylesheet id");
+    await p.chrome.cdp(p.tabTag, "CSS.setStyleSheetText", { styleSheetId: p.styleSheetId, text: "" }, undefined, signal);
   }
 
   private async removeStyleTag(chrome: Chrome, tabTag: string, patchId: string | undefined, signal: AbortSignal) {
@@ -1447,44 +1394,54 @@ export class UiPatchRegistry {
     tabTag?: string;
     patchId?: string;
     signal?: AbortSignal;
-  }): Promise<{ cleared: string[]; remaining: number }> {
+  }): Promise<{ cleared: string[]; failed: string[]; remaining: number }> {
     const safeId = opts.patchId ? opts.patchId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) : undefined;
     const targets = this.list(opts.sessionId, opts.tabTag).filter((p) => !safeId || p.patchId === safeId);
     const cleared: string[] = [];
     const sig = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000);
 
-    const clearedCdpTabs = new Map<string, Chrome>();
+    const failed: string[] = [];
     for (const p of targets) {
-      if (p.mode === "cdp_stylesheet" && p.styleSheetId) {
-        await p.chrome
-          .cdp(p.tabTag, "CSS.setStyleSheetText", { styleSheetId: p.styleSheetId, text: "" }, undefined, sig)
-          .catch(() => {});
-        clearedCdpTabs.set(p.tabTag, p.chrome);
-      }
-      await this.removeStyleTag(p.chrome, p.tabTag, p.patchId, sig).catch(() => {});
-      this.patches.delete(this.key(p.sessionId, p.tabTag, p.patchId));
-      cleared.push(`${p.tabTag}:${p.patchId}`);
-    }
-
-    // Release CSS/DOM domains on tabs that no longer have any active CDP inspector stylesheet patches.
-    for (const [tabTag, tabChrome] of clearedCdpTabs) {
-      if (!this.hasCdpPatch(opts.sessionId, tabTag)) {
-        await cleanupCdpDomains(tabChrome, tabTag, { css: true, dom: true }, sig);
+      const key = this.key(p.sessionId, p.tabTag, p.patchId);
+      try {
+        await withUiTab(p.chrome, p.tabTag, sig, async () => {
+          if (this.patches.get(key) !== p) return;
+          await this.removePatch(p, sig);
+          this.patches.delete(key);
+          cleared.push(`${p.tabTag}:${p.patchId}`);
+          if (p.mode === "cdp_stylesheet" && !this.hasCdpPatch(opts.sessionId, p.tabTag)) {
+            await cleanupCdpDomains(p.chrome, p.tabTag, { css: true, dom: true }, sig);
+          }
+        });
+      } catch {
+        failed.push(`${p.tabTag}:${p.patchId}`);
       }
     }
 
     // Even if registry had no record (e.g., after reload/resume), still sweep DOM style tags on specified tab.
     if (opts.chrome && opts.tabTag && targets.length === 0) {
-      await this.removeStyleTag(opts.chrome, opts.tabTag, safeId, sig).catch(() => {});
+      const { chrome, tabTag } = opts;
+      await withUiTab(chrome, tabTag, sig, () => this.removeStyleTag(chrome, tabTag, safeId, sig))
+        .catch(() => failed.push(`${tabTag}:${safeId || "*"}`));
     }
 
-    return { cleared, remaining: this.activeCount(opts.sessionId) };
+    return { cleared, failed, remaining: this.activeCount(opts.sessionId) };
   }
 
   /** Best-effort cleanup called when a `ui_polish_agent` session exits or aborts. */
   async clearSession(sessionId: string): Promise<number> {
     if (!this.activeCount(sessionId)) return 0;
-    const res = await this.clear({ sessionId }).catch(() => ({ cleared: [] as string[], remaining: 0 }));
+    const res = await this.clear({ sessionId });
+    if (res.remaining) {
+      // Leave failed handles available to the exit retry, without retaining closed sessions forever.
+      const unresolved = this.list(sessionId);
+      setTimeout(() => {
+        for (const p of unresolved) {
+          const key = this.key(sessionId, p.tabTag, p.patchId);
+          if (this.patches.get(key) === p) this.patches.delete(key);
+        }
+      }, 300_000).unref();
+    }
     return res.cleared.length;
   }
 }
@@ -1506,6 +1463,7 @@ export async function runStylePatch(
     return {
       op: "list",
       activeCount: active.length,
+      sessionActiveCount: registry.activeCount(session.id),
       patches: active.map((p) => ({
         patchId: p.patchId,
         tabTag: p.tabTag,
@@ -1535,7 +1493,8 @@ export async function runStylePatch(
       op: "clear",
       cleared: res.cleared,
       activeCount: res.remaining,
-      ok: true,
+      failed: res.failed,
+      ok: res.failed.length === 0,
     };
   }
 
@@ -1565,7 +1524,7 @@ export async function runStylePatch(
 
   const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
   const preferredMode = args.mode === "style_tag" ? "style_tag" : "cdp_stylesheet";
-  const applied = await registry.apply({
+  const applied = await withUiTab(chrome, tab.tabTag, signal, () => registry.apply({
     sessionId: session.id,
     chrome,
     tabTag: tab.tabTag,
@@ -1574,7 +1533,7 @@ export async function runStylePatch(
     scssPath,
     preferredMode,
     signal,
-  });
+  }));
 
   // Engineering guardrail warning when overrides grow large or use fragile SVG filter hacks.
   const lineCount = compiledCss.split(/\r?\n/).length;
@@ -2462,7 +2421,7 @@ export async function inspectStyles(
   signal: AbortSignal,
   hooks?: TabHooks,
   opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
-): Promise<InspectStylesResult | InspectStylesBatchResult> {
+): Promise<(InspectStylesResult | InspectStylesBatchResult) & { pageUrl: string }> {
   const rawSelectors = Array.isArray(args.selectors)
     ? args.selectors.map((s: unknown) => String(s || "").trim()).filter(Boolean)
     : [];
@@ -2489,14 +2448,14 @@ export async function inspectStyles(
     includeHealthAudit,
     maxChildren,
   }));
-  const items = await inspectTargets(
+  const items = await withUiTab(chrome, tab.tabTag, signal, () => inspectTargets(
     chrome,
     tab.tabTag,
     targets,
     { relativeTo, hasActiveCdpPatch: !!opts?.hasActiveCdpPatch?.(tab.tabTag) },
     signal,
-  );
-  return isBatch ? { tabTag: tab.tabTag, items } : items[0];
+  ));
+  return { ...(isBatch ? { tabTag: tab.tabTag, items } : items[0]), pageUrl: tab.url };
 }
 
 // ---------- P2: ui_spec_check (Figma -> Spec JSON assertions + Pre-flight hard-wall scan) ----------
@@ -2508,7 +2467,7 @@ export async function runSpecCheck(
   signal: AbortSignal,
   hooks?: TabHooks,
   opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
-): Promise<SpecEvaluationResult & { tabTag: string; spec: DesignSpec; figmaWarnings?: string[] }> {
+): Promise<SpecEvaluationResult & { pageUrl: string; tabTag: string; spec: DesignSpec; figmaWarnings?: string[] }> {
   const mode = args.mode === "preflight" ? "preflight" : "assert";
   let spec: DesignSpec;
   let figmaWarnings: string[] = [];
@@ -2553,13 +2512,13 @@ export async function runSpecCheck(
     maxChildren: 20,
   }));
 
-  const inspectedList = await inspectTargets(
+  const inspectedList = await withUiTab(chrome, tab.tabTag, signal, () => inspectTargets(
     chrome,
     tab.tabTag,
     targets,
     { relativeTo: rootSelector, hasActiveCdpPatch: !!opts?.hasActiveCdpPatch?.(tab.tabTag) },
     signal,
-  );
+  ));
 
   const observed = new Map<string, ObservedElementSpecData>();
   for (let i = 0; i < specItems.length; i++) {
@@ -2596,6 +2555,7 @@ export async function runSpecCheck(
   const evaluated = evaluateDesignSpec(spec, observed, { mode, figmaWarnings });
   return {
     tabTag: tab.tabTag,
+    pageUrl: tab.url,
     spec,
     ...(figmaWarnings.length ? { figmaWarnings } : {}),
     ...evaluated,

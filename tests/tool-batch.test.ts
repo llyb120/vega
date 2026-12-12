@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Engine, dependencies } from "../server/core/engine";
+import { TokenBudgetTrippedError } from "../server/core/token-budget";
 import type { Call } from "../server/core/store";
 
 // batch 只用到 session/signal/execute 和 this.emit：用最小替身覆盖调度，不建整个 Engine。
@@ -300,4 +301,22 @@ test("_after validation emits clear index-aware max 64 errors, deduplicates indi
   );
   assert.equal(outcomes[0].error, undefined);
   assert.equal(outcomes[1].error, undefined);
+});
+
+test("budget breaker stops queued writes and live measurements wait for preceding edits", async () => {
+  const started: string[] = [];
+  const calls = [call("a", "edit", { path: "theme.css" }), call("b", "write", { path: "theme.css" })];
+  await assert.rejects(run(calls, async c => {
+    started.push(c.id);
+    throw new TokenBudgetTrippedError({} as any, "limit reached");
+  }), /limit reached/);
+  assert.deepEqual(started, ["a"]);
+  const order: string[] = [];
+  await run([calls[0], call("capture", "ui_capture_element"), calls[1]], async c => {
+    order.push(c.id);
+    await new Promise(resolve => setImmediate(resolve));
+    order.push(c.id + "-end");
+    return { value: {} };
+  });
+  assert.deepEqual(order, ["a", "a-end", "capture", "capture-end", "b", "b-end"]);
 });

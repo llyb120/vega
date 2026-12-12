@@ -10,25 +10,54 @@ import type { Obj } from "./util";
 const ROWS = Symbol("employee rows");
 type Rows = { tasks: Map<string, string>; runs: Map<number, string>; runIds: WeakMap<Obj, number> };
 
-export async function loadRows(store: Store, employee: string, state: Obj, opts?: { runs?: boolean }) {
+export async function loadRows(store: Store, employee: string, state: Obj, opts?: { runs?: boolean; settleTaskId?: string }) {
   const includeRuns = opts?.runs !== false;
-  const tasks = await store.employeeTasks(employee);
-  const runs = includeRuns ? await store.employeeRuns(employee) : [];
-  // Probe loads (runs: false) must not attach ROWS: saving them would wipe run history.
+  const id = opts?.settleTaskId;
+  // Ordinary turn settlement edits one task and its run. Recurring children also
+  // update the template and prune old siblings, so keep the full task set there.
+  let tasks: { id: string; data: string }[];
+  if (id) {
+    const current = await store.employeeTask(id);
+    if (current?.employee !== employee) tasks = [];
+    else if (current.task.scheduleTemplateId) tasks = await store.employeeTasks(employee);
+    else tasks = [{ id, data: JSON.stringify(current.task) }];
+  } else {
+    tasks = await store.employeeTasks(employee);
+  }
+  // A read-only probe is never diffed back into the database.
   if (!includeRuns) {
     state.tasks = tasks.map((row) => JSON.parse(row.data));
     state.runs = [];
     return state;
   }
-  const rows: Rows = { tasks: new Map(), runs: new Map(), runIds: new WeakMap() };
-  state.tasks = tasks.map((row) => { rows.tasks.set(row.id, row.data); return JSON.parse(row.data); });
+  const rows = trackTasks(state, tasks);
+  const runs = id
+    ? await store.all("SELECT id,data FROM employee_runs WHERE employee=? AND task=? ORDER BY id", employee, id)
+    : await store.employeeRuns(employee);
   state.runs = runs.map((row) => {
     const run = JSON.parse(row.data);
     rows.runs.set(row.id, row.data);
     rows.runIds.set(run, row.id);
     return run;
   });
+  return state;
+}
+
+/** Track only this transaction's working set. saveRows can remove only rows it actually loaded. */
+function trackTasks(state: Obj, tasks: { id: string; data: string }[]): Rows {
+  const rows: Rows = { tasks: new Map(), runs: new Map(), runIds: new WeakMap() };
+  state.tasks = tasks.map(row => {
+    rows.tasks.set(row.id, row.data);
+    return JSON.parse(row.data);
+  });
   Object.defineProperty(state, ROWS, { value: rows });
+  return rows;
+}
+
+/** Claims and intake edit tasks only. Intake and silent-child retention also need ended tasks. */
+export async function loadTaskRows(store: Store, employee: string, state: Obj, scope: "tick" | "all") {
+  trackTasks(state, await (scope === "tick" ? store.employeeTickTasks(employee) : store.employeeTasks(employee)));
+  state.runs = [];
   return state;
 }
 

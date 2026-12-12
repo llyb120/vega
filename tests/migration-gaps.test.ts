@@ -333,10 +333,10 @@ test("file read uses actual returned line boundary at50KiB, reports oversized li
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("fork copies the reversible block ledger without sharing mutable context state or Fire identity", async () => {
+test("fork copies the reversible block ledger without sharing mutable context state", async () => {
   const store = await Store.open(":memory:");
   try {
-    const session = await store.newSession({ fireRoot: "not-inherited" }),
+    const session = await store.newSession(),
       ctx = await Context.open(store, session.id);
     for (let i = 0; i < 16; i++) {
       await store.append(session.id, { role: "user", text: "requirement " + i });
@@ -359,7 +359,6 @@ test("fork copies the reversible block ledger without sharing mutable context st
     await forked.decompress(fold.id);
     assert.equal((await forked.live()).length, 0);
     assert.equal((await ctx.live()).length, 1);
-    assert.equal(copy.fireRoot, undefined);
     assert.equal(
       (await store.messages(copy.id)).length,
       (await store.messages(session.id)).length,

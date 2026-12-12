@@ -1,5 +1,5 @@
 // Short coalesce window used only when another queued task is contending for execution slots.
-export const BACKGROUND_GRACE_MS = 5_000;
+export const BACKGROUND_GRACE_MS = 2_000;
 // Sub-second grace window when contended and the oldest pending background operation has already run >= BASH_YIELD_SECS.
 export const BACKGROUND_ADAPTIVE_GRACE_MS = 250;
 
@@ -51,64 +51,39 @@ export function raceBackgroundResults(handles: BackgroundResult[], coalesceMs = 
     oldestStartedAt,
     format: (text?: string) => text ?? backgroundResultText(),
     wait: async (signal: AbortSignal): Promise<string | undefined> => {
-      if (signal.aborted) return undefined;
+      if (signal.aborted || !handles.length) return undefined;
       winners = [];
       const raceCtrl = new AbortController();
-      const onOuterAbort = () => raceCtrl.abort(signal.reason);
-      signal.addEventListener("abort", onOuterAbort, { once: true });
-      const raceSignal = raceCtrl.signal;
-
-      let settledCount = 0;
-      let finishCoalesce!: () => void;
-      const done = new Promise<void>((resolve) => { finishCoalesce = resolve; });
-      let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
-
-      const triggerFinish = () => {
-        if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = undefined; }
+      let pending = handles.length;
+      let finish!: () => void;
+      const done = new Promise<void>(resolve => { finish = resolve; });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const close = () => {
+        if (raceCtrl.signal.aborted) return;
+        clearTimeout(timer);
         raceCtrl.abort();
-        finishCoalesce();
+        finish();
       };
+      signal.addEventListener("abort", close, { once: true });
 
-      const onOuterDone = () => triggerFinish();
-      signal.addEventListener("abort", onOuterDone, { once: true });
-
-      const tasks = handles.map((handle) =>
-        Promise.resolve()
-          .then(() => handle.wait(raceSignal))
-          .then(
-            (text) => {
-              settledCount++;
-              if (!signal.aborted && text !== undefined) {
-                winners.push({ handle, text });
-                if (settledCount >= handles.length) {
-                  triggerFinish();
-                } else if (!coalesceTimer) {
-                  if (coalesceMs <= 0) triggerFinish();
-                  else {
-                    coalesceTimer = setTimeout(triggerFinish, coalesceMs);
-                    coalesceTimer.unref?.();
-                  }
-                }
-              } else if (settledCount >= handles.length) {
-                triggerFinish();
-              }
-            },
-            () => {
-              settledCount++;
-              if (settledCount >= handles.length) triggerFinish();
-            },
-          ),
-      );
-
-      try {
-        await done;
-      } finally {
-        if (coalesceTimer) clearTimeout(coalesceTimer);
-        signal.removeEventListener("abort", onOuterAbort);
-        signal.removeEventListener("abort", onOuterDone);
-        raceCtrl.abort();
-        await Promise.allSettled(tasks);
+      // Freeze the batch at the deadline. A source that ignores cancellation must
+      // neither hold the winner hostage nor get acknowledged on a later receipt.
+      const settled = (handle: BackgroundResult, text?: string) => {
+        if (raceCtrl.signal.aborted) return;
+        if (text !== undefined) winners.push({ handle, text });
+        if (--pending === 0 || (winners.length && coalesceMs <= 0)) return close();
+        if (winners.length && !timer) {
+          timer = setTimeout(close, coalesceMs);
+          timer.unref?.();
+        }
+      };
+      for (const handle of handles) {
+        void Promise.resolve()
+          .then(() => handle.wait(raceCtrl.signal))
+          .then(text => settled(handle, text), () => settled(handle));
       }
+      await done;
+      signal.removeEventListener("abort", close);
 
       if (signal.aborted || !winners.length) {
         winners = [];

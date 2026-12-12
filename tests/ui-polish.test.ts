@@ -17,6 +17,7 @@ import {
 import {
   UI_POLISH_TOOLS,
   extractPhaseEvidence,
+  evaluatePhaseVerification,
   specialistSystemPrompt,
 } from "../server/core/agent-phase";
 import { EMPLOYEE_DECISION_RULES, EMPLOYEE_SCENE_RULES } from "../server/core/prompt";
@@ -36,6 +37,8 @@ import {
   inspectStyles,
   runSpecCheck,
   runStylePatch,
+  withUiTab,
+  resolveUiTab,
 } from "../server/core/ui-polish";
 import { computeVisualDiff } from "../server/core/ui-visual-diff";
 import {
@@ -53,7 +56,7 @@ import {
   rewriteHtmlAssetUrls,
   runSnapshotSandbox,
 } from "../server/core/ui-snapshot-sandbox";
-import { Redactor } from "../server/core/util";
+import { Mutex, Redactor } from "../server/core/util";
 import { agentPhases, phaseIndex } from "../web/src/agent-phases.js";
 import { expandPhaseRuns, filterStages } from "../web/src/stage-flow.js";
 
@@ -643,6 +646,7 @@ test("ui_polish_agent: prompt, dual evidence extraction, session-export tracker,
   assert.equal(ev.specChecks[0].passed, 12);
   assert.equal(ev.patchesApplied, 1);
   assert.equal(ev.patchesActive, 0);
+  assert.equal(evaluatePhaseVerification("ui_polish_agent", ev).verificationStatus, "unverified");
 
   // Frontend agent-phases.js & server session-export.ts both index ui_polish_agent
   const parentRows = [
@@ -1220,4 +1224,121 @@ test("ui_snapshot_sandbox: uses 'open' op, passes timeoutMs=15000, and replaces 
     await manager.close();
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("UI polish requires live post-edit, post-rollback evidence and successful assertions", () => {
+  const tool = (name: string, value: unknown) => ({ role: "tool" as const, name, text: JSON.stringify(value) });
+  const verify = (...rows: ReturnType<typeof tool>[]) =>
+    evaluatePhaseVerification("ui_polish_agent", extractPhaseEvidence("ui_polish_agent", rows).evidence);
+  const live = tool("ui_capture_element", { url: "/cap.png", pageUrl: "https://dev.example.com" });
+  const sandbox = tool("ui_capture_element", { url: "/cap.png", pageUrl: "http://127.0.0.1/s/sb-123/token/index.html" });
+  const edit = tool("edit", { path: "panel.css" });
+  const patch = tool("ui_style_patch", { op: "apply", activeCount: 1 });
+  const clear = tool("ui_style_patch", { op: "clear", activeCount: 0, ok: true });
+  const failedClear = tool("ui_style_patch", { op: "clear", activeCount: 1, ok: false });
+  const diff = tool("ui_visual_diff", { outputs: { diff: { url: "/diff.png" } } });
+  const spec = (property: string, status: string) => tool("ui_spec_check", {
+    mode: "assert",
+    summary: { passed: Number(status === "PASS"), missing: Number(status === "MISSING"), total: 1 },
+    assertions: [{ selector: ".panel", property, status }],
+  });
+  const pass = spec("width", "PASS");
+  for (const row of [sandbox, tool("browser_view", { url: "https://dev.example.com" }),
+    tool("ui_snapshot_sandbox", { snapshotId: "sb-1", url: "/s/sb-1/" }),
+    tool("ui_spec_check", { mode: "preflight", summary: { passed: 1, total: 1 } }),
+    tool("ui_spec_check", { mode: "assert", summary: { passed: 0, total: 0 } })]) {
+    assert.equal(verify(row).verificationStatus, "unverified");
+  }
+  assert.deepEqual(verify(live, edit, diff).unmetChecks, ["ui_visual_recheck"]);
+  assert.deepEqual(verify(patch, live, failedClear, live).unmetChecks, ["ui_patches_active"]);
+  assert.deepEqual(verify(patch, live, clear, sandbox, diff).unmetChecks, ["ui_visual_recheck"]);
+  assert.equal(verify(patch, live, clear, live).verificationStatus, "verified");
+  assert.equal(verify(edit, tool("ui_inspect_styles", { found: true })).verificationStatus, "verified");
+  for (const status of ["FAIL", "BLOCKED_BY_INLINE_STYLE", "MISSING"]) {
+    const fail = spec("width", status);
+    assert.deepEqual(verify(...Array(25).fill(pass), fail, live, spec("height", "PASS")).unmetChecks, ["ui_spec_unresolved"]);
+    assert.equal(verify(fail, patch, pass, clear, live).verificationStatus, "unverified");
+    assert.equal(verify(fail, patch, pass, clear, pass).verificationStatus, "verified");
+  }
+});
+
+test("UI style rollback keeps failed handles and uncertain CDP writes never double inject", async () => {
+  const registry = new UiPatchRegistry();
+  const signal = new AbortController().signal;
+  const log: string[] = [];
+  let fail = true;
+  const chrome: any = {
+    cdp: async (_tag: string, method: string) => {
+      log.push(method);
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "f" } } };
+      if (method === "CSS.createStyleSheet") return { styleSheetId: "sheet" };
+      if (method === "CSS.setStyleSheetText" && fail) throw Error("response timeout");
+      return {};
+    },
+  };
+  await assert.rejects(registry.apply({ sessionId: "s", chrome, tabTag: "A", patchId: "p", css: "a{}", signal }), /timeout/);
+  assert.equal(registry.activeCount("s"), 1);
+  const clear = () => runStylePatch(registry, chrome, { id: "s" } as any, { op: "clear" }, {} as any, signal);
+  assert.deepEqual(await clear(), { op: "clear", ok: false, failed: ["A:p"], cleared: [], activeCount: 1 });
+  fail = false;
+  assert.deepEqual(await clear(), { op: "clear", ok: true, failed: [], cleared: ["A:p"], activeCount: 0 });
+  assert.ok(!log.includes("Runtime.evaluate"));
+});
+
+test("cancelled tab waiters yield immediately without overtaking manual control or claiming a stale tab", async () => {
+  const gate = new Mutex();
+  const control = new AbortController();
+  let claimed = false;
+  const chrome: any = { tabGate: () => gate, claimTab: async () => { claimed = true; },
+    bridge: { request: async () => ({ tabs: [{ tag: "B", active: true }] }) } };
+  let release!: () => void;
+  const held = gate.run(() => new Promise<void>(resolve => { release = resolve; }));
+  const queued = withUiTab(chrome, "A", control.signal, async () => assert.fail("stale turn executed"));
+  const next = gate.run(async () => { claimed = true; });
+  control.abort(Error("new instructions"));
+  await assert.rejects(queued, /new instructions/);
+  await assert.rejects(resolveUiTab(chrome, "s", "A", new AbortController().signal), /标签页/);
+  assert.equal(claimed, false);
+  release();
+  await Promise.all([held, next]);
+  assert.equal(claimed, true);
+});
+
+test("offline snapshot fetches CSS once, preserves cascade order, bounds assets and stops dequeuing on abort", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-snapshot-queue-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const payload: any = {
+    url: "https://example.com/", title: "Test", bodyHtml: "<main></main>", viewport: { width: 100, height: 100, dpr: 1 },
+    sheets: ["a", "b", "a"].map(name => ({ kind: "external", href: "https://example.com/" + name })),
+  };
+  let active = 0, peak = 0;
+  const urls: string[] = [];
+  await materializeSnapshotBundle(dir, payload, { fetcher: async url => {
+    urls.push(url);
+    peak = Math.max(peak, ++active);
+    if (url.endsWith("a")) await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return new Response("." + url.at(-1) + "{}");
+  } });
+  assert.equal(peak, 2);
+  assert.equal(urls.length, 2);
+  assert.match(await readFile(join(dir, "styles.css"), "utf8"), /[.]a\{\}.*[.]b\{\}.*[.]a\{\}/s);
+  const assets = { ...payload, sheets: [], assetUrls: Array.from({ length: 12 }, (_, i) => payload.url + i + ".png") };
+  const buf = new Uint8Array(5 << 20);
+  const { stats } = await materializeSnapshotBundle(dir, assets, { fetcher: async () => new Response(buf) });
+  assert.equal(stats.assetsInlined, 6);
+  const controller = new AbortController();
+  let count = 0;
+  await assert.rejects(materializeSnapshotBundle(join(dir, "cancel"), assets, {
+    signal: controller.signal, fetcher: async () => {
+      count++;
+      controller.abort(Error("cancel snapshot"));
+      return new Response("unused");
+    },
+  }), /cancel snapshot/);
+  assert.equal(count, 1);
+  await assert.rejects(readFile(join(dir, "cancel", "index.html")), /ENOENT/);
+  const manager = new UiSnapshotManager();
+  await Promise.all([manager.ensureLoopbackServer(), manager.close()]);
+  await assert.rejects(manager.ensureLoopbackServer(), /closed/);
 });

@@ -124,7 +124,7 @@ test("deleting a root clears a selected descendant Stage and invalidates pending
     current: { value: { id: "leaf", stageSource: "stage" } },
     sessions: { value: [{ id: "root" }, { id: "stage", stageSource: "root" }] },
     messages: { value: ["deleted transcript"] }, folds: { value: ["fold"] },
-    contextBudget: { value: {} }, fireState: { value: {} }, live: { value: "stale" }, thinking: { value: "stale" },
+    contextBudget: { value: {} }, live: { value: "stale" }, thinking: { value: "stale" },
     activeTools: { value: ["stale"] }, draft: { value: "stale" }, attachments: { value: ["stale"] },
     drafts: new Map([["leaf", { text: "private draft" }], ["root", { text: "root draft" }]]),
     restoreDraft: () => { state.draft.value = ""; state.attachments.value = []; },

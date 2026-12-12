@@ -252,12 +252,30 @@ export async function workspaceFile(
 }
 export class Mutex {
   private tail = Promise.resolve();
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     let release!: () => void;
     const previous = this.tail;
     this.tail = new Promise<void>((yes) => (release = yes));
-    await previous;
+    if (signal) {
+      let abort!: () => void;
+      try {
+        await Promise.race([previous, new Promise<never>((_, reject) => {
+          abort = () => reject(signal.reason);
+          signal.addEventListener("abort", abort, { once: true });
+        })]);
+      } catch (error) {
+        // An abandoned waiter must not let the next caller bypass the current holder.
+        void previous.then(release);
+        throw error;
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    } else {
+      await previous;
+    }
     try {
+      signal?.throwIfAborted();
       return await fn();
     } finally {
       release();

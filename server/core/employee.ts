@@ -29,7 +29,7 @@ import { extractGitAuditEvidence, type GitAuditEvidence } from "./agent-phase";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
-import { loadRows, baseRecord, saveRows } from "./employee-rows";
+import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
 import { assertNameFree } from "./names";
 import {
@@ -45,6 +45,7 @@ import {
   isCloudContainerRoot,
 } from "./cloud";
 import { sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
+import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 import {
   ASSIST_KINDS,
   ASSIST_SETTINGS_ROUTES,
@@ -366,6 +367,17 @@ export type TickOptions = {
   maxClaim?: number;
   updateContention?: boolean;
 };
+type SchedulerProbe = {
+  sleeping: boolean;
+  ownerId: string;
+  hasTasks: boolean;
+  hasMaintenance: boolean;
+  hasPhase1: boolean;
+  hasPhase2: boolean;
+  hasDeferredQuantum: boolean;
+  nextWakeAt: number;
+  desk?: Presence;
+};
 export type TickResult = {
   claimed: number;
   hasPhase1: boolean;
@@ -376,6 +388,12 @@ export type TickResult = {
   globalContended: boolean;
   localContended: boolean;
 };
+const EMPTY_TICK: TickResult = {
+  claimed: 0, hasPhase1: false, hasPhase2: false, hasDeferredQuantum: false, hasMoreRunnable: false,
+  nextWakeAt: Infinity, globalContended: false, localContended: false,
+};
+// Limit foreground preference to one default time slice. This affects ordering, never a task's due time.
+const FOREGROUND_PREFERENCE_MS = 45_000;
 const FAULT_RECOVERY_LIMIT = 3;
 const FAULT_RECOVERY_WINDOW_MS = 30 * 60000;
 const RESTART_RECOVERY_LIMIT = 3;
@@ -556,6 +574,7 @@ const LEGACY_ROOT_NAME = "默认牛马";
 
 export const ended = (status: string) =>
   ["done", "failed", "stopped", "cancelled", "sealed"].includes(status);
+const needsUser = (status: string) => status === "waiting" || status === "approval";
 export const isScheduleTemplate = (
   t?: Pick<Task, "schedule" | "scheduleTemplateId"> | null,
 ): boolean => Boolean(t?.schedule?.repeat && !t?.scheduleTemplateId);
@@ -1266,6 +1285,30 @@ function findPhaseAuditContradictions(
   }
   return out;
 }
+/** The chat receipt must be useful on its own, including when a model supplied only a generic status. */
+export function deliveryNotice(task: Partial<Task>) {
+  const partial = task.deliveryQuality === "partial" || !!task.caveats?.length;
+  const summary = task.summary?.trim() || "";
+  const full = !summary || isDeliveryStatusOnly(summary)
+    ? task.deliverable?.trim() || task.completion?.trim() || task.result?.trim() || summary
+    : summary;
+  const limit = (text: string, n: number) => {
+    if (text.length <= n) return text;
+    const chars = Array.from(text.slice(0, n * 2 + 2));
+    return chars.length > n ? chars.slice(0, n).join("").trimEnd() + "…" : text;
+  };
+  const first = task.caveats?.[0];
+  const headline = (full || "").split("\n[注意事项 / 未验证项]")[0].trim();
+  const note = partial && first && !headline.slice(0, 240).includes(first)
+    ? limit(first, 120) + (task.caveats!.length > 1 ? `（共 ${task.caveats!.length} 项）` : "")
+    : "";
+  const body = limit(headline || task.preview?.title || task.deliverableFiles?.[0]?.name || "详情见任务。", note ? 240 : 400);
+  return {
+    heading: partial ? "部分交付" : "已交付",
+    body: [body, note, task.deliverable?.trim() ? "完整交付物见任务详情。" : ""].filter(Boolean).join("\n\n"),
+  };
+}
+
 function validateCaveatsArg(raw: unknown): { ok: boolean; caveats?: string[]; error?: string } {
   if (raw === undefined) return { ok: true };
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > 12) {
@@ -1276,7 +1319,7 @@ function validateCaveatsArg(raw: unknown): { ok: boolean; caveats?: string[]; er
     if (typeof item !== "string" || !item.trim() || [...item.trim()].length > 240) {
       return { ok: false, error: "caveats 每条须为 1–240 字的非空字符串。" };
     }
-    out.push(item.trim());
+    if (!out.includes(item.trim())) out.push(item.trim());
   }
   return { ok: true, caveats: out };
 }
@@ -1640,9 +1683,9 @@ export class Employee {
   private localContendedEmployees = new Set<string>();
   private contentionListeners = new Set<{ fn: () => void; employeeId?: string }>();
   private inFlightRuns = new Set<Promise<void>>();
-  private phase1Cursor = 0;
-  private tenantCursor = 0;
-  private employeeCursors = new Map<string, number>();
+  private schedulerFailures = 0;
+  private lastOwner = "";
+  private lastEmployee = new Map<string, string>();
   members = new Map<string, Employee>();
   membersLoaded = false;
   /** In-flight first-employee creation per owner, so two page loads cannot create two. */
@@ -1665,6 +1708,8 @@ export class Employee {
   timer?: ReturnType<typeof setTimeout>;
   private sleepTimer?: ReturnType<typeof setTimeout>;
   private sleepReconcileChain: Promise<void> = Promise.resolve();
+  private sleepTimerAt = Infinity;
+  private sleepRetryAt = Infinity;
   closed = false;
   takeovers = new Map<string, { until: number; accepted: boolean }>();
   lastActivity = Date.now();
@@ -2166,13 +2211,15 @@ export class Employee {
       const base = baseRecord(s);
       if (this.employeeId === "default") await this.store.put("employee", base);
       else await this.store.save("employee", this.employeeId, base);
-      const { moved, removed } = await saveRows(this.store, this.employeeId, s, (task) => !ended(task.status));
-      const finished = moved.filter((task) => taskTabsFinished(task.status));
-      if (finished.length) this.store.afterCommit(() => { for (const task of finished) this.runtime.taskFinished?.(task.id); });
-      // Task cards in a group refresh when a task changes status or is removed.
-      const groups = new Set([...moved, ...removed].map((task) => task.group?.groupId).filter(Boolean) as string[]);
-      if (groups.size) this.store.afterCommit(() => { for (const id of groups) this.runtime.groups?.changed(id); });
+      await this.saveTaskRows(s);
     });
+  }
+  private async saveTaskRows(s: EmployeeProfile) {
+    const { moved, removed } = await saveRows(this.store, this.employeeId, s, (task) => !ended(task.status));
+    const finished = moved.filter((task) => taskTabsFinished(task.status));
+    if (finished.length) this.store.afterCommit(() => { for (const task of finished) this.runtime.taskFinished?.(task.id); });
+    const groups = new Set([...moved, ...removed].map((task) => task.group?.groupId).filter(Boolean) as string[]);
+    if (groups.size) this.store.afterCommit(() => { for (const id of groups) this.runtime.groups?.changed(id); });
   }
   /**
    * A task notice (tellUser progress, delivery, question) goes where the task came from: the group chat for a task
@@ -2211,23 +2258,18 @@ export class Employee {
     // The scheduler never runs inside the transaction of whoever woke it.
     root.timer = outsideTransaction(() => setTimeout(() => {
       root.wakeAt = Infinity;
-      void root.drain().catch((error) => {
-        root.runtime.emit("employee_error", { employeeId: root.employeeId, message: String(error?.message || error) });
-        root.wake(Date.now() + 60000);
-      });
+      void root.drain().catch(error => root.retryScheduler(error));
     }, Math.max(0, Math.min(at - Date.now(), 2147483647))));
     root.timer.unref?.();
   }
-  private async probeRunnableState(now: number): Promise<{
-    sleeping: boolean;
-    ownerId: string;
-    hasTasks: boolean;
-    hasMaintenance: boolean;
-    hasPhase1: boolean;
-    hasPhase2: boolean;
-    hasDeferredQuantum: boolean;
-    nextWakeAt: number;
-  }> {
+  private retryScheduler(error: unknown) {
+    const root = this.root || this;
+    if (this.closed || root.closed || this.deleting || this.deleted || this.isDraining()) return;
+    const delay = Math.min(60_000, 1000 * 2 ** Math.min(this.schedulerFailures++, 6));
+    root.wake(Date.now() + delay);
+    this.runtime.emit("employee_error", { employeeId: this.employeeId, message: error instanceof Error ? error.message : String(error) });
+  }
+  private async probeRunnableState(now: number): Promise<SchedulerProbe> {
     const profile = await this.profile();
     const ownerId = profile.ownerId || this.employeeId;
     if (profile.sleeping || this.closed || this.deleting || this.deleted || this.resetting || this.isDraining()) {
@@ -2238,6 +2280,7 @@ export class Employee {
       return { sleeping: false, ownerId, hasTasks: false, hasMaintenance: false, hasPhase1: false, hasPhase2: false, hasDeferredQuantum: false, nextWakeAt: Infinity };
     }
     const root = this.root || this;
+    let desk: Presence | undefined;
     let hasMaintenance = false;
     let hasPhase1 = false;
     let hasPhase2 = false;
@@ -2255,13 +2298,14 @@ export class Employee {
     for (const task of probeTasks) {
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
-      if (!ended(task.status) && marker && !marker.ready) {
-        if (marker.session === session && live?.token === marker.token && live.ready) {
-          hasMaintenance = true;
-          hasPhase1 = true;
-        } else if (!this.busy.has(task.id) && (!live || live.token !== marker.token || marker.session !== session)) {
-          hasMaintenance = true;
-        }
+      if (marker && needsUser(task.status)) {
+        hasMaintenance = true;
+        continue;
+      }
+      const matching = marker && marker.session === session && live?.token === marker.token;
+      const liveReady = matching && live?.ready;
+      if (!ended(task.status) && marker && !marker.ready && (liveReady || (!this.busy.has(task.id) && !matching))) {
+        hasMaintenance = true;
       }
       if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
         hasMaintenance = true;
@@ -2282,6 +2326,8 @@ export class Employee {
           }
           continue;
         }
+        const waitClient = task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined;
+        if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
         if (hasQueuedFire || (due > 0 && due <= now)) {
           hasPhase2 = true;
         } else if (due > now) {
@@ -2300,7 +2346,7 @@ export class Employee {
         }
       }
       const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
-      if (this.busy.has(task.id) || !canStart || (task.backgroundWait && !task.backgroundWait.ready)) continue;
+      if (this.busy.has(task.id) || !canStart || (marker && !marker.ready && !liveReady)) continue;
       if (task.waitYieldToNextCycle && task.scheduleTemplateId) {
         const parentTpl = templatesById.get(task.scheduleTemplateId);
         const parentReady = Boolean(
@@ -2326,8 +2372,22 @@ export class Employee {
         if ([...this.busy.values()].some((v) => v.computer)) continue;
         if (this.locked) { nextWakeAt = Math.min(nextWakeAt, now + 2000); continue; }
         if ((profile.desktopAskAfter || 0) > now) { nextWakeAt = Math.min(nextWakeAt, profile.desktopAskAfter); continue; }
+        const takeover = this.takeovers.get(task.id);
+        if (takeover && !takeover.accepted && takeover.until > now) {
+          nextWakeAt = Math.min(nextWakeAt, takeover.until);
+          continue;
+        }
+        if (!desk) {
+          desk = this.runtime.isolated
+            ? { available: true, locked: false, idleMs: Infinity, source: "isolated-chromium", sampledAt: now } as Presence
+            : await (this.runtime.presence?.() || systemPresence());
+          const before = this.nativePresence;
+          this.nativePresence = desk;
+          if (before?.locked !== desk.locked || before?.available !== desk.available) await this.emitChanged();
+        }
+        if (!desk.available || desk.locked) { nextWakeAt = Math.min(nextWakeAt, now + 2000); continue; }
       }
-      if (task.backgroundWait?.ready || (task.quantumYield && !task.quantumYield.deferOnce)) {
+      if (marker?.ready || liveReady) {
         hasPhase1 = true;
       } else if (task.quantumYield?.deferOnce) {
         hasDeferredQuantum = true;
@@ -2335,11 +2395,11 @@ export class Employee {
         hasPhase2 = true;
       }
     }
-    return { sleeping: false, ownerId, hasTasks: true, hasMaintenance, hasPhase1, hasPhase2, hasDeferredQuantum, nextWakeAt };
+    return { sleeping: false, ownerId, hasTasks: true, hasMaintenance, hasPhase1, hasPhase2, hasDeferredQuantum, nextWakeAt, desk };
   }
   private async promoteDeferredQuantum() {
     await this.store.transaction(async () => {
-      const s = await this.state();
+      const s = await loadTaskRows(this.store, this.employeeId, await this.profile(), "tick") as EmployeeState;
       if (this.deleting || this.deleted || this.resetting || s.sleeping) return;
       let changed = false;
       for (const t of s.tasks) {
@@ -2348,7 +2408,7 @@ export class Employee {
           changed = true;
         }
       }
-      if (changed) await this.save(s);
+      if (changed) await this.saveTaskRows(s);
     });
   }
   async drain() {
@@ -2363,44 +2423,40 @@ export class Employee {
       this.priority.clear();
       const now = Date.now();
       const limits = schedulerLimits(await (this.runtime.systemConfig ? this.runtime.systemConfig() : this.runtime.config()));
-      const tickSafe = async (employee: Employee, opts: TickOptions): Promise<TickResult | undefined> => {
-        if (this.closed || this.isDraining() || this.isBudgetPaused()) return undefined;
-        try { return await employee.tick(now, opts); }
-        catch (e: any) {
-          employee.runtime.emit("employee_error", { employeeId: employee.employeeId, message: e.message });
-          this.wake(Date.now() + 60000);
-          return undefined;
+      type Entry = SchedulerProbe & { employee: Employee };
+      const failed = new Set<Employee>();
+      const fail = (employee: Employee, error: unknown) => {
+        failed.add(employee);
+        employee.clearSlotContention();
+        employee.retryScheduler(error);
+      };
+      const tickSafe = async (entry: Entry, mode: TickMode): Promise<TickResult | undefined> => {
+        if (this.closed || this.isDraining() || this.isBudgetPaused() || failed.has(entry.employee)) return;
+        try {
+          const res = await entry.employee.tickFromProbe(now, {
+            mode, maxClaim: mode === "maintenance" ? 0 : 1, updateContention: false,
+          }, entry, limits);
+          entry.hasMaintenance = false;
+          entry.hasPhase1 = res.hasPhase1;
+          entry.hasPhase2 = res.hasPhase2;
+          entry.hasDeferredQuantum = res.hasDeferredQuantum;
+          entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
+          return res;
+        } catch (error) {
+          entry.hasMaintenance = entry.hasPhase1 = entry.hasPhase2 = entry.hasDeferredQuantum = false;
+          fail(entry.employee, error);
         }
       };
-
-      type Entry = {
-        employee: Employee;
-        ownerId: string;
-        sleeping: boolean;
-        hasTasks: boolean;
-        hasMaintenance: boolean;
-        hasPhase1: boolean;
-        hasPhase2: boolean;
-        hasDeferredQuantum: boolean;
-        nextWakeAt: number;
-      };
-
-      const entries: Entry[] = await Promise.all(
-        employees.map(async (employee) => {
-          const probe = await employee.probeRunnableState(now).catch(() => ({
-            sleeping: true,
-            ownerId: employee.employeeId,
-            hasTasks: false,
-            hasMaintenance: false,
-            hasPhase1: false,
-            hasPhase2: false,
-            hasDeferredQuantum: false,
-            nextWakeAt: Infinity,
-          }));
-          if (probe.sleeping || !probe.hasTasks) employee.setSlotContention(false, false);
+      const probes = await Promise.all(employees.map(async (employee): Promise<Entry | undefined> => {
+        try {
+          const probe = await employee.probeRunnableState(now);
+          if (probe.sleeping || !probe.hasTasks) employee.clearSlotContention();
           return { employee, ...probe };
-        }),
-      );
+        } catch (error) {
+          fail(employee, error);
+        }
+      }));
+      const entries = probes.filter((entry): entry is Entry => !!entry);
       if (this.closed) return;
 
       const activeEntries = entries.filter((e) => !e.sleeping && e.hasTasks);
@@ -2420,156 +2476,81 @@ export class Employee {
       // Step 0: Maintenance pass (commit live.ready suspensions, self-heal zombie backgroundWait, recover orphans).
       for (const entry of activeEntries) {
         if (!entry.hasMaintenance || this.closed) continue;
-        const res = await tickSafe(entry.employee, { mode: "maintenance", maxClaim: 0, updateContention: false });
-        if (res) {
-          entry.hasPhase1 = res.hasPhase1;
-          entry.hasPhase2 = res.hasPhase2;
-          entry.hasDeferredQuantum = res.hasDeferredQuantum;
-          entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
-        } else {
-          const refreshed = await entry.employee.probeRunnableState(now).catch(() => undefined);
-          if (refreshed) Object.assign(entry, refreshed);
-        }
+        await tickSafe(entry, "maintenance");
       }
       if (this.closed) return;
 
-      let dispatchedAny = false;
-
-      const dispatchPhase1 = async () => {
-        while (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
-          const phase1Entries = activeEntries.filter((e) => e.hasPhase1 && e.employee.busy.size < limits.perEmployee);
-          if (!phase1Entries.length) break;
-          const start = this.phase1Cursor % phase1Entries.length;
-          let roundClaimed = 0;
-          for (let offset = 0; offset < phase1Entries.length && limits.global - this.busyTotal() > 0; offset++) {
-            const idx = (start + offset) % phase1Entries.length;
-            const entry = phase1Entries[idx];
-            if (!entry.hasPhase1 || entry.employee.busy.size >= limits.perEmployee) continue;
-            const res = await tickSafe(entry.employee, { mode: "phase1", maxClaim: 1, updateContention: false });
-            if (res) {
-              entry.hasPhase1 = res.hasPhase1;
-              entry.hasPhase2 = res.hasPhase2;
-              entry.hasDeferredQuantum = res.hasDeferredQuantum;
-              entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
-              if (res.claimed > 0) {
-                roundClaimed += res.claimed;
-                dispatchedAny = true;
-                this.phase1Cursor = (idx + 1) % phase1Entries.length;
-              }
-            }
-          }
-          if (roundClaimed === 0) break;
-        }
-      };
-
-      // Phase 1: Prioritize ready continuations (backgroundWait.ready / promoted quantumYield / live ready suspensions).
-      await dispatchPhase1();
-      if (this.closed) return;
-
-      // Phase 2A: Fair round-robin across tenants (ownerId) and across employees within each tenant,
-      // with elastic per-tenant cap under multi-tenant contention.
-      const runPhase2 = async (enforceTenantCap: boolean) => {
-        while (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
-          const runnableByOwner = new Map<string, Entry[]>();
-          for (const entry of activeEntries) {
-            if (!entry.hasPhase2 || entry.employee.busy.size >= limits.perEmployee) continue;
-            const list = runnableByOwner.get(entry.ownerId) || [];
-            list.push(entry);
-            runnableByOwner.set(entry.ownerId, list);
-          }
-          const tenantIds = [...runnableByOwner.keys()];
-          if (!tenantIds.length) break;
-          const cap = enforceTenantCap && tenantIds.length > 1 && limits.global > 1
-            ? Math.max(1, Math.floor(limits.global * 0.6))
-            : limits.global;
-          const tStart = this.tenantCursor % tenantIds.length;
-          let roundClaimed = 0;
-          for (let tOffset = 0; tOffset < tenantIds.length && limits.global - this.busyTotal() > 0; tOffset++) {
-            const tIdx = (tStart + tOffset) % tenantIds.length;
-            const ownerId = tenantIds[tIdx];
-            if (tenantBusy(ownerId) >= cap) continue;
-            const group = runnableByOwner.get(ownerId)!;
-            const eStart = (this.employeeCursors.get(ownerId) || 0) % group.length;
-            for (let eOffset = 0; eOffset < group.length; eOffset++) {
-              const eIdx = (eStart + eOffset) % group.length;
-              const entry = group[eIdx];
-              if (!entry.hasPhase2 || entry.employee.busy.size >= limits.perEmployee) continue;
-              const res = await tickSafe(entry.employee, { mode: "phase2", maxClaim: 1, updateContention: false });
-              if (res) {
-                entry.hasPhase1 = res.hasPhase1;
-                entry.hasPhase2 = res.hasPhase2;
-                entry.hasDeferredQuantum = res.hasDeferredQuantum;
-                entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
-                if (res.claimed > 0) {
-                  roundClaimed += res.claimed;
-                  dispatchedAny = true;
-                  this.employeeCursors.set(ownerId, (eIdx + 1) % group.length);
-                  this.tenantCursor = (tIdx + 1) % tenantIds.length;
-                  break; // One claim per tenant per round for strict multi-tenant round-robin.
-                }
-              }
-            }
-          }
-          if (roundClaimed === 0) break;
-        }
-      };
-
-      await runPhase2(true);
-      // Phase 2B: Elastic borrowing — when global slots are still idle after capped pass, allow borrowing up to globalSlots.
-      if (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
-        await runPhase2(false);
+      // Anchor rotation to identities in the whole roster. An index in a filtered
+      // queue skips the next owner/employee whenever the previous one yields.
+      const owners = [...allByOwner.keys()];
+      for (const owner of this.lastEmployee.keys()) {
+        if (!allByOwner.has(owner)) this.lastEmployee.delete(owner);
       }
-      if (this.closed || this.isDraining()) return;
-
-      // Phase 2C: Promote deferred-once quantum-yield tasks once another contender took a slot
-      // (and dispatch immediately if global slots are still idle!), or fall back while slots remain.
-      const deferredQuantumEntries = activeEntries.filter((e) => e.hasDeferredQuantum);
-      if (deferredQuantumEntries.length) {
-        if (dispatchedAny) {
-          for (const entry of deferredQuantumEntries) {
-            await entry.employee.promoteDeferredQuantum().catch(() => {});
-            entry.hasDeferredQuantum = false;
-            entry.hasPhase1 = true;
-          }
-          if (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
-            await dispatchPhase1();
-          }
-        } else if (limits.global - this.busyTotal() > 0) {
-          while (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
-            const fallbackEntries = activeEntries.filter((e) => e.hasDeferredQuantum && e.employee.busy.size < limits.perEmployee);
-            if (!fallbackEntries.length) break;
-            let roundClaimed = 0;
-            for (const entry of fallbackEntries) {
-              if (limits.global - this.busyTotal() <= 0 || this.closed || this.isDraining()) break;
-              const res = await tickSafe(entry.employee, { mode: "quantum_fallback", maxClaim: 1, updateContention: false });
-              if (res) {
-                entry.hasPhase1 = res.hasPhase1;
-                entry.hasPhase2 = res.hasPhase2;
-                entry.hasDeferredQuantum = res.hasDeferredQuantum;
-                entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
-                if (res.claimed > 0) roundClaimed += res.claimed;
-              }
+      const dispatch = async (mode: "phase1" | "phase2" | "quantum_fallback", capped = false) => {
+        const ready = (e: Entry) => !failed.has(e.employee) && e.employee.busy.size < limits.perEmployee &&
+          (mode === "phase1" ? e.hasPhase1 : mode === "phase2" ? e.hasPhase2 : e.hasDeferredQuantum);
+        let dispatched = false;
+        while (this.busyTotal() < limits.global && !this.closed && !this.isDraining() && !this.isBudgetPaused()) {
+          const eligible = new Set(activeEntries.filter(ready).map(e => e.ownerId));
+          if (!eligible.size) break;
+          const cap = capped && eligible.size > 1 ? Math.max(1, Math.floor(limits.global * 0.6)) : limits.global;
+          const start = owners.indexOf(this.lastOwner) + 1;
+          let claimed = false;
+          for (let i = 0; i < owners.length; i++) {
+            const owner = owners[(start + i) % owners.length];
+            if (!eligible.has(owner) || tenantBusy(owner) >= cap) continue;
+            if (this.busyTotal() >= limits.global || this.closed || this.isDraining() || this.isBudgetPaused()) break;
+            const group = allByOwner.get(owner)!;
+            const last = this.lastEmployee.get(owner);
+            const first = group.findIndex(e => e.employee.employeeId === last) + 1;
+            for (let j = 0; j < group.length; j++) {
+              const entry = group[(first + j) % group.length];
+              if (!ready(entry)) continue;
+              const result = await tickSafe(entry, mode);
+              if (!result?.claimed) continue;
+              this.lastEmployee.set(owner, entry.employee.employeeId);
+              this.lastOwner = owner;
+              claimed = dispatched = true;
+              break; // One claim per owner per round.
             }
-            if (roundClaimed === 0) break;
           }
+          if (!claimed) break;
         }
+        return dispatched;
+      };
+
+      // Ready receipts (including pinned writers), then ordinary tasks with
+      // elastic borrowing, then fresh yields if spare slots remain.
+      const resumed = await dispatch("phase1");
+      const started = await dispatch("phase2", true);
+      const borrowed = await dispatch("phase2");
+      if (this.closed || this.isDraining() || this.isBudgetPaused()) return;
+      if (resumed || started || borrowed) {
+        for (const entry of activeEntries) {
+          if (!entry.hasDeferredQuantum) continue;
+          try {
+            await entry.employee.promoteDeferredQuantum();
+            entry.hasPhase2 = true;
+          } catch (error) {
+            fail(entry.employee, error);
+          }
+          entry.hasDeferredQuantum = false;
+        }
+        await dispatch("phase2");
+      } else {
+        await dispatch("quantum_fallback");
       }
 
       // Final scoped contention aggregation across all active employees.
       const globalAvail = limits.global - this.busyTotal();
-      const remainingTenants = new Set<string>();
-      for (const entry of activeEntries) {
-        if (entry.hasPhase1 || entry.hasPhase2 || entry.hasDeferredQuantum) remainingTenants.add(entry.ownerId);
-      }
-      const multiTenantCap = remainingTenants.size > 1 && limits.global > 1
-        ? Math.max(1, Math.floor(limits.global * 0.6))
-        : limits.global;
+      for (const employee of employees) if (!failed.has(employee)) employee.schedulerFailures = 0;
       let earliestNext = Infinity;
       for (const entry of activeEntries) {
         if (Number.isFinite(entry.nextWakeAt)) earliestNext = Math.min(earliestNext, entry.nextWakeAt);
         const hasRunnable = entry.hasPhase1 || entry.hasPhase2 || entry.hasDeferredQuantum;
         const localAvail = limits.perEmployee - entry.employee.busy.size;
-        const gContended = hasRunnable && (globalAvail <= 0 || (remainingTenants.size > 1 && limits.global > 1 && tenantBusy(entry.ownerId) >= multiTenantCap));
+        // Releasing another employee's slot cannot help a locally capped queue.
+        const gContended = hasRunnable && localAvail > 0 && globalAvail <= 0;
         const lContended = hasRunnable && localAvail <= 0;
         entry.employee.setSlotContention(gContended, lContended);
       }
@@ -3437,10 +3418,15 @@ export class Employee {
   }
   /** Read-modify-write of the whole employee (record, tasks, runs) in one transaction. */
   async update<T>(fn: (s: EmployeeState) => T | Promise<T>): Promise<T> {
+    return this.updateState(fn);
+  }
+  private async updateState<T>(fn: (s: EmployeeState) => T | Promise<T>, settleTaskId?: string): Promise<T> {
     assert(!this.deleting, "Employee is being deleted");
     const result = await this.store.transaction(async () => {
-      const s = await this.state(),
-        value = await fn(s);
+      const s = settleTaskId
+        ? await loadRows(this.store, this.employeeId, await this.profile(), { settleTaskId }) as EmployeeState
+        : await this.state();
+      const value = await fn(s);
       await this.save(s);
       return value;
     });
@@ -3587,7 +3573,9 @@ export class Employee {
       if (!await this.store.get("employee:default-deleted", false) || this.root) await this.update(async (s) => {
             const now = Date.now();
             for (const t of s.tasks) {
-              if (t.backgroundWait && !t.backgroundWait.ready && !this.suspensions.has(t.id)) {
+              if (t.backgroundWait && needsUser(t.status)) {
+                this.clearBackgroundWait(t);
+              } else if (t.backgroundWait && !t.backgroundWait.ready && !this.suspensions.has(t.id)) {
                 delete t.backgroundWait;
                 if (!ended(t.status)) {
                   const due = t.nextCheckAt || 0;
@@ -3644,6 +3632,7 @@ export class Employee {
     this.wakeAt = Infinity;
     clearTimeout(this.sleepTimer);
     this.sleepTimer = undefined;
+    this.sleepTimerAt = this.sleepRetryAt = Infinity;
     this.clearSlotContention();
     for (const run of this.busy.values()) this.runtime.cancel(run.session);
     this.cancelSuspensions();
@@ -3653,11 +3642,14 @@ export class Employee {
     const root = this.root || this;
     clearTimeout(root.sleepTimer);
     root.sleepTimer = undefined;
+    root.sleepTimerAt = Infinity;
     if (root.closed || root.stopping || !Number.isFinite(earliestNext)) return;
     const delay = Math.max(SLEEP_TIMER_MIN_MS, Math.min(earliestNext - now, SLEEP_TIMER_MAX_MS));
+    root.sleepTimerAt = now + delay;
     root.sleepTimer = outsideTransaction(() =>
       setTimeout(() => {
         root.sleepTimer = undefined;
+        root.sleepTimerAt = Infinity;
         if (root.closed || root.stopping) return;
         void root.reconcileSleepSchedules().catch((error) => {
           root.runtime.emit("employee_error", { employeeId: root.employeeId, message: String(error?.message || error) });
@@ -3666,32 +3658,66 @@ export class Employee {
     );
     root.sleepTimer.unref?.();
   }
-  /** Scan all enabled sleep schedules and arm the root sleepTimer without mutating employee states. */
-  async armSleepTimer(now = Date.now()): Promise<number | null> {
+  /** Read-only scans and transitions share one clock. A partial scan cannot erase a pending retry. */
+  private scanSleepSchedules(now: number, reconcile: boolean) {
     const root = this.root || this;
-    if (root.closed || root.stopping) {
-      clearTimeout(root.sleepTimer);
-      root.sleepTimer = undefined;
-      return null;
-    }
-    const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
-    let earliestNext = Infinity;
-    const employees = (await root.all()).filter((e) => !e.deleting && !e.deleted && !e.resetting);
-    for (const emp of employees) {
-      let prof: EmployeeProfile;
-      try { prof = await emp.profile(); } catch { continue; }
-      if (!prof.sleepSchedule?.enabled) continue;
-      const win = evaluateSleepWindow(prof.sleepSchedule, ts);
-      if (!win.enabled) continue;
-      if (win.nextTransitionAt !== null && Number.isFinite(win.nextTransitionAt)) {
-        earliestNext = Math.min(earliestNext, win.nextTransitionAt);
+    const run = async () => {
+      const ts = Number.isFinite(now) ? now : Date.now();
+      const transitioned: Array<{ employeeId: string; sleeping: boolean; sleepSource?: SleepSource }> = [];
+      let earliestNext = Infinity;
+      if (root.stopping || (root.closed && !reconcile)) return { transitioned, nextTransitionAt: null };
+      let failed = false;
+      const report = (employeeId: string, error: unknown) => {
+        failed = true;
+        root.runtime.emit("employee_error", { employeeId, message: error instanceof Error ? error.message : String(error) });
+      };
+      const employees = await root.all().catch(error => {
+        report(root.employeeId, error);
+        return [];
+      });
+      for (const emp of employees) {
+        if (root.stopping) break;
+        if (emp.deleting || emp.deleted || emp.resetting) continue;
+        try {
+          if (reconcile) {
+            const res = await emp.reconcileOwnSleepSchedule(ts);
+            if (res.transitioned) transitioned.push({
+              employeeId: emp.employeeId, sleeping: res.sleeping,
+              ...(res.sleepSource ? { sleepSource: res.sleepSource } : {}),
+            });
+            if (res.nextTransitionAt !== null && Number.isFinite(res.nextTransitionAt)) {
+              earliestNext = Math.min(earliestNext, res.nextTransitionAt);
+            }
+          } else {
+            const prof = await emp.profile();
+            if (!prof.sleepSchedule?.enabled) continue;
+            const win = evaluateSleepWindow(prof.sleepSchedule, ts);
+            if (!win.enabled) continue;
+            if (win.nextTransitionAt !== null && Number.isFinite(win.nextTransitionAt)) {
+              earliestNext = Math.min(earliestNext, win.nextTransitionAt);
+            }
+            if (typeof prof.sleepWakeUntil === "number" && prof.sleepWakeUntil > ts) {
+              earliestNext = Math.min(earliestNext, prof.sleepWakeUntil);
+            }
+          }
+        } catch (error) {
+          if (!emp.deleting && !emp.deleted) report(emp.employeeId, error);
+        }
       }
-      if (typeof prof.sleepWakeUntil === "number" && prof.sleepWakeUntil > ts) {
-        earliestNext = Math.min(earliestNext, prof.sleepWakeUntil);
-      }
-    }
-    root.scheduleSleepTimer(earliestNext, ts);
-    return Number.isFinite(earliestNext) ? earliestNext : null;
+      if (failed) {
+        root.sleepRetryAt = Math.min(ts + 5_000, root.sleepTimerAt, root.sleepRetryAt > ts ? root.sleepRetryAt : Infinity);
+      } else if (reconcile) root.sleepRetryAt = Infinity;
+      earliestNext = Math.min(earliestNext, root.sleepRetryAt);
+      root.scheduleSleepTimer(earliestNext, ts);
+      return { transitioned, nextTransitionAt: Number.isFinite(earliestNext) ? earliestNext : null };
+    };
+    const next = root.sleepReconcileChain.then(run, run);
+    root.sleepReconcileChain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+  /** Scan all enabled sleep schedules and arm the dedicated clock without changing employee states. */
+  async armSleepTimer(now = Date.now()): Promise<number | null> {
+    return (await this.scanSleepSchedules(now, false)).nextTransitionAt;
   }
   /** Shared sleep-entry / sleep-exit side effects used by both manual settings and scheduled transitions. */
   private applySleepTransition(
@@ -3717,7 +3743,7 @@ export class Employee {
           delete t.quantumYield;
           delete t.backoffYield;
           taskIdsToRelease.push(t.id);
-          if (!ended(t.status)) {
+          if (!ended(t.status) && !needsUser(t.status)) {
             if (alreadyReady) {
               // Background result already landed in the session; queue cleanly for wake without burning restart recovery.
               t.status = "queued";
@@ -3924,43 +3950,8 @@ export class Employee {
     };
   }
   /** Reconcile all employees' configured sleep schedules at `now` and re-arm the dedicated root sleepTimer. */
-  async reconcileSleepSchedules(now = Date.now()): Promise<{
-    transitioned: Array<{ employeeId: string; sleeping: boolean; sleepSource?: SleepSource }>;
-    nextTransitionAt: number | null;
-  }> {
-    const root = this.root || this;
-    const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
-    const run = async () => {
-      const employees = (await root.all()).filter((e) => !e.deleting && !e.deleted && !e.resetting);
-      const transitioned: Array<{ employeeId: string; sleeping: boolean; sleepSource?: SleepSource }> = [];
-      let earliestNext = Infinity;
-      for (const emp of employees) {
-        try {
-          const res = await emp.reconcileOwnSleepSchedule(ts);
-          if (res.transitioned) {
-            transitioned.push({
-              employeeId: emp.employeeId,
-              sleeping: res.sleeping,
-              ...(res.sleepSource ? { sleepSource: res.sleepSource } : {}),
-            });
-          }
-          if (res.nextTransitionAt !== null && Number.isFinite(res.nextTransitionAt)) {
-            earliestNext = Math.min(earliestNext, res.nextTransitionAt);
-          }
-        } catch (error: any) {
-          if (emp.deleting || emp.deleted) continue;
-          root.runtime.emit("employee_error", { employeeId: emp.employeeId, message: String(error?.message || error) });
-        }
-      }
-      root.scheduleSleepTimer(earliestNext, ts);
-      return {
-        transitioned,
-        nextTransitionAt: Number.isFinite(earliestNext) ? earliestNext : null,
-      };
-    };
-    const next = root.sleepReconcileChain.then(run, run);
-    root.sleepReconcileChain = next.then(() => undefined, () => undefined);
-    return next;
+  async reconcileSleepSchedules(now = Date.now()) {
+    return this.scanSleepSchedules(now, true);
   }
   /** Wait for all in-flight employee.run() invocations and busy slots to settle (used by Engine.close() and admin drain). */
   async waitIdle(timeoutMs = 10_000): Promise<boolean> {
@@ -7805,7 +7796,18 @@ export class Employee {
     now = event.at || Date.now(),
     meta?: { rawIdentity?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
   ) {
-    return this.update((s) => this.applyEvent(s, event, now, meta));
+    assert(!this.deleting, "Employee is being deleted");
+    return this.store.transaction(async () => {
+      const s = await loadTaskRows(this.store, this.employeeId, await this.profile(), "all") as EmployeeState;
+      const decision = this.applyEvent(s, event, now, meta);
+      if (decision.action === "ignore") return decision;
+      await this.saveTaskRows(s);
+      this.store.afterCommit(() => {
+        void this.emitChanged();
+        if (decision.action !== "leave") this.schedule();
+      });
+      return decision;
+    });
   }
   private applyEvent(
     s: EmployeeState,
@@ -8467,211 +8469,43 @@ export class Employee {
     if (!task.supplementPending) task.answer = "";
     task.checkpoint = `用户要求按这个周期重复：${schedule.request}。下一拍 ${beijingDateTime(upcoming)}，只做这一件。`;
   }
-  async tick(now = Date.now(), opts?: TickOptions): Promise<TickResult> {
-    const emptyResult: TickResult = {
-      claimed: 0,
-      hasPhase1: false,
-      hasPhase2: false,
-      hasDeferredQuantum: false,
-      hasMoreRunnable: false,
-      nextWakeAt: Infinity,
-      globalContended: false,
-      localContended: false,
-    };
-    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting || this.isDraining() || this.isBudgetPaused()) return emptyResult;
-    const mode: TickMode = opts?.mode ?? "all";
-    const maxClaim = opts?.maxClaim ?? (mode === "maintenance" ? 0 : Infinity);
-    const updateContention = opts?.updateContention ?? true;
-    // Active/scheduled tasks-only probe: skip ended history, run history, and write transactions when idle.
-    const profile = await this.profile();
-    if (profile.sleeping) {
-      if (updateContention) this.setSlotContention(false, false);
-      return emptyResult;
+  async tick(now = Date.now(), opts: TickOptions = {}): Promise<TickResult> {
+    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting || this.isDraining() || this.isBudgetPaused()) {
+      return { ...EMPTY_TICK };
     }
-    const probeTasks = (await this.store.employeeTickTasks(this.employeeId)).map((row) => JSON.parse(row.data) as Task);
-    if (!probeTasks.length) {
-      if (updateContention) this.setSlotContention(false, false);
-      return emptyResult;
-    }
-    let desk: Presence | undefined;
-    if (
-      mode !== "maintenance" &&
-      (profile.desktopAskAfter || 0) <= now &&
-      probeTasks.some(
-        (t) =>
-          ["queued", "deferred", "recovering"].includes(t.status) &&
-          (!t.backgroundWait || t.backgroundWait.ready || this.suspensions.get(t.id)?.ready) &&
-          (t.nextCheckAt || 0) <= now &&
-          (t.side === "computer" || t.profile === "computer"),
-      )
-    ) {
-      desk = this.runtime.isolated
-        ? { available: true, locked: false, idleMs: Infinity, source: "isolated-chromium", sampledAt: now } as Presence
-        : await (this.runtime.presence?.() || systemPresence());
-      if (this.closed) return emptyResult;
-      const before = this.nativePresence;
-      this.nativePresence = desk;
-      if (
-        before?.locked !== desk.locked ||
-        before?.available !== desk.available
-      )
-        await this.emitChanged();
-    }
+    const probe = await this.probeRunnableState(now);
     const limits = schedulerLimits(await (this.runtime.systemConfig ? this.runtime.systemConfig() : this.runtime.config()));
+    return this.tickFromProbe(now, opts, probe, limits);
+  }
+  private async tickFromProbe(
+    now: number, opts: TickOptions, probe: SchedulerProbe, limits: ReturnType<typeof schedulerLimits>,
+  ): Promise<TickResult> {
     const root = this.root || this;
-    const globalAvail = limits.global - root.busyTotal();
-    const localAvail = limits.perEmployee - this.busy.size;
-    const matchesMode = (t: Task) => {
-      if (mode === "maintenance") return false;
-      const isPhase1 = !!t.backgroundWait?.ready || (!!t.quantumYield && !t.quantumYield.deferOnce);
-      const isDeferredQuantum = !!t.quantumYield?.deferOnce;
-      if (mode === "phase1") return isPhase1;
-      if (mode === "phase2") return !isPhase1 && !isDeferredQuantum;
-      if (mode === "quantum_fallback") return isDeferredQuantum;
-      return true;
-    };
-    let probeNext = Infinity,
-      probeGlobalContended = false,
-      probeLocalContended = false,
-      probeHasPhase1 = false,
-      probeHasPhase2 = false,
-      probeHasDeferredQuantum = false,
-      needsTx = false;
-    const probeActiveChildren = new Map<string, Task>();
-    const probeTemplates = new Map<string, Task>();
-    for (const task of probeTasks) {
-      if (task.scheduleTemplateId && !ended(task.status)) {
-        probeActiveChildren.set(task.scheduleTemplateId, task);
-      } else if (isScheduleTemplate(task) && !isLegacyInFlightCycle(task)) {
-        probeTemplates.set(task.id, task);
-      }
+    const updateContention = opts.updateContention ?? true;
+    if (this.closed || root.stopping || this.deleting || this.deleted || this.resetting || root.starting || this.isDraining() || this.isBudgetPaused() || probe.sleeping || !probe.hasTasks) {
+      if (updateContention) this.clearSlotContention();
+      return { ...EMPTY_TICK };
     }
-    for (const task of probeTasks) {
-      const session = task.side === "computer" ? task.computerSession : task.workSession;
-      const marker = task.backgroundWait, live = this.suspensions.get(task.id);
-      if (!ended(task.status) && marker && !marker.ready) {
-        if (marker.session === session && live?.token === marker.token && live.ready) {
-          needsTx = true;
-          probeHasPhase1 = true;
-          continue;
-        }
-        if (!this.busy.has(task.id) && (!live || live.token !== marker.token || marker.session !== session)) {
-          needsTx = true;
-          continue;
-        }
-      }
-      if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
-        needsTx = true;
-        continue;
-      }
-      if (isScheduleTemplate(task) && !isLegacyInFlightCycle(task)) {
-        if (ended(task.status)) continue;
-        const activeChild = probeActiveChildren.get(task.id);
-        const due = task.schedule?.dueAt || 0;
-        const hasQueuedFire = Boolean(task.schedule?.queuedFire);
-        if (activeChild) {
-          if (isModelDeferredChild(activeChild) && !this.busy.has(activeChild.id) && (hasQueuedFire || (due > 0 && due <= now))) {
-            needsTx = true;
-            probeHasPhase2 = true;
-          } else if (due > now) {
-            probeNext = Math.min(probeNext, due);
-          } else if (due > 0) {
-            needsTx = true;
-          }
-          continue;
-        }
-        const waitClient = task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined;
-        if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
-        if (!hasQueuedFire && due > now) {
-          probeNext = Math.min(probeNext, due);
-          continue;
-        }
-        if (!hasQueuedFire && due <= 0) continue;
-        probeHasPhase2 = true;
-        if (globalAvail <= 0) {
-          probeGlobalContended = true;
-          if (localAvail <= 0) probeLocalContended = true;
-          continue;
-        }
-        if (localAvail <= 0) {
-          probeLocalContended = true;
-          continue;
-        }
-        if (maxClaim > 0 && matchesMode(task)) needsTx = true;
-        continue;
-      }
-      const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
-      if (due && !["stopped", "cancelled", "sealed", "done"].includes(task.status)) {
-        if (due > now) probeNext = Math.min(probeNext, due);
-        else if (isLegacyInFlightCycle(task) && isModelDeferredChild(task) && !this.busy.has(task.id)) {
-          needsTx = true;
-          probeHasPhase2 = true;
-        } else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
-          needsTx = true;
-        }
-      }
-      const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
-      if (this.busy.has(task.id) || !canStart || (task.backgroundWait && !task.backgroundWait.ready)) continue;
-      if (task.waitYieldToNextCycle && task.scheduleTemplateId) {
-        const parentTpl = probeTemplates.get(task.scheduleTemplateId);
-        const parentReady = Boolean(
-          parentTpl &&
-            !ended(parentTpl.status) &&
-            (Boolean(parentTpl.schedule?.queuedFire) || ((parentTpl.schedule?.dueAt || 0) > 0 && parentTpl.schedule!.dueAt <= now)),
-        );
-        if (parentReady) continue;
-      }
-      const waitClient = (task.status === "recovering" ? task.recovery?.waitClient : undefined) || (task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined);
-      if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
-      if ((task.nextCheckAt || 0) > now) {
-        probeNext = Math.min(probeNext, task.nextCheckAt);
-        continue;
-      }
-      if (this.runtime.isRunning(session)) {
-        probeNext = Math.min(probeNext, now + 1000);
-        continue;
-      }
-      if (task.workspaceWait && workspaceBusy(root.writers, task.workspaceWait.key, task.id, !!task.workspaceWait.container)) continue;
-      const computer = task.side === "computer" || task.profile === "computer";
-      if (computer) {
-        if ([...this.busy.values()].some((v) => v.computer)) continue;
-        if (this.locked || (mode !== "maintenance" && (!desk?.available || desk.locked))) {
-          probeNext = Math.min(probeNext, now + 2000);
-          continue;
-        }
-        if (profile.desktopAskAfter > now) {
-          probeNext = Math.min(probeNext, profile.desktopAskAfter);
-          continue;
-        }
-      }
-      if (task.backgroundWait?.ready || (task.quantumYield && !task.quantumYield.deferOnce)) probeHasPhase1 = true;
-      else if (task.quantumYield?.deferOnce) probeHasDeferredQuantum = true;
-      else probeHasPhase2 = true;
-      if (globalAvail <= 0) {
-        probeGlobalContended = true;
-        if (localAvail <= 0) probeLocalContended = true;
-        continue;
-      }
-      if (localAvail <= 0) {
-        probeLocalContended = true;
-        continue;
-      }
-      if (maxClaim > 0 && matchesMode(task)) needsTx = true;
+    const mode = opts.mode ?? "all";
+    const maxClaim = opts.maxClaim ?? (mode === "maintenance" ? 0 : Infinity);
+    const { desk, hasPhase1, hasPhase2, hasDeferredQuantum, nextWakeAt } = probe;
+    const hasMoreRunnable = hasPhase1 || hasPhase2 || hasDeferredQuantum;
+    const localFull = this.busy.size >= limits.perEmployee;
+    const globalFull = root.busyTotal() >= limits.global;
+    const canClaim = maxClaim > 0 && !localFull && !globalFull && (
+      mode === "all" ? hasMoreRunnable : mode === "phase1" ? hasPhase1 :
+      mode === "phase2" ? hasPhase2 : mode === "quantum_fallback" && hasDeferredQuantum
+    );
+    if (!probe.hasMaintenance && !canClaim) {
+      const localContended = hasMoreRunnable && localFull;
+      const globalContended = hasMoreRunnable && !localFull && globalFull;
+      if (updateContention) this.setSlotContention(globalContended, localContended);
+      if (Number.isFinite(nextWakeAt)) this.wake(nextWakeAt);
+      return { claimed: 0, hasPhase1, hasPhase2, hasDeferredQuantum, hasMoreRunnable, nextWakeAt, globalContended, localContended };
     }
-    if (!needsTx) {
-      if (updateContention) this.setSlotContention(probeGlobalContended, probeLocalContended);
-      if (Number.isFinite(probeNext)) this.wake(probeNext);
-      return {
-        claimed: 0,
-        hasPhase1: probeHasPhase1,
-        hasPhase2: probeHasPhase2,
-        hasDeferredQuantum: probeHasDeferredQuantum,
-        hasMoreRunnable: probeHasPhase1 || probeHasPhase2 || probeHasDeferredQuantum,
-        nextWakeAt: probeNext,
-        globalContended: probeGlobalContended,
-        localContended: probeLocalContended,
-      };
-    }
+    const matchesMode = (t: Task) => mode === "all" || mode === (
+      t.backgroundWait?.ready ? "phase1" : t.quantumYield?.deferOnce ? "quantum_fallback" : "phase2"
+    );
     const jobs: Task[] = [];
     const cappedWaiting: string[] = [];
     let next = Infinity,
@@ -8684,11 +8518,23 @@ export class Employee {
     // One transaction: the snapshot this pass judges (orphans, due schedules, slots) is the one it saves.
     try {
       await this.store.transaction(async () => {
-        const s = await this.state();
-        if (this.deleting || this.deleted || this.resetting || s.sleeping || this.isDraining() || this.isBudgetPaused()) return;
+        let s = await loadTaskRows(this.store, this.employeeId, await this.profile(), "tick") as EmployeeState;
+        // At a cycle boundary autoSettleDeferredChild prunes old silent siblings.
+        // Only that path needs ended tasks, never the common claim/receipt path.
+        const dueTemplates = new Set(s.tasks.filter(t => isScheduleTemplate(t) &&
+          (t.schedule!.queuedFire || (t.schedule!.dueAt > 0 && t.schedule!.dueAt <= now))).map(t => t.id));
+        if (dueTemplates.size && s.tasks.some(t => t.scheduleTemplateId && dueTemplates.has(t.scheduleTemplateId) && isModelDeferredChild(t))) {
+          s = await loadTaskRows(this.store, this.employeeId, await this.profile(), "all") as EmployeeState;
+        }
+        if (this.closed || root.stopping || this.deleting || this.deleted || this.resetting || s.sleeping || this.isDraining() || this.isBudgetPaused()) return;
         for (const task of s.tasks) {
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);
+          if (marker && needsUser(task.status)) {
+            this.clearBackgroundWait(task);
+            changed = true;
+            continue;
+          }
           if (!ended(task.status) && marker && !marker.ready) {
             if (marker.session === session && live?.token === marker.token && live.ready) {
               const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
@@ -8803,17 +8649,20 @@ export class Employee {
             }
           }
         }
-        const root = this.root || this;
         let globalSlots = limits.global - root.busyTotal();
         let localSlots = limits.perEmployee - this.busy.size;
         const writers = root.writers;
-        // Phase 1 ready continuations first (0), then user tasks (1), scheduled/proactive (2), deferred-once quantum yields (3).
+        // First let another task take the slot. Then count waiting time from the
+        // yield or due time, so continuous foreground arrivals cannot starve older work.
+        const queuedAt = (t: Task) => t.quantumYield?.at ?? t.schedule?.queuedFire?.at ?? (t.nextCheckAt || t.schedule?.dueAt || t.createdAt || 0);
         const rank = (t: Task) => {
-          if (t.backgroundWait?.ready || (t.quantumYield && !t.quantumYield.deferOnce)) return 0;
+          if (t.backgroundWait?.ready) return 0;
           if (t.quantumYield?.deferOnce) return 3;
-          return t.schedule || t.scheduleTemplateId || t.proactive ? 2 : 1;
+          if (now - queuedAt(t) >= FOREGROUND_PREFERENCE_MS) return 1;
+          return t.quantumYield || t.schedule || t.scheduleTemplateId || t.proactive ? 2 : 1;
         };
-        const ordered = [...s.tasks].sort((a, b) => rank(a) - rank(b));
+        const ordered = [...s.tasks].sort((a, b) => rank(a) - rank(b) || queuedAt(a) - queuedAt(b)
+          || Number(!!a.quantumYield) - Number(!!b.quantumYield));
         let claimed = 0;
         for (const t of ordered) {
           if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
@@ -8834,8 +8683,6 @@ export class Employee {
             }
             if (globalSlots <= 0 || localSlots <= 0) {
               resHasPhase2 = true;
-              if (globalSlots <= 0) resGlobalContended = true;
-              if (localSlots <= 0) resLocalContended = true;
               continue;
             }
             const trigger = hasQueuedFire ? "queued_catchup" : "schedule";
@@ -8895,7 +8742,7 @@ export class Employee {
           if (this.runtime.isRunning(t.side === "computer" ? t.computerSession : t.workSession)) { next = Math.min(next, now + 1000); continue; }
           const computer = t.side === "computer" || t.profile === "computer";
           if (t.workspaceWait && workspaceBusy(writers, t.workspaceWait.key, t.id, !!t.workspaceWait.container)) continue;
-          const isPhase1 = !!t.backgroundWait?.ready || (!!t.quantumYield && !t.quantumYield.deferOnce);
+          const isPhase1 = !!t.backgroundWait?.ready;
           const isDeferredQuantum = !!t.quantumYield?.deferOnce;
           const recordRemaining = () => {
             if (isPhase1) resHasPhase1 = true;
@@ -8919,8 +8766,6 @@ export class Employee {
           }
           if (globalSlots <= 0 || localSlots <= 0) {
             recordRemaining();
-            if (globalSlots <= 0) resGlobalContended = true;
-            if (localSlots <= 0) resLocalContended = true;
             continue;
           }
           if (computer && desk) {
@@ -8966,8 +8811,8 @@ export class Employee {
           const resumingQuantum = !!t.quantumYield;
           const resumingBackoff = !!t.backoffYield;
           if (prevBgToken) {
-            // Atomically transfer pinned workspace lock to the resumed turn before clearing parkedForToken.
-            this.unpinParkedWorkspace(t.id, prevBgToken, true);
+            // A rolled-back claim must leave its background writer pinned.
+            this.store.afterCommit(() => this.unpinParkedWorkspace(t.id, prevBgToken, true));
           }
           t.queueReason = "";
           t.status = "running";
@@ -9014,7 +8859,7 @@ export class Employee {
           jobs.push(Object.keys(jobMeta).length ? Object.assign(clone(t), jobMeta) : clone(t));
           changed = true;
         }
-        if (changed) await this.save(s);
+        if (changed) await this.saveTaskRows(s);
         if (autoSettledCleanup.length) {
           this.store.afterCommit(() => {
             for (const item of autoSettledCleanup) {
@@ -9027,6 +8872,9 @@ export class Employee {
             }
           });
         }
+        const remaining = resHasPhase1 || resHasPhase2 || resHasDeferredQuantum;
+        resLocalContended = remaining && localSlots <= 0;
+        resGlobalContended = remaining && localSlots > 0 && globalSlots <= 0;
         if (updateContention) this.store.afterCommit(() => this.setSlotContention(resGlobalContended, resLocalContended));
       });
     } catch (error) {
@@ -9034,18 +8882,18 @@ export class Employee {
       for (const job of jobs) { this.busy.delete(job.id); this.releaseWorkspace(job.id); }
       throw error;
     }
-    if (changed) await this.emitChanged();
-    if (cappedWaiting.length) await this.notifyRecoveryLimit(cappedWaiting);
     if (Number.isFinite(next)) this.wake(next);
     for (const job of jobs) {
       const p = this.run(job).catch((error) => {
         this.busy.delete(job.id);
-        this.runtime.emit("employee_error", { employeeId: this.employeeId, message: String(error?.message || error) });
-        this.wake(Date.now() + 60000);
+        this.retryScheduler(error);
       });
       root.inFlightRuns.add(p);
       void p.finally(() => { root.inFlightRuns.delete(p); });
     }
+    // A failed notification cannot strand an already committed running task.
+    if (changed) await this.emitChanged();
+    if (cappedWaiting.length) await this.notifyRecoveryLimit(cappedWaiting);
     return {
       claimed: jobs.length,
       hasPhase1: resHasPhase1,
@@ -9469,7 +9317,7 @@ export class Employee {
       let parked = false, slept = false, repeatDelivered = false;
       try {
         let willPark = false, willSleep = false;
-        await this.update(async (s) => {
+        await this.updateState(async (s) => {
                 const t = s.tasks.find((t) => t.id === job.id);
                 if (!t) {
                   this.store.afterCommit(() => {
@@ -9533,9 +9381,8 @@ export class Employee {
                       delete t.backgroundWait;
                       delete t.quantumYield;
                       t.status = "deferred";
-                      const resumeAt = suspension.nextCheckAt && suspension.nextCheckAt > Date.now()
-                        ? suspension.nextCheckAt
-                        : Date.now() + 3000;
+                      // Time spent settling the previous turn counts toward the backoff.
+                      const resumeAt = suspension.nextCheckAt || Date.now() + 3000;
                       t.nextCheckAt = resumeAt;
                       t.backoffYield = true;
                       t.queueReason = suspension.reason || "上游限流或暂不可用，已让出名额静默退避等待重试。";
@@ -9636,11 +9483,10 @@ export class Employee {
                     const deliverableText = String(t.deliverable || "").trim();
                     const summaryText = String(t.summary || "").trim();
                     const completionText = String(t.completion || "").trim();
-                    result = deliverableText
-                      ? deliverableText + "\n\n---\n\n**验证证据**\n\n" + t.completion
-                      : summaryText && summaryText !== completionText
-                        ? summaryText + "\n\n---\n\n**验证证据**\n\n" + t.completion
-                        : t.completion;
+                    const main = deliverableText || summaryText;
+                    result = main && main !== completionText
+                      ? main + "\n\n---\n\n**验证证据**\n\n" + t.completion
+                      : t.completion;
                     t.result = result;
                     t.settlePreferred = false;
                     delete t.deliverableNeeded;
@@ -9815,7 +9661,7 @@ export class Employee {
                   this.busy.delete(job.id);
                   if (templateSync.triggerCatchup || t.waitYieldToNextCycle || (wasSleepCancelled && !s.sleeping)) this.schedule();
                 });
-        });
+        }, job.id);
         parked = willPark;
         slept = willSleep;
       } finally {
@@ -9829,8 +9675,11 @@ export class Employee {
       const [postProfile, task] = await Promise.all([this.profile(), this.findTask(job.id)]);
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       if (startedRun && session && task) {
+        const headline = task.summary || task.completion || "已完成。";
         const conclusion = task.status === "done"
-          ? (task.deliverable ? task.deliverable + "\n\n---\n\n**结论**\n\n" + (task.summary || task.completion || "已完成。") : task.summary || task.result || "已完成，详情见任务。")
+          ? (task.deliverable
+            ? task.deliverable.trim() === headline.trim() ? task.deliverable : task.deliverable + "\n\n---\n\n**结论**\n\n" + headline
+            : task.summary || task.result || "已完成，详情见任务。")
           : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")
           : task.status === "approval" ? "等待你确认：" + task.approval
           : task.status === "waiting" ? "需要你处理：" + task.waiting
@@ -9852,12 +9701,10 @@ export class Employee {
       if ((postProfile.chatSession || task?.group) && task && (delivered || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.
-        const heading = delivered ? "已交付" : task.group ? "需要处理" : "需要你处理";
-        const full = delivered
-          ? task.summary || task.result || "已完成，详情见任务。"
-          : task.waiting || task.approval || "需要处理。";
-        const chars = [...String(full)];
-        const body = (delivered && chars.length > 400 ? chars.slice(0, 400).join("") + "…" : String(full)) + (delivered && task.deliverable?.trim() ? "\n\n完整交付物见任务详情。" : "");
+        const { heading, body } = delivered ? deliveryNotice(task) : {
+          heading: task.group ? "需要处理" : "需要你处理",
+          body: task.waiting || task.approval || "需要处理。",
+        };
         const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;
         const assistImages = !delivered && task.status === "waiting" && task.waitingAssist?.images?.length
           ? task.waitingAssist.images

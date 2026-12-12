@@ -11,7 +11,7 @@ import { ProxyAgent } from "undici";
 import type { Chrome, TabHooks } from "./chrome";
 import { PREVIEW_MIME } from "./previews";
 import type { Session } from "./store";
-import { compileStylesheetFile, resolveUiTab, sendCdp, type StylePatchCompileEnv } from "./ui-polish";
+import { compileStylesheetFile, resolveUiTab, sendCdp, withUiTab, type StylePatchCompileEnv } from "./ui-polish";
 import { assert, clip, id, withinRoot, type Obj } from "./util";
 
 export const SANDBOX_ID_RE = /^sb-[a-f\d]{16,32}$/;
@@ -568,6 +568,7 @@ async function fetchAssetBuffer(
   url: string,
   opts: SnapshotFetchOptions,
 ): Promise<{ data: Buffer; contentType: string } | undefined> {
+  opts.signal?.throwIfAborted();
   const headers: Record<string, string> = {
     Accept: "*/*",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
@@ -589,12 +590,29 @@ async function fetchAssetBuffer(
 
   try {
     const res = await doFetch(url, init);
-    if (!res.ok) return undefined;
     const len = Number(res.headers.get("content-length") || 0);
-    if (len > MAX_SINGLE_ASSET_BYTES) return undefined;
-    const ab = await res.arrayBuffer();
-    const data = Buffer.from(ab);
-    if (data.length > MAX_SINGLE_ASSET_BYTES) return undefined;
+    if (!res.ok || len > MAX_SINGLE_ASSET_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          signal.throwIfAborted();
+          size += value.byteLength;
+          if (size > MAX_SINGLE_ASSET_BYTES) return undefined;
+          chunks.push(value);
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    }
+    const data = Buffer.concat(chunks, size);
     return { data, contentType: res.headers.get("content-type") || "" };
   } catch {
     return undefined;
@@ -613,6 +631,8 @@ export async function materializeSnapshotBundle(
   payload: RawDomCapturePayload,
   fetchOpts: SnapshotFetchOptions = {},
 ): Promise<{ stats: SnapshotStats; warnings: string[] }> {
+  const { signal } = fetchOpts;
+  signal?.throwIfAborted();
   const warnings = [...(payload.warnings || [])];
   const assetsDir = join(targetDir, "assets");
   await filesystem.mkdir(assetsDir, { recursive: true, mode: 0o700 });
@@ -621,17 +641,32 @@ export async function materializeSnapshotBundle(
   const resolvedSheets: { href: string; media?: string; text: string }[] = [];
   let crossOriginCount = 0;
 
-  // 1. Resolve all stylesheets (fetching any cross-origin <link> CSS that JS couldn't read).
+  // Download unique sheets concurrently, then reconstruct the cascade in DOM order, including repeats.
+  const hrefs = [...new Set((payload.sheets || []).flatMap(sheet =>
+    sheet.kind === "external" && sheet.href ? [sheet.href] : []))];
+  const externalCss = new Map<string, string>();
+  let sheetBytes = 0;
+  let sheetCursor = 0;
+  const downloadSheets = async () => {
+    while (!signal?.aborted && sheetCursor < hrefs.length && sheetBytes < MAX_TOTAL_ASSET_BYTES) {
+      const href = hrefs[sheetCursor++];
+      const fetched = await fetchAssetBuffer(href, { ...fetchOpts, referer: payload.url });
+      if (!fetched || signal?.aborted || sheetBytes + fetched.data.length > MAX_TOTAL_ASSET_BYTES) continue;
+      sheetBytes += fetched.data.length;
+      externalCss.set(href, fetched.data.toString("utf8"));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, hrefs.length) }, downloadSheets));
+  signal?.throwIfAborted();
   for (const sheet of payload.sheets || []) {
     if (sheet.kind === "inline" && typeof sheet.text === "string") {
       resolvedSheets.push({ href: sheet.href || payload.url, media: sheet.media, text: sheet.text });
       continue;
     }
     if (sheet.kind === "external" && sheet.href) {
-      const fetched = await fetchAssetBuffer(sheet.href, { ...fetchOpts, referer: payload.url });
-      if (fetched) {
+      const cssText = externalCss.get(sheet.href);
+      if (cssText !== undefined) {
         crossOriginCount++;
-        const cssText = fetched.data.toString("utf8");
         rewriteCssUrls(cssText, sheet.href, (abs) => {
           discoveredUrls.add(abs);
           return undefined;
@@ -653,11 +688,12 @@ export async function materializeSnapshotBundle(
   const workerCount = Math.min(8, Math.max(1, queue.length));
   let cursor = 0;
   const runWorker = async () => {
-    while (cursor < queue.length) {
+    while (!signal?.aborted && cursor < queue.length) {
       const idx = cursor++;
       const url = queue[idx];
       if (!url || totalAssetBytes >= MAX_TOTAL_ASSET_BYTES) break;
       const fetched = await fetchAssetBuffer(url, { ...fetchOpts, referer: payload.url });
+      if (signal?.aborted) break;
       if (!fetched || !fetched.data.length) {
         assetsFailed++;
         continue;
@@ -669,14 +705,16 @@ export async function materializeSnapshotBundle(
       const ext = guessAssetExt(url, fetched.contentType);
       const hash = createHash("sha1").update(url).digest("hex").slice(0, 16);
       const fileName = `${hash}${ext}`;
-      await filesystem.writeFile(join(assetsDir, fileName), fetched.data, { mode: 0o600 });
+      // Reserve before yielding to the next worker.
       totalAssetBytes += fetched.data.length;
+      await filesystem.writeFile(join(assetsDir, fileName), fetched.data, { mode: 0o600, signal });
       assetsInlined++;
       assetMap.set(url, `./assets/${fileName}`);
     }
   };
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
+  signal?.throwIfAborted();
   // 3. Rewrite CSS URLs and assemble `styles.css`.
   const cssParts: string[] = [];
   if (payload.rootCssVars) {
@@ -703,7 +741,7 @@ export async function materializeSnapshotBundle(
         continue;
       }
       const safeFile = tc.id.replace(/[^a-zA-Z0-9_-]/g, "_") + ".png";
-      await filesystem.writeFile(join(assetsDir, safeFile), pngBuf, { mode: 0o600 });
+      await filesystem.writeFile(join(assetsDir, safeFile), pngBuf, { mode: 0o600, signal });
       totalAssetBytes += pngBuf.length;
       assetsInlined++;
       const imgTag = buildFrozenCanvasImgTag(tc, `./assets/${safeFile}`);
@@ -735,9 +773,9 @@ export async function materializeSnapshotBundle(
 
   const patchCss = "/* Vega UI Snapshot Sandbox live patch stylesheet */\n";
   await Promise.all([
-    filesystem.writeFile(join(targetDir, "index.html"), indexHtml, { mode: 0o600 }),
-    filesystem.writeFile(join(targetDir, "styles.css"), stylesCss, { mode: 0o600 }),
-    filesystem.writeFile(join(targetDir, "patch.css"), patchCss, { mode: 0o600 }),
+    filesystem.writeFile(join(targetDir, "index.html"), indexHtml, { mode: 0o600, signal }),
+    filesystem.writeFile(join(targetDir, "styles.css"), stylesCss, { mode: 0o600, signal }),
+    filesystem.writeFile(join(targetDir, "patch.css"), patchCss, { mode: 0o600, signal }),
   ]);
 
   const totalBytes =
@@ -759,9 +797,10 @@ export async function materializeSnapshotBundle(
   await filesystem.writeFile(
     join(targetDir, "meta.json"),
     JSON.stringify({ url: payload.url, title: payload.title, viewport: payload.viewport, stats, warnings, capturedAt: Date.now() }, null, 2),
-    { mode: 0o600 },
+    { mode: 0o600, signal },
   );
 
+  signal?.throwIfAborted();
   return { stats, warnings };
 }
 
@@ -780,6 +819,7 @@ export class UiSnapshotManager {
   private server?: Server;
   private serverPort = 0;
   private starting?: Promise<number>;
+  private closed = false;
 
   private pruneExpired() {
     const now = Date.now();
@@ -792,6 +832,7 @@ export class UiSnapshotManager {
 
   /** Lazily start the loopback HTTP server on 127.0.0.1:0 for zero-latency local/cloud Chrome access. */
   async ensureLoopbackServer(): Promise<number> {
+    assert(!this.closed, "UI snapshot manager closed");
     if (this.server && this.serverPort > 0) return this.serverPort;
     if (this.starting) return this.starting;
     this.starting = new Promise<number>((resolvePort, rejectPort) => {
@@ -898,6 +939,7 @@ export class UiSnapshotManager {
   }
 
   register(record: SnapshotRecord) {
+    assert(!this.closed, "UI snapshot manager closed");
     this.pruneExpired();
     this.records.set(record.id, record);
   }
@@ -926,6 +968,8 @@ export class UiSnapshotManager {
   }
 
   async close() {
+    this.closed = true;
+    await this.starting?.catch(() => {});
     if (this.server) {
       await new Promise<void>((res) => this.server!.close(() => res())).catch(() => {});
       this.server = undefined;
@@ -950,6 +994,7 @@ export async function runSnapshotSandbox(
   hooks?: TabHooks,
   proxyResolver?: () => Promise<string | undefined>,
 ): Promise<Obj> {
+  signal.throwIfAborted();
   const op = String(args.op || "capture").trim();
   const scopeKey = snapshotScopeKey(session);
 
@@ -1007,13 +1052,14 @@ export async function runSnapshotSandbox(
     }
     assert(Buffer.byteLength(css, "utf8") <= 2 << 20, "沙箱补丁 CSS 超过 2MiB 上限");
 
-    await filesystem.writeFile(join(rec.dir, "patch.css"), css, { mode: 0o600 });
+    signal.throwIfAborted();
+    await filesystem.writeFile(join(rec.dir, "patch.css"), css, { mode: 0o600, signal });
     const version = Date.now();
     const targetTab = (typeof args.tab === "string" && args.tab.trim()) || rec.sandboxTabTag;
     let liveRefreshed = false;
     if (targetTab) {
       try {
-        await chrome.cdp(
+        const result = await withUiTab(chrome, targetTab, signal, () => chrome.cdp(
           targetTab,
           "Runtime.evaluate",
           {
@@ -1027,9 +1073,11 @@ export async function runSnapshotSandbox(
           },
           undefined,
           signal,
-        );
-        liveRefreshed = true;
-      } catch {}
+        ));
+        liveRefreshed = result?.result?.value === true;
+      } catch {
+        signal.throwIfAborted();
+      }
     }
 
     return {
@@ -1045,10 +1093,12 @@ export async function runSnapshotSandbox(
   }
 
   const openSnapshotTab = async (rec: SnapshotRecord, matchViewport = true) => {
+    signal.throwIfAborted();
     const targetUrl = session.localBrowser && rec.publicUrl ? rec.publicUrl : rec.localUrl;
     const opened = await chrome.bridge.request("open", { url: targetUrl, active: true }, signal);
     const sandboxTabTag = String(opened?.tabTag || opened?.tab?.tag || "");
     assert(sandboxTabTag, "打开沙箱标签页失败");
+    signal.throwIfAborted();
     await chrome.claimTab(session.id, sandboxTabTag, hooks?.exclusive, hooks);
     chrome.activeTabs.set(session.id, sandboxTabTag);
     await hooks?.opened(sandboxTabTag).catch(() => {});
@@ -1068,6 +1118,7 @@ export async function runSnapshotSandbox(
         )
         .catch(() => {});
     }
+    signal.throwIfAborted();
     rec.sandboxTabTag = sandboxTabTag;
     return { sandboxTabTag, url: targetUrl };
   };
@@ -1100,69 +1151,75 @@ export async function runSnapshotSandbox(
 
   const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
 
-  // Capture raw DOM + stylesheets + frozen canvas data from the live tab (honoring 15s CDP timeout).
-  const evalRes = await sendCdp(
-    chrome,
-    tab.tabTag,
-    "Runtime.evaluate",
-    {
-      expression: buildSnapshotCaptureExpression({ selector, stripHeavy, freezeCanvases }),
-      returnByValue: true,
-      awaitPromise: false,
-      timeout: 15000,
-    },
-    signal,
-    15000,
-  );
-  assert(!evalRes?.exceptionDetails, evalRes?.exceptionDetails?.exception?.description || "抓取页面快照失败");
-  const payload = evalRes?.result?.value as (RawDomCapturePayload & { error?: string }) | undefined;
-  assert(payload && typeof payload === "object", "页面快照返回为空");
-  assert(!payload.error, payload.error || "页面快照抓取失败");
+  const { payload, taintedCanvasImages } = await withUiTab(chrome, tab.tabTag, signal, async () => {
+    // Capture raw DOM + stylesheets + frozen canvas data from the live tab (honoring 15s CDP timeout).
+    const evalRes = await sendCdp(
+      chrome,
+      tab.tabTag,
+      "Runtime.evaluate",
+      {
+        expression: buildSnapshotCaptureExpression({ selector, stripHeavy, freezeCanvases }),
+        returnByValue: true,
+        awaitPromise: false,
+        timeout: 15000,
+      },
+      signal,
+      15000,
+    );
+    assert(!evalRes?.exceptionDetails, evalRes?.exceptionDetails?.exception?.description || "抓取页面快照失败");
+    const payload = evalRes?.result?.value as (RawDomCapturePayload & { error?: string }) | undefined;
+    assert(payload && typeof payload === "object", "页面快照返回为空");
+    assert(!payload.error, payload.error || "页面快照抓取失败");
 
-  // Capture any cross-origin tainted canvases host-side via CDP Page.captureScreenshot (immune to SecurityError).
-  const taintedCanvasImages = new Map<string, Buffer>();
-  if (freezeCanvases && Array.isArray(payload.taintedCanvases) && payload.taintedCanvases.length > 0) {
-    const runTaintedCaptures = async () => {
-      chrome.bridge?.hideCursor?.();
-      const baseDpr = Math.min(2, Math.max(1, Number(payload.viewport?.dpr) || 1));
-      for (const tc of payload.taintedCanvases || []) {
-        const rw = Math.ceil(Number(tc?.rect?.width) || 0);
-        const rh = Math.ceil(Number(tc?.rect?.height) || 0);
-        if (!tc?.id || rw <= 0 || rh <= 0) continue;
-        const maxEdge = Math.max(rw, rh);
-        const scale = maxEdge * baseDpr > 8192 ? Math.max(1, Math.floor((8192 / maxEdge) * 100) / 100) : baseDpr;
-        const clipX = Math.max(0, Math.floor(Number(tc.docRect?.x ?? tc.rect.x) || 0));
-        const clipY = Math.max(0, Math.floor(Number(tc.docRect?.y ?? tc.rect.y) || 0));
-        try {
-          const shot = await sendCdp(
-            chrome,
-            tab.tabTag,
-            "Page.captureScreenshot",
-            {
-              format: "png",
-              fromSurface: true,
-              captureBeyondViewport: true,
-              clip: { x: clipX, y: clipY, width: rw, height: rh, scale },
-            },
-            signal,
-            10000,
-          );
-          if (typeof shot?.data === "string" && shot.data.length > 0) {
-            taintedCanvasImages.set(tc.id, Buffer.from(shot.data, "base64"));
-          } else {
-            payload.warnings = [...(payload.warnings || []), `跨域 Canvas(${tc.selector}) CDP 截屏返回为空`];
+    // Capture any cross-origin tainted canvases host-side via CDP Page.captureScreenshot (immune to SecurityError).
+    const taintedCanvasImages = new Map<string, Buffer>();
+    if (freezeCanvases && Array.isArray(payload.taintedCanvases) && payload.taintedCanvases.length > 0) {
+      const runTaintedCaptures = async () => {
+        chrome.bridge?.hideCursor?.();
+        const baseDpr = Math.min(2, Math.max(1, Number(payload.viewport?.dpr) || 1));
+        for (const tc of payload.taintedCanvases || []) {
+          signal.throwIfAborted();
+          const rw = Math.ceil(Number(tc?.rect?.width) || 0);
+          const rh = Math.ceil(Number(tc?.rect?.height) || 0);
+          if (!tc?.id || rw <= 0 || rh <= 0) continue;
+          const maxEdge = Math.max(rw, rh);
+          const scale = maxEdge * baseDpr > 8192 ? Math.max(1, Math.floor((8192 / maxEdge) * 100) / 100) : baseDpr;
+          const clipX = Math.max(0, Math.floor(Number(tc.docRect?.x ?? tc.rect.x) || 0));
+          const clipY = Math.max(0, Math.floor(Number(tc.docRect?.y ?? tc.rect.y) || 0));
+          try {
+            const shot = await sendCdp(
+              chrome,
+              tab.tabTag,
+              "Page.captureScreenshot",
+              {
+                format: "png",
+                fromSurface: true,
+                captureBeyondViewport: true,
+                clip: { x: clipX, y: clipY, width: rw, height: rh, scale },
+              },
+              signal,
+              10000,
+            );
+            if (typeof shot?.data === "string" && shot.data.length > 0) {
+              taintedCanvasImages.set(tc.id, Buffer.from(shot.data, "base64"));
+            } else {
+              payload.warnings = [...(payload.warnings || []), `跨域 Canvas(${tc.selector}) CDP 截屏返回为空`];
+            }
+          } catch (err: any) {
+            signal.throwIfAborted();
+            payload.warnings = [...(payload.warnings || []), `跨域 Canvas(${tc.selector}) CDP 兜底截取失败：${clip(String(err?.message || err), 160)}`];
           }
-        } catch (err: any) {
-          payload.warnings = [...(payload.warnings || []), `跨域 Canvas(${tc.selector}) CDP 兜底截取失败：${clip(String(err?.message || err), 160)}`];
         }
+      };
+      if (chrome.visualGate?.run) {
+        await chrome.visualGate.run(runTaintedCaptures, signal);
+      } else {
+        await runTaintedCaptures();
       }
-    };
-    if (chrome.visualGate?.run) {
-      await chrome.visualGate.run(runTaintedCaptures);
-    } else {
-      await runTaintedCaptures();
     }
-  }
+    return { payload, taintedCanvasImages };
+  });
+  signal.throwIfAborted();
 
   // Export browser cookies so authenticated cross-origin stylesheets/fonts/images download cleanly.
   const [cookieRes, proxy] = await Promise.all([
@@ -1185,7 +1242,9 @@ export async function runSnapshotSandbox(
     taintedCanvasImages,
   });
 
+  signal.throwIfAborted();
   const port = await manager.ensureLoopbackServer();
+  signal.throwIfAborted();
   const localUrl = `http://127.0.0.1:${port}/s/${snapshotId}/${token}/index.html`;
   const serverPath = `/ui-sandbox/${snapshotId}/_t/${token}/index.html`;
   const publicBase = (process.env.VEGA_PUBLIC_URL || "").trim().replace(/\/+$/, "");
@@ -1223,6 +1282,7 @@ export async function runSnapshotSandbox(
       sandboxTabTag = opened.sandboxTabTag;
       openUrl = opened.url;
     } catch (e: any) {
+      signal.throwIfAborted();
       warnings.push(`离线快照已生成，但自动新开标签失败：${String(e?.message || e)}；可手动调 ui_snapshot_sandbox(op="open", snapshotId="${snapshotId}") 或 browser_tabs 打开 url`);
     }
   }

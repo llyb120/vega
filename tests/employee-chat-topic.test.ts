@@ -318,7 +318,7 @@ test("EmployeeChat.vue, WorkPanel.vue, and App.vue compile cleanly as Vue Vapor 
 });
 
 test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggles main/topic, and exits on 404", async () => {
-  const src = readFileSync("web/src/EmployeeChat.vue", "utf8");
+  const src = readFileSync("web/src/EmployeeChat.vue", "utf8").replaceAll("\r\n", "\n");
   const slice = (start: string, end: string) => {
     const i = src.indexOf(start);
     const j = src.indexOf(end, i >= 0 ? i : 0);

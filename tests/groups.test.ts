@@ -9,7 +9,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import { GROUP_HOPS_MAX } from "../server/core/groups";
-import { NARRATOR, NARRATOR_SYSTEM } from "../server/core/narrator";
+import { narrate, NARRATOR, NARRATOR_SYSTEM } from "../server/core/narrator";
 import { NEW_TASK_NOTICE, newCommand } from "../server/core/new-session";
 import { readFileSync } from "node:fs";
 import { parseMentions } from "../server/core/names";
@@ -975,4 +975,22 @@ test("group chat task creation sets group atomically and spawned subtasks route 
     assert.ok(deliveredMsg, "spawned group subtask delivers directly to group chat");
     assert.match(deliveredMsg!.text || "", /需求 112 已完成开发与验证/);
   } finally { await close(); }
+});
+
+test("late group routing replies cannot append or open sessions after cancellation", async t => {
+  const { engine, store, close } = await fixture();
+  t.after(close);
+  const controller = new AbortController();
+  const session = await store.newSession({ title: "hidden narrator" });
+  await store.append(session.id, { role: "user", text: "first" });
+  engine.providers.chat = async () => {
+    controller.abort(Error("route timeout"));
+    return { role: "assistant", calls: [{ id: "n", name: "route_message", arguments: { targets: ["A"] } }] };
+  };
+  await assert.rejects(narrate(engine, {
+    session: session.id, current: true, setup: "group", members: [{ id: "a", name: "A", instruction: "" }],
+    notes: async () => ({ carry: [], since: [] }), message: "late",
+    open: async () => assert.fail("unexpected open"),
+  }, controller.signal), /route timeout/);
+  assert.equal((await store.messages(session.id)).length, 1);
 });

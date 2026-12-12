@@ -4,6 +4,9 @@ const parse = (text) => { try { return JSON.parse(text); } catch { return null; 
 
 export const UNMET_CHECK_LABELS = Object.freeze({
   no_browser_or_ui_tool_used: "未视觉验证",
+  ui_patches_active: "临时样式未清除",
+  ui_spec_unresolved: "设计断言待复核",
+  ui_visual_recheck: "真实页面待复测",
   no_browser_evidence: "未浏览器取证",
   no_check_command_after_edit: "未运行校验",
   phase_checkpointed: "检查点未跑完",

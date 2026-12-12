@@ -19,12 +19,11 @@
 | `prompt::load_skills/expand_skill_command` | ACP ref前缀会挡住 `/skill:name`；切cwd后索引未刷新 | ref兼容显式skill调用；按描述先读正文；每个请求重新加载当前cwd技能与AGENTS；资源根目录随索引提供 |
 | `mcp::McpSession` | 每轮结束关闭连接、describe状态不能跨轮保持 | 按会话+配置+cwd保留客户端/发现状态；并发初始化归一；配置/cwd改变、取消/删除/服务关闭释放；定义变化仍须重新describe；只读仍需本地允许表 |
 | `scene::Routing` | 暴露不可用场景/同模型重复切换，只读分析无法借coding | 只列可用coding/computer目标；栈内场景不重入；无效候选可跳过；同模型不额外请求；只读切换不提升文件/命令权限；员工电脑仍必须隔离relay |
-| `runtime::fork_session/rollout` | fork仅复制消息，不复制压缩账本 | fork复制块/嵌套关系与投影，清除模型usage/continuation，恢复块不影响来源；不继承员工任务或Fire流程身份 |
+| `runtime::fork_session/rollout` | fork仅复制消息，不复制压缩账本 | fork复制块/嵌套关系与投影，清除模型usage/continuation，恢复块不影响来源；不继承员工任务 |
 | `read.rs` | 读文件截断后 nextOffset 会跳过未交付正文 | 2000行/50KiB有界交付；nextOffset基于实际行边界；超长首行明确报告且不跳过；@/home/原版文件名变体定位 |
 | `turn` 主循环 | 人为80步上限会中止原版允许继续的长轮次 | 移除人为上限；保留每步取消检查、provider重试次数、屏幕互斥与工具依赖保护；长轮次专项检查不触发额外真实模型费用 |
 | `src/builtinPrompts.ts`、`store.ts::tryBuiltinPrompt` | plan/easy/setup/image命令未接到B/S配置和工具 | 恢复提示词展开；setup只可在当前用户显式授权下写SQLite虚拟配置，且限制修改分区；模型/图片API密钥脱敏保留；参考图按附件顺序准备可读本地缓存 |
-| `store.ts::startFireRelay/advanceFireRelay` | 客户端Fire独立工作流未迁移 | Nit​ro持久化执行/独立验收链；/target逐项验收、最后一行判据、最多20次；只由最后阶段续做，旧阶段不分叉；停止/错误/重启暂停，不自动重放外部操作 |
-| 相关界面 | 后端能力不等于可见可用 | Vapor设置页整包技能/覆盖确认，聊天页上下文状态/应急降级提示、Fire阶段切换与停止，配置保存后刷新模型 |
+| 相关界面 | 后端能力不等于可见可用 | Vapor设置页整包技能/覆盖确认，聊天页上下文状态/应急降级提示，配置保存后刷新模型 |
 
 ## 保持已有实现并复核的范围
 
@@ -41,7 +40,7 @@
 - SQLite是会话/投影/资源的权威存储；技能/输入图片的物化文件只是可再生缓存，不覆盖用户源目录。ZIP/目录导入有安全预算，依赖和`.env`等非技能资源不打包。
 - billion-context指可逆历史虚拟化，不是给模型提供十亿token的原生窗口；源Lyra也未实现kernel未使用的young/old标签与默认关闭的按块数触发器，本迁移同样不添加。
 - 仅在完整结果验证后执行工具；不复刻原Rust“流尚未结束时提前派发read”的延迟优化。这不会少工具功能，避免失败流被误当作成功。
-- 按用户要求不提供Polaris/Jianlai；Nova其它桌面外壳、会话漫游、时间机器和小应用发布不是Lyra agent/provider/工具/Stage的内部实现。Fire虽是客户端编排，本轮也补齐了，不以它冒充原生agent工具。
+- 按用户要求不提供Polaris/Jianlai；Nova其它桌面外壳、会话漫游、时间机器和小应用发布不是Lyra agent/provider/工具/Stage的内部实现。
 - Windows OS空闲/锁屏、独立Chrome和实际Nitro部署可本地实机验证。macOS/Linux未实机；真实付费订阅、真实图片计费服务、生产StarLink未联调，协议夹具不能替代这些验收。
 
-关键回归位于 `tests/acp*.test.ts`、`context-regression`、`migration-gaps`、`skills-bundle`、`fire`，并复跑原有provider/员工/Chrome/部署测试。此文件只列已核对的源入口与明确边界，不承诺未来源版本中的未知功能自动等价。
+关键回归位于 `tests/acp*.test.ts`、`context-regression`、`migration-gaps`、`skills-bundle`，并复跑原有provider/员工/Chrome/部署测试。此文件只列已核对的源入口与明确边界，不承诺未来源版本中的未知功能自动等价。

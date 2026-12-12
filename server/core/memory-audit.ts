@@ -1,3 +1,4 @@
+import { AbortableSlotQueue } from "./slot-queue";
 import { sceneModels, type Config } from "./config";
 import {
   computeMemoryRulesFingerprint,
@@ -575,8 +576,11 @@ export class MemoryAuditor {
   private inFlight = new Map<string, Promise<MemoryAuditRunResult | undefined>>();
   private correctionInFlight = new Set<Promise<unknown>>();
   private inFlightAbort = new Map<string, AbortController>();
+  private corrections = new Map<AbortController, string>();
+  // Share a small FIFO pool across employees and yield between batches of a long audit.
+  private modelSlots = new AbortableSlotQueue(2);
   private lastScheduled = new Map<string, { fingerprint?: string; at: number }>();
-  private debounceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; opts: QueuedAuditOpts }>();
+  private debounceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; dueAt: number; opts: QueuedAuditOpts }>();
   private rerunAfter = new Map<string, QueuedAuditOpts & { staleRetryDepth?: number }>();
 
   constructor(private deps: MemoryAuditorDeps, opts: MemoryAuditorOptions = {}) {
@@ -614,11 +618,8 @@ export class MemoryAuditor {
     if (directAbort) {
       try { directAbort.abort(); } catch { /* ignore */ }
     }
-    const corrPrefix = `corr:${employeeId}:`;
-    for (const [key, ctrl] of this.inFlightAbort) {
-      if (key.startsWith(corrPrefix)) {
-        try { ctrl.abort(); } catch { /* ignore */ }
-      }
+    for (const [ctrl, id] of this.corrections) {
+      if (id === employeeId) ctrl.abort();
     }
   }
 
@@ -654,25 +655,31 @@ export class MemoryAuditor {
     }
     const merged = mergeQueuedAuditOpts(existingTimer?.opts, opts);
     this.lastScheduled.set(employeeId, { fingerprint: merged.fingerprintHint, at: now });
-    if (existingTimer) {
-      clearTimeout(existingTimer.timer);
-      this.debounceTimers.delete(employeeId);
-    }
     const delayMs = merged.principlesChanged
       ? Math.min(this.debounceMs, MEMORY_AUDIT_PRINCIPLES_DEBOUNCE_MS)
       : this.debounceMs;
+    // Coalesce within a bounded window. New arrivals can expedite but never postpone the first deadline.
+    const dueAt = now + delayMs;
+    if (existingTimer) {
+      if (existingTimer.dueAt <= dueAt) {
+        existingTimer.opts = merged;
+        return;
+      }
+      clearTimeout(existingTimer.timer);
+      this.debounceTimers.delete(employeeId);
+    }
     if (delayMs <= 0) {
       void this.auditEmployeeNow(employeeId, merged).catch(() => {});
       return;
     }
     const timer = setTimeout(() => {
       const current = this.debounceTimers.get(employeeId);
-      if (current?.timer === timer) this.debounceTimers.delete(employeeId);
-      if (this.closed) return;
-      void this.auditEmployeeNow(employeeId, merged).catch(() => {});
+      if (this.closed || current?.timer !== timer) return;
+      this.debounceTimers.delete(employeeId);
+      void this.auditEmployeeNow(employeeId, current.opts).catch(() => {});
     }, delayMs);
     timer.unref?.();
-    this.debounceTimers.set(employeeId, { timer, opts: merged });
+    this.debounceTimers.set(employeeId, { timer, dueAt, opts: merged });
   }
 
   scheduleOwnerAudit(ownerId: string, opts: { principlesChanged?: boolean } = {}): void {
@@ -816,8 +823,9 @@ export class MemoryAuditor {
     let staleDiscarded = false;
 
     const committed = await this.deps.updateProfile(employeeId, async (live) => {
-      if (this.closed || live.deleting || live.resetting) return;
+      if (this.closed || abortCtrl.signal.aborted || live.sleeping || live.deleting || live.resetting) return;
       const livePrinciples = await this.deps.getEffectivePrinciples(live.ownerId, live.instruction);
+      if (this.closed || abortCtrl.signal.aborted) return;
       const liveFingerprint = computeMemoryRulesFingerprint(livePrinciples);
       if (liveFingerprint !== rulesFingerprint) {
         staleDiscarded = true;
@@ -867,11 +875,14 @@ export class MemoryAuditor {
     candidateIds: readonly string[],
   ): Promise<CorrectionAuditResult | undefined> {
     if (this.closed || !employeeId || !userText.trim() || !candidateIds.length) return undefined;
-    const promise = this.runCorrectionAudit(employeeId, userText, candidateIds);
+    const abortCtrl = new AbortController();
+    this.corrections.set(abortCtrl, employeeId);
+    const promise = this.runCorrectionAudit(employeeId, userText, candidateIds, abortCtrl);
     this.correctionInFlight.add(promise);
     try {
       return await promise;
     } finally {
+      this.corrections.delete(abortCtrl);
       this.correctionInFlight.delete(promise);
     }
   }
@@ -880,9 +891,10 @@ export class MemoryAuditor {
     employeeId: string,
     userText: string,
     candidateIds: readonly string[],
+    abortCtrl: AbortController,
   ): Promise<CorrectionAuditResult | undefined> {
     const snap = await this.deps.getEmployeeSnapshot(employeeId);
-    if (!snap || snap.deleting || snap.resetting || snap.sleeping) return undefined;
+    if (!snap || snap.deleting || snap.resetting || snap.sleeping || this.closed || abortCtrl.signal.aborted) return undefined;
     const wanted = new Set(candidateIds);
     const candidates = (snap.memories || []).filter(
       (m) => wanted.has(m.id) && m.status === "active" && isAutoCleanableUnverified(m),
@@ -891,62 +903,71 @@ export class MemoryAuditor {
       return { employeeId, audited: 0, archivedIds: [], quarantinedIds: [], skippedConcurrentIds: [] };
     }
     const snapshots = new Map<string, MemoryAuditSnapshot>(candidates.map((m) => [m.id, snapshotOf(m)]));
-    const abortCtrl = new AbortController();
-    const key = `corr:${employeeId}:${this.now()}`;
-    this.inFlightAbort.set(key, abortCtrl);
-    try {
-      const payload: Obj = {
-        用户纠错原文: clip(userText.trim(), 1000),
-        候选记忆: candidates.slice(0, this.batchSize).map((m) => ({
-          id: m.id,
-          kind: m.kind,
-          scope: m.scope,
-          claim: m.claim,
-          ...(m.evidence ? { evidence: clip(m.evidence, 220) } : {}),
-        })),
-      };
-      const allowedIds = new Set(candidates.slice(0, this.batchSize).map((m) => m.id));
-      const reply = await this.invokeModel({
-        employeeId,
-        ownerId: snap.ownerId,
-        kind: "correction",
-        system: CORRECTION_AUDIT_SYSTEM,
-        payload,
-        tool: emitCorrectionAuditTool,
-        signal: abortCtrl.signal,
-      });
-      if (!reply || this.closed || abortCtrl.signal.aborted) return undefined;
-      const decisions = parseCorrectionAuditReply(reply, allowedIds);
-      let result: CorrectionAuditResult = {
+    const payload: Obj = {
+      用户纠错原文: clip(userText.trim(), 1000),
+      候选记忆: candidates.slice(0, this.batchSize).map((m) => ({
+        id: m.id,
+        kind: m.kind,
+        scope: m.scope,
+        claim: m.claim,
+        ...(m.evidence ? { evidence: clip(m.evidence, 220) } : {}),
+      })),
+    };
+    const allowedIds = new Set(candidates.slice(0, this.batchSize).map((m) => m.id));
+    const reply = await this.invokeModel({
+      employeeId,
+      ownerId: snap.ownerId,
+      kind: "correction",
+      system: CORRECTION_AUDIT_SYSTEM,
+      payload,
+      tool: emitCorrectionAuditTool,
+      signal: abortCtrl.signal,
+    });
+    if (!reply || this.closed || abortCtrl.signal.aborted) return undefined;
+    const decisions = parseCorrectionAuditReply(reply, allowedIds);
+    let result: CorrectionAuditResult = {
+      employeeId,
+      audited: decisions.length,
+      archivedIds: [],
+      quarantinedIds: [],
+      skippedConcurrentIds: [],
+    };
+    let shouldNotify = false;
+    const committed = await this.deps.updateProfile(employeeId, (live) => {
+      if (this.closed || abortCtrl.signal.aborted || live.sleeping || live.deleting || live.resetting) return;
+      const applied = applyCorrectionVerdicts(live.memories, snapshots, decisions, { now: this.now() });
+      shouldNotify = applied.changed;
+      result = {
         employeeId,
         audited: decisions.length,
-        archivedIds: [],
-        quarantinedIds: [],
-        skippedConcurrentIds: [],
+        archivedIds: applied.archivedIds,
+        quarantinedIds: applied.quarantinedIds,
+        skippedConcurrentIds: applied.skippedConcurrentIds,
       };
-      let shouldNotify = false;
-      const committed = await this.deps.updateProfile(employeeId, (live) => {
-        if (this.closed || live.deleting || live.resetting) return;
-        const applied = applyCorrectionVerdicts(live.memories, snapshots, decisions, { now: this.now() });
-        shouldNotify = applied.changed;
-        result = {
-          employeeId,
-          audited: decisions.length,
-          archivedIds: applied.archivedIds,
-          quarantinedIds: applied.quarantinedIds,
-          skippedConcurrentIds: applied.skippedConcurrentIds,
-        };
-      });
-      if (!committed) return undefined;
-      if (shouldNotify) this.deps.onChanged?.(employeeId);
-      return result;
-    } finally {
-      this.inFlightAbort.delete(key);
-    }
+    });
+    if (!committed) return undefined;
+    if (shouldNotify) this.deps.onChanged?.(employeeId);
+    return result;
   }
 
   private async invokeModel(req: MemoryAuditModelRequest): Promise<Message | undefined> {
-    const abort = AbortSignal.any([req.signal, AbortSignal.timeout(this.timeoutMs)]);
+    try {
+      await this.modelSlots.acquire(req.signal);
+    } catch (error) {
+      if (req.signal.aborted) return undefined;
+      throw error;
+    }
+    try {
+      if (this.closed || req.signal.aborted) return undefined;
+      const abort = AbortSignal.any([req.signal, AbortSignal.timeout(this.timeoutMs)]);
+      const reply = await this.callModel(req, abort);
+      return abort.aborted ? undefined : reply;
+    } finally {
+      this.modelSlots.release();
+    }
+  }
+
+  private async callModel(req: MemoryAuditModelRequest, abort: AbortSignal): Promise<Message | undefined> {
     if (this.deps.runModel) {
       try {
         return await this.deps.runModel({ ...req, signal: abort });
@@ -961,6 +982,7 @@ export class MemoryAuditor {
       if (abort.aborted) return undefined;
       try {
         const resolved = await this.deps.resolveModel(config, selection);
+        if (abort.aborted) return undefined;
         const cappedModel = {
           ...resolved,
           maxOutputTokens: Math.min(resolved.maxOutputTokens, resolved.reasoning ? 1024 : 512),
@@ -986,6 +1008,7 @@ export class MemoryAuditor {
     this.debounceTimers.clear();
     this.rerunAfter.clear();
     for (const ctrl of this.inFlightAbort.values()) ctrl.abort();
+    for (const ctrl of this.corrections.keys()) ctrl.abort();
     await Promise.allSettled([...this.inFlight.values(), ...this.correctionInFlight.values()]);
     this.inFlight.clear();
     this.correctionInFlight.clear();

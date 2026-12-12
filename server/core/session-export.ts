@@ -324,7 +324,7 @@ export type SessionExportOptions = {
  * Guarantees sub-second TTFB, constant memory regardless of session size, and zero full-body JSON.stringify.
  */
 export function createSessionExportStream(
-  engine: Pick<Engine, "store" | "active" | "fire" | "config"> & { systemConfig?: () => Promise<any> },
+  engine: Pick<Engine, "store" | "active" | "config"> & { systemConfig?: () => Promise<any> },
   session: Session,
   options: SessionExportOptions = {},
 ): { stream: Readable; gzip: boolean; abort: () => void } {
@@ -374,16 +374,15 @@ export function createSessionExportStream(
       if (!(await writeChunk(raw, head, isAborted))) return;
       flushGzip();
 
-      const [foldRows, fire, countRow] = await Promise.all([
+      const [foldRows, countRow] = await Promise.all([
         store.all("SELECT data FROM folds WHERE session=?", key),
-        engine.fire.forSession(key),
         store.one("SELECT COUNT(*) n FROM messages WHERE session=?", key),
       ]);
       if (isAborted()) return;
 
       const folds = foldRows.map((r: any) => JSON.parse(r.data));
       const messageCount = Number((countRow as any)?.n) || 0;
-      let metaChunk = `,"folds":${JSON.stringify(folds)},"fire":${JSON.stringify(fire ?? null)}`;
+      let metaChunk = `,"folds":${JSON.stringify(folds)}`;
 
       if (messageCount <= contextMaxMessages) {
         const context = await (await Context.open(store, key)).status();

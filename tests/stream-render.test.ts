@@ -26,7 +26,7 @@ function mount() {
     cancelAnimationFrame: (id: number) => frames.delete(id),
     view: ref("chat"), debugRevision: ref(0), employee: ref({ chatSession: "employee-chat" }), employeeEvent: ref(null),
     current: ref({ id: "s1" }), live: ref(""), thinking: ref(""), model: ref(""), activeTools: ref([]), error: ref(""),
-    running: ref({}), contextBudget: ref(null), fireState: ref(null), draft: ref(""), attachments: ref([]),
+    running: ref({}), contextBudget: ref(null), draft: ref(""), attachments: ref([]),
     employeeSession: ref(""), employeeSessionVersion: ref(0), inspectedSession: ref(""), inspectedModel: ref(""),
     selectedEmployee: ref(""), activeTaskCount: ref(0), employeeError: ref(""),
     transcript: ref({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 }),

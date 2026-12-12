@@ -251,20 +251,6 @@ export async function eventAllowed(user: User, value: any) {
     try { return await (await app().engine.employee.for(value.data.employeeId)).accessible(user); }
     catch { return false; }
   }
-  if (value.type === "fire") {
-    try {
-      return await auth.canRead(user, await app().store.session(value.data.root));
-    } catch {
-      return false;
-    }
-  }
-  if (value.data?.fireRoot) {
-    try {
-      return await auth.canRead(user, await app().store.session(value.data.fireRoot));
-    } catch {
-      return false;
-    }
-  }
   return (
     user.role === "admin" ||
     value.type === "config_changed" ||
