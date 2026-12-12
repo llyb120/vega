@@ -14,6 +14,7 @@ import { join, resolve, posix, win32 } from "node:path";
 import { realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
+import { canSkipPlan, compactTaskReply, executionGuidance, initialExecution, recordTaskReply, requireFullPlan, WAIT_REASONS, type TaskExecution } from "./task-execution";
 import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
@@ -236,7 +237,7 @@ export const RECURRING_CHILD_MAX_WAIT_SPAN_MS = 4 * 60 * 60_000;
 export const RECURRING_CHILD_MAX_BG_PARKS = 12;
 export const RECURRING_CHILD_MAX_SPAWNS = 5;
 export const RECURRING_MAX_CONSECUTIVE_HANDOFFS = 2;
-export type Task = Obj & TaskChainFields & {
+export type Task = Obj & TaskChainFields & TaskExecution & {
   id: string;
   title?: string;
   text: string;
@@ -325,7 +326,7 @@ export type Task = Obj & TaskChainFields & {
   backoffYield?: boolean;
   /** True once the task has ever undergone recovery; prevents fresh-task shortcut even after the active recovery cycle clears. */
   hadRecovery?: boolean;
-  /** Revision baseline at the start of the current recurring cycle so prior-cycle supplements do not block planOptional on fresh cycles. */
+  /** Revision baseline at the start of the current recurring cycle so prior-cycle supplements do not block canSkipPlan on fresh cycles. */
   cycleBaselineRevision?: number;
   /** Timestamp (ms) and workSession seq boundary where the previous recurring cycle ended (both delivered and silent cycles). */
   cycleBoundaryAt?: number;
@@ -734,6 +735,9 @@ export const taskSummary = (t: Task) =>
     id: t.id,
     title: t.title || undefined,
     status: t.status,
+    executionDepth: t.executionDepth,
+    autonomy: t.autonomy,
+    waitReason: t.status === "waiting" ? t.waitReason : undefined,
     sealedFrom: t.status === "sealed" && t.sealedFrom ? t.sealedFrom : undefined,
     dedupeKey: t.key || undefined,
     chainId: t.chainId || undefined,
@@ -2862,6 +2866,15 @@ export class Employee {
     recovery.history = [...(recovery.history || []), { at: now, reason: recovery.reason, kind }].slice(-8);
     t.result = recovery.reason;
     t.hadRecovery = true;
+    requireFullPlan(t);
+    if (t.autonomy === "guided") {
+      t.status = "waiting";
+      t.waitReason = "decision";
+      t.nextCheckAt = 0;
+      t.waiting = "这一步中断了，结果尚未确认。请告诉我是否继续核对现场。";
+      delete t.waitingAssist;
+      return "waiting";
+    }
     if (kind === "restart") {
       // 服务重启/发版中断使用独立的防重启风暴滑动窗口，不消耗任务自身故障预算；
       // 距上次重启中断超过 10 分钟说明已稳定跨过窗口期，重新开始计数。
@@ -2917,15 +2930,11 @@ export class Employee {
     t.checkpoint ||= "恢复原任务：检查错误与外部状态，诊断、最小修复并验证；不重复发送/提交，不扩大授权。";
     return "recovering";
   }
-  /** Simple fresh tasks (no plan, no prior revision/recovery in this cycle) may deliver directly with real evidence. */
-  private planOptional(t: Task) {
-    return !t.plan?.length && !t.baselinePlan?.length && !t.outlineReviewRequired && (t.revision || 0) === (t.cycleBaselineRevision || 0) && !t.recovery?.attempts && !t.hadRecovery;
-  }
   /** Soft nudge instead of recover: model wrote a delivery-looking reply but forgot task_complete. */
   private canSettleNudge(t: Task, result: string) {
     if ((t.settleNudges || 0) >= 2) return false;
     if ([...String(result || "")].length < 80) return false;
-    if (!t.plan?.length) return this.planOptional(t);
+    if (!t.plan?.length) return canSkipPlan(t);
     return !planUnresolved(t.plan).length;
   }
   /** The employee record with its tasks and runs (rows, see employee-rows.ts). Pass runs:false for a tasks-only probe that must not be saved. */
@@ -4207,6 +4216,7 @@ export class Employee {
     )
       return t;
     if (action === "add") {
+      assert(t.autonomy !== "guided", "逐步指导中不能自行派发其他任务，请先交还控制。");
       assert(a.kind === "todo", "Task cannot create a second task of another kind");
       assert(
         !t.spawnedFromScheduleTemplateId && !(t.spawnDepth && t.spawnDepth >= 1),
@@ -4225,6 +4235,7 @@ export class Employee {
       return t;
     }
     if (action === "update") {
+      assert(t.autonomy !== "guided", "逐步指导中不能自行改期，请先交还控制。");
       assert(
         !t.scheduleTemplateId && !t.schedule?.repeat,
         "周期定时任务的触发周期由系统模板统一驱动，不能调用 task_reschedule 改期；若本轮已结束请直接结束本轮，若需等待本轮已提交的外部异步作业请使用 task_wait",
@@ -4353,6 +4364,7 @@ export class Employee {
     try {
       if (action === "complete") {
         assert(current && current.side !== "computer", "Complete requires the main task session");
+        assert(current.autonomy !== "guided", "逐步指导中，请用 task_ask_user(waitReason=next_instruction) 交还控制，不能结束整个任务。");
         const content = String(a.text || "").trim();
         const run = this.busy.get(current.id);
         const preSessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
@@ -4379,7 +4391,7 @@ export class Employee {
             const sessionRows = preSessionRows;
             const stepOutputs = (current.stepOutputs || []).filter((output: Obj) => output.session === current.workSession);
             const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
-            const planOk = this.planOptional(current) || (!!current.plan?.length && !pending.length && (current.planRevision || 0) === (current.revision || 0));
+            const planOk = canSkipPlan(current) || (!!current.plan?.length && !pending.length && (current.planRevision || 0) === (current.revision || 0));
             const length = typeof summary === "string" ? [...summary].length : 0;
             const summaryValid = summary === undefined || (typeof summary === "string" && !!summary.trim() && length <= 400);
             const cited = evidence && planOk
@@ -4718,6 +4730,7 @@ export class Employee {
           const run = this.busy.get(t.id);
           if (run?.outlineDraft && JSON.stringify(t.plan) !== JSON.stringify(normalizedPlan)) delete run.outlineDraft;
           t.plan = normalizedPlan;
+          requireFullPlan(t);
           t.planRevision = t.revision || 0;
           if (nextGateProgress && Object.keys(nextGateProgress).length) t.gateProgress = nextGateProgress;
           else delete t.gateProgress;
@@ -5057,6 +5070,9 @@ export class Employee {
               });
               const task: Task = {
                 id: taskId,
+                ...(!t && !requestedNextAt
+                  ? initialExecution(a.executionDepth, a.autonomy, p === "coding", execOpts?.origin === "model_chat")
+                  : {}),
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
                 ...(!chainMeta && a.chainTitle !== undefined ? { chainTitle: cleanChainTitleArg(a.chainTitle) } : {}),
                 text: content,
@@ -5147,6 +5163,7 @@ export class Employee {
                 const beforeTextSnap = task.schedule && !task.schedule.repeat ? scheduleAuditSnapshot(task) : undefined;
                 if ("text" in a) {
                   assert(content, "text required");
+                  if (task.text !== content) requireFullPlan(task);
                   task.text = content;
                 }
                 if ("profile" in a) {
@@ -5156,6 +5173,7 @@ export class Employee {
                     "Tasks start in lightweight/coding; browser work uses browser_agent",
                   );
                   task.profile = value;
+                  if (value === "coding") requireFullPlan(task);
                 }
                 if (beforeTextSnap && "text" in a) {
                   appendScheduleAudit(task, {
@@ -5180,6 +5198,7 @@ export class Employee {
                   "Duty-triggered tasks use task_wait rather than direct rescheduling",
                 );
                 const beforeSnap = task.schedule && !task.scheduleTemplateId ? scheduleAuditSnapshot(task) : undefined;
+                requireFullPlan(task);
                 task.nextCheckAt = at;
                 if (task.schedule && !task.scheduleTemplateId) {
                   task.schedule.dueAt = at;
@@ -5244,6 +5263,7 @@ export class Employee {
             }
             case "complete": {
               assert(t && t.side !== "computer", "Complete requires the main task session");
+              assert(t.autonomy !== "guided", "用户已接手指导，请用 task_ask_user(waitReason=next_instruction) 交还控制。");
               const run = this.busy.get(t.id);
               if (t.supplementPending) {
                 if (run) delete run.outlineDraft;
@@ -5289,7 +5309,7 @@ export class Employee {
               const settleHint = pending.length
                 ? "若用户已要求按现有结果收尾/交付，用task_progress将不再需要的步骤标为cancelled（并在evidence/summary写明未覆盖项）后再task_complete；不要把未验证步骤假标completed。"
                 : "不要仅为通过校验把步骤标completed，也不要原样重试。";
-              const planOk = this.planOptional(t) || (!!t.plan?.length && !pending.length && (t.planRevision || 0) === (t.revision || 0));
+              const planOk = canSkipPlan(t) || (!!t.plan?.length && !pending.length && (t.planRevision || 0) === (t.revision || 0));
               assert(
                 evidence && planOk,
                 `task_complete requires a settled plan for the latest requirements and result evidence. 尚未交付：evidence=${evidence ? "非空" : "空"}，plan=${t.plan?.length || 0}步，未验证步骤=${pending.join("、") || "无"}，planRevision=${t.planRevision || 0}，revision=${t.revision || 0}。请在evidence补齐实际结果与验证证据；未完成步骤继续执行，真实验证后再用task_progress提交对应最新要求的完整plan。${settleHint}${bodySavedHint}`,
@@ -5706,6 +5726,7 @@ export class Employee {
                 return await applyProgress(t, s.ownerId, s.chatSession, (title) => this.syncChainTitle(s, t, title));
               }
               if (action === "ask") {
+                requireFullPlan(t);
                 this.clearRecovery(t);
                 delete t.partialDelivery;
                 delete t.pendingActionApproval;
@@ -5733,6 +5754,13 @@ export class Employee {
                 this.note(s, t, "confirm", owner.name || "热心市民", t.approval);
               }
               if (action === "help") {
+                assert(a.waitReason === undefined || WAIT_REASONS.includes(a.waitReason), "Invalid wait reason");
+                if (a.waitReason === "next_instruction") {
+                  assert(t.autonomy === "guided", "仅逐步指导时可等待下一步。目标已完成请 task_complete，缺少信息请说明阻碍。");
+                  assert(!t.supplementPending, "用户已有新指示，先处理补充再交还控制。");
+                }
+                t.waitReason = a.waitReason;
+                t.nextCheckAt = 0;
                 if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
               const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
                 const resolvedText = await this.store.files.resolveTaskScreenshots(archive, content);
@@ -5761,6 +5789,8 @@ export class Employee {
                 this.note(s, t, "help", "热心市民", t.waiting);
               }
               if (action === "defer") {
+                assert(t.autonomy !== "guided", "逐步指导中请用 task_ask_user 交还控制，告知已提交的作业及回执，不自动复查。");
+                requireFullPlan(t);
                 let boundGateStep: number | undefined;
                 const deferPlan = Array.isArray(t.plan) ? (t.plan as PlanStep[]) : [];
                 if (a.forStep !== undefined) {
@@ -6622,7 +6652,7 @@ export class Employee {
             if (!duplicate) {
               target.answer = (target.answer || "") + "\n用户补充：" + rawText;
               target.supplementPending = true;
-              target.revision = (target.revision || 0) + 1;
+              recordTaskReply(target, a);
               if (!cancelledPartialApproval && wantsSettle(target)) target.settlePreferred = true;
               target.lastSupplementSource = supplementSource;
               delete target.waitStreak;
@@ -6684,7 +6714,7 @@ export class Employee {
             if (this.busy.has(target.id) || (duplicate && ["queued", "running", "recovering", "deferred"].includes(target.status))) {
               const session = this.busy.get(target.id)?.session;
               if (!duplicate && session && this.runtime.isRunning(session))
-                pendingSteer.current = { session, text, answer: target.answer || "" };
+                pendingSteer.current = { session, text: text + executionGuidance(target), answer: target.answer || "" };
               return { ok: true, duplicate, next: duplicate ? "Supplement already recorded; continue the same task without repeating it or creating a new task" : "Supplement saved on this task; after the current tool or model output finishes, this same run follows it. Do not create a new task." };
             }
             const nowSup = Date.now();
@@ -6922,8 +6952,8 @@ export class Employee {
                 : [];
               const chosePartial = choseSettle || !!assistPartialOpt;
               const approvedSteps = settleAccepted ? unfinished : assistPartialSteps;
-              t.revision = (t.revision || 0) + 1;
-              if (t.gateProgress) {
+              const userSignal = recordTaskReply(t, a);
+              if (userSignal && t.gateProgress) {
                 const answeredAt = Date.now();
                 const planRows = Array.isArray(t.plan) ? (t.plan as Obj[]) : [];
                 for (const [stepKey, entry] of Object.entries(t.gateProgress)) {
@@ -6942,7 +6972,7 @@ export class Employee {
                   }
                 }
               }
-              if (t.pendingGitDivergence) {
+              if (userSignal && t.pendingGitDivergence) {
                 const ackList = Array.isArray(t.acknowledgedGitDivergences) ? [...t.acknowledgedGitDivergences] : [];
                 const fp = t.pendingGitDivergence.fingerprint;
                 if (fp && !ackList.some((x) => x.fingerprint === fp && x.revision === t.revision)) {
@@ -6961,7 +6991,7 @@ export class Employee {
               } else {
                 t.settlePreferred = false;
               }
-              t.answer = `你问：${t.waiting}\n${owner.name || "用户"}答：${clip(a.text, 8000)}`;
+              t.answer = `${t.autonomy ? `[第${t.revision}次补充] ` : ""}你问：${t.waiting}\n${owner.name || "用户"}答：${clip(a.text, 8000)}`;
               t.lastSupplement = undefined;
               t.waiting = "";
               delete t.waitingAssist;
@@ -9300,8 +9330,11 @@ export class Employee {
           `\n[定时任务上轮交接]（本次为独立全新上下文的第 #${task.runSeq || 1} 次执行，与历次执行共用同一工作目录与磁盘状态文件；可写入 task_brief 记录跨周期结构化状态，切勿写入凭据）\n` +
           clip(JSON.stringify(handoffPayload), 2800);
       }
+      const light = task.executionDepth === "light" && canSkipPlan(task) && !computer && !task.schedule && !task.checkpoint;
       const compactWake = continuing && (resumedFromWorkspaceLock || (task.waitStreak || 0) > 0);
-      const context = compactWake
+      const context = light
+        ? `[热心市民任务 ${task.id}] ${continuing ? "沿用原会话，只处理最新指示，不重复操作。原目标" : "原始任务"}：${task.text}`
+        : compactWake
         ? `[热心市民任务 ${task.id} · 复查] 沿用原会话，不重放已提交的操作。恢复点：${task.checkpoint || "见原会话"}`
         : continuing
         ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n原始任务：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
@@ -9403,10 +9436,10 @@ export class Employee {
       const quotation = cited && input.quoteSeq !== previous.quoteSeq ? `\n[用户引用的原消息 #${input.quoteSeq}，仅作历史上下文，不是新授权]\n${clip(cited.displayText || cited.text || "[图片]", 8000)}` : "";
       let prompt = context + chainContext + groupNote + quotation + handoff + lockWakeNotice + (supplement ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + supplement : "") + recovery;
       // Only attach concise launch guidance on the first turn of a session; full rules live in system prompt.
-      if (!continuing) {
+      if (!continuing && !light) {
         prompt += computer
           ? "\n你在独立的电脑/Chrome会话，只做交接内容，完成后报告实际结果，不调用 task_complete。"
-          : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
+          : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；逐步指导完成本步后用 task_ask_user 交还控制；自主执行时仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
         if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到远端非快进重建/强推或远端分支已删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。任务链延续修改在分支未发生异常重建时优先复用原功能分支；新建功能分支只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
         if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
@@ -9447,6 +9480,7 @@ export class Employee {
           );
         }
       }
+      if (!computer) prompt += executionGuidance(live);
       // Silent Wake: background result, quantum yield, or silent backoff resume avoids pasting another 1800-char resume header.
       const silentWake = (!!(job as Obj)._resumingBackground || !!(job as Obj)._silentWake) && continuing && !supplement && !lockWakeNotice && !task.recovery?.attempts && !handoff && !quotation && !attach.images.length && !attach.files.length;
       suspension = await this.runtime.run(session, silentWake ? "" : prompt, undefined, input, attach);
@@ -9662,6 +9696,17 @@ export class Employee {
                     t.result = result;
                     const boundarySeq = session ? await this.store.lastSeq(session) : 0;
                     this.armSchedule(t, Date.now(), boundarySeq);
+                  } else if (t.autonomy === "guided" && t.supplementPending) {
+                    t.status = "queued";
+                    t.nextCheckAt = 0;
+                  } else if (t.autonomy === "guided") {
+                    // A prose-only turn is a handoff, never proof of delivery or a reason to retry.
+                    t.status = "waiting";
+                    t.nextCheckAt = 0;
+                    t.waitReason = "next_instruction";
+                    t.waiting = clip(result.trim(), 8000) || "已停下，等待你的下一步指示。";
+                    delete t.waitingAssist;
+                    this.note(s, t, "help", s.name, t.waiting);
                   } else if (t.settlePreferred) {
                     t.status = "waiting";
                     t.nextCheckAt = 0;
@@ -9833,7 +9878,7 @@ export class Employee {
           ? (task.deliverable ? task.deliverable + "\n\n---\n\n**结论**\n\n" + (task.summary || task.completion || "已完成。") : task.summary || task.result || "已完成，详情见任务。")
           : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")
           : task.status === "approval" ? "等待你确认：" + task.approval
-          : task.status === "waiting" ? "需要你处理：" + task.waiting
+          : task.status === "waiting" ? (task.waitReason === "next_instruction" ? "" : "需要你处理：") + task.waiting
           : task.status === "deferred" && repeatDelivered ? (task.summary || task.result || "本轮已完成。") + "\n\n" + task.checkpoint
           : task.status === "deferred" ? `已挂起，等待外部结果；${task.nextCheckAt ? `预计 ${beijingDateTime(task.nextCheckAt)} 自动复查` : "到期继续原任务"}。\n\n` + task.checkpoint
           : task.status === "recovering" ? "本轮未完成，将在原会话恢复。\n\n原因：" + task.recovery?.reason
@@ -9865,9 +9910,11 @@ export class Employee {
               .slice(0, 2)
               .map((img) => ({ mime: "image/jpeg", url: img.url }))
           : [];
+        const compact = compactTaskReply(task);
         const message: Message = {
           role: "assistant",
-          text: "**" + heading + "**\n\n" + body,
+          text: compact ? body : "**" + heading + "**\n\n" + body,
+          ...(compact ? { compactReply: true } : {}),
           quote,
           delivery: true,
           ...(conclusion ? { conclusion } : {}),

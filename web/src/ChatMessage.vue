@@ -96,9 +96,9 @@ const attachedTasks = computed(() => (props.message.tasks || []).filter((task) =
 const topicStatus = computed(() => props.topicContext ? (props.taskStatus?.[props.topicContext.id] ?? props.topicContext.status) : "");
 const topicDeleted = computed(() => topicStatus.value === "deleted");
 const topicTitle = computed(() => cleanTaskTitle(props.topicContext?.title) || (topicDeleted.value ? "已删除的任务" : "关联任务"));
-const showTopicHeader = computed(() => !!props.topicContext && !props.continued);
+const showTopicHeader = computed(() => !!props.topicContext && !props.continued && !props.message.compactReply);
 const promotedTopicTask = computed(() => showTopicHeader.value && attachedTasks.value.some((task) => task.id === props.topicContext.id));
-const footerTasks = computed(() => promotedTopicTask.value ? attachedTasks.value.filter((task) => task.id !== props.topicContext.id) : attachedTasks.value);
+const footerTasks = computed(() => props.message.compactReply ? [] : promotedTopicTask.value ? attachedTasks.value.filter((task) => task.id !== props.topicContext.id) : attachedTasks.value);
 const resolvedTaskMap = computed(() => {
   const map = new Map();
   for (const refItem of props.message.taskRefs || []) {
@@ -313,6 +313,7 @@ onBeforeUnmount(() => {
         <strong v-else-if="!mine && !continued">{{ sender.name }}</strong>
         <span v-if="!mine && !continued && sender.kind === 'user' && message.author" class="author-tag">用户</span>
         <time v-if="message.at">{{ shortTime(message.at) }}</time>
+        <button v-if="message.compactReply && attachedTasks.length === 1" type="button" class="chat-reply" aria-label="查看执行记录" title="查看执行记录" :disabled="statusOf(attachedTasks[0]) === 'deleted'" @click="emit('task', attachedTasks[0].id)"><Icon name="tasks" :size="13" /><span class="reply-label">执行记录</span></button>
         <button v-if="copyableText" type="button" class="chat-reply" :class="{ done: copied }" :aria-label="copied ? '已复制' : '复制消息'" :title="copied ? '已复制' : '复制'" @click="copyMessage"><Icon :name="copied ? 'check' : 'copy'" :size="13" /><span class="reply-label">{{ copied ? '已复制' : '复制' }}</span></button>
         <button v-if="canRefill" type="button" class="chat-reply" aria-label="重新编辑这条消息" title="回填到输入框重新编辑" @click="emit('refill', message)"><Icon name="edit" :size="13" /><span class="reply-label">重新编辑</span></button>
         <button v-if="source" type="button" class="chat-reply" :aria-label="replyLabel + '这条消息'" :title="replyLabel" @click="emit('quote', source)"><Icon name="reply" :size="13" /><span class="reply-label">{{ replyLabel }}</span></button>
@@ -369,7 +370,7 @@ onBeforeUnmount(() => {
         </span>
         <span v-else>已送达</span>
       </div>
-      <div v-if="canExport" ref="exportEl" class="chat-export">
+      <div v-if="canExport && !message.compactReply" ref="exportEl" class="chat-export">
         <div class="chat-export-actions">
           <button type="button" class="chat-export-toggle" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>
           <button v-if="canPreview" type="button" class="chat-export-toggle chat-export-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>

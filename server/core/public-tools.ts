@@ -4,6 +4,7 @@ import type { Tool } from "./provider";
 import type { Obj } from "./util";
 import { omittable } from "./tool-args";
 import { MEMORY_CLAIM_MAX } from "./memory";
+import { WAIT_REASONS } from "./task-execution";
 
 export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交）。验证类产物须有具体结论和可核对的证据（截图、实测数据或测试输出等），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
 
@@ -134,6 +135,8 @@ export type ToolContext = {
 export function employeeTools(ctx: ToolContext): Tool[] {
   const out: Tool[] = [];
   const task = ctx.kind === "task";
+  const autonomy = str("用户明确逐步指示、先看效果再决定用 guided；明确交给你完成或结束指导并收尾用 auto。续做时省略保持原状态。", { enum: ["guided", "auto"] });
+  const replyKind = str("input 仅补齐所问参数，step 为逐步指导的下一步，change 为新增或改变目标、约束、验收标准。其他回复省略，审批仅由用户操作。", { enum: ["input", "step", "change"] });
   out.push(tool("employee_status",
     "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数；默认过滤已结束的周期定时子任务，保留定时模板及其 scheduleStats 和进行中子任务）、最近运行、相关记忆和待确认记忆、可用场景。传 templateId 可列出指定定时模板的历史执行子任务。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
     { taskId: str("只看这条任务的完整记录（任务 ID）；省略返回总览", { minLength: 1 }),
@@ -163,6 +166,10 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   }
   {
     const createProps: Record<string, any> = {
+      ...(ctx.kind === "chat" ? {
+        executionDepth: str("单个明确、低风险、可立即核验的动作选 light；多目标、持续跟进、复杂交付或高风险选 full。", { enum: ["light", "full"] }),
+        autonomy,
+      } : {}),
       instructions: instructions("任务目标、范围、明确约束和可感知的交付效果，保留用户原话；不写工具名/动作名，也不擅自预设未要求的底层实现或自起服务方案"),
       title: str("可选：简短明确的任务标题（1–80 字），例如「PC&Console 指标筛选埋点 (#1120427644140165979)」，便于任务列表和 # 引用快速区分；省略时自动从指令提取", { minLength: 1, maxLength: 80 }),
       chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」「Compare 游戏对比改造」；建链或传入后会整体同步到该任务链所有节点，用于疆域图缩小全览显示", { minLength: 1, maxLength: 80 }),
@@ -199,8 +206,8 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         obj({ command: one("set_instructions"), instructions: instructions("新的任务内容") }, ["command", "instructions"]),
         obj({ command: one("set_profile"), profile }, ["command", "profile"]),
         obj({ command: one("reschedule"), runAt: beijing("新的执行时间"), delayMinutes: delayMinutes("多久后执行") }, ["command"]),
-        obj({ command: one("resume"), supplement: str("要追加给任务的补充要求，1–8000 字", { minLength: 1, maxLength: 8000 }) }, ["command"]),
-        obj({ command: one("answer"), answer: str("给等待中任务的回答，1–8000 字", { minLength: 1, maxLength: 8000 }) }, ["command", "answer"]),
+        obj({ command: one("resume"), autonomy, replyKind, supplement: str("要追加给任务的补充要求，1–8000 字", { minLength: 1, maxLength: 8000 }) }, ["command"]),
+        obj({ command: one("answer"), autonomy, replyKind, answer: str("给等待中任务的回答，1–8000 字", { minLength: 1, maxLength: 8000 }) }, ["command", "answer"]),
         obj({ command: { type: "string", enum: ["cancel", "stop"] } }, ["command"]),
       ], allowed) },
       ["taskId", "request"]));
@@ -239,6 +246,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       "遇到必须由用户提供的信息或处理的阻碍时提问并挂起，例如 OTP、扫码或决策。审批用 task_request_approval；等已提交作业或澄清用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就中断等待。可附选项、表单、截图或设置入口。必须单独调用。",
       {
         question: str("要对方补充或处理的内容，1–8000 字", { minLength: 1, maxLength: 8000 }),
+        waitReason: str("missing_info 缺必要参数，user_action 需本人操作，decision 待用户决策。逐步指导完成当前动作后用 next_instruction，question 只写本步结果和核验依据，保留现场等下一句。", { enum: [...WAIT_REASONS] }),
         kind: str("可选：协助类型，默认 general", { enum: [...ASSIST_KINDS] }),
         title: str("可选：协助卡片标题，1–80 字", { minLength: 1, maxLength: 80 }),
         hint: str("可选：额外操作提示或时效提醒，1–400 字", { minLength: 1, maxLength: 400 }),
@@ -433,7 +441,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         if (typeof a.dedupeKey !== "string" || !a.dedupeKey.trim())
           throw new ArgumentError("周期定时执行中派发独立任务必须提供业务唯一 dedupeKey");
       }
-      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile }));
+      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, executionDepth: a.executionDepth, autonomy: a.autonomy }));
     case "employee_task_manage": {
       const r = a.request, id = a.taskId;
       switch (r.command) {
@@ -447,8 +455,8 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         case "set_profile": return employee({ action: "update", id, profile: r.profile }, "task");
         case "reschedule": return employee({ action: "update", id, ...when(r, ".request") }, "task");
         case "cancel": return employee({ action: "done", id }, "task");
-        case "resume": return employee(defined({ action: "resume", id, text: r.supplement }), "task");
-        case "answer": return employee({ action: "answer", id, text: r.answer }, "task");
+        case "resume": return employee(defined({ action: "resume", id, text: r.supplement, autonomy: r.autonomy, replyKind: r.replyKind }), "task");
+        case "answer": return employee(defined({ action: "answer", id, text: r.answer, autonomy: r.autonomy, replyKind: r.replyKind }), "task");
         default: return employee({ action: "stop", id }, "task");
       }
     }
@@ -475,7 +483,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         settingsRoute: a.settingsRoute,
         settingsLabel: a.settingsLabel,
       });
-      return employee(defined({ action: "help", text: a.question, ...(Object.keys(assist).length ? { assist } : {}) }));
+      return employee(defined({ action: "help", text: a.question, waitReason: a.waitReason, ...(Object.keys(assist).length ? { assist } : {}) }));
     }
     case "task_wait": {
       if (a.resumeAt !== undefined && a.delayMinutes !== undefined) throw new ArgumentError("参数.resumeAt 和 参数.delayMinutes 最多填一个");

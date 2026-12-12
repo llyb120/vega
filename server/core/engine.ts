@@ -7,6 +7,7 @@ import { LocalAgents, LocalAgentUnavailable, localCwdExists } from "./local-agen
 import { TaskHandoffs, type HandoffRecord } from "./handoffs";
 import { dropEmployeeExternalMcp } from "./external-mcp";
 import { expandBuiltin } from "./builtins";
+import { executionGuidance, requireFullPlan } from "./task-execution";
 import { externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { validateContextRules } from "../../shared/context-rules";
@@ -1895,7 +1896,7 @@ export class Engine {
     }
     if (steer.some((message) => message.taskInput?.answer === snapshot)) return;
     const delta = delivered !== undefined && snapshot.startsWith(delivered) ? snapshot.slice(delivered.length).trim() : snapshot.trim();
-    if (delta) steer.push({ role: "user", text: delta, taskInput: { answer: snapshot } });
+    if (delta) steer.push({ role: "user", text: delta + executionGuidance(task), taskInput: { answer: snapshot } });
   }
   private async chatExecutionClient(session: string, message: Message, senderClientId?: string) {
     const text = message.text || "";
@@ -2916,7 +2917,7 @@ export class Engine {
               }).catch(() => "");
               phaseBriefAnchor = latestUser?.seq;
             }
-            dynamic = baseDynamic;
+            dynamic = baseDynamic + (assigned?.autonomy === "guided" ? "\n[逐步指导] 只执行当前委派的动作并核验，返回本步实际结果，后续由用户决定。" : "");
             sections.phaseBriefHash = phaseBriefText;
           } else {
             if (skillAnchor !== latestUser?.seq || skillCwd !== session.cwd) {
@@ -2990,6 +2991,7 @@ export class Engine {
               active: activeTasks, recentDone, other: scopedTasks.slice(-30).filter(t => !listed.has(t.id)).map(taskSummary),
             }) + "\n不要对 done 任务使用 resume；追问结果优先 employee_task_inspect，新的后续执行用 parentTaskId 建链。\n" + scheduleDigest(scopedTasks) : "";
             let recentDeliveredDone: Task | undefined;
+            let recentWait: Task | undefined;
             let recentDeliveryId: string | undefined;
             if (!focusedTaskId && !latestChat?.quote && !explicitRefs.length && !latestChat?.newTask && scopedTasks.length) {
               if (groupId && sourceGroup && groupMessage?.seq) {
@@ -3008,6 +3010,8 @@ export class Engine {
               if (recentDeliveryId) {
                 const candidate = scopedTasks.find((t) => t.id === recentDeliveryId) ?? (!groupId ? await worker?.findTask(recentDeliveryId) : undefined);
                 if (candidate?.status === "done" && !candidate.silent) recentDeliveredDone = candidate;
+                if (candidate?.status === "waiting" && candidate.waitReason &&
+                  (candidate.group?.groupId || "") === (groupId || "")) recentWait = candidate;
               }
             }
             if (
@@ -3105,6 +3109,8 @@ export class Engine {
               }
               else if (focusedTask.status === "failed") focusedGuidance = `该任务已失败，默认允许调用 employee_task_manage(resume) 原地继续，或调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
               else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止，默认允许调用 employee_task_manage(resume) 原地继续，除非用户明确指明开新任务或新分支。`;
+              else if (focusedTask.status === "waiting" && focusedTask.waitReason)
+                focusedGuidance = "用户若在回答问题或给出下一步，用 employee_task_manage(answer) 保留原现场；纯追问直接回答。";
               else if (focusedTask.status === "approval") focusedGuidance = focusedTask.partialDelivery
                 ? `该任务正在等待部分交付确认（status=approval）：如用户要批准接受当前成果，请引导用户在界面审批卡上点击批准；如用户补充了新前提或材料要求继续原任务，可调用 employee_task_manage(resume) 取消部分交付并原地续做（不会跳过未完成步骤）。`
                 : `该任务正在等待用户显式操作审批（status=approval），严禁调用 employee_task_manage(resume) 或 answer 绕过审批；请引导用户在界面审批卡上点击批准/拒绝，或在用户明确要求另起新任务时调用 employee_task_create。`;
@@ -3135,6 +3141,8 @@ export class Engine {
             const newTaskDirective = latestChat?.newTask
               ? "\n[本轮指令：/new 新任务] 用户明确要求用新任务执行本条请求（保留当前对话上下文，可参考上文及关联任务了解背景、单号和对象）。必须用 employee_task_create 新建独立任务执行，禁止用 employee_task_manage(resume) 续做之前的任务，也不要沿用旧任务的 dedupeKey；派单说明里把上下文中相关的背景、对象和最新要求写完整。\n" : "";
             dynamic = memories + taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
+            if (recentWait) dynamic += "\n[最近等待你的回复] " + JSON.stringify(taskSummary(recentWait)) +
+              "。仅在本条确实回应它时用 employee_task_manage(answer)；有歧义先澄清，不自动续做。";
             if (skillInstructions) dynamic += "\n" + skillInstructions;
           }
           dynamic += await tools.rules(model, assigned?.text);
@@ -3648,6 +3656,17 @@ export class Engine {
           return;
         }
         const settled = new Set<number>(), calls = reply.calls;
+        // The model may have generated an entire batch against the previous scope while the
+        // user took over. Close those calls in the transcript without dispatching them.
+        if (session.taskId && worker && !session.phaseRole && state.steer.some(m => m.taskInput?.answer) &&
+          (await worker.findTask(session.taskId))?.autonomy === "guided") {
+          for (const call of calls) {
+            await this.outcome(key, call, {
+              value: { error: "用户已接手指导，本批操作尚未执行。请只处理用户最新指示。" }, error: true,
+            }, emit, redact, true, undefined, session);
+          }
+          continue;
+        }
         const isPhase = (c: Call) => offered.has(c.name) && (c.name === "code_agent" || c.name === "browser_agent" || c.name === "ui_polish_agent") && !Object.hasOwn(c.arguments, "__invalidJson");
         const phaseIndices = calls.map((c, i) => (isPhase(c) ? i : -1)).filter((i) => i >= 0);
         const workspacePhase = phaseIndices.find((i) => calls[i].name === "code_agent" || calls[i].name === "ui_polish_agent");
@@ -3661,6 +3680,12 @@ export class Engine {
             }, emit, redact, true, undefined, session);
           }
           continue;
+        }
+        if (worker && session.taskId && !session.phaseRole && assigned?.executionDepth === "light" &&
+          (workspacePhase !== undefined || phaseIndices.length > 1)) {
+          await worker.updateTask(session.taskId, requireFullPlan, { schedule: false, notify: false });
+          cachedAssigned = undefined;
+          appendLoopNotice("已在原任务升级为完整执行，沿用已有回执，用 task_progress 维护计划并核验后交付。逐步指导的停止边界仍有效。");
         }
         const phaseMeta = new Map<number, NonNullable<Message["agentPhase"]>>();
         for (const i of phaseIndices) {
@@ -4115,6 +4140,15 @@ export class Engine {
         // User already steered during this tool batch: keep the same run so the next
         // model request sees it immediately, instead of ending and hoping a relaunch wins the race.
         sliceTurns++;
+        // A single silent DM dispatch needs no extra model round trip to acknowledge it.
+        // Keep the ordinary loop for errors, dedupe, other requests, and incoming steers.
+        if (isEmployeeDm && !reply.text?.trim() && !state.steer.length && calls.length === 1 &&
+          !outcomes[0]?.error && outcomes[0]?.task && !outcomes[0].value?.exists && !outcomes[0].value?.duplicate) {
+          const { name, arguments: args } = calls[0];
+          if ((name === "employee_task_create" && !args.runAt && !args.delayMinutes &&
+              (args.executionDepth === "light" || args.autonomy === "guided")) ||
+            (name === "employee_task_manage" && args.request?.command === "answer" && args.request.replyKind)) return;
+        }
         if (stop && !state.steer.length) return;
         // Yield Point 1: Cooperative turn-boundary time-slicing (zero overhead when uncontended; skips physical-desktop computer tasks).
         if (
