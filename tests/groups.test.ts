@@ -554,6 +554,16 @@ test("group avatars open in-group @-chat for every group employee (not private D
   assert.equal(openEmployeeEmits.length, 1, "GroupChat must route group member chat to in-group @-chat and only emit open-employee for explicit 1v1 private-chat shortcuts");
   assert.match(sidebar, /const unreadLabel = \(n\) => n > 99 \? "99\+" : String\(n\);/);
   assert.equal((sidebar.match(/class="unread"/g) || []).length, 2, "both employee and group rows show the count");
+  assert.match(
+    sidebar,
+    /<span v-else-if="waitingOf\(entry\)" class="count nav-label">\{\{ waitingOf\(entry\) \}\}<\/span>\s*<span v-if="entry\.unread" class="unread"[^>]*>\{\{ unreadLabel\(entry\.unread\) \}\}<\/span>\s*<\/button>/,
+    "employee unread badge must always sit at the far right after task count badges",
+  );
+  assert.match(
+    sidebar,
+    /<span v-if="chat\.unread" class="unread"[^>]*>\{\{ unreadLabel\(chat\.unread\) \}\}<\/span>\s*<\/button>/,
+    "group unread badge must stay at the far right",
+  );
   assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{\}\)/);
   const unread = await readFile("web/src/unread.js", "utf8");
   assert.match(unread, /app\(\)\.api\(`\/employees\/\$\{id\}\/chat\/read`, "POST", \{\}\)/);

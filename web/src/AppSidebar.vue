@@ -315,7 +315,6 @@ const createButtonTitle = computed(() => {
         >
           <span class="nav-avatar"><EmployeeAvatar :employee-id="entry.id" :name="entry.name" :avatar="entry.avatar" :animate="!entry.sleeping && !!entry.runningTasks" /><span v-if="employeeTone(entry)" :class="['avatar-dot', employeeTone(entry)]" aria-hidden="true"></span></span>
           <span class="nav-text nav-label"><strong class="truncate">{{ entry.name }}</strong><small :class="employeeTone(entry)">{{ employeeLine(entry) }}</small></span>
-          <span v-if="entry.unread" class="unread" :aria-label="entry.unread + ' 条未读消息'">{{ unreadLabel(entry.unread) }}</span>
           <span
             v-if="entry.attentionTasks"
             role="button"
@@ -329,6 +328,7 @@ const createButtonTitle = computed(() => {
           >{{ entry.attentionTasks }}</span>
           <span v-else-if="runningOf(entry)" class="count nav-label">{{ runningOf(entry) }}</span>
           <span v-else-if="waitingOf(entry)" class="count nav-label">{{ waitingOf(entry) }}</span>
+          <span v-if="entry.unread" class="unread" :aria-label="entry.unread + ' 条未读消息'">{{ unreadLabel(entry.unread) }}</span>
         </button>
       </template>
       <p v-if="!orderedEmployeeGroups.length" class="sidebar-empty nav-label">还没有热心市民</p>
@@ -415,6 +415,8 @@ const createButtonTitle = computed(() => {
 </template>
 <style scoped>
 .unread { flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; }
+.employee-item .count { flex: none; }
+.employee-item .count:has(+ .unread) { margin-right: -4px; }
 .count-action { cursor: pointer; transition: transform .12s ease, filter .12s ease; }
 .count-action:hover { filter: brightness(1.08); transform: scale(1.06); }
 .count-action:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
