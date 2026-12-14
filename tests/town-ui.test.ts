@@ -641,7 +641,7 @@ test("Classic mode keeps office thumbnail strip in chat column and adds traditio
 test("Town viewport reporting enforces request timeout, single guarded network retry, and timer cleanup", () => {
   for (const path of ["web/src/GroupPixelTown.vue", "web/src/TownStreetStrip.vue"]) {
     const src = readFileSync(path, "utf8");
-    assert.match(src, /const VIEWPORT_REQUEST_TIMEOUT_MS = 12_000;/, `${path} must define 12s viewport request timeout`);
+    assert.match(src, /const VIEWPORT_REQUEST_TIMEOUT_MS = 30_000;/, `${path} must define 30s viewport request timeout`);
     assert.match(src, /\{\s*timeout:\s*VIEWPORT_REQUEST_TIMEOUT_MS\s*\}/, `${path} must pass timeout option to /town/viewport POST`);
     assert.match(src, /err\?\.network && !err\?\.aborted/, `${path} must retry only on transient network errors`);
     assert.match(src, /isRetry:\s*true/, `${path} must cap viewport retry to a single retry`);

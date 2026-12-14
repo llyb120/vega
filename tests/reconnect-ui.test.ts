@@ -42,7 +42,7 @@ function mount(): any {
       return { ok: true, status: 200, json: async () => target.includes("/api/events") ? { ticket: "ticket" } : { ok: true } };
     },
     eventsSocket: null, eventsReady: false, eventsWasConnected: true, eventGeneration: 0,
-    eventReconnect: undefined, eventRetryDelay: 500, eventsWatchdog: undefined, eventCursor: "", lastEventAt: 0, EVENT_SILENCE_MS: 75000,
+    eventReconnect: undefined, eventRetryDelay: 500, eventsWatchdog: undefined, eventCursor: "", lastEventAt: 0, EVENT_SILENCE_MS: 120000,
     eventQueue: Promise.resolve(), closed: false,
     csrfToken: ref("csrf"), authenticated: ref(true), error: ref(""), clientListReady: ref(true), onlineClients: ref([{ id: "client" }]),
     current: ref({ id: "chat-1" }), employee: ref({ chatSession: "employee-chat" }), view: ref("employee"), pageSub: ref(""), employeeSession: ref(""), employeeSessionVersion: ref(0),
@@ -55,7 +55,7 @@ function mount(): any {
   const feed = (s: ReturnType<typeof mount>, value: any, stream = s.sockets.at(-1)) => stream.controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`));
   const feedRaw = (s: ReturnType<typeof mount>, raw: string, stream = s.sockets.at(-1)) => stream.controller.enqueue(encoder.encode(raw));
   const drop = (s: ReturnType<typeof mount>, stream = s.sockets.at(-1)) => stream.controller.error(Error("network"));
-  const watchdog = () => [...timers.values()].find((timer) => timer.ms === 75000);
+  const watchdog = () => [...timers.values()].find((timer) => timer.ms === 120000);
   return { ...methods, context, calls, sockets, timers, intervals, listeners, handled, feed, feedRaw, drop, watchdog, advance: (ms: number) => { now += ms; } };
 }
 async function connected(s: ReturnType<typeof mount>, ready: any = { type: "ready", epoch: "e1", seq: 0, replayed: false }) {
@@ -117,7 +117,7 @@ test("compatible request timeout covers the response body and clears after succe
     const failed = assert.rejects(result, (error: any) => error.network === true);
     await tick();
     assert(signal);
-    const timeout = [...s.timers.values()].find((timer) => timer.ms === 30000);
+    const timeout = [...s.timers.values()].find((timer) => timer.ms === 90000);
     assert(timeout, "sending cannot remain stuck on an older browser");
     timeout.fn();
     await failed;
@@ -139,9 +139,9 @@ test("a hidden tab with throttled timers is not disconnected while server heartb
   assert.equal(s.context.eventsSocket.readyState, 1);
   assert.equal(s.sockets.length, 1);
   assert.equal(s.context.eventsReady, true);
-  assert.equal(s.watchdog()!.ms, 75000);
-  // A real outage: no frames at all for 75s closes and reconnects.
-  s.advance(75000);
+  assert.equal(s.watchdog()!.ms, 120000);
+  // A real outage: no frames at all for 120s closes and reconnects.
+  s.advance(120000);
   s.watchdog()!.fn();
   await tick();
   assert.equal(s.context.eventsSocket.readyState, 3);
@@ -213,27 +213,27 @@ test("returning to a tab after a long silence reconnects at once", async () => {
   assert.equal(s.sockets.length, 2);
 });
 
-test("SSE keepalive comments refresh stream activity and wake-up after >30s silence reconnects proactively", async () => {
+test("SSE keepalive comments refresh stream activity and wake-up after >45s silence reconnects proactively", async () => {
   const s = mount();
   await connected(s);
-  // Raw SSE comment (`: keepalive`) arrives at t=26s: must update lastEventAt and re-arm the 75s watchdog.
+  // Raw SSE comment (`: keepalive`) arrives at t=26s: must update lastEventAt and re-arm the 120s watchdog.
   s.advance(25000);
   s.feedRaw(s, ": keepalive\n\n");
   await tick();
   assert.equal(s.context.lastEventAt, 26000);
-  assert.equal(s.watchdog()!.ms, 75000);
-  // Foreground return 20s after the keepalive (<30s wake threshold) keeps the live stream intact.
-  s.advance(20000);
+  assert.equal(s.watchdog()!.ms, 120000);
+  // Foreground return 30s after the keepalive (<45s wake threshold) keeps the live stream intact.
+  s.advance(30000);
   s.context.document.hidden = false;
   s.listeners.visibilitychange(); await tick(); await tick();
   assert.equal(s.sockets.length, 1);
-  // Foreground return after another 15s (35s since last bytes, >30s wake threshold, <75s watchdog) reconnects proactively.
-  s.advance(15000);
+  // Foreground return after another 20s (50s since last bytes, >45s wake threshold, <120s watchdog) reconnects proactively.
+  s.advance(20000);
   s.listeners.visibilitychange(); await tick(); await tick();
   assert.equal(s.sockets.length, 2);
 });
 
-test("stalled /events/subscribe requests time out after 12s and fall back to reconnecting SSE", async () => {
+test("stalled /events/subscribe requests time out after 30s and fall back to reconnecting SSE", async () => {
   const s = mount();
   await connected(s);
   s.feed(s, { type: "channel", channel: "chan-live" });
@@ -253,8 +253,8 @@ test("stalled /events/subscribe requests time out after 12s and fall back to rec
   s.syncEventSubscriptions();
   await tick();
   assert(subscribeSignal, "subscribe POST must carry an abort signal");
-  const subTimeout = [...s.timers.values()].find((timer) => timer.ms === 12000);
-  assert(subTimeout, "subscribe POST must time out after 12000ms");
+  const subTimeout = [...s.timers.values()].find((timer) => timer.ms === 30000);
+  assert(subTimeout, "subscribe POST must time out after 30000ms");
   subTimeout.fn();
   for (let i = 0; i < 20 && s.sockets.length < 2; i++) await tick();
   assert.equal(subscribeSignal.aborted, true);

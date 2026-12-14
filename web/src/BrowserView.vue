@@ -382,7 +382,7 @@ async function capture(tab, resume = false) {
     // Headers alone don't mean the server is delivering SSE events.
     connectTimer = setTimeout(
       () => lost({ code: 1006, reason: "等待实时通道就绪超时" }),
-      15000,
+      30000,
     );
     ws.onclose = lost;
     ws.onmessage = async (event) => {

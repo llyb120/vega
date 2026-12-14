@@ -44,7 +44,7 @@ const activeCount = ref(0);
 const urgentNpcs = shallowRef([]);
 
 const VIEWPORT_HEARTBEAT_MS = 60_000;
-const VIEWPORT_REQUEST_TIMEOUT_MS = 12_000;
+const VIEWPORT_REQUEST_TIMEOUT_MS = 30_000;
 const VIEWPORT_RETRY_DELAY_MS = 1_200;
 let engine = null;
 let mountToken = 0;

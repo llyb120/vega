@@ -67,7 +67,7 @@ test("stopTaskFeedbackMessage distinguishes confirmed stop vs background termina
   );
 });
 
-test("App.vue httpApi enforces a 20s timeout on /control, /cancel and group task control POSTs instead of hanging forever", async () => {
+test("App.vue httpApi enforces a 60s timeout on /control, /cancel and group task control POSTs instead of hanging forever", async () => {
   const code = between(appSource, "function isChatSend(", "const inspectedSession =");
   const timers = new Map<number, { fn: () => void; ms: number }>();
   let nextTimer = 1;
@@ -112,7 +112,7 @@ test("App.vue httpApi enforces a 20s timeout on /control, /cancel and group task
     const pending = httpApi(path, "POST", { action: "stop" });
     assert.equal(timers.size, 1, `${path} must arm a finite timeout`);
     const [timerEntry] = [...timers.values()];
-    assert.equal(timerEntry.ms, 20000, `${path} should use 20000ms timeout`);
+    assert.equal(timerEntry.ms, 60000, `${path} should use 60000ms timeout`);
     timerEntry.fn();
     await assert.rejects(
       () => pending,

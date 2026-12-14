@@ -414,7 +414,7 @@ let eventsSocket,
   closed = false,
   sessionRequest = 0,
   employeeRefreshTimer;
-const EVENT_SILENCE_MS = 75000;
+const EVENT_SILENCE_MS = 120000;
 const visitedEmployeeTabs = ref(new Set(["chat"]));
 function markEmployeeTabVisited(tab) {
   if (!tab || tab === "browser" || visitedEmployeeTabs.value.has(tab)) return;
@@ -724,10 +724,10 @@ async function httpApi(path, method = "GET", data, options) {
   let timedOut = false;
   const callerSignal = options?.signal;
   const timeout = options?.timeout ?? (
-    path === "/events" ? 15000
-      : path === "/employee/activity" ? 8000
-      : isControlOrCancel(path, normalizedMethod) ? 20000
-      : (normalizedMethod === "GET" || isChatSend(path, normalizedMethod, data)) ? 30000
+    path === "/events" ? 45000
+      : path === "/employee/activity" ? 20000
+      : isControlOrCancel(path, normalizedMethod) ? 60000
+      : (normalizedMethod === "GET" || isChatSend(path, normalizedMethod, data)) ? 90000
       : 0
   );
   // Older mobile WebViews support AbortController but not AbortSignal.timeout / AbortSignal.any.
@@ -827,7 +827,7 @@ function syncEventSubscriptions() {
   }
   const seq = ++subscribeSeq;
   subscribedKey = key;
-  void httpApi("/events/subscribe", "POST", town ? { channel, sessions: ids, town } : { channel, sessions: ids }, { timeout: 12000 })
+  void httpApi("/events/subscribe", "POST", town ? { channel, sessions: ids, town } : { channel, sessions: ids }, { timeout: 30000 })
     .then(() => {
       if (generation === eventGeneration && eventsReady && currentSubscriptionKey() !== subscribedKey) {
         syncEventSubscriptions();
@@ -976,7 +976,7 @@ if (typeof townSubscribedGroup !== "undefined") {
 }
 function recoverEvents() {
   if (document.hidden || !authenticated.value || closed) return;
-  const wakeSilenceMs = Math.min(EVENT_SILENCE_MS, 30000);
+  const wakeSilenceMs = Math.min(EVENT_SILENCE_MS, 45000);
   if (!eventsReady || Date.now() - lastEventAt > wakeSilenceMs) connectEvents();
 }
 onMounted(() => {

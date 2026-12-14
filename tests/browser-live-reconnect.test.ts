@@ -122,7 +122,7 @@ test("SSE headers without a ready event do not leave the view connecting forever
   const s = mount(t);
   await s.capture(s.tab); await settle();
   assert.equal(s.liveState.value, "connecting");
-  s.fire(15000);
+  s.fire(30000);
   assert.match(s.info.value, /自动重连/);
   s.fire(1000); await settle();
   assert.equal(s.opened.length, 2);

@@ -6,7 +6,7 @@ export const escapeXml = (value) => String(value ?? "").replace(/[&<>"]/g, (c) =
 
 export const ARCHIVED_IMG = /<img\b[^>]*\bsrc="(\/api\/(?:blobs|files)\/[^"]+)"[^>]*>/gi;
 
-const PREVIEW_FETCH_TIMEOUT_MS = 30_000;
+const PREVIEW_FETCH_TIMEOUT_MS = 90_000;
 
 function absoluteBlobSrc(html, origin = typeof location !== "undefined" ? location.origin : "") {
   return String(html || "").replace(
