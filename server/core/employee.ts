@@ -8944,6 +8944,7 @@ export class Employee {
             notes.push("电脑会话已恢复到任务绑定的客户端；历史网页结果来自服务端，不得复用旧标签/ref。先用 browser_tabs/browser_view 核对本机现场，不重放已提交的操作。");
           }
           stored.ownerId ||= planned.execution?.ownerId || initial.ownerId || undefined;
+          if (planned.scheduleTemplateId && !stored.scheduleTemplateId) stored.scheduleTemplateId = planned.scheduleTemplateId;
           stored.scene ||= scene;
           scene = stored.scene;
           await this.store.saveSession(stored);
@@ -8963,6 +8964,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
             planned.scheduleTemplateId || planned.chainId || planned.id),
           employeeId: this.employeeId,

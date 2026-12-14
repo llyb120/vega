@@ -4,6 +4,7 @@ import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 import { beijingDateTime, beijingParts, beijingTimestamp, formatBeijing } from "../../shared/time";
 import { formatUsdAmount } from "../../shared/token-budget";
+import { isSystemUsageTask, systemUsageTaskLabel } from "../../shared/usage-tasks";
 const props = defineProps({ api: Function, admin: Boolean, selfId: String, tokenBudget: Object });
 const emit = defineEmits(["open-budget"]);
 // Presets count natural days in Beijing time: 今天 is one day, the rest run back from today's midnight.
@@ -110,7 +111,13 @@ const activeBudgetChipLabel = computed(() => {
   }
   return "";
 });
-const taskLabel = (row) => row.text || (row.task ? "任务记录已删除" : "普通会话");
+const taskLabel = (row) => {
+  if (row.text) return row.text;
+  const sys = systemUsageTaskLabel(row.task);
+  if (sys) return sys;
+  if (row.isSchedule) return "定时任务已删除";
+  return row.task ? "任务记录已删除" : "普通会话";
+};
 onMounted(load);
 </script>
 <template>
@@ -187,7 +194,7 @@ onMounted(load);
     <section class="card">
       <div class="card-head">
         <h3>按任务统计</h3>
-        <p class="hint">{{ displayedRange }}共 {{ formatTokens(page.total) }} 项，按任务创建时间从新到旧排列；已删除任务和普通会话排在末尾，按最近用量时间排列。</p>
+        <p class="hint">{{ displayedRange }}共 {{ formatTokens(page.total) }} 项，同一定时任务的各次执行已合并，按任务创建时间从新到旧排列；系统作业、普通会话和已删除任务排在末尾，按最近用量时间排列。</p>
       </div>
       <div class="task-table" role="table" aria-label="按任务统计的用量">
         <div class="task-row task-header" :class="{ admin: isAdmin }" role="row">
@@ -203,7 +210,11 @@ onMounted(load);
         </div>
         <div v-for="row in page.tasks" :key="row.task + row.user + row.employee + row.last" class="task-row" :class="{ admin: isAdmin }" role="row">
           <span class="task-cell" role="cell">
-            <span class="truncate" :title="row.text || row.task">{{ taskLabel(row) }}</span>
+            <span class="task-title-line">
+              <span v-if="row.isSchedule" class="task-kind-badge schedule">{{ row.scheduleRuns ? `定时 · ${row.scheduleRuns} 次` : "定时" }}</span>
+              <span v-else-if="row.systemTask || isSystemUsageTask(row.task)" class="task-kind-badge system">系统</span>
+              <span class="truncate" :title="taskLabel(row)">{{ taskLabel(row) }}</span>
+            </span>
             <small v-if="row.cost" class="hint task-cost">
               <span v-if="row.cost.reportedUsd != null">回报 {{ formatCost(row.cost.reportedUsd) }}</span>
               <span v-if="row.cost.estimatedUsd != null">估算 {{ formatCost(row.cost.estimatedUsd) }}</span>
@@ -246,6 +257,10 @@ onMounted(load);
 .budget-chip { min-height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: 999px; }
 .cost-note { margin-top: 8px; }
 .task-cell { display: grid; min-width: 0; gap: 2px; }
+.task-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.task-kind-badge { flex: none; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
+.task-kind-badge.schedule { background: var(--accent-soft); color: var(--accent-text); }
+.task-kind-badge.system { background: var(--surface-3); color: var(--muted); }
 .task-cost { display: flex; flex-wrap: wrap; column-gap: 8px; overflow-wrap: anywhere; }
 .task-table { display: grid; border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
 .task-row { display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(0, 1fr) repeat(5, minmax(0, 0.8fr)) minmax(0, 1.1fr); align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12px; }

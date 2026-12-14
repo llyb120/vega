@@ -9,6 +9,7 @@ export type UsageScope = {
   session?: string;
   employee?: string;
   task?: string;
+  scheduleTemplateId?: string;
   scene?: string;
 };
 export const usageScope = (session: Session): UsageScope => ({
@@ -16,6 +17,7 @@ export const usageScope = (session: Session): UsageScope => ({
   session: session.id,
   employee: session.employeeId,
   task: session.taskId,
+  ...(session.scheduleTemplateId ? { scheduleTemplateId: session.scheduleTemplateId } : {}),
   scene: session.scene,
 });
 export type UsageCounts = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number; reasoningTokens?: number };

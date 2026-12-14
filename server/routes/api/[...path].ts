@@ -3,6 +3,7 @@ import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
 import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
 import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
+import { isSystemUsageTask, systemUsageTaskLabel } from "../../../shared/usage-tasks";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
 import { getWorkPrinciples, setWorkPrinciples } from "../../core/work-principles";
 import {
@@ -1680,8 +1681,7 @@ export default defineEventHandler(async (event) => {
         ...tasks.tasks.map((row) => row.user),
       ].filter(Boolean))];
       const employeeIds = [...new Set(tasks.tasks.map((row) => row.employee).filter(Boolean))];
-      const LEGACY_THOUGHTS_USAGE_TASK = "__thoughts__";
-      const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && id !== LEGACY_THOUGHTS_USAGE_TASK))];
+      const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && !isSystemUsageTask(id)))];
       const [userRows, employeeEntries, tasksById] = await Promise.all([
         neededUserIds.length
           ? store.all(`SELECT id,username FROM web_users WHERE id IN (${neededUserIds.map(() => "?").join(",")})`, ...neededUserIds)
@@ -1690,6 +1690,7 @@ export default defineEventHandler(async (event) => {
         store.employeeTasksByIds(taskIds),
       ]);
       const names = new Map(userRows.map((row) => [String(row.id), String(row.username)]));
+      const userDisplayName = (id: string) => names.get(id) || (id === "__system__" ? "系统" : id);
       const employees = new Map<string, string>(employeeEntries);
       const MASKED_COST = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingUsage: 0 };
       const rows = tasks.tasks.map((row) => {
@@ -1697,15 +1698,15 @@ export default defineEventHandler(async (event) => {
           hasSystemScope?: boolean;
           hasUserScope?: boolean;
         };
-        const linkedTask = cleanRow.task ? tasksById.get(cleanRow.task)?.task : undefined;
+        const sysLabel = systemUsageTaskLabel(cleanRow.task);
+        const linkedTask = cleanRow.task && !sysLabel ? tasksById.get(cleanRow.task)?.task : undefined;
         return {
           ...cleanRow,
           cost: !isAdmin && hasSystemScope ? { ...MASKED_COST } : cleanRow.cost,
-          userName: names.get(cleanRow.user) || cleanRow.user,
+          userName: userDisplayName(cleanRow.user),
           employeeName: employees.get(cleanRow.employee) || "",
-          text: cleanRow.task === LEGACY_THOUGHTS_USAGE_TASK
-            ? "思绪（历史）"
-            : String(linkedTask?.text || "").slice(0, 200),
+          text: sysLabel || String(linkedTask?.title || linkedTask?.text || "").slice(0, 200),
+          ...(sysLabel ? { systemTask: true } : {}),
           ...(linkedTask?.scheduleTemplateId ? { scheduleTemplateId: linkedTask.scheduleTemplateId } : {}),
           ...(typeof linkedTask?.runSeq === "number" ? { runSeq: linkedTask.runSeq } : {}),
         };
@@ -1727,7 +1728,7 @@ export default defineEventHandler(async (event) => {
         ...summary,
         cost: topCost,
         ...(byProviderScope ? { byProviderScope } : {}),
-        users: (isAdmin ? summary.users : [user.id]).map((id) => ({ id, name: names.get(id) || id })),
+        users: (isAdmin ? summary.users : [user.id]).map((id) => ({ id, name: userDisplayName(id) })),
         taskPage: { tasks: rows, total: tasks.total, page: tasks.page, pageSize: tasks.pageSize },
         self: user.id, admin: isAdmin,
       };

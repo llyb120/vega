@@ -185,6 +185,8 @@ export type Session = {
   scene?: string;
   stageSource?: string;
   taskId?: string;
+  /** Recurring Schedule Template ID when `taskId` is a per-run child task; preserved in token_usage so pruned runs stay merged. */
+  scheduleTemplateId?: string;
   employeeId?: string;
   localAgent?: boolean;
   /** 浏览器位置与执行位置解耦：只有用本机浏览器时才为 true。 */
@@ -1707,7 +1709,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined });
+      const copy = await this.newSession({ ...source, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];
@@ -1809,6 +1811,7 @@ export class Store {
       ownerId: source.ownerId,
       employeeId: source.employeeId,
       taskId: source.taskId,
+      ...(source.scheduleTemplateId ? { scheduleTemplateId: source.scheduleTemplateId } : {}),
       localAgent,
       localBrowser,
       localPlatform,
@@ -2191,19 +2194,30 @@ export class Store {
       ...(byProviderScope ? { byProviderScope } : {}),
     };
   }
-  /** One page of per-task totals; grouping, ordering and paging all run in SQL using indexed task/employee columns. */
+  /** One page of per-task totals; recurring schedule runs merge under their template ID in SQL (SQLite & MySQL safe). */
   async tokenUsageTasks(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user"; page?: number; pageSize?: number; includeProviderScopes?: boolean } = {}) {
     await this.ensureTokenUsageTable();
     const { filter, params } = this.usageFilter(opts);
     const page = Math.max(Math.trunc(opts.page || 1), 1), pageSize = Math.min(Math.max(Math.trunc(opts.pageSize || 20), 1), 100);
-    // Rows from plain chats have task='' and group by (user, '', employee) using indexed columns.
-    const keys = ` FROM token_usage${filter} GROUP BY user,task,employee`;
+    const rawTplJson = this.json("$.scheduleTemplateId");
+    const tplFromData = this.db.dialect === "mysql"
+      ? `CASE WHEN ${rawTplJson} IS NULL OR ${rawTplJson}='' OR ${rawTplJson}='null' THEN NULL ELSE ${rawTplJson} END`
+      : `NULLIF(${rawTplJson},'')`;
+    // Stage 1: group token_usage by indexed (user, task, employee) columns first.
     const scopeCols = opts.includeProviderScopes
       ? ",MAX(CASE WHEN provider_scope='system' THEN 1 ELSE 0 END) hasSystem,MAX(CASE WHEN provider_scope='user' THEN 1 ELSE 0 END) hasUser"
       : "";
-    const group = `SELECT user,task,employee,MIN(at) firstAt,MAX(at) lastAt,${this.usageTotalsSql()}${scopeCols}${keys}`;
-    const pageSql = `SELECT g.* FROM (${group}) g LEFT JOIN employee_tasks t ON g.task!='' AND t.id=g.task ORDER BY (t.created IS NULL),t.created DESC,g.lastAt DESC,g.user,g.task,g.employee LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
-    const countSql = `SELECT COUNT(*) n FROM (SELECT user,task,employee${keys}) g`;
+    const innerScopePass = opts.includeProviderScopes ? ",b.hasSystem,b.hasUser" : "";
+    const outerScopeCols = opts.includeProviderScopes ? ",MAX(hasSystem) hasSystem,MAX(hasUser) hasUser" : "";
+    const rawGroup = `SELECT user,task,employee,MIN(at) firstAt,MAX(at) lastAt,MAX(${tplFromData}) dataScheduleTpl,${this.usageTotalsSql()}${scopeCols} FROM token_usage${filter} GROUP BY user,task,employee`;
+    // Stage 2: map recurring schedule child runs to their schedule_template_id (live employee_tasks or saved data.$.scheduleTemplateId).
+    const resolvedTpl = `COALESCE(NULLIF(t.schedule_template_id,''),b.dataScheduleTpl)`;
+    const resolvedTask = `COALESCE(${resolvedTpl},b.task)`;
+    const mergedInner = `SELECT b.user,${resolvedTask} task,b.employee,b.firstAt,b.lastAt,b.n,b.input,b.output,b.cacheRead,b.cacheWrite,b.total,b.reportedNanos,b.estimatedNanos,b.unknownCost,b.missingUsage${innerScopePass},CASE WHEN ${resolvedTpl} IS NOT NULL AND b.task!=${resolvedTpl} THEN b.task ELSE NULL END runTaskId,CASE WHEN ${resolvedTpl} IS NOT NULL OR t.has_schedule=1 THEN 1 ELSE 0 END isSchedule,t.created rawCreated FROM (${rawGroup}) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task`;
+    const mergedGroup = `SELECT user,task,employee,MIN(firstAt) firstAt,MAX(lastAt) lastAt,SUM(n) n,SUM(input) input,SUM(output) output,SUM(cacheRead) cacheRead,SUM(cacheWrite) cacheWrite,SUM(total) total,SUM(reportedNanos) reportedNanos,SUM(estimatedNanos) estimatedNanos,SUM(unknownCost) unknownCost,SUM(missingUsage) missingUsage${outerScopeCols},COUNT(DISTINCT runTaskId) scheduleRuns,MAX(isSchedule) isSchedule,MAX(rawCreated) maxTaskCreated FROM (${mergedInner}) m GROUP BY user,task,employee`;
+    const sortCreated = "COALESCE(g.maxTaskCreated,tpl.created)";
+    const pageSql = `SELECT g.* FROM (${mergedGroup}) g LEFT JOIN employee_tasks tpl ON g.task!='' AND tpl.id=g.task ORDER BY (${sortCreated} IS NULL),${sortCreated} DESC,g.lastAt DESC,g.user,g.task,g.employee LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
+    const countSql = `SELECT COUNT(*) n FROM (SELECT DISTINCT b.user,${resolvedTask} task,b.employee FROM (SELECT user,task,employee,MAX(${tplFromData}) dataScheduleTpl FROM token_usage${filter} GROUP BY user,task,employee) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task) g`;
     let rows: any[];
     let total: number;
     if (page === 1) {
@@ -2222,6 +2236,9 @@ export class Store {
         user: String(row.user), task: row.task ? String(row.task) : "", employee: row.employee ? String(row.employee) : "",
         ...usageTotals(row),
         first: Number(row.firstAt), last: Number(row.lastAt),
+        ...(Number(row.isSchedule)
+          ? { isSchedule: true, ...(Number(row.scheduleRuns) > 0 ? { scheduleRuns: Number(row.scheduleRuns) } : {}) }
+          : {}),
         ...(opts.includeProviderScopes ? { hasSystemScope: Boolean(Number(row.hasSystem)), hasUserScope: Boolean(Number(row.hasUser)) } : {}),
       })),
       total, page, pageSize,

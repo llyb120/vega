@@ -430,6 +430,56 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
   assert.equal(adminUserOnly.status, 200);
   assert.equal(adminUserOnly.body.total, 100);
 
+  // Synthetic system tasks must show descriptive labels (never falling back to deleted task),
+  // and recurring schedule child runs must merge under their template title with run count.
+  await instance.store.putEmployeeTask(
+    "e_sched_usage",
+    "tpl_usage_1",
+    true,
+    Date.now() - 5000,
+    JSON.stringify({ id: "tpl_usage_1", title: "每日监控巡检", text: "每日监控巡检详细说明", createdAt: Date.now() - 5000, schedule: { repeat: { kind: "daily", time: "09:00" }, dueAt: Date.now() + 60000 } }),
+    { hasSchedule: true, scheduleTemplateId: null },
+  );
+  await instance.store.putEmployeeTask(
+    "e_sched_usage",
+    "run_usage_1",
+    false,
+    Date.now() - 3000,
+    JSON.stringify({ id: "run_usage_1", text: "每日监控巡检详细说明", createdAt: Date.now() - 3000, scheduleTemplateId: "tpl_usage_1", runSeq: 1 }),
+    { hasSchedule: false, scheduleTemplateId: "tpl_usage_1", scheduleRunSeq: 1 },
+  );
+  await instance.store.putEmployeeTask(
+    "e_sched_usage",
+    "run_usage_2",
+    false,
+    Date.now() - 1000,
+    JSON.stringify({ id: "run_usage_2", text: "每日监控巡检详细说明", createdAt: Date.now() - 1000, scheduleTemplateId: "tpl_usage_1", runSeq: 2 }),
+    { hasSchedule: false, scheduleTemplateId: "tpl_usage_1", scheduleRunSeq: 2 },
+  );
+  await instance.store.recordTokenUsage({ userId: admin.id, employee: "e_sched_usage", task: "run_usage_1", at: Date.now() - 2500, model: "openai/gpt-5", input: 10, output: 5, total: 15 });
+  await instance.store.recordTokenUsage({ userId: admin.id, employee: "e_sched_usage", task: "run_usage_2", at: Date.now() - 500, model: "openai/gpt-5", input: 20, output: 10, total: 30 });
+  await instance.store.recordTokenUsage({ userId: admin.id, employee: "e_sched_usage", task: "__memory_audit__", at: Date.now() - 400, model: "openai/gpt-5", input: 30, output: 10, total: 40 });
+  await instance.store.recordTokenUsage({ userId: "__system__", task: "__town_drama__", at: Date.now() - 300, model: "openai/gpt-5", input: 25, output: 5, total: 30 });
+
+  const adminUsageMerged = await admin.get("/usage");
+  assert.equal(adminUsageMerged.status, 200);
+  const schedRow = adminUsageMerged.body.taskPage.tasks.find((r: any) => r.task === "tpl_usage_1");
+  assert.ok(schedRow, "recurring runs must merge under tpl_usage_1");
+  assert.equal(schedRow.text, "每日监控巡检");
+  assert.equal(schedRow.isSchedule, true);
+  assert.equal(schedRow.scheduleRuns, 2);
+  assert.equal(schedRow.total, 45);
+  assert.equal(adminUsageMerged.body.taskPage.tasks.some((r: any) => r.task === "run_usage_1" || r.task === "run_usage_2"), false);
+
+  const auditRow = adminUsageMerged.body.taskPage.tasks.find((r: any) => r.task === "__memory_audit__");
+  assert.equal(auditRow?.text, "长期记忆审计");
+  assert.equal(auditRow?.systemTask, true);
+
+  const dramaRow = adminUsageMerged.body.taskPage.tasks.find((r: any) => r.task === "__town_drama__");
+  assert.equal(dramaRow?.text, "工作室剧场（NPC 台词）");
+  assert.equal(dramaRow?.systemTask, true);
+  assert.equal(dramaRow?.userName, "系统");
+
   // Removed group bot fallback: personal user: model of a bot removed from the group must redact to "个人配置" for other members
   const grp = await instance.engine.groups.create(
     { id: admin.id, role: "admin" },

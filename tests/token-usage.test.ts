@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Db, type Conn, type Op } from "../server/core/db";
 import { Store } from "../server/core/store";
+import { isSystemUsageTask, systemUsageTaskLabel } from "../shared/usage-tasks";
 
 test("token usage is recorded per user and totalled over the whole range in SQL", async () => {
   const store = await Store.open(":memory:");
@@ -310,5 +311,151 @@ test("Store listUngroupedEmployeeTasks & backfillEmployeeTaskGroup work atomical
   assert.ok(mysqlSql.some((s) => /^UPDATE\s+employee_tasks\s+SET\s+data=\?,\s*group_id=\?\s+WHERE\s+id=\?\s+AND\s+employee=\?\s+AND\s+group_id\s+IS\s+NULL$/i.test(s)));
   for (const s of mysqlSql) {
     assert.doesNotMatch(s, /\b(?:json_extract|PRAGMA|GLOB|INSERT\s+OR|ON\s+CONFLICT)\b/i, `Non-ANSI SQL: ${s}`);
+  }
+});
+
+test("tokenUsageTasks merges recurring schedule runs (live, legacy, and pruned) under their template ID with exact totals and pagination", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    // Recurring schedule template created earlier (t=100), plus one-shot schedule (t=150) and normal task (t=250)
+    await store.putEmployeeTask(
+      "e1",
+      "tpl-1",
+      true,
+      100,
+      JSON.stringify({ id: "tpl-1", title: "每小时服务巡检", text: "巡检详情", createdAt: 100, schedule: { repeat: { kind: "interval", minutes: 60 }, dueAt: 9999 } }),
+      { hasSchedule: true, scheduleTemplateId: null },
+    );
+    await store.putEmployeeTask(
+      "e1",
+      "run-1",
+      false,
+      200,
+      JSON.stringify({ id: "run-1", text: "巡检详情", createdAt: 200, scheduleTemplateId: "tpl-1", runSeq: 1 }),
+      { hasSchedule: false, scheduleTemplateId: "tpl-1", scheduleRunSeq: 1 },
+    );
+    await store.putEmployeeTask(
+      "e1",
+      "run-2",
+      false,
+      400,
+      JSON.stringify({ id: "run-2", text: "巡检详情", createdAt: 400, scheduleTemplateId: "tpl-1", runSeq: 2 }),
+      { hasSchedule: false, scheduleTemplateId: "tpl-1", scheduleRunSeq: 2 },
+    );
+    await store.putEmployeeTask(
+      "e1",
+      "oneshot-1",
+      false,
+      150,
+      JSON.stringify({ id: "oneshot-1", text: "明天发送周报", createdAt: 150, schedule: { dueAt: 500 } }),
+      { hasSchedule: true, scheduleTemplateId: null },
+    );
+    await store.putEmployeeTask(
+      "e1",
+      "normal-1",
+      false,
+      250,
+      JSON.stringify({ id: "normal-1", text: "普通任务", createdAt: 250 }),
+    );
+
+    // Usage on: legacy template-direct run, run-1 (user scope), run-2 (system scope), AND a pruned run-0 (not in employee_tasks, carries scheduleTemplateId in data)
+    await store.recordTokenUsage({ userId: "alice", employee: "e1", task: "tpl-1", at: 1000, input: 10, output: 5, total: 15, estimatedNanos: 100_000, providerScope: "user", usageComplete: true });
+    await store.recordTokenUsage({ userId: "alice", employee: "e1", task: "run-0-pruned", scheduleTemplateId: "tpl-1", at: 1500, input: 20, output: 10, total: 30, estimatedNanos: 200_000, providerScope: "user", usageComplete: true });
+    await store.recordTokenUsage({ userId: "alice", employee: "e1", task: "run-1", at: 2000, input: 30, output: 15, total: 45, reportedNanos: 300_000, providerScope: "user", usageComplete: true });
+    await store.recordTokenUsage({ userId: "alice", employee: "e1", task: "run-2", at: 4000, input: 40, output: 20, total: 60, estimatedNanos: 400_000, providerScope: "system", usageComplete: true });
+    await store.recordTokenUsage({ userId: "alice", employee: "e1", task: "normal-1", at: 2500, input: 5, output: 5, total: 10, estimatedNanos: 50_000, providerScope: "user", usageComplete: true });
+    await store.recordTokenUsage({ userId: "alice", employee: "e1", task: "oneshot-1", at: 1600, input: 8, output: 2, total: 10, estimatedNanos: 60_000, providerScope: "user", usageComplete: true });
+
+    // Page size 2 verifies countSql matches merged groups (3 total: tpl-1, normal-1, oneshot-1)
+    const p1 = await store.tokenUsageTasks({ userId: "alice", page: 1, pageSize: 2, includeProviderScopes: true });
+    assert.equal(p1.total, 3, "all 4 recurring schedule records must collapse into 1 merged template entry");
+    assert.deepEqual(p1.tasks.map((r) => r.task), ["tpl-1", "normal-1"], "merged schedule sorts by its latest run creation time (400 > 250)");
+    const tplRow = p1.tasks[0] as any;
+    assert.equal(tplRow.n, 4);
+    assert.equal(tplRow.input, 100);
+    assert.equal(tplRow.output, 50);
+    assert.equal(tplRow.total, 150);
+    assert.equal(tplRow.first, 1000);
+    assert.equal(tplRow.last, 4000);
+    assert.equal(tplRow.isSchedule, true);
+    assert.equal(tplRow.scheduleRuns, 3, "counts 3 distinct child runs (run-0-pruned, run-1, run-2) without double-counting legacy template row");
+    assert.equal(tplRow.hasSystemScope, true, "system scope from any merged run must propagate for non-admin cost masking");
+    assert.equal(tplRow.hasUserScope, true);
+    assert.deepEqual(tplRow.cost, {
+      reportedUsd: 300_000 / 1e9,
+      estimatedUsd: 700_000 / 1e9,
+      unknown: 0,
+      missingUsage: 0,
+    });
+
+    // Normal task carries no schedule flags
+    const normalRow = p1.tasks[1] as any;
+    assert.equal("isSchedule" in normalRow, false);
+    assert.equal("scheduleRuns" in normalRow, false);
+
+    // Page 2 holds the one-shot scheduled task with isSchedule: true and no scheduleRuns
+    const p2 = await store.tokenUsageTasks({ userId: "alice", page: 2, pageSize: 2 });
+    assert.equal(p2.total, 3);
+    assert.equal(p2.tasks.length, 1);
+    assert.equal(p2.tasks[0].task, "oneshot-1");
+    assert.equal((p2.tasks[0] as any).isSchedule, true);
+    assert.equal("scheduleRuns" in (p2.tasks[0] as any), false);
+  } finally {
+    await store.close();
+  }
+});
+
+test("tokenUsageTasks emits MySQL-safe JSON_UNQUOTE / DECIMAL SQL and shared/usage-tasks labels all synthetic jobs", async () => {
+  assert.equal(isSystemUsageTask("__memory_audit__"), true);
+  assert.equal(isSystemUsageTask("__town_drama__"), true);
+  assert.equal(isSystemUsageTask("__narrator__"), true);
+  assert.equal(isSystemUsageTask("__trigger_script__"), true);
+  assert.equal(isSystemUsageTask("__thoughts__"), true);
+  assert.equal(isSystemUsageTask("__future_job__"), true);
+  assert.equal(isSystemUsageTask("real-task-id"), false);
+  assert.equal(systemUsageTaskLabel("__memory_audit__"), "长期记忆审计");
+  assert.equal(systemUsageTaskLabel("__town_drama__"), "工作室剧场（NPC 台词）");
+  assert.equal(systemUsageTaskLabel("__narrator__"), "群聊旁白路由");
+  assert.equal(systemUsageTaskLabel("__trigger_script__"), "触发器脚本生成");
+  assert.equal(systemUsageTaskLabel("__thoughts__"), "思绪（历史）");
+  assert.equal(systemUsageTaskLabel("__future_job__"), "系统后台作业");
+  assert.equal(systemUsageTaskLabel("real-task-id"), "");
+
+  const captured: string[] = [];
+  class MockMysqlUsageDb extends Db {
+    readonly dialect = "mysql" as const;
+    protected async direct(_op: Op, sql: string) {
+      captured.push(sql);
+      if (/FROM\s+information_schema\.tables/i.test(sql)) return [{ table_name: "token_usage" }];
+      if (/FROM\s+information_schema\.columns/i.test(sql)) {
+        return ["id", "user", "at", "data", "task", "employee", "provider_scope", "scene", "provider"].map((name) => ({ name }));
+      }
+      if (/SELECT COUNT\(\*\) n/i.test(sql)) return [{ n: "1" }];
+      if (/FROM \(SELECT user,task,employee/i.test(sql)) {
+        return [{
+          user: "alice", task: "tpl-1", employee: "e1",
+          firstAt: "1000", lastAt: "2000", n: "2", input: "10", output: "5", cacheRead: "0", cacheWrite: "0", total: "15",
+          reportedNanos: null, estimatedNanos: "100000", unknownCost: "0", missingUsage: "0",
+          scheduleRuns: "2", isSchedule: "1",
+        }];
+      }
+      return [];
+    }
+    protected async acquire(): Promise<Conn> { return { query: (op, sql) => this.direct(op, sql) }; }
+    async close() {}
+  }
+
+  const mysqlStore = new (Store as any)(new MockMysqlUsageDb(), process.cwd(), false) as Store;
+  const page = await mysqlStore.tokenUsageTasks({ userId: "alice", page: 1, pageSize: 1 });
+  assert.equal(page.total, 1);
+  assert.equal(page.tasks[0].task, "tpl-1");
+  assert.equal((page.tasks[0] as any).isSchedule, true);
+  assert.equal((page.tasks[0] as any).scheduleRuns, 2);
+  const taskQueries = captured.filter((s) => /FROM token_usage[\s\S]*GROUP BY user,task,employee/i.test(s));
+  assert.equal(taskQueries.length, 2, "expected both pageSql and countSql on full page");
+  for (const sql of taskQueries) {
+    assert.match(sql, /JSON_UNQUOTE\(JSON_EXTRACT\(data,'\$\.scheduleTemplateId'\)\)/);
+    assert.doesNotMatch(sql, /\bjson_extract\(/);
+    assert.doesNotMatch(sql, /\bAS\s+INTEGER\b/i);
   }
 });
