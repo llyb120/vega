@@ -14,12 +14,13 @@ import {
   type UiPolishPhaseEvidence,
 } from "./agent-phase";
 import type { Task } from "./employee";
-import type { Message, Session, Store } from "./store";
+import { mergeCoverage, type Coverage } from "./coverage";
+import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
 import { formatRepeatLabel, type ScheduleAuditEntry } from "../../shared/schedule-calendar";
 
-export const TASK_BRIEF_KIND = "task_brief";
+export { TASK_BRIEF_KIND };
 export const templateBriefKey = (templateId: string) => `schedule-template:${templateId}`;
 const MAX_BRIEF_NOTES = 24;
 const MAX_BRIEF_NOTE_CHARS = 4000;
@@ -84,6 +85,8 @@ export type TaskBriefPhaseEntry = {
 export type TaskBrief = {
   parentSession: string;
   taskId?: string;
+  // Only on the specialist's own key. Never a note on the parent or schedule template.
+  coverage?: Coverage;
   notes: TaskBriefNote[];
   phases: TaskBriefPhaseEntry[];
   updatedAt: number;
@@ -159,6 +162,7 @@ export async function loadTaskBrief(store: Store, parentSession: string): Promis
     return {
       parentSession,
       taskId: saved.taskId,
+      ...(saved.coverage && { coverage: saved.coverage }),
       notes: Array.isArray(saved.notes) ? saved.notes : [],
       phases: Array.isArray(saved.phases) ? saved.phases : [],
       updatedAt: Number(saved.updatedAt || 0),
@@ -166,6 +170,36 @@ export async function loadTaskBrief(store: Store, parentSession: string): Promis
   }
   return { parentSession, notes: [], phases: [], updatedAt: 0 };
 }
+
+/** One active runner per phaseSession. The brief is keyed by stage.id, so parallel
+ * siblings cannot overwrite it or pay to load it in the coordinator's prompt. */
+export async function openPhaseCoverage(
+  store: Store, stage: Session, task: Task | undefined, requested: boolean, startSeq: number,
+) {
+  if (!requested && !startSeq && !stage.phaseRuns?.at(-1)?.resumed) return;
+  const brief = await loadTaskBrief(store, stage.id);
+  const cycle = JSON.stringify([stage.taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
+  if (brief.coverage?.cycle !== cycle) {
+    if (!requested) return;
+    brief.taskId = stage.taskId;
+    brief.coverage = { cycle, since: startSeq, revision: 0, items: [] };
+    brief.updatedAt = Date.now();
+    await store.save(TASK_BRIEF_KIND, stage.id, brief);
+  }
+  const run = {
+    state: brief.coverage,
+    async update(delta: Obj) {
+      const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified")
+        ? await readRows(store, stage.id) : [];
+      const next = mergeCoverage(run.state, delta, rows);
+      if (next === run.state) return;
+      await store.save(TASK_BRIEF_KIND, stage.id, { ...brief, coverage: next, updatedAt: Date.now() });
+      run.state = next;
+    },
+  };
+  return run;
+}
+export type PhaseCoverage = Awaited<ReturnType<typeof openPhaseCoverage>>;
 
 export async function upsertTaskBriefNote(
   store: Store,
@@ -481,6 +515,8 @@ export async function recordPhaseInBrief(
         else delete merged.unmetChecks;
       } else {
         const mergedEvidence = buildMergedEvidenceForVerification(entry.role, merged, codeEv);
+        // Re-evaluating the URL/command history must not erase remaining checks.
+        if (entry.evidence?.coverage) mergedEvidence.coverage = entry.evidence.coverage;
         const reEvaluated = evaluatePhaseVerification(entry.role, mergedEvidence, {
           checkpointed: latestCheckpointed,
           status: entry.status as PhaseStatus,

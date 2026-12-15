@@ -137,6 +137,7 @@ export function isUnreadMessage(m: Partial<Message> | undefined, user: string): 
   return m.role === "user" && !!m.author && m.actorId !== user;
 }
 export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
+export const TASK_BRIEF_KIND = "task_brief";
 export type DynamicPromptRecord = {
   snapshots: Record<string, Message[]>;
   sections?: import("./prompt").DynamicSections;
@@ -1232,6 +1233,7 @@ export class Store {
     for (const s of await this.sessionFamily(key)) {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
+      if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
       await this.files.remove(this.files.dir(s), s.ownerId);
     }
@@ -1248,6 +1250,7 @@ export class Store {
       // 已读位置是按 seq 记的：新历史从 1 重新数，旧位置留着会让以后的未读永远算成 0。
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
+      if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       await this.deleteDynamicPrompts(key);
       const session = await this.session(key);
       session.turnInProgress = false;

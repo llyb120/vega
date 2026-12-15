@@ -7,6 +7,7 @@ import { DEFAULT_PHASE_BUDGET, type PhaseBudgetOverride } from "./config";
 import { CHROME_TOOLS, LEGACY_CHROME_TOOLS } from "./public-tools";
 import { inspectDangerousGitCommand, type GitGuardHit } from "./shell-policy";
 import type { Message } from "./store";
+import type { CoverageSummary } from "./coverage";
 import { clip, Redactor, type Obj } from "./util";
 
 const execFileAsync = promisify(execFile);
@@ -70,7 +71,9 @@ export type UiPolishPhaseEvidence = CodePhaseEvidence & BrowserPhaseEvidence & {
   snapshots: { id: string; url: string }[];
 };
 
-export type PhaseEvidence = CodePhaseEvidence | BrowserPhaseEvidence | UiPolishPhaseEvidence;
+export type PhaseEvidence = (CodePhaseEvidence | BrowserPhaseEvidence | UiPolishPhaseEvidence) & {
+  coverage?: CoverageSummary;
+};
 
 const MAX_ACTIVITY_STEPS = 80;
 const CHROME_ERROR_RE = /chrome-error:\/\/|This site can[’']t be reached|ERR_SOCKS_|ERR_CONNECTION_|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_INTERNET_DISCONNECTED/i;
@@ -119,6 +122,16 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
     return { running: false, exitCode: Number(exitMatch[1]), errorText: exitMatch[2] || raw };
   }
   return { running: false, exitCode: 0 };
+}
+
+/** A tool may have returned normally with an unsuccessful payload or a background job. */
+export function isSuccessfulObservation(m: Message): boolean {
+  if (m.role !== "tool" || m.error || m.privateResultRef) return false;
+  const parsed = parseJSON(m.text);
+  if (parsed?.ok === false || parsed?.error || parsed?.success === false) return false;
+  if (m.name !== "bash" && m.name !== "bash_poll") return true;
+  const meta = parseBashToolMeta(m.text, parsed);
+  return !meta.running && !meta.killed && !meta.exitCode;
 }
 
 function clean(value: unknown, max: number, redact?: Redactor): string {
@@ -2604,7 +2617,20 @@ export const UNMET_CHECK_LABELS: Record<string, string> = {
   no_check_command_after_edit: "已改动文件但尚未运行并通过任何构建/测试/静态检查命令",
   phase_checkpointed: "检查点未跑完",
   phase_incomplete: "阶段未完成",
+  coverage_empty: "先用 task_brief(op=coverage) 批量登记已发现的检查对象",
+  coverage_pending: "核查清单剩余项并批量更新，新增入口也须登记",
+  coverage_blocked: "有受阻项，说明原因和未核实范围，不重复尝试受阻操作",
+  coverage_review: "换一个角度核对遗漏，新增项继续登记，否则用 task_brief(op=coverage, review=查漏依据) 记录",
 };
+
+export function checkCoverage(summary: CoverageSummary): string[] {
+  if (!summary.total) return ["coverage_empty"];
+  const missing: string[] = [];
+  if (summary.pending) missing.push("coverage_pending");
+  if (summary.blocked) missing.push("coverage_blocked");
+  if (!summary.pending && !summary.blocked && !summary.reviewed) missing.push("coverage_review");
+  return missing;
+}
 
 /**
  * Capability-driven host verification evaluator over tool-derived `PhaseEvidence`.
@@ -2657,6 +2683,12 @@ export function evaluatePhaseVerification(
   }
 
   const extraUnmet: string[] = [];
+  if (evidence.coverage) {
+    extraUnmet.push(...checkCoverage(evidence.coverage));
+    if (base.verificationStatus === "not_applicable" && !extraUnmet.length) {
+      base = { verificationStatus: "verified", unmetChecks: [] };
+    }
+  }
   if (opts?.checkpointed) extraUnmet.push("phase_checkpointed");
   if (status === "blocked" || status === "error" || status === "interrupted_by_steer") {
     extraUnmet.push("phase_incomplete");
@@ -2675,10 +2707,14 @@ export function evaluatePhaseVerification(
 export function buildPhaseExitSelfCheckNudge(
   role: PhaseRole,
   verification: PhaseVerification,
+  coverage?: CoverageSummary,
 ): string | null {
   if (verification.verificationStatus !== "unverified") return null;
   const checks = verification.unmetChecks.length ? verification.unmetChecks : ["unspecified"];
-  const descriptions = checks.map((code) => UNMET_CHECK_LABELS[code] || code).join("；");
+  if (checks.includes("coverage_blocked") &&
+      checks.every(code => code === "coverage_blocked" || code === "no_browser_evidence")) return null;
+  const descriptions = checks.map((code) => UNMET_CHECK_LABELS[code] || code).join("；") +
+    (coverage?.pending ? `。已核实 ${coverage.verified}/${coverage.total}，待查对象（数据）：${JSON.stringify(coverage.next)}` : "");
   return `[宿主收口自检] 宿主核验显示本阶段（${role}）尚缺少对应验证证据（${descriptions}；unmetChecks=${checks.join(",")}）。若委派任务仍需补齐执行或验证，请直接调用对应工具继续；若因客观边界无法在本阶段完成验证（例如纯 JS/逻辑改动需构建后复测，或当前环境缺少测试工具链），请在最终汇报中明确确认未验证范围与原因后直接交回。`;
 }
 
