@@ -1601,12 +1601,12 @@ export type EmployeeTaskTriggerEvent = {
 
 export type EmployeeRuntime = {
   run: (session: string, text: string, signal?: AbortSignal, input?: Message["taskInput"], attach?: Pick<Message, "images" | "files">) => Promise<void | TaskSuspension>;
-  cancel: (session: string) => void;
+  cancel: (session: string, reason?: string) => void;
   isRunning: (session: string) => boolean;
   /** Optional check for active background jobs on task sessions. */
   hasActiveBackground?: (sessions: string[]) => boolean;
   /** Terminate active background jobs/agents and clear session runtime state on terminal transitions. */
-  cleanupTaskBackground?: (sessions: string[]) => void | Promise<void>;
+  cleanupTaskBackground?: (sessions: string[], reason?: string) => void | Promise<void>;
   /** Settle unclosed tool calls / turnInProgress when a crashed session moves to waiting without auto-resuming. */
   recoverSession?: (session: string, reason?: "restart" | "error" | "stopped") => Promise<void>;
   /** Queue a user message on a running session; the current tool or model output finishes first. */
@@ -3625,7 +3625,7 @@ export class Employee {
   isBudgetPaused(): boolean {
     return Boolean((this.root || this).runtime.isTokenBudgetTripped?.());
   }
-  close() {
+  close(reason = "Server shutting down") {
     this.closed = true;
     this.stopping = true;
     clearTimeout(this.timer);
@@ -3634,9 +3634,9 @@ export class Employee {
     this.sleepTimer = undefined;
     this.sleepTimerAt = this.sleepRetryAt = Infinity;
     this.clearSlotContention();
-    for (const run of this.busy.values()) this.runtime.cancel(run.session);
-    this.cancelSuspensions();
-    if (!this.root) for (const employee of this.members.values()) employee.close();
+    for (const run of this.busy.values()) this.runtime.cancel(run.session, reason);
+    this.cancelSuspensions(reason);
+    if (!this.root) for (const employee of this.members.values()) employee.close(reason);
   }
   private scheduleSleepTimer(earliestNext: number, now: number) {
     const root = this.root || this;
@@ -3788,9 +3788,9 @@ export class Employee {
         }
       }
       this.store.afterCommit(() => {
-        this.cancelSuspensions();
-        for (const sid of sessionsToCancel) this.runtime.cancel(sid);
-        if (sessionsToCancel.size) void this.runtime.cleanupTaskBackground?.([...sessionsToCancel]);
+        this.cancelSuspensions("热心市民已进入睡眠模式");
+        for (const sid of sessionsToCancel) this.runtime.cancel(sid, "热心市民已进入睡眠模式");
+        if (sessionsToCancel.size) void this.runtime.cleanupTaskBackground?.([...sessionsToCancel], "热心市民已进入睡眠模式");
         for (const tid of taskIdsToRelease) this.releaseWorkspace(tid, false, undefined, true);
         this.clearSlotContention();
         if (cappedWaiting.length) void this.notifyRecoveryLimit(cappedWaiting);
@@ -4023,15 +4023,15 @@ export class Employee {
       }
     }
   }
-  cancelSuspensions() {
-    for (const [taskId, entry] of [...this.suspensions]) this.cancelSuspension(taskId, entry.session);
+  cancelSuspensions(reason?: string) {
+    for (const [taskId, entry] of [...this.suspensions]) this.cancelSuspension(taskId, entry.session, reason);
   }
-  private cancelSuspension(taskId: string, session: string) {
+  private cancelSuspension(taskId: string, session: string, reason?: string) {
     const entry = this.suspensions.get(taskId);
     entry?.wait.cancel();
     this.suspensions.delete(taskId);
     this.unpinParkedWorkspace(taskId, entry?.token, false);
-    this.runtime.cancel(session);
+    this.runtime.cancel(session, reason);
   }
   private clearBackgroundWait(task: Task) {
     const waiting = task.backgroundWait;
@@ -9316,9 +9316,9 @@ export class Employee {
       // cannot grab the directory before live.ready is set and continuation is scheduled.
       if (parkToken) this.pinParkedWorkspace(job.id, parkToken);
       this.releaseWorkspace(job.id);
-      let parked = false, slept = false, repeatDelivered = false;
+      let parked = false, slept = false, stoppedForShutdown = false, repeatDelivered = false;
       try {
-        let willPark = false, willSleep = false;
+        let willPark = false, willSleep = false, willStopForShutdown = false;
         await this.updateState(async (s) => {
                 const t = s.tasks.find((t) => t.id === job.id);
                 if (!t) {
@@ -9349,6 +9349,7 @@ export class Employee {
                     t.finishedAt = Date.now();
                   } else if (this.stopping || this.root?.stopping) {
                     t.status = "running";
+                    willStopForShutdown = true;
                   } else if (s.sleeping || this.sleepCancelledTasks.has(t.id)) {
                     // Employee was put to sleep (or woken right after sleep abort): cancel gracefully without triggering false fault recovery or error noise.
                     delete t.backgroundWait;
@@ -9626,8 +9627,13 @@ export class Employee {
                     if (this.stopping || this.resetting || this.deleting || s.sleeping) {
                       liveToRegister.wait.cancel();
                       this.unpinParkedWorkspace(t.id, liveToRegister.token, false);
-                      this.runtime.cancel(session);
-                      if (session) void this.runtime.cleanupTaskBackground?.([session]);
+                      const cancelReason = (this.stopping || this.root?.stopping)
+                        ? "Server shutting down"
+                        : s.sleeping
+                          ? "热心市民已进入睡眠模式"
+                          : undefined;
+                      this.runtime.cancel(session, cancelReason);
+                      if (session) void this.runtime.cleanupTaskBackground?.([session], cancelReason);
                     } else {
                       this.suspensions.set(t.id, liveToRegister);
                       const ready = (text?: string) => {
@@ -9666,6 +9672,7 @@ export class Employee {
         }, job.id);
         parked = willPark;
         slept = willSleep;
+        stoppedForShutdown = willStopForShutdown;
       } finally {
         this.sleepCancelledTasks.delete(job.id);
         if (!parked) {
@@ -9673,8 +9680,9 @@ export class Employee {
           suspension?.cancel();
         }
       }
-      if (parked || slept) return;
+      if (parked || slept || stoppedForShutdown) return;
       const [postProfile, task] = await Promise.all([this.profile(), this.findTask(job.id)]);
+      if (task?.status === "running" && (this.stopping || this.root?.stopping)) return;
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       if (startedRun && session && task) {
         const headline = task.summary || task.completion || "已完成。";

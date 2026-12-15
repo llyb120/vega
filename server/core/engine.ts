@@ -7,7 +7,8 @@ import { LocalAgents, LocalAgentUnavailable, localCwdExists } from "./local-agen
 import { TaskHandoffs, type HandoffRecord } from "./handoffs";
 import { dropEmployeeExternalMcp } from "./external-mcp";
 import { expandBuiltin } from "./builtins";
-import { externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
+import { externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, validateProviderPricing, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
+import { configuredModelCost } from "./model-prices";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { validateContextRules } from "../../shared/context-rules";
 
@@ -1184,7 +1185,8 @@ export class Engine {
     });
     this.providers.beforeChat = () => this.tokenBudget.assertCanInvoke();
     this.providers.onRequestUsage = async (usage) => {
-      const estimatedNanos = await this.catalog.requestEstimate(usage).catch(() => undefined);
+      const configuredPrice = await this.configuredPriceForUsage(usage).catch(() => undefined);
+      const estimatedNanos = await this.catalog.requestEstimate(usage, configuredPrice).catch(() => undefined);
       await this.store.recordTokenUsage({ ...usage, estimatedNanos });
       await this.tokenBudget.observeUsage().catch(() => {});
     };
@@ -1202,10 +1204,10 @@ export class Engine {
     }, (userId, input, runtime, dryRunHttp) => generateTriggerScript(this, userId, input, runtime, dryRunHttp));
     const runtime: EmployeeRuntime = {
       run: (s, text, signal, taskInput, attach) => this.run(s, !text ? undefined : { role: "user", text, taskInput, images: attach?.images?.length ? attach.images : undefined, files: attach?.files?.length ? attach.files : undefined }, undefined, signal, true),
-      cancel: (s) => this.cancel(s),
+      cancel: (s, reason) => this.cancel(s, reason),
       isRunning: (s) => this.active.has(s),
       hasActiveBackground: (sessions) => sessions.some((s) => bashRunning(s) || hasPendingBash(s)),
-      cleanupTaskBackground: (sessions) => this.terminateTaskBackground(sessions),
+      cleanupTaskBackground: (sessions, reason) => this.terminateTaskBackground(sessions, reason),
       recoverSession: (s, reason) => this.settleInterruptedSession(s, reason),
       steer: (session, message) => this.steer(session, message),
       taskFinished: (id) => this.taskTabs.finish(id),
@@ -1442,6 +1444,31 @@ export class Engine {
   async userConfigView(userId: string) {
     return await getUserConfigView(this.store, await this.systemConfig(), userId);
   }
+  onPricingConfigChanged?: () => void;
+  /** Resolve an explicit configured model `cost` override for a usage record (system or personal scope). */
+  async configuredPriceForUsage(usage: {
+    providerScope?: unknown;
+    providerUserId?: unknown;
+    userId?: unknown;
+    provider?: string;
+    model?: string;
+    modelId?: string;
+  }): Promise<Obj | undefined> {
+    const isUser =
+      usage.providerScope === "user" ||
+      (typeof usage.model === "string" && isUserScopedSelection(usage.model));
+    if (isUser) {
+      const uid =
+        (typeof usage.providerUserId === "string" && usage.providerUserId.trim()) ||
+        (typeof usage.userId === "string" && usage.userId.trim()) ||
+        "";
+      if (!uid || uid === "__system__") return undefined;
+      const userCfg = await getUserConfig(this.store, uid).catch(() => undefined);
+      return configuredModelCost(userCfg?.provider, usage);
+    }
+    const sysCfg = await this.systemConfig().catch(() => undefined);
+    return configuredModelCost(sysCfg?.provider, usage);
+  }
   async saveUserConfig(userId: string, input: SaveUserConfigInput) {
     const view = await saveUserConfigCore(this.store, userId, input, {
       catalog: this.catalog,
@@ -1450,6 +1477,7 @@ export class Engine {
     this.userConfigVersions.set(userId, (this.userConfigVersions.get(userId) || 0) + 1);
     this.effectiveConfigCache.delete(userId);
     this.emit({ type: "config_changed", targetUser: userId, data: { scope: "user" } });
+    if (input.provider !== undefined) try { this.onPricingConfigChanged?.(); } catch {}
     if (!this.closing && !this.isDraining() && !this.employee.closed) this.employee.wake(Date.now());
     return view;
   }
@@ -1485,7 +1513,10 @@ export class Engine {
     validateCodingExecutor(next.codingExecutor);
     mergeSecrets(next, previous);
     assert(next.provider && typeof next.provider === "object", "provider required");
-    for (const p of Object.values(next.provider)) validateContextRules(p.contextRules);
+    for (const [pid, p] of Object.entries(next.provider)) {
+      validateContextRules(p.contextRules);
+      validateProviderPricing(p, pid);
+    }
     // Default model is retired: scene lists are the only model source.
     delete (next as Obj).model;
     next.scenes = {
@@ -1542,6 +1573,7 @@ export class Engine {
     this.systemConfigVersion = (this.systemConfigVersion || 0) + 1;
     this.effectiveConfigCache?.clear();
     this.emit({ type: "config_changed", data: { scope: "system" } });
+    try { this.onPricingConfigChanged?.(); } catch {}
     if (!this.closing && !this.isDraining?.() && !this.employee?.closed) this.employee?.wake(Date.now());
     return maskedConfig(next);
   }
@@ -1820,11 +1852,19 @@ export class Engine {
       }
       if (!this.active.has(sid)) this.clearRunState(sid);
     }
+    const settleReason = this.closing || this.employee?.stopping || this.isShutdownAbortReason(reason) ? "restart" : "stopped";
     for (const child of unsettledChildren) {
       if (!this.active.has(child.id)) {
-        await this.settleInterruptedSession(child.id, "stopped").catch(() => {});
+        await this.settleInterruptedSession(child.id, settleReason).catch(() => {});
       }
     }
+  }
+  private isShutdownAbortReason(reason: unknown): boolean {
+    const message = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : String((reason as any)?.message || "");
+    return message.startsWith("Server shutting down");
+  }
+  private isShutdownAbort(signal: AbortSignal): boolean {
+    return signal.aborted && (this.closing || this.employee?.stopping || this.isShutdownAbortReason(signal.reason));
   }
   cancel(session: string, reason = "Cancelled by user") {
     cancelSessionBash(session);
@@ -1957,7 +1997,7 @@ export class Engine {
     this.closing = true;
     for (const timer of this.taskbarPushTimers.values()) clearTimeout(timer);
     this.taskbarPushTimers.clear();
-    this.employee.close();
+    this.employee.close("Server shutting down");
     this.town.close();
     await this.memoryAuditor.close();
     await this.taskTabs.close();
@@ -4176,7 +4216,9 @@ export class Engine {
       // The group hears that this member's turn broke off.
       if (session?.groupId && session.employeeId && !session.taskId && !answered) try {
         answered = true;
-        const note = control.signal.aborted ? "（这轮回复被停止）" : `（这轮回复出错：${safe}）`;
+        const note = control.signal.aborted
+          ? (this.isShutdownAbort(control.signal) ? "（服务正在重启，这轮回复已中断）" : "（这轮回复被停止）")
+          : `（这轮回复出错：${safe}）`;
         await this.groups.replied(session, session.employeeId, (said ? said + "\n\n" : "") + note, [], hop, true);
         (error as any).groupReported = true; // Groups.dispatch must not report it a second time
       } catch { /* best effort */ }
@@ -4189,7 +4231,7 @@ export class Engine {
       try {
         await awaitPendingCheckpoint();
         if (session && turnStarted && (error || control.signal.aborted)) {
-          const abortReason = control.signal.aborted ? "stopped" : "error";
+          const abortReason = this.isShutdownAbort(control.signal) ? "restart" : control.signal.aborted ? "stopped" : "error";
           await this.recoverPending(key, abortReason, abortReason === "error" ? String(error?.message || error || "") : undefined);
         }
         try { await tools?.close(workspaceIdle); }

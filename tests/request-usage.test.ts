@@ -312,7 +312,64 @@ test("real Engine requests, including failed retry and Stages, are totalled once
   const summary = await store.tokenUsageSummary({ userId: "alice" });
   assert.equal(summary.n, 4);
   assert.equal(summary.total, 630);
-  assert.deepEqual(summary.cost, { reportedUsd: 0, estimatedUsd: dollars(680000), unknown: 1, missingUsage: 1 });
+  assert.deepEqual(summary.cost, { reportedUsd: 0, estimatedUsd: dollars(680000), unknown: 1, missingPrice: 0, missingUsage: 1 });
   assert.deepEqual((await store.tokenUsageTasks({ userId: "alice" })).tasks[0].cost, summary.cost);
-  assert.deepEqual((await store.tokenUsageSummary({ userId: "alice", from: rows[2].at + 9999 })).cost, { reportedUsd: 0, estimatedUsd: null, unknown: 0, missingUsage: 0 });
+  assert.deepEqual((await store.tokenUsageSummary({ userId: "alice", from: rows[2].at + 9999 })).cost, { reportedUsd: 0, estimatedUsd: null, unknown: 0, missingPrice: 0, missingUsage: 0 });
+});
+
+test("trustReportedCost accepts relay usage.cost and LiteLLM x-litellm-response-cost header, and explicit model.cost overrides catalog prices", async (t) => {
+  assert.equal(reportedCost("https://litellm.internal", { cost: 0.005 }), undefined);
+  assert.equal(reportedCost("https://litellm.internal", { cost: 0.005 }, { trusted: true }), 5_000_000);
+  assert.equal(reportedCost("https://litellm.internal", {}, { trusted: true, headerCost: "0.0025" }), 2_500_000);
+  assert.equal(reportedCost("https://litellm.internal", { is_byok: true, cost: 0.005 }, { trusted: true }), undefined);
+  assert.equal(reportedCost("https://litellm.internal", { currency: "EUR", cost: 0.005 }, { trusted: true }), undefined);
+
+  let mode: "header" | "estimate" = "header";
+  const url = await fixture(t, (_body, res) => {
+    if (mode === "header") {
+      res.writeHead(200, { "Content-Type": "application/json", "x-litellm-response-cost": "0.0042" })
+        .end(JSON.stringify(done({ prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 }, "private-model")));
+    } else {
+      res.writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify(done({ prompt_tokens: 1_000_000, completion_tokens: 100_000, total_tokens: 1_100_000 }, "private-model")));
+    }
+  });
+
+  const store = await Store.open(":memory:");
+  await store.put("models.dev", { at: Date.now(), data: {} });
+  await store.put("config", {
+    model: "relay/private-model",
+    scenes: { lightweight: ["relay/private-model"] },
+    provider: {
+      relay: {
+        api: "openai-completions",
+        baseURL: url,
+        trustReportedCost: true,
+        models: {
+          "private-model": {
+            cost: { input: 1.5, output: 6 },
+            limit: { context: 128000, output: 8192 },
+          },
+        },
+      },
+    },
+  });
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  t.after(async () => { await engine.close(); await store.close(); });
+
+  const s1 = await store.newSession({ ownerId: "alice" });
+  await engine.run(s1.id, { role: "user", text: "first with litellm header" });
+
+  mode = "estimate";
+  const s2 = await store.newSession({ ownerId: "alice" });
+  await engine.run(s2.id, { role: "user", text: "second with configured cost override" });
+
+  const summary = await store.tokenUsageSummary({ userId: "alice" });
+  assert.equal(summary.cost.reportedUsd, 0.0042);
+  // 1M * 1.5 + 0.1M * 6 = $2.10 from explicit configured cost despite empty models.dev catalog.
+  assert.equal(summary.cost.estimatedUsd, 2.1);
+  assert.equal(summary.cost.unknown, 0);
+  assert.equal(summary.cost.missingPrice, 0);
+  assert.equal(summary.cost.missingUsage, 0);
 });

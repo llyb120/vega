@@ -2,6 +2,7 @@ import type { Obj } from "./util";
 import { assert, expand, httpURL, object, clone } from "./util";
 import { validateMcpServer } from "../../shared/mcp-config";
 import { modelContext, validateContextRules } from "../../shared/context-rules";
+import { normalizeModelCost, validateModelCost } from "../../shared/model-cost";
 import {
   isPersonalAllowedProtocol,
   isUserScopedSelection,
@@ -217,6 +218,8 @@ export type Model = {
   reasoning?: boolean;
   localAuth?: string;
   opencodeGateway?: boolean;
+  cost?: Obj;
+  trustReportedCost?: boolean;
   options: Obj;
 };
 
@@ -292,6 +295,8 @@ export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
         "contextSource",
         "supportsImages",
         "supportsVideo",
+        "cost",
+        "localModel",
       ].some((k) => k in row)
     )
       result[prefix + key] = row;
@@ -462,6 +467,8 @@ export function resolveModel(
   }, undefined);
   if (explicitThinkingFormat) opts.thinkingFormat = explicitThinkingFormat;
   else if (opencodeGateway) opts.thinkingFormat = "opencode";
+  const explicitCost = normalizeModelCost(m.cost);
+  const trustReportedCost = Boolean(p.trustReportedCost ?? p.options?.trustReportedCost);
   return {
     selection,
     providerScope: userScoped ? "user" : "system",
@@ -482,8 +489,26 @@ export function resolveModel(
       m.supportsVideo ?? m.modalities?.input?.includes("video") ?? false,
     localAuth: allowLocalAuth ? p.localAuth : undefined,
     opencodeGateway,
+    ...(explicitCost ? { cost: explicitCost } : {}),
+    ...(trustReportedCost ? { trustReportedCost: true } : {}),
     options: opts,
   };
+}
+/** Validate provider-level `trustReportedCost` and per-model explicit `cost` overrides. */
+export function validateProviderPricing(provider: Obj, providerId = "provider") {
+  if (!provider || typeof provider !== "object") return;
+  if (provider.trustReportedCost !== undefined) {
+    assert(typeof provider.trustReportedCost === "boolean", `${providerId}.trustReportedCost must be a boolean`);
+  }
+  if (provider.options && typeof provider.options === "object" && provider.options.trustReportedCost !== undefined) {
+    assert(typeof provider.options.trustReportedCost === "boolean", `${providerId}.options.trustReportedCost must be a boolean`);
+  }
+  for (const [modelId, entry] of Object.entries(modelEntries(object(provider.models)))) {
+    if (entry.cost === undefined) continue;
+    const normalized = validateModelCost(entry.cost, `${providerId}/${modelId}.cost`);
+    if (normalized) entry.cost = normalized;
+    else delete entry.cost;
+  }
 }
 export function normalizeLegacyConfig(config: Config): Config {
   if (config.contextMode === "auto") config.contextMode = "acp";
@@ -500,7 +525,10 @@ export function validateConfig(c: Config) {
   normalizeLegacyConfig(c);
   validateCodingExecutor(c.codingExecutor);
   validatePhaseBudgets(c.phaseBudgets);
-  for (const p of Object.values(c.provider || {})) validateContextRules(p.contextRules);
+  for (const [pid, p] of Object.entries(c.provider || {})) {
+    validateContextRules(p.contextRules);
+    validateProviderPricing(p, pid);
+  }
   if (c.model) resolveModel(c);
   assert(
     !c.contextMode || ["auto", "acp"].includes(c.contextMode),
@@ -590,6 +618,7 @@ const clientKeys = new Set([
   "codebuddyModel",
   "codebuddyPackage",
   "codebuddyProxy",
+  "trustReportedCost",
 ]);
 export function wireOptions(m: Model) {
   const opts: Obj = {};

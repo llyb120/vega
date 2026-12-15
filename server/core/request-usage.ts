@@ -77,15 +77,31 @@ export function dollarNanos(value: unknown) {
   const nanos = Math.round(value * 1e9);
   return Number.isSafeInteger(nanos) && (value === 0 || nanos > 0) ? nanos : undefined;
 }
-export function reportedCost(origin: string, usage: Obj) {
-  // Only an explicitly known contract defines this field in USD-equivalent credits. BYOK may bill elsewhere too.
-  return origin === "https://openrouter.ai" && usage.is_byok !== true && (usage.currency == null || usage.currency === "USD")
-    ? dollarNanos(usage.cost) : undefined;
+export function reportedCost(
+  origin: string,
+  usage: Obj,
+  opts?: { trusted?: boolean; headerCost?: unknown },
+) {
+  // Only an explicitly known contract (OpenRouter) or a provider-trusted relay defines cost in USD.
+  // BYOK may bill elsewhere too.
+  if (!opts?.trusted && origin !== "https://openrouter.ai") return undefined;
+  if (usage.is_byok === true) return undefined;
+  if (usage.currency != null && usage.currency !== "USD") return undefined;
+  const bodyCost = dollarNanos(usage.cost);
+  if (bodyCost !== undefined) return bodyCost;
+  if (opts?.trusted && opts.headerCost !== undefined && opts.headerCost !== null) {
+    const rawHeader = typeof opts.headerCost === "string" ? opts.headerCost.trim() : opts.headerCost;
+    if (rawHeader !== "") {
+      const parsed = typeof rawHeader === "number" ? rawHeader : Number(rawHeader);
+      return dollarNanos(parsed);
+    }
+  }
+  return undefined;
 }
 
 /** One receipt per explicit inference request. Fallback POSTs replace a settled attempt, not a turn total. */
 export class RequestMeter {
-  private active?: { requestId: string; at: number; modelId: string; raw: Obj; final: boolean; status?: number; origin?: string; cacheTrace?: RequestUsage["cacheTrace"] };
+  private active?: { requestId: string; at: number; modelId: string; raw: Obj; final: boolean; status?: number; origin?: string; headerCost?: string; cacheTrace?: RequestUsage["cacheTrace"] };
   constructor(private model: Model, private scope?: UsageScope, private save?: UsageSink, private scene?: string) {}
 
   async send(url: string, init: RequestInit, cacheTrace?: RequestUsage["cacheTrace"]) {
@@ -98,6 +114,10 @@ export class RequestMeter {
     if (this.active) {
       this.active.status = response.status;
       if (response.url && new URL(url).origin === new URL(response.url).origin) this.active.origin = new URL(response.url).origin;
+      if (this.model.trustReportedCost) {
+        const litellmCost = response.headers?.get?.("x-litellm-response-cost");
+        if (litellmCost) this.active.headerCost = litellmCost;
+      }
     }
     return response;
   }
@@ -126,7 +146,12 @@ export class RequestMeter {
     // An opening usage snapshot is useful as partial data, but not a complete price on interruption.
     const usageComplete = final && counts.input !== undefined && counts.output !== undefined &&
       counts.total === counts.input + counts.output + (counts.cacheRead || 0) + (counts.cacheWrite || 0);
-    const reportedNanos = final ? reportedCost(origin || "", raw) : undefined;
+    const reportedNanos = final
+      ? reportedCost(origin || "", raw, {
+          trusted: Boolean(this.model.trustReportedCost),
+          headerCost: attempt.headerCost,
+        })
+      : undefined;
     const providerScope: ProviderScope = this.model.providerScope ?? (isUserScopedSelection(this.model.selection) ? "user" : "system");
     const effectiveScene = this.scene || this.scope?.scene;
     try {

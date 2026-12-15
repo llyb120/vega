@@ -183,6 +183,8 @@ function flatten(models, prefix = "") {
         "supportsVideo",
         "contextWindow",
         "contextSource",
+        "cost",
+        "localModel",
       ].some((k) => k in v)
     )
       out[prefix + key] = copy(v);
@@ -240,6 +242,7 @@ function provider() {
     delete row.options.headers;
   }
   if (buddy.value) row.options.codebuddySource = source.value;
+  if (!row.trustReportedCost) delete row.trustReportedCost;
   return row;
 }
 async function run(fn) {
@@ -343,6 +346,25 @@ function limitValue(key, field, value) {
   const m = modelMap.value[key];
   m.limit = { ...m.limit, [field]: Number(value) };
   if (field === "context") delete m.contextSource;
+}
+function hasCustomCost(model) {
+  const c = model?.cost;
+  if (!c || typeof c !== "object") return false;
+  return ["input", "output", "cache_read", "cache_write", "reasoning"].some((k) => typeof c[k] === "number" && Number.isFinite(c[k]) && c[k] >= 0);
+}
+function costValue(key, field, value) {
+  const m = modelMap.value[key];
+  const raw = String(value ?? "").trim();
+  const next = { ...(m.cost && typeof m.cost === "object" ? m.cost : {}) };
+  if (!raw) {
+    delete next[field];
+  } else {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return;
+    next[field] = n;
+  }
+  if (Object.keys(next).length) m.cost = next;
+  else delete m.cost;
 }
 function moveContextRule(index, delta) {
   const rows = contextRules.value, next = index + delta;
@@ -562,6 +584,7 @@ onBeforeUnmount(() => {
               <span v-if="m.supportsImages || m.modalities?.input?.includes('image')" class="badge info">图片</span>
               <span v-if="m.supportsVideo || m.modalities?.input?.includes('video')" class="badge info">视频</span>
               <span v-if="m.reasoning" class="badge">思考</span>
+              <span v-if="hasCustomCost(m)" class="badge">自定义价</span>
               <button type="button" class="icon sm" :aria-label="'移除 ' + key" title="移除" @click="{ const next = { ...modelMap }; delete next[key]; modelMap = next; }"><Icon name="close" :size="14" /></button>
               <div v-if="editingModel === key" class="model-edit">
                 <label>显示名称<input v-model="m.name" /></label>
@@ -569,6 +592,16 @@ onBeforeUnmount(() => {
                 <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || 32000" type="number" min="32" @change="limitValue(key, 'output', $event.target.value)" /></label>
                 <div class="context-preview"><span class="hint">生效：{{ contextPreview(key, m) }}</span><button v-if="m.contextSource !== 'catalog' && (m.limit?.context || m.contextWindow)" type="button" class="sm ghost" :aria-label="'允许规则覆盖 ' + key" title="保留当前窗口为回退值，允许服务商规则覆盖；再次编辑窗口即恢复手动优先。" @click="m.contextSource = 'catalog'">允许规则覆盖</button></div>
                 <div class="model-flags"><label class="check"><input :checked="m.supportsImages || m.modalities?.input?.includes('image')" type="checkbox" @change="imageValue(key, $event.target.checked)" />支持图片</label><label class="check"><input :checked="m.supportsVideo || m.modalities?.input?.includes('video')" type="checkbox" @change="videoValue(key, $event.target.checked)" />支持视频</label><label class="check"><input v-model="m.reasoning" type="checkbox" />支持思考</label></div>
+                <div class="model-cost">
+                  <span class="hint">手动单价覆盖（USD / 百万 tokens，留空则沿用 models.dev 目录价）</span>
+                  <div class="model-cost-grid">
+                    <label>输入<input :value="m.cost?.input ?? ''" type="number" min="0" step="any" placeholder="目录价" @change="costValue(key, 'input', $event.target.value)" /></label>
+                    <label>输出<input :value="m.cost?.output ?? ''" type="number" min="0" step="any" placeholder="目录价" @change="costValue(key, 'output', $event.target.value)" /></label>
+                    <label>缓存命中<input :value="m.cost?.cache_read ?? ''" type="number" min="0" step="any" placeholder="可选" @change="costValue(key, 'cache_read', $event.target.value)" /></label>
+                    <label>缓存写入<input :value="m.cost?.cache_write ?? ''" type="number" min="0" step="any" placeholder="可选" @change="costValue(key, 'cache_write', $event.target.value)" /></label>
+                    <label>思考输出<input :value="m.cost?.reasoning ?? ''" type="number" min="0" step="any" placeholder="同输出" @change="costValue(key, 'reasoning', $event.target.value)" /></label>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -578,6 +611,7 @@ onBeforeUnmount(() => {
           <summary><Icon name="right" :size="12" class="chev" />高级参数</summary>
           <div class="form-grid two">
             <label class="span-2">服务商标识<input v-model="id" class="mono-input" :disabled="!creating" pattern="[a-zA-Z0-9_.-]{1,80}" required /></label>
+            <label v-if="!source" class="check span-2"><input :checked="!!draft.trustReportedCost" type="checkbox" @change="draft.trustReportedCost = $event.target.checked" />信任该服务商/中继回报的 USD 费用（支持 usage.cost 与 LiteLLM x-litellm-response-cost 响应头）</label>
             <label>请求头<textarea v-model="headers" class="mono-input" rows="3" spellcheck="false"></textarea></label>
             <label>模型请求参数<textarea v-model="options" class="mono-input" rows="3" spellcheck="false"></textarea></label>
           </div>
@@ -643,6 +677,9 @@ onBeforeUnmount(() => {
 .model-edit { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; flex-basis: 100%; padding: 4px 6px 8px 28px; }
 .model-edit > label { display: grid; gap: 4px; font-size: 12px; }
 .model-flags { display: flex; gap: 16px; grid-column: 1 / -1; }
+.model-cost { grid-column: 1 / -1; display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
+.model-cost-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.model-cost-grid > label { display: grid; gap: 4px; font-size: 11.5px; }
 .model-add { margin-top: 8px; }
 .advanced summary { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 13px; font-weight: 600; cursor: pointer; list-style: none; }
 .advanced summary::-webkit-details-marker { display: none; }

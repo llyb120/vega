@@ -29,11 +29,13 @@ const groupChatVue = readFileSync("web/src/GroupChat.vue", "utf8");
 const townDrawerVue = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
 const chatMessageVue = readFileSync("web/src/ChatMessage.vue", "utf8");
 const tokenStatsVue = readFileSync("web/src/TokenStatsView.vue", "utf8");
+const providerSettingsVue = readFileSync("web/src/ProviderSettings.vue", "utf8");
 
-test("TokenBudgetSettings, TokenStatsView, SettingsView and App compile cleanly as Vue 3.6 Vapor SFCs", () => {
+test("TokenBudgetSettings, TokenStatsView, ProviderSettings, SettingsView and App compile cleanly as Vue 3.6 Vapor SFCs", () => {
   const files: Array<[string, string]> = [
     ["TokenBudgetSettings.vue", budgetVue],
     ["TokenStatsView.vue", tokenStatsVue],
+    ["ProviderSettings.vue", providerSettingsVue],
     ["SettingsView.vue", settingsVue],
     ["App.vue", appVue],
   ];

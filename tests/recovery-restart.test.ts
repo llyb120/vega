@@ -9,6 +9,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Employee, type EmployeeRuntime, type Task } from "../server/core/employee";
 import { Vault } from "../server/core/vault";
 import { sleep } from "../server/core/util";
+import { handleLockLost } from "../server/core/application";
 
 async function fixture(run: EmployeeRuntime["run"] = async () => {}) {
   const store = await Store.open(":memory:"), vault = new Vault(store);
@@ -288,6 +289,184 @@ test("when start() or tick() hits the restart-storm cap and moves a task to wait
     assert.equal(orphanAfter.status, "waiting");
     assert.equal((await store.session(orphanWork.id)).turnInProgress, false);
     assert.match((await store.messages(orphanWork.id)).at(-1)?.text || "", /需要你处理：自动恢复已达上限/);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});
+
+async function createLiveEngineFixture() {
+  const store = await Store.open(":memory:");
+  await store.put("models.dev", { at: Date.now(), data: {} });
+  await store.put("config", {
+    model: "p/m",
+    scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
+    provider: {
+      p: {
+        api: "openai-completions",
+        baseURL: "http://127.0.0.1:1",
+        models: { m: { limit: { context: 128000, output: 4096 } } },
+      },
+    },
+  });
+  const catalog = new Catalog(store, new Subscriptions(store));
+  const chrome = new Chrome(store, new ChromeBridge(false, ""), "", "experience", "");
+  const engine = await Engine.create(store, catalog, chrome);
+  await engine.employee.update((s) => {
+    s.enabled = true;
+    s.ownerId = "u1";
+  });
+  return { store, engine };
+}
+
+test("Engine.close() during an active employee task aborts with Server shutting down, marks restart turn_aborted, and avoids Cancelled by user", async () => {
+  const { store, engine } = await createLiveEngineFixture();
+  let freshEngine: Engine | undefined;
+  try {
+    const job = await addTask(engine.employee, "task interrupted by graceful shutdown");
+
+    let chatEntered!: () => void;
+    const onChatEntered = new Promise<void>((resolve) => { chatEntered = resolve; });
+    let capturedReason: unknown;
+    (engine.providers as any).chat = async (_model: any, _system: any, _msgs: any, _tools: any, signal: AbortSignal) => {
+      chatEntered();
+      return await new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          capturedReason = signal.reason;
+          reject(signal.reason ?? Error("aborted"));
+        };
+        if (signal.aborted) return onAbort();
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    await engine.employee.drain();
+    await onChatEntered;
+
+    await engine.close();
+
+    assert.equal(
+      capturedReason instanceof Error ? capturedReason.message : String(capturedReason),
+      "Server shutting down",
+      "graceful shutdown must abort in-flight employee turn with Server shutting down, not Cancelled by user",
+    );
+
+    const stateAfterClose = await engine.employee.state();
+    const taskAfterClose = employeeTask(stateAfterClose, job.id);
+    assert.equal(taskAfterClose.status, "running", "task stays running across shutdown so the next boot recovers it as restart");
+    assert.equal(stateAfterClose.runs.at(-1)?.result, "Server shutting down");
+    assert(taskAfterClose.workSession, "workSession must exist");
+
+    const msgs = await store.messages(taskAfterClose.workSession);
+    const abortedMarkers = msgs.filter((m) => m.runtime === "turn_aborted");
+    assert.equal(abortedMarkers.length, 1, "exactly one turn_aborted marker must be recorded");
+    assert.match(abortedMarkers[0].text || "", /进程或服务中断/, "shutdown turn_aborted must say 进程或服务中断, not 用户或系统请求停止");
+    assert(
+      !msgs.some((m) => m.role === "assistant" && (m.error || /Cancelled by user/i.test(m.text || ""))),
+      "shutdown must not append a bogus Cancelled by user error message into the transcript",
+    );
+
+    // Next instance boots and recovers the task under restart recovery cleanly.
+    const freshCatalog = new Catalog(store, new Subscriptions(store));
+    const freshChrome = new Chrome(store, new ChromeBridge(false, ""), "", "experience", "");
+    freshEngine = await Engine.create(store, freshCatalog, freshChrome);
+    (freshEngine.providers as any).chat = async () => ({ role: "assistant", text: "resumed", usage: {} });
+    await freshEngine.employee.start();
+    clearTimeout(freshEngine.employee.timer);
+    const recovered = employeeTask(await freshEngine.employee.state(), job.id);
+    assert.equal(recovered.recovery?.kind, "restart");
+    assert.match(recovered.recovery?.reason || "", /服务中断：原会话续做/);
+  } finally {
+    await freshEngine?.close();
+    await engine.close();
+    await store.close();
+  }
+});
+
+test("handleLockLost() during an active employee task aborts with Server shutting down reason and avoids Cancelled by user", async () => {
+  const { store, engine } = await createLiveEngineFixture();
+  try {
+    const job = await addTask(engine.employee, "task interrupted by db lock loss");
+
+    let chatEntered!: () => void;
+    const onChatEntered = new Promise<void>((resolve) => { chatEntered = resolve; });
+    let capturedReason: unknown;
+    (engine.providers as any).chat = async (_model: any, _system: any, _msgs: any, _tools: any, signal: AbortSignal) => {
+      chatEntered();
+      return await new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          capturedReason = signal.reason;
+          reject(signal.reason ?? Error("aborted"));
+        };
+        if (signal.aborted) return onAbort();
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    await engine.employee.drain();
+    await onChatEntered;
+
+    const lockState = { lockLost: false, lockLostReason: undefined as string | undefined, engine };
+    handleLockLost(lockState, "simulated singleton lock loss", { env: {} });
+    assert.equal(await engine.employee.waitIdle(3000), true);
+
+    assert.match(
+      capturedReason instanceof Error ? capturedReason.message : String(capturedReason),
+      /^Server shutting down \(simulated singleton lock loss\)$/,
+    );
+
+    const taskAfter = employeeTask(await engine.employee.state(), job.id);
+    assert.equal(taskAfter.status, "running");
+    const msgs = await store.messages(taskAfter.workSession!);
+    const aborted = msgs.find((m) => m.runtime === "turn_aborted");
+    assert(aborted, "turn_aborted marker must be recorded");
+    assert.match(aborted.text || "", /进程或服务中断/);
+    assert(
+      !msgs.some((m) => m.role === "assistant" && (m.error || /Cancelled by user/i.test(m.text || ""))),
+      "lock-loss shutdown must not append Cancelled by user",
+    );
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});
+
+test("explicit user stop still aborts with Cancelled by user and marks turn_aborted as stopped", async () => {
+  const { store, engine } = await createLiveEngineFixture();
+  try {
+    const job = await addTask(engine.employee, "task explicitly stopped by user");
+
+    let chatEntered!: () => void;
+    const onChatEntered = new Promise<void>((resolve) => { chatEntered = resolve; });
+    let capturedReason: unknown;
+    (engine.providers as any).chat = async (_model: any, _system: any, _msgs: any, _tools: any, signal: AbortSignal) => {
+      chatEntered();
+      return await new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          capturedReason = signal.reason;
+          reject(signal.reason ?? Error("aborted"));
+        };
+        if (signal.aborted) return onAbort();
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    await engine.employee.drain();
+    await onChatEntered;
+
+    await engine.employee.control({ action: "stop", id: job.id });
+    assert.equal(await engine.employee.waitIdle(3000), true);
+
+    assert.equal(
+      capturedReason instanceof Error ? capturedReason.message : String(capturedReason),
+      "Cancelled by user",
+    );
+    const taskAfter = employeeTask(await engine.employee.state(), job.id);
+    assert.equal(taskAfter.status, "stopped");
+    const msgs = await store.messages(taskAfter.workSession!);
+    const aborted = msgs.find((m) => m.runtime === "turn_aborted");
+    assert(aborted, "turn_aborted marker must be recorded");
+    assert.match(aborted.text || "", /用户或系统请求停止/);
   } finally {
     await engine.close();
     await store.close();

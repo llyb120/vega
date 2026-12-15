@@ -25,7 +25,14 @@ export type TokenUsageCostBackfillOptions = {
   signal?: AbortSignal;
   shouldStop?: () => boolean;
   tokenBudget?: Pick<TokenBudgetGuard, "invalidate" | "observeUsage">;
+  resolveConfiguredPrice?: (parsed: Obj) => Obj | undefined | Promise<Obj | undefined>;
   log?: (msg: string) => void;
+};
+
+export type BackgroundTokenUsageCostBackfillHandle = {
+  /** Coalesced, serialized trigger (e.g. after models.dev refresh or provider pricing config save). */
+  trigger: () => void;
+  cancel: () => void;
 };
 
 function isAbortLike(error: any, signal?: AbortSignal) {
@@ -77,12 +84,13 @@ function resolveModelId(parsed: Obj): string {
 
 async function runBackfillPass(
   store: Store,
-  lookup: (id: string) => Obj | undefined,
+  lookup: ((id: string) => Obj | undefined) | undefined,
   opts: {
     batchSize: number;
     yieldMs: number;
     isStopped: () => boolean;
     signal?: AbortSignal;
+    resolveConfiguredPrice?: (parsed: Obj) => Obj | undefined | Promise<Obj | undefined>;
   },
 ): Promise<{ aborted: boolean; scanned: number; updated: number; unresolved: number }> {
   let cursor = 0;
@@ -112,12 +120,18 @@ async function runBackfillPass(
       if (parsed.reportedNanos != null || parsed.estimatedNanos != null || parsed.usageComplete !== true) {
         continue;
       }
+      const configuredPrice = opts.resolveConfiguredPrice
+        ? await Promise.resolve(opts.resolveConfiguredPrice(parsed)).catch(() => undefined)
+        : undefined;
       const modelId = resolveModelId(parsed);
-      if (!modelId) {
+      const price = configuredPrice && Object.keys(configuredPrice).length
+        ? configuredPrice
+        : (modelId && lookup ? lookup(modelId) : undefined);
+      if (!price) {
         unresolved++;
         continue;
       }
-      const estimatedNanos = estimateCost(lookup(modelId), extractUsageCounts(parsed));
+      const estimatedNanos = estimateCost(price, extractUsageCounts(parsed));
       if (estimatedNanos === undefined) {
         unresolved++;
         continue;
@@ -172,19 +186,20 @@ export async function backfillMissingTokenUsageCosts(
   };
 
   try {
-    // Phase 1: Run immediately against the cached models.dev snapshot so restarts backfill within seconds
-    // even when outbound models.dev refresh is slow or unreachable.
+    // Phase 1: Run immediately against configured model overrides and/or cached models.dev snapshot
+    // so restarts backfill within seconds even when outbound models.dev refresh is slow or unreachable.
     const cached = await catalog.modelMetadata(false);
     if (isStopped()) {
       return { aborted: true, completed: false, scanned, updated, unresolved };
     }
-    if (cached) {
-      hadCatalog = true;
-      const pass1 = await runBackfillPass(store, catalog.priceLookupFor(cached.data), {
+    if (cached || options.resolveConfiguredPrice) {
+      if (cached) hadCatalog = true;
+      const pass1 = await runBackfillPass(store, cached ? catalog.priceLookupFor(cached.data) : undefined, {
         batchSize,
         yieldMs,
         isStopped,
         signal,
+        resolveConfiguredPrice: options.resolveConfiguredPrice,
       });
       scanned += pass1.scanned;
       updated += pass1.updated;
@@ -209,6 +224,7 @@ export async function backfillMissingTokenUsageCosts(
           yieldMs,
           isStopped,
           signal,
+          resolveConfiguredPrice: options.resolveConfiguredPrice,
         });
         scanned += Math.max(0, pass2.scanned - unresolved);
         updated += pass2.updated;
@@ -220,7 +236,7 @@ export async function backfillMissingTokenUsageCosts(
       }
     }
 
-    if (!hadCatalog) {
+    if (!hadCatalog && !options.resolveConfiguredPrice) {
       return { skipped: true, completed: false, scanned: 0, updated: 0, unresolved: 0 };
     }
 
@@ -238,26 +254,81 @@ export async function backfillMissingTokenUsageCosts(
   }
 }
 
-/** Schedule the non-blocking startup cost backfill after server boot (never blocks healthcheck). */
+/** Schedule the non-blocking startup cost backfill and return a coalesced re-trigger handle for runtime refreshes. */
 export function startBackgroundTokenUsageCostBackfill(
   store: Store,
   catalog: Pick<Catalog, "modelMetadata" | "isMetadataStale" | "priceLookupFor" | "refreshPrices">,
   options: TokenUsageCostBackfillOptions = {},
-) {
+): BackgroundTokenUsageCostBackfillHandle {
   const delayMs = Math.max(0, Math.trunc(options.delayMs ?? DEFAULT_STARTUP_DELAY_MS));
-  const onAbort = () => clearTimeout(timer);
-  const timer = setTimeout(() => {
-    options.signal?.removeEventListener("abort", onAbort);
-    void backfillMissingTokenUsageCosts(store, catalog, options).catch((error: any) => {
-      if (!isAbortLike(error, options.signal) && !options.shouldStop?.()) {
-        console.warn("[Vega] 启动自动补全历史费用估算异常（将在下次启动重试）：", error?.message || error);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running = false;
+  let pending = false;
+  let cancelled = false;
+
+  const isStopped = () => cancelled || Boolean(options.signal?.aborted || options.shouldStop?.());
+
+  const runLoop = () => {
+    if (running || isStopped()) return;
+    running = true;
+    void (async () => {
+      try {
+        do {
+          pending = false;
+          if (isStopped()) break;
+          await backfillMissingTokenUsageCosts(store, catalog, options);
+        } while (pending && !isStopped());
+      } catch (error: any) {
+        if (!isAbortLike(error, options.signal) && !isStopped()) {
+          console.warn("[Vega] 自动补全历史费用估算异常（将在下次刷新或启动重试）：", error?.message || error);
+        }
+      } finally {
+        running = false;
       }
-    });
-  }, delayMs);
-  timer.unref?.();
+    })();
+  };
+
+  const schedule = (waitMs: number) => {
+    if (isStopped()) return;
+    if (running) {
+      pending = true;
+      return;
+    }
+    if (timer) {
+      if (waitMs > 0) return;
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    timer = setTimeout(() => {
+      timer = undefined;
+      runLoop();
+    }, waitMs);
+    timer.unref?.();
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    pending = false;
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    options.signal?.removeEventListener("abort", cancel);
+  };
+
   if (options.signal) {
-    if (options.signal.aborted) clearTimeout(timer);
-    else options.signal.addEventListener("abort", onAbort, { once: true });
+    if (options.signal.aborted) {
+      cancel();
+    } else {
+      options.signal.addEventListener("abort", cancel, { once: true });
+      schedule(delayMs);
+    }
+  } else {
+    schedule(delayMs);
   }
-  return timer;
+
+  return {
+    trigger: () => schedule(0),
+    cancel,
+  };
 }

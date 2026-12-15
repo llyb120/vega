@@ -145,7 +145,7 @@ export function handleLockLost(
   target: {
     lockLost: boolean;
     lockLostReason?: string;
-    engine: { employee: { close(): void }; town?: { close(): void } };
+    engine: { employee: { close(reason?: string): void }; town?: { close(): void } };
   },
   reason: string,
   opts?: { env?: NodeJS.ProcessEnv; exit?: () => void },
@@ -153,7 +153,7 @@ export function handleLockLost(
   target.lockLost = true;
   target.lockLostReason = reason;
   console.error("[Vega] 数据库单活锁已丢失，已停止本实例任务调度以防止与新实例冲突：", reason);
-  target.engine.employee.close();
+  target.engine.employee.close(reason ? `Server shutting down (${reason})` : "Server shutting down");
   target.engine.town?.close();
   if (shouldExitOnLockLost(opts?.env)) {
     console.error("[Vega] VEGA_EXIT_ON_LOCK_LOST=1，触发优雅退出以便编排器重启恢复。");
@@ -251,11 +251,14 @@ export async function initialize(pageScript: string, livePageScript: string) {
   application.clientSockets.runtime = {
     view: (userId) => engine.clientsView(userId),
   };
-  startBackgroundTokenUsageCostBackfill(store, catalog, {
+  const backfill = startBackgroundTokenUsageCostBackfill(store, catalog, {
     signal: backgroundAbort.signal,
     shouldStop: () => lockState.lockLost,
     tokenBudget: engine.tokenBudget,
+    resolveConfiguredPrice: (parsed) => engine.configuredPriceForUsage(parsed),
   });
+  catalog.onMetadataUpdated = () => backfill.trigger();
+  engine.onPricingConfigChanged = () => backfill.trigger();
   return application;
 }
 export async function employeeLive(employeeId?: string) {

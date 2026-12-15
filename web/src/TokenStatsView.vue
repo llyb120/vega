@@ -16,7 +16,7 @@ const RANGES = [
   { id: "all", label: "全部", days: 0 },
   { id: "custom", label: "自定义" },
 ];
-const emptyCost = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingUsage: 0 };
+const emptyCost = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingPrice: 0, missingUsage: 0 };
 const empty = { n: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, users: [], cost: emptyCost, byProviderScope: null };
 const stats = ref({ ...empty }), busy = ref(false), error = ref("");
 const page = ref({ tasks: [], total: 0, page: 1, pageSize: 20 });
@@ -82,6 +82,7 @@ const numbers = new Intl.NumberFormat("zh-CN");
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 });
 const formatTokens = (n) => numbers.format(n || 0);
 const formatCost = (n) => n == null ? "—" : money.format(n);
+const missingPriceOf = (cost) => cost?.missingPrice ?? Math.max(0, (cost?.unknown || 0) - (cost?.missingUsage || 0));
 const formatBudgetUsd = (n) => formatUsdAmount(Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0);
 const hasBudgetChip = computed(() =>
   Boolean(
@@ -158,7 +159,8 @@ onMounted(load);
       <div class="usage-grid" aria-label="费用（美元）">
         <article class="stat"><span class="hint">上游回报费用（USD）</span><strong>{{ formatCost(stats.cost?.reportedUsd) }}</strong></article>
         <article class="stat"><span class="hint">按用量估算（USD）</span><strong>{{ formatCost(stats.cost?.estimatedUsd) }}</strong></article>
-        <article class="stat"><span class="hint">无法核算费用</span><strong>{{ formatTokens(stats.cost?.unknown) }} 笔</strong></article>
+        <article class="stat"><span class="hint">缺价未计费</span><strong>{{ formatTokens(missingPriceOf(stats.cost)) }} 笔</strong></article>
+        <article class="stat"><span class="hint">未取得完整用量</span><strong>{{ formatTokens(stats.cost?.missingUsage) }} 笔</strong></article>
       </div>
       <div v-if="isAdmin && (stats.byProviderScope || hasBudgetChip)" class="scope-summary">
         <template v-if="stats.byProviderScope">
@@ -182,7 +184,7 @@ onMounted(load);
           <Icon name="shield" :size="12" />{{ activeBudgetChipLabel }}
         </button>
       </div>
-      <p class="hint cost-note"><template v-if="stats.cost?.unknown">费用不完整。历史无账单、缺价或缺用量的请求不按零计。 </template><template v-if="!isAdmin">复用管理员配置产生的费用不向个人展示（显示为 —）。 </template>上游回报不与同笔估算重复计入；估算基于模型目录价格，不等于账单。<template v-if="stats.cost?.missingUsage">另有 {{ formatTokens(stats.cost?.missingUsage) }} 笔请求未取得完整 Token 用量。</template></p>
+      <p class="hint cost-note"><template v-if="missingPriceOf(stats.cost)">有 {{ formatTokens(missingPriceOf(stats.cost)) }} 笔完整请求因历史无账单或缺少模型单价未计费（可在服务商模型设置中补充手动单价）。 </template><template v-if="stats.cost?.missingUsage">另有 {{ formatTokens(stats.cost?.missingUsage) }} 笔因失败、限流或中断未取得完整 Token 用量（不计入费用）。 </template><template v-if="!isAdmin">复用管理员配置产生的费用不向个人展示（显示为 —）。 </template>上游回报不与同笔估算重复计入；估算基于模型目录或手动单价，不等于账单。</p>
       <div class="usage-grid">
         <article class="stat"><span class="hint">合计</span><strong>{{ formatTokens(stats.total) }}</strong></article>
         <article class="stat"><span class="hint">输入</span><strong>{{ formatTokens(stats.input) }}</strong></article>
@@ -218,8 +220,9 @@ onMounted(load);
             <small v-if="row.cost" class="hint task-cost">
               <span v-if="row.cost.reportedUsd != null">回报 {{ formatCost(row.cost.reportedUsd) }}</span>
               <span v-if="row.cost.estimatedUsd != null">估算 {{ formatCost(row.cost.estimatedUsd) }}</span>
-              <span v-if="row.cost.reportedUsd == null && row.cost.estimatedUsd == null && !row.cost.unknown">费用 —</span>
-              <span v-if="row.cost.unknown">{{ formatTokens(row.cost.unknown) }} 笔费用不完整</span>
+              <span v-if="row.cost.reportedUsd == null && row.cost.estimatedUsd == null && !missingPriceOf(row.cost) && !row.cost.missingUsage">费用 —</span>
+              <span v-if="missingPriceOf(row.cost)">{{ formatTokens(missingPriceOf(row.cost)) }} 笔缺价</span>
+              <span v-if="row.cost.missingUsage">{{ formatTokens(row.cost.missingUsage) }} 笔未取得用量</span>
             </small>
             <small v-else class="hint task-cost"><span>费用 —</span></small>
           </span>

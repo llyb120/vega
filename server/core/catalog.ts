@@ -41,6 +41,7 @@ export class Catalog {
   private nextMetadataAttempt = 0;
   private priceIndex?: { data: Obj; lookup: ReturnType<typeof modelPriceIndex> };
   refreshPrices = false;
+  onMetadataUpdated?: (metadata: ModelsDev) => void;
 
   async modelMetadata(refresh = false) {
     const cached = await (this.metadata ??= this.store.get<ModelsDev | null>("models.dev", null).catch(() => null));
@@ -61,6 +62,7 @@ export class Catalog {
         const fresh = { at: Date.now(), data };
         await this.store.put("models.dev", fresh);
         this.metadata = Promise.resolve(fresh);
+        try { this.onMetadataUpdated?.(fresh); } catch {}
         return fresh;
       } catch { return cached; }
     })().finally(() => { this.metadataRefresh = undefined; });
@@ -76,8 +78,11 @@ export class Catalog {
     return this.priceIndex.lookup;
   }
 
-  async requestEstimate(usage: RequestUsage) {
+  async requestEstimate(usage: RequestUsage, configuredPrice?: Obj) {
     if (usage.reportedNanos !== undefined || !usage.usageComplete) return;
+    if (configuredPrice && Object.keys(configuredPrice).length) {
+      return estimateCost(configuredPrice, usage);
+    }
     const metadata = await this.modelMetadata();
     if (this.refreshPrices && this.isMetadataStale(metadata)) {
       // Use the last quote without waiting on a network refresh in the model's path.

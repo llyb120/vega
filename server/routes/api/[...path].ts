@@ -1693,7 +1693,7 @@ export default defineEventHandler(async (event) => {
       const names = new Map(userRows.map((row) => [String(row.id), String(row.username)]));
       const userDisplayName = (id: string) => names.get(id) || (id === "__system__" ? "系统" : id);
       const employees = new Map<string, string>(employeeEntries);
-      const MASKED_COST = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingUsage: 0 };
+      const MASKED_COST = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingPrice: 0, missingUsage: 0 };
       const rows = tasks.tasks.map((row) => {
         const { hasSystemScope, hasUserScope: _hasUserScope, ...cleanRow } = row as typeof row & {
           hasSystemScope?: boolean;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { estimateCost, modelPriceIndex } from "../server/core/model-prices";
+import { configuredModelCost, estimateCost, modelPriceIndex } from "../server/core/model-prices";
+import { normalizeModelCost, validateModelCost } from "../shared/model-cost";
 
 test("modelPriceIndex resolves vendor-aliased official providers and owner entries omitting canonical_model_id", () => {
   const catalog = {
@@ -124,4 +125,144 @@ test("modelPriceIndex resolves vendor-aliased official providers and owner entri
     estimateCost(lookup("hy4-flash"), { input: 10_000_000, output: 1_000_000, cacheRead: 50_000_000, cacheWrite: 0 }),
     1_131_000_000,
   );
+});
+
+test("modelPriceIndex inherits rolling dated official canonicals and prevents rank-1 reseller conflicts from shadowing bare official quotes", () => {
+  // Exact 2026-12-15 DeepSeek-V4.1-Flash regression shape:
+  // Official `deepseek` rolled to `deepseek/deepseek-v4.1-flash-1214`, while resellers expose
+  // `deepseek-ai/DeepSeek-V4.1-Flash` under undated `deepseek/deepseek-v4.1-flash` or older `-1017`.
+  const catalog = {
+    deepseek: {
+      models: {
+        "deepseek-flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          cost: { input: 0.15, output: 0.6, reasoning: 0.6, cache_read: 0.003 },
+        },
+        "deepseek-v4-flash-vision-exp": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          cost: { input: 0.25, output: 0.9, reasoning: 0.9, cache_read: 0.01 },
+        },
+        "deepseek-v4-pro": {
+          canonical_model_id: "deepseek/deepseek-v4-pro-0813",
+          cost: { input: 0.66, output: 1.98, reasoning: 1.98, cache_read: 0.022 },
+        },
+      },
+    },
+    lithosai: {
+      models: {
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
+          cost: { input: 0.15, output: 1.2, cache_read: 0.003 },
+        },
+      },
+    },
+    crusoe: {
+      models: {
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
+          cost: { input: 0.29, output: 1.2, cache_read: 0.007 },
+        },
+      },
+    },
+    modal: {
+      models: {
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash",
+          cost: { input: 0.3, output: 1.2, cache_read: 0.03 },
+        },
+      },
+    },
+    huggingface: {
+      models: {
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash",
+          cost: { input: 0.15, output: 0.2, cache_read: 0.02 },
+        },
+      },
+    },
+    // Even if every reseller mapped an org-prefixed alias to an older dated canonical (leaving exact key rank-1 voided),
+    // lookup must still prefer the higher-rank official bare key.
+    resellerA: {
+      models: {
+        "deepseek-ai/DeepSeek-V4-Pro": {
+          canonical_model_id: "deepseek/deepseek-v4-pro-0501",
+          cost: { input: 1.0, output: 3.0 },
+        },
+      },
+    },
+    resellerB: {
+      models: {
+        "deepseek-ai/DeepSeek-V4-Pro": {
+          canonical_model_id: "deepseek/deepseek-v4-pro-0501",
+          cost: { input: 1.5, output: 4.0 },
+        },
+      },
+    },
+  };
+
+  const lookup = modelPriceIndex(catalog);
+  const officialFlash = { input: 0.15, output: 0.6, reasoning: 0.6, cache_read: 0.003 };
+  const officialPro = { input: 0.66, output: 1.98, reasoning: 1.98, cache_read: 0.022 };
+  assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4.1-Flash"), officialFlash);
+  assert.deepEqual(lookup("deepseek/deepseek-v4.1-flash"), officialFlash);
+  assert.deepEqual(lookup("deepseek-v4.1-flash"), officialFlash);
+  assert.deepEqual(lookup("provider-6/deepseek-ai/DeepSeek-V4.1-Flash"), officialFlash);
+  assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4-Pro"), officialPro);
+  assert.deepEqual(lookup("deepseek/deepseek-v4-pro"), officialPro);
+  // Unknown dated IDs must still return undefined (never discard dated IDs from user query).
+  assert.equal(lookup("deepseek/deepseek-v4.1-flash-0999"), undefined);
+  assert.equal(lookup("deepseek/deepseek-v4-pro-0101"), undefined);
+
+  // When two dated official snapshots exist for the same undated base, pick the latest dated snapshot.
+  const multiDate = modelPriceIndex({
+    vendor: {
+      models: {
+        "m-old": { canonical_model_id: "vendor/model-x-2026-01-10", cost: { input: 3, output: 9 } },
+        "m-new": { canonical_model_id: "vendor/model-x-2026-12-14", cost: { input: 1, output: 4 } },
+      },
+    },
+  });
+  assert.deepEqual(multiDate("vendor/model-x"), { input: 1, output: 4 });
+  assert.deepEqual(multiDate("model-x"), { input: 1, output: 4 });
+});
+
+test("validateModelCost, normalizeModelCost, and configuredModelCost resolve explicit overrides cleanly", () => {
+  assert.deepEqual(
+    validateModelCost({ input: 0.15, output: "0.6", cache_read: 0.003, cache_write: "" }),
+    { input: 0.15, output: 0.6, cache_read: 0.003 },
+  );
+  assert.equal(validateModelCost({}), undefined);
+  assert.throws(() => validateModelCost({ input: -1 }), /non-negative/);
+  assert.throws(() => validateModelCost("bad" as any), /must be an object/);
+  assert.equal(normalizeModelCost({ input: NaN, output: -2 }), undefined);
+
+  const providers = {
+    "provider-6": {
+      models: {
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          cost: { input: 0.12, output: 0.48, cache_read: 0.002 },
+        },
+        alias: {
+          localModel: "custom/private-model",
+          cost: { input: 1, output: 2 },
+        },
+      },
+    },
+  };
+  assert.deepEqual(
+    configuredModelCost(providers, {
+      provider: "provider-6",
+      model: "provider-6/deepseek-ai/DeepSeek-V4.1-Flash/variant/high",
+      modelId: "deepseek-ai/DeepSeek-V4.1-Flash",
+    }),
+    { input: 0.12, output: 0.48, cache_read: 0.002 },
+  );
+  assert.deepEqual(
+    configuredModelCost(providers, {
+      model: "user:provider-6/alias",
+      modelId: "custom/private-model",
+    }),
+    { input: 1, output: 2 },
+  );
+  assert.equal(configuredModelCost(providers, { provider: "other", modelId: "x" }), undefined);
 });

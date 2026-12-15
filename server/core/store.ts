@@ -55,6 +55,9 @@ const usageTotals = (row?: Obj) => ({
     reportedUsd: row?.reportedNanos == null ? null : Number(row.reportedNanos) / 1e9,
     estimatedUsd: row?.estimatedNanos == null ? null : Number(row.estimatedNanos) / 1e9,
     unknown: Number(row?.unknownCost) || 0,
+    missingPrice: row?.missingPrice != null
+      ? Number(row.missingPrice) || 0
+      : Math.max(0, (Number(row?.unknownCost) || 0) - (Number(row?.missingUsage) || 0)),
     missingUsage: Number(row?.missingUsage) || 0,
   },
 });
@@ -2124,13 +2127,17 @@ export class Store {
     return { filter: where.length ? " WHERE " + where.join(" AND ") : "", params };
   }
   private usageTotalsSql() {
+    const isMysql = this.db.dialect === "mysql";
     const sum = (key: string) => `COALESCE(SUM(${this.json("$." + key)}),0) ${key}`;
     // Cast money explicitly: MySQL's JSON extraction returns text, and implicit SUM rounds via double.
-    const money = (key: string) => `SUM(CAST(${this.json("$." + key)} AS ${this.db.dialect === "mysql" ? "DECIMAL(30,0)" : "INTEGER"})) ${key}`;
+    const money = (key: string) => `SUM(CAST(${this.json("$." + key)} AS ${isMysql ? "DECIMAL(30,0)" : "INTEGER"})) ${key}`;
     const absent = feeFields.map((key) => `${this.json("$." + key)} IS NULL`).join(" AND ");
+    const incomplete = `${this.json("$.usageComplete")} ${isMysql ? "= 'false'" : "= 0"}`;
+    const notIncomplete = `(${this.json("$.usageComplete")} IS NULL OR ${this.json("$.usageComplete")} ${isMysql ? "!= 'false'" : "!= 0"})`;
     return ["COUNT(*) n", ...usageFields.map(sum), ...feeFields.map(money),
       `SUM(CASE WHEN ${absent} THEN 1 ELSE 0 END) unknownCost`,
-      `SUM(CASE WHEN ${this.json("$.usageComplete")} ${this.db.dialect === "mysql" ? "= 'false'" : "= 0"} THEN 1 ELSE 0 END) missingUsage`].join(",");
+      `SUM(CASE WHEN ${absent} AND ${notIncomplete} THEN 1 ELSE 0 END) missingPrice`,
+      `SUM(CASE WHEN ${incomplete} THEN 1 ELSE 0 END) missingUsage`].join(",");
   }
   async tokenUsageByProviderScope(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user" } = {}): Promise<{ system: UsageTotals; user: UsageTotals }> {
     await this.ensureTokenUsageTable();
@@ -2228,8 +2235,8 @@ export class Store {
     // Stage 2: map recurring schedule child runs to their schedule_template_id (live employee_tasks or saved data.$.scheduleTemplateId).
     const resolvedTpl = `COALESCE(NULLIF(t.schedule_template_id,''),b.dataScheduleTpl)`;
     const resolvedTask = `COALESCE(${resolvedTpl},b.task)`;
-    const mergedInner = `SELECT b.user,${resolvedTask} task,b.employee,b.firstAt,b.lastAt,b.n,b.input,b.output,b.cacheRead,b.cacheWrite,b.total,b.reportedNanos,b.estimatedNanos,b.unknownCost,b.missingUsage${innerScopePass},CASE WHEN ${resolvedTpl} IS NOT NULL AND b.task!=${resolvedTpl} THEN b.task ELSE NULL END runTaskId,CASE WHEN ${resolvedTpl} IS NOT NULL OR t.has_schedule=1 THEN 1 ELSE 0 END isSchedule,t.created rawCreated FROM (${rawGroup}) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task`;
-    const mergedGroup = `SELECT user,task,employee,MIN(firstAt) firstAt,MAX(lastAt) lastAt,SUM(n) n,SUM(input) input,SUM(output) output,SUM(cacheRead) cacheRead,SUM(cacheWrite) cacheWrite,SUM(total) total,SUM(reportedNanos) reportedNanos,SUM(estimatedNanos) estimatedNanos,SUM(unknownCost) unknownCost,SUM(missingUsage) missingUsage${outerScopeCols},COUNT(DISTINCT runTaskId) scheduleRuns,MAX(isSchedule) isSchedule,MAX(rawCreated) maxTaskCreated FROM (${mergedInner}) m GROUP BY user,task,employee`;
+    const mergedInner = `SELECT b.user,${resolvedTask} task,b.employee,b.firstAt,b.lastAt,b.n,b.input,b.output,b.cacheRead,b.cacheWrite,b.total,b.reportedNanos,b.estimatedNanos,b.unknownCost,b.missingPrice,b.missingUsage${innerScopePass},CASE WHEN ${resolvedTpl} IS NOT NULL AND b.task!=${resolvedTpl} THEN b.task ELSE NULL END runTaskId,CASE WHEN ${resolvedTpl} IS NOT NULL OR t.has_schedule=1 THEN 1 ELSE 0 END isSchedule,t.created rawCreated FROM (${rawGroup}) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task`;
+    const mergedGroup = `SELECT user,task,employee,MIN(firstAt) firstAt,MAX(lastAt) lastAt,SUM(n) n,SUM(input) input,SUM(output) output,SUM(cacheRead) cacheRead,SUM(cacheWrite) cacheWrite,SUM(total) total,SUM(reportedNanos) reportedNanos,SUM(estimatedNanos) estimatedNanos,SUM(unknownCost) unknownCost,SUM(missingPrice) missingPrice,SUM(missingUsage) missingUsage${outerScopeCols},COUNT(DISTINCT runTaskId) scheduleRuns,MAX(isSchedule) isSchedule,MAX(rawCreated) maxTaskCreated FROM (${mergedInner}) m GROUP BY user,task,employee`;
     const sortCreated = "COALESCE(g.maxTaskCreated,tpl.created)";
     const pageSql = `SELECT g.* FROM (${mergedGroup}) g LEFT JOIN employee_tasks tpl ON g.task!='' AND tpl.id=g.task ORDER BY (${sortCreated} IS NULL),${sortCreated} DESC,g.lastAt DESC,g.user,g.task,g.employee LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
     const countSql = `SELECT COUNT(*) n FROM (SELECT DISTINCT b.user,${resolvedTask} task,b.employee FROM (SELECT user,task,employee,MAX(${tplFromData}) dataScheduleTpl FROM token_usage${filter} GROUP BY user,task,employee) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task) g`;

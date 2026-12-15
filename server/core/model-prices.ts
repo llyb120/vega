@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { object, type Obj } from "./util";
 import { dollarNanos, type UsageCounts } from "./request-usage";
+import { modelEntries } from "./config";
+import { normalizeModelCost } from "../../shared/model-cost";
 
 type Quote = { rank: number; price?: Obj };
 const modelName = (value: string) => value.trim().toLowerCase();
@@ -37,6 +39,25 @@ for (const [author, providers] of Object.entries(OWNER_PROVIDERS)) {
 
 const ownerProviders = (author: string): readonly string[] => OWNER_PROVIDERS[author] ?? [author];
 
+/**
+ * Parse a dated canonical model ID (`<author>/<base>-<YYYY-MM-DD|YYYYMMDD|MMDD>`) into its undated base
+ * and a comparable sort key so rolling first-party updates still cover undated reseller aliases.
+ * Never used in reverse: querying a dated ID that is absent from the catalog remains undefined.
+ */
+function parseDatedCanonical(canonical: string): { base: string; sortKey: string } | undefined {
+  const slash = canonical.indexOf("/");
+  if (slash < 0) return undefined;
+  const author = canonical.slice(0, slash);
+  const id = canonical.slice(slash + 1);
+  let match = /^(.*)-((?:20\d{2}))-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(id);
+  if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `2:${match[2]}${match[3]}${match[4]}` };
+  match = /^(.*)-((?:20\d{2}))(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+  if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `2:${match[2]}${match[3]}${match[4]}` };
+  match = /^(.*)-(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
+  if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `1:${match[2]}${match[3]}` };
+  return undefined;
+}
+
 /** Prefer model-owner rates over reseller catalog rates. Equal-rank disagreements are not estimates. */
 export function modelPriceIndex(catalog: unknown) {
   const rates = new Map<string, Quote>();
@@ -72,12 +93,28 @@ export function modelPriceIndex(catalog: unknown) {
       if (!items.length) continue;
       officialProviderByCanonical.set(canonical, provider);
       const exact = items.find((item) => item.id === canonicalId || `${item.owner}/${item.id}` === canonical)
-        ?? (canonical === "deepseek/deepseek-v4.1-flash-1017" ? items.find((item) => item.id === "deepseek-flash") : undefined)
+        ?? (author === "deepseek" && canonicalId.startsWith("deepseek-v4.1-flash")
+          ? items.find((item) => item.id === "deepseek-flash" || item.id === "deepseek-v4-flash")
+          : undefined)
         ?? (provider === "amazon-bedrock"
           ? items.find((item) => item.id === `${author}.${canonicalId}` || item.id === `${author}.${canonicalId}-v1:0` || item.id === `global.${author}.${canonicalId}`)
           : undefined);
       officialByCanonical.set(canonical, exact ? [exact] : items);
       break;
+    }
+  }
+  // When an official vendor rolls its first-party SKU forward to a newer dated canonical
+  // (e.g. deepseek/deepseek-v4.1-flash-1214), undated aliases (deepseek/deepseek-v4.1-flash)
+  // inherit the latest official dated snapshot instead of collapsing into reseller rank-1 conflicts.
+  const latestOfficialByUndatedBase = new Map<string, { sortKey: string; provider: string; items: typeof rows }>();
+  for (const [canonical, items] of officialByCanonical.entries()) {
+    const dated = parseDatedCanonical(canonical);
+    if (!dated || officialByCanonical.has(dated.base)) continue;
+    const provider = officialProviderByCanonical.get(canonical);
+    if (!provider) continue;
+    const prev = latestOfficialByUndatedBase.get(dated.base);
+    if (!prev || dated.sortKey > prev.sortKey) {
+      latestOfficialByUndatedBase.set(dated.base, { sortKey: dated.sortKey, provider, items });
     }
   }
   const put = (id: string, price: Obj, rank: number) => {
@@ -86,6 +123,14 @@ export function modelPriceIndex(catalog: unknown) {
     if (!previous || rank > previous.rank) rates.set(id, { rank, price });
     else if (rank === previous.rank && !isDeepStrictEqual(previous.price, price)) previous.price = undefined;
   };
+  for (const [undatedCanonical, entry] of latestOfficialByUndatedBase.entries()) {
+    officialByCanonical.set(undatedCanonical, entry.items);
+    officialProviderByCanonical.set(undatedCanonical, entry.provider);
+    for (const item of entry.items) {
+      put(undatedCanonical, item.price, 2);
+      put(bare(undatedCanonical), item.price, 2);
+    }
+  }
   for (const row of rows) {
     const own = Boolean(row.canonical) && officialProviderByCanonical.get(row.canonical) === row.owner;
     if (Object.keys(row.price).length) {
@@ -107,7 +152,14 @@ export function modelPriceIndex(catalog: unknown) {
   }
   return (id: string) => {
     for (let candidate = modelName(id); candidate; candidate = candidate.replace(knownVariant, "")) {
-      const found = rates.get(candidate) ?? rates.get(bare(candidate));
+      const exact = rates.get(candidate);
+      const bareKey = bare(candidate);
+      const fallback = bareKey !== candidate ? rates.get(bareKey) : undefined;
+      // Higher-rank official quotes on the bare model ID must not be shadowed by a lower-rank
+      // reseller entry or reseller conflict on an org-prefixed alias (e.g. deepseek-ai/...).
+      const found = exact && fallback
+        ? (fallback.rank > exact.rank ? fallback : exact)
+        : (exact ?? fallback);
       if (found) return found.price;
       if (!knownVariant.test(candidate)) return undefined;
     }
@@ -139,4 +191,50 @@ export function estimateCost(price: Obj | undefined, usage: UsageCounts) {
   }
   // A priced model with a reported zero-token request can be exactly zero, unlike absent usage.
   return dollarNanos(total);
+}
+
+/** Parse `<provider>/<modelKey>` (stripping optional `user:` prefix and `/variant/...` suffix). */
+export function parseUsageModelSelection(selection?: string): { provider?: string; modelKey?: string } {
+  if (typeof selection !== "string" || !selection.trim()) return {};
+  let raw = selection.trim();
+  if (raw.startsWith("user:")) raw = raw.slice(5);
+  const variantIdx = raw.indexOf("/variant/");
+  if (variantIdx >= 0) raw = raw.slice(0, variantIdx);
+  const slash = raw.indexOf("/");
+  if (slash <= 0) return { modelKey: raw || undefined };
+  return {
+    provider: raw.slice(0, slash).trim() || undefined,
+    modelKey: raw.slice(slash + 1).trim() || undefined,
+  };
+}
+
+/**
+ * Resolve an explicitly configured model `cost` override from a provider map
+ * (highest precedence over models.dev catalog quotes).
+ */
+export function configuredModelCost(
+  providers: Record<string, Obj> | undefined,
+  usage: { provider?: string; model?: string; modelId?: string },
+): Obj | undefined {
+  if (!providers || typeof providers !== "object") return undefined;
+  const parsed = parseUsageModelSelection(usage.model);
+  const providerId = (typeof usage.provider === "string" && usage.provider.trim()) || parsed.provider;
+  if (!providerId) return undefined;
+  const provider = providers[providerId];
+  if (!provider || typeof provider !== "object") return undefined;
+  const entries = modelEntries(object(provider.models));
+  const candidates = [parsed.modelKey, typeof usage.modelId === "string" ? usage.modelId.trim() : undefined]
+    .filter((v): v is string => Boolean(v));
+  for (const key of candidates) {
+    const cost = normalizeModelCost(entries[key]?.cost);
+    if (cost) return cost;
+  }
+  const lowered = new Set(candidates.map((v) => v.toLowerCase()));
+  for (const [key, entry] of Object.entries(entries)) {
+    const localModel = typeof entry?.localModel === "string" ? entry.localModel.trim().toLowerCase() : "";
+    if (!lowered.has(key.toLowerCase()) && (!localModel || !lowered.has(localModel))) continue;
+    const cost = normalizeModelCost(entry?.cost);
+    if (cost) return cost;
+  }
+  return undefined;
 }

@@ -464,7 +464,56 @@ test("startBackgroundTokenUsageCostBackfill runs asynchronously after boot and c
     await done;
     const summary = await store.tokenUsageSummary();
     assert.equal(summary.cost.unknown, 0);
+    assert.equal(summary.cost.missingPrice, 0);
     assert.equal(summary.cost.estimatedUsd, 0.07);
+  } finally {
+    await store.close();
+  }
+});
+
+test("background backfill trigger() re-runs after runtime catalog/config pricing updates and resolves configured overrides", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    await store.put("models.dev", { at: Date.now(), data: {} });
+    await store.recordTokenUsage({
+      userId: "alice",
+      at: Date.now() - 2000,
+      model: "provider-6/custom-private-model",
+      modelId: "custom-private-model",
+      provider: "provider-6",
+      input: 1_000_000,
+      output: 500_000,
+      total: 1_500_000,
+      usageComplete: true,
+    });
+    const catalog = new Catalog(store, new Subscriptions(store, ""));
+    let configured: Record<string, any> | undefined;
+    let updatedResolve!: () => void;
+    const onUpdated = new Promise<void>((resolve) => { updatedResolve = resolve; });
+
+    const handle = startBackgroundTokenUsageCostBackfill(store, catalog, {
+      delayMs: 5,
+      yieldMs: 0,
+      resolveConfiguredPrice: () => configured,
+      log: () => updatedResolve(),
+    });
+    // Wait for initial boot pass (no price yet -> remains missingPrice=1).
+    await new Promise((r) => setTimeout(r, 40));
+    const before = await store.tokenUsageSummary();
+    assert.equal(before.cost.missingPrice, 1);
+    assert.equal(before.cost.estimatedUsd, null);
+
+    // Admin adds manual model cost and triggers runtime backfill.
+    configured = { input: 2, output: 8 };
+    handle.trigger();
+    await onUpdated;
+
+    const after = await store.tokenUsageSummary();
+    assert.equal(after.cost.unknown, 0);
+    assert.equal(after.cost.missingPrice, 0);
+    // 1M * 2 + 0.5M * 8 = $6.00
+    assert.equal(after.cost.estimatedUsd, 6);
+    handle.cancel();
   } finally {
     await store.close();
   }
