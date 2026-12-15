@@ -165,6 +165,8 @@ const negativeContinuationCache = new NegativeCache();
 type CacheFeature =
   | "24h"
   | "1h"
+  | "max_tokens"
+  | "max_completion_tokens"
   | "multipart"
   | "tool-marker"
   | "tool-content"
@@ -179,6 +181,17 @@ const TOOL_CACHE_ANCHOR_MIN_TOKENS = 2000;
 const capabilityKey = (model: Model, feature: CacheFeature) => `${feature}|${new URL(model.baseURL).origin}|${model.id}`;
 const isOpenAICompletionsClaude = (model: Model) =>
   model.api === "openai-completions" && /claude/i.test(model.id);
+const OPENAI_MAX_COMPLETION_TOKENS_MODEL_RE =
+  /(?:^|[/:._-])(?:o1|o3|o4|gpt-(?:[5-9]|[1-9]\d))(?:$|[/:._\-\d])/i;
+function completionMaxTokensField(model: Model, explicit?: string): string {
+  if (model.api === "codebuddy") return "max_tokens";
+  if (negativeCacheOptions.denied(capabilityKey(model, "max_tokens"))) return "max_completion_tokens";
+  if (negativeCacheOptions.denied(capabilityKey(model, "max_completion_tokens"))) return "max_tokens";
+  if (explicit) return explicit;
+  return OPENAI_MAX_COMPLETION_TOKENS_MODEL_RE.test(model.id)
+    ? "max_completion_tokens"
+    : "max_tokens";
+}
 export function resetCompletionCacheOptions(): void {
   negativeCacheOptions.clear();
   verifiedToolMsgMarkers.clear();
@@ -370,10 +383,42 @@ function completionCacheTrace(body: Obj) {
   };
 }
 /** Mutate only markers present on this attempt. Re-use resolved images, signatures and continuation input. */
-function downgradeCacheBody(model: Model, body: Obj, error: string): CacheFeature | undefined {
+function downgradeCacheBody(model: Model, body: Obj, error: string, dropped: readonly CacheFeature[] = []): CacheFeature | undefined {
   if (body.prompt_cache_retention === "24h" && /prompt_cache_retention/i.test(error)) {
     delete body.prompt_cache_retention;
     return "24h";
+  }
+  if (
+    model.api === "openai-completions" &&
+    !dropped.includes("max_tokens") &&
+    !dropped.includes("max_completion_tokens")
+  ) {
+    if (
+      body.max_tokens !== undefined &&
+      body.max_completion_tokens === undefined &&
+      (
+        (/\bmax_completion_tokens\b/i.test(error) && /\bmax_tokens\b/i.test(error)) ||
+        /\bmax_tokens\b[^.\n]{0,80}(?:not supported|unsupported|deprecated|invalid|use\s+['"`]?max_completion_tokens)/i.test(error) ||
+        /(?:unsupported|invalid|unknown|unrecognized)[^.\n]{0,40}\bmax_tokens\b/i.test(error)
+      )
+    ) {
+      body.max_completion_tokens = body.max_tokens;
+      delete body.max_tokens;
+      return "max_tokens";
+    }
+    if (
+      body.max_completion_tokens !== undefined &&
+      body.max_tokens === undefined &&
+      (
+        /\bmax_completion_tokens\b[^.\n]{0,80}(?:not supported|unsupported|unknown|unrecognized|extra inputs|additional properties|invalid|not permitted|not allowed)/i.test(error) ||
+        /(?:unsupported|unknown|unrecognized|invalid|unexpected)[^.\n]{0,40}\bmax_completion_tokens\b/i.test(error) ||
+        /use\s+['"`]?max_tokens['"`]?\s+instead/i.test(error)
+      )
+    ) {
+      body.max_tokens = body.max_completion_tokens;
+      delete body.max_completion_tokens;
+      return "max_completion_tokens";
+    }
   }
   if (model.api !== "anthropic-messages" && model.api !== "openai-completions") return;
   const messages: Obj[] = body.messages;
@@ -1018,7 +1063,10 @@ export async function bodyFor(
     messages.push({ role: "user", content: TOOL_CACHE_ANCHOR_TEXT });
   }
   body.messages = messages;
-  body[options.max_tokens_field || "max_tokens"] = budget;
+  const maxTokensField = completionMaxTokensField(model, options.max_tokens_field);
+  if (maxTokensField === "max_completion_tokens") delete body.max_tokens;
+  else if (maxTokensField === "max_tokens") delete body.max_completion_tokens;
+  body[maxTokensField] = budget;
   delete body.max_tokens_field;
   body.stream_options = { include_usage: true };
   if (api === "openai-completions" && new URL(model.baseURL).origin === "https://openrouter.ai")
@@ -1389,7 +1437,7 @@ export class Providers {
       const dropped: CacheFeature[] = [];
       while (res.status === 400) {
         const bytes = await readPrefix(res, 4096, signal);
-        const feature = downgradeCacheBody(model, body, bytes.toString());
+        const feature = downgradeCacheBody(model, body, bytes.toString(), dropped);
         if (!feature) return new Response(bytes, { status: res.status, headers: res.headers });
         meter.observeError(bytes);
         dropped.push(feature);
