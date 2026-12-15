@@ -89,7 +89,8 @@ function open(member, task) {
 }
 async function control(action, text) {
   const key = selectedKey.value;
-  if (!key || !selected.value?.canControl) return false;
+  const isAttentionAction = action === "approve" || action === "reject" || action === "answer";
+  if (!key || !(selected.value?.canControl || (isAttentionAction && selected.value?.canApprove))) return false;
   if (action === "remove" && !confirm("永久删除此任务记录？")) return false;
   if (action === "redispatch" && !confirm("重新派发为新任务？此前外部操作不会回滚。")) return false;
   if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
@@ -225,8 +226,8 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
       <div class="panel-scroll detail" :aria-busy="detailLoading">
         <p v-if="detailLoading && !selected" class="panel-empty">正在读取任务…</p>
         <template v-if="selected">
-          <p class="panel-empty access-note"><Icon name="lock" :size="12" />{{ selected.canControl ? '你可以操作此任务' : '只读 · 仅任务发起人或热心市民的归属用户可操作' }}<button v-if="owned()" type="button" class="link" @click="emit('open', { employeeId: selectedKey.member, taskId: selectedKey.task })">打开任务会话</button></p>
-          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :api="api" :csrf="csrf" :readonly="!selected.canControl" :act="control" :can-open-browser="owned() && !!selected.canControl" :can-submit-credential="owned() && !!selected.canSubmitCredential" @inspect="emit('inspect', { employeeId: selectedKey.member, taskId: selectedKey.task, session: $event })" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" @credential-submitted="onCredentialSubmitted" />
+          <p class="panel-empty access-note"><Icon name="lock" :size="12" />{{ selected.canControl ? '你可以操作此任务' : selected.canApprove ? '群成员可审批或回复待处理 · 仅发起人或归属用户可管理任务' : '只读 · 仅任务发起人或热心市民的归属用户可操作' }}<button v-if="owned()" type="button" class="link" @click="emit('open', { employeeId: selectedKey.member, taskId: selectedKey.task })">打开任务会话</button></p>
+          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :api="api" :csrf="csrf" :readonly="!selected.canControl" :can-approve="!!selected.canApprove" :act="control" :can-open-browser="owned() && !!selected.canControl" :can-submit-credential="owned() && !!selected.canSubmitCredential" @inspect="emit('inspect', { employeeId: selectedKey.member, taskId: selectedKey.task, session: $event })" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" @credential-submitted="onCredentialSubmitted" />
         </template>
       </div>
     </template>

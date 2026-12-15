@@ -2582,6 +2582,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   }
   if (path[2] === "users") {
     if (path.length === 3 && method === "POST") { await groups.addUsers(user, id, Array.isArray(a.userIds) ? a.userIds : []); return { ok: true }; }
+    if (path.length === 5 && path[4] === "admin" && method === "POST") return await groups.setAdmin(user, id, decodeURIComponent(path[3]), a.admin);
     if (path.length === 5 && path[4] === "delete" && method === "POST") return await groups.removeUser(user, id, path[3]);
   }
   if (path[2] === "employees") {

@@ -79,7 +79,7 @@ test("membership: users join by invitation, bring only their own employees, and 
     assert.deepEqual(view.users.map((u) => u.name), ["alice", "bob"], "creator first: the avatar grid starts with the 群主");
     assert.deepEqual(view.employees.map((e) => [e.name, e.mine]), [["小A", false], ["小B", true]]);
     await assert.rejects(engine.groups.update(u2, group.id, { bulletin: "x" }), /只有群主/);
-    await assert.rejects(engine.groups.removeEmployee(u2, group.id, a), /归属用户或群主可以将其移出群聊/);
+    await assert.rejects(engine.groups.removeEmployee(u2, group.id, a), /归属用户、群主或群管理员可以将其移出群聊/);
     // Names must stay unique in the group, also on rename.
     await assert.rejects((await engine.employee.for(a2)).control({ action: "settings", name: "小B" }).then(() => engine.groups.addEmployee(u1, group.id, a2)), /同名/);
     // bob leaves: his employee leaves with him.
@@ -99,6 +99,57 @@ test("membership: users join by invitation, bring only their own employees, and 
     assert.equal(await engine.store.hasSession(session), false);
     const texts = (await engine.groups.list(u1)).length;
     assert.equal(texts, 0);
+  } finally { await close(); }
+});
+
+test("group admins share full creator permissions, can appoint/revoke admins, and inherit 群主 when creator leaves", async () => {
+  const { engine, make, close } = await fixture();
+  try {
+    const a = await make("小A", "u1"), b = await make("小B", "u2");
+    const group = await engine.groups.create(u1, { name: "管理群", bulletin: "初始公告", users: ["u2", "u3"], employees: [a] });
+    await engine.groups.addEmployee(u2, group.id, b);
+
+    // Initially only u1 can manage; u2 and u3 cannot.
+    assert.equal(group.canManage, true);
+    assert.equal(group.isAdmin, false);
+    assert.deepEqual(group.adminIds, []);
+    await assert.rejects(engine.groups.setAdmin(u2, group.id, u3.id, true), /只有群主或群管理员/);
+    await assert.rejects(engine.groups.setAdmin(u1, group.id, u1.id, true), /群主默认拥有全部管理权限/);
+
+    // Creator grants admin to u2.
+    const afterGrant = await engine.groups.setAdmin(u1, group.id, u2.id, true);
+    assert.deepEqual(afterGrant.adminIds, [u2.id]);
+    const viewU2 = await engine.groups.view((await engine.groups.get(group.id))!, u2);
+    assert.equal(viewU2.isCreator, false);
+    assert.equal(viewU2.isAdmin, true);
+    assert.equal(viewU2.canManage, true);
+
+    // Admin u2 has full management permissions: edit name/bulletin, appoint another admin, remove other's employee, stop reply, remove user.
+    const updated = await engine.groups.update(u2, group.id, { name: "新管理群", bulletin: "管理员更新公告" });
+    assert.equal(updated.name, "新管理群");
+    assert.equal(updated.bulletin, "管理员更新公告");
+
+    await engine.groups.setAdmin(u2, group.id, u3.id, true);
+    assert.deepEqual((await engine.groups.view((await engine.groups.get(group.id))!, u3)).adminIds, [u2.id, u3.id]);
+    await engine.groups.setAdmin(u3, group.id, u2.id, false);
+    assert.deepEqual((await engine.groups.view((await engine.groups.get(group.id))!, u1)).adminIds, [u3.id]);
+
+    // Admin u3 can remove u1's employee and cancel u2's employee reply.
+    await engine.groups.cancel(u3, group.id, b);
+    await engine.groups.removeEmployee(u3, group.id, a);
+    assert.deepEqual((await engine.groups.get(group.id))!.employees.map((e) => e.id), [b]);
+
+    // When creator u1 leaves, remaining admin u3 inherits creatorId (not non-admin u2) and is stripped from adminIds.
+    await engine.groups.removeUser(u1, group.id, u1.id);
+    const afterLeave = (await engine.groups.get(group.id))!;
+    assert.equal(afterLeave.creatorId, u3.id);
+    assert.deepEqual(afterLeave.admins, []);
+
+    // Re-appoint u2 as admin; u2 can kick u3 or dissolve the group.
+    await engine.groups.setAdmin(u3, group.id, u2.id, true);
+    const dissolved = await engine.groups.remove(u2, group.id);
+    assert.equal(dissolved.dissolved, true);
+    assert.equal(await engine.groups.get(group.id), undefined);
   } finally { await close(); }
 });
 

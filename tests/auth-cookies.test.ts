@@ -215,3 +215,67 @@ test("HTML preview form POST validates _csrf in body only on /api/previews/html,
   assert.doesNotMatch(err500.getBody(), /internal-secret-stack-leak/);
   assert.match(err500.getBody(), /服务端暂时无法生成预览/);
 });
+
+test("POST /users/:id/login switches cookie to target user, revokes old admin session, and blocks non-admins", async () => {
+  const { Store } = await import("../server/core/store");
+  const store = await Store.open(":memory:");
+  try {
+    const authSvc = new auth.Auth(store, "setup-token-at-least-16-chars");
+    const adminLogin = await authSvc.setup({
+      setupToken: "setup-token-at-least-16-chars",
+      username: "admin",
+      password: "valid-admin-password-123",
+    });
+    const alice = await authSvc.add({
+      username: "alice",
+      password: "valid-alice-password-123",
+      role: "operator",
+    });
+    const aliceLogin = await authSvc.login({
+      username: "alice",
+      password: "valid-alice-password-123",
+    });
+    const routeSource = readFileSync("server/core/http-auth-routes.ts", "utf8");
+    const routeCode = ts.transpileModule(routeSource, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const httpAuth = await import("../server/core/http-auth");
+    const botPolicy = await import("../server/core/bot-policy");
+    const sharedBotPolicy = await import("../shared/bot-policy");
+    const routeMod = { exports: {} as any };
+    new Function("require", "module", "exports", routeCode)((name: string) => {
+      if (name === "h3") return h3;
+      if (name === "./application") return { app: () => ({ auth: authSvc, store, engine: {} }) };
+      if (name === "./auth") return auth;
+      if (name === "./http-auth") return httpAuth;
+      if (name === "./bot-policy") return botPolicy;
+      if (name === "../../shared/bot-policy") return sharedBotPolicy;
+      throw Error("Unexpected dependency " + name);
+    }, routeMod, routeMod.exports);
+
+    // Non-admin is forbidden.
+    const nonAdminReq = event();
+    nonAdminReq.event.method = "POST";
+    nonAdminReq.event.context.principal = aliceLogin.principal;
+    await assert.rejects(
+      () => routeMod.exports.authRoute(nonAdminReq.event, ["users", adminLogin.principal.user.id, "login"]),
+      { statusCode: 403 },
+    );
+
+    // Admin switches to alice: cookie is updated, Cache-Control is no-store, old admin token is invalidated.
+    const adminReq = event();
+    adminReq.event.method = "POST";
+    adminReq.event.context.principal = adminLogin.principal;
+    const out = await routeMod.exports.authRoute(adminReq.event, ["users", alice.id, "login"]);
+    assert.equal(out.user.id, alice.id);
+    assert.equal(out.user.username, "alice");
+    assert.equal(adminReq.values["cache-control"], "no-store");
+    const setCookie = String(adminReq.values["set-cookie"] || "");
+    const tokenMatch = /vega_session=([^;]+)/.exec(setCookie);
+    assert(tokenMatch?.[1], "new session cookie must be issued");
+    assert.equal((await authSvc.authenticate(tokenMatch[1]))?.user.id, alice.id);
+    assert.equal(await authSvc.authenticate(adminLogin.token), undefined);
+  } finally {
+    await store.close();
+  }
+});

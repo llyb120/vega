@@ -296,3 +296,40 @@ test("cookie sessions survive restart but expire and disappear on password chang
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("admin one-click impersonation logs out current admin session and signs in as the target user", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const auth = new Auth(store, secret);
+    const adminSession = await auth.setup({ setupToken: secret, username: "admin", password });
+    const operator = await auth.add({ username: "alice", password, role: "operator" });
+    const disabledUser = await auth.add({ username: "inactive", password, role: "viewer" });
+    await auth.update(disabledUser.id, { disabled: true });
+    const operatorLogin = await auth.login({ username: "alice", password });
+
+    // Non-admin cannot impersonate.
+    await assert.rejects(
+      () => auth.impersonate(operatorLogin.principal, adminSession.principal.user.id),
+      { statusCode: 403 },
+    );
+
+    // Self, missing, and disabled targets fail without invalidating the admin's active session.
+    await assert.rejects(() => auth.impersonate(adminSession.principal, adminSession.principal.user.id), { statusCode: 400 });
+    await assert.rejects(() => auth.impersonate(adminSession.principal, "missing-user"), { statusCode: 404 });
+    await assert.rejects(() => auth.impersonate(adminSession.principal, disabledUser.id), { statusCode: 400 });
+    assert.equal((await auth.authenticate(adminSession.token))?.user.id, adminSession.principal.user.id);
+
+    // Valid target: issues target session and revokes the admin's current session (other sessions of target remain intact).
+    let loggedOutHash = "";
+    auth.events.once("logout", (hash: string) => { loggedOutHash = hash; });
+    const switched = await auth.impersonate(adminSession.principal, operator.id);
+    assert.equal(switched.principal.user.id, operator.id);
+    assert.equal(switched.principal.user.username, "alice");
+    assert.equal(loggedOutHash, adminSession.principal.hash);
+    assert.equal(await auth.authenticate(adminSession.token), undefined, "previous admin session is logged out");
+    assert.equal((await auth.authenticate(switched.token))?.user.id, operator.id, "new target user session is active");
+    assert.equal((await auth.authenticate(operatorLogin.token))?.user.id, operator.id, "target user's existing sessions are unaffected");
+  } finally {
+    await store.close();
+  }
+});

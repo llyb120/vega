@@ -36,11 +36,12 @@ import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
 import { deliveryView, parseTaskResultSections, taskExportMarkdown } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
-const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
+const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, canApprove: { type: Boolean, default: undefined }, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted"]);
 const busy = ref(false), activeAction = ref(""), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
 let settleNoticeTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
+const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
 const activeView = ref(props.initialView === "browser" && canShowBrowser.value ? "browser" : "detail");
 const browserTarget = ref(null), assistDismissed = ref(false);
 let browserTargetSeq = 0;
@@ -685,7 +686,7 @@ async function runScheduleAction(action) {
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
       <MessageText :text="task.approval" />
-      <div v-if="!readonly" class="actions"><button type="button" class="primary" :disabled="busy" @click="run('approve')"><Icon name="check" :size="16" />{{ task.partialDelivery ? '接受部分交付' : '批准执行' }}</button><button type="button" :disabled="busy" @click="run('reject')">{{ task.partialDelivery ? '继续原任务' : '驳回' }}</button></div>
+      <div v-if="canHandleAttention" class="actions"><button type="button" class="primary" :disabled="busy" @click="run('approve')"><Icon name="check" :size="16" />{{ task.partialDelivery ? '接受部分交付' : '批准执行' }}</button><button type="button" :disabled="busy" @click="run('reject')">{{ task.partialDelivery ? '继续原任务' : '驳回' }}</button></div>
     </section>
     <TaskAssistCard
       v-if="task.status === 'waiting'"
@@ -694,7 +695,7 @@ async function runScheduleAction(action) {
       :api="api"
       :employee-id="employeeId"
       :group-id="groupId"
-      :readonly="readonly"
+      :readonly="!canHandleAttention"
       :busy="busy"
       :can-open-browser="canOpenBrowser"
       :can-submit-credential="canSubmitCredential"

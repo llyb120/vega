@@ -96,6 +96,7 @@ const invitingEmployees = ref(false);
 const leaving = ref(false);
 const dissolving = ref(false);
 const removingUserIds = ref(new Set());
+const updatingAdminIds = ref(new Set());
 const removingEmployeeIds = ref(new Set());
 const stoppingIds = ref(new Set());
 const stoppingTimers = new Map();
@@ -575,7 +576,9 @@ const noEmployeesHint = computed(() => props.myEmployees?.length ? "你名下的
 // Memory write is owner-only; in-group @-chat is available for every employee in this group.
 const canOpen = (author) => author?.kind === "employee" && !!group.value?.employees.find((e) => e.id === author.id)?.mine;
 const canChatMember = (author) => author?.kind === "employee" && !!group.value?.employees.some((e) => e.id === author.id);
-const canStop = (e) => e.mine || group.value?.isCreator;
+const canManageGroup = computed(() => Boolean(group.value?.canManage || group.value?.isCreator || group.value?.isAdmin));
+const isGroupAdmin = (userId) => Boolean(group.value?.adminIds?.includes(userId));
+const canStop = (e) => e.mine || canManageGroup.value;
 // Long-press a member's avatar: "@name " goes into the composer (the same mention the picker inserts).
 function mentionMember(name) { if (!readonly.value && name) input.value?.mention(name); }
 
@@ -1184,6 +1187,34 @@ async function removeEmployee(e) {
   }
 }
 
+async function toggleAdmin(u) {
+  if (!u?.id || updatingAdminIds.value.has(u.id)) return;
+  const grant = !isGroupAdmin(u.id);
+  const promptText = grant
+    ? `将 ${u.name} 设为群管理员？管理员拥有与群主相同的群管理权限。`
+    : u.id === props.user?.id
+      ? "取消你自己的群管理员身份？取消后将不再拥有群管理权限。"
+      : `取消 ${u.name} 的群管理员身份？`;
+  if (!confirm(promptText)) return;
+  const next = new Set(updatingAdminIds.value);
+  next.add(u.id);
+  updatingAdminIds.value = next;
+  try {
+    await change(
+      () => props.api(`/groups/${props.groupId}/users/${encodeURIComponent(u.id)}/admin`, "POST", { admin: grant }),
+      async (updated) => {
+        if (updated?.id === props.groupId) group.value = updated;
+        await load(false, { incremental: true });
+        showNotice(grant ? `已将 ${u.name} 设为群管理员` : `已取消 ${u.name} 的群管理员身份`);
+      },
+    );
+  } finally {
+    const after = new Set(updatingAdminIds.value);
+    after.delete(u.id);
+    updatingAdminIds.value = after;
+  }
+}
+
 async function removeUser(u) {
   if (removingUserIds.value.has(u.id)) return;
   if (!confirm(`将 ${u.name} 移出群聊？这位用户邀请入群的热心市民也会离开。`)) return;
@@ -1618,7 +1649,8 @@ function closeTownTask() {
 
 async function controlTownTask(action, text) {
   const key = townTaskKey.value;
-  if (!key || !townTaskDetail.value?.canControl) return false;
+  const isAttentionAction = action === "approve" || action === "reject" || action === "answer";
+  if (!key || readonly.value || !(townTaskDetail.value?.canControl || (isAttentionAction && townTaskDetail.value?.canApprove))) return false;
   if (action === "remove" && !confirm("永久删除此任务记录？")) return false;
   if (action === "redispatch" && !confirm("重新派发为新任务？此前外部操作不会回滚。")) return false;
   if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
@@ -1982,7 +2014,7 @@ onBeforeUnmount(() => {
           </div>
           <section>
             <h3>群公告</h3>
-            <form v-if="group.isCreator && !readonly" class="form-grid" @submit.prevent="saveInfo">
+            <form v-if="canManageGroup && !readonly" class="form-grid" @submit.prevent="saveInfo">
               <label>群名<input v-model="edit.name" required maxlength="40" :disabled="savingInfo" @input="editDirty = true" /></label>
               <label>公告<textarea v-model="edit.bulletin" rows="6" maxlength="4000" :disabled="savingInfo" placeholder="写清分工和协作方式" @input="editDirty = true"></textarea></label>
               <div class="actions end">
@@ -1991,13 +2023,14 @@ onBeforeUnmount(() => {
                 <button class="sm primary" :disabled="savingInfo || !edit.name.trim()" :aria-busy="savingInfo">{{ savingInfo ? '保存中…' : '保存' }}</button>
               </div>
             </form>
-            <p v-else class="bulletin-text">{{ group.bulletin || '群主还没有写公告。' }}</p>
+            <p v-else class="bulletin-text">{{ group.bulletin || '群主或管理员还没有写公告。' }}</p>
           </section>
           <section>
             <h3>用户 · {{ group.users.length }}</h3>
             <ul class="member-list">
-              <li v-for="u in group.users" :key="u.id"><span class="member-avatar"><UserAvatar :user-id="u.id" :name="u.name" :avatar="u.avatar" /></span><span class="member-name truncate">{{ u.name }}<small v-if="u.id === group.creatorId">群主</small><small v-if="u.id === user?.id">我</small></span>
-                <button v-if="group.isCreator && u.id !== user?.id && !readonly" type="button" class="icon sm" :disabled="removingUserIds.has(u.id)" :aria-label="'移出 ' + u.name" title="移出群聊" @click="removeUser(u)"><Icon name="close" :size="14" /></button></li>
+              <li v-for="u in group.users" :key="u.id"><span class="member-avatar"><UserAvatar :user-id="u.id" :name="u.name" :avatar="u.avatar" /></span><span class="member-name truncate">{{ u.name }}<small v-if="u.id === group.creatorId">群主</small><small v-else-if="isGroupAdmin(u.id)" class="role-admin">管理员</small><small v-if="u.id === user?.id">我</small></span>
+                <button v-if="canManageGroup && u.id !== group.creatorId && !readonly" type="button" class="ghost sm member-admin-btn" :class="{ active: isGroupAdmin(u.id) }" :disabled="updatingAdminIds.has(u.id)" :aria-label="isGroupAdmin(u.id) ? '取消 ' + u.name + ' 的管理员' : '将 ' + u.name + ' 设为管理员'" :title="isGroupAdmin(u.id) ? '取消群管理员' : '设为群管理员（与群主同权）'" @click="toggleAdmin(u)"><Icon name="shield" :size="13" /><span>{{ isGroupAdmin(u.id) ? '取消管理' : '设为管理' }}</span></button>
+                <button v-if="canManageGroup && u.id !== user?.id && !readonly" type="button" class="icon sm" :disabled="removingUserIds.has(u.id)" :aria-label="'移出 ' + u.name" title="移出群聊" @click="removeUser(u)"><Icon name="close" :size="14" /></button></li>
             </ul>
             <div v-if="!readonly" class="invite-box">
               <fieldset v-if="invitable.length" class="invite-checklist">
@@ -2017,7 +2050,7 @@ onBeforeUnmount(() => {
             <ul class="member-list">
               <li v-for="e in group.employees" :key="e.id"><span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
                 <button type="button" class="link member-name truncate" :title="'在群里 @' + e.name + ' 对话'" @click="openGroupMemberChat(e.id)">{{ e.name }}<small>{{ e.mine ? (e.sleeping ? '我的 · 睡眠中' : '我的') : ((e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '')) }}</small></button>
-                <button v-if="(e.mine || group.isCreator) && !readonly" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
+                <button v-if="(e.mine || canManageGroup) && !readonly" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
             </ul>
             <div v-if="!readonly" class="invite-box">
               <fieldset v-if="available.length" class="invite-checklist">
@@ -2035,7 +2068,7 @@ onBeforeUnmount(() => {
           </section>
           <section class="panel-actions">
             <button type="button" class="ghost sm danger-text" :disabled="leaving || dissolving" :aria-busy="leaving" @click="leave"><Icon name="logout" :size="14" />{{ leaving ? '正在退出…' : '退出群聊' }}</button>
-            <button v-if="group.isCreator && !readonly" type="button" class="ghost sm danger-text" :disabled="dissolving || leaving" :aria-busy="dissolving" @click="dissolve"><Icon name="trash" :size="14" />{{ dissolving ? '正在解散…' : '解散群聊' }}</button>
+            <button v-if="canManageGroup && !readonly" type="button" class="ghost sm danger-text" :disabled="dissolving || leaving" :aria-busy="dissolving" @click="dissolve"><Icon name="trash" :size="14" />{{ dissolving ? '正在解散…' : '解散群聊' }}</button>
           </section>
         </aside>
       </div>
@@ -2090,6 +2123,7 @@ onBeforeUnmount(() => {
               :chain-tasks="townTaskChainTasks"
               :act="controlTownTask"
               :readonly="!townTaskDetail.canControl || readonly"
+              :can-approve="!!townTaskDetail.canApprove && !readonly"
               :employee-id="townTaskKey.employeeId"
               :group-id="groupId"
               :api="api"
@@ -2231,6 +2265,9 @@ onBeforeUnmount(() => {
 .member-avatar { display: grid; flex: none; width: 26px; height: 26px; overflow: hidden; border-radius: 8px; background: var(--accent-soft); font-size: 12px; }
 .member-name { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: var(--text); font-size: 13px; font-weight: 500; text-align: left; }
 .member-name small { color: var(--muted); font-size: 11px; font-weight: 400; }
+.member-name small.role-admin { color: var(--accent-text); font-weight: 500; }
+.member-admin-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
+.member-admin-btn.active { color: var(--accent-text); background: var(--accent-soft); }
 button.member-name { cursor: pointer; }
 button.member-name:hover { text-decoration: underline; }
 .invite-box { margin-top: 8px; }

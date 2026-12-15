@@ -1,4 +1,4 @@
-import { type H3Event, getCookie, getRequestURL } from "h3";
+import { type H3Event, getCookie, getRequestURL, setHeader } from "h3";
 import { app } from "./application";
 import { check, type Principal } from "./auth";
 import {
@@ -112,6 +112,16 @@ export async function authRoute(event: H3Event, path: string[]) {
       return { user: await auth.add(await bodyJSON(event, 4096)) };
     if (event.method === "POST" && path.length === 3 && path[2] === "update")
       return { user: await auth.update(path[1], await bodyJSON(event, 4096)) };
+    if (event.method === "POST" && path.length === 3 && path[2] === "login") {
+      const targetId = decodeURIComponent(path[1]);
+      const result = await auth.impersonate(p, targetId);
+      setHeader(event, "Cache-Control", "no-store");
+      setLogin(event, result.token, result.principal.expiresAt);
+      console.info(
+        `[Vega] 管理员 ${p.user.username} (${p.user.id}) 一键登录切换到用户 ${result.principal.user.username} (${result.principal.user.id})`,
+      );
+      return publicSession(result.principal);
+    }
     if (event.method === "POST" && path.length === 3 && path[2] === "bot-limits") {
       const targetId = decodeURIComponent(path[1]);
       const targetUser = await auth.user(targetId);

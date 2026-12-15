@@ -27,6 +27,8 @@ export type Group = {
   bulletin: string;
   /** 群主: manages name, bulletin and users; the first tile of the group avatar. */
   creatorId: string;
+  /** 群管理员: share full management permissions with the creator. */
+  admins?: string[];
   /** Users in the group, in join order (the creator first). */
   users: string[];
   employees: { id: string; ownerId: string }[];
@@ -97,6 +99,16 @@ export class Groups {
   }
 
   // ---- people ------------------------------------------------------------------------------------------------
+  private adminIds(group: Group) {
+    const users = new Set(group.users);
+    return [...new Set((group.admins || []).filter((uid) => uid !== group.creatorId && users.has(uid)))];
+  }
+  private isAdmin(group: Group, userId: string) {
+    return this.adminIds(group).includes(userId);
+  }
+  private canManage(group: Group, userId: string) {
+    return group.creatorId === userId || this.isAdmin(group, userId);
+  }
   private async userRows(ids: string[]) {
     const out = new Map<string, { id: string; name: string; avatar: string; disabled: boolean }>();
     const unique = [...new Set(ids.filter(Boolean))];
@@ -156,8 +168,11 @@ export class Groups {
       sleeping: Boolean(sleeping),
       ...(weathers.has(id) ? { moodWeather: weathers.get(id) } : {}),
     }));
+    const adminIds = this.adminIds(group);
+    const isCreator = group.creatorId === viewer.id;
+    const isAdmin = adminIds.includes(viewer.id);
     return {
-      id: group.id, name: group.name, bulletin: group.bulletin, creatorId: group.creatorId, isCreator: group.creatorId === viewer.id,
+      id: group.id, name: group.name, bulletin: group.bulletin, creatorId: group.creatorId, adminIds, isCreator, isAdmin, canManage: isCreator || isAdmin,
       users: people.filter((p) => p.kind === "user").map(({ id, name, avatar }) => ({ id, name, avatar })),
       employees,
       running: group.employees.filter((e) => group.memberSessions[e.id] && this.engine.active.has(group.memberSessions[e.id])).map((e) => e.id),
@@ -223,8 +238,11 @@ export class Groups {
       const lastViewedAt = unread
         ? await this.store.lastViewedAt(viewer.id, g.session, lastAt, unread, readSeq)
         : lastAt;
+      const adminIds = this.adminIds(g);
+      const isCreator = g.creatorId === viewer.id;
+      const isAdmin = adminIds.includes(viewer.id);
       return {
-        id: g.id, name: g.name, bulletin: g.bulletin, creatorId: g.creatorId, isCreator: g.creatorId === viewer.id,
+        id: g.id, name: g.name, bulletin: g.bulletin, creatorId: g.creatorId, adminIds, isCreator, isAdmin, canManage: isCreator || isAdmin,
         users,
         employees,
         running: g.employees.filter((e) => g.memberSessions[e.id] && this.engine.active.has(g.memberSessions[e.id])).map((e) => e.id),
@@ -256,7 +274,7 @@ export class Groups {
     const name = this.validName(a.name), bulletin = this.validBulletin(a.bulletin ?? "");
     const group = await this.store.transaction(async () => {
       const session = await this.store.newSession({ title: "群聊：" + name, ownerId: viewer.id });
-      const group: Group = { id: id("g"), name, bulletin, creatorId: viewer.id, users: [viewer.id], employees: [], session: "", memberSessions: {}, createdAt: Date.now() };
+      const group: Group = { id: id("g"), name, bulletin, creatorId: viewer.id, admins: [], users: [viewer.id], employees: [], session: "", memberSessions: {}, createdAt: Date.now() };
       session.groupId = group.id;
       await this.store.saveSession(session);
       group.session = session.id;
@@ -275,11 +293,11 @@ export class Groups {
     assert(typeof value === "string" && [...value].length <= GROUP_BULLETIN_MAX, `公告最多 ${GROUP_BULLETIN_MAX} 字`);
     return value.trim();
   }
-  /** Name and bulletin: the creator only. */
+  /** Name and bulletin: creator or group admins. */
   async update(viewer: Viewer, groupId: string, a: { name?: unknown; bulletin?: unknown }) {
     await this.mine(viewer, groupId);
     await this.change(groupId, async (group) => {
-      assert(group.creatorId === viewer.id, "只有群主可以修改群名和公告");
+      assert(this.canManage(group, viewer.id), "只有群主或群管理员可以修改群名和公告");
       if (a.name !== undefined) {
         group.name = this.validName(a.name);
         const session = await this.store.session(group.session);
@@ -287,6 +305,38 @@ export class Groups {
       }
       if (a.bulletin !== undefined) group.bulletin = this.validBulletin(a.bulletin);
     });
+    return await this.view((await this.get(groupId))!, viewer);
+  }
+  /** Grant or revoke group admin (creator or any group admin). */
+  async setAdmin(viewer: Viewer, groupId: string, userId: string, admin: unknown) {
+    await this.mine(viewer, groupId);
+    assert(typeof admin === "boolean", "admin 参数必须为布尔值");
+    let changed = false;
+    await this.change(groupId, async (group) => {
+      assert(this.canManage(group, viewer.id), "只有群主或群管理员可以设置管理员");
+      assert(group.users.includes(userId), "该用户不在群中");
+      assert(userId !== group.creatorId, "群主默认拥有全部管理权限，无需单独设置管理员");
+      const current = this.adminIds(group);
+      const has = current.includes(userId);
+      if (admin && !has) {
+        group.admins = [...current, userId];
+        changed = true;
+      } else if (!admin && has) {
+        group.admins = current.filter((u) => u !== userId);
+        changed = true;
+      } else {
+        group.admins = current;
+      }
+    });
+    if (changed) {
+      const rows = await this.userRows([viewer.id, userId]);
+      const actorName = rows.get(viewer.id)?.name || "有人";
+      const targetName = rows.get(userId)?.name || "用户";
+      await this.notice(
+        groupId,
+        admin ? `${actorName} 将 ${targetName} 设为群管理员` : `${actorName} 取消了 ${targetName} 的群管理员身份`,
+      );
+    }
     return await this.view((await this.get(groupId))!, viewer);
   }
   /** Any user in the group can invite other accounts. */
@@ -317,12 +367,12 @@ export class Groups {
     if (added.length) await this.notice(groupId, `${(await this.userRows([viewer.id])).get(viewer.id)?.name || "有人"} 邀请 ${added.join("、")} 加入了群聊`);
   }
   /**
-   * Leave (yourself) or remove a user (the creator only). The user's employees leave with them; when the creator
-   * leaves, the next user becomes 群主; the last user leaving dissolves the group.
+   * Leave (yourself) or remove a user (creator or group admins). The user's employees leave with them; when the creator
+   * leaves, the first remaining admin (or next user) becomes 群主; the last user leaving dissolves the group.
    */
   async removeUser(viewer: Viewer, groupId: string, userId: string) {
     const group = await this.mine(viewer, groupId);
-    assert(userId === viewer.id || group.creatorId === viewer.id, "只有群主可以移出其他用户");
+    assert(userId === viewer.id || this.canManage(group, viewer.id), "只有群主或群管理员可以移出其他用户");
     assert(group.users.includes(userId), "该用户不在群中");
     const leaving = group.employees.filter((e) => e.ownerId === userId).map((e) => e.id);
     this.assertIdle(group, leaving);
@@ -330,7 +380,9 @@ export class Groups {
     const name = (await this.userRows([userId])).get(userId)?.name || "用户";
     await this.change(groupId, async (g) => {
       g.users = g.users.filter((u) => u !== userId);
-      if (g.creatorId === userId) g.creatorId = g.users[0];
+      const remainingAdmins = (g.admins || []).filter((u) => u !== userId && g.users.includes(u));
+      if (g.creatorId === userId) g.creatorId = remainingAdmins[0] || g.users[0];
+      g.admins = remainingAdmins.filter((u) => u !== g.creatorId);
       for (const employeeId of leaving) await this.detach(g, employeeId);
     });
     const departure = userId === viewer.id ? `${name} 退出了群聊` : `${name} 被移出了群聊`;
@@ -353,11 +405,11 @@ export class Groups {
     });
     if (joined) await this.notice(groupId, `热心市民「${profile.name}」加入了群聊`);
   }
-  /** Its owner or the creator takes an employee out of the group. */
+  /** Its owner, the creator, or a group admin takes an employee out of the group. */
   async removeEmployee(viewer: Viewer, groupId: string, employeeId: string) {
     const group = await this.mine(viewer, groupId), entry = group.employees.find((e) => e.id === employeeId);
     assert(entry, "这位热心市民不在群中");
-    assert(entry.ownerId === viewer.id || group.creatorId === viewer.id, "只有这位热心市民的归属用户或群主可以将其移出群聊");
+    assert(entry.ownerId === viewer.id || this.canManage(group, viewer.id), "只有这位热心市民的归属用户、群主或群管理员可以将其移出群聊");
     this.assertIdle(group, [employeeId]);
     const name = (await (await this.employee(employeeId))?.profile())?.name || "热心市民";
     await this.change(groupId, (g) => this.detach(g, employeeId));
@@ -372,17 +424,17 @@ export class Groups {
       await this.notice(group.id, `热心市民「${name}」已被删除，不再是群聊成员`);
     }
   }
-  /** Stop an employee's reply in progress: its owner or the creator. */
+  /** Stop an employee's reply in progress: its owner, the creator, or a group admin. */
   async cancel(viewer: Viewer, groupId: string, employeeId: string) {
     const group = await this.mine(viewer, groupId), entry = group.employees.find((e) => e.id === employeeId);
-    assert(entry && (entry.ownerId === viewer.id || group.creatorId === viewer.id), "只有这位热心市民的归属用户或群主可以停止当前回复");
+    assert(entry && (entry.ownerId === viewer.id || this.canManage(group, viewer.id)), "只有这位热心市民的归属用户、群主或群管理员可以停止当前回复");
     if (group.memberSessions[employeeId]) this.engine.cancel(group.memberSessions[employeeId]);
     return { ok: true };
   }
-  /** Creator only: delete the group, its conversation and every member's session in it. */
+  /** Creator or group admin: delete the group, its conversation and every member's session in it. */
   async remove(viewer: Viewer, groupId: string) {
     const group = await this.mine(viewer, groupId);
-    assert(group.creatorId === viewer.id, "只有群主可以解散群聊");
+    assert(this.canManage(group, viewer.id), "只有群主或群管理员可以解散群聊");
     return await this.dissolve(group);
   }
   private async dissolve(group: Group) {
@@ -672,7 +724,11 @@ export class Groups {
     return viewer.role !== "viewer" && (ownerId === viewer.id ||
       (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
   }
-  private taskView(task: Task, mine: boolean, canControl: boolean, canSubmitCredential = false): Obj & { canControl: boolean; isOwner: boolean; canSubmitCredential: boolean } {
+  /** Any non-viewer member in the group may approve/reject or answer pending attention items of group bot tasks. */
+  private canApproveTask(viewer: Viewer) {
+    return viewer.role !== "viewer";
+  }
+  private taskView(task: Task, mine: boolean, canControl: boolean, canSubmitCredential = false, canApprove = canControl): Obj & { canControl: boolean; canApprove: boolean; isOwner: boolean; canSubmitCredential: boolean } {
     const shared = [
       "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist",
       "partialDelivery", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
@@ -684,6 +740,7 @@ export class Groups {
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
       requester: task.group!.requester,
       canControl,
+      canApprove,
       isOwner: mine,
       canSubmitCredential,
     };
@@ -697,11 +754,11 @@ export class Groups {
     check(task?.group?.groupId === group.id, 404, "群任务不存在");
     const ownerId = (await employee.profile()).ownerId;
     const mine = ownerId === viewer.id;
-    return { employee, task: task!, mine, canControl: this.canControlTask(viewer, ownerId, task!), canSubmitCredential: mine && viewer.role !== "viewer" };
+    return { employee, task: task!, mine, canControl: this.canControlTask(viewer, ownerId, task!), canApprove: this.canApproveTask(viewer), canSubmitCredential: mine && viewer.role !== "viewer" };
   }
   async task(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
-    return this.taskView(access.task, access.mine, access.canControl, access.canSubmitCredential);
+    return this.taskView(access.task, access.mine, access.canControl, access.canSubmitCredential, access.canApprove);
   }
   /** Authorize access to a group task's browser tabs: group membership + task in group + employee owner (non-viewer). */
   async taskBrowserAccess(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
@@ -716,8 +773,15 @@ export class Groups {
     return access;
   }
   async controlTask(viewer: Viewer, groupId: string, employeeId: string, taskId: string, input: Obj) {
-    const { employee, canControl } = await this.taskAccess(viewer, groupId, employeeId, taskId);
-    check(canControl, 403, "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务");
+    const { employee, canControl, canApprove } = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    const isAttentionAction = input.action === "approve" || input.action === "answer";
+    check(
+      isAttentionAction ? (canControl || canApprove) : canControl,
+      403,
+      isAttentionAction
+        ? "只读账号不能审批或回复群任务"
+        : "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务",
+    );
     check(["stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain"].includes(input.action), 400, "不支持的群任务操作");
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
@@ -753,7 +817,7 @@ export class Groups {
       const keptSet = new Set([...open, ...keptDone]);
       const activeChains = new Set([...keptSet].map((t) => t.chainId).filter(Boolean));
       const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
-      const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task), mine && viewer.role !== "viewer"));
+      const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task), mine && viewer.role !== "viewer", this.canApproveTask(viewer)));
       return { id: person.id, name: person.name, avatar: person.avatar, mine, tasks, endedHidden: Math.max(0, done.length - selectedDone.length) };
     });
     return { members };
@@ -783,7 +847,7 @@ export class Groups {
       if (task.group?.groupId !== group.id) continue;
       const mine = person.ownerId === viewer.id;
       entries.push({
-        task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task), mine && viewer.role !== "viewer"),
+        task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task), mine && viewer.role !== "viewer", this.canApproveTask(viewer)),
         memberId: person.id,
         memberName: person.name,
       });

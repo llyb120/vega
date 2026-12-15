@@ -62,6 +62,8 @@ test("group mentions: all group employees link to their in-group @-chat; users a
   assert.match(html, /<span class="mention">@bob<\/span>/);
   // The picker lists employees first, then the other users (the writer excluded).
   assert.deepEqual(groupMembers(group, "u1").map((m: any) => [m.name, m.hint]), [["小A", "我的热心市民"], ["小B", "bob的热心市民"], ["bob", "用户"]]);
+  const withAdmin = { ...group, adminIds: ["u2"] };
+  assert.deepEqual(groupMembers(withAdmin, "u1").map((m: any) => [m.name, m.hint]), [["小A", "我的热心市民"], ["小B", "bob的热心市民"], ["bob", "管理员 · 用户"]]);
 });
 
 test("commandTextForBot prepends @name for in-group member chats while preserving /new and avoiding duplicates", async () => {

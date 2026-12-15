@@ -2753,7 +2753,11 @@ export class Tools {
         const requester = source.group.from;
         if (requester.kind === "user") {
           const access = await this.engine.groups.task({ id: requester.id, role: "operator" }, source.group.groupId, employee.employeeId, task.id);
-          assert(access.canControl, "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务");
+          if (a.action === "answer") {
+            assert(access.canControl || access.canApprove, "只有群成员可以回复待处理任务");
+          } else {
+            assert(access.canControl, "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务");
+          }
         } else {
           const group = await this.engine.groups.get(source.group.groupId);
           assert(group?.employees.some((member) => member.id === requester.id) && task.group?.groupId === source.group.groupId && task.group.requester.id === requester.id && task.group.requester.kind === "employee", "热心市民只能操作自己发起的群任务");

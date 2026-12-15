@@ -232,7 +232,7 @@ const isSleeping = computed(() => {
   return Boolean(groupEmp.value?.sleeping ?? props.npc?.sleeping);
 });
 const isRunningInGroup = computed(() => Boolean(props.group?.running?.includes(employeeId.value)));
-const canStopReply = computed(() => !props.readonly && (isMine.value || Boolean(props.group?.isCreator)));
+const canStopReply = computed(() => !props.readonly && (isMine.value || Boolean(props.group?.canManage || props.group?.isCreator || props.group?.isAdmin)));
 let stoppingReplyTimer = 0;
 function clearStoppingReply() {
   clearTimeout(stoppingReplyTimer);

@@ -11,7 +11,7 @@ import {
   normalizeBotPolicy,
 } from "../../shared/bot-policy";
 const props = defineProps({ api: Function, user: Object });
-const emit = defineEmits(["error", "notice", "signed-out", "changed"]);
+const emit = defineEmits(["error", "notice", "signed-out", "switched-user", "changed"]);
 const users = ref([]),
   busy = ref(false),
   create = ref({ username: "", password: "", role: "viewer" }),
@@ -308,6 +308,19 @@ async function update(u, change, selectEl = null) {
     selectEl.value = u.role;
   }
 }
+async function loginAs(u) {
+  if (!u?.id || u.id === props.user.id || u.disabled || busy.value) return;
+  if (
+    !confirm(
+      `确认退出当前账号（${props.user.username}），一键登录为「${u.username}」（${labels[u.role] || u.role}）？`,
+    )
+  )
+    return;
+  await run(async () => {
+    const session = await props.api(`/users/${encodeURIComponent(u.id)}/login`, "POST", {});
+    emit("switched-user", session);
+  });
+}
 async function resetPassword() {
   await run(async () => {
     const id = reset.value.id;
@@ -490,6 +503,14 @@ onMounted(() => void run(refresh));
               </span>
               <span class="member-login" role="cell"><Icon name="clock" :size="12" />{{ u.lastLogin ? formatBeijing(u.lastLogin) : "尚未登录" }}</span>
               <span class="member-actions" role="cell">
+                <button
+                  v-if="u.id !== user.id"
+                  type="button"
+                  class="sm ghost"
+                  :disabled="busy || u.disabled"
+                  :title="u.disabled ? '已停用账号无法登录，请先启用' : '退出当前账号并一键登录为 ' + u.username"
+                  @click="loginAs(u)"
+                ><Icon name="login" :size="13" />一键登录</button>
                 <button type="button" class="sm ghost" :aria-expanded="reset.id === u.id" @click="reset = reset.id === u.id ? { id: '', password: '' } : { id: u.id, password: '' }"><Icon name="key" :size="13" />重置密码</button>
                 <button type="button" class="sm" :class="u.disabled ? '' : 'danger-text'" :disabled="busy" @click="update(u, { disabled: !u.disabled })">{{ u.disabled ? "启用" : "停用" }}</button>
               </span>
@@ -592,7 +613,8 @@ onMounted(() => void run(refresh));
 .cap-select { flex: 1 1 82px; min-width: 78px; max-width: 118px; }
 .cap-edit-btn { min-width: 28px; padding: 0 6px; }
 .member-login { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; }
-.member-actions { display: flex; justify-content: flex-end; gap: 4px; }
+.member-actions { display: flex; justify-content: flex-end; gap: 4px; flex-wrap: wrap; }
+.member-actions button { white-space: nowrap; }
 .reset-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px 12px 48px; border-top: 1px dashed var(--border); background: var(--surface-2); }
 .reset-row input { flex: 1; min-width: 180px; }
 .limit-edit-row input { flex: 0 1 140px; min-width: 100px; }

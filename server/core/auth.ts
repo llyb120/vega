@@ -372,6 +372,18 @@ export class Auth {
     if (row) await this.store.remove("login-lock", row.id);
     return await this.issue(user);
   }
+  /** Admin one-click login: issue a session for targetId and log out the admin's current session. */
+  async impersonate(actor: Principal, targetId: string) {
+    check(actor.user.role === "admin", 403, "Administrator permission required");
+    check(typeof targetId === "string" && targetId.length > 0, 400, "Invalid user ID");
+    check(targetId !== actor.user.id, 400, "当前已登录该账号");
+    const target = await this.user(targetId);
+    check(target, 404, "User not found");
+    check(!target.disabled, 400, "该账号已停用，请先启用后再登录");
+    const issued = await this.issue(target);
+    await this.logout(actor.hash);
+    return issued;
+  }
   async add(a: Record<string, any>) {
     const name = username(a.username),
       pass = password(a.password);
