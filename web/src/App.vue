@@ -922,6 +922,7 @@ function openEventSocket(url, generation) {
           if (generation !== eventGeneration) return;
           if (current.value) await refreshCurrent();
           if (view.value === "employee" && !employeeSession.value) await loadEmployee(true);
+          else await refreshEmployeeList();
           employeeSessionVersion.value++;
           if (typeof employeeChatVersion !== "undefined") employeeChatVersion.value++;
           if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
@@ -1745,6 +1746,8 @@ function handleEvent(event) {
   if (event.type === "employee_changed") {
     // Another page reset this employee: its cached chat and any open task session are gone.
     if (event.data?.reset) {
+      const resetEntry = employees.value.find((e) => e.id === event.data.employeeId);
+      if (resetEntry?.chatSession) unread.resetSession(resetEntry.chatSession);
       void clearChatCache(user.value?.id, event.data.employeeId);
       if (event.data.employeeId === selectedEmployee.value) {
         employeeSession.value = "";

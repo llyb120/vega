@@ -16,10 +16,15 @@ import { Vault } from "../server/core/vault";
 import { textMultiSlice } from "../server/core/file-read";
 import { runGlob, runGrep, extractOutline } from "../server/core/code-search";
 import {
+  formatPolarisText,
   MAX_ASSEMBLED_BYTES,
+  parseExactDefinitionName,
+  parsePolarisStep,
   POLARIS_DISABLED_NOTE,
   POLARIS_ENABLED_NOTE,
+  polarisLowThinkingModel,
   polarisThinkingOffModel,
+  rejectsLowEffort,
   rejectsThinkingOff,
   resetPolarisThinkingCache,
   runPolaris,
@@ -512,7 +517,7 @@ test("Polaris sanitizer preserves strings, strips comments/trailing commas, retr
     const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
     const model = await engine.catalog.resolve(cfg, "fixture/coder");
 
-    const out = await tools.execute({ id: "p-rec", name: "polaris", arguments: { root: dir, task: "find coreFn" } }, model);
+    const out = await tools.execute({ id: "p-rec", name: "polaris", arguments: { root: dir, task: "分析 coreFn 的调用与错误处理" } }, model);
     assert.equal(out.error, undefined);
     // 1 invalid JSON + 1 valid turn-1 + 3 attempts (initial + 2 bounded retries) on HTTP 500
     assert.equal(calls, 5);
@@ -656,7 +661,7 @@ test("Polaris thinking-off probe caches rejection, expands 1-hop helpers, falls 
     });
     assert.equal(seenBodies.length, 2);
     assert.equal(seenBodies[0].reasoning_effort, "none");
-    assert.equal(seenBodies[1].reasoning_effort, "high");
+    assert.equal(seenBodies[1].reasoning_effort, "low");
     assert.match(res1.content, /export function computeMain/);
     assert.match(res1.content, /export function helperNormalize/, "1-hop same-file helper must be auto-expanded");
 
@@ -672,7 +677,7 @@ test("Polaris thinking-off probe caches rejection, expands 1-hop helpers, falls 
       signal: new AbortController().signal,
     });
     assert.equal(seenBodies.length, 3, "cached thinking-off rejection must not re-probe");
-    assert.equal(seenBodies[2].reasoning_effort, "high");
+    assert.equal(seenBodies[2].reasoning_effort, "low");
     assert.deepEqual(res2.files, [mainFile]);
 
     // 3. Compact mode excludes test files and stays within 10 KiB
@@ -941,6 +946,182 @@ test("Polaris aligns with Nova develop: tool priority, optional root, 220KiB bud
     assert(!lastUserPrompt.includes("上游会话已读过以下文件"), "edited file should no longer be marked already-read");
     assert.deepEqual(out2.value.files, [alreadyFile, freshFile]);
   } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Polaris Nova cb2aadf optimizations: exact-definition fast-path, [#id] candidates, ignored-off -> low -> default cascade, caller preservation, and compact focus windows", async () => {
+  resetPolarisThinkingCache();
+  // 1. Unit checks for exact-definition parser, numbered select filtering, and rejectsLowEffort
+  assert.equal(parseExactDefinitionName("查找 polaris_fixture_symbol 的定义"), "polaris_fixture_symbol");
+  assert.equal(parseExactDefinitionName("find computeMain"), "computeMain");
+  assert.equal(parseExactDefinitionName("分析 polaris_fixture_symbol 的调用链"), undefined);
+  assert.equal(parseExactDefinitionName("find plainword"), undefined);
+
+  const stepWithIds = parsePolarisStep(
+    JSON.stringify({ select: [0, 99, -1, 1, "src/b.ts:5-8"], done: true }),
+    [{ file: "src/a.ts", symbols: ["alphaFn"] }],
+  );
+  assert(stepWithIds);
+  assert.equal(stepWithIds.select.length, 2);
+  assert.equal(stepWithIds.select[0].file, "src/a.ts");
+  assert.deepEqual(stepWithIds.select[0].symbols, ["alphaFn"]);
+  assert.equal(stepWithIds.select[1].file, "src/b.ts");
+  assert.equal(stepWithIds.select[1].lines, "5-8");
+
+  assert.equal(rejectsLowEffort("Unsupported value: 'low' for reasoning_effort"), true);
+  assert.equal(rejectsLowEffort("HTTP 429 Too Many Requests: invalid reasoning_effort"), false);
+  assert.equal(rejectsLowEffort("CodeBuddy 模型不支持此思考档位"), true);
+
+  const dir = await mkdtemp(join(tmpdir(), "vega-polaris-cb2aadf-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+
+  type MockBehavior = (body: any, idx: number, res: any) => void;
+  let behavior: MockBehavior = (_body, _idx, res) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: JSON.stringify({ select: [1], done: true }) }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  };
+  const seenBodies: any[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    seenBodies.push(body);
+    behavior(body, seenBodies.length - 1, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+
+  try {
+    await mkdir(join(dir, "src"), { recursive: true });
+    const coreLines = [
+      "export function recover_failed_call() {",
+      "  return 'repaired';",
+      "}",
+      "",
+      "export function run_target_task() {",
+      ...Array.from({ length: 80 }, (_, i) => `  step(${i});`),
+      "  const ok = recover_failed_call(); // 关键分支",
+      ...Array.from({ length: 60 }, (_, i) => `  after(${i});`),
+      "  return ok;",
+      "}",
+    ];
+    await writeFile(join(dir, "src", "core.ts"), coreLines.join("\n") + "\n", "utf8");
+    await writeFile(join(dir, "src", "caller.ts"), "import { run_target_task } from './core';\nexport function invoke_entry() { return run_target_task(); }\n", "utf8");
+
+    const cfg: any = {
+      scenes: { lightweight: ["fixture/reason"], coding: ["fixture/reason"] },
+      provider: {
+        fixture: {
+          api: "openai-completions",
+          baseURL: url,
+          models: {
+            reason: {
+              reasoning: true,
+              limit: { context: 128000, output: 4096 },
+              modalities: { input: ["text"] },
+              options: { reasoningEffort: "high" },
+            },
+          },
+        },
+      },
+    };
+    await store.put("config", cfg);
+    const model = await engine.catalog.resolve(cfg, "fixture/reason");
+
+    // 2. Exact single-symbol definition skips lightweight model completely (0 model requests)
+    const directRes = await runPolaris({
+      engine,
+      config: cfg,
+      currentModel: model,
+      cwd: dir,
+      root: dir,
+      task: "查找 run_target_task 的定义",
+      signal: new AbortController().signal,
+    });
+    assert.equal(seenBodies.length, 0, "unambiguous single-symbol lookup must skip model");
+    assert.equal(directRes.modelRequests, 0);
+    assert.equal(directRes.turns, 0);
+    assert.match(directRes.content, /export function run_target_task/);
+    assert.match(directRes.content, /export function recover_failed_call/, "direct lookup still expands 1-hop helper");
+    assert.match(formatPolarisText(directRes as any), /模型请求=0/);
+
+    // 3. Ignored thinking-off (returns reasoning_content despite none) keeps 1st response, then switches to low
+    behavior = (_body, idx, res) => {
+      res.setHeader("Content-Type", "text/event-stream");
+      const delta = idx === 0
+        ? { reasoning_content: "still thinking...", content: JSON.stringify({ select: [1], done: true }) }
+        : { content: JSON.stringify({ select: [1], done: true }) };
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+    };
+    const r1 = await runPolaris({
+      engine,
+      config: cfg,
+      currentModel: model,
+      cwd: dir,
+      root: dir,
+      task: "分析 run_target_task 的调用方",
+      signal: new AbortController().signal,
+    });
+    assert.equal(seenBodies.length, 1);
+    assert.equal(seenBodies[0].reasoning_effort, "none");
+    assert.ok(r1.thinkingChars > 0);
+    assert.match(String(seenBodies[0].messages[1].content), /\[#1\]/, "seed prompt must include numbered candidates");
+    assert.match(r1.content, /export function run_target_task/);
+    assert.match(r1.content, /export function invoke_entry/, "caller query preserves call site alongside definition");
+
+    const r2 = await runPolaris({
+      engine,
+      config: cfg,
+      currentModel: model,
+      cwd: dir,
+      root: dir,
+      task: "分析 run_target_task 的错误处理",
+      signal: new AbortController().signal,
+    });
+    assert.equal(seenBodies.length, 2);
+    assert.equal(seenBodies[1].reasoning_effort, "low", "ignored thinking-off must switch subsequent requests to low");
+    assert.equal(r2.modelRequests, 1);
+
+    // 4. Compact mode focus windowing preserves late branch matching task terms + 1-hop helper within 10 KiB
+    const compactRes = await runPolaris({
+      engine,
+      config: cfg,
+      currentModel: model,
+      cwd: dir,
+      root: dir,
+      task: "分析 run_target_task 中 recover_failed_call 的关键分支",
+      signal: new AbortController().signal,
+      compact: true,
+    });
+    assert.ok(Buffer.byteLength(compactRes.content, "utf8") <= 10 * 1024);
+    assert.match(compactRes.content, /## 源码地图/);
+    assert.match(compactRes.content, /export function run_target_task/);
+    assert.match(compactRes.content, /recover_failed_call\(\); \/\/ 关键分支/);
+    assert.match(compactRes.content, /export function recover_failed_call\(\)/);
+
+    // 5. Budget-only endpoint reduces reasoning.max_tokens without inventing reasoning_effort or mutating original
+    const budgetModel = {
+      ...model,
+      options: {
+        thinkingFormat: "openrouter",
+        supportsReasoningEffort: false,
+        reasoning: { max_tokens: 8192 },
+      },
+    } as any;
+    const reduced = polarisLowThinkingModel(budgetModel);
+    assert(reduced);
+    assert.equal(reduced.options.reasoning.max_tokens, 1024);
+    assert.equal(reduced.options.reasoningEffort, undefined);
+    assert.equal(budgetModel.options.reasoning.max_tokens, 8192, "original model options must not be mutated");
+  } finally {
+    resetPolarisThinkingCache();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await engine.close();

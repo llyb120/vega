@@ -272,6 +272,50 @@ async function makeTempWorkspace(): Promise<string> {
   return dir;
 }
 
+test("provider openai-completions sends content: null for empty tool-call assistant turns and skips empty assistant rows", async () => {
+  let capturedBody: any;
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    capturedBody = JSON.parse(raw);
+    res.setHeader("Content-Type", "text/event-stream");
+    res.end(
+      'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+  const providers = new Providers();
+  await providers.chat(
+    makeModel("openai-completions", url),
+    "sys",
+    [
+      { role: "user", text: "run tool" },
+      { role: "assistant", text: "", calls: [{ id: "toolu_1", name: "read", arguments: { path: "/a" } }] },
+      { role: "tool", callId: "toolu_1", name: "read", text: "file body" },
+      { role: "assistant", text: "   ", calls: [{ id: "toolu_2", name: "read", arguments: { path: "/b" } }] },
+      { role: "tool", callId: "toolu_2", name: "read", text: "file b" },
+      { role: "assistant", text: "" }, // aborted empty assistant row -> skipped
+      { role: "assistant", text: "visible text", calls: [{ id: "toolu_3", name: "read", arguments: { path: "/c" } }] },
+      { role: "tool", callId: "toolu_3", name: "read", text: "file c" },
+    ],
+    [],
+    new AbortController().signal,
+  );
+  const assistants = capturedBody.messages.filter((m: any) => m.role === "assistant");
+  assert.equal(assistants.length, 3, "empty non-tool assistant row must be omitted");
+  assert.equal(assistants[0].content, null, "empty-text tool_calls turn must send content: null instead of ''");
+  assert.equal(assistants[1].content, null, "whitespace-only tool_calls turn must send content: null");
+  assert.equal(assistants[2].content, "visible text");
+});
+
 test("polaris retries empty and 5xx errors without downgrading thinking and stops after max retries", async () => {
   const dir = await makeTempWorkspace();
   const baseModel = makeModel("anthropic-messages", "http://127.0.0.1:1", {
@@ -316,7 +360,7 @@ test("polaris retries empty and 5xx errors without downgrading thinking and stop
     currentModel: baseModel,
     cwd: dir,
     root: dir,
-    task: "Find PIE_LABEL_NAME_MAX_LEN",
+    task: "分析 PIE_LABEL_NAME_MAX_LEN 的使用和配置",
     signal: new AbortController().signal,
     retryDelaysMs: [5, 10],
   });
@@ -324,7 +368,7 @@ test("polaris retries empty and 5xx errors without downgrading thinking and stop
   assert.equal(res1.files.length, 1);
   assert.match(res1.content, /PIE_LABEL_NAME_MAX_LEN/);
   for (const m of observedModels) {
-    assert.equal(m.options.reasoningEffort, "medium");
+    assert.equal(m.options.reasoningEffort, "minimal");
     assert.equal(m.options.thinking, undefined);
   }
 
@@ -362,8 +406,8 @@ test("polaris retries empty and 5xx errors without downgrading thinking and stop
   });
   assert.equal(calls5xx, 2);
   assert.equal(res2.files.length, 1);
-  assert.equal(observed5xxModels[0].options.reasoningEffort, "medium");
-  assert.equal(observed5xxModels[1].options.reasoningEffort, "medium");
+  assert.equal(observed5xxModels[0].options.reasoningEffort, "minimal");
+  assert.equal(observed5xxModels[1].options.reasoningEffort, "minimal");
 
   // 3) Bounded stop: 3 consecutive empty errors (1 initial + 2 retries) throws cleanly
   let exhaustCalls = 0;
@@ -443,7 +487,7 @@ test("polaris retry backoff respects AbortSignal and preserves rejectsThinkingOf
   );
   assert.ok(Date.now() - started < 1500, "backoff must abort promptly on AbortSignal");
 
-  // rejectsThinkingOff still falls back cleanly to baseModel and succeeds
+  // rejectsThinkingOff falls back to minimal/low first, and if low is also rejected falls back to baseModel
   let probeCalls = 0;
   const fakeProbeEngine: any = {
     catalog: { resolve: async () => toggleModel },
@@ -454,11 +498,15 @@ test("polaris retry backoff respects AbortSignal and preserves rejectsThinkingOf
           assert.equal(m.options.thinking?.type, "disabled");
           throw new ProviderError("thinking parameter unsupported for this model", 400);
         }
+        if (probeCalls === 2) {
+          assert.equal(m.options.reasoningEffort, "minimal");
+          throw new ProviderError("Unsupported value: 'minimal' for reasoning_effort", 400);
+        }
         assert.equal(m.options.reasoningEffort, "medium");
         return {
           text: JSON.stringify({
             done: true,
-            brief: "Recovered from rejectsThinkingOff",
+            brief: "Recovered from rejectsThinkingOff + rejectsLowEffort",
             select: [{ file: "sample.ts", full: true }],
           }),
         };
@@ -471,12 +519,93 @@ test("polaris retry backoff respects AbortSignal and preserves rejectsThinkingOf
     currentModel: toggleModel,
     cwd: dir,
     root: dir,
-    task: "Find sample.ts",
+    task: "分析 sample.ts 的常量配置",
     signal: new AbortController().signal,
     retryDelaysMs: [5, 10],
   });
-  assert.equal(probeCalls, 2);
+  assert.equal(probeCalls, 3);
   assert.equal(probeRes.files.length, 1);
+
+  // Subsequent call uses cached off=false & lowRejected=true -> directly calls medium in 1 request
+  probeCalls = 0;
+  const cachedEngine: any = {
+    catalog: { resolve: async () => toggleModel },
+    providers: {
+      chat: async (m: Model) => {
+        probeCalls++;
+        assert.equal(m.options.reasoningEffort, "medium");
+        return { text: JSON.stringify({ done: true, select: [{ file: "sample.ts", full: true }] }) };
+      },
+    },
+  };
+  await runPolaris({
+    engine: cachedEngine,
+    config,
+    currentModel: toggleModel,
+    cwd: dir,
+    root: dir,
+    task: "分析 sample.ts 的常量配置",
+    signal: new AbortController().signal,
+    retryDelaysMs: [5, 10],
+  });
+  assert.equal(probeCalls, 1);
+});
+
+test("polaris falls back to the next configured lightweight model when primary exhausts empty-reply retries", async () => {
+  const dir = await makeTempWorkspace();
+  const primary = makeModel("openai-completions", "http://127.0.0.1:1", { supportsThinkingToggle: false });
+  const backup = resolveModel({
+    model: "p/backup",
+    provider: {
+      p: {
+        api: "openai-completions",
+        baseURL: "http://127.0.0.1:1",
+        apiKey: "test-key",
+        models: {
+          backup: { reasoning: false, limit: { context: 128000, output: 4096 } },
+        },
+      },
+    },
+  });
+  const cfg: Config = {
+    model: primary.selection,
+    scenes: { lightweight: [primary.selection, backup.selection] },
+    provider: {},
+  };
+  const seenModels: string[] = [];
+  const seenCacheKeys = new Set<string>();
+  const fakeEngine: any = {
+    catalog: {
+      resolve: async (_c: Config, sel: string) => (sel === backup.selection ? backup : primary),
+    },
+    providers: {
+      chat: async (m: Model, _sys: string, _msgs: any, _tools: any, _sig: any, _on: any, _s: any, cacheKey: string) => {
+        seenModels.push(m.id);
+        seenCacheKeys.add(cacheKey);
+        if (m.id === primary.id) {
+          throw new ProviderError("模型只返回了思考内容或空白，没有回复正文或工具调用", 0, "empty", {
+            emptyKind: "silent_thinking",
+            outputTokens: 300,
+          });
+        }
+        return { text: JSON.stringify({ done: true, select: [{ file: "sample.ts", full: true }] }) };
+      },
+    },
+  };
+  const res = await runPolaris({
+    engine: fakeEngine,
+    config: cfg,
+    currentModel: primary,
+    cwd: dir,
+    root: dir,
+    task: "分析 sample.ts 的常量配置",
+    signal: new AbortController().signal,
+    retryDelaysMs: [5, 5],
+  });
+  assert.deepEqual(seenModels, ["m", "m", "m", "backup"]);
+  assert.ok(seenCacheKeys.size >= 3, "empty retries and fallback must rotate polarisCacheKey");
+  assert.equal(res.files.length, 1);
+  assert.match(res.content, /PIE_LABEL_NAME_MAX_LEN/);
 });
 
 test("compactPhaseResult preserves structural phase fields for >32 KiB CJK receipts and guarantees <= maxBytes", () => {

@@ -5,6 +5,7 @@ import { eventAllowed } from "./http-auth";
 import { SseChannels, WORLD_EPHEMERAL_HIGH_WATER, sseFrame, type Request, type SendOptions, type Wire } from "./sse";
 import { assert, type Obj } from "./util";
 import { TOWN_EPHEMERAL_EVENTS, isTownEventType } from "../../shared/town-types";
+import { isUnreadAssistantMessage } from "./store";
 import { redactSseEventForViewer } from "./user-config";
 
 type Socket = Wire;
@@ -46,6 +47,14 @@ export function publicEvent(e: Obj): Obj | undefined {
   // Lifecycle signals only: the page fetches the persisted message over HTTP (same as message_end).
   if (e.type === "message_end" || e.type === "user" || e.type === "steer") {
     const { data, ...rest } = e;
+    if (e.type === "message_end" && data && typeof data === "object") {
+      const msgSeq = typeof data.seq === "number" && Number.isSafeInteger(data.seq) && data.seq > 0 ? data.seq : undefined;
+      return {
+        ...rest,
+        unreadEligible: isUnreadAssistantMessage(data),
+        ...(msgSeq !== undefined ? { messageSeq: msgSeq } : {}),
+      };
+    }
     return rest;
   }
   return e;

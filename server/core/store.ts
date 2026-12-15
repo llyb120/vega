@@ -88,6 +88,22 @@ function extractUsageColumnMeta(row: { providerScope?: unknown; provider?: unkno
 }
 /** Unread counts stop here (the badge shows 99+). */
 export const UNREAD_MAX = 100;
+/**
+ * Whether an assistant message counts toward unread badges:
+ * - Excludes system notices, intermediate tool-call turns (even with narration), and non-delivery progress cards.
+ * - Matches visible chat replies (`text` / `delivery` / `images`).
+ */
+export function isUnreadAssistantMessage(m: Partial<Message> | undefined): boolean {
+  if (!m || m.role !== "assistant" || m.notice) return false;
+  if (Array.isArray(m.calls) && m.calls.length > 0 && !m.delivery) return false;
+  if (m.progress && !m.delivery) return false;
+  return Boolean(m.text?.trim() || m.delivery || m.images?.length);
+}
+export function isUnreadMessage(m: Partial<Message> | undefined, user: string): boolean {
+  if (!m || m.notice) return false;
+  if (m.role === "assistant") return isUnreadAssistantMessage(m);
+  return m.role === "user" && !!m.author && m.actorId !== user;
+}
 export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
 export type DynamicPromptRecord = {
   snapshots: Record<string, Message[]>;
@@ -1539,8 +1555,7 @@ export class Store {
       const rows = await this.all("SELECT seq,data FROM messages WHERE session=? AND seq>? ORDER BY seq LIMIT 200", session, after) as any[];
       for (const row of rows) {
         const m = this.parseMessage(row);
-        const visible = m.role === "assistant" ? !!(m.text?.trim() || m.delivery || m.images?.length || m.tasks?.length) : m.role === "user" && !!m.author && m.actorId !== user;
-        if (visible && !m.notice && ++count >= UNREAD_MAX) return count;
+        if (isUnreadMessage(m, user) && ++count >= UNREAD_MAX) return count;
       }
       if (rows.length < 200) return count;
       after = Number(rows.at(-1).seq);

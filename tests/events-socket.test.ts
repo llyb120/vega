@@ -116,6 +116,24 @@ test("token streams go only to subscribers while lifecycle events reach every pe
   assert.equal(resumed.sent.filter((v) => v.type === "text_delta").at(-1).data, "d");
   assert.equal(watching.sent.filter((v) => v.type === "text_delta").length, 1, "the closed stream receives nothing more");
   assert.equal(publicEvent({ type: "done", session: "s1", data: { error: false } })!.type, "done");
+  // message_end keeps data stripped while annotating unreadEligible + messageSeq for accurate live badges.
+  const toolEv = publicEvent({ type: "message_end", session: "s1", data: { seq: 11, role: "assistant", text: "查一下…", calls: [{ id: "c1", name: "read", arguments: {} }] } })!;
+  assert.equal(toolEv.data, undefined);
+  assert.equal(toolEv.unreadEligible, false);
+  assert.equal(toolEv.messageSeq, 11);
+  const progressEv = publicEvent({ type: "message_end", session: "s1", data: { seq: 12, role: "assistant", text: "步骤 1 完成", progress: true } })!;
+  assert.equal(progressEv.unreadEligible, false);
+  const noticeEv = publicEvent({ type: "message_end", session: "s1", data: { seq: 13, role: "assistant", notice: true, text: "已切换新任务" } })!;
+  assert.equal(noticeEv.unreadEligible, false);
+  const userEv = publicEvent({ type: "message_end", session: "s1", data: { seq: 14, role: "user", text: "background delivered" } })!;
+  assert.equal(userEv.unreadEligible, false);
+  const replyEv = publicEvent({ type: "message_end", session: "s1", data: { seq: 15, role: "assistant", text: "最终回复" } })!;
+  assert.equal(replyEv.data, undefined);
+  assert.equal(replyEv.unreadEligible, true);
+  assert.equal(replyEv.messageSeq, 15);
+  const deliveryEv = publicEvent({ type: "message_end", session: "s1", data: { seq: 16, role: "assistant", text: "已交付", delivery: true } })!;
+  assert.equal(deliveryEv.unreadEligible, true);
+  assert.equal(deliveryEv.messageSeq, 16);
 });
 
 test("a reconnect inside the window replays missed events in order; outside it the page is told to reset", async () => {

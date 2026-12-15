@@ -749,9 +749,18 @@ export async function bodyFor(
   };
   for (const m of rows) {
     if (m.role !== "tool") flushCompletionsToolImages();
+    // Skip empty assistant rows with neither visible text, tool calls, nor images (e.g. aborted thinking-only turn).
+    if (m.role === "assistant" && !m.calls?.length && !m.text?.trim() && !m.images?.length) {
+      continue;
+    }
     const row: Obj = {
       role: m.role,
-      content: m.role === "tool" ? clip(m.text || "") : m.text || "",
+      content:
+        m.role === "tool"
+          ? clip(m.text || "")
+          : m.role === "assistant" && !m.text?.trim()
+            ? null
+            : m.text || "",
     };
     if (m.role === "tool") row.tool_call_id = callID(m.callId!);
     if (

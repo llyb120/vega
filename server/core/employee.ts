@@ -2235,7 +2235,7 @@ export class Employee {
       });
       this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
       // Session-scoped signal so other open chats refresh without waiting for employee_changed.
-      this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", undefined, chatSession));
+      this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", saved, chatSession));
     }
     this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
     return true;

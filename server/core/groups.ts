@@ -295,6 +295,7 @@ export class Groups {
     const rows = await this.userRows(ids.filter((x): x is string => typeof x === "string"));
     assert(ids.length && rows.size === new Set(ids).size && [...rows.values()].every((u) => !u.disabled), "要邀请的用户不存在或已停用");
     const added: string[] = [];
+    const addedIds: string[] = [];
     await this.change(groupId, async (group) => {
       const people = await this.people(group);
       for (const u of rows.values()) {
@@ -302,9 +303,17 @@ export class Groups {
         this.assertUnique(people, u.name, u.id);
         group.users.push(u.id);
         added.push(u.name);
+        addedIds.push(u.id);
       }
       assert(group.users.length <= GROUP_USERS_MAX, `一个群最多 ${GROUP_USERS_MAX} 位用户`);
     });
+    if (addedIds.length) {
+      const group = await this.get(groupId);
+      const lastSeq = group ? await this.store.lastSeq(group.session) : 0;
+      if (group && lastSeq > 0) {
+        for (const uid of addedIds) await this.store.markRead(uid, group.session, lastSeq);
+      }
+    }
     if (added.length) await this.notice(groupId, `${(await this.userRows([viewer.id])).get(viewer.id)?.name || "有人"} 邀请 ${added.join("、")} 加入了群聊`);
   }
   /**
@@ -614,6 +623,7 @@ export class Groups {
         if (previous) return { seq: previous.seq, duplicate: true };
       }
       const saved = await this.append(group, { role: "user", text: command ? command.rest : text, ...(newTask ? { newTask: true } : {}), images: a.images?.length ? a.images : undefined, files: a.files?.length ? a.files : undefined, quote: a.quote, ...(taskRefs ? { taskRefs } : {}), topicTaskId: topic?.task.id, actorId: viewer.id, clientMessageId, author: { kind: "user", id: viewer.id, name }, hop: 0 });
+      if (saved.seq) await this.store.markRead(viewer.id, group.session, saved.seq);
       this.store.afterCommit(() => void this.dispatch(group.id, saved).catch((error) => this.report(group.id, error)));
       return { seq: saved.seq };
     };

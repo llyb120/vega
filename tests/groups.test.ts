@@ -523,17 +523,25 @@ test("unread: one read marker per user and conversation; others' visible message
     assert.equal(await unread(u1), 0);
     assert.equal(await unread(u2), 2, "markers are per user");
     assert.equal((await store.objects("read")).length, 1, "reading writes one marker row");
-    // Employee chat: the employee's visible replies count; tool output and tool-only turns do not.
+    // Employee chat: the employee's visible replies count; tool output, tool-call narration, and progress updates do not.
     const chat = await (await engine.employee.for(a)).chat("u1");
     await store.append(chat.id, { role: "user", text: "hi", actorId: "u1" });
     await store.append(chat.id, { role: "assistant", text: "", calls: [{ id: "c", name: "read", arguments: {} }] } as any);
+    await store.append(chat.id, { role: "assistant", text: "我去查一下…", calls: [{ id: "c2", name: "read", arguments: {} }] } as any);
     await store.append(chat.id, { role: "tool", text: "x", callId: "c", name: "read" } as any);
+    await store.append(chat.id, { role: "assistant", text: "中间进度汇报", progress: true } as any);
     await store.append(chat.id, { role: "assistant", text: "好的" });
     assert.equal(await store.unread("u1", chat.id), 1);
+    await store.append(chat.id, { role: "assistant", text: "已交付结果", delivery: true } as any);
+    assert.equal(await store.unread("u1", chat.id), 2);
     for (let i = 0; i < 250; i++) await store.append(chat.id, { role: "assistant", text: "刷屏 " + i });
     assert.equal(await store.unread("u1", chat.id), 100, "counting stops at 100 (shown as 99+)");
     await store.markRead("u1", chat.id);
     assert.equal(await store.unread("u1", chat.id), 0);
+
+    // Inviting a user to an existing active group initializes their read cursor to current history tail (0 unread, not 99+)
+    await engine.groups.addUsers(u1, group.id, ["u3"]);
+    assert.equal(await unread(u3), 0, "newly invited member must not inherit old history as unread");
   } finally { await close(); }
 });
 

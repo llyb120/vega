@@ -3571,14 +3571,12 @@ export class Engine {
         if (isEmployeeDm) this.employeeMessage(session.employeeId!, key, savedReply);
         emit(
           "message_end",
-          dmReplyToSeq || dmTopicTaskId
-            ? {
-                ...reply,
-                ...(savedReply.seq ? { seq: savedReply.seq } : {}),
-                ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
-                ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
-              }
-            : reply,
+          {
+            ...reply,
+            ...(savedReply.seq ? { seq: savedReply.seq } : {}),
+            ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
+            ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
+          },
         );
         if (session.groupId && !session.taskId && reply.text?.trim()) said = String(redact.value(reply.text));
         if (!reply.calls?.length && worker && session.groupId && !session.taskId && !state.steer.length) {

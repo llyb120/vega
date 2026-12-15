@@ -581,3 +581,56 @@ test("useUnread viewing() tolerates missing creatingEmployee ref consistently", 
     scope.stop();
   }
 });
+
+test("useUnread ignores unreadEligible=false events, deduplicates replayed messageSeq/seq, caps at 100, and resets on session clear", async () => {
+  const scope = effectScope();
+  try {
+    const state = makeUnreadState({
+      employees: [
+        { id: "a", unread: 0, chatSession: "chat-a" },
+        { id: "b", unread: 0, chatSession: "chat-b" },
+      ],
+      selectedEmployee: "a",
+    });
+
+    const unread = scope.run(() => useUnread(() => state, { incremental: true }))!;
+    await flush();
+
+    // Hidden tool-call / notice / progress message_end events on another employee must NOT inflate unread
+    unread.onEvent({ type: "message_end", session: "chat-b", unreadEligible: false, messageSeq: 10, seq: 100 });
+    unread.onEvent({ type: "message_end", session: "chat-b", unreadEligible: false, messageSeq: 11, seq: 101 });
+    // Hidden message_end on currently viewed employee must NOT spam POST /chat/read
+    unread.onEvent({ type: "message_end", session: "chat-a", unreadEligible: false, messageSeq: 5, seq: 102 });
+    await flush();
+    assert.equal(state.employees.value[1].unread, 0);
+    assert.deepEqual(state.calls, []);
+
+    // Visible final reply increments once; replayed duplicate messageSeq or seq does NOT double-count
+    unread.onEvent({ type: "message_end", session: "chat-b", unreadEligible: true, messageSeq: 12, seq: 103 });
+    unread.onEvent({ type: "message_end", session: "chat-b", unreadEligible: true, messageSeq: 12, seq: 103 });
+    unread.onEvent({ type: "message_end", session: "chat-b", unreadEligible: true, messageSeq: 11, seq: 104 });
+    await flush();
+    assert.equal(state.employees.value[1].unread, 1);
+
+    // Resetting session allows new messages starting from seq=1 again
+    unread.resetSession("chat-b");
+    unread.onEvent({ type: "message_end", session: "chat-b", unreadEligible: true, messageSeq: 1, seq: 105 });
+    await flush();
+    assert.equal(state.employees.value[1].unread, 2);
+
+    // Local increments stop at UNREAD_MAX = 100
+    for (let i = 2; i <= 150; i++) {
+      unread.onEvent({ type: "message_end", session: "chat-b", unreadEligible: true, messageSeq: i, seq: 200 + i });
+    }
+    assert.equal(state.employees.value[1].unread, 100);
+
+    // groupRead accepts optional remaining unread count (for scoped topic/bot reads)
+    state.groups.value = [shallowReactive({ id: "g1", unread: 5 })];
+    unread.groupRead("g1", 2);
+    assert.equal(state.groups.value[0].unread, 2);
+    unread.groupRead("g1");
+    assert.equal(state.groups.value[0].unread, 0);
+  } finally {
+    scope.stop();
+  }
+});

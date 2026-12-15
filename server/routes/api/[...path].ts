@@ -1236,6 +1236,7 @@ export default defineEventHandler(async (event) => {
           clientMessageId: a.clientMessageId,
           clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || [], topicTaskId ?? null])).digest("hex") : undefined,
         };
+        await store.markRead(user.id, session.id);
         await engine.submitChat(session.id, message);
         return { id: session.id, ...(sleeping ? { sleeping: true } : {}) };
       }
@@ -2163,7 +2164,13 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (path.length === 1 && method === "GET") return await groups.list(user);
   if (path[1] === "directory" && method === "GET") return await groups.directory();
   // Marking read is reading: read-only accounts may do it.
-  if (path[2] === "read" && path.length === 3 && method === "POST") return { seq: await store.markRead(user.id, (await groups.mine(user, path[1])).session) };
+  if (path[2] === "read" && path.length === 3 && method === "POST") {
+    const group = await groups.mine(user, path[1]);
+    check(a.through === undefined || (Number.isSafeInteger(a.through) && a.through >= 1), 400, "Invalid through");
+    const seq = await store.markRead(user.id, group.session, a.through);
+    const unread = a.through !== undefined ? await store.unread(user.id, group.session, { readSeq: seq }) : 0;
+    return { seq, unread };
+  }
   // Town viewport presence heartbeat is allowed for read-only accounts too (membership checked).
   if (path[2] === "town" && path[3] === "viewport" && path.length === 4 && method === "POST") {
     await groups.mine(user, path[1]);

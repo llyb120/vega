@@ -758,8 +758,8 @@ async function load(scroll = false, options = {}) {
     const opened = showHistory(page);
     if (!key) {
       if (!settled) { settled = true; baseSeq = lastSeq.value; }
-      void markRead();
     }
+    void markRead();
 
     if (cache) {
       const rowsToCache = usedIncremental ? (result.messages || []) : page.messages.slice(-CHAT_PAGE_SIZE);
@@ -836,9 +836,20 @@ function jumpToBottom() {
 let readSeq = 0;
 async function markRead() {
   const id = props.groupId, last = messages.value.at(-1)?.seq || 0;
-  if (!id || activeTopic.value || activeBotId.value || historyKey.value || document.hidden || !props.active || last <= readSeq) return;
+  if (!id || document.hidden || !props.active || last <= readSeq) return;
+  const scoped = !!(activeTopic.value || activeBotId.value || historyKey.value);
+  const prevReadSeq = readSeq;
   readSeq = last;
-  try { await props.api(`/groups/${id}/read`, "POST", {}); if (props.groupId === id) emit("read", id); } catch { readSeq = 0; }
+  try {
+    const res = scoped
+      ? await props.api(`/groups/${id}/read`, "POST", { through: last })
+      : await props.api(`/groups/${id}/read`, "POST", {});
+    if (props.groupId === id) {
+      emit("read", id, scoped && typeof res?.unread === "number" ? res.unread : 0);
+    }
+  } catch {
+    readSeq = prevReadSeq;
+  }
 }
 
 // 500ms throttled revision refresh + document.hidden / inactive suspension.

@@ -18,9 +18,34 @@ export function useUnread(app, options = {}) {
   const entryBySession = (session) => app().employees.value.find((e) => e.chatSession === session);
   const groupEntry = (id) => app().groups.value.find((g) => g.id === id);
 
+  const UNREAD_MAX = 100;
   const unreadVersion = new Map();
+  const seenMessageSeq = new Map();
+  const seenEventSeq = new Map();
   const bumpUnreadVersion = (id) => {
     unreadVersion.set(id, (unreadVersion.get(id) || 0) + 1);
+  };
+  const resetSession = (session) => {
+    if (!session) return;
+    seenMessageSeq.delete(session);
+    seenEventSeq.delete(session);
+  };
+  const recordEventSeq = (event) => {
+    const session = event?.session;
+    if (!session) return false;
+    if (typeof event.messageSeq === "number" && Number.isSafeInteger(event.messageSeq) && event.messageSeq > 0) {
+      const prev = seenMessageSeq.get(session) || 0;
+      if (event.messageSeq <= prev) return true;
+      seenMessageSeq.set(session, event.messageSeq);
+      return false;
+    }
+    if (typeof event.seq === "number" && Number.isSafeInteger(event.seq) && event.seq > 0) {
+      const prev = seenEventSeq.get(session) || 0;
+      if (event.seq <= prev) return true;
+      seenEventSeq.set(session, event.seq);
+      return false;
+    }
+    return false;
   };
 
   let refreshing = null, again = false;
@@ -90,7 +115,7 @@ export function useUnread(app, options = {}) {
       app().background(markEmployee(e.id));
       return 0;
     }
-    const next = Math.max(0, (Number(e.unread) || 0) + (Number(delta) || 0));
+    const next = Math.min(UNREAD_MAX, Math.max(0, (Number(e.unread) || 0) + (Number(delta) || 0)));
     if (next > 0) bumpUnreadVersion(e.id);
     e.unread = next;
     return next;
@@ -100,7 +125,7 @@ export function useUnread(app, options = {}) {
   function setEmployeeUnread(id, count, chatSession) {
     const e = entry(id);
     if (!e) return;
-    const next = viewing(e.id) ? 0 : Math.max(0, Number(count) || 0);
+    const next = viewing(e.id) ? 0 : Math.min(UNREAD_MAX, Math.max(0, Number(count) || 0));
     if (next > 0) bumpUnreadVersion(e.id);
     e.unread = next;
     if (chatSession !== undefined) e.chatSession = chatSession;
@@ -112,7 +137,7 @@ export function useUnread(app, options = {}) {
     const e = entry(patch.id);
     if (!e) return;
     if (typeof patch.unread === "number") {
-      const next = viewing(e.id) ? 0 : Math.max(0, patch.unread);
+      const next = viewing(e.id) ? 0 : Math.min(UNREAD_MAX, Math.max(0, patch.unread));
       if (next > 0) bumpUnreadVersion(e.id);
       e.unread = next;
     }
@@ -127,7 +152,7 @@ export function useUnread(app, options = {}) {
       g.unread = 0;
       return 0;
     }
-    const next = Math.max(0, (Number(g.unread) || 0) + (Number(delta) || 0));
+    const next = Math.min(UNREAD_MAX, Math.max(0, (Number(g.unread) || 0) + (Number(delta) || 0)));
     g.unread = next;
     return next;
   }
@@ -136,12 +161,14 @@ export function useUnread(app, options = {}) {
   function setGroupUnread(id, count) {
     const g = groupEntry(id);
     if (!g) return;
-    g.unread = viewingGroup(id) ? 0 : Math.max(0, Number(count) || 0);
+    g.unread = viewingGroup(id) ? 0 : Math.min(UNREAD_MAX, Math.max(0, Number(count) || 0));
   }
 
   /** A new message: mark the employee chat on screen read, else apply local +1 / authoritative count or refresh. */
   function onEvent(event) {
     if (!event || event.type !== "message_end" || !event.session) return;
+    if (event.unreadEligible === false) return;
+    const duplicate = recordEventSeq(event);
     const a = app();
     const selected = a.selectedEmployee.value;
     const emp = a.employee.value;
@@ -161,15 +188,17 @@ export function useUnread(app, options = {}) {
       return;
     }
     if (incremental || event.local === true) {
+      if (duplicate) return;
       incrementEmployee(target.id, 1);
       return;
     }
+    if (duplicate) return;
     a.background(refresh());
   }
 
-  function groupRead(id) {
+  function groupRead(id, remaining = 0) {
     const g = groupEntry(id);
-    if (g) g.unread = 0;
+    if (g) g.unread = Math.min(UNREAD_MAX, Math.max(0, Number(remaining) || 0));
   }
 
   // Opening an employee chat (or coming back to the tab) marks it read.
@@ -210,5 +239,6 @@ export function useUnread(app, options = {}) {
     setGroupUnread,
     markEmployee,
     refresh,
+    resetSession,
   };
 }
