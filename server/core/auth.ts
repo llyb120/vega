@@ -520,4 +520,23 @@ export class Auth {
     }
     return false;
   }
+  /** Read-only admin debug media access: covers employee/task/group archives while keeping other users' private sessions/views out of scope. */
+  async canDebugFile(user: User, parts: string[]) {
+    if (user.role !== "admin") return false;
+    const [kind, owner] = parts;
+    if ((kind === "employees" || kind === "groups") && owner) return true;
+    return await this.canFile(user, parts);
+  }
+  async canDebugBlob(user: User, id: string) {
+    if (user.role !== "admin") return false;
+    if (await this.canBlob(user, id)) return true;
+    const rows = await this.store.all("SELECT session FROM blob_access WHERE blob_id=?", id) as any[];
+    for (const row of rows) {
+      try {
+        const session = await this.store.session(row.session);
+        if (session.employeeId || session.taskId || session.groupId) return true;
+      } catch {}
+    }
+    return false;
+  }
 }

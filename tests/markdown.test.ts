@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderMarkdown, renderInline, filesArchiveBase } from "../web/src/markdown.js";
+import { archiveURL, renderMarkdown, renderInline, filesArchiveBase } from "../web/src/markdown.js";
 import {
   formatEvidenceMarkdown,
   parseTaskResultSections,
@@ -596,4 +596,27 @@ test("parseTaskResultSections splits deliverable/summary from 验证证据 and f
   const fenced = parseTaskResultSections("说明\n\n```md\n---\n\n**验证证据**\n\n示例\n```");
   assert.equal(fenced.evidenceContent, "");
   assert(fenced.mainContent.includes("示例"));
+});
+
+test("archiveURL and debug markdown routing rewrite archive images without affecting normal mode or external URLs", () => {
+  const shot = "a".repeat(32) + "-0.webp";
+  const blob = "blob-" + "b".repeat(32);
+  const base = filesArchiveBase("e1", "t1");
+  assert.equal(archiveURL("/api/files/employees/e1/t1/ui-cap-1.png", false), "/api/files/employees/e1/t1/ui-cap-1.png");
+  assert.equal(archiveURL("/api/files/employees/e1/t1/ui-cap-1.png", true), "/api/debug/files/employees/e1/t1/ui-cap-1.png");
+  assert.equal(archiveURL("/api/debug/files/employees/e1/t1/ui-cap-1.png", true), "/api/debug/files/employees/e1/t1/ui-cap-1.png");
+  assert.equal(archiveURL("/api/files/groups/g1/attachments/att-1/image.png", true), "/api/debug/files/groups/g1/attachments/att-1/image.png");
+  assert.equal(archiveURL(`/api/blobs/${blob}`, true), `/api/debug/blobs/${blob}`);
+  assert.equal(archiveURL("/api/vega/files/employees/e1/t1/ui-cap-1.png", true), "/api/vega/debug/files/employees/e1/t1/ui-cap-1.png");
+  assert.equal(archiveURL("/api/vega/debug/files/employees/e1/t1/ui-cap-1.png", true), "/api/vega/debug/files/employees/e1/t1/ui-cap-1.png");
+  assert.equal(archiveURL("data:image/png;base64,eA==", true), "data:image/png;base64,eA==");
+  assert.equal(archiveURL("https://images.example/api/files/employees/e1/t1/shot.jpg", true), "https://images.example/api/files/employees/e1/t1/shot.jpg");
+
+  for (const raw of [`/api/files/employees/e1/t1/${shot}`, `/data/files/employees/e1/t1/${shot}`, shot, `.../${shot}`]) {
+    assert(renderMarkdown(`![证据](${raw})`, { archiveBase: base, debug: true }).html.includes(`src="/api/debug/files/employees/e1/t1/${shot}"`), raw);
+    assert(renderMarkdown(`\`${raw}\``, { archiveBase: base, debug: true }).html.includes(`src="/api/debug/files/employees/e1/t1/${shot}"`), "code:" + raw);
+    assert(renderMarkdown(`![证据](${raw})`, { archiveBase: base, debug: false }).html.includes(`src="/api/files/employees/e1/t1/${shot}"`), "normal:" + raw);
+  }
+  assert(renderMarkdown(`![图](/api/blobs/${blob})`, { debug: true }).html.includes(`src="/api/debug/blobs/${blob}"`));
+  assert(renderMarkdown(`![图](/api/blobs/${blob})`, { debug: false }).html.includes(`src="/api/blobs/${blob}"`));
 });

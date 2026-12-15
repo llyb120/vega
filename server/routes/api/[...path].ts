@@ -88,7 +88,7 @@ import {
   unsealUserProviders,
 } from "../../core/user-config";
 import { isUserScopedSelection } from "../../../shared/user-config";
-import type { BlobStreamSource, FileStreamSource, Session } from "../../core/store";
+import type { BlobStreamSource, FileStreamSource, Session, Store } from "../../core/store";
 import type { ChatTaskRef } from "../../../shared/chat-quote";
 import presets from "../../../shared/provider-presets.json";
 
@@ -483,6 +483,49 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     ...(context !== undefined ? { context } : {}),
   };
 }
+async function sendArchiveFile(event: H3Event, store: Store, file: string, parts: string[], cacheControl: string) {
+  const ownerId = await store.archiveOwnerId(parts);
+  const source = await store.resolveArchiveFileSource(file, ownerId).catch(() => undefined);
+  if (!source) throw new AuthError(404, "File not found");
+  setHeader(event, "X-Content-Type-Options", "nosniff");
+  setHeader(event, "Cache-Control", cacheControl);
+  const imageMime = store.files.mime(file);
+  if (imageMime) {
+    setHeader(event, "Content-Type", imageMime);
+    return sendStreamSource(event, source);
+  }
+  const url = getRequestURL(event);
+  if (url.searchParams.get("inline") === "1") {
+    const videoMime = isVideoExtension(extname(file))
+      ? videoMimeForPath(file)
+      : sniffVideoBytes(await readSourcePrefix(source, 64));
+    if (videoMime) {
+      setHeader(event, "Content-Type", videoMime);
+      setHeader(event, "Accept-Ranges", "bytes");
+      return sendStreamSource(event, source, { allowRange: true, rangeHeader: String(getRequestHeaders(event).range || "") });
+    }
+  }
+  setHeader(event, "Content-Type", "application/octet-stream");
+  const downloadName = safeFileName(url.searchParams.get("name") || basename(file));
+  setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(downloadName)}`);
+  return sendStreamSource(event, source);
+}
+function sendArchiveBlob(event: H3Event, blob: BlobStreamSource) {
+  const url = getRequestURL(event);
+  // Only known image types (and explicitly requested inline videos) render inline; any other attachment downloads safely.
+  if (/^image\/[\w.+-]+$/.test(blob.mime) && !blob.mime.startsWith("image/svg")) {
+    setHeader(event, "Content-Type", blob.mime);
+    return sendStreamSource(event, blob);
+  }
+  if (url.searchParams.get("inline") === "1" && isVideoMime(blob.mime)) {
+    setHeader(event, "Content-Type", blob.mime);
+    setHeader(event, "Accept-Ranges", "bytes");
+    return sendStreamSource(event, blob, { allowRange: true, rangeHeader: String(getRequestHeaders(event).range || "") });
+  }
+  setHeader(event, "Content-Type", "application/octet-stream");
+  setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(safeFileName(url.searchParams.get("name")))}`);
+  return sendStreamSource(event, blob);
+}
 export default defineEventHandler(async (event) => {
   const appState = app(),
     { store, engine, auth } = appState,
@@ -738,6 +781,21 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "debug") {
       check(user.role === "admin", 403, "Administrator permission required");
+      if (path[1] === "files" && path.length >= 3 && method === "GET") {
+        let file: string;
+        try { file = store.files.fromUrl(path.slice(2)); } catch { throw new AuthError(404, "File not found"); }
+        const parts = relative(resolve(store.files.root), file).split(sep);
+        check(store.files.isHttpAccessible(file, parts) && await auth.canDebugFile(user, parts), 404, "File not found");
+        return await sendArchiveFile(event, store, file, parts, "private, no-cache");
+      }
+      if (path[1] === "blobs" && path.length === 3 && method === "GET") {
+        check(await auth.canDebugBlob(user, path[2]), 404, "Blob not found");
+        const blob = await store.blobSource(path[2]);
+        assert(blob, "Blob not found");
+        setHeader(event, "X-Content-Type-Options", "nosniff");
+        setHeader(event, "Cache-Control", "private, no-cache");
+        return sendArchiveBlob(event, blob);
+      }
       const isExport = path[1] === "sessions" && path.length === 4 && path[3] === "export";
       check(
         method === "GET" &&
@@ -844,31 +902,7 @@ export default defineEventHandler(async (event) => {
       try { file = store.files.fromUrl(path.slice(1)); } catch { throw new AuthError(404, "File not found"); }
       const parts = relative(resolve(store.files.root), file).split(sep);
       check(store.files.isHttpAccessible(file, parts) && await auth.canFile(user, parts), 404, "File not found");
-      const ownerId = await store.archiveOwnerId(parts);
-      const source = await store.resolveArchiveFileSource(file, ownerId).catch(() => undefined);
-      if (!source) throw new AuthError(404, "File not found");
-      setHeader(event, "X-Content-Type-Options", "nosniff");
-      setHeader(event, "Cache-Control", "private, max-age=31536000, immutable");
-      const imageMime = store.files.mime(file);
-      if (imageMime) {
-        setHeader(event, "Content-Type", imageMime);
-        return sendStreamSource(event, source);
-      }
-      const url = getRequestURL(event);
-      if (url.searchParams.get("inline") === "1") {
-        const videoMime = isVideoExtension(extname(file))
-          ? videoMimeForPath(file)
-          : sniffVideoBytes(await readSourcePrefix(source, 64));
-        if (videoMime) {
-          setHeader(event, "Content-Type", videoMime);
-          setHeader(event, "Accept-Ranges", "bytes");
-          return sendStreamSource(event, source, { allowRange: true, rangeHeader: String(getRequestHeaders(event).range || "") });
-        }
-      }
-      setHeader(event, "Content-Type", "application/octet-stream");
-      const downloadName = safeFileName(url.searchParams.get("name") || basename(file));
-      setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(downloadName)}`);
-      return sendStreamSource(event, source);
+      return await sendArchiveFile(event, store, file, parts, "private, max-age=31536000, immutable");
     }
     if (path[0] === "blobs" && method === "GET") {
       check(await auth.canBlob(user, path[1]), 404, "Blob not found");
@@ -876,20 +910,7 @@ export default defineEventHandler(async (event) => {
       assert(blob, "Blob not found");
       setHeader(event, "X-Content-Type-Options", "nosniff");
       setHeader(event, "Cache-Control", "private, max-age=31536000, immutable");
-      const url = getRequestURL(event);
-      // Only known image types (and explicitly requested inline videos) render inline; any other attachment downloads safely.
-      if (/^image\/[\w.+-]+$/.test(blob.mime) && !blob.mime.startsWith("image/svg")) {
-        setHeader(event, "Content-Type", blob.mime);
-        return sendStreamSource(event, blob);
-      }
-      if (url.searchParams.get("inline") === "1" && isVideoMime(blob.mime)) {
-        setHeader(event, "Content-Type", blob.mime);
-        setHeader(event, "Accept-Ranges", "bytes");
-        return sendStreamSource(event, blob, { allowRange: true, rangeHeader: String(getRequestHeaders(event).range || "") });
-      }
-      setHeader(event, "Content-Type", "application/octet-stream");
-      setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(safeFileName(url.searchParams.get("name")))}`);
-      return sendStreamSource(event, blob);
+      return sendArchiveBlob(event, blob);
     }
     if (path[0] === "previews" && path[1] === "html" && path.length === 2 && method === "POST") {
       setHeader(event, "Cache-Control", "no-store");

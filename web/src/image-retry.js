@@ -1,6 +1,6 @@
 const RETRY_PARAM = "_img_retry";
 export const IMAGE_RETRY_DELAYS_MS = [800, 2000, 4500];
-const RETRYABLE_PATH = /^\/api\/(?:[^/]+\/)?(?:files|blobs)\/|^\/api\/(?:[^/]+\/)?(?:employees\/[^/]+\/)?workspace\/file$/;
+const RETRYABLE_PATH = /^\/api\/(?:[^/]+\/)?(?:debug\/)?(?:files|blobs)\/|^\/api\/(?:[^/]+\/)?(?:employees\/[^/]+\/)?workspace\/file$/;
 const PERMANENT_FAILURES_LIMIT = 500;
 
 /** Returns true for HTTP 4xx errors that will not recover on automatic retry (e.g. 401/403/404/410). */

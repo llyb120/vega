@@ -84,6 +84,30 @@ export function filesArchiveBase(employeeId, taskId) {
   return `/api/files/employees/${encodeURIComponent(String(employeeId))}/${encodeURIComponent(String(taskId))}`;
 }
 
+/** Route `/api/files/…` and `/api/blobs/…` through the read-only admin `/api/debug/…` endpoints when `debug` is true. */
+export function archiveURL(url, debug = false) {
+  const value = String(url || "");
+  if (!debug || !value) return value;
+  if (value.startsWith("/api/files/") || value.startsWith("/api/blobs/")) {
+    return "/api/debug/" + value.slice("/api/".length);
+  }
+  const prefixed = /^(\/api\/(?:[\w.~%-]+\/)*?)(files\/|blobs\/)/.exec(value);
+  if (prefixed && !prefixed[1].endsWith("/debug/")) {
+    return prefixed[1] + "debug/" + value.slice(prefixed[1].length);
+  }
+  if (/^https?:\/\//i.test(value) && typeof location !== "undefined") {
+    try {
+      const parsed = new URL(value);
+      if (parsed.origin === location.origin || parsed.origin.replace(/^http:/, "https:") === location.origin) {
+        const path = parsed.pathname + parsed.search + parsed.hash;
+        const rewritten = archiveURL(path, true);
+        if (rewritten !== path) return parsed.origin + rewritten;
+      }
+    } catch {}
+  }
+  return value;
+}
+
 /** Absolute or relative disk path under the files tree → /api/files/… */
 function archivePathURL(value) {
   const normalized = String(value || "").replace(/\\/g, "/");
@@ -105,31 +129,33 @@ function taskScreenshotURL(value) {
 function inlineCodeImageURL(code) {
   const value = String(code || "").trim();
   if (!value || /\s/.test(value)) return;
-  if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) {
-    return value;
-  }
-  return archivePathURL(value) || taskScreenshotURL(value);
+  const raw = /^\/api\/(?:debug\/)?files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.replace(/^\/api\/(?:debug\/)?files\//, ""))
+    ? value
+    : archivePathURL(value) || taskScreenshotURL(value);
+  return raw ? archiveURL(raw, archiveDebug) : undefined;
 }
 
 function imageURL(value) {
   // Prefer strict 32-hex archive ids (bare blob-… or prefixed); keep prefixed non-hex ids for fixtures/legacy.
-  const hex = /^(?:\/api\/blobs\/|sqlite:blob\/)?(blob-[a-f\d]{32})$/i.exec(value);
-  if (hex) return "/api/blobs/" + hex[1];
-  const archived = /^(?:\/api\/blobs\/|sqlite:blob\/)(blob-[\w-]+)$/.exec(value);
-  if (archived) return "/api/blobs/" + archived[1];
+  const hex = /^(?:\/api\/(?:debug\/)?blobs\/|sqlite:blob\/)?(blob-[a-f\d]{32})$/i.exec(value);
+  if (hex) return archiveURL("/api/blobs/" + hex[1], archiveDebug || value.startsWith("/api/debug/"));
+  const archived = /^(?:\/api\/(?:debug\/)?blobs\/|sqlite:blob\/)(blob-[\w-]+)$/.exec(value);
+  if (archived) return archiveURL("/api/blobs/" + archived[1], archiveDebug || value.startsWith("/api/debug/"));
   // Archived Chrome screenshots and pure-file images.
-  if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) return value;
+  if (/^\/api\/(?:debug\/)?files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.replace(/^\/api\/(?:debug\/)?files\//, ""))) {
+    return archiveURL(value, archiveDebug);
+  }
   const fromPath = archivePathURL(value);
-  if (fromPath) return fromPath;
+  if (fromPath) return archiveURL(fromPath, archiveDebug);
   // Bare Chrome screenshot filename when the page knows the task/session files directory.
   const fromTask = taskScreenshotURL(value);
-  if (fromTask) return fromTask;
+  if (fromTask) return archiveURL(fromTask, archiveDebug);
   if (/^data:image\/(?:png|jpeg|gif|webp|bmp|avif);base64,[A-Za-z0-9+/]+={0,2}$/i.test(value))
     return value;
   if (!/^https?:\/\//i.test(value) || /[\u0000-\u001f\u007f\\]/.test(value)) return;
   try {
     const url = new URL(value);
-    if (url.hostname && !url.username && !url.password) return url.href;
+    if (url.hostname && !url.username && !url.password) return archiveURL(url.href, archiveDebug);
   } catch {}
 }
 
@@ -138,7 +164,7 @@ function imageURL(value) {
  * user and per group). Employees the reader can open become links; `link: false` (users, other people's employees in
  * a group) renders a highlighted mention only.
  */
-let mentionPattern, mentionIds, archiveBase;
+let mentionPattern, mentionIds, archiveBase, archiveDebug = false;
 function useMentions(people, sig) {
   const resolved = resolveMentions(people, sig);
   mentionPattern = resolved.pattern;
@@ -502,9 +528,10 @@ export function renderMarkdown(text, options = {}) {
   const str = String(text || "");
   if (!str) return { html: "", codes: [] };
   const base = options.archiveBase || "";
+  const debug = Boolean(options.debug);
   const sig = typeof options.mentionSig === "string" ? options.mentionSig : mentionSignature(options.mentions);
   const useCache = !options.streaming && str.length <= MAX_MARKDOWN_CACHE_CHARS;
-  const cacheKey = useCache ? `${sig.length}:${sig}|${base.length}:${base}|${str}` : "";
+  const cacheKey = useCache ? `${debug ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${str}` : "";
 
   if (useCache) {
     const hit = markdownCache.get(cacheKey);
@@ -517,6 +544,7 @@ export function renderMarkdown(text, options = {}) {
 
   useMentions(options.mentions, sig);
   archiveBase = base || undefined;
+  archiveDebug = debug;
   let result;
   try {
     result = renderBlocks(str);
@@ -524,6 +552,7 @@ export function renderMarkdown(text, options = {}) {
     mentionPattern = undefined;
     mentionIds = undefined;
     archiveBase = undefined;
+    archiveDebug = false;
   }
 
   if (useCache) {

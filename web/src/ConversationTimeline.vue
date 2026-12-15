@@ -9,6 +9,7 @@ import AgentPhaseDetails from './AgentPhaseDetails.vue';
 import FileCard from "./FileCard.vue";
 import { conversationTurns, toolCaption } from "./conversation";
 import { openImageFromEvent } from "./image-lightbox.js";
+import { archiveURL } from "./markdown.js";
 
 const props = defineProps({
   messages: { type: Array, default: () => [] },
@@ -23,6 +24,7 @@ const props = defineProps({
   expandAll: { type: Boolean, default: undefined },
   expandVersion: { type: Number, default: 0 },
   errorsOnly: { type: Boolean, default: false },
+  debug: { type: Boolean, default: false },
 });
 const emit = defineEmits(["open"]);
 
@@ -116,8 +118,8 @@ function onImageClick(event) {
     <p v-if="!errorsOnly && newAt > 0 && index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
     <article v-if="turn.user" class="message user">
       <UserMessage v-if="turn.user.text" :text="turn.user.displayText || turn.user.text" />
-      <img v-for="(image, n) in turn.user.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="用户附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
-      <FileCard v-for="(file, n) in turn.user.files || []" :key="'f' + n" :file="file" />
+      <img v-for="(image, n) in turn.user.images || []" :key="n" :src="archiveURL(image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`), debug)" alt="用户附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
+      <FileCard v-for="(file, n) in turn.user.files || []" :key="'f' + n" :file="file" :debug="debug" />
     </article>
     <div v-if="turn.body.length || turn.running" class="message-meta"><span>{{ name }}</span></div>
     <AgentPhaseDetails
@@ -127,6 +129,7 @@ function onImageClick(event) {
       :archive-base="archiveBase"
       :expand-all="expandAll"
       :expand-version="expandVersion"
+      :debug="debug"
       @open="emit('open', $event)"
     />
     <TurnProcess
@@ -148,10 +151,11 @@ function onImageClick(event) {
             :expand-all="expandAll"
             :expand-version="expandVersion"
             :errors-only="errorsOnly"
+            :debug="debug"
           />
           <article v-else :class="['message', entry.message.role, { continuation: entry.continuation }]">
-            <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :streaming="entry.message.streaming" :archive-base="archiveBase" />
-            <img v-for="(image, n) in entry.message.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
+            <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :streaming="entry.message.streaming" :archive-base="archiveBase" :debug="debug" />
+            <img v-for="(image, n) in entry.message.images || []" :key="n" :src="archiveURL(image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`), debug)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
             <div v-if="entry.message.calls?.length && turn.process[i + 1]?.kind !== 'process'" class="calls"><span v-for="call in entry.message.calls" :key="call.id" :title="toolCaption(call)">↳ {{ toolCaption(call) }}</span></div>
           </article>
         </template>
@@ -161,12 +165,12 @@ function onImageClick(event) {
       <template v-if="!errorsOnly || entry.message?.error">
         <p v-if="entry.kind === 'model'" class="turn-model">当前模型 · <code>{{ entry.model }}</code></p>
         <article v-else :class="['message', entry.message.role, { continuation: entry.continuation, error: !!entry.message.error }]" :role="entry.message.error ? 'alert' : undefined">
-          <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :archive-base="archiveBase" />
-          <img v-for="(image, n) in entry.message.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
+          <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :archive-base="archiveBase" :debug="debug" />
+          <img v-for="(image, n) in entry.message.images || []" :key="n" :src="archiveURL(image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`), debug)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
         </article>
       </template>
     </template>
-    <ToolSteps v-if="!errorsOnly && turn.running && activeTools.length && turn.lastProcessIndex < 0" :active="activeTools" live :expand-all="expandAll" :expand-version="expandVersion" />
+    <ToolSteps v-if="!errorsOnly && turn.running && activeTools.length && turn.lastProcessIndex < 0" :active="activeTools" live :expand-all="expandAll" :expand-version="expandVersion" :debug="debug" />
   </section>
   <p v-if="errorsOnly && turns.length && !displayedTurns.length" class="empty-card">当前已加载记录中没有错误项</p>
 </template>

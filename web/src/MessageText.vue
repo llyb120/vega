@@ -4,7 +4,7 @@ import { mentionSignature, renderMarkdown, splitStreamingMarkdown } from "./mark
 import { useStreamingText } from "./streaming-text.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 
-const props = defineProps({ text: String, streaming: Boolean, archiveBase: String });
+const props = defineProps({ text: String, streaming: Boolean, archiveBase: String, debug: Boolean });
 const text = useStreamingText(() => props.text || "", () => props.streaming, 120, onBeforeUnmount);
 // @名称 of people the reader knows are highlighted; employees the reader can open become links.
 const mentions = inject("mentions", null);
@@ -26,7 +26,7 @@ watch(() => props.streaming, (live) => {
 const rendered = computed(() => {
   if (blockMode.value) return { html: "", codes: [] };
   const { sig, list } = stableMentions.value;
-  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase });
+  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase, debug: props.debug });
 });
 
 let cachedContextKey = "";
@@ -36,7 +36,8 @@ const streamBlocks = computed(() => {
   if (!blockMode.value) return { settled: [], tailHtml: "", tailCodes: [] };
   const { sig, list } = stableMentions.value;
   const base = props.archiveBase || "";
-  const ctxKey = `${sig.length}:${sig}|${base}`;
+  const debug = Boolean(props.debug);
+  const ctxKey = `${debug ? "1" : "0"}|${sig.length}:${sig}|${base}`;
   if (ctxKey !== cachedContextKey) {
     cachedContextKey = ctxKey;
     cachedSettled = [];
@@ -51,14 +52,14 @@ const streamBlocks = computed(() => {
       nextSettled[i] = cachedSettled[i];
     } else {
       reusePrefix = false;
-      const out = renderMarkdown(raw, { mentions: list, mentionSig: sig, archiveBase: base });
+      const out = renderMarkdown(raw, { mentions: list, mentionSig: sig, archiveBase: base, debug });
       nextSettled[i] = { id: i, raw, html: out.html, codes: out.codes };
     }
   }
   cachedSettled = nextSettled;
 
   const tailOut = tail
-    ? renderMarkdown(tail, { mentions: list, mentionSig: sig, archiveBase: base, streaming: props.streaming })
+    ? renderMarkdown(tail, { mentions: list, mentionSig: sig, archiveBase: base, debug, streaming: props.streaming })
     : { html: "", codes: [] };
   return { settled: nextSettled, tailHtml: tailOut.html, tailCodes: tailOut.codes };
 });

@@ -135,12 +135,15 @@ test("group messages take images and files; group users download them; the @ment
 });
 
 test("file cards: messages render stored files as name, size and a download link", async () => {
-  const { fileUrl, formatSize, attachmentPayload } = await import("../web/src/attachments.js");
+  const { fileUrl, videoUrl, formatSize, attachmentPayload } = await import("../web/src/attachments.js");
   assert.equal(fileUrl({ blobId: "blob-1", name: "报告 1.pdf" }), "/api/blobs/blob-1?name=%E6%8A%A5%E5%91%8A%201.pdf");
+  assert.equal(fileUrl({ blobId: "blob-1", name: "报告 1.pdf" }, true), "/api/debug/blobs/blob-1?name=%E6%8A%A5%E5%91%8A%201.pdf");
+  assert.equal(fileUrl({ url: "/api/files/groups/g1/attachments/att-1/spec.pdf", name: "spec.pdf" }, true), "/api/debug/files/groups/g1/attachments/att-1/spec.pdf?name=spec.pdf");
+  assert.equal(videoUrl({ url: "/api/files/groups/g1/attachments/att-1/demo.mp4", name: "demo.mp4" }, true), "/api/debug/files/groups/g1/attachments/att-1/demo.mp4?inline=1");
   assert.deepEqual([formatSize(12), formatSize(2048), formatSize(3 << 20)], ["12 B", "2.0 KB", "3.0 MB"]);
   assert.deepEqual(attachmentPayload([{ name: "a.svg", size: 1, mime: "image/svg+xml", data: "x" }]).files.map((f: any) => f.name), ["a.svg"], "svg goes as a file, never an inline image");
   const card = await readFile("web/src/FileCard.vue", "utf8");
-  assert.match(card, /:href="fileUrl\(file\)" :download="file.name"/);
+  assert.match(card, /:href="fileUrl\(file, debug\)" :download="file.name"/);
   assert.match(card, /formatSize\(file.size\)/);
   for (const view of ["web/src/ChatMessage.vue", "web/src/ConversationTimeline.vue"]) assert.match(await readFile(view, "utf8"), /<FileCard v-for="\(file, \w+\) in (message|turn\.user)\.files/);
   for (const composer of ["web/src/EmployeeChat.vue", "web/src/GroupChat.vue", "web/src/App.vue"]) {

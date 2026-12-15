@@ -1,4 +1,5 @@
 import { getCurrentScope, onScopeDispose, ref } from "vue";
+import { archiveURL } from "./markdown.js";
 
 // Composer attachments: at most 16 per message; inline JSON attachments <= 25MiB each / 64MiB total,
 // and video files up to 256MiB stream directly to POST /api/uploads without base64 bloat.
@@ -467,17 +468,19 @@ export function formatSize(bytes = 0) {
 export const fileKey = (file) => file?.url || file?.blobId || "";
 
 /** Download link of a stored file; the server sends non-image types as an attachment with this name. */
-export const fileUrl = (file) => {
-  const base = file?.url || (file?.blobId ? `/api/blobs/${encodeURIComponent(file.blobId)}` : "");
-  if (!base) return "";
+export const fileUrl = (file, debug = false) => {
+  const source = file?.url || (file?.blobId ? `/api/blobs/${encodeURIComponent(file.blobId)}` : "");
+  if (!source) return "";
+  const base = archiveURL(source, debug);
   const sep = base.includes("?") ? "&" : "?";
   return `${base}${sep}name=${encodeURIComponent(file.name || "file")}`;
 };
 
 /** Inline streaming URL for video files (supports HTTP Range seeking). */
-export const videoUrl = (file) => {
-  const base = file?.url || (file?.blobId ? `/api/blobs/${encodeURIComponent(file.blobId)}` : "");
-  if (!base) return "";
+export const videoUrl = (file, debug = false) => {
+  const source = file?.url || (file?.blobId ? `/api/blobs/${encodeURIComponent(file.blobId)}` : "");
+  if (!source) return "";
+  const base = archiveURL(source, debug);
   const sep = base.includes("?") ? "&" : "?";
   return `${base}${sep}inline=1`;
 };

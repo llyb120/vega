@@ -4,12 +4,14 @@ import MessageText from './MessageText.vue';
 import { formatToolText, formatToolValue } from './tool-format.js';
 import { openImageFromEvent } from './image-lightbox.js';
 import { messageDiagnosticsLabel, phaseDiagnosticsSummary, phaseStatusLabel, phaseVerificationInfo } from './agent-phases.js';
+import { archiveURL } from './markdown.js';
 
 const props = defineProps({
   phase: { type: Object, required: true },
   archiveBase: String,
   expandAll: { type: Boolean, default: undefined },
   expandVersion: { type: Number, default: 0 },
+  debug: { type: Boolean, default: false },
 });
 const emit = defineEmits(['open']);
 const open = ref(!!props.expandAll);
@@ -77,7 +79,7 @@ function onImageClick(event) {
           <img
             v-for="(s, n) in phase.evidence.screenshots"
             :key="n"
-            :src="s.url"
+            :src="archiveURL(s.url, debug)"
             alt="阶段截图证据"
             title="点击查看大图"
             loading="lazy"
@@ -88,7 +90,7 @@ function onImageClick(event) {
       </div>
       <template v-for="m in phase.rows || []" :key="m.seq">
         <template v-if="!m.phaseReturned && m.seq !== phase.seq">
-          <MessageText v-if="m.role === 'assistant' && m.text" :text="m.displayText || m.text" :archive-base="archiveBase" />
+          <MessageText v-if="m.role === 'assistant' && m.text" :text="m.displayText || m.text" :archive-base="archiveBase" :debug="debug" />
           <p v-if="m.role === 'assistant' && messageDiagnosticsLabel(m.diagnostics)" class="hint phase-msg-diag" :title="messageDiagnosticsLabel(m.diagnostics).title">{{ messageDiagnosticsLabel(m.diagnostics).label }}</p>
           <details
             v-for="c in m.calls || []"
@@ -99,7 +101,7 @@ function onImageClick(event) {
             <pre v-if="isSubOpen('c-' + m.seq + '-' + c.id)">{{ formatToolValue(c.arguments) }}</pre>
           </details>
           <template v-if="m.role === 'tool'">
-            <MessageText v-if="m.seq === phase.resultSeq" :text="cliResult" :archive-base="archiveBase" />
+            <MessageText v-if="m.seq === phase.resultSeq" :text="cliResult" :archive-base="archiveBase" :debug="debug" />
             <details @toggle="onSubToggle('t-' + m.seq, $event.target.open)">
               <summary>#{{ m.seq }} · {{ m.name }} · {{ m.error ? '错误回执' : (m.name === phase.name && !phase.executor ? '委托回执' : '回执') }}</summary>
               <template v-if="isSubOpen('t-' + m.seq)">
@@ -107,7 +109,7 @@ function onImageClick(event) {
                 <img
                   v-for="(im, n) in m.images || []"
                   :key="n"
-                  :src="im.url || (im.blobId ? `/api/blobs/${im.blobId}` : `data:${im.mime};base64,${im.data}`)"
+                  :src="archiveURL(im.url || (im.blobId ? `/api/blobs/${im.blobId}` : `data:${im.mime};base64,${im.data}`), debug)"
                   alt="工具回执附图"
                   title="点击查看大图"
                   loading="lazy"

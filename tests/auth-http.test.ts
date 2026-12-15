@@ -615,6 +615,48 @@ test(
         assert.equal((await req(`/sessions/${foreignSession.id}`, "GET", undefined, admin)).r.status, 404);
         assert.equal((await req(`/sessions/${foreignSession.id}`, "GET", undefined, b)).r.status, 404);
         assert.equal((await ok(`/sessions/${foreignSession.id}`, "GET", undefined, a)).session.id, foreignSession.id);
+
+        // Read-only admin debug media routes serve employee/task/group images & blobs while keeping other users' private sessions/views out of scope.
+        const foreignGroup = await ok("/groups", "POST", { name: "Alice private group", users: [b.id], employees: [workerA.id] }, a);
+        const privateUserSession = await ok("/sessions", "POST", { title: "Alice private ordinary session" }, a);
+        const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=", "base64");
+        let empShotUrl = "", empJsonUrl = "", groupImgUrl = "", privImgUrl = "", empBlobId = "", privBlobId = "";
+        const mediaStore = await Store.open(db);
+        try {
+          const empSessObj = await mediaStore.session(foreignSession.id);
+          const groupObj = (await mediaStore.object<{ session: string }>("group", foreignGroup.id))!;
+          const groupSessObj = await mediaStore.session(groupObj.session);
+          const privSessObj = await mediaStore.session(privateUserSession.id);
+          empShotUrl = mediaStore.files.url(await mediaStore.files.write(empSessObj, "ui-cap-debug.png", pngBytes));
+          empJsonUrl = mediaStore.files.url(await mediaStore.files.write(empSessObj, "internal-tool.json", '{"secret":true}'));
+          groupImgUrl = mediaStore.files.url(await mediaStore.files.write(groupSessObj, "attachments/att-debug/image.png", pngBytes));
+          privImgUrl = mediaStore.files.url(await mediaStore.files.write(privSessObj, "attachments/att-priv/image.png", pngBytes));
+          empBlobId = await mediaStore.blob("image/png", pngBytes);
+          await mediaStore.grantBlob(empBlobId, foreignSession.id);
+          privBlobId = await mediaStore.blob("image/png", pngBytes);
+          await mediaStore.grantBlob(privBlobId, privateUserSession.id);
+        } finally {
+          await mediaStore.close();
+        }
+        const toDebugPath = (url: string) => "/debug" + url.slice("/api".length);
+        // Normal /api/files and /api/blobs routes still deny admin on another user's employee/group.
+        assert.equal((await req(empShotUrl.slice("/api".length), "GET", undefined, admin)).r.status, 404);
+        assert.equal((await req(groupImgUrl.slice("/api".length), "GET", undefined, admin)).r.status, 404);
+        assert.equal((await req(`/blobs/${empBlobId}`, "GET", undefined, admin)).r.status, 404);
+        // Debug media routes serve employee screenshots, group attachments, and employee/group blobs to admin.
+        for (const debugUrl of [toDebugPath(empShotUrl), toDebugPath(groupImgUrl), `/debug/blobs/${empBlobId}`]) {
+          const res = await fetch(base + "/api" + debugUrl, { headers: { Cookie: admin.cookie } });
+          assert.equal(res.status, 200, debugUrl);
+          assert.equal(res.headers.get("content-type"), "image/png", debugUrl);
+          assert.deepEqual(Buffer.from(await res.arrayBuffer()), pngBytes);
+          assert.equal((await req(debugUrl)).r.status, 401);
+          for (const login of [a, b, v]) assert.equal((await req(debugUrl, "GET", undefined, login)).r.status, 403);
+          assert.equal((await req(debugUrl, "POST", {}, admin)).r.status, 404);
+        }
+        // Ordinary private sessions' files/blobs and non-HTTP-accessible archive JSON remain blocked even on /debug/*.
+        assert.equal((await req(toDebugPath(privImgUrl), "GET", undefined, admin)).r.status, 404);
+        assert.equal((await req(`/debug/blobs/${privBlobId}`, "GET", undefined, admin)).r.status, 404);
+        assert.equal((await req(toDebugPath(empJsonUrl), "GET", undefined, admin)).r.status, 404);
       });
       assert.equal((await req(`/sessions/${teamChat.session.id}`, "GET", undefined, b)).r.status, 404);
       assert.equal((await req(`/employees/${team.id}/messages`, "POST", { text: "must not execute" }, v)).r.status, 403);

@@ -3,14 +3,14 @@ import Icon from "./Icon.vue";
 import { fileUrl, formatSize, isVideo, videoUrl } from "./attachments.js";
 // A message's attached file: name and size, downloadable once stored (an unsent outbox copy has no blobId yet).
 // Stored video files also render an inline HTML5 player alongside the download link.
-defineProps({ file: Object });
+defineProps({ file: Object, debug: Boolean });
 </script>
 <template>
   <div v-if="(file.url || file.blobId) && isVideo(file)" class="file-video-wrap">
-    <video class="file-video" controls preload="metadata" :src="videoUrl(file)"></video>
-    <a class="file-card" :href="fileUrl(file)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
+    <video class="file-video" controls preload="metadata" :src="videoUrl(file, debug)"></video>
+    <a class="file-card" :href="fileUrl(file, debug)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
   </div>
-  <a v-else-if="file.url || file.blobId" class="file-card" :href="fileUrl(file)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
+  <a v-else-if="file.url || file.blobId" class="file-card" :href="fileUrl(file, debug)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
   <span v-else class="file-card"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small></span>
 </template>
 <style scoped>

@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import { groupToolSteps, processLiveLines, processSummary, toolCaption, toolExecutionTarget, toolKind } from "./conversation";
 import { formatToolText, formatToolValue } from "./tool-format";
 import { openImageFromEvent } from "./image-lightbox.js";
+import { archiveURL } from "./markdown.js";
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -11,6 +12,7 @@ const props = defineProps({
   expandAll: { type: Boolean, default: undefined },
   expandVersion: { type: Number, default: 0 },
   errorsOnly: { type: Boolean, default: false },
+  debug: { type: Boolean, default: false },
 });
 
 const expanded = ref(!!props.expandAll);
@@ -172,7 +174,7 @@ function onImageClick(event) {
               <img
                 v-for="(image, n) in m.images || []"
                 :key="n"
-                :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)"
+                :src="archiveURL(image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`), debug)"
                 alt="工具返回的图片"
                 title="点击查看大图"
                 loading="lazy"

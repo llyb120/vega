@@ -4,7 +4,7 @@ import ConversationTimeline from "./ConversationTimeline.vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "./chat-history.js";
-import { filesArchiveBase } from "./markdown.js";
+import { archiveURL, filesArchiveBase } from "./markdown.js";
 import { formatToolText, formatToolValue } from "./tool-format.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 
@@ -409,6 +409,7 @@ onBeforeUnmount(() => { version++; });
       :expand-all="expandAll"
       :expand-version="expandVersion"
       :errors-only="errorsOnly"
+      :debug="debug"
       @open="emit('open', $event)"
     />
     <template v-else>
@@ -431,10 +432,10 @@ onBeforeUnmount(() => { version++; });
               v-for="(image, n) in message.images || []"
               :key="n"
               :src="
-                image.url ||
+                archiveURL(image.url ||
                 (image.blobId
                   ? '/api/blobs/' + image.blobId
-                  : 'data:' + image.mime + ';base64,' + image.data)
+                  : 'data:' + image.mime + ';base64,' + image.data), debug)
               "
               alt="工具返回的图片"
               title="点击查看大图"
@@ -479,10 +480,10 @@ onBeforeUnmount(() => { version++; });
             v-for="(image, n) in message.images || []"
             :key="n"
             :src="
-              image.url ||
+              archiveURL(image.url ||
               (image.blobId
                 ? '/api/blobs/' + image.blobId
-                : 'data:' + image.mime + ';base64,' + image.data)
+                : 'data:' + image.mime + ';base64,' + image.data), debug)
             "
             alt="任务附图"
             title="点击查看大图"

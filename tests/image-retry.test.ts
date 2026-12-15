@@ -17,6 +17,18 @@ test("retryableImageBase accepts same-origin Vega image routes and rejects unsaf
     "https://databrain-pre.intlgame.com/api/vega/blobs/abc123",
   );
   assert.equal(
+    retryableImageBase("/api/debug/files/groups/g1/attachments/att-1/image.png?_img_retry=1", origin),
+    "/api/debug/files/groups/g1/attachments/att-1/image.png",
+  );
+  assert.equal(
+    retryableImageBase("/api/vega/debug/files/employees/e1/t1/ui-cap-1.png?_img_retry=2", origin),
+    "/api/vega/debug/files/employees/e1/t1/ui-cap-1.png",
+  );
+  assert.equal(
+    retryableImageBase("/api/vega/debug/blobs/blob-123?_img_retry=1", origin),
+    "/api/vega/debug/blobs/blob-123",
+  );
+  assert.equal(
     retryableImageBase("/api/workspace/file?path=%2Fa.png&inline=1&_img_retry=1", origin),
     "/api/workspace/file?path=%2Fa.png&inline=1",
   );
