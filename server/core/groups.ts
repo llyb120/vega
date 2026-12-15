@@ -634,14 +634,14 @@ export class Groups {
     const group = session.groupId ? await this.get(session.groupId) : undefined;
     if (!group || !group.employees.some((e) => e.id === employeeId)) return;
     const raw = String(text || "").trim();
-    const marker = /^\[\[reply:([1-9]\d*)\]\](?:[ \t]*\r?\n|$)/.exec(raw);
+    const marker = /^\[\[reply\s*[:：]\s*#?(\d+)\s*\]\]/i.exec(raw);
     const said = marker ? raw.slice(marker[0].length).trim() : raw;
     if (!said) return;
     const seq = Number(marker?.[1]);
     const request = (await this.store.lastMessage(session.id, "user"))?.group;
     const trigger = request?.groupId === group.id ? request : undefined;
     let quote: Message["quote"];
-    if (!failed && Number.isSafeInteger(seq) && trigger && seq <= trigger.seq) {
+    if (!failed && Number.isSafeInteger(seq) && seq > 0 && trigger && seq <= trigger.seq) {
       const source = await this.store.message(group.session, seq);
       if (source) quote = quoteOf(source);
     }

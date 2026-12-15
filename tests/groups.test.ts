@@ -166,6 +166,40 @@ test("group replies surface a selected source once, and a user reply to an emplo
   } finally { await close(); }
 });
 
+test("group reply marker strips and quotes even without a newline or with loose spacing/punctuation", async () => {
+  const { store, engine, make, close } = await fixture();
+  try {
+    const a = await make("小A", "u1");
+    const group = await engine.groups.create(u1, { name: "引用容错群", users: [u2.id], employees: [a] });
+    const session = (await engine.groups.get(group.id))!.session;
+    const source = await store.append(session, { role: "user", text: "按单 id 拼台账", author: { kind: "user", id: u2.id, name: "bob" } });
+    script(engine, {
+      [a]: [
+        `[[reply:${source.seq}]] 分工我认。`,
+        `[[Reply：#${source.seq}]]继续跟进。`,
+        `[[reply:0]] 无效零号不泄漏。`,
+      ],
+    });
+    await engine.groups.send(u2, group.id, { text: "@小A 确认分工" });
+    await until(async () => (await groupMessages(engine, group.id)).some((m) => m.text === "分工我认。"));
+    const first = (await groupMessages(engine, group.id)).at(-1)!;
+    assert.equal(first.text, "分工我认。");
+    assert.equal(first.quote?.seq, source.seq);
+
+    await engine.groups.send(u2, group.id, { text: "@小A 再确认" });
+    await until(async () => (await groupMessages(engine, group.id)).some((m) => m.text === "继续跟进。"));
+    const second = (await groupMessages(engine, group.id)).at(-1)!;
+    assert.equal(second.text, "继续跟进。");
+    assert.equal(second.quote?.seq, source.seq);
+
+    await engine.groups.send(u2, group.id, { text: "@小A 零号测试" });
+    await until(async () => (await groupMessages(engine, group.id)).some((m) => m.text === "无效零号不泄漏。"));
+    const third = (await groupMessages(engine, group.id)).at(-1)!;
+    assert.equal(third.text, "无效零号不泄漏。");
+    assert.equal(third.quote, undefined);
+  } finally { await close(); }
+});
+
 test("task topics collect linked group messages and address replies to the right employee without a new conversation", async () => {
   const { store, engine, make, close } = await fixture();
   try {
