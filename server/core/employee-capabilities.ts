@@ -22,7 +22,7 @@ export type EmployeeCapabilitiesOptions = {
   oauth?: McpOAuthManager;
   onMcpChanged?: (employeeId: string) => void;
   /** Group-scoped override (only passed by /api/groups/:groupId/employees/:employeeId/... routes). */
-  groupAccess?: { canEdit: boolean };
+  groupAccess?: { canEdit: boolean; deniedMessage?: string };
 };
 
 const migratedStores = new WeakSet<Store>();
@@ -77,8 +77,10 @@ export async function employeeCapabilities(
   if (method === "GET" && path[0] === "capabilities" && path.length === 1) {
     const masked = canEdit ? maskedConfig({ model: "", provider: {}, mcp: config.mcp || {} }).mcp : undefined;
     const oauthRecords = canEdit ? await listMcpOAuthRecords(store, id) : undefined;
+    const instruction = options.groupAccess && canEdit ? ((await employee.profile()).instruction || "") : undefined;
     return {
       canEdit,
+      ...(instruction !== undefined ? { instruction } : {}),
       skills: (await store.objects<Obj>(skillKind(id))).map((skill) => canEdit
         ? { id: skill.id, name: skill.name, description: skill.description, files: skill.assets?.map((asset: Obj) => asset.path) || ["SKILL.md"] }
         : { name: skill.name }),
@@ -93,7 +95,7 @@ export async function employeeCapabilities(
     canEdit,
     403,
     options.groupAccess
-      ? "只有群主、群管理员或这位热心市民的归属用户可以查看或修改 Skill / MCP 配置详情"
+      ? (options.groupAccess.deniedMessage || "只有群主、群管理员或这位热心市民的归属用户可以查看或修改 Skill / MCP 配置详情")
       : "只有这位热心市民的创建者可以查看或修改 Skill / MCP 配置详情",
   );
   if (path[0] === "mcp" && path.length === 1 && method === "POST") {

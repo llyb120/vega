@@ -98,6 +98,7 @@ const leaving = ref(false);
 const dissolving = ref(false);
 const removingUserIds = ref(new Set());
 const updatingAdminIds = ref(new Set());
+const togglingAdminEditIds = ref(new Set());
 const removingEmployeeIds = ref(new Set());
 const stoppingIds = ref(new Set());
 const stoppingTimers = new Map();
@@ -579,6 +580,7 @@ const canOpen = (author) => author?.kind === "employee" && !!group.value?.employ
 const canChatMember = (author) => author?.kind === "employee" && !!group.value?.employees.some((e) => e.id === author.id);
 const canManageGroup = computed(() => Boolean(group.value?.canManage || group.value?.isCreator || group.value?.isAdmin));
 const isGroupAdmin = (userId) => Boolean(group.value?.adminIds?.includes(userId));
+const canConfigureBot = (e) => !readonly.value && Boolean(e?.canConfigure ?? (e?.mine || (canManageGroup.value && e?.allowAdminEdit !== false)));
 const canStop = (e) => e.mine || canManageGroup.value;
 // Long-press a member's avatar: "@name " goes into the composer (the same mention the picker inserts).
 function mentionMember(name) { if (!readonly.value && name) input.value?.mention(name); }
@@ -1216,6 +1218,29 @@ async function toggleAdmin(u) {
   }
 }
 
+async function toggleEmployeeAdminEdit(e) {
+  if (!e?.id || !e.mine || togglingAdminEditIds.value.has(e.id)) return;
+  const allow = e.allowAdminEdit === false;
+  const next = new Set(togglingAdminEditIds.value);
+  next.add(e.id);
+  togglingAdminEditIds.value = next;
+  try {
+    await change(
+      () => props.api(`/groups/${props.groupId}/employees/${encodeURIComponent(e.id)}/admin-edit`, "POST", { allowAdminEdit: allow }),
+      async (updated) => {
+        if (updated?.id === props.groupId) group.value = updated;
+        if (capBot.value?.id === e.id) capBot.value = { ...capBot.value, allowAdminEdit: allow };
+        await load(false, { incremental: true });
+        showNotice(allow ? `已开放「${e.name}」给群主/管理员协作编辑` : `已将「${e.name}」设为仅自己可编辑`);
+      },
+    );
+  } finally {
+    const after = new Set(togglingAdminEditIds.value);
+    after.delete(e.id);
+    togglingAdminEditIds.value = after;
+  }
+}
+
 async function removeUser(u) {
   if (removingUserIds.value.has(u.id)) return;
   if (!confirm(`将 ${u.name} 移出群聊？这位用户邀请入群的热心市民也会离开。`)) return;
@@ -1645,18 +1670,34 @@ const capBot = ref(null);
 function openCapabilities(bot) {
   if (!bot?.id || readonly.value) return;
   const full = (group.value?.employees || []).find((item) => item.id === bot.id) || bot;
-  if (!(full.mine || canManageGroup.value)) return;
+  if (!canConfigureBot(full)) return;
   capBot.value = {
     id: full.id,
     name: full.name || "热心市民",
     avatar: full.avatar || "",
     mine: Boolean(full.mine),
     ownerName: full.ownerName || "",
+    allowAdminEdit: full.allowAdminEdit !== false,
   };
 }
 function closeCapabilities() {
   capBot.value = null;
 }
+watch(
+  () => group.value?.employees,
+  (list) => {
+    if (!capBot.value || !Array.isArray(list)) return;
+    const live = list.find((item) => item.id === capBot.value.id);
+    if (!live || !canConfigureBot(live)) {
+      capBot.value = null;
+      return;
+    }
+    const nextAllow = live.allowAdminEdit !== false;
+    if (capBot.value.allowAdminEdit !== nextAllow || capBot.value.name !== live.name) {
+      capBot.value = { ...capBot.value, name: live.name || capBot.value.name, allowAdminEdit: nextAllow };
+    }
+  },
+);
 
 function closeTownTask() {
   townTaskReq++;
@@ -1848,33 +1889,7 @@ onBeforeUnmount(() => {
         </PageHeader>
         <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
         <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
-        <div v-if="capBot" class="town-task-backdrop group-cap-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeCapabilities">
-        <section class="town-task-modal group-cap-modal" role="dialog" aria-modal="true" :aria-label="capBot.name + ' 技能与 MCP 配置'">
-          <header class="town-task-head">
-            <div class="town-task-title">
-              <span class="cap-modal-avatar"><EmployeeAvatar :employee-id="capBot.id" :name="capBot.name" :avatar="capBot.avatar" /></span>
-              <h3>{{ capBot.name }} · 技能 / MCP</h3>
-              <span v-if="!capBot.mine" class="badge">{{ capBot.ownerName ? capBot.ownerName + '的热心市民' : '群管理员协作' }}</span>
-            </div>
-            <div class="town-task-head-actions">
-              <button type="button" class="icon sm" aria-label="关闭技能与 MCP 配置" title="关闭 (Esc)" @click="closeCapabilities">
-                <Icon name="close" :size="15" />
-              </button>
-            </div>
-          </header>
-          <div class="town-task-body group-cap-body">
-            <EmployeeCapabilities
-              :key="groupId + ':' + capBot.id"
-              :api="api"
-              :employee-id="capBot.id"
-              :group-id="groupId"
-              @error="error = $event"
-              @notice="showNotice"
-            />
-          </div>
-        </section>
-      </div>
-    </template>
+      </template>
       <div class="group-body" :class="{ 'town-overlay-host': stageMode === 'town' }">
         <section
           v-if="stageMode === 'classic'"
@@ -2104,7 +2119,17 @@ onBeforeUnmount(() => {
             <ul class="member-list">
               <li v-for="e in group.employees" :key="e.id"><span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
                 <button type="button" class="link member-name truncate" :title="'在群里 @' + e.name + ' 对话'" @click="openGroupMemberChat(e.id)">{{ e.name }}<small>{{ e.mine ? (e.sleeping ? '我的 · 睡眠中' : '我的') : ((e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '')) }}</small></button>
-                <button v-if="(e.mine || canManageGroup) && !readonly" type="button" class="ghost sm member-cap-btn" :aria-label="'配置 ' + e.name + ' 的技能与 MCP'" title="技能 / MCP 配置" @click="openCapabilities(e)"><Icon name="plug" :size="13" /><span>技能/MCP</span></button>
+                <button
+                  v-if="e.mine && !readonly"
+                  type="button"
+                  class="ghost sm member-collab-btn"
+                  :class="{ active: e.allowAdminEdit !== false }"
+                  :disabled="togglingAdminEditIds.has(e.id)"
+                  :aria-pressed="e.allowAdminEdit !== false"
+                  :title="e.allowAdminEdit !== false ? '当前允许群主/管理员编辑此热心市民的工作原则、技能与 MCP，点击改为仅自己可编辑' : '当前仅自己可编辑，点击开放给群主/管理员编辑工作原则、技能与 MCP'"
+                  @click="toggleEmployeeAdminEdit(e)"
+                ><Icon :name="e.allowAdminEdit !== false ? 'edit' : 'lock'" :size="12" /><span>{{ e.allowAdminEdit !== false ? '协作可改' : '仅我可改' }}</span></button>
+                <button v-if="canConfigureBot(e)" type="button" class="ghost sm member-cap-btn" :aria-label="'配置 ' + e.name + ' 的工作原则、技能与 MCP'" title="工作原则 / 技能 / MCP 配置" @click="openCapabilities(e)"><Icon name="settings" :size="13" /><span>配置</span></button>
                 <button v-if="(e.mine || canManageGroup) && !readonly" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
             </ul>
             <div v-if="!readonly" class="invite-box">
@@ -2195,15 +2220,28 @@ onBeforeUnmount(() => {
         </section>
       </div>
       <div v-if="capBot" class="town-task-backdrop group-cap-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeCapabilities">
-        <section class="town-task-modal group-cap-modal" role="dialog" aria-modal="true" :aria-label="capBot.name + ' 技能与 MCP 配置'">
+        <section class="town-task-modal group-cap-modal" role="dialog" aria-modal="true" :aria-label="capBot.name + ' 工作原则、技能与 MCP 配置'">
           <header class="town-task-head">
             <div class="town-task-title">
               <span class="cap-modal-avatar"><EmployeeAvatar :employee-id="capBot.id" :name="capBot.name" :avatar="capBot.avatar" /></span>
-              <h3>{{ capBot.name }} · 技能 / MCP</h3>
+              <h3>{{ capBot.name }} · 工作原则 / 技能 / MCP</h3>
               <span v-if="!capBot.mine" class="badge">{{ capBot.ownerName ? capBot.ownerName + '的热心市民' : '群管理员协作' }}</span>
             </div>
             <div class="town-task-head-actions">
-              <button type="button" class="icon sm" aria-label="关闭技能与 MCP 配置" title="关闭 (Esc)" @click="closeCapabilities">
+              <button
+                v-if="capBot.mine && !readonly"
+                type="button"
+                class="ghost sm member-collab-btn"
+                :class="{ active: capBot.allowAdminEdit !== false }"
+                :disabled="togglingAdminEditIds.has(capBot.id)"
+                :aria-pressed="capBot.allowAdminEdit !== false"
+                :title="capBot.allowAdminEdit !== false ? '当前允许群主/管理员协作编辑，点击关闭' : '当前仅自己可编辑，点击开放给群主/管理员'"
+                @click="toggleEmployeeAdminEdit(capBot)"
+              >
+                <Icon :name="capBot.allowAdminEdit !== false ? 'edit' : 'lock'" :size="12" />
+                <span>{{ capBot.allowAdminEdit !== false ? '群主/管理员可改' : '仅自己可改' }}</span>
+              </button>
+              <button type="button" class="icon sm" aria-label="关闭配置" title="关闭 (Esc)" @click="closeCapabilities">
                 <Icon name="close" :size="15" />
               </button>
             </div>
@@ -2350,6 +2388,8 @@ onBeforeUnmount(() => {
 .member-admin-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
 .member-admin-btn.active { color: var(--accent-text); background: var(--accent-soft); }
 .member-cap-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
+.member-collab-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; color: var(--muted); }
+.member-collab-btn.active { color: var(--accent-text); background: var(--accent-soft); }
 .group-cap-backdrop { z-index: 68; }
 .group-cap-modal { width: min(960px, 100%); }
 .group-cap-body { padding: 0; }

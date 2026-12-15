@@ -1595,7 +1595,7 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "groups") {
       if (path[2] === "tasks" && path[5] === "credential") setHeader(event, "Cache-Control", "no-store");
-      if (path[2] === "employees" && ["capabilities", "skills", "mcp"].includes(path[4])) setHeader(event, "Cache-Control", "no-store");
+      if (path[2] === "employees" && ["capabilities", "skills", "mcp", "principles"].includes(path[4])) setHeader(event, "Cache-Control", "no-store");
       return await groupRoute(path, method, a, who, getRequestURL(event).searchParams, publicOrigin(event));
     }
     if (path[0] === "runtime") {
@@ -2589,6 +2589,18 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (path[2] === "employees") {
     if (path.length === 3 && method === "POST") { await groups.addEmployee(user, id, a.employeeId); return { ok: true }; }
     if (path.length === 5 && path[4] === "delete" && method === "POST") return await groups.removeEmployee(user, id, path[3]);
+    if (path.length === 5 && path[4] === "admin-edit" && method === "POST") {
+      return await groups.setEmployeeAdminEdit(user, id, decodeURIComponent(path[3]), a.allowAdminEdit);
+    }
+    if (path.length === 5 && path[4] === "principles") {
+      const employeeId = decodeURIComponent(path[3]);
+      if (method === "GET") {
+        const access = await groups.employeeCapabilitiesAccess(user, id, employeeId);
+        check(access.canEdit, 403, access.deniedMessage);
+        return { canEdit: access.canEdit, instruction: access.profile.instruction || "" };
+      }
+      if (method === "POST") return await groups.updateEmployeePrinciples(user, id, employeeId, a.instruction);
+    }
     if (path.length >= 5 && ["capabilities", "skills", "mcp"].includes(path[4])) {
       const employeeId = decodeURIComponent(path[3]);
       const access = await groups.employeeCapabilitiesAccess(user, id, employeeId);
@@ -2597,7 +2609,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
         origin,
         oauth: engine.mcpOAuth,
         onMcpChanged: (empId) => engine.invalidateEmployeeMcp(empId),
-        groupAccess: { canEdit: access.canEdit },
+        groupAccess: { canEdit: access.canEdit, deniedMessage: access.deniedMessage },
       });
       if (!access.isOwner && method === "POST") {
         const actionLabel =

@@ -309,7 +309,9 @@ test("group-scoped capabilities allow only creator, group admins, and bot owner 
 
     const callAsGroup = async (user: { id: string; role: string }, method: string, subPath: string[], body: Record<string, any> = {}) => {
       const access = await engine.groups.employeeCapabilitiesAccess(user, group.id, a.employeeId);
-      return await employeeCapabilities(access.employee, user, method, subPath, body, { groupAccess: { canEdit: access.canEdit } });
+      return await employeeCapabilities(access.employee, user, method, subPath, body, {
+        groupAccess: { canEdit: access.canEdit, deniedMessage: access.deniedMessage },
+      });
     };
 
     // Creator, group admin, and bot owner all get canEdit=true; secrets remain masked on read.
@@ -359,5 +361,61 @@ test("group-scoped capabilities allow only creator, group admins, and bot owner 
     await engine.groups.notifyCapabilityChange(group.id, gAdmin.id, "A", "更新了");
     const msgs = await store.messages((await engine.groups.get(group.id))!.session);
     assert(msgs.some((m) => m.notice && /gadmin 更新了热心市民「A」的技能 \/ MCP 配置/.test(String(m.text))));
+
+    // Group-scoped 工作原则 (employee.instruction): creator, group admin, and owner can read & update; member/viewer/outsider blocked.
+    await engine.groups.updateEmployeePrinciples(creator, group.id, a.employeeId, "  由群主更新的工作原则  ");
+    assert.equal((await a.profile()).instruction, "由群主更新的工作原则");
+    const capAfterCreator: any = await callAsGroup(gAdmin, "GET", ["capabilities"]);
+    assert.equal(capAfterCreator.instruction, "由群主更新的工作原则");
+
+    await engine.groups.updateEmployeePrinciples(gAdmin, group.id, a.employeeId, "群管理员迭代后的原则");
+    assert.equal((await a.profile()).instruction, "群管理员迭代后的原则");
+    await engine.groups.updateEmployeePrinciples(alice, group.id, a.employeeId, "归属用户微调原则");
+    assert.equal((await a.profile()).instruction, "归属用户微调原则");
+
+    const memberCap: any = await callAsGroup(member, "GET", ["capabilities"]);
+    assert.equal(memberCap.instruction, undefined, "regular group members cannot read private principles via capabilities");
+    for (const restricted of [member, gViewer]) {
+      await assert.rejects(engine.groups.updateEmployeePrinciples(restricted, group.id, a.employeeId, "越权修改"), denied);
+    }
+    await assert.rejects(engine.groups.updateEmployeePrinciples(bob, group.id, a.employeeId, "群外修改"), /群聊不存在/);
+    await assert.rejects(engine.groups.updateEmployeePrinciples(creator, group.id, b.employeeId, "非群内bot"), { statusCode: 404 });
+    await assert.rejects(engine.groups.updateEmployeePrinciples(creator, group.id, a.employeeId, "长".repeat(8001)), { statusCode: 400 });
+
+    const msgsAfterPrinciples = await store.messages((await engine.groups.get(group.id))!.session);
+    assert(msgsAfterPrinciples.some((m) => m.notice && /creator 更新了热心市民「A」的工作原则/.test(String(m.text))));
+    assert(msgsAfterPrinciples.some((m) => m.notice && /gadmin 更新了热心市民「A」的工作原则/.test(String(m.text))));
+    assert(!msgsAfterPrinciples.some((m) => m.notice && /alice 更新了热心市民「A」的工作原则/.test(String(m.text))), "owner edits do not emit redundant group audit notice");
+
+    // Per-bot allowAdminEdit toggle: strictly bot owner only; turning it off blocks creator & group admins while owner keeps editing.
+    for (const nonOwner of [creator, gAdmin, member]) {
+      await assert.rejects(engine.groups.setEmployeeAdminEdit(nonOwner, group.id, a.employeeId, false), denied);
+    }
+    const lockedView = await engine.groups.setEmployeeAdminEdit(alice, group.id, a.employeeId, false);
+    assert.equal(lockedView.employees[0].allowAdminEdit, false);
+    assert.equal(lockedView.employees[0].canConfigure, true, "owner still canConfigure when locked");
+    const creatorLockedView = await engine.groups.view((await engine.groups.get(group.id))!, creator);
+    assert.equal(creatorLockedView.employees[0].allowAdminEdit, false);
+    assert.equal(creatorLockedView.employees[0].canConfigure, false, "creator cannot configure when owner disabled collab edit");
+
+    for (const mgr of [creator, gAdmin]) {
+      const capRes: any = await callAsGroup(mgr, "GET", ["capabilities"]);
+      assert.equal(capRes.canEdit, false);
+      assert.equal(capRes.instruction, undefined);
+      await assert.rejects(callAsGroup(mgr, "POST", ["mcp"], { mcp: {} }), /归属用户已关闭群协作编辑权限/);
+      await assert.rejects(engine.groups.updateEmployeePrinciples(mgr, group.id, a.employeeId, "被锁后尝试改"), /归属用户已关闭群协作编辑权限/);
+    }
+    // Owner can still edit principles and MCP while locked.
+    await engine.groups.updateEmployeePrinciples(alice, group.id, a.employeeId, "锁定期间仅归属用户可改");
+    assert.equal((await a.profile()).instruction, "锁定期间仅归属用户可改");
+
+    // Re-enabling restores creator & group admin editing.
+    const reopenedView = await engine.groups.setEmployeeAdminEdit(alice, group.id, a.employeeId, true);
+    assert.equal(reopenedView.employees[0].allowAdminEdit, true);
+    await engine.groups.updateEmployeePrinciples(gAdmin, group.id, a.employeeId, "重新开放后管理员可改");
+    assert.equal((await a.profile()).instruction, "重新开放后管理员可改");
+    const msgsAfterToggle = await store.messages((await engine.groups.get(group.id))!.session);
+    assert(msgsAfterToggle.some((m) => m.notice && /alice 已关闭热心市民「A」的群主\/管理员协作编辑权限/.test(String(m.text))));
+    assert(msgsAfterToggle.some((m) => m.notice && /alice 已开放热心市民「A」给群主\/管理员协作编辑/.test(String(m.text))));
   } finally { await engine.close(); await store.close(); }
 });

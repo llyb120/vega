@@ -1,5 +1,5 @@
 <script setup vapor>
-import { nextTick, onMounted, onBeforeUnmount, ref } from "vue";
+import { computed, nextTick, onMounted, onBeforeUnmount, ref } from "vue";
 import { buildMcpConfig, extractMcpEntries } from "../../shared/mcp-config";
 import Icon from "./Icon.vue";
 const props = defineProps({ api: Function, employeeId: String, groupId: String });
@@ -13,6 +13,8 @@ const MCP_TEMPLATES = {
 let mcpSeq = 0;
 const blankMcp = (name = "", json = "", savedName = "", oauth = null) => ({ id: ++mcpSeq, name, json, savedName, savedJson: savedName ? json : "", oauth });
 const canEdit = ref(false), skills = ref([]), servers = ref([]), mcpItems = ref([blankMcp()]), busy = ref(false), testingAll = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
+const instruction = ref(""), savedInstruction = ref(""), savingInstruction = ref(false);
+const instructionDirty = computed(() => instruction.value.trim() !== savedInstruction.value.trim());
 const mcpStates = ref({});
 const OAUTH_POLL_INTERVAL_MS = 1500;
 const OAUTH_POLL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -35,14 +37,37 @@ async function run(fn) {
   catch (e) { if (!disposed) emit("error", e.message); }
   finally { busy.value = false; }
 }
-async function refreshSkills() {
+async function refreshSkills(syncPrinciples = false) {
   const value = await props.api(base + "/capabilities");
   if (disposed) return;
   canEdit.value = value.canEdit;
   skills.value = value.skills;
   servers.value = value.mcp;
-  if (!value.canEdit) { mcpItems.value = []; detail.value = null; }
+  if (props.groupId && typeof value.instruction === "string" && (syncPrinciples || !instructionDirty.value)) {
+    instruction.value = value.instruction;
+    savedInstruction.value = value.instruction;
+  }
+  if (!value.canEdit) { mcpItems.value = []; detail.value = null; instruction.value = ""; savedInstruction.value = ""; }
   return value;
+}
+async function saveInstruction() {
+  if (!props.groupId || !canEdit.value || savingInstruction.value) return;
+  savingInstruction.value = true;
+  try {
+    const res = await props.api(base + "/principles", "POST", { instruction: instruction.value });
+    if (disposed) return;
+    const next = typeof res?.instruction === "string" ? res.instruction : instruction.value.trim();
+    instruction.value = next;
+    savedInstruction.value = next;
+    emit("notice", "这位热心市民的工作原则已保存");
+  } catch (e) {
+    if (!disposed) emit("error", e.message);
+  } finally {
+    savingInstruction.value = false;
+  }
+}
+function resetInstruction() {
+  instruction.value = savedInstruction.value;
 }
 async function importSkill() {
   const file = upload.value?.files?.[0];
@@ -428,7 +453,7 @@ onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("keydown", onWindowKeydown);
   void run(async () => {
-    const value = await refreshSkills();
+    const value = await refreshSkills(true);
     if (value?.canEdit) loadMcp(value.mcp);
   });
 });
@@ -443,6 +468,27 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="page-scroll capabilities">
+    <section v-if="groupId && canEdit" class="card principles-card">
+      <div class="card-head row">
+        <div>
+          <h3>工作原则 <span v-if="instructionDirty" class="dirty-badge">未保存</span></h3>
+          <p class="hint">专属工作原则仅适用于这位热心市民，会补充在其归属用户的公共工作原则之后。保存后，续做、重新派发、新任务及群旁白分工均使用最新原则。</p>
+        </div>
+        <div class="card-head-actions">
+          <button v-if="instructionDirty" type="button" class="sm ghost" :disabled="savingInstruction" @click="resetInstruction">还原</button>
+          <button type="button" class="primary sm" :disabled="busy || savingInstruction || !instructionDirty" @click="saveInstruction">{{ savingInstruction ? "保存中…" : "保存原则" }}</button>
+        </div>
+      </div>
+      <textarea
+        v-model="instruction"
+        rows="7"
+        maxlength="8000"
+        aria-label="热心市民私有工作原则"
+        :disabled="busy || savingInstruction"
+        placeholder="例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"
+      ></textarea>
+      <div class="principles-foot"><span class="hint">{{ instruction.length }} / 8000</span></div>
+    </section>
     <section class="card">
       <div class="card-head"><h3>技能</h3><p v-if="canEdit" class="hint">上传 ZIP 技能包；勾选覆盖可更新这位热心市民的同名技能。</p></div>
       <div v-if="canEdit" class="upload-row">
@@ -508,6 +554,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .capabilities { display: grid; align-content: start; gap: 16px; }
 .capabilities > * { width: 100%; max-width: 1000px; }
+.principles-card textarea { width: 100%; min-width: 0; }
+.principles-foot { display: flex; justify-content: flex-end; margin-top: 6px; }
+.dirty-badge { display: inline-flex; align-items: center; margin-left: 6px; padding: 1px 6px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); font-size: 11px; font-weight: 500; vertical-align: middle; }
 .card-head { display: grid; gap: 4px; margin-bottom: 12px; }
 .card-head.row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .card-head.row > button, .card-head-actions { flex: none; display: flex; align-items: center; gap: 8px; }

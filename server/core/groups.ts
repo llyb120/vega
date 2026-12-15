@@ -31,7 +31,7 @@ export type Group = {
   admins?: string[];
   /** Users in the group, in join order (the creator first). */
   users: string[];
-  employees: { id: string; ownerId: string }[];
+  employees: { id: string; ownerId: string; allowAdminEdit?: boolean }[];
   /** The group's own message session. */
   session: string;
   /** Each employee's session inside this group (its working context; separate from its private chat). */
@@ -158,21 +158,29 @@ export class Groups {
     const weathers = opts?.includeMoodWeather === false
       ? new Map<string, string>()
       : await employeeMoodWeathers(this.store, memberEmployees, viewer.id).catch(() => new Map<string, string>());
-    const employees = memberEmployees.map(({ id, name, avatar, ownerId, sleeping }) => ({
-      id,
-      name,
-      avatar,
-      ownerId,
-      ownerName: names.get(ownerId!) || "",
-      mine: ownerId === viewer.id,
-      sleeping: Boolean(sleeping),
-      ...(weathers.has(id) ? { moodWeather: weathers.get(id) } : {}),
-    }));
     const adminIds = this.adminIds(group);
     const isCreator = group.creatorId === viewer.id;
     const isAdmin = adminIds.includes(viewer.id);
+    const canManage = isCreator || isAdmin;
+    const allowEditById = new Map(group.employees.map((e) => [e.id, e.allowAdminEdit !== false]));
+    const employees = memberEmployees.map(({ id, name, avatar, ownerId, sleeping }) => {
+      const mine = ownerId === viewer.id;
+      const allowAdminEdit = allowEditById.get(id) !== false;
+      return {
+        id,
+        name,
+        avatar,
+        ownerId,
+        ownerName: names.get(ownerId!) || "",
+        mine,
+        allowAdminEdit,
+        canConfigure: viewer.role !== "viewer" && (mine || (canManage && allowAdminEdit)),
+        sleeping: Boolean(sleeping),
+        ...(weathers.has(id) ? { moodWeather: weathers.get(id) } : {}),
+      };
+    });
     return {
-      id: group.id, name: group.name, bulletin: group.bulletin, creatorId: group.creatorId, adminIds, isCreator, isAdmin, canManage: isCreator || isAdmin,
+      id: group.id, name: group.name, bulletin: group.bulletin, creatorId: group.creatorId, adminIds, isCreator, isAdmin, canManage,
       users: people.filter((p) => p.kind === "user").map(({ id, name, avatar }) => ({ id, name, avatar })),
       employees,
       running: group.employees.filter((e) => group.memberSessions[e.id] && this.engine.active.has(group.memberSessions[e.id])).map((e) => e.id),
@@ -215,16 +223,24 @@ export class Groups {
         return u ? [{ id: u.id, name: u.name, avatar: u.avatar }] : [];
       });
       const names = new Map(users.map((u) => [u.id, u.name]));
+      const adminIds = this.adminIds(g);
+      const isCreator = g.creatorId === viewer.id;
+      const isAdmin = adminIds.includes(viewer.id);
+      const canManage = isCreator || isAdmin;
       const employees = g.employees.flatMap((entry) => {
         const p = profileById.get(entry.id);
         if (!p) return [];
+        const mine = entry.ownerId === viewer.id;
+        const allowAdminEdit = entry.allowAdminEdit !== false;
         return [{
           id: p.id,
           name: p.name,
           avatar: p.avatar || "",
           ownerId: entry.ownerId,
           ownerName: names.get(entry.ownerId) || usersById.get(entry.ownerId)?.name || "",
-          mine: entry.ownerId === viewer.id,
+          mine,
+          allowAdminEdit,
+          canConfigure: viewer.role !== "viewer" && (mine || (canManage && allowAdminEdit)),
           sleeping: Boolean(p.sleeping),
         }];
       });
@@ -238,11 +254,8 @@ export class Groups {
       const lastViewedAt = unread
         ? await this.store.lastViewedAt(viewer.id, g.session, lastAt, unread, readSeq)
         : lastAt;
-      const adminIds = this.adminIds(g);
-      const isCreator = g.creatorId === viewer.id;
-      const isAdmin = adminIds.includes(viewer.id);
       return {
-        id: g.id, name: g.name, bulletin: g.bulletin, creatorId: g.creatorId, adminIds, isCreator, isAdmin, canManage: isCreator || isAdmin,
+        id: g.id, name: g.name, bulletin: g.bulletin, creatorId: g.creatorId, adminIds, isCreator, isAdmin, canManage,
         users,
         employees,
         running: g.employees.filter((e) => g.memberSessions[e.id] && this.engine.active.has(g.memberSessions[e.id])).map((e) => e.id),
@@ -431,20 +444,72 @@ export class Groups {
     if (group.memberSessions[employeeId]) this.engine.cancel(group.memberSessions[employeeId]);
     return { ok: true };
   }
-  /** Access to a group bot's Skill / MCP settings: group creator, group admins, or the bot's owner (non-viewer) may edit. */
+  /** Access to a group bot's Skill / MCP / principles settings: bot owner, or group creator/admins when owner allows it (non-viewer). */
   async employeeCapabilitiesAccess(viewer: Viewer, groupId: string, employeeId: string) {
     const group = await this.mine(viewer, groupId);
-    check(group.employees.some((e) => e.id === employeeId), 404, "这位热心市民不在群中");
+    const entry = group.employees.find((e) => e.id === employeeId);
+    check(entry, 404, "这位热心市民不在群中");
     const employee = await this.employee(employeeId);
     check(employee, 404, "这位热心市民不在群中");
     const profile = await employee.profile();
     const isOwner = profile.ownerId === viewer.id;
-    const canEdit = viewer.role !== "viewer" && (isOwner || this.canManage(group, viewer.id));
-    return { group, employee, profile, isOwner, canEdit };
+    const isManager = this.canManage(group, viewer.id);
+    const allowAdminEdit = entry.allowAdminEdit !== false;
+    const canEdit = viewer.role !== "viewer" && (isOwner || (isManager && allowAdminEdit));
+    const deniedMessage =
+      viewer.role !== "viewer" && isManager && !allowAdminEdit
+        ? "该热心市民的归属用户已关闭群协作编辑权限"
+        : "只有群主、群管理员或这位热心市民的归属用户可以查看或修改配置";
+    return { group, employee, profile, isOwner, isManager, allowAdminEdit, canEdit, deniedMessage };
   }
-  async notifyCapabilityChange(groupId: string, actorId: string, employeeName: string, actionLabel: string) {
+  /** Bot owner toggles whether group creator/admins may edit this bot's work principles, skills, and MCP in this group. */
+  async setEmployeeAdminEdit(viewer: Viewer, groupId: string, employeeId: string, allow: unknown) {
+    await this.mine(viewer, groupId);
+    assert(typeof allow === "boolean", "allowAdminEdit 参数必须为布尔值");
+    let changed = false;
+    await this.change(groupId, async (group) => {
+      const entry = group.employees.find((e) => e.id === employeeId);
+      check(entry, 404, "这位热心市民不在群中");
+      check(entry.ownerId === viewer.id, 403, "只有这位热心市民的归属用户可以设置协作编辑权限");
+      const prev = entry.allowAdminEdit !== false;
+      entry.allowAdminEdit = allow;
+      changed = prev !== allow;
+    });
+    if (changed) {
+      const [rows, emp] = await Promise.all([this.userRows([viewer.id]), this.employee(employeeId)]);
+      const actorName = rows.get(viewer.id)?.name || "归属用户";
+      const empName = (await emp?.profile().catch(() => undefined))?.name || "热心市民";
+      await this.notice(
+        groupId,
+        allow
+          ? `${actorName} 已开放热心市民「${empName}」给群主/管理员协作编辑（工作原则、技能与 MCP）`
+          : `${actorName} 已关闭热心市民「${empName}」的群主/管理员协作编辑权限`,
+      );
+    }
+    return await this.view((await this.get(groupId))!, viewer);
+  }
+  async notifyCapabilityChange(groupId: string, actorId: string, employeeName: string, actionLabel: string, subject = "技能 / MCP 配置") {
     const actorName = (await this.userRows([actorId])).get(actorId)?.name || "管理员";
-    await this.notice(groupId, `${actorName} ${actionLabel}热心市民「${employeeName}」的技能 / MCP 配置`);
+    await this.notice(groupId, `${actorName} ${actionLabel}热心市民「${employeeName}」的${subject}`);
+  }
+  /** Update a group bot's private 工作原则 (instruction): bot owner, or creator/admins when owner allows it (non-viewer). */
+  async updateEmployeePrinciples(viewer: Viewer, groupId: string, employeeId: string, instruction: unknown) {
+    const access = await this.employeeCapabilitiesAccess(viewer, groupId, employeeId);
+    check(access.canEdit, 403, access.deniedMessage);
+    check(typeof instruction === "string" && instruction.length <= 8000, 400, "工作原则须为不超过 8000 字的文本");
+    const actorName = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
+    await access.employee.control(
+      { action: "settings", instruction },
+      { token: "", name: actorName },
+      false,
+      undefined,
+      { source: "ui_control", actorId: viewer.id, actorName },
+    );
+    const trimmed = instruction.trim();
+    if (!access.isOwner && trimmed !== (access.profile.instruction || "").trim()) {
+      await this.notifyCapabilityChange(groupId, viewer.id, access.profile.name, "更新了", "工作原则").catch(() => {});
+    }
+    return { ok: true, instruction: trimmed };
   }
   /** Creator or group admin: delete the group, its conversation and every member's session in it. */
   async remove(viewer: Viewer, groupId: string) {
