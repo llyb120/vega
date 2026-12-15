@@ -2408,6 +2408,14 @@ function openAssistSettings(sub) {
   view.value = "settings";
   setPageTab(sub);
 }
+function onCredentialSubmitted(res) {
+  toast(
+    res?.mode === "existing"
+      ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
+      : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`,
+  );
+  void refreshEmployee(false, { skipList: true });
+}
 function openEmployee(session = "") {
   employeeSession.value = session;
   view.value = "employee";
@@ -3050,12 +3058,13 @@ const unread = useUnread(
                 :remember="employee.canManage ? saveMemory : undefined"
                 @task="openChatTaskTopic"
                 @exit-topic="onWorkPanelSelectTask('')"
-                @open-settings="employeeTab = 'settings'"
+                @open-settings="(sub) => sub ? openAssistSettings(sub) : (employeeTab = 'settings')"
                 @wake="toggleEmployeeSleep(false)"
+                @credential-submitted="onCredentialSubmitted"
               />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
+            <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
           </div>
           <div v-if="employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="view === 'employee' && !employeeSession && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
@@ -3080,6 +3089,7 @@ const unread = useUnread(
               :clients="employee.executionClients || []"
               :handoff="employee.canManage && canExecute ? handoffTask : undefined"
               :can-open-browser="!!employee.canManage"
+              :can-submit-credential="!!employee.canManage && canExecute"
               :save-memory="saveMemory"
               @filter="employeeTaskFilter = $event"
               @select="selectEmployeeTask"
@@ -3090,6 +3100,7 @@ const unread = useUnread(
               @open-settings="openAssistSettings"
               @edit-schedule="editEmployeeSchedule"
               @schedule-changed="onEmployeeScheduleChanged"
+              @credential-submitted="onCredentialSubmitted"
               @changed="refreshEmployee(true, { skipList: true })"
               @load-more-history="loadMoreEmployeeHistory"
             />

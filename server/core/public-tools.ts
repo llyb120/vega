@@ -1,5 +1,11 @@
 import browserTools from "../../shared/browser-tools.json";
-import { ASSIST_KINDS, ASSIST_SETTINGS_ROUTES } from "../../shared/task-assist";
+import {
+  ASSIST_KINDS,
+  ASSIST_SETTINGS_ROUTES,
+  CREDENTIAL_FIELD_TYPES,
+  CREDENTIAL_FORMATS,
+  CREDENTIAL_VAULT_TYPES,
+} from "../../shared/task-assist";
 import type { Tool } from "./provider";
 import type { Obj } from "./util";
 import { omittable } from "./tool-args";
@@ -236,10 +242,10 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         actionId: str("可选：运行时安全拦截（如 git_approval_required）返回的 actionId，用于精确绑定本次待审批的高危操作，1–64 字", { minLength: 1, maxLength: 64 }),
       }, ["request"]));
     out.push(tool("task_ask_user",
-      "遇到必须由用户提供的信息或处理的阻碍时提问并挂起，例如 OTP、扫码或决策。审批用 task_request_approval；等已提交作业或澄清用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就中断等待。可附选项、表单、截图或设置入口。必须单独调用。",
+      "遇到必须由用户提供的信息或处理的阻碍时提问并挂起，例如缺凭据、OTP、扫码或决策。若密码本无适用凭据且需要用户提供账号密码、API 密钥/多字段应用凭据或 SSH 私钥，优先使用 kind=\"credential\" 并填写 credential（按实际所需声明单字段或多字段，系统会弹出专用加密录入框自动存入用户密码本并让你通过 vault_get 取用，切勿让用户在普通回复框粘贴明文密码）。审批用 task_request_approval；等已提交作业或澄清用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就中断等待。可附选项、表单、专用凭据录入、截图或设置入口。必须单独调用。",
       {
         question: str("要对方补充或处理的内容，1–8000 字", { minLength: 1, maxLength: 8000 }),
-        kind: str("可选：协助类型，默认 general", { enum: [...ASSIST_KINDS] }),
+        kind: str("可选：协助类型，默认 general；需要用户录入尚未配置的账号/密钥/SSH 私钥时传 credential", { enum: [...ASSIST_KINDS] }),
         title: str("可选：协助卡片标题，1–80 字", { minLength: 1, maxLength: 80 }),
         hint: str("可选：额外操作提示或时效提醒，1–400 字", { minLength: 1, maxLength: 400 }),
         options: {
@@ -276,6 +282,29 @@ export function employeeTools(ctx: ToolContext): Tool[] {
             options: { type: "array", minItems: 1, maxItems: 20, items: str("下拉选项", { minLength: 1, maxLength: 120 }) },
           }, ["key", "label"]),
         },
+        credential: obj({
+          vaultType: str("凭据类型：login（账号密码）、token（API 密钥/令牌）、ssh_key（SSH 私钥）、general（万能/多字段组合）", { enum: [...CREDENTIAL_VAULT_TYPES] }),
+          name: str("建议存入密码本的凭据名称（不含密钥内容），1–100 字，例如「GitHub PAT」「OA 登录账号」", { minLength: 1, maxLength: 100 }),
+          condition: str("建议的允许使用条件（写明适用系统/域名/用途与登录方式，便于后续 vault_get 自动核验通过），1–500 字", { minLength: 1, maxLength: 500 }),
+          format: str("可选：多字段序列化格式，默认 auto（login 为「字段名：值」，全大写环境变量键为 POSIX KEY=VALUE，单字段 token 为原文）", { enum: [...CREDENTIAL_FORMATS] }),
+          fields: {
+            type: "array",
+            minItems: 1,
+            maxItems: 8,
+            description: "可选：按实际需要动态声明 1–8 个输入字段（省略时按 vaultType 自动提供默认字段，如 login 默认账号+密码；需要额外字段如租户/企业号/AppID+AppSecret/Endpoint 时显式列出）",
+            items: obj({
+              key: str("字段键（CLI 环境变量形态可用大写下划线如 GITHUB_TOKEN），1–60 字", { minLength: 1, maxLength: 60 }),
+              label: str("字段显示名称，1–80 字", { minLength: 1, maxLength: 80 }),
+              type: str("输入控件类型：text（普通文本）、password（掩码密码/密钥）、textarea（多行文本/私钥）、select（下拉）", { enum: [...CREDENTIAL_FIELD_TYPES] }),
+              placeholder: str("输入提示，1–120 字", { minLength: 1, maxLength: 120 }),
+              description: str("字段说明，1–200 字", { minLength: 1, maxLength: 200 }),
+              required: { type: "boolean", description: "是否必填，默认 true" },
+              secret: { type: "boolean", description: "是否敏感字段（密码/密钥等）；省略时按类型与名称自动推断" },
+              defaultValue: str("可选：预填非敏感默认值（如服务器地址、区域、环境），1–500 字", { minLength: 1, maxLength: 500 }),
+              options: { type: "array", minItems: 1, maxItems: 20, items: str("下拉选项", { minLength: 1, maxLength: 120 }) },
+            }, ["key", "label"]),
+          },
+        }, [], "可选：专用加密凭据录入配置（提交后自动加密写入归属用户密码本，不进入聊天记录，随后由热心市民通过 vault_get 取用）"),
         images: {
           type: "array",
           minItems: 1,
@@ -468,6 +497,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         multiSelect: a.multiSelect,
         allowCustom: a.allowCustom,
         fields: a.fields,
+        credential: a.credential,
         images: a.images,
         browser: a.browser,
         quickActions: a.quickActions,

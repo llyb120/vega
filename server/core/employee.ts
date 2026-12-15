@@ -49,14 +49,23 @@ import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 import {
   ASSIST_KINDS,
   ASSIST_SETTINGS_ROUTES,
+  CREDENTIAL_FIELD_TYPES,
+  CREDENTIAL_FORMATS,
+  CREDENTIAL_VAULT_TYPES,
   extractMarkdownImageUrls,
   inferAssistFromText,
   looksLikePartialDeliveryOption,
+  resolveCredentialFields,
   safeExternalUrl,
   type BrowserAssistContext,
+  type CredentialFieldType,
+  type CredentialFormat,
+  type CredentialVaultType,
   type TaskAssist,
   type TaskAssistAction,
   type TaskAssistBrowser,
+  type TaskAssistCredential,
+  type TaskAssistCredentialField,
   type TaskAssistField,
   type TaskAssistImage,
   type TaskAssistKind,
@@ -2249,6 +2258,17 @@ export class Employee {
   async findTask(id: string): Promise<Task | undefined> {
     const row = id ? await this.store.employeeTask(id) : undefined;
     return row?.employee === this.employeeId ? row.task : undefined;
+  }
+  /** Resolve a task (or a schedule template's active waiting child run) for waiting-state actions. */
+  async findWaitingTask(id: string): Promise<Task | undefined> {
+    const task = await this.findTask(id);
+    if (!task) return undefined;
+    if (isScheduleTemplate(task) && task.status !== "waiting") {
+      const s = await this.state({ runs: false });
+      const activeChild = this.activeChildOf(s, task.id);
+      if (activeChild?.status === "waiting") return activeChild;
+    }
+    return task;
   }
   wake(at: number) {
     const root = this.root || this;
@@ -6158,9 +6178,12 @@ export class Employee {
     const raw = rawAssist && typeof rawAssist === "object" && !Array.isArray(rawAssist) ? rawAssist as Obj : undefined;
     const browserCtx = await this.recentBrowserAssistContext(t);
     const inferred = inferAssistFromText(resolvedQuestion, browserCtx);
+    const hasRawCredential = !!(raw?.credential && typeof raw.credential === "object" && !Array.isArray(raw.credential));
     const kind = (typeof raw?.kind === "string" && (ASSIST_KINDS as readonly string[]).includes(raw.kind)
       ? raw.kind
-      : inferred.kind) as TaskAssistKind | undefined;
+      : hasRawCredential
+        ? "credential"
+        : inferred.kind) as TaskAssistKind | undefined;
 
     const cleanStr = (v: unknown, max: number) => {
       if (typeof v !== "string") return undefined;
@@ -6231,6 +6254,64 @@ export class Employee {
       }
     }
 
+    let credential: TaskAssistCredential | undefined;
+    if (kind === "credential" || hasRawCredential) {
+      const rawCred = hasRawCredential ? (raw!.credential as Obj) : {};
+      const vaultType: CredentialVaultType = typeof rawCred.vaultType === "string" && (CREDENTIAL_VAULT_TYPES as readonly string[]).includes(rawCred.vaultType)
+        ? (rawCred.vaultType as CredentialVaultType)
+        : "login";
+      const format: CredentialFormat | undefined = typeof rawCred.format === "string" && (CREDENTIAL_FORMATS as readonly string[]).includes(rawCred.format)
+        ? (rawCred.format as CredentialFormat)
+        : undefined;
+      const credName = cleanStr(rawCred.name, 100);
+      const fallbackCondition = !cleanStr(rawCred.condition, 500) && vaultType === "login" && browserCtx?.url
+        ? cleanStr(`用于 ${browserCtx.title ? `${browserCtx.title}（${browserCtx.url}）` : browserCtx.url} 登录`, 500)
+        : undefined;
+      const credCondition = cleanStr(rawCred.condition, 500) || fallbackCondition;
+      const credFields: TaskAssistCredentialField[] = [];
+      const seenKeys = new Set<string>();
+      if (Array.isArray(rawCred.fields)) {
+        for (const item of rawCred.fields.slice(0, 8)) {
+          if (!item || typeof item !== "object") continue;
+          const key = cleanStr(item.key, 60);
+          const label = cleanStr(item.label, 80);
+          if (!key || !label || seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const type: CredentialFieldType = typeof item.type === "string" && (CREDENTIAL_FIELD_TYPES as readonly string[]).includes(item.type)
+            ? (item.type as CredentialFieldType)
+            : "text";
+          const placeholder = cleanStr(item.placeholder, 120);
+          const description = cleanStr(item.description, 200);
+          const defaultValue = cleanStr(item.defaultValue, 500);
+          const fieldOptions = Array.isArray(item.options)
+            ? item.options.map((v: unknown) => cleanStr(v, 120)).filter((v: string | undefined): v is string => !!v).slice(0, 20)
+            : undefined;
+          credFields.push({
+            key,
+            label,
+            type,
+            ...(placeholder ? { placeholder } : {}),
+            ...(description ? { description } : {}),
+            required: item.required !== false,
+            ...(typeof item.secret === "boolean" ? { secret: item.secret } : {}),
+            ...(defaultValue !== undefined ? { defaultValue } : {}),
+            ...(fieldOptions?.length ? { options: fieldOptions } : {}),
+          });
+        }
+      }
+      const resolvedFields = resolveCredentialFields({
+        vaultType,
+        ...(credFields.length ? { fields: credFields } : {}),
+      });
+      credential = {
+        vaultType,
+        ...(credName ? { name: credName } : {}),
+        ...(credCondition ? { condition: credCondition } : {}),
+        ...(format ? { format } : {}),
+        fields: resolvedFields,
+      };
+    }
+
     const quickActions: TaskAssistAction[] = [];
     if (Array.isArray(raw?.quickActions)) {
       for (const item of raw.quickActions.slice(0, 4)) {
@@ -6266,7 +6347,12 @@ export class Employee {
       }
     }
 
-    const browserAssistNeeded = kind === "qr_login" || kind === "browser_action" || kind === "verification" || !!raw?.browser;
+    const browserAssistNeeded =
+      kind === "qr_login" ||
+      kind === "browser_action" ||
+      kind === "verification" ||
+      (kind === "credential" && credential?.vaultType === "login") ||
+      !!raw?.browser;
     let browser: TaskAssistBrowser | undefined;
     if (browserAssistNeeded) {
       const rawBrowser = raw?.browser && typeof raw.browser === "object" ? raw.browser as Obj : undefined;
@@ -6310,8 +6396,8 @@ export class Employee {
 
     const settingsRoute = (typeof raw?.settingsRoute === "string" && (ASSIST_SETTINGS_ROUTES as readonly string[]).includes(raw.settingsRoute)
       ? raw.settingsRoute
-      : inferred.settingsRoute) as TaskAssistSettingsRoute | undefined;
-    const settingsLabel = cleanStr(raw?.settingsLabel, 80) || (settingsRoute === inferred.settingsRoute ? inferred.settingsLabel : undefined);
+      : kind === "credential" ? undefined : inferred.settingsRoute) as TaskAssistSettingsRoute | undefined;
+    const settingsLabel = cleanStr(raw?.settingsLabel, 80) || (settingsRoute && settingsRoute === inferred.settingsRoute ? inferred.settingsLabel : undefined);
 
     const hasContent =
       (kind && kind !== "general") ||
@@ -6319,6 +6405,7 @@ export class Employee {
       !!hint ||
       options.length > 0 ||
       fields.length > 0 ||
+      !!credential ||
       images.length > 0 ||
       !!browser ||
       quickActions.length > 0 ||
@@ -6334,6 +6421,7 @@ export class Employee {
       ...(typeof raw?.multiSelect === "boolean" ? { multiSelect: raw.multiSelect } : {}),
       ...(typeof raw?.allowCustom === "boolean" ? { allowCustom: raw.allowCustom } : {}),
       ...(fields.length ? { fields } : {}),
+      ...(credential ? { credential } : {}),
       ...(images.length ? { images } : {}),
       ...(browser ? { browser } : {}),
       ...(quickActions.length ? { quickActions } : {}),

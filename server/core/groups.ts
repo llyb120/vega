@@ -672,7 +672,7 @@ export class Groups {
     return viewer.role !== "viewer" && (ownerId === viewer.id ||
       (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
   }
-  private taskView(task: Task, mine: boolean, canControl: boolean): Obj & { canControl: boolean } {
+  private taskView(task: Task, mine: boolean, canControl: boolean, canSubmitCredential = false): Obj & { canControl: boolean; isOwner: boolean; canSubmitCredential: boolean } {
     const shared = [
       "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist",
       "partialDelivery", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
@@ -684,6 +684,8 @@ export class Groups {
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
       requester: task.group!.requester,
       canControl,
+      isOwner: mine,
+      canSubmitCredential,
     };
   }
   private async taskAccess(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
@@ -694,16 +696,23 @@ export class Groups {
     const task = await employee.findTask(taskId);
     check(task?.group?.groupId === group.id, 404, "群任务不存在");
     const ownerId = (await employee.profile()).ownerId;
-    return { employee, task: task!, mine: ownerId === viewer.id, canControl: this.canControlTask(viewer, ownerId, task!) };
+    const mine = ownerId === viewer.id;
+    return { employee, task: task!, mine, canControl: this.canControlTask(viewer, ownerId, task!), canSubmitCredential: mine && viewer.role !== "viewer" };
   }
   async task(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
-    return this.taskView(access.task, access.mine, access.canControl);
+    return this.taskView(access.task, access.mine, access.canControl, access.canSubmitCredential);
   }
   /** Authorize access to a group task's browser tabs: group membership + task in group + employee owner (non-viewer). */
   async taskBrowserAccess(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
     check(await access.employee.manageable(viewer), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
+    return access;
+  }
+  /** Authorize saving credentials to an employee owner's Vault for a group task: strictly bot owner only. */
+  async taskCredentialAccess(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
+    const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    check(access.mine && viewer.role !== "viewer", 403, "群聊中只有该热心市民的归属用户可以录入凭据到密码本");
     return access;
   }
   async controlTask(viewer: Viewer, groupId: string, employeeId: string, taskId: string, input: Obj) {
@@ -744,7 +753,7 @@ export class Groups {
       const keptSet = new Set([...open, ...keptDone]);
       const activeChains = new Set([...keptSet].map((t) => t.chainId).filter(Boolean));
       const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
-      const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)));
+      const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task), mine && viewer.role !== "viewer"));
       return { id: person.id, name: person.name, avatar: person.avatar, mine, tasks, endedHidden: Math.max(0, done.length - selectedDone.length) };
     });
     return { members };
@@ -774,7 +783,7 @@ export class Groups {
       if (task.group?.groupId !== group.id) continue;
       const mine = person.ownerId === viewer.id;
       entries.push({
-        task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)),
+        task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task), mine && viewer.role !== "viewer"),
         memberId: person.id,
         memberName: person.name,
       });

@@ -6,6 +6,7 @@ import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from ".
 import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../../../shared/usage-tasks";
 import type { UsageDimension, UsageQueryFilter, UsageSortKey } from "../../core/store";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
+import { submitTaskCredential } from "../../core/task-credential";
 import { getWorkPrinciples, setWorkPrinciples } from "../../core/work-principles";
 import {
   browserTabs,
@@ -1111,6 +1112,19 @@ export default defineEventHandler(async (event) => {
         check(task, 404, "任务不存在");
         return await taskChromeRoute(who, employee, task!, path[5], method, a);
       }
+      // 专用加密凭据录入：仅热心市民归属用户可将凭据加密存入个人密码本并唤醒等待中的任务（明文绝不写入对话/回答记录）。
+      if (path[2] === "tasks" && path[4] === "credential" && path.length === 5 && method === "POST") {
+        setHeader(event, "Cache-Control", "no-store");
+        check(await canConfigureEmployee(employee, user), 403, "只有热心市民的归属用户可以录入凭据到密码本");
+        return await submitTaskCredential({
+          engine,
+          employee,
+          taskId: decodeURIComponent(String(path[3] || "")),
+          actor: { id: user.id, username: user.username, role: user.role },
+          input: a,
+          echoChatReply: true,
+        });
+      }
       if (path[2] === "handoff" && path.length === 3 && method === "POST") {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以配置接力");
         return await engine.handoffs.configure(employee.employeeId, a);
@@ -1579,7 +1593,10 @@ export default defineEventHandler(async (event) => {
       setHeader(event, "Cache-Control", versioned ? "private, max-age=31536000, immutable" : "private, max-age=86400");
       return send(event, bytes!);
     }
-    if (path[0] === "groups") return await groupRoute(path, method, a, who, getRequestURL(event).searchParams);
+    if (path[0] === "groups") {
+      if (path[2] === "tasks" && path[5] === "credential") setHeader(event, "Cache-Control", "no-store");
+      return await groupRoute(path, method, a, who, getRequestURL(event).searchParams);
+    }
     if (path[0] === "runtime") {
       check(method === "GET" && path.length === 1, 405, "GET required");
       return await engine.clientsView(user.id);
@@ -2596,6 +2613,18 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (path[2] === "tasks" && path[5] === "chrome" && path.length <= 7) {
     const access = await groups.taskBrowserAccess(user, id, path[3], path[4]);
     return await taskChromeRoute(who, access.employee, access.task, path[6], method, a);
+  }
+  if (path[2] === "tasks" && path[5] === "credential" && path.length === 6 && method === "POST") {
+    const access = await groups.taskCredentialAccess(user, id, path[3], path[4]);
+    return await submitTaskCredential({
+      engine,
+      employee: access.employee,
+      taskId: access.task.id,
+      actor: { id: user.id, username: user.username, role: user.role },
+      input: a,
+      echoChatReply: false,
+      groupMode: true,
+    });
   }
   if (path[2] === "cancel" && method === "POST") return await groups.cancel(user, id, String(a.employeeId || ""));
   throw createError({ statusCode: 404, statusMessage: "Group route not found" });

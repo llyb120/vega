@@ -36,8 +36,8 @@ import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
 import { deliveryView, parseTaskResultSections, taskExportMarkdown } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
-const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
-const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed"]);
+const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
+const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted"]);
 const busy = ref(false), activeAction = ref(""), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
 let settleNoticeTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
@@ -691,12 +691,17 @@ async function runScheduleAction(action) {
       v-if="task.status === 'waiting'"
       :task="task"
       :archive-base="archiveBase"
+      :api="api"
+      :employee-id="employeeId"
+      :group-id="groupId"
       :readonly="readonly"
       :busy="busy"
       :can-open-browser="canOpenBrowser"
+      :can-submit-credential="canSubmitCredential"
       @submit="submitAnswer"
       @open-browser="openTaskBrowser"
       @open-settings="emit('open-settings', $event)"
+      @credential-submitted="emit('credential-submitted', $event)"
     ><MessageText :text="task.waiting" :archive-base="archiveBase" /></TaskAssistCard>
 
     <section v-if="task.result || artifacts.count" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">

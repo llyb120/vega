@@ -39,9 +39,10 @@ const props = defineProps({
   saveMemory: Function,
   overlay: Boolean,
   canOpenBrowser: Boolean,
+  canSubmitCredential: Boolean,
   focus: { type: String, default: "" },
 });
-const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "select"]);
+const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted", "select"]);
 const panelEl = ref(null);
 const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), fetchedSelected = ref(null), loadingSelected = ref(false), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
 let fetchSelectedSeq = 0;
@@ -170,6 +171,12 @@ function showAllTasks() {
 function onDetailScheduleChanged(payload) {
   if (payload?.action === "delete" && selectedId.value === payload.taskId) exitDetail();
   emit("schedule-changed", payload);
+}
+function onCredentialSubmitted(res) {
+  if (selectedId.value && !fullAllTasks.value.some((t) => t.id === selectedId.value)) {
+    void refreshSelectedTask(selectedId.value);
+  }
+  emit("credential-submitted", res);
 }
 async function run(task, action, replyText) {
   if (busy.value) return;
@@ -306,6 +313,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
         :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined"
         :save-memory="saveMemory"
         :can-open-browser="canOpenBrowser"
+        :can-submit-credential="canSubmitCredential"
         @inspect="emit('inspect', $event)"
         @select-task="selectTask"
         @quote-task="emit('quote-task', $event)"
@@ -313,6 +321,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
         @open-settings="emit('open-settings', $event)"
         @edit-schedule="emit('edit-schedule', $event)"
         @schedule-changed="onDetailScheduleChanged"
+        @credential-submitted="onCredentialSubmitted"
       />
     </div>
     <div v-else class="panel-scroll">
@@ -351,6 +360,10 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
               <button v-for="(actItem, idx) in defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
             </div>
             <div v-if="!readonly && group.task.status === 'approval' && !group.task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(group.task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'reject')">驳回</button></div>
+            <div v-else-if="group.task.status === 'waiting' && group.task.waitingAssist?.kind === 'credential'" class="assist-panel-links">
+              <button v-if="canSubmitCredential && !readonly" type="button" class="primary sm" :disabled="!!busy" @click="selectTask(group.task.id)"><Icon name="lock" :size="13" />加密录入凭据并继续</button>
+              <span v-else class="hint">需由归属用户录入凭据</span>
+            </div>
             <form v-else-if="!readonly && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务（Ctrl+Enter 提交）" @keydown="onAnswerKeydown($event, group.task)"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>
           </article>
           <button v-else-if="group.kind === 'single'" type="button" class="task-row" :class="[taskTone(group.task.status), { ended: isEnded(group.task.status) }]" :data-task-id="group.task.id" :title="group.task.text" @click="selectTask(group.task.id)">

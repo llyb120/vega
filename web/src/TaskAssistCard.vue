@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
+import CredentialAssistForm from "./CredentialAssistForm.vue";
 import { openImageLightbox } from "./image-lightbox.js";
 import {
   defaultAssistHint,
@@ -15,12 +16,16 @@ import {
 const props = defineProps({
   task: Object,
   archiveBase: String,
+  api: Function,
+  employeeId: String,
+  groupId: String,
   readonly: Boolean,
   busy: Boolean,
   canOpenBrowser: Boolean,
+  canSubmitCredential: Boolean,
 });
 
-const emit = defineEmits(["submit", "open-browser", "open-settings"]);
+const emit = defineEmits(["submit", "open-browser", "open-settings", "credential-submitted"]);
 
 const selectedOptions = ref([]);
 const fieldValues = ref({});
@@ -28,6 +33,7 @@ const verificationCode = ref("");
 const customText = ref("");
 const validationError = ref("");
 const copiedUrl = ref(false);
+const inlineCredentialOpen = ref(false);
 let copyTimer = 0;
 
 const assist = computed(() => props.task?.waitingAssist || null);
@@ -54,10 +60,17 @@ const headerIcon = computed(() => {
     case "qr_login": return "qrcode";
     case "browser_action": return "globe";
     case "verification": return "key";
+    case "credential": return "lock";
     case "settings": return "settings";
     default: return "alert";
   }
 });
+
+const isCredentialKind = computed(() => kind.value === "credential");
+const canUseCredentialForm = computed(() => Boolean(props.canSubmitCredential && !props.readonly && props.api && props.employeeId));
+const canExpandVaultInline = computed(() =>
+  !isCredentialKind.value && assist.value?.settingsRoute === "vault" && canUseCredentialForm.value,
+);
 
 const needsDetail = computed(() =>
   selectedOptions.value.some((idx) => options.value[idx]?.needsDetail),
@@ -89,6 +102,7 @@ function resetState() {
   customText.value = "";
   validationError.value = "";
   copiedUrl.value = false;
+  inlineCredentialOpen.value = false;
 }
 
 const assistFingerprint = computed(() =>
@@ -211,6 +225,7 @@ onBeforeUnmount(() => {
     <header class="assist-head">
       <h3><Icon :name="headerIcon" :size="16" /><span>{{ title }}</span></h3>
       <div class="assist-badges">
+        <span v-if="isCredentialKind" class="badge ok">加密存密码本</span>
         <span v-if="options.length" class="badge">{{ assist?.multiSelect ? '可多选' : '单选' }}</span>
         <span v-if="kind === 'qr_login' || images.some((i) => i.volatile)" class="badge warn-pill">有时效</span>
         <span v-if="browser" class="badge">关联网页</span>
@@ -271,7 +286,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="(settingsAction && !readonly) || externalLink" class="assist-link-row">
+      <div v-if="(settingsAction && !readonly) || canExpandVaultInline || externalLink" class="assist-link-row">
+        <button v-if="canExpandVaultInline" type="button" class="primary sm" :disabled="busy" @click="inlineCredentialOpen = !inlineCredentialOpen">
+          <Icon name="lock" :size="14" />{{ inlineCredentialOpen ? '收起安全录入框' : '直接在此加密录入凭据' }}
+        </button>
         <button v-if="settingsAction && !readonly" type="button" class="sm" :disabled="busy" @click="emit('open-settings', settingsAction.route)">
           <Icon name="settings" :size="14" />{{ settingsAction.label }}
         </button>
@@ -281,7 +299,19 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <template v-if="!readonly">
+    <CredentialAssistForm
+      v-if="isCredentialKind || (canExpandVaultInline && inlineCredentialOpen)"
+      :api="api"
+      :task="task"
+      :employee-id="employeeId"
+      :group-id="groupId"
+      :can-submit="canUseCredentialForm"
+      :busy="busy"
+      @submitted="emit('credential-submitted', $event)"
+      @open-settings="emit('open-settings', $event)"
+    />
+
+    <template v-if="!readonly && (!isCredentialKind || canUseCredentialForm)">
       <div v-if="options.length" class="assist-options" :role="assist?.multiSelect ? 'group' : 'radiogroup'" aria-label="可选方案">
         <button
           v-for="(opt, idx) in options"
@@ -406,8 +436,8 @@ onBeforeUnmount(() => {
         </div>
       </form>
 
-      <details v-else-if="isQuickOnly || isVerificationOnly" class="assist-manual-fold">
-        <summary>手动输入回复内容</summary>
+      <details v-else-if="isCredentialKind || isQuickOnly || isVerificationOnly" class="assist-manual-fold">
+        <summary>{{ isCredentialKind ? '改用文字回复（请勿在此输入密码或密钥）' : '手动输入回复内容' }}</summary>
         <form class="assist-manual-form" @submit.prevent="submitManual">
           <textarea
             :id="'answer-' + task.id"
@@ -415,7 +445,7 @@ onBeforeUnmount(() => {
             rows="2"
             maxlength="8000"
             :disabled="busy"
-            placeholder="如果快捷操作不适用，可在此输入具体情况（Ctrl+Enter 提交）…"
+            :placeholder="isCredentialKind ? '仅用于说明跳过、取消或改用其他方案（凭据请使用上方加密录入框）…' : '如果快捷操作不适用，可在此输入具体情况（Ctrl+Enter 提交）…'"
             @keydown="onTextareaKeydown($event, submitManual)"
           ></textarea>
           <p v-if="validationError" class="error" role="alert">{{ validationError }}</p>

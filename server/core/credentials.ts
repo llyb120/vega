@@ -50,8 +50,8 @@ const SECRET_QUERY_RE = /[?&](?:key|token|secret|access_token|api[_-]?key|apikey
 const URL_WITH_SECRET_RE = /https?:\/\/[^\s,'"`<>()[\]{}]+/gi;
 const POSIX_ENV_LINE_RE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]{0,63})=(.*)$/;
 const SAFE_UNQUOTED_POSIX_VAL_RE = /^[^\s'"`$&|;<>()\\#]*$/;
-const NON_SECRET_META_KEY_RE = /^(?:url|site|website|host|hostname|name|condition|description|region|zone|env|environment|mode|note|remark)$/i;
-const NON_SECRET_META_SUFFIX_RE = /(?:^|[_.-])(?:region|zone|env|environment|mode)$/i;
+const NON_SECRET_META_KEY_RE = /^(?:url|site|website|host|hostname|name|condition|description|region|zone|env|environment|mode|note|remark|网站|网址|地址|链接|域名|主机|区域|地域|环境|模式|名称|条件|说明|备注)$/i;
+const NON_SECRET_META_SUFFIX_RE = /(?:^|[_.-])(?:region|zone|env|environment|mode)$|(?:网站|网址|地址|链接|区域|地域|环境|备注|说明)$/i;
 
 function isNonSecretMetaKey(key: string): boolean {
   return NON_SECRET_META_KEY_RE.test(key) || NON_SECRET_META_SUFFIX_RE.test(key);
@@ -146,9 +146,10 @@ export function credentialValues(content: string): string[] {
       if (!line) continue;
       add(line);
       addEmbeddedSecrets(line);
-      const named = /^(?:user(?:name)?|account|login|email|password|passwd|pwd|token|api[\s_-]?key|secret|账号|帐号|账户|帐户|用户名|邮箱|密码|口令|密钥)\s*[:：=]\s*(.+)$/i.exec(line);
+      const named = /^(?:[^\r\n:：=]{0,24}?(?:user(?:name)?|account|login|email|password|passwd|pwd|token|(?:api|access|secret|private|app|client|auth)[\s_-]?key|secret|passphrase|账号|帐号|账户|帐户|用户名|邮箱|手机号|密码|口令|密钥|令牌|私钥|凭据|签名))\s*[:：=]\s*(.+)$/i.exec(line);
       const generic = !named ? /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]{1,63})\s*[:：=]\s*(.+)$/.exec(line) : null;
-      const skipRhs = !!generic && isNonSecretMetaKey(generic[1]);
+      const namedKey = named ? line.slice(0, line.search(/[:：=]/)).trim() : "";
+      const skipRhs = (!!named && isNonSecretMetaKey(namedKey)) || (!!generic && isNonSecretMetaKey(generic[1]));
       const rhsRaw = (named?.[1] || generic?.[2])?.trim();
       if (rhsRaw) {
         const rhs = rhsRaw.replace(/^(['"])(.*)\1$/, "$2").trim();

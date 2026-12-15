@@ -10,10 +10,40 @@ export const ASSIST_KINDS = [
   "browser_action",
   "verification",
   "form",
+  "credential",
   "settings",
 ] as const;
 
 export type TaskAssistKind = (typeof ASSIST_KINDS)[number];
+
+export const CREDENTIAL_VAULT_TYPES = ["login", "token", "ssh_key", "general"] as const;
+export type CredentialVaultType = (typeof CREDENTIAL_VAULT_TYPES)[number];
+
+export const CREDENTIAL_FIELD_TYPES = ["text", "password", "textarea", "select"] as const;
+export type CredentialFieldType = (typeof CREDENTIAL_FIELD_TYPES)[number];
+
+export const CREDENTIAL_FORMATS = ["auto", "lines", "env", "raw"] as const;
+export type CredentialFormat = (typeof CREDENTIAL_FORMATS)[number];
+
+export type TaskAssistCredentialField = {
+  key: string;
+  label: string;
+  type?: CredentialFieldType;
+  placeholder?: string;
+  description?: string;
+  required?: boolean;
+  secret?: boolean;
+  defaultValue?: string;
+  options?: string[];
+};
+
+export type TaskAssistCredential = {
+  vaultType?: CredentialVaultType;
+  name?: string;
+  condition?: string;
+  format?: CredentialFormat;
+  fields?: TaskAssistCredentialField[];
+};
 
 export const ASSIST_SETTINGS_ROUTES = [
   "scenes",
@@ -95,6 +125,7 @@ export type TaskAssist = {
   multiSelect?: boolean;
   allowCustom?: boolean;
   fields?: TaskAssistField[];
+  credential?: TaskAssistCredential;
   images?: TaskAssistImage[];
   browser?: TaskAssistBrowser;
   quickActions?: TaskAssistAction[];
@@ -124,6 +155,8 @@ export function defaultAssistTitle(kind?: TaskAssistKind): string {
       return "需要提供验证码";
     case "form":
       return "需要补充以下信息";
+    case "credential":
+      return "需要安全录入凭据";
     case "settings":
       return "需要完成相关配置";
     default:
@@ -138,6 +171,9 @@ export function defaultAssistHint(assist?: TaskAssist): string {
   }
   if (assist.kind === "browser_action") {
     return "请前往对应浏览器标签页完成操作，完成后点击下方按钮通知热心市民继续。";
+  }
+  if (assist.kind === "credential") {
+    return "凭据将加密存入你的个人密码本，不会写入聊天记录；保存后热心市民会自动从密码本取用并继续任务。";
   }
   if (assist.images?.some((img) => img.volatile)) {
     return "当前截图内容可能随时间失效，如已过期请前往浏览器标签页查看最新画面。";
@@ -338,4 +374,175 @@ export function inferAssistFromText(
     return { kind: "browser_action" };
   }
   return {};
+}
+
+const SECRET_FIELD_HINT_RE = /(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|passphrase|credential|密码|口令|密钥|令牌|私钥|凭据|签名)/i;
+const POSIX_UPPER_ENV_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+const SAFE_UNQUOTED_ENV_VAL_RE = /^[^\s'"`$&|;<>()\\#]*$/;
+const REDACTED_CREDENTIAL_RE = /\[(?:credential )?redacted\]|\[withheld from transcript[^\]]*\]|__stored_secret__/i;
+
+export function defaultCredentialFields(vaultType: CredentialVaultType = "login"): TaskAssistCredentialField[] {
+  switch (vaultType) {
+    case "login":
+      return [
+        { key: "account", label: "账号", type: "text", required: true, secret: false, placeholder: "用户名 / 邮箱 / 手机号" },
+        { key: "password", label: "密码", type: "password", required: true, secret: true, placeholder: "输入登录密码" },
+      ];
+    case "token":
+      return [
+        { key: "token", label: "API 密钥 / 令牌", type: "password", required: true, secret: true, placeholder: "粘贴 API Key、Access Token 等" },
+      ];
+    case "ssh_key":
+      return [
+        {
+          key: "private_key",
+          label: "SSH 私钥",
+          type: "textarea",
+          required: true,
+          secret: true,
+          placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----\n……\n-----END OPENSSH PRIVATE KEY-----",
+          description: "请粘贴无口令的完整 PEM / OpenSSH 私钥文本（非 .pub 公钥）；热心市民不会收到私钥原文。",
+        },
+      ];
+    default:
+      return [
+        { key: "content", label: "凭据内容", type: "textarea", required: true, secret: true, placeholder: "输入需要加密保存的凭据内容" },
+      ];
+  }
+}
+
+export function resolveCredentialFields(credential?: TaskAssistCredential): TaskAssistCredentialField[] {
+  const vaultType: CredentialVaultType = credential?.vaultType && (CREDENTIAL_VAULT_TYPES as readonly string[]).includes(credential.vaultType)
+    ? credential.vaultType
+    : "login";
+  if (vaultType === "ssh_key") {
+    const first = credential?.fields?.[0];
+    return [{
+      key: first?.key || "private_key",
+      label: first?.label || "SSH 私钥",
+      type: "textarea",
+      required: true,
+      secret: true,
+      placeholder: first?.placeholder || "-----BEGIN OPENSSH PRIVATE KEY-----\n……\n-----END OPENSSH PRIVATE KEY-----",
+      ...(first?.description ? { description: first.description } : { description: "请粘贴无口令的完整 PEM / OpenSSH 私钥文本（非 .pub 公钥）；热心市民不会收到私钥原文。" }),
+    }];
+  }
+  if (credential?.fields?.length) return credential.fields;
+  return defaultCredentialFields(vaultType);
+}
+
+export function isCredentialFieldSecret(field: Pick<TaskAssistCredentialField, "key" | "label" | "type" | "secret">): boolean {
+  if (typeof field.secret === "boolean") return field.secret;
+  if (field.type === "password") return true;
+  return SECRET_FIELD_HINT_RE.test(field.key || "") || SECRET_FIELD_HINT_RE.test(field.label || "");
+}
+
+function formatPosixEnvValue(value: string): string | undefined {
+  if (/[\r\n\u0000]/.test(value)) return undefined;
+  if (SAFE_UNQUOTED_ENV_VAL_RE.test(value)) return value;
+  if (!value.includes("'")) return `'${value}'`;
+  const escaped = value.replace(/[\\"`$]/g, "\\$&");
+  return `"${escaped}"`;
+}
+
+export type SerializeCredentialResult =
+  | { ok: true; content: string; vaultType: CredentialVaultType; filledLabels: string[] }
+  | { ok: false; error: string };
+
+/** Validate and serialize structured multi-field credential inputs into encrypted-ready Vault content. */
+export function serializeCredentialFields(
+  credential: TaskAssistCredential | undefined,
+  fieldValues: Record<string, string | undefined>,
+  overrideVaultType?: CredentialVaultType,
+): SerializeCredentialResult {
+  const vaultType: CredentialVaultType = overrideVaultType && (CREDENTIAL_VAULT_TYPES as readonly string[]).includes(overrideVaultType)
+    ? overrideVaultType
+    : (credential?.vaultType && (CREDENTIAL_VAULT_TYPES as readonly string[]).includes(credential.vaultType) ? credential.vaultType : "login");
+  const effectiveSpec: TaskAssistCredential = { ...credential, vaultType };
+  const fields = resolveCredentialFields(effectiveSpec);
+  const filled: Array<{ field: TaskAssistCredentialField; value: string }> = [];
+
+  for (const field of fields) {
+    const raw = fieldValues?.[field.key];
+    const str = typeof raw === "string" ? raw : "";
+    let value: string;
+    if (field.type === "textarea") {
+      value = str.replace(/\r\n?/g, "\n").trim();
+    } else if (field.type === "password") {
+      value = str.replace(/[\r\n]+/g, "");
+      if (!value.trim()) value = "";
+    } else {
+      value = str.trim();
+    }
+    if (field.required && !value) {
+      return { ok: false, error: `请填写必填项：${field.label}` };
+    }
+    if (value) {
+      if (REDACTED_CREDENTIAL_RE.test(value)) {
+        return { ok: false, error: `「${field.label}」包含脱敏占位符，请填写实际凭据` };
+      }
+      filled.push({ field, value });
+    }
+  }
+
+  if (!filled.length) {
+    return { ok: false, error: "请至少填写一项凭据内容" };
+  }
+
+  let content = "";
+  const requestedFormat: CredentialFormat = effectiveSpec.format && (CREDENTIAL_FORMATS as readonly string[]).includes(effectiveSpec.format)
+    ? effectiveSpec.format
+    : "auto";
+
+  if (vaultType === "ssh_key") {
+    content = filled[0]!.value;
+  } else {
+    const allPosixEnvKeys = filled.every((item) => POSIX_UPPER_ENV_KEY_RE.test(item.field.key));
+    const singleRawAllowed =
+      filled.length === 1 &&
+      vaultType !== "login" &&
+      (requestedFormat === "raw" || (requestedFormat === "auto" && !allPosixEnvKeys));
+
+    if (singleRawAllowed) {
+      content = filled[0]!.value;
+    } else if (
+      requestedFormat === "env" ||
+      (requestedFormat === "auto" && vaultType !== "login" && allPosixEnvKeys)
+    ) {
+      const envLines: string[] = [];
+      let canEnv = true;
+      for (const item of filled) {
+        const envKey = item.field.key.trim().replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1").toUpperCase();
+        const encoded = envKey ? formatPosixEnvValue(item.value) : undefined;
+        if (!envKey || encoded === undefined) {
+          canEnv = false;
+          break;
+        }
+        envLines.push(`${envKey}=${encoded}`);
+      }
+      if (canEnv && envLines.length) {
+        content = envLines.join("\n");
+      }
+    }
+
+    if (!content) {
+      content = filled
+        .map(({ field, value }) => {
+          const label = field.label.replace(/[\r\n:：=]+/g, " ").trim() || field.key;
+          return value.includes("\n") ? `${label}：\n${value}` : `${label}：${value}`;
+        })
+        .join("\n");
+    }
+  }
+
+  if (content.length > 16000) {
+    return { ok: false, error: "凭据总长度不能超过 16000 字符" };
+  }
+
+  return {
+    ok: true,
+    content,
+    vaultType,
+    filledLabels: filled.map((item) => item.field.label),
+  };
 }

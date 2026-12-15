@@ -2,6 +2,7 @@
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowReactive, shallowRef, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
 import ChatMessage from "./ChatMessage.vue";
+import CredentialAssistForm from "./CredentialAssistForm.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
 import GroupAvatar from "./GroupAvatar.vue";
@@ -871,7 +872,8 @@ function triggerRevisionRefresh() {
   }
   lastRevisionRunAt = Date.now();
   void run(() => load(false, { incremental: true }));
-  if (work.value || stageMode.value === "town") void run(loadWork);
+  const hasWaitingTask = Object.values(taskStatus.value || {}).includes("waiting");
+  if (work.value || stageMode.value === "town" || hasWaitingTask) void run(loadWork);
 }
 
 function scheduleRevisionRefresh() {
@@ -1413,6 +1415,52 @@ watch([() => props.groupId, historyKey], ([id], [previousId]) => {
 });
 watch(work, (open) => { if (!open) { returnToMapFullscreen = false; mapFullscreen.value = false; exitTask(); } });
 watch([work, () => props.groupId], ([open, id]) => { if (id && open) void run(loadWork); }, { immediate: true });
+watch(
+  () => [props.groupId, Object.values(taskStatus.value || {}).filter((st) => st === "waiting").length],
+  ([id, waitingCount]) => {
+    if (id && waitingCount > 0 && !work.value && stageMode.value !== "town" && (props.myEmployees || []).length) {
+      void run(loadWork);
+    }
+  },
+);
+
+const groupCredCollapsed = ref(false);
+/** Group chats strictly allow ONLY the bot's owner (`member.mine && task.canSubmitCredential`) to input credentials. */
+const ownedCredentialTask = computed(() => {
+  if (readonly.value) return null;
+  const candidates = [];
+  for (const member of workMembers.value || []) {
+    if (!member?.mine) continue;
+    for (const task of member.tasks || []) {
+      if (task?.status === "waiting" && task.waitingAssist?.kind === "credential" && task.canSubmitCredential) {
+        candidates.push({ member, task });
+      }
+    }
+  }
+  if (!candidates.length) return null;
+  if (activeTopic.value?.taskId) {
+    const hit = candidates.find((item) => item.task.id === activeTopic.value.taskId);
+    if (hit) return hit;
+  }
+  candidates.sort((a, b) => (b.task.waitingAssist?.capturedAt || b.task.createdAt || 0) - (a.task.waitingAssist?.capturedAt || a.task.createdAt || 0));
+  return candidates[0];
+});
+watch(() => ownedCredentialTask.value?.task?.id || "", () => { groupCredCollapsed.value = false; });
+
+function onGroupCredentialSubmitted(res) {
+  showNotice(
+    res?.mode === "existing"
+      ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
+      : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`,
+  );
+  void run(loadWork);
+  emit("changed");
+}
+
+async function onTownCredentialSubmitted(res) {
+  onGroupCredentialSubmitted(res);
+  await loadTownTaskDetail();
+}
 watch(() => props.revision, () => { scheduleRevisionRefresh(); });
 watch([viewMode, historyKey], () => { error.value = ""; });
 
@@ -1856,6 +1904,33 @@ onBeforeUnmount(() => {
               <button v-if="stoppableRunningMembers.length > 1" type="button" class="sm danger stop-bar-btn" :disabled="stoppableRunningMembers.every((e) => stoppingIds.has(e.id))" @click="stopAllRunning">全部停止</button>
             </div>
           </div>
+          <section v-if="ownedCredentialTask && !readonly" class="group-cred-dock" aria-label="安全凭据录入">
+            <header class="group-cred-head">
+              <div class="group-cred-title">
+                <Icon name="lock" :size="14" />
+                <strong>「{{ ownedCredentialTask.member.name }}」需要你录入凭据</strong>
+                <span class="badge ok">仅归属用户可见</span>
+              </div>
+              <button type="button" class="ghost sm" @click="groupCredCollapsed = !groupCredCollapsed">
+                <Icon :name="groupCredCollapsed ? 'arrow-up' : 'down'" :size="13" />
+                {{ groupCredCollapsed ? '展开录入框' : '收起' }}
+              </button>
+            </header>
+            <div v-if="!groupCredCollapsed" class="group-cred-body">
+              <p v-if="ownedCredentialTask.task.waiting" class="group-cred-q">{{ ownedCredentialTask.task.waiting }}</p>
+              <CredentialAssistForm
+                :api="api"
+                :task="ownedCredentialTask.task"
+                :employee-id="ownedCredentialTask.member.id"
+                :employee-name="ownedCredentialTask.member.name"
+                :group-id="groupId"
+                :can-submit="true"
+                :compact="true"
+                @submitted="onGroupCredentialSubmitted"
+                @open-settings="emit('open-settings', $event)"
+              />
+            </div>
+          </section>
           <p v-if="readonly" class="readonly-note"><Icon name="lock" :size="14" />只读账号只能查看群聊。</p>
           <form v-else class="chat-composer" :class="{ dragging }" @paste="paste" @submit.prevent="send">
             <div v-if="activeBot && !activeTopic" class="bot-command-pill">
@@ -2020,10 +2095,12 @@ onBeforeUnmount(() => {
               :api="api"
               :csrf="csrf"
               :can-open-browser="townTaskOwned"
+              :can-submit-credential="townTaskOwned && !!townTaskDetail.canSubmitCredential && !readonly"
               @inspect="emit('inspect', { employeeId: townTaskKey.employeeId, taskId: townTaskKey.taskId, session: $event })"
               @select-task="selectTownChainTask"
               @open-browser="emit('open-browser', $event)"
               @open-settings="emit('open-settings', $event)"
+              @credential-submitted="onTownCredentialSubmitted"
             />
           </div>
         </section>
@@ -2033,6 +2110,12 @@ onBeforeUnmount(() => {
 </template>
 <style scoped>
 .group-workspace { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.group-cred-dock { flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); box-shadow: var(--sh-sm); display: grid; gap: 8px; max-height: min(52vh, 460px); overflow-y: auto; }
+.group-cred-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.group-cred-title { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; color: var(--warn); font-size: 12.5px; }
+.group-cred-body { display: grid; gap: 8px; }
+.group-cred-q { margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.5; white-space: pre-wrap; max-height: 76px; overflow-y: auto; }
+@media (max-width: 767px) { .group-cred-dock { width: calc(100% - 16px); margin: 0 8px 6px; } }
 .town-stage-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14); backdrop-filter: blur(12px) saturate(140%); }
 .town-banner.error { background: rgba(254, 242, 242, 0.94); color: #b91c1c; border-color: rgba(220, 38, 38, 0.34); }

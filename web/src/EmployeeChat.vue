@@ -1,6 +1,7 @@
 <script setup vapor>
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import ChatMessage from "./ChatMessage.vue";
+import CredentialAssistForm from "./CredentialAssistForm.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import Icon from "./Icon.vue";
 import {
@@ -47,7 +48,7 @@ const props = defineProps({
   active: { type: Boolean, default: true },
   onWake: [Function, Array],
 });
-const emit = defineEmits(["task", "exit-topic", "open-settings", "wake"]);
+const emit = defineEmits(["task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
 
 const messages = shallowRef([]);
 const olderReferences = shallowRef([]);
@@ -194,6 +195,32 @@ const effectiveTaskById = computed(() => {
   for (const task of props.tasks || []) if (task?.id) map.set(task.id, task);
   return map;
 });
+
+const credentialDockCollapsed = ref(false);
+const credentialTask = computed(() => {
+  if (!props.canManage || props.readonly) return null;
+  if (inTopic.value && activeTopicId.value) {
+    const topicTask = effectiveTaskById.value.get(activeTopicId.value);
+    if (topicTask?.status === "waiting" && topicTask.waitingAssist?.kind === "credential") return topicTask;
+  }
+  const waitingCreds = (props.tasks || []).filter(
+    (task) => task?.status === "waiting" && task.waitingAssist?.kind === "credential",
+  );
+  if (!waitingCreds.length) return null;
+  waitingCreds.sort((a, b) => (b.waitingAssist?.capturedAt || b.createdAt || 0) - (a.waitingAssist?.capturedAt || a.createdAt || 0));
+  return waitingCreds[0];
+});
+watch(() => credentialTask.value?.id || "", () => { credentialDockCollapsed.value = false; });
+
+function onCredentialSubmitted(res) {
+  notice.value = res?.mode === "existing"
+    ? `已选用密码本凭据「${res.name || ""}」，正在继续任务`
+    : `凭据「${res?.name || ""}」已加密存入你的密码本，正在继续任务`;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { notice.value = ""; }, 4000);
+  emit("credential-submitted", res);
+  void refresh();
+}
 
 const mergedRows = computed(() => {
   const base = !inTopic.value && olderReferences.value.length
@@ -1365,6 +1392,32 @@ function getEmployeeScroll(key) {
         <div class="drop-overlay-card"><Icon name="upload" :size="24" /><span>松开鼠标添加附件</span></div>
       </div>
     </div>
+    <section v-if="credentialTask && canManage && !readonly" class="chat-cred-dock" aria-label="安全凭据录入">
+      <header class="chat-cred-head">
+        <div class="chat-cred-title">
+          <Icon name="lock" :size="14" />
+          <strong>{{ credentialTask.waitingAssist?.title || '需要安全录入凭据' }}</strong>
+          <button type="button" class="link sm chat-cred-task" @click="openMessageTask(credentialTask.id)">{{ taskDisplayTitle(credentialTask) }}</button>
+        </div>
+        <button type="button" class="ghost sm" @click="credentialDockCollapsed = !credentialDockCollapsed">
+          <Icon :name="credentialDockCollapsed ? 'arrow-up' : 'down'" :size="13" />
+          {{ credentialDockCollapsed ? '展开录入框' : '收起' }}
+        </button>
+      </header>
+      <div v-if="!credentialDockCollapsed" class="chat-cred-body">
+        <p v-if="credentialTask.waiting" class="chat-cred-q">{{ credentialTask.waiting }}</p>
+        <CredentialAssistForm
+          :api="api"
+          :task="credentialTask"
+          :employee-id="employeeId"
+          :employee-name="name"
+          :can-submit="true"
+          :compact="true"
+          @submitted="onCredentialSubmitted"
+          @open-settings="emit('open-settings', $event)"
+        />
+      </div>
+    </section>
     <p v-if="readonly" class="readonly-note"><Icon name="lock" :size="14" />当前账号只能查看这位热心市民的对话和任务。</p>
     <form v-else class="chat-composer" :class="{ dragging }" @paste="paste" @submit.prevent="send">
       <ComposerTaskRefs :refs="taskRefs" @open="openMessageTask" @remove="removeTaskRef" />
@@ -1441,6 +1494,13 @@ function getEmployeeScroll(key) {
 @media (prefers-reduced-motion: reduce) { .typing-dots i { animation: none; opacity: .7; } }
 @keyframes typing { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
 .readonly-note { display: flex; align-items: center; justify-content: center; gap: 6px; flex: none; padding: 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+.chat-cred-dock { flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); box-shadow: var(--sh-sm); display: grid; gap: 8px; max-height: min(52vh, 460px); overflow-y: auto; }
+.chat-cred-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.chat-cred-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--warn); font-size: 12.5px; }
+.chat-cred-title strong { flex: none; }
+.chat-cred-task { min-width: 0; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.chat-cred-body { display: grid; gap: 8px; }
+.chat-cred-q { margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.5; white-space: pre-wrap; max-height: 76px; overflow-y: auto; }
 .chat-composer { position: relative; flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 12px; padding: 6px; border: 1px solid var(--border-light, var(--border-strong)); border-radius: var(--composer-radius, 14px); background: var(--composer-veil, var(--surface)); box-shadow: var(--composer-shadow, var(--sh-sm)); }
 .chat-composer::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; background: var(--composer-hairline, none); }
 .chat-composer:focus-within { border-color: var(--composer-focus-border, var(--accent)); box-shadow: var(--composer-focus-shadow, 0 0 0 3px var(--accent-ring)); }
@@ -1476,6 +1536,7 @@ function getEmployeeScroll(key) {
   .chat-welcome h3 { font-size: 18px; }
   .chat-typing { margin-bottom: 14px; }
   .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); border-radius: 12px; }
+  .chat-cred-dock { width: calc(100% - 16px); margin: 0 8px 6px; }
   .composer-row textarea { font-size: 16px; padding: 7px 2px; }
   .attach, .send { width: 40px; min-height: 40px; }
   .stop span { display: none; }
