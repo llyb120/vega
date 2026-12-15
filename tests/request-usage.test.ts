@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { estimateCost, modelPriceIndex } from "../server/core/model-prices";
 import { reportedCost, usageCounts, type RequestUsage } from "../server/core/request-usage";
 import { Providers, normalizeUsage } from "../server/core/provider";
+import { SYSTEM_TAIL } from "../server/core/prompt";
 import { Context } from "../server/core/context";
 import { resolveModel } from "../server/core/config";
 import { Store } from "../server/core/store";
@@ -153,6 +154,53 @@ for (const feature of ["multipart", "1h", "24h"]) {
     }
   });
 }
+
+test("Claude gateway downgrades tool features independently and meters the actual sent markers", async t => {
+  const bodies: any[] = [], receipts: RequestUsage[] = [];
+  const url = await fixture(t, (body, res) => {
+    bodies.push(body);
+    if (body.tools[0].cache_control) return json(res, { error: { message: "unknown tools[0].cache_control" } }, 400);
+    if (Array.isArray(body.messages.at(-1).content)) return json(res, { error: { message: "role=tool content must be a string" } }, 400);
+    json(res, done(raw));
+  });
+  const m = { ...resolveModel(cfg(url)), id: "claude-sonnet-5-5" };
+  const p = new Providers();
+  p.onRequestUsage = async row => { receipts.push(row); };
+  for (const tail of ["private A", "private B"]) {
+    await p.chat(m, "shared" + SYSTEM_TAIL + tail, [{ role: "user", text: "hello" },
+      { role: "assistant", calls: [{ name: "read", id: "id", arguments: {} }] }, { role: "tool", callId: "id", text: "private result" }],
+      [{ name: "read", description: "read", parameters: {} }], AbortSignal.timeout(5000), undefined, tail, "private route");
+  }
+  await p.flushUsage();
+  assert.deepEqual(receipts.map(r => r.status), [400, 400, 200, 200]);
+  assert.deepEqual(receipts.map(r => r.cacheTrace?.tools), [true, false, false, false]);
+  assert.deepEqual(receipts.map(r => r.cacheTrace?.boundaries), [[1, 3], [1, 3], [1], [1]]);
+  assert.deepEqual(receipts[2].cacheTrace, receipts[3].cacheTrace);
+  assert.doesNotMatch(JSON.stringify(receipts.map(r => r.cacheTrace)), /private|shared|hello/);
+  assert.equal(bodies[3].messages[0].content[0].cache_control.type, "ephemeral");
+  assert.equal(bodies[3].messages.at(-1).content, "private result");
+  assert.equal(bodies[3].messages[0].content[1].text, SYSTEM_TAIL + "private B");
+});
+
+test("Claude multipart rejection restores the whole system and unmarked text without losing pictures", async t => {
+  const bodies: any[] = [];
+  const url = await fixture(t, (body, res) => {
+    bodies.push(body);
+    if (Array.isArray(body.messages[0].content)) return json(res, { error: { message: "system content must be a string" } }, 400);
+    json(res, done(raw));
+  });
+  const m = { ...resolveModel(cfg(url)), id: "claude", supportsImages: true };
+  const system = "public" + SYSTEM_TAIL + "private";
+  for (const session of ["a", "b"]) await new Providers().chat(m, system,
+    [{ role: "user", text: "old" }, { role: "user", text: "picture", images: [{ mime: "image/png", data: "AA==" }] }, { role: "user", text: "new" }],
+    [{ name: "read", description: "read", parameters: {} }], AbortSignal.timeout(5000), undefined, session, "route");
+  assert.equal(bodies.length, 3);
+  assert.deepEqual(bodies[1], bodies[2]);
+  assert.equal(bodies[1].messages[0].content, system);
+  assert.equal(bodies[1].messages[1].content, "old");
+  assert.equal(bodies[1].messages[2].content[1].image_url.url, "data:image/png;base64,AA==");
+  assert.doesNotMatch(JSON.stringify(bodies[1]), /cache_control/);
+});
 
 test("a failing multipart fallback does not poison the cache or loop on invalid_request_error", async (t) => {
   const seen: boolean[] = [];

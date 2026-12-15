@@ -162,7 +162,7 @@ class NegativeCache extends Map<string, number> {
   }
 }
 const negativeContinuationCache = new NegativeCache();
-type CacheFeature = "24h" | "1h" | "multipart";
+type CacheFeature = "24h" | "1h" | "multipart" | "tool-marker" | "tool-content";
 const negativeCacheOptions = new NegativeCache();
 const capabilityKey = (model: Model, feature: CacheFeature) => `${feature}|${new URL(model.baseURL).origin}|${model.id}`;
 function needsOpenAICompletionsCacheControl(model: Model) {
@@ -193,18 +193,50 @@ function applyPromptCache(body: Obj, model: Model, cacheKey?: string) {
     body.prompt_cache_retention = "24h";
   }
 }
-// Leave intermediate tool results alone: some gateways require strings for role=tool.
-function completionBoundaries(messages: Obj[]) {
-  const rows = messages[0].content.length ? [messages[0]] : [];
+function cachedSystem(text: string, cache: Obj, splitTail = true) {
+  const split = splitTail ? text.indexOf(SYSTEM_TAIL) : -1;
+  const shared = { type: "text", text: split > 0 ? text.slice(0, split) : text, cache_control: cache };
+  return split > 0 ? [shared, { type: "text", text: text.slice(split) }] : [shared];
+}
+
+function markCompletionCache(model: Model, body: Obj) {
+  if (!needsOpenAICompletionsCacheControl(model) || negativeCacheOptions.denied(capabilityKey(model, "multipart"))) return;
+  const claude = /claude/i.test(model.id), cache = ephemeral(model);
+  const messages: Obj[] = body.messages, system = messages[0];
+  // Claude's four breakpoints: shared tools, stable system, previous and current input boundaries.
+  if ((claude || model.options.cacheSystemOnly) && body.tools?.length && !negativeCacheOptions.denied(capabilityKey(model, "tool-marker")))
+    body.tools.at(-1).cache_control = { ...cache };
+  if (system.content) system.content = cachedSystem(system.content, cache, claude);
+  if (model.options.cacheSystemOnly) return;
+  const toolContent = !negativeCacheOptions.denied(capabilityKey(model, "tool-content"));
   let remaining = 2;
-  for (let i = messages.length - 1; i > 0 && remaining; i--) {
-    const row = messages[i];
-    if (row.content?.length && (row.role === "user" || (row.role === "tool" && i === messages.length - 1))) {
-      rows.push(row);
+  for (let i = messages.length - 1; i > 0 && (remaining || claude); i--) {
+    const row = messages[i], next = messages[i + 1];
+    if (!row.content?.length) continue;
+    const batchEnd = row.role === "tool" && toolContent && (!next || (claude && next.role !== "tool"));
+    if (row.role !== "user" && !batchEnd) continue;
+    // Keep older Claude boundaries in the same wire shape when the markers move forward.
+    if (typeof row.content === "string") row.content = [{ type: "text", text: row.content }];
+    // A screenshot follows its tool batch as a user message; don't spend both slots on that batch.
+    if (remaining && !(batchEnd && next?.role === "user")) {
+      row.content.at(-1).cache_control = { ...cache };
       remaining--;
     }
   }
-  return rows;
+}
+
+// Compare routing and the shared prefix within one process, without recording keys or message content.
+const cacheTraceSalt = crypto.randomUUID();
+function completionCacheTrace(body: Obj) {
+  const messages: Obj[] = body.messages, system = messages[0].content;
+  const shared = Array.isArray(system) && system[0]?.cache_control ? system[0] : undefined;
+  return {
+    route: body.prompt_cache_key ? hash([cacheTraceSalt, body.prompt_cache_key]).slice(0, 16) : undefined,
+    prefix: hash([cacheTraceSalt, body.tools, shared]).slice(0, 16),
+    tools: !!body.tools?.at(-1)?.cache_control,
+    system: !!shared,
+    boundaries: messages.flatMap((row, i) => i && Array.isArray(row.content) && row.content.at(-1)?.cache_control ? [i] : []),
+  };
 }
 /** Mutate only markers present on this attempt. Re-use resolved images, signatures and continuation input. */
 function downgradeCacheBody(model: Model, body: Obj, error: string): CacheFeature | undefined {
@@ -213,20 +245,31 @@ function downgradeCacheBody(model: Model, body: Obj, error: string): CacheFeatur
     return "24h";
   }
   if (model.api !== "anthropic-messages" && model.api !== "openai-completions") return;
-  const rows = model.api === "openai-completions" ? completionBoundaries(body.messages) : [];
+  const messages: Obj[] = body.messages;
   const blocks: Obj[] = [...(Array.isArray(body.system) ? body.system : []), ...(body.tools || []),
-    ...body.messages.flatMap((row: Obj) => Array.isArray(row.content) ? row.content : [])];
+    ...messages.flatMap(row => Array.isArray(row.content) ? row.content : [])];
   if (/\bttl\b/i.test(error) && blocks.some(b => b?.cache_control?.ttl === "1h")) {
     for (const b of blocks) if (b?.cache_control) delete b.cache_control.ttl;
     return "1h";
   }
-  if (/cache_control|content.{0,80}(?:must be|expected|should be).{0,20}string|invalid_request_error/i.test(error) && rows.some(row => Array.isArray(row.content) && row.content.at(-1)?.cache_control)) {
-    for (const row of rows) if (Array.isArray(row.content)) {
-      delete row.content.at(-1).cache_control;
-      if (row.content.length === 1 && row.content[0].type === "text") row.content = row.content[0].text;
-    }
-    return "multipart";
+  if (model.api !== "openai-completions" || !blocks.some(b => b?.cache_control)) return;
+  const tool = body.tools?.at(-1);
+  if (tool?.cache_control && /\btools\b/i.test(error) && /cache_control/i.test(error)) {
+    delete tool.cache_control;
+    return "tool-marker";
   }
+  const stringRequired = /content.{0,80}(?:must be|expected|should be).{0,20}string/i.test(error);
+  if (stringRequired && /\btool\b/i.test(error) && messages.some(row => row.role === "tool" && Array.isArray(row.content))) {
+    for (const row of messages) if (row.role === "tool" && Array.isArray(row.content)) row.content = row.content[0].text;
+    return "tool-content";
+  }
+  if (!stringRequired && !/cache_control|invalid_request_error/i.test(error)) return;
+  for (const block of blocks) delete block.cache_control;
+  for (const row of messages) if (Array.isArray(row.content)) {
+    if (row.role === "system") row.content = row.content.map((part: Obj) => part.text).join("");
+    else if (row.content.length === 1 && row.content[0].type === "text") row.content = row.content[0].text;
+  }
+  return "multipart";
 }
 const SYSTEM_ONLY_SCENES = new Set(["memory-audit", "town-drama", "acp-emergency", "vault-use"]);
 const SHORT_CACHE_SCENES = new Set([...SYSTEM_ONLY_SCENES, "polaris", "narrator", "trigger-script"]);
@@ -572,11 +615,7 @@ export async function bodyFor(
       delete body.service_tier;
     if (model.options.cacheRetention !== "none") {
       const cache = ephemeral(model);
-      if (system) {
-        const split = system.indexOf(SYSTEM_TAIL);
-        body.system = [{ type: "text", text: split > 0 ? system.slice(0, split) : system, cache_control: { ...cache } }];
-        if (split > 0) body.system.push({ type: "text", text: system.slice(split) });
-      }
+      if (system) body.system = cachedSystem(system, cache);
       if (body.tools?.length) body.tools.at(-1).cache_control = { ...cache };
       if (!model.options.cacheSystemOnly) for (const row of messages.filter(row => row.role === "user" && row.content.length).slice(-2))
         row.content.at(-1).cache_control = { ...cache };
@@ -828,14 +867,7 @@ export async function bodyFor(
     ])
       delete body[key];
   }
-  if (needsOpenAICompletionsCacheControl(model) && !negativeCacheOptions.denied(capabilityKey(model, "multipart"))) {
-    const cache = ephemeral(model);
-    if (model.options.cacheSystemOnly && body.tools?.length) body.tools.at(-1).cache_control = { ...cache };
-    for (const row of completionBoundaries(messages).filter(row => !model.options.cacheSystemOnly || row.role === "system")) {
-      if (typeof row.content === "string") row.content = [{ type: "text", text: row.content }];
-      row.content.at(-1).cache_control = { ...cache };
-    }
-  }
+  markCompletionCache(model, body);
   applyPromptCache(body, model, cacheKey);
   return { path: "/chat/completions", body };
 }
@@ -1128,7 +1160,9 @@ export class Providers {
       tools, this.resolveImage, promptCacheKey, continuation ? messages : undefined, bodyImageOpts, calibration);
     if (continuation) body.previous_response_id = previous!.response;
     const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
-      const post = () => meter.send(model.baseURL + path, { method: "POST", redirect, headers, body: JSON.stringify(body), signal });
+      const traceCache = this.onRequestUsage && model.api === "openai-completions" && /claude/i.test(model.id) && model.options.cacheRetention !== "none";
+      const post = () => meter.send(model.baseURL + path, { method: "POST", redirect, headers, body: JSON.stringify(body), signal },
+        traceCache ? completionCacheTrace(body) : undefined);
       let res = await post();
       const dropped: CacheFeature[] = [];
       while (res.status === 400) {

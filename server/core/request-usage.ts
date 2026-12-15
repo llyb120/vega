@@ -28,6 +28,7 @@ export type RequestUsage = UsageScope & UsageCounts & {
   providerUserId?: string;
   status?: number; outcome: "completed" | "failed" | "interrupted";
   usageComplete: boolean; reportedNanos?: number;
+  cacheTrace?: { route?: string; prefix: string; tools: boolean; system: boolean; boundaries: number[] };
 };
 export type UsageSink = (usage: RequestUsage) => Promise<void>;
 function tokens(...values: unknown[]): number | undefined {
@@ -84,15 +85,15 @@ export function reportedCost(origin: string, usage: Obj) {
 
 /** One receipt per explicit inference request. Fallback POSTs replace a settled attempt, not a turn total. */
 export class RequestMeter {
-  private active?: { requestId: string; at: number; modelId: string; raw: Obj; final: boolean; status?: number; origin?: string };
+  private active?: { requestId: string; at: number; modelId: string; raw: Obj; final: boolean; status?: number; origin?: string; cacheTrace?: RequestUsage["cacheTrace"] };
   constructor(private model: Model, private scope?: UsageScope, private save?: UsageSink, private scene?: string) {}
 
-  async send(url: string, init: RequestInit) {
+  async send(url: string, init: RequestInit, cacheTrace?: RequestUsage["cacheTrace"]) {
     init.signal?.throwIfAborted();
     if (this.active) await this.finish("failed");
     init.signal?.throwIfAborted();
     if (this.save)
-      this.active = { requestId: crypto.randomUUID(), at: Date.now(), modelId: this.model.id, raw: {}, final: false };
+      this.active = { requestId: crypto.randomUUID(), at: Date.now(), modelId: this.model.id, raw: {}, final: false, cacheTrace };
     const response = await request(url, init, 0);
     if (this.active) {
       this.active.status = response.status;
@@ -144,6 +145,7 @@ export class RequestMeter {
         status,
         outcome,
         usageComplete,
+        ...(attempt.cacheTrace ? { cacheTrace: attempt.cacheTrace } : {}),
         reportedNanos,
       });
     }

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, type Message } from "../server/core/store";
 import { promptHistory, archivedResult } from "../server/core/history";
+import { SYSTEM_TAIL } from "../server/core/prompt";
 import { Providers, ProviderError, bodyFor, type Tool } from "../server/core/provider";
 import { retryable } from "../server/core/engine";
 import { readPrefix, classifyProviderResponse, looksLikeSsePrefix, ResponseByteLimitError } from "../server/core/util";
@@ -47,7 +48,7 @@ const tool: Tool = {
     required: ["path"],
   },
 };
-test("completion cache markers use at most three safe boundaries and preserve multimodal content", async () => {
+test("completion cache markers preserve multimodal content and reserve a fourth slot for Claude tools", async () => {
   const rows: Message[] = ["old", "middle", "picture"].map(text => ({ role: "user", text }));
   rows[2].images = [{ mime: "image/png", data: "AA==" }];
   rows.push({ role: "assistant", calls: [{ id: "c", name: "read", arguments: {} }] }, { role: "tool", callId: "c", text: "receipt" });
@@ -56,9 +57,11 @@ test("completion cache markers use at most three safe boundaries and preserve mu
     await build("qwen-plus", "https://dashscope.aliyuncs.com"), await build("qwen3-max", "https://dashscope-intl.aliyuncs.com"), await build("qwen-max", "https://proxy.test", {}, "alibaba-cn"),
     await build("custom", "https://other.test", { explicitCacheControl: true })]) {
     assert.equal(b.explicitCacheControl, undefined);
-    assert.equal(JSON.stringify(b).match(/"cache_control":/g)?.length, 3);
+    const claude = b.model === "private/Claude";
+    assert.equal(JSON.stringify(b).match(/"cache_control":/g)?.length, claude ? 4 : 3);
+    assert.deepEqual(b.tools[0].cache_control, claude ? { type: "ephemeral" } : undefined);
     assert.deepEqual(b.messages[0].content, [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }]);
-    assert.equal(b.messages[1].content, "old");
+    assert.deepEqual(b.messages[1].content, claude ? [{ type: "text", text: "old" }] : "old");
     assert.deepEqual(b.messages[3].content.at(-1), { type: "image_url", image_url: { url: "data:image/png;base64,AA==" }, cache_control: { type: "ephemeral" } });
     assert.deepEqual(b.messages.at(-1), { role: "tool", tool_call_id: "c", content: [{ type: "text", text: "receipt", cache_control: { type: "ephemeral" } }] });
   }
@@ -68,6 +71,47 @@ test("completion cache markers use at most three safe boundaries and preserve mu
     assert.equal(b.messages.at(-1).content, "receipt");
     assert.ok(!JSON.stringify(b).includes('"cache_control"'));
   }
+});
+
+test("Claude compatible phases share only the stable prefix and keep the last two tool batches warm", async t => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  const parent = await store.newSession({ taskId: "task", ownerId: "alice" });
+  const phase = (seq: number, ownerId = "alice") => store.phaseStage({ ...parent, ownerId }, "code_agent", "coding", "p/m", seq);
+  const a = await phase(1), b = await phase(2), other = await phase(3, "bob");
+  const m = { ...model("openai-completions", "https://proxy.test"), id: "claude-sonnet-5-5", options: { supportsLongCacheRetention: true } };
+  const rows: Message[] = [{ role: "user", text: "start" }];
+  const build = async (key: string | undefined, tail: string) => (await bodyFor(m, "shared" + SYSTEM_TAIL + tail, rows, [tool], undefined, key)).body;
+  const one = await build(a.promptCacheKey, "one"), two = await build(b.promptCacheKey, "two");
+  assert.notEqual(a.id, b.id);
+  assert.ok(one.prompt_cache_key);
+  assert.equal(one.prompt_cache_key, two.prompt_cache_key);
+  assert.notEqual(one.prompt_cache_key, (await build(other.promptCacheKey, "one")).prompt_cache_key);
+  assert.deepEqual(one.tools, two.tools);
+  assert.deepEqual(one.messages[0].content[0], two.messages[0].content[0]);
+  assert.equal(one.messages[0].content[0].text, "shared");
+  assert.deepEqual(two.messages[0].content[1], { type: "text", text: SYSTEM_TAIL + "two" });
+  assert.equal(one.tools[0].cache_control.ttl, "1h");
+  assert.equal(one.messages[0].content[0].cache_control.ttl, "1h");
+  const unmarked = (messages: any[]) => JSON.stringify(messages, (k, v) => k === "cache_control" ? undefined : v);
+  let previous = one.messages;
+  for (let n = 1; n <= 4; n++) {
+    const calls = Array.from({ length: 8 }, (_, j) => ({ id: `${n}-${j}`, name: "read", arguments: {} }));
+    rows.push({ role: "assistant", calls }, ...calls.map(c => ({ role: "tool", name: c.name, callId: c.id, text: c.id })));
+    const original = structuredClone(rows);
+    const body = await build(a.promptCacheKey, "one");
+    assert.deepEqual(rows, original);
+    assert.equal(unmarked(body.messages.slice(0, previous.length)), unmarked(previous));
+    const ends = body.messages.filter((r: any) => Array.isArray(r.content) && r.content.at(-1).cache_control);
+    assert.deepEqual(ends.map((r: any) => r.tool_call_id || r.role), [n === 1 ? "user" : `${n - 1}-7`, `${n}-7`]);
+    assert.equal(JSON.stringify(body).match(/"cache_control":/g)?.length, 4);
+    previous = body.messages;
+  }
+  rows.at(-1)!.images = [{ mime: "image/png", data: "AA==" }];
+  const screenshot = await build(a.promptCacheKey, "one");
+  assert.equal(screenshot.messages.at(-1).content.at(-1).cache_control.ttl, "1h");
+  assert.equal(screenshot.messages.at(-2).content[0].cache_control, undefined);
+  assert.equal(screenshot.messages.find((r: any) => r.tool_call_id === "3-7").content[0].cache_control.ttl, "1h");
 });
 
 for (const api of ["openai-completions", "openai-responses"]) test(`${api}: automatic 24h is restricted to direct OpenAI; short/none/Codex win`, async () => {
