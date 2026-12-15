@@ -14,7 +14,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
-import { employeeCapabilities, migrateEmployeeCapabilities } from "../server/core/employee-capabilities";
+import { canConfigureEmployee, employeeCapabilities, migrateEmployeeCapabilities } from "../server/core/employee-capabilities";
 import { loadSkills } from "../server/core/prompt";
 import { skillCacheKey, skillKind } from "../server/core/skills";
 
@@ -284,4 +284,80 @@ test("employee read redirects ~/skills/<hash> and guessed bots/<id>/skills/<hash
     if (previous === undefined) delete process.env.VEGA_SKILL_CACHE; else process.env.VEGA_SKILL_CACHE = previous;
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("group-scoped capabilities allow only creator, group admins, and bot owner to edit Skill/MCP while preserving secrets and Vault isolation", async () => {
+  const { store, engine, a, b } = await fixture();
+  const creator = { id: "creator", role: "operator" };
+  const gAdmin = { id: "gadmin", role: "operator" };
+  const member = { id: "member", role: "operator" };
+  const gViewer = { id: "gviewer", role: "viewer" };
+  try {
+    for (const u of [alice, bob, creator, gAdmin, member, gViewer]) {
+      await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", u.id, u.id, "unused", u.role, 0, Date.now(), 0);
+    }
+    const group = await engine.groups.create(creator, { name: "能力协作群", users: [alice.id, gAdmin.id, member.id, gViewer.id] });
+    await engine.groups.addEmployee(alice, group.id, a.employeeId);
+    await engine.groups.setAdmin(creator, group.id, gAdmin.id, true);
+    await engine.groups.setAdmin(creator, group.id, gViewer.id, true);
+
+    // Owner seeds a secret MCP and a skill on bot A.
+    await employeeCapabilities(a, alice, "POST", ["mcp"], {
+      mcp: { privateSvc: { url: "https://private.example/mcp", headers: { Authorization: "Bearer super-secret" } } },
+    });
+    await employeeCapabilities(a, alice, "POST", ["skills", "upload"], bundle("owner-skill", "alpha-skill"));
+
+    const callAsGroup = async (user: { id: string; role: string }, method: string, subPath: string[], body: Record<string, any> = {}) => {
+      const access = await engine.groups.employeeCapabilitiesAccess(user, group.id, a.employeeId);
+      return await employeeCapabilities(access.employee, user, method, subPath, body, { groupAccess: { canEdit: access.canEdit } });
+    };
+
+    // Creator, group admin, and bot owner all get canEdit=true; secrets remain masked on read.
+    for (const allowed of [alice, creator, gAdmin]) {
+      const res: any = await callAsGroup(allowed, "GET", ["capabilities"]);
+      assert.equal(res.canEdit, true, `${allowed.id} can edit`);
+      assert.equal(res.mcp[0].config.headers.Authorization, "__stored_secret__");
+    }
+
+    // Group admin can add a new MCP (including stdio) & upload/delete a skill without clobbering owner's secret.
+    const adminRead: any = await callAsGroup(gAdmin, "GET", ["capabilities"]);
+    await callAsGroup(gAdmin, "POST", ["mcp"], {
+      mcp: {
+        privateSvc: adminRead.mcp[0].config,
+        localTool: { command: "node", args: ["tool.mjs"] },
+      },
+    });
+    const stored = await store.object<any>("employee-capabilities", a.employeeId);
+    assert.equal(stored.mcp.privateSvc.headers.Authorization, "Bearer super-secret", "owner secret preserved via mergeSecrets");
+    assert.equal(stored.mcp.localTool.command, "node");
+
+    // Creator can upload & delete a skill on bot A.
+    await callAsGroup(creator, "POST", ["skills", "upload"], bundle("creator-skill", "beta-skill"));
+    assert.match(((await callAsGroup(creator, "GET", ["skills", "beta-skill"])) as any).content, /creator-skill/);
+    await callAsGroup(creator, "POST", ["skills", "beta-skill", "delete"]);
+    assert.equal(await store.object(skillKind(a.employeeId), "beta-skill"), undefined);
+
+    // Regular member and read-only viewer (even if granted group admin) get canEdit=false and 403 on writes.
+    for (const restricted of [member, gViewer]) {
+      const res: any = await callAsGroup(restricted, "GET", ["capabilities"]);
+      assert.equal(res.canEdit, false, `${restricted.id} cannot edit`);
+      assert.deepEqual(res.mcp.map((m: any) => Object.keys(m)), [["name"], ["name"]], "restricted members only see MCP names");
+      await assert.rejects(callAsGroup(restricted, "POST", ["mcp"], { mcp: {} }), denied);
+      await assert.rejects(callAsGroup(restricted, "GET", ["skills", "alpha-skill"]), denied);
+    }
+
+    // Outsider or bot not in group fails with 404.
+    await assert.rejects(engine.groups.employeeCapabilitiesAccess(bob, group.id, a.employeeId), /群聊不存在/);
+    await assert.rejects(engine.groups.employeeCapabilitiesAccess(creator, group.id, b.employeeId), { statusCode: 404 });
+
+    // Direct non-group route and canConfigureEmployee (used by Vault / memory_audit) remain strictly owner-only!
+    assert.equal(await canConfigureEmployee(a, creator), false);
+    assert.equal(await canConfigureEmployee(a, gAdmin), false);
+    await assert.rejects(employeeCapabilities(a, creator, "GET", ["capabilities"]), (e: any) => e.statusCode === 404);
+
+    // Audit notice posts cleanly to group session.
+    await engine.groups.notifyCapabilityChange(group.id, gAdmin.id, "A", "更新了");
+    const msgs = await store.messages((await engine.groups.get(group.id))!.session);
+    assert(msgs.some((m) => m.notice && /gadmin 更新了热心市民「A」的技能 \/ MCP 配置/.test(String(m.text))));
+  } finally { await engine.close(); await store.close(); }
 });

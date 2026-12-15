@@ -68,6 +68,7 @@ const emit = defineEmits([
   "close",
   "fly-to",
   "open-task",
+  "open-capabilities",
   "select-npc",
   "trophy-claimed",
   "group-message-sent",
@@ -233,6 +234,7 @@ const isSleeping = computed(() => {
 });
 const isRunningInGroup = computed(() => Boolean(props.group?.running?.includes(employeeId.value)));
 const canStopReply = computed(() => !props.readonly && (isMine.value || Boolean(props.group?.canManage || props.group?.isCreator || props.group?.isAdmin)));
+const canConfigureCapabilities = computed(() => !props.readonly && (isMine.value || Boolean(props.group?.canManage || props.group?.isCreator || props.group?.isAdmin)));
 let stoppingReplyTimer = 0;
 function clearStoppingReply() {
   clearTimeout(stoppingReplyTimer);
@@ -1095,6 +1097,16 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="header-controls">
+        <button
+          v-if="canConfigureCapabilities"
+          type="button"
+          class="mini-glass-btn"
+          title="技能 / MCP 配置"
+          aria-label="技能 / MCP 配置"
+          @click="emit('open-capabilities', groupEmp || { id: employeeId, name: npcName, avatar: npcAvatar, mine: isMine })"
+        >
+          <Icon name="plug" :size="14" />
+        </button>
         <button type="button" class="mini-glass-btn" title="镜头定位到该同事" aria-label="定位同事" @click="emit('fly-to', employeeId)">
           🎯
         </button>

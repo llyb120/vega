@@ -1595,7 +1595,8 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "groups") {
       if (path[2] === "tasks" && path[5] === "credential") setHeader(event, "Cache-Control", "no-store");
-      return await groupRoute(path, method, a, who, getRequestURL(event).searchParams);
+      if (path[2] === "employees" && ["capabilities", "skills", "mcp"].includes(path[4])) setHeader(event, "Cache-Control", "no-store");
+      return await groupRoute(path, method, a, who, getRequestURL(event).searchParams, publicOrigin(event));
     }
     if (path[0] === "runtime") {
       check(method === "GET" && path.length === 1, 405, "GET required");
@@ -2436,7 +2437,7 @@ async function taskChromeRoute(who: Principal, employee: Employee, task: Task, s
 }
 
 /** 群聊 (groups.ts). Reading is open to every user in the group; changing anything needs a non-viewer account. */
-async function groupRoute(path: string[], method: string, a: Obj, who: Principal, query: URLSearchParams) {
+async function groupRoute(path: string[], method: string, a: Obj, who: Principal, query: URLSearchParams, origin?: string) {
   const { engine, store } = app(), groups = engine.groups, user = who.user;
   if (path.length === 1 && method === "GET") return await groups.list(user);
   if (path[1] === "directory" && method === "GET") return await groups.directory();
@@ -2588,6 +2589,33 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (path[2] === "employees") {
     if (path.length === 3 && method === "POST") { await groups.addEmployee(user, id, a.employeeId); return { ok: true }; }
     if (path.length === 5 && path[4] === "delete" && method === "POST") return await groups.removeEmployee(user, id, path[3]);
+    if (path.length >= 5 && ["capabilities", "skills", "mcp"].includes(path[4])) {
+      const employeeId = decodeURIComponent(path[3]);
+      const access = await groups.employeeCapabilitiesAccess(user, id, employeeId);
+      const subPath = path.slice(4);
+      const result = await employeeCapabilities(access.employee, user, method, subPath, a, {
+        origin,
+        oauth: engine.mcpOAuth,
+        onMcpChanged: (empId) => engine.invalidateEmployeeMcp(empId),
+        groupAccess: { canEdit: access.canEdit },
+      });
+      if (!access.isOwner && method === "POST") {
+        const actionLabel =
+          subPath[0] === "mcp" && subPath.length === 1
+            ? "更新了"
+            : subPath[0] === "mcp" && subPath[1] === "oauth" && subPath[2] === "revoke"
+              ? "清除了 OAuth 授权并更新了"
+              : subPath[0] === "skills" && subPath[1] === "upload"
+                ? "上传更新了"
+                : subPath[0] === "skills" && subPath[2] === "delete"
+                  ? "移除了"
+                  : "";
+        if (actionLabel) {
+          await groups.notifyCapabilityChange(id, user.id, access.profile.name, actionLabel).catch(() => {});
+        }
+      }
+      return result;
+    }
   }
   if (path[2] === "tasks" && path.length === 3 && method === "GET") {
     const result = await groups.tasks(user, id);

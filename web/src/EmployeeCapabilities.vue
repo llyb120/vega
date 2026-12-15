@@ -2,7 +2,7 @@
 import { nextTick, onMounted, onBeforeUnmount, ref } from "vue";
 import { buildMcpConfig, extractMcpEntries } from "../../shared/mcp-config";
 import Icon from "./Icon.vue";
-const props = defineProps({ api: Function, employeeId: String });
+const props = defineProps({ api: Function, employeeId: String, groupId: String });
 const emit = defineEmits(["error", "notice"]);
 const MCP_PLACEHOLDER = '{\n  "url": "https://example.com/mcp"\n}';
 const MCP_TEMPLATES = {
@@ -18,7 +18,9 @@ const OAUTH_POLL_INTERVAL_MS = 1500;
 const OAUTH_POLL_TIMEOUT_MS = 10 * 60 * 1000;
 const oauthPending = ref({});
 const oauthTimers = new Map(); // name -> { timer, state, deadline, inFlight }
-const base = `/employees/${props.employeeId}`;
+const base = props.groupId
+  ? `/groups/${encodeURIComponent(props.groupId)}/employees/${encodeURIComponent(props.employeeId)}`
+  : `/employees/${encodeURIComponent(props.employeeId)}`;
 let disposed = false;
 const confirm = window.confirm.bind(window);
 function loadMcp(entries) {

@@ -47,6 +47,7 @@ import { commandTextForBot, isImeEvent, hasActionModifier } from "./mention.js";
 const GroupPixelTown = defineVaporAsyncComponent(() => import("./GroupPixelTown.vue"));
 const TownStreetStrip = defineVaporAsyncComponent(() => import("./TownStreetStrip.vue"));
 const TaskDetail = defineVaporAsyncComponent(() => import("./TaskDetail.vue"));
+const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
 
 // One group chat (or, without groupId, the form that creates one). Live updates arrive as `revision` bumps.
 const props = defineProps({
@@ -1535,6 +1536,7 @@ watch(() => props.groupId, (id) => {
   stageMode.value = stageModePref.syncGroup(props.user);
   officeStyle.value = officeStylePref.syncGroup(props.user);
   closeTownTask();
+  closeCapabilities();
   if (id && stageMode.value === "town") void run(loadWork);
 });
 
@@ -1639,6 +1641,23 @@ function openTownAlertByEmployee(employeeId) {
   }
 }
 
+const capBot = ref(null);
+function openCapabilities(bot) {
+  if (!bot?.id || readonly.value) return;
+  const full = (group.value?.employees || []).find((item) => item.id === bot.id) || bot;
+  if (!(full.mine || canManageGroup.value)) return;
+  capBot.value = {
+    id: full.id,
+    name: full.name || "热心市民",
+    avatar: full.avatar || "",
+    mine: Boolean(full.mine),
+    ownerName: full.ownerName || "",
+  };
+}
+function closeCapabilities() {
+  capBot.value = null;
+}
+
 function closeTownTask() {
   townTaskReq++;
   townTaskKey.value = null;
@@ -1700,6 +1719,14 @@ function onStageShortcut(event) {
     event.preventDefault();
     event.stopPropagation();
     toggleStageMode();
+    return;
+  }
+  if (event.key === "Escape" && capBot.value) {
+    if (typeof document !== "undefined" && document.querySelector(".group-cap-modal .skill-detail")) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.stopPropagation();
+    closeCapabilities();
     return;
   }
   if (event.key === "Escape" && townTaskKey.value) {
@@ -1794,11 +1821,12 @@ onBeforeUnmount(() => {
           :employee-event="employeeEvent"
           :readonly="readonly"
           :active="active && stageMode === 'town'"
-          :task-detail-open="Boolean(townTaskKey)"
+          :task-detail-open="Boolean(townTaskKey || capBot)"
           @switch-classic="setStageMode('classic')"
           @update:office-style="setOfficeStyle"
           @open-panel="panel = !panel"
           @open-task="openTownTask"
+          @open-capabilities="openCapabilities"
           @open-employee="openGroupMemberChat($event)"
           @open-private-employee="emit('open-employee', $event)"
           @refresh-group="run(() => load(false, { incremental: true }))"
@@ -1820,7 +1848,33 @@ onBeforeUnmount(() => {
         </PageHeader>
         <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
         <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
-      </template>
+        <div v-if="capBot" class="town-task-backdrop group-cap-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeCapabilities">
+        <section class="town-task-modal group-cap-modal" role="dialog" aria-modal="true" :aria-label="capBot.name + ' 技能与 MCP 配置'">
+          <header class="town-task-head">
+            <div class="town-task-title">
+              <span class="cap-modal-avatar"><EmployeeAvatar :employee-id="capBot.id" :name="capBot.name" :avatar="capBot.avatar" /></span>
+              <h3>{{ capBot.name }} · 技能 / MCP</h3>
+              <span v-if="!capBot.mine" class="badge">{{ capBot.ownerName ? capBot.ownerName + '的热心市民' : '群管理员协作' }}</span>
+            </div>
+            <div class="town-task-head-actions">
+              <button type="button" class="icon sm" aria-label="关闭技能与 MCP 配置" title="关闭 (Esc)" @click="closeCapabilities">
+                <Icon name="close" :size="15" />
+              </button>
+            </div>
+          </header>
+          <div class="town-task-body group-cap-body">
+            <EmployeeCapabilities
+              :key="groupId + ':' + capBot.id"
+              :api="api"
+              :employee-id="capBot.id"
+              :group-id="groupId"
+              @error="error = $event"
+              @notice="showNotice"
+            />
+          </div>
+        </section>
+      </div>
+    </template>
       <div class="group-body" :class="{ 'town-overlay-host': stageMode === 'town' }">
         <section
           v-if="stageMode === 'classic'"
@@ -2050,6 +2104,7 @@ onBeforeUnmount(() => {
             <ul class="member-list">
               <li v-for="e in group.employees" :key="e.id"><span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
                 <button type="button" class="link member-name truncate" :title="'在群里 @' + e.name + ' 对话'" @click="openGroupMemberChat(e.id)">{{ e.name }}<small>{{ e.mine ? (e.sleeping ? '我的 · 睡眠中' : '我的') : ((e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '')) }}</small></button>
+                <button v-if="(e.mine || canManageGroup) && !readonly" type="button" class="ghost sm member-cap-btn" :aria-label="'配置 ' + e.name + ' 的技能与 MCP'" title="技能 / MCP 配置" @click="openCapabilities(e)"><Icon name="plug" :size="13" /><span>技能/MCP</span></button>
                 <button v-if="(e.mine || canManageGroup) && !readonly" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
             </ul>
             <div v-if="!readonly" class="invite-box">
@@ -2135,6 +2190,32 @@ onBeforeUnmount(() => {
               @open-browser="emit('open-browser', $event)"
               @open-settings="emit('open-settings', $event)"
               @credential-submitted="onTownCredentialSubmitted"
+            />
+          </div>
+        </section>
+      </div>
+      <div v-if="capBot" class="town-task-backdrop group-cap-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="closeCapabilities">
+        <section class="town-task-modal group-cap-modal" role="dialog" aria-modal="true" :aria-label="capBot.name + ' 技能与 MCP 配置'">
+          <header class="town-task-head">
+            <div class="town-task-title">
+              <span class="cap-modal-avatar"><EmployeeAvatar :employee-id="capBot.id" :name="capBot.name" :avatar="capBot.avatar" /></span>
+              <h3>{{ capBot.name }} · 技能 / MCP</h3>
+              <span v-if="!capBot.mine" class="badge">{{ capBot.ownerName ? capBot.ownerName + '的热心市民' : '群管理员协作' }}</span>
+            </div>
+            <div class="town-task-head-actions">
+              <button type="button" class="icon sm" aria-label="关闭技能与 MCP 配置" title="关闭 (Esc)" @click="closeCapabilities">
+                <Icon name="close" :size="15" />
+              </button>
+            </div>
+          </header>
+          <div class="town-task-body group-cap-body">
+            <EmployeeCapabilities
+              :key="groupId + ':' + capBot.id"
+              :api="api"
+              :employee-id="capBot.id"
+              :group-id="groupId"
+              @error="error = $event"
+              @notice="showNotice"
             />
           </div>
         </section>
@@ -2268,6 +2349,12 @@ onBeforeUnmount(() => {
 .member-name small.role-admin { color: var(--accent-text); font-weight: 500; }
 .member-admin-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
 .member-admin-btn.active { color: var(--accent-text); background: var(--accent-soft); }
+.member-cap-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
+.group-cap-backdrop { z-index: 68; }
+.group-cap-modal { width: min(960px, 100%); }
+.group-cap-body { padding: 0; }
+.group-cap-body :deep(.capabilities) { padding: 16px 20px 24px; }
+.cap-modal-avatar { display: inline-grid; flex: none; width: 24px; height: 24px; overflow: hidden; border-radius: 7px; background: var(--accent-soft); }
 button.member-name { cursor: pointer; }
 button.member-name:hover { text-decoration: underline; }
 .invite-box { margin-top: 8px; }

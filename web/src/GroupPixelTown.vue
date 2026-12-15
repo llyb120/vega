@@ -78,6 +78,7 @@ const emit = defineEmits([
   "update:office-style",
   "open-panel",
   "open-task",
+  "open-capabilities",
   "open-employee",
   "open-private-employee",
   "refresh-group",
@@ -2163,6 +2164,7 @@ defineExpose({ openNpcDrawer });
         @sheet-height-change="onDrawerSheetHeight"
         @fly-to="engine?.flyToNpc($event)"
         @open-task="emit('open-task', { ...$event, returnLabel: '返回同事面板' })"
+        @open-capabilities="emit('open-capabilities', $event)"
         @select-npc="openNpcDrawer($event)"
         @trophy-claimed="upsertTrophy"
         @group-message-sent="emit('refresh-group')"

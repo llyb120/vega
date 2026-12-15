@@ -21,6 +21,8 @@ export type EmployeeCapabilitiesOptions = {
   origin?: string;
   oauth?: McpOAuthManager;
   onMcpChanged?: (employeeId: string) => void;
+  /** Group-scoped override (only passed by /api/groups/:groupId/employees/:employeeId/... routes). */
+  groupAccess?: { canEdit: boolean };
 };
 
 const migratedStores = new WeakSet<Store>();
@@ -68,9 +70,9 @@ export async function employeeCapabilities(
   options: EmployeeCapabilitiesOptions = {},
 ) {
   await migrateEmployeeCapabilities(employee.store);
-  check(await employee.accessible(user), 404, "Employee not found");
+  if (!options.groupAccess) check(await employee.accessible(user), 404, "Employee not found");
   check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
-  const store = employee.store, id = employee.employeeId, canEdit = await canConfigureEmployee(employee, user);
+  const store = employee.store, id = employee.employeeId, canEdit = options.groupAccess ? options.groupAccess.canEdit : await canConfigureEmployee(employee, user);
   const config = await store.object<Obj>("employee-capabilities", id) || {};
   if (method === "GET" && path[0] === "capabilities" && path.length === 1) {
     const masked = canEdit ? maskedConfig({ model: "", provider: {}, mcp: config.mcp || {} }).mcp : undefined;
@@ -87,7 +89,13 @@ export async function employeeCapabilities(
       }),
     };
   }
-  check(canEdit, 403, "只有这位热心市民的创建者可以查看或修改 Skill / MCP 配置详情");
+  check(
+    canEdit,
+    403,
+    options.groupAccess
+      ? "只有群主、群管理员或这位热心市民的归属用户可以查看或修改 Skill / MCP 配置详情"
+      : "只有这位热心市民的创建者可以查看或修改 Skill / MCP 配置详情",
+  );
   if (path[0] === "mcp" && path.length === 1 && method === "POST") {
     const mcp = body.mcp;
     check(mcp && typeof mcp === "object" && !Array.isArray(mcp) && Object.keys(mcp).length <= 50, 400, "MCP配置必须为对象，最多50项");

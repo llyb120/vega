@@ -431,6 +431,21 @@ export class Groups {
     if (group.memberSessions[employeeId]) this.engine.cancel(group.memberSessions[employeeId]);
     return { ok: true };
   }
+  /** Access to a group bot's Skill / MCP settings: group creator, group admins, or the bot's owner (non-viewer) may edit. */
+  async employeeCapabilitiesAccess(viewer: Viewer, groupId: string, employeeId: string) {
+    const group = await this.mine(viewer, groupId);
+    check(group.employees.some((e) => e.id === employeeId), 404, "这位热心市民不在群中");
+    const employee = await this.employee(employeeId);
+    check(employee, 404, "这位热心市民不在群中");
+    const profile = await employee.profile();
+    const isOwner = profile.ownerId === viewer.id;
+    const canEdit = viewer.role !== "viewer" && (isOwner || this.canManage(group, viewer.id));
+    return { group, employee, profile, isOwner, canEdit };
+  }
+  async notifyCapabilityChange(groupId: string, actorId: string, employeeName: string, actionLabel: string) {
+    const actorName = (await this.userRows([actorId])).get(actorId)?.name || "管理员";
+    await this.notice(groupId, `${actorName} ${actionLabel}热心市民「${employeeName}」的技能 / MCP 配置`);
+  }
   /** Creator or group admin: delete the group, its conversation and every member's session in it. */
   async remove(viewer: Viewer, groupId: string) {
     const group = await this.mine(viewer, groupId);
