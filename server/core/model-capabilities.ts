@@ -1,4 +1,5 @@
 import builtinModelCapabilities from "../../shared/builtin-model-capabilities.json";
+import { resolveEffectiveProtocol } from "../../shared/user-config";
 import { assert, object, type Obj } from "./util";
 
 type BuiltinModelCapability = {
@@ -186,6 +187,7 @@ export function convertCatalog(
   meta?: Obj,
   catalog?: Obj,
   preset = "",
+  providerApi?: string,
 ) {
   const source = meta || catalog?.[preset],
     known = source?.models || {},
@@ -205,19 +207,22 @@ export function convertCatalog(
         ? entry.supported_parameters.includes("tools")
         : (info?.tool_call ?? true);
     if (!toolCall) continue;
+    const name = entry.name || entry.display_name || info?.name;
     const endpoints = entry.supported_endpoints;
     let api: string | undefined;
-    if (Array.isArray(endpoints)) {
+    const hasExplicitEndpoints = Array.isArray(endpoints);
+    if (hasExplicitEndpoints) {
       if (/claude/i.test(id) && endpoints.includes("/messages")) api = "anthropic-messages";
       else if (/^(?:gpt-[56]|o[34])(?:[.:-]|$)/i.test(id.split("/").at(-1)) && endpoints.includes("/responses")) api = "openai-responses";
       else if (endpoints.includes("/chat/completions")) api = "openai-completions";
       else if (endpoints.includes("/responses")) api = "openai-responses";
       else if (endpoints.includes("/messages")) api = "anthropic-messages";
+    } else if (providerApi === "auto") {
+      api = resolveEffectiveProtocol("auto", id, name);
     } else api = npmAPI(providerInfo?.provider?.npm || npm);
     if (!api) continue;
     const model: Obj = {};
-    if (api !== "openai-completions") model.api = api;
-    const name = entry.name || entry.display_name || info?.name;
+    if (api !== "openai-completions" && (hasExplicitEndpoints || providerApi !== "auto")) model.api = api;
     if (name) model.name = name;
     const metadata = preset === "opendesign" ? entry.metadata || {} : {},
       context =

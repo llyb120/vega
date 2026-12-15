@@ -2,7 +2,7 @@
 import Icon from "./Icon.vue";
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { catalogContextModels, modelContext, parseContextTokens, serializeContextRules, validateContextRules } from "../../shared/context-rules";
-import { isPersonalBlockedPreset } from "../../shared/user-config";
+import { isPersonalBlockedPreset, resolveEffectiveProtocol } from "../../shared/user-config";
 const confirm = window.confirm.bind(window);
 const props = defineProps({ api: Function, config: Object, userId: String, personal: Boolean });
 const emit = defineEmits(["saved", "error", "notice"]);
@@ -13,6 +13,7 @@ const presets = ref([]),
   name = ref(""),
   preset = ref("openai-compatible"),
   apiType = ref("openai-completions"),
+  lastApiType = ref("openai-completions"),
   baseURL = ref(""),
   apiKey = ref(""),
   modelMap = ref({}),
@@ -32,6 +33,7 @@ let pollTimer,
   polling = false;
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const protocols = [
+  ["auto", "自适应"],
   ["openai-completions", "OpenAI Chat"],
   ["openai-responses", "OpenAI Responses"],
   ["anthropic-messages", "Anthropic"],
@@ -144,6 +146,7 @@ function edit(key, raw) {
   preset.value = props.personal && isPersonalBlockedPreset(rawPreset) ? "openai-compatible" : rawPreset;
   site.value = !props.personal && (raw?.preset === "workbuddy" || raw?.options?.codebuddySource === "workbuddy") ? "workbuddy" : "global";
   apiType.value = raw?.api || "openai-completions";
+  lastApiType.value = apiType.value;
   baseURL.value =
     raw?.options?.baseURL ||
     raw?.baseURL ||
@@ -199,6 +202,7 @@ function choosePreset() {
   apiType.value = /minimax|kimi-code/.test(preset.value)
     ? "anthropic-messages"
     : "openai-completions";
+  lastApiType.value = apiType.value;
   if (creating.value) {
     id.value =
       preset.value === "openai-compatible"
@@ -207,6 +211,29 @@ function choosePreset() {
     name.value = p?.name || "";
   }
   modelMap.value = {};
+}
+function onProtocolChange() {
+  const prev = lastApiType.value;
+  const next = apiType.value;
+  if (prev !== next) {
+    const updated = {};
+    for (const [k, v] of Object.entries(modelMap.value || {})) {
+      const item = { ...v };
+      if (item.api === prev || item.api === "auto" || (next === "auto" && item.api === "openai-completions")) {
+        delete item.api;
+      }
+      updated[k] = item;
+    }
+    modelMap.value = updated;
+    lastApiType.value = next;
+  }
+}
+function modelProtocolBadge(key, m) {
+  const effective = resolveEffectiveProtocol(m?.api || apiType.value, m?.localModel || key, m?.name);
+  if (apiType.value !== "auto" && (!m?.api || effective === apiType.value)) return "";
+  if (effective === "anthropic-messages") return "v1/messages";
+  if (effective === "openai-responses") return "Responses";
+  return "OpenAI";
 }
 function provider() {
   const row = {
@@ -223,6 +250,18 @@ function provider() {
   if (rules.length) row.contextRules = rules;
   else delete row.contextRules;
   if (!source.value) {
+    const prevApi = draft.value.api || "openai-completions";
+    if (apiType.value !== prevApi) {
+      for (const m of Object.values(row.models || {})) {
+        if (
+          m &&
+          typeof m === "object" &&
+          (m.api === prevApi || m.api === "auto" || (apiType.value === "auto" && m.api === "openai-completions"))
+        ) {
+          delete m.api;
+        }
+      }
+    }
     row.api = apiType.value;
     row.options.baseURL = baseURL.value.trim();
     // Keep masked keys at their saved path so mergeSecrets can restore them.
@@ -547,8 +586,9 @@ onBeforeUnmount(() => {
             <label>服务商类型<select v-model="preset" @change="choosePreset"><option v-for="p in availablePresets" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
             <label>名称<input v-model="name" required :placeholder="personal ? '例如：我的 OpenAI' : '例如：我的 CodeBuddy'" /></label>
             <template v-if="!source">
-              <label>接口格式<select v-model="apiType"><option v-for="[value, label] in protocols" :key="value" :value="value">{{ label }}</option></select></label>
+              <label>接口格式<select v-model="apiType" @change="onProtocolChange"><option v-for="[value, label] in protocols" :key="value" :value="value">{{ label }}</option></select></label>
               <label>API 地址<input v-model="baseURL" required type="url" placeholder="https://api.example.com/v1" /></label>
+              <p v-if="apiType === 'auto'" class="hint span-2 auto-protocol-hint">自适应模式：Anthropic / Claude 模型默认使用 <code>v1/messages</code> 协议，其余模型使用 OpenAI Chat 协议。</p>
               <label class="span-2">API Key<input v-model="apiKey" type="password" autocomplete="off" :placeholder="apiKey === '__stored_secret__' ? '已保存，留原值保留' : personal ? '输入 API Key（不支持环境变量模板）' : 'API Key 或 {env:NAME}'" /></label>
             </template>
           </div>
@@ -581,6 +621,7 @@ onBeforeUnmount(() => {
             <p v-if="!visibleModels.length" class="hint model-empty">{{ Object.keys(modelMap).length ? '没有匹配的模型' : '还没有模型，点“获取模型”或手动添加。' }}</p>
             <div v-for="[key, m] in visibleModels" :key="key" class="model-row" :class="{ open: editingModel === key }">
               <button type="button" class="model-name" :aria-expanded="editingModel === key" @click="editingModel = editingModel === key ? '' : key"><Icon name="right" :size="12" class="chev" /><span><strong>{{ m.name || key }}</strong><small>{{ key }}</small></span></button>
+              <span v-if="!source && modelProtocolBadge(key, m)" class="badge" :class="{ ok: modelProtocolBadge(key, m) === 'v1/messages' }">{{ modelProtocolBadge(key, m) }}</span>
               <span v-if="m.supportsImages || m.modalities?.input?.includes('image')" class="badge info">图片</span>
               <span v-if="m.supportsVideo || m.modalities?.input?.includes('video')" class="badge info">视频</span>
               <span v-if="m.reasoning" class="badge">思考</span>
@@ -657,6 +698,7 @@ onBeforeUnmount(() => {
 .form-section { min-width: 0; margin: 0; padding: 0; border: 0; }
 .form-section legend { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; padding: 0; color: var(--text); font-size: 13px; font-weight: 600; }
 .provider-login { display: grid; gap: 10px; margin-top: 12px; }
+.auto-protocol-hint { margin: -4px 0 0; }
 .login-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .login-progress > div { display: grid; gap: 6px; justify-items: start; }
 .model-tools { display: flex; gap: 6px; margin-bottom: 8px; }

@@ -10,6 +10,7 @@ import {
   isPersonalAllowedProtocol,
   isPersonalBlockedPreset,
   isUserScopedSelection,
+  resolveEffectiveProtocol,
   stripUserPrefix,
   toUserScopedSelection,
 } from "../../shared/user-config";
@@ -434,9 +435,10 @@ export class Catalog {
           preset?.modelsDev ? metadata?.data?.[catalogID] : undefined,
           metadata?.data,
           catalogID,
+          p.api,
         );
         for (const model of Object.values(models) as Obj[])
-          if (!model.api) model.api = p.api;
+          if (!model.api && p.api && p.api !== "auto") model.api = p.api;
         if (p.localAuth === "claude-code") {
           for (const alias of [
             "sonnet",
@@ -599,7 +601,7 @@ export class Catalog {
               displayId: `${id}/${key}`,
               name: m.name || key,
               variants,
-              api: m.api || p.api,
+              api: resolveEffectiveProtocol(m.api || p.api, m.localModel || key, m.name),
               supportsImages:
                 m.supportsImages ??
                 m.modalities?.input?.includes("image") ??
@@ -644,7 +646,7 @@ export class Catalog {
               id: `${id}/${key}`,
               name: m.name || key,
               variants,
-              api: m.api || p.api,
+              api: resolveEffectiveProtocol(m.api || p.api, m.localModel || key, m.name),
               supportsImages:
                 m.supportsImages ??
                 m.modalities?.input?.includes("image") ??

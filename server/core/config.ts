@@ -6,6 +6,7 @@ import { normalizeModelCost, validateModelCost } from "../../shared/model-cost";
 import {
   isPersonalAllowedProtocol,
   isUserScopedSelection,
+  resolveEffectiveProtocol,
   stripUserPrefix,
   type ProviderScope,
   type SceneKey,
@@ -310,6 +311,7 @@ export const protocols = [
   "anthropic-messages",
   "codebuddy",
 ];
+export const providerProtocols = ["auto", ...protocols];
 
 export const SCENE_KEYS = ["lightweight", "coding", "computer", "ui_polish"] as const;
 export function isVisionRequiredScene(scene: string) {
@@ -427,12 +429,13 @@ export function resolveModel(
     ...object(m.variants?.[variant]),
     ...(epic ? { reasoningEffort: "max" } : {}),
   } as Record<string, any>;
-  const api =
+  const rawApi =
     m.api ||
     p.api ||
     (String(p.npm).includes("anthropic")
       ? "anthropic-messages"
       : "openai-completions");
+  const api = resolveEffectiveProtocol(rawApi, modelId, m.name);
   assert(protocols.includes(api), `Unsupported protocol ${api}`);
   if (userScoped || !allowLocalAuth) {
     assert(
@@ -526,6 +529,9 @@ export function validateConfig(c: Config) {
   validateCodingExecutor(c.codingExecutor);
   validatePhaseBudgets(c.phaseBudgets);
   for (const [pid, p] of Object.entries(c.provider || {})) {
+    if (p.api !== undefined) {
+      assert(providerProtocols.includes(p.api), `Unsupported protocol ${p.api}`);
+    }
     validateContextRules(p.contextRules);
     validateProviderPricing(p, pid);
   }

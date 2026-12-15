@@ -19,10 +19,38 @@ export const PERSONAL_BLOCKED_PRESETS = [
 ] as const;
 
 export const PERSONAL_ALLOWED_PROTOCOLS = [
+  "auto",
   "openai-completions",
   "openai-responses",
   "anthropic-messages",
 ] as const;
+
+const ANTHROPIC_MODEL_ID_RE = /(?:^|[/.:_-])claude(?:$|[/.:_@\[\d-])|(?:^|[/.:_-])anthropic(?:$|[/.:_-])/i;
+const ANTHROPIC_MODEL_NAME_RE = /(?:^|[\s/:._-])(?:claude|anthropic)(?:$|[\s/:._\-\d])/i;
+
+/** Whether a model ID or display name identifies an Anthropic / Claude model. */
+export function isAnthropicModel(modelId?: string | null, modelName?: string | null): boolean {
+  const id = String(modelId || "").trim();
+  if (id && ANTHROPIC_MODEL_ID_RE.test(id)) return true;
+  const name = String(modelName || "").trim();
+  return !!name && ANTHROPIC_MODEL_NAME_RE.test(name);
+}
+
+/**
+ * Resolve the concrete wire protocol for a model.
+ * When `rawApi` is `"auto"` (自适应): Anthropic/Claude models use `"anthropic-messages"` (`/v1/messages`),
+ * and all other models use `"openai-completions"` (OpenAI Chat).
+ */
+export function resolveEffectiveProtocol(
+  rawApi?: string | null,
+  modelId?: string | null,
+  modelName?: string | null,
+): string {
+  if (rawApi === "auto") {
+    return isAnthropicModel(modelId, modelName) ? "anthropic-messages" : "openai-completions";
+  }
+  return rawApi || "openai-completions";
+}
 
 export const USER_SCENE_KEYS: readonly SceneKey[] = [
   "lightweight",
