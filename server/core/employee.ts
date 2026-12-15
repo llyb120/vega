@@ -8945,6 +8945,7 @@ export class Employee {
           }
           stored.ownerId ||= planned.execution?.ownerId || initial.ownerId || undefined;
           if (planned.scheduleTemplateId && !stored.scheduleTemplateId) stored.scheduleTemplateId = planned.scheduleTemplateId;
+          if (planned.group?.groupId && !stored.taskGroupId) stored.taskGroupId = planned.group.groupId;
           stored.scene ||= scene;
           scene = stored.scene;
           await this.store.saveSession(stored);
@@ -8964,6 +8965,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
             planned.scheduleTemplateId || planned.chainId || planned.id),

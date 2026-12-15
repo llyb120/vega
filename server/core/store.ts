@@ -24,6 +24,35 @@ type UsageRow = UsageScope & UsageCounts & {
   estimatedNanos?: number;
   usageComplete?: boolean;
 };
+export type UsageDimension = "task" | "employee" | "user" | "group" | "model" | "scene";
+export type UsageSortKey = "created" | "total" | "cost" | "n" | "cacheRate" | "last";
+export type UsageQueryFilter = {
+  userId?: string;
+  employeeId?: string;
+  groupId?: string;
+  model?: string;
+  scene?: string;
+  from?: number;
+  to?: number;
+  providerScope?: "system" | "user";
+};
+export type UsageBreakdownRow = UsageTotals & {
+  key: string;
+  provider?: string;
+  providerScope?: "system" | "user";
+  first: number;
+  last: number;
+  distinctTasks: number;
+  distinctEmployees: number;
+  distinctUsers: number;
+  hasSystemScope?: boolean;
+  hasUserScope?: boolean;
+};
+export type UsageTrendPoint = UsageTotals & {
+  at: number;
+  hasSystemScope?: boolean;
+  hasUserScope?: boolean;
+};
 export type DailyTokenUsageTotals = {
   total: number;
   missingUsage: number;
@@ -223,6 +252,8 @@ export type Session = {
   readerIds?: string[];
   /** A group chat's own session (no employee), or a member employee's session inside that group. */
   groupId?: string;
+  /** Originating group id when a task work/computer/phase session was dispatched from a group chat (kept distinct from groupId). */
+  taskGroupId?: string;
   /** Isolated computer session created by task_relay_computer. */
   relayComputer?: boolean;
   /** Legacy data only; ignored by the execution engine. */
@@ -719,6 +750,16 @@ export class Store {
   private json(path: string) {
     assert(/^\$(\.\w+)+$/.test(path), "Invalid message field");
     return this.db.dialect === "sqlite" ? `json_extract(data,'${path}')` : `JSON_UNQUOTE(JSON_EXTRACT(data,'${path}'))`;
+  }
+  private jsonOf(col: string, path: string) {
+    assert(/^\$(\.\w+)+$/.test(path), "Invalid message field");
+    return this.db.dialect === "sqlite" ? `json_extract(${col},'${path}')` : `JSON_UNQUOTE(JSON_EXTRACT(${col},'${path}'))`;
+  }
+  private jsonTextOf(col: string, path: string) {
+    const expr = this.jsonOf(col, path);
+    return this.db.dialect === "mysql"
+      ? `CASE WHEN ${expr} IS NULL OR ${expr}='' OR ${expr}='null' THEN NULL ELSE ${expr} END`
+      : `NULLIF(${expr},'')`;
   }
   private jsonLength(path: string) {
     return (this.db.dialect === "sqlite" ? "json_array_length" : "JSON_LENGTH") + `(data,'${path}')`;
@@ -1829,6 +1870,8 @@ export class Store {
       ownerId: source.ownerId,
       employeeId: source.employeeId,
       taskId: source.taskId,
+      ...(source.groupId ? { groupId: source.groupId } : {}),
+      ...(source.taskGroupId ? { taskGroupId: source.taskGroupId } : {}),
       ...(source.scheduleTemplateId ? { scheduleTemplateId: source.scheduleTemplateId } : {}),
       localAgent,
       localBrowser,
@@ -2115,35 +2158,98 @@ export class Store {
       unknownCost: Number(row?.unknownCost) || 0,
     };
   }
-  private usageFilter(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user" }, withUser = true, withScope = true) {
+  private usageFromFilter(
+    opts: UsageQueryFilter,
+    cfg: {
+      withUser?: boolean;
+      withScope?: boolean;
+      withEmployee?: boolean;
+      withGroup?: boolean;
+      withModel?: boolean;
+      withScene?: boolean;
+      requireGroupJoin?: boolean;
+    } = {},
+  ) {
+    const withUser = cfg.withUser !== false;
+    const withScope = cfg.withScope !== false;
+    const withEmployee = cfg.withEmployee !== false;
+    const withGroup = cfg.withGroup !== false;
+    const withModel = cfg.withModel !== false;
+    const withScene = cfg.withScene !== false;
+    const needGroup = Boolean(cfg.requireGroupJoin || (withGroup && opts.groupId));
+    const alias = needGroup ? "u" : "";
+    const p = alias ? "u." : "";
+    const dataCol = `${p}data`;
+    const modelExpr = `COALESCE(${this.jsonTextOf(dataCol, "$.modelId")},${this.jsonTextOf(dataCol, "$.model")},'')`;
+    let from = "FROM token_usage";
+    let groupExpr = "";
+    if (needGroup) {
+      const sessExpr = this.jsonTextOf("u.data", "$.session");
+      from = `FROM token_usage u LEFT JOIN employee_tasks _gt ON u.task!='' AND _gt.id=u.task LEFT JOIN sessions _gs ON ${sessExpr} IS NOT NULL AND _gs.id=${sessExpr}`;
+      groupExpr = `COALESCE(${this.jsonTextOf("u.data", "$.groupId")},NULLIF(_gt.group_id,''),${this.jsonTextOf("_gs.data", "$.groupId")},'')`;
+    }
     const params: unknown[] = [], where: string[] = [];
-    if (withUser && opts.userId) { where.push("user=?"); params.push(opts.userId); }
+    if (withUser && opts.userId) { where.push(`${p}user=?`); params.push(opts.userId); }
     if (withScope && (opts.providerScope === "system" || opts.providerScope === "user")) {
-      where.push("provider_scope=?");
+      where.push(`${p}provider_scope=?`);
       params.push(opts.providerScope);
     }
-    if (opts.from) { where.push("at>=?"); params.push(opts.from); }
-    if (opts.to) { where.push("at<=?"); params.push(opts.to); }
-    return { filter: where.length ? " WHERE " + where.join(" AND ") : "", params };
+    if (withEmployee && opts.employeeId) {
+      if (opts.employeeId === "__none__") where.push(`COALESCE(${p}employee,'')=''`);
+      else { where.push(`${p}employee=?`); params.push(opts.employeeId); }
+    }
+    if (withScene && opts.scene) {
+      if (opts.scene === "__none__") where.push(`COALESCE(${p}scene,'')=''`);
+      else { where.push(`${p}scene=?`); params.push(opts.scene); }
+    }
+    if (withModel && opts.model) {
+      if (opts.model === "__none__") where.push(`${modelExpr}=''`);
+      else { where.push(`${modelExpr}=?`); params.push(opts.model); }
+    }
+    if (withGroup && opts.groupId) {
+      if (opts.groupId === "__none__") where.push(`${groupExpr}=''`);
+      else { where.push(`${groupExpr}=?`); params.push(opts.groupId); }
+    }
+    if (opts.from) { where.push(`${p}at>=?`); params.push(opts.from); }
+    if (opts.to) { where.push(`${p}at<=?`); params.push(opts.to); }
+    return { from, filter: where.length ? " WHERE " + where.join(" AND ") : "", params, alias, p, modelExpr, groupExpr };
   }
-  private usageTotalsSql() {
+  private usageTotalsSql(alias = "") {
     const isMysql = this.db.dialect === "mysql";
-    const sum = (key: string) => `COALESCE(SUM(${this.json("$." + key)}),0) ${key}`;
+    const col = alias ? `${alias}.data` : "data";
+    const sum = (key: string) => `COALESCE(SUM(${this.jsonOf(col, "$." + key)}),0) ${key}`;
     // Cast money explicitly: MySQL's JSON extraction returns text, and implicit SUM rounds via double.
-    const money = (key: string) => `SUM(CAST(${this.json("$." + key)} AS ${isMysql ? "DECIMAL(30,0)" : "INTEGER"})) ${key}`;
-    const absent = feeFields.map((key) => `${this.json("$." + key)} IS NULL`).join(" AND ");
-    const incomplete = `${this.json("$.usageComplete")} ${isMysql ? "= 'false'" : "= 0"}`;
-    const notIncomplete = `(${this.json("$.usageComplete")} IS NULL OR ${this.json("$.usageComplete")} ${isMysql ? "!= 'false'" : "!= 0"})`;
+    const money = (key: string) => `SUM(CAST(${this.jsonOf(col, "$." + key)} AS ${isMysql ? "DECIMAL(30,0)" : "INTEGER"})) ${key}`;
+    const absent = feeFields.map((key) => `${this.jsonOf(col, "$." + key)} IS NULL`).join(" AND ");
+    const incomplete = `${this.jsonOf(col, "$.usageComplete")} ${isMysql ? "= 'false'" : "= 0"}`;
+    const notIncomplete = `(${this.jsonOf(col, "$.usageComplete")} IS NULL OR ${this.jsonOf(col, "$.usageComplete")} ${isMysql ? "!= 'false'" : "!= 0"})`;
     return ["COUNT(*) n", ...usageFields.map(sum), ...feeFields.map(money),
       `SUM(CASE WHEN ${absent} THEN 1 ELSE 0 END) unknownCost`,
       `SUM(CASE WHEN ${absent} AND ${notIncomplete} THEN 1 ELSE 0 END) missingPrice`,
       `SUM(CASE WHEN ${incomplete} THEN 1 ELSE 0 END) missingUsage`].join(",");
   }
-  async tokenUsageByProviderScope(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user" } = {}): Promise<{ system: UsageTotals; user: UsageTotals }> {
+  private usageOrderSql(sort: UsageSortKey | undefined, fallback: string, prefix = "") {
+    const c = (name: string) => (prefix ? `${prefix}.${name}` : name);
+    switch (sort) {
+      case "total":
+        return `${c("total")} DESC,${c("n")} DESC,${c("lastAt")} DESC`;
+      case "cost":
+        return `(COALESCE(${c("reportedNanos")},0)+COALESCE(${c("estimatedNanos")},0)) DESC,${c("total")} DESC,${c("n")} DESC`;
+      case "n":
+        return `${c("n")} DESC,${c("total")} DESC,${c("lastAt")} DESC`;
+      case "cacheRate":
+        return `(CASE WHEN (${c("input")}+${c("cacheRead")}+${c("cacheWrite")})>0 THEN (${c("cacheRead")}*1.0)/(${c("input")}+${c("cacheRead")}+${c("cacheWrite")}) ELSE -1 END) DESC,${c("total")} DESC`;
+      case "last":
+        return `${c("lastAt")} DESC,${c("total")} DESC`;
+      default:
+        return fallback;
+    }
+  }
+  async tokenUsageByProviderScope(opts: UsageQueryFilter = {}): Promise<{ system: UsageTotals; user: UsageTotals }> {
     await this.ensureTokenUsageTable();
-    const { filter, params } = this.usageFilter(opts);
+    const { from, filter, params, alias, p } = this.usageFromFilter(opts);
     const rows = (await this.all(
-      `SELECT provider_scope,${this.usageTotalsSql()} FROM token_usage${filter} GROUP BY provider_scope`,
+      `SELECT ${p}provider_scope provider_scope,${this.usageTotalsSql(alias)} ${from}${filter} GROUP BY ${p}provider_scope`,
       ...params,
     )) as Obj[];
     const byScope: { system: UsageTotals; user: UsageTotals } = {
@@ -2201,13 +2307,13 @@ export class Store {
     });
   }
   /** Totals for every row in the range, summed in SQL so a range never loads its rows into the process. */
-  async tokenUsageSummary(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user"; includeScopeBreakdown?: boolean } = {}) {
+  async tokenUsageSummary(opts: UsageQueryFilter & { includeScopeBreakdown?: boolean } = {}) {
     await this.ensureTokenUsageTable();
-    const { filter, params } = this.usageFilter(opts);
-    const scope = this.usageFilter(opts, false);
+    const { from, filter, params, alias } = this.usageFromFilter(opts);
+    const scope = this.usageFromFilter(opts, { withUser: false, withEmployee: false, withGroup: false, withModel: false, withScene: false });
     const [row, userRows, byProviderScope] = await Promise.all([
-      this.one(`SELECT ${this.usageTotalsSql()} FROM token_usage${filter}`, ...params),
-      this.all(`SELECT DISTINCT user FROM token_usage${scope.filter} ORDER BY user`, ...scope.params),
+      this.one(`SELECT ${this.usageTotalsSql(alias)} ${from}${filter}`, ...params),
+      this.all(`SELECT DISTINCT ${scope.p}user user ${scope.from}${scope.filter} ORDER BY ${scope.p}user`, ...scope.params),
       opts.includeScopeBreakdown ? this.tokenUsageByProviderScope(opts) : Promise.resolve(undefined),
     ]);
     return {
@@ -2217,29 +2323,28 @@ export class Store {
     };
   }
   /** One page of per-task totals; recurring schedule runs merge under their template ID in SQL (SQLite & MySQL safe). */
-  async tokenUsageTasks(opts: { userId?: string; from?: number; to?: number; providerScope?: "system" | "user"; page?: number; pageSize?: number; includeProviderScopes?: boolean } = {}) {
+  async tokenUsageTasks(opts: UsageQueryFilter & { page?: number; pageSize?: number; sort?: UsageSortKey; includeProviderScopes?: boolean } = {}) {
     await this.ensureTokenUsageTable();
-    const { filter, params } = this.usageFilter(opts);
-    const page = Math.max(Math.trunc(opts.page || 1), 1), pageSize = Math.min(Math.max(Math.trunc(opts.pageSize || 20), 1), 100);
-    const rawTplJson = this.json("$.scheduleTemplateId");
-    const tplFromData = this.db.dialect === "mysql"
-      ? `CASE WHEN ${rawTplJson} IS NULL OR ${rawTplJson}='' OR ${rawTplJson}='null' THEN NULL ELSE ${rawTplJson} END`
-      : `NULLIF(${rawTplJson},'')`;
+    const { from, filter, params, alias, p } = this.usageFromFilter(opts);
+    const page = Math.max(Math.trunc(opts.page || 1), 1), pageSize = Math.min(Math.max(Math.trunc(opts.pageSize || 20), 1), 500);
+    const tplFromData = this.jsonTextOf(`${p}data`, "$.scheduleTemplateId");
     // Stage 1: group token_usage by indexed (user, task, employee) columns first.
     const scopeCols = opts.includeProviderScopes
-      ? ",MAX(CASE WHEN provider_scope='system' THEN 1 ELSE 0 END) hasSystem,MAX(CASE WHEN provider_scope='user' THEN 1 ELSE 0 END) hasUser"
+      ? `,MAX(CASE WHEN ${p}provider_scope='system' THEN 1 ELSE 0 END) hasSystem,MAX(CASE WHEN ${p}provider_scope='user' THEN 1 ELSE 0 END) hasUser`
       : "";
     const innerScopePass = opts.includeProviderScopes ? ",b.hasSystem,b.hasUser" : "";
     const outerScopeCols = opts.includeProviderScopes ? ",MAX(hasSystem) hasSystem,MAX(hasUser) hasUser" : "";
-    const rawGroup = `SELECT user,task,employee,MIN(at) firstAt,MAX(at) lastAt,MAX(${tplFromData}) dataScheduleTpl,${this.usageTotalsSql()}${scopeCols} FROM token_usage${filter} GROUP BY user,task,employee`;
+    const rawGroup = `SELECT ${p}user user,${p}task task,${p}employee employee,MIN(${p}at) firstAt,MAX(${p}at) lastAt,MAX(${tplFromData}) dataScheduleTpl,${this.usageTotalsSql(alias)}${scopeCols} ${from}${filter} GROUP BY ${p}user,${p}task,${p}employee`;
     // Stage 2: map recurring schedule child runs to their schedule_template_id (live employee_tasks or saved data.$.scheduleTemplateId).
     const resolvedTpl = `COALESCE(NULLIF(t.schedule_template_id,''),b.dataScheduleTpl)`;
     const resolvedTask = `COALESCE(${resolvedTpl},b.task)`;
     const mergedInner = `SELECT b.user,${resolvedTask} task,b.employee,b.firstAt,b.lastAt,b.n,b.input,b.output,b.cacheRead,b.cacheWrite,b.total,b.reportedNanos,b.estimatedNanos,b.unknownCost,b.missingPrice,b.missingUsage${innerScopePass},CASE WHEN ${resolvedTpl} IS NOT NULL AND b.task!=${resolvedTpl} THEN b.task ELSE NULL END runTaskId,CASE WHEN ${resolvedTpl} IS NOT NULL OR t.has_schedule=1 THEN 1 ELSE 0 END isSchedule,t.created rawCreated FROM (${rawGroup}) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task`;
     const mergedGroup = `SELECT user,task,employee,MIN(firstAt) firstAt,MAX(lastAt) lastAt,SUM(n) n,SUM(input) input,SUM(output) output,SUM(cacheRead) cacheRead,SUM(cacheWrite) cacheWrite,SUM(total) total,SUM(reportedNanos) reportedNanos,SUM(estimatedNanos) estimatedNanos,SUM(unknownCost) unknownCost,SUM(missingPrice) missingPrice,SUM(missingUsage) missingUsage${outerScopeCols},COUNT(DISTINCT runTaskId) scheduleRuns,MAX(isSchedule) isSchedule,MAX(rawCreated) maxTaskCreated FROM (${mergedInner}) m GROUP BY user,task,employee`;
     const sortCreated = "COALESCE(g.maxTaskCreated,tpl.created)";
-    const pageSql = `SELECT g.* FROM (${mergedGroup}) g LEFT JOIN employee_tasks tpl ON g.task!='' AND tpl.id=g.task ORDER BY (${sortCreated} IS NULL),${sortCreated} DESC,g.lastAt DESC,g.user,g.task,g.employee LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
-    const countSql = `SELECT COUNT(*) n FROM (SELECT DISTINCT b.user,${resolvedTask} task,b.employee FROM (SELECT user,task,employee,MAX(${tplFromData}) dataScheduleTpl FROM token_usage${filter} GROUP BY user,task,employee) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task) g`;
+    const defaultOrder = `(${sortCreated} IS NULL),${sortCreated} DESC,g.lastAt DESC,g.user,g.task,g.employee`;
+    const orderBy = this.usageOrderSql(opts.sort === "created" ? undefined : opts.sort, defaultOrder, "g");
+    const pageSql = `SELECT g.* FROM (${mergedGroup}) g LEFT JOIN employee_tasks tpl ON g.task!='' AND tpl.id=g.task ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
+    const countSql = `SELECT COUNT(*) n FROM (SELECT DISTINCT b.user,${resolvedTask} task,b.employee FROM (SELECT ${p}user user,${p}task task,${p}employee employee,MAX(${tplFromData}) dataScheduleTpl ${from}${filter} GROUP BY ${p}user,${p}task,${p}employee) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task) g`;
     let rows: any[];
     let total: number;
     if (page === 1) {
@@ -2264,6 +2369,147 @@ export class Store {
         ...(opts.includeProviderScopes ? { hasSystemScope: Boolean(Number(row.hasSystem)), hasUserScope: Boolean(Number(row.hasUser)) } : {}),
       })),
       total, page, pageSize,
+    };
+  }
+  /** Multi-dimensional SQL breakdown by employee (bot), user, group, model, or scene (SQLite & MySQL safe). */
+  async tokenUsageBreakdown(
+    dimension: Exclude<UsageDimension, "task">,
+    opts: UsageQueryFilter & { page?: number; pageSize?: number; sort?: UsageSortKey; includeProviderScopes?: boolean } = {},
+  ): Promise<{ rows: UsageBreakdownRow[]; total: number; page: number; pageSize: number }> {
+    await this.ensureTokenUsageTable();
+    const { from, filter, params, alias, p, modelExpr, groupExpr } = this.usageFromFilter(opts, {
+      requireGroupJoin: dimension === "group",
+    });
+    const page = Math.max(Math.trunc(opts.page || 1), 1);
+    const pageSize = Math.min(Math.max(Math.trunc(opts.pageSize || 20), 1), 500);
+    const scopeCols = opts.includeProviderScopes
+      ? `,MAX(CASE WHEN ${p}provider_scope='system' THEN 1 ELSE 0 END) hasSystem,MAX(CASE WHEN ${p}provider_scope='user' THEN 1 ELSE 0 END) hasUser`
+      : "";
+    const metaCols =
+      `MIN(${p}at) firstAt,MAX(${p}at) lastAt,` +
+      `COUNT(DISTINCT CASE WHEN COALESCE(${p}task,'')!='' THEN ${p}task END) distinctTasks,` +
+      `COUNT(DISTINCT CASE WHEN COALESCE(${p}employee,'')!='' THEN ${p}employee END) distinctEmployees,` +
+      `COUNT(DISTINCT ${p}user) distinctUsers`;
+
+    let selectKey: string;
+    let groupBy: string;
+    if (dimension === "employee") {
+      selectKey = `COALESCE(${p}employee,'') dimKey`;
+      groupBy = `COALESCE(${p}employee,'')`;
+    } else if (dimension === "user") {
+      selectKey = `${p}user dimKey`;
+      groupBy = `${p}user`;
+    } else if (dimension === "group") {
+      selectKey = `${groupExpr} dimKey`;
+      groupBy = groupExpr;
+    } else if (dimension === "model") {
+      selectKey = `${modelExpr} dimKey,COALESCE(${p}provider,'') dimProvider,COALESCE(${p}provider_scope,'system') dimScope`;
+      groupBy = `${modelExpr},COALESCE(${p}provider,''),COALESCE(${p}provider_scope,'system')`;
+    } else {
+      selectKey = `COALESCE(${p}scene,'') dimKey`;
+      groupBy = `COALESCE(${p}scene,'')`;
+    }
+
+    const groupedSql = `SELECT ${selectKey},${metaCols},${this.usageTotalsSql(alias)}${scopeCols} ${from}${filter} GROUP BY ${groupBy}`;
+    const defaultOrder = "total DESC,n DESC,lastAt DESC,dimKey ASC";
+    const orderBy = this.usageOrderSql(opts.sort === "created" ? "total" : opts.sort, defaultOrder);
+    const pageSql = `SELECT * FROM (${groupedSql}) g ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
+    const countSql = `SELECT COUNT(*) n FROM (SELECT 1 c ${from}${filter} GROUP BY ${groupBy}) g`;
+
+    let rawRows: any[];
+    let total: number;
+    if (page === 1) {
+      rawRows = await this.all(pageSql, ...params);
+      total = rawRows.length < pageSize ? rawRows.length : Number((await this.one(countSql, ...params))!.n);
+    } else {
+      const [pageRows, countRow] = await Promise.all([
+        this.all(pageSql, ...params),
+        this.one(countSql, ...params),
+      ]);
+      rawRows = pageRows;
+      total = Number(countRow!.n);
+    }
+
+    return {
+      rows: rawRows.map((row) => ({
+        key: row.dimKey ? String(row.dimKey) : "",
+        ...(dimension === "model"
+          ? {
+              provider: row.dimProvider ? String(row.dimProvider) : "",
+              providerScope: (row.dimScope === "user" ? "user" : "system") as "system" | "user",
+            }
+          : {}),
+        ...usageTotals(row),
+        first: Number(row.firstAt) || 0,
+        last: Number(row.lastAt) || 0,
+        distinctTasks: Number(row.distinctTasks) || 0,
+        distinctEmployees: Number(row.distinctEmployees) || 0,
+        distinctUsers: Number(row.distinctUsers) || 0,
+        ...(opts.includeProviderScopes
+          ? { hasSystemScope: Boolean(Number(row.hasSystem)), hasUserScope: Boolean(Number(row.hasUser)) }
+          : {}),
+      })),
+      total,
+      page,
+      pageSize,
+    };
+  }
+  /** Beijing-time (UTC+8) daily or hourly usage trend aggregated purely in SQL (SQLite & MySQL safe). */
+  async tokenUsageTrend(
+    opts: UsageQueryFilter & { granularity: "day" | "hour"; maxPoints?: number; includeProviderScopes?: boolean },
+  ): Promise<UsageTrendPoint[]> {
+    await this.ensureTokenUsageTable();
+    const isMysql = this.db.dialect === "mysql";
+    const unitMs = opts.granularity === "hour" ? 3_600_000 : 86_400_000;
+    const maxPoints = Math.min(Math.max(Math.trunc(opts.maxPoints || (opts.granularity === "hour" ? 48 : 90)), 1), 366);
+    const { from, filter, params, alias, p } = this.usageFromFilter(opts);
+    const bucketExpr = isMysql
+      ? `(((${p}at + 28800000) DIV ${unitMs}) * ${unitMs} - 28800000)`
+      : `(((${p}at + 28800000) / ${unitMs}) * ${unitMs} - 28800000)`;
+    const scopeCols = opts.includeProviderScopes
+      ? `,MAX(CASE WHEN ${p}provider_scope='system' THEN 1 ELSE 0 END) hasSystem,MAX(CASE WHEN ${p}provider_scope='user' THEN 1 ELSE 0 END) hasUser`
+      : "";
+    const sql = `SELECT * FROM (SELECT ${bucketExpr} bucketAt,${this.usageTotalsSql(alias)}${scopeCols} ${from}${filter} GROUP BY ${bucketExpr}) g ORDER BY bucketAt DESC LIMIT ${maxPoints}`;
+    const rows = (await this.all(sql, ...params)) as any[];
+    rows.reverse();
+    return rows.map((row) => ({
+      at: Number(row.bucketAt) || 0,
+      ...usageTotals(row),
+      ...(opts.includeProviderScopes
+        ? { hasSystemScope: Boolean(Number(row.hasSystem)), hasUserScope: Boolean(Number(row.hasUser)) }
+        : {}),
+    }));
+  }
+  /** Distinct filter option facets within the user/time/scope window (for report filter dropdowns). */
+  async tokenUsageFacets(
+    opts: Pick<UsageQueryFilter, "userId" | "from" | "to" | "providerScope"> = {},
+  ): Promise<{
+    employees: string[];
+    groups: string[];
+    models: Array<{ model: string; provider: string; providerScope: "system" | "user" }>;
+    scenes: string[];
+  }> {
+    await this.ensureTokenUsageTable();
+    const base = this.usageFromFilter(opts, { withEmployee: false, withGroup: false, withModel: false, withScene: false });
+    const grp = this.usageFromFilter(opts, { withEmployee: false, withGroup: false, withModel: false, withScene: false, requireGroupJoin: true });
+    const [empRows, grpRows, modelRows, sceneRows] = await Promise.all([
+      this.all(`SELECT DISTINCT COALESCE(${base.p}employee,'') v ${base.from}${base.filter} ORDER BY v`, ...base.params) as Promise<Obj[]>,
+      this.all(`SELECT DISTINCT ${grp.groupExpr} v ${grp.from}${grp.filter} ORDER BY v`, ...grp.params) as Promise<Obj[]>,
+      this.all(
+        `SELECT DISTINCT ${base.modelExpr} model,COALESCE(${base.p}provider,'') provider,COALESCE(${base.p}provider_scope,'system') providerScope ${base.from}${base.filter} ORDER BY model,provider`,
+        ...base.params,
+      ) as Promise<Obj[]>,
+      this.all(`SELECT DISTINCT COALESCE(${base.p}scene,'') v ${base.from}${base.filter} ORDER BY v`, ...base.params) as Promise<Obj[]>,
+    ]);
+    return {
+      employees: empRows.map((r) => String(r.v || "")),
+      groups: grpRows.map((r) => String(r.v || "")),
+      models: modelRows.map((r) => ({
+        model: String(r.model || ""),
+        provider: String(r.provider || ""),
+        providerScope: (r.providerScope === "user" ? "user" : "system") as "system" | "user",
+      })),
+      scenes: sceneRows.map((r) => String(r.v || "")),
     };
   }
 }

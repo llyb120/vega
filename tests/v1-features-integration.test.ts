@@ -430,6 +430,35 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
   assert.equal(adminUserOnly.status, 200);
   assert.equal(adminUserOnly.body.total, 100);
 
+  // Multi-dimensional breakdown + non-admin model redaction & filter isolation
+  const aliceModels = await alice.get("/usage?dimension=model");
+  assert.equal(aliceModels.status, 200);
+  assert.ok(Array.isArray(aliceModels.body.breakdown?.rows));
+  const opaqueRow = aliceModels.body.breakdown.rows.find((r: any) => r.key === "__admin_opaque__");
+  const personalRow = aliceModels.body.breakdown.rows.find((r: any) => r.key === "user:my-ds/deepseek-coder");
+  assert.ok(opaqueRow, "non-admin system models must be aggregated under opaque bucket");
+  assert.equal(opaqueRow.total, 150);
+  assert.equal(opaqueRow.cost.estimatedUsd, null, "non-admin opaque model bucket must mask cost");
+  assert.equal(aliceModels.body.breakdown.rows.some((r: any) => String(r.label || "").includes("gpt-5")), false, "admin model name must not leak to non-admin");
+  assert.ok(personalRow, "non-admin personal BYOK model remains visible");
+  assert.equal(personalRow.cost.estimatedUsd, 0.002);
+  assert.equal(aliceModels.body.facets.models.some((m: any) => String(m.label || "").includes("gpt-5")), false);
+  // Probing admin model via ?model= must not leak system rows to non-admin
+  const aliceProbe = await alice.get("/usage?model=openai/gpt-5");
+  assert.equal(aliceProbe.status, 200);
+  assert.equal(aliceProbe.body.total, 0);
+
+  const adminModels = await admin.get("/usage?dimension=model&sort=total");
+  assert.equal(adminModels.status, 200);
+  assert.ok(adminModels.body.breakdown.rows.some((r: any) => r.key === "openai/gpt-5" && r.total === 150));
+  assert.ok(Array.isArray(adminModels.body.trend?.points) && adminModels.body.trend.points.length >= 1);
+  const adminByScene = await admin.get("/usage?dimension=scene");
+  assert.equal(adminByScene.status, 200);
+  assert.ok(adminByScene.body.breakdown.rows.some((r: any) => r.key === "coding" && r.label === "代码与工程" && r.total === 250));
+  const adminByGroup = await admin.get("/usage?dimension=group");
+  assert.equal(adminByGroup.status, 200);
+  assert.ok(adminByGroup.body.breakdown.rows.some((r: any) => r.key === "" && r.label === "非群聊"));
+
   // Synthetic system tasks must show descriptive labels (never falling back to deleted task),
   // and recurring schedule child runs must merge under their template title with run count.
   await instance.store.putEmployeeTask(

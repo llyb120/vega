@@ -1062,7 +1062,7 @@ export class TownDramaEngine {
   private async callLightweightTool(
     tool: { name: string; description: string; parameters: Obj },
     userPrompt: string,
-    opts: { userId?: string; timeoutMs?: number },
+    opts: { userId?: string; groupId?: string; timeoutMs?: number },
   ): Promise<{ args?: Obj; tokens: number }> {
     const config = await this.host.config(opts.userId);
     const selections = sceneModels(config, "lightweight").filter(Boolean);
@@ -1082,7 +1082,7 @@ export class TownDramaEngine {
           undefined,
           undefined,
           false,
-          { userId: opts.userId || "__system__", task: TOWN_DRAMA_USAGE_TASK, scene: "town-drama" },
+          { userId: opts.userId || "__system__", task: TOWN_DRAMA_USAGE_TASK, scene: "town-drama", ...(opts.groupId ? { groupId: opts.groupId } : {}) },
           "town-drama",
         );
         const call = reply.calls?.find((c) => c.name === tool.name);
@@ -1151,7 +1151,7 @@ export class TownDramaEngine {
         event: input.town.activeEvent?.title || "",
         actor: this.actorBrief(input.actor),
       });
-      const res = await this.callLightweightTool(EMIT_BUBBLE_TOOL, prompt, { userId: input.userId });
+      const res = await this.callLightweightTool(EMIT_BUBBLE_TOOL, prompt, { userId: input.userId, groupId: input.groupId });
       if (res.tokens > 0) await input.onTokensUsed(res.tokens);
       const rawText = typeof res.args?.text === "string" ? sanitizeTownText(res.args.text, 40, input.redactor) : "";
       if (rawText && !isClicheLine(rawText) && !this.isDuplicateLine(input.groupId, rawText, 0.62)) {
@@ -1400,7 +1400,7 @@ export class TownDramaEngine {
           : {}),
       });
 
-      const res = await this.callLightweightTool(EMIT_ENCOUNTER_TOOL, prompt, { userId: input.userId });
+      const res = await this.callLightweightTool(EMIT_ENCOUNTER_TOOL, prompt, { userId: input.userId, groupId: input.groupId });
       if (res.tokens > 0) await input.onTokensUsed(res.tokens);
       const args = res.args;
       if (args && Array.isArray(args.lines) && args.lines.length >= 2) {
@@ -1795,7 +1795,7 @@ export class TownDramaEngine {
           picked: pickedSet.has(a.employeeId),
         })),
       });
-      const res = await this.callLightweightTool(EMIT_BOARD_REACTIONS_TOOL, prompt, { userId: input.userId });
+      const res = await this.callLightweightTool(EMIT_BOARD_REACTIONS_TOOL, prompt, { userId: input.userId, groupId: input.groupId });
       if (res.tokens > 0) await input.onTokensUsed(res.tokens);
       const list = Array.isArray(res.args?.comments) ? res.args.comments : [];
       for (const c of list) {
@@ -1934,7 +1934,7 @@ export class TownDramaEngine {
         offlineHours: input.offlineHours ? Math.round(input.offlineHours * 10) / 10 : 0,
         skeletons: input.skeletons.slice(0, 5),
       });
-      const res = await this.callLightweightTool(EMIT_CHRONICLE_TOOL, prompt, { userId: input.userId });
+      const res = await this.callLightweightTool(EMIT_CHRONICLE_TOOL, prompt, { userId: input.userId, groupId: input.groupId });
       if (res.tokens > 0) await input.onTokensUsed(res.tokens);
       const args = res.args;
       if (args && Array.isArray(args.items) && args.items.length >= 2) {
@@ -2149,7 +2149,7 @@ export class TownDramaEngine {
         weather: TOWN_WEATHER_LABELS[input.town.weather] || input.town.weather,
         participants: participants.map((a) => this.actorBrief(a)),
       });
-      const res = await this.callLightweightTool(EMIT_TAVERN_TOPIC_TOOL, prompt, { userId: input.createdByUserId });
+      const res = await this.callLightweightTool(EMIT_TAVERN_TOPIC_TOOL, prompt, { userId: input.createdByUserId, groupId: input.groupId });
       if (res.tokens > 0) await input.onTokensUsed(res.tokens);
       const args = res.args;
       if (args && Array.isArray(args.turns) && args.turns.length >= 2) {

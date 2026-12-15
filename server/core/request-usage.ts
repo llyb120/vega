@@ -9,6 +9,7 @@ export type UsageScope = {
   session?: string;
   employee?: string;
   task?: string;
+  groupId?: string;
   scheduleTemplateId?: string;
   scene?: string;
 };
@@ -17,6 +18,7 @@ export const usageScope = (session: Session): UsageScope => ({
   session: session.id,
   employee: session.employeeId,
   task: session.taskId,
+  ...(session.groupId || session.taskGroupId ? { groupId: session.groupId || session.taskGroupId } : {}),
   ...(session.scheduleTemplateId ? { scheduleTemplateId: session.scheduleTemplateId } : {}),
   scene: session.scene,
 });

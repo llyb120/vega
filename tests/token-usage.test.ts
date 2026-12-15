@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Db, type Conn, type Op } from "../server/core/db";
 import { Store } from "../server/core/store";
-import { isSystemUsageTask, systemUsageTaskLabel } from "../shared/usage-tasks";
+import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../shared/usage-tasks";
 
 test("token usage is recorded per user and totalled over the whole range in SQL", async () => {
   const store = await Store.open(":memory:");
@@ -489,4 +489,138 @@ test("tokenUsageSummary and tokenUsageTasks separate missingPrice from missingUs
   } finally {
     await store.close();
   }
+});
+
+test("tokenUsageBreakdown, tokenUsageTrend, tokenUsageFacets and cross-filters aggregate by employee, user, group, model, and scene", async () => {
+  assert.equal(usageSceneLabel("coding"), "代码与工程");
+  assert.equal(usageSceneLabel("memory-audit"), "长期记忆审计");
+  assert.equal(usageSceneLabel(""), "未分类");
+
+  const store = await Store.open(":memory:");
+  try {
+    // Prepare historical group task (no groupId inside token_usage.data) and historical group chat session.
+    await store.putEmployeeTask("bot-a", "t-group-1", false, 1000, JSON.stringify({ id: "t-group-1", group: { groupId: "grp-1", name: "产品群" } }), { groupId: "grp-1" });
+    const grpChatSession = await store.newSession({ title: "群聊", ownerId: "alice", employeeId: "bot-a", groupId: "grp-1" });
+
+    // Beijing time 2026-12-14 10:15 (UTC 02:15) and 2026-12-14 11:30 (UTC 03:30) and 2026-12-15 09:00 (UTC 01:00)
+    const tDay1H10 = Date.UTC(2026, 11, 14, 2, 15, 0);
+    const tDay1H11 = Date.UTC(2026, 11, 14, 3, 30, 0);
+    const tDay2H09 = Date.UTC(2026, 11, 15, 1, 0, 0);
+
+    // 1. Historical group task via employee_tasks.group_id
+    await store.recordTokenUsage({
+      userId: "alice", employee: "bot-a", task: "t-group-1", at: tDay1H10,
+      model: "provider-6/claude-sonnet-5-5", modelId: "claude-sonnet-5-5", provider: "provider-6", providerScope: "system", scene: "coding",
+      input: 100, output: 50, cacheRead: 400, cacheWrite: 0, total: 550, estimatedNanos: 5_000_000, usageComplete: true,
+    });
+    // 2. Historical group chat via sessions.data.$.groupId
+    await store.recordTokenUsage({
+      userId: "alice", employee: "bot-a", session: grpChatSession.id, at: tDay1H11,
+      model: "provider-6/deepseek-ai/DeepSeek-V4.1-Flash", modelId: "deepseek-ai/DeepSeek-V4.1-Flash", provider: "provider-6", providerScope: "system", scene: "lightweight",
+      input: 200, output: 100, cacheRead: 0, cacheWrite: 0, total: 300, estimatedNanos: 1_000_000, usageComplete: true,
+    });
+    // 3. Direct data.groupId (e.g. narrator / town-drama / new group task)
+    await store.recordTokenUsage({
+      userId: "bob", employee: "bot-b", task: "__town_drama__", groupId: "grp-2", at: tDay2H09,
+      model: "user:my-p/my-model", modelId: "my-model", provider: "my-p", providerScope: "user", scene: "town-drama",
+      input: 50, output: 50, cacheRead: 950, cacheWrite: 0, total: 1050, reportedNanos: 2_000_000, usageComplete: true,
+    });
+    // 4. Non-group private task (no price)
+    await store.recordTokenUsage({
+      userId: "bob", employee: "bot-b", task: "t-private", at: tDay2H09 + 60_000,
+      model: "provider-6/hy4-flash", modelId: "hy4-flash", provider: "provider-6", providerScope: "system", scene: "lightweight",
+      input: 100, output: 20, cacheRead: 0, cacheWrite: 0, total: 120, usageComplete: true,
+    });
+
+    // By employee (bot)
+    const byBot = await store.tokenUsageBreakdown("employee", { sort: "total" });
+    assert.equal(byBot.total, 2);
+    assert.deepEqual(byBot.rows.map((r) => [r.key, r.total, r.n]), [["bot-b", 1170, 2], ["bot-a", 850, 2]]);
+
+    // By user
+    const byUser = await store.tokenUsageBreakdown("user", { sort: "cost" });
+    assert.deepEqual(byUser.rows.map((r) => [r.key, r.cost.estimatedUsd, r.cost.reportedUsd]), [
+      ["alice", 0.006, null],
+      ["bob", null, 0.002],
+    ]);
+
+    // By group (merges historical employee_tasks.group_id + sessions.data.groupId + direct data.groupId + non-group)
+    const byGroup = await store.tokenUsageBreakdown("group", { sort: "total" });
+    assert.deepEqual(byGroup.rows.map((r) => [r.key, r.total, r.n]), [
+      ["grp-2", 1050, 1],
+      ["grp-1", 850, 2],
+      ["", 120, 1],
+    ]);
+
+    // By model (sorted by cacheRate: my-model 95% > claude 80% > others 0%)
+    const byModel = await store.tokenUsageBreakdown("model", { sort: "cacheRate" });
+    assert.equal(byModel.rows[0].key, "my-model");
+    assert.equal(byModel.rows[0].providerScope, "user");
+    assert.equal(byModel.rows[1].key, "claude-sonnet-5-5");
+
+    // By scene
+    const byScene = await store.tokenUsageBreakdown("scene", { sort: "n" });
+    assert.equal(byScene.rows[0].key, "lightweight");
+    assert.equal(byScene.rows[0].n, 2);
+
+    // Cross-filtering: filter summary & breakdown by groupId=grp-1
+    const grp1Summary = await store.tokenUsageSummary({ groupId: "grp-1" });
+    assert.equal(grp1Summary.n, 2);
+    assert.equal(grp1Summary.total, 850);
+    const nonGroupSummary = await store.tokenUsageSummary({ groupId: "__none__" });
+    assert.equal(nonGroupSummary.n, 1);
+    assert.equal(nonGroupSummary.total, 120);
+
+    // Trend: daily & hourly (Beijing UTC+8)
+    const daily = await store.tokenUsageTrend({ granularity: "day" });
+    assert.equal(daily.length, 2);
+    assert.equal(daily[0].total, 850);
+    assert.equal(daily[1].total, 1170);
+    const hourly = await store.tokenUsageTrend({ granularity: "hour", from: Date.UTC(2026, 11, 13, 16, 0, 0), to: Date.UTC(2026, 11, 14, 15, 59, 59) });
+    assert.equal(hourly.length, 2);
+    assert.equal(hourly[0].total, 550);
+    assert.equal(hourly[1].total, 300);
+
+    // Facets
+    const facets = await store.tokenUsageFacets();
+    assert.deepEqual(facets.employees, ["bot-a", "bot-b"]);
+    assert.deepEqual(facets.groups, ["", "grp-1", "grp-2"]);
+    assert.equal(facets.models.length, 4);
+    assert.deepEqual(facets.scenes, ["coding", "lightweight", "town-drama"]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("tokenUsageBreakdown and tokenUsageTrend emit MySQL-safe JSON_UNQUOTE / DECIMAL / DIV SQL", async () => {
+  const captured: string[] = [];
+  class MockMysqlReportDb extends Db {
+    readonly dialect = "mysql" as const;
+    protected async direct(_op: Op, sql: string) {
+      captured.push(sql);
+      if (/FROM\s+information_schema\.tables/i.test(sql)) return [{ table_name: "token_usage" }];
+      if (/FROM\s+information_schema\.columns/i.test(sql)) {
+        return ["id", "user", "at", "data", "task", "employee", "provider_scope", "scene", "provider"].map((name) => ({ name }));
+      }
+      return [];
+    }
+    protected async acquire(): Promise<Conn> { return { query: (op, sql) => this.direct(op, sql) }; }
+    async close() {}
+  }
+
+  const mysqlStore = new (Store as any)(new MockMysqlReportDb(), process.cwd(), false) as Store;
+  await mysqlStore.tokenUsageBreakdown("group", { sort: "cost" });
+  await mysqlStore.tokenUsageBreakdown("model", { sort: "cacheRate" });
+  await mysqlStore.tokenUsageTrend({ granularity: "day" });
+
+  const queries = captured.filter((s) => /FROM token_usage[\s\S]*GROUP BY/i.test(s));
+  assert.equal(queries.length, 3);
+  for (const sql of queries) {
+    assert.doesNotMatch(sql, /\bjson_extract\(/);
+    assert.doesNotMatch(sql, /\bAS\s+INTEGER\b/i);
+    assert.match(sql, /JSON_UNQUOTE\(JSON_EXTRACT\(/);
+  }
+  assert.match(queries[0], /LEFT JOIN employee_tasks _gt/);
+  assert.match(queries[0], /LEFT JOIN sessions _gs/);
+  assert.match(queries[2], /\bDIV\b/);
 });

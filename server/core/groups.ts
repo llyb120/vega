@@ -1071,7 +1071,7 @@ export class Groups {
     let replaced = "";
     const result = await narrate(this.engine, {
       session: known?.session || "", current: known?.basis === basis, setup, members, message: line(message, 4000),
-      usage: { userId: group.creatorId, session: group.session, task: "__narrator__", scene: "narrator" },
+      usage: { userId: group.creatorId, session: group.session, task: "__narrator__", scene: "narrator", groupId: group.id },
       notes: async () => ({ since: known?.session ? await earlier(known.seq, NARRATOR.notes) : [], carry: await earlier(0, NARRATOR.carry) }),
       open: async () => (await this.store.newSession({ title: "旁白：" + group.name, ownerId: group.creatorId, groupId: group.id })).id,
       record: async session => {

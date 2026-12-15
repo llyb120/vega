@@ -3,7 +3,8 @@ import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
 import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
 import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
-import { isSystemUsageTask, systemUsageTaskLabel } from "../../../shared/usage-tasks";
+import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../../../shared/usage-tasks";
+import type { UsageDimension, UsageQueryFilter, UsageSortKey } from "../../core/store";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
 import { getWorkPrinciples, setWorkPrinciples } from "../../core/work-principles";
 import {
@@ -1668,31 +1669,94 @@ export default defineEventHandler(async (event) => {
       if (!isAdmin) check(!requested || requested === user.id, 403, "只能查看自己的用量");
       const rawScope = (query.get("providerScope") || "").trim();
       check(!rawScope || rawScope === "all" || rawScope === "system" || rawScope === "user", 400, "Invalid providerScope");
-      const providerScope = rawScope === "system" || rawScope === "user" ? rawScope : undefined;
+      let providerScope: "system" | "user" | undefined = rawScope === "system" || rawScope === "user" ? rawScope : undefined;
+      const rawDim = (query.get("dimension") || "task").trim();
+      check(["task", "employee", "user", "group", "model", "scene"].includes(rawDim), 400, "Invalid dimension");
+      const dimension = rawDim as UsageDimension;
+      const rawSort = (query.get("sort") || "").trim();
+      check(!rawSort || ["created", "total", "cost", "n", "cacheRate", "last"].includes(rawSort), 400, "Invalid sort");
+      const sort = (rawSort || (dimension === "task" ? "created" : "total")) as UsageSortKey;
+      const pageNum = Math.max(1, Math.trunc(Number(query.get("page")) || 1));
+      const pageSize = Math.min(500, Math.max(1, Math.trunc(Number(query.get("pageSize")) || 20)));
       const from = query.get("from") ? Number(query.get("from")) : undefined;
       const to = query.get("to") ? Number(query.get("to")) : undefined;
-      const [summary, tasks] = await Promise.all([
-        store.tokenUsageSummary({ userId, from, to, providerScope, includeScopeBreakdown: true }),
-        store.tokenUsageTasks({ userId, from, to, providerScope, page: Number(query.get("page")) || 1, includeProviderScopes: !isAdmin }),
+      const employeeId = (query.get("employeeId") || "").trim() || undefined;
+      const groupId = (query.get("groupId") || "").trim() || undefined;
+      const scene = (query.get("scene") || "").trim() || undefined;
+      let model = (query.get("model") || "").trim() || undefined;
+      if (!isAdmin && model) {
+        if (model === "__admin_opaque__") {
+          model = undefined;
+          providerScope = "system";
+        } else {
+          providerScope = "user";
+        }
+      }
+      const rawTrend = (query.get("trend") || "").trim();
+      check(!rawTrend || rawTrend === "day" || rawTrend === "hour" || rawTrend === "none", 400, "Invalid trend");
+      const trendGranularity: "day" | "hour" | "none" = rawTrend
+        ? (rawTrend as "day" | "hour" | "none")
+        : (from !== undefined && (to === undefined ? Date.now() - from : to - from) <= 36 * 3_600_000 ? "hour" : "day");
+
+      const filter: UsageQueryFilter = { userId, from, to, providerScope, employeeId, groupId, model, scene };
+      const facetFilter = { userId: isAdmin ? undefined : user.id, from, to, providerScope: isAdmin ? providerScope : undefined };
+
+      const [summary, tasks, rawBreakdown, trendPoints, facets, allGroups, empMetaRows] = await Promise.all([
+        store.tokenUsageSummary({ ...filter, includeScopeBreakdown: true }),
+        dimension === "task"
+          ? store.tokenUsageTasks({ ...filter, page: pageNum, pageSize, sort, includeProviderScopes: !isAdmin })
+          : Promise.resolve({ tasks: [] as Awaited<ReturnType<typeof store.tokenUsageTasks>>["tasks"], total: 0, page: 1, pageSize }),
+        dimension !== "task"
+          ? store.tokenUsageBreakdown(dimension, {
+              ...filter,
+              page: !isAdmin && dimension === "model" ? 1 : pageNum,
+              pageSize: !isAdmin && dimension === "model" ? 500 : pageSize,
+              sort,
+              includeProviderScopes: !isAdmin,
+            })
+          : Promise.resolve(undefined),
+        trendGranularity !== "none"
+          ? store.tokenUsageTrend({ ...filter, granularity: trendGranularity, includeProviderScopes: !isAdmin })
+          : Promise.resolve([]),
+        store.tokenUsageFacets(facetFilter),
+        engine.groups.all().catch(() => []),
+        store.listEmployeeMeta().catch(() => []),
       ]);
-      // The filter lists account names, not opaque ids; only administrators may see other accounts at all.
+
+      const empMetaMap = new Map(empMetaRows.map((m) => [m.id, m]));
       const neededUserIds = [...new Set([
         user.id,
         ...(isAdmin ? summary.users : []),
         ...tasks.tasks.map((row) => row.user),
+        ...(dimension === "user" && rawBreakdown ? rawBreakdown.rows.map((row) => row.key) : []),
+        ...(isAdmin ? empMetaRows.map((m) => m.ownerId) : []),
       ].filter(Boolean))];
-      const employeeIds = [...new Set(tasks.tasks.map((row) => row.employee).filter(Boolean))];
+      const allNeededEmpIds = [...new Set([
+        ...tasks.tasks.map((row) => row.employee),
+        ...(dimension === "employee" && rawBreakdown ? rawBreakdown.rows.map((row) => row.key) : []),
+        ...facets.employees,
+      ].filter((id) => Boolean(id) && !empMetaMap.has(id)))];
       const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && !isSystemUsageTask(id)))];
-      const [userRows, employeeEntries, tasksById] = await Promise.all([
+
+      const [userRows, fallbackEmployeeEntries, tasksById] = await Promise.all([
         neededUserIds.length
           ? store.all(`SELECT id,username FROM web_users WHERE id IN (${neededUserIds.map(() => "?").join(",")})`, ...neededUserIds)
           : Promise.resolve([]),
-        Promise.all(employeeIds.map(async (id) => [id, await engine.employee.for(id).then((item) => item.profile()).then((profile) => profile.name, () => "")] as const)),
+        Promise.all(allNeededEmpIds.map(async (id) => [id, await engine.employee.for(id).then((item) => item.profile()).then((profile) => ({ name: profile.name, ownerId: profile.ownerId }), () => undefined)] as const)),
         store.employeeTasksByIds(taskIds),
       ]);
       const names = new Map(userRows.map((row) => [String(row.id), String(row.username)]));
       const userDisplayName = (id: string) => names.get(id) || (id === "__system__" ? "系统" : id);
-      const employees = new Map<string, string>(employeeEntries);
+      const employees = new Map<string, { name: string; ownerId: string }>();
+      for (const m of empMetaRows) employees.set(m.id, { name: m.name, ownerId: m.ownerId });
+      for (const [id, info] of fallbackEmployeeEntries) if (info) employees.set(id, info);
+
+      const groupMap = new Map<string, { name: string; memberCount: number; userCount: number }>();
+      for (const g of allGroups) {
+        if (!isAdmin && !g.users.includes(user.id)) continue;
+        groupMap.set(g.id, { name: g.name, memberCount: g.employees.length, userCount: g.users.length });
+      }
+
       const MASKED_COST = { reportedUsd: null, estimatedUsd: null, unknown: 0, missingPrice: 0, missingUsage: 0 };
       const rows = tasks.tasks.map((row) => {
         const { hasSystemScope, hasUserScope: _hasUserScope, ...cleanRow } = row as typeof row & {
@@ -1705,13 +1769,178 @@ export default defineEventHandler(async (event) => {
           ...cleanRow,
           cost: !isAdmin && hasSystemScope ? { ...MASKED_COST } : cleanRow.cost,
           userName: userDisplayName(cleanRow.user),
-          employeeName: employees.get(cleanRow.employee) || "",
+          employeeName: employees.get(cleanRow.employee)?.name || "",
           text: sysLabel || String(linkedTask?.title || linkedTask?.text || "").slice(0, 200),
           ...(sysLabel ? { systemTask: true } : {}),
           ...(linkedTask?.scheduleTemplateId ? { scheduleTemplateId: linkedTask.scheduleTemplateId } : {}),
           ...(typeof linkedTask?.runSeq === "number" ? { runSeq: linkedTask.runSeq } : {}),
         };
       });
+
+      const formatBreakdown = () => {
+        if (!rawBreakdown || dimension === "task") return undefined;
+        if (!isAdmin && dimension === "model") {
+          const userModelRows: any[] = [];
+          let opaque: any | undefined;
+          for (const row of rawBreakdown.rows) {
+            if (row.providerScope !== "user") {
+              if (!opaque) {
+                opaque = {
+                  key: "__admin_opaque__",
+                  label: "管理员配置模型（已脱敏）",
+                  sublabel: "管理员配置",
+                  provider: "",
+                  providerScope: "system",
+                  n: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0,
+                  cost: { ...MASKED_COST },
+                  first: row.first, last: row.last,
+                  distinctTasks: 0, distinctEmployees: 0, distinctUsers: 1,
+                };
+              }
+              opaque.n += row.n;
+              opaque.input += row.input;
+              opaque.output += row.output;
+              opaque.cacheRead += row.cacheRead;
+              opaque.cacheWrite += row.cacheWrite;
+              opaque.total += row.total;
+              opaque.first = opaque.first && row.first ? Math.min(opaque.first, row.first) : (opaque.first || row.first);
+              opaque.last = Math.max(opaque.last, row.last);
+              opaque.distinctTasks += row.distinctTasks;
+              opaque.distinctEmployees = Math.max(opaque.distinctEmployees, row.distinctEmployees);
+            } else {
+              userModelRows.push({
+                key: row.key,
+                label: row.key || "未知模型",
+                sublabel: row.provider ? `个人 · ${row.provider}` : "个人配置",
+                provider: row.provider || "",
+                providerScope: "user",
+                n: row.n, input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite, total: row.total,
+                cost: row.cost,
+                first: row.first, last: row.last,
+                distinctTasks: row.distinctTasks, distinctEmployees: row.distinctEmployees, distinctUsers: row.distinctUsers,
+              });
+            }
+          }
+          const merged = opaque ? [opaque, ...userModelRows] : userModelRows;
+          const totalCostOf = (r: any) => (r.cost?.reportedUsd || 0) + (r.cost?.estimatedUsd || 0);
+          const cacheRateOf = (r: any) => {
+            const denom = r.input + r.cacheRead + r.cacheWrite;
+            return denom > 0 ? r.cacheRead / denom : -1;
+          };
+          merged.sort((a, b) => {
+            if (sort === "cost") return totalCostOf(b) - totalCostOf(a) || b.total - a.total;
+            if (sort === "n") return b.n - a.n || b.total - a.total;
+            if (sort === "cacheRate") return cacheRateOf(b) - cacheRateOf(a) || b.total - a.total;
+            if (sort === "last") return b.last - a.last || b.total - a.total;
+            return b.total - a.total || b.n - a.n;
+          });
+          const start = (pageNum - 1) * pageSize;
+          return { rows: merged.slice(start, start + pageSize), total: merged.length, page: pageNum, pageSize };
+        }
+
+        const mapped = rawBreakdown.rows.map((row) => {
+          const { hasSystemScope, hasUserScope: _hasUserScope, ...clean } = row;
+          const cost = !isAdmin && hasSystemScope ? { ...MASKED_COST } : clean.cost;
+          if (dimension === "employee") {
+            const info = employees.get(clean.key);
+            const label = !clean.key ? "无归属热心市民" : info?.name || "热心市民已删除";
+            const ownerName = info?.ownerId ? userDisplayName(info.ownerId) : "";
+            const sublabel = !clean.key
+              ? "普通会话 / 系统作业"
+              : info
+                ? (isAdmin && ownerName ? `归属：${ownerName}` : clean.key)
+                : `ID: ${clean.key.slice(0, 12)}`;
+            return { ...clean, cost, label, sublabel, ownerName, deleted: Boolean(clean.key && !info) };
+          }
+          if (dimension === "user") {
+            return {
+              ...clean,
+              cost,
+              label: userDisplayName(clean.key),
+              sublabel: clean.key === "__system__" ? "系统后台" : (clean.key === user.id ? "当前账号" : ""),
+            };
+          }
+          if (dimension === "group") {
+            const g = groupMap.get(clean.key);
+            const label = !clean.key ? "非群聊" : g?.name || "群聊已删除";
+            const sublabel = !clean.key
+              ? "私聊 / 独立任务 / 系统作业"
+              : g
+                ? `${g.memberCount} 个热心市民 · ${g.userCount} 位成员`
+                : `ID: ${clean.key.slice(0, 12)}`;
+            return { ...clean, cost, label, sublabel, deleted: Boolean(clean.key && !g) };
+          }
+          if (dimension === "model") {
+            const scopeTag = clean.providerScope === "user" ? "个人配置" : "管理员配置";
+            return {
+              ...clean,
+              cost,
+              label: clean.key || "未知模型",
+              sublabel: clean.provider ? `${scopeTag} · ${clean.provider}` : scopeTag,
+            };
+          }
+          // scene
+          return {
+            ...clean,
+            cost,
+            label: usageSceneLabel(clean.key),
+            sublabel: clean.key || "",
+          };
+        });
+        return { rows: mapped, total: rawBreakdown.total, page: rawBreakdown.page, pageSize: rawBreakdown.pageSize };
+      };
+
+      const breakdown = formatBreakdown();
+
+      const trend = {
+        granularity: trendGranularity,
+        points: trendPoints.map((pt) => {
+          const { hasSystemScope, hasUserScope: _hasUserScope, ...clean } = pt;
+          return {
+            ...clean,
+            cost: !isAdmin && hasSystemScope ? { ...MASKED_COST } : clean.cost,
+          };
+        }),
+      };
+
+      const facetModels: Array<{ id: string; label: string }> = [];
+      if (isAdmin) {
+        const seenModel = new Set<string>();
+        for (const m of facets.models) {
+          const key = m.model || "__none__";
+          if (seenModel.has(key)) continue;
+          seenModel.add(key);
+          facetModels.push({ id: key, label: m.model || "未知模型" });
+        }
+      } else {
+        let hasOpaque = false;
+        const seenModel = new Set<string>();
+        for (const m of facets.models) {
+          if (m.providerScope !== "user") {
+            hasOpaque = true;
+            continue;
+          }
+          const key = m.model || "__none__";
+          if (seenModel.has(key)) continue;
+          seenModel.add(key);
+          facetModels.push({ id: key, label: m.model || "未知模型" });
+        }
+        if (hasOpaque) facetModels.unshift({ id: "__admin_opaque__", label: "管理员配置模型（已脱敏）" });
+      }
+
+      const facetEmployees = facets.employees.map((id) => ({
+        id: id || "__none__",
+        name: !id ? "无归属热心市民" : (employees.get(id)?.name || `已删除 (${id.slice(0, 8)})`),
+      }));
+      const facetGroups = facets.groups.map((id) => ({
+        id: id || "__none__",
+        name: !id ? "非群聊" : (groupMap.get(id)?.name || `已删除群聊 (${id.slice(0, 8)})`),
+      }));
+      const facetScenes = facets.scenes.map((id) => ({
+        id: id || "__none__",
+        label: usageSceneLabel(id),
+      }));
+
       const byProviderScope = summary.byProviderScope
         ? (isAdmin
             ? summary.byProviderScope
@@ -1730,7 +1959,17 @@ export default defineEventHandler(async (event) => {
         cost: topCost,
         ...(byProviderScope ? { byProviderScope } : {}),
         users: (isAdmin ? summary.users : [user.id]).map((id) => ({ id, name: userDisplayName(id) })),
+        dimension,
+        sort,
         taskPage: { tasks: rows, total: tasks.total, page: tasks.page, pageSize: tasks.pageSize },
+        ...(breakdown ? { breakdown } : {}),
+        trend,
+        facets: {
+          employees: facetEmployees,
+          groups: facetGroups,
+          models: facetModels,
+          scenes: facetScenes,
+        },
         self: user.id, admin: isAdmin,
       };
     }
