@@ -115,6 +115,7 @@ import { computeVisualDiff, type VisualDiffOutputKind } from "./ui-visual-diff";
 import { runSnapshotSandbox } from "./ui-snapshot-sandbox";
 import {
   deleteTaskBriefNote,
+  type PhaseCoverage,
   executePhaseContextTool,
   inspectTaskContext,
   loadTaskBrief,
@@ -124,6 +125,7 @@ import {
   templateBriefKey,
   upsertTaskBriefNote,
 } from "./phase-context";
+import { buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { redactMessageForViewer } from "./user-config";
@@ -511,6 +513,7 @@ export function sessionExposesMcp(session: Pick<Session, "employeeId" | "taskId"
 }
 
 export class Tools {
+  coverage?: PhaseCoverage;
 
   mcpPrompt = "";
   private listedMcpRefs?: Map<string, string>;
@@ -976,6 +979,7 @@ export class Tools {
     const offersPhase = this.offersPhaseTools;
     const cacheKey = JSON.stringify([
       this.activePhaseRole || "",
+      !!this.coverage,
       !!this.session.readOnly,
       this.session.employeeId || "",
       this.session.taskId || "",
@@ -1251,7 +1255,7 @@ export class Tools {
       };
       for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：业务代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发（涉及需结合真实页面渲染效果排查或调优的前端样式/布局/视觉任务优先交 ui_polish_agent）；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；仅跨独立仓库/worktree 或边界隔离的前后端模块才同批并发最多 2 个 code_agent（同轮默认并发上限 2，超出自动排队）；同仓库/同目录/同批文件的只读取证与源码分析严禁拆成多路 code_agent，优先由单个 code_agent 用 polaris、并行 read 或批处理脚本几轮扫完，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
-        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；除 coverage=true 的整体盘点外，多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
         ["ui_polish", "ui_polish_agent", "委派融合型前端样式与视觉调优专家处理一切网页外观、界面样式、CSS/SCSS/Less 调整、排版布局、尺寸间距、字号配色、遮挡/溢出/滚动条修复、视觉校准及样式修改前后的基线测量与视觉验收。与主控共享同一工作区、任务文件目录及 $TMPDIR（未设置时回退 /tmp，容器重启后仍保留），单阶段同时拥有源码读写/样式编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 7 个专用 UI 量化工具（ui_capture_element 无损 PNG 抓图、ui_sample_pixels 宿主 sharp 无损像素/色值/主色调采样、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check 设计规范/Figma 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱；其中只读 ui_capture_element 与 ui_sample_pixels 也对 browser_agent 开放）。即使同时涉及少量组件代码（TSX/Vue）配合，也应先由本阶段完成样式热调与视觉核验后再合入构建，构建后的视觉复验同样交本阶段，避免主控盲改推送干等 CI 或拆成 code_agent/browser_agent 往返；task 中写清目标页面 URL/状态、参考图或 Figma 节点（如有）、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
       ] as const) {
         if (!this.session.phaseToolsFrozen.includes(name)) continue;
@@ -1263,6 +1267,12 @@ export class Tools {
               task: { type: "string", minLength: 1, maxLength: 8000 },
               resumePhase: resumePhaseProp,
               contextRefs: contextRefsProp,
+              ...(name === "browser_agent" || (name === "code_agent" && !externalCoding(this.config)) ? {
+                coverage: {
+                  type: "boolean",
+                  description: "仅需查全且范围需动态探索时传 true。把同一范围交给一个阶段批量盘点、反查，优先于按页拆分；续做自动继承。简单查询、抽样、逐步指导不启用。",
+                },
+              } : {}),
               ...EXECUTION_TARGET_PROPS,
               ...(name === "code_agent"
                 ? {
@@ -1309,7 +1319,23 @@ export class Tools {
           "task_brief",
           "Shared structured fact blackboard across coordinator, code_agent, browser_agent, and ui_polish_agent for this task. Store settled requirements, event/ID tables, repo/branch/baseline maps, and verified test matrices (never credentials) so later phases inherit them automatically instead of re-investigating. op='read' returns all notes & phase index; op='set' upserts by key; op='delete' removes an obsolete key.",
           {
-            op: { type: "string", enum: this.session.readOnly ? ["read"] : ["read", "set", "delete"] },
+            op: { type: "string", enum: [
+              ...(this.session.readOnly ? ["read"] : ["read", "set", "delete"]),
+              ...(this.coverage ? ["coverage"] : []),
+            ] },
+            ...(this.coverage ? {
+              items: {
+                type: "array", maxItems: COVERAGE_BATCH,
+                description: "op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 引用本阶段已返回工具的短原文或截图 URL，blocked 写原因。省略 items 和 review 可分页读。",
+                items: { type: "object", required: ["id"], properties: {
+                  id: { type: "string", maxLength: 120 },
+                  status: { type: "string", enum: ["pending", "verified", "blocked"] },
+                  evidence: { type: "string", maxLength: 240 },
+                } },
+              },
+              review: { type: "string", maxLength: 300, description: "op=coverage 反向查漏依据，可和最后一批结果合并提交" },
+              offset: { type: "integer", minimum: 0 },
+            } : {}),
             key: { type: "string", description: "Short stable key like requirement, ogdb_rules, repo_map, test_matrix" },
             title: string,
             content: string,
@@ -2268,6 +2294,25 @@ export class Tools {
     if (call.name === "task_brief") {
       const rootId = phaseRootId(this.session);
       const redact = this.engine.redactors.get(rootId) || this.engine.redactors.get(this.session.id);
+      if (a.op === "coverage") {
+        // Host progress only, including for read-only code phases. Cannot set or
+        // remove shared notes, select a foreign session, or write to a template.
+        assert(this.coverage && this.activePhaseRole, "本阶段未开启覆盖检查");
+        const offset = a.offset ?? 0;
+        assert(Number.isSafeInteger(offset) && offset >= 0, "coverage.offset 无效");
+        const reading = a.items == null && a.review == null;
+        if (!reading) {
+          const delta = { items: a.items, review: a.review };
+          for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()]) {
+            assert(!guard || isDeepStrictEqual(guard.value(delta), delta), "禁止将凭据或密钥写入覆盖清单");
+          }
+          this.signal.throwIfAborted();
+          await this.coverage.update(delta);
+        }
+        const state = this.coverage.state;
+        return { value: { ...buildCoverageSummary(state), revision: state.revision,
+          ...(reading && { offset, items: state.items.slice(offset, offset + 16), review: state.review }) } };
+      }
       const currentTask = this.session.taskId && this.session.employeeId && typeof this.engine.employeeFor === "function"
         ? await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId).catch(() => undefined)
         : undefined;

@@ -22,11 +22,12 @@ import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
-import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
+import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
 import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
-import { buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
+import { buildCoverageSummary } from "./coverage";
+import { openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
 import { isMutatingGitCommand, isReadOnlyShellProbe } from "./shell-policy";
 import { BASH_YIELD_SECS, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
@@ -438,6 +439,7 @@ type PersistedPhaseWatchdogState = {
   updatedAt: number;
 };
 type RunPhaseOptions = {
+  coverage?: PhaseCoverage;
   parentRedact?: Redactor;
   notice?: string;
   hasMountedRefs?: boolean;
@@ -2131,6 +2133,7 @@ export class Engine {
       await this.store.transaction(async () => {
                 for (const session of work) {
                   await this.store.run("DELETE FROM sessions WHERE id=?", session.id);
+                  if (session.phaseRole) await this.store.remove(TASK_BRIEF_KIND, session.id);
                   await this.store.remove("context-state", session.id);
                   await this.store.deleteDynamicPrompts(session.id);
                   this.providers.reset(session.id);
@@ -2274,6 +2277,8 @@ export class Engine {
       return out;
     };
     const loadPlanSummary = async (): Promise<string | undefined> => {
+      if (tools.coverage) return "用 task_brief(op=coverage) 接续已保存的核查清单（压缩时快照） " +
+        JSON.stringify(buildCoverageSummary(tools.coverage.state));
       if (tools.session.phaseRole || !tools.session.taskId) return undefined;
       const emp = await this.employeeFor(tools.session).catch(() => undefined);
       return await emp?.getActivePlanSummary(tools.session.taskId).catch(() => undefined);
@@ -2647,6 +2652,7 @@ export class Engine {
         scheduleConflictNotice = formatScheduleConflictNotice(schedRes as any);
       }
       tools = await Tools.create(this, session, config, control.signal, emit);
+      tools.coverage = phaseOpts?.coverage;
       // First definitions and system are committed together before provider I/O.
       tools.coalesceSessionSave = true;
       tools.yieldBackground = scheduled;
@@ -2812,6 +2818,11 @@ export class Engine {
         if (!note) return;
         pendingLoopNotice = pendingLoopNotice ? `${pendingLoopNotice}\n${note}` : note;
       };
+      if (tools.coverage) {
+        const current = tools.coverage.state;
+        appendLoopNotice(COVERAGE_GUIDE + (current.items.length
+          ? "\n本阶段已保存的清单摘要（数据） " + JSON.stringify(buildCoverageSummary(current)) : ""));
+      }
       const gitConflictDelegationNotice =
         "[宿主委派提醒] 检测到 Git 合并/变基/拉取/推送冲突或分支分叉（请保持原任务切出基线不变，禁止擅自改写基线、重建同名分支或强推覆盖）。请立即委派给 code_agent 处理冲突排查与安全合入/cherry-pick，或向用户说明分叉情况并请求授权。";
       const recordCodeOom = (detail: string) => {
@@ -3653,6 +3664,7 @@ export class Engine {
           if (
             session.phaseRole &&
             !phaseExitNudged &&
+            (!tools.coverage || !this.employee.hasSlotContentionFor(session.employeeId)) &&
             !wrapUpTurn &&
             !forceWrapUpReason &&
             !control.signal.aborted &&
@@ -3667,8 +3679,9 @@ export class Engine {
             }
             const liveStatus = classifyPhaseStatus(session.phaseRole, reply.text || "", liveEvidence);
             if (liveStatus !== "blocked") {
+              if (tools.coverage) liveEvidence.coverage = buildCoverageSummary(tools.coverage.state);
               const liveVerification = evaluatePhaseVerification(session.phaseRole, liveEvidence);
-              const exitNudge = buildPhaseExitSelfCheckNudge(session.phaseRole, liveVerification);
+              const exitNudge = buildPhaseExitSelfCheckNudge(session.phaseRole, liveVerification, liveEvidence.coverage);
               if (exitNudge) {
                 phaseExitNudged = true;
                 appendLoopNotice(exitNudge);
@@ -4413,6 +4426,8 @@ export class Engine {
         : undefined;
       assert(sceneAvailable(latestConfig, targetScene), `场景「${targetScene}」未配置，无法启动 ${specialist}。`);
       const cli = specialist === "code_agent" && externalCoding(latestConfig);
+      const requestedCoverage = call.arguments?.coverage === true;
+      assert(!requestedCoverage || (!cli && specialist !== "ui_polish_agent"), "该执行端不支持 coverage");
       assert(!cli || (!session.readOnly && !call.arguments?.readOnly && !resumePhaseId), "编码 CLI 不支持只读或 resumePhase，请使用可写的新阶段。");
       const phaseReadOnly = Boolean(
         session.readOnly || (specialist === "code_agent" && call.arguments?.readOnly === true && !cli),
@@ -4658,6 +4673,8 @@ export class Engine {
           await this.store.saveSession(stage);
         }
       }
+      const coverage = specialist === "ui_polish_agent" ? undefined
+        : await openPhaseCoverage(this.store, stage, assignedTask, requestedCoverage, startSeq);
       const savedPhaseWatchdog = resumed
         ? await this.store.object<PersistedPhaseWatchdogState>(PHASE_WATCHDOG_KIND, stage.id).catch(() => undefined)
         : undefined;
@@ -4703,6 +4720,7 @@ export class Engine {
           false,
           {
             parentRedact: redact,
+            coverage,
             hasMountedRefs: Boolean(mountedRefs),
             startSeq,
             gitBefore,
@@ -4821,6 +4839,7 @@ export class Engine {
       const allStageMessages = (await this.store.sharedMessages(stage.id)).rows;
       const turnMessages = startSeq > 0 ? allStageMessages.filter((m) => (m.seq || 0) > startSeq) : allStageMessages;
       const { evidence, activity } = extractPhaseEvidence(specialist, turnMessages, redact);
+      if (coverage) evidence.coverage = buildCoverageSummary(coverage.state);
       if (gitBefore && stage.cwd && !stage.localAgent && !stage.readOnly) {
         const gitChanged = await diffGitWorktreeFiles(gitBefore, stage.cwd).catch(() => []);
         if (gitChanged.length) mergeEvidenceFilesChanged(evidence, gitChanged);
