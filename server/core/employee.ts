@@ -21,7 +21,7 @@ import { promptRoute } from "./prompt-route";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { check } from "./auth";
 import { Vault, VAULT_USAGE } from "./vault";
-import { requireSceneModel, schedulerLimits, type Config } from "./config";
+import { externalCoding, requireSceneModel, schedulerLimits, type Config } from "./config";
 import { assertAndReserveBotInTx, BotLimitError, getBotCreationSnapshot, getBotPolicy } from "./bot-policy";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
@@ -6111,16 +6111,18 @@ export class Employee {
     let capturedAt: number | undefined;
     for (const sessionId of sessions) {
       const rows = await this.store.messages(sessionId).catch(() => [] as Message[]);
-      const lastUserIdx = rows.findLastIndex((m) => m.role === "user" && m.runtime !== "dynamic");
+      const lastUserIdx = rows.findLastIndex((m) => m.role === "user" && !m.phaseWork && m.runtime !== "dynamic");
       const recent = lastUserIdx >= 0 ? rows.slice(lastUserIdx + 1) : rows;
       for (const m of recent) {
-        if (m.role !== "tool") continue;
+        const asyncPhase = m.role === "user" && m.phaseWork ? m.agentPhase?.name : undefined;
+        if (m.role !== "tool" && !asyncPhase) continue;
         let parsed: Obj | undefined;
         try {
-          const raw = JSON.parse(String(m.text || ""));
+          const text = m.text || "";
+          const raw = JSON.parse(asyncPhase ? text.slice(text.indexOf("\n") + 1) : text);
           if (raw && typeof raw === "object") parsed = raw;
         } catch {}
-        if ((m.name === "browser_agent" || m.name === "ui_polish_agent") && parsed?.evidence && typeof parsed.evidence === "object") {
+        if (((asyncPhase || m.name) === "browser_agent" || (asyncPhase || m.name) === "ui_polish_agent") && parsed?.evidence && typeof parsed.evidence === "object") {
           const ev = parsed.evidence as Obj;
           if (Array.isArray(ev.tabs) && ev.tabs.length) {
             const lastTab = ev.tabs.at(-1) as Obj;
@@ -9053,6 +9055,9 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          ...(process.env.VEGA_ASYNC_COORDINATOR === "1" && !computer && !planned.schedule &&
+            !planned.scheduleTemplateId && !planned.spawnedFromScheduleTemplateId && !externalCoding(cfg as Config)
+            ? { asyncCoordinator: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,

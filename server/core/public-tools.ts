@@ -428,7 +428,7 @@ export const EMPLOYEE_TOOLS = new Set([
 ]);
 export const VAULT_TOOLS = new Set(["vault_list", "vault_get"]);
 /** Calls that suspend, hand off or end the turn: they must be the only call in a batch. */
-export const STANDALONE_TOOLS = new Set(["task_request_approval", "task_ask_user", "task_wait", "task_reschedule", "task_relay_computer", "task_complete"]);
+export const STANDALONE_TOOLS = new Set(["ask_parent", "task_request_approval", "task_ask_user", "task_wait", "task_reschedule", "task_relay_computer", "task_complete"]);
 
 export type Internal = { tool: "chrome" | "employee"; args: Obj; target?: "task" };
 

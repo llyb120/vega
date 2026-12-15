@@ -1557,3 +1557,196 @@ test("phase and desktop tools survive config changes and cloud handoff", async (
     await store.close();
   }
 });
+
+test("async coordinator handles a question and resumes that repository before its sibling finishes", { timeout: 15000 }, async () => {
+  const { store, engine, add, segment } = await fixture();
+  const prior = process.env.VEGA_ASYNC_COORDINATOR;
+  process.env.VEGA_ASYNC_COORDINATOR = "1";
+  function barrier() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const sibling = barrier();
+  const started = barrier();
+  const order: string[] = [];
+  let turns = 0, frontId = "", questionId = "", workId = "";
+  const fallback = setTimeout(() => { sibling.resolve(); started.resolve(); }, 5000);
+  try {
+    engine.providers.chat = async (model, _system, messages, defs, signal, _emit, key) => {
+      const names = defs.map(d => d.name);
+      if (model.selection === "p/code") {
+        assert(names.includes("ask_parent") && !names.includes("delegate") && !names.includes("task_complete"));
+        assert(!messages.some(m => m.images?.length));
+        if (messages.some(m => m.text?.includes("检查后端"))) {
+          order.push("backend started");
+          started.resolve();
+          await sibling.promise;
+          signal.throwIfAborted();
+          order.push("backend finished");
+          return { role: "assistant", text: "后端已核对" };
+        }
+        if (!frontId) {
+          frontId = key!;
+          await started.promise;
+          order.push("question");
+          return call("ask", "ask_parent", { question: "取消的订单是否展示？", context: "前端存在两种筛选方式" });
+        }
+        assert.equal(key, frontId);
+        assert(messages.some(m => m.text?.includes("展示已取消订单")));
+        order.push("resumed");
+        sibling.resolve();
+        return { role: "assistant", text: "前端已核对" };
+      }
+      assert.equal(model.selection, "p/light");
+      assert(names.includes("delegate") && !names.includes("code_agent") && !names.includes("ask_parent"));
+      assert(++turns <= 9, "unexpected coordinator polling");
+      if (turns === 1) return { role: "assistant", calls: [
+        { id: "plan", name: "task_progress", arguments: { message: "核查前后端", plan: [{ content: "检查订单筛选", status: "in_progress" }] } },
+        { id: "frontend", name: "delegate", arguments: { scene: "coding", scope: "front", cwd: process.cwd(), task: "检查前端" } },
+        { id: "backend", name: "delegate", arguments: { scene: "coding", scope: "back", cwd: process.cwd() + "/server", task: "检查后端" } },
+      ] };
+      const rows = await store.messages(key!);
+      const q = rows.find(m => m.role === "user" && m.phaseWork?.questionId);
+      if (turns === 2) {
+        assert(q, JSON.stringify(rows.slice(-4)).slice(0, 1600));
+        assert.match(q.text!, /取消的订单是否展示/);
+        order.push("main");
+        workId = q.phaseWork!.id;
+        questionId = q.phaseWork!.questionId!;
+        return call("early", "task_complete", { summary: "过早交付", evidence: "无", deliverableRefs: [] });
+      }
+      if (turns === 3) {
+        assert(rows.some(m => m.callId === "early" && m.error));
+        return call("stale", "send_message", { target: workId, replyTo: "stale", message: "错误答复" });
+      }
+      if (turns === 4) {
+        assert(rows.some(m => m.callId === "stale" && m.error));
+        return call("answer", "send_message", { target: workId, replyTo: questionId, message: "展示已取消订单" });
+      }
+      if (rows.filter(m => m.role === "user" && m.phaseWork).length < 3) return { role: "assistant", text: "等候其余核查" };
+      return { role: "assistant", calls: [
+        { id: "close-plan", name: "task_progress", arguments: { message: "核查完成", plan: [{ content: "检查订单筛选", status: "completed" }] } },
+        { id: "close-done", name: "task_complete", arguments: { deliverableRefs: [], evidence: "已核对前端和后端", summary: "核查完成。" } },
+      ] };
+    };
+    const job = await segment(await add("检查订单的前后端筛选规则"));
+    const rows = await store.messages(job.workSession);
+    assert.equal(job.status, "done", JSON.stringify({ order, turns, tail: rows.slice(-4).map(m => m.text?.slice(0, 400)), error: (job as any).error }));
+    assert.deepEqual(order, ["backend started", "question", "main", "resumed", "backend finished"]);
+    assert.equal((await store.sessions()).filter(s => s.phaseRole === "code_agent").length, 2);
+    assert.equal((await store.session(frontId)).phaseRuns?.length, 2);
+    assert.equal(rows.filter(m => m.role === "tool" && m.phaseWork).length, 3);
+    assert.equal(rows.filter(m => m.role === "user" && m.phaseWork).length, 3);
+    assert.deepEqual(phaseIndex(rows).map(p => p.status).sort(), ["blocked", "returned", "returned"]);
+  } finally {
+    clearTimeout(fallback);
+    if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
+    await engine.close(); await store.close();
+  }
+});
+
+test("async specialists reuse only compatible scopes and keep the browser transcript separate", async () => {
+  const { store, engine, add, segment } = await fixture();
+  const prior = process.env.VEGA_ASYNC_COORDINATOR;
+  process.env.VEGA_ASYNC_COORDINATOR = "1";
+  let main = 0, vision = 0;
+  const sessions: string[] = [], systems: string[] = [];
+  (engine as any).chromeFor = async () => ({
+    execute: async () => ({
+      tabTag: "T1", tabs: [{ tag: "T1", url: "https://example.test/item", title: "Item", active: true }],
+      images: [{ url: "/api/files/employees/e/t/shop.webp", path: "/data/shop.webp" }],
+    }),
+  });
+  try {
+    engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id) => {
+      if (model.selection === "p/vision") {
+        if (!vision++) return call("nav", "browser_tabs", { action: "open", url: "https://example.test/item" });
+        assert(rows.some(m => m.name === "browser_tabs" && m.text?.includes("shop.webp")));
+        return { role: "assistant", text: "发现按钮问题" };
+      }
+      assert(!rows.some(m => m.images?.length || m.name === "browser_tabs"));
+      if (model.selection === "p/code") {
+        sessions.push(id!);
+        assert(!defs.some(d => d.name === "browser_tabs"));
+        if (sessions.length === 3) assert(!defs.some(d => d.name === "write"));
+        return { role: "assistant", text: "检查完成" };
+      }
+      systems.push(system);
+      if (++main === 1) return call("shop", "delegate", { task: "打开商品页", scene: "computer", scope: "shop" });
+      if (main < 5) return call("dev" + main, "delegate", {
+        task: "检查按钮逻辑", scene: "coding", scope: "shop-client", readOnly: main === 4,
+      });
+      if (main === 5) return verified();
+      assert(main <= 8);
+      return completed(rows);
+    };
+    const task = await segment(await add("检查商品页面的按钮"));
+    assert.equal(task.status, "done");
+    assert.equal(vision, 2);
+    assert.equal(sessions.length, 3);
+    assert.equal(sessions[0], sessions[1]);
+    assert.notEqual(sessions[0], sessions[2]);
+    assert.equal(new Set(systems).size, 1, "stable light model prefix");
+  } finally {
+    if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
+    await engine.close(); await store.close();
+  }
+});
+
+if (process.env.VEGA_BENCH_ASYNC === "1") test("paired scheduler replay with fixed provider waits", async () => {
+  const prior = process.env.VEGA_ASYNC_COORDINATOR;
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  async function replay(trial: boolean) {
+    const { store, engine, add, segment } = await fixture();
+    process.env.VEGA_ASYNC_COORDINATOR = trial ? "1" : "0";
+    let main = 0, completedJobs = 0, askedAt = 0, answeredAt = 0;
+    const startedAt = performance.now();
+    try {
+      engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, key) => {
+        if (model.selection === "p/code") {
+          if (rows.some(m => m.text?.includes("独立后端"))) {
+            await wait(500);
+          } else if (!askedAt) {
+            askedAt = performance.now();
+            return trial ? call("ask", "ask_parent", { question: "采用哪个字段？", context: "存在两种字段" })
+              : { role: "assistant", text: "[BLOCKED] 采用哪个字段？" };
+          } else {
+            await wait(350);
+          }
+          completedJobs++;
+          return { role: "assistant", text: "已确认" };
+        }
+        assert(++main < 10);
+        if (main === 1) return { role: "assistant", calls: ["前端", "独立后端"].map((task, i) => ({
+          id: "s" + i, name: trial ? "delegate" : "code_agent",
+          arguments: { task, cwd: process.cwd() + (i ? "/server" : ""), ...(trial ? { scene: "coding" } : {}) },
+        })) };
+        if (!answeredAt) {
+          answeredAt = performance.now();
+          const log = await store.messages(key!);
+          if (trial) {
+            const w = log.find(m => m.phaseWork?.questionId)!.phaseWork!;
+            return call("reply", "send_message", { target: w.id, replyTo: w.questionId, message: "用订单号" });
+          }
+          const receipt = parseToolJson(log.find(m => m.callId === "s0")!.text!);
+          return call("reply", "code_agent", { task: "用订单号", resumePhase: receipt.phaseSession });
+        }
+        if (completedJobs < 2) return { role: "assistant", text: "等待剩余结果" };
+        if (!rows.some(m => m.name === "task_progress")) return verified();
+        return completed(rows);
+      };
+      const job = await segment(await add("检查前后端字段"));
+      assert.equal(job.status, "done");
+      assert.equal(completedJobs, 2);
+      return { trial, ms: Math.round(performance.now() - startedAt), questionMs: Math.round(answeredAt - askedAt), main };
+    } finally {
+      await engine.close(); await store.close();
+    }
+  }
+  try {
+    for (const trial of [false, true, true, false, false, true]) console.log("scheduler-replay", await replay(trial));
+  } finally {
+    if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
+  }
+});

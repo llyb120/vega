@@ -154,6 +154,14 @@ export function agentPhases(messages) {
       }
       continue;
     }
+    if (m.role === "tool" && m.phaseWork && !m.error) {
+      const work = m.phaseWork;
+      const p = phaseFor(work.phase.seq, work.phase.name, work.phase.callId);
+      p.task = work.scope || work.id;
+      p.rows.push(m);
+      if (work.stage) resumeTargets.set(p, work.stage);
+      continue;
+    }
     let p = m.agentPhase
       ? (phases.get(keyFor(m.agentPhase.seq, m.agentPhase.callId))
         || (m.role === "tool" ? pending.get(m.callId) : undefined)
@@ -176,8 +184,9 @@ export function agentPhases(messages) {
     p.rows.push(m);
     for (const c of m.calls || []) pending.set(c.id, p);
     if (m.phaseReturned) p.status = "returned";
-    if (m.role === "tool" && m.name === p.name && (!p.callId || m.callId === p.callId)) {
-      const receipt = parse(m.text);
+    const asyncReceipt = m.role === "user" && m.phaseWork && m.agentPhase;
+    if (asyncReceipt || (m.role === "tool" && m.name === p.name && (!p.callId || m.callId === p.callId))) {
+      const receipt = parse(asyncReceipt ? m.text.slice(m.text.indexOf("\n") + 1) : m.text);
       p.executor = receipt?.executor;
       if (typeof receipt?.phaseSession === "string") p.phaseSession = receipt.phaseSession;
       if (receipt?.checkpointed === true) p.checkpointed = true;
@@ -214,10 +223,10 @@ export function agentPhases(messages) {
         p.status = "queued";
         delete p.verificationStatus;
         delete p.unmetChecks;
-      } else if (m.error) p.status = "error";
+      } else if (m.error || receipt?.status === "error") p.status = "error";
       else if (receipt?.status === "blocked") p.status = "blocked";
-      else if (receipt?.status === "interrupted_by_steer") p.status = "interrupted";
-      else if (receipt?.executor) p.status = "returned";
+      else if (receipt?.status === "interrupted_by_steer" || receipt?.status === "interrupted") p.status = "interrupted";
+      else if (asyncReceipt || receipt?.executor) p.status = "returned";
       else if (!m.agentPhase && receipt?.scene === scenes.get(p.name)) legacy = p;
     }
   }

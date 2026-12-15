@@ -204,6 +204,7 @@ export type Message = {
   toolScene?: string;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
+  phaseWork?: import("./async-coordinator").Work;
   phaseReturned?: boolean;
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
@@ -273,6 +274,8 @@ export type Session = {
   frozenPrinciples?: string;
   appuseFrozen?: boolean;
   phaseToolsFrozen?: string[];
+  /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
+  asyncCoordinator?: boolean;
   /** Legacy data only. */
   sceneEnumFrozen?: string[];
   /** Parent session id when this is an isolated code_agent / browser_agent / ui_polish_agent phase session. */
@@ -1234,6 +1237,7 @@ export class Store {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
+      if (s.asyncCoordinator && !s.phaseRole) await this.remove("phase_audit", s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
       await this.files.remove(this.files.dir(s), s.ownerId);
     }
@@ -1251,6 +1255,7 @@ export class Store {
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
+      if (existing.asyncCoordinator && !existing.phaseRole) await this.remove("phase_audit", key);
       await this.deleteDynamicPrompts(key);
       const session = await this.session(key);
       session.turnInProgress = false;
@@ -1855,6 +1860,7 @@ export class Store {
       stageSource: source.id,
       phaseParent: source.id,
       promptCacheKey: promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
+      ...(source.asyncCoordinator ? { asyncCoordinator: true } : {}),
       phaseRole: role,
       phaseSeq: seq,
       ...(callId ? { phaseCallId: callId } : {}),
