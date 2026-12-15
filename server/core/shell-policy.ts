@@ -840,7 +840,9 @@ export function explicitShellDirectory(
   const { script, strippedVars } = stripLeadingPreamble(command, windows, vars);
   const absolute = windows ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i : /^\//;
   const error = "切换目录（cd / Set-Location / git -C）必须使用执行端的绝对路径，不依赖隐式当前目录。本步未执行";
-  const prefix = /^(?:cd[ \t]+(?:-[LP][ \t]+)?(?:--[ \t]+)?|Set-Location[ \t]+(?:-LiteralPath[ \t]+|-Path[ \t]+)?|git[ \t]+-C[ \t]+)/i.exec(script);
+  const prefix =
+    /^(?:cd[ \t]+(?:-[LP][ \t]+)?(?:--[ \t]+)?|Set-Location[ \t]+(?:-LiteralPath[ \t]+|-Path[ \t]+)?)/i.exec(script) ||
+    /^[gG][iI][tT][ \t]+-C[ \t]+/.exec(script);
   if (prefix) {
     const word = parseShellWord(script, prefix[0].length, vars, windows);
     const validEnd = word && (word.end >= script.length || /[\s;&|]/.test(script[word.end]));
@@ -2803,4 +2805,402 @@ export function isMutatingGitCommand(
     if (!isReadOnlyGitSegment(gitArgs)) return true;
   }
   return false;
+}
+
+export interface GitIdentityInspection {
+  /** True when the command executes a Git operation that needs author/committer/tagger identity. */
+  needsIdentity: boolean;
+  /** Deduplicated target directories for identity-requiring Git operations. */
+  dirs: (string | undefined)[];
+  /** True when any identity-requiring Git op targets a dynamically computed / unresolvable directory. */
+  hasUnresolvedDir: boolean;
+  /** True when the command itself sets `user.name` via `git config` (or writes `.gitconfig`/`.git/config`). */
+  setsConfigName: boolean;
+  /** True when the command itself sets `user.email` via `git config` (or writes `.gitconfig`/`.git/config`). */
+  setsConfigEmail: boolean;
+  /** True when the command itself explicitly sets `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`. */
+  setsGitConfigEnv: boolean;
+}
+
+const GIT_CONFIG_READ_OR_DELETE_FLAGS = new Set([
+  "--get",
+  "--get-all",
+  "--get-regexp",
+  "--get-urlmatch",
+  "--list",
+  "-l",
+  "--unset",
+  "--unset-all",
+  "--remove-section",
+  "--rename-section",
+  "--edit",
+  "-e",
+]);
+
+const GIT_CONFIG_VALUE_FLAGS = new Set([
+  "-f",
+  "--file",
+  "--blob",
+  "--type",
+  "--default",
+  "--value",
+  "--comment",
+]);
+
+const GIT_NOTES_MUTATING_SUBS = new Set(["add", "append", "copy", "edit", "merge", "remove"]);
+const GIT_STASH_NON_WRITE_SUBS = new Set(["list", "show", "drop", "pop", "apply", "branch", "clear"]);
+
+function hasFlagsBeforeDash(rest: readonly string[], flags: ReadonlySet<string>): boolean {
+  for (const a of rest) {
+    if (a === "--") break;
+    if (flags.has(a)) return true;
+  }
+  return false;
+}
+
+function hasShortFlagBeforeDash(
+  rest: readonly string[],
+  targetLetters: string,
+  valueFlags: ReadonlySet<string> = new Set(),
+  shortValueLetters = "",
+): boolean {
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") break;
+    if (valueFlags.has(a)) { i++; continue; }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (targetLetters.includes(ch)) return true;
+        if (shortValueLetters.includes(ch)) {
+          if (k === letters.length - 1) i++;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function expandKnownPathVars(raw: string, vars: ReadonlyMap<string, string>, windows: boolean): string {
+  if (!raw.includes("$") || !vars.size) return raw;
+  return raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced, simple) => {
+    const name = braced || simple;
+    const key = windows ? name.toLowerCase() : name;
+    return vars.has(key) ? vars.get(key)! : full;
+  });
+}
+
+function hasUnexpandedPathExpr(val: string | undefined): boolean {
+  if (!val) return false;
+  return val.includes("$") || val.includes("`") || val === "~" || val.startsWith("~/") || val.startsWith("~\\");
+}
+
+function writesGitConfigFileUnquoted(command: string, windows: boolean): boolean {
+  let quote: "" | "'" | '"' = "";
+  let unquoted = "";
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (windows && ch === "'" && command[i + 1] === "'") { i++; continue; }
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      if ((windows ? ch === "`" : ch === "\\") && i + 1 < command.length) { i++; continue; }
+      if (ch === '"') quote = "";
+      continue;
+    }
+    if ((windows ? ch === "`" : ch === "\\") && i + 1 < command.length) {
+      unquoted += command[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    unquoted += ch;
+  }
+  return /(?:>>?|Set-Content|Add-Content|Out-File|\btee\b)[^\r\n;|&]*\.git(?:config|[\\/]config)\b/i.test(unquoted);
+}
+
+function isAnnotatedOrSignedTag(rest: readonly string[]): boolean {
+  if (hasFlagsBeforeDash(rest, new Set(["--help", "-h", "-d", "--delete", "-l", "--list", "-v", "--verify"]))) {
+    return false;
+  }
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") break;
+    if (
+      a === "--annotate" ||
+      a === "--sign" ||
+      a === "--local-user" ||
+      a.startsWith("--local-user=") ||
+      a === "--message" ||
+      a.startsWith("--message=") ||
+      a === "--file" ||
+      a.startsWith("--file=")
+    ) {
+      return true;
+    }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if ("asumF".includes(ch)) return true;
+        if ("dlv".includes(ch)) return false;
+      }
+    }
+  }
+  return false;
+}
+
+function inspectGitConfigWrite(rest: readonly string[]): { setsName: boolean; setsEmail: boolean } {
+  if (hasFlagsBeforeDash(rest, new Set(["--help", "-h"]))) {
+    return { setsName: false, setsEmail: false };
+  }
+  let targetRest = rest;
+  if (rest[0] === "get" || rest[0] === "list" || rest[0] === "unset" || rest[0] === "rename-section" || rest[0] === "remove-section" || rest[0] === "edit") {
+    return { setsName: false, setsEmail: false };
+  }
+  if (rest[0] === "set") {
+    targetRest = rest.slice(1);
+  } else if (hasFlagsBeforeDash(rest, GIT_CONFIG_READ_OR_DELETE_FLAGS)) {
+    return { setsName: false, setsEmail: false };
+  }
+  const positionals = collectPositionals([...targetRest], GIT_CONFIG_VALUE_FLAGS, "f");
+  if (positionals.length < 2) return { setsName: false, setsEmail: false };
+  const key = positionals[0].toLowerCase();
+  const val = positionals[1].trim();
+  if (!val) return { setsName: false, setsEmail: false };
+  return {
+    setsName: key === "user.name",
+    setsEmail: key === "user.email",
+  };
+}
+
+/**
+ * Inspects a shell command for Git operations that require author/committer/tagger identity,
+ * while also detecting inline `git config` / `GIT_CONFIG_*` overrides in the same command.
+ */
+export function inspectGitIdentityOperations(
+  command: string,
+  opts?: { windows?: boolean; defaultDir?: string },
+): GitIdentityInspection {
+  const windows = !!opts?.windows;
+  const items = splitShellForInspect(command, windows);
+  const dirStack: Array<{ dir: string | undefined; unresolved: boolean; vars: Map<string, string> }> = [];
+  let currentDir = normalizeDirPath(opts?.defaultDir, windows);
+  let currentDirUnresolved = false;
+  let vars = new Map<string, string>();
+
+  let needsIdentity = false;
+  let hasUnresolvedDir = false;
+  let setsConfigName = false;
+  let setsConfigEmail = false;
+  let setsGitConfigEnv = false;
+  const dirs: (string | undefined)[] = [];
+  const seenDirs = new Set<string>();
+
+  if (writesGitConfigFileUnquoted(command, windows)) {
+    setsConfigName = true;
+    setsConfigEmail = true;
+  }
+
+  const recordDir = (dir: string | undefined, unresolved: boolean) => {
+    needsIdentity = true;
+    if (unresolved) {
+      hasUnresolvedDir = true;
+      return;
+    }
+    const key = dir ?? "__default__";
+    if (!seenDirs.has(key)) {
+      seenDirs.add(key);
+      dirs.push(dir);
+    }
+  };
+
+  for (const item of items) {
+    if (item.kind === "scope_push") {
+      dirStack.push({ dir: currentDir, unresolved: currentDirUnresolved, vars: new Map(vars) });
+      continue;
+    }
+    if (item.kind === "scope_pop") {
+      const prev = dirStack.pop();
+      if (prev) {
+        currentDir = prev.dir;
+        currentDirUnresolved = prev.unresolved;
+        vars = prev.vars;
+      }
+      continue;
+    }
+
+    const rawTokens = item.tokens;
+    for (const tok of rawTokens) {
+      if (/^GIT_CONFIG_(?:COUNT|PARAMETERS)=/i.test(tok)) setsGitConfigEnv = true;
+      if (windows && /^\$env:GIT_CONFIG_(?:COUNT|PARAMETERS)(?:=|$)/i.test(tok)) setsGitConfigEnv = true;
+    }
+
+    // Track simple literal variable assignments so `REPO=/abs/path; cd "$REPO" && git commit` resolves cleanly.
+    if (windows) {
+      if (rawTokens.length === 3 && /^\$([A-Za-z_][A-Za-z0-9_]*)$/.test(rawTokens[0]) && rawTokens[1] === "=") {
+        const varName = rawTokens[0].slice(1).toLowerCase();
+        const expanded = expandKnownPathVars(rawTokens[2], vars, true);
+        if (!hasUnexpandedPathExpr(expanded)) vars.set(varName, expanded);
+        else vars.delete(varName);
+        continue;
+      }
+    } else {
+      const assignStart = rawTokens[0] === "export" ? 1 : 0;
+      if (rawTokens.length > assignStart && rawTokens.slice(assignStart).every((t) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(t))) {
+        for (const t of rawTokens.slice(assignStart)) {
+          const eq = t.indexOf("=");
+          const varName = t.slice(0, eq);
+          const expanded = expandKnownPathVars(t.slice(eq + 1), vars, false);
+          if (!hasUnexpandedPathExpr(expanded)) vars.set(varName, expanded);
+          else vars.delete(varName);
+        }
+        continue;
+      }
+    }
+
+    const stripped = stripCommandPrefixes(rawTokens);
+    if (!stripped.length) continue;
+
+    const cmdBase = stripped[0].toLowerCase().replace(/^.*[/\\]/, "");
+    if (CD_COMMAND_NAMES.has(cmdBase)) {
+      const rawTarget = extractCdTarget(stripped);
+      if (rawTarget === "") {
+        // `cd "$(cmd)"` / `cd ""` collapses command substitutions to an empty token in splitShellForInspect.
+        currentDirUnresolved = true;
+      } else if (rawTarget) {
+        const target = expandKnownPathVars(rawTarget, vars, windows);
+        if (hasUnexpandedPathExpr(target)) {
+          currentDirUnresolved = true;
+        } else {
+          currentDir = resolveDirStep(currentDir, target, windows);
+          currentDirUnresolved = false;
+        }
+      }
+      continue;
+    }
+
+    if (!isGitExecutable(stripped[0])) continue;
+
+    // Expand known static path vars inside leading global `-C` / `--work-tree` / `--git-dir` flags only.
+    const rawGitArgs = stripped.slice(1);
+    const expandedGitArgs = [...rawGitArgs];
+    let explicitDirArg = false;
+    let explicitDirUnresolved = false;
+    for (let idx = 0; idx < rawGitArgs.length; idx++) {
+      const arg = rawGitArgs[idx];
+      if (arg === "--") break;
+      if (arg === "-C" || arg === "--work-tree" || arg === "--git-dir") {
+        if (idx + 1 < rawGitArgs.length) {
+          explicitDirArg = true;
+          const expanded = expandKnownPathVars(rawGitArgs[idx + 1], vars, windows);
+          if (hasUnexpandedPathExpr(expanded)) explicitDirUnresolved = true;
+          expandedGitArgs[idx + 1] = expanded;
+          idx++;
+        }
+        continue;
+      }
+      if (arg.startsWith("-C") && arg.length > 2) {
+        explicitDirArg = true;
+        const expanded = expandKnownPathVars(arg.slice(2), vars, windows);
+        if (hasUnexpandedPathExpr(expanded)) explicitDirUnresolved = true;
+        expandedGitArgs[idx] = "-C" + expanded;
+        continue;
+      }
+      if (arg.startsWith("--work-tree=")) {
+        explicitDirArg = true;
+        const expanded = expandKnownPathVars(arg.slice("--work-tree=".length), vars, windows);
+        if (hasUnexpandedPathExpr(expanded)) explicitDirUnresolved = true;
+        expandedGitArgs[idx] = "--work-tree=" + expanded;
+        continue;
+      }
+      if (arg.startsWith("--git-dir=")) {
+        explicitDirArg = true;
+        const expanded = expandKnownPathVars(arg.slice("--git-dir=".length), vars, windows);
+        if (hasUnexpandedPathExpr(expanded)) explicitDirUnresolved = true;
+        expandedGitArgs[idx] = "--git-dir=" + expanded;
+        continue;
+      }
+      if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
+        idx++;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      break;
+    }
+
+    const { sub, rest, dir } = parseGitInvocation(expandedGitArgs, currentDir, windows);
+    if (!sub) continue;
+
+    if (sub === "config") {
+      const cfg = inspectGitConfigWrite(rest);
+      if (cfg.setsName) setsConfigName = true;
+      if (cfg.setsEmail) setsConfigEmail = true;
+      continue;
+    }
+
+    const opDirUnresolved = explicitDirArg ? explicitDirUnresolved : currentDirUnresolved;
+
+    if (sub === "commit") {
+      if (hasFlagsBeforeDash(rest, new Set(["--dry-run", "--help", "-h"]))) continue;
+      recordDir(dir, opDirUnresolved);
+    } else if (sub === "merge") {
+      if (hasFlagsBeforeDash(rest, new Set(["--abort", "--quit", "--help", "-h"]))) continue;
+      recordDir(dir, opDirUnresolved);
+    } else if (sub === "cherry-pick" || sub === "revert") {
+      if (
+        hasFlagsBeforeDash(rest, new Set(["--abort", "--quit", "--no-commit", "--help", "-h"])) ||
+        hasShortFlagBeforeDash(rest, "n", new Set(["-m", "--mainline", "-s", "--strategy", "-X", "--strategy-option", "--cleanup", "-S", "--gpg-sign", "--empty"]), "msX")
+      ) {
+        continue;
+      }
+      recordDir(dir, opDirUnresolved);
+    } else if (sub === "rebase") {
+      if (hasFlagsBeforeDash(rest, new Set(["--abort", "--quit", "--show-current-patch", "--edit-todo", "--help", "-h"]))) continue;
+      recordDir(dir, opDirUnresolved);
+    } else if (sub === "pull") {
+      if (hasFlagsBeforeDash(rest, new Set(["--help", "-h"]))) continue;
+      recordDir(dir, opDirUnresolved);
+    } else if (sub === "am") {
+      if (hasFlagsBeforeDash(rest, new Set(["--abort", "--quit", "--show-current-patch", "--help", "-h"]))) continue;
+      recordDir(dir, opDirUnresolved);
+    } else if (sub === "stash") {
+      if (hasFlagsBeforeDash(rest, new Set(["--help", "-h"]))) continue;
+      const firstTok = rest[0]?.toLowerCase();
+      if (!firstTok || !GIT_STASH_NON_WRITE_SUBS.has(firstTok)) {
+        recordDir(dir, opDirUnresolved);
+      }
+    } else if (sub === "tag") {
+      if (isAnnotatedOrSignedTag(rest)) {
+        recordDir(dir, opDirUnresolved);
+      }
+    } else if (sub === "notes") {
+      if (hasFlagsBeforeDash(rest, new Set(["--help", "-h"]))) continue;
+      const pos = collectPositionals(rest, new Set(["--ref"]));
+      if (pos[0] && GIT_NOTES_MUTATING_SUBS.has(pos[0].toLowerCase())) {
+        recordDir(dir, opDirUnresolved);
+      }
+    } else if (sub === "commit-tree") {
+      if (hasFlagsBeforeDash(rest, new Set(["--help", "-h"]))) continue;
+      recordDir(dir, opDirUnresolved);
+    }
+  }
+
+  return {
+    needsIdentity,
+    dirs,
+    hasUnresolvedDir,
+    setsConfigName,
+    setsConfigEmail,
+    setsGitConfigEnv,
+  };
 }

@@ -35,6 +35,7 @@ import {
   type GitRunResult,
   type GitRunner,
 } from "./git-sync-guard";
+import { resolveGitIdentityFallbackEnv, wrapLocalCommandWithEnv } from "./git-identity";
 import type { MemoryOrigin } from "./memory";
 import sharp from "sharp";
 import {
@@ -742,6 +743,41 @@ export class Tools {
     await cloud.fs.mkdir(tmp, { recursive: true, mode: 0o700 }).catch(() => {});
     return { ...ssh, TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   }
+  /** Resolve the executing bot's display name (always the committing bot itself, even in group chats / phase sessions). */
+  private async resolveBotGitName(): Promise<string | undefined> {
+    if (this.session.employeeId && typeof this.engine.employeeFor === "function") {
+      try {
+        const employee = await this.engine.employeeFor(this.session);
+        const profile = typeof employee?.profile === "function" ? await employee.profile() : undefined;
+        return typeof profile?.name === "string" ? profile.name : undefined;
+      } catch {}
+    }
+    return undefined;
+  }
+  /**
+   * Ephemeral fallback Git identity env (`GIT_CONFIG_COUNT` / `user.name` / `user.email`):
+   * respects explicit command overrides and any existing repo/global/system git config,
+   * filling `Vega[<bot名>]` (or `Vega[bot]`) and `vega-bot@vega.local` only for missing keys.
+   */
+  private async gitIdentityEnvironment(
+    command: string,
+    endpoint: ExecutionEndpoint,
+    opts?: { forceProbeDir?: string },
+  ): Promise<Record<string, string> | undefined> {
+    try {
+      return await resolveGitIdentityFallbackEnv({
+        command,
+        windows: endpoint.windows,
+        defaultDir: endpoint.cwd || this.session.cwd,
+        runGit: this.makeReadOnlyGitRunner(endpoint),
+        botName: () => this.resolveBotGitName(),
+        baseEnv: !endpoint.agent && !endpoint.cloud ? process.env : undefined,
+        forceProbeDir: opts?.forceProbeDir,
+      });
+    } catch {
+      return undefined;
+    }
+  }
   private localSshKeys(cloud: CloudRuntime | undefined = this.cloud): Promise<string> {
     if (!this.localSsh) {
       const owner = this.session.ownerId,
@@ -1382,9 +1418,15 @@ export class Tools {
       }
     }
     this.signal.throwIfAborted();
-    const args = { command, timeout: 600 };
+    const gitIdentityEnv = await this.gitIdentityEnvironment(command, resolved, { forceProbeDir: cwd });
+    const args = {
+      command: agent ? wrapLocalCommandWithEnv(command, gitIdentityEnv, resolved.windows) : command,
+      timeout: 600,
+    };
+    const baseEnv = agent ? undefined : await this.shellEnvironment(command, cwd, cloud);
+    const mergedEnv = gitIdentityEnv ? { ...(baseEnv || {}), ...gitIdentityEnv } : baseEnv;
     const result = agent ? await localShell(this.engine.localAgents, agent, cwd, args, this.signal, this.session.id)
-      : await shell(cwd, args, this.signal, () => {}, cloud, await this.shellEnvironment(command, cwd, cloud), this.session.id);
+      : await shell(cwd, args, this.signal, () => {}, cloud, mergedEnv, this.session.id);
     let { output, exitCode, truncated, error } = result.value;
     if (result.value.running) {
       for (;;) {
@@ -2126,9 +2168,17 @@ export class Tools {
             ? { yieldMsOverride: batchYield.graceMs }
             : { onShrink: (cb: (graceMs: number) => void) => batchYield.registerShrink(cb) })
         : undefined;
+      const gitIdentityEnv = await this.gitIdentityEnvironment(String(a.command), endpoint);
+      const localArgs = endpoint.agent && gitIdentityEnv
+        ? { ...a, command: wrapLocalCommandWithEnv(String(a.command), gitIdentityEnv, endpoint.windows) }
+        : a;
+      const serverBaseEnv = endpoint.agent
+        ? undefined
+        : await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud);
+      const serverEnv = gitIdentityEnv ? { ...(serverBaseEnv || {}), ...gitIdentityEnv } : serverBaseEnv;
       const outcome = endpoint.agent
-        ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, a, this.signal, this.session.id, this.emit, shrinkOpt)
-        : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud), this.session.id, shrinkOpt?.yieldMsOverride, shrinkOpt?.onShrink);
+        ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, localArgs, this.signal, this.session.id, this.emit, shrinkOpt)
+        : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, serverEnv, this.session.id, shrinkOpt?.yieldMsOverride, shrinkOpt?.onShrink);
       if (outcome.value?.running) {
         const redact = this.engine.redactors.get(this.session.id);
         if (redact) redactBashJob(this.session.id, outcome.value.jobId, text => redact.text(text));
