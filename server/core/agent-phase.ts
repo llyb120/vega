@@ -128,7 +128,10 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
 export function isSuccessfulObservation(m: Message): boolean {
   if (m.role !== "tool" || m.error || m.privateResultRef) return false;
   const parsed = parseJSON(m.text);
-  if (parsed?.ok === false || parsed?.error || parsed?.success === false) return false;
+  if (parsed && (parsed.ok === false || parsed.error || parsed.success === false || parsed.failed === true ||
+      parsed.running || parsed.killed || parsed.isError || parsed.observationError ||
+      ["error", "blocked", "failed", "not_executed", "needs_review", "queued", "paused_for_lock", "running",
+       "waiting_client", "accepted", "queued_message", "interrupted", "interrupted_by_steer"].includes(parsed.status))) return false;
   if (m.name !== "bash" && m.name !== "bash_poll") return true;
   const meta = parseBashToolMeta(m.text, parsed);
   return !meta.running && !meta.killed && !meta.exitCode;

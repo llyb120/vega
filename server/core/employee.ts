@@ -7,6 +7,7 @@ import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPre
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { withoutStepOutputs } from "./chat-page";
+import { isNewWork, type DeliveryReview } from "./delivery-review";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
@@ -1203,28 +1204,6 @@ function findGitOutlineContradictions(
 
 const outlineSteps = (t: Task, unfinished = unfinishedSteps(t.plan)) =>
   [...new Set<string>([...(t.outlineReferences || []), ...unfinished.map((step) => step.content.trim())])];
-/** Tools that only manage plan/memory/completion rather than producing new execution evidence. */
-const PLAN_META_TOOLS = new Set(["task_progress", "task_complete", "memory_propose", "memory_search", "memory_manage"]);
-/** Control/meta tools that do not check external state for external_wait gates. */
-const GATE_NON_CHECK_TOOLS = new Set([
-  "task_progress",
-  "task_complete",
-  "task_wait",
-  "task_ask_user",
-  "task_request_approval",
-  "task_reschedule",
-  "task_brief",
-  "phase_context",
-  "memory_propose",
-  "memory_search",
-  "memory_manage",
-  "context_budget",
-  "acp_status",
-  "compress",
-  "decompress",
-  "recall",
-  "search_context",
-]);
 const assistantSeqMapForRows = (rows: readonly Readonly<Message>[]) => {
   const byCallId = new Map<string, number>();
   for (const row of rows) {
@@ -1239,7 +1218,7 @@ const assistantSeqMapForRows = (rows: readonly Readonly<Message>[]) => {
 const latestSubstantiveToolSeq = (rows: readonly Readonly<Message>[]) => {
   let max = 0;
   for (const row of rows) {
-    if (row.role === "tool" && row.name && !PLAN_META_TOOLS.has(row.name) && (row.seq || 0) > max) {
+    if (isNewWork(row) && (row.seq || 0) > max) {
       max = row.seq || 0;
     }
   }
@@ -1250,8 +1229,8 @@ const latestExternalCheckToolSeq = (rows: readonly Readonly<Message>[]) => {
   const byCallId = assistantSeqMapForRows(rows);
   let max = 0;
   for (const row of rows) {
-    if (row.role !== "tool" || row.error || !row.name || GATE_NON_CHECK_TOOLS.has(row.name)) continue;
-    const eff = (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
+    if (!isNewWork(row)) continue;
+    const eff = row.phaseWork?.phase.seq ?? (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
     if (eff > max) max = eff;
   }
   return max;
@@ -1264,9 +1243,9 @@ const latestSubstantiveToolSeqAfterPhase = (
   const byCallId = assistantSeqMapForRows(rows);
   let max = 0;
   for (const row of rows) {
-    if (row.role !== "tool" || row.error || !row.name || PLAN_META_TOOLS.has(row.name)) continue;
-    if (phase.callId && row.callId === phase.callId) continue;
-    const eff = (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
+    if (!isNewWork(row)) continue;
+    if (phase.callId && (row.phaseWork?.phase.callId || row.callId) === phase.callId) continue;
+    const eff = row.phaseWork?.phase.seq ?? (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
     if (eff > max) max = eff;
   }
   return max;
@@ -4262,7 +4241,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
+    execOpts?: { deliveryReview?: DeliveryReview; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -4357,6 +4336,7 @@ export class Employee {
       preview?: PreviewRef;
     };
     let stagedComplete: StagedComplete | undefined;
+    let checkedDelivery: { scope: string; basis: string; refs: string[] } | undefined;
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
     let preGitAudit: GitAuditEvidence | undefined;
@@ -4467,6 +4447,26 @@ export class Employee {
               const archive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
               const summaryRaw = summary?.trim() || "";
               const deliverableRaw = cited.texts.join("\n\n");
+              // Only review a valid, deliverable proposal. No provider I/O or staged files inside the commit transaction.
+              if (execOpts?.deliveryReview) {
+                const verdict = await execOpts.deliveryReview.check(current, sessionRows, {
+                  summary: summaryRaw, evidence, body: deliverableRaw, caveats: caveatsCheck.caveats,
+                  files: (files || []).map(file => ({
+                    name: file.name, size: file.data.length, sha256: createHash("sha256").update(file.data).digest("hex"),
+                  })),
+                  waived: accepted ? unmet.map(item => item.content) : [],
+                  waivedStages: accepted ? prePhaseAudit.anomalies
+                    .filter(p => unmet.some(item => item.content.trim() === p.descriptor)).map(p => p.phaseSession) : [],
+                });
+                if (!verdict.passed || !("basis" in verdict)) {
+                  const unavailable = "unavailable" in verdict && verdict.unavailable;
+                  return { value: { ok: false, code: unavailable ? "delivery_review_unavailable" : "delivery_evidence_missing",
+                    missing: verdict.missing, next: unavailable
+                      ? "尚未交付，保留现有结果稍后重试复核。不要重放已完成的操作。"
+                      : "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
+                }
+                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs };
+              }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
                 [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
               );
@@ -5487,6 +5487,13 @@ export class Employee {
                   next: "检测到未经批准的高危 Git 操作，已交由用户确认，任务尚未交付；结束本轮等待批准。",
                 };
               }
+              if (execOpts?.deliveryReview) {
+                execOpts.deliveryReview.assertActive();
+                assert(checkedDelivery && checkedDelivery.scope === scope() && stagedComplete &&
+                  stagedComplete.summaryRaw === (summary?.trim() || "") && stagedComplete.evidenceRaw === evidence &&
+                  stagedComplete.deliverableRaw === cited.texts.join("\n\n"),
+                  "任务或交付内容已变化，请根据最新要求重新核验。");
+              }
               const hadOutlineRewrite = Boolean(t.outlineReviewRequired || t.outlineReview?.length || review?.length);
               const hadApprovedPartial = Boolean(t.approvedPartial);
               if (hadApprovedPartial) t.hadApprovedPartial = true;
@@ -5697,6 +5704,7 @@ export class Employee {
               return {
                 ok: true,
                 deliveryQuality,
+                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs } } : {}),
                 ...(caveats?.length ? { caveats } : {}),
                 ...(previewRef ? { previewUrl: previewRef.url } : {}),
                 next: deliveryQuality === "partial"

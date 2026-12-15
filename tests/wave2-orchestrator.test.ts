@@ -14,7 +14,8 @@ import { Employee, activeBlockingGate, type EmployeeRuntime, type Task } from ".
 import { EMPLOYEE_DECISION_RULES, EMPLOYEE_SCENE_RULES, EMPLOYEE_TASK_RULES } from "../server/core/prompt";
 import { employeeTools, toInternal } from "../server/core/public-tools";
 import { loadTaskBrief, recordPhaseInBrief } from "../server/core/phase-context";
-import { sleep } from "../server/core/util";
+import { Redactor, sleep } from "../server/core/util";
+import { DeliveryReview } from "../server/core/delivery-review";
 
 const parseToolJson = (text: string) => JSON.parse(text.replace(/^\[m\d+\]\s*/, ""));
 
@@ -250,6 +251,15 @@ test("activeBlockingGate & external_wait / user_confirm gate settling (fast-repl
       }),
       /external_wait 门禁.*禁止直接自证/,
     );
+
+    // An accepted handoff, a status lookup and an unsuccessful check are not an external response.
+    for (const name of ["delegate", "send_message", "task_brief", "bash"]) {
+      await store.append(session.id, { role: "tool", callId: "meta-" + name, name,
+        text: name === "bash" ? '{"exitCode":1}' : '{"status":"accepted"}' });
+    }
+    await assert.rejects(employee.execute(id, { action: "progress", text: "unverified", plan: [
+      pendingGatePlan[0], { ...pendingGatePlan[1], status: "completed" }, pendingGatePlan[2],
+    ] }), /external_wait 门禁/);
 
     // Fast-reply path: a subsequent substantive external-check tool call settles external_wait without dummy sleep
     await store.append(session.id, {
@@ -619,6 +629,28 @@ test("Lock-release wake injects paused_for_lock resumePhase notice, clears verif
   assert.equal(after2ndIdle.recovery?.attempts, 1);
 });
 
+test("a supplement arriving during an independent review prevents stale delivery", async () => {
+  const { store, employee, id, session } = await employeeFixture();
+  try {
+    await employee.execute(id, { action: "progress", text: "已整理", plan: [{ content: "整理", status: "completed" }] });
+    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async () => {
+      await employee.update(s => {
+        const task = employee.task(s, id);
+        task.revision = (task.revision || 0) + 1;
+        task.answer = "还需覆盖历史订单";
+        task.supplementPending = true;
+      });
+      return JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] });
+    }, new Redactor());
+    const res = await employee.execute(id, {
+      action: "complete", text: "已整理", summary: "已整理", deliverableRef: [],
+    }, undefined, undefined, [], undefined, { deliveryReview });
+    assert.equal(res.value.ok, false);
+    assert.equal(res.value.supplement, "还需覆盖历史订单");
+    assert.equal(employee.task(await employee.state(), id).status, "running");
+  } finally { await store.close(); }
+});
+
 test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQuality (full vs partial)", async () => {
   const { store, employee, id, session } = await employeeFixture();
   try {
@@ -664,6 +696,9 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
     const descriptor = firstTry.value.phaseAuditAnomalies[0].descriptor as string;
     assert(firstTry.value.changedSteps.includes(descriptor));
 
+    await store.append(session.id, { role: "tool", callId: "noop", name: "delegate", text: '{"status":"accepted"}' });
+    await store.append(session.id, { role: "tool", callId: "msg", name: "send_message", text: '{"status":"queued_message"}' });
+    await store.append(session.id, { role: "tool", callId: "poll", name: "bash_poll", text: '{"running":true}' });
     // 2. Claiming `met` WITHOUT a subsequent substantive tool call fails with phase_audit_contradiction
     const contradiction = await employee.execute(id, {
       action: "complete",
@@ -690,6 +725,11 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
     await employee.control({ action: "approve", id, approved: true });
     await employee.update((s) => { employee.task(s, id).status = "running"; });
     employee.busy.set(id, { computer: false, session: session.id });
+    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
+      assert.deepEqual(JSON.parse(input).waived, [descriptor]);
+      assert.deepEqual(JSON.parse(input).proposal.waivedStages, ["stage-paused-1"]);
+      return JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] });
+    }, new Redactor());
     const partialComplete = await employee.execute(id, {
       action: "complete",
       text: "partial done",
@@ -697,8 +737,9 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
       deliverableRef: [],
       caveats: ["编码阶段未在本地运行完整构建"],
       outlineReview: [{ requirement: descriptor, status: "unmet", evidence: "用户已确认接受部分交付" }],
-    });
+    }, undefined, undefined, [], undefined, { deliveryReview });
     assert.equal(partialComplete.value.ok, true);
+    assert.equal(partialComplete.value.review.basis, "answer");
     assert.equal(partialComplete.value.deliveryQuality, "partial");
     assert.match(partialComplete.value.next, /Task delivered as partial/);
     const taskAfterPartial = employee.task(await employee.state(), id);

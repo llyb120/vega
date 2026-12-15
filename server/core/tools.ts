@@ -389,6 +389,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 }
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
+import type { DeliveryReview } from "./delivery-review";
 import { SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
   BASH_YIELD_SECS,
@@ -419,6 +420,7 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 
 export type Outcome = {
   phaseWork?: Work;
+  observationSeq?: number;
   value: any;
   /** Plain-text payload sent directly to the model and stored as message.text (matches Nova Lyra ToolOutcome). When omitted, Engine serializes `value` as JSON. */
   text?: string;
@@ -543,6 +545,7 @@ export class Tools {
   actorId?: string;
   batchCalls?: Call[];
   coordinator?: AsyncCoordinator;
+  deliveryReview?: DeliveryReview;
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
   private vaultUsedInRun = false;
@@ -2888,6 +2891,7 @@ export class Tools {
       {
         origin: execOrigin,
         auditSource: execOrigin,
+        ...(a.action === "complete" && this.deliveryReview ? { deliveryReview: this.deliveryReview } : {}),
         sessionId: this.session.id,
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),

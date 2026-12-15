@@ -1561,6 +1561,8 @@ test("phase and desktop tools survive config changes and cloud handoff", async (
 test("async coordinator handles a question and resumes that repository before its sibling finishes", { timeout: 15000 }, async () => {
   const { store, engine, add, segment } = await fixture();
   const prior = process.env.VEGA_ASYNC_COORDINATOR;
+  const priorReview = process.env.VEGA_ASYNC_AUDIT;
+  process.env.VEGA_ASYNC_AUDIT = "0"; // isolate scheduler behavior and the paired timing replay
   process.env.VEGA_ASYNC_COORDINATOR = "1";
   function barrier() {
     let resolve!: () => void;
@@ -1641,6 +1643,7 @@ test("async coordinator handles a question and resumes that repository before it
     assert.deepEqual(phaseIndex(rows).map(p => p.status).sort(), ["blocked", "returned", "returned"]);
   } finally {
     clearTimeout(fallback);
+    if (priorReview === undefined) delete process.env.VEGA_ASYNC_AUDIT; else process.env.VEGA_ASYNC_AUDIT = priorReview;
     if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
     await engine.close(); await store.close();
   }
@@ -1649,6 +1652,8 @@ test("async coordinator handles a question and resumes that repository before it
 test("async specialists reuse only compatible scopes and keep the browser transcript separate", async () => {
   const { store, engine, add, segment } = await fixture();
   const prior = process.env.VEGA_ASYNC_COORDINATOR;
+  const priorReview = process.env.VEGA_ASYNC_AUDIT;
+  process.env.VEGA_ASYNC_AUDIT = "0"; // isolate scheduler behavior and the paired timing replay
   process.env.VEGA_ASYNC_COORDINATOR = "1";
   let main = 0, vision = 0;
   const sessions: string[] = [], systems: string[] = [];
@@ -1689,6 +1694,7 @@ test("async specialists reuse only compatible scopes and keep the browser transc
     assert.notEqual(sessions[0], sessions[2]);
     assert.equal(new Set(systems).size, 1, "stable light model prefix");
   } finally {
+    if (priorReview === undefined) delete process.env.VEGA_ASYNC_AUDIT; else process.env.VEGA_ASYNC_AUDIT = priorReview;
     if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
     await engine.close(); await store.close();
   }
@@ -1696,6 +1702,8 @@ test("async specialists reuse only compatible scopes and keep the browser transc
 
 if (process.env.VEGA_BENCH_ASYNC === "1") test("paired scheduler replay with fixed provider waits", async () => {
   const prior = process.env.VEGA_ASYNC_COORDINATOR;
+  const priorReview = process.env.VEGA_ASYNC_AUDIT;
+  process.env.VEGA_ASYNC_AUDIT = "0"; // isolate scheduler behavior and the paired timing replay
   const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   async function replay(trial: boolean) {
     const { store, engine, add, segment } = await fixture();
@@ -1747,6 +1755,76 @@ if (process.env.VEGA_BENCH_ASYNC === "1") test("paired scheduler replay with fix
   try {
     for (const trial of [false, true, true, false, false, true]) console.log("scheduler-replay", await replay(trial));
   } finally {
+    if (priorReview === undefined) delete process.env.VEGA_ASYNC_AUDIT; else process.env.VEGA_ASYNC_AUDIT = priorReview;
     if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
+  }
+});
+
+test("only delivery calls the lightweight reviewer, rejected work needs evidence, retry gets the delta", { timeout: 20000 }, async () => {
+  const { store, engine, add, segment } = await fixture();
+  const prior = process.env.VEGA_ASYNC_COORDINATOR;
+  const priorReview = process.env.VEGA_ASYNC_AUDIT;
+  process.env.VEGA_ASYNC_COORDINATOR = "1";
+  delete process.env.VEGA_ASYNC_AUDIT; // The trial reviews by default.
+  let main = 0, reviews = 0, coding = 0;
+  const seen: any[] = [];
+  try {
+    engine.providers.chat = async (model, _system, rows, defs, _signal, _emit, key, _cache, _defer, scope, scene) => {
+      if (scene === "delivery-review") {
+        assert.equal(model.selection, "p/light");
+        assert.equal(key, "");
+        assert.equal(defs.length, 0);
+        assert.equal(rows.length, 1);
+        assert(scope?.task);
+        const input = JSON.parse(rows[0].text!);
+        seen.push(input);
+        assert(input.receipts.every((p: any) => p.tool === "read"));
+        assert.equal(input.receipts.length, 1);
+        const refs = [input.receipts[0].ref];
+        reviews++;
+        if (reviews === 1) {
+          assert(input.phases.some((p: any) => p.role === "code_agent"));
+          assert.match(refs[0], /#\d+$/);
+          assert(!refs[0].startsWith("main#"));
+          return { role: "assistant", text: JSON.stringify({ passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
+        }
+        assert.deepEqual(input.recheck, ["还未核实 tsconfig"]);
+        assert(refs[0].startsWith("main#"));
+        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) };
+      }
+      if (model.selection === "p/code") {
+        assert.equal(reviews, 0);
+        if (!coding++) return call("readpkg", "read", { path: process.cwd() + "/package.json" });
+        return { role: "assistant", text: "项目用 tsx 运行测试" };
+      }
+      assert.equal(model.selection, "p/light");
+      switch (++main) {
+        case 1: return call("inspect", "delegate", { scene: "coding", scope: "dev", task: "查看 package.json", readOnly: true });
+        case 2:
+          assert.equal(reviews, 0);
+          return completed(rows);
+        case 3:
+          assert.equal(reviews, 1);
+          assert.match(rows.findLast(m => m.name === "task_complete")?.text || "", /delivery_evidence_missing/);
+          return completed(rows); // identical failed proposal must not be billed twice
+        case 4:
+          assert.equal(reviews, 1);
+          return call("config", "read", { path: process.cwd() + "/tsconfig.json" });
+        case 5: return completed(rows);
+        default: throw Error("unexpected main turn " + main);
+      }
+    };
+    const job = await segment(await add("核对 package.json 和 tsconfig 两份配置"));
+    const log = await store.messages(job.workSession);
+    assert.equal(job.status, "done", JSON.stringify(log.slice(-5).map(m => m.text?.slice(-220))));
+    assert.equal(reviews, 2);
+    assert.equal(seen.length, 2);
+    assert(log.some(row => row.phaseObservation && row.phaseWork?.stage));
+    const final = log.findLast(row => row.name === "task_complete");
+    assert.deepEqual(JSON.parse(final!.text!).review.refs, [seen[1].receipts[0].ref, seen[0].receipts[0].ref]);
+  } finally {
+    if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
+    if (priorReview === undefined) delete process.env.VEGA_ASYNC_AUDIT; else process.env.VEGA_ASYNC_AUDIT = priorReview;
+    await engine.close(); await store.close();
   }
 });

@@ -1,8 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
-import { AsyncCoordinator, type Work } from "../server/core/async-coordinator";
-import { PhaseAudit } from "../server/core/phase-audit";
+import { AsyncCoordinator } from "../server/core/async-coordinator";
 import { Store, type Call, type Message, type Session } from "../server/core/store";
 
 function request(id: string, args: Record<string, any> = {}): Call {
@@ -95,42 +93,4 @@ test("cancellation stops running jobs, drops late results and never starts queue
   await coordinator.close();
   assert.deepEqual(calls, ["front"]);
   assert.equal(coordinator.busy, false);
-});
-
-test("shadow audit coalesces updates, ignores changed requirements, and discards a late answer", async () => {
-  let revision = 1;
-  const saved: any[] = [], asked: string[] = [], answers: ((s: string) => void)[] = [];
-  const store = {
-    employeeTask: async () => ({ task: { status: "running", revision, text: "inspect" } }),
-    save: async (_kind: string, _id: string, r: unknown) => saved.push(r),
-  } as unknown as Store;
-  const review = new PhaseAudit(store, parent, async text => {
-    asked.push(text);
-    return new Promise(resolve => answers.push(resolve));
-  }, passthrough);
-  const event = (seq: number): Message => ({ role: "user", seq, text: "receipt " + seq,
-    phaseWork: { id: "front", phase: { seq, name: "code_agent" }, readOnly: false, coverage: false } satisfies Work });
-  async function until(condition: () => boolean) {
-    for (let i = 0; i < 100 && !condition(); i++) await delay(10);
-    assert(condition());
-  }
-  review.enqueue(event(1));
-  await until(() => asked.length === 1);
-  revision++;
-  answers[0]("old answer");
-  await delay(10);
-  assert.equal(saved.length, 0);
-  review.enqueue(event(2));
-  review.enqueue(event(3));
-  await until(() => asked.length === 2);
-  assert.equal(JSON.parse(asked[1]).receipts.length, 2);
-  answers[1]("check scope");
-  await until(() => saved.length === 1);
-  assert.equal(saved[0].revision, 2);
-  review.enqueue(event(4));
-  await until(() => asked.length === 3);
-  review.close();
-  answers[2]("late");
-  await delay(10);
-  assert.equal(saved.length, 1);
 });

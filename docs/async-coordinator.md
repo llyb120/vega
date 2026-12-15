@@ -4,11 +4,11 @@
 
 ## 启用与回退
 
-在服务端设置环境变量后重启，创建一条新任务。确保已配置 `lightweight` 和所需专家场景。两个开关均默认关闭。
+在服务端设置环境变量后重启，创建一条新任务。确保已配置 `lightweight` 和所需专家场景。异步主控默认关闭。开启试验后，交付前默认调用一次轻量模型复核，费用计入原任务。已有环境若显式设置了 `VEGA_ASYNC_AUDIT=0`，需要改成 `1` 才会启用复核。
 
 ```dotenv
 VEGA_ASYNC_COORDINATOR=1
-VEGA_ASYNC_AUDIT=0
+VEGA_ASYNC_AUDIT=1
 ```
 
 开关在普通员工任务首次创建工作会话时生效。已有会话保留原有模式、系统提示和工具定义。定时任务、定时派生任务、电脑接力和外部编码 CLI 沿用原路径。回退时设 `VEGA_ASYNC_COORDINATOR=0` 后重启。已开始试验的任务应先收尾，避免中途切换代码版本。
@@ -35,14 +35,23 @@ VEGA_ASYNC_AUDIT=0
 - 同一主控执行期间，浏览器与 UI 共用一个名额。编码沿用 `VEGA_MAX_CODE_CONCURRENT` 限制，同一规范化工作目录的可写委派串行。不同路径可能指向同一仓库，`scope` 只是复用标识。交叉写入时用同一工作目录或明确分离的工作树。
 - 通过主控消息记录关联受理和结果。重启后按原阶段、调用编号及轮次找回求助和已保存的阶段摘要。无法确认的操作标成中断，需要核对现场。暂停或取消会停止在途派发，不能撤销已经产生的外部副作用。
 - 试验会话中，成功的 `edit`、`write` 使既有通过记录失效。改动前启动的后台检查不能凭晚到的 `bash_poll` 恢复通过。同项检查再次失败会清除旧通过记录。该校验依赖工具回执顺序，尚未覆盖任意脚本修改、外部改动或跨会话文件版本指纹。重要改动仍要对最终版本复测。
-- 可额外开启 `VEGA_ASYNC_AUDIT=1`。多个工作范围、覆盖检查或未通过的检查才触发轻量只读审计。每次主控运行最多三次，每次最多 400 输出 token，单次超时 8 秒。增量合并后只写独立的 `phase_audit` 观察记录，按父会话 ID 保留最近一次有效结果。任务需求版本变化、任务结束或取消时丢弃晚到判断。审计没有工具权限和放行权，会额外计费。
+
+## 交付复核
+
+主控和专家连续工作，复用现有共享账本和工具回执。执行期间没有审计模型请求。派单、发送消息、修改计划、重读账本不能解除实做要求，失败或仍在运行的操作也不计入。专家回执通过会话编号和消息序号关联实际操作。
+
+1. 主控调用 `task_complete`。宿主先检查在途工作、审批、阶段异常和已启用的覆盖清单。清单中的多项结论可以由同一条批量查询证明，未核实的对象会被列出。部分交付只豁免用户明确接受的范围。
+2. 宿主用 `lightweight` 场景的首选模型发起独立、无工具的请求。输入包括需求和补充、交付内容摘要、文件清单和摘要值、账本摘要与工具回执节选。单次最多提供 12 个阶段摘要、24 条回执，输出上限 800 token，超时 15 秒。截图本体和私密工具结果不进入复核。长文本会被截断，复核无法替代文件内容检查和实际测试。
+3. 纯文字任务可直接核对正文。操作类结论需要引用成功回执，宿主校验引用。复核通过才继续原交付流程，成功回执保留 `review.basis` 和 `review.refs`。复核中收到新的用户补充，按新要求重新核验。
+4. `delivery_evidence_missing` 将缺口退回主控。在同一次主控运行和相同需求下，缺实做时，改写结论、重复提交或只追加失败回执都不会再次调用复核模型。补做后仅发送新增工具回执，附上之前的缺口和引用。仅需修改正文时可直接按修改后的内容复核。重启或重新进入主控后会重新收集证据。
+5. 复核超时或输出无效会返回 `delivery_review_unavailable`，保留工作成果，重试复核即可。显式设置 `VEGA_ASYNC_AUDIT=0` 并重启可关闭模型复核。宿主已有的审批、覆盖与交付检查继续生效。
 
 ## 本地回放
 
 ```bash
 npm run check
 npm run build
-node --import tsx --test --test-concurrency=3 tests/async-coordinator.test.ts tests/*phase*.test.ts tests/employee-scenes.test.ts tests/coverage.test.ts
+node --import tsx --test --test-concurrency=3 tests/async-coordinator.test.ts tests/delivery-review.test.ts tests/wave2-orchestrator.test.ts tests/*phase*.test.ts tests/employee-scenes.test.ts tests/coverage.test.ts
 VEGA_BENCH_ASYNC=1 node --import tsx --test --test-name-pattern='paired scheduler' tests/employee-scenes.test.ts
 ```
 

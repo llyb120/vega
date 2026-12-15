@@ -205,6 +205,8 @@ export type Message = {
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
   phaseWork?: import("./async-coordinator").Work;
+  /** Host-only reference to a successful tool receipt in this specific child run. */
+  phaseObservation?: number;
   phaseReturned?: boolean;
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
