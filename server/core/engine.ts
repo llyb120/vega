@@ -474,6 +474,8 @@ export class Engine {
   /** Optional overrides (e.g. for deterministic tests) for Yield Point 1 turn-boundary time-slicing. */
   turnQuantumMs?: number;
   turnQuantumTurns?: number;
+  /** Optional explicit override for max concurrent code_agent phases (e.g. tests or multi-repo setups). */
+  maxCodeConcurrentOverride?: number;
   /** Optional explicit override for max concurrent browser phases (e.g. tests or multi-browser setups). */
   maxBrowserConcurrentOverride?: number;
   /** Optional overrides for phase ProgressWatchdog soft duration/token checkpoints (e.g. deterministic tests). */
@@ -3710,9 +3712,11 @@ export class Engine {
           const limits = schedulerLimits(await this.systemConfig());
           const otherBusy = Math.max(0, this.employee.busyTotal() - (session.taskId ? 1 : 0));
           const maxPhaseConcurrent = Math.max(2, Math.min(8, limits.global - otherBusy + 1));
+          const maxCodeConcurrent = this.resolveMaxCodeConcurrent(maxPhaseConcurrent);
           const browserScope = this.browserConcurrencyScope(session);
           let maxBrowserConcurrent = this.resolveMaxBrowserConcurrent(session, maxPhaseConcurrent, browserPhaseCalls);
           const phasePool = new AbortableSlotQueue(maxPhaseConcurrent);
+          const codePhasePool = new AbortableSlotQueue(maxCodeConcurrent);
           const browserPhasePool = new AbortableSlotQueue(maxBrowserConcurrent);
           const groupControl = new AbortController();
           abortPhases = error => groupControl.abort(error);
@@ -3727,10 +3731,16 @@ export class Engine {
           cleanupPhase = () => { control.signal.removeEventListener("abort", onParentAbort); state.wakeBackground = previousWake; };
           runPhase = async (call, index) => {
             const phase = phaseMeta.get(index)!;
+            const isCode = phase.name === "code_agent";
             const isBrowser = phase.name === "browser_agent" || phase.name === "ui_polish_agent";
+            let codeSlot = false;
             let browserSlot = false;
             let phaseSlot = false;
             try {
+              if (isCode) {
+                await codePhasePool.acquire(groupControl.signal);
+                codeSlot = true;
+              }
               if (isBrowser) {
                 await browserPhasePool.acquire(groupControl.signal);
                 browserSlot = true;
@@ -3780,6 +3790,7 @@ export class Engine {
               } };
             } finally {
               if (phaseSlot) phasePool.release();
+              if (codeSlot) codePhasePool.release();
               if (browserSlot) browserPhasePool.release();
             }
           };
@@ -5096,8 +5107,17 @@ export class Engine {
       return { outcome: { value: { error: e.message }, error: true }, stop: false };
     }
   }
+  static DEFAULT_MAX_CODE_CONCURRENT = 2;
   static BROWSER_SERIAL_COOLDOWN_MS = 180_000;
   private browserSerialThrottle = new Map<string, { until: number; lastHitAt: number; hits: number; reason: string }>();
+  resolveMaxCodeConcurrent(maxPhaseConcurrent: number): number {
+    const envRaw = process.env.VEGA_MAX_CODE_CONCURRENT;
+    const explicit = this.maxCodeConcurrentOverride ?? (envRaw ? Number(envRaw) : undefined);
+    if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) {
+      return Math.min(explicit, maxPhaseConcurrent);
+    }
+    return Math.min(Engine.DEFAULT_MAX_CODE_CONCURRENT, maxPhaseConcurrent);
+  }
   browserConcurrencyScope(
     session: Pick<Session, "id" | "ownerId" | "employeeId" | "localBrowser" | "browserClientId" | "clientId">,
   ) {

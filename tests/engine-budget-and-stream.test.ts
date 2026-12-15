@@ -22,8 +22,11 @@ import {
   createProgressWatchdog,
   extractPhaseCrashDigest,
   extractPhaseEvidence,
+  specialistSystemPrompt,
   UI_POLISH_TOOLS,
 } from "../server/core/agent-phase";
+import { EMPLOYEE_SCENE_RULES } from "../server/core/prompt";
+import { Tools } from "../server/core/tools";
 import { historyImages } from "../server/core/history";
 import { TaskBrowserTabs } from "../server/core/task-browser-tabs";
 import { Store, type Message } from "../server/core/store";
@@ -437,6 +440,88 @@ test("Engine defaults maxBrowserConcurrent to 1 for server-private headless Chro
   engine.maxBrowserConcurrentOverride = 2;
   assert.equal(engine.resolveMaxBrowserConcurrent(serverHeadlessSession, 4, browserCalls), 2);
   engine.maxBrowserConcurrentOverride = undefined;
+});
+
+test("Engine caps same-turn code_agent concurrency to 2 by default, supports env/override, and guides against read-only fan-out", async (t) => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  const prevEnv = process.env.VEGA_MAX_CODE_CONCURRENT;
+  t.after(async () => {
+    if (prevEnv === undefined) delete process.env.VEGA_MAX_CODE_CONCURRENT;
+    else process.env.VEGA_MAX_CODE_CONCURRENT = prevEnv;
+    await engine.close();
+    await store.close();
+  });
+
+  // 1. resolveMaxCodeConcurrent defaults to 2 (clamped to maxPhaseConcurrent), honors env & explicit override.
+  delete process.env.VEGA_MAX_CODE_CONCURRENT;
+  assert.equal(engine.resolveMaxCodeConcurrent(6), 2);
+  assert.equal(engine.resolveMaxCodeConcurrent(1), 1);
+  process.env.VEGA_MAX_CODE_CONCURRENT = "3";
+  assert.equal(engine.resolveMaxCodeConcurrent(6), 3);
+  assert.equal(engine.resolveMaxCodeConcurrent(2), 2);
+  engine.maxCodeConcurrentOverride = 4;
+  assert.equal(engine.resolveMaxCodeConcurrent(6), 4);
+  assert.equal(engine.resolveMaxCodeConcurrent(3), 3);
+  engine.maxCodeConcurrentOverride = undefined;
+  delete process.env.VEGA_MAX_CODE_CONCURRENT;
+
+  // 2. Real runtime execution: 4 same-turn code_agent calls are throttled to peak concurrency 2 and all 4 finish cleanly.
+  const cfg = {
+    model: "p/m",
+    scenes: { lightweight: ["p/m"], coding: ["p/m"] },
+    provider: {
+      p: {
+        api: "openai-completions",
+        baseURL: "https://unused.test",
+        models: { m: { limit: { context: 128000, output: 8192 }, modalities: { input: ["text", "image"] } } },
+      },
+    },
+  };
+  await store.put("config", cfg);
+  const session = await store.newSession({ scene: "lightweight", ownerId: "alice" });
+
+  let inFlightCode = 0;
+  let peakCode = 0;
+  let completedCode = 0;
+  let parentTurn = 0;
+  engine.providers.chat = async (_m, _s, _rows, _tools, _sig, _emit, sessId) => {
+    if (sessId === session.id) {
+      parentTurn++;
+      if (parentTurn === 1) {
+        return {
+          role: "assistant",
+          calls: [1, 2, 3, 4].map((n) => ({
+            id: `code-${n}`,
+            name: "code_agent",
+            arguments: { task: `read-only check ${n}`, readOnly: true },
+          })),
+        };
+      }
+      return { role: "assistant", text: "all done" };
+    }
+    inFlightCode++;
+    peakCode = Math.max(peakCode, inFlightCode);
+    await sleep(45);
+    inFlightCode--;
+    completedCode++;
+    return { role: "assistant", text: `phase-done-${completedCode}` };
+  };
+
+  await engine.run(session.id, { role: "user", text: "check four modules" });
+  assert.equal(completedCode, 4, "all 4 queued code_agent calls should complete cleanly");
+  assert.equal(peakCode, 2, "same-turn code_agent peak concurrency must be capped at default 2");
+
+  // 3. Coordinator prompt, code_agent tool schema, and code_agent system prompt enforce default cap 2 & batching read-only probes.
+  assert.match(EMPLOYEE_SCENE_RULES, /同轮并发 code_agent 默认上限 2/);
+  assert.match(EMPLOYEE_SCENE_RULES, /严禁把同仓库、同目录或同批文件的只读取证/);
+  assert.match(specialistSystemPrompt("code_agent"), /一次性批处理脚本/);
+  const tools = await Tools.create(engine, session, cfg as any, new AbortController().signal, () => {});
+  const codeDef = (await tools.definitions()).find((d) => d.name === "code_agent");
+  assert.ok(codeDef, "code_agent tool should be offered");
+  assert.match(codeDef.description, /默认并发上限 2/);
+  assert.match(codeDef.description, /同仓库\/同目录\/同批文件的只读取证/);
 });
 
 test("Engine drain mode exposes isDraining/beginDrain/waitIdle and blocks new turns & phase fan-outs while letting in-flight turns finish", async (t) => {

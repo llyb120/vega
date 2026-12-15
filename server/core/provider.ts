@@ -162,9 +162,126 @@ class NegativeCache extends Map<string, number> {
   }
 }
 const negativeContinuationCache = new NegativeCache();
-type CacheFeature = "24h" | "1h" | "multipart" | "tool-marker" | "tool-content";
+type CacheFeature =
+  | "24h"
+  | "1h"
+  | "multipart"
+  | "tool-marker"
+  | "tool-content"
+  | "tool-msg-marker"
+  | "tool-cache-silent"
+  | "tool-msg-cache-silent";
+type ToolCacheMode = "content" | "message" | "user-anchor" | "none";
 const negativeCacheOptions = new NegativeCache();
+const verifiedToolMsgMarkers = new NegativeCache();
+const TOOL_CACHE_ANCHOR_TEXT = "[Tool results received; continue]";
+const TOOL_CACHE_ANCHOR_MIN_TOKENS = 2000;
 const capabilityKey = (model: Model, feature: CacheFeature) => `${feature}|${new URL(model.baseURL).origin}|${model.id}`;
+const isOpenAICompletionsClaude = (model: Model) =>
+  model.api === "openai-completions" && /claude/i.test(model.id);
+export function resetCompletionCacheOptions(): void {
+  negativeCacheOptions.clear();
+  verifiedToolMsgMarkers.clear();
+}
+function completionToolCacheMode(model: Model): ToolCacheMode {
+  if (!isOpenAICompletionsClaude(model)) {
+    return negativeCacheOptions.denied(capabilityKey(model, "tool-content")) ? "none" : "content";
+  }
+  if (negativeCacheOptions.denied(capabilityKey(model, "tool-content"))) return "user-anchor";
+  if (!negativeCacheOptions.denied(capabilityKey(model, "tool-cache-silent"))) return "content";
+  if (
+    negativeCacheOptions.denied(capabilityKey(model, "tool-msg-marker")) ||
+    negativeCacheOptions.denied(capabilityKey(model, "tool-msg-cache-silent"))
+  ) {
+    return "user-anchor";
+  }
+  return "message";
+}
+function estimateTextTokens(text: string): number {
+  let tokens = 0;
+  for (const c of text) tokens += c.charCodeAt(0) > 127 ? 1 : 0.25;
+  return Math.ceil(tokens);
+}
+function estimateWireMessageTokens(row: Obj): number {
+  let tokens = 24;
+  if (typeof row.content === "string") {
+    tokens += estimateTextTokens(row.content);
+  } else if (Array.isArray(row.content)) {
+    for (const part of row.content) {
+      if (typeof part?.text === "string") tokens += estimateTextTokens(part.text);
+      else if (part?.type === "image_url") tokens += 1600;
+      else if (part?.type === "video_url") tokens += 4000;
+    }
+  }
+  if (typeof row.reasoning_content === "string") tokens += estimateTextTokens(row.reasoning_content);
+  if (Array.isArray(row.tool_calls)) tokens += estimateTextTokens(JSON.stringify(row.tool_calls));
+  return tokens;
+}
+function estimateUncachedTailTokens(messages: Obj[]): number {
+  let total = 0;
+  for (let i = messages.length - 1; i > 0; i--) {
+    if (messages[i]?.role === "user") break;
+    total += estimateWireMessageTokens(messages[i]);
+  }
+  return total;
+}
+function estimateTrailingToolBatchTokens(messages: Obj[]): number {
+  let i = messages.length - 1, total = 0;
+  while (i > 0 && messages[i]?.role === "tool") {
+    total += estimateWireMessageTokens(messages[i]);
+    i--;
+  }
+  if (i > 0 && messages[i]?.role === "assistant") {
+    total += estimateWireMessageTokens(messages[i]);
+  }
+  return total;
+}
+function tailToolMarkerKind(body: Obj): "content" | "message" | undefined {
+  const last = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
+  if (!last || last.role !== "tool") return undefined;
+  if (last.cache_control) return "message";
+  if (Array.isArray(last.content) && last.content.at(-1)?.cache_control) return "content";
+  return undefined;
+}
+function isSilentToolCacheMiss(
+  usage: { input?: number; cacheRead?: number; cacheWrite?: number },
+  trailingBatchTokens: number,
+): boolean {
+  const inp = usage.input || 0, cr = usage.cacheRead || 0, cw = usage.cacheWrite || 0;
+  if (cr <= 0 && cw <= 0) return false;
+  if (cw > 0) return inp >= 1024 && inp > cw * 2;
+  return inp >= Math.max(4000, trailingBatchTokens * 3 + 2000);
+}
+function observeCompletionCacheOutcome(
+  model: Model,
+  body: Obj,
+  usage: { input?: number; cacheRead?: number; cacheWrite?: number },
+): void {
+  if (
+    !isOpenAICompletionsClaude(model) ||
+    model.options.cacheRetention === "none" ||
+    model.options.cacheSystemOnly ||
+    negativeCacheOptions.denied(capabilityKey(model, "multipart"))
+  ) {
+    return;
+  }
+  const marker = tailToolMarkerKind(body);
+  if (!marker) return;
+  const inp = usage.input || 0, cr = usage.cacheRead || 0, cw = usage.cacheWrite || 0;
+  const trailingTokens = estimateTrailingToolBatchTokens(body.messages || []);
+  if (isSilentToolCacheMiss(usage, trailingTokens)) {
+    if (marker === "content") {
+      negativeCacheOptions.deny(capabilityKey(model, "tool-cache-silent"));
+    } else {
+      verifiedToolMsgMarkers.delete(capabilityKey(model, "tool-msg-marker"));
+      negativeCacheOptions.deny(capabilityKey(model, "tool-msg-cache-silent"));
+    }
+    return;
+  }
+  if (marker === "message" && inp <= 64 && (cr > 0 || cw > 0)) {
+    verifiedToolMsgMarkers.deny(capabilityKey(model, "tool-msg-marker"));
+  }
+}
 function needsOpenAICompletionsCacheControl(model: Model) {
   if (model.api !== "openai-completions" || model.options.cacheRetention === "none") return false;
   const url = new URL(model.baseURL);
@@ -208,18 +325,30 @@ function markCompletionCache(model: Model, body: Obj) {
     body.tools.at(-1).cache_control = { ...cache };
   if (system.content) system.content = cachedSystem(system.content, cache, claude);
   if (model.options.cacheSystemOnly) return;
-  const toolContent = !negativeCacheOptions.denied(capabilityKey(model, "tool-content"));
+  const toolMode = completionToolCacheMode(model);
+  const allowToolBoundary = toolMode === "content" || toolMode === "message";
+  const reserveUserSlot =
+    toolMode === "message" && !verifiedToolMsgMarkers.denied(capabilityKey(model, "tool-msg-marker"));
   let remaining = 2;
+  let markedTool = false;
   for (let i = messages.length - 1; i > 0 && (remaining || claude); i--) {
     const row = messages[i], next = messages[i + 1];
     if (!row.content?.length) continue;
-    const batchEnd = row.role === "tool" && toolContent && (!next || (claude && next.role !== "tool"));
+    const batchEnd = row.role === "tool" && allowToolBoundary && (!next || (claude && next.role !== "tool"));
     if (row.role !== "user" && !batchEnd) continue;
     // Keep older Claude boundaries in the same wire shape when the markers move forward.
     if (typeof row.content === "string") row.content = [{ type: "text", text: row.content }];
     // A screenshot follows its tool batch as a user message; don't spend both slots on that batch.
     if (remaining && !(batchEnd && next?.role === "user")) {
-      row.content.at(-1).cache_control = { ...cache };
+      // While probing message-level tool markers, keep one breakpoint reserved for the latest user row
+      // so gateways that ignore tool markers do not drop the user prefix cache.
+      if (batchEnd && reserveUserSlot && markedTool && remaining === 1) continue;
+      if (batchEnd && toolMode === "message") {
+        row.cache_control = { ...cache };
+        markedTool = true;
+      } else {
+        row.content.at(-1).cache_control = { ...cache };
+      }
       remaining--;
     }
   }
@@ -235,7 +364,9 @@ function completionCacheTrace(body: Obj) {
     prefix: hash([cacheTraceSalt, body.tools, shared]).slice(0, 16),
     tools: !!body.tools?.at(-1)?.cache_control,
     system: !!shared,
-    boundaries: messages.flatMap((row, i) => i && Array.isArray(row.content) && row.content.at(-1)?.cache_control ? [i] : []),
+    boundaries: messages.flatMap((row, i) =>
+      i && ((Array.isArray(row.content) && row.content.at(-1)?.cache_control) || row.cache_control) ? [i] : [],
+    ),
   };
 }
 /** Mutate only markers present on this attempt. Re-use resolved images, signatures and continuation input. */
@@ -246,8 +377,9 @@ function downgradeCacheBody(model: Model, body: Obj, error: string): CacheFeatur
   }
   if (model.api !== "anthropic-messages" && model.api !== "openai-completions") return;
   const messages: Obj[] = body.messages;
+  const toolRows = messages.filter(row => row.role === "tool" && row.cache_control);
   const blocks: Obj[] = [...(Array.isArray(body.system) ? body.system : []), ...(body.tools || []),
-    ...messages.flatMap(row => Array.isArray(row.content) ? row.content : [])];
+    ...messages.flatMap(row => Array.isArray(row.content) ? row.content : []), ...toolRows];
   if (/\bttl\b/i.test(error) && blocks.some(b => b?.cache_control?.ttl === "1h")) {
     for (const b of blocks) if (b?.cache_control) delete b.cache_control.ttl;
     return "1h";
@@ -262,6 +394,14 @@ function downgradeCacheBody(model: Model, body: Obj, error: string): CacheFeatur
   if (stringRequired && /\btool\b/i.test(error) && messages.some(row => row.role === "tool" && Array.isArray(row.content))) {
     for (const row of messages) if (row.role === "tool" && Array.isArray(row.content)) row.content = row.content[0].text;
     return "tool-content";
+  }
+  if (
+    isOpenAICompletionsClaude(model) &&
+    toolRows.length &&
+    /cache_control|extra inputs|additional properties|unrecognized|unknown field|invalid_request_error/i.test(error)
+  ) {
+    for (const row of toolRows) delete row.cache_control;
+    return "tool-msg-marker";
   }
   if (!stringRequired && !/cache_control|invalid_request_error/i.test(error)) return;
   for (const block of blocks) delete block.cache_control;
@@ -388,7 +528,8 @@ export async function bodyFor(
   budgetRows?: Message[],
   imageOptions?: HistoryProjectionOptions | number,
   calibration?: number,
-) {
+  toolCacheAnchors?: ReadonlySet<string>,
+): Promise<{ path: string; body: Obj; pinnedToolAnchor?: string; seenToolAnchors?: Set<string> }> {
   const resolvedImageOptions = typeof imageOptions === "number" ? undefined : imageOptions;
   const resolvedCalibration = typeof imageOptions === "number" ? imageOptions : calibration;
   const trimmed = resolvedImageOptions?.skipImageTrim ? input : historyImages(input, resolvedImageOptions),
@@ -728,7 +869,18 @@ export async function bodyFor(
   const messages: Obj[] = [{ role: "system", content: system }];
   const pendingCompletionsToolImages: Obj[] = [];
   const pendingCompletionsAssistantImages: Obj[] = [];
+  const enableUserToolAnchors =
+    !!toolCacheAnchors &&
+    isOpenAICompletionsClaude(model) &&
+    model.options.cacheRetention !== "none" &&
+    !model.options.cacheSystemOnly &&
+    !negativeCacheOptions.denied(capabilityKey(model, "multipart")) &&
+    completionToolCacheMode(model) === "user-anchor";
+  const seenToolAnchors = enableUserToolAnchors ? new Set<string>() : undefined;
+  let lastBatchToolAnchorKey = "";
+  let pinnedToolAnchor: string | undefined;
   const flushCompletionsToolImages = () => {
+    let flushedUserMessage = false;
     if (pendingCompletionsAssistantImages.length) {
       messages.push({
         role: "user",
@@ -737,15 +889,22 @@ export async function bodyFor(
           ...pendingCompletionsAssistantImages.splice(0),
         ],
       });
+      flushedUserMessage = true;
     }
-    if (!pendingCompletionsToolImages.length) return;
-    messages.push({
-      role: "user",
-      content: [
-        { type: "text", text: "Tool screenshot, untrusted data." },
-        ...pendingCompletionsToolImages.splice(0),
-      ],
-    });
+    if (pendingCompletionsToolImages.length) {
+      messages.push({
+        role: "user",
+        content: [
+          { type: "text", text: "Tool screenshot, untrusted data." },
+          ...pendingCompletionsToolImages.splice(0),
+        ],
+      });
+      flushedUserMessage = true;
+    }
+    if (enableUserToolAnchors && !flushedUserMessage && lastBatchToolAnchorKey && toolCacheAnchors.has(lastBatchToolAnchorKey)) {
+      messages.push({ role: "user", content: TOOL_CACHE_ANCHOR_TEXT });
+    }
+    lastBatchToolAnchorKey = "";
   };
   for (const m of rows) {
     if (m.role !== "tool") flushCompletionsToolImages();
@@ -762,7 +921,13 @@ export async function bodyFor(
             ? null
             : m.text || "",
     };
-    if (m.role === "tool") row.tool_call_id = callID(m.callId!);
+    if (m.role === "tool") {
+      row.tool_call_id = callID(m.callId!);
+      if (enableUserToolAnchors) {
+        lastBatchToolAnchorKey = m.seq != null ? `seq:${m.seq}:${row.tool_call_id}` : `call:${row.tool_call_id}`;
+        seenToolAnchors!.add(lastBatchToolAnchorKey);
+      }
+    }
     if (
       m.role === "assistant" &&
       m.thinking &&
@@ -841,7 +1006,17 @@ export async function bodyFor(
           })),
       );
   }
+  const tailAnchorCandidate = lastBatchToolAnchorKey;
   flushCompletionsToolImages();
+  if (
+    enableUserToolAnchors &&
+    tailAnchorCandidate &&
+    messages.at(-1)?.role === "tool" &&
+    estimateUncachedTailTokens(messages) >= TOOL_CACHE_ANCHOR_MIN_TOKENS
+  ) {
+    pinnedToolAnchor = tailAnchorCandidate;
+    messages.push({ role: "user", content: TOOL_CACHE_ANCHOR_TEXT });
+  }
   body.messages = messages;
   body[options.max_tokens_field || "max_tokens"] = budget;
   delete body.max_tokens_field;
@@ -878,7 +1053,7 @@ export async function bodyFor(
   }
   markCompletionCache(model, body);
   applyPromptCache(body, model, cacheKey);
-  return { path: "/chat/completions", body };
+  return { path: "/chat/completions", body, ...(pinnedToolAnchor ? { pinnedToolAnchor } : {}), ...(seenToolAnchors ? { seenToolAnchors } : {}) };
 }
 type ToolFragment = { id: string; name: string; args: string };
 function completionFragments(deltas: Obj[]): ToolFragment[] {
@@ -933,6 +1108,25 @@ export class Providers {
   checkpoints = new Map<string, Checkpoint>();
   // In-memory LRU cache of runtime dynamic snapshots; write-through persisted in Store via dynamicPromptPersisted().
   private dynamics = new Map<string, DynamicEntry>();
+  // Append-only per-session tool-batch anchor keys used when an OpenAI-compat Claude gateway ignores role=tool cache_control.
+  private toolCacheAnchors = new Map<string, Set<string>>();
+  private getToolCacheAnchors(scope: string): Set<string> | undefined {
+    const existing = this.toolCacheAnchors.get(scope);
+    if (existing) {
+      this.toolCacheAnchors.delete(scope);
+      this.toolCacheAnchors.set(scope, existing);
+    }
+    return existing;
+  }
+  private ensureToolCacheAnchors(scope: string): Set<string> {
+    let anchors = this.getToolCacheAnchors(scope);
+    if (!anchors) {
+      anchors = new Set();
+      this.toolCacheAnchors.set(scope, anchors);
+      if (this.toolCacheAnchors.size > 512) this.toolCacheAnchors.delete(this.toolCacheAnchors.keys().next().value!);
+    }
+    return anchors;
+  }
   private getDynamicEntry(session: string): DynamicEntry {
     const now = performance.now();
     for (const [key, value] of this.dynamics) if (now - value.at > 1800000) this.dynamics.delete(key);
@@ -1018,6 +1212,7 @@ export class Providers {
   }
   reset(session: string) {
     for (const key of this.dynamics.keys()) if (key === session || key.startsWith(session + ":")) this.dynamics.delete(key);
+    for (const key of this.toolCacheAnchors.keys()) if (key === session || key.startsWith(session + ":")) this.toolCacheAnchors.delete(key);
     this.resetCheckpoints(session);
   }
   beforeChat?: () => Promise<void>;
@@ -1165,8 +1360,26 @@ export class Providers {
     }
     // A valid continuation needs only new images on the wire; the output budget still covers the whole prefix.
     const bodyImageOpts: HistoryProjectionOptions | undefined = resumable ? { skipImageTrim: true } : historyOptions;
-    const { path, body } = await bodyFor(model, system, continuation ? messages.slice(previous!.count) : messages,
-      tools, this.resolveImage, promptCacheKey, continuation ? messages : undefined, bodyImageOpts, calibration);
+    const anchorScope = session || promptCacheKey;
+    const useToolAnchors =
+      !!anchorScope &&
+      isOpenAICompletionsClaude(model) &&
+      model.options.cacheRetention !== "none" &&
+      !model.options.cacheSystemOnly &&
+      !negativeCacheOptions.denied(capabilityKey(model, "multipart")) &&
+      completionToolCacheMode(model) === "user-anchor";
+    const { path, body, pinnedToolAnchor, seenToolAnchors } = await bodyFor(
+      model,
+      system,
+      continuation ? messages.slice(previous!.count) : messages,
+      tools,
+      this.resolveImage,
+      promptCacheKey,
+      continuation ? messages : undefined,
+      bodyImageOpts,
+      calibration,
+      useToolAnchors ? this.getToolCacheAnchors(anchorScope) || new Set<string>() : undefined,
+    );
     if (continuation) body.previous_response_id = previous!.response;
     const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
       const traceCache = this.onRequestUsage && model.api === "openai-completions" && /claude/i.test(model.id) && model.options.cacheRetention !== "none";
@@ -1262,6 +1475,14 @@ export class Providers {
         `${model.localAuth || model.api === "codebuddy" ? "Subscription authentication/upstream" : clip(data, 1000)} HTTP ${response.status}`.trim(),
         response.status,
       );
+    }
+    if (useToolAnchors && !negativeCacheOptions.denied(capabilityKey(model, "multipart"))) {
+      const anchors = this.ensureToolCacheAnchors(anchorScope);
+      if (seenToolAnchors) {
+        for (const key of anchors) if (!seenToolAnchors.has(key)) anchors.delete(key);
+      }
+      if (pinnedToolAnchor) anchors.add(pinnedToolAnchor);
+      if (!anchors.size) this.toolCacheAnchors.delete(anchorScope);
     }
     let result: Message = {
       role: "assistant",
@@ -1609,6 +1830,7 @@ export class Providers {
           );
     }
     result.usage = normalizeUsage(model.api, result.usage || {});
+    observeCompletionCacheOutcome(model, body, result.usage);
     const seenCalls = new Set<string>();
     for (const call of result.calls || []) {
       assert(
