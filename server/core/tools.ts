@@ -2614,14 +2614,14 @@ export class Tools {
   private async deliverableFiles(paths: string[], channel: "step" | "complete" = "complete") {
     assert(Array.isArray(paths) && paths.length > 0 && paths.length <= ATTACHMENTS_MAX, `交付产物最多 ${ATTACHMENTS_MAX} 个文件`);
     const forbidden = /(^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh|\.aws|\.npmrc|\.netrc|id_rsa[^\\/]*)(?:[\\/]|$)|\.(?:pem|key|pfx|p12|keystore)$/i;
-    const files: { name: string; data: Buffer }[] = [];
-    let cachedCloudRoots: string[] | undefined;
+    const files: { name: string; data: Buffer; reviewPath?: string }[] = [];
+    let cachedCloudRoots: Promise<string[]> | undefined;
     let total = 0;
-    for (const input of paths) {
+    const collect = async (input: string) => {
       assert(typeof input === "string" && input.trim() && input.length <= 4096 && !forbidden.test(input), "产物路径无效或指向凭据文件");
       const endpoint = await this.resolveEndpoint(undefined, input);
       const agent = endpoint.agent, fs = endpoint.cloud?.fs || filesystem;
-      const roots = agent ? [endpoint.cwd] : (cachedCloudRoots ??= await this.allowedArtifactRoots());
+      const roots = agent ? [endpoint.cwd] : await (cachedCloudRoots ??= this.allowedArtifactRoots());
       this.absolutePath(input, endpoint.windows);
       let path: string, data: Buffer;
       if (agent) {
@@ -2656,7 +2656,13 @@ export class Tools {
             : `Markdown 文件「${name}」包含站内图片链接（/api/files/、/api/blobs/ 或任务截图文件名），作为附件下载后无登录态无法显示图片；请改为把阶段报告通过 task_progress.stepOutput.text 输出、把最终报告直接写进回复正文交付（界面会直接渲染图片并支持带图导出 HTML/PDF），不要把含站内截图的 .md 放进 files。`,
         );
       }
-      files.push({ name, data });
+      return { name, data, ...(this.deliveryReview && channel === "complete" && !agent && { reviewPath: path }) };
+    };
+    // Bound in-flight buffers and preserve the declared file order. Keep client
+    // requests, step outputs and the legacy scheduler on their original path.
+    const width = this.deliveryReview && channel === "complete" && !this.session.localAgent ? 3 : 1;
+    for (let i = 0; i < paths.length; i += width) {
+      files.push(...await Promise.all(paths.slice(i, i + width).map(collect)));
     }
     return files;
   }

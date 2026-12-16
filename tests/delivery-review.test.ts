@@ -32,6 +32,7 @@ test("work proof distinguishes a completed observation from bookkeeping, failed 
   for (const result of [{ exitCode: 1 }, { failed: true, ok: false }, { status: "needs_review" },
     { killed: true }, { running: true }, { success: false }])
     assert.equal(receipt("bash", JSON.stringify(result)), false);
+  assert(!receipt("bash", "Traceback (most recent call last):\n"));
   assert(!receipt("bash", "已按 background=true 在后台启动：job_id=12。"));
   assert(!receipt("read", "secret", { privateResultRef: "private" }));
   assert(!receipt("read", "failed", { error: true }));
@@ -348,5 +349,132 @@ test("unrelated supplements, untrusted scope hints, missing references and new a
     rows.push({ role: "user", seq: 6, phaseWork: { id: "w2", stage: "new", coverage: true, readOnly: false,
       phase: { name: "browser_agent", seq: 5 } } });
     assert(!(await judge.check(task, rows, delivery)).passed);
+  } finally { await store.close(); }
+});
+
+test("automatic evidence retrieval preserves adjacent rows, original sources and scoped multi-object checks", async () => {
+  const { store, task, reviewer, redact } = await fixture();
+  try {
+    task.text = "核对 orders.ts、stock.ts 两个模块中各档限额，附原文";
+    redact.add("private-string-for-audit");
+    const rows: Message[] = [
+      { seq: 1, role: "tool", name: "read", text: "orders.ts\n" + ".".repeat(800) +
+        "Basic $60 $240\nPlus 43,300 86,700\nprivate-string-for-audit" + ".".repeat(900) },
+      { seq: 2, role: "tool", name: "bash", text: "stock.ts\nPlus 0.42×" },
+      { seq: 3, role: "tool", name: "bash", text: "Plus 43,300 86,700 $60 $240", error: true },
+      { seq: 4, role: "tool", name: "read", text: "private 0.42×", privateResultRef: "secret" },
+    ];
+    for (let seq = 5; seq < 45; seq++) rows.push({ seq, role: "tool", name: "read", text: "other" });
+    const content = "orders.ts Plus 43,300 86,700 $60 $240\nstock.ts Plus 0.42×";
+    const path = "/work/summary.md";
+    rows.push(
+      { role: "assistant", seq: 45, calls: [{ id: "a", name: "write", arguments: { path, content } }] },
+      { role: "tool", seq: 46, callId: "a", name: "write", text: "ok" },
+      { role: "assistant", seq: 47, calls: [{ id: "b", name: "bash", arguments: { command: "cat " + path } }] },
+      { role: "tool", seq: 48, callId: "b", name: "bash", text: content },
+    );
+    let request: any;
+    const review = reviewer(input => { request = input; return verdict(["main#46", "main#48"]); });
+    const proposal = { ...delivery, evidence: "Plus 43,300 86,700 $60 $240", files: review.files([
+      { name: "summary.md", reviewPath: path, data: Buffer.from(content) },
+    ]) };
+    assert(!(await review.check(task, rows, proposal)).passed, "checking the report itself is insufficient");
+    assert.equal(request.receipts.length, 24);
+    const by = (seq: number) => request.receipts.find((p: any) => p.ref === "main#" + seq);
+    assert.equal(by(3), undefined);
+    assert.equal(by(4), undefined);
+    assert.equal(by(48).match, undefined);
+    assert.equal(by(48).checksDelivery, true);
+    assert.match(by(1).match.excerpt, /Basic \$60 \$240\nPlus 43,300 86,700/);
+    assert.match(by(2).match.excerpt, /0\.42×/);
+    assert.doesNotMatch(JSON.stringify(request), /private-string-for-audit/);
+    assert.deepEqual(request.scopeHints.map((x: any) => x.term), ["orders.ts", "stock.ts"]);
+    assert.equal(request.mainCoverage, undefined);
+    assert((await reviewer(() => verdict(["main#1", "main#2"])).check(task, rows, proposal)).passed);
+  } finally { await store.close(); }
+});
+
+test("automatic retrieval distinguishes amounts and percentages from numeric substrings", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    const rows: Message[] = [
+      { seq: 1, role: "tool", name: "bash", text: "wrong row $600, 24%" },
+      { seq: 2, role: "tool", name: "bash", text: "actual row $60, 4%" },
+    ];
+    let sent: any;
+    await reviewer(input => { sent = input; return verdict(["main#2"]); })
+      .check(task, rows, { ...delivery, body: "成本 $60，增长 4%" });
+    assert.deepEqual(sent.receipts.filter((p: any) => p.match).map((p: any) => p.ref), ["main#2"]);
+  } finally { await store.close(); }
+});
+
+test("staged report readback requires the exact final cloud write, including content and path", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    let calls = 0;
+    const review = reviewer(() => { calls++; return verdict(["main#2"]); });
+    const path = "/work/summary.md";
+    const rows: Message[] = [
+      { role: "assistant", seq: 1, calls: [{ id: "a", name: "write", arguments: { path, content: "new" } }] },
+      { role: "tool", seq: 2, callId: "a", name: "write", text: "ok" },
+    ];
+    const submit = (data: string, reviewPath?: string) => review.check(task, rows, { ...delivery,
+      files: review.files([{ name: "summary.md", reviewPath, data: Buffer.from(data) }]) });
+    assert(!(await submit("new")).passed);
+    assert(!(await submit("new", "/other/summary.md")).passed);
+    assert(!(await submit("stale", path)).passed);
+    assert.equal(calls, 0);
+    assert((await submit("new", path)).passed);
+    rows.push({ role: "assistant", seq: 3, calls: [{ id: "b", name: "edit", arguments: { path } }] },
+      { role: "tool", seq: 4, callId: "b", name: "edit", text: "ok" });
+    assert(!(await submit("new", path)).passed);
+    assert.equal(calls, 1);
+  } finally { await store.close(); }
+});
+
+test("report previews are bounded and redacted, binary data and host paths stay local", async () => {
+  const { store, task, reviewer, redact } = await fixture();
+  try {
+    redact.add("private-value");
+    let request: any;
+    const review = reviewer(input => { request = input; return verdict([], "answer"); });
+    const files = review.files([
+      { name: "a.txt", data: Buffer.from("private-value"), reviewPath: "/hidden/path" },
+      { name: "b.MD", data: Buffer.from("head" + "x".repeat(80000) + "tail") },
+      { name: "c.png", data: Buffer.from("binary-content") },
+      { name: "d.csv", data: Buffer.from([0, 1, 2]) },
+      { name: "e.txt", data: Buffer.from([255, 254, 250]) },
+    ]);
+    await review.check(task, [], { ...delivery, files });
+    assert.doesNotMatch(JSON.stringify(request), /private-value|hidden\/path|binary-content|reviewPath/);
+    const preview = request.proposal.files;
+    assert.match(preview[0].text, /redacted/);
+    assert.match(preview[1].text, /^head.*tail$/);
+    assert(preview[1].truncated);
+    assert(preview[0].text.length + preview[1].text.length <= 12000);
+    assert(preview.slice(2).every((f: any) => f.text === undefined && f.sha256.length === 64));
+  } finally { await store.close(); }
+});
+
+test("only a judge timeout is retried once, never a failed decision, invalid response, cancellation or budget stop", async () => {
+  const { store, root, task, signal, redact } = await fixture();
+  try {
+    const timeout = new DOMException("deadline", "TimeoutError");
+    const ask = async (fn: () => string) => {
+      let calls = 0;
+      const review = new DeliveryReview(store, root, signal.signal, async () => { calls++; return fn(); }, redact);
+      const outcome = await review.check(task, [], delivery).catch(error => error);
+      return { calls, outcome };
+    };
+    const result = await ask(() => { throw timeout; });
+    assert.equal(result.calls, 2);
+    assert.match(result.outcome.missing[0], /超时/);
+    assert.equal((await ask(() => "invalid")).calls, 1);
+    assert.equal((await ask(() => JSON.stringify({ passed: false, basis: "answer", refs: [], missing: ["缺口"] }))).calls, 1);
+    const budget = Object.assign(new Error("budget"), { code: "TOKEN_BUDGET_TRIPPED" });
+    assert.deepEqual(await ask(() => { throw budget; }), { calls: 1, outcome: budget });
+    const aborted = await ask(() => { signal.abort(); throw timeout; });
+    assert.equal(aborted.calls, 1);
+    assert.equal(aborted.outcome.name, "AbortError");
   } finally { await store.close(); }
 });

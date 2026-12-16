@@ -4552,9 +4552,7 @@ export class Employee {
               if (execOpts?.deliveryReview) {
                 const verdict = await execOpts.deliveryReview.check(current, sessionRows, {
                   summary: summaryRaw, evidence, body: deliverableRaw, caveats: caveatsCheck.caveats,
-                  files: (files || []).map(file => ({
-                    name: file.name, size: file.data.length, sha256: createHash("sha256").update(file.data).digest("hex"),
-                  })),
+                  files: execOpts.deliveryReview.files(files || []),
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted ? unmet.map(item => item.content) : [])])],
                   waivedStages: approvedStages.map(p => p.phaseSession),
                 });
