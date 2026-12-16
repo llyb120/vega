@@ -8,6 +8,8 @@ import MoodWeather from "./MoodWeather.vue";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import StepOutput from "./StepOutput.vue";
+import ArtifactAnnotations from "./ArtifactAnnotations.vue";
+import { DELIVERY } from "../../shared/artifact-annotations";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { taskLabel, taskTone, shortTime } from "./task-status";
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
@@ -36,6 +38,7 @@ const props = defineProps({
   topicContext: Object,
   loadStepOutput: Function,
   loadTask: Function,
+  reportApi: Function,
   quotable: Boolean,
   rememberable: Boolean,
   rememberAction: Function,
@@ -161,6 +164,45 @@ const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTask
 const canExport = computed(() => props.message.delivery && (!!exportMarkdown.value || canLazyLoadExport.value));
 const canPreview = computed(() => props.message.delivery && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
+// Delivery bubbles contain a short receipt. Fetch the full report and its current
+// annotation version only when requested, including for historical messages.
+const reportTask = ref(null);
+const canReviewReport = computed(() => {
+  const snapshot = linkedTaskSnapshot.value;
+  return props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
+    (snapshot.status === "done" || receipt.value) && statusOf(snapshot) === "done";
+});
+function reportPath(id, control = false) {
+  const member = encodeURIComponent(props.employeeId), task = encodeURIComponent(id);
+  if (props.groupId) return `/groups/${encodeURIComponent(props.groupId)}/tasks/${member}/${task}`;
+  return `/employees/${member}/` + (control ? "control" : "tasks/" + task);
+}
+async function openReport() {
+  if (exporting.value || !canReviewReport.value) return;
+  exporting.value = true;
+  exportOpen.value = false;
+  exportError.value = "";
+  try {
+    const task = await props.reportApi(reportPath(linkedTaskId.value));
+    if (task?.id !== linkedTaskId.value || task.status !== "done") throw Error("任务已变化，请重新打开报告。");
+    if (props.groupId && !task.canControl && !task.artifactReviews?.some(r => r.target === DELIVERY && r.notes.length)) {
+      throw Error("只有任务发起人或热心市民的归属用户可以添加批注。");
+    }
+    reportTask.value = task;
+  } catch (error) {
+    exportError.value = error?.message || String(error);
+  } finally {
+    exporting.value = false;
+  }
+}
+function actOnReport(action, review) {
+  const id = reportTask.value.id;
+  return props.reportApi(reportPath(id, true), "POST", { id, action, review });
+}
+function reportSubmitted(result) {
+  reportTask.value = null;
+  if (result.id) emit("task", result.id);
+}
 async function resolveExportTask() {
   if (exportMarkdown.value) return { task: linkedTask.value, markdown: exportMarkdown.value };
   if (!props.loadTask || !linkedTaskId.value) return { task: linkedTask.value, markdown: "" };
@@ -382,9 +424,10 @@ onBeforeUnmount(() => {
         </span>
         <span v-else>已送达</span>
       </div>
-      <div v-if="canExport" ref="exportEl" class="chat-export">
+      <div v-if="canExport || canReviewReport" ref="exportEl" class="chat-export">
         <div class="chat-export-actions">
-          <button type="button" class="chat-export-toggle" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>
+          <button v-if="canReviewReport" type="button" class="chat-export-toggle annotate" :disabled="exporting" @click="openReport"><Icon name="edit" :size="14" />批注报告</button>
+          <button v-if="canExport" type="button" class="chat-export-toggle" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>
           <button v-if="canPreview" type="button" class="chat-export-toggle chat-export-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
         </div>
         <div v-if="exportOpen" class="chat-export-menu" role="menu">
@@ -394,6 +437,8 @@ onBeforeUnmount(() => {
           <button type="button" role="menuitem" :disabled="exporting" @click="runExport('xlsx')">XLSX</button>
         </div>
         <p v-if="exportError" class="chat-export-error" role="alert">{{ exportError }}</p>
+        <ArtifactAnnotations v-if="reportTask" :task="reportTask" :targets="[DELIVERY]" :employee-id="employeeId"
+          :readonly="!!groupId && !reportTask.canControl" :act="actOnReport" @close="reportTask = null" @submitted="reportSubmitted" />
       </div>
     </div>
     <span v-if="mine && message.author && continued" class="chat-avatar spacer" aria-hidden="true"></span>

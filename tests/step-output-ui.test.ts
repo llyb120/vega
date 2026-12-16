@@ -44,7 +44,20 @@ import ChatMessage from "@chat";
 import StepOutput from "@step";
 import TaskDetail from "@detail";
 const reviewed = { id: 'r', status: 'done', text: '评审', result: '重复**内容**，重复**内容**', stepOutputs: [{ step: 1, label: '草稿', text: '初稿' }] };
-function annotate(action, review) { window.annotation = { action, review }; return { quoteTask: true }; }
+function annotate(action, review) {
+  window.annotation = { action, review };
+  reviewed.artifactReviews = [{ target: review.target, notes: review.notes, version: review.version + 1 }];
+  return review.mode === 'save' ? { ok: true } : { id: 'child' };
+}
+const receipt = { role: 'assistant', text: '报告摘要', delivery: true, tasks: [{ id: 'r', status: 'done' }] };
+async function reportApi(path, method, body) {
+  if (method !== 'POST') {
+    if (path !== '/employees/worker/tasks/r' && path !== '/groups/fixture/tasks/worker/r') throw Error(path);
+    return { ...reviewed, canControl: !path.startsWith('/groups/') };
+  }
+  if (path !== '/employees/worker/control' || body.id !== 'r') throw Error(path);
+  return annotate(body.action, body.review);
+}
 import EmployeeChat from "@employee";
 import GroupChat from "@group";
 const clicked = ref([]), requests = ref([]), selectedTask = ref(null);
@@ -79,7 +92,9 @@ async function api(path) {
   <div id="group"><ChatMessage :message="message('group')" :task-status="{ group: 'running' }" @task="clicked.push('group:' + $event)" /></div>
   <div id="deleted"><ChatMessage :message="message('deleted')" :task-status="{ deleted: 'deleted' }" /></div>
   <div id="legacy"><ChatMessage :message="legacy" /></div>
-  <div id="review"><TaskDetail :task="reviewed" :act="annotate" employee-id="worker" @quote-task="clicked.push($event.intent)" /></div>
+  <div id="review"><TaskDetail :task="reviewed" :act="annotate" employee-id="worker" @quote-task="clicked.push($event.intent)" @select-task="clicked.push($event)" /></div>
+  <div id="receipt"><ChatMessage :message="receipt" employee-id="worker" :report-api="reportApi" @task="clicked.push($event)" /></div>
+  <div id="guest"><ChatMessage :message="receipt" group-id="fixture" employee-id="worker" :report-api="reportApi" /></div>
   <div id="detail"><StepOutput :output="output" /></div>
   <div id="employee"><EmployeeChat :api="api" user-id="viewer" employee-id="worker" name="热心市民小周" :composer="{ text: '', attachments: [] }" :tasks="[{ id: 'private', status: 'running' }]" @task="clicked.push('employee:' + $event)" /></div>
   <div id="groupnav"><GroupChat :api="api" :user="{ id: 'viewer', role: 'operator' }" group-id="fixture" :my-employees="[]" :selected-task="selectedTask" @task-change="selectedTask = $event" /></div>
@@ -139,14 +154,36 @@ note.dispatchEvent(new Event("input", { bubbles: true }));
 await nextTick();
 q("#review .new-note .primary").click();
 await nextTick();
-q("#review .review-actions .primary").click();
+if (!q("#review .review-actions").textContent.includes("仅保存批注") || q("#review .review-actions").textContent.includes("交还重新生成")) throw Error("报告操作错误");
+q("#review .review-actions button:not(.primary)").click();
 await nextTick(); await nextTick();
-if (window.annotation?.action !== "annotate" || window.annotation.review.mode !== "continue" ||
+if (window.annotation?.action !== "annotate" || window.annotation.review.mode !== "save" ||
     window.annotation.review.notes[0].quote !== "重复内容" || window.annotation.review.notes[0].start !== 5 ||
-    window.annotation.review.notes[0].comment !== "只改第二处" || !q("#clicked").textContent.includes("follow_up")) throw Error("批注选区或继续动作错误");
+    window.annotation.review.notes[0].comment !== "只改第二处" || q("#clicked").textContent || q("#review dialog")) throw Error("仅保存批注不应切换任务或引用到聊天");
+q("#guest .annotate").click();
+await nextTick(); await nextTick();
+if (!q("#guest .note") || q("#guest .review-actions")) throw Error("群成员应只读");
+q("#guest [aria-label=关闭批注]").click();
+await nextTick();
+q("#receipt .annotate").click();
+await nextTick(); await nextTick();
+if (q("#receipt .review-body")?.textContent !== "重复内容，重复内容" ||
+    q("#receipt .note textarea")?.value !== "只改第二处") throw Error("聊天入口没有打开完整原文和最新批注");
+q("#receipt .review-actions .primary").click();
+await nextTick(); await nextTick();
+if (window.annotation.review.mode !== "follow_up" || window.annotation.review.version !== 1 ||
+    window.annotation.review.next !== "" || q("#clicked").textContent !== "child") throw Error("应直接基于批注创建并打开后续任务");
+q("#receipt .annotate").click();
+await nextTick(); await nextTick();
+q("#receipt [aria-label=删除批注]").click();
+await nextTick();
+if (!q("#receipt .review-actions .primary").disabled) throw Error("清空批注后不能开任务");
+q("#receipt .review-actions button:not(.primary)").click();
+await nextTick(); await nextTick();
+if (window.annotation.review.notes.length || window.annotation.review.mode !== "save" || q("#receipt dialog")) throw Error("清空批注未保存");
 q("#review .step-output .annotate").click();
 await nextTick();
-if (q("#review .review-body")?.textContent !== "初稿") throw Error("步骤批注定位错误");
+if (q("#review .review-body")?.textContent !== "初稿" || !q("#review .review-actions").textContent.includes("交还重新生成")) throw Error("步骤批注定位错误");
 q("#review [aria-label=关闭批注]").click();
 await nextTick();
 q("#private .chat-step-output")?.click(); q("#group .chat-step-output")?.click();
@@ -191,7 +228,7 @@ await fetch('/__done');`);
       privatePreview: false, privateExport: false, deletedFallback: true, legacyFallback: true,
       deletedBody: false, legacyBody: false, detailBody: false, detailExport: true, employeeLink: true, groupNavLink: true,
       fullRequestedBefore: false, privateOldBody: false, groupOldBody: false, groupLegacyBody: false,
-      clicked: "follow_up|private:private|group:group|employee:private", deletedOpened: true, legacyOpened: true, detailOpened: true, exportFormats: 5,
+      clicked: "child|private:private|group:group|employee:private", deletedOpened: true, legacyOpened: true, detailOpened: true, exportFormats: 5,
       groupTask: "group-task", groupBodyBefore: false, groupOpened: true,
       privateOldOpened: true, groupOldOpened: true, groupLegacyOpened: true, fullRequests: 3, cacheHasBody: false, cacheLegacy: true,
     });

@@ -1953,6 +1953,7 @@ onBeforeUnmount(() => {
                       :topic-context="topicContext"
                       :viewer-id="user?.id"
                       :group-id="groupId"
+                      :report-api="readonly ? undefined : api"
                       :task-status="taskStatus"
                       :task-by-id="workTaskLookup"
                       :load-step-output="onLoadStepOutput"

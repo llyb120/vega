@@ -7,7 +7,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { annotationDocument, DELIVERY } from "../shared/artifact-annotations";
-import { annotationContext } from "../server/core/artifact-annotations";
+import { annotationContext, readRelatedReviews } from "../server/core/artifact-annotations";
 import { buildPhaseContextBrief, formatHotDeliveryContext, inspectTaskContext, resolveContextRefs } from "../server/core/phase-context";
 import { withoutStepOutputs } from "../server/core/chat-page";
 import { Redactor } from "../server/core/util";
@@ -36,49 +36,115 @@ async function fixture(t: import("node:test").TestContext) {
   });
   const { plain } = annotationDocument((await employee.findTask(id))!, DELIVERY, employee.employeeId);
   const note = { start: plain.lastIndexOf(quote), quote, comment };
-  const review = { mode: "continue", target: DELIVERY, version: 0, notes: [note] };
-  const submit = (changes = {}) => employee.control({ action: "annotate", id, review: { ...review, ...changes } }, undefined, true, undefined, audit);
-  return { store, engine, employee, chat, id, note, review, submit };
+  const review = { mode: "save", target: DELIVERY, version: 0, notes: [note] };
+  const submit = (changes = {}, taskId = id) => employee.control({ action: "annotate", id: taskId, review: { ...review, ...changes } }, undefined, true, undefined, audit);
+  async function runPrompt(taskId: string) {
+    let prompt = "";
+    engine.providers.chat = async (_model, _system, messages) => {
+      prompt ||= messages.find(m => m.role === "user")?.text || "";
+      return { role: "assistant", model: "fixture/model", text: "", calls: [{ id: "ask", name: "task_ask_user", arguments: { question: "请核对年份" } }] };
+    };
+    await employee.updateTask(taskId, task => { task.status = "running"; });
+    employee.busy.set(taskId, { computer: false, session: "" });
+    await employee.run((await employee.findTask(taskId))!);
+    return prompt;
+  }
+  return { store, engine, employee, chat, id, note, review, submit, runPrompt };
 }
 
-test("交还生成保留原版，新任务从数据库重新读到 4000 字以外的最新批注和原文", async t => {
-  const { employee, engine, id, note, submit } = await fixture(t);
+test("结论报告可直接按批注开同链任务，排队期间修改批注后只重读最新版及对应原文", async t => {
+  const { employee, runPrompt, id, note, submit } = await fixture(t);
   assert.ok(note.start > 4000);
-  const child = await submit({ mode: "regenerate" });
+  const child = await submit({ mode: "follow_up" });
   assert.equal(child.parentId, id);
   assert.equal(child.edgeKind, "follow_up");
-  assert.match((await employee.findTask(child.id))!.text, /逐条修订/);
+  assert.match((await employee.findTask(child.id))!.text, /最终结论报告.*最新批注/);
   const parent = (await employee.findTask(id))!;
   assert.equal(parent.result, report);
   assert.equal(parent.status, "done");
   assert.equal(parent.artifactReviews![0].notes[0].start, note.start);
   const latest = "使用已复核的同比数据";
   const saved = await submit({ version: 1, notes: [{ ...note, comment: latest }] });
-  assert.equal(saved.quoteTask, true);
-  assert.equal((await employee.state()).tasks.length, 2, "未填下一项任务时只保存并在对话中引用");
-  let prompt = "";
-  engine.providers.chat = async (_model, _system, messages) => {
-    prompt ||= messages.find(m => m.role === "user")?.text || "";
-    return { role: "assistant", model: "fixture/model", text: "", calls: [{ id: "ask", name: "task_ask_user", arguments: { question: "请核对年份" } }] };
-  };
-  await employee.updateTask(child.id, task => { task.status = "running"; });
-  employee.busy.set(child.id, { computer: false, session: "" });
-  await employee.run((await employee.findTask(child.id))!);
+  assert.equal(saved.quoteTask, undefined);
+  assert.equal((await employee.state()).tasks.length, 2);
+  const prompt = await runPrompt(child.id);
   assert.ok(prompt.includes(latest) && !prompt.includes(comment));
   assert.ok(prompt.includes("此处为第二季度") && prompt.includes(quote));
 });
 
+test("仅保存不触发任务、调度或对话，隔代开任务读取最后一次编辑并保留原报告", async t => {
+  const { employee, store, chat, id, submit, note, runPrompt } = await fixture(t);
+  const original = await employee.findTask(id);
+  const lastSeq = await store.lastSeq(chat.id);
+  const schedule = t.mock.method(employee, "schedule", () => {});
+  const saved = await submit();
+  assert.deepEqual(Object.keys(saved).sort(), ["ok", "review"]);
+  assert.equal(schedule.mock.callCount(), 0);
+  assert.equal(await store.lastSeq(chat.id), lastSeq);
+  assert.equal((await employee.state()).tasks.length, 1);
+  const { artifactReviews, ...unchanged } = (await employee.findTask(id))!;
+  assert.deepEqual(unchanged, original);
+  assert.equal(artifactReviews![0].version, 1);
+  const second = (await employee.execute("", { action: "add", kind: "todo", text: "整理口径", parentTaskId: id, relation: "follow_up" })).value.id;
+  await employee.updateTask(second, task => { task.status = "done"; task.result = "口径已整理"; });
+  await submit({ version: 1, notes: [{ ...note, comment: "统一换成季度同比" }] });
+  const third = (await employee.execute("", { action: "add", kind: "todo", text: "继续做趋势图", parentTaskId: second, relation: "follow_up" })).value.id;
+  const prompt = await runPrompt(third);
+  assert.ok(prompt.includes("统一换成季度同比") && !prompt.includes(comment));
+  assert.ok(prompt.includes("此处为第二季度") && prompt.includes("最终结论报告 · v2"));
+});
+
+test("从同链其他节点续开也能引用报告，不带入旁支步骤批注，恢复和子阶段仍限定范围", async t => {
+  const { employee, store, id, submit, note, runPrompt } = await fixture(t);
+  const open = async (text: string) => (await employee.execute("", { action: "add", kind: "todo", text, parentTaskId: id, relation: "follow_up" })).value.id;
+  const sibling = await open("分支调查");
+  await employee.updateTask(sibling, task => {
+    task.status = "done";
+    task.result = report;
+    task.stepOutputs = [{ step: 1, label: "草稿", text: report }];
+  });
+  await submit({ mode: "continue", target: 0, notes: [{ ...note, comment: "旁支草稿修改" }] }, sibling);
+  await submit({}, sibling);
+  const next = await open("继续分析");
+  const prompt = await runPrompt(next);
+  assert.ok(prompt.includes(comment) && !prompt.includes("旁支草稿修改"));
+  const task = (await employee.findTask(next))!;
+  const first = await readRelatedReviews(store, employee.employeeId, task, { chain: [(await employee.findTask(sibling))!] });
+  await submit({ version: 1, notes: [{ ...note, comment: "分支报告新意见" }] }, sibling);
+  for (const replay of [false, true]) {
+    const context = await readRelatedReviews(store, employee.employeeId, task, { previous: first.versions, replay });
+    assert.ok(context.text.includes("分支报告新意见") && !context.text.includes("旁支草稿修改"));
+  }
+  const other = { ...task, chainId: "another" };
+  assert.equal((await readRelatedReviews(store, employee.employeeId, other, { previous: first.versions })).text, "");
+});
+
+test("清空最后一条报告批注后不再引用，旧编辑器不能把旧批注写回来", async t => {
+  const { employee, id, store, submit } = await fixture(t);
+  await submit();
+  const next = { ...(await employee.findTask(id))!, id: "next", parentId: id, artifactReviews: undefined };
+  const first = await readRelatedReviews(store, employee.employeeId, next);
+  await assert.rejects(submit({ mode: "follow_up", notes: [], version: 1 }));
+  await submit({ notes: [], version: 1 });
+  assert.equal((await readRelatedReviews(store, employee.employeeId, next)).text, "");
+  const resumed = await readRelatedReviews(store, employee.employeeId, next, { previous: first.versions });
+  assert.match(resumed.text, /批注已清空/);
+  assert.ok(!resumed.text.includes(comment));
+  await assert.rejects(submit({ version: 1 }), /批注已更新/);
+  assert.equal((await employee.state()).tasks.length, 1);
+});
+
 test("带批注继续新任务、引用附件，检查冲突、无效选区和授权，原子保存", async t => {
   const { employee, id, submit, note, review, store } = await fixture(t);
-  await assert.rejects(employee.control({ action: "annotate", id, review }), /任务详情/);
-  for (const changes of [{ target: 8 }, { notes: [] }, { notes: [{ ...note, start: 50 }] },
+  await assert.rejects(employee.control({ action: "annotate", id, review }), /用户界面/);
+  for (const changes of [{ target: 8 }, { mode: "continue" }, { mode: "regenerate" }, { target: 1 }, { target: 1, mode: "follow_up" }, { next: "不应误开" }, { notes: [] }, { notes: [{ ...note, start: 50 }] },
     { notes: [{ ...note, quote: "伪造原文" }] }, { notes: [{ ...note, asset: 0 }] },
-    { notes: [{ ...note, comment: " " }] }, { next: "a".repeat(4001) }]) await assert.rejects(submit(changes));
+    { notes: [{ ...note, comment: " " }] }, { mode: "follow_up", next: "a".repeat(4001) }]) await assert.rejects(submit(changes));
   assert.equal((await employee.findTask(id))!.artifactReviews, undefined);
   const asset = { asset: 0, quote: "季度表.xlsx", comment: "增加汇总行" };
-  const child = await submit({ notes: [note, asset], next: "据此制作 PPT" });
+  const child = await submit({ mode: "follow_up", notes: [note, asset], next: "据此制作 PPT" });
   assert.equal(child.parentId, id);
-  assert.match((await employee.findTask(child.id))!.text, /保留原产物.*继续后续工作[\s\S]*据此制作 PPT/);
+  assert.match((await employee.findTask(child.id))!.text, /最新批注.*保留原报告[\s\S]*据此制作 PPT/);
   await assert.rejects(submit(), /批注已更新/);
   assert.equal((await employee.state()).tasks.length, 2);
   const source = (await employee.findTask(id))!;
@@ -98,10 +164,24 @@ test("带批注继续新任务、引用附件，检查冲突、无效选区和�
   assert.ok(second.text.includes("增加汇总行"));
 });
 
+test("旧报告没有合并结果时，正文、摘要和验证证据均可选中并校验", async t => {
+  const { employee, id, submit } = await fixture(t);
+  await employee.updateTask(id, task => {
+    delete task.result;
+    task.summary = "季度结论";
+    task.deliverable = "完整**正文**";
+    task.completion = "验证记录";
+  });
+  const { plain } = annotationDocument((await employee.findTask(id))!, DELIVERY, employee.employeeId);
+  const notes = ["季度结论", "完整正文", "验证记录"].map(quote => ({ quote, start: plain.indexOf(quote), comment }));
+  const saved = await submit({ notes });
+  assert.deepEqual(saved.review.notes, notes);
+});
+
 test("同一步不同版本的选区精确定位，执行中补充保护交付，阶段引用和显式查看重读最新批注", async t => {
   const { employee, submit, id, store, chat } = await fixture(t);
   await employee.updateTask(id, task => { task.status = "running"; });
-  await submit({ target: 1 });
+  await submit({ target: 1, mode: "continue" });
   const source = (await employee.findTask(id))!;
   assert.ok(source.supplementPending && source.answer.includes(comment));
   assert.equal(source.revision, 1);
@@ -127,10 +207,13 @@ test("群任务批注仅限发起人和归属用户，后续任务保留群范�
   await employee.updateTask(id, task => {
     task.group = { groupId: group.id, name: group.name, requester: { kind: "user", id: guest.id, name: "u2" }, hop: 0, byOwner: false };
   });
-  const act = (who: typeof owner) => engine.groups.controlTask(who, group.id, employee.employeeId, id, { action: "annotate", review: { ...review, mode: "regenerate" } });
+  const act = (who: typeof owner, changes = {}) => engine.groups.controlTask(who, group.id, employee.employeeId, id, { action: "annotate", review: { ...review, ...changes } });
   await assert.rejects(act(other), /发起人/);
   await assert.rejects(act({ ...guest, role: "viewer" }));
-  const child = await act(guest);
+  const saved = await act(guest);
+  assert.equal(saved.id, undefined);
+  assert.equal((await employee.state()).tasks.length, 1);
+  const child = await act(guest, { mode: "follow_up", version: 1 });
   assert.equal((await employee.findTask(child.id))!.group?.groupId, group.id);
   const view = await engine.groups.task(guest, group.id, employee.employeeId, id);
   assert.ok(view.artifactReviews[0].notes[0].comment === comment);
@@ -141,7 +224,6 @@ test("引用其他任务和恢复执行时重查持久化批注，不重发旧�
   await submit();
   const task = (await employee.findTask(id))!;
   const child = { ...task, id: "new", parentId: id, artifactReviews: undefined };
-  const { readRelatedReviews } = await import("../server/core/artifact-annotations");
   const first = await readRelatedReviews(store, employee.employeeId, child);
   assert.ok(first.text.includes(comment));
   assert.equal((await readRelatedReviews(store, employee.employeeId, child, { previous: first.versions })).text, "");

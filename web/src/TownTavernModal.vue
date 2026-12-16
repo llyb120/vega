@@ -144,6 +144,8 @@ onBeforeUnmount(() => {
               :avatars="avatars"
               :viewer-id="viewerId"
               :group-id="groupId"
+              :report-api="readonly ? undefined : api"
+              :employee-id="msg.author?.id"
               :task-status="taskStatus"
               :task-by-id="workTaskLookup"
               :open-author="msg.author?.kind === 'employee' && empMap.has(msg.author.id)"

@@ -751,7 +751,8 @@ export async function buildPhaseContextBrief(
   const hasStepOutputs = Array.isArray(opts.task?.stepOutputs) && opts.task!.stepOutputs.length > 0;
   const inherited = opts.task?.employeeId
     ? (await readRelatedReviews(store, opts.task.employeeId, opts.task, {
-        quoted: Object.keys(parentRows.findLast(m => m.taskInput?.artifactVersions)?.taskInput?.artifactVersions || {}),
+        previous: parentRows.findLast(m => m.taskInput?.artifactVersions)?.taskInput?.artifactVersions,
+        replay: true,
         budget: 2500,
       })).text
     : "";

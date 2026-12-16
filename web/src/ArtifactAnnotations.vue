@@ -1,6 +1,6 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { annotationDocument, artifactLabel, MAX_COMMENT, MAX_COMMENTS, MAX_QUOTE } from "../../shared/artifact-annotations";
+import { annotationDocument, artifactLabel, DELIVERY, MAX_COMMENT, MAX_COMMENTS, MAX_QUOTE } from "../../shared/artifact-annotations";
 import Icon from "./Icon.vue";
 
 const props = defineProps({ task: Object, targets: Array, employeeId: String, readonly: Boolean, act: Function });
@@ -11,10 +11,13 @@ const doc = computed(() => annotationDocument(props.task, target.value, props.em
 const saved = computed(() => props.task.artifactReviews?.find(item => item.target === target.value));
 const notes = ref([]), version = ref(0), draft = ref(null), comment = ref(""), nextTask = ref("");
 const busy = ref(false), error = ref(""), selected = ref(-1);
+const report = computed(() => target.value === DELIVERY);
 const done = computed(() => props.task.status === "done");
 const dirty = computed(() => !!comment.value.trim() || !!nextTask.value.trim() ||
   JSON.stringify(notes.value) !== JSON.stringify(saved.value?.notes || []));
 const ready = computed(() => !busy.value && notes.value.length && !comment.value.trim());
+const clearing = computed(() => report.value && !!saved.value?.notes.length && !notes.value.length);
+const canSave = computed(() => !busy.value && !comment.value.trim() && !nextTask.value.trim() && (ready.value || clearing.value));
 const highlights = globalThis.CSS?.highlights;
 
 function load() {
@@ -98,7 +101,7 @@ function locate(index) {
   } else if (note.asset !== undefined) paper.value.scrollTop = 0;
 }
 async function submit(mode) {
-  if (!ready.value || props.readonly) return;
+  if (props.readonly || !(mode === "save" ? canSave.value : ready.value)) return;
   if (notes.value.some(note => !note.comment.trim())) { error.value = "请填写批注内容或删除空白批注。"; return; }
   busy.value = true;
   error.value = "";
@@ -170,11 +173,21 @@ onBeforeUnmount(() => {
     </div>
     <footer v-if="!readonly">
       <p v-if="error" class="err" role="alert">{{ error }}</p>
-      <input v-if="done" v-model="nextTask" aria-label="补充要求或下一项任务" maxlength="4000" placeholder="补充要求或下一项任务（选填）" :disabled="busy">
+      <input v-if="done" v-model="nextTask" aria-label="补充要求或下一项任务" maxlength="4000"
+        :placeholder="report ? '新任务补充要求（选填，留空则直接按批注执行）' : '补充要求或下一项任务（选填）'" :disabled="busy">
       <div class="review-actions">
-        <p>{{ comment.trim() ? "请先添加或取消正在编辑的批注。" : done ? "原版保留。继续时若未填写任务，将在对话中引用此任务。" : "将在当前任务中执行。继续时保留原产物，后续使用前重读批注。" }}</p>
-        <button type="button" :disabled="!ready" @click="submit('regenerate')">交还重新生成</button>
-        <button type="button" class="primary" :disabled="!ready" @click="submit('continue')">{{ busy ? "提交中…" : "带批注继续" }}</button>
+        <p v-if="comment.trim()">请先添加或取消正在编辑的批注。</p>
+        <p v-else-if="clearing && !nextTask.trim()">保存后将清空本报告的批注，后续任务不再引用。</p>
+        <p v-else-if="report">{{ nextTask.trim() ? "将在原任务链中开新任务。如需仅保存批注，请清空补充要求。" : "仅保存不会启动任务。下次在这条任务链开任务时，会自动引用最新批注。" }}</p>
+        <p v-else>{{ done ? "原版保留。继续时若未填写任务，将在对话中引用此任务。" : "将在当前任务中执行。继续时保留原产物，后续使用前重读批注。" }}</p>
+        <template v-if="report">
+          <button type="button" :disabled="!canSave" @click="submit('save')">仅保存批注</button>
+          <button type="button" class="primary" :disabled="!ready" @click="submit('follow_up')">{{ busy ? "提交中…" : "基于批注开新任务" }}</button>
+        </template>
+        <template v-else>
+          <button type="button" :disabled="!ready" @click="submit('regenerate')">交还重新生成</button>
+          <button type="button" class="primary" :disabled="!ready" @click="submit('continue')">{{ busy ? "提交中…" : "带批注继续" }}</button>
+        </template>
       </div>
     </footer>
   </dialog>

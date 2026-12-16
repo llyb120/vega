@@ -44,7 +44,7 @@ import {
   isChainWorkspace,
   isCloudContainerRoot,
 } from "./cloud";
-import { annotationContext, annotationInstruction, readRelatedReviews, saveArtifactReview } from "./artifact-annotations";
+import { annotationContext, annotationInstruction, isReportSave, readRelatedReviews, saveArtifactReview } from "./artifact-annotations";
 import type { ArtifactReview } from "../../shared/artifact-annotations";
 import { chainAncestors, sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
 import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
@@ -802,7 +802,7 @@ export const taskSummary = (t: Task) =>
     templateTitle: t.templateTitle || undefined,
     excerpt: excerpt(t.text, 120),
     result: excerpt(t.summary || t.result, 200) || undefined,
-    annotatedArtifacts: t.artifactReviews?.length ? "有用户批注，使用前须通过 employee_task_inspect 重新查看原文及批注" : undefined,
+    annotatedArtifacts: t.artifactReviews?.some(r => r.notes.length) ? "有用户批注，使用前须通过 employee_task_inspect 重新查看原文及批注" : undefined,
     preview: t.preview ? { title: t.preview.title, url: t.preview.url } : undefined,
     files: t.deliverableFiles?.length ? t.deliverableFiles.map((f: FileRef) => f.name) : undefined,
     createdAt: at(t.createdAt),
@@ -6491,6 +6491,16 @@ export class Employee {
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const stoppedIds: string[] = [];
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
+    if (a.action === "annotate") {
+      assert(audit?.source === "ui_control" && !owner.token, "仅允许通过用户界面提交批注");
+      if (isReportSave(a)) {
+        // Saving notes alone must not schedule work, acquire a workspace or post to chat.
+        return this.updateTask(a.id, task => {
+          assert(!isScheduleTemplate(task) && canChainFrom(task), "请在可继续的具体任务上批注");
+          return { ok: true, review: saveArtifactReview(task, a.review, this.employeeId) };
+        }, { schedule: false, notify: true });
+      }
+    }
     const releaseCleanup = (a.action === "resume" || a.action === "annotate") && typeof a.id === "string" ? await this.runtime.holdTaskCleanup?.(a.id) : undefined;
     let value: any;
     const preMarkedStopIds: string[] = [];
@@ -6803,7 +6813,6 @@ export class Employee {
           };
           let reviewFollowUp: string | undefined;
           if (a.action === "annotate") {
-            assert(audit?.source === "ui_control" && !owner.token, "仅允许在任务详情中提交批注");
             assert(!isScheduleTemplate(t) && canChainFrom(t) && t.status !== "cancelled", "请在可继续的具体任务上批注");
             assert(t.status !== "approval" || t.partialDelivery, "请先处理待审批操作");
             const review = saveArtifactReview(t, a.review, this.employeeId);
@@ -6816,7 +6825,7 @@ export class Employee {
             }
             const next = a.review.next ?? "";
             assert(typeof next === "string" && next.length <= 4000, "后续任务说明过长");
-            if (!regenerate && !next.trim()) return { ok: true, review, quoteTask: true };
+            if (a.review.mode === "continue" && !next.trim()) return { ok: true, review, quoteTask: true };
             assert(s.tasks.filter(item => !ended(item.status)).length < 100, "Active task capacity reached");
             reviewFollowUp = instruction + (next.trim() ? "\n用户要求：" + next.trim() : "");
           }
@@ -9280,8 +9289,9 @@ export class Employee {
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       const reviewSources = new Map<string, Task>();
+      let chainNodes: Task[] = [];
       if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {
-        const chainNodes: Task[] = task.chainId ? sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId)) : [];
+        if (task.chainId) chainNodes = sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId));
         const base = task.parentId ? (chainNodes.find((item) => item.id === task.parentId) ?? await this.findTask(task.parentId)) : undefined;
         const abandoned = task.retryOf ? (chainNodes.find((item) => item.id === task.retryOf) ?? await this.findTask(task.retryOf)) : undefined;
         for (const node of [base, abandoned, ...chainAncestors(chainNodes, task.id).reverse()]) {
@@ -9354,7 +9364,7 @@ export class Employee {
       // Reuse the chain query on launch. On resume inject only changed versions,
       // including citations outside the parent chain and former silent wakes.
       const related = await readRelatedReviews(this.store, this.employeeId, task, {
-        known: reviewSources, quoted: cited?.tasks?.map(x => x.id), previous: previous.artifactVersions,
+        known: reviewSources, chain: chainNodes, quoted: cited?.tasks?.map(x => x.id), previous: previous.artifactVersions,
       });
       if (related.text) {
         chainContext += "\n" + related.text;
