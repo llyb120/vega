@@ -203,9 +203,12 @@ export function convertCatalog(
     if (!id || id.startsWith("jev-")) continue;
     const providerInfo = known[id],
       info = providerInfo || catalogModel(catalog, id),
-      toolCall = entry.supported_parameters
-        ? entry.supported_parameters.includes("tools")
-        : (info?.tool_call ?? true);
+      hasTools = entry.supported_parameters?.includes("tools"),
+      // OpenDesign may declare only reasoning parameters; missing tools is not an explicit denial.
+      toolCall =
+        hasTools === false && preset === "opendesign"
+          ? (info?.tool_call ?? true)
+          : (hasTools ?? info?.tool_call ?? true);
     if (!toolCall) continue;
     const name = entry.name || entry.display_name || info?.name;
     const endpoints = entry.supported_endpoints;

@@ -283,3 +283,34 @@ test("gpt-6-astra / gpt-6.1-sol special responses selection stays intact with bu
   assert.equal(models["gpt-6-astra"].reasoning, true);
   assert.ok(models["gpt-6-astra"].variants.medium);
 });
+
+test("OpenDesign keeps models with partial supported_parameters; other providers stay strict", () => {
+  const id = "deepseek-v4.1-flash-1214";
+  const partial = {
+    id,
+    name: "DeepSeek V4.1 Flash 1214",
+    supported_parameters: ["reasoning", "include_reasoning"],
+    context_length: 1048000,
+    metadata: { context_limit: 1048000, output_budget: 32000 },
+    architecture: { input_modalities: ["text", "image"] },
+  };
+  const cases = [
+    { name: "OpenDesign partial params", preset: "opendesign", entry: partial, want: true },
+    { name: "OpenDesign catalog confirms tools", preset: "opendesign", entry: { ...partial, supported_parameters: ["reasoning"] }, info: true, want: true },
+    { name: "OpenDesign catalog explicitly denies tools", preset: "opendesign", entry: { ...partial, supported_parameters: ["reasoning"] }, info: false, want: false },
+    { name: "OpenDesign empty params are not an explicit denial", preset: "opendesign", entry: { ...partial, supported_parameters: [] }, want: true },
+    { name: "OpenDesign explicit tools wins over catalog denial", preset: "opendesign", entry: { ...partial, supported_parameters: ["tools"] }, info: false, want: true },
+    { name: "OpenRouter missing tools stays unsupported", preset: "openrouter", entry: { ...partial, supported_parameters: ["reasoning"] }, info: true, want: false },
+    { name: "Generic proxy missing tools stays unsupported", preset: "openai-compatible", entry: { ...partial, supported_parameters: ["reasoning"] }, want: false },
+    { name: "No params falls back to catalog denial", preset: "opendesign", entry: { id }, info: false, want: false },
+    { name: "No params and no catalog info defaults to supported", preset: "opendesign", entry: { id }, want: true },
+  ];
+  for (const c of cases) {
+    const meta = c.info === undefined ? undefined : { models: { [id]: { tool_call: c.info } } };
+    const models = convertCatalog({ data: [c.entry] }, meta, undefined, c.preset);
+    assert.equal(!!models[id], c.want, c.name);
+  }
+  const model = convertCatalog({ data: [partial] }, undefined, undefined, "opendesign")[id];
+  assert.deepEqual(model.limit, { context: 1048000, output: 32000 });
+  assert.deepEqual(model.modalities.input, ["text", "image"]);
+});

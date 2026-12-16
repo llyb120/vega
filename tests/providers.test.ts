@@ -1,5 +1,6 @@
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,8 +10,8 @@ import { promptHistory, archivedResult } from "../server/core/history";
 import { SYSTEM_TAIL } from "../server/core/prompt";
 import { Providers, ProviderError, bodyFor, type Tool } from "../server/core/provider";
 import { retryable } from "../server/core/engine";
-import { readPrefix, classifyProviderResponse, looksLikeSsePrefix, ResponseByteLimitError } from "../server/core/util";
-import { resolveModel, wireOptions } from "../server/core/config";
+import { readPrefix, classifyProviderResponse, looksLikeSsePrefix, ResponseByteLimitError, expand } from "../server/core/util";
+import { resolveModel, resolveHeaders, wireOptions } from "../server/core/config";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Catalog } from "../server/core/catalog";
 import { Vault } from "../server/core/vault";
@@ -18,6 +19,31 @@ const cleanup: (() => any)[] = [];
 afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
+type CatalogScope = { scope: "system" } | { scope: "user"; userId: string };
+function legacyCatalogIdentity(p: any, scope?: CatalogScope) {
+  const isUser = scope?.scope === "user";
+  const allowEnvExpand = !isUser;
+  const rawKey = String(p.options?.apiKey || p.apiKey || "");
+  const headers = (() => {
+    try {
+      return resolveHeaders(p, undefined, undefined, { allowEnvExpand });
+    } catch {
+      return p.options?.headers ?? p.headers;
+    }
+  })();
+  const digest = createHash("sha256")
+    .update(JSON.stringify({
+      scope: isUser ? "user" : "system",
+      userId: isUser ? scope.userId : undefined,
+      api: p.api,
+      base: p.options?.baseURL || p.baseURL,
+      key: allowEnvExpand ? expand(rawKey) : rawKey,
+      headers,
+      options: p.options,
+    }))
+    .digest("hex");
+  return isUser ? `user:${scope.userId}:${digest}` : `sys:${digest}`;
+}
 async function http(body: string | Buffer, type = "text/event-stream") {
   const server = createServer((req, res) => {
     res.setHeader("Content-Type", type);
@@ -1224,4 +1250,108 @@ test("SSE sniffing handles case-insensitive or mislabeled Content-Type, preserve
       return true;
     },
   );
+});
+
+test("OpenDesign catalog revision bypasses stale system cache and reuses fresh results", async () => {
+  const s = await Store.open(":memory:");
+  cleanup.push(async () => await s.close());
+  await s.put("models.dev", { at: Date.now(), data: {} });
+  let requests = 0;
+  const id = "deepseek-v4.1-flash-1214";
+  const server = createServer((req, res) => {
+    requests++;
+    assert.equal(req.url, "/v1/models");
+    assert.equal(req.headers.authorization, "Bearer test-key");
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ data: [{
+      id,
+      name: "DeepSeek V4.1 Flash 1214",
+      supported_parameters: ["reasoning", "include_reasoning"],
+      context_length: 1048000,
+      metadata: { context_limit: 1048000, output_budget: 32000 },
+      architecture: { input_modalities: ["text", "image"] },
+    }] }));
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  cleanup.push(() => new Promise<void>((yes) => { server.closeAllConnections(); server.close(() => yes()); }));
+  const baseURL = `http://127.0.0.1:${(server.address() as any).port}/v1`;
+  const scope: CatalogScope = { scope: "system" };
+  const config = { model: "", provider: {} };
+  const raw = { preset: "opendesign", options: { apiKey: "test-key", baseURL } };
+  const catalog = new Catalog(s, new Subscriptions(s));
+  const p = await catalog.provider(raw, config, scope);
+  const oldIdentity = legacyCatalogIdentity(p, scope);
+  assert.ok(oldIdentity.startsWith("sys:"));
+  assert.notEqual(catalog.identity(p, scope), oldIdentity);
+  const stale = { at: Date.now(), models: { stale: { name: "stale" } } };
+  catalog.cache.set(oldIdentity, stale);
+  await s.save("model-cache", oldIdentity, stale);
+  const fresh = await catalog.models(p, false, scope);
+  assert.equal(requests, 1);
+  assert.ok(fresh.models[id]);
+  assert.equal(fresh.models.stale, undefined);
+  const newIdentity = catalog.identity(p, scope);
+  assert.ok(newIdentity.startsWith("sys:"));
+  const saved = await s.object<any>("model-cache", newIdentity);
+  assert.ok(saved?.models[id]);
+  const listed = await catalog.list({ model: "", provider: { od: raw } });
+  assert.ok(listed.some((row) => row.id === `od/${id}` && row.available));
+  await catalog.models(p, false, scope);
+  assert.equal(requests, 1);
+  const reopened = new Catalog(s, new Subscriptions(s));
+  const cached = await reopened.models(p, false, scope);
+  assert.equal(requests, 1);
+  assert.ok(cached.models[id]);
+});
+
+test("OpenDesign catalog revision preserves other identities and user cache isolation", async () => {
+  const s = await Store.open(":memory:");
+  cleanup.push(async () => await s.close());
+  const previousKey = process.env.VEGA_CATALOG_TEST_KEY;
+  const previousHeader = process.env.VEGA_CATALOG_TEST_HEADER;
+  process.env.VEGA_CATALOG_TEST_KEY = "expanded-key";
+  process.env.VEGA_CATALOG_TEST_HEADER = "expanded-header";
+  cleanup.push(() => {
+    if (previousKey === undefined) delete process.env.VEGA_CATALOG_TEST_KEY;
+    else process.env.VEGA_CATALOG_TEST_KEY = previousKey;
+    if (previousHeader === undefined) delete process.env.VEGA_CATALOG_TEST_HEADER;
+    else process.env.VEGA_CATALOG_TEST_HEADER = previousHeader;
+  });
+  const config = { model: "", provider: {} };
+  const system: CatalogScope = { scope: "system" };
+  const alice: CatalogScope = { scope: "user", userId: "alice" };
+  const bob: CatalogScope = { scope: "user", userId: "bob" };
+  const catalog = new Catalog(s, new Subscriptions(s));
+  const compatible = {
+    preset: "openai-compatible",
+    options: {
+      apiKey: "{env:VEGA_CATALOG_TEST_KEY}",
+      baseURL: "http://127.0.0.1:1/v1",
+      headers: { "X-Test": "{env:VEGA_CATALOG_TEST_HEADER}" },
+    },
+  };
+  const pSystem = await catalog.provider(compatible, config, system);
+  const pAlice = await catalog.provider(compatible, config, alice);
+  assert.equal(catalog.identity(pSystem, system), legacyCatalogIdentity(pSystem, system));
+  assert.equal(catalog.identity(pAlice, alice), legacyCatalogIdentity(pAlice, alice));
+  const cached = { at: Date.now(), models: { cached: { name: "cached" } } };
+  await s.save("model-cache", legacyCatalogIdentity(pSystem, system), cached);
+  await s.save("model-cache", legacyCatalogIdentity(pAlice, alice), cached);
+  const reopened = new Catalog(s, new Subscriptions(s));
+  assert.equal((await reopened.models(pSystem, false, system)).models.cached.name, "cached");
+  assert.equal((await reopened.models(pAlice, false, alice)).models.cached.name, "cached");
+  const openDesign = { preset: "opendesign", options: { apiKey: "literal-key", baseURL: "https://example.test/v1" } };
+  const odSystem = await catalog.provider(openDesign, config, system);
+  const odAlice = await catalog.provider(openDesign, config, alice);
+  const odBob = await catalog.provider(openDesign, config, bob);
+  const newSystem = catalog.identity(odSystem, system);
+  const newAlice = catalog.identity(odAlice, alice);
+  const newBob = catalog.identity(odBob, bob);
+  assert.notEqual(newSystem, legacyCatalogIdentity(odSystem, system));
+  assert.notEqual(newAlice, legacyCatalogIdentity(odAlice, alice));
+  assert.notEqual(newBob, legacyCatalogIdentity(odBob, bob));
+  assert.ok(newSystem.startsWith("sys:"));
+  assert.ok(newAlice.startsWith("user:alice:"));
+  assert.ok(newBob.startsWith("user:bob:"));
+  assert.notEqual(newAlice, newBob);
 });

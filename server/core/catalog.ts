@@ -185,6 +185,8 @@ export class Catalog {
           key: allowEnvExpand ? expand(rawKey) : rawKey,
           headers,
           options: p.options,
+          catalogRevision:
+            p.preset === "opendesign" ? "opendesign-tools-v2" : undefined,
         }),
       )
       .digest("hex");
