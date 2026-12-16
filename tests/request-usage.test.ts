@@ -45,7 +45,8 @@ const json = (res: ServerResponse, data: any, status = 200) => res.writeHead(sta
 test("official model IDs take precedence over channel prices and estimates apply per-request tariffs", () => {
   const lookup = modelPriceIndex(pricing);
   assert.equal(lookup("RESELLER-ALIAS-fast")?.input, 2);
-  assert.equal(lookup("owner/model-v1-1017"), undefined, "never discard dated model IDs");
+  assert.equal(lookup("owner/model-v1-1017")?.input, 2, "dated variants without a distinct official rate inherit the base model rate");
+  assert.equal(lookup("owner/model-v1-0999"), undefined, "non-date suffixes are not stripped");
   assert.equal(lookup("unknown"), undefined);
   const conflict = modelPriceIndex({ a: { models: { x: { cost: { input: 2 } } } }, b: { models: { x: { cost: { input: 3 } } } } });
   assert.equal(conflict("x"), undefined);

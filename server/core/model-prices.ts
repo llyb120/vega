@@ -7,7 +7,28 @@ import { normalizeModelCost } from "../../shared/model-cost";
 type Quote = { rank: number; price?: Obj };
 const modelName = (value: string) => value.trim().toLowerCase();
 const bare = (value: string) => modelName(value).split("/").at(-1)!;
-const knownVariant = /(?:\[1m\]|-1m|-fast|-paid|:free)$/;
+const priceVariantSuffixes: readonly RegExp[] = [
+  // Context / channel / routing variant tags that share base-model pricing when not separately priced by the owner.
+  /(?:\[1m\]|-1m|-fast|-paid|:(?:free|thinking|extended|exacto|nitro|floor|online))$/,
+  // Dated snapshot suffixes: -YYYY-MM-DD, -YYYYMMDD, -YYYY-MM, -YYYYMM, -MM-DD, -MMDD
+  /-(?:20\d{2})-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/,
+  /-(?:20\d{2})(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/,
+  /-(?:20\d{2})-(?:0[1-9]|1[0-2])$/,
+  /-(?:20\d{2})(?:0[1-9]|1[0-2])$/,
+  /-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/,
+  /-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/,
+  // Rolling / release-tag aliases
+  /(?:@latest|-(?:latest|preview|exp|beta))$/,
+];
+
+/** Peel one trailing price-alias suffix (dated snapshot, context/channel tag, etc.) while keeping a non-empty bare name. */
+export function stripPriceVariant(id: string): string | undefined {
+  for (const re of priceVariantSuffixes) {
+    const next = id.replace(re, "");
+    if (next !== id && bare(next)) return next;
+  }
+  return undefined;
+}
 
 /**
  * Official models.dev provider IDs for each canonical model author, in preference order.
@@ -40,9 +61,8 @@ for (const [author, providers] of Object.entries(OWNER_PROVIDERS)) {
 const ownerProviders = (author: string): readonly string[] => OWNER_PROVIDERS[author] ?? [author];
 
 /**
- * Parse a dated canonical model ID (`<author>/<base>-<YYYY-MM-DD|YYYYMMDD|MMDD>`) into its undated base
- * and a comparable sort key so rolling first-party updates still cover undated reseller aliases.
- * Never used in reverse: querying a dated ID that is absent from the catalog remains undefined.
+ * Parse a dated canonical model ID (`<author>/<base>-<YYYY-MM-DD|YYYYMMDD|YYYY-MM|YYYYMM|MMDD>`) into its undated base
+ * and a comparable sort key so rolling first-party updates cover both undated aliases and other dated snapshots.
  */
 function parseDatedCanonical(canonical: string): { base: string; sortKey: string } | undefined {
   const slash = canonical.indexOf("/");
@@ -53,6 +73,10 @@ function parseDatedCanonical(canonical: string): { base: string; sortKey: string
   if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `2:${match[2]}${match[3]}${match[4]}` };
   match = /^(.*)-((?:20\d{2}))(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
   if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `2:${match[2]}${match[3]}${match[4]}` };
+  match = /^(.*)-((?:20\d{2}))-(0[1-9]|1[0-2])$/.exec(id);
+  if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `2:${match[2]}${match[3]}00` };
+  match = /^(.*)-((?:20\d{2}))(0[1-9]|1[0-2])$/.exec(id);
+  if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `2:${match[2]}${match[3]}00` };
   match = /^(.*)-(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.exec(id);
   if (match && match[1]) return { base: `${author}/${match[1]}`, sortKey: `1:${match[2]}${match[3]}` };
   return undefined;
@@ -150,19 +174,31 @@ export function modelPriceIndex(catalog: unknown) {
       put(`${row.owner}/${row.id}`, item.price, rank);
     }
   }
+  const lookupCandidate = (candidate: string): Quote | undefined => {
+    const exact = rates.get(candidate);
+    const bareKey = bare(candidate);
+    const fallback = bareKey !== candidate ? rates.get(bareKey) : undefined;
+    if (!exact) return fallback;
+    if (!fallback) return exact;
+    // Higher-rank official quotes on the bare model ID must not be shadowed by a lower-rank
+    // reseller entry or reseller conflict on an org-prefixed alias (e.g. deepseek-ai/...).
+    if (fallback.rank > exact.rank) return fallback;
+    if (exact.rank > fallback.rank) return exact;
+    return exact.price ? exact : (fallback.price ? fallback : exact);
+  };
   return (id: string) => {
-    for (let candidate = modelName(id); candidate; candidate = candidate.replace(knownVariant, "")) {
-      const exact = rates.get(candidate);
-      const bareKey = bare(candidate);
-      const fallback = bareKey !== candidate ? rates.get(bareKey) : undefined;
-      // Higher-rank official quotes on the bare model ID must not be shadowed by a lower-rank
-      // reseller entry or reseller conflict on an org-prefixed alias (e.g. deepseek-ai/...).
-      const found = exact && fallback
-        ? (fallback.rank > exact.rank ? fallback : exact)
-        : (exact ?? fallback);
-      if (found) return found.price;
-      if (!knownVariant.test(candidate)) return undefined;
+    let best: Quote | undefined;
+    for (let candidate: string | undefined = modelName(id); candidate; candidate = stripPriceVariant(candidate)) {
+      const found = lookupCandidate(candidate);
+      if (found) {
+        // An authoritative official rate on the most specific matching model ID always wins.
+        if (found.rank >= 2 && found.price) return found.price;
+        if (!best) best = found;
+        else if (found.rank > best.rank && found.price) best = found;
+        else if (!best.price && found.price) best = found;
+      }
     }
+    return best?.price;
   };
 }
 
@@ -223,18 +259,37 @@ export function configuredModelCost(
   const provider = providers[providerId];
   if (!provider || typeof provider !== "object") return undefined;
   const entries = modelEntries(object(provider.models));
-  const candidates = [parsed.modelKey, typeof usage.modelId === "string" ? usage.modelId.trim() : undefined]
+  const rawCandidates = [parsed.modelKey, typeof usage.modelId === "string" ? usage.modelId.trim() : undefined]
     .filter((v): v is string => Boolean(v));
-  for (const key of candidates) {
-    const cost = normalizeModelCost(entries[key]?.cost);
-    if (cost) return cost;
+  const matchConfigured = (candidates: string[], allowBare = false) => {
+    for (const key of candidates) {
+      const cost = normalizeModelCost(entries[key]?.cost);
+      if (cost) return cost;
+    }
+    const lowered = new Set(candidates.map((v) => v.toLowerCase()));
+    const bareOnly = allowBare ? new Set(candidates.filter((v) => !v.includes("/")).map((v) => v.toLowerCase())) : undefined;
+    for (const [key, entry] of Object.entries(entries)) {
+      const keyLower = key.toLowerCase();
+      const localModel = typeof entry?.localModel === "string" ? entry.localModel.trim().toLowerCase() : "";
+      const hit =
+        lowered.has(keyLower) ||
+        (!!localModel && lowered.has(localModel)) ||
+        (!!bareOnly?.size && (bareOnly.has(bare(keyLower)) || (!!localModel && bareOnly.has(bare(localModel)))));
+      if (!hit) continue;
+      const cost = normalizeModelCost(entry?.cost);
+      if (cost) return cost;
+    }
+    return undefined;
+  };
+  const direct = matchConfigured(rawCandidates);
+  if (direct) return direct;
+  const variantCandidates: string[] = [];
+  for (const raw of rawCandidates) {
+    for (let next = stripPriceVariant(modelName(raw)); next; next = stripPriceVariant(next)) {
+      variantCandidates.push(next);
+      const b = bare(next);
+      if (b !== next) variantCandidates.push(b);
+    }
   }
-  const lowered = new Set(candidates.map((v) => v.toLowerCase()));
-  for (const [key, entry] of Object.entries(entries)) {
-    const localModel = typeof entry?.localModel === "string" ? entry.localModel.trim().toLowerCase() : "";
-    if (!lowered.has(key.toLowerCase()) && (!localModel || !lowered.has(localModel))) continue;
-    const cost = normalizeModelCost(entry?.cost);
-    if (cost) return cost;
-  }
-  return undefined;
+  return variantCandidates.length ? matchConfigured(variantCandidates, true) : undefined;
 }

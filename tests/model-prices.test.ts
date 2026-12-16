@@ -209,11 +209,46 @@ test("modelPriceIndex inherits rolling dated official canonicals and prevents ra
   assert.deepEqual(lookup("provider-6/deepseek-ai/DeepSeek-V4.1-Flash"), officialFlash);
   assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4-Pro"), officialPro);
   assert.deepEqual(lookup("deepseek/deepseek-v4-pro"), officialPro);
-  // Unknown dated IDs must still return undefined (never discard dated IDs from user query).
+  // Dated / channel variants without an official price (including ones with conflicting reseller quotes
+  // like DeepSeek-V4.1-Flash-1017) fall back to the base model's official rate.
+  assert.deepEqual(lookup("DeepSeek-V4.1-Flash-1017"), officialFlash);
+  assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4.1-Flash-1017"), officialFlash);
+  assert.deepEqual(lookup("deepseek/deepseek-v4.1-flash-1017"), officialFlash);
+  assert.deepEqual(lookup("provider-6/deepseek-ai/DeepSeek-V4.1-Flash-1017"), officialFlash);
+  assert.deepEqual(lookup("DeepSeek-V4.1-Flash-1017:free"), officialFlash);
+  assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4.1-Flash-2026-10-17"), officialFlash);
+  assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4.1-Flash-20261017"), officialFlash);
+  assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4.1-Flash-202610"), officialFlash);
+  assert.deepEqual(lookup("deepseek/deepseek-v4-pro-0101"), officialPro);
+  assert.deepEqual(lookup("deepseek-ai/DeepSeek-V4.1-Flash-preview-10-17"), officialFlash);
+  // Distinct official SKU variants keep their own official rate (never overwritten by base).
+  assert.deepEqual(lookup("deepseek-v4-flash-vision-exp"), { input: 0.25, output: 0.9, reasoning: 0.9, cache_read: 0.01 });
+  // Non-date invalid suffixes (day 99) do not match date peeling.
   assert.equal(lookup("deepseek/deepseek-v4.1-flash-0999"), undefined);
-  assert.equal(lookup("deepseek/deepseek-v4-pro-0101"), undefined);
 
-  // When two dated official snapshots exist for the same undated base, pick the latest dated snapshot.
+  // Even if a single reseller quotes a dated alias, the official base rate still outranks it.
+  const singleResellerDated = modelPriceIndex({
+    deepseek: {
+      models: {
+        "deepseek-flash": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1214",
+          cost: officialFlash,
+        },
+      },
+    },
+    resellerOnly: {
+      models: {
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+          canonical_model_id: "deepseek/deepseek-v4.1-flash-1017",
+          cost: { input: 0.99, output: 3.99 },
+        },
+      },
+    },
+  });
+  assert.deepEqual(singleResellerDated("DeepSeek-V4.1-Flash-1017"), officialFlash);
+
+  // When two dated official snapshots exist for the same undated base, pick the latest dated snapshot
+  // for the undated base and unknown dates, while keeping each known official dated snapshot's own rate.
   const multiDate = modelPriceIndex({
     vendor: {
       models: {
@@ -224,6 +259,9 @@ test("modelPriceIndex inherits rolling dated official canonicals and prevents ra
   });
   assert.deepEqual(multiDate("vendor/model-x"), { input: 1, output: 4 });
   assert.deepEqual(multiDate("model-x"), { input: 1, output: 4 });
+  assert.deepEqual(multiDate("vendor/model-x-2026-01-10"), { input: 3, output: 9 });
+  assert.deepEqual(multiDate("vendor/model-x-2026-06-01"), { input: 1, output: 4 });
+  assert.deepEqual(multiDate("vendor/model-x-latest"), { input: 1, output: 4 });
 });
 
 test("validateModelCost, normalizeModelCost, and configuredModelCost resolve explicit overrides cleanly", () => {
@@ -254,6 +292,15 @@ test("validateModelCost, normalizeModelCost, and configuredModelCost resolve exp
       provider: "provider-6",
       model: "provider-6/deepseek-ai/DeepSeek-V4.1-Flash/variant/high",
       modelId: "deepseek-ai/DeepSeek-V4.1-Flash",
+    }),
+    { input: 0.12, output: 0.48, cache_read: 0.002 },
+  );
+  // Dated variant inherits manual base-model override when the dated key has no explicit override.
+  assert.deepEqual(
+    configuredModelCost(providers, {
+      provider: "provider-6",
+      model: "provider-6/deepseek-ai/DeepSeek-V4.1-Flash-1017/variant/high",
+      modelId: "DeepSeek-V4.1-Flash-1017",
     }),
     { input: 0.12, output: 0.48, cache_read: 0.002 },
   );
