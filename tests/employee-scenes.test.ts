@@ -1557,3 +1557,393 @@ test("phase and desktop tools survive config changes and cloud handoff", async (
     await store.close();
   }
 });
+
+async function enableScheduler({ employee, store }: Awaited<ReturnType<typeof fixture>>) {
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+  await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined,
+    { source: "ui_control", actorId: "owner" });
+}
+
+function approveTestReceipts(rows: readonly any[]) {
+  const input = JSON.parse(rows[0].text);
+  return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+    refs: input.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }) };
+}
+
+test("async coordinator handles a question and resumes that repository before its sibling finishes", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  await enableScheduler(ready);
+  function barrier() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const sibling = barrier();
+  const started = barrier();
+  const order: string[] = [];
+  let turns = 0, frontId = "", questionId = "", workId = "";
+  const fallback = setTimeout(() => { sibling.resolve(); started.resolve(); }, 5000);
+  try {
+    engine.providers.chat = async (model, _system, messages, defs, signal, _emit, key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") return approveTestReceipts(messages);
+      const names = defs.map(d => d.name);
+      if (model.selection === "p/code") {
+        assert(names.includes("ask_parent") && !names.includes("delegate") && !names.includes("task_complete"));
+        assert(!messages.some(m => m.images?.length));
+        if (messages.some(m => m.text?.includes("检查后端"))) {
+          if (!messages.some(m => m.name === "read")) return call("back-read", "read", { path: process.cwd() + "/package.json" });
+          order.push("backend started");
+          started.resolve();
+          await sibling.promise;
+          signal.throwIfAborted();
+          order.push("backend finished");
+          return { role: "assistant", text: "后端已核对" };
+        }
+        if (!frontId) {
+          frontId = key!;
+          await started.promise;
+          order.push("question");
+          return call("ask", "ask_parent", { question: "取消的订单是否展示？", context: "前端存在两种筛选方式" });
+        }
+        assert.equal(key, frontId);
+        assert(messages.some(m => m.text?.includes("展示已取消订单")));
+        if (!messages.some(m => m.name === "read")) return call("front-read", "read", { path: process.cwd() + "/package.json" });
+        order.push("resumed");
+        sibling.resolve();
+        return { role: "assistant", text: "前端已核对" };
+      }
+      assert.equal(model.selection, "p/light");
+      assert(names.includes("delegate") && !names.includes("code_agent") && !names.includes("ask_parent"));
+      assert(++turns <= 9, "unexpected coordinator polling");
+      if (turns === 1) return { role: "assistant", calls: [
+        { id: "plan", name: "task_progress", arguments: { message: "核查前后端", plan: [{ content: "检查订单筛选", status: "in_progress" }] } },
+        { id: "frontend", name: "delegate", arguments: { scene: "coding", scope: "front", cwd: process.cwd(), task: "检查前端" } },
+        { id: "backend", name: "delegate", arguments: { scene: "coding", scope: "back", cwd: process.cwd() + "/server", task: "检查后端" } },
+      ] };
+      const rows = await store.messages(key!);
+      const q = rows.find(m => m.role === "user" && m.phaseWork?.questionId);
+      if (turns === 2) {
+        assert(q, JSON.stringify(rows.slice(-4)).slice(0, 1600));
+        assert.match(q.text!, /取消的订单是否展示/);
+        order.push("main");
+        workId = q.phaseWork!.id;
+        questionId = q.phaseWork!.questionId!;
+        return call("early", "task_complete", { summary: "过早交付", evidence: "无", deliverableRefs: [] });
+      }
+      if (turns === 3) {
+        assert(rows.some(m => m.callId === "early" && m.error));
+        return call("stale", "send_message", { target: workId, replyTo: "stale", message: "错误答复" });
+      }
+      if (turns === 4) {
+        assert(rows.some(m => m.callId === "stale" && m.error));
+        return call("answer", "send_message", { target: workId, replyTo: questionId, message: "展示已取消订单" });
+      }
+      if (rows.filter(m => m.role === "user" && m.phaseWork).length < 3) return { role: "assistant", text: "等候其余核查" };
+      return { role: "assistant", calls: [
+        { id: "close-plan", name: "task_progress", arguments: { message: "核查完成", plan: [{ content: "检查订单筛选", status: "completed" }] } },
+        { id: "close-done", name: "task_complete", arguments: { deliverableRefs: [], evidence: "已核对前端和后端", summary: "核查完成。" } },
+      ] };
+    };
+    const job = await segment(await add("检查订单的前后端筛选规则"));
+    const rows = await store.messages(job.workSession);
+    assert.equal(job.status, "done", JSON.stringify({ order, turns, tail: rows.slice(-4).map(m => m.text?.slice(0, 400)), error: (job as any).error }));
+    assert.deepEqual(order, ["backend started", "question", "main", "resumed", "backend finished"]);
+    assert.equal((await store.sessions()).filter(s => s.phaseRole === "code_agent").length, 2);
+    assert.equal((await store.session(frontId)).phaseRuns?.length, 2);
+    assert.equal(rows.filter(m => m.role === "tool" && m.phaseWork).length, 3);
+    assert.equal(rows.filter(m => m.role === "user" && m.phaseWork).length, 3);
+    assert.deepEqual(phaseIndex(rows).map(p => p.status).sort(), ["blocked", "returned", "returned"]);
+  } finally {
+    clearTimeout(fallback);
+    await engine.close(); await store.close();
+  }
+});
+
+test("async specialists reuse only compatible scopes and keep the browser transcript separate", async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  await enableScheduler(ready);
+  let main = 0, vision = 0;
+  const sessions: string[] = [], systems: string[] = [];
+  (engine as any).chromeFor = async () => ({
+    execute: async () => ({
+      tabTag: "T1", tabs: [{ tag: "T1", url: "https://example.test/item", title: "Item", active: true }],
+      images: [{ url: "/api/files/employees/e/t/shop.webp", path: "/data/shop.webp" }],
+    }),
+  });
+  try {
+    engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") return approveTestReceipts(rows);
+      if (model.selection === "p/vision") {
+        if (!vision++) return call("nav", "browser_tabs", { action: "open", url: "https://example.test/item" });
+        assert(rows.some(m => m.name === "browser_tabs" && m.text?.includes("shop.webp")));
+        return { role: "assistant", text: "发现按钮问题" };
+      }
+      assert(!rows.some(m => m.images?.length || m.name === "browser_tabs"));
+      if (model.selection === "p/code") {
+        if (!rows.some(m => m.name === "read")) return call("read-source", "read", { path: process.cwd() + "/package.json" });
+        sessions.push(id!);
+        assert(!defs.some(d => d.name === "browser_tabs"));
+        if (sessions.length === 3) assert(!defs.some(d => d.name === "write"));
+        return { role: "assistant", text: "检查完成" };
+      }
+      systems.push(system);
+      if (++main === 1) return call("shop", "delegate", { task: "打开商品页", scene: "computer", scope: "shop" });
+      if (main < 5) return call("dev" + main, "delegate", {
+        task: "检查按钮逻辑", scene: "coding", scope: "shop-client", readOnly: main === 4,
+      });
+      if (main === 5) return verified();
+      assert(main <= 8);
+      return completed(rows);
+    };
+    const task = await segment(await add("检查商品页面的按钮"));
+    assert.equal(task.status, "done");
+    assert.equal(vision, 2);
+    assert.equal(sessions.length, 3);
+    assert.equal(sessions[0], sessions[1]);
+    assert.notEqual(sessions[0], sessions[2]);
+    assert.equal(new Set(systems).size, 1, "stable light model prefix");
+  } finally {
+    await engine.close(); await store.close();
+  }
+});
+
+test("only delivery calls the lightweight reviewer, rejected work needs evidence, retry gets the delta", { timeout: 20000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  await enableScheduler(ready);
+  let main = 0, reviews = 0, coding = 0;
+  const seen: any[] = [];
+  try {
+    engine.providers.chat = async (model, _system, rows, defs, _signal, _emit, key, _cache, _defer, scope, scene) => {
+      if (scene === "delivery-review") {
+        assert.equal(model.selection, "p/light");
+        assert.equal(key, "");
+        assert.equal(defs.length, 0);
+        assert.equal(rows.length, 1);
+        assert(scope?.task);
+        const input = JSON.parse(rows[0].text!);
+        seen.push(input);
+        assert(input.receipts.every((p: any) => p.tool === "read"));
+        assert.equal(input.receipts.length, 1);
+        const refs = [input.receipts[0].ref];
+        reviews++;
+        if (reviews === 1) {
+          assert(input.phases.some((p: any) => p.role === "code_agent"));
+          assert.match(refs[0], /#\d+$/);
+          assert(!refs[0].startsWith("main#"));
+          return { role: "assistant", text: JSON.stringify({ passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
+        }
+        assert.deepEqual(input.recheck, ["还未核实 tsconfig"]);
+        assert(refs[0].startsWith("main#"));
+        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) };
+      }
+      if (model.selection === "p/code") {
+        assert.equal(reviews, 0);
+        if (!coding++) return call("readpkg", "read", { path: process.cwd() + "/package.json" });
+        return { role: "assistant", text: "项目用 tsx 运行测试" };
+      }
+      assert.equal(model.selection, "p/light");
+      switch (++main) {
+        case 1: return call("inspect", "delegate", { scene: "coding", scope: "dev", task: "查看 package.json", readOnly: true });
+        case 2:
+          assert.equal(reviews, 0);
+          return completed(rows);
+        case 3:
+          assert.equal(reviews, 1);
+          assert.match(rows.findLast(m => m.name === "task_complete")?.text || "", /delivery_evidence_missing/);
+          return completed(rows); // identical failed proposal must not be billed twice
+        case 4:
+          assert.equal(reviews, 1);
+          return call("config", "read", { path: process.cwd() + "/tsconfig.json" });
+        case 5: return completed(rows);
+        default: throw Error("unexpected main turn " + main);
+      }
+    };
+    const job = await segment(await add("核对 package.json 和 tsconfig 两份配置"));
+    const log = await store.messages(job.workSession);
+    assert.equal(job.status, "done", JSON.stringify(log.slice(-5).map(m => m.text?.slice(-220))));
+    assert.equal(reviews, 2);
+    assert.equal(seen.length, 2);
+    assert(log.some(row => row.phaseObservation && row.phaseWork?.stage));
+    const final = log.findLast(row => row.name === "task_complete");
+    assert.deepEqual(JSON.parse(final!.text!).review.refs, [seen[1].receipts[0].ref, seen[0].receipts[0].ref]);
+  } finally {
+    await engine.close(); await store.close();
+  }
+});
+
+test("only an active admin owner opts in a single bot, existing cached task sessions stay pinned", async () => {
+  const ready = await fixture();
+  const { engine, store, employee, add, segment } = ready;
+  const settings = (actorId: string, flag: unknown) => employee.control({ action: "settings", useNewScheduler: flag },
+    undefined, true, undefined, { source: "ui_control", actorId });
+  try {
+    await assert.rejects(settings("owner", true), /管理员/);
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "x", "operator", 0, 1, 0);
+    await assert.rejects(settings("owner", true), /管理员/);
+    await store.run("UPDATE web_users SET role='admin' WHERE id=?", "owner");
+    await assert.rejects(settings("stranger", true), /管理员/);
+    await assert.rejects(settings("owner", "true"), /布尔/);
+    await assert.rejects(employee.control({ action: "settings", useNewScheduler: true }), /管理员/);
+    const other = await engine.employee.for((await engine.employee.create({ name: "Other", useNewScheduler: true }, "owner")).id);
+    const routes: boolean[] = [];
+    const prefixes: string[] = [];
+    let audit = 0;
+    engine.providers.chat = async (_model, system, _messages, defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") {
+        audit++;
+        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] }) };
+      }
+      const asyncMode = defs.some(d => d.name === "delegate");
+      routes.push(asyncMode);
+      if (!asyncMode) prefixes.push(JSON.stringify([system, defs]));
+      if (routes.length > 6) throw Error("unexpected retry");
+      return completed();
+    };
+    await segment(await add("写一段说明"));
+    await settings("owner", true);
+    assert(!((await other.profile()).useNewScheduler));
+    const trial = await segment(await add("写一段说明"));
+    assert.equal(trial.status, "done");
+    await settings("owner", false);
+    assert.equal((await store.session(trial.workSession)).asyncCoordinator, true);
+    await segment(await add("写一段说明"));
+    await settings("owner", true);
+    await store.run("UPDATE web_users SET role='operator' WHERE id=?", "owner");
+    await segment(await add("写一段说明"));
+    const stopped = await segment(trial);
+    assert.equal(stopped.status, "stopped");
+    assert.match(stopped.result!, /调度器权限/);
+    assert.deepEqual(routes, [false, true, false, false]);
+    assert.equal(audit, 1);
+    assert.equal(new Set(prefixes).size, 1);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("main works directly, two advisors share one thread and a different audit model checks actual coverage", { timeout: 20000 }, async () => {
+  const ready = await fixture();
+  const { engine, store, add, segment } = ready;
+  try {
+    await enableScheduler(ready);
+    const cfg = await engine.systemConfig();
+    Object.assign(cfg.scenes!, { scheduler_main: ["p/code"], planner: ["p/light"], verifier: ["p/light"], audit: ["p/failed"] });
+    await engine.saveConfig(cfg);
+    const persisted = await engine.systemConfig();
+    assert.deepEqual(persisted.scenes, cfg.scenes);
+    const prefixes = new Set<string>(), advisorKeys = new Set<string>();
+    const roles: string[] = [];
+    let turn = 0, audits = 0;
+    let failure: unknown;
+    engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id, cache, _defer, _scope, scene) => {
+      try {
+        if (scene === "planner" || scene === "verifier") {
+          assert.equal(model.selection, "p/light");
+          assert.equal(defs.length, 0);
+          assert(id && id === cache);
+          assert.equal(rows.length, roles.length * 2 + 1);
+          if (scene === "verifier") assert.equal(rows[1].text, "plan-result");
+          advisorKeys.add(JSON.stringify([id, cache, system]));
+          roles.push(scene);
+          return { role: "assistant", text: scene === "planner" ? "plan-result" : "review-result" };
+        }
+        if (scene === "delivery-review") {
+          audits++;
+          const input = JSON.parse(rows[0].text!);
+          assert.equal(model.selection, "p/failed");
+          assert.equal(input.mainCoverage.verified, 2);
+          assert.deepEqual(input.receipts.map((r: any) => r.tool), ["read"]);
+          assert.equal(input.receipts[0].covers.length, 2);
+          return approveTestReceipts(rows);
+        }
+        assert.equal(model.selection, "p/code");
+        assert(defs.some(d => d.name === "write") && defs.some(d => d.name === "consult"));
+        prefixes.add(JSON.stringify([system, defs, id, cache]));
+        switch (++turn) {
+          case 1: return call("plan", "consult", { role: "planner", question: "验证名称和构建配置" });
+          case 2:
+            assert(rows.some(r => r.text?.includes("plan-result")));
+            return call("proof", "read", { path: process.cwd() + "/package.json" });
+          case 3: return call("coverage", "task_brief", { op: "coverage",
+            items: [{ id: "项目名", status: "verified", evidence: "vega" }, { id: "构建脚本" }] });
+          case 4: return completed();
+          case 5:
+            assert(rows.some(r => r.text?.includes("覆盖检查未闭合")));
+            assert.equal(audits, 0);
+            return call("coverage2", "task_brief", { op: "coverage",
+              items: [{ id: "构建脚本", status: "verified", evidence: "nitro build" }], review: "对照两个配置要求查漏" });
+          case 6: return call("verify", "consult", { role: "verifier", question: "复核读取结果" });
+          case 7:
+            assert(rows.some(r => r.text?.includes("review-result")));
+            return { ...completed(), calls: [{ ...completed().calls[0], id: "final" }] };
+          default: throw Error("unexpected turn " + turn);
+        }
+      } catch (e) { failure ??= e; throw e; }
+    };
+    const task = await segment(await add("检查项目名和构建脚本"));
+    if (failure) throw failure;
+    assert.equal(task.status, "done", JSON.stringify((await store.messages(task.workSession)).slice(-2)).slice(-1200));
+    assert.equal(prefixes.size, 1);
+    assert.equal(advisorKeys.size, 1);
+    assert.deepEqual(roles, ["planner", "verifier"]);
+    assert.equal(audits, 1);
+    assert.equal((await store.sessionsByStageSource(task.workSession)).length, 0);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("independent planner, verifier and direct main work overlap and use separate model histories", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { engine, store, add, segment } = ready;
+  try {
+    await enableScheduler(ready);
+    const cfg = await engine.systemConfig();
+    Object.assign(cfg.scenes!, { planner: ["p/code"], verifier: ["p/failed"] });
+    await engine.saveConfig(cfg);
+    let release!: () => void;
+    const barrier = new Promise<void>(r => { release = r; });
+    const actors = new Set<string>(), advisors = new Set<string>();
+    let turns = 0;
+    engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") return approveTestReceipts(rows);
+      if (scene === "planner" || scene === "verifier") {
+        actors.add(scene);
+        advisors.add(key!);
+        if (actors.size === 3) release();
+        await barrier;
+        return { role: "assistant", text: "advice-" + scene };
+      }
+      if (++turns === 1) return { role: "assistant", calls: ["planner", "verifier"].map(role =>
+        ({ id: role, name: "consult", arguments: { role, question: "独立分析", continueWork: true } })) };
+      if (turns === 2) return call("check", "read", { path: process.cwd() + "/package.json" });
+      if (turns > 8) throw Error("busy polling");
+      if (rows.some(r => r.name === "read" && r.text?.includes("vega"))) actors.add("main");
+      if (actors.size === 3) release();
+      if (rows.filter(r => r.text?.includes("advice-")).length < 2) return { role: "assistant", text: "等待建议" };
+      return completed();
+    };
+    const task = await segment(await add("并行检查配置"));
+    assert.equal(task.status, "done");
+    assert.equal(actors.size, 3);
+    assert.equal(advisors.size, 2);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("old admin config clients preserve scheduler roles and explicit empty lists restore defaults", async () => {
+  const { store, engine } = await fixture();
+  try {
+    const cfg = await engine.systemConfig();
+    const legacy = structuredClone(cfg);
+    const extra = { scheduler_main: ["p/code"], planner: ["p/light", "p/code"], verifier: ["p/code"], audit: ["p/light"] };
+    Object.assign(cfg.scenes!, extra);
+    await engine.saveConfig(cfg);
+    await engine.saveConfig(legacy);
+    const updated = await engine.systemConfig();
+    for (const [key, models] of Object.entries(extra)) assert.deepEqual(updated.scenes![key], models);
+    for (const key of Object.keys(extra)) updated.scenes![key] = [];
+    await engine.saveConfig(updated);
+    const reset = await engine.systemConfig();
+    for (const key of Object.keys(extra)) assert.equal(reset.scenes![key], undefined);
+    assert.deepEqual(reset.scenes!.lightweight, ["p/light"]);
+  } finally { await engine.close(); await store.close(); }
+});

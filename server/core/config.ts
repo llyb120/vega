@@ -313,7 +313,9 @@ export const protocols = [
 ];
 export const providerProtocols = ["auto", ...protocols];
 
-export const SCENE_KEYS = ["lightweight", "coding", "computer", "ui_polish"] as const;
+// System-only execution roles. They never participate in the personal scene picker.
+export const SCHEDULER_SCENES = ["scheduler_main", "planner", "verifier", "audit"] as const;
+export const SCENE_KEYS = ["lightweight", "coding", "computer", "ui_polish", ...SCHEDULER_SCENES] as const;
 export function isVisionRequiredScene(scene: string) {
   return scene === "computer" || scene === "ui_polish";
 }
@@ -543,7 +545,7 @@ export function validateConfig(c: Config) {
   if (c.contextMode === "auto") c.contextMode = "acp";
   for (const [scene, models] of Object.entries(c.scenes || {})) {
     assert(
-      ["lightweight", "coding", "computer", "ui_polish"].includes(scene) &&
+      (SCENE_KEYS as readonly string[]).includes(scene) &&
         Array.isArray(models),
       "Invalid scene",
     );

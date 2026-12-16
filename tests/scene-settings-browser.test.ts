@@ -15,10 +15,11 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
   const dir = await mkdtemp(join(temp, "scene-picker-"));
   const server = await createServer({ configFile: false, root, plugins: [vue()], server: { host: "127.0.0.1", port: 0, watch: null }, logLevel: "error" });
   try {
-    await writeFile(join(dir, "index.html"), '<!doctype html><meta charset="utf-8"><div id="scenes"></div><div id="chat"></div><pre id="result">pending</pre><script type="module" src="./fixture.js"></script>');
+    await writeFile(join(dir, "index.html"), '<!doctype html><meta charset="utf-8"><div id="scenes"></div><div id="profile"></div><div id="personal"></div><div id="chat"></div><pre id="result">pending</pre><script type="module" src="./fixture.js"></script>');
     await writeFile(join(dir, "fixture.js"), `
       import { createApp, h, nextTick, reactive, vaporInteropPlugin } from 'vue';
       import SceneSettings from '/web/src/SceneSettings.vue';
+      import EmployeeSettings from '/web/src/EmployeeSettings.vue';
       import ChatMessage from '/web/src/ChatMessage.vue';
       import '/web/src/style.css';
       const result = document.querySelector('#result');
@@ -52,9 +53,35 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         const firstRow = rows()[0].querySelectorAll('.scene-row')[0];
         firstRow.querySelector('button[aria-label^=下移]').click(); await nextTick();
         check(rows()[0].querySelectorAll('.scene-row')[1].querySelector('input[type=search]').value === 'no matches', 'search stays with its row when reordered');
+        const roles = ['scheduler_main', 'planner', 'verifier', 'audit'];
+        check(rows().length === 8, 'system settings should include the four scheduler roles');
+        for (const row of [...rows()].slice(4)) {
+          row.querySelector('.add-model').click(); await nextTick();
+          change(row.querySelector('select'), 'a/text'); await nextTick();
+        }
         document.querySelector('.card-head button').click(); await nextTick();
         check(saved.scenes.lightweight[0] === 'b/vision/variant/high', 'saving keeps the selected model after filtering');
         check(!JSON.stringify(saved).includes('no matches'), 'search text is not saved in configuration');
+        check(roles.every(role => saved.scenes[role][0] === 'a/text'), 'scheduler roles persist independently');
+        createApp({ render: () => h(SceneSettings, { config, models, personal: true }) }).use(vaporInteropPlugin).mount('#personal');
+        const account = reactive({ admin: false });
+        const bot = reactive({ id: 'bot', name: 'Bot', instruction: '' });
+        let draft;
+        createApp({ render: () => h(EmployeeSettings, { employee: bot, admin: account.admin, api: async () => ({}), onSave: d => { draft = d; } }) }).use(vaporInteropPlugin).mount('#profile');
+        await nextTick();
+        check(!document.querySelector('#personal').textContent.includes('新版 ·'), 'personal model settings hide scheduler roles');
+        check(!document.querySelector('.scheduler-choice'), 'non-admin has no scheduler control');
+        account.admin = true; await nextTick();
+        const toggle = document.querySelector('.scheduler-choice input');
+        const saveButton = document.querySelector('.profile button.primary');
+        check(toggle && !toggle.checked && saveButton.disabled, 'old bot defaults to off');
+        toggle.click(); await nextTick();
+        saveButton.click(); await nextTick();
+        check(draft?.useNewScheduler === true && !bot.useNewScheduler, 'save emits opt-in without mutating bot');
+        bot.useNewScheduler = true; await nextTick();
+        toggle.click(); await nextTick();
+        saveButton.click(); await nextTick();
+        check(draft?.useNewScheduler === false, 'admin can turn scheduler back off');
         const data = reactive({ tasks: undefined, taskStatus: {}, message: { role: 'assistant', text: 'result', tasks: [{ id: 't1', title: 'task', status: 'waiting' }] } });
         createApp({ render: () => h(ChatMessage, { ...data, name: 'bot', employeeId: 'e1' }) }).use(vaporInteropPlugin).mount('#chat');
         await nextTick();

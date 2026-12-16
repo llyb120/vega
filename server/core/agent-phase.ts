@@ -125,13 +125,17 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
 }
 
 /** A tool may have returned normally with an unsuccessful payload or a background job. */
-export function isSuccessfulObservation(m: Message): boolean {
+export function isSuccessfulObservation(m: Message, strict = false): boolean {
   if (m.role !== "tool" || m.error || m.privateResultRef) return false;
   const parsed = parseJSON(m.text);
   if (parsed?.ok === false || parsed?.error || parsed?.success === false) return false;
+  if (strict && parsed && (parsed.failed === true ||
+      parsed.running || parsed.killed || parsed.isError || parsed.observationError ||
+      ["error", "blocked", "failed", "not_executed", "needs_review", "queued", "paused_for_lock", "running",
+       "waiting_client", "accepted", "queued_message", "interrupted", "interrupted_by_steer"].includes(parsed.status))) return false;
   if (m.name !== "bash" && m.name !== "bash_poll") return true;
   const meta = parseBashToolMeta(m.text, parsed);
-  return !meta.running && !meta.killed && !meta.exitCode;
+  return !meta.running && !meta.killed && (strict ? meta.exitCode === 0 : !meta.exitCode);
 }
 
 function clean(value: unknown, max: number, redact?: Redactor): string {
@@ -145,6 +149,7 @@ export function extractPhaseEvidence(
   role: PhaseRole,
   messages: readonly Message[],
   redact?: Redactor,
+  currentChecksOnly = false,
 ): { evidence: PhaseEvidence; activity: PhaseActivity; hasHardError: boolean } {
   const steps: PhaseActivityStep[] = [];
   let omitted = 0;
@@ -251,7 +256,7 @@ export function extractPhaseEvidence(
         filesChanged: [...files],
         commands,
         failedCommands,
-        ...(passedChecks > 0 ? { passedChecks } : {}),
+        ...(currentChecksOnly ? { passedChecks: buildCodeCheckpointLedger(messages, redact, true).passedChecks.length } : passedChecks > 0 ? { passedChecks } : {}),
         ...(failedChecks > 0 ? { failedChecks } : {}),
       },
       activity: { steps, omitted },
@@ -663,7 +668,7 @@ export function extractPhaseEvidence(
         filesChanged: [...files],
         commands,
         failedCommands,
-        ...(passedChecks > 0 ? { passedChecks } : {}),
+        ...(currentChecksOnly ? { passedChecks: buildCodeCheckpointLedger(messages, redact, true).passedChecks.length } : passedChecks > 0 ? { passedChecks } : {}),
         ...(failedChecks > 0 ? { failedChecks } : {}),
         visitedUrls,
         tabs,
@@ -2210,6 +2215,13 @@ export function isChromeNetworkErrorOutcome(name: string, outcome: { value?: any
 
 /** Extract only the genuine concluding reply (never an opening filler attached to an early tool call). */
 export function extractFinalPhaseText(messages: readonly Message[]): string {
+  // The final checklist call already contains the report. Only trust an acknowledged, standalone close.
+  const last = messages.at(-1);
+  if (last?.role === "tool" && last.name === "task_brief" && !last.error && parseJSON(last.text)?.coverageFinished === true) {
+    const call = messages.at(-2)?.calls?.[0];
+    if (call?.name === "task_brief" && call.id === last.callId && call.arguments.op === "coverage" &&
+        typeof call.arguments.result === "string") return call.arguments.result.trim();
+  }
   const finalPlain = [...messages].reverse().find(
     (m) => m.role === "assistant" && !m.calls?.length && typeof m.text === "string" && m.text.trim(),
   );
@@ -2812,6 +2824,7 @@ export function extractOomSignal(
 }
 
 export type CodeCheckpointLedger = {
+  currentChecksOnly?: true;
   filesChanged: { path: string; edits: number }[];
   passedChecks: string[];
   oomBlocked: string[];
@@ -2826,6 +2839,7 @@ function isCheckCommand(cmd: string): boolean {
 export function buildCodeCheckpointLedger(
   messages: readonly Message[],
   redact?: Redactor,
+  currentChecksOnly = false,
 ): CodeCheckpointLedger {
   const callsById = new Map<string, { name: string; arguments: Obj }>();
   for (const m of messages) {
@@ -2851,6 +2865,11 @@ export function buildCodeCheckpointLedger(
     const parsed = parseJSON(m.text);
 
     if ((name === "write" || name === "edit") && !m.error) {
+      if (currentChecksOnly) {
+        // A job launched before this edit cannot verify the new contents, even if polled later.
+        passedSet.clear();
+        jobCommand.clear();
+      }
       const path = clean(parsed?.path || args.path || "", 300, redact);
       if (path && (fileEdits.has(path) || fileEdits.size < 30)) {
         fileEdits.set(path, (fileEdits.get(path) || 0) + 1);
@@ -2873,6 +2892,10 @@ export function buildCodeCheckpointLedger(
         : (typeof resolvedJobId === "number" ? jobCommand.get(resolvedJobId) : undefined) ||
           `job#${resolvedJobId ?? "?"}`;
       const cmdSummary = summarizeShellCommand(rawCmd, 120, redact);
+      if (currentChecksOnly) {
+        passedSet.delete(cmdSummary);
+        if (meta.killed || args.kill || parsed?.error || parsed?.ok === false || parsed?.success === false) continue;
+      }
       const outcomeVal = parsed ?? m.text;
       const oomLine = extractOomSignal(name, { value: outcomeVal, error: m.error });
       if (oomLine) {
@@ -2884,7 +2907,7 @@ export function buildCodeCheckpointLedger(
       }
       if (!isCheckCommand(rawCmd)) continue;
       const exitCode = meta.exitCode;
-      if (!m.error && (exitCode === 0 || exitCode === undefined)) {
+      if (!m.error && (exitCode === 0 || (!currentChecksOnly && exitCode === undefined))) {
         if (cmdSummary && passedSet.size < 10) passedSet.add(cmdSummary);
       } else if (failedSet.size < 6) {
         const errText = clean(meta.errorText || parsed?.preview || m.text || "", 80, redact);
@@ -2895,6 +2918,7 @@ export function buildCodeCheckpointLedger(
   }
 
   return {
+    ...(currentChecksOnly ? { currentChecksOnly: true as const } : {}),
     filesChanged: [...fileEdits.entries()].map(([path, edits]) => ({ path, edits })),
     passedChecks: [...passedSet],
     oomBlocked: [...oomSet],

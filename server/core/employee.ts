@@ -7,6 +7,7 @@ import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPre
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { withoutStepOutputs } from "./chat-page";
+import { isNewWork, type DeliveryReview } from "./delivery-review";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
@@ -21,7 +22,7 @@ import { promptRoute } from "./prompt-route";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { check } from "./auth";
 import { Vault, VAULT_USAGE } from "./vault";
-import { requireSceneModel, schedulerLimits, type Config } from "./config";
+import { externalCoding, requireSceneModel, schedulerLimits, type Config } from "./config";
 import { assertAndReserveBotInTx, BotLimitError, getBotCreationSnapshot, getBotPolicy } from "./bot-policy";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
@@ -436,6 +437,8 @@ export type EmployeeState = {
   name: string;
   avatar?: string;
   instruction: string;
+  /** Owner-admin only. Snapshotted at creation of the first work session. */
+  useNewScheduler?: boolean;
   ownerId: string;
   executionCwds?: Record<string, string>;
   /** 任务接力：本地客户端与云端之间的交接策略（handoffs.ts）。 */
@@ -1242,22 +1245,22 @@ const assistantSeqMapForRows = (rows: readonly Readonly<Message>[]) => {
   }
   return byCallId;
 };
-const latestSubstantiveToolSeq = (rows: readonly Readonly<Message>[]) => {
+const latestSubstantiveToolSeq = (rows: readonly Readonly<Message>[], strict: boolean) => {
   let max = 0;
   for (const row of rows) {
-    if (row.role === "tool" && row.name && !PLAN_META_TOOLS.has(row.name) && (row.seq || 0) > max) {
+    if ((strict ? isNewWork(row) : row.role === "tool" && row.name && !PLAN_META_TOOLS.has(row.name)) && (row.seq || 0) > max) {
       max = row.seq || 0;
     }
   }
   return max;
 };
 /** Latest turn seq of a successful non-meta external-check tool call (same-batch calls resolve to their assistant seq so arming in the same turn never self-certifies). */
-const latestExternalCheckToolSeq = (rows: readonly Readonly<Message>[]) => {
+const latestExternalCheckToolSeq = (rows: readonly Readonly<Message>[], strict: boolean) => {
   const byCallId = assistantSeqMapForRows(rows);
   let max = 0;
   for (const row of rows) {
-    if (row.role !== "tool" || row.error || !row.name || GATE_NON_CHECK_TOOLS.has(row.name)) continue;
-    const eff = (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
+    if (strict ? !isNewWork(row) : row.role !== "tool" || row.error || !row.name || GATE_NON_CHECK_TOOLS.has(row.name)) continue;
+    const eff = row.phaseWork?.phase.seq ?? (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
     if (eff > max) max = eff;
   }
   return max;
@@ -1266,13 +1269,14 @@ const latestExternalCheckToolSeq = (rows: readonly Readonly<Message>[]) => {
 const latestSubstantiveToolSeqAfterPhase = (
   rows: readonly Readonly<Message>[],
   phase: { seq: number; callId?: string },
+  strict: boolean,
 ) => {
   const byCallId = assistantSeqMapForRows(rows);
   let max = 0;
   for (const row of rows) {
-    if (row.role !== "tool" || row.error || !row.name || PLAN_META_TOOLS.has(row.name)) continue;
-    if (phase.callId && row.callId === phase.callId) continue;
-    const eff = (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
+    if (strict ? !isNewWork(row) : row.role !== "tool" || row.error || !row.name || PLAN_META_TOOLS.has(row.name)) continue;
+    if (phase.callId && (row.phaseWork?.phase.callId || row.callId) === phase.callId) continue;
+    const eff = row.phaseWork?.phase.seq ?? (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
     if (eff > max) max = eff;
   }
   return max;
@@ -1281,6 +1285,7 @@ function findPhaseAuditContradictions(
   review: readonly Obj[] | undefined,
   phaseAudit: TaskPhaseAudit | undefined,
   sessionRows: readonly Readonly<Message>[],
+  strict: boolean,
 ): Array<{ phaseSession: string; requirement: string; reason: string }> {
   if (!review?.length || !phaseAudit?.anomalies.length) return [];
   const byDescriptor = new Map(phaseAudit.anomalies.map((a) => [a.descriptor.trim(), a]));
@@ -1290,7 +1295,7 @@ function findPhaseAuditContradictions(
     const req = item.requirement.trim();
     const anomaly = byDescriptor.get(req);
     if (!anomaly) continue;
-    if (latestSubstantiveToolSeqAfterPhase(sessionRows, anomaly) <= anomaly.seq) {
+    if (latestSubstantiveToolSeqAfterPhase(sessionRows, anomaly, strict) <= anomaly.seq) {
       out.push({
         phaseSession: anomaly.phaseSession,
         requirement: req,
@@ -1346,6 +1351,60 @@ type OutlineDraft = {
   files?: { name: string; data: Buffer }[]; preview?: CollectedPreview; caveats?: string[];
   review: Obj[]; missing: string[];
 };
+
+// Use the same validation before a paid review and at commit, using the current scope each time.
+function resolveOutlineReview(raw: unknown, draft: OutlineDraft | undefined, references: string[]): {
+  review?: Obj[]; outlineError?: string; unchecked: string[];
+} {
+  if (raw === undefined && !draft) return { unchecked: references };
+  const invalid = (outlineError: string) => ({ outlineError, unchecked: [] });
+  if (!Array.isArray(raw) || !raw.length || raw.length + (draft?.review.length || 0) > 100)
+    return invalid("outlineReview 须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。");
+  const stepRefs = draft?.missing ?? references;
+  const review = [...(draft?.review || [])];
+  for (const [idx, item] of raw.entries()) {
+    if (!item || typeof item !== "object") return invalid(`outlineReview 第 ${idx + 1} 项格式无效；须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。`);
+    if (item.changedStep === undefined) {
+      review.push(item);
+      continue;
+    }
+    const { changedStep, ...fields } = item;
+    if (fields.requirement !== undefined) return invalid(`outlineReview 第 ${idx + 1} 项同时填了 changedStep 和 requirement：changedStep 不能和 requirement 同时填写，直接保留 changedStep 序号并省略 requirement 即可。`);
+    if (!Number.isSafeInteger(changedStep) || changedStep < 1 || changedStep > stepRefs.length)
+      return invalid(stepRefs.length ? `outlineReview 第 ${idx + 1} 项的 changedStep=${JSON.stringify(changedStep)} 越界：changedStep 须为本次 changedSteps 中从 1 开始的有效序号（当前范围 1–${stepRefs.length}），不能和 requirement 同时填写。`
+        : `outlineReview 第 ${idx + 1} 项使用了 changedStep=${JSON.stringify(changedStep)}，但当前无待复核 changedSteps（有效序号范围为空）；请改填 requirement 原文或省略 outlineReview。`);
+    review.push({ ...fields, requirement: stepRefs[changedStep - 1] });
+  }
+  let size = 0;
+  const checked = new Set<string>();
+  for (const [idx, item] of review.entries()) {
+    if (typeof item.requirement !== "string" || !item.requirement.trim() || item.requirement.length > 500)
+      return invalid(`outlineReview 第 ${idx + 1} 项缺少 requirement 或 changedStep（两者须二选一填写，requirement 1–500 字，不可都省略也不可同填）。`);
+    if (!["met", "not_applicable", "unmet"].includes(item.status))
+      return invalid(`outlineReview 第 ${idx + 1} 项的 status 无效（须为 met / not_applicable / unmet）。`);
+    if (typeof item.evidence !== "string" || !item.evidence.trim() || item.evidence.length > 2000)
+      return invalid(`outlineReview 第 ${idx + 1} 项的 evidence 须为 1–2000 字非空字符串。`);
+    size += item.requirement.length + item.evidence.length;
+    checked.add(item.requirement.trim());
+  }
+  if (size > 32000) return invalid("outlineReview exceeds 32000 characters");
+  if (draft && review.slice(draft.review.length).some(item => !draft.missing.includes(item.requirement.trim())))
+    return invalid("复核补交仅允许填写上次返回的 changedSteps；如需修改已列项，请完整提交。");
+  return { review, unchecked: references.filter(ref => !checked.has(ref)) };
+}
+
+function unmetRequirements(task: Task, review: Obj[] | undefined, rows: readonly Readonly<Message>[], strict: boolean) {
+  if (!review?.length) return [];
+  const guard = task.lastUnmetGuard;
+  const prior = Array.isArray(task.lastUnmet) && task.lastUnmet.length && guard &&
+    guard.revision === (task.revision || 0) && latestSubstantiveToolSeq(rows, strict) <= (guard.toolSeq || 0)
+    ? new Set(task.lastUnmet.map((step: Obj) => typeof step?.content === "string" ? step.content.trim() : ""))
+    : undefined;
+  return review.flatMap((item, i) => item.status === "unmet" ||
+    (item.status === "not_applicable" && prior?.has(item.requirement.trim()))
+    ? [{ index: i + 1, content: item.requirement }] : []);
+}
+
 /** Model-authored reply text in a task session that complete() may cite as the deliverable body. */
 /** task_progress tellUser: key milestones only; at most 12 times per task (no time gap). */
 const TELL_USER_MAX = 12;
@@ -2924,15 +2983,21 @@ export class Employee {
     t.checkpoint ||= "恢复原任务：检查错误与外部状态，诊断、最小修复并验证；不重复发送/提交，不扩大授权。";
     return "recovering";
   }
-  /** Simple fresh tasks (no plan, no prior revision/recovery in this cycle) may deliver directly with real evidence. */
-  private planOptional(t: Task) {
-    return !t.plan?.length && !t.baselinePlan?.length && !t.outlineReviewRequired && (t.revision || 0) === (t.cycleBaselineRevision || 0) && !t.recovery?.attempts && !t.hadRecovery;
+  // A reviewed task can keep working without inventing a plan after a supplement or recovery.
+  // Once a plan exists, including gates or cancelled steps, its normal settlement rules apply.
+  private planOptional(t: Task, reviewed = false) {
+    if (t.plan?.length || t.baselinePlan?.length || t.outlineReviewRequired) return false;
+    return reviewed || ((t.revision || 0) === (t.cycleBaselineRevision || 0) && !t.recovery?.attempts && !t.hadRecovery);
+  }
+  private planReady(t: Task, review?: DeliveryReview) {
+    return this.planOptional(t, !!review) ||
+      (!!t.plan?.length && !planUnresolved(t.plan).length && (t.planRevision || 0) === (t.revision || 0));
   }
   /** Soft nudge instead of recover: model wrote a delivery-looking reply but forgot task_complete. */
-  private canSettleNudge(t: Task, result: string) {
+  private canSettleNudge(t: Task, result: string, reviewed = false) {
     if ((t.settleNudges || 0) >= 2) return false;
     if ([...String(result || "")].length < 80) return false;
-    if (!t.plan?.length) return this.planOptional(t);
+    if (!t.plan?.length) return this.planOptional(t, reviewed);
     return !planUnresolved(t.plan).length;
   }
   /** The employee record with its tasks and runs (rows, see employee-rows.ts). Pass runs:false for a tasks-only probe that must not be saved. */
@@ -4268,7 +4333,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { artifactSourceIds?: string[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
+    execOpts?: { artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -4363,6 +4428,7 @@ export class Employee {
       preview?: PreviewRef;
     };
     let stagedComplete: StagedComplete | undefined;
+    let checkedDelivery: { scope: string; basis: string; refs: string[] } | undefined;
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
     let preGitAudit: GitAuditEvidence | undefined;
@@ -4392,67 +4458,21 @@ export class Employee {
             const files = draft ? draft.files : (stepFiles.length ? stepFiles : undefined);
             const collectedPreview = draft ? draft.preview : preview;
             const caveatsCheck = validateCaveatsArg(draft ? draft.caveats : a.caveats);
-            const pending = planUnresolved(current.plan);
             const sessionRows = preSessionRows;
             const stepOutputs = (current.stepOutputs || []).filter((output: Obj) => output.session === current.workSession);
             const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
-            const planOk = this.planOptional(current) || (!!current.plan?.length && !pending.length && (current.planRevision || 0) === (current.revision || 0));
+            const planOk = this.planReady(current, execOpts?.deliveryReview);
             const length = typeof summary === "string" ? [...summary].length : 0;
             const summaryValid = summary === undefined || (typeof summary === "string" && !!summary.trim() && length <= 400);
             const cited = evidence && planOk
               ? resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
               : { error: "skip", texts: [] as string[], refs: [] as number[] };
-            const stepRefs = draft ? draft.missing : references;
-            let outlineValid = true;
-            let additions: Obj[] = [];
-            if (a.outlineReview !== undefined) {
-              if (!Array.isArray(a.outlineReview) || !a.outlineReview.length || a.outlineReview.length > 100) outlineValid = false;
-              else {
-                for (const item of a.outlineReview) {
-                  if (item && item.changedStep !== undefined) {
-                    const { changedStep, ...fields } = item;
-                    if (fields.requirement !== undefined || !Number.isSafeInteger(changedStep) || changedStep < 1 || changedStep > stepRefs.length) {
-                      outlineValid = false;
-                      break;
-                    }
-                    additions.push({ ...fields, requirement: stepRefs[changedStep - 1] });
-                  } else additions.push(item);
-                }
-              }
-            }
-            const review = draft ? [...draft.review, ...additions] : (a.outlineReview !== undefined ? additions : undefined);
-            if (outlineValid && review !== undefined) {
-              const validItems = Array.isArray(review) && review.length > 0 && review.length <= 100 && review.every((item: Obj) =>
-                item && item.changedStep === undefined && typeof item.requirement === "string" && item.requirement.trim() && item.requirement.length <= 500 &&
-                ["met", "not_applicable", "unmet"].includes(item.status) &&
-                typeof item.evidence === "string" && item.evidence.trim() && item.evidence.length <= 2000);
-              if (!validItems || review.reduce((size: number, item: Obj) => size + item.requirement.length + item.evidence.length, 0) > 32000 ||
-                (draft && !additions.every((item) => draft.missing.includes(item.requirement.trim())))) {
-                outlineValid = false;
-              }
-            }
+            const { review, outlineError, unchecked } = resolveOutlineReview(a.outlineReview, draft, references);
             const needsReview = (current.outlineReviewRequired || unfinished.length > 0 || prePhaseDescriptors.length > 0) && !review;
-            const unchecked = outlineValid
-              ? references.filter((reference) => !(review || []).some((item: Obj) => typeof item?.requirement === "string" && item.requirement.trim() === reference))
-              : [];
-            const currentToolSeq = latestSubstantiveToolSeq(sessionRows);
-            const priorUnmetSet =
-              Array.isArray(current.lastUnmet) && current.lastUnmet.length > 0 &&
-              current.lastUnmetGuard &&
-              current.lastUnmetGuard.revision === (current.revision || 0) &&
-              currentToolSeq <= (current.lastUnmetGuard.toolSeq || 0)
-                ? new Set(current.lastUnmet.map((step: Obj) => (typeof step?.content === "string" ? step.content.trim() : "")).filter(Boolean))
-                : undefined;
-            const unmet = outlineValid ? (review || []).flatMap((item: Obj, index: number) => {
-              const req = typeof item?.requirement === "string" ? item.requirement.trim() : "";
-              if (item?.status === "unmet" || (item?.status === "not_applicable" && priorUnmetSet?.has(req))) {
-                return [{ index: index + 1, content: item.requirement }];
-              }
-              return [];
-            }) : [];
+            const unmet = unmetRequirements(current, review, sessionRows, !!execOpts?.deliveryReview);
             const accepted = unmet.length > 0 && matchesApprovedPartial(current, unmet);
-            const phaseContradictions = outlineValid ? findPhaseAuditContradictions(review, prePhaseAudit, sessionRows) : [];
-            const gitContradictions = outlineValid ? findGitOutlineContradictions(review, preGitAudit) : [];
+            const phaseContradictions = findPhaseAuditContradictions(review, prePhaseAudit, sessionRows, !!execOpts?.deliveryReview);
+            const gitContradictions = findGitOutlineContradictions(review, preGitAudit);
             const gitUnapproved = unapprovedGitSteps(preGitAudit);
             const gitAccepted = !gitUnapproved.length || matchesApprovedPartial(current, gitUnapproved);
             const readyToStage = Boolean(
@@ -4461,7 +4481,7 @@ export class Employee {
               summaryValid &&
               caveatsCheck.ok &&
               !cited.error &&
-              outlineValid &&
+              !outlineError &&
               !needsReview &&
               !unchecked.length &&
               !phaseContradictions.length &&
@@ -4473,6 +4493,26 @@ export class Employee {
               const archive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
               const summaryRaw = summary?.trim() || "";
               const deliverableRaw = cited.texts.join("\n\n");
+              // Only review a valid, deliverable proposal. No provider I/O or staged files inside the commit transaction.
+              if (execOpts?.deliveryReview) {
+                const verdict = await execOpts.deliveryReview.check(current, sessionRows, {
+                  summary: summaryRaw, evidence, body: deliverableRaw, caveats: caveatsCheck.caveats,
+                  files: (files || []).map(file => ({
+                    name: file.name, size: file.data.length, sha256: createHash("sha256").update(file.data).digest("hex"),
+                  })),
+                  waived: accepted ? unmet.map(item => item.content) : [],
+                  waivedStages: accepted ? prePhaseAudit.anomalies
+                    .filter(p => unmet.some(item => item.content.trim() === p.descriptor)).map(p => p.phaseSession) : [],
+                });
+                if (!verdict.passed || !("basis" in verdict)) {
+                  const unavailable = "unavailable" in verdict && verdict.unavailable;
+                  return { value: { ok: false, code: unavailable ? "delivery_review_unavailable" : "delivery_evidence_missing",
+                    missing: verdict.missing, next: unavailable
+                      ? "尚未交付，保留现有结果稍后重试复核。不要重放已完成的操作。"
+                      : "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
+                }
+                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs };
+              }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
                 [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
               );
@@ -4635,7 +4675,7 @@ export class Employee {
               ? (await this.store.sharedMessages(t.workSession)).rows
               : ([] as readonly Readonly<Message>[]);
             const currentLastSeq = gateSessionRows.at(-1)?.seq || 0;
-            const currentCheckSeq = latestExternalCheckToolSeq(gateSessionRows);
+            const currentCheckSeq = latestExternalCheckToolSeq(gateSessionRows, !!execOpts?.deliveryReview);
             const prevGateMap: Record<number, GateProgressEntry> =
               t.gateProgress && typeof t.gateProgress === "object" ? t.gateProgress : {};
             const usedPrevSteps = new Set<number>();
@@ -5307,7 +5347,7 @@ export class Employee {
               const settleHint = pending.length
                 ? "若用户已要求按现有结果收尾/交付，用task_progress将不再需要的步骤标为cancelled（并在evidence/summary写明未覆盖项）后再task_complete；不要把未验证步骤假标completed。"
                 : "不要仅为通过校验把步骤标completed，也不要原样重试。";
-              const planOk = this.planOptional(t) || (!!t.plan?.length && !pending.length && (t.planRevision || 0) === (t.revision || 0));
+              const planOk = this.planReady(t, execOpts?.deliveryReview);
               assert(
                 evidence && planOk,
                 `task_complete requires a settled plan for the latest requirements and result evidence. 尚未交付：evidence=${evidence ? "非空" : "空"}，plan=${t.plan?.length || 0}步，未验证步骤=${pending.join("、") || "无"}，planRevision=${t.planRevision || 0}，revision=${t.revision || 0}。请在evidence补齐实际结果与验证证据；未完成步骤继续执行，真实验证后再用task_progress提交对应最新要求的完整plan。${settleHint}${bodySavedHint}`,
@@ -5329,69 +5369,20 @@ export class Employee {
                   },
                 };
               }
-              const stepRefs = draft ? draft.missing : references;
-              let outlineError = "";
-              let additions: Obj[] = [];
-              if (a.outlineReview !== undefined) {
-                if (!Array.isArray(a.outlineReview) || !a.outlineReview.length || a.outlineReview.length > 100) {
-                  outlineError = "outlineReview 须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。";
-                } else {
-                  const expanded: Obj[] = [];
-                  for (const [idx, item] of a.outlineReview.entries()) {
-                    if (item && item.changedStep !== undefined) {
-                      const { changedStep, ...fields } = item;
-                      if (fields.requirement !== undefined) {
-                        outlineError = `outlineReview 第 ${idx + 1} 项同时填了 changedStep 和 requirement：changedStep 不能和 requirement 同时填写，直接保留 changedStep 序号并省略 requirement 即可。`;
-                        break;
-                      }
-                      if (!Number.isSafeInteger(changedStep) || changedStep < 1 || changedStep > stepRefs.length) {
-                        outlineError = stepRefs.length
-                          ? `outlineReview 第 ${idx + 1} 项的 changedStep=${JSON.stringify(changedStep)} 越界：changedStep 须为本次 changedSteps 中从 1 开始的有效序号（当前范围 1–${stepRefs.length}），不能和 requirement 同时填写。`
-                          : `outlineReview 第 ${idx + 1} 项使用了 changedStep=${JSON.stringify(changedStep)}，但当前无待复核 changedSteps（有效序号范围为空）；请改填 requirement 原文或省略 outlineReview。`;
-                        break;
-                      }
-                      expanded.push({ ...fields, requirement: stepRefs[changedStep - 1] });
-                    } else {
-                      expanded.push(item);
-                    }
-                  }
-                  if (!outlineError) additions = expanded;
-                }
-              }
-              const review = draft ? [...draft.review, ...additions] : (a.outlineReview !== undefined ? additions : undefined);
-              if (!outlineError && review !== undefined) {
-                if (!Array.isArray(review) || review.length === 0 || review.length > 100) {
-                  outlineError = "outlineReview 须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。";
-                } else {
-                  for (const [idx, item] of review.entries()) {
-                    if (!item || typeof item !== "object" || item.changedStep !== undefined) {
-                      outlineError = `outlineReview 第 ${idx + 1} 项格式无效；须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。`;
-                      break;
-                    }
-                    if (typeof item.requirement !== "string" || !item.requirement.trim() || item.requirement.length > 500) {
-                      outlineError = `outlineReview 第 ${idx + 1} 项缺少 requirement 或 changedStep（两者须二选一填写，requirement 1–500 字，不可都省略也不可同填）。`;
-                      break;
-                    }
-                    if (!["met", "not_applicable", "unmet"].includes(item.status)) {
-                      outlineError = `outlineReview 第 ${idx + 1} 项的 status 无效（须为 met / not_applicable / unmet）。`;
-                      break;
-                    }
-                    if (typeof item.evidence !== "string" || !item.evidence.trim() || item.evidence.length > 2000) {
-                      outlineError = `outlineReview 第 ${idx + 1} 项的 evidence 须为 1–2000 字非空字符串。`;
-                      break;
-                    }
-                  }
-                }
-                if (!outlineError && review.reduce((size: number, item: Obj) => size + item.requirement.length + item.evidence.length, 0) > 32000)
-                  outlineError = "outlineReview exceeds 32000 characters";
-                else if (!outlineError && draft && !additions.every((item) => draft.missing.includes(item.requirement.trim())))
-                  outlineError = "复核补交仅允许填写上次返回的 changedSteps；如需修改已列项，请完整提交。";
-              }
+              const { review, outlineError, unchecked } = resolveOutlineReview(a.outlineReview, draft, references);
               // One refusal names every problem, so a single retry fixes summary, citation, caveats and outlineReview together.
               assert(!summaryError && !cited.error && !outlineError && !caveatsError,
                 [summaryError, cited.error && "尚未交付：" + cited.error, outlineError, caveatsError].filter(Boolean).join("\n另外：") + bodySavedHint);
               if (!cited.error) delete t.deliverableNeeded;
               if ((t.outlineReviewRequired || unfinished.length || phaseDescriptors.length) && !review) {
+                if (execOpts?.deliveryReview && !t.outlineReviewRequired && !unfinished.length && phaseDescriptors.length) {
+                  const missing = phaseAudit.anomalies.map(p => ({
+                    workId: sessionRows.findLast(row => row.role === "user" && row.phaseWork?.stage === p.phaseSession)?.phaseWork?.id,
+                    status: p.status, checks: p.unmetChecks, changedStep: references.indexOf(p.descriptor) + 1,
+                  }));
+                  return { ok: false, code: "delivery_evidence_missing", missing, changedSteps: references,
+                    next: "按 workId 用 send_message 让原专家只补缺口。受阻时先解决原因，确需部分交付再用 outlineReview 按 changedStep 标 unmet 请求确认。" + bodySavedHint };
+                }
                 return {
                   ok: false, code: "outline_review_required",
                   task: t.text,
@@ -5403,7 +5394,6 @@ export class Employee {
                     : "计划可重写、合并或删改，旧步骤只是线索而非必须照搬。对照原始任务、工作原则和用户最新变更，逐项核对要求与实际回执后用 outlineReview 交付；changedSteps 每条也须在 requirement 原样列出（或用 changedStep 序号）并说明完成或不适用的依据。未完成应继续、按授权澄清或等待，确需部分交付才标 cancelled 并请求确认。") + bodySavedHint,
                 };
               }
-              const unchecked = references.filter((reference) => !(review || []).some((item: Obj) => item.requirement.trim() === reference));
               if (unchecked.length) {
                 // A draft lives only in this run; no rejected delivery is saved or published as a result.
                 const token = run && review ? id("r") : undefined;
@@ -5417,7 +5407,7 @@ export class Employee {
                 };
               }
               if (run) delete run.outlineDraft;
-              const phaseContradictions = findPhaseAuditContradictions(review, phaseAudit, sessionRows);
+              const phaseContradictions = findPhaseAuditContradictions(review, phaseAudit, sessionRows, !!execOpts?.deliveryReview);
               if (phaseContradictions.length) {
                 return {
                   ok: false,
@@ -5427,25 +5417,11 @@ export class Employee {
                   next: `宿主阶段审计检测到矛盾（${phaseContradictions[0].reason}），禁止在未执行后续实质性续做/验证工具调用前将其标为 met；请先通过 resumePhase 续做或运行验证工具补验，或诚实标为 unmet（走部分交付确认）/ not_applicable。` + bodySavedHint,
                 };
               }
-              const currentToolSeq = latestSubstantiveToolSeq(sessionRows);
-              const priorUnmetSet =
-                Array.isArray(t.lastUnmet) && t.lastUnmet.length > 0 &&
-                t.lastUnmetGuard &&
-                t.lastUnmetGuard.revision === (t.revision || 0) &&
-                currentToolSeq <= (t.lastUnmetGuard.toolSeq || 0)
-                  ? new Set(t.lastUnmet.map((step: Obj) => (typeof step?.content === "string" ? step.content.trim() : "")).filter(Boolean))
-                  : undefined;
-              const unmet = (review || []).flatMap((item: Obj, index: number) => {
-                const req = typeof item.requirement === "string" ? item.requirement.trim() : "";
-                if (item.status === "unmet" || (item.status === "not_applicable" && priorUnmetSet?.has(req))) {
-                  return [{ index: index + 1, content: item.requirement }];
-                }
-                return [];
-              });
+              const unmet = unmetRequirements(t, review, sessionRows, !!execOpts?.deliveryReview);
               const accepted = unmet.length > 0 && matchesApprovedPartial(t, unmet);
               if (unmet.length && !unfinished.length && !phaseDescriptors.length && !accepted) {
                 t.lastUnmet = unmet;
-                t.lastUnmetGuard = { revision: t.revision || 0, toolSeq: currentToolSeq };
+                t.lastUnmetGuard = { revision: t.revision || 0, toolSeq: latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview) };
                 return { ok: false, code: "outline_unmet", unmet, next: "大纲要求尚未完成；先按授权继续、澄清或等待。确需请求部分交付时将对应步骤标为 cancelled。" };
               }
               if (unmet.length && !accepted) {
@@ -5494,6 +5470,13 @@ export class Employee {
                   next: "检测到未经批准的高危 Git 操作，已交由用户确认，任务尚未交付；结束本轮等待批准。",
                 };
               }
+              if (execOpts?.deliveryReview) {
+                execOpts.deliveryReview.assertActive();
+                assert(checkedDelivery && checkedDelivery.scope === scope() && stagedComplete &&
+                  stagedComplete.summaryRaw === (summary?.trim() || "") && stagedComplete.evidenceRaw === evidence &&
+                  stagedComplete.deliverableRaw === cited.texts.join("\n\n"),
+                  "任务或交付内容已变化，请根据最新要求重新核验。");
+              }
               const hadOutlineRewrite = Boolean(t.outlineReviewRequired || t.outlineReview?.length || review?.length);
               const hadApprovedPartial = Boolean(t.approvedPartial);
               if (hadApprovedPartial) t.hadApprovedPartial = true;
@@ -5502,7 +5485,7 @@ export class Employee {
                   (item: Obj) => typeof item?.requirement === "string" && item.requirement.trim() === anomaly.descriptor.trim(),
                 );
                 if (!reviewed || reviewed.status !== "met") return true;
-                return latestSubstantiveToolSeqAfterPhase(sessionRows, anomaly) <= anomaly.seq;
+                return latestSubstantiveToolSeqAfterPhase(sessionRows, anomaly, !!execOpts?.deliveryReview) <= anomaly.seq;
               });
               const hasUnmetReview = Boolean((review || []).some((item: Obj) => item?.status === "unmet"));
               const deliveryQuality: "full" | "partial" =
@@ -5704,6 +5687,7 @@ export class Employee {
               return {
                 ok: true,
                 deliveryQuality,
+                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs } } : {}),
                 ...(caveats?.length ? { caveats } : {}),
                 ...(previewRef ? { previewUrl: previewRef.url } : {}),
                 next: deliveryQuality === "partial"
@@ -5834,7 +5818,7 @@ export class Employee {
                   // 1. Session-gated zero-work guard (preserves direct employee.execute unit tests with no session)
                   if (t.workSession) {
                     const sessionRows = (await this.store.sharedMessages(t.workSession)).rows;
-                    if (sessionRows.some((m) => m.role === "user") && latestSubstantiveToolSeq(sessionRows) === 0) {
+                    if (sessionRows.some((m) => m.role === "user") && latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview) === 0) {
                       return {
                         ok: false,
                         code: "recurring_wait_no_external_work",
@@ -6118,16 +6102,18 @@ export class Employee {
     let capturedAt: number | undefined;
     for (const sessionId of sessions) {
       const rows = await this.store.messages(sessionId).catch(() => [] as Message[]);
-      const lastUserIdx = rows.findLastIndex((m) => m.role === "user" && m.runtime !== "dynamic");
+      const lastUserIdx = rows.findLastIndex((m) => m.role === "user" && !m.phaseWork && m.runtime !== "dynamic");
       const recent = lastUserIdx >= 0 ? rows.slice(lastUserIdx + 1) : rows;
       for (const m of recent) {
-        if (m.role !== "tool") continue;
+        const asyncPhase = m.role === "user" && m.phaseWork ? m.agentPhase?.name : undefined;
+        if (m.role !== "tool" && !asyncPhase) continue;
         let parsed: Obj | undefined;
         try {
-          const raw = JSON.parse(String(m.text || ""));
+          const text = m.text || "";
+          const raw = JSON.parse(asyncPhase ? text.slice(text.indexOf("\n") + 1) : text);
           if (raw && typeof raw === "object") parsed = raw;
         } catch {}
-        if ((m.name === "browser_agent" || m.name === "ui_polish_agent") && parsed?.evidence && typeof parsed.evidence === "object") {
+        if (((asyncPhase || m.name) === "browser_agent" || (asyncPhase || m.name) === "ui_polish_agent") && parsed?.evidence && typeof parsed.evidence === "object") {
           const ev = parsed.evidence as Obj;
           if (Array.isArray(ev.tabs) && ev.tabs.length) {
             const lastTab = ev.tabs.at(-1) as Obj;
@@ -6585,6 +6571,13 @@ export class Employee {
           stoppedIds.length = 0;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
+            if (Object.hasOwn(a, "useNewScheduler")) {
+              assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeAdmin(s.ownerId),
+                "只有管理员可以为自己的热心市民切换调度器");
+              assert(typeof a.useNewScheduler === "boolean", "调度器设置须为布尔值");
+              if (a.useNewScheduler) s.useNewScheduler = true;
+              else delete s.useNewScheduler;
+            }
             const wasSleeping = Boolean(s.sleeping);
             const hasSleeping = "sleeping" in a;
             const hasSleepSchedule = "sleepSchedule" in a;
@@ -9032,13 +9025,17 @@ export class Employee {
       localContended: resLocalContended,
     };
   }
+  private async activeAdmin(ownerId: string) {
+    return !!ownerId && !!(await this.store.one(
+      "SELECT 1 AS ok FROM web_users WHERE id=? AND role='admin' AND disabled=0", ownerId));
+  }
   async run(job: Task) {
     let session = "",
       result = "",
       lastReply: Message | undefined,
       suspension: void | TaskSuspension = undefined,
       error: any;
-    let startedRun = false;
+    let startedRun = false, reviewsDelivery = false, adminRevoked = false;
     let stopMonitor = () => {};
     try {
       const initial = await this.profile(),
@@ -9060,12 +9057,14 @@ export class Employee {
       let scene = computer ? "computer" : "lightweight";
       const notes: string[] = [];
       let lostSession = "";
+      let asyncCoordinator = false;
       session = computer ? planned.computerSession : planned.workSession;
       if (session) {
         try {
           const stored = await this.store.session(session);
           assert(stored.taskId === planned.id && (!stored.employeeId || stored.employeeId === this.employeeId), "Execution session belongs to another task or employee");
           stored.employeeId = this.employeeId;
+          asyncCoordinator = !!stored.asyncCoordinator;
           if (computer && planned.execution?.localAgent && !stored.localAgent) {
             Object.assign(stored, planned.execution, { cwd: planned.cwd });
             notes.push("电脑会话已恢复到任务绑定的客户端；历史网页结果来自服务端，不得复用旧标签/ref。先用 browser_tabs/browser_view 核对本机现场，不重放已提交的操作。");
@@ -9083,8 +9082,16 @@ export class Employee {
           session = "";
         }
       }
+      // Never migrate a pinned conversation (and its cached tools) into a different permission scope.
+      if (session && asyncCoordinator && (cfgOwnerId !== initial.ownerId || !await this.activeAdmin(initial.ownerId))) {
+        adminRevoked = true;
+        return;
+      }
       if (!session) {
-        const model = requireSceneModel(cfg as Config, scene);
+        const enable = initial.useNewScheduler === true && !lostSession && !computer && !planned.schedule &&
+          !planned.scheduleTemplateId && !planned.spawnedFromScheduleTemplateId && !externalCoding(cfg as Config) &&
+          cfgOwnerId === initial.ownerId && await this.activeAdmin(initial.ownerId);
+        const model = requireSceneModel(cfg as Config, enable && cfg.scenes?.scheduler_main?.length ? "scheduler_main" : scene);
         const created = await this.store.newSession({
           title: initial.name + " · " + (planned.scheduleTemplateId && planned.runSeq ? `#${planned.runSeq} ` : "") + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
           cwd: planned.cwd,
@@ -9092,6 +9099,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          ...(enable ? { asyncCoordinator: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
@@ -9101,6 +9109,7 @@ export class Employee {
           ...(computer ? { relayComputer: true } : {}),
         });
         session = created.id;
+        asyncCoordinator = !!created.asyncCoordinator;
         // Seed recurring child session's task_brief notes ONLY (never phases) from the template's rolling brief.
         if (!computer && planned.scheduleTemplateId) {
           const tplBrief = await loadTaskBrief(this.store, templateBriefKey(planned.scheduleTemplateId)).catch(() => undefined);
@@ -9393,13 +9402,19 @@ export class Employee {
         }
       }
       const handoff = computer && (input.handoff !== previous.handoff || input.handoffRevision !== previous.handoffRevision) ? `\n本次电脑交接：${input.handoff || task.text}` : "";
-      const recovery = task.recovery?.attempts ? `\n[通用恢复模式] ${JSON.stringify({ attempts: task.recovery.attempts, ...(task.recovery.kind ? { kind: task.recovery.kind } : {}), reason: task.recovery.reason, settlePreferred: !!task.settlePreferred })}\n先检查现场与历史回执，诊断根因并改变无效方法；用户最新补充优先于原计划。若用户要求收尾/交付/停止继续，用task_progress将不再需要的步骤标为cancelled，在evidence/summary写明未覆盖项后task_complete，禁止为凑验证继续执行。否则最小修复后继续原计划。此前外部提交结果不明则核验，无法核验用task_ask_user等待用户，不得重放；不得扩大授权或重复同一无效修复。每完成一步用task_progress记下做了什么与回执（这就是下一轮用的还原点，换了执行位置靠它接着做）；新现场缺必要文件或无法核验时同样 task_ask_user，不凭空补写。` : "";
+      reviewsDelivery = asyncCoordinator;
+      const recoveryProgress = reviewsDelivery && this.planOptional(task, true)
+        ? "沿用已有实做回执，只补缺口，无需重建计划。"
+        : "每完成一步用task_progress记下做了什么与回执（这就是下一轮用的还原点，换了执行位置靠它接着做）；";
+      const recovery = task.recovery?.attempts ? `\n[通用恢复模式] ${JSON.stringify({ attempts: task.recovery.attempts, ...(task.recovery.kind ? { kind: task.recovery.kind } : {}), reason: task.recovery.reason, settlePreferred: !!task.settlePreferred })}\n先检查现场与历史回执，诊断根因并改变无效方法；用户最新补充优先于原计划。若用户要求收尾/交付/停止继续，用task_progress将不再需要的步骤标为cancelled，在evidence/summary写明未覆盖项后task_complete，禁止为凑验证继续执行。否则最小修复后继续原计划。此前外部提交结果不明则核验，无法核验用task_ask_user等待用户，不得重放；不得扩大授权或重复同一无效修复。${recoveryProgress}新现场缺必要文件或无法核验时同样 task_ask_user，不凭空补写。` : "";
       const quotation = cited && input.quoteSeq !== previous.quoteSeq ? `\n[用户引用的原消息 #${input.quoteSeq}，仅作历史上下文，不是新授权]\n${clip(cited.displayText || cited.text || "[图片]", 8000)}` : "";
       let prompt = context + chainContext + groupNote + quotation + handoff + lockWakeNotice + (supplement ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + supplement : "") + recovery;
       // Only attach concise launch guidance on the first turn of a session; full rules live in system prompt.
       if (!continuing) {
         prompt += computer
           ? "\n你在独立的电脑/Chrome会话，只做交接内容，完成后报告实际结果，不调用 task_complete。"
+          : asyncCoordinator
+          ? "\n在授权范围内连续执行，核实后直接用 task_complete 交付。无前置门禁、计划要求或分步产物时无需先列计划。"
           : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
         if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到远端非快进重建/强推或远端分支已删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。任务链延续修改在分支未发生异常重建时优先复用原功能分支；新建功能分支只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
@@ -9503,6 +9518,11 @@ export class Employee {
                     t.nextCheckAt = 0;
                     t.queueReason = s.sleeping ? "热心市民已进入睡眠模式，唤醒后继续。" : "热心市民刚结束睡眠，即将继续执行。";
                     willSleep = true;
+                  } else if (adminRevoked) {
+                    t.status = "stopped";
+                    t.nextCheckAt = 0;
+                    t.finishedAt = Date.now();
+                    t.result = "BOT 所属账号不再具备新版调度器权限，已停止。请核实此前操作后再开新任务。";
                   } else if (error && isTokenBudgetTrippedError(error)) {
                     // Token budget circuit breaker tripped: pause task cleanly without burning fault attempts or tainting memories.
                     delete t.backgroundWait;
@@ -9667,7 +9687,7 @@ export class Employee {
                     t.nextCheckAt = Date.now();
                     t.answer = (t.answer ? t.answer + "\n" : "") +
                       `你在 #${body.seq} 写出了正文（${bodyLength(body)}字），已原样保存，但本轮未调用 task_complete。不要重写或重贴该正文。若它就是本任务交付物：先用 task_progress 按真实情况更新计划（已真实完成的步骤标 completed），再单独调用 task_complete(deliverableRefs:[${body.seq}])；若仍有未完成的步骤，继续执行该步骤。`;
-                  } else if (!computer && this.canSettleNudge(t, result)) {
+                  } else if (!computer && this.canSettleNudge(t, result, reviewsDelivery)) {
                     // Same-cycle correct: re-queue immediately with a nudge instead of waiting on recover backoff.
                     t.settleNudges = (t.settleNudges || 0) + 1;
                     t.status = "queued";

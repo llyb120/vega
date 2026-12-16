@@ -1302,6 +1302,8 @@ export default defineEventHandler(async (event) => {
         check(false, 404, "Browser route not found");
       }
       if (path[2] === "control" && method === "POST") {
+        if (Object.hasOwn(a, "useNewScheduler"))
+          check(user.role === "admin" && profile.ownerId === user.id && a.action === "settings", 403, "仅管理员可设置自己 BOT 的调度器");
         if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
@@ -1341,10 +1343,11 @@ export default defineEventHandler(async (event) => {
         }
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
-        const { enabled, workStart, workEnd, ...visible } = state;
+        const { enabled, workStart, workEnd, useNewScheduler, ...visible } = state;
         const tasks = query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
         return {
           ...visible,
+          ...(canManage && user.role === "admin" ? { useNewScheduler: useNewScheduler === true } : {}),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),

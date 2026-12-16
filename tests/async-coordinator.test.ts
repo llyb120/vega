@@ -1,0 +1,123 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { AsyncCoordinator } from "../server/core/async-coordinator";
+import { Store, type Call, type Message, type Session } from "../server/core/store";
+
+function request(id: string, args: Record<string, any> = {}): Call {
+  return { id, name: "delegate", arguments: { task: "inspect", scene: "coding", scope: id, ...args } };
+}
+
+const parent: Session = {
+  id: "main", title: "Main", createdAt: 1, cwd: process.cwd(),
+  taskId: "task", phaseToolsFrozen: ["code_agent", "browser_agent"], asyncCoordinator: true,
+};
+const passthrough = (text: string) => text;
+const state = { steer: [] };
+const signal = new AbortController().signal;
+
+test("restart reconstructs an undelivered question once, never replays accepted operations", async () => {
+  const store = await Store.open(":memory:");
+  const root = await store.newSession({ ...parent });
+  const executions: string[] = [];
+  const make = () => new AsyncCoordinator(root, 2, 2, async c => {
+    executions.push(c.arguments.resumePhase);
+    return { outcome: { value: { status: "completed" } } };
+  }, assert.fail, passthrough);
+  try {
+    const first = make();
+    first.seq = 1;
+    const work = first.accept(request("front")).phaseWork!;
+    const lost = first.accept(request("back")).phaseWork!;
+    const done = first.accept(request("done")).phaseWork!;
+    for (const w of [work, lost, done]) {
+      await store.append(root.id, { role: "tool", phaseWork: w, name: "delegate", text: "accepted" });
+    }
+    const stage = await store.newSession({ phaseParent: root.id, stageSource: root.id,
+      phaseRole: "code_agent", phaseSeq: 1, phaseCallId: "front" });
+    await store.append(stage.id, { role: "tool", name: "ask_parent", text: "which branch?" });
+    const saved = await store.newSession({ phaseParent: root.id, stageSource: root.id,
+      phaseRole: "code_agent", phaseSeq: 1, phaseCallId: "done" });
+    await store.save("task_brief", root.id, { phases: [{ phaseSession: saved.id, role: "code_agent",
+      seq: 1, callId: "done", resultSummary: "committed before crash", status: "completed" }] });
+    const restarted = make();
+    await restarted.restore(store);
+    const events: Message[] = [];
+    await restarted.flush(store, row => events.push(row));
+    assert.equal(events.length, 3);
+    assert.match(events[0].text!, /which branch/);
+    assert.match(events[1].text!, /interrupted/);
+    assert.match(events[2].text!, /committed before crash/);
+    assert.deepEqual(executions, []);
+    const restored = make();
+    restored.seq = 9;
+    await restored.restore(store);
+    await restored.flush(store, () => assert.fail("duplicate event"));
+    assert.equal(restored.unanswered.length, 1);
+    assert.throws(() => restored.accept(request("untrusted", { resumePhase: "other" })));
+    assert.throws(() => restored.accept(request("chain", { then: { scene: "computer" } })));
+    assert.throws(() => restored.accept({ id: "bad", name: "send_message", arguments: { target: "unknown", message: "bad" } }));
+    const reply = { id: "ok", name: "send_message", arguments: {
+      target: work.id, message: "use feature branch", replyTo: restored.unanswered[0].questionId,
+    } };
+    restored.accept(reply);
+    assert.throws(() => restored.accept(reply));
+    restored.launch();
+    await restored.wait(state, signal);
+    await restored.flush(store, () => {});
+    assert.deepEqual(executions, [stage.id]);
+    assert.equal(restored.unanswered.length, 0);
+    await restored.close();
+  } finally { await store.close(); }
+});
+
+test("cancellation stops running jobs, drops late results and never starts queued writes", async () => {
+  const calls: string[] = [];
+  const notes: string[] = [];
+  let started!: () => void;
+  const start = new Promise<void>(resolve => { started = resolve; });
+  const coordinator = new AsyncCoordinator(parent, 3, 2, async (call, _phase, control, onStage) => {
+    calls.push(call.id);
+    onStage(call.id);
+    started();
+    await new Promise<void>(resolve => control.signal.addEventListener("abort", () => resolve(), { once: true }));
+    return { outcome: { value: { status: "completed" } } };
+  }, (id, message) => notes.push(id + message), passthrough);
+  coordinator.seq = 2;
+  const first = coordinator.accept(request("front", { continueWork: true }));
+  coordinator.accept(request("same-cwd"));
+  assert.equal(calls.length, 0, "no launch before receipt commit");
+  assert.equal(coordinator.launch(), false);
+  await start;
+  coordinator.accept({ id: "steer", name: "send_message", arguments: { target: first.phaseWork!.id, message: "use latest" } });
+  assert.match(notes[0], /^front.*\nuse latest$/);
+  await coordinator.close();
+  assert.deepEqual(calls, ["front"]);
+  assert.equal(coordinator.busy, false);
+});
+
+test("isolated browser and UI work overlap when allowed, then respect browser contention limits", async () => {
+  for (const slots of [1, 2]) {
+    const seen: boolean[] = [];
+    let active = 0, peak = 0;
+    const root: Session = { ...parent, phaseToolsFrozen: ["browser_agent", "ui_polish_agent"] };
+    const coordinator = new AsyncCoordinator(root, 4, 2, async (_call, _phase, _control, _stage, concurrent) => {
+      seen.push(concurrent);
+      peak = Math.max(peak, ++active);
+      if (active === 2) coordinator.throttleBrowser();
+      await new Promise(resolve => setImmediate(resolve));
+      active--;
+      return { outcome: { value: { status: "completed" } } };
+    }, assert.fail, passthrough, undefined, calls => {
+      assert.equal(calls.length, 3);
+      return slots;
+    });
+    coordinator.accept(request("web", { scene: "computer" }));
+    coordinator.accept(request("styles", { scene: "ui_polish" }));
+    coordinator.accept(request("other-tab", { scene: "computer" }));
+    coordinator.launch();
+    for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+    await coordinator.close();
+    assert.equal(peak, slots);
+    assert.deepEqual(seen, Array(3).fill(slots > 1));
+  }
+});
