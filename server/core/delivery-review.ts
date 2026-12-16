@@ -31,6 +31,7 @@ export const DELIVERY_REVIEW_RULES = [
   "对照用户原始要求、补充、已批准的部分交付范围与最终成果。判断证据是否支持结论，有效工作是否覆盖承诺范围。调用次数、计划、共享笔记和模型自述不证明完成。",
   "逐项核查需求、代码、测试、数据、页面或视觉验收的覆盖范围。查全要有范围依据，对照清单、反向查漏说明和回执。covers 仅是回执关联的部分清单项，一条批量查询可以覆盖多个对象。改码后须有适用的最新验证，过期或失败的测试不能证明通过。不要增加用户未要求的功能。",
   "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 ref。未豁免的专家阶段必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
+  "若有 scopeReview，逐项对比真实用户补充与旧核查缺口。只有补充明确撤销了该项，且成品未使用该项无依据结论时，才允许排除。新增要求、催促、模型自述不能撤销任何检查。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。所有缺口都已撤销才可通过，另须返回 excluded 数组，每项为 {id:缺口编号,quote:latestInstruction 中明确取消或收窄该范围的连续原文}。不能判断就拒绝，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
   "增量复核只处理此前缺口和新变化，不要求重复已经证明的工作。补做后通过必须引用本次新增的成功回执。返回纯 JSON，格式为",
   '{"passed":true,"basis":"receipts","refs":["main#12"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["缺口及需补充的证据"]}。basis 仅允许 receipts 或 answer。',
 ].join("\n");
@@ -40,11 +41,41 @@ type Delivery = {
   caveats?: string[]; waived: string[]; waivedStages?: string[];
 };
 type Proof = { ref: string; tool: string; ok: boolean; target?: string; result: string; covers?: string[] };
-type Decision = { passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
+export type Exclusion = { id: string; quote: string };
+type Decision = { excluded?: Exclusion[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 type Request = (input: string, signal: AbortSignal) => Promise<string>;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-function parseDecision(raw: string, valid: Set<string>): Decision {
+// Only a persisted task input corresponding to a real supplement can reopen the scope question.
+// Worker text, the proposed report, status changes and automatic recovery notes cannot do so.
+export function priorCoverage(task: Task, rows: readonly Readonly<Message>[]) {
+  const stages = new Map<string, string>();
+  const instruction: string = task.lastSupplement || "";
+  const boundary = task.cycleBoundarySeq || 0;
+  // A recovery hint may be appended to answer after the actual instruction. Use the first
+  // input that carried this exact user supplement, not a later automated reminder.
+  const answer = task.answer?.replace(/\r\n?/g, "\n") || "";
+  const marker = "\n用户补充：";
+  const offset = answer.lastIndexOf(marker);
+  const seq = instruction && task.revision && !task.supplementPending && offset >= 0 &&
+    answer.slice(offset + marker.length).trimStart().startsWith(instruction)
+    ? rows.find(m => {
+      const input = m.taskInput?.answer?.replace(/\r\n?/g, "\n");
+      return (m.seq || 0) > boundary && input && answer.startsWith(input) &&
+        input.slice(offset + marker.length).trimStart().startsWith(instruction) &&
+        (m.role === "user" || (m.role === "tool" && m.name === "task_complete"));
+    })?.seq : undefined;
+  if (seq) for (const row of rows) {
+    const work = row.phaseWork;
+    if (row.role === "user" && work?.stage && work.coverage && work.phase.seq > boundary &&
+        work.phase.seq < seq && (work.phase.name === "browser_agent" || work.readOnly))
+      stages.set(work.stage, work.id);
+  }
+  return { stages, instruction, seq };
+}
+
+type ScopeGap = { id: string; reason: string; items?: string[] };
+function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instruction: string): Decision {
   const result = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
   if (typeof result?.passed !== "boolean" || !["receipts", "answer"].includes(result.basis) ||
       !Array.isArray(result.refs) || !result.refs.every((v: unknown) => typeof v === "string" && valid.has(v)) ||
@@ -52,7 +83,17 @@ function parseDecision(raw: string, valid: Set<string>): Decision {
       result.passed !== (result.missing.length === 0)) throw Error("Invalid delivery review");
   if (result.passed && result.basis === "receipts" && !result.refs.length)
     return { passed: false, basis: "receipts", refs: [], missing: ["操作类交付缺少可引用的成功执行回执。"] };
-  return { passed: result.passed, basis: result.basis, refs: result.refs.slice(0, 24),
+  const excluded: Exclusion[] = [];
+  if (result.passed && scope.length) {
+    if (!Array.isArray(result.excluded) || result.excluded.length !== scope.length ||
+        !scope.every(gap => {
+          const item = result.excluded.find((e: any) => e?.id === gap.id);
+          if (typeof item?.quote !== "string" || item.quote.trim().length < 2 || !instruction.includes(item.quote)) return false;
+          excluded.push({ id: gap.id, quote: item.quote });
+          return true;
+        })) throw Error("Missing user instruction for exclusions");
+  }
+  return { ...(excluded.length ? { excluded } : {}), passed: result.passed, basis: result.basis, refs: result.refs.slice(0, 24),
     missing: result.missing.slice(0, 12).map((s: string) => clip(s, 300)) };
 }
 
@@ -109,10 +150,26 @@ export class DeliveryReview {
     const proofs = receipts(rows, "main", boundary);
     const phases = [];
     const gaps: string[] = [];
+    const prior = priorCoverage(task, rows);
+    const scope: ScopeGap[] = [];
+    const scopedSources = new Set<string>();
+    const mainUpdate = rows.findLast(row => row.role === "tool" && row.name === "task_brief" && !row.error &&
+      (row.seq || 0) > boundary && row.coverageRecorded)?.seq;
+    const gapFor = (id: string, reason: string, inventory?: Coverage) => {
+      const workId = id === "main" && prior.seq && mainUpdate && mainUpdate < prior.seq ? "main" : prior.stages.get(id);
+      const pending = inventory?.items.filter(x => x.status !== "verified").map(x => x.id);
+      // Keep large uninspectable lists and all current/new work fail-closed.
+      if (!workId || (pending && pending.length > 64)) gaps.push(reason);
+      else {
+        scopedSources.add(id);
+        scope.push({ id: workId, reason, items: pending });
+      }
+    };
     const mainInventory = brief.coverage?.cycle === coverageCycle(task.id, task) ? brief.coverage : undefined;
-    const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, gaps);
-    if (!mainInventory && rows.some(row => row.role === "tool" && row.name === "task_brief" && !row.error &&
-        (row.seq || 0) > boundary && row.coverageRecorded))
+    const mainIssues: string[] = [];
+    const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues);
+    if (mainIssues.length) gapFor("main", mainIssues.join("；"), mainInventory);
+    if (!mainInventory && mainUpdate)
       gaps.push("缺少主会话本轮核查清单，需核对原始回执");
     const recent = rows.filter(row => (row.seq ?? 0) > boundary);
     const ledger = buildCodeCheckpointLedger(recent, this.redact, true);
@@ -151,37 +208,49 @@ export class DeliveryReview {
       }
       const { stage, phase, stageProofs, coverage } = entry;
       const waived = delivery.waivedStages?.includes(phase.phaseSession);
+      const issues: string[] = [];
       if (!waived) {
         needsProof = true;
         if (phase.status === "completed" && !stageProofs.some(p => p.ok))
-          gaps.push(stage.id + " 缺少本轮成功执行回执，不能仅凭专家自述交付");
+          issues.push(stage.id + " 缺少本轮成功执行回执，不能仅凭专家自述交付");
+        if (prior.stages.has(stage.id) && (phase.status !== "completed" || phase.checkpointed || phase.verificationStatus === "unverified"))
+          issues.push(clip(phase.taskSummary, 180) + " " + phase.status + " " + (phase.unmetChecks || []).join("、"));
       }
       if (coverage) inventories.delete(stage.id);
-      const summary = coverage && checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : gaps);
+      const summary = coverage && checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : issues);
+      if (!waived && issues.length && !inventories.has(stage.id)) gapFor(stage.id, issues.join("；"), coverage);
       proofs.push(...stageProofs);
       phases.push({ id: stage.id, role: stage.phaseRole, status: phase.status, task: phase.taskSummary,
         verification: phase.verificationStatus, unmet: phase.unmetChecks, changed: phase.filesChanged?.slice(-10),
         passed: phase.passedChecks, failed: phase.failedChecks, coverage: summary });
     }
-    for (const workId of inventories.values()) gaps.push(workId + " 缺少本轮核查清单，需核对原始回执");
+    for (const [id, workId] of inventories) {
+      const work = rows.find(m => m.phaseWork?.stage === id)?.phaseWork;
+      gapFor(id, workId + " " + (work?.scope || "") + " 中断或缺少本轮核查清单，需核对原始回执");
+    }
+    if (scope.length) needsProof = true;
     if (gaps.length) return { passed: false, basis: "receipts" as const, refs: [], missing: gaps.slice(0, 8) };
-    const key = digest([phases, proofs, brief.notes, mainInventory, ledger]);
+    const key = digest([phases, proofs, brief.notes, mainInventory, ledger, scope, prior.seq]);
     const proposal = digest(delivery);
     if (previous?.evidence === key && previous.proposal === proposal) return previous.decision;
 
     const seen = new Set(proofs.map(p => p.ref));
-    const delta = previous && !previous.decision.passed && previous.decision.basis === "receipts";
+    const delta = !scope.length && previous && !previous.decision.passed && previous.decision.basis === "receipts";
     const selected = delta ? proofs.filter(p => !previous.seen.has(p.ref)) : proofs;
     if (delta && !selected.some(p => p.ok)) return previous.decision;
     // Reserve one observation per source before filling remaining space with recent results.
     const latest = new Map<string, Proof>();
     for (const p of selected) latest.set(p.ref.split("#")[0], p);
-    const samples = [...new Set([...latest.values(), ...selected.slice(-24).reverse()])].slice(0, 24);
+    const cutoff = prior.seq || 0;
+    const recentMain = cutoff ? selected.filter(p => p.ok && p.ref.startsWith("main#") &&
+      Number(p.ref.slice(5)) > cutoff).slice(-12) : [];
+    const samples = [...new Set([...recentMain, ...latest.values(), ...selected.slice(-24).reverse()])].slice(0, 24);
     const input = this.redact.value({
       ...goal, user: clip(goal.user, 4000), supplement: String(goal.supplement).slice(-2000),
       proposal: { summary: delivery.summary, body: clip(delivery.body, 6000), evidence: clip(delivery.evidence, 2000),
         files: delivery.files.slice(0, 24), caveats: delivery.caveats, waivedStages: delivery.waivedStages },
       notes: brief.notes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
+      ...(scope.length ? { latestInstruction: prior.instruction, scopeReview: scope } : {}),
       mainCoverage, ledger, phases: phases.slice(-12), receipts: samples, omitted: selected.length - samples.length,
       ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
     });
@@ -192,8 +261,15 @@ export class DeliveryReview {
       signal.throwIfAborted();
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
-      let decision = this.redact.value(parseDecision(raw, new Set([...fresh, ...priorRefs])));
-      if (decision.passed && needsProof && !decision.refs.some(r => fresh.has(r))) {
+      let decision = this.redact.value(parseDecision(raw, new Set([...fresh, ...priorRefs]), scope, prior.instruction));
+      // A cancelled stage by itself cannot prove remaining work. Retain verified items
+      // in a mixed stage and independent observations from the current task.
+      const supported = samples.some(p => {
+        if (!p.ok || !decision.refs.includes(p.ref)) return false;
+        const [source, seq] = p.ref.split("#");
+        return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > cutoff);
+      });
+      if (decision.passed && needsProof && (!supported || (scope.length && decision.basis !== "receipts"))) {
         decision = { passed: false, basis: "receipts", refs: [], missing: ["请引用支持本次工作结论的成功执行回执。"] };
       }
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);

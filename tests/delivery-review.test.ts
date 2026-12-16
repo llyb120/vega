@@ -216,3 +216,33 @@ test("an unrelated successful main read cannot substitute for the expert's work"
     assert.match(result.missing.join(""), /专家自述/);
   } finally { await store.close(); }
 });
+
+test("unrelated supplements, untrusted scope hints, missing references and new assignments cannot waive checks", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    const instruction = "只查订单，海外取消";
+    const answer = "\n用户补充：" + instruction;
+    Object.assign(task, { revision: 1, lastSupplement: instruction, answer });
+    const rows: Message[] = [
+      { role: "user", seq: 2, text: instruction, taskInput: { answer } },
+      { role: "user", seq: 3, phaseWork: { id: "w1", stage: "old", coverage: true, readOnly: false,
+        phase: { name: "browser_agent", seq: 1 } } },
+      { role: "tool", seq: 4, name: "read", text: "订单已验证" },
+    ];
+    const reply = (quote: string, id = "w1", refs = ["main#4"]) => JSON.stringify({
+      passed: true, basis: "receipts", refs, excluded: [{ id, quote }], missing: [],
+    });
+    for (const raw of [reply("撤销任务"), reply(instruction, "w9"), reply(instruction, "w1", []), verdict(["main#4"])])
+      assert(!(await reviewer(() => raw).check(task, rows, delivery)).passed);
+    const judge = reviewer(() => reply(instruction));
+    assert(!(await judge.check(task, rows.slice(1), delivery)).passed);
+    assert(!(await judge.check({ ...task, supplementPending: true }, rows, delivery)).passed);
+    const extra = "增加核查库存";
+    assert(!(await judge.check({ ...task, lastSupplement: extra, answer: "\n用户补充：" + extra },
+      [{ ...rows[0], taskInput: { answer: "\n用户补充：" + extra } }, ...rows.slice(1)], delivery)).passed);
+    assert((await judge.check(task, rows, delivery)).passed);
+    rows.push({ role: "user", seq: 6, phaseWork: { id: "w2", stage: "new", coverage: true, readOnly: false,
+      phase: { name: "browser_agent", seq: 5 } } });
+    assert(!(await judge.check(task, rows, delivery)).passed);
+  } finally { await store.close(); }
+});

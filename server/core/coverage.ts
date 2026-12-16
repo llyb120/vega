@@ -23,6 +23,8 @@ export type Coverage = {
 };
 export const COVERAGE_BATCH = 64;
 const MAX_ITEMS = 1024;
+export const REVIEW_LIMIT = 1200;
+export const EVIDENCE_LIMIT = 640;
 const SOURCES = new Set([
   "browser_view", "browser_act", "browser_eval", "browser_debug", "browser_download",
   "read", "polaris", "workspace_probe", "mcp", "bash", "bash_poll",
@@ -38,16 +40,28 @@ function field(raw: unknown, max: number, name: string) {
 // batch observation may legitimately cover many objects. No URL-count heuristic.
 function observationLookup(rows: readonly Message[], since: number, extended: boolean) {
   const success = new Map<Message, boolean>();
+  const eligible = (m: Message) => {
+    if (m.role !== "tool" || (m.seq ?? 0) <= since || (!SOURCES.has(m.name || "") && !(extended && WORK_SOURCES.has(m.name || "")))) return false;
+    if (extended && (m.skillReplayHash || (m.name === "ui_spec_check" && /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")))) return false;
+    if (!success.has(m)) success.set(m, isSuccessfulObservation(m, extended));
+    return success.get(m);
+  };
   return (quote: string) => {
-    const escaped = JSON.stringify(quote).slice(1, -1);
-    return rows.findLast(m => {
-      if (m.role !== "tool" || (m.seq ?? 0) <= since || (!SOURCES.has(m.name || "") && !(extended && WORK_SOURCES.has(m.name || "")))) return false;
-      if (extended && (m.skillReplayHash || (m.name === "ui_spec_check" && /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")))) return false;
-      if (!m.text?.includes(quote) && !(escaped !== quote && m.text?.includes(escaped)) &&
-          !m.images?.some(image => image.url === quote)) return false;
-      if (!success.has(m)) success.set(m, isSuccessfulObservation(m, extended));
-      return success.get(m);
-    })?.seq;
+    // Use a verbatim anchor only. Never keep surrounding commentary as if the tool returned it.
+    const anchors = [quote];
+    if (extended) {
+      for (const hit of quote.matchAll(/「([^「」]{8,240})」|“([^“”]{8,240})”|"([^"]{8,240})"|(?:^|\s)(\/api\/files\/[^\s，；）)」"']+)/gu)) {
+        const literal = hit[1] || hit[2] || hit[3] || hit[4];
+        if (literal.trim()) anchors.push(literal);
+        if (anchors.length === 8) break;
+      }
+    }
+    for (const anchor of anchors) {
+      const escaped = JSON.stringify(anchor).slice(1, -1);
+      const row = rows.findLast(m => (m.text?.includes(anchor) ||
+        (escaped !== anchor && m.text?.includes(escaped)) || m.images?.some(image => image.url === anchor)) && eligible(m));
+      if (row?.seq) return { seq: row.seq, evidence: anchor };
+    }
   };
 }
 
@@ -59,7 +73,7 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
   const items = new Map(current.items.map(i => [i.id, i]));
   const source = observationLookup(rows, current.since, extended);
   const seen = new Set<string>();
-  let changed = false;
+  let changed = false, unmatched = false;
   for (const item of batch) {
     const id = field(item?.id, 120, "id");
     assert(!seen.has(id), `同一批次重复 id ${id}`);
@@ -68,16 +82,32 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     if (old && item.status == null) continue;
     const status = item.status ?? "pending";
     assert(status === "pending" || status === "verified" || status === "blocked", "coverage.status 无效");
-    const evidence = status === "pending" ? undefined : field(item.evidence, 240, "evidence");
+    let evidence = status === "pending" ? undefined : field(
+      extended && typeof item.evidence === "string" ? item.evidence.replace(/[\r\n\t]+/g, " ") : item.evidence,
+      extended ? EVIDENCE_LIMIT : 240, "evidence");
     if (old?.status === status && old?.evidence === evidence && (!extended || status !== "verified")) continue;
-    const seq = status === "verified" ? source(evidence!) : undefined;
+    const anchor = status === "verified" ? source(evidence!) : undefined;
+    const seq = anchor?.seq;
+    if (anchor) evidence = anchor.evidence;
+    if (extended && batch.length > 1 && status === "verified" && !seq) {
+      // Keep the other receipts in the batch. Unsupported claims can never close the phase.
+      unmatched = true;
+      if (old?.status !== "pending") {
+        items.set(id, { id, status: "pending" });
+        changed = true;
+      }
+      continue;
+    }
     assert(status !== "verified" || seq, `${id} 缺少本阶段成功工具回执中的原文；请引用短原文或截图 URL，无法确认则保留 pending`);
     if (old?.seq === seq && old?.status === status && old?.evidence === evidence) continue;
     items.set(id, { id, status, ...(evidence && { evidence }), ...(seq && { seq }) });
     changed = true;
   }
   assert(items.size <= MAX_ITEMS, `清单最多 ${MAX_ITEMS} 个对象，请按模块合并检查范围，勿截断后宣称查全`);
-  const review = delta.review != null ? field(delta.review, 300, "review") : changed ? undefined : current.review;
+  const raw = extended && typeof delta.review === "string" ? delta.review.replace(/\s+/g, " ") : delta.review;
+  let review = raw != null ? field(raw, extended ? REVIEW_LIMIT : 300, "review") : changed ? undefined : current.review;
+  // An early review cannot attest to work that has not happened. Keep the inventory, not the claim.
+  if (extended && (unmatched || !delta.result) && [...items.values()].some(i => i.status === "pending")) review = undefined;
   if (review) assert(items.size && ![...items.values()].some(i => i.status === "pending"),
     "请先处理待查项，再提交反向查漏依据");
   if (!changed && review === current.review) return current;

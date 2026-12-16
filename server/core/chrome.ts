@@ -34,6 +34,8 @@ export type TabHooks = {
   closed?: (tag: string) => Promise<void>;
   /** When true, this owner holds exclusive runtime ownership of tabs it opens/uses until releaseTabs(owner). */
   exclusive?: boolean;
+  /** New scheduler's private browser coverage sessions only. Never change user browser defaults. */
+  inventory?: boolean;
 };
 async function recordOpened(hooks: TabHooks | undefined, tag: string) {
   if (!hooks || !tag) return;
@@ -2308,9 +2310,13 @@ export class Chrome {
       }
 
       if (toolName === "browser_tabs") {
-        const action = args.action || "list";
+        // First navigation by an isolated expert must not target another expert's active tab.
+        const initialNavigation = hooks?.inventory && hooks.exclusive && args.action === "goto" &&
+          args.url && !args.tab && !this.activeTabs.has(owner) &&
+          ![...this.observations.keys()].some(key => key.startsWith(owner + ":"));
+        const action = initialNavigation ? "open" : args.action || "list";
         const withView = args.view !== false;
-        const viewOpts = { screenshot: withView };
+        const viewOpts = { screenshot: withView && (!hooks?.inventory || args.view === true) };
         if (action === "list") {
           const res = await this.bridge.request("tabs", { incognito: args.incognito }, signal);
           this.recordKnownTabs(res.tabs);
@@ -2337,6 +2343,16 @@ export class Chrome {
           const url = args.url ? httpURL(args.url).href : undefined;
           const headless = Boolean((this.bridge as any)?.privateInstance) || process.env.VEGA_BROWSER_MODE === "isolated";
           const runOpen = async () => {
+            // Same-owner tabs are deliberately ineligible for idle eviction. Bound opens instead
+            // of closing a live form, pinned page or human-controlled tab behind the user's back.
+            if (headless && hooks?.inventory && hooks.exclusive) {
+              const owned = [...this.tabOwners].filter(([, holder]) => holder === owner).map(([tag]) => tag);
+              if (owned.length >= Math.min(2, this.maxHeadlessTabs) ||
+                  (owned.length && this.tabOwners.size >= this.maxHeadlessTabs)) {
+                return { status: "not_executed", reason: "tab_budget", tabs: owned.map(tag => ({ tag })),
+                  next: "临时标签已达到上限。核对并复用已取证的标签 browser_tabs(action=goto,tab=...,url=...)，或关闭自己不再需要的临时页后再打开。" };
+              }
+            }
             // Only allocate a dedicated headless window when another session already holds a tab or
             // when an exclusive session is opening its first tab; additional tabs in the same session
             // share its window so background tabs can throttle instead of stacking 1920x1200 active windows.
@@ -2502,7 +2518,7 @@ export class Chrome {
 
           const allWait = mappedSteps.length > 0 && mappedSteps.every((s) => s.op === "wait");
           const skipView = args.view === false || (allWait && args.screenshot === false);
-          const viewOpts = skipView ? undefined : { screenshot: args.screenshot !== false };
+          const viewOpts = skipView ? undefined : { screenshot: args.screenshot ?? !hooks?.inventory };
           const actPayload: Obj = viewOpts
             ? { tabTag: tag, steps: mappedSteps, viewOpts }
             : { tabTag: tag, steps: mappedSteps, view: false, skipView: true };

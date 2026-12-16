@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { evaluatePhaseVerification, buildPhaseExitSelfCheckNudge, checkCoverage } from "../server/core/agent-phase";
+import { extractFinalPhaseText, evaluatePhaseVerification, buildPhaseExitSelfCheckNudge, checkCoverage } from "../server/core/agent-phase";
 import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
@@ -429,5 +429,108 @@ test("general acceptance coverage can cite edits, test batches and UI checks onl
   assert.throws(() => mergeCoverage(empty(), delta, rows));
   assert.deepEqual(mergeCoverage(empty(), delta, rows, true).items.map(i => i.seq), [1, 2, 2, 3]);
   rows[2].text = JSON.stringify({ failed: 1, checked: "页面对比" });
-  assert.throws(() => mergeCoverage(empty(), delta, rows, true), /页面对比/);
+  const partial = mergeCoverage(empty(), delta, rows, true);
+  assert.deepEqual(partial.items.map(i => i.seq), [1, 2, 2, undefined]);
+  assert.deepEqual(buildCoverageSummary(partial).next, ["页面对比"]);
+  assert.equal(partial.review, undefined);
+});
+
+test("mixed citations retain only literal anchors and never turn a failed batch item into evidence", () => {
+  const rows: Message[] = [
+    { role: "tool", name: "browser_view", seq: 1, text: "版本号 2026-12-14", images: [{ mime: "image/png", url: "/api/files/one.png" }] },
+    { role: "tool", name: "browser_view", seq: 2, text: "不可验证的历史旧版本", error: true },
+  ];
+  const partial = mergeCoverage(empty(), { items: [
+    { id: "说明", status: "verified", evidence: "推断「版本号 2026-12-14」" },
+    { id: "截图", status: "verified", evidence: "截图 /api/files/one.png" },
+    { id: "旧版本", status: "verified", evidence: "据称「不可验证的历史旧版本」" },
+  ], review: "检查过", result: "试图结束" }, rows, true);
+  assert.equal(partial.review, undefined);
+  assert.deepEqual(partial.items.map(i => i.evidence), ["版本号 2026-12-14", "/api/files/one.png", undefined]);
+  assert.deepEqual(buildCoverageSummary(partial).next, ["旧版本"]);
+  const review = "对照导航反查".repeat(70);
+  const blocked = mergeCoverage(partial, { items: [{ id: "旧版本", status: "blocked", evidence: "超时" }], review }, rows, true);
+  assert.equal(blocked.review, review);
+  assert.deepEqual(checkCoverage(buildCoverageSummary(blocked)), ["coverage_blocked"]);
+  assert.throws(() => mergeCoverage(partial, { review }, rows), /300/);
+});
+
+test("final coverage may share a batch with independent cleanup, only successful acknowledgement closes", async t => {
+  const { engine, store } = await fixture(t);
+  const parent = await store.newSession({ scene: "lightweight", model: "p/light", asyncCoordinator: true });
+  const stage = await store.phaseStage(parent, "browser_agent", "computer", "p/vision", 1);
+  const config = await engine.config();
+  const tools = await Tools.create(engine, stage, config, new AbortController().signal, () => {});
+  tools.coverage = await openPhaseCoverage(store, stage, undefined, true, 0);
+  await store.append(stage.id, { role: "tool", name: "browser_view", text: "订单筛选" });
+  const model = await engine.catalog.resolve(config, "p/vision");
+  const calls = [
+    { id: "a", name: "task_brief", arguments: { op: "coverage", items: [checked("订单")], review: "核对导航", result: "报告" } },
+    { id: "b", name: "browser_tabs", arguments: { action: "close", tab: "T1" } },
+  ];
+  const offered = new Set(calls.map(c => c.name));
+  const order: number[] = [];
+  const outcomes = await engine.batch(tools, calls, model, offered, i => order.push(i));
+  assert.deepEqual(order, [1, 0], JSON.stringify(outcomes));
+  assert.equal(outcomes[0].value.coverageFinished, true);
+  const log: Message[] = [{ role: "assistant", calls }, ...calls.map((c, i) => ({
+    role: "tool" as const, name: c.name, callId: c.id, text: JSON.stringify(outcomes[i].value),
+  }))];
+  assert.equal(extractFinalPhaseText(log), "报告");
+  log[2].error = true;
+  assert.notEqual(extractFinalPhaseText(log), "报告");
+  (engine as any).chromeFor = async () => ({ execute: async () => { throw Error("close failed"); } });
+  const failed = await engine.batch(tools, calls, model, offered);
+  assert(failed[0].error && !failed[0].stop);
+});
+
+test("private coverage experts share one bridge and limit opens while allowing navigation and explicit screenshots", async t => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  const bridge = new ChromeBridge(true);
+  const chrome = new Chrome(store, bridge, "");
+  chrome.maxHeadlessTabs = 3;
+  const requests: any[] = [];
+  const tabs: any[] = [];
+  bridge.request = async (op: any, args: any) => {
+    requests.push({ op, ...args });
+    if (op === "open") tabs.push({ tag: "T" + (tabs.length + 1), url: args.url });
+    return { tabTag: args.tabTag ?? tabs.at(-1)?.tag, tabs: [...tabs] };
+  };
+  const run = (owner: string, args: object, inventory = true) => chrome.execute(owner, process.cwd(),
+    { operation: "browser_tabs", url: "https://test.example/", action: "open", ...args }, undefined, [],
+    { exclusive: true, inventory, opened: async () => {}, used: async () => {} });
+  await run("a", { action: "goto" });
+  assert.equal(requests[0].op, "open");
+  assert.equal(requests[0].viewOpts.screenshot, false);
+  await run("a", { view: true });
+  assert.equal(requests[1].viewOpts.screenshot, true);
+  assert.equal((await run("a", {})).reason, "tab_budget");
+  await run("b", {});
+  assert.equal((await run("b", {})).reason, "tab_budget");
+  assert.equal(requests.length, 3);
+  await run("a", { action: "goto", tab: "T1" });
+  assert.equal(requests[3].op, "goto");
+  assert.equal(requests[3].viewOpts.screenshot, false);
+  await run("b", { action: "goto", tab: "T3" }, false);
+  assert.equal(requests[4].viewOpts.screenshot, true);
+  assert(!requests.some(r => r.op === "close_tab"));
+});
+
+test("only opt-in isolated cloud coverage gets a second default slot and a single-tab limit wins", async t => {
+  const { engine } = await fixture(t);
+  const { availableParallelism } = await import("node:os");
+  const env = ["VEGA_MAX_HEADLESS_TABS", "VEGA_MAX_BROWSER_CONCURRENT"];
+  for (const key of env) {
+    const old = process.env[key];
+    delete process.env[key];
+    t.after(() => { if (old != null) process.env[key] = old; else delete process.env[key]; });
+  }
+  const session = { id: "main", taskId: "task", ownerId: "user", asyncCoordinator: true };
+  const check = { id: "inspect", name: "browser_agent", arguments: { coverage: true } };
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, check]), availableParallelism() > 1 ? 2 : 1);
+  assert.equal(engine.resolveMaxBrowserConcurrent({ ...session, asyncCoordinator: false }, 4, [check, check]), 1);
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, { ...check, name: "ui_polish_agent" }]), 1);
+  process.env.VEGA_MAX_HEADLESS_TABS = "1";
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, check]), 1);
 });

@@ -18,6 +18,8 @@ export const COORDINATOR_RULES = [
   "其他提示中的 code_agent、browser_agent、ui_polish_agent 分别对应上述场景，调用统一使用 delegate。",
   "含多项需求、文件、接口、测试用例、视图或验收条件时，用 task_brief(op=coverage) 维护检查项，按实做批量引用回执并反向查漏。可随新发现扩展，不按次数证明工作量。",
   "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家，独立范围并行。只读源码调研加 readOnly=true。",
+  "先分清主会话与各专家负责的范围，已委派的项目不再用 bash 重查，除非有具体疑点。独立命令可并行，依赖文件生成的命令必须用 _after。后台命令自动交回，不反复 bash_poll。",
+  "用户收窄范围后仅交付最新要求，保留已取证事实，停止被撤销的核查。不要重新唤醒无关专家补旧清单，直接提交现有正文给审计核实范围变化。",
   "专家维护一份核查清单。根据 evidence.coverage 的待查项和受阻原因决定下一步，用 send_message 在原会话只补缺口，禁止按页面拆任务或重复抄入计划。",
   "按目标连续执行，计划只在范围、门禁或进度有实质变化时更新。派单、发消息、维护账本均不算实做。交付说明引用实际结果，查全要能说明覆盖范围。",
   "先核验实际结果再决定后续操作。缺失、受阻、中断和未验证均不等于成功。禁止自动串联。详情按需读 phase_context。",
@@ -34,6 +36,9 @@ export type Work = {
   coverage: boolean;
   stage?: string;
   questionId?: string;
+  /** Export-only diagnostics, never interpolated into the expert event. */
+  queueMs?: number;
+  runMs?: number;
 };
 type Job = { work: Work; call: Call; more: boolean };
 type Result = { work: Work; outcome: Outcome };
@@ -64,6 +69,7 @@ export class AsyncCoordinator {
   private readonly pool: AbortableSlotQueue;
   private readonly code: AbortableSlotQueue;
   private readonly browser = new AbortableSlotQueue(1);
+  private isolated = false;
   private readonly writers = new Map<string, AbortableSlotQueue>();
   private readonly control = new AbortController();
   private wake?: () => void;
@@ -78,12 +84,18 @@ export class AsyncCoordinator {
     private redact: (text: string) => string,
     private advisors?: TaskAdvisors,
     private browserLimit: (calls: Call[]) => number = () => 1,
+    private browserAdmission?: (call: Call, signal: AbortSignal) => Promise<(() => void) | undefined>,
   ) {
     this.pool = new AbortableSlotQueue(concurrency);
     this.code = new AbortableSlotQueue(codeConcurrency);
   }
 
   get busy() { return !!(this.requests.length || this.advice.length || this.staged.size || this.running.size || this.ready.length || this.fatal); }
+  get assignments() {
+    return [...this.bindings.values()].filter(w => this.pending(w.id) || w.questionId)
+      .map(w => ({ workId: w.id, scope: w.scope, scene: w.phase.name,
+        status: w.questionId ? "awaiting_parent" : this.stages.has(w.id) ? "running" : "pending" }));
+  }
   get unanswered() { return [...this.bindings.values()].filter(w => w.questionId); }
   private pending(id: string) {
     return this.running.has(id) || this.ready.some(r => r.work.id === id) ||
@@ -156,7 +168,8 @@ export class AsyncCoordinator {
     if (reply) {
       const prior = this.bindings.get(checked(a.target, 128));
       assert(prior, "无效的工作编号");
-      assert(prior.questionId === a.replyTo, "问题编号已过期或缺失，请核对 questionId");
+      assert(prior.questionId === a.replyTo || (!prior.questionId && prior.stage && prior.stage === a.replyTo),
+        prior.questionId ? "请用最新问题编号 replyTo=" + prior.questionId : "普通续做只传 target 和 message，省略 replyTo");
       const stage = this.stages.get(prior.id);
       if (stage && this.running.has(prior.id)) {
         assert(!a.contextRefs, "运行中仅接受文本补充");
@@ -188,6 +201,8 @@ export class AsyncCoordinator {
     }
     const phase = { name: binding.phase.name, seq: this.seq, callId: call.id };
     const work = { ...binding, phase };
+    delete work.queueMs;
+    delete work.runMs;
     const args = { task, cwd: work.cwd, target: work.target, clientId: work.clientId, readOnly: work.readOnly,
       coverage: work.coverage, contextRefs: a.contextRefs, resumePhase: work.stage };
     this.bindings.set(work.id, { ...work, questionId: undefined });
@@ -209,9 +224,14 @@ export class AsyncCoordinator {
     this.waitForSteer = false;
     const browsers = [...this.staged.values()].filter(j => j.work.phase.name !== "code_agent").map(j => j.call);
     // Never start an isolated tab alongside an earlier non-isolated browser operation.
-    const parallelTabs = browsers.length > 1 && !this.browser.activeCount && !this.browser.queuedCount;
-    const limit = parallelTabs ? this.browserLimit(browsers) : 1;
-    if (browsers.length) this.browser.setLimit(limit);
+    const idle = !this.browser.activeCount && !this.browser.queuedCount;
+    const isolatedChecks = this.browserAdmission && browsers.every(c => c.name === "browser_agent" && c.arguments.coverage);
+    const mayShare = browsers.length && (idle ? browsers.length > 1 || isolatedChecks : this.isolated);
+    const limit = mayShare ? this.browserLimit(browsers) : 1;
+    if (browsers.length) {
+      this.isolated = limit > 1;
+      this.browser.setLimit(limit);
+    }
     const batch = { broken: false, concurrentBrowser: limit > 1 };
     for (const { work, call, more } of this.staged.values()) {
       if (planFailed) {
@@ -262,11 +282,12 @@ export class AsyncCoordinator {
       : call.arguments.scene !== "computer" && !call.arguments.readOnly;
   }
 
-  throttleBrowser() { this.browser.setLimit(1); }
+  throttleBrowser() { this.isolated = false; this.browser.setLimit(1); }
 
   private async execute(work: Work, call: Call, batch: { broken: boolean; concurrentBrowser: boolean }) {
+    const queued = Date.now();
     const code = work.phase.name === "code_agent";
-    const slots = [code ? this.code : this.browser, this.pool];
+    const slots = [code ? this.code : this.browser];
     if (work.phase.name !== "browser_agent" && !work.readOnly) {
       const cwd = work.cwd || this.session.cwd;
       const path = win32.isAbsolute(cwd) && !posix.isAbsolute(cwd) ? win32.resolve(cwd).toLowerCase() : posix.resolve(cwd);
@@ -274,17 +295,24 @@ export class AsyncCoordinator {
       slots.unshift(this.writers.get(path)!);
     }
     const held: AbortableSlotQueue[] = [];
+    let release: (() => void) | undefined;
     try {
       for (const slot of slots) { await slot.acquire(this.control.signal); held.push(slot); }
+      if (!code) release = await this.browserAdmission?.(call, this.control.signal);
+      await this.pool.acquire(this.control.signal);
+      held.push(this.pool);
       this.control.signal.throwIfAborted();
       if (!code && batch.broken) {
         this.finish(work, { value: { status: "blocked", result: "同批浏览器连续网络失败，已停止后续探测" } });
         return;
       }
+      const start = Date.now();
       const result = await this.run(call, work.phase, this.control, id => this.stages.set(work.id, id), !code && batch.concurrentBrowser);
       if (!code && result.circuitBroken && result.shareCircuitBreakAcrossBatch !== false) batch.broken = true;
-      if (!this.control.signal.aborted) this.finish(work, result.outcome, result.stageId);
+      if (!this.control.signal.aborted) this.finish({ ...work,
+        queueMs: start - queued, runMs: Date.now() - start }, result.outcome, result.stageId);
     } finally {
+      release?.();
       for (const slot of held.reverse()) slot.release();
     }
   }

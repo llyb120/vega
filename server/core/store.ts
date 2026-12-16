@@ -145,6 +145,8 @@ export type DynamicPromptRecord = {
 };
 export type EmptyKind = "silent_thinking" | "zero_output";
 export type MessageDiagnostics = {
+  modelElapsedMs?: number;
+  browserLoad?: import("./browser-capacity").BrowserSample;
   attempts: number;
   emptyRetries?: number;
   emptyKind?: EmptyKind;

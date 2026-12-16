@@ -7,7 +7,7 @@ import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPre
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { withoutStepOutputs } from "./chat-page";
-import { isNewWork, type DeliveryReview } from "./delivery-review";
+import { isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
@@ -1117,12 +1117,18 @@ const unfinishedText = (steps: { index: number; content: string }[]) =>
   steps.length ? `未完成步骤：\n${steps.map((step) => `${step.index}. ${step.content}`).join("\n")}\n` : "";
 const partialKey = (t: Task, steps: { index: number; content: string }[]) => JSON.stringify({ revision: t.revision || 0, steps });
 // Keep stored approvals readable; display order and indexes are not part of the approved scope.
-const matchesApprovedPartial = (t: Task, steps: { content: string }[]) => {
+const matchesApprovedPartial = (t: Task, steps: { content: string }[], allowSubset = false) => {
   if (typeof t.approvedPartial !== "string") return false;
   try {
     const approved = JSON.parse(t.approvedPartial);
-    const contents = (items: { content: string }[]) => JSON.stringify(items.map((item) => item.content).sort());
-    return approved.revision === (t.revision || 0) && contents(approved.steps) === contents(steps);
+    if (approved.revision !== (t.revision || 0) || !steps.length) return false;
+    const remaining = approved.steps.map((item: { content: string }) => item.content.trim());
+    for (const step of steps) {
+      const index = remaining.indexOf(step.content.trim());
+      if (index < 0) return false;
+      remaining.splice(index, 1);
+    }
+    return allowSubset || !remaining.length;
   } catch {
     return false;
   }
@@ -3062,7 +3068,35 @@ export class Employee {
       ...(page.nextBeforeSeq !== undefined ? { nextBeforeSeq: page.nextBeforeSeq } : {}),
     };
   }
-  /** O(1) single-task detail lookup (attaching `templateTitle` for recurring child runs). */
+  // Resolve only on the detail route, never copy a long draft into task lists, chat or prompts.
+  async partialReport(task: Task) {
+    const pending = (task.status === "approval" && task.partialDelivery) ||
+      (task.status === "waiting" && (task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
+    if (!pending || !task.workSession) return;
+    const session = await this.store.session(task.workSession).catch(() => undefined);
+    if (!session || session.taskId !== task.id || session.employeeId !== this.employeeId || session.phaseParent) return;
+    const { rows } = await this.store.sharedMessages(session.id);
+    const window = deliveryWindow(task);
+    const { candidates } = candidateList(rows, window.since, window.sinceSeq);
+    const outputs = (task.stepOutputs || []).filter((out: Obj) => out.session === session.id);
+    const last = rows.findLast(m => m.role === "assistant" && !m.error &&
+      (m.seq || 0) > window.sinceSeq && (!window.since || (m.at || 0) > window.since) &&
+      m.calls?.some(c => c.name === "task_complete"));
+    const args = last?.calls?.find(c => c.name === "task_complete")?.arguments;
+    const mentioned = task.waiting?.match(/正文\s*[#＃](\d+)/)?.[1];
+    const refs = task.status === "approval" ? task.partialReportRefs : args?.deliverableRefs ?? mentioned;
+    const options = { ...window, excludeAuto: outputs.map((out: Obj) => out.ref), stepOutputs: outputs };
+    let report = resolveDeliverable(rows, refs, options);
+    const eligible = new Set(candidates.filter(isAutoDeliverableCandidate).map(m => m.seq));
+    if (report.error || !report.refs.every(seq => eligible.has(seq)))
+      report = resolveDeliverable(rows, undefined, options);
+    if (!report.texts.length) return;
+    const text = await this.store.files.resolveTaskScreenshots({
+      taskId: task.id, employeeId: this.employeeId, ownerId: session.ownerId,
+    }, report.texts.join("\n\n"));
+    return { text, refs: report.refs };
+  }
+  /** Single-task detail lookup, with draft resolution only for a pending partial decision. */
   async taskDetail(taskId: string, opts?: { stepSummaries?: boolean }): Promise<Task | null> {
     const task = await this.findTask(taskId);
     if (!task) return null;
@@ -3070,7 +3104,9 @@ export class Employee {
       const template = await this.findTask(task.scheduleTemplateId);
       if (template) task.templateTitle = templateDisplayTitle(template);
     }
-    return opts?.stepSummaries ? (withoutStepOutputs(task) as Task) : task;
+    const report = await this.partialReport(task);
+    const detail = report ? { ...task, partialReport: report } : task;
+    return opts?.stepSummaries ? (withoutStepOutputs(detail) as Task) : detail;
   }
   /** Batch task status map scoped to this employee (used by chat delivery bubbles to avoid false "deleted" state). */
   async taskStatusMap(ids: string[]): Promise<Record<string, string>> {
@@ -4428,7 +4464,7 @@ export class Employee {
       preview?: PreviewRef;
     };
     let stagedComplete: StagedComplete | undefined;
-    let checkedDelivery: { scope: string; basis: string; refs: string[] } | undefined;
+    let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[] } | undefined;
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
     let preGitAudit: GitAuditEvidence | undefined;
@@ -4439,8 +4475,21 @@ export class Employee {
         const content = String(a.text || "").trim();
         const run = this.busy.get(current.id);
         const preSessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
-        preGitAudit = current.workSession ? await this.collectTaskGitAudit(current, preSessionRows) : undefined;
-        prePhaseAudit = current.workSession ? await this.collectTaskPhaseAudit(current) : { anomalies: [] };
+        [preGitAudit, prePhaseAudit] = await Promise.all([
+          current.workSession ? this.collectTaskGitAudit(current, preSessionRows) : undefined,
+          current.workSession ? this.collectTaskPhaseAudit(current) : { anomalies: [] },
+        ]);
+        const approvedStages: PhaseAuditAnomaly[] = [];
+        if (execOpts?.deliveryReview) {
+          for (const phase of prePhaseAudit.anomalies) {
+            if (matchesApprovedPartial(current, [{ content: phase.descriptor }], true)) approvedStages.push(phase);
+          }
+          // Defer older coverage anomalies to the independent reviewer instead of
+          // forcing the worker to resume checks the requester may have cancelled.
+          const prior = priorCoverage(current, preSessionRows);
+          prePhaseAudit.anomalies = prePhaseAudit.anomalies.filter(p =>
+            !prior.stages.has(p.phaseSession) && !approvedStages.includes(p));
+        }
         if (!current.supplementPending) {
           const { since, sinceSeq } = deliveryWindow(current);
           const prePhaseDescriptors = prePhaseAudit.anomalies.map((item) => item.descriptor);
@@ -4470,7 +4519,7 @@ export class Employee {
             const { review, outlineError, unchecked } = resolveOutlineReview(a.outlineReview, draft, references);
             const needsReview = (current.outlineReviewRequired || unfinished.length > 0 || prePhaseDescriptors.length > 0) && !review;
             const unmet = unmetRequirements(current, review, sessionRows, !!execOpts?.deliveryReview);
-            const accepted = unmet.length > 0 && matchesApprovedPartial(current, unmet);
+            const accepted = unmet.length > 0 && matchesApprovedPartial(current, unmet, true);
             const phaseContradictions = findPhaseAuditContradictions(review, prePhaseAudit, sessionRows, !!execOpts?.deliveryReview);
             const gitContradictions = findGitOutlineContradictions(review, preGitAudit);
             const gitUnapproved = unapprovedGitSteps(preGitAudit);
@@ -4500,9 +4549,8 @@ export class Employee {
                   files: (files || []).map(file => ({
                     name: file.name, size: file.data.length, sha256: createHash("sha256").update(file.data).digest("hex"),
                   })),
-                  waived: accepted ? unmet.map(item => item.content) : [],
-                  waivedStages: accepted ? prePhaseAudit.anomalies
-                    .filter(p => unmet.some(item => item.content.trim() === p.descriptor)).map(p => p.phaseSession) : [],
+                  waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted ? unmet.map(item => item.content) : [])])],
+                  waivedStages: approvedStages.map(p => p.phaseSession),
                 });
                 if (!verdict.passed || !("basis" in verdict)) {
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
@@ -4511,7 +4559,7 @@ export class Employee {
                       ? "尚未交付，保留现有结果稍后重试复核。不要重放已完成的操作。"
                       : "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
                 }
-                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs };
+                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded };
               }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
                 [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
@@ -5418,7 +5466,7 @@ export class Employee {
                 };
               }
               const unmet = unmetRequirements(t, review, sessionRows, !!execOpts?.deliveryReview);
-              const accepted = unmet.length > 0 && matchesApprovedPartial(t, unmet);
+              const accepted = unmet.length > 0 && matchesApprovedPartial(t, unmet, true);
               if (unmet.length && !unfinished.length && !phaseDescriptors.length && !accepted) {
                 t.lastUnmet = unmet;
                 t.lastUnmetGuard = { revision: t.revision || 0, toolSeq: latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview) };
@@ -5428,6 +5476,7 @@ export class Employee {
                 t.status = "approval";
                 t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？拒绝后继续原任务。\n当前成果：" + (summary?.trim() || clip(evidence, 400)) + "\n" + unfinishedText(unmet);
                 t.partialDelivery = partialKey(t, unmet);
+                t.partialReportRefs = cited.refs;
                 delete t.approvedPartial;
                 delete t.lastUnmet;
                 delete t.lastUnmetGuard;
@@ -5457,6 +5506,7 @@ export class Employee {
                   "\n" +
                   unfinishedText(gitUnapproved);
                 t.partialDelivery = partialKey(t, gitUnapproved);
+                t.partialReportRefs = cited.refs;
                 delete t.approvedPartial;
                 delete t.lastUnmet;
                 delete t.lastUnmetGuard;
@@ -5498,6 +5548,7 @@ export class Employee {
                   : "full";
               t.deliveryQuality = deliveryQuality;
               delete t.partialDelivery;
+              delete t.partialReportRefs;
               delete t.approvedPartial;
               delete t.lastUnmet;
               delete t.lastUnmetGuard;
@@ -5687,7 +5738,7 @@ export class Employee {
               return {
                 ok: true,
                 deliveryQuality,
-                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs } } : {}),
+                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs, ...(checkedDelivery.excluded && { excluded: checkedDelivery.excluded }) } } : {}),
                 ...(caveats?.length ? { caveats } : {}),
                 ...(previewRef ? { previewUrl: previewRef.url } : {}),
                 next: deliveryQuality === "partial"
@@ -5738,16 +5789,31 @@ export class Employee {
                 if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
               const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
                 const resolvedText = await this.store.files.resolveTaskScreenshots(archive, content);
-                this.clearRecovery(t);
-                delete t.waitStreak;
-                delete t.deliverableNeeded;
-                t.status = "waiting";
                 const assist = await this.buildWaitingAssist(t, a.assist, resolvedText, now, s.ownerId);
+                // Persist the host's exact descriptors in the displayed waiver, including the
+                // current status/checks. A model-provided paraphrase cannot waive a new gap.
+                if (assist?.options?.some(opt => opt.partialDelivery) && t.workSession) {
+                  const { anomalies } = await this.collectTaskPhaseAudit(t);
+                  for (const opt of assist.options) if (opt.partialDelivery && opt.waiveSteps) {
+                    opt.waiveSteps = opt.waiveSteps.map(step => {
+                      const phase = anomalies.find(p => step.startsWith("[阶段审计 · " + p.role + " " + p.phaseSession + "]"));
+                      return phase?.descriptor ?? step;
+                    });
+                  }
+                }
                 const waived = [
                   ...new Set(
                     assist?.options?.flatMap((opt) => (opt.partialDelivery && opt.waiveSteps?.length ? opt.waiveSteps : [])) || [],
                   ),
                 ];
+                if (waived.length && matchesApprovedPartial(t, waived.map(content => ({ content })), true)) {
+                  return { ok: false, code: "partial_already_approved", waived,
+                    next: "用户已接受这些缺口。请引用已保存的正文直接提交 task_complete，明确未覆盖项，不再询问或重启已放弃的核查。" };
+                }
+                this.clearRecovery(t);
+                delete t.waitStreak;
+                delete t.deliverableNeeded;
+                t.status = "waiting";
                 let waitingText = resolvedText;
                 if (waived.some((step) => !resolvedText.includes(step))) {
                   const numbered = waived.map((step, i) => {
@@ -6709,6 +6775,7 @@ export class Employee {
             const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
             const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
             if (!duplicate) {
+              delete target.approvedPartial;
               target.answer = (target.answer || "") + "\n用户补充：" + rawText;
               target.supplementPending = true;
               target.revision = (target.revision || 0) + 1;
@@ -7063,13 +7130,22 @@ export class Employee {
               delete t.lastUnmet;
               delete t.lastUnmetGuard;
               if (chosePartial) {
-                if (approvedSteps.length) t.approvedPartial = partialKey(t, approvedSteps);
+                if (approvedSteps.length) {
+                  t.approvedPartial = partialKey(t, approvedSteps);
+                  if (t.plan?.length && (t.planRevision || 0) === t.revision - 1) t.planRevision = t.revision;
+                }
                 t.settlePreferred = true;
               } else {
                 t.settlePreferred = false;
               }
-              t.answer = `你问：${t.waiting}\n${owner.name || "用户"}答：${clip(a.text, 8000)}`;
-              t.lastSupplement = undefined;
+              const response = `你问：${t.waiting}\n${owner.name || "用户"}答：${clip(a.text, 8000)}`;
+              if (t.approvedPartial) {
+                t.answer = (t.answer ? t.answer + "\n" : "") + response +
+                  "\n用户已接受展示的部分交付范围。保留未覆盖说明并提交现有正文，不要重复询问。";
+              } else {
+                t.answer = response;
+                t.lastSupplement = undefined;
+              }
               t.waiting = "";
               delete t.waitingAssist;
               delete t.waitStreak;
@@ -7086,8 +7162,10 @@ export class Employee {
               delete t.lastUnmet;
               delete t.lastUnmetGuard;
               if (a.approved === true) {
-                const isPlainUserApproval = !t.partialDelivery && !t.pendingActionApproval;
+                const acceptingPartial = !!t.partialDelivery;
+                const isPlainUserApproval = !acceptingPartial && !t.pendingActionApproval;
                 if (t.partialDelivery) t.approvedPartial = t.partialDelivery;
+                delete t.partialReportRefs;
                 delete t.partialDelivery;
                 if (isPlainUserApproval && t.gateProgress) {
                   const confirmedAt = Date.now();
@@ -7123,8 +7201,12 @@ export class Employee {
                   }
                   delete t.pendingActionApproval;
                 }
-                t.answer = "用户仅批准以下操作：" + t.approval;
-                t.lastSupplement = undefined;
+                if (acceptingPartial) {
+                  t.answer = (t.answer ? t.answer + "\n" : "") + "用户已接受以下部分交付，请直接提交并保留限制说明，不要重复询问。\n" + t.approval;
+                } else {
+                  t.answer = "用户仅批准以下操作：" + t.approval;
+                  t.lastSupplement = undefined;
+                }
                 t.approval = "";
                 t.status = "queued";
                 t.nextCheckAt = 0;
@@ -9686,7 +9768,9 @@ export class Employee {
                     t.status = "queued";
                     t.nextCheckAt = Date.now();
                     t.answer = (t.answer ? t.answer + "\n" : "") +
-                      `你在 #${body.seq} 写出了正文（${bodyLength(body)}字），已原样保存，但本轮未调用 task_complete。不要重写或重贴该正文。若它就是本任务交付物：先用 task_progress 按真实情况更新计划（已真实完成的步骤标 completed），再单独调用 task_complete(deliverableRefs:[${body.seq}])；若仍有未完成的步骤，继续执行该步骤。`;
+                      (reviewsDelivery && this.planOptional(t, true)
+                        ? `你在 #${body.seq} 的正文已保存。已完成最新要求时直接单独调用 task_complete(deliverableRefs:[${body.seq}])，说明真实依据和用户变更。不要新建计划、重写正文或重启已撤销的核查。`
+                        : `你在 #${body.seq} 写出了正文（${bodyLength(body)}字），已原样保存，但本轮未调用 task_complete。不要重写或重贴该正文。若它就是本任务交付物：先用 task_progress 按真实情况更新计划（已真实完成的步骤标 completed），再单独调用 task_complete(deliverableRefs:[${body.seq}])；若仍有未完成的步骤，继续执行该步骤。`);
                   } else if (!computer && this.canSettleNudge(t, result, reviewsDelivery)) {
                     // Same-cycle correct: re-queue immediately with a nudge instead of waiting on recover backoff.
                     t.settleNudges = (t.settleNudges || 0) + 1;
