@@ -1357,6 +1357,7 @@ function getEmployeeScroll(key) {
                 :avatar="avatar"
                 :self-tint="selfTint"
                 :employee-id="employeeId"
+                :report-api="readonly ? undefined : api"
                 :task-status="taskStatus"
                 :tasks="tasks"
                 :task-by-id="effectiveTaskById"

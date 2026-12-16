@@ -262,7 +262,10 @@ test("private employee chat and task-detail endpoints project artifacts only whe
   const chat = await employee.chat(account.principal.user.id);
   const created = await employee.execute("", { action: "add", kind: "todo", text: "生成报告" });
   const body = "PRIVATE_STEP_RESULT_" + "detail".repeat(1000), output = { step: 1, label: "方案", text: body };
-  await employee.update((state) => { employee.task(state, created.value.id).stepOutputs = [output]; });
+  await employee.update((state) => {
+    state.sleeping = true;
+    Object.assign(employee.task(state, created.value.id), { status: "done", result: "最终结论", stepOutputs: [output] });
+  });
   await seeded.append(chat.id, { role: "assistant", text: "已生成", stepOutput: output, tasks: [{ id: created.value.id, title: "生成报告", status: "queued" }] });
   await engine.close(); await seeded.close();
   const reserve = createServer(); await new Promise<void>((resolve) => reserve.listen(0, "127.0.0.1", resolve));
@@ -289,6 +292,30 @@ test("private employee chat and task-detail endpoints project artifacts only whe
     assert(!JSON.stringify(page).includes(body));
     const original = await get(`/employees/${employee.employeeId}/chat?before=${card.seq + 1}&limit=1`);
     assert.equal(original.messages[0].stepOutput.text, body);
+    const { csrfToken } = await login.json() as { csrfToken: string };
+    const id = created.value.id, path = `/employees/${employee.employeeId}`;
+    const annotate = async (mode: string, version: number) => {
+      const response = await fetch(base + "/api" + path + "/control", {
+        method: "POST", headers: { "Content-Type": "application/json", Origin: base, Cookie: cookie, "X-CSRF-Token": csrfToken },
+        body: JSON.stringify({ id, action: "annotate", review: { target: -1, mode, version, notes: [{ start: 2, quote: "结论", comment: "补充依据" }] } }),
+      });
+      assert(response.ok, await response.clone().text());
+      return response.json() as Promise<any>;
+    };
+    const saved = await annotate("save", 0);
+    assert.equal(saved.id, undefined);
+    assert.equal(saved.quoteTask, undefined);
+    const list = await get(path + "?stepSummaries=1");
+    assert.equal(list.tasks.length, 1);
+    assert.equal(list.tasks[0].artifactReviews, undefined);
+    assert.equal(list.tasks[0].artifactVersion, "1");
+    const detail = await get(path + "/tasks/" + id);
+    assert.equal(detail.artifactReviews[0].notes[0].comment, "补充依据");
+    assert.equal(detail.result, "最终结论");
+    const followUp = await annotate("follow_up", 1);
+    assert.equal(followUp.parentId, id);
+    assert.equal(followUp.edgeKind, "follow_up");
+    assert.equal((await get(path + "/tasks/" + followUp.id)).chainId, (await get(path + "/tasks/" + id)).chainId);
   } finally {
     if (child.exitCode === null) { child.kill(); await new Promise<void>((resolve) => child.once("exit", () => resolve())); }
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

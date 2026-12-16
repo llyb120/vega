@@ -297,7 +297,8 @@ test("artifact export components expose HTML preview button wired to synchronous
     const source = await readFile(file, "utf8");
     assert.match(source, /import\s*\{[^}]*\bpreviewHtml\b[^}]*\}\s*from\s*["']\.\/html-preview\.js["']/, `${file} should statically import previewHtml so first mobile tap preserves user gesture`);
     assert.match(source, /canPreviewHtml/, `${file} should guard preview button with canPreviewHtml`);
-    assert.match(source, /@click="runPreview"[^>]*>.*HTML 预览/, `${file} should render an HTML preview button`);
+    const label = file.endsWith("TaskDetail.vue") ? "报告预览" : "HTML 预览";
+    assert.match(source, new RegExp(`title="在新窗口打开 HTML 预览"[^>]*@click="runPreview"[^>]*>.*${label}`), `${file} should render an HTML preview button`);
   }
   const msgSource = await readFile("web/src/MessageText.vue", "utf8");
   assert.match(msgSource, /openImageFromEvent/, "MessageText should open lightbox on image click");

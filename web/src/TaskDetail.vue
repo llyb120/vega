@@ -721,7 +721,7 @@ async function runScheduleAction(action) {
       @credential-submitted="emit('credential-submitted', $event)"
     ><MessageText :text="task.waiting" :archive-base="archiveBase" /></TaskAssistCard>
 
-    <section v-if="task.result || artifacts.count" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">
+    <section v-if="task.result || artifacts.count || (task.status === 'done' && (canExport || delivery.lead))" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">
       <div class="result-head">
         <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
         <div ref="exportWrap" class="result-export">
@@ -832,7 +832,7 @@ async function runScheduleAction(action) {
       </div>
     </section>
     <p v-if="isChildRun && task.silent && task.status === 'done' && !task.result && !task.deliverableFiles?.length && !task.preview" class="detail-note silent-run-note"><Icon name="eye-off" :size="14" />本次定时巡检未发现需要汇报的变更（静默结束）。可点击下方「执行记录」核查具体检查步骤。</p>
-    <p v-else-if="!isTemplate && !(isChildRun && task.status === 'deferred') && !task.result && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
+    <p v-else-if="!isTemplate && !(isChildRun && task.status === 'deferred') && !task.result && !canExport && !delivery.lead && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
 
     <footer class="detail-foot">
       <button v-if="task.workSession" type="button" @click="emit('inspect', task.workSession)"><Icon name="code" :size="15" />{{ isTemplate ? '历史执行记录' : '执行记录' }}</button>

@@ -73,7 +73,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
         const groupHost = document.querySelector('#group-app');
         const api = async () => ({ ...groupProps.members[0].tasks[0], canControl: false });
         const onSelect = ({ employeeId, taskId }) => { groupProps.focus = { member: employeeId, task: taskId }; };
-        createApp({ render: () => h(GroupWork, { ...groupProps, groupId: 'test-group', api, onSelect }) }).use(vaporInteropPlugin).mount(groupHost);
+        createApp({ render: () => h(GroupWork, { ...groupProps, mapKind: 'list', groupId: 'test-group', api, onSelect }) }).use(vaporInteropPlugin).mount(groupHost);
         groupHost.querySelector('.task-row').click();
         await nextTick(); await nextTick();
         groupProps.members = [{ id: 'other', name: '同事', mine: false, tasks: [{ ...groupTask, stepOutputs: [{ step: 1, label: '设计用例', text: '**新增步骤产物**' }] }] }];
@@ -103,13 +103,13 @@ test("task Markdown and archived images render inside desktop and narrow detail 
         let exported;
         URL.createObjectURL = (blob) => { exported = blob; return 'blob:fixture'; };
         HTMLAnchorElement.prototype.click = function () {};
-        chatHost.querySelector('.step-output-export button').click();
+        chatHost.querySelector('.step-output-export button[aria-expanded]').click();
         await nextTick();
         chatHost.querySelector('.step-output-menu button').click();
         await new Promise(resolve => setTimeout(resolve, 100));
         const exportedText = exported && await exported.text();
         result.exportOnlyOutput = !!exportedText && exported.type.startsWith('text/html') && exportedText.includes('独立产物内容') && !exportedText.includes('继续处理');
-        chatHost.querySelector('.step-output-export button').click();
+        chatHost.querySelector('.step-output-export button[aria-expanded]').click();
         await nextTick();
         [...chatHost.querySelectorAll('.step-output-menu button')].find(button => button.textContent === 'Markdown').click();
         await new Promise(resolve => setTimeout(resolve, 100));
@@ -125,7 +125,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
         const links = [...combined.querySelectorAll('.file-card')].map((node) => node.getAttribute('href'));
         result.mergedFiles = links.length === 2 && [file, otherFile].every((item) => links.some((link) => link?.includes(item.blobId)));
         exported = undefined;
-        combined.querySelector('.step-output-export button').click();
+        combined.querySelector('.step-output-export button[aria-expanded]').click();
         await nextTick();
         [...combined.querySelectorAll('.step-output-menu button')].find(button => button.textContent === 'Markdown').click();
         await new Promise(resolve => setTimeout(resolve, 100));

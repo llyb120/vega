@@ -1,5 +1,6 @@
 // The same Markdown renderer runs without the DOM on the server. Offsets count
 // UTF-16 textContent units, so repeated phrases and inline markup are unambiguous.
+import { taskExportMarkdown } from "../web/src/task-result-format.js";
 import { filesArchiveBase, renderMarkdown } from "../web/src/markdown.js";
 
 export const DELIVERY = -1;
@@ -18,6 +19,8 @@ type Artifact = {
   id: string;
   summary?: string;
   result?: string;
+  deliverable?: string;
+  completion?: string;
   deliverableFiles?: { name: string; url?: string; blobId?: string }[];
   preview?: { title?: string; url: string };
   stepOutputs?: { step: number; label: string; text?: string; files?: Artifact["deliverableFiles"]; preview?: Artifact["preview"] }[];
@@ -25,13 +28,14 @@ type Artifact = {
 
 export function artifactLabel(task: Artifact, target: number) {
   const output = task.stepOutputs?.[target];
-  return target === DELIVERY ? "交付结果" : output ? `第 ${output.step} 步 · ${output.label}（产物 ${target + 1}）` : "";
+  return target === DELIVERY ? "最终结论报告" : output ? `第 ${output.step} 步 · ${output.label}（产物 ${target + 1}）` : "";
 }
 
 export function annotationDocument(task: Artifact, target: number, employeeId: string) {
   const output = task.stepOutputs?.[target];
   const final = target === DELIVERY;
-  const result = task.result?.trim() || "";
+  // Keep existing anchors stable. Older tasks may store only the separate report and evidence.
+  const result = task.result?.trim() || (final ? taskExportMarkdown(task) : "");
   const summary = task.summary?.trim();
   const markdown = final
     ? (summary && !result.startsWith(summary) ? summary + "\n\n" : "") + result

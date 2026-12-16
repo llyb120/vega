@@ -1224,6 +1224,7 @@ onBeforeUnmount(() => {
                 :hide-step-output="row.cards?.hideStepOutput"
                 :viewer-id="user?.id"
                 :group-id="groupId"
+                :report-api="readonly ? undefined : api"
                 :task-status="mergedTaskStatus"
                 :task-by-id="effectiveTaskMap"
                 :load-step-output="onLoadStepOutput"
