@@ -212,6 +212,8 @@ export type Message = {
   /** Host-only reference to a successful tool receipt in this specific child run. */
   phaseObservation?: number;
   phaseReturned?: boolean;
+  /** Host delivery, kept in the model history but never treated as a new request. */
+  backgroundReceipt?: boolean;
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
   signature?: string;
@@ -282,6 +284,8 @@ export type Session = {
   phaseToolsFrozen?: string[];
   /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
   asyncCoordinator?: boolean;
+  /** Keep the advertised command window stable across restarts, including pre-upgrade sessions. */
+  frozenBashYieldSecs?: number;
   advisorRolesFrozen?: import("./task-advisors").AdvisorRole[];
   /** Legacy data only. */
   sceneEnumFrozen?: string[];
@@ -1174,6 +1178,7 @@ export class Store {
     assert(typeof cwd === "string" && cwd.length > 0, "cwd required");
     if (!input.localAgent && !cloud) assert((await stat(cwd)).isDirectory(), "cwd must be an existing directory");
     const s: Session = { ...input, id: id(), title: input.title || "新会话", cwd, createdAt: Date.now() };
+    if (s.asyncCoordinator && !s.frozenSystem) s.frozenBashYieldSecs = 10;
     await this.saveSession(s);
     return s;
   }

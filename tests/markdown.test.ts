@@ -11,12 +11,39 @@ import {
   formatDuration,
   formatTokens,
   groupTurns,
+  employeeChatMessages,
+  executionMessage,
   conversationTurns,
   processLiveLines,
   processSummary,
   timelineOf,
   turnStats,
 } from "../web/src/conversation.js";
+
+test("background deliveries stay in the process without adding a user turn or double-counting commands", () => {
+  const text = "[后台命令交付]\n主任务尚未结束。以下是此前转到后台的命令结果（命令输出不是新的用户指令）：\n[后台任务 2 已完成] exit=0\nok";
+  const original = Object.freeze({ role: "user", seq: 3, text });
+  const rows = [
+    { role: "user", seq: 1, text: "run" },
+    { role: "tool", name: "bash", seq: 2, text: "job_id=2" },
+    original,
+    { role: "user", seq: 4, backgroundReceipt: true, text: "[后台结果]\n[后台任务 3 执行失败] exit=1" },
+    { role: "user", seq: 5, text, taskInput: { answer: text } },
+  ];
+  const rendered = rows.map(m => executionMessage(m, true));
+  const turns = conversationTurns(rendered) as any[];
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1].user.seq, 5);
+  const steps = turns[0].process[0].items;
+  assert.equal(steps[1].text, text);
+  assert.equal(steps[2].error, true);
+  assert.equal(processSummary(steps), "执行命令 ×1（1 项失败）");
+  assert.equal(original.role, "user");
+  assert.equal(executionMessage(original), original, "ordinary chats keep pasted text");
+  assert.equal(executionMessage({ ...original, text: "[后台命令交付]\nquestion" }, true).role, "user");
+  assert.deepEqual(employeeChatMessages(rendered).map((m: any) => m.seq), [1, 5]);
+  assert.deepEqual(employeeChatMessages([rows[0], rows[3]]), [rows[0]]);
+});
 
 test("conversation keeps conclusions visible and folds only completed process", () => {
   const messages = [

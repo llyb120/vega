@@ -108,7 +108,7 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
   }
   const raw = String(text || "");
   const runningJob =
-    /(?:已转到后台|长驻任务启动|按事件等待)[^0-9]*job_id=(\d+)/.exec(raw) ||
+    /(?:已转到后台|长驻任务启动|已按 background=true 在后台启动|按事件等待)[^0-9]*job_id=(\d+)/.exec(raw) ||
     /^\[job (\d+) running\]/m.exec(raw);
   if (runningJob) {
     return { running: true, jobId: Number(runningJob[1]) };

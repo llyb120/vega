@@ -18,6 +18,7 @@ import { createToolLoopGuard } from "../server/core/agent-phase";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS } from "../server/core/background-result";
 import {
   BASH_YIELD_SECS,
+  bashYieldSecs,
   bashJob,
   completeBashJob,
   createBashJob,
@@ -27,7 +28,7 @@ import {
   type BashJob,
 } from "../server/core/bash-jobs";
 import { Tools } from "../server/core/tools";
-import { sleep } from "../server/core/util";
+import { Redactor, sleep } from "../server/core/util";
 
 const until = async (condition: () => unknown, why: string, maxSteps = 600) => {
   for (let i = 0; i < maxSteps; i++) {
@@ -636,6 +637,76 @@ test("Yield Point 1 yields Control Slot at turn boundary under contention, prese
 // ---------------------------------------------------------------------------
 // 5. Yield Point 2 — Adaptive Batch Yield, bash(background: true), bash_poll, _after, Race-Any
 // ---------------------------------------------------------------------------
+
+test("coordinated shells finish short parallel work in place and unblock dependent calls", async (t) => {
+  const { engine, store, cwd } = await createFixture(t);
+  const session = await store.newSession({ cwd, ownerId: "u1", scene: "coding", asyncCoordinator: true });
+  assert.equal(bashYieldSecs(await store.session(session.id)), 10);
+  assert.equal(bashYieldSecs({ asyncCoordinator: true }), 15, "existing frozen schemas retain their original window");
+  assert.equal(bashYieldSecs({ asyncCoordinator: false }), 15);
+  const tools = await Tools.create(engine, session, await engine.config(), new AbortController().signal, () => {});
+  const slow = process.platform === "win32" ? "Start-Sleep -Seconds 3; echo ready" : "sleep 2.2; echo ready";
+  const outcomes = await engine.batch(tools, [
+    { id: "slow", name: "bash", arguments: { command: slow, timeout: 8 } },
+    { id: "fast", name: "bash", arguments: { command: "echo fast" } },
+    { id: "dependent", name: "bash", arguments: { command: "echo dependent", _after: [1] } },
+  ], {} as any, new Set(["bash"]));
+  assert.deepEqual(outcomes.map(o => o.value.output?.trim()), ["ready", "fast", "dependent"]);
+  assert(!outcomes.some(o => o.value.running || o.error));
+  assert(!hasPendingBash(session.id));
+});
+
+test("coordinated client calls overlap, keep their own windows and never request early yield", async (t) => {
+  const { engine, store } = await createFixture(t);
+  const clientId = "33333333-3333-3333-3333-333333333333";
+  const instance = "44444444-4444-4444-4444-444444444444";
+  const session = await store.newSession({
+    cwd: "/work", localPlatform: "linux", localAgent: true, clientId, ownerId: "u1", scene: "coding", asyncCoordinator: true,
+  });
+  const exec: any[] = [];
+  let shrunk = false;
+  engine.localAgents.connect("u1", {
+    clientId, instance, name: "PC", cwd: "/work", platform: "linux",
+    backgroundBash: true, bashIdempotentPoll: true, adaptiveYield: true,
+  }, {
+    send: (msg: any) => {
+      if (msg.op === "exec_yield_now") shrunk = true;
+      if (msg.op !== "exec") return;
+      exec.push(msg);
+      if (exec.length === 2) {
+        const finish = (id: string) => engine.localAgents.result("u1", { instance, id, result: { output: "ok", exitCode: 0 } });
+        finish(exec[1].id);
+        setTimeout(() => finish(exec[0].id), 30);
+      }
+    },
+    close: () => {},
+  });
+  const tools = await Tools.create(engine, session, await engine.config(), AbortSignal.timeout(4000), () => {});
+  const outcomes = await engine.batch(tools, [
+    { id: "a", name: "bash", arguments: { command: "echo a", timeout: 20 } },
+    { id: "b", name: "bash", arguments: { command: "echo b", timeout: 4 } },
+  ], {} as any, new Set(["bash"]));
+  assert.deepEqual(exec.map(m => m.args.yieldMs).sort((a, b) => a - b), [4000, 10000]);
+  assert.equal(shrunk, false);
+  assert(outcomes.every(o => !o.error && !o.value.running));
+});
+
+test("coordinated event wake saves simultaneous background completions once, including failures", async (t) => {
+  const { engine, store, cwd } = await createFixture(t);
+  const session = await store.newSession({ cwd, ownerId: "u1", scene: "coding", asyncCoordinator: true });
+  const jobs = [0, 1].map(() => createBashJob({ session: session.id, waitable: true, timeoutSecs: 60, kill: () => {} }));
+  const settle = () => engine.settleBackground(session, () => {}, new Redactor(), new AbortController(), { steer: [] }, true);
+  const waiting = settle();
+  completeBashJob(jobs[0], { output: "first", exitCode: 0 });
+  completeBashJob(jobs[1], { output: "second", exitCode: 1 });
+  assert.equal(await waiting, true);
+  assert.equal(await settle(), false);
+  const rows = await store.messages(session.id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].backgroundReceipt, true);
+  assert.match(rows[0].text!, /已完成.*first.*执行失败.*second/s);
+  assert(!hasPendingBash(session.id));
+});
 
 test("Adaptive Batch Yield shrinks slow bash to ~1.5s once fast sibling settles, and _after skips when prerequisite backgrounds", { timeout: 15000 }, async (t) => {
   const { engine, store, cwd } = await createFixture(t);

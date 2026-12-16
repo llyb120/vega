@@ -32,6 +32,7 @@ test("work proof distinguishes a completed observation from bookkeeping, failed 
   for (const result of [{ exitCode: 1 }, { failed: true, ok: false }, { status: "needs_review" },
     { killed: true }, { running: true }, { success: false }])
     assert.equal(receipt("bash", JSON.stringify(result)), false);
+  assert(!receipt("bash", "已按 background=true 在后台启动：job_id=12。"));
   assert(!receipt("read", "secret", { privateResultRef: "private" }));
   assert(!receipt("read", "failed", { error: true }));
   assert(receipt("read", "real evidence"));
@@ -184,6 +185,74 @@ test("edits invalidate earlier checks including a late background result; a fres
     run("bash", { command: "npm test" }, { exitCode: 0 });
     assert((await review.check(task, rows, delivery)).passed);
     assert.equal(calls, 1);
+  } finally { await store.close(); }
+});
+
+test("running a scratch helper sends its real output for independent review without certifying a project change", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    root.cwd = "/work/bots/agent/chains/chain1";
+    const rows: Message[] = [];
+    const run = (name: string, args: object, text: string, error = false) => {
+      const id = String(rows.length + 1);
+      rows.push({ role: "assistant", seq: rows.length + 1, calls: [{ id, name, arguments: args }] });
+      rows.push({ role: "tool", name, seq: rows.length + 1, callId: id, text, error });
+    };
+    let requests = 0;
+    const review = reviewer(input => {
+      requests++;
+      assert.deepEqual(input.ledger.passedChecks, []);
+      assert.equal(input.receipts.find((p: any) => p.ref === "main#10").result, "extracted values");
+      assert.equal(input.scratchForReview[0].related, "main#10");
+      return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["缺少页面来源"] });
+    });
+    run("write", { path: root.cwd + "/tmp/extract.py" }, "written");
+    run("bash", { command: "python3 tmp/extract.py" }, "failure", true);
+    run("bash", { command: "echo extract.py" }, "extract.py");
+    run("bash", { command: "python3 /elsewhere/extract.py; python3 other/extract.py" }, "wrong helper");
+    assert.match((await review.check(task, rows, delivery)).missing.join(""), /#2 .*extract\.py/);
+    assert.equal(requests, 0);
+    run("bash", { command: 'D=/work/bots/agent/chains/chain1/tmp; cd "$D" || exit 1; python3 extract.py 2>&1 | head -80' },
+      "extracted values");
+    for (let i = 0; i < 30; i++) run("read", { path: "other.md" }, "other");
+    assert.deepEqual((await review.check(task, rows, delivery)).missing, ["缺少页面来源"]);
+    assert.equal(requests, 1);
+    const attached = await review.check(task, rows, { ...delivery, files: [{ name: "extract.py", size: 10, sha256: "hash" }] });
+    assert.match(attached.missing.join(""), /#2 .*extract\.py/);
+    run("edit", { path: "src/index.ts" }, "edit");
+    const result = await review.check(task, rows, delivery);
+    assert.match(result.missing.join(""), /src\/index\.ts/);
+    assert.doesNotMatch(result.missing.join(""), /extract\.py/);
+    assert.equal(requests, 1);
+  } finally { await store.close(); }
+});
+
+test("readbacks verify each actual file version independently, never by a clipped path or another target", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    const rows: Message[] = [];
+    const file = (name: string, path: string, target = "cloud") => {
+      const id = String(rows.length + 1);
+      rows.push({ role: "assistant", seq: rows.length + 1, calls: [{ id, name, arguments: { path, target } }] });
+      rows.push({ role: "tool", name, seq: rows.length + 1, callId: id, text: name + " ok" });
+    };
+    let requests = 0;
+    const review = reviewer(() => { requests++; return verdict(["main#" + rows.length]); });
+    const path = "/work/" + "long-path/".repeat(32) + "one.md";
+    file("write", path);
+    file("read", path + ".old");
+    file("read", path, "client");
+    assert.match((await review.check(task, rows, delivery)).missing.join(""), /#2 .*one\.md/);
+    file("read", path);
+    file("write", "two.md");
+    file("read", "./two.md");
+    assert((await review.check(task, rows, delivery)).passed);
+    file("edit", path);
+    assert.match((await review.check(task, rows, delivery)).missing.join(""), /#14 .*one\.md/);
+    assert.equal(requests, 1);
+    file("read", path);
+    assert((await review.check(task, rows, delivery)).passed);
+    assert.equal(requests, 2);
   } finally { await store.close(); }
 });
 

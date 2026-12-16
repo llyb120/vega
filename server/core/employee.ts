@@ -6799,7 +6799,9 @@ export class Employee {
               const live = this.suspensions.get(target.id);
               if (live && live.token === marker.token && live.ready) {
                 const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
-                const msg = await this.store.append(marker.session, { role: "user", text: deliveredText });
+                const msg = await this.store.append(marker.session, {
+                  role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
+                });
                 marker.ready = true;
                 target.status = "queued";
                 target.nextCheckAt = 0;
@@ -8740,7 +8742,9 @@ export class Employee {
           if (!ended(task.status) && marker && !marker.ready) {
             if (marker.session === session && live?.token === marker.token && live.ready) {
               const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
-              const message = await this.store.append(marker.session, { role: "user", text: deliveredText });
+              const message = await this.store.append(marker.session, {
+                role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
+              });
               marker.ready = true;
               task.status = (task.nextCheckAt || 0) > now ? "deferred" : "queued";
               task.queueReason = "后台结果已就绪，等待执行名额后续做。";

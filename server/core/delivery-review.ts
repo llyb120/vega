@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import { posix, win32 } from "node:path";
+import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, type Coverage } from "./coverage";
 import type { Task } from "./employee";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import type { Message, Session, Store } from "./store";
+import { parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { clip, type Redactor } from "./util";
 
@@ -113,6 +116,73 @@ function receipts(rows: readonly Readonly<Message>[], source: string, after: num
   return proofs;
 }
 
+// Only associate simple invocations with unambiguous paths. A file name in a
+// comment, a cleanup command or another directory is not an execution receipt.
+function scriptPaths(command: string, cwd: string) {
+  const paths = new Set<string>();
+  const vars = new Map([["TMPDIR", posix.join(cwd, CHAIN_TMP_DIR)]]);
+  const expand = (s: string) => s.replace(/^\$(\w+)(?=\/|$)/, (token, key) => vars.get(key) ?? token);
+  for (const [exe, arg, ...rest] of parseShellSegmentsForWriteCheck(command) || []) {
+    const assignment = /^(\w+)=(.+)$/.exec(exe);
+    if (assignment && !arg) {
+      vars.set(assignment[1], expand(assignment[2]));
+      continue;
+    }
+    if (exe === "cd") {
+      if (!arg || rest.length || expand(arg).includes("$")) break;
+      cwd = posix.resolve(cwd, expand(arg));
+      continue;
+    }
+    const script = /^(?:python[23]?|node|bash|sh|ruby|perl)$/.test(posix.basename(exe)) ? arg : exe.includes("/") ? exe : "";
+    if (script && !script.startsWith("-")) paths.add(posix.resolve(cwd, expand(script)));
+  }
+  return paths;
+}
+
+// Track each file's own last write. The clipped ledger and receipt previews are for
+// display only: long paths can otherwise fail to match, or match a different file.
+function fileReview(rows: readonly Readonly<Message>[], session: Session, files: Delivery["files"], proofs: Proof[]) {
+  const calls = new Map<string, Record<string, any>>();
+  const pending = new Map<string, { path: string; seq: number; helper?: string; use?: Proof }>();
+  const successful = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
+  const chain = !session.localAgent && isChainWorkspace(session.cwd, session.employeeId);
+  for (const row of rows) {
+    for (const call of row.calls || []) calls.set(call.id, call.arguments);
+    const proof = successful.get("main#" + row.seq);
+    if (!proof || !row.seq) continue;
+    const args = (row.callId && calls.get(row.callId)) || {};
+    const client = args.target ? args.target === "client" : !!session.localAgent;
+    if (row.name === "bash" && chain && !client && row.text?.trim() && typeof args.command === "string") {
+      // This is context for the independent auditor, never an inferred passing test.
+      let scripts: Set<string> | undefined;
+      for (const f of pending.values()) {
+        if (!f.helper || f.use || !args.command.includes(f.helper)) continue;
+        scripts ??= scriptPaths(args.command, session.cwd);
+        if (scripts.has(f.path)) f.use = proof;
+      }
+    }
+    if (row.name !== "write" && row.name !== "edit" && row.name !== "read") continue;
+    const windows = client && session.localPlatform === "windows";
+    const api = windows ? win32 : posix;
+    const path = typeof args.path === "string" && args.path ? args.path : undefined;
+    const resolved = path && (client === !!session.localAgent ? api.resolve(session.cwd, path) : api.normalize(path));
+    const key = resolved ? JSON.stringify([client ? args.clientId || session.clientId || "client" : "cloud",
+      windows ? resolved.toLowerCase() : resolved]) : "unknown#" + row.seq;
+    if (row.name === "read") {
+      pending.delete(key);
+      continue;
+    }
+    // Only isolated chain scratch files actually referenced by a subsequent shell
+    // observation can go to semantic review. Delivered files and project edits stay gated.
+    const rel = resolved && chain && !client ? posix.relative(session.cwd, resolved) : "";
+    const scratch = rel.startsWith(CHAIN_TMP_DIR + "/") || rel.startsWith("tmp/");
+    const helper = scratch && row.name === "write" && !files.some(f => posix.basename(f.name) === posix.basename(rel))
+      ? posix.basename(rel) : undefined;
+    pending.set(key, { path: resolved || "路径未知", seq: row.seq, helper });
+  }
+  return [...pending.values()];
+}
+
 function checkInventory(coverage: Coverage, source: string, label: string, proofs: Proof[], gaps: string[]) {
   const counts = buildCoverageSummary(coverage);
   const byRef = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
@@ -173,12 +243,15 @@ export class DeliveryReview {
       gaps.push("缺少主会话本轮核查清单，需核对原始回执");
     const recent = rows.filter(row => (row.seq ?? 0) > boundary);
     const ledger = buildCodeCheckpointLedger(recent, this.redact, true);
-    const lastWrite = recent.findLastIndex(m => (m.name === "edit" || m.name === "write") && isWorkReceipt(m));
-    if (lastWrite >= 0 && !ledger.passedChecks.length) {
-      // Non-code deliverables can be checked by re-reading the actual output. A test from before an edit never proves the newest revision.
-      const readBack = new Set(proofs.filter(p => p.ok && p.tool === "read" && Number(p.ref.slice(5)) > recent[lastWrite].seq!).map(p => p.target));
-      if (!ledger.filesChanged.length || !ledger.filesChanged.every(f => readBack.has(f.path)))
-        gaps.push("最后一次修改后缺少有效验证。请运行对应检查，文档等产物可重读实际修改的文件。");
+    const unverified = !ledger.passedChecks.length && recent.some(m => m.name === "write" || m.name === "edit")
+      ? fileReview(recent, this.session, delivery.files, proofs) : [];
+    const helpers = unverified.filter(f => f.use).slice(-6);
+    const scratchUses = new Set(helpers.map(f => f.use!));
+    const missingFiles = unverified.filter(f => !helpers.includes(f));
+    if (missingFiles.length) {
+      const targets = missingFiles.slice(0, 6).map(f => "#" + f.seq + " " + this.redact.text(f.path).slice(-240));
+      gaps.push("以下文件各自最后一次修改后缺少有效验证：" + targets.join("、") +
+        "。请运行对应检查，或用 read 读取列出的实际文件。保留现有正文，勿重写报告或更新计划代替验证。");
     }
     // A lost or evicted inventory must not silently turn a scoped investigation into an ordinary read.
     const inventories = new Map<string, string>();
@@ -230,7 +303,7 @@ export class DeliveryReview {
     }
     if (scope.length) needsProof = true;
     if (gaps.length) return { passed: false, basis: "receipts" as const, refs: [], missing: gaps.slice(0, 8) };
-    const key = digest([phases, proofs, brief.notes, mainInventory, ledger, scope, prior.seq]);
+    const key = digest([phases, proofs, brief.notes, mainInventory, ledger, scope, prior.seq, helpers.map(f => [f.seq, f.use?.ref])]);
     const proposal = digest(delivery);
     if (previous?.evidence === key && previous.proposal === proposal) return previous.decision;
 
@@ -244,13 +317,17 @@ export class DeliveryReview {
     const cutoff = prior.seq || 0;
     const recentMain = cutoff ? selected.filter(p => p.ok && p.ref.startsWith("main#") &&
       Number(p.ref.slice(5)) > cutoff).slice(-12) : [];
-    const samples = [...new Set([...recentMain, ...latest.values(), ...selected.slice(-24).reverse()])].slice(0, 24);
+    const helperReceipts = selected.filter(p => scratchUses.has(p));
+    const samples = [...new Set([...recentMain, ...helperReceipts, ...latest.values(), ...selected.slice(-24).reverse()])].slice(0, 24);
     const input = this.redact.value({
       ...goal, user: clip(goal.user, 4000), supplement: String(goal.supplement).slice(-2000),
       proposal: { summary: delivery.summary, body: clip(delivery.body, 6000), evidence: clip(delivery.evidence, 2000),
         files: delivery.files.slice(0, 24), caveats: delivery.caveats, waivedStages: delivery.waivedStages },
       notes: brief.notes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
       ...(scope.length ? { latestInstruction: prior.instruction, scopeReview: scope } : {}),
+      ...(scratchUses.size ? { scratchForReview: helpers.map(f => ({
+        file: f.helper, write: "main#" + f.seq, related: f.use!.ref,
+      })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
       mainCoverage, ledger, phases: phases.slice(-12), receipts: samples, omitted: selected.length - samples.length,
       ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
     });

@@ -395,6 +395,7 @@ import { ROLES } from "./task-advisors";
 import { SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
   BASH_YIELD_SECS,
+  bashYieldSecs,
   appendBashOutput,
   backgroundBashMessage,
   backgroundBashResult,
@@ -995,9 +996,11 @@ export class Tools {
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
     } : undefined; // Wire schemas are stable; executeInner uses the actual caller's ToolContext.
     const offersPhase = this.offersPhaseTools;
+    const foregroundSecs = bashYieldSecs(this.session);
     const hasCoverage = !!this.coverage || (this.session.asyncCoordinator && offersPhase);
     const cacheKey = JSON.stringify([
       this.activePhaseRole || "",
+      foregroundSecs,
       !!this.coverage,
       !!this.session.readOnly,
       this.session.employeeId || "",
@@ -1194,7 +1197,7 @@ export class Tools {
         ),
         schema(
           "bash",
-          `Run a shell command for builds, tests, git, scripts, and runtime checks (跨文件代码定位与理解一律优先一次调用 polaris，不要用 bash 反复 grep/rg/sed/cat 摸底；仅在 polaris 不可用或单条精确字面量核对时用限定范围的 \`rg\` / \`rg --files\`，比 \`grep -r\` / \`Get-ChildItem -Recurse\` 快两个数量级且必须限定子目录、\`-t\`/\`-g\` 或排除依赖/构建目录如 \`-g '!node_modules' -g '!dist' -g '!target'\` 并传明确搜索路径；Windows 大目录树扫描先快列顶层再扇出 ≤8 条有界并行 bash，勿单条串行 foreach 递归；读文件一律用 read，改文件用 edit/write，严禁用 sed -n/cat/head/tail 切片读代码或脚本改源码). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds (or started with background=true) moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded non-detach commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** background=true starts in the background immediately (~200ms probe) while preserving automatic event-driven completion delivery; detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
+          `Run a shell command for builds, tests, git, scripts, and runtime checks (跨文件代码定位与理解一律优先一次调用 polaris，不要用 bash 反复 grep/rg/sed/cat 摸底；仅在 polaris 不可用或单条精确字面量核对时用限定范围的 \`rg\` / \`rg --files\`，比 \`grep -r\` / \`Get-ChildItem -Recurse\` 快两个数量级且必须限定子目录、\`-t\`/\`-g\` 或排除依赖/构建目录如 \`-g '!node_modules' -g '!dist' -g '!target'\` 并传明确搜索路径；Windows 大目录树扫描先快列顶层再扇出 ≤8 条有界并行 bash，勿单条串行 foreach 递归；读文件一律用 read，改文件用 edit/write，严禁用 sed -n/cat/head/tail 切片读代码或脚本改源码). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${foregroundSecs} seconds; a command still running after ${foregroundSecs} seconds (or started with background=true) moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded non-detach commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** background=true starts in the background immediately (~200ms probe) while preserving automatic event-driven completion delivery; detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
           {
             command: string,
             timeout: {
@@ -1207,14 +1210,14 @@ export class Tools {
               type: "boolean",
               description: "true = start immediately in background (~200ms probe) and return jobId while keeping automatic event-driven completion delivery (distinct from detach=true which has no auto-delivery); cannot be combined with detach=true",
             },
-            detach: { type: "boolean", description: `true = long-running service, returns immediately with jobId, no automatic wait or delivery; by default commands run synchronously up to ${BASH_YIELD_SECS}s and then auto-deliver via events` },
+            detach: { type: "boolean", description: `true = long-running service, returns immediately with jobId, no automatic wait or delivery; by default commands run synchronously up to ${foregroundSecs}s and then auto-deliver via events` },
             ...EXECUTION_TARGET_PROPS,
           },
           ["command"],
         ),
         schema(
           "bash_poll",
-          `Inspect output or explicitly terminate a background bash job. Short commands finish synchronously within ${BASH_YIELD_SECS}s and backgrounded non-detach jobs are auto-delivered by completion events when you end the turn, so use bash_poll(wait=0) for an instant non-blocking peek at running/detach output or kill=true to stop a stuck job. Never poll back-to-back.`,
+          `Inspect output or explicitly terminate a background bash job. Short commands finish synchronously within ${foregroundSecs}s and backgrounded non-detach jobs are auto-delivered by completion events when you end the turn, so use bash_poll(wait=0) for an instant non-blocking peek at running/detach output or kill=true to stop a stuck job. Never poll back-to-back.`,
           {
             job_id: { type: "integer", description: "jobId returned by bash" },
             wait: { type: "integer", minimum: 0, maximum: 600, description: "seconds to peek (default 0 for instant non-blocking peek; 0-600); avoid long waits on non-detach jobs since they auto-deliver via events when you end the turn" },
@@ -2257,11 +2260,13 @@ export class Tools {
       assert(!(a.background === true && a.detach === true), "background 和 detach 不能同时为 true");
       const endpoint = resolvedEndpoint!;
       const batchYield = this.batchYield;
-      const shrinkOpt = batchYield && !a.detach && !a.background
-        ? (batchYield.isShrunk
-            ? { yieldMsOverride: batchYield.graceMs }
-            : { onShrink: (cb: (graceMs: number) => void) => batchYield.registerShrink(cb) })
-        : undefined;
+      // Explicit background / detach requests keep their own short probe. Normal commands
+      // in a coordinated batch get a full independent window on both cloud and local hosts.
+      const waitOpt = a.detach || a.background ? undefined
+        : this.session.asyncCoordinator ? { yieldMsOverride: bashYieldSecs(this.session) * 1000 }
+        : !batchYield ? undefined
+        : batchYield.isShrunk ? { yieldMsOverride: batchYield.graceMs }
+        : { onShrink: (cb: (graceMs: number) => void) => batchYield.registerShrink(cb) };
       const gitIdentityEnv = await this.gitIdentityEnvironment(String(a.command), endpoint);
       const localArgs = endpoint.agent && gitIdentityEnv
         ? { ...a, command: wrapLocalCommandWithEnv(String(a.command), gitIdentityEnv, endpoint.windows) }
@@ -2271,8 +2276,8 @@ export class Tools {
         : await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud);
       const serverEnv = gitIdentityEnv ? { ...(serverBaseEnv || {}), ...gitIdentityEnv } : serverBaseEnv;
       const outcome = endpoint.agent
-        ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, localArgs, this.signal, this.session.id, this.emit, shrinkOpt)
-        : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, serverEnv, this.session.id, shrinkOpt?.yieldMsOverride, shrinkOpt?.onShrink);
+        ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, localArgs, this.signal, this.session.id, this.emit, waitOpt)
+        : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, serverEnv, this.session.id, waitOpt?.yieldMsOverride, waitOpt?.onShrink);
       if (outcome.value?.running) {
         const redact = this.engine.redactors.get(this.session.id);
         if (redact) redactBashJob(this.session.id, outcome.value.jobId, text => redact.text(text));

@@ -1,8 +1,10 @@
-/** Background bash jobs: 15s yield, explicit polls, Race-Any multi-job delivery, Head+Tail buffer and automatic cleanup. */
+/** Background bash jobs: bounded foreground wait, explicit polls, Race-Any multi-job delivery, Head+Tail buffer and automatic cleanup. */
 import { randomBytes } from "node:crypto";
 import type { BackgroundResult } from "./background-result";
 
 export const BASH_YIELD_SECS = 15;
+export const bashYieldSecs = (session: { asyncCoordinator?: boolean; frozenBashYieldSecs?: number }) =>
+  session.asyncCoordinator ? session.frozenBashYieldSecs ?? BASH_YIELD_SECS : BASH_YIELD_SECS;
 export const BASH_JOB_KEEP_MS = 60_000;
 export const BASH_JOB_SAFETY_TTL_MS = 15 * 60_000;
 export const BASH_HEAD_BYTES = 256 << 10;
@@ -1188,6 +1190,25 @@ export function finishedBashBatch(session: string) {
   };
 }
 
+/** Wake on the first completion, saving any already finished siblings in the same receipt. */
+export function backgroundBashBatchResult(session: string): BackgroundResult | undefined {
+  if (!hasPendingBash(session)) return;
+  let batch: ReturnType<typeof finishedBashBatch>;
+  return {
+    async wait(signal) {
+      while (!signal.aborted && hasPendingBash(session)) {
+        batch = finishedBashBatch(session);
+        if (batch) return batch.text;
+        await waitAnyBashReady(session, signal);
+      }
+    },
+    acknowledge() {
+      batch?.acknowledge();
+      batch = undefined;
+    },
+  };
+}
+
 /** Non-blocking drain of ALL already-finished waitable bash jobs for a session (proactive batch delivery). */
 export function takeFinishedBashAll(session: string): string | undefined {
   const batch = finishedBashBatch(session);
@@ -1316,7 +1337,7 @@ export function backgroundBashMessage(id: number, timeoutSecs: number, detach: b
     ? `已作为 detach 长驻任务启动：job_id=${id}。本轮不会等它，也不会自动交付结果；需要看输出或停止时用 bash_poll(job_id=${id}) / kill=true。`
     : immediate
       ? `已按 background=true 在后台启动：job_id=${id}。若已无其他独立工作，结束本轮即可由运行时事件等待并自动交付结果（无其他任务排队时原地等待，有竞争才自动让出名额，无需循环 bash_poll）；卡死时可用 bash_poll(job_id=${id}, kill=true) 终止。`
-      : `命令超过 ${BASH_YIELD_SECS}s 仍未结束，已转到后台：job_id=${id}。若已无其他独立工作，结束本轮即可由运行时事件等待并自动交付结果（无其他任务排队时原地等待，有竞争才自动让出名额，无需循环 bash_poll）；卡死时可用 bash_poll(job_id=${id}, kill=true) 终止。`;
+      : `命令仍在运行，已转到后台：job_id=${id}。若已无其他独立工作，结束本轮即可由运行时事件等待并自动交付结果（无其他任务排队时原地等待，有竞争才自动让出名额，无需循环 bash_poll）；卡死时可用 bash_poll(job_id=${id}, kill=true) 终止。`;
   text += `后台仍受 timeout=${timeoutSecs}s 限制，到点强杀，会话被取消时同样被杀。`;
   if (tail.trim()) text += "\n--- 已有输出尾部 ---\n" + tail;
   return text;
