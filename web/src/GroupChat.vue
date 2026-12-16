@@ -2097,9 +2097,14 @@ onBeforeUnmount(() => {
           <section>
             <h3>用户 · {{ group.users.length }}</h3>
             <ul class="member-list">
-              <li v-for="u in group.users" :key="u.id"><span class="member-avatar"><UserAvatar :user-id="u.id" :name="u.name" :avatar="u.avatar" /></span><span class="member-name truncate">{{ u.name }}<small v-if="u.id === group.creatorId">群主</small><small v-else-if="isGroupAdmin(u.id)" class="role-admin">管理员</small><small v-if="u.id === user?.id">我</small></span>
-                <button v-if="canManageGroup && u.id !== group.creatorId && !readonly" type="button" class="ghost sm member-admin-btn" :class="{ active: isGroupAdmin(u.id) }" :disabled="updatingAdminIds.has(u.id)" :aria-label="isGroupAdmin(u.id) ? '取消 ' + u.name + ' 的管理员' : '将 ' + u.name + ' 设为管理员'" :title="isGroupAdmin(u.id) ? '取消群管理员' : '设为群管理员（与群主同权）'" @click="toggleAdmin(u)"><Icon name="shield" :size="13" /><span>{{ isGroupAdmin(u.id) ? '取消管理' : '设为管理' }}</span></button>
-                <button v-if="canManageGroup && u.id !== user?.id && !readonly" type="button" class="icon sm" :disabled="removingUserIds.has(u.id)" :aria-label="'移出 ' + u.name" title="移出群聊" @click="removeUser(u)"><Icon name="close" :size="14" /></button></li>
+              <li v-for="u in group.users" :key="u.id">
+                <span class="member-avatar"><UserAvatar :user-id="u.id" :name="u.name" :avatar="u.avatar" /></span>
+                <span class="member-name" :title="u.name"><span class="member-label truncate">{{ u.name }}</span><small v-if="u.id === group.creatorId">群主</small><small v-else-if="isGroupAdmin(u.id)" class="role-admin">管理员</small><small v-if="u.id === user?.id">我</small></span>
+                <span v-if="canManageGroup && !readonly && (u.id !== group.creatorId || u.id !== user?.id)" class="member-row-actions">
+                  <button v-if="u.id !== group.creatorId" type="button" class="ghost sm member-admin-btn" :class="{ active: isGroupAdmin(u.id) }" :disabled="updatingAdminIds.has(u.id)" :aria-label="isGroupAdmin(u.id) ? '取消 ' + u.name + ' 的管理员' : '将 ' + u.name + ' 设为管理员'" :title="isGroupAdmin(u.id) ? '取消群管理员' : '设为群管理员（与群主同权）'" @click="toggleAdmin(u)"><Icon name="shield" :size="13" /><span>{{ isGroupAdmin(u.id) ? '取消管理' : '设为管理' }}</span></button>
+                  <button v-if="u.id !== user?.id" type="button" class="icon sm" :disabled="removingUserIds.has(u.id)" :aria-label="'移出 ' + u.name" title="移出群聊" @click="removeUser(u)"><Icon name="close" :size="14" /></button>
+                </span>
+              </li>
             </ul>
             <div v-if="!readonly" class="invite-box">
               <fieldset v-if="invitable.length" class="invite-checklist">
@@ -2117,20 +2122,24 @@ onBeforeUnmount(() => {
           <section>
             <h3>热心市民 · {{ group.employees.length }}</h3>
             <ul class="member-list">
-              <li v-for="e in group.employees" :key="e.id"><span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
-                <button type="button" class="link member-name truncate" :title="'在群里 @' + e.name + ' 对话'" @click="openGroupMemberChat(e.id)">{{ e.name }}<small>{{ e.mine ? (e.sleeping ? '我的 · 睡眠中' : '我的') : ((e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '')) }}</small></button>
-                <button
-                  v-if="e.mine && !readonly"
-                  type="button"
-                  class="ghost sm member-collab-btn"
-                  :class="{ active: e.allowAdminEdit !== false }"
-                  :disabled="togglingAdminEditIds.has(e.id)"
-                  :aria-pressed="e.allowAdminEdit !== false"
-                  :title="e.allowAdminEdit !== false ? '当前允许群主/管理员编辑此热心市民的工作原则、技能与 MCP，点击改为仅自己可编辑' : '当前仅自己可编辑，点击开放给群主/管理员编辑工作原则、技能与 MCP'"
-                  @click="toggleEmployeeAdminEdit(e)"
-                ><Icon :name="e.allowAdminEdit !== false ? 'edit' : 'lock'" :size="12" /><span>{{ e.allowAdminEdit !== false ? '协作可改' : '仅我可改' }}</span></button>
-                <button v-if="canConfigureBot(e)" type="button" class="ghost sm member-cap-btn" :aria-label="'配置 ' + e.name + ' 的工作原则、技能与 MCP'" title="工作原则 / 技能 / MCP 配置" @click="openCapabilities(e)"><Icon name="settings" :size="13" /><span>配置</span></button>
-                <button v-if="(e.mine || canManageGroup) && !readonly" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
+              <li v-for="e in group.employees" :key="e.id">
+                <span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
+                <button type="button" class="link member-name" :title="'在群里 @' + e.name + ' 对话'" @click="openGroupMemberChat(e.id)"><span class="member-label truncate">{{ e.name }}</span><small>{{ e.mine ? (e.sleeping ? '我的 · 睡眠中' : '我的') : ((e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '')) }}</small></button>
+                <span v-if="!readonly && (e.mine || canConfigureBot(e) || canManageGroup)" class="member-row-actions">
+                  <button
+                    v-if="e.mine"
+                    type="button"
+                    class="ghost sm member-collab-btn"
+                    :class="{ active: e.allowAdminEdit !== false }"
+                    :disabled="togglingAdminEditIds.has(e.id)"
+                    :aria-pressed="e.allowAdminEdit !== false"
+                    :title="e.allowAdminEdit !== false ? '当前允许群主/管理员编辑此热心市民的工作原则、技能与 MCP，点击改为仅自己可编辑' : '当前仅自己可编辑，点击开放给群主/管理员编辑工作原则、技能与 MCP'"
+                    @click="toggleEmployeeAdminEdit(e)"
+                  ><Icon :name="e.allowAdminEdit !== false ? 'edit' : 'lock'" :size="12" /><span>{{ e.allowAdminEdit !== false ? '协作可改' : '仅我可改' }}</span></button>
+                  <button v-if="canConfigureBot(e)" type="button" class="ghost sm member-cap-btn" :aria-label="'配置 ' + e.name + ' 的工作原则、技能与 MCP'" title="工作原则 / 技能 / MCP 配置" @click="openCapabilities(e)"><Icon name="settings" :size="13" /><span>配置</span></button>
+                  <button v-if="e.mine || canManageGroup" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button>
+                </span>
+              </li>
             </ul>
             <div v-if="!readonly" class="invite-box">
               <fieldset v-if="available.length" class="invite-checklist">
@@ -2373,18 +2382,21 @@ onBeforeUnmount(() => {
 .attach-remove:hover:not(:disabled) { background: var(--surface-3); color: var(--danger); }
 .composer-hint { padding: 0 8px; color: var(--faint); font-size: 11px; }
 .group-panel-backdrop { display: none; }
-.group-panel { display: grid; align-content: start; gap: 18px; flex: none; width: 300px; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel-veil, var(--surface)); }
-.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: -8px; }
+.group-panel { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 18px; flex: none; width: min(440px, 92vw); padding: 16px; overflow-x: hidden; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel-veil, var(--surface)); }
+.group-panel > section { min-width: 0; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: -8px; min-width: 0; }
 .panel-head h3 { margin: 0; font-size: 14px; }
 .group-panel section > h3 { margin: 0 0 8px; font-size: 13px; }
 .dirty-tag { margin-right: auto; color: var(--warn); font-size: 11px; }
 .bulletin-text { white-space: pre-wrap; color: var(--text-2); font-size: 12px; }
-.member-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
-.member-list li { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.member-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0; padding: 0; list-style: none; }
+.member-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-height: 34px; min-width: 0; }
 .member-avatar { display: grid; flex: none; width: 26px; height: 26px; overflow: hidden; border-radius: 8px; background: var(--accent-soft); font-size: 12px; }
-.member-name { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: var(--text); font-size: 13px; font-weight: 500; text-align: left; }
-.member-name small { color: var(--muted); font-size: 11px; font-weight: 400; }
+.member-name { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex: 1 1 120px; min-width: 0; padding: 0; border: 0; background: none; color: var(--text); font-size: 13px; font-weight: 500; text-align: left; }
+.member-label { min-width: 0; }
+.member-name small { flex: none; color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; }
 .member-name small.role-admin { color: var(--accent-text); font-weight: 500; }
+.member-row-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
 .member-admin-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
 .member-admin-btn.active { color: var(--accent-text); background: var(--accent-soft); }
 .member-cap-btn { flex: none; gap: 3px; height: 24px; padding: 0 7px; font-size: 11px; white-space: nowrap; }
@@ -2403,7 +2415,7 @@ button.member-name:hover { text-decoration: underline; }
 .invite-options .check { font-size: 12.5px; }
 .panel-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .danger-text { color: var(--danger); }
-fieldset { display: grid; gap: 4px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-md); }
+fieldset { display: grid; gap: 4px; min-width: 0; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-md); }
 legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
 @media (min-width: 1100px) {
   .group-body:has(.group-panel) > :deep(.group-work:not(.fullscreen)) { max-width: calc(100% - 620px); }
@@ -2438,7 +2450,7 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
     right: 0;
     bottom: 0;
     z-index: 52;
-    width: min(320px, 88vw);
+    width: min(400px, 94vw);
     padding-top: max(16px, env(safe-area-inset-top, 0px));
     padding-right: max(16px, env(safe-area-inset-right, 0px));
     padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
