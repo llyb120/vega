@@ -5806,6 +5806,14 @@ export class Employee {
                     assist?.options?.flatMap((opt) => (opt.partialDelivery && opt.waiveSteps?.length ? opt.waiveSteps : [])) || [],
                   ),
                 ];
+                // An empty partial choice otherwise becomes an ordinary answer: it requeues
+                // the task, increments the revision and cannot waive any delivery check.
+                if (execOpts?.deliveryReview && !waived.length && !a.assist?.multiSelect &&
+                    Array.isArray(a.assist?.options) && a.assist.options.some((opt: Obj) =>
+                      opt && looksLikePartialDeliveryOption(opt))) {
+                  return { ok: false, code: "partial_scope_missing",
+                    next: "没有列出可放弃的未完成要求。用户点击确认不能解除验证错误。保留已有正文，按上次 task_complete 回执补证或修正结论再提交。只有实际需要放弃用户要求时才列明 waiveSteps，不得把内部校验当作放弃项。" };
+                }
                 if (waived.length && matchesApprovedPartial(t, waived.map(content => ({ content })), true)) {
                   return { ok: false, code: "partial_already_approved", waived,
                     next: "用户已接受这些缺口。请引用已保存的正文直接提交 task_complete，明确未覆盖项，不再询问或重启已放弃的核查。" };

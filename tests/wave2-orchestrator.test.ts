@@ -1385,6 +1385,29 @@ test("reviewed delivery uses the authenticated scope change even after a nudge a
   } finally { await store.close(); }
 });
 
+test("a coordinated task cannot turn a delivery error into an empty partial approval", async () => {
+  const { store, employee, id, session } = await employeeFixture();
+  try {
+    session.asyncCoordinator = true;
+    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async () => {
+      assert.fail("asking does not run a delivery review");
+    }, new Redactor());
+    await employee.execute(id, { action: "progress", text: "核查完成", plan: [{ content: "核查", status: "completed" }] });
+    const help = (options: object[]) => employee.execute(id, { action: "help", text: "按当前成果收尾？",
+      assist: { kind: "choice", options } }, undefined, undefined, [], undefined, { deliveryReview });
+    const settle = { label: "按当前成果收尾交付", partialDelivery: true };
+    const result = await help([settle, { label: "先挂起" }]);
+    assert.equal(result.value.code, "partial_scope_missing");
+    assert.equal(result.stop, false);
+    const task = (await employee.findTask(id))!;
+    assert.equal(task.status, "running");
+    assert.equal(task.waitingAssist, undefined);
+    assert(!task.approvedPartial);
+    assert.equal((await help([{ label: "中文" }, { label: "英文" }])).stop, true);
+    assert.equal((await employee.findTask(id))?.status, "waiting");
+  } finally { await store.close(); }
+});
+
 test("partial delivery shows the draft, reuses explicit consent, and never asks twice about a subset", async () => {
   const { store, employee, id, session } = await employeeFixture();
   try {

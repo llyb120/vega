@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DeliveryReview, isNewWork } from "../server/core/delivery-review";
 import { Store, type Message } from "../server/core/store";
-import { openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
+import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
 
@@ -101,6 +101,41 @@ test("coverage is judged by verified scope, one batch can prove multiple items",
     await coverage.update({ items: [{ id: "库存", status: "verified", evidence: "库存页筛选项" }], review: "与路由清单核对" });
     assert((await review.check(task, [], delivery)).passed);
     assert.equal(calls, 1);
+  } finally { await store.close(); }
+});
+
+test("audit sees each coverage claim with its actual excerpt, even inside a long batch or copied into a report", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    const quote = "C 发布于 12 月 14 日";
+    const release = "第二档配额 2000";
+    const id = "A、B 未写发布日期";
+    const append = (row: Message) => store.append(root.id, row);
+    await append({ role: "tool", name: "bash", text: "x".repeat(500) + quote + "y".repeat(500) });
+    await append({ role: "tool", name: "browser_view", text: release });
+    await append({ role: "tool", name: "bash", text: release, error: true });
+    for (const name of ["write", "read"]) {
+      await append({ role: "assistant", calls: [{ id: name, name, arguments: { path: "/report.md" } }] });
+      await append({ role: "tool", name, callId: name, text: name === "read" ? release : "written" });
+    }
+    for (let i = 0; i < 30; i++) await append({ role: "tool", name: "read", text: "other" });
+    await mainCoverage(store, root, task, { items: [
+      { id, status: "verified", evidence: quote },
+      { id: "配额", status: "verified", evidence: release },
+    ], review: "逐项复核" });
+    let request: any;
+    const result = await reviewer(input => {
+      request = input;
+      return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["日期与对象不符"] });
+    }).check(task, await store.messages(root.id), delivery);
+    const proof = (ref: string) => request.receipts.find((p: any) => p.ref === ref);
+    assert.equal(request.receipts.length, 24);
+    assert(!proof("main#1").result.includes(quote));
+    assert.deepEqual(proof("main#1").covers, [{ id, quote }]);
+    assert.equal(proof("main#7").readBackOf, "main#5");
+    assert.equal(proof("main#2").covers[0].quote, release);
+    assert(!proof("main#3"));
+    assert.deepEqual(result.missing, ["日期与对象不符"]);
   } finally { await store.close(); }
 });
 

@@ -43,7 +43,11 @@ type Delivery = {
   evidence: string; summary: string; body: string; files: { name: string; size: number; sha256: string }[];
   caveats?: string[]; waived: string[]; waivedStages?: string[];
 };
-type Proof = { ref: string; tool: string; ok: boolean; target?: string; result: string; covers?: string[] };
+type Proof = {
+  ref: string; tool: string; ok: boolean; target?: string; result: string;
+  covers?: { id: string; quote?: string }[];
+  readBackOf?: string;
+};
 export type Exclusion = { id: string; quote: string };
 type Decision = { excluded?: Exclusion[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 type Request = (input: string, signal: AbortSignal) => Promise<string>;
@@ -103,13 +107,19 @@ function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instr
 function receipts(rows: readonly Readonly<Message>[], source: string, after: number) {
   const calls = new Map<string, Record<string, any>>();
   const proofs: Proof[] = [];
+  const writes = new Map<string, string>();
   for (const row of rows) {
     if ((row.seq || 0) <= after) continue;
     for (const call of row.calls || []) calls.set(call.id, call.arguments);
     if (!row.seq || !isWorkTool(row)) continue;
     const a = row.callId && calls.get(row.callId);
     const target = a && (a.path || a.command || a.tab || a.tool);
-    proofs.push({ ref: source + "#" + row.seq, tool: row.name!, ok: isWorkReceipt(row),
+    const ref = source + "#" + row.seq;
+    const ok = isWorkReceipt(row);
+    const path = a && typeof a.path === "string" && a.path ? JSON.stringify([a.target, a.clientId, a.path]) : undefined;
+    if (path && ok && (row.name === "write" || row.name === "edit")) writes.set(path, ref);
+    const readBackOf = row.name === "read" && path ? writes.get(path) : undefined;
+    proofs.push({ ref, tool: row.name!, ok, ...(readBackOf ? { readBackOf } : {}),
       ...(typeof target === "string" ? { target: clip(target, 160) } : {}),
       result: (row.text?.length || 0) > 320 ? row.text!.slice(0, 210) + "…" + row.text!.slice(-110) : row.text || "" });
   }
@@ -183,9 +193,12 @@ function fileReview(rows: readonly Readonly<Message>[], session: Session, files:
   return [...pending.values()];
 }
 
-function checkInventory(coverage: Coverage, source: string, label: string, proofs: Proof[], gaps: string[]) {
+function checkInventory(
+  coverage: Coverage, source: string, label: string, proofs: Proof[], gaps: string[], rows: readonly Readonly<Message>[],
+) {
   const counts = buildCoverageSummary(coverage);
   const byRef = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
+  let lookups = 0;
   for (const item of coverage.items) {
     if (item.status !== "verified") continue;
     const proof = byRef.get(source + "#" + item.seq);
@@ -193,7 +206,22 @@ function checkInventory(coverage: Coverage, source: string, label: string, proof
       gaps.push(item.id + " 缺少本轮有效的核查回执");
       break;
     }
-    if ((proof.covers ??= []).length < 8) proof.covers.push(clip(item.id, 60));
+    // A long batch preview often omits the very line used for a check. Pair the
+    // host-matched excerpt with its claim so the auditor can check relevance.
+    const anchor = { id: clip(item.id, 60), ...(item.evidence ? { quote: clip(item.evidence, 120) } : {}) };
+    if ((proof.covers ??= []).length < 8) proof.covers.push(anchor);
+    // A more recent report readback can contain an exact copy of an earlier
+    // observation. Include that successful source too, within the sampling budget.
+    const quote = item.evidence;
+    if (proof.readBackOf && quote && lookups++ < 8) {
+      const earlier = rows.findLast(row => {
+        if (!row.seq || row.seq <= coverage.since || row.seq >= item.seq! || row.role !== "tool") return false;
+        const p = byRef.get(source + "#" + row.seq);
+        return p && !p.readBackOf && p.tool !== "write" && p.tool !== "edit" && row.text?.includes(quote);
+      });
+      const original = earlier && byRef.get(source + "#" + earlier.seq);
+      if (original && (original.covers ??= []).length < 8) original.covers.push(anchor);
+    }
   }
   if (checkCoverage(counts).length) gaps.push(label + " 覆盖检查未闭合，已核实 " + counts.verified + "/" + counts.total +
     "，待查 " + counts.pending + "，受阻 " + counts.blocked + (counts.reviewed ? "" : "，缺反向查漏") +
@@ -237,7 +265,7 @@ export class DeliveryReview {
     };
     const mainInventory = brief.coverage?.cycle === coverageCycle(task.id, task) ? brief.coverage : undefined;
     const mainIssues: string[] = [];
-    const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues);
+    const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues, rows);
     if (mainIssues.length) gapFor("main", mainIssues.join("；"), mainInventory);
     if (!mainInventory && mainUpdate)
       gaps.push("缺少主会话本轮核查清单，需核对原始回执");
@@ -271,7 +299,7 @@ export class DeliveryReview {
       const [messages, saved] = await Promise.all([this.store.sharedMessages(stage.id), loadTaskBrief(this.store, stage.id)]);
       const stageProofs = receipts(messages.rows, stage.id, (firstRun?.startMsgSeq || 1) - 1);
       const coverage = saved.coverage?.cycle === coverageCycle(stage.taskId, task) ? saved.coverage : undefined;
-      return { stage, phase, stageProofs, coverage };
+      return { stage, phase, stageProofs, coverage, stageRows: messages.rows };
     }));
     for (const [index, entry] of entries.entries()) {
       if (!entry) {
@@ -290,7 +318,7 @@ export class DeliveryReview {
           issues.push(clip(phase.taskSummary, 180) + " " + phase.status + " " + (phase.unmetChecks || []).join("、"));
       }
       if (coverage) inventories.delete(stage.id);
-      const summary = coverage && checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : issues);
+      const summary = coverage && checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : issues, entry.stageRows);
       if (!waived && issues.length && !inventories.has(stage.id)) gapFor(stage.id, issues.join("；"), coverage);
       proofs.push(...stageProofs);
       phases.push({ id: stage.id, role: stage.phaseRole, status: phase.status, task: phase.taskSummary,
@@ -318,7 +346,8 @@ export class DeliveryReview {
     const recentMain = cutoff ? selected.filter(p => p.ok && p.ref.startsWith("main#") &&
       Number(p.ref.slice(5)) > cutoff).slice(-12) : [];
     const helperReceipts = selected.filter(p => scratchUses.has(p));
-    const samples = [...new Set([...recentMain, ...helperReceipts, ...latest.values(), ...selected.slice(-24).reverse()])].slice(0, 24);
+    const covered = selected.filter(p => p.covers?.length).slice(-8);
+    const samples = [...new Set([...recentMain, ...helperReceipts, ...latest.values(), ...covered, ...selected.slice(-24).reverse()])].slice(0, 24);
     const input = this.redact.value({
       ...goal, user: clip(goal.user, 4000), supplement: String(goal.supplement).slice(-2000),
       proposal: { summary: delivery.summary, body: clip(delivery.body, 6000), evidence: clip(delivery.evidence, 2000),
@@ -328,6 +357,7 @@ export class DeliveryReview {
       ...(scratchUses.size ? { scratchForReview: helpers.map(f => ({
         file: f.helper, write: "main#" + f.seq, related: f.use!.ref,
       })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
+      ...(covered.length && { coverageRule: "核对 covers 中每条 quote 是否支持对应的 id，特别是对象和范围。readBackOf 标记本轮写出文件的回读，可证明文件内容，不能单独证明外部事实。引用错配时请指出具体项。" }),
       mainCoverage, ledger, phases: phases.slice(-12), receipts: samples, omitted: selected.length - samples.length,
       ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
     });

@@ -9,6 +9,13 @@ function isBackgroundReceipt(m, historical) {
 }
 
 export function executionMessage(message, historical = false) {
+  if (historical && message.role === "tool" && message.name === "task_complete" && !message.error) {
+    try {
+      const result = JSON.parse(message.text);
+      if (result?.ok === false && ["delivery_evidence_missing", "delivery_review_unavailable"].includes(result.code))
+        return { ...message, error: true };
+    } catch { /* Older errors may be plain text. */ }
+  }
   if (!isBackgroundReceipt(message, historical)) return message;
   const failed = /^(?:\[后台任务 \d+ (?:执行失败|未能取回结果)|未能取回后台结果|未能取回结果；)/m.test(message.text);
   return { ...message, role: "tool", name: "后台执行结果", backgroundReceipt: true, error: message.error || failed };

@@ -1881,6 +1881,12 @@ export class Tools {
     }
     if (internal) {
       const result = internal.tool === "chrome" ? await this.chrome(a) : await this.employee(internal, call.name, rest);
+      // A structured refusal is still an unsuccessful tool call. Keep its recovery
+      // instructions in the transcript and let the loop guard see the failure.
+      if (this.deliveryReview && result.value?.ok === false &&
+          ((call.name === "task_complete" && ["delivery_evidence_missing", "delivery_review_unavailable"].includes(result.value.code)) ||
+            (call.name === "task_ask_user" && result.value.code === "partial_scope_missing")))
+        return { ...result, error: true };
       if (result.secret && a.action === "vault_get") {
         this.restoreInlineCredential(JSON.parse(result.secret));
       }
@@ -2403,6 +2409,9 @@ export class Tools {
           return { stop: true, value: { ...summary, revision: state.revision, coverageFinished: true } };
         return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision,
           ...(unmatched.length && { unmatched, nextAction: "已保存其余回执。只补 unmatched，直接引用成功工具的连续原文或完整截图 URL。未核实项不能标为完成。" }),
+          ...(main && summary.total && !summary.pending && !summary.blocked && !summary.reviewed && {
+            nextAction: "所有核查项已关联回执。对照原要求反向查漏，并用 task_brief(op=coverage, review=查漏依据) 补交复核说明后再交付，无需重报 items。",
+          }),
           ...(reading && { offset, items: state.items.slice(offset, offset + 16), review: state.review }) } };
       }
       const currentTask = this.session.taskId && this.session.employeeId && typeof this.engine.employeeFor === "function"

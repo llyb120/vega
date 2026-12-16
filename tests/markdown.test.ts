@@ -38,6 +38,11 @@ test("background deliveries stay in the process without adding a user turn or do
   assert.equal(steps[1].text, text);
   assert.equal(steps[2].error, true);
   assert.equal(processSummary(steps), "执行命令 ×1（1 项失败）");
+  const refusal = Object.freeze({ role: "tool", name: "task_complete", text: '{"ok":false,"code":"delivery_evidence_missing"}' });
+  assert.equal(executionMessage(refusal, true).error, true);
+  assert.equal(executionMessage(refusal), refusal);
+  const accepted = { ...refusal, text: '{"ok":true}' };
+  assert.equal(executionMessage(accepted, true), accepted);
   assert.equal(original.role, "user");
   assert.equal(executionMessage(original), original, "ordinary chats keep pasted text");
   assert.equal(executionMessage({ ...original, text: "[后台命令交付]\nquestion" }, true).role, "user");
