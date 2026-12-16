@@ -6,15 +6,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-const fields = ["task.text", "task.approval", "task.waiting", "task.progress.at(-1).text", "item.text", "task.checkpoint"];
+const fields = [
+  "task.text",
+  "task.approval",
+  "task.waiting",
+  "task.progress.at(-1).text",
+  "item.text",
+  "task.checkpoint",
+  "activeChildCheckpoint",
+  "task.handoffState?.error || task.handoffState.note",
+];
 
 test("task descriptions, requests and progress use the shared Markdown renderer", async () => {
   const source = await readFile("web/src/TaskDetail.vue", "utf8");
   for (const field of fields)
     assert(source.includes(`:text="${field}"`), `${field} must render Markdown and images, not plain interpolation`);
+  assert(source.includes('<MessageText class="caveat-item" :text="item"'), "partial-delivery caveats must render Markdown");
   assert(!source.includes("<h2>{{ task.text }}</h2>"), "the whole description must not inherit heading weight");
   const output = await readFile("web/src/StepOutput.vue", "utf8");
   assert(output.includes(':text="output.text"'), "step output uses the same safe Markdown renderer");
+  const schedule = await readFile("web/src/EmployeeSchedule.vue", "utf8");
+  assert(schedule.includes(':text="item.activeRunCheckpoint"'), "schedule agenda checkpoint must render Markdown");
+  const timeline = await readFile("web/src/ConversationTimeline.vue", "utf8");
+  assert(timeline.includes("formatSessionConclusionMarkdown"), "session timeline formats dense conclusion blocks");
 });
 
 test("task Markdown and archived images render inside desktop and narrow detail panes", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000 }, async () => {
@@ -31,6 +45,8 @@ test("task Markdown and archived images render inside desktop and narrow detail 
     stepOutputs: [{ step: 1, label: "设计测试用例", text: `**步骤产物**\n\n1. 正常场景\n2. 边界场景\n\n![步骤截图](${url})` }],
     result: `**验证结果**\n![结果截图](${url})`,
     checkpoint: `**恢复点摘要**，检查 \`curl -s "http://example.test/?t=1"\` 与 \`?t=时间戳\`\n![恢复截图](${url})`,
+    handoffState: { note: '**交接还原点**：核对 `git status` 与工作区文件' },
+    caveats: ['**移动端** `checkout` 流程尚未实测'],
   };
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <div id="app"></div><div id="group-app"></div><div id="chat-app"></div><div id="legacy-app"></div><pre id="result"></pre>
@@ -57,6 +73,8 @@ test("task Markdown and archived images render inside desktop and narrow detail 
           output: !!host.querySelector('.step-output .markdown strong') && host.querySelectorAll('.step-output .markdown ol li').length === 2,
           result: !!host.querySelector('.detail-section > .result-box .markdown strong'),
           checkpoint: !!host.querySelector('.meta-checkpoint .markdown strong') && host.querySelectorAll('.meta-checkpoint .markdown code').length === 2,
+          handoffNote: !!host.querySelector('.handoff-note .markdown strong') && !!host.querySelector('.handoff-note .markdown code'),
+          caveats: !!host.querySelector('.delivery-caveats .caveat-item strong') && !!host.querySelector('.delivery-caveats .caveat-item code'),
           images: images.map(image => ({ path: new URL(image.src).pathname, width: image.naturalWidth })),
           layouts: [],
         };
@@ -165,7 +183,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
     assert(match?.[1], "the actual TaskDetail component must finish rendering");
     const result = JSON.parse(match[1]);
     assert(!result.error, result.error);
-    for (const field of ["heading", "requests", "latest", "history", "output", "result", "checkpoint", "approval", "liveGroupOutput", "separateOutput", "legacyOutput", "fileLink", "exportOnlyOutput", "exportMarkdown", "mergedOutput", "mergedFiles", "mergedExport"]) assert.equal(result[field], true, field + (field === "liveGroupOutput" ? ": " + JSON.stringify(result.groupDebug) : ""));
+    for (const field of ["heading", "requests", "latest", "history", "output", "result", "checkpoint", "handoffNote", "caveats", "approval", "liveGroupOutput", "separateOutput", "legacyOutput", "fileLink", "exportOnlyOutput", "exportMarkdown", "mergedOutput", "mergedFiles", "mergedExport"]) assert.equal(result[field], true, field + (field === "liveGroupOutput" ? ": " + JSON.stringify(result.groupDebug) : ""));
     assert.equal(result.approvalImage, 512);
     assert.equal(result.bodyWeight, "400");
     assert.equal(result.list, 2);

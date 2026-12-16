@@ -10,6 +10,7 @@ import FileCard from "./FileCard.vue";
 import { conversationTurns, toolCaption } from "./conversation";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { archiveURL } from "./markdown.js";
+import { formatSessionConclusionMarkdown } from "./task-result-format.js";
 
 const props = defineProps({
   messages: { type: Array, default: () => [] },
@@ -106,6 +107,11 @@ watch(() => props.messages.at(-1)?.seq || 0, (seq) => {
   else if (seq > baseSeq) markGone.value = true;
 }, { immediate: true });
 
+function formatConclusionText(message) {
+  const raw = message?.displayText || message?.text || "";
+  return message?.role === "assistant" && !message?.error ? formatSessionConclusionMarkdown(raw) : raw;
+}
+
 function onImageClick(event) {
   if (event.ctrlKey || event.metaKey || event.shiftKey) return;
   if (openImageFromEvent(event, event.currentTarget?.closest?.(".conversation-turn"))) {
@@ -165,7 +171,7 @@ function onImageClick(event) {
       <template v-if="!errorsOnly || entry.message?.error">
         <p v-if="entry.kind === 'model'" class="turn-model">当前模型 · <code>{{ entry.model }}</code></p>
         <article v-else :class="['message', entry.message.role, { continuation: entry.continuation, error: !!entry.message.error }]" :role="entry.message.error ? 'alert' : undefined">
-          <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :archive-base="archiveBase" :debug="debug" />
+          <MessageText v-if="entry.message.text" :text="formatConclusionText(entry.message)" :archive-base="archiveBase" :debug="debug" />
           <img v-for="(image, n) in entry.message.images || []" :key="n" :src="archiveURL(image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`), debug)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
         </article>
       </template>

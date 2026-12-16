@@ -9,6 +9,7 @@ import { narrate, narratorSetup, NARRATOR } from "./narrator";
 import { createHash } from "node:crypto";
 import { quoteOf, type ChatTaskRef } from "../../shared/chat-quote";
 import { searchTasks as searchTaskEntries, type TaskSearchEntry, type TaskSearchStatusFilter } from "../../shared/task-search";
+import { sanitizeTaskForDisplay } from "../../shared/phase-audit-display";
 import { NEW_TASK_NOTICE, newCommand } from "./new-session";
 import { employeeMoodWeathers, observeUserMessage } from "./soul";
 import { formatScheduleConflictNotice } from "./work-intake";
@@ -819,8 +820,9 @@ export class Groups {
       "preview", "artifactReviews", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
     ];
+    const displayTask = sanitizeTaskForDisplay(task);
     return {
-      ...(mine ? task : Object.fromEntries(shared.filter((key) => key in task).map((key) => [key, task[key]]))),
+      ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask).map((key) => [key, displayTask[key]]))),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
       requester: task.group!.requester,

@@ -5,6 +5,7 @@ import { isReportSave } from "../../core/artifact-annotations";
 import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
 import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
 import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../../../shared/usage-tasks";
+import { sanitizeTaskForDisplay } from "../../../shared/phase-audit-display";
 import type { UsageDimension, UsageQueryFilter, UsageSortKey } from "../../core/store";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
 import { submitTaskCredential } from "../../core/task-credential";
@@ -1344,7 +1345,7 @@ export default defineEventHandler(async (event) => {
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
         const { enabled, workStart, workEnd, useNewScheduler, ...visible } = state;
-        const tasks = query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
+        const tasks = (query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks).map(sanitizeTaskForDisplay);
         return {
           ...visible,
           ...(canManage && user.role === "admin" ? { useNewScheduler: useNewScheduler === true } : {}),

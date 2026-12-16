@@ -16,6 +16,11 @@ import { employeeTools, toInternal } from "../server/core/public-tools";
 import { loadTaskBrief, recordPhaseInBrief } from "../server/core/phase-context";
 import { Redactor, sleep } from "../server/core/util";
 import { DeliveryReview } from "../server/core/delivery-review";
+import {
+  formatUserFacingPhaseAuditStep,
+  sanitizeTaskForDisplay,
+  sanitizeUserFacingPhaseAuditText,
+} from "../shared/phase-audit-display";
 
 const parseToolJson = (text: string) => JSON.parse(text.replace(/^\[m\d+\]\s*/, ""));
 
@@ -734,6 +739,12 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
     });
     assert.equal(partialApproval.value.ok, true);
     assert.equal(partialApproval.value.status, "approval");
+    const pendingApprovalTask = employee.task(await employee.state(), id);
+    assert(!pendingApprovalTask.approval?.includes("[阶段审计"), "user-facing approval must not expose raw [阶段审计 ...] tags");
+    assert(!pendingApprovalTask.approval?.includes("code_agent"), "user-facing approval must not expose internal role names");
+    assert(!pendingApprovalTask.approval?.includes("stage-paused-1"), "user-facing approval must not expose internal phaseSession IDs");
+    assert(pendingApprovalTask.approval?.includes("implement feature（代码处理：等待工作区释放、尚未续做）"), pendingApprovalTask.approval);
+    assert(pendingApprovalTask.partialDelivery?.includes(descriptor), "internal partialDelivery key retains exact descriptor for audit matching");
     employee.busy.delete(id);
 
     await employee.control({ action: "approve", id, approved: true });
@@ -809,6 +820,75 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
     assert.equal(fullOk.value.ok, true);
     assert.equal(fullOk.value.deliveryQuality, "full");
     assert.match(fullOk.value.next, /Task verified;/);
+  } finally {
+    employee.close();
+    await store.close();
+  }
+});
+
+test("phase audit display sanitizer hides internal agent/session tags in approvals, waiting cards, caveats and historical reads", async () => {
+  const rawHost =
+    "[阶段审计 · browser_agent 6f9c12f17d124295ac7e87fea48bb442] status=blocked / unverified(coverage_blocked) — 海外聚合补漏";
+  assert.equal(formatUserFacingPhaseAuditStep(rawHost), "海外聚合补漏（网页核查：执行受阻、存在受阻项）");
+
+  const modelEchoed =
+    "[阶段审计 · browser_agent 6f9c12f17d124295ac7e87fea48bb442] 海外聚合补漏（groq_console_docs_models 现场 403 SERVER_FORBIDDEN，不进入交付）";
+  assert.equal(
+    formatUserFacingPhaseAuditStep(modelEchoed),
+    "海外聚合补漏（groq_console_docs_models 现场 403 SERVER_FORBIDDEN，不进入交付）",
+  );
+
+  const multiLine = [
+    "未完成步骤：",
+    `7. 普通计划步骤`,
+    `8. ${modelEchoed}`,
+    "```txt",
+    rawHost,
+    "```",
+  ].join("\n");
+  const cleaned = sanitizeUserFacingPhaseAuditText(multiLine);
+  assert(cleaned.includes("7. 普通计划步骤"));
+  assert(cleaned.includes("8. 海外聚合补漏（groq_console_docs_models 现场 403 SERVER_FORBIDDEN，不进入交付）"));
+  assert(!cleaned.split("```")[0].includes("[阶段审计"));
+  assert(cleaned.includes("```txt\n" + rawHost + "\n```"), "fenced code blocks stay intact");
+
+  const historical = {
+    id: "t-old",
+    approval: `任务大纲仍有未完成要求\n未完成步骤：\n1. ${rawHost}\n`,
+    waiting: `请确认：\n8. ${modelEchoed}`,
+    caveats: [rawHost, "正常说明"],
+  };
+  const view = sanitizeTaskForDisplay(historical);
+  assert.notEqual(view, historical);
+  assert(!view.approval.includes("[阶段审计") && !view.approval.includes("6f9c12f17d124295ac7e87fea48bb442"));
+  assert(!view.waiting.includes("[阶段审计") && !view.waiting.includes("browser_agent"));
+  assert.deepEqual(view.caveats, ["海外聚合补漏（网页核查：执行受阻、存在受阻项）", "正常说明"]);
+  assert(historical.approval.includes("[阶段审计"), "sanitizeTaskForDisplay must not mutate original task object");
+
+  // End-to-end: task_ask_user with raw phase audit descriptor in waiveSteps sanitizes t.waiting AND still accepts partialDelivery answer.
+  const { store, employee, id } = await employeeFixture();
+  try {
+    await employee.execute(id, {
+      action: "help",
+      text: `部分接口 403，是否按现有结果交付？\n1. ${modelEchoed}`,
+      assist: {
+        kind: "decision",
+        options: [
+          { label: "继续重试", value: "retry" },
+          { label: "接受现有结果交付", value: "accept_partial", partialDelivery: true, waiveSteps: [rawHost] },
+        ],
+      },
+    });
+    const waitingTask = employee.task(await employee.state(), id);
+    assert(!waitingTask.waiting?.includes("[阶段审计"), waitingTask.waiting);
+    assert(!waitingTask.waiting?.includes("browser_agent"), waitingTask.waiting);
+    assert(waitingTask.waiting?.includes("海外聚合补漏（网页核查：执行受阻、存在受阻项）"), waitingTask.waiting);
+
+    employee.busy.delete(id);
+    await employee.control({ action: "answer", id, text: "accept_partial" });
+    const afterAnswer = employee.task(await employee.state(), id);
+    assert.equal(afterAnswer.settlePreferred, true);
+    assert(afterAnswer.approvedPartial?.includes(rawHost), "waiveSteps partial approval must still match raw descriptor");
   } finally {
     employee.close();
     await store.close();
@@ -1449,7 +1529,9 @@ test("accepted partial choice binds the exact displayed phase and still requires
     await employee.execute(id, { action: "help", text: "接受正文 #" + body.seq + " 吗？", assist: { kind: "choice",
       options: [{ label: "部分交付", value: "partial_delivery", partialDelivery: true, waiveSteps: [waive] }] } });
     const shown = await employee.taskDetail(id);
-    assert.match(shown!.waiting, /status=blocked/);
+    assert.match(shown!.waiting, /海外核查（网页核查：执行受阻/);
+    assert(!shown!.waiting.includes("[阶段审计"), shown!.waiting);
+    assert(shown!.waitingAssist?.options?.[0]?.waiveSteps?.[0]?.includes("status=blocked"));
     assert.equal(shown?.partialReport.text, body.text);
     employee.busy.delete(id);
     await employee.control({ action: "answer", id, text: "partial_delivery" });

@@ -49,6 +49,52 @@ export function splitTopLevelSemicolons(line) {
 }
 
 /**
+ * Split a line on top-level sentence boundaries right before numbered section markers
+ * like `。1) ...` / `。2) ...`, ignoring markers inside inline code, parens, brackets, or quotes.
+ */
+function splitTopLevelNumberedBoundaries(line) {
+  const text = String(line || "");
+  if (!/[。！？]\s*\d+[)）]\s/.test(text)) return text.trim() ? [text.trim()] : [];
+  const parts = [];
+  let start = 0;
+  let codeTicks = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quoteOpen = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < text.length && text[i + run] === "`") run++;
+      if (codeTicks === 0) codeTicks = run;
+      else if (codeTicks === run) codeTicks = 0;
+      i += run - 1;
+      continue;
+    }
+    if (codeTicks > 0) continue;
+    if (OPEN_PARENS.has(ch)) { parenDepth++; continue; }
+    if (CLOSE_PARENS.has(ch)) { if (parenDepth > 0) parenDepth--; continue; }
+    if (OPEN_BRACKETS.has(ch)) { bracketDepth++; continue; }
+    if (CLOSE_BRACKETS.has(ch)) { if (bracketDepth > 0) bracketDepth--; continue; }
+    if (ch === "“") { quoteOpen = true; continue; }
+    if (ch === "”") { quoteOpen = false; continue; }
+    if ((ch === "。" || ch === "！" || ch === "？") && parenDepth === 0 && bracketDepth === 0 && !quoteOpen) {
+      const ahead = text.slice(i + 1);
+      const numMatch = /^\s*(\d+[)）]\s)/.exec(ahead);
+      if (numMatch) {
+        const segment = text.slice(start, i + 1).trim();
+        if (segment) parts.push(segment);
+        start = i + 1 + ahead.indexOf(numMatch[1]);
+      }
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
  * Format dense unformatted telemetry/evidence strings into scannable Markdown bullets
  * while preserving already structured Markdown (lists, headings, tables, code fences, blockquotes).
  */
@@ -64,18 +110,23 @@ export function formatEvidenceMarkdown(raw) {
   const hasBlankParagraphs = /\n[ \t]*\n/.test(normalized);
   const nonEmptyLines = rawLines.map((line) => line.trim()).filter(Boolean);
   let didSplitSemicolon = false;
+  let didSplitNumbered = false;
   const items = [];
 
   for (const line of nonEmptyLines) {
     const split = splitTopLevelSemicolons(line);
     if (split.length > 1) didSplitSemicolon = true;
     for (const part of split) {
-      const cleaned = part.replace(/^[•·]\s+/, "").trim();
-      if (cleaned) items.push(cleaned);
+      const subParts = splitTopLevelNumberedBoundaries(part);
+      if (subParts.length > 1) didSplitNumbered = true;
+      for (const sub of subParts) {
+        const cleaned = sub.replace(/^[•·]\s+/, "").trim();
+        if (cleaned) items.push(cleaned);
+      }
     }
   }
 
-  if (didSplitSemicolon && items.length > 1) {
+  if ((didSplitSemicolon || didSplitNumbered) && items.length > 1) {
     return {
       markdown: items.map((item) => `- ${item}`).join("\n"),
       count: items.length,
@@ -93,7 +144,7 @@ export function formatEvidenceMarkdown(raw) {
   return { markdown: normalized, count: 1 };
 }
 
-function findEvidenceDivider(text) {
+function findSectionDivider(text, headingRe) {
   const lines = text.split("\n");
   let inFence = false;
   let lastMatch = null;
@@ -108,8 +159,8 @@ function findEvidenceDivider(text) {
     if (/^[ \t]*---[ \t]*$/.test(line)) {
       let next = i + 1;
       while (next < lines.length && !lines[next].trim()) next++;
-      if (next < lines.length && /^[ \t]*\*\*验证证据\*\*[ \t]*$/.test(lines[next])) {
-        lastMatch = { hrLine: i, headingLine: next };
+      if (next < lines.length && headingRe.test(lines[next])) {
+        lastMatch = { hrLine: i, headingLine: next, heading: lines[next].trim() };
       }
     }
   }
@@ -117,18 +168,47 @@ function findEvidenceDivider(text) {
   if (lastMatch) {
     const main = lines.slice(0, lastMatch.hrLine).join("\n").trim();
     const evidence = lines.slice(lastMatch.headingLine + 1).join("\n").trim();
-    return { matched: true, main, evidence };
+    return { matched: true, hasDivider: true, heading: lastMatch.heading, main, evidence };
   }
 
-  if (lines.length && /^[ \t]*\*\*验证证据\*\*[ \t]*$/.test(lines[0])) {
+  if (lines.length && headingRe.test(lines[0])) {
     return {
       matched: true,
+      hasDivider: false,
+      heading: lines[0].trim(),
       main: "",
       evidence: lines.slice(1).join("\n").trim(),
     };
   }
 
-  return { matched: false, main: text.trim(), evidence: "" };
+  return { matched: false, hasDivider: false, heading: "", main: text.trim(), evidence: "" };
+}
+
+const EVIDENCE_HEADING_RE = /^[ \t]*\*\*验证证据\*\*[ \t]*$/;
+const CONCLUSION_OR_EVIDENCE_HEADING_RE = /^[ \t]*\*\*(?:结论|验证证据)\*\*[ \t]*$/;
+
+function findEvidenceDivider(text) {
+  return findSectionDivider(text, EVIDENCE_HEADING_RE);
+}
+
+/**
+ * Format dense unformatted evidence paragraphs appended under `**结论**` or `**验证证据**`
+ * in execution session transcript messages, while preserving structured Markdown untouched.
+ */
+export function formatSessionConclusionMarkdown(raw) {
+  const text = String(raw ?? "");
+  if (!text.trim()) return text;
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const split = findSectionDivider(normalized, CONCLUSION_OR_EVIDENCE_HEADING_RE);
+  if (!split.matched || !split.evidence) return text;
+  const formatted = formatEvidenceMarkdown(split.evidence);
+  if (!formatted.markdown || formatted.markdown === split.evidence) return text;
+  if (split.hasDivider) {
+    return split.main
+      ? `${split.main}\n\n---\n\n${split.heading}\n\n${formatted.markdown}`
+      : `---\n\n${split.heading}\n\n${formatted.markdown}`;
+  }
+  return `${split.heading}\n\n${formatted.markdown}`;
 }
 
 /**

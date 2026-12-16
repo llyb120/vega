@@ -1,6 +1,8 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import MessageText from "./MessageText.vue";
+import { filesArchiveBase } from "./markdown.js";
 import {
   scheduleAuditActionLabel,
   scheduleAuditSourceLabel,
@@ -1552,7 +1554,10 @@ onBeforeUnmount(() => {
                     <span>{{ activeRunWaitText(item) }}</span>
                     <button v-if="item.activeRunId" type="button" class="link sm agenda-wait-link" @click="emit('open-task', item.activeRunId)">查看本轮</button>
                   </div>
-                  <span v-if="item.activeRunCheckpoint" class="agenda-active-wait-cp">恢复点：{{ item.activeRunCheckpoint }}</span>
+                  <div v-if="item.activeRunCheckpoint" class="agenda-active-wait-cp">
+                    <span class="agenda-active-wait-cp-label">恢复点：</span>
+                    <MessageText class="agenda-active-wait-cp-body" :text="item.activeRunCheckpoint" :archive-base="filesArchiveBase(employeeId, item.activeRunId || item.taskId)" />
+                  </div>
                 </div>
                 <p v-if="lastAuditHintText(item)" class="agenda-audit-hint" :class="{ blocked: item.lastAudit?.action === 'chat_overwrite_blocked' }">
                   <Icon name="file-text" :size="12" />
@@ -2579,11 +2584,38 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
 }
 .agenda-active-wait-cp {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
   color: var(--muted);
   font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+}
+.agenda-active-wait-cp-label {
+  flex: none;
+  color: var(--muted);
+}
+.agenda-active-wait-cp-body {
+  min-width: 0;
+  flex: 1;
+  color: var(--text-2);
+  font-size: inherit;
+  line-height: inherit;
+}
+.agenda-active-wait-cp-body :deep(.markdown-body) {
+  overflow-wrap: anywhere;
+}
+.agenda-active-wait-cp-body :deep(.markdown-body p) {
+  margin: 0 0 3px;
+}
+.agenda-active-wait-cp-body :deep(.markdown-body > :last-child) {
+  margin-bottom: 0;
+}
+.agenda-active-wait-cp-body :deep(.markdown-body ul),
+.agenda-active-wait-cp-body :deep(.markdown-body ol) {
+  margin: 0 0 3px;
+  padding-left: 16px;
 }
 .agenda-audit-hint {
   display: flex;

@@ -50,6 +50,11 @@ import type { ArtifactReview } from "../../shared/artifact-annotations";
 import { chainAncestors, sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
 import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 import {
+  formatUserFacingPhaseAuditStep,
+  sanitizeTaskForDisplay,
+  sanitizeUserFacingPhaseAuditText,
+} from "../../shared/phase-audit-display";
+import {
   ASSIST_KINDS,
   ASSIST_SETTINGS_ROUTES,
   CREDENTIAL_FIELD_TYPES,
@@ -1114,7 +1119,7 @@ const settleAssist = (title: string): TaskAssist => ({
 const unfinishedSteps = (plan: Obj[] | undefined) => (plan || []).flatMap((step, index) =>
   step.status === "completed" ? [] : [{ index: index + 1, content: step.content }]);
 const unfinishedText = (steps: { index: number; content: string }[]) =>
-  steps.length ? `未完成步骤：\n${steps.map((step) => `${step.index}. ${step.content}`).join("\n")}\n` : "";
+  steps.length ? `未完成步骤：\n${steps.map((step) => `${step.index}. ${formatUserFacingPhaseAuditStep(step.content)}`).join("\n")}\n` : "";
 const partialKey = (t: Task, steps: { index: number; content: string }[]) => JSON.stringify({ revision: t.revision || 0, steps });
 // Keep stored approvals readable; display order and indexes are not part of the approved scope.
 const matchesApprovedPartial = (t: Task, steps: { content: string }[], allowSubset = false) => {
@@ -3106,7 +3111,8 @@ export class Employee {
     }
     const report = await this.partialReport(task);
     const detail = report ? { ...task, partialReport: report } : task;
-    return opts?.stepSummaries ? (withoutStepOutputs(detail) as Task) : detail;
+    const base = opts?.stepSummaries ? (withoutStepOutputs(detail) as Task) : detail;
+    return sanitizeTaskForDisplay(base);
   }
   /** Batch task status map scoped to this employee (used by chat delivery bubbles to avoid false "deleted" state). */
   async taskStatusMap(ids: string[]): Promise<Record<string, string>> {
@@ -5438,7 +5444,7 @@ export class Employee {
                   changedSteps: references,
                   ...(phaseAudit.anomalies.length ? { phaseAuditAnomalies: phaseAudit.anomalies } : {}),
                   next: (phaseDescriptors.length
-                    ? "宿主阶段审计检测到未完结、被锁暂停、检查点中止或未验证的子阶段（已列入 changedSteps）；请在续做/补验后，或在 outlineReview 中逐项如实说明状态与依据（切勿在无后续验证工具调用时标为 met；确需部分交付请标为 unmet 并走确认）。"
+                    ? "宿主阶段审计检测到未完结、被锁暂停、检查点中止或未验证的子阶段（已列入 changedSteps）；请在续做/补验后，或在 outlineReview 中逐项如实说明状态与依据（切勿在无后续验证工具调用时标为 met；确需部分交付请标为 unmet 并走确认；勿将 `[阶段审计 · ...]` 内部标签或阶段会话 ID 复制到面向用户的 summary、caveats 或 task_ask_user 文案中）。"
                     : "计划可重写、合并或删改，旧步骤只是线索而非必须照搬。对照原始任务、工作原则和用户最新变更，逐项核对要求与实际回执后用 outlineReview 交付；changedSteps 每条也须在 requirement 原样列出（或用 changedStep 序号）并说明完成或不适用的依据。未完成应继续、按授权澄清或等待，确需部分交付才标 cancelled 并请求确认。") + bodySavedHint,
                 };
               }
@@ -5474,7 +5480,8 @@ export class Employee {
               }
               if (unmet.length && !accepted) {
                 t.status = "approval";
-                t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？拒绝后继续原任务。\n当前成果：" + (summary?.trim() || clip(evidence, 400)) + "\n" + unfinishedText(unmet);
+                const approvalSummary = sanitizeUserFacingPhaseAuditText(summary?.trim() || clip(evidence, 400));
+                t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？拒绝后继续原任务。\n当前成果：" + approvalSummary + "\n" + unfinishedText(unmet);
                 t.partialDelivery = partialKey(t, unmet);
                 t.partialReportRefs = cited.refs;
                 delete t.approvedPartial;
@@ -5584,8 +5591,9 @@ export class Employee {
                 );
               }
               if (caveats?.length) {
-                t.caveats = caveats;
-                const caveatsBlock = `[注意事项 / 未验证项]\n${caveats.map((c, idx) => `${idx + 1}. ${c}`).join("\n")}`;
+                const cleanCaveats = [...new Set(caveats.map((c) => formatUserFacingPhaseAuditStep(c)).filter(Boolean))];
+                t.caveats = cleanCaveats;
+                const caveatsBlock = `[注意事项 / 未验证项]\n${cleanCaveats.map((c, idx) => `${idx + 1}. ${c}`).join("\n")}`;
                 if (!t.completion.includes("[注意事项 / 未验证项]")) {
                   t.completion = t.completion ? `${t.completion}\n${caveatsBlock}` : caveatsBlock;
                 }
@@ -5777,9 +5785,10 @@ export class Employee {
                     revision: t.revision || 0,
                   };
                   const header = `[高危 Git 操作审批 · ${blocked.kind}]\n待审批操作：${blocked.summary}\n命令：${clip(blocked.command, 600)}${blocked.cwd ? `\n目录：${blocked.cwd}` : ""}`;
-                  t.approval = content.includes(blocked.command.slice(0, 80)) ? content : `${header}\n\n申请说明：${content}`;
+                  const cleanContent = sanitizeUserFacingPhaseAuditText(content);
+                  t.approval = cleanContent.includes(blocked.command.slice(0, 80)) ? cleanContent : `${header}\n\n申请说明：${cleanContent}`;
                 } else {
-                  t.approval = content;
+                  t.approval = sanitizeUserFacingPhaseAuditText(content);
                 }
                 t.status = "approval";
                 if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
@@ -5788,7 +5797,9 @@ export class Employee {
               if (action === "help") {
                 if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
               const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
-                const resolvedText = await this.store.files.resolveTaskScreenshots(archive, content);
+                const resolvedText = sanitizeUserFacingPhaseAuditText(
+                  await this.store.files.resolveTaskScreenshots(archive, content),
+                );
                 const assist = await this.buildWaitingAssist(t, a.assist, resolvedText, now, s.ownerId);
                 // Persist the host's exact descriptors in the displayed waiver, including the
                 // current status/checks. A model-provided paraphrase cannot waive a new gap.
@@ -5815,7 +5826,7 @@ export class Employee {
                 delete t.deliverableNeeded;
                 t.status = "waiting";
                 let waitingText = resolvedText;
-                if (waived.some((step) => !resolvedText.includes(step))) {
+                if (waived.some((step) => !resolvedText.includes(step) && !resolvedText.includes(formatUserFacingPhaseAuditStep(step)))) {
                   const numbered = waived.map((step, i) => {
                     const planIdx = (t.plan || []).findIndex((p: Obj) => typeof p?.content === "string" && p.content.trim() === step);
                     return { index: planIdx >= 0 ? planIdx + 1 : i + 1, content: step };
@@ -7091,7 +7102,7 @@ export class Employee {
               const settleAccepted = choseSettle && unfinished.length > 0 && t.waiting.includes(unfinishedText(unfinished));
               const assistPartialOpt = !choseSettle ? matchPartialDeliveryOption(t.waitingAssist, answerText) : undefined;
               const assistPartialSteps = assistPartialOpt?.waiveSteps?.length &&
-                assistPartialOpt.waiveSteps.every((step) => t.waiting?.includes(step))
+                assistPartialOpt.waiveSteps.every((step) => t.waiting?.includes(step) || t.waiting?.includes(formatUserFacingPhaseAuditStep(step)))
                 ? assistPartialOpt.waiveSteps.map((content, index) => ({ index: index + 1, content }))
                 : [];
               const chosePartial = choseSettle || !!assistPartialOpt;

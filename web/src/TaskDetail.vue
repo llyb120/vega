@@ -288,11 +288,10 @@ const activeChildWaitCount = computed(() => {
 const activeChildHandoffPending = computed(() =>
   Boolean(props.activeScheduleRun?.waitYieldToNextCycle || props.task?.scheduleStats?.activeRunHandoffPending),
 );
-const activeChildCheckpoint = computed(() => {
-  const raw = String(props.activeScheduleRun?.checkpoint || props.task?.scheduleStats?.activeRunCheckpoint || "").replace(/\s+/g, " ").trim();
-  if (!raw) return "";
-  return raw.length > 120 ? raw.slice(0, 119) + "…" : raw;
-});
+const activeChildCheckpoint = computed(() =>
+  String(props.activeScheduleRun?.checkpoint || props.task?.scheduleStats?.activeRunCheckpoint || "").trim(),
+);
+const activeChildArchiveBase = computed(() => filesArchiveBase(props.employeeId, activeChildId.value || props.task?.id));
 const childNextCheckAt = computed(() => {
   const raw = props.task?.nextCheckAt || 0;
   return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : 0;
@@ -653,7 +652,10 @@ async function runScheduleAction(action) {
       <MessageText :text="task.text" />
       <p v-if="task.status === 'recovering' && task.recovery?.waitClient" class="detail-note" role="status"><Icon name="laptop" :size="14" />等待本机客户端上线后自动继续执行{{ task.recovery?.reason ? '（' + task.recovery.reason + '）' : '' }}</p>
       <p v-else-if="task.status === 'queued' && task.queueReason" class="detail-note" role="status"><Icon name="clock" :size="14" />{{ task.queueReason }}</p>
-      <p v-if="task.handoffState?.note || task.handoffState?.error" class="detail-note" role="status"><Icon :name="task.handoffState?.error ? 'alert' : 'server'" :size="14" />{{ task.handoffState?.error || task.handoffState.note }}</p>
+      <div v-if="task.handoffState?.note || task.handoffState?.error" class="detail-note handoff-note" role="status">
+        <Icon :name="task.handoffState?.error ? 'alert' : 'server'" :size="14" />
+        <MessageText class="handoff-note-body" :text="task.handoffState?.error || task.handoffState.note" :archive-base="archiveBase" />
+      </div>
       <div v-if="!readonly && handoff && !isTemplate && !task.execution?.localAgent && !['running', 'done', 'sealed'].includes(task.status) && clients?.length" class="handoff">
         <label>交到本机 <select v-model="clientId" aria-label="选择执行客户端"><option value="">选择在线客户端</option><option v-for="client in clients" :key="client.id" :value="client.id">{{ (client.name || '客户端') + ' · ' + String(client.id).slice(0, 8) }}</option></select></label>
         <button type="button" class="sm" :disabled="busy || !clientId" @click="moveToClient">交接</button>
@@ -696,26 +698,29 @@ async function runScheduleAction(action) {
         </div>
       </div>
 
-      <button
+      <div
         v-if="activeChildDeferred"
-        type="button"
         class="schedule-active-banner deferred"
-        @click="emit('select-task', activeChildId)"
       >
-        <span class="banner-main">
-          <span class="banner-head">
-            <Icon name="clock" :size="14" />
-            <strong>本轮等待外部结果（不影响模板周期）</strong>
-            <span v-if="activeChildWaitCount" class="banner-pill">第 {{ activeChildWaitCount }} 次等待</span>
-            <span v-if="activeChildHandoffPending" class="banner-pill handoff">触及周期边界 · 将交接至下轮</span>
-          </span>
+        <div class="banner-main">
+          <div class="banner-top">
+            <span class="banner-head">
+              <Icon name="clock" :size="14" />
+              <strong>本轮等待外部结果（不影响模板周期）</strong>
+              <span v-if="activeChildWaitCount" class="banner-pill">第 {{ activeChildWaitCount }} 次等待</span>
+              <span v-if="activeChildHandoffPending" class="banner-pill handoff">触及周期边界 · 将交接至下轮</span>
+            </span>
+            <button type="button" class="link sm banner-link" @click="emit('select-task', activeChildId)">查看本次运行<Icon name="right" :size="13" /></button>
+          </div>
           <span v-if="activeChildNextCheckAt" class="banner-meta">
             {{ activeChildHandoffPending ? "预计交接时刻：" : "预计复查时间：" }}{{ formatBeijing(activeChildNextCheckAt) }}
           </span>
-          <span v-if="activeChildCheckpoint" class="banner-checkpoint">恢复点：{{ activeChildCheckpoint }}</span>
-        </span>
-        <span class="banner-link">查看本次运行<Icon name="right" :size="13" /></span>
-      </button>
+          <div v-if="activeChildCheckpoint" class="banner-checkpoint">
+            <span class="banner-checkpoint-label">恢复点</span>
+            <MessageText class="banner-checkpoint-body" :text="activeChildCheckpoint" :archive-base="activeChildArchiveBase" />
+          </div>
+        </div>
+      </div>
       <button
         v-else-if="hasActiveChild"
         type="button"
@@ -864,7 +869,7 @@ async function runScheduleAction(action) {
         <div v-if="delivery.partial" class="delivery-caveats">
           <strong><Icon name="alert" :size="14" />未覆盖或待验证</strong>
           <ul v-if="delivery.caveats.length">
-            <li v-for="item in delivery.caveats" :key="item">{{ item }}</li>
+            <li v-for="item in delivery.caveats" :key="item"><MessageText class="caveat-item" :text="item" :archive-base="archiveBase" /></li>
           </ul>
           <p v-else>本次仅完成部分要求，具体范围请核对执行计划和验证证据。</p>
         </div>
@@ -1002,6 +1007,14 @@ async function runScheduleAction(action) {
 .detail-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .detail-time { margin-left: auto; color: var(--muted); font-size: 12px; }
 .detail-note { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.handoff-note { align-items: flex-start; }
+.handoff-note .icon-svg { flex: none; margin-top: 2px; }
+.handoff-note-body { min-width: 0; flex: 1; font-size: inherit; line-height: 1.55; }
+.handoff-note-body :deep(.markdown-body) { overflow-wrap: anywhere; }
+.handoff-note-body :deep(.markdown-body p) { margin: 0 0 4px; }
+.handoff-note-body :deep(.markdown-body > :last-child) { margin-bottom: 0; }
+.handoff-note-body :deep(.markdown-body ul),
+.handoff-note-body :deep(.markdown-body ol) { margin: 0 0 4px; padding-left: 18px; }
 .handoff { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .handoff label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .handoff select { width: auto; min-width: 160px; }
@@ -1037,14 +1050,17 @@ async function runScheduleAction(action) {
 .result-export-menu button { min-height: 28px; padding: 0 10px; border-color: var(--border); background: var(--surface); font-size: 12px; }
 .export-error { margin: 0; color: var(--danger); font-size: 12px; }
 .delivery-panel { min-width: 0; }
-.delivery-title, .delivery-caveats strong { display: inline-flex; align-items: center; gap: 6px; }
+.delivery-title, .delivery-caveats > strong { display: inline-flex; align-items: center; gap: 6px; }
 .delivery-title :deep(svg) { color: var(--accent); }
 .partial .delivery-title :deep(svg) { color: var(--warn); }
 .delivery-lead { font-size: 15px; line-height: 1.7; font-weight: 550; }
 .delivery-caveats { padding: 10px 12px; border-radius: var(--r-md); background: var(--warn-soft); font-size: 13px; line-height: 1.6; }
-.delivery-caveats strong { color: var(--warn); }
+.delivery-caveats > strong { color: var(--warn); }
 .delivery-caveats ul { margin: 4px 0 0; padding-left: 18px; }
 .delivery-caveats p { margin: 4px 0 0; }
+.delivery-caveats .caveat-item { font-size: inherit; line-height: inherit; }
+.delivery-caveats .caveat-item :deep(.markdown-body p) { margin: 0 0 4px; }
+.delivery-caveats .caveat-item :deep(.markdown-body > :last-child) { margin-bottom: 0; }
 .result-box > * + * { margin-top: 12px; }
 .result-box > .delivery-body:not(:first-child) { padding-top: 12px; border-top: 1px solid var(--border); }
 .deliverable-artifacts h4 { margin: 0 0 7px; font-size: 12px; color: var(--text-2); }
@@ -1118,14 +1134,23 @@ async function runScheduleAction(action) {
 .schedule-meta-cell .meta-v { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .schedule-active-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; height: auto; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border)); border-radius: var(--r-md); background: var(--accent-softer); color: var(--text); font-size: 12px; font-weight: 500; text-align: left; }
 .schedule-active-banner.warn { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
-.schedule-active-banner.deferred { align-items: flex-start; border-color: var(--border-strong); background: var(--surface); color: var(--text); }
+.schedule-active-banner.deferred { align-items: flex-start; border-color: var(--border-strong); background: var(--surface); color: var(--text); font-weight: 400; }
 .schedule-active-banner .banner-main { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.schedule-active-banner .banner-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .schedule-active-banner .banner-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text); }
 .schedule-active-banner .banner-head strong { font-weight: 600; }
 .schedule-active-banner .banner-pill { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .schedule-active-banner .banner-pill.handoff, .crumb-pill.handoff { background: var(--warn-soft); color: var(--warn); }
 .schedule-active-banner .banner-meta { color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-.schedule-active-banner .banner-checkpoint { color: var(--muted); font-size: 11.5px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
+.schedule-active-banner .banner-checkpoint { display: grid; gap: 2px; margin-top: 2px; padding-top: 6px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.schedule-active-banner .banner-checkpoint-label { color: var(--muted); font-size: 11px; font-weight: 600; }
+.schedule-active-banner .banner-checkpoint-body { min-width: 0; color: var(--text-2); font-size: 11.5px; line-height: 1.55; }
+.schedule-active-banner .banner-checkpoint-body :deep(.markdown-body) { overflow-wrap: anywhere; }
+.schedule-active-banner .banner-checkpoint-body :deep(.markdown-body p) { margin: 0 0 4px; }
+.schedule-active-banner .banner-checkpoint-body :deep(.markdown-body > :last-child) { margin-bottom: 0; }
+.schedule-active-banner .banner-checkpoint-body :deep(.markdown-body ul),
+.schedule-active-banner .banner-checkpoint-body :deep(.markdown-body ol) { margin: 0 0 4px; padding-left: 16px; }
+.schedule-active-banner .banner-checkpoint-body :deep(.markdown-body pre) { overflow-x: auto; max-width: 100%; }
 .schedule-active-banner .banner-link { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; color: var(--accent-text); font-weight: 600; flex: none; }
 .schedule-child-wait { display: grid; gap: 5px; padding: 10px 14px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface-2); font-size: 12px; }
 .child-wait-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text); }

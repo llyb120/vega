@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { archiveURL, renderMarkdown, renderInline, filesArchiveBase } from "../web/src/markdown.js";
 import {
   formatEvidenceMarkdown,
+  formatSessionConclusionMarkdown,
   parseTaskResultSections,
   splitTopLevelSemicolons,
 } from "../web/src/task-result-format.js";
@@ -619,4 +620,35 @@ test("archiveURL and debug markdown routing rewrite archive images without affec
   }
   assert(renderMarkdown(`![图](/api/blobs/${blob})`, { debug: true }).html.includes(`src="/api/debug/blobs/${blob}"`));
   assert(renderMarkdown(`![图](/api/blobs/${blob})`, { debug: false }).html.includes(`src="/api/blobs/${blob}"`));
+});
+
+test("formatSessionConclusionMarkdown formats dense conclusion/evidence blocks while keeping structured Markdown intact", () => {
+  const dense = [
+    "# 排查报告",
+    "",
+    "正文结论见下。",
+    "",
+    "---",
+    "",
+    "**结论**",
+    "",
+    "实测站点 example.test（只读）。1) overview: POST /api/kpi 响应 rank:0；抽查 3 款游戏均 rank:0。2) stats: DOM 为 span.subtext；Metrics 多选不进依赖。",
+  ].join("\n");
+  const formatted = formatSessionConclusionMarkdown(dense);
+  assert(formatted.startsWith("# 排查报告\n\n正文结论见下。\n\n---\n\n**结论**\n\n- 实测站点 example.test（只读）。\n- 1) overview:"), formatted);
+  assert(formatted.includes("\n- 抽查 3 款游戏均 rank:0。\n- 2) stats: DOM 为 span.subtext\n- Metrics 多选不进依赖。"), formatted);
+
+  // Heading at line 0 also formats dense text.
+  const leading = "**结论**\n\n第一项结果；第二项结果";
+  assert.equal(formatSessionConclusionMarkdown(leading), "**结论**\n\n- 第一项结果\n- 第二项结果");
+
+  // Already-structured Markdown or plain short summary stays untouched.
+  const structured = "正文\n\n---\n\n**结论**\n\n- 已完成验证\n- 无回归";
+  assert.equal(formatSessionConclusionMarkdown(structured), structured);
+  const shortSummary = "正文\n\n---\n\n**结论**\n\n已完成核查，未发现异常。";
+  assert.equal(formatSessionConclusionMarkdown(shortSummary), shortSummary);
+
+  // Fenced code blocks containing `**结论**` are ignored.
+  const fenced = "说明\n\n```md\n---\n\n**结论**\n\n项目 A；项目 B\n```";
+  assert.equal(formatSessionConclusionMarkdown(fenced), fenced);
 });
