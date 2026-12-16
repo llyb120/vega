@@ -4,7 +4,7 @@ import { mentionSignature, renderMarkdown, splitStreamingMarkdown } from "./mark
 import { useStreamingText } from "./streaming-text.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 
-const props = defineProps({ text: String, streaming: Boolean, archiveBase: String, debug: Boolean });
+const props = defineProps({ text: String, streaming: Boolean, archiveBase: String, debug: Boolean, annotateImage: Function });
 const text = useStreamingText(() => props.text || "", () => props.streaming, 120, onBeforeUnmount);
 // @名称 of people the reader knows are highlighted; employees the reader can open become links.
 const mentions = inject("mentions", null);
@@ -95,7 +95,7 @@ async function copy(event) {
     }, 1500);
     return;
   }
-  if (!event.ctrlKey && !event.metaKey && !event.shiftKey && openImageFromEvent(event, event.currentTarget)) {
+  if (!event.ctrlKey && !event.metaKey && !event.shiftKey && openImageFromEvent(event, event.currentTarget, props.annotateImage)) {
     event.preventDefault();
   }
 }

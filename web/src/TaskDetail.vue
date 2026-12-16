@@ -367,12 +367,18 @@ const childTriggerLabel = computed(() =>
 );
 const resumable = computed(() => !isTemplate.value && activeAction.value !== "stop" && ["failed", "stopped"].includes(props.task.status));
 const progress = computed(() => planProgress(props.task.plan));
-const annotationTargets = ref(null);
+const annotationTargets = ref(null), initialImage = ref(null);
+function openAnnotations(targets, image) {
+  initialImage.value = image || null;
+  annotationTargets.value = targets;
+}
 const canAnnotate = computed(() => !props.readonly && !!props.act && !isTemplate.value &&
   !["cancelled", "sealed"].includes(props.task.status) && (props.task.status !== "approval" || !!props.task.partialDelivery));
 function noteCount(targets) {
   return (props.task.artifactReviews || []).reduce((count, r) => count + (targets.includes(r.target) ? r.notes.length : 0), 0);
 }
+const annotateDeliveryImage = computed(() => props.task.status === "done" && canAnnotate.value
+  ? image => openAnnotations([DELIVERY], image) : undefined);
 const deliveryNotes = computed(() => noteCount([DELIVERY]));
 function annotated(result) {
   annotationTargets.value = null;
@@ -578,12 +584,12 @@ async function runScheduleAction(action) {
           <h3>交付产物<span class="plan-count">{{ artifacts.count }}</span></h3>
           <div class="deliverable-cards">
             <PreviewCard v-if="task.preview?.url" :preview="task.preview" />
-            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" />
+            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
           </div>
         </section>
         <section v-if="mergedStepOutputs.length" ref="artifactsStepsEl" class="detail-section step-outputs">
           <h3>步骤产物<span class="plan-count">{{ mergedStepOutputs.length }}</span></h3>
-          <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :class="{ targeted: highlightedArtifactKey === key }" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="annotationTargets = targets" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
+          <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :class="{ targeted: highlightedArtifactKey === key }" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="openAnnotations(targets, $event)" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
         </section>
         <div v-if="!loadingArtifacts && !artifactTabCount" class="artifacts-empty">
           <Icon name="file" :size="20" />
@@ -801,7 +807,7 @@ async function runScheduleAction(action) {
       <div class="result-head">
         <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
         <div ref="exportWrap" class="result-export">
-          <button v-if="(task.status === 'done' && canAnnotate) || deliveryNotes" type="button" class="ghost sm annotate" :disabled="busy" @click="annotationTargets = [DELIVERY]"><Icon name="edit" :size="14" />批注{{ deliveryNotes ? ' · ' + deliveryNotes : '' }}</button>
+          <button v-if="(task.status === 'done' && canAnnotate) || deliveryNotes" type="button" class="ghost sm annotate" :disabled="busy" @click="openAnnotations([DELIVERY])"><Icon name="edit" :size="14" />批注{{ deliveryNotes ? ' · ' + deliveryNotes : '' }}</button>
           <template v-if="canExport">
           <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
           <button v-if="canPreview" type="button" class="ghost sm result-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />报告预览</button>
@@ -816,7 +822,7 @@ async function runScheduleAction(action) {
       </div>
       <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
       <div class="result-box" :class="{ failed: task.status === 'failed' }">
-        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" :archive-base="archiveBase" />
+        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
         <div v-if="delivery.partial" class="delivery-caveats">
           <strong><Icon name="alert" :size="14" />未覆盖或待验证</strong>
           <ul v-if="delivery.caveats.length">
@@ -828,17 +834,17 @@ async function runScheduleAction(action) {
           <h4>交付产物 <span>{{ artifacts.count }}</span></h4>
           <div class="deliverable-cards">
             <PreviewCard v-if="task.preview?.url" :preview="task.preview" />
-            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" />
+            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
           </div>
         </div>
-        <MessageText v-if="parsedResult.mainContent" class="delivery-body" :text="parsedResult.mainContent" :archive-base="archiveBase" />
+        <MessageText v-if="parsedResult.mainContent" class="delivery-body" :text="parsedResult.mainContent" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
         <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
           <summary class="result-evidence-summary">
             <span class="result-evidence-label">验证证据</span>
             <span v-if="parsedResult.evidenceCount > 1" class="result-evidence-count">{{ parsedResult.evidenceCount }} 项</span>
           </summary>
           <div class="result-evidence-body">
-            <MessageText :text="parsedResult.evidenceContent" :archive-base="archiveBase" />
+            <MessageText :text="parsedResult.evidenceContent" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
           </div>
         </details>
       </div>
@@ -860,7 +866,7 @@ async function runScheduleAction(action) {
 
     <section v-if="mergedStepOutputs.length" class="detail-section step-outputs">
       <h3>步骤产物</h3>
-      <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="annotationTargets = targets" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
+      <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="openAnnotations(targets, $event)" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
     </section>
 
     <section v-if="!readonly && task.status === 'done' && suggestions.length && saveMemory" class="detail-section settle">
@@ -929,7 +935,7 @@ async function runScheduleAction(action) {
         <button v-if="ended && !canControlSchedule" type="button" class="danger-text" :disabled="busy" @click="run('remove')"><Icon name="trash" :size="14" />删除记录</button>
       </template>
     </footer>
-    <ArtifactAnnotations v-if="annotationTargets" :task="task" :targets="annotationTargets" :employee-id="employeeId"
+    <ArtifactAnnotations v-if="annotationTargets" :initial-image="initialImage" :task="task" :targets="annotationTargets" :employee-id="employeeId"
       :readonly="!canAnnotate" :act="act" @close="annotationTargets = null" @submitted="annotated" />
   </article>
 </template>

@@ -433,6 +433,11 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .vega-lightbox-meta { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 13px; color: #d8deec; }
 .vega-lightbox-count { flex: none; padding: 2px 8px; border-radius: 999px; background: rgb(255 255 255 / 14%); font-size: 12px; font-variant-numeric: tabular-nums; }
 .vega-lightbox-caption { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 520px) {
+  .vega-lightbox-bar:has(.vega-lightbox-annotate) { flex-wrap: wrap; gap: 6px; padding: 8px; }
+  .vega-lightbox-bar:has(.vega-lightbox-annotate) .vega-lightbox-actions { flex: 1 0 100%; justify-content: flex-end; gap: 4px; }
+  .vega-lightbox-bar:has(.vega-lightbox-annotate) .vega-lightbox-btn { padding: 0 6px; min-height: 34px; }
+}
 .vega-lightbox-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .vega-lightbox-btn { min-height: 30px; padding: 0 11px; border: 1px solid rgb(255 255 255 / 22%); border-radius: 8px; background: rgb(255 255 255 / 10%); color: #fff; font-size: 12px; font-weight: 500; cursor: pointer; }
 .vega-lightbox-btn:hover:not(:disabled) { border-color: rgb(255 255 255 / 45%); background: rgb(255 255 255 / 20%); color: #fff; }
