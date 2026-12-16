@@ -9,13 +9,20 @@ const busy = ref(false),
   reuseAdmin = ref(true),
   sceneModes = ref({ lightweight: "inherit", coding: "inherit", computer: "inherit", ui_polish: "inherit" }),
   choices = ref({ lightweight: [], coding: [], computer: [], ui_polish: [] });
-const scenes = [
+const schedulerRoles = {
+  scheduler_main: ["新版 · 主执行模型", "在一个长程会话内完成编码、测试和交付。留空沿用沟通与任务起步模型。"],
+  planner: ["新版 · 规划器", "按需分析复杂需求并给出验收标准。留空由主模型自行规划。"],
+  verifier: ["新版 · 验证器", "按需复核实现和测试。同一模型的规划与验证共用会话。留空由主模型自检。"],
+  audit: ["新版 · 交付审计", "独立核对成果、工作回执与覆盖范围。留空沿用沟通与任务起步模型。"],
+};
+const scenes = computed(() => [
   ["lightweight", "沟通与任务起步"],
   ["coding", "编码"],
   ["computer", "浏览器操作"],
   ["ui_polish", "UI 视觉精调"],
-];
-const optionalScene = (key) => key === "ui_polish";
+  ...(props.personal ? [] : Object.entries(schedulerRoles).map(([key, [label]]) => [key, label])),
+]);
+const optionalScene = (key) => key === "ui_polish" || !!schedulerRoles[key];
 const variantName = (v) => (v === "niu-m" ? "Epic" : v);
 const adminSceneReady = computed(() => props.config?.adminSceneReady || {});
 function isInheriting(key) {
@@ -57,7 +64,7 @@ function selectedLabel(key, model) {
   return entries.value.find((m) => m.id === model && (!needsImages || m.images))?.name || displayId + "（暂不可用）";
 }
 const incomplete = computed(() =>
-  scenes
+  scenes.value
     .filter(([key]) => {
       if (props.personal) {
         if (reuseAdmin.value || sceneModes.value[key] !== "override") return false;
@@ -75,7 +82,7 @@ watch(
       reuseAdmin.value = props.config?.reuseAdmin !== false;
       const nextModes = {};
       const nextChoices = {};
-      for (const [key] of scenes) {
+      for (const [key] of scenes.value) {
         const raw = props.config?.scenes?.[key];
         nextModes[key] = raw && !Array.isArray(raw) && raw.mode === "override" ? "override" : "inherit";
         const list = raw && !Array.isArray(raw) ? (raw.models || []) : Array.isArray(raw) ? raw : [];
@@ -87,7 +94,7 @@ watch(
     }
     executor.value = props.config?.codingExecutor || "model";
     choices.value = Object.fromEntries(
-      scenes.map(([key]) => {
+      scenes.value.map(([key]) => {
         const raw = props.config?.scenes?.[key];
         const list = Array.isArray(raw) ? raw : [];
         return [key, list.map(asRow)];
@@ -149,9 +156,9 @@ async function save() {
         emit("error", "以下自定义场景尚未选择个人模型，请选择模型或切换为「复用管理员配置」：" + incomplete.value.join("、"));
         return;
       }
-      const allInherit = scenes.every(([key]) => sceneModes.value[key] !== "override");
+      const allInherit = scenes.value.every(([key]) => sceneModes.value[key] !== "override");
       const scenesPayload = Object.fromEntries(
-        scenes.map(([key]) => [
+        scenes.value.map(([key]) => [
           key,
           {
             mode: sceneModes.value[key] === "override" ? "override" : "inherit",
@@ -177,7 +184,7 @@ async function save() {
     delete next.model;
     next.codingExecutor = executor.value;
     next.scenes = Object.fromEntries(
-      scenes.map(([key]) => [
+      scenes.value.map(([key]) => [
         key,
         [...new Set(choices.value[key].map((row) => row.model).filter(Boolean))],
       ]),
@@ -233,7 +240,7 @@ async function save() {
         <header>
           <div class="scene-title">
             <h4>{{ label }}</h4>
-            <span v-if="!personal" class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : (key === 'ui_polish' ? '自动回退' : '未配置') }}</span>
+            <span v-if="!personal" class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : (['ui_polish','scheduler_main','audit'].includes(key) ? '自动回退' : '未配置') }}</span>
             <span v-else class="hint">{{ isInheriting(key) ? '复用管理员' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个个人模型' : (key === 'ui_polish' ? '自动回退' : '未选模型') }}</span>
           </div>
           <div v-if="personal" class="mode-switch" role="group" :aria-label="label + '模型来源'">
@@ -255,7 +262,8 @@ async function save() {
             >使用我的模型</button>
           </div>
         </header>
-        <p v-if="key === 'lightweight'" class="hint">新任务与沟通会话从这里起步；留空则无法运行。</p>
+        <p v-if="schedulerRoles[key]" class="hint">{{ schedulerRoles[key][1] }}</p>
+        <p v-else-if="key === 'lightweight'" class="hint">新任务与沟通会话从这里起步；留空则无法运行。</p>
         <p v-else-if="key === 'coding'" class="hint">实际进入编码工作时才升级；后续按需求继续编码或回到轻量，原任务历史不变。</p>
         <p v-else-if="key === 'computer'" class="hint">仅显示支持图片的模型；留空则无法启动浏览器执行。</p>
         <p v-else-if="key === 'ui_polish'" class="hint">可选：用于前端界面样式、布局与视觉调优/核验（仅显示支持图片的模型）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>

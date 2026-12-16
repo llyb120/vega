@@ -1158,3 +1158,27 @@ test('createProgressWatchdog Layer 2/3: unlimited healthy auto-extension, low-ca
   );
   assert.equal(leapDog.stats().extensionsUsed, 2);
 });
+
+test("async code evidence only credits checks of the current edit, including polled jobs", () => {
+  const rows: any[] = [];
+  function tool(name: string, args: object, value: object) {
+    const id = String(rows.length);
+    rows.push({ role: "assistant", calls: [{ id, name, arguments: args }] },
+      { role: "tool", callId: id, name, text: JSON.stringify(value) });
+  }
+  const passes = () => (extractPhaseEvidence("code_agent", rows, undefined, true).evidence as any).passedChecks;
+  const check = { command: "npm test" };
+  tool("bash", check, { exitCode: 0 });
+  tool("bash", check, { running: true, jobId: 5 });
+  tool("edit", { path: "/repo/app.ts" }, { bytes: 1 });
+  tool("bash_poll", { job_id: 5 }, { exitCode: 0 });
+  assert.equal(passes(), 0);
+  tool("bash", check, { exitCode: 0 });
+  assert.equal(passes(), 1);
+  tool("bash", check, { exitCode: 1 });
+  assert.equal(passes(), 0);
+  tool("bash", check, { exitCode: 0 });
+  tool("write", { path: "/repo/other.ts" }, { bytes: 3 });
+  assert.deepEqual(buildCodeCheckpointLedger(rows, undefined, true).passedChecks, []);
+  assert.equal(passes(), 0);
+});

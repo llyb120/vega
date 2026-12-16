@@ -10,6 +10,7 @@ import {
 } from "../../shared/sleep-schedule";
 const props = defineProps({
   employee: Object,
+  admin: Boolean,
   api: Function,
   saving: Boolean,
   sleepSaving: Boolean,
@@ -19,6 +20,7 @@ const props = defineProps({
 });
 const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
 
+const useNewScheduler = ref(false);
 const draftName = ref("");
 const draftInstruction = ref("");
 const leaveConfirm = ref(false);
@@ -48,6 +50,7 @@ function isScheduleDraftModifiedFromSync() {
 }
 
 function syncFromProp() {
+  useNewScheduler.value = props.employee?.useNewScheduler === true;
   draftName.value = props.employee?.name ?? "";
   draftInstruction.value = props.employee?.instruction ?? "";
   leaveConfirm.value = false;
@@ -62,6 +65,7 @@ function syncSleepScheduleFromProp() {
 }
 
 const dirty = computed(() =>
+  (props.admin && useNewScheduler.value !== (props.employee?.useNewScheduler === true)) ||
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
 );
@@ -163,7 +167,7 @@ watch(() => props.employee?.id, () => {
 }, { immediate: true });
 
 watch(
-  () => [props.employee, props.employee?.name, props.employee?.instruction],
+  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.useNewScheduler],
   ([emp]) => {
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
@@ -200,6 +204,7 @@ function onSave() {
   if (props.saving) return;
   leaveConfirm.value = false;
   const payload = { name: draftName.value, instruction: draftInstruction.value };
+  if (props.admin && useNewScheduler.value !== (props.employee?.useNewScheduler === true)) payload.useNewScheduler = useNewScheduler.value;
   const emp = props.employee;
   const prevName = emp?.name;
   const prevInstruction = emp?.instruction;
@@ -276,6 +281,11 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
           <div class="form-grid">
             <label>姓名<input v-model="draftName" maxlength="80" required /></label>
             <label>私有工作原则<textarea v-model="draftInstruction" rows="6" maxlength="8000" placeholder="例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
+          </div>
+          <div v-if="admin" class="scheduler-choice">
+            <label><input type="checkbox" v-model="useNewScheduler" :disabled="saving" /> 使用新版调度器</label>
+            <p class="hint">仅此 BOT 的新执行会话生效。主模型持续执行，可并行委派专家，并在交付前核对证据和覆盖范围。已有会话、定时任务与外部编码 CLI 沿用原流程。</p>
+            <p class="hint">可在「设置 → 场景模型」配置主执行模型、规划器、验证器和审计模型。</p>
           </div>
           <div v-if="leaveConfirm" class="unsaved-bar" role="alert">
             <span>你有未保存的修改，确定放弃并返回对话？</span>
@@ -408,6 +418,10 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
   </div>
 </template>
 <style scoped>
+.scheduler-choice { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.scheduler-choice label { display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600; }
+.scheduler-choice input { width:16px; height:16px; margin:0; }
+.scheduler-choice p { margin:6px 0 0; line-height:1.6; }
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(300px, 1fr); gap: 16px; align-items: start; max-width: 1100px; }
 .main-col, .side { display: grid; gap: 16px; }
 .main-col > .card + .card, .side > .card + .card { margin-top: 0; }

@@ -2,6 +2,11 @@ import { isSuccessfulObservation } from "./agent-phase";
 import type { Message } from "./store";
 import { assert, type Obj } from "./util";
 
+// Additional host observations for the opt-in scheduler. Keep the legacy source set stable.
+const WORK_SOURCES = new Set([
+  "edit", "write", "browser_tabs", "ui_capture_element", "ui_sample_pixels", "ui_visual_diff",
+  "ui_inspect_styles", "ui_spec_check", "ui_snapshot_sandbox", "appuse_view", "appuse_elements",
+]);
 // A row represents a check (e.g. page + panel + role), not necessarily a URL.
 export type CoverageItem = {
   id: string;
@@ -31,15 +36,16 @@ function field(raw: unknown, max: number, name: string) {
 
 // Anchor a short excerpt to a successful observation in THIS phase. A single
 // batch observation may legitimately cover many objects. No URL-count heuristic.
-function observationLookup(rows: readonly Message[], since: number) {
+function observationLookup(rows: readonly Message[], since: number, extended: boolean) {
   const success = new Map<Message, boolean>();
   return (quote: string) => {
     const escaped = JSON.stringify(quote).slice(1, -1);
     return rows.findLast(m => {
-      if (m.role !== "tool" || (m.seq ?? 0) <= since || !SOURCES.has(m.name || "")) return false;
+      if (m.role !== "tool" || (m.seq ?? 0) <= since || (!SOURCES.has(m.name || "") && !(extended && WORK_SOURCES.has(m.name || "")))) return false;
+      if (extended && (m.skillReplayHash || (m.name === "ui_spec_check" && /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")))) return false;
       if (!m.text?.includes(quote) && !(escaped !== quote && m.text?.includes(escaped)) &&
           !m.images?.some(image => image.url === quote)) return false;
-      if (!success.has(m)) success.set(m, isSuccessfulObservation(m));
+      if (!success.has(m)) success.set(m, isSuccessfulObservation(m, extended));
       return success.get(m);
     })?.seq;
   };
@@ -47,11 +53,11 @@ function observationLookup(rows: readonly Message[], since: number) {
 
 // Apply one atomic delta. Rediscovering an id without a status is idempotent.
 // Explicit pending reopens a check, e.g. after discovering a hidden panel.
-export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Message[]): Coverage {
+export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Message[], extended = false): Coverage {
   const batch = delta.items ?? [];
   assert(Array.isArray(batch) && batch.length <= COVERAGE_BATCH, `coverage.items 每批最多 ${COVERAGE_BATCH} 项`);
   const items = new Map(current.items.map(i => [i.id, i]));
-  const source = observationLookup(rows, current.since);
+  const source = observationLookup(rows, current.since, extended);
   const seen = new Set<string>();
   let changed = false;
   for (const item of batch) {
@@ -63,9 +69,10 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     const status = item.status ?? "pending";
     assert(status === "pending" || status === "verified" || status === "blocked", "coverage.status 无效");
     const evidence = status === "pending" ? undefined : field(item.evidence, 240, "evidence");
-    if (old?.status === status && old?.evidence === evidence) continue;
+    if (old?.status === status && old?.evidence === evidence && (!extended || status !== "verified")) continue;
     const seq = status === "verified" ? source(evidence!) : undefined;
     assert(status !== "verified" || seq, `${id} 缺少本阶段成功工具回执中的原文；请引用短原文或截图 URL，无法确认则保留 pending`);
+    if (old?.seq === seq && old?.status === status && old?.evidence === evidence) continue;
     items.set(id, { id, status, ...(evidence && { evidence }), ...(seq && { seq }) });
     changed = true;
   }

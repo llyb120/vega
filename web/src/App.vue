@@ -2580,6 +2580,7 @@ async function saveEmployeeSettings(payload) {
       action: "settings",
       name: nextName,
       instruction: nextInstruction,
+      ...(isAdmin.value && typeof payload?.useNewScheduler === "boolean" ? { useNewScheduler: payload.useNewScheduler } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
@@ -3168,6 +3169,7 @@ const unread = useUnread(
           <div v-if="visitedEmployeeTabs.has('capabilities') && selectedEmployee" v-show="employeeTab === 'capabilities'" class="employee-tab-pane"><EmployeeCapabilities :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" /></div>
           <div v-if="visitedEmployeeTabs.has('settings') && employee.canManage && selectedEmployee" v-show="employeeTab === 'settings'" class="employee-tab-pane">
             <EmployeeSettings
+              :admin="isAdmin"
               :key="selectedEmployee"
               :employee="employee"
               :api="api"

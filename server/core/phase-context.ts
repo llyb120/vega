@@ -87,7 +87,7 @@ export type TaskBriefPhaseEntry = {
 export type TaskBrief = {
   parentSession: string;
   taskId?: string;
-  // Only on the specialist's own key. Never a note on the parent or schedule template.
+  // Per-session evidence only. Notes can be shared but evidence never migrates across sessions.
   coverage?: Coverage;
   notes: TaskBriefNote[];
   phases: TaskBriefPhaseEntry[];
@@ -173,6 +173,26 @@ export async function loadTaskBrief(store: Store, parentSession: string): Promis
   return { parentSession, notes: [], phases: [], updatedAt: 0 };
 }
 
+export const coverageCycle = (taskId?: string, task?: Task) =>
+  JSON.stringify([taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
+
+// Phase receipts and notes can arrive during verification. Only merge the delta under the transaction.
+export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj) {
+  assert(session.asyncCoordinator && !session.phaseRole && session.id === task.workSession, "任务会话已变化");
+  const rows = Array.isArray(delta?.items) && delta.items.some((i: Obj) => i?.status === "verified") ? await readRows(store, session.id) : [];
+  const cycle = coverageCycle(session.taskId, task);
+  return store.transaction(async () => {
+    const brief = await loadTaskBrief(store, session.id);
+    const state: Coverage = brief.coverage?.cycle === cycle ? brief.coverage :
+      { cycle, since: task.cycleBoundarySeq || 0, revision: 0, items: [] };
+    if (!delta) return state;
+    const coverage = mergeCoverage(state, delta, rows, true);
+    if (coverage !== state) await store.save(TASK_BRIEF_KIND, session.id,
+      { ...brief, taskId: session.taskId, coverage, updatedAt: Date.now() });
+    return coverage;
+  });
+}
+
 /** One active runner per phaseSession. The brief is keyed by stage.id, so parallel
  * siblings cannot overwrite it or pay to load it in the coordinator's prompt. */
 export async function openPhaseCoverage(
@@ -180,7 +200,7 @@ export async function openPhaseCoverage(
 ) {
   if (!requested && !startSeq && !stage.phaseRuns?.at(-1)?.resumed) return;
   const brief = await loadTaskBrief(store, stage.id);
-  const cycle = JSON.stringify([stage.taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
+  const cycle = coverageCycle(stage.taskId, task);
   if (brief.coverage?.cycle !== cycle) {
     if (!requested) return;
     brief.taskId = stage.taskId;
@@ -193,7 +213,7 @@ export async function openPhaseCoverage(
     async update(delta: Obj) {
       const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified")
         ? await readRows(store, stage.id) : [];
-      const next = mergeCoverage(run.state, delta, rows);
+      const next = mergeCoverage(run.state, delta, rows, stage.asyncCoordinator);
       if (next === run.state) return;
       await store.save(TASK_BRIEF_KIND, stage.id, { ...brief, coverage: next, updatedAt: Date.now() });
       run.state = next;
@@ -358,7 +378,7 @@ export async function recordPhaseInBrief(
     40,
   );
   const fallbackPassedChecks =
-    !entry.codeLedger?.passedChecks?.length && codeEv?.passedChecks && codeEv.passedChecks > 0
+    !entry.codeLedger?.currentChecksOnly && !entry.codeLedger?.passedChecks?.length && codeEv?.passedChecks && codeEv.passedChecks > 0
       ? (codeEv.commands || [])
           .filter((c) => c.exitCode === 0 && !c.error)
           .map((c) => oneLine(c.command, 120, redact))
@@ -466,8 +486,8 @@ export async function recordPhaseInBrief(
           (entry.codeLedger?.passedChecks || []).some((c) => !prevPassedSet.has(c)),
       );
       const stalePriorChecksInvalidated = latestEditedFiles && !latestHasFreshCheck;
-      const mergedPassed = stalePriorChecksInvalidated
-        ? []
+      const mergedPassed = stalePriorChecksInvalidated ? [] : entry.codeLedger?.currentChecksOnly
+        ? entry.codeLedger.passedChecks
         : uniqStrings([...(prev.passedChecks || []), ...(nextEntry.passedChecks || [])], 12);
       const mergedOom = uniqStrings([...(prev.oomBlocked || []), ...(nextEntry.oomBlocked || [])], 8);
       const merged: TaskBriefPhaseEntry = {
@@ -489,7 +509,7 @@ export async function recordPhaseInBrief(
         ...(mergedPatchesApplied !== undefined ? { patchesApplied: mergedPatchesApplied } : {}),
         ...(mergedSnapshots !== undefined ? { snapshots: mergedSnapshots } : {}),
       };
-      if (stalePriorChecksInvalidated) {
+      if (stalePriorChecksInvalidated || (entry.codeLedger?.currentChecksOnly && !mergedPassed.length)) {
         delete merged.passedChecks;
       }
       // Update checkpoint flags strictly to the latest run's value (clear if resumed run finished cleanly).
@@ -679,7 +699,7 @@ function extractTaskGoalAndSupplements(parentRows: readonly Message[], task?: Ta
   const seen = new Set<string>();
   const TASK_WRAPPER_RE = /^\[热心市民任务\s+[^\]]+\]/;
   for (const m of parentRows) {
-    if (m.role !== "user" || m.runtime === "dynamic" || m.runtime === "turn_aborted") continue;
+    if (m.role !== "user" || m.phaseWork || m.consultation || m.runtime === "dynamic" || m.runtime === "turn_aborted") continue;
     const text = typeof m.text === "string" ? m.text.trim() : "";
     if (!text) continue;
     if (!goal && !TASK_WRAPPER_RE.test(text)) {
@@ -948,10 +968,16 @@ function readPhaseSection(
     .find((m) => m.role === "tool" && (m.name === "code_agent" || m.name === "browser_agent" || m.name === "ui_polish_agent") && m.text?.includes(target.id));
   const parsedReceipt = parseJSON(parentReceiptMsg?.text);
   const matchesReceipt = parsedReceipt?.phaseSession === target.id;
+  // The asynchronous parent event is deliberately short. Read the original stage
+  // for full text and proof, and use its event only for status and open questions.
+  const event = target.asyncCoordinator ? parentRows.findLast(m =>
+    m.role === "user" && m.phaseWork?.stage === target.id && m.phaseWork.phase.seq === target.phaseSeq) : undefined;
+  const asyncResult = event?.text ? parseJSON(event.text.slice(event.text.indexOf("\n") + 1)) : undefined;
 
   if (section === "result") {
     const fullResult =
       (matchesReceipt && typeof parsedReceipt?.result === "string" && parsedReceipt.result) ||
+      asyncResult?.question ||
       extractFinalPhaseText(stageMessages) ||
       (matchesReceipt && typeof parsedReceipt?.error === "string" ? parsedReceipt.error : "") ||
       "（该阶段暂无最终文字结论，可用 section=\"evidence\" 或 section=\"transcript\" 查看过程）";
@@ -963,7 +989,7 @@ function readPhaseSection(
     const value = {
       phaseSession: target.id,
       role: target.phaseRole,
-      status: matchesReceipt ? parsedReceipt?.status : "unknown",
+      status: matchesReceipt ? parsedReceipt?.status : asyncResult?.status || "unknown",
       totalChars: safeFull.length,
       offset,
       hasMore,
@@ -974,8 +1000,9 @@ function readPhaseSection(
   }
 
   if (section === "evidence") {
-    const extracted = extractPhaseEvidence(target.phaseRole!, stageMessages as Message[], redact);
-    const ledger = target.phaseRole === "code_agent" || target.phaseRole === "ui_polish_agent" ? buildCodeCheckpointLedger(stageMessages as Message[], redact) : undefined;
+    const extracted = extractPhaseEvidence(target.phaseRole!, stageMessages as Message[], redact, target.asyncCoordinator);
+    if (asyncResult?.evidence?.coverage) extracted.evidence.coverage = asyncResult.evidence.coverage;
+    const ledger = target.phaseRole === "code_agent" || target.phaseRole === "ui_polish_agent" ? buildCodeCheckpointLedger(stageMessages as Message[], redact, target.asyncCoordinator) : undefined;
     const value = {
       phaseSession: target.id,
       role: target.phaseRole,
@@ -1138,7 +1165,7 @@ export async function executePhaseContextTool(
       if (query) selected = selected.filter((m) => (m.text || "").toLowerCase().includes(query));
       selected = selected.slice(-6);
     } else if (kind === "user_messages") {
-      selected = parentRows.filter((m) => m.role === "user" && m.runtime !== "dynamic" && m.runtime !== "turn_aborted");
+      selected = parentRows.filter((m) => m.role === "user" && !m.phaseWork && !m.consultation && m.runtime !== "dynamic" && m.runtime !== "turn_aborted");
       if (query) selected = selected.filter((m) => (m.text || "").toLowerCase().includes(query));
       selected = selected.slice(-8);
     } else {

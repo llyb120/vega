@@ -96,7 +96,7 @@ import { extForMime } from "./files";
 import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
-import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
+import { checkCoverage, cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
   UI_POLISH_READONLY_TOOLS,
   UI_POLISH_READONLY_TOOL_DEFINITIONS,
@@ -123,7 +123,7 @@ import {
   recallAcrossScope,
   searchAcrossScope,
   templateBriefKey,
-  upsertTaskBriefNote,
+  mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
 import { buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
@@ -390,6 +390,9 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 }
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
+import type { DeliveryReview } from "./delivery-review";
+import { ROLES } from "./task-advisors";
+import { SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
   BASH_YIELD_SECS,
   appendBashOutput,
@@ -403,7 +406,7 @@ import {
   formatBashText,
   killBashJob,
   killBashJobAsync,
-  pollBash,
+  pollBash, hasPendingBash,
 } from "./bash-jobs";
 import { BACKGROUND_GRACE_MS, type BackgroundResult } from "./background-result";
 import { TaskNotRunningError } from "./employee";
@@ -418,6 +421,10 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  coverageRecorded?: boolean;
+  consultation?: import("./task-advisors").Consultation;
+  phaseWork?: Work;
+  observationSeq?: number;
   value: any;
   /** Plain-text payload sent directly to the model and stored as message.text (matches Nova Lyra ToolOutcome). When omitted, Engine serializes `value` as JSON. */
   text?: string;
@@ -541,6 +548,8 @@ export class Tools {
   yieldBackground = false;
   actorId?: string;
   batchCalls?: Call[];
+  coordinator?: AsyncCoordinator;
+  deliveryReview?: DeliveryReview;
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
   private vaultUsedInRun = false;
@@ -572,6 +581,10 @@ export class Tools {
   }
   private get activePhaseRole() {
     return this.session.phaseRole;
+  }
+  private get canFinishInventory() {
+    return this.session.asyncCoordinator && (this.activePhaseRole === "browser_agent" ||
+      (this.activePhaseRole === "code_agent" && this.session.readOnly));
   }
   public get offersPhaseTools(): boolean {
     return (this.session.scene || "lightweight") === "lightweight"
@@ -844,6 +857,7 @@ export class Tools {
     }
     return {
       kind: "task",
+      ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
       taskId: this.session.taskId,
       // Only the isolated relay session lacks task_complete; a main task that switched to computer in its own session still delivers.
       computer: this.session.scene === "computer" && !!this.session.relayComputer,
@@ -964,6 +978,8 @@ export class Tools {
     const isolatedComputer = !!this.session.taskId && this.session.scene === "computer" && !!this.session.relayComputer;
     const bindDesktop = !this.session.appuseFrozen && this.session.localAgent && this.session.localPlatform === "windows" && !this.session.readOnly && !this.activePhaseRole;
     if (this.session.phaseToolsFrozen === undefined || bindDesktop) {
+      if (this.session.asyncCoordinator && this.offersPhaseTools)
+        this.session.advisorRolesFrozen ??= ROLES.filter(role => sceneModels(this.config, role).length);
       this.session.phaseToolsFrozen ??= this.offersPhaseTools ? this.availablePhaseTools() : [];
       if (bindDesktop) this.session.appuseFrozen = true;
       if (!this.coalesceSessionSave) this.freezeWrite = this.engine.store.saveSession(this.session);
@@ -976,8 +992,10 @@ export class Tools {
     }
     const ctx = !this.session.readOnly ? {
       kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
+      ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
     } : undefined; // Wire schemas are stable; executeInner uses the actual caller's ToolContext.
     const offersPhase = this.offersPhaseTools;
+    const hasCoverage = !!this.coverage || (this.session.asyncCoordinator && offersPhase);
     const cacheKey = JSON.stringify([
       this.activePhaseRole || "",
       !!this.coverage,
@@ -1254,7 +1272,28 @@ export class Tools {
         description:
           "可选（但前置步骤已产出方案、规范或条目清单且本阶段需据此执行时必填）：由宿主原样挂载给子阶段的上下文引用（禁止手写笼统摘要替代），支持：'step:<N>'（第 N 步步骤产物正文）、'brief:<key>'（任务共享账本条目）、'phase:<phaseSession>'（完整阶段结论）、'msg:<seq>'（主控消息原文）。",
       };
-      for (const [scene, name, desc] of [
+      if (this.session.asyncCoordinator) {
+        const scenes = Object.entries(SCENES).filter(([, name]) => this.session.phaseToolsFrozen!.includes(name)).map(([scene]) => scene);
+        const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
+        const roles = this.session.advisorRolesFrozen;
+        if (roles?.length) defs.push(schema("consult", "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
+          role: { type: "string", enum: roles }, question: { type: "string", maxLength: 8000 }, continueWork: more,
+        }, ["role", "question"]));
+        if (scenes.length) defs.push(
+          schema("delegate", "委派独立专家，受理后异步返回。相同场景、范围、权限和位置复用会话。", {
+            scene: { type: "string", enum: scenes }, task: { type: "string", maxLength: 8000 },
+            scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
+            cwd: { type: "string", description: "目标工作目录绝对路径" },
+            readOnly: { type: "boolean", description: "仅编码可用" },
+            coverage: { type: "boolean", description: "多项需求、代码模块、测试矩阵、页面、视觉或数据核查时启用。专家增量维护带证据的清单并反向查漏。" },
+            contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
+          }, ["scene", "task"]),
+          schema("send_message", "补充事实或续做。答疑须提供原 questionId。", {
+            target: { type: "string", description: "本任务 workId" }, message: { type: "string", maxLength: 8000 },
+            replyTo: { type: "string" }, contextRefs: contextRefsProp, continueWork: more,
+          }, ["target", "message"]),
+        );
+      } else for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：业务代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发（涉及需结合真实页面渲染效果排查或调优的前端样式/布局/视觉任务优先交 ui_polish_agent）；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；仅跨独立仓库/worktree 或边界隔离的前后端模块才同批并发最多 2 个 code_agent（同轮默认并发上限 2，超出自动排队）；同仓库/同目录/同批文件的只读取证与源码分析严禁拆成多路 code_agent，优先由单个 code_agent 用 polaris、并行 read 或批处理脚本几轮扫完，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
         ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；除 coverage=true 的整体盘点外，多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
         ["ui_polish", "ui_polish_agent", "委派融合型前端样式与视觉调优专家处理一切网页外观、界面样式、CSS/SCSS/Less 调整、排版布局、尺寸间距、字号配色、遮挡/溢出/滚动条修复、视觉校准及样式修改前后的基线测量与视觉验收。与主控共享同一工作区、任务文件目录及 $TMPDIR（未设置时回退 /tmp，容器重启后仍保留），单阶段同时拥有源码读写/样式编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 7 个专用 UI 量化工具（ui_capture_element 无损 PNG 抓图、ui_sample_pixels 宿主 sharp 无损像素/色值/主色调采样、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check 设计规范/Figma 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱；其中只读 ui_capture_element 与 ui_sample_pixels 也对 browser_agent 开放）。即使同时涉及少量组件代码（TSX/Vue）配合，也应先由本阶段完成样式热调与视觉核验后再合入构建，构建后的视觉复验同样交本阶段，避免主控盲改推送干等 CI 或拆成 code_agent/browser_agent 往返；task 中写清目标页面 URL/状态、参考图或 Figma 节点（如有）、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
@@ -1322,9 +1361,9 @@ export class Tools {
           {
             op: { type: "string", enum: [
               ...(this.session.readOnly ? ["read"] : ["read", "set", "delete"]),
-              ...(this.coverage ? ["coverage"] : []),
+              ...(hasCoverage ? ["coverage"] : []),
             ] },
-            ...(this.coverage ? {
+            ...(hasCoverage ? {
               items: {
                 type: "array", maxItems: COVERAGE_BATCH,
                 description: "op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 引用本阶段已返回工具的短原文或截图 URL，blocked 写原因。省略 items 和 review 可分页读。",
@@ -1335,6 +1374,8 @@ export class Tools {
                 } },
               },
               review: { type: "string", maxLength: 300, description: "op=coverage 反向查漏依据，可和最后一批结果合并提交" },
+              ...(this.canFinishInventory ? { result: { type: "string", maxLength: 16000,
+                description: "查全后单独调用 op=coverage，最后一批同传 review 和完整结论 result，清单核验成功即交回主控，省去另写总结。" } } : {}),
               offset: { type: "integer", minimum: 0 },
             } : {}),
             key: { type: "string", description: "Short stable key like requirement, ogdb_rules, repo_map, test_matrix" },
@@ -1380,6 +1421,11 @@ export class Tools {
         if (!keep.has(defs[i].name)) defs.splice(i, 1);
       }
     }
+    if (this.activePhaseRole && this.session.asyncCoordinator) defs.push(
+      schema("ask_parent", "仅在缺少关键事实或需要主控决策时单独调用，挂起并保留会话。", {
+        question: { type: "string", maxLength: 1000 }, context: { type: "string", maxLength: 1500, description: "已查证据、影响及可选方案" },
+      }, ["question", "context"]),
+    );
     for (const def of defs) {
       def.parameters = structuredClone(def.parameters);
       def.parameters.properties ??= {};
@@ -1754,6 +1800,27 @@ export class Tools {
     if (CHROME_TOOLS.has(call.name)) this.assertBrowserScene(call.name);
     const definition = (await this.definitions(model)).find((t) => t.name === call.name);
     assert(definition, "Tool unavailable in this scene");
+    if (call.name === "ask_parent") {
+      assert((this.batchCalls?.length ?? 1) === 1, "请单独提交问题");
+      assert(!hasPendingBash(this.session.id), "请先收取后台命令结果再求助");
+      return questionOutcome(call.arguments);
+    }
+    if (this.coordinator) {
+      if (call.name === "consult") {
+        const guard = await this.sessionVaultRedactor();
+        assert(!guard || guard.text(JSON.stringify(call.arguments)) === JSON.stringify(call.arguments), "请勿提交私密信息");
+        return this.coordinator.accept(call);
+      }
+      if (call.name === "delegate" || call.name === "send_message") {
+        assert(!this.coordinator.conflicts(call, "workspace") || !hasPendingBash(this.session.id),
+          "先收取主控后台命令结果再委派可写专家。只读工作和浏览器操作可并行。");
+        return this.coordinator.accept(call);
+      }
+      if (call.name === "task_complete") {
+        assert(!this.coordinator.busy, "专家仍在执行或结果未送达，请等待回执");
+        assert(!this.coordinator.unanswered.length, "请先处理专家问题 " + this.coordinator.unanswered.map(w => w.questionId).join(", "));
+      }
+    }
     const split = CHROME_TOOLS.has(call.name) || EMPLOYEE_TOOLS.has(call.name) || VAULT_TOOLS.has(call.name) || APPUSE_TOOLS.has(call.name);
     let internal: Internal | undefined, rest: Obj = {}, appuseArgs: Obj | undefined;
     if (split) {
@@ -2298,20 +2365,35 @@ export class Tools {
       if (a.op === "coverage") {
         // Host progress only, including for read-only code phases. Cannot set or
         // remove shared notes, select a foreign session, or write to a template.
-        assert(this.coverage && this.activePhaseRole, "本阶段未开启覆盖检查");
+        const main = this.session.asyncCoordinator && this.coordinator && !this.activePhaseRole;
+        assert(main || (this.coverage && this.activePhaseRole), "本阶段未开启覆盖检查");
         const offset = a.offset ?? 0;
         assert(Number.isSafeInteger(offset) && offset >= 0, "coverage.offset 无效");
+        const finish = a.result != null;
+        if (finish) {
+          assert(this.canFinishInventory && typeof a.result === "string" && a.result.trim() && a.result.length <= 16000 &&
+            a.review != null, "查全后请同时提交查漏依据 review 和完整结论 result");
+          assert(!hasPendingBash(this.session.id) && (this.batchCalls?.length ?? 1) === 1, "请先收齐执行回执，单独提交最终清单和结论");
+        }
         const reading = a.items == null && a.review == null;
+        const delta = { items: a.items, review: a.review, ...(finish ? { result: a.result } : {}) };
         if (!reading) {
-          const delta = { items: a.items, review: a.review };
           for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()]) {
             assert(!guard || isDeepStrictEqual(guard.value(delta), delta), "禁止将凭据或密钥写入覆盖清单");
           }
           this.signal.throwIfAborted();
-          await this.coverage.update(delta);
+          if (!main) await this.coverage!.update(delta);
         }
-        const state = this.coverage.state;
-        return { value: { ...buildCoverageSummary(state), revision: state.revision,
+        const currentTask = main && await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId!);
+        assert(!main || currentTask, "任务已不存在");
+        const state = currentTask
+          ? await mainCoverage(this.engine.store, this.session, currentTask, reading ? undefined : delta)
+          : this.coverage!.state;
+        const summary = buildCoverageSummary(state);
+        // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
+        if (finish && !checkCoverage(summary).length)
+          return { stop: true, value: { ...summary, revision: state.revision, coverageFinished: true } };
+        return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision,
           ...(reading && { offset, items: state.items.slice(offset, offset + 16), review: state.review }) } };
       }
       const currentTask = this.session.taskId && this.session.employeeId && typeof this.engine.employeeFor === "function"
@@ -2330,12 +2412,14 @@ export class Tools {
         const noteText = brief.notes.length
           ? brief.notes.map((n) => `### [${n.key}]${n.title ? ` ${n.title}` : ""}\n${n.content}`).join("\n\n")
           : "（暂无共享笔记）";
+        const coverageText = this.session.asyncCoordinator && brief.coverage
+          ? "\n## 主会话覆盖进度\n" + JSON.stringify(buildCoverageSummary(brief.coverage)) : "";
         const phaseText = brief.phases.length
           ? brief.phases.map((p) => `- ${p.phaseSession} [${p.role}/${p.status}] ${p.taskSummary}`).join("\n")
           : "（暂无阶段记录）";
         return {
           value: brief,
-          text: `## 任务共享账本（notes=${brief.notes.length}, phases=${brief.phases.length}）\n${noteText}\n\n## 阶段索引\n${phaseText}`,
+          text: `## 任务共享账本（notes=${brief.notes.length}, phases=${brief.phases.length}）\n${noteText}\n\n## 阶段索引\n${phaseText}${coverageText}`,
         };
       }
       assert(!this.session.readOnly, "只读模式下不能修改 task_brief");
@@ -2866,6 +2950,7 @@ export class Tools {
         origin: execOrigin,
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
+        ...(this.deliveryReview ? { deliveryReview: this.deliveryReview } : {}),
         sessionId: this.session.id,
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),

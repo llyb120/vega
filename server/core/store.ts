@@ -204,6 +204,11 @@ export type Message = {
   toolScene?: string;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
+  coverageRecorded?: boolean;
+  consultation?: import("./task-advisors").Consultation;
+  phaseWork?: import("./async-coordinator").Work;
+  /** Host-only reference to a successful tool receipt in this specific child run. */
+  phaseObservation?: number;
   phaseReturned?: boolean;
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
@@ -273,6 +278,9 @@ export type Session = {
   frozenPrinciples?: string;
   appuseFrozen?: boolean;
   phaseToolsFrozen?: string[];
+  /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
+  asyncCoordinator?: boolean;
+  advisorRolesFrozen?: import("./task-advisors").AdvisorRole[];
   /** Legacy data only. */
   sceneEnumFrozen?: string[];
   /** Parent session id when this is an isolated code_agent / browser_agent / ui_polish_agent phase session. */
@@ -1234,6 +1242,7 @@ export class Store {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
+      if (s.asyncCoordinator && !s.phaseRole) await this.remove("task-advisors", s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
       await this.files.remove(this.files.dir(s), s.ownerId);
     }
@@ -1251,6 +1260,7 @@ export class Store {
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
+      if (existing.asyncCoordinator && !existing.phaseRole) await this.remove("task-advisors", key);
       await this.deleteDynamicPrompts(key);
       const session = await this.session(key);
       session.turnInProgress = false;
@@ -1771,7 +1781,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
+      const copy = await this.newSession({ ...source, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];
@@ -1855,6 +1865,7 @@ export class Store {
       stageSource: source.id,
       phaseParent: source.id,
       promptCacheKey: promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
+      ...(source.asyncCoordinator ? { asyncCoordinator: true } : {}),
       phaseRole: role,
       phaseSeq: seq,
       ...(callId ? { phaseCallId: callId } : {}),
