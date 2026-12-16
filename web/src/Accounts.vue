@@ -11,7 +11,7 @@ import {
   normalizeBotPolicy,
 } from "../../shared/bot-policy";
 const props = defineProps({ api: Function, user: Object });
-const emit = defineEmits(["error", "notice", "signed-out", "switched-user", "changed"]);
+const emit = defineEmits(["error", "notice", "signed-out", "changed"]);
 const users = ref([]),
   busy = ref(false),
   create = ref({ username: "", password: "", role: "viewer" }),
@@ -317,8 +317,9 @@ async function loginAs(u) {
   )
     return;
   await run(async () => {
-    const session = await props.api(`/users/${encodeURIComponent(u.id)}/login`, "POST", {});
-    emit("switched-user", session);
+    await props.api(`/users/${encodeURIComponent(u.id)}/login`, "POST", {});
+    // Reload with the target account's new cookie; revoking the old session may reset this page before the response arrives.
+    window.location.reload();
   });
 }
 async function resetPassword() {

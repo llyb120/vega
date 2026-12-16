@@ -1307,18 +1307,6 @@ async function logout() {
     resetLogin();
   }
 }
-async function switchAccount(result) {
-  resetLogin();
-  try {
-    history.replaceState(null, "", "/");
-  } catch {}
-  if (result?.user) {
-    await attempt(async () => {
-      await enter(result);
-      notice.value = `已一键登录为「${result.user.username}」`;
-    });
-  }
-}
 onMounted(() => {
   window.addEventListener("popstate", routeChanged);
   void checkAuth();
@@ -3012,7 +3000,7 @@ const unread = useUnread(
         </div>
       </template>
       <GroupChat v-else-if="view === 'group' && !selectedGroupTask?.session" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="setGroupTask($event)" @read="unread.groupRead" />
-      <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @switched-user="switchAccount" @changed="attempt(bootstrap)" />
+      <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
       <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
       <section v-else-if="view === 'employee'" class="employee-workspace" :aria-busy="employeeDeleting">
