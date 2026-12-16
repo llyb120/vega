@@ -96,7 +96,7 @@ import { extForMime } from "./files";
 import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
-import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
+import { checkCoverage, cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
   UI_POLISH_READONLY_TOOLS,
   UI_POLISH_READONLY_TOOL_DEFINITIONS,
@@ -578,6 +578,10 @@ export class Tools {
   private get activePhaseRole() {
     return this.session.phaseRole;
   }
+  private get canFinishInventory() {
+    return this.session.asyncCoordinator && (this.activePhaseRole === "browser_agent" ||
+      (this.activePhaseRole === "code_agent" && this.session.readOnly));
+  }
   public get offersPhaseTools(): boolean {
     return (this.session.scene || "lightweight") === "lightweight"
       && !this.activePhaseRole
@@ -849,6 +853,7 @@ export class Tools {
     }
     return {
       kind: "task",
+      ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
       taskId: this.session.taskId,
       // Only the isolated relay session lacks task_complete; a main task that switched to computer in its own session still delivers.
       computer: this.session.scene === "computer" && !!this.session.relayComputer,
@@ -1268,7 +1273,7 @@ export class Tools {
             scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
             cwd: { type: "string", description: "目标工作目录绝对路径" },
             readOnly: { type: "boolean", description: "仅编码可用" },
-            coverage: { type: "boolean", description: "编码或网页需查全时开启" },
+            coverage: { type: "boolean", description: "查全同一范围时用一次 coding / computer 委派。专家批量维护带证据的清单并反向查漏，续查用原 workId。" },
             contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
           }, ["scene", "task"]),
           schema("send_message", "补充事实或续做。答疑须提供原 questionId。", {
@@ -1357,6 +1362,8 @@ export class Tools {
                 } },
               },
               review: { type: "string", maxLength: 300, description: "op=coverage 反向查漏依据，可和最后一批结果合并提交" },
+              ...(this.canFinishInventory ? { result: { type: "string", maxLength: 16000,
+                description: "查全后单独调用 op=coverage，最后一批同传 review 和完整结论 result，清单核验成功即交回主控，省去另写总结。" } } : {}),
               offset: { type: "integer", minimum: 0 },
             } : {}),
             key: { type: "string", description: "Short stable key like requirement, ogdb_rules, repo_map, test_matrix" },
@@ -2342,9 +2349,15 @@ export class Tools {
         assert(this.coverage && this.activePhaseRole, "本阶段未开启覆盖检查");
         const offset = a.offset ?? 0;
         assert(Number.isSafeInteger(offset) && offset >= 0, "coverage.offset 无效");
+        const finish = a.result != null;
+        if (finish) {
+          assert(this.canFinishInventory && typeof a.result === "string" && a.result.trim() && a.result.length <= 16000 &&
+            a.review != null, "查全后请同时提交查漏依据 review 和完整结论 result");
+          assert(!hasPendingBash(this.session.id) && (this.batchCalls?.length ?? 1) === 1, "请先收齐执行回执，单独提交最终清单和结论");
+        }
         const reading = a.items == null && a.review == null;
         if (!reading) {
-          const delta = { items: a.items, review: a.review };
+          const delta = { items: a.items, review: a.review, ...(finish ? { result: a.result } : {}) };
           for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()]) {
             assert(!guard || isDeepStrictEqual(guard.value(delta), delta), "禁止将凭据或密钥写入覆盖清单");
           }
@@ -2352,7 +2365,11 @@ export class Tools {
           await this.coverage.update(delta);
         }
         const state = this.coverage.state;
-        return { value: { ...buildCoverageSummary(state), revision: state.revision,
+        const summary = buildCoverageSummary(state);
+        // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
+        if (finish && !checkCoverage(summary).length)
+          return { stop: true, value: { ...summary, revision: state.revision, coverageFinished: true } };
+        return { value: { ...summary, revision: state.revision,
           ...(reading && { offset, items: state.items.slice(offset, offset + 16), review: state.review }) } };
       }
       const currentTask = this.session.taskId && this.session.employeeId && typeof this.engine.employeeFor === "function"

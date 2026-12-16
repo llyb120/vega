@@ -140,3 +140,20 @@ test("a recheck cannot pass by citing only the old receipt", async () => {
     assert.equal(calls, 2);
   } finally { await store.close(); }
 });
+
+test("an inventoried session missing its checklist cannot be replaced by an unrelated read", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    let calls = 0;
+    const review = reviewer(() => { calls++; return verdict(["main#3"]); });
+    const result = await review.check(task, [
+      { role: "user", seq: 2, phaseWork: {
+        id: "w2", phase: { name: "browser_agent", seq: 1 }, stage: "gone", readOnly: false, coverage: true,
+      } },
+      { role: "tool", name: "read", seq: 3, text: "other" },
+    ], delivery);
+    assert(!result.passed);
+    assert.match(result.missing.join(""), /w2.*清单/);
+    assert.equal(calls, 0);
+  } finally { await store.close(); }
+});

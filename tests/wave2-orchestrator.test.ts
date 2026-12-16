@@ -696,6 +696,19 @@ test("collectTaskPhaseAudit, phase_audit_contradiction, caveats, and deliveryQua
     const descriptor = firstTry.value.phaseAuditAnomalies[0].descriptor as string;
     assert(firstTry.value.changedSteps.includes(descriptor));
 
+    // On the trial path a lone phase gap goes straight back to the existing work ID.
+    await store.append(session.id, { role: "user", phaseWork: {
+      stage: "stage-paused-1", phase: { name: "code_agent", seq: phaseCallMsg.seq! },
+      id: "w1", readOnly: false, coverage: false,
+    } });
+    const noCharge = new DeliveryReview(store, session, new AbortController().signal,
+      async () => assert.fail("unresolved phase must block before review"), new Redactor());
+    const gap = await employee.execute(id, { action: "complete", text: "done", summary: "完成", deliverableRef: [] },
+      undefined, undefined, [], undefined, { deliveryReview: noCharge });
+    assert.equal(gap.value.code, "delivery_evidence_missing");
+    assert.equal(gap.value.missing[0].workId, "w1");
+    assert.equal(gap.value.changedSteps[gap.value.missing[0].changedStep - 1], descriptor);
+
     await store.append(session.id, { role: "tool", callId: "noop", name: "delegate", text: '{"status":"accepted"}' });
     await store.append(session.id, { role: "tool", callId: "msg", name: "send_message", text: '{"status":"queued_message"}' });
     await store.append(session.id, { role: "tool", callId: "poll", name: "bash_poll", text: '{"running":true}' });
@@ -1296,4 +1309,41 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
   assert.equal(persisted.loopGuard.consecutiveWaitOnly, 0);
   assert.equal(persisted.loopGuard.consecutiveBashPollOnly, 0);
   assert(Array.isArray(persisted.watchdog.seenTargets) && persisted.watchdog.seenTargets.length > 0, "cross-resume seenTargets preserved");
+});
+
+test("reviewed work without a plan accepts supplements, a pending gate still blocks delivery before any charge", async () => {
+  const { store, employee, id, session } = await employeeFixture();
+  let calls = 0;
+  const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
+    calls++;
+    assert.match(JSON.parse(input).supplement, /历史订单/);
+    return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#1"], missing: [] });
+  }, new Redactor());
+  const complete = () => employee.execute(id,
+    { action: "complete", text: "查阅结果", summary: "已核实历史订单", deliverableRef: [] },
+    undefined, undefined, [], undefined, { deliveryReview });
+  try {
+    await employee.update(s => {
+      const task = employee.task(s, id);
+      task.revision = 2;
+      task.answer = "一并核实历史订单";
+      task.hadRecovery = true;
+      task.plan = [{ content: "等待确认", status: "pending", gate: "user_confirm" }];
+      task.planRevision = 2;
+    });
+    await assert.rejects(complete(), /settled plan/);
+    assert.equal(calls, 0);
+    await employee.update(s => {
+      const task = employee.task(s, id);
+      delete task.plan;
+      delete task.planRevision;
+    });
+    await store.append(session.id, { role: "tool", name: "read", text: "历史订单" });
+    const res = await complete();
+    assert.equal(res.value.ok, true);
+    assert.equal(calls, 1);
+    assert.equal(res.stop, true);
+    assert.deepEqual(res.value.review.refs, ["main#1"]);
+    assert.equal(employee.task(await employee.state(), id).completion, "查阅结果");
+  } finally { await store.close(); }
 });

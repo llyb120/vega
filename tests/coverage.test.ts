@@ -8,7 +8,7 @@ import { Context } from "../server/core/context";
 import { buildCoverageSummary, mergeCoverage, type Coverage } from "../server/core/coverage";
 import type { Task } from "../server/core/employee";
 import { Engine } from "../server/core/engine";
-import { loadTaskBrief, openPhaseCoverage, templateBriefKey } from "../server/core/phase-context";
+import { executePhaseContextTool, loadTaskBrief, openPhaseCoverage, templateBriefKey } from "../server/core/phase-context";
 import { Store, type Message } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Tools } from "../server/core/tools";
@@ -303,4 +303,121 @@ test("coverage is bounded in replies and removed with the owning session", async
   assert.equal(summary.next.length, 8);
   await store.deleteSession(parent.id);
   assert.equal((await loadTaskBrief(store, stage.id)).coverage, undefined);
+});
+
+for (const interrupted of [false, true]) {
+  test("async research checks ten views in one inventory, " + (interrupted ? "resumes the missing view" : "returns with the last batch"), { timeout: 15000 }, async t => {
+    const { engine, store, views } = await fixture(t);
+    const prior = process.env.VEGA_ASYNC_COORDINATOR, audit = process.env.VEGA_ASYNC_AUDIT;
+    process.env.VEGA_ASYNC_COORDINATOR = process.env.VEGA_ASYNC_AUDIT = "1";
+    t.after(() => {
+      if (prior === undefined) delete process.env.VEGA_ASYNC_COORDINATOR; else process.env.VEGA_ASYNC_COORDINATOR = prior;
+      if (audit === undefined) delete process.env.VEGA_ASYNC_AUDIT; else process.env.VEGA_ASYNC_AUDIT = audit;
+    });
+    const employee = await engine.employee.for((await engine.employee.create({ name: "Inventory" }, "owner")).id);
+    const items = Array.from({ length: 10 }, (_, i) => ({ id: "模块" + (i + 1) }));
+    const result = "十个视图均已核实，模块10还支持按状态筛选。";
+    const reverse = "对照导航与面板入口，未发现其他视图";
+    let main = 0, specialist = 0, reviews = 0, stage = "";
+    const events: any[] = [];
+    const snapshots: any[] = [];
+    if (interrupted) engine.employee.hasSlotContentionFor = () => true;
+    engine.providers.chat = async (model, system, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") {
+        reviews++;
+        const input = JSON.parse(rows[0].text!);
+        snapshots.push(input);
+        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+          refs: [input.receipts[0].ref], missing: [] }) };
+      }
+      if (model.selection === "p/light") {
+        if (++main === 1) {
+          assert.match(system, /同一范围只派一个/);
+          assert.doesNotMatch(system + JSON.stringify(rows), /多步骤、复杂或/);
+          return call("inventory", "delegate", { scene: "computer", scope: "app", task: "查全所有筛选器", coverage: true });
+        }
+        const row = rows.findLast(m => m.text?.includes("[专家回执"));
+        const event = JSON.parse(row!.text!.slice(row!.text!.indexOf("\n") + 1));
+        events.push(event);
+        if (interrupted && main === 2) {
+          stage = event.phaseSession;
+          return call("resume", "send_message", { target: event.workId, message: "只补查模块10并反查" });
+        }
+        if (main > 3) throw Error("unexpected coordinator call");
+        return call("done", "task_complete", { summary: result, evidence: result, deliverableRefs: [] });
+      }
+      specialist++;
+      const schema = defs.find(d => d.name === "task_brief")?.parameters.properties;
+      assert(schema?.result);
+      if (specialist === 1) return record("scope", items);
+      if (views() < 9) return view(views() + 1);
+      if (interrupted && specialist === 11) return record("partial", items.slice(0, 9).map(i => checked(i.id)));
+      if (interrupted && specialist === 12) return answer;
+      if (views() === 9) return view(10);
+      if (specialist > (interrupted ? 14 : 12)) throw Error("unnecessary summary turn");
+      return call("last", "task_brief", { op: "coverage", items: items.slice(interrupted ? 9 : 0).map(i => checked(i.id)),
+        review: reverse, result });
+    };
+    const { value } = await employee.execute("", { action: "add", kind: "todo", text: "调查整个系统中所有的筛选器" });
+    await employee.update(s => { employee.task(s, value.id).status = "running"; });
+    employee.busy.set(value.id, { computer: false, session: "" });
+    await employee.run(employee.task(await employee.state(), value.id));
+    const state = await employee.state(), task = employee.task(state, value.id);
+    const root = await store.session(task.workSession!);
+    const log = await store.messages(root.id);
+    assert.equal(task.status, "done", JSON.stringify([task.recovery, log.slice(-3).map(m => m.text?.slice(-220))]));
+    assert.equal(state.tasks.length, 1);
+    assert.equal((await store.sessionsByStageSource(root.id)).length, 1);
+    assert(!log.some(m => m.name === "task_progress"));
+    assert.equal(views(), 10);
+    assert.equal(main, interrupted ? 3 : 2);
+    assert.equal(specialist, interrupted ? 14 : 12);
+    assert.equal(reviews, 1);
+    const final = events.at(-1);
+    if (interrupted) {
+      assert.equal(events[0].verificationStatus, "unverified");
+      assert.deepEqual(events[0].evidence.coverage.next, ["模块10"]);
+      assert.equal(final.phaseSession, stage);
+      assert.equal(final.workId, events[0].workId);
+    }
+    assert.equal(final.result, result);
+    assert.equal(final.evidence.coverage.verified, 10);
+    assert.equal(final.evidence.coverage.reviewed, true);
+    assert.equal(final.evidence.coverage.items, undefined);
+    assert.equal(snapshots[0].phases[0].coverage.review, reverse);
+    assert.equal(snapshots[0].receipts.flatMap((p: any) => p.covers).length, 10);
+    const read = (section: string) => executePhaseContextTool(store, root, { op: "read_phase", phaseSession: final.phaseSession, section });
+    assert.equal((await read("result")).value.result, result);
+    assert.equal((await read("evidence")).value.evidence.coverage.verified, 10);
+  });
+}
+
+test("only a complete and verified inventory may return with a report", async t => {
+  const { engine, store } = await fixture(t);
+  const parent = await store.newSession({ scene: "lightweight", model: "p/light", asyncCoordinator: true });
+  const stage = await store.phaseStage(parent, "code_agent", "coding", "p/code", 1);
+  stage.readOnly = true;
+  const config = await engine.config();
+  const tools = await Tools.create(engine, stage, config, new AbortController().signal, () => {});
+  tools.coverage = await openPhaseCoverage(store, stage, undefined, true, 0);
+  const model = await engine.catalog.resolve(config, "p/code");
+  const finish = (fields: object) => tools.execute({ id: "c", name: "task_brief",
+    arguments: { op: "coverage", result: "核对结果", ...fields } }, model);
+  await assert.rejects(finish({ items: [checked("订单")] }), /查漏依据/);
+  await assert.rejects(finish({ items: [checked("订单")], review: "反查" }), /成功工具/);
+  await assert.rejects(finish({ items: [{ id: "库存" }], review: "反查" }), /待查/);
+  assert(!(await finish({ items: [{ id: "库存", status: "blocked", evidence: "权限不足" }], review: "反查" })).stop);
+  await store.append(stage.id, { role: "tool", name: "read", text: "库存筛选" });
+  tools.batchCalls = [{ id: "a", name: "read", arguments: {} }, { id: "c", name: "task_brief", arguments: {} }];
+  await assert.rejects(finish({ items: [checked("库存")], review: "反查" }), /单独提交/);
+  tools.batchCalls = undefined;
+  const result = await finish({ items: [checked("库存")], review: "反查" });
+  assert(result.stop && result.value.coverageFinished);
+  assert(!JSON.stringify((await loadTaskBrief(store, stage.id)).coverage).includes("核对结果"));
+  const writable = await store.phaseStage(parent, "code_agent", "coding", "p/code", 2);
+  const code = await Tools.create(engine, writable, config, new AbortController().signal, () => {});
+  code.coverage = await openPhaseCoverage(store, writable, undefined, true, 0);
+  assert.equal((await code.definitions(model)).find(d => d.name === "task_brief")?.parameters.properties.result, undefined);
+  await assert.rejects(code.execute({ id: "bad", name: "task_brief",
+    arguments: { op: "coverage", items: [], review: "反查", result: "尝试跳过验证" } }, model));
 });

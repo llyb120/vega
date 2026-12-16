@@ -171,6 +171,9 @@ export async function loadTaskBrief(store: Store, parentSession: string): Promis
   return { parentSession, notes: [], phases: [], updatedAt: 0 };
 }
 
+export const coverageCycle = (taskId?: string, task?: Task) =>
+  JSON.stringify([taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
+
 /** One active runner per phaseSession. The brief is keyed by stage.id, so parallel
  * siblings cannot overwrite it or pay to load it in the coordinator's prompt. */
 export async function openPhaseCoverage(
@@ -178,7 +181,7 @@ export async function openPhaseCoverage(
 ) {
   if (!requested && !startSeq && !stage.phaseRuns?.at(-1)?.resumed) return;
   const brief = await loadTaskBrief(store, stage.id);
-  const cycle = JSON.stringify([stage.taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
+  const cycle = coverageCycle(stage.taskId, task);
   if (brief.coverage?.cycle !== cycle) {
     if (!requested) return;
     brief.taskId = stage.taskId;
@@ -969,6 +972,7 @@ function readPhaseSection(
 
   if (section === "evidence") {
     const extracted = extractPhaseEvidence(target.phaseRole!, stageMessages as Message[], redact, target.asyncCoordinator);
+    if (asyncResult?.evidence?.coverage) extracted.evidence.coverage = asyncResult.evidence.coverage;
     const ledger = target.phaseRole === "code_agent" || target.phaseRole === "ui_polish_agent" ? buildCodeCheckpointLedger(stageMessages as Message[], redact, target.asyncCoordinator) : undefined;
     const value = {
       phaseSession: target.id,
