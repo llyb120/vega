@@ -150,7 +150,7 @@ onBeforeUnmount(() => {
               :task-by-id="workTaskLookup"
               :open-author="msg.author?.kind === 'employee' && empMap.has(msg.author.id)"
               @author="emit('open-employee', $event)"
-              @task="emit('open-task', { message: msg, taskId: $event })"
+              @task="(id, target) => emit('open-task', { message: msg, taskId: id, ...(target?.view ? { target } : {}) })"
             />
           </div>
         </div>

@@ -598,10 +598,10 @@ function findTaskOwner(taskId) {
   return "";
 }
 
-function openMessageTask(message, taskId) {
+function openMessageTask(message, taskId, target) {
   const ownerId = findTaskOwner(taskId) || (message?.author?.kind === "employee" ? message.author.id : "") || employeeId.value;
   const card = (message?.tasks || []).find((t) => t.id === taskId) || (message?.taskRefs || []).find((t) => t.id === taskId);
-  emit("open-task", { employeeId: ownerId, taskId, title: card?.title || "" });
+  emit("open-task", { employeeId: ownerId, taskId, title: card?.title || "", ...(target?.view ? { target } : {}) });
 }
 
 async function rememberGroupMessage(message) {
@@ -1238,7 +1238,7 @@ onBeforeUnmount(() => {
                 @quote="quoteMessage"
                 @refill="refillMessage"
                 @jump="jumpTo"
-                @task="openMessageTask(row.message, $event)"
+                @task="(id, target) => openMessageTask(row.message, id, target)"
                 @retry="retryMessage"
                 @author="emit('select-npc', $event)"
                 @mention="mentionMember"

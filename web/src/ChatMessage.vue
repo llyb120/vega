@@ -131,7 +131,15 @@ const canOpenStep = computed(() => !!stepTask.value && statusOf(stepTask.value) 
 const showStepLink = computed(() => !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
 const hasBubbleLinks = computed(() => showStepLink.value || footerTasks.value.length > 0);
 async function openStep() {
-  if (canOpenStep.value) { emit("task", stepTask.value.id); return; }
+  if (canOpenStep.value) {
+    const out = stepOutput.value;
+    emit("task", stepTask.value.id, {
+      view: "artifacts",
+      ...(out?.step != null ? { step: out.step } : {}),
+      ...(out?.label ? { label: out.label } : {}),
+    });
+    return;
+  }
   if (!props.loadStepOutput || stepLoading.value) return;
   stepLoading.value = true; stepError.value = "";
   try { loadedStep.value = await props.loadStepOutput(props.message.seq, props.message); }

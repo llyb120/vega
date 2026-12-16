@@ -41,6 +41,7 @@ const props = defineProps({
   canOpenBrowser: Boolean,
   canSubmitCredential: Boolean,
   focus: { type: String, default: "" },
+  artifactFocus: { type: Object, default: null },
 });
 const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted", "select"]);
 const panelEl = ref(null);
@@ -83,6 +84,12 @@ const selectedActiveScheduleRun = computed(() => {
   return fullAllTasks.value.find((t) => isScheduleRun(t) && t.scheduleTemplateId === selected.value.id && !isEnded(t.status)) || null;
 });
 const selectedChainTasks = computed(() => selected.value?.chainId ? chainTasks(fullAllTasks.value, selected.value.chainId) : []);
+const activeArtifactTarget = computed(() => {
+  const focus = props.artifactFocus;
+  if (!focus || !selectedId.value) return null;
+  if (focus.taskId && focus.taskId !== selectedId.value) return null;
+  return focus;
+});
 const emptyText = computed(() =>
   filter.value === "active" ? "当前没有进行中的任务。"
     : filter.value === "attention" ? "当前没有需要你处理的任务。"
@@ -286,7 +293,26 @@ watch(selectedId, (id) => {
 watch(() => props.focus, (next) => {
   const id = typeof next === "string" ? next : "";
   if (id === selectedId.value) return;
-  selectTask(id);
+  selectTask(id, props.artifactFocus?.taskId === id ? "artifacts" : "detail");
+}, { immediate: true });
+watch(() => props.artifactFocus, (next) => {
+  if (!next?.taskId) return;
+  const wasSame = selectedId.value === next.taskId;
+  if (!wasSame) {
+    selectTask(next.taskId, "artifacts");
+    return;
+  }
+  initialTaskView.value = "artifacts";
+  const cur = selected.value;
+  const outputs = cur?.id === next.taskId ? cur.stepOutputs : null;
+  const hasTarget = Array.isArray(outputs) && (
+    (next.step == null && !next.label)
+      ? outputs.length > 0
+      : outputs.some((o) => (next.step == null || o?.step === next.step) && (!next.label || o?.label === next.label))
+  );
+  if (!hasTarget && props.api && props.employeeId) {
+    void refreshSelectedTask(next.taskId);
+  }
 }, { immediate: true });
 watch(() => props.employeeId, () => { exitDetail(); filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
@@ -316,6 +342,8 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
         :api="api"
         :csrf="csrf"
         :initial-view="initialTaskView"
+        :artifact-target="activeArtifactTarget"
+        :loading-artifacts="loadingSelected"
         :readonly="readonly"
         :can-manage-schedule="canManageSchedule"
         :act="handleDetailAction"

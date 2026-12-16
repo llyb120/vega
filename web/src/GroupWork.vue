@@ -19,6 +19,7 @@ const props = defineProps({
   csrf: String,
   groupId: String,
   focus: Object,
+  artifactFocus: { type: Object, default: null },
   focusedBotId: { type: String, default: "" },
   fullscreen: Boolean,
   mapKind: { type: String, default: "territory" },
@@ -39,6 +40,14 @@ const emit = defineEmits([
   "open-settings",
 ]);
 const selectedKey = computed(() => props.focus || null);
+const activeArtifactTarget = computed(() => {
+  const target = props.artifactFocus;
+  const key = selectedKey.value;
+  if (!target || !key) return null;
+  if (target.taskId && target.taskId !== key.task) return null;
+  if (target.employeeId && target.employeeId !== key.member) return null;
+  return target;
+});
 const workEl = ref(null);
 const territoryMounted = ref(!props.focus && props.mapKind === "territory");
 const starMounted = ref(!props.focus && props.mapKind === "star");
@@ -204,6 +213,17 @@ watch(selectedKey, (key, previous) => {
   void loadDetail();
 }, { immediate: true });
 watch(() => props.members, () => { if (selectedKey.value) void loadDetail(); });
+watch(() => props.artifactFocus, (next) => {
+  const key = selectedKey.value;
+  if (!next || !key || (next.taskId && next.taskId !== key.task) || (next.employeeId && next.employeeId !== key.member)) return;
+  const outputs = selected.value?.id === key.task ? selected.value.stepOutputs : null;
+  const hasTarget = Array.isArray(outputs) && (
+    (next.step == null && !next.label)
+      ? outputs.length > 0
+      : outputs.some((o) => (next.step == null || o?.step === next.step) && (!next.label || o?.label === next.label))
+  );
+  if (!hasTarget) void loadDetail();
+});
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
@@ -228,7 +248,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
         <p v-if="detailLoading && !selected" class="panel-empty">正在读取任务…</p>
         <template v-if="selected">
           <p class="panel-empty access-note"><Icon name="lock" :size="12" />{{ selected.canControl ? '你可以操作此任务' : selected.canApprove ? '群成员可审批或回复待处理 · 仅发起人或归属用户可管理任务' : '只读 · 仅任务发起人或热心市民的归属用户可操作' }}<button v-if="owned()" type="button" class="link" @click="emit('open', { employeeId: selectedKey.member, taskId: selectedKey.task })">打开任务会话</button></p>
-          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :api="api" :csrf="csrf" :readonly="!selected.canControl" :can-approve="!!selected.canApprove" :act="control" :can-open-browser="owned() && !!selected.canControl" :can-submit-credential="owned() && !!selected.canSubmitCredential" @inspect="emit('inspect', { employeeId: selectedKey.member, taskId: selectedKey.task, session: $event })" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" @credential-submitted="onCredentialSubmitted" />
+          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :api="api" :csrf="csrf" :readonly="!selected.canControl" :can-approve="!!selected.canApprove" :act="control" :can-open-browser="owned() && !!selected.canControl" :can-submit-credential="owned() && !!selected.canSubmitCredential" :artifact-target="activeArtifactTarget" :loading-artifacts="detailLoading" @inspect="emit('inspect', { employeeId: selectedKey.member, taskId: selectedKey.task, session: $event })" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" @credential-submitted="onCredentialSubmitted" />
         </template>
       </div>
     </template>

@@ -731,13 +731,14 @@ async function chooseView(nextMode) {
   }
 }
 
-function openMessageTask(taskId) {
+function openMessageTask(taskId, target) {
   if (!taskId) return;
   if (selectedTopic.value?.taskId === taskId) {
     if (viewMode.value !== "topic") void chooseView("topic");
-    return;
+    if (!target?.view) return;
   }
-  emit("task", taskId);
+  if (target?.view) emit("task", taskId, target);
+  else emit("task", taskId);
 }
 
 function exitTopic() {

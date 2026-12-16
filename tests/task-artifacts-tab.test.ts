@@ -1,0 +1,431 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import vm from "node:vm";
+import { computed, nextTick, reactive, ref } from "vue";
+import { compileScript, compileStyle, compileTemplate, parse } from "@vue/compiler-sfc";
+
+test("artifact tab and step-output click navigation SFCs compile cleanly and EmployeeChat forwards artifact targets on the active topic", async () => {
+  const files = [
+    "web/src/TaskDetail.vue",
+    "web/src/WorkPanel.vue",
+    "web/src/ChatMessage.vue",
+    "web/src/EmployeeChat.vue",
+    "web/src/GroupChat.vue",
+    "web/src/GroupWork.vue",
+    "web/src/TownNpcDrawer.vue",
+    "web/src/TownTavernModal.vue",
+    "web/src/App.vue",
+  ];
+  for (const file of files) {
+    const source = readFileSync(file, "utf8");
+    const { descriptor, errors } = parse(source, { filename: file });
+    assert.deepEqual(errors, [], `${file} parses cleanly`);
+    const script = compileScript(descriptor, { id: "artifact-tab-test" });
+    assert.ok(script.content.length > 0, `${file} script compiles`);
+    if (descriptor.template) {
+      const tpl = compileTemplate({
+        source: descriptor.template.content,
+        filename: file,
+        id: "artifact-tab-test",
+        compilerOptions: { bindingMetadata: script.bindings },
+      });
+      assert.deepEqual(tpl.errors, [], `${file} template compiles`);
+    }
+    for (const style of descriptor.styles) {
+      const css = compileStyle({ source: style.content, filename: file, id: "data-v-art", scoped: Boolean(style.scoped) });
+      assert.deepEqual(css.errors, [], `${file} CSS compiles`);
+    }
+  }
+
+  // Verify EmployeeChat.openMessageTask emits artifact targets even when already on that same topic,
+  // while keeping normal clicks on the already-selected task free of redundant emits.
+  const src = readFileSync("web/src/EmployeeChat.vue", "utf8").replaceAll("\r\n", "\n");
+  const start = src.indexOf("function openMessageTask(");
+  const end = src.indexOf("\nfunction exitTopic()", start);
+  assert.ok(start >= 0 && end > start, "found openMessageTask in EmployeeChat.vue");
+
+  const emitted: Array<{ name: string; args: any[] }> = [];
+  const chosen: string[] = [];
+  const viewMode = ref("topic");
+  const selectedTopic = computed(() => ({ taskId: "t1", title: "Console 优化" }));
+  const { openMessageTask } = vm.runInNewContext(
+    `${src.slice(start, end)}\n({ openMessageTask })`,
+    {
+      selectedTopic,
+      viewMode,
+      chooseView: (mode: string) => {
+        chosen.push(mode);
+        viewMode.value = mode;
+      },
+      emit: (name: string, ...args: any[]) => emitted.push({ name, args }),
+    },
+  );
+
+  // Normal task click from main view for already-selected task switches to topic with no redundant emit.
+  viewMode.value = "main";
+  openMessageTask("t1");
+  assert.deepEqual(chosen, ["topic"]);
+  assert.equal(emitted.length, 0);
+
+  // Artifact click while ALREADY inside topic t1 MUST emit task + artifact target.
+  openMessageTask("t1", { view: "artifacts", step: 3, label: "产出详版调研报告" });
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].name, "task");
+  assert.deepEqual(emitted[0].args, ["t1", { view: "artifacts", step: 3, label: "产出详版调研报告" }]);
+});
+
+test("TaskDetail artifacts tab and clicking step-output links inside active DM & group topics work in real Chrome DOM", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 45000 }, async () => {
+  const [{ createServer }, { default: vue }] = await Promise.all([import("vite"), import("@vitejs/plugin-vue")]);
+  const dir = await mkdtemp(join(tmpdir(), "vega-artifacts-tab-"));
+  const now = Date.now();
+  const fullTask = {
+    id: "t-opt",
+    title: "Console 商店榜单下钻加载优化",
+    text: "优化 Console 商店榜单点击下钻页面加载耗时",
+    status: "done",
+    result: "已完成链路优化，接口耗时下降 66%。",
+    createdAt: now - 60000,
+    finishedAt: now - 1000,
+    preview: { title: "优化报告预览", url: "/preview/opt" },
+    deliverableFiles: [{ name: "benchmark.csv", size: 128, mime: "text/csv", blobId: "blob-" + "a".repeat(32) }],
+    stepOutputs: [
+      { step: 3, label: "产出详版调研报告（含基线耗时量化证据）", text: "### 调研基线\n\n**STEP3_MARKER_CONTENT**" },
+      { step: 4, label: "产出详版测试用例设计（每条含前置条件/操作步骤/预期结果）", text: "### 测试用例\n\n**STEP4_MARKER_CONTENT**" },
+    ],
+  };
+  const summaryTask = { ...fullTask, stepOutputs: undefined };
+  const emptyTask = {
+    id: "t-empty",
+    title: "纯文本结论任务",
+    text: "快速核对配置",
+    status: "done",
+    result: "配置无误。",
+    createdAt: now - 30000,
+  };
+  const groupTask = {
+    id: "t-grp",
+    title: "群聊调研任务",
+    text: "核对多端口径",
+    status: "done",
+    canControl: true,
+    createdAt: now - 50000,
+    stepOutputs: [
+      { step: 1, label: "初版口径核对", text: "**GRP_STEP1_BODY**" },
+      { step: 2, label: "终版验收清单", text: "**GRP_STEP2_BODY**" },
+    ],
+  };
+
+  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>html,body{margin:0;height:100%}.box{height:640px;width:960px;display:flex;min-width:0}</style>
+    <div id="tabs-host" class="box"></div>
+    <div id="empty-host" class="box"></div>
+    <div id="dm-host" class="box"></div>
+    <div id="group-host" class="box"></div>
+    <pre id="result">pending</pre>
+    <script type="module">
+      import { createApp, createVaporApp, h, nextTick, reactive, ref, vaporInteropPlugin } from 'vue';
+      import TaskDetail from '/src/TaskDetail.vue';
+      import EmployeeChat from '/src/EmployeeChat.vue';
+      import WorkPanel from '/src/WorkPanel.vue';
+      import GroupChat from '/src/GroupChat.vue';
+      import '/src/style.css';
+
+      // Force classic stage mode for the GroupChat fixture so topic chat + GroupWork render side-by-side.
+      localStorage.setItem('vega:group-stage-mode:u1', 'classic');
+
+      const waitFor = async (pred, tries = 80, stepMs = 35) => {
+        for (let i = 0; i < tries; i++) {
+          const v = pred();
+          if (v) return v;
+          await nextTick();
+          await new Promise((r) => setTimeout(r, stepMs));
+        }
+        return pred();
+      };
+
+      const fullTask = ${JSON.stringify(fullTask)};
+      const summaryTask = ${JSON.stringify(summaryTask)};
+      const emptyTask = ${JSON.stringify(emptyTask)};
+      const groupTask = ${JSON.stringify(groupTask)};
+
+      try {
+        // 1. TaskDetail tab bar (详情 | 产物 4 | 浏览器) + switching to 产物 tab
+        const tabsHost = document.querySelector('#tabs-host');
+        createVaporApp(TaskDetail, {
+          task: fullTask,
+          employeeId: 'emp-1',
+          api: async () => ({}),
+          canOpenBrowser: true,
+          readonly: true,
+        }).mount(tabsHost);
+        await nextTick();
+        const tabLabels = [...tabsHost.querySelectorAll('.task-view-tabs [role="tab"]')].map((el) => el.textContent.trim());
+        const artifactsTabBtn = [...tabsHost.querySelectorAll('.task-view-tabs [role="tab"]')].find((el) => el.textContent.includes('产物'));
+        artifactsTabBtn.click();
+        await nextTick();
+        const tabViewCheck = {
+          tabLabels,
+          artifactsSelected: artifactsTabBtn.getAttribute('aria-selected') === 'true',
+          hasDeliverables: !!tabsHost.querySelector('.task-artifacts-pane .deliverable-artifacts'),
+          stepCardCount: tabsHost.querySelectorAll('.task-artifacts-pane .step-outputs > .step-output').length,
+        };
+
+        // 2. Empty TaskDetail still exposes 产物 tab and shows empty-state shortcut back to 详情
+        const emptyHost = document.querySelector('#empty-host');
+        createVaporApp(TaskDetail, { task: emptyTask, readonly: true }).mount(emptyHost);
+        await nextTick();
+        const emptyArtBtn = [...emptyHost.querySelectorAll('.task-view-tabs [role="tab"]')].find((el) => el.textContent.includes('产物'));
+        emptyArtBtn.click();
+        await nextTick();
+        const emptyPaneVisible = !!emptyHost.querySelector('.artifacts-empty');
+        emptyHost.querySelector('.artifacts-empty button')?.click();
+        await nextTick();
+        const emptyReturnedToDetail = !!emptyHost.querySelector('.delivery-panel');
+
+        // 3. DM EmployeeChat + WorkPanel: already inside task topic t-opt, clicking step 3 & step 4 links
+        const dmHost = document.querySelector('#dm-host');
+        const dmState = reactive({
+          selectedTaskId: fullTask.id,
+          topicTick: 1,
+          artifactFocus: null,
+          panelHidden: false,
+          hydratedCount: 0,
+        });
+        let artSeq = 0;
+        const dmTopicMsgs = [
+          {
+            seq: 1,
+            role: 'assistant',
+            text: '已完成调研基线采样',
+            topicTaskId: fullTask.id,
+            tasks: [{ id: fullTask.id, title: fullTask.title, status: 'done' }],
+            stepOutput: { step: 3, label: fullTask.stepOutputs[0].label, omitted: true },
+          },
+          {
+            seq: 2,
+            role: 'assistant',
+            text: '详版测试用例已产出',
+            topicTaskId: fullTask.id,
+            tasks: [{ id: fullTask.id, title: fullTask.title, status: 'done' }],
+            stepOutput: { step: 4, label: fullTask.stepOutputs[1].label, omitted: true },
+          },
+        ];
+        const dmApi = async (path) => {
+          if (path.includes('/chat')) {
+            return {
+              session: { id: 's-dm' },
+              messages: dmTopicMsgs,
+              hasMore: false,
+              lastSeq: 2,
+              running: false,
+              taskStatus: { [fullTask.id]: 'done' },
+              taskMeta: { [fullTask.id]: { id: fullTask.id, title: fullTask.title, status: 'done' } },
+            };
+          }
+          if (path === '/employees/emp-1/tasks/' + fullTask.id) {
+            dmState.hydratedCount++;
+            return fullTask;
+          }
+          return {};
+        };
+        const openChatTaskTopic = (taskId, meta) => {
+          dmState.panelHidden = false;
+          if (meta?.view === 'artifacts') {
+            dmState.artifactFocus = { taskId, step: meta.step, label: meta.label, tick: ++artSeq };
+          }
+          dmState.selectedTaskId = taskId;
+          dmState.topicTick++;
+        };
+        const dmComposer = reactive({ text: '', attachments: [], quote: undefined, taskRefs: [] });
+        const dmApp = createApp({
+          render: () => h('div', { style: 'display:flex;width:100%;height:100%' }, [
+            h(EmployeeChat, {
+              api: dmApi,
+              userId: 'u1',
+              employeeId: 'emp-1',
+              name: '情报开发测试',
+              composer: dmComposer,
+              tasks: [summaryTask],
+              taskById: new Map([[fullTask.id, summaryTask]]),
+              selectedTask: dmState.selectedTaskId ? { taskId: dmState.selectedTaskId, title: fullTask.title, openTick: dmState.topicTick } : null,
+              onTask: openChatTaskTopic,
+              onExitTopic: () => { dmState.selectedTaskId = ''; dmState.artifactFocus = null; },
+            }),
+            dmState.panelHidden ? null : h(WorkPanel, {
+              employeeId: 'emp-1',
+              api: dmApi,
+              focus: dmState.selectedTaskId,
+              artifactFocus: dmState.artifactFocus,
+              history: [summaryTask],
+              readonly: true,
+              onSelect: (id) => {
+                dmState.selectedTaskId = id;
+                if (!id || dmState.artifactFocus?.taskId !== id) dmState.artifactFocus = null;
+              },
+            }),
+          ]),
+        });
+        dmApp.use(vaporInteropPlugin).mount(dmHost);
+
+        // Wait until topic messages AND WorkPanel detail view finish mounting (initially in 详情 tab!)
+        await waitFor(() => dmHost.querySelectorAll('.chat-step-output').length === 2 && dmHost.querySelector('.work-panel .task-detail'));
+        const dmInitialTab = dmHost.querySelector('.work-panel .task-view-tabs [aria-selected="true"]')?.textContent.trim();
+
+        // Click Step 3 link while ALREADY in topic t-opt
+        dmHost.querySelectorAll('.chat-step-output')[0].click();
+        await waitFor(() => !!dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted'));
+        const dmAfterStep3 = {
+          activeTab: dmHost.querySelector('.work-panel .task-view-tabs [aria-selected="true"]')?.textContent.trim(),
+          targetedTitle: dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-title')?.textContent.trim(),
+        };
+
+        // Hide WorkPanel, then click Step 4 link: WorkPanel must reopen on 产物 tab highlighting Step 4!
+        dmState.panelHidden = true;
+        await nextTick();
+        dmHost.querySelectorAll('.chat-step-output')[1].click();
+        await waitFor(() => {
+          const el = dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-title');
+          return el && el.textContent.includes('测试用例');
+        });
+        const dmStep4Targeted = dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-title')?.textContent.trim();
+        dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-content summary')?.click();
+        await waitFor(() => dmHost.querySelector('.work-panel .task-artifacts-pane')?.textContent.includes('STEP4_MARKER_CONTENT'));
+        const dmStep4BodyOpened = dmHost.querySelector('.work-panel .task-artifacts-pane')?.textContent.includes('STEP4_MARKER_CONTENT');
+
+        // 4. GroupChat + GroupWork: clicking step 2 while ALREADY inside topic t-grp must NOT toggle out of topic!
+        const groupHost = document.querySelector('#group-host');
+        const gState = reactive({ selectedTask: { employeeId: 'e1', taskId: groupTask.id, title: groupTask.title } });
+        const groupObj = { id: 'g-art', name: '产物群', bulletin: '', users: [{ id: 'u1', name: '用户' }], employees: [{ id: 'e1', name: '开发', mine: true }], running: [] };
+        const gMsgs = [
+          {
+            seq: 1,
+            role: 'assistant',
+            text: '第 2 步完成',
+            topicTaskId: groupTask.id,
+            author: { kind: 'employee', id: 'e1', name: '开发' },
+            tasks: [{ id: groupTask.id, title: groupTask.title, status: 'done' }],
+            stepOutput: { step: 2, label: groupTask.stepOutputs[1].label, omitted: true },
+          },
+        ];
+        const gApi = async (path) => {
+          if (path.includes('/messages?')) {
+            return { group: groupObj, messages: gMsgs, hasMore: false, lastSeq: 1, taskStatus: { [groupTask.id]: 'done' } };
+          }
+          if (path.endsWith('/read')) return {};
+          if (path.startsWith('/groups/g-art/tasks?')) return { members: [{ id: 'e1', name: '开发', mine: true, tasks: [{ ...groupTask, stepOutputs: undefined }] }] };
+          if (path.startsWith('/groups/g-art/tasks/e1/')) return groupTask;
+          return {};
+        };
+        const groupApp = createApp({
+          render: () => h(GroupChat, {
+            api: gApi,
+            user: { id: 'u1', role: 'operator' },
+            groupId: 'g-art',
+            myEmployees: [],
+            selectedTask: gState.selectedTask,
+            onTaskChange: (next) => { gState.selectedTask = next; },
+          }),
+        });
+        groupApp.use(vaporInteropPlugin).mount(groupHost);
+        await waitFor(() => !!groupHost.querySelector('.chat-step-output') && !!groupHost.querySelector('.group-work .task-detail'));
+        groupHost.querySelector('.chat-step-output').click();
+        await waitFor(() => !!groupHost.querySelector('.group-work .task-artifacts-pane .step-output.targeted'));
+        const groupCheck = {
+          stillInTopic: gState.selectedTask?.taskId === groupTask.id && !!groupHost.querySelector('.group-chat-tabs .topic-tab[aria-pressed="true"]')?.textContent.includes(groupTask.title),
+          activeTab: groupHost.querySelector('.group-work .task-view-tabs [aria-selected="true"]')?.textContent.trim(),
+          targetedTitle: groupHost.querySelector('.group-work .task-artifacts-pane .step-output.targeted .step-output-title')?.textContent.trim(),
+        };
+
+        dmApp.unmount();
+        groupApp.unmount();
+        document.querySelector('#result').textContent = JSON.stringify({
+          tabViewCheck,
+          emptyPaneVisible,
+          emptyReturnedToDetail,
+          dmInitialTab,
+          dmAfterStep3,
+          dmStep4Targeted,
+          dmStep4BodyOpened,
+          groupCheck,
+        });
+      } catch (error) {
+        document.querySelector('#result').textContent = JSON.stringify({ error: String(error?.stack || error) });
+      }
+    </script>`;
+
+  const vite = await createServer({
+    configFile: false,
+    root: "web",
+    plugins: [
+      vue(),
+      {
+        name: "artifacts-tab-fixture",
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url !== "/artifacts-tab.html") {
+              next();
+              return;
+            }
+            res.setHeader("Content-Type", "text/html; charset=utf-8");
+            res.end(await server.transformIndexHtml(req.url, html));
+          });
+        },
+      },
+    ],
+    server: { port: 0, host: "127.0.0.1" },
+    logLevel: "silent",
+  });
+  try {
+    await vite.listen();
+    const { port } = vite.httpServer!.address() as { port: number };
+    const { stdout } = await promisify(execFile)(
+      process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
+      [
+        "--headless=new",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--window-size=1280,900",
+        "--user-data-dir=" + join(dir, "profile"),
+        "--virtual-time-budget=12000",
+        "--dump-dom",
+        `http://127.0.0.1:${port}/artifacts-tab.html`,
+      ],
+      { encoding: "utf8", timeout: 35000, maxBuffer: 4 << 20, windowsHide: true },
+    );
+    const body = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1];
+    assert(body && body !== "pending", "fixture must complete");
+    const parsed = JSON.parse(body);
+    assert.equal(parsed.error, undefined, parsed.error);
+    assert.deepEqual(parsed.tabViewCheck, {
+      tabLabels: ["详情", "产物4", "浏览器"],
+      artifactsSelected: true,
+      hasDeliverables: true,
+      stepCardCount: 2,
+    });
+    assert.equal(parsed.emptyPaneVisible, true);
+    assert.equal(parsed.emptyReturnedToDetail, true);
+    assert.equal(parsed.dmInitialTab, "详情");
+    assert.deepEqual(parsed.dmAfterStep3, {
+      activeTab: "产物4",
+      targetedTitle: fullTask.stepOutputs[0].label,
+    });
+    assert.equal(parsed.dmStep4Targeted, fullTask.stepOutputs[1].label);
+    assert.equal(parsed.dmStep4BodyOpened, true);
+    assert.deepEqual(parsed.groupCheck, {
+      stillInTopic: true,
+      activeTab: "产物2",
+      targetedTitle: groupTask.stepOutputs[1].label,
+    });
+  } finally {
+    await vite.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

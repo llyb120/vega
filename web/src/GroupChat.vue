@@ -1357,7 +1357,10 @@ function toggleMapFullscreen() {
   if (!work.value || topic.value) return;
   mapFullscreen.value = !mapFullscreen.value;
 }
+const groupArtifactFocus = ref(null);
+let groupArtifactFocusSeq = 0;
 function exitTask(replace = false) {
+  groupArtifactFocus.value = null;
   if (!topic.value) return;
   if (replace && topicHistory?.topic.taskId === topic.value.taskId) {
     if (history.value === topicHistory && !mainHistory) {
@@ -1370,6 +1373,25 @@ function exitTask(replace = false) {
 }
 function selectTopic(selection) {
   const same = topic.value?.taskId === selection.taskId && topic.value?.employeeId === selection.employeeId;
+  const target = selection?.target;
+  if (target?.view === "artifacts") {
+    groupArtifactFocus.value = {
+      employeeId: selection.employeeId,
+      taskId: selection.taskId,
+      step: target.step,
+      label: target.label,
+      tick: ++groupArtifactFocusSeq,
+    };
+    if (same) {
+      work.value = true;
+      panel.value = false;
+      if (viewMode.value !== "topic") chooseView("topic");
+      return;
+    }
+    emit("task-change", { employeeId: selection.employeeId, taskId: selection.taskId, title: selection.title });
+    return;
+  }
+  groupArtifactFocus.value = null;
   if (same) chooseView(viewMode.value === "topic" ? (focusedBotId.value ? "bot" : "main") : "topic");
   else emit("task-change", selection);
 }
@@ -1390,12 +1412,17 @@ function showTask(selection) {
   }
   chooseView(selection ? "topic" : (focusedBotId.value ? "bot" : "main"));
 }
-function openTask(message, taskId) {
+function openTask(message, taskId, target) {
   const meta = taskMeta.value[taskId] || workTaskLookup.value.get(taskId);
   const employeeId = meta?.employeeId || (message.author?.kind === "employee" ? message.author.id : undefined);
   const author = group.value?.employees.find((e) => e.id === employeeId);
   if (!author) { error.value = "这位热心市民已离开群聊。需要跟进任务时，请联系对应的归属用户"; return; }
-  selectTopic({ employeeId: author.id, taskId, title: meta?.title || message.tasks?.find((task) => task.id === taskId)?.title });
+  selectTopic({
+    employeeId: author.id,
+    taskId,
+    title: meta?.title || message.tasks?.find((task) => task.id === taskId)?.title,
+    ...(target?.view ? { target } : {}),
+  });
 }
 
 // 工作面板: the group's tasks by member, fetched when work panel is open or pixel town stage is active.
@@ -1561,6 +1588,7 @@ watch(() => groupMapUserKey(props.user), () => {
 watch(() => props.groupId, (id) => {
   stageMode.value = stageModePref.syncGroup(props.user);
   officeStyle.value = officeStylePref.syncGroup(props.user);
+  groupArtifactFocus.value = null;
   closeTownTask();
   closeCapabilities();
   if (id && stageMode.value === "town") void run(loadWork);
@@ -1652,7 +1680,10 @@ function openTownTask(selection) {
   const returnLabel = typeof selection.returnLabel === "string"
     ? selection.returnLabel
     : (selection.preserveReturn ? (townTaskKey.value?.returnLabel || "") : "");
-  townTaskKey.value = { employeeId, taskId: selection.taskId, title: selection.title || "", returnLabel };
+  const artifactTarget = selection?.target?.view === "artifacts"
+    ? { taskId: selection.taskId, step: selection.target.step, label: selection.target.label, tick: ++groupArtifactFocusSeq }
+    : null;
+  townTaskKey.value = { employeeId, taskId: selection.taskId, title: selection.title || "", returnLabel, artifactTarget };
   void loadTownTaskDetail();
 }
 
@@ -1967,7 +1998,7 @@ onBeforeUnmount(() => {
                       @quote="quoteMessage"
                       @refill="refillMessage"
                       @jump="jumpTo"
-                      @task="openTask(message, $event)"
+                      @task="(id, target) => openTask(message, id, target)"
                       @retry="retryMessage"
                       @author="openGroupMemberChat($event)"
                       @mention="mentionMember"
@@ -2070,7 +2101,7 @@ onBeforeUnmount(() => {
           </form>
         </section>
         <template v-if="stageMode === 'classic'">
-          <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @notice="showNotice" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
+          <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :artifact-focus="groupArtifactFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @notice="showNotice" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         </template>
         <div
           v-if="panel && group"
@@ -2222,6 +2253,8 @@ onBeforeUnmount(() => {
               :csrf="csrf"
               :can-open-browser="townTaskOwned"
               :can-submit-credential="townTaskOwned && !!townTaskDetail.canSubmitCredential && !readonly"
+              :artifact-target="townTaskKey.artifactTarget"
+              :loading-artifacts="townTaskLoading"
               @inspect="emit('inspect', { employeeId: townTaskKey.employeeId, taskId: townTaskKey.taskId, session: $event })"
               @select-task="selectTownChainTask"
               @quote-task="quoteTask({ ...$event, memberId: townTaskKey.employeeId }); closeTownTask()"
