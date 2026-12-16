@@ -168,7 +168,7 @@ export type Message = {
   senderClientId?: string;
   privateResultRef?: string;
   skillReplayHash?: string;
-  taskInput?: { answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
+  taskInput?: { artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
   tasks?: { id: string; title: string; status: string }[];

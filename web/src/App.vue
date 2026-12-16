@@ -2174,10 +2174,15 @@ async function employeeTaskAction(task, action, text) {
     id: task.id,
     action: action === "reject" ? "approve" : action,
     ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
-    ...(text ? { text } : {}),
+    ...(action === "annotate" ? { review: text } : text ? { text } : {}),
     ...(action === "redispatch" ? { confirmed: true } : {}),
     ...(action === "seal" ? { manual: true } : {}),
   };
+  if (action === "annotate") {
+    const result = await control(payload, { fresh: true });
+    if (!result) throw new Error(error.value || "批注未提交，请重试。");
+    return result;
+  }
   const ok = await attempt(async () => {
     const res = await control(payload, action === "stop" ? { forceReplace: false, skipList: true, fresh: true } : { fresh: true });
     return res !== false;
@@ -2192,10 +2197,15 @@ async function handoffTask(task, clientId) {
     return true;
   });
 }
-function quoteTaskInChat({ task, intent }) {
+function quoteTaskInChat({ task, intent, annotated }) {
   const id = selectedEmployee.value;
   if (!id || !task?.id) return;
   prepareEmployee(id);
+  if (annotated) {
+    // The task topic has its own draft. Display the main composer receiving this reference.
+    onWorkPanelSelectTask("");
+    workRailOpen.value = false;
+  }
   const composer = employeeComposers.value[id];
   const current = composer.taskRefs || [];
   composer.taskRefs = [

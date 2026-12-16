@@ -154,15 +154,15 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       {
         taskId,
         section: str(
-          "查看板块：overview（默认，返回目标、完整/首段交付正文、验证证据、步骤产物目录、共享账本与阶段专家摘要）、deliverable（按 offset/limit 分段续读完整交付正文）、evidence（完整验证证据与大纲复核）、step_output（读指定 step 或全部步骤产物全文）、brief（读任务共享账本 task_brief 全文）、phases（列出全部阶段专家结论与改文件/校验/页面证据，传 phaseSession 读单阶段详情）、search（按 query 在交付物、步骤产物、共享账本、执行会话和阶段会话中全文检索）、transcript（按 positions 或 offset/limit 读执行会话消息原文）",
-          { enum: ["overview", "deliverable", "evidence", "step_output", "brief", "phases", "search", "transcript"] },
+          "查看板块：annotations（分页读取最新用户批注和对应原文，复用已批注产物前必须核对）、overview（默认，返回目标、完整/首段交付正文、验证证据、步骤产物目录、共享账本与阶段专家摘要）、deliverable（按 offset/limit 分段续读完整交付正文）、evidence（完整验证证据与大纲复核）、step_output（读指定 step 或全部步骤产物全文）、brief（读任务共享账本 task_brief 全文）、phases（列出全部阶段专家结论与改文件/校验/页面证据，传 phaseSession 读单阶段详情）、search（按 query 在交付物、步骤产物、共享账本、执行会话和阶段会话中全文检索）、transcript（按 positions 或 offset/limit 读执行会话消息原文）",
+          { enum: ["overview", "annotations", "deliverable", "evidence", "step_output", "brief", "phases", "search", "transcript"] },
         ),
         step: int("仅 section=step_output 时可选：指定步骤序号（从 1 开始）", { minimum: 1, maximum: 50 }),
         phaseSession: str("仅 section=phases 时可选：指定阶段会话 ID，读取该阶段完整结论或证据", { minLength: 1, maxLength: 200 }),
         phaseView: str("仅 section=phases 且传 phaseSession 时可选：result（默认，完整结论）或 evidence（改文件/校验/URL/截图证据）", { enum: ["result", "evidence"] }),
         query: str("仅 section=search 时必填：检索关键词（如文件名、接口名、报错词、字段名）", { minLength: 1, maxLength: 500 }),
         positions: { type: "array", minItems: 1, maxItems: 12, items: int("执行会话消息序号", { minimum: 1 }), description: "仅 section=transcript 时可选：读取指定消息序号原文（可从 search 或 overview 关键回执获取）" },
-        offset: int("可选：分页起始位置（deliverable/evidence/step_output/brief/phases 按字符从 0 起；transcript 按消息序号从 1 起）", { minimum: 0 }),
+        offset: int("可选：分页起始位置（annotations/deliverable/evidence/step_output/brief/phases 按字符从 0 起；transcript 按消息序号从 1 起）", { minimum: 0 }),
         limit: int("可选：分页大小（字符数上限 9500；transcript 消息条数上限 30）", { minimum: 1, maximum: 9500 }),
       },
       ["taskId"]));

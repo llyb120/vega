@@ -96,7 +96,7 @@ async function control(action, text) {
   if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
   error.value = "";
   try {
-    const result = await props.api(taskPath(key), "POST", { action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
+    const result = await props.api(taskPath(key), "POST", { action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(action === "annotate" ? { review: text } : action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
     if (action === "stop") {
       emit("notice", stopTaskFeedbackMessage(result));
     }
@@ -106,8 +106,9 @@ async function control(action, text) {
       else await loadDetail();
     }
     emit("changed");
-    return true;
+    return action === "annotate" ? result : true;
   } catch (e) {
+    if (action === "annotate") throw e;
     if (selectedKey.value === key && !e?.aborted) error.value = e?.message || (action === "stop" ? "停止任务失败，请稍后重试" : "操作失败");
     return false;
   }

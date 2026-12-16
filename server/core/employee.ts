@@ -44,7 +44,9 @@ import {
   isChainWorkspace,
   isCloudContainerRoot,
 } from "./cloud";
-import { sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
+import { annotationContext, annotationInstruction, readRelatedReviews, saveArtifactReview } from "./artifact-annotations";
+import type { ArtifactReview } from "../../shared/artifact-annotations";
+import { chainAncestors, sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
 import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 import {
   ASSIST_KINDS,
@@ -261,6 +263,9 @@ export type Task = Obj & TaskChainFields & {
   deviceOnly?: boolean;
   /** Set when the task was started from a group chat (groups.ts): where its notices go and who asked for it. */
   group?: TaskGroup;
+  artifactReviews?: ArtifactReview[];
+  /** Explicit user task references from the source message, never model-provided IDs. */
+  artifactSourceIds?: string[];
   /** Recorded DM chatSource seqs (persisted across subsequent chatSource updates so task topic keeps all kickoffs). */
   chatSourceSeqs?: number[];
   /** Images and files of the messages that started or supplemented the task; each run passes on the new ones. */
@@ -797,6 +802,7 @@ export const taskSummary = (t: Task) =>
     templateTitle: t.templateTitle || undefined,
     excerpt: excerpt(t.text, 120),
     result: excerpt(t.summary || t.result, 200) || undefined,
+    annotatedArtifacts: t.artifactReviews?.length ? "有用户批注，使用前须通过 employee_task_inspect 重新查看原文及批注" : undefined,
     preview: t.preview ? { title: t.preview.title, url: t.preview.url } : undefined,
     files: t.deliverableFiles?.length ? t.deliverableFiles.map((f: FileRef) => f.name) : undefined,
     createdAt: at(t.createdAt),
@@ -4262,7 +4268,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
+    execOpts?: { artifactSourceIds?: string[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -5085,6 +5091,7 @@ export class Employee {
                 ...(targetGroup ? { group: targetGroup } : {}),
                 key: a.key || "",
                 origin: source?.id || t?.id || "",
+                ...(execOpts?.artifactSourceIds?.length ? { artifactSourceIds: execOpts.artifactSourceIds.slice(0, 6) } : {}),
                 chatSource: t?.chatSource,
                 nextCheckAt: requestedNextAt,
                 ...(callerIsRecurring
@@ -6484,7 +6491,7 @@ export class Employee {
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const stoppedIds: string[] = [];
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
-    const releaseCleanup = a.action === "resume" && typeof a.id === "string" ? await this.runtime.holdTaskCleanup?.(a.id) : undefined;
+    const releaseCleanup = (a.action === "resume" || a.action === "annotate") && typeof a.id === "string" ? await this.runtime.holdTaskCleanup?.(a.id) : undefined;
     let value: any;
     const preMarkedStopIds: string[] = [];
     let preTask: Task | undefined;
@@ -6794,6 +6801,25 @@ export class Employee {
             if (target.scheduleTemplateId) this.syncTemplateFromChild(s, target, nowSup);
             return { ok: true, duplicate };
           };
+          let reviewFollowUp: string | undefined;
+          if (a.action === "annotate") {
+            assert(audit?.source === "ui_control" && !owner.token, "仅允许在任务详情中提交批注");
+            assert(!isScheduleTemplate(t) && canChainFrom(t) && t.status !== "cancelled", "请在可继续的具体任务上批注");
+            assert(t.status !== "approval" || t.partialDelivery, "请先处理待审批操作");
+            const review = saveArtifactReview(t, a.review, this.employeeId);
+            const regenerate = a.review.mode === "regenerate";
+            const instruction = annotationInstruction(t, review, regenerate);
+            if (t.status !== "done") {
+              // Same revision, live steer and stale completion protection as a chat supplement.
+              const res = await applySupplementToTask(t, instruction + "\n" + annotationContext(t, [review]));
+              return { ...res, review };
+            }
+            const next = a.review.next ?? "";
+            assert(typeof next === "string" && next.length <= 4000, "后续任务说明过长");
+            if (!regenerate && !next.trim()) return { ok: true, review, quoteTask: true };
+            assert(s.tasks.filter(item => !ended(item.status)).length < 100, "Active task capacity reached");
+            reviewFollowUp = instruction + (next.trim() ? "\n用户要求：" + next.trim() : "");
+          }
           if (a.action === "resume" && a.text) {
             assert(typeof a.text === "string" && a.text.length <= 8000 && a.text.trim(), "Invalid task supplement");
             if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
@@ -7220,18 +7246,21 @@ export class Employee {
                 (t.result || "");
               if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
               break;
+            case "annotate":
             case "redispatch": {
               assert(
-                a.confirmed === true,
+                reviewFollowUp || a.confirmed === true,
                 "Explicit confirmation required to redispatch as a NEW task",
               );
-              const relation: TaskEdgeKind = ["follow_up", "retry", "fork", "subtask"].includes(a.relation)
+              const relation: TaskEdgeKind = reviewFollowUp ? "follow_up" : ["follow_up", "retry", "fork", "subtask"].includes(a.relation)
                 ? a.relation
                 : t.status === "done" ? "follow_up" : "retry";
-              const chainMeta = this.attachToChain(s, t, relation, a.branchLabel);
+              const chainMeta = this.attachToChain(s, t, relation, reviewFollowUp ? undefined : a.branchLabel);
               const base = chainMeta.parentId ? s.tasks.find((item) => item.id === chainMeta.parentId) : undefined;
-              const bound = this.bindExecution(s);
-              const nextText = typeof a.text === "string" && a.text.trim() ? a.text.trim() : t.text;
+              const bound = reviewFollowUp && t.execution
+                ? { execution: { ...t.execution }, cwd: t.cwd }
+                : this.bindExecution(s);
+              const nextText = reviewFollowUp || (typeof a.text === "string" && a.text.trim() ? a.text.trim() : t.text);
               const copyId = id("t");
               const workspace = this.resolveTaskWorkspace(s, {
                 taskId: copyId,
@@ -7243,6 +7272,7 @@ export class Employee {
               const copy: Task = {
                 id: copyId,
                 text: nextText,
+                ...(reviewFollowUp && t.deviceOnly ? { deviceOnly: true } : {}),
                 status: "queued",
                 profile: t.profile,
                 cwd: workspace.cwd,
@@ -9079,6 +9109,7 @@ export class Employee {
       this.busy.get(planned.id)!.session = session;
       const rowsBefore = (await this.store.sharedMessages(session)).rows, continuing = rowsBefore.some((message) => message.role === "user");
       const previous = {
+        artifactVersions: rowsBefore.findLast(m => m.taskInput?.artifactVersions)?.taskInput?.artifactVersions,
         answer: rowsBefore.findLast((message) => message.taskInput?.answer !== undefined)?.taskInput?.answer,
         handoff: rowsBefore.findLast((message) => message.taskInput?.handoff !== undefined)?.taskInput?.handoff,
         handoffRevision: rowsBefore.findLast((message) => message.taskInput?.handoffRevision !== undefined)?.taskInput?.handoffRevision,
@@ -9144,7 +9175,7 @@ export class Employee {
         }
         const source = prof.chatSession && current.chatSource?.session === prof.chatSession ? await this.store.message(prof.chatSession, current.chatSource.seq) : undefined;
         const quoted = source?.quote && await this.store.message(prof.chatSession!, source.quote.seq);
-        const taskInput = { answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
+        const taskInput = { artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
         // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
         const deltaSupplement = previous.answer !== undefined && taskInput.answer.startsWith(previous.answer) ? taskInput.answer.slice(previous.answer.length).trim() : taskInput.answer;
         const memoryScene: MemoryScene = computer ? "computer" : scene === "coding" ? "coding" : "any";
@@ -9248,10 +9279,14 @@ export class Employee {
         : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}`;
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
+      const reviewSources = new Map<string, Task>();
       if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {
         const chainNodes: Task[] = task.chainId ? sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId)) : [];
         const base = task.parentId ? (chainNodes.find((item) => item.id === task.parentId) ?? await this.findTask(task.parentId)) : undefined;
         const abandoned = task.retryOf ? (chainNodes.find((item) => item.id === task.retryOf) ?? await this.findTask(task.retryOf)) : undefined;
+        for (const node of [base, abandoned, ...chainAncestors(chainNodes, task.id).reverse()]) {
+          if (node) reviewSources.set(node.id, node);
+        }
         if (base?.deliverableFiles?.length) {
           for (const file of base.deliverableFiles) {
             if (file?.blobId && !file.url) await this.store.grantBlob(file.blobId, session);
@@ -9315,6 +9350,15 @@ export class Employee {
             "代码分支延续规则（硬约束）：任务链涉及代码修改时，先显式 fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，失败须先排查凭据/网络，严禁基于陈旧缓存引用决策）并核对工作区当前分支与远端状态：若正常同步或快进，优先沿用前置任务的原功能分支（及其 worktree）继续开发；若发现远端发生了非快进历史重建/强推或原推送分支已消失，严禁盲目覆盖本地（可能是本地干净而远端建错）也严禁把旧本地历史盲目合并/推回远端（可能是本地已脏而远端已重建），必须双向核对本地与远端基线血统及 git cherry 补丁差异并通过 task_ask_user 请用户拍板，切换前先保留本地只读备份分支。确需新建功能分支时，只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线切出，严禁以多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非该分支本身即本仓唯一主干或用户明确要求）作为功能分支切出基线或反向合入功能分支。";
           chainContext = `\n[前置任务链上下文]（${guard} ${gitChainRule}）\n` + parts.join("\n");
         }
+      }
+      // Reuse the chain query on launch. On resume inject only changed versions,
+      // including citations outside the parent chain and former silent wakes.
+      const related = await readRelatedReviews(this.store, this.employeeId, task, {
+        known: reviewSources, quoted: cited?.tasks?.map(x => x.id), previous: previous.artifactVersions,
+      });
+      if (related.text) {
+        chainContext += "\n" + related.text;
+        input.artifactVersions = related.versions;
       }
       let lockWakeNotice = "";
       if (resumedFromWorkspaceLock && !computer && session) {
@@ -9388,7 +9432,7 @@ export class Employee {
         }
       }
       // Silent Wake: background result, quantum yield, or silent backoff resume avoids pasting another 1800-char resume header.
-      const silentWake = (!!(job as Obj)._resumingBackground || !!(job as Obj)._silentWake) && continuing && !supplement && !lockWakeNotice && !task.recovery?.attempts && !handoff && !quotation && !attach.images.length && !attach.files.length;
+      const silentWake = (!!(job as Obj)._resumingBackground || !!(job as Obj)._silentWake) && continuing && !chainContext && !supplement && !lockWakeNotice && !task.recovery?.attempts && !handoff && !quotation && !attach.images.length && !attach.files.length;
       suspension = await this.runtime.run(session, silentWake ? "" : prompt, undefined, input, attach);
       const last = await this.store.lastMessage(session);
       if (last?.role === "assistant" && !last.calls?.length && last.seq! > after) {

@@ -29,6 +29,7 @@ test("聊天产物卡跳到对应任务，历史产物和任务详情只在展�
       vue: resolve(root, "node_modules/vue/dist/vue.runtime.esm-bundler.js"),
       "@chat": resolve(root, "web/src/ChatMessage.vue"),
       "@step": resolve(root, "web/src/StepOutput.vue"),
+      "@detail": resolve(root, "web/src/TaskDetail.vue"),
       "@employee": resolve(root, "web/src/EmployeeChat.vue"),
       "@group": resolve(root, "web/src/GroupChat.vue"),
       "@cache": resolve(root, "web/src/chat-cache.js"),
@@ -41,6 +42,9 @@ test("聊天产物卡跳到对应任务，历史产物和任务详情只在展�
 import { ref } from "vue";
 import ChatMessage from "@chat";
 import StepOutput from "@step";
+import TaskDetail from "@detail";
+const reviewed = { id: 'r', status: 'done', text: '评审', result: '重复**内容**，重复**内容**', stepOutputs: [{ step: 1, label: '草稿', text: '初稿' }] };
+function annotate(action, review) { window.annotation = { action, review }; return { quoteTask: true }; }
 import EmployeeChat from "@employee";
 import GroupChat from "@group";
 const clicked = ref([]), requests = ref([]), selectedTask = ref(null);
@@ -75,6 +79,7 @@ async function api(path) {
   <div id="group"><ChatMessage :message="message('group')" :task-status="{ group: 'running' }" @task="clicked.push('group:' + $event)" /></div>
   <div id="deleted"><ChatMessage :message="message('deleted')" :task-status="{ deleted: 'deleted' }" /></div>
   <div id="legacy"><ChatMessage :message="legacy" /></div>
+  <div id="review"><TaskDetail :task="reviewed" :act="annotate" employee-id="worker" @quote-task="clicked.push($event.intent)" /></div>
   <div id="detail"><StepOutput :output="output" /></div>
   <div id="employee"><EmployeeChat :api="api" user-id="viewer" employee-id="worker" name="热心市民小周" :composer="{ text: '', attachments: [] }" :tasks="[{ id: 'private', status: 'running' }]" @task="clicked.push('employee:' + $event)" /></div>
   <div id="groupnav"><GroupChat :api="api" :user="{ id: 'viewer', role: 'operator' }" group-id="fixture" :my-employees="[]" :selected-task="selectedTask" @task-change="selectedTask = $event" /></div>
@@ -95,6 +100,8 @@ const cacheHasBody = JSON.stringify(cached).includes(marker);
 await cache.put('old-chat', cached.messages, true);
 const cachedAgain = await cache.read(), cacheLegacy = cachedAgain.messages[1].stepOutput.legacy === true;
 await clearChatCache('old-cache-fixture');
+// This fixture exercises the classic group chat and its task panel.
+localStorage.setItem("vega:group-stage-mode:viewer", "classic");
 createVaporApp(Fixture).mount("#app");
 await nextTick();
 const q = (selector) => document.querySelector(selector);
@@ -117,14 +124,41 @@ const before = {
   groupOldBody: !!q('#groupnav [data-message-seq="2"]')?.textContent.includes(marker),
   groupLegacyBody: !!q('#groupnav [data-message-seq="3"]')?.textContent.includes(marker)
 };
+q("#review .result-export .annotate").click();
+await nextTick();
+const para = q("#review .review-body p"), range = document.createRange();
+range.setStart(para.childNodes[2], 1);
+range.setEnd(para.lastChild.firstChild, 2);
+getSelection().removeAllRanges();
+getSelection().addRange(range);
+document.dispatchEvent(new Event("selectionchange"));
+await nextTick();
+const note = q("#review .new-note textarea");
+note.value = "只改第二处";
+note.dispatchEvent(new Event("input", { bubbles: true }));
+await nextTick();
+q("#review .new-note .primary").click();
+await nextTick();
+q("#review .review-actions .primary").click();
+await nextTick(); await nextTick();
+if (window.annotation?.action !== "annotate" || window.annotation.review.mode !== "continue" ||
+    window.annotation.review.notes[0].quote !== "重复内容" || window.annotation.review.notes[0].start !== 5 ||
+    window.annotation.review.notes[0].comment !== "只改第二处" || !q("#clicked").textContent.includes("follow_up")) throw Error("批注选区或继续动作错误");
+q("#review .step-output .annotate").click();
+await nextTick();
+if (q("#review .review-body")?.textContent !== "初稿") throw Error("步骤批注定位错误");
+q("#review [aria-label=关闭批注]").click();
+await nextTick();
 q("#private .chat-step-output")?.click(); q("#group .chat-step-output")?.click();
 row('employee', 4)?.querySelector('.chat-step-output')?.click(); row('groupnav', 5)?.querySelector('.chat-step-output')?.click();
 await nextTick();
-for (let i = 0; i < 80 && !q('#groupnav .task-detail'); i++) await new Promise(resolve => setTimeout(resolve, 50));
+for (let i = 0; i < 80 && !q('#groupnav .task-detail .step-output-content summary'); i++) await new Promise(resolve => setTimeout(resolve, 50));
 const groupTask = q('#groupnav .task-detail')?.dataset.taskId || '';
 const groupBodyBefore = !!q('#groupnav .task-detail')?.textContent.includes(marker);
-q("#deleted summary")?.click(); q("#legacy summary")?.click(); q("#detail summary")?.click(); q("#groupnav .task-detail summary")?.click();
-await nextTick();
+q("#deleted summary")?.click(); q("#legacy summary")?.click(); q("#detail summary")?.click(); q("#groupnav .task-detail .step-output-content summary")?.click();
+// The native details toggle is asynchronous. Check the expanded view before leaving the task.
+for (let i = 0; i < 40 && !q("#groupnav .step-outputs")?.textContent.includes(marker); i++) await new Promise(resolve => setTimeout(resolve, 25));
+const groupOpened = !!q("#groupnav .task-detail .step-outputs")?.textContent.includes(marker);
 q('#groupnav .group-chat-tabs button')?.click();
 await nextTick();
 q('#employee [data-message-seq="2"] .chat-step-output')?.click();
@@ -136,7 +170,7 @@ q("#detail .step-output-export button")?.click(); await nextTick();
 document.querySelector("#result").textContent = JSON.stringify({ ...before, clicked: q("#clicked").textContent,
   deletedOpened: q("#deleted").textContent.includes(marker), legacyOpened: q("#legacy").textContent.includes(marker),
   detailOpened: q("#detail").textContent.includes(marker), exportFormats: q("#detail .step-output-menu")?.querySelectorAll("button").length,
-  groupTask, groupBodyBefore, groupOpened: !!q('#groupnav .task-detail')?.textContent.includes(marker),
+  groupTask, groupBodyBefore, groupOpened,
   privateOldOpened: !!q('#employee [data-message-seq="2"]')?.textContent.includes(marker),
   groupOldOpened: !!q('#groupnav [data-message-seq="2"]')?.textContent.includes(marker),
   groupLegacyOpened: !!q('#groupnav [data-message-seq="3"]')?.textContent.includes(marker),
@@ -157,7 +191,7 @@ await fetch('/__done');`);
       privatePreview: false, privateExport: false, deletedFallback: true, legacyFallback: true,
       deletedBody: false, legacyBody: false, detailBody: false, detailExport: true, employeeLink: true, groupNavLink: true,
       fullRequestedBefore: false, privateOldBody: false, groupOldBody: false, groupLegacyBody: false,
-      clicked: "private:private|group:group|employee:private", deletedOpened: true, legacyOpened: true, detailOpened: true, exportFormats: 5,
+      clicked: "follow_up|private:private|group:group|employee:private", deletedOpened: true, legacyOpened: true, detailOpened: true, exportFormats: 5,
       groupTask: "group-task", groupBodyBefore: false, groupOpened: true,
       privateOldOpened: true, groupOldOpened: true, groupLegacyOpened: true, fullRequests: 3, cacheHasBody: false, cacheLegacy: true,
     });

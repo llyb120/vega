@@ -9,7 +9,8 @@ import { previewHtml } from "./html-preview.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 
-const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean });
+const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean, canAnnotate: Boolean, noteCount: Number });
+const emit = defineEmits(["annotate"]);
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref(""), exportWrap = ref(null);
 const canPreview = computed(() => canPreviewHtml(props.output?.text));
 
@@ -75,7 +76,9 @@ async function runPreview() {
     </details>
     <PreviewCard v-if="output.preview" :preview="output.preview" />
     <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" /></div>
-    <div v-if="output.text" ref="exportWrap" class="step-output-export">
+    <div v-if="output.text || canAnnotate || noteCount" ref="exportWrap" class="step-output-export">
+      <button v-if="canAnnotate || noteCount" type="button" class="ghost sm annotate" @click="emit('annotate')"><Icon name="edit" :size="14" />批注{{ noteCount ? ' · ' + noteCount : '' }}</button>
+      <template v-if="output.text">
       <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />单独导出</button>
       <button v-if="canPreview" type="button" class="ghost sm step-output-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
       <div v-if="exportOpen" class="step-output-menu" role="menu">
@@ -86,6 +89,7 @@ async function runPreview() {
         <button type="button" role="menuitem" :disabled="exporting" @click="runExport('md')">Markdown</button>
         <p class="step-output-note">Markdown 和 DOCX 的图片保留链接；XLSX 有表格时只导出表格。</p>
       </div>
+      </template>
       <p v-if="error" class="step-output-error" role="alert">{{ error }}</p>
     </div>
   </article>

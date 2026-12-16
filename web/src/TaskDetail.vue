@@ -3,6 +3,8 @@ import { computed, defineVaporAsyncComponent, onBeforeUnmount, ref, watch } from
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import StepOutput from "./StepOutput.vue";
+import ArtifactAnnotations from "./ArtifactAnnotations.vue";
+import { DELIVERY } from "../../shared/artifact-annotations";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
@@ -47,6 +49,7 @@ const browserTarget = ref(null), assistDismissed = ref(false);
 let browserTargetSeq = 0;
 const suggestions = computed(() => props.task.memorySuggestions || []);
 watch(() => props.task.id, () => {
+  annotationTargets.value = null;
   activeAction.value = "";
   scheduleBusy.value = "";
   scheduleError.value = "";
@@ -346,6 +349,18 @@ const childTriggerLabel = computed(() =>
 );
 const resumable = computed(() => !isTemplate.value && activeAction.value !== "stop" && ["failed", "stopped"].includes(props.task.status));
 const progress = computed(() => planProgress(props.task.plan));
+const annotationTargets = ref(null);
+const canAnnotate = computed(() => !props.readonly && !!props.act && !isTemplate.value &&
+  !["cancelled", "sealed"].includes(props.task.status) && (props.task.status !== "approval" || !!props.task.partialDelivery));
+function noteCount(targets) {
+  return (props.task.artifactReviews || []).reduce((count, r) => count + (targets.includes(r.target) ? r.notes.length : 0), 0);
+}
+const deliveryNotes = computed(() => noteCount([DELIVERY]));
+function annotated(result) {
+  annotationTargets.value = null;
+  if (result.id) emit("select-task", result.id);
+  else if (result.quoteTask) emit("quote-task", { task: props.task, intent: "follow_up", annotated: true });
+}
 const mergedStepOutputs = computed(() => {
   const groups = new Map();
   for (const output of props.task.stepOutputs || []) {
@@ -354,7 +369,8 @@ const mergedStepOutputs = computed(() => {
     groups.get(key).push(output);
   }
   return [...groups].map(([key, parts]) => {
-    if (parts.length === 1) return { key, output: parts[0] };
+    const targets = parts.map(part => props.task.stepOutputs.indexOf(part));
+    if (parts.length === 1) return { key, targets, output: parts[0] };
     const text = [...new Set(parts.map((part) => part.text).filter((text) => text?.trim()))].join("\n\n---\n\n");
     const seen = new Set();
     const files = parts.flatMap((part) => part.files || []).filter((file) => {
@@ -365,7 +381,7 @@ const mergedStepOutputs = computed(() => {
       return true;
     });
     const preview = [...parts].reverse().find((part) => part.preview)?.preview;
-    return { key, output: { ...parts[0], text, files, ...(preview ? { preview } : {}) } };
+    return { key, targets, output: { ...parts[0], text, files, ...(preview ? { preview } : {}) } };
   });
 });
 const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
@@ -708,7 +724,9 @@ async function runScheduleAction(action) {
     <section v-if="task.result || artifacts.count" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">
       <div class="result-head">
         <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
-        <div v-if="canExport" ref="exportWrap" class="result-export">
+        <div ref="exportWrap" class="result-export">
+          <button v-if="(task.status === 'done' && canAnnotate) || deliveryNotes" type="button" class="ghost sm annotate" :disabled="busy" @click="annotationTargets = [DELIVERY]"><Icon name="edit" :size="14" />批注{{ deliveryNotes ? ' · ' + deliveryNotes : '' }}</button>
+          <template v-if="canExport">
           <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
           <button v-if="canPreview" type="button" class="ghost sm result-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />报告预览</button>
           <div v-if="exportOpen" class="result-export-menu" role="menu">
@@ -717,6 +735,7 @@ async function runScheduleAction(action) {
             <button type="button" role="menuitem" :disabled="exporting" @click="runExport('docx')">DOCX</button>
             <button type="button" role="menuitem" :disabled="exporting" @click="runExport('xlsx')">XLSX</button>
           </div>
+          </template>
         </div>
       </div>
       <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
@@ -765,7 +784,7 @@ async function runScheduleAction(action) {
 
     <section v-if="mergedStepOutputs.length" class="detail-section step-outputs">
       <h3>步骤产物</h3>
-      <StepOutput v-for="{ key, output } in mergedStepOutputs" :key="key" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
+      <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="annotationTargets = targets" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
     </section>
 
     <section v-if="!readonly && task.status === 'done' && suggestions.length && saveMemory" class="detail-section settle">
@@ -834,6 +853,8 @@ async function runScheduleAction(action) {
       </template>
     </footer>
     </template>
+    <ArtifactAnnotations v-if="annotationTargets" :task="task" :targets="annotationTargets" :employee-id="employeeId"
+      :readonly="!canAnnotate" :act="act" @close="annotationTargets = null" @submitted="annotated" />
   </article>
 </template>
 <style scoped>
