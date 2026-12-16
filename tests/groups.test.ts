@@ -1097,3 +1097,44 @@ test("late group routing replies cannot append or open sessions after cancellati
   }, controller.signal), /route timeout/);
   assert.equal((await store.messages(session.id)).length, 1);
 });
+
+test("group turn preserves full trigger & quoted messages up to 20000 chars and marks omitted count on long background messages", async (t) => {
+  const { engine, store, make, close } = await fixture();
+  t.after(close);
+  const emp = await make("情报开发测试", "u1");
+  const seen = script(engine, { [emp]: ["收到第一条", "收到第二条"] });
+  const group = await engine.groups.create(u1, { name: "长消息测试群", employees: [emp] });
+
+  // 1. Long trigger message (> 4000 chars, way past old 1500-char limit) arrives completely intact.
+  const triggerTail = "DataBrain Agent：Your game data AI expert.";
+  const longTrigger = `@情报开发测试 请逐字替换以下文案：\n${"文案条目示例说明。".repeat(450)}\n${triggerTail}`;
+  assert(longTrigger.length > 4000, `expected > 4000 chars, got ${longTrigger.length}`);
+  await engine.groups.send(u1, group.id, { text: longTrigger });
+  await until(() => seen.length >= 1);
+  await settle(engine);
+  const firstPrompt = String(seen[0].messages.filter((m) => m.role === "user" && !m.runtime).at(-1)?.text || "");
+  assert.ok(firstPrompt.includes(triggerTail), "trigger message tail must not be truncated");
+  assert.ok(!firstPrompt.includes("已省略"), "trigger message must not have omitted marker");
+
+  // 2. Seed an unrelated long background message (> 4000 chars) and a long message to be quoted later (> 4000 chars).
+  const g = (await engine.groups.get(group.id))!;
+  const bgTail = "BACKGROUND_ONLY_TAIL_MARKER";
+  const longBg = `${"背景长文本。".repeat(750)}${bgTail}`; // 4500 + 27 chars
+  await store.append(g.session, { role: "user", text: longBg, author: { kind: "user", id: u1.id, name: "alice" }, hop: 0 });
+  const quotedTail = "QUOTED_FULL_TAIL_MARKER";
+  const longQuoted = `${"被引用长文案。".repeat(650)}${quotedTail}`; // 4550 + 23 chars
+  const quotedRow = await store.append(g.session, { role: "user", text: longQuoted, author: { kind: "user", id: u1.id, name: "alice" }, hop: 0 });
+
+  // Send a follow-up quoting the long message.
+  await engine.groups.send(u1, group.id, {
+    text: "@情报开发测试 按我引用的这条完整文案处理",
+    quote: { seq: quotedRow.seq!, role: "user", author: { kind: "user", id: u1.id, name: "alice" }, text: longQuoted.slice(0, 80) },
+  });
+  await until(() => seen.length >= 2);
+  await settle(engine);
+  const secondPrompt = String(seen[1].messages.filter((m) => m.role === "user" && !m.runtime).at(-1)?.text || "");
+  assert.ok(secondPrompt.includes(quotedTail), "explicitly quoted message must arrive completely intact");
+  assert.ok(!secondPrompt.includes(bgTail), "unrelated long background message is still bounded at 4000 chars");
+  const expectedOmitted = [...longBg].length - 4000;
+  assert.ok(secondPrompt.includes(`…（已省略 ${expectedOmitted} 字）`), `background truncation must explicitly state omitted char count (${expectedOmitted})`);
+});

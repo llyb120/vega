@@ -46,7 +46,7 @@ class StaleNarration extends Error {}
 type Viewer = { id: string; role: string };
 type Person = { kind: "user" | "employee"; id: string; name: string; avatar: string; ownerId?: string; sleeping?: boolean };
 
-export const GROUP_NAME_MAX = 40, GROUP_BULLETIN_MAX = 4000, GROUP_USERS_MAX = 20, GROUP_EMPLOYEES_MAX = 20;
+export const GROUP_NAME_MAX = 40, GROUP_BULLETIN_MAX = 4000, GROUP_MESSAGE_MAX = 20000, GROUP_USERS_MAX = 20, GROUP_EMPLOYEES_MAX = 20;
 /** Employee turns handed on by @mentions after one user message before the relay stops for a human to step in. */
 /** The 工作面板 lists every open task and this many recent ended ones per member. */
 export const GROUP_TASKS_ENDED = 20;
@@ -54,9 +54,13 @@ export const GROUP_HOPS_MAX = 6;
 /** A judgement (model call included, 30 s) that has not finished by then is reported as failed. */
 export const NARRATOR_TIMEOUT_MS = 60000;
 /** Group messages an employee is shown per turn (only those since its previous turn). */
-const CONTEXT_MESSAGES = 20, CONTEXT_CHARS = 1500;
+const CONTEXT_MESSAGES = 20, CONTEXT_CHARS = 4000;
 const KIND = "group";
 const cut = (value: string, n: number) => { const chars = [...value]; return chars.length > n ? chars.slice(0, n).join("") + "…" : value; };
+const cutWithNote = (value: string, n: number) => {
+  const chars = [...value];
+  return chars.length > n ? `${chars.slice(0, n).join("")}…（已省略 ${chars.length - n} 字）` : value;
+};
 
 export class Groups {
   constructor(private engine: Engine) {}
@@ -722,7 +726,7 @@ export class Groups {
   async send(viewer: Viewer, groupId: string, a: Pick<Message, "images" | "files" | "quote"> & { text?: unknown; clientMessageId?: unknown; topicTaskId?: unknown; taskRefs?: unknown }) {
     const group = await this.mine(viewer, groupId);
     const text = typeof a.text === "string" ? a.text : "";
-    assert((text.trim() || a.images?.length || a.files?.length) && text.length <= 20000, "消息需要 1–20000 字，或至少一个附件");
+    assert((text.trim() || a.images?.length || a.files?.length) && text.length <= GROUP_MESSAGE_MAX, `消息需要 1–${GROUP_MESSAGE_MAX} 字，或至少一个附件`);
     const clientMessageId = typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId) ? a.clientMessageId : undefined;
     const topic = a.topicTaskId === undefined ? undefined : await this.topicTask(group, a.topicTaskId);
     check(a.topicTaskId === undefined || topic, 404, "群任务话题不存在");
@@ -1209,13 +1213,13 @@ export class Groups {
     const members = await Promise.all(
       employees.map(async (person) => {
         const profile = await byId.get(person.id)?.profile();
-        return { id: person.id, name: person.name, instruction: cut(profile?.instruction || "", 600) };
+        return { id: person.id, name: person.name, instruction: cut(profile?.instruction || "", 1200) };
       }),
     );
     const setup = narratorSetup(group.name, group.bulletin, members), basis = createHash("sha256").update(setup).digest("hex").slice(0, 16);
     const known = group.narrator;
     const label = (m: Message) => m.author?.kind === "employee" ? `热心市民「${m.author.name}」` : `用户「${m.author?.name || "?"}」`;
-    const line = (m: Message, n = 300) => `#${m.seq} ${label(m)}：${cut(String(m.text || ""), n)}${m.files?.length || m.images?.length ? "（带附件）" : ""}${m.quote ? `（回复 #${m.quote.seq} ${m.quote.author?.name || ""}：${m.quote.text}）` : ""}`;
+    const line = (m: Message, n = 600) => `#${m.seq} ${label(m)}：${cut(String(m.text || ""), n)}${m.files?.length || m.images?.length ? "（带附件）" : ""}${m.quote ? `（回复 #${m.quote.seq} ${m.quote.author?.name || ""}：${m.quote.text}）` : ""}`;
     // Earlier group messages after `after` (never before a /new divider), newest `limit`, one line each.
     const floor = group.newSessionAt || 0;
     const earlier = async (after: number, limit: number) => {
@@ -1296,7 +1300,12 @@ export class Groups {
     const recent = rows.filter((m) => m.seq! > seen && m.seq! <= trigger.seq! && !(m.notice && m.newTask)).slice(-CONTEXT_MESSAGES);
     const label = (m: Message) => m.notice ? "系统" : m.author?.kind === "employee" ? (m.author.id === member.id ? "你" : `热心市民「${m.author.name}」`) : `用户「${m.author?.name || "?"}」`;
     const attached = (m: Message) => [m.images?.length ? `${m.images.length} 张图片` : "", m.files?.length ? "文件 " + m.files.map((f) => f.name).join("、") : ""].filter(Boolean).join("，");
-    const line = (m: Message) => `#${m.seq} ${label(m)}：${cut(String(m.displayText || m.text || ""), CONTEXT_CHARS)}${attached(m) ? `（附：${attached(m)}）` : ""}${m.quote ? `（回复 #${m.quote.seq}）` : ""}`;
+    const fullMessage = (m: Message) => m.seq === trigger.seq || (!!trigger.quote && m.seq === trigger.quote.seq);
+    const line = (m: Message) => {
+      const body = String(m.displayText || m.text || "");
+      const rendered = cutWithNote(body, fullMessage(m) ? GROUP_MESSAGE_MAX : CONTEXT_CHARS);
+      return `#${m.seq} ${label(m)}：${rendered}${attached(m) ? `（附：${attached(m)}）` : ""}${m.quote ? `（回复 #${m.quote.seq}）` : ""}`;
+    };
     const quoted = trigger.quote && !recent.some((m) => m.seq === trigger.quote!.seq)
       ? await this.store.message(group.session, trigger.quote.seq) : undefined;
     if (!recent.some((m) => m.seq === trigger.seq)) recent.push(trigger);

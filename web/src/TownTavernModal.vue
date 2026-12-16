@@ -158,7 +158,7 @@ onBeforeUnmount(() => {
           <textarea
             v-model="logDraft"
             rows="2"
-            maxlength="8000"
+            maxlength="20000"
             :placeholder="logPlaceholder"
             @keydown="onLogKeydown"
           ></textarea>
