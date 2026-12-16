@@ -214,7 +214,8 @@ function addTaskRef(task, intent) {
 function removeTaskRef(id) {
   taskRefs.value = taskRefs.value.filter((item) => item.id !== id);
 }
-function quoteTask({ task, intent, memberId }) {
+function quoteTask({ task, intent, memberId, annotated }) {
+  if (annotated && !roomy()) work.value = false;
   addTaskRef({ ...task, employeeId: memberId || task.employeeId }, intent);
   void nextTick(() => input.value?.focus());
 }
@@ -1719,7 +1720,7 @@ async function controlTownTask(action, text) {
     const result = await props.api(townTaskPath(key), "POST", {
       action: action === "reject" ? "approve" : action,
       ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
-      ...(action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}),
+      ...(action === "annotate" ? { review: text } : action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}),
       ...(action === "redispatch" ? { confirmed: true } : {}),
       ...(action === "seal" ? { manual: true } : {}),
     });
@@ -1732,8 +1733,9 @@ async function controlTownTask(action, text) {
       else await loadTownTaskDetail();
     }
     void run(loadWork);
-    return true;
+    return action === "annotate" ? result : true;
   } catch (e) {
+    if (action === "annotate") throw e;
     if (!e?.aborted) townTaskError.value = e?.message || (action === "stop" ? "停止任务失败，请稍后重试" : "操作失败");
     return false;
   }
@@ -1771,7 +1773,7 @@ function onStageShortcut(event) {
     return;
   }
   if (event.key === "Escape" && townTaskKey.value) {
-    if (typeof document !== "undefined" && document.querySelector(".vega-lightbox, .town-task-modal [role='menu']")) return;
+    if (typeof document !== "undefined" && document.querySelector(".vega-lightbox, .annotation-dialog[open], .town-task-modal [role='menu']")) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     event.stopPropagation();
@@ -2212,6 +2214,7 @@ onBeforeUnmount(() => {
               :can-submit-credential="townTaskOwned && !!townTaskDetail.canSubmitCredential && !readonly"
               @inspect="emit('inspect', { employeeId: townTaskKey.employeeId, taskId: townTaskKey.taskId, session: $event })"
               @select-task="selectTownChainTask"
+              @quote-task="quoteTask({ ...$event, memberId: townTaskKey.employeeId }); closeTownTask()"
               @open-browser="emit('open-browser', $event)"
               @open-settings="emit('open-settings', $event)"
               @credential-submitted="onTownCredentialSubmitted"

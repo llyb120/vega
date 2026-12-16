@@ -4,8 +4,12 @@ import type { Message, Store } from "./store";
 
 /** A task list needs status and progress, not the full step artifacts. */
 export function withoutStepOutputs<T extends Record<string, any>>(task: T) {
-  const { stepOutputs: _stepOutputs, ...summary } = task;
-  return summary;
+  const { stepOutputs: _stepOutputs, artifactReviews, ...summary } = task;
+  // Highlighted passages can be as large as the step body. Invalidate open
+  // detail panels without sending the selected text in every list refresh.
+  return artifactReviews?.length
+    ? { ...summary, artifactVersion: artifactReviews.map((r: { version: number }) => r.version).join(",") }
+    : summary;
 }
 
 export const CHAT_PAGE_MAX = 500;

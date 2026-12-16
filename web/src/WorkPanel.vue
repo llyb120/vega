@@ -71,7 +71,11 @@ const grouped = computed(() => {
 const selected = computed(() => {
   if (!selectedId.value) return null;
   const local = fullAllTasks.value.find((task) => task.id === selectedId.value);
-  if (local) return local;
+  if (local) {
+    const detail = fetchedSelected.value;
+    if (detail?.id !== local.id) return local;
+    return { ...local, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
+  }
   return fetchedSelected.value?.id === selectedId.value ? fetchedSelected.value : null;
 });
 const selectedActiveScheduleRun = computed(() => {
@@ -113,6 +117,7 @@ async function refreshSelectedTask(taskId) {
     if (!task) selectedId.value = "";
   } catch (e) {
     if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+    if (fullAllTasks.value.some(task => task.id === taskId)) return;
     if (e?.status === 403 || e?.status === 404 || !fetchedSelected.value) {
       fetchedSelected.value = null;
       selectedId.value = "";
@@ -147,7 +152,7 @@ async function handleDetailAction(action, answer) {
     return ok;
   }
   if (selectedId.value === taskId) {
-    if (fullAllTasks.value.some((t) => t.id === taskId)) {
+    if (fullAllTasks.value.some((t) => t.id === taskId && t.stepOutputs)) {
       if (fetchedSelected.value?.id === taskId) fetchedSelected.value = null;
     } else {
       await refreshSelectedTask(taskId);
@@ -270,6 +275,11 @@ function onGlobalKeydown(event) {
   }
 }
 watch(selected, (task) => { if (selectedId.value && !task && !loadingSelected.value) exitDetail(); });
+// Chat task lists omit step bodies. Hydrate just the selected task, keeping live status from the list.
+watch(() => {
+  const row = fullAllTasks.value.find(t => t.id === selectedId.value);
+  return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status, row.artifactVersion].join(":") : "";
+}, key => { if (key) void refreshSelectedTask(selectedId.value); }, { immediate: true });
 watch(selectedId, (id) => {
   if (id !== (props.focus || "")) emit("select", id);
 });

@@ -1303,7 +1303,7 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "control" && method === "POST") {
         if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
-        if (["resume", "redispatch"].includes(String(a.action || ""))) {
+        if (["resume", "redispatch", "annotate"].includes(String(a.action || ""))) {
           await engine.tokenBudget.assertCanInvoke();
         }
         return await employee.control(a, undefined, true, undefined, { source: "ui_control", actorId: user.id, actorName: user.username });
@@ -2645,7 +2645,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (path[2] === "tasks" && path.length === 5) {
     if (method === "GET") return await groups.task(user, id, path[3], path[4]);
     if (method === "POST") {
-      if (["resume", "redispatch"].includes(String(a.action || ""))) {
+      if (["resume", "redispatch", "annotate"].includes(String(a.action || ""))) {
         await engine.tokenBudget.assertCanInvoke();
       }
       return await groups.controlTask(user, id, path[3], path[4], a);

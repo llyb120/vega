@@ -2836,6 +2836,9 @@ export class Tools {
       ? { ...a, key: undefined } : a;
     // Strip untrusted model-supplied source/origin/group fields; trust only host-derived execOpts.
     const { source: _untrustedSource, origin: _untrustedOrigin, group: _untrustedGroup, groupId: _untrustedGroupId, ...addArgs } = rawAddArgs;
+    const artifactSourceIds = source && !source.newTask
+      ? [...(source.taskRefs || []).map(ref => ref.id), source.topicTaskId || source.group?.topicTaskId].filter((id): id is string => !!id)
+      : [];
     const execOrigin: MemoryOrigin = this.session.taskId ? "model_task" : "model_chat";
     const auditActorId = source?.actorId || source?.group?.from?.id || this.session.ownerId;
     const auditActorName = source?.group?.from?.name;
@@ -2848,6 +2851,7 @@ export class Tools {
       preview,
       {
         origin: execOrigin,
+        ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         sessionId: this.session.id,
         actorId: auditActorId,

@@ -14,6 +14,8 @@ import {
   type UiPolishPhaseEvidence,
 } from "./agent-phase";
 import type { Task } from "./employee";
+import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
+import { DELIVERY } from "../../shared/artifact-annotations";
 import { mergeCoverage, type Coverage } from "./coverage";
 import { TASK_BRIEF_KIND, type Message, type Session, type Store } from "./store";
 import { assert, clip, Redactor, type Obj } from "./util";
@@ -747,11 +749,17 @@ export async function buildPhaseContextBrief(
 
   const hasPlan = Array.isArray(opts.task?.plan) && opts.task!.plan.length > 0;
   const hasStepOutputs = Array.isArray(opts.task?.stepOutputs) && opts.task!.stepOutputs.length > 0;
+  const inherited = opts.task?.employeeId
+    ? (await readRelatedReviews(store, opts.task.employeeId, opts.task, {
+        quoted: Object.keys(parentRows.findLast(m => m.taskInput?.artifactVersions)?.taskInput?.artifactVersions || {}),
+        budget: 2500,
+      })).text
+    : "";
   if (opts.forCli) {
     // External coding CLIs receive the brief only when concrete cross-phase notes, prior phases, or step outputs exist.
-    if (!savedBrief.notes.length && !priorPhases.length && !hasStepOutputs) return "";
+    if (!savedBrief.notes.length && !priorPhases.length && !hasStepOutputs && !inherited) return "";
   }
-  const hasAnything = Boolean(goal || supplements.length || hasPlan || hasStepOutputs || savedBrief.notes.length || priorPhases.length || parentHighlights.length);
+  const hasAnything = Boolean(inherited || goal || supplements.length || hasPlan || hasStepOutputs || savedBrief.notes.length || priorPhases.length || parentHighlights.length);
   if (!hasAnything) return "";
 
   let hasTruncatedRefSource = false;
@@ -768,6 +776,7 @@ export async function buildPhaseContextBrief(
   if (supplements.length) {
     sections.push(`## 后续用户补充\n${supplements.map((s, i) => `${i + 1}. ${s}`).join("\n")}`);
   }
+  if (inherited) sections.push(redactText(inherited, redact));
   if (hasPlan) {
     const planLines = (opts.task!.plan as any[]).slice(0, 20).map((step, i) => {
       const status = String(step?.status || "pending");
@@ -777,6 +786,8 @@ export async function buildPhaseContextBrief(
     sections.push(`## 当前任务计划\n${planLines.join("\n")}`);
   }
   if (hasStepOutputs) {
+    const annotations = annotationContext(opts.task!, stepReviews(opts.task), 3000);
+    if (annotations) sections.push(redactText(annotations, redact));
     const recentOutputs = (opts.task!.stepOutputs as any[]).slice(-8);
     // Allocate inline text budget from newest to oldest so recent specs/plans/checklists stay intact,
     // then render in chronological order.
@@ -1114,7 +1125,8 @@ export async function executePhaseContextTool(
       const text = rendered.length
         ? rendered.map((o) => `### 步骤 #${o.step} ${o.label}\n${o.text}`).join("\n\n")
         : "当前任务尚无已保存的步骤产物。";
-      return { value: { stepOutputs: rendered }, text: clip(text, 16000) };
+      const notes = opts.task && annotationContext(opts.task, stepReviews(opts.task, stepNum));
+      return { value: { stepOutputs: rendered }, text: clip(notes ? redactText(notes, redact) + "\n" + text : text, 16000) };
     }
 
     let selected: Message[];
@@ -1381,7 +1393,8 @@ export async function resolveContextRefs(
       const outputs = Array.isArray(opts.task?.stepOutputs) ? (opts.task!.stepOutputs as any[]) : [];
       const found = [...outputs].reverse().find((o) => o?.step === stepNum);
       assert(found, `当前任务不存在第 ${stepNum} 步的步骤产物：${ref}`);
-      const chunk = `### 引用步骤产物 #${stepNum} ${oneLine(found.label || "", 100, redact)}\n${clip(safeText(found.text || "", itemBudget, redact), itemBudget)}`;
+      const notes = opts.task && annotationContext(opts.task, stepReviews(opts.task, stepNum), 2500);
+      const chunk = (notes ? redactText(notes, redact) + "\n" : "") + `### 引用步骤产物 #${stepNum} ${oneLine(found.label || "", 100, redact)}\n${clip(safeText(found.text || "", itemBudget, redact), itemBudget)}`;
       blocks.push(chunk);
       totalChars += chunk.length;
       continue;
@@ -1402,6 +1415,7 @@ const INSPECT_OVERVIEW_EVIDENCE_CHARS = 1800;
 
 export type TaskInspectSection =
   | "overview"
+  | "annotations"
   | "deliverable"
   | "evidence"
   | "step_output"
@@ -1461,8 +1475,8 @@ export async function inspectTaskContext(
 ): Promise<{ value: Obj; text: string }> {
   const section = String(args.section || "overview").trim() as TaskInspectSection;
   assert(
-    ["overview", "deliverable", "evidence", "step_output", "brief", "phases", "search", "transcript"].includes(section),
-    "section 须为 overview、deliverable、evidence、step_output、brief、phases、search 或 transcript",
+    ["overview", "annotations", "deliverable", "evidence", "step_output", "brief", "phases", "search", "transcript"].includes(section),
+    "section 须为 overview、annotations、deliverable、evidence、step_output、brief、phases、search 或 transcript",
   );
   const redact = opts.redact;
   const workSession = typeof task.workSession === "string" && task.workSession ? task.workSession : "";
@@ -1545,13 +1559,29 @@ export async function inspectTaskContext(
   const primaryEvidence = rawCompletion || (!rawDeliverable ? rawResult : "");
   const stepOutputs = Array.isArray(task.stepOutputs) ? (task.stepOutputs as Obj[]) : [];
 
+  const notesFor = (step?: number) => {
+    const reviews = step === DELIVERY ? task.artifactReviews?.filter(r => r.target === DELIVERY) : stepReviews(task, step);
+    const notes = redactText(annotationContext(task, reviews, 2500), redact);
+    return notes ? notes + "\n" : "";
+  };
+  if (section === "annotations") {
+    const full = redactText(annotationContext(task, task.artifactReviews, Infinity), redact);
+    const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, INSPECT_MAX_TEXT_CHARS) : INSPECT_DEFAULT_CHARS;
+    const slice = full.slice(offset, offset + limit);
+    const nextOffset = offset + slice.length, hasMore = nextOffset < full.length;
+    return {
+      value: { taskId: task.id, section, offset, totalChars: full.length, hasMore, ...(hasMore ? { nextOffset } : {}) },
+      text: !full ? `任务 ${task.id} 暂无产物批注。` : slice + (hasMore ? `\n[批注尚未读完，传 section="annotations", offset=${nextOffset} 继续读取]` : ""),
+    };
+  }
   if (section === "deliverable") {
     const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
     const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, INSPECT_MAX_TEXT_CHARS) : INSPECT_DEFAULT_CHARS;
     if (!primaryDeliverable) {
       return {
         value: { taskId: task.id, section, totalChars: 0, text: "" },
-        text: `任务 ${task.id} 暂无交付正文（可用 section="evidence"、section="step_output" 或 section="phases" 查看其他记录）。`,
+        text: `${notesFor(DELIVERY)}任务 ${task.id} 暂无交付正文（可用 section="evidence"、section="step_output" 或 section="phases" 查看其他记录）。`,
       };
     }
     const slice = primaryDeliverable.slice(offset, offset + limit);
@@ -1562,7 +1592,7 @@ export async function inspectTaskContext(
       : "";
     return {
       value: { taskId: task.id, section, totalChars: primaryDeliverable.length, offset, returnedChars: slice.length, hasMore, ...(hasMore ? { nextOffset } : {}) },
-      text: `## 任务 ${task.id} 交付正文（${offset}-${nextOffset}/${primaryDeliverable.length} 字符）\n${slice}${footer}`,
+      text: `${notesFor(DELIVERY)}## 任务 ${task.id} 交付正文（${offset}-${nextOffset}/${primaryDeliverable.length} 字符）\n${slice}${footer}`,
     };
   }
 
@@ -1593,7 +1623,7 @@ export async function inspectTaskContext(
     const footer = hasMore ? `\n\n[已显示 ${offset}-${nextOffset}/${full.length} 字符；传 section="evidence", offset=${nextOffset} 继续读取]` : "";
     return {
       value: { taskId: task.id, section, totalChars: full.length, offset, hasMore, ...(hasMore ? { nextOffset } : {}) },
-      text: `## 任务 ${task.id} 验证证据与状态记录\n${slice}${footer}`,
+      text: `${notesFor(DELIVERY)}## 任务 ${task.id} 验证证据与状态记录\n${slice}${footer}`,
     };
   }
 
@@ -1623,7 +1653,7 @@ export async function inspectTaskContext(
     const footer = hasMore ? `\n\n[已显示 ${offset}-${nextOffset}/${full.length} 字符；传 section="step_output"${stepNum ? `, step=${stepNum}` : ""}, offset=${nextOffset} 继续读取]` : "";
     return {
       value: { taskId: task.id, section, step: stepNum, count: filtered.length, totalChars: full.length, offset, hasMore, ...(hasMore ? { nextOffset } : {}) },
-      text: `## 任务 ${task.id} 步骤产物\n${slice}${footer}`,
+      text: `${notesFor(stepNum)}## 任务 ${task.id} 步骤产物\n${slice}${footer}`,
     };
   }
 
@@ -1718,6 +1748,10 @@ export async function inspectTaskContext(
       return true;
     };
 
+    if (task.artifactReviews?.length) {
+      const annotations = redactText(annotationContext(task, task.artifactReviews, Infinity), redact);
+      for (const h of findSnippets(annotations, needle, tokens, 5)) pushHit("annotations", `offset=${h.index}`, h.snippet);
+    }
     if (primaryDeliverable) {
       for (const h of findSnippets(primaryDeliverable, needle, tokens, 5)) {
         if (!pushHit("deliverable", `offset=${h.index}`, h.snippet)) break;
@@ -1912,6 +1946,7 @@ export async function inspectTaskContext(
   if (typeof task.finishedAt === "number" && task.finishedAt > 0) meta.push(`完成：${beijingDateTime(task.finishedAt)}`);
   parts.push(`## 任务 ${task.id} 完整只读视图\n${meta.join(" | ")}\n**原任务目标**：${safeText(task.text, 1000, redact)}`);
 
+  if (task.artifactReviews?.length) parts.push(redactText(annotationContext(task, task.artifactReviews, 3000), redact));
   if (isTemplate) {
     const infoLines: string[] = [];
     if (task.schedule?.request) infoLines.push(`定时规则：${oneLine(task.schedule.request, 200, redact)}`);
@@ -2079,6 +2114,7 @@ export function formatHotDeliveryContext(task: Task, reason: "focused" | "recent
     : `[刚交付的已完成任务 ${task.id} 交付内容（只读，供直接回答追问）]`;
 
   const lines: string[] = [label];
+  if (task.artifactReviews?.length) lines.push(redactText(annotationContext(task, task.artifactReviews, 1500), redact));
   if (task.title) lines.push(`标题：${oneLine(task.title, 80, redact)}`);
   if (body) {
     if (body.length <= INLINE_FULL_LIMIT) {
