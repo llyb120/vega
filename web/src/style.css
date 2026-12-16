@@ -801,6 +801,9 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   color: #f4f6ff;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bubble-tint-hex, #7aa2ff) var(--bubble-tint-ring, 44%), transparent), 0 4px 14px -4px rgba(4, 8, 22, 0.42);
 }
+:root[data-theme="ink-dark"] .user .chat-bubble.tinted.has-topic {
+  box-shadow: inset -3px 0 var(--topic-color), inset 0 0 0 1px color-mix(in srgb, var(--bubble-tint-hex, #7aa2ff) var(--bubble-tint-ring, 44%), transparent), 0 4px 14px -4px rgba(4, 8, 22, 0.42);
+}
 
 /* 暗色：Markdown */
 :root[data-theme="ink-dark"] .markdown-body :is(p, li, h1, h2, h3, h4, h5, h6, td, th, blockquote) code {

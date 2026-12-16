@@ -318,7 +318,7 @@ onBeforeUnmount(() => {
           :key="idx"
           type="button"
           class="assist-option"
-          :class="[opt.tone || 'default', { selected: selectedOptions.includes(idx) }]"
+          :class="['tone-' + (opt.tone || 'default'), { selected: selectedOptions.includes(idx) }]"
           :role="assist?.multiSelect ? 'checkbox' : 'radio'"
           :aria-checked="selectedOptions.includes(idx)"
           :disabled="busy"
@@ -510,17 +510,18 @@ onBeforeUnmount(() => {
 .assist-link-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .assist-options { display: grid; gap: 6px; }
-.assist-option { display: flex; align-items: flex-start; justify-content: flex-start; gap: 10px; width: 100%; height: auto; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); color: var(--text); font-weight: 400; text-align: left; white-space: normal; }
-.assist-option:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-softer); }
-.assist-option.selected { border-color: var(--accent); background: var(--accent-softer); box-shadow: 0 0 0 2px var(--accent-ring); }
-.assist-option.danger.selected { border-color: var(--danger); background: var(--danger-soft); box-shadow: none; }
+.assist-option { display: flex; align-items: flex-start; justify-content: flex-start; gap: 10px; width: 100%; height: auto; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--surface); color: var(--text); font-weight: 400; text-align: left; white-space: normal; box-shadow: none; }
+.assist-option:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-softer); color: var(--text); box-shadow: none; }
+.assist-option.selected, .assist-option.selected:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-softer); color: var(--text); box-shadow: 0 0 0 2px var(--accent-ring); }
+.assist-option.tone-danger:hover:not(:disabled) { border-color: var(--danger); background: var(--danger-soft); color: var(--text); box-shadow: none; }
+.assist-option.tone-danger.selected, .assist-option.tone-danger.selected:hover:not(:disabled) { border-color: var(--danger); background: var(--danger-soft); color: var(--text); box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 24%, transparent); }
 .option-indicator { display: grid; place-items: center; flex: none; width: 18px; height: 18px; margin-top: 1px; border: 1.5px solid var(--border-strong); border-radius: 50%; background: var(--surface); color: #fff; }
 .option-indicator.multi { border-radius: 5px; }
 .assist-option.selected .option-indicator { border-color: var(--accent); background: var(--accent); }
-.assist-option.danger.selected .option-indicator { border-color: var(--danger); background: var(--danger); }
+.assist-option.tone-danger.selected .option-indicator { border-color: var(--danger); background: var(--danger); }
 .option-body { display: grid; gap: 3px; flex: 1; min-width: 0; }
 .option-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.option-title strong { font-size: 13px; font-weight: 500; }
+.option-title strong { color: var(--text); font-size: 13px; font-weight: 500; }
 .option-desc { color: var(--text-2); font-size: 12px; line-height: 1.45; }
 
 .assist-fields { display: grid; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }

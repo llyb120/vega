@@ -514,6 +514,7 @@ onBeforeUnmount(() => {
 .user .chat-bubble { justify-self: end; border-radius: 14px 4px 14px 14px; background: var(--bubble-bg, var(--accent-soft)); color: var(--user-bubble-text, #13254f); box-shadow: var(--user-bubble-shadow, none); }
 .user .chat-bubble.tinted { background: var(--bubble-tint-bg); color: var(--bubble-tint-ink); box-shadow: none; }
 .user .chat-bubble.has-topic { border-radius: 14px 6px 6px 14px; box-shadow: inset -3px 0 var(--topic-color); }
+.user .chat-bubble.tinted.has-topic { box-shadow: inset -3px 0 var(--topic-color), inset -4px 0 rgb(255 255 255 / 24%); }
 .chat-message.user.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble { border-radius: 6px 2px 14px 14px; }
 .chat-message.user.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble.has-topic { border-radius: 6px 0 6px 14px; }
 .chat-message.user.pos-first .chat-bubble { border-radius: 14px 4px 2px 6px; }
@@ -536,6 +537,24 @@ onBeforeUnmount(() => {
 .user .chat-topic-header { color: inherit; }
 .user .chat-topic-header:not(:last-child) { border-bottom-color: var(--user-bubble-divider, rgb(19 37 79 / 12%)); }
 .user .chat-topic-header:hover:not(:disabled) { background: var(--user-bubble-hover, rgb(19 37 79 / 6%)); color: inherit; }
+/* Tinted user bubbles always use saturated/dark fills with white ink, so task headers, badges and links adapt to dark surfaces. */
+.user .chat-bubble.tinted .chat-topic-header { color: inherit; }
+.user .chat-bubble.tinted .chat-topic-header:not(:last-child) { border-bottom-color: rgb(255 255 255 / 22%); }
+.user .chat-bubble.tinted .chat-topic-header:hover:not(:disabled) { background: rgb(255 255 255 / 14%); color: inherit; }
+.user .chat-bubble.tinted .chat-topic-header:disabled { color: rgb(255 255 255 / 68%); }
+.user .chat-bubble.tinted .chat-topic-header > .icon-svg:last-child { color: rgb(255 255 255 / 72%); }
+.user .chat-bubble.tinted .topic-dot { box-shadow: 0 0 0 1.5px rgb(255 255 255 / 72%); }
+.user .chat-bubble.tinted .badge { background: rgb(15 18 28 / 38%); color: #fff; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 26%); }
+.user .chat-bubble.tinted .badge.warn { background: color-mix(in srgb, #f59e0b 24%, rgb(15 18 28 / 50%)); color: #fde68a; box-shadow: inset 0 0 0 1px rgb(253 230 138 / 38%); }
+.user .chat-bubble.tinted .badge.ok { background: color-mix(in srgb, #10b981 24%, rgb(15 18 28 / 50%)); color: #a7f3d0; box-shadow: inset 0 0 0 1px rgb(167 243 208 / 36%); }
+.user .chat-bubble.tinted .badge.info { background: color-mix(in srgb, #60a5fa 26%, rgb(15 18 28 / 50%)); color: #dbeafe; box-shadow: inset 0 0 0 1px rgb(219 234 254 / 36%); }
+.user .chat-bubble.tinted .badge.danger { background: color-mix(in srgb, #f87171 26%, rgb(15 18 28 / 50%)); color: #fecaca; box-shadow: inset 0 0 0 1px rgb(254 202 202 / 38%); }
+.user .chat-bubble.tinted .chat-bubble-links:not(:first-child) { border-top-color: rgb(255 255 255 / 22%); }
+.user .chat-bubble.tinted .chat-bubble-link { color: inherit; }
+.user .chat-bubble.tinted .chat-bubble-link:hover:not(:disabled) { background: rgb(255 255 255 / 14%); color: inherit; }
+.user .chat-bubble.tinted .chat-bubble-link:disabled { color: rgb(255 255 255 / 68%); }
+.user .chat-bubble.tinted .chat-bubble-link > .icon-svg:last-child { color: rgb(255 255 255 / 72%); }
+.user .chat-bubble.tinted .chat-chain-tag { background: rgb(255 255 255 / 18%); color: #fff; }
 .chat-message:focus .chat-bubble { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat-bubble :deep(.message-text) { font-size: 14px; }
 .chat-bubble :deep(.code-block) { margin-left: -4px; margin-right: -4px; }
