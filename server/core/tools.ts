@@ -125,7 +125,7 @@ import {
   templateBriefKey,
   mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
-import { buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
+import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { redactMessageForViewer } from "./user-config";
@@ -1289,7 +1289,7 @@ export class Tools {
             contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
           }, ["scene", "task"]),
           schema("send_message", "补充事实或续做。答疑须提供原 questionId。", {
-            target: { type: "string", description: "本任务 workId" }, message: { type: "string", maxLength: 8000 },
+            target: { type: "string", description: "本任务 workId，普通续做只填 target 和 message，不能把 phaseSession 当成 replyTo" }, message: { type: "string", maxLength: 8000 },
             replyTo: { type: "string" }, contextRefs: contextRefsProp, continueWork: more,
           }, ["target", "message"]),
         );
@@ -1370,10 +1370,10 @@ export class Tools {
                 items: { type: "object", required: ["id"], properties: {
                   id: { type: "string", maxLength: 120 },
                   status: { type: "string", enum: ["pending", "verified", "blocked"] },
-                  evidence: { type: "string", maxLength: 240 },
+                  evidence: { type: "string", maxLength: this.session.asyncCoordinator ? EVIDENCE_LIMIT : 240 },
                 } },
               },
-              review: { type: "string", maxLength: 300, description: "op=coverage 反向查漏依据，可和最后一批结果合并提交" },
+              review: { type: "string", maxLength: this.session.asyncCoordinator ? REVIEW_LIMIT : 300, description: "op=coverage 反向查漏依据，可和最后一批结果合并提交" },
               ...(this.canFinishInventory ? { result: { type: "string", maxLength: 16000,
                 description: "查全后单独调用 op=coverage，最后一批同传 review 和完整结论 result，清单核验成功即交回主控，省去另写总结。" } } : {}),
               offset: { type: "integer", minimum: 0 },
@@ -2390,10 +2390,14 @@ export class Tools {
           ? await mainCoverage(this.engine.store, this.session, currentTask, reading ? undefined : delta)
           : this.coverage!.state;
         const summary = buildCoverageSummary(state);
+        const unmatched = this.session.asyncCoordinator && Array.isArray(a.items)
+          ? a.items.filter((i: Obj) => i.status === "verified" &&
+            state.items.some(item => item.id === i.id.trim() && item.status === "pending")).map((i: Obj) => i.id) : [];
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
           return { stop: true, value: { ...summary, revision: state.revision, coverageFinished: true } };
         return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision,
+          ...(unmatched.length && { unmatched, nextAction: "已保存其余回执。只补 unmatched，直接引用成功工具的连续原文或完整截图 URL。未核实项不能标为完成。" }),
           ...(reading && { offset, items: state.items.slice(offset, offset + 16), review: state.review }) } };
       }
       const currentTask = this.session.taskId && this.session.employeeId && typeof this.engine.employeeFor === "function"
@@ -2412,6 +2416,8 @@ export class Tools {
         const noteText = brief.notes.length
           ? brief.notes.map((n) => `### [${n.key}]${n.title ? ` ${n.title}` : ""}\n${n.content}`).join("\n\n")
           : "（暂无共享笔记）";
+        const pending = this.coordinator?.assignments;
+        const assignments = pending?.length ? "\n## 已委派范围（避免重复执行）\n" + JSON.stringify(pending) : "";
         const coverageText = this.session.asyncCoordinator && brief.coverage
           ? "\n## 主会话覆盖进度\n" + JSON.stringify(buildCoverageSummary(brief.coverage)) : "";
         const phaseText = brief.phases.length
@@ -2419,7 +2425,7 @@ export class Tools {
           : "（暂无阶段记录）";
         return {
           value: brief,
-          text: `## 任务共享账本（notes=${brief.notes.length}, phases=${brief.phases.length}）\n${noteText}\n\n## 阶段索引\n${phaseText}${coverageText}`,
+          text: `## 任务共享账本（notes=${brief.notes.length}, phases=${brief.phases.length}）\n${noteText}\n\n## 阶段索引\n${phaseText}${coverageText}${assignments}`,
         };
       }
       assert(!this.session.readOnly, "只读模式下不能修改 task_brief");
@@ -3246,6 +3252,8 @@ export class Tools {
     if (a.operation === "browser_download" && typeof a.sheet === "string" && a.sheet.trim()) {
       return await this.remoteRangeXlsx(browser, a);
     }
+    const inventory = !!(this.session.asyncCoordinator && this.coverage && this.activePhaseRole === "browser_agent" &&
+      !this.session.localBrowser && this.session.ownerId);
     const result = await browser.execute(
       this.session.id,
       this.session.cwd,
@@ -3259,8 +3267,13 @@ export class Tools {
         blockedTags: (tags) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set()),
         closed: (tag) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
         exclusive: !!this.engine.active?.has(this.session.id),
+        ...(inventory ? { inventory: true } : {}),
       },
-    );
+    ).catch((error: unknown) => {
+      if (inventory && /timeout|超时/i.test(String(error))) this.engine.browserPressure(this.session);
+      throw error;
+    });
+    if (inventory && (result.screenshotError || result.viewError)) this.engine.browserPressure(this.session);
     this.browserTab = result.tab || result.tabTag || a.tabTag || a.tab || this.browserTab;
     const images: Outcome["images"] = [];
     for (const im of result.images || []) {

@@ -44,6 +44,34 @@ const busy = ref(false), activeAction = ref(""), scheduleBusy = ref(""), schedul
 let settleNoticeTimer = 0, artifactHighlightTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
+const showPartial = computed(() => (props.task.status === "approval" && !!props.task.partialDelivery) ||
+  (props.task.status === "waiting" && (props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
+    props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
+const draft = ref(null), draftLoading = ref(false), draftError = ref("");
+let draftRequest = 0;
+async function loadPartialReport() {
+  const request = ++draftRequest;
+  const { task, employeeId, groupId, api } = props;
+  draft.value = task.partialReport || null;
+  draftLoading.value = false;
+  draftError.value = "";
+  if (!showPartial.value || draft.value || !canHandleAttention.value || !api || !employeeId) return;
+  const employee = encodeURIComponent(employeeId), id = encodeURIComponent(task.id);
+  const path = groupId ? "/groups/" + encodeURIComponent(groupId) + "/tasks/" + employee + "/" + id
+    : "/employees/" + employee + "/tasks/" + id + "?stepSummaries=1";
+  draftLoading.value = true;
+  try {
+    const now = await api(path);
+    if (request === draftRequest && now?.id === task.id && now.status === task.status &&
+        now.waiting === task.waiting && now.approval === task.approval) draft.value = now.partialReport || null;
+  } catch {
+    if (request === draftRequest) draftError.value = "报告加载失败";
+  } finally {
+    if (request === draftRequest) draftLoading.value = false;
+  }
+}
+watch([showPartial, canHandleAttention, () => props.employeeId, () => props.groupId, () => props.task.id,
+  () => props.task.waiting, () => props.task.approval, () => props.task.partialReport?.text], loadPartialReport, { immediate: true });
 const matchesArtifactTarget = (target) => !!target && (!target.taskId || target.taskId === props.task?.id);
 const resolveInitialView = () => {
   if (matchesArtifactTarget(props.artifactTarget)) return "artifacts";
@@ -781,6 +809,16 @@ async function runScheduleAction(action) {
 
     <TaskChainTree v-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
+    <section v-if="showPartial && canHandleAttention" class="detail-section draft-report">
+      <h3><Icon name="file" :size="16" />待确认的部分交付报告 <span>尚未交付</span></h3>
+      <p v-if="draftLoading" role="status">正在加载报告…</p>
+      <p v-else-if="draftError" role="alert">{{ draftError }} <button type="button" class="sm" @click="loadPartialReport">重试</button></p>
+      <details v-else-if="draft?.text" open>
+        <summary>查看报告正文 · #{{ draft.refs.join("、#") }}</summary>
+        <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" /></div>
+      </details>
+      <p v-else>当前没有可预览的独立报告正文。请核对下面的成果说明与未覆盖项，也可以要求先补充报告。</p>
+    </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
       <MessageText :text="task.approval" />
@@ -967,6 +1005,10 @@ async function runScheduleAction(action) {
 .handoff { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .handoff label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .handoff select { width: auto; min-width: 160px; }
+.draft-report h3 { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.draft-report h3 span, .draft-report p { font-size: 12px; color: var(--muted); font-weight: 400; }
+.draft-report summary { color: var(--accent); font-size: 13px; cursor: pointer; padding: 8px 0; }
+.draft-report .result-box { max-height: min(52vh, 640px); overflow: auto; }
 .attention-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 16px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); }
 .attention-block h3 { display: flex; align-items: center; gap: 6px; color: var(--warn); font-size: 13px; }
 .attention-block textarea { width: 100%; background-color: var(--input-bg, var(--surface)); }

@@ -2215,12 +2215,17 @@ export function isChromeNetworkErrorOutcome(name: string, outcome: { value?: any
 
 /** Extract only the genuine concluding reply (never an opening filler attached to an early tool call). */
 export function extractFinalPhaseText(messages: readonly Message[]): string {
-  // The final checklist call already contains the report. Only trust an acknowledged, standalone close.
-  const last = messages.at(-1);
-  if (last?.role === "tool" && last.name === "task_brief" && !last.error && parseJSON(last.text)?.coverageFinished === true) {
-    const call = messages.at(-2)?.calls?.[0];
-    if (call?.name === "task_brief" && call.id === last.callId && call.arguments.op === "coverage" &&
-        typeof call.arguments.result === "string") return call.arguments.result.trim();
+  // Verify the host acknowledgement against the exact call in the last fully settled batch.
+  if (messages.at(-1)?.role === "tool") {
+    const index = messages.findLastIndex(m => m.role === "assistant");
+    const calls = messages[index]?.calls;
+    const tail = messages.slice(index + 1);
+    if (calls?.length === tail.length && tail.every(m => m.role === "tool" && !m.error)) {
+      const closed = tail.find(m => m.name === "task_brief" && parseJSON(m.text)?.coverageFinished === true);
+      const call = closed && calls.find(c => c.id === closed.callId);
+      if (call?.name === "task_brief" && call.arguments.op === "coverage" &&
+          typeof call.arguments.result === "string") return call.arguments.result.trim();
+    }
   }
   const finalPlain = [...messages].reverse().find(
     (m) => m.role === "assistant" && !m.calls?.length && typeof m.text === "string" && m.text.trim(),

@@ -843,7 +843,12 @@ export class Groups {
   }
   async task(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
-    return this.taskView(access.task, access.mine, access.canControl, access.canSubmitCredential, access.canApprove);
+    const view = this.taskView(access.task, access.mine, access.canControl, access.canSubmitCredential, access.canApprove);
+    if (access.canApprove || access.mine) {
+      const report = await access.employee.partialReport(access.task);
+      if (report) view.partialReport = report;
+    }
+    return view;
   }
   /** Authorize access to a group task's browser tabs: group membership + task in group + employee owner (non-viewer). */
   async taskBrowserAccess(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {

@@ -121,3 +121,42 @@ test("isolated browser and UI work overlap when allowed, then respect browser co
     assert.deepEqual(seen, Array(3).fill(slots > 1));
   }
 });
+
+test("later independent coverage can join an isolated expert, only its own stage may be used as a reply alias", async () => {
+  const store = await Store.open(":memory:");
+  const main = await store.newSession(parent);
+  const live: string[] = [];
+  const admissions: string[] = [];
+  let unblock!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  const coordinator = new AsyncCoordinator(main, 3, 2, async (c, _, control, onStage, isolated) => {
+    assert(isolated);
+    onStage("stage-" + c.id);
+    live.push(c.id);
+    await gate;
+    return { outcome: { value: { status: "completed" } }, stageId: "stage-" + c.id };
+  }, assert.fail, passthrough, undefined, () => 2, async c => () => { admissions.push(c.id); });
+  try {
+    coordinator.seq = 1;
+    const w = coordinator.accept(request("left", { scene: "computer", coverage: true })).phaseWork!;
+    coordinator.launch();
+    await new Promise<void>(r => setImmediate(r));
+    coordinator.seq = 2;
+    coordinator.accept(request("right", { scene: "computer", coverage: true }));
+    coordinator.launch();
+    await new Promise<void>(r => setImmediate(r));
+    assert.deepEqual(live, ["left", "right"]);
+    assert.deepEqual(coordinator.assignments.map(a => a.scope), ["left", "right"]);
+    unblock();
+    await new Promise<void>(r => setImmediate(r));
+    const rows: Message[] = [];
+    await coordinator.flush(store, row => rows.push(row));
+    assert.equal(rows.length, 2);
+    assert(rows.every(row => row.phaseWork!.queueMs! >= 0 && row.phaseWork!.runMs! >= 0 && !row.text!.includes("queueMs")));
+    assert.deepEqual(admissions, ["left", "right"]);
+    const resume = (replyTo: string) => coordinator.accept({ name: "send_message", id: "more",
+      arguments: { target: w.id, message: "补充", replyTo } });
+    assert.throws(() => resume("stage-right"));
+    assert.equal(resume("stage-left").value.status, "accepted");
+  } finally { unblock(); await coordinator.close(); await store.close(); }
+});

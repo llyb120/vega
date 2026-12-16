@@ -1,3 +1,5 @@
+import { availableParallelism } from "node:os";
+import { BrowserCapacity } from "./browser-capacity";
 import { DeliveryReview, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
 import { TaskAdvisors } from "./task-advisors";
 import { AsyncCoordinator, COORDINATOR_RULES } from "./async-coordinator";
@@ -2695,7 +2697,8 @@ export class Engine {
             return result;
           },
           (id, text) => this.steer(id, { role: "user", text }), text => redact.text(text), advisors,
-          calls => this.resolveMaxBrowserConcurrent(session!, slots, calls));
+          calls => this.resolveMaxBrowserConcurrent(session!, slots, calls),
+          (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
         tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, async (input, signal) => {
@@ -2890,7 +2893,12 @@ export class Engine {
       };
       if (tools.coverage) {
         const current = tools.coverage.state;
-        appendLoopNotice(COVERAGE_GUIDE + (current.items.length
+        const extra = session.asyncCoordinator
+          ? "\n只引用实际回执中的原文或截图 URL，避免把归纳内容当成原文。补充改变范围时，停止范围外检查，不要为旧清单伪造完成记录。" +
+            (session.phaseRole === "browser_agent" && !session.localBrowser
+              ? "优先在同一标签用 goto 连续核查，已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。" : "")
+          : "";
+        appendLoopNotice(COVERAGE_GUIDE + extra + (current.items.length
           ? "\n本阶段已保存的清单摘要（数据） " + JSON.stringify(buildCoverageSummary(current)) : ""));
       }
       const gitConflictDelegationNotice =
@@ -3461,6 +3469,7 @@ export class Engine {
         // Steer that arrived during compact/prep: inject before the next model request.
         if (state.steer.length) continue;
         let reply: Message | undefined, offered = new Set<string>();
+        const modelStarted = session.asyncCoordinator ? Date.now() : 0;
         const MAX_EMPTY_RETRIES = 2;
         let modelEmptyRetries = 0,
           totalEmptyRetries = 0,
@@ -3729,9 +3738,11 @@ export class Engine {
           ? reply.finishReason.trim()
           : undefined;
         const replyDiagnostics: MessageDiagnostics | undefined =
-          turnAttempts > 1 || totalEmptyRetries > 0 || safeFinishReason
+          modelStarted || turnAttempts > 1 || totalEmptyRetries > 0 || safeFinishReason
             ? {
                 attempts: turnAttempts,
+                ...(modelStarted ? { modelElapsedMs: Date.now() - modelStarted,
+                  browserLoad: !session.localBrowser && session.ownerId ? this.browserCapacity.get(session.ownerId)?.latest : undefined } : {}),
                 ...(totalEmptyRetries > 0 ? { emptyRetries: totalEmptyRetries } : {}),
                 ...(totalEmptyRetries > 0 && lastEmptyKind ? { emptyKind: lastEmptyKind } : {}),
                 ...(totalEmptyRetries > 0 || retryLatencyMs > 0 ? { retryLatencyMs } : {}),
@@ -5248,6 +5259,27 @@ export class Engine {
       return { outcome: { value: { error: e.message }, error: true }, stop: false };
     }
   }
+  private browserCapacity = new Map<string, BrowserCapacity>();
+
+  private async admitBrowser(session: Session, slots: number, call: Call, signal: AbortSignal) {
+    const { target, clientId } = call.arguments;
+    if (!session.ownerId || target === "client" || (target !== "cloud" &&
+        (clientId || session.localBrowser || (session.localAgent && session.localBrowser === undefined)))) return;
+    const owner = session.ownerId;
+    let capacity = this.browserCapacity.get(owner);
+    if (!capacity) {
+      capacity = new BrowserCapacity(() => this.browsers.entries.get(this.browserProfileKey(owner))?.browser.child?.pid,
+        () => this.browserCapacity.delete(owner));
+      this.browserCapacity.set(owner, capacity);
+    }
+    return capacity.enter(this.resolveMaxBrowserConcurrent({ ...session, localBrowser: false }, slots, [call]), signal);
+  }
+
+  browserPressure(session: Session) {
+    if (!session.asyncCoordinator || !session.ownerId || session.localBrowser) return;
+    this.browserCapacity.get(session.ownerId)?.throttle();
+  }
+
   static DEFAULT_MAX_CODE_CONCURRENT = 2;
   static BROWSER_SERIAL_COOLDOWN_MS = 180_000;
   private browserSerialThrottle = new Map<string, { until: number; lastHitAt: number; hits: number; reason: string }>();
@@ -5270,7 +5302,7 @@ export class Engine {
     return `cloud:${owner}`;
   }
   resolveMaxBrowserConcurrent(
-    session: Pick<Session, "id" | "ownerId" | "employeeId" | "taskId" | "localAgent" | "localBrowser" | "browserClientId" | "clientId">,
+    session: Pick<Session, "id" | "ownerId" | "employeeId" | "taskId" | "localAgent" | "localBrowser" | "browserClientId" | "clientId" | "asyncCoordinator">,
     maxPhaseConcurrent: number,
     browserCalls: readonly Call[] = [],
   ): number {
@@ -5292,7 +5324,12 @@ export class Engine {
       ? browserCalls.some(callTargetsCloudHeadless)
       : !session.localBrowser && !(session.localAgent && session.localBrowser === undefined);
     const isServerPrivateHeadless = anyCloudHeadless && Boolean(session.employeeId || session.taskId || cloudFor(session));
-    if (isServerPrivateHeadless) return 1;
+    if (isServerPrivateHeadless) {
+      const isolatedChecks = session.asyncCoordinator && browserCalls.length &&
+        browserCalls.every(c => c.name === "browser_agent" && c.arguments.coverage === true);
+      const maxTabs = Number(process.env.VEGA_MAX_HEADLESS_TABS);
+      return isolatedChecks && maxTabs !== 1 && availableParallelism() >= 2 ? Math.min(2, maxPhaseConcurrent) : 1;
+    }
     return Math.min(3, maxPhaseConcurrent);
   }
   isBrowserSerialThrottled(scope: string, now = Date.now()) {
@@ -5738,6 +5775,26 @@ export class Engine {
       const msg = `当前会话未授权工具：${name}；本步未执行`;
       return { value: { error: msg }, text: msg, error: true };
     };
+    // Some models co-emit close-tab or note writes with the last coverage delta.
+    // Complete only after those independent operations succeed, retaining wire call order.
+    if (tools.session?.asyncCoordinator && tools.coverage && calls.length > 1) {
+      const finish = calls.findIndex(c => c.name === "task_brief" && c.arguments.op === "coverage" && c.arguments.result != null);
+      if (finish >= 0 && calls.every((c, i) => offered.has(c.name) && !c.arguments._after && (i === finish ||
+          (c.name === "task_brief" && c.arguments.op === "set") ||
+          (c.name === "browser_tabs" && c.arguments.action === "close")))) {
+        const rest = calls.filter((_, i) => i !== finish);
+        const results = await this.batch(tools, rest, model, offered, (i, o) => onSettled?.(i < finish ? i : i + 1, o));
+        let final: Outcome;
+        if (results.some(o => o.error || o.stop || o.value?.status === "not_executed" || o.value?.ok === false)) {
+          final = { error: true, value: { error: "同批操作未完成，核实后单独提交清单。" } };
+          onSettled?.(finish, final);
+        } else {
+          final = (await this.batch(tools, [calls[finish]], model, offered, (_, o) => onSettled?.(finish, o)))[0];
+        }
+        results.splice(finish, 0, final);
+        return results;
+      }
+    }
     if (tools.coordinator) {
       const { coordinator } = tools;
       const writes = coordinator.workspaceBusy || calls.some(c => coordinator.conflicts(c, "workspace"));

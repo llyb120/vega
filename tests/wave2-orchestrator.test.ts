@@ -1348,3 +1348,119 @@ test("reviewed work without a plan accepts supplements, a pending gate still blo
     assert.equal(employee.task(await employee.state(), id).completion, "查阅结果");
   } finally { await store.close(); }
 });
+
+test("reviewed delivery uses the authenticated scope change even after a nudge and a late interrupted result", async () => {
+  const { store, employee, id, session } = await employeeFixture();
+  try {
+    const stage = await store.phaseStage(session, "browser_agent", "computer", "p/vision", 1);
+    await store.append(session.id, { role: "assistant", text: "开始核查" });
+    const quote = "只查订单，取消海外核查";
+    const answer = "\n用户补充：" + quote;
+    await store.append(session.id, { role: "user", text: quote, taskInput: { answer } });
+    await store.append(session.id, { role: "user", text: "interrupted", phaseWork: {
+      id: "w1", stage: stage.id, coverage: true, readOnly: false, scope: "海外",
+      phase: { name: "browser_agent", seq: 1 },
+    } });
+    await recordPhaseInBrief(store, session.id, {
+      taskId: id, phaseSession: stage.id, role: "browser_agent", seq: 1,
+      status: "blocked", task: "海外", result: "超时", verificationStatus: "unverified",
+    });
+    const proof = await store.append(session.id, { role: "tool", name: "read", text: "订单列表已核对" });
+    await employee.update(s => Object.assign(employee.task(s, id), {
+      revision: 1, lastSupplement: quote, answer: answer + "\n请提交已保存的正文",
+    }));
+    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
+      const request = JSON.parse(input);
+      assert.equal(request.latestInstruction, quote);
+      assert.deepEqual(request.scopeReview.map((g: any) => g.id), ["w1"]);
+      return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#" + proof.seq],
+        excluded: [{ id: "w1", quote }], missing: [] });
+    }, new Redactor());
+    const result = await employee.execute(id, { action: "complete", text: "订单已核查", summary: "订单已核查", deliverableRef: [] },
+      undefined, undefined, [], undefined, { deliveryReview });
+    assert.equal(result.value.ok, true, JSON.stringify(result.value));
+    assert.equal(result.value.deliveryQuality, "full");
+    assert.deepEqual(result.value.review.excluded, [{ id: "w1", quote }]);
+    assert.equal((await loadTaskBrief(store, session.id)).phases[0].status, "blocked");
+  } finally { await store.close(); }
+});
+
+test("partial delivery shows the draft, reuses explicit consent, and never asks twice about a subset", async () => {
+  const { store, employee, id, session } = await employeeFixture();
+  try {
+    const report = "## 当前报告\n\n" + "订单已核对，海外及附录暂未核实。".repeat(26);
+    const body = await store.append(session.id, { role: "assistant", model: "p/test", text: report });
+    await store.append(session.id, { role: "tool", name: "read", text: "internal" });
+    const plan = ["订单", "海外", "附录"].map((content, i) => ({ content, status: i ? "cancelled" : "completed" }));
+    await employee.execute(id, { action: "progress", text: "部分", plan });
+    const ask = (waiveSteps: string[]) => employee.execute(id, { action: "help", text: "接受现有结果？", assist: {
+      kind: "choice", options: [{ label: "接受", value: "partial_delivery", partialDelivery: true, waiveSteps }],
+    } });
+    await ask(["海外", "附录"]);
+    assert.deepEqual((await employee.taskDetail(id, { stepSummaries: true }))?.partialReport, { text: report, refs: [body.seq] });
+    assert.equal((await employee.findTask(id))?.partialReport, undefined);
+    employee.busy.delete(id);
+    await employee.control({ action: "answer", id, text: "partial_delivery" });
+    await employee.update(s => { employee.task(s, id).status = "running"; });
+    employee.busy.set(id, { computer: false, session: session.id });
+    const second = await ask(["海外"]);
+    assert.equal(second.value.code, "partial_already_approved");
+    assert.equal(second.stop, false);
+    assert.equal((await employee.findTask(id))?.status, "running");
+    assert.equal((await employee.taskDetail(id))?.partialReport, undefined);
+    const result = await employee.execute(id, { action: "complete", text: "附录已核实，海外未核查",
+      summary: "订单已核查", deliverableRef: [body.seq], outlineReview: [
+        { requirement: "海外", status: "unmet", evidence: "用户接受未覆盖" },
+        { requirement: "附录", status: "not_applicable", evidence: "本轮无附录" },
+      ] });
+    assert.equal(result.value.deliveryQuality, "partial", JSON.stringify(result.value));
+    assert.equal((await employee.findTask(id))?.deliverable, report);
+  } finally { await store.close(); }
+});
+
+test("approval preview uses cited short report only, and is unavailable after rejection", async () => {
+  const { store, employee, id, session } = await employeeFixture();
+  try {
+    const body = await store.append(session.id, { role: "assistant", model: "p/test", text: "短报告" });
+    await employee.execute(id, { action: "progress", text: "部分", plan: [{ content: "附录", status: "cancelled" }] });
+    const r = await employee.execute(id, { action: "complete", text: "已核对", deliverableRef: [body.seq],
+      outlineReview: [{ requirement: "附录", status: "unmet", evidence: "未完成" }] });
+    assert.equal(r.value.status, "approval");
+    assert.deepEqual((await employee.taskDetail(id))?.partialReport, { text: "短报告", refs: [body.seq] });
+    employee.busy.delete(id);
+    await employee.control({ action: "approve", id, approved: false });
+    assert.equal((await employee.taskDetail(id))?.partialReport, undefined);
+  } finally { await store.close(); }
+});
+
+test("accepted partial choice binds the exact displayed phase and still requires proof for remaining work", async () => {
+  const { store, employee, id, session } = await employeeFixture();
+  try {
+    const stage = await store.phaseStage(session, "browser_agent", "computer", "p/vision", 1);
+    const body = await store.append(session.id, { role: "assistant", model: "p/test", text: "核查订单，海外未覆盖。" });
+    await store.append(session.id, { role: "user", text: "阻塞", phaseWork: {
+      id: "w1", stage: stage.id, coverage: true, readOnly: false, scope: "海外",
+      phase: { name: "browser_agent", seq: 1 },
+    } });
+    await recordPhaseInBrief(store, session.id, { taskId: id, phaseSession: stage.id, role: "browser_agent", seq: 1,
+      status: "blocked", task: "海外核查", result: "页面不可用", verificationStatus: "unverified" });
+    const proof = await store.append(session.id, { role: "tool", name: "read", text: "订单列表" });
+    const waive = "[阶段审计 · browser_agent " + stage.id + "] 海外取证失败";
+    await employee.execute(id, { action: "help", text: "接受正文 #" + body.seq + " 吗？", assist: { kind: "choice",
+      options: [{ label: "部分交付", value: "partial_delivery", partialDelivery: true, waiveSteps: [waive] }] } });
+    const shown = await employee.taskDetail(id);
+    assert.match(shown!.waiting, /status=blocked/);
+    assert.equal(shown?.partialReport.text, body.text);
+    employee.busy.delete(id);
+    await employee.control({ action: "answer", id, text: "partial_delivery" });
+    await employee.update(s => { employee.task(s, id).status = "running"; });
+    employee.busy.set(id, { computer: false, session: session.id });
+    const deliveryReview = new DeliveryReview(store, session, new AbortController().signal, async input => {
+      assert.deepEqual(JSON.parse(input).proposal.waivedStages, [stage.id]);
+      return JSON.stringify({ passed: true, basis: "receipts", refs: ["main#" + proof.seq], missing: [] });
+    }, new Redactor());
+    const result = await employee.execute(id, { action: "complete", text: "已核对订单，海外未覆盖",
+      summary: "已核对订单", deliverableRef: [body.seq] }, undefined, undefined, [], undefined, { deliveryReview });
+    assert.equal(result.value.deliveryQuality, "partial", JSON.stringify(result.value));
+  } finally { await store.close(); }
+});
