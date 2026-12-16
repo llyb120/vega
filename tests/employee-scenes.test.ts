@@ -1765,6 +1765,7 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
     const log = await store.messages(job.workSession);
     assert.equal(job.status, "done", JSON.stringify(log.slice(-5).map(m => m.text?.slice(-220))));
     assert.equal(reviews, 2);
+    assert.equal(log.filter(row => row.name === "task_complete" && row.error).length, 2);
     assert.equal(seen.length, 2);
     assert(log.some(row => row.phaseObservation && row.phaseWork?.stage));
     const final = log.findLast(row => row.name === "task_complete");
@@ -1872,9 +1873,12 @@ test("main works directly, two advisors share one thread and a different audit m
             assert(rows.some(r => r.text?.includes("覆盖检查未闭合")));
             assert.equal(audits, 0);
             return call("coverage2", "task_brief", { op: "coverage",
-              items: [{ id: "构建脚本", status: "verified", evidence: "nitro build" }], review: "对照两个配置要求查漏" });
-          case 6: return call("verify", "consult", { role: "verifier", question: "复核读取结果" });
-          case 7:
+              items: [{ id: "构建脚本", status: "verified", evidence: "nitro build" }] });
+          case 6:
+            assert.match(rows.findLast(r => r.name === "task_brief")?.text || "", /"nextAction".*反向查漏/);
+            return call("coverage3", "task_brief", { op: "coverage", review: "对照两个配置要求查漏" });
+          case 7: return call("verify", "consult", { role: "verifier", question: "复核读取结果" });
+          case 8:
             assert(rows.some(r => r.text?.includes("review-result")));
             return { ...completed(), calls: [{ ...completed().calls[0], id: "final" }] };
           default: throw Error("unexpected turn " + turn);

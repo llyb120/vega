@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ConversationTimeline from "./ConversationTimeline.vue";
+import { executionMessage } from "./conversation.js";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "./chat-history.js";
@@ -46,8 +47,12 @@ let pendingJumpSession = "", pendingJumpSeq = 0;
 const OLDER_THRESHOLD = 600;
 const MAX_FILL_PAGES = 10;
 const nearBottom = () => !transcript.value || transcript.value.scrollHeight - transcript.value.scrollTop - transcript.value.clientHeight < 80;
-const errorCount = computed(() => messages.value.reduce((count, m) => count + (m?.error ? 1 : 0), 0));
-const displayedRawMessages = computed(() => (errorsOnly.value ? messages.value.filter((m) => m?.error) : messages.value));
+const executionMessages = computed(() => {
+  const historical = !!session.value?.asyncCoordinator && !session.value.frozenBashYieldSecs;
+  return messages.value.map(m => executionMessage(m, historical));
+});
+const errorCount = computed(() => executionMessages.value.reduce((count, m) => count + (m?.error ? 1 : 0), 0));
+const displayedRawMessages = computed(() => (errorsOnly.value ? executionMessages.value.filter((m) => m?.error) : executionMessages.value));
 const isRawOpen = (key) => (key in rawOpened.value ? rawOpened.value[key] : expandAll.value);
 function onRawToggle(key, isOpen) {
   if (isRawOpen(key) === isOpen) return;
@@ -402,7 +407,7 @@ onBeforeUnmount(() => { version++; });
     <ConversationTimeline
       v-if="!raw"
       :key="sessionId"
-      :messages="messages"
+      :messages="executionMessages"
       :running="running"
       :model="model"
       :archive-base="archiveBase"

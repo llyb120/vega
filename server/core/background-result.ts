@@ -23,6 +23,8 @@ export type TaskSuspensionKind = "background" | "quantum" | "backoff";
 
 export type TaskSuspension = Pick<BackgroundResult, "acknowledge" | "format"> & {
   kind?: TaskSuspensionKind;
+  /** Preserve the host receipt marker if a contended task resumes outside the engine. */
+  backgroundReceipt?: boolean;
   /** Earliest timestamp (ms) at which a quantum or backoff suspension may resume. */
   nextCheckAt?: number;
   /** Optional queue reason shown while suspended/requeued. */

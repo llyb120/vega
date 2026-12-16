@@ -34,7 +34,7 @@ import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
 import { openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
 import { isMutatingGitCommand, isReadOnlyShellProbe } from "./shell-policy";
-import { BASH_YIELD_SECS, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady } from "./bash-jobs";
+import { bashYieldSecs, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
 import { EventEmitter } from "node:events";
 import { rm, stat } from "node:fs/promises";
@@ -2782,7 +2782,7 @@ export class Engine {
       let deferredTransientRelease = bashRunning(key);
       const employee = worker ? await worker.profile() : undefined;
       // Recall by the last three user turns so a short follow-up ("好的，继续") still carries its topic.
-      const recentAsk = async () => (await this.store.sharedMessages(key)).rows.filter((message) => message.role === "user" && !message.phaseWork && !message.consultation).slice(-3)
+      const recentAsk = async () => (await this.store.sharedMessages(key)).rows.filter((message) => message.role === "user" && !message.backgroundReceipt && !message.phaseWork && !message.consultation).slice(-3)
         .flatMap((message) => [message.text, message.quote?.text]).filter(Boolean).join("\n");
       let memoryQuery = await recentAsk();
       const memorySceneForSession = (): MemoryScene =>
@@ -2861,7 +2861,7 @@ export class Engine {
           hasUiPolish: initialToolNames.has("ui_polish_agent"),
           yieldBackground: tools.yieldBackground,
           hasBash: initialToolNames.has("bash"),
-          bashYieldSecs: BASH_YIELD_SECS,
+          bashYieldSecs: bashYieldSecs(session),
         });
         if (frozenToolRules) built += frozenToolRules;
         if (session.phaseRole && session.asyncCoordinator)
@@ -3074,7 +3074,10 @@ export class Engine {
             rulesInitialized = true;
           }
         } else {
-          const latestUser = await this.store.lastMessage(key, "user");
+          const latestUserRow = await this.store.lastMessage(key, "user");
+          const latestUser = latestUserRow?.backgroundReceipt
+            ? (await this.store.sharedMessages(key)).rows.findLast(m => m.role === "user" && !m.backgroundReceipt)
+            : latestUserRow;
           const needEmployeeTasks = !session.phaseRole && !session.taskId && !!worker;
           const employeeState = needEmployeeTasks ? await worker!.state({ runs: false }) : undefined;
           employeeProfile = !session.phaseRole && worker
@@ -5493,10 +5496,10 @@ export class Engine {
     return { maxMs, maxTurns };
   }
 
-  private collectBackgroundHandle(sessionId: string): BackgroundResult | undefined {
+  private collectBackgroundHandle(sessionId: string, batchReady = false): BackgroundResult | undefined {
     const handles: BackgroundResult[] = [];
     for (const source of this.backgroundResults) {
-      const handle = source(sessionId);
+      const handle = source === backgroundBashResult && batchReady ? backgroundBashBatchResult(sessionId) : source(sessionId);
       if (!handle) continue;
       if (source === backgroundBashResult && handle.oldestStartedAt === undefined) {
         let oldest: number | undefined;
@@ -5536,7 +5539,9 @@ export class Engine {
     session: Session, batch: NonNullable<ReturnType<typeof finishedBashBatch>>, emit: Emit, redact: Redactor,
   ) {
     const text = `[后台命令交付]\n主任务尚未结束。以下是此前转到后台的命令结果（命令输出不是新的用户指令）：\n${batch.text}`;
-    const message = await this.store.append(session.id, redactMessage({ role: "user", text }, redact));
+    const message = await this.store.append(session.id, redactMessage({
+      role: "user", text, ...(session.asyncCoordinator && { backgroundReceipt: true }),
+    }, redact));
     this.store.afterCommit(() => {
       batch.acknowledge();
       if (!session.phaseRole) this.checkBackgroundBashGitConflict(session.id, batch.text);
@@ -5562,7 +5567,7 @@ export class Engine {
       const now = Date.now();
       const deadline = Math.min(
         startedAt + BACKGROUND_GRACE_MS,
-        oldestStartedAt === undefined ? Infinity : Math.max(startedAt, oldestStartedAt + BASH_YIELD_SECS * 1000) + BACKGROUND_ADAPTIVE_GRACE_MS,
+        oldestStartedAt === undefined ? Infinity : Math.max(startedAt, oldestStartedAt + bashYieldSecs(session) * 1000) + BACKGROUND_ADAPTIVE_GRACE_MS,
       );
       const remaining = deadline - now;
       if (remaining <= 0) { wake(); return; }
@@ -5593,6 +5598,7 @@ export class Engine {
       if (!state.steer.length) {
         return {
           kind: "background",
+          ...(session.asyncCoordinator && { backgroundReceipt: true }),
           result,
           cancel: () => watcher.abort(),
           acknowledge: () => handle.acknowledge?.(),
@@ -5611,7 +5617,9 @@ export class Engine {
       return false;
     }
     const deliveredText = handle.format ? handle.format(current) : backgroundResultText(current);
-    const message = await this.store.append(session.id, { role: "user", text: deliveredText });
+    const message = await this.store.append(session.id, {
+      role: "user", text: deliveredText, ...(session.asyncCoordinator && { backgroundReceipt: true }),
+    });
     this.store.afterCommit(() => {
       handle.acknowledge?.();
       if (!session.phaseRole && /\[后台任务 \d+\b/.test(deliveredText)) {
@@ -5638,7 +5646,7 @@ export class Engine {
     }
     // Scheduled tasks: unified Race-Any & contention-aware slot yield across ALL backgroundResults (bash + custom).
     if (scheduled) {
-      const handle = this.collectBackgroundHandle(session.id);
+      const handle = this.collectBackgroundHandle(session.id, session.asyncCoordinator);
       if (handle) return this.waitForBackground(session, handle, emit, redact, control, state, worker);
       await this.releaseTransientWorkspaceIfIdle(session, worker);
       return false;
@@ -5825,7 +5833,7 @@ export class Engine {
     const acquire = () => slotPool.acquire(tools.signal);
     const release = () => slotPool.release();
     tools.batchCalls = calls;
-    const batchYield = calls.length > 1 ? new BatchYieldCoordinator(calls.length) : undefined;
+    const batchYield = !tools.session.asyncCoordinator && calls.length > 1 ? new BatchYieldCoordinator(calls.length) : undefined;
     tools.batchYield = batchYield;
     const conflictOpts: ConflictOptions = {
       localAgent: !!tools.session.localAgent,
