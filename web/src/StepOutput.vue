@@ -11,6 +11,7 @@ import { formatChunkLoadError } from "./chunk-recovery.js";
 
 const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean, canAnnotate: Boolean, noteCount: Number });
 const emit = defineEmits(["annotate"]);
+const annotateImage = computed(() => props.canAnnotate ? image => emit("annotate", image) : undefined);
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref(""), exportWrap = ref(null);
 const canPreview = computed(() => canPreviewHtml(props.output?.text));
 
@@ -72,10 +73,10 @@ async function runPreview() {
     <strong class="step-output-title">{{ output.label }}</strong>
     <details v-if="output.text" class="step-output-content" :open="initiallyOpen" @toggle="contentOpen = $event.target.open">
       <summary>查看内容</summary>
-      <MessageText v-if="contentOpen" :text="output.text" :archive-base="archiveBase" />
+      <MessageText v-if="contentOpen" :annotate-image="annotateImage" :text="output.text" :archive-base="archiveBase" />
     </details>
     <PreviewCard v-if="output.preview" :preview="output.preview" />
-    <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" /></div>
+    <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" :annotate-image="annotateImage" /></div>
     <div v-if="output.text || canAnnotate || noteCount" ref="exportWrap" class="step-output-export">
       <button v-if="canAnnotate || noteCount" type="button" class="ghost sm annotate" @click="emit('annotate')"><Icon name="edit" :size="14" />批注{{ noteCount ? ' · ' + noteCount : '' }}</button>
       <template v-if="output.text">

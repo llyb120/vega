@@ -1,4 +1,6 @@
 import { test } from "node:test";
+import sharp from "sharp";
+import { Tools } from "../server/core/tools";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
@@ -237,4 +239,89 @@ test("引用其他任务和恢复执行时重查持久化批注，不重发旧�
   const group = { groupId: "another", name: "其他群", hop: 0, requester: { id: "u1", name: "u1", kind: "user" as const }, byOwner: true };
   assert.equal((await readRelatedReviews(store, employee.employeeId, { ...child, group })).text, "");
   assert.ok((await buildPhaseContextBrief(store, "parent", { task: child, role: "code_agent" })).includes("改为年度汇总"));
+});
+
+test("图片选区绑定原图和步骤版本，防止越界、错图、伪造来源，批注文字不影响原文定位", async t => {
+  const { employee, id, submit, store } = await fixture(t);
+  const url = "https://example.test/design.png?a=1&b=2";
+  const text = `图前 ![图 & 表](${url}) 图后\n\n\`![代码](https://example.test/ignore.png)\``;
+  await employee.updateTask(id, task => {
+    task.stepOutputs![0].text = text;
+    task.stepOutputs![0].files = [{ name: "图表.png", mime: "image/png", size: 42, blobId: "blob-image" }];
+  });
+  const source = (await employee.findTask(id))!;
+  const doc = annotationDocument(source, 0, employee.employeeId);
+  assert.deepEqual(doc.images.map(i => [i.label, i.url]), [["图 & 表", url], ["图表.png", "/api/blobs/blob-image"]]);
+  const region = { image: 0, key: doc.images[0].key, imageWidth: 80, imageHeight: 40, x: 10, y: 5, width: 70, height: 35 };
+  const payload = { mode: "continue", target: 0 };
+  for (const invalid of [{ x: -1 }, { y: 6 }, { image: 1 }, { image: -1 }, { width: 0 }, { width: 71 }, { x: 1.5 },
+    { key: "old" }, { imageWidth: -1 }, { imageHeight: 1e20 }, { height: "10" }]) {
+    await assert.rejects(submit({ ...payload, notes: [{ region: { ...region, ...invalid }, comment }] }), /图片/);
+  }
+  await assert.rejects(submit({ ...payload, notes: [{ region, comment, asset: 0 }] }), /不能混用/);
+  const saved = await submit({ ...payload, notes: [
+    { region: { ...region, url: "file:///not-part-of-the-report" }, comment: "去掉图例", quote: "伪造图片" },
+    { start: doc.plain.indexOf("图后"), quote: "图后", comment: "增加说明" },
+  ] });
+  assert.deepEqual(saved.review.notes[0], { region, quote: "图 & 表", start: 0, comment: "去掉图例" });
+  const task = (await employee.findTask(id))!;
+  const inspected = await inspectTaskContext(store, task, { section: "step_output", step: 1 });
+  assert.ok(inspected.text.includes("去掉图例") && inspected.text.includes("增加说明") && inspected.text.includes(url));
+  task.stepOutputs![0].text = text.replace("design.png", "changed.png");
+  assert.match(annotationContext(task), /原图已变化/);
+});
+
+test("同链任务按最新批注重读图片真实像素，支持存档、内嵌和附件，旧版和无权访问的引用不可用", async t => {
+  const { employee, engine, store, chat, id, submit, runPrompt } = await fixture(t);
+  const data = await sharp({ create: { width: 100, height: 60, channels: 3, background: "#ff0000" } })
+    .composite([{ input: { create: { width: 30, height: 15, channels: 3, background: "#1234ab" } }, left: 50, top: 20 }]).png().toBuffer();
+  const blobId = await store.blob("image/png", data), denied = await store.blob("image/png", data);
+  await store.grantBlob(blobId, chat.id);
+  const url = store.files.url(await store.files.write(chat, "evidence.png", data));
+  const inline = "data:image/png;base64," + data.toString("base64");
+  // EXIF 6 displays a stored 60×100 photo rotated clockwise to 100×60.
+  const rotated = await sharp(data).rotate(270).withMetadata({ orientation: 6 }).jpeg({ quality: 100 }).toBuffer();
+  const portrait = store.files.url(await store.files.write(chat, "portrait.jpg", rotated));
+  await employee.updateTask(id, task => {
+    task.result = `![存档](${url})\n\n![内嵌](${inline})\n\n![外链](https://example.test/x.png)\n\n![未授权](/api/blobs/${denied})`;
+    delete task.deliverable;
+    task.deliverableFiles = [
+      { name: "chart.png", mime: "image/png", size: data.length, blobId },
+      { name: "portrait.jpg", mime: "image/jpeg", size: rotated.length, url: portrait },
+    ];
+  });
+  const doc = annotationDocument((await employee.findTask(id))!, DELIVERY, employee.employeeId);
+  assert.equal(doc.images.length, 6);
+  const crop = { x: 50, y: 20, width: 30, height: 15 };
+  const notes = doc.images.map((img, image) => ({
+    region: { key: img.key, image, imageWidth: 100, imageHeight: 60, ...crop }, comment: "把这个蓝色区块改成绿色",
+  }));
+  const child = await submit({ mode: "follow_up", notes });
+  const prompt = await runPrompt(child.id);
+  assert.ok(prompt.includes("把这个蓝色区块改成绿色") && prompt.includes("-1:1:1"));
+  assert.ok(!annotationContext((await employee.findTask(id))!).includes("base64,"));
+  const cfg = await engine.config(), model = await engine.catalog.resolve(cfg, "fixture/model");
+  const childTask = (await employee.findTask(child.id))!;
+  const tools = await Tools.create(engine, await store.session(childTask.workSession!), cfg, new AbortController().signal, () => {});
+  const inspect = (region: string) => tools.execute({ id: "crop", name: "employee_task_inspect",
+    arguments: { taskId: id, section: "annotations", region } }, model);
+  try {
+    for (const ref of ["-1:1:1", "-1:1:2", "-1:1:5"]) {
+      const out = await inspect(ref);
+      assert.deepEqual(out.value.crop, crop);
+      const file = await store.readArchiveFile(out.images![0]);
+      const { data: pixels, info } = await sharp(file!.data).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      assert.deepEqual([info.width, info.height], [30, 15]);
+      assert.ok(pixels.every((v, i) => v === [18, 52, 171][i % 3]));
+    }
+    const photo = await inspect("-1:1:6");
+    const part = await store.readArchiveFile(photo.images![0]);
+    const center = await sharp(part!.data).extract({ left: 10, top: 4, width: 1, height: 1 }).raw().toBuffer();
+    assert.ok(center[2] > 140 && center[0] < 50, "框选方向应与浏览器显示的照片一致");
+    await assert.rejects(inspect("-1:1:3"), /存档图片/);
+    await assert.rejects(inspect("-1:1:4"), /无权访问/);
+    await submit({ version: 1, notes: [{ ...notes[0], region: { ...notes[0].region, imageWidth: 101 } }] });
+    await assert.rejects(inspect("-1:1:1"), /已变化/);
+    await assert.rejects(inspect("-1:2:1"), /尺寸已变化/);
+  } finally { await tools.close(); }
 });

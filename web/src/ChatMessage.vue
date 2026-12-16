@@ -174,7 +174,7 @@ const canPreview = computed(() => props.message.delivery && (canPreviewHtml(expo
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
 // Delivery bubbles contain a short receipt. Fetch the full report and its current
 // annotation version only when requested, including for historical messages.
-const reportTask = ref(null);
+const reportTask = ref(null), initialImage = ref(null);
 const canReviewReport = computed(() => {
   const snapshot = linkedTaskSnapshot.value;
   return props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
@@ -185,7 +185,7 @@ function reportPath(id, control = false) {
   if (props.groupId) return `/groups/${encodeURIComponent(props.groupId)}/tasks/${member}/${task}`;
   return `/employees/${member}/` + (control ? "control" : "tasks/" + task);
 }
-async function openReport() {
+async function openReport(image) {
   if (exporting.value || !canReviewReport.value) return;
   exporting.value = true;
   exportOpen.value = false;
@@ -196,6 +196,7 @@ async function openReport() {
     if (props.groupId && !task.canControl && !task.artifactReviews?.some(r => r.target === DELIVERY && r.notes.length)) {
       throw Error("只有任务发起人或热心市民的归属用户可以添加批注。");
     }
+    initialImage.value = image || null;
     reportTask.value = task;
   } catch (error) {
     exportError.value = error?.message || String(error);
@@ -398,9 +399,9 @@ onBeforeUnmount(() => {
           <span v-if="message.preview?.url">网页预览</span>
         </div>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
-        <MessageText v-else-if="message.text" :text="bodyText" :streaming="message.streaming" :archive-base="archiveBase" />
+        <MessageText v-else-if="message.text" :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :streaming="message.streaming" :archive-base="archiveBase" />
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
-        <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" />
+        <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
         <template v-if="showStepLink && stepOutput">
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
@@ -434,7 +435,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="canExport || canReviewReport" ref="exportEl" class="chat-export">
         <div class="chat-export-actions">
-          <button v-if="canReviewReport" type="button" class="chat-export-toggle annotate" :disabled="exporting" @click="openReport"><Icon name="edit" :size="14" />批注报告</button>
+          <button v-if="canReviewReport" type="button" class="chat-export-toggle annotate" :disabled="exporting" @click="openReport()"><Icon name="edit" :size="14" />批注报告</button>
           <button v-if="canExport" type="button" class="chat-export-toggle" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>
           <button v-if="canPreview" type="button" class="chat-export-toggle chat-export-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
         </div>
@@ -445,7 +446,7 @@ onBeforeUnmount(() => {
           <button type="button" role="menuitem" :disabled="exporting" @click="runExport('xlsx')">XLSX</button>
         </div>
         <p v-if="exportError" class="chat-export-error" role="alert">{{ exportError }}</p>
-        <ArtifactAnnotations v-if="reportTask" :task="reportTask" :targets="[DELIVERY]" :employee-id="employeeId"
+        <ArtifactAnnotations v-if="reportTask" :initial-image="initialImage" :task="reportTask" :targets="[DELIVERY]" :employee-id="employeeId"
           :readonly="!!groupId && !reportTask.canControl" :act="actOnReport" @close="reportTask = null" @submitted="reportSubmitted" />
       </div>
     </div>

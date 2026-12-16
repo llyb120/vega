@@ -111,7 +111,7 @@ export function closeImageLightbox() {
   }
 }
 
-export function openImageLightbox({ src, alt = "", items, index = 0, trigger } = {}) {
+export function openImageLightbox({ src, alt = "", items, index = 0, trigger, annotateImage } = {}) {
   const list = Array.isArray(items) && items.length
     ? items.filter((item) => item && item.src)
     : src ? [{ src, alt }] : [];
@@ -168,6 +168,18 @@ export function openImageLightbox({ src, alt = "", items, index = 0, trigger } =
     }
   };
 
+  if (annotateImage) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "vega-lightbox-btn vega-lightbox-annotate";
+    button.textContent = "框选批注";
+    button.addEventListener("click", () => {
+      const item = list[current];
+      closeImageLightbox();
+      annotateImage({ url: item.source || item.src, label: item.alt });
+    });
+    dom.zoomBtn.before(button);
+  }
   dom.closeBtn.addEventListener("click", closeImageLightbox);
   dom.zoomBtn.addEventListener("click", () => setZoom(!zoomed));
   dom.openBtn.addEventListener("click", () => openImageInNewTab(list[current]?.src));
@@ -190,7 +202,7 @@ export function openImageLightbox({ src, alt = "", items, index = 0, trigger } =
   return true;
 }
 
-export function openImageFromEvent(event, container) {
+export function openImageFromEvent(event, container, annotateImage) {
   const img = event?.target?.closest?.("img");
   if (!img || img.closest("a")) return false;
   const src = img.currentSrc || img.getAttribute("src");
@@ -201,8 +213,9 @@ export function openImageFromEvent(event, container) {
     : [img];
   const items = nodes.map((node) => ({
     src: node.currentSrc || node.getAttribute("src"),
+    source: node.getAttribute("src"),
     alt: node.getAttribute("alt") || "",
   }));
   const index = Math.max(0, nodes.indexOf(img));
-  return openImageLightbox({ src, alt: img.getAttribute("alt") || "", items, index, trigger: img });
+  return openImageLightbox({ src, alt: img.getAttribute("alt") || "", items, index, trigger: img, annotateImage });
 }

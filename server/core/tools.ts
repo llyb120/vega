@@ -132,6 +132,7 @@ import { redactMessageForViewer } from "./user-config";
 import { omitPlaceholders } from "./tool-args";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
+import { resolveAnnotationRegion } from "./artifact-annotations";
 import { activeBlockingGate, type TaskGroup } from "./employee";
 import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, chromeRules, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
@@ -2697,6 +2698,18 @@ export class Tools {
           assert(targetTask.group?.groupId === callerTask.group.groupId, "该任务不属于当前群聊，不能跨范围查看");
         }
       }
+      if (a.region !== undefined) {
+        assert(a.section === "annotations", "请在 annotations 中读取图片选区");
+        const { url, region } = resolveAnnotationRegion(targetTask, a.region);
+        // Never turn a URL in Markdown into a server-side network or local workspace read.
+        const inline = /^data:image\/(?:png|jpeg|webp|gif|bmp|avif);base64,/i.exec(url);
+        assert(inline || /^\/api\/blobs\/blob-[\w-]+$/.test(url) ||
+          (url.startsWith("/api/files/") && this.engine.store.files.parseUrl(url)), "仅可读取有权限的存档图片或内嵌图片");
+        const bytes = inline ? Buffer.from(url.slice(inline[0].length), "base64") : await this.resolveUiImageBuffer(url, "批注");
+        const { x, y, width, height, imageWidth, imageHeight } = region;
+        return this.readImageData(bytes, `批注选区 ${a.region}`, { x, y, width, height }, undefined,
+          { frame: 1, displayedSize: { width: imageWidth, height: imageHeight } });
+      }
       const isTemplate = Boolean(targetTask.schedule?.repeat && !targetTask.scheduleTemplateId);
       let scheduleRuns: { runs: any[]; stats?: Obj; templateBrief?: any } | undefined;
       if (isTemplate) {
@@ -3772,7 +3785,8 @@ export class Tools {
     path: string,
     cropArg: unknown,
     existing?: { blobId?: string; mime?: string; url?: string; filePath?: string },
-    options?: { frame?: unknown; frames?: unknown; startFrame?: unknown; endFrame?: unknown; maxFrames?: unknown },
+    options?: { frame?: unknown; frames?: unknown; startFrame?: unknown; endFrame?: unknown; maxFrames?: unknown;
+      displayedSize?: { width: number; height: number } },
   ): Promise<Outcome> {
     const INLINE_IMAGE_BYTES = 25 << 20;
     const DIRECT_IMAGE_PIXELS = DEFAULT_MODEL_MAX_PIXELS;
@@ -3817,7 +3831,7 @@ export class Tools {
     }
     let source: Buffer | string = Buffer.isBuffer(input) ? input : input.filePath;
     let fileBytes = Buffer.isBuffer(input) ? input.length : input.fileSize;
-    let metadata: { format?: string; width?: number; height?: number } = {};
+    let metadata: { format?: string; width?: number; height?: number; orientation?: number } = {};
     let bmpTranscoded = false;
     try {
       metadata = await sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true }).metadata();
@@ -3848,6 +3862,12 @@ export class Tools {
       }
     }
 
+    // Browsers display EXIF-oriented images. Other read() calls keep their original pixel convention.
+    if (options?.displayedSize) {
+      if ((metadata.orientation || 1) >= 5) [metadata.width, metadata.height] = [metadata.height, metadata.width];
+      assert(metadata.width === options.displayedSize.width && metadata.height === options.displayedSize.height,
+        "原图尺寸已变化，请核对最新原图后重新框选");
+    }
     // Animated GIF / WebP multi-frame handling (change-aware contact sheet overview by default, or single/batch frame extraction).
     if (!bmpTranscoded && (metadata.format === "gif" || metadata.format === "webp")) {
       const animated = await inspectAnimatedImage(source);
@@ -3979,7 +3999,9 @@ export class Tools {
       const height = Math.min(crop.height, imgH - top);
       const cropResize = fitImageDimensions(width, height, DIRECT_IMAGE_PIXELS, DIRECT_IMAGE_MAX_EDGE);
       const runCrop = async (failOn: "truncated" | "none") => {
-        let pipeline = sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true, failOn }).extract({ left, top, width, height });
+        let pipeline = sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true, failOn });
+        if (options?.displayedSize) pipeline = pipeline.autoOrient();
+        pipeline = pipeline.extract({ left, top, width, height });
         if (cropResize) {
           pipeline = pipeline.resize({
             width: cropResize.width,

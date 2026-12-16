@@ -43,6 +43,17 @@ import { ref } from "vue";
 import ChatMessage from "@chat";
 import StepOutput from "@step";
 import TaskDetail from "@detail";
+const canvas = document.createElement('canvas');
+canvas.width = 800;
+canvas.height = 400;
+const url = canvas.toDataURL();
+const illustrated = ref({ id: 'illustrated', status: 'done', text: '原型', result: '![图表](' + url + ')',
+  deliverableFiles: [{ name: '原型图.png', url, mime: 'image/png' }] });
+function saveRegions(action, review) {
+  window.regions = JSON.parse(JSON.stringify(review.notes));
+  illustrated.value.artifactReviews = [{ target: -1, notes: window.regions, version: 1 }];
+  return { ok: true };
+}
 const reviewed = { id: 'r', status: 'done', text: '评审', result: '重复**内容**，重复**内容**', stepOutputs: [{ step: 1, label: '草稿', text: '初稿' }] };
 function annotate(action, review) {
   window.annotation = { action, review };
@@ -92,6 +103,7 @@ async function api(path) {
   <div id="group"><ChatMessage :message="message('group')" :task-status="{ group: 'running' }" @task="clicked.push('group:' + $event)" /></div>
   <div id="deleted"><ChatMessage :message="message('deleted')" :task-status="{ deleted: 'deleted' }" /></div>
   <div id="legacy"><ChatMessage :message="legacy" /></div>
+  <div id="illustrated"><TaskDetail :task="illustrated" :act="saveRegions" employee-id="worker" /></div>
   <div id="review"><TaskDetail :task="reviewed" :act="annotate" employee-id="worker" @quote-task="clicked.push($event.intent)" @select-task="clicked.push($event)" /></div>
   <div id="receipt"><ChatMessage :message="receipt" employee-id="worker" :report-api="reportApi" @task="clicked.push($event)" /></div>
   <div id="guest"><ChatMessage :message="receipt" group-id="fixture" employee-id="worker" :report-api="reportApi" /></div>
@@ -139,6 +151,55 @@ const before = {
   groupOldBody: !!q('#groupnav [data-message-seq="2"]')?.textContent.includes(marker),
   groupLegacyBody: !!q('#groupnav [data-message-seq="3"]')?.textContent.includes(marker)
 };
+// Go through the actual preview, then simulate both directions on the measured image.
+const picture = (selector) => q("#illustrated " + selector);
+async function waitImage() {
+  for (let i = 0; i < 100 && !picture(".sheet")?.style.width; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  if (!picture(".sheet")?.style.width) throw Error("图片编辑器未正确加载");
+}
+picture(".delivery-body img").click();
+q(".vega-lightbox-annotate").click();
+await waitImage();
+const sheet = picture(".sheet");
+// Synthetic pointer events have no native capture handle.
+sheet.setPointerCapture = () => {};
+const draw = async (start, end, type) => {
+  const box = sheet.getBoundingClientRect();
+  for (const [name, fraction] of [["pointerdown", start], ["pointermove", end], ["pointerup", end]]) {
+    sheet.dispatchEvent(new PointerEvent(name, { bubbles: true, pointerId: 7, pointerType: type, isPrimary: true,
+      clientX: box.left + box.width * fraction, clientY: box.top + box.height * fraction }));
+  }
+  await nextTick();
+  const field = picture(".new-note textarea");
+  if (!field || !picture(".sketch")) throw Error("图片未能框选");
+  field.value = "修改此处 " + type;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  await nextTick();
+  picture(".new-note .primary").click();
+  await nextTick();
+};
+await draw(.75, .25, "mouse");
+await draw(.1, .2, "touch");
+picture(".review-actions button:not(.primary)").click();
+await nextTick(); await nextTick();
+const region = window.regions[0].region;
+if (window.regions.length !== 2 || region.x !== 200 || region.y !== 100 || region.width !== 400 ||
+  region.height !== 200 || window.regions[1].region.width !== 80 || region.imageWidth !== 800) throw Error("原图坐标错误");
+picture(".result-export .annotate").click();
+await nextTick();
+picture(".excerpt").click();
+await waitImage();
+if (document.querySelectorAll("#illustrated .region").length !== 2 || picture(".region.active").style.left !== "25%") throw Error("旧选区未恢复");
+picture("[aria-label=放大图片]").click();
+await nextTick();
+if (picture(".region.active").style.width !== "50%") throw Error("缩放后选区偏移");
+picture("[aria-label=关闭批注]").click();
+await nextTick();
+picture(".image-annotate").click();
+await waitImage();
+if (picture(".sheet img").alt !== "原型图.png" || picture(".region")) throw Error("附件和正文中的图片选区混用");
+picture("[aria-label=关闭批注]").click();
+await nextTick();
 q("#review .result-export .annotate").click();
 await nextTick();
 const para = q("#review .review-body p"), range = document.createRange();

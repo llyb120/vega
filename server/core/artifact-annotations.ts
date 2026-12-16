@@ -1,6 +1,6 @@
 import {
   annotationDocument, artifactLabel, DELIVERY, MAX_COMMENT, MAX_COMMENTS, MAX_QUOTE,
-  type ArtifactNote, type ArtifactReview,
+  type ArtifactNote, type ArtifactReview, type ImageRegion,
 } from "../../shared/artifact-annotations";
 import type { Store } from "./store";
 import type { Task } from "./employee";
@@ -8,6 +8,16 @@ import { assert, clip, type Obj } from "./util";
 
 export function isReportSave(input: Obj) {
   return input.action === "annotate" && input.review?.target === DELIVERY && input.review.mode === "save";
+}
+
+function validateRegion(region: ImageRegion, images: ReturnType<typeof annotationDocument>["images"]) {
+  assert(region && Number.isInteger(region.image) && region.image >= 0, "请选择产物中的图片");
+  const { image, key, imageWidth, imageHeight, x, y, width, height } = region;
+  assert(images[image] && images[image].key === key, "图片已变化，请重新打开原图框选");
+  assert([imageWidth, imageHeight, x, y, width, height].every(Number.isSafeInteger) &&
+    imageWidth <= 1_000_000 && imageHeight <= 1_000_000 && x >= 0 && y >= 0 &&
+    width > 0 && height > 0 && x + width <= imageWidth && y + height <= imageHeight, "图片选区无效或超出原图范围");
+  return { image, key, imageWidth, imageHeight, x, y, width, height };
 }
 
 /** Called in the same transaction as the supplement / follow-up. Never trust client-supplied prose as an original quote. */
@@ -24,11 +34,16 @@ export function saveArtifactReview(task: Task, input: Obj, employeeId: string) {
   // Retain a version when the last note is removed so stale editors cannot resurrect it.
   const canClear = input.mode === "save" && !!previous?.notes.length;
   assert(Array.isArray(notes) && (notes.length > 0 || canClear) && notes.length <= MAX_COMMENTS, `每份产物可添加 1–${MAX_COMMENTS} 条批注`);
-  const { plain, assets } = annotationDocument(task, target, employeeId);
+  const { plain, assets, images } = annotationDocument(task, target, employeeId);
   const clean: ArtifactNote[] = notes.map(note => {
     assert(typeof note?.comment === "string" && note.comment.trim() && note.comment.length <= MAX_COMMENT, "批注内容无效或过长");
     const { start, quote, asset } = note;
     const comment = note.comment.trim();
+    if (note.region !== undefined) {
+      assert(asset === undefined, "图片框选与整项批注不能混用");
+      const region = validateRegion(note.region, images);
+      return { start: 0, quote: images[region.image].label, comment, region };
+    }
     if (asset !== undefined) {
       assert(Number.isInteger(asset) && assets[asset]?.label && assets[asset].label === quote, "附件已变化，请重新选择");
       return { start: 0, quote, comment, asset };
@@ -52,6 +67,18 @@ export function annotationInstruction(task: Task, review: ArtifactReview, regene
     : "保留原产物，带批注继续后续工作。用到该产物前须重新查看原文及最新批注，按批注执行，不要单独重做。");
 }
 
+// Resolve the exact version again when a worker asks for pixels, after normal task access checks.
+export function resolveAnnotationRegion(task: Task, ref: string) {
+  assert(typeof ref === "string" && /^(-1|\d+):\d+:\d+$/.test(ref), "请使用批注中的图片选区编号");
+  const [target, version, index] = ref.split(":").map(Number);
+  const review = task.artifactReviews?.find(r => r.target === target && r.version === version);
+  const note = review?.notes[index - 1];
+  assert(note?.region, "图片批注已变化，请重新读取最新批注");
+  const { images } = annotationDocument(task, target, task.employeeId);
+  const region = validateRegion(note.region, images);
+  return { url: images[region.image].url, region };
+}
+
 /** Re-read from the versioned source, including passages outside the usual preview window. */
 export function annotationContext(task: Task, reviews = task.artifactReviews, limit = 5000): string {
   if (!reviews?.some(review => review.notes.length)) return "";
@@ -59,10 +86,21 @@ export function annotationContext(task: Task, reviews = task.artifactReviews, li
   const blocks: string[] = [];
   for (const review of reviews) {
     if (!review.notes.length) continue;
-    const { plain, assets } = annotationDocument(task, review.target, task.employeeId);
+    const { plain, assets, images } = annotationDocument(task, review.target, task.employeeId);
     const step = task.stepOutputs?.[review.target]?.step;
     const section = review.target === DELIVERY ? 'section="deliverable"' : `section="step_output", step=${step}`;
-    const passages = review.notes.map(({ start, quote, comment, asset }) => {
+    const passages = review.notes.map(({ start, quote, comment, asset, region }, index) => {
+      if (region) {
+        const { image, imageWidth, imageHeight, x, y, width, height } = region;
+        const source = images[image];
+        if (source?.key !== region.key) return { 图片: quote, 批注: comment, 提示: "原图已变化，不可沿用旧选区" };
+        const ref = `${review.target}:${review.version}:${index + 1}`;
+        const external = /^https?:/i.test(source.url);
+        return { 图片: quote, 图序号: image + 1, 原图像素: [imageWidth, imageHeight], 左上角起算的像素选区: { x, y, width, height },
+          批注: comment, ...(!source.url.startsWith("data:") ? { 地址: source.url } : {}),
+          复核: external ? "按权限查看外链原图，核对选区，无法查看要说明。" :
+            `使用前调用 employee_task_inspect(taskId="${task.id}", section="annotations", region="${ref}") 重读框内图像。` };
+      }
       if (asset !== undefined) return { 附件: quote, 地址: assets[asset]?.url, 批注: comment };
       const end = start + quote.length;
       const original = plain.slice(start, end);

@@ -157,6 +157,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           "查看板块：annotations（分页读取最新用户批注和对应原文，复用已批注产物前必须核对）、overview（默认，返回目标、完整/首段交付正文、验证证据、步骤产物目录、共享账本与阶段专家摘要）、deliverable（按 offset/limit 分段续读完整交付正文）、evidence（完整验证证据与大纲复核）、step_output（读指定 step 或全部步骤产物全文）、brief（读任务共享账本 task_brief 全文）、phases（列出全部阶段专家结论与改文件/校验/页面证据，传 phaseSession 读单阶段详情）、search（按 query 在交付物、步骤产物、共享账本、执行会话和阶段会话中全文检索）、transcript（按 positions 或 offset/limit 读执行会话消息原文）",
           { enum: ["overview", "annotations", "deliverable", "evidence", "step_output", "brief", "phases", "search", "transcript"] },
         ),
+        region: str("仅 section=annotations 可用。按图片批注给出的选区编号重读框内图像，过期时先重查批注。", { maxLength: 64 }),
         step: int("仅 section=step_output 时可选：指定步骤序号（从 1 开始）", { minimum: 1, maximum: 50 }),
         phaseSession: str("仅 section=phases 时可选：指定阶段会话 ID，读取该阶段完整结论或证据", { minLength: 1, maxLength: 200 }),
         phaseView: str("仅 section=phases 且传 phaseSession 时可选：result（默认，完整结论）或 evidence（改文件/校验/URL/截图证据）", { enum: ["result", "evidence"] }),
@@ -453,7 +454,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
 
     case "employee_status": return employee(defined({ action: "list", id: a.taskId, templateId: a.templateId, includeSilent: a.includeSilent, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
     case "employee_task_inspect":
-      return employee(defined({ action: "inspect", id: a.taskId, section: a.section, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit }), "task");
+      return employee(defined({ action: "inspect", id: a.taskId, section: a.section, region: a.region, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit }), "task");
     case "employee_task_create":
       if (ctx.recurringSpawn) throw new ArgumentError("由周期定时巡检派生的任务不能再继续派发新任务");
       if (ctx.recurringRun) {

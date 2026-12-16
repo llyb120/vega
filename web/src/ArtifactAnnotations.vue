@@ -2,12 +2,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { annotationDocument, artifactLabel, DELIVERY, MAX_COMMENT, MAX_COMMENTS, MAX_QUOTE } from "../../shared/artifact-annotations";
 import Icon from "./Icon.vue";
+import ImageRegionEditor from "./ImageRegionEditor.vue";
 
-const props = defineProps({ task: Object, targets: Array, employeeId: String, readonly: Boolean, act: Function });
+const props = defineProps({ task: Object, targets: Array, initialImage: Object, employeeId: String, readonly: Boolean, act: Function });
 const emit = defineEmits(["close", "submitted"]);
 const modal = ref(null), body = ref(null), input = ref(null), paper = ref(null);
 const target = ref(props.targets.at(-1));
+const imageIndex = ref(-1);
 const doc = computed(() => annotationDocument(props.task, target.value, props.employeeId));
+const image = computed(() => doc.value.images[imageIndex.value]);
 const saved = computed(() => props.task.artifactReviews?.find(item => item.target === target.value));
 const notes = ref([]), version = ref(0), draft = ref(null), comment = ref(""), nextTask = ref("");
 const busy = ref(false), error = ref(""), selected = ref(-1);
@@ -21,6 +24,7 @@ const canSave = computed(() => !busy.value && !comment.value.trim() && !nextTask
 const highlights = globalThis.CSS?.highlights;
 
 function load() {
+  imageIndex.value = -1;
   version.value = saved.value?.version || 0;
   notes.value = (saved.value?.notes || []).map(note => ({ ...note }));
   selected.value = -1;
@@ -32,12 +36,54 @@ function cancelDraft() {
   comment.value = "";
   error.value = "";
 }
+function showImage(index) {
+  if (busy.value || !doc.value.images[index]) return;
+  if (comment.value.trim()) { error.value = "请先添加或取消正在编辑的批注。"; return; }
+  window.getSelection()?.removeAllRanges();
+  cancelDraft();
+  imageIndex.value = index;
+}
+function openInitialImage(request) {
+  // One card may combine several versions. Resolve against the original, unmerged documents.
+  for (const item of [...props.targets].reverse()) {
+    const source = item === target.value ? doc.value : annotationDocument(props.task, item, props.employeeId);
+    const index = source.images.findIndex(img => img.url === request.url &&
+      (img.asset !== undefined) === !!request.file && (!request.label || img.label.trim().slice(0, 160) === request.label.trim().slice(0, 160)));
+    if (index !== -1) {
+      target.value = item;
+      showImage(index);
+      return;
+    }
+  }
+  error.value = "当前产物中未找到这张图片，请从原文重新选择。";
+}
+function openInline(event) {
+  const index = event.target.closest?.("img[data-review-image]")?.dataset.reviewImage;
+  if (index === undefined) return;
+  event.preventDefault();
+  showImage(Number(index));
+}
+function backToText() {
+  if (busy.value || comment.value.trim()) return;
+  cancelDraft();
+  imageIndex.value = -1;
+}
+function chooseRegion(region) {
+  if (props.readonly || busy.value || comment.value.trim()) return;
+  draft.value = { start: 0, quote: image.value.label, region };
+  error.value = "";
+  nextTick(() => input.value?.focus({ preventScroll: true }));
+}
+function jumpToNote(index) {
+  locate(index);
+  nextTick(() => modal.value?.querySelectorAll(".note")[index]?.scrollIntoView({ block: "center", inline: "nearest" }));
+}
 function close() {
   if (busy.value || (dirty.value && !confirm("放弃尚未提交的批注和任务说明？"))) return;
   emit("close");
 }
 function capture() {
-  if (props.readonly || busy.value || !body.value || comment.value.trim()) return;
+  if (image.value || props.readonly || busy.value || !body.value || comment.value.trim()) return;
   const selection = window.getSelection();
   if (!selection?.rangeCount || selection.isCollapsed) return;
   const range = selection.getRangeAt(0);
@@ -68,7 +114,7 @@ function add() {
   cancelDraft();
 }
 function anchor(note) {
-  if (note.asset !== undefined || !body.value) return;
+  if (note.region || note.asset !== undefined || !body.value) return;
   const walker = document.createTreeWalker(body.value, NodeFilter.SHOW_TEXT);
   const range = document.createRange(), end = note.start + note.quote.length;
   let offset = 0, node;
@@ -90,8 +136,22 @@ function paint() {
   highlights.set("vega-focus", new Highlight(...(active ? [active] : [])));
 }
 function locate(index) {
+  if (comment.value.trim() || busy.value) return;
   selected.value = index;
-  const note = notes.value[index], range = anchor(note);
+  const note = notes.value[index];
+  if (note.region) {
+    if (doc.value.images[note.region.image]?.key !== note.region.key) {
+      error.value = "原图已变化，无法定位旧选区。";
+      return;
+    }
+    showImage(note.region.image);
+    return;
+  }
+  backToText();
+  nextTick(() => locateText(note));
+}
+function locateText(note) {
+  const range = anchor(note);
   if (range) {
     paper.value.scrollTop += range.getBoundingClientRect().top - paper.value.getBoundingClientRect().top - paper.value.clientHeight / 3;
     if (!highlights) {
@@ -115,10 +175,11 @@ async function submit(mode) {
   } catch (e) { error.value = e.message || String(e); }
   finally { busy.value = false; }
 }
-watch(target, load, { immediate: true });
+watch(target, load, { immediate: true, flush: "sync" });
 watch([notes, draft, selected, doc], paint, { deep: true, flush: "post" });
 onMounted(() => {
   modal.value.showModal();
+  if (props.initialImage) openInitialImage(props.initialImage);
   paint();
   document.addEventListener("selectionchange", capture);
 });
@@ -130,7 +191,7 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <dialog ref="modal" class="annotation-dialog" aria-label="产物批注" @cancel.prevent="close" @keydown.esc.stop>
+  <dialog ref="modal" class="annotation-dialog" aria-label="产物批注" @cancel.prevent="image && !comment.trim() ? backToText() : close()" @keydown.esc.stop>
     <header>
       <Icon name="edit" :size="18" /><strong>产物批注</strong>
       <select v-if="targets.length > 1" v-model="target" aria-label="选择步骤产物" :disabled="dirty || busy">
@@ -140,21 +201,29 @@ onBeforeUnmount(() => {
       <button type="button" class="icon sm" aria-label="关闭批注" :disabled="busy" @click="close"><Icon name="close" :size="16" /></button>
     </header>
     <div class="review-grid">
-      <div ref="paper" class="paper">
+      <ImageRegionEditor v-if="image" :key="imageIndex" :image="image" :index="imageIndex"
+        :notes="notes" :selected="selected" :draft="draft" :readonly="readonly" :busy="busy" :locked="!!comment.trim()"
+        @select="chooseRegion" @locate="jumpToNote" @back="backToText" />
+      <div v-show="!image" ref="paper" class="paper">
         <div v-for="(asset, i) in doc.assets" :key="i" class="asset" :class="{ marked: draft?.asset === i || notes[selected]?.asset === i }">
+          <button v-if="doc.images.some(img => img.asset === i)" type="button" class="sm region-link" :disabled="busy || !!comment.trim()"
+            @click="showImage(doc.images.findIndex(img => img.asset === i))">
+            <img :src="asset.url" alt="" loading="lazy" referrerpolicy="no-referrer">{{ readonly ? "查看区域" : "框选批注" }}
+          </button>
           <a :href="asset.url" target="_blank" rel="noopener noreferrer">{{ asset.label }}</a>
           <button v-if="!readonly" type="button" class="sm" :disabled="busy || !!comment.trim()" @click="pickAsset(i)">批注此项</button>
         </div>
-        <div ref="body" class="markdown markdown-body review-body" v-html="doc.html"></div>
+        <div ref="body" class="markdown markdown-body review-body" v-html="doc.html"
+          @click="openInline" @keydown.enter="openInline" @keydown.space="openInline"></div>
       </div>
       <aside>
         <div class="note-head">批注 · {{ notes.length }}</div>
         <div v-if="!readonly" class="new-note">
           <div v-if="draft" class="selection">
-            <blockquote>{{ draft.quote }}</blockquote>
+            <blockquote>{{ draft.region ? "图片选区 · " : "" }}{{ draft.quote }}</blockquote>
             <button type="button" class="icon sm" aria-label="取消选区" :disabled="busy" @click="cancelDraft"><Icon name="close" :size="14" /></button>
           </div>
-          <p v-else>选中正文中的文字或选择附件，即可添加批注。</p>
+          <p v-else>{{ image ? "在图片上拖动框选，再写下修改意见。" : doc.images.length ? "选中文字、点击图片框选或选择附件添加批注。" : "选中正文中的文字或选择附件，即可添加批注。" }}</p>
           <textarea v-if="draft" ref="input" v-model="comment" rows="3" :maxlength="MAX_COMMENT" aria-label="批注内容" placeholder="写下修改意见…" :disabled="busy" @keydown.ctrl.enter.prevent="add" @keydown.meta.enter.prevent="add"></textarea>
           <button v-if="draft" type="button" class="sm primary" :disabled="busy || !comment.trim() || notes.length >= MAX_COMMENTS" @click="add">添加批注</button>
           <p v-if="notes.length >= MAX_COMMENTS">每份产物最多 {{ MAX_COMMENTS }} 条批注。</p>
@@ -162,7 +231,7 @@ onBeforeUnmount(() => {
         <div class="note-list">
           <div v-for="(note, i) in notes" :key="i" class="note" :class="{ marked: selected === i }">
             <div class="selection">
-              <button type="button" class="ghost sm excerpt" title="定位原文" @click="locate(i)">{{ i + 1 }} · {{ note.quote }}</button>
+              <button type="button" class="ghost sm excerpt" :title="note.region ? '定位图片选区' : '定位原文'" @click="locate(i)">{{ i + 1 }} · {{ note.region ? "图片选区 · " : "" }}{{ note.quote }}</button>
               <button v-if="!readonly" type="button" class="icon sm" aria-label="删除批注" :disabled="busy" @click="notes.splice(i, 1); selected = -1"><Icon name="trash" :size="14" /></button>
             </div>
             <p v-if="readonly">{{ note.comment }}</p>
@@ -171,6 +240,7 @@ onBeforeUnmount(() => {
         </div>
       </aside>
     </div>
+    <p v-if="readonly && error" class="err" role="alert">{{ error }}</p>
     <footer v-if="!readonly">
       <p v-if="error" class="err" role="alert">{{ error }}</p>
       <input v-if="done" v-model="nextTask" aria-label="补充要求或下一项任务" maxlength="4000"
@@ -206,6 +276,10 @@ header .source, header select { flex: 1; min-width: 0; color: var(--text-2); ove
 .review-body { line-height: 1.8; font-size: 15px; cursor: text; }
 .review-body :deep(*) { user-select: text; -webkit-user-select: text; }
 .asset { padding: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); margin-bottom: 8px; justify-content: space-between; }
+.review-body :deep(img[data-review-image]) { cursor: zoom-in; }
+.review-body :deep(img[data-review-image]:hover) { outline: 2px solid var(--accent); }
+.region-link img { width: 34px; height: 28px; object-fit: contain; }
+.asset a { min-width: 0; flex: 1; }
 aside { background: var(--surface-2); border-left: 1px solid var(--border); padding: 14px; }
 .note-head { font-size: 13px; font-weight: 600; }
 .note, .new-note { padding: 10px; background: var(--surface); border-radius: var(--r-md); border: 1px solid var(--border); margin-top: 10px; }
