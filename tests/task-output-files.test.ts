@@ -14,6 +14,7 @@ import { Tools, markdownHasInternalImages } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import { ATTACHMENT_BYTES } from "../server/core/attachments";
 import { Redactor } from "../server/core/util";
+import { DeliveryReview } from "../server/core/delivery-review";
 
 const owner = { id: "u1", role: "operator" } as any;
 const guest = { id: "u2", role: "operator" } as any;
@@ -134,11 +135,13 @@ test("云端隔离文件按租户文件系统读取", async (t) => {
   const f = await fixture(t), calls: string[] = [];
   await writeFile(join(f.cwd, "artifact.txt"), "cloud result");
   const fs = await import("node:fs/promises");
-  (f.tools as any).cloud = { fs: {
+  // Artifact reads use the resolved endpoint's filesystem, including for cloud tasks.
+  const endpoint = await f.tools.resolveEndpoint();
+  f.tools.resolveEndpoint = async () => ({ ...endpoint, cloud: { fs: {
     realpath: async (path: string) => { calls.push("realpath"); return fs.realpath(path); },
     stat: async (path: string) => { calls.push("stat"); return fs.stat(path); },
     readFile: async (path: string) => { calls.push("readFile"); return fs.readFile(path); },
-  } };
+  } } as any });
   await f.invoke({ step: 1, paths: [join(f.cwd, "artifact.txt")] });
   assert(calls.includes("realpath") && calls.includes("stat") && calls.includes("readFile"));
   const file = (await f.employee.findTask(f.job))!.stepOutputs[0].files[0];
@@ -281,4 +284,56 @@ test("含站内截图或任务截图文件名的 Markdown 报告禁止作为 fil
   assert.equal(ok.result.value.ok, true);
   assert.equal((await f.employee.findTask(f.job))!.stepOutputs.length, 1);
   assert.equal((await f.employee.findTask(f.job))!.stepOutputs[0].files[0].name, "plain.md");
+});
+
+test("new scheduler audits the collected attachment and retries only the judge within one task_complete", async t => {
+  const f = await fixture(t);
+  await f.employee.update(state => { f.employee.task(state, f.job).plan[1].status = "completed"; });
+  const path = join(f.cwd, "report.md");
+  const content = "# 交付报告\n" + "行内容\n".repeat(90) + "最后一行的关键结论";
+  const write = { id: "write-report", name: "write", arguments: { path, content } };
+  await f.store.append(f.session.id, { role: "assistant", model: "fixture/model", calls: [write] });
+  await writeFile(path, content);
+  await f.store.append(f.session.id, { role: "tool", name: "write", callId: write.id, text: "written" });
+  const paths = [path, ...["a.txt", "b.txt", "c.txt"].map(name => join(f.cwd, name))];
+  await Promise.all(paths.slice(1).map(filename => writeFile(filename, "appendix")));
+  const fs = await import("node:fs/promises");
+  const endpoint = await f.tools.resolveEndpoint();
+  let active = 0, peak = 0, reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const timer = setTimeout(release, 3000);
+  t.after(() => clearTimeout(timer));
+  const read = async (filename: string) => {
+    reads++;
+    peak = Math.max(peak, ++active);
+    if (peak === 3) release();
+    await gate;
+    const data = await fs.readFile(filename);
+    active--;
+    return data;
+  };
+  f.tools.resolveEndpoint = async () => ({ ...endpoint, cloud: {
+    fs: { realpath: fs.realpath, stat: fs.stat, readFile: read },
+  } as any });
+  const sent: string[] = [];
+  f.tools.deliveryReview = new DeliveryReview(f.store, f.session, new AbortController().signal, async input => {
+    sent.push(input);
+    if (sent.length === 1) throw new DOMException("timeout", "TimeoutError");
+    return JSON.stringify({ passed: true, basis: "receipts", refs: [JSON.parse(input).receipts[0].ref], missing: [] });
+  }, new Redactor());
+  const result = await f.tools.execute({ name: "task_complete", id: "submit", arguments: {
+    evidence: "报告已生成", summary: "交付报告", deliverableRefs: [], files: paths,
+  } }, {} as any);
+  assert.equal(result.value.ok, true, JSON.stringify(result.value));
+  assert.equal(peak, 3);
+  assert.equal(reads, paths.length);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1]);
+  const file = JSON.parse(sent[0]).proposal.files[0];
+  assert.equal(file.text, content);
+  assert.equal(file.reviewPath, undefined);
+  const task = (await f.employee.findTask(f.job))!;
+  assert.deepEqual(task.deliverableFiles.map((item: any) => item.name), ["report.md", "a.txt", "b.txt", "c.txt"]);
+  assert.equal((await f.store.readArchiveFile(task.deliverableFiles[0]))!.data.toString(), content);
 });

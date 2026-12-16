@@ -134,6 +134,8 @@ export function isSuccessfulObservation(m: Message, strict = false): boolean {
       ["error", "blocked", "failed", "not_executed", "needs_review", "queued", "paused_for_lock", "running",
        "waiting_client", "accepted", "queued_message", "interrupted", "interrupted_by_steer"].includes(parsed.status))) return false;
   if (m.name !== "bash" && m.name !== "bash_poll") return true;
+  // A successful pipe to head can hide the failing process and leave only this header.
+  if (strict && m.text?.trim() === "Traceback (most recent call last):") return false;
   const meta = parseBashToolMeta(m.text, parsed);
   return !meta.running && !meta.killed && (strict ? meta.exitCode === 0 : !meta.exitCode);
 }
