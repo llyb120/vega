@@ -71,7 +71,8 @@ blockquote{margin:0 0 8px;padding-left:12px;border-left:3px solid #c5cad8;color:
   .can-stack tr{grid-template-columns:minmax(0,1fr)}
   .can-stack tr td[data-label]::before{display:inline;margin-right:8px}
 }
-@media print{.report-source{display:inline;padding:0;background:none;font-size:0}.report-source::after{content:attr(href);font-size:11px}}
+/* Keep the inline-block box so Chromium preserves the clickable link in PDFs. */
+@media print{.report-source{padding:0;background:none;font-size:0}.report-source::after{content:attr(href);font-size:11px}}
 .request{margin:0 0 20px;padding:10px 14px;border-left:3px solid #c5cad8;background:#f6f7fb;border-radius:0 8px 8px 0;color:#3b4354}
 .request-label{font-size:12px;font-weight:600;color:#6b7385;margin-bottom:4px}
 .missing-image{display:block;margin:8px 0;padding:8px 10px;border:1px dashed #c5cad8;color:#8a4b00;background:#fff8ec}
