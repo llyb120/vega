@@ -52,6 +52,26 @@ pre{background:#1b1f2a;color:#e3e7f2;padding:10px 12px;margin:0;overflow:auto;bo
 .code-fold>summary{display:none}
 blockquote{margin:0 0 8px;padding-left:12px;border-left:3px solid #c5cad8;color:#4b5568}
 .markdown-table{overflow-x:auto;margin:8px 0 10px}
+.report-table table{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.report-source{display:inline-block;box-sizing:border-box;max-width:100%;padding:1px 6px;margin-block:2px;font-size:12px;border-radius:5px;background:#ebf1ff;text-decoration:none}
+.report-source::after{content:" ↗"}
+.report-source:hover{text-decoration:underline}
+@media screen{.report-table{container-type:inline-size}}
+@container (max-width:480px){
+  .can-stack table,.can-stack tbody{display:block}
+  .can-stack thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .can-stack tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:4px;border-bottom:1px solid #d0d5e0}
+  .can-stack td{border:0;padding:4px 6px}
+  .can-stack td[rowspan]{grid-column:1/-1;order:-1}
+  .can-stack td::before{content:attr(data-label);display:block;color:#4b5568;font-size:12px;font-weight:600}
+  .can-stack td[rowspan]::before{display:inline;margin-right:8px}
+}
+@container (315px < width <= 480px){.can-stack .series-continuation:not(:has(td:nth-child(3))) td::before{display:none}}
+@container (max-width:315px){
+  .can-stack tr{grid-template-columns:minmax(0,1fr)}
+  .can-stack tr td[data-label]::before{display:inline;margin-right:8px}
+}
+@media print{.report-source{display:inline;padding:0;background:none;font-size:0}.report-source::after{content:attr(href);font-size:11px}}
 .request{margin:0 0 20px;padding:10px 14px;border-left:3px solid #c5cad8;background:#f6f7fb;border-radius:0 8px 8px 0;color:#3b4354}
 .request-label{font-size:12px;font-weight:600;color:#6b7385;margin-bottom:4px}
 .missing-image{display:block;margin:8px 0;padding:8px 10px;border:1px dashed #c5cad8;color:#8a4b00;background:#fff8ec}
@@ -201,8 +221,8 @@ function inlineArchivedImages(html, images, origin) {
 }
 
 // Exports are static: collapsed code folds open (print would hide them) and archived images are inlined or absolute.
-function exportBody(markdown, images, base, archiveBase, relativeArchives = false) {
-  const html = renderMarkdown(markdown || "", { archiveBase }).html.replace(/<details class="code-fold">/g, '<details class="code-fold" open>');
+function exportBody(markdown, images, base, archiveBase, relativeArchives = false, report = false) {
+  const html = renderMarkdown(markdown || "", { archiveBase, report }).html.replace(/<details class="code-fold">/g, '<details class="code-fold" open>');
   if (images) return inlineArchivedImages(html, images, base);
   return relativeArchives ? html : absoluteBlobSrc(html, base);
 }
@@ -219,7 +239,7 @@ export function buildResultHtmlDocument({ title, request, markdown, origin, imag
     ? `<section class="request markdown-body"><div class="request-label">原始要求</div>${exportBody(request, images, base, archiveBase, Boolean(relativeArchives))}</section>`
     : "";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${heading}</title><style>${PRINT_CSS}</style></head>` +
-    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives))}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
+    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives), true)}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
 }
 
 export function submitHtmlPreviewForm(fields, { action = "/api/previews/html", target = "_blank" } = {}) {

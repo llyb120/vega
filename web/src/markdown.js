@@ -330,7 +330,18 @@ function isSafeLinkUrl(escapedUrl) {
   }
 }
 
-function replaceMarkdownLinks(escaped, fragments, protect) {
+// Only shorten unlabelled web addresses in reports. Keep authored labels, code
+// and the original URL (including query parameters) intact.
+function linkHtml(href, label, report) {
+  const attrs = `href="${href}" target="_blank" rel="noopener noreferrer"`;
+  if (report && href === label && href.length > 36 && /^https?:\/\//i.test(href)) {
+    const host = new URL(href.replace(/&amp;/g, "&")).host.replace(/^www\./i, "");
+    return `<a ${attrs} class="report-source" title="${href}">${escape(host)}</a>`;
+  }
+  return `<a ${attrs}>${label}</a>`;
+}
+
+function replaceMarkdownLinks(escaped, fragments, protect, report) {
   if (!escaped.includes("](")) return escaped;
   let out = "";
   let i = 0;
@@ -371,7 +382,7 @@ function replaceMarkdownLinks(escaped, fragments, protect) {
       continue;
     }
     const renderedLabel = formatEmphasis(label).replace(TOKEN, (_, idx) => fragments[idx].html);
-    out += protect(`<a href="${url}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`, label);
+    out += protect(linkHtml(url, renderedLabel, report), label, true);
     i = closeParen + 1;
   }
   return out;
@@ -407,10 +418,10 @@ function parseBareUrl(escapedCandidate) {
   }
 }
 
-export function renderInline(text) {
+export function renderInline(text, { report = false, cell = false } = {}) {
   const fragments = [];
-  const protect = (html, plain) => {
-    fragments.push({ html, plain });
+  const protect = (html, plain, link = false) => {
+    fragments.push({ html, plain, link });
     return MARK + (fragments.length - 1) + MARK;
   };
   let source = extractInlineCode(String(text).replace(/\u0000/g, ""), protect)
@@ -440,7 +451,7 @@ export function renderInline(text) {
     });
   }
   source = source.replace(/\\([\\*`[\]~])/g, (_, ch) => protect(escape(ch), ch));
-  const escaped = replaceMarkdownLinks(escape(source), fragments, protect)
+  let escaped = replaceMarkdownLinks(escape(source), fragments, protect, report)
     .replace(
       /(^|[^\w/@=&])(https?:\/\/(?:&amp;|[^\s<>&"'\u0000。，；！？、）】》”’])+)/gi,
       (match, prefix, candidate, offset, str) => {
@@ -449,9 +460,20 @@ export function renderInline(text) {
         if (str.slice(Math.max(0, urlStart - 2), urlStart) === "](" || afterChar === MARK) return match;
         const parsed = parseBareUrl(candidate);
         if (!parsed) return match;
-        return prefix + protect(`<a href="${parsed.href}" target="_blank" rel="noopener noreferrer">${parsed.href}</a>`, parsed.href) + parsed.suffix;
+        return prefix + protect(linkHtml(parsed.href, parsed.href, report), parsed.href, true) + parsed.suffix;
       },
     );
+  // Only plain breaks are allowed. Links and code are already protected.
+  if (report && cell) escaped = escaped.replace(/&lt;br\s*\/?&gt;/gi, "<br>");
+  // Separate a run of source notes only if each clause actually cites a link.
+  // At this point URLs and code are opaque tokens, so their semicolons stay put.
+  if (report && !cell && /[;；]/.test(escaped) && fragments.length > 1) {
+    const notes = escaped.split(/(?<=[;；])\s*/);
+    const citesLink = note => [...note.matchAll(TOKEN)].some(([, i]) => fragments[i].link);
+    if (notes.length > 1 && notes.every(citesLink)) {
+      escaped = notes.join("<br>");
+    }
+  }
   return formatEmphasis(escaped).replace(TOKEN, (_, i) => fragments[i].html);
 }
 
@@ -529,9 +551,10 @@ export function renderMarkdown(text, options = {}) {
   if (!str) return { html: "", codes: [] };
   const base = options.archiveBase || "";
   const debug = Boolean(options.debug);
+  const report = Boolean(options.report);
   const sig = typeof options.mentionSig === "string" ? options.mentionSig : mentionSignature(options.mentions);
   const useCache = !options.streaming && str.length <= MAX_MARKDOWN_CACHE_CHARS;
-  const cacheKey = useCache ? `${debug ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${str}` : "";
+  const cacheKey = useCache ? `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${str}` : "";
 
   if (useCache) {
     const hit = markdownCache.get(cacheKey);
@@ -547,7 +570,7 @@ export function renderMarkdown(text, options = {}) {
   archiveDebug = debug;
   let result;
   try {
-    result = renderBlocks(str);
+    result = renderBlocks(str, report);
   } finally {
     mentionPattern = undefined;
     mentionIds = undefined;
@@ -573,7 +596,39 @@ function indentWidth(leading) {
   return width;
 }
 
-function renderBlocks(text) {
+// A compressed row can contain several parallel series. Only expand plain
+// numeric lists of equal length. Never split prose, Markdown or URL parameters.
+const NUMERIC_ITEM = /^[<>=≤≥+~≈￥¥$€£−-]*\s*\d[\d\s.,，%％‰<>=≤≥+~≈/—–−-]*(?:[(（][\p{L}\d\s.,%％+/-]+[)）])?[⁰¹²³⁴⁵⁶⁷⁸⁹]*$/u;
+function reportSeries(cells) {
+  const series = cells.map(value => {
+    if (!/[;；]|<br\s*\/?>/i.test(value)) return null;
+    const items = value.split(/[;；]|<br\s*\/?>/i).map(item => item.trim());
+    return items.length <= 100 && items.every(item => NUMERIC_ITEM.test(item)) ? items : null;
+  });
+  const lists = series.filter(Boolean);
+  return lists.length >= 2 && lists.every(list => list.length === lists[0].length) ? series : null;
+}
+
+function renderTableRow(cells, attributes, report) {
+  const values = attributes.map((_, column) => cells[column] || "");
+  const series = report ? reportSeries(values) : null;
+  const count = series?.find(Boolean)?.length || 1;
+  const rows = [];
+  for (let i = 0; i < count; i++) {
+    const columns = values.map((value, column) => {
+      const items = series?.[column];
+      if (i && !items) return "";
+      const span = series && !items ? ` rowspan="${count}"` : "";
+      const body = renderInline(items ? items[i] : value, { report, cell: true });
+      return `<td${attributes[column]}${span}>${body}</td>`;
+    });
+    rows.push(`<tr${i ? ' class="series-continuation"' : ""}>${columns.join("")}</tr>`);
+  }
+  return rows.join("");
+}
+
+function renderBlocks(text, report) {
+  const inline = value => renderInline(value, { report });
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n"),
     html = [],
     codes = [];
@@ -582,12 +637,12 @@ function renderBlocks(text) {
     quote = [];
   const flushParagraphAndQuote = () => {
     if (paragraph.length) {
-      html.push(`<p>${paragraph.map(renderInline).join("<br>")}</p>`);
+      html.push(`<p>${paragraph.map(inline).join("<br>")}</p>`);
       paragraph = [];
     }
     if (quote.length) {
       html.push(
-        `<blockquote>${quote.map(renderInline).join("<br>")}</blockquote>`,
+        `<blockquote>${quote.map(inline).join("<br>")}</blockquote>`,
       );
       quote = [];
     }
@@ -628,7 +683,7 @@ function renderBlocks(text) {
     const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
     if (heading) {
       flush();
-      html.push(`<h${heading[1].length}>${renderInline(heading[2])}</h${heading[1].length}>`);
+      html.push(`<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`);
       continue;
     }
     if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
@@ -663,9 +718,9 @@ function renderBlocks(text) {
       const taskMatch = item.match(/^\[([ xX])\](?:\s+(.*)|$)/);
       if (taskMatch) {
         const checked = taskMatch[1].toLowerCase() === "x";
-        html.push(`<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? " checked" : ""}>${renderInline(taskMatch[2] || "")}`);
+        html.push(`<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? " checked" : ""}>${inline(taskMatch[2] || "")}`);
       } else {
-        html.push(`<li>${renderInline(item)}`);
+        html.push(`<li>${inline(item)}`);
       }
       listStack[listStack.length - 1].liOpen = true;
       continue;
@@ -674,7 +729,7 @@ function renderBlocks(text) {
     if (quoted) {
       if (paragraph.length || listStack.length) {
         if (paragraph.length) {
-          html.push(`<p>${paragraph.map(renderInline).join("<br>")}</p>`);
+          html.push(`<p>${paragraph.map(inline).join("<br>")}</p>`);
           paragraph = [];
         }
         closeListTo(0);
@@ -693,28 +748,32 @@ function renderBlocks(text) {
         if (cell.endsWith(":")) return cell.startsWith(":") ? "center" : "right";
         return cell.startsWith(":") ? "left" : "";
       });
-      const row = (cells, tag) => `<tr>${header.map((_, column) => {
-        const scope = tag === "th" ? ' scope="col"' : "",
-          style = align[column] ? ` style="text-align:${align[column]}"` : "";
-        return `<${tag}${scope}${style}>${renderInline(cells[column] || "")}</${tag}>`;
-      }).join("")}</tr>`;
+      // Only plain, short headings can act as labels in the narrow layout.
+      const stack = report && header.length >= 3 && header.length <= 6 &&
+        header.every(value => value.length && value.length <= 24 && !/[`*~\[\]<>]/.test(value));
+      const styles = align.map(value => value ? ` style="text-align:${value}"` : "");
+      const headings = header.map((value, column) =>
+        `<th scope="col"${styles[column]}>${renderInline(value, { report, cell: true })}</th>`);
+      const attributes = header.map((value, column) =>
+        styles[column] + (stack ? ` data-label="${escape(value)}"` : ""));
       const body = [];
       i++;
       while (i + 1 < lines.length) {
         if (/^\s{0,3}(?:```|#{1,6}\s|>|[-*+]\s|\d+[.)]\s)/.test(lines[i + 1])) break;
         const cells = tableRow(lines[i + 1]);
         if (!cells) break;
-        body.push(row(cells, "td"));
+        body.push(renderTableRow(cells, attributes, report));
         i++;
       }
-      html.push(`<div class="markdown-table" role="region" aria-label="表格" tabindex="0"><table><thead>${row(header, "th")}</thead><tbody>${body.join("")}</tbody></table></div>`);
+      const classes = "markdown-table" + (report ? " report-table" : "") + (stack ? " can-stack" : "");
+      html.push(`<div class="${classes}" role="region" aria-label="表格" tabindex="0"><table><thead><tr>${headings.join("")}</tr></thead><tbody>${body.join("")}</tbody></table></div>`);
       continue;
     }
     if (listStack.length) {
       const top = listStack[listStack.length - 1];
       const lineIndent = indentWidth(line.match(/^([ \t]*)/)[1]);
       if (top.liOpen && lineIndent > top.indent) {
-        html.push(`<br>${renderInline(line.trim())}`);
+        html.push(`<br>${inline(line.trim())}`);
         continue;
       }
       closeListTo(0);

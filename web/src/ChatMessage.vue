@@ -399,7 +399,7 @@ onBeforeUnmount(() => {
           <span v-if="message.preview?.url">网页预览</span>
         </div>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
-        <MessageText v-else-if="message.text" :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :streaming="message.streaming" :archive-base="archiveBase" />
+        <MessageText v-else-if="message.text" :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!message.delivery" :streaming="message.streaming" :archive-base="archiveBase" />
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />

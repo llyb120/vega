@@ -324,6 +324,50 @@ test("chat markdown renders pipe tables with aligned headers, inline formatting 
   assert.deepEqual(codes, []);
 });
 
+test("report tables align parallel values, share context cells and leave ordinary Markdown intact", () => {
+  const url = "https://www.example.test/catalog/rates?sku=1&view=all";
+  const md = [
+    "| 单位 | 数量 | 费率 | 来源 |", "| --- | --- | ---: | --- |",
+    `| 件 | 0≤1,000; 1,000≤2,000；>2,000 | 3.5%(B + 2%)；2%<br/>1%² | ${url} |`,
+    "| 箱 | 1 | 5% | [说明](https://example.test/) |",
+  ].join("\n");
+  const plain = renderMarkdown(md);
+  const { html } = renderMarkdown(md, { report: true });
+  assert.equal((html.match(/<tr\b/g) || []).length, 5);
+  assert.equal((html.match(/rowspan="3"/g) || []).length, 2);
+  assert.match(html, /<td data-label="数量">1,000≤2,000<\/td><td style="text-align:right" data-label="费率">2%<\/td>/);
+  assert.match(html, /&gt;2,000<\/td>.*>1%²<\/td>/);
+  assert.match(html, /href="https:\/\/www\.example\.test\/catalog\/rates\?sku=1&amp;view=all".*class="report-source" title="[^"]+">example.test<\/a>/);
+  assert.match(html, /<td data-label="单位">箱<\/td>/);
+  assert.doesNotMatch(plain.html, /report-source|rowspan|data-label/);
+  assert.equal(renderMarkdown(md), plain);
+});
+
+test("report layout keeps ambiguous lists, code and unsafe markup literal", () => {
+  for (const pair of ["1;2 | 3;4;5", "1；2 | 3;;4", "1；2 | 3(4;5)", "1；2 | 3项；4项", "`1;2` | 3;4", "1;2 | [3;4](https://example.test)"]) {
+    const { html } = renderMarkdown("项目 | A | B\n---|---|---\nX | " + pair, { report: true });
+    assert.equal((html.match(/<tr\b/g) || []).length, 2, pair);
+    assert.doesNotMatch(html, /rowspan/);
+  }
+  const html = renderMarkdown('项目 | A | B\n---|---|---\nX | 一<br />二<BR>三 | `<br>`<br onload="bad()">', { report: true }).html;
+  assert.match(html, /一<br>二<br>三/);
+  assert.match(html, /<code>&lt;br&gt;<\/code>&lt;br onload=&quot;bad\(\)&quot;&gt;/);
+  assert.doesNotMatch(html, /<br onload/);
+});
+
+test("report notes keep source targets, labels and punctuation and never link credentials", () => {
+  const raw = "https://docs.example.test/reports/2026/region;a?x=1&y=2";
+  const { html } = renderMarkdown(`区域一 ${raw} 12:30;区域二 [原始资料](${raw})；区域三 [${raw}](${raw})。`, { report: true });
+  assert.equal((html.match(/class="report-source"/g) || []).length, 2);
+  assert.equal((html.match(/<br>/g) || []).length, 2);
+  assert.equal((html.match(/region;a\?x=1&amp;y=2/g) || []).length, 5);
+  assert.match(html, /原始资料<\/a>；<br>区域三/);
+  assert.match(html, /docs\.example\.test<\/a>。/);
+  const { html: unchanged } = renderMarkdown(`\`${raw}\`；https://user:pass@example.test/report/very-long-name [bad](javascript:alert(1))`, { report: true });
+  assert.doesNotMatch(unchanged, /<a |<br>/);
+  assert.match(unchanged, /<code>https:\/\/docs\.example\.test/);
+});
+
 test("tables accept optional outer pipes, escaped pipes and short or excess rows without losing following text", () => {
   const { html } = renderMarkdown("名称 | 内容\n--- | ---\nA\\|B | `x\\|y`\nshort |\nC | first | extra\n\n结束");
   assert.match(html, /<td>A\|B<\/td><td><code>x\|y<\/code><\/td>/);

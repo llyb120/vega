@@ -73,7 +73,7 @@ async function runPreview() {
     <strong class="step-output-title">{{ output.label }}</strong>
     <details v-if="output.text" class="step-output-content" :open="initiallyOpen" @toggle="contentOpen = $event.target.open">
       <summary>查看内容</summary>
-      <MessageText v-if="contentOpen" :annotate-image="annotateImage" :text="output.text" :archive-base="archiveBase" />
+      <MessageText v-if="contentOpen" :annotate-image="annotateImage" :text="output.text" report :archive-base="archiveBase" />
     </details>
     <PreviewCard v-if="output.preview" :preview="output.preview" />
     <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" :annotate-image="annotateImage" /></div>

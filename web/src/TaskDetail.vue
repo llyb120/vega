@@ -865,7 +865,7 @@ async function runScheduleAction(action) {
       </div>
       <p v-if="exportError" class="export-error" role="alert">{{ exportError }}</p>
       <div class="result-box" :class="{ failed: task.status === 'failed' }">
-        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+        <MessageText v-if="delivery.lead" class="delivery-lead" :text="delivery.lead" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
         <div v-if="delivery.partial" class="delivery-caveats">
           <strong><Icon name="alert" :size="14" />未覆盖或待验证</strong>
           <ul v-if="delivery.caveats.length">
@@ -880,14 +880,14 @@ async function runScheduleAction(action) {
             <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
           </div>
         </div>
-        <MessageText v-if="parsedResult.mainContent" class="delivery-body" :text="parsedResult.mainContent" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+        <MessageText v-if="parsedResult.mainContent" class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
         <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
           <summary class="result-evidence-summary">
             <span class="result-evidence-label">验证证据</span>
             <span v-if="parsedResult.evidenceCount > 1" class="result-evidence-count">{{ parsedResult.evidenceCount }} 项</span>
           </summary>
           <div class="result-evidence-body">
-            <MessageText :text="parsedResult.evidenceContent" :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+            <MessageText :text="parsedResult.evidenceContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
           </div>
         </details>
       </div>
