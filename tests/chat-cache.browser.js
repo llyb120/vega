@@ -12,6 +12,11 @@ export async function runChatCacheChecks() {
     await a.put("chat-a", rows, true);
     await b.put("chat-b", [rows[0]], true);
     await foreign.put("private-chat", [{ ...rows[0], text: "other account" }], true);
+    const capped = createChatCache(user, "capped", { maxMessages: 3 });
+    await capped.put("chat-capped", rows.slice(0, 5), true);
+    check((await capped.read()).messages.map(m => m.seq).join() === "3,4,5", "initial page retains the newest N rows"); checks++;
+    await capped.put("chat-capped", [rows[5]]);
+    check((await capped.read()).messages.map(m => m.seq).join() === "4,5,6", "incremental write trims only the oldest rows"); checks++;
     const latest = await a.read(undefined, 60);
     check(latest?.session === "chat-a" && latest.messages[0].seq === 41 && latest.messages.length === 60, "latest page round trip"); checks++;
     const older = await a.read(41, 60);

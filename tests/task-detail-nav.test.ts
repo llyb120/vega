@@ -115,6 +115,7 @@ function mountWorkPanelNav(initial: { overlay?: boolean; tasks?: any[] } = {}) {
     initialTaskView,
     filter,
     toggledChains,
+    details: { cancel() {} },
     selected,
     searchOpen: ref(false),
     document: {

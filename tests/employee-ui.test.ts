@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { ref, reactive, computed, watch, nextTick } from "vue";
+import { mergeChatSnapshot } from "../web/src/unread.js";
 import { formatRoute } from "../web/src/router.js";
 const source = readFileSync("web/src/App.vue", "utf8");
 const between = (start: string, end: string) => source.slice(source.indexOf(start), source.indexOf(end));
@@ -10,6 +11,7 @@ const between = (start: string, end: string) => source.slice(source.indexOf(star
 function employeeWorkspace(requested = "", list = [{ id: "ea", activeTasks: 0 }, { id: "eb", activeTasks: 0 }]) {
   const calls: string[] = [], notices: string[] = [];
   const context: any = {
+    mergeChatSnapshot,
     user: ref({ id: "alice" }), selectedEmployee: ref(requested), employees: ref([]), activeTaskCount: ref(0), employee: ref({}),
     employeeSessionVersion: ref(0), pruneChatCache: async () => {},
     employeeSession: ref(""), employeeEvent: ref(null), employeeTab: ref("chat"), employeeExecutionOpen: ref(false),

@@ -196,3 +196,43 @@ test("a slow page sheds token streams first and is reset when its buffer keeps g
   assert.equal(page.sent.at(-1).code, 4408);
   assert.equal(f.hub.sessions.size, 0);
 });
+
+test("only a focused, currently authorized channel gets small live chat rows and replay stays metadata-only", async (t) => {
+  const f = fixture();
+  t.after(() => f.hub.closeAll());
+  const active = await f.open({ query: "&chat=g:g1" });
+  const other = await f.open({ query: "&chat=g:g2" });
+  const row = { seq: 8, at: Date.now(), text: "plain reply", role: "assistant", signature: "hidden", thinking: "hidden", model: "hidden" };
+  const data = { groupId: "g1", messageSeq: 8, unreadDelta: 1, chatSession: "group-session", row };
+  emit(f, { type: "group_changed", targetUser: "admin", data });
+  await settle();
+  assert.deepEqual(active.sent.at(-1).chatRow, { seq: 8, role: "assistant", at: row.at, text: row.text });
+  assert.equal(other.sent.at(-1).chatRow, undefined);
+  assert.deepEqual(other.sent.at(-1).data, { groupId: "g1", messageSeq: 8, unreadDelta: 1 });
+  assert(!JSON.stringify(f.hub.log).includes("plain reply"));
+  const replay = await f.open({ query: "&chat=g:g1&since=" + f.hub.epoch + ":0" });
+  await settle();
+  assert(replay.sent.some((e) => e.type === "group_changed"));
+  assert(!replay.sent.some((e) => e.chatRow));
+  f.hub.allow = (_, event) => event.type !== "subscribe";
+  emit(f, { type: "group_changed", targetUser: "admin", data });
+  await settle();
+  assert.equal(active.sent.at(-1).chatRow, undefined, "revocation wins even when the metadata event has a targetUser");
+});
+
+test("chat changes follow in-place subscription updates without enabling token streams", async (t) => {
+  const f = fixture();
+  t.after(() => f.hub.closeAll());
+  const page = await f.open({ query: "&chat=s:old" });
+  const principal = f.hub.sessions.get(page.channel.id)!.principal;
+  await f.hub.subscribeByChannel(page.channel.id, principal, [], "none", "s:dm");
+  const data = { role: "assistant", seq: 3, at: Date.now(), text: "hello" };
+  for (const session of ["old", "dm"]) emit(f, { type: "message_end", session, data });
+  for (const extra of [{ tasks: [{ id: "t" }] }, { files: [{}] }, { calls: [{}] }, { text: "大".repeat(3000) }]) {
+    emit(f, { type: "message_end", session: "dm", data: { ...data, ...extra } });
+  }
+  await settle();
+  assert.deepEqual(page.sent.filter(e => e.chatRow).map(e => e.session), ["dm"]);
+  assert.equal(page.sent.filter(e => e.type === "message_end").length, 6);
+  assert.equal(f.hub.sessions.get(page.channel.id)!.subscribed.size, 0);
+});

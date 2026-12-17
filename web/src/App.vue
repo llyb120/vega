@@ -34,7 +34,7 @@ import { clearAllOutboxes, useOutbox } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { hasActionModifier, isImeEvent } from "./mention.js";
-import { useUnread } from "./unread.js";
+import { mergeChatSnapshot, useUnread } from "./unread.js";
 import { ADMIN_PAGES, EMPLOYEE_TABS, parseRoute, formatRoute } from "./router.js";
 
 const SettingsView = defineVaporAsyncComponent(() => import("./SettingsView.vue"));
@@ -364,6 +364,7 @@ const employee = ref({
   ),
   selectedGroupTask = ref(null),
   groupRevision = ref(0),
+  groupMessageEvent = shallowRef(null),
   townEvent = shallowRef(null),
   drawerEmployeeEvent = shallowRef(null),
   townSubscribedGroup = ref("none"),
@@ -377,6 +378,7 @@ const employee = ref({
   employeeSession = ref(""),
   employeeSessionVersion = ref(0),
   employeeChatVersion = ref(0),
+  employeeChatEpoch = ref(0),
   employeeScheduleVersion = ref(0),
   employeeFinishedLimit = ref(50),
   employeeIncludeAllTasks = ref(false),
@@ -743,8 +745,13 @@ async function httpApi(path, method = "GET", data, options) {
   let response, result, timer;
   let timedOut = false;
   const callerSignal = options?.signal;
+  const chatRead = normalizedMethod === "GET" && /\/(?:chat|messages)\?after=/.test(path);
+  const priority = options?.priority ?? (chatRead || isChatSend(path, normalizedMethod, data) || isControlOrCancel(path, normalizedMethod)
+    ? "high" : /\/town\/(?:snapshot|viewport)|\/debug\/sessions|\?before=|\/read$/.test(path) ? "low" : "auto");
   const timeout = options?.timeout ?? (
-    path === "/events" ? 45000
+    chatRead ? 18000
+      : path.endsWith("/read") ? 15000
+      : path === "/events" ? 45000
       : path === "/employee/activity" ? 20000
       : isControlOrCancel(path, normalizedMethod) ? 60000
       : (normalizedMethod === "GET" || isChatSend(path, normalizedMethod, data)) ? 90000
@@ -763,7 +770,7 @@ async function httpApi(path, method = "GET", data, options) {
     }
     if (controller && timeout) timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
     response = await fetch(`/api${path}`, {
-      method: normalizedMethod,
+      method: normalizedMethod, priority,
       credentials: "same-origin",
       signal: controller?.signal,
       headers: {
@@ -808,8 +815,13 @@ watch(inspectedSession, () => { inspectedModel.value = ""; }, { flush: "sync" })
 // Token streams and per-tool detail are pushed only for the conversations on screen.
 // EmployeeChat renders persisted messages (not raw STREAM deltas), so exclude employee.chatSession.
 const subscribedSessions = computed(() => [...new Set([current.value?.id, inspectedSession.value].filter(Boolean))]);
+const focusedChat = computed(() => {
+  if (view.value === "group" && selectedGroup.value && !selectedGroupTask.value?.session) return "g:" + selectedGroup.value;
+  if (view.value === "employee" && !employeeSession.value && employee.value?.chatSession) return "s:" + employee.value.chatSession;
+  return "";
+});
 let subscribedKey = "";
-let subscribeSeq = 0;
+let subscribeSeq = 0, subscribingGeneration = -1;
 // All API calls are plain HTTP; the SSE stream only pushes events.
 function api(path, method = "GET", data, options) {
   return httpApi(path, method, data, options);
@@ -831,14 +843,14 @@ function reconnectEvents(generation) {
 function currentSubscriptionKey() {
   const s = subscribedSessions.value.join(",");
   const town = typeof townSubscribedGroup !== "undefined" ? (townSubscribedGroup.value || "none") : "";
-  return town ? `${s}|t:${town}` : s;
+  return [s, town, focusedChat.value].join("|");
 }
 function syncEventSubscriptions() {
   if (!eventsReady || !eventsSocket || closed || !authenticated.value) return;
   const ids = subscribedSessions.value;
   const town = typeof townSubscribedGroup !== "undefined" ? (townSubscribedGroup.value || "none") : "";
   const key = currentSubscriptionKey();
-  if (key === subscribedKey) return;
+  if (key === subscribedKey || subscribingGeneration === eventGeneration) return;
   const generation = eventGeneration;
   const channel = eventsSocket.channel;
   if (!channel) {
@@ -846,20 +858,24 @@ function syncEventSubscriptions() {
     return;
   }
   const seq = ++subscribeSeq;
+  subscribingGeneration = generation;
   subscribedKey = key;
-  void httpApi("/events/subscribe", "POST", town ? { channel, sessions: ids, town } : { channel, sessions: ids }, { timeout: 30000 })
+  void httpApi("/events/subscribe", "POST", { channel, sessions: ids, town: town || undefined, chat: focusedChat.value }, { timeout: 30000 })
     .then(() => {
-      if (generation === eventGeneration && eventsReady && currentSubscriptionKey() !== subscribedKey) {
+      if (generation !== eventGeneration) return;
+      subscribingGeneration = -1;
+      if (eventsReady && currentSubscriptionKey() !== subscribedKey) {
         syncEventSubscriptions();
       }
     })
     .catch((e) => {
       if (generation !== eventGeneration || seq !== subscribeSeq || closed || !authenticated.value) return;
+      subscribingGeneration = -1;
       if (e?.status === 401) {
         resetLogin();
         return;
       }
-      if (e?.status === 403) return;
+      if (e?.status === 403) return syncEventSubscriptions();
       // 404 (channel closed) or transient error: fall back to full reconnect with since cursor.
       subscribedKey = "";
       connectEvents();
@@ -882,6 +898,7 @@ function connectEvents() {
       if (subscribedSessions.value.length) url.searchParams.set("sessions", subscribedSessions.value.join(","));
       const town = typeof townSubscribedGroup !== "undefined" ? (townSubscribedGroup.value || "none") : "";
       if (town) url.searchParams.set("town", town);
+      if (focusedChat.value) url.searchParams.set("chat", focusedChat.value);
       openEventSocket(url, generation);
     })
     .catch((e) => {
@@ -921,31 +938,36 @@ function openEventSocket(url, generation) {
     }
     lastEventAt = Date.now();
     watchSilence(ws, generation);
-    if (typeof value.epoch === "string" && Number.isSafeInteger(value.seq)) eventCursor = value.epoch + ":" + value.seq;
-    else if (Number.isSafeInteger(value.seq) && eventCursor) eventCursor = eventCursor.split(":")[0] + ":" + value.seq;
+    if (Number.isSafeInteger(value.seq)) {
+      const [epoch, seq] = eventCursor.split(":");
+      const next = typeof value.epoch === "string" ? value.epoch : epoch;
+      if (next && (next !== epoch || value.seq > Number(seq))) eventCursor = next + ":" + value.seq;
+    }
     if (value.type === "ready") {
       const reconnect = eventsWasConnected;
       eventsReady = true;
       eventsWasConnected = true;
       readyAt = Date.now();
       const readyTown = url.searchParams.get("town") || "";
-      subscribedKey = readyTown ? `${url.searchParams.get("sessions") || ""}|t:${readyTown}` : (url.searchParams.get("sessions") || "");
+      subscribedKey = [url.searchParams.get("sessions") || "", readyTown, url.searchParams.get("chat") || ""].join("|");
       // 订阅会话或小镇通道变了就原地 POST /api/events/subscribe 更新（0 重连切换；404/失败回退重连）。
       if (currentSubscriptionKey() !== subscribedKey) {
         syncEventSubscriptions();
       }
       // Missed events were replayed in order; only a page outside the replay window reloads its state.
-      if (reconnect && !value.replayed)
+      if ((reconnect || url.searchParams.has("since")) && !value.replayed)
         void (async () => {
           inspectedModel.value = "";
-          await bootstrap();
-          if (generation !== eventGeneration) return;
-          if (current.value) await refreshCurrent();
-          if (view.value === "employee" && !employeeSession.value) await loadEmployee(true);
-          else await refreshEmployeeList();
+          if (view.value === "group" && selectedGroup.value) groupRevision.value++;
+          const recovery = [
+            bootstrap(),
+            current.value && view.value === "chat" ? refreshCurrent() : null,
+            view.value === "employee" && !employeeSession.value ? loadEmployee(true) : refreshEmployeeList(),
+          ];
           employeeSessionVersion.value++;
           if (typeof employeeChatVersion !== "undefined") employeeChatVersion.value++;
           if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
+          await Promise.all(recovery);
         })().catch((e) => {
           if (generation !== eventGeneration) return;
           if (e.network) ws.close();
@@ -985,6 +1007,7 @@ function openEventSocket(url, generation) {
     reconnectEvents(generation);
   };
 }
+watch(focusedChat, syncEventSubscriptions);
 watch(subscribedSessions, (ids, previous) => {
   if (ids.join(",") === previous?.join(",")) return;
   if (eventsReady) syncEventSubscriptions();
@@ -1036,28 +1059,48 @@ function applyBootstrapData(b) {
   if (!project.value || (b.cloudIsolated && project.value !== b.cwd && !project.value.startsWith(b.cwd + "/"))) project.value = b.cwd;
 }
 function applyGroupsData(list) {
-  groups.value = (list || []).map((row) => shallowReactive({ ...row }));
+  const previous = new Map(groups.value.map(g => [g.id, g]));
+  groups.value = (list || []).map(row => shallowReactive({ ...mergeChatSnapshot(previous.get(row.id), row) }));
 }
+let groupListTimer;
+function scheduleGroupList() {
+  if (groupListTimer) return;
+  groupListTimer = setTimeout(() => {
+    groupListTimer = undefined;
+    if (authenticated.value) background(loadGroupsSoon());
+  }, 750);
+}
+function cancelGroupList() {
+  clearTimeout(groupListTimer);
+  groupListTimer = undefined;
+}
+onBeforeUnmount(cancelGroupList);
 function applyEmployeesData(list) {
   const rows = list || [];
   if (user.value?.id) void pruneChatCache(user.value.id, rows.map((entry) => entry.id));
-  employees.value = rows.map((row) => shallowReactive({ ...row }));
+  employees.value = mergeEmployeeList(rows).map((row) => shallowReactive({ ...row }));
   activeTaskCount.value = rows.reduce((count, item) => count + (item.activeTasks || 0), 0);
 }
 async function refreshEmployeeList() {
   if (!user.value) return;
   const owner = user.value.id;
-  const list = await api("/employees");
+  const list = await api("/employees", "GET", undefined, { priority: "low" });
   if (user.value?.id !== owner) return;
   applyEmployeesData(list);
 }
 async function bootstrap() {
+  const owner = user.value?.id;
   const [b] = await Promise.all([api("/bootstrap"), loadGroups()]);
+  if (!owner || user.value?.id !== owner) return;
   applyBootstrapData(b);
   return b;
 }
 async function loadGroups() {
-  try { applyGroupsData(await api("/groups")); } catch (e) { if (!e.network && !e.aborted) error.value = e.message; }
+  const owner = user.value?.id;
+  try {
+    const list = await api("/groups", "GET", undefined, { priority: "low" });
+    if (owner && user.value?.id === owner) applyGroupsData(list);
+  } catch (e) { if (!e.network && !e.aborted) error.value = e.message; }
 }
 function setTownSubscribe(groupId) {
   townSubscribedGroup.value = groupId && view.value === "group" ? String(groupId) : "none";
@@ -1089,6 +1132,7 @@ async function groupClosed() {
 }
 async function enter(result) {
   user.value = result.user;
+  if (result.eventCursor) eventCursor = result.eventCursor;
   setupRequired.value = false;
   csrfToken.value = result.csrfToken;
   setUploadCsrf(result.csrfToken);
@@ -1291,6 +1335,9 @@ function resetLogin() {
   drawerEmployeeEvent.value = null;
   townSubscribedGroup.value = "none";
   employeeEvent.value = null;
+  groupMessageEvent.value = null;
+  cancelGroupList();
+  unread.clear();
   employeeComposers.value = {};
   employeeError.value = "";
   if (typeof revokeChatPreviews === "function") {
@@ -1310,10 +1357,16 @@ async function logout() {
 onMounted(() => {
   window.addEventListener("popstate", routeChanged);
   void checkAuth();
+  // Overlap route code download with authentication. Never prefetch account data here.
+  const landing = parseRoute(window.location.href);
+  if (landing.view === "group") void import("./GroupChat.vue").catch(() => {});
+  else if (landing.view === "workspace") void import("./WorkspaceFilesView.vue").catch(() => {});
+  else if (landing.view === "debug") void import("./DebugSessions.vue").catch(() => {});
+  else if (landing.session && landing.view === "employee") void import("./EmployeeSessionView.vue").catch(() => {});
 });
 async function checkAuth(delay = 1000) {
   try {
-    const result = await api("/auth/me?bootstrap=1");
+    const result = await api("/auth/me?bootstrap=1&compact=1");
     setupRequired.value = result.setupRequired;
     if (result.user) await attempt(() => enter(result));
     authChecking.value = false;
@@ -1683,7 +1736,7 @@ function handleEvent(event) {
   if (event.session && event.session === employee.value.chatSession) {
     employeeEvent.value = event;
     // Belt-and-suspenders: bump only the private-chat revision so EmployeeSchedule/EmployeeSessionView don't thrash.
-    if (["user", "steer"].includes(event.type)) {
+    if (!event.chatRow && ["user", "steer"].includes(event.type)) {
       if (typeof employeeChatVersion !== "undefined") employeeChatVersion.value++;
       else employeeSessionVersion.value++;
     }
@@ -1694,6 +1747,26 @@ function handleEvent(event) {
   if (event.type === "group_changed") {
     const targetGroup = event.data?.groupId;
     const viewingTarget = view.value === "group" && !!selectedGroup.value && (!targetGroup || targetGroup === selectedGroup.value);
+    // A persisted row does not invalidate all work panels or the group directory.
+    if (targetGroup && Number.isSafeInteger(event.data?.messageSeq)) {
+      const g = groups.value.find((g) => g.id === targetGroup);
+      const seq = event.data.messageSeq;
+      if (viewingTarget) groupMessageEvent.value = event;
+      if (g && seq <= g.lastSeq) return;
+      if (g && g.lastSeq + 1 === seq && event.chatRow?.seq === seq) {
+        g.lastSeq = seq;
+        g.lastAt = event.chatRow.at;
+        g.lastText = event.chatRow.text.slice(0, 60);
+        if (event.data.unreadDelta && !(g.readSeq >= seq)) g.unread = Math.min(100, (g.unread || 0) + 1);
+        return;
+      }
+      if (g && g.lastSeq + 1 === seq) {
+        g.lastSeq = seq;
+        if (event.data.unreadDelta && !(g.readSeq >= seq)) g.unread = Math.min(100, (g.unread || 0) + 1);
+      }
+      scheduleGroupList();
+      return;
+    }
     // Fire groupRevision concurrently with loadGroupsSoon so GroupChat doesn't wait a full RTT for the sidebar list.
     if (viewingTarget) groupRevision.value++;
     background(loadGroupsSoon().then(() => {
@@ -1768,8 +1841,10 @@ function handleEvent(event) {
     if (event.data?.reset) {
       const resetEntry = employees.value.find((e) => e.id === event.data.employeeId);
       if (resetEntry?.chatSession) unread.resetSession(resetEntry.chatSession);
+      if (employee.value?.id === event.data.employeeId) employee.value.chatSession = "";
       void clearChatCache(user.value?.id, event.data.employeeId);
       if (event.data.employeeId === selectedEmployee.value) {
+        employeeChatEpoch.value++;
         employeeSession.value = "";
         if (typeof employeeChatVersion !== "undefined") employeeChatVersion.value++;
       }
@@ -1926,6 +2001,10 @@ let employeeFetchController = null;
 let employeeInFlightKey = "";
 let employeeInFlightPromise = null;
 let employeeInFlightEpoch = 0;
+function mergeEmployeeList(list) {
+  const previous = new Map(employees.value.map(row => [row.id, row]));
+  return list.map(row => mergeChatSnapshot(previous.get(row.id), row));
+}
 function prepareEmployee(id) {
   const entry = employees.value.find((item) => item.id === id);
   if (!entry) return;
@@ -1965,7 +2044,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       }
       if (user.value?.id !== owner || request !== employeeLoadVersion || epoch < employeeLoadEpoch) return;
       void pruneChatCache(owner, list.map((entry) => entry.id));
-      employees.value = list.map(wrapRow);
+      employees.value = mergeEmployeeList(list).map(wrapRow);
       activeTaskCount.value = list.reduce((count, item) => count + (item.activeTasks || 0), 0);
       id = list.find((entry) => entry.id === selectedEmployee.value)?.id || list[0]?.id || "";
       selectedEmployee.value = id;
@@ -2796,7 +2875,7 @@ function routeChanged() {
 // Last, once all the state it reads exists.
 const unread = useUnread(
   () => ({ api, view, creatingEmployee, employeeSession, employeeTab, selectedEmployee, employees, employee, groups, background }),
-  { incremental: true },
+  { incremental: true, confirmRead: true },
 );
 </script>
 
@@ -2999,7 +3078,7 @@ const unread = useUnread(
           </form>
         </div>
       </template>
-      <GroupChat v-else-if="view === 'group' && !selectedGroupTask?.session" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="setGroupTask($event)" @read="unread.groupRead" />
+      <GroupChat v-else-if="view === 'group' && !selectedGroupTask?.session" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :message-event="groupMessageEvent" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="setGroupTask($event)" @read="unread.groupRead" />
       <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
       <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
@@ -3068,7 +3147,7 @@ const unread = useUnread(
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
-                :key="user.id + ':' + selectedEmployee"
+                :key="user.id + ':' + selectedEmployee + ':' + employeeChatEpoch"
                 :api="api"
                 :user-id="user.id"
                 :employee-id="selectedEmployee"
@@ -3083,6 +3162,7 @@ const unread = useUnread(
                 :composer="employeeComposers[selectedEmployee]"
                 :revision="employeeChatVersion"
                 :event="employeeEvent"
+                @received="unread.received"
                 :tasks="employee.tasks"
                 :task-by-id="employeeTaskById"
                 :selected-task="selectedChatTopic"

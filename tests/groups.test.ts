@@ -557,7 +557,7 @@ test("工作面板 UI: territory map replaces work list and opening a task keeps
   const chat = await readFile("web/src/GroupChat.vue", "utf8"), panel = await readFile("web/src/GroupWork.vue", "utf8"), map = await readFile("web/src/GroupTerritoryMap.vue", "utf8");
   assert.match(chat, /@click="toggleWork"><Icon name="globe" :size="15" \/><span class="hide-mobile">疆域图<\/span>/);
   assert.match(chat, /<GroupWork v-if="work && group"[^>]*:members="workMembers"/);
-  assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/tasks(?:\?[^`]+)?`\)/);
+  assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/tasks(?:\?[^`]+)?`, "GET", undefined, \{ signal, priority: "low" \}\)/);
   assert.match(chat, /matchMedia\("\(min-width: 768px\)"\)/, "work panel defaults open when it sits beside the chat");
   assert(!/emit\(["']tab["']\)|:tab=|props\.tab/.test(chat) && !/GROUP_PANELS/.test(await readFile("web/src/router.js", "utf8")), "panels stay local; not in the route");
   assert.match(panel, /emit\("select", \{ employeeId: member\.id, taskId: task\.id, title: taskDisplayTitle\(task\) \}\)/);
@@ -577,11 +577,21 @@ test("group sends deduplicate by sender and message ID, not by the text", async 
   const { engine, close } = await fixture();
   try {
     const group = await engine.groups.create(u1, { name: "回显测试", users: ["u2"] });
+    const notices: any[] = [];
+    engine.events.on("event", event => {
+      if (event.type === "group_changed" && event.data?.messageSeq) notices.push(event);
+    });
     const message = { text: "相同内容", clientMessageId: "desktop-msg-group-1" };
     const [one, retry] = await Promise.all([engine.groups.send(u1, group.id, message), engine.groups.send(u1, group.id, message)]);
     const same = await engine.groups.send(u1, group.id, { ...message, clientMessageId: "desktop-msg-group-2" });
     const peer = await engine.groups.send(u2, group.id, message);
     assert.equal(one.seq, retry.seq);
+    for (const user of [u1, u2]) {
+      const updates = notices.filter(e => e.targetUser === user.id);
+      assert.deepEqual(updates.map(e => e.data.messageSeq), [one.seq, same.seq, peer.seq]);
+      assert.deepEqual(updates.map(e => e.data.unreadDelta), user === u1 ? [0, 0, 1] : [1, 1, 0]);
+      assert(updates.every(e => e.data.row.seq === e.data.messageSeq && e.data.chatSession));
+    }
     assert.equal(new Set([one.seq, same.seq, peer.seq]).size, 3);
     assert.equal((await groupMessages(engine, group.id)).filter(row => row.role === "user").length, 3);
   } finally { await close(); }
@@ -657,9 +667,9 @@ test("group avatars open in-group @-chat for every group employee (not private D
     /<span v-if="chat\.unread" class="unread"[^>]*>\{\{ unreadLabel\(chat\.unread\) \}\}<\/span>\s*<\/button>/,
     "group unread badge must stay at the far right",
   );
-  assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{\}\)/);
+  assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{ through: last \}/);
   const unread = await readFile("web/src/unread.js", "utf8");
-  assert.match(unread, /app\(\)\.api\(`\/employees\/\$\{id\}\/chat\/read`, "POST", \{\}\)/);
+  assert.match(unread, /app\(\)\.api\(`\/employees\/\$\{id\}\/chat\/read`, "POST",\s+options.confirmRead \? \{ session: ack.session, through: ack.seq \}/);
   assert.match(app, /@read="unread\.groupRead"/);
 });
 

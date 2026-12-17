@@ -1,4 +1,5 @@
 <script setup vapor>
+import { liveRead } from "./live-read.js";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -689,7 +690,11 @@ async function loadGroupMessages(scrollToEnd = true) {
   }
 }
 
-async function refreshGroupMessages(forceScroll = false) {
+function refreshGroupMessages(forceScroll = false) {
+  return drawerReads(JSON.stringify([props.groupId, employeeId.value]), forceScroll);
+}
+const drawerReads = liveRead(readGroupMessages);
+async function readGroupMessages(signal, forceScroll) {
   const gid = props.groupId;
   const eid = employeeId.value;
   if (!gid || !eid || !props.api) return;
@@ -702,9 +707,9 @@ async function refreshGroupMessages(forceScroll = false) {
   const token = msgToken;
   try {
     const query = after > 0
-      ? `after=${after}&limit=80&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`
+      ? `after=${after}&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`
       : `limit=80&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`;
-    const res = await props.api(`/groups/${encodeURIComponent(gid)}/messages?${query}`);
+    const res = await props.api(`/groups/${encodeURIComponent(gid)}/messages?${query}`, "GET", undefined, { signal });
     if (disposed || token !== msgToken || props.groupId !== gid || employeeId.value !== eid) return;
     const incoming = Array.isArray(res?.messages) ? res.messages : [];
     if (res?.taskStatus) serverTaskStatus.value = { ...serverTaskStatus.value, ...res.taskStatus };
@@ -723,7 +728,9 @@ async function refreshGroupMessages(forceScroll = false) {
     } else if (after === 0) {
       reconcileFallbackOutbox(serverMessages.value);
     }
-  } catch {}
+  } catch (e) {
+    if (!disposed && token === msgToken && !e?.aborted) errorMsg.value = e?.message || "同步消息失败";
+  }
 }
 
 async function loadOlderMessages() {
@@ -1027,6 +1034,7 @@ onMounted(() => {
   scheduleSheetHeightEmit();
 });
 onBeforeUnmount(() => {
+  drawerReads.cancel();
   disposed = true;
   clearStoppingReply();
   clearTimeout(sheetTransitionTimer);

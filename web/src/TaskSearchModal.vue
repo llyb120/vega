@@ -34,6 +34,7 @@ const remoteTotal = ref(0);
 const searching = ref(false);
 
 let searchSeq = 0;
+let searchController;
 let debounceTimer = null;
 
 const localHits = computed(() =>
@@ -76,6 +77,7 @@ const totalHint = computed(() => {
 
 function scheduleRemoteSearch() {
   clearTimeout(debounceTimer);
+  searchController?.abort();
   if (!props.open || !props.searchRemote) {
     remoteHits.value = null;
     searching.value = false;
@@ -95,7 +97,8 @@ function scheduleRemoteSearch() {
   searching.value = true;
   debounceTimer = setTimeout(async () => {
     try {
-      const res = await props.searchRemote(q, status, memberId, wantSilent);
+      searchController = new AbortController();
+      const res = await props.searchRemote(q, status, memberId, wantSilent, searchController.signal);
       if (seq !== searchSeq || !props.open) return;
       remoteHits.value = Array.isArray(res?.hits) ? res.hits : [];
       remoteTotal.value = Number(res?.total) || 0;
@@ -173,6 +176,7 @@ watch(() => props.open, (isOpen) => {
     });
   } else {
     clearTimeout(debounceTimer);
+    searchController?.abort();
     searchSeq++;
     searching.value = false;
   }
@@ -189,6 +193,7 @@ watch(results, (list) => {
 
 onBeforeUnmount(() => {
   clearTimeout(debounceTimer);
+  searchController?.abort();
   searchSeq++;
 });
 </script>

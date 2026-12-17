@@ -1,4 +1,5 @@
 <script setup vapor>
+import { liveRead } from "./live-read.js";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
@@ -123,6 +124,7 @@ const form = ref({
 let disposed = false;
 let summaryReq = 0;
 let dayReq = 0;
+let summaryController, dayController;
 const REVISION_THROTTLE_MS = 1500;
 let revisionTimer = 0;
 let lastRevisionRefreshAt = 0;
@@ -272,12 +274,14 @@ function scheduleBase() {
 async function fetchSummary({ silent = false } = {}) {
   if (!props.employeeId) return null;
   const req = ++summaryReq;
+  summaryController?.abort();
+  summaryController = new AbortController();
   const cells = gridCells.value;
   const from = cells[0].dateKey;
   const to = cells[cells.length - 1].dateKey;
   if (!silent) summaryLoading.value = true;
   try {
-    const data = await props.api(`${scheduleBase()}/summary?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+    const data = await props.api(`${scheduleBase()}/summary?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, "GET", undefined, { signal: summaryController.signal });
     if (disposed || req !== summaryReq) return null;
     const next = data || { from, to, days: {}, stats: { active: 0, paused: 0, repeating: 0, total: 0 }, upcoming: [] };
     summary.value = next;
@@ -293,6 +297,7 @@ async function fetchSummary({ silent = false } = {}) {
 async function loadSelectedDay(dateKey, { force = false, silent = false } = {}) {
   if (!props.employeeId || !dateKey) return;
   const req = ++dayReq;
+  dayController?.abort();
   dayError.value = "";
   renderedLimit.value = DAY_BATCH_SIZE;
   if (!force && dayCache.has(dateKey)) {
@@ -305,7 +310,8 @@ async function loadSelectedDay(dateKey, { force = false, silent = false } = {}) 
     dayLoading.value = true;
   }
   try {
-    const data = await props.api(`${scheduleBase()}/day?date=${encodeURIComponent(dateKey)}`);
+    dayController = new AbortController();
+    const data = await props.api(`${scheduleBase()}/day?date=${encodeURIComponent(dateKey)}`, "GET", undefined, { signal: dayController.signal });
     if (disposed || req !== dayReq || selectedDate.value !== dateKey) return;
     const items = Array.isArray(data?.items) ? data.items : [];
     dayCache.set(dateKey, items);
@@ -367,6 +373,10 @@ function daySig(marker) {
   return `${marker.total || 0}:${marker.active || 0}:${marker.executed || 0}:${marker.attention || 0}:${marker.paused || 0}`;
 }
 
+const scheduleReads = liveRead(passiveRevisionSync);
+function refreshSchedule() {
+  return scheduleReads(JSON.stringify([props.employeeId, viewYear.value, viewMonth.value, selectedDate.value]));
+}
 async function passiveRevisionSync() {
   if (disposed || !props.employeeId) return;
   lastRevisionRefreshAt = Date.now();
@@ -398,7 +408,7 @@ function scheduleRevisionSync() {
   }
   const elapsed = Date.now() - lastRevisionRefreshAt;
   if (elapsed >= REVISION_THROTTLE_MS && !revisionTimer) {
-    void passiveRevisionSync();
+    void refreshSchedule();
     return;
   }
   if (!revisionTimer) {
@@ -409,7 +419,7 @@ function scheduleRevisionSync() {
         pendingRevisionWhileHidden = true;
         return;
       }
-      void passiveRevisionSync();
+      void refreshSchedule();
     }, Math.max(120, REVISION_THROTTLE_MS - elapsed));
   }
 }
@@ -800,7 +810,7 @@ async function toggleEnabled(item) {
       enabled: wasPaused,
     });
     if (disposed) return;
-    void passiveRevisionSync();
+    void refreshSchedule();
     emit("changed");
     emit("notice", wasPaused ? "定时会话已重新启用" : "定时会话已暂停");
   } catch (e) {
@@ -1013,6 +1023,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  summaryController?.abort();
+  dayController?.abort();
+  scheduleReads.cancel();
   clearTimeout(revisionTimer);
   window.removeEventListener("keydown", onWindowKeydown);
   document.removeEventListener("pointerdown", onDocumentPointerDown);

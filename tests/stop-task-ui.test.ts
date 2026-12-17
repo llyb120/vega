@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { liveRead } from "../web/src/live-read.js";
 import { computed, nextTick, reactive, ref, shallowRef, watch } from "vue";
 import { reconcileOptimisticStatus, stopTaskFeedbackMessage } from "../web/src/stop-task-state.js";
 
@@ -245,6 +246,7 @@ test("GroupChat.vue loadWork ignores out-of-order pre-stop responses and stop(e)
   let callIndex = 0;
 
   const workCtx: any = {
+    liveRead,
     props: reactive({
       groupId: "g1",
       api: () => {
@@ -263,7 +265,10 @@ test("GroupChat.vue loadWork ignores out-of-order pre-stop responses and stop(e)
   const { loadWork } = vm.runInNewContext(loadWorkCode + "\n({ loadWork })", workCtx);
 
   const staleReq = loadWork();
+  await Promise.resolve();
+  workCtx.props.groupId = "g2";
   const freshReq = loadWork();
+  await Promise.resolve();
   resolveSecond({ members: [{ id: "e1", tasks: [{ id: "t1", status: "stopped" }] }] });
   await freshReq;
   assert.equal(workCtx.workMembers.value[0].tasks[0].status, "stopped");
@@ -359,7 +364,7 @@ test("SFC contracts cover TaskDetail stopping/evidence UI, WorkPanel refresh, Gr
   assert.match(employeeTasksSource, /resolvedFocusedTask/);
 
   // WorkPanel.vue: refreshes fetchedSelected after act() when selected task is not in fullAllTasks.
-  assert.match(workPanelSource, /async function refreshSelectedTask\(/);
+  assert.match(workPanelSource, /function refreshSelectedTask\(/);
   assert.match(workPanelSource, /async function handleDetailAction\(/);
   assert.match(workPanelSource, /:act="handleDetailAction"/);
 

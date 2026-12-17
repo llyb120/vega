@@ -1,4 +1,5 @@
 <script setup vapor>
+import { liveRead } from "./live-read.js";
 import { computed, defineVaporAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
@@ -77,13 +78,18 @@ function selectChainTask(taskId) {
 }
 let version = 0;
 const taskPath = (key) => `/groups/${encodeURIComponent(props.groupId)}/tasks/${encodeURIComponent(key.member)}/${encodeURIComponent(key.task)}`;
-async function loadDetail() {
+const details = liveRead(fetchDetail);
+function loadDetail() {
+  const key = selectedKey.value;
+  return details(key ? taskPath(key) : "");
+}
+async function fetchDetail(signal) {
   const request = ++version, key = selectedKey.value;
-  const current = () => version === request && selectedKey.value === key;
+  const current = () => !signal.aborted && version === request && selectedKey.value === key;
   if (!key) { selected.value = null; error.value = ""; detailLoading.value = false; return; }
   detailLoading.value = true; error.value = "";
   try {
-    const task = await props.api(taskPath(key));
+    const task = await props.api(taskPath(key), "GET", undefined, { signal, priority: "high" });
     if (current()) { selected.value = task; emit("title", taskDisplayTitle(task)); }
   } catch (e) {
     if (current()) {
@@ -143,11 +149,11 @@ function findLoadedTask(key) {
   const member = (props.members || []).find((m) => m.id === key.member);
   return member?.tasks?.find((t) => t.id === key.task) || null;
 }
-async function searchRemote(q, status, memberId) {
+async function searchRemote(q, status, memberId, _includeSilent, signal) {
   if (!props.api || !props.groupId) return null;
   const params = new URLSearchParams({ q, status: status || "all" });
   if (memberId) params.set("memberId", memberId);
-  return await props.api(`/groups/${encodeURIComponent(props.groupId)}/tasks/search?${params.toString()}`);
+  return await props.api(`/groups/${encodeURIComponent(props.groupId)}/tasks/search?${params.toString()}`, "GET", undefined, { signal });
 }
 function selectFromSearch(hit) {
   const memberId = hit.memberId || (props.members || []).find((m) => (m.tasks || []).some((t) => t.id === hit.taskId))?.id || props.members?.[0]?.id;
@@ -212,7 +218,12 @@ watch(selectedKey, (key, previous) => {
   }
   void loadDetail();
 }, { immediate: true });
-watch(() => props.members, () => { if (selectedKey.value) void loadDetail(); });
+watch(() => props.members, (next, previous) => {
+  const key = selectedKey.value;
+  if (!key) return;
+  const summary = (members) => members?.find(m => m.id === key.member)?.tasks?.find(t => t.id === key.task);
+  if (JSON.stringify(summary(next)) !== JSON.stringify(summary(previous))) void loadDetail();
+});
 watch(() => props.artifactFocus, (next) => {
   const key = selectedKey.value;
   if (!next || !key || (next.taskId && next.taskId !== key.task) || (next.employeeId && next.employeeId !== key.member)) return;
@@ -225,7 +236,7 @@ watch(() => props.artifactFocus, (next) => {
   if (!hasTarget) void loadDetail();
 });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
-onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGlobalKeydown); });
+onBeforeUnmount(() => { details.cancel(); version++; window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
   <aside ref="workEl" class="group-work" :class="{ 'map-main': !selectedKey && mapKind !== 'list', fullscreen: fullscreen && !selectedKey && mapKind !== 'list' }" aria-label="工作面板">

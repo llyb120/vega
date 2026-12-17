@@ -1,7 +1,7 @@
 import type { Engine } from "./engine";
 import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
-import type { Message, Session } from "./store";
+import { isUnreadMessage, type Message, type Session } from "./store";
 import { nameKey, parseMentions } from "./names";
 import { assert, id, type Obj } from "./util";
 import { ATTACHMENTS_MAX } from "./attachments";
@@ -264,7 +264,7 @@ export class Groups {
         users,
         employees,
         running: g.employees.filter((e) => g.memberSessions[e.id] && this.engine.active.has(g.memberSessions[e.id])).map((e) => e.id),
-        lastAt,
+        lastAt, lastSeq, readSeq,
         lastText: last ? cut(String(last.text || "") || (last.images?.length ? "[图片]" : last.files?.length ? "[文件]" : ""), 60) : "",
         unread,
         lastViewedAt,
@@ -549,7 +549,11 @@ export class Groups {
   private async append(group: Group, message: Message) {
     const saved = await this.store.append(group.session, message);
     this.store.afterCommit(() => {
-      this.emit(group.id, group.users);
+      for (const user of group.users) this.engine.emit({
+        type: "group_changed", targetUser: user,
+        data: { groupId: group.id, messageSeq: saved.seq, unreadDelta: isUnreadMessage(saved, user) ? 1 : 0,
+          chatSession: group.session, row: saved },
+      });
       if (message.author?.kind === "employee") this.engine.employeeMessage(message.author.id, group.session, saved, { id: group.id, name: group.name });
     });
     return saved;

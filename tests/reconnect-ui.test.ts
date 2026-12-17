@@ -276,3 +276,14 @@ test("offline waits for network restoration; authentication failure is not hidde
   assert.match(s.context.error.value, /登录/);
   assert.equal(s.timers.size, 0);
 });
+
+test("a reconnect without replay wakes the active group even when its sidebar request is stalled", async () => {
+  const s = mount();
+  Object.assign(s.context, { view: ref("group"), selectedGroup: ref("g1"), selectedGroupTask: ref(null),
+    groupRevision: ref(0), refreshEmployeeList: async () => {}, bootstrap: () => new Promise(() => {}) });
+  const socket = await connected(s);
+  assert.equal(socket.url.searchParams.get("chat"), "g:g1");
+  assert.equal(s.context.groupRevision.value, 1);
+  await connected(s, { type: "ready", epoch: "e1", seq: 9, replayed: true });
+  assert.equal(s.context.groupRevision.value, 1);
+});

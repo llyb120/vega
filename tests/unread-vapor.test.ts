@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { effectScope, getCurrentInstance, getCurrentScope, nextTick, ref, shallowReactive, shallowRef } from "vue";
-import { useUnread } from "../web/src/unread.js";
+import { mergeChatSnapshot, useUnread } from "../web/src/unread.js";
 import { createOutboxStore, useOutbox } from "../web/src/use-outbox.js";
 import { useStickBottom } from "../web/src/use-stick-bottom.js";
 import { useAttachmentInput } from "../web/src/attachments.js";
@@ -633,4 +633,39 @@ test("useUnread ignores unreadEligible=false events, deduplicates replayed messa
   } finally {
     scope.stop();
   }
+});
+
+test("confirmed read markers wait for the visible body and never clear a newer unread on a slow POST", async () => {
+  const requests: any[] = [];
+  const first = deferred();
+  const state = makeUnreadState({ api: async (_path, _method, body) => {
+    requests.push(body);
+    return requests.length === 1 ? first.promise : { seq: body.through };
+  } });
+  const scope = effectScope();
+  const unread = scope.run(() => useUnread(() => state, { incremental: true, confirmRead: true }))!;
+  try {
+    unread.onEvent({ type: "message_end", session: "chat-a", messageSeq: 5 });
+    await flush();
+    assert.equal(requests.length, 0);
+    unread.received("a", "chat-a", 5);
+    unread.onEvent({ type: "message_end", session: "chat-a", messageSeq: 6 });
+    first.resolve({ seq: 5 });
+    await flush();
+    assert(state.employees.value[0].unread > 0);
+    unread.received("a", "chat-a", 6);
+    await flush();
+    assert.deepEqual(requests, [{ session: "chat-a", through: 5 }, { session: "chat-a", through: 6 }]);
+    assert.equal(state.employees.value[0].unread, 0);
+  } finally { scope.stop(); }
+});
+
+test("a late sidebar snapshot can fill a sequence gap without resurrecting read messages", () => {
+  const afterGap = { lastSeq: 1, readSeq: 3, unread: 0, lastText: "one" };
+  const late = { lastSeq: 3, readSeq: 1, unread: 2, lastText: "three" };
+  assert.deepEqual(mergeChatSnapshot(afterGap, late), { ...late, readSeq: 3, unread: 0 });
+  const live = { lastSeq: 4, readSeq: 3, unread: 1, lastText: "four", lastAt: 4000 };
+  assert.deepEqual(mergeChatSnapshot(live, late), live);
+  const reset = { ...late, chatSession: "new" };
+  assert.equal(mergeChatSnapshot({ ...live, chatSession: "old" }, reset), reset);
 });

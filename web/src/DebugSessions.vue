@@ -1,4 +1,5 @@
 <script setup vapor>
+import { liveRead } from "./live-read.js";
 import { ref, shallowRef, computed, onMounted, onBeforeUnmount, watch } from "vue";
 import EmployeeSessionView from "./EmployeeSessionView.vue";
 import PageHeader from "./PageHeader.vue";
@@ -32,13 +33,15 @@ function parsePage(result) {
   const more = typeof result?.hasMore === "boolean" ? result.hasMore : list.length < totalCount;
   return { list, total: totalCount, hasMore: more };
 }
-async function refresh({ silent = false } = {}) {
+const listReads = liveRead(fetchList);
+function refresh(options) { return listReads("sessions", options); }
+async function fetchList(signal, { silent = false } = {}) {
   const current = ++version;
   lastRefreshAt = Date.now();
   if (!silent) busy.value = true;
   error.value = "";
   try {
-    const result = await props.api(`/debug/sessions?limit=${limit.value}&offset=0`);
+    const result = await props.api(`/debug/sessions?limit=${limit.value}&offset=0`, "GET", undefined, { signal });
     if (disposed || current !== version) return;
     const page = parsePage(result);
     if (loadedPages.value > 1 && sessions.value.length > page.list.length) {
@@ -129,6 +132,7 @@ watch(() => props.tab, (id) => { selected.value = id || ""; }, { immediate: true
 watch(selected, (id) => { if (id !== (props.tab || "")) emit("tab", id); });
 onBeforeUnmount(() => {
   disposed = true;
+  listReads.cancel();
   version++;
   clearTimeout(throttleTimer);
   document.removeEventListener("visibilitychange", onVisibilityChange);

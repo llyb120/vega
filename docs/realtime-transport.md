@@ -24,7 +24,10 @@
 - `POST /api/events` → `{ticket}`（不变，一次性、15 秒有效）。
 - `GET /api/events?ticket=..&since=..&sessions=a,b[&channel=..&lane=n]` → SSE。
 - 车道 0 用票据打开并消费票据；车道 ≥1 用 `channel` + cookie 重新验证同一身份。
-- 订阅会话变化：页面用新的 `sessions` 参数重开车道 0（`since` 保留，服务端按游标补发），没有上行 POST。
+- 初次加载可从 `/api/auth/me?bootstrap=1&compact=1` 取得快照开始前的 `eventCursor`，用作 `since`。无法回放时，同时刷新当前会话与侧边栏。
+- 切换页面时通过 `POST /api/events/subscribe` 更新 `{channel, sessions, town, chat}`。同一通道串行提交，只保留最后一次变更。通道失效时带上游标重连。
+- 当前聊天可在 GET 或 POST 中指定 `chat=g:<群ID>` 或 `chat=s:<会话ID>`。服务端复查读取权限后，实时事件可携带不超过 8 KiB 的简短纯文本 `chatRow`。回放日志不保存正文。富消息、拥塞、序号缺口或旧版服务端均沿用 HTTP 增量拉取。
+- 页面仅确认当前可见且已收到的序号。群聊提交 `{through}`，私聊提交 `{session, through}`，迟到的回执不能清除之后到达的未读消息。
 - 数据车道：`text_delta`/`thinking_delta`/`tool_start`/`context_budget`，按 `session` 粘车道。
 
 ### 浏览器实时 `/api/chrome/live`

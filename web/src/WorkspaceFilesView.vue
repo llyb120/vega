@@ -138,6 +138,7 @@ const pickerLoading = ref(false);
 
 let requestSeq = 0;
 let searchSeq = 0;
+let dirController, searchController, previewController;
 let searchTimer;
 let disposed = false;
 
@@ -397,10 +398,16 @@ function toggleSort(field) {
 
 async function loadDir(path = currentPath.value, opts = {}) {
   const seq = ++requestSeq;
+  dirController?.abort();
+  dirController = new AbortController();
   const dirChanged = path !== currentPath.value;
   loading.value = true;
   loadError.value = "";
   if (!opts.keepSearch) {
+    clearTimeout(searchTimer);
+    searchSeq++;
+    searchController?.abort();
+    searching.value = false;
     searchActive.value = false;
     searchQuery.value = "";
     searchText.value = "";
@@ -410,7 +417,7 @@ async function loadDir(path = currentPath.value, opts = {}) {
     const query = new URLSearchParams();
     if (path) query.set("path", path);
     if (showHidden.value) query.set("showHidden", "1");
-    const result = await props.api(`/me/workspace/list?${query.toString()}`);
+    const result = await props.api(`/me/workspace/list?${query.toString()}`, "GET", undefined, { signal: dirController.signal });
     if (disposed || seq !== requestSeq) return;
     currentPath.value = result.path || "";
     breadcrumbs.value = result.breadcrumbs || [];
@@ -438,6 +445,8 @@ async function runSearch(value = searchText.value) {
     return;
   }
   const seq = ++searchSeq;
+  searchController?.abort();
+  searchController = new AbortController();
   searching.value = true;
   searchActive.value = true;
   searchQuery.value = q;
@@ -446,7 +455,7 @@ async function runSearch(value = searchText.value) {
     const params = new URLSearchParams({ q });
     if (currentPath.value) params.set("path", currentPath.value);
     if (showHidden.value) params.set("showHidden", "1");
-    const result = await props.api(`/me/workspace/search?${params.toString()}`);
+    const result = await props.api(`/me/workspace/search?${params.toString()}`, "GET", undefined, { signal: searchController.signal });
     if (disposed || seq !== searchSeq) return;
     searchResults.value = Array.isArray(result.items) ? result.items.slice() : [];
     searchTruncated.value = Boolean(result.truncated);
@@ -460,7 +469,9 @@ async function runSearch(value = searchText.value) {
 }
 
 function onSearchInput() {
+  searchController?.abort();
   clearTimeout(searchTimer);
+  searchSeq++;
   const q = searchText.value.trim();
   if (!q) {
     clearSearch();
@@ -470,6 +481,7 @@ function onSearchInput() {
 }
 
 function clearSearch() {
+  searchController?.abort();
   clearTimeout(searchTimer);
   searchSeq++;
   searchText.value = "";
@@ -567,6 +579,7 @@ function openItem(item) {
 }
 
 async function openPreview(item, initialTab = "preview") {
+  previewController?.abort();
   previewItem.value = item;
   previewError.value = "";
   previewData.value = null;
@@ -579,25 +592,27 @@ async function openPreview(item, initialTab = "preview") {
     return;
   }
   previewLoading.value = true;
+  const controller = previewController = new AbortController();
   try {
-    const res = await props.api(`/me/workspace/content?path=${encodeURIComponent(item.path)}`);
-    if (disposed || previewItem.value?.path !== item.path) return;
+    const res = await props.api(`/me/workspace/content?path=${encodeURIComponent(item.path)}`, "GET", undefined, { signal: controller.signal });
+    if (controller.signal.aborted || disposed || previewItem.value?.path !== item.path) return;
     previewData.value = res;
     editorText.value = res.content || "";
     editorDirty.value = false;
     if (initialTab === "edit" && res.editable && !res.binary && !res.tooLarge) previewTab.value = "edit";
     else previewTab.value = "preview";
   } catch (e) {
-    if (!disposed && previewItem.value?.path === item.path) {
+    if (!controller.signal.aborted && !disposed && previewItem.value?.path === item.path) {
       previewError.value = e.message || "无法读取文件内容";
     }
   } finally {
-    if (!disposed && previewItem.value?.path === item.path) previewLoading.value = false;
+    if (!controller.signal.aborted && !disposed && previewItem.value?.path === item.path) previewLoading.value = false;
   }
 }
 
 function closePreview() {
   if (editorDirty.value && !window.confirm("当前文件有未保存的修改，确定关闭预览吗？")) return;
+  previewController?.abort();
   previewItem.value = null;
   previewData.value = null;
   previewError.value = "";
@@ -1135,6 +1150,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  dirController?.abort();
+  searchController?.abort();
+  previewController?.abort();
   clearTimeout(searchTimer);
   if (scrollRaf) {
     cancelAnimationFrame(scrollRaf);

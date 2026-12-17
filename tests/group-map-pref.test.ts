@@ -270,6 +270,7 @@ test("GroupChat.vue wires per-user map mode persistence across mount, toggle, gr
       historyKey: ref(""),
       revisionTimer: null,
       historyRequest: 0,
+      retryHistory: { reset() {} },
       historyLoading: ref(false),
       hydrated: ref(false),
       history: shallowRef(null),

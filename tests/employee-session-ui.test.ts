@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { computed, nextTick, reactive, ref } from "vue";
+import { liveRead } from "../web/src/live-read.js";
 import { CHAT_PAGE_SIZE, mergeMessages } from "../web/src/chat-history.js";
 import { conversationTurns } from "../web/src/conversation.js";
 import { filesArchiveBase } from "../web/src/markdown.js";
@@ -24,7 +25,7 @@ function mount(api: any) {
   let dispose = () => {};
   const state = vm.runInNewContext(source.slice(source.indexOf("const props ="), source.indexOf("</script>")) +
     "\n({ refresh, loadOlder, onScroll, messages, transcript, record, hasMore, loadingOlder, running, busy, error, archiveBase })", {
-    ref, computed, nextTick, CHAT_PAGE_SIZE, mergeMessages, filesArchiveBase, encodeURIComponent,
+    ref, computed, nextTick, liveRead, CHAT_PAGE_SIZE, mergeMessages, filesArchiveBase, encodeURIComponent,
     defineProps: () => props, defineEmits: () => () => {}, watch: () => {}, onBeforeUnmount: (fn: any) => { dispose = fn; },
   });
   return { ...state, props, dispose: () => dispose() };

@@ -311,11 +311,11 @@ async function handleTaskAction(task, action, answer) {
   }
 }
 
-async function searchRemote(q, status, _memberId, includeSilent) {
+async function searchRemote(q, status, _memberId, includeSilent, signal) {
   if (!props.api || !props.employeeId) return null;
   const params = new URLSearchParams({ q, status: status || "all" });
   if (includeSilent) params.set("includeSilent", "1");
-  return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`);
+  return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`, "GET", undefined, { signal });
 }
 function selectFromSearch(hit) {
   if (!hit?.taskId) return;
