@@ -323,7 +323,8 @@ export type Task = Obj & TaskChainFields & {
   seenEvents?: string[];
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
-  reviewHold?: { session: string; revision: number; refs: number[] };
+  reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
+  reviewFailures?: { scope: string; count: number };
   waitStreak?: number;
   /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
   waitCount?: number;
@@ -1477,7 +1478,7 @@ const latestBody = (candidates: Message[], minChars = BODY_CHARS) =>
  *  Tool-result seqs with textRef are remapped to that assistant body (models often confuse receipt # with textRef).
  *  [] while a body was written in the current delivery window is refused once (emptyGuard = that body's seq);
  *  repeating [] after that refusal (confirmEmpty = the same seq) is a deliberate no-body delivery. */
-export const resolveDeliverable = (messages: readonly Message[], ref: unknown, opts: { since?: number; sinceSeq?: number; confirmEmpty?: number; excludeAuto?: number[]; stepOutputs?: { ref: number; text?: string }[] } = {}): { declared: boolean; refs: number[]; texts: string[]; error?: string; later: Message[]; remapped?: string[]; auto?: boolean; upgraded?: boolean; emptyGuard?: number } => {
+export const resolveDeliverable = (messages: readonly Message[], ref: unknown, opts: { since?: number; sinceSeq?: number; exactRefs?: boolean; confirmEmpty?: number; excludeAuto?: number[]; stepOutputs?: { ref: number; text?: string }[] } = {}): { declared: boolean; refs: number[]; texts: string[]; error?: string; later: Message[]; remapped?: string[]; auto?: boolean; upgraded?: boolean; emptyGuard?: number } => {
   const { candidates, list } = candidateList(messages, opts.since, opts.sinceSeq);
   // An already published step output is not a final body, even if the model writes it again under a new seq.
   // Intermediate tool-calling narration turns (invoking non-delivery tools) are also excluded from automatic picking.
@@ -1493,6 +1494,23 @@ export const resolveDeliverable = (messages: readonly Message[], ref: unknown, o
   // Omitted refs: auto-pick the latest substantial final body (>= BODY_CHARS), or [] when there is none (pure evidence delivery).
   if (ref === undefined || ref === null || ref === "") {
     const latest = latestBody(finalCandidates, BODY_CHARS);
+    // A retry may omit the citation. Keep the last explicit report until the worker
+    // publishes another body, the user changes scope, or the delivery window ends.
+    if (opts.exactRefs) {
+      const boundary = Math.max(latest?.seq || 0, opts.sinceSeq || 0, ...(opts.excludeAuto || []));
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const row = messages[i];
+        if ((row.seq || 0) <= boundary || row.taskInput || (opts.since && (row.at || 0) <= opts.since)) break;
+        if (row.role !== "assistant" || row.error) continue;
+        const refs = row.calls?.find(c => c.name === "task_complete")?.arguments?.deliverableRefs;
+        if (!Array.isArray(refs)) continue;
+        if (refs.length) {
+          const prior = resolveDeliverable(messages, refs, opts);
+          if (!prior.error) return { ...prior, declared: false, auto: true };
+        }
+        break;
+      }
+    }
     if (!latest) return { declared: false, refs: [], texts: [], later: [], auto: true };
     return { declared: false, refs: [latest.seq!], texts: [String(latest.text).trim()], later: [], auto: true };
   }
@@ -1519,7 +1537,11 @@ export const resolveDeliverable = (messages: readonly Message[], ref: unknown, o
     const text = String(output.text || "").trim();
     if (text) stepTexts.set(output.ref, [...new Set([...(stepTexts.get(output.ref) || []), text])]);
   }
-  const textFor = (n: number) => stepTexts.get(n)?.join("\n\n") || (!published.has(n) && authored(bySeq.get(n)) ? String(bySeq.get(n)!.text).trim() : "");
+  const textFor = (n: number) => {
+    const row = bySeq.get(n);
+    if (opts.exactRefs && (!row || n <= (opts.sinceSeq || 0) || (opts.since && (row.at || 0) <= opts.since))) return "";
+    return stepTexts.get(n)?.join("\n\n") || (!published.has(n) && authored(row) ? String(row!.text).trim() : "");
+  };
   const refs: number[] = [];
   const remapped: string[] = [];
   const bad: number[] = [];
@@ -1546,7 +1568,7 @@ export const resolveDeliverable = (messages: readonly Message[], ref: unknown, o
   const last = Math.max(0, ...refs);
   const later = finalCandidates.filter((m) => m.seq! > last && bodyLength(m) >= BODY_CHARS);
   // Citing an older body while a longer newer one exists usually means the model just rewrote it; use the newest.
-  if (later.length) {
+  if (later.length && !opts.exactRefs) {
     const newest = later[later.length - 1]!;
     return { declared: true, refs: [newest.seq!], texts: [String(newest.text).trim()], later: [], upgraded: true, remapped: remapped.length ? remapped : undefined };
   }
@@ -3105,11 +3127,11 @@ export class Employee {
     const args = last?.calls?.find(c => c.name === "task_complete")?.arguments;
     const mentioned = task.waiting?.match(/正文\s*[#＃](\d+)/)?.[1];
     const refs = hold ? hold.refs : task.status === "approval" ? task.partialReportRefs : args?.deliverableRefs ?? mentioned;
-    const options = { ...window, excludeAuto: outputs.map((out: Obj) => out.ref), stepOutputs: outputs };
+    const options = { ...window, exactRefs: !!session.asyncCoordinator, excludeAuto: outputs.map((out: Obj) => out.ref), stepOutputs: outputs };
     let report = resolveDeliverable(rows, refs, options);
     if (hold && (report.error || !report.refs.length || JSON.stringify(report.refs) !== JSON.stringify(hold.refs))) return;
     const eligible = new Set(candidates.filter(isAutoDeliverableCandidate).map(m => m.seq));
-    if (!hold && (report.error || !report.refs.every(seq => eligible.has(seq))))
+    if (!hold && (report.error || (!options.exactRefs && !report.refs.every(seq => eligible.has(seq)))))
       report = resolveDeliverable(rows, undefined, options);
     if (!report.texts.length) return;
     const text = await this.store.files.resolveTaskScreenshots({
@@ -4391,7 +4413,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
+    execOpts?: { artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; reviewAttempts?: import("./review-requests").ReviewAttempt[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -4538,7 +4560,7 @@ export class Employee {
             const length = typeof summary === "string" ? [...summary].length : 0;
             const summaryValid = summary === undefined || (typeof summary === "string" && !!summary.trim() && length <= 400);
             const cited = evidence && planOk
-              ? resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
+              ? resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
               : { error: "skip", texts: [] as string[], refs: [] as number[] };
             const { review, outlineError, unchecked } = resolveOutlineReview(a.outlineReview, draft, references);
             const needsReview = (current.outlineReviewRequired || unfinished.length > 0 || prePhaseDescriptors.length > 0) && !review;
@@ -4575,36 +4597,43 @@ export class Employee {
                   files: execOpts.deliveryReview.files(files || []),
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted ? unmet.map(item => item.content) : [])])],
                   waivedStages: approvedStages.map(p => p.phaseSession),
-                });
+                }, execOpts.reviewAttempts);
                 if (!verdict.passed || !("basis" in verdict)) {
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
-                  if (unavailable) {
-                    // Only the host owns retries. Persist the stop before returning the tool
-                    // result so a new turn or a process restart cannot create a task_wait loop.
-                    const paused = await this.update(s => {
-                      const t = this.authorize(s, caller, a)!;
-                      execOpts.deliveryReview!.assertActive();
-                      if (t.supplementPending || !t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
-                          t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq) return false;
-                      this.clearRecovery(t);
-                      t.status = "waiting";
-                      t.waiting = verdict.missing[0] + "，尚未交付。" + (cited.refs.length ? "可在任务详情查看报告草稿。" : "") +
-                        "已暂停自动重试。回复“重试复核”可继续，或补充新要求。";
-                      t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs };
-                      t.waitingAssist = { title: "交付复核已暂停", allowCustom: true, reviewDraft: !!cited.refs.length,
-                        quickActions: [{ label: "重试复核", reply: "重试复核", tone: "primary" }] };
-                      delete t.waitStreak;
-                      delete t.waitYieldToNextCycle;
-                      t.nextCheckAt = 0;
-                      if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
-                      this.note(s, t, "help", "热心市民", t.waiting);
-                      return true;
-                    });
-                    return { stop: paused, value: { ok: false, code: "delivery_review_unavailable",
-                      missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果，等待用户重试。不要回放工具或调用 task_wait。" : "任务已变化，请核对最新要求。" } };
-                  }
-                  return { value: { ok: false, code: "delivery_evidence_missing", missing: verdict.missing,
-                    next: "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
+                  // Count across recovery turns, resetting on new requirements, cycles and successful observations.
+                  const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
+                    latestSubstantiveToolSeq(sessionRows, true)]);
+                  const paused = await this.update(s => {
+                    const t = this.authorize(s, caller, a)!;
+                    execOpts.deliveryReview!.assertActive();
+                    if (t.supplementPending || !t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
+                        t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq) return false;
+                    if (!unavailable) {
+                      const count = (t.reviewFailures?.scope === failureScope ? t.reviewFailures.count : 0) + 1;
+                      t.reviewFailures = { scope: failureScope, count };
+                      if (count < 3) return false;
+                    }
+                    this.clearRecovery(t);
+                    t.status = "waiting";
+                    const reply = unavailable ? "重试复核" : "继续补证";
+                    const reason = unavailable ? verdict.missing[0] : "连续三次复核未通过，未收到新的有效回执。待核查项包括" + verdict.missing.slice(0, 3).join("、");
+                    t.waiting = reason + "，尚未交付。" + (cited.refs.length ? "可在任务详情查看报告草稿。" : "") +
+                      "已暂停自动重试。回复“" + reply + "”可继续，或补充新要求。";
+                    t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs,
+                      ...(!unavailable && { repair: true }) };
+                    t.waitingAssist = { title: unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
+                      reviewDraft: !!cited.refs.length, quickActions: [{ label: reply, reply, tone: "primary" }] };
+                    delete t.waitStreak;
+                    delete t.waitYieldToNextCycle;
+                    t.nextCheckAt = 0;
+                    if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
+                    this.note(s, t, "help", "热心市民", t.waiting);
+                    return true;
+                  });
+                  return { stop: paused, value: { ok: false, code: unavailable ? "delivery_review_unavailable" : "delivery_evidence_missing",
+                    missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果，等待用户回复。不要回放工具或调用 task_wait。" :
+                      unavailable ? "任务已变化，请核对最新要求。" :
+                      "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
                 }
                 checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded };
                 reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
@@ -5452,7 +5481,7 @@ export class Employee {
               const summaryError = summary !== undefined && !(typeof summary === "string" && summary.trim() && length <= 400)
                 ? `Delivery summary requires 1–400 characters; received ${length} (type: ${typeof summary}). 尚未交付：summary须为非空、非全空白的字符串，中英文、标点、空格与换行均计数。请先填写或精简summary（建议100–150字符），只保留结果、重要限制与需用户处理事项；完整证据放evidence，不要原样重试或直接截断。`
                 : "";
-              const cited = resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs });
+              const cited = resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs });
               if (cited.error) {
                 // The refusal rolls this transaction back; only this record is kept (see the catch around update).
                 refused = {
@@ -5597,6 +5626,7 @@ export class Employee {
                   : "full";
               t.deliveryQuality = deliveryQuality;
               delete t.reviewHold;
+              delete t.reviewFailures;
               delete t.partialDelivery;
               delete t.partialReportRefs;
               delete t.approvedPartial;
@@ -6855,6 +6885,7 @@ export class Employee {
             }
             const text = rawText.replace(/\r\n?/g, "\n").trim();
             delete target.reviewHold;
+            delete target.reviewFailures;
             const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
             const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
             if (!duplicate) {
@@ -7174,11 +7205,15 @@ export class Employee {
               if (t.reviewHold) {
                 const hold = t.reviewHold;
                 delete t.reviewHold;
+                delete t.reviewFailures;
                 delete t.waitingAssist;
-                if (answerText !== "重试复核" || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
+                if (answerText !== (hold.repair ? "继续补证" : "重试复核") || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
                   return await applySupplementToTask(t, answerText);
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
-                t.answer = (t.answer || "") + "\n用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。";
+                const refs = hold.refs.length ? "上次正文 deliverableRefs=" + JSON.stringify(hold.refs) + "。" : "";
+                t.answer = (t.answer || "") + "\n" + refs + (hold.repair
+                  ? "用户要求继续补证。仅核查上次 task_complete 退回的缺口，修正无依据的结论，不重做已完成的操作。"
+                  : "用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。");
                 t.waiting = "";
                 t.status = "queued";
                 t.nextCheckAt = 0;

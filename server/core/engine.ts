@@ -2701,7 +2701,7 @@ export class Engine {
           (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, async (input, signal, retry) => {
+        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, async (input, signal, retry, progress) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
@@ -2710,12 +2710,14 @@ export class Engine {
           // configured backup the next window without changing the audit scene.
           for (const selection of retry && pool.length > 1 ? pool.slice(1) : pool) {
             signal.throwIfAborted();
+            progress.select(selection);
             try {
               const target = await this.catalog.resolve(latest, selection);
+              signal.throwIfAborted();
               const judge = auditors.length ? target : polarisThinkingOffModel(target) || target;
               const reply = await this.providers.chat(
                 { ...judge, maxOutputTokens: Math.min(judge.maxOutputTokens, auditors.length ? 4096 : 800) },
-                DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, undefined, "",
+                DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
                 "audit:" + session!.promptCacheKey, false, usageScope(session!), "delivery-review",
               );
               if (reply.text?.trim()) return reply.text;
@@ -3994,7 +3996,7 @@ export class Engine {
             }
             if (phaseMeta.has(i)) return;
             settled.add(i);
-            const { secret, background, ...publicResult } = outcome;
+            const { secret, background, diagnostics, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
           }, runPhase, worker, abortPhases);
         } finally { cleanupPhase?.(); }
@@ -5422,6 +5424,7 @@ export class Engine {
       name: call.name,
       ...(o.phaseWork ? { phaseWork: redact.value(o.phaseWork) } : {}),
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
+      ...(o.diagnostics && { diagnostics: redact.value(o.diagnostics) }),
       ...(o.consultation ? { consultation: o.consultation } : {}),
       ...(o.privateResultRef ? { privateResultRef: o.privateResultRef } : {}),
       ...(call.name === "read" && o.secret ? { skillReplayHash: createHash("sha256").update(o.secret).digest("hex") } : {}),
@@ -5447,7 +5450,7 @@ export class Engine {
     await this.store.append(key, row);
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
-    const { secret, background, ...publicResult } = o;
+    const { secret, background, diagnostics, ...publicResult } = o;
     if (event) emit("tool_end", { call, outcome: publicResult });
   }
   private async appendOutcomes(
@@ -5477,7 +5480,7 @@ export class Engine {
     for (const [i, o] of outcomes.entries()) {
       stop ||= !!o.stop;
       if (!settled.has(i)) {
-        const { secret, background, ...publicResult } = o;
+        const { secret, background, diagnostics, ...publicResult } = o;
         emit("tool_end", { call: calls[i], outcome: publicResult });
       }
     }

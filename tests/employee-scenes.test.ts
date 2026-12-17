@@ -8,6 +8,7 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { resolveModel } from "../server/core/config";
+import { redactMessageForViewer } from "../server/core/user-config";
 import { ProviderError } from "../server/core/provider";
 import type { Task } from "../server/core/employee";
 import { EMPLOYEE_DECISION_RULES } from "../server/core/prompt";
@@ -1989,6 +1990,14 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert.equal(main, 4);
     assert.equal(requests.length, 2);
     assert.deepEqual(judges, ["p/light", "p/code"]);
+    const auditRow = rows.find(r => r.name === "task_complete")!;
+    assert.deepEqual(auditRow.diagnostics?.deliveryReview?.map(a => [a.model, a.retry, a.outcome]), [
+      ["p/light", false, "upstream_timeout"], ["p/code", true, "upstream_timeout"],
+    ]);
+    assert(!auditRow.text?.includes("p/light"));
+    assert.equal(redactMessageForViewer(auditRow, false).diagnostics, undefined);
+    assert.equal(redactMessageForViewer(auditRow, true).diagnostics?.deliveryReview?.length, 2);
+    assert(!JSON.stringify(auditRow.diagnostics).includes(claim));
     assert.equal(requests[0].memoryCandidates.length, 2);
     assert.equal(requests[0].proposal.body, body);
     assert(!rows.some(r => r.name === "task_wait"));
@@ -2011,5 +2020,51 @@ test("audit outages pause once, preserve the exact draft and release only approv
     const stored = (await employee.state()).memories;
     assert(stored.some(m => m.claim === claim && m.status === "active"));
     assert(!stored.some(m => m.claim === wrong));
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("repeated evidence refusals pause with a draft, new work resets the streak and manual repair stays unapproved", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, employee, add, segment } = ready;
+  await enableScheduler(ready);
+  const body = "项目核查结果。".repeat(70);
+  let main = 0, approved = false, reviews = 0;
+  try {
+    engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") {
+        reviews++;
+        const input = JSON.parse(rows[0].text!);
+        return { role: "assistant", text: JSON.stringify({ passed: approved, basis: "receipts",
+          refs: [input.receipts[0].ref], missing: approved ? [] : ["缺少测试结果"] }) };
+      }
+      main++;
+      if (main === 1 || main === 4) return call("read" + main, "read", { path: process.cwd() + (main === 1 ? "/package.json" : "/tsconfig.json") });
+      if (main === 7) return { role: "assistant", text: "待补证" }; // automatic recovery starts a new run
+      if (main > 9) throw Error("unbounded repair");
+      return { ...call("complete" + main, "task_complete", { evidence: "配置已读取", summary: "已核对" }),
+        model: "p/light", text: main === 2 ? body : "" };
+    };
+    const recovered = await segment(await add("核查项目配置并给出报告"));
+    assert.equal(recovered.reviewFailures?.count, 2);
+    assert.equal(reviews, 2);
+    const task = await segment(recovered);
+    assert.equal(task.status, "waiting");
+    assert.equal(main, 8);
+    assert.equal(reviews, 3);
+    assert.equal(task.reviewFailures?.count, 3);
+    assert.equal(task.waitingAssist?.quickActions?.[0].reply, "继续补证");
+    assert.match(task.waiting!, /缺少测试结果/);
+    assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
+    assert(!task.deliverable);
+    await employee.control({ action: "answer", id: task.id, text: "继续补证" });
+    const resumed = employee.task(await employee.state(), task.id);
+    assert(!resumed.approvedPartial);
+    assert(!resumed.reviewFailures);
+    assert.equal(resumed.revision, task.revision);
+    approved = true;
+    const done = await segment(task);
+    assert.equal(done.status, "done");
+    assert.equal(done.deliverable, body);
+    assert.equal(reviews, 4);
   } finally { await engine.close(); await store.close(); }
 });

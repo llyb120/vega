@@ -741,6 +741,10 @@ export function redactMessageForViewer<T extends Record<string, any>>(
     delete copy.executorModel;
     changed = true;
   }
+  if (copy.diagnostics?.deliveryReview) {
+    delete copy.diagnostics;
+    changed = true;
+  }
   if (copy.role === "tool" && typeof copy.text === "string" && copy.text.includes('"executor"')) {
     try {
       const parsed = JSON.parse(copy.text);

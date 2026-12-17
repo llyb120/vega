@@ -1,7 +1,7 @@
 <script setup vapor>
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ConversationTimeline from "./ConversationTimeline.vue";
-import { executionMessage } from "./conversation.js";
+import { executionErrorSummary, executionMessage } from "./conversation.js";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "./chat-history.js";
@@ -52,6 +52,19 @@ const executionMessages = computed(() => {
   return messages.value.map(m => executionMessage(m, historical));
 });
 const errorCount = computed(() => executionMessages.value.reduce((count, m) => count + (m?.error ? 1 : 0), 0));
+const errorSummary = computed(() => session.value?.asyncCoordinator ? executionErrorSummary(executionMessages.value) : "");
+const reviewOutcomes = {
+  received: "已收到回执", failed: "请求失败", cancelled: "已取消", first_output: "首个输出超时",
+  idle: "输出中断超时", total: "总时长超限", upstream_timeout: "上游超时",
+};
+function reviewTiming(a) {
+  const seconds = ms => ms == null ? "无" : (ms / 1000).toFixed(2) + " 秒";
+  return [
+    "第 " + a.section + " 段" + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
+    "输入 " + a.inputChars + " 字符", "首个输出 " + seconds(a.firstOutputMs), "首段正文 " + seconds(a.firstTextMs),
+    "推理 " + seconds(a.thinkingMs), "耗时 " + seconds(a.elapsedMs),
+  ].filter(Boolean).join(" · ");
+}
 const displayedRawMessages = computed(() => (errorsOnly.value ? executionMessages.value.filter((m) => m?.error) : executionMessages.value));
 const isRawOpen = (key) => (key in rawOpened.value ? rawOpened.value[key] : expandAll.value);
 function onRawToggle(key, isOpen) {
@@ -378,7 +391,7 @@ onBeforeUnmount(() => { version++; });
   <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="backLabel || (debug ? '调试会话' : '返回工作区')" @back="emit('back')">
     <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
     <button v-if="messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
-    <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" title="仅显示失败/报错项" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
+    <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
     <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
     <button v-if="debug" type="button" class="sm" :aria-pressed="raw" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
     <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span class="hide-mobile">{{ exporting ? '导出中…' : '导出会话' }}</span></button>
@@ -393,6 +406,7 @@ onBeforeUnmount(() => { version++; });
       @scroll.passive="onScroll"
     >
     <div class="session-inner">
+    <p v-if="errorsOnly && errorSummary" class="callout info session-note" role="status">已加载记录中有{{ errorSummary }}</p>
     <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。</template></span></p>
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
     <div v-if="error" class="banner error" role="alert">
@@ -433,6 +447,7 @@ onBeforeUnmount(() => { version++; });
           <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
           <template v-if="isRawOpen('tool-' + (message.seq || i))">
             <pre>{{ formatToolText(message.text) }}</pre>
+            <p v-for="(attempt, index) in message.diagnostics?.deliveryReview" :key="index" class="session-note">{{ reviewTiming(attempt) }}</p>
             <img
               v-for="(image, n) in message.images || []"
               :key="n"

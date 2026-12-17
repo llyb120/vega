@@ -21,6 +21,26 @@ export function executionMessage(message, historical = false) {
   return { ...message, role: "tool", name: "后台执行结果", backgroundReceipt: true, error: message.error || failed };
 }
 
+export function executionErrorSummary(messages) {
+  const counts = { 复核超时: 0, 复核不可用: 0, 复核退回: 0, 工具失败: 0, 自动恢复: 0, 其他错误: 0 };
+  for (const m of messages) {
+    if (!m?.error) continue;
+    let label = m.role === "tool" ? "工具失败" : "其他错误";
+    if (m.role === "tool" && m.name === "task_complete") {
+      try {
+        const result = JSON.parse(m.text);
+        if (result?.code === "delivery_review_unavailable")
+          label = result.missing?.[0]?.startsWith?.("交付复核超时") ? "复核超时" : "复核不可用";
+        if (result?.code === "delivery_evidence_missing") label = "复核退回";
+      } catch { /* A plain-text argument error remains a tool error. */ }
+    } else if (m.role === "assistant" && !m.model && m.text?.startsWith("本轮未完成，将在原会话恢复")) {
+      label = "自动恢复";
+    }
+    counts[label]++;
+  }
+  return Object.entries(counts).filter(([, n]) => n).map(([name, n]) => name + " " + n).join(" · ");
+}
+
 export function groupTurns(messages) {
   const turns = [];
   let current;
