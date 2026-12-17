@@ -26,6 +26,9 @@ RUN set -eu; mkdir -p /out; \
     done
 
 FROM node:24-bookworm-slim AS build
+# Build-stage only. Do not change the runtime heap or local debug builds.
+ARG VEGA_BUILD_HEAP_MB=1536
+ENV VEGA_CONTAINER_BUILD=1 NODE_OPTIONS="--max-old-space-size=${VEGA_BUILD_HEAP_MB}"
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
