@@ -5,6 +5,7 @@ import EmployeeAvatar from "./EmployeeAvatar.vue";
 import GroupAvatar from "./GroupAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
+import { BUILD_TITLE, BUILD_VERSION } from "./build-info.js";
 import {
   applySidebarOrder,
   emptySidebarOrder,
@@ -277,7 +278,10 @@ const createButtonTitle = computed(() => {
     <div class="sidebar-brand">
       <button type="button" class="icon rail-only" data-nav-trigger aria-label="展开导航" title="展开导航" @click="emit('expand')"><Icon name="menu" /></button>
       <span class="brand-mark" aria-hidden="true">V</span>
-      <strong class="nav-label">Vega · 织女星计划</strong>
+      <span class="brand-text nav-label">
+        <strong class="truncate">Vega · 织女星计划</strong>
+        <span v-if="BUILD_VERSION" class="brand-version" :title="BUILD_TITLE">{{ BUILD_VERSION }}</span>
+      </span>
       <button type="button" class="icon close-navigation" aria-label="关闭导航" @click="emit('close')"><Icon name="close" /></button>
     </div>
 
@@ -423,7 +427,10 @@ const createButtonTitle = computed(() => {
 .sidebar-inner { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .sidebar-brand { display: flex; align-items: center; gap: 8px; flex: none; height: 52px; padding: 0 10px 0 12px; }
 .sidebar-brand .brand-mark { width: 26px; height: 26px; border-radius: 8px; font-size: 13px; }
-.sidebar-brand strong { font-size: 14.5px; }
+.brand-text { display: grid; flex: 1; min-width: 0; gap: 1px; }
+.sidebar-brand strong { font-size: 14.5px; line-height: 1.2; }
+.brand-version { width: fit-content; color: var(--faint); font-family: var(--mono); font-size: 10px; font-weight: 400; line-height: 1.1; letter-spacing: .04em; font-variant-numeric: tabular-nums; opacity: .72; transition: opacity .15s ease; }
+.brand-version:hover { opacity: 1; }
 .close-navigation { margin-left: auto; display: none; }
 .rail-only { display: none; }
 .sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 6px 8px; scrollbar-width: thin; }

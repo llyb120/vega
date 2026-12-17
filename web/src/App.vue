@@ -36,6 +36,7 @@ import { openImageLightbox } from "./image-lightbox.js";
 import { hasActionModifier, isImeEvent } from "./mention.js";
 import { mergeChatSnapshot, useUnread } from "./unread.js";
 import { ADMIN_PAGES, EMPLOYEE_TABS, parseRoute, formatRoute } from "./router.js";
+import { BUILD_TITLE, BUILD_VERSION } from "./build-info.js";
 
 const SettingsView = defineVaporAsyncComponent(() => import("./SettingsView.vue"));
 const WorkspaceFilesView = defineVaporAsyncComponent(() => import("./WorkspaceFilesView.vue"));
@@ -2883,7 +2884,13 @@ const unread = useUnread(
   <div v-if="authChecking" class="auth-splash" aria-busy="true"></div>
   <main v-else-if="!authenticated" class="login">
     <aside class="login-aside" aria-hidden="true">
-      <div class="login-brand"><span class="brand-mark">V</span>Vega · 织女星计划</div>
+      <div class="login-brand">
+        <span class="brand-mark">V</span>
+        <span class="login-brand-text">
+          <span>Vega · 织女星计划</span>
+          <span v-if="BUILD_VERSION" class="login-brand-version" :title="BUILD_TITLE">{{ BUILD_VERSION }}</span>
+        </span>
+      </div>
       <div class="login-pitch">
         <h1>把目标交给热心市民，<br />你只处理需要决定的事。</h1>
         <ul>
