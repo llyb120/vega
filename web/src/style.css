@@ -426,6 +426,37 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .markdown-table th, .markdown-table td { min-width: 80px; max-width: 40ch; padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 .markdown-table tr:last-child td { border-bottom: 0; }
 .markdown-table th { background: var(--surface-2); color: var(--text-2); font-weight: 600; font-size: 12px; }
+/* Fit the detail pane. Give shrink-to-fit chat bubbles an intrinsic size even with inline size containment. */
+.report-table { container-type: inline-size; contain-intrinsic-inline-size: 540px; }
+.report-table table { width: 100%; font-variant-numeric: tabular-nums; }
+.report-table th, .report-table td { min-width: 5em; max-width: none; padding-block: 8px; overflow-wrap: anywhere; }
+.report-table :where(td[rowspan]) { background: var(--surface); border-right: 1px solid var(--border); }
+.report-table :where(td[rowspan]:last-child) { border-right: 0; border-left: 1px solid var(--border); }
+.report-table tbody tr:hover td { background: var(--surface-2); }
+.markdown-body a.report-source {
+  display: inline-block; max-width: 100%; vertical-align: baseline; padding: 1px 6px; margin-block: 2px;
+  font-size: 12px; line-height: 1.55; font-weight: 500; text-decoration: none;
+  border: 0; border-radius: 5px; color: var(--accent-text); background: var(--accent-soft);
+}
+.report-source::after { content: " ↗"; }
+.markdown-body a.report-source:hover { text-decoration: underline; }
+@container (max-width: 540px) {
+  .can-stack table, .can-stack tbody { display: block; }
+  .can-stack thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .can-stack tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 4px; }
+  .can-stack tr + tr { border-top: 1px solid var(--border); }
+  .can-stack td[data-label] { min-width: 0; border: 0; padding: 4px 6px; }
+  .can-stack td[rowspan] { grid-column: 1 / -1; order: -1; }
+  .can-stack td::before { content: attr(data-label); display: block; color: var(--text-2); font-size: 12px; font-weight: 600; }
+  .can-stack td[rowspan]::before { display: inline; margin-right: 8px; }
+}
+@container (315px < width <= 540px) {
+  .can-stack .series-continuation:not(:has(td:nth-child(3))) td::before { display: none; }
+}
+@container (max-width: 315px) {
+  .can-stack tr { grid-template-columns: minmax(0, 1fr); }
+  .can-stack tr td[data-label]::before { display: inline; margin-right: 8px; }
+}
 .markdown-body img { display: block; max-width: 100%; height: auto; margin: 6px 0; border-radius: var(--r-md); cursor: zoom-in; transition: opacity .15s, box-shadow .15s; }
 .markdown-body img:hover { box-shadow: 0 0 0 2px var(--accent-ring); }
 .markdown-body a img { cursor: pointer; }

@@ -42,6 +42,17 @@ test("HTML export renders tables and absolute blob images", () => {
   assert.match(html, /<h1 class="doc-title">测试结果<\/h1>/);
 });
 
+test("report previews use the readable layout while request text and spreadsheet cells retain raw values", () => {
+  const url = "https://docs.example.test/catalog/2026/volume-pricing";
+  const markdown = `单位 | 用量 | 单价 | 来源\n--- | --- | --- | ---\n件 | 1;2;3 | 9;8;7 | ${url}`;
+  const html = buildResultHtmlDocument({ request: url, markdown });
+  assert.ok(html.includes(`>${url}</a></p></section>`));
+  assert.ok(html.includes(`title="${url}">docs.example.test</a>`));
+  assert.equal((html.match(/rowspan="3"/g) || []).length, 2);
+  const sheet = strFromU8(unzipSync(buildXlsxBytes(markdown))["xl/worksheets/sheet1.xml"]);
+  for (const value of ["1;2;3", "9;8;7", url]) assert.ok(sheet.includes(value));
+});
+
 test("XLSX export prefers markdown tables and falls back to plain lines", () => {
   const table = buildXlsxBytes("| 用例号 | 优先级 |\n| --- | --- |\n| TC-01 | P0 |");
   const files = unzipSync(table);
