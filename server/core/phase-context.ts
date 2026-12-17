@@ -74,6 +74,7 @@ export type TaskBriefPhaseEntry = {
   visitedUrls?: { url: string; title?: string }[];
   tabs?: { tabTag: string; url: string; title?: string }[];
   screenshots?: { url: string }[];
+  videos?: { url: string }[];
   documentPaths?: string[];
   errors?: string[];
   captures?: number;
@@ -325,6 +326,7 @@ function buildMergedEvidenceForVerification(
     visitedUrls: merged.visitedUrls || [],
     tabs: merged.tabs || [],
     screenshots: merged.screenshots || [],
+    videos: merged.videos,
     documentPaths: merged.documentPaths || [],
     errors: merged.errors || [],
   };
@@ -440,6 +442,7 @@ export async function recordPhaseInBrief(
     ...(browserEv?.visitedUrls?.length ? { visitedUrls: browserEv.visitedUrls.slice(0, 12) } : {}),
     ...(browserEv?.tabs?.length ? { tabs: browserEv.tabs.slice(-6) } : {}),
     ...(browserEv?.screenshots?.length ? { screenshots: browserEv.screenshots.slice(-8).map((s) => ({ url: s.url })) } : {}),
+    ...(browserEv?.videos?.length ? { videos: browserEv.videos } : {}),
     ...(browserEv?.documentPaths?.length ? { documentPaths: browserEv.documentPaths.slice(0, 8) } : {}),
     ...(browserEv?.errors?.length ? { errors: browserEv.errors.slice(0, 6) } : {}),
     ...(uiCaptures ? { captures: uiCaptures } : {}),
@@ -469,6 +472,7 @@ export async function recordPhaseInBrief(
         12,
       ).map((url) => ({ url }));
       const mergedDocs = uniqStrings([...(prev.documentPaths || []), ...(nextEntry.documentPaths || [])], 10);
+      const videos = [...new Set([...(prev.videos || []), ...(nextEntry.videos || [])].map(v => v.url))].slice(-4);
       const sumOpt = (a?: number, b?: number) => {
         const total = (a || 0) + (b || 0);
         return total > 0 ? total : undefined;
@@ -502,6 +506,7 @@ export async function recordPhaseInBrief(
         ...(mergedUrls.size ? { visitedUrls: [...mergedUrls.values()].slice(-16) } : {}),
         ...(mergedTabs.size ? { tabs: [...mergedTabs.values()].slice(-8) } : {}),
         ...(mergedShots.length ? { screenshots: mergedShots } : {}),
+        ...(videos.length ? { videos: videos.map(url => ({ url })) } : {}),
         ...(mergedDocs.length ? { documentPaths: mergedDocs } : {}),
         ...(mergedCaptures !== undefined ? { captures: mergedCaptures } : {}),
         ...(mergedDiffs !== undefined ? { diffs: mergedDiffs } : {}),
@@ -615,6 +620,7 @@ function derivePhasesFromParentMessages(parentRows: readonly Message[], redact?:
       ...(Array.isArray(parsed?.oomBlocked) && parsed.oomBlocked.length ? { oomBlocked: parsed.oomBlocked.slice(0, 8) } : {}),
       ...(Array.isArray(ev?.visitedUrls) && ev.visitedUrls.length ? { visitedUrls: ev.visitedUrls.slice(0, 12) } : {}),
       ...(Array.isArray(ev?.tabs) && ev.tabs.length ? { tabs: ev.tabs.slice(-6) } : {}),
+      ...(Array.isArray(ev?.videos) && ev.videos.length ? { videos: ev.videos.slice(-4) } : {}),
       ...(Array.isArray(ev?.screenshots) && ev.screenshots.length ? { screenshots: ev.screenshots.slice(-8).map((s: any) => ({ url: String(s?.url || "") })).filter((s: any) => s.url) } : {}),
       ...(Array.isArray(ev?.documentPaths) && ev.documentPaths.length ? { documentPaths: ev.documentPaths.slice(0, 8) } : {}),
       ...(Array.isArray(ev?.errors) && ev.errors.length ? { errors: ev.errors.slice(0, 6) } : {}),
@@ -917,6 +923,7 @@ export async function buildPhaseContextBrief(
       if (p.visitedUrls?.length) meta.push(`URL=${p.visitedUrls.slice(0, 3).map((u) => u.url).join(", ")}`);
       if (p.tabs?.length) meta.push(`tabs=${p.tabs.slice(-3).map((t) => `${t.tabTag}`).join(",")}`);
       if (p.screenshots?.length) meta.push(`截图=${p.screenshots.length}`);
+      if (p.videos?.length) meta.push(`验证视频=${p.videos.at(-1)!.url}`);
       if (p.captures) meta.push(`抓图=${p.captures}`);
       if (p.diffs) meta.push(`对比=${p.diffs}`);
       if (p.specChecks) meta.push(`断言=${p.specChecks}`);
@@ -1087,6 +1094,7 @@ export async function executePhaseContextTool(
         filesChanged: p.filesChanged?.length || 0,
         visitedUrls: p.visitedUrls?.length || 0,
         screenshots: p.screenshots?.length || 0,
+        ...(p.videos?.length ? { videos: p.videos } : {}),
         ...(p.captures ? { captures: p.captures } : {}),
         ...(p.diffs ? { diffs: p.diffs } : {}),
         ...(p.specChecks ? { specChecks: p.specChecks } : {}),
@@ -1745,6 +1753,7 @@ export async function inspectTaskContext(
       if (p.failedChecks?.length) details.push(`失败校验：${p.failedChecks.slice(0, 4).join("；")}`);
       if (p.visitedUrls?.length) details.push(`访问页面：${p.visitedUrls.slice(0, 6).map((u) => u.title ? `${u.title} (${u.url})` : u.url).join("；")}`);
       if (p.screenshots?.length) details.push(`截图(${p.screenshots.length})：${p.screenshots.slice(-4).map((s) => s.url).join("，")}`);
+      if (p.videos?.length) details.push(`验证视频 ${p.videos.map(v => v.url).join("，")}`);
       if (p.errors?.length) details.push(`报错：${p.errors.slice(0, 4).join("；")}`);
       return [
         `${idx + 1}. [${p.role}] phaseSession=${p.phaseSession} (${p.status})`,

@@ -157,9 +157,31 @@
           "type": "string",
           "maxLength": 4000,
           "description": "可选：简短说明本批动作意图"
+        },
+        "record": {
+          "type": "boolean",
+          "description": "交互验收的关键操作优先设 true，暂存本批真实画面并返回 clipId，核对结果后用 browser_video 选片。探索、试错、纯等待、登录、敏感页面或仅需截图时省略。"
         }
       },
       "required": ["steps"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "browser_video",
+    "description": "将本轮已核实的关键交互片段按实际执行顺序合成一条 MP4。只选能证明结论的最短路径，排除试错、纠错、重复和敏感内容。仅处理已采集画面，不重演操作。将 video.url 原样交回主控。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "clips": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "description": "从本轮 browser_act 回执逐字复制已确认的 clipId。未选片段不进入视频。"
+        }
+      },
+      "required": ["clips"],
       "additionalProperties": false
     }
   },

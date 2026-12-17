@@ -11,7 +11,7 @@ import type { Obj } from "./util";
 import { omittable } from "./tool-args";
 import { MEMORY_CLAIM_MAX } from "./memory";
 
-export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交）。验证类产物须有具体结论和可核对的证据（截图、实测数据或测试输出等），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
+export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交）。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
 
 /**
  * Model-facing tools are narrow, per-purpose schemas. Each one maps onto the existing internal
@@ -230,7 +230,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           step: int("当前完整计划中的步骤序号，从 1 开始，不是数组下标或消息编号", { minimum: 1, maximum: 50 }),
           text: str("可选：产物的完整 Markdown 正文（含站内截图的阶段报告优先用此字段，界面可直接看图并支持带图导出 HTML/PDF），不写进对话正文", { minLength: 1, maxLength: 64000 }),
           ref: int("可选：已写出的产物正文消息编号，或包含 textRef 的工具回执编号；与 text 二选一", { minimum: 1 }),
-          paths: { type: "array", minItems: 1, maxItems: 16, items: str("当前工作区或云端个人目录内的产物文件绝对路径", { minLength: 1, maxLength: 4096 }), description: "可选：本步骤生成的文件（如 .zip、.xlsx、.pdf、构建包等二进制/非 Markdown 报告文件），系统读取并保存快照供用户下载；接受当前执行端工作区或云端用户 home/tmp 内的普通文件，单个不超过 25MiB、合计不超过 64MiB。含站内截图（/api/files/、/api/blobs/ 或截图文件名）的 Markdown 报告勿写成 .md 附件，改用 stepOutput.text；不要包含凭据。" },
+          paths: { type: "array", minItems: 1, maxItems: 16, items: str("产物文件绝对路径或当前任务 browser_video 返回的 video.url", { minLength: 1, maxLength: 4096 }), description: "可选：本步骤生成的文件（如 .zip、.xlsx、.pdf、构建包等二进制/非 Markdown 报告文件），系统读取并保存快照供用户下载；接受当前执行端工作区或云端用户 home/tmp 内的普通文件，单个不超过 25MiB、合计不超过 64MiB。含站内截图（/api/files/、/api/blobs/ 或截图文件名）的 Markdown 报告勿写成 .md 附件，改用 stepOutput.text；不要包含凭据。" },
           preview: previewSpec("可选：阶段性的纯前端静态网页产物目录（含入口 HTML 与相对路径静态资源），系统快照托管为鉴权沙盒预览地址供已登录用户新窗口打开；仅作中间产物，最终主交付须在 task_complete.preview 提交，勿用无登录态浏览器猜测域名访问"),
         }, ["step"], `${STEP_OUTPUT_RULE} 明确填写 text、paths、preview 或正文 ref；系统单独展示并允许导出/下载/预览。已交付的产物不重复发送，已有最终报告覆盖的内容除非明确要求单独导出，否则省略。每任务最多 50 条。草稿、未执行或未验证项须如实说明。`) },
       ["message"]));
@@ -362,7 +362,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           summary: str("交付摘要，1–400 字（务必控制在 150 字以内）；第一句直接回答用户，写明实际成果、重要限制或需用户处理事项，避免仅写已完成（若有交付的代码分支，须明确写明交付分支名），勿超 400 字、勿写小标题清单", { minLength: 1, maxLength: 400 }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
-          files: { type: "array", minItems: 1, maxItems: 16, items: str("当前工作区或云端个人目录内的交付文件绝对路径", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
+          files: { type: "array", minItems: 1, maxItems: 16, items: str("交付文件绝对路径或当前任务 browser_video 返回的 video.url", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
           caveats: { type: "array", minItems: 1, maxItems: 12, items: str("未验证、受限或延后项说明，1–240 字", { minLength: 1, maxLength: 240 }), description: "可选：精简列出本次交付中未验证、受环境限制或延后处理的注意事项（非空时系统将标注本次交付为部分交付）" },
           preview: previewSpec("纯前端静态网页/应用产物目录（含入口 HTML 与相对路径资源）：系统快照托管为鉴权沙盒预览并在聊天与任务详情提供「新窗口打开」。未指定外部目标主机/平台时，直接用此字段交付或发布静态网页，勿在执行环境自起常驻服务替代") }));
     }

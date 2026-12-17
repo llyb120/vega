@@ -51,6 +51,7 @@ import {
   extractAnimatedFrame,
   extractAnimatedFrames,
   extractVideoFrames,
+  findFfmpegBinaries,
   formatMediaTime,
   formatVideoMetadataSummary,
   inspectAnimatedImage,
@@ -65,6 +66,7 @@ import {
   videoMimeForPath,
   withTempVideoFile,
 } from "./media";
+import { BrowserClips, verificationAttachment } from "./browser-video";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
 import {
   createBufferXlsxSource,
@@ -559,6 +561,7 @@ export class Tools {
   /** Message attachments put on disk for this run (see attachments.ts). */
   attachments: AttachmentFiles;
   private browserTab?: string;
+  private readonly clips = new BrowserClips();
   private usedBrowsers = new Set<Awaited<ReturnType<Engine["chromeFor"]>>>();
   /** 本机 SSH 密钥只取一次（每次运行）。 */
   private localSsh?: Promise<string>;
@@ -1405,6 +1408,7 @@ export class Tools {
                 "browser_view",
                 "browser_act",
                 "browser_debug",
+                "browser_video",
                 ...UI_POLISH_TOOLS,
                 ...UI_POLISH_READONLY_TOOLS,
               ]
@@ -2617,8 +2621,7 @@ export class Tools {
     const files: { name: string; data: Buffer; reviewPath?: string }[] = [];
     let cachedCloudRoots: Promise<string[]> | undefined;
     let total = 0;
-    const collect = async (input: string) => {
-      assert(typeof input === "string" && input.trim() && input.length <= 4096 && !forbidden.test(input), "产物路径无效或指向凭据文件");
+    const workspaceAttachment = async (input: string) => {
       const endpoint = await this.resolveEndpoint(undefined, input);
       const agent = endpoint.agent, fs = endpoint.cloud?.fs || filesystem;
       const roots = agent ? [endpoint.cwd] : await (cachedCloudRoots ??= this.allowedArtifactRoots());
@@ -2643,11 +2646,18 @@ export class Tools {
         assert(info.size <= ATTACHMENT_BYTES, "单个交付产物文件不能超过 25MiB");
         data = await fs.readFile(path);
       }
+      return { name: safeFileName(path), data, ...(this.deliveryReview && channel === "complete" && !agent && { reviewPath: path }) };
+    };
+    const collect = async (input: string) => {
+      assert(typeof input === "string" && input.trim() && input.length <= 4096 && !forbidden.test(input), "产物路径无效或指向凭据文件");
+      const file = input.startsWith("/api/files/")
+        ? await verificationAttachment(this.engine.store.files, this.session, input)
+        : await workspaceAttachment(input);
+      const { name, data } = file;
       total += data.length;
       assert(data.length <= ATTACHMENT_BYTES && total <= ATTACHMENTS_BYTES, "交付产物文件超出限制：单个不超过 25MiB，合计不超过 64MiB");
       for (const secret of this.engine.redactors.get(this.session.id)?.values || [])
         assert(!secret || !data.includes(Buffer.from(secret)), "交付产物文件含有本轮凭据，不能交付");
-      const name = safeFileName(path);
       if (markdownHasInternalImages(name, data)) {
         assert(
           false,
@@ -2656,7 +2666,7 @@ export class Tools {
             : `Markdown 文件「${name}」包含站内图片链接（/api/files/、/api/blobs/ 或任务截图文件名），作为附件下载后无登录态无法显示图片；请改为把阶段报告通过 task_progress.stepOutput.text 输出、把最终报告直接写进回复正文交付（界面会直接渲染图片并支持带图导出 HTML/PDF），不要把含站内截图的 .md 放进 files。`,
         );
       }
-      return { name, data, ...(this.deliveryReview && channel === "complete" && !agent && { reviewPath: path }) };
+      return file;
     };
     // Bound in-flight buffers and preserve the declared file order. Keep client
     // requests, step outputs and the legacy scheduler on their original path.
@@ -3249,6 +3259,14 @@ export class Tools {
   }
   private async chrome(a: Obj): Promise<Outcome> {
     this.assertBrowserScene();
+    if (a.operation === "browser_video") {
+      const video = await this.clips.export(a.clips, this.engine.store.files, this.session, this.signal)
+        .catch(() => { this.signal.throwIfAborted(); return undefined; });
+      return video ? { value: { ok: true, video } } : {
+        value: { ok: false, reason: "片段不可用或视频编码失败。请改用已有截图或观测回执，勿重放操作" },
+        error: true,
+      };
+    }
     // Task sessions first inherit the same account's login state on authorized sites from other online devices
     // (add-only, never blocking on failure).
     if (this.session.taskId) {
@@ -3288,6 +3306,7 @@ export class Tools {
         closed: (tag) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
         exclusive: !!this.engine.active?.has(this.session.id),
         ...(inventory ? { inventory: true } : {}),
+        ...(a.record === true && !this.engine.uiPatches?.activeCount(this.session.id) && await findFfmpegBinaries() ? { clips: this.clips } : {}),
       },
     ).catch((error: unknown) => {
       if (inventory && /timeout|超时/i.test(String(error))) this.engine.browserPressure(this.session);
@@ -4423,6 +4442,7 @@ export class Tools {
     return runOnFile(input.filePath);
   }
   async close(workspaceIdle?: Promise<void>) {
+    this.clips.clear();
     try {
       await this.engine.uiPatches.clearSession(this.session.id).catch(() => {});
       if (workspaceIdle) void workspaceIdle.then(() => this.keys.clear()).catch(() => {});

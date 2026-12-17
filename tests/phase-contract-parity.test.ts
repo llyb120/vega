@@ -50,9 +50,11 @@ test("chromeRules(names) filters advertised tools dynamically while keeping CHRO
     "browser_view",
     "browser_act",
     "browser_debug",
+    "browser_video",
     ...UI_POLISH_TOOLS,
   ]);
   const uiRules = chromeRules(uiPolishSet);
+  assert.ok(uiRules.includes("browser_video(clips="));
   assert.ok(!uiRules.includes("browser_eval"), "ui_polish chromeRules must not advertise browser_eval");
   assert.ok(!uiRules.includes("browser_download"), "ui_polish chromeRules must not advertise browser_download");
   assert.ok(!uiRules.includes("browser_experience"), "ui_polish chromeRules must not advertise browser_experience");
@@ -71,10 +73,12 @@ test("chromeRules(names) filters advertised tools dynamically while keeping CHRO
     "browser_download",
     "browser_debug",
     "browser_experience",
+    "browser_video",
     "ui_capture_element",
     "ui_sample_pixels",
   ]);
   const browserRules = chromeRules(browserAgentSet);
+  assert.ok(browserRules.includes("browser_act(record=true)"));
   assert.ok(browserRules.includes("browser_eval"));
   assert.ok(browserRules.includes("browser_experience"));
   assert.ok(browserRules.includes("只读视觉/像素采样工具 ui_capture_element / ui_sample_pixels"));
@@ -82,6 +86,7 @@ test("chromeRules(names) filters advertised tools dynamically while keeping CHRO
 
   // Minimal set without debug/eval/ui_* omits all absent tool mentions
   const minimal = chromeRules(new Set(["browser_tabs", "browser_view", "browser_act"]));
+  assert.ok(!minimal.includes("browser_video"));
   assert.ok(!minimal.includes("browser_eval"));
   assert.ok(!minimal.includes("browser_debug"));
   assert.ok(!minimal.includes("browser_experience"));

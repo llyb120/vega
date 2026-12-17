@@ -6,6 +6,7 @@ import sharp from "sharp";
 import { WebSocket } from "ws";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
+import { BrowserClips } from "../server/core/browser-video";
 import { Store } from "../server/core/store";
 import { processScreenshot, ShotMapping, visionScale } from "../server/core/browser-annotate";
 import type { Obj } from "../server/core/util";
@@ -81,7 +82,7 @@ test("ChromeBridge supports /health, /pair, /ws hello+command push+reply, and or
   const health = await (await fetch(`${base}/health`, { headers: { origin: extOrigin } })).json() as any;
   assert.equal(health.ok, true);
   assert.equal(health.app, "vega");
-  assert.equal(health.version, "0.2.9");
+  assert.equal(health.version, "0.2.10");
 
   const clientId = "11111111-1111-4111-8111-111111111111";
   const pairRes = await fetch(`${base}/pair`, {
@@ -131,7 +132,7 @@ test("ChromeBridge supports /health, /pair, /ws hello+command push+reply, and or
 
   const hello = await helloPromise;
   assert.equal(hello.type, "hello");
-  assert.equal(hello.version, "0.2.9");
+  assert.equal(hello.version, "0.2.10");
   assert.equal(hello.runtime, "/* runtime v6 */");
 
   const tabsRes = await bridge.request("tabs", {});
@@ -215,6 +216,18 @@ test("unified browser_tabs / browser_view / browser_act / browser_eval / browser
   assert.equal(actCall.args.steps[2].x, 100);
   assert.equal(actCall.args.steps[2].y, 120);
   assert.equal(actCall.args.steps[3].op, "dismiss");
+  assert.equal(actCall.args.record, undefined);
+
+  // An older extension can execute the action and return a normal observation without frames.
+  const hooks = { clips: new BrowserClips(), used: async () => {}, opened: async () => {} };
+  const fallback = await chrome.execute("owner", ".", {
+    operation: "browser_act", record: true, steps: [{ op: "click", id: 1 }],
+  }, undefined, [], hooks);
+  assert.equal(reqs.findLast(r => r.op === "act")?.args.record, true);
+  assert.equal(reqs.filter(r => r.op === "act").length, 2, "no replay when a clip is missing");
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.clipId, undefined);
+  assert.match(fallback.videoSkipped, /勿重放/);
 
   // browser_eval without view skips screenshot re-encode.
   const evaluated = await chrome.execute("owner", ".", { operation: "browser_eval", code: "({ count: 42 })" });
