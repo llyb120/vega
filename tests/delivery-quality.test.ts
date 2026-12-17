@@ -71,7 +71,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   ].join("\n");
   const message = { role: "assistant", delivery: true, text: "**" + receipt.heading + "**\n\n" + receipt.body, files: [task.deliverableFiles[0]], preview: task.preview };
   const html = `<!doctype html><meta charset="utf-8"><style>body{display:flex!important;align-items:flex-start;gap:18px;overflow:auto!important;padding:12px}main{background:var(--surface);height:auto!important;flex:none}#chat{width:340px}#result{display:none}</style>
-    <main id="wide" style="width:680px"></main><main id="mobile" style="width:320px"></main><main id="chat"></main><pre id="result"></pre>
+    <main id="wide" style="width:680px"></main><main id="mobile" style="width:320px"></main><main id="chat"><div id="receipt"></div><div id="table-only"></div></main><pre id="result"></pre>
     <script type="module">
       import { createApp, h, nextTick, vaporInteropPlugin } from "vue";
       import TaskDetail from "/src/TaskDetail.vue";
@@ -81,8 +81,11 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
       try {
         const render = (id, component, props) => createApp({render: () => h(component, props)}).use(vaporInteropPlugin).mount(id);
         for (const id of ["#wide", "#mobile"]) render(id, TaskDetail, { task: ${JSON.stringify({ ...task, result: report })}, readonly: true });
-        render("#chat", ChatMessage, { message: ${JSON.stringify(message)}, name: "小周" });
+        render("#receipt", ChatMessage, { message: ${JSON.stringify(message)}, name: "小周" });
+        render("#table-only", ChatMessage, { message: { role: "assistant", delivery: true, text: ${JSON.stringify(report.split("\n\n")[0])} }, name: "小周" });
         await nextTick();
+        const bubble = document.querySelector("#table-only .markdown-table");
+        if (!bubble || bubble.clientWidth < 180 || bubble.scrollWidth > bubble.clientWidth + 1) throw Error("table-only receipt collapsed or overflowed");
         const views = [...document.querySelectorAll(".task-detail")].map(root => {
           const panel = root.querySelector(".delivery-panel");
           const details = panel.querySelector("details");

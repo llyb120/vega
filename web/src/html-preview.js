@@ -57,7 +57,7 @@ blockquote{margin:0 0 8px;padding-left:12px;border-left:3px solid #c5cad8;color:
 .report-source::after{content:" ↗"}
 .report-source:hover{text-decoration:underline}
 @media screen{.report-table{container-type:inline-size}}
-@container (max-width:480px){
+@container (max-width:540px){
   .can-stack table,.can-stack tbody{display:block}
   .can-stack thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
   .can-stack tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:4px;border-bottom:1px solid #d0d5e0}
@@ -66,7 +66,7 @@ blockquote{margin:0 0 8px;padding-left:12px;border-left:3px solid #c5cad8;color:
   .can-stack td::before{content:attr(data-label);display:block;color:#4b5568;font-size:12px;font-weight:600}
   .can-stack td[rowspan]::before{display:inline;margin-right:8px}
 }
-@container (315px < width <= 480px){.can-stack .series-continuation:not(:has(td:nth-child(3))) td::before{display:none}}
+@container (315px < width <= 540px){.can-stack .series-continuation:not(:has(td:nth-child(3))) td::before{display:none}}
 @container (max-width:315px){
   .can-stack tr{grid-template-columns:minmax(0,1fr)}
   .can-stack tr td[data-label]::before{display:inline;margin-right:8px}

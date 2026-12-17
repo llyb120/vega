@@ -426,8 +426,8 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .markdown-table th, .markdown-table td { min-width: 80px; max-width: 40ch; padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 .markdown-table tr:last-child td { border-bottom: 0; }
 .markdown-table th { background: var(--surface-2); color: var(--text-2); font-weight: 600; font-size: 12px; }
-/* Delivery reports fit the detail pane. Keep native table scrolling for wide matrices. */
-.report-table { container-type: inline-size; }
+/* Fit the detail pane. Give shrink-to-fit chat bubbles an intrinsic size even with inline size containment. */
+.report-table { container-type: inline-size; contain-intrinsic-inline-size: 540px; }
 .report-table table { width: 100%; font-variant-numeric: tabular-nums; }
 .report-table th, .report-table td { min-width: 5em; max-width: none; padding-block: 8px; overflow-wrap: anywhere; }
 .report-table :where(td[rowspan]) { background: var(--surface); border-right: 1px solid var(--border); }
@@ -440,7 +440,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 }
 .report-source::after { content: " ↗"; }
 .markdown-body a.report-source:hover { text-decoration: underline; }
-@container (max-width: 480px) {
+@container (max-width: 540px) {
   .can-stack table, .can-stack tbody { display: block; }
   .can-stack thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   .can-stack tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 4px; }
@@ -450,7 +450,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   .can-stack td::before { content: attr(data-label); display: block; color: var(--text-2); font-size: 12px; font-weight: 600; }
   .can-stack td[rowspan]::before { display: inline; margin-right: 8px; }
 }
-@container (315px < width <= 480px) {
+@container (315px < width <= 540px) {
   .can-stack .series-continuation:not(:has(td:nth-child(3))) td::before { display: none; }
 }
 @container (max-width: 315px) {
