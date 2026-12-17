@@ -1,6 +1,7 @@
 import { defineNitroConfig } from "nitropack/config";
 export default defineNitroConfig({
   preset: "node-server",
+  sourceMap: process.env.VEGA_CONTAINER_BUILD !== "1",
   srcDir: "server",
   compatibilityDate: "2026-10-30",
   publicAssets: [

@@ -110,3 +110,10 @@ test("Resources is available in desktop and mobile navigation with same-origin d
   const config = readFileSync("nitro.config.ts", "utf8");
   assert.match(config, /"\/clients\/\*\*":\s*\{\s*headers: \{ "Content-Disposition": "attachment", "Cache-Control": "no-cache" \}/);
 });
+
+test("container memory tuning is confined to the server build stage", () => {
+  const [build, runtime] = docker.split("FROM node:24-bookworm-slim AS runtime");
+  assert.match(build.split("FROM node:24-bookworm-slim AS build")[1], /ENV VEGA_CONTAINER_BUILD=1 NODE_OPTIONS="--max-old-space-size=\$\{VEGA_BUILD_HEAP_MB\}"/);
+  assert.doesNotMatch(runtime, /VEGA_CONTAINER_BUILD|VEGA_BUILD_HEAP_MB|NODE_OPTIONS/);
+  assert.match(readFileSync("nitro.config.ts", "utf8"), /sourceMap:\s*process\.env\.VEGA_CONTAINER_BUILD !== "1"/);
+});
