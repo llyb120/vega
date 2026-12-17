@@ -173,7 +173,7 @@ test("a recheck cannot pass by citing only the old receipt", async () => {
       : verdict(["main#1"]));
     assert(!(await review.check(task, rows, delivery)).passed);
     rows.push({ role: "tool", name: "read", seq: 2, text: "商品页" });
-    assert(!(await review.check(task, rows, delivery)).passed);
+    assert(!(await review.check(task, rows, { ...delivery, evidence: "m00001" })).passed);
     assert.equal(calls, 2);
   } finally { await store.close(); }
 });
@@ -581,4 +581,92 @@ test("expert evidence keeps visible alternatives, their exact page and a separat
   assert(bundle.every(x => x.lastSeenUrl === url));
   assert.match(bundle[0].excerpt, /Alpha \(latest\)\nAlpha 1214/);
   assert.match(bundle[1].excerpt, /Alpha 1101/);
+});
+
+test("main message citations expand the exact comparison and complete rows on an evidence-only retry", async () => {
+  const { task, store, reviewer } = await fixture();
+  try {
+    const values = ["A", "B", "C", "D"].map(name => name + ": value=3 alt=0\n" + ".".repeat(340)).join("\n");
+    const rows: Message[] = [
+      { role: "tool", name: "bash", text: values, seq: 9 },
+      { role: "tool", name: "bash", text: "96 96 96 A==B True A==C True", seq: 60 },
+      { role: "tool", name: "bash", text: "secret", seq: 61, privateResultRef: "private" },
+      { role: "tool", name: "bash", text: "failed", seq: 62, error: true },
+    ];
+    for (let i = 63; i < 95; i++) rows.push({ role: "tool", name: "read", seq: i, text: "unrelated" });
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["missing date"] });
+    });
+    await review.check(task, rows, delivery);
+    const evidence = "[m00009] 统计，m00060 比较，m00061/m00062";
+    assert(!(await review.check(task, rows, { ...delivery, evidence })).passed);
+    assert.deepEqual(inputs[1].receipts.map((p: any) => p.ref).sort(), ["main#60", "main#9"]);
+    assert.equal(inputs[1].receipts.find((r: any) => r.ref === "main#9").result, values);
+    const repeated = await review.check(task, rows, { ...delivery, evidence: evidence + " 已核实" });
+    assert("cached" in repeated && repeated.cached);
+    assert.equal(inputs.length, 2);
+  } finally { await store.close(); }
+});
+
+test("only host-delivered in-cycle completions can supply a background result under its real ref", async () => {
+  const { task, store, reviewer } = await fixture();
+  try {
+    const text = "[后台结果]\n操作结果\n[后台任务 2 已完成] exit=0\nUK 200\nUS 000 curl: (28)";
+    const rows: Message[] = [
+      { role: "assistant", seq: 1, calls: [{ id: "run", name: "bash", arguments: {
+        command: "curl https://example.test/page?token=hidden https://user:pass@example.test/secret" } }] },
+      { role: "tool", seq: 2, name: "bash", callId: "run", text: "命令仍在运行，已转到后台：job_id=2。" },
+      { role: "assistant", seq: 3, calls: [{ id: "wait", name: "bash_poll", arguments: { job_id: 2 } }] },
+      { role: "tool", seq: 4, name: "bash_poll", callId: "wait", text: "已交给运行时按事件等待（job_id=2）" },
+    ];
+    const answer = (input: any) => verdict(input.receipts.filter((p: any) => p.ok).map((p: any) => p.ref));
+    const final: Message = { role: "user", seq: 5, text, at: Date.UTC(2026, 0, 2), backgroundReceipt: true };
+    for (const bad of [{ backgroundReceipt: false }, { privateResultRef: "secret" }, { text: text.replace("exit=0", "exit=1") },
+      { text: text + "\n\n[后台任务 3 执行失败] exit=1" }, { text: text.replace("任务 2", "任务 7") }]) {
+      assert(!(await reviewer(answer).check(task, [...rows, { ...final, ...bad }], delivery)).passed);
+    }
+    assert(!(await reviewer(answer).check({ ...task, cycleBoundarySeq: 2 }, [...rows, final], delivery)).passed);
+    let input: any;
+    const result = await reviewer(x => { input = x; return answer(x); })
+      .check(task, [...rows, final], { ...delivery, evidence: "m00002 m00004" });
+    assert(result.passed && "refs" in result);
+    assert.deepEqual(result.refs, ["main#5"]);
+    const first = input.receipts[0];
+    assert.equal(first.ref, "main#5");
+    assert.deepEqual(first.completedFor, ["main#2", "main#4"]);
+    assert.deepEqual(first.requestedUrls, ["https://example.test/page"]);
+    assert.equal(first.result, text);
+    assert.equal(first.receivedAt, "2026-01-02T00:00:00.000Z");
+    assert(!(await reviewer(() => verdict(["main#2"])).check(task, [...rows, final], delivery)).passed);
+  } finally { await store.close(); }
+});
+
+test("poll results, same-turn table headers and failed browser navigation retain distinct identities", async () => {
+  const { task, store, reviewer } = await fixture();
+  try {
+    const urls = "https://example.test/rates";
+    const other = "intro".repeat(512) + " | Tier | Standard | Premium |";
+    const rows: Message[] = [
+      { role: "assistant", seq: 1, calls: [
+        { name: "bash", id: "job", arguments: { command: "curl " + urls } },
+        { name: "bash", id: "head", arguments: { command: "print table headers" } },
+      ] },
+      { role: "tool", seq: 2, name: "bash", callId: "job", text: "命令仍在运行，已转到后台：job_id=8。" },
+      { role: "tool", seq: 3, name: "bash", callId: "head", text: other },
+      { role: "assistant", seq: 4, calls: [{ name: "bash_poll", id: "poll", arguments: { job_id: 8 } }] },
+      { role: "tool", seq: 5, name: "bash_poll", callId: "poll", text: "rates 200" },
+      { role: "tool", seq: 6, name: "browser_tabs", text: JSON.stringify({
+        url: "chrome-error://chromewebdata/", elements: ".".repeat(900), text: "ERR_CONNECTION_REFUSED" }) },
+    ];
+    for (let i = 7; i < 40; i++) rows.push({ role: "tool", name: "read", seq: i, text: "unrelated" });
+    let input: any;
+    await reviewer(data => { input = data; return verdict(["main#5"]); })
+      .check(task, rows, { ...delivery, evidence: "m00002" });
+    assert.equal(input.receipts[0].ref, "main#5");
+    assert.deepEqual(input.receipts[0].completedFor, ["main#2"]);
+    assert.equal(input.receipts.find((r: any) => r.ref === "main#3").result, other);
+    assert.equal(input.receipts.find((r: any) => r.ref === "main#6").navigationError, "ERR_CONNECTION_REFUSED");
+  } finally { await store.close(); }
 });

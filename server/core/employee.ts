@@ -324,7 +324,7 @@ export type Task = Obj & TaskChainFields & {
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
   reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
-  reviewFailures?: { scope: string; count: number };
+  reviewFailures?: { scope: string; count: number; repeats?: number };
   waitStreak?: number;
   /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
   waitCount?: number;
@@ -1108,6 +1108,13 @@ export function activeBlockingGate(task: Obj | undefined | null): ActiveBlocking
   }
   return null;
 }
+function reviewWaiting(missing: string[], hasDraft: boolean, repeated = false) {
+  const reason = repeated ? "重复提交没有带来新的可核查内容，已暂停自动重试。" : "交付复核未通过，已暂停自动重试。";
+  const items = missing.map((text, index) => (index + 1) + ". " + text.trim().replace(/\r?\n/g, "\n   "));
+  return [reason + (hasDraft ? "可在任务详情查看报告草稿。" : ""), "**待核查项**", items.join("\n"),
+    "尚未交付。回复“继续补证”可继续，或补充新要求。"].join("\n\n");
+}
+
 const SETTLE_CHOICE =
   "请选择：1) 接受当前已有结论作为最终交付；2) 说明仍需继续的具体步骤。回复前不会自动恢复执行。";
 const settleAssist = (title: string): TaskAssist => ({
@@ -3137,7 +3144,23 @@ export class Employee {
     const text = await this.store.files.resolveTaskScreenshots({
       taskId: task.id, employeeId: this.employeeId, ownerId: session.ownerId,
     }, report.texts.join("\n\n"));
-    return { text, refs: report.refs };
+    // Previously the persisted question flattened only three gaps. Rebuild
+    // the display for a held draft from its own matching final tool result.
+    let reviewMessage: string | undefined;
+    if (hold?.repair && session.asyncCoordinator && task.waiting?.startsWith("连续三次复核未通过，未收到新的有效回执。待核查项包括")) {
+      const call = last?.calls?.find(c => c.name === "task_complete");
+      const reply = call && rows.findLast(m => m.role === "tool" && m.name === "task_complete" && m.callId === call.id &&
+        (m.seq || 0) > last!.seq! && !m.privateResultRef && !m.skillReplayHash);
+      if (reply?.text) {
+        try {
+          const data = JSON.parse(reply.text);
+          if (data.code === "delivery_evidence_missing" && Array.isArray(data.missing) && data.missing.length &&
+              data.missing.every((s: unknown) => typeof s === "string"))
+            reviewMessage = reviewWaiting(data.missing, true);
+        } catch { /* Preserve the original question on an archived or malformed tool result. */ }
+      }
+    }
+    return { text, refs: report.refs, ...(reviewMessage && { reviewMessage }) };
   }
   /** Only resolve drafts while a user decision or manual review retry is pending. */
   async taskDetail(taskId: string, opts?: { stepSummaries?: boolean }): Promise<Task | null> {
@@ -4609,16 +4632,21 @@ export class Employee {
                     if (t.supplementPending || !t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
                         t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq) return false;
                     if (!unavailable) {
-                      const count = (t.reviewFailures?.scope === failureScope ? t.reviewFailures.count : 0) + 1;
-                      t.reviewFailures = { scope: failureScope, count };
-                      if (count < 3) return false;
+                      const previous = t.reviewFailures?.scope === failureScope ? t.reviewFailures : undefined;
+                      // A cached refusal does not consume another actual review.
+                      // Stop identical submissions separately to avoid a busy loop.
+                      const reused = "cached" in verdict && verdict.cached;
+                      const count = (previous?.count || 0) + (reused ? 0 : 1);
+                      const repeats = reused ? (previous?.repeats || 0) + 1 : 0;
+                      t.reviewFailures = { scope: failureScope, count, repeats };
+                      if (count < 3 && repeats < 2) return false;
                     }
                     this.clearRecovery(t);
                     t.status = "waiting";
                     const reply = unavailable ? "重试复核" : "继续补证";
-                    const reason = unavailable ? verdict.missing[0] : "连续三次复核未通过，未收到新的有效回执。待核查项包括" + verdict.missing.slice(0, 3).join("、");
-                    t.waiting = reason + "，尚未交付。" + (cited.refs.length ? "可在任务详情查看报告草稿。" : "") +
-                      "已暂停自动重试。回复“" + reply + "”可继续，或补充新要求。";
+                    t.waiting = unavailable ? verdict.missing[0] + "，尚未交付。" + (cited.refs.length ? "可在任务详情查看报告草稿。" : "") +
+                      "已暂停自动重试。回复“" + reply + "”可继续，或补充新要求。" :
+                      reviewWaiting(verdict.missing, !!cited.refs.length, "cached" in verdict && !!verdict.cached);
                     t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs,
                       ...(!unavailable && { repair: true }) };
                     t.waitingAssist = { title: unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
@@ -4631,9 +4659,11 @@ export class Employee {
                     return true;
                   });
                   return { stop: paused, value: { ok: false, code: unavailable ? "delivery_review_unavailable" : "delivery_evidence_missing",
+                    ...("cached" in verdict && verdict.cached && { reusedReview: true }),
                     missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果，等待用户回复。不要回放工具或调用 task_wait。" :
                       unavailable ? "任务已变化，请核对最新要求。" :
-                      "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
+                      "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" +
+                      ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 }
                 checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded };
                 reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));

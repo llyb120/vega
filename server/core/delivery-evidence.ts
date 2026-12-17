@@ -62,7 +62,7 @@ export function reviewFiles(files: { name: string; data: Buffer; reviewPath?: st
   return out;
 }
 
-type Observation = { ref: string; ok: boolean; tool: string; readBackOf?: string; checksDelivery?: boolean };
+type Observation = { ref: string; ok: boolean; tool: string; readBackOf?: string; checksDelivery?: boolean; completedFor?: string[] };
 export function isSource(proof: Observation) {
   return proof.ok && !proof.readBackOf && !proof.checksDelivery && proof.tool !== "write" && proof.tool !== "edit";
 }
@@ -70,12 +70,24 @@ export function isSource(proof: Observation) {
 // Only resolve against the host's current-cycle observations. A bare #n in
 // evidence needs an unambiguous namespace. Markdown headings are not citations.
 export function citedSources<T extends Observation>(selected: T[], evidence: string, body: string) {
-  const index = new Map(selected.filter(isSource).map(p => [p.ref, p]));
+  const index = new Map<string, T>();
+  for (const p of selected) if (isSource(p)) {
+    index.set(p.ref, p);
+    // Follow an actual job completion. Its own ref is the only citable receipt.
+    for (const start of p.completedFor || []) index.set(start, p);
+  }
   const stages = new Set(selected.map(p => p.ref.split("#")[0]));
   const named = [...stages].filter(id => id !== "main" && evidence.includes(id));
   const implicit = named.length === 1 ? named[0] : stages.size === 1 ? [...stages][0] : undefined;
   const cites = new Set<T>();
   for (const [text, fallback] of [[evidence, implicit], [body, undefined]] as const) {
+    // Context labels such as [m00042] are message seqs in the main session.
+    // They never identify a similarly numbered expert or a nearby message.
+    for (const hit of text.matchAll(/(?<![\w#-])m(\d{5,10})(?!\w)/g)) {
+      const proof = index.get("main#" + Number(hit[1]));
+      if (proof) cites.add(proof);
+      if (cites.size >= 32) return cites;
+    }
     for (const hit of text.matchAll(/(?<![\w#-])([\w-]+)?#([1-9]\d{0,9})(?!\w)/g)) {
       const source = hit[1] || fallback;
       if (!source || (!hit[1] && /(?:正文|报告|交付物)\s*$/.test(text.slice(Math.max(0, hit.index - 10), hit.index)))) continue;
