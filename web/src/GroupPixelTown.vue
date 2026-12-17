@@ -1,4 +1,5 @@
 <script setup vapor>
+import { liveRead } from "./live-read.js";
 import {
   computed,
   defineVaporAsyncComponent,
@@ -502,7 +503,9 @@ function applySnapshotData(snap, { persistCache = true } = {}) {
   engine?.applySnapshot(resolvedName ? { ...snap, groupName: resolvedName } : snap);
 }
 
-async function fetchSnapshot() {
+const snapshotReads = liveRead(readSnapshot);
+function fetchSnapshot() { return snapshotReads(props.groupId); }
+async function readSnapshot(signal) {
   if (!props.api || !props.groupId) return;
   const targetGroupId = props.groupId;
   const reqToken = ++snapshotToken;
@@ -511,7 +514,7 @@ async function fetchSnapshot() {
   loading.value = !snapshot.value;
   loadError.value = "";
   try {
-    const snap = await props.api(`/groups/${encodeURIComponent(targetGroupId)}/town/snapshot`);
+    const snap = await props.api(`/groups/${encodeURIComponent(targetGroupId)}/town/snapshot`, "GET", undefined, { signal });
     if (disposed || reqToken !== snapshotToken) return;
     if (snap) {
       applySnapshotData(snap);
@@ -1533,6 +1536,7 @@ watch(() => props.groupId, (gid, prevGid) => {
   if (prevGid && snapshot.value) {
     syncSnapshotCache(prevGid);
   }
+  snapshotReads.cancel();
   snapshotToken++;
   snapshotFetchInFlight = false;
   snapshotFetchGroupId = "";
@@ -1686,6 +1690,7 @@ onBeforeUnmount(() => {
   }
   disposed = true;
   mountToken++;
+  snapshotReads.cancel();
   snapshotToken++;
   snapshotFetchInFlight = false;
   cancelPendingPaint();

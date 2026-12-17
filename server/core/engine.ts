@@ -3796,7 +3796,7 @@ export class Engine {
           "message_end",
           {
             ...reply,
-            ...(savedReply.seq ? { seq: savedReply.seq } : {}),
+            ...(savedReply.seq ? { seq: savedReply.seq, at: savedReply.at } : {}),
             ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
             ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
           },

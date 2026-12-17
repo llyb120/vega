@@ -16,7 +16,7 @@ export default defineEventHandler(async (event) => {
     );
     check(Array.isArray(body.sessions), 400, "Invalid sessions list");
     const town = body.town !== undefined ? body.town : body.townGroupId;
-    const sessions = await app().eventsSocket.subscribeByChannel(body.channel, who, body.sessions, town);
+    const sessions = await app().eventsSocket.subscribeByChannel(body.channel, who, body.sessions, town, body.chat);
     return { ok: true, channel: body.channel, sessions };
   } catch (error) {
     httpError(error);

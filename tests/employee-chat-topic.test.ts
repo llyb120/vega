@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { liveRead } from "../web/src/live-read.js";
 import { webcrypto } from "node:crypto";
 import { computed, nextTick, reactive, ref, shallowRef, watch } from "vue";
 import { parse, compileScript, compileTemplate, compileStyle } from "vue/compiler-sfc";
@@ -398,6 +399,7 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
   const scrollMem = new Map<string, any>();
 
   const context: any = {
+    liveRead,
     console,
     ref,
     shallowRef,

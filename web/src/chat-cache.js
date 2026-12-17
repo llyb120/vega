@@ -149,18 +149,18 @@ function scheduleLruEviction(user, maxConversations = DEFAULT_MAX_CONVERSATIONS)
 
 function trimConversation(store, user, conversation, maxMessages) {
   if (!maxMessages || maxMessages <= 0) return;
-  let kept = 0;
   const req = store.openKeyCursor(range(user, conversation), "prev");
+  let skipped = false;
   req.onsuccess = () => {
     const cursor = req.result;
     if (!cursor) return;
-    kept++;
-    if (kept > maxMessages) {
-      const cutoffSeq = cursor.primaryKey[2];
-      store.delete(IDBKeyRange.bound([user, conversation, 0], [user, conversation, cutoffSeq], false, false));
+    if (!skipped) {
+      // Jump over the retained tail in one IDB operation instead of up to 300 JS callbacks per message.
+      skipped = true;
+      cursor.advance(maxMessages);
       return;
     }
-    cursor.continue();
+    store.delete(IDBKeyRange.bound([user, conversation, 0], cursor.primaryKey));
   };
 }
 
@@ -217,8 +217,11 @@ export function createChatCache(user, conversation, options = {}) {
       return hit;
     },
     put(session, messages, replace = false, meta = undefined) {
-      if (!valid() || !session) return Promise.resolve();
-      const plainMessages = (messages || []).map((m) => toCloneable(m)).filter(Boolean);
+      if (!valid() || !session || (!replace && !messages?.length && meta === undefined)) return Promise.resolve();
+      let created = false;
+      const plainMessages = (messages || []).map((m) => toCloneable(m));
+      // Never advance the on-disk cursor past a row that could not be serialized.
+      if (plainMessages.some((row, i) => !row || (messages[i].text != null && row.text == null))) return Promise.resolve();
       const plainMeta = meta !== undefined ? toCloneable(meta) : undefined;
       return access("readwrite", ["messages", "meta"], (stores) => {
         if (!valid()) return;
@@ -234,6 +237,7 @@ export function createChatCache(user, conversation, options = {}) {
           const req = metaStore.get([user, conversation]);
           req.onsuccess = () => {
             try {
+              created = !req.result;
               const prev = req.result || {};
               metaStore.put({
                 ...prev,
@@ -250,7 +254,7 @@ export function createChatCache(user, conversation, options = {}) {
           trimConversation(msgStore, user, conversation, maxMessages);
         }
       }).then(() => {
-        if (valid()) scheduleLruEviction(user, maxConversations);
+        if (valid() && (created || replace)) scheduleLruEviction(user, maxConversations);
       });
     },
     clear: () => clearChatCache(user, conversation),

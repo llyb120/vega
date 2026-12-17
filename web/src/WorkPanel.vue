@@ -1,4 +1,5 @@
 <script setup vapor>
+import { liveRead } from "./live-read.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
@@ -113,17 +114,21 @@ function taskMeta(task) {
   const where = task.execution?.localAgent ? task.execution.clientName || "客户端" : "服务端";
   return task.group?.name ? `群聊「${task.group.name}」 · ${where}` : where;
 }
-async function refreshSelectedTask(taskId) {
+const details = liveRead(fetchSelectedTask);
+function refreshSelectedTask(taskId) {
+  return details(JSON.stringify([props.employeeId, taskId]), taskId);
+}
+async function fetchSelectedTask(signal, taskId) {
   if (!taskId || !props.api || !props.employeeId) return;
   const seq = ++fetchSelectedSeq;
   loadingSelected.value = true;
   try {
-    const task = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`);
-    if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+    const task = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`, "GET", undefined, { signal, priority: "high" });
+    if (signal.aborted || seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
     fetchedSelected.value = task || null;
     if (!task) selectedId.value = "";
   } catch (e) {
-    if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+    if (signal.aborted || seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
     if (fullAllTasks.value.some(task => task.id === taskId)) return;
     if (e?.status === 403 || e?.status === 404 || !fetchedSelected.value) {
       fetchedSelected.value = null;
@@ -137,6 +142,7 @@ function selectTask(taskId, view = "detail") {
   initialTaskView.value = view;
   selectedId.value = taskId || "";
   if (!taskId) {
+    details.cancel();
     if (typeof fetchSelectedSeq === "number") fetchSelectedSeq++;
     if (typeof fetchedSelected !== "undefined") fetchedSelected.value = null;
     if (typeof loadingSelected !== "undefined") loadingSelected.value = false;
@@ -226,11 +232,11 @@ function brief(text, max = 72) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   return value.length > max ? value.slice(0, max - 1) + "…" : value;
 }
-async function searchRemote(q, status, _memberId, includeSilent) {
+async function searchRemote(q, status, _memberId, includeSilent, signal) {
   if (!props.api || !props.employeeId) return null;
   const params = new URLSearchParams({ q, status: status || "all" });
   if (includeSilent) params.set("includeSilent", "1");
-  return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`);
+  return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`, "GET", undefined, { signal });
 }
 function selectFromSearch(hit) {
   if (!hit?.taskId) return;
@@ -316,7 +322,7 @@ watch(() => props.artifactFocus, (next) => {
 }, { immediate: true });
 watch(() => props.employeeId, () => { exitDetail(); filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
-onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); });
+onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
   <aside ref="panelEl" class="work-panel" :class="{ overlay }" aria-label="工作面板">

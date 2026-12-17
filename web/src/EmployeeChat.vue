@@ -1,5 +1,6 @@
 <script setup vapor>
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
+import { liveRead, retryRead } from "./live-read.js";
 import ChatMessage from "./ChatMessage.vue";
 import CredentialAssistForm from "./CredentialAssistForm.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -48,7 +49,7 @@ const props = defineProps({
   active: { type: Boolean, default: true },
   onWake: [Function, Array],
 });
-const emit = defineEmits(["task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
+const emit = defineEmits(["received", "task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
 
 const messages = shallowRef([]);
 const olderReferences = shallowRef([]);
@@ -628,7 +629,8 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
   }
 }
 
-async function refreshTopic(apply, syncRunning = true) {
+const topicReads = liveRead((signal, apply, syncRunning) => refreshTopic(apply, syncRunning, signal));
+async function refreshTopic(apply, syncRunning = true, signal) {
   const taskId = activeTopicId.value;
   if (!taskId || disposed) {
     apply?.([]);
@@ -647,7 +649,7 @@ async function refreshTopic(apply, syncRunning = true) {
   const prevVisibleCount = visible.value.length;
   let usedIncremental = last > 0;
   try {
-    let res = await props.api(topicChatPath(taskId, usedIncremental ? `after=${last}` : `limit=${TOPIC_PAGE_SIZE}`));
+    let res = await props.api(topicChatPath(taskId, usedIncremental ? `after=${last}` : `limit=${TOPIC_PAGE_SIZE}`), "GET", undefined, { signal });
     if (!isCurrent()) return;
     if (usedIncremental && Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last) {
       usedIncremental = false;
@@ -759,6 +761,24 @@ const history = createChatHistory({
   hasMore,
   moodWeather,
   cache: createChatCache(props.userId, props.employeeId),
+});
+
+const retryTail = retryRead(() => void refresh(), () => props.active && !disposed && !document.hidden);
+function confirmTail() {
+  if (disposed || !props.active || inTopic.value || document.hidden || !history.verified || !history.session) return;
+  emit("received", props.employeeId, history.session, history.lastSeq());
+}
+watch(() => [props.active, inTopic.value, lastSeq.value, artifactSession.value], confirmTail, { flush: "post" });
+function onChatVisible() {
+  if (!document.hidden && props.active) {
+    confirmTail();
+    void refresh();
+  }
+}
+onMounted(() => document.addEventListener("visibilitychange", onChatVisible));
+onBeforeUnmount(() => {
+  retryTail.reset();
+  document.removeEventListener("visibilitychange", onChatVisible);
 });
 
 function onLoadTask(taskId) {
@@ -976,6 +996,7 @@ async function load() {
       if (virtualActive.value) scheduleVirtualSync();
     });
     artifactSession.value = history.session;
+    void nextTick(confirmTail);
     hydrated.value = true;
     if (disposed) return;
     if (!inTopic.value) {
@@ -995,21 +1016,24 @@ async function load() {
     if (!inTopic.value) await fillViewport();
   } catch (e) {
     hydrated.value = true;
-    if (!disposed && !e.network) error.value = e.message;
+    if (!disposed) retryTail.failed(e);
+    if (!disposed && !e.network && !e.aborted) error.value = e.message;
   }
 }
 
 /** Fetch only messages after the newest one we hold; `apply` runs in the same tick as the merge. */
-async function refresh(apply, syncRunning = true) {
+async function refresh(apply, syncRunning = true, event) {
   if (inTopic.value && typeof refreshTopic === "function") {
-    return refreshTopic(apply, syncRunning);
+    return topicReads(activeTopicId.value, apply, syncRunning);
   }
   const prevTop = transcript.value?.scrollTop ?? 0;
   const prevRunning = running.value;
   const prevVisibleCount = visible.value.length;
   const prevLastSeq = history.lastSeq();
   try {
-    const added = await history.newer(apply, syncRunning);
+    const appended = event?.chatRow && history.append(event.session, event.chatRow);
+    const added = appended ? [event.chatRow] : await history.newer(apply, syncRunning);
+    if (typeof retryTail !== "undefined") { retryTail.reset(); void nextTick(confirmTail); }
     artifactSession.value = history.session;
     if (disposed) return;
     if (typeof markTopicDirty === "function" && added?.length) markTopicDirty();
@@ -1024,7 +1048,10 @@ async function refresh(apply, syncRunning = true) {
         void stick.notifyNewMessages(addedVisible);
       }
     }
-  } catch (e) { if (!disposed && !e.network) { error.value = e.message; apply?.([]); } }
+  } catch (e) {
+    if (!disposed && typeof retryTail !== "undefined") retryTail.failed(e);
+    if (!disposed && !e.network && !e.aborted) { error.value = e.message; apply?.([]); }
+  }
 }
 
 /**
@@ -1185,12 +1212,12 @@ function handleEvent(event) {
       break;
     case "message_end":
       // No streaming here: each reply appears whole once it is persisted; the typing dots cover the wait.
-      void refresh(undefined, false);
+      void refresh(undefined, false, event);
       break;
     case "compacted":
     case "user":
     case "steer":
-      void refresh(undefined, false);
+      void refresh(undefined, false, event);
       break;
   }
 }
@@ -1274,6 +1301,7 @@ onBeforeUnmount(() => {
   clearTimeout(noticeTimer);
   clearTimeout(wakeTimer);
   if (virtualRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(virtualRaf);
+  topicReads.cancel();
   history.dispose();
 });
 </script>

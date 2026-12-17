@@ -1,3 +1,4 @@
+import { liveRead } from "../web/src/live-read.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -29,7 +30,7 @@ function mount(
     source.slice(source.indexOf("const props ="), source.indexOf("</script>")) +
       "\n({ refresh, loadOlder, exportSession, record, messages, hasMore, raw, busy, exporting, error })",
     {
-      ref,
+      ref, liveRead,
       computed,
       CHAT_PAGE_SIZE: 60,
       mergeMessages: (a: any[], b: any[]) => [...a, ...b],

@@ -1,5 +1,6 @@
 <script setup vapor>
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowReactive, shallowRef, watch } from "vue";
+import { liveRead, retryRead } from "./live-read.js";
 import PageHeader from "./PageHeader.vue";
 import ChatMessage from "./ChatMessage.vue";
 import CredentialAssistForm from "./CredentialAssistForm.vue";
@@ -57,6 +58,7 @@ const props = defineProps({
   canExecute: { type: Boolean, default: true },
   groupId: String,
   groupSummary: Object,
+  messageEvent: Object,
   selectedTask: Object,
   myEmployees: Array,
   revision: Number,
@@ -596,13 +598,13 @@ async function run(fn) {
 }
 
 let historyRequest = 0, scrollTop = 0;
-const groupPage = (id, query, scope = {}) => {
+const groupPage = (id, query, scope = {}, signal) => {
   const extra = scope.taskId
     ? `&topicTaskId=${encodeURIComponent(scope.taskId)}`
     : scope.employeeId
       ? `&employeeId=${encodeURIComponent(scope.employeeId)}`
       : "";
-  return props.api(`/groups/${id}/messages?${query}${extra}&stepSummaries=1`);
+  return props.api(`/groups/${id}/messages?${query}${extra}&stepSummaries=1`, "GET", undefined, { signal });
 };
 
 // shortcut: keep the main chat, last loaded topic, and last loaded bot capital view.
@@ -647,11 +649,17 @@ function getCacheHandle(groupId, scopeKey) {
   return createChatCache(userId, cacheKey);
 }
 
-async function load(scroll = false, options = {}) {
+const historyReads = liveRead(fetchHistory);
+const retryHistory = retryRead(() => void run(() => load(false)),
+  () => !unmounted && props.active && !document.hidden);
+function load(scroll = false, options = {}) {
+  return historyReads(JSON.stringify([props.groupId, historyKey.value]), scroll, options);
+}
+async function fetchHistory(signal, scroll, options) {
   if (!props.groupId) return;
   const id = props.groupId, selection = requestedTopic.value, botId = requestedBotId.value, key = historyKey.value, request = ++historyRequest;
   const scope = selection?.taskId ? { taskId: selection.taskId } : botId ? { employeeId: botId } : {};
-  const current = () => props.groupId === id && historyKey.value === key && historyRequest === request;
+  const current = () => props.groupId === id && historyKey.value === key && historyRequest === request && !signal.aborted;
   let page = selection?.taskId
     ? (topicHistory?.topic?.taskId === selection.taskId ? topicHistory : undefined)
     : botId
@@ -709,26 +717,27 @@ async function load(scroll = false, options = {}) {
 
     if (last > 0 && !options.forceFull) {
       usedIncremental = true;
-      result = await groupPage(id, `after=${last}`, scope);
+      result = await groupPage(id, `after=${last}`, scope, signal);
       if (!current()) return;
       // Fall back to a full page if history was truncated/compacted or lastSeq moved backwards.
       if (Number.isSafeInteger(result.lastSeq) && result.lastSeq < last) {
         usedIncremental = false;
         replaceCache = true;
-        result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope);
+        result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope, signal);
         if (!current()) return;
       }
     } else {
       replaceCache = true;
-      result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope);
+      result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope, signal);
       if (!current()) return;
       // If more than a page arrived while away, fetch the gap rather than splicing two disjoint windows.
       if (last && result.hasMore && result.messages[0]?.seq > last) {
-        delta = await groupPage(id, `after=${last}`, scope);
+        delta = await groupPage(id, `after=${last}`, scope, signal);
         if (!current()) return;
       }
     }
 
+    retryHistory.reset();
     const stickNow = scroll || (follow && stick.stickToBottom.value && !page?.loadingOlder);
     if (!page) {
       page = shallowReactive({ topic: selection, botId, messages: [], taskStatus: {}, taskMeta: {}, olderReferences: [], hasMore: false, loadingOlder: false, olderError: "", top: undefined });
@@ -797,6 +806,7 @@ async function load(scroll = false, options = {}) {
   } catch (e) {
     hydrated.value = true;
     if (!current()) return;
+    retryHistory.failed(e);
     if (selection?.taskId && [400, 403, 404].includes(e.status)) exitTask(true);
     else if (botId && [400, 403, 404].includes(e.status)) exitBot();
     throw e;
@@ -842,23 +852,41 @@ function jumpToBottom() {
 
 // Open and visible: everything loaded so far is read (one marker per user on the server).
 let readSeq = 0;
-async function markRead() {
-  const id = props.groupId, last = messages.value.at(-1)?.seq || 0;
-  if (!id || document.hidden || !props.active || last <= readSeq) return;
-  const scoped = !!(activeTopic.value || activeBotId.value || historyKey.value);
-  const prevReadSeq = readSeq;
-  readSeq = last;
+const readReceipts = liveRead(async (signal, id) => {
+  const last = messages.value.at(-1)?.seq || 0;
+  if (document.hidden || !props.active || last <= readSeq || unmounted) return;
   try {
-    const res = scoped
-      ? await props.api(`/groups/${id}/read`, "POST", { through: last })
-      : await props.api(`/groups/${id}/read`, "POST", {});
-    if (props.groupId === id) {
-      emit("read", id, scoped && typeof res?.unread === "number" ? res.unread : 0);
-    }
-  } catch {
-    readSeq = prevReadSeq;
-  }
+    const res = await props.api(`/groups/${id}/read`, "POST", { through: last }, { signal });
+    if (props.groupId !== id || signal.aborted) return;
+    readSeq = Math.max(last, res?.seq || 0);
+    emit("read", id, res?.unread || 0, readSeq);
+  } catch { /* Next visible refresh retries the same confirmed cursor. */ }
+});
+function markRead() {
+  if (props.groupId && !unmounted) return readReceipts(props.groupId, props.groupId);
 }
+
+// Only a contiguous main-history row can bypass the scoped, permission-checked HTTP projection.
+function applyMessage(event) {
+  if (!event || event.data?.groupId !== props.groupId) return;
+  const row = event.chatRow, page = mainHistory;
+  if (!props.active || document.hidden || historyKey.value || !page || page !== history.value ||
+      !group.value || !row || row.seq !== event.data.messageSeq || row.seq > (page.messages.at(-1)?.seq || 0) + 1) {
+    scheduleRevisionRefresh(false);
+    return;
+  }
+  if (row.seq <= (page.messages.at(-1)?.seq || 0)) return;
+  const follow = stick.stickToBottom.value && !page.loadingOlder;
+  setPageMessages(page, [...page.messages, row]);
+  reconcileFallbackOutbox(page.messages);
+  void getCacheHandle(props.groupId, "")?.put(groupCacheKey(props.groupId, ""), [row]);
+  if (follow) {
+    pinVirtualTail();
+    void stick.scrollToBottom();
+  } else void stick.notifyNewMessages(1);
+  void nextTick(markRead);
+}
+watch(() => props.messageEvent, applyMessage, { flush: "sync" });
 
 // 500ms throttled revision refresh + document.hidden / inactive suspension.
 const REVISION_THROTTLE_MS = 500;
@@ -866,6 +894,7 @@ let revisionTimer = null;
 let lastRevisionRunAt = 0;
 let pendingHiddenRefresh = false;
 let pendingInactiveRefresh = false;
+let refreshWorkPending = false;
 
 function triggerRevisionRefresh() {
   if (!props.groupId) return;
@@ -880,10 +909,12 @@ function triggerRevisionRefresh() {
   lastRevisionRunAt = Date.now();
   void run(() => load(false, { incremental: true }));
   const hasWaitingTask = Object.values(taskStatus.value || {}).includes("waiting");
-  if (work.value || stageMode.value === "town" || hasWaitingTask) void run(loadWork);
+  if (refreshWorkPending && (work.value || stageMode.value === "town" || hasWaitingTask)) void run(loadWork);
+  refreshWorkPending = false;
 }
 
-function scheduleRevisionRefresh() {
+function scheduleRevisionRefresh(refreshWork = true) {
+  refreshWorkPending ||= refreshWork;
   if (!props.groupId) return;
   if (!props.active) {
     pendingInactiveRefresh = true;
@@ -1427,13 +1458,15 @@ function openTask(message, taskId, target) {
 
 // 工作面板: the group's tasks by member, fetched when work panel is open or pixel town stage is active.
 let workReq = 0;
-async function loadWork() {
+const workReads = liveRead(fetchWork);
+function loadWork() { return workReads(props.groupId); }
+async function fetchWork(signal) {
   if (!props.groupId || (!work.value && stageMode.value !== "town")) return;
   const id = props.groupId;
   const req = ++workReq;
   workLoading.value = true;
   try {
-    const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`);
+    const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`, "GET", undefined, { signal, priority: "low" });
     if (props.groupId === id && req === workReq) workMembers.value = result.members || [];
   } finally {
     if (req === workReq) workLoading.value = false;
@@ -1479,6 +1512,7 @@ watch(() => groupMapUserKey(props.user), () => {
 }, { flush: "sync" });
 watch(topic, showTask, { immediate: true, flush: "sync" });
 watch([() => props.groupId, historyKey], ([id], [previousId]) => {
+  retryHistory.reset();
   if (id !== previousId) {
     clearTimeout(revisionTimer);
     revisionTimer = null;
@@ -1629,7 +1663,11 @@ const townTaskOwned = computed(() =>
 const townTaskPath = (key) =>
   `/groups/${encodeURIComponent(props.groupId)}/tasks/${encodeURIComponent(key.employeeId)}/${encodeURIComponent(key.taskId)}`;
 
-async function loadTownTaskDetail() {
+const townDetails = liveRead(fetchTownDetail);
+function loadTownTaskDetail() {
+  return townDetails(townTaskKey.value ? townTaskPath(townTaskKey.value) : "");
+}
+async function fetchTownDetail(signal) {
   const key = townTaskKey.value;
   const req = ++townTaskReq;
   if (!key || !props.groupId) {
@@ -1645,12 +1683,12 @@ async function loadTownTaskDetail() {
   townTaskLoading.value = true;
   townTaskError.value = "";
   try {
-    const task = await props.api(townTaskPath(key));
-    if (req === townTaskReq && townTaskKey.value?.taskId === key.taskId) {
+    const task = await props.api(townTaskPath(key), "GET", undefined, { signal, priority: "high" });
+    if (!signal.aborted && req === townTaskReq && townTaskKey.value?.taskId === key.taskId) {
       townTaskDetail.value = task;
     }
   } catch (e) {
-    if (req === townTaskReq) {
+    if (!signal.aborted && req === townTaskReq) {
       townTaskError.value = e?.message || "加载任务详情失败";
       if ([403, 404].includes(e?.status)) closeTownTask();
     }
@@ -1732,6 +1770,7 @@ watch(
 );
 
 function closeTownTask() {
+  townDetails.cancel();
   townTaskReq++;
   townTaskKey.value = null;
   townTaskDetail.value = null;
@@ -1777,8 +1816,11 @@ function selectTownChainTask(taskId) {
   openTownTask({ employeeId: member?.id || townTaskKey.value?.employeeId, taskId, preserveReturn: true });
 }
 
-watch(workMembers, () => {
-  if (townTaskKey.value) void loadTownTaskDetail();
+watch(workMembers, (next, previous) => {
+  const key = townTaskKey.value;
+  if (!key) return;
+  const summary = (members) => members.find(m => m.id === key.employeeId)?.tasks?.find(t => t.id === key.taskId);
+  if (JSON.stringify(summary(next)) !== JSON.stringify(summary(previous))) void loadTownTaskDetail();
 });
 
 watch(topic, (sel) => {
@@ -1842,8 +1884,13 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   unmounted = true;
+  historyReads.cancel();
+  retryHistory.reset();
+  workReads.cancel();
+  readReceipts.cancel();
   historyRequest++;
   workReq++;
+  townDetails.cancel();
   townTaskReq++;
   clearAllStoppingIds();
   clearTimeout(errorTimer);

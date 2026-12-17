@@ -322,7 +322,7 @@ async function listOwnedEmployees(
       ...(s.sleepSource ? { sleepSource: s.sleepSource } : {}),
       ...(s.sleepWakeUntil ? { sleepWakeUntil: s.sleepWakeUntil } : {}),
       chatSession: s.chatSession || "",
-      unread,
+      lastSeq, readSeq, unread,
       canManage,
       ...counts,
     };
@@ -547,6 +547,9 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "auth" && path[1] === "me" && method === "GET" && getRequestURL(event).searchParams.get("bootstrap") === "1") {
       const me = (await authRoute(event, path)) as any;
       if (!me?.user) return me;
+      // Cover the interval between taking the sidebar snapshot and opening the first SSE stream.
+      const hub = appState.eventsSocket;
+      const eventCursor = hub ? hub.epoch + ":" + hub.seq : undefined;
       try {
         const [bootstrap, employees, groups] = await Promise.all([
           buildBootstrap(engine, store, auth, me.user, { skipEnsureOwned: true, skipBotCreation: true }),
@@ -556,7 +559,9 @@ export default defineEventHandler(async (event) => {
         // Compute botCreation after listOwnedEmployees (and its ensureOwned) has committed.
         const botCreation = await getBotCreationSnapshot(store, me.user);
         bootstrap.botCreation = botCreation;
-        return { ...me, botCreation, tokenBudget: bootstrap.tokenBudget, bootstrap, employees, groups };
+        const compact = getRequestURL(event).searchParams.get("compact") === "1";
+        return { ...me, eventCursor, botCreation, tokenBudget: bootstrap.tokenBudget, bootstrap,
+          employees: compact ? employees.map(({ instruction, ...row }) => row) : employees, groups };
       } catch (e: any) {
         if (e.statusCode) throw e;
         throw createError({ statusCode: 400, statusMessage: String(e.message || e).slice(0, 1000), data: { error: e.message } });
@@ -968,7 +973,12 @@ export default defineEventHandler(async (event) => {
       check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
       const profile = await employee.profile();
       // Marking the chat read is reading: read-only accounts may do it.
-      if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") return { seq: profile.chatSession ? await store.markRead(user.id, profile.chatSession) : 0 };
+      if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") {
+        check(a.through === undefined || (Number.isSafeInteger(a.through) && a.through >= 1), 400, "Invalid through");
+        check(a.session === undefined || a.session === profile.chatSession, 409, "对话已切换");
+        const seq = profile.chatSession ? await store.markRead(user.id, profile.chatSession, a.through) : 0;
+        return { seq };
+      }
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (path[2] === "copy" && path.length === 3 && method === "POST") {
         check(typeof a.targetUserId === "string" && a.targetUserId.trim().length > 0, 400, "targetUserId required");

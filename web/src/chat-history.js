@@ -27,6 +27,8 @@ export async function loadStepOutput(api, path, seq, sessionId, expected) {
 /** Merge two seq-sorted message lists, preferring the incoming copy of any duplicate. */
 export function mergeMessages(current, incoming) {
   if (!incoming.length) return current;
+  if (!current.length || current.at(-1).seq < incoming[0].seq) return current.concat(incoming);
+  if (incoming.at(-1).seq < current[0].seq) return incoming.concat(current);
   const bySeq = new Map(current.map((message) => [message.seq, message]));
   for (const message of incoming) bySeq.set(message.seq, message);
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
@@ -37,15 +39,17 @@ export function mergeMessages(current, incoming) {
  */
 export function createChatHistory({ api, path, messages, running, hasMore, moodWeather, pageSize = CHAT_PAGE_SIZE, cache }) {
   let session = "", stream = 0, queue = Promise.resolve(), generation = 0, disposed = false;
+  let olderRequest, historyEpoch = 0, verified = false;
+  const controller = new AbortController();
   let pendingNewer = null;
   let activeNewer = null;
   const enqueue = (job) => { const next = queue.then(job, job); queue = next.catch(() => {}); return next; };
   const lastSeq = () => messages.value.at(-1)?.seq ?? 0;
   const valid = (current) => !disposed && current === generation && (!cache || cache.valid());
   const contiguous = (rows) => rows.every((row, i) => i === 0 || row.seq === rows[i - 1].seq + 1);
-  function reset() { session = ""; messages.value = []; hasMore.value = false; running.value = false; if (moodWeather) moodWeather.value = ""; }
+  function reset() { historyEpoch++; verified = false; session = ""; messages.value = []; hasMore.value = false; running.value = false; if (moodWeather) moodWeather.value = ""; }
   async function request(url, current) {
-    try { return await api(url); }
+    try { return await api(url, "GET", undefined, { signal: controller.signal }); }
     catch (error) {
       if (valid(current) && [401, 403, 404].includes(error.status)) {
         reset(); generation++;
@@ -56,8 +60,8 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
       throw error;
     }
   }
-  function changed(result) {
-    return (result.session?.id && result.session.id !== session) || (Number.isSafeInteger(result.lastSeq) && result.lastSeq < lastSeq());
+  function changed(result, cursor = lastSeq()) {
+    return (result.session?.id && result.session.id !== session) || (Number.isSafeInteger(result.lastSeq) && result.lastSeq < cursor);
   }
   async function replaceHistory(result) {
     reset();
@@ -70,6 +74,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     const result = await request(`${path()}?limit=${pageSize}`, current);
     if (!valid(current)) return [];
     session = result.session?.id || "";
+    verified = true;
     messages.value = result.messages;
     hasMore.value = !!result.hasMore;
     if (moodWeather && typeof result.moodWeather === "string") moodWeather.value = result.moodWeather;
@@ -82,11 +87,13 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     if (!session) { const added = await fetchLatest(); apply?.(added); return added; }
     const version = stream, current = generation;
     if (!valid(current)) return [];
-    const result = await request(`${path()}?after=${lastSeq()}`, current);
+    const cursor = lastSeq();
+    const result = await request(`${path()}?after=${cursor}`, current);
     if (!valid(current)) return [];
-    if (changed(result)) { const added = await replaceHistory(result); apply?.(added); return added; }
-    const known = new Set(messages.value.map((message) => message.seq));
-    const added = result.messages.filter((message) => !known.has(message.seq));
+    if (changed(result, cursor)) { const added = await replaceHistory(result); apply?.(added); return added; }
+    verified = true;
+    const tail = lastSeq();
+    const added = result.messages.filter((message) => message.seq > tail);
     messages.value = mergeMessages(messages.value, result.messages);
     if (moodWeather && typeof result.moodWeather === "string") moodWeather.value = result.moodWeather;
     if (version === stream && !apply && syncRunning) running.value = !!result.running;
@@ -133,18 +140,18 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     return batch.promise;
   }
   async function fetchOlder() {
-    const first = messages.value[0]?.seq, current = generation;
+    const first = messages.value[0]?.seq, cursor = lastSeq(), current = generation, epoch = historyEpoch;
     if (!hasMore.value || !first || !valid(current)) return [];
     const saved = await cache?.read(first, pageSize);
-    if (!valid(current)) return [];
+    if (!valid(current) || epoch !== historyEpoch) return [];
     if (saved?.session === session && saved.messages.at(-1)?.seq === first - 1 && contiguous(saved.messages)) {
       messages.value = mergeMessages(saved.messages, messages.value);
       hasMore.value = saved.messages[0].seq > 1;
       return saved.messages;
     }
     const result = await request(`${path()}?before=${first}&limit=${pageSize}`, current);
-    if (!valid(current) || messages.value[0]?.seq !== first) return [];
-    if (changed(result)) return replaceHistory(result);
+    if (!valid(current) || epoch !== historyEpoch || messages.value[0]?.seq !== first) return [];
+    if (changed(result, cursor)) return enqueue(() => valid(current) && epoch === historyEpoch ? replaceHistory(result) : []);
     messages.value = mergeMessages(result.messages, messages.value);
     hasMore.value = !!result.hasMore;
     void cache?.put(session, result.messages);
@@ -152,11 +159,13 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
   }
   return {
     lastSeq,
+    get verified() { return verified; },
     get session() { return session; },
     touch() { stream++; return stream; },
     get stream() { return stream; },
     load(onCached) {
       const current = ++generation;
+      verified = false;
       session = "";
       pendingNewer = null;
       activeNewer = null;
@@ -177,7 +186,21 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     },
     /** syncRunning: false for stream-driven fetches: only done (via apply) may end typing. */
     newer: (apply, syncRunning) => scheduleNewer(apply, syncRunning),
-    older: () => enqueue(fetchOlder),
-    dispose() { disposed = true; generation++; pendingNewer = null; activeNewer = null; },
+    // A slow scrollback must never hold the live tail behind its HTTP response.
+    older() {
+      if (olderRequest) return olderRequest;
+      const pending = fetchOlder().finally(() => { if (olderRequest === pending) olderRequest = undefined; });
+      olderRequest = pending;
+      return pending;
+    },
+    append(sessionId, row) {
+      if (!verified || !session || sessionId !== session || !valid(generation) || !Number.isSafeInteger(row?.seq)) return false;
+      if (row.seq <= lastSeq()) return true;
+      if (row.seq !== lastSeq() + 1) return false;
+      messages.value = [...messages.value, row];
+      void cache?.put(session, [row]);
+      return true;
+    },
+    dispose() { controller.abort(); disposed = true; generation++; pendingNewer = null; activeNewer = null; },
   };
 }

@@ -1,4 +1,5 @@
 <script setup vapor>
+import { liveRead } from "./live-read.js";
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ConversationTimeline from "./ConversationTimeline.vue";
 import { executionErrorSummary, executionMessage } from "./conversation.js";
@@ -138,7 +139,8 @@ function onOpenStage(sessionId, meta) {
   pendingJumpSeq = seq;
   emit("open", targetSession);
 }
-async function refresh() {
+const sessionReads = liveRead(refresh);
+async function refresh(signal) {
   if (activeSession !== props.sessionId) {
     activeSession = props.sessionId;
     if (pendingJumpSession !== props.sessionId) {
@@ -165,9 +167,9 @@ async function refresh() {
   error.value = "";
   try {
     const result = await props.api(
-      sessionPath() + (initial ? "?limit=" + CHAT_PAGE_SIZE : "?after=" + last),
+      sessionPath() + (initial ? "?limit=" + CHAT_PAGE_SIZE : "?after=" + last), "GET", undefined, { signal, priority: "high" },
     );
-    if (current !== version || request !== refreshVersion) return;
+    if (signal?.aborted || current !== version || request !== refreshVersion) return;
     if (!result.session.taskId && !result.session.phaseRole && !(props.debug && (result.session.employeeId || result.session.groupId))) throw Error("这不是热心市民的会话");
     if (!initial && Number.isSafeInteger(result.lastSeq) && result.lastSeq < last) {
       record.value = null;
@@ -177,7 +179,7 @@ async function refresh() {
       ready = false;
       version++;
       loadingOlder.value = false;
-      return refresh();
+      return refresh(signal);
     }
     const follow = initial || (atBottom && nearBottom());
     record.value = result;
@@ -186,7 +188,7 @@ async function refresh() {
     if (initial) hasMore.value = !!result.hasMore;
     running.value = !!result.running;
     await nextTick();
-    if (current !== version || request !== refreshVersion) return;
+    if (signal?.aborted || current !== version || request !== refreshVersion) return;
     if (initial && pendingJumpSession === props.sessionId && pendingJumpSeq > 0) {
       const targetSeq = pendingJumpSeq;
       pendingJumpSession = "";
@@ -198,7 +200,7 @@ async function refresh() {
     }
     if (current === version) ready = true;
   } catch (e) {
-    if (current === version && request === refreshVersion) {
+    if (!signal?.aborted && current === version && request === refreshVersion) {
       if ([401, 403, 404].includes(e.status)) {
         record.value = null;
         messages.value = [];
@@ -384,7 +386,7 @@ const stages = computed(() => {
 });
 watch(
   () => [props.sessionId, props.revision],
-  () => void refresh(),
+  () => void sessionReads(sessionPath()),
   { immediate: true },
 );
 watch(() => props.model, async (model) => {
@@ -393,7 +395,7 @@ watch(() => props.model, async (model) => {
   await nextTick();
   if (el === transcript.value && model === props.model) el.scrollTop = el.scrollHeight;
 });
-onBeforeUnmount(() => { version++; });
+onBeforeUnmount(() => { sessionReads.cancel(); version++; });
 </script>
 <template>
   <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="backLabel || (debug ? '调试会话' : '返回工作区')" @back="emit('back')">

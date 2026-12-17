@@ -39,12 +39,35 @@ export const WORLD_EPHEMERAL = TOWN_EPHEMERAL_EVENTS;
 const SOFT_BUFFER = 1 << 20,
   HARD_BUFFER = 8 << 20;
 
-/** The page needs these events to know *that* something changed; payloads are fetched over HTTP. */
+// Only the focused page may receive this small projection, never the shared replay log.
+// Rich rows need HTTP for task metadata, viewer-specific rendering and attachment grants.
+function liveRow(raw: Obj) {
+  const group = raw.type === "group_changed";
+  if (!group && (raw.taskId || !["user", "message_end", "steer"].includes(raw.type))) return;
+  const m = group ? raw.data?.row : raw.data;
+  const session = group ? raw.data?.chatSession : raw.session;
+  if (!session || !m || !Number.isSafeInteger(m.seq) || m.seq < 1 || !Number.isSafeInteger(m.at)
+    || !["user", "assistant"].includes(m.role) || typeof m.text !== "string" || m.text.length > 4096
+    || m.calls?.length || m.tasks?.length || m.taskRefs?.length || m.images?.length || m.files?.length
+    || m.quote || m.stepOutput || m.delivery || m.progress || m.notice || m.error || m.runtime
+    || m.privateResultRef || m.topicTaskId || m.displayText || m.newTask || m.group) return;
+  const { seq, at, role, text, clientMessageId, actorId, replyToSeq } = m;
+  const author = m.author && { kind: m.author.kind, id: m.author.id, name: m.author.name };
+  const row = { seq, at, role, text, clientMessageId, actorId, replyToSeq, author };
+  if (Buffer.byteLength(JSON.stringify(row)) > 8192) return;
+  return { key: group ? "g:" + raw.data.groupId : "s:" + session, session, row };
+}
+
+/** Shared, replayable metadata. A live chat projection is attached separately on authorized channels. */
 export function publicEvent(e: Obj): Obj | undefined {
+  if (e.type === "group_changed" && e.data?.row) {
+    const { row, chatSession, ...data } = e.data;
+    return { ...e, data };
+  }
   if (e.type === "tool_progress") return;
   if (e.type === "tool_end")
     return { ...e, data: { call: { id: e.data?.call?.id, name: e.data?.call?.name }, outcome: { error: !!e.data?.outcome?.error } } };
-  // Lifecycle signals only: the page fetches the persisted message over HTTP (same as message_end).
+  // Keep the replay buffer independent of message size and viewer permissions.
   if (e.type === "message_end" || e.type === "user" || e.type === "steer") {
     const { data, ...rest } = e;
     if (e.type === "message_end" && data && typeof data === "object") {
@@ -147,6 +170,7 @@ export class EventsSocket {
     this.auth.events.on("logout", session.logout);
     this.auth.events.on("revoke", session.revoke);
     session.subscribe((url.searchParams.get("sessions") || "").split(",").filter(Boolean));
+    session.subscribeChat(url.searchParams.get("chat"));
     session.subscribeTown(url.searchParams.get("town"));
     const [epoch, since] = (url.searchParams.get("since") || "").split(":"),
       from = Number(since),
@@ -158,6 +182,8 @@ export class EventsSocket {
   }
   session(socket: Socket, principal: Principal) {
     let tail: Promise<unknown> = Promise.resolve();
+    let chat = "";
+    const subscribeChat = (key: unknown) => { chat = typeof key === "string" && /^[sg]:[\w-]{1,100}$/.test(key) ? key : ""; };
     const subscribed = new Set<string>(),
       townGroups = new Set<string>(),
       allowed = new Map<string, { ok: boolean; until: number }>(),
@@ -188,7 +214,7 @@ export class EventsSocket {
       },
       // Permission checks may read the database; one chain per socket keeps events in order.
       ordered = (fn: () => unknown) => { tail = tail.then(fn).catch(() => {}); },
-      deliver = (entry: Entry) => ordered(async () => {
+      deliver = (entry: Entry, live?: ReturnType<typeof liveRow>) => ordered(async () => {
         if (!this.sessions.has(socket.id)) return;
         const ephemeral = WORLD_EPHEMERAL.has(entry.value.type);
         if (ephemeral) {
@@ -216,6 +242,15 @@ export class EventsSocket {
           frame = (entry.frameUser ??= payload === entry.value
             ? (entry.frameAdmin ??= sseFrame(entry.value))
             : sseFrame(payload));
+        }
+        // A group notification targets a user, but its content still needs a fresh session check.
+        if (live && chat === live.key && buffered < SOFT_BUFFER) {
+          const mayRead = await this.allow(principal.user, { type: "subscribe", session: live.session });
+          if (!this.sessions.has(socket.id)) return;
+          if (mayRead && chat === live.key) {
+            payload = { ...payload, chatRow: live.row };
+            frame = sseFrame(payload);
+          }
         }
         socket.send(
           payload,
@@ -252,10 +287,10 @@ export class EventsSocket {
         if (userId === principal.user.id) close(4401, "账号权限已变化");
       };
     let townMode: "all" | "groups" | "none" = "all";
-    return { close, send, deliver, ordered, subscribe, subscribeTown, cacheAllowed, logout, revoke, principal, subscribed, townGroups, get buffered() { return socket.buffered; } };
+    return { close, send, deliver, ordered, subscribe, subscribeChat, subscribeTown, cacheAllowed, logout, revoke, principal, subscribed, townGroups, get buffered() { return socket.buffered; } };
   }
   /** In-place subscription update for an active SSE channel (verifies channel ownership and per-session read permission). */
-  async subscribeByChannel(channelId: string, principal: Principal, ids: unknown, town?: unknown): Promise<string[]> {
+  async subscribeByChannel(channelId: string, principal: Principal, ids: unknown, town?: unknown, chat?: unknown): Promise<string[]> {
     check(typeof channelId === "string" && channelId.length > 0 && channelId.length <= 128, 400, "Invalid realtime channel");
     check(Array.isArray(ids), 400, "Invalid sessions list");
     check(ids.length <= 32, 400, "Too many subscribed sessions");
@@ -311,6 +346,7 @@ export class EventsSocket {
     const live = this.sessions.get(channelId);
     check(live && live === session && live.principal.hash === principal.hash, 404, "实时连接已失效，请重新连接");
     live.subscribe(allowedIds);
+    if (chat !== undefined) live.subscribeChat(chat);
     if (town !== undefined) live.subscribeTown(town);
     else if (inlineTown !== undefined) live.subscribeTown(inlineTown);
     return allowedIds;
@@ -328,7 +364,7 @@ export class EventsSocket {
       return;
     }
     if (value.session) this.flush(value.session);
-    this.publish(value);
+    this.publish(value, liveRow(raw));
   };
   flush(session?: string) {
     for (const [key, value] of this.pending) {
@@ -341,7 +377,7 @@ export class EventsSocket {
       this.flushTimer = undefined;
     }
   }
-  private publish(value: Obj) {
+  private publish(value: Obj, live?: ReturnType<typeof liveRow>) {
     // High-frequency ephemeral world movement intents skip the 5000-msg replay buffer and global seq counter.
     if (WORLD_EPHEMERAL.has(value.type)) {
       const entry: Entry = { seq: 0, at: Date.now(), value };
@@ -355,7 +391,7 @@ export class EventsSocket {
     let drop = 0;
     while (drop < this.log.length && (this.log.length - drop > this.options.replayEvents || this.log[drop].at < horizon)) drop++;
     if (drop) this.log.splice(0, drop);
-    for (const session of [...this.sessions.values()]) session.deliver(entry);
+    for (const session of [...this.sessions.values()]) session.deliver(entry, live);
   }
   /** Re-check logins, drop peers that stopped reading, and give every page a cursor when nothing it may see happened. */
   async beat() {

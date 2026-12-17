@@ -135,7 +135,7 @@ test("frontend Living Theater keepalive heartbeat, unmount hygiene, and lossless
   assert.match(pixelTown, /snapshot\.value = \{ \.\.\.snapshot\.value, npcs:/, "mergeNpcIntents must keep snapshot.value.npcs synced for style switches");
   assert.match(
     pixelTown,
-    /async function fetchSnapshot\(\)[\s\S]*?if \(!isViewportHeartbeatActive\(\)\) \{\s*void reportViewport\(\{ hidden: true, mode: "town" \}, \{ force: true \}\);\s*\}/,
+    /async function readSnapshot\(signal\)[\s\S]*?if \(!isViewportHeartbeatActive\(\)\) \{\s*void reportViewport\(\{ hidden: true, mode: "town" \}, \{ force: true \}\);\s*\}/,
     "GroupPixelTown must immediately re-pause after fetchSnapshot when hidden/inactive/modal-open",
   );
 

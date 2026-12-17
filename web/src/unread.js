@@ -1,4 +1,20 @@
 import { getCurrentScope, onScopeDispose, ref, watch } from "vue";
+// A delayed list may know more about the latest message, but less about our read receipt.
+export function mergeChatSnapshot(old, row) {
+  if (!old || old.chatSession !== row.chatSession || !Number.isSafeInteger(row.lastSeq)) return row;
+  const stale = old.lastSeq > row.lastSeq;
+  if (!stale && !(old.readSeq > row.readSeq)) return row;
+  const head = stale ? old : row;
+  const readSeq = Math.max(old.readSeq || 0, row.readSeq || 0);
+  const unread = old.lastSeq === row.lastSeq && old.readSeq > row.readSeq ? old.unread : head.unread;
+  return {
+    ...row,
+    ...(stale && "lastText" in old ? { lastAt: old.lastAt, lastText: old.lastText } : {}),
+    lastSeq: head.lastSeq, readSeq,
+    unread: Math.min(unread || 0, Math.max(0, head.lastSeq - readSeq)),
+  };
+}
+
 // Unread badges for employee chats and groups. The server keeps one read marker per user and conversation
 // (POST …/read); a conversation on screen is marked read, other new messages update counts incrementally
 // (when `options.incremental` is enabled or event carries `data.unread`) or refresh on demand.
@@ -27,6 +43,9 @@ export function useUnread(app, options = {}) {
   };
   const resetSession = (session) => {
     if (!session) return;
+    for (const [id, ack] of confirmed) if (ack.session === session) confirmed.delete(id);
+    const row = entryBySession(session);
+    if (options.confirmRead && row) { row.readSeq = row.lastSeq = row.unread = 0; row.chatSession = ""; }
     seenMessageSeq.delete(session);
     seenEventSeq.delete(session);
   };
@@ -74,6 +93,19 @@ export function useUnread(app, options = {}) {
     return run;
   }
 
+  // A visible tab is not proof of delivery. Only acknowledge the tail confirmed by the rendered chat.
+  const confirmed = new Map();
+  function received(id, session, seq) {
+    if (!options.confirmRead || !session || !Number.isSafeInteger(seq) || seq < 1 || !viewing(id)) return;
+    const row = entry(id);
+    if (!row || (row.chatSession && row.chatSession !== session)) return;
+    row.chatSession = session;
+    if (app().employee.value?.id === id && !app().employee.value.chatSession) app().employee.value.chatSession = session;
+    const prev = confirmed.get(id);
+    if (prev?.session === session && prev.seq >= seq && row.readSeq >= seq) return;
+    confirmed.set(id, { session, seq });
+    if (!(row.readSeq >= seq)) app().background(markEmployee(id));
+  }
   const markInFlight = new Map();
   const markQueued = new Set();
   function markEmployee(targetId) {
@@ -90,7 +122,19 @@ export function useUnread(app, options = {}) {
           markQueued.delete(id);
           if (!viewing(id)) break;
           const version = unreadVersion.get(id) || 0;
-          await app().api(`/employees/${id}/chat/read`, "POST", {});
+          const ack = confirmed.get(id);
+          const row = entry(id);
+          if (options.confirmRead && (!ack || ack.session !== row?.chatSession || row.readSeq >= ack.seq)) break;
+          const result = await app().api(`/employees/${id}/chat/read`, "POST",
+            options.confirmRead ? { session: ack.session, through: ack.seq } : {});
+          if (options.confirmRead) {
+            const current = entry(id);
+            if (current?.chatSession !== ack.session || !confirmed.has(id)) break;
+            current.readSeq = Math.max(current.readSeq || 0, result?.seq || ack.seq);
+            if ((seenMessageSeq.get(ack.session) || 0) <= current.readSeq && (current.lastSeq || 0) <= current.readSeq) current.unread = 0;
+            if (markQueued.has(id) && viewing(id)) continue;
+            break;
+          }
           if (markQueued.has(id) && viewing(id)) continue;
           const e = entry(id);
           if (e && (viewing(id) || (unreadVersion.get(id) || 0) === version)) e.unread = 0;
@@ -170,6 +214,13 @@ export function useUnread(app, options = {}) {
     if (event.unreadEligible === false) return;
     const duplicate = recordEventSeq(event);
     const a = app();
+    if (options.confirmRead) {
+      const row = entryBySession(event.session);
+      if (!row || duplicate || (event.messageSeq && event.messageSeq <= Math.max(row.lastSeq || 0, row.readSeq || 0))) return;
+      if (event.messageSeq) row.lastSeq = event.messageSeq;
+      row.unread = Math.min(UNREAD_MAX, (row.unread || 0) + 1);
+      return;
+    }
     const selected = a.selectedEmployee.value;
     const emp = a.employee.value;
     if (event.session === emp?.chatSession && (!emp?.id || emp.id === selected) && viewing(selected)) {
@@ -196,8 +247,13 @@ export function useUnread(app, options = {}) {
     a.background(refresh());
   }
 
-  function groupRead(id, remaining = 0) {
+  function groupRead(id, remaining = 0, through = 0) {
     const g = groupEntry(id);
+    if (g && through) {
+      if (through < g.readSeq) return;
+      g.readSeq = through;
+      if (g.lastSeq > through && !remaining) return;
+    }
     if (g) g.unread = Math.min(UNREAD_MAX, Math.max(0, Number(remaining) || 0));
   }
 
@@ -231,6 +287,11 @@ export function useUnread(app, options = {}) {
 
   return {
     onEvent,
+    received,
+    clear() {
+      confirmed.clear(); seenMessageSeq.clear(); seenEventSeq.clear(); unreadVersion.clear();
+      markQueued.clear(); markInFlight.clear();
+    },
     groupRead,
     incrementEmployee,
     setEmployeeUnread,
