@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { zipSync } from "fflate";
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
-import { formatBuildMeta } from "./src/build-info.js";
+import { formatBuildMeta, injectHtmlTitleVersion } from "./src/build-info.js";
 
 export default defineConfig(() => {
   const buildMeta = formatBuildMeta(process.env.VEGA_BUILD_TIME || new Date());
@@ -14,6 +14,11 @@ export default defineConfig(() => {
       __VEGA_BUILD_TIME__: JSON.stringify(buildMeta.timestamp),
     },
     plugins: [vue(), {
+      name: "html-build-version",
+      transformIndexHtml(html) {
+        return injectHtmlTitleVersion(html, buildMeta.version);
+      },
+    }, {
       name: "chrome-extension-download",
       // Generate before Vite indexes public files so the first dev download also works.
       configResolved(config) {

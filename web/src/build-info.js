@@ -3,8 +3,8 @@
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 /**
- * Format a build timestamp in Beijing time (UTC+8) into a compact YYMMDD
- * version label (e.g. "261217") and a human-readable tooltip string.
+ * Format a build timestamp in Beijing time (UTC+8) into a compact YYMMDDHHmmss
+ * version label (e.g. "261217214042") and a human-readable tooltip string.
  * @param {Date | number | string} [input]
  */
 export function formatBuildMeta(input = new Date()) {
@@ -27,13 +27,29 @@ export function formatBuildMeta(input = new Date()) {
   const dd = String(d.getUTCDate()).padStart(2, "0");
   const hh = String(d.getUTCHours()).padStart(2, "0");
   const min = String(d.getUTCMinutes()).padStart(2, "0");
-  const version = `${yy}${mm}${dd}`;
-  const timestamp = `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+  const ss = String(d.getUTCSeconds()).padStart(2, "0");
+  const version = `${yy}${mm}${dd}${hh}${min}${ss}`;
+  const timestamp = `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
   return {
     version,
     timestamp,
     title: `构建时间 ${timestamp}`,
   };
+}
+
+/**
+ * Append the build version to an HTML document `<title>` element if present.
+ * @param {string} html
+ * @param {string} version
+ */
+export function injectHtmlTitleVersion(html, version) {
+  if (!version) return html;
+  return html.replace(/(<title\b[^>]*>)([\s\S]*?)(<\/title>)/i, (match, open, title, close) => {
+    const trimmed = title.trim();
+    if (!trimmed) return `${open}${version}${close}`;
+    if (trimmed.includes(version)) return match;
+    return `${open}${trimmed} · ${version}${close}`;
+  });
 }
 
 export const BUILD_VERSION =
