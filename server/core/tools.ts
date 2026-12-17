@@ -424,6 +424,7 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  diagnostics?: Message["diagnostics"];
   coverageRecorded?: boolean;
   consultation?: import("./task-advisors").Consultation;
   phaseWork?: Work;
@@ -2975,6 +2976,7 @@ export class Tools {
     const execOrigin: MemoryOrigin = this.session.taskId ? "model_task" : "model_chat";
     const auditActorId = source?.actorId || source?.group?.from?.id || this.session.ownerId;
     const auditActorName = source?.group?.from?.name;
+    const attempts: import("./review-requests").ReviewAttempt[] = [];
     const result = await employee.execute(
       this.session.taskId || "",
       { ...addArgs, ...(a.action === "add" && (!this.session.employeeId || this.session.taskId) ? { cwd: this.session.cwd } : {}) },
@@ -2986,7 +2988,7 @@ export class Tools {
         origin: execOrigin,
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
-        ...(this.deliveryReview ? { deliveryReview: this.deliveryReview } : {}),
+        ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),
         sessionId: this.session.id,
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),
@@ -3021,7 +3023,9 @@ export class Tools {
       if (a.delivery === "file") return { value: await this.secretFile(credential) };
       result.secret = JSON.stringify({ ...credential, scopeSite: scope });
     }
-    return { value: result.value, stop: result.stop, secret: result.secret, task: source && a.action === "add" && a.kind === "todo" ? await taskLink(result.value.id, false, result.value.exists === true) : undefined };
+    return { value: result.value, stop: result.stop, secret: result.secret,
+      ...(attempts.length && { diagnostics: { attempts: attempts.length, deliveryReview: attempts } }),
+      task: source && a.action === "add" && a.kind === "todo" ? await taskLink(result.value.id, false, result.value.exists === true) : undefined };
   }
   /** Guard the driver as well as the tool list; never connect on behalf of another scene. */
   private assertBrowserScene(tool = "browser_*") {

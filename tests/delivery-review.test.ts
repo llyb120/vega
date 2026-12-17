@@ -539,3 +539,28 @@ test("section audit is lossless, bounded and rejects a gap in any part", async (
     assert(inputs.every(p => p.proposal.body.isWellFormed() && p.proposal.body.length <= 16000 && !p.proposal.files[0].report));
   } finally { await store.close(); }
 });
+
+test("a revised report gets a full review with the original observations and previous gaps", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    let count = 0;
+    const review = reviewer(input => {
+      count++;
+      if (count === 1) return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["无依据的库存结论"] });
+      assert.deepEqual(input.priorGaps, ["无依据的库存结论"]);
+      assert.equal(input.proposal.body, "仅核实订单页");
+      assert.equal(input.receipts[0].ref, "main#1");
+      assert.equal(input.recheck, undefined);
+      return verdict(["main#1"]);
+    });
+    const rows: Message[] = [{ role: "tool", name: "read", seq: 1, text: "订单页" }];
+    const original = { ...delivery, body: "已核实订单页和库存页" };
+    assert(!(await review.check(task, rows, original)).passed);
+    assert(!(await review.check(task, rows, { ...original, body: original.body + "  \n" })).passed);
+    assert.equal(count, 1);
+    const revised = { ...delivery, body: "仅核实订单页" };
+    assert((await review.check(task, rows, revised)).passed);
+    assert((await review.check(task, rows, revised)).passed);
+    assert.equal(count, 2);
+  } finally { await store.close(); }
+});

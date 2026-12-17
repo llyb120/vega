@@ -1,0 +1,109 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { ReviewRequests, type ReviewAttempt, type ReviewRequest } from "../server/core/review-requests";
+
+function fixture(t: TestContext, ask: ReviewRequest) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const parent = new AbortController();
+  const attempts: ReviewAttempt[] = [];
+  const requests = new ReviewRequests(parent.signal, ask, attempts);
+  t.after(() => requests.close());
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  return { attempts, requests, tick, parent };
+}
+
+test("reasoning and text keep a slow review alive, timing contains no generated content", async t => {
+  const { attempts, requests, tick } = fixture(t, async (_input, _signal, _retry, progress) => {
+    progress.select("p/judge");
+    setTimeout(() => progress.emit("thinking_delta", "private"), 24_000);
+    setTimeout(() => progress.emit("text_delta", "partial"), 47_000);
+    return new Promise(resolve => setTimeout(() => resolve("done"), 68_000));
+  });
+  const result = requests.request("test", 1);
+  for (const delta of [24_000, 6_000, 17_000, 7_000, 14_000]) await tick(delta);
+  assert.equal(await result, "done");
+  assert.deepEqual(attempts, [{ model: "p/judge", inputChars: 4, retry: false, section: 1,
+    firstOutputMs: 24_000, firstTextMs: 47_000, thinkingMs: 23_000, elapsedMs: 68_000, outcome: "received" }]);
+});
+
+test("heartbeats do not count as output, one timeout retry shared across sections, stalled providers aborted", async t => {
+  const signals: AbortSignal[] = [];
+  const { attempts, requests, tick } = fixture(t, async (_, signal, retry, progress) => {
+    signals.push(signal);
+    if (retry) return "ok";
+    setTimeout(() => progress.emit("activity", "ping"), 25_000);
+    setTimeout(() => progress.emit("text_delta", ""), 26_000);
+    return new Promise<string>(() => {});
+  });
+  const first = requests.request("test", 1);
+  await tick(29_999);
+  assert.equal(signals.length, 1);
+  await tick(1);
+  assert.equal(await first, "ok");
+  assert(signals[0].aborted);
+  const second = assert.rejects(requests.request("next", 2), { name: "TimeoutError" });
+  await tick(30_000);
+  await second;
+  assert.deepEqual(attempts.map(a => a.outcome), ["first_output", "received", "first_output"]);
+});
+
+test("idle timeout is measured from the last real delta", async t => {
+  const { attempts, requests, tick } = fixture(t, async (_, _signal, retry, progress) => {
+    if (retry) return "ok";
+    setTimeout(() => progress.emit("thinking_delta", "reasoning"), 13_000);
+    return new Promise<string>(() => {});
+  });
+  const first = requests.request("test", 1);
+  await tick(13_000);
+  await tick(17_000);
+  await tick(12_999);
+  assert.equal(attempts.length, 1);
+  await tick(1);
+  assert.equal(await first, "ok");
+  assert.equal(attempts[0].elapsedMs, 43_000);
+  assert.equal(attempts[0].outcome, "idle");
+});
+
+test("two active sections and their retry share one hard deadline even when reasoning continues", async t => {
+  const { attempts, requests, tick } = fixture(t, async (input, _signal, retry, progress) => {
+    if (input === "a" && !retry) throw new DOMException("timeout", "TimeoutError");
+    for (let i = 1; i <= 6; i++) setTimeout(() => progress.emit("thinking_delta", "chunk"), i * 20_000);
+    return new Promise<string>(() => {});
+  });
+  const a = assert.rejects(requests.request("a", 1), { name: "TimeoutError" });
+  await tick(0);
+  await tick(20_000);
+  const b = assert.rejects(requests.request("b", 2), { name: "TimeoutError" });
+  for (let i = 0; i < 5; i++) await tick(20_000);
+  await Promise.all([a, b]);
+  assert.deepEqual(attempts.map(a => [a.outcome, a.elapsedMs]), [
+    ["upstream_timeout", 0], ["total", 120_000], ["total", 100_000],
+  ]);
+});
+
+test("parent cancellation aborts immediately without rotating reviewers", async t => {
+  const { requests, attempts, parent } = fixture(t, async () => new Promise<string>(() => {}));
+  const result = requests.request("test", 1);
+  parent.abort();
+  await assert.rejects(result, { name: "AbortError" });
+  assert.deepEqual(attempts.map(a => a.outcome), ["cancelled"]);
+});
+
+test("fast provider fallback has separate timings, no reasoning is attributed to the backup", async t => {
+  const { attempts, requests, tick } = fixture(t, async (_, _signal, _retry, progress) => {
+    progress.select("slow");
+    progress.emit("thinking_delta", "first provider");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    progress.select("backup");
+    return "ok";
+  });
+  const result = requests.request("test", 1);
+  await tick(200);
+  assert.equal(await result, "ok");
+  assert.deepEqual(attempts.map(a => [a.model, a.outcome, a.elapsedMs, a.thinkingMs]), [
+    ["slow", "failed", 200, 0], ["backup", "received", 0, undefined],
+  ]);
+});

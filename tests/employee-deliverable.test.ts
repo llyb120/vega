@@ -286,3 +286,21 @@ test("task.result assembles summary + 验证证据 + completion when deliverable
     await store.close();
   }
 });
+
+test("coordinator keeps explicit and remapped bodies over later status notes, including retries", () => {
+  const note = { seq: 8, role: "assistant", model: "m", text: "已提交报告，尚在复核。".repeat(32) };
+  const rows = [...session, note];
+  const opts = { exactRefs: true };
+  assert.deepEqual(resolveDeliverable(rows, [4]).refs, [8]);
+  assert.deepEqual(resolveDeliverable(rows, [5], opts).texts, [body.trim()]);
+  assert.deepEqual(resolveDeliverable(rows, [4], opts).refs, [4]);
+  assert(resolveDeliverable(rows, [5], { ...opts, sinceSeq: 4 }).error);
+  const retry = [...rows, { role: "assistant", seq: 9, model: "m",
+    calls: [{ id: "complete", name: "task_complete", arguments: { deliverableRefs: [4] } }] }];
+  assert.deepEqual(resolveDeliverable(retry, undefined, opts).refs, [4]);
+  assert.deepEqual(resolveDeliverable([...retry, { ...note, seq: 10 }], undefined, opts).refs, [10]);
+  assert.deepEqual(resolveDeliverable([...retry, { role: "user", seq: 10, taskInput: { answer: "新范围" } }], undefined, opts).refs, [8]);
+  const step = { ...opts, stepOutputs: [{ ref: 7, text: "步骤报告" }], excludeAuto: [7] };
+  assert.deepEqual(resolveDeliverable(rows, [7], step).texts, ["步骤报告"]);
+  assert(resolveDeliverable(rows, [7], { ...step, sinceSeq: 7 }).error);
+});

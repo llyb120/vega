@@ -6,6 +6,7 @@ import { buildCoverageSummary, type Coverage } from "./coverage";
 import {
   citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
+import { ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import type { Task } from "./employee";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import type { Message, Session, Store } from "./store";
@@ -61,7 +62,7 @@ type Proof = {
 };
 export type Exclusion = { id: string; quote: string };
 type Decision = { excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
-type Request = (input: string, signal: AbortSignal, retry: boolean) => Promise<string>;
+
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 // Only a persisted task input corresponding to a real supplement can reopen the scope question.
@@ -278,17 +279,17 @@ function checkInventory(
 
 // One instance per main run. No subscription, timers or requests during execution.
 export class DeliveryReview {
-  private previous?: { goal: string; evidence: string; proposal: string; seen: Set<string>; shown: Set<string>; decision: Decision };
+  private previous?: { goal: string; evidence: string; proposal: string; content: string; seen: Set<string>; shown: Set<string>; decision: Decision };
   constructor(
     private store: Store, private session: Session, private signal: AbortSignal,
-    private ask: Request, private redact: Redactor,
+    private ask: ReviewRequest, private redact: Redactor,
   ) {}
 
   files(files: Parameters<typeof reviewFiles>[0]) {
     return reviewFiles(files, this.redact);
   }
 
-  async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery) {
+  async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = []) {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = task.cycleBoundarySeq || 0;
@@ -388,7 +389,12 @@ export class DeliveryReview {
     if (previous?.evidence === key && previous.proposal === proposal) return previous.decision;
 
     const seen = new Set(proofs.map(p => p.ref));
-    const delta = !scope.length && previous && !previous.decision.passed && previous.decision.basis === "receipts";
+    // A corrected report can drop an unsupported claim without a new tool call.
+    // Keep the receipts-only delta for an unchanged report, including summary/evidence rewording.
+    const content = digest([delivery.body.trim().replace(/[ \t]+$/gm, ""), delivery.caveats,
+      delivery.files.map(f => [f.name, f.sha256])]);
+    const revised = previous && !previous.decision.passed && previous.content !== content;
+    const delta = !scope.length && previous && !revised && !previous.decision.passed && previous.decision.basis === "receipts";
     const evidence = delivery.evidence;
     const parts = reportSections(this.redact.text(delivery.body), delivery.files);
     if (parts.length > MAX_REVIEW_SECTIONS || delivery.files.some(f => f.truncated && textReport(f.name) && !f.report))
@@ -413,8 +419,7 @@ export class DeliveryReview {
     const user = clip(goal.user, 4000), supplement = String(goal.supplement).slice(-2000);
     const outline = parts.length > 1 || parts[0].file ? clip(parts.map(p =>
       [p.file || "", ...(p.body.match(/^#{1,6}\s+.+$/gm) || [p.body.slice(0, 100)])].join("\n")).join("\n"), 1600) : undefined;
-    const controller = new AbortController();
-    const budget = { retry: true, signal: AbortSignal.any([this.signal, controller.signal]) };
+    const requests = new ReviewRequests(this.signal, this.ask, attempts);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
       const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence,
         [body, delivery.summary, ...files.map(f => f.text)].join("\n"), selected, raw);
@@ -459,9 +464,11 @@ export class DeliveryReview {
         mainCoverage, ledger, phases: phases.slice(-12),
         receipts: observations,
         omitted: selected.length - samples.length,
+        ...(revised && { priorGaps: previous.decision.missing,
+          revisionRule: "按新正文和原始回执逐项复核。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
         ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
       });
-      const reply = await this.request(JSON.stringify(input), budget);
+      const reply = await requests.request(JSON.stringify(input), index + 1);
       this.signal.throwIfAborted();
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
@@ -502,34 +509,16 @@ export class DeliveryReview {
         decision.approvedMemories = delivery.memoryCandidates.filter(m =>
           results.every(r => r.basis === "receipts" && r.approvedMemories?.includes(m.id))).map(m => m.id);
       }
-      this.previous = { goal: goalKey, evidence: key, proposal, seen, shown, decision };
+      this.previous = { goal: goalKey, evidence: key, proposal, content, seen, shown, decision };
       return decision;
     } catch (error) {
-      controller.abort();
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
-      return { passed: false, unavailable: true, missing: [error instanceof Error && error.name === "TimeoutError" ?
-        "交付复核超时" : "交付复核不可用或回执格式无效"] };
-    }
-  }
-
-  // Retry just the read-only judge, never the tools, file collection or the main turn.
-  private async request(input: string, budget: { retry: boolean; signal: AbortSignal }) {
-    for (let attempt = 0; ; attempt++) {
-      budget.signal.throwIfAborted();
-      const timeout = AbortSignal.timeout(15000);
-      const signal = AbortSignal.any([budget.signal, timeout]);
-      try {
-        const result = await this.ask(input, signal, attempt > 0);
-        signal.throwIfAborted();
-        return result;
-      } catch (error) {
-        this.signal.throwIfAborted();
-        if (isTokenBudgetTrippedError(error)) throw error;
-        if (!timeout.aborted && !(error instanceof Error && error.name === "TimeoutError")) throw error;
-        if (!budget.retry) throw timeout.reason ?? error;
-        budget.retry = false;
-      }
+      const timeout = error instanceof Error && error.name === "TimeoutError";
+      const detail = error instanceof ReviewTimeout ? error.message : "上游请求超时";
+      return { passed: false, unavailable: true, missing: [timeout ? "交付复核超时（" + detail + "）" : "交付复核不可用或回执格式无效"] };
+    } finally {
+      requests.close();
     }
   }
 
