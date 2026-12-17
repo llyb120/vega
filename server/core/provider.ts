@@ -1429,6 +1429,8 @@ export class Providers {
       useToolAnchors ? this.getToolCacheAnchors(anchorScope) || new Set<string>() : undefined,
     );
     if (continuation) body.previous_response_id = previous!.response;
+    const reviewing = scene === "delivery-review" || scene === "delivery-precheck";
+    if (reviewing) emit("review_budget", body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens);
     const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
       const traceCache = this.onRequestUsage && model.api === "openai-completions" && /claude/i.test(model.id) && model.options.cacheRetention !== "none";
       const post = () => meter.send(model.baseURL + path, { method: "POST", redirect, headers, body: JSON.stringify(body), signal },
@@ -1630,6 +1632,7 @@ export class Providers {
         );
       }
       meter.observe(data.usage ?? data.error?.usage, data.model, true);
+      if (reviewing && data.usage) emit("review_usage", normalizeUsage(model.api, data.usage).output);
       result = this.jsonResult(model, data, deferToolErrors);
       complete = true;
     } else {
@@ -1637,6 +1640,7 @@ export class Providers {
       const observe = (raw: unknown, modelId?: string, final = false) => {
         meter.observe(raw, modelId, final);
         if (raw) mergeUsageRaw(result.usage!, raw);
+        if (reviewing && raw) emit("review_usage", normalizeUsage(model.api, result.usage!).output);
       };
       for await (const frame of classified.stream) {
         emit("activity");

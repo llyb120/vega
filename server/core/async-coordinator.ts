@@ -2,6 +2,7 @@ import type { Consultation, TaskAdvisors } from "./task-advisors";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import assert from "node:assert/strict";
 import { posix, win32 } from "node:path";
+import { phaseResult } from "./delivery-evidence";
 import { buildCoverageSummary } from "./coverage";
 import { loadTaskBrief } from "./phase-context";
 import { AbortableSlotQueue } from "./slot-queue";
@@ -360,9 +361,9 @@ export class AsyncCoordinator {
       const event = { workId: work.id, scope: work.scope, phaseSession: work.stage, questionId: work.questionId,
         status: v.status || (outcome.error ? "error" : "returned"), executor: v.executor,
         checkpointed: v.checkpointed, question: v.question,
-        result: v.question ? undefined : String(v.result || v.reason || v.error || v.next || "").slice(0, 2200),
+        result: v.question ? undefined : phaseResult(String(v.result || v.reason || v.error || v.next || "")),
         ...(v.observations?.length && { observations: v.observations,
-          next: "按 observations 原始片段核对并在交付证据中引用 ref。只对疑点或视觉验收按需补读 phase_context 或截图。" }),
+          next: "按 observations 的页面和原文逐项核对，交付证据引用 ref。片段不全不能断言页面不存在某项。仅对疑点补读 phase_context 或截图，按用户要求的篇幅和格式交付。" }),
         verificationStatus: v.verificationStatus, unmetChecks: v.unmetChecks,
         evidence: evidence && {
           coverage: evidence.coverage,

@@ -160,3 +160,31 @@ test("later independent coverage can join an isolated expert, only its own stage
     assert.equal(resume("stage-left").value.status, "accepted");
   } finally { unblock(); await coordinator.close(); await store.close(); }
 });
+
+test("expert handoff preserves the concluding table past the old prefix and marks oversized omissions", async () => {
+  const store = await Store.open(":memory:");
+  const root = await store.newSession(parent);
+  const table = "\n| product | version |\n| Alpha | 1214 |";
+  const texts = ["资料".repeat(2000) + table, "页🌎".repeat(15000) + table];
+  const coordinator = new AsyncCoordinator(root, 2, 2, async c => ({
+    outcome: { value: { status: "completed", result: texts[Number(c.id)] } },
+  }), assert.fail, passthrough);
+  try {
+    for (const i of [0, 1]) {
+      coordinator.seq = i + 1;
+      coordinator.accept(request(String(i), { scene: "computer" }));
+      coordinator.launch();
+      await coordinator.wait(state, signal);
+      const rows: Message[] = [];
+      await coordinator.flush(store, row => rows.push(row));
+      const result = JSON.parse(rows[0].text!.split("\n")[1]).result;
+      if (i === 0) assert.equal(result, texts[0]);
+      else {
+        assert.match(result, /中段已省略/);
+        assert(result.endsWith(table));
+        assert(result.isWellFormed());
+        assert(Array.from(result).length <= 16000);
+      }
+    }
+  } finally { await coordinator.close(); await store.close(); }
+});

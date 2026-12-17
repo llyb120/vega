@@ -57,10 +57,17 @@ const reviewOutcomes = {
   received: "已收到回执", failed: "请求失败", cancelled: "已取消", first_output: "首个输出超时",
   idle: "输出中断超时", total: "总时长超限", upstream_timeout: "上游超时",
 };
+const reviewFailure = {
+  length: "输出额度耗尽", silent_thinking: "只有推理输出", empty: "无正文", invalid: "格式或引用无效",
+  truncated: "响应流中断", repetitive: "重复输出", byte_limit: "响应超限", thinking_limit: "推理超限",
+  context: "上下文不足", http: "上游请求错误", upstream: "上游异常",
+};
 function reviewTiming(a) {
   const seconds = ms => ms == null ? "无" : (ms / 1000).toFixed(2) + " 秒";
   return [
     (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
+    reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
+    a.outputBudget && "输出上限 " + a.outputBudget + " tokens", a.outputTokens && "实际输出 " + a.outputTokens + " tokens",
     a.reusedReceipts && "复用预审回执 " + a.reusedReceipts + " 条",
     "输入 " + a.inputChars + " 字符", "首个输出 " + seconds(a.firstOutputMs), "首段正文 " + seconds(a.firstTextMs),
     "推理 " + seconds(a.thinkingMs), "耗时 " + seconds(a.elapsedMs),

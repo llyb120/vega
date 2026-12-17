@@ -1,6 +1,7 @@
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
 import { browserObservations, DeliveryReview, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors } from "./task-advisors";
@@ -2719,13 +2720,18 @@ export class Engine {
               signal.throwIfAborted();
               const judge = auditors.length ? target : polarisThinkingOffModel(target) || target;
               const reply = await this.providers.chat(
-                { ...judge, maxOutputTokens: Math.min(judge.maxOutputTokens, auditors.length ? 4096 : 800) },
+                // Reasoning shares the completion allowance. bodyFor already clamps
+                // the configured model limit to the remaining context.
+                judge,
                 precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
                 (precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), precheck ? "delivery-precheck" : "delivery-review",
               );
-              if (reply.text?.trim()) return reply.text;
+              if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
+              if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty");
+              return reply.text;
             } catch (error) {
               signal.throwIfAborted();
+              progress.failure(error);
               if (isTokenBudgetTrippedError(error) || (error instanceof Error && error.name === "TimeoutError")) throw error;
               failure = error;
             }
@@ -2912,6 +2918,9 @@ export class Engine {
           : "";
         appendLoopNotice(COVERAGE_GUIDE + extra + (current.items.length
           ? "\n本阶段已保存的清单摘要（数据） " + JSON.stringify(buildCoverageSummary(current)) : ""));
+      }
+      if (session.asyncCoordinator && session.phaseRole === "browser_agent") {
+        appendLoopNotice("按页面一次提取相关行与原文，给出来源 URL 和对应结论，汇总表优先。独立、无需前一步结果的只读页面可同轮批量打开，后续操作明确指定 tab。已有可见原文时不重复翻页或定时等待。遇到登录、交互或用户指定的顺序时按实际依赖执行。");
       }
       const gitConflictDelegationNotice =
         "[宿主委派提醒] 检测到 Git 合并/变基/拉取/推送冲突或分支分叉（请保持原任务切出基线不变，禁止擅自改写基线、重建同名分支或强推覆盖）。请立即委派给 code_agent 处理冲突排查与安全合入/cherry-pick，或向用户说明分叉情况并请求授权。";
@@ -4043,7 +4052,8 @@ export class Engine {
             deferredTransientRelease = false;
           }
         }
-        const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session);
+        const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
+          phaseOpts?.earlyReview);
         (tools.deliveryReview?.early || phaseOpts?.earlyReview)?.observe(session, calls, outcomes);
         const waitForPhase = !stop && coordinator?.launch(
           calls.some((call, i) => call.name === "task_progress" && outcomes[i].error),
@@ -5012,7 +5022,8 @@ export class Engine {
       const last = turnMessages.at(-1);
       const question = last?.role === "tool" && last.name === "ask_parent" && !last.error ? last.text : undefined;
       const rawFinalText = question ? "[BLOCKED] 主控待答 " + question : extractFinalPhaseText(turnMessages);
-      const finalText = rawFinalText ? clip(redact.text(rawFinalText), 16000) : "";
+      const cleanFinal = rawFinalText ? redact.text(rawFinalText) : "";
+      const finalText = session.asyncCoordinator ? phaseResult(cleanFinal) : clip(cleanFinal, 16000);
       const executor = phaseOwnerIsAdmin
         ? `model/${usedModel}`
         : redactExecutorForViewer(`model/${usedModel}`, false, {
@@ -5473,6 +5484,7 @@ export class Engine {
     settled: ReadonlySet<number>,
     phaseMeta: Map<number, NonNullable<Message["agentPhase"]>>,
     session: Session,
+    early?: EarlyReview,
   ) {
     if (!outcomes.length) return false;
     const defaultPhase = this.active.get(key)?.phase;
@@ -5485,6 +5497,7 @@ export class Engine {
     } else {
       await this.store.appendMany(key, rows);
     }
+    if (session.phaseRole === "browser_agent") early?.observeBrowser(session, rows);
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
     let stop = false;

@@ -4,9 +4,9 @@ import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, type Coverage } from "./coverage";
 import {
-  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, pageExcerpt, reportSections, reviewFiles, textReport, type ReviewFile,
+  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
-import { ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
+import { REVIEW_FAILURES, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import type { Task } from "./employee";
 import type { EarlyReview } from "./early-review";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
@@ -132,12 +132,13 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
     const ref = source + "#" + row.seq;
     const ok = isWorkReceipt(row);
     let lastSeenUrl: string | undefined;
-    if (ok && row.name?.startsWith("browser_") && row.text && row.text.length <= 64000) {
+    if (row.name?.startsWith("browser_") && row.text && row.text.length <= 64000) {
       try {
         const page = JSON.parse(row.text);
         if (typeof page?.tab === "string") {
-          if (typeof page.url === "string" && /^https?:\/\//.test(page.url)) pages.set(page.tab, clip(page.url, 240));
-          if (row.name === "browser_eval") lastSeenUrl = pages.get(page.tab);
+          if (!ok || page.viewError || (page.url && (typeof page.url !== "string" || !/^https?:\/\//i.test(page.url)))) pages.delete(page.tab);
+          else if (page.url) pages.set(page.tab, page.url.slice(0, 320));
+          if (ok && row.name === "browser_eval") lastSeenUrl = pages.get(page.tab);
         }
       } catch { /* Plain text tool output has no tab metadata. */ }
     }
@@ -159,14 +160,55 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
   return proofs;
 }
 
-// Pass bounded original excerpts, not the expert's interpretation. Use the same
-// receipt filter and retrieval logic as the independent review.
+// Keep one strong visible passage and one independent extraction per URL.
+// A tab can change state (e.g. active -> archived) during the same visit.
+export function pageEvidence(sources: Proof[], raw: Map<Proof, string>, query: string, urls?: Set<string>) {
+  type Passage = { proof: Proof; url: string; text: string; score: number };
+  const pages = new Map<string, { rendered?: Passage; extraction?: Passage }>();
+  const excerpt = focusedExcerpt(query);
+  for (const proof of sources) {
+    if (!isSource(proof) || !proof.tool.startsWith("browser_")) continue;
+    const full = raw.get(proof);
+    if (!full || full.length > 64000) continue;
+    const page = renderedPage(proof.tool, full);
+    const url = page?.url || proof.lastSeenUrl;
+    if (!url || (urls && !urls.has(url))) continue;
+    let visible = page?.text;
+    if (!visible && proof.tool === "browser_eval") {
+      try {
+        const value = JSON.parse(full).value;
+        if (typeof value === "string") visible = value;
+        else if (value && typeof value === "object") visible = JSON.stringify(value);
+      } catch { continue; }
+    }
+    if (!visible?.trim()) continue;
+    const snippet = excerpt(visible);
+    const group = pages.get(url) ?? {};
+    const field = page ? "rendered" : "extraction";
+    const old = group[field];
+    if (!old || snippet.score > old.score || (snippet.score === old.score && snippet.text.length > old.text.length))
+      group[field] = { proof, url, ...snippet };
+    pages.set(url, group);
+  }
+  const primary: Passage[] = [], secondary: Passage[] = [];
+  for (const { rendered, extraction } of pages.values()) {
+    const ordered = [rendered, extraction].filter((x): x is Passage => !!x).sort((a, b) => b.score - a.score);
+    primary.push(ordered[0]);
+    if (ordered[1] && ordered[1].text !== ordered[0].text) secondary.push(ordered[1]);
+  }
+  return [...primary, ...secondary];
+}
+
 export function browserObservations(rows: readonly Readonly<Message>[], stage: string, task: string, result: string) {
   const raw = new Map<Proof, string>();
-  const sources = receipts(rows, stage, 0, raw, []).filter(p => p.tool === "browser_eval" && isSource(p));
-  const { matches } = linkEvidence(task, result, "", sources, raw);
-  return [...new Set([...matches.keys(), ...sources.slice(-8).reverse()])].slice(0, 10)
-    .map(p => ({ ref: p.ref, lastSeenUrl: p.lastSeenUrl, excerpt: matches.get(p)?.excerpt ?? p.result, probes: p.probes }));
+  const sources = receipts(rows, stage, 0, raw, []).filter(p => p.tool.startsWith("browser_") && isSource(p));
+  const pages = pageEvidence(sources, raw, task + "\n" + result);
+  const byProof = new Map(pages.map(p => [p.proof, p]));
+  const evals = sources.filter(p => p.tool === "browser_eval");
+  const { matches } = linkEvidence(task, result, "", evals, raw);
+  return [...new Set([...byProof.keys(), ...matches.keys(), ...evals.slice(-8).reverse()])].slice(0, 12)
+    .map(p => ({ ref: p.ref, lastSeenUrl: byProof.get(p)?.url || p.lastSeenUrl,
+      excerpt: byProof.get(p)?.text ?? matches.get(p)?.excerpt ?? p.result, probes: p.probes }));
 }
 
 // Only associate simple invocations with unambiguous paths. A file name in a
@@ -431,38 +473,31 @@ export class DeliveryReview {
     // failed checks, scope exclusions and the actual final text still go to the judge.
     const checked = !delta && !scope.length && !delivery.waived.length && !delivery.waivedStages?.length
       ? this.early?.matches(task, selected, raw) : undefined;
-    const reviewedThrough = new Map<string, number>();
-    for (const p of checked || []) {
-      const [source, seq] = p.ref.split("#");
-      reviewedThrough.set(source, Math.max(reviewedThrough.get(source) || 0, Number(seq)));
-    }
-    // An unchecked item in a mixed batch keeps the full sampling policy for
-    // that source. Never prune unreviewed checks or file observations.
-    if (reviewedThrough.size) for (const p of selected) {
-      if (p.covers?.length && !checked?.has(p)) reviewedThrough.delete(p.ref.split("#")[0]);
-    }
-    const tail = reviewedThrough.size ? selected.filter(p => {
-      const [source, seq] = p.ref.split("#");
-      return !p.tool.startsWith("browser_") || !isSource(p) || p.covers?.length || p.probes?.length || checked?.has(p) ||
-        Number(seq) > (reviewedThrough.get(source) || 0);
-    }) : selected;
     const requests = new ReviewRequests(this.signal, this.ask, attempts);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
       const report = [body, delivery.summary, ...files.map(f => f.text)].join("\n");
       const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence, report, selected, raw);
       const direct = [...cited].filter(p => selected.includes(p))
         .sort((a, b) => Number(matches.has(b)) - Number(matches.has(a)));
+      const passages = pageEvidence(selected, raw, [user, supplement, evidence, report].join("\n"));
+      const perPage = new Map(passages.map(p => [p.proof, p]));
+      // A checked receipt only covers that exact observation. Keep both earlier
+      // and later contradicting values eligible for the normal sampling window.
       const samples = [...new Set([...direct, ...helperReceipts, ...latest.values(), ...recentMain,
-        ...matches.keys(), ...covered, ...tail.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
+        ...matches.keys(), ...covered, ...perPage.keys(), ...selected.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
       let extra = 5000;
       const observations = samples.map(p => {
         const full = raw.get(p);
         const match = matches.get(p);
-        if (cited.has(p) || full === p.result) shown.add(p.ref);
+        if (cited.has(p)) shown.add(p.ref);
         // Keep original rendered rows, including their URL and title. A screenshot
         // link alone is not evidence for the values shown in that screenshot.
-        const [source, seq] = p.ref.split("#");
-        const reviewedSource = Number(seq) <= (reviewedThrough.get(source) || 0);
+        const reviewedSource = checked?.has(p);
+        const passage = perPage.get(p);
+        if (passage && !p.covers?.length && !p.probes?.length && !cited.has(p) &&
+            (!match || match.terms.every(term => passage.text.includes(term) || passage.url.includes(term)))) {
+          return { ...p, result: { url: passage.url, text: passage.text } };
+        }
         if (full && !cited.has(p) && (p.covers?.length || (reviewedSource && match))) {
           const page = pageExcerpt(p.tool, full, [evidence, report, user].join("\n"));
           if (page && (!match || match.terms.every(term => page.text.includes(term) || page.url.includes(term) || page.title?.includes(term))))
@@ -491,6 +526,7 @@ export class DeliveryReview {
           extra -= Math.max(0, result.length - 320);
           return { ...p, result: result.length < full.length ? result + "…" : result, match };
         }
+        if (full === p.result) shown.add(p.ref);
         return { ...p, match };
       });
       const prechecked = samples.filter(p => checked?.has(p)).map(p => p.ref);
@@ -516,15 +552,17 @@ export class DeliveryReview {
           revisionRule: "按新正文和原始回执逐项复核。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
         ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
       });
-      const reply = await requests.request(JSON.stringify(input), index + 1);
+      const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
+      const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
+      const valid = new Set([...fresh, ...priorRefs]);
+      const parsed = await requests.decide(JSON.stringify(input), index + 1,
+        reply => parseDecision(reply, valid, scope, prior.instruction));
       if (prechecked.length) {
         const attempt = attempts.findLast(a => !a.precheck && a.section === index + 1);
         if (attempt) attempt.reusedReceipts = prechecked.length;
       }
       this.signal.throwIfAborted();
-      const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
-      const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
-      let decision = this.redact.value(parseDecision(reply, new Set([...fresh, ...priorRefs]), scope, prior.instruction));
+      let decision = this.redact.value(parsed);
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
       // in a mixed stage and independent observations from the current task.
       const supported = samples.some(p => {
@@ -568,7 +606,9 @@ export class DeliveryReview {
       if (isTokenBudgetTrippedError(error)) throw error;
       const timeout = error instanceof Error && error.name === "TimeoutError";
       const detail = error instanceof ReviewTimeout ? error.message : "上游请求超时";
-      return { passed: false, unavailable: true, missing: [timeout ? "交付复核超时（" + detail + "）" : "交付复核不可用或回执格式无效"] };
+      const failure = attempts.findLast(a => !a.precheck && a.outcome === "failed")?.failure;
+      return { passed: false, unavailable: true, missing: [timeout ? "交付复核超时（" + detail + "）" :
+        failure ? REVIEW_FAILURES[failure] : "交付复核不可用或回执格式无效"] };
     } finally {
       requests.close();
     }

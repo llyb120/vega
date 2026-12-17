@@ -190,11 +190,71 @@ test("prechecks have a per-run cost cap, no automatic retries and no cross-revis
   const { task, early, phase, tick, respond, requests } = await fixture(t);
   const child = await phase();
   respond(async () => { task.revision = (task.revision || 0) + 1; return gap; });
-  for (let n = 0; n < 11; n++) {
+  for (let n = 0; n < 19; n++) {
     early.phase(child.id, "revision-" + n);
     await tick();
   }
   assert.equal(early.notice(), "");
-  assert.equal(requests.length, 8);
+  assert.equal(requests.length, 16);
+  assert.equal(early.progress.checkedReceipts, 0);
+});
+
+test("browser pairs start before a phase result without coverage, deduplicate tabs and retain contradictions", async t => {
+  const { task, store, requests, finals, early, review, phase, tick } = await fixture(t);
+  const child = await phase();
+  const visit = async (name: string, page: object, extra: Partial<Message> = {}) => {
+    const row = await store.append(child.id, { role: "tool", name, text: JSON.stringify(page), ...extra });
+    early.observeBrowser(child, [row]);
+    return row;
+  };
+  const one = "https://example.test/one", two = "https://example.test/two";
+  const first = await visit("browser_tabs", { tab: "a", url: one, text: "Alpha version 1214" });
+  await visit("browser_act", { tab: "a", url: one, text: "Alpha version 1214" });
+  await visit("browser_view", { tab: "b", url: two, text: "invisible" }, { error: true });
+  await visit("browser_eval", { tab: "b", value: "no url" });
+  await visit("browser_view", { tab: "b", url: two, images: ["link"] });
+  await visit("browser_tabs", { tab: "b", url: two, text: "loading" });
+  await tick();
+  assert.equal(requests.length, 0);
+  const second = await visit("browser_eval", { tab: "b", value: ["Beta version 1214"] });
+  await tick(2999);
+  assert.equal(requests.length, 0);
+  await tick(1);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].pageBatch, [one, two]);
+  assert.equal(requests[0].result, "");
+  assert(!JSON.stringify(requests[0]).includes("invisible"));
+  const refs = requests[0].receipts.map((r: any) => r.ref);
+  for (const row of [first, second]) assert(refs.includes(child.id + "#" + row.seq));
+  early.observeBrowser(child, [first, second]);
+  const changed = await visit("browser_eval", { tab: "a", value: "Alpha version 1214 withdrawn" });
+  await tick();
+  assert.equal(requests.length, 1);
+  assert((await review.check(task, [], delivery)).passed);
+  const key = child.id + "#" + changed.seq;
+  assert(finals[0].prechecked.includes(child.id + "#" + first.seq));
+  assert(!finals[0].prechecked.includes(key));
+  assert(finals[0].receipts.some((p: any) => p.ref === key && JSON.stringify(p).includes("withdrawn")));
+});
+
+test("a new page batch need not invalidate an earlier immutable pair in flight", async t => {
+  const { store, requests, early, phase, tick, respond } = await fixture(t);
+  let finish!: () => void;
+  respond(async input => new Promise(resolve => { finish = () => resolve(accept(input)); }));
+  const child = await phase();
+  for (const n of [1, 2, 3, 4]) {
+    const row = await store.append(child.id, { role: "tool", name: "browser_view",
+      text: JSON.stringify({ url: "https://example.test/" + n, tab: "x", text: "record " + n }) });
+    early.observeBrowser(child, [row]);
+    if (n % 2 === 0) await tick();
+  }
+  assert.equal(requests.length, 1);
+  finish();
+  await tick(0);
+  assert.equal(requests.length, 2);
+  assert.equal(early.progress.checkedReceipts, 2);
+  early.invalidate();
+  finish();
+  await tick(0);
   assert.equal(early.progress.checkedReceipts, 0);
 });
