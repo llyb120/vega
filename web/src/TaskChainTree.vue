@@ -79,7 +79,7 @@ const edgeText = (node) => {
   </section>
 </template>
 <style scoped>
-.chain-panel { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.chain-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
 .chain-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
 .chain-head-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
 .chain-head strong { flex: none; color: var(--text-2); font-weight: 600; }
