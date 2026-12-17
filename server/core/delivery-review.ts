@@ -60,9 +60,13 @@ export type Proof = {
   checksDelivery?: boolean;
   probes?: string[];
   lastSeenUrl?: string;
+  completedFor?: string[];
+  requestedUrls?: string[];
+  receivedAt?: string;
+  navigationError?: string;
 };
 export type Exclusion = { id: string; quote: string };
-type Decision = { excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
+type Decision = { cached?: boolean; excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -118,23 +122,75 @@ export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[]
     missing: result.missing.slice(0, 12).map((s: string) => clip(s, 300)) };
 }
 
+// A wait or launch is not a receipt. Associate a host-delivered result only
+// with jobs actually started in this session and cycle, never ordinary user text.
+type RunningJob = { refs: string[]; command: string };
+
+function completedJobs(row: Readonly<Message>, jobs: Map<string, RunningJob>) {
+  if (row.role !== "user" || !row.backgroundReceipt || row.error || row.privateResultRef || row.skillReplayHash ||
+      !row.text || !/^\[后台(?:结果|命令交付)\]\n[^\n]*\n\[后台任务 /.test(row.text)) return;
+  const result: RunningJob[] = [];
+  for (const [line] of row.text.matchAll(/^\[后台任务 [^\n]*/gm)) {
+    const id = /^\[后台任务 (\d+) 已完成\] exit=0(?:（还有 \d+ 个后台任务仍在运行.*?）)?$/.exec(line)?.[1];
+    const job = id && jobs.get(id);
+    if (!job || result.includes(job)) return;
+    result.push(job);
+  }
+  if (result.length) return result;
+}
+
+// Command arguments establish the requested source, never a successful fetch.
+// Leave credentials, query strings and fragments out of these retrieval hints.
+function requestUrls(commands: string[]) {
+  const urls = new Set<string>();
+  for (const command of commands) {
+    for (const [value] of command.matchAll(/https?:\/\/[^\s"'<>|$()\\]+/gi)) {
+      try {
+        const url = new URL(value);
+        if (!url.username && !url.password) urls.add((url.origin + url.pathname).slice(0, 320));
+      } catch { /* e.g. shell interpolation */ }
+      if (urls.size >= 12) break;
+    }
+  }
+  return [...urls].slice(0, 12);
+}
+
 export function receipts(rows: readonly Readonly<Message>[], source: string, after: number, raw: Map<Proof, string>, files: ReviewFile[]) {
   const calls = new Map<string, Record<string, any>>();
   const proofs: Proof[] = [];
   const writes = new Map<string, string>();
   const pages = new Map<string, string>();
+  const jobs = new Map<string, RunningJob>();
   for (const row of rows) {
     if ((row.seq || 0) <= after) continue;
     for (const call of row.calls || []) calls.set(call.id, call.arguments);
-    if (!row.seq || !isWorkTool(row)) continue;
-    const a = row.callId && calls.get(row.callId);
-    const target = a && (a.path || a.command || a.tab || a.tool);
+    if (!row.seq) continue;
     const ref = source + "#" + row.seq;
-    const ok = isWorkReceipt(row);
+    const completed = completedJobs(row, jobs);
+    if (!completed && !isWorkTool(row)) continue;
+    const a = row.callId ? calls.get(row.callId) : undefined;
+    const target = a && (a.path || a.command || a.tab || a.tool);
+    const ok = !!completed || isWorkReceipt(row);
+    let linked = completed;
+    if (!ok && row.name === "bash" && !row.error && typeof a?.command === "string") {
+      const job = /^(?:命令仍在运行，已转到后台|已按 background=true 在后台启动)：job_id=(\d+)\b/.exec(row.text || "");
+      if (job) jobs.set(job[1], { refs: [ref], command: a.command });
+    }
+    if (row.name === "bash_poll" && !row.error && !a?.kill) {
+      const job = jobs.get(String(a?.job_id));
+      if (job && ok) linked = [job];
+      else if (job && row.text?.startsWith("已交给运行时按事件等待（job_id=")) job.refs.push(ref);
+    }
+    const completedFor = linked?.flatMap(job => job.refs);
+    const requestedUrls = linked && requestUrls(linked.map(job => job.command));
+    if (linked) for (const [id, job] of jobs) if (linked.includes(job)) jobs.delete(id);
+    let navigationError: string | undefined;
     let lastSeenUrl: string | undefined;
     if (row.name?.startsWith("browser_") && row.text && row.text.length <= 64000) {
       try {
         const page = JSON.parse(row.text);
+        if (ok && page?.url === "chrome-error://chromewebdata/" && typeof page.text === "string")
+          navigationError = page.text.slice(0, 480);
         if (typeof page?.tab === "string") {
           if (!ok || page.viewError || (page.url && (typeof page.url !== "string" || !/^https?:\/\//i.test(page.url)))) pages.delete(page.tab);
           else if (page.url) pages.set(page.tab, page.url.slice(0, 320));
@@ -150,7 +206,12 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
     const probes = row.name === "browser_eval" && a && typeof a.code === "string"
       ? a.code.slice(0, 12000).match(/\b(?:includes|indexOf|startsWith|endsWith)\(\s*(['"])[^'"\n]{1,80}\1\s*\)/g)?.slice(0, 6)
       : undefined;
-    proofs.push({ ref, tool: row.name!, ok, ...(readBackOf ? { readBackOf } : {}), ...(checksDelivery && { checksDelivery }),
+    proofs.push({ ref, tool: completed ? "bash_result" : row.name!, ok,
+      ...(completedFor && { completedFor }),
+      ...(requestedUrls?.length && { requestedUrls }),
+      ...(navigationError && { navigationError }),
+      ...((completedFor || navigationError) && row.at && { receivedAt: new Date(row.at).toISOString() }),
+      ...(readBackOf ? { readBackOf } : {}), ...(checksDelivery && { checksDelivery }),
       ...(probes && { probes }),
       ...(lastSeenUrl && { lastSeenUrl }),
       ...(typeof target === "string" ? { target: clip(target, 160) } : {}),
@@ -436,7 +497,8 @@ export class DeliveryReview {
     if (gaps.length) return { passed: false, basis: "receipts" as const, refs: [], missing: gaps.slice(0, 8) };
     const key = digest([phases, proofs, brief.notes, mainInventory, ledger, scope, prior.seq, helpers.map(f => [f.seq, f.use?.ref])]);
     const proposal = digest(delivery);
-    if (previous?.evidence === key && previous.proposal === proposal) return previous.decision;
+    if (previous?.evidence === key && previous.proposal === proposal)
+      return previous.decision.passed ? previous.decision : { ...previous.decision, cached: true };
 
     const seen = new Set(proofs.map(p => p.ref));
     // A corrected report can drop an unsupported claim without a new tool call.
@@ -455,8 +517,42 @@ export class DeliveryReview {
     // Redisplaying an already reviewed observation does not count as new work.
     const selected = delta ? proofs.filter(p => !previous.seen.has(p.ref) ||
       (cited.has(p) && !previous.shown.has(p.ref))) : proofs;
-    if (delta && !selected.some(p => p.ok)) return previous.decision;
+    if (delta && !selected.some(p => p.ok)) return { ...previous.decision, cached: true };
+    // Keep explicitly cited context alongside the delta, but require the
+    // verdict to use at least one newly available observation.
+    const additions = delta ? new Set(selected) : undefined;
+    if (additions) for (const p of cited) if (!additions.has(p)) selected.push(p);
     const shown = new Set(delta ? previous.shown : []);
+    // A parallel tool turn may fetch a table and its header separately. Keep
+    // siblings under their actual refs, never reinterpret a mistyped citation.
+    const callTurns = new Map<string, number>(), turnByRef = new Map<string, number>();
+    const wantedTurns = new Set<number>();
+    const referenced = new Set([...cited].flatMap(p => [p.ref, ...(p.completedFor || [])]));
+    for (const row of rows) {
+      if (!row.seq || row.seq <= boundary) continue;
+      if (row.role === "assistant") for (const call of row.calls || []) callTurns.set(call.id, row.seq);
+      const turn = row.role === "tool" && row.callId ? callTurns.get(row.callId) : undefined;
+      if (!turn) continue;
+      const ref = "main#" + row.seq;
+      turnByRef.set(ref, turn);
+      if (referenced.has(ref)) wantedTurns.add(turn);
+    }
+    const siblings = proofs.filter(p => isSource(p) && !cited.has(p) && wantedTurns.has(turnByRef.get(p.ref) || 0)).slice(0, 8);
+    const failures = [...new Map(proofs.filter(p => p.navigationError && isSource(p))
+      .map(p => [p.navigationError, p])).values()].slice(-3);
+    if (delta) for (const p of [...siblings, ...failures]) if (!selected.includes(p)) selected.push(p);
+    // A large specialist transcript must not crowd out short, structured
+    // comparisons made by the main worker. Keywords only affect sampling.
+    const terms = new Set((evidence + "\n" + delivery.summary).toLowerCase().match(/\b[a-z0-9][a-z0-9_%-]{1,40}\b/g)?.slice(0, 160));
+    const summaries = phases.length && terms.size ? selected.filter(p => isSource(p) && p.ref.startsWith("main#") &&
+      p.tool.startsWith("bash") && !cited.has(p) && !siblings.includes(p)).map(p => {
+      const text = raw.get(p) || "";
+      if (text.length > 2048) return { p, score: 0 };
+      const hits = new Set(text.toLowerCase().match(/\b[a-z0-9][a-z0-9_%-]{1,40}\b/g));
+      let score = 0;
+      for (const word of terms) if (hits.has(word)) score += /^\d/.test(word) ? 1 : 3;
+      return { p, score };
+    }).filter(x => x.score >= 9).sort((a, b) => b.score - a.score).slice(0, 8).map(x => x.p) : [];
     // Reserve one observation per source before filling remaining space with recent results.
     const latest = new Map<string, Proof>();
     for (const p of selected) latest.set(p.ref.split("#")[0], p);
@@ -484,11 +580,29 @@ export class DeliveryReview {
       // A checked receipt only covers that exact observation. Keep both earlier
       // and later contradicting values eligible for the normal sampling window.
       const samples = [...new Set([...direct, ...helperReceipts, ...latest.values(), ...recentMain,
-        ...matches.keys(), ...covered, ...perPage.keys(), ...selected.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
-      let extra = 5000;
+        ...siblings, ...failures, ...covered, ...summaries,
+        ...matches.keys(), ...perPage.keys(), ...selected.slice(-24).reverse()])]
+        .slice(0, Math.max(24, direct.length));
+      // Keep small tables intact; spend the remaining space on longer sources.
+      // Share the allowance across the entire section to bound long transcripts.
+      let extra = 32000;
+      const whole = new Set<Proof>();
+      const linked = new Set([...direct, ...siblings, ...summaries]);
+      const candidates = samples.filter(p => raw.has(p) && (linked.has(p) || (matches.has(p) && p.tool === "bash" && !p.covers?.length)));
+      for (const p of candidates.sort((a, b) => Number(linked.has(b)) - Number(linked.has(a)) ||
+          raw.get(a)!.length - raw.get(b)!.length)) {
+        const length = raw.get(p)!.length;
+        if (length > (linked.has(p) ? 8192 : 2048) || length > extra) continue;
+        whole.add(p);
+        extra -= length;
+      }
       const observations = samples.map(p => {
         const full = raw.get(p);
         const match = matches.get(p);
+        if (whole.has(p) && full) {
+          shown.add(p.ref);
+          return { ...p, result: full, ...(!linked.has(p) && { match }) };
+        }
         if (cited.has(p)) shown.add(p.ref);
         // Keep original rendered rows, including their URL and title. A screenshot
         // link alone is not evidence for the values shown in that screenshot.
@@ -522,9 +636,10 @@ export class DeliveryReview {
           return { ...p, result, match: { terms: match.terms } };
         }
         if (full && cited.has(p) && extra > 200) {
-          const result = full.slice(0, Math.min(900, 320 + extra));
+          const width = Math.min(4096, 320 + extra);
+          const result = full.length <= width ? full : full.slice(0, Math.ceil(width / 2)) + "…" + full.slice(-Math.floor(width / 2));
           extra -= Math.max(0, result.length - 320);
-          return { ...p, result: result.length < full.length ? result + "…" : result, match };
+          return { ...p, result, truncated: full.length > width, match };
         }
         if (full === p.result) shown.add(p.ref);
         return { ...p, match };
@@ -546,11 +661,15 @@ export class DeliveryReview {
         })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
         ...(covered.length && { coverageRule: "核对 covers 中每条 quote 是否支持对应的 id，特别是对象和范围。readBackOf 标记本轮写出文件的回读，可证明文件内容，不能单独证明外部事实。引用错配时请指出具体项。" }),
         mainCoverage, ledger, phases: phases.slice(-12),
+        ...(linked.size || failures.length || samples.some(p => p.completedFor) ? {
+          receiptGuide: "m00042 对应 main#42，非相邻消息。completedFor 是已完成命令的启动或等待编号，只引用实际结果 ref。requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
+        } : {}),
         receipts: observations,
         omitted: selected.length - samples.length,
         ...(revised && { priorGaps: previous.decision.missing,
           revisionRule: "按新正文和原始回执逐项复核。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
-        ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
+        ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs,
+          newRefs: samples.filter(p => p.ok && additions?.has(p)).map(p => p.ref) } : {}),
       });
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
@@ -566,7 +685,7 @@ export class DeliveryReview {
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
       // in a mixed stage and independent observations from the current task.
       const supported = samples.some(p => {
-        if (!p.ok || !decision.refs.includes(p.ref)) return false;
+        if (!p.ok || !decision.refs.includes(p.ref) || (additions && !additions.has(p))) return false;
         if (matches.size && !isSource(p)) return false;
         const [source, seq] = p.ref.split("#");
         return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > cutoff);

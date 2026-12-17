@@ -844,7 +844,7 @@ async function runScheduleAction(action) {
       @open-browser="openTaskBrowser"
       @open-settings="emit('open-settings', $event)"
       @credential-submitted="emit('credential-submitted', $event)"
-    ><MessageText :text="task.waiting" :archive-base="archiveBase" /></TaskAssistCard>
+    ><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" /></TaskAssistCard>
 
     <section v-if="task.result || artifacts.count || (task.status === 'done' && (canExport || delivery.lead))" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">
       <div class="result-head">

@@ -2030,31 +2030,39 @@ test("repeated evidence refusals pause with a draft, new work resets the streak 
   await enableScheduler(ready);
   const body = "项目核查结果。".repeat(70);
   let main = 0, approved = false, reviews = 0;
+  const gaps = ["缺少测试结果", "补充原文", "核对表头", "核对来源", "缺少抓取时间"];
   try {
     engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         reviews++;
         const input = JSON.parse(rows[0].text!);
         return { role: "assistant", text: JSON.stringify({ passed: approved, basis: "receipts",
-          refs: [input.receipts[0].ref], missing: approved ? [] : ["缺少测试结果"] }) };
+          refs: [input.receipts[0].ref], missing: approved ? [] : gaps }) };
       }
       main++;
       if (main === 1 || main === 4) return call("read" + main, "read", { path: process.cwd() + (main === 1 ? "/package.json" : "/tsconfig.json") });
       if (main === 7) return { role: "assistant", text: "待补证" }; // automatic recovery starts a new run
-      if (main > 9) throw Error("unbounded repair");
+      if (main > 11) throw Error("unbounded repair");
       return { ...call("complete" + main, "task_complete", { evidence: "配置已读取", summary: "已核对" }),
         model: "p/light", text: main === 2 ? body : "" };
     };
     const recovered = await segment(await add("核查项目配置并给出报告"));
-    assert.equal(recovered.reviewFailures?.count, 2);
+    assert.equal(recovered.reviewFailures?.count, 1);
+    assert.equal(recovered.reviewFailures?.repeats, 1);
     assert.equal(reviews, 2);
     const task = await segment(recovered);
     assert.equal(task.status, "waiting");
-    assert.equal(main, 8);
+    assert.equal(main, 10);
     assert.equal(reviews, 3);
-    assert.equal(task.reviewFailures?.count, 3);
+    assert.equal(task.reviewFailures?.count, 2);
+    assert.equal(task.reviewFailures?.repeats, 2);
+    assert.match(task.waiting!, /重复提交/);
     assert.equal(task.waitingAssist?.quickActions?.[0].reply, "继续补证");
-    assert.match(task.waiting!, /缺少测试结果/);
+    assert.match(task.waiting!, /\*\*待核查项\*\*\n\n1\. 缺少测试结果/);
+    assert.match(task.waiting!, /\n5\. 缺少抓取时间/);
+    const old = await employee.partialReport({ ...task, waiting: "连续三次复核未通过，未收到新的有效回执。待核查项包括缺少测试结果" });
+    assert.match(old?.reviewMessage || "", /\n5\. 缺少抓取时间/);
+    assert.equal(old?.text, body);
     assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
     assert(!task.deliverable);
     await employee.control({ action: "answer", id: task.id, text: "继续补证" });
