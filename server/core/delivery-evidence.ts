@@ -191,3 +191,32 @@ export function linkEvidence<T extends Observation>(
   }
   return { scope, matches };
 }
+
+// A coverage anchor can be just a screenshot URL. Pair it with an exact
+// passage of the rendered page, never the agent's description of the image.
+export function pageExcerpt(tool: string, text: string, query: string) {
+  if ((tool !== "browser_view" && tool !== "browser_act") || text.length > 64000) return;
+  try {
+    const page = JSON.parse(text);
+    if (typeof page.url !== "string" || typeof page.text !== "string" || !page.text.trim()) return;
+    const visible = page.text.slice(0, 12000);
+    const terms = new Set<string>();
+    for (const hit of query.matchAll(quotes)) {
+      terms.add(hit[1]);
+      if (terms.size >= 32) break;
+    }
+    for (const hit of query.matchAll(/[\p{L}\d][\p{L}._\d-]{3,64}/gu)) {
+      terms.add(hit[0]);
+      if (terms.size >= 80) break;
+    }
+    let best = -1, length = 0;
+    for (const term of terms) {
+      if (term.length <= length) continue;
+      const pos = locate(visible, term);
+      if (pos >= 0) { best = pos; length = term.length; }
+    }
+    const start = Math.max(0, best - 90);
+    return { url: page.url.slice(0, 320), title: typeof page.title === "string" ? page.title.slice(0, 160) : undefined,
+      text: visible.slice(start, start + 360) };
+  } catch { return; }
+}

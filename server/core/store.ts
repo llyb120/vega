@@ -147,6 +147,7 @@ export type DynamicPromptRecord = {
 export type EmptyKind = "silent_thinking" | "zero_output";
 export type MessageDiagnostics = {
   deliveryReview?: import("./review-requests").ReviewAttempt[];
+  asyncPrecheck?: { batches: number; checkedReceipts: number };
   modelElapsedMs?: number;
   browserLoad?: import("./browser-capacity").BrowserSample;
   attempts: number;

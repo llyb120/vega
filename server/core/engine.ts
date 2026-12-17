@@ -1,6 +1,8 @@
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
 import { browserObservations, DeliveryReview, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { EarlyReview, PRECHECK_RULES } from "./early-review";
+import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors } from "./task-advisors";
 import { AsyncCoordinator, COORDINATOR_RULES } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
@@ -449,6 +451,7 @@ type PersistedPhaseWatchdogState = {
   updatedAt: number;
 };
 type RunPhaseOptions = {
+  earlyReview?: EarlyReview;
   coverage?: PhaseCoverage;
   parentRedact?: Redactor;
   notice?: string;
@@ -2701,7 +2704,7 @@ export class Engine {
           (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, async (input, signal, retry, progress) => {
+        const ask: ReviewRequest = async (input, signal, retry, progress, precheck) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
@@ -2717,8 +2720,8 @@ export class Engine {
               const judge = auditors.length ? target : polarisThinkingOffModel(target) || target;
               const reply = await this.providers.chat(
                 { ...judge, maxOutputTokens: Math.min(judge.maxOutputTokens, auditors.length ? 4096 : 800) },
-                DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
-                "audit:" + session!.promptCacheKey, false, usageScope(session!), "delivery-review",
+                precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
+                (precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), precheck ? "delivery-precheck" : "delivery-review",
               );
               if (reply.text?.trim()) return reply.text;
             } catch (error) {
@@ -2728,7 +2731,9 @@ export class Engine {
             }
           }
           throw failure || Error("未配置可用的交付审计模型");
-        }, redact);
+        };
+        const early = new EarlyReview(this.store, session, control.signal, ask, redact);
+        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, early);
       }
       // First definitions and system are committed together before provider I/O.
       tools.coalesceSessionSave = true;
@@ -2999,6 +3004,7 @@ export class Engine {
         if (!session.phaseRole) await this.queuePendingSupplement(session, state.steer);
         for (const m of state.steer.splice(0)) {
           if (!(await this.admitWorkSteer(session, m))) continue;
+          tools.deliveryReview?.early?.invalidate();
           hop = Math.max(hop, m.hop || 0);
           answered = false;
           tools.actorId = m.actorId;
@@ -3012,6 +3018,8 @@ export class Engine {
           const localChanges: Outcome[] = [];
           const halted = await coordinator.flush(this.store, (m, outcome) => {
             emit("message_end", m);
+            if (m.phaseWork?.stage && m.phaseObservation && !outcome.error && typeof outcome.value?.result === "string")
+              tools!.deliveryReview?.early?.phase(m.phaseWork.stage, outcome.value.result);
             if (!m.phaseWork?.readOnly && m.agentPhase?.name !== "browser_agent" && outcome.value?.executionTarget === "client")
               localChanges.push(outcome);
           });
@@ -3374,7 +3382,7 @@ export class Engine {
         const activeBgNotice = !wrapUpTurn && liveBashIds.length
           ? `[活跃后台作业] 当前仍有后台作业在运行：bash job_id=${JSON.stringify(liveBashIds)}（可用 bash_poll(job_id=..., wait=0) 查看或 kill=true 终止）。若无需干预，正常推进或结束本拍等待自动交付即可。`
           : "";
-        const combinedPhaseNotice = [phaseNotice, activeBgNotice].filter(Boolean).join("\n");
+        const combinedPhaseNotice = [phaseNotice, activeBgNotice, tools.deliveryReview?.early?.notice()].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
         let nativeFallback = false;
         const prepareView = async () => {
@@ -4036,6 +4044,7 @@ export class Engine {
           }
         }
         const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session);
+        (tools.deliveryReview?.early || phaseOpts?.earlyReview)?.observe(session, calls, outcomes);
         const waitForPhase = !stop && coordinator?.launch(
           calls.some((call, i) => call.name === "task_progress" && outcomes[i].error),
         );
@@ -4370,6 +4379,7 @@ export class Engine {
       emit("error", safe);
       throw error;
     } finally {
+      tools?.deliveryReview?.early?.close();
       control.signal.removeEventListener("abort", abortCoordinator);
       await coordinator?.close();
       const isCooperativeYield = !!suspension && !error && !control.signal.aborted;
@@ -4853,6 +4863,7 @@ export class Engine {
           false,
           {
             parentRedact: redact,
+            earlyReview: tools.deliveryReview?.early,
             coverage,
             hasMountedRefs: Boolean(mountedRefs),
             startSeq,

@@ -60,7 +60,8 @@ const reviewOutcomes = {
 function reviewTiming(a) {
   const seconds = ms => ms == null ? "无" : (ms / 1000).toFixed(2) + " 秒";
   return [
-    "第 " + a.section + " 段" + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
+    (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
+    a.reusedReceipts && "复用预审回执 " + a.reusedReceipts + " 条",
     "输入 " + a.inputChars + " 字符", "首个输出 " + seconds(a.firstOutputMs), "首段正文 " + seconds(a.firstTextMs),
     "推理 " + seconds(a.thinkingMs), "耗时 " + seconds(a.elapsedMs),
   ].filter(Boolean).join(" · ");
@@ -447,6 +448,7 @@ onBeforeUnmount(() => { version++; });
           <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
           <template v-if="isRawOpen('tool-' + (message.seq || i))">
             <pre>{{ formatToolText(message.text) }}</pre>
+            <p v-if="message.diagnostics?.asyncPrecheck" class="session-note">已启用异步预审 · 本轮已发起 {{ message.diagnostics.asyncPrecheck.batches }} 批</p>
             <p v-for="(attempt, index) in message.diagnostics?.deliveryReview" :key="index" class="session-note">{{ reviewTiming(attempt) }}</p>
             <img
               v-for="(image, n) in message.images || []"

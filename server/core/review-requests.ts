@@ -15,6 +15,7 @@ export class ReviewTimeout extends DOMException {
 // Stored on the tool row, never in the model's receipt. No prompt or generated text.
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
+  precheck?: boolean; reusedReceipts?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
   outcome: "received" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "upstream_timeout";
 };
@@ -22,7 +23,7 @@ type Progress = {
   select: (model: string) => void;
   emit: (type: string, data?: unknown) => void;
 };
-export type ReviewRequest = (input: string, signal: AbortSignal, retry: boolean, progress: Progress) => Promise<string>;
+export type ReviewRequest = (input: string, signal: AbortSignal, retry: boolean, progress: Progress, precheck?: boolean) => Promise<string>;
 
 // A single submission shares a wall clock and one timeout retry across all
 // sections. Only actual model output can extend a section's idle window.
@@ -33,7 +34,7 @@ export class ReviewRequests {
   private retried = false;
   private total = new ReviewTimeout("total");
 
-  constructor(parent: AbortSignal, private ask: ReviewRequest, private attempts: ReviewAttempt[]) {
+  constructor(parent: AbortSignal, private ask: ReviewRequest, private attempts: ReviewAttempt[], private precheck = false) {
     this.signal = AbortSignal.any([parent, this.stop.signal]);
     this.deadline = setTimeout(() => this.stop.abort(this.total), TOTAL_MS);
   }
@@ -48,7 +49,7 @@ export class ReviewRequests {
       return await this.run(input, section, false);
     } catch (error) {
       this.signal.throwIfAborted();
-      if (this.retried || isTokenBudgetTrippedError(error) || !(error instanceof Error && error.name === "TimeoutError")) throw error;
+      if (this.precheck || this.retried || isTokenBudgetTrippedError(error) || !(error instanceof Error && error.name === "TimeoutError")) throw error;
       this.retried = true;
       return await this.run(input, section, true);
     }
@@ -59,7 +60,7 @@ export class ReviewRequests {
     const idle = new AbortController();
     const signal = AbortSignal.any([this.signal, idle.signal]);
     const record = (): ReviewAttempt => {
-      const row: ReviewAttempt = { section, retry, inputChars: input.length, elapsedMs: 0, outcome: "failed" };
+      const row: ReviewAttempt = { section, retry, ...(this.precheck && { precheck: true }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
       this.attempts.push(row);
       return row;
     };
@@ -103,7 +104,7 @@ export class ReviewRequests {
       signal.addEventListener("abort", abort, { once: true });
     });
     try {
-      const result = await Promise.race([stopped, this.ask(input, signal, retry, progress)]);
+      const result = await Promise.race([stopped, this.ask(input, signal, retry, progress, this.precheck)]);
       signal.throwIfAborted();
       if (result) progress.emit("text_delta", result); // non-streaming response
       attempt.outcome = "received";

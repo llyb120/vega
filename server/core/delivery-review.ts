@@ -4,10 +4,11 @@ import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, type Coverage } from "./coverage";
 import {
-  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, reportSections, reviewFiles, textReport, type ReviewFile,
+  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, pageExcerpt, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
 import { ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import type { Task } from "./employee";
+import type { EarlyReview } from "./early-review";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import type { Message, Session, Store } from "./store";
 import { parseShellSegmentsForWriteCheck } from "./shell-policy";
@@ -52,7 +53,7 @@ type Delivery = {
   memoryCandidates?: { id: string; claim: string; evidence?: string }[];
   caveats?: string[]; waived: string[]; waivedStages?: string[];
 };
-type Proof = {
+export type Proof = {
   ref: string; tool: string; ok: boolean; target?: string; result: string;
   covers?: { id: string; quote?: string }[];
   readBackOf?: string;
@@ -94,7 +95,7 @@ export function priorCoverage(task: Task, rows: readonly Readonly<Message>[]) {
 }
 
 type ScopeGap = { id: string; reason: string; items?: string[] };
-function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instruction: string): Decision {
+export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instruction: string): Decision {
   const result = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
   if (typeof result?.passed !== "boolean" || !["receipts", "answer"].includes(result.basis) ||
       !Array.isArray(result.refs) || !result.refs.every((v: unknown) => typeof v === "string" && valid.has(v)) ||
@@ -117,7 +118,7 @@ function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instr
     missing: result.missing.slice(0, 12).map((s: string) => clip(s, 300)) };
 }
 
-function receipts(rows: readonly Readonly<Message>[], source: string, after: number, raw: Map<Proof, string>, files: ReviewFile[]) {
+export function receipts(rows: readonly Readonly<Message>[], source: string, after: number, raw: Map<Proof, string>, files: ReviewFile[]) {
   const calls = new Map<string, Record<string, any>>();
   const proofs: Proof[] = [];
   const writes = new Map<string, string>();
@@ -241,7 +242,7 @@ function fileReview(rows: readonly Readonly<Message>[], session: Session, files:
   return [...pending.values()];
 }
 
-function checkInventory(
+export function checkInventory(
   coverage: Coverage, source: string, label: string, proofs: Proof[], gaps: string[], rows: readonly Readonly<Message>[],
 ) {
   const counts = buildCoverageSummary(coverage);
@@ -277,12 +278,12 @@ function checkInventory(
   return { ...counts, review: coverage.review };
 }
 
-// One instance per main run. No subscription, timers or requests during execution.
+// One instance per main run. Only the final verdict can authorize delivery.
 export class DeliveryReview {
   private previous?: { goal: string; evidence: string; proposal: string; content: string; seen: Set<string>; shown: Set<string>; decision: Decision };
   constructor(
     private store: Store, private session: Session, private signal: AbortSignal,
-    private ask: ReviewRequest, private redact: Redactor,
+    private ask: ReviewRequest, private redact: Redactor, readonly early?: EarlyReview,
   ) {}
 
   files(files: Parameters<typeof reviewFiles>[0]) {
@@ -290,6 +291,13 @@ export class DeliveryReview {
   }
 
   async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = []) {
+    this.early?.beginFinal(attempts);
+    try {
+      return await this.evaluate(task, rows, delivery, attempts);
+    } finally { this.early?.endFinal(); }
+  }
+
+  private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[]) {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = task.cycleBoundarySeq || 0;
@@ -419,19 +427,57 @@ export class DeliveryReview {
     const user = clip(goal.user, 4000), supplement = String(goal.supplement).slice(-2000);
     const outline = parts.length > 1 || parts[0].file ? clip(parts.map(p =>
       [p.file || "", ...(p.body.match(/^#{1,6}\s+.+$/gm) || [p.body.slice(0, 100)])].join("\n")).join("\n"), 1600) : undefined;
+    // Only reduce padding for reviewed sources. Citations, matching passages,
+    // failed checks, scope exclusions and the actual final text still go to the judge.
+    const checked = !delta && !scope.length && !delivery.waived.length && !delivery.waivedStages?.length
+      ? this.early?.matches(task, selected, raw) : undefined;
+    const reviewedThrough = new Map<string, number>();
+    for (const p of checked || []) {
+      const [source, seq] = p.ref.split("#");
+      reviewedThrough.set(source, Math.max(reviewedThrough.get(source) || 0, Number(seq)));
+    }
+    // An unchecked item in a mixed batch keeps the full sampling policy for
+    // that source. Never prune unreviewed checks or file observations.
+    if (reviewedThrough.size) for (const p of selected) {
+      if (p.covers?.length && !checked?.has(p)) reviewedThrough.delete(p.ref.split("#")[0]);
+    }
+    const tail = reviewedThrough.size ? selected.filter(p => {
+      const [source, seq] = p.ref.split("#");
+      return !p.tool.startsWith("browser_") || !isSource(p) || p.covers?.length || p.probes?.length || checked?.has(p) ||
+        Number(seq) > (reviewedThrough.get(source) || 0);
+    }) : selected;
     const requests = new ReviewRequests(this.signal, this.ask, attempts);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
-      const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence,
-        [body, delivery.summary, ...files.map(f => f.text)].join("\n"), selected, raw);
+      const report = [body, delivery.summary, ...files.map(f => f.text)].join("\n");
+      const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence, report, selected, raw);
       const direct = [...cited].filter(p => selected.includes(p))
         .sort((a, b) => Number(matches.has(b)) - Number(matches.has(a)));
       const samples = [...new Set([...direct, ...helperReceipts, ...latest.values(), ...recentMain,
-        ...matches.keys(), ...covered, ...selected.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
+        ...matches.keys(), ...covered, ...tail.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
       let extra = 5000;
       const observations = samples.map(p => {
         const full = raw.get(p);
         const match = matches.get(p);
         if (cited.has(p) || full === p.result) shown.add(p.ref);
+        // Keep original rendered rows, including their URL and title. A screenshot
+        // link alone is not evidence for the values shown in that screenshot.
+        const [source, seq] = p.ref.split("#");
+        const reviewedSource = Number(seq) <= (reviewedThrough.get(source) || 0);
+        if (full && !cited.has(p) && (p.covers?.length || (reviewedSource && match))) {
+          const page = pageExcerpt(p.tool, full, [evidence, report, user].join("\n"));
+          if (page && (!match || match.terms.every(term => page.text.includes(term) || page.url.includes(term) || page.title?.includes(term))))
+            return { ...p, result: page };
+        }
+        // Avoid duplicate previews and search-term lists for pre-audited sources.
+        // Never shorten direct citations, code probes or structured short records.
+        if (reviewedSource && !cited.has(p) && !p.probes?.length && match && full && p.tool.startsWith("browser_")) {
+          const text = match.excerpt;
+          const starts = match.terms.map(term => text.indexOf(term));
+          const end = Math.max(...starts.map((start, i) => start + match.terms[i].length));
+          const result = full.length <= 520 ? full : text.slice(Math.max(0, Math.min(...starts) - 90), end + 130);
+          if (result === full) shown.add(p.ref);
+          return { ...p, result };
+        }
         // Avoid sending overlapping head, tail and search excerpts. Keep short
         // structured records intact so hidden rows and units remain visible.
         if (full && p.tool === "browser_eval" && match) {
@@ -447,7 +493,9 @@ export class DeliveryReview {
         }
         return { ...p, match };
       });
+      const prechecked = samples.filter(p => checked?.has(p)).map(p => p.ref);
       const input = this.redact.value({
+        ...(prechecked.length && { prechecked, finalCheck: "已预核这些原始回执的局部依据。只复核新增结论、差异和冲突，仍须对照原始回执检查最终正文、格式、完整性和全局覆盖。预审不证明交付通过。" }),
         ...(outline && { section: { index: index + 1, total: parts.length, file, outline } }),
         memoryCandidates: delivery.memoryCandidates,
         ...goal, user, supplement,
@@ -469,6 +517,10 @@ export class DeliveryReview {
         ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
       });
       const reply = await requests.request(JSON.stringify(input), index + 1);
+      if (prechecked.length) {
+        const attempt = attempts.findLast(a => !a.precheck && a.section === index + 1);
+        if (attempt) attempt.reusedReceipts = prechecked.length;
+      }
       this.signal.throwIfAborted();
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
