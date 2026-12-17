@@ -361,6 +361,8 @@ export class AsyncCoordinator {
         status: v.status || (outcome.error ? "error" : "returned"), executor: v.executor,
         checkpointed: v.checkpointed, question: v.question,
         result: v.question ? undefined : String(v.result || v.reason || v.error || v.next || "").slice(0, 2200),
+        ...(v.observations?.length && { observations: v.observations,
+          next: "按 observations 原始片段核对并在交付证据中引用 ref。只对疑点或视觉验收按需补读 phase_context 或截图。" }),
         verificationStatus: v.verificationStatus, unmetChecks: v.unmetChecks,
         evidence: evidence && {
           coverage: evidence.coverage,

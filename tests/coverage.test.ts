@@ -534,3 +534,16 @@ test("only opt-in isolated cloud coverage gets a second default slot and a singl
   process.env.VEGA_MAX_HEADLESS_TABS = "1";
   assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, check]), 1);
 });
+
+test("extended coverage prefers the same quoted label with matching row values", () => {
+  const rows: Message[] = [
+    { role: "tool", seq: 1, name: "browser_eval", text: "Example Standard $20 / $50" },
+    { role: "tool", seq: 2, name: "browser_view", text: "Example Standard $2 / $5" },
+    { role: "tool", seq: 3, name: "browser_eval", text: "Example Standard $20 / $50", error: true },
+  ];
+  const delta = { items: [{ id: "标准", status: "verified", evidence: "价格表 “Example Standard” $20 / $50" }] };
+  const item = mergeCoverage(empty(), delta, rows, true).items[0];
+  assert.equal(item.seq, 1);
+  assert.equal(item.evidence, "Example Standard");
+  assert.throws(() => mergeCoverage(empty(), delta, rows), /成功工具/);
+});

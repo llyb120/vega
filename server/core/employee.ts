@@ -6,6 +6,7 @@ import {
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
+import { REVIEW_MEMORY_KIND } from "./store";
 import { withoutStepOutputs } from "./chat-page";
 import { isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
@@ -322,6 +323,7 @@ export type Task = Obj & TaskChainFields & {
   seenEvents?: string[];
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
+  reviewHold?: { session: string; revision: number; refs: number[] };
   waitStreak?: number;
   /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
   waitCount?: number;
@@ -1622,8 +1624,19 @@ import {
   type MemoryKind,
   type MemoryOrigin,
   type MemoryTaintReason,
+  type ProposeInput,
   type ResolveInput,
 } from "./memory";
+
+// Keep pending writes out of recall, the memory auditor and task list responses.
+// A new cycle or change in requirements invalidates the entire batch.
+type PendingMemory = { id: string; input: ProposeInput; priorClaim?: string };
+const memoryScope = (t: Task) => JSON.stringify([t.id, t.revision || 0, t.runSeq, t.cycleBoundarySeq || 0]);
+async function pendingMemories(store: Store, t: Task): Promise<PendingMemory[]> {
+  if (!t.workSession) return [];
+  const batch = await store.object<{ scope: string; entries: PendingMemory[] }>(REVIEW_MEMORY_KIND, t.workSession);
+  return batch?.scope === memoryScope(t) ? batch.entries : [];
+}
 export {
   retention,
   recallMemory,
@@ -3075,8 +3088,10 @@ export class Employee {
   }
   // Resolve only on the detail route, never copy a long draft into task lists, chat or prompts.
   async partialReport(task: Task) {
+    const hold = task.status === "waiting" && task.reviewHold?.session === task.workSession &&
+      task.reviewHold?.revision === (task.revision || 0) ? task.reviewHold : undefined;
     const pending = (task.status === "approval" && task.partialDelivery) ||
-      (task.status === "waiting" && (task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
+      (task.status === "waiting" && (hold || task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
     if (!pending || !task.workSession) return;
     const session = await this.store.session(task.workSession).catch(() => undefined);
     if (!session || session.taskId !== task.id || session.employeeId !== this.employeeId || session.phaseParent) return;
@@ -3089,11 +3104,12 @@ export class Employee {
       m.calls?.some(c => c.name === "task_complete"));
     const args = last?.calls?.find(c => c.name === "task_complete")?.arguments;
     const mentioned = task.waiting?.match(/正文\s*[#＃](\d+)/)?.[1];
-    const refs = task.status === "approval" ? task.partialReportRefs : args?.deliverableRefs ?? mentioned;
+    const refs = hold ? hold.refs : task.status === "approval" ? task.partialReportRefs : args?.deliverableRefs ?? mentioned;
     const options = { ...window, excludeAuto: outputs.map((out: Obj) => out.ref), stepOutputs: outputs };
     let report = resolveDeliverable(rows, refs, options);
+    if (hold && (report.error || !report.refs.length || JSON.stringify(report.refs) !== JSON.stringify(hold.refs))) return;
     const eligible = new Set(candidates.filter(isAutoDeliverableCandidate).map(m => m.seq));
-    if (report.error || !report.refs.every(seq => eligible.has(seq)))
+    if (!hold && (report.error || !report.refs.every(seq => eligible.has(seq))))
       report = resolveDeliverable(rows, undefined, options);
     if (!report.texts.length) return;
     const text = await this.store.files.resolveTaskScreenshots({
@@ -3101,7 +3117,7 @@ export class Employee {
     }, report.texts.join("\n\n"));
     return { text, refs: report.refs };
   }
-  /** Single-task detail lookup, with draft resolution only for a pending partial decision. */
+  /** Only resolve drafts while a user decision or manual review retry is pending. */
   async taskDetail(taskId: string, opts?: { stepSummaries?: boolean }): Promise<Task | null> {
     const task = await this.findTask(taskId);
     if (!task) return null;
@@ -4471,6 +4487,7 @@ export class Employee {
     };
     let stagedComplete: StagedComplete | undefined;
     let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[] } | undefined;
+    let reviewedMemories: PendingMemory[] = [];
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
     let preGitAudit: GitAuditEvidence | undefined;
@@ -4481,9 +4498,10 @@ export class Employee {
         const content = String(a.text || "").trim();
         const run = this.busy.get(current.id);
         const preSessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
-        [preGitAudit, prePhaseAudit] = await Promise.all([
+        [preGitAudit, prePhaseAudit, reviewedMemories] = await Promise.all([
           current.workSession ? this.collectTaskGitAudit(current, preSessionRows) : undefined,
           current.workSession ? this.collectTaskPhaseAudit(current) : { anomalies: [] },
+          execOpts?.deliveryReview ? pendingMemories(this.store, current) : [],
         ]);
         const approvedStages: PhaseAuditAnomaly[] = [];
         if (execOpts?.deliveryReview) {
@@ -4551,6 +4569,8 @@ export class Employee {
               // Only review a valid, deliverable proposal. No provider I/O or staged files inside the commit transaction.
               if (execOpts?.deliveryReview) {
                 const verdict = await execOpts.deliveryReview.check(current, sessionRows, {
+                  ...(reviewedMemories.length && { memoryCandidates: reviewedMemories.map(({ id, input }) =>
+                    ({ id, claim: input.claim, evidence: input.evidence?.slice(0, 400) })) }),
                   summary: summaryRaw, evidence, body: deliverableRaw, caveats: caveatsCheck.caveats,
                   files: execOpts.deliveryReview.files(files || []),
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted ? unmet.map(item => item.content) : [])])],
@@ -4558,12 +4578,36 @@ export class Employee {
                 });
                 if (!verdict.passed || !("basis" in verdict)) {
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
-                  return { value: { ok: false, code: unavailable ? "delivery_review_unavailable" : "delivery_evidence_missing",
-                    missing: verdict.missing, next: unavailable
-                      ? "尚未交付，保留现有结果稍后重试复核。不要重放已完成的操作。"
-                      : "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
+                  if (unavailable) {
+                    // Only the host owns retries. Persist the stop before returning the tool
+                    // result so a new turn or a process restart cannot create a task_wait loop.
+                    const paused = await this.update(s => {
+                      const t = this.authorize(s, caller, a)!;
+                      execOpts.deliveryReview!.assertActive();
+                      if (t.supplementPending || !t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
+                          t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq) return false;
+                      this.clearRecovery(t);
+                      t.status = "waiting";
+                      t.waiting = verdict.missing[0] + "，尚未交付。" + (cited.refs.length ? "可在任务详情查看报告草稿。" : "") +
+                        "已暂停自动重试。回复“重试复核”可继续，或补充新要求。";
+                      t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs };
+                      t.waitingAssist = { title: "交付复核已暂停", allowCustom: true, reviewDraft: !!cited.refs.length,
+                        quickActions: [{ label: "重试复核", reply: "重试复核", tone: "primary" }] };
+                      delete t.waitStreak;
+                      delete t.waitYieldToNextCycle;
+                      t.nextCheckAt = 0;
+                      if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
+                      this.note(s, t, "help", "热心市民", t.waiting);
+                      return true;
+                    });
+                    return { stop: paused, value: { ok: false, code: "delivery_review_unavailable",
+                      missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果，等待用户重试。不要回放工具或调用 task_wait。" : "任务已变化，请核对最新要求。" } };
+                  }
+                  return { value: { ok: false, code: "delivery_evidence_missing", missing: verdict.missing,
+                    next: "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" } };
                 }
                 checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded };
+                reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
               }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
                 [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
@@ -5552,6 +5596,7 @@ export class Employee {
                   ? "partial"
                   : "full";
               t.deliveryQuality = deliveryQuality;
+              delete t.reviewHold;
               delete t.partialDelivery;
               delete t.partialReportRefs;
               delete t.approvedPartial;
@@ -5635,6 +5680,16 @@ export class Employee {
               const suggestions: Obj[] = [];
               let scheduleAudit = false;
               const hasWorkPrinciplesComplete = Boolean(principlesText(s.instruction).trim());
+              if (execOpts?.deliveryReview && t.workSession) {
+                await this.store.remove(REVIEW_MEMORY_KIND, t.workSession);
+                if (!isGuestTask && deliveryQuality === "full") for (const { input, priorClaim } of reviewedMemories) {
+                  const memories = s.memories as MemoryRecord[];
+                  if (input.id && memories.find(m => m.id === input.id)?.claim !== priorClaim) continue;
+                  // Apply all existing pinned, taint, conflict and principles checks at commit time.
+                  const result = proposeMemory(memories, { ...input, hasWorkPrinciples: hasWorkPrinciplesComplete }, now);
+                  if (result.ok) scheduleAudit = true;
+                }
+              }
               if (!isGuestTask) {
                 const candidates = extractMemoryCandidates({
                   summary: t.summary,
@@ -6084,36 +6139,46 @@ export class Employee {
                 }
               }
               const effPrinciples = principlesText(s.instruction);
-              const result = proposeMemory(
-                s.memories as MemoryRecord[],
-                {
-                  claim,
-                  kind: a.memoryKind || a.kind,
-                  evidence: a.evidence,
-                  scope: a.scope || (t?.cwd ? (botWorkspaceFromChain(t.cwd) || t.cwd) : "global"),
-                  tags: a.tags,
-                  scene: a.memoryScene || a.scene || (t ? (t.side === "computer" || t.profile === "computer" ? "computer" : "coding") : "chat"),
-                  id: a.id,
-                  pinned: byUser ? a.pinned : undefined,
-                  ttl: a.ttl,
-                  source: byUser ? (a.source || "ui") : undefined,
-                  origin: effectiveOrigin,
-                  hasWorkPrinciples: Boolean(effPrinciples.trim()),
-                  provenance: {
-                    ...(t ? { taskId: t.id } : {}),
-                    ...(execOpts?.sessionId ? { sessionId: execOpts.sessionId } : t?.workSession ? { sessionId: t.workSession } : {}),
-                    ...(execOpts?.actorId ? { actorId: execOpts.actorId } : {}),
-                    byOwner: t ? (!t.group || Boolean(t.group.byOwner)) : true,
-                    ...(liveTaints.length ? { tainted: liveTaints } : {}),
-                  },
+              const input: ProposeInput = {
+                claim,
+                kind: a.memoryKind || a.kind,
+                evidence: a.evidence,
+                scope: a.scope || (t?.cwd ? (botWorkspaceFromChain(t.cwd) || t.cwd) : "global"),
+                tags: a.tags,
+                scene: a.memoryScene || a.scene || (t ? (t.side === "computer" || t.profile === "computer" ? "computer" : "coding") : "chat"),
+                id: a.id,
+                pinned: byUser ? a.pinned : undefined,
+                ttl: a.ttl,
+                source: byUser ? (a.source || "ui") : undefined,
+                origin: effectiveOrigin,
+                hasWorkPrinciples: Boolean(effPrinciples.trim()),
+                provenance: {
+                  ...(t ? { taskId: t.id } : {}),
+                  ...(execOpts?.sessionId ? { sessionId: execOpts.sessionId } : t?.workSession ? { sessionId: t.workSession } : {}),
+                  ...(execOpts?.actorId ? { actorId: execOpts.actorId } : {}),
+                  byOwner: t ? (!t.group || Boolean(t.group.byOwner)) : true,
+                  ...(liveTaints.length ? { tainted: liveTaints } : {}),
                 },
-                now,
-              );
+              };
+              const stage = t && !byUser && execOpts?.deliveryReview;
+              const memories = s.memories as MemoryRecord[];
+              const result = proposeMemory(stage ? structuredClone(memories) : memories, input, now);
               if (!result.ok) {
                 const err: any = Error(result.message);
                 err.code = result.code;
                 err.candidates = result.candidates;
                 throw err;
+              }
+              if (stage && t) {
+                stage.assertActive();
+                assert(t.workSession && !t.supplementPending, "请先处理最新要求，再提出记忆候选。");
+                const entries = (await pendingMemories(this.store, t)).filter(m =>
+                  input.id ? m.input.id !== input.id : m.input.claim !== claim || m.input.scope !== input.scope);
+                const candidate = { id: id("pending-"), input, priorClaim: memories.find(m => m.id === input.id)?.claim };
+                await this.store.save(REVIEW_MEMORY_KIND, t.workSession,
+                  { scope: memoryScope(t), entries: [...entries, candidate].slice(-6) });
+                return { id: candidate.id, status: "draft", action: "staged", claim, kind: result.memory.kind,
+                  note: "仅暂存为候选，完整交付且审计明确支持后才进入记忆流程。无需重复提交。" };
               }
               pruneMemories(s.memories as MemoryRecord[], now);
               if (!byUser && (result.memory.audit?.verdict === "pending" || result.action === "created" || result.action === "draft" || result.action === "updated")) {
@@ -6789,6 +6854,7 @@ export class Employee {
               target.settlePreferred = false;
             }
             const text = rawText.replace(/\r\n?/g, "\n").trim();
+            delete target.reviewHold;
             const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
             const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
             if (!duplicate) {
@@ -7105,6 +7171,22 @@ export class Employee {
                 "Answer required",
               );
               const answerText = a.text.trim();
+              if (t.reviewHold) {
+                const hold = t.reviewHold;
+                delete t.reviewHold;
+                delete t.waitingAssist;
+                if (answerText !== "重试复核" || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
+                  return await applySupplementToTask(t, answerText);
+                // This is a retry, not a scope amendment or a new partial-delivery decision.
+                t.answer = (t.answer || "") + "\n用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。";
+                t.waiting = "";
+                t.status = "queued";
+                t.nextCheckAt = 0;
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
+                this.note(s, t, "answer", owner.name || "用户", answerText);
+                chatReply = { text: answerText, taskId: t.id };
+                break;
+              }
               const unfinished = unfinishedSteps(t.plan);
               const choseSettle = answerText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
               const settleAccepted = choseSettle && unfinished.length > 0 && t.waiting.includes(unfinishedText(unfinished));

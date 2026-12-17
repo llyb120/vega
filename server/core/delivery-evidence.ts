@@ -2,10 +2,16 @@ import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import type { Redactor } from "./util";
 
+const SECTION_CHARS = 16000;
+export const MAX_REVIEW_SECTIONS = 8;
+export const textReport = (name: string) => /\.(?:md|markdown|txt|rst)$/i.test(name);
+
 export type ReviewFile = {
   name: string; size: number; sha256: string;
   // Host-only. Never infer an identity from a basename or from the model's proposal.
   reviewPath?: string;
+  // Host only. Send the redacted report in sections, never as a second inline preview.
+  report?: string;
   text?: string; truncated?: boolean;
 };
 
@@ -13,7 +19,7 @@ export type ReviewFile = {
 export function reviewFiles(files: { name: string; data: Buffer; reviewPath?: string }[], redact: Redactor) {
   const reports = files.filter(f => /\.(?:md|markdown|txt|rst|csv|tsv)$/i.test(f.name) &&
     f.data.length && !f.data.includes(0) && isUtf8(f.data));
-  let remaining = 12000, count = reports.length;
+  let remaining = 12000, count = reports.length, reportBudget = MAX_REVIEW_SECTIONS * SECTION_CHARS;
   const out: ReviewFile[] = [];
   for (const file of files) {
     const { name, data } = file;
@@ -28,6 +34,13 @@ export function reviewFiles(files: { name: string; data: Buffer; reviewPath?: st
         const half = Math.floor((limit - 1) / 2);
         info.text = text.slice(0, half) + "…" + text.slice(-half);
         info.truncated = true;
+        if (textReport(name) && data.length <= reportBudget * 4) {
+          const full = large ? redact.text(data.toString()) : text;
+          if (full.length <= reportBudget) {
+            info.report = full;
+            reportBudget -= full.length;
+          }
+        }
       } else {
         info.text = text;
         info.reviewPath = file.reviewPath;
@@ -42,6 +55,47 @@ export function reviewFiles(files: { name: string; data: Buffer; reviewPath?: st
 type Observation = { ref: string; ok: boolean; tool: string; readBackOf?: string; checksDelivery?: boolean };
 export function isSource(proof: Observation) {
   return proof.ok && !proof.readBackOf && !proof.checksDelivery && proof.tool !== "write" && proof.tool !== "edit";
+}
+
+// Only resolve against the host's current-cycle observations. A bare #n in
+// evidence needs an unambiguous namespace. Markdown headings are not citations.
+export function citedSources<T extends Observation>(selected: T[], evidence: string, body: string) {
+  const index = new Map(selected.filter(isSource).map(p => [p.ref, p]));
+  const stages = new Set(selected.map(p => p.ref.split("#")[0]));
+  const named = [...stages].filter(id => id !== "main" && evidence.includes(id));
+  const implicit = named.length === 1 ? named[0] : stages.size === 1 ? [...stages][0] : undefined;
+  const cites = new Set<T>();
+  for (const [text, fallback] of [[evidence, implicit], [body, undefined]] as const) {
+    for (const hit of text.matchAll(/(?<![\w#-])([\w-]+)?#([1-9]\d{0,9})(?!\w)/g)) {
+      const source = hit[1] || fallback;
+      if (!source || (!hit[1] && /(?:正文|报告|交付物)\s*$/.test(text.slice(Math.max(0, hit.index - 10), hit.index)))) continue;
+      const proof = index.get(source + "#" + hit[2]);
+      if (proof) cites.add(proof);
+      if (cites.size >= 32) return cites;
+    }
+  }
+  return cites;
+}
+
+// Split without losing newlines, the tail, or half of a Unicode code point.
+export function reportSections(body: string, files: ReviewFile[]) {
+  const parts: { body: string; file?: string }[] = [];
+  const add = (text: string, file?: string) => {
+    for (let start = 0; start < text.length && parts.length <= MAX_REVIEW_SECTIONS;) {
+      let end = Math.min(start + SECTION_CHARS, text.length);
+      if (end < text.length) {
+        const line = text.lastIndexOf("\n", end - 1);
+        if (line >= start + 12000) end = line + 1;
+        if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+      }
+      parts.push({ body: text.slice(start, end), file });
+      start = end;
+    }
+  };
+  add(body);
+  for (const file of files) if (file.report) add(file.report, file.name);
+  if (!parts.length) parts.push({ body: "" });
+  return parts;
 }
 const quotes = /[「“"`]([^「」“”"`\n]{4,96})[」”"`]/gu;
 
@@ -78,7 +132,7 @@ export function linkEvidence<T extends Observation>(
   const scope = scopeTerms(goal);
   const terms = new Set(scope);
   const proposal = evidence + "\n" + report;
-  for (const m of proposal.matchAll(/[$€¥￥]\d+(?:[.,]\d+)*|\d{1,3}(?:,\d{3})+|\d{1,12}(?:\.\d{1,12})?[×%]|\d{4}-\d\d-\d\d/g)) {
+  for (const m of proposal.matchAll(/[$€¥￥]\d+(?:[.,]\d+)*|\d{1,3}(?:,\d{3})+|\d{1,12}(?:\.\d{1,12})?[×%]|\d{4}-\d\d-\d\d|[A-Z][a-z]{2,8} \d{1,2}, \d{4}/g)) {
     if (m[0].length > 48) continue;
     terms.add(m[0]);
     if (terms.size >= 48) break;
@@ -88,7 +142,7 @@ export function linkEvidence<T extends Observation>(
     if (terms.size >= 64) break;
   }
   const candidates: { proof: T; hits: string[]; excerpt: string }[] = [];
-  const weights = new Map([...terms].map(t => [t, scope.includes(t) ? 6 : evidence.includes(t) ? 3 : 1]));
+  const weights = new Map([...terms].map(t => [t, scope.includes(t) ? 6 : evidence.includes(t) ? t.length >= 12 ? 9 : 3 : 1]));
   let budget = 1024 * 1024;
   if (terms.size) for (const proof of selected) {
     if (!isSource(proof)) continue;
@@ -119,11 +173,21 @@ export function linkEvidence<T extends Observation>(
       if (matches.has(candidate.proof)) continue;
       let value = 0;
       for (const hit of candidate.hits) if (!covered.has(hit)) value += weights.get(hit)!;
+      if (candidate.proof.tool === "browser_eval") value *= 1.25;
       if (value > score) { best = candidate; score = value; }
     }
     if (!best) break;
     matches.set(best.proof, { terms: best.hits, excerpt: best.excerpt });
     for (const hit of best.hits) covered.add(hit);
+  }
+  // Repeated values can belong to different rows or pages. Reserve a few
+  // independent, dense extracts even if a broad page already hit those terms.
+  const ranked = candidates.filter(c => c.proof.tool === "browser_eval")
+    .map(c => ({ ...c, score: c.hits.reduce((sum, t) => sum + weights.get(t)!, 0) }))
+    .sort((a, b) => b.score - a.score);
+  for (const c of ranked) {
+    if (matches.size >= 15) break;
+    if (!matches.has(c.proof) && c.score >= 6) matches.set(c.proof, { terms: c.hits, excerpt: c.excerpt });
   }
   return { scope, matches };
 }

@@ -91,7 +91,19 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
             fits: [root, panel, panel.querySelector(".result-box")].every(e => e.scrollWidth <= e.clientWidth + 1),
           };
         });
-        output.textContent = JSON.stringify({ views, receipt: document.querySelector(".chat-receipt.partial")?.textContent });
+        const held = document.createElement("main");
+        held.id = "held";
+        document.body.append(held);
+        let reply;
+        render("#held", TaskDetail, { act: (action, text) => { reply = [action, text]; }, task: {
+          id: "paused", status: "waiting", text: "核对", waiting: "复核暂停",
+          waitingAssist: { reviewDraft: true, quickActions: [{ label: "重试复核", reply: "重试复核" }] },
+          partialReport: { text: "原始报告草稿内容", refs: [40] },
+        } });
+        await nextTick();
+        const draft = held.querySelector(".draft-report")?.textContent;
+        held.querySelector(".assist-quick-actions button")?.click();
+        output.textContent = JSON.stringify({ views, draft, reply, receipt: document.querySelector(".chat-receipt.partial")?.textContent });
       } catch(e) { output.textContent = JSON.stringify({ error: String(e) }); }
     </script>`;
   const vite = await createServer({
@@ -116,6 +128,8 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   const output = JSON.parse(stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || "{}");
   assert.equal(output.error, undefined, output.error);
   assert.match(output.receipt || "", /部分交付/);
+  assert.match(output.draft || "", /复核未完成的报告草稿[\s\S]*原始报告草稿内容/);
+  assert.deepEqual(output.reply, ["answer", "重试复核"]);
   assert.equal(output.views.length, 2);
   for (const view of output.views) {
     assert.equal(view.files, 2);

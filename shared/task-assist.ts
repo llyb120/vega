@@ -118,6 +118,8 @@ export type TaskAssistImage = {
 };
 
 export type TaskAssist = {
+  /** Host only. The task detail route may resolve a draft during a review outage. */
+  reviewDraft?: boolean;
   kind?: TaskAssistKind;
   title?: string;
   hint?: string;

@@ -3,7 +3,9 @@ import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, type Coverage } from "./coverage";
-import { isSource, linkEvidence, reviewFiles, type ReviewFile } from "./delivery-evidence";
+import {
+  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, reportSections, reviewFiles, textReport, type ReviewFile,
+} from "./delivery-evidence";
 import type { Task } from "./employee";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import type { Message, Session, Store } from "./store";
@@ -35,6 +37,8 @@ export const DELIVERY_REVIEW_RULES = [
   "对照用户原始要求、补充、已批准的部分交付范围与最终成果。判断证据是否支持结论，有效工作是否覆盖承诺范围。调用次数、计划、共享笔记和模型自述不证明完成。",
   "检查 proposal.files[].text 中的实际交付内容。truncated 表示仅有片段。写入、回读、附件、命中词均不能单独证明外部事实。外部结论须引用独立原始回执，按对象、字段、单位核对同一行或同一段原文，防止跨行错配。缺少依据的具体断言应补证或改为未确认。",
   "按用户明确要求的对象和条件逐项查漏，即使没有显式清单也要核对。scopeHints 和 match 只是自动检索线索，不是新增要求或已验证结论。检查 match.excerpt 的上下文，忽略无关命中。只指出有实质影响的缺口，已如实披露且用户允许的未确认项可以交付。",
+  "section 表示分段并行复核。结合全篇提纲、摘要、清单和证据检查整体范围，逐项核实当前正文片段，不因其他片段未展开而判缺失。核对 probes 实查字面量与结果、断言是否一致，不得仅凭变量名推断。",
+  "若有 memoryCandidates，仅对原始回执直接支持且适合长期复用的记忆，在通过时附 approvedMemories 数组列出对应 id。存疑则省略，不因记忆存疑而拒绝无关正文。",
   "逐项核查需求、代码、测试、数据、页面或视觉验收的覆盖范围。查全要有范围依据，对照清单、反向查漏说明和回执。covers 仅是回执关联的部分清单项，一条批量查询可以覆盖多个对象。改码后须有适用的最新验证，过期或失败的测试不能证明通过。不要增加用户未要求的功能。",
   "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 ref。未豁免的专家阶段必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
   "若有 scopeReview，逐项对比真实用户补充与旧核查缺口。只有补充明确撤销了该项，且成品未使用该项无依据结论时，才允许排除。新增要求、催促、模型自述不能撤销任何检查。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。所有缺口都已撤销才可通过，另须返回 excluded 数组，每项为 {id:缺口编号,quote:latestInstruction 中明确取消或收窄该范围的连续原文}。不能判断就拒绝，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
@@ -44,6 +48,7 @@ export const DELIVERY_REVIEW_RULES = [
 
 type Delivery = {
   evidence: string; summary: string; body: string; files: ReviewFile[];
+  memoryCandidates?: { id: string; claim: string; evidence?: string }[];
   caveats?: string[]; waived: string[]; waivedStages?: string[];
 };
 type Proof = {
@@ -51,10 +56,12 @@ type Proof = {
   covers?: { id: string; quote?: string }[];
   readBackOf?: string;
   checksDelivery?: boolean;
+  probes?: string[];
+  lastSeenUrl?: string;
 };
 export type Exclusion = { id: string; quote: string };
-type Decision = { excluded?: Exclusion[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
-type Request = (input: string, signal: AbortSignal) => Promise<string>;
+type Decision = { excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
+type Request = (input: string, signal: AbortSignal, retry: boolean) => Promise<string>;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 // Only a persisted task input corresponding to a real supplement can reopen the scope question.
@@ -105,6 +112,7 @@ function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instr
         })) throw Error("Missing user instruction for exclusions");
   }
   return { ...(excluded.length ? { excluded } : {}), passed: result.passed, basis: result.basis, refs: result.refs.slice(0, 24),
+    ...(Array.isArray(result.approvedMemories) && { approvedMemories: result.approvedMemories }),
     missing: result.missing.slice(0, 12).map((s: string) => clip(s, 300)) };
 }
 
@@ -112,6 +120,7 @@ function receipts(rows: readonly Readonly<Message>[], source: string, after: num
   const calls = new Map<string, Record<string, any>>();
   const proofs: Proof[] = [];
   const writes = new Map<string, string>();
+  const pages = new Map<string, string>();
   for (const row of rows) {
     if ((row.seq || 0) <= after) continue;
     for (const call of row.calls || []) calls.set(call.id, call.arguments);
@@ -120,17 +129,42 @@ function receipts(rows: readonly Readonly<Message>[], source: string, after: num
     const target = a && (a.path || a.command || a.tab || a.tool);
     const ref = source + "#" + row.seq;
     const ok = isWorkReceipt(row);
+    let lastSeenUrl: string | undefined;
+    if (ok && row.name?.startsWith("browser_") && row.text && row.text.length <= 64000) {
+      try {
+        const page = JSON.parse(row.text);
+        if (typeof page?.tab === "string") {
+          if (typeof page.url === "string" && /^https?:\/\//.test(page.url)) pages.set(page.tab, clip(page.url, 240));
+          if (row.name === "browser_eval") lastSeenUrl = pages.get(page.tab);
+        }
+      } catch { /* Plain text tool output has no tab metadata. */ }
+    }
     const path = a && typeof a.path === "string" && a.path ? JSON.stringify([a.target, a.clientId, a.path]) : undefined;
     if (path && ok && (row.name === "write" || row.name === "edit")) writes.set(path, ref);
     const readBackOf = row.name === "read" && path ? writes.get(path) : undefined;
     const checksDelivery = typeof target === "string" && (row.name === "bash" || row.name === "read") &&
       files.some(f => f.text && target.includes(f.name));
+    const probes = row.name === "browser_eval" && a && typeof a.code === "string"
+      ? a.code.slice(0, 12000).match(/\b(?:includes|indexOf|startsWith|endsWith)\(\s*(['"])[^'"\n]{1,80}\1\s*\)/g)?.slice(0, 6)
+      : undefined;
     proofs.push({ ref, tool: row.name!, ok, ...(readBackOf ? { readBackOf } : {}), ...(checksDelivery && { checksDelivery }),
+      ...(probes && { probes }),
+      ...(lastSeenUrl && { lastSeenUrl }),
       ...(typeof target === "string" ? { target: clip(target, 160) } : {}),
       result: (row.text?.length || 0) > 320 ? row.text!.slice(0, 210) + "…" + row.text!.slice(-110) : row.text || "" });
     if (ok && row.text) raw.set(proofs.at(-1)!, row.text);
   }
   return proofs;
+}
+
+// Pass bounded original excerpts, not the expert's interpretation. Use the same
+// receipt filter and retrieval logic as the independent review.
+export function browserObservations(rows: readonly Readonly<Message>[], stage: string, task: string, result: string) {
+  const raw = new Map<Proof, string>();
+  const sources = receipts(rows, stage, 0, raw, []).filter(p => p.tool === "browser_eval" && isSource(p));
+  const { matches } = linkEvidence(task, result, "", sources, raw);
+  return [...new Set([...matches.keys(), ...sources.slice(-8).reverse()])].slice(0, 10)
+    .map(p => ({ ref: p.ref, lastSeenUrl: p.lastSeenUrl, excerpt: matches.get(p)?.excerpt ?? p.result, probes: p.probes }));
 }
 
 // Only associate simple invocations with unambiguous paths. A file name in a
@@ -244,7 +278,7 @@ function checkInventory(
 
 // One instance per main run. No subscription, timers or requests during execution.
 export class DeliveryReview {
-  private previous?: { goal: string; evidence: string; proposal: string; seen: Set<string>; decision: Decision };
+  private previous?: { goal: string; evidence: string; proposal: string; seen: Set<string>; shown: Set<string>; decision: Decision };
   constructor(
     private store: Store, private session: Session, private signal: AbortSignal,
     private ask: Request, private redact: Redactor,
@@ -264,7 +298,7 @@ export class DeliveryReview {
     const brief = await loadTaskBrief(this.store, this.session.id);
     const raw = new Map<Proof, string>();
     const proofs = receipts(rows, "main", boundary, raw, delivery.files);
-    const phases = [];
+    const phases: Record<string, unknown>[] = [];
     const gaps: string[] = [];
     const prior = priorCoverage(task, rows);
     const scope: ScopeGap[] = [];
@@ -355,8 +389,18 @@ export class DeliveryReview {
 
     const seen = new Set(proofs.map(p => p.ref));
     const delta = !scope.length && previous && !previous.decision.passed && previous.decision.basis === "receipts";
-    const selected = delta ? proofs.filter(p => !previous.seen.has(p.ref)) : proofs;
+    const evidence = delivery.evidence;
+    const parts = reportSections(this.redact.text(delivery.body), delivery.files);
+    if (parts.length > MAX_REVIEW_SECTIONS || delivery.files.some(f => f.truncated && textReport(f.name) && !f.report))
+      return { passed: false, basis: "answer" as const, refs: [],
+        missing: ["报告超过单次复核的 " + MAX_REVIEW_SECTIONS + " 段上限，请精简重复内容后再交付。"] };
+    const cited = citedSources(proofs, evidence, parts.map(p => p.body).join("\n"));
+    // A newly identified original observation can close a gap without rerunning a tool.
+    // Redisplaying an already reviewed observation does not count as new work.
+    const selected = delta ? proofs.filter(p => !previous.seen.has(p.ref) ||
+      (cited.has(p) && !previous.shown.has(p.ref))) : proofs;
     if (delta && !selected.some(p => p.ok)) return previous.decision;
+    const shown = new Set(delta ? previous.shown : []);
     // Reserve one observation per source before filling remaining space with recent results.
     const latest = new Map<string, Proof>();
     for (const p of selected) latest.set(p.ref.split("#")[0], p);
@@ -365,32 +409,59 @@ export class DeliveryReview {
       Number(p.ref.slice(5)) > cutoff).slice(-12) : [];
     const helperReceipts = selected.filter(p => scratchUses.has(p));
     const covered = selected.filter(p => p.covers?.length).slice(-8);
-    const files = delivery.files.slice(0, 24).map(({ reviewPath, ...file }) => file);
-    const body = clip(delivery.body, 12000), evidence = clip(delivery.evidence, 2000);
+    const files = delivery.files.slice(0, 24).map(({ reviewPath, report, ...file }) => file);
     const user = clip(goal.user, 4000), supplement = String(goal.supplement).slice(-2000);
-    const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence,
-      [delivery.summary, body, ...files.map(f => f.text)].join("\n"), selected, raw);
-    const samples = [...new Set([...recentMain, ...helperReceipts, ...latest.values(), ...covered,
-      ...matches.keys(), ...selected.slice(-24).reverse()])].slice(0, 24);
-    const input = this.redact.value({
-      ...goal, user, supplement,
-      proposal: { summary: delivery.summary, body, evidence, files, caveats: delivery.caveats, waivedStages: delivery.waivedStages },
-      ...(hints.length > 1 && { scopeHints: hints.map(term => ({
-        term, refs: samples.filter(p => matches.get(p)?.terms.includes(term)).map(p => p.ref),
-      })) }),
-      notes: brief.notes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
-      ...(scope.length ? { latestInstruction: prior.instruction, scopeReview: scope } : {}),
-      ...(scratchUses.size ? { scratchForReview: helpers.map(f => ({
-        file: f.helper, write: "main#" + f.seq, related: f.use!.ref,
-      })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
-      ...(covered.length && { coverageRule: "核对 covers 中每条 quote 是否支持对应的 id，特别是对象和范围。readBackOf 标记本轮写出文件的回读，可证明文件内容，不能单独证明外部事实。引用错配时请指出具体项。" }),
-      mainCoverage, ledger, phases: phases.slice(-12),
-      receipts: samples.map(p => ({ ...p, match: matches.get(p) })),
-      omitted: selected.length - samples.length,
-      ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
-    });
-    try {
-      const reply = await this.request(JSON.stringify(input));
+    const outline = parts.length > 1 || parts[0].file ? clip(parts.map(p =>
+      [p.file || "", ...(p.body.match(/^#{1,6}\s+.+$/gm) || [p.body.slice(0, 100)])].join("\n")).join("\n"), 1600) : undefined;
+    const controller = new AbortController();
+    const budget = { retry: true, signal: AbortSignal.any([this.signal, controller.signal]) };
+    const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
+      const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence,
+        [body, delivery.summary, ...files.map(f => f.text)].join("\n"), selected, raw);
+      const direct = [...cited].filter(p => selected.includes(p))
+        .sort((a, b) => Number(matches.has(b)) - Number(matches.has(a)));
+      const samples = [...new Set([...direct, ...helperReceipts, ...latest.values(), ...recentMain,
+        ...matches.keys(), ...covered, ...selected.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
+      let extra = 5000;
+      const observations = samples.map(p => {
+        const full = raw.get(p);
+        const match = matches.get(p);
+        if (cited.has(p) || full === p.result) shown.add(p.ref);
+        // Avoid sending overlapping head, tail and search excerpts. Keep short
+        // structured records intact so hidden rows and units remain visible.
+        if (full && p.tool === "browser_eval" && match) {
+          const result = full.length <= 900 ? full : full.startsWith(match.excerpt) ?
+            match.excerpt + "…" : full.slice(0, 120) + "…" + match.excerpt + "…";
+          if (result === full) shown.add(p.ref);
+          return { ...p, result, match: { terms: match.terms } };
+        }
+        if (full && cited.has(p) && extra > 200) {
+          const result = full.slice(0, Math.min(900, 320 + extra));
+          extra -= Math.max(0, result.length - 320);
+          return { ...p, result: result.length < full.length ? result + "…" : result, match };
+        }
+        return { ...p, match };
+      });
+      const input = this.redact.value({
+        ...(outline && { section: { index: index + 1, total: parts.length, file, outline } }),
+        memoryCandidates: delivery.memoryCandidates,
+        ...goal, user, supplement,
+        proposal: { summary: delivery.summary, body, evidence, files, caveats: delivery.caveats, waivedStages: delivery.waivedStages },
+        ...(hints.length > 1 && { scopeHints: hints.map(term => ({
+          term, refs: samples.filter(p => matches.get(p)?.terms.includes(term)).map(p => p.ref),
+        })) }),
+        notes: brief.notes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
+        ...(scope.length ? { latestInstruction: prior.instruction, scopeReview: scope } : {}),
+        ...(scratchUses.size ? { scratchForReview: helpers.map(f => ({
+          file: f.helper, write: "main#" + f.seq, related: f.use!.ref,
+        })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
+        ...(covered.length && { coverageRule: "核对 covers 中每条 quote 是否支持对应的 id，特别是对象和范围。readBackOf 标记本轮写出文件的回读，可证明文件内容，不能单独证明外部事实。引用错配时请指出具体项。" }),
+        mainCoverage, ledger, phases: phases.slice(-12),
+        receipts: observations,
+        omitted: selected.length - samples.length,
+        ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
+      });
+      const reply = await this.request(JSON.stringify(input), budget);
       this.signal.throwIfAborted();
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
@@ -407,9 +478,34 @@ export class DeliveryReview {
         decision = { passed: false, basis: "receipts", refs: [], missing: ["请引用支持本次工作结论的成功执行回执。"] };
       }
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);
-      this.previous = { goal: goalKey, evidence: key, proposal, seen, decision };
+      return decision;
+    };
+    try {
+      let cursor = 0;
+      const results: Decision[] = [];
+      const worker = async () => {
+        while (cursor < parts.length) {
+          const index = cursor++;
+          results[index] = await review(parts[index], index);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(2, parts.length) }, worker));
+      const missing = [...new Set(results.flatMap(r => r.missing))];
+      const decision: Decision = {
+        passed: !missing.length, missing: missing.slice(0, 12),
+        basis: results.some(r => r.basis === "receipts" && (!missing.length || !r.passed)) ? "receipts" : "answer",
+        refs: [...new Set(results.flatMap(r => r.refs))].slice(0, 24),
+        ...(!missing.length && results[0].excluded && { excluded: results[0].excluded }),
+      };
+      if (decision.passed && delivery.memoryCandidates?.length && !delivery.waived.length &&
+          selected.some(p => isSource(p) && decision.refs.includes(p.ref))) {
+        decision.approvedMemories = delivery.memoryCandidates.filter(m =>
+          results.every(r => r.basis === "receipts" && r.approvedMemories?.includes(m.id))).map(m => m.id);
+      }
+      this.previous = { goal: goalKey, evidence: key, proposal, seen, shown, decision };
       return decision;
     } catch (error) {
+      controller.abort();
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
       return { passed: false, unavailable: true, missing: [error instanceof Error && error.name === "TimeoutError" ?
@@ -418,20 +514,21 @@ export class DeliveryReview {
   }
 
   // Retry just the read-only judge, never the tools, file collection or the main turn.
-  private async request(input: string) {
+  private async request(input: string, budget: { retry: boolean; signal: AbortSignal }) {
     for (let attempt = 0; ; attempt++) {
-      this.signal.throwIfAborted();
+      budget.signal.throwIfAborted();
       const timeout = AbortSignal.timeout(15000);
-      const signal = AbortSignal.any([this.signal, timeout]);
+      const signal = AbortSignal.any([budget.signal, timeout]);
       try {
-        const result = await this.ask(input, signal);
+        const result = await this.ask(input, signal, attempt > 0);
         signal.throwIfAborted();
         return result;
       } catch (error) {
         this.signal.throwIfAborted();
         if (isTokenBudgetTrippedError(error)) throw error;
         if (!timeout.aborted && !(error instanceof Error && error.name === "TimeoutError")) throw error;
-        if (attempt) throw timeout.reason ?? error;
+        if (!budget.retry) throw timeout.reason ?? error;
+        budget.retry = false;
       }
     }
   }
