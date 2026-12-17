@@ -14,7 +14,7 @@ import { clip, type Redactor } from "./util";
 // Coordination, bookkeeping and rereading an old receipt cannot prove new work.
 const META = new Set([
   "consult", "delegate", "send_message", "ask_parent", "phase_context", "context_budget", "acp_status",
-  "compress", "decompress", "recall", "search_context", "coverage", "employee_status",
+  "compress", "decompress", "recall", "search_context", "coverage", "employee_status", "browser_video",
 ]);
 
 function isWorkTool(row: Readonly<Message>) {

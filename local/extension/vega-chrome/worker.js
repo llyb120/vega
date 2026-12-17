@@ -1,4 +1,4 @@
-// Vega Chrome Extension v0.2.9 — Persistent WebSocket + HTTP Bridge + Atomic Pointer-Driven CDP Executor.
+// Vega Chrome Extension v0.2.10 — Persistent WebSocket + HTTP Bridge + Atomic Pointer-Driven CDP Executor.
 // Receives page_runtime.js from Vega on WS hello (single source of truth).
 let model, loading;
 const sockets = new Map(); // origin -> { origin, ws, open, callHost }
@@ -478,8 +478,8 @@ function forget(tabId) {
 }
 
 async function evalCursor(tabId, expression, opts = {}) {
-  if (opts.skipCursor || isHeadlessRuntime()) return null;
   const st = tabState.get(tabId);
+  if (opts.skipCursor || (isHeadlessRuntime() && !st?.recording)) return null;
   if (!st || !st.mainFrameId || !attached.has(tabId)) return null;
   const key = `:${st.mainFrameId}`;
   const ctx = st.contexts.get(key);
@@ -1204,7 +1204,7 @@ function parseKeySpec(name) {
 
 async function moveCursor(tabId, x, y, durationMs, budget, skipCursor = false) {
   const st = getState(tabId);
-  if (!skipCursor && !isHeadlessRuntime()) {
+  if (!skipCursor && (!isHeadlessRuntime() || st.recording)) {
     st.cursorActive = true;
     await evalCursor(
       tabId,
@@ -1247,12 +1247,80 @@ async function pressKey(tabId, keyName, showBadge = true, budget, skipCursor = f
   await cdp(tabId, 'Input.dispatchKeyEvent', up);
 }
 
+// The tab lane is serial. Capture here, inside the single real act, never by replaying it.
+// Keep only bounded, tab-local frames. No extension storage, desktop capture or audio.
+async function recordedAct(tab, args, budget) {
+  const st = await attach(tab, budget);
+  const safePage = () => evalFrame(tab.id, null, st.mainFrameId,
+    '!document.querySelector(\'input[type=password],input[autocomplete="one-time-code"],input[autocomplete^="cc-"]\')',
+    { timeoutMs: 600, budget }).catch(() => false);
+  if (!await safePage()) return doAct(tab, args, budget);
+  const frames = [];
+  let bytes = 0, invalid = false, started = false, ready;
+  const firstFrame = new Promise(resolve => { ready = resolve; });
+  if (!/^https?:\/\//i.test(tab.url) || !URL.canParse(tab.url)) return doAct(tab, args, budget);
+  const origin = new URL(tab.url).origin;
+  let start, timer, stopping, pauseAfter = Infinity;
+  const stop = () => stopping ??= cdp(tab.id, 'Page.stopScreencast', {}, null, 800).catch(() => {});
+  const discard = () => {
+    invalid = true;
+    frames.length = 0;
+    void stop();
+  };
+  st.recording = {
+    frame(data) {
+      const ms = Date.now() - start;
+      if (invalid || stopping || Date.now() > pauseAfter || !data || data === frames.at(-1)?.data || ms - (frames.at(-1)?.ms ?? -100) < 60) return;
+      bytes += data.length;
+      if (frames.length >= 96 || bytes > (8 << 20)) return discard();
+      frames.push({ ms, data });
+      ready();
+    },
+    wait(active) { pauseAfter = active ? Date.now() + 350 : Infinity; },
+    navigate(url) {
+      if (!url?.startsWith(origin + '/') || /login|sign[-_]?in|oauth|captcha|password|[?&]token=/i.test(url)) discard();
+    },
+  };
+  try {
+    try {
+      await runWindowShot(tab, async () => {
+        await ensureVisibleForShot(tab);
+        start = Date.now();
+        timer = setTimeout(discard, 25000);
+        await cdp(tab.id, 'Page.startScreencast', {
+          format: 'jpeg', quality: 80, maxWidth: 1440, maxHeight: 1080, everyNthFrame: 1,
+        }, null, 800);
+        await Promise.race([firstFrame, sleep(500)]);
+        started = frames.length > 0;
+      }, budget);
+    } catch { discard(); }
+    if (!started || invalid) {
+      discard();
+      delete st.recording;
+      return doAct(tab, args, budget);
+    }
+    const result = await doAct(tab, args, budget);
+    const endMs = Date.now() - start;
+    await stop();
+    if (!invalid && result.ok && result.completed === args.steps.length &&
+        !result.openedTabs.length && result.view?.screenshotB64 && await safePage() && !invalid) {
+      result.recording = { frames, endMs };
+    }
+    return result;
+  } finally {
+    clearTimeout(timer);
+    await stop();
+    if (started && isHeadlessRuntime() && st.cursorActive) await dismissTabCursor(tab.id, true).catch(() => {});
+    delete st.recording;
+  }
+}
+
 async function doAct(tab, args, budgetOrExpiresAt) {
   const started = Date.now();
   const budget = asBudget(budgetOrExpiresAt);
   const steps = Array.isArray(args.steps) ? args.steps : [];
   const shouldView = Boolean(args.viewOpts) && args.view !== false && args.skipView !== true && args.viewOpts?.skipView !== true;
-  const skipCursor = Boolean(args.skipCursor || args.viewOpts?.skipCursor) || isHeadlessRuntime();
+  const skipCursor = Boolean(args.skipCursor || args.viewOpts?.skipCursor) || (isHeadlessRuntime() && !tabState.get(tab.id)?.recording);
   const waitOnlyNoView = !shouldView && steps.length > 0 && steps.every(s => s.op === 'wait');
   const st = waitOnlyNoView ? getState(tab.id) : await attach(tab, budget);
   let seenMutationSeq = tabMutationSeq;
@@ -1504,7 +1572,9 @@ async function doAct(tab, args, budgetOrExpiresAt) {
         }
       } else if (step.op === 'wait') {
         await evalCursor(tab.id, '__novaBrowser?.cursor?.keepAlive?.()', { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
+        st.recording?.wait(true);
         await sleep(Math.min(10000, Math.max(0, Number(step.ms) || 250)));
+        st.recording?.wait(false);
         actions.push(`waited ${step.ms || 250}ms`);
       } else if (step.op === 'upload') {
         const expr = `(()=>{const ns=document.querySelectorAll(${JSON.stringify(step.selector)});if(ns.length!==1)throw Error('selector必须唯一匹配file input');const el=ns[0];if(!(el instanceof HTMLInputElement)||el.type!=='file'||el.disabled)throw Error('目标不是可用的file input');return el;})()`;
@@ -1579,6 +1649,7 @@ async function doAct(tab, args, budgetOrExpiresAt) {
 
   let viewPart = {};
   if (shouldView) {
+    if (!error && st.recording) await sleep(250);
     const viewOpts = error ? { ...args.viewOpts, skipCursor: true } : args.viewOpts;
     viewPart = await tryView(targetTab, viewOpts, budget);
   }
@@ -1696,7 +1767,7 @@ async function executeCommand(op, args = {}, meta = {}) {
 
   if (op === 'status') {
     return {
-      version: chrome.runtime.getManifest?.().version || '0.2.9',
+      version: chrome.runtime.getManifest?.().version || '0.2.10',
       incognitoAllowed: await chrome.extension.isAllowedIncognitoAccess(),
     };
   }
@@ -1992,7 +2063,7 @@ async function executeCommand(op, args = {}, meta = {}) {
     return { tabTag: args.tabTag, tabs: await inventory(), stopped: true };
   }
   if (op === 'view') return doView(tab, args.viewOpts || {}, budget);
-  if (op === 'act') return doAct(tab, args, budget);
+  if (op === 'act') return args.record ? recordedAct(tab, args, budget) : doAct(tab, args, budget);
   if (op === 'eval') {
     const world = args.world ?? meta?.world ?? 'isolated';
     if (world !== 'isolated' && world !== 'main') {
@@ -2078,7 +2149,7 @@ async function executeCommand(op, args = {}, meta = {}) {
 
 const execute = command => executeCommand(command.operation, command.args || {}, { expiresAt: command.expiresAt });
 
-// -------------------- Dual Transport (WS v0.2.9 + HTTP Fallback) (Ports 47753-47762) --------------------
+// -------------------- Dual Transport (WS v0.2.10 + HTTP Fallback) (Ports 47753-47762) --------------------
 const newer = (a, b) => {
   const [x, y] = [a, b].map(v => String(v || '0').split('.').map(Number));
   for (let i = 0; i < 4; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
@@ -2380,6 +2451,13 @@ async function launchMiniapp(message, tab) {
 // -------------------- Chrome Event Listeners --------------------
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const st = tabState.get(source.tabId);
+  if (method === 'Page.screencastFrame' && !source.sessionId) {
+    if (st?.recording) {
+      void cdp(source.tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+      st.recording.frame(params.data);
+    }
+    return;
+  }
   if (!source.sessionId) recordDevtools(source.tabId, method, params);
   if (method === 'Target.attachedToTarget' && params.targetInfo?.type === 'iframe') {
     getState(source.tabId).childFrames.set(params.targetInfo.targetId, { targetInfo: params.targetInfo, sessionId: params.sessionId });
@@ -2388,7 +2466,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   } else if (st) {
     if (method === 'Page.frameStartedLoading' && params.frameId === st.mainFrameId) {
       st.loading = true;
+    } else if (method === 'Page.navigatedWithinDocument' && !source.sessionId && params.frameId === st.mainFrameId) {
+      st.recording?.navigate(params.url);
     } else if (method === 'Page.frameNavigated') {
+      if (!source.sessionId && !params.frame?.parentId) st.recording?.navigate(params.frame?.url);
       if (params.frame?.id === st.mainFrameId) clearContexts(st);
       else clearContexts(st, params.frame?.id);
     } else if (method === 'Page.domContentEventFired' || method === 'Page.loadEventFired' || (method === 'Page.frameStoppedLoading' && params.frameId === st.mainFrameId)) {

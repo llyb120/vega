@@ -125,6 +125,59 @@ function createHarness(overrides = {}) {
   return { scope, chrome, cdpCalls, setTab: p => Object.assign(tab, p), setWin: p => Object.assign(win, p) };
 }
 
+test('recording stays inside a single act, acknowledges tab-local frames and stops before returning', async () => {
+  const { scope, cdpCalls } = createHarness({
+    onCdp(method, params, chrome) {
+      if (method !== 'Page.startScreencast') return;
+      const emit = (tabId, sessionId, data) => chrome.debugger.onEvent.emit({ tabId }, 'Page.screencastFrame', { sessionId, data });
+      emit(42, 1, 'other-tab');
+      emit(11, 2, 'before');
+      emit(11, 3, 'before');
+      setTimeout(() => emit(11, 4, 'after'), 90);
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const tabTag = (await scope.__exec('tabs', {})).tabs[0].tag;
+  const result = await scope.__exec('act', {
+    tabTag, steps: [{ op: 'click', x: 40, y: 30 }], record: true, viewOpts: { screenshot: true },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(Array.from(result.recording.frames, f => f.data), ['before', 'after']);
+  assert.deepEqual(cdpCalls.filter(([m]) => m === 'Page.screencastFrameAck').map(([, p]) => p.sessionId), [2, 3, 4]);
+  assert.equal(cdpCalls.filter(([m]) => m === 'Page.stopScreencast').length, 1);
+  assert.equal(cdpCalls.filter(([, p]) => p?.type === 'mousePressed').length, 1);
+  assert.equal(runInNewContext('tabState.get(11).recording', scope), undefined);
+});
+
+test('blocked recording, secret fields and cross-origin hops never replay a click or expose frames', async () => {
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  for (const mode of ['unsupported', 'password', 'navigation']) {
+    const { scope, cdpCalls } = createHarness({
+      onCdp(method, params, chrome) {
+        if (mode === 'password' && method === 'Runtime.evaluate' && params.expression.includes('!document.querySelector'))
+          return { result: { value: false } };
+        if (method === 'Page.startScreencast') {
+          if (mode === 'unsupported') throw Error('not supported');
+          chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.screencastFrame', { data: 'before', sessionId: 1 });
+        }
+        if (mode === 'navigation' && params?.type === 'mousePressed')
+          chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.frameNavigated', { frame: { id: 'main-frame', url: 'https://other.example/' } });
+      },
+    });
+    runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+    const tabTag = (await scope.__exec('tabs', {})).tabs[0].tag;
+    const result = await scope.__exec('act', {
+      tabTag, steps: [{ op: 'click', x: 40, y: 30 }], record: true, viewOpts: { screenshot: true },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.recording, undefined);
+    assert.equal(cdpCalls.filter(([m]) => m === 'Page.startScreencast').length, mode === 'password' ? 0 : 1);
+    assert.equal(cdpCalls.filter(([m]) => m === 'Page.stopScreencast').length, mode === 'password' ? 0 : 1);
+    assert.equal(cdpCalls.filter(([, p]) => p?.type === 'mousePressed').length, 1);
+  }
+});
+
 test('worker executes pointer-driven click + type(focus, clear, submit) + JPEG view in one atomic command', async () => {
   const { scope, cdpCalls } = createHarness();
   const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');

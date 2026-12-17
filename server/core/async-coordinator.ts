@@ -367,6 +367,7 @@ export class AsyncCoordinator {
           filesChanged: evidence.filesChanged?.slice(-5), passedChecks: evidence.passedChecks,
           failedChecks: evidence.failedChecks, commands: evidence.commands?.slice(-2),
           tabs: evidence.tabs?.slice(-1), visitedUrls: evidence.visitedUrls?.slice(-1),
+          videos: evidence.videos,
           screenshots: evidence.screenshots?.slice(-1), documentPaths: evidence.documentPaths?.slice(-1),
         } };
       const row = await store.append(this.session.id, {

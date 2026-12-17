@@ -1,4 +1,5 @@
 import { normalizeAction } from "./browser-actions";
+import { canRecord, type BrowserClips } from "./browser-video";
 import { processScreenshot, ShotMapping, type DeliveredShot, type SomBox } from "./browser-annotate";
 import { validatePlan, literalMet, runCandidates, bindStep, chains, runState, type Candidate } from "./browser-run";
 import { assertCredentialInput, credentialOrigins, vaultSite, type CredentialBinding } from "./credentials";
@@ -36,6 +37,7 @@ export type TabHooks = {
   exclusive?: boolean;
   /** New scheduler's private browser coverage sessions only. Never change user browser defaults. */
   inventory?: boolean;
+  clips?: BrowserClips;
 };
 async function recordOpened(hooks: TabHooks | undefined, tag: string) {
   if (!hooks || !tag) return;
@@ -2518,10 +2520,13 @@ export class Chrome {
 
           const allWait = mappedSteps.length > 0 && mappedSteps.every((s) => s.op === "wait");
           const skipView = args.view === false || (allWait && args.screenshot === false);
-          const viewOpts = skipView ? undefined : { screenshot: args.screenshot ?? !hooks?.inventory };
+          const record = args.record === true && hooks?.clips && !skipView && args.screenshot !== false &&
+            canRecord(mappedSteps, this.snapshots.get(`${owner}:${tag}`), credentials);
+          const viewOpts = skipView ? undefined : { screenshot: record || (args.screenshot ?? !hooks?.inventory) };
           const actPayload: Obj = viewOpts
             ? { tabTag: tag, steps: mappedSteps, viewOpts }
             : { tabTag: tag, steps: mappedSteps, view: false, skipView: true };
+          if (record) actPayload.record = true;
           const res = await this.bridge.request("act", actPayload, signal);
           const openedVisible = await this.visibleTabs(owner, res.openedTabs || [], hooks) || [];
           for (const ot of openedVisible) {
@@ -2603,6 +2608,10 @@ export class Chrome {
             }
           } else if (res.viewError) {
             out.viewError = String(res.viewError);
+          }
+          if (args.record === true) {
+            const clipId = record && !signal.aborted && hooks?.clips?.remember(res, mappedSteps.length);
+            return clipId ? { clipId, ...out } : { videoSkipped: "无可用视频片段，沿用本次观察，勿重放操作", ...out };
           }
           return out;
         });
