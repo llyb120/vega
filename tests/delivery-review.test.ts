@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DeliveryReview, isNewWork } from "../server/core/delivery-review";
+import { browserObservations, DeliveryReview, isNewWork } from "../server/core/delivery-review";
 import { Store, type Message } from "../server/core/store";
 import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Redactor } from "../server/core/util";
@@ -476,5 +476,66 @@ test("only a judge timeout is retried once, never a failed decision, invalid res
     const aborted = await ask(() => { signal.abort(); throw timeout; });
     assert.equal(aborted.calls, 1);
     assert.equal(aborted.outcome.name, "AbortError");
+  } finally { await store.close(); }
+});
+
+test("long evidence can point a recheck at an unsampled expert receipt without replaying work", async () => {
+  const { store, task, root, reviewer } = await fixture();
+  try {
+    const stage = await store.newSession({ taskId: root.taskId, employeeId: root.employeeId,
+      ownerId: root.ownerId, phaseRole: "browser_agent", phaseParent: root.id, phaseSeq: 1 });
+    await recordPhaseInBrief(store, root.id, {
+      phaseSession: stage.id, role: "browser_agent", seq: 1, status: "completed", task: "核查", result: "结果",
+    });
+    await store.append(stage.id, { role: "assistant", calls: [{ id: "probe", name: "browser_eval",
+      arguments: { code: "return {hasTotal: body.includes('4,300')}" } }] });
+    await store.append(stage.id, { role: "tool", name: "browser_eval", callId: "probe", text: "x".repeat(420) + "hasTotal:false" + "y".repeat(300) });
+    await store.append(stage.id, { role: "tool", name: "browser_eval", text: "private", privateResultRef: "secret" });
+    await store.append(stage.id, { role: "tool", name: "browser_eval", text: '{"ok":false}' });
+    for (let i = 0; i < 32; i++) await store.append(stage.id, { role: "tool", name: "browser_eval", text: "other" });
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      return inputs.length === 1 ? JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["缺少原始检索"] })
+        : verdict([stage.id + "#2"]);
+    });
+    const rows: Message[] = [{ role: "tool", name: "read", seq: 2, text: "unrelated" }];
+    assert(!(await review.check(task, rows, delivery)).passed);
+    const evidence = "阶段 " + stage.id + " " + "正文说明".repeat(600) + " #2/#3/#4/#999";
+    assert((await review.check(task, rows, { ...delivery, evidence })).passed);
+    assert.equal(inputs[1].proposal.evidence, evidence);
+    assert.deepEqual(inputs[1].receipts.map((p: any) => p.ref), [stage.id + "#2"]);
+    assert.deepEqual(inputs[1].receipts[0].probes, ["includes('4,300')"]);
+    assert.match(inputs[1].receipts[0].result, /hasTotal:false/);
+    const bundle = browserObservations(await store.messages(stage.id), stage.id, "核对金额", "原始记录");
+    assert(bundle.length <= 12 && bundle.length > 0);
+    assert(!bundle.some(p => [stage.id + "#3", stage.id + "#4"].includes(p.ref)));
+  } finally { await store.close(); }
+});
+
+test("section audit is lossless, bounded and rejects a gap in any part", async () => {
+  const { store, task, root, signal, redact } = await fixture();
+  try {
+    const body = "a".repeat(15999) + "🌎" + "\n### 要求\n" + "第二部分".repeat(4500) + "缺少日期";
+    let peak = 0, active = 0;
+    const inputs: any[] = [];
+    const review = new DeliveryReview(store, root, signal.signal, async input => {
+      const req = JSON.parse(input);
+      inputs[req.section.index - 1] = req;
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      active--;
+      return req.proposal.body.includes("缺少日期")
+        ? JSON.stringify({ passed: false, basis: "answer", refs: [], missing: ["末段缺少日期"] }) : verdict([], "answer");
+    }, redact);
+    const text = "首行\n" + "x".repeat(7000) + "中间行" + "y".repeat(8800) + "\n末行";
+    const files = review.files([{ name: "report.md", data: Buffer.from(text) }]);
+    const result = await review.check(task, [], { ...delivery, body, files });
+    assert.equal(peak, 2);
+    assert.equal(result.passed, false);
+    assert.deepEqual(result.missing, ["末段缺少日期"]);
+    assert.equal(inputs.filter(p => !p.section.file).map(p => p.proposal.body).join(""), body);
+    assert.equal(inputs.filter(p => p.section.file).map(p => p.proposal.body).join(""), text);
+    assert(inputs.every(p => p.proposal.body.isWellFormed() && p.proposal.body.length <= 16000 && !p.proposal.files[0].report));
   } finally { await store.close(); }
 });

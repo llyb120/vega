@@ -138,6 +138,7 @@ export function isUnreadMessage(m: Partial<Message> | undefined, user: string): 
 }
 export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
 export const TASK_BRIEF_KIND = "task_brief";
+export const REVIEW_MEMORY_KIND = "task-review-memories";
 export type DynamicPromptRecord = {
   snapshots: Record<string, Message[]>;
   sections?: import("./prompt").DynamicSections;
@@ -1250,6 +1251,7 @@ export class Store {
       await this.deleteDynamicPrompts(s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
       if (s.asyncCoordinator && !s.phaseRole) await this.remove("task-advisors", s.id);
+      if (s.asyncCoordinator && !s.phaseRole) await this.remove(REVIEW_MEMORY_KIND, s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
       await this.files.remove(this.files.dir(s), s.ownerId);
     }
@@ -1268,6 +1270,7 @@ export class Store {
       await this.remove("context-state", key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       if (existing.asyncCoordinator && !existing.phaseRole) await this.remove("task-advisors", key);
+      if (existing.asyncCoordinator && !existing.phaseRole) await this.remove(REVIEW_MEMORY_KIND, key);
       await this.deleteDynamicPrompts(key);
       const session = await this.session(key);
       session.turnInProgress = false;

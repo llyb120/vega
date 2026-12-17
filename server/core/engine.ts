@@ -1,6 +1,6 @@
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
-import { DeliveryReview, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { browserObservations, DeliveryReview, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
 import { TaskAdvisors } from "./task-advisors";
 import { AsyncCoordinator, COORDINATOR_RULES } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
@@ -2701,11 +2701,14 @@ export class Engine {
           (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, async (input, signal) => {
+        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, async (input, signal, retry) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
-          for (const selection of auditors.length ? auditors : sceneModels(latest, "lightweight")) {
+          const pool = auditors.length ? auditors : sceneModels(latest, "lightweight");
+          // A stalled first endpoint can consume the entire deadline. Give the
+          // configured backup the next window without changing the audit scene.
+          for (const selection of retry && pool.length > 1 ? pool.slice(1) : pool) {
             signal.throwIfAborted();
             try {
               const target = await this.catalog.resolve(latest, selection);
@@ -2717,7 +2720,8 @@ export class Engine {
               );
               if (reply.text?.trim()) return reply.text;
             } catch (error) {
-              if (isTokenBudgetTrippedError(error)) throw error;
+              signal.throwIfAborted();
+              if (isTokenBudgetTrippedError(error) || (error instanceof Error && error.name === "TimeoutError")) throw error;
               failure = error;
             }
           }
@@ -2895,8 +2899,9 @@ export class Engine {
         const current = tools.coverage.state;
         const extra = session.asyncCoordinator
           ? "\n只引用实际回执中的原文或截图 URL，避免把归纳内容当成原文。补充改变范围时，停止范围外检查，不要为旧清单伪造完成记录。" +
-            (session.phaseRole === "browser_agent" && !session.localBrowser
-              ? "优先在同一标签用 goto 连续核查，已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。" : "")
+            (session.phaseRole === "browser_agent"
+              ? "同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。每项 evidence 最多 640 字，最终清单结论单独提交。" +
+                (session.localBrowser ? "" : "优先在同一标签用 goto 连续核查，续做先确认旧标签仍存在。已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。") : "")
           : "";
         appendLoopNotice(COVERAGE_GUIDE + extra + (current.items.length
           ? "\n本阶段已保存的清单摘要（数据） " + JSON.stringify(buildCoverageSummary(current)) : ""));
@@ -5207,6 +5212,10 @@ export class Engine {
       if (session.asyncCoordinator && !outcome.error && outcome.value?.status === "completed" &&
           !checkpointed && verification?.verificationStatus !== "unverified") {
         outcome.observationSeq = turnMessages.findLast(isWorkReceipt)?.seq;
+        if (specialist === "browser_agent") {
+          const observations = browserObservations(turnMessages, stage.id, task, briefResult);
+          if (observations.length) outcome.value.observations = redact.value(observations);
+        }
       }
 
       const cdpTimeout = (specialist === "browser_agent" || specialist === "ui_polish_agent")

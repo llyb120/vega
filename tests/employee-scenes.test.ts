@@ -1951,3 +1951,65 @@ test("old admin config clients preserve scheduler roles and explicit empty lists
     assert.deepEqual(reset.scenes!.lightweight, ["p/light"]);
   } finally { await engine.close(); await store.close(); }
 });
+
+test("audit outages pause once, preserve the exact draft and release only approved memory on manual retry", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, employee, add, segment } = ready;
+  await enableScheduler(ready);
+  const body = "项目配置核对结果\n" + "测试脚本使用 tsx，入口为 package.json。".repeat(20);
+  const claim = "当前项目的测试入口使用 tsx 执行 TypeScript 测试。";
+  const wrong = "库存页只有四个筛选器。";
+  const requests: any[] = [];
+  const judges: string[] = [];
+  const config = await store.get<any>("config", {});
+  await store.put("config", { ...config, scenes: { ...config.scenes, audit: ["p/light", "p/code"] } });
+  let main = 0, available = false;
+  try {
+    engine.providers.chat = async (_model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") {
+        const input = JSON.parse(rows[0].text!);
+        requests.push(input);
+        judges.push(_model.selection);
+        if (!available) throw new DOMException("deadline", "TimeoutError");
+        return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+          refs: [input.receipts[0].ref], missing: [], approvedMemories: [input.memoryCandidates[0].id, "invented"] }) };
+      }
+      switch (++main) {
+        case 1: return call("read", "read", { path: process.cwd() + "/package.json" });
+        case 2: return call("memory", "memory_propose", { claim, memoryKind: "environment", evidence: "package.json scripts.test" });
+        case 3: return call("wrong", "memory_propose", { claim: wrong });
+        case 4: return { ...call("submit", "task_complete", { evidence: "已读取 package.json", summary: "已核对" }), model: "p/light", text: body };
+        case 5: return call("retry", "task_complete", { evidence: "已读取 package.json", summary: "已核对" });
+        default: throw Error("unbounded retry");
+      }
+    };
+    const task = await segment(await add("核对项目测试命令，给出说明"));
+    const rows = await store.messages(task.workSession);
+    assert.equal(task.status, "waiting", JSON.stringify(rows.slice(-3).map(r => r.text?.slice(0, 240))));
+    assert.equal(main, 4);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(judges, ["p/light", "p/code"]);
+    assert.equal(requests[0].memoryCandidates.length, 2);
+    assert.equal(requests[0].proposal.body, body);
+    assert(!rows.some(r => r.name === "task_wait"));
+    assert.equal(rows.filter(r => r.name === "task_complete" && r.error).length, 1);
+    assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
+    assert.equal(task.waitingAssist?.reviewDraft, true);
+    assert.equal(task.waitingAssist?.quickActions?.[0].reply, "重试复核");
+    assert.equal(task.nextCheckAt, 0);
+    assert(!task.deliverable);
+    assert(!(await employee.state()).memories.some(m => [claim, wrong].includes(m.claim)));
+    available = true;
+    await employee.control({ action: "answer", id: task.id, text: "重试复核" });
+    const done = await segment(task);
+    assert.equal(done.status, "done");
+    assert.equal(done.revision, task.revision);
+    assert.equal(done.deliverable, body);
+    assert.equal(done.reviewHold, undefined);
+    assert.equal(requests.length, 3);
+    assert.equal(main, 5);
+    const stored = (await employee.state()).memories;
+    assert(stored.some(m => m.claim === claim && m.status === "active"));
+    assert(!stored.some(m => m.claim === wrong));
+  } finally { await engine.close(); await store.close(); }
+});

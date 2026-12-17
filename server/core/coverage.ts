@@ -42,7 +42,7 @@ function observationLookup(rows: readonly Message[], since: number, extended: bo
   const success = new Map<Message, boolean>();
   const eligible = (m: Message) => {
     if (m.role !== "tool" || (m.seq ?? 0) <= since || (!SOURCES.has(m.name || "") && !(extended && WORK_SOURCES.has(m.name || "")))) return false;
-    if (extended && (m.skillReplayHash || (m.name === "ui_spec_check" && /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")))) return false;
+    if (extended && (m.privateResultRef || m.skillReplayHash || (m.name === "ui_spec_check" && /"(?:failed|blocked|missing)"\s*:\s*[1-9]/.test(m.text || "")))) return false;
     if (!success.has(m)) success.set(m, isSuccessfulObservation(m, extended));
     return success.get(m);
   };
@@ -56,10 +56,29 @@ function observationLookup(rows: readonly Message[], since: number, extended: bo
         if (anchors.length === 8) break;
       }
     }
+    // Tie-break identical quoted labels using nearby row values. Still require
+    // an exact quote in a successful receipt, never accept numbers alone.
+    const amounts = /[$€¥￥]\d+(?:[.,]\d+)*|\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?%/g;
+    const values = extended && anchors.length > 1 ? [...new Set(quote.match(amounts))].slice(0, 16) : [];
     for (const anchor of anchors) {
       const escaped = JSON.stringify(anchor).slice(1, -1);
-      const row = rows.findLast(m => (m.text?.includes(anchor) ||
-        (escaped !== anchor && m.text?.includes(escaped)) || m.images?.some(image => image.url === anchor)) && eligible(m));
+      const matches = (m: Message) => (m.text?.includes(anchor) ||
+        (escaped !== anchor && m.text?.includes(escaped)) || m.images?.some(image => image.url === anchor)) && eligible(m);
+      let row = rows.findLast(matches);
+      if (row && values.length && anchor !== quote) {
+        let best = -1;
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const candidate = rows[i];
+          if (!matches(candidate)) continue;
+          const text = candidate.text || "";
+          const pos = Math.max(text.indexOf(anchor), text.indexOf(escaped));
+          const context = text.slice(Math.max(0, pos - 500), pos + anchor.length + 700);
+          const observed = new Set(context.match(amounts));
+          const score = values.filter(v => observed.has(v)).length;
+          if (score > best) { row = candidate; best = score; }
+          if (best === values.length) break;
+        }
+      }
       if (row?.seq) return { seq: row.seq, evidence: anchor };
     }
   };

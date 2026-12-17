@@ -288,8 +288,13 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
     const childWork = await store.newSession({ employeeId: employee.employeeId, taskId: spawnedIds[0], ownerId: owner.id, cwd: process.cwd() });
     const childTools = await Tools.create(engine, childWork, config, new AbortController().signal, () => {});
     assert.equal((await childTools.guestRequest())?.id, requester.id);
-    const childToolNames = (await childTools.definitions(model)).map((t) => t.name);
-    assert.equal(childToolNames.some((n) => n.startsWith("memory_")), false, "memory_* tools are withheld from non-owner spawned group tasks");
+    // Keep the same cache prefix. Permission is enforced when executing each tool.
+    const childMemory = (await childTools.definitions(model)).filter(t => t.name.startsWith("memory_"));
+    assert.deepEqual(childMemory.map(t => t.name).sort(), ["memory_manage", "memory_propose", "memory_search"]);
+    await assert.rejects(
+      childTools.execute({ id: "mem-confirm", name: "memory_manage", arguments: { request: { command: "confirm", memoryId: "pending" } } }, model),
+      /长期记忆仅归属用户可用/,
+    );
     await assert.rejects(
       childTools.execute({ id: "mem-propose", name: "memory_propose", arguments: { claim: "escalate", memoryKind: "environment" } }, model),
       /Tool unavailable in this scene|长期记忆仅归属用户可用/,
@@ -351,6 +356,7 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
     await employee.update((state) => { Object.assign(employee.task(state, "task-private"), { status: "running", workSession: personalWork.id }); });
     employee.busy.set("task-private", { computer: false, session: personalWork.id });
     const personalTools = await Tools.create(engine, personalWork, config, new AbortController().signal, () => {});
+    assert.deepEqual(childMemory, (await personalTools.definitions(model)).filter(t => t.name.startsWith("memory_")));
     const personalChild = await personalTools.execute(
       { id: "priv-spawn", name: "employee_task_create", arguments: { instructions: "私聊子任务" } },
       model,
