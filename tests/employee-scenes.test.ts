@@ -1854,6 +1854,7 @@ test("main works directly, two advisors share one thread and a different audit m
           audits++;
           const input = JSON.parse(rows[0].text!);
           assert.equal(model.selection, "p/failed");
+          assert.equal(model.maxOutputTokens, 8192);
           assert.equal(input.mainCoverage.verified, 2);
           assert.deepEqual(input.receipts.map((r: any) => r.tool), ["read"]);
           assert.equal(input.receipts[0].covers.length, 2);
@@ -2066,5 +2067,114 @@ test("repeated evidence refusals pause with a draft, new work resets the streak 
     assert.equal(done.status, "done");
     assert.equal(done.deliverable, body);
     assert.equal(reviews, 4);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("precheck runs alongside the worker, keeps a separate prefix and does not approve the final report", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  await enableScheduler(ready);
+  const routes: string[] = [];
+  const limits: number[] = [];
+  const config = await store.get<any>("config", {});
+  config.provider.p.models.light.limit.output = 32000;
+  await store.put("config", config);
+  let main = 0, scanned = false, overlap = false;
+  const prefixes = new Set<string>();
+  let started!: () => void;
+  const done = new Promise<void>(resolve => { started = resolve; });
+  try {
+    engine.providers.chat = async (_model, system, rows, defs, _signal, _emit, _id, key, _defer, _scope, scene) => {
+      if (scene === "delivery-precheck" || scene === "delivery-review") {
+        const input = JSON.parse(rows[0].text!);
+        limits.push(_model.maxOutputTokens);
+        routes.push(String(scene) + "/" + String(key).split(":")[0]);
+        assert.equal(defs.length, 0);
+        if (scene === "delivery-precheck") {
+          overlap = main === 3;
+          started();
+          return approveTestReceipts(rows);
+        }
+        scanned = input.prechecked?.length === 1 && input.receipts[0].covers[0].id === "项目";
+        return approveTestReceipts(rows);
+      }
+      prefixes.add(JSON.stringify([system, key, defs]));
+      if (++main === 1) return call("pkg", "read", { path: process.cwd() + "/package.json" });
+      if (main === 2) return call("items", "task_brief", { op: "coverage",
+        items: [{ id: "项目", status: "verified", evidence: "vega" }], review: "对照配置文件反向查漏" });
+      if (main === 3) {
+        await Promise.race([done, new Promise(resolve => setTimeout(resolve, 6000))]);
+        return call("notes", "task_brief", { op: "read" });
+      }
+      if (main === 4) return completed(rows);
+      throw Error("unexpected extra turn");
+    };
+    const task = await segment(await add("核实项目名称"));
+    const messages = await store.messages(task.workSession);
+    assert.equal(task.status, "done");
+    assert(overlap);
+    assert(scanned);
+    assert.deepEqual(routes, ["delivery-precheck/audit-pre", "delivery-review/audit"]);
+    assert.deepEqual(limits, [32000, 32000]);
+    assert.equal(prefixes.size, 1);
+    assert.equal(messages.filter(r => r.role === "user").length, 1);
+    const diagnostics = messages.find(r => r.name === "task_complete")?.diagnostics;
+    assert.equal(diagnostics?.asyncPrecheck?.batches, 1);
+    assert(messages.find(r => r.name === "task_brief" && r.callId === "notes")?.text?.includes("异步预审进度"));
+    const attempts = diagnostics?.deliveryReview;
+    assert.equal(attempts?.length, 2);
+    assert.equal(attempts?.[0].precheck, true);
+    assert.equal(attempts?.[1].reusedReceipts, 1);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("committed browser evidence starts precheck while the expert is still working without a coverage tool", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  await enableScheduler(ready);
+  const urls = ["https://example.test/a", "https://example.test/b"];
+  const inputs: any[] = [], finals: any[] = [];
+  let main = 0, turn = 0, done = false, overlapped = false, delivered = false;
+  let started!: () => void;
+  const wait = new Promise<void>(resolve => { started = resolve; });
+  (engine as any).chromeFor = async () => ({
+    execute: async (_session: string, _cwd: string, a: any) => {
+      const tab = a.tab || (a.url === urls[0] ? "A" : "B");
+      const url = tab === "A" ? urls[0] : urls[1];
+      return { tab, url, text: tab + " active 1214" };
+    },
+  });
+  try {
+    engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-precheck") {
+        inputs.push(JSON.parse(rows[0].text!));
+        overlapped = !done;
+        started();
+        return approveTestReceipts(rows);
+      }
+      if (scene === "delivery-review") {
+        finals.push(JSON.parse(rows[0].text!));
+        return approveTestReceipts(rows);
+      }
+      if (model.selection === "p/vision") {
+        if (++turn <= 2) return call("open" + turn, "browser_tabs", { action: "open", url: urls[turn - 1] });
+        if (turn === 3) return call("view", "browser_view", { tab: "B", screenshot: false });
+        await Promise.race([wait, new Promise(resolve => setTimeout(resolve, 5500))]);
+        done = true;
+        return { role: "assistant", text: "records ".repeat(490) + "\n| A and B | 1214 |" };
+      }
+      if (++main === 1) return call("browse", "delegate", { task: "核对两页", scene: "computer", scope: "versions" });
+      delivered ||= rows.some(m => m.text?.includes("| A and B | 1214 |"));
+      if (main === 2) return verified();
+      if (main < 6) return completed(rows);
+      throw Error("Unexpected turn");
+    };
+    const task = await segment(await add("核对两个页面的版本"));
+    assert.equal(task.status, "done");
+    assert(overlapped);
+    assert.deepEqual(inputs.map(x => x.pageBatch), [urls]);
+    assert(delivered);
+    assert.equal(finals.length, 1);
+    assert.equal(finals[0].prechecked.length, 2);
   } finally { await engine.close(); await store.close(); }
 });

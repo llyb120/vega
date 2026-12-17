@@ -1,0 +1,260 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { EarlyReview } from "../server/core/early-review";
+import { DeliveryReview } from "../server/core/delivery-review";
+import type { ReviewAttempt, ReviewRequest } from "../server/core/review-requests";
+import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
+import { Store, type Message, type Session } from "../server/core/store";
+import type { Task } from "../server/core/employee";
+import { Redactor } from "../server/core/util";
+
+const delivery = { summary: "核对", body: "核实配置", evidence: "已读取", files: [], waived: [] };
+const accept = (input: any) => JSON.stringify({ passed: true, basis: "receipts", missing: [],
+  refs: input.receipts.filter((p: any) => p.ok).map((p: any) => p.ref) });
+const gap = JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["核实单位"] });
+
+async function fixture(t: TestContext) {
+  const store = await Store.open(":memory:");
+  const root = await store.newSession({ ownerId: "owner", employeeId: "bot", taskId: "task", asyncCoordinator: true });
+  const task: Task = { id: "task", profile: "lightweight", status: "running", createdAt: Date.now(), workSession: root.id,
+    cwd: process.cwd(), text: "核实配置和版本", owner: { name: "owner", token: "owner" } };
+  store.employeeTask = async () => ({ employee: root.employeeId!, task });
+  const requests: any[] = [], finals: any[] = [], signals: AbortSignal[] = [];
+  let respond = async (input: any, _signal: AbortSignal) => accept(input);
+  const ask: ReviewRequest = async (raw, signal, retry, _progress, precheck) => {
+    const input = JSON.parse(raw);
+    if (!precheck) { finals.push(input); return accept(input); }
+    assert.equal(retry, false);
+    requests.push(input);
+    signals.push(signal);
+    return respond(input, signal);
+  };
+  const parent = new AbortController(), redact = new Redactor();
+  const early = new EarlyReview(store, root, parent.signal, ask, redact);
+  const review = new DeliveryReview(store, root, parent.signal, ask, redact, early);
+  t.after(async () => { early.close(); await store.close(); });
+  const phase = async () => {
+    const child = await store.newSession({ phaseParent: root.id, stageSource: root.id, phaseRole: "browser_agent",
+      phaseSeq: 1, taskId: task.id, employeeId: root.employeeId, ownerId: root.ownerId, asyncCoordinator: true });
+    await store.append(child.id, { role: "tool", name: "read", text: "配置已启用" });
+    await recordPhaseInBrief(store, root.id, { phaseSession: child.id, seq: 1, role: "browser_agent", status: "completed",
+      task: "核对", result: "配置已启用" });
+    return child;
+  };
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const tick = async (n = 3000) => {
+    t.mock.timers.tick(n);
+    // Drain the store worker as well as promises scheduled by each query.
+    for (let i = 0; i < 10; i++) await store.session(root.id);
+  };
+  const notify = (session: Session) => early.observe(session, [{ id: "c", name: "task_brief", arguments: {
+    op: "coverage", items: [{ status: "verified" }] } }], [{ value: { verified: 1 } }]);
+  return { root, task, store, requests, finals, signals, early, review, phase, notify, tick, parent,
+    respond: (fn: typeof respond) => { respond = fn; } };
+}
+
+test("phase and coverage merge once, grounded in visible text, final still requires a fresh verdict", async t => {
+  const { task, store, requests, finals, early, review, phase, notify, tick } = await fixture(t);
+  const child = await phase();
+  const inv = (await openPhaseCoverage(store, child, task, true, 0))!;
+  const url = "/api/files/page.jpg";
+  await store.append(child.id, { role: "tool", name: "browser_view", text: JSON.stringify({
+    url: "https://example.test/versions", text: "other ".repeat(120) + "Version 4.9 verified", images: [url],
+  }) });
+  await inv.update({ items: [{ id: "版本", status: "verified", evidence: url }], review: "核对版本" });
+  notify(child);
+  await tick(1200);
+  early.phase(child.id, "页面写明「Version 4.9」");
+  await tick(1799);
+  assert.equal(requests.length, 0);
+  await tick(1);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].receipts[0].result.text, /Version 4.9/);
+  assert.equal(requests[0].receipts[0].covers[0].quote, url);
+  assert.equal(finals.length, 0);
+  const attempts: ReviewAttempt[] = [];
+  assert((await review.check(task, [], delivery, attempts)).passed);
+  assert.equal(finals.length, 1);
+  assert(finals[0].prechecked.includes(child.id + "#2"));
+  assert.equal(finals[0].proposal.body, delivery.body);
+  assert(attempts[0].precheck);
+  assert(attempts[1].reusedReceipts);
+  assert.equal(early.notice(), "");
+});
+
+test("delta checks only new evidence, duplicate updates do not call a model and new requirements invalidate results", async t => {
+  const { root, task, store, requests, finals, review, notify, tick } = await fixture(t);
+  const add = async (id: string) => {
+    await store.append(root.id, { role: "tool", name: "read", text: id });
+    await mainCoverage(store, root, task, { items: [{ id, status: "verified", evidence: id }], review: "检查范围" });
+    notify(root);
+    await tick();
+  };
+  await add("配置");
+  notify(root);
+  await tick();
+  await add("版本");
+  assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.ref)), [["main#1"], ["main#2"]]);
+  task.revision = 1;
+  task.answer = "另查权限";
+  assert((await review.check(task, await store.messages(root.id), delivery)).passed);
+  assert.equal(finals[0].prechecked, undefined);
+});
+
+test("at most two reviews run concurrently; final preempts hung requests without waiting or reusing them", async t => {
+  const { task, requests, finals, signals, early, review, phase, tick, respond } = await fixture(t);
+  const children = await Promise.all([phase(), phase(), phase()]);
+  let finish!: (text: string) => void;
+  respond(async () => new Promise<string>(resolve => { finish = resolve; }));
+  for (const child of children) early.phase(child.id, "核查结果");
+  await tick();
+  assert.equal(requests.length, 2);
+  finish(gap);
+  await tick(0);
+  assert.equal(requests.length, 3);
+  assert.match(early.notice(), /核实单位/);
+  assert.equal(early.notice(), "");
+  assert((await review.check(task, [], delivery)).passed);
+  assert(!finals[0].prechecked);
+  assert(signals.every(s => s.aborted));
+  finish(gap);
+  await tick();
+  assert.equal(early.notice(), "");
+});
+
+test("failed, cancelled, foreign and fabricated reviews never provide proof or create a waiting loop", async t => {
+  const { root, task, requests, finals, early, review, phase, tick, parent, respond, store } = await fixture(t);
+  const child = await phase();
+  const foreign = await store.newSession({ phaseParent: root.id, phaseRole: "code_agent", ownerId: "other", taskId: task.id });
+  await store.append(foreign.id, { role: "tool", name: "read", text: "secret" });
+  early.phase(foreign.id, "other");
+  respond(async () => { throw new DOMException("timeout", "TimeoutError"); });
+  early.phase(child.id, "first");
+  await tick();
+  assert.equal(requests.length, 1);
+  respond(async () => JSON.stringify({ passed: true, basis: "receipts", refs: ["main#99"], missing: [] }));
+  early.phase(child.id, "changed");
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(early.notice(), "");
+  await review.check(task, [], delivery);
+  assert.equal(finals[0].prechecked, undefined);
+  early.phase(child.id, "new");
+  parent.abort();
+  await tick();
+  assert.equal(requests.length, 2);
+});
+
+test("ordinary reads, failed checks and bookkeeping never schedule a review, and writes invalidate checked code", async t => {
+  const { root, task, requests, finals, early, review, tick, store } = await fixture(t);
+  const calls = ["read", "task_progress", "task_brief", "bash"].map(name => ({ id: name, name, arguments: { command: "npm test" } }));
+  early.observe(root, calls, calls.map(c => ({ value: "ok", error: c.name === "bash" })));
+  await tick();
+  assert.equal(requests.length, 0);
+  const rows: Message[] = [{ role: "assistant", calls: [calls[3]] }, { role: "tool", name: "bash", callId: "bash", text: '{"exitCode":0}' }];
+  for (const row of rows) await store.append(root.id, row);
+  early.observe(root, [calls[3]], [{ value: { exitCode: 0 } }]);
+  await tick();
+  assert.equal(requests.length, 1);
+  early.observe(root, [{ name: "edit", id: "e", arguments: {} }], [{ value: "ok" }]);
+  await review.check(task, await store.messages(root.id), delivery);
+  assert.equal(finals[0].prechecked, undefined);
+});
+
+test("step artifacts coalesce, duplicates do not rerun and a corrected final report can still be refused", async t => {
+  const { root, task, store, requests, early, tick, parent } = await fixture(t);
+  await store.append(root.id, { role: "tool", name: "read", text: "库存 100" });
+  task.stepOutputs = [2, 3].map(ref => ({ ref, session: root.id, text: "报告" + ref }));
+  const publish = (ref: number, duplicate = false) => early.observe(root,
+    [{ name: "task_progress", id: "c", arguments: {} }], [{ value: { stepOutput: { ref, duplicate } } }]);
+  publish(2);
+  publish(3);
+  await tick();
+  publish(3, true);
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].result, "报告2\n报告3");
+  let final: any;
+  const finalReview = new DeliveryReview(store, root, parent.signal, async raw => {
+    final = JSON.parse(raw);
+    return gap;
+  }, new Redactor(), early);
+  const result = await finalReview.check(task, await store.messages(root.id), { ...delivery, body: "库存 100 吨" });
+  assert(!result.passed);
+  assert.equal(final.proposal.body, "库存 100 吨");
+  assert.deepEqual(final.prechecked, ["main#1"]);
+  assert.deepEqual(result.missing, ["核实单位"]);
+});
+
+test("prechecks have a per-run cost cap, no automatic retries and no cross-revision hints", async t => {
+  const { task, early, phase, tick, respond, requests } = await fixture(t);
+  const child = await phase();
+  respond(async () => { task.revision = (task.revision || 0) + 1; return gap; });
+  for (let n = 0; n < 19; n++) {
+    early.phase(child.id, "revision-" + n);
+    await tick();
+  }
+  assert.equal(early.notice(), "");
+  assert.equal(requests.length, 16);
+  assert.equal(early.progress.checkedReceipts, 0);
+});
+
+test("browser pairs start before a phase result without coverage, deduplicate tabs and retain contradictions", async t => {
+  const { task, store, requests, finals, early, review, phase, tick } = await fixture(t);
+  const child = await phase();
+  const visit = async (name: string, page: object, extra: Partial<Message> = {}) => {
+    const row = await store.append(child.id, { role: "tool", name, text: JSON.stringify(page), ...extra });
+    early.observeBrowser(child, [row]);
+    return row;
+  };
+  const one = "https://example.test/one", two = "https://example.test/two";
+  const first = await visit("browser_tabs", { tab: "a", url: one, text: "Alpha version 1214" });
+  await visit("browser_act", { tab: "a", url: one, text: "Alpha version 1214" });
+  await visit("browser_view", { tab: "b", url: two, text: "invisible" }, { error: true });
+  await visit("browser_eval", { tab: "b", value: "no url" });
+  await visit("browser_view", { tab: "b", url: two, images: ["link"] });
+  await visit("browser_tabs", { tab: "b", url: two, text: "loading" });
+  await tick();
+  assert.equal(requests.length, 0);
+  const second = await visit("browser_eval", { tab: "b", value: ["Beta version 1214"] });
+  await tick(2999);
+  assert.equal(requests.length, 0);
+  await tick(1);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].pageBatch, [one, two]);
+  assert.equal(requests[0].result, "");
+  assert(!JSON.stringify(requests[0]).includes("invisible"));
+  const refs = requests[0].receipts.map((r: any) => r.ref);
+  for (const row of [first, second]) assert(refs.includes(child.id + "#" + row.seq));
+  early.observeBrowser(child, [first, second]);
+  const changed = await visit("browser_eval", { tab: "a", value: "Alpha version 1214 withdrawn" });
+  await tick();
+  assert.equal(requests.length, 1);
+  assert((await review.check(task, [], delivery)).passed);
+  const key = child.id + "#" + changed.seq;
+  assert(finals[0].prechecked.includes(child.id + "#" + first.seq));
+  assert(!finals[0].prechecked.includes(key));
+  assert(finals[0].receipts.some((p: any) => p.ref === key && JSON.stringify(p).includes("withdrawn")));
+});
+
+test("a new page batch need not invalidate an earlier immutable pair in flight", async t => {
+  const { store, requests, early, phase, tick, respond } = await fixture(t);
+  let finish!: () => void;
+  respond(async input => new Promise(resolve => { finish = () => resolve(accept(input)); }));
+  const child = await phase();
+  for (const n of [1, 2, 3, 4]) {
+    const row = await store.append(child.id, { role: "tool", name: "browser_view",
+      text: JSON.stringify({ url: "https://example.test/" + n, tab: "x", text: "record " + n }) });
+    early.observeBrowser(child, [row]);
+    if (n % 2 === 0) await tick();
+  }
+  assert.equal(requests.length, 1);
+  finish();
+  await tick(0);
+  assert.equal(requests.length, 2);
+  assert.equal(early.progress.checkedReceipts, 2);
+  early.invalidate();
+  finish();
+  await tick(0);
+  assert.equal(early.progress.checkedReceipts, 0);
+});

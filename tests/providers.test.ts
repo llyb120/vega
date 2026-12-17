@@ -1355,3 +1355,20 @@ test("OpenDesign catalog revision preserves other identities and user cache isol
   assert.ok(newBob.startsWith("user:bob:"));
   assert.notEqual(newAlice, newBob);
 });
+
+test("review telemetry reports the actual model and context allowance even on a length stop", async () => {
+  const response = JSON.stringify({ choices: [{ finish_reason: "length", message: { role: "assistant", content: "" } }],
+    usage: { completion_tokens: 32000 } });
+  const base = model("openai-completions", await http(response, "application/json"));
+  for (const contextWindow of [128000, 4096]) {
+    const m = { ...base, maxOutputTokens: 32000, contextWindow };
+    const events = new Map<string, unknown>();
+    await assert.rejects(new Providers().chat(m, "sys", [{ role: "user", text: "check" }], [], AbortSignal.timeout(5000),
+      (k, v) => { events.set(k, v); }, "", "audit-pre:k", false, undefined, "delivery-precheck"),
+      (e: any) => e.kind === "length");
+    const limit = Number(events.get("review_budget"));
+    if (contextWindow === 128000) assert.equal(limit, 32000);
+    else assert(limit > 0 && limit < contextWindow - 256);
+    assert.equal(events.get("review_usage"), 32000);
+  }
+});

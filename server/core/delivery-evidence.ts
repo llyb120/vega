@@ -3,6 +3,16 @@ import { createHash } from "node:crypto";
 import type { Redactor } from "./util";
 
 const SECTION_CHARS = 16000;
+
+// Preserve the conclusion (often the last table) as well as the opening. The
+// original remains available in the phase transcript if the handoff is large.
+export function phaseResult(text: string) {
+  if (text.length <= SECTION_CHARS) return text;
+  const chars = Array.from(text);
+  if (chars.length <= SECTION_CHARS) return text;
+  return chars.slice(0, 7800).join("") + "\n[…中段已省略，按需用 phase_context 核对原文…]\n" +
+    chars.slice(-8100).join("");
+}
 export const MAX_REVIEW_SECTIONS = 8;
 export const textReport = (name: string) => /\.(?:md|markdown|txt|rst)$/i.test(name);
 
@@ -190,4 +200,51 @@ export function linkEvidence<T extends Observation>(
     if (!matches.has(c.proof) && c.score >= 6) matches.set(c.proof, { terms: c.hits, excerpt: c.excerpt });
   }
   return { scope, matches };
+}
+
+// A coverage anchor can be just a screenshot URL. Pair it with an exact
+// passage of the rendered page, never the agent's description of the image.
+export function renderedPage(tool: string, text: string) {
+  if ((tool !== "browser_view" && tool !== "browser_act" && tool !== "browser_tabs") || text.length > 64000) return;
+  try {
+    const page = JSON.parse(text);
+    if (typeof page.url !== "string" || !/^https?:\/\//i.test(page.url) || page.viewError || page.observationError ||
+        typeof page.text !== "string" || !page.text.trim()) return;
+    return { url: page.url.slice(0, 320) as string, title: typeof page.title === "string" ? page.title.slice(0, 160) : undefined,
+      text: page.text.slice(0, 24000) as string };
+  } catch { return; }
+}
+
+export function pageExcerpt(tool: string, text: string, query: string) {
+  const page = renderedPage(tool, text);
+  if (page) return { ...page, text: focusedExcerpt(query)(page.text).text };
+}
+
+// Prefer a complete visible row including model variants and surrounding
+// qualifications. Never match numbers in DOM element IDs or screen coordinates.
+export function focusedExcerpt(query: string) {
+  const terms = new Set<string>();
+  for (const hit of query.matchAll(quotes)) {
+    terms.add(hit[1]);
+    if (terms.size >= 32) break;
+  }
+  for (const hit of query.matchAll(/[\p{L}\d][\p{L}._\d-]{3,64}/gu)) {
+    terms.add(hit[0]);
+    if (terms.size >= 80) break;
+  }
+  return (visible: string) => {
+    const hits: { pos: number; weight: number }[] = [];
+    for (const term of terms) {
+      const pos = locate(visible, term);
+      if (pos >= 0) hits.push({ pos, weight: Math.min(term.length, 48) });
+    }
+    let score = 0, start = 0;
+    for (const hit of hits) {
+      const left = Math.max(0, hit.pos - 180);
+      let value = 0;
+      for (const h of hits) if (h.pos >= left && h.pos < left + 540) value += h.weight;
+      if (value > score) { score = value; start = left; }
+    }
+    return { score, text: visible.slice(start, start + 640) };
+  };
 }

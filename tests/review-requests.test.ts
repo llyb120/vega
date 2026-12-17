@@ -107,3 +107,22 @@ test("fast provider fallback has separate timings, no reasoning is attributed to
     ["slow", "failed", 200, 0], ["backup", "received", 0, undefined],
   ]);
 });
+
+test("budget and usage are numeric metadata, failures are classified without storing provider messages", async t => {
+  const { requests, attempts } = fixture(t, async (kind, _, _retry, progress) => {
+    progress.select("p/model");
+    progress.emit("review_budget", 32000);
+    progress.emit("review_usage", 30000);
+    if (kind === "bad JSON") return "secret";
+    if (kind === "empty") progress.emit("thinking_delta", "secret");
+    if (kind === "stream") throw Error("Truncated provider stream; no tool was dispatched");
+    throw Object.assign(Error("secret"), { kind, ...(kind === "proxy" && { status: 503 }) });
+  });
+  for (const [i, kind] of ["length", "empty", "stream", "proxy", "bad JSON"].entries())
+    await assert.rejects(requests.decide(kind, i + 1, JSON.parse));
+  assert.deepEqual(attempts.map(x => x.failure), ["length", "silent_thinking", "truncated", "http", "invalid"]);
+  assert.equal(attempts[3].httpStatus, 503);
+  assert.equal(attempts[0].firstOutputMs, undefined);
+  assert(attempts.every(x => x.outputBudget === 32000 && x.outputTokens === 30000 && x.outcome === "failed"));
+  assert(!JSON.stringify(attempts).includes("secret"));
+});

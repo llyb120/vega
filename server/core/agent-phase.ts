@@ -2852,7 +2852,7 @@ export type CodeCheckpointLedger = {
   failedChecks: string[];
 };
 
-function isCheckCommand(cmd: string): boolean {
+export function isCheckCommand(cmd: string): boolean {
   return CHECK_COMMAND_RE.test(cmd);
 }
 

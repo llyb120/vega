@@ -564,3 +564,21 @@ test("a revised report gets a full review with the original observations and pre
     assert.equal(count, 2);
   } finally { await store.close(); }
 });
+
+test("expert evidence keeps visible alternatives, their exact page and a separate archive probe", () => {
+  const row = (seq: number, name: string, page: object): Message => ({
+    seq, name, role: "tool", text: JSON.stringify({ tab: "t", ...page }),
+  });
+  const url = "https://example.test/models", text = "nav ".repeat(400) + "Alpha (latest)\nAlpha 1214\nEnd";
+  const rows = [
+    row(1, "browser_tabs", { url, text }),
+    row(2, "browser_eval", { value: { archived: "Alpha 1101" } }),
+    row(3, "browser_act", { url: "https://example.test/login", text: "private", observationError: true }),
+    { ...row(4, "browser_view", { url, text: "private" }), privateResultRef: "secret" },
+  ];
+  const bundle = browserObservations(rows, "stage", "Alpha 1214", "Alpha (latest)");
+  assert.deepEqual(bundle.map(x => x.ref), ["stage#1", "stage#2"]);
+  assert(bundle.every(x => x.lastSeenUrl === url));
+  assert.match(bundle[0].excerpt, /Alpha \(latest\)\nAlpha 1214/);
+  assert.match(bundle[1].excerpt, /Alpha 1101/);
+});

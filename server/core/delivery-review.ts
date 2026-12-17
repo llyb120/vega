@@ -4,10 +4,11 @@ import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, type Coverage } from "./coverage";
 import {
-  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, reportSections, reviewFiles, textReport, type ReviewFile,
+  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
-import { ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
+import { REVIEW_FAILURES, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import type { Task } from "./employee";
+import type { EarlyReview } from "./early-review";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import type { Message, Session, Store } from "./store";
 import { parseShellSegmentsForWriteCheck } from "./shell-policy";
@@ -52,7 +53,7 @@ type Delivery = {
   memoryCandidates?: { id: string; claim: string; evidence?: string }[];
   caveats?: string[]; waived: string[]; waivedStages?: string[];
 };
-type Proof = {
+export type Proof = {
   ref: string; tool: string; ok: boolean; target?: string; result: string;
   covers?: { id: string; quote?: string }[];
   readBackOf?: string;
@@ -94,7 +95,7 @@ export function priorCoverage(task: Task, rows: readonly Readonly<Message>[]) {
 }
 
 type ScopeGap = { id: string; reason: string; items?: string[] };
-function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instruction: string): Decision {
+export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instruction: string): Decision {
   const result = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
   if (typeof result?.passed !== "boolean" || !["receipts", "answer"].includes(result.basis) ||
       !Array.isArray(result.refs) || !result.refs.every((v: unknown) => typeof v === "string" && valid.has(v)) ||
@@ -117,7 +118,7 @@ function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instr
     missing: result.missing.slice(0, 12).map((s: string) => clip(s, 300)) };
 }
 
-function receipts(rows: readonly Readonly<Message>[], source: string, after: number, raw: Map<Proof, string>, files: ReviewFile[]) {
+export function receipts(rows: readonly Readonly<Message>[], source: string, after: number, raw: Map<Proof, string>, files: ReviewFile[]) {
   const calls = new Map<string, Record<string, any>>();
   const proofs: Proof[] = [];
   const writes = new Map<string, string>();
@@ -131,12 +132,13 @@ function receipts(rows: readonly Readonly<Message>[], source: string, after: num
     const ref = source + "#" + row.seq;
     const ok = isWorkReceipt(row);
     let lastSeenUrl: string | undefined;
-    if (ok && row.name?.startsWith("browser_") && row.text && row.text.length <= 64000) {
+    if (row.name?.startsWith("browser_") && row.text && row.text.length <= 64000) {
       try {
         const page = JSON.parse(row.text);
         if (typeof page?.tab === "string") {
-          if (typeof page.url === "string" && /^https?:\/\//.test(page.url)) pages.set(page.tab, clip(page.url, 240));
-          if (row.name === "browser_eval") lastSeenUrl = pages.get(page.tab);
+          if (!ok || page.viewError || (page.url && (typeof page.url !== "string" || !/^https?:\/\//i.test(page.url)))) pages.delete(page.tab);
+          else if (page.url) pages.set(page.tab, page.url.slice(0, 320));
+          if (ok && row.name === "browser_eval") lastSeenUrl = pages.get(page.tab);
         }
       } catch { /* Plain text tool output has no tab metadata. */ }
     }
@@ -158,14 +160,55 @@ function receipts(rows: readonly Readonly<Message>[], source: string, after: num
   return proofs;
 }
 
-// Pass bounded original excerpts, not the expert's interpretation. Use the same
-// receipt filter and retrieval logic as the independent review.
+// Keep one strong visible passage and one independent extraction per URL.
+// A tab can change state (e.g. active -> archived) during the same visit.
+export function pageEvidence(sources: Proof[], raw: Map<Proof, string>, query: string, urls?: Set<string>) {
+  type Passage = { proof: Proof; url: string; text: string; score: number };
+  const pages = new Map<string, { rendered?: Passage; extraction?: Passage }>();
+  const excerpt = focusedExcerpt(query);
+  for (const proof of sources) {
+    if (!isSource(proof) || !proof.tool.startsWith("browser_")) continue;
+    const full = raw.get(proof);
+    if (!full || full.length > 64000) continue;
+    const page = renderedPage(proof.tool, full);
+    const url = page?.url || proof.lastSeenUrl;
+    if (!url || (urls && !urls.has(url))) continue;
+    let visible = page?.text;
+    if (!visible && proof.tool === "browser_eval") {
+      try {
+        const value = JSON.parse(full).value;
+        if (typeof value === "string") visible = value;
+        else if (value && typeof value === "object") visible = JSON.stringify(value);
+      } catch { continue; }
+    }
+    if (!visible?.trim()) continue;
+    const snippet = excerpt(visible);
+    const group = pages.get(url) ?? {};
+    const field = page ? "rendered" : "extraction";
+    const old = group[field];
+    if (!old || snippet.score > old.score || (snippet.score === old.score && snippet.text.length > old.text.length))
+      group[field] = { proof, url, ...snippet };
+    pages.set(url, group);
+  }
+  const primary: Passage[] = [], secondary: Passage[] = [];
+  for (const { rendered, extraction } of pages.values()) {
+    const ordered = [rendered, extraction].filter((x): x is Passage => !!x).sort((a, b) => b.score - a.score);
+    primary.push(ordered[0]);
+    if (ordered[1] && ordered[1].text !== ordered[0].text) secondary.push(ordered[1]);
+  }
+  return [...primary, ...secondary];
+}
+
 export function browserObservations(rows: readonly Readonly<Message>[], stage: string, task: string, result: string) {
   const raw = new Map<Proof, string>();
-  const sources = receipts(rows, stage, 0, raw, []).filter(p => p.tool === "browser_eval" && isSource(p));
-  const { matches } = linkEvidence(task, result, "", sources, raw);
-  return [...new Set([...matches.keys(), ...sources.slice(-8).reverse()])].slice(0, 10)
-    .map(p => ({ ref: p.ref, lastSeenUrl: p.lastSeenUrl, excerpt: matches.get(p)?.excerpt ?? p.result, probes: p.probes }));
+  const sources = receipts(rows, stage, 0, raw, []).filter(p => p.tool.startsWith("browser_") && isSource(p));
+  const pages = pageEvidence(sources, raw, task + "\n" + result);
+  const byProof = new Map(pages.map(p => [p.proof, p]));
+  const evals = sources.filter(p => p.tool === "browser_eval");
+  const { matches } = linkEvidence(task, result, "", evals, raw);
+  return [...new Set([...byProof.keys(), ...matches.keys(), ...evals.slice(-8).reverse()])].slice(0, 12)
+    .map(p => ({ ref: p.ref, lastSeenUrl: byProof.get(p)?.url || p.lastSeenUrl,
+      excerpt: byProof.get(p)?.text ?? matches.get(p)?.excerpt ?? p.result, probes: p.probes }));
 }
 
 // Only associate simple invocations with unambiguous paths. A file name in a
@@ -241,7 +284,7 @@ function fileReview(rows: readonly Readonly<Message>[], session: Session, files:
   return [...pending.values()];
 }
 
-function checkInventory(
+export function checkInventory(
   coverage: Coverage, source: string, label: string, proofs: Proof[], gaps: string[], rows: readonly Readonly<Message>[],
 ) {
   const counts = buildCoverageSummary(coverage);
@@ -277,12 +320,12 @@ function checkInventory(
   return { ...counts, review: coverage.review };
 }
 
-// One instance per main run. No subscription, timers or requests during execution.
+// One instance per main run. Only the final verdict can authorize delivery.
 export class DeliveryReview {
   private previous?: { goal: string; evidence: string; proposal: string; content: string; seen: Set<string>; shown: Set<string>; decision: Decision };
   constructor(
     private store: Store, private session: Session, private signal: AbortSignal,
-    private ask: ReviewRequest, private redact: Redactor,
+    private ask: ReviewRequest, private redact: Redactor, readonly early?: EarlyReview,
   ) {}
 
   files(files: Parameters<typeof reviewFiles>[0]) {
@@ -290,6 +333,13 @@ export class DeliveryReview {
   }
 
   async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = []) {
+    this.early?.beginFinal(attempts);
+    try {
+      return await this.evaluate(task, rows, delivery, attempts);
+    } finally { this.early?.endFinal(); }
+  }
+
+  private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[]) {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = task.cycleBoundarySeq || 0;
@@ -419,19 +469,50 @@ export class DeliveryReview {
     const user = clip(goal.user, 4000), supplement = String(goal.supplement).slice(-2000);
     const outline = parts.length > 1 || parts[0].file ? clip(parts.map(p =>
       [p.file || "", ...(p.body.match(/^#{1,6}\s+.+$/gm) || [p.body.slice(0, 100)])].join("\n")).join("\n"), 1600) : undefined;
+    // Only reduce padding for reviewed sources. Citations, matching passages,
+    // failed checks, scope exclusions and the actual final text still go to the judge.
+    const checked = !delta && !scope.length && !delivery.waived.length && !delivery.waivedStages?.length
+      ? this.early?.matches(task, selected, raw) : undefined;
     const requests = new ReviewRequests(this.signal, this.ask, attempts);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
-      const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence,
-        [body, delivery.summary, ...files.map(f => f.text)].join("\n"), selected, raw);
+      const report = [body, delivery.summary, ...files.map(f => f.text)].join("\n");
+      const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence, report, selected, raw);
       const direct = [...cited].filter(p => selected.includes(p))
         .sort((a, b) => Number(matches.has(b)) - Number(matches.has(a)));
+      const passages = pageEvidence(selected, raw, [user, supplement, evidence, report].join("\n"));
+      const perPage = new Map(passages.map(p => [p.proof, p]));
+      // A checked receipt only covers that exact observation. Keep both earlier
+      // and later contradicting values eligible for the normal sampling window.
       const samples = [...new Set([...direct, ...helperReceipts, ...latest.values(), ...recentMain,
-        ...matches.keys(), ...covered, ...selected.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
+        ...matches.keys(), ...covered, ...perPage.keys(), ...selected.slice(-24).reverse()])].slice(0, Math.max(24, direct.length));
       let extra = 5000;
       const observations = samples.map(p => {
         const full = raw.get(p);
         const match = matches.get(p);
-        if (cited.has(p) || full === p.result) shown.add(p.ref);
+        if (cited.has(p)) shown.add(p.ref);
+        // Keep original rendered rows, including their URL and title. A screenshot
+        // link alone is not evidence for the values shown in that screenshot.
+        const reviewedSource = checked?.has(p);
+        const passage = perPage.get(p);
+        if (passage && !p.covers?.length && !p.probes?.length && !cited.has(p) &&
+            (!match || match.terms.every(term => passage.text.includes(term) || passage.url.includes(term)))) {
+          return { ...p, result: { url: passage.url, text: passage.text } };
+        }
+        if (full && !cited.has(p) && (p.covers?.length || (reviewedSource && match))) {
+          const page = pageExcerpt(p.tool, full, [evidence, report, user].join("\n"));
+          if (page && (!match || match.terms.every(term => page.text.includes(term) || page.url.includes(term) || page.title?.includes(term))))
+            return { ...p, result: page };
+        }
+        // Avoid duplicate previews and search-term lists for pre-audited sources.
+        // Never shorten direct citations, code probes or structured short records.
+        if (reviewedSource && !cited.has(p) && !p.probes?.length && match && full && p.tool.startsWith("browser_")) {
+          const text = match.excerpt;
+          const starts = match.terms.map(term => text.indexOf(term));
+          const end = Math.max(...starts.map((start, i) => start + match.terms[i].length));
+          const result = full.length <= 520 ? full : text.slice(Math.max(0, Math.min(...starts) - 90), end + 130);
+          if (result === full) shown.add(p.ref);
+          return { ...p, result };
+        }
         // Avoid sending overlapping head, tail and search excerpts. Keep short
         // structured records intact so hidden rows and units remain visible.
         if (full && p.tool === "browser_eval" && match) {
@@ -445,9 +526,12 @@ export class DeliveryReview {
           extra -= Math.max(0, result.length - 320);
           return { ...p, result: result.length < full.length ? result + "…" : result, match };
         }
+        if (full === p.result) shown.add(p.ref);
         return { ...p, match };
       });
+      const prechecked = samples.filter(p => checked?.has(p)).map(p => p.ref);
       const input = this.redact.value({
+        ...(prechecked.length && { prechecked, finalCheck: "已预核这些原始回执的局部依据。只复核新增结论、差异和冲突，仍须对照原始回执检查最终正文、格式、完整性和全局覆盖。预审不证明交付通过。" }),
         ...(outline && { section: { index: index + 1, total: parts.length, file, outline } }),
         memoryCandidates: delivery.memoryCandidates,
         ...goal, user, supplement,
@@ -468,11 +552,17 @@ export class DeliveryReview {
           revisionRule: "按新正文和原始回执逐项复核。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
         ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs } : {}),
       });
-      const reply = await requests.request(JSON.stringify(input), index + 1);
-      this.signal.throwIfAborted();
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
-      let decision = this.redact.value(parseDecision(reply, new Set([...fresh, ...priorRefs]), scope, prior.instruction));
+      const valid = new Set([...fresh, ...priorRefs]);
+      const parsed = await requests.decide(JSON.stringify(input), index + 1,
+        reply => parseDecision(reply, valid, scope, prior.instruction));
+      if (prechecked.length) {
+        const attempt = attempts.findLast(a => !a.precheck && a.section === index + 1);
+        if (attempt) attempt.reusedReceipts = prechecked.length;
+      }
+      this.signal.throwIfAborted();
+      let decision = this.redact.value(parsed);
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
       // in a mixed stage and independent observations from the current task.
       const supported = samples.some(p => {
@@ -516,7 +606,9 @@ export class DeliveryReview {
       if (isTokenBudgetTrippedError(error)) throw error;
       const timeout = error instanceof Error && error.name === "TimeoutError";
       const detail = error instanceof ReviewTimeout ? error.message : "上游请求超时";
-      return { passed: false, unavailable: true, missing: [timeout ? "交付复核超时（" + detail + "）" : "交付复核不可用或回执格式无效"] };
+      const failure = attempts.findLast(a => !a.precheck && a.outcome === "failed")?.failure;
+      return { passed: false, unavailable: true, missing: [timeout ? "交付复核超时（" + detail + "）" :
+        failure ? REVIEW_FAILURES[failure] : "交付复核不可用或回执格式无效"] };
     } finally {
       requests.close();
     }
