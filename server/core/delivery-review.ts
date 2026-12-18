@@ -456,7 +456,8 @@ export class DeliveryReview {
     const relevant = brief.phases.filter(p => p.seq > boundary);
     const entries = await Promise.all(relevant.map(async phase => {
       const stage = await this.store.session(phase.phaseSession).catch(() => undefined);
-      if (!stage || stage.phaseParent !== this.session.id || stage.taskId !== task.id ||
+      if (!stage || stage.phaseParent !== this.session.id ||
+          (stage.taskId !== task.id && (!task.chainId || stage.chainId !== task.chainId)) ||
           stage.ownerId !== this.session.ownerId || stage.employeeId !== this.session.employeeId || stage.phaseRole !== phase.role) return;
       const firstRun = stage.phaseRuns?.find(run => run.seq > boundary);
       if (boundary && !firstRun && (stage.phaseSeq || 0) <= boundary) return;
@@ -512,7 +513,15 @@ export class DeliveryReview {
     if (parts.length > MAX_REVIEW_SECTIONS || delivery.files.some(f => f.truncated && textReport(f.name) && !f.report))
       return { passed: false, basis: "answer" as const, refs: [],
         missing: ["报告超过单次复核的 " + MAX_REVIEW_SECTIONS + " 段上限，请精简重复内容后再交付。"] };
-    const cited = citedSources(proofs, evidence, parts.map(p => p.body).join("\n"));
+    const fullBodyText = parts.map(p => p.body).join("\n");
+    const cited = citedSources(proofs, evidence, fullBodyText);
+    const priorRaw = new Map<Proof, string>();
+    const priorCited = boundary > 0
+      ? [...citedSources(receipts(rows.filter(r => (r.seq || 0) <= boundary), "main", 0, priorRaw, []), evidence, fullBodyText)]
+          .slice(0, 8)
+          .map(p => ({ ref: p.ref, fromPriorEpoch: true as const, tool: p.tool, ...(p.target ? { target: p.target } : {}),
+            result: clip(priorRaw.get(p) || p.result, 1200) }))
+      : [];
     // A newly identified original observation can close a gap without rerunning a tool.
     // Redisplaying an already reviewed observation does not count as new work.
     const selected = delta ? proofs.filter(p => !previous.seen.has(p.ref) ||
@@ -665,6 +674,10 @@ export class DeliveryReview {
           receiptGuide: "m00042 对应 main#42，非相邻消息。completedFor 是已完成命令的启动或等待编号，只引用实际结果 ref。requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
         } : {}),
         receipts: observations,
+        ...(priorCited.length ? {
+          priorReceipts: priorCited,
+          priorReceiptGuide: "priorReceipts 是同一任务链上一轮已交付节点的只读历史回执（早于本轮边界），仅可用于核对纯整理/解释类追问，绝不能替代本轮新要求的数据刷新、外部操作或改码后的最新验证。",
+        } : {}),
         omitted: selected.length - samples.length,
         ...(revised && { priorGaps: previous.decision.missing,
           revisionRule: "按新正文和原始回执逐项复核。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
@@ -673,7 +686,7 @@ export class DeliveryReview {
       });
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
-      const valid = new Set([...fresh, ...priorRefs]);
+      const valid = new Set([...fresh, ...priorRefs, ...(!needsProof ? priorCited.map(p => p.ref) : [])]);
       const parsed = await requests.decide(JSON.stringify(input), index + 1,
         reply => parseDecision(reply, valid, scope, prior.instruction));
       if (prechecked.length) {

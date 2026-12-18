@@ -246,6 +246,8 @@ export type Session = {
   scene?: string;
   stageSource?: string;
   taskId?: string;
+  /** Task chain ID when this session is shared across linear follow_up epochs on the same chain. */
+  chainId?: string;
   /** Recurring Schedule Template ID when `taskId` is a per-run child task; preserved in token_usage so pruned runs stay merged. */
   scheduleTemplateId?: string;
   employeeId?: string;
@@ -1876,8 +1878,9 @@ export class Store {
       title: summary ? `[${label}] ${summary}` : `[${label}] ${source.title}`,
       stageSource: source.id,
       phaseParent: source.id,
-      promptCacheKey: promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
+      promptCacheKey: promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.chainId || source.taskId || source.id),
       ...(source.asyncCoordinator ? { asyncCoordinator: true } : {}),
+      ...(source.chainId ? { chainId: source.chainId } : {}),
       phaseRole: role,
       phaseSeq: seq,
       ...(callId ? { phaseCallId: callId } : {}),

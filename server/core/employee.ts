@@ -354,6 +354,12 @@ export type Task = Obj & TaskChainFields & {
   /** Timestamp (ms) and workSession seq boundary where the previous recurring cycle ended (both delivered and silent cycles). */
   cycleBoundaryAt?: number;
   cycleBoundarySeq?: number;
+  /** workSession seq at which this task completed, scoping per-epoch inspection on shared chain sessions. */
+  cycleEndSeq?: number;
+  /** True when this linear follow_up epoch reused its parent's workSession rather than starting a cold session. */
+  inheritedWorkSession?: boolean;
+  /** Archived coverage snapshot preserved when a subsequent epoch on the same chain session resets brief.coverage. */
+  coverageSnapshot?: import("./coverage").Coverage;
   /** Ephemeral map of high-risk Git actions recently blocked by runtime policy in this task cycle (capped to 32). */
   blockedActions?: Record<string, BlockedActionRecord>;
   /** Pending high-risk action awaiting explicit user approval (bound via task_request_approval.actionId). */
@@ -1266,9 +1272,10 @@ const assistantSeqMapForRows = (rows: readonly Readonly<Message>[]) => {
   }
   return byCallId;
 };
-const latestSubstantiveToolSeq = (rows: readonly Readonly<Message>[], strict: boolean) => {
+const latestSubstantiveToolSeq = (rows: readonly Readonly<Message>[], strict: boolean, sinceSeq = 0) => {
   let max = 0;
   for (const row of rows) {
+    if ((row.seq || 0) <= sinceSeq) continue;
     if ((strict ? isNewWork(row) : row.role === "tool" && row.name && !PLAN_META_TOOLS.has(row.name)) && (row.seq || 0) > max) {
       max = row.seq || 0;
     }
@@ -1276,13 +1283,14 @@ const latestSubstantiveToolSeq = (rows: readonly Readonly<Message>[], strict: bo
   return max;
 };
 /** Latest turn seq of a successful non-meta external-check tool call (same-batch calls resolve to their assistant seq so arming in the same turn never self-certifies). */
-const latestExternalCheckToolSeq = (rows: readonly Readonly<Message>[], strict: boolean) => {
+const latestExternalCheckToolSeq = (rows: readonly Readonly<Message>[], strict: boolean, sinceSeq = 0) => {
   const byCallId = assistantSeqMapForRows(rows);
   let max = 0;
   for (const row of rows) {
+    if ((row.seq || 0) <= sinceSeq) continue;
     if (strict ? !isNewWork(row) : row.role !== "tool" || row.error || !row.name || GATE_NON_CHECK_TOOLS.has(row.name)) continue;
     const eff = row.phaseWork?.phase.seq ?? (row.callId ? byCallId.get(row.callId) : undefined) ?? (row.seq || 0);
-    if (eff > max) max = eff;
+    if (eff > sinceSeq && eff > max) max = eff;
   }
   return max;
 };
@@ -1418,7 +1426,7 @@ function unmetRequirements(task: Task, review: Obj[] | undefined, rows: readonly
   if (!review?.length) return [];
   const guard = task.lastUnmetGuard;
   const prior = Array.isArray(task.lastUnmet) && task.lastUnmet.length && guard &&
-    guard.revision === (task.revision || 0) && latestSubstantiveToolSeq(rows, strict) <= (guard.toolSeq || 0)
+    guard.revision === (task.revision || 0) && latestSubstantiveToolSeq(rows, strict, task.cycleBoundarySeq || 0) <= (guard.toolSeq || 0)
     ? new Set(task.lastUnmet.map((step: Obj) => typeof step?.content === "string" ? step.content.trim() : ""))
     : undefined;
   return review.flatMap((item, i) => item.status === "unmet" ||
@@ -4625,7 +4633,7 @@ export class Employee {
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
                   // Count across recovery turns, resetting on new requirements, cycles and successful observations.
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
-                    latestSubstantiveToolSeq(sessionRows, true)]);
+                    latestSubstantiveToolSeq(sessionRows, true, sinceSeq)]);
                   const paused = await this.update(s => {
                     const t = this.authorize(s, caller, a)!;
                     execOpts.deliveryReview!.assertActive();
@@ -4830,7 +4838,7 @@ export class Employee {
               ? (await this.store.sharedMessages(t.workSession)).rows
               : ([] as readonly Readonly<Message>[]);
             const currentLastSeq = gateSessionRows.at(-1)?.seq || 0;
-            const currentCheckSeq = latestExternalCheckToolSeq(gateSessionRows, !!execOpts?.deliveryReview);
+            const currentCheckSeq = latestExternalCheckToolSeq(gateSessionRows, !!execOpts?.deliveryReview, t.cycleBoundarySeq || 0);
             const prevGateMap: Record<number, GateProgressEntry> =
               t.gateProgress && typeof t.gateProgress === "object" ? t.gateProgress : {};
             const usedPrevSteps = new Set<number>();
@@ -5576,7 +5584,7 @@ export class Employee {
               const accepted = unmet.length > 0 && matchesApprovedPartial(t, unmet, true);
               if (unmet.length && !unfinished.length && !phaseDescriptors.length && !accepted) {
                 t.lastUnmet = unmet;
-                t.lastUnmetGuard = { revision: t.revision || 0, toolSeq: latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview) };
+                t.lastUnmetGuard = { revision: t.revision || 0, toolSeq: latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview, t.cycleBoundarySeq || 0) };
                 return { ok: false, code: "outline_unmet", unmet, next: "大纲要求尚未完成；先按授权继续、澄清或等待。确需请求部分交付时将对应步骤标为 cancelled。" };
               }
               if (unmet.length && !accepted) {
@@ -5727,6 +5735,7 @@ export class Employee {
                 }
               }
               t.completedRevision = t.revision || 0;
+              if (sessionRows.length) t.cycleEndSeq = sessionRows.at(-1)?.seq || 0;
               t.deliverableRefs = cited.refs;
               delete t.deliverableNeeded;
               delete t.deliverableWarned;
@@ -6016,7 +6025,7 @@ export class Employee {
                   // 1. Session-gated zero-work guard (preserves direct employee.execute unit tests with no session)
                   if (t.workSession) {
                     const sessionRows = (await this.store.sharedMessages(t.workSession)).rows;
-                    if (sessionRows.some((m) => m.role === "user") && latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview) === 0) {
+                    if (sessionRows.some((m) => m.role === "user" && (m.seq || 0) > (t.cycleBoundarySeq || 0)) && latestSubstantiveToolSeq(sessionRows, !!execOpts?.deliveryReview, t.cycleBoundarySeq || 0) === 0) {
                       return {
                         ok: false,
                         code: "recurring_wait_no_external_work",
@@ -9337,29 +9346,79 @@ export class Employee {
         adminRevoked = true;
         return;
       }
+      let reusedChainSession = false;
+      let reusedBoundarySeq = 0;
       if (!session) {
         const enable = initial.useNewScheduler === true && !lostSession && !computer && !planned.schedule &&
           !planned.scheduleTemplateId && !planned.spawnedFromScheduleTemplateId && !externalCoding(cfg as Config) &&
           cfgOwnerId === initial.ownerId && await this.activeAdmin(initial.ownerId);
-        const model = requireSceneModel(cfg as Config, enable && cfg.scenes?.scheduler_main?.length ? "scheduler_main" : scene);
-        const created = await this.store.newSession({
-          title: initial.name + " · " + (planned.scheduleTemplateId && planned.runSeq ? `#${planned.runSeq} ` : "") + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
-          cwd: planned.cwd,
-          ...planned.execution,
-          scene,
-          model,
-          taskId: planned.id,
-          ...(enable ? { asyncCoordinator: true } : {}),
-          ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
-          ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
-          promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
-            planned.scheduleTemplateId || planned.chainId || planned.id),
-          employeeId: this.employeeId,
-          ownerId: planned.execution?.ownerId || initial.ownerId || undefined,
-          ...(computer ? { relayComputer: true } : {}),
-        });
-        session = created.id;
-        asyncCoordinator = !!created.asyncCoordinator;
+        if (enable && !lostSession && !computer && planned.edgeKind === "follow_up" && planned.parentId && planned.chainId &&
+            !planned.schedule && !planned.scheduleTemplateId && !planned.spawnedFromScheduleTemplateId) {
+          const parent = await this.findTask(planned.parentId);
+          if (parent && parent.status === "done" && parent.workSession) {
+            const chainPeers = await this.store.employeeTasksByChain(this.employeeId, planned.chainId);
+            const sessionBusy = [...this.busy.values()].some((b) => b.session === parent.workSession);
+            const alreadyReused = chainPeers.some((peer) => peer.id !== parent.id && peer.id !== planned.id && peer.workSession === parent.workSession && (peer.chainSeq || 0) >= (parent.chainSeq || 0));
+            if (!sessionBusy && !alreadyReused) {
+              const parentSession = await this.store.session(parent.workSession).catch(() => undefined);
+              const expectedOwner = planned.execution?.ownerId || initial.ownerId || undefined;
+              const canReuse = Boolean(
+                parentSession &&
+                !parentSession.relayComputer &&
+                parentSession.employeeId === this.employeeId &&
+                parentSession.ownerId === expectedOwner &&
+                Boolean(parentSession.localAgent) === Boolean(planned.execution?.localAgent) &&
+                parentSession.clientId === planned.execution?.clientId &&
+                parentSession.cwd === planned.cwd &&
+                (parentSession.taskGroupId || "") === (planned.group?.groupId || "") &&
+                Boolean(parentSession.asyncCoordinator) === enable,
+              );
+              if (canReuse && parentSession) {
+                const parentBrief = await loadTaskBrief(this.store, parentSession.id).catch(() => undefined);
+                if (parentBrief?.coverage && !parent.coverageSnapshot) {
+                  await this.updateTask(parent.id, (pt) => {
+                    if (!pt.coverageSnapshot) pt.coverageSnapshot = parentBrief.coverage;
+                  }, { schedule: false, notify: false }).catch(() => {});
+                }
+                if (parent.deliverableFiles?.length) {
+                  for (const file of parent.deliverableFiles) {
+                    if (file?.blobId && !file.url) await this.store.grantBlob(file.blobId, parentSession.id);
+                  }
+                }
+                reusedBoundarySeq = await this.store.lastSeq(parentSession.id);
+                parentSession.taskId = planned.id;
+                parentSession.chainId = planned.chainId;
+                await this.store.saveSession(parentSession);
+                session = parentSession.id;
+                asyncCoordinator = !!parentSession.asyncCoordinator;
+                scene = parentSession.scene || scene;
+                reusedChainSession = true;
+              }
+            }
+          }
+        }
+        if (!session) {
+          const model = requireSceneModel(cfg as Config, enable && cfg.scenes?.scheduler_main?.length ? "scheduler_main" : scene);
+          const created = await this.store.newSession({
+            title: initial.name + " · " + (planned.scheduleTemplateId && planned.runSeq ? `#${planned.runSeq} ` : "") + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
+            cwd: planned.cwd,
+            ...planned.execution,
+            scene,
+            model,
+            taskId: planned.id,
+            ...(planned.chainId ? { chainId: planned.chainId } : {}),
+            ...(enable ? { asyncCoordinator: true } : {}),
+            ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
+            ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
+            promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
+              planned.scheduleTemplateId || planned.chainId || planned.id),
+            employeeId: this.employeeId,
+            ownerId: planned.execution?.ownerId || initial.ownerId || undefined,
+            ...(computer ? { relayComputer: true } : {}),
+          });
+          session = created.id;
+          asyncCoordinator = !!created.asyncCoordinator;
+        }
         // Seed recurring child session's task_brief notes ONLY (never phases) from the template's rolling brief.
         if (!computer && planned.scheduleTemplateId) {
           const tplBrief = await loadTaskBrief(this.store, templateBriefKey(planned.scheduleTemplateId)).catch(() => undefined);
@@ -9375,13 +9434,16 @@ export class Employee {
         }
       }
       this.busy.get(planned.id)!.session = session;
-      const rowsBefore = (await this.store.sharedMessages(session)).rows, continuing = rowsBefore.some((message) => message.role === "user");
+      const rowsBefore = (await this.store.sharedMessages(session)).rows;
+      const boundaryBefore = reusedChainSession ? reusedBoundarySeq : (planned.cycleBoundarySeq || 0);
+      const epochRowsBefore = boundaryBefore > 0 ? rowsBefore.filter((message) => (message.seq || 0) > boundaryBefore) : rowsBefore;
+      const continuing = epochRowsBefore.some((message) => message.role === "user");
       const previous = {
-        artifactVersions: rowsBefore.findLast(m => m.taskInput?.artifactVersions)?.taskInput?.artifactVersions,
-        answer: rowsBefore.findLast((message) => message.taskInput?.answer !== undefined)?.taskInput?.answer,
-        handoff: rowsBefore.findLast((message) => message.taskInput?.handoff !== undefined)?.taskInput?.handoff,
-        handoffRevision: rowsBefore.findLast((message) => message.taskInput?.handoffRevision !== undefined)?.taskInput?.handoffRevision,
-        quoteSeq: rowsBefore.findLast((message) => message.taskInput?.quoteSeq !== undefined)?.taskInput?.quoteSeq,
+        artifactVersions: epochRowsBefore.findLast(m => m.taskInput?.artifactVersions)?.taskInput?.artifactVersions,
+        answer: epochRowsBefore.findLast((message) => message.taskInput?.answer !== undefined)?.taskInput?.answer,
+        handoff: epochRowsBefore.findLast((message) => message.taskInput?.handoff !== undefined)?.taskInput?.handoff,
+        handoffRevision: epochRowsBefore.findLast((message) => message.taskInput?.handoffRevision !== undefined)?.taskInput?.handoffRevision,
+        quoteSeq: epochRowsBefore.findLast((message) => message.taskInput?.quoteSeq !== undefined)?.taskInput?.quoteSeq,
       };
       // C3.3: merge run startup + recalledMemoryIds/memory-prune into ONE targeted transaction (no full tasks/runs load).
       const startup = await this.store.transaction(async () => {
@@ -9396,7 +9458,14 @@ export class Employee {
         if (lostSession) current.previousSessions = [...(current.previousSessions || []), lostSession].slice(-3);
         for (const note of notes) current.checkpoint = (current.checkpoint || "") + "\n" + note;
         if (computer) current.computerSession = session;
-        else current.workSession = session;
+        else {
+          current.workSession = session;
+          if (reusedChainSession) {
+            current.cycleBoundarySeq = reusedBoundarySeq;
+            current.cycleBoundaryAt = now;
+            current.inheritedWorkSession = true;
+          }
+        }
         const hadPendingSupplement = Boolean(current.supplementPending);
         const resumedFromWorkspaceLock = Boolean(current.resumedFromWorkspaceLock);
         if (current.resumedFromWorkspaceLock) delete current.resumedFromWorkspaceLock;
@@ -9544,12 +9613,14 @@ export class Employee {
         ? `[热心市民任务 ${task.id} · 复查] 沿用原会话，不重放已提交的操作。恢复点：${task.checkpoint || "见原会话"}`
         : continuing
         ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n原始任务：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
+        : reusedChainSession
+        ? `[热心市民任务 ${task.id} · 同链续接 #${task.chainSeq || 2}]\n沿用同一任务链会话历史，无需重复前置交付摘要；本轮新要求与修改须提供本轮有效执行/验证回执（纯整理历史结论可引用原消息编号）。\n本轮要求：${task.text}${scheduleNote}\n计划/恢复点：${snapshot}`
         : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}`;
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       const reviewSources = new Map<string, Task>();
       let chainNodes: Task[] = [];
-      if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {
+      if (!continuing && !computer && !reusedChainSession && (task.chainId || task.parentId || task.retryOf)) {
         if (task.chainId) chainNodes = sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId));
         const base = task.parentId ? (chainNodes.find((item) => item.id === task.parentId) ?? await this.findTask(task.parentId)) : undefined;
         const abandoned = task.retryOf ? (chainNodes.find((item) => item.id === task.retryOf) ?? await this.findTask(task.retryOf)) : undefined;

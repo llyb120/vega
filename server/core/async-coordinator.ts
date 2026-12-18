@@ -104,19 +104,25 @@ export class AsyncCoordinator {
       [...this.staged.values()].some(j => j.work.id === id);
   }
 
-  async restore(store: Store) {
+  async restore(store: Store, sinceSeq = 0) {
     const pending = new Map<string, Work>();
     const unanswered = new Map<string, Consultation>();
     for (const row of (await store.sharedMessages(this.session.id)).rows) {
-      if (row.consultation) {
+      const inCurrentEpoch = (row.seq || 0) > sinceSeq;
+      if (row.consultation && inCurrentEpoch) {
         if (row.role === "tool") unanswered.set(row.consultation.id, row.consultation);
         else unanswered.delete(row.consultation.id);
       }
       const w = row.phaseWork;
       if (!w) continue;
-      this.bindings.set(w.id, w);
-      if (row.role === "tool") pending.set(w.id, w);
-      else pending.delete(w.id);
+      if (inCurrentEpoch) {
+        this.bindings.set(w.id, w);
+        if (row.role === "tool") pending.set(w.id, w);
+        else pending.delete(w.id);
+      } else if (w.stage) {
+        // Carry forward completed specialist bindings across linear chain epochs without leaking prior-epoch pending/question states.
+        this.bindings.set(w.id, { ...w, questionId: undefined });
+      }
     }
     for (const ref of unanswered.values())
       this.advice.push({ ref, text: "上次咨询已中断，尚无确认结果，按需再次咨询。" });

@@ -153,7 +153,8 @@ export class EarlyReview {
     if (!task || signal.aborted) return;
     const key = scope(task), main = id === this.root.id;
     const session = main ? this.root : await this.store.session(id);
-    if (!main && (session.phaseParent !== this.root.id || session.taskId !== task.id ||
+    if (!main && (session.phaseParent !== this.root.id ||
+        (session.taskId !== task.id && (!task.chainId || session.chainId !== task.chainId)) ||
         session.ownerId !== this.root.ownerId || session.employeeId !== this.root.employeeId || !session.phaseRole)) return;
     const boundary = task.cycleBoundarySeq || 0;
     const first = session.phaseRuns?.find(run => run.seq > boundary);

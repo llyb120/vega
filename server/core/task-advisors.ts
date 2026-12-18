@@ -40,7 +40,7 @@ export class TaskAdvisors {
       try {
         const model = await this.backend.resolve(cfg, selection);
         const key = "adv-" + createHash("sha256").update(JSON.stringify([
-          this.root.ownerId, this.root.employeeId, this.root.id, this.root.taskId, model.providerScope,
+          this.root.ownerId, this.root.employeeId, this.root.id, this.root.chainId || this.root.taskId, model.providerScope,
           model.providerUserId, model.provider, model.api, model.baseURL, model.localAuth, model.id,
         ])).digest("hex").slice(0, 40);
         const lock = this.locks.get(key) ?? new AbortableSlotQueue(1);

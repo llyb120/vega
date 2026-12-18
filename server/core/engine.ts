@@ -2704,7 +2704,8 @@ export class Engine {
           calls => this.resolveMaxBrowserConcurrent(session!, slots, calls),
           (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
-        await coordinator.restore(this.store);
+        const activeTask = await this.store.employeeTask(session.taskId).catch(() => undefined);
+        await coordinator.restore(this.store, activeTask?.task?.cycleBoundarySeq || 0);
         const ask: ReviewRequest = async (input, signal, retry, progress, precheck) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
@@ -4752,7 +4753,9 @@ export class Engine {
           ? resolvePhaseBrowser(resumeEndpoint, existing)
           : { localBrowser: existing.localBrowser, browserClientId: existing.browserClientId };
         if (session.asyncCoordinator) {
-          assert(existing.asyncCoordinator && existing.ownerId === session.ownerId && existing.taskId === session.taskId &&
+          const sameChain = Boolean(session.chainId && existing.chainId && existing.chainId === session.chainId);
+          assert(existing.asyncCoordinator && existing.ownerId === session.ownerId &&
+            (existing.taskId === session.taskId || sameChain) &&
             existing.employeeId === session.employeeId && existing.cwd === resumeEndpoint.cwd &&
             !!existing.localAgent === (resumeEndpoint.side === "client") && existing.clientId === resumeEndpoint.clientId &&
             existing.browserClientId === browserBinding.browserClientId, "原专家的归属、目录或设备已变化，请重新委派");
