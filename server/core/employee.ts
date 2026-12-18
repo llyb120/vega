@@ -264,6 +264,7 @@ export type Task = Obj & TaskChainFields & {
   status: string;
   createdAt: number;
   profile: string;
+  memoryFeedback?: { id: string; version: number }[];
   cwd: string;
   /** Cloud task-chain workspace id (root task id). Inherited across follow_up/retry/fork/subtask; undefined for legacy/local/custom tasks. */
   workspaceId?: string;
@@ -1647,7 +1648,6 @@ import {
   proposeMemory,
   resolveMemory,
   pinMemory,
-  forgetMemory as removeMemory,
   searchMemories,
   recallMemories,
   formatMemoriesForPrompt,
@@ -1657,6 +1657,8 @@ import {
   computeMemoryRulesFingerprint,
   taintMemoriesByTask,
   corroborateRecalledMemories,
+  memoryRecallMode,
+  isUserVerifiedMemory,
   penalizeRecalledMemories,
   ACTIVE_MEMORY_CAP,
   type MemoryRecord,
@@ -1667,6 +1669,18 @@ import {
   type ProposeInput,
   type ResolveInput,
 } from "./memory";
+
+/** Use the same task intent for the prompt and the audit trail. A wakeup's host
+ * instructions, old plans, model checkpoints and tool output are not user intent. */
+export function taskMemories(memories: MemoryRecord[], task: Task, scene: string, fallbackCwd?: string, now = Date.now()) {
+  if (task.group && !task.group.byOwner) return [];
+  const computer = scene === "computer" || scene === "ui_polish";
+  const query = [task.text, task.lastSupplement, computer && task.handoff].filter(Boolean).join("\n");
+  // The lightweight coordinator also owns the coding phase. Use its write-time scene.
+  return recallMemories(memories, query, {
+    scene: computer ? "computer" : "coding", scope: task.cwd || fallbackCwd || "global", now,
+  });
+}
 
 // Keep pending writes out of recall, the memory auditor and task list responses.
 // A new cycle or change in requirements invalidates the entire batch.
@@ -4465,6 +4479,8 @@ export class Employee {
         : undefined);
     const effectiveOrigin: MemoryOrigin = caller ? "model_task" : (rawOrigin ?? "ui");
     const byUser = effectiveOrigin === "ui";
+    if (!caller && MEMORY_ACTIONS.has(action) && (execOpts?.groupId || execOpts?.group))
+      assert(false, "请在私聊中管理个人记忆");
     const auditSource: ScheduleAuditSource =
       execOpts?.auditSource ?? (caller ? "model_task" : effectiveOrigin === "model_chat" ? "model_chat" : "ui_control");
     if (action === "memory_audit") {
@@ -5127,6 +5143,8 @@ export class Employee {
                 if (!includeSilent && item.scheduleTemplateId && ended(item.status)) return false;
                 return true;
               });
+              const memoryQuery = String(a.query || a.text || "").trim();
+              const memoryPool = scopeGroupId ? [] : s.memories as MemoryRecord[];
               const scopedTaskIds = scopeGroupId
                 ? new Set(s.tasks.filter((item) => item.group?.groupId === scopeGroupId).map((item) => item.id))
                 : undefined;
@@ -5141,11 +5159,14 @@ export class Employee {
                 recentRuns: s.runs
                   .filter((r) => (!caller || r.taskId === caller) && (!scopedTaskIds || scopedTaskIds.has(r.taskId)))
                   .slice(-10),
-                memories: searchMemories(s.memories as MemoryRecord[], String(a.query || a.text || ""), { status: "all", limit: 30 }),
-                pendingMemories: searchMemories(s.memories as MemoryRecord[], "", { status: "pending", limit: 30 }),
-                memoryCount: (s.memories as MemoryRecord[]).filter((m) => m.status === "active").length,
-                memoryPendingCount: (s.memories as MemoryRecord[]).filter((m) => m.status === "draft" || m.status === "conflict").length,
-                memoryAutoCleanedCount: (s.memories as MemoryRecord[]).filter((m) => m.status === "archived" && m.audit?.autoCleaned).length,
+                // A status check must not insert a second, unfiltered memory library into the conversation.
+                memories: byUser ? searchMemories(memoryPool, memoryQuery, { status: "all", limit: 30 })
+                  : memoryQuery ? searchMemories(memoryPool, memoryQuery, { status: "active", limit: 4, scope: t && (t.cwd || s.cwd || "global") }).map(m =>
+                    ({ id: m.id, claim: m.claim, scene: m.scene, scope: m.scope, recall: memoryRecallMode(m, now) })) : [],
+                pendingMemories: byUser ? searchMemories(memoryPool, "", { status: "pending", limit: 30 }) : [],
+                memoryCount: memoryPool.filter(m => m.status === "active").length,
+                memoryPendingCount: memoryPool.filter(m => m.status === "draft" || m.status === "conflict").length,
+                memoryAutoCleanedCount: memoryPool.filter(m => m.status === "archived" && m.audit?.autoCleaned).length,
                 scenes: ["lightweight", "coding", "computer"],
               };
             }
@@ -5758,15 +5779,21 @@ export class Employee {
                   if (input.id && memories.find(m => m.id === input.id)?.claim !== priorClaim) continue;
                   // Apply all existing pinned, taint, conflict and principles checks at commit time.
                   const result = proposeMemory(memories, { ...input, hasWorkPrinciples: hasWorkPrinciplesComplete }, now);
-                  if (result.ok) scheduleAudit = true;
+                  if (result.ok) {
+                    // approvedMemories requires independent, receipt-backed approval from every reviewer.
+                    const m = result.memory;
+                    if (!isUserVerifiedMemory(m) && m.status !== "conflict" && !m.links.conflictsWith?.length && !m.provenance?.tainted?.length)
+                      m.provenance = { ...m.provenance, validatedAt: now };
+                    scheduleAudit = true;
+                  }
                 }
               }
-              if (!isGuestTask) {
+              if (!isGuestTask && deliveryQuality === "full" && !t.hadRecovery && !hadOutlineRewrite && !hadApprovedPartial) {
                 const candidates = extractMemoryCandidates({
                   summary: t.summary,
                   result: evidence,
                   taskText: t.text,
-                  cwd: t.cwd || s.cwd,
+                  cwd: botWorkspaceFromChain(t.cwd) || t.cwd || s.cwd,
                   scene: t.side === "computer" || t.profile === "computer" ? "computer" : "coding",
                 });
                 for (const candidate of candidates) {
@@ -5784,7 +5811,7 @@ export class Employee {
                     },
                     now,
                   );
-                  if (!proposed.ok) continue;
+                  if (!proposed.ok || proposed.action === "merged") continue;
                   if (
                     proposed.memory.audit?.verdict === "pending" ||
                     proposed.action === "created" ||
@@ -6170,10 +6197,11 @@ export class Employee {
               };
             }
             case "memory_search": {
-              const status = a.status || (a.pending ? "pending" : "all");
+              const status = a.status || (a.pending ? "pending" : byUser ? "all" : "active");
               const rows = searchMemories(s.memories as MemoryRecord[], content || String(a.query || ""), {
                 status,
-                scene: a.memoryScene || a.scene,
+                scene: a.memoryScene || a.scene || (t ? (t.side === "computer" || t.profile === "computer" ? "computer" : "coding") : undefined),
+                scope: t && (t.cwd || s.cwd || "global"),
                 limit: Math.min(50, Number(a.limit) || 12),
                 now,
               });
@@ -6190,8 +6218,10 @@ export class Employee {
                   usefulness: m.usefulness,
                   pinned: !!m.pinned,
                   lastUsedAt: m.lastUsedAt,
+                  recall: memoryRecallMode(m, now),
+                  verifiedByOwner: isUserVerifiedMemory(m),
                 })),
-                tip: "仅注入相关短列表；写入请用 memory_propose，冲突/草稿用 memory_manage。",
+                tip: "search 仅供查证，off 不适用。请核实当前项目和现场，旧记录不提供授权。",
               };
             }
             case "memory_propose":
@@ -6210,13 +6240,23 @@ export class Employee {
                 }
               }
               const effPrinciples = principlesText(s.instruction);
+              const prior = a.id ? (s.memories as MemoryRecord[]).find(m => m.id === a.id) : undefined;
+              // A private, verbatim "remember X" can confirm X, never an expanded
+              // paraphrase, a quoted message or a change to another user's record.
+              const request = !prior && effectiveOrigin === "model_chat" && s.chatSession && execOpts?.sessionId === s.chatSession &&
+                !execOpts.groupId && s.ownerId && execOpts.actorId === s.ownerId
+                ? await this.store.lastMessage(s.chatSession, "user") : undefined;
+              const verbatim = request && (!request.actorId || request.actorId === s.ownerId) &&
+                !request.group && !request.runtime && !request.quote && !request.backgroundReceipt && !request.phaseWork && !request.consultation &&
+                request.text?.trim().match(/^(?:请|帮我|请帮我)?(?:记住|记下|记得(?=以后)|remember\b)[：:，,\s]*(.+)$/i)?.[1]?.trim();
+              const ownerClaim = verbatim && (verbatim === claim || verbatim === claim + "。");
               const input: ProposeInput = {
                 claim,
-                kind: a.memoryKind || a.kind,
+                kind: a.memoryKind || a.kind || prior?.kind,
                 evidence: a.evidence,
-                scope: a.scope || (t?.cwd ? (botWorkspaceFromChain(t.cwd) || t.cwd) : "global"),
+                scope: a.scope || prior?.scope || (t?.cwd ? (botWorkspaceFromChain(t.cwd) || t.cwd) : "global"),
                 tags: a.tags,
-                scene: a.memoryScene || a.scene || (t ? (t.side === "computer" || t.profile === "computer" ? "computer" : "coding") : "chat"),
+                scene: a.memoryScene || a.scene || prior?.scene || (t ? (t.side === "computer" || t.profile === "computer" ? "computer" : "coding") : byUser || ownerClaim ? "any" : "chat"),
                 id: a.id,
                 pinned: byUser ? a.pinned : undefined,
                 ttl: a.ttl,
@@ -6228,6 +6268,7 @@ export class Employee {
                   ...(execOpts?.sessionId ? { sessionId: execOpts.sessionId } : t?.workSession ? { sessionId: t.workSession } : {}),
                   ...(execOpts?.actorId ? { actorId: execOpts.actorId } : {}),
                   byOwner: t ? (!t.group || Boolean(t.group.byOwner)) : true,
+                  ...(ownerClaim ? { verifiedBy: "user" as const } : {}),
                   ...(liveTaints.length ? { tainted: liveTaints } : {}),
                 },
               };
@@ -6261,11 +6302,19 @@ export class Employee {
                 action: result.action,
                 claim: result.memory.claim,
                 kind: result.memory.kind,
+                recall: memoryRecallMode(result.memory, now),
                 ...(result.note ? { note: result.note } : {}),
               };
             }
             case "memory_resolve": {
               assert(typeof a.resolveAction === "string" && a.resolveAction, "memory_resolve requires resolveAction");
+              if (t && a.resolveAction === "feedback" && (a.signal === "helpful" || a.signal === "success")) {
+                const m = (s.memories as MemoryRecord[]).find(row => row.id === a.id);
+                assert(m && m.status === "active" && m.provenance?.taskId !== t.id, "只能反馈以往任务留下的活跃记忆");
+                // Commit positive feedback only on clean completion and only for the version actually used.
+                t.memoryFeedback = [...(t.memoryFeedback || []).filter(f => f.id !== m.id), { id: m.id, version: m.updatedAt }].slice(-12);
+                return { ok: true, id: m.id, pending: true };
+              }
               const resolved = resolveMemory(s.memories as MemoryRecord[], {
                 action: a.resolveAction as ResolveInput["action"],
                 id: a.id,
@@ -6284,7 +6333,7 @@ export class Employee {
             }
             case "memory_forget":
             case "forget": {
-              removeMemory(s.memories as MemoryRecord[], a.id);
+              resolveMemory(s.memories as MemoryRecord[], { action: "drop", id: a.id, byUser }, now);
               return { ok: true };
             }
             default:
@@ -9475,13 +9524,7 @@ export class Employee {
         const taskInput = { artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
         // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
         const deltaSupplement = previous.answer !== undefined && taskInput.answer.startsWith(previous.answer) ? taskInput.answer.slice(previous.answer.length).trim() : taskInput.answer;
-        const memoryScene: MemoryScene = computer ? "computer" : scene === "coding" ? "coding" : "any";
-        const memoryQuery = [current.text, current.progress?.at(-1)?.text, current.checkpoint, deltaSupplement, continuing ? "续做" : ""].filter(Boolean).join("\n");
-        const recalledMemories = recallMemories(prof.memories as MemoryRecord[], memoryQuery, {
-          scene: memoryScene,
-          scope: (current.cwd ? botWorkspaceFromChain(current.cwd) || current.cwd : undefined) || prof.cwd || "global",
-          touchUsed: false,
-        });
+        const recalledMemories = taskMemories(prof.memories as MemoryRecord[], current, scene, prof.cwd, now);
         const pruned = pruneMemories(prof.memories as MemoryRecord[], now);
         if (pruned.changed) {
           prof.memories = pruned.memories;
@@ -9897,6 +9940,7 @@ export class Employee {
                         t.recalledMemoryIds || [],
                         "failure",
                         failAt,
+                        failText,
                       );
                       const tainted = taintMemoriesByTask(s.memories as MemoryRecord[], t.id, ["task_failed"], failAt);
                       if (penalized.changed || tainted.changed) {
@@ -10046,8 +10090,9 @@ export class Employee {
                       t.deliveryQuality !== "partial" &&
                       !t.outlineReview?.length &&
                       !(t.gitAudit?.unapprovedHighRisk?.length);
-                    if (cleanOwnerDone && Array.isArray(t.recalledMemoryIds) && t.recalledMemoryIds.length) {
-                      corroborateRecalledMemories(s.memories as MemoryRecord[], t.recalledMemoryIds, t.id, t.finishedAt, {
+                    if (cleanOwnerDone && t.memoryFeedback?.length) {
+                      const used = t.memoryFeedback.filter(f => s.memories.some(m => m.id === f.id && m.updatedAt === f.version));
+                      corroborateRecalledMemories(s.memories as MemoryRecord[], used.map(f => f.id), t.id, t.finishedAt, {
                         silent: Boolean(t.silent),
                         corroborationKey: t.scheduleTemplateId || t.id,
                       });
@@ -10069,6 +10114,7 @@ export class Employee {
                         t.recalledMemoryIds || [],
                         "failure",
                         t.finishedAt,
+                        failText,
                       );
                       const tainted = taintMemoriesByTask(s.memories as MemoryRecord[], t.id, ["task_failed"], t.finishedAt);
                       if (penalized.changed || tainted.changed) {
@@ -10077,6 +10123,7 @@ export class Employee {
                     }
                   }
                 }
+                if (terminalNow) delete t.memoryFeedback;
                 const templateSync = t.scheduleTemplateId ? this.syncTemplateFromChild(s, t, Date.now()) : { pruneSessions: [] as string[], triggerCatchup: false };
                 // Register suspension BEFORE deleting busy in the same afterCommit so tick() zombie self-heal has zero race window.
                 this.store.afterCommit(() => {

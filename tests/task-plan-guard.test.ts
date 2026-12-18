@@ -1390,7 +1390,7 @@ test("记忆写入强制可信 origin/byUser、原则变更与手动审计触发
   } finally { employee.close(); await store.close(); }
 });
 
-test("run() 终态生命周期：干净归属任务佐证召回记忆，异常恢复任务不佐证，非网络失败惩罚召回记忆并污染产出记忆", async () => {
+test("run() 终态生命周期：完整任务只佐证明确反馈的记忆，异常恢复和无关失败不影响旁观记忆", async () => {
   const { store, employee, runtime, id: seedId } = await fixture();
   const scheduled: string[] = [];
   employee.setMemoryAuditor({
@@ -1413,6 +1413,7 @@ test("run() 终态生命周期：干净归属任务佐证召回记忆，异常�
           scope: "global",
           scene: "any",
           tags: ["网关", "测试环境"],
+          provenance: { validatedAt: now - 500 },
           confidence: 0.7,
           usefulness: 0.55,
           strength: 5,
@@ -1446,10 +1447,19 @@ test("run() 终态生命周期：干净归属任务佐证召回记忆，异常�
       }
     };
 
-    // 1. Clean owner task done -> corroborates recalled memory.
+    const passive = await employee.execute("", { action: "add", kind: "todo", text: "核验测试环境网关地址 gw.internal.test 配置" });
+    await runTask(passive.value.id, async () => {
+      await employee.execute(passive.value.id, { action: "complete", text: "核验通过", summary: "配置正常", deliverableRef: [] });
+    });
+    const afterPassive = await employee.state();
+    assert(employee.task(afterPassive, passive.value.id).recalledMemoryIds.includes("mem-recalled-1"));
+    assert.equal(afterPassive.memories.find(m => m.id === "mem-recalled-1")!.stats, undefined);
+
+    // Only explicit per-record feedback may earn corroboration on clean delivery.
     const clean = await employee.execute("", { action: "add", kind: "todo", text: "核验测试环境网关地址 gw.internal.test 配置" });
     const cleanId = clean.value.id as string;
     await runTask(cleanId, async () => {
+      await employee.execute(cleanId, { action: "memory_resolve", resolveAction: "feedback", signal: "helpful", id: "mem-recalled-1" });
       await employee.execute(cleanId, { action: "complete", text: "核验通过", summary: "配置正常", deliverableRef: [] });
     });
     let mem = (await employee.state()).memories.find((m: any) => m.id === "mem-recalled-1") as unknown as MemoryRecord;
@@ -1461,6 +1471,7 @@ test("run() 终态生命周期：干净归属任务佐证召回记忆，异常�
     const recId = rec.value.id as string;
     await employee.update((s) => { employee.task(s, recId).hadRecovery = true; });
     await runTask(recId, async () => {
+      await employee.execute(recId, { action: "memory_resolve", resolveAction: "feedback", signal: "helpful", id: "mem-recalled-1" });
       await employee.execute(recId, {
         action: "progress",
         text: "核验完成",
@@ -1473,7 +1484,7 @@ test("run() 终态生命周期：干净归属任务佐证召回记忆，异常�
     mem = recState.memories.find((m: any) => m.id === "mem-recalled-1") as unknown as MemoryRecord;
     assert(!mem.stats?.corroboratedTaskIds?.includes(recId), "recovered task must not corroborate");
 
-    // 3. Non-transport failure -> penalizes recalled memory & taints task-produced memory with task_failed.
+    // 3. An unrelated failure still taints this task’s own writes.
     const fail = await employee.execute("", { action: "add", kind: "todo", text: "排查测试环境网关地址 gw.internal.test 逻辑故障" });
     const failId = fail.value.id as string;
     await employee.update((s) => {
@@ -1506,7 +1517,7 @@ test("run() 终态生命周期：干净归属任务佐证召回记忆，异常�
     const finalState = await employee.state();
     assert.equal(employee.task(finalState, failId).status, "waiting");
     const penalized = (finalState.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-recalled-1")!;
-    assert.equal(penalized.stats?.failureCount, 1);
+    assert.equal(penalized.stats?.failureCount, 0);
     const tainted = (finalState.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-from-fail")!;
     assert(tainted.provenance?.tainted?.includes("task_failed"));
     assert(scheduled.includes(employee.employeeId));

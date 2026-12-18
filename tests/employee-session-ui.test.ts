@@ -24,12 +24,23 @@ function mount(api: any) {
   const props = { api, sessionId: "fixture", revision: 0, debug: false };
   let dispose = () => {};
   const state = vm.runInNewContext(source.slice(source.indexOf("const props ="), source.indexOf("</script>")) +
-    "\n({ refresh, loadOlder, onScroll, messages, transcript, record, hasMore, loadingOlder, running, busy, error, archiveBase })", {
+    "\n({ refresh, loadOlder, onScroll, messages, transcript, record, hasMore, loadingOlder, running, busy, error, archiveBase, reviewTiming })", {
     ref, computed, nextTick, liveRead, CHAT_PAGE_SIZE, mergeMessages, filesArchiveBase, encodeURIComponent,
     defineProps: () => props, defineEmits: () => () => {}, watch: () => {}, onBeforeUnmount: (fn: any) => { dispose = fn; },
   });
   return { ...state, props, dispose: () => dispose() };
 }
+
+test("review timing distinguishes a transport reply, an actual check, stale results and a backup switch", () => {
+  const { reviewTiming, dispose } = mount(async () => ({}));
+  const row = { section: 1, precheck: true, outcome: "received", inputChars: 30, elapsedMs: 1000 };
+  assert.doesNotMatch(reviewTiming(row), /已核实/);
+  assert.match(reviewTiming({ ...row, precheckResult: "checked", verifiedReceipts: 2 }), /核实回执 2 条/);
+  assert.match(reviewTiming({ ...row, precheckResult: "gaps" }), /发现缺口/);
+  assert.match(reviewTiming({ ...row, precheckResult: "superseded" }), /结果已过期/);
+  assert.match(reviewTiming({ ...row, precheck: false, outcome: "handoff" }), /备用模型/);
+  dispose();
+});
 const rows = (count: number) => Array.from({ length: count }, (_, i) => ({ seq: i + 1, role: ["user", "assistant", "tool"][i % 3], text: `message ${i + 1}` }));
 function server(messages: any[]) {
   const paths: string[] = [];

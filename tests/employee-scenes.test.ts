@@ -2019,7 +2019,7 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert.equal(requests.length, 3);
     assert.equal(main, 5);
     const stored = (await employee.state()).memories;
-    assert(stored.some(m => m.claim === claim && m.status === "active"));
+    assert(stored.some(m => m.claim === claim && m.status === "active" && m.provenance?.validatedAt));
     assert(!stored.some(m => m.claim === wrong));
   } finally { await engine.close(); await store.close(); }
 });

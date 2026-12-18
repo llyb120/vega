@@ -258,3 +258,87 @@ test("a new page batch need not invalidate an earlier immutable pair in flight",
   await tick(0);
   assert.equal(early.progress.checkedReceipts, 0);
 });
+
+test("a helper write keeps remote receipts through a host resume, never local checks or a final verdict", async t => {
+  const { task, store, root, parent, early, phase, tick, review } = await fixture(t);
+  const child = await phase();
+  for (const url of ["https://example.test/ver", "http://localhost:3000/ver"]) {
+    await store.append(child.id, { role: "tool", name: "browser_view",
+      text: JSON.stringify({ tab: "x", url, text: "version 5" }) });
+  }
+  early.phase(child.id, "version 5");
+  await tick();
+  assert.equal(early.progress.checkedReceipts, 3);
+  early.observe(root, [{ name: "write", id: "e", arguments: { path: ".tmp/check.py" } }], [{ value: "ok" }]);
+  assert.equal(early.progress.checkedReceipts, 1);
+  assert.equal(early.progress.invalidatedReceipts, 2);
+  const attempts: ReviewAttempt[] = [];
+  await review.check(task, [], delivery, attempts);
+  assert.equal(attempts[0].precheckResult, "checked");
+  assert.equal(attempts[0].verifiedReceipts, 3);
+  assert.equal(attempts[1].reusedReceipts, 1);
+  await early.close();
+  task.answer = "上次正文已保存，请重提交付";
+  const finals: any[] = [];
+  const ask: ReviewRequest = async raw => { finals.push(JSON.parse(raw)); return gap; };
+  const restore = async () => {
+    const fresh = new EarlyReview(store, root, parent.signal, ask, new Redactor());
+    await fresh.restore();
+    return fresh;
+  };
+  const restored = await restore();
+  assert.equal(restored.progress.restoredReceipts, 1);
+  const resumed = new DeliveryReview(store, root, parent.signal, ask, new Redactor(), restored);
+  assert.equal((await resumed.check(task, [], delivery)).passed, false);
+  assert.deepEqual(finals[0].prechecked, [child.id + "#2"]);
+  await restored.close();
+
+  const rows: Message[] = [{ role: "tool", name: "task_complete", seq: 20, error: true,
+    text: JSON.stringify({ code: "delivery_evidence_missing", missing: ["核实单位"] }) }];
+  const retry = await restore();
+  assert.equal(retry.priorGaps(task, [{ ...rows[0], text: rows[0].text!.replace("单位", "地址") }]), undefined);
+  await new DeliveryReview(store, root, parent.signal, ask, new Redactor(), retry)
+    .check(task, rows, { ...delivery, body: "补充单位" });
+  assert.deepEqual(finals[1].priorGaps, ["核实单位"]);
+  await retry.close();
+  task.revision = 1;
+  const amended = await restore();
+  assert.equal(amended.progress.restoredReceipts, 0);
+  assert.equal(amended.priorGaps(task, rows), undefined);
+  await amended.close();
+  task.revision = 0;
+  await store.clearSessionHistory(root.id);
+  const empty = await restore();
+  assert.equal(empty.progress.restoredReceipts, 0);
+  assert.equal(empty.priorGaps(task, rows), undefined);
+  await empty.close();
+});
+
+test("an edit racing a batch cannot restore a stale read and changed raw observations miss", async t => {
+  const { task, store, root, parent, early, phase, tick, respond } = await fixture(t);
+  const child = await phase();
+  const page = { tab: "a", url: "https://example.test/page", text: "a".repeat(320) + "v1" + "b".repeat(320) };
+  await store.append(child.id, { role: "tool", name: "browser_view", text: JSON.stringify(page) });
+  let finish!: () => void;
+  respond(async input => new Promise(resolve => { finish = () => resolve(accept(input)); }));
+  early.phase(child.id, "check");
+  await tick();
+  early.observe(root, [{ name: "edit", id: "e", arguments: {} }], [{ value: "ok" }]);
+  finish();
+  await tick(0);
+  assert.equal(early.progress.checkedReceipts, 1);
+  const inputs: any[] = [];
+  const review = new DeliveryReview(store, root, parent.signal, async raw => {
+    inputs.push(JSON.parse(raw)); return accept(inputs.at(-1));
+  }, new Redactor(), early);
+  await review.check(task, [], delivery);
+  assert.deepEqual(inputs[0].prechecked, [child.id + "#2"]);
+  const messages = store.sharedMessages.bind(store);
+  store.sharedMessages = async id => {
+    const data = await messages(id);
+    return id !== child.id ? data : { ...data, rows: data.rows.map(m => ({ ...m, text: m.text?.replace("v1", "v2") })) };
+  };
+  await review.check(task, [], delivery);
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[1].prechecked, undefined);
+});

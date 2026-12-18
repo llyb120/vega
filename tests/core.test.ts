@@ -301,7 +301,7 @@ test("memory relevance floor, migration and feedback-driven usefulness", () => {
   assert(result.some((m: any) => m.id === "perm"), "standing preferences are injected regardless of relevance");
   assert(!result.some((m: any) => m.id === "lunch"), "unrelated ordinary facts stay behind the relevance floor");
   assert.equal(state.memories.find((m: any) => m.id === "code").claim, "长期项目使用TS");
-  assert(state.memories.find((m: any) => m.id === "code").usefulness > 0.3);
+  assert.equal(state.memories.find((m: any) => m.id === "code").usefulness, 0.3, "retrieval alone is not feedback");
   assert.equal(retention(state.memories.find((m: any) => m.id === "perm"), now), 1);
 });
 test("experience routes dedup wording, share only identical prefixes and fail closed on scope", async () => {

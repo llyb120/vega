@@ -157,6 +157,16 @@ test("searchTasks excludes silent recurring child runs by default, exposes sched
   assert.equal(bySeq[0].id, "run-2");
 });
 
+test("Global command palette completes task search from the server for every own bot", () => {
+  const palette = readFileSync("web/src/GlobalCommandPalette.vue", "utf8");
+  assert(palette.includes("searchTasksRemote: Function"), "palette should accept a remote task search prop");
+  assert(palette.includes("remoteController?.abort()"), "palette should cancel stale remote searches");
+  assert(palette.includes('task:${hit?.employeeId || ""}:${hit?.id || ""}'), "remote hits are keyed per bot so same-id tasks stay apart");
+  const app = readFileSync("web/src/App.vue", "utf8");
+  assert(app.includes(':search-tasks-remote="searchPaletteTasks"'), "App should pass the remote task search into the palette");
+  assert(app.includes("/tasks/search?"), "App should reuse the per-bot task search endpoint instead of a new API");
+});
+
 test("GroupWork and WorkPanel share a unified wide width without detail-switch flicker and wire TaskSearchModal", () => {
   for (const file of ["web/src/GroupWork.vue", "web/src/WorkPanel.vue"]) {
     const src = readFileSync(file, "utf8");
