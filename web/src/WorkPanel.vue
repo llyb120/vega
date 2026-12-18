@@ -1,4 +1,5 @@
 <script setup vapor>
+import { conversationGroups } from "./conversation.js";
 import { liveRead } from "./live-read.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
@@ -24,7 +25,7 @@ import { taskDisplayTitle } from "./conversation.js";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
 import { defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
 const PANEL_ENDED_LIMIT = 20;
-const props = defineProps({
+const props = defineProps({ continuous: Boolean,
   attention: { type: Array, default: () => [] },
   running: { type: Array, default: () => [] },
   waiting: { type: Array, default: () => [] },
@@ -104,6 +105,10 @@ function toggleChain(chainId, current) {
   next.set(chainId, !current);
   toggledChains.value = next;
 }
+const conversations = computed(() => props.continuous ? conversationGroups(grouped.value) : new Set());
+const asConversation = group => conversations.value.has(group.chainId);
+const selectedContinuous = computed(() => props.continuous && selected.value?.continuousDelivery === true &&
+  !selected.value.group && !selected.value.schedule && !selected.value.scheduleTemplateId);
 const edgeText = (node) => {
   const label = chainEdgeLabel(node.edgeKind);
   if (!label) return "";
@@ -343,7 +348,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
         :key="selected.id"
         :task="selected"
         :active-schedule-run="selectedActiveScheduleRun"
-        :chain-tasks="selectedChainTasks"
+        :chain-tasks="selectedChainTasks" :stage-history="selectedContinuous" :continuous="selectedContinuous && (!selected.chainId || asConversation(selected))"
         :employee-id="employeeId"
         :api="api"
         :csrf="csrf"
@@ -449,18 +454,18 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
                 <strong>{{ taskDisplayTitle(group.headTask) }}</strong>
               </span>
               <span class="chain-head-meta">
-                <span class="chain-pill-tag">任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></span>
+                <span class="chain-pill-tag"><template v-if="asConversation(group)">对话 · {{ group.count }} 条记录</template><template v-else>任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></template></span>
                 <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="13" />
               </span>
             </button>
             <div v-if="isExpanded(group)" class="group-chain-nodes">
               <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
-                <span v-if="node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
+                <span v-for="(open, gi) in (asConversation(group) ? [] : node.guides)" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
+                <span v-if="!asConversation(group) && node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
                 <button v-if="!node.missing" type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="selectTask(node.id)">
                   <span :class="['state-dot', taskTone(node.task.status)]" aria-hidden="true"></span>
-                  <span v-if="node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
-                  <span v-if="edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
+                  <span v-if="!asConversation(group) && node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
+                  <span v-if="!asConversation(group) && edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                   <span class="chain-node-title">{{ taskDisplayTitle(node.task) }}</span>
                   <span class="chain-node-status">{{ taskLabel(node.task.status) }}</span>
                 </button>

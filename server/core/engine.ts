@@ -95,6 +95,7 @@ import { mcpSessionKey, Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
+import { conversationHint, conversationIndex, conversationTip } from "./delivery-checkpoint";
 import { Employee, activeBlockingGate, formatMemoriesForPrompt, taskMemories, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
 import { isAutoCleanableUnverified, searchMemories, recallMemories, type MemoryRecord } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
@@ -2680,7 +2681,7 @@ export class Engine {
       session.turnInProgress = true;
       turnStarted = true;
       if (input?.text || input?.images?.length) {
-        const saved = await this.store.append(key, { ...input, role: "user" });
+        const saved = await this.store.append(key, { ...input, role: "user" }, session.checkpointSeq);
         emit("user", saved);
         if (
           session.title === "新会话" ||
@@ -3159,9 +3160,13 @@ export class Engine {
             const groupMessage = sourceGroup && latestChat?.group ? await this.store.message(sourceGroup.session, latestChat.group.seq) : undefined;
             const topicTaskId = sourceGroup ? latestChat?.group?.topicTaskId : (!groupId ? latestChat?.topicTaskId : undefined);
             const matchScope = groupId ? employeeState?.tasks.filter((task) => task.group?.groupId === groupId) : employeeState?.tasks;
-            const topicTask = topicTaskId
+            const continuous = !groupId && latestChat?.actorId && latestChat.actorId === employeeProfile?.ownerId &&
+              employeeProfile.useNewScheduler && !latestChat.newTask && !latestChat.quote && !latestChat.taskRefs?.length &&
+              !latestChat.chatClientId && await worker!.activeAdmin(latestChat.actorId);
+            const topicAnchor = topicTaskId
               ? (matchScope?.find((task) => task.id === topicTaskId) ?? (!groupId && worker ? await worker.findTask(topicTaskId) : undefined))
               : undefined;
+            const topicTask = continuous && topicAnchor ? conversationTip(topicAnchor, matchScope || []) : topicAnchor;
             const explicitRefs = (latestChat?.taskRefs || []).filter((ref) => !!ref?.id);
             const singleRef = !topicTask && explicitRefs.length === 1 ? explicitRefs[0] : undefined;
             const quoted = !groupId && latestChat?.quote ? await this.store.message(key, latestChat.quote.seq) : undefined;
@@ -3173,11 +3178,12 @@ export class Engine {
             const visibleScope = matchScope?.filter((task) => !(task.scheduleTemplateId && task.silent && ended(task.status)));
             matched = visibleScope && latestChat && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(visibleScope, matchText) : [];
             const scopedTasks = visibleScope || [];
+            const digestTasks = continuous ? conversationIndex(scopedTasks) : scopedTasks;
             const activeTasks = !session.phaseRole && employee && !session.taskId
               ? scopedTasks.filter((task) => !ended(task.status)).slice(-20).map(taskSummary)
               : [];
             const recentDone = !session.phaseRole && employee && !session.taskId
-              ? [...scopedTasks]
+              ? [...digestTasks]
                   .filter((task) => task.status === "done" && !task.silent && canChainFrom(task))
                   .sort((a, b) => (a.finishedAt || a.createdAt || 0) - (b.finishedAt || b.createdAt || 0))
                   .slice(-5)
@@ -3185,7 +3191,7 @@ export class Engine {
               : [];
             const listed = new Set([...activeTasks, ...recentDone].map(t => t.id));
             const taskDigest = employeeState ? "\n[当前任务索引] " + JSON.stringify({
-              active: activeTasks, recentDone, other: scopedTasks.slice(-30).filter(t => !listed.has(t.id)).map(taskSummary),
+              active: activeTasks, recentDone, other: digestTasks.slice(-30).filter(t => !listed.has(t.id)).map(taskSummary),
             }) + "\n不要对 done 任务使用 resume；追问结果优先 employee_task_inspect，新的后续执行用 parentTaskId 建链。\n" + scheduleDigest(scopedTasks) : "";
             let recentDeliveredDone: Task | undefined;
             let recentDeliveryId: string | undefined;
@@ -3311,7 +3317,7 @@ export class Engine {
                 focusedGuidance += `（注：该任务是周期定时模板 ${focusedTask.scheduleTemplateId} 的第 #${focusedTask.runSeq || 1} 次独立执行；针对它的 stop/resume 仅作用于本次执行，若用户要暂停或长期修改整个周期定时，请操作模板任务 ${focusedTask.scheduleTemplateId}。）`;
               }
             }
-            const focusedChainNodes = focusedChainList.slice(-8).map((t) => ({
+            const focusedChainNodes = (continuous ? conversationIndex(focusedChainList) : focusedChainList).slice(-8).map((t) => ({
               id: t.id,
               seq: t.chainSeq,
               status: t.status,
@@ -3330,9 +3336,11 @@ export class Engine {
             const executionNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
             const nativePlacement = latestChat?.chatClientId && !groupId
               ? "\n[本轮工作位置] 用户明确要求在已选定的客户端执行。沟通仍在服务端；新任务会自动绑定该电脑，不要因为沟通会话在服务端而说看不到本机。离线时如实报告，不改用其他位置；已有任务不自动迁移，位置不符时先说明，不在原位置继续。\n" : "";
+            const continuation = continuous && latestChat && !matched.length
+              ? conversationHint(canonicalView, scopedTasks, latestChat) : "";
             const newTaskDirective = latestChat?.newTask
               ? "\n[本轮指令：/new 新任务] 用户明确要求用新任务执行本条请求（保留当前对话上下文，可参考上文及关联任务了解背景、单号和对象）。必须用 employee_task_create 新建独立任务执行，禁止用 employee_task_manage(resume) 续做之前的任务，也不要沿用旧任务的 dedupeKey；派单说明里把上下文中相关的背景、对象和最新要求写完整。\n" : "";
-            dynamic = taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
+            dynamic = taskContext + continuation + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
             if (skillInstructions) dynamic += "\n" + skillInstructions;
           }
           dynamic += await tools.rules(model, assigned?.text);

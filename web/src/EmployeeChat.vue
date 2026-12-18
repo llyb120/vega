@@ -29,6 +29,7 @@ import { isImeEvent, hasActionModifier } from "./mention.js";
 import { formatSleepScheduleRange } from "../../shared/sleep-schedule";
 
 const props = defineProps({
+  continuous: Boolean,
   api: Function,
   userId: String,
   employeeId: String,
@@ -197,6 +198,12 @@ const effectiveTaskById = computed(() => {
   return map;
 });
 
+function continuousTopic(id) {
+  if (!props.continuous || !id) return false;
+  const tasks = effectiveTaskById.value;
+  return (tasks instanceof Map ? tasks.get(id) : tasks?.[id])?.continuousDelivery === true;
+}
+const continuousComposer = computed(() => props.continuous && (!inTopic.value || continuousTopic(activeTopicId.value)));
 const credentialDockCollapsed = ref(false);
 const credentialTask = computed(() => {
   if (!props.canManage || props.readonly) return null;
@@ -256,7 +263,8 @@ const displayed = computed(() => {
         ? (nextContinued ? "middle" : "last")
         : (nextContinued ? "first" : "single");
     const key = String(message.clientMessageId || message.seq || message.liveKey || index);
-    const topicContext = showTopicStripe ? buildTopicContext(message) : undefined;
+    const topicContext = showTopicStripe && (!props.continuous || message.tasks?.length || !continuousTopic(messageTaskId(message)))
+      ? buildTopicContext(message) : undefined;
     return { message, index, key, continued, groupPos, cards: cards[index], topicContext };
   });
 });
@@ -1346,7 +1354,7 @@ function getEmployeeScroll(key) {
     <nav v-if="selectedTopic" class="chat-topic-tabs" aria-label="对话视图">
       <button type="button" :aria-pressed="!inTopic" @click="chooseView('main')">全部对话</button>
       <button type="button" class="topic-tab" :aria-pressed="inTopic" :aria-busy="topicState.loading && inTopic" :title="selectedTopicTitle" @click="chooseView('topic')">
-        <span>{{ topicState.loading && switchingTopic ? '加载话题…' : '话题' }}</span>
+        <span>{{ topicState.loading && switchingTopic ? '加载话题…' : continuousTopic(selectedTopic.taskId) ? '当前对话' : '话题' }}</span>
         <span v-if="selectedTopicTitle" class="topic-title">{{ selectedTopicTitle }}</span>
       </button>
       <button type="button" class="icon sm topic-close" aria-label="退出任务话题" title="返回全部对话并关闭任务详情" @click="exitTopic"><Icon name="close" :size="13" /></button>
@@ -1471,11 +1479,12 @@ function getEmployeeScroll(key) {
       <div class="composer-row">
         <input ref="fileInput" type="file" hidden multiple @change="upload" />
         <button type="button" class="icon attach" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /></button>
-        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" :placeholder="inTopic ? '回复当前任务话题，输入 # 可引用任务…' : '告诉我目标，输入 # 可引用任务，/ 查看命令…'" @keydown="keydown" @pick-task="addTaskRef" />
+        <MentionTextarea ref="input" v-model="draft" class="composer-input" :tasks="tasks || []" :auto-grow="true" rows="1" aria-label="发给热心市民的消息" :placeholder="continuousComposer ? '继续提问、补充要求或告诉我下一步…' : inTopic ? '回复当前任务话题，输入 # 可引用任务…' : '告诉我目标，输入 # 可引用任务，/ 查看命令…'" @keydown="keydown" @pick-task="addTaskRef" />
         <button v-if="running" type="button" class="stop" :disabled="stopping" :aria-busy="stopping" title="停止本轮" @click="stop"><Icon name="stop" :size="14" /><span>{{ stopping ? '停止中…' : '停止本轮' }}</span></button>
         <button class="primary send" :disabled="uploading || switchingTopic || (!draft.trim() && !files.length)" :aria-label="uploading ? '正在上传附件' : '发送'" :title="uploading ? '正在上传附件，请稍候…' : '发送'"><span v-if="uploading" class="spinner send-spinner" aria-hidden="true"></span><Icon v-else name="send" :size="18" /></button>
       </div>
-      <p class="composer-hint">{{ inTopic ? '发送到当前任务话题，同步显示在全部对话 · # 引用任务 · /new 用新任务执行 · Enter 发送 · Shift + Enter 换行' : '# 引用任务 · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行' }}</p>
+      <p v-if="continuousComposer" class="composer-hint">直接发送即可继续对话 · # 引用历史交付 · /new 独立执行</p>
+      <p v-else class="composer-hint">{{ inTopic ? '发送到当前任务话题，同步显示在全部对话 · # 引用任务 · /new 用新任务执行 · Enter 发送 · Shift + Enter 换行' : '# 引用任务 · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行' }}</p>
     </form>
   </section>
 </template>

@@ -13,6 +13,8 @@ import { compileScript, compileStyle, compileTemplate, parse } from "@vue/compil
 test("artifact tab and step-output click navigation SFCs compile cleanly and EmployeeChat forwards artifact targets on the active topic", async () => {
   const files = [
     "web/src/TaskDetail.vue",
+    "web/src/ConversationArtifacts.vue",
+    "web/src/ArtifactStage.vue",
     "web/src/WorkPanel.vue",
     "web/src/ChatMessage.vue",
     "web/src/EmployeeChat.vue",
@@ -124,6 +126,7 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <style>html,body{margin:0;height:100%}.box{height:640px;width:960px;display:flex;min-width:0}</style>
     <div id="tabs-host" class="box"></div>
+    <div id="stages-host" class="box" style="width:340px"></div>
     <div id="empty-host" class="box"></div>
     <div id="dm-host" class="box"></div>
     <div id="group-host" class="box"></div>
@@ -158,9 +161,11 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
         // 1. TaskDetail tab bar (详情 | 产物 4 | 浏览器) + switching to 产物 tab
         const tabsHost = document.querySelector('#tabs-host');
         createVaporApp(TaskDetail, {
-          task: fullTask,
+          // Enabling the BOT cannot replace the old artifact tab on a historical task.
+          task: { ...fullTask, chainId: "legacy", chainSeq: 2 },
+          stageHistory: true,
           employeeId: 'emp-1',
-          api: async () => ({}),
+          api: () => async () => { throw Error("legacy task requested a conversation index"); },
           canOpenBrowser: true,
           readonly: true,
         }).mount(tabsHost);
@@ -189,6 +194,48 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
         const emptyReturnedToDetail = !!emptyHost.querySelector('.delivery-panel');
 
         // 3. DM EmployeeChat + WorkPanel: already inside task topic t-opt, clicking step 3 & step 4 links
+        // Scope, provenance, lazy report/step loading and navigation back to the original task.
+        const stagesHost = document.querySelector('#stages-host');
+        const requests = [];
+        let source = "";
+        const historyApp = createVaporApp(TaskDetail, {
+          task: { ...fullTask, chainId: "abc", chainSeq: 2, continuousDelivery: true }, stageHistory: true, employeeId: "emp-1",
+          onSelectTask: () => id => { source = id; },
+          api: () => async path => {
+            requests.push(path);
+            if (path.endsWith("/branch/artifacts")) return { choices: [], stages: [
+              { id: "branch", title: "另一版", number: 4, status: "running", steps: [], files: [], report: false }
+            ] };
+            if (path.endsWith("/artifacts")) return { choices: [{ id: "branch", title: "另一版", number: 4 }], stages: [
+              { id: "old", title: "调研基线", number: 1, status: "done", partial: true, report: true,
+                steps: [{ index: 0, step: 3, label: fullTask.stepOutputs[0].label, body: true, files: [] }],
+                files: fullTask.deliverableFiles },
+              { id: fullTask.id, title: "修订", number: 2, status: "running", steps: [], files: [], report: false }
+            ] };
+            return { ...fullTask, id: "old", status: "done", result: "原始报告内容" };
+          },
+        });
+        historyApp.mount(stagesHost);
+        await nextTick();
+        const lazy = requests.length === 0;
+        stagesHost.querySelectorAll('.task-view-tabs button')[1].click();
+        const old = await waitFor(() => stagesHost.querySelector('.artifact-stage'));
+        const hasLabels = old.textContent.includes("阶段 1") && old.textContent.includes("第 3 步") &&
+          old.textContent.includes("部分交付") && old.textContent.includes("benchmark.csv");
+        const narrow = old.scrollWidth <= old.clientWidth + 1 && old.clientWidth > 0 && old.clientWidth <= 340;
+        const onlyIndex = requests.length === 1;
+        old.querySelectorAll('summary')[0].click();
+        old.querySelectorAll('summary')[1].click();
+        const textOpened = !!await waitFor(() => old.textContent.includes("原始报告内容") && old.textContent.includes("STEP3_MARKER_CONTENT"));
+        old.querySelector('header button').click();
+        stagesHost.querySelector('.stage-history nav button').click();
+        const branch = !!await waitFor(() => stagesHost.querySelector('.artifact-stage')?.textContent.includes("阶段 4"));
+        stagesHost.querySelectorAll('.stage-filter button')[1].click();
+        await nextTick();
+        const current = stagesHost.querySelectorAll('.step-outputs > .step-output').length;
+        const historyCheck = { lazy, onlyIndex, hasLabels, narrow, textOpened, source, current, requests, branch };
+        historyApp.unmount();
+
         const dmHost = document.querySelector('#dm-host');
         const dmState = reactive({
           selectedTaskId: fullTask.id,
@@ -346,6 +393,7 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
         groupApp.unmount();
         document.querySelector('#result').textContent = JSON.stringify({
           tabViewCheck,
+          historyCheck,
           emptyPaneVisible,
           emptyReturnedToDetail,
           dmInitialTab,
@@ -409,6 +457,11 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
       artifactsSelected: true,
       hasDeliverables: true,
       stepCardCount: 2,
+    });
+    assert.deepEqual(parsed.historyCheck, {
+      lazy: true, onlyIndex: true, hasLabels: true, narrow: true, textOpened: true, source: "old", current: 2,
+      branch: true,
+      requests: [`/employees/emp-1/tasks/${fullTask.id}/artifacts`, "/employees/emp-1/tasks/old", "/employees/emp-1/tasks/branch/artifacts"],
     });
     assert.equal(parsed.emptyPaneVisible, true);
     assert.equal(parsed.emptyReturnedToDetail, true);

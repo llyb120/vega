@@ -400,7 +400,10 @@ export class DeliveryReview {
   async check(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[] = []) {
     this.early?.beginFinal(attempts);
     try {
-      return await this.evaluate(task, rows, delivery, attempts);
+      // A model projection can include previous deliveries. Never let those
+      // rows back an audit, even if a caller supplies the entire timeline.
+      const through = this.session.checkpointSeq;
+      return await this.evaluate(task, through ? rows.filter(m => (m.seq || 0) > through) : rows, delivery, attempts);
     } finally { this.early?.endFinal(); }
   }
 
