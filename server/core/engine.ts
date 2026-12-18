@@ -498,6 +498,7 @@ function chatMemoryQuery(messages: readonly Message[]) {
 export class Engine {
   events = new EventEmitter();
   active = new Map<string, TurnState>();
+  private groupTurns = new Map<string, Promise<void>>();
   private chatSubmissions = new Map<string, { message: Message; done: Promise<void> }>();
   redactors = new Map<string, Redactor>();
   /** Per-session runtime state retained across cooperative yields (YP1/YP2/YP4) until terminal state/cancel/reset. */
@@ -1279,7 +1280,7 @@ export class Engine {
       },
       groups: {
         post: (group, employeeId, message, wake) => this.groups.post(group, employeeId, message, wake),
-        taskContext: (groupId, employeeId) => this.groups.taskContext(groupId, employeeId),
+        taskContext: (groupId, employeeId, requestSeq) => this.groups.taskContext(groupId, employeeId, requestSeq),
         changed: (groupId) => this.groups.changed(groupId),
         checkName: (employeeId, name) => this.groups.checkName(employeeId, name),
       },
@@ -2014,6 +2015,21 @@ export class Engine {
       const input = { ...message, chatClientId, ...(senderClientId ? { senderClientId } : {}) };
       if (target.groupId && target.employeeId && !target.taskId && message.group?.seq) {
         this.town?.observeGroupMemberTurn(target.groupId, message.group.seq, target.employeeId);
+      }
+      // A group turn has one requester and one authorization. Coalescing multiple arrivals into steer
+      // would execute all calls under the last speaker. Serialize only this member's group session.
+      if (target.groupId && target.employeeId && !target.taskId && message.group) {
+        const prior = this.groupTurns.get(session) || Promise.resolve();
+        const next = prior.then(async () => {
+          if (this.closing || !await this.store.hasSession(session)) return;
+          let started = false;
+          try { await this.run(session, input, () => { started = true; }); }
+          catch (error) { if (!started) throw error; } // run already posted a failure after start.
+        });
+        const tail = next.catch(() => {});
+        this.groupTurns.set(session, tail);
+        try { await next; } finally { if (this.groupTurns.get(session) === tail) this.groupTurns.delete(session); }
+        return;
       }
       if (this.active.has(session)) this.steer(session, input);
       else await this.launch(session, input);

@@ -181,7 +181,10 @@ test("visible tools and branches follow session, scene and permission like the o
   assert(!commands({ kind: "normal" }, "employee_task_manage").includes("resume"), "resume/answer/stop are chat-only");
   assert(commands(chat, "employee_task_manage").includes("stop"));
   assert(names(chat).includes("memory_propose"), "owner chat exposes memory_propose");
-  assert.deepEqual(employeeTools({ kind: "chat", member: true, group: true }), employeeTools(chat));
+  const groupTools = employeeTools({ kind: "chat", member: true, group: true });
+  assert.deepEqual(groupTools, employeeTools({ kind: "chat", group: true }));
+  assert(groupTools.some(tool => tool.name === "employee_task_delegate"));
+  assert.deepEqual(groupTools.filter(tool => tool.name !== "employee_task_delegate"), employeeTools(chat));
   assert.throws(() => toInternal("memory_search", {}, { kind: "chat", member: true }), ArgumentError);
   const main = names({ kind: "task" });
   assert.deepEqual(main, ["employee_status", "employee_task_create", "employee_task_inspect", "memory_manage", "memory_propose", "memory_search", "task_ask_user", "task_complete", "task_progress", "task_request_approval", "task_reschedule", "task_wait", "vault_get", "vault_list"]);
