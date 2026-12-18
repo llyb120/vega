@@ -228,7 +228,7 @@ function openRefTask(taskId) {
 
 const directory = ref([]);
 const form = ref({ name: "", bulletin: "", users: [], employees: [] });
-const edit = ref({ name: "", bulletin: "" });
+const edit = ref({ name: "", bulletin: "", manualOnlyEmployeeIds: [] });
 const editDirty = ref(false);
 const inviteSelected = ref([]);
 const bringSelected = ref([]);
@@ -238,7 +238,7 @@ const members = computed(() => groupMembers(group.value, props.user?.id));
 function syncEditFromGroup(force = false) {
   if (!group.value) return;
   if (!force && editDirty.value) return;
-  edit.value = { name: group.value.name || "", bulletin: group.value.bulletin || "" };
+  edit.value = { name: group.value.name || "", bulletin: group.value.bulletin || "", manualOnlyEmployeeIds: [...(group.value.manualOnlyEmployeeIds || [])] };
   editDirty.value = false;
 }
 function resetEditInfo() {
@@ -1525,7 +1525,7 @@ watch([() => props.groupId, historyKey], ([id], [previousId]) => {
     messages.value = [];
     resetVirtualWindow();
     readSeq = 0; settled = false; baseSeq = 0; newFrom.value = seenSeq(props.user?.id, id); markGone.value = false;
-    group.value = null; editDirty.value = false; edit.value = { name: "", bulletin: "" };
+    group.value = null; editDirty.value = false; edit.value = { name: "", bulletin: "", manualOnlyEmployeeIds: [] };
     inviteSelected.value = []; bringSelected.value = [];
     panel.value = false; work.value = roomy(); workMode.value = mapModePref.syncGroup(props.user); returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
     showTask(topic.value);
@@ -2167,6 +2167,14 @@ onBeforeUnmount(() => {
             <form v-if="canManageGroup && !readonly" class="form-grid" @submit.prevent="saveInfo">
               <label>群名<input v-model="edit.name" required maxlength="40" :disabled="savingInfo" @input="editDirty = true" /></label>
               <label>公告<textarea v-model="edit.bulletin" rows="6" maxlength="4000" :disabled="savingInfo" placeholder="写清分工和协作方式" @input="editDirty = true"></textarea></label>
+              <fieldset v-if="group.employees?.length" class="manual-only">
+                <legend>仅接受用户点名派单</legend>
+                <small class="hint">勾选后，旁白和其他成员不能自动指派新任务。用户仍可直接 @ 并交代工作。</small>
+                <label v-for="person in group.employees" :key="person.id">
+                  <input v-model="edit.manualOnlyEmployeeIds" type="checkbox" :value="person.id" :disabled="savingInfo" @change="editDirty = true" />
+                  {{ person.name }}<small v-if="group.bulletinManualIds?.includes(person.id)">公告也限制了自动派单</small>
+                </label>
+              </fieldset>
               <div class="actions end">
                 <span v-if="editDirty" class="dirty-tag">未保存修改</span>
                 <button v-if="editDirty" type="button" class="ghost sm" :disabled="savingInfo" @click="resetEditInfo">还原</button>
@@ -2472,6 +2480,9 @@ onBeforeUnmount(() => {
 .panel-head h3 { margin: 0; font-size: 14px; }
 .group-panel section > h3 { margin: 0 0 8px; font-size: 13px; }
 .dirty-tag { margin-right: auto; color: var(--warn); font-size: 11px; }
+.manual-only { display: grid; gap: 6px; border: 1px solid var(--border); border-radius: var(--r-md); min-width: 0; }
+.manual-only label { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.manual-only input { width: auto; }
 .bulletin-text { white-space: pre-wrap; color: var(--text-2); font-size: 12px; }
 .member-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0; padding: 0; list-style: none; }
 .member-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-height: 34px; min-width: 0; }

@@ -12,13 +12,16 @@ import { GROUP_HOPS_MAX } from "../server/core/groups";
 import { narrate, NARRATOR, NARRATOR_SYSTEM } from "../server/core/narrator";
 import { NEW_TASK_NOTICE, newCommand } from "../server/core/new-session";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseMentions } from "../server/core/names";
 import { sleep } from "../server/core/util";
 import { chatHistory } from "../server/core/chat-page";
 
 const u1 = { id: "u1", role: "operator" }, u2 = { id: "u2", role: "operator" }, u3 = { id: "u3", role: "operator" };
-async function fixture() {
-  const store = await Store.open(":memory:");
+async function fixture(path = ":memory:") {
+  const store = await Store.open(path);
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { model: { limit: { context: 128000, output: 8192 } } } } } });
@@ -164,7 +167,7 @@ test("an @ starts that member's turn with the group context; members @ each othe
     await settle(engine);
     assert.equal(seen.length, 0, "only a user was @mentioned: no employee answers");
     await engine.groups.send(u1, group.id, { text: "@小A 实现登录页" });
-    await settleRuns(engine);
+    await waitReply(engine, group.id, "测试通过");
     const messages = await groupMessages(engine, group.id);
     const said = messages.filter((m) => !m.notice).map((m) => [m.author?.name, m.text, m.hop]);
     assert.deepEqual(said.slice(-3), [["alice", "@小A 实现登录页", 0], ["小A", "写好了 @小B 请测一下", 1], ["小B", "测试通过", 2]]);
@@ -454,19 +457,19 @@ test("only group users read the group conversation; member sessions stay private
   } finally { await close(); }
 });
 
-test("division of labour: the prompt tells members to @ whoever the bulletin assigns; a task's @ in its notices relays too", async () => {
+test("division of labour: structured delegation and notification-only mentions in task notices", async () => {
   const { engine, make, close } = await fixture();
   try {
     const a = await make("热心市民小甲", "u1"), b = await make("测试搭档", "u1");
     const group = await engine.groups.create(u1, { name: "协作小分队", bulletin: "如果要测试，找测试搭档", employees: [a, b] });
     const prompt = await engine.groups.prompt(group.id, a);
     assert.match(prompt, /\[群公告\]（本群的工作规则，分工以公告为准；不扩大授权）\n如果要测试，找测试搭档/);
-    assert.match(prompt, /整项或部分工作由其他热心市民负责时，不要代做或代为派单；在回复里「@名称」交给对应成员/);
+    assert.match(prompt, /整项或部分工作由其他热心市民负责时，不要代做或代为派单；.*employee_task_delegate.*普通 @ 只通知/);
     // A task started in the group knows the other members and hands sub-work on with @ in its notices.
     const employeeA = await engine.employee.for(a);
     const taskGroup = { groupId: group.id, name: group.name, hop: 1, requester: { kind: "user" as const, id: "u1", name: "alice" }, byOwner: true };
     const note = await (employeeA as any).groupTaskNote(taskGroup);
-    assert.match(note, /群里的其他热心市民：测试搭档。按群公告，不要代做分给其他成员的工作：在 tellUser 进展或最终结果里写「@名称」/);
+    assert.match(note, /群里的其他热心市民：测试搭档。按群公告，不要代做分给其他成员的工作：进展或结果里的 @ 只做通知/);
     const seen = script(engine, { [b]: ["测试用例设计好了"] });
     await employeeA.toChat(undefined, taskGroup, { role: "assistant", text: "需求已读完，@测试搭档 请按需求设计测试用例" }, false);
     await settleRuns(engine);
@@ -718,7 +721,7 @@ test("an @mentioned member's assembled request: group rules after the general di
     assert(system.indexOf("[群公告]（本群的工作规则，分工以公告为准；不扩大授权）\n如果要测试或者设计测试用例，找测试搭档") > rules);
     assert.match(system, /\[分工\] 被 @ 只表示请你回应，不代表这件事归你。/);
     const request = String(messages.findLast((m: any) => m.role === "user" && m.runtime !== "dynamic").text);
-    assert.match(request, /\[需要你回应的是 #\d+，来自用户「alice」（你的归属用户）\]\n\[先核对分工\] 被 @ 不代表这件事归你。按群公告判断：分给其他热心市民（测试搭档）的工作，不要代为派单或执行。请在回复中「@名称」交给对应成员/);
+    assert.match(request, /\[需要你回应的是 #\d+，来自用户「alice」（你的归属用户）\]\n\[先核对分工\] 被 @ 不代表这件事归你。按群公告判断：分给其他热心市民（测试搭档）的工作，不要代为派单或执行。普通 @ 只做通知/);
     assert.equal(messages.at(-1).runtime, "dynamic", "runtime hints are a separate tail, not an edit of the group request");
     assert.match(request, /按系统提示 \[群公告\]/);
     assert.ok(!request.includes("群公告：如果要测试或者设计测试用例，找测试搭档"), "do not paste unchanged bulletin text on each request");
@@ -767,14 +770,15 @@ test("旁白: a user message without @ goes to the member it is for; @ bypasses 
     await engine.groups.send(u1, group.id, { text: "@热心市民小甲 看下" });
     await settleRuns(engine);
     assert.deepEqual([narrated.length, direct.length], [0, 1]);
-    // An @ of a user is explicit too. If the narrator does not choose, the last employee to speak answers.
+    // An @ of a user is explicit too. An empty selection does not wake the last speaker.
     script(engine, { narrator: [{ targets: [], reason: "闲聊" }], [a]: ["不客气"] });
     await engine.groups.send(u1, group.id, { text: "@alice 你看看" });
     await engine.groups.send(u1, group.id, { text: "大家辛苦了" });
-    await settleRuns(engine);
+    await until(() => narrated.length === 1);
+    await settle(engine);
     assert.equal(narrated.length, 1, "only the message without any @ is judged");
     const thanked = (await groupMessages(engine, group.id)).at(-1)!;
-    assert.deepEqual([thanked.author?.name, thanked.text], ["热心市民小甲", "不客气"], "the last speaker answers when the 旁白 picks nobody");
+    assert.deepEqual([thanked.author?.name, thanked.text], ["alice", "大家辛苦了"], "the last speaker is not a fallback");
     // A failing model leaves a short notice.
     script(engine, { narrator: [Error("model down")] });
     await engine.groups.send(u1, group.id, { text: "这个谁来看" });
@@ -794,7 +798,8 @@ test("旁白 session: append-only per group (cache-friendly); setup change or to
     await engine.groups.send(u1, group.id, { text: "写个登录页" });
     await settleRuns(engine);
     await engine.groups.send(u1, group.id, { text: "辛苦" });
-    await settleRuns(engine);
+    await until(() => narrated.length === 2);
+    await settle(engine);
     const first = (await engine.groups.get(group.id))!.narrator!;
     assert.equal(narrated[1].session, first.session, "the second judgement continues the same session");
     const sent = (m: any) => ({ role: m.role, text: m.text, calls: m.calls, callId: m.callId });
@@ -806,7 +811,8 @@ test("旁白 session: append-only per group (cache-friendly); setup change or to
     // A changed bulletin starts a fresh session (no stale routing precedent); the old one is deleted.
     await engine.groups.update(u1, group.id, { bulletin: "小B 也写代码" });
     await engine.groups.send(u1, group.id, { text: "在吗" });
-    await settleRuns(engine);
+    await until(() => narrated.length === 3);
+    await settle(engine);
     const second = (await engine.groups.get(group.id))!.narrator!;
     assert.notEqual(second.session, first.session);
     assert(!await engine.store.hasSession(first.session), "the old session is gone");
@@ -816,7 +822,8 @@ test("旁白 session: append-only per group (cache-friendly); setup change or to
     // Too long: the next judgement starts over with only the last NARRATOR.carry messages.
     NARRATOR.tokens = 1; NARRATOR.carry = 2;
     await engine.groups.send(u1, group.id, { text: "再问一下" });
-    await settleRuns(engine);
+    await until(() => narrated.length === 4);
+    await settle(engine);
     const third = (await engine.groups.get(group.id))!.narrator!;
     assert.notEqual(third.session, second.session);
     assert.equal(narrated[3].messages.length, 1);
@@ -874,7 +881,7 @@ test("/new in a group: keeps 旁白 and member context, arms /new alone without 
   try {
     const a = await make("小A", "u1");
     const group = await engine.groups.create(u1, { name: "新任务群", users: ["u2"], employees: [a] });
-    const seen = script(engine, { narrator: [{ targets: [], reason: "闲聊" }, { targets: ["小A"], reason: "点名" }], [a]: ["旧", "旧闻", "新"] });
+    const seen = script(engine, { narrator: [{ targets: [], reason: "闲聊" }, { targets: ["小A"], reason: "点名" }], [a]: ["旧", "新"] });
     await engine.groups.send(u1, group.id, { text: "旧话题 @小A" });
     await settle(engine);
     await engine.groups.send(u1, group.id, { text: "聊聊旧事" });
@@ -887,13 +894,13 @@ test("/new in a group: keeps 旁白 and member context, arms /new alone without 
     const after = (await engine.groups.get(group.id))!;
     assert.deepEqual([after.memberSessions[a], after.narrator?.session], oldSessions, "sessions are preserved");
     for (const id of oldSessions) assert(await engine.store.hasSession(id), "old sessions stay intact");
-    assert.deepEqual([narrated.length, seen.length], [1, 2], "the /new notice is not judged and wakes nobody");
+    assert.deepEqual([narrated.length, seen.length], [1, 1], "the /new notice is not judged and wakes nobody");
     const notice = (await groupMessages(engine, group.id)).at(-1)!;
     assert.deepEqual([notice.notice, notice.newTask, notice.text], [true, true, NEW_TASK_NOTICE]);
     // /new <text>: keeps prior context and delivers newTask directive to the member.
     await engine.groups.send(u1, group.id, { text: "/new 小A 重新查一下上面的单子" });
     // Narrator routing is queued after commit; an idle engine does not mean the member has seen this turn yet.
-    await until(() => seen.length >= 3);
+    await until(() => seen.length >= 2);
     await settle(engine);
     const turn = JSON.stringify(seen.at(-1)!.messages);
     assert(turn.includes("旧话题") && turn.includes("重新查一下上面的单子"), "member keeps earlier conversation context");
@@ -924,8 +931,8 @@ test("旁白: greetings go to a member; every judgement is recorded; a reply wit
   try {
     const a = await make("热心市民小甲", "u1"), b = await make("测试搭档", "u1");
     const group = await engine.groups.create(u1, { name: "协作小分队", employees: [a, b] });
-    assert.match(NARRATOR_SYSTEM, /打招呼、喊大家（如「起床啦」「有人吗」）[\s\S]*选择最合适的一位/);
-    assert.match(NARRATOR_SYSTEM, /每条消息至少交给一位热心市民/);
+    assert.match(NARRATOR_SYSTEM, /targets 返回空数组/);
+    assert.doesNotMatch(NARRATOR_SYSTEM, /每条消息至少交给一位热心市民/);
     // The model follows the prompt for a greeting; a model answering in text instead of calling the tool is not silence.
     const seen = script(engine, { narrator: [{ targets: ["热心市民小甲"], reason: "打招呼，交给热心市民小甲" }, { text: "没有人需要回应" }], [a]: ["早！我在"] });
     await engine.groups.send(u1, group.id, { text: "各位热心市民，起床啦" });
@@ -997,15 +1004,15 @@ test("private chat and group chat inject [定时规则保护] on recurring sched
 
     // 2. Group chat creates its own group-scoped schedule (isolated from private owner template) and blocks second group overwrite with [定时规则保护]
     const group = await engine.groups.create(u1, { name: "定时群", users: ["u2"], employees: [a] });
-    await engine.groups.send(u2 as any, group.id, { text: "@小A 每隔 20 分钟检查构建" });
-    await settle(engine);
+    await engine.groups.send(u2, group.id, { text: "@小A 每隔 20 分钟检查构建" });
+    await waitReply(engine, group.id, "群内已创建。");
     const groupTpl = (await emp.state()).tasks.find((t) => t.group?.groupId === group.id && t.schedule?.repeat);
     assert.ok(groupTpl, "group schedule created in group scope");
     assert.equal(groupTpl!.schedule?.byOwner, false);
     assert.equal((await emp.findTask(privTpl.id))?.schedule?.byOwner, undefined, "guest group schedule must never downgrade private owner template");
 
     await engine.groups.send(u1, group.id, { text: "@小A 每隔 45 分钟检查构建" });
-    await settle(engine);
+    await waitReply(engine, group.id, "群内规则受保护，请到日程表编辑。");
     const groupConflictTurn = JSON.stringify(seen.at(-1)!.messages);
     assert.match(groupConflictTurn, /\[定时规则保护\]/);
     const groupTplAfter = (await emp.findTask(groupTpl!.id))!;
@@ -1147,4 +1154,290 @@ test("group turn preserves full trigger & quoted messages up to 20000 chars and 
   assert.ok(!secondPrompt.includes(bgTail), "unrelated long background message is still bounded at 4000 chars");
   const expectedOmitted = [...longBg].length - 4000;
   assert.ok(secondPrompt.includes(`…（已省略 ${expectedOmitted} 字）`), `background truncation must explicitly state omitted char count (${expectedOmitted})`);
+});
+
+const createWork = (instructions: string, dedupeKey?: string, extra = {}) => ({
+  calls: [{ id: "create", name: "employee_task_create", arguments: { instructions, ...(dedupeKey ? { dedupeKey } : {}), ...extra } }],
+});
+const resumeWork = (taskId: string) => ({
+  calls: [{ id: "resume", name: "employee_task_manage", arguments: { taskId, request: { command: "resume", supplement: "补充样本范围" } } }],
+});
+const waitReply = async (engine: Engine, groupId: string, text: string) => {
+  await until(async () => (await groupMessages(engine, groupId)).some(m => m.text === text));
+  await settle(engine);
+};
+
+test("group dispatch: a task receipt can notify another employee but cannot authorize a new task", async () => {
+  const { engine, make, close, store } = await fixture();
+  try {
+    const a = await make("蓝鲸", u1.id), b = await make("雪松", u1.id);
+    const group = await engine.groups.create(u1, { name: "样例一", employees: [a, b] });
+    const seen = script(engine, {
+      [a]: [createWork("只出方案，不执行"), "正在规划"],
+      [b]: [createWork("制作补丁"), "看到回执"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@蓝鲸 请只出开发方案，禁止修改环境" });
+    await waitReply(engine, group.id, "正在规划");
+    const [task] = (await (await engine.employee.for(a)).state()).tasks;
+    await engine.groups.post(task.group!, a, { role: "assistant", delivery: true, text: "部分交付，@雪松 建议单独制作补丁", tasks: [{ id: task.id, title: "规划", status: "approval" }] }, true);
+    await waitReply(engine, group.id, "看到回执");
+    assert(seen.some(s => s.employeeId === b));
+    assert.equal((await store.employeeGroupTasks(group.id, b)).length, 0);
+  } finally { await close(); }
+});
+
+test("group dispatch: rejected resume cannot be replaced by create with or without parent or key", async () => {
+  const { engine, make, close, store } = await fixture();
+  try {
+    const a = await make("蓝鲸", u1.id), b = await make("雪松", u1.id);
+    const group = await engine.groups.create(u1, { name: "样例二", users: [u2.id, u3.id], employees: [a, b] });
+    script(engine, { [a]: [createWork("核验样本", "sample"), "核验中"] });
+    await engine.groups.send(u2, group.id, { text: "@蓝鲸 请核验样本" });
+    await waitReply(engine, group.id, "核验中");
+    const [task] = (await (await engine.employee.for(a)).state()).tasks;
+    script(engine, {
+      [b]: [resumeWork(task.id), createWork("另做核验", "sample"), "跨成员尝试结束"],
+      [a]: [resumeWork(task.id), createWork("新建后续", "different", { parentTaskId: task.id, relation: "follow_up" }), createWork("重派核验"), "跨用户尝试结束"],
+    });
+    await engine.groups.send(u2, group.id, { text: "@雪松 请补充核验样本" });
+    await waitReply(engine, group.id, "跨成员尝试结束");
+    await engine.groups.send(u3, group.id, { text: "@蓝鲸 请继续核验样本" });
+    await waitReply(engine, group.id, "跨用户尝试结束");
+    assert.deepEqual((await store.employeeGroupTasks(group.id)).map(row => row.id), [task.id]);
+  } finally { await close(); }
+});
+
+test("group dispatch: empty or invented narrator targets do not start member turns", async () => {
+  const { engine, make, close, store } = await fixture();
+  try {
+    const a = await make("蓝鲸", u1.id);
+    const group = await engine.groups.create(u1, { name: "样例三", employees: [a] });
+    const seen = script(engine, { narrator: [{ targets: [], reason: "闲聊" }, { targets: ["蓝鲸B"], reason: "猜测" }], [a]: [createWork("无关工作"), "一", "二"] });
+    for (const text of ["大家辛苦了", "天气不错"]) {
+      const sent = await engine.groups.send(u1, group.id, { text });
+      await until(async () => (await engine.groups.get(group.id))?.narrator?.seq === sent.seq);
+      await settle(engine);
+    }
+    assert.equal(seen.length, 0);
+    assert.equal((await store.employeeGroupTasks(group.id)).length, 0);
+  } finally { await close(); }
+});
+
+test("group dispatch: status binds to the requester's actual work, only a supplement resumes it", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("云雀", u1.id), b = await make("云雀二号", u1.id);
+    const room = await engine.groups.create(u1, { name: "样例四", users: [u2.id], employees: [a, b] });
+    script(engine, { narrator: [{ targets: [b], reason: "擅长制表" }], [a]: ["你好"], [b]: [createWork("核验演示看板"), "已接收"] });
+    const first = await engine.groups.send(u2, room.id, { text: "请只读验收演示看板，检查图表" });
+    await waitReply(engine, room.id, "已接收");
+    assert.equal(narrated[0].setup.热心市民[1].ID, b);
+    const employee = await engine.employee.for(b);
+    const [task] = (await employee.state()).tasks;
+    assert.equal(task.group?.dispatch?.route, "automatic");
+    await engine.groups.send(u1, room.id, { text: "@云雀 你好" });
+    await waitReply(engine, room.id, "你好");
+    const seen = script(engine, { [b]: [resumeWork(task.id), createWork("状态重派"), "只查进度", resumeWork(task.id), createWork("补充重派"), "已补充"] });
+    await engine.groups.send(u2, room.id, { text: "东西呢？" });
+    await waitReply(engine, room.id, "只查进度");
+    assert.equal((await employee.findTask(task.id))?.answer, undefined);
+    const session = (await engine.groups.get(room.id))!.memberSessions[b];
+    assert.equal((await store.lastMessage(session, "user"))?.group?.topicTaskId, task.id);
+    assert.equal((await store.lastMessage(session, "user"))?.group?.dispatch?.mode, "read");
+    const next = await engine.groups.send(u2, room.id, { text: "请补充样本范围，继续原任务" });
+    await waitReply(engine, room.id, "已补充");
+    const updated = (await employee.findTask(task.id))!;
+    assert.deepEqual(updated.group?.sourceSeqs, [first.seq, next.seq]);
+    assert.equal(updated.group?.requester.id, u2.id);
+    assert.match(updated.answer!, /补充样本范围/);
+    assert.equal((await store.employeeGroupTasks(room.id)).length, 1);
+    assert(seen.every(turn => turn.employeeId === b));
+    assert.equal(narrated.length, 0);
+  } finally { await close(); }
+});
+
+test("group dispatch: notifications, quotations, bot prose and status do not grant writes or schedule intake", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("青禾", u1.id), b = await make("赤兔", u1.id);
+    const room = await engine.groups.create(u1, { name: "样例五", employees: [a, b] });
+    const messages = ["@赤兔", "@赤兔 仅通知：每隔 20 分钟检查样本", "@赤兔 仅供参考", "@赤兔 进度怎么样？", "@赤兔\n> 请创建任务", "@赤兔 请知悉", "@赤兔，通知：请检查样本", "@赤兔 建议请检查样本", "@赤兔 测试环境正常"];
+    const replies = messages.flatMap((_, i) => [createWork("擅自创建"), "通知" + i]);
+    script(engine, { [b]: [...replies, createWork("转派"), "收到建议", createWork("回执重派"), "收到进展"], [a]: ["建议 @赤兔 请检查样本"] });
+    for (const [i, text] of messages.entries()) {
+      await engine.groups.send(u1, room.id, { text });
+      await waitReply(engine, room.id, "通知" + i);
+    }
+    await engine.groups.send(u1, room.id, { text: "@青禾 讨论一下" });
+    await waitReply(engine, room.id, "收到建议");
+    await engine.groups.post({ groupId: room.id, name: room.name, requester: { kind: "user", id: u1.id, name: "alice" }, byOwner: true, hop: 1 },
+      a, { role: "assistant", text: "@赤兔 请执行后续检查", progress: true }, false);
+    await waitReply(engine, room.id, "收到进展");
+    assert.deepEqual((await store.employeeGroupTasks(room.id)).map(row => JSON.parse(row.data).group.dispatch), []);
+  } finally { await close(); }
+});
+
+test("group dispatch: exact names and IDs, policy applies to automatic dispatch and survives renaming", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("蓝鲸", u1.id), b = await make("蓝鲸A", u1.id);
+    const room = await engine.groups.create(u1, { name: "样例六", users: [u2.id], employees: [a, b], bulletin: "禁止自动派给 @蓝鲸A" });
+    assert.deepEqual(room.bulletinManualIds, [b]);
+    await assert.rejects(engine.groups.update(u2, room.id, { manualOnlyEmployeeIds: [a] }), /群主/);
+    await assert.rejects(engine.groups.update(u1, room.id, { manualOnlyEmployeeIds: ["missing"] }), /群内/);
+    await (await engine.employee.for(b)).control({ action: "settings", name: "新蓝鲸" });
+    const seen = script(engine, { narrator: [{ targets: [b], reason: "擅长" }, { targets: [a], reason: "合适" }, { targets: [a], reason: "首选" }],
+      [a]: [createWork("自动核验"), "可自动"], [b]: [createWork("人工核验"), "已点名"] });
+    await engine.groups.send(u2, room.id, { text: "@蓝鲸AA 请核验" });
+    await engine.groups.send(u2, room.id, { text: "请检查样本一" });
+    await until(() => narrated.length === 1);
+    await settle(engine);
+    assert.equal(seen.length, 0);
+    await engine.groups.send(u2, room.id, { text: "请检查样本二" });
+    await waitReply(engine, room.id, "可自动");
+    await engine.groups.update(u1, room.id, { manualOnlyEmployeeIds: [a] });
+    await engine.groups.send(u2, room.id, { text: "请检查样本三" });
+    await until(() => narrated.length === 3);
+    await settle(engine);
+    await engine.groups.send(u2, room.id, { text: "@{" + b + "} 请检查样本四" });
+    await waitReply(engine, room.id, "已点名");
+    assert.deepEqual((await store.employeeGroupTasks(room.id)).map(row => [row.employee, JSON.parse(row.data).group.dispatch.route]), [[a, "automatic"], [b, "mention"]]);
+    assert.deepEqual(parseMentions("@蓝鲸A @蓝鲸AA @蓝鲸", [{ id: a, name: "蓝鲸" }, { id: b, name: "蓝鲸A" }]).map(m => m.id), [b, a]);
+  } finally { await close(); }
+});
+
+test("group dispatch: structured teamwork is scoped to the human assignment and cannot fan out from a receipt", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("主笔", u1.id), b = await make("副手", u1.id), c = await make("审稿", u1.id);
+    const group = await engine.groups.create(u1, { name: "虚构编辑部", employees: [a, b, c], users: [u2.id], manualOnlyEmployeeIds: [c] });
+    const delegate = (id: string, taskId?: string) => ({ calls: [{ id: "hand", name: "employee_task_delegate", arguments: { targetEmployeeId: id, ...(taskId ? { taskId } : {}), instructions: "请核对图例" } }] });
+    script(engine, {
+      [a]: [createWork("整理主文", "draft"), delegate(c), delegate(b), delegate(b), "整理主文中", delegate(b), createWork("另开任务"), "看到校对结果"],
+      [b]: [createWork("核对图例", "draft"), "核对中"],
+    });
+    const root = await engine.groups.send(u2, group.id, { text: "@主笔 请分工协作整理稿件和核对图例" });
+    await waitReply(engine, group.id, "整理主文中");
+    await waitReply(engine, group.id, "核对中");
+    const [task] = (await (await engine.employee.for(b)).state()).tasks;
+    assert.equal(task.group?.requester.kind, "employee");
+    assert.equal(task.group?.requester.id, a);
+    assert.equal(task.group?.dispatch?.requestSeq, root.seq);
+    assert.equal(task.group?.byOwner, false);
+    assert.equal((await groupMessages(engine, group.id)).filter(m => m.groupEvent === "delegation").length, 1);
+    await engine.groups.post(task.group!, b, { role: "assistant", delivery: true, text: "完成校对" }, true);
+    await waitReply(engine, group.id, "看到校对结果");
+    script(engine, {
+      [a]: [delegate(b, task.id), "已转达补充"],
+      [b]: [resumeWork(task.id), createWork("不应重派"), "已收到补充"],
+    });
+    await engine.groups.send(u2, group.id, { text: "@主笔 请委派副手继续核对图例并补充样本范围" });
+    await waitReply(engine, group.id, "已转达补充");
+    await waitReply(engine, group.id, "已收到补充");
+    const updated = await (await engine.employee.for(b)).findTask(task.id);
+    assert.equal(updated?.group?.requester.id, a);
+    assert.match(updated?.answer || "", /补充样本范围/);
+    assert.deepEqual((await store.employeeGroupTasks(group.id)).map(row => row.employee).sort(), [a, b].sort());
+  } finally { await close(); }
+});
+
+test("group dispatch: concurrent client and tool retries, edited payloads and restart keep a single durable assignment", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-dispatch-"));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "dispatch.sqlite");
+  const { engine, store, make, close } = await fixture(file);
+  const a = await make("青禾", u1.id);
+  const b = await make("雪松", u1.id);
+  const room = await engine.groups.create(u1, { name: "重试", employees: [a, b] });
+  const message = { text: "@青禾 请整理账目", clientMessageId: "request-0000000001" };
+  let taskId = "";
+  try {
+    const seen = script(engine, { [a]: [createWork("整理账目", "ledger"), "整理中"], [b]: [resumeWork("unknown"), createWork("重试错误"), "已拒绝"] });
+    const results = await Promise.all(Array.from({ length: 5 }, () => engine.groups.send(u1, room.id, message)));
+    await waitReply(engine, room.id, "整理中");
+    assert.equal(new Set(results.map(r => r.seq)).size, 1);
+    assert.equal(seen.length, 2);
+    const [row] = await store.employeeGroupTasks(room.id, a);
+    taskId = row.id;
+    const task = JSON.parse(row.data);
+    assert.equal(task.group.dispatch.requestSeq, results[0].seq);
+    assert.equal(task.chatSource.session, (await engine.groups.get(room.id))!.memberSessions[a]);
+    await assert.rejects(engine.groups.send(u1, room.id, { ...message, text: "@青禾 请导出报表" }), { statusCode: 409 });
+    await engine.groups.send(u1, room.id, { text: "@雪松 请核验数据" });
+    await waitReply(engine, room.id, "已拒绝");
+    assert.equal((await store.employeeGroupTasks(room.id)).length, 1);
+  } finally { await close(); }
+
+  const reopened = await Store.open(file);
+  const next = await Engine.create(reopened, new Catalog(reopened, new Subscriptions(reopened, "")), new Chrome(reopened, new ChromeBridge(), ""));
+  next.employee.closed = true;
+  try {
+    assert.equal((await next.groups.send(u1, room.id, message)).duplicate, true);
+    const sessions = (await next.groups.get(room.id))!.memberSessions;
+    const config = await next.config(), model = await next.catalog.resolve(config, "fixture/model");
+    const invoke = async (id: string, key?: string) => {
+      const tools = await Tools.create(next, await reopened.session(sessions[id]), config, new AbortController().signal, () => {});
+      try { return await tools.execute(createWork("改写的工具指令", key).calls[0], model); }
+      finally { await tools.close(); }
+    };
+    const results = await Promise.all([invoke(a, "other"), invoke(a), invoke(a, "ledger")]);
+    assert(results.every(result => result.value.exists === true && result.value.id === taskId));
+    await assert.rejects(invoke(b), /不能另建任务/);
+    assert.deepEqual((await reopened.employeeGroupTasks(room.id)).map(row => row.id), [taskId]);
+  } finally { await next.close(); await reopened.close(); }
+});
+
+test("group dispatch: concurrent explicit requests stay independent under both scheduler settings", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("青禾", u1.id);
+    const employee = await engine.employee.for(a);
+    const room = await engine.groups.create(u1, { name: "并发", employees: [a], users: [u2.id] });
+    for (const enabled of [false, true]) {
+      await employee.updateProfile(p => { p.useNewScheduler = enabled; });
+      const key = "parallel-" + enabled;
+      const replies = [1, 2].flatMap(i => [createWork("整理资料", key), "处理" + enabled + i]);
+      script(engine, { [a]: replies });
+      const [one, two] = await Promise.all([u1, u2].map((user, i) => engine.groups.send(user, room.id, { text: "@青禾 请整理资料" + i, clientMessageId: "parallel-sender-" + enabled })));
+      await waitReply(engine, room.id, "处理" + enabled + 2);
+      const tasks = (await employee.state()).tasks.filter(t => t.key === key);
+      assert.deepEqual(tasks.map(t => [t.group!.requester.id, t.group!.dispatch?.requestSeq]).sort(), [[u1.id, one.seq], [u2.id, two.seq]]);
+    }
+    script(engine, { [a]: [createWork("独立请求", "parallel-true"), "独立处理"] });
+    await engine.groups.send(u1, room.id, { text: "/new @青禾 请重新整理资料" });
+    await waitReply(engine, room.id, "独立处理");
+    assert.equal((await store.employeeGroupTasks(room.id)).length, 5);
+  } finally { await close(); }
+});
+
+test("group dispatch: a single explicit source raced across tool instances commits only once, including chained retries", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("青禾", u1.id);
+    const room = await engine.groups.create(u1, { name: "工具并发", employees: [a] });
+    const employee = await engine.employee.for(a);
+    script(engine, { [a]: ["准备处理", "准备后续"] });
+    await engine.groups.send(u1, room.id, { text: "@青禾 请检查草图" });
+    await waitReply(engine, room.id, "准备处理");
+    const session = await store.session((await engine.groups.get(room.id))!.memberSessions[a]);
+    const config = await engine.config(), model = await engine.catalog.resolve(config, "fixture/model");
+    const race = async (parentTaskId?: string) => {
+      const results = await Promise.all(["sketch", undefined, "some-other-key"].map(async key => {
+        const tools = await Tools.create(engine, session, config, new AbortController().signal, () => {});
+        try { return await tools.execute(createWork("检查草图", key, parentTaskId ? { parentTaskId, relation: "follow_up" } : {}).calls[0], model); }
+        finally { await tools.close(); }
+      }));
+      assert.equal(new Set(results.map(r => r.value.id)).size, 1);
+      assert.equal(results.filter(r => !r.value.exists).length, 1);
+      return results[0].value.id;
+    };
+    const parent = await race();
+    await employee.updateTask(parent, task => { task.status = "done"; });
+    await engine.groups.send(u1, room.id, { text: "请基于草图制作附录", taskRefs: [{ id: parent, intent: "follow_up" }] });
+    await waitReply(engine, room.id, "准备后续");
+    const child = await race(parent);
+    assert.notEqual(child, parent);
+    assert.equal((await employee.findTask(child))?.parentId, parent);
+    assert.equal((await store.employeeGroupTasks(room.id)).length, 2);
+  } finally { await close(); }
 });

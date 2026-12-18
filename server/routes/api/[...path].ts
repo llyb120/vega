@@ -2601,7 +2601,10 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
       const newAlone = Boolean(cmd && !cmd.rest && !a.images?.length && !a.files?.length);
       if (!newAlone) await engine.tokenBudget.assertCanInvoke();
       const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);
-      return await groups.send(user, id, { ...input, clientMessageId: a.clientMessageId, topicTaskId: a.topicTaskId, taskRefs: a.taskRefs });
+      // Materialization generates a new local path per upload. Bind retries to the original attachment payload.
+      const attachmentHash = a.clientMessageId && (a.images?.length || a.files?.length)
+        ? createHash("sha256").update(JSON.stringify([a.images || [], a.files || []])).digest("hex") : undefined;
+      return await groups.send(user, id, { ...input, attachmentHash, clientMessageId: a.clientMessageId, topicTaskId: a.topicTaskId, taskRefs: a.taskRefs });
     }
   }
   if (path[2] === "users") {

@@ -141,6 +141,11 @@ export type ToolContext = {
 export function employeeTools(ctx: ToolContext): Tool[] {
   const out: Tool[] = [];
   const task = ctx.kind === "task";
+  if (ctx.group && !task) out.push(tool("employee_task_delegate",
+    "用户明确要求分工时，委派一项工作给其他群成员，仅限本条请求范围。普通 @ 只通知。不得用来替代失败的续做。",
+    { targetEmployeeId: str("群成员 ID", { minLength: 1 }), instructions: instructions("分工、交付物和原始约束"),
+      taskId: str("仅补充自己曾委派的任务时，必填原任务 ID", { minLength: 1, maxLength: 128 }) },
+    ["targetEmployeeId", "instructions"]));
   out.push(tool("employee_status",
     "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数；默认过滤已结束的周期定时子任务，保留定时模板及其 scheduleStats 和进行中子任务）、最近运行、记忆计数、可用场景。传 templateId 可列出指定定时模板的历史执行子任务。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
     { taskId: str("只看这条任务的完整记录（任务 ID）；省略返回总览", { minLength: 1 }),
@@ -350,7 +355,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       // Browser work uses browser_agent; isolated task_relay_computer is retired.
       out.push(tool("task_complete",
         (ctx.asyncCoordinator ? "交付并结束当前任务。核对实做回执和最新要求，有计划时须先核验计划。" : "交付并结束当前任务。简单任务直接带 evidence；多步任务先核验计划与最新要求。") +
-        "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 写核心结论/限制（建议 100–150 字，上限 400）；若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
+        "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 直接回答问题并保留重要限制（简单任务可用一句话，上限 400 字）；若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
         { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。说明核查对象、范围、方法和实测结果，保留关键回执，不重复正文或粘贴整段日志。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
           outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps。每项必须二选一填写 changedStep 或 requirement（不可都省、不可同填）；若本拍刚改计划且未知 changedSteps 序号，先等 task_progress 返回或直接填 requirement 原文。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({
             requirement: str("一项用户要求、工作原则或 changedSteps 原文（与 changedStep 二选一，不可都省、不可同填）", { minLength: 1, maxLength: 500 }),
@@ -359,7 +364,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
             evidence: str("实际回执、验证证据或不适用/未完成的原因", { minLength: 1, maxLength: 2000 }),
           }, ["status", "evidence"]) },
           outlineReviewRetry: str("仅补交缺项时复制最近一次 outline_review_incomplete 的同名字段；只传此字段及缺项 outlineReview，不传 evidence、summary 或 deliverableRefs", { minLength: 1, maxLength: 100 }),
-          summary: str("交付摘要，1–400 字（务必控制在 150 字以内）；第一句直接回答用户，写明实际成果、重要限制或需用户处理事项，避免仅写已完成（若有交付的代码分支，须明确写明交付分支名），勿超 400 字、勿写小标题清单", { minLength: 1, maxLength: 400 }),
+          summary: str("聊天答案和详情开头，1–400 字。用通俗的话先说结果或决定性阻碍，再按需交代依据、影响判断的限制和下一步。与正文一致，不用状态、表格或详情指引开场。有交付的代码分支须写明分支名", { minLength: 1, maxLength: 400 }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
           files: { type: "array", minItems: 1, maxItems: 16, items: str("交付文件绝对路径或当前任务 browser_video 返回的 video.url", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
@@ -425,7 +430,7 @@ export const LEGACY_CHROME_TOOLS = new Set([
   "chrome_experience_search", "chrome_experience_save", "chrome_experience_feedback",
 ]);
 export const EMPLOYEE_TOOLS = new Set([
-  "employee_status", "employee_task_inspect", "employee_task_create", "employee_task_manage",
+  "employee_status", "employee_task_inspect", "employee_task_create", "employee_task_manage", "employee_task_delegate",
   "task_progress", "task_reschedule", "task_request_approval", "task_ask_user", "task_wait", "task_relay_computer", "task_complete",
   "memory_search", "memory_propose", "memory_manage",
 ]);
@@ -457,6 +462,9 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
     case "employee_status": return employee(defined({ action: "list", id: a.taskId, templateId: a.templateId, includeSilent: a.includeSilent, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
     case "employee_task_inspect":
       return employee(defined({ action: "inspect", id: a.taskId, section: a.section, region: a.region, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit }), "task");
+    case "employee_task_delegate":
+      if (!ctx.group || ctx.kind !== "chat") throw new ArgumentError("仅群聊中可委派");
+      return employee(defined({ action: "delegate", targetId: a.targetEmployeeId, text: a.instructions, id: a.taskId }));
     case "employee_task_create":
       if (ctx.recurringSpawn) throw new ArgumentError("由周期定时巡检派生的任务不能再继续派发新任务");
       if (ctx.recurringRun) {

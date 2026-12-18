@@ -179,6 +179,8 @@ export type Message = {
   taskRefs?: ChatTaskRef[];
   tasks?: { id: string; title: string; status: string }[];
   delivery?: boolean;
+  /** Host-provided quality of this delivery, independent of the task lifecycle status. */
+  deliveryQuality?: "full" | "partial";
   /** Host-set task conclusion marker on delivery/failure messages ("success" | "failed"); absent on waiting/approval prompts. */
   conclusion?: "success" | "failed";
   /** Host-set marker indicating a successful task delivery also produced a full deliverable document. */
@@ -193,7 +195,10 @@ export type Message = {
   /** Group timeline links; replyToSeq is the turn's source, even when there is no visible quote. */
   topicTaskId?: string;
   replyToSeq?: number;
-  group?: { groupId: string; name: string; seq: number; from: { kind: "user" | "employee"; id: string; name: string }; byOwner: boolean; topicTaskId?: string; bulletinHash?: string };
+  /** Set exclusively by the group host. Text in model replies and task receipts has no dispatch authority. */
+  groupEvent?: "reply" | "receipt" | "delegation";
+  delegation?: { targetId: string; requestSeq: number };
+  group?: { dispatch?: import("./group-dispatch").GroupDispatch; groupId: string; name: string; seq: number; from: { kind: "user" | "employee"; id: string; name: string }; byOwner: boolean; topicTaskId?: string; bulletinHash?: string };
   /** A group notice from the system (member joined/left, relay limit reached). */
   notice?: boolean;
   /** Legacy divider: the model context of this session starts after it (context.ts sinceNewSession). */

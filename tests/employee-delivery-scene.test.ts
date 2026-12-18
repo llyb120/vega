@@ -208,7 +208,7 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
     assert(!rows.some(m => m.role === "assistant" && !m.model && m.text?.includes("TC46") && m.text !== rows.at(-1)!.text), "no recovery message repeats the body");
     const sent = await deliveries();
     assert.equal(sent.length, 1, "one delivery to the chat");
-    assert.match(sent[0].text!, /已交付[\s\S]*方案已交付。[\s\S]*完整交付物见任务详情/);
+    assert.equal(sent[0].text, job.completion + "\n\n**已交付** · 完整交付物见任务详情。");
     assert.equal(sent[0].tasks?.[0]?.id, job.id);
 
     const session = await store.session(work);

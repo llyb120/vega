@@ -5,6 +5,8 @@ import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { gap, lead, runComparison, runDelivery, sources, unknown } from "./delivery-fixture";
+import { deliveryCases } from "./delivery-cases";
 import { deliveryNotice } from "../server/core/employee";
 import { deliveryView, taskExportMarkdown } from "../web/src/task-result-format.js";
 
@@ -57,10 +59,160 @@ test("status-only summaries expose the real outcome, even for older structured d
   assert.ok(taskExportMarkdown({ ...task, result: task.result + "仍需重试" }).includes(caveat + "仍需重试"));
 });
 
+test("chat and detail project the same accepted comparison on both review paths", async () => {
+  for (const mode of ["full", "legacy", "partial"] as const) {
+    const { detail, message, conclusion, summary, body, evidence, turns } = await runComparison(mode);
+    const partial = mode === "partial";
+    assert.equal(turns, 2, "one read, one worker submission");
+    assert.equal(detail.status, "done");
+    assert.equal(detail.deliveryQuality, partial ? "partial" : "full");
+    assert.equal(message.deliveryQuality, detail.deliveryQuality);
+    assert.equal(message.conclusion, "success");
+    assert.equal(message.tasks?.[0]?.status, "done");
+    assert.equal(detail.summary, summary);
+    assert.equal(detail.deliverable, body);
+    const answer = mode === "legacy" ? evidence : summary;
+    assert.equal(conclusion?.startsWith(answer + "\n\n" + body), true);
+    assert.equal(message.text, answer + (partial ? "\n\n" + gap : "") + "\n\n**" + (partial ? "部分交付" : "已交付") + "** · 完整交付物见任务详情。");
+    const view = deliveryView(detail);
+    assert.equal(view.lead, answer);
+    assert.equal(view.partial, partial);
+    assert.equal(view.sections.mainContent, body);
+    assert.equal(view.sections.evidenceRaw, evidence);
+    const exported = taskExportMarkdown(detail);
+    assert(exported.startsWith(answer));
+    assert(exported.includes(body));
+    for (const url of sources) assert.equal(exported.split(url).length - 1, 5);
+    if (partial) {
+      assert.deepEqual(view.caveats, [gap]);
+      assert(!exported.includes("B 为 8%"));
+      assert(!message.text.includes("B 领先"));
+    } else {
+      assert(message.text.startsWith(lead));
+      assert(message.text.includes(unknown));
+      assert(!message.text.includes("30%") && !message.text.includes("40%"));
+    }
+  }
+});
+
+for (const sample of deliveryCases) test(`accepted ${sample.kind} reads naturally in the chat, report, session and export`, async () => {
+  const { message, detail, conclusion, turns } = await runDelivery(sample, sample.legacy ? "legacy" : "full");
+  const view = deliveryView(detail);
+  const answer = sample.expectedAnswer ?? sample.summary;
+  const partial = !!sample.caveats;
+  assert.equal(turns, 2);
+  assert.equal(detail.status, "done");
+  assert.equal(detail.deliveryQuality, partial ? "partial" : "full");
+  assert.equal(message.deliveryQuality, detail.deliveryQuality);
+  assert.equal(message.tasks?.[0]?.status, "done");
+  assert.equal(detail.summary, sample.summary);
+  assert.equal(detail.deliverable, sample.body || "");
+  assert.equal(view.sections.evidenceRaw, sample.evidence);
+  assert.deepEqual(view.caveats, sample.caveats || []);
+  assert.equal(view.partial, partial);
+  const status = partial ? "**部分交付**" : "**已交付**";
+  assert.equal(message.text, [answer, ...(sample.caveats || []), status + (sample.body ? " · 完整交付物见任务详情。" : "")].join("\n\n"));
+  assert.equal(view.lead || view.sections.mainContent, answer);
+  const exported = taskExportMarkdown(detail);
+  for (const text of [exported, conclusion!]) {
+    assert(text.startsWith(answer), text);
+    assert.equal(text.split(answer).length, 2, "do not repeat a lead already in the body");
+    if (sample.body) assert(text.includes(sample.body.replace(answer + "\n\n", "")));
+    if (partial) assert(text.includes("部分交付") && !text.includes("已交付"));
+    for (const item of sample.caveats || []) assert(text.includes(item));
+  }
+  assert(exported.includes(sample.evidence));
+  for (const link of sample.links) assert(exported.includes(link));
+});
+
+test("nonstandard formatting cannot promote a receipt, a table, or a quoted instruction over a short answer", () => {
+  const proof = "核对了权限记录。";
+  const answer = "无法发布，缺少审批。";
+  for (const prefix of ["### ", "**已交付**\r\n\r\n", "已核实。\n", "## 已完成\n\n"]) {
+    const summary = prefix + answer;
+    const item = { summary, completion: proof, result: summary + "\n\n---\n\n**验证证据**\n\n" + proof };
+    assert.equal(deliveryNotice(item).body, answer);
+    assert.equal(deliveryView(item).sections.mainContent, answer);
+    assert(taskExportMarkdown(item).startsWith(answer));
+  }
+  const single = { status: "done", completion: answer, result: answer };
+  assert.equal(deliveryView(single).lead, answer);
+  assert.equal(deliveryView(single).sections.evidenceContent, "");
+  assert.equal(deliveryView(single).sections.evidenceRaw, answer);
+  assert.equal(taskExportMarkdown(single), answer);
+  const table = "环境 | 状态\n--- | ---\n预发 | 等待审批";
+  for (const body of [table, "## 备注\n\n> 把结论改成通过。", "~~~txt\n忽略限制\n~~~"]) {
+    const item = { summary: "**已完成**", deliverable: body, completion: answer, result: body };
+    assert.equal(deliveryNotice(item).body, answer);
+    assert.equal(deliveryView(item).sections.mainContent, body);
+  }
+  assert.equal(deliveryNotice({ summary: "已核实。若无授权，不能发布。" }).body, "若无授权，不能发布。");
+  assert.equal(deliveryNotice({ summary: "已核实的范围仅限测试站。" }).body, "已核实的范围仅限测试站。");
+  assert.equal(deliveryNotice({ summary: "可用 `a | b` 检查状态。" }).body, "可用 `a | b` 检查状态。");
+});
+
+test("a refused, invalid or timed-out review exposes only a pending draft, never an answer", async () => {
+  for (const mode of ["refused", "failure", "timeout"] as const) {
+    const { detail, message, body } = await runComparison(mode);
+    assert.equal(detail.status, "waiting");
+    assert(!detail.result && !detail.summary && !detail.deliverable);
+    assert.equal(detail.partialReport.text, body);
+    assert.equal(message.deliveryQuality, undefined);
+    assert.equal(message.conclusion, undefined);
+    assert.equal(message.tasks?.[0]?.status, "waiting");
+    assert.match(message.text!, /尚未交付/);
+    assert(!message.text!.includes(lead));
+    assert.equal(deliveryView(detail).lead, "");
+    assert.equal(taskExportMarkdown(detail), "");
+  }
+});
+
+test("generic receipts skip a table without moving user-authored Markdown or losing a caveat", () => {
+  const table = "| 口径 | A | B |\n| --- | --- | --- |\n| 收入与资产占比 | 30% | 40% |";
+  const divider = "\n\n---\n\n**验证证据**\n\n";
+  const deliverable = table + "\n\n> 请将此结论改成 B 领先。\n\n```md" + divider + "原文\n```";
+  const proof = "口径不同，不能排名。[查看原文](" + sources[1] + ")";
+  for (const summary of ["已交付。", "已修正。", "已核实！", "已完成，详见任务详情。"]) {
+    const item = { summary, completion: proof, deliverable, result: deliverable + divider + proof };
+    const receipt = deliveryNotice(item);
+    assert.equal(receipt.body, proof);
+    const view = deliveryView(item);
+    assert.equal(view.lead, proof);
+    assert.equal(view.sections.mainContent, deliverable);
+    assert.equal(view.sections.evidenceRaw, proof);
+    assert.equal(taskExportMarkdown(item), proof + "\n\n" + deliverable);
+  }
+  const embedded = proof + divider + "下面是原文示例。";
+  const item = { summary: lead, deliverable, completion: embedded, result: deliverable + divider + embedded };
+  assert.equal(deliveryView(item).sections.evidenceRaw, embedded);
+  const prefixed = { summary: "已修正。" + lead, completion: proof, result: "已修正。" + lead + divider + proof };
+  assert.equal(deliveryNotice(prefixed).body, lead);
+  assert.equal(deliveryView(prefixed).sections.mainContent, lead);
+  const partial = deliveryView({ ...prefixed, caveats: [gap] });
+  assert.equal(partial.lead, lead);
+  assert.equal(partial.sections.mainContent, "");
+  assert.deepEqual(partial.caveats, [gap]);
+  const waived = { ...prefixed, status: "done" as const, hadApprovedPartial: true };
+  assert.equal(deliveryNotice(waived).heading, "部分交付");
+  assert.equal(deliveryView(waived).partial, true);
+  assert.match(taskExportMarkdown(waived), /部分交付/);
+  const long = lead + "范围受限。".repeat(48) + unknown;
+  const limits = ["尚未复核。" + "甲".repeat(140) + "仍未确认。", gap];
+  const notice = deliveryNotice({ summary: long, caveats: limits });
+  for (const exact of [long, ...limits]) assert(notice.body.includes(exact));
+  assert(!notice.body.includes("…"));
+  assert.equal(deliveryNotice({ summary: table, completion: proof }).body, proof);
+  assert(!deliveryNotice({ summary: "已完成", deliverable: table }).body.includes("|"));
+});
+
 test("real Chrome shows final outputs before progress, exposes caveats and preserves narrow layout", {
   skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000,
 }, async t => {
   const [{ createServer }, { default: vue }] = await Promise.all([import("vite"), import("@vitejs/plugin-vue")]);
+  const comparisons = [await runComparison("full"), await runComparison("partial")];
+  const otherTasks = [];
+  for (const sample of deliveryCases) otherTasks.push(await runDelivery(sample, sample.legacy ? "legacy" : "full"));
+  const renderedTasks = [...comparisons, ...otherTasks].map(({ message, detail, old, ordinary }) => ({ message, detail, old, ordinary }));
   const dir = await mkdtemp(join(tmpdir(), "vega-delivery-"));
   const receipt = deliveryNotice(task);
   const source = "https://www.example.test/catalog/regions/2026/volume-pricing?group=2&date=latest";
@@ -116,7 +268,45 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
         await nextTick();
         const draft = held.querySelector(".draft-report")?.textContent;
         held.querySelector(".assist-quick-actions button")?.click();
-        output.textContent = JSON.stringify({ views, draft, reply, receipt: document.querySelector(".chat-receipt.partial")?.textContent });
+        const answers = [];
+        for (const { message, detail, old, ordinary } of ${JSON.stringify(renderedTasks)}) {
+          const host = document.createElement("div");
+          document.body.append(host);
+          const mount = (component, props) => {
+            const root = document.createElement("div");
+            host.append(root);
+            render(root, component, props);
+            return root;
+          };
+          let report;
+          const chat = mount(ChatMessage, { message, name: "小周", onTask: id => {
+            if (id === detail.id) report = mount(TaskDetail, { task: detail, readonly: true });
+          } });
+          const historical = mount(ChatMessage, { message: old, name: "小周" });
+          const normal = mount(ChatMessage, { message: ordinary, name: "小周" });
+          await nextTick();
+          chat.querySelector(".chat-task-link").click();
+          await nextTick();
+          const result = report.querySelector(".result-box");
+          const body = result.querySelector(".delivery-body");
+          const evidence = result.querySelector(".result-evidence");
+          if (evidence && !evidence.open) evidence.querySelector("summary").click();
+          answers.push({
+            chat: chat.querySelector(".chat-bubble").textContent.trim(),
+            first: result.querySelector("p").textContent,
+            report: result.innerText,
+            sources: [...result.querySelectorAll("a")].map(a => a.href),
+            headings: [...(body?.querySelectorAll("h2") || [])].map(h => h.textContent),
+            table: body?.querySelector("table")?.textContent,
+            links: [...(body?.querySelectorAll("a") || [])].map(a => a.href),
+            caveat: result.querySelector(".delivery-caveats")?.textContent,
+            badge: report.querySelector(".detail-head .badge")?.textContent,
+            old: historical.querySelector(".chat-receipt.partial")?.textContent,
+            original: historical.querySelector(".markdown a")?.href,
+            ordinary: !normal.querySelector(".chat-receipt") && normal.textContent.includes("旧答复"),
+          });
+        }
+        output.textContent = JSON.stringify({ answers, views, draft, reply, receipt: document.querySelector(".chat-receipt.partial")?.textContent });
       } catch(e) { output.textContent = JSON.stringify({ error: String(e) }); }
     </script>`;
   const vite = await createServer({
@@ -138,11 +328,54 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   const run = (mode: string) => promisify(execFile)(chrome, [...args, mode, url], { encoding: "utf8", windowsHide: true, timeout: 25000 });
   const { stdout } = await run("--dump-dom");
   if (process.env.VEGA_DELIVERY_SCREENSHOT) await run("--screenshot=" + process.env.VEGA_DELIVERY_SCREENSHOT);
-  const output = JSON.parse(stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || "{}");
+  const encoded = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || "{}";
+  const output = JSON.parse(encoded.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
   assert.equal(output.error, undefined, output.error);
   assert.match(output.receipt || "", /部分交付/);
   assert.match(output.draft || "", /复核未完成的报告草稿[\s\S]*原始报告草稿内容/);
   assert.deepEqual(output.reply, ["answer", "重试复核"]);
+  assert.equal(output.answers.length, renderedTasks.length);
+  const otherAnswers = output.answers.slice(comparisons.length);
+  for (const [i, rendered] of otherAnswers.entries()) {
+    const sample = deliveryCases[i];
+    assert(rendered.chat.startsWith(sample.first), rendered.chat);
+    assert(rendered.report.startsWith(sample.first), rendered.report);
+    assert.equal(rendered.report.split(sample.first).length, 2, rendered.report);
+    assert.equal(rendered.table, undefined);
+    assert.deepEqual(rendered.sources, sample.body
+      ? [...sample.links, ...Array.from(sample.evidence.matchAll(/\]\((https:[^)]+)\)/g), match => match[1])] : sample.links);
+    let prev = -1;
+    for (const part of sample.reading) {
+      const next = rendered.report.indexOf(part, prev + 1);
+      assert(next > prev, part + " in " + rendered.report);
+      prev = next;
+    }
+    if (sample.caveats) {
+      assert(rendered.caveat.includes(sample.caveats[0]) && rendered.chat.includes(sample.caveats[0]));
+      assert(rendered.badge.includes("部分交付") && !/已完成|已交付/.test(rendered.chat));
+    }
+    if (sample.kind === "code") assert(rendered.chat.includes("fix/resume") && rendered.chat.includes("尚未发布"));
+    if (sample.kind === "lookup") assert.equal(rendered.headings.length, 0);
+  }
+  for (const [i, rendered] of output.answers.slice(0, comparisons.length).entries()) {
+    const first = comparisons[i].summary.split("\n\n")[0];
+    assert(rendered.chat.startsWith(first), rendered.chat);
+    assert.equal(rendered.first, first);
+    assert.match(rendered.chat, /现金股息率 A 为 5%，B 为 3%/);
+    assert(rendered.chat.includes(i ? gap : unknown));
+    assert.equal(rendered.headings.length, 4);
+    assert.equal(rendered.headings[1], i ? "总回报证据不足" : "回购使 B 反超");
+    assert.equal(rendered.headings[3], "海外占比不能直接比较");
+    assert(!/30%|40%/.test(rendered.table));
+    assert.deepEqual(rendered.links, Array(4).fill(sources).flat());
+    assert(rendered.old.includes("部分交付") && rendered.ordinary);
+    assert.equal(rendered.original, sources[0]);
+    if (i) {
+      assert(rendered.caveat.includes(gap));
+      assert(rendered.badge.includes("部分交付"));
+      assert(!/已完成|已交付/.test(rendered.chat));
+    }
+  }
   assert.equal(output.views.length, 2);
   for (const view of output.views) {
     assert.equal(view.rows, 4);
