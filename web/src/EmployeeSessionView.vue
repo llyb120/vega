@@ -56,18 +56,20 @@ const errorCount = computed(() => executionMessages.value.reduce((count, m) => c
 const errorSummary = computed(() => session.value?.asyncCoordinator ? executionErrorSummary(executionMessages.value) : "");
 const reviewOutcomes = {
   received: "已收到回执", failed: "请求失败", cancelled: "已取消", first_output: "首个输出超时",
-  idle: "输出中断超时", total: "总时长超限", upstream_timeout: "上游超时",
+  idle: "输出中断超时", total: "总时长超限", handoff: "已切换至备用模型", upstream_timeout: "上游超时",
 };
 const reviewFailure = {
   length: "输出额度耗尽", silent_thinking: "只有推理输出", empty: "无正文", invalid: "格式或引用无效",
   truncated: "响应流中断", repetitive: "重复输出", byte_limit: "响应超限", thinking_limit: "推理超限",
   context: "上下文不足", http: "上游请求错误", upstream: "上游异常",
 };
+const precheckResults = { checked: "已核实", gaps: "发现缺口", superseded: "结果已过期", unsupported: "缺少回执依据" };
 function reviewTiming(a) {
   const seconds = ms => ms == null ? "无" : (ms / 1000).toFixed(2) + " 秒";
   return [
     (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
     reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
+    precheckResults[a.precheckResult], a.verifiedReceipts && "核实回执 " + a.verifiedReceipts + " 条",
     a.outputBudget && "输出上限 " + a.outputBudget + " tokens", a.outputTokens && "实际输出 " + a.outputTokens + " tokens",
     a.reusedReceipts && "复用预审回执 " + a.reusedReceipts + " 条",
     "输入 " + a.inputChars + " 字符", "首个输出 " + seconds(a.firstOutputMs), "首段正文 " + seconds(a.firstTextMs),
@@ -457,7 +459,11 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
           <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
           <template v-if="isRawOpen('tool-' + (message.seq || i))">
             <pre>{{ formatToolText(message.text) }}</pre>
-            <p v-if="message.diagnostics?.asyncPrecheck" class="session-note">已启用异步预审 · 本轮已发起 {{ message.diagnostics.asyncPrecheck.batches }} 批</p>
+            <p v-if="message.diagnostics?.asyncPrecheck" class="session-note">
+              已启用异步预审 · 本轮已发起 {{ message.diagnostics.asyncPrecheck.batches }} 批
+              <span v-if="message.diagnostics.asyncPrecheck.restoredReceipts"> · 恢复待匹配回执 {{ message.diagnostics.asyncPrecheck.restoredReceipts }} 条</span>
+              <span v-if="message.diagnostics.asyncPrecheck.invalidatedReceipts"> · 失效 {{ message.diagnostics.asyncPrecheck.invalidatedReceipts }} 条</span>
+            </p>
             <p v-for="(attempt, index) in message.diagnostics?.deliveryReview" :key="index" class="session-note">{{ reviewTiming(attempt) }}</p>
             <img
               v-for="(image, n) in message.images || []"

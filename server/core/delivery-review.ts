@@ -7,6 +7,7 @@ import {
   citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
 import { REVIEW_FAILURES, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
+import { browserCitations } from "./review-browser-citations";
 import type { Task } from "./employee";
 import type { EarlyReview } from "./early-review";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
@@ -498,7 +499,8 @@ export class DeliveryReview {
     }
     if (scope.length) needsProof = true;
     if (gaps.length) return { passed: false, basis: "receipts" as const, refs: [], missing: gaps.slice(0, 8) };
-    const key = digest([phases, proofs, brief.notes, mainInventory, ledger, scope, prior.seq, helpers.map(f => [f.seq, f.use?.ref])]);
+    const key = digest([phases, proofs.map(p => [p, raw.has(p) && createHash("sha256").update(raw.get(p)!).digest("hex")]),
+      brief.notes, mainInventory, ledger, scope, prior.seq, helpers.map(f => [f.seq, f.use?.ref])]);
     const proposal = digest(delivery);
     if (previous?.evidence === key && previous.proposal === proposal)
       return previous.decision.passed ? previous.decision : { ...previous.decision, cached: true };
@@ -509,13 +511,17 @@ export class DeliveryReview {
     const content = digest([delivery.body.trim().replace(/[ \t]+$/gm, ""), delivery.caveats,
       delivery.files.map(f => [f.name, f.sha256])]);
     const revised = previous && !previous.decision.passed && previous.content !== content;
+    const priorGaps = revised ? previous.decision.missing : !previous ? this.early?.priorGaps(task, rows) : undefined;
     const delta = !scope.length && previous && !revised && !previous.decision.passed && previous.decision.basis === "receipts";
     const evidence = delivery.evidence;
     const parts = reportSections(this.redact.text(delivery.body), delivery.files);
     if (parts.length > MAX_REVIEW_SECTIONS || delivery.files.some(f => f.truncated && textReport(f.name) && !f.report))
       return { passed: false, basis: "answer" as const, refs: [],
         missing: ["报告超过单次复核的 " + MAX_REVIEW_SECTIONS + " 段上限，请精简重复内容后再交付。"] };
-    const cited = citedSources(proofs, evidence, parts.map(p => p.body).join("\n"));
+    const reportText = parts.map(p => p.body).join("\n");
+    const explicit = citedSources(proofs, evidence, reportText);
+    const anchors = browserCitations(reportText + "\n" + evidence, proofs, raw);
+    const cited = new Set([...explicit, ...anchors.keys()]);
     // A newly identified original observation can close a gap without rerunning a tool.
     // Redisplaying an already reviewed observation does not count as new work.
     const selected = delta ? proofs.filter(p => !previous.seen.has(p.ref) ||
@@ -572,25 +578,35 @@ export class DeliveryReview {
     // failed checks, scope exclusions and the actual final text still go to the judge.
     const checked = !delta && !scope.length && !delivery.waived.length && !delivery.waivedStages?.length
       ? this.early?.matches(task, selected, raw) : undefined;
+    // A short report can cite many captures and observations. Check those as
+    // a separate evidence group alongside the whole-report and workspace audit.
+    // Keep the same two workers and shared deadline as long-form section review.
+    const browser = (p: Proof) => p.tool.startsWith("browser_") || p.tool === "ui_capture_element";
+    const split = parts.length === 1 && anchors.size >= 8 && !delta && !scope.length && !delivery.waived.length &&
+      !delivery.waivedStages?.length && !delivery.memoryCandidates?.length && selected.some(p => isSource(p) && !browser(p));
+    const jobs = split ? [parts[0], parts[0]] : parts;
     const requests = new ReviewRequests(this.signal, this.ask, attempts);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
+      const pageGroup = split && index === 1;
       const report = [body, delivery.summary, ...files.map(f => f.text)].join("\n");
-      const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence, report, selected, raw);
-      const direct = [...cited].filter(p => selected.includes(p))
+      const group = split ? selected.filter(p => browser(p) === pageGroup) : selected;
+      const { scope: hints, matches } = linkEvidence(supplement + "\n" + user, evidence, report, group, raw);
+      const direct = [...explicit].filter(p => group.includes(p))
         .sort((a, b) => Number(matches.has(b)) - Number(matches.has(a)));
-      const passages = pageEvidence(selected, raw, [user, supplement, evidence, report].join("\n"));
+      const passages = pageEvidence(group, raw, [user, supplement, evidence, report].join("\n"));
       const perPage = new Map(passages.map(p => [p.proof, p]));
       // A checked receipt only covers that exact observation. Keep both earlier
       // and later contradicting values eligible for the normal sampling window.
-      const samples = [...new Set([...direct, ...helperReceipts, ...latest.values(), ...recentMain,
-        ...siblings, ...failures, ...covered, ...summaries,
-        ...matches.keys(), ...perPage.keys(), ...selected.slice(-24).reverse()])]
-        .slice(0, Math.max(24, direct.length));
+      const priority = [...direct, ...helperReceipts, ...latest.values(), ...recentMain, ...siblings, ...failures, ...covered, ...summaries];
+      const required = new Set(priority.filter(p => !split || browser(p) === pageGroup));
+      const samples = [...new Set([...required, ...matches.keys(), ...perPage.keys(), ...group.slice(-24).reverse()])]
+        .slice(0, split ? Math.max(12, required.size) : Math.max(24, direct.length));
+      for (const p of anchors.keys()) if (group.includes(p) && !samples.includes(p)) samples.push(p);
       // Keep small tables intact; spend the remaining space on longer sources.
       // Share the allowance across the entire section to bound long transcripts.
       let extra = 32000;
       const whole = new Set<Proof>();
-      const linked = new Set([...direct, ...siblings, ...summaries]);
+      const linked = new Set([...direct, ...siblings, ...summaries].filter(p => !split || browser(p) === pageGroup));
       const candidates = samples.filter(p => raw.has(p) && (linked.has(p) || (matches.has(p) && p.tool === "bash" && !p.covers?.length)));
       for (const p of candidates.sort((a, b) => Number(linked.has(b)) - Number(linked.has(a)) ||
           raw.get(a)!.length - raw.get(b)!.length)) {
@@ -602,6 +618,11 @@ export class DeliveryReview {
       const observations = samples.map(p => {
         const full = raw.get(p);
         const match = matches.get(p);
+        const anchor = anchors.get(p);
+        if (anchor && !explicit.has(p) && !p.covers?.length && !p.probes?.length) {
+          shown.add(p.ref);
+          return { ref: p.ref, ok: p.ok, tool: p.tool, result: anchor };
+        }
         if (whole.has(p) && full) {
           shown.add(p.ref);
           return { ...p, result: full, ...(!linked.has(p) && { match }) };
@@ -642,35 +663,42 @@ export class DeliveryReview {
           const width = Math.min(4096, 320 + extra);
           const result = full.length <= width ? full : full.slice(0, Math.ceil(width / 2)) + "…" + full.slice(-Math.floor(width / 2));
           extra -= Math.max(0, result.length - 320);
-          return { ...p, result, truncated: full.length > width, match };
+          return { ...p, result, truncated: full.length > width, match, ...(anchor && { anchor }) };
         }
         if (full === p.result) shown.add(p.ref);
-        return { ...p, match };
+        return { ...p, match, ...(anchor && { anchor }) };
       });
       const prechecked = samples.filter(p => checked?.has(p)).map(p => p.ref);
       const input = this.redact.value({
         ...(prechecked.length && { prechecked, finalCheck: "已预核这些原始回执的局部依据。只复核新增结论、差异和冲突，仍须对照原始回执检查最终正文、格式、完整性和全局覆盖。预审不证明交付通过。" }),
-        ...(outline && { section: { index: index + 1, total: parts.length, file, outline } }),
+        ...(split ? { section: { index: index + 1, total: 2, focus: pageGroup
+          ? "逐项核对正文中的网页事实、记录标识和截图引用。其他分段负责文件、命令、计算与全局验收。"
+          : "负责全文、用户要求、整体覆盖、文件和计算。网页事实及逐项截图引用由并行分段核实。两段均通过才可交付。" } }
+          : outline && { section: { index: index + 1, total: parts.length, file, outline } }),
+        ...(anchors.size && (!split || pageGroup) && {
+          captureRule: "截图链接仅证明捕获。priorObservation 是同一会话、同一标签和同一网址的先前观察。核对控件值、记录和上下文，禁止仅凭顺序或链接推断画面、操作结果或对应关系。",
+        }),
         memoryCandidates: delivery.memoryCandidates,
         ...goal, user, supplement,
-        proposal: { summary: delivery.summary, body, evidence, files, caveats: delivery.caveats, waivedStages: delivery.waivedStages },
+        proposal: { summary: delivery.summary, body, evidence, files: pageGroup ? files.map(f => ({ name: f.name })) : files,
+          caveats: delivery.caveats, waivedStages: delivery.waivedStages },
         ...(hints.length > 1 && { scopeHints: hints.map(term => ({
           term, refs: samples.filter(p => matches.get(p)?.terms.includes(term)).map(p => p.ref),
         })) }),
         notes: brief.notes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
         ...(scope.length ? { latestInstruction: prior.instruction, scopeReview: scope } : {}),
-        ...(scratchUses.size ? { scratchForReview: helpers.map(f => ({
+        ...(!pageGroup && scratchUses.size ? { scratchForReview: helpers.map(f => ({
           file: f.helper, write: "main#" + f.seq, related: f.use!.ref,
         })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
         ...(covered.length && { coverageRule: "核对 covers 中每条 quote 是否支持对应的 id，特别是对象和范围。readBackOf 标记本轮写出文件的回读，可证明文件内容，不能单独证明外部事实。引用错配时请指出具体项。" }),
-        mainCoverage, ledger, phases: phases.slice(-12),
+        mainCoverage, ledger: pageGroup ? undefined : ledger, phases: phases.slice(-12),
         ...(linked.size || failures.length || samples.some(p => p.completedFor) ? {
           receiptGuide: "m00042 对应 main#42，非相邻消息。completedFor 是已完成命令的启动或等待编号，只引用实际结果 ref。requestedUrls 为请求参数，receivedAt 为回执入库时间，不能当作逐页成功或精确抓取时刻。navigationError 仅可证明访问异常。按每条原文实际内容核对，编号有误时指出正确来源。",
         } : {}),
         receipts: observations,
-        omitted: selected.length - samples.length,
-        ...(revised && { priorGaps: previous.decision.missing,
-          revisionRule: "按新正文和原始回执逐项复核。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
+        omitted: group.length - samples.length,
+        ...(priorGaps && { priorGaps,
+          revisionRule: "优先核对上次缺口、补证和受影响结论。仍按新正文和原始回执核对整体要求。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
         ...(delta ? { recheck: previous.decision.missing, previousRefs: previous.decision.refs,
           newRefs: samples.filter(p => p.ok && additions?.has(p)).map(p => p.ref) } : {}),
       });
@@ -689,11 +717,11 @@ export class DeliveryReview {
       // in a mixed stage and independent observations from the current task.
       const supported = samples.some(p => {
         if (!p.ok || !decision.refs.includes(p.ref) || (additions && !additions.has(p))) return false;
-        if (matches.size && !isSource(p)) return false;
+        if ((matches.size || split) && !isSource(p)) return false;
         const [source, seq] = p.ref.split("#");
         return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > cutoff);
       });
-      if (decision.passed && needsProof && (!supported || (scope.length && decision.basis !== "receipts"))) {
+      if (decision.passed && needsProof && (!supported || ((split || scope.length) && decision.basis !== "receipts"))) {
         decision = { passed: false, basis: "receipts", refs: [], missing: ["请引用支持本次工作结论的成功执行回执。"] };
       }
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);
@@ -703,17 +731,18 @@ export class DeliveryReview {
       let cursor = 0;
       const results: Decision[] = [];
       const worker = async () => {
-        while (cursor < parts.length) {
+        while (cursor < jobs.length) {
           const index = cursor++;
-          results[index] = await review(parts[index], index);
+          results[index] = await review(jobs[index], index);
         }
       };
-      await Promise.all(Array.from({ length: Math.min(2, parts.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(2, jobs.length) }, worker));
       const missing = [...new Set(results.flatMap(r => r.missing))];
       const decision: Decision = {
         passed: !missing.length, missing: missing.slice(0, 12),
         basis: results.some(r => r.basis === "receipts" && (!missing.length || !r.passed)) ? "receipts" : "answer",
-        refs: [...new Set(results.flatMap(r => r.refs))].slice(0, 24),
+        refs: [...new Set([...(split ? results.flatMap(r => r.refs.slice(0, 1)) : []),
+          ...results.flatMap(r => r.refs)])].slice(0, 24),
         ...(!missing.length && results[0].excluded && { excluded: results[0].excluded }),
       };
       if (decision.passed && delivery.memoryCandidates?.length && !delivery.waived.length &&
@@ -722,6 +751,7 @@ export class DeliveryReview {
           results.every(r => r.basis === "receipts" && r.approvedMemories?.includes(m.id))).map(m => m.id);
       }
       this.previous = { goal: goalKey, evidence: key, proposal, content, seen, shown, decision };
+      this.early?.rememberGaps(task, decision.missing);
       return decision;
     } catch (error) {
       this.signal.throwIfAborted();

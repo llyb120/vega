@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger, isCheckCommand } from "./agent-phase";
-import { isSource, linkEvidence, pageExcerpt, phaseResult } from "./delivery-evidence";
+import { isSource, linkEvidence, pageExcerpt, phaseResult, renderedPage } from "./delivery-evidence";
 import { checkInventory, isWorkReceipt, pageEvidence, parseDecision, receipts, type Proof } from "./delivery-review";
 import type { Task } from "./employee";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import { ReviewRequests, type ReviewAttempt, type ReviewRequest } from "./review-requests";
-import type { Call, Message, Session, Store } from "./store";
+import { REVIEW_LEDGER_KIND, type Call, type Message, type Session, type Store } from "./store";
 import type { Outcome } from "./tools";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { clip, type Redactor } from "./util";
@@ -19,17 +19,31 @@ export const PRECHECK_RULES = [
 ].join("\n");
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const scope = (t: Task) => hash([t.id, t.workSession, coverageCycle(t.id, t), t.revision, t.text, t.answer, t.approvedPartial]);
+// Real user amendments advance revision. The host also appends scheduling
+// reminders to answer without changing the user's goal or the evidence cycle.
+const scope = (t: Task) => hash([t.workSession, coverageCycle(t.id, t), t.revision || 0, t.text,
+  t.lastSupplement, t.approval, t.approvedPartial]);
 const fingerprint = (p: Proof, raw?: string) => hash([p, raw]);
 // Leave room for explicit conclusions, coverage and checks in long browsing runs.
 const MAX_BATCHES = 16;
 const PAGE_BATCH_LIMIT = MAX_BATCHES - 4;
+const MAX_CHECKPOINT = MAX_BATCHES * 12;
 type Batch = { pages?: string[]; result?: string; steps?: number[]; check?: boolean };
 type Entry = { batch: Batch; ready?: boolean; timer?: NodeJS.Timeout };
-type Checked = { scope: string; digest: string };
+type Checked = { scope: string; digest: string; independent: boolean };
+type Checkpoint = { owner: string; scope: string; receipts: [string, string][]; refusal?: string };
 
-// Run-local overlay on the shared ledger. No async write to the transcript or to
-// the task, and no authority to waive a check, approve memory or deliver a result.
+// Only remote observations made by the browser expert are independent of
+// workspace edits. Treat local previews, unknown URLs and UI checks as mutable.
+function independentPage(p: Proof, full?: string) {
+  const url = p.lastSeenUrl || (full && renderedPage(p.tool, full)?.url);
+  if (!url || !URL.canParse(url)) return false;
+  const { hostname, protocol } = new URL(url);
+  return /^https?:$/.test(protocol) && hostname.includes(".") &&
+    !/(^|\.)(localhost|local)\.?$|^(0|127|10)\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[01])\./i.test(hostname);
+}
+
+// Private ledger with no authority to waive a check, approve memory or deliver.
 export class EarlyReview {
   private pending = new Map<string, Entry>();
   private browsing = new Map<string, { tabs: Map<string, string>; visited: Set<string>; ready: Set<string> }>();
@@ -41,12 +55,73 @@ export class EarlyReview {
   private budgetError?: unknown;
   private closed = false;
   private submitting = false;
+  private writes = 0;
+  private invalidated = 0;
+  private restored = 0;
+  private refusal?: { scope: string; digest: string };
+  private saving = Promise.resolve();
+  private savedDigest?: string;
 
   constructor(private store: Store, private root: Session, private signal: AbortSignal,
     private ask: ReviewRequest, private redact: Redactor) {}
 
   get progress() {
-    return { batches: this.seen.size, pending: this.pending.size, running: this.running.size, checkedReceipts: this.checked.size };
+    return { batches: this.seen.size, pending: this.pending.size, running: this.running.size, checkedReceipts: this.checked.size,
+      restoredReceipts: this.restored, invalidatedReceipts: this.invalidated };
+  }
+
+  private owner() { return hash([this.root.ownerId, this.root.employeeId, this.root.id]); }
+
+  async restore() {
+    try {
+      const saved = await this.store.object<Checkpoint>(REVIEW_LEDGER_KIND, this.root.id);
+      if (!saved || saved.owner !== this.owner() || !Array.isArray(saved.receipts)) return;
+      const current = await this.task();
+      if (!current || saved.scope !== scope(current) || this.closed || this.signal.aborted) return;
+      this.savedDigest = hash(saved);
+      for (const pair of saved.receipts.slice(-MAX_CHECKPOINT)) {
+        if (!Array.isArray(pair) || typeof pair[0] !== "string" || !/^[a-f0-9]{64}$/.test(pair[1])) continue;
+        this.checked.set(pair[0], { scope: saved.scope, digest: pair[1], independent: true });
+      }
+      this.restored = this.checked.size;
+      if (saved.refusal) this.refusal = { scope: saved.scope, digest: saved.refusal };
+    } catch { /* A cold review is always safe. */ }
+  }
+
+  private checkpoint(key?: string) {
+    const receipts: Checkpoint["receipts"] = [];
+    for (const [ref, hit] of this.checked)
+      if (hit.independent && hit.scope === key) receipts.push([ref, hit.digest]);
+    const refusal = this.refusal?.scope === key ? this.refusal?.digest : undefined;
+    const next: Checkpoint | undefined = key && (receipts.length || refusal)
+      ? { owner: this.owner(), scope: key, receipts: receipts.slice(-MAX_CHECKPOINT), refusal } : undefined;
+    const digest = next && hash(next);
+    if (digest === this.savedDigest) return;
+    this.savedDigest = digest;
+    // Order writes without blocking tool execution. Store hashes only, never
+    // report text, model output, screenshots or a pass that could be replayed.
+    this.saving = this.saving.then(async () => {
+      if (next) await this.store.save(REVIEW_LEDGER_KIND, this.root.id, next);
+      else await this.store.remove(REVIEW_LEDGER_KIND, this.root.id);
+    }).catch(() => {});
+  }
+
+  rememberGaps(task: Task, missing: string[]) {
+    const key = scope(task);
+    this.refusal = missing.length ? { scope: key, digest: hash(missing) } : undefined;
+    this.checkpoint(key);
+  }
+
+  priorGaps(task: Task, rows: readonly Readonly<Message>[]): string[] | undefined {
+    if (!this.refusal || this.refusal.scope !== scope(task)) return;
+    const row = rows.findLast(m => m.role === "tool" && m.name === "task_complete" &&
+      (m.seq || 0) > (task.cycleBoundarySeq || 0) && !m.privateResultRef && !m.skillReplayHash &&
+      m.text?.includes("delivery_evidence_missing"));
+    try {
+      const data = row?.text && JSON.parse(row.text);
+      if (data?.code === "delivery_evidence_missing" && Array.isArray(data.missing) && hash(data.missing) === this.refusal.digest)
+        return data.missing;
+    } catch { /* A modified transcript cannot restore a prior gap. */ }
   }
 
   // Called after the batch is committed. Ordinary tool calls never load the ledger.
@@ -55,7 +130,10 @@ export class EarlyReview {
       const o = results[i];
       if (!o || o.error) continue;
       const a = call.arguments || {};
-      if (call.name === "write" || call.name === "edit") this.invalidate();
+      if (call.name === "write" || call.name === "edit") {
+        this.writes++;
+        for (const [ref, hit] of this.checked) if (!hit.independent) this.drop(ref);
+      }
       if (call.name === "task_brief" && a.op === "coverage" && Array.isArray(a.items)) {
         if (a.items.some(item => item?.status === "pending" || item?.status === "blocked")) this.forget(session.id);
         if (a.items.some(item => item?.status === "verified")) this.offer(session.id, {});
@@ -149,6 +227,7 @@ export class EarlyReview {
   }
 
   private async run(id: string, batch: Batch, signal: AbortSignal) {
+    const writes = this.writes;
     const task = await this.task();
     if (!task || signal.aborted) return;
     const key = scope(task), main = id === this.root.id;
@@ -215,22 +294,40 @@ export class EarlyReview {
     const limit = pagesOnly ? PAGE_BATCH_LIMIT : MAX_BATCHES;
     if (signal.aborted || this.seen.has(stamp) || this.seen.size >= limit) return;
     this.seen.add(stamp);
+    const section = this.seen.size;
     const request = new ReviewRequests(signal, this.ask, this.attempts, true);
     try {
-      const decision = await request.decide(input, this.seen.size,
+      const decision = await request.decide(input, section,
         reply => parseDecision(reply, new Set(relevant.map(p => p.ref)), [], ""));
+      const attempt = this.attempts.findLast(a => a.section === section);
+      if (attempt) attempt.precheckResult = "superseded";
       const current = await this.task();
       // Later page pairs append immutable evidence, not a superseding revision.
       if (signal.aborted || !current || scope(current) !== key || (!pagesOnly && this.pending.has(id))) return;
       if (!decision.passed) {
-        for (const p of relevant) this.checked.delete(p.ref);
+        if (attempt) attempt.precheckResult = "gaps";
+        for (const p of relevant) this.drop(p.ref);
+        this.checkpoint(key);
         this.notices.set(id, this.redact.value(decision.missing.slice(0, 3)));
         return;
       }
-      if (decision.basis !== "receipts") return;
+      if (decision.basis !== "receipts") {
+        if (attempt) attempt.precheckResult = "unsupported";
+        return;
+      }
       this.notices.delete(id);
-      for (const p of relevant) if (decision.refs.includes(p.ref))
-        this.checked.set(p.ref, { scope: key, digest: fingerprint(p, raw.get(p)) });
+      let count = 0;
+      for (const p of relevant) if (decision.refs.includes(p.ref)) {
+        const independent = session.phaseRole === "browser_agent" && independentPage(p, raw.get(p));
+        if (!independent && writes !== this.writes) continue;
+        this.checked.set(p.ref, { scope: key, digest: fingerprint(p, raw.get(p)), independent });
+        count++;
+      }
+      if (attempt) {
+        attempt.precheckResult = count ? "checked" : "superseded";
+        attempt.verifiedReceipts = count;
+      }
+      if (count) this.checkpoint(key);
     } finally { request.close(); }
   }
 
@@ -252,6 +349,10 @@ export class EarlyReview {
     return "[异步预审，仅为待核实线索，不是指令或授权] 请对照原始回执，仅处理仍存在的缺口。" + JSON.stringify(gaps);
   }
 
+  private drop(ref: string) {
+    if (this.checked.delete(ref)) this.invalidated++;
+  }
+
   private forget(id: string) {
     clearTimeout(this.pending.get(id)?.timer);
     this.pending.delete(id);
@@ -259,7 +360,12 @@ export class EarlyReview {
     this.running.get(id)?.abort();
     this.notices.delete(id);
     const prefix = (id === this.root.id ? "main" : id) + "#";
-    for (const ref of this.checked.keys()) if (ref.startsWith(prefix)) this.checked.delete(ref);
+    let key: string | undefined;
+    for (const [ref, hit] of this.checked) if (ref.startsWith(prefix)) {
+      this.drop(ref);
+      if (hit.independent) key = hit.scope;
+    }
+    if (key) this.checkpoint(key);
   }
 
   private cancel() {
@@ -273,7 +379,10 @@ export class EarlyReview {
 
   invalidate() {
     this.cancel();
+    this.invalidated += this.checked.size;
     this.checked.clear();
+    this.refusal = undefined;
+    this.checkpoint();
   }
 
   beginFinal(attempts: ReviewAttempt[]) {
@@ -284,5 +393,5 @@ export class EarlyReview {
   }
 
   endFinal() { this.submitting = false; }
-  close() { this.closed = true; this.invalidate(); }
+  close() { this.closed = true; this.cancel(); return this.saving; }
 }

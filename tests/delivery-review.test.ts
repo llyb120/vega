@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { browserObservations, DeliveryReview, isNewWork } from "../server/core/delivery-review";
+import { browserCitations } from "../server/core/review-browser-citations";
+import type { Proof } from "../server/core/delivery-review";
 import { Store, type Message } from "../server/core/store";
 import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Redactor } from "../server/core/util";
@@ -669,4 +671,79 @@ test("poll results, same-turn table headers and failed browser navigation retain
     assert.equal(input.receipts.find((r: any) => r.ref === "main#3").result, other);
     assert.equal(input.receipts.find((r: any) => r.ref === "main#6").navigationError, "ERR_CONNECTION_REFUSED");
   } finally { await store.close(); }
+});
+
+test("a dense short report checks captures in parallel with global acceptance and requires both decisions", async t => {
+  const { root, store, task, signal, redact } = await fixture();
+  t.after(() => store.close());
+  const child = await store.newSession({ phaseParent: root.id, phaseRole: "browser_agent",
+    taskId: task.id, employeeId: root.employeeId, ownerId: root.ownerId });
+  await recordPhaseInBrief(store, root.id, { phaseSession: child.id, seq: 1, role: "browser_agent",
+    status: "completed", task: "核查", result: "已逐项核对" });
+  const citations: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const url = "https://example.test/page/" + i, capture = "/api/files/image" + i + ".png";
+    const id = "abcdef88-1234-1111-bbbb-12345678900" + i;
+    citations.push(id + " ![截图](" + capture + ")");
+    const add = (name: string, data: object) => store.append(child.id, { role: "tool", name, text: JSON.stringify(data) });
+    await add("browser_act", { tab: "a", url, text: "设置", elements: '[1] input val="6" editable [overlay]' });
+    await add("browser_eval", { tab: "a", value: "查询结果" });
+    await add("ui_capture_element", { tabTag: "a", pageUrl: url, url: capture });
+    await add("browser_act", { tab: "b", url: "https://example.test/records/" + id, text: "完成" });
+  }
+  const inputs: any[] = [];
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  const checker = new DeliveryReview(store, root, signal.signal, async raw => {
+    const input = JSON.parse(raw);
+    inputs.push(input);
+    if (inputs.length === 2) release();
+    await ready;
+    if (input.section.index === 2)
+      return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["第 3 项单位不符"] });
+    return verdict(["main#1"]);
+  }, redact);
+  const rows: Message[] = [{ seq: 1, role: "tool", name: "read", text: "对照表" }];
+  const proposal = { ...delivery, body: citations.join("\n") };
+  const result = await checker.check(task, rows, proposal);
+  assert.equal(inputs.length, 2);
+  assert.equal(result.passed, false);
+  assert.deepEqual(result.missing, ["第 3 项单位不符"]);
+  assert(inputs.every(x => x.proposal.body === proposal.body && x.section.total === 2));
+  assert.deepEqual(inputs[0].receipts.map((r: any) => r.ref), ["main#1"]);
+  const pages = inputs[1].receipts;
+  const captures = pages.filter((r: any) => r.tool === "ui_capture_element");
+  assert.equal(captures.length, 5);
+  for (const shot of captures) {
+    const observed = pages.find((r: any) => r.ref === shot.result.priorObservation);
+    assert.match(observed.result.controls[0], /val="6"/);
+    assert.equal(observed.result.tab, shot.result.tabTag);
+  }
+  for (const row of citations) assert(pages.some((r: any) => r.result.url?.includes(row.split(" ")[0])));
+  const forged = await new DeliveryReview(store, root, signal.signal, async () => verdict(["main#1"]), redact)
+    .check(task, rows, proposal);
+  assert(!forged.passed && "unavailable" in forged);
+  const pass = await new DeliveryReview(store, root, signal.signal, async raw =>
+    verdict([JSON.parse(raw).receipts[0].ref]), redact).check(task, rows, proposal);
+  assert(pass.passed && "refs" in pass && pass.refs.length === 2);
+});
+
+test("capture URLs never borrow values from another page, tab, expert, failed or private observation", () => {
+  const url = "https://example.test/form", file = "/api/files/a.png";
+  const capture: Proof = { ref: "a#3", tool: "ui_capture_element", ok: true, result: "" };
+  const page: Proof = { ref: "a#1", tool: "browser_view", ok: true, result: "" };
+  const form = { tab: "x", url, elements: 'input val="6"\npassword val="hidden"' };
+  const shot = JSON.stringify({ tabTag: "x", pageUrl: url, url: file });
+  const inspect = (proof: Proof, content?: object) => {
+    const raw = new Map([[capture, shot]]);
+    if (content) raw.set(proof, JSON.stringify(content));
+    return [...browserCitations(file, [proof, capture], raw).values()];
+  };
+  const valid = inspect(page, form);
+  assert.equal(valid.length, 2);
+  assert(!JSON.stringify(valid).includes("hidden"));
+  for (const result of [inspect(page, { ...form, url: url + "2" }), inspect(page, { ...form, tab: "y" }),
+    inspect({ ...page, ref: "b#1" }, form), inspect({ ...page, ok: false }, form), inspect(page)]) {
+    assert.deepEqual(result, [{ url: file, pageUrl: url, tabTag: "x" }]);
+  }
 });
