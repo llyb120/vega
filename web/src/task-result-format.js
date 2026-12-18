@@ -259,14 +259,19 @@ export function deliveryView(task, parsed = parseTaskResultSections(task)) {
   const evidence = withoutCaveats(raw, caveats);
   let main = parsed.mainContent || (!task?.result ? String(task?.deliverable || "").trim() : "");
   if (main === original && !task?.deliverable) main = evidence && isDeliveryStatusOnly(summary) ? "" : summary;
-  // When the archive already starts with the answer, keep the body intact.
-  // For a partial result, place a separate summary before its caveats.
+  // With a partial delivery the caveats precede the body. Promote an exact
+  // opening paragraph to the lead so readers get the answer before its limits.
   let lead = answer;
-  if (main === answer && partial) main = "";
-  else if (main === answer || main.startsWith(answer + "\n") || (!main && answer === evidence)) lead = "";
+  if (partial && answer && (main === answer || main.startsWith(answer + "\n\n")))
+    main = main.slice(answer.length + 2);
+  else if (main === answer || main.startsWith(answer + "\n")) lead = "";
   // Preserve a historical table or other non-prose summary in the full report.
   if (summary && summary !== answer && !isDeliveryStatusOnly(summary) && summary !== evidence &&
       main !== summary && !main.startsWith(summary + "\n")) main = [main, summary].filter(Boolean).join("\n\n");
+  // A one-sentence lookup may have only a single, self-contained evidence
+  // field. Show it once as the answer and retain the original for export.
+  if (!main && lead && lead === evidence)
+    return { lead, partial, caveats, sections: { mainContent: "", evidenceRaw: evidence, evidenceContent: "", evidenceCount: 0 } };
   const sections = evidence === parsed.evidenceRaw && main === parsed.mainContent ? parsed :
     { mainContent: main, evidenceRaw: evidence, ...evidenceFields(evidence) };
   return { lead, partial, caveats, sections };

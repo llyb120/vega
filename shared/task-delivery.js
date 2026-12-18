@@ -24,11 +24,23 @@ export function withoutCaveats(raw, caveats) {
   return !after || /^\n\[宿主 Git 审计\] [^\n]+$/.test(after) ? (raw.slice(0, at) + after).trim() : raw;
 }
 
-// A one-turn summary is already bounded and reviewed with the report. Never
-// shorten it to fit a caveat, or mine headings, cells or sentences for a verdict.
+// Old workers sometimes wrapped a standalone receipt in a heading or bold
+// markup. Normalize only the summary field. Never search a report for commands
+// or try to extract a conclusion from one of its headings.
+function normalizeSummary(original) {
+  const unhead = text => text.replace(/^#{1,6}[ \t]+(?=\S)/, "");
+  const text = unhead(original);
+  const first = text.split("\n", 1)[0].trim();
+  const label = first.replace(/^\*\*(.+)\*\*$/, "$1");
+  if (isDeliveryStatusOnly(label)) return unhead(text.slice(first.length).trim()) || label;
+  return text.replace(/^(?:已交付|已核实|已修正|已完成)[。！!]\s*(?=\S)/, "");
+}
+
+// Keep a whole accepted answer. A Markdown table need not have outer pipes.
 function shortAnswer(text) {
   if (!text || text.length > 800 || [...text].length > 400 || isDeliveryStatusOnly(text)) return "";
-  if (/^(?:```|~~~|>|#{1,6}\s|!\[)/.test(text) || /^[ \t]*(?::?-{3,}:?[ \t]*)?\|/m.test(text)) return "";
+  if (/^(?:#{1,6}\s|!\[)/.test(text) || /^[ \t]*(?:```|~~~|>|\|)/m.test(text)) return "";
+  if (/^[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?$/m.test(text)) return "";
   return text;
 }
 
@@ -37,8 +49,7 @@ export function deliveryAnswer(task) {
   const caveats = [...new Set((Array.isArray(task?.caveats) ? task.caveats : []).map(clean).filter(Boolean))];
   const partial = isPartialDelivery(task) || caveats.length > 0;
   const original = clean(task?.summary);
-  // Ignore a separate status sentence only in the designated summary field.
-  const summary = original.replace(/^(?:已交付|已核实|已修正|已完成)(?:[。！!]\s*|\n+)(?=\S)/, "");
+  const summary = normalizeSummary(original);
   const body = clean(task?.deliverable);
   const evidence = withoutCaveats(clean(task?.completion), caveats);
   const answer = shortAnswer(summary) || shortAnswer(body) || shortAnswer(evidence) ||

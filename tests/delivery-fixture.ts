@@ -19,7 +19,18 @@ export const gap = "缺少 B 的实际回购金额，无法判断谁的股息加
 const cash = "现金股息率 A 为 5%，B 为 3%。营业利润率 A 为 18%，B 为 12%。";
 const total = "计入回购后，A 为 6%，B 为 8%。";
 
-export async function runComparison(mode: "full" | "partial" | "legacy" | "refused" | "failure" | "timeout") {
+type Mode = "full" | "partial" | "legacy" | "refused" | "failure" | "timeout";
+
+export interface DeliveryFixture {
+  text: string;
+  documents: string;
+  summary: string;
+  evidence: string;
+  body?: string;
+  caveats?: string[];
+}
+
+export async function runComparison(mode: Mode) {
   const partial = mode === "partial", legacy = mode === "legacy";
   const documents = [
     "A 第一年，现金股息率 5%，回购率 1%，合计 6%，营业利润率 18%，海外收入占比 30%。",
@@ -49,8 +60,15 @@ export async function runComparison(mode: "full" | "partial" | "legacy" | "refus
   const summary = legacy ? "已交付。" : answer;
   const evidence = (legacy ? answer + "\n\n" : "") + "逐项核对第一年年报的股息、实际回购与营业利润口径。" + links;
 
+  const text = "按这两份虚构年报比较第一年的现金分红、经营效率和含回购的回报，证据不足请列明。";
+  return runDelivery({ text, documents, summary, evidence, body, caveats: partial ? [gap] : undefined }, mode);
+}
+
+export async function runDelivery(fixture: DeliveryFixture, mode: Mode = "full") {
+  const { text, documents, summary, evidence, body = "", caveats } = fixture;
+  const legacy = mode === "legacy";
   const store = await Store.open(":memory:");
-  const dir = await mkdtemp(join(tmpdir(), "vega-comparison-"));
+  const dir = await mkdtemp(join(tmpdir(), "vega-delivery-case-"));
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   try {
@@ -61,13 +79,12 @@ export async function runComparison(mode: "full" | "partial" | "legacy" | "refus
       provider: { p: { api: "openai-completions", baseURL: "https://unused.test",
         models: { test: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } },
     });
-    const employee = await engine.employee.for((await engine.employee.create({ name: "比较" }, "owner")).id);
+    const employee = await engine.employee.for((await engine.employee.create({ name: "样例" }, "owner")).id);
     if (!legacy) {
       await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
       await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
     }
     const chat = await employee.chat("owner");
-    const text = "按这两份虚构年报比较第一年的现金分红、经营效率和含回购的回报，证据不足请列明。";
     const id: string = (await employee.execute("", { action: "add", kind: "todo", text })).value.id;
     const old = "**部分交付**\n\n旧答复，仍缺凭证。[原文](" + sources[0] + ")";
     await store.append(chat.id, { role: "assistant", text: old, delivery: true });
@@ -88,7 +105,7 @@ export async function runComparison(mode: "full" | "partial" | "legacy" | "refus
       if (++turns === 1) return { role: "assistant", model: model.selection, calls: [{ id: "read", name: "read", arguments: { path } }] };
       if (turns > 4) throw Error("unexpected extra worker turn");
       return { role: "assistant", model: model.selection, text: turns === 2 ? body : "",
-        calls: [{ id: "submit" + turns, name: "task_complete", arguments: { summary, evidence, ...(partial && { caveats: [gap] }) } }] };
+        calls: [{ id: "submit" + turns, name: "task_complete", arguments: { summary, evidence, ...(caveats && { caveats }) } }] };
     };
     await employee.update(s => { employee.task(s, id).status = "running"; });
     employee.busy.set(id, { session: "", computer: false });
@@ -100,14 +117,16 @@ export async function runComparison(mode: "full" | "partial" | "legacy" | "refus
     const message = messages.at(-1)!;
     assert.equal(message.tasks?.[0]?.id, id, JSON.stringify(messages));
     const log = await store.messages(detail.workSession);
-    assert.match(workerRules, /按用户关心的问题分节/);
-    assert.match(summaryRule, /标准不同时分别说清谁占优/);
+
+    assert.match(workerRules, /简单查询一句话/);
+    assert.match(summaryRule, /直接回答|先说结果/);
+    assert.doesNotMatch(workerRules + summaryRule, /两三个关键事实|分别说清谁占优/);
     assert.equal(reviews.length, legacy ? 0 : mode === "timeout" ? 2 : 1);
     for (const review of reviews) {
       assert.equal(review.proposal.summary, summary);
       assert.equal(review.proposal.body, body);
       assert.equal(review.proposal.evidence, evidence);
-      assert.deepEqual(review.proposal.caveats, partial ? [gap] : undefined);
+      assert.deepEqual(review.proposal.caveats, caveats);
       assert.equal(review.receipts.length, 1);
       assert.equal(review.receipts[0].tool, "read");
       for (const line of documents.split("\n")) assert.ok(review.receipts[0].result.includes(line), review.receipts[0].result);
