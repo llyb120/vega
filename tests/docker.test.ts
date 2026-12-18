@@ -193,6 +193,7 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
 
 test("Docker runtime provides target-platform Go and Python 3 on the isolated task PATH", () => {
   const paths = tenantEnvironment({ home: "/private/home", name: "vega_u10001", tmp: "/private/tmp" }).PATH.split(":");
+  assert(paths.includes("/private/home/.local/bin"));
   assert(paths.includes("/usr/local/bin"));
   assert(paths.includes("/usr/bin"));
   for (const file of ["Dockerfile", "Dockerfile.mysql"]) {
@@ -201,11 +202,15 @@ test("Docker runtime provides target-platform Go and Python 3 on the isolated ta
     assert.match(runtime, /COPY --from=golang:1\.26-bookworm \/usr\/local\/go \/usr\/local\/go/);
     const packages = runtime.match(/apt-get install -y --no-install-recommends\s+\\([\s\S]*?)&&/)?.[1] || "";
     assert.match(packages, /\bpython3\b/);
+    assert.match(packages, /\bpython3-pip\b/);
+    assert.match(packages, /\bpython3-venv\b/);
     for (const tool of ["curl", "jq", "wget", "unzip", "zip", "procps", "file", "dnsutils", "ffmpeg"])
       assert.match(packages, new RegExp(`\\b${tool}\\b`), `${file} must install ${tool}`);
+    assert.match(runtime, /break-system-packages = true.*\/etc\/pip\.conf/);
     assert.match(runtime, /ln -s \/usr\/local\/go\/bin\/go \/usr\/local\/go\/bin\/gofmt \/usr\/local\/bin\//);
     assert.match(runtime, /&& go version/);
     assert.match(runtime, /&& python3 --version/);
+    assert.match(runtime, /&& python3 -m pip --version/);
     assert.match(runtime, /&& ffmpeg -version/);
   }
 });

@@ -17,7 +17,7 @@ export function serviceEnvironment(env = process.env) {
 }
 export function tenantEnvironment(identity, extra = {}) {
   // In particular, never inherit the service's database, vault, provider or Kubernetes credentials.
-  const env = { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8", HOME: identity.home, USER: identity.name,
+  const env = { PATH: `${join(identity.home, ".local/bin")}:/usr/local/bin:/usr/bin:/bin`, LANG: "C.UTF-8", HOME: identity.home, USER: identity.name,
     LOGNAME: identity.name, TMPDIR: identity.tmp, XDG_CONFIG_HOME: join(identity.home, ".config"),
     XDG_CACHE_HOME: join(identity.home, ".cache") };
   for (const [key, value] of Object.entries(extra)) {
