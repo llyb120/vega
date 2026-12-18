@@ -141,6 +141,11 @@ export type ToolContext = {
 export function employeeTools(ctx: ToolContext): Tool[] {
   const out: Tool[] = [];
   const task = ctx.kind === "task";
+  if (ctx.group && !task) out.push(tool("employee_task_delegate",
+    "用户明确要求分工时，委派一项工作给其他群成员，仅限本条请求范围。普通 @ 只通知。不得用来替代失败的续做。",
+    { targetEmployeeId: str("群成员 ID", { minLength: 1 }), instructions: instructions("分工、交付物和原始约束"),
+      taskId: str("仅补充自己曾委派的任务时，必填原任务 ID", { minLength: 1, maxLength: 128 }) },
+    ["targetEmployeeId", "instructions"]));
   out.push(tool("employee_status",
     "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数；默认过滤已结束的周期定时子任务，保留定时模板及其 scheduleStats 和进行中子任务）、最近运行、记忆计数、可用场景。传 templateId 可列出指定定时模板的历史执行子任务。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
     { taskId: str("只看这条任务的完整记录（任务 ID）；省略返回总览", { minLength: 1 }),
@@ -425,7 +430,7 @@ export const LEGACY_CHROME_TOOLS = new Set([
   "chrome_experience_search", "chrome_experience_save", "chrome_experience_feedback",
 ]);
 export const EMPLOYEE_TOOLS = new Set([
-  "employee_status", "employee_task_inspect", "employee_task_create", "employee_task_manage",
+  "employee_status", "employee_task_inspect", "employee_task_create", "employee_task_manage", "employee_task_delegate",
   "task_progress", "task_reschedule", "task_request_approval", "task_ask_user", "task_wait", "task_relay_computer", "task_complete",
   "memory_search", "memory_propose", "memory_manage",
 ]);
@@ -457,6 +462,9 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
     case "employee_status": return employee(defined({ action: "list", id: a.taskId, templateId: a.templateId, includeSilent: a.includeSilent, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
     case "employee_task_inspect":
       return employee(defined({ action: "inspect", id: a.taskId, section: a.section, region: a.region, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit }), "task");
+    case "employee_task_delegate":
+      if (!ctx.group || ctx.kind !== "chat") throw new ArgumentError("仅群聊中可委派");
+      return employee(defined({ action: "delegate", targetId: a.targetEmployeeId, text: a.instructions, id: a.taskId }));
     case "employee_task_create":
       if (ctx.recurringSpawn) throw new ArgumentError("由周期定时巡检派生的任务不能再继续派发新任务");
       if (ctx.recurringRun) {

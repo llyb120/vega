@@ -998,6 +998,7 @@ export class Tools {
     const ctx = !this.session.readOnly ? {
       kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
+      ...(this.session.groupId && this.session.employeeId && !this.session.taskId && { group: true }),
     } : undefined; // Wire schemas are stable; executeInner uses the actual caller's ToolContext.
     const offersPhase = this.offersPhaseTools;
     const foregroundSecs = bashYieldSecs(this.session);
@@ -1885,7 +1886,20 @@ export class Tools {
       };
     }
     if (internal) {
-      const result = internal.tool === "chrome" ? await this.chrome(a) : await this.employee(internal, call.name, rest);
+      let result: Outcome;
+      if (internal.tool === "chrome") result = await this.chrome(a);
+      else if (this.session.groupId && !this.session.taskId && (a.action === "add" || a.action === "delegate")) {
+        assert(!this.batchCalls?.some(c => c.name === "employee_task_manage"), "群任务管理与新派单不能同批执行");
+        const source = await this.engine.store.lastMessage(this.session.id, "user");
+        assert(source?.group && source.group.groupId === this.session.groupId, "群任务缺少有效来源");
+        if (a.action === "delegate") {
+          this.refuseSecrets(call.name, { text: a.text }, rest);
+          result = { value: await this.engine.groups.delegate(this.session.id, source.group, a.targetId, a.text, a.id) };
+        } else {
+          result = await this.engine.groups.createOnce(this.session.id, source.group, a.parentTaskId,
+            () => this.employee(internal!, call.name, rest));
+        }
+      } else result = await this.employee(internal, call.name, rest);
       // A structured refusal is still an unsuccessful tool call. Keep its recovery
       // instructions in the transcript and let the loop guard see the failure.
       if (this.deliveryReview && result.value?.ok === false &&
@@ -2734,6 +2748,9 @@ export class Tools {
       assert(task, "Task not found");
       return { id, title: task.title || task.text.slice(0, 80), status: task.status };
     };
+    if (this.session.groupId && !this.session.taskId && tool === "employee_task_manage") {
+      await this.engine.groups.authorizeControl(this.session.id, source?.group, a.id, a.action);
+    }
     if (internal.target === "task") assert(await employee.findTask(a.id), "taskId 不属于当前热心市民");
     const memberOnly = (action: string, kind?: string) => ["list", "inspect", "resume", "answer", "stop", "vault_list", "vault_get"].includes(action) || (action === "add" && kind === "todo");
     // In a group, anyone but the owner delegates work: tasks (and the employee's own vault), never memories.
@@ -2885,22 +2902,8 @@ export class Tools {
       assert(task, "Task not found");
       if (chatClientId && a.action !== "stop")
         assert(task.execution?.localAgent && task.execution.clientId === chatClientId, "原任务不在指定客户端执行，未续做或改变执行位置。请先确认执行位置，或明确发起新的本机任务。");
-      if (source?.group && !source.group.byOwner) {
-        const requester = source.group.from;
-        if (requester.kind === "user") {
-          const access = await this.engine.groups.task({ id: requester.id, role: "operator" }, source.group.groupId, employee.employeeId, task.id);
-          if (a.action === "answer") {
-            assert(access.canControl || access.canApprove, "只有群成员可以回复待处理任务");
-          } else {
-            assert(access.canControl, "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务");
-          }
-        } else {
-          const group = await this.engine.groups.get(source.group.groupId);
-          assert(group?.employees.some((member) => member.id === requester.id) && task.group?.groupId === source.group.groupId && task.group.requester.id === requester.id && task.group.requester.kind === "employee", "热心市民只能操作自己发起的群任务");
-        }
-      }
       // shortcut: 没有客户端消息ID时用序号与毫秒时间区分清空后的消息；需严格跨清空幂等时改用持久消息ID。
-      const sourceId = source?.seq ? `${this.session.id}:${source.clientMessageId ? `${source.actorId || ""}:${source.clientMessageId}` : `${source.seq}:${source.at || 0}`}` : undefined;
+      const sourceId = source?.group ? `group:${source.group.groupId}:${source.group.seq}` : source?.seq ? `${this.session.id}:${source.clientMessageId ? `${source.actorId || ""}:${source.clientMessageId}` : `${source.seq}:${source.at || 0}`}` : undefined;
       const auditActorId = source?.actorId || source?.group?.from?.id || this.session.ownerId;
       const auditActorName = source?.group?.from?.name;
       const value = await employee.control(a, undefined, false, sourceId, {
@@ -2958,7 +2961,8 @@ export class Tools {
           hop: source.hop || 0,
           requester: source.group.from,
           byOwner: source.group.byOwner,
-          ...(source.group.seq ? { sourceSeqs: [source.group.seq] } : {}),
+          dispatch: source.group.dispatch,
+          sourceSeqs: [...new Set([source.group.dispatch?.requestSeq || source.group.seq, source.group.seq])],
         }
       : undefined;
     const targetGroupId = execGroup?.groupId || "";

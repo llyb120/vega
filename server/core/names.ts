@@ -28,9 +28,15 @@ export function parseMentions<T extends { id: string; name: string }>(text: stri
   const found: (Mention & { person: T })[] = [];
   for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", i + 1)) {
     if (i > 0 && /[\p{L}\p{N}_]/u.test(text[i - 1])) continue;
-    const key = text.slice(i + 1).normalize("NFKC").toLowerCase();
-    const hit = byLength.find((p) => key.startsWith(nameKey(p.name)));
-    if (hit) found.push({ index: i, length: 1 + hit.name.trim().length, id: hit.id, name: hit.name, person: hit });
+    const tail = text.slice(i + 1);
+    const explicit = /^\{([^}]+)\}/.exec(tail);
+    const key = tail.normalize("NFKC").toLowerCase();
+    const hit = explicit ? people.find(p => p.id === explicit[1]) : byLength.find(p => key.startsWith(nameKey(p.name)));
+    if (!hit) continue;
+    const rest = key.slice(nameKey(hit.name).length);
+    // A typo or unknown longer name must not address a shorter employee. Allow common unspaced CJK requests.
+    if (!explicit && /^[\p{L}\p{N}_.-]/u.test(rest) && !/^(?:请|麻烦|帮|你|能否|看看|看下|继续|在吗|你好|处理|检查|核验|验收|整理)/u.test(rest)) continue;
+    found.push({ index: i, length: 1 + (explicit?.[0].length ?? hit.name.trim().length), id: hit.id, name: hit.name, person: hit });
   }
   return found;
 }
