@@ -8,7 +8,19 @@ import { SseChannels, type Request, type Wire } from "./sse";
 import { assert, httpURL, Mutex, sleep, type Obj } from "./util";
 
 type Socket = Wire;
-type Ticket = { hash: string; tabTag: string; until: number };
+export type LiveCanCheck = (principal: Principal) => boolean | Promise<boolean>;
+export type LiveTicketOptions = {
+  canUse?: LiveCanCheck;
+  canControl?: LiveCanCheck;
+  protectTab?: boolean;
+};
+type Ticket = {
+  hash: string;
+  tabTag: string;
+  until: number;
+  canUse?: LiveCanCheck;
+  canControl?: LiveCanCheck;
+};
 type Frame = {
   id: number;
   at: number;
@@ -80,17 +92,22 @@ export class BrowserLive {
     for (const s of this.sessions.values())
       if (s.principal.user.id === userId) void s.close(4401, "账号权限已变化");
   };
-  async ticket(principal: Principal, tabTag: unknown) {
+  async ticket(principal: Principal, tabTag: unknown, options?: LiveTicketOptions) {
     const current = await this.auth.resolveHash(principal.hash);
+    const canUse = options?.canUse || this.canUse;
+    const canControl = options?.canControl || canUse;
     assert(
-      current && await this.canUse(current),
-      "无权查看和操作此浏览器",
+      current && await canUse(current),
+      "无权查看此浏览器",
     );
+    const allowedControl = Boolean(await canControl(current));
     const tab = await this.chrome
       .tabGate(String(tabTag))
       .run(async () => {
         const tab = await browserTarget(this.chrome, tabTag);
-        await this.chrome.protectTab?.(tab.tag);
+        if (options?.protectTab !== false && allowedControl) {
+          await this.chrome.protectTab?.(tab.tag);
+        }
         return tab;
       });
     for (const [id, t] of this.tickets)
@@ -101,11 +118,12 @@ export class BrowserLive {
       hash: principal.hash,
       tabTag: tab.tag,
       until: Date.now() + 15000,
+      ...(options?.canUse ? { canUse: options.canUse } : {}),
+      ...(options?.canControl ? { canControl: options.canControl } : {}),
     });
-    return { ticket };
+    return { ticket, canControl: allowedControl };
   }
-  /** Origin + login only: a `?channel=`/`?lane=` request re-uses the stream's identity without a ticket. */
-  async identity(request: Request) {
+  private async authenticateRequest(request: Request) {
     const url = new URL(request.url),
       origin = process.env.VEGA_PUBLIC_URL
         ? new URL(process.env.VEGA_PUBLIC_URL).origin
@@ -125,11 +143,27 @@ export class BrowserLive {
       .find((v) => v.startsWith("vega_session="))
       ?.slice("vega_session=".length);
     const principal = await this.auth.authenticate(token);
-    assert(principal && await this.canUse(principal), "连接已过期，请重新连接浏览器");
+    assert(principal, "连接已过期，请重新连接浏览器");
+    return principal;
+  }
+  /** Origin + login only: a `?channel=`/`?lane=` request re-uses the stream's identity without a ticket. */
+  async identity(request: Request, channelId?: string) {
+    const principal = await this.authenticateRequest(request);
+    if (channelId) {
+      const session = this.sessions.get(channelId);
+      assert(
+        session &&
+          session.principal.hash === principal.hash &&
+          await session.canStillView(principal),
+        "连接已过期，请重新连接浏览器",
+      );
+      return principal;
+    }
+    assert(await this.canUse(principal), "连接已过期，请重新连接浏览器");
     return principal;
   }
   async authorize(request: Request, consume = false) {
-    const principal = await this.identity(request);
+    const principal = await this.authenticateRequest(request);
     const id = new URL(request.url).searchParams.get("ticket") || "",
       ticket = this.tickets.get(id);
     assert(
@@ -138,15 +172,29 @@ export class BrowserLive {
         ticket.until >= Date.now(),
       "连接已过期，请重新连接浏览器",
     );
+    const canUse = ticket.canUse || this.canUse;
+    assert(await canUse(principal), "连接已过期，请重新连接浏览器");
     if (consume) this.tickets.delete(id);
     return { principal, ticket };
   }
-  async open(socket: Socket, principal: Principal, tabTag: string) {
-    assert(this.sessions.size < 4, "实时浏览器连接过多");
+  async open(
+    socket: Socket,
+    principal: Principal,
+    tabTag: string,
+    options?: { canUse?: LiveCanCheck; canControl?: LiveCanCheck },
+  ) {
+    assert(this.sessions.size < 16, "实时浏览器连接过多");
     for (const session of this.sessions.values())
       if (session.principal.hash === principal.hash)
         void session.close(1000, "已在新窗口连接");
-    const session = new LiveSession(this, socket, principal, tabTag);
+    const session = new LiveSession(
+      this,
+      socket,
+      principal,
+      tabTag,
+      options?.canUse,
+      options?.canControl,
+    );
     this.sessions.set(socket.id, session);
     void session.run();
   }
@@ -203,16 +251,40 @@ class LiveSession {
   lastShot = "";
   lastSize?: { width: number; height: number };
   mouse?: { x: number; y: number; button: string; frame: Frame; seq: number };
+  private humanControlToken?: symbol;
+  private humanOperated = false;
+  private humanInterruptedAi = false;
   private validUntil = 0;
   private canUseOk = false;
   private canUseUntil = 0;
+  private canControlOk = false;
+  private canControlUntil = 0;
+  private claiming = false;
   private targetVerified = false;
+  private canUseCheck: LiveCanCheck;
+  private canControlCheck: LiveCanCheck;
   constructor(
     public hub: BrowserLive,
     public socket: Socket,
     public principal: Principal,
     public tabTag: string,
-  ) {}
+    canUseCheck?: LiveCanCheck,
+    canControlCheck?: LiveCanCheck,
+  ) {
+    this.canUseCheck = canUseCheck || ((p) => hub.canUse(p));
+    this.canControlCheck = canControlCheck || this.canUseCheck;
+  }
+  async canStillView(principal: Principal) {
+    return Boolean(await this.canUseCheck(principal));
+  }
+  async checkCanControl(principal: Principal, force = false) {
+    const now = Date.now();
+    if (!force && this.canControlOk && now < this.canControlUntil) return true;
+    const ok = Boolean(await this.canControlCheck(principal));
+    this.canControlOk = ok;
+    this.canControlUntil = ok ? Date.now() + VALID_TTL_MS : 0;
+    return ok;
+  }
   send(value: Obj) {
     if (!this.active) return;
     // The picture is the bulky payload and may take an extra lane; control must stay ordered and immediate.
@@ -230,9 +302,13 @@ class LiveSession {
     const current = await this.hub.auth.resolveHash(this.principal.hash);
     if (!current || !this.notExpired(current, now)) return false;
     this.principal = current;
-    const ok = await this.hub.canUse(current);
+    const ok = Boolean(await this.canUseCheck(current));
     this.canUseOk = ok;
     if (!ok) return false;
+    if (this.wantsControl || this.locked) {
+      const controllable = await this.checkCanControl(current, force);
+      if (!controllable) this.releaseControl("操作权限已变更，已切换为查看模式");
+    }
     const until = Date.now() + VALID_TTL_MS;
     this.validUntil = until;
     this.canUseUntil = until;
@@ -247,9 +323,13 @@ class LiveSession {
       if (this.validUntil < this.canUseUntil) this.validUntil = this.canUseUntil;
       return true;
     }
-    const ok = await this.hub.canUse(verifiedPrincipal);
+    const ok = Boolean(await this.canUseCheck(verifiedPrincipal));
     this.canUseOk = ok;
     if (!ok) return false;
+    if (this.wantsControl || this.locked) {
+      const controllable = await this.checkCanControl(verifiedPrincipal, true);
+      if (!controllable) this.releaseControl("操作权限已变更，已切换为查看模式");
+    }
     const until = Date.now() + VALID_TTL_MS;
     this.canUseUntil = until;
     this.validUntil = until;
@@ -257,7 +337,8 @@ class LiveSession {
   }
   async run() {
     try {
-      this.send({ type: "ready", tabTag: this.tabTag, mode: "view" });
+      const canControl = await this.checkCanControl(this.principal, true);
+      this.send({ type: "ready", tabTag: this.tabTag, mode: "view", canControl });
       let captureFailedAt = 0;
       while (this.active) {
         assert(await this.valid(), "登录已失效");
@@ -449,7 +530,7 @@ class LiveSession {
     if (message.type === "mode") {
       assert(["view", "control"].includes(message.mode), "控制模式无效");
       if (message.mode === "view") this.releaseControl();
-      else this.claim();
+      else await this.claim();
       return;
     }
     assert(
@@ -494,8 +575,18 @@ class LiveSession {
         this.inputPending = false;
       });
   }
-  claim() {
-    if (this.wantsControl) return;
+  private finishHumanControl() {
+    const token = this.humanControlToken;
+    if (!token) return;
+    this.humanControlToken = undefined;
+    const operated = this.humanOperated;
+    const interrupted = this.humanInterruptedAi;
+    this.humanOperated = false;
+    this.humanInterruptedAi = false;
+    this.hub.chrome.endHumanControl?.(this.tabTag, token, { operated, interrupted });
+  }
+  async claim() {
+    if (this.wantsControl || this.claiming) return;
     if (this.claimTask) {
       this.send({
         type: "mode",
@@ -504,19 +595,53 @@ class LiveSession {
       });
       return;
     }
+    this.claiming = true;
+    let allowed = false;
+    try {
+      allowed = await this.checkCanControl(this.principal, true);
+    } finally {
+      this.claiming = false;
+    }
+    if (!this.active || this.wantsControl || this.claimTask) return;
+    if (!allowed) {
+      this.send({
+        type: "mode",
+        mode: "view",
+        canControl: false,
+        reason: "当前仅可查看；仅任务发起人、热心市民归属用户、群主或管理员可操作此浏览器",
+      });
+      return;
+    }
     const current = this.hub.controllers.get(this.tabTag);
     if (current && current !== this) {
       this.send({
         type: "mode",
         mode: "view",
-        reason: "另一位管理员正在操作此标签页",
+        reason: "另一位成员正在操作此标签页",
       });
       return;
     }
     this.hub.controllers.set(this.tabTag, this);
     this.wantsControl = true;
     this.lastInput = Date.now();
-    this.send({ type: "mode", mode: "waiting" });
+    this.humanOperated = false;
+    const grant = this.hub.chrome.beginHumanControl?.(this.tabTag, () => {
+      this.humanInterruptedAi = true;
+      if (this.active && this.wantsControl) {
+        this.send({
+          type: "mode",
+          mode: this.locked ? "control" : "waiting",
+          reason: "AI 尝试操作此页面，已为你暂停等待；退出操作后 AI 将基于最新画面继续",
+        });
+      }
+    });
+    this.humanControlToken = grant?.token;
+    this.humanInterruptedAi = Boolean(grant?.pausedAI);
+    this.send({
+      type: "mode",
+      mode: "waiting",
+      ...(this.humanInterruptedAi ? { reason: "正在暂停 AI 操作并获取控制权…" } : {}),
+    });
     this.claimTask = this.hub.chrome
       .tabGate(this.tabTag)
       .run(async () => {
@@ -525,7 +650,13 @@ class LiveSession {
         const released = new Promise<void>((yes) => {
           this.release = yes;
         });
-        this.send({ type: "mode", mode: "control" });
+        this.send({
+          type: "mode",
+          mode: "control",
+          ...(this.humanInterruptedAi
+            ? { reason: "已暂停 AI 操作，退出操作后 AI 将基于最新画面继续" }
+            : {}),
+        });
         await released;
         await this.io.run(() => this.releaseMouse());
         this.locked = false;
@@ -538,16 +669,19 @@ class LiveSession {
         this.stopping = false;
         if (this.hub.controllers.get(this.tabTag) === this)
           this.hub.controllers.delete(this.tabTag);
+        this.finishHumanControl();
       });
   }
   releaseControl(reason?: string) {
-    this.stopping = !!this.claimTask;
+    const hadClaim = !!this.claimTask;
+    this.stopping = hadClaim;
     this.wantsControl = false;
     this.pointerPending = undefined;
     this.release?.();
     this.release = undefined;
     if (this.hub.controllers.get(this.tabTag) === this && !this.locked)
       this.hub.controllers.delete(this.tabTag);
+    if (!hadClaim) this.finishHumanControl();
     this.send({ type: "mode", mode: "view", reason });
   }
   invalidate() {
@@ -616,6 +750,7 @@ class LiveSession {
           "拖动状态已失效",
         );
         attempted = true;
+        this.humanOperated = true;
         this.invalidate();
         this.mouse = { x, y, button: "left", frame, seq: this.mouse?.seq ?? message.seq };
         if (raw.phase === "up" && drag && (drag.x !== x || drag.y !== y))
@@ -650,6 +785,7 @@ class LiveSession {
               httpURL(raw.url).href)
             : undefined;
         attempted = true;
+        this.humanOperated = true;
         this.invalidate();
         await this.releaseMouse();
         await chrome.bridge.request(raw.action, {
@@ -679,6 +815,7 @@ class LiveSession {
           if (action.action === "type")
             assert(now.editable, "请先点击网页中的输入框");
           attempted = true;
+          this.humanOperated = true;
           this.invalidate();
           if (action.action === "type")
             await chrome.cdp(this.tabTag, "Input.insertText", {
@@ -688,6 +825,7 @@ class LiveSession {
         } else {
           const { x, y } = this.point(frame, state, action.x, action.y);
           attempted = true;
+          this.humanOperated = true;
           this.invalidate();
           if (action.action === "scroll_at")
             await chrome.cdp(this.tabTag, "Input.dispatchMouseEvent", {

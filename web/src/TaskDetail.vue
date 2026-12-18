@@ -39,11 +39,17 @@ import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
 import { deliveryView, parseTaskResultSections, taskExportMarkdown } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
-const props = defineProps({ stageHistory: Boolean, continuous: Boolean, task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, canApprove: { type: Boolean, default: undefined }, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" }, artifactTarget: { type: Object, default: null }, loadingArtifacts: Boolean });
+const props = defineProps({ stageHistory: Boolean, continuous: Boolean, task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, canApprove: { type: Boolean, default: undefined }, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canOperateBrowser: { type: Boolean, default: undefined }, canOpenAllTabs: { type: Boolean, default: undefined }, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" }, artifactTarget: { type: Object, default: null }, loadingArtifacts: Boolean });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted"]);
 const busy = ref(false), activeAction = ref(""), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
 let settleNoticeTimer = 0, artifactHighlightTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
+const effectiveCanOperateBrowser = computed(() =>
+  props.canOperateBrowser !== undefined ? !!props.canOperateBrowser : !!props.canOpenBrowser && !props.readonly,
+);
+const effectiveCanOpenAllTabs = computed(() =>
+  props.canOpenAllTabs !== undefined ? !!props.canOpenAllTabs : !props.groupId && !!props.canOpenBrowser,
+);
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
 const showPartial = computed(() => (props.task.status === "approval" && !!props.task.partialDelivery) ||
   (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
@@ -169,7 +175,7 @@ function openEmployeeAllTabs() {
   });
 }
 async function completeTaskAssist({ reply }) {
-  if (props.readonly || !reply) return;
+  if (!canHandleAttention.value || !reply) return;
   await submitAnswer(reply);
   browserTarget.value = null;
   assistDismissed.value = true;
@@ -610,12 +616,13 @@ async function runScheduleAction(action) {
         :task-id="task.id"
         :csrf="csrf"
         :compact="true"
+        :can-operate="effectiveCanOperateBrowser"
         :target-tab="effectiveBrowserTarget"
         :default-open-url="defaultOpenUrl"
         :on-return-task="() => { activeView = 'detail'; }"
-        :on-complete-assist="!readonly ? completeTaskAssist : undefined"
+        :on-complete-assist="canHandleAttention && effectiveCanOperateBrowser ? completeTaskAssist : undefined"
         :on-dismiss-target="() => { browserTarget = null; assistDismissed = true; }"
-        :on-open-all-tabs="openEmployeeAllTabs"
+        :on-open-all-tabs="effectiveCanOpenAllTabs ? openEmployeeAllTabs : undefined"
       />
     </div>
     <template v-else-if="activeView === 'artifacts'">

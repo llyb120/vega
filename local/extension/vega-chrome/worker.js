@@ -5,6 +5,7 @@ const sockets = new Map(); // origin -> { origin, ws, open, callHost }
 const loops = new Set(), connections = new Set(), reconnects = new Map();
 const instances = new Map(); // origin -> authenticated HTTP post (fallback / miniapp)
 const commandQueues = new Map(); // laneKey -> Promise (serializes per-tab or scoped global ops without blocking other tabs)
+const activeTabSignals = new Map(); // tabTag -> Set<AbortController> for in-flight AI ops cancellable on human takeover
 let pageRuntime = '';
 let headlessMode = false;
 
@@ -50,15 +51,33 @@ function commandLane(op, args = {}) {
   return null;
 }
 
+const CANCELLABLE_AI_OPS = new Set(['act', 'view', 'goto', 'back', 'forward', 'reload', 'eval']);
+
 function dispatchCommand(op, args = {}, meta = {}) {
   if (meta?.expiresAt && Date.now() > meta.expiresAt) {
     return Promise.reject(Error('命令已过期，未执行'));
   }
   const budget = meta?.budget || createCommandBudget(meta?.expiresAt, meta?.onExtend);
-  const nextMeta = { ...meta, budget };
+  const tag = typeof args?.tabTag === 'string' ? args.tabTag : '';
+  const ctrl = tag && CANCELLABLE_AI_OPS.has(op) && typeof AbortController === 'function' ? new AbortController() : null;
+  const nextMeta = { ...meta, budget, ...(ctrl ? { signal: ctrl.signal } : {}) };
   const lane = commandLane(op, args);
-  const run = () => executeCommand(op, args || {}, nextMeta);
-  return lane ? enqueueLane(lane, run, budget) : run();
+  const run = async () => {
+    if (ctrl?.signal.aborted) throw ctrl.signal.reason || Error('用户已接管浏览器，AI 操作已暂停');
+    return await executeCommand(op, args || {}, nextMeta);
+  };
+  let set;
+  if (ctrl) {
+    set = activeTabSignals.get(tag);
+    if (!set) activeTabSignals.set(tag, (set = new Set()));
+    set.add(ctrl);
+  }
+  const task = lane ? enqueueLane(lane, run, budget) : run();
+  if (!ctrl) return task;
+  return task.finally(() => {
+    set.delete(ctrl);
+    if (set.size === 0) activeTabSignals.delete(tag);
+  });
 }
 
 const attached = new Set();
@@ -80,7 +99,18 @@ const ready = () => (loading ??= chrome.storage.session.get('model').then(({ mod
   return model;
 }));
 const save = () => chrome.storage.session.set({ model });
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(signal.reason || Error('操作已取消')); return; }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, ms);
+  function onAbort() {
+    clearTimeout(timer);
+    reject(signal?.reason || Error('操作已取消'));
+  }
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
 const permittedUrl = url => /^https?:\/\//i.test(url || '') || url === 'about:blank';
 const clip = (text, max = 2000) => { text = String(text ?? ''); return text.length > max ? text.slice(0, max) + `…(+${text.length - max})` : text; };
 const preview = p => p?.properties && (p.subtype === 'array' ? `[${p.properties.map(x => x.value).join(', ')}${p.overflow ? ', …' : ''}]` : `{${p.properties.map(x => `${x.name}: ${x.value}`).join(', ')}${p.overflow ? ', …' : ''}}`);
@@ -1249,16 +1279,16 @@ async function pressKey(tabId, keyName, showBadge = true, budget, skipCursor = f
 
 // The tab lane is serial. Capture here, inside the single real act, never by replaying it.
 // Keep only bounded, tab-local frames. No extension storage, desktop capture or audio.
-async function recordedAct(tab, args, budget) {
+async function recordedAct(tab, args, budget, signal) {
   const st = await attach(tab, budget);
   const safePage = () => evalFrame(tab.id, null, st.mainFrameId,
     '!document.querySelector(\'input[type=password],input[autocomplete="one-time-code"],input[autocomplete^="cc-"]\')',
     { timeoutMs: 600, budget }).catch(() => false);
-  if (!await safePage()) return doAct(tab, args, budget);
+  if (!await safePage()) return doAct(tab, args, budget, signal);
   const frames = [];
   let bytes = 0, invalid = false, started = false, ready;
   const firstFrame = new Promise(resolve => { ready = resolve; });
-  if (!/^https?:\/\//i.test(tab.url) || !URL.canParse(tab.url)) return doAct(tab, args, budget);
+  if (!/^https?:\/\//i.test(tab.url) || !URL.canParse(tab.url)) return doAct(tab, args, budget, signal);
   const origin = new URL(tab.url).origin;
   let start, timer, stopping, pauseAfter = Infinity;
   const stop = () => stopping ??= cdp(tab.id, 'Page.stopScreencast', {}, null, 800).catch(() => {});
@@ -1297,9 +1327,9 @@ async function recordedAct(tab, args, budget) {
     if (!started || invalid) {
       discard();
       delete st.recording;
-      return doAct(tab, args, budget);
+      return doAct(tab, args, budget, signal);
     }
-    const result = await doAct(tab, args, budget);
+    const result = await doAct(tab, args, budget, signal);
     const endMs = Date.now() - start;
     await stop();
     if (!invalid && result.ok && result.completed === args.steps.length &&
@@ -1315,7 +1345,7 @@ async function recordedAct(tab, args, budget) {
   }
 }
 
-async function doAct(tab, args, budgetOrExpiresAt) {
+async function doAct(tab, args, budgetOrExpiresAt, signal) {
   const started = Date.now();
   const budget = asBudget(budgetOrExpiresAt);
   const steps = Array.isArray(args.steps) ? args.steps : [];
@@ -1340,6 +1370,10 @@ async function doAct(tab, args, budgetOrExpiresAt) {
   let clipboard;
 
   for (const step of steps) {
+    if (signal?.aborted) {
+      error = String(signal.reason?.message || '用户已接管浏览器，AI 操作已暂停');
+      break;
+    }
     let stepDispatched = false;
     try {
       if (step.op === 'click') {
@@ -1427,13 +1461,14 @@ async function doAct(tab, args, budgetOrExpiresAt) {
         await evalCursor(tab.id, `__novaBrowser.cursor.drag('start',${step.x1.toFixed(1)},${step.y1.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: step.x1, y: step.y1, button: 'left', buttons: 1, clickCount: 1 });
         for (let i = 1; i <= segs; i++) {
+          if (signal?.aborted) break;
           const t = i / segs;
           const ease = t * t * (3 - 2 * t);
           const nx = step.x1 + (step.x2 - step.x1) * ease;
           const ny = step.y1 + (step.y2 - step.y1) * ease;
           await evalCursor(tab.id, `__novaBrowser.cursor.drag('move',${nx.toFixed(1)},${ny.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
           await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: nx, y: ny, button: 'left', buttons: 1 });
-          await sleep(Math.round(dur / segs));
+          await sleep(Math.round(dur / segs), signal).catch(() => {});
         }
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: step.x2, y: step.y2, button: 'left', clickCount: 1 });
         await evalCursor(tab.id, `__novaBrowser.cursor.drag('end',${step.x2.toFixed(1)},${step.y2.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
@@ -1573,8 +1608,11 @@ async function doAct(tab, args, budgetOrExpiresAt) {
       } else if (step.op === 'wait') {
         await evalCursor(tab.id, '__novaBrowser?.cursor?.keepAlive?.()', { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
         st.recording?.wait(true);
-        await sleep(Math.min(10000, Math.max(0, Number(step.ms) || 250)));
-        st.recording?.wait(false);
+        try {
+          await sleep(Math.min(10000, Math.max(0, Number(step.ms) || 250)), signal);
+        } finally {
+          st.recording?.wait(false);
+        }
         actions.push(`waited ${step.ms || 250}ms`);
       } else if (step.op === 'upload') {
         const expr = `(()=>{const ns=document.querySelectorAll(${JSON.stringify(step.selector)});if(ns.length!==1)throw Error('selector必须唯一匹配file input');const el=ns[0];if(!(el instanceof HTMLInputElement)||el.type!=='file'||el.disabled)throw Error('目标不是可用的file input');return el;})()`;
@@ -1621,6 +1659,19 @@ async function doAct(tab, args, budgetOrExpiresAt) {
       const openedNow = curTabs.filter(t => !beforeTags.has(t.tag) && t.openerTag === sourceTag);
       if (openedNow.length) break;
     }
+  }
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      completed,
+      ...(executed === false ? { executed: false } : {}),
+      error: error || String(signal.reason?.message || '用户已接管浏览器，AI 操作已暂停'),
+      actions,
+      openedTabs: [],
+      view: null,
+      actionMs: Date.now() - started,
+    };
   }
 
   if (!error) {
@@ -2063,7 +2114,7 @@ async function executeCommand(op, args = {}, meta = {}) {
     return { tabTag: args.tabTag, tabs: await inventory(), stopped: true };
   }
   if (op === 'view') return doView(tab, args.viewOpts || {}, budget);
-  if (op === 'act') return args.record ? recordedAct(tab, args, budget) : doAct(tab, args, budget);
+  if (op === 'act') return args.record ? recordedAct(tab, args, budget, meta?.signal) : doAct(tab, args, budget, meta?.signal);
   if (op === 'eval') {
     const world = args.world ?? meta?.world ?? 'isolated';
     if (world !== 'isolated' && world !== 'main') {
@@ -2236,6 +2287,16 @@ function runWsTransport(origin, token) {
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
       if (msg.type === 'pong') return;
+      if (msg.type === 'cancel' && typeof msg.tabTag === 'string' && msg.tabTag) {
+        const controllers = activeTabSignals.get(msg.tabTag);
+        if (controllers) {
+          const reason = Object.assign(Error('用户已接管浏览器，AI 操作已暂停'), { humanCancelled: true });
+          for (const ctrl of [...controllers]) {
+            try { ctrl.abort(reason); } catch {}
+          }
+        }
+        return;
+      }
       if (msg.type === 'hello') {
         if (typeof msg.headless === 'boolean') headlessMode = msg.headless;
         if (typeof msg.runtime === 'string' && msg.runtime) {

@@ -2,7 +2,7 @@
 import Icon from "./Icon.vue";
 import { SseSocket } from "./sse-socket.js";
 import { computed, ref, watch, onMounted, onActivated, onDeactivated, onBeforeUnmount, onUnmounted } from "vue";
-const props = defineProps({ api: Function, employeeId: String, taskId: String, csrf: String, targetTab: Object, compact: Boolean, defaultOpenUrl: String, active: { type: Boolean, default: true }, onReturnTask: Function, onCompleteAssist: Function, onDismissTarget: Function, onOpenAllTabs: Function }); defineExpose({ disconnect });
+const props = defineProps({ api: Function, employeeId: String, taskId: String, csrf: String, targetTab: Object, compact: Boolean, defaultOpenUrl: String, active: { type: Boolean, default: true }, canOperate: { type: Boolean, default: true }, onReturnTask: Function, onCompleteAssist: Function, onDismissTarget: Function, onOpenAllTabs: Function }); defineExpose({ disconnect });
 const status = ref(null),
   tabs = ref([]),
   selected = ref(""),
@@ -16,11 +16,13 @@ const status = ref(null),
   liveState = ref("offline"),
   inputBusy = ref(false),
   operating = ref(false),
+  serverCanControl = ref(null),
   zoom = ref(1),
   panX = ref(0),
   panY = ref(0),
   stageEl = ref(null),
   imgEl = ref(null);
+const effectiveCanOperate = computed(() => props.canOperate !== false && serverCanControl.value !== false);
 const remote = computed(() => operating.value && liveState.value === "control");
 const stateLabel = computed(
   () =>
@@ -198,6 +200,7 @@ function zoomView(event, factor) {
   scheduleViewTransform(false, 180);
 }
 function requestControl() {
+  if (typeof effectiveCanOperate !== "undefined" && !effectiveCanOperate.value) return;
   if (liveState.value !== "view" || !imageReady.value || socket?.readyState !== SseSocket.OPEN) return;
   resetInput();
   operating.value = true;
@@ -336,9 +339,11 @@ async function capture(tab, resume = false) {
   busy.value = true;
   liveState.value = "connecting";
   try {
-    const { ticket } = await props.api("/chrome/live", "POST", {
+    const ticketRes = await props.api("/chrome/live", "POST", {
       tabTag: tab.tag,
     });
+    const { ticket } = ticketRes;
+    if (typeof ticketRes?.canControl === "boolean") serverCanControl.value = ticketRes.canControl;
     if (disposed || request !== version || !canStream()) return;
     const url = new URL("/api/chrome/live", window.location.href);
     url.searchParams.set("ticket", ticket);
@@ -460,8 +465,10 @@ async function capture(tab, resume = false) {
           busy.value = false;
         } else if (value.type === "ready") {
           clearTimeout(connectTimer);
+          if (typeof value.canControl === "boolean") serverCanControl.value = value.canControl;
           liveState.value = "view";
         } else if (value.type === "mode") {
+          if (typeof value.canControl === "boolean") serverCanControl.value = value.canControl;
           if (value.mode === "control" && !operating.value) {
             releaseControl();
             return;
@@ -504,7 +511,7 @@ async function stopBrowser() {
   finally { busy.value = false; }
 }
 async function openNewTab(url = "") {
-  if (busy.value) return;
+  if (busy.value || !effectiveCanOperate.value) return;
   const request = ++version;
   busy.value = true;
   error.value = "";
@@ -570,6 +577,7 @@ async function refresh() {
   try {
     const result = await props.api("/chrome/tabs");
     if (disposed || request !== version) return;
+    if (typeof result?.canControl === "boolean") serverCanControl.value = result.canControl;
     status.value = result;
     tabs.value = result.tabs || [];
     const picked = pickTargetTab(tabs.value);
@@ -1169,7 +1177,7 @@ if (typeof onUnmounted === "function") {
       <span v-else class="browser-tabstrip-empty">{{ status?.localBrowser ? '本机浏览器' : status?.connected ? (taskId ? '本任务暂无标签页' : '没有标签页') : '' }}</span>
       <div class="browser-status">
         <span :class="['conn', status?.connected ? 'ok' : '']" :title="status?.localBrowser ? '本机浏览器' : status?.connected ? (status.browser || '浏览器') + ' 已连接' : '未连接'"><span :class="['dot', status?.connected ? 'ok' : '']" aria-hidden="true"></span><span class="conn-label">{{ status?.localBrowser ? '本机浏览器' : status?.connected ? (status.browser || "浏览器") + " 已连接" : "未连接" }}</span></span>
-        <button v-if="taskId && !status?.localBrowser" type="button" class="sm" :disabled="busy" title="为本任务新建标签页" @click="openNewTab()"><Icon name="plus" :size="14" /><span class="btn-label">新建标签页</span></button>
+        <button v-if="taskId && !status?.localBrowser && effectiveCanOperate" type="button" class="sm" :disabled="busy" title="为本任务新建标签页" @click="openNewTab()"><Icon name="plus" :size="14" /><span class="btn-label">新建标签页</span></button>
         <button type="button" class="sm" :disabled="busy" title="刷新标签页" @click="refresh"><Icon name="refresh" :size="14" /><span class="btn-label">刷新标签页</span></button>
         <button v-if="employeeId && !taskId" type="button" class="sm ghost" :disabled="busy" title="停止实例" @click="stopBrowser"><Icon name="stop" :size="13" /><span class="btn-label">停止实例</span></button>
       </div>
@@ -1178,10 +1186,10 @@ if (typeof onUnmounted === "function") {
       <div class="assist-banner-text">
         <Icon name="hand" :size="15" />
         <span><strong>正在协助任务：</strong>{{ targetTab.taskTitle || '当前任务' }}</span>
-        <small>点下方「开始操作」即可点击或扫码，完成后点右侧按钮继续任务。</small>
+        <small>{{ effectiveCanOperate ? '点下方「开始操作」即可点击或扫码，完成后点右侧按钮继续任务。' : '当前为只读观看模式（任务发起人、热心市民归属用户、群主或管理员可操作网页）。' }}</small>
       </div>
       <div class="assist-banner-actions">
-        <button type="button" class="primary sm" :disabled="busy" @click="completeAssist"><Icon name="check" :size="14" />操作完成，继续任务</button>
+        <button v-if="props.onCompleteAssist" type="button" class="primary sm" :disabled="busy" @click="completeAssist"><Icon name="check" :size="14" />操作完成，继续任务</button>
         <button type="button" class="sm" :disabled="busy" @click="props.onReturnTask?.(targetTab.taskId)">{{ taskId ? '返回详情' : '返回任务' }}</button>
         <button type="button" class="icon sm" aria-label="收起提示" @click="props.onDismissTarget?.()"><Icon name="close" :size="14" /></button>
       </div>
@@ -1202,7 +1210,7 @@ if (typeof onUnmounted === "function") {
           <button v-if="screenshot" type="button" class="sm ghost zoom-reset" :disabled="operating" title="恢复原始缩放和位置（快捷键 0）" @click="resetView"><Icon name="maximize" :size="14" /><span>{{ Math.round(zoom * 100) }}%</span></button>
           <a v-if="!!screenshot" :href="screenshot.image.url" target="_blank" rel="noopener noreferrer" class="button-link icon-link" title="查看大图" aria-label="查看大图"><Icon name="external" :size="15" /></a>
           <button type="button" class="icon sm" :disabled="busy" title="刷新截图" aria-label="刷新截图" @click="capture(tabs.find((t) => t.tag === selected))"><Icon name="refresh" :size="15" /></button>
-          <button type="button" class="sm remote-toggle" :class="operating ? 'primary' : ''" :disabled="busy || (!operating && (liveState !== 'view' || !imageReady))" @click="operating ? releaseControl() : requestControl()"><Icon :name="operating ? 'close' : 'hand'" :size="14" />{{ operating ? '退出操作' : '开始操作' }}</button>
+          <button v-if="effectiveCanOperate" type="button" class="sm remote-toggle" :class="operating ? 'primary' : ''" :disabled="busy || (!operating && (liveState !== 'view' || !imageReady))" @click="operating ? releaseControl() : requestControl()"><Icon :name="operating ? 'close' : 'hand'" :size="14" />{{ operating ? '退出操作' : '开始操作' }}</button>
         </div>
       </div>
       <div class="browser-stage">
@@ -1260,8 +1268,8 @@ if (typeof onUnmounted === "function") {
           <p v-else-if="employeeId">点击「刷新标签页」即可启动这位热心市民的浏览器。登录数据会保留，无需手动安装扩展。</p>
           <p v-else>Windows：在本机 Chrome 加载项目 local/extension/vega-chrome。Docker：等待容器 Chromium 和扩展自动连接，然后刷新标签页。</p>
           <div v-if="taskId" class="browser-placeholder-actions">
-            <button v-if="defaultOpenUrl" type="button" class="primary sm" :disabled="busy" @click="openNewTab(defaultOpenUrl)"><Icon name="globe" :size="14" />打开关联网页</button>
-            <button type="button" :class="defaultOpenUrl ? 'sm' : 'primary sm'" :disabled="busy" @click="openNewTab()"><Icon name="plus" :size="14" />新建标签页</button>
+            <button v-if="defaultOpenUrl && effectiveCanOperate" type="button" class="primary sm" :disabled="busy" @click="openNewTab(defaultOpenUrl)"><Icon name="globe" :size="14" />打开关联网页</button>
+            <button v-if="effectiveCanOperate" type="button" :class="defaultOpenUrl ? 'sm' : 'primary sm'" :disabled="busy" @click="openNewTab()"><Icon name="plus" :size="14" />新建标签页</button>
             <button type="button" class="sm" :disabled="busy" @click="refresh"><Icon name="refresh" :size="14" />刷新标签页</button>
           </div>
           <button v-else type="button" class="primary sm" :disabled="busy" @click="refresh"><Icon name="refresh" :size="14" />刷新标签页</button>
@@ -1272,15 +1280,16 @@ if (typeof onUnmounted === "function") {
           <p v-if="taskId">本任务打开或操作的网页会自动显示在这里；如果任务已结束，其独占标签页可能已自动关闭。</p>
           <p v-else>请在服务端浏览器打开 HTTP(S) 网页，再刷新标签页列表。</p>
           <div v-if="taskId" class="browser-placeholder-actions">
-            <button v-if="defaultOpenUrl" type="button" class="primary sm" :disabled="busy" @click="openNewTab(defaultOpenUrl)"><Icon name="globe" :size="14" />打开关联网页</button>
-            <button type="button" :class="defaultOpenUrl ? 'sm' : 'primary sm'" :disabled="busy" @click="openNewTab()"><Icon name="plus" :size="14" />新建标签页</button>
+            <button v-if="defaultOpenUrl && effectiveCanOperate" type="button" class="primary sm" :disabled="busy" @click="openNewTab(defaultOpenUrl)"><Icon name="globe" :size="14" />打开关联网页</button>
+            <button v-if="effectiveCanOperate" type="button" :class="defaultOpenUrl ? 'sm' : 'primary sm'" :disabled="busy" @click="openNewTab()"><Icon name="plus" :size="14" />新建标签页</button>
             <button type="button" class="sm" :disabled="busy" @click="refresh"><Icon name="refresh" :size="14" />刷新标签页</button>
             <button v-if="onOpenAllTabs && status?.totalTabs" type="button" class="sm ghost" :disabled="busy" @click="onOpenAllTabs()"><Icon name="external" :size="14" />查看全部标签页（{{ status.totalTabs }}）</button>
           </div>
         </div>
         <div v-else-if="error" class="browser-placeholder">未显示旧截图，请刷新标签页或重新选择。</div>
       </div>
-      <div v-if="selected && !operating" class="remote-idle hint"><Icon name="hand" :size="14" />点「开始操作」后，可以直接点击、拖动、滚动网页，并使用辅助输入与按键。</div>
+      <div v-if="selected && !operating && effectiveCanOperate" class="remote-idle hint"><Icon name="hand" :size="14" />点「开始操作」后，可以直接点击、拖动、滚动网页（若 AI 正在操作将自动暂停），并使用辅助输入与按键。</div>
+      <div v-else-if="selected && !operating" class="remote-idle hint"><Icon name="lock" :size="14" />当前为只读观看模式；任务发起人、热心市民归属用户、群主或管理员可操作此任务浏览器。</div>
       <div v-if="selected && operating" class="remote-controls">
         <div class="remote-row">
           <div class="remote-toolbar">

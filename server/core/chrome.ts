@@ -250,6 +250,20 @@ function browserTrailStep(items: Obj[], step: Obj): string | undefined {
   return undefined;
 }
 
+/** Sent as AbortSignal reason when a human claims remote browser control and pauses in-flight AI work. */
+export class HumanControlPauseError extends Error {
+  readonly humanControlPause = true;
+  constructor(public readonly tabTag: string) {
+    super(`用户已接管标签页 ${tabTag}，AI 操作已暂停`);
+  }
+}
+
+export function isHumanControlPauseError(error: unknown, signal?: AbortSignal): error is HumanControlPauseError {
+  if (error instanceof HumanControlPauseError || Boolean((error as any)?.humanControlPause)) return true;
+  const reason = signal?.reason;
+  return reason instanceof HumanControlPauseError || Boolean((reason as any)?.humanControlPause);
+}
+
 export class Chrome {
   /** Max non-blank controllable tabs kept open in a headless private browser before evicting oldest unowned idle tabs. */
   static DEFAULT_MAX_HEADLESS_TABS = 3;
@@ -272,6 +286,267 @@ export class Chrome {
   private humanTouchedTabs = new Set<string>();
   private closingTabs = new Set<string>();
   private lastKnownTabs: Obj[] = [];
+  private humanControls = new Map<
+    string,
+    { token: symbol; promise: Promise<void>; release: () => void; onAiPaused?: () => void; pausedNotified?: boolean }
+  >();
+  private humanTabRevisions = new Map<string, number>();
+  private ownerSeenHumanRev = new Map<string, number>();
+  private activeAiTabCalls = new Map<string, Set<{ owner: string; control: AbortController }>>();
+  /** Called when a human clicks "开始操作": aborts in-flight AI operations on this tab and holds AI until release. */
+  beginHumanControl(tabTag: string, onAiPaused?: () => void): { token: symbol; pausedAI: boolean } {
+    const prev = this.humanControls.get(tabTag);
+    if (prev) {
+      this.humanControls.delete(tabTag);
+      prev.release();
+    }
+    let release!: () => void;
+    const promise = new Promise<void>((yes) => {
+      release = yes;
+    });
+    const token = Symbol("human-control");
+    this.humanControls.set(tabTag, { token, promise, release, onAiPaused });
+    const pauseError = new HumanControlPauseError(tabTag);
+    let abortedAny = false;
+    const activeSet = this.activeAiTabCalls.get(tabTag);
+    if (activeSet) {
+      for (const entry of [...activeSet]) {
+        if (!entry.control.signal.aborted) {
+          abortedAny = true;
+          entry.control.abort(pauseError);
+        }
+      }
+    }
+    for (const [owner, ctrl] of this.cancelled) {
+      if (this.isHumanView(owner)) continue;
+      if (this.tabOwners.get(tabTag) === owner || this.activeTabs.get(owner) === tabTag) {
+        if (!ctrl.signal.aborted) {
+          abortedAny = true;
+          ctrl.abort(pauseError);
+        }
+      }
+    }
+    const pausedAI = abortedAny || this.tabOwners.has(tabTag);
+    this.bridge?.cancelTab?.(tabTag);
+    this.bridge?.hideCursor?.(tabTag);
+    this.forgetSnapshotsForTab(tabTag);
+    for (const [key, obs] of this.observations) {
+      if (obs.tabTag === tabTag) this.observations.delete(key);
+    }
+    return { token, pausedAI };
+  }
+  /** Called when the human exits remote control (or disconnects): invalidates stale AI state and resumes paused AI. */
+  endHumanControl(tabTag: string, token: symbol, opts?: { operated?: boolean; interrupted?: boolean }) {
+    const entry = this.humanControls.get(tabTag);
+    if (!entry || entry.token !== token) return;
+    this.humanControls.delete(tabTag);
+    if (opts?.operated || opts?.interrupted) {
+      this.humanTabRevisions.set(tabTag, (this.humanTabRevisions.get(tabTag) || 0) + 1);
+      this.forgetSnapshotsForTab(tabTag);
+      for (const [key, obs] of this.observations) {
+        if (obs.tabTag === tabTag) this.observations.delete(key);
+      }
+    }
+    entry.release();
+  }
+  isHumanControlling(tabTag?: string) {
+    return Boolean(tabTag && this.humanControls.has(tabTag));
+  }
+  humanControlledTabFor(owner: string, targetTag?: string): string | undefined {
+    if (this.isHumanView(owner)) return undefined;
+    if (targetTag && this.humanControls.has(targetTag)) return targetTag;
+    for (const tag of this.humanControls.keys()) {
+      if (this.tabOwners.get(tag) === owner || this.activeTabs.get(owner) === tag) return tag;
+    }
+    return undefined;
+  }
+  async waitForHumanRelease(tabTag: string, signal?: AbortSignal): Promise<boolean> {
+    let waited = false;
+    while (this.humanControls.has(tabTag)) {
+      signal?.throwIfAborted();
+      const entry = this.humanControls.get(tabTag)!;
+      if (entry.onAiPaused && !entry.pausedNotified) {
+        entry.pausedNotified = true;
+        try { entry.onAiPaused(); } catch {}
+      }
+      waited = true;
+      if (signal) {
+        let onAbort!: () => void;
+        try {
+          await Promise.race([
+            entry.promise,
+            new Promise<never>((_, reject) => {
+              onAbort = () => reject(signal.reason);
+              signal.addEventListener("abort", onAbort, { once: true });
+            }),
+          ]);
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+        }
+      } else {
+        await entry.promise;
+      }
+    }
+    return waited;
+  }
+  trackAiTabCall(tag: string, owner: string, control: AbortController): () => void {
+    if (!tag || this.isHumanView(owner)) return () => {};
+    let set = this.activeAiTabCalls.get(tag);
+    if (!set) this.activeAiTabCalls.set(tag, (set = new Set()));
+    const record = { owner, control };
+    set.add(record);
+    if (this.humanControls.has(tag) && !control.signal.aborted) {
+      control.abort(new HumanControlPauseError(tag));
+    }
+    return () => {
+      set!.delete(record);
+      if (set!.size === 0) this.activeAiTabCalls.delete(tag);
+    };
+  }
+  recordObservedHumanRev(owner: string, tag: string) {
+    if (!tag || this.isHumanView(owner)) return;
+    this.ownerSeenHumanRev.set(`${owner}:${tag}`, this.humanTabRevisions.get(tag) || 0);
+  }
+  hasUnseenHumanChange(owner: string, tag: string): boolean {
+    if (!tag || this.isHumanView(owner)) return false;
+    const rev = this.humanTabRevisions.get(tag) || 0;
+    if (rev === 0) return false;
+    const seen = this.ownerSeenHumanRev.get(`${owner}:${tag}`);
+    return seen !== undefined && seen < rev;
+  }
+  private async freshViewAfterHuman(
+    owner: string,
+    tag: string,
+    parent: AbortSignal | undefined,
+    legacy = false,
+  ): Promise<Obj> {
+    for (;;) {
+      parent?.throwIfAborted();
+      if (this.humanControls.has(tag)) {
+        await this.waitForHumanRelease(tag, parent);
+        continue;
+      }
+      const ctrl = new AbortController();
+      const sig = AbortSignal.any([ctrl.signal, ...(parent ? [parent] : [])]);
+      const untrack = this.trackAiTabCall(tag, owner, ctrl);
+      try {
+        return await this.tabGate(tag).run(async () => {
+          sig.throwIfAborted();
+          if (legacy) {
+            return await this.feedback(
+              owner,
+              tag,
+              { scope: "viewport", fullPage: false, maxEdge: 1568 },
+              "inspect",
+              sig,
+            );
+          }
+          const raw = await this.bridge.request("view", { tabTag: tag, viewOpts: { screenshot: true } }, sig);
+          return await this.formatView(owner, tag, raw, true);
+        }, sig);
+      } catch (error: any) {
+        if (isHumanControlPauseError(error, ctrl.signal) && !parent?.aborted) {
+          await this.waitForHumanRelease(tag, parent);
+          continue;
+        }
+        if (parent?.aborted) throw error;
+        this.recordObservedHumanRev(owner, tag);
+        return {
+          tab: tag,
+          tabTag: tag,
+          viewError: `人工操作后页面状态读取失败（${String(error?.message || error).slice(0, 200)}），请先用 browser_tabs(action="list") 核对当前标签页。`,
+        };
+      } finally {
+        untrack();
+      }
+    }
+  }
+  private async pausedMutatingOutcome(
+    owner: string,
+    tag: string,
+    mode: "paused_before" | "interrupted_during" | "stale_after_human",
+    parent: AbortSignal | undefined,
+    legacy = false,
+  ): Promise<Obj> {
+    const fresh = await this.freshViewAfterHuman(owner, tag, parent, legacy);
+    const interrupted = mode === "interrupted_during";
+    const next = interrupted
+      ? "执行过程中用户开始手动操作浏览器，AI 操作已立即暂停中断；现用户已退出操作。中断前的动作可能已部分执行，切勿盲目重放提交类操作。下方为人工操作后的最新页面画面与状态，请先核对再继续任务。"
+      : mode === "paused_before"
+        ? "用户当时正在手动操作此浏览器标签页，AI 操作已暂停等待；现用户已退出操作。本次操作未执行，下方为人工操作后的最新页面画面与状态，请基于最新画面继续任务。"
+        : "在你上次查看页面后，用户已手动操作了此标签页并退出操作。之前的页面状态已过期，本次操作未执行；下方为最新页面画面与状态，请先核对再决定下一步。";
+    return {
+      status: interrupted ? "needs_review" : "not_executed",
+      reason: "human_takeover",
+      ok: false,
+      ...(interrupted ? { interruptedByHuman: true, inputAttempted: true } : { executed: false, inputAttempted: false }),
+      pausedByHuman: true,
+      tab: tag,
+      tabTag: tag,
+      next,
+      ...fresh,
+    };
+  }
+  private async runTabWithHumanPause<T>(
+    owner: string,
+    tag: string,
+    mutating: boolean,
+    parent: AbortSignal | undefined,
+    legacy: boolean,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T | Obj> {
+    if (this.isHumanView(owner)) {
+      const control = new AbortController();
+      const signal = AbortSignal.any([control.signal, ...(parent ? [parent] : [])]);
+      return await this.tabGate(tag).run(() => fn(signal), signal);
+    }
+    let waitedForHuman = false;
+    for (;;) {
+      parent?.throwIfAborted();
+      if (this.isHumanControlling(tag)) {
+        await this.waitForHumanRelease(tag, parent);
+        if (mutating) {
+          return await this.pausedMutatingOutcome(owner, tag, "paused_before", parent, legacy);
+        }
+        waitedForHuman = true;
+        continue;
+      }
+      if (mutating && this.hasUnseenHumanChange(owner, tag)) {
+        return await this.pausedMutatingOutcome(owner, tag, "stale_after_human", parent, legacy);
+      }
+      const control = new AbortController();
+      this.cancelled.set(owner, control);
+      const signal = AbortSignal.any([control.signal, ...(parent ? [parent] : [])]);
+      const untrack = this.trackAiTabCall(tag, owner, control);
+      try {
+        const result = await this.tabGate(tag).run(async () => {
+          signal.throwIfAborted();
+          return await fn(signal);
+        }, signal);
+        if (waitedForHuman && result && typeof result === "object" && !Array.isArray(result)) {
+          return {
+            pausedByHuman: true,
+            humanOperatedNotice: "用户刚刚手动操作了此浏览器标签页并已退出操作，以下为操作后的最新页面画面与状态。",
+            ...result,
+          };
+        }
+        return result;
+      } catch (error: any) {
+        if (isHumanControlPauseError(error, control.signal) && !parent?.aborted) {
+          await this.waitForHumanRelease(tag, parent);
+          if (mutating) {
+            return await this.pausedMutatingOutcome(owner, tag, "interrupted_during", parent, legacy);
+          }
+          waitedForHuman = true;
+          continue;
+        }
+        throw error;
+      } finally {
+        untrack();
+        if (this.cancelled.get(owner) === control) this.cancelled.delete(owner);
+      }
+    }
+  }
   private recordSnapshotById(snap: TabSnapshot) {
     this.snapshotsById.delete(snap.id);
     this.snapshotsById.set(snap.id, snap);
@@ -401,6 +676,10 @@ export class Chrome {
   releaseTabs(owner: string) {
     for (const [tag, holder] of this.tabOwners) {
       if (holder === owner) this.tabOwners.delete(tag);
+    }
+    const prefix = `${owner}:`;
+    for (const key of this.ownerSeenHumanRev.keys()) {
+      if (key.startsWith(prefix)) this.ownerSeenHumanRev.delete(key);
     }
   }
   releaseTurn(hasOtherActiveBrowserSession = false) {
@@ -1282,6 +1561,7 @@ export class Chrome {
     }
     o.documentPath = await this.store.files.write(await this.fileOwner(owner), this.fileName(owner, tag, o.id, ".json"), JSON.stringify({ ...o, frames: undefined }));
     this.observations.set(key, o);
+    this.recordObservedHumanRev(owner, tag);
     const origin = new URL(o.pages[0].url).origin;
     // Identifiers and images first: an oversized result is clipped from the end, never these.
     return {
@@ -2025,6 +2305,7 @@ export class Chrome {
   }
 
   async formatView(owner: string, tag: string, raw: Obj, drawSom = true, trackStream = true): Promise<Obj> {
+    this.recordObservedHumanRev(owner, tag);
     const snapId = id();
     const cssW = Math.max(1, Number(raw?.viewport?.[0]) || 1280);
     const cssH = Math.max(1, Number(raw?.viewport?.[1]) || 800);
@@ -2320,6 +2601,12 @@ export class Chrome {
         const withView = args.view !== false;
         const viewOpts = { screenshot: withView && (!hooks?.inventory || args.view === true) };
         if (action === "list") {
+          const pausedTag = this.humanControlledTabFor(owner);
+          let waitedForHuman = false;
+          if (pausedTag) {
+            await this.waitForHumanRelease(pausedTag, parent);
+            waitedForHuman = true;
+          }
           const res = await this.bridge.request("tabs", { incognito: args.incognito }, signal);
           this.recordKnownTabs(res.tabs);
           let tabs = await this.visibleTabs(owner, res.tabs, hooks) || [];
@@ -2333,15 +2620,32 @@ export class Chrome {
             const out: Obj = { tab: tag, tabs: compactBrowserTabs(tabs) };
             if (withView) {
               try {
-                const raw = await this.tabGate(tag).run(() => this.bridge.request("view", { tabTag: tag, viewOpts }, signal));
-                Object.assign(out, await this.formatView(owner, tag, raw, true));
+                const viewRes = await this.runTabWithHumanPause(owner, tag, false, parent, false, async (tabSig) => {
+                  const raw = await this.bridge.request("view", { tabTag: tag, viewOpts }, tabSig);
+                  return await this.formatView(owner, tag, raw, true);
+                });
+                Object.assign(out, viewRes);
               } catch {}
+            }
+            if (waitedForHuman && !out.pausedByHuman) {
+              out.pausedByHuman = true;
+              out.humanOperatedNotice = "用户刚刚手动操作了浏览器并已退出操作，以下为最新标签页状态。";
             }
             return out;
           }
-          return { tabs: compactBrowserTabs(tabs), incognitoAllowed: res.incognitoAllowed };
+          return {
+            tabs: compactBrowserTabs(tabs),
+            incognitoAllowed: res.incognitoAllowed,
+            ...(waitedForHuman ? { pausedByHuman: true, humanOperatedNotice: "用户刚刚手动操作了浏览器并已退出操作，以下为最新标签页列表。" } : {}),
+          };
         }
         if (action === "open") {
+          const pausedTag = this.humanControlledTabFor(owner);
+          let waitedForHuman = false;
+          if (pausedTag) {
+            await this.waitForHumanRelease(pausedTag, parent);
+            waitedForHuman = true;
+          }
           const url = args.url ? httpURL(args.url).href : undefined;
           const headless = Boolean((this.bridge as any)?.privateInstance) || process.env.VEGA_BROWSER_MODE === "isolated";
           const runOpen = async () => {
@@ -2382,6 +2686,7 @@ export class Chrome {
               await this.claimTab(owner, openedTag, !!hooks?.exclusive, hooks);
               await recordOpened(hooks, openedTag);
               this.activeTabs.set(owner, openedTag);
+              this.recordObservedHumanRev(owner, openedTag);
             }
             this.recordKnownTabs(res.tabs);
             const finalRawTabs = headless && this.maxHeadlessTabs > 0
@@ -2391,6 +2696,10 @@ export class Chrome {
             const out: Obj = { tab: openedTag, tabs: compactBrowserTabs(tabs) };
             if (res.view) Object.assign(out, await this.formatView(owner, openedTag, res.view, true));
             else if (res.viewError) out.viewError = String(res.viewError);
+            if (waitedForHuman) {
+              out.pausedByHuman = true;
+              out.humanOperatedNotice = "用户刚刚手动操作了浏览器并已退出操作，现已继续打开新标签页。";
+            }
             return out;
           };
           return headless ? await this.headlessOpenGate.run(runOpen) : await runOpen();
@@ -2398,7 +2707,7 @@ export class Chrome {
         const tag = this.resolveBoundTab(owner, args.tab);
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
         if (hooks) await hooks.used(tag);
-        return await this.tabGate(tag).run(async () => {
+        return await this.runTabWithHumanPause(owner, tag, true, parent, false, async (tabSig) => {
           const op = action === "switch" ? "select_tab" : action === "close" ? "close_tab" : action;
           const payload: Obj = { tabTag: tag };
           if (action === "goto") {
@@ -2406,7 +2715,7 @@ export class Chrome {
             payload.url = httpURL(args.url).href;
           }
           if (action !== "close" && withView) payload.viewOpts = viewOpts;
-          const runCmd = () => this.bridge.request(op, payload, signal);
+          const runCmd = () => this.bridge.request(op, payload, tabSig);
           const res = op === "select_tab" ? await this.visualGate.run(runCmd) : await runCmd();
           this.recordKnownTabs(res.tabs);
           const tabs = await this.visibleTabs(owner, res.tabs, hooks) || [];
@@ -2417,6 +2726,7 @@ export class Chrome {
             if (this.tabOwners.get(tag) === owner) this.tabOwners.delete(tag);
             this.tabLastUsed.delete(tag);
             this.humanTouchedTabs.delete(tag);
+            this.humanTabRevisions.delete(tag);
             await hooks?.closed?.(tag);
             return { closed: tag, tabs: compactBrowserTabs(tabs) };
           }
@@ -2435,7 +2745,7 @@ export class Chrome {
         this.activeTabs.set(owner, tag);
         const annotate = args.annotate !== false;
         const trackStream = !args.query && !args.zoom;
-        return await this.tabGate(tag).run(async () => {
+        return await this.runTabWithHumanPause(owner, tag, false, parent, false, async (tabSig) => {
           const explicitSnap = typeof args.snapshotId === "string" && args.snapshotId
             ? this.snapshotsById.get(args.snapshotId)
             : undefined;
@@ -2465,7 +2775,7 @@ export class Chrome {
               }
             }
           }
-          const raw = await this.bridge.request("view", { tabTag: tag, viewOpts }, signal);
+          const raw = await this.bridge.request("view", { tabTag: tag, viewOpts }, tabSig);
           return this.formatView(owner, tag, raw, annotate, trackStream);
         });
       }
@@ -2475,7 +2785,7 @@ export class Chrome {
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
         if (hooks) await hooks.used(tag);
         this.activeTabs.set(owner, tag);
-        return await this.tabGate(tag).run(async () => {
+        return await this.runTabWithHumanPause(owner, tag, true, parent, false, async (tabSig) => {
           const explicitSnap = typeof args.snapshotId === "string" && args.snapshotId
             ? this.snapshotsById.get(args.snapshotId)
             : undefined;
@@ -2493,7 +2803,7 @@ export class Chrome {
               }
             } else if (step.op === "type") {
               assertCredentialInput(step.text);
-              await this.checkTabCredentialUrl(owner, tag, String(step.text || ""), credentials, signal);
+              await this.checkTabCredentialUrl(owner, tag, String(step.text || ""), credentials, tabSig);
               if (step.id === undefined && (step.x !== undefined || step.y !== undefined)) {
                 assert(typeof step.x === "number" && typeof step.y === "number", "type 坐标需同时提供 x 和 y");
                 const [cx, cy] = mapBrowserPoint(mapping, step.x, step.y);
@@ -2527,7 +2837,7 @@ export class Chrome {
             ? { tabTag: tag, steps: mappedSteps, viewOpts }
             : { tabTag: tag, steps: mappedSteps, view: false, skipView: true };
           if (record) actPayload.record = true;
-          const res = await this.bridge.request("act", actPayload, signal);
+          const res = await this.bridge.request("act", actPayload, tabSig);
           const openedVisible = await this.visibleTabs(owner, res.openedTabs || [], hooks) || [];
           for (const ot of openedVisible) {
             if (ot.tag) {
@@ -2610,7 +2920,7 @@ export class Chrome {
             out.viewError = String(res.viewError);
           }
           if (args.record === true) {
-            const clipId = record && !signal.aborted && hooks?.clips?.remember(res, mappedSteps.length);
+            const clipId = record && !tabSig.aborted && hooks?.clips?.remember(res, mappedSteps.length);
             return clipId ? { clipId, ...out } : { videoSkipped: "无可用视频片段，沿用本次观察，勿重放操作", ...out };
           }
           return out;
@@ -2624,8 +2934,8 @@ export class Chrome {
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
         if (hooks) await hooks.used(tag);
         this.activeTabs.set(owner, tag);
-        await this.checkTabCredentialUrl(owner, tag, String(args.code || ""), credentials, signal);
-        return await this.tabGate(tag).run(async () => {
+        return await this.runTabWithHumanPause(owner, tag, true, parent, false, async (tabSig) => {
+          await this.checkTabCredentialUrl(owner, tag, String(args.code || ""), credentials, tabSig);
           const withView = Boolean(args.view);
           const res = await this.bridge.request("eval", {
             tabTag: tag,
@@ -2633,7 +2943,7 @@ export class Chrome {
             withView,
             viewOpts: { screenshot: withView },
             ...(world ? { world } : {}),
-          }, signal);
+          }, tabSig);
           const out: Obj = { tab: tag, ...res };
           if (res?.view) {
             const viewRaw = res.view;
@@ -2648,6 +2958,8 @@ export class Chrome {
       }
 
       if (toolName === "browser_download") {
+        const pausedTag = this.humanControlledTabFor(owner, typeof args.tab === "string" ? args.tab : undefined);
+        if (pausedTag) await this.waitForHumanRelease(pausedTag, parent);
         return await this.download(owner, {
           url: args.url,
           downloadId: args.downloadId,
@@ -2686,7 +2998,7 @@ export class Chrome {
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
         if (hooks) await hooks.used(tag);
         this.activeTabs.set(owner, tag);
-        return await this.tabGate(tag).run(() =>
+        return await this.runTabWithHumanPause(owner, tag, false, parent, false, (tabSig) =>
           this.bridge.request("debug", {
             tabTag: tag,
             kind: args.kind,
@@ -2695,7 +3007,7 @@ export class Chrome {
             limit: args.limit,
             requestId: args.requestId,
             clear: args.clear,
-          }, signal),
+          }, tabSig),
         );
       }
 
@@ -2768,9 +3080,25 @@ export class Chrome {
         if (this.cancelled.get(owner) === control) this.cancelled.delete(owner);
       }
     }
-    if (target) await this.claimTab(owner, target, !!hooks?.exclusive, hooks);
-    return await (target ? this.tabGate(target) : this.gate).run(async () => {
-      if (target && hooks) await hooks.used(target);
+    if (target) {
+      await this.claimTab(owner, target, !!hooks?.exclusive, hooks);
+      const legacyOp =
+        input.operation ||
+        (input.expression
+          ? "evaluate"
+          : input.action || input.actions
+            ? "act"
+            : input.url
+              ? "goto"
+              : "inspect");
+      const legacyMutating = !["inspect", "screenshot", "tabs", "downloads", "status", "connect"].includes(legacyOp) && !String(legacyOp).startsWith("experience_");
+      return await this.runTabWithHumanPause(owner, target, legacyMutating, parent, true, async (tabSig) => {
+        if (hooks) await hooks.used(target);
+        const result = await this.inner(owner, cwd, { ...input, tabTag: target }, tabSig, credentials, hooks);
+        return notes === undefined ? result : { ...result, notes };
+      });
+    }
+    return await this.gate.run(async () => {
       const control = new AbortController();
       this.cancelled.set(owner, control);
       const signal = AbortSignal.any([
@@ -2778,7 +3106,7 @@ export class Chrome {
         ...(parent ? [parent] : []),
       ]);
       try {
-        const result = await this.inner(owner, cwd, { ...input, ...(target ? { tabTag: target } : {}) }, signal, credentials, hooks);
+        const result = await this.inner(owner, cwd, { ...input }, signal, credentials, hooks);
         return notes === undefined ? result : { ...result, notes };
       } finally {
         if (this.cancelled.get(owner) === control) this.cancelled.delete(owner);

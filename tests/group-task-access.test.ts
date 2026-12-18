@@ -135,9 +135,15 @@ test("any non-viewer group member can approve/reject and answer pending bot task
     await assert.rejects(control(viewer, { action: "answer", text: "只读尝试" }), { statusCode: 403 });
     await assert.rejects(control({ id: "outsider", role: "admin" }, { action: "approve", approved: true }), /群聊不存在/);
 
-    // Credential vault and browser login access remain strictly bot-owner-only.
+    // Credential vault remains strictly bot-owner-only; group task browser allows viewing for all members and operating for owner/requester/creator/admins (non-viewer).
     await assert.rejects(engine.groups.taskCredentialAccess(member, group.id, employee.employeeId, shared.id), { statusCode: 403 });
-    await assert.rejects(engine.groups.taskBrowserAccess(member, group.id, employee.employeeId, shared.id), { statusCode: 403 });
+    const creatorBrowser = await engine.groups.taskBrowserAccess(member, group.id, employee.employeeId, shared.id);
+    assert.equal(creatorBrowser.canView, true);
+    assert.equal(creatorBrowser.canOperate, true);
+    const viewerBrowser = await engine.groups.taskBrowserAccess(viewer, group.id, employee.employeeId, shared.id);
+    assert.equal(viewerBrowser.canView, true);
+    assert.equal(viewerBrowser.canOperate, false);
+    await assert.rejects(engine.groups.taskBrowserAccess({ id: "outsider", role: "admin" }, group.id, employee.employeeId, shared.id), /群聊不存在/);
   } finally { await close(); }
 });
 

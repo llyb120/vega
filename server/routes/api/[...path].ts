@@ -1130,7 +1130,12 @@ export default defineEventHandler(async (event) => {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
         const task = await employee.findTask(String(path[3] || ""));
         check(task, 404, "任务不存在");
-        return await taskChromeRoute(who, employee, task!, path[5], method, a);
+        const ownerCheck = async (p: Principal) => await employee.manageable(p.user);
+        return await taskChromeRoute(who, employee, task!, path[5], method, a, {
+          canOperate: true,
+          canViewLive: ownerCheck,
+          canControlLive: ownerCheck,
+        });
       }
       // 专用加密凭据录入：仅热心市民归属用户可将凭据加密存入个人密码本并唤醒等待中的任务（明文绝不写入对话/回答记录）。
       if (path[2] === "tasks" && path[4] === "credential" && path.length === 5 && method === "POST") {
@@ -2405,9 +2410,22 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
   throw createError({ statusCode: 404, statusMessage: "Chat route not found" });
 }
 
-async function taskChromeRoute(who: Principal, employee: Employee, task: Task, sub: string | undefined, method: string, a: Obj) {
+type TaskBrowserPolicy = {
+  canOperate: boolean;
+  canViewLive: (principal: Principal) => boolean | Promise<boolean>;
+  canControlLive: (principal: Principal) => boolean | Promise<boolean>;
+};
+
+async function taskChromeRoute(
+  who: Principal,
+  employee: Employee,
+  task: Task,
+  sub: string | undefined,
+  method: string,
+  a: Obj,
+  policy: TaskBrowserPolicy,
+) {
   const { engine } = app(), user = who.user;
-  check(await employee.manageable(user), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
   check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
   if (task.execution?.localBrowser) {
     if (sub === "tabs" && method === "GET") {
@@ -2419,6 +2437,7 @@ async function taskChromeRoute(who: Principal, employee: Employee, task: Task, s
         tabs: [],
         totalTabs: 0,
         scope: "task",
+        canControl: policy.canOperate,
       };
     }
     check(false, 400, "此任务使用本机浏览器，请在本机 Chrome 中查看和操作");
@@ -2428,9 +2447,10 @@ async function taskChromeRoute(who: Principal, employee: Employee, task: Task, s
   if (sub === "tabs" && method === "GET") {
     const peeked = engine.browsers.peek(profileKey);
     if (peeked) peeked.protectTab ||= (tag) => engine.taskTabs.protect(tag);
-    return await taskBrowserTabs(peeked, task, engine.taskTabs);
+    return { ...(await taskBrowserTabs(peeked, task, engine.taskTabs)), canControl: policy.canOperate };
   }
   if (sub === "open" && method === "POST") {
+    check(policy.canOperate, 403, "仅任务发起人、热心市民归属用户、群主或管理员可操作此任务浏览器");
     const browser = await engine.browsers.get(profileKey);
     check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
     browser.protectTab ||= (tag) => engine.taskTabs.protect(tag);
@@ -2446,13 +2466,21 @@ async function taskChromeRoute(who: Principal, employee: Employee, task: Task, s
     return await openTaskBrowserTab(browser, taskSession, engine.taskTabs, a.url);
   }
   if ((sub === "live" || sub === "screenshot" || sub === "control") && method === "POST") {
+    if (sub === "control") {
+      check(policy.canOperate, 403, "仅任务发起人、热心市民归属用户、群主或管理员可操作此任务浏览器");
+    }
     const browser = engine.browsers.peek(profileKey);
     check(browser && browser.bridge.status().connected, 400, "热心市民的浏览器尚未启动或已断开，请刷新标签页");
     browser!.protectTab ||= (tag) => engine.taskTabs.protect(tag);
     const allowed = await taskBrowserTabs(browser, task, engine.taskTabs);
     const tabTag = String(a.tabTag || "");
     check(tabTag && allowed.tabs.some((tab) => tab.tag === tabTag), 404, "该标签页不属于当前任务或已关闭，请刷新标签页");
-    if (sub === "live") return await (await employeeLive(employee.employeeId)).ticket(who, tabTag);
+    if (sub === "live") {
+      return await (await employeeLive(employee.employeeId)).ticket(who, tabTag, {
+        canUse: policy.canViewLive,
+        canControl: policy.canControlLive,
+      });
+    }
     if (sub === "screenshot") return await browserScreenshot(browser!, "employee-view:" + user.id, tabTag);
     return await browserControl(browser!, "employee-view:" + user.id, a);
   }
@@ -2478,7 +2506,13 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     return { ok: true, ...engine.town.reportViewport(user.id, path[1], a) };
   }
   const leaving = method === "POST" && path.length === 5 && path[2] === "users" && path[3] === user.id && path[4] === "delete";
-  if (method !== "GET" && !leaving) check(user.role !== "viewer", 403, "只读账号不能在群聊中操作");
+  const groupTaskBrowserRead =
+    method === "POST" &&
+    path[2] === "tasks" &&
+    path[5] === "chrome" &&
+    (path[6] === "live" || path[6] === "screenshot") &&
+    path.length === 7;
+  if (method !== "GET" && !leaving && !groupTaskBrowserRead) check(user.role !== "viewer", 403, "只读账号不能在群聊中操作");
   if (path.length === 1 && method === "POST") return await groups.create(user, a);
   const id = path[1];
   if (path[2] === "town") {
@@ -2679,7 +2713,26 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   }
   if (path[2] === "tasks" && path[5] === "chrome" && path.length <= 7) {
     const access = await groups.taskBrowserAccess(user, id, path[3], path[4]);
-    return await taskChromeRoute(who, access.employee, access.task, path[6], method, a);
+    const empId = access.employee.employeeId;
+    const tid = access.task.id;
+    return await taskChromeRoute(who, access.employee, access.task, path[6], method, a, {
+      canOperate: access.canOperate,
+      canViewLive: async (p) => {
+        try {
+          await groups.taskBrowserAccess(p.user, id, empId, tid);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      canControlLive: async (p) => {
+        try {
+          return (await groups.taskBrowserAccess(p.user, id, empId, tid)).canOperate;
+        } catch {
+          return false;
+        }
+      },
+    });
   }
   if (path[2] === "tasks" && path[5] === "credential" && path.length === 6 && method === "POST") {
     const access = await groups.taskCredentialAccess(user, id, path[3], path[4]);

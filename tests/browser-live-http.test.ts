@@ -345,9 +345,28 @@ test(
         },
         body: JSON.stringify({ channel: live.channel.id, message: { type: "ping" } }),
       });
-      await hijack.text();
-      assert.equal(hijack.ok, false, "another login cannot post into this channel");
+      const hijackText = await hijack.text();
+      assert.equal(hijack.status, 403, "another login cannot post into this channel");
+      assert.doesNotMatch(hijackText, /Administrator permission required/, "live/input must reach channel ownership check for non-admins");
       assert.equal(live.messages.some((m) => m.type === "pong"), false, "and the viewer's session never sees it");
+      // Global admin-only POST /api/chrome/live stays forbidden for operators, while GET /api/chrome/live passes auth middleware into hub validation.
+      const intruderCookie = intruder.response.headers.get("set-cookie")!.split(";")[0];
+      const intruderLogin = { cookie: intruderCookie, csrf: intruder.value.csrfToken };
+      const nonAdminGlobalTicket = await request("/chrome/live", "POST", { tabTag: "C1-live" }, intruderLogin);
+      assert.equal(nonAdminGlobalTicket.response.status, 403);
+      assert.match(String(nonAdminGlobalTicket.value?.statusMessage || nonAdminGlobalTicket.value?.message || ""), /Administrator permission required/);
+      const nonAdminEmployeeStream = await fetch(base + "/api/chrome/live?ticket=invalid&employeeId=missing-emp", {
+        headers: { Accept: "text/event-stream", Origin: base, Cookie: intruderCookie },
+      });
+      const nonAdminEmployeeText = await nonAdminEmployeeStream.text();
+      assert.equal(nonAdminEmployeeStream.status, 403);
+      assert.doesNotMatch(nonAdminEmployeeText, /Administrator permission required/, "employee live stream must pass auth middleware for non-admin operators");
+      // Non-admin still cannot open the global admin live stream (no employeeId).
+      const nonAdminGlobalStream = await fetch(base + "/api/chrome/live?ticket=invalid", {
+        headers: { Accept: "text/event-stream", Origin: base, Cookie: intruderCookie },
+      });
+      await nonAdminGlobalStream.text();
+      assert.equal(nonAdminGlobalStream.status, 403);
       await live.send({ type: "mode", mode: "control" });
       await live.wait("mode", (m) => m.mode === "control");
       const input = async (seq: number, action: Obj) => {

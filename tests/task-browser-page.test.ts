@@ -149,9 +149,21 @@ test("openTaskBrowserTab opens a new tab and binds it to the task as shared", as
   await assert.rejects(openTaskBrowserTab(chrome, session, engine.taskTabs, "javascript:alert(1)"), /HTTP/);
 });
 
-test("group taskBrowserAccess enforces group membership, task scope, and employee owner boundary", async (t) => {
-  const { engine, employee, owner, requester, member, viewer } = await setup(t);
-  const group = await engine.groups.create(member, { name: "浏览器协作群", users: [owner.id, requester.id, viewer.id] });
+test("group taskBrowserAccess allows all group members to view and grants operate to owner, requester, creator, group admin, and site admin (non-viewer)", async (t) => {
+  const { store, engine, employee, owner, requester, member, viewer } = await setup(t);
+  const groupAdmin = { id: "u-gadmin", role: "operator" };
+  const siteAdmin = { id: "u-sadmin", role: "admin" };
+  const outsider = { id: "u-out", role: "admin" };
+  const otherMember = { id: "u-other", role: "operator" };
+  for (const user of [groupAdmin, siteAdmin, outsider, otherMember]) {
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", user.id, "name-" + user.id, "unused", user.role, 0, Date.now(), 0);
+  }
+  // `member` is the group creator (群主)
+  const group = await engine.groups.create(member, {
+    name: "浏览器协作群",
+    users: [owner.id, requester.id, viewer.id, groupAdmin.id, siteAdmin.id, otherMember.id],
+  });
+  await engine.groups.setAdmin(member, group.id, groupAdmin.id, true);
   await engine.groups.addEmployee(owner, group.id, employee.employeeId);
 
   const groupTask: Task = {
@@ -167,16 +179,33 @@ test("group taskBrowserAccess enforces group membership, task scope, and employe
   const privateTask: Task = { ...groupTask, id: "task-private-1", group: undefined };
   await employee.update((state) => { state.tasks.push(groupTask, privateTask); });
 
-  const granted = await engine.groups.taskBrowserAccess(owner, group.id, employee.employeeId, groupTask.id);
-  assert.equal(granted.task.id, groupTask.id);
-  assert.equal(granted.mine, true);
-
-  for (const denied of [requester, member, viewer]) {
-    await assert.rejects(
-      engine.groups.taskBrowserAccess(denied, group.id, employee.employeeId, groupTask.id),
-      { statusCode: 403 },
-    );
+  // Owner, requester, creator (member), group admin, and site admin in group can both view and operate.
+  for (const operator of [owner, requester, member, groupAdmin, siteAdmin]) {
+    const granted = await engine.groups.taskBrowserAccess(operator, group.id, employee.employeeId, groupTask.id);
+    assert.equal(granted.task.id, groupTask.id);
+    assert.equal(granted.canView, true);
+    assert.equal(granted.canOperate, true, `${operator.id} should be allowed to operate`);
+    const taskView = await engine.groups.task(operator, group.id, employee.employeeId, groupTask.id);
+    assert.equal(taskView.canViewBrowser, true);
+    assert.equal(taskView.canOperateBrowser, true, `${operator.id} taskView should allow browser operation`);
   }
+
+  // Regular non-requester group members and read-only viewers can view, but cannot operate.
+  for (const watcher of [otherMember, viewer]) {
+    const granted = await engine.groups.taskBrowserAccess(watcher, group.id, employee.employeeId, groupTask.id);
+    assert.equal(granted.task.id, groupTask.id);
+    assert.equal(granted.canView, true);
+    assert.equal(granted.canOperate, false, `${watcher.id} should be view-only`);
+    const taskView = await engine.groups.task(watcher, group.id, employee.employeeId, groupTask.id);
+    assert.equal(taskView.canViewBrowser, true);
+    assert.equal(taskView.canOperateBrowser, false, `${watcher.id} taskView should be read-only`);
+  }
+
+  // Non-members (even site admins) and private non-group tasks are always denied.
+  await assert.rejects(
+    engine.groups.taskBrowserAccess(outsider, group.id, employee.employeeId, groupTask.id),
+    /群聊不存在或你已不在群中/,
+  );
   await assert.rejects(
     engine.groups.taskBrowserAccess(owner, group.id, employee.employeeId, privateTask.id),
     { statusCode: 404 },

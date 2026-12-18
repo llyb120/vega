@@ -75,9 +75,34 @@ export type UiTabRef = {
 
 /** Resolve and claim the target Chrome tab for `ui_*` tools. */
 export async function withUiTab<T>(chrome: Chrome, tag: string, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
-  signal.throwIfAborted();
-  const gate = chrome.tabGate?.(tag);
-  return gate ? gate.run(run, signal) : run();
+  for (;;) {
+    signal.throwIfAborted();
+    if (chrome.isHumanControlling?.(tag)) {
+      await chrome.waitForHumanRelease?.(tag, signal);
+      continue;
+    }
+    const localControl = new AbortController();
+    const combined = AbortSignal.any([localControl.signal, signal]);
+    const untrack = chrome.trackAiTabCall?.(tag, "ui-polish", localControl) || (() => {});
+    const gate = chrome.tabGate?.(tag);
+    try {
+      return await (gate ? gate.run(async () => {
+        combined.throwIfAborted();
+        return await run();
+      }, combined) : run());
+    } catch (error: any) {
+      if (
+        !signal.aborted &&
+        (error?.humanControlPause || (localControl.signal.reason as any)?.humanControlPause)
+      ) {
+        await chrome.waitForHumanRelease?.(tag, signal);
+        continue;
+      }
+      throw error;
+    } finally {
+      untrack();
+    }
+  }
 }
 
 export async function resolveUiTab(

@@ -2089,3 +2089,45 @@ test('doView read-only timeouts describe the real browser context instead of a r
   assert.match(many, /单标签串行复测/);
   assert.match(many, /\(Runtime\.evaluate\)/);
 });
+
+test('doAct aborts an active wait step immediately when cancelled for human takeover and skips remaining steps', async () => {
+  const tab = { id: 11, windowId: 5, url: 'https://example.test/', title: 'Test', active: true, status: 'complete', groupId: -1, incognito: false };
+  const clicks = [];
+  const { scope } = createHarness({
+    tabs: {
+      query: async () => [{ ...tab }],
+      get: async () => ({ ...tab }),
+    },
+    onCdp: async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mousePressed') clicks.push(params);
+      if (method === 'Runtime.evaluate') return { result: { value: true } };
+      return {};
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__doAct = doAct;', scope);
+  const ctrl = new AbortController();
+  const startedAt = Date.now();
+  const promise = scope.__doAct(
+    tab,
+    {
+      tabTag: 'tab-1',
+      steps: [
+        { op: 'wait', ms: 5000 },
+        { op: 'click', x: 50, y: 50 },
+      ],
+      view: false,
+      skipView: true,
+      skipCursor: true,
+    },
+    { expiresAt: Date.now() + 10000 },
+    ctrl.signal,
+  );
+  setTimeout(() => ctrl.abort(Error('用户已接管浏览器，AI 操作已暂停')), 30);
+  const res = JSON.parse(JSON.stringify(await promise));
+  const elapsed = Date.now() - startedAt;
+  assert.equal(res.ok, false);
+  assert.equal(res.completed, 0);
+  assert.equal(clicks.length, 0, 'subsequent click step must not run after abort');
+  assert.ok(elapsed < 1500, `wait step should abort promptly instead of sleeping 5s (elapsed=${elapsed}ms)`);
+});

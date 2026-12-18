@@ -267,12 +267,21 @@ export async function employeeLive(employeeId?: string) {
   const employee = await application.engine.employee.for(employeeId);
   const ownerId = (await employee.profile()).ownerId;
   const profileKey = application.engine.browserProfileKey(ownerId);
+  const chrome = application.engine.browsers.peek(profileKey);
+  if (!chrome) throw Error("热心市民的浏览器尚未启动");
   // One live session per owner profile; employees of the same user share it.
   let live = application.employeeLives.get(profileKey);
+  if (live && live.chrome !== chrome) {
+    await live.close().catch(() => {});
+    application.employeeLives.delete(profileKey);
+    live = undefined;
+  }
   if (!live) {
-    const chrome = application.engine.browsers.peek(profileKey);
-    if (!chrome) throw Error("热心市民的浏览器尚未启动");
-    live = new BrowserLive(chrome, application.auth, async (principal) => await employee.manageable(principal.user));
+    live = new BrowserLive(
+      chrome,
+      application.auth,
+      (principal) => principal.user.role !== "viewer" && principal.user.id === ownerId,
+    );
     application.employeeLives.set(profileKey, live);
   }
   return live;
@@ -282,7 +291,7 @@ export async function employeeLiveForChannel(channelId: string, employeeId?: str
   const application = app();
   if (!employeeId) return application.browserLive;
   for (const live of application.employeeLives.values()) {
-    if (live.sessions.has(channelId)) return live;
+    if (live.channels.has(channelId) || live.sessions.has(channelId)) return live;
   }
   return await employeeLive(employeeId);
 }

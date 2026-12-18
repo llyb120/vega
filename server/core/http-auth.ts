@@ -183,6 +183,13 @@ export async function gate(event: H3Event, path: string) {
     (/^\/api\/events(?:\/|$)/.test(path) && ["GET", "POST"].includes(event.method))
   )
     return;
+  // 实时浏览器画面（SSE 下行与上行控制/frame_ack）：非管理员由路由按票据、通道归属及热心市民/群任务权限精细鉴权；
+  // 全局管理员的 POST /api/chrome/live 等接口仍仅限管理员。
+  if (
+    (path === "/api/chrome/live" && event.method === "GET") ||
+    (path === "/api/chrome/live/input" && event.method === "POST")
+  )
+    return;
   if (/^\/api\/blobs\/[^/]+$/.test(path) && event.method === "GET") return;
   if (/^\/api\/files\/.+/.test(path) && event.method === "GET") return;
   if (role === "operator" && path === "/api/uploads" && event.method === "POST") return;

@@ -11,7 +11,7 @@ export default defineEventHandler(async (event) => {
     hub = await live(request.url).catch(denied),
     { lane, channel } = laneParams(event);
   if (lane > 0) {
-    const principal = await hub.identity(request).catch(denied),
+    const principal = await hub.identity(request, channel).catch(denied),
       { sink, body } = openStream(event);
     try {
       hub.channels.owned(channel, principal.hash).attach(lane, sink);
@@ -32,6 +32,9 @@ export default defineEventHandler(async (event) => {
   stream.attach(0, sink);
   const socket = wire(stream, request);
   socket.send({ type: "channel", channel: stream.id });
-  await hub.open(socket, principal, ticket.tabTag);
+  await hub.open(socket, principal, ticket.tabTag, {
+    canUse: ticket.canUse,
+    canControl: ticket.canControl,
+  });
   return body;
 });

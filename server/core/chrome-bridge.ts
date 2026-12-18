@@ -272,6 +272,17 @@ export class ChromeBridge {
     }
   }
 
+  /** Immediately abort any in-flight AI act/wait sequence on this tab inside the extension. */
+  cancelTab(tabTag: string) {
+    if (!tabTag) return;
+    const payload = JSON.stringify({ type: "cancel", tabTag });
+    for (const [, v] of this.live()) {
+      if (v.ws && v.ws.readyState === WebSocket.OPEN) {
+        try { v.ws.send(payload); } catch {}
+      }
+    }
+  }
+
   async request(
     operation: string,
     args: Obj,
@@ -311,6 +322,10 @@ export class ChromeBridge {
       };
       const abort = () => {
         cleanup();
+        if (signal?.reason instanceof Error && (signal.reason as any).humanControlPause) {
+          reject(signal.reason);
+          return;
+        }
         reject(
           Error(
             "Chrome operation cancelled; it may already have executed, inspect before deciding",
