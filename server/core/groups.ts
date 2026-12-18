@@ -890,7 +890,7 @@ export class Groups {
   /** Claim before looking up the task. Even an unknown ID or failed control must not turn into a fresh add
    * in a later model turn, a different Tools instance, or after restart. Only this assignment is consumed. */
   async authorizeControl(session: string, request: Message["group"], taskId: string, action: string) {
-    const { group, member, dispatch, role } = await this.store.transaction(async () => {
+    const { group, member, dispatch, role, original, people } = await this.store.transaction(async () => {
       const auth = await this.authority(session, request);
       if (!auth.original.newTask) await this.store.save(RECEIPT, auth.key, { ...auth.receipt, managed: true });
       return auth;
@@ -908,6 +908,13 @@ export class Groups {
     }
     assert(dispatch.mode === "manage" || (dispatch.mode === "answer" && action === "answer" && task.status === "waiting"),
       "本条请求未授权修改已有任务");
+    // The worker's chat text includes quotes, history and host prompts.
+    // Only the original human message may authorize closing a held review.
+    if (from.kind === "user" && !original.newTask && this.canControlTask({ id: from.id, role }, member.ownerId, task)) {
+      const text = original.text?.trim() || "";
+      const first = parseMentions(text, people)[0];
+      return first?.index === 0 && first.id === member.id ? text.slice(first.length).trim() : text;
+    }
   }
 
   /** The receipt, task row and its chat source commit together. This wraps the short database mutation only,
@@ -998,6 +1005,8 @@ export class Groups {
     const displayTask = sanitizeTaskForDisplay(task);
     return {
       ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask).map((key) => [key, displayTask[key]]))),
+      ...(!mine && canApprove && task.status === "stopped" && task.reviewHold?.refs.length &&
+        task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
       requester: task.group!.requester,
@@ -1056,7 +1065,7 @@ export class Groups {
       { token: "", name },
       false,
       undefined,
-      { source: "ui_control", actorId: viewer.id, actorName: name },
+      { source: "ui_control", actorId: viewer.id, actorName: name, canStopReview: canControl },
     );
   }
   /** Group members read shared task details; only the original requester and employee owner may operate them. */

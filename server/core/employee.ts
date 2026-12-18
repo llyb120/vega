@@ -10,7 +10,7 @@ import { REVIEW_MEMORY_KIND } from "./store";
 import { Context } from "./context";
 import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
-import { isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
+import { addReviewReminder, isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
@@ -211,6 +211,7 @@ export type TaskPhaseAudit = {
   anomalies: PhaseAuditAnomaly[];
 };
 export type ScheduleAuditActor = {
+  canStopReview?: boolean;
   source?: ScheduleAuditSource;
   actorId?: string;
   actorName?: string;
@@ -327,6 +328,7 @@ export type Task = Obj & TaskChainFields & {
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
   reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
+  reviewReminder?: { start: number; digest: string };
   reviewFailures?: { scope: string; count: number; repeats?: number };
   waitStreak?: number;
   /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
@@ -3138,10 +3140,10 @@ export class Employee {
   }
   // Resolve only on the detail route, never copy a long draft into task lists, chat or prompts.
   async partialReport(task: Task) {
-    const hold = task.status === "waiting" && task.reviewHold?.session === task.workSession &&
+    const hold = (task.status === "waiting" || task.status === "stopped") && task.reviewHold?.session === task.workSession &&
       task.reviewHold?.revision === (task.revision || 0) ? task.reviewHold : undefined;
-    const pending = (task.status === "approval" && task.partialDelivery) ||
-      (task.status === "waiting" && (hold || task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
+    const pending = hold || (task.status === "approval" && task.partialDelivery) ||
+      (task.status === "waiting" && (task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
     if (!pending || !task.workSession) return;
     const session = await this.store.session(task.workSession).catch(() => undefined);
     if (!session || session.taskId !== task.id || session.employeeId !== this.employeeId || session.phaseParent) return;
@@ -3183,7 +3185,7 @@ export class Employee {
     }
     return { text, refs: report.refs, ...(reviewMessage && { reviewMessage }) };
   }
-  /** Only resolve drafts while a user decision or manual review retry is pending. */
+  /** A stopped review keeps its undelivered draft in the detail view. */
   async taskDetail(taskId: string, opts?: { stepSummaries?: boolean }): Promise<Task | null> {
     const task = await this.findTask(taskId);
     if (!task) return null;
@@ -6959,6 +6961,14 @@ export class Employee {
           );
           if (t.status === "sealed")
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
+          // Resolve a standalone human instruction only on the current held
+          // draft. Editing the report or asking to skip review never approves it.
+          const closeReview = (a.action === "answer" || a.action === "resume") && t.status === "waiting" &&
+            !!t.reviewHold && t.reviewHold.session === t.workSession && t.reviewHold.revision === (t.revision || 0) &&
+            !isScheduleTemplate(t) && typeof a.text === "string" &&
+            /^(?:请\s*)?(?:关闭|停止|取消|终止)(?:这个|当前|本次|该)?任务(?:吧|了)?[。.!！]?$/.test(a.text.trim());
+          if (closeReview) assert(!owner.token && (audit?.canStopReview ?? (!audit?.source || audit.source === "ui_control")),
+            "停止复核需要有任务控制权限的用户明确发出停止指令");
           const applySupplementToTask = async (target: Task, rawText: string) => {
             assert(target.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
             assert(target.status !== "cancelled", "已取消的任务不可原地恢复；如需重新做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开分支重做。");
@@ -7092,7 +7102,7 @@ export class Employee {
             assert(s.tasks.filter(item => !ended(item.status)).length < 100, "Active task capacity reached");
             reviewFollowUp = instruction + (next.trim() ? "\n用户要求：" + next.trim() : "");
           }
-          if (a.action === "resume" && a.text) {
+          if (!closeReview && a.action === "resume" && a.text) {
             assert(typeof a.text === "string" && a.text.length <= 8000 && a.text.trim(), "Invalid task supplement");
             if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
               assert(t.status !== "done", "该有限周期定时已结束；如需新建周期定时请使用 employee_task_create 或日程表。");
@@ -7156,12 +7166,12 @@ export class Employee {
             }
             return res;
           }
-          if (!["stop", "rename_chain"].includes(a.action))
+          if (!closeReview && !["stop", "rename_chain"].includes(a.action))
             assert(
               !this.busy.has(t.id),
               "Task still executing; wait until slot is released",
             );
-          switch (a.action) {
+          switch (closeReview ? "stop" : a.action) {
             case "seal": {
               assert(!owner.token && a.manual === true, "封存只能由用户在界面上手动操作");
               if (isScheduleTemplate(t)) {
@@ -7247,6 +7257,10 @@ export class Employee {
               if (ended(t.status) && t.status !== "stopped") return { ok: true, status: t.status };
               const beforeStopSnap = t.schedule && !t.scheduleTemplateId ? scheduleAuditSnapshot(t) : undefined;
               const resStop = this.stopTaskInState(s, t, now);
+              if (closeReview) {
+                t.waiting = "";
+                this.note(s, t, "answer", owner.name || "用户", a.text.trim());
+              }
               if (beforeStopSnap) {
                 appendScheduleAudit(t, {
                   at: now,
@@ -7298,9 +7312,9 @@ export class Employee {
                   return await applySupplementToTask(t, answerText);
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
                 const refs = hold.refs.length ? "上次正文 deliverableRefs=" + JSON.stringify(hold.refs) + "。" : "";
-                t.answer = (t.answer || "") + "\n" + refs + (hold.repair
+                addReviewReminder(t, refs + (hold.repair
                   ? "用户要求继续补证。仅核查上次 task_complete 退回的缺口，修正无依据的结论，不重做已完成的操作。"
-                  : "用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。");
+                  : "用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。"));
                 t.waiting = "";
                 t.status = "queued";
                 t.nextCheckAt = 0;
@@ -7656,7 +7670,7 @@ export class Employee {
         this.runtime.steer(steered.session, { role: "user", text: steered.text, taskInput: { answer: steered.answer } });
       } catch { /* the run ended; supplementPending stays set and the next task run injects it */ }
     }
-    if (a.action === "stop") {
+    if (a.action === "stop" || stoppedIds.length) {
       const task = await this.findTask(a.id);
       assert(task, "Task not found");
       const watchIds = stoppedIds.length ? [...new Set(stoppedIds)] : [task.id];
@@ -10028,17 +10042,19 @@ export class Employee {
                     t.settleNudges = (t.settleNudges || 0) + 1;
                     t.status = "queued";
                     t.nextCheckAt = Date.now();
-                    t.answer = (t.answer ? t.answer + "\n" : "") +
-                      (reviewsDelivery && this.planOptional(t, true)
+                    const reminder = reviewsDelivery && this.planOptional(t, true)
                         ? `你在 #${body.seq} 的正文已保存。已完成最新要求时直接单独调用 task_complete(deliverableRefs:[${body.seq}])，说明真实依据和用户变更。不要新建计划、重写正文或重启已撤销的核查。`
-                        : `你在 #${body.seq} 写出了正文（${bodyLength(body)}字），已原样保存，但本轮未调用 task_complete。不要重写或重贴该正文。若它就是本任务交付物：先用 task_progress 按真实情况更新计划（已真实完成的步骤标 completed），再单独调用 task_complete(deliverableRefs:[${body.seq}])；若仍有未完成的步骤，继续执行该步骤。`);
+                        : `你在 #${body.seq} 写出了正文（${bodyLength(body)}字），已原样保存，但本轮未调用 task_complete。不要重写或重贴该正文。若它就是本任务交付物：先用 task_progress 按真实情况更新计划（已真实完成的步骤标 completed），再单独调用 task_complete(deliverableRefs:[${body.seq}])；若仍有未完成的步骤，继续执行该步骤。`;
+                    if (reviewsDelivery) addReviewReminder(t, reminder);
+                    else t.answer = (t.answer ? t.answer + "\n" : "") + reminder;
                   } else if (!computer && this.canSettleNudge(t, result, reviewsDelivery)) {
                     // Same-cycle correct: re-queue immediately with a nudge instead of waiting on recover backoff.
                     t.settleNudges = (t.settleNudges || 0) + 1;
                     t.status = "queued";
                     t.nextCheckAt = Date.now();
-                    t.answer = (t.answer ? t.answer + "\n" : "") +
-                      "你已写出交付说明但未调用 task_complete。请单独调用 task_complete 收口：deliverableRefs 可省略（系统会选用最新较长正文），不要重写正文；有未完成步骤时不能交付。";
+                    const reminder = "你已写出交付说明但未调用 task_complete。请单独调用 task_complete 收口：deliverableRefs 可省略（系统会选用最新较长正文），不要重写正文；有未完成步骤时不能交付。";
+                    if (reviewsDelivery) addReviewReminder(t, reminder);
+                    else t.answer = (t.answer ? t.answer + "\n" : "") + reminder;
                   } else if (!computer && !suspension && Boolean(result?.trim()) && planUnresolved(t.plan).length > 0 && (t.idleTurnNudges || 0) < 1) {
                     // Generic 1-shot non-fault idle-turn reminder when prose ended a turn with unresolved plan steps.
                     t.idleTurnNudges = (t.idleTurnNudges || 0) + 1;

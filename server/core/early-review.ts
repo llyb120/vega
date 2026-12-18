@@ -31,7 +31,8 @@ const MAX_CHECKPOINT = MAX_BATCHES * 12;
 type Batch = { pages?: string[]; result?: string; steps?: number[]; check?: boolean };
 type Entry = { batch: Batch; ready?: boolean; timer?: NodeJS.Timeout };
 type Checked = { scope: string; digest: string; independent: boolean };
-type Checkpoint = { owner: string; scope: string; receipts: [string, string][]; refusal?: string };
+export type SectionPass = { index: number; digest: string; refs: string[] };
+type Checkpoint = { owner: string; scope: string; receipts: [string, string][]; refusal?: string; sections?: SectionPass[] };
 
 // Only remote observations made by the browser expert are independent of
 // workspace edits. Treat local previews, unknown URLs and UI checks as mutable.
@@ -59,11 +60,12 @@ export class EarlyReview {
   private invalidated = 0;
   private restored = 0;
   private refusal?: { scope: string; digest: string };
+  private partial?: { scope: string; sections: SectionPass[] };
   private saving = Promise.resolve();
   private savedDigest?: string;
 
   constructor(private store: Store, private root: Session, private signal: AbortSignal,
-    private ask: ReviewRequest, private redact: Redactor) {}
+    private ask: ReviewRequest, private redact: Redactor, readonly reviewers: string[] = []) {}
 
   get progress() {
     return { batches: this.seen.size, pending: this.pending.size, running: this.running.size, checkedReceipts: this.checked.size,
@@ -85,6 +87,9 @@ export class EarlyReview {
       }
       this.restored = this.checked.size;
       if (saved.refusal) this.refusal = { scope: saved.scope, digest: saved.refusal };
+      if (Array.isArray(saved.sections)) this.partial = { scope: saved.scope, sections: saved.sections.filter(x =>
+        x && Number.isInteger(x.index) && typeof x.digest === "string" && Array.isArray(x.refs) &&
+        x.refs.length > 0 && x.refs.length <= 24 && x.refs.every(ref => typeof ref === "string")) };
     } catch { /* A cold review is always safe. */ }
   }
 
@@ -93,17 +98,31 @@ export class EarlyReview {
     for (const [ref, hit] of this.checked)
       if (hit.independent && hit.scope === key) receipts.push([ref, hit.digest]);
     const refusal = this.refusal?.scope === key ? this.refusal?.digest : undefined;
-    const next: Checkpoint | undefined = key && (receipts.length || refusal)
-      ? { owner: this.owner(), scope: key, receipts: receipts.slice(-MAX_CHECKPOINT), refusal } : undefined;
+    const sections = this.partial?.scope === key ? this.partial?.sections : undefined;
+    const next: Checkpoint | undefined = key && (receipts.length || refusal || sections?.length)
+      ? { owner: this.owner(), scope: key, receipts: receipts.slice(-MAX_CHECKPOINT), refusal, sections } : undefined;
     const digest = next && hash(next);
     if (digest === this.savedDigest) return;
     this.savedDigest = digest;
-    // Order writes without blocking tool execution. Store hashes only, never
-    // report text, model output, screenshots or a pass that could be replayed.
+    // Store only references and hashes. Never persist a full approval,
+    // report text, screenshots, model prose or memory authorizations.
     this.saving = this.saving.then(async () => {
       if (next) await this.store.save(REVIEW_LEDGER_KIND, this.root.id, next);
       else await this.store.remove(REVIEW_LEDGER_KIND, this.root.id);
     }).catch(() => {});
+  }
+
+  passedSections(task: Task, count: number) {
+    const partial = this.partial;
+    // A resume always needs at least one fresh decision.
+    return partial?.scope === scope(task) && partial.sections.length < count ? partial.sections : [];
+  }
+
+  saveSections(task: Task, sections: SectionPass[]) {
+    if (this.signal.aborted || this.closed) return;
+    const key = scope(task);
+    this.partial = sections.length ? { scope: key, sections } : undefined;
+    this.checkpoint(key);
   }
 
   rememberGaps(task: Task, missing: string[]) {
@@ -382,6 +401,7 @@ export class EarlyReview {
     this.invalidated += this.checked.size;
     this.checked.clear();
     this.refusal = undefined;
+    this.partial = undefined;
     this.checkpoint();
   }
 

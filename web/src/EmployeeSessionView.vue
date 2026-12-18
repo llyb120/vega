@@ -55,7 +55,7 @@ const executionMessages = computed(() => {
 const errorCount = computed(() => executionMessages.value.reduce((count, m) => count + (m?.error ? 1 : 0), 0));
 const errorSummary = computed(() => session.value?.asyncCoordinator ? executionErrorSummary(executionMessages.value) : "");
 const reviewOutcomes = {
-  received: "已收到回执", failed: "请求失败", cancelled: "已取消", first_output: "首个输出超时",
+  received: "已收到回执", reused: "已复用本段复核结果", failed: "请求失败", cancelled: "已取消", first_output: "首个输出超时",
   idle: "输出中断超时", total: "总时长超限", handoff: "已切换至备用模型", upstream_timeout: "上游超时",
 };
 const reviewFailure = {
@@ -65,10 +65,12 @@ const reviewFailure = {
 };
 const precheckResults = { checked: "已核实", gaps: "发现缺口", superseded: "结果已过期", unsupported: "缺少回执依据" };
 function reviewTiming(a) {
+  if (a.outcome === "reused") return "第 " + a.section + " 段 · " + reviewOutcomes.reused;
   const seconds = ms => ms == null ? "无" : (ms / 1000).toFixed(2) + " 秒";
   return [
     (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
     reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
+    a.reducedThinking && "空结论恢复", a.verdict === "passed" && "本段通过", a.verdict === "gaps" && "本段缺证",
     precheckResults[a.precheckResult], a.verifiedReceipts && "核实回执 " + a.verifiedReceipts + " 条",
     a.outputBudget && "输出上限 " + a.outputBudget + " tokens", a.outputTokens && "实际输出 " + a.outputTokens + " tokens",
     a.reusedReceipts && "复用预审回执 " + a.reusedReceipts + " 条",

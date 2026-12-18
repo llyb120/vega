@@ -49,12 +49,14 @@ function failureKind(error: unknown, row: ReviewAttempt): keyof typeof REVIEW_FA
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
   precheck?: boolean; reusedReceipts?: number;
+  reducedThinking?: boolean; verdict?: "passed" | "gaps";
   precheckResult?: "checked" | "gaps" | "superseded" | "unsupported"; verifiedReceipts?: number;
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
-  outcome: "received" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "handoff" | "upstream_timeout";
+  outcome: "received" | "reused" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "handoff" | "upstream_timeout";
 };
 type Progress = {
+  reducedThinking?: boolean;
   select: (model: string, hasBackup?: boolean) => void;
   failure: (error: unknown) => void;
   emit: (type: string, data?: unknown) => void;
@@ -89,7 +91,14 @@ export class ReviewRequests {
       return await this.run(input, section, false);
     } catch (error) {
       this.signal.throwIfAborted();
-      if (this.precheck || isTokenBudgetTrippedError(error) || !(error instanceof Error && error.name === "TimeoutError")) throw error;
+      if (this.precheck || isTokenBudgetTrippedError(error)) throw error;
+      // The provider loop already tries configured alternates. A single
+      // reasoning-only response gets one bounded recovery for this section.
+      const attempts = this.attempts.filter(a => !a.precheck && a.section === section);
+      if (attempts.length === 1 && attempts[0].failure === "silent_thinking" && attempts[0].firstTextMs === undefined &&
+          !this.primarySections.has(section) && (error as { emptyKind?: string })?.emptyKind === "silent_thinking")
+        return this.run(input, section, true, true);
+      if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
       // Each primary already in flight may finish or hand its own section to
       // the backup once. Otherwise two simultaneous stalls lose the whole job.
       if (this.primarySections.has(section)) {
@@ -113,12 +122,13 @@ export class ReviewRequests {
     }
   }
 
-  private async run(input: string, section: number, retry: boolean) {
+  private async run(input: string, section: number, retry: boolean, reducedThinking = false) {
     this.signal.throwIfAborted();
     const idle = new AbortController();
     const signal = AbortSignal.any([this.signal, idle.signal]);
     const record = (): ReviewAttempt => {
-      const row: ReviewAttempt = { section, retry, ...(this.precheck && { precheck: true }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
+      const row: ReviewAttempt = { section, retry, ...(this.precheck && { precheck: true }),
+        ...(reducedThinking && { reducedThinking }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
       this.attempts.push(row);
       return row;
     };
@@ -132,6 +142,7 @@ export class ReviewRequests {
     let timer = setTimeout(checkIdle, IDLE_MS);
     let handoff: NodeJS.Timeout | undefined;
     const progress: Progress = {
+      reducedThinking,
       select: (model, hasBackup) => {
         if (settled || signal.aborted) return;
         // An immediate provider error may switch models inside the same time window.

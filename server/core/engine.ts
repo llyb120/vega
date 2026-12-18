@@ -26,7 +26,7 @@ import { createHash } from "node:crypto";
 import { MCP } from "./mcp";
 import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
 import { archivedResult, compactPhaseResult, governToolText, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
-import { polarisThinkingOffModel } from "./polaris";
+import { polarisLowThinkingModel, polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
@@ -2751,7 +2751,12 @@ export class Engine {
             try {
               const target = await this.catalog.resolve(latest, selection);
               signal.throwIfAborted();
-              const judge = auditors.length ? target : polarisThinkingOffModel(target) || target;
+              const primary = auditors.length ? target : polarisThinkingOffModel(target) || target;
+              const options = primary.options;
+              const effort = options?.reasoningEffort || options?.reasoning_effort || options?.reasoning?.effort;
+              const thinkingOff = effort === "none" || effort === "off" || options?.thinking?.type === "disabled";
+              const judge = progress.reducedThinking && pool.length === 1 && !thinkingOff
+                ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : primary;
               const reply = await this.providers.chat(
                 // Reasoning shares the completion allowance. bodyFor already clamps
                 // the configured model limit to the remaining context.
@@ -2760,7 +2765,8 @@ export class Engine {
                 (precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), precheck ? "delivery-precheck" : "delivery-review",
               );
               if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
-              if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty");
+              if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
+                { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
               return reply.text;
             } catch (error) {
               signal.throwIfAborted();
@@ -2771,7 +2777,8 @@ export class Engine {
           }
           throw failure || Error("未配置可用的交付审计模型");
         };
-        const early = new EarlyReview(this.store, session, control.signal, ask, redact);
+        const early = new EarlyReview(this.store, session, control.signal, ask, redact,
+          [...sceneModels(config, "audit"), "|", ...sceneModels(config, "lightweight")]);
         await early.restore();
         tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, early);
       }

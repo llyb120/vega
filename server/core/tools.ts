@@ -2748,9 +2748,8 @@ export class Tools {
       assert(task, "Task not found");
       return { id, title: task.title || task.text.slice(0, 80), status: task.status };
     };
-    if (this.session.groupId && !this.session.taskId && tool === "employee_task_manage") {
-      await this.engine.groups.authorizeControl(this.session.id, source?.group, a.id, a.action);
-    }
+    const groupControlText = this.session.groupId && !this.session.taskId && tool === "employee_task_manage"
+      ? await this.engine.groups.authorizeControl(this.session.id, source?.group, a.id, a.action) : undefined;
     if (internal.target === "task") assert(await employee.findTask(a.id), "taskId 不属于当前热心市民");
     const memberOnly = (action: string, kind?: string) => ["list", "inspect", "resume", "answer", "stop", "vault_list", "vault_get"].includes(action) || (action === "add" && kind === "todo");
     // In a group, anyone but the owner delegates work: tasks (and the employee's own vault), never memories.
@@ -2908,11 +2907,14 @@ export class Tools {
       const auditActorName = source?.group?.from?.name;
       const value = await employee.control(a, undefined, false, sourceId, {
         source: "model_chat",
+        canStopReview: !!source && !source.newTask && typeof a.text === "string" &&
+          (this.session.groupId ? groupControlText === a.text.trim()
+            : source.actorId === this.session.ownerId && source.text?.trim() === a.text.trim()),
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),
         sessionId: this.session.id,
       });
-      return { value, task: await taskLink(a.id, a.action !== "stop" && !value.duplicate) };
+      return { value, task: await taskLink(a.id, a.action !== "stop" && !value.duplicate && !value.executionStopped) };
     }
     if (a.action === "vault_get") await employee.authorizeTask(this.session.taskId || "", a);
     const scope = a.action === "vault_get" ? await this.credentialScope(a) : "";

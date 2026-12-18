@@ -88,10 +88,18 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
       if (proof) cites.add(proof);
       if (cites.size >= 32) return cites;
     }
-    for (const hit of text.matchAll(/(?<![\w#-])([\w-]+)?#([1-9]\d{0,9})(?!\w)/g)) {
-      const source = hit[1] || fallback;
+    for (const hit of text.matchAll(/(?<![\w#.-])([\w-]+)?(…|\.{3})?#([1-9]\d{0,9})(?!\w)/g)) {
+      let source = hit[1] || fallback;
+      if (hit[2]) {
+        // A printed short session ID must resolve uniquely before looking up
+        // the row. Never fall back to another expert with the same row number.
+        if (!hit[1] || hit[1].length < 4) continue;
+        const candidates = [...stages].filter(id => id !== "main" && id.startsWith(hit[1]));
+        if (candidates.length !== 1) continue;
+        source = candidates[0];
+      }
       if (!source || (!hit[1] && /(?:正文|报告|交付物)\s*$/.test(text.slice(Math.max(0, hit.index - 10), hit.index)))) continue;
-      const proof = index.get(source + "#" + hit[2]);
+      const proof = index.get(source + "#" + hit[3]);
       if (proof) cites.add(proof);
       if (cites.size >= 32) return cites;
     }

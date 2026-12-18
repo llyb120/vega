@@ -50,6 +50,37 @@ test("heartbeats do not count as output, one timeout retry shared across section
   assert.deepEqual(attempts.map(a => a.outcome), ["first_output", "received", "first_output"]);
 });
 
+test("only a single-endpoint silent review may recover once, within the original deadline", async t => {
+  const { requests, attempts, parent, tick } = fixture(t, async (input, _, retry, progress) => {
+    progress.select("primary", input === "backup");
+    if (input === "backup") progress.select("fallback");
+    if (input === "started") progress.emit("text_delta", "partial");
+    if (input === "slow" && retry) {
+      for (let i = 1; i <= 30; i++) setTimeout(() => progress.emit("thinking_delta", "thinking"), i * 20_000);
+      return new Promise<string>(() => {});
+    }
+    throw Object.assign(Error("empty"), { kind: "empty", emptyKind: "silent_thinking" });
+  });
+  for (const [i, value] of ["silent", "backup", "started"].entries())
+    await assert.rejects(requests.request(value, i + 1), /empty/);
+  assert.deepEqual(attempts.map(a => [a.section, !!a.reducedThinking]),
+    [[1, false], [1, true], [2, false], [2, false], [3, false]]);
+  const pre = new ReviewRequests(parent.signal, async () => {
+    throw Object.assign(Error("empty"), { kind: "empty", emptyKind: "silent_thinking" });
+  }, attempts, true);
+  t.after(() => pre.close());
+  await assert.rejects(pre.request("precheck", 1));
+  assert.equal(attempts.filter(a => a.precheck).length, 1);
+  await tick(50_000);
+  const result = assert.rejects(requests.request("slow", 4), /600 秒/);
+  await tick(0);
+  for (let i = 0; i < 27; i++) await tick(20_000);
+  await tick(10_000);
+  await result;
+  assert.equal(attempts.at(-1)?.elapsedMs, 550_000);
+  assert.equal(attempts.at(-1)?.outcome, "total");
+});
+
 test("idle timeout is measured from the last real delta", async t => {
   const { attempts, requests, tick } = fixture(t, async (_, _signal, retry, progress) => {
     if (retry) return "ok";

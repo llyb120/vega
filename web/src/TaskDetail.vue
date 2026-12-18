@@ -46,6 +46,7 @@ let settleNoticeTimer = 0, artifactHighlightTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
 const showPartial = computed(() => (props.task.status === "approval" && !!props.task.partialDelivery) ||
+  (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
   (props.task.status === "waiting" && (props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
     props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
 const draft = ref(null), draftLoading = ref(false), draftError = ref("");
@@ -842,7 +843,7 @@ async function runScheduleAction(action) {
     <TaskChainTree v-else-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
     <section v-if="showPartial && canHandleAttention" class="detail-section draft-report">
-      <h3><Icon name="file" :size="16" />{{ task.waitingAssist?.reviewDraft ? '复核未完成的报告草稿' : '待确认的部分交付报告' }} <span>尚未交付</span></h3>
+      <h3><Icon name="file" :size="16" />{{ task.status === "stopped" ? '已停止任务的报告草稿' : task.waitingAssist?.reviewDraft ? '复核未完成的报告草稿' : '待确认的部分交付报告' }} <span>尚未交付</span></h3>
       <p v-if="draftLoading" role="status">正在加载报告…</p>
       <p v-else-if="draftError" role="alert">{{ draftError }} <button type="button" class="sm" @click="loadPartialReport">重试</button></p>
       <details v-else-if="draft?.text" open>
