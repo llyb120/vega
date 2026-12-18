@@ -8,6 +8,8 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import {
   recallMemory,
+  taskMemories,
+  type Task,
   migrateMemories,
   gateMemoryClaim,
   proposeMemory,
@@ -29,6 +31,8 @@ import {
   isInvariantViolationClaim,
   isStandingMemory,
   MEMORY_CLAIM_MAX,
+  memoryRecallMode,
+  scopeCompatible,
   parseTags,
   penalizeRecalledMemories,
   STALE_DRAFT_TTL_MS,
@@ -87,18 +91,20 @@ test("gate names the matched word and only treats countdowns with concrete value
   assert.equal(gateMemoryClaim("登录链接一次性有效 https://x.test/l/abc").ok, false);
 });
 
-test("propose merges similar claims and conflicts on contradiction", () => {
+test("propose deduplicates exact claims and holds both sides of user conflicts out of recall", () => {
   const memories: MemoryRecord[] = [];
   const a = proposeMemory(memories, { claim: "项目银河统一使用 TypeScript", kind: "convention", source: "user" });
   assert.equal(a.ok, true);
-  const b = proposeMemory(memories, { claim: "项目银河统一使用TypeScript并在原目录开发", kind: "convention", source: "model" });
+  const b = proposeMemory(memories, { claim: "项目银河统一使用 TypeScript", kind: "convention", source: "model" });
   assert.equal(b.ok, true);
   if (b.ok) assert.equal(b.action, "merged");
   assert.equal(memories.filter((m) => m.status === "active").length, 1);
   const c = proposeMemory(memories, { claim: "项目银河不要使用 TypeScript", kind: "convention", source: "user" });
   assert.equal(c.ok, true);
   if (c.ok) assert.equal(c.action, "conflict");
-  assert(memories.some((m) => m.status === "conflict"));
+  assert(memories.every((m) => m.status === "conflict"));
+  assert.deepEqual(recallMemories(memories, "项目银河 TypeScript"), []);
+  assert.equal(formatMemoriesForPrompt(memories), "");
   resolveMemory(memories, { action: "confirm", id: memories.find((m) => m.status === "conflict")!.id });
   assert.equal(memories.filter((m) => m.status === "active").length, 1);
 });
@@ -174,7 +180,7 @@ function mem(id: string, kind: MemoryRecord["kind"], claim: string, extra: Parti
   return { id, kind, claim, scope: "global", scene: "any", confidence: 0.6, usefulness: 0.4, status: "active", links: {}, createdAt: now, updatedAt: now, ...extra };
 }
 
-test("standing memories (pinned, preference, correction) are injected even for a contentless follow-up", () => {
+test("only pins bypass topic matching, and only inside their scope", () => {
   const memories = [
     mem("pin", "convention", "回复一律用中文，结论先行", { pinned: true }),
     mem("pref", "preference", "周报用表格汇总"),
@@ -183,40 +189,46 @@ test("standing memories (pinned, preference, correction) are injected even for a
     mem("proc", "procedure", "发布前先跑 npm run check"),
   ];
   const ids = recallMemories(memories, "好的，继续").map((m) => m.id);
-  assert.deepEqual(ids.slice(0, 3).sort(), ["fix", "pin", "pref"]);
+  assert.deepEqual(ids, ["pin"]);
   assert.equal(ids[0], "pin", "pinned ranks first");
   assert(!ids.includes("env") && !ids.includes("proc"), "ordinary facts still need relevance");
-  assert(recallMemories(memories, "把周报发给客户").some((m) => m.id === "pin"));
+  assert(recallMemories(memories, "把周报发给客户").some((m) => m.id === "pref"));
   // Tier 1 is capped, tier 2 is filled separately.
-  const many = Array.from({ length: 12 }, (_, i) => mem("p" + i, "preference", `偏好条目${i}号${"甲乙丙丁戊己庚辛壬癸子丑"[i]}`));
+  const many = Array.from({ length: 12 }, (_, i) => mem("p" + i, "preference", `偏好条目${i}号${"甲乙丙丁戊己庚辛壬癸子丑"[i]}`, { pinned: true }));
   const out = recallMemories([...many, ...memories], "登录 OA 系统");
   assert.equal(out.filter((m) => m.pinned || m.kind === "preference" || m.kind === "correction").length, 8);
   assert(out.some((m) => m.id === "env"));
   // Scene/scope still gate standing memories inside a task.
-  const scoped = recallMemories([mem("other", "preference", "别的项目用 tabs", { scope: "/srv/other" })], "继续", { scope: "/srv/mine" });
+  const scoped = recallMemories([mem("other", "preference", "别的项目用 tabs", { scope: "/srv/other", pinned: true })], "继续", { scope: "/srv/mine" });
   assert.equal(scoped.length, 0);
 });
 
-test("chat recall uses the last three user turns, so '好的，继续' keeps the topic and standing memories", async () => {
+test("chat keeps one snapshot across a short follow-up, replaces it on a topic change and clears it on archive", async () => {
   const { store, engine, employee, chat } = await fixture();
   const state = await employee.state();
   state.memories = [mem("pin", "convention", "回复一律用中文，结论先行", { pinned: true }), mem("oa", "environment", "OA 系统地址是 https://oa.example.test"), mem("ci", "procedure", "构建产物上传到制品库")];
   await employee.save(state);
   const requests: string[] = [];
-  // Recalled memories ride on the dynamic segment appended to the last user message.
-  engine.providers.chat = async (_model, system, messages) => {
-    const latest = String([...(messages as any[])].reverse().find((message) => message.role === "user")?.text || "");
-    requests.push(system + "\n" + latest);
+  engine.providers.chat = async (_model, _system, messages) => {
+    requests.push(messages.filter(m => m.runtime === "dynamic").map(m => m.text).join("\n"));
     return { role: "assistant", text: "好的。" };
   };
   try {
     await engine.run(chat.id, { role: "user", text: "登录 OA 系统，把待审批的单子整理成清单" });
     await engine.run(chat.id, { role: "user", text: "好的，继续" });
-    for (const request of requests) {
-      assert(request.includes("回复一律用中文，结论先行"));
-      assert(request.includes("https://oa.example.test"));
+    await engine.run(chat.id, { role: "user", text: "请查库存余量" });
+    for (const request of requests.slice(0, 2)) {
+      assert.equal(request.split("回复一律用中文，结论先行").length, 2);
+      assert.equal(request.split("https://oa.example.test").length, 2);
       assert(!request.includes("构建产物上传到制品库"));
     }
+    assert(requests[2].startsWith(requests[1]), "append-only prefix");
+    const delta = requests[2].slice(requests[1].length);
+    assert.match(delta, /结论先行/);
+    assert(!delta.includes("oa.example.test"));
+    await employee.execute("", { action: "memory_resolve", resolveAction: "archive", id: "pin" });
+    await engine.run(chat.id, { role: "user", text: "继续" });
+    assert.match(requests[3].slice(requests[2].length), /本轮无适用记忆/);
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -337,8 +349,8 @@ test("chat recalls older relevant memories outside recent noise", async () => {
   try {
     await engine.run(chat.id, { role: "user", text: "项目银河统一使用TypeScript并在原目录开发，继续按这个约定" });
     const memory = (await employee.state()).memories.find((item: any) => item.id === "older")!;
-    assert(memory.usefulness > 0.3);
-    assert((memory.lastUsedAt || 0) >= previousUse);
+    assert.equal(memory.usefulness, 0.3, "prompt visibility is not positive feedback");
+    assert.equal(memory.lastUsedAt, previousUse);
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -418,7 +430,7 @@ test("tags land from an explicit list or an inline #tag and widen recall", () =>
   assert(!recallMemories(memories, "前端工具链").some((m) => m.id === draft.memory.id), "drafts stay out even on a tag hit");
 });
 
-test("near-duplicate claims link in both directions and are recalled one hop out", () => {
+test("near-duplicate claims keep both links and are eligible on their own keywords", () => {
   const memories: MemoryRecord[] = [];
   const a = proposeMemory(memories, { claim: "发布前先跑 npm run check", kind: "procedure", source: "user" });
   const b = proposeMemory(memories, { claim: "提交前先跑 npm run lint", kind: "procedure", source: "user" });
@@ -449,11 +461,11 @@ test("recalled memory block and rules treat historical environment/procedure clu
   assert.match(block, /历史参考/);
   assert.match(block, /不得据此直接判定当前操作失败/);
   assert.match(block, /以本轮工具实测为准/);
-  assert.match(block, /偏好\/约定\/纠错类在未被本轮要求覆盖时继续遵守/);
+  assert.match(block, /当前要求和工作原则优先/);
   assert.match(EMPLOYEE_MEMORY_RULES, /环境\/流程\/人事类记忆仅作历史参考线索/);
   assert.match(EMPLOYEE_MEMORY_RULES, /不得仅凭旧记忆直接判定当前失败/);
   assert.match(EMPLOYEE_MEMORY_RULES, /跨通道\/跨入口否定本轮实时回执/);
-  assert.match(EMPLOYEE_MEMORY_RULES, /偏好\/约定\/纠错类在未被本轮要求覆盖时继续遵守/);
+  assert.match(EMPLOYEE_MEMORY_RULES, /只有钉选项在匹配范围内常驻/);
   assert.match(EMPLOYEE_MEMORY_RULES, /memory_propose\(memoryId\) 或 memory_manage 修正\/归档/);
   for (const text of [block, EMPLOYEE_MEMORY_RULES]) {
     assert(!/TAPD|notify=1/i.test(text));
@@ -696,6 +708,7 @@ test("closes model self-escalation loopholes A/B/C/D while preserving owner/UI a
     t0 + 1000,
   );
   assert.equal(overwritePinned.ok, false);
+  assert.equal(pinnedUser.memory.claim, "回复统一用中文");
   if (!overwritePinned.ok) assert.equal(overwritePinned.code, "pinned_readonly");
 
   // Loophole B: model cannot confirm, keep, restore, pin, or forge helpful verification.
@@ -848,4 +861,145 @@ test("taintMemoriesByTask, corroborateRecalledMemories, and penalizeRecalledMemo
   const promoted = corroborateRecalledMemories(memories, [patrol.memory.id], "other-task-2", t0 + 21000);
   assert.deepEqual(promoted.corroboratedIds, [patrol.memory.id]);
   assert.equal(patrol.memory.provenance?.verifiedBy, "corroborated");
+});
+
+test("model observations are searchable, not standing instructions, even with legacy passive successes", () => {
+  const rows: MemoryRecord[] = [];
+  const proposed = proposeMemory(rows, { kind: "preference", claim: "项目银河周报首选表格", origin: "model_task", provenance: { taskId: "seed" } });
+  assert(proposed.ok);
+  const m = proposed.memory;
+  assert(m.ttl);
+  m.stats = { recalledCount: 200, failureCount: 0, rejectionCount: 0, corroboratedTaskIds: ["a", "b", "c"] };
+  m.provenance!.verifiedBy = "corroborated";
+  m.audit = { verdict: "pass" };
+  assert.equal(memoryRecallMode(m), "search");
+  assert.deepEqual(recallMemories(rows, m.claim), []);
+  assert.equal(searchMemories(rows, "银河周报")[0].id, m.id);
+  for (const task of ["seed", "one", "one", "two"]) corroborateRecalledMemories(rows, [m.id], task);
+  assert.deepEqual(m.stats.corroboratedTaskIds, ["one", "two"]);
+  assert.equal(memoryRecallMode(m), "search");
+  corroborateRecalledMemories(rows, [m.id], "three");
+  assert.equal(memoryRecallMode(migrateMemories(rows).memories[0]), "relevant");
+  assert.equal(recallMemories(rows, "银河周报").length, 1);
+  assert.equal(recallMemories(rows, "查库存").length, 0);
+  assert.equal(m.lastVerifiedAt, undefined);
+  const edit = proposeMemory(rows, { id: m.id, kind: m.kind, claim: "项目银河周报首选纯文本", origin: "model_task" });
+  assert(edit.ok);
+  assert.equal(m.provenance?.validatedAt, undefined);
+  assert.equal(m.stats, undefined);
+  assert.equal(memoryRecallMode(m), "search");
+  resolveMemory(rows, { id: m.id, action: "confirm" });
+  assert.equal(memoryRecallMode(m), "relevant");
+  assert.equal(recallMemories(rows, "银河周报")[0].id, m.id);
+});
+
+test("scope, scene, host, expiry and query gates apply before ranking, including linked and pinned records", () => {
+  assert(scopeCompatible("C:\\Repo\\Vega", "c:/repo/vega/src"));
+  assert(!scopeCompatible("/repo/vega", "/repo/vega-old"));
+  assert(!scopeCompatible("/repo/vega", "/repo/vega/../nova"));
+  assert(!scopeCompatible("/repo/vega/src", "/repo/vega"));
+  assert(!scopeCompatible("/repo/vega", "global"));
+  const rows = [
+    mem("vega", "procedure", "Vega 项目打包使用 pnpm", { scope: "/repo/vega", links: { related: ["kin"] } }),
+    mem("fork", "procedure", "Vega 项目打包使用 yarn", { scope: "/repo/vega-old", pinned: true }),
+    mem("other", "procedure", "Vega 项目打包使用 deno", { scene: "computer" }),
+    mem("kin", "procedure", "上传制品库要先核对版本"),
+    mem("expired", "correction", "Vega 项目打包已过期", { ttl: 1, pinned: true }),
+    mem("off", "convention", "Vega 项目打包说明", { source: "ui", audit: { verdict: "quarantined" } }),
+    mem("site", "environment", "审批流使用财务入口", { scope: "oa.example.test", scene: "computer" }),
+    mem("lang", "convention", "依赖版本锁定", { tags: ["go"] }),
+  ];
+  const ids = (query: string, scene: "coding" | "computer" = "coding") =>
+    recallMemories(rows, query, { scene, scope: "/repo/vega/sub" }).map(m => m.id);
+  assert.deepEqual(ids("Vega 项目打包"), ["vega"]);
+  assert.deepEqual(ids("Google Chrome 的登录问题"), []);
+  assert.deepEqual(ids("升级 Go 依赖"), ["lang"]);
+  assert.deepEqual(ids("打开 https://oa.example.test/orders", "computer"), ["site"]);
+  assert.deepEqual(ids("打开 https://oa.example.test.evil.net/orders", "computer"), []);
+  assert.deepEqual(ids("打开 https://oa.example.test@other.example.test/", "computer"), []);
+  assert.deepEqual(ids("打开 https://other.example.test/?next=https://oa.example.test/", "computer"), []);
+  assert.deepEqual(ids("打开 https://oa.example.test/orders"), []);
+  assert(!searchMemories(rows, "Vega", { scene: "coding" }).some(m => m.id === "other"));
+  assert(!searchMemories(rows, "Vega", { scope: "/repo/vega" }).some(m => m.id === "fork"));
+});
+
+test("model updates, merge targets, recycled claims and delivery drafts cannot overwrite confirmed content", () => {
+  const rows: MemoryRecord[] = [];
+  const claim = "项目银河统一使用 TypeScript";
+  const first = proposeMemory(rows, { claim, kind: "convention", source: "ui" });
+  assert(first.ok);
+  const snap = structuredClone(first.memory);
+  const expanded = claim + "并在原目录开发";
+  for (const source of ["model", "extract"] as const) {
+    assert(!proposeMemory(rows, { id: snap.id, kind: snap.kind, source, claim: expanded }).ok);
+    assert(proposeMemory(rows, { kind: snap.kind, source, claim: expanded }).ok);
+  }
+  const different = proposeMemory(rows, { claim, kind: snap.kind, scope: "/repo/galaxy", origin: "model_task" });
+  assert(different.ok && different.memory.id !== snap.id);
+  const opposed = proposeMemory(rows, { kind: snap.kind, origin: "model_task", claim: "项目银河不要使用 TypeScript" });
+  assert(opposed.ok && opposed.memory.status === "draft");
+  const ids = rows.slice(1, 3).map(m => m.id);
+  assert.throws(() => resolveMemory(rows, { action: "merge", ids, keepId: snap.id, byUser: false }), /keepId/);
+  assert.throws(() => resolveMemory(rows, { action: "archive", id: snap.id, byUser: false }));
+  assert.throws(() => resolveMemory(rows, { action: "feedback", id: snap.id, signal: "correction", byUser: false }));
+  assert.deepEqual(first.memory, snap);
+  resolveMemory(rows, { id: snap.id, action: "archive" });
+  const recycled = proposeMemory(rows, { claim, kind: snap.kind, origin: "model_task" });
+  assert(!recycled.ok && recycled.code === "archived");
+  const rewrite = proposeMemory(rows, { id: snap.id, claim: "项目银河使用其他框架", origin: "model_chat" });
+  assert(!rewrite.ok && rewrite.code === "archived");
+  assert.deepEqual(extractMemoryCandidates({ summary: "本次在测试环境打开目录。先查日志再核对路径。不要忘记提交结果。" }), []);
+});
+
+test("task recall depends on intent, not boilerplate, checkpoints, or guest access", () => {
+  const data = [mem("ci", "convention", "Vega 构建使用 pnpm"), mem("oa", "environment", "OA 使用财务入口")];
+  const task: Task = { id: "work", status: "running", profile: "lightweight", cwd: "/repo/vega", owner: { token: "", name: "owner" },
+    createdAt: 1, text: "核对 Vega 构建", checkpoint: "OA", progress: [{ text: "OA" }] };
+  assert.deepEqual(taskMemories(data, task, "lightweight").map(m => m.id), ["ci"]);
+  task.lastSupplement = "也验证 OA";
+  assert.equal(taskMemories(data, task, "coding").length, 2);
+  task.group = { byOwner: false } as Task["group"];
+  data[0].pinned = true;
+  assert.deepEqual(taskMemories(data, task, "lightweight"), []);
+});
+
+test("model status omits memory text, explicit search exposes trust and guests get no library via status", async () => {
+  const { store, engine, employee } = await fixture();
+  const run = (args: any, groupId?: string) =>
+    employee.execute("", args, undefined, undefined, [], undefined, { origin: "model_chat", groupId });
+  try {
+    await employee.update(s => {
+      s.memories = [mem("live", "procedure", "机器猫发布流程", { source: "model" }),
+        mem("old", "procedure", "机器猫过期流程", { status: "archived" }),
+        mem("pending", "procedure", "机器猫待确认流程", { status: "draft" })];
+    });
+    const overview = (await run({ action: "list" })).value;
+    assert.equal(overview.memoryCount, 1);
+    assert(!JSON.stringify(overview).includes("机器猫"));
+    assert(!JSON.stringify((await run({ action: "list", query: "机器猫" }, "group")).value).includes("机器猫"));
+    await assert.rejects(run({ action: "memory_search", query: "机器猫" }, "group"), /私聊/);
+    const scoped = (await run({ action: "memory_search", query: "机器猫" })).value;
+    assert.deepEqual(scoped.memories.map((m: any) => [m.id, m.recall]), [["live", "search"]]);
+    const pending = (await run({ action: "memory_search", query: "机器猫", status: "pending" })).value;
+    assert.deepEqual(pending.memories.map((m: any) => m.id), ["pending"]);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("a private verbatim remember request confirms only the owner's exact words", async () => {
+  const { store, engine, employee, chat } = await fixture();
+  try {
+    const claim = "银河周报采用表格";
+    await store.append(chat.id, { role: "user", actorId: "owner", text: "请记住：" + claim });
+    const write = async (claim: string) => (await employee.execute("", { action: "memory_propose", claim }, undefined, undefined, [], undefined,
+      { origin: "model_chat", actorId: "owner", sessionId: chat.id })).value;
+    assert.equal((await write(claim)).recall, "relevant");
+    assert.equal((await write("所有项目都用表格")).recall, "search");
+    const id = (await employee.state()).memories.find(m => m.claim === claim)!.id;
+    await assert.rejects(employee.execute("", { action: "forget", id }, undefined, undefined, [], undefined,
+      { origin: "model_chat", actorId: "owner", sessionId: chat.id }), /不能删除/);
+    await store.append(chat.id, { role: "user", actorId: "owner", text: "记得提交今天的结果" });
+    assert.equal((await write("提交今天的结果")).recall, "search");
+    await store.append(chat.id, { role: "user", actorId: "guest", text: "记住用户偏好绿色" });
+    assert.equal((await write("用户偏好绿色")).recall, "search");
+  } finally { await engine.close(); await store.close(); }
 });

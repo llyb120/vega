@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import { memoryRecallMode } from "../../shared/memory-recall";
 const props = defineProps({
   memories: { type: Array, default: () => [] },
   canManage: Boolean,
@@ -33,6 +34,7 @@ const kinds = [
   ["correction", "纠错"],
 ];
 const kindLabel = Object.fromEntries(kinds);
+const recallLabel = { pinned: "已钉选", relevant: "相关时提示", search: "仅供检索", off: "暂停提示" };
 const statusLabel = { active: "活跃", draft: "待确认", conflict: "冲突", archived: "归档" };
 
 function setItemBusy(itemId, isBusy) {
@@ -148,6 +150,9 @@ async function doResolve(action, m) {
     setHidden(m.id, true);
     selected.value = selected.value.filter((x) => x !== m.id);
     if (id.value === m.id) cancel();
+  } else if (action === "archive") {
+    setPatch(m.id, { status: "archived" });
+    selected.value = selected.value.filter((x) => x !== m.id);
   } else if (action === "confirm" || action === "restore") {
     setPatch(m.id, { status: "active" });
     selected.value = selected.value.filter((x) => x !== m.id);
@@ -242,7 +247,7 @@ const filtered = computed(() => {
   // A ranked server hit list wins over local substring matching; ids are mapped back to the full records.
   if (ranked.value) {
     const byId = new Map(effectiveMemories.value.map((m) => [m.id, m]));
-    return ranked.value.map((rid) => byId.get(rid)).filter(Boolean);
+    return ranked.value.map((rid) => byId.get(rid)).filter(m => m && (tab.value === "pending" ? ["draft", "conflict"].includes(m.status) : m.status === tab.value));
   }
   return effectiveMemories.value.filter((m) => {
     const status = m.status || "active";
@@ -258,10 +263,12 @@ let timer;
 watch([query, tab], () => {
   clearTimeout(timer);
   const text = query.value.trim();
-  if (!props.search || text.length < 2) { ranked.value = null; return; }
+  ranked.value = null;
+  if (!props.search || text.length < 2) return;
+  const activeTab = tab.value;
   timer = setTimeout(async () => {
-    const result = await props.search({ query: text, status: tab.value, limit: 50 });
-    if (query.value.trim() === text) ranked.value = (result?.memories || []).map((m) => m.id);
+    const result = await props.search({ query: text, status: activeTab, limit: 50 });
+    if (query.value.trim() === text && tab.value === activeTab) ranked.value = (result?.memories || []).map((m) => m.id);
   }, 250);
 });
 onBeforeUnmount(() => {
@@ -355,7 +362,7 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
       <div class="section-heading">
         <div>
           <h3>记忆 <small>{{ counts.active }} 活跃 · {{ counts.pending }} 待确认</small></h3>
-          <p class="hint">只保留跨任务仍成立的稳定知识。系统会合并近义、隔离场景，并用使用反馈越用越准。</p>
+          <p class="hint">钉选的记忆在适用范围内常驻。未核实的经验仅供检索，确认后在相关任务中提示。可随时归档或恢复。</p>
         </div>
         <div class="heading-actions">
           <label v-if="memories.length > 3" class="search"><Icon name="search" :size="15" /><input v-model="query" type="search" placeholder="搜索记忆" aria-label="搜索记忆" /></label>
@@ -403,13 +410,15 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
           <div class="body">
             <p>{{ m.claim || m.text }}</p>
             <div class="meta">
-              <span>{{ statusLabel[m.status || 'active'] }}</span>
+              <span v-if="m.status === 'active'" class="tag">{{ recallLabel[memoryRecallMode(m)] }}</span>
+              <span v-else>{{ statusLabel[m.status || 'active'] }}</span>
               <span v-if="m.status === 'archived' && m.audit?.autoCleaned" class="auto-cleaned-badge">自动清理</span>
               <span>{{ m.scene || 'any' }} · {{ m.scope || 'global' }}</span>
               <span v-for="t in (m.tags || [])" :key="t" class="tag">#{{ t }}</span>
               <span title="可信度">可信 {{ pct(m.confidence) }}%</span>
               <span title="有用度">有用 {{ pct(m.usefulness) }}%</span>
-              <span v-if="m.pinned">已钉选</span>
+              <span v-if="m.source === 'model'">模型记录</span>
+              <span v-else-if="m.source === 'extract'">交付提炼</span>
               <span v-if="m.lastUsedAt || m.usedAt">用过</span>
             </div>
             <div v-if="m.status === 'archived' && m.audit?.autoCleaned && (m.audit.reason || m.audit.matchedRule)" class="audit-note">
@@ -418,10 +427,12 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
             </div>
           </div>
           <div v-if="canManage" class="row-actions">
+            <button v-if="m.status === 'active' && memoryRecallMode(m) === 'search'" type="button" class="sm" title="确认后仅在相关任务中提示" :disabled="isItemBusy(m.id)" @click="doResolve('confirm', m)">确认</button>
             <button v-if="m.status === 'draft' || m.status === 'conflict'" type="button" class="sm" :disabled="isItemBusy(m.id)" @click="doResolve('confirm', m)">确认</button>
             <button v-if="m.status === 'conflict'" type="button" class="sm ghost" :disabled="isItemBusy(m.id)" @click="doResolve('drop', m)">丢弃</button>
             <button v-if="m.status === 'archived'" type="button" class="sm" :disabled="isItemBusy(m.id)" @click="doResolve('restore', m)">恢复</button>
-            <button v-else type="button" class="sm ghost" :disabled="isItemBusy(m.id)" @click="doPin(m)">{{ m.pinned ? '取消钉选' : '钉选' }}</button>
+            <button v-else-if="m.status === 'active'" type="button" class="sm ghost" :disabled="isItemBusy(m.id)" @click="doPin(m)">{{ m.pinned ? '取消钉选' : '钉选' }}</button>
+            <button v-if="m.status === 'active'" type="button" class="sm icon" aria-label="归档记忆" title="归档，停止使用这条记忆" :disabled="isItemBusy(m.id)" @click="doResolve('archive', m)"><Icon name="archive" :size="14" /></button>
             <button type="button" class="sm icon" aria-label="编辑记忆" title="编辑" :disabled="isItemBusy(m.id)" @click="edit(m)"><Icon name="edit" :size="14" /></button>
             <button type="button" class="sm icon danger-text" aria-label="忘记这条记忆" title="忘记" :disabled="isItemBusy(m.id)" @click="doForget(m)"><Icon name="trash" :size="14" /></button>
           </div>

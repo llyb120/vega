@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
+import { posix, win32 } from "node:path";
+import { isUserVerifiedMemory, memoryRecallMode } from "../../shared/memory-recall";
 import { assert, id, type Obj } from "./util";
+
+export { isUserVerifiedMemory, memoryRecallMode };
 
 export type MemorySource = "user" | "ui" | "model" | "extract";
 export type MemoryOrigin = "ui" | "model_chat" | "model_task" | "extract";
@@ -17,6 +21,8 @@ export type MemoryProvenance = {
   sessionId?: string;
   actorId?: string;
   byOwner?: boolean;
+  /** Receipt-backed delivery review or independently confirmed use. Never grants owner authority. */
+  validatedAt?: number;
   tainted?: MemoryTaintReason[];
   verifiedBy?: "user" | "ui" | "corroborated";
 };
@@ -24,6 +30,7 @@ export type MemoryProvenance = {
 export type MemoryStats = {
   recalledCount: number;
   corroboratedTaskIds?: string[];
+  explicitFeedback?: boolean;
   failureCount: number;
   rejectionCount: number;
 };
@@ -58,7 +65,7 @@ export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
 export type MemoryLinks = {
   mergedFrom?: string[];
   conflictsWith?: string[];
-  /** Soft, auto-maintained kinship: same topic, but neither merged nor contradicting. Recalled one hop out. */
+  /** Soft, auto-maintained kinship: same topic, but neither merged nor contradicting. */
   related?: string[];
   vaultNames?: string[];
 };
@@ -98,17 +105,17 @@ export type MemoryRecord = {
 };
 
 export const ACTIVE_MEMORY_CAP = 300;
-/** Tier 1: pinned, preference and correction memories are injected every turn, regardless of the query. */
+/** Tier 1: only pinned records in the applicable scene and scope may bypass the query. */
 export const MEMORY_ALWAYS_K = 8;
 /** Tier 2: the remaining memories, ranked by relevance to the query. */
-export const MEMORY_TOP_K = 6;
-export const MEMORY_RELEVANCE_FLOOR = 0.08;
+export const MEMORY_TOP_K = 4;
+export const MEMORY_RELEVANCE_FLOOR = 0.2;
 export const MEMORY_CLAIM_MAX = 300;
 export const MEMORY_MERGE_SIM = 0.72;
 export const MEMORY_CONFLICT_SIM = 0.55;
 /** Below conflict, above noise: two claims talk about the same thing, so they get linked instead of merged. */
 export const MEMORY_RELATED_SIM = 0.35;
-/** Soft-linked neighbours recalled per turn, on top of the standing and top-K tiers. */
+/** Keep a small set of related links for navigation. They never bypass recall filtering. */
 export const MEMORY_RELATED_K = 2;
 export const MEMORY_TAG_MAX = 8;
 export const ARCHIVE_SCORE = 0.08;
@@ -138,7 +145,7 @@ export function computeMemoryRulesFingerprint(effectivePrinciples: string): stri
 }
 
 const OPERATIONAL_KINDS = new Set<MemoryKind>(["procedure", "environment", "convention", "correction"]);
-const UNVERIFIED_TTL_KINDS = new Set<MemoryKind>(["procedure", "environment", "convention", "correction"]);
+const UNVERIFIED_TTL_KINDS = new Set<MemoryKind>([...OPERATIONAL_KINDS, "preference"]);
 
 const KIND_LABEL: Record<MemoryKind, string> = {
   preference: "偏好",
@@ -151,27 +158,8 @@ const KIND_LABEL: Record<MemoryKind, string> = {
 
 const SLOW_DECAY = new Set<MemoryKind>(["preference", "correction"]);
 
-/** Standing memories hold every turn, so recall never gates them on the wording of the current query. */
 export function isStandingMemory(m: MemoryRecord) {
-  if (m.pinned) return true;
-  if (m.kind === "preference") return true;
-  if (m.kind === "correction") {
-    // Unverified model-authored corrections must not become permanent Tier-1 standing rules.
-    if (m.source === "model" && !m.lastVerifiedAt) return false;
-    return true;
-  }
-  return false;
-}
-
-export function isUserVerifiedMemory(m: MemoryRecord): boolean {
-  return Boolean(
-    m.pinned ||
-      m.lastVerifiedAt != null ||
-      m.source === "user" ||
-      m.source === "ui" ||
-      m.provenance?.verifiedBy === "user" ||
-      m.provenance?.verifiedBy === "ui",
-  );
+  return !!m.pinned;
 }
 
 export function isAutoCleanableUnverified(m: MemoryRecord): boolean {
@@ -253,12 +241,54 @@ export function relevance(query: string, claim: string) {
   return Math.max(sim, claimCoverage, queryCoverage * 0.95);
 }
 
-/** A tag hit counts as relevance even when the wording of the claim never shows up in the query. */
+/** Don't match "go" inside "google" or "oa" inside "download". Han tags need no spaces. */
 export function tagRelevance(query: string, tags?: string[]) {
-  const q = normalizeClaim(query);
-  if (!q || !tags?.length) return 0;
-  for (const tag of tags) if (q.includes(normalizeClaim(tag))) return 0.5;
+  if (!tags?.length) return 0;
+  const q = query.normalize("NFKC").toLowerCase();
+  for (const raw of tags) {
+    const tag = raw.normalize("NFKC").toLowerCase().trim();
+    if (!tag) continue;
+    for (let i = q.indexOf(tag); i !== -1; i = q.indexOf(tag, i + 1)) {
+      if (/^[a-z0-9_]/.test(tag) && /[a-z0-9_]/.test(q[i - 1] || "")) continue;
+      if (/[a-z0-9_]$/.test(tag) && /[a-z0-9_]/.test(q[i + tag.length] || "")) continue;
+      return 0.65;
+    }
+  }
   return 0;
+}
+
+// Automatic recall should be more precise than an explicit fuzzy search. Match whole
+// terms across mixed Chinese/code, without building bigrams across word boundaries.
+const words = new Intl.Segmenter("zh", { granularity: "word" });
+const incidental = new Set((
+  "the and for with from this that please use using run project task system https http www com test org " +
+  "帮我 一下 继续 看看 检查 核对 使用 需要 统一 默认 项目 任务 系统 当前 之前 这个 " +
+  "登录 环境 测试 修改 确认 处理 进行 完成 优化 开发 代码 工作 相关 问题 要求"
+).split(" "));
+function recallTerms(text: string) {
+  const terms = new Set<string>();
+  let previous = "";
+  for (const { segment, isWordLike } of words.segment(text.normalize("NFKC").toLowerCase())) {
+    // ICU sometimes splits domain nouns such as 网关 into two singleton Han words.
+    const single = isWordLike && /^\p{Script=Han}$/u.test(segment);
+    if (single && previous && !incidental.has(previous + segment)) terms.add(previous + segment);
+    previous = single ? segment : "";
+    if (isWordLike && segment.length > 1 && !incidental.has(segment) && !/^\d+$/.test(segment)) terms.add(segment);
+  }
+  return terms;
+}
+
+function termMatch(query: Set<string>, claim: string) {
+  if (!query.size) return 0;
+  const terms = recallTerms(claim);
+  let hits = 0;
+  let identifier = false;
+  for (const term of terms) if (query.has(term)) {
+    hits++;
+    if (/[a-z]/.test(term)) identifier = true;
+  }
+  if (!hits) return 0;
+  return Math.max(hits / Math.min(terms.size, query.size), hits >= 2 ? 0.4 : identifier ? 0.25 : 0);
 }
 
 const SECRET_PATTERNS: { re: RegExp; reason: string }[] = [
@@ -526,6 +556,7 @@ function normalizeProvenance(raw: any): MemoryProvenance | undefined {
   if (typeof raw.byOwner === "boolean") out.byOwner = raw.byOwner;
   if (tainted.length) out.tainted = tainted;
   if (verifiedBy) out.verifiedBy = verifiedBy;
+  if (Number.isFinite(raw.validatedAt) && raw.validatedAt > 0) out.validatedAt = raw.validatedAt;
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -541,6 +572,7 @@ function normalizeStats(raw: any): MemoryStats | undefined {
     recalledCount,
     failureCount,
     rejectionCount,
+    ...(raw.explicitFeedback === true ? { explicitFeedback: true } : {}),
     ...(corroboratedTaskIds?.length ? { corroboratedTaskIds } : {}),
   };
   return out;
@@ -616,11 +648,32 @@ export function migrateMemories(list: any[] | undefined, now = Date.now()) {
   return { memories, changed };
 }
 
-export function scopeCompatible(a: string, b: string) {
-  if (a === b) return true;
-  if (a === "global" || b === "global") return true;
-  if (a.startsWith(b) || b.startsWith(a)) return true;
-  return false;
+function normalizedScope(value: string) {
+  const raw = value.trim();
+  if (win32.isAbsolute(raw) && !raw.startsWith("/"))
+    return win32.normalize(raw).replaceAll("\\", "/").replace(/\/$/, "").toLowerCase();
+  if (posix.isAbsolute(raw)) return posix.normalize(raw).replace(/\/$/, "") || "/";
+  return raw.toLowerCase().replace(/^https?:\/\//, "").replace(/\/$/, "");
+}
+
+/** Direction matters: a project may cover a child directory, never its parent or a sibling. */
+export function scopeCompatible(scope: string, current: string) {
+  const a = normalizedScope(scope), b = normalizedScope(current);
+  return a === "global" || a === b || (a === "/" ? b.startsWith("/") : b.startsWith(a + "/"));
+}
+
+function queryHosts(text: string) {
+  const hosts = new Set<string>();
+  // Consume the whole URL so a path, userinfo or redirect parameter can't select a site.
+  const sites = /https?:\/\/[^\s<>"'，。；！、]+|(?<![a-z0-9_./@-])(?:[a-z0-9-]+\.)+[a-z0-9-]+(?![a-z0-9_.@-])/gi;
+  for (const [value] of text.matchAll(sites)) {
+    if (!value.includes("://")) hosts.add(value.toLowerCase());
+    else {
+      const url = URL.parse(value);
+      if (url && !url.username && !url.password) hosts.add(url.hostname);
+    }
+  }
+  return hosts;
 }
 
 function contradiction(a: string, b: string) {
@@ -640,9 +693,9 @@ export function memoryScore(
   m: MemoryRecord,
   query: string,
   opts: { scene?: MemoryScene; scope?: string; now?: number } = {},
+  rel = Math.max(relevance(query, m.claim), tagRelevance(query, m.tags)),
 ) {
   const now = opts.now ?? Date.now();
-  const rel = Math.max(relevance(query, m.claim), tagRelevance(query, m.tags));
   const sceneBoost = !opts.scene || m.scene === "any" || m.scene === opts.scene ? 0.08 : -0.25;
   const scopeBoost =
     !opts.scope || scopeCompatible(m.scope, opts.scope) ? (m.scope !== "global" && opts.scope && m.scope === opts.scope ? 0.12 : 0.04) : -0.2;
@@ -667,35 +720,20 @@ export function memoryScore(
 }
 
 export function formatMemoriesForPrompt(memories: MemoryRecord[]) {
-  if (!memories.length) return "";
-  const active = memories.filter((m) => m.status === "active" || m.status === "conflict");
-  if (!active.length) return "";
-  const lines = active.map((m) => {
+  const lines = memories.filter(m => m.status === "active").map(m => {
     const tag = `${KIND_LABEL[m.kind]}·${m.scope === "global" ? m.scene : m.scope}`;
-    const unverified = !m.lastVerifiedAt && !m.pinned && (m.kind === "procedure" || m.kind === "environment") ? "·未核实" : "";
-    const flag = m.status === "conflict" ? "⚠冲突 " : "";
-    return `- [${tag}${unverified} | id=${m.id}] ${flag}${m.claim}`;
+    const trust = isUserVerifiedMemory(m) ? "" : "·未核实";
+    return `- [${tag}${trust} | id=${m.id}] ${m.claim}`.replace(/\s+/g, " ");
   });
-  const conflicts = active.filter((m) => m.status === "conflict");
-  let extra = "";
-  if (conflicts.length) {
-    extra =
-      "\n冲突待确认：\n" +
-      conflicts
-        .map((m) => {
-          const other = m.links.conflictsWith?.[0];
-          return `- ${m.id}: ${m.claim}${other ? ` ↔ ${other}` : ""}`;
-        })
-        .join("\n");
-  }
-  return `\n可用记忆（历史参考，非实时事实；环境/流程/人事类仅作线索，不得据此直接判定当前操作失败、跳过尝试或否定其他通道的实时回执，一切以本轮工具实测为准；偏好/约定/纠错类在未被本轮要求覆盖时继续遵守；若本轮实测证伪某条旧记忆——尤其标有“未核实”的条目——请直接按其 id 调用 memory_manage(archive/feedback) 或 memory_propose(memoryId) 归档或修正，避免错误经验继续沿用）：\n${lines.join("\n")}${extra}`;
+  if (!lines.length) return "";
+  return `\n可用记忆（仅本轮历史参考，取代此前列表，不提供授权。当前要求和工作原则优先，事实以本轮工具实测为准。未核实的内容仅作线索，不得据此直接判定当前操作失败或跳过验证）：\n${lines.join("\n")}`;
 }
 
 export type RecallOptions = {
   scene?: MemoryScene;
   scope?: string;
   now?: number;
-  /** tier-1 cap (pinned/preference/correction) */
+  /** tier-1 cap (pinned) */
   alwaysK?: number;
   /** tier-2 cap (relevance-ranked) */
   topK?: number;
@@ -705,11 +743,12 @@ export type RecallOptions = {
 };
 
 function isRecallSuppressed(m: MemoryRecord, now: number) {
+  const mode = memoryRecallMode(m, now);
+  if (mode === "off" || mode === "search") return true;
   if (!isAutoCleanableUnverified(m)) return false;
   if (isInvariantViolationClaim(m.claim)) return true;
   if (isRuntimeErrorClaim(m.claim)) return true;
-  if ((m.kind === "procedure" || m.kind === "environment") && isSpeculativeFailureClaim(m.claim)) return true;
-  if (m.ttl && now > m.ttl) return true;
+  if (isSpeculativeFailureClaim(m.claim)) return true;
   return false;
 }
 
@@ -720,43 +759,36 @@ export function recallMemories(
 ) {
   const now = opts.now ?? Date.now();
   const floor = opts.floor ?? MEMORY_RELEVANCE_FLOOR;
-  const fits = (m: MemoryRecord) =>
-    (!opts.scene || m.scene === "any" || m.scene === opts.scene) && (!opts.scope || scopeCompatible(m.scope, opts.scope));
-  const rows = memories
-    .filter((m) => (m.status === "active" || m.status === "conflict") && !isRecallSuppressed(m, now))
-    .map((m) => ({ m, ...memoryScore(m, query, { scene: opts.scene, scope: opts.scope, now }) }))
-    .sort((a, b) => b.score - a.score || b.rel - a.rel);
-  const standing = rows
-    .filter((row) => isStandingMemory(row.m) && fits(row.m))
-    .sort((a, b) => Number(!!b.m.pinned) - Number(!!a.m.pinned))
-    .slice(0, opts.alwaysK ?? MEMORY_ALWAYS_K);
-  const relevant = rows
-    .filter((row) => !standing.includes(row) && row.rel >= floor)
-    .slice(0, opts.topK ?? MEMORY_TOP_K);
-  const scored = [...standing, ...relevant];
-  if (opts.touchUsed) {
-    for (const row of scored) {
-      if (row.rel >= Math.max(floor + 0.08, 0.22)) {
-        row.m.lastUsedAt = now;
-        row.m.usedAt = now;
-      }
-    }
+  const terms = recallTerms(query);
+  const hosts = queryHosts(query);
+  const rows = [];
+  for (const m of memories) {
+    if (m.status !== "active" || (opts.scene && m.scene !== "any" && m.scene !== opts.scene)) continue;
+    const site = hosts.has(normalizedScope(m.scope));
+    if (!site && !scopeCompatible(m.scope, opts.scope || "global")) continue;
+    if (isRecallSuppressed(m, now)) continue;
+    const rel = Math.max(site ? 0.65 : 0, tagRelevance(query, m.tags), termMatch(terms, m.claim));
+    if (!isStandingMemory(m) && rel < floor) continue;
+    rows.push({ m, ...memoryScore(m, query, { ...opts, now }, rel) });
   }
-  const hit = scored.map((row) => row.m);
-  // One hop through soft links: a hit pulls in its nearest kin, capped and still bound to scene/scope.
-  const seen = new Set(hit.map((m) => m.id));
-  const kin: MemoryRecord[] = [];
-  outer: for (const m of hit) {
-    for (const rid of m.links.related || []) {
-      const other = memories.find((item) => item.id === rid);
-      if (!other || seen.has(other.id) || !fits(other)) continue;
-      if ((other.status !== "active" && other.status !== "conflict") || isRecallSuppressed(other, now)) continue;
-      seen.add(other.id);
-      kin.push(other);
-      if (kin.length >= MEMORY_RELATED_K) break outer;
-    }
+  rows.sort((a, b) => Number(!!b.m.pinned) - Number(!!a.m.pinned) ||
+    b.rel - a.rel || b.score - a.score || b.m.updatedAt - a.m.updatedAt);
+  const hit: MemoryRecord[] = [];
+  const seen = new Set<string>();
+  let pins = opts.alwaysK ?? MEMORY_ALWAYS_K, slots = opts.topK ?? MEMORY_TOP_K;
+  for (const { m, rel } of rows) {
+    const key = m.claim.trim().replace(/\s+/g, " ");
+    if (seen.has(key)) continue;
+    if (isStandingMemory(m)) {
+      if (pins <= 0) continue;
+      pins--;
+    } else if (rel >= floor && slots > 0) slots--;
+    else continue;
+    seen.add(key);
+    if (opts.touchUsed && rel >= Math.max(floor, 0.22)) m.lastUsedAt = m.usedAt = now;
+    hit.push(m);
   }
-  return [...hit, ...kin];
+  return hit;
 }
 
 export function applyFeedback(
@@ -912,7 +944,8 @@ export function pruneMemories(memories: MemoryRecord[], now = Date.now()) {
   if (active.length > ACTIVE_MEMORY_CAP) {
     const victims = active
       .filter((m) => !m.pinned)
-      .sort((a, b) => a.usefulness * a.confidence - b.usefulness * b.confidence || a.updatedAt - b.updatedAt);
+      .sort((a, b) => Number(isUserVerifiedMemory(a)) - Number(isUserVerifiedMemory(b)) ||
+        a.usefulness * a.confidence - b.usefulness * b.confidence || a.updatedAt - b.updatedAt);
     const overflow = active.length - ACTIVE_MEMORY_CAP;
     for (let i = 0; i < overflow && i < victims.length; i++) {
       victims[i].status = "archived";
@@ -980,13 +1013,13 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
   const taintList = !byUser ? normalizeTaintReasons(input.provenance?.tainted) : [];
   const isTainted = taintList.length > 0;
   // Model-written speculative failure/timeout/limit workarounds are prone to misattribution; stage as draft.
-  const speculativeFailure = !byUser && kind !== "preference" && kind !== "person_org" && isSpeculativeFailureClaim(claim);
+  const speculativeFailure = !byUser && isSpeculativeFailureClaim(claim);
   const isPrescriptive = kind === "procedure" || kind === "convention" || kind === "correction" || PRESCRIPTIVE_CLAIM_RE.test(claim);
   const needsPrinciplesAudit = !byUser && origin === "model_task" && Boolean(input.hasWorkPrinciples) && isPrescriptive;
   // Heuristic extraction is only a suggestion; model-written people facts, speculative failure attributions,
   // tainted-session writes, and prescriptive task writes pending principles audit stay draft until cleared.
-  const asDraft = source === "extract" || (!byUser && kind === "person_org") || speculativeFailure || isTainted || needsPrinciplesAudit;
-  const draftNote = speculativeFailure
+  let asDraft = source === "extract" || (!byUser && kind === "person_org") || speculativeFailure || isTainted || needsPrinciplesAudit;
+  let draftNote = speculativeFailure
     ? "该主张属于异常/超时/超限的故障归因或绕行经验，已暂存为草稿（draft）不会自动注入后续任务；确认属实后再由用户确认，勿将上游模型或运行态故障归因于业务站点。"
     : isTainted
       ? `来源任务存在异常或偏离（${taintList.join(", ")}），该主张已暂存为草稿（draft）待核验，不会自动注入后续任务。`
@@ -1002,13 +1035,26 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
   if (input.id) {
     const existing = memories.find((m) => m.id === input.id);
     if (!existing) return { ok: false, code: "not_found", message: "Memory not found" };
-    const claimChanged = existing.claim !== claim;
+    if (!byUser && existing.status === "archived")
+      return { ok: false, code: "archived", message: "该记忆已归档，仅归属用户可以恢复。" };
+    if (!byUser && isUserVerifiedMemory(existing)) {
+      return { ok: false, code: existing.pinned ? "pinned_readonly" : "verified_readonly", message: "记忆未修改：钉选或用户确认的记忆仅归属用户可修改。" };
+    }
+    const claimChanged = existing.claim !== claim || existing.kind !== kind || existing.scene !== scene || existing.scope !== scope;
+    if (!byUser && claimChanged) {
+      existing.provenance = normalizeProvenance({ ...existing.provenance, verifiedBy: undefined, validatedAt: undefined });
+      existing.stats = undefined;
+      existing.ttl = now + UNVERIFIED_MODEL_TTL_MS;
+      existing.usefulness = 0.4;
+      existing.confidence = 0.55;
+      existing.evidence = undefined;
+    }
     existing.claim = claim;
     existing.text = claim;
     existing.kind = kind;
     existing.scene = scene;
     existing.scope = scope;
-    existing.tags = normalizeTags([...(input.tags ?? existing.tags ?? []), ...parseTags(claim)]);
+    existing.tags = normalizeTags([...(input.tags ?? (claimChanged ? [] : existing.tags ?? [])), ...parseTags(claim)]);
     if (input.evidence !== undefined) existing.evidence = input.evidence;
     if (byUser) {
       existing.source = source;
@@ -1020,7 +1066,7 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
         ...(builtProvenance || {}),
         verifiedBy: source === "ui" ? "ui" : "user",
       });
-      if (existing.audit?.autoCleaned) {
+      if (existing.audit) {
         existing.audit = { ...existing.audit, autoCleaned: false, verdict: "pass", auditedAt: now };
       }
       applyFeedback(existing, "edited", now, true);
@@ -1029,15 +1075,8 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
       }
       return { ok: true, memory: existing, action: "updated" };
     }
-    // Non-user update (Loophole A fix): cannot mutate pinned memories, self-promote draft/archived/conflict -> active, pin, or clear TTL.
-    if (existing.pinned) {
-      return { ok: false, code: "pinned_readonly", message: "记忆未修改：已钉选记忆仅归属用户可修改。" };
-    }
-    if (!existing.source) existing.source = source;
-    if (input.ttl !== undefined) existing.ttl = input.ttl;
-    else if (!existing.lastVerifiedAt && !existing.pinned && existing.ttl === undefined && UNVERIFIED_TTL_KINDS.has(kind)) {
-      existing.ttl = now + UNVERIFIED_MODEL_TTL_MS;
-    }
+    existing.source = source;
+    if (existing.ttl === undefined && UNVERIFIED_TTL_KINDS.has(kind)) existing.ttl = now + UNVERIFIED_MODEL_TTL_MS;
     if (builtProvenance) {
       const mergedTainted = normalizeTaintReasons([...(existing.provenance?.tainted || []), ...(builtProvenance.tainted || [])]);
       existing.provenance = normalizeProvenance({
@@ -1048,10 +1087,8 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
       });
     }
     existing.updatedAt = now;
-    existing.confidence = clamp01(existing.confidence + 0.05);
-    existing.usefulness = clamp01(existing.usefulness + 0.04);
     existing.strength = Math.max(1, Math.round(1 + existing.usefulness * 8));
-    if (speculativeFailure || isTainted || needsPrinciplesAudit) {
+    if (asDraft) {
       existing.status = "draft";
       existing.audit = {
         ...(existing.audit || {}),
@@ -1069,49 +1106,49 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
     return { ok: true, memory: existing, action: existing.status === "draft" ? "draft" : "updated", ...(draftNote ? { note: draftNote } : {}) };
   }
 
-  const neighbors = memories
-    .filter((m) => m.status !== "archived" && m.kind === kind && scopeCompatible(m.scope, scope))
-    .map((m) => ({ m, sim: similarity(m.claim, claim) }))
-    .filter((row) => row.sim >= MEMORY_RELATED_SIM)
-    .sort((a, b) => b.sim - a.sim);
-
-  const best = neighbors[0];
-  // Same topic, neither merged nor contradicting → soft link, closed in both directions after the write.
-  const kin = neighbors.filter((row) => !contradiction(row.m.claim, claim)).slice(0, MEMORY_RELATED_K);
-  const blockAutoMerge = !byUser && (speculativeFailure || isTainted || needsPrinciplesAudit);
-  if (!blockAutoMerge && best && best.sim >= MEMORY_MERGE_SIM && !contradiction(best.m.claim, claim)) {
-    const target = best.m;
-    const expanded = [...claim].length > [...target.claim].length;
-    if (expanded) target.claim = claim;
-    target.text = target.claim;
-    target.evidence = [target.evidence, input.evidence].filter(Boolean).join(" · ").slice(0, 500) || target.evidence;
-    target.confidence = clamp01(target.confidence + 0.08);
-    target.usefulness = clamp01(target.usefulness + 0.04);
-    target.updatedAt = now;
-    if (byUser) {
-      target.lastVerifiedAt = now;
-      target.provenance = normalizeProvenance({ ...(target.provenance || {}), verifiedBy: source === "ui" ? "ui" : "user" });
-      if (input.ttl === undefined) target.ttl = undefined;
-    } else if (expanded) {
-      target.audit = { ...(target.audit || {}), rulesFingerprint: undefined, verdict: "pending" };
+  // Read inheritance is directional. Writes can only deduplicate in the exact same context.
+  const sameContext = (m: MemoryRecord) => m.scene === scene && normalizedScope(m.scope) === normalizedScope(scope);
+  const local = memories.filter(sameContext);
+  const sameClaim = (m: MemoryRecord) => m.claim.trim().replace(/\s+/g, " ") === claim.replace(/\s+/g, " ");
+  const duplicate = local.find(m => m.kind === kind && sameClaim(m) && m.status !== "archived");
+  if (duplicate && (!byUser || duplicate.status === "active")) {
+    // Repetition isn't evidence. A generated near-copy cannot expand a human rule,
+    // refresh an expiry, or revive a draft. Never merge on similarity alone (ports, branches, etc.).
+    if (byUser || (builtProvenance?.verifiedBy === "user" && !asDraft && !isUserVerifiedMemory(duplicate) && duplicate.status === "active")) {
+      duplicate.lastVerifiedAt = duplicate.updatedAt = now;
+      duplicate.ttl = input.ttl;
+      duplicate.provenance = { ...duplicate.provenance, verifiedBy: source === "ui" ? "ui" : "user" };
+      duplicate.tags = normalizeTags([...(duplicate.tags || []), ...tags]);
+      if (byUser && input.pinned !== undefined) duplicate.pinned = input.pinned;
+      if (byUser && input.evidence !== undefined) duplicate.evidence = input.evidence;
     }
-    target.links.mergedFrom = [...new Set([...(target.links.mergedFrom || []), ...(input.links?.mergedFrom || [])])];
-    if (input.links?.related?.length)
-      target.links.related = [...new Set([...(target.links.related || []), ...input.links.related])].filter((x) => x !== target.id);
-    if (target.status === "draft" && byUser) target.status = "active";
-    return { ok: true, memory: target, action: "merged" };
+    return { ok: true, memory: duplicate, action: "merged" };
   }
-
+  if (!byUser && local.some(m => m.status === "archived" && sameClaim(m))) {
+    return { ok: false, code: "archived", message: "该记忆已归档，不再自动写回。需要恢复时请由用户操作。" };
+  }
+  const neighbors = local
+    .filter(m => m.status === "active" && m.kind === kind)
+    .map(m => ({ m, sim: similarity(m.claim, claim) }))
+    .filter(row => row.sim >= MEMORY_RELATED_SIM)
+    .sort((a, b) => b.sim - a.sim);
+  const kin = neighbors.filter(row => !contradiction(row.m.claim, claim) && (byUser || !isUserVerifiedMemory(row.m))).slice(0, MEMORY_RELATED_K);
 
   // Broader contradiction scan (even below the merge neighbor cutoff, and across operational kinds so corrections catch procedures/environment).
   const kindCompatibleForClash = (otherKind: MemoryKind) =>
     otherKind === kind || (OPERATIONAL_KINDS.has(kind) && OPERATIONAL_KINDS.has(otherKind));
-  const opposed = memories
-    .filter((m) => m.status !== "archived" && kindCompatibleForClash(m.kind) && scopeCompatible(m.scope, scope) && contradiction(m.claim, claim))
+  const opposed = local
+    .filter((m) => m.status === "active" && kindCompatibleForClash(m.kind) && contradiction(m.claim, claim))
     .map((m) => ({ m, sim: similarity(m.claim, claim) }))
     .sort((a, b) => b.sim - a.sim)[0];
   const clash = opposed && opposed.sim >= 0.35 ? opposed.m : undefined;
-  if (clash && source !== "extract" && !blockAutoMerge) {
+  // A model suggestion cannot turn a confirmed rule into an unresolved conflict.
+  const needsConfirmation = !byUser && Boolean(clash || neighbors.some(row => row.sim >= MEMORY_MERGE_SIM && isUserVerifiedMemory(row.m)));
+  if (needsConfirmation) {
+    asDraft = true;
+    draftNote = "与已有记忆重叠或冲突，待用户确认。";
+  }
+  if (clash && !asDraft) {
     const created = normalizeRecord(
       {
         id: id("m"),
@@ -1141,38 +1178,15 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
     return { ok: true, memory: created, action: "conflict" };
   }
 
-  if (!blockAutoMerge && best && best.sim >= MEMORY_MERGE_SIM - 0.04 && !contradiction(best.m.claim, claim)) {
-    const target = best.m;
-    const expanded = [...claim].length > [...target.claim].length;
-    if (expanded) target.claim = claim;
-    target.text = target.claim;
-    target.evidence = [target.evidence, input.evidence].filter(Boolean).join(" · ").slice(0, 500) || target.evidence;
-    target.confidence = clamp01(target.confidence + 0.05);
-    target.usefulness = clamp01(target.usefulness + 0.03);
-    target.updatedAt = now;
-    if (byUser) {
-      target.lastVerifiedAt = now;
-      target.provenance = normalizeProvenance({ ...(target.provenance || {}), verifiedBy: source === "ui" ? "ui" : "user" });
-      if (input.ttl === undefined) target.ttl = undefined;
-    } else if (expanded) {
-      target.audit = { ...(target.audit || {}), rulesFingerprint: undefined, verdict: "pending" };
-    }
-    target.links.mergedFrom = [...new Set([...(target.links.mergedFrom || []), ...(input.links?.mergedFrom || [])])];
-    if (input.links?.related?.length)
-      target.links.related = [...new Set([...(target.links.related || []), ...input.links.related])].filter((x) => x !== target.id);
-    if (target.status === "draft" && byUser) target.status = "active";
-    return { ok: true, memory: target, action: "merged" };
-  }
-
   const defaultTtl =
-    input.ttl !== undefined
+    builtProvenance?.verifiedBy === "user" && !byUser ? undefined : input.ttl !== undefined
       ? input.ttl
       : !byUser && !asDraft && UNVERIFIED_TTL_KINDS.has(kind)
         ? now + UNVERIFIED_MODEL_TTL_MS
         : undefined;
 
   const initialAudit: MemoryAudit | undefined =
-    isTainted || needsPrinciplesAudit
+    needsConfirmation ? { verdict: "quarantined", reason: draftNote } : isTainted || needsPrinciplesAudit
       ? { verdict: "pending", ...(draftNote ? { reason: draftNote } : {}) }
       : speculativeFailure
         ? { verdict: "quarantined", reason: draftNote, autoCleaned: true }
@@ -1196,7 +1210,7 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
         ...(input.links || {}),
         ...(kin.length ? { related: [...new Set([...(input.links?.related || []), ...kin.map((row) => row.m.id)])] } : {}),
       },
-      pinned: byUser ? (!!input.pinned || kind === "correction") : false,
+      pinned: byUser && !!input.pinned,
       ttl: defaultTtl,
       createdAt: now,
       updatedAt: now,
@@ -1210,7 +1224,6 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
   memories.push(created);
   for (const row of kin) {
     row.m.links.related = [...new Set([...(row.m.links.related || []), created.id])];
-    row.m.updatedAt = now;
   }
   const pruned = pruneMemories(memories, now);
   memories.splice(0, memories.length, ...pruned.memories);
@@ -1239,7 +1252,7 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
     case "confirm": {
       assert(byUser, "只有归属用户可以确认待定或冲突记忆");
       const m = find(input.id!);
-      assert(m.status === "draft" || m.status === "conflict", "Only draft/conflict can confirm");
+      assert(m.status === "draft" || m.status === "conflict" || memoryRecallMode(m, now) === "search", "只能确认待定、冲突或仅供检索的记忆");
       if (input.claim) {
         const gate = gateMemoryClaim(input.claim, "", { byUser: true });
         assert(gate.ok, gate.ok === false ? gate.message : "invalid");
@@ -1266,13 +1279,14 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
       return { ok: true, memory: m };
     }
     case "merge": {
-      const ids = input.ids?.length ? input.ids : input.id ? [input.id] : [];
+      const ids = [...new Set(input.ids?.length ? input.ids : input.id ? [input.id] : [])];
+      assert(!input.keepId || ids.includes(input.keepId), "keepId must be one of the merged ids");
       assert(ids.length >= 2, "merge needs at least two ids");
       const rows = ids.map(find);
       if (!byUser) {
         assert(
-          rows.every((row) => row.status === "active" && !row.pinned),
-          "模型仅可合并同为活跃且未钉选的记忆，草稿/归档/钉选条目须由归属用户处理",
+          rows.every(row => row.status === "active" && !isUserVerifiedMemory(row) && row.scene === rows[0].scene && row.scope === rows[0].scope && row.kind === rows[0].kind),
+          "模型仅可合并相同场景、范围及类型的未确认活跃记忆",
         );
       }
       const keep = input.keepId ? find(input.keepId) : rows.sort((a, b) => b.usefulness * b.confidence - a.usefulness * a.confidence)[0];
@@ -1300,6 +1314,9 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
           keep.ttl = now + UNVERIFIED_MODEL_TTL_MS;
         }
         if (keep.claim !== beforeClaim) {
+          keep.provenance = normalizeProvenance({ ...keep.provenance, validatedAt: undefined, verifiedBy: undefined });
+          keep.stats = undefined;
+          keep.ttl = now + UNVERIFIED_MODEL_TTL_MS;
           keep.audit = { ...(keep.audit || {}), rulesFingerprint: undefined, verdict: "pending" };
         }
       }
@@ -1318,7 +1335,7 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
     }
     case "drop": {
       const m = find(input.id!);
-      if (!byUser) assert(!m.pinned && !m.lastVerifiedAt, "模型不能删除已钉选或用户确认过的记忆");
+      if (!byUser) assert(!isUserVerifiedMemory(m), "模型不能删除已钉选或用户确认过的记忆");
       const idx = memories.findIndex((item) => item.id === m.id);
       memories.splice(idx, 1);
       for (const other of memories) {
@@ -1331,7 +1348,7 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
     }
     case "archive": {
       const m = find(input.id!);
-      if (!byUser) assert(!m.pinned, "模型不能归档已钉选记忆");
+      if (!byUser) assert(!isUserVerifiedMemory(m), "模型不能归档用户确认或钉选的记忆");
       m.status = "archived";
       m.updatedAt = now;
       return { ok: true, memory: m };
@@ -1351,6 +1368,7 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
     case "feedback": {
       const m = find(input.id!);
       assert(input.signal, "feedback signal required");
+      if (!byUser) assert(!isUserVerifiedMemory(m), "模型不能改变用户确认或钉选的记忆");
       applyFeedback(m, input.signal, now, byUser);
       if (input.signal === "correction") {
         // An unpinned memory explicitly marked as contradicted should stop polluting prompts immediately.
@@ -1451,15 +1469,15 @@ export function corroborateRecalledMemories(
   for (const mid of [...new Set(ids)]) {
     const m = memories.find((item) => item.id === mid);
     if (!m || m.status !== "active") continue;
+    if (m.provenance?.taskId === taskId || memoryRecallMode(m, now) === "off") continue;
+    // Pre-upgrade task ids only meant the item appeared in a prompt.
+    const prior = m.stats?.explicitFeedback ? m.stats.corroboratedTaskIds || [] : [];
+    if (prior.includes(dedupeKey)) continue;
     applyFeedback(m, "success", now, false);
     const stats: MemoryStats = m.stats || { recalledCount: 0, failureCount: 0, rejectionCount: 0 };
     stats.recalledCount += 1;
-    if (dedupeKey) {
-      const list = stats.corroboratedTaskIds || [];
-      if (!list.includes(dedupeKey)) {
-        stats.corroboratedTaskIds = [...list, dedupeKey].slice(-5);
-      }
-    }
+    stats.explicitFeedback = true;
+    if (dedupeKey) stats.corroboratedTaskIds = [...prior, dedupeKey].slice(-5);
     m.stats = stats;
     changed = true;
     if (
@@ -1469,7 +1487,7 @@ export function corroborateRecalledMemories(
       stats.rejectionCount === 0
     ) {
       m.ttl = Math.max(m.ttl || 0, now + CORROBORATED_MODEL_TTL_MS);
-      m.provenance = normalizeProvenance({ ...(m.provenance || {}), verifiedBy: "corroborated" });
+      m.provenance = normalizeProvenance({ ...(m.provenance || {}), verifiedBy: "corroborated", validatedAt: now });
       corroboratedIds.push(m.id);
     }
   }
@@ -1493,7 +1511,7 @@ export function penalizeRecalledMemories(
     const m = memories.find((item) => item.id === mid);
     if (!m || m.status !== "active" || !isAutoCleanableUnverified(m)) continue;
     const rel = query ? Math.max(relevance(query, m.claim), tagRelevance(query, m.tags)) : 0;
-    if (kind === "rejection" && query && rel < 0.22) continue;
+    if (query && rel < 0.22) continue;
     const stats: MemoryStats = m.stats || { recalledCount: 0, failureCount: 0, rejectionCount: 0 };
     if (kind === "rejection") {
       stats.rejectionCount += 1;
@@ -1550,12 +1568,16 @@ export function forgetMemory(memories: MemoryRecord[], memoryId: string) {
 export function searchMemories(
   memories: MemoryRecord[],
   query: string,
-  opts: { status?: MemoryStatus | "pending" | "all"; scene?: MemoryScene; limit?: number; now?: number } = {},
+  opts: { status?: MemoryStatus | "pending" | "all"; scene?: MemoryScene; scope?: string; limit?: number; now?: number } = {},
 ) {
   const now = opts.now ?? Date.now();
-  let pool = memories;
-  if (opts.status === "pending") pool = memories.filter((m) => m.status === "draft" || m.status === "conflict");
-  else if (opts.status && opts.status !== "all") pool = memories.filter((m) => m.status === opts.status);
+  let pool = opts.scene ? memories.filter(m => m.scene === "any" || m.scene === opts.scene) : memories;
+  if (opts.scope) {
+    const scope = opts.scope, hosts = queryHosts(query);
+    pool = pool.filter(m => scopeCompatible(m.scope, scope) || hosts.has(normalizedScope(m.scope)));
+  }
+  if (opts.status === "pending") pool = pool.filter((m) => m.status === "draft" || m.status === "conflict");
+  else if (opts.status && opts.status !== "all") pool = pool.filter((m) => m.status === opts.status);
   if (!query.trim()) {
     return [...pool]
       .sort((a, b) => b.usefulness * b.confidence - a.usefulness * a.confidence || (b.lastUsedAt || 0) - (a.lastUsedAt || 0))
@@ -1595,13 +1617,13 @@ export function extractMemoryCandidates(input: {
     } else if (/(约定|统一(?:使用|用|走|采用)|固定使用|一律|规范)/.test(s)) {
       kind = "convention";
       weight = 3;
-    } else if (/(流程|步骤|先.*再|打开.*核对|evaluate|relay)/i.test(s)) {
+    } else if (/(?:固定|标准|每次|一贯).{0,8}(?:流程|步骤|先.*再|打开.*核对)/.test(s)) {
       kind = "procedure";
       weight = 2;
-    } else if (/(环境|域名|网关|region|目录|路径|host)/i.test(s)) {
+    } else if (/(?:长期|固定|常用|默认).{0,8}(?:环境|域名|网关|region|目录|路径|host)/i.test(s)) {
       kind = "environment";
       weight = 2;
-    } else if (/(不要|别再|应改为|纠正)/.test(s)) {
+    } else if (/(?:以后|今后|下次|始终)(?:都)?(?:不要|别再|应改为)/.test(s)) {
       kind = "correction";
       weight = 3;
     }
@@ -1669,20 +1691,5 @@ export function recallMemory(
     now,
     touchUsed: reinforce,
   });
-  if (reinforce) {
-    for (const m of hit) {
-      const rel = relevance(task, m.claim);
-      if (rel >= 0.22) {
-        // Passive keyword recall only refreshes recency and a bounded usefulness nudge—never forges verification or inflates confidence.
-        m.usefulness = clamp01(Math.min(Math.max(m.usefulness, 0.65), m.usefulness + 0.02));
-        m.lastUsedAt = now;
-        m.usedAt = now;
-        m.updatedAt = now;
-        m.strength = Math.max(1, Math.round(1 + m.usefulness * 8));
-      } else if (rel >= MEMORY_RELEVANCE_FLOOR) {
-        applyFeedback(m, "unused", now);
-      }
-    }
-  }
   return hit;
 }

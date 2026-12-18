@@ -7,7 +7,7 @@ import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors } from "./task-advisors";
 import { AsyncCoordinator, COORDINATOR_RULES } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
-import { botWorkspaceFromChain, cloudFor, cloudEnabled } from "./cloud";
+import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
 import { Groups } from "./groups";
 import { ClientOfflineWaitError, formatExecutionNodesPrompt, listAvailableClients } from "./execution-router";
@@ -95,8 +95,8 @@ import { mcpSessionKey, Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
-import { Employee, activeBlockingGate, formatMemoriesForPrompt, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
-import { isAutoCleanableUnverified, memoryScore, migrateMemories, pruneMemories, recallMemories, type MemoryRecord, type MemoryScene } from "./memory";
+import { Employee, activeBlockingGate, formatMemoriesForPrompt, taskMemories, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type EmployeeTaskTriggerEvent, type Task } from "./employee";
+import { isAutoCleanableUnverified, searchMemories, recallMemories, type MemoryRecord } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
 import { sortChainTasks } from "../../shared/task-chain";
 import { formatScheduleConflictNotice, scheduleDigest } from "./work-intake";
@@ -480,6 +480,21 @@ type RunPhaseOptions = {
     watchdogSnapshot?: WatchdogSnapshot;
   }) => void;
 };
+/** Carry a topic only across short acknowledgments. Never query with the previous
+ * host prompt, an unrelated turn, or a message on the other side of /new. */
+function chatMemoryQuery(messages: readonly Message[]) {
+  let turns = 0;
+  for (let i = messages.length - 1; i >= 0 && turns < 3; i--) {
+    const m = messages[i];
+    if (m.role !== "user" || m.backgroundReceipt || m.phaseWork || m.consultation || m.runtime === "dynamic" || m.runtime === "turn_aborted") continue;
+    turns++;
+    const text = [m.text, m.quote?.text].filter(Boolean).join("\n").trim();
+    if (m.newTask || m.topicTaskId || m.taskRefs?.length || m.quote ||
+        !/^(?:好[的啊]?|嗯|行|可以|继续(?:吧|做|执行)?|接着(?:做|来)|就这样|往下|下一步|ok|yes|continue|go on|[\s,，。.!！])+$/i.test(text)) return text;
+  }
+  return "";
+}
+
 export class Engine {
   events = new EventEmitter();
   active = new Map<string, TurnState>();
@@ -2798,54 +2813,6 @@ export class Engine {
       const worker = workspaceOwner = session.employeeId ? await this.employeeFor(session) : undefined;
       let deferredTransientRelease = bashRunning(key);
       const employee = worker ? await worker.profile() : undefined;
-      // Recall by the last three user turns so a short follow-up ("好的，继续") still carries its topic.
-      const recentAsk = async () => (await this.store.sharedMessages(key)).rows.filter((message) => message.role === "user" && !message.backgroundReceipt && !message.phaseWork && !message.consultation).slice(-3)
-        .flatMap((message) => [message.text, message.quote?.text]).filter(Boolean).join("\n");
-      let memoryQuery = await recentAsk();
-      const memorySceneForSession = (): MemoryScene =>
-        !session?.taskId
-          ? "chat"
-          : session.scene === "computer" || session.scene === "ui_polish"
-            ? "computer"
-            : session.scene === "coding"
-              ? "coding"
-              : "any";
-      const memoryScopeForSession = (taskCwd?: string, fallbackCwd?: string): string => {
-        const raw = taskCwd || session?.cwd || fallbackCwd;
-        return (raw ? botWorkspaceFromChain(raw) || raw : undefined) || "global";
-      };
-      const queueReinforceMemory = (query: string) => {
-        if (!worker || session?.taskId || session?.phaseRole) return;
-        const scene = memorySceneForSession();
-        const scope = memoryScopeForSession(undefined, employee?.cwd);
-        this.enqueueBackgroundWrite(async () => {
-          await this.store.transaction(async () => {
-            const state = await worker.profile();
-            const now = Date.now();
-            const migrated = migrateMemories(state.memories, now);
-            const pruned = pruneMemories(migrated.memories, now);
-            state.memories = pruned.memories;
-            const hit = recallMemories(state.memories as MemoryRecord[], query, {
-              scene,
-              scope,
-              now,
-              touchUsed: true,
-            });
-            for (const m of hit) {
-              if (memoryScore(m, query, { scene, scope, now }).rel >= 0.22) {
-                // Bounded passive recall nudge: keeps recency/usefulness floor without forging verification or inflating confidence.
-                m.usefulness = Math.min(1, Math.max(0, Math.min(Math.max(m.usefulness, 0.65), m.usefulness + 0.02)));
-                m.lastUsedAt = now;
-                m.usedAt = now;
-                m.updatedAt = now;
-                m.strength = Math.max(1, Math.round(1 + m.usefulness * 8));
-              }
-            }
-            await worker.save(state);
-          });
-        });
-      };
-      queueReinforceMemory(memoryQuery);
       let soulObservedSeq: number | undefined;
       let townChatInjectedSeq: number | undefined;
       let correctionAuditedSeq: number | undefined;
@@ -3019,8 +2986,6 @@ export class Engine {
           tools.actorId = m.actorId;
           await this.store.append(key, redactMessage({ ...m, runtime: "steer" }, redact));
           await this.consumeWorkSteer(session, m);
-          memoryQuery = await recentAsk();
-          queueReinforceMemory(memoryQuery);
           emit("steer", m);
         }
         if (coordinator) {
@@ -3142,15 +3107,17 @@ export class Engine {
               skillCwd = session.cwd;
             }
             const recallNow = Date.now();
-            const recalledForPrompt = employeeProfile
-              ? recallMemories((employeeProfile.memories || []) as MemoryRecord[], memoryQuery, {
-                  scene: memorySceneForSession(),
-                  scope: memoryScopeForSession(assigned?.cwd, employeeProfile.cwd),
-                  now: recallNow,
-                  touchUsed: false,
-                })
-              : [];
-            const memories = formatMemoriesForPrompt(recalledForPrompt);
+            const pool = (employeeProfile?.memories || []) as MemoryRecord[];
+            let recalledForPrompt: MemoryRecord[] = [];
+            if (pool.length && session.taskId && assigned) {
+              recalledForPrompt = taskMemories(pool, assigned, session.scene || "", session.cwd || employeeProfile?.cwd, recallNow);
+            } else if (pool.length && !session.taskId && !session.groupId && latestUser && !latestUser.group) {
+              const query = chatMemoryQuery([latestUser]) || (latestUser.newTask ? "" : chatMemoryQuery((await this.store.sharedMessages(key)).rows));
+              recalledForPrompt = recallMemories(pool, query, {
+                scene: "chat", scope: session.cwd || employeeProfile?.cwd || "global", now: recallNow,
+              });
+            }
+            if (employeeProfile) sections.memoryHash = formatMemoriesForPrompt(recalledForPrompt);
             latestChat = worker && !session.taskId ? latestUser : undefined;
             if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
               dmTurnUserSeq = latestChat.seq;
@@ -3261,7 +3228,7 @@ export class Engine {
                       addIfCleanable(allMemories.find((m) => m.id === mid));
                     }
                   }
-                  for (const m of recallMemories(allMemories, userText, { now: recallNow, touchUsed: false, alwaysK: 6, topK: 8 })) {
+                  for (const m of searchMemories(allMemories, userText, { now: recallNow, status: "active", limit: 8 })) {
                     addIfCleanable(m);
                   }
                   const candidateIds = [...candidateSet].slice(0, MEMORY_AUDIT_BATCH_SIZE);
@@ -3347,7 +3314,7 @@ export class Engine {
               ? "\n[本轮工作位置] 用户明确要求在已选定的客户端执行。沟通仍在服务端；新任务会自动绑定该电脑，不要因为沟通会话在服务端而说看不到本机。离线时如实报告，不改用其他位置；已有任务不自动迁移，位置不符时先说明，不在原位置继续。\n" : "";
             const newTaskDirective = latestChat?.newTask
               ? "\n[本轮指令：/new 新任务] 用户明确要求用新任务执行本条请求（保留当前对话上下文，可参考上文及关联任务了解背景、单号和对象）。必须用 employee_task_create 新建独立任务执行，禁止用 employee_task_manage(resume) 续做之前的任务，也不要沿用旧任务的 dedupeKey；派单说明里把上下文中相关的背景、对象和最新要求写完整。\n" : "";
-            dynamic = memories + taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
+            dynamic = taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex, sections)) + executionNodes + nativePlacement + newTaskDirective + scheduleConflictNotice;
             if (skillInstructions) dynamic += "\n" + skillInstructions;
           }
           dynamic += await tools.rules(model, assigned?.text);
@@ -3983,8 +3950,8 @@ export class Engine {
             }
           };
         }
-        const memoryRows = (rows: readonly Obj[]) => new Map<string, string>(rows.filter(m => m.status === "active" || m.status === "conflict").map(m => [m.id, JSON.stringify([m.status, m.claim, m.scope, m.scene, Boolean(m.pinned), m.links?.conflictsWith])]));
-        const memoriesBefore = worker && employeeProfile && calls.some(c => c.name === "memory_propose" || c.name === "memory_manage")
+        const memoryRows = (rows: readonly Obj[]) => new Map<string, string>(rows.filter(m => m.status === "active").map(m => [m.id, JSON.stringify([m.status, m.claim, m.scope, m.scene, Boolean(m.pinned), m.links?.conflictsWith])]));
+        const memoriesBefore = worker && employeeProfile && !session.groupId && calls.some(c => c.name === "memory_propose" || c.name === "memory_manage")
           ? memoryRows(employeeProfile.memories || []) : undefined;
         let outcomes: Outcome[];
         try {
