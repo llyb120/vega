@@ -144,24 +144,38 @@ test("any non-viewer group member can approve/reject and answer pending bot task
 test("group chat task commands enforce the same authority and never replace the original requester", async () => {
   const { store, engine, employee, group, shared, reset, close } = await fixture();
   try {
-    const session = await store.newSession({ employeeId: employee.employeeId, groupId: group.id, ownerId: owner.id });
     const config = await engine.config(), model = await engine.catalog.resolve(config, "fixture/model");
-    const tools = await Tools.create(engine, session, config, new AbortController().signal, () => {});
-    const source = async (user: typeof owner, byOwner: boolean) => store.append(session.id, { role: "user", text: "继续这个任务", group: { groupId: group.id, name: group.name, seq: 1, from: { kind: "user", id: user.id, name: user.id }, byOwner } });
+    // Keep the real group dispatch and source grants, replacing only the model loop.
+    let delivered: (() => void) | undefined;
+    engine.submitChat = async (session, message) => { await store.append(session, message); delivered?.(); };
+    const source = async (user: typeof owner, text = "继续这个任务", topicTaskId: string | undefined = shared.id) => {
+      const sent = new Promise<void>(resolve => { delivered = resolve; });
+      await engine.groups.send(user, group.id, { text: "@热心市民小周 " + text, ...(topicTaskId ? { topicTaskId } : {}) });
+      await sent;
+    };
     await reset("stopped");
-    await source(owner, true);
+    await source(owner);
+    const session = await store.session((await engine.groups.get(group.id))!.memberSessions[employee.employeeId]);
+    const tools = await Tools.create(engine, session, config, new AbortController().signal, () => {});
     await tools.execute({ id: "owner-followup", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "resume", supplement: "补充验收要求" } } }, model);
     assert.equal((await employee.findTask(shared.id))!.group?.requester.id, requester.id, "owner follow-up is not a new task assignment");
-    await source(member, false);
+    await source(member);
     await assert.rejects(tools.execute({ id: "other-stop", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "stop" } } }, model), /只有任务发起人或负责该任务的热心市民的归属用户/);
+    await source(member, "请核验样本", "");
+    await assert.rejects(tools.execute({ id: "other-parent", name: "employee_task_create", arguments: { instructions: "核验样本", parentTaskId: shared.id, relation: "follow_up" } }, model), /不能为其他发起人的群任务建链/);
+    await assert.rejects(tools.execute({ id: "omit-parent", name: "employee_task_create", arguments: { instructions: "核验样本" } }, model), /不能另建任务/);
     await reset("waiting");
+    await source(member, "仅通知，请知悉");
+    await assert.rejects(tools.execute({ id: "notification", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "answer", answer: "不该回答" } } }, model), /仅供回应/);
+    await source(member, "选第二项");
     await tools.execute({ id: "other-answer", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "answer", answer: "群成员在群里回复" } } }, model);
     assert.equal((await employee.findTask(shared.id))!.status, "queued");
     await reset("stopped");
-    await source(requester, false);
+    await source(requester);
     await tools.execute({ id: "requester-stop", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "stop" } } }, model);
     assert.equal((await employee.findTask(shared.id))!.status, "stopped");
     await employee.update((state) => { employee.task(state, "task-private").key = "private-key"; });
+    await source(requester, "请创建新请求", "");
     const scoped = await tools.execute({ id: "private-dedupe", name: "employee_task_create", arguments: { instructions: "新请求", dedupeKey: "private-key" } }, model);
     assert.notEqual(scoped.value.id, "task-private", "group dedupeKey must be isolated from private tasks");
     assert.equal(scoped.value.exists, undefined);
@@ -313,12 +327,19 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
       parentTools.execute({ id: "cross-grp", name: "employee_task_create", arguments: { instructions: "跨群建链", parentTaskId: "task-other-group" } }, model),
       /前置任务不属于本群/,
     );
-    const groupChat = await store.newSession({ employeeId: employee.employeeId, groupId: group.id, ownerId: owner.id });
-    await store.append(groupChat.id, { role: "user", text: "owner msg", group: { groupId: group.id, name: group.name, seq: 9, from: { kind: "user", id: owner.id, name: "owner" }, byOwner: true } });
+    let resolveSession!: (id: string) => void;
+    const delivered = new Promise<string>(resolve => { resolveSession = resolve; });
+    engine.submitChat = async (session, message) => { await store.append(session, message); resolveSession(session); };
+    await engine.groups.send(owner, group.id, { text: "@热心市民小周 请创建新请求" });
+    const groupChat = await store.session(await delivered);
     const ownerGroupTools = await Tools.create(engine, groupChat, config, new AbortController().signal, () => {});
     await assert.rejects(
       ownerGroupTools.execute({ id: "owner-cross", name: "employee_task_create", arguments: { instructions: "群主跨群建链", parentTaskId: "task-private" } }, model),
       /前置任务不属于本群/,
+    );
+    await assert.rejects(
+      ownerGroupTools.execute({ id: "owner-fallback", name: "employee_task_create", arguments: { instructions: "再次尝试" } }, model),
+      /不能另建任务/,
     );
 
     // employee_status (list) is scoped to current group in both group chat and running group task

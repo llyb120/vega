@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import type { Engine } from "./engine";
 import type { Group } from "./groups";
+import { parseMentions } from "./names";
+import { requestText } from "./group-dispatch";
 import type { Task } from "./employee";
 import type { Store } from "./store";
 import {
@@ -2729,17 +2731,16 @@ export class TownSimulation {
         : [],
     );
     // Also detect inline @Name mentions so directly addressed sleeping bots wake immediately!
-    for (const emp of employees) {
-      if (emp.name && rawText.includes(`@${emp.name}`)) explicitSet.add(emp.id);
-    }
+    const mentioned = new Set(parseMentions(requestText(rawText), people).map(m => m.id));
+    for (const emp of employees) if (mentioned.has(emp.id)) explicitSet.add(emp.id);
     const explicitIds = [...explicitSet];
 
     // Prefix @mentions if user dragged/picked direct targets and didn't already write @Name
     let finalText = rawText;
     if (explicitIds.length > 0) {
       const missingPrefixes = explicitIds
+        .filter(eid => !mentioned.has(eid))
         .map((eid) => empById.get(eid)!.name)
-        .filter((name) => !finalText.includes(`@${name}`))
         .map((name) => `@${name}`);
       if (missingPrefixes.length) {
         finalText = `${missingPrefixes.join(" ")} ${finalText}`.trim();
