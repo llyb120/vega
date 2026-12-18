@@ -318,9 +318,12 @@ function fileReview(rows: readonly Readonly<Message>[], session: Session, files:
       }
     }
     if (row.name !== "write" && row.name !== "edit" && row.name !== "read") continue;
-    const windows = client && session.localPlatform === "windows";
-    const api = windows ? win32 : posix;
     const path = typeof args.path === "string" && args.path ? args.path : undefined;
+    // A Windows server can also review receipts from a POSIX workspace.
+    const location = path && win32.isAbsolute(path) ? path : session.cwd;
+    const windows = client ? session.localPlatform === "windows" || session.localPlatform === "win32"
+      : process.platform === "win32" && !posix.isAbsolute(location);
+    const api = windows ? win32 : posix;
     const resolved = path && (client === !!session.localAgent ? api.resolve(session.cwd, path) : api.normalize(path));
     const key = resolved ? JSON.stringify([client ? args.clientId || session.clientId || "client" : "cloud",
       windows ? resolved.toLowerCase() : resolved]) : "unknown#" + row.seq;
