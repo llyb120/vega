@@ -359,7 +359,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
             evidence: str("实际回执、验证证据或不适用/未完成的原因", { minLength: 1, maxLength: 2000 }),
           }, ["status", "evidence"]) },
           outlineReviewRetry: str("仅补交缺项时复制最近一次 outline_review_incomplete 的同名字段；只传此字段及缺项 outlineReview，不传 evidence、summary 或 deliverableRefs", { minLength: 1, maxLength: 100 }),
-          summary: str("交付摘要，1–400 字（务必控制在 150 字以内）；第一句直接回答用户，写明实际成果、重要限制或需用户处理事项，避免仅写已完成（若有交付的代码分支，须明确写明交付分支名），勿超 400 字、勿写小标题清单", { minLength: 1, maxLength: 400 }),
+          summary: str("聊天答案和详情首段，1–400 字。直接回答原问题，标准不同时分别说清谁占优，附关键事实及影响判断的限制。依据不足明确说。不要用状态、表格或详情指引开头。与正文口径一致，有交付的代码分支须写明分支名", { minLength: 1, maxLength: 400 }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
           files: { type: "array", minItems: 1, maxItems: 16, items: str("交付文件绝对路径或当前任务 browser_video 返回的 video.url", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },

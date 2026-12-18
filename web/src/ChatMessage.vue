@@ -83,11 +83,15 @@ const loadedStep = ref(null), stepLoading = ref(false), stepError = ref("");
 const stepOutput = computed(() => loadedStep.value || (typeof props.message.stepOutput === "object" ? props.message.stepOutput : legacyOutput.value));
 const receipt = computed(() => {
   const m = props.message;
-  if (!m.delivery || m.role !== "assistant" || m.displayText) return null;
+  if (!m.delivery || m.role !== "assistant" || m.displayText || m.deliveryQuality) return null;
   const match = /^\*\*(已交付|部分交付)\*\*\r?\n\r?\n/.exec(m.text || "");
   if (!match) return null;
   return { label: match[1], partial: match[1] === "部分交付", body: m.text.slice(match[0].length) };
 });
+// A finished task may only cover part of the request. Keep live status changes
+// (including deletion) but don't label an accepted partial result as complete.
+const deliveryLabel = (id, status) => status === "done" && props.message.tasks?.[0]?.id === id &&
+  (props.message.deliveryQuality === "partial" || receipt.value?.partial) ? "部分交付" : taskLabel(status);
 const bodyText = computed(() => legacyOutput.value ? "步骤产物已保存。" : receipt.value?.body ?? (props.message.displayText || props.message.text));
 const copyableText = computed(() => String(props.message.displayText || props.message.text || "").trim());
 const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
@@ -390,7 +394,7 @@ onBeforeUnmount(() => {
         <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="topicDeleted" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
           <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
           <span class="chat-link-text">{{ topicTitle }}</span>
-          <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ taskLabel(topicStatus) }}</span>
+          <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ deliveryLabel(topicContext.id, topicStatus) }}</span>
           <Icon v-if="!topicDeleted" name="right" :size="13" />
         </button>
         <div v-if="receipt" class="chat-receipt" :class="{ partial: receipt.partial }">
@@ -418,7 +422,7 @@ onBeforeUnmount(() => {
             <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
             <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
             <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
-            <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ taskLabel(statusOf(task)) }}</span>
+            <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
             <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
           </button>
         </div>

@@ -517,7 +517,8 @@ test("full legacy task evidence stays in the task while a fallback delivery rema
     await employee.run((await employee.state()).tasks[0]);
     assert.equal((await employee.state()).tasks[0].result, full.trim());
     const delivery = (await store.messages(chat.id)).at(-1)!;
-    assert(delivery.text!.length <= 420 && delivery.text!.endsWith("…"));
+    assert(delivery.text!.length <= 420 && delivery.text!.endsWith("**已交付**"));
+    assert(!delivery.text!.includes("…"), "a notice must not cut a claim in half");
     assert.equal(delivery.tasks?.[0].id, job.id);
   } finally { await engine.close(); await store.close(); }
 });
@@ -676,7 +677,7 @@ test("complete delivers the cited deliverable body verbatim instead of only the 
     assert.equal(job.status, "done");
     assert(job.result.startsWith(body.trim()) && job.result.includes("证据：已读需求单。"));
     const conclusion = (await store.messages(job.workSession)).at(-1)!;
-    assert(conclusion.text!.startsWith(body.trim()) && conclusion.text!.endsWith("交付25条用例。"));
+    assert.equal(conclusion.text, "交付25条用例。\n\n" + body.trim());
     assert.match((await store.messages(chat.id)).at(-1)!.text!, /完整交付物见任务详情/);
   } finally { await engine.close(); await store.close(); }
 });
