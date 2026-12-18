@@ -2186,3 +2186,78 @@ test("committed browser evidence starts precheck while the expert is still worki
     assert.equal(finals[0].prechecked.length, 2);
   } finally { await engine.close(); await store.close(); }
 });
+
+test("an empty thinking-only response gets one recovery with no change to the primary audit scene", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, employee, add, segment } = ready;
+  await enableScheduler(ready);
+  const config = await store.get<any>("config", {});
+  config.provider.p.models.code.reasoning = true;
+  config.provider.p.models.code.options = { reasoningEffort: "high" };
+  config.scenes.audit = ["p/code"];
+  await store.put("config", config);
+  let main = 0;
+  const efforts: string[] = [];
+  const body = "复核测试命令\n" + "配置文件中测试使用 tsx。".repeat(30);
+  try {
+    engine.providers.chat = async (model, _sys, rows, _defs, _signal, emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") {
+        assert.equal(model.selection, "p/code");
+        efforts.push(model.options.reasoningEffort);
+        if (efforts.length === 1) {
+          emit?.("thinking_delta", "internal");
+          throw new ProviderError("empty", 0, "empty", { emptyKind: "silent_thinking", outputTokens: 30000 });
+        }
+        return approveTestReceipts(rows);
+      }
+      if (++main === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
+      if (main === 2) return { ...call("submit", "task_complete", { evidence: "已读取配置", summary: "已核对" }), model: "p/light", text: body };
+      throw Error("unexpected model retry");
+    };
+    const done = await segment(await add("读取配置并解释测试命令"));
+    assert.equal(done.status, "done");
+    assert.deepEqual(efforts, ["high", "none"]);
+    const attempts = (await store.messages(done.workSession!)).find(r => r.name === "task_complete")?.diagnostics?.deliveryReview;
+    assert.equal(attempts?.[0].failure, "silent_thinking");
+    assert.equal(attempts?.[1].reducedThinking, true);
+    assert.equal(attempts?.[1].verdict, "passed");
+    assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
+    assert.equal(main, 2);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("only an explicit authorized close of a review hold stops it and keeps its draft undelivered", async () => {
+  const ready = await fixture();
+  const { store, engine, employee, add, segment } = ready;
+  await enableScheduler(ready);
+  const body = "核对报告\n" + "测试入口包含 tsx。".repeat(40);
+  try {
+    let main = 0;
+    engine.providers.chat = async (_model, _system, _rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") throw new ProviderError("empty", 0, "empty", { emptyKind: "silent_thinking" });
+      if (++main % 2 === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
+      return { ...call("submit", "task_complete", { evidence: "已读取配置", summary: "已核对" }), model: "p/light", text: body };
+    };
+    for (const action of ["answer", "resume"]) {
+      const held = await segment(await add("核对配置 " + action));
+      assert.equal(held.status, "waiting");
+      assert.equal((await employee.taskDetail(held.id))?.partialReport?.text, body, JSON.stringify(held.reviewHold));
+      const stop = { action, id: held.id, text: "关闭任务吧" };
+      await assert.rejects(employee.control(stop, undefined, false, undefined, { source: "model_chat" }), /控制权限/);
+      await assert.rejects(employee.control(stop, undefined, false, undefined, { source: "ui_control", canStopReview: false }), /控制权限/);
+      assert.equal((await employee.findTask(held.id))?.status, "waiting");
+      const result = await employee.control(stop);
+      assert.equal(result.status, "stopped");
+      const stopped = (await employee.taskDetail(held.id))!;
+      assert.equal(stopped.status, "stopped");
+      assert.equal(stopped.partialReport?.text, body);
+      assert(!stopped.deliverable);
+      assert.equal(stopped.revision, held.revision);
+      assert.equal(stopped.nextCheckAt, 0);
+    }
+    const other = await segment(await add("核对配置，保持任务"));
+    await employee.control({ action: "answer", id: other.id, text: "不要关闭任务，继续检查" });
+    assert.equal((await employee.findTask(other.id))?.status, "queued");
+    assert.equal(main, 6);
+  } finally { await engine.close(); await store.close(); }
+});

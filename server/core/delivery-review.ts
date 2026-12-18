@@ -9,7 +9,7 @@ import {
 import { REVIEW_FAILURES, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { browserCitations } from "./review-browser-citations";
 import type { Task } from "./employee";
-import type { EarlyReview } from "./early-review";
+import type { EarlyReview, SectionPass } from "./early-review";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import type { Message, Session, Store } from "./store";
 import { parseShellSegmentsForWriteCheck } from "./shell-policy";
@@ -70,6 +70,19 @@ export type Exclusion = { id: string; quote: string };
 type Decision = { cached?: boolean; excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+// Only the host may mark a scheduling suffix. Never remove user text by
+// pattern matching, even when a user quotes one of the retry instructions.
+function reviewAnswer(task: Task) {
+  const answer = task.answer || "";
+  const hint = task.reviewReminder;
+  return hint && hint.digest === digest(answer) ? answer.slice(0, hint.start) : answer;
+}
+export function addReviewReminder(task: Task, text: string) {
+  const start = reviewAnswer(task).length;
+  task.answer = (task.answer ? task.answer + "\n" : "") + text;
+  task.reviewReminder = { start, digest: digest(task.answer) };
+}
 
 // Only a persisted task input corresponding to a real supplement can reopen the scope question.
 // Worker text, the proposed report, status changes and automatic recovery notes cannot do so.
@@ -387,7 +400,7 @@ export function checkInventory(
 
 // One instance per main run. Only the final verdict can authorize delivery.
 export class DeliveryReview {
-  private previous?: { goal: string; evidence: string; proposal: string; content: string; seen: Set<string>; shown: Set<string>; decision: Decision };
+  private previous?: { goal: string; evidence: string; proposal: string; content: string; seen: Set<string>; shown: Set<string>; decision: Decision; grouped: boolean };
   constructor(
     private store: Store, private session: Session, private signal: AbortSignal,
     private ask: ReviewRequest, private redact: Redactor, readonly early?: EarlyReview,
@@ -408,7 +421,7 @@ export class DeliveryReview {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = task.cycleBoundarySeq || 0;
-    const goal = { revision: task.revision || 0, user: task.text, supplement: task.answer || "", boundary, waived: delivery.waived };
+    const goal = { revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task), boundary, waived: delivery.waived };
     const goalKey = digest(goal);
     const previous = this.previous?.goal === goalKey ? this.previous : undefined;
     const brief = await loadTaskBrief(this.store, this.session.id);
@@ -499,7 +512,9 @@ export class DeliveryReview {
     }
     if (scope.length) needsProof = true;
     if (gaps.length) return { passed: false, basis: "receipts" as const, refs: [], missing: gaps.slice(0, 8) };
-    const key = digest([phases, proofs.map(p => [p, raw.has(p) && createHash("sha256").update(raw.get(p)!).digest("hex")]),
+    const fingerprints = new Map(proofs.map(p => [p, createHash("sha256")
+      .update(JSON.stringify(p)).update(raw.get(p) || "").digest("hex")]));
+    const key = digest([phases, [...fingerprints.values()],
       brief.notes, mainInventory, ledger, scope, prior.seq, helpers.map(f => [f.seq, f.use?.ref])]);
     const proposal = digest(delivery);
     if (previous?.evidence === key && previous.proposal === proposal)
@@ -511,8 +526,9 @@ export class DeliveryReview {
     const content = digest([delivery.body.trim().replace(/[ \t]+$/gm, ""), delivery.caveats,
       delivery.files.map(f => [f.name, f.sha256])]);
     const revised = previous && !previous.decision.passed && previous.content !== content;
-    const priorGaps = revised ? previous.decision.missing : !previous ? this.early?.priorGaps(task, rows) : undefined;
-    const delta = !scope.length && previous && !revised && !previous.decision.passed && previous.decision.basis === "receipts";
+    const priorGaps = previous && !previous.decision.passed && (revised || previous.grouped)
+      ? previous.decision.missing : !previous ? this.early?.priorGaps(task, rows) : undefined;
+    const delta = !scope.length && previous && !previous.grouped && !revised && !previous.decision.passed && previous.decision.basis === "receipts";
     const evidence = delivery.evidence;
     const parts = reportSections(this.redact.text(delivery.body), delivery.files);
     if (parts.length > MAX_REVIEW_SECTIONS || delivery.files.some(f => f.truncated && textReport(f.name) && !f.report))
@@ -585,6 +601,10 @@ export class DeliveryReview {
     const split = parts.length === 1 && anchors.size >= 8 && !delta && !scope.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.memoryCandidates?.length && selected.some(p => isSource(p) && !browser(p));
     const jobs = split ? [parts[0], parts[0]] : parts;
+    const resumable = this.early && jobs.length > 1 && !delta && !scope.length && !delivery.waived.length &&
+      !delivery.waivedStages?.length && !delivery.memoryCandidates?.length;
+    const saved = resumable ? this.early!.passedSections(task, jobs.length) : [];
+    const passed: SectionPass[] = [];
     const requests = new ReviewRequests(this.signal, this.ask, attempts);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
       const pageGroup = split && index === 1;
@@ -621,7 +641,7 @@ export class DeliveryReview {
         const anchor = anchors.get(p);
         if (anchor && !explicit.has(p) && !p.covers?.length && !p.probes?.length) {
           shown.add(p.ref);
-          return { ref: p.ref, ok: p.ok, tool: p.tool, result: anchor };
+          return { ref: p.ref, ok: p.ok, tool: p.tool, ...(p.lastSeenUrl && { lastSeenUrl: p.lastSeenUrl }), result: anchor };
         }
         if (whole.has(p) && full) {
           shown.add(p.ref);
@@ -676,7 +696,7 @@ export class DeliveryReview {
           : "负责全文、用户要求、整体覆盖、文件和计算。网页事实及逐项截图引用由并行分段核实。两段均通过才可交付。" } }
           : outline && { section: { index: index + 1, total: parts.length, file, outline } }),
         ...(anchors.size && (!split || pageGroup) && {
-          captureRule: "截图链接仅证明捕获。priorObservation 是同一会话、同一标签和同一网址的先前观察。核对控件值、记录和上下文，禁止仅凭顺序或链接推断画面、操作结果或对应关系。",
+          captureRule: "截图链接仅证明捕获。priorObservation 是同一会话、标签和网址的先前观察。downloads 是浏览器历史去重后的记录，核对状态、来源、时间和字节数。下载编号与页面 UUID 含义不同，禁止仅凭顺序或链接推断对应关系。",
         }),
         memoryCandidates: delivery.memoryCandidates,
         ...goal, user, supplement,
@@ -685,7 +705,9 @@ export class DeliveryReview {
         ...(hints.length > 1 && { scopeHints: hints.map(term => ({
           term, refs: samples.filter(p => matches.get(p)?.terms.includes(term)).map(p => p.ref),
         })) }),
-        notes: brief.notes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
+        // The global reviewer already checks notes. The page reviewer works
+        // directly from observations, not repeated specialist narratives.
+        notes: pageGroup ? undefined : brief.notes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
         ...(scope.length ? { latestInstruction: prior.instruction, scopeReview: scope } : {}),
         ...(!pageGroup && scratchUses.size ? { scratchForReview: helpers.map(f => ({
           file: f.helper, write: "main#" + f.seq, related: f.use!.ref,
@@ -705,8 +727,17 @@ export class DeliveryReview {
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? previous.decision.refs.filter(r => seen.has(r)) : [];
       const valid = new Set([...fresh, ...priorRefs]);
-      const parsed = await requests.decide(JSON.stringify(input), index + 1,
-        reply => parseDecision(reply, valid, scope, prior.instruction));
+      // A previous success only covers the same review question and source
+      // material. Refresh the real evidence and validate each ref on every run.
+      const sectionKey = resumable ? digest([DELIVERY_REVIEW_RULES, this.early!.reviewers, goal, index, jobs.length,
+        { ...input, priorGaps: undefined, revisionRule: undefined, prechecked: undefined, finalCheck: undefined },
+        delivery.files.map(f => [f.name, f.sha256]), group.map(p => fingerprints.get(p))]) : undefined;
+      const hit = sectionKey && saved.find(s => s.index === index && s.digest === sectionKey &&
+        s.refs.every(ref => fresh.has(ref)) && s.refs.some(ref => samples.some(p => p.ref === ref && isSource(p))));
+      if (hit) attempts.push({ section: index + 1, outcome: "reused", retry: false, inputChars: 0, elapsedMs: 0 });
+      const parsed: Decision = hit ? { passed: true, basis: "receipts", refs: hit.refs, missing: [] }
+        : await requests.decide(JSON.stringify(input), index + 1,
+          reply => parseDecision(reply, valid, scope, prior.instruction));
       if (prechecked.length) {
         const attempt = attempts.findLast(a => !a.precheck && a.section === index + 1);
         if (attempt) attempt.reusedReceipts = prechecked.length;
@@ -725,6 +756,10 @@ export class DeliveryReview {
         decision = { passed: false, basis: "receipts", refs: [], missing: ["请引用支持本次工作结论的成功执行回执。"] };
       }
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);
+      const attempt = attempts.findLast(a => !a.precheck && a.section === index + 1);
+      if (attempt) attempt.verdict = decision.passed ? "passed" : "gaps";
+      if (sectionKey && decision.passed && decision.basis === "receipts" && supported)
+        passed.push({ index, digest: sectionKey, refs: decision.refs });
       return decision;
     };
     try {
@@ -750,12 +785,14 @@ export class DeliveryReview {
         decision.approvedMemories = delivery.memoryCandidates.filter(m =>
           results.every(r => r.basis === "receipts" && r.approvedMemories?.includes(m.id))).map(m => m.id);
       }
-      this.previous = { goal: goalKey, evidence: key, proposal, content, seen, shown, decision };
+      this.previous = { goal: goalKey, evidence: key, proposal, content, seen, shown, decision, grouped: jobs.length > 1 };
+      this.early?.saveSections(task, decision.passed ? [] : passed);
       this.early?.rememberGaps(task, decision.missing);
       return decision;
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
+      if (resumable) this.early?.saveSections(task, passed.slice());
       const timeout = error instanceof Error && error.name === "TimeoutError";
       const detail = error instanceof ReviewTimeout ? error.message : "上游请求超时";
       const failure = attempts.findLast(a => !a.precheck && a.outcome === "failed")?.failure;

@@ -342,3 +342,46 @@ test("an edit racing a batch cannot restore a stale read and changed raw observa
   assert.equal(inputs.length, 2);
   assert.equal(inputs[1].prechecked, undefined);
 });
+
+test("a resumed parallel review reuses only the completed and unchanged receipt-backed section", async t => {
+  const { addReviewReminder } = await import("../server/core/delivery-review");
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "inventory" }];
+  const proposal = { ...delivery, body: "a".repeat(16000) + "b".repeat(2000) };
+  const calls: number[] = [];
+  let fail = true;
+  const run = async (body = proposal.body) => {
+    const ask: ReviewRequest = async raw => {
+      const input = JSON.parse(raw);
+      calls.push(input.section.index);
+      if (fail && input.section.index === 2) {
+        await new Promise(resolve => setImmediate(resolve));
+        throw Error("outage");
+      }
+      return accept(input);
+    };
+    const early = new EarlyReview(store, root, parent.signal, ask, new Redactor());
+    await early.restore();
+    const attempts: ReviewAttempt[] = [];
+    const result = await new DeliveryReview(store, root, parent.signal, ask, new Redactor(), early)
+      .check(task, rows, { ...proposal, body }, attempts);
+    await early.close();
+    return { result, attempts };
+  };
+  assert(!(await run()).result.passed);
+  addReviewReminder(task, "用户要求重试复核。");
+  fail = false;
+  const retry = await run(proposal.body + "修订第二段");
+  assert(retry.result.passed);
+  assert.deepEqual(calls.splice(0), [1, 2, 2]);
+  assert.deepEqual(retry.attempts.map(r => r.outcome), ["reused", "received"]);
+  fail = true;
+  await run();
+  rows[0].text = "inventory changed";
+  await run();
+  task.revision = 1;
+  await run();
+  task.answer = "补充新要求";
+  await run();
+  assert.deepEqual(calls, [1, 2, 1, 2, 1, 2, 1, 2]);
+});

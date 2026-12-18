@@ -170,6 +170,24 @@ test("group chat task commands enforce the same authority and never replace the 
     await source(member, "选第二项");
     await tools.execute({ id: "other-answer", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "answer", answer: "群成员在群里回复" } } }, model);
     assert.equal((await employee.findTask(shared.id))!.status, "queued");
+    await reset("waiting");
+    await employee.update(state => {
+      const task = employee.task(state, shared.id);
+      task.reviewHold = { session: task.workSession!, revision: task.revision || 0, refs: [1] };
+    });
+    const closeHeld = () => tools.execute({ id: "close-held", name: "employee_task_manage",
+      arguments: { taskId: shared.id, request: { command: "answer", answer: "关闭任务吧" } } }, model);
+    await source(member, "关闭任务吧");
+    await assert.rejects(closeHeld(), /控制权限/);
+    await source(requester, "继续这个任务");
+    await assert.rejects(closeHeld(), /控制权限/);
+    await source(requester, "关闭任务吧");
+    await closeHeld();
+    const stopped = await engine.groups.task(requester, group.id, employee.employeeId, shared.id);
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.hasReviewDraft, true);
+    assert.equal(stopped.reviewHold, undefined);
+    assert.equal((await engine.groups.task(viewer, group.id, employee.employeeId, shared.id)).hasReviewDraft, undefined);
     await reset("stopped");
     await source(requester);
     await tools.execute({ id: "requester-stop", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "stop" } } }, model);

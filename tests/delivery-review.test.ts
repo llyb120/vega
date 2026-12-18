@@ -747,3 +747,41 @@ test("capture URLs never borrow values from another page, tab, expert, failed or
     assert.deepEqual(result, [{ url: file, pageUrl: url, tabTag: "x" }]);
   }
 });
+
+test("repeated download windows retain source events once and an HTTP response stays under its actual expert", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const complete = { id: "19", url: "blob:https://example.test/uuid", path: "/private/one.xlsx",
+    state: "complete", startTime: "2026-01-01T01:00:00Z", totalBytes: 730 };
+  const records = [complete, { ...complete, id: "20", state: "interrupted", path: "/private/two.xlsx" },
+    { ...complete, id: "7", path: "/private/unrelated.pdf" }];
+  const rows: Message[] = [
+    { seq: 1, role: "tool", name: "browser_debug", text: JSON.stringify({ downloads: [complete] }) },
+    { seq: 2, role: "tool", name: "browser_debug", text: JSON.stringify({ downloads: records }) },
+    { seq: 3, role: "tool", name: "browser_eval", text: JSON.stringify({ tab: "a",
+      value: { url: "https://example.test/endpoint", httpStatus: 401, rawText: "access denied" } }) },
+    { seq: 4, role: "tool", name: "browser_debug", privateResultRef: "secret", text: JSON.stringify({ downloads: records }) },
+    { seq: 5, role: "tool", name: "browser_debug", error: true, text: JSON.stringify({ downloads: records }) },
+    ...Array.from({ length: 32 }, (_, i) => ({ seq: i + 6, role: "tool" as const, name: "read", text: "other" })),
+  ];
+  let input: any;
+  await reviewer(x => { input = x; return verdict(["main#1"]); }).check(task, rows, {
+    ...delivery, body: "下载编号 19 和 20。接口返回 401。记录时间 7:00。"
+  });
+  const events = input.receipts.filter((p: any) => p.tool === "browser_debug");
+  assert.deepEqual(events.map((p: any) => p.ref), ["main#1", "main#2"]);
+  assert.deepEqual(events.flatMap((p: any) => p.result.downloads.map((d: any) => [d.id, d.state])),
+    [["19", "complete"], ["20", "interrupted"]]);
+  assert.equal(events[0].result.downloads[0].origin, "https://example.test");
+  assert(!JSON.stringify(events).includes("/private/"));
+  assert.equal(input.receipts.find((p: any) => p.ref === "main#3").result.value.httpStatus, 401);
+});
+
+test("shortened expert refs must be unique before resolving the sequence", async () => {
+  const { citedSources } = await import("../server/core/delivery-evidence");
+  const proof = (ref: string) => ({ ref, ok: true, tool: "browser_eval" });
+  const rows = [proof("abcd1234#17"), proof("abcd6789#18"), proof("efgh1234#17"), proof("main#17")];
+  assert.deepEqual([...citedSources(rows, "", "abcd…#17 efgh…#17 abcd6...#18")].map(r => r.ref),
+    ["efgh1234#17", "abcd6789#18"]);
+  assert.equal(citedSources(rows, "main xxxx…#17", "abc…#17").size, 0);
+});
