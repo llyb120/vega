@@ -1,4 +1,4 @@
-import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
+import { deliveryAnswer, isDeliveryStatusOnly, withoutCaveats } from "../../shared/task-delivery.js";
 
 const HAS_BLOCK_MD_RE = /^\s*(?:```|#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s|\|[^|\n]+\|)/;
 const OPEN_PARENS = new Set(["(", "（"]);
@@ -228,52 +228,50 @@ export function parseTaskResultSections(input) {
     return { mainContent: trimmedResult, evidenceRaw: "", evidenceContent: "", evidenceCount: 0 };
   }
 
-  const split = findEvidenceDivider(rawResult);
-  if (split.matched) {
-    const formatted = formatEvidenceMarkdown(split.evidence);
-    return {
-      mainContent: split.main,
-      evidenceRaw: split.evidence,
-      evidenceContent: formatted.markdown,
-      evidenceCount: formatted.count,
-    };
-  }
-
+  // Prefer the exact archived fields over searching the author's Markdown.
+  // A literal evidence divider (even inside evidence) is valid report content.
   if (isObj) {
-    const deliverable = String(input.deliverable || "").trim();
-    const summary = String(input.summary || "").trim();
+    const deliverable = String(input.deliverable || "").replace(/\r\n?/g, "\n").trim();
+    const summary = String(input.summary || "").replace(/\r\n?/g, "\n").trim();
     const completion = String(input.completion || "").replace(/\r\n?/g, "\n").trim();
-    if (!deliverable && completion && trimmedResult === completion) {
-      const formatted = formatEvidenceMarkdown(completion);
-      return {
-        mainContent: summary && summary !== completion ? summary : "",
-        evidenceRaw: completion,
-        evidenceContent: formatted.markdown,
-        evidenceCount: formatted.count,
-      };
+    const main = deliverable || summary;
+    if (completion && (trimmedResult === main + "\n\n---\n\n**验证证据**\n\n" + completion ||
+        (!deliverable && trimmedResult === completion))) {
+      return { mainContent: main === completion ? "" : main, evidenceRaw: completion, ...evidenceFields(completion) };
+    }
+    if (deliverable && trimmedResult === deliverable) {
+      const evidenceRaw = completion === deliverable ? "" : completion;
+      return { mainContent: deliverable, evidenceRaw, ...evidenceFields(evidenceRaw) };
     }
   }
 
+  const split = findEvidenceDivider(rawResult);
+  if (split.matched)
+    return { mainContent: split.main, evidenceRaw: split.evidence, ...evidenceFields(split.evidence) };
   return { mainContent: trimmedResult, evidenceRaw: "", evidenceContent: "", evidenceCount: 0 };
 }
 
-/** Preserve the archived markdown. Only move a known server-generated caveat block to the front. */
+/** Project accepted fields without rewriting the archived report or inventing a conclusion. */
 export function deliveryView(task, parsed = parseTaskResultSections(task)) {
-  const failed = task?.status === "failed";
-  const caveats = failed ? [] : [...new Set((Array.isArray(task?.caveats) ? task.caveats : [])
-    .map(item => String(item || "").trim()).filter(Boolean))];
-  const partial = !failed && (task?.deliveryQuality === "partial" || caveats.length > 0);
-  const block = caveats.length ? "[注意事项 / 未验证项]\n" + caveats.map((text, i) => `${i + 1}. ${text}`).join("\n") : "";
-  const raw = parsed.evidenceRaw || (!failed && !task?.result ? String(task?.completion || "").replace(/\r\n?/g, "\n").trim() : "");
-  // Only unwrap full lines inserted by the server. Preserve similar text in the report.
-  const wrapped = "\n" + raw + "\n";
-  const evidence = block ? wrapped.replace("\n" + block + "\n", "\n").trim() : raw;
-  const summary = failed ? "" : String(task?.summary || "").replace(/\r\n?/g, "\n").trim();
-  const body = parsed.mainContent || (!failed && !task?.result ? String(task?.deliverable || "").trim() : "");
-  const main = evidence && body === summary && isDeliveryStatusOnly(body) && !task?.deliverable ? "" : body;
-  const distinct = summary && summary !== main && summary !== evidence &&
-    !main.startsWith(summary + "\n") && !isDeliveryStatusOnly(summary);
-  const lead = distinct ? summary : "";
+  if (task?.status === "failed") return { lead: "", partial: false, caveats: [], sections: parsed };
+  const { answer, partial, caveats, summary, original } = deliveryAnswer(task);
+  const raw = parsed.evidenceRaw || (!task?.result ? String(task?.completion || "").replace(/\r\n?/g, "\n").trim() : "");
+  const evidence = withoutCaveats(raw, caveats);
+  let main = parsed.mainContent || (!task?.result ? String(task?.deliverable || "").trim() : "");
+  if (main === original && !task?.deliverable) main = evidence && isDeliveryStatusOnly(summary) ? "" : summary;
+  // With a partial delivery the caveats precede the body. Promote an exact
+  // opening paragraph to the lead so readers get the answer before its limits.
+  let lead = answer;
+  if (partial && answer && (main === answer || main.startsWith(answer + "\n\n")))
+    main = main.slice(answer.length + 2);
+  else if (main === answer || main.startsWith(answer + "\n")) lead = "";
+  // Preserve a historical table or other non-prose summary in the full report.
+  if (summary && summary !== answer && !isDeliveryStatusOnly(summary) && summary !== evidence &&
+      main !== summary && !main.startsWith(summary + "\n")) main = [main, summary].filter(Boolean).join("\n\n");
+  // A one-sentence lookup may have only a single, self-contained evidence
+  // field. Show it once as the answer and retain the original for export.
+  if (!main && lead && lead === evidence)
+    return { lead, partial, caveats, sections: { mainContent: "", evidenceRaw: evidence, evidenceContent: "", evidenceCount: 0 } };
   const sections = evidence === parsed.evidenceRaw && main === parsed.mainContent ? parsed :
     { mainContent: main, evidenceRaw: evidence, ...evidenceFields(evidence) };
   return { lead, partial, caveats, sections };

@@ -132,7 +132,7 @@ export const SCHEDULE_AUDIT_ACTION_LABELS = {
 export const scheduleAuditSourceLabel = (source) => SCHEDULE_AUDIT_SOURCE_LABELS[source] || source || "未知来源";
 export const scheduleAuditActionLabel = (action) => SCHEDULE_AUDIT_ACTION_LABELS[action] || action || "变更";
 
-export const isPartialDelivery = (task) => task?.deliveryQuality === "partial";
+export { isPartialDelivery } from "../../shared/task-delivery.js";
 export const deliveryQualityLabel = (quality) => (quality === "partial" ? "部分交付" : "");
 
 export const PLAN_STEP_GATE_LABELS = {

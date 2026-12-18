@@ -49,7 +49,7 @@ import {
 import { annotationContext, annotationInstruction, isReportSave, readRelatedReviews, saveArtifactReview } from "./artifact-annotations";
 import type { ArtifactReview } from "../../shared/artifact-annotations";
 import { chainAncestors, sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
-import { isDeliveryStatusOnly } from "../../shared/task-delivery.js";
+import { deliveryAnswer, isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 import {
   formatUserFacingPhaseAuditStep,
   sanitizeTaskForDisplay,
@@ -1327,28 +1327,29 @@ function findPhaseAuditContradictions(
   }
   return out;
 }
-/** The chat receipt must be useful on its own, including when a model supplied only a generic status. */
+/** Only read the accepted task snapshot. Never summarize a draft or a tool log. */
 export function deliveryNotice(task: Partial<Task>) {
-  const partial = task.deliveryQuality === "partial" || !!task.caveats?.length;
-  const summary = task.summary?.trim() || "";
-  const full = !summary || isDeliveryStatusOnly(summary)
-    ? task.deliverable?.trim() || task.completion?.trim() || task.result?.trim() || summary
-    : summary;
-  const limit = (text: string, n: number) => {
-    if (text.length <= n) return text;
-    const chars = Array.from(text.slice(0, n * 2 + 2));
-    return chars.length > n ? chars.slice(0, n).join("").trimEnd() + "…" : text;
-  };
-  const first = task.caveats?.[0];
-  const headline = (full || "").split("\n[注意事项 / 未验证项]")[0].trim();
-  const note = partial && first && !headline.slice(0, 240).includes(first)
-    ? limit(first, 120) + (task.caveats!.length > 1 ? `（共 ${task.caveats!.length} 项）` : "")
-    : "";
-  const body = limit(headline || task.preview?.title || task.deliverableFiles?.[0]?.name || "详情见任务。", note ? 240 : 400);
-  return {
-    heading: partial ? "部分交付" : "已交付",
-    body: [body, note, task.deliverable?.trim() ? "完整交付物见任务详情。" : ""].filter(Boolean).join("\n\n"),
-  };
+  const { answer, partial, caveats } = deliveryAnswer(task);
+  const heading = partial ? "部分交付" : "已交付";
+  const missing = caveats.filter(item => !answer.includes(item));
+  const limits = missing.length > 1 ? missing.map(item => "- " + item).join("\n") : missing[0];
+  const body = [
+    answer || task.preview?.title || task.deliverableFiles?.[0]?.name || "现有材料中没有可单独引用的简短结论。",
+    limits,
+  ].filter(Boolean).join("\n\n");
+  const detail = task.deliverable?.trim() ? " · 完整交付物见任务详情。" : "";
+  return { heading, body, partial, text: body + "\n\n**" + heading + "**" + detail };
+}
+
+/** The task session retains the complete report, with its accepted answer first. */
+function deliveryConclusion(task: Task) {
+  const { answer, partial, caveats, summary } = deliveryAnswer(task);
+  const report = task.deliverable?.trim() || "";
+  const lead = answer || (!isDeliveryStatusOnly(summary) && summary) || "";
+  const main = report || (!lead ? task.result : "");
+  const parts = [main === lead || main?.startsWith(lead + "\n") ? "" : lead, main];
+  if (partial) parts.push(["**部分交付**", ...caveats.filter(item => !parts.some(part => part?.includes(item))).map(item => "- " + item)].join("\n"));
+  return parts.filter(Boolean).join("\n\n") || "已完成，详情见任务。";
 }
 
 function validateCaveatsArg(raw: unknown): { ok: boolean; caveats?: string[]; error?: string } {
@@ -5531,7 +5532,7 @@ export class Employee {
               );
               const length = typeof summary === "string" ? [...summary].length : 0;
               const summaryError = summary !== undefined && !(typeof summary === "string" && summary.trim() && length <= 400)
-                ? `Delivery summary requires 1–400 characters; received ${length} (type: ${typeof summary}). 尚未交付：summary须为非空、非全空白的字符串，中英文、标点、空格与换行均计数。请先填写或精简summary（建议100–150字符），只保留结果、重要限制与需用户处理事项；完整证据放evidence，不要原样重试或直接截断。`
+                ? `Delivery summary requires 1–400 characters; received ${length} (type: ${typeof summary}). 尚未交付：summary须为非空、非全空白的字符串，中英文、标点、空格与换行均计数。请先填写或精简summary，直接回答问题，保留重要限制与需用户处理事项；完整证据放evidence，不要原样重试或直接截断。`
                 : "";
               const cited = resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, exactRefs: !!execOpts?.deliveryReview, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs });
               if (cited.error) {
@@ -10153,11 +10154,8 @@ export class Employee {
       if (task?.status === "running" && (this.stopping || this.root?.stopping)) return;
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       if (startedRun && session && task) {
-        const headline = task.summary || task.completion || "已完成。";
         const conclusion = task.status === "done"
-          ? (task.deliverable
-            ? task.deliverable.trim() === headline.trim() ? task.deliverable : task.deliverable + "\n\n---\n\n**结论**\n\n" + headline
-            : task.summary || task.result || "已完成，详情见任务。")
+          ? deliveryConclusion(task)
           : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")
           : task.status === "approval" ? "等待你确认：" + task.approval
           : task.status === "waiting" ? "需要你处理：" + task.waiting
@@ -10179,10 +10177,8 @@ export class Employee {
       if ((postProfile.chatSession || task?.group) && task && (delivered || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.
-        const { heading, body } = delivered ? deliveryNotice(task) : {
-          heading: task.group ? "需要处理" : "需要你处理",
-          body: task.waiting || task.approval || "需要处理。",
-        };
+        const receipt = delivered ? deliveryNotice(task) : undefined;
+        const body = receipt?.body || task.waiting || task.approval || "需要处理。";
         const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;
         const assistImages = !delivered && task.status === "waiting" && task.waitingAssist?.images?.length
           ? task.waitingAssist.images
@@ -10192,7 +10188,8 @@ export class Employee {
           : [];
         const message: Message = {
           role: "assistant",
-          text: "**" + heading + "**\n\n" + body,
+          text: receipt?.text ?? ("**" + (task.group ? "需要处理" : "需要你处理") + "**\n\n" + body),
+          ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full" }),
           quote,
           delivery: true,
           ...(conclusion ? { conclusion } : {}),
