@@ -184,6 +184,8 @@ export async function gate(event: H3Event, path: string) {
   )
     return;
   if (/^\/api\/blobs\/[^/]+$/.test(path) && event.method === "GET") return;
+  if (/^\/api\/files\/.+/.test(path) && event.method === "GET") return;
+  if (role === "operator" && path === "/api/uploads" && event.method === "POST") return;
   if (path === "/api/previews/html" && event.method === "POST") return;
   // Living-town routes under groups: authenticated members may read and report viewport; mutations require operator/admin (membership verified in groupRoute).
   if (/^\/api\/groups\/[^/]+\/town(?:\/|$)/.test(path)) {
