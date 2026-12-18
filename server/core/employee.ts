@@ -1763,7 +1763,7 @@ export type EmployeeRuntime = {
   steer?: (session: string, message: Message) => void;
   taskFinished?: (taskId: string) => void;
   holdTaskCleanup?: (taskId: string) => Promise<() => void>;
-  emit: (type: string, data?: any, session?: string) => void;
+  emit: (type: string, data?: any, session?: string, targetUser?: string) => void;
   message?: (employeeId: string, sessionId: string, message: Message) => void;
   /** Fallback trigger event when a task conclusion/artifact commits without posting a chat/group message. */
   taskEvent?: (employeeId: string, event: EmployeeTaskTriggerEvent) => void;
@@ -3637,18 +3637,73 @@ export class Employee {
   async update<T>(fn: (s: EmployeeState) => T | Promise<T>): Promise<T> {
     return this.updateState(fn);
   }
+  private async emitTaskNotice(task: Task, prevStatus?: string): Promise<void> {
+    if (this.closed || this.deleting || this.deleted) return;
+    if (!prevStatus || prevStatus === task.status) return;
+    if (!["done", "failed", "waiting", "approval"].includes(task.status)) return;
+    if (task.silent && task.status === "done") return;
+    if (isScheduleTemplate(task)) return;
+    const profile = await this.profile().catch(() => undefined);
+    const groupId = task.group?.groupId || "";
+    const group = groupId
+      ? await this.store.object<{ name?: string; users?: string[] }>("group", groupId).catch(() => undefined)
+      : undefined;
+    const compact = (value: unknown, limit: number) => {
+      const clean = String(value || "").replace(/\s+/g, " ").trim();
+      return clean.length > limit ? clean.slice(0, limit - 1) + "…" : clean;
+    };
+    const detailRaw =
+      task.status === "waiting"
+        ? (task.waiting || task.waitingAssist?.title || "")
+        : task.status === "approval"
+          ? (task.approval?.action || task.approval?.summary || task.waiting || "")
+          : task.status === "failed"
+            ? (task.error || task.result || "")
+            : (task.result || "");
+    const payload = {
+      taskId: task.id,
+      status: task.status,
+      kind: task.status === "done" || task.status === "failed" ? "completed" : "assist",
+      scope: groupId ? "group" : "employee",
+      employeeId: this.employeeId,
+      employeeName: profile?.name || "热心市民",
+      ...(groupId ? { groupId, groupName: group?.name || "群聊" } : {}),
+      title: compact(task.title || task.text, 80),
+      detail: compact(detailRaw, 140),
+      at: Date.now(),
+    };
+    if (groupId) {
+      for (const userId of new Set(group?.users || [])) {
+        if (userId) this.runtime.emit("task_notice", payload, undefined, userId);
+      }
+      return;
+    }
+    this.runtime.emit("task_notice", payload, undefined, profile?.ownerId || undefined);
+  }
   private async updateState<T>(fn: (s: EmployeeState) => T | Promise<T>, settleTaskId?: string): Promise<T> {
     assert(!this.deleting, "Employee is being deleted");
+    const transitions: { task: Task; prevStatus: string }[] = [];
     const result = await this.store.transaction(async () => {
       const s = settleTaskId
         ? await loadRows(this.store, this.employeeId, await this.profile(), { settleTaskId }) as EmployeeState
         : await this.state();
+      const prevStatuses = new Map((s.tasks || []).map((t) => [t.id, t.status]));
       const value = await fn(s);
+      for (const task of s.tasks || []) {
+        const prev = prevStatuses.get(task.id);
+        if (prev && prev !== task.status && ["done", "failed", "waiting", "approval"].includes(task.status)) {
+          transitions.push({ task: { ...task }, prevStatus: prev });
+        }
+      }
       await this.save(s);
       return value;
     });
     // After the outermost commit: listeners and the scheduler must see committed state, outside the caller's transaction.
-    this.store.afterCommit(() => { void this.emitChanged(); this.schedule(); });
+    this.store.afterCommit(() => {
+      void this.emitChanged();
+      this.schedule();
+      for (const item of transitions) void this.emitTaskNotice(item.task, item.prevStatus).catch(() => {});
+    });
     return result;
   }
   /** Like update, for changes to the record alone (tasks and runs are neither read nor written). */
@@ -3674,6 +3729,7 @@ export class Employee {
     let changed = false;
     let shouldSchedule = false;
     let shouldNotify = false;
+    let noticeTransition: { task: Task; prevStatus: string } | undefined;
     const result = await this.store.transaction(async () => {
       const row = await this.store.employeeTask(taskId);
       assert(row && row.employee === this.employeeId, "Task not found");
@@ -3692,6 +3748,9 @@ export class Employee {
         changed = true;
         await this.store.putEmployeeTask(this.employeeId, task.id, !ended(task.status), task.createdAt || Date.now(), after, taskMetaOf(task));
         const statusChanged = task.status !== prevStatus;
+        if (statusChanged && ["done", "failed", "waiting", "approval"].includes(task.status)) {
+          noticeTransition = { task: { ...task }, prevStatus };
+        }
         if (statusChanged && taskTabsFinished(task.status)) {
           this.store.afterCommit(() => this.runtime.taskFinished?.(task.id));
         }
@@ -3719,10 +3778,11 @@ export class Employee {
       }
       return value;
     });
-    if (changed && (shouldNotify || shouldSchedule)) {
+    if (changed && (shouldNotify || shouldSchedule || noticeTransition)) {
       this.store.afterCommit(() => {
         if (shouldNotify) void this.emitChanged();
         if (shouldSchedule) this.schedule();
+        if (noticeTransition) void this.emitTaskNotice(noticeTransition.task, noticeTransition.prevStatus).catch(() => {});
       });
     }
     return result;

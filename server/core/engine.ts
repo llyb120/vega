@@ -1247,7 +1247,7 @@ export class Engine {
       steer: (session, message) => this.steer(session, message),
       taskFinished: (id) => this.taskTabs.finish(id),
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
-      emit: (type, data, session?) => this.emit({ type, data, session }),
+      emit: (type, data, session?, targetUser?) => this.emit({ type, data, session, ...(targetUser ? { targetUser } : {}) }),
       message: (employeeId, sessionId, message) => this.employeeMessage(employeeId, sessionId, message),
       taskEvent: (employeeId, event) => this.employeeTaskEvent(employeeId, event),
       onSleepChanged: (employeeId, sleeping) => {

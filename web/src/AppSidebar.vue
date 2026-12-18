@@ -5,6 +5,7 @@ import EmployeeAvatar from "./EmployeeAvatar.vue";
 import GroupAvatar from "./GroupAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
+import { notificationPermission, notificationsActive, notificationSupported, toggleBrowserNotifications } from "./notifications.js";
 import { BUILD_TITLE, BUILD_VERSION } from "./build-info.js";
 import {
   applySidebarOrder,
@@ -35,7 +36,16 @@ const props = defineProps({
   running: Object,
   currentRoot: String,
 });
-const emit = defineEmits(["choose", "open-tasks", "open-group", "create", "navigate", "logout", "close", "expand", "select-session", "remove-session"]);
+const emit = defineEmits(["choose", "open-tasks", "open-group", "create", "navigate", "logout", "close", "expand", "select-session", "remove-session", "notify-feedback"]);
+const notifyLabel = computed(() => {
+  if (!notificationSupported.value) return "当前环境不支持浏览器系统通知（需要 HTTPS 或 localhost）";
+  if (notificationPermission.value === "denied") return "浏览器已屏蔽系统通知 · 请在地址栏网站权限中允许";
+  return notificationsActive.value ? "系统通知已开启（任务完成 / 需要协助）· 点击关闭" : "开启浏览器系统通知（任务完成 / 需要协助）";
+});
+async function onToggleNotifications() {
+  const res = await toggleBrowserNotifications();
+  if (res?.message) emit("notify-feedback", res.message);
+}
 const clientOpen = ref(false);
 const clientStatusRef = ref(null);
 function onClientKeydown(event) {
@@ -411,6 +421,18 @@ const createButtonTitle = computed(() => {
           <span class="account-avatar" aria-hidden="true"><UserAvatar :user-id="user?.id" :name="user?.username" :avatar="user?.avatar" /></span>
           <span class="nav-label nav-text"><strong class="truncate">{{ user?.username }}</strong><small>{{ roleLabel[user?.role] }} · 账号与安全</small></span>
         </button>
+        <button
+          type="button"
+          class="icon nav-label footer-notify-btn"
+          :class="{ active: notificationsActive }"
+          role="switch"
+          :aria-checked="notificationsActive"
+          :aria-label="notifyLabel"
+          :title="notifyLabel"
+          @click="onToggleNotifications"
+        >
+          <Icon :name="notificationsActive ? 'bell' : 'bellOff'" :size="16" />
+        </button>
         <ThemeSwitch size="sm" class="footer-theme-btn" />
         <button type="button" class="icon nav-label" aria-label="退出登录" title="退出登录" @click="emit('logout')"><Icon name="logout" :size="17" /></button>
       </div>
@@ -494,6 +516,7 @@ const createButtonTitle = computed(() => {
 .client-popover .pairing { padding-top: 6px; border-top: 1px solid var(--border); }
 .account-row { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
 .account-item { flex: 1; min-width: 0; }
+.footer-notify-btn.active { color: var(--accent); }
 .account-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--accent-2, var(--text)); color: #fff; font-size: 12px; font-weight: 600; }
 @media (max-height: 540px) {
   .sidebar-inner {

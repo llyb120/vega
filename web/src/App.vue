@@ -33,6 +33,7 @@ import { mentionSignature } from "./markdown.js";
 import { clearAllOutboxes, useOutbox } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { openImageLightbox } from "./image-lightbox.js";
+import { notifyBrowserTaskEvent } from "./notifications.js";
 import { hasActionModifier, isImeEvent } from "./mention.js";
 import { mergeChatSnapshot, useUnread } from "./unread.js";
 import { ADMIN_PAGES, EMPLOYEE_TABS, parseRoute, formatRoute } from "./router.js";
@@ -1829,6 +1830,24 @@ function handleEvent(event) {
     contextBudget.value = event.data;
     return;
   }
+  if (event.type === "task_notice" && event.data) {
+    notifyBrowserTaskEvent(event.data, {
+      context: {
+        view: view.value,
+        selectedEmployee: selectedEmployee.value,
+        selectedGroup: selectedGroup.value,
+        creatingEmployee: creatingEmployee.value,
+      },
+      onClick: (payload) => {
+        if (payload.scope === "group" && payload.groupId) {
+          openGroup(payload.groupId);
+        } else if (payload.employeeId) {
+          void chooseEmployee(payload.employeeId, payload.taskId || "");
+        }
+      },
+    });
+    return;
+  }
   if (event.type === "employee_takeover") {
     if (typeof enqueueTakeover === "function" && event.data?.id) {
       enqueueTakeover({
@@ -1837,6 +1856,30 @@ function handleEvent(event) {
         employeeId: event.data.employeeId || "",
         employeeName: event.data.employeeName || "",
       });
+    }
+    if (event.data?.id) {
+      notifyBrowserTaskEvent(
+        {
+          taskId: event.data.id,
+          status: "takeover",
+          kind: "assist",
+          scope: "employee",
+          employeeId: event.data.employeeId || "",
+          employeeName: event.data.employeeName || "",
+          title: String(event.data.text || ""),
+        },
+        {
+          context: {
+            view: view.value,
+            selectedEmployee: selectedEmployee.value,
+            selectedGroup: selectedGroup.value,
+            creatingEmployee: creatingEmployee.value,
+          },
+          onClick: (payload) => {
+            if (payload.employeeId) void chooseEmployee(payload.employeeId, payload.taskId || "");
+          },
+        },
+      );
     }
     return;
   }
@@ -2976,6 +3019,7 @@ const unread = useUnread(
         @expand="openNavigation"
         @select-session="(s) => { closeNavigation(); attempt(() => selectSession(s)); }"
         @remove-session="removeSession"
+        @notify-feedback="toast($event)"
       />
     </aside>
     <section class="workspace" :inert="navigationOpen">
