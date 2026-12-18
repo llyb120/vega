@@ -3,6 +3,7 @@ import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, wa
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import StepOutput from "./StepOutput.vue";
+import ConversationArtifacts from "./ConversationArtifacts.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import FileCard from "./FileCard.vue";
@@ -38,7 +39,7 @@ import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
 import { deliveryView, parseTaskResultSections, taskExportMarkdown } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
-const props = defineProps({ continuous: Boolean, task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, canApprove: { type: Boolean, default: undefined }, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" }, artifactTarget: { type: Object, default: null }, loadingArtifacts: Boolean });
+const props = defineProps({ stageHistory: Boolean, continuous: Boolean, task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, canApprove: { type: Boolean, default: undefined }, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" }, artifactTarget: { type: Object, default: null }, loadingArtifacts: Boolean });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted"]);
 const busy = ref(false), activeAction = ref(""), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
 let settleNoticeTimer = 0, artifactHighlightTimer = 0;
@@ -80,6 +81,14 @@ const resolveInitialView = () => {
   return "detail";
 };
 const activeView = ref(resolveInitialView());
+const canShowStages = computed(() => props.stageHistory && props.employeeId && props.api && !props.groupId &&
+  !props.task.group && !props.task.schedule && !props.task.scheduleTemplateId && !props.task.spawnedFromScheduleTemplateId);
+const multipleStages = computed(() => canShowStages.value && !!props.task.chainId);
+const currentOnly = ref(matchesArtifactTarget(props.artifactTarget));
+function openStageSource(id) {
+  if (id === props.task.id) activeView.value = "detail";
+  else emit("select-task", id);
+}
 const browserTarget = ref(null), assistDismissed = ref(false);
 const pendingArtifactTarget = ref(matchesArtifactTarget(props.artifactTarget) ? props.artifactTarget : null);
 const highlightedArtifactKey = ref("");
@@ -98,6 +107,7 @@ watch(() => props.task.id, () => {
   settleFeedback.value = "";
   settleFeedbackError.value = false;
   activeView.value = resolveInitialView();
+  currentOnly.value = matchesArtifactTarget(props.artifactTarget);
   pendingArtifactTarget.value = matchesArtifactTarget(props.artifactTarget) ? props.artifactTarget : null;
   highlightedArtifactKey.value = "";
   clearTimeout(artifactHighlightTimer);
@@ -107,6 +117,7 @@ watch(() => props.task.id, () => {
 watch(() => props.artifactTarget, (target) => {
   if (!matchesArtifactTarget(target)) return;
   activeView.value = "artifacts";
+  currentOnly.value = true;
   pendingArtifactTarget.value = target;
 });
 watch(canShowBrowser, (ok) => { if (!ok && activeView.value === "browser") activeView.value = "detail"; });
@@ -487,6 +498,8 @@ onBeforeUnmount(() => { clearTimeout(artifactHighlightTimer); });
 const exportMarkdown = computed(() => taskExportMarkdown(props.task, delivery.value));
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, props.task?.id));
 const canExport = computed(() => !!exportMarkdown.value);
+const hasStageReport = computed(() => canShowStages.value && props.task.status === "done" &&
+  (props.task.result || props.task.summary || canExport.value));
 const canPreview = computed(() => canPreviewHtml(exportMarkdown.value));
 async function runExport(format) {
   if (exporting.value) return;
@@ -584,7 +597,7 @@ async function runScheduleAction(action) {
       <button v-if="back" type="button" class="ghost sm detail-back" @click="emit('back')"><Icon name="back" :size="16" />全部任务</button>
       <div v-if="canShowBrowser || showArtifactsTab" class="segmented task-view-tabs" role="tablist" aria-label="任务页面">
         <button type="button" role="tab" :class="{ selected: activeView === 'detail' }" :aria-selected="activeView === 'detail'" @click="activeView = 'detail'"><Icon name="tasks" :size="14" />详情</button>
-        <button v-if="showArtifactsTab" type="button" role="tab" :class="{ selected: activeView === 'artifacts' }" :aria-selected="activeView === 'artifacts'" @click="activeView = 'artifacts'"><Icon name="file" :size="14" />产物<span v-if="artifactTabCount" class="tab-count">{{ artifactTabCount }}</span></button>
+        <button v-if="showArtifactsTab" type="button" role="tab" :class="{ selected: activeView === 'artifacts' }" :aria-selected="activeView === 'artifacts'" @click="activeView = 'artifacts'"><Icon name="file" :size="14" />产物<span v-if="artifactTabCount && !multipleStages" class="tab-count">{{ artifactTabCount }}</span></button>
         <button v-if="canShowBrowser" type="button" role="tab" :class="{ selected: activeView === 'browser' }" :aria-selected="activeView === 'browser'" @click="activeView = 'browser'"><Icon name="globe" :size="14" />浏览器<span v-if="hasAssistBrowser" class="tab-dot" aria-hidden="true"></span></button>
       </div>
     </div>
@@ -606,24 +619,34 @@ async function runScheduleAction(action) {
     </div>
     <template v-else-if="activeView === 'artifacts'">
       <section class="task-artifacts-pane" aria-label="任务产物">
-        <p v-if="loadingArtifacts && !mergedStepOutputs.length" class="detail-note artifacts-state" role="status">正在加载产物…</p>
-        <section v-if="artifacts.count" class="detail-section deliverable-artifacts">
-          <h3>交付产物<span class="plan-count">{{ artifacts.count }}</span></h3>
-          <div class="deliverable-cards">
-            <PreviewCard v-if="task.preview?.url" :preview="task.preview" />
-            <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
-          </div>
-        </section>
-        <section v-if="mergedStepOutputs.length" ref="artifactsStepsEl" class="detail-section step-outputs">
-          <h3>步骤产物<span class="plan-count">{{ mergedStepOutputs.length }}</span></h3>
-          <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :class="{ targeted: highlightedArtifactKey === key }" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="openAnnotations(targets, $event)" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
-        </section>
-        <div v-if="!loadingArtifacts && !artifactTabCount" class="artifacts-empty">
-          <Icon name="file" :size="20" />
-          <p v-if="task.result">暂无步骤产物或交付附件；最终交付正文可在「详情」页查看。</p>
-          <p v-else>该任务暂未产出步骤产物或交付文件。</p>
-          <button v-if="task.result" type="button" class="ghost sm" @click="activeView = 'detail'">查看交付详情</button>
+        <div v-if="multipleStages" class="segmented stage-filter" role="group" aria-label="产物范围">
+          <button type="button" :class="{ selected: !currentOnly }" :aria-pressed="!currentOnly" @click="currentOnly = false">全部阶段</button>
+          <button type="button" :class="{ selected: currentOnly }" :aria-pressed="currentOnly" @click="currentOnly = true">本阶段{{ task.chainSeq ? ' · ' + task.chainSeq : '' }}</button>
         </div>
+        <ConversationArtifacts v-if="multipleStages && !currentOnly" :key="task.id" :employee-id="employeeId" :task="task" :chain-tasks="chainTasks" :api="api" @source="openStageSource" />
+        <template v-else>
+          <button v-if="hasStageReport" type="button" class="link" @click="activeView = 'detail'">
+            {{ task.chainSeq ? '阶段 ' + task.chainSeq + ' · ' : '' }}查看结论报告
+          </button>
+          <p v-if="loadingArtifacts && !mergedStepOutputs.length" class="detail-note artifacts-state" role="status">正在加载产物…</p>
+          <section v-if="artifacts.count" class="detail-section deliverable-artifacts">
+            <h3>交付产物<span class="plan-count">{{ artifacts.count }}</span></h3>
+            <div class="deliverable-cards">
+              <PreviewCard v-if="task.preview?.url" :preview="task.preview" />
+              <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
+            </div>
+          </section>
+          <section v-if="mergedStepOutputs.length" ref="artifactsStepsEl" class="detail-section step-outputs">
+            <h3>步骤产物<span class="plan-count">{{ mergedStepOutputs.length }}</span></h3>
+            <StepOutput v-for="{ key, output, targets } in mergedStepOutputs" :key="key" :class="{ targeted: highlightedArtifactKey === key }" :can-annotate="canAnnotate" :note-count="noteCount(targets)" @annotate="openAnnotations(targets, $event)" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
+          </section>
+          <div v-if="!loadingArtifacts && !artifactTabCount && !hasStageReport" class="artifacts-empty">
+            <Icon name="file" :size="20" />
+            <p v-if="task.result">暂无步骤产物或交付附件；最终交付正文可在「详情」页查看。</p>
+            <p v-else>该任务暂未产出步骤产物或交付文件。</p>
+            <button v-if="task.result" type="button" class="ghost sm" @click="activeView = 'detail'">查看交付详情</button>
+          </div>
+        </template>
       </section>
     </template>
     <template v-else>
@@ -998,6 +1021,7 @@ async function runScheduleAction(action) {
 .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex: none; }
 .tab-count { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
 .task-view-tabs > button.selected .tab-count { background: var(--accent-soft); color: var(--accent-text); }
+.stage-filter { align-self: start; }
 .task-artifacts-pane { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .task-artifacts-pane :deep(.step-output.targeted) { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); transition: border-color .2s, box-shadow .2s; }
 .artifacts-empty { display: grid; justify-items: center; gap: 8px; padding: 36px 16px; border: 1px dashed var(--border); border-radius: var(--r-lg); background: var(--surface-2); color: var(--muted); font-size: 13px; text-align: center; }

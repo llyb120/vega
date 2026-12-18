@@ -346,7 +346,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
         :key="selected.id"
         :task="selected"
         :active-schedule-run="selectedActiveScheduleRun"
-        :chain-tasks="selectedChainTasks" :continuous="continuous && !selected.group && !selected.schedule && !selected.scheduleTemplateId && (!selected.chainId || asConversation(selected))"
+        :chain-tasks="selectedChainTasks" :stage-history="continuous" :continuous="continuous && !selected.group && !selected.schedule && !selected.scheduleTemplateId && (!selected.chainId || asConversation(selected))"
         :employee-id="employeeId"
         :api="api"
         :csrf="csrf"

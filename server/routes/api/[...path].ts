@@ -1,3 +1,4 @@
+import { conversationArtifacts } from "../../core/conversation-artifacts";
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
@@ -1098,6 +1099,13 @@ export default defineEventHandler(async (event) => {
           total: includeSilent ? tasks.length : tasks.filter((task) => !(task.scheduleTemplateId && task.silent === true)).length,
           hits: hits.map(({ task: _task, ...hit }) => hit),
         };
+      }
+      if (path[2] === "tasks" && path[4] === "artifacts" && path.length === 5 && method === "GET") {
+        setHeader(event, "Cache-Control", "no-store");
+        check(user.role === "admin" && profile.ownerId === user.id && profile.useNewScheduler === true, 403, "未开启连续对话");
+        const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]));
+        check(index, 404, "对话不存在");
+        return index;
       }
       // 单条任务详情：O(1) 按 ID 读取完整任务（支持周期定时子任务，含 templateTitle），避免深链/导出退化为全量拉取。
       if (path[2] === "tasks" && path.length === 4 && path[3] !== "search" && method === "GET") {
