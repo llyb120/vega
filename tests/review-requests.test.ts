@@ -70,17 +70,56 @@ test("idle timeout is measured from the last real delta", async t => {
 test("two active sections and their retry share one hard deadline even when reasoning continues", async t => {
   const { attempts, requests, tick } = fixture(t, async (input, _signal, retry, progress) => {
     if (input === "a" && !retry) throw new DOMException("timeout", "TimeoutError");
-    for (let i = 1; i <= 6; i++) setTimeout(() => progress.emit("thinking_delta", "chunk"), i * 20_000);
+    for (let i = 1; i <= 30; i++) setTimeout(() => progress.emit("thinking_delta", "chunk"), i * 20_000);
     return new Promise<string>(() => {});
   });
   const a = assert.rejects(requests.request("a", 1), { name: "TimeoutError" });
   await tick(0);
   await tick(20_000);
   const b = assert.rejects(requests.request("b", 2), { name: "TimeoutError" });
-  for (let i = 0; i < 5; i++) await tick(20_000);
+  for (let i = 0; i < 29; i++) await tick(20_000);
   await Promise.all([a, b]);
   assert.deepEqual(attempts.map(a => [a.outcome, a.elapsedMs]), [
-    ["upstream_timeout", 0], ["total", 120_000], ["total", 100_000],
+    ["upstream_timeout", 0], ["total", 600_000], ["total", 580_000],
+  ]);
+});
+
+test("continuous reasoning can reach its first verdict after two minutes, but speculation stays bounded", async t => {
+  const ask: ReviewRequest = async (_, _signal, _retry, progress) => {
+    progress.select("judge");
+    for (let n = 1; n <= 7; n++) setTimeout(() => progress.emit("thinking_delta", "chunk"), n * 20_000);
+    return new Promise(resolve => setTimeout(() => resolve("done"), 145_000));
+  };
+  const { attempts, requests, tick, parent } = fixture(t, ask);
+  const speculative = new ReviewRequests(parent.signal, ask, [], true);
+  t.after(() => speculative.close());
+  const timeout = assert.rejects(speculative.request("test", 1), /120 秒/);
+  const result = requests.request("test", 1);
+  for (let n = 0; n < 7; n++) await tick(20_000);
+  await timeout;
+  await tick(5000);
+  assert.equal(await result, "done");
+  assert.equal(attempts[0].firstTextMs, 145_000);
+  assert.equal(attempts.length, 1);
+});
+
+test("parallel active primaries leave three minutes for backups without restarting the global clock", async t => {
+  const { attempts, requests, tick } = fixture(t, async (input, _, retry, progress) => {
+    progress.select(retry ? "backup" : "primary", !retry);
+    for (let i = 1; i <= (retry ? 9 : 21); i++) setTimeout(() => progress.emit("thinking_delta", "chunk"), i * 20_000);
+    if (retry && input === "a") return new Promise(resolve => setTimeout(() => resolve("pass"), 170_000));
+    return new Promise<string>(() => {});
+  });
+  const a = requests.request("a", 1);
+  const b = assert.rejects(requests.request("b", 2), /600 秒/);
+  for (let n = 0; n < 29; n++) await tick(20_000);
+  await tick(10000);
+  await tick(10000);
+  assert.equal(await a, "pass");
+  await b;
+  assert.deepEqual(attempts.map(a => [a.model, a.outcome, a.elapsedMs]), [
+    ["primary", "handoff", 420000], ["primary", "handoff", 420000],
+    ["backup", "received", 170000], ["backup", "total", 180000],
   ]);
 });
 
@@ -90,6 +129,19 @@ test("parent cancellation aborts immediately without rotating reviewers", async 
   parent.abort();
   await assert.rejects(result, { name: "AbortError" });
   assert.deepEqual(attempts.map(a => a.outcome), ["cancelled"]);
+});
+
+test("simultaneous stalls switch both sections and the remaining queue to a configured backup", async t => {
+  const { attempts, requests, tick } = fixture(t, async (_, _signal, retry, progress) => {
+    progress.select(retry ? "backup" : "primary", !retry);
+    if (retry) return "ok";
+    return new Promise<string>(() => {});
+  });
+  const sections = Promise.all([requests.request("a", 1), requests.request("b", 2)]);
+  await tick(30000);
+  assert.deepEqual(await sections, ["ok", "ok"]);
+  assert.equal(await requests.request("c", 3), "ok");
+  assert.deepEqual(attempts.map(a => a.model), ["primary", "primary", "backup", "backup", "backup"]);
 });
 
 test("fast provider fallback has separate timings, no reasoning is attributed to the backup", async t => {

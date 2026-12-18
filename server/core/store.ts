@@ -139,6 +139,7 @@ export function isUnreadMessage(m: Partial<Message> | undefined, user: string): 
 export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
 export const TASK_BRIEF_KIND = "task_brief";
 export const REVIEW_MEMORY_KIND = "task-review-memories";
+export const REVIEW_LEDGER_KIND = "task-review-ledger";
 export type DynamicPromptRecord = {
   snapshots: Record<string, Message[]>;
   sections?: import("./prompt").DynamicSections;
@@ -147,7 +148,7 @@ export type DynamicPromptRecord = {
 export type EmptyKind = "silent_thinking" | "zero_output";
 export type MessageDiagnostics = {
   deliveryReview?: import("./review-requests").ReviewAttempt[];
-  asyncPrecheck?: { batches: number; checkedReceipts: number };
+  asyncPrecheck?: { batches: number; checkedReceipts: number; restoredReceipts?: number; invalidatedReceipts?: number };
   modelElapsedMs?: number;
   browserLoad?: import("./browser-capacity").BrowserSample;
   attempts: number;
@@ -1254,6 +1255,7 @@ export class Store {
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
       if (s.asyncCoordinator && !s.phaseRole) await this.remove("task-advisors", s.id);
       if (s.asyncCoordinator && !s.phaseRole) await this.remove(REVIEW_MEMORY_KIND, s.id);
+      if (s.asyncCoordinator && !s.phaseRole) await this.remove(REVIEW_LEDGER_KIND, s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
       await this.files.remove(this.files.dir(s), s.ownerId);
     }
@@ -1273,6 +1275,7 @@ export class Store {
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       if (existing.asyncCoordinator && !existing.phaseRole) await this.remove("task-advisors", key);
       if (existing.asyncCoordinator && !existing.phaseRole) await this.remove(REVIEW_MEMORY_KIND, key);
+      if (existing.asyncCoordinator && !existing.phaseRole) await this.remove(REVIEW_LEDGER_KIND, key);
       await this.deleteDynamicPrompts(key);
       const session = await this.session(key);
       session.turnInProgress = false;

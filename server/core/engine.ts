@@ -2714,7 +2714,8 @@ export class Engine {
           // configured backup the next window without changing the audit scene.
           for (const selection of retry && pool.length > 1 ? pool.slice(1) : pool) {
             signal.throwIfAborted();
-            progress.select(selection);
+            progress.select(selection, selection === pool[0] && pool.length > 1);
+            signal.throwIfAborted();
             try {
               const target = await this.catalog.resolve(latest, selection);
               signal.throwIfAborted();
@@ -2739,6 +2740,7 @@ export class Engine {
           throw failure || Error("未配置可用的交付审计模型");
         };
         const early = new EarlyReview(this.store, session, control.signal, ask, redact);
+        await early.restore();
         tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, early);
       }
       // First definitions and system are committed together before provider I/O.
@@ -4389,7 +4391,7 @@ export class Engine {
       emit("error", safe);
       throw error;
     } finally {
-      tools?.deliveryReview?.early?.close();
+      await tools?.deliveryReview?.early?.close();
       control.signal.removeEventListener("abort", abortCoordinator);
       await coordinator?.close();
       const isCooperativeYield = !!suspension && !error && !control.signal.aborted;
