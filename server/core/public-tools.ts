@@ -142,13 +142,13 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   const out: Tool[] = [];
   const task = ctx.kind === "task";
   out.push(tool("employee_status",
-    "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数；默认过滤已结束的周期定时子任务，保留定时模板及其 scheduleStats 和进行中子任务）、最近运行、相关记忆和待确认记忆、可用场景。传 templateId 可列出指定定时模板的历史执行子任务。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
+    "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数；默认过滤已结束的周期定时子任务，保留定时模板及其 scheduleStats 和进行中子任务）、最近运行、记忆计数、可用场景。传 templateId 可列出指定定时模板的历史执行子任务。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
     { taskId: str("只看这条任务的完整记录（任务 ID）；省略返回总览", { minLength: 1 }),
       templateId: str("只列该定时任务模板的历史执行子任务（传入模板的 taskId）", { minLength: 1 }),
       includeSilent: { type: "boolean", description: "仅传 templateId 时有效：true 包含静默无异常的巡检子任务，默认 false 只列有交付/失败/进行中的执行" },
       dedupeKey: str("只列这个 dedupeKey 的任务", { minLength: 1, maxLength: 200 }),
       status: str("任务过滤：all（默认）全部、active 未收尾、ended 已收尾（完成、失败、停止、取消、封存）", { enum: ["all", "active", "ended"] }),
-      memoryQuery: str("只影响返回的相关记忆：按这个关键词挑最相关的 30 条；省略为不按关键词", { maxLength: 2000 }) }));
+      memoryQuery: str("私聊中可选。按关键词返回至多 4 条活跃记忆，省略不返回记忆内容", { maxLength: 2000 }) }));
   if (ctx.kind === "chat" || (task && !ctx.computer)) {
     out.push(tool("employee_task_inspect",
       "只读查看指定任务的完整交付正文、验证证据、步骤产物、任务共享账本（task_brief）、阶段专家结论（code_agent/browser_agent/ui_polish_agent）与执行会话记录；若传入定时模板 ID，自动展示定时规则、执行统计、近期子任务索引与最近一次交付正文（也可传入具体子任务 ID 查单次执行的隔离记录）。用户追问前序任务的结果、原因、细节、改动文件、报错原文或要求基于已有产物做总结/提炼/改写/对比时，先调用本工具只读查证并直接回答，不要新建任务；只有确认原任务未覆盖或需要新操作/新现场数据时，才调用 employee_task_create。",
@@ -369,23 +369,23 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   }
   {
     out.push(tool("memory_search",
-      "检索当前热心市民的长期记忆（按相关度，默认最多 12 条）。写入或改动前先检索；status 过滤：all（默认）、active、draft、conflict、archived、pending（= draft + conflict）。",
+      "按主题查询历史线索，最多 12 条。默认 active，只在管理时明确选 all、draft、conflict、archived 或 pending（草稿和冲突）。核实场景、范围与新旧，不据此推翻本轮要求。",
       { query: str("检索词；省略按相关度列出", { maxLength: 2000 }),
         status: str("", { enum: ["all", "active", "draft", "conflict", "archived", "pending"] }),
         memoryScene: str("适用场景过滤", { enum: ["chat", "coding", "computer", "any"] }) }));
     out.push(tool("memory_propose",
-      `写入一条跨任务仍成立的稳定事实：claim 1–${MEMORY_CLAIM_MAX} 字符（含英文与路径计数，建议精炼；具体文件路径、分支/提交号与案例细节放 evidence 或 scope），一条一事；同向近义自动合并，矛盾的进入 conflict，person_org 人事类先进 draft 待用户确认，其余直接生效；带 memoryId 时改写该条。声称“已记住”前必须调用成功；临时进度、验证码、一次性链接和凭据不进记忆。确认、合并、归档、钉选或删除用 memory_manage。`,
+      `写入一条跨任务仍成立的稳定事实：claim 1–${MEMORY_CLAIM_MAX} 字符（含英文与路径计数，建议精炼；具体文件路径、分支/提交号与案例细节放 evidence 或 scope），一条一事；同场景同范围下重复内容去重。模型记录默认仅供检索，用户确认或独立核实后才按相关性提示。带 memoryId 仅能修改未确认记录。依据返回状态说明适用方式；临时进度、验证码、一次性链接和凭据不进记忆。确认、合并、归档、钉选或删除用 memory_manage。`,
       { claim: str(`稳定主张，1–${MEMORY_CLAIM_MAX} 字符（按字符含英文/路径计数；具体路径、分支/提交号等细节放 evidence/scope）`, { minLength: 1, maxLength: MEMORY_CLAIM_MAX }),
-        memoryKind: str("preference 偏好、convention 约定、procedure 流程、environment 环境、person_org 人事、correction 纠错；省略时按主张内容自动推断（改写已有条目时也会重新推断）", { enum: ["preference", "convention", "procedure", "environment", "person_org", "correction"] }),
+        memoryKind: str("preference 偏好、convention 约定、procedure 流程、environment 环境、person_org 人事、correction 纠错；省略时按主张内容自动推断（改写时保留原类型）", { enum: ["preference", "convention", "procedure", "environment", "person_org", "correction"] }),
         scope: str("作用域：global、项目路径或站点 host；省略时任务中为工作目录，否则 global", { maxLength: 500 }),
-        memoryScene: str("适用场景；省略时任务中按当前场景，否则 chat", { enum: ["chat", "coding", "computer", "any"] }),
+        memoryScene: str("适用场景。默认沿用原场景，新建时任务按当前场景，私聊原话记住用 any，其余私聊用 chat", { enum: ["chat", "coding", "computer", "any"] }),
         evidence: str("简短核实依据", { maxLength: 500 }),
         tags: { type: "array", maxItems: 8, items: str("标签，不超过 40 字", { maxLength: 40 }), description: "可选自由标签（项目、技术栈、站点等），也参与检索；也可直接写在 claim 里如 #vue，两条路径等价" },
         memoryId: str("要改写的记忆 ID；省略为新写入", { minLength: 1 }),
-        pinned: { type: "boolean", description: "true 钉选：在适用场景和作用域内每轮都注入、不看相关度（与偏好、纠错类同属常驻记忆，共最多 8 条，钉选优先），也不会被自动归档；false 取消钉选；省略不改" } },
+        pinned: { type: "boolean", description: "钉选由用户在记忆面板设置，模型写入时无效" } },
       ["claim"]));
     out.push(tool("memory_manage",
-      "改变已有记忆的状态，request.command 选一种：confirm 把草稿或冲突确认为生效（可同时改写 claim，与它冲突的其它条归档）；merge 合并 memoryIds（≥2 条，保留 keepId 或最有用的一条，其余归档）；keep 设为生效并钉选（冲突时保留双方）；archive 归档；restore 恢复为生效；feedback 记录使用反馈 signal（signal=correction 时另建一条纠错记忆，claim 写纠正后的主张，省略为“不再沿用原主张”）；pin / unpin 钉选或取消；forget 删除这一条。写入新内容用 memory_propose。",
+      "仅可管理未确认记忆。确认、钉选、恢复由归属用户在面板操作。request.command 说明：confirm 把草稿或冲突确认为生效（可同时改写 claim，与它冲突的其它条归档）；merge 合并 memoryIds（≥2 条，保留 keepId 或最有用的一条，其余归档）；keep 设为生效并钉选（冲突时保留双方）；archive 归档；restore 恢复为生效；feedback 记录使用反馈 signal（signal=correction 时另建一条纠错记忆，claim 写纠正后的主张，省略为“不再沿用原主张”）；pin / unpin 钉选或取消；forget 删除这一条。写入新内容用 memory_propose。",
       { request: request([
         obj({ command: one("confirm"), memoryId, claim: str(`确认时改写的主张，1–${MEMORY_CLAIM_MAX} 字符`, { minLength: 1, maxLength: MEMORY_CLAIM_MAX }) }, ["command", "memoryId"]),
         obj({ command: one("merge"), memoryIds: { type: "array", minItems: 2, maxItems: 20, items: str("", { minLength: 1 }), description: "要合并的记忆 ID" }, keepId: str("保留的主 ID", { minLength: 1 }) }, ["command", "memoryIds"]),

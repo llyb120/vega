@@ -131,6 +131,7 @@ test("Option B lifecycle: fresh workSession per run, shared workspace, O(1) hand
       const s = await box.store.session(session);
       const childId = s.taskId!;
       box.taskIds.push(childId);
+      await box.employee.execute(childId, { action: "memory_resolve", resolveAction: "feedback", signal: "helpful", id: "mem-patrol" });
       // Deliver on runs 1, 3, 4; stay silent on run 2
       if (runNum !== 2) {
         await box.employee.execute(childId, {
@@ -208,6 +209,7 @@ test("Option B lifecycle: fresh workSession per run, shared workspace, O(1) hand
     const mem = (state.memories as any[]).find((m) => m.id === "mem-patrol");
     assert.ok(mem);
     assert.deepEqual(mem.stats?.corroboratedTaskIds || [], [tplId]);
+    assert.equal(mem.stats.recalledCount, 1);
     assert.notEqual(mem.provenance?.verifiedBy, "corroborated");
 
     // 6. Store pagination & top-level list exclusion
