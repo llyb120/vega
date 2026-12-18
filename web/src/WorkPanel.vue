@@ -47,7 +47,7 @@ const props = defineProps({ continuous: Boolean,
 });
 const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted", "select"]);
 const panelEl = ref(null);
-const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), fetchedSelected = ref(null), loadingSelected = ref(false), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
+const answers = ref({}), busy = ref(""), filter = ref("all"), scopeFilter = ref("all"), selectedId = ref(""), fetchedSelected = ref(null), loadingSelected = ref(false), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
 let fetchSelectedSeq = 0;
 const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
 const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
@@ -66,10 +66,25 @@ const visibleTasks = computed(() =>
     : filter.value === "ended" ? selectedHistory.value
     : [...openTasks.value, ...selectedHistory.value],
 );
-const grouped = computed(() => {
+const hasGroupTasks = computed(() => fullAllTasks.value.some((t) => Boolean(t.group?.name)));
+const rawGrouped = computed(() => {
   const hasSchedule = visibleTasks.value.some((t) => isScheduleTemplate(t) || isScheduleRun(t));
   if (!hasSchedule) return groupTasksByChain(visibleTasks.value, fullAllTasks.value);
   return buildScheduleAwareGroups(visibleTasks.value, fullAllTasks.value, { keepAttentionChildSingle: true });
+});
+const hasChainGroups = computed(() => rawGrouped.value.some((g) => g.kind === "chain"));
+const grouped = computed(() => {
+  if (scopeFilter.value === "group") {
+    return rawGrouped.value.filter((g) => {
+      if (g.kind === "single") return Boolean(g.task?.group?.name);
+      if (g.kind === "schedule") return Boolean(g.template?.group?.name);
+      return Boolean(g.headTask?.group?.name || g.nodes?.some((n) => n.task?.group?.name));
+    });
+  }
+  if (scopeFilter.value === "chain") {
+    return rawGrouped.value.filter((g) => g.kind === "chain");
+  }
+  return rawGrouped.value;
 });
 const selected = computed(() => {
   if (!selectedId.value) return null;
@@ -116,8 +131,22 @@ const edgeText = (node) => {
 };
 const note = (task) => task.status === "waiting" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
 function taskMeta(task) {
-  const where = task.execution?.localAgent ? task.execution.clientName || "客户端" : "服务端";
-  return task.group?.name ? `群聊「${task.group.name}」 · ${where}` : where;
+  const local = task?.execution?.localAgent ? (task.execution.clientName || "本机") : "";
+  if (task?.group?.name) return local ? `群聊「${task.group.name}」· ${local}` : `群聊「${task.group.name}」`;
+  return local;
+}
+function taskSignals(task) {
+  if (!task) return [];
+  const tags = [];
+  if (task.preview?.url) tags.push({ icon: "globe", text: "预览" });
+  const files = task.deliverableFiles?.length || 0;
+  if (files > 0) tags.push({ icon: "file", text: `${files} 文件` });
+  else if (!task.preview?.url && (task.stepOutputs?.length || 0) > 0) tags.push({ icon: "layers", text: `${task.stepOutputs.length} 产物` });
+  if (isScheduleRun(task)) tags.push({ icon: "repeat", text: `定时 #${task.runSeq || "?"}` });
+  return tags;
+}
+function taskTime(task) {
+  return shortTime(task?.finishedAt || task?.updatedAt || task?.scheduleFiredAt || task?.createdAt);
 }
 const details = liveRead(fetchSelectedTask);
 function refreshSelectedTask(taskId) {
@@ -325,7 +354,7 @@ watch(() => props.artifactFocus, (next) => {
     void refreshSelectedTask(next.taskId);
   }
 }, { immediate: true });
-watch(() => props.employeeId, () => { exitDetail(); filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
+watch(() => props.employeeId, () => { exitDetail(); filter.value = "all"; scopeFilter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
@@ -374,12 +403,18 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
       />
     </div>
     <div v-else class="panel-scroll">
-      <div v-if="fullAllTasks.length" class="work-filters" role="tablist" aria-label="任务筛选">
-        <button type="button" role="tab" :aria-selected="filter === 'all'" @click="filter = 'all'">全部<span>{{ fullAllTasks.length }}</span></button>
-        <button type="button" role="tab" :aria-selected="filter === 'active'" @click="filter = 'active'">进行中<span>{{ running.length }}</span></button>
-        <button type="button" role="tab" :aria-selected="filter === 'attention'" @click="filter = 'attention'">待我处理<span>{{ attention.length }}</span></button>
-        <button type="button" role="tab" :aria-selected="filter === 'waiting'" @click="filter = 'waiting'">等待中<span>{{ waiting.length }}</span></button>
-        <button type="button" role="tab" :aria-selected="filter === 'ended'" @click="filter = 'ended'">已结束<span>{{ history.length }}</span></button>
+      <div v-if="fullAllTasks.length" class="work-toolbar">
+        <div class="work-filters" role="tablist" aria-label="任务筛选">
+          <button type="button" role="tab" :aria-selected="filter === 'all'" @click="filter = 'all'">全部<span>{{ fullAllTasks.length }}</span></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !running.length }" :aria-selected="filter === 'active'" @click="filter = 'active'">进行中<span>{{ running.length }}</span></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !attention.length, 'has-warn': attention.length > 0 }" :aria-selected="filter === 'attention'" @click="filter = 'attention'">待我处理<span>{{ attention.length }}</span></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !waiting.length }" :aria-selected="filter === 'waiting'" @click="filter = 'waiting'">等待中<span>{{ waiting.length }}</span></button>
+          <button type="button" role="tab" :class="{ 'is-zero': !history.length }" :aria-selected="filter === 'ended'" @click="filter = 'ended'">已结束<span>{{ history.length }}</span></button>
+        </div>
+        <div v-if="hasChainGroups || hasGroupTasks" class="work-scope-chips" aria-label="类型筛选">
+          <button v-if="hasChainGroups" type="button" class="scope-chip" :class="{ active: scopeFilter === 'chain' }" @click="scopeFilter = scopeFilter === 'chain' ? 'all' : 'chain'">仅任务链</button>
+          <button v-if="hasGroupTasks" type="button" class="scope-chip" :class="{ active: scopeFilter === 'group' }" @click="scopeFilter = scopeFilter === 'group' ? 'all' : 'group'">仅群聊</button>
+        </div>
       </div>
       <p v-if="!grouped.length" class="panel-empty"><Icon v-if="filter === 'all'" name="check" :size="16" />{{ emptyText }}</p>
       <div v-else class="task-grid">
@@ -418,12 +453,15 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
           <button v-else-if="group.kind === 'single'" type="button" class="task-row" :class="[taskTone(group.task.status), { ended: isEnded(group.task.status) }]" :data-task-id="group.task.id" :title="group.task.text" @click="selectTask(group.task.id)">
             <span class="task-row-head">
               <span class="task-state"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}</span>
-              <time>{{ shortTime(group.task.createdAt) }}</time>
+              <time>{{ taskTime(group.task) }}</time>
             </span>
             <strong>{{ taskDisplayTitle(group.task) }}</strong>
             <span v-if="note(group.task)" class="task-row-note">{{ note(group.task) }}</span>
-            <span class="task-row-foot">
-              <span class="task-row-meta">{{ taskMeta(group.task) }}</span>
+            <span v-if="taskMeta(group.task) || taskSignals(group.task).length || (!isEnded(group.task.status) && planProgress(group.task.plan))" class="task-row-foot">
+              <span v-if="taskMeta(group.task)" class="task-row-meta">{{ taskMeta(group.task) }}</span>
+              <span v-if="taskSignals(group.task).length" class="task-signals">
+                <span v-for="(sig, si) in taskSignals(group.task)" :key="si" class="signal-chip"><Icon :name="sig.icon" :size="11" />{{ sig.text }}</span>
+              </span>
               <span v-if="!isEnded(group.task.status) && planProgress(group.task.plan)" class="task-step-count">{{ planProgress(group.task.plan).done }}/{{ planProgress(group.task.plan).total }}</span>
             </span>
             <span v-if="!isEnded(group.task.status) && planProgress(group.task.plan)" class="mini-progress" :title="`计划 ${planProgress(group.task.plan).done}/${planProgress(group.task.plan).total}`"><span :style="{ width: planProgress(group.task.plan).percent + '%' }"></span></span>
@@ -447,15 +485,20 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               <Icon name="right" :size="12" />
             </button>
           </div>
-          <div v-else class="group-chain-card" :class="{ attention: group.hasAttention }">
-            <button type="button" class="group-chain-head" :aria-expanded="isExpanded(group)" @click="toggleChain(group.chainId, isExpanded(group))">
-              <span class="chain-head-title">
-                <span :class="['state-dot', taskTone(group.headTask.status)]" aria-hidden="true"></span>
-                <strong>{{ taskDisplayTitle(group.headTask) }}</strong>
+          <div v-else class="group-chain-card" :class="[taskTone(group.headTask.status), { attention: group.hasAttention, expanded: isExpanded(group), ended: isEnded(group.headTask.status) && !group.hasActive && !group.hasAttention }]">
+            <button type="button" class="group-chain-head" :aria-expanded="isExpanded(group)" :title="group.headTask.text" @click="toggleChain(group.chainId, isExpanded(group))">
+              <span class="task-row-head">
+                <span class="task-state"><i :class="['state-dot', taskTone(group.headTask.status)]" aria-hidden="true"></i>{{ taskLabel(group.headTask.status) }}</span>
+                <time>{{ taskTime(group.headTask) }}</time>
               </span>
-              <span class="chain-head-meta">
-                <span class="chain-pill-tag"><template v-if="asConversation(group)">对话 · {{ group.count }} 条记录</template><template v-else>任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></template></span>
-                <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="13" />
+              <strong class="chain-card-title">{{ taskDisplayTitle(group.headTask) }}</strong>
+              <span v-if="!isExpanded(group) && note(group.headTask)" class="task-row-note">{{ note(group.headTask) }}</span>
+              <span class="task-row-foot">
+                <span v-if="taskMeta(group.headTask)" class="task-row-meta">{{ taskMeta(group.headTask) }}</span>
+                <span class="chain-head-meta">
+                  <span class="chain-pill-tag"><template v-if="asConversation(group)">对话 · {{ group.count }} 条</template><template v-else>任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></template></span>
+                  <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="13" />
+                </span>
               </span>
             </button>
             <div v-if="isExpanded(group)" class="group-chain-nodes">
@@ -475,7 +518,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
           </div>
         </template>
       </div>
-      <p v-if="(filter === 'all' || filter === 'ended') && endedHidden" class="panel-empty">更早结束的 {{ endedHidden }} 个任务未显示。<button type="button" class="link" @click="emit('all', 'history')">查看全部</button></p>
+      <div v-if="(filter === 'all' || filter === 'ended') && endedHidden" class="panel-more-bar"><span>更早结束的 {{ endedHidden }} 个任务未显示</span><button type="button" class="link" @click="emit('all', 'history')">查看全部</button></div>
     </div>
     <TaskSearchModal
       :open="searchOpen"
@@ -498,11 +541,19 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .shortcut-kbd { padding: 1px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font-size: 10px; line-height: 1.2; }
 .panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; scrollbar-width: thin; }
 .panel-scroll.detail { display: flex; flex-direction: column; padding: 0; }
-.work-filters { display: flex; align-items: center; gap: 2px; margin: 0 0 8px; padding: 3px; border-radius: var(--r-md); background: var(--surface-2); overflow-x: auto; scrollbar-width: none; }
-.work-filters button { flex: 1 0 auto; min-width: 0; justify-content: center; gap: 3px; min-height: 26px; padding: 0 5px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.work-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.work-filters { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 3px; border-radius: var(--r-md); background: var(--surface-2); overflow-x: auto; scrollbar-width: none; }
+.work-filters button { flex: 0 0 auto; justify-content: center; gap: 4px; min-height: 26px; padding: 0 9px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--text-2); font-size: 12px; font-weight: 500; white-space: nowrap; transition: background .12s, color .12s, opacity .12s; }
+.work-filters button.is-zero:not([aria-selected="true"]) { opacity: .52; }
+.work-filters button.is-zero:not([aria-selected="true"]):hover { opacity: .88; }
+.work-filters button.has-warn:not([aria-selected="true"]) { color: var(--warn); }
 .work-filters button span { font-size: 11px; opacity: .75; font-variant-numeric: tabular-nums; }
 .work-filters button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
-.task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; }
+.work-scope-chips { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.scope-chip { min-height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 500; white-space: nowrap; transition: border-color .12s, color .12s, background .12s; }
+.scope-chip:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); }
+.scope-chip.active { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: var(--accent-soft); color: var(--accent-text); }
+.task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(232px, 100%), 1fr)); grid-auto-flow: dense; gap: 10px; align-items: stretch; }
 .attention-card { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 11px; border: 1px solid var(--warn-border, var(--border)); border-left: 3px solid var(--warn); border-radius: var(--r-lg, 10px); background: color-mix(in srgb, var(--warn) 4%, var(--surface)); }
 .attention-card time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .task-title { display: -webkit-box; height: auto; min-height: 0; padding: 0; overflow: hidden; border: 0; background: transparent; color: var(--text); font-weight: 600; line-height: 1.45; text-align: left; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
@@ -519,7 +570,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .answer { display: grid; gap: 6px; }
 .answer textarea { width: 100%; font-size: 12px; }
 .answer button { justify-self: end; }
-.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s; }
+.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: 100%; min-width: 0; padding: 11px 12px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s, transform .14s; }
 .task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--card-surface-hover, var(--surface)); box-shadow: var(--sh-sm); }
 .task-row.info { border-left: 3px solid var(--accent); }
 .task-row.danger { border-left: 3px solid var(--danger); }
@@ -543,12 +594,14 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .task-row.danger .task-state { color: var(--danger); }
 .task-row.danger .state-dot { background: var(--danger); }
 .task-row time, .task-row-meta { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.task-row strong { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 12.5px; font-weight: 500; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.task-row.ended strong { color: var(--text-2); }
-.task-row-note { display: -webkit-box; overflow: hidden; color: var(--muted); font-size: 11.5px; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.task-row.ended .task-row-note { -webkit-line-clamp: 1; opacity: .88; }
-.task-row-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; padding-top: 2px; }
+.task-row strong { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 13px; font-weight: 550; line-height: 1.42; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.task-row.ended strong { color: var(--text); }
+.task-row-note { display: -webkit-box; overflow: hidden; color: var(--muted); font-size: 11.5px; line-height: 1.48; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.task-row.ended .task-row-note { -webkit-line-clamp: 2; opacity: .88; }
+.task-row-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; padding-top: 3px; min-height: 20px; }
 .task-row-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-signals { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-left: auto; }
+.signal-chip { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; min-height: 18px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 10.5px; font-weight: 500; white-space: nowrap; }
 .task-step-count { flex: none; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
 .mini-progress { display: block; height: 2px; overflow: hidden; border-radius: 2px; background: var(--surface-3); }
 .mini-progress span { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
@@ -567,14 +620,24 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .panel-schedule-active { display: flex; align-items: center; gap: 5px; width: 100%; height: auto; min-height: 28px; padding: 4px 10px; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: var(--surface-2); color: var(--text-2); font-size: 11px; font-weight: 500; text-align: left; }
 .panel-schedule-active:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
 .panel-schedule-active > .icon-svg { margin-left: auto; flex: none; color: var(--faint); }
-.group-chain-card { grid-column: 1 / -1; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); overflow: hidden; }
-.group-chain-card.attention { border-color: var(--warn-border, var(--border)); }
-.group-chain-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: auto; padding: 8px 10px; border: 0; border-radius: 0; background: var(--surface-2); text-align: left; white-space: normal; }
-.group-chain-head:hover:not(:disabled) { background: var(--surface-3); }
-.chain-head-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
-.chain-head-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--text); }
-.chain-head-meta { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--muted); }
-.chain-pill-tag { padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; }
+.group-chain-card { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); overflow: hidden; box-shadow: 0 2px 0 -1px var(--bg), 0 3px 0 -1px var(--border); transition: border-color .14s, box-shadow .14s; }
+.group-chain-card:hover { border-color: var(--accent); box-shadow: var(--sh-sm); }
+.group-chain-card.info { border-left: 3px solid var(--accent); }
+.group-chain-card.danger { border-left: 3px solid var(--danger); }
+.group-chain-card.ended { background: color-mix(in srgb, var(--surface) 76%, var(--bg)); }
+.group-chain-card.ended:hover { background: var(--surface); }
+.group-chain-card.expanded { grid-column: 1 / -1; background: var(--surface); box-shadow: var(--sh-sm); }
+.group-chain-card.attention { border-color: var(--warn-border, var(--border)); border-left: 3px solid var(--warn); }
+.group-chain-head { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: 100%; min-width: 0; padding: 11px 12px; border: 0; border-radius: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.group-chain-card.expanded .group-chain-head { background: var(--surface-2); padding: 10px 12px; }
+.group-chain-head:hover:not(:disabled) { background: transparent; }
+.group-chain-card.expanded .group-chain-head:hover:not(:disabled) { background: var(--surface-3); }
+.group-chain-head time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chain-card-title { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 13px; font-weight: 550; line-height: 1.42; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.chain-head-meta { display: inline-flex; align-items: center; gap: 4px; flex: none; margin-left: auto; color: var(--muted); }
+.chain-pill-tag { padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; white-space: nowrap; }
+.panel-more-bar { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 12px; padding: 8px 12px; border: 1px dashed var(--border); border-radius: var(--r-md); color: var(--muted); font-size: 12px; }
+.panel-more-bar .link { font-size: 12px; }
 .group-chain-nodes { padding: 4px 6px 6px; border-top: 1px solid var(--border); }
 .chain-node-row { display: flex; align-items: stretch; }
 .chain-node-row.cancelled .chain-node-item { opacity: .66; }
