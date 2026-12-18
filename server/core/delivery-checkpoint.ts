@@ -37,7 +37,7 @@ function replayable(m: Readonly<Message>) {
 
 export async function checkpointFor(store: Store, target: Session, task: Task, parent: Task) {
   const through = parent.deliveredThroughSeq;
-  if (!through || !privateExecution(target) || target.taskId !== task.id ||
+  if (!parent.continuousDelivery || !through || !privateExecution(target) || target.taskId !== task.id ||
       !parent.workSession || !delivered(parent, task)) return;
   const source = await store.session(parent.workSession).catch(() => undefined);
   if (!source || source.turnInProgress || source.taskId !== parent.id || source.id === target.id ||
@@ -56,11 +56,11 @@ export async function checkpointRows(store: Store, target: Session, history: Del
     store.sessionsByIds(history.map(h => h.session)),
   ]);
   let child = tasks.get(target.taskId);
-  if (!child || child.employee !== target.employeeId || child.task.workSession !== target.id) return [];
+  if (!child?.task.continuousDelivery || child.employee !== target.employeeId || child.task.workSession !== target.id) return [];
   let upper = Infinity;
   for (let i = history.length - 1; i >= 0; --i) {
     const h = history[i], parent = tasks.get(h.task), source = sessions.get(h.session);
-    if (!parent || parent.employee !== target.employeeId || !delivered(parent.task, child.task) ||
+    if (!parent?.task.continuousDelivery || parent.employee !== target.employeeId || !delivered(parent.task, child.task) ||
         parent.task.workSession !== h.session || parent.task.deliveredThroughSeq !== h.through ||
         !source || !sameScope(source, target) ||
         source.taskId !== h.task || h.through >= upper) return [];
@@ -96,7 +96,7 @@ export function conversationIndex(tasks: Task[]) {
   const next = uniqueChildren(tasks);
   return tasks.filter(task => {
     const child = next.get(task.id);
-    return !child || !task.deliveredThroughSeq || !child.deliveredThroughSeq ||
+    return !task.continuousDelivery || !child?.continuousDelivery || !task.deliveredThroughSeq || !child.deliveredThroughSeq ||
       child.status !== "done" || !delivered(task, child) || task.deliveryQuality === "partial" ||
       task.artifactReviews?.some(r => r.notes.length);
   });
@@ -105,7 +105,7 @@ export function conversationIndex(tasks: Task[]) {
 // The conversation UI can stay open on the first delivery. Follow only an
 // unambiguous line; an explicit reference, retry or fork always wins.
 export function conversationTip(anchor: Task, tasks: Task[]) {
-  if (!anchor.chainId || anchor.group || anchor.schedule || anchor.scheduleTemplateId) return anchor;
+  if (!anchor.continuousDelivery || !anchor.chainId || anchor.group || anchor.schedule || anchor.scheduleTemplateId) return anchor;
   const next = uniqueChildren(tasks);
   let tip = anchor;
   const visited = new Set<string>();
@@ -113,7 +113,7 @@ export function conversationTip(anchor: Task, tasks: Task[]) {
     if (visited.has(tip.id)) return anchor;
     visited.add(tip.id);
     const child = next.get(tip.id);
-    if (!child || !delivered(tip, child) || child.schedule || child.scheduleTemplateId || child.status === "sealed") break;
+    if (!child?.continuousDelivery || !delivered(tip, child) || child.schedule || child.scheduleTemplateId || child.status === "sealed") break;
     tip = child;
   }
   return tip;
@@ -130,7 +130,7 @@ export function conversationHint(rows: readonly Message[], tasks: Task[], latest
     const id = row.tasks?.[0]?.id || row.topicTaskId;
     if (!id) continue;
     const task = tasks.find(t => t.id === id);
-    if (!task || task.group || task.schedule || task.scheduleTemplateId || task.silent) break;
+    if (!task?.continuousDelivery || task.group || task.schedule || task.scheduleTemplateId || task.silent) break;
     const tip = conversationTip(task, tasks);
     if (tip.status === "done" && tasks.some(t => t.parentId === tip.id)) break;
     const action = tip.status === "done"

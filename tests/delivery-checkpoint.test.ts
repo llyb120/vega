@@ -1,4 +1,5 @@
-import { checkpointFor, conversationIndex, conversationTip } from "../server/core/delivery-checkpoint";
+import { conversationArtifacts } from "../server/core/conversation-artifacts";
+import { checkpointFor, conversationHint, conversationIndex, conversationTip } from "../server/core/delivery-checkpoint";
 import { DeliveryReview } from "../server/core/delivery-review";
 import { Redactor } from "../server/core/util";
 import { groupTasksByChain } from "../shared/task-chain";
@@ -216,4 +217,40 @@ test("DM follows a unique conversation, respects explicit references and preserv
   assert.match((await ask({ taskRefs: [{ id: first.id, title: first.text }] })).split("[本次 # 显式引用任务] ").at(-1)!.slice(0, 100), new RegExp(first.id));
   await toggle(false);
   assert.match((await ask({ topicTaskId: first.id })).split("[本次话题关联任务] ").at(-1)!.slice(0, 100), new RegExp(first.id));
+});
+
+test("switching a live BOT never promotes historical tasks or hides the original task chain", async t => {
+  const { employee, store, run, toggle, calls, audits } = await fixture(t);
+  await toggle(false);
+  const old = await run("核对旧版项目");
+  const before = await store.messages(old.workSession!);
+  await toggle(true);
+  const first = await run("补充迁移建议", old.id);
+  const second = await run("继续修改建议", first.id);
+  const legacy = (await employee.findTask(old.id))!;
+  assert.equal(legacy.continuousDelivery, undefined);
+  assert.equal(legacy.deliveredThroughSeq, undefined);
+  assert.equal((await store.session(legacy.workSession!)).asyncCoordinator, undefined);
+  assert.deepEqual(await store.messages(old.workSession!), before);
+  assert.equal(first.continuousDelivery, true);
+  assert.equal((await store.session(first.workSession!)).checkpointSeq, undefined);
+  assert.equal((await store.session(second.workSession!)).checkpointSeq, first.deliveredThroughSeq);
+  assert.equal(await conversationArtifacts(store, employee.employeeId, legacy.id), undefined);
+  const stages = (await conversationArtifacts(store, employee.employeeId, second.id))!;
+  assert.deepEqual(stages.stages.map(s => s.id), [first.id, second.id]);
+  assert.ok(stages.incomplete);
+  const tasks = [legacy, first, second];
+  assert.equal(conversationTip(legacy, tasks).id, legacy.id);
+  assert.equal(conversationHint([{ role: "assistant", seq: 1, topicTaskId: legacy.id }], tasks,
+    { role: "user", seq: 2, text: "继续" }), "");
+  assert.equal(conversationGroups(groupTasksByChain(tasks, tasks)).size, 0);
+  await toggle(false);
+  const next = await run("关闭后继续检查", second.id);
+  const session = await store.session(next.workSession!);
+  assert.ok(!next.continuousDelivery && !session.asyncCoordinator && !session.checkpointSeq);
+  assert.equal(conversationTip(second, [...tasks, next]).id, second.id);
+  assert.equal(audits.length, 2);
+  const request = (id: string) => calls.find(c => c.id === id)!;
+  assert.equal(request(next.workSession!).defs, request(old.workSession!).defs);
+  assert.equal(request(next.workSession!).system, request(old.workSession!).system);
 });

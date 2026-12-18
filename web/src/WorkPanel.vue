@@ -107,6 +107,8 @@ function toggleChain(chainId, current) {
 }
 const conversations = computed(() => props.continuous ? conversationGroups(grouped.value) : new Set());
 const asConversation = group => conversations.value.has(group.chainId);
+const selectedContinuous = computed(() => props.continuous && selected.value?.continuousDelivery === true &&
+  !selected.value.group && !selected.value.schedule && !selected.value.scheduleTemplateId);
 const edgeText = (node) => {
   const label = chainEdgeLabel(node.edgeKind);
   if (!label) return "";
@@ -346,7 +348,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
         :key="selected.id"
         :task="selected"
         :active-schedule-run="selectedActiveScheduleRun"
-        :chain-tasks="selectedChainTasks" :stage-history="continuous" :continuous="continuous && !selected.group && !selected.schedule && !selected.scheduleTemplateId && (!selected.chainId || asConversation(selected))"
+        :chain-tasks="selectedChainTasks" :stage-history="selectedContinuous" :continuous="selectedContinuous && (!selected.chainId || asConversation(selected))"
         :employee-id="employeeId"
         :api="api"
         :csrf="csrf"

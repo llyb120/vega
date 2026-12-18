@@ -2306,7 +2306,7 @@ function quoteTaskInChat({ task, intent, annotated }) {
   const id = selectedEmployee.value;
   if (!id || !task?.id) return;
   prepareEmployee(id);
-  if (annotated || continuousChat.value) {
+  if (annotated || (continuousChat.value && task.continuousDelivery === true)) {
     // The task topic has its own draft. Display the main composer receiving this reference.
     onWorkPanelSelectTask("");
     workRailOpen.value = false;

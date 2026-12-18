@@ -7,7 +7,7 @@ async function setup(t: TestContext) {
   const store = await Store.open(":memory:");
   t.after(() => store.close());
   const add = async (id: string, n: number, fields: Record<string, unknown> = {}, bot = "bot") => {
-    const data = { id, text: id, chainId: "line", chainSeq: n, status: "done", owner: { token: "owner" },
+    const data = { id, text: id, continuousDelivery: true, chainId: "line", chainSeq: n, status: "done", owner: { token: "owner" },
       result: "private body " + id, createdAt: n, ...fields };
     await store.putEmployeeTask(bot, id, false, n, JSON.stringify(data));
   };

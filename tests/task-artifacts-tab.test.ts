@@ -161,9 +161,11 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
         // 1. TaskDetail tab bar (详情 | 产物 4 | 浏览器) + switching to 产物 tab
         const tabsHost = document.querySelector('#tabs-host');
         createVaporApp(TaskDetail, {
-          task: fullTask,
+          // Enabling the BOT cannot replace the old artifact tab on a historical task.
+          task: { ...fullTask, chainId: "legacy", chainSeq: 2 },
+          stageHistory: true,
           employeeId: 'emp-1',
-          api: () => async () => ({}),
+          api: () => async () => { throw Error("legacy task requested a conversation index"); },
           canOpenBrowser: true,
           readonly: true,
         }).mount(tabsHost);
@@ -197,7 +199,7 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
         const requests = [];
         let source = "";
         const historyApp = createVaporApp(TaskDetail, {
-          task: { ...fullTask, chainId: "abc", chainSeq: 2 }, stageHistory: true, employeeId: "emp-1",
+          task: { ...fullTask, chainId: "abc", chainSeq: 2, continuousDelivery: true }, stageHistory: true, employeeId: "emp-1",
           onSelectTask: () => id => { source = id; },
           api: () => async path => {
             requests.push(path);

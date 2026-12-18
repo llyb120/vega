@@ -357,6 +357,8 @@ export type Task = Obj & TaskChainFields & {
   /** Timestamp (ms) and workSession seq boundary where the previous recurring cycle ended (both delivered and silent cycles). */
   cycleBoundaryAt?: number;
   cycleBoundarySeq?: number;
+  /** Opt in at work session creation. Existing tasks are never backfilled from a later BOT setting. */
+  continuousDelivery?: true;
   /** Immutable high-water mark for a delivered private coordinator turn. */
   deliveredThroughSeq?: number;
   /** Ephemeral map of high-risk Git actions recently blocked by runtime policy in this task cycle (capped to 32). */
@@ -9473,7 +9475,14 @@ export class Employee {
         if (lostSession) current.previousSessions = [...(current.previousSessions || []), lostSession].slice(-3);
         for (const note of notes) current.checkpoint = (current.checkpoint || "") + "\n" + note;
         if (computer) current.computerSession = session;
-        else current.workSession = session;
+        else if (current.workSession !== session) {
+          current.workSession = session;
+          // Pin the private UI and follow-up policy to this execution. Lost
+          // sessions fall back to the legacy scheduler and must lose the pin.
+          if (asyncCoordinator && !current.group) current.continuousDelivery = true;
+          else delete current.continuousDelivery;
+          delete current.deliveredThroughSeq;
+        }
         const hadPendingSupplement = Boolean(current.supplementPending);
         const resumedFromWorkspaceLock = Boolean(current.resumedFromWorkspaceLock);
         if (current.resumedFromWorkspaceLock) delete current.resumedFromWorkspaceLock;
@@ -9983,7 +9992,7 @@ export class Employee {
                     t.result = result;
                     // Commit the conclusion and its boundary with the accepted revision,
                     // before releasing the workspace or allowing follow-ups to start.
-                    if (reviewsDelivery && t.workSession && !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId) {
+                    if (reviewsDelivery && t.continuousDelivery && t.workSession && !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId) {
                       const text = deliveryConclusion(t);
                       if (lastReply?.text !== text)
                         lastReply = await this.store.append(t.workSession, { role: "assistant", text, error: false });

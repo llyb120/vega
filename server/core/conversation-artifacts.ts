@@ -5,7 +5,7 @@ import type { PreviewRef } from "./previews";
 import { chainAncestors } from "../../shared/task-chain";
 
 type Publication = { step?: number; label?: string; text?: string; files?: FileRef[]; preview?: PreviewRef };
-const privateStage = (t: Task) => !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId;
+const privateStage = (t: Task) => t.continuousDelivery === true && !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId;
 const title = (t: Task) => String(t.title || t.text || "").trim().replace(/\s+/g, " ").slice(0, 120);
 
 // Keep file identities local to a publication. A file reused by two stages must

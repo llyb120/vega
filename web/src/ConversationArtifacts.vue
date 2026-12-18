@@ -47,7 +47,7 @@ const total = computed(() => index.value?.stages.reduce((sum, s) =>
       <button type="button" class="link" :disabled="loading" @click="refresh">{{ error ? '重试' : '刷新' }}</button>
     </div>
     <template v-if="index">
-      <p v-if="index.incomplete" class="detail-note">部分早期记录不可用，仅显示能追溯的阶段。</p>
+      <p v-if="index.incomplete" class="detail-note">仅汇总可追溯的新版阶段，早期交付请在原任务中查看。</p>
       <ArtifactStage v-for="stage in index.stages" :key="stage.id" :stage="stage" :current="stage.id === task.id"
         :employee-id="employeeId" :api="api" @source="emit('source', stage.id)" />
       <nav v-if="index.choices.length" aria-label="后续方向">

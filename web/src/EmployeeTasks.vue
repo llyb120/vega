@@ -149,6 +149,8 @@ function toggleChain(chainId, current) {
 }
 const conversations = computed(() => props.continuous ? conversationGroups(grouped.value) : new Set());
 const asConversation = group => conversations.value.has(group.chainId);
+const selectedContinuous = computed(() => props.continuous && selected.value?.continuousDelivery === true &&
+  !selected.value.group && !selected.value.schedule && !selected.value.scheduleTemplateId);
 const edgeText = (node) => {
   const label = chainEdgeLabel(node.edgeKind);
   if (!label) return "";
@@ -549,7 +551,7 @@ onBeforeUnmount(() => {
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
     </section>
     <section class="task-detail-pane" aria-label="任务详情">
-      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :stage-history="continuous" :continuous="continuous && !selected.group && !selected.schedule && !selected.scheduleTemplateId && (!selected.chainId || asConversation(selected))" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" @credential-submitted="(res) => { emit('credential-submitted', res); emit('changed'); }" />
+      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :stage-history="selectedContinuous" :continuous="selectedContinuous && (!selected.chainId || asConversation(selected))" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" @credential-submitted="(res) => { emit('credential-submitted', res); emit('changed'); }" />
       <div v-else class="detail-empty"><Icon name="tasks" :size="32" /><p>选择左侧任务查看进度、计划与结果</p></div>
     </section>
     <TaskSearchModal

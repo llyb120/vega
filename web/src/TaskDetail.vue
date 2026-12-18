@@ -81,7 +81,7 @@ const resolveInitialView = () => {
   return "detail";
 };
 const activeView = ref(resolveInitialView());
-const canShowStages = computed(() => props.stageHistory && props.employeeId && props.api && !props.groupId &&
+const canShowStages = computed(() => props.stageHistory && props.task.continuousDelivery === true && props.employeeId && props.api && !props.groupId &&
   !props.task.group && !props.task.schedule && !props.task.scheduleTemplateId && !props.task.spawnedFromScheduleTemplateId);
 const multipleStages = computed(() => canShowStages.value && !!props.task.chainId);
 const currentOnly = ref(matchesArtifactTarget(props.artifactTarget));
