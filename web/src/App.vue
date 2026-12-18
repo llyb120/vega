@@ -647,6 +647,22 @@ const paletteTasks = computed(() => {
     employeeName: task.employeeName || empName,
   }));
 });
+// 面板自带的任务只覆盖当前 Bot 的近期任务，输入关键词时再对自有 Bot 扇出全文检索（限并发、可取消）。
+async function searchPaletteTasks(q, signal) {
+  const targets = [...new Map(myEmployees.value.filter((entry) => entry?.id).map((entry) => [entry.id, entry])).values()];
+  const run = async (entry) => {
+    const query = new URLSearchParams({ q, status: "all", includeSilent: "1", limit: "40" });
+    const res = await api(`/employees/${encodeURIComponent(entry.id)}/tasks/search?${query}`, "GET", undefined, { signal, priority: "low", timeout: 15000 });
+    return (res?.hits || []).map((hit) => ({ ...hit, employeeId: entry.id, employeeName: entry.name || "" }));
+  };
+  const hits = [];
+  for (let i = 0; i < targets.length; i += 4) {
+    if (signal?.aborted) break;
+    for (const list of await Promise.all(targets.slice(i, i + 4).map((entry) => run(entry).catch(() => [])))) hits.push(...list);
+  }
+  hits.sort((a, b) => (b.score || 0) - (a.score || 0) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
+  return hits.slice(0, 40);
+}
 const activeTasks = computed(() =>
   (employee.value.tasks || []).filter((t) => !ended(t.status)),
 );
@@ -3304,6 +3320,7 @@ const unread = useUnread(
       :employees="employees"
       :groups="groups"
       :tasks="paletteTasks"
+      :search-tasks-remote="searchPaletteTasks"
       :is-admin="isAdmin"
       :can-execute="canExecute"
       :can-create-bot="canCreateBot"

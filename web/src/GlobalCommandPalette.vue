@@ -26,6 +26,7 @@ const props = defineProps({
   employees: { type: Array, default: () => [] },
   groups: { type: Array, default: () => [] },
   tasks: { type: Array, default: () => [] },
+  searchTasksRemote: Function,
   pages: { type: Array, default: () => [] },
   isAdmin: Boolean,
   canExecute: { type: Boolean, default: true },
@@ -180,6 +181,34 @@ const groupItems = computed(() => {
   return out.slice(0, term ? 10 : 6);
 });
 
+// 面板本地只有当前 Bot 的近期任务，输入关键词时再对自有 Bot 做全文检索补全。
+const remoteTasks = ref([]);
+const searchingTasks = ref(false);
+let remoteSeq = 0, remoteTimer = null, remoteController;
+const remoteTerm = computed(() =>
+  (activeCategory.value === "all" || activeCategory.value === "task") && searchTerm.value ? searchTerm.value : "",
+);
+watch(remoteTerm, (term) => {
+  clearTimeout(remoteTimer);
+  remoteController?.abort();
+  const seq = ++remoteSeq;
+  remoteTasks.value = [];
+  searchingTasks.value = false;
+  if (!term || !props.searchTasksRemote) return;
+  searchingTasks.value = true;
+  remoteTimer = setTimeout(async () => {
+    remoteController = new AbortController();
+    try {
+      const list = await props.searchTasksRemote(term, remoteController.signal);
+      if (seq === remoteSeq) remoteTasks.value = Array.isArray(list) ? list : [];
+    } catch {
+      if (seq === remoteSeq) remoteTasks.value = [];
+    } finally {
+      if (seq === remoteSeq) searchingTasks.value = false;
+    }
+  }, 200);
+});
+
 const taskItems = computed(() => {
   const term = searchTerm.value;
   const seqTerm = norm(term).replace(/^#/, "");
@@ -217,8 +246,34 @@ const taskItems = computed(() => {
       raw: task,
     });
   }
-  out.sort((a, b) => b.score - a.score || b.stamp - a.stamp || a.order - b.order);
-  return out.slice(0, term ? 16 : 8);
+  const seen = new Set(out.map((row) => row.key));
+  remoteTasks.value.forEach((hit, index) => {
+    const key = `task:${hit?.employeeId || ""}:${hit?.id || ""}`;
+    if (!hit?.id || seen.has(key)) return;
+    seen.add(key);
+    const stamp = hit.finishedAt || hit.createdAt || 0;
+    const sched = hit.scheduleTemplateId ? `定时 #${hit.runSeq || "?"}` : hit.isScheduleTemplate ? "定时规则" : "";
+    out.push({
+      key,
+      kind: "task",
+      id: hit.id,
+      title: hit.title || hit.id,
+      subtitle: [hit.employeeName, hit.hitField && hit.hitField !== "标题" ? hit.hitField : "", sched, stamp ? shortTime(stamp) : ""].filter(Boolean).join(" · "),
+      status: hit.status,
+      statusLabel: taskLabel(hit.status),
+      statusTone: taskTone(hit.status),
+      icon: hit.scheduleTemplateId || hit.isScheduleTemplate ? "repeat" : "tasks",
+      // 远端只分两档，以免正文命中抢在本地精确匹配之前。
+      score: hit.hitField === "标题" ? 60 : 45,
+      stamp,
+      rank: index,
+      order: 1000 + index,
+      raw: hit,
+    });
+  });
+  // 同档时远端按服务端相关性排，避免较新的低相关任务挤掉早期高相关任务。
+  out.sort((a, b) => b.score - a.score || (a.rank ?? -1) - (b.rank ?? -1) || b.stamp - a.stamp || a.order - b.order);
+  return out.slice(0, term ? (activeCategory.value === "task" ? 40 : 16) : 8);
 });
 
 const pageItems = computed(() => {
@@ -400,6 +455,12 @@ watch(() => props.open, (isOpen) => {
       inputEl.value?.focus();
       inputEl.value?.select?.();
     });
+  } else {
+    clearTimeout(remoteTimer);
+    remoteController?.abort();
+    remoteSeq++;
+    remoteTasks.value = [];
+    searchingTasks.value = false;
   }
 });
 
@@ -407,15 +468,26 @@ watch([query, category], () => {
   activeIndex.value = 0;
 });
 
-watch(flatResults, (list) => {
-  if (!list.length) activeIndex.value = -1;
-  else if (activeIndex.value < 0 || activeIndex.value >= list.length) activeIndex.value = 0;
+let listScope = "";
+watch(flatResults, (list, previous) => {
+  // 只有同一次查询的远端结果插入才按 key 跟住选中行；换词/换分类或原行消失都回到首条。
+  const scope = activeCategory.value + "\n" + searchTerm.value;
+  const sameScope = scope === listScope;
+  listScope = scope;
+  const keep = sameScope ? previous?.[activeIndex.value]?.key : "";
+  const moved = keep ? list.findIndex((row) => row.key === keep) : -1;
+  if (moved >= 0) activeIndex.value = moved;
+  else if (!list.length) activeIndex.value = -1;
+  else activeIndex.value = 0;
 });
 
 onMounted(() => {
   if (typeof window !== "undefined") window.addEventListener("keydown", onGlobalKeydown);
 });
 onBeforeUnmount(() => {
+  clearTimeout(remoteTimer);
+  remoteController?.abort();
+  remoteSeq++;
   if (typeof window !== "undefined") window.removeEventListener("keydown", onGlobalKeydown);
 });
 </script>
@@ -476,7 +548,8 @@ onBeforeUnmount(() => {
       <div ref="listEl" class="palette-list" role="listbox" aria-label="匹配项">
         <div v-if="!rows.length" class="palette-empty">
           <Icon name="search" :size="20" />
-          <p v-if="searchTerm">没有找到与「{{ searchTerm }}」相关的结果</p>
+          <p v-if="searchingTasks">正在检索历史任务…</p>
+          <p v-else-if="searchTerm">没有找到与「{{ searchTerm }}」相关的结果</p>
           <p v-else>当前分类暂无可跳转项</p>
           <span class="hint">按 Tab 切换分类，或尝试输入不同关键词</span>
         </div>
@@ -513,7 +586,7 @@ onBeforeUnmount(() => {
       </div>
 
       <footer class="palette-foot">
-        <span>共 {{ rows.length }} 项</span>
+        <span>共 {{ rows.length }} 项{{ searchingTasks ? " · 正在检索历史任务…" : "" }}</span>
         <span class="palette-keys">
           <kbd>↑</kbd><kbd>↓</kbd> 选择
           <kbd>Tab</kbd> 分类
