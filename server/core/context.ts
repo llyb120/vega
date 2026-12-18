@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { Store, Message } from "./store";
+import type { Store, Message, Session } from "./store";
+import { checkpointRows, type DeliveryCheckpoint } from "./delivery-checkpoint";
 import { assert, clip, type Obj } from "./util";
 import { dynamicAnchor } from "./prompt";
 import {
@@ -24,6 +25,7 @@ export type Fold = {
   at?: number;
 };
 type State = {
+  history?: DeliveryCheckpoint[];
   nextId: number;
   generation: number;
   truncated: number[];
@@ -211,10 +213,34 @@ export class Context {
   dynamicTokens = 0;
   completedBefore = 0;
   accounting = "";
+  private history: readonly Readonly<Message>[] = [];
+
+  /** Only prompt projection state crosses a checkpoint. Never copy messages,
+   * running jobs, advisor decisions, phase bindings or approval state. */
+  static async continueFrom(store: Store, session: Session, source: Session, through: number) {
+    const old = await store.object<State>("context-state", source.id);
+    const history = [...(old?.history || []), { task: source.taskId!, session: source.id, through }];
+    session.checkpointSeq = through;
+    session.promptCacheKey = source.promptCacheKey || session.promptCacheKey;
+    await store.transaction(async () => {
+      await store.saveSession(session);
+      await store.save("context-state", session.id, {
+        ...fresh(), history, nextId: old?.nextId ?? 0, generation: old?.generation ?? 0,
+        truncated: old?.truncated || [], eviction: old?.eviction,
+        sanitizedImages: old?.sanitizedImages, videoNativeFallback: old?.videoNativeFallback,
+      });
+      await store.run("INSERT INTO folds SELECT ?,id,data FROM folds WHERE session=?", session.id, source.id);
+      await store.copyDynamicPrompts(source.id, session.id);
+    });
+  }
+
   /** A session's context with its saved budget (window, reserved output, fixed overhead). */
   static async open(store: Store, session: string, mode: "auto" | "acp" = "acp", scene?: string) {
     const context = new Context(store, session), s = await context.state();
-    context.scene = scene ?? (await store.session(session)).scene;
+    const current = (scene == null || s.history?.length) ? await store.session(session) : undefined;
+    context.scene = scene ?? current?.scene;
+    if (s.history?.length && current?.checkpointSeq && s.history.at(-1)?.through === current.checkpointSeq)
+      context.history = await checkpointRows(store, current, s.history);
     context.window = s.window || 200000;
     context.reserved = s.reserved ?? 32000;
     context.overhead = s.overhead || 0;
@@ -227,7 +253,10 @@ export class Context {
     public readonly mode: "acp" = "acp",
   ) {}
   /** This session's rows the model sees: those after any legacy newSession divider, skipping UI-only /new task notices. */
-  async messages() { return visibleMessages((await this.store.sharedMessages(this.session)).rows); }
+  private timeline(rows: readonly Readonly<Message>[]) {
+    return visibleMessages(this.history.length ? [...this.history, ...rows] : rows);
+  }
+  async messages() { return this.timeline((await this.store.sharedMessages(this.session)).rows); }
   scene?: string;
   get dynamicKey() { return this.session; }
   async state(): Promise<State> {
@@ -406,7 +435,7 @@ export class Context {
     const shared = await this.store.sharedMessages(this.session), last = shared.rows.at(-1);
     const key = JSON.stringify([shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction]);
     if (!shrinkOnce && this.projection?.key === key && this.projection.last === last) return this.projection.rows;
-    const { projected, advanced } = await render(visibleMessages(shared.rows), true);
+    const { projected, advanced } = await render(this.timeline(shared.rows), true);
     const nextKey = advanced
       ? JSON.stringify([shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction])
       : key;
@@ -1056,7 +1085,7 @@ export class Context {
       statusCache.set(this.session, cached);
       return { ...cached.value };
     }
-    const value = await this.computeStatus(visibleMessages(rows), s);
+    const value = await this.computeStatus(this.timeline(rows), s);
     statusCache.delete(this.session);
     statusCache.set(this.session, { key, value });
     while (statusCache.size > STATUS_CACHE_SESSIONS)

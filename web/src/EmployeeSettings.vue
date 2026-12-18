@@ -284,7 +284,7 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
           </div>
           <div v-if="admin" class="scheduler-choice">
             <label><input type="checkbox" v-model="useNewScheduler" :disabled="saving" /> 使用新版调度器</label>
-            <p class="hint">仅此 BOT 的新执行会话生效。主模型持续执行，可并行委派专家，并在交付前核对证据和覆盖范围。已有会话、定时任务与外部编码 CLI 沿用原流程。</p>
+            <p class="hint">仅影响此 BOT 的新执行会话。私聊中可直接接着上次交付继续，每次独立核对证据和覆盖范围。用 /new 独立执行。已有会话、定时任务与外部编码 CLI 沿用原流程。</p>
             <p class="hint">可在「设置 → 场景模型」配置主执行模型、规划器、验证器和审计模型。</p>
           </div>
           <div v-if="leaveConfirm" class="unsaved-bar" role="alert">

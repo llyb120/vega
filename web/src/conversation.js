@@ -522,3 +522,11 @@ export function formatTokens(n) {
   if (n >= 1000) return (n / 1000).toFixed(1) + "k";
   return String(n);
 }
+
+// A simple private conversation can be shown as a flat history. Keep branch
+// controls visible when there are multiple paths or an unavailable predecessor.
+export function conversationGroups(groups) {
+  return new Set(groups.filter(group => group.kind === "chain" && !group.branched &&
+    group.nodes.every(({ task, edgeKind }) => task && !task.group && !task.schedule &&
+      !task.scheduleTemplateId && (!edgeKind || edgeKind === "follow_up"))).map(group => group.chainId));
+}

@@ -436,6 +436,7 @@ watch(selectedEmployee, () => {
   selectedChatTopicMeta.value = null;
   selectedChatArtifactFocus.value = null;
 });
+const continuousChat = computed(() => isAdmin.value && employee.value.canManage && employee.value.useNewScheduler === true);
 const selectedChatTopic = computed(() => {
   const id = selectedChatTaskId.value;
   if (!id) return null;
@@ -2289,7 +2290,7 @@ function quoteTaskInChat({ task, intent, annotated }) {
   const id = selectedEmployee.value;
   if (!id || !task?.id) return;
   prepareEmployee(id);
-  if (annotated) {
+  if (annotated || continuousChat.value) {
     // The task topic has its own draft. Display the main composer receiving this reference.
     onWorkPanelSelectTask("");
     workRailOpen.value = false;
@@ -3154,6 +3155,7 @@ const unread = useUnread(
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
               <EmployeeChat
+                :continuous="continuousChat"
                 :key="user.id + ':' + selectedEmployee + ':' + employeeChatEpoch"
                 :api="api"
                 :user-id="user.id"
@@ -3182,11 +3184,12 @@ const unread = useUnread(
               />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
+            <WorkPanel v-if="workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
           </div>
           <div v-if="employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="view === 'employee' && !employeeSession && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
             <EmployeeTasks
+              :continuous="continuousChat"
               :key="selectedEmployee"
               :employee-id="selectedEmployee"
               :api="api"

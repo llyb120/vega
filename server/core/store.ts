@@ -285,6 +285,8 @@ export type Session = {
   frozenPrinciples?: string;
   appuseFrozen?: boolean;
   phaseToolsFrozen?: string[];
+  /** Last prompt reference of the read-only conversation prefix. Local receipts start after it. */
+  checkpointSeq?: number;
   /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
   asyncCoordinator?: boolean;
   /** Keep the advertised command window stable across restarts, including pre-upgrade sessions. */
@@ -1740,10 +1742,10 @@ export class Store {
     const messages = rows.reverse().map((r) => this.parseMessage(r));
     return { messages, hasMore: await older(messages[0]?.seq) };
   }
-  async append(key: string, m: Message) {
+  async append(key: string, m: Message, after = 0) {
     // In a transaction, so concurrent appends to one session get distinct, gapless seq numbers.
     return await this.transaction(async () => {
-          const seq = (await this.lastSeq(key)) + 1, row = { ...m, seq, at: m.at || Date.now() };
+          const seq = Math.max(after, await this.lastSeq(key)) + 1, row = { ...m, seq, at: m.at || Date.now() };
           const client = m.actorId && m.clientMessageId ? [m.actorId, m.clientMessageId] : [null, null];
           await this.run("INSERT INTO messages VALUES(?,?,?,?,?)", key, seq, JSON.stringify(row), ...client);
           await this.run("UPDATE sessions SET updated=? WHERE id=?", Date.now(), key);

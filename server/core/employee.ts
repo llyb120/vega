@@ -7,6 +7,8 @@ import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPre
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { REVIEW_MEMORY_KIND } from "./store";
+import { Context } from "./context";
+import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
 import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
@@ -354,6 +356,8 @@ export type Task = Obj & TaskChainFields & {
   /** Timestamp (ms) and workSession seq boundary where the previous recurring cycle ended (both delivered and silent cycles). */
   cycleBoundaryAt?: number;
   cycleBoundarySeq?: number;
+  /** Immutable high-water mark for a delivered private coordinator turn. */
+  deliveredThroughSeq?: number;
   /** Ephemeral map of high-risk Git actions recently blocked by runtime policy in this task cycle (capped to 32). */
   blockedActions?: Record<string, BlockedActionRecord>;
   /** Pending high-risk action awaiting explicit user approval (bound via task_request_approval.actionId). */
@@ -772,6 +776,13 @@ function cleanChainTitleArg(value: unknown): string {
   return title;
 }
 const at = (ms: unknown) => (typeof ms === "number" && ms > 0 ? beijingDateTime(ms) : undefined);
+function deliveredConclusion(task: Task) {
+  const headline = task.summary || task.completion || "已完成。";
+  return task.deliverable
+    ? task.deliverable.trim() === headline.trim() ? task.deliverable : task.deliverable + "\n\n---\n\n**结论**\n\n" + headline
+    : task.summary || task.result || "已完成，详情见任务。";
+}
+
 /** One line per task for employee_status: enough to spot duplicates and pick a taskId; the full record is one taskId away. */
 export const taskSummary = (t: Task) =>
   Object.fromEntries(Object.entries({
@@ -9275,7 +9286,7 @@ export class Employee {
       localContended: resLocalContended,
     };
   }
-  private async activeAdmin(ownerId: string) {
+  async activeAdmin(ownerId: string) {
     return !!ownerId && !!(await this.store.one(
       "SELECT 1 AS ok FROM web_users WHERE id=? AND role='admin' AND disabled=0", ownerId));
   }
@@ -9308,6 +9319,7 @@ export class Employee {
       const notes: string[] = [];
       let lostSession = "";
       let asyncCoordinator = false;
+      let checkpointSeq = 0;
       session = computer ? planned.computerSession : planned.workSession;
       if (session) {
         try {
@@ -9315,6 +9327,7 @@ export class Employee {
           assert(stored.taskId === planned.id && (!stored.employeeId || stored.employeeId === this.employeeId), "Execution session belongs to another task or employee");
           stored.employeeId = this.employeeId;
           asyncCoordinator = !!stored.asyncCoordinator;
+          checkpointSeq = stored.checkpointSeq || 0;
           if (computer && planned.execution?.localAgent && !stored.localAgent) {
             Object.assign(stored, planned.execution, { cwd: planned.cwd });
             notes.push("电脑会话已恢复到任务绑定的客户端；历史网页结果来自服务端，不得复用旧标签/ref。先用 browser_tabs/browser_view 核对本机现场，不重放已提交的操作。");
@@ -9358,6 +9371,22 @@ export class Employee {
           ownerId: planned.execution?.ownerId || initial.ownerId || undefined,
           ...(computer ? { relayComputer: true } : {}),
         });
+        if (enable && !planned.group && planned.edgeKind === "follow_up" && planned.parentId) {
+          const parent = await this.findTask(planned.parentId);
+          if (parent?.workSession && !this.busy.has(parent.id) && !this.runtime.isRunning(parent.workSession)) {
+            const checkpoint = await checkpointFor(this.store, created, planned, parent);
+            if (checkpoint) {
+              await Context.continueFrom(this.store, created, checkpoint.source, checkpoint.through);
+              checkpointSeq = checkpoint.through;
+              // Carry only the working notes. Coverage, phase status and proof belong to the new delivery.
+              const brief = await loadTaskBrief(this.store, checkpoint.source.id);
+              const inherited = brief.notes.filter(n => n.updatedAt <= (parent.finishedAt || 0));
+              if (inherited.length) await this.store.save(TASK_BRIEF_KIND, created.id, {
+                parentSession: created.id, taskId: planned.id, notes: inherited, phases: [], updatedAt: Date.now(),
+              });
+            }
+          }
+        }
         session = created.id;
         asyncCoordinator = !!created.asyncCoordinator;
         // Seed recurring child session's task_brief notes ONLY (never phases) from the template's rolling brief.
@@ -9563,12 +9592,14 @@ export class Employee {
         }
         const parts: string[] = [];
         const currentChainTitle = task.chainTitle?.trim() || [...chainNodes].reverse().find((n) => n.chainTitle?.trim())?.chainTitle?.trim();
-        if (currentChainTitle) {
+        if (!checkpointSeq && currentChainTitle) {
           parts.push(`当前任务链统一需求名：${currentChainTitle}（若本轮查明更准确的需求名称或范围有整体调整，可通过 task_progress.chainTitle 或 task_complete.chainTitle 整体更新整条任务链名称）`);
-        } else if (chainNodes.length) {
+        } else if (!checkpointSeq && chainNodes.length) {
           parts.push("当前任务链尚未设置统一需求名：建议在明确需求主题后通过 task_progress.chainTitle（或 task_complete.chainTitle）为整条任务链设置简洁统一的中文/业务需求名，便于疆域图缩小时一眼识别。");
         }
-        if (chainNodes.length) {
+        if (checkpointSeq) {
+          parts.push(`[继续对话] m${String(checkpointSeq).padStart(5, "0")} 及之前仅作历史背景，共享笔记仅作参考，旧授权、检查和专家编号均已结束。本次操作、刷新和验证须取得新回执。需要时重新委派。`);
+        } else if (chainNodes.length) {
           parts.push("任务链脉络：" + JSON.stringify(chainNodes.slice(-12).map((n) => ({
             seq: n.chainSeq,
             id: n.id,
@@ -9580,17 +9611,19 @@ export class Employee {
             summary: excerpt(n.summary || n.result, 120) || undefined,
           }))));
         }
-        if (base) {
-          const fullBody = String(base.deliverable || base.result || "").trim();
+        if (base && (!checkpointSeq || base.deliverableFiles?.length || base.preview)) {
+          const fullBody = checkpointSeq ? "" : String(base.deliverable || base.result || "").trim();
           const clippedBody = clip(fullBody, 4000);
           const bodyClipped = [...fullBody].length > 4000;
-          parts.push("直接前置交付任务：" + JSON.stringify({
+          parts.push((checkpointSeq ? "上次交付附件：" : "直接前置交付任务：") + JSON.stringify({
             id: base.id,
-            seq: base.chainSeq,
-            status: base.status,
-            text: base.text,
-            summary: base.summary || undefined,
-            deliverable: clippedBody || undefined,
+            ...(!checkpointSeq && {
+              seq: base.chainSeq,
+              status: base.status,
+              text: base.text,
+              summary: base.summary || undefined,
+              deliverable: clippedBody || undefined,
+            }),
             ...(bodyClipped ? { fullHint: `正文已截断，完整内容、步骤产物、共享账本与阶段结论可用 employee_task_inspect(taskId="${base.id}") 查看` } : {}),
             ...(base.deliverableFiles?.length ? { deliverableFiles: base.deliverableFiles.map((f: FileRef) => ({ name: f.name, url: f.url || (f.blobId ? `/api/blobs/${f.blobId}` : "") })) } : {}),
             ...(base.preview ? { preview: { title: base.preview.title, url: base.preview.url } } : {}),
@@ -9617,7 +9650,7 @@ export class Employee {
             : "前置任务已完成并冻结，不得改动其历史交付物；在其成果基础上完成本次新要求，不重复已完成步骤与已执行的不可逆提交/发送。";
           const gitChainRule =
             "代码分支延续规则（硬约束）：任务链涉及代码修改时，先显式 fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，失败须先排查凭据/网络，严禁基于陈旧缓存引用决策）并核对工作区当前分支与远端状态：若正常同步或快进，优先沿用前置任务的原功能分支（及其 worktree）继续开发；若发现远端发生了非快进历史重建/强推或原推送分支已消失，严禁盲目覆盖本地（可能是本地干净而远端建错）也严禁把旧本地历史盲目合并/推回远端（可能是本地已脏而远端已重建），必须双向核对本地与远端基线血统及 git cherry 补丁差异并通过 task_ask_user 请用户拍板，切换前先保留本地只读备份分支。确需新建功能分支时，只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线切出，严禁以多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非该分支本身即本仓唯一主干或用户明确要求）作为功能分支切出基线或反向合入功能分支。";
-          chainContext = `\n[前置任务链上下文]（${guard} ${gitChainRule}）\n` + parts.join("\n");
+          chainContext = `\n[${checkpointSeq ? "上次交付" : "前置任务链上下文"}]（${guard} ${gitChainRule}）\n` + parts.join("\n");
         }
       }
       // Reuse the chain query on launch. On resume inject only changed versions,
@@ -9905,6 +9938,14 @@ export class Employee {
                       ? main + "\n\n---\n\n**验证证据**\n\n" + t.completion
                       : t.completion;
                     t.result = result;
+                    // Commit the conclusion and its boundary with the accepted revision,
+                    // before releasing the workspace or allowing follow-ups to start.
+                    if (reviewsDelivery && t.workSession && !t.group && !t.schedule && !t.scheduleTemplateId && !t.spawnedFromScheduleTemplateId) {
+                      const text = deliveredConclusion(t);
+                      if (lastReply?.text !== text)
+                        lastReply = await this.store.append(t.workSession, { role: "assistant", text, error: false });
+                      t.deliveredThroughSeq = lastReply?.seq;
+                    }
                     t.settlePreferred = false;
                     delete t.deliverableNeeded;
                     delete t.settleNudges;
@@ -10101,11 +10142,7 @@ export class Employee {
       if (task?.status === "running" && (this.stopping || this.root?.stopping)) return;
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       if (startedRun && session && task) {
-        const headline = task.summary || task.completion || "已完成。";
-        const conclusion = task.status === "done"
-          ? (task.deliverable
-            ? task.deliverable.trim() === headline.trim() ? task.deliverable : task.deliverable + "\n\n---\n\n**结论**\n\n" + headline
-            : task.summary || task.result || "已完成，详情见任务。")
+        const conclusion = task.status === "done" ? deliveredConclusion(task)
           : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")
           : task.status === "approval" ? "等待你确认：" + task.approval
           : task.status === "waiting" ? "需要你处理：" + task.waiting

@@ -1,4 +1,5 @@
 <script setup vapor>
+import { conversationGroups } from "./conversation.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
@@ -25,7 +26,7 @@ import { buildScheduleAwareGroups } from "./schedule-runs";
 import { reconcileOptimisticStatus } from "./stop-task-state.js";
 import { chainEdgeLabel, chainTasks } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
-const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
+const props = defineProps({ continuous: Boolean, running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean });
 const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "changed", "credential-submitted", "load-more-history"]);
 const list = ref(null);
 const media = window.matchMedia("(min-width: 1024px)"), twoPane = ref(media.matches);
@@ -146,6 +147,8 @@ function toggleChain(chainId, current) {
   next.set(chainId, !current);
   toggledChains.value = next;
 }
+const conversations = computed(() => props.continuous ? conversationGroups(grouped.value) : new Set());
+const asConversation = group => conversations.value.has(group.chainId);
 const edgeText = (node) => {
   const label = chainEdgeLabel(node.edgeKind);
   if (!label) return "";
@@ -502,7 +505,7 @@ onBeforeUnmount(() => {
               <span class="chain-group-main">
                 <strong>{{ group.chainTitle || taskDisplayTitle(group.headTask) || group.headTask.text }}</strong>
                 <span class="chain-group-meta">
-                  <span class="chain-badge">任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></span>
+                  <span class="chain-badge"><template v-if="asConversation(group)">对话 · {{ group.count }} 条记录</template><template v-else>任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></template></span>
                   <span :class="['status-text', taskTone(group.headTask.status)]">{{ taskLabel(group.headTask.status) }}</span>
                 </span>
               </span>
@@ -510,8 +513,8 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="isExpanded(group)" class="chain-group-nodes">
               <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
-                <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
-                <span v-if="node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
+                <span v-for="(open, gi) in (asConversation(group) ? [] : node.guides)" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
+                <span v-if="!asConversation(group) && node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
                 <label v-if="!node.missing && batchMode && canBatchHistory && isEnded(node.task.status)" class="task-batch-check chain-check" @click.stop>
                   <input type="checkbox" :checked="selectedSet.has(node.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + (taskDisplayTitle(node.task) || node.task.text)" @change="toggleSelectTask(node.id)" />
                 </label>
@@ -519,8 +522,8 @@ onBeforeUnmount(() => {
                   <span :class="['dot', taskTone(node.task.status), { pulse: node.task.status === 'running' }]" aria-hidden="true"></span>
                   <span class="task-main">
                     <span class="chain-node-line">
-                      <span v-if="node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
-                      <span v-if="edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
+                      <span v-if="!asConversation(group) && node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
+                      <span v-if="!asConversation(group) && edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
                       <strong>{{ taskDisplayTitle(node.task) || node.task.text }}</strong>
                     </span>
                     <span class="task-meta"><span :class="['status-text', taskTone(node.task.status)]">{{ taskLabel(node.task.status) }}</span><span v-if="isPartialDelivery(node.task)" class="partial-delivery-pill">部分交付</span><span>{{ location(node.task) }}</span><time>{{ shortTime(node.task.createdAt) }}</time></span>
@@ -546,7 +549,7 @@ onBeforeUnmount(() => {
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
     </section>
     <section class="task-detail-pane" aria-label="任务详情">
-      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" @credential-submitted="(res) => { emit('credential-submitted', res); emit('changed'); }" />
+      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :continuous="continuous && !selected.group && !selected.schedule && !selected.scheduleTemplateId && (!selected.chainId || asConversation(selected))" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" :can-submit-credential="canSubmitCredential" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" @credential-submitted="(res) => { emit('credential-submitted', res); emit('changed'); }" />
       <div v-else class="detail-empty"><Icon name="tasks" :size="32" /><p>选择左侧任务查看进度、计划与结果</p></div>
     </section>
     <TaskSearchModal

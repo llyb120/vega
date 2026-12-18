@@ -38,7 +38,7 @@ import { formatChunkLoadError } from "./chunk-recovery.js";
 import { filesArchiveBase } from "./markdown.js";
 import { deliveryView, parseTaskResultSections, taskExportMarkdown } from "./task-result-format.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
-const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, canApprove: { type: Boolean, default: undefined }, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" }, artifactTarget: { type: Object, default: null }, loadingArtifacts: Boolean });
+const props = defineProps({ continuous: Boolean, task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, canApprove: { type: Boolean, default: undefined }, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canSubmitCredential: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" }, artifactTarget: { type: Object, default: null }, loadingArtifacts: Boolean });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted"]);
 const busy = ref(false), activeAction = ref(""), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
 let settleNoticeTimer = 0, artifactHighlightTimer = 0;
@@ -812,7 +812,11 @@ async function runScheduleAction(action) {
       @inspect="emit('inspect', $event)"
     />
 
-    <TaskChainTree v-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
+    <details v-if="continuous && chainTasks.length > 1" class="detail-section conversation-history">
+      <summary>查看对话记录（{{ chainTasks.length }}）</summary>
+      <TaskChainTree :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
+    </details>
+    <TaskChainTree v-else-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
     <section v-if="showPartial && canHandleAttention" class="detail-section draft-report">
       <h3><Icon name="file" :size="16" />{{ task.waitingAssist?.reviewDraft ? '复核未完成的报告草稿' : '待确认的部分交付报告' }} <span>尚未交付</span></h3>
@@ -970,8 +974,8 @@ async function runScheduleAction(action) {
       <template v-if="!readonly">
         <button v-if="!ended || (isTemplate && hasActiveChild) || activeAction === 'stop'" type="button" :class="{ stopping: activeAction === 'stop' }" :disabled="busy" :aria-busy="activeAction === 'stop'" @click="run('stop')"><span v-if="activeAction === 'stop'" class="spinner stop-spinner" aria-hidden="true"></span><Icon v-else name="stop" :size="14" />{{ activeAction === 'stop' ? '停止中…' : (isTemplate ? (hasActiveChild ? '停止定时与当前执行' : '停止定时') : '停止任务') }}</button>
         <button v-if="resumable" type="button" class="primary" :disabled="busy" @click="run('resume')"><Icon name="play" :size="14" />继续任务</button>
-        <button v-if="!isTemplate && task.status === 'done'" type="button" class="primary" :disabled="busy" @click="emit('quote-task', { task, intent: 'follow_up' })"><Icon name="reply" :size="14" />基于此交付继续</button>
-        <button v-if="!isTemplate && (task.status === 'cancelled' || resumable)" type="button" :class="{ primary: task.status === 'cancelled' }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />分支重做</button>
+        <button v-if="!isTemplate && task.status === 'done'" type="button" class="primary" :disabled="busy" @click="emit('quote-task', { task, intent: 'follow_up' })"><Icon name="reply" :size="14" />{{ continuous ? '继续对话' : '基于此交付继续' }}</button>
+        <button v-if="!isTemplate && (task.status === 'cancelled' || resumable)" type="button" :class="{ primary: task.status === 'cancelled' }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />{{ continuous ? '重新尝试' : '分支重做' }}</button>
         <button v-if="!ended || task.status === 'done' || isTemplate" type="button" :disabled="busy" @click="emit('quote-task', { task })"><Icon name="reply" :size="14" />引用</button>
         <button v-if="!isTemplate && ended && task.status !== 'sealed'" type="button" :disabled="busy" @click="run('redispatch')"><Icon name="refresh" :size="14" />重新派发</button>
         <button v-if="task.status !== 'sealed' && task.status !== 'running' && !(isTemplate && hasActiveChild)" type="button" :disabled="busy" title="封存后禁止恢复、续做或重新派发" @click="run('seal')"><Icon name="lock" :size="14" />封存</button>
