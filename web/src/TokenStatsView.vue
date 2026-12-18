@@ -258,6 +258,14 @@ const activeFilters = computed(() => {
 const numbers = new Intl.NumberFormat("zh-CN");
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 });
 const formatTokens = (n) => numbers.format(n || 0);
+// 汇总大字用 k/M/B 缩写，小字明细再给完整数字
+const formatCompactTokens = (n) => {
+  const v = n || 0;
+  if (v >= 1e9) return (v / 1e9).toFixed(1) + "B";
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + "M";
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + "k";
+  return String(v);
+};
 const formatCost = (n) => n == null ? "—" : money.format(n);
 const formatBudgetUsd = (n) => formatUsdAmount(Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0);
 const missingPriceOf = (cost) => cost?.missingPrice ?? Math.max(0, (cost?.unknown || 0) - (cost?.missingUsage || 0));
@@ -548,11 +556,11 @@ onMounted(() => load(1));
       <p class="hint cost-note"><template v-if="missingPriceOf(stats.cost)">有 {{ formatTokens(missingPriceOf(stats.cost)) }} 笔完整请求因历史无账单或缺少模型单价未计费（可在服务商模型设置中补充手动单价）。 </template><template v-if="stats.cost?.missingUsage">另有 {{ formatTokens(stats.cost?.missingUsage) }} 笔因失败、限流或中断未取得完整 Token 用量（不计入费用）。 </template><template v-if="!isAdmin">复用管理员配置产生的费用不向个人展示（显示为 —）。 </template>上游回报不与同笔估算重复计入；估算基于模型目录或手动单价，不等于账单。</p>
 
       <div class="usage-grid">
-        <article class="stat"><span class="hint">合计 Tokens</span><strong>{{ formatTokens(stats.total) }}</strong><small class="hint">均 {{ formatTokens(avgTokensPerReq) }} / 次</small></article>
-        <article class="stat"><span class="hint">输入</span><strong>{{ formatTokens(stats.input) }}</strong></article>
-        <article class="stat"><span class="hint">输出</span><strong>{{ formatTokens(stats.output) }}</strong></article>
-        <article class="stat"><span class="hint">缓存命中</span><strong>{{ formatTokens(stats.cacheRead) }}</strong></article>
-        <article class="stat"><span class="hint">缓存写入</span><strong>{{ formatTokens(stats.cacheWrite) }}</strong></article>
+        <article class="stat"><span class="hint">合计 Tokens</span><strong>{{ formatCompactTokens(stats.total) }}</strong><small v-if="stats.total >= 1000" class="hint">{{ formatTokens(stats.total) }}</small><small class="hint">均 {{ formatTokens(avgTokensPerReq) }} / 次</small></article>
+        <article class="stat"><span class="hint">输入</span><strong>{{ formatCompactTokens(stats.input) }}</strong><small v-if="stats.input >= 1000" class="hint">{{ formatTokens(stats.input) }}</small></article>
+        <article class="stat"><span class="hint">输出</span><strong>{{ formatCompactTokens(stats.output) }}</strong><small v-if="stats.output >= 1000" class="hint">{{ formatTokens(stats.output) }}</small></article>
+        <article class="stat"><span class="hint">缓存命中</span><strong>{{ formatCompactTokens(stats.cacheRead) }}</strong><small v-if="stats.cacheRead >= 1000" class="hint">{{ formatTokens(stats.cacheRead) }}</small></article>
+        <article class="stat"><span class="hint">缓存写入</span><strong>{{ formatCompactTokens(stats.cacheWrite) }}</strong><small v-if="stats.cacheWrite >= 1000" class="hint">{{ formatTokens(stats.cacheWrite) }}</small></article>
         <article class="stat"><span class="hint">缓存命中率</span><strong :class="cacheRateTone(summaryCacheRate)">{{ formatPercent(summaryCacheRate) }}</strong></article>
       </div>
     </section>
@@ -745,7 +753,7 @@ onMounted(() => load(1));
 .filter-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 0 10px; border: 1px solid var(--accent); border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 12px; }
 .chip-x { font-weight: 700; opacity: 0.75; }
 .usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; margin-top: 12px; }
-.stat { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.stat { display: grid; align-content: start; gap: 4px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
 .stat.emphasis { border-color: var(--accent); background: var(--accent-soft); }
 .stat strong { font-size: 18px; overflow-wrap: anywhere; }
 .stat strong.good, .num.good { color: var(--ok, #1a7f37); }
