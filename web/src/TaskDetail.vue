@@ -915,7 +915,14 @@ async function runScheduleAction(action) {
             <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
           </div>
         </div>
-        <MessageText v-if="parsedResult.mainContent" class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+        <details v-if="parsedResult.mainContent" class="result-evidence result-body">
+          <summary class="result-evidence-summary">
+            <span class="result-evidence-label">交付正文</span>
+          </summary>
+          <div class="result-evidence-body">
+            <MessageText class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+          </div>
+        </details>
         <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
           <summary class="result-evidence-summary">
             <span class="result-evidence-label">验证证据</span>
@@ -1099,6 +1106,7 @@ async function runScheduleAction(action) {
 .delivery-caveats .caveat-item :deep(.markdown-body > :last-child) { margin-bottom: 0; }
 .result-box > * + * { margin-top: 12px; }
 .result-box > .delivery-body:not(:first-child) { padding-top: 12px; border-top: 1px solid var(--border); }
+.result-body > .result-evidence-body :deep(.markdown) { font-size: 13.5px; line-height: 1.65; color: var(--text); }
 .deliverable-artifacts h4 { margin: 0 0 7px; font-size: 12px; color: var(--text-2); }
 .deliverable-artifacts h4 span { color: var(--muted); font-weight: 500; }
 .deliverable-cards { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
