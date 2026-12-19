@@ -104,10 +104,25 @@ const bodyText = computed(() => {
     const marker = m.deliveryQuality === "partial" ? "\n\n**部分交付**" : "\n\n**已交付**";
     if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
   }
-  // Replace just the excerpt on expansion. The limits and original receipt stay put.
-  return inlineBody.value && props.message.excerptLength
-    ? inlineBody.value + text.slice(props.message.excerptLength) : text;
+  // Replace just the excerpt on expansion. While collapsed, keep only limits/caveats
+  // and let users click to expand the full body text on demand.
+  if (props.message.excerptLength) {
+    if (inlineBody.value) return inlineBody.value + text.slice(props.message.excerptLength);
+    if (canExpand.value) {
+      const limits = text.slice(props.message.excerptLength).trim();
+      if (limits) return limits;
+      return props.message.files?.length || props.message.preview?.title ? "" : "可展开查看原文。";
+    }
+  }
+  return text;
 });
+const replyExpanded = ref(false);
+const longReply = computed(() => {
+  const m = props.message;
+  return m.role === "assistant" && !m.delivery && !m.error && !m.streaming &&
+    !legacyOutput.value && String(bodyText.value || "").length > 800;
+});
+watch(() => [props.message?.seq, props.message?.clientMessageId], () => { replyExpanded.value = false; });
 const copyableText = computed(() => String(props.message.displayText || props.message.text || "").trim());
 const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
 const sender = computed(() => props.message.author
@@ -468,7 +483,14 @@ onBeforeUnmount(() => {
           <span v-if="message.preview?.url">网页预览</span>
         </div>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
-        <MessageText v-else-if="message.text" :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!message.delivery" :streaming="message.streaming" :archive-base="archiveBase" />
+        <template v-else-if="bodyText">
+          <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
+            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!message.delivery" :streaming="message.streaming" :archive-base="archiveBase" />
+          </div>
+          <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
+            {{ replyExpanded ? "收起正文" : `展开正文 · ${bodyText.length} 字符` }}
+          </button>
+        </template>
         <template v-if="canExpand">
           <MessageText v-if="inlineBody && !message.excerptLength" class="chat-report-body" :text="inlineBody" report :archive-base="archiveBase" :annotate-image="canReviewReport ? openReport : undefined" />
           <button class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="!!inlineBody" :aria-busy="inlineLoading" @click="toggleInline">
@@ -533,6 +555,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .chat-report-body { margin-top: 10px; max-width: 100%; overflow-wrap: anywhere; }
 .chat-report-toggle { margin-top: 6px; }
+.chat-reply-fold { min-width: 0; max-width: 100%; }
+.chat-reply-fold.collapsed { position: relative; max-height: 220px; overflow: hidden; }
+.chat-reply-fold.collapsed::after { content: ""; position: absolute; right: 0; bottom: 0; left: 0; height: 48px; background: linear-gradient(to bottom, transparent, var(--assistant-bubble-bg, var(--surface-2))); pointer-events: none; }
 .chat-receipt { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 1px 0 6px; color: var(--accent); font-size: 12px; font-weight: 650; }
 .chat-receipt.partial { color: var(--warn); }
 .chat-bubble:has(.chat-receipt) :deep(.preview-card) { flex-wrap: wrap; }
