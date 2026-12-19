@@ -100,10 +100,8 @@ test("DM topicMessages collects kickoff, progress, deliveries, echoes, chains, a
       employee.task(s, taskA.id).status = "running";
     });
     const prog = await employee.execute(taskA.id, { action: "progress", text: "已定位到网关超时", tellUser: true });
-    assert.equal(prog.value.toldUser, true);
-    const progMsg = (await store.messages(chat.id)).at(-1)!;
-    assert.equal(progMsg.topicTaskId, taskA.id, "DM tellUser attaches topicTaskId");
-    assert.equal(progMsg.tasks, undefined, "DM tellUser still keeps no tasks card");
+    assert.equal(prog.value.toldUser, false);
+    assert.equal((await employee.findTask(taskA.id))!.progress.at(-1).text, "已定位到网关超时");
 
     // 4. Task A delivery + echoed user reply via appendChatReply (both auto-tagged with topicTaskId).
     await employee.toChat(chat.id, undefined, {
@@ -162,9 +160,7 @@ test("DM topicMessages collects kickoff, progress, deliveries, echoes, chains, a
     const texts = scoped.map((m) => m.text);
     assert.deepEqual(texts, [
       "帮我查一下灰度日志异常",
-      "收到，我先去排查灰度日志。",
       "已经建好任务开始查了。",
-      "已定位到网关超时",
       "**需要你处理**\n\n确认是否回滚灰度？",
       "先不要回滚，继续抓包",
       "后续修复也一并跟进",
@@ -247,7 +243,7 @@ test("DM topicMessages restores legacy kickoff when chatSource moved and attache
     const recovered = await employee.topicMessages(legacyTask.id);
     assert.deepEqual(
       recovered.map((m) => m.text),
-      ["帮我迁移历史数据", "马上创建旧任务。", "历史迁移任务已建好。", "顺便加一个过滤条件"],
+      ["帮我迁移历史数据", "历史迁移任务已建好。", "顺便加一个过滤条件"],
       "tool creation receipt recovers the original kickoff even after chatSource moved and without chatSourceSeqs",
     );
     assert.ok(!recovered.some((m) => m.seq === unrelated.seq));

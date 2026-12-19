@@ -168,6 +168,12 @@ export type Message = {
   actorId?: string;
   clientMessageId?: string;
   clientMessageHash?: string;
+  /** Host-generated identity for task notifications, never a user's retry ID. */
+  taskNoticeId?: string;
+  /** The full content stays in the authorized task until the reader requests it. */
+  inlineReport?: "report" | "evidence" | "shown";
+  /** Only this initial excerpt is replaced when the reader expands the report. */
+  excerptLength?: number;
   /** Server-resolved execution device for a private chat, never supplied by user/tool JSON. */
   chatClientId?: string;
   /** Originating desktop client ID (disambiguation hint when hybrid-routing across multiple clients). */
@@ -1750,11 +1756,24 @@ export class Store {
     const messages = rows.reverse().map((r) => this.parseMessage(r));
     return { messages, hasMore: await older(messages[0]?.seq) };
   }
+  // Reuse the per-session message index under a reserved actor. The serialized
+  // writer covers both the lookup and the insert (also in an outer task tx).
+  // A rollback leaves neither a claim nor a push notification behind.
+  async publishTaskNotice<T>(key: string, message: Message, write: () => Promise<T>) {
+    return this.transaction(async () => {
+      if (message.taskNoticeId && await this.clientMessage(key, "$task-notice", message.taskNoticeId)) return;
+      return write();
+    });
+  }
+  private messageIndex(m: Message) {
+    if (m.role === "assistant" && m.taskNoticeId) return ["$task-notice", m.taskNoticeId];
+    return m.actorId && m.clientMessageId ? [m.actorId, m.clientMessageId] : [null, null];
+  }
   async append(key: string, m: Message, after = 0) {
     // In a transaction, so concurrent appends to one session get distinct, gapless seq numbers.
     return await this.transaction(async () => {
           const seq = Math.max(after, await this.lastSeq(key)) + 1, row = { ...m, seq, at: m.at || Date.now() };
-          const client = m.actorId && m.clientMessageId ? [m.actorId, m.clientMessageId] : [null, null];
+          const client = this.messageIndex(m);
           await this.run("INSERT INTO messages VALUES(?,?,?,?,?)", key, seq, JSON.stringify(row), ...client);
           await this.run("UPDATE sessions SET updated=? WHERE id=?", Date.now(), key);
           return row;
@@ -1785,7 +1804,7 @@ export class Store {
           const placeholders = chunk.map(() => "(?,?,?,?,?)").join(",");
           const params: unknown[] = [];
           for (const row of chunk) {
-            const client = row.actorId && row.clientMessageId ? [row.actorId, row.clientMessageId] : [null, null];
+            const client = this.messageIndex(row);
             params.push(key, row.seq!, JSON.stringify(row), ...client);
           }
           await this.run(`INSERT INTO messages VALUES ${placeholders}`, ...params);

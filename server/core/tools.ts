@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
+import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
   explicitShellDirectory,
   assertShellCommand,
@@ -2698,6 +2699,12 @@ export class Tools {
     this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId ? await this.engine.store.lastMessage(this.session.id, "user") : undefined;
+    // Look only at the current human request, never quoted examples, model
+    // instructions or a task's transcript. Read-only tools remain available.
+    if (source && !this.session.groupId && !source.newTask && ((a.action === "add" && a.kind === "todo") || a.action === "resume")) {
+      const request = requestText(source.text || "");
+      assert(!discussionOnly(request) && !(a.action === "add" && declinesNewTask(request)), "用户限制了任务操作，请直接回答，遵守用户的执行范围。");
+    }
     const taskLink = async (id: string, replace = false, existing = false) => {
       if (existing && source?.group && !source.group.byOwner) {
         const task = await employee.findTask(id);

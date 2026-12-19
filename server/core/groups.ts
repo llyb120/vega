@@ -840,16 +840,17 @@ export class Groups {
   async post(task: TaskGroup, employeeId: string, message: Message, wake: boolean) {
     const group = await this.get(task.groupId);
     if (!group || !group.employees.some((e) => e.id === employeeId)) return false;
-    const saved = await this.store.transaction(async () => {
+    const saved = await this.store.publishTaskNotice(group.session, message, async () => {
       for (const file of message.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
       if (typeof message.stepOutput === "object")
         for (const file of message.stepOutput.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
       const topicTaskId = message.topicTaskId ?? (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
       return this.append(group, { ...message, groupEvent: "receipt", delegation: undefined, quote: undefined, topicTaskId, author: await this.author(employeeId), hop: task.hop });
     });
-    // Receipts may notify mentions and the requester. They never carry an assignment.
+    // A retry is already delivered. Do not wake another turn or fall back to a DM.
+    if (!saved) return true;
     const extra = wake && task.requester.kind === "employee" && task.requester.id !== employeeId ? [task.requester.id] : [];
-    if (!message.stepOutput) this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
+    if (extra.length && !message.stepOutput) this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
     return true;
   }
   /** Resolve host metadata against the durable group timeline. Never authorize from rendered history,
@@ -1397,7 +1398,9 @@ export class Groups {
     if (message.notice || message.error || message.stepOutput || !message.author) return;
     const human = message.author.kind === "user" && message.role === "user";
     const text = human ? requestText(message.text || "") : message.text || "";
-    const mentions = parseMentions(text, people);
+    // Only a host-directed handoff can wake an employee from a task receipt.
+    // Mentions inside a report, quote or evidence link are ordinary content.
+    const mentions = message.groupEvent === "receipt" ? [] : parseMentions(text, people);
     const targets = new Set(message.groupEvent === "delegation" && message.delegation
       ? [message.delegation.targetId] : [...mentions.filter(m => m.person.kind === "employee").map(m => m.id), ...extra]);
     const intent = groupIntent(message);

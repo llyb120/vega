@@ -12,6 +12,15 @@ export function withoutStepOutputs<T extends Record<string, any>>(task: T) {
     : summary;
 }
 
+/** List projection only. Detail and export still read the full authorized
+ * task. Keep the small summary and attachment references for the work panel. */
+export function chatTaskSummary(task: Record<string, any>) {
+  const compact = withoutStepOutputs(task);
+  if (task.status !== "done") return compact;
+  const { result, deliverable, completion, deliveries, ...card } = compact;
+  return result || deliverable || completion || deliveries ? { ...card, reportOmitted: true } : card;
+}
+
 export const CHAT_PAGE_MAX = 500;
 
 function seqParam(query: URLSearchParams, name: string, min: number, max = Number.MAX_SAFE_INTEGER) {

@@ -56,3 +56,48 @@ export function deliveryAnswer(task) {
     (!body && !evidence && (!summary || isDeliveryStatusOnly(summary)) ? shortAnswer(clean(task?.result)) : "");
   return { answer, partial, caveats, summary, original };
 }
+
+/** Use a bounded, explicitly labelled excerpt when no complete short answer
+ * exists. Never turn a fragment into a verdict or put embedded media, raw HTML
+ * or an incomplete table on the chat timeline. Full Markdown stays on demand. */
+export function reportExcerpt(raw) {
+  const text = clean(raw);
+  if (!text || isDeliveryStatusOnly(text)) return "";
+  const lines = text.slice(0, 1200).split("\n");
+  const heading = /^#{1,6}\s+(.+)$/;
+  const title = lines[0].match(heading)?.[1];
+  const fallback = title && title.length <= 150 && !/[<>]|!\[|data:/i.test(title) ? "**正文标题**\n\n> " + title : "";
+  const start = lines.findIndex(line => line.trim() && !heading.test(line));
+  if (start < 0) return fallback;
+  const first = lines[start], rule = lines[start + 1] || "";
+  const image = /^!\[([^<>[\]\n]{1,120})\]\(/.exec(first);
+  if (image && !/data:|https?:/i.test(image[1])) return "**附图**\n\n> " + image[1];
+  if (first.includes("|") && rule.includes("|") && /^[ |:-]+$/.test(rule)) {
+    const rows = [first, rule];
+    for (const line of lines.slice(start + 2, start + 4)) {
+      if (!line.includes("|") || /!\[|<|data:/i.test(line) || rows.join("\n").length + line.length > 320) break;
+      rows.push(line);
+    }
+    return rows.length > 2 && !/<|!\[|data:/i.test(first) ? "**表格节选**\n\n" + rows.join("\n") : fallback;
+  }
+  if (/^\s*(?:```|~~~)/.test(first)) {
+    const snippet = [];
+    for (const line of lines.slice(start + 1, start + 7)) {
+      if (/```|~~~|data:|<|!\[/i.test(line) || snippet.join("\n").length + line.length > 280) break;
+      snippet.push(line);
+    }
+    return snippet.join("").trim() ? "**代码节选**\n\n```\n" + snippet.join("\n") + "\n```" : fallback;
+  }
+  const paragraph = lines.slice(start).join("\n").split(/\n\s*\n/)[0].trim();
+  if (/^\s*(?:```|~~~|>|\|)|!\[|<|data:/im.test(paragraph) || first.includes("|")) return fallback;
+  // An unbroken first sentence is explicitly a fragment. Never cut through
+  // a Markdown link, a URL or an inline code span.
+  let excerpt = paragraph;
+  if (paragraph.length > 300) {
+    const prefix = [...paragraph.slice(0, 600)].slice(0, 280).join("").split(/\[|`|https?:\/\//i)[0];
+    const stop = Math.max(prefix.lastIndexOf("。"), prefix.lastIndexOf(". "), prefix.lastIndexOf("！"), prefix.lastIndexOf("？"));
+    if (!prefix.trim()) return fallback;
+    excerpt = stop >= 0 ? prefix.slice(0, stop + 1) : prefix.trimEnd() + "…";
+  }
+  return "**正文节选**\n\n" + excerpt.split("\n").map(line => "> " + line).join("\n");
+}

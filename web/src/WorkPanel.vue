@@ -92,6 +92,8 @@ const selected = computed(() => {
   if (local) {
     const detail = fetchedSelected.value;
     if (detail?.id !== local.id) return local;
+    if (local.reportOmitted && detail.status === local.status)
+      return { ...detail, ...local, reportOmitted: false };
     return { ...local, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
   }
   return fetchedSelected.value?.id === selectedId.value ? fetchedSelected.value : null;
@@ -322,7 +324,7 @@ function onGlobalKeydown(event) {
   }
 }
 watch(selected, (task) => { if (selectedId.value && !task && !loadingSelected.value) exitDetail(); });
-// Chat task lists omit step bodies. Hydrate just the selected task, keeping live status from the list.
+// Chat lists omit full reports and step bodies. Hydrate just the selected task, keeping live status from the list.
 watch(() => {
   const row = fullAllTasks.value.find(t => t.id === selectedId.value);
   return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status, row.artifactVersion].join(":") : "";

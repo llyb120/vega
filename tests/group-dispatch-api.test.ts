@@ -86,4 +86,36 @@ test("HTTP group messages: use authenticated sender, ignore forged authority and
   const task = JSON.parse(tasks[0].data);
   assert.equal(task.group.requester.id, user.id);
   assert.deepEqual(task.group.sourceSeqs, [one.seq]);
+
+  await t.test("chat lists omit the report while authorized group and private detail remain complete", async () => {
+    const employee = await engine.employee.for(bot.id);
+    const summary = "只有首周需要补录。";
+    const report = "首周样本明细".repeat(16000);
+    const proof = "原始统计记录";
+    await employee.update(state => {
+      Object.assign(employee.task(state, task.id), {
+        status: "done", summary, deliverable: report, completion: proof,
+        result: report + "\n\n---\n\n**验证证据**\n\n" + proof, finishedAt: Date.now(),
+      });
+    });
+    const read = async (path: string) => {
+      const result = await fetch(origin + "/api" + path, { headers });
+      assert.equal(result.status, 200);
+      return await result.json() as any;
+    };
+    const qs = "?stepSummaries=1&chatSummaries=1";
+    const dm = "/employees/" + bot.id, group = "/groups/" + room.id + "/tasks";
+    for (const list of [await read(dm + qs), await read(group + qs)]) {
+      const [item] = (list.members?.[0] || list).tasks;
+      assert.equal(item.summary, summary);
+      assert.equal(item.reportOmitted, true);
+      assert.doesNotMatch(JSON.stringify(list), /首周样本明细|原始统计记录/);
+    }
+    for (const detail of [await read(dm + "/tasks/" + task.id), await read(group + "/" + bot.id + "/" + task.id),
+      (await read(dm + "?stepSummaries=1")).tasks[0]]) {
+      assert.equal(detail.deliverable, report);
+      assert.equal(detail.completion, proof);
+      assert.equal(detail.reportOmitted, undefined);
+    }
+  });
 });

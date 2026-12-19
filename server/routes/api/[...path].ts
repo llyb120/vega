@@ -3,7 +3,7 @@ import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avat
 import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
 import { isReportSave } from "../../core/artifact-annotations";
-import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
+import { chatHistory, chatTaskSummary, withoutStepOutputs } from "../../core/chat-page";
 import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
 import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../../../shared/usage-tasks";
 import { sanitizeTaskForDisplay } from "../../../shared/phase-audit-display";
@@ -1368,7 +1368,7 @@ export default defineEventHandler(async (event) => {
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
         const { enabled, workStart, workEnd, useNewScheduler, ...visible } = state;
-        const tasks = (query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks).map(sanitizeTaskForDisplay);
+        const tasks = (query.get("stepSummaries") === "1" ? visible.tasks.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : visible.tasks).map(sanitizeTaskForDisplay);
         return {
           ...visible,
           ...(canManage ? { useNewScheduler: useNewScheduler === true } : {}),
@@ -2691,7 +2691,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   }
   if (path[2] === "tasks" && path.length === 3 && method === "GET") {
     const result = await groups.tasks(user, id);
-    return query.get("stepSummaries") === "1" ? { ...result, members: result.members.map((member) => ({ ...member, tasks: member.tasks.map(withoutStepOutputs) })) } : result;
+    return query.get("stepSummaries") === "1" ? { ...result, members: result.members.map((member) => ({ ...member, tasks: member.tasks.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) })) } : result;
   }
   if (path[2] === "tasks" && path[3] === "search" && path.length === 4 && method === "GET") {
     const q = String(query.get("q") || "");

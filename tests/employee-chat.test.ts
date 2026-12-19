@@ -678,6 +678,6 @@ test("complete delivers the cited deliverable body verbatim instead of only the 
     assert(job.result.startsWith(body.trim()) && job.result.includes("证据：已读需求单。"));
     const conclusion = (await store.messages(job.workSession)).at(-1)!;
     assert.equal(conclusion.text, "交付25条用例。\n\n" + body.trim());
-    assert.match((await store.messages(chat.id)).at(-1)!.text!, /完整交付物见任务详情/);
+    assert.equal((await store.messages(chat.id)).at(-1)!.inlineReport, "report");
   } finally { await engine.close(); await store.close(); }
 });

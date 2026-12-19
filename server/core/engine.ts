@@ -2631,6 +2631,7 @@ export class Engine {
     let dmTurnUserSeq = 0;
     let dmTurnTopicTaskId: string | undefined;
     const dmTurnTaskIds = new Set<string>();
+    let dmAcknowledgement = "";
     try {
       session = await this.store.session(key);
       if (session.employeeId) {
@@ -3149,6 +3150,7 @@ export class Engine {
               dmTurnUserSeq = latestChat.seq;
               dmTurnTopicTaskId = latestChat.topicTaskId;
               dmTurnTaskIds.clear();
+              dmAcknowledgement = "";
             }
             if (worker && !session.taskId && !session.groupId && latestUser?.seq && latestUser.seq !== soulObservedSeq && latestUser.runtime !== "turn_aborted") {
               soulObservedSeq = latestUser.seq;
@@ -3776,8 +3778,24 @@ export class Engine {
                 ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
               }
             : undefined;
-        const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics, ...replyWithoutDiag } = reply;
         const isEmployeeDm = Boolean(session.employeeId && !session.taskId && !session.groupId);
+        // A dispatch tool call is a proposal. Publish the normal reply after the
+        // outcome (including a refusal) once, not a second, speculative kickoff.
+        // Inspect/status queries and ordinary conversation keep their text.
+        let proposedAck = "";
+        if (isEmployeeDm && reply.calls?.length && reply.calls.every(c =>
+          c.name === "employee_task_create" || c.name === "employee_task_manage" ||
+          (c.name === "employee" && ["add", "resume", "answer", "stop"].includes(c.arguments?.action)))) {
+          if (reply.calls.length === 1 && reply.calls[0].name === "employee_task_create")
+            proposedAck = reply.text?.trim() || "";
+          reply = { ...reply, text: "" };
+        } else if (isEmployeeDm && !reply.calls?.length && !reply.text?.trim() && !reply.images?.length &&
+                   !state.steer.length && dmAcknowledgement) {
+          // A worker may have put its only response on the create call.
+          reply = { ...reply, text: dmAcknowledgement };
+        }
+        dmAcknowledgement = "";
+        const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
           ? (dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
@@ -4300,6 +4318,8 @@ export class Engine {
               (typeof c.arguments?.id === "string" && c.arguments.id) ||
               "";
             if (touchedId) dmTurnTaskIds.add(touchedId);
+            if (proposedAck && out?.value?.id && !out.value.exists && !out.value.duplicate)
+              dmAcknowledgement = proposedAck;
           }
         }
         // Delivered: terminate any leftover background bash (waitable + detached) and return scene.

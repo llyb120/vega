@@ -130,14 +130,14 @@ test("产物占位和同条续做日志只保存进度；用户明确要导出�
     ];
     for (const stepOutput of placeholders) {
       const result = await submit(stepOutput, stepOutput === empty ? "" : resumeNote);
-      assert.equal(result.toldUser, true);
+      assert.equal(result.toldUser, false);
       assert.equal(result.stepOutput, undefined);
     }
     const saved = (await employee.findTask(id))!;
     assert.deepEqual(saved.plan, plan);
     assert.equal(saved.progress.length, placeholders.length);
     assert.equal(saved.stepOutputs, undefined);
-    assert.equal((await store.messages(chat.id)).filter((m) => m.progress && !m.stepOutput).length, placeholders.length);
+    assert.equal((await store.messages(chat.id)).filter((m) => m.progress && !m.stepOutput).length, 0);
     await assert.rejects(submit({ ...empty, text: "实际产物" }), /step/);
     await assert.rejects(submit({ ...empty, step: 1, ref: 999 }), /非空正文/);
     await assert.rejects(submit({ ...empty, step: 1, ref: 999, text: "实际产物" }), /只能选一个/);

@@ -33,11 +33,23 @@ test("a dispatch is ordinary chat: no announce line and no task card", async () 
   engine.providers.chat = async () => replies[calls++] as any;
   try {
     await engine.run(chat.id, { role: "user", text: "查一下接口地址" });
-    assert.deepEqual(visibleAtEnd[0], ["查一下接口地址", "我去查接口。"], "the first sentence is visible before the tool even runs");
+    assert.deepEqual(visibleAtEnd[0], ["查一下接口地址"], "a dispatch proposal is not an accepted request");
     const shown = employeeChatMessages(await store.messages(chat.id));
-    assert.deepEqual(shown.map((m: any) => m.text), ["查一下接口地址", "我去查接口。", "查到了告诉你。"]);
+    assert.deepEqual(shown.map((m: any) => m.text), ["查一下接口地址", "查到了告诉你。"]);
     assert.ok(!shown.some((m: any) => /已安排|已派单/.test(m.text || "")), "no dispatch announce");
     assert.ok(shown.every((m: any) => !(m.tasks?.length)), "dispatch does not hang a task card");
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("a successful create with a silent follow-up preserves its only acknowledgement", async () => {
+  const { store, engine, chat } = await fixture();
+  let calls = 0;
+  engine.providers.chat = async () => calls++ === 0
+    ? { role: "assistant", text: "我去核对地址。", calls: [{ id: "assign", name: "employee_task_create", arguments: { instructions: "核对地址" } }] }
+    : { role: "assistant", text: "" };
+  try {
+    await engine.run(chat.id, { role: "user", text: "请核对地址" });
+    assert.deepEqual(employeeChatMessages(await store.messages(chat.id)).map((m: any) => m.text), ["请核对地址", "我去核对地址。"]);
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -55,7 +67,7 @@ test("a silent reply after dispatch invents neither 已安排 nor a task card", 
   } finally { await engine.close(); await store.close(); }
 });
 
-test("task_progress tellUser: null means omitted; true posts a quoted milestone without a task card, no time gap, at most 12 times per task", async () => {
+test("task_progress accepts legacy tellUser but ordinary updates stay on the task card", async () => {
   const { store, engine, employee, chat } = await fixture();
   const ctx: any = { kind: "task", taskId: "x" };
   const schema = employeeTools(ctx).find((tool) => tool.name === "task_progress")!.parameters;
@@ -74,22 +86,14 @@ test("task_progress tellUser: null means omitted; true posts a quoted milestone 
     const chatCount = async () => (await store.messages(chat.id)).filter((m) => m.progress).length;
     assert.equal((await employee.execute(id, { action: "progress", text: "silent" })).value.toldUser, false);
     assert.equal(await chatCount(), 0);
-    const first = await employee.execute(id, { action: "progress", text: "开始核对第二季度数据", tellUser: true });
-    assert.equal(first.value.toldUser, true);
-    const posted = (await store.messages(chat.id)).at(-1)!;
-    assert.deepEqual([posted.role, posted.text, posted.progress, posted.tasks, posted.quote?.seq], ["assistant", "开始核对第二季度数据", true, undefined, 1]);
-    const second = await employee.execute(id, { action: "progress", text: "又一条关键里程碑", tellUser: true });
-    assert.equal(second.value.toldUser, true, "no time gap between milestones");
-    assert.equal(await chatCount(), 2);
-    for (let i = 0; i < 11; i++) {
-      await employee.execute(id, { action: "progress", text: "里程碑 " + i, tellUser: true });
+    for (const text of ["开始核对第二季度数据", "正在核对", "正在重试"]) {
+      const result = await employee.execute(id, { action: "progress", text, tellUser: true });
+      assert.equal(result.value.toldUser, false);
+      assert.match(result.value.tellUserSkipped, /stepOutput/);
+      assert.equal(await chatCount(), 0);
+      assert.equal((await employee.state()).tasks[0].progress.at(-1).text, text);
     }
-    assert.equal(await chatCount(), 12, "at most 12 milestones per task");
-    const capped = await employee.execute(id, { action: "progress", text: "超出", tellUser: true });
-    assert.equal(capped.value.toldUser, false);
-    assert.match(capped.value.tellUserSkipped, /12 次/);
-    assert.equal((await employee.state()).tasks[0].progress.at(-1).text, "超出", "progress is saved even when not told");
-  } finally { await engine.close(); await store.close(); }
+  } finally { employee.busy.clear(); await engine.close(); await store.close(); }
 });
 
 test("waiting and approval chat deliveries keep the bound task card", async () => {
@@ -112,6 +116,12 @@ test("waiting and approval chat deliveries keep the bound task card", async () =
       assert.equal(delivery.delivery, true);
       assert.deepEqual(delivery.tasks, [{ id: job.id, title: "Login with code", status: scenario.status }]);
       assert.equal(delivery.progress, undefined);
+      assert(delivery.taskNoticeId && delivery.text?.includes(scenario.arguments.text));
+      await employee.toChat(chat.id, undefined, delivery, true);
+      assert.equal((await store.messages(chat.id)).filter(m => m.delivery).length, 1);
+      await employee.update(s => { employee.task(s, job.id).status = "running"; });
+      await employee.update(s => { employee.task(s, job.id).status = scenario.status; });
+      assert.equal((await employee.findTask(job.id))!.attentionSeq, 2);
     } finally { await engine.close(); await store.close(); }
   }
 });

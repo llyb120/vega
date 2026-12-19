@@ -2117,7 +2117,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
     }
     prepareEmployee(id);
     const params = [];
-    if (!includeOutputs) params.push("stepSummaries=1");
+    if (!includeOutputs) params.push("stepSummaries=1", "chatSummaries=1");
     if (includeAllTasks) params.push("includeAllTasks=1");
     else if (finishedLimit > 50) params.push("finishedLimit=" + finishedLimit);
     let data;
