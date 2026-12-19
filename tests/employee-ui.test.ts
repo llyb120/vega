@@ -30,10 +30,10 @@ test("a requested employee (from the address bar) is loaded directly on refresh"
   await refreshed.loadEmployee();
   assert.equal(refreshed.selectedEmployee.value, "eb");
   assert.equal(refreshed.employee.value.id, "eb");
-  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1"]);
+  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1&chatSummaries=1"]);
   refreshed.calls.length = 0;
   await refreshed.loadEmployee(true);
-  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1"]);
+  assert.deepEqual(refreshed.calls, ["/employees", "/employees/eb?stepSummaries=1&chatSummaries=1"]);
   const first = employeeWorkspace();
   await first.loadEmployee();
   assert.equal(first.selectedEmployee.value, "ea", "no request: the first visible employee");

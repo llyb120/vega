@@ -22,12 +22,25 @@ export function requestText(text: string, keepLinks = false) {
   return keepLinks ? plain : plain.replace(/https?:\/\/\S+/g, " ").trim();
 }
 
+export function declinesNewTask(request: string) {
+  return /(?:不要|不用|不必|无需|别|暂不)(?:再)?(?:派单|开任务|建任务|新建任务|创建任务)/.test(request);
+}
+
+/** Explicitly conversational requests stay readable even if a model tries to dispatch work.
+ * The caller passes the unquoted, currently addressed request, never the proposed task. */
+export function discussionOnly(request: string) {
+  return /(?:^|[，,。!！?？、\s]|请|我)(?:只|仅)(?:想|是|要|需)?(?:讨论|聊聊|谈谈|听听建议|提建议|给建议)/.test(request) ||
+    /^(?:请|能否|能不能|可以)?(?:给我|给|提)(?:一)?(?:点|个|些)(?:意见|建议)(?:吗|吧|呢)?[。!?\s]*$/.test(request) ||
+    /(?:不要|不用|不必|无需|别|暂不)(?:再|实际|真的)?(?:执行|动手|开工)(?:了|任务)?(?:$|[，,。!！?？、\s])/.test(request);
+}
+
 export function groupIntent(message: Message) {
   if (message.role !== "user" || message.author?.kind !== "user" || !message.actorId ||
       message.author.id !== message.actorId || message.notice || message.delivery || message.progress ||
       message.stepOutput || message.tasks?.length || message.error) return "notice";
   const body = requestText(message.text || "").replace(/@(?:\{[^}]+\}|[^\s,。!?、:;]+)/g, " ").replace(/^[\s,。!?、:;]+/, "").trim();
   if (message.newTask && !body && (message.images?.length || message.files?.length)) return "work";
+  if (!message.newTask && discussionOnly(body)) return "notice";
   if (!body || /^(?:公告|群公告|通知|转发|抄送|引用|进展同步|进度同步|部分交付|审批回执|建议|FYI|CC)(?:[:\s]|$)/i.test(body) ||
       /(?:仅|只是?|纯)(?:做)?(?:通知|同步|提醒|讨论|转发|分享|供参考|告知|抄送|知会|供知悉)|(?:请|供)(?:大家)?(?:知悉|知晓|参考|了解|留意|关注一下|注意查收)|^(?:建议|请(?:注意|知会|转告|转发|通知|抄送))|(?:供参考|周知|阅悉|无需回复)/.test(body) ||
       /(?:不用|无需|禁止|暂不|不要|别|不可|不必)(?:再|自动)?(?:派单|开工|执行|建单|开单|处理|行动|动手|做任务|创建任务)|(?:已完成|已交付|已提交|已处理|正在处理|进行中)[。!\s]*$/.test(body)) return "notice";
@@ -37,6 +50,7 @@ export function groupIntent(message: Message) {
       /(?:问下|问一下|查下|查一下|看下|看看|查询|同步一下|汇报).{0,12}(?:进度|进展|状态|已有结果)/.test(body)) return "status";
   if (message.newTask) return "work";
   if (/(?:继续|接着|续做|恢复|补充|追加|再补|一并|接上|暂停|停止|停下|取消|接续|重试|重做|重跑|重启原|\bresume\b)/i.test(body)) return "manage";
+  if (declinesNewTask(body)) return "notice";
   if (parseExplicitSchedule(body, message.at || Date.now())) return "work";
   // Require an actual request. Neither the narrator's reason nor a model's proposed instructions qualify.
   if (/(?:请(?!问)|麻烦|帮我|帮忙|负责|安排|分工|委派|交给|派给|派单|劳烦|查一下|看看|看下|跑一下|处理一下|做个|做一下)/.test(body) ||

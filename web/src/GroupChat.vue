@@ -1466,7 +1466,7 @@ async function fetchWork(signal) {
   const req = ++workReq;
   workLoading.value = true;
   try {
-    const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`, "GET", undefined, { signal, priority: "low" });
+    const result = await props.api(`/groups/${id}/tasks?stepSummaries=1&chatSummaries=1`, "GET", undefined, { signal, priority: "low" });
     if (props.groupId === id && req === workReq) workMembers.value = result.members || [];
   } finally {
     if (req === workReq) workLoading.value = false;
