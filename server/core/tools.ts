@@ -1454,6 +1454,10 @@ export class Tools {
       const strip = ["write", "edit", "mcp", "polaris"];
       result = defs.filter((def) => !strip.includes(def.name));
     }
+    if (this.session.novaChecks) {
+      const allowed = new Set(["code_agent", "bash", "bash_poll", "task_brief", "task_progress", "task_complete", "phase_context", "ask_parent", "task_wait"]);
+      result = result.filter(def=>allowed.has(def.name));
+    }
     deepFreeze(result);
     this.defsCache = { key: cacheKey, defs: result };
     return result;
@@ -1461,7 +1465,7 @@ export class Tools {
   /** Synchronous phase handoff. Use the resolved execution endpoint, not host credentials or a second model. */
   async runCodingCLI(cli: CodingCLI, handoff: string, endpoint?: ExecutionEndpoint): Promise<Outcome> {
     await this.engine.tokenBudget.assertCanInvoke();
-    assert(!this.session.readOnly && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
+    assert(!this.session.novaChecks && !this.session.readOnly && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
     const resolved = endpoint || await this.resolveEndpoint();
     const agent = resolved.agent;
     const cloud = resolved.cloud;
@@ -1806,6 +1810,10 @@ export class Tools {
   private async executeInner(call: Call, model: Model): Promise<Outcome> {
     this.signal.throwIfAborted();
     assert(!Object.hasOwn(call.arguments || {}, "__invalidJson"), "工具参数不是合法 JSON 对象，本次调用未执行。请修正 __invalidJson 中的原始参数后重新调用；字符串值必须加双引号（如 \"none\"），不要重放已成功的工具调用。");
+    if (this.session.novaChecks) {
+      assert(!this.session.localAgent && (!call.arguments?.target || call.arguments.target === "cloud"), "独立验收禁止转移执行端");
+      if (call.name === "bash") assert(this.session.phaseRole === "code_agent" && this.session.novaChecks.includes(call.arguments.command), "只允许执行仓库已授权的验收命令");
+    }
     if (CHROME_TOOLS.has(call.name)) this.assertBrowserScene(call.name);
     const definition = (await this.definitions(model)).find((t) => t.name === call.name);
     assert(definition, "Tool unavailable in this scene");
@@ -2026,6 +2034,7 @@ export class Tools {
       }
       resolvedEndpoint = await this.resolveEndpoint(a);
       const agent = resolvedEndpoint.agent;
+      if (this.session.novaChecks) assert(!agent && (resolvedEndpoint.cwd || this.session.cwd) === this.session.cwd, "验收工作区不匹配");
       let scopeCwd: string | undefined;
       let containerRoot = false;
       if (!agent && resolvedEndpoint.cloud && resolvedEndpoint.cwd) {

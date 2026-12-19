@@ -8,6 +8,7 @@ import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { REVIEW_MEMORY_KIND } from "./store";
 import { Context } from "./context";
+import { beforeVerification } from "./nova-git";
 import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addReviewReminder, isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
@@ -4381,6 +4382,7 @@ export class Employee {
   private attachToChain(s: EmployeeState, source: Task, relation: TaskEdgeKind, branchLabel?: unknown, explicitChainTitle?: unknown): TaskChainFields {
     const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(source.sealedFrom || "");
     const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
+    assert(!source.novaTaken, SEALED_MESSAGE);
     const allowSealedRetry =
       source.status === "sealed" &&
       relation === "retry" &&
@@ -5258,6 +5260,7 @@ export class Employee {
                     "周期定时任务派发独立任务时不能以定时子任务或定时派生任务作为父节点建链",
                   );
                 }
+                assert(!source.novaTaken, SEALED_MESSAGE);
                 const effectiveStatus = source.status === "sealed" ? (source.sealedFrom || "sealed") : source.status;
                 const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(effectiveStatus);
                 const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
@@ -9430,6 +9433,10 @@ export class Employee {
         cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined,
         cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
       if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id) || this.sleepCancelledTasks.has(planned.id)) return;
+      if (planned.novaVerify) {
+        assert(cfgOwnerId && cfgOwnerId === initial.ownerId && !computer && !externalCoding(cfg as Config), "独立验收需要当前账户的 Vega 内置编码环境");
+        await beforeVerification(cfgOwnerId, this.employeeId, planned);
+      }
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
         const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });
         if (cloud) {
@@ -9486,6 +9493,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
           ...(enable ? { asyncCoordinator: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
