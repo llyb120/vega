@@ -122,6 +122,32 @@ test("isolated browser and UI work overlap when allowed, then respect browser co
   }
 });
 
+test("the two-expert limit belongs to each task, not the account or the number of requested jobs", async () => {
+  const active = new Map<string, number>(), peaks = new Map<string, number>();
+  let total = 0, peak = 0;
+  let unblock!: () => void;
+  const gate = new Promise<void>(r => { unblock = r; });
+  const tasks = ["a", "b"].map(taskId => new AsyncCoordinator({ ...parent, ownerId: "same", taskId }, 6, 2, async () => {
+    const n = (active.get(taskId) || 0) + 1;
+    active.set(taskId, n); peaks.set(taskId, Math.max(peaks.get(taskId) || 0, n));
+    peak = Math.max(peak, ++total);
+    await gate;
+    total--; active.set(taskId, active.get(taskId)! - 1);
+    return { outcome: { value: { status: "completed" } } };
+  }, assert.fail, passthrough, undefined, () => 2));
+  try {
+    for (const coordinator of tasks) {
+      for (const name of ["one", "two", "three"]) coordinator.accept(request(name, { scene: "computer" }));
+      coordinator.launch();
+    }
+    await new Promise<void>(r => setImmediate(r));
+    assert.equal(peak, 4);
+    assert.deepEqual([...peaks.values()], [2, 2]);
+  } finally {
+    unblock(); await Promise.all(tasks.map(c => c.close()));
+  }
+});
+
 test("later independent coverage can join an isolated expert, only its own stage may be used as a reply alias", async () => {
   const store = await Store.open(":memory:");
   const main = await store.newSession(parent);

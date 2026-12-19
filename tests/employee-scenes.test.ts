@@ -1473,7 +1473,7 @@ test("recoverPending preserves child phaseSession, evidence, and code restorePoi
   }
 });
 
-test("same-turn parallel browser_agent calls run concurrently with isolation notice, cap per-batch browser concurrency at 3, and clarify parallel tool descriptions", async () => {
+test("same-turn parallel browser_agent calls run concurrently with isolation notice, cap per-task browser concurrency at 2, and clarify parallel tool descriptions", async () => {
   const { store, engine, add, segment } = await fixture();
   engine.maxBrowserConcurrentOverride = 3;
   let activeBrowsers = 0, peakBrowsers = 0, completedBrowsers = 0;
@@ -1488,7 +1488,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
         coordinatorTurn++;
         if (coordinatorTurn === 1) {
           const browserDef = defs.find((d) => d.name === "browser_agent")!;
-          assert(browserDef.description.includes("同批并发 2–3 个 browser_agent"));
+          assert(browserDef.description.includes("按需同批并发最多 2 个 browser_agent"));
           assert.equal(browserDef.parameters.properties._after?.type, "array");
           assert(browserDef.parameters.properties._after.description.includes("1-based"));
           return {
@@ -1512,7 +1512,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
       noticesSeen.push(rows.some((r) => r.runtime === "dynamic" && r.text?.includes("[并发标签隔离]")));
       activeBrowsers++;
       peakBrowsers = Math.max(peakBrowsers, activeBrowsers);
-      if (peakBrowsers >= 3) releaseWave();
+      if (peakBrowsers >= 2) releaseWave();
       await Promise.race([waveReady, new Promise((r) => setTimeout(r, 80))]);
       await new Promise((r) => setTimeout(r, 25));
       activeBrowsers--;
@@ -1523,7 +1523,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
     const done = await segment(await add("parallel multi-page browser checks"));
     assert.equal(done.status, "done");
     assert.equal(completedBrowsers, 5);
-    assert.equal(peakBrowsers, 3, "same-batch browser_agent concurrency must overlap up to 3 without overloading a single Chrome");
+    assert.equal(peakBrowsers, 2, "a task must not exceed two simultaneous browser experts even with a higher override");
     assert.deepEqual(noticesSeen, [true, true, true, true, true]);
   } finally {
     await engine.close();

@@ -65,7 +65,7 @@ import {
   type CopyEmployeeInput,
   type CopyEmployeeResult,
 } from "./employee-copy";
-import type { Chrome } from "./chrome";
+import { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, type Emit } from "./provider";
 import { TokenBudgetGuard, isTokenBudgetTrippedError } from "./token-budget";
@@ -5328,7 +5328,15 @@ export class Engine {
         () => this.browserCapacity.delete(owner));
       this.browserCapacity.set(owner, capacity);
     }
-    return capacity.enter(this.resolveMaxBrowserConcurrent({ ...session, localBrowser: false }, slots, [call]), signal);
+    // Per-task fanout is enforced by the local phase pool. Other tasks on the same
+    // browser should see its actual shared resource budget, not this task’s cap.
+    const localLimit = this.resolveMaxBrowserConcurrent({ ...session, localBrowser: false }, slots, [call]);
+    const configured = this.maxBrowserConcurrentOverride ?? Number(process.env.VEGA_MAX_BROWSER_CONCURRENT);
+    const profileLimit = session.taskId && call.name === "browser_agent" && localLimit > 1
+      ? Math.min(Chrome.configuredMaxHeadlessTabs(), availableParallelism(),
+        Number.isInteger(configured) && configured > 0 ? configured : Infinity)
+      : localLimit;
+    return capacity.enter(profileLimit, signal);
   }
 
   browserPressure(session: Session) {
@@ -5362,13 +5370,13 @@ export class Engine {
     maxPhaseConcurrent: number,
     browserCalls: readonly Call[] = [],
   ): number {
+    const experts = Boolean(session.taskId && browserCalls.length && browserCalls.every(c => c.name === "browser_agent"));
+    const taskLimit = session.taskId && browserCalls.some(c => c.name === "browser_agent")
+      ? Math.min(2, maxPhaseConcurrent) : maxPhaseConcurrent;
     const scope = this.browserConcurrencyScope(session);
     if (this.isBrowserSerialThrottled(scope)) return 1;
     const envRaw = process.env.VEGA_MAX_BROWSER_CONCURRENT;
     const explicit = this.maxBrowserConcurrentOverride ?? (envRaw ? Number(envRaw) : undefined);
-    if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) {
-      return Math.min(explicit, maxPhaseConcurrent);
-    }
     const callTargetsCloudHeadless = (c: Call) => {
       const target = typeof c.arguments?.target === "string" ? c.arguments.target.trim() : "";
       const hasClient = typeof c.arguments?.clientId === "string" && !!c.arguments.clientId.trim();
@@ -5380,13 +5388,15 @@ export class Engine {
       ? browserCalls.some(callTargetsCloudHeadless)
       : !session.localBrowser && !(session.localAgent && session.localBrowser === undefined);
     const isServerPrivateHeadless = anyCloudHeadless && Boolean(session.employeeId || session.taskId || cloudFor(session));
+    if (isServerPrivateHeadless && experts && Chrome.configuredMaxHeadlessTabs() === 1) return 1;
+    if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) return Math.min(explicit, taskLimit);
     if (isServerPrivateHeadless) {
       const isolatedChecks = session.asyncCoordinator && browserCalls.length &&
         browserCalls.every(c => c.name === "browser_agent" && c.arguments.coverage === true);
       const maxTabs = Number(process.env.VEGA_MAX_HEADLESS_TABS);
-      return isolatedChecks && maxTabs !== 1 && availableParallelism() >= 2 ? Math.min(2, maxPhaseConcurrent) : 1;
+      return (experts || isolatedChecks) && maxTabs !== 1 && availableParallelism() >= 2 ? Math.min(2, taskLimit) : 1;
     }
-    return Math.min(3, maxPhaseConcurrent);
+    return Math.min(3, taskLimit);
   }
   isBrowserSerialThrottled(scope: string, now = Date.now()) {
     const entry = this.browserSerialThrottle.get(scope);
