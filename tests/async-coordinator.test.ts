@@ -122,7 +122,42 @@ test("isolated browser and UI work overlap when allowed, then respect browser co
   }
 });
 
-test("later independent coverage can join an isolated expert, only its own stage may be used as a reply alias", async () => {
+test("an unspecified browser workflow stays serial even when another delegate supplies a scope", async () => {
+  const events: string[] = [];
+  const coordinator = new AsyncCoordinator(parent, 3, 2, async call => {
+    events.push("start " + call.id);
+    await new Promise(resolve => setImmediate(resolve));
+    events.push("finish " + call.id);
+    return { outcome: { value: { status: "completed" } } };
+  }, assert.fail, passthrough, undefined, () => 2, async () => () => {});
+  coordinator.accept(request("form", { scene: "computer", scope: undefined }));
+  coordinator.accept(request("summary", { scene: "computer" }));
+  assert.throws(() => coordinator.accept(request("again", { scene: "computer", scope: "summary" })), /同一范围/);
+  coordinator.launch();
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+  await coordinator.close();
+  assert.deepEqual(events, ["start form", "finish form", "start summary", "finish summary"]);
+});
+
+test("UI polish and coding writes to the same checkout stay serialized with two browser slots", async () => {
+  const root: Session = { ...parent, phaseToolsFrozen: ["code_agent", "ui_polish_agent"] };
+  const events: string[] = [];
+  const coordinator = new AsyncCoordinator(root, 4, 2, async call => {
+    events.push("start " + call.id);
+    await new Promise(resolve => setImmediate(resolve));
+    events.push("finish " + call.id);
+    return { outcome: { value: { status: "completed" } } };
+  }, assert.fail, passthrough, undefined, () => 2);
+  coordinator.accept(request("code"));
+  coordinator.accept(request("styles", { scene: "ui_polish" }));
+  coordinator.accept(request("theme", { scene: "ui_polish", cwd: root.cwd + "/." }));
+  coordinator.launch();
+  for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+  await coordinator.close();
+  assert.deepEqual(events, ["start code", "finish code", "start styles", "finish styles", "start theme", "finish theme"]);
+});
+
+for (const coverage of [false, true]) test("later independent work can join an isolated expert, coverage=" + coverage, async () => {
   const store = await Store.open(":memory:");
   const main = await store.newSession(parent);
   const live: string[] = [];
@@ -138,11 +173,11 @@ test("later independent coverage can join an isolated expert, only its own stage
   }, assert.fail, passthrough, undefined, () => 2, async c => () => { admissions.push(c.id); });
   try {
     coordinator.seq = 1;
-    const w = coordinator.accept(request("left", { scene: "computer", coverage: true })).phaseWork!;
+    const w = coordinator.accept(request("left", { scene: "computer", coverage })).phaseWork!;
     coordinator.launch();
     await new Promise<void>(r => setImmediate(r));
     coordinator.seq = 2;
-    coordinator.accept(request("right", { scene: "computer", coverage: true }));
+    coordinator.accept(request("right", { scene: "computer", coverage }));
     coordinator.launch();
     await new Promise<void>(r => setImmediate(r));
     assert.deepEqual(live, ["left", "right"]);

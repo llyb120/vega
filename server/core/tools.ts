@@ -1291,7 +1291,7 @@ export class Tools {
         if (scenes.length) defs.push(
           schema("delegate", "委派独立专家，受理后异步返回。相同场景、范围、权限和位置复用会话。", {
             scene: { type: "string", enum: scenes }, task: { type: "string", maxLength: 8000 },
-            scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
+            scope: { type: "string", maxLength: 160, description: "稳定的仓库或独立页面/流程标识。同一表单或依赖流程沿用同一标识。" },
             cwd: { type: "string", description: "目标工作目录绝对路径" },
             readOnly: { type: "boolean", description: "仅编码可用" },
             coverage: { type: "boolean", description: "多项需求、代码模块、测试矩阵、页面、视觉或数据核查时启用。专家增量维护带证据的清单并反向查漏。" },
@@ -3147,6 +3147,14 @@ export class Tools {
       },
     };
   }
+  private serverExpert() {
+    const { asyncCoordinator, ownerId, localBrowser, phaseRole } = this.session;
+    if (!asyncCoordinator || !ownerId || localBrowser || (phaseRole !== "browser_agent" && phaseRole !== "ui_polish_agent")) return;
+    return {
+      awaitingTabs: (owners: Set<string>) => this.engine.browserExpertsAwaitingTabs(ownerId, owners),
+      protectedTags: (tags: string[]) => this.engine.taskTabs.blockedTags(tags, undefined),
+    };
+  }
   private async uiChromeContext(toolName: string) {
     this.assertBrowserScene(toolName);
     if (this.session.taskId) {
@@ -3162,6 +3170,7 @@ export class Tools {
       blockedTags: (tags: string[]) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set<string>()),
       closed: (tag: string) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
       exclusive: !!this.engine.active?.has(this.session.id),
+      expert: this.serverExpert(),
     };
     return { browser, hooks };
   }
@@ -3311,8 +3320,8 @@ export class Tools {
     if (a.operation === "browser_download" && typeof a.sheet === "string" && a.sheet.trim()) {
       return await this.remoteRangeXlsx(browser, a);
     }
-    const inventory = !!(this.session.asyncCoordinator && this.coverage && this.activePhaseRole === "browser_agent" &&
-      !this.session.localBrowser && this.session.ownerId);
+    const expert = this.serverExpert();
+    const inventory = !!(expert && this.coverage && this.activePhaseRole === "browser_agent");
     const result = await browser.execute(
       this.session.id,
       this.session.cwd,
@@ -3326,14 +3335,15 @@ export class Tools {
         blockedTags: (tags) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set()),
         closed: (tag) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
         exclusive: !!this.engine.active?.has(this.session.id),
+        expert,
         ...(inventory ? { inventory: true } : {}),
         ...(a.record === true && !this.engine.uiPatches?.activeCount(this.session.id) && await findFfmpegBinaries() ? { clips: this.clips } : {}),
       },
     ).catch((error: unknown) => {
-      if (inventory && /timeout|超时/i.test(String(error))) this.engine.browserPressure(this.session);
+      if (expert && /timeout|超时/i.test(String(error))) this.engine.browserPressure(this.session);
       throw error;
     });
-    if (inventory && (result.screenshotError || result.viewError)) this.engine.browserPressure(this.session);
+    if (expert && (result.screenshotError || result.viewError)) this.engine.browserPressure(this.session);
     this.browserTab = result.tab || result.tabTag || a.tabTag || a.tab || this.browserTab;
     const images: Outcome["images"] = [];
     for (const im of result.images || []) {

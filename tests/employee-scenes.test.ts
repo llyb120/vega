@@ -2314,3 +2314,84 @@ test("only an explicit authorized close of a review hold stops it and keeps its 
     assert.equal(main, 6);
   } finally { await engine.close(); await store.close(); }
 });
+
+test("new scheduler: one simple check stays single, independent ordinary browser delegates use separate tabs", { timeout: 60000 }, async t => {
+  const { availableParallelism, loadavg, cpus, freemem } = await import("node:os");
+  const ready = await fixture();
+  const { engine, store, add, segment } = ready;
+  t.after(async () => { await engine.close(); await store.close(); });
+  await enableScheduler(ready);
+  const serial = availableParallelism() < 2 || Chrome.configuredHeadlessTabs() === 1 ||
+    Number(process.env.VEGA_MAX_BROWSER_CONCURRENT) === 1 || loadavg()[0] >= cpus().length * 0.9 ||
+    Math.min(freemem(), process.availableMemory()) < 768 * 1024 * 1024;
+  const origin = "https://fixture.test";
+  const pages: string[] = [];
+  let resolvePair!: () => void;
+  const both = new Promise<void>(resolve => { resolvePair = resolve; });
+  let simultaneous = 0, peak = 0;
+  const probe = async (page: string) => {
+    pages.push(page);
+    peak = Math.max(peak, ++simultaneous);
+    if (simultaneous === 2) resolvePair();
+    if (page !== "simple") {
+      if (serial) await new Promise(resolve => setImmediate(resolve));
+      else await Promise.race([both, new Promise(resolve => setTimeout(resolve, 2000).unref())]);
+    }
+    simultaneous--;
+    return page;
+  };
+  const bridge = new ChromeBridge(true);
+  const chrome = new Chrome(store, bridge, "");
+  bridge.status = () => ({ connected: true } as any);
+  const tabs: { tag: string; url: string }[] = [];
+  let counter = 0;
+  bridge.request = async (op: string, a: any) => {
+    if (op === "open") tabs.push({ tag: "C" + ++counter, url: a.url });
+    if (op === "eval") return { value: await probe(tabs.find(tab => tab.tag === a.tabTag)!.url.slice(origin.length + 1)) };
+    if (op === "close_tab") tabs.splice(tabs.findIndex(tab => tab.tag === a.tabTag), 1);
+    return { tabTag: tabs.at(-1)?.tag, tabs: [...tabs] };
+  };
+  engine.browsers.get = async () => chrome;
+  engine.browsers.peek = () => chrome;
+  const checks: string[][] = [["simple"], ["left", "right"]];
+  const sessions = new Set<string>(), tags = new Set<string>();
+  const seen = new Set<string>();
+  const errors: string[] = [];
+  engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, id, _cache, _defer, _scope, scene) => {
+    if (scene === "delivery-review" || scene === "delivery-precheck") return approveTestReceipts(rows);
+    if (model.selection === "p/vision") {
+      const page = (await store.session(id!)).phaseCallId!;
+      sessions.add(id!);
+      const open = rows.find(m => m.name === "browser_tabs");
+      if (!open) return call("open", "browser_tabs", { action: "goto", url: origin + "/" + page, view: false });
+      if (open.error) { errors.push(open.text!); return { role: "assistant", text: "无法打开" }; }
+      const tab = parseToolJson(open.text!).tab;
+      tags.add(tab);
+      const result = rows.find(m => m.name === "browser_eval");
+      if (!result) return call("read", "browser_eval", { tab, code: 'fetch("/probe" + location.pathname).then(r => r.text())' });
+      if (result.error || !result.text?.includes(page)) errors.push(result.text!);
+      return { role: "assistant", text: "核对完毕 " + page };
+    }
+    if (!seen.has(id!)) {
+      seen.add(id!);
+      return { role: "assistant", calls: checks.shift()!.map(page => ({ id: page, name: "delegate",
+        arguments: { scene: "computer", task: "检查 " + origin + "/" + page, scope: page } })) };
+    }
+    const log = await store.messages(id!);
+    if (log.filter(m => m.role === "user" && m.phaseWork).length < log.filter(m => m.role === "tool" && m.phaseWork).length)
+      return { role: "assistant", text: "等候其余核查" };
+    if (log.filter(m => m.role === "assistant").length > 9) throw Error("unexpected model retry");
+    return completed(rows);
+  };
+  assert.equal((await segment(await add("检查一页"))).status, "done");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(pages, ["simple"]);
+  assert.equal(sessions.size, 1);
+  assert.equal((await segment(await add("独立核对两页"))).status, "done");
+  assert.deepEqual(errors, []);
+  assert.equal(sessions.size, 3);
+  assert.deepEqual(pages.sort(), ["left", "right", "simple"]);
+  assert.equal(tags.size, 3);
+  assert.equal(peak, serial ? 1 : 2);
+  assert.equal(engine.browserExpertsAwaitingTabs("owner", new Set()), 0);
+});

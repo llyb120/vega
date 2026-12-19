@@ -103,3 +103,80 @@ test("engine dynamically binds per-owner SOCKS proxy only when that same account
   assert.equal(alice.proxyEvents.at(-1), null, "suspending Alice's client switches Alice's Chrome back to direct");
   assert.equal(bob.proxyEvents.length, bobCountBefore, "Alice's client changes never touch Bob's Chrome");
 });
+
+test("ordinary tasks across bots share admission, tab pressure, UI exclusion and CDP cooldown", { timeout: 10000 }, async t => {
+  const { availableParallelism, loadavg, cpus } = await import("node:os");
+  if (availableParallelism() < 2 || process.availableMemory() < 768 * 1024 * 1024 || loadavg()[0] >= cpus().length * 0.9)
+    return t.skip("requires room for two workers");
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  const previous = process.env.VEGA_MAX_BROWSER_CONCURRENT;
+  delete process.env.VEGA_MAX_BROWSER_CONCURRENT;
+  t.after(async () => {
+    if (previous !== undefined) process.env.VEGA_MAX_BROWSER_CONCURRENT = previous;
+    else delete process.env.VEGA_MAX_BROWSER_CONCURRENT;
+    await engine.close(); await store.close();
+  });
+  const chrome = new Chrome(store, new ChromeBridge(true), "");
+  chrome.maxHeadlessTabs = 3;
+  engine.browsers.peek = key => key === "user_alice" ? chrome : undefined;
+  const sessions = await Promise.all(["a", "b", "c", "d"].map(employeeId => store.newSession({
+    ownerId: "alice", employeeId, taskId: "task-" + employeeId, asyncCoordinator: true,
+  })));
+  const started: string[] = [];
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+  const enter = async (i: number, name = "browser_agent", signal = new AbortController().signal) => {
+    const id = sessions[i].employeeId!;
+    const lease = await engine["admitBrowser"](sessions[i], 4, { name, id, arguments: {} }, signal);
+    assert(lease);
+    lease.bindStage!(id);
+    started.push(id);
+    return lease;
+  };
+  const a = await enter(0);
+  chrome.tabOwners.set("left", "a");
+  chrome.tabOwners.set("middle", "a");
+  const b = await enter(1);
+  assert.deepEqual(started, ["a", "b"], "two tabs plus one free tab allow an independent job");
+  const cancel = new AbortController();
+  const c = enter(2, "browser_agent", cancel.signal);
+  await tick();
+  assert.deepEqual(started, ["a", "b"], "a third bot must wait");
+  cancel.abort();
+  await assert.rejects(c, /aborted/i);
+  b();
+  chrome.tabOwners.set("right", "a");
+  const queued = enter(3);
+  await tick();
+  assert.deepEqual(started, ["a", "b"], "a multi-tab worker has filled the profile");
+  chrome.releaseTabs("a");
+  a();
+  (await queued)();
+
+  const first = await enter(0);
+  const ui = enter(1, "ui_polish_agent");
+  await tick();
+  assert.equal(started.at(-1), "a", "UI has no extra permit");
+  first();
+  (await ui)();
+  chrome.maxHeadlessTabs = 1;
+  process.env.VEGA_MAX_BROWSER_CONCURRENT = "4";
+  const solo = await enter(0), waitingForTab = enter(1);
+  await tick();
+  assert.equal(started.at(-1), "a", "an explicit override cannot create a second physical tab");
+  solo();
+  (await waitingForTab)();
+  delete process.env.VEGA_MAX_BROWSER_CONCURRENT;
+  chrome.maxHeadlessTabs = 3;
+  const x = await enter(0), y = await enter(1);
+  const waiting = enter(2);
+  await tick();
+  engine.recordBrowserCdpContention("cloud:alice", true, "timeout");
+  x();
+  await tick();
+  assert.equal(started.at(-1), "b", "already queued work observes the cooldown");
+  y();
+  (await waiting)();
+  assert.equal(engine.browserExpertsAwaitingTabs("alice", new Set()), 0);
+});

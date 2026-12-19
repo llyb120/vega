@@ -1,3 +1,4 @@
+import type { BrowserLease } from "./browser-capacity";
 import type { Consultation, TaskAdvisors } from "./task-advisors";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import assert from "node:assert/strict";
@@ -19,7 +20,8 @@ export const COORDINATOR_RULES = [
   "其他提示中的 code_agent、browser_agent、ui_polish_agent 分别对应上述场景，调用统一使用 delegate。",
   "含多项需求、文件、接口、测试用例、视图或验收条件时，用 task_brief(op=coverage) 维护检查项，按实做批量引用回执并反向查漏。可随新发现扩展，不按次数证明工作量。",
   "按对象和验收条件批量核对，独立读取同轮有界并行，避免串行探测再重复下载。一次提取完整记录（来源、对象、字段、单位、原文），表格按行核对，保留错误和退出码。只对缺口补查，不要反复截取同一批数据。",
-  "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家，独立范围并行。只读源码调研加 readOnly=true。",
+  "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家。只读源码调研加 readOnly=true。",
+  "简单网页检查由一位专家做完。同一页面、表单、登录或前后依赖的流程使用同一 scope，按顺序操作。只有各自能使用独立标签、互不影响且能节省时间时，才按不同 scope 并发委派。不要为用满名额拆分工作。",
   "先分清主会话与各专家负责的范围，已委派的项目不再用 bash 重查，除非有具体疑点。独立命令可并行，依赖文件生成的命令必须用 _after。后台命令自动交回，不反复 bash_poll。",
   "用户收窄范围后仅交付最新要求，保留已取证事实，停止被撤销的核查。不要重新唤醒无关专家补旧清单，直接提交现有正文给审计核实范围变化。",
   "专家维护一份核查清单。根据 evidence.coverage 的待查项和受阻原因决定下一步，用 send_message 在原会话只补缺口，禁止按页面拆任务或重复抄入计划。",
@@ -44,8 +46,16 @@ export type Work = {
 };
 type Job = { work: Work; call: Call; more: boolean };
 type Result = { work: Work; outcome: Outcome };
-type Run = (call: Call, phase: AgentPhase, control: AbortController, onStage: (id: string) => void, concurrentBrowser: boolean) =>
+type Run = (call: Call, phase: AgentPhase, control: AbortController, onStage: (id: string) => void, concurrentBrowser: boolean, overlapped?: () => boolean) =>
   Promise<{ outcome: Outcome; stageId?: string; circuitBroken?: boolean; shareCircuitBreakAcrossBatch?: boolean }>;
+
+export function serverBrowser(session: Pick<Session, "localBrowser" | "localAgent">, call?: Call) {
+  const { clientId } = call?.arguments ?? {};
+  const target = typeof call?.arguments?.target === "string" ? call.arguments.target.trim() : "";
+  if (target === "cloud") return true;
+  if (target === "client" || (typeof clientId === "string" && clientId.trim())) return false;
+  return !session.localBrowser && !(session.localAgent && session.localBrowser === undefined);
+}
 
 function checked(value: unknown, max: number) {
   assert(typeof value === "string" && value.trim() && value.length <= max, "缺少参数或内容过长");
@@ -86,7 +96,7 @@ export class AsyncCoordinator {
     private redact: (text: string) => string,
     private advisors?: TaskAdvisors,
     private browserLimit: (calls: Call[]) => number = () => 1,
-    private browserAdmission?: (call: Call, signal: AbortSignal) => Promise<(() => void) | undefined>,
+    private browserAdmission?: (call: Call, signal: AbortSignal, scope?: string) => Promise<BrowserLease | undefined>,
   ) {
     this.pool = new AbortableSlotQueue(concurrency);
     this.code = new AbortableSlotQueue(codeConcurrency);
@@ -224,11 +234,16 @@ export class AsyncCoordinator {
       this.running.set(ref.id, job);
     }
     this.waitForSteer = false;
-    const browsers = [...this.staged.values()].filter(j => j.work.phase.name !== "code_agent").map(j => j.call);
-    // Never start an isolated tab alongside an earlier non-isolated browser operation.
+    const browserJobs = [...this.staged.values()].filter(j => j.work.phase.name !== "code_agent");
+    const browsers = browserJobs.map(j => j.call);
     const idle = !this.browser.activeCount && !this.browser.queuedCount;
-    const isolatedChecks = this.browserAdmission && browsers.every(c => c.name === "browser_agent" && c.arguments.coverage);
-    const mayShare = browsers.length && (idle ? browsers.length > 1 || isolatedChecks : this.isolated);
+    // New ordinary server checks need an independent scope before they can share
+    // this task. A single eligible expert can be joined later without pre-opening tabs.
+    const unscoped = browserJobs.some(({ work, call }) => call.name === "browser_agent" &&
+      !work.scope && !work.coverage && serverBrowser(this.session, call));
+    const isolatedChecks = this.browserAdmission && browsers.every(c => c.name === "browser_agent" &&
+      (c.arguments.coverage || serverBrowser(this.session, c)));
+    const mayShare = browsers.length && !unscoped && (idle ? browsers.length > 1 || isolatedChecks : this.isolated);
     const limit = mayShare ? this.browserLimit(browsers) : 1;
     if (browsers.length) {
       this.isolated = limit > 1;
@@ -297,10 +312,10 @@ export class AsyncCoordinator {
       slots.unshift(this.writers.get(path)!);
     }
     const held: AbortableSlotQueue[] = [];
-    let release: (() => void) | undefined;
+    let release: BrowserLease | undefined;
     try {
       for (const slot of slots) { await slot.acquire(this.control.signal); held.push(slot); }
-      if (!code) release = await this.browserAdmission?.(call, this.control.signal);
+      if (!code) release = await this.browserAdmission?.(call, this.control.signal, work.scope);
       await this.pool.acquire(this.control.signal);
       held.push(this.pool);
       this.control.signal.throwIfAborted();
@@ -309,7 +324,10 @@ export class AsyncCoordinator {
         return;
       }
       const start = Date.now();
-      const result = await this.run(call, work.phase, this.control, id => this.stages.set(work.id, id), !code && batch.concurrentBrowser);
+      const result = await this.run(call, work.phase, this.control, id => {
+        this.stages.set(work.id, id);
+        release?.bindStage?.(id);
+      }, !code && batch.concurrentBrowser, release?.overlapped);
       if (!code && result.circuitBroken && result.shareCircuitBreakAcrossBatch !== false) batch.broken = true;
       if (!this.control.signal.aborted) this.finish({ ...work,
         queueMs: start - queued, runMs: Date.now() - start }, result.outcome, result.stageId);

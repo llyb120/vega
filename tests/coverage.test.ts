@@ -517,7 +517,7 @@ test("private coverage experts share one bridge and limit opens while allowing n
   assert(!requests.some(r => r.op === "close_tab"));
 });
 
-test("only opt-in isolated cloud coverage gets a second default slot and a single-tab limit wins", async t => {
+test("ordinary and coverage checks share the new scheduler server limit without changing legacy or client defaults", async t => {
   const { engine } = await fixture(t);
   const { availableParallelism } = await import("node:os");
   const env = ["VEGA_MAX_HEADLESS_TABS", "VEGA_MAX_BROWSER_CONCURRENT"];
@@ -528,7 +528,19 @@ test("only opt-in isolated cloud coverage gets a second default slot and a singl
   }
   const session = { id: "main", taskId: "task", ownerId: "user", asyncCoordinator: true };
   const check = { id: "inspect", name: "browser_agent", arguments: { coverage: true } };
-  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, check]), availableParallelism() > 1 ? 2 : 1);
+  const ordinary = { id: "one", name: "browser_agent", arguments: {} };
+  const expected = availableParallelism() > 1 ? 2 : 1;
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [ordinary]), expected);
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [ordinary, check]), expected);
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, check]), expected);
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 1, [ordinary, ordinary]), 1);
+  assert.equal(engine.resolveMaxBrowserConcurrent({ ...session, localBrowser: true }, 4, [ordinary]), 3);
+  assert.equal(engine.resolveMaxBrowserConcurrent({ ...session, asyncCoordinator: false }, 4, [ordinary]), 1);
+  process.env.VEGA_MAX_BROWSER_CONCURRENT = "1";
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [ordinary, ordinary]), 1);
+  process.env.VEGA_MAX_BROWSER_CONCURRENT = "4";
+  assert.equal(engine.resolveMaxBrowserConcurrent(session, 3, [ordinary]), 3);
+  delete process.env.VEGA_MAX_BROWSER_CONCURRENT;
   assert.equal(engine.resolveMaxBrowserConcurrent({ ...session, asyncCoordinator: false }, 4, [check, check]), 1);
   assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, { ...check, name: "ui_polish_agent" }]), 1);
   process.env.VEGA_MAX_HEADLESS_TABS = "1";
@@ -546,4 +558,47 @@ test("extended coverage prefers the same quoted label with matching row values",
   assert.equal(item.seq, 1);
   assert.equal(item.evidence, "Example Standard");
   assert.throws(() => mergeCoverage(empty(), delta, rows), /成功工具/);
+});
+
+test("isolated ordinary phases reserve sibling tabs and never evict ongoing or human-controlled forms", async t => {
+  const { store } = await fixture(t);
+  const bridge = new ChromeBridge(true), chrome = new Chrome(store, bridge, "");
+  chrome.maxHeadlessTabs = 3;
+  const tabs: { tag: string; url: string }[] = [];
+  const closed: string[] = [];
+  const screens: boolean[] = [];
+  let next = 0;
+  bridge.request = async (op, args) => {
+    if (op === "open") {
+      tabs.push({ tag: "T" + ++next, url: args.url });
+      screens.push(args.viewOpts.screenshot);
+    }
+    if (op === "close_tab") {
+      closed.push(args.tabTag);
+      tabs.splice(tabs.findIndex(tab => tab.tag === args.tabTag), 1);
+    }
+    return { tabTag: tabs.at(-1)?.tag, tabs: [...tabs] };
+  };
+  const admitted = new Set(["first", "second"]);
+  const protectedTags = async (tags: string[]) => new Set(tags.filter(tag => tag === "T1"));
+  const open = (owner: string) => chrome.execute(owner, process.cwd(),
+    { operation: "browser_tabs", action: "open", url: "https://fixture.test/form" }, undefined, [], {
+      exclusive: true, used: async () => {}, opened: async () => {},
+      expert: { protectedTags, awaitingTabs: owners => [...admitted].filter(id => !owners.has(id)).length },
+    });
+  await open("first"); await open("first");
+  assert.equal((await open("first")).reason, "tab_budget");
+  assert.equal((await open("second")).tab, "T3");
+  assert.deepEqual(screens, [true, true, true], "ordinary checks retain their view defaults");
+  assert.equal((await open("second")).reason, "tab_budget");
+  assert.deepEqual(closed, []);
+  const human = chrome.beginHumanControl("T2");
+  chrome.releaseTabs("first"); admitted.delete("first");
+  assert.equal(await chrome.reservedHeadlessTabs(protectedTags), 3);
+  assert.equal((await open("second")).reason, "tab_budget");
+  assert.deepEqual(closed, [], "leave the protected form, live human session and active expert intact");
+  chrome.endHumanControl("T2", human.token);
+  assert.equal((await open("second")).tab, "T4");
+  assert.deepEqual(closed, ["T2"], "only the idle tab is reclaimable after release");
+  assert.equal(tabs.length, 3);
 });

@@ -5,7 +5,7 @@ import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors } from "./task-advisors";
-import { AsyncCoordinator, COORDINATOR_RULES } from "./async-coordinator";
+import { AsyncCoordinator, COORDINATOR_RULES, serverBrowser } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
@@ -65,7 +65,7 @@ import {
   type CopyEmployeeInput,
   type CopyEmployeeResult,
 } from "./employee-copy";
-import type { Chrome } from "./chrome";
+import { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, type Emit } from "./provider";
 import { TokenBudgetGuard, isTokenBudgetTrippedError } from "./token-budget";
@@ -2724,18 +2724,21 @@ export class Engine {
           },
         }, redact);
         coordinator = tools.coordinator = new AsyncCoordinator(session, slots, this.resolveMaxCodeConcurrent(slots),
-          async (call, phase, childControl, onStage, concurrentBrowser) => {
+          async (call, phase, childControl, onStage, concurrentBrowser, overlapped) => {
             const latest = await this.config(session!);
             childControl.signal.throwIfAborted();
             const result = await this.executeSinglePhase(session!, call, phase, latest, tools!, emit, redact, control,
-              childControl, () => false, concurrentBrowser, onStage);
-            if (result.cdpContention && this.recordBrowserCdpContention(this.browserConcurrencyScope(session!),
-              concurrentBrowser, result.cdpContentionReason || "CDP 主线程超时")) coordinator?.throttleBrowser();
+              childControl, () => false, concurrentBrowser, onStage, overlapped);
+            if (result.cdpContention) {
+              const scope = this.browserConcurrencyScope(serverBrowser(session!, call) ? { ...session!, localBrowser: false } : session!);
+              if (this.recordBrowserCdpContention(scope, overlapped?.() ?? concurrentBrowser, result.cdpContentionReason || "CDP 主线程超时"))
+                coordinator?.throttleBrowser();
+            }
             return result;
           },
           (id, text) => this.steer(id, { role: "user", text }), text => redact.text(text), advisors,
           calls => this.resolveMaxBrowserConcurrent(session!, slots, calls),
-          (call, signal) => this.admitBrowser(session!, slots, call, signal));
+          (call, signal, scope) => this.admitBrowser(session!, slots, call, signal, scope));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
         const ask: ReviewRequest = async (input, signal, retry, progress, precheck) => {
@@ -4554,6 +4557,7 @@ export class Engine {
     isSteered: () => boolean,
     concurrentBrowser = false,
     onStage?: (id: string) => void,
+    overlapped?: () => boolean,
   ): Promise<{ outcome: Outcome; stop: boolean; pause?: string; checkReturnModel?: boolean; stageId?: string; isCode?: boolean; circuitBroken?: boolean; circuitBreakReason?: string; shareCircuitBreakAcrossBatch?: boolean; cdpContention?: boolean; cdpContentionReason?: string }> {
     const specialist = phase.name;
     const targetScene = specialist === "code_agent" ? "coding" : specialist === "ui_polish_agent" ? "ui_polish" : "computer";
@@ -4905,8 +4909,9 @@ export class Engine {
               phaseDiag.totalRetryLatencyMs += Math.max(0, Math.round(elapsedMs));
               if (emptyKind) phaseDiag.emptyKinds.add(emptyKind);
             },
-            notice: (specialist === "browser_agent" || specialist === "ui_polish_agent") && concurrentBrowser
-              ? "[并发标签隔离] 当前有多个浏览器/UI 精调阶段并发共用同一浏览器，宿主已按会话强制隔离标签归属：请直接用 browser_tabs(action=\"open\") 新开独立标签并只操作自己打开的 tab，不要复用或关闭其他并发会话的标签。"
+            notice: (specialist === "browser_agent" || specialist === "ui_polish_agent") && (overlapped?.() ?? concurrentBrowser)
+              ? overlapped ? "[并发标签隔离] 浏览器可能由多个阶段共享。仅操作自己负责的标签，独立页面按需用 browser_tabs(action=\"open\") 打开，续做先确认原标签。"
+                : "[并发标签隔离] 当前有多个浏览器/UI 精调阶段并发共用同一浏览器，宿主已按会话强制隔离标签归属：请直接用 browser_tabs(action=\"open\") 新开独立标签并只操作自己打开的 tab，不要复用或关闭其他并发会话的标签。"
               : undefined,
             onPause: (reason, waitClient) => {
               phasePause = reason;
@@ -5262,6 +5267,8 @@ export class Engine {
         }
       }
 
+      // Eligibility alone does not turn a single hung page into concurrent CDP contention.
+      concurrentBrowser = overlapped?.() ?? concurrentBrowser;
       const cdpTimeout = (specialist === "browser_agent" || specialist === "ui_polish_agent")
         ? classifyBrowserCdpTimeout(evidence, briefResult, { concurrentBrowser })
         : undefined;
@@ -5317,18 +5324,33 @@ export class Engine {
   }
   private browserCapacity = new Map<string, BrowserCapacity>();
 
-  private async admitBrowser(session: Session, slots: number, call: Call, signal: AbortSignal) {
-    const { target, clientId } = call.arguments;
-    if (!session.ownerId || target === "client" || (target !== "cloud" &&
-        (clientId || session.localBrowser || (session.localAgent && session.localBrowser === undefined)))) return;
-    const owner = session.ownerId;
+  private async admitBrowser(session: Session, slots: number, call: Call, signal: AbortSignal, scope?: string) {
+    if (!serverBrowser(session, call)) return;
+    const owner = await this.browserOwnerId(session);
+    if (!owner) return;
+    const key = this.browserProfileKey(owner);
+    // Inspect an existing profile without starting Chromium. Protected tabs cannot
+    // be reclaimed to make a second worker fit. The open gate rechecks the budget.
+    const browser = this.browsers.peek(key);
+    const reserved = browser ? await browser.reservedHeadlessTabs(tags => this.taskTabs.blockedTags(tags, undefined)) : 0;
+    signal.throwIfAborted();
     let capacity = this.browserCapacity.get(owner);
     if (!capacity) {
-      capacity = new BrowserCapacity(() => this.browsers.entries.get(this.browserProfileKey(owner))?.browser.child?.pid,
+      capacity = new BrowserCapacity(() => this.browsers.entries.get(key)?.browser.child?.pid,
         () => this.browserCapacity.delete(owner));
       this.browserCapacity.set(owner, capacity);
     }
-    return capacity.enter(this.resolveMaxBrowserConcurrent({ ...session, localBrowser: false }, slots, [call]), signal);
+    const requested = this.resolveMaxBrowserConcurrent({ ...session, ownerId: owner, localBrowser: false }, slots, [call]);
+    const tabs = browser?.maxHeadlessTabs ?? Chrome.configuredHeadlessTabs();
+    // Count each running worker's first tab once. Other tasks' protected
+    // pages and additional tabs of a heavy worker consume only tab capacity.
+    const occupied = capacity.activeCount - capacity.awaitingTabs(new Set(browser?.tabOwners.values()));
+    const max = availableParallelism() < 2 ? 1 : Math.max(1, Math.min(requested, tabs - reserved + occupied));
+    return capacity.enter(max, signal, scope);
+  }
+
+  browserExpertsAwaitingTabs(owner: string, owners: Set<string>) {
+    return this.browserCapacity.get(owner)?.awaitingTabs(owners) ?? 0;
   }
 
   browserPressure(session: Session) {
@@ -5369,22 +5391,14 @@ export class Engine {
     if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) {
       return Math.min(explicit, maxPhaseConcurrent);
     }
-    const callTargetsCloudHeadless = (c: Call) => {
-      const target = typeof c.arguments?.target === "string" ? c.arguments.target.trim() : "";
-      const hasClient = typeof c.arguments?.clientId === "string" && !!c.arguments.clientId.trim();
-      if (target === "client" || (hasClient && target !== "cloud")) return false;
-      if (target === "cloud") return true;
-      return !session.localBrowser && !(session.localAgent && session.localBrowser === undefined);
-    };
-    const anyCloudHeadless = browserCalls.length
-      ? browserCalls.some(callTargetsCloudHeadless)
-      : !session.localBrowser && !(session.localAgent && session.localBrowser === undefined);
-    const isServerPrivateHeadless = anyCloudHeadless && Boolean(session.employeeId || session.taskId || cloudFor(session));
-    if (isServerPrivateHeadless) {
-      const isolatedChecks = session.asyncCoordinator && browserCalls.length &&
-        browserCalls.every(c => c.name === "browser_agent" && c.arguments.coverage === true);
-      const maxTabs = Number(process.env.VEGA_MAX_HEADLESS_TABS);
-      return isolatedChecks && maxTabs !== 1 && availableParallelism() >= 2 ? Math.min(2, maxPhaseConcurrent) : 1;
+    const anyCloudHeadless = browserCalls.length ? browserCalls.some(c => serverBrowser(session, c)) : serverBrowser(session);
+    if (anyCloudHeadless && (session.employeeId || session.taskId || cloudFor(session))) {
+      // UI polish can also write to the checkout. Preserve its exclusive default,
+      // sharing the same browser pool and writer locks, even when mixed with checks.
+      if (!session.asyncCoordinator || !session.ownerId || !browserCalls.length ||
+          !browserCalls.every(c => c.name === "browser_agent") || availableParallelism() < 2) return 1;
+      const browser = this.browsers.peek(this.browserProfileKey(session.ownerId));
+      return Math.min(2, maxPhaseConcurrent, browser?.maxHeadlessTabs ?? Chrome.configuredHeadlessTabs());
     }
     return Math.min(3, maxPhaseConcurrent);
   }
@@ -5403,6 +5417,8 @@ export class Engine {
     const shouldThrottle = concurrent || hits >= 2;
     const until = shouldThrottle ? now + Engine.BROWSER_SERIAL_COOLDOWN_MS : (prev?.until ?? 0);
     this.browserSerialThrottle.set(scope, { until, lastHitAt: now, hits, reason });
+    if (shouldThrottle && scope.startsWith("cloud:"))
+      this.browserCapacity.get(scope.slice("cloud:".length))?.throttle(Engine.BROWSER_SERIAL_COOLDOWN_MS);
     return shouldThrottle;
   }
   private budgets = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>();

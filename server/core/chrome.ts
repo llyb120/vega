@@ -37,6 +37,8 @@ export type TabHooks = {
   exclusive?: boolean;
   /** New scheduler's private browser coverage sessions only. Never change user browser defaults. */
   inventory?: boolean;
+  /** Shared server profile. Keep tab isolation independent of coverage screenshot defaults. */
+  expert?: { awaitingTabs: (owners: Set<string>) => number; protectedTags: (tags: string[]) => Promise<Set<string>> };
   clips?: BrowserClips;
 };
 async function recordOpened(hooks: TabHooks | undefined, tag: string) {
@@ -264,13 +266,18 @@ export function isHumanControlPauseError(error: unknown, signal?: AbortSignal): 
   return reason instanceof HumanControlPauseError || Boolean((reason as any)?.humanControlPause);
 }
 
+function contentTab(t: Obj) {
+  return typeof t?.tag === "string" && t.tag && t.controllable !== false && String(t.url || "").trim() !== "about:blank";
+}
+
 export class Chrome {
   /** Max non-blank controllable tabs kept open in a headless private browser before evicting oldest unowned idle tabs. */
   static DEFAULT_MAX_HEADLESS_TABS = 3;
-  maxHeadlessTabs = (() => {
+  static configuredHeadlessTabs() {
     const raw = Number(process.env.VEGA_MAX_HEADLESS_TABS);
     return Number.isInteger(raw) && raw >= 1 && raw <= 32 ? raw : Chrome.DEFAULT_MAX_HEADLESS_TABS;
-  })();
+  }
+  maxHeadlessTabs = Chrome.configuredHeadlessTabs();
   gate = new Mutex();
   /** Short mutex serializing viewport-activating operations (capture, tab open, select_tab) across concurrent tabs. */
   visualGate = new Mutex();
@@ -579,6 +586,12 @@ export class Chrome {
     for (const tag of this.tabLastUsed.keys()) if (!live.has(tag)) this.tabLastUsed.delete(tag);
     for (const tag of this.humanTouchedTabs) if (!live.has(tag)) this.humanTouchedTabs.delete(tag);
   }
+  /** Owned tabs and protected pages cannot be reclaimed to create spare capacity. */
+  async reservedHeadlessTabs(protectedTags: (tags: string[]) => Promise<Set<string>>) {
+    const tags = this.lastKnownTabs.filter(contentTab).map(t => t.tag as string);
+    const protectedSet = await protectedTags(tags.filter(tag => !this.tabOwners.has(tag)));
+    return new Set([...protectedSet, ...this.humanControls.keys(), ...this.humanTouchedTabs, ...this.tabOwners.keys()]).size;
+  }
   private async evictIdleHeadlessTabs(
     currentTabs: Obj[] | undefined,
     maxContentTabs: number,
@@ -586,14 +599,8 @@ export class Chrome {
     hooks: TabHooks | undefined,
     signal: AbortSignal,
   ): Promise<Obj[] | undefined> {
-    if (!Array.isArray(currentTabs) || maxContentTabs <= 0) return currentTabs;
-    const contentTabs = currentTabs.filter(
-      (t) =>
-        typeof t?.tag === "string" &&
-        t.tag &&
-        t.controllable !== false &&
-        String(t.url || "").trim() !== "about:blank",
-    );
+    if (!Array.isArray(currentTabs) || maxContentTabs < 0) return currentTabs;
+    const contentTabs = currentTabs.filter(contentTab);
     const excess = contentTabs.length - maxContentTabs;
     if (excess <= 0) return currentTabs;
 
@@ -601,14 +608,15 @@ export class Chrome {
       (t) =>
         t.tag !== keepTag &&
         !this.tabOwners.has(t.tag) &&
-        !this.humanTouchedTabs.has(t.tag) &&
+        !this.humanTouchedTabs.has(t.tag) && !this.isHumanControlling(t.tag) &&
         !this.closingTabs.has(t.tag),
     );
     if (!candidates.length) return currentTabs;
 
-    const blocked = hooks?.blockedTags
-      ? await hooks.blockedTags(candidates.map((t) => String(t.tag))).catch(() => new Set<string>())
-      : new Set<string>();
+    const tags = candidates.map(t => String(t.tag));
+    const blocked = hooks?.expert
+      ? await hooks.expert.protectedTags(tags)
+      : await hooks?.blockedTags?.(tags).catch(() => new Set<string>()) ?? new Set<string>();
     const evictable = candidates
       .filter((t) => !blocked.has(String(t.tag)))
       .sort((a, b) => (this.tabLastUsed.get(String(a.tag)) ?? 0) - (this.tabLastUsed.get(String(b.tag)) ?? 0))
@@ -623,7 +631,7 @@ export class Chrome {
       this.closingTabs.add(tag);
       try {
         const closed = await this.tabGate(tag).run(async () => {
-          if (this.tabOwners.has(tag) || this.humanTouchedTabs.has(tag)) return null;
+          if (this.tabOwners.has(tag) || this.humanTouchedTabs.has(tag) || this.isHumanControlling(tag)) return null;
           const res = await this.bridge.request(
             "close_tab",
             { tabTag: tag },
@@ -2594,7 +2602,7 @@ export class Chrome {
 
       if (toolName === "browser_tabs") {
         // First navigation by an isolated expert must not target another expert's active tab.
-        const initialNavigation = hooks?.inventory && hooks.exclusive && args.action === "goto" &&
+        const initialNavigation = (hooks?.expert || hooks?.inventory) && hooks.exclusive && args.action === "goto" &&
           args.url && !args.tab && !this.activeTabs.has(owner) &&
           ![...this.observations.keys()].some(key => key.startsWith(owner + ":"));
         const action = initialNavigation ? "open" : args.action || "list";
@@ -2651,10 +2659,21 @@ export class Chrome {
           const runOpen = async () => {
             // Same-owner tabs are deliberately ineligible for idle eviction. Bound opens instead
             // of closing a live form, pinned page or human-controlled tab behind the user's back.
-            if (headless && hooks?.inventory && hooks.exclusive) {
+            let budget = this.maxHeadlessTabs;
+            if (headless && (hooks?.expert || hooks?.inventory) && hooks.exclusive) {
               const owned = [...this.tabOwners].filter(([, holder]) => holder === owner).map(([tag]) => tag);
-              if (owned.length >= Math.min(2, this.maxHeadlessTabs) ||
-                  (owned.length && this.tabOwners.size >= this.maxHeadlessTabs)) {
+              // Reserve the first tab of each admitted sibling. No pages are pre-opened.
+              const owners = new Set(this.tabOwners.values());
+              owners.add(owner);
+              budget -= hooks.expert?.awaitingTabs(owners) ?? 0;
+              const full = this.tabOwners.size >= budget || (hooks.inventory && owned.length >= Math.min(2, this.maxHeadlessTabs));
+              if (!full && hooks.expert && (!this.lastKnownTabs.length || this.lastKnownTabs.length >= budget)) {
+                const current = await this.bridge.request("tabs", {}, signal);
+                this.recordKnownTabs(current.tabs);
+              }
+              if (!full && hooks.expert && this.lastKnownTabs.filter(contentTab).length >= budget)
+                await this.evictIdleHeadlessTabs(this.lastKnownTabs, budget - 1, "", hooks, signal);
+              if (full || (hooks.expert && this.lastKnownTabs.filter(contentTab).length >= budget)) {
                 return { status: "not_executed", reason: "tab_budget", tabs: owned.map(tag => ({ tag })),
                   next: "临时标签已达到上限。核对并复用已取证的标签 browser_tabs(action=goto,tab=...,url=...)，或关闭自己不再需要的临时页后再打开。" };
               }
@@ -2672,7 +2691,7 @@ export class Chrome {
               (hasOtherOwner || (Boolean(hooks?.exclusive) && !ownerHasTab));
             // Reclaim oldest unowned idle headless tabs BEFORE loading a new page (serialized by headlessOpenGate)
             // so concurrent opens cannot race stale lastKnownTabs or pile up heavy SPA windows.
-            if (headless && this.maxHeadlessTabs > 0 && this.lastKnownTabs.length >= this.maxHeadlessTabs) {
+            if (headless && !hooks?.expert && this.maxHeadlessTabs > 0 && this.lastKnownTabs.length >= this.maxHeadlessTabs) {
               await this.evictIdleHeadlessTabs(this.lastKnownTabs, Math.max(1, this.maxHeadlessTabs - 1), "", hooks, signal);
             }
             const res = await this.bridge.request("open", {

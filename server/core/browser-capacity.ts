@@ -11,6 +11,9 @@ export type BrowserSample = {
   active: number; queued: number; limit: number;
 };
 
+/** A reservation distinguishes potential parallelism from overlapping phases for CDP diagnostics. */
+export type BrowserLease = (() => void) & { overlapped?: () => boolean; bindStage?: (id: string) => void };
+
 const mib = 1024 * 1024;
 function availableMiB() {
   return Math.floor(Math.min(freemem(), process.availableMemory()) / mib);
@@ -70,6 +73,14 @@ export class BrowserCapacity {
   private since = performance.now();
   private limit = 1;
   private ceilings = new Set<{ max: number }>();
+  private running = new Set<{ overlap: boolean; stage?: string }>();
+  private scopes = new Map<string, AbortableSlotQueue>();
+  get activeCount() { return this.running.size; }
+  awaitingTabs(owners: Set<string>) {
+    let pending = 0;
+    for (const r of this.running) if (!r.stage || !owners.has(r.stage)) pending++;
+    return pending;
+  }
   private sampling = false;
   latest?: BrowserSample;
 
@@ -83,8 +94,8 @@ export class BrowserCapacity {
     this.slots.setLimit(this.limit);
   }
 
-  throttle() {
-    this.coolingUntil = Date.now() + 30_000;
+  throttle(ms = 30_000) {
+    this.coolingUntil = Math.max(this.coolingUntil, Date.now() + ms);
     this.resize();
   }
 
@@ -121,33 +132,49 @@ export class BrowserCapacity {
     } finally { this.sampling = false; }
   }
 
-  async enter(max: number, signal: AbortSignal) {
-    const reservation = { max };
+  async enter(max: number, signal: AbortSignal, scope?: string): Promise<BrowserLease> {
+    signal.throwIfAborted();
+    const reservation = { max, overlap: false, stage: "" };
     this.ceilings.add(reservation);
     if (!this.timer) {
       this.last = hostCounters();
       this.timer = setInterval(() => { void this.sample().catch(() => this.throttle()); }, 5000);
       this.timer.unref();
-      if (availableMiB() < 768 || loadavg()[0] >= Math.max(1, cpus().length) * 0.9) this.throttle();
+      if (loadavg()[0] >= Math.max(1, cpus().length) * 0.9) this.throttle();
     }
+    // A second request can arrive before the first sampler tick. A shared workflow
+    // waits outside the profile slots, so independent work can still make progress.
+    if (availableMiB() < 768) this.throttle();
     this.resize();
-    try { await this.slots.acquire(signal); }
-    catch (error) {
-      this.ceilings.delete(reservation);
-      this.resize();
-      this.cleanup();
-      throw error;
-    }
-    return () => {
+    const serial = scope ? this.scopes.get(scope) ?? new AbortableSlotQueue(1) : undefined;
+    if (scope && serial) this.scopes.set(scope, serial);
+    let held = false;
+    const release = () => {
       if (!this.ceilings.delete(reservation)) return;
-      this.slots.release();
+      if (this.running.delete(reservation)) this.slots.release();
+      if (held) serial!.release();
+      if (scope && serial && !serial.activeCount && !serial.queuedCount) this.scopes.delete(scope);
       this.resize();
       this.cleanup();
     };
+    try {
+      if (serial) { await serial.acquire(signal); held = true; }
+      await this.slots.acquire(signal);
+      for (const other of this.running) other.overlap = reservation.overlap = true;
+      this.running.add(reservation);
+      signal.throwIfAborted();
+      return Object.assign(release, {
+        overlapped: () => reservation.overlap,
+        bindStage: (id: string) => { reservation.stage = id; },
+      });
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   private cleanup() {
-    if (this.slots.activeCount || this.slots.queuedCount) return;
+    if (this.ceilings.size || this.slots.activeCount || this.slots.queuedCount) return;
     clearInterval(this.timer);
     this.timer = undefined;
     this.onIdle();
