@@ -5,14 +5,23 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compileStyle } from "vue/compiler-sfc";
+import { compileStyle, parse } from "vue/compiler-sfc";
 import { avatarBubble, BOT_AVATAR_COLORS } from "../shared/employee-avatars";
 
 test("quotes sit on one line above the bubble, and chat drafts grow to a scrollable cap", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 30000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "vega-chat-quote-"));
   try {
     const [component, global] = await Promise.all([readFile("web/src/ChatMessage.vue", "utf8"), readFile("web/src/style.css", "utf8")]);
-    assert.match(component, /class="chat-quote"[^\n]+<\/button>\r?\n\s*<div class="chat-bubble"/);
+    // The quote and bubble are siblings, with an optional task-reference row in between.
+    const nodes = parse(component).descriptor.template!.ast!.children as any[];
+    const css = (node: any) => node.props?.find((p: any) => p.name === "class")?.value?.content;
+    const find = (list: any[], name: string): any => list.find(n => css(n) === name)
+      || list.map(n => find(n.children || [], name)).find(Boolean);
+    const children = find(nodes, "chat-content").children.filter((n: any) => n.type === 1);
+    const quote = children.findIndex((n: any) => css(n) === "chat-quote");
+    const bubble = children.findIndex((n: any) => css(n) === "chat-bubble");
+    assert(quote >= 0 && bubble > quote && children.slice(quote + 1, bubble).every((n: any) => css(n) === "chat-task-refs"));
+
     const source = component.match(/<style scoped>([\s\S]*?)<\/style>/)![1];
     const style = compileStyle({ source, filename: "ChatMessage.vue", id: "data-v-quote", scoped: true });
     assert.deepEqual(style.errors, []);

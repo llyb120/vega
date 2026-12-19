@@ -51,7 +51,7 @@ import {
 import { annotationContext, annotationInstruction, isReportSave, readRelatedReviews, saveArtifactReview } from "./artifact-annotations";
 import type { ArtifactReview } from "../../shared/artifact-annotations";
 import { chainAncestors, sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
-import { deliveryAnswer, isDeliveryStatusOnly, reportExcerpt } from "../../shared/task-delivery.js";
+import { deliveryAnswer, isDeliveryStatusOnly } from "../../shared/task-delivery.js";
 import {
   formatUserFacingPhaseAuditStep,
   sanitizeTaskForDisplay,
@@ -1355,16 +1355,15 @@ export function deliveryNotice(task: Partial<Task>) {
   const report = String(task.deliverable || "").trim();
   const evidence = String(task.completion || task.result || "").trim();
   const source = report || evidence;
-  const excerpt = !answer ? reportExcerpt(source) : "";
   const missing = caveats.filter(item => !answer.includes(item));
   const limits = missing.length > 1 ? missing.map(item => "- " + item).join("\n") : missing[0];
   const artifact = task.preview?.title || task.deliverableFiles?.map((file: FileRef) => file.name).join("、");
-  const fallback = artifact || (source ? "可展开查看原文。" : "没有可单独引用的结论。");
-  const body = [answer || excerpt || fallback, limits].filter(Boolean).join("\n\n");
+  const fallback = artifact || (source ? "完整报告请在任务详情中查看。" : "没有可单独引用的结论。");
+  const body = [answer || fallback, limits].filter(Boolean).join("\n\n");
   const inlineReport: Message["inlineReport"] = report
     ? report === answer ? "shown" : "report"
     : evidence && evidence !== answer && (!answer || evidence.length > 400 || /!\[|\n[|#]|^\|/.test(evidence)) ? "evidence" : undefined;
-  return { heading, body, partial, inlineReport, excerptLength: excerpt.length, text: body + "\n\n**" + heading + "**" };
+  return { heading, body, partial, inlineReport, text: body + "\n\n**" + heading + "**" };
 }
 
 /** The task session retains the complete report, with its accepted answer first. */
@@ -10324,7 +10323,6 @@ export class Employee {
           text: receipt?.text ?? ("**" + (task.group ? "需要处理" : "需要你处理") + "**\n\n" + body),
           ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full" }),
           ...(receipt?.inlineReport && !repeatDelivered && { inlineReport: receipt.inlineReport }),
-          ...(receipt?.excerptLength && { excerptLength: receipt.excerptLength }),
           quote,
           delivery: true,
           taskNoticeId: taskNoticeId(this.employeeId, task, delivered ? "delivery" : task.status === "approval" ? "approval" : "waiting"),

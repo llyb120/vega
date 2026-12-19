@@ -17,12 +17,12 @@ import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
-import { taskExportMarkdown, deliveryView } from "./task-result-format.js";
+import { taskExportMarkdown } from "./task-result-format.js";
 import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
-import { quoteOf } from "../../shared/chat-quote";
+import { quoteOf, chatReceiptText } from "../../shared/chat-quote";
 const props = defineProps({
   message: Object,
   name: String,
@@ -86,33 +86,23 @@ const receipt = computed(() => {
   if (!m.delivery || m.role !== "assistant" || m.displayText || m.deliveryQuality) return null;
   const match = /^\*\*(已交付|部分交付)\*\*\r?\n\r?\n/.exec(m.text || "");
   if (!match) return null;
-  return { label: match[1], partial: match[1] === "部分交付", body: m.text.slice(match[0].length) };
+  return { label: match[1], partial: match[1] === "部分交付", body: chatReceiptText(m).slice(match[0].length) };
 });
 // A finished task may only cover part of the request. Keep live status changes
 // (including deletion) but don't label an accepted partial result as complete.
 const deliveryLabel = (id, status) => status === "done" && props.message.tasks?.[0]?.id === id &&
   (props.message.deliveryQuality === "partial" || receipt.value?.partial) ? "部分交付" : taskLabel(status);
-const inlineBody = ref(""), inlineLoading = ref(false), inlineError = ref("");
 const bodyText = computed(() => {
   if (legacyOutput.value) return "步骤产物已保存。";
   const m = props.message;
-  let text = receipt.value?.body ?? (m.displayText || m.text);
+  let text = receipt.value?.body ?? chatReceiptText(m);
   // The live card already carries this exact status. Keep the stored marker
   // for exports, other clients and bubbles shown without their task card.
   if (m.taskNoticeId && m.deliveryQuality && !m.displayText && footerTasks.value.length === 1 &&
       statusOf(footerTasks.value[0]) === "done") {
     const marker = m.deliveryQuality === "partial" ? "\n\n**部分交付**" : "\n\n**已交付**";
-    if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
-  }
-  // Replace just the excerpt on expansion. While collapsed, keep only limits/caveats
-  // and let users click to expand the full body text on demand.
-  if (props.message.excerptLength) {
-    if (inlineBody.value) return inlineBody.value + text.slice(props.message.excerptLength);
-    if (canExpand.value) {
-      const limits = text.slice(props.message.excerptLength).trim();
-      if (limits) return limits;
-      return props.message.files?.length || props.message.preview?.title ? "" : "可展开查看原文。";
-    }
+    if (text === marker.trim()) text = "";
+    else if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
   }
   return text;
 });
@@ -123,7 +113,7 @@ const longReply = computed(() => {
     !legacyOutput.value && String(bodyText.value || "").length > 800;
 });
 watch(() => [props.message?.seq, props.message?.clientMessageId], () => { replyExpanded.value = false; });
-const copyableText = computed(() => String(props.message.displayText || props.message.text || "").trim());
+const copyableText = computed(() => String(props.message.delivery ? bodyText.value : props.message.displayText || props.message.text || "").trim());
 const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
 const sender = computed(() => props.message.author
   ? { kind: props.message.author.kind, id: props.message.author.id, name: props.message.author.name, avatar: lookupAvatar(props.message.author.id, props.message.author.avatar) }
@@ -223,51 +213,8 @@ function reportPath(id, control = false) {
   if (props.groupId) return `/groups/${encodeURIComponent(props.groupId)}/tasks/${member}/${task}`;
   return `/employees/${member}/` + (control ? "control" : "tasks/" + task);
 }
-// Use only the existing scoped read endpoint. Never fall back from a group's
-// filtered task to the employee's private endpoint or mount an HTML preview.
-const canExpand = computed(() => {
-  const m = props.message, ref = linkedTaskSnapshot.value;
-  return m.role === "assistant" && m.delivery && ref?.id && ref.status === "done" &&
-    statusOf(ref) === "done" && m.inlineReport !== "shown" &&
-    (m.inlineReport || m.hasDeliverable || receipt.value && !m.displayText) &&
-    Boolean(props.groupId ? props.employeeId && props.reportApi : props.loadTask || props.reportApi && props.employeeId);
-});
-let readVersion = 0;
-function closeInline() {
-  readVersion++;
-  inlineBody.value = inlineError.value = "";
-  inlineLoading.value = false;
-}
 watch([() => props.groupId, () => props.employeeId, () => props.viewerId, () => props.message.seq,
-  linkedTaskId, () => !!canExpand.value], () => { closeInline(); loadedLinkedTask.value = null; });
-async function toggleInline() {
-  if (inlineBody.value || inlineLoading.value) return closeInline();
-  if (!canExpand.value) return;
-  const version = ++readVersion, id = linkedTaskId.value;
-  inlineLoading.value = true;
-  inlineError.value = "";
-  try {
-    const task = props.groupId || !props.loadTask
-      ? await props.reportApi(reportPath(id)) : await props.loadTask(id);
-    if (version !== readVersion || !canExpand.value) return;
-    const run = linkedTaskSnapshot.value?.runSeq;
-    if (task?.id !== id || task.status !== "done" || (run != null && task.runSeq !== run))
-      throw Error("这次交付已不可用，请查看任务记录。");
-    const { sections, lead } = deliveryView(task);
-    const text = props.message.inlineReport === "evidence"
-      ? sections.evidenceRaw || sections.mainContent : sections.mainContent || sections.evidenceRaw || lead;
-    if (!text) throw Error("没有可展开的正文。");
-    // Older reports may include the entire receipt as their first paragraph.
-    const answer = String(task.summary || "").trim();
-    const repeats = answer && bodyText.value?.startsWith(answer) && text.startsWith(answer + "\n\n");
-    inlineBody.value = repeats ? text.slice(answer.length + 2) : text;
-    if (!props.groupId) loadedLinkedTask.value = task;
-  } catch (error) {
-    if (version === readVersion) inlineError.value = error?.message || "读取报告失败。";
-  } finally {
-    if (version === readVersion) inlineLoading.value = false;
-  }
-}
+  linkedTaskId], () => { loadedLinkedTask.value = null; });
 async function openReport(image) {
   if (exporting.value || !canReviewReport.value) return;
   exporting.value = true;
@@ -433,7 +380,6 @@ watch(exportOpen, (open) => {
 });
 
 onBeforeUnmount(() => {
-  closeInline();
   clearTimeout(copyTimer);
   clearTimeout(rememberTimer);
   if (typeof document !== "undefined") {
@@ -491,13 +437,6 @@ onBeforeUnmount(() => {
             {{ replyExpanded ? "收起正文" : `展开正文 · ${bodyText.length} 字符` }}
           </button>
         </template>
-        <template v-if="canExpand">
-          <MessageText v-if="inlineBody && !message.excerptLength" class="chat-report-body" :text="inlineBody" report :archive-base="archiveBase" :annotate-image="canReviewReport ? openReport : undefined" />
-          <button class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="!!inlineBody" :aria-busy="inlineLoading" @click="toggleInline">
-            {{ inlineLoading ? "正在读取，点击取消" : inlineError ? "重试读取" : inlineBody ? "收起正文" : message.inlineReport === "evidence" ? "展开依据" : "展开正文" }}
-          </button>
-          <p v-if="inlineError" class="chat-export-error" role="alert">{{ inlineError }}</p>
-        </template>
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
@@ -553,7 +492,6 @@ onBeforeUnmount(() => {
   </article>
 </template>
 <style scoped>
-.chat-report-body { margin-top: 10px; max-width: 100%; overflow-wrap: anywhere; }
 .chat-report-toggle { margin-top: 6px; }
 .chat-reply-fold { min-width: 0; max-width: 100%; }
 .chat-reply-fold.collapsed { position: relative; max-height: 220px; overflow: hidden; }
