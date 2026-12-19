@@ -4,6 +4,7 @@ import { validateMcpServer } from "../../shared/mcp-config";
 import { modelContext, validateContextRules } from "../../shared/context-rules";
 import { normalizeModelCost, validateModelCost } from "../../shared/model-cost";
 import {
+  SCHEDULER_SCENE_KEYS,
   isPersonalAllowedProtocol,
   isUserScopedSelection,
   resolveEffectiveProtocol,
@@ -313,8 +314,8 @@ export const protocols = [
 ];
 export const providerProtocols = ["auto", ...protocols];
 
-// System-only execution roles. They never participate in the personal scene picker.
-export const SCHEDULER_SCENES = ["scheduler_main", "planner", "verifier", "audit"] as const;
+// Optional execution roles available in both system and personal scene pickers.
+export const SCHEDULER_SCENES = SCHEDULER_SCENE_KEYS;
 export const SCENE_KEYS = ["lightweight", "coding", "computer", "ui_polish", ...SCHEDULER_SCENES] as const;
 export function isVisionRequiredScene(scene: string) {
   return scene === "computer" || scene === "ui_polish";

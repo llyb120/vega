@@ -116,6 +116,10 @@ test("UserConfig Vault AAD encryption, opaque view & cross-user ciphertext rejec
       coding: true,
       computer: true,
       ui_polish: true,
+      scheduler_main: false,
+      planner: false,
+      verifier: false,
+      audit: false,
     });
     const serializedView = JSON.stringify(view);
     assert.ok(!serializedView.includes("sk-system-secret-key"));
@@ -722,6 +726,17 @@ test("centralized opaque redaction helpers cover models, executors, sessions, me
   const ev = { type: "message_start", data: { model: "openai/gpt-5" } };
   assert.equal(redactSseEventForViewer(ev, true), ev);
   assert.equal(redactSseEventForViewer(ev, false).data.model, OPAQUE_ADMIN_MODEL_LABEL);
+  const sessWithFallback = {
+    id: "s-fb",
+    ownerId: "u1",
+    model: "openai/gpt-5",
+    hotFallback: { scene: "scheduler_main", primary: "openai/gpt-5", model: "anthropic/claude-opus-4-6", until: Date.now() + 60_000 },
+  };
+  assert.equal(redactSessionForViewer(sessWithFallback, true), sessWithFallback);
+  const safeSess = redactSessionForViewer(sessWithFallback, false, "u1");
+  assert.equal("hotFallback" in safeSess, false);
+  assert.equal(safeSess.model, OPAQUE_ADMIN_MODEL_LABEL);
+  assert.ok(!/gpt-5|claude-opus|anthropic/i.test(JSON.stringify(safeSess)));
   const endEv = { type: "message_end", data: { role: "assistant", model: "openai/gpt-5", text: "ok" } };
   assert.equal(redactSseEventForViewer(endEv, true), endEv);
   assert.equal(redactSseEventForViewer(endEv, false).data.model, OPAQUE_ADMIN_MODEL_LABEL);
@@ -734,4 +749,170 @@ test("centralized opaque redaction helpers cover models, executors, sessions, me
   assert.equal(safeToolEnd.data.outcome.value.executor, OPAQUE_ADMIN_MODEL_LABEL);
   assert.equal("executorModel" in safeToolEnd.data.outcome.value, false);
   assert.ok(!/antigravity|gpt-5/i.test(JSON.stringify(safeToolEnd)));
+});
+
+test("personal scheduler scene roles stay isolated, avoid implicit admin override, and remain opaque when inherited", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const { u1, u2 } = await seedUsers(store);
+    const sysCfg: Config = {
+      model: "",
+      provider: {
+        sys: {
+          api: "openai-completions",
+          baseURL: "https://sys-sched.internal/v1",
+          apiKey: "sk-sys-sched-secret",
+          models: {
+            "sys-main": {},
+            "sys-plan": {},
+            "sys-verify": {},
+            "sys-audit": {},
+          },
+        },
+      },
+      scenes: {
+        lightweight: ["sys/sys-main"],
+        coding: ["sys/sys-main"],
+        computer: ["sys/sys-main"],
+        ui_polish: [],
+        scheduler_main: ["sys/sys-main"],
+        planner: ["sys/sys-plan"],
+        verifier: ["sys/sys-verify"],
+        audit: ["sys/sys-audit"],
+      },
+    };
+
+    // reuseAdmin: true inherits all 4 scheduler roles while keeping view strictly opaque
+    const reuseEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
+    assert.deepEqual(reuseEff.scenes?.scheduler_main, ["sys/sys-main"]);
+    assert.deepEqual(reuseEff.scenes?.planner, ["sys/sys-plan"]);
+    assert.deepEqual(reuseEff.scenes?.verifier, ["sys/sys-verify"]);
+    assert.deepEqual(reuseEff.scenes?.audit, ["sys/sys-audit"]);
+    const reuseView = await getUserConfigView(store, sysCfg, u1.id);
+    assert.deepEqual(reuseView.adminSceneReady, {
+      lightweight: true,
+      coding: true,
+      computer: true,
+      ui_polish: true,
+      scheduler_main: true,
+      planner: true,
+      verifier: true,
+      audit: true,
+    });
+    assert.ok(!/sys-sched|sys-main|sys-plan|sys-verify|sys-audit|sk-sys-sched-secret/.test(JSON.stringify(reuseView)));
+
+    // Legacy custom config with only base scenes never implicitly pulls in admin scheduler roles
+    await store.setUserConfigRaw(
+      u1.id,
+      JSON.stringify({
+        version: 1,
+        reuseAdmin: false,
+        provider: {
+          my: {
+            api: "openai-completions",
+            baseURL: "https://my.example/v1",
+            apiKey: "sk-my-key",
+            models: { "m-light": { supportsImages: true }, "m-sched": {}, "m-plan": {}, "m-verify": {}, "m-audit": {} },
+          },
+        },
+        scenes: {
+          lightweight: { mode: "override", models: ["user:my/m-light"] },
+          coding: { mode: "override", models: ["user:my/m-light"] },
+          computer: { mode: "override", models: ["user:my/m-light"] },
+          ui_polish: { mode: "inherit", models: [] },
+        },
+      }),
+    );
+    const legacyView = await getUserConfigView(store, sysCfg, u1.id);
+    assert.deepEqual(legacyView.scenes.scheduler_main, { mode: "override", models: [] });
+    assert.deepEqual(legacyView.scenes.planner, { mode: "override", models: [] });
+    assert.deepEqual(legacyView.scenes.verifier, { mode: "override", models: [] });
+    assert.deepEqual(legacyView.scenes.audit, { mode: "override", models: [] });
+    const legacyEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
+    assert.deepEqual(legacyEff.scenes?.lightweight, ["user:my/m-light"]);
+    assert.deepEqual(legacyEff.scenes?.scheduler_main, []);
+    assert.deepEqual(legacyEff.scenes?.planner, []);
+    assert.deepEqual(legacyEff.scenes?.verifier, []);
+    assert.deepEqual(legacyEff.scenes?.audit, []);
+
+    // Modifying an unrelated provider field preserves missing scheduler roles as unset
+    await saveUserConfig(
+      store,
+      u1.id,
+      {
+        provider: {
+          my: {
+            api: "openai-completions",
+            baseURL: "https://my.example/v1",
+            apiKey: "__stored_secret__",
+            models: { "m-light": { supportsImages: true }, "m-sched": {}, "m-plan": {}, "m-verify": {}, "m-audit": {} },
+          },
+        },
+      },
+      { systemConfig: sysCfg },
+    );
+    const rawAfterProviderEdit = JSON.parse((await store.getUserConfigRaw(u1.id))!);
+    assert.equal(rawAfterProviderEdit.scenes.scheduler_main, undefined);
+    const afterProviderEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
+    assert.deepEqual(afterProviderEff.scenes?.scheduler_main, []);
+
+    // Explicit personal overrides + explicit inherit work together and stay isolated from u2
+    await saveUserConfig(
+      store,
+      u1.id,
+      {
+        reuseAdmin: false,
+        scenes: {
+          scheduler_main: { mode: "override", models: ["user:my/m-sched"] },
+          planner: { mode: "inherit", models: [] },
+          verifier: { mode: "override", models: [] },
+          audit: [],
+        },
+      },
+      { systemConfig: sysCfg },
+    );
+    const mixedView = await getUserConfigView(store, sysCfg, u1.id);
+    assert.deepEqual(mixedView.scenes.scheduler_main, { mode: "override", models: ["user:my/m-sched"] });
+    assert.deepEqual(mixedView.scenes.planner, { mode: "inherit", models: [] });
+    assert.deepEqual(mixedView.scenes.verifier, { mode: "override", models: [] });
+    assert.deepEqual(mixedView.scenes.audit, { mode: "override", models: [] });
+    assert.ok(!/sys-plan|sys-sched|sk-sys-sched-secret/.test(JSON.stringify(mixedView)));
+    const mixedEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
+    assert.deepEqual(mixedEff.scenes?.scheduler_main, ["user:my/m-sched"]);
+    assert.deepEqual(mixedEff.scenes?.planner, ["sys/sys-plan"]);
+    assert.deepEqual(mixedEff.scenes?.verifier, []);
+    assert.deepEqual(mixedEff.scenes?.audit, []);
+
+    // Deleting the personal provider must NOT flip scheduler_main back to inherit
+    await saveUserConfig(store, u1.id, { provider: {} }, { systemConfig: sysCfg });
+    const prunedEff = await resolveEffectiveConfig(sysCfg, await getUserConfig(store, u1.id), u1.id, store);
+    assert.deepEqual(prunedEff.scenes?.scheduler_main, []);
+    assert.deepEqual((await getUserConfigView(store, sysCfg, u2.id)).scenes.scheduler_main, { mode: "override", models: [] });
+
+    // System provider reference is rejected for personal scheduler roles
+    await assert.rejects(
+      saveUserConfig(
+        store,
+        u1.id,
+        {
+          reuseAdmin: false,
+          provider: {
+            my: {
+              api: "openai-completions",
+              baseURL: "https://my.example/v1",
+              apiKey: "sk-my-key",
+              models: { "m-light": {} },
+            },
+          },
+          scenes: {
+            scheduler_main: { mode: "override", models: ["sys/sys-main"] },
+          },
+        },
+        { systemConfig: sysCfg },
+      ),
+      /不存在/,
+    );
+  } finally {
+    await store.close();
+  }
 });

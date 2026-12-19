@@ -63,25 +63,57 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(saved.scenes.lightweight[0] === 'b/vision/variant/high', 'saving keeps the selected model after filtering');
         check(!JSON.stringify(saved).includes('no matches'), 'search text is not saved in configuration');
         check(roles.every(role => saved.scenes[role][0] === 'a/text'), 'scheduler roles persist independently');
-        createApp({ render: () => h(SceneSettings, { config, models, personal: true }) }).use(vaporInteropPlugin).mount('#personal');
-        const account = reactive({ admin: false });
+        const legacyPersonalConfig = { reuseAdmin: false, adminSceneReady: { scheduler_main: true, planner: false, verifier: false, audit: true }, scenes: { lightweight: { mode: 'inherit', models: [] }, coding: { mode: 'inherit', models: [] }, computer: { mode: 'inherit', models: [] }, ui_polish: { mode: 'inherit', models: [] } } };
+        const personalModels = [
+          { id: 'user:my/sched', name: 'My Sched', supportsImages: false },
+          { id: 'user:my/plan', name: 'My Plan', supportsImages: false },
+        ];
+        let personalSaved;
+        const personalState = reactive({ config: legacyPersonalConfig });
+        createApp({ render: () => h(SceneSettings, { config: personalState.config, models: personalModels, personal: true, api: async (_path, _method, data) => { personalSaved = JSON.parse(JSON.stringify(data)); return data; } }) }).use(vaporInteropPlugin).mount('#personal');
         const bot = reactive({ id: 'bot', name: 'Bot', instruction: '' });
         let draft;
-        createApp({ render: () => h(EmployeeSettings, { employee: bot, admin: account.admin, api: async () => ({}), onSave: d => { draft = d; } }) }).use(vaporInteropPlugin).mount('#profile');
+        createApp({ render: () => h(EmployeeSettings, { employee: bot, api: async () => ({}), onSave: d => { draft = d; } }) }).use(vaporInteropPlugin).mount('#profile');
         await nextTick();
-        check(!document.querySelector('#personal').textContent.includes('新版 ·'), 'personal model settings hide scheduler roles');
-        check(!document.querySelector('.scheduler-choice'), 'non-admin has no scheduler control');
-        account.admin = true; await nextTick();
+        const personalItems = () => [...document.querySelectorAll('#personal .scene-item')];
+        const personalText = document.querySelector('#personal').textContent;
+        check(personalItems().length === 8 && personalText.includes('新版 · 主执行模型') && personalText.includes('新版 · 规划器') && personalText.includes('新版 · 验证器') && personalText.includes('新版 · 交付审计'), 'personal model settings expose the four scheduler roles');
+        check(personalText.includes('自动回退') && personalText.includes('未启用') && !personalText.includes('a/text') && !personalText.includes('b/vision'), 'personal scheduler roles show fallback hints without leaking system models');
+        // Legacy 4-scene payload defaults missing scheduler roles to override (never implicit inherit) on save
+        document.querySelector('#personal .card-head button').click(); await nextTick();
+        check(personalSaved && ['scheduler_main', 'planner', 'verifier', 'audit'].every(r => personalSaved.scenes[r].mode === 'override' && personalSaved.scenes[r].models.length === 0), 'missing scheduler roles stay override+empty on save');
+        // Configure scheduler_main & planner, keep verifier empty, explicitly inherit audit, then save and reload
+        const mainItem = personalItems()[4], planItem = personalItems()[5], auditItem = personalItems()[7];
+        mainItem.querySelector('.add-model').click(); await nextTick();
+        check([...mainItem.querySelector('select').options].every(o => !o.value.startsWith('a/') && !o.value.startsWith('b/')), 'personal dropdown excludes system models');
+        change(mainItem.querySelector('select'), 'user:my/sched'); await nextTick();
+        planItem.querySelector('.add-model').click(); await nextTick();
+        change(planItem.querySelector('select'), 'user:my/plan'); await nextTick();
+        auditItem.querySelector('.mode-switch button').click(); await nextTick();
+        check(auditItem.textContent.includes('已复用管理员配置') && !auditItem.textContent.includes('a/text'), 'inheriting audit stays opaque');
+        document.querySelector('#personal .card-head button').click(); await nextTick();
+        check(personalSaved.scenes.scheduler_main.mode === 'override' && personalSaved.scenes.scheduler_main.models[0] === 'user:my/sched', 'personal scheduler_main saves selected model');
+        check(personalSaved.scenes.planner.mode === 'override' && personalSaved.scenes.planner.models[0] === 'user:my/plan', 'personal planner saves selected model');
+        check(personalSaved.scenes.verifier.mode === 'override' && personalSaved.scenes.verifier.models.length === 0, 'personal verifier remains empty override');
+        check(personalSaved.scenes.audit.mode === 'inherit' && personalSaved.scenes.audit.models.length === 0, 'personal audit saves explicit inherit');
+        personalState.config = { ...personalSaved, adminSceneReady: legacyPersonalConfig.adminSceneReady }; await nextTick();
+        check(personalItems()[4].querySelector('select').value === 'user:my/sched' && personalItems()[5].querySelector('select').value === 'user:my/plan', 'reloaded personal scheduler selections persist');
+        check(personalItems()[6].textContent.includes('未启用') && personalItems()[7].textContent.includes('已复用管理员配置'), 'reloaded personal verifier and audit modes persist');
         const toggle = document.querySelector('.scheduler-choice input');
         const saveButton = document.querySelector('.profile button.primary');
-        check(toggle && !toggle.checked && saveButton.disabled, 'old bot defaults to off');
+        check(toggle && !toggle.checked && saveButton.disabled, 'old bot defaults to off and is editable by bot manager');
         toggle.click(); await nextTick();
         saveButton.click(); await nextTick();
         check(draft?.useNewScheduler === true && !bot.useNewScheduler, 'save emits opt-in without mutating bot');
         bot.useNewScheduler = true; await nextTick();
         toggle.click(); await nextTick();
         saveButton.click(); await nextTick();
-        check(draft?.useNewScheduler === false, 'admin can turn scheduler back off');
+        check(draft?.useNewScheduler === false, 'bot manager can turn scheduler back off');
+        // External refresh updating useNewScheduler while local checkbox is untouched must sync cleanly without dirtying
+        bot.useNewScheduler = false; await nextTick();
+        check(!toggle.checked && saveButton.disabled, 'synced off state is clean');
+        bot.useNewScheduler = true; await nextTick();
+        check(toggle.checked && saveButton.disabled, 'passive external toggle syncs without false unsaved state');
         const data = reactive({ tasks: undefined, taskStatus: {}, message: { role: 'assistant', text: 'result', tasks: [{ id: 't1', title: 'task', status: 'waiting' }] } });
         createApp({ render: () => h(ChatMessage, { ...data, name: 'bot', employeeId: 'e1' }) }).use(vaporInteropPlugin).mount('#chat');
         await nextTick();

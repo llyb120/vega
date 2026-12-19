@@ -253,7 +253,16 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
   const meCfg1 = await alice.get("/me/config");
   assert.equal(meCfg1.status, 200);
   assert.equal(meCfg1.body.reuseAdmin, true);
-  assert.deepEqual(meCfg1.body.adminSceneReady, { lightweight: true, coding: true, computer: true, ui_polish: true });
+  assert.deepEqual(meCfg1.body.adminSceneReady, {
+    lightweight: true,
+    coding: true,
+    computer: true,
+    ui_polish: true,
+    scheduler_main: false,
+    planner: false,
+    verifier: false,
+    audit: false,
+  });
   const meCfgStr = JSON.stringify(meCfg1.body);
   assert.ok(!meCfgStr.includes("sk-sys-ultra-secret-999"));
   assert.ok(!meCfgStr.includes("internal-sys-llm"));
@@ -622,5 +631,91 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
   });
   assert.equal(adminCopyBypass.status, 200);
   assert.equal(adminCopyBypass.body.employee.ownerId, bob.id);
+  });
+
+  // =========================================================================
+  // FEATURE 4: New Scheduler Settings, Profile Visibility & Artifacts API
+  // =========================================================================
+  await t.test("Feature 4: operator can toggle useNewScheduler and access artifacts while keeping isolation", async () => {
+    const botId = aliceBot1Id;
+    // Default off & visible to operator owner, inaccessible to non-owners (including admin)
+    const aliceProfile0 = await alice.get(`/employees/${botId}`);
+    assert.equal(aliceProfile0.status, 200);
+    assert.equal(aliceProfile0.body.useNewScheduler, false);
+    assert.equal((await bob.get(`/employees/${botId}`)).status, 404);
+    assert.equal((await admin.get(`/employees/${botId}`)).status, 404);
+
+    // Non-settings action carrying useNewScheduler is rejected
+    const badAction = await alice.post(`/employees/${botId}/control`, { action: "stop", useNewScheduler: true });
+    assert.equal(badAction.status, 403);
+
+    // Viewer and non-owner cannot toggle
+    const viewerToggle = await reader.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true });
+    assert.equal(viewerToggle.status, 403);
+    const bobToggle = await bob.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true });
+    assert.equal(bobToggle.status, 404);
+    const adminToggle = await admin.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true });
+    assert.equal(adminToggle.status, 404);
+
+    // Artifacts denied before opt-in
+    const artifactsOff = await alice.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`);
+    assert.equal(artifactsOff.status, 403);
+
+    // Operator enables and reads own state & passes artifacts gate (404 for unknown task, not 403)
+    const enableRes = await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true });
+    assert.equal(enableRes.status, 200);
+    const aliceProfileOn = await alice.get(`/employees/${botId}`);
+    assert.equal(aliceProfileOn.status, 200);
+    assert.equal(aliceProfileOn.body.useNewScheduler, true);
+    const artifactsOn = await alice.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`);
+    assert.equal(artifactsOn.status, 404);
+    assert.equal((await bob.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`)).status, 404);
+    assert.equal((await admin.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`)).status, 404);
+
+    // Seed a real continuous delivery task for Alice and confirm GET artifacts succeeds
+    const taskId = "op-cont-task-1";
+    const now = Date.now();
+    const sess = await instance.store.newSession({ title: "op-cont", cwd: process.cwd(), taskId, employeeId: botId, ownerId: alice.id, asyncCoordinator: true });
+    await instance.store.putEmployeeTask(
+      botId,
+      taskId,
+      false,
+      now,
+      JSON.stringify({
+        id: taskId, employee: botId, status: "done", text: "测试产物", result: "ok", summary: "ok",
+        createdAt: now, finishedAt: now, workSession: sess.id, continuousDelivery: true, deliveredThroughSeq: 1,
+      }),
+      { status: "done" },
+    );
+    const ownArtifacts = await alice.get(`/employees/${botId}/tasks/${taskId}/artifacts`);
+    assert.equal(ownArtifacts.status, 200);
+    assert.ok(Array.isArray(ownArtifacts.body.stages));
+
+    // Operator disables again (explicit false persists and re-locks artifacts route)
+    const disableRes = await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: false });
+    assert.equal(disableRes.status, 200);
+    assert.equal((await alice.get(`/employees/${botId}`)).body.useNewScheduler, false);
+    assert.equal((await alice.get(`/employees/${botId}/tasks/${taskId}/artifacts`)).status, 403);
+
+    // Operator demoted to viewer cannot see or mutate useNewScheduler or read continuous artifacts even while enabled
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true })).status, 200);
+    await instance.store.run("UPDATE web_users SET role='viewer' WHERE id=?", alice.id);
+    const viewerOwnedProfile = await alice.get(`/employees/${botId}`);
+    assert.equal(viewerOwnedProfile.status, 200);
+    assert.equal(viewerOwnedProfile.body.canManage, false);
+    assert.equal("useNewScheduler" in viewerOwnedProfile.body, false);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true })).status, 403);
+    assert.equal((await alice.get(`/employees/${botId}/tasks/${taskId}/artifacts`)).status, 403);
+    await instance.store.run("UPDATE web_users SET role='operator' WHERE id=?", alice.id);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: false })).status, 200);
+
+    // Disabled operator cannot authenticate or use stale cookie
+    assert.equal((await admin.post(`/users/${alice.id}/update`, { disabled: true })).status, 200);
+    assert.equal((await alice.get(`/employees/${botId}`)).status, 401);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true })).status, 401);
+    assert.equal((await admin.post(`/users/${alice.id}/update`, { disabled: false })).status, 200);
+
+    // Non-admin still cannot access system-wide scheduler concurrency config (bob's session is still active)
+    assert.equal((await bob.post("/config", { scheduler: { globalSlots: 10, perEmployeeSlots: 10 } })).status, 403);
   });
 });

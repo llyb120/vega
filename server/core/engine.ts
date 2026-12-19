@@ -3169,7 +3169,7 @@ export class Engine {
             const matchScope = groupId ? employeeState?.tasks.filter((task) => task.group?.groupId === groupId) : employeeState?.tasks;
             const continuous = !groupId && latestChat?.actorId && latestChat.actorId === employeeProfile?.ownerId &&
               employeeProfile.useNewScheduler && !latestChat.newTask && !latestChat.quote && !latestChat.taskRefs?.length &&
-              !latestChat.chatClientId && await worker!.activeAdmin(latestChat.actorId);
+              !latestChat.chatClientId && await worker!.activeSchedulerOwner(latestChat.actorId);
             const topicAnchor = topicTaskId
               ? (matchScope?.find((task) => task.id === topicTaskId) ?? (!groupId && worker ? await worker.findTask(topicTaskId) : undefined))
               : undefined;

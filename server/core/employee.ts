@@ -454,7 +454,7 @@ export type EmployeeState = {
   name: string;
   avatar?: string;
   instruction: string;
-  /** Owner-admin only. Snapshotted at creation of the first work session. */
+  /** Owner with management permission (admin or operator). Snapshotted at creation of the first work session. */
   useNewScheduler?: boolean;
   ownerId: string;
   executionCwds?: Record<string, string>;
@@ -6899,8 +6899,8 @@ export class Employee {
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
             if (Object.hasOwn(a, "useNewScheduler")) {
-              assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeAdmin(s.ownerId),
-                "只有管理员可以为自己的热心市民切换调度器");
+              assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
+                "只有具备管理权限的 BOT 归属者可以切换调度器");
               assert(typeof a.useNewScheduler === "boolean", "调度器设置须为布尔值");
               if (a.useNewScheduler) s.useNewScheduler = true;
               else delete s.useNewScheduler;
@@ -9410,9 +9410,9 @@ export class Employee {
       localContended: resLocalContended,
     };
   }
-  async activeAdmin(ownerId: string) {
+  async activeSchedulerOwner(ownerId: string) {
     return !!ownerId && !!(await this.store.one(
-      "SELECT 1 AS ok FROM web_users WHERE id=? AND role='admin' AND disabled=0", ownerId));
+      "SELECT 1 AS ok FROM web_users WHERE id=? AND role IN ('admin','operator') AND disabled=0", ownerId));
   }
   async run(job: Task) {
     let session = "",
@@ -9420,7 +9420,7 @@ export class Employee {
       lastReply: Message | undefined,
       suspension: void | TaskSuspension = undefined,
       error: any;
-    let startedRun = false, reviewsDelivery = false, adminRevoked = false;
+    let startedRun = false, reviewsDelivery = false, schedulerPermissionRevoked = false;
     let stopMonitor = () => {};
     try {
       const initial = await this.profile(),
@@ -9470,14 +9470,14 @@ export class Employee {
         }
       }
       // Never migrate a pinned conversation (and its cached tools) into a different permission scope.
-      if (session && asyncCoordinator && (cfgOwnerId !== initial.ownerId || !await this.activeAdmin(initial.ownerId))) {
-        adminRevoked = true;
+      if (session && asyncCoordinator && (cfgOwnerId !== initial.ownerId || !await this.activeSchedulerOwner(initial.ownerId))) {
+        schedulerPermissionRevoked = true;
         return;
       }
       if (!session) {
         const enable = initial.useNewScheduler === true && !lostSession && !computer && !planned.schedule &&
           !planned.scheduleTemplateId && !planned.spawnedFromScheduleTemplateId && !externalCoding(cfg as Config) &&
-          cfgOwnerId === initial.ownerId && await this.activeAdmin(initial.ownerId);
+          cfgOwnerId === initial.ownerId && await this.activeSchedulerOwner(initial.ownerId);
         const model = requireSceneModel(cfg as Config, enable && cfg.scenes?.scheduler_main?.length ? "scheduler_main" : scene);
         const created = await this.store.newSession({
           title: initial.name + " · " + (planned.scheduleTemplateId && planned.runSeq ? `#${planned.runSeq} ` : "") + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
@@ -9926,7 +9926,7 @@ export class Employee {
                     t.nextCheckAt = 0;
                     t.queueReason = s.sleeping ? "热心市民已进入睡眠模式，唤醒后继续。" : "热心市民刚结束睡眠，即将继续执行。";
                     willSleep = true;
-                  } else if (adminRevoked) {
+                  } else if (schedulerPermissionRevoked) {
                     t.status = "stopped";
                     t.nextCheckAt = 0;
                     t.finishedAt = Date.now();

@@ -10,7 +10,6 @@ import {
 } from "../../shared/sleep-schedule";
 const props = defineProps({
   employee: Object,
-  admin: Boolean,
   api: Function,
   saving: Boolean,
   sleepSaving: Boolean,
@@ -25,6 +24,7 @@ const draftName = ref("");
 const draftInstruction = ref("");
 const leaveConfirm = ref(false);
 let savedRef = null;
+let lastSyncedUseNewScheduler = false;
 
 const draftSleepEnabled = ref(DEFAULT_SLEEP_SCHEDULE.enabled);
 const draftSleepStart = ref(DEFAULT_SLEEP_SCHEDULE.start);
@@ -50,7 +50,8 @@ function isScheduleDraftModifiedFromSync() {
 }
 
 function syncFromProp() {
-  useNewScheduler.value = props.employee?.useNewScheduler === true;
+  lastSyncedUseNewScheduler = props.employee?.useNewScheduler === true;
+  useNewScheduler.value = lastSyncedUseNewScheduler;
   draftName.value = props.employee?.name ?? "";
   draftInstruction.value = props.employee?.instruction ?? "";
   leaveConfirm.value = false;
@@ -65,7 +66,7 @@ function syncSleepScheduleFromProp() {
 }
 
 const dirty = computed(() =>
-  (props.admin && useNewScheduler.value !== (props.employee?.useNewScheduler === true)) ||
+  useNewScheduler.value !== (props.employee?.useNewScheduler === true) ||
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
 );
@@ -172,7 +173,13 @@ watch(
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
       syncFromProp();
+      return;
     }
+    const nextScheduler = emp?.useNewScheduler === true;
+    if (useNewScheduler.value === lastSyncedUseNewScheduler) {
+      useNewScheduler.value = nextScheduler;
+    }
+    lastSyncedUseNewScheduler = nextScheduler;
   },
 );
 
@@ -204,7 +211,7 @@ function onSave() {
   if (props.saving) return;
   leaveConfirm.value = false;
   const payload = { name: draftName.value, instruction: draftInstruction.value };
-  if (props.admin && useNewScheduler.value !== (props.employee?.useNewScheduler === true)) payload.useNewScheduler = useNewScheduler.value;
+  if (useNewScheduler.value !== (props.employee?.useNewScheduler === true)) payload.useNewScheduler = useNewScheduler.value;
   const emp = props.employee;
   const prevName = emp?.name;
   const prevInstruction = emp?.instruction;
@@ -282,10 +289,10 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             <label>姓名<input v-model="draftName" maxlength="80" required /></label>
             <label>私有工作原则<textarea v-model="draftInstruction" rows="6" maxlength="8000" placeholder="例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
           </div>
-          <div v-if="admin" class="scheduler-choice">
+          <div class="scheduler-choice">
             <label><input type="checkbox" v-model="useNewScheduler" :disabled="saving" /> 使用新版调度器</label>
             <p class="hint">仅影响此 BOT 新建的执行会话。切换后，已有会话沿用原调度，旧任务保留原展示。私聊中可直接接着上次交付继续，每次独立核对证据和覆盖范围。用 /new 独立执行。定时任务与外部编码 CLI 沿用原流程。</p>
-            <p class="hint">可在「设置 → 场景模型」配置主执行模型、规划器、验证器和审计模型。</p>
+            <p class="hint">可在设置中的「场景模型」（普通用户为「我的场景模型」）配置主执行模型、规划器、验证器和审计模型，也可复用管理员配置。</p>
           </div>
           <div v-if="leaveConfirm" class="unsaved-bar" role="alert">
             <span>你有未保存的修改，确定放弃并返回对话？</span>

@@ -8,6 +8,7 @@ import {
   defaultUserConfig,
   isPersonalAllowedProtocol,
   isPersonalBlockedPreset,
+  isSchedulerSceneKey,
   isUserScopedSelection,
   stripUserPrefix,
   type AdminSceneReady,
@@ -363,6 +364,10 @@ export function computeAdminSceneReady(systemConfig: Config): AdminSceneReady {
     coding: sceneAvailable(systemConfig, "coding"),
     computer: sceneAvailable(systemConfig, "computer"),
     ui_polish: sceneAvailable(systemConfig, "ui_polish"),
+    scheduler_main: sceneAvailable(systemConfig, "scheduler_main"),
+    planner: sceneAvailable(systemConfig, "planner"),
+    verifier: sceneAvailable(systemConfig, "verifier"),
+    audit: sceneAvailable(systemConfig, "audit"),
   };
 }
 
@@ -379,6 +384,11 @@ export async function getUserConfigView(
   const scenes = {} as Record<SceneKey, { mode: "inherit" | "override"; models: SceneModelRow[] }>;
   for (const key of USER_SCENE_KEYS) {
     const entry = userConfig.scenes?.[key];
+    // Missing scheduler roles stay unset (override + []) so custom mode falls back instead of inheriting system roles.
+    if (!entry && isSchedulerSceneKey(key)) {
+      scenes[key] = { mode: "override", models: [] };
+      continue;
+    }
     scenes[key] = {
       mode: entry?.mode === "override" ? "override" : "inherit",
       models: Array.isArray(entry?.models) ? clone(entry.models) : [],
@@ -458,7 +468,10 @@ export async function saveUserConfig(
         const prunedToEmpty =
           prevScene.mode === "override" && (prevScene.models?.length || 0) > 0 && filtered.length === 0;
         nextScenes[key] = {
-          mode: prevScene.mode === "override" && !prunedToEmpty ? "override" : "inherit",
+          mode:
+            prevScene.mode === "override" && (!prunedToEmpty || isSchedulerSceneKey(key))
+              ? "override"
+              : "inherit",
           models: filtered,
         };
       }
@@ -469,7 +482,7 @@ export async function saveUserConfig(
         .map((row) => normalizeUserSceneModelRow(row, key))
         .filter((row): row is string => row !== undefined);
       nextScenes[key] = {
-        mode: models.length > 0 ? "override" : "inherit",
+        mode: models.length > 0 || isSchedulerSceneKey(key) ? "override" : "inherit",
         models,
       };
       continue;
@@ -506,7 +519,7 @@ export async function saveUserConfig(
       const sc = nextScenes[key];
       if (!sc || sc.mode !== "override") continue;
       const rows = sc.models || [];
-      if (key !== "ui_polish") {
+      if (key !== "ui_polish" && !isSchedulerSceneKey(key)) {
         assert(
           rows.length > 0,
           `自定义场景「${key}」至少需要选择一个个人模型，或切换为「复用管理员配置」`,
@@ -596,6 +609,10 @@ export async function resolveEffectiveConfig(
     coding: "inherit",
     computer: "inherit",
     ui_polish: "inherit",
+    scheduler_main: "inherit",
+    planner: "inherit",
+    verifier: "inherit",
+    audit: "inherit",
   };
   if (!userId || !userConfig || userConfig.reuseAdmin) {
     return {
@@ -618,9 +635,14 @@ export async function resolveEffectiveConfig(
       sceneOrigin[key] = "override";
       effectiveScenes[key] = Array.isArray(sc.models) ? clone(sc.models) : [];
       if (effectiveScenes[key].length > 0) needsUserProviders = true;
-    } else {
+    } else if (sc?.mode === "inherit" || !isSchedulerSceneKey(key)) {
       sceneOrigin[key] = "inherit";
       effectiveScenes[key] = clone(systemConfig.scenes?.[key] || []);
+    } else {
+      // Unset scheduler roles in custom mode fall back to the user's effective runtime scenes,
+      // never silently inheriting admin scheduler roles.
+      sceneOrigin[key] = "override";
+      effectiveScenes[key] = [];
     }
   }
 
@@ -717,6 +739,10 @@ export function redactSessionForViewer<T extends Record<string, any>>(
       const nextModel = redactModelForViewer(frame.model, false, ctx);
       return nextModel === frame.model ? frame : { ...frame, model: nextModel };
     });
+    changed = true;
+  }
+  if ("hotFallback" in copy) {
+    delete copy.hotFallback;
     changed = true;
   }
   return changed ? (copy as T) : session;

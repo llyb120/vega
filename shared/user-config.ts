@@ -1,6 +1,10 @@
 export type ProviderScope = "system" | "user";
 
-export type SceneKey = "lightweight" | "coding" | "computer" | "ui_polish";
+export const SCHEDULER_SCENE_KEYS = ["scheduler_main", "planner", "verifier", "audit"] as const;
+
+export type SchedulerSceneKey = (typeof SCHEDULER_SCENE_KEYS)[number];
+
+export type SceneKey = "lightweight" | "coding" | "computer" | "ui_polish" | SchedulerSceneKey;
 
 export type UserSceneMode = "inherit" | "override";
 
@@ -57,7 +61,14 @@ export const USER_SCENE_KEYS: readonly SceneKey[] = [
   "coding",
   "computer",
   "ui_polish",
+  ...SCHEDULER_SCENE_KEYS,
 ] as const;
+
+const SCHEDULER_SCENE_KEY_SET = new Set<string>(SCHEDULER_SCENE_KEYS);
+
+export function isSchedulerSceneKey(key: string): key is SchedulerSceneKey {
+  return SCHEDULER_SCENE_KEY_SET.has(key);
+}
 
 export type UserSceneConfig = {
   mode: UserSceneMode;

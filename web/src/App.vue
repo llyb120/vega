@@ -437,7 +437,7 @@ watch(selectedEmployee, () => {
   selectedChatTopicMeta.value = null;
   selectedChatArtifactFocus.value = null;
 });
-const continuousChat = computed(() => isAdmin.value && employee.value.canManage && employee.value.useNewScheduler === true);
+const continuousChat = computed(() => employee.value.canManage && employee.value.useNewScheduler === true);
 const selectedChatTopic = computed(() => {
   const id = selectedChatTaskId.value;
   if (!id) return null;
@@ -2149,6 +2149,14 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.sleepSchedule = data.sleepSchedule;
       employee.value.sleepSource = data.sleepSource;
       employee.value.sleepWakeUntil = data.sleepWakeUntil;
+      employee.value.canManage = data.canManage;
+      employee.value.canConfigure = data.canConfigure;
+      if (!data.canManage) {
+        delete employee.value.useNewScheduler;
+        employeeTab.value = "chat";
+      } else if ("useNewScheduler" in data) {
+        employee.value.useNewScheduler = data.useNewScheduler;
+      }
     }
     if (typeof employeeFocusedTask !== "undefined" && typeof employeeTaskFocus !== "undefined") {
       const focusedId = employeeTaskFocus.value || employeeFocusedTask.value?.id || "";
@@ -2708,7 +2716,7 @@ async function saveEmployeeSettings(payload) {
       action: "settings",
       name: nextName,
       instruction: nextInstruction,
-      ...(isAdmin.value && typeof payload?.useNewScheduler === "boolean" ? { useNewScheduler: payload.useNewScheduler } : {}),
+      ...(typeof payload?.useNewScheduler === "boolean" ? { useNewScheduler: payload.useNewScheduler } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
@@ -3307,7 +3315,6 @@ const unread = useUnread(
           <div v-if="visitedEmployeeTabs.has('capabilities') && selectedEmployee" v-show="employeeTab === 'capabilities'" class="employee-tab-pane"><EmployeeCapabilities :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" /></div>
           <div v-if="visitedEmployeeTabs.has('settings') && employee.canManage && selectedEmployee" v-show="employeeTab === 'settings'" class="employee-tab-pane">
             <EmployeeSettings
-              :admin="isAdmin"
               :key="selectedEmployee"
               :employee="employee"
               :api="api"

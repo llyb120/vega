@@ -254,3 +254,16 @@ test("switching a live BOT never promotes historical tasks or hides the original
   assert.equal(request(next.workSession!).defs, request(old.workSession!).defs);
   assert.equal(request(next.workSession!).system, request(old.workSession!).system);
 });
+
+test("operator owners can run continuous deliveries with checkpoints", async t => {
+  const { store, run, calls } = await fixture(t);
+  await store.run("UPDATE web_users SET role='operator' WHERE id=?", "owner");
+  const first = await run("检查项目版本");
+  const second = await run("继续补充说明", first.id);
+  assert.equal(first.continuousDelivery, true);
+  assert.equal(second.continuousDelivery, true);
+  assert.equal((await store.session(second.workSession!)).checkpointSeq, first.deliveredThroughSeq);
+  const request = (id: string) => calls.find(c => c.id === id)!;
+  assert.equal(request(second.workSession!).key, request(first.workSession!).key);
+  assert.match(request(second.workSession!).rows.at(-1)!.text!, /继续对话/);
+});

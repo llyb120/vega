@@ -1776,50 +1776,103 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
   }
 });
 
-test("only an active admin owner opts in a single bot, existing cached task sessions stay pinned", async () => {
+test("an active manageable owner can opt in a single bot, existing cached task sessions stay pinned", async () => {
   const ready = await fixture();
   const { engine, store, employee, add, segment } = ready;
   const settings = (actorId: string, flag: unknown) => employee.control({ action: "settings", useNewScheduler: flag },
     undefined, true, undefined, { source: "ui_control", actorId });
   try {
-    await assert.rejects(settings("owner", true), /管理员/);
-    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "x", "operator", 0, 1, 0);
-    await assert.rejects(settings("owner", true), /管理员/);
-    await store.run("UPDATE web_users SET role='admin' WHERE id=?", "owner");
-    await assert.rejects(settings("stranger", true), /管理员/);
+    await assert.rejects(settings("owner", true), /归属者|管理权限/);
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "x", "viewer", 0, 1, 0);
+    await assert.rejects(settings("owner", true), /归属者|管理权限/);
+    await store.run("UPDATE web_users SET role='operator', disabled=1 WHERE id=?", "owner");
+    await assert.rejects(settings("owner", true), /归属者|管理权限/);
+    await store.run("UPDATE web_users SET disabled=0 WHERE id=?", "owner");
+    await assert.rejects(settings("stranger", true), /归属者|管理权限/);
     await assert.rejects(settings("owner", "true"), /布尔/);
-    await assert.rejects(employee.control({ action: "settings", useNewScheduler: true }), /管理员/);
+    await assert.rejects(employee.control({ action: "settings", useNewScheduler: true }), /归属者|管理权限/);
+    await settings("owner", true);
+    await settings("owner", false);
+    await store.run("UPDATE web_users SET role='admin' WHERE id=?", "owner");
     const other = await engine.employee.for((await engine.employee.create({ name: "Other", useNewScheduler: true }, "owner")).id);
     const routes: boolean[] = [];
     const prefixes: string[] = [];
+    const seenBySession = new Map<string, { prefix: string; cacheKey?: string; asyncMode: boolean }[]>();
     let audit = 0;
-    engine.providers.chat = async (_model, system, _messages, defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
+    engine.providers.chat = async (_model, system, _messages, defs, _signal, _emit, sessionId, cacheKey, _defer, _scope, scene) => {
       if (scene === "delivery-review") {
         audit++;
         return { role: "assistant", text: JSON.stringify({ passed: true, basis: "answer", refs: [], missing: [] }) };
       }
       const asyncMode = defs.some(d => d.name === "delegate");
+      const prefix = JSON.stringify([system, defs]);
       routes.push(asyncMode);
-      if (!asyncMode) prefixes.push(JSON.stringify([system, defs]));
-      if (routes.length > 6) throw Error("unexpected retry");
+      if (!asyncMode) prefixes.push(prefix);
+      if (sessionId) {
+        const list = seenBySession.get(sessionId) ?? [];
+        list.push({ prefix, cacheKey, asyncMode });
+        seenBySession.set(sessionId, list);
+      }
+      if (routes.length > 10) throw Error("unexpected retry");
       return completed();
     };
-    await segment(await add("写一段说明"));
+    const legacy = await segment(await add("写一段说明"));
     await settings("owner", true);
     assert(!((await other.profile()).useNewScheduler));
     const trial = await segment(await add("写一段说明"));
     assert.equal(trial.status, "done");
+    // Resuming an existing legacy session while useNewScheduler is true stays legacy with identical prefix and cacheKey
+    const legacyResumed = await segment(legacy);
+    assert.equal(legacyResumed.status, "done");
+    assert.ok(!(await store.session(legacyResumed.workSession)).asyncCoordinator);
     await settings("owner", false);
     assert.equal((await store.session(trial.workSession)).asyncCoordinator, true);
+    // Resuming an existing new-scheduler session while useNewScheduler is false stays pinned with identical prefix and cacheKey
+    const trialResumed = await segment(trial);
+    assert.equal(trialResumed.status, "done");
+    assert.equal((await store.session(trialResumed.workSession)).asyncCoordinator, true);
     await segment(await add("写一段说明"));
     await settings("owner", true);
     await store.run("UPDATE web_users SET role='operator' WHERE id=?", "owner");
-    await segment(await add("写一段说明"));
-    const stopped = await segment(trial);
-    assert.equal(stopped.status, "stopped");
-    assert.match(stopped.result!, /调度器权限/);
-    assert.deepEqual(routes, [false, true, false, false]);
-    assert.equal(audit, 1);
+    const opTask = await segment(await add("operator 新任务"));
+    assert.equal(opTask.status, "done");
+    assert.equal((await store.session(opTask.workSession)).asyncCoordinator, true);
+    // Existing admin-created asyncCoordinator session continues after demotion to operator
+    const keptAsOperator = await segment(trial);
+    assert.equal(keptAsOperator.status, "done");
+    assert.equal((await store.session(keptAsOperator.workSession)).asyncCoordinator, true);
+    // Existing asyncCoordinator session whose execution.ownerId changes must stop on resume
+    await employee.update(state => {
+      employee.task(state, opTask.id).execution = { ownerId: "other-user" };
+    });
+    const stoppedMismatch = await segment(opTask);
+    assert.equal(stoppedMismatch.status, "stopped");
+    assert.match(stoppedMismatch.result!, /调度器权限/);
+    await store.run("UPDATE web_users SET role='viewer' WHERE id=?", "owner");
+    const stoppedViewer = await segment(trial);
+    assert.equal(stoppedViewer.status, "stopped");
+    assert.match(stoppedViewer.result!, /调度器权限/);
+    await store.run("UPDATE web_users SET role='operator', disabled=1 WHERE id=?", "owner");
+    const stoppedDisabled = await segment(trial);
+    assert.equal(stoppedDisabled.status, "stopped");
+    assert.match(stoppedDisabled.result!, /调度器权限/);
+    await store.run("UPDATE web_users SET disabled=0 WHERE id=?", "owner");
+    const foreignCfgTask = await add("归属不一致任务");
+    await employee.update(state => {
+      employee.task(state, foreignCfgTask.id).execution = { ownerId: "other-user" };
+    });
+    const mismatchTask = await segment(foreignCfgTask);
+    assert.equal(mismatchTask.status, "done");
+    assert.ok(!(await store.session(mismatchTask.workSession)).asyncCoordinator);
+    assert.deepEqual(routes, [false, true, false, true, false, true, true, false]);
+    const legacyCalls = seenBySession.get(legacy.workSession)!;
+    assert.equal(legacyCalls.length, 2);
+    assert.equal(legacyCalls[0].prefix, legacyCalls[1].prefix);
+    assert.equal(legacyCalls[0].cacheKey, legacyCalls[1].cacheKey);
+    const trialCalls = seenBySession.get(trial.workSession)!;
+    assert.equal(trialCalls.length, 3);
+    assert.ok(trialCalls.every(c => c.prefix === trialCalls[0].prefix && c.cacheKey === trialCalls[0].cacheKey));
+    assert.equal(audit, 4);
     assert.equal(new Set(prefixes).size, 1);
   } finally { await engine.close(); await store.close(); }
 });

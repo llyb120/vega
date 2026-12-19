@@ -1102,7 +1102,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "tasks" && path[4] === "artifacts" && path.length === 5 && method === "GET") {
         setHeader(event, "Cache-Control", "no-store");
-        check(user.role === "admin" && profile.ownerId === user.id && profile.useNewScheduler === true, 403, "未开启连续对话");
+        check(await employee.manageable(user) && profile.useNewScheduler === true, 403, "未开启连续对话");
         const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]));
         check(index, 404, "对话不存在");
         return index;
@@ -1327,7 +1327,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "control" && method === "POST") {
         if (Object.hasOwn(a, "useNewScheduler"))
-          check(user.role === "admin" && profile.ownerId === user.id && a.action === "settings", 403, "仅管理员可设置自己 BOT 的调度器");
+          check(a.action === "settings", 403, "只有具备管理权限的 BOT 归属者可以设置调度器");
         if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
@@ -1371,7 +1371,7 @@ export default defineEventHandler(async (event) => {
         const tasks = (query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks).map(sanitizeTaskForDisplay);
         return {
           ...visible,
-          ...(canManage && user.role === "admin" ? { useNewScheduler: useNewScheduler === true } : {}),
+          ...(canManage ? { useNewScheduler: useNewScheduler === true } : {}),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
