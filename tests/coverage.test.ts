@@ -489,12 +489,13 @@ test("private coverage experts share one bridge and limit opens while allowing n
   t.after(() => store.close());
   const bridge = new ChromeBridge(true);
   const chrome = new Chrome(store, bridge, "");
-  chrome.maxHeadlessTabs = 3;
+  chrome.maxHeadlessTabs = 4;
   const requests: any[] = [];
   const tabs: any[] = [];
   bridge.request = async (op: any, args: any) => {
     requests.push({ op, ...args });
-    if (op === "open") tabs.push({ tag: "T" + (tabs.length + 1), url: args.url });
+    if (op === "open") tabs.push({ tag: "T" + requests.filter(r => r.op === "open").length, url: args.url });
+    if (op === "close_tab") tabs.splice(tabs.findIndex(tab => tab.tag === args.tabTag), 1);
     return { tabTag: args.tabTag ?? tabs.at(-1)?.tag, tabs: [...tabs] };
   };
   const run = (owner: string, args: object, inventory = true) => chrome.execute(owner, process.cwd(),
@@ -505,19 +506,24 @@ test("private coverage experts share one bridge and limit opens while allowing n
   assert.equal(requests[0].viewOpts.screenshot, false);
   await run("a", { view: true });
   assert.equal(requests[1].viewOpts.screenshot, true);
+  await run("a", {});
   assert.equal((await run("a", {})).reason, "tab_budget");
   await run("b", {});
   assert.equal((await run("b", {})).reason, "tab_budget");
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 4);
   await run("a", { action: "goto", tab: "T1" });
-  assert.equal(requests[3].op, "goto");
-  assert.equal(requests[3].viewOpts.screenshot, false);
-  await run("b", { action: "goto", tab: "T3" }, false);
-  assert.equal(requests[4].viewOpts.screenshot, true);
+  assert.equal(requests[4].op, "goto");
+  assert.equal(requests[4].viewOpts.screenshot, false);
+  await run("b", { action: "goto", tab: "T4" }, false);
+  assert.equal(requests[5].viewOpts.screenshot, true);
   assert(!requests.some(r => r.op === "close_tab"));
+  assert(!chrome.tabOwners.has("T5"));
+  await assert.rejects(chrome.claimTab("a", "T5", true, { browserExpert: true, used: async () => {}, opened: async () => {} }), /最多/);
+  await run("a", { action: "close", tab: "T2" });
+  assert((await run("a", {})).tab);
 });
 
-test("only opt-in isolated cloud coverage gets a second default slot and a single-tab limit wins", async t => {
+test("task browser experts can use a second slot without coverage; UI isolation and resource ceilings remain", async t => {
   const { engine } = await fixture(t);
   const { availableParallelism } = await import("node:os");
   const env = ["VEGA_MAX_HEADLESS_TABS", "VEGA_MAX_BROWSER_CONCURRENT"];
@@ -529,8 +535,20 @@ test("only opt-in isolated cloud coverage gets a second default slot and a singl
   const session = { id: "main", taskId: "task", ownerId: "user", asyncCoordinator: true };
   const check = { id: "inspect", name: "browser_agent", arguments: { coverage: true } };
   assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, check]), availableParallelism() > 1 ? 2 : 1);
-  assert.equal(engine.resolveMaxBrowserConcurrent({ ...session, asyncCoordinator: false }, 4, [check, check]), 1);
+  assert.equal(engine.resolveMaxBrowserConcurrent({ ...session, asyncCoordinator: false }, 4, [check, check]), availableParallelism() > 1 ? 2 : 1);
   assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, { ...check, name: "ui_polish_agent" }]), 1);
+  process.env.VEGA_MAX_BROWSER_CONCURRENT = "6";
+  process.env.VEGA_MAX_HEADLESS_TABS = "6";
+  for (const taskId of ["a", "b"]) assert.equal(engine.resolveMaxBrowserConcurrent({ ...session, taskId }, 6, [check]), 2);
+  if (availableParallelism() >= 4) {
+    const admissions: number[] = [];
+    (engine as any).browserCapacity.set("user", { enter: async (max: number) => { admissions.push(max); return () => {}; } });
+    for (const taskId of ["a", "a", "b", "b"]) {
+      const release = await (engine as any).admitBrowser({ ...session, taskId }, 6, check, new AbortController().signal);
+      release();
+    }
+    assert.deepEqual(admissions, Array(4).fill(Math.min(6, availableParallelism())), "the shared pool is not a two-expert owner quota");
+  }
   process.env.VEGA_MAX_HEADLESS_TABS = "1";
   assert.equal(engine.resolveMaxBrowserConcurrent(session, 4, [check, check]), 1);
 });

@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -405,7 +406,7 @@ test("ProgressWatchdog enforces soft duration and token budget checkpoints even 
   }
 });
 
-test("Engine defaults maxBrowserConcurrent to 1 for server-private headless Chromium and allows local/explicit concurrency", async (t) => {
+test("Engine bounds browser task experts per task for private, client and explicitly configured browsers", async (t) => {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
@@ -426,15 +427,15 @@ test("Engine defaults maxBrowserConcurrent to 1 for server-private headless Chro
     { id: "1", name: "browser_agent", arguments: { task: "a" } },
     { id: "2", name: "browser_agent", arguments: { task: "b" } },
   ];
-  assert.equal(engine.resolveMaxBrowserConcurrent(serverHeadlessSession, 4, browserCalls), 1);
+  assert.equal(engine.resolveMaxBrowserConcurrent(serverHeadlessSession, 4, browserCalls), availableParallelism() >= 2 ? 2 : 1);
 
-  // Local browser session keeps higher concurrency (up to 3).
+  // A task has at most two browser experts, even when enough local resources exist.
   const localBrowserSession = { ...serverHeadlessSession, localAgent: true, localBrowser: true, browserClientId: "client-1" };
-  assert.equal(engine.resolveMaxBrowserConcurrent(localBrowserSession, 4, browserCalls), 3);
+  assert.equal(engine.resolveMaxBrowserConcurrent(localBrowserSession, 4, browserCalls), 2);
 
   // Explicit client target calls keep higher concurrency.
   const explicitClientCalls = [{ id: "1", name: "browser_agent", arguments: { task: "a", target: "client" } }];
-  assert.equal(engine.resolveMaxBrowserConcurrent(serverHeadlessSession, 4, explicitClientCalls), 3);
+  assert.equal(engine.resolveMaxBrowserConcurrent(serverHeadlessSession, 4, explicitClientCalls), 2);
 
   // Explicit override takes precedence (clamped to maxPhaseConcurrent).
   engine.maxBrowserConcurrentOverride = 2;

@@ -1304,7 +1304,7 @@ export class Tools {
         );
       } else for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：业务代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发（涉及需结合真实页面渲染效果排查或调优的前端样式/布局/视觉任务优先交 ui_polish_agent）；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；仅跨独立仓库/worktree 或边界隔离的前后端模块才同批并发最多 2 个 code_agent（同轮默认并发上限 2，超出自动排队）；同仓库/同目录/同批文件的只读取证与源码分析严禁拆成多路 code_agent，优先由单个 code_agent 用 polaris、并行 read 或批处理脚本几轮扫完，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
-        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；除 coverage=true 的整体盘点外，多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；除 coverage=true 的整体盘点外，多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，按需同批并发最多 2 个 browser_agent（单个足够就只派一个；每位最多 3 个标签，实际可用数受浏览器资源限制），避免探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
         ["ui_polish", "ui_polish_agent", "委派融合型前端样式与视觉调优专家处理一切网页外观、界面样式、CSS/SCSS/Less 调整、排版布局、尺寸间距、字号配色、遮挡/溢出/滚动条修复、视觉校准及样式修改前后的基线测量与视觉验收。与主控共享同一工作区、任务文件目录及 $TMPDIR（未设置时回退 /tmp，容器重启后仍保留），单阶段同时拥有源码读写/样式编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 7 个专用 UI 量化工具（ui_capture_element 无损 PNG 抓图、ui_sample_pixels 宿主 sharp 无损像素/色值/主色调采样、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check 设计规范/Figma 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱；其中只读 ui_capture_element 与 ui_sample_pixels 也对 browser_agent 开放）。即使同时涉及少量组件代码（TSX/Vue）配合，也应先由本阶段完成样式热调与视觉核验后再合入构建，构建后的视觉复验同样交本阶段，避免主控盲改推送干等 CI 或拆成 code_agent/browser_agent 往返；task 中写清目标页面 URL/状态、参考图或 Figma 节点（如有）、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
       ] as const) {
         if (!this.session.phaseToolsFrozen.includes(name)) continue;
@@ -3162,6 +3162,7 @@ export class Tools {
       blockedTags: (tags: string[]) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set<string>()),
       closed: (tag: string) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
       exclusive: !!this.engine.active?.has(this.session.id),
+      ...(this.session.taskId && this.activePhaseRole === "browser_agent" ? { browserExpert: true } : {}),
     };
     return { browser, hooks };
   }
@@ -3327,6 +3328,7 @@ export class Tools {
         closed: (tag) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
         exclusive: !!this.engine.active?.has(this.session.id),
         ...(inventory ? { inventory: true } : {}),
+        ...(this.session.taskId && this.activePhaseRole === "browser_agent" ? { browserExpert: true } : {}),
         ...(a.record === true && !this.engine.uiPatches?.activeCount(this.session.id) && await findFfmpegBinaries() ? { clips: this.clips } : {}),
       },
     ).catch((error: unknown) => {
