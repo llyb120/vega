@@ -133,4 +133,3 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
 test("worker entry: missing mandatory advisor parks before write; legacy coding still cannot bypass", async()=>{ await run("coding",true);await run("coding",false,true); });
 test("new legacy task without kind metadata still plans before the first source write", async()=>{ await run("coding",false,true,true); });
-

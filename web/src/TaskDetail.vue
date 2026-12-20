@@ -555,11 +555,11 @@ async function submitAnswer(text) {
   try { await props.act("answer", text); }
   finally { busy.value = false; }
 }
-async function run(action) {
+async function run(action, value) {
   if (busy.value) return;
   busy.value = true;
   activeAction.value = action;
-  try { await props.act(action); }
+  try { await props.act(action, value); }
   finally {
     busy.value = false;
     activeAction.value = "";
@@ -858,6 +858,15 @@ async function runScheduleAction(action) {
         <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" /></div>
       </details>
       <p v-else>当前没有可预览的独立报告正文。请核对下面的成果说明与未覆盖项，也可以要求先补充报告。</p>
+    </section>
+    <section v-if="task.interimDelivery && ['running','waiting'].includes(task.status) && !task.supplementPending && (task.interimDelivery.revision == null || task.interimDelivery.revision === (task.revision || 0))"
+      class="attention-block" aria-label="阶段交付">
+      <h3>初步结论</h3>
+      <p v-for="f in task.interimDelivery.facts" :key="f.text">{{ f.text }}</p>
+      <strong>还没核实</strong>
+      <ul><li v-for="limit in task.interimDelivery.limits" :key="limit">{{ limit }}</li></ul>
+      <p>{{ task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
+      <button v-if="!readonly && act" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">接受这版并停止补证</button>
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>

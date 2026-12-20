@@ -1,3 +1,4 @@
+import { checkedExcerpt, combinedExcerpt, type CheckedExcerpt } from "./interim-delivery";
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
@@ -45,6 +46,7 @@ export const DELIVERY_REVIEW_RULES = [
   "逐项核查需求、代码、测试、数据、页面或视觉验收的覆盖范围。查全要有范围依据，对照清单、反向查漏说明和回执。covers 仅是回执关联的部分清单项，一条批量查询可以覆盖多个对象。改码后须有适用的最新验证，过期或失败的测试不能证明通过。不要增加用户未要求的功能。",
   "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 ref。未豁免的专家阶段必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
   "若有 scopeReview，逐项对比真实用户补充与旧核查缺口。只有补充明确撤销了该项，且成品未使用该项无依据结论时，才允许排除。新增要求、催促、模型自述不能撤销任何检查。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。所有缺口都已撤销才可通过，另须返回 excluded 数组，每项为 {id:缺口编号,quote:latestInstruction 中明确取消或收窄该范围的连续原文}。不能判断就拒绝，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
+  "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 interim:{facts:[{text,refs}],limits:[{index,text}]}。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。",
   "增量复核只处理此前缺口和新变化，不要求重复已经证明的工作。补做后通过必须引用本次新增的成功回执。返回纯 JSON，格式为",
   '{"passed":true,"basis":"receipts","refs":["main#12"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["缺口及需补充的证据"]}。basis 仅允许 receipts 或 answer。',
 ].join("\n");
@@ -67,7 +69,7 @@ export type Proof = {
   navigationError?: string;
 };
 export type Exclusion = { id: string; quote: string };
-type Decision = { cached?: boolean; excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
+type Decision = { interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -121,6 +123,8 @@ export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[]
       result.passed !== (result.missing.length === 0)) throw Error("Invalid delivery review");
   if (result.passed && result.basis === "receipts" && !result.refs.length)
     return { passed: false, basis: "receipts", refs: [], missing: ["操作类交付缺少可引用的成功执行回执。"] };
+  const interim = !result.passed && result.basis === "receipts" && !scope.length
+    ? checkedExcerpt(result.interim, valid, result.missing) : undefined;
   const excluded: Exclusion[] = [];
   if (result.passed && scope.length) {
     if (!Array.isArray(result.excluded) || result.excluded.length !== scope.length ||
@@ -131,7 +135,7 @@ export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[]
           return true;
         })) throw Error("Missing user instruction for exclusions");
   }
-  return { ...(excluded.length ? { excluded } : {}), passed: result.passed, basis: result.basis, refs: result.refs.slice(0, 24),
+  return { ...(interim && { interim }), ...(excluded.length ? { excluded } : {}), passed: result.passed, basis: result.basis, refs: result.refs.slice(0, 24),
     ...(Array.isArray(result.approvedMemories) && { approvedMemories: result.approvedMemories }),
     missing: result.missing.slice(0, 12).map((s: string) => clip(s, 300)) };
 }
@@ -758,6 +762,13 @@ export class DeliveryReview {
       if (decision.passed && needsProof && (!supported || ((split || scope.length) && decision.basis !== "receipts"))) {
         decision = { passed: false, basis: "receipts", refs: [], missing: ["请引用支持本次工作结论的成功执行回执。"] };
       }
+      // Only contemporaneous, in-scope primary observations may support this public snapshot;
+      // a write, self-readback, prior-cycle receipt or worker assertion is never enough.
+      if (decision.interim) {
+        const legitimate = new Set(samples.filter(p => isSource(p) && !scopedSources.has(p.ref.split("#")[0])).map(p => p.ref));
+        const facts = decision.interim.facts.filter(f => f.refs.every(ref => legitimate.has(ref)));
+        if (facts.length) decision.interim = { ...decision.interim, facts }; else delete decision.interim;
+      }
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);
       const attempt = attempts.findLast(a => !a.precheck && a.section === index + 1);
       if (attempt) attempt.verdict = decision.passed ? "passed" : "gaps";
@@ -776,7 +787,11 @@ export class DeliveryReview {
       };
       await Promise.all(Array.from({ length: Math.min(2, jobs.length) }, worker));
       const missing = [...new Set(results.flatMap(r => r.missing))];
+      const interim = combinedExcerpt(results);
       const decision: Decision = {
+        // Section-local approval is not global. Don't publish a rejected draft or
+        // silently omit a second reviewer's caveat. Stay quiet if the scope is ambiguous.
+        ...(interim && { interim }),
         passed: !missing.length, missing: missing.slice(0, 12),
         basis: results.some(r => r.basis === "receipts" && (!missing.length || !r.passed)) ? "receipts" : "answer",
         refs: [...new Set([...(split ? results.flatMap(r => r.refs.slice(0, 1)) : []),

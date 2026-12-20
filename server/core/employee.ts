@@ -1,3 +1,4 @@
+import { currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
   beijingParts,
   beijingTimestamp,
@@ -328,6 +329,8 @@ export type Task = Obj & TaskChainFields & {
   seenEvents?: string[];
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
+  interimDelivery?: InterimDelivery;
+  acceptedInterim?: string;
   reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
   reviewReminder?: { start: number; digest: string };
   reviewFailures?: { scope: string; count: number; repeats?: number };
@@ -4731,7 +4734,7 @@ export class Employee {
                   // Count across recovery turns, resetting on new requirements, cycles and successful observations.
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
                     latestSubstantiveToolSeq(sessionRows, true)]);
-                  const paused = await this.update(s => {
+                  const paused = await this.update(async s => {
                     const t = this.authorize(s, caller, a)!;
                     execOpts.deliveryReview!.assertActive();
                     if (t.supplementPending || !t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
@@ -4744,7 +4747,27 @@ export class Employee {
                       const count = (previous?.count || 0) + (reused ? 0 : 1);
                       const repeats = reused ? (previous?.repeats || 0) + 1 : 0;
                       t.reviewFailures = { scope: failureScope, count, repeats };
-                      if (count < 3 && repeats < 2) return false;
+                      const holding = count >= 3 || repeats >= 2;
+                      // Persist the offered version and its source-chat notification atomically.
+                      // No raw draft or undocumented worker assertion can become a receipt.
+                      const excerpt = "interim" in verdict ? verdict.interim : undefined;
+                      if (excerpt && canOfferInterim(t) && !preGitAudit?.unapprovedHighRisk.length && !gitUnapproved.length &&
+                          !(t.schedule && !t.scheduleTemplateId) && !t.silent) {
+                        const next = makeInterim(t, excerpt, Date.now());
+                        const prior = currentInterim(t);
+                        if (!prior || prior.version !== next.version) {
+                          t.interimDelivery = next;
+                          const newEvidence = !prior || next.facts.some(f => f.refs.some(ref => !prior.facts.some(p => p.refs.includes(ref))));
+                          // Corrected snapshots are always available in details. Notify on first/new evidence, not rewordings.
+                          if (!prior || newEvidence || next.limits.length !== prior.limits.length) {
+                            const body = interimText(next) + (holding ? "\n\n补证已暂停，等你决定是否继续。" : "\n\n正在继续补证，有新结论会再交付。");
+                            await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant", text: body,
+                              interimVersion: next.version, taskNoticeId: next.version, progress: true,
+                              tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+                          }
+                        }
+                      } else delete t.interimDelivery;
+                      if (!holding) return false;
                     }
                     this.clearRecovery(t);
                     t.status = "waiting";
@@ -5759,6 +5782,7 @@ export class Employee {
                 unresolvedPhaseAnomalies.length > 0
                   ? "partial"
                   : "full";
+              delete t.interimDelivery;
               t.deliveryQuality = deliveryQuality;
               delete t.reviewHold;
               delete t.reviewFailures;
@@ -7029,6 +7053,33 @@ export class Employee {
             !owner.token || t.owner.token === owner.token,
             "Only the assigning member may control this task",
           );
+          if (a.action === "accept_interim") {
+            const actor = audit?.actorId;
+            assert(!owner.token && audit?.source === "ui_control" && !!actor &&
+              (actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
+              "只有任务发起人或负责人的归属用户可以接受初步结论");
+            assert(typeof a.text === "string" && !!a.text, "缺少阶段交付版本");
+            if (t.status === "done" && t.acceptedInterim === a.text) return { ok: true, status: "done", duplicate: true };
+            const d = currentInterim(t);
+            assert(d && d.version === a.text, "这版初步结论已过期，请查看最新任务状态");
+            const sessions = [...new Set([t.workSession, t.computerSession, this.busy.get(t.id)?.session].filter((id): id is string => !!id))];
+            // Never grant/replay work. A human accepts just the frozen facts, not the rejected report.
+            t.status = "done"; t.finishedAt = now; t.nextCheckAt = 0;
+            t.summary = d.facts.map(f => f.text).join("；"); t.caveats = [...d.limits];
+            t.result = interimText(d); t.completion = d.facts.map(f => f.text + "（" + f.refs.join("、") + "）").join("\n");
+            t.deliverable = ""; t.deliverableRefs = []; delete t.deliverableFiles; delete t.preview;
+            t.deliveryQuality = "partial"; t.hadApprovedPartial = true; t.completedRevision = t.revision || 0;
+            t.acceptedInterim = d.version; delete t.interimDelivery; delete t.reviewHold; delete t.reviewFailures;
+            t.waiting = ""; delete t.waitingAssist; this.clearRecovery(t);
+            if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+            this.store.afterCommit(() => { for (const sid of sessions) this.runtime.cancel(sid);
+              if (sessions.length) void this.runtime.cleanupTaskBackground?.(sessions); });
+            const notice = deliveryNotice(t);
+            await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
+              text: notice.text, delivery: true, deliveryQuality: "partial", taskNoticeId: taskNoticeId(this.employeeId, t, "delivery"),
+              tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: "done" }] }, false);
+            return { ok: true, status: "done", deliveryQuality: "partial" };
+          }
           if (t.status === "sealed")
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
           // Resolve a standalone human instruction only on the current held

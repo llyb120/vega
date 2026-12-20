@@ -155,4 +155,3 @@ export class CodingAdviserGate {
       codingAdvice: { role: "verifier", status: verdict.ready ? "reviewed" : "gaps", scope:version } };
   }
 }
-

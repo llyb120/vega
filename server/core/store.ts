@@ -172,6 +172,8 @@ export type Message = {
   clientMessageHash?: string;
   /** Host-generated identity for task notifications, never a user's retry ID. */
   taskNoticeId?: string;
+  /** Immutable snapshot offered to a human; not an execution or approval grant. */
+  interimVersion?: string;
   /** The full content stays in the authorized task until the reader requests it. */
   inlineReport?: "report" | "evidence" | "shown";
   /** Only this initial excerpt is replaced when the reader expands the report. */
