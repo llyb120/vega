@@ -24,7 +24,7 @@ const META = new Set([
 ]);
 
 function isWorkTool(row: Readonly<Message>) {
-  return row.role === "tool" && !!row.name && !row.privateResultRef && !row.skillReplayHash &&
+  return row.role === "tool" && !!row.name && !row.codingGate && !row.privateResultRef && !row.skillReplayHash &&
     !META.has(row.name) && !/^(task_|memory_|vault_|employee_)/.test(row.name);
 }
 

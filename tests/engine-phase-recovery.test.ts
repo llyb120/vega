@@ -31,6 +31,7 @@ async function createPhaseTestEngine() {
     scenes: {
       lightweight: ["p/light"],
       coding: ["p/code"],
+      planner: ["p/light"], verifier: ["p/light"],
       computer: ["p/vision"],
       ui_polish: ["p/vision"],
     },
@@ -101,21 +102,24 @@ test("resumePhase cannot silently change a stage's read-only mode", async t => {
   assert.equal(turns, 2); assert.equal((await store.session(stage.id)).readOnly, true);
 });
 
-async function runEmployeeTask(engine: Engine, store: Store, cwd: string, text: string) {
+async function runEmployeeTask(engine: Engine, store: Store, cwd: string, text: string, workKind: "coding" | "general" = "general") {
   const createdEmp = await engine.employee.create({ name: "Phase Recovery Emp", cwd }, "owner");
   const emp = await engine.employee.for(createdEmp.id);
   const created = await emp.execute("", {
     action: "add",
     kind: "todo",
     text,
-    profile: "lightweight",
+    profile: "lightweight", workKind,
   });
   const job = emp.task(await emp.state(), created.value.id);
   await emp.update((state) => {
     emp.task(state, job.id).status = "running";
   });
   emp.busy.set(job.id, { computer: false, session: "" });
-  await emp.run(emp.task(await emp.state(), job.id));
+  const provider = engine.providers.chat;
+  engine.providers.chat = (...args) => args[10] === "planner" ? Promise.resolve({role:"assistant",text:"Plan the fixture first."}) :
+    args[10] === "verifier" ? Promise.resolve({role:"assistant",text:'{"ready":true,"note":"Reviewed fixture receipts."}'}) : provider.apply(engine.providers, args);
+  try { await emp.run(emp.task(await emp.state(), job.id)); } finally { engine.providers.chat = provider; }
   const updated = emp.task(await emp.state(), job.id);
   const parentSession = await store.session(updated.workSession!);
   const parentMsgs = await store.messages(updated.workSession!);
@@ -187,7 +191,7 @@ test("P0-1: empty retries (up to 2x) in phaseRole preserve thinking & system cac
   };
 
   try {
-    const { parentMsgs, stageSessions } = await runEmployeeTask(engine, store, dir, "调优面板样式");
+    const { parentMsgs, stageSessions } = await runEmployeeTask(engine, store, dir, "调优面板样式", "coding");
     assert.equal(phaseAttempts, 3, "initial + 2 empty retries should succeed on 3rd attempt");
     assert.deepEqual(phaseEfforts, ["high", "high", "high"], "thinking effort must never downgrade");
     assert.equal(config.provider.p.models.vision.options.reasoningEffort, "high");
@@ -309,7 +313,7 @@ test("P0-2: ui_polish_agent with 0 browser/ui_* calls is nudged at most once, re
   };
 
   try {
-    const { updated, parentMsgs } = await runEmployeeTask(engine, store, dir, "检查样式");
+    const { updated, parentMsgs } = await runEmployeeTask(engine, store, dir, "检查样式", "coding");
     assert.equal(uiTurns, 2, "must nudge exactly once and exit cleanly on turn 2");
     const receiptMsg = parentMsgs.find((m) => m.role === "tool" && m.name === "ui_polish_agent");
     assert.ok(receiptMsg);
@@ -403,7 +407,7 @@ test("P0-2 + P0-3: code_agent bash-edited file in git repo populates git-diff fi
   };
 
   try {
-    const { updated, parentMsgs } = await runEmployeeTask(engine, store, dir, "升级 app.ts 版本");
+    const { updated, parentMsgs } = await runEmployeeTask(engine, store, dir, "升级 app.ts 版本", "coding");
     assert.equal(codeTurns, 4);
     assert.equal(sawBrowserLineInCodeDynamic, false, "code_agent dynamic prompt must not claim browser tools");
 
@@ -464,7 +468,7 @@ test("P0-2 guard rails: [BLOCKED] reply and read-only code_agent (0 files change
   };
 
   try {
-    const { parentMsgs } = await runEmployeeTask(engine, store, dir, "先看受保护页面再梳理代码");
+    const { parentMsgs } = await runEmployeeTask(engine, store, dir, "先看受保护页面再梳理代码", "coding");
     assert.equal(uiTurns, 1, "[BLOCKED] reply must not trigger exit self-check nudge");
     assert.equal(codeTurns, 1, "code_agent with 0 filesChanged must not trigger exit self-check nudge");
 
@@ -515,7 +519,7 @@ test("P1-2 + session-export: oversized (>32 KiB) phase receipt compacts via comp
   };
 
   try {
-    const { parentSession, parentMsgs, stageSessions } = await runEmployeeTask(engine, store, dir, "生成超长报告");
+    const { parentSession, parentMsgs, stageSessions } = await runEmployeeTask(engine, store, dir, "生成超长报告", "coding");
     assert.equal(stageSessions.length, 1);
     const stageId = stageSessions[0].id;
 

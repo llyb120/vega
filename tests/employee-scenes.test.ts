@@ -22,17 +22,24 @@ async function fixture() {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
-  await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/code"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
+  await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/code"], planner: ["p/light"], verifier: ["p/light"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Scene employee" }, "owner")).id);
-  const add = async (text: string, profile = "lightweight") => {
-    const created = await employee.execute("", { action: "add", kind: "todo", text, profile });
+  const add = async (text: string, profile = "lightweight", workKind: "general" | "coding" = profile === "coding" ? "coding" : "general") => {
+    const created = await employee.execute("", { action: "add", kind: "todo", text, profile, workKind });
     return employee.task(await employee.state(), created.value.id);
   };
-  const segment = async (job: Task) => {
+  const segment = async (job: Task, realAdvisorFixture = false) => {
     await employee.update(state => { employee.task(state, job.id).status = "running"; });
     const current = employee.task(await employee.state(), job.id);
     employee.busy.set(job.id, { computer: current.side === "computer", session: "" });
-    await employee.run(current);
+    const provider = engine.providers.chat;
+    if (!realAdvisorFixture) engine.providers.chat = (...args) => {
+      const role = args[10];
+      if (role === "planner") return Promise.resolve({role:"assistant", text:"Plan the requested implementation and check its result."});
+      if (role === "verifier") return Promise.resolve({role:"assistant", text:'{"ready":true,"note":"Compared the fixture work and evidence."}'});
+      return provider.apply(engine.providers, args);
+    };
+    try { await employee.run(current); } finally { engine.providers.chat = provider; }
     return employee.task(await employee.state(), job.id);
   };
   return { store, engine, employee, add, segment };
@@ -107,7 +114,7 @@ test("CLI coding handoff needs no coding model and returns to the coordinator", 
       assert(rows.some(row => row.role === "tool" && row.text?.includes("fixture CLI result")));
       return phase === 2 ? verified() : completed();
     };
-    assert.equal((await segment(await add("code phase"))).status, "done");
+    assert.equal((await segment(await add("code phase", "lightweight", "coding"))).status, "done");
     assert.deepEqual(runs, ["antigravity:edit and test"]);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
@@ -148,7 +155,7 @@ for (const cli of [false, true]) test(`coding returns to lightweight before brow
       }
       return requests.at(-2) === "p/vision" ? verified() : completed(rows);
     };
-    assert.equal((await segment(await add("fix and verify"))).status, "done");
+    assert.equal((await segment(await add("fix and verify", "lightweight", "coding"))).status, "done");
     assert.deepEqual(requests, ["p/light", "p/light", ...cli ? [] : ["p/code"], "p/light", "p/vision", "p/vision", "p/light", "p/light", "p/light"]);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
@@ -183,7 +190,7 @@ for (const cli of [false, true]) test(`lightweight coordinates browser findings,
       }
       return route.at(-2) === 'p/vision' ? verified() : completed(rows);
     };
-    assert.equal((await segment(await add('verify and repair hover'))).status, 'done');
+    assert.equal((await segment(await add('verify and repair hover', "lightweight", "coding"))).status, 'done');
     assert.deepEqual(route, ['p/light', 'p/vision', 'p/vision', 'p/light', cli ? 'cli' : 'p/code', 'p/light', 'p/vision', 'p/light', 'p/light', 'p/light']);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
@@ -246,7 +253,7 @@ test("isolated browser and code phases return structured evidence without pollut
         default: return completed();
       }
     };
-    const result = await segment(await add("inspect then verify"));
+    const result = await segment(await add("inspect then verify", "lightweight", "coding"));
     assert.equal(result.status, "done");
     const rows = await store.messages(result.workSession);
     const phases = phaseIndex(rows);
@@ -408,7 +415,7 @@ test("an employee task can delegate coding, wait on external job, and delegate c
     return phase === 7 ? verified() : completed();
   };
   try {
-    let job = await segment(await add("实现代码后查询外部作业并反馈"));
+    let job = await segment(await add("实现代码后查询外部作业并反馈", "lightweight", "coding"));
     const session = job.workSession;
     assert.equal((await store.session(session)).scene, "lightweight");
     await employee.control({ action: "resume", id: job.id, text: "代码已完成，接下来只查询原作业状态" });
@@ -619,7 +626,7 @@ test("a scene covered by the current preferred model stays reachable: code_agent
     return completed();
   };
   try {
-    const job = await segment(await add("按已覆盖场景完成工作"));
+    const job = await segment(await add("按已覆盖场景完成工作", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal((await store.session(job.workSession)).scene, "lightweight");
     assert.equal((await store.session(job.workSession)).model, "p/light");
@@ -771,7 +778,7 @@ test("computer scene without a model: not offered, accurate setup diagnosis inst
 
 test("one model for every scene: lightweight coordinator delegates code_agent then browser_agent with matching isolated tool sets", async () => {
   const { store, engine, add, segment } = await fixture();
-  const config = await engine.config(); config.scenes = { lightweight: ["p/vision"], coding: ["p/vision"], computer: ["p/vision"] }; await store.put("config", config);
+  const config = await engine.config(); config.scenes = { lightweight: ["p/vision"], coding: ["p/vision"], computer: ["p/vision"], planner: ["p/vision"], verifier: ["p/vision"] }; await store.put("config", config);
   let phase = 0;
   engine.providers.chat = async (model, _system, messages, definitions) => {
     assert.equal(model.selection, "p/vision");
@@ -875,7 +882,7 @@ test("Fork-Join phase barrier: mixed coordinator + concurrent code_agent/browser
     return { role: "assistant", text: "服务端配置已核对。" };
   };
   try {
-    const job = await segment(await add("并发检查代码与网页"));
+    const job = await segment(await add("并发检查代码与网页", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal(peakSpecialists, 2, "code_agent and browser_agent must execute concurrently");
     assert.equal(coordTurn, 3, "mixed launch + single-turn closeout completes in 3 coordinator turns");
@@ -1287,7 +1294,7 @@ test("code_agent loop guard trips on repeated identical failing tool calls and f
     return { role: "assistant", text: "[BLOCKED] bash 连续重复触发相同错误，交回主控。" };
   };
   try {
-    const job = await segment(await add("排查代码"));
+    const job = await segment(await add("排查代码", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal(codeTurn, 5);
   } finally { await engine.close(); await store.close(); }
@@ -1383,7 +1390,7 @@ test("code_agent applies 3-tier OOM stop-loss (remind -> ban retries -> circuit 
   };
 
   try {
-    const job = await segment(await add("修复后端接口并验证"));
+    const job = await segment(await add("修复后端接口并验证", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal(codeTurn, 4, "3 OOM kills must trigger circuit break and wrap up on turn 4");
     assert(codeNotices[1].includes("[宿主 OOM 提醒]"), "1st OOM emits gentle reminder");
@@ -1565,6 +1572,15 @@ async function enableScheduler({ employee, store }: Awaited<ReturnType<typeof fi
     { source: "ui_control", actorId: "owner" });
 }
 
+/** An already-running, pre-upgrade work session keeps the frozen optional-consult tool contract. */
+async function restoredAdvisorSession(ready: Awaited<ReturnType<typeof fixture>>, text: string) {
+  const job = await ready.add(text);
+  const restored = await ready.store.newSession({ cwd:job.cwd, ...job.execution, ownerId:"owner",
+    scene:"lightweight", taskId:job.id, employeeId:ready.employee.employeeId, asyncCoordinator:true });
+  await ready.employee.update(s => { ready.employee.task(s,job.id).workSession=restored.id; });
+  return ready.segment(job, true);
+}
+
 function approveTestReceipts(rows: readonly any[]) {
   const input = JSON.parse(rows[0].text);
   return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
@@ -1646,7 +1662,7 @@ test("async coordinator handles a question and resumes that repository before it
         { id: "close-done", name: "task_complete", arguments: { deliverableRefs: [], evidence: "已核对前端和后端", summary: "核查完成。" } },
       ] };
     };
-    const job = await segment(await add("检查订单的前后端筛选规则"));
+    const job = await segment(await add("检查订单的前后端筛选规则", "lightweight", "coding"));
     const rows = await store.messages(job.workSession);
     assert.equal(job.status, "done", JSON.stringify({ order, turns, tail: rows.slice(-4).map(m => m.text?.slice(0, 400)), error: (job as any).error }));
     assert.deepEqual(order, ["backend started", "question", "main", "resumed", "backend finished"]);
@@ -1698,7 +1714,7 @@ test("async specialists reuse only compatible scopes and keep the browser transc
       assert(main <= 8);
       return completed(rows);
     };
-    const task = await segment(await add("检查商品页面的按钮"));
+    const task = await segment(await add("检查商品页面的按钮", "lightweight", "coding"));
     assert.equal(task.status, "done");
     assert.equal(vision, 2);
     assert.equal(sessions.length, 3);
@@ -1877,7 +1893,7 @@ test("an active manageable owner can opt in a single bot, existing cached task s
   } finally { await engine.close(); await store.close(); }
 });
 
-test("main works directly, two advisors share one thread and a different audit model checks actual coverage", { timeout: 20000 }, async () => {
+test("restored pre-upgrade session: main works directly, two advisors share one thread and a different audit model checks actual coverage", { timeout: 20000 }, async () => {
   const ready = await fixture();
   const { engine, store, add, segment } = ready;
   try {
@@ -1940,7 +1956,7 @@ test("main works directly, two advisors share one thread and a different audit m
         }
       } catch (e) { failure ??= e; throw e; }
     };
-    const task = await segment(await add("检查项目名和构建脚本"));
+    const task = await restoredAdvisorSession(ready,"检查项目名和构建脚本");
     if (failure) throw failure;
     assert.equal(task.status, "done", JSON.stringify((await store.messages(task.workSession)).slice(-2)).slice(-1200));
     assert.equal(prefixes.size, 1);
@@ -1951,7 +1967,7 @@ test("main works directly, two advisors share one thread and a different audit m
   } finally { await engine.close(); await store.close(); }
 });
 
-test("independent planner, verifier and direct main work overlap and use separate model histories", { timeout: 15000 }, async () => {
+test("restored pre-upgrade session: independent planner, verifier and direct main work overlap and use separate model histories", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { engine, store, add, segment } = ready;
   try {
@@ -1981,7 +1997,7 @@ test("independent planner, verifier and direct main work overlap and use separat
       if (rows.filter(r => r.text?.includes("advice-")).length < 2) return { role: "assistant", text: "等待建议" };
       return completed();
     };
-    const task = await segment(await add("并行检查配置"));
+    const task = await restoredAdvisorSession(ready,"并行检查配置");
     assert.equal(task.status, "done");
     assert.equal(actors.size, 3);
     assert.equal(advisors.size, 2);
@@ -1990,6 +2006,9 @@ test("independent planner, verifier and direct main work overlap and use separat
 
 test("old admin config clients preserve scheduler roles and explicit empty lists restore defaults", async () => {
   const { store, engine } = await fixture();
+  const original = await engine.systemConfig();
+  delete original.scenes!.planner; delete original.scenes!.verifier;
+  await store.put("config", original);
   try {
     const cfg = await engine.systemConfig();
     const legacy = structuredClone(cfg);

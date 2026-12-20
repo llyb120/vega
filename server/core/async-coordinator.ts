@@ -10,8 +10,10 @@ import type { AgentPhase, Call, Message, Session, Store } from "./store";
 import type { Outcome } from "./tools";
 
 export const SCENES = { coding: "code_agent", computer: "browser_agent", ui_polish: "ui_polish_agent" } as const;
+const MANUAL_ADVICE = "按需用 consult 咨询已配置的规划器或验证器，提供问题、改动和关键测试依据。建议不能代替工具回执。";
+export const HOST_ADVISER_RULE = "编码任务由宿主先规划、后按当前声明与回执验证。其他类别不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
 export const COORDINATOR_RULES = [
-  "你是长程主执行者，直接编码、测试、修复和交付。按需用 consult 咨询已配置的规划器或验证器，提供问题、改动和关键测试依据。建议不能代替工具回执。",
+  "你是长程主执行者，直接编码、测试、修复和交付。" + MANUAL_ADVICE,
   "网页操作用 delegate(scene=computer)，视觉调优用 ui_polish。跨仓库或需要隔离时才用 coding。独立工作同轮发出，使用稳定 scope 与独立工作目录。",
   "将重要进展、决定、阻碍和下一步增量写入 task_brief，复用已核实事实。修改后要在最终版本验证。",
   "同轮可派多项。accepted 仅代表受理，宿主自动等首个结果，不要轮询。有其他独立工作才传 continueWork=true。",
@@ -26,6 +28,7 @@ export const COORDINATOR_RULES = [
   "按目标连续执行，计划只在范围、门禁或进度有实质变化时更新。派单、发消息、维护账本均不算实做。交付说明引用实际结果，查全要能说明覆盖范围。",
   "先核验实际结果再决定后续操作。缺失、受阻、中断和未验证均不等于成功。禁止自动串联。详情按需读 phase_context。",
 ].join("\n");
+export const HOST_COORDINATOR_RULES = COORDINATOR_RULES.replace(MANUAL_ADVICE, HOST_ADVISER_RULE);
 
 export type Work = {
   id: string;

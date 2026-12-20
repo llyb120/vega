@@ -266,6 +266,7 @@ export type Task = Obj & TaskChainFields & {
   status: string;
   createdAt: number;
   profile: string;
+  workKind?: "coding" | "general";
   memoryFeedback?: { id: string; version: number }[];
   cwd: string;
   /** Cloud task-chain workspace id (root task id). Inherited across follow_up/retry/fork/subtask; undefined for legacy/local/custom tasks. */
@@ -5265,6 +5266,7 @@ export class Employee {
             case "add": {
               assert(content, "text is required");
               const p = profile(a.profile);
+              assert(a.workKind == null || a.workKind === "general" || a.workKind === "coding", "Invalid workKind");
               assert(["lightweight", "coding"].includes(p), "Invalid profile");
               assert(a.kind !== "duty", "职责配置已移除；行为约束用工作原则。用户说清的时刻或周期记在同一条任务上");
               assert(a.kind === "todo", "kind is todo");
@@ -5400,6 +5402,7 @@ export class Employee {
                 status: "queued",
                 createdAt: now,
                 profile: p,
+                ...(a.workKind && { workKind: a.workKind }),
                 // 执行位置决定目录基准：客户端优先且有在线客户端时，任务必须落在客户端目录，
                 // 不能沿用调用方会话（可能是云端）的 cwd，否则会在客户端读云端路径。
                 cwd: workspace.cwd,
@@ -7714,6 +7717,7 @@ export class Employee {
                 ...(reviewFollowUp && t.deviceOnly ? { deviceOnly: true } : {}),
                 status: "queued",
                 profile: t.profile,
+                ...(relation === "retry" && t.workKind && { workKind: t.workKind }),
                 cwd: workspace.cwd,
                 ...(workspace.workspaceId ? { workspaceId: workspace.workspaceId } : {}),
                 owner: t.owner,
@@ -8734,6 +8738,7 @@ export class Employee {
       status: initialStatus,
       createdAt: now,
       profile: template.profile || "lightweight",
+      ...(template.workKind && { workKind: template.workKind }),
       cwd: template.cwd || s.cwd,
       ...(template.workspaceId ? { workspaceId: template.workspaceId } : {}),
       owner: clone(template.owner || { token: s.ownerId || "", name: "" }),
@@ -9544,6 +9549,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          codingAdvisersV1: true,
           ...(enable ? { asyncCoordinator: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
