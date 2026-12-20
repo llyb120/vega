@@ -44,6 +44,15 @@ test("the actual chat bubble accepts the displayed revision only, including grou
           await mount(version,"waiting",true,true,true);check(button(),"missing authorized group offer");
           button().click();await new Promise(r=>setTimeout(r,0));
           check(calls[1][0]==="/groups/g/tasks/e/t" && document.querySelector("[role=alert]")?.textContent.includes("已过期"),"stale response not acknowledged");
+          async function receiptView(snapshot,live,metadata={}) {
+            mounted?.unmount();const task={id:"t",status:live,reportOmitted:true},message={seq:4,role:"assistant",text:"通知",delivery:true,tasks:[{id:"t",title:"工作",status:snapshot}],...metadata};
+            mounted=createApp({render:()=>h(ChatMessage,{message,name:"员工",taskById:{t:task},taskStatus:{t:live},loadTask:()=>{throw Error("eager report fetch");}})}).use(vaporInteropPlugin);
+            mounted.mount("#app");await nextTick();return !!document.querySelector(".chat-export-preview");
+          }
+          check(!await receiptView("waiting","waiting"),"help requested, no report to preview");
+          check(!await receiptView("waiting","done"),"historical request must not offer a later report");
+          check(!await receiptView("failed","failed",{delivery:false,conclusion:"failed"}),"technical failure is not a report");
+          check(await receiptView("done","done",{deliveryQuality:"full"}),"genuine lazy report preview unavailable");
           out.textContent="PASS";
         })().catch(error=>out.textContent="FAIL: "+error);
       `; },

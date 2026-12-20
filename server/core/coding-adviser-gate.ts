@@ -1,12 +1,13 @@
-import { PLAN_REQUEST, designNotice, parseDesign, designEvidence, reviewDesign, type Design, type DesignReview } from "./coding-design";
+import { PLAN_REQUEST, designNotice, parseDesign, designEvidence, reviewDesign, ReviewFormatError, type DesignEvidence, type Design, type DesignReview } from "./coding-design";
 import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger } from "./agent-phase";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import type { Task } from "./employee";
 import { CODING_ADVISER_GATE_KIND, type Call, type Message, type Session, type Store } from "./store";
-import type { AdvisorRole } from "./task-advisors";
+import { MissingAdviserConfiguration, type AdvisorRole } from "./task-advisors";
 import type { Outcome } from "./tools";
 import { isTokenBudgetTrippedError } from "./token-budget";
+import { ProviderError } from "./provider";
 import { clip, type Redactor } from "./util";
 
 export const WORK_KIND = {
@@ -16,16 +17,16 @@ export const WORK_KIND = {
 export const KIND_TOOLS = new Set(["bash", "read", "write", "edit", "mcp", "delegate", "code_agent", "ui_polish_agent", "task_progress", "task_complete", "consult"]);
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 type Kind = "coding" | "general";
-type GateState = { kind?: Kind; plan?: string; design?: Design; designReview?: DesignReview; verify?: { key: string; ready: boolean; note: string } };
-type Ask = (role: AdvisorRole, question: string, signal: AbortSignal) => Promise<string>;
+type GateState = { kind?: Kind; plan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; verify?: { key: string; ready: boolean; note: string } };
+type Ask = (role: AdvisorRole, question: string, signal: AbortSignal, correction?: boolean) => Promise<string>;
 const blocked = (code: string, reason: string, pause = false): Outcome => ({
   value: { ok: false, executed: false, code, reason }, error: true, codingGate: true,
   ...(pause && { stop: true, pause: reason }),
 });
-const scopeOf = (task: Task) => digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq]);
+export const codingAdviserScope = (task: Task) => digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq]);
 export async function savedCodingDesign(store: Store, root: Session, task: Task) {
   const s = await store.object<GateState>(CODING_ADVISER_GATE_KIND, root.id);
-  return s?.design && s.plan === scopeOf(task) ? designNotice(s.design) : undefined;
+  return s?.design && s.plan === codingAdviserScope(task) ? designNotice(s.design) : undefined;
 }
 function closeout(c: Call) {
   return c.name === "task_complete";
@@ -103,17 +104,38 @@ export class CodingAdviserGate {
       coding ? "编码任务的规划与验证由宿主按实际进度调用，不重复消费；执行你的下一步或提交结果。" :
         "非编码任务不调用规划器或验证器。直接开展原工作，无需咨询。");
     if (!coding || calls.every(c => ["task_ask_user", "task_request_approval", "task_wait", "task_reschedule"].includes(c.name))) return;
-    const scope = scopeOf(task);
+    const scope = codingAdviserScope(task);
     const live = async () => {
       signal.throwIfAborted();
       const t = (await this.store.employeeTask(task.id))?.task;
       return t?.workSession === this.root.id && t.status === "running" && !t.supplementPending &&
-        scopeOf(t) === scope;
+        codingAdviserScope(t) === scope;
     };
-    const failure = (role: AdvisorRole, e: unknown) => {
+    const failure = (role: AdvisorRole, e: unknown, evidence?:DesignEvidence) => {
       signal.throwIfAborted();
       if (isTokenBudgetTrippedError(e)) throw e;
-      return { ...blocked("coding_adviser_unavailable", `编码任务的${role === "planner" ? "规划器" : "验证器"}未完成：${this.redact.text(clip(String((e as Error)?.message || e), 350))}。本批未执行、未交付；修复顾问配置或服务后可续做。`, true), codingAdvice: { role, status: "unavailable" as const, scope } };
+      const title=role==="planner"?"制定实现方案":"验收实现方案";
+      const config=e instanceof MissingAdviserConfiguration;
+      const context=role==="planner"?"本轮尚未放行新的实施操作。":"未确认本次交付；此前的操作不会因此撤销。";
+      let reason:string;
+      if (config) {
+        const scenes=e.missing.map(r=>r==="planner"?"规划器":"验证器").join("、");
+        reason=title+"无法开始："+scenes+"没有配置模型。"+context+"请在「场景模型」为"+scenes+"选择可用模型（没有权限请联系管理员），配置后回复“已配置”继续原任务；不会跳过验收。";
+      } else {
+        let why:string;
+        if(e instanceof ReviewFormatError && evidence && s.design) {
+          const src=evidence.proofs.filter(p=>p.kind==="implementation").length,checks=evidence.proofs.length-src;
+          why="验证器没有提交可核对的判断。方案 v"+s.design.revision+"："+e.message+"。交给验证器的实际回执："+src+" 条实现记录、"+checks+" 条检查记录。已停止自动纠正。";
+        } else if (e instanceof ProviderError && (e.status===429 || e.status===408 || e.status>=500 && e.status<600))
+          why="顾问服务返回 HTTP "+e.status+"，本次未取得可用结论。";
+        else if (e instanceof ProviderError && [401,403].includes(e.status))
+          why="顾问服务拒绝访问（HTTP "+e.status+"）。请管理员核对顾问服务的访问权限。";
+        else why="未取得可采用的顾问结果，现有记录不足以确定原因。";
+        reason=title+"未完成："+why+context+"无需补充任务要求，不操作就保持未交付。若要再试，在任务详情点「继续任务」；仍须通过原验收和审计。";
+      }
+      return { ...blocked(config?"coding_adviser_configuration":"coding_adviser_unavailable",reason,true),
+        adviserStop:config?"configuration" as const:"technical" as const,
+        codingAdvice:{role,status:"unavailable" as const,scope} };
     };
     if (s.plan !== scope || this.root.codingDesignV2 && !s.design) {
       let note: string;
@@ -125,7 +147,7 @@ export class CodingAdviserGate {
           note=designNotice(design);
         } else note=await this.ask("planner","编码开工前规划。根据当前用户目标给出简洁实施步骤、验收标准和关键风险，不执行工具，不新增授权。",signal);
       }
-      catch (e) { return failure("planner", e); }
+      catch (e) { if (!await live()) return blocked("coding_scope_changed","规划期间任务已变更。"); return failure("planner", e); }
       if (!await live()) return blocked("coding_scope_changed", "任务已变更，未执行，请依据最新范围继续。");
       s.plan = scope; delete s.verify; delete s.designReview; s.design=design;
       await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
@@ -151,8 +173,16 @@ export class CodingAdviserGate {
       if (this.observed?.key!==observationKey) this.observed={key:observationKey,evidence:await designEvidence(this.store,this.root,rows,this.redact)};
       const evidence=this.observed.evidence;
       let review: DesignReview, called: boolean;
-      try { ({review,called}=await reviewDesign(s.design,evidence,s.designReview,q=>this.ask("verifier",q,signal))); }
-      catch(e){return failure("verifier",e);}
+      try {
+        ({review,called}=await reviewDesign(s.design,evidence,s.designReview,
+          (q,repair)=>this.ask("verifier",q,signal,repair),async key=>{
+            if (s.correctedReviewKey===key || !await live()) return false;
+            s.correctedReviewKey=key; // persisted BEFORE the request: restart cannot grant an extra automatic correction
+            await this.store.save(CODING_ADVISER_GATE_KIND,this.root.id,s);
+            return await live();
+          }));
+      }
+      catch(e){if (!await live()) return blocked("coding_scope_changed","验证期间任务已变更。"); return failure("verifier",e,evidence);}
       if (!await live()) return blocked("coding_scope_changed","验证期间任务已变更，不能交付旧结论。");
       if (s.designReview?.key!==review.key) {
         s.designReview=review;

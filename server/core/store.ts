@@ -165,6 +165,8 @@ export type Message = {
   role: string;
   text?: string;
   displayText?: string;
+  /** Authoritative labels and keys for a clicked task answer; old/free-text replies omit this. */
+  assistChoice?: import("../../shared/task-assist").ChoiceReceipt;
   /** Host-owned provenance; API inputs never set it. Dynamic context exists only in request views. */
   runtime?: "dynamic" | "steer" | "turn_aborted";
   actorId?: string;
@@ -184,6 +186,7 @@ export type Message = {
   senderClientId?: string;
   privateResultRef?: string;
   skillReplayHash?: string;
+  historicalRead?: true; // Host-set: reading archived messages is not fresh work.
   taskInput?: { artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
@@ -226,6 +229,7 @@ export type Message = {
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
   codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; findings?: import("./coding-design").Finding[]};
+  adviserFailure?: true; // Host-owned terminal technical failure; not a question or a delivery.
   codingGate?: true; // host refusal: proposed batch was not executed
   coverageRecorded?: boolean;
   consultation?: import("./task-advisors").Consultation;

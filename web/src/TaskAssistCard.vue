@@ -5,6 +5,7 @@ import MessageText from "./MessageText.vue";
 import CredentialAssistForm from "./CredentialAssistForm.vue";
 import { openImageLightbox } from "./image-lightbox.js";
 import {
+  assistChoicePayload,
   defaultAssistHint,
   defaultAssistTitle,
   defaultQuickActions,
@@ -153,18 +154,20 @@ function submitQuick(reply) {
 
 function submitStructured() {
   if (props.readonly || props.busy) return;
-  const result = formatAssistAnswer(assist.value || undefined, {
+  const input = {
     selectedOptions: selectedOptions.value,
     fieldValues: fieldValues.value,
     verificationCode: verificationCode.value,
     customText: customText.value,
-  });
+  };
+  const result = formatAssistAnswer(assist.value || undefined, input);
   if (!result.ok) {
     validationError.value = result.error;
     return;
   }
   validationError.value = "";
-  emit("submit", result.text);
+  const assistChoice = assistChoicePayload(props.task, input);
+  emit("submit", assistChoice ? { text: result.text, assistChoice } : result.text);
 }
 
 function submitManual() {

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { ProviderError } from "../server/core/provider";
 import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
@@ -100,7 +101,8 @@ const designAnswer=JSON.stringify({approach:"复用工作区已有 API，不维�
 const finding=(status:string,ref:string, note:string)=>JSON.stringify({findings:[{id:"D1",status,note,refs:[ref]}]});
 const unpack=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
 const sample=(wrong:boolean)=>"function existingApi(){return 7}\n"+"function parallelApi(){return 7}\n"+"export function result(){return "+(wrong?"parallelApi()":"existingApi()")+"}\n";
-async function run(kind:"coding"|"general", missing=false, legacy=false, untagged=false, deviation=false) {
+type Scenario="normal"|"correct"|"invalid"|"outage"|"denied"|"decision";
+async function run(kind:"coding"|"general", missing=false, legacy=false, untagged=false, deviation=false, scenario:Scenario="normal") {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")), new Chrome(store,new ChromeBridge(),""));
@@ -112,6 +114,8 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
     const emp=await engine.employee.for((await engine.employee.create({name:"例",cwd:dir}, "owner")).id);
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
     if (!legacy) await emp.control({action:"settings",useNewScheduler:true}, undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+    const chat=await emp.chat("owner");
+    let firstPacket="", manuallyResumed=false;
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"完成样例交付", ...(untagged ? {} : {workKind:kind})});
     const file=join(dir,kind==="coding"?"fixture.js":"result.txt"), steps:string[]=[];
     if(deviation) await writeFile(join(dir,"verify.test.mjs"),"import {test} from 'node:test'; import assert from 'node:assert/strict'; import {result} from './fixture.js'; test('public behavior',()=>assert.equal(result(),7));");
@@ -123,6 +127,14 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
         assert.equal(model.id,"review"); assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
         const proof=packet.receipts.findLast((r:any)=>r.kind==="implementation");
         assert.ok(proof,JSON.stringify(packet)); assert.match(proof.ref,/^main#\d+$/);
+        if (scenario==="correct" || scenario==="invalid") {
+          if (!firstPacket) firstPacket=JSON.stringify(packet);
+          else assert.equal(JSON.stringify(packet),firstPacket,"correction must use exactly the same design, evidence and requested items");
+          if ((!manuallyResumed && scenario==="invalid") || steps.filter(s=>s==="verify").length===1)
+            return {role:"assistant",text:finding("aligned","/private/hidden-response","do-not-expose")};
+        }
+        if(scenario==="outage" || scenario==="denied")
+          throw new ProviderError("private upstream body /do-not-expose",scenario==="outage"?503:403);
         const wrong=proof.detail.includes("return parallelApi()");
         assert(wrong || proof.detail.includes("return existingApi()"),proof.detail);
         if(deviation) {
@@ -138,6 +150,9 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
       const reads=rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error);
       const gap=rows.some(r=>r.role==="tool" && r.codingAdvice?.status==="gaps");
       if(kind==="coding"&&!untagged && !writes.length) assert(rows.some(r=>r.text?.includes("existingApi")), "worker needs current design");
+      if(scenario==="decision" && writes.length) return {role:"assistant",calls:[call("task_ask_user",{
+        question:"扩大到归档数据，还是只验证当前记录？扩大范围会额外读取归档。",kind:"choice",
+        options:[{label:"只验证当前记录",value:"current"},{label:"包含归档",value:"archive"}]})]};
       const c = !writes.length || deviation && gap && writes.length===1 ? call("write",{path:file,content:kind==="coding"?sample(deviation&&!gap):"fixture\n"})
         : deviation && checked.length<writes.length ? call("bash",{command:"node --test verify.test.mjs"})
         : reads.length<writes.length ? call("read",{path:file}) : proposal();
@@ -147,13 +162,42 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
     await emp.run(emp.task(await emp.state(),id));
     const t=await emp.findTask(id);
     const log=await store.messages(t!.workSession);
-    if(missing){assert.equal(t?.status,"waiting",JSON.stringify(t));await assert.rejects(readFile(file));assert.match(t!.waiting,/规划器/);}
+    const notices=(await store.messages(chat.id)).filter(m=>m.tasks?.some(x=>x.id===id) && m.taskNoticeId);
+    if(scenario==="invalid" || scenario==="outage" || scenario==="denied"){
+      assert.equal(t?.status,"failed",JSON.stringify(log.slice(-5)));assert(!t.waiting);assert(!t.completion);
+      assert.equal(notices.length,1,JSON.stringify(notices));const notice=notices[0]!;
+      assert.equal(notice.conclusion,"failed");assert(!notice.delivery && !notice.hasDeliverable && !notice.preview);
+      assert.match(notice.text!,/验收实现方案未完成/);assert.match(notice.text!,/继续任务/);
+      assert.doesNotMatch(notice.text!,/需要你处理|未执行、未交付|修复顾问配置|do-not-expose|hidden-response/);
+      if(scenario==="invalid"){assert.match(notice.text!,/D1（实现约束）引用了本次未提供的回执/);assert.match(notice.text!,/实际回执：[1-9]/);}
+      else assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
+      assert.equal(await readFile(file,"utf8"),sample(false));assert(!steps.includes("audit"),"cannot submit a broken verifier reply to the audit");
+    } else if(scenario==="decision"){
+      assert.equal(t?.status,"waiting",JSON.stringify(log.slice(-4)));assert.match(t.waiting,/扩大到归档数据/);
+      assert.equal(t.waitingAssist?.options?.length,2);assert(notices.some(m=>m.text?.includes("扩大范围会额外读取归档")));
+      assert(!t.completion);assert.deepEqual(steps,["plan"]);
+    } else if(missing){assert.equal(t?.status,"waiting",JSON.stringify(t));await assert.rejects(readFile(file));assert.match(t!.waiting,/规划器、验证器没有配置模型/);assert.match(notices.at(-1)?.text || "",/场景模型/);}
     else { assert.equal(t?.status,"done",JSON.stringify(log.slice(-4))); assert.equal(await readFile(file,"utf8"),kind==="coding"?sample(false):"fixture\n");
       if(deviation){ assert.equal(log.filter(x=>x.name==="bash" && !x.error).length,2); const trail=log.flatMap(x=>x.codingAdvice?.findings||[]); assert.deepEqual(trail.map(f=>f.status),["deviation","aligned"]); } }
     const graph = await readFlowCalls(store, t!.workSession);
     assert.deepEqual(graph.calls.map(c=>c.role), steps.map(s=>s === "plan" ? "planner" : s === "verify" ? "verifier" : "audit"),
       "graph reflects calls across real worker, adviser and audit boundaries without counting audit twice");
-    assert.ok(graph.calls.every(c=>c.endedAt && c.status === "returned" && !c.receipt));
+    assert.ok(graph.calls.every(c=>c.endedAt && c.status === ((scenario==="outage" || scenario==="denied") && c.role==="verifier"?"failed":"returned") && !c.receipt));
+    const v=graph.calls.filter(c=>c.role==="verifier"); if(scenario==="invalid" || scenario==="correct") assert.deepEqual(v.map(c=>!!c.retry),[false,true]);
+    if(scenario!=="normal"){
+      assert.deepEqual(steps,scenario==="decision"?["plan"]:["plan","verify",...(["correct","invalid"].includes(scenario)?["verify"]:[]),...(scenario==="correct"?["audit"]:[])]);
+      if(scenario==="invalid") {
+        manuallyResumed=true;
+        await emp.control({action:"resume",id},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+        const queued=await emp.findTask(id);assert.equal(queued?.status,"queued");assert.equal(queued.workSession,t.workSession);
+        await emp.update(s=>{emp.task(s,id).status="running";});emp.busy.set(id,{session:t.workSession,computer:false});
+        await emp.run(emp.task(await emp.state(),id));
+        const done=await emp.findTask(id);assert.equal(done?.status,"done");assert.equal(done.workSession,t.workSession);
+        assert.equal((await store.messages(t.workSession)).filter(m=>m.name==="write" && !m.error).length,1);
+        assert.deepEqual(steps,["plan","verify","verify","verify","audit"]);
+      }
+      return;
+    }
     assert.deepEqual(steps,missing?[]:[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),...(!legacy?["audit"]:[])]);
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 }
@@ -162,3 +206,10 @@ test("worker entry: missing mandatory advisor parks before write; legacy coding 
 test("new legacy task without kind metadata still plans before the first source write", async()=>{ await run("coding",false,true,true); });
 
 test("same file, same green behavior: verifier flags parallel route, worker fixes design rather than changing delivery prose",()=>run("coding",false,false,false,true));
+
+test("worker entry: malformed verifier return corrected once against same snapshot, then independent audit",()=>run("coding",false,false,false,false,"correct"));
+test("worker entry: persistent unknown receipt stops without asking user for task information",()=>run("coding",false,false,false,false,"invalid"));
+test("worker entry: service or access failure does not request a design decision or retry invalid JSON",async()=>{
+  await run("coding",false,false,false,false,"outage");await run("coding",false,false,false,false,"denied");
+});
+test("worker entry: genuine design boundary still awaits a decision with options",()=>run("coding",false,false,false,false,"decision"));

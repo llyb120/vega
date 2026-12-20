@@ -5,9 +5,9 @@ import { browserObservations, DeliveryReview, DELIVERY_REVIEW_RULES, isWorkRecei
 import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import type { ReviewRequest } from "./review-requests";
-import { TaskAdvisors } from "./task-advisors";
-import { CodingAdviserGate, savedCodingDesign } from "./coding-adviser-gate";
-import { AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES, HOST_ADVISER_RULE } from "./async-coordinator";
+import { TaskAdvisors, MissingAdviserConfiguration } from "./task-advisors";
+import { CodingAdviserGate, codingAdviserScope, savedCodingDesign } from "./coding-adviser-gate";
+import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES, HOST_ADVISER_RULE } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
@@ -2727,22 +2727,21 @@ export class Engine {
           },
         }, redact);
         const gatePool = new AbortableSlotQueue(1);
-        if (session.codingAdvisersV1) codingGate = new CodingAdviserGate(this.store, session, async (role, question, signal) => {
+        if (session.codingAdvisersV1) codingGate = new CodingAdviserGate(this.store, session, async (role, question, signal, correction) => {
           if (role === "planner") {
             const cfg = await this.config(session!);
             if (!sceneModels(cfg, "planner").length || !sceneModels(cfg, "verifier").length) {
-              const missing = [!sceneModels(cfg, "planner").length && "规划器", !sceneModels(cfg, "verifier").length && "验证器"].filter(Boolean);
-              throw Error("请先配置" + missing.join("和"));
+              throw new MissingAdviserConfiguration((["planner","verifier"] as const).filter(r=>!sceneModels(cfg,r).length));
             }
           }
-          return advisors!.consult(role, question, signal, gatePool);
+          return advisors!.consult(role, question, signal, gatePool, correction);
         }, redact,
           path => isLightweightSourceEditPath(path, session!.cwd));
       }
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
         const limits = schedulerLimits(await this.systemConfig());
         const slots = Math.max(2, Math.min(8, limits.global - Math.max(0, this.employee.busyTotal() - 1) + 1));
-        coordinator = tools.coordinator = new AsyncCoordinator(session, slots, this.resolveMaxCodeConcurrent(slots),
+        coordinator = tools.coordinator = new AsyncCoordinator(session, slots,
           async (call, phase, childControl, onStage, concurrentBrowser) => {
             const latest = await this.config(session!);
             childControl.signal.throwIfAborted();
@@ -2981,6 +2980,25 @@ export class Engine {
             hybridWaitClient = outcomes.find((outcome) => outcome?.waitClient)?.waitClient;
           if (session.phaseRole) {
             phaseOpts?.onPause?.(reason, hybridWaitClient);
+            return;
+          }
+          // An adviser protocol/service fault requires no user-supplied task information.
+          // Handle before device recovery; the adviser's response is not a client disconnect.
+          const adviser=outcomes.find(o=>o.adviserStop && o.codingGate && o.codingAdvice);
+          if (adviser && session.taskId) {
+            const emp=await this.employeeFor(session), id=session.taskId;
+            await emp.update(async state=>{
+              const task=emp.task(state,id);
+              if (task.status!=="running" || task.supplementPending || codingAdviserScope(task)!==adviser.codingAdvice!.scope) return;
+              const technical=adviser.adviserStop==="technical";
+              if (technical) {task.status="failed";task.result=reason;delete task.waiting;delete task.waitingAssist;}
+              else {
+                task.status="waiting"; task.waiting=reason;
+                task.waitingAssist={kind:"settings",settingsRoute:"scenes",settingsLabel:"打开场景模型设置",allowCustom:true};
+              }
+              const msg=await this.store.append(key,{role:"assistant",text:reason,...(technical && {adviserFailure:true as const})});
+              this.store.afterCommit(()=>emit("message_end",msg));
+            });
             return;
           }
           // 混合执行需要本机客户端但当前离线：任务挂起等待客户端上线后自动续做，不回退到云端。
@@ -3922,7 +3940,8 @@ export class Engine {
         const settled = new Set<number>(), calls = reply.calls;
         let codingReview: Outcome | undefined;
         if (codingGate && assigned) {
-          const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson"));
+          const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson") &&
+            !(session?.asyncCoordinator && c.name === "delegate" && c.arguments?.scene === "coding"));
           const gate = eligible.length && await codingGate.before(assigned, eligible, control.signal,
             !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)));
           if (gate && gate.value.code === "coding_review_ready") codingReview = gate;
@@ -4630,6 +4649,7 @@ export class Engine {
       };
     }
     try {
+      assert(!session.asyncCoordinator || specialist !== "code_agent", MAIN_OWNS_CODING);
       assert(!session.phaseRole && (session.scene || "lightweight") === "lightweight", "阶段专家不能直接互转；先交回轻量主控，由主控调用下一阶段。");
       assert(call.arguments?.browserTask === undefined, "不支持 browserTask；请只传 task，由轻量主控按需委派下一阶段。");
       assert(typeof task === "string" && task.trim() && task.length <= 8000 && redact.text(task) === task, "阶段任务无效、过长或包含临时凭据");
@@ -5536,6 +5556,7 @@ export class Engine {
       }),
       ...(o.codingGate && { codingGate: true }),
       ...(o.codingAdvice && { codingAdvice: o.codingAdvice }),
+      ...(o.historicalRead && { historicalRead: true as const }),
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
       ...(o.diagnostics && { diagnostics: redact.value(o.diagnostics) }),
       ...(o.consultation ? { consultation: o.consultation } : {}),

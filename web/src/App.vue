@@ -2335,7 +2335,7 @@ async function employeeTaskAction(task, action, text) {
     id: task.id,
     action: action === "reject" ? "approve" : action,
     ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
-    ...(action === "annotate" ? { review: text } : text ? { text } : {}),
+    ...(action === "answer" && text?.assistChoice ? { text: text.text, assistChoice: text.assistChoice } : action === "annotate" ? { review: text } : text ? { text } : {}),
     ...(action === "redispatch" ? { confirmed: true } : {}),
     ...(action === "seal" ? { manual: true } : {}),
   };
