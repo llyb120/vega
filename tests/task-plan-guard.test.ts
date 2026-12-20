@@ -498,7 +498,8 @@ test("task_ask_user 含部分交付选项时自动展示未完成步骤，用户
     assert.deepEqual(waiting.waitingAssist?.options?.[1]?.waiveSteps, [plan[3].content]);
 
     employee.busy.delete(id);
-    await employee.control({ action: "answer", id, text: "partial_delivery" });
+    const { assistChoicePayload } = await import("../shared/task-assist");
+    await employee.control({ action: "answer", id, text: "接受当前结果交付", assistChoice: assistChoicePayload(waiting, { selectedOptions: [1] }) });
     const answered = (await employee.state()).tasks[0];
     assert.equal(answered.settlePreferred, true);
     assert.ok(answered.approvedPartial, "selecting partial_delivery option authorizes partial delivery");

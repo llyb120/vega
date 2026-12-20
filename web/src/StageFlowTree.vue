@@ -15,6 +15,7 @@ import {
 
 const props = defineProps({
   stages: { type: Array, default: () => [] },
+  truncatedCalls: Boolean,
   open: { type: Boolean, default: true },
   overlay: { type: Boolean, default: false },
   selectedRunId: { type: String, default: "" },
@@ -58,7 +59,14 @@ const tooltipMeasured = ref(false);
 const dragging = ref(false);
 const resizing = ref(false);
 
+const callRoles = ["planner", "verifier", "precheck", "audit"];
+const selectedCall = ref("");
+const callDetail = computed(() => props.stages.find(s => s.flowCall && s.id === selectedCall.value));
 const ROLE_META = {
+  planner: { label: "规划器", accent: "#2563eb", soft: "#eff6ff", border: "#bfdbfe" },
+  verifier: { label: "验证器", accent: "#0f766e", soft: "#f0fdfa", border: "#99f6e4" },
+  precheck: { label: "预审", accent: "#a16207", soft: "#fefce8", border: "#fde68a" },
+  audit: { label: "交付审计", accent: "#7e22ce", soft: "#faf5ff", border: "#e9d5ff" },
   main: { label: "主控", accent: "#4f46e5", soft: "#eef2ff", border: "#c7d2fe" },
   browser_agent: { label: "浏览器", accent: "#0284c7", soft: "#e0f2fe", border: "#bae6fd" },
   code_agent: { label: "编码", accent: "#059669", soft: "#ecfdf5", border: "#a7f3d0" },
@@ -98,7 +106,8 @@ const counts = computed(() => {
   const root = rootStage.value;
   const seqCounts = new Map();
   for (const s of list) {
-    if (s.kind === "browser_agent") c.browser_agent++;
+    if (s.flowCall) c[s.kind] = (c[s.kind] || 0) + 1;
+    else if (s.kind === "browser_agent") c.browser_agent++;
     else if (s.kind === "code_agent") c.code_agent++;
     else if (s.kind === "ui_polish_agent") c.ui_polish_agent++;
     if (s.status === "running" || s.status === "working" || s.running) c.running++;
@@ -186,6 +195,7 @@ function formatChunkMeta(chunk) {
   if (kinds.browser_agent) parts.push(`浏览器 ${kinds.browser_agent}`);
   if (kinds.code_agent) parts.push(`编码 ${kinds.code_agent}`);
   if (kinds.ui_polish_agent) parts.push(`UI 精调 ${kinds.ui_polish_agent}`);
+  for (const role of callRoles) if (kinds[role]) parts.push(roleOf(role).label + " " + kinds[role]);
   if (chunk.parallelWaves) parts.push(`含 ${chunk.parallelWaves} 组并发`);
   const t1 = formatStageTime(chunk.timeStart);
   const t2 = formatStageTime(chunk.timeEnd);
@@ -316,6 +326,8 @@ function onSearchEnter() {
 
 function openStage(stage) {
   if (!stage || stage.current) return;
+  if ((stage.stage || stage).flowCall) { selectedCall.value = stage.id; return; }
+  selectedCall.value = "";
   const sid = stage.sessionId || stage.id;
   emit("open", sid, {
     runId: stage.id,
@@ -869,7 +881,7 @@ function draw() {
       ctx.font = dense
         ? "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif"
         : "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
-      const primaryLine = `${meta.label}阶段`;
+      const primaryLine = node.stage.flowCall ? `${meta.label}调用` : `${meta.label}阶段`;
       const topRightUsed = seqPillW + (resumePillW ? resumePillW + 4 : 0);
       const clippedPrimary = clipText(ctx, primaryLine, Math.max(40, availW - topRightUsed - 6));
       ctx.fillText(clippedPrimary, textX, node.y + node.h * 0.36);
@@ -1384,6 +1396,11 @@ watch(() => props.open, (isOpen) => {
     </div>
 
     <div class="flow-legend">
+      <template v-for="role in callRoles" :key="role">
+        <button v-if="counts[role]" type="button" class="legend-pill" :class="{ active: filterKind === role }"
+          :aria-pressed="filterKind === role" :title="'仅看' + roleOf(role).label + '调用'" @click="toggleFilter(role)"
+        ><i aria-hidden="true" :style="{ background: roleOf(role).accent }"></i>{{ roleOf(role).label }} {{ counts[role] }}</button>
+      </template>
       <button
         v-if="counts.browser_agent"
         type="button"
@@ -1440,6 +1457,11 @@ watch(() => props.open, (isOpen) => {
       >清空</button>
     </div>
 
+    <small v-if="truncatedCalls" class="flow-note">仅显示最近 512 条顾问和审计调用记录</small>
+    <div v-if="callDetail" class="flow-call-detail" role="status">
+      <div><strong>{{ roleOf(callDetail.kind).label }}</strong> · {{ callDetail.resultSummary }}<small v-if="callDetail.callStatus === 'returned'">已返回表示收到响应，不代表验收通过。</small></div>
+      <button type="button" class="icon sm" aria-label="关闭调用详情" @click="selectedCall = ''"><Icon name="close" :size="14" /></button>
+    </div>
     <div class="flow-subbar">
       <div class="subbar-group">
         <button type="button" class="tool-chip" title="回到主控会话" @click="jumpToRoot">主控</button>
@@ -1674,6 +1696,9 @@ watch(() => props.open, (isOpen) => {
 </template>
 
 <style scoped>
+.flow-call-detail small { display: block; }
+.flow-note, .flow-call-detail { padding: 6px 12px; font-size: 12px; color: var(--muted); }
+.flow-call-detail { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--surface-2); }
 .stage-flow-aside {
   position: relative;
   display: flex;

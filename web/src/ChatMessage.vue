@@ -22,7 +22,7 @@ import { exportResult } from "./export-result.js";
 import { formatChunkLoadError } from "./chunk-recovery.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
-import { quoteOf } from "../../shared/chat-quote";
+import { quoteOf, chatReceiptText } from "../../shared/chat-quote";
 const props = defineProps({
   message: Object,
   name: String,
@@ -39,6 +39,7 @@ const props = defineProps({
   loadStepOutput: Function,
   loadTask: Function,
   reportApi: Function,
+  canAcceptInterim: Boolean,
   quotable: Boolean,
   rememberable: Boolean,
   rememberAction: Function,
@@ -86,14 +87,34 @@ const receipt = computed(() => {
   if (!m.delivery || m.role !== "assistant" || m.displayText || m.deliveryQuality) return null;
   const match = /^\*\*(已交付|部分交付)\*\*\r?\n\r?\n/.exec(m.text || "");
   if (!match) return null;
-  return { label: match[1], partial: match[1] === "部分交付", body: m.text.slice(match[0].length) };
+  return { label: match[1], partial: match[1] === "部分交付", body: chatReceiptText(m).slice(match[0].length) };
 });
 // A finished task may only cover part of the request. Keep live status changes
 // (including deletion) but don't label an accepted partial result as complete.
 const deliveryLabel = (id, status) => status === "done" && props.message.tasks?.[0]?.id === id &&
   (props.message.deliveryQuality === "partial" || receipt.value?.partial) ? "部分交付" : taskLabel(status);
-const bodyText = computed(() => legacyOutput.value ? "步骤产物已保存。" : receipt.value?.body ?? (props.message.displayText || props.message.text));
-const copyableText = computed(() => String(props.message.displayText || props.message.text || "").trim());
+const bodyText = computed(() => {
+  if (legacyOutput.value) return "步骤产物已保存。";
+  const m = props.message;
+  let text = receipt.value?.body ?? chatReceiptText(m);
+  // The live card already carries this exact status. Keep the stored marker
+  // for exports, other clients and bubbles shown without their task card.
+  if (m.taskNoticeId && m.deliveryQuality && !m.displayText && footerTasks.value.length === 1 &&
+      statusOf(footerTasks.value[0]) === "done") {
+    const marker = m.deliveryQuality === "partial" ? "\n\n**部分交付**" : "\n\n**已交付**";
+    if (text === marker.trim()) text = "";
+    else if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
+  }
+  return text;
+});
+const replyExpanded = ref(false);
+const longReply = computed(() => {
+  const m = props.message;
+  return m.role === "assistant" && !m.delivery && !m.error && !m.streaming &&
+    !legacyOutput.value && String(bodyText.value || "").length > 800;
+});
+watch(() => [props.message?.seq, props.message?.clientMessageId], () => { replyExpanded.value = false; });
+const copyableText = computed(() => String(props.message.delivery ? bodyText.value : props.message.displayText || props.message.text || "").trim());
 const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
 const sender = computed(() => props.message.author
   ? { kind: props.message.author.kind, id: props.message.author.id, name: props.message.author.name, avatar: lookupAvatar(props.message.author.id, props.message.author.avatar) }
@@ -154,7 +175,11 @@ async function openStep() {
   finally { stepLoading.value = false; }
 }
 const loadedLinkedTask = ref(null);
-const linkedTask = computed(() => taskInfoOf(props.message.tasks?.[0]?.id) || (loadedLinkedTask.value?.id === props.message.tasks?.[0]?.id ? loadedLinkedTask.value : undefined));
+const linkedTask = computed(() => {
+  const id = props.message.tasks?.[0]?.id;
+  const task = taskInfoOf(id);
+  return task && !task.reportOmitted ? task : loadedLinkedTask.value?.id === id ? loadedLinkedTask.value : task;
+});
 // Bubble text stays brief; export always pulls the live task's full result, never the truncated delivery summary.
 const exportMarkdown = computed(() => {
   const task = linkedTask.value;
@@ -163,6 +188,11 @@ const exportMarkdown = computed(() => {
 });
 const linkedTaskId = computed(() => linkedTask.value?.id || props.message.tasks?.[0]?.id);
 const linkedTaskSnapshot = computed(() => props.message.tasks?.[0]);
+// Waiting/approval notices used the same delivery flag as actual reports. Never
+// offer the task's future report on an earlier help bubble, even after it finishes.
+const reportReceipt = computed(() => props.message.delivery && (
+  !["waiting","approval","failed"].includes(linkedTaskSnapshot.value?.status) ||
+  props.message.hasDeliverable || props.message.deliveryQuality || props.message.inlineReport || receipt.value));
 const canLazyLoadExport = computed(() =>
   Boolean(
     props.message.delivery &&
@@ -173,8 +203,8 @@ const canLazyLoadExport = computed(() =>
   ),
 );
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTaskId.value));
-const canExport = computed(() => props.message.delivery && (!!exportMarkdown.value || canLazyLoadExport.value));
-const canPreview = computed(() => props.message.delivery && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
+const canExport = computed(() => reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
+const canPreview = computed(() => reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
 // Delivery bubbles contain a short receipt. Fetch the full report and its current
 // annotation version only when requested, including for historical messages.
@@ -184,11 +214,29 @@ const canReviewReport = computed(() => {
   return props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
     (snapshot.status === "done" || receipt.value) && statusOf(snapshot) === "done";
 });
+const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = ref("");
+const offered = computed(() => {
+  const t = linkedTask.value, v = props.message.interimVersion;
+  return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v &&
+    ["running", "waiting"].includes(t.status) && (props.groupId ? t.canControl : props.canAcceptInterim) && acceptedVersion.value !== v;
+});
+async function acceptInterim() {
+  if (!offered.value || acceptingInterim.value) return;
+  const id = linkedTaskId.value, version = props.message.interimVersion;
+  acceptingInterim.value = true; interimError.value = "";
+  try {
+    await props.reportApi(reportPath(id, true), "POST", { id, action: "accept_interim", text: version });
+    acceptedVersion.value = version;
+  } catch (error) { interimError.value = error?.message || "未能接受这版，请查看最新任务状态。"; }
+  finally { acceptingInterim.value = false; }
+}
 function reportPath(id, control = false) {
   const member = encodeURIComponent(props.employeeId), task = encodeURIComponent(id);
   if (props.groupId) return `/groups/${encodeURIComponent(props.groupId)}/tasks/${member}/${task}`;
   return `/employees/${member}/` + (control ? "control" : "tasks/" + task);
 }
+watch([() => props.groupId, () => props.employeeId, () => props.viewerId, () => props.message.seq,
+  linkedTaskId], () => { loadedLinkedTask.value = null; });
 async function openReport(image) {
   if (exporting.value || !canReviewReport.value) return;
   exporting.value = true;
@@ -403,7 +451,14 @@ onBeforeUnmount(() => {
           <span v-if="message.preview?.url">网页预览</span>
         </div>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
-        <MessageText v-else-if="message.text" :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!message.delivery" :streaming="message.streaming" :archive-base="archiveBase" />
+        <template v-else-if="bodyText">
+          <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
+            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!message.delivery" :streaming="message.streaming" :archive-base="archiveBase" />
+          </div>
+          <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
+            {{ replyExpanded ? "收起正文" : `展开正文 · ${bodyText.length} 字符` }}
+          </button>
+        </template>
         <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" loading="lazy" decoding="async" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" :annotate-image="canReviewReport ? openReport : undefined" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
@@ -411,6 +466,8 @@ onBeforeUnmount(() => {
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
           <PreviewCard v-if="stepOutput.preview" :preview="stepOutput.preview" />
         </template>
+        <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
+        <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">
           <button v-if="showStepLink" type="button" class="chat-bubble-link chat-step-output" :aria-label="'查看步骤产物：' + (stepOutput.label || '任务详情')" :disabled="!canOpenStep && (!loadStepOutput || stepLoading)" @click="openStep">
             <Icon name="file" :size="13" />
@@ -459,6 +516,10 @@ onBeforeUnmount(() => {
   </article>
 </template>
 <style scoped>
+.chat-report-toggle { margin-top: 6px; }
+.chat-reply-fold { min-width: 0; max-width: 100%; }
+.chat-reply-fold.collapsed { position: relative; max-height: 220px; overflow: hidden; }
+.chat-reply-fold.collapsed::after { content: ""; position: absolute; right: 0; bottom: 0; left: 0; height: 48px; background: linear-gradient(to bottom, transparent, var(--assistant-bubble-bg, var(--surface-2))); pointer-events: none; }
 .chat-receipt { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 1px 0 6px; color: var(--accent); font-size: 12px; font-weight: 650; }
 .chat-receipt.partial { color: var(--warn); }
 .chat-bubble:has(.chat-receipt) :deep(.preview-card) { flex-wrap: wrap; }

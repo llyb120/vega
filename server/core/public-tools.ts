@@ -105,7 +105,7 @@ const previewSpec = (description: string) => obj({
   entry: str("可选：入口 HTML 相对路径，默认 index.html", { minLength: 1, maxLength: 256 }),
   title: str("可选：预览卡片显示标题，1–120 字", { minLength: 1, maxLength: 120 }),
 }, ["dir"], description);
-const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。新主任务实际总是先用轻量模型判断，真正编码时委派 code_agent", { enum: ["lightweight", "coding", "轻量化", "编码"] });
+const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。类别不等于阶段：新版由主控直接编码，旧版可委派编码专家", { enum: ["lightweight", "coding", "轻量化", "编码"] });
 const vaultUrl = str("可选：当前页面或服务地址，辅助核对使用条件；通常自动参考当前浏览器观察", { minLength: 1, maxLength: 2048 });
 
 /** Branches of a request union, filtered to the commands visible in this context. */
@@ -188,6 +188,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ),
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
+      workKind: str("按本次交付目标填写（与 profile 模型无关）：开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研或撰写报告用 general。", { enum: ["coding", "general"] }),
     };
     out.push(tool("employee_task_create",
       "给当前热心市民派独立任务。instructions 写目标、授权边界和交付效果，不要照抄历史任务或旧记录里的工具名、动作名；平台已内置报告导出、文件下载与静态预览，不要把自起本地端口服务写成交付要求。追问已有结果先 employee_task_inspect，不另派单。已完成或封存任务不 resume；后续执行传 parentTaskId 和 relation 建链。dedupeKey 标识业务，派单前不必先查重。用户指定的重复周期由定时模板管理，不手动重复建单" +
@@ -230,7 +231,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           dependsOn: { type: "array", minItems: 1, maxItems: 50, items: int("依赖的前置步骤序号（从 1 开始）", { minimum: 1, maximum: 50 }), description: "可选：本步骤依赖的前置步骤 1-based 序号列表（须无环）；前置步骤全部 completed 或 cancelled 前，本步骤不可推进为 in_progress 或 completed" },
           gate: str("可选：门禁类型；external_wait 表示需等待外部异步回应/作业结果，user_confirm 表示需用户确认/审批。存在未关闭门禁且有下游依赖步骤时，系统会拦截仓库/分支写入直至门禁满足或取消", { enum: ["external_wait", "user_confirm"] }),
         }, ["content", "status"]) },
-        tellUser: { type: "boolean", description: "true 时把 message 发到沟通会话（纯文字、不挂任务卡）。写成跟人同步进度的自然短句，例如「百度搜「你好」的结果页出来了」，不要「已派单/阶段完成」这类公文腔，也不要流水账或每步工具结果。task_ask_user / task_request_approval 与最终交付另走通知并挂任务卡。每个任务最多 12 次，超出不发送（toldUser=false，进度仍保存）。省略为 false；同时给 stepOutput 时只发送产物，不重复发送进度。" },
+        tellUser: { type: "boolean", description: "兼容旧请求。普通进度只更新任务，不发聊天消息。可独立使用的阶段结果用 stepOutput；需要协助或审批时按对应流程提出。" },
         stepOutput: obj({
           step: int("当前完整计划中的步骤序号，从 1 开始，不是数组下标或消息编号", { minimum: 1, maximum: 50 }),
           text: str("可选：产物的完整 Markdown 正文（含站内截图的阶段报告优先用此字段，界面可直接看图并支持带图导出 HTML/PDF），不写进对话正文", { minLength: 1, maxLength: 64000 }),
@@ -347,7 +348,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         settingsLabel: str("可选：设置跳转按钮文案，1–80 字", { minLength: 1, maxLength: 80 }),
       }, ["question"]));
     out.push(tool("task_wait",
-      "已提交的外部作业（构建、发布、导出等）或已发出的澄清/审批/协作请求需要等待结果时挂起当前任务：checkpoint 写作业编号或请求链接、已做的操作与回执、当前状态与检查方式（不含凭据；除非用户或工作原则明确约定了超时/截止升级条件，否则不要自行在 checkpoint 编造“复查 N 次或等待短时间无回复即升级问用户”等提前打断规则）。常规等待请省略时间参数，系统自动按阶梯退避定时复查（1→3→4→10→15→30→60 分钟，上限 60 分钟；连续无结果逐步拉长，取得进展或人工介入后重置；即使传入 delayMinutes 也会按系统退避阶梯执行）；仅在明确约定具体未来时间点（如业务截止时间或对方约定时间）时传 resumeAt（与 delayMinutes 最多填一个）。立即结束本轮并释放执行名额，到时在原会话续做，只检查原作业或回复，同一请求不要重发；复查仍无回复或外部作业仍在进行中属于正常等待态，应直接继续调用本工具沿退避阶梯自动复查，有部分回复先判断可独立继续的工作；若需向用户同步阶段性进展或中间产物，用 task_progress(tellUser=true 或 stepOutput) 非阻塞告知后继续等待。按渠道或接口规范（含对应的对象/通知参数）提交成功并拿到回执或读回已落库，即视为已发出，应直接用本工具休眠等待定时复查，不得仅因回执未返回“对方已收到提醒/已读”等下游送达证明，或复查数次尚无回复/作业仍在运行，就改调 task_ask_user 中断自动等待；仅当发送报错、提交结果不明或已有明确证据表明该渠道无法触达/无法触发真实提醒，或出现作业失败/被驳回、收到需交代人决策或补充的新反馈、已触及用户/工作原则明确约定的截止或升级条件时，才交由用户处理。有新疑点可发新一轮澄清并保存新回执。定时重复任务若本轮无新告警/无需交付且无需等外部异步结果，直接结束本轮即可（系统自动按周期安排下次触发），切勿调用本工具等待下一周期。" +
+      "已提交的外部作业（构建、发布、导出等）或已发出的澄清/审批/协作请求需要等待结果时挂起当前任务：checkpoint 写作业编号或请求链接、已做的操作与回执、当前状态与检查方式（不含凭据；除非用户或工作原则明确约定了超时/截止升级条件，否则不要自行在 checkpoint 编造“复查 N 次或等待短时间无回复即升级问用户”等提前打断规则）。常规等待请省略时间参数，系统自动按阶梯退避定时复查（1→3→4→10→15→30→60 分钟，上限 60 分钟；连续无结果逐步拉长，取得进展或人工介入后重置；即使传入 delayMinutes 也会按系统退避阶梯执行）；仅在明确约定具体未来时间点（如业务截止时间或对方约定时间）时传 resumeAt（与 delayMinutes 最多填一个）。立即结束本轮并释放执行名额，到时在原会话续做，只检查原作业或回复，同一请求不要重发；复查仍无回复或外部作业仍在进行中属于正常等待态，应直接继续调用本工具沿退避阶梯自动复查，有部分回复先判断可独立继续的工作；若需向用户同步可独立使用的中间产物，用 task_progress(stepOutput) 非阻塞告知后继续等待。按渠道或接口规范（含对应的对象/通知参数）提交成功并拿到回执或读回已落库，即视为已发出，应直接用本工具休眠等待定时复查，不得仅因回执未返回“对方已收到提醒/已读”等下游送达证明，或复查数次尚无回复/作业仍在运行，就改调 task_ask_user 中断自动等待；仅当发送报错、提交结果不明或已有明确证据表明该渠道无法触达/无法触发真实提醒，或出现作业失败/被驳回、收到需交代人决策或补充的新反馈、已触及用户/工作原则明确约定的截止或升级条件时，才交由用户处理。有新疑点可发新一轮澄清并保存新回执。定时重复任务若本轮无新告警/无需交付且无需等外部异步结果，直接结束本轮即可（系统自动按周期安排下次触发），切勿调用本工具等待下一周期。" +
         "普通任务不限自动退避复查次数（达到 60 分钟上限后持续每 60 分钟复查）；没有外部结果、只是把本任务改到以后做用 task_reschedule。必须单独调用。",
       { checkpoint: str("恢复点，1–8000 字", { minLength: 1, maxLength: 8000 }), resumeAt: beijing("可选：明确约定的北京时间；常规等待请省略以使用系统退避"), delayMinutes: int("可选/兼容参数：省略或传入均由系统按 1→3→4→10→15→30→60 分钟退避安排", { minimum: 1, maximum: 10080 }), forStep: int("可选：对应的计划步骤序号（1-based，须指向 gate=\"external_wait\" 步骤）；省略且仅有一个活跃 external_wait 门禁时自动绑定", { minimum: 1, maximum: 50 }) },
       ["checkpoint"]));
@@ -473,7 +474,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         if (typeof a.dedupeKey !== "string" || !a.dedupeKey.trim())
           throw new ArgumentError("周期定时执行中派发独立任务必须提供业务唯一 dedupeKey");
       }
-      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile }));
+      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
     case "employee_task_manage": {
       const r = a.request, id = a.taskId;
       switch (r.command) {

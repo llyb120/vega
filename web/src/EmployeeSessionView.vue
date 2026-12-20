@@ -1,4 +1,5 @@
 <script setup vapor>
+import { flowCallStages } from "./stage-flow.js";
 import { liveRead } from "./live-read.js";
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ConversationTimeline from "./ConversationTimeline.vue";
@@ -386,7 +387,7 @@ const stages = computed(() => {
       current: true,
     });
   }
-  return items;
+  return items.concat(flowCallStages(rec.flow));
 });
 watch(
   () => [props.sessionId, props.revision],
@@ -402,14 +403,16 @@ watch(() => props.model, async (model) => {
 onBeforeUnmount(() => { sessionReads.cancel(); version++; });
 </script>
 <template>
-  <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="backLabel || (debug ? '调试会话' : '返回工作区')" @back="emit('back')">
+  <PageHeader class="record-header" :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : '只读执行记录')" :back="backLabel || (debug ? '调试会话' : '返回工作区')" @back="emit('back')">
     <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
-    <button v-if="messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
-    <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
-    <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
-    <button v-if="debug" type="button" class="sm" :aria-pressed="raw" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
-    <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span class="hide-mobile">{{ exporting ? '导出中…' : '导出会话' }}</span></button>
-    <button type="button" class="sm" :disabled="busy" title="刷新记录" @click="refresh"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
+    <div class="record-filters" role="group" aria-label="执行记录视图选项">
+      <button v-if="messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
+      <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
+      <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" aria-label="切换执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
+      <button v-if="debug" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
+    </div>
+    <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span>{{ exporting ? '导出中…' : '导出' }}<span v-if="!exporting" class="hide-mobile">会话</span></span></button>
+    <button type="button" class="sm" :disabled="busy" title="刷新记录" aria-label="刷新记录" @click="refresh"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
   </PageHeader>
   <div class="session-body">
     <section
@@ -541,6 +544,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
     <StageFlowTree
       v-if="stages.length > 1"
       :stages="stages"
+      :truncated-calls="!!record?.flow?.truncated"
       :open="flowOpen"
       :selected-run-id="selectedRunId"
       @open="onOpenStage"
@@ -549,6 +553,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
   </div>
 </template>
 <style scoped>
+.record-filters { display: contents; }
 .session-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .employee-session { flex: 1; min-width: 0; padding: 20px 24px; background: var(--surface); overflow-anchor: none; }
 .session-inner { max-width: var(--read-w, 760px); width: 100%; margin: 0 auto; }
@@ -572,6 +577,18 @@ button.sm.active { border-color: var(--danger-border); background: var(--danger-
     box-shadow: var(--sh-lg, 0 12px 32px rgba(15, 23, 42, 0.16));
   }
 }
-@media (max-width: 767px) { .employee-session { padding: 12px; } }
+@media (max-width: 767px) {
+  .employee-session { padding: 12px; }
+  /* Keep navigation/title on the first row. Only the view options scroll;
+     export and refresh remain visible even with the flow panel open. */
+  .record-header { flex-wrap: wrap; row-gap: 4px; }
+  .record-header :deep(.actions) { flex: 1 0 100%; min-width: 0; gap: 6px; }
+  .record-filters {
+    display: flex; align-items: center; gap: 6px; flex: 1 1 0; min-width: 0;
+    overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin;
+    padding: 2px; scroll-padding-inline: 2px;
+  }
+  .record-filters > button, .record-header :deep(.actions > button) { flex: none; }
+}
 @media (max-width: 600px) { .debug-metadata { grid-template-columns: 1fr; gap: 5px; } }
 </style>

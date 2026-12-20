@@ -1,3 +1,4 @@
+import { interimDisplay, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
   beijingParts,
   beijingTimestamp,
@@ -67,6 +68,8 @@ import {
   extractMarkdownImageUrls,
   inferAssistFromText,
   looksLikePartialDeliveryOption,
+  resolveAssistChoice,
+  type ChoiceReceipt,
   resolveCredentialFields,
   safeExternalUrl,
   type BrowserAssistContext,
@@ -266,6 +269,7 @@ export type Task = Obj & TaskChainFields & {
   status: string;
   createdAt: number;
   profile: string;
+  workKind?: "coding" | "general";
   memoryFeedback?: { id: string; version: number }[];
   cwd: string;
   /** Cloud task-chain workspace id (root task id). Inherited across follow_up/retry/fork/subtask; undefined for legacy/local/custom tasks. */
@@ -328,6 +332,9 @@ export type Task = Obj & TaskChainFields & {
   seenEvents?: string[];
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
+  lastAssistChoice?: ChoiceReceipt;
+  interimDelivery?: InterimDelivery;
+  acceptedInterim?: string;
   reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
   reviewReminder?: { start: number; digest: string };
   reviewFailures?: { scope: string; count: number; repeats?: number };
@@ -384,6 +391,8 @@ export type Task = Obj & TaskChainFields & {
   baselinePlan?: Array<string | BaselinePlanEntry>;
   /** Per-step runtime tracking for active plan gates (1-based step index -> gate state). */
   gateProgress?: Record<number, GateProgressEntry>;
+  /** Increment only when entering a new request for human input. */
+  attentionSeq?: number;
   /** Explicit delivery completeness indicator derived at task_complete ("full" | "partial"). */
   deliveryQuality?: "full" | "partial";
   /** Compact list of unverified/deferred caveats submitted at task_complete. */
@@ -1336,18 +1345,34 @@ function findPhaseAuditContradictions(
   }
   return out;
 }
+// Bind a notification to a durable event, independent of wording, transport
+// retries or the wall clock of the sender. Recurring children have their own id.
+export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure", step?: { step: number; fingerprint: string }) {
+  const event = step ? [task.revision || 0, step.step, step.fingerprint]
+    : kind === "adviser_failure" ? [task.revision || 0,task.finishedAt]
+    : kind === "delivery" ? task.completedRevision ?? task.revision ?? 0
+    : [task.attentionSeq || 0, task.pendingActionApproval?.actionId];
+  return createHash("sha256").update(JSON.stringify([
+    employeeId, task.id, task.runSeq, task.cycleBoundaryAt, task.cycleBoundarySeq, kind, event,
+  ])).digest("hex");
+}
+
 /** Only read the accepted task snapshot. Never summarize a draft or a tool log. */
 export function deliveryNotice(task: Partial<Task>) {
   const { answer, partial, caveats } = deliveryAnswer(task);
   const heading = partial ? "部分交付" : "已交付";
+  const report = String(task.deliverable || "").trim();
+  const evidence = String(task.completion || task.result || "").trim();
+  const source = report || evidence;
   const missing = caveats.filter(item => !answer.includes(item));
   const limits = missing.length > 1 ? missing.map(item => "- " + item).join("\n") : missing[0];
-  const body = [
-    answer || task.preview?.title || task.deliverableFiles?.[0]?.name || "现有材料中没有可单独引用的简短结论。",
-    limits,
-  ].filter(Boolean).join("\n\n");
-  const detail = task.deliverable?.trim() ? " · 完整交付物见任务详情。" : "";
-  return { heading, body, partial, text: body + "\n\n**" + heading + "**" + detail };
+  const artifact = task.preview?.title || task.deliverableFiles?.map((file: FileRef) => file.name).join("、");
+  const fallback = artifact || (source ? "完整报告请在任务详情中查看。" : "没有可单独引用的结论。");
+  const body = [answer || fallback, limits].filter(Boolean).join("\n\n");
+  const inlineReport: Message["inlineReport"] = report
+    ? report === answer ? "shown" : "report"
+    : evidence && evidence !== answer && (!answer || evidence.length > 400 || /!\[|\n[|#]|^\|/.test(evidence)) ? "evidence" : undefined;
+  return { heading, body, partial, inlineReport, text: body + "\n\n**" + heading + "**" };
 }
 
 /** The task session retains the complete report, with its accepted answer first. */
@@ -1438,8 +1463,6 @@ function unmetRequirements(task: Task, review: Obj[] | undefined, rows: readonly
 }
 
 /** Model-authored reply text in a task session that complete() may cite as the deliverable body. */
-/** task_progress tellUser: key milestones only; at most 12 times per task (no time gap). */
-const TELL_USER_MAX = 12;
 /** Intermediate plan steps whose wording clearly declares a standalone report/test-case/step artifact. */
 const STEP_ARTIFACT_HINT = /(?:产出|输出|撰写|编写|提交|交付|生成|导出).{0,20}(?:调研报告|分析报告|测试报告|验收报告|设计报告|报告|测试用例|用例设计|设计文档|方案文档|步骤产物|阶段产物)|(?:本步骤产物|步骤产物|阶段产物)/;
 const authored = (m: Message | undefined) => !!m && m.role === "assistant" && !!m.model && !m.error && !!String(m.text || "").trim();
@@ -2373,20 +2396,20 @@ export class Employee {
     if (groups.size) this.store.afterCommit(() => { for (const id of groups) this.runtime.groups?.changed(id); });
   }
   /**
-   * A task notice (tellUser progress, delivery, question) goes where the task came from: the group chat for a task
+   * A task notice (step output, delivery, question) goes where the task came from: the group chat for a task
    * started there (`wake` lets the group hand the turn on), else this employee's own chat.
    */
   async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean): Promise<boolean> {
     if (!(group && await this.runtime.groups?.post(group, this.employeeId, message, wake))) {
       if (!chatSession) return false;
       const topicTaskId = message.topicTaskId ?? (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
-      const saved = await this.store.append(chatSession, {
-        ...message,
-        ...(topicTaskId ? { topicTaskId } : {}),
+      const published = await this.store.publishTaskNotice(chatSession, message, async () => {
+        const saved = await this.store.append(chatSession, { ...message, ...(topicTaskId ? { topicTaskId } : {}) });
+        this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
+        this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", saved, chatSession));
+        return true;
       });
-      this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
-      // Session-scoped signal so other open chats refresh without waiting for employee_changed.
-      this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", saved, chatSession));
+      if (!published) return true;
     }
     this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
     return true;
@@ -2774,6 +2797,18 @@ export class Employee {
       waiters.add(onWake);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
+  }
+  /** Reserve the exact workspace while a stopped Nova handoff takes its snapshot.
+   * Does not change task status or park a running task. A writer on any Bot in the
+   * same scope precludes the snapshot; new writers observe the ordinary lease. */
+  async withNovaSnapshot<T>(ownerId: string, task: Task, fn: () => Promise<T>): Promise<T> {
+    const {key,container}=await resolveWorkspaceLock({ownerId,cwd:task.cwd} as Session,task.cwd);
+    const root=this.root || this, writers=root.writers;
+    const lease: WorkspaceWriter={taskId:"nova-snapshot:"+task.id,hold:false};
+    assert(!container && !workspaceConflicts(writers,key,lease.taskId).length,"任务范围仍有工作区写入");
+    writers.set(key,lease);
+    try { return await fn(); }
+    finally { if(writers.get(key)===lease) { writers.delete(key); this.notifyWorkspaceWaiters(); } }
   }
   async claimWorkspace(
     session: Session,
@@ -3195,7 +3230,8 @@ export class Employee {
       if (template) task.templateTitle = templateDisplayTitle(template);
     }
     const report = await this.partialReport(task);
-    const detail = report ? { ...task, partialReport: report } : task;
+    const visible = (await interimDisplay(this.store, [task]))(task, this.employeeId);
+    const detail = report ? { ...visible, partialReport: report } : visible;
     const base = opts?.stepSummaries ? (withoutStepOutputs(detail) as Task) : detail;
     return sanitizeTaskForDisplay(base);
   }
@@ -3657,14 +3693,15 @@ export class Employee {
       task.status === "waiting"
         ? (task.waiting || task.waitingAssist?.title || "")
         : task.status === "approval"
-          ? (task.approval?.action || task.approval?.summary || task.waiting || "")
+          ? (typeof task.approval === "string" ? task.approval : task.approval?.action || task.approval?.summary || task.waiting || "")
           : task.status === "failed"
             ? (task.error || task.result || "")
-            : (task.result || "");
+            : deliveryNotice(task).body;
     const payload = {
       taskId: task.id,
       status: task.status,
       kind: task.status === "done" || task.status === "failed" ? "completed" : "assist",
+      ...(task.status === "done" ? { partial: deliveryAnswer(task).partial } : {}),
       scope: groupId ? "group" : "employee",
       employeeId: this.employeeId,
       employeeName: profile?.name || "热心市民",
@@ -3693,6 +3730,7 @@ export class Employee {
       for (const task of s.tasks || []) {
         const prev = prevStatuses.get(task.id);
         if (prev && prev !== task.status && ["done", "failed", "waiting", "approval"].includes(task.status)) {
+          if (task.status === "waiting" || task.status === "approval") task.attentionSeq = (task.attentionSeq || 0) + 1;
           transitions.push({ task: { ...task }, prevStatus: prev });
         }
       }
@@ -3744,6 +3782,8 @@ export class Employee {
       const prevBackoffYield = Boolean(task.backoffYield);
       const prevGroupId = task.group?.groupId || "";
       const value = await fn(task);
+      if (task.status !== prevStatus && (task.status === "waiting" || task.status === "approval"))
+        task.attentionSeq = (task.attentionSeq || 0) + 1;
       const after = JSON.stringify(task);
       if (after !== before) {
         changed = true;
@@ -3821,6 +3861,7 @@ export class Employee {
           text: "**" + heading + "**\n\n" + body,
           quote,
           delivery: true,
+          taskNoticeId: taskNoticeId(this.employeeId, task, "waiting"),
           conclusion: "failed",
           tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
         };
@@ -4577,7 +4618,6 @@ export class Employee {
       throw Error("密码本增删改只能由本人在「设置 → 密码本」里操作");
     }
     let stop = false,
-      pendingTell: { session: string; message: Message; group?: Task["group"] } | undefined,
       refused: { taskId: string; needed: Obj } | undefined;
     const writtenDeliverables: Array<{ dir: string; ownerId?: string }> = [];
     const writtenPreviews: Array<{ id: string; dir: string; ownerId?: string }> = [];
@@ -4713,7 +4753,7 @@ export class Employee {
                   // Count across recovery turns, resetting on new requirements, cycles and successful observations.
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
                     latestSubstantiveToolSeq(sessionRows, true)]);
-                  const paused = await this.update(s => {
+                  const paused = await this.update(async s => {
                     const t = this.authorize(s, caller, a)!;
                     execOpts.deliveryReview!.assertActive();
                     if (t.supplementPending || !t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
@@ -4726,7 +4766,27 @@ export class Employee {
                       const count = (previous?.count || 0) + (reused ? 0 : 1);
                       const repeats = reused ? (previous?.repeats || 0) + 1 : 0;
                       t.reviewFailures = { scope: failureScope, count, repeats };
-                      if (count < 3 && repeats < 2) return false;
+                      const holding = count >= 3 || repeats >= 2;
+                      // Persist the offered version and its source-chat notification atomically.
+                      // No raw draft or undocumented worker assertion can become a receipt.
+                      const excerpt = "interim" in verdict ? verdict.interim : undefined;
+                      if (excerpt && canOfferInterim(t) && !preGitAudit?.unapprovedHighRisk.length && !gitUnapproved.length &&
+                          !(t.schedule && !t.scheduleTemplateId) && !t.silent && await interimEnabled(this.store, t, this.employeeId)) {
+                        const next = makeInterim(t, excerpt, Date.now());
+                        const prior = currentInterim(t);
+                        if (!prior || prior.version !== next.version) {
+                          t.interimDelivery = next;
+                          const newEvidence = !prior || next.facts.some(f => f.refs.some(ref => !prior.facts.some(p => p.refs.includes(ref))));
+                          // Corrected snapshots are always available in details. Notify on first/new evidence, not rewordings.
+                          if (!prior || newEvidence || next.limits.length !== prior.limits.length) {
+                            const body = interimText(next) + (holding ? "\n\n补证已暂停，等你决定是否继续。" : "\n\n正在继续补证，有新结论会再交付。");
+                            await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant", text: body,
+                              interimVersion: next.version, taskNoticeId: next.version, progress: true,
+                              tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+                          }
+                        }
+                      } else delete t.interimDelivery;
+                      if (!holding) return false;
                     }
                     this.clearRecovery(t);
                     t.status = "waiting";
@@ -5069,7 +5129,7 @@ export class Employee {
             if (chatSession || t.group) {
               const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
               // The artifact and its source-chat card must commit together.
-              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: content, quote, progress: true, stepOutput: artifact, tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: content, quote, progress: true, stepOutput: artifact, taskNoticeId: taskNoticeId(this.employeeId, t, "step", staged), tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
             }
             if (!posted) {
               const taskId = t.id, taskTitle = t.title || t.text.slice(0, 80), taskStatus = t.status;
@@ -5125,18 +5185,10 @@ export class Employee {
             ? "所有计划步骤已结束。请直接单独调用 task_complete 交付，并用 outlineReview（可用 changedStep 序号）核对 changedSteps，不要再重复调用 task_progress。"
             : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
           : `Continue the current step${stepOutputHint}`) + wholesaleOverwriteWarn;
-        if (a.tellUser !== true) return { ok: true, toldUser: false, ...reviewHint, next: nextHint };
-        // Key milestones only; progress is saved either way. Ordinary progress has no task card;
-        // waiting/approval and final delivery attach the bound task (see complete()).
-        const told: number[] = t.toldUserAt || [];
-        const skipped = !chatSession && !t.group ? "没有沟通会话"
-          : told.length >= TELL_USER_MAX ? `本任务已告知 ${TELL_USER_MAX} 次，不再发送`
-          : "";
-        if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : `Progress saved; continue the current step${stepOutputHint}${wholesaleOverwriteWarn}` };
-        t.toldUserAt = [...told, now];
-        const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
-        pendingTell = { session: chatSession || "", message: { role: "assistant", text: content, quote, progress: true, topicTaskId: t.id }, group: t.group };
-        return { ok: true, toldUser: true, ...reviewHint, next: nextHint };
+        // Progress already updates the task. Only a real step output (above),
+        // a request for input or an accepted delivery warrants a new message.
+        return { ok: true, toldUser: false, ...reviewHint, next: nextHint,
+          ...(a.tellUser === true ? { tellUserSkipped: "进度已更新到任务。可独立使用的阶段成果用 stepOutput，问题或审批走相应请求。" } : {}) };
       };
       // C3.1: single-task progress without chainTitle uses targeted updateTask (no full-history load or drain()).
       const value = action === "progress" && a.chainTitle === undefined
@@ -5233,6 +5285,7 @@ export class Employee {
             case "add": {
               assert(content, "text is required");
               const p = profile(a.profile);
+              assert(a.workKind == null || a.workKind === "general" || a.workKind === "coding", "Invalid workKind");
               assert(["lightweight", "coding"].includes(p), "Invalid profile");
               assert(a.kind !== "duty", "职责配置已移除；行为约束用工作原则。用户说清的时刻或周期记在同一条任务上");
               assert(a.kind === "todo", "kind is todo");
@@ -5369,6 +5422,7 @@ export class Employee {
                 status: "queued",
                 createdAt: now,
                 profile: p,
+                ...(a.workKind && { workKind: a.workKind }),
                 // 执行位置决定目录基准：客户端优先且有在线客户端时，任务必须落在客户端目录，
                 // 不能沿用调用方会话（可能是云端）的 cwd，否则会在客户端读云端路径。
                 cwd: workspace.cwd,
@@ -5748,6 +5802,7 @@ export class Employee {
                 unresolvedPhaseAnomalies.length > 0
                   ? "partial"
                   : "full";
+              delete t.interimDelivery;
               t.deliveryQuality = deliveryQuality;
               delete t.reviewHold;
               delete t.reviewFailures;
@@ -6403,10 +6458,6 @@ export class Employee {
           }
         });
       if (!stagedCommitted) await cleanupStaged();
-      if (pendingTell) {
-        const tell = pendingTell as { session: string; message: Message; group?: Task["group"] };
-        await this.toChat(tell.session, tell.group, tell.message, false);
-      }
       if (caller && value && typeof value === "object" && !Array.isArray(value)) {
         const task = await this.findTask(caller);
         const last = task?.workSession && task.side !== "computer" ? await this.store.lastMessage(task.workSession, "assistant") : undefined;
@@ -6770,7 +6821,7 @@ export class Employee {
     return await this.store.findMessage(chatSession, "$.delivery", true, (message) => message.role === "assistant" && !!message.tasks?.some((task) => task.id === taskId));
   }
   /** Record the user's task-detail reply as a quoted chat bubble (deduped). */
-  async appendChatReply(chatSession: string | undefined, delivery: Message | undefined, text: string) {
+  async appendChatReply(chatSession: string | undefined, delivery: Message | undefined, text: string, assistChoice?: ChoiceReceipt) {
     if (!chatSession || !delivery?.seq || !String(text || "").trim()) return;
     const trimmed = text.trim();
     const existing = await this.store.findMessage(chatSession, "$.quote.seq", delivery.seq, (message) =>
@@ -6781,6 +6832,7 @@ export class Employee {
     const saved = await this.store.append(chatSession, {
           role: "user",
           text: trimmed,
+          ...(assistChoice ? { assistChoice } : {}),
           quote: await this.store.quote(chatSession, delivery.seq),
           ...(topicTaskId ? { topicTaskId } : {}),
         });
@@ -6803,7 +6855,7 @@ export class Employee {
     audit?: ScheduleAuditActor,
     now = Date.now(),
   ) {
-    let chatReply: { text: string; taskId: string } | undefined;
+    let chatReply: { text: string; taskId: string; assistChoice?: ChoiceReceipt; noticeId?: string; question?: string } | undefined;
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const stoppedIds: string[] = [];
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
@@ -7022,11 +7074,38 @@ export class Employee {
             !owner.token || t.owner.token === owner.token,
             "Only the assigning member may control this task",
           );
+          if (a.action === "accept_interim") {
+            const actor = audit?.actorId;
+            assert(!owner.token && audit?.source === "ui_control" && !!actor &&
+              (actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
+              "只有任务发起人或负责人的归属用户可以接受初步结论");
+            assert(typeof a.text === "string" && !!a.text, "缺少阶段交付版本");
+            if (t.status === "done" && t.acceptedInterim === a.text) return { ok: true, status: "done", duplicate: true };
+            const d = currentInterim(t);
+            assert(d && d.version === a.text && await interimEnabled(this.store, t, this.employeeId), "这版初步结论已过期，请查看最新任务状态");
+            const sessions = [...new Set([t.workSession, t.computerSession, this.busy.get(t.id)?.session].filter((id): id is string => !!id))];
+            // Never grant/replay work. A human accepts just the frozen facts, not the rejected report.
+            t.status = "done"; t.finishedAt = now; t.nextCheckAt = 0;
+            t.summary = d.facts.map(f => f.text).join("；"); t.caveats = [...d.limits];
+            t.result = interimText(d); t.completion = d.facts.map(f => f.text + "（" + f.refs.join("、") + "）").join("\n");
+            t.deliverable = ""; t.deliverableRefs = []; delete t.deliverableFiles; delete t.preview;
+            t.deliveryQuality = "partial"; t.hadApprovedPartial = true; t.completedRevision = t.revision || 0;
+            t.acceptedInterim = d.version; delete t.interimDelivery; delete t.reviewHold; delete t.reviewFailures;
+            t.waiting = ""; delete t.waitingAssist; this.clearRecovery(t);
+            if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+            this.store.afterCommit(() => { for (const sid of sessions) this.runtime.cancel(sid);
+              if (sessions.length) void this.runtime.cleanupTaskBackground?.(sessions); });
+            const notice = deliveryNotice(t);
+            await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
+              text: notice.text, delivery: true, deliveryQuality: "partial", taskNoticeId: taskNoticeId(this.employeeId, t, "delivery"),
+              tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: "done" }] }, false);
+            return { ok: true, status: "done", deliveryQuality: "partial" };
+          }
           if (t.status === "sealed")
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
           // Resolve a standalone human instruction only on the current held
           // draft. Editing the report or asking to skip review never approves it.
-          const closeReview = (a.action === "answer" || a.action === "resume") && t.status === "waiting" &&
+          const closeReview = a.assistChoice === undefined && (a.action === "answer" || a.action === "resume") && t.status === "waiting" &&
             !!t.reviewHold && t.reviewHold.session === t.workSession && t.reviewHold.revision === (t.revision || 0) &&
             !isScheduleTemplate(t) && typeof a.text === "string" &&
             /^(?:请\s*)?(?:关闭|停止|取消|终止)(?:这个|当前|本次|该)?任务(?:吧|了)?[。.!！]?$/.test(a.text.trim());
@@ -7075,6 +7154,7 @@ export class Employee {
                 const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
                 const msg = await this.store.append(marker.session, {
                   role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
+                  ...(live.wait.outcomes && { backgroundJobs:live.wait.outcomes() }),
                 });
                 marker.ready = true;
                 target.status = "queued";
@@ -7365,13 +7445,19 @@ export class Employee {
                 typeof a.text === "string" && a.text.trim(),
                 "Answer required",
               );
-              const answerText = a.text.trim();
+              const chosen = a.assistChoice !== undefined ? resolveAssistChoice(t, a.assistChoice) : undefined;
+              const answerText: string = chosen?.text ?? a.text.trim();
+              const noticeId = chosen ? taskNoticeId(this.employeeId, t, "waiting") : undefined;
+              const question = chosen ? t.waiting : undefined;
+              if (chosen) t.lastAssistChoice = chosen.receipt;
+              else delete t.lastAssistChoice;
+              const commandText = chosen ? chosen.single?.value || chosen.single?.label : answerText;
               if (t.reviewHold) {
                 const hold = t.reviewHold;
                 delete t.reviewHold;
                 delete t.reviewFailures;
                 delete t.waitingAssist;
-                if (answerText !== (hold.repair ? "继续补证" : "重试复核") || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
+                if (commandText !== (hold.repair ? "继续补证" : "重试复核") || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
                   return await applySupplementToTask(t, answerText);
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
                 const refs = hold.refs.length ? "上次正文 deliverableRefs=" + JSON.stringify(hold.refs) + "。" : "";
@@ -7383,13 +7469,15 @@ export class Employee {
                 t.nextCheckAt = 0;
                 if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
                 this.note(s, t, "answer", owner.name || "用户", answerText);
-                chatReply = { text: answerText, taskId: t.id };
+                chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
                 break;
               }
               const unfinished = unfinishedSteps(t.plan);
-              const choseSettle = answerText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
+              const choseSettle = commandText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
               const settleAccepted = choseSettle && unfinished.length > 0 && t.waiting.includes(unfinishedText(unfinished));
-              const assistPartialOpt = !choseSettle ? matchPartialDeliveryOption(t.waitingAssist, answerText) : undefined;
+              const assistPartialOpt = choseSettle ? undefined : chosen
+                ? (chosen.single?.partialDelivery && !chosen.single.needsDetail ? chosen.single : undefined)
+                : matchPartialDeliveryOption(t.waitingAssist, answerText);
               const assistPartialSteps = assistPartialOpt?.waiveSteps?.length &&
                 assistPartialOpt.waiveSteps.every((step) => t.waiting?.includes(step) || t.waiting?.includes(formatUserFacingPhaseAuditStep(step)))
                 ? assistPartialOpt.waiveSteps.map((content, index) => ({ index: index + 1, content }))
@@ -7438,7 +7526,7 @@ export class Employee {
               } else {
                 t.settlePreferred = false;
               }
-              const response = `你问：${t.waiting}\n${owner.name || "用户"}答：${clip(a.text, 8000)}`;
+              const response = `你问：${t.waiting}\n${owner.name || "用户"}答：${clip(answerText, 8000)}`;
               if (t.approvedPartial) {
                 t.answer = (t.answer ? t.answer + "\n" : "") + response +
                   "\n用户已接受展示的部分交付范围。保留未覆盖说明并提交现有正文，不要重复询问。";
@@ -7453,8 +7541,8 @@ export class Employee {
               t.status = "queued";
               t.nextCheckAt = 0;
               if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
-              this.note(s, t, "answer", owner.name || "用户", a.text);
-              chatReply = { text: answerText, taskId: t.id };
+              this.note(s, t, "answer", owner.name || "用户", answerText);
+              chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
               break;
             }
             case "approve":
@@ -7659,6 +7747,7 @@ export class Employee {
                 ...(reviewFollowUp && t.deviceOnly ? { deviceOnly: true } : {}),
                 status: "queued",
                 profile: t.profile,
+                ...(relation === "retry" && t.workKind && { workKind: t.workKind }),
                 cwd: workspace.cwd,
                 ...(workspace.workspaceId ? { workspaceId: workspace.workspaceId } : {}),
                 owner: t.owner,
@@ -7771,8 +7860,16 @@ export class Employee {
     if (chatReply && echoChatReply) {
       try {
         const profile = await this.profile();
-        const delivery = await this.latestTaskDelivery(profile.chatSession, chatReply.taskId);
-        if (await this.appendChatReply(profile.chatSession, delivery, chatReply.text))
+        const { taskId, noticeId, question } = chatReply;
+        // Queuing can immediately produce a newer delivery. Quote the answered question,
+        // not a later card for the task. Old notices carry only the waiting text + task id.
+        const delivery = profile.chatSession && noticeId
+          ? await this.store.findMessage(profile.chatSession, "$.taskNoticeId", noticeId)
+            ?? (question ? await this.store.findMessage(profile.chatSession, "$.delivery", true, m =>
+              !m.taskNoticeId && m.role === "assistant" && !!m.tasks?.some(t => t.id === taskId && t.status === "waiting") &&
+              !!m.text?.includes(question)) : undefined)
+          : await this.latestTaskDelivery(profile.chatSession, taskId);
+        if (await this.appendChatReply(profile.chatSession, delivery, chatReply.text, chatReply.assistChoice))
           this.runtime.emit("employee_changed", { employeeId: this.employeeId });
       } catch (e) {
         console.warn("[Vega] 回显任务答复到聊天区失败：", e);
@@ -8679,6 +8776,7 @@ export class Employee {
       status: initialStatus,
       createdAt: now,
       profile: template.profile || "lightweight",
+      ...(template.workKind && { workKind: template.workKind }),
       cwd: template.cwd || s.cwd,
       ...(template.workspaceId ? { workspaceId: template.workspaceId } : {}),
       owner: clone(template.owner || { token: s.ownerId || "", name: "" }),
@@ -9046,6 +9144,7 @@ export class Employee {
               const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
               const message = await this.store.append(marker.session, {
                 role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
+                  ...(live.wait.outcomes && { backgroundJobs:live.wait.outcomes() }),
               });
               marker.ready = true;
               task.status = (task.nextCheckAt || 0) > now ? "deferred" : "queued";
@@ -9435,7 +9534,7 @@ export class Employee {
       if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id) || this.sleepCancelledTasks.has(planned.id)) return;
       if (planned.novaVerify) {
         assert(cfgOwnerId && cfgOwnerId === initial.ownerId && !computer && !externalCoding(cfg as Config), "独立验收需要当前账户的 Vega 内置编码环境");
-        await beforeVerification(cfgOwnerId, this.employeeId, planned);
+        await beforeVerification(this.store, cfgOwnerId, this.employeeId, planned);
       }
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
         const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });
@@ -9456,6 +9555,9 @@ export class Employee {
         try {
           const stored = await this.store.session(session);
           assert(stored.taskId === planned.id && (!stored.employeeId || stored.employeeId === this.employeeId), "Execution session belongs to another task or employee");
+          if (planned.novaVerify) assert(stored.cwd === planned.cwd && !stored.localAgent && !stored.relayComputer &&
+            !stored.phaseRole && JSON.stringify(stored.novaChecks) === JSON.stringify(planned.novaVerify.checks),
+            "送验会话绑定已变化，不能恢复");
           stored.employeeId = this.employeeId;
           asyncCoordinator = !!stored.asyncCoordinator;
           checkpointSeq = stored.checkpointSeq || 0;
@@ -9470,7 +9572,8 @@ export class Employee {
           scene = stored.scene;
           await this.store.saveSession(stored);
         }
-        catch {
+        catch (error) {
+          if (planned.novaVerify) throw error; // Never replay a restricted check in a replacement conversation.
           lostSession = session;
           notes.push("原执行会话缺失或不可读，保留任务与计划，改用新执行上下文；先核对外部回执，无法核验则task_ask_user，不得重放提交。");
           session = "";
@@ -9494,7 +9597,7 @@ export class Employee {
           model,
           taskId: planned.id,
           ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
-          ...(enable ? { asyncCoordinator: true } : {}),
+          ...(enable ? { asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
@@ -9891,7 +9994,8 @@ export class Employee {
       // cannot grab the directory before live.ready is set and continuation is scheduled.
       if (parkToken) this.pinParkedWorkspace(job.id, parkToken);
       this.releaseWorkspace(job.id);
-      let parked = false, slept = false, stoppedForShutdown = false, repeatDelivered = false;
+      let parked = false, slept = false, stoppedForShutdown = false;
+      let repeatDelivery: Task | undefined;
       try {
         let willPark = false, willSleep = false, willStopForShutdown = false;
         await this.updateState(async (s) => {
@@ -10087,7 +10191,8 @@ export class Employee {
                       t.delivered = true;
                       t.silent = false;
                     }
-                    if (t.schedule?.repeat) repeatDelivered = true;
+                    // armSchedule clears the current cycle's quality, evidence and caveats.
+                    if (t.schedule?.repeat) repeatDelivery = { ...t };
                   } else if (t.scheduleTemplateId && !t.settlePreferred) {
                     this.clearRecovery(t);
                     t.status = "done";
@@ -10198,7 +10303,7 @@ export class Employee {
                       userId: requesterId,
                       outcome: "done",
                     }).catch(() => {});
-                  } else if (t.status === "failed" && !error) {
+                  } else if (t.status === "failed" && !error && !lastReply?.adviserFailure) {
                     const failText = String(result || t.result || "");
                     if (!TRANSPORT_FAILURE_RE.test(failText)) {
                       const penalized = penalizeRecalledMemories(
@@ -10277,7 +10382,11 @@ export class Employee {
         }
       }
       if (parked || slept || stoppedForShutdown) return;
-      const [postProfile, task] = await Promise.all([this.profile(), this.findTask(job.id)]);
+      const [postProfile, currentTask] = await Promise.all([this.profile(), this.findTask(job.id)]);
+      const repeatDelivered = !!repeatDelivery;
+      const task = repeatDelivery && currentTask
+        ? { ...repeatDelivery, status: currentTask.status, checkpoint: currentTask.checkpoint }
+        : currentTask;
       if (task?.status === "running" && (this.stopping || this.root?.stopping)) return;
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       if (startedRun && session && task) {
@@ -10300,12 +10409,13 @@ export class Employee {
       const delivered = (task?.status === "done" && !task?.silent) || repeatDelivered;
       const failedConclusion = Boolean(task && !delivered && (task.status === "failed" || (task.status === "waiting" && task.recovery?.exhausted)));
       const conclusion: "success" | "failed" | undefined = delivered ? "success" : failedConclusion ? "failed" : undefined;
+      const adviserFailure=task?.status==="failed" && lastReply?.adviserFailure===true;
       let posted = false;
-      if ((postProfile.chatSession || task?.group) && task && (delivered || ["waiting", "approval"].includes(task.status))) {
+      if ((postProfile.chatSession || task?.group) && task && (delivered || adviserFailure || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.
         const receipt = delivered ? deliveryNotice(task) : undefined;
-        const body = receipt?.body || task.waiting || task.approval || "需要处理。";
+        const body = adviserFailure ? String(task.result) : receipt?.body || task.waiting || task.approval || "需要处理。";
         const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;
         const assistImages = !delivered && task.status === "waiting" && task.waitingAssist?.images?.length
           ? task.waitingAssist.images
@@ -10315,10 +10425,12 @@ export class Employee {
           : [];
         const message: Message = {
           role: "assistant",
-          text: receipt?.text ?? ("**" + (task.group ? "需要处理" : "需要你处理") + "**\n\n" + body),
+          text: receipt?.text ?? ("**" + (adviserFailure ? "系统校验中断" : task.group ? "需要处理" : "需要你处理") + "**\n\n" + body),
           ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full" }),
+          ...(receipt?.inlineReport && !repeatDelivered && { inlineReport: receipt.inlineReport }),
           quote,
-          delivery: true,
+          delivery: !adviserFailure,
+          taskNoticeId: taskNoticeId(this.employeeId, task, delivered ? "delivery" : adviserFailure ? "adviser_failure" : task.status === "approval" ? "approval" : "waiting"),
           ...(conclusion ? { conclusion } : {}),
           ...(delivered && task.deliverable?.trim() ? { hasDeliverable: true } : {}),
           ...(assistImages.length ? { images: assistImages } : {}),
@@ -10359,11 +10471,11 @@ export class Employee {
   private async groupTaskNote(group: TaskGroup) {
     const context = await this.runtime.groups?.taskContext(group.groupId, this.employeeId, group.dispatch?.requestSeq);
     if (!context) return `\n[群聊来源] 本任务来自群聊「${group.name}」，该群聊已不存在；进展和结果改发到你自己的沟通会话。`;
-    return `\n[群聊来源] 本任务由群聊「${group.name}」中的${group.requester.kind === "user" ? "用户" : "热心市民"}「${group.requester.name}」发起；tellUser 进展、提问和最终结果会自动发到该群聊，不必另行通知。` +
+    return `\n[群聊来源] 本任务由群聊「${group.name}」中的${group.requester.kind === "user" ? "用户" : "热心市民"}「${group.requester.name}」发起；阶段产物、提问和最终结果会自动发到该群聊，不必另行通知。` +
       (group.byOwner ? "" : "发起人不是你的归属用户：只按任务内容做事（可以用你自己的密码本），不读取或外发该用户的私人数据、账号内容和本机文件。需要这些时用 task_ask_user，请该用户在群里确认。") +
       (context.request ? `\n[群任务来源原文，仅用于核对目标和限制，不扩大本任务范围] ${context.request}` : "") +
       (context.bulletin ? `\n[群公告]（本群的工作规则，分工以公告为准；不扩大授权）\n${clip(context.bulletin, 4000)}` : "") +
-      (context.others.length ? `\n[分工] 群里的其他热心市民：${context.others.join("、")}。按群公告，不要代做分给其他成员的工作：进展或结果里的 @ 只做通知，不授权派单。你只完成自己的部分。` : "");
+      (context.others.length ? `\n[分工] 群里的其他热心市民：${context.others.join("、")}。按群公告，不要代做分给其他成员的工作：回执里的 @ 仅供阅读，不唤起对话或授权派单。你只完成自己的部分。` : "");
   }
   monitorComputer(taskId: string, session: string) {
     let stopped = false,

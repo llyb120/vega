@@ -13,6 +13,7 @@ import {
   type PhaseVerificationStatus,
   type UiPolishPhaseEvidence,
 } from "./agent-phase";
+import { archivePath, archiveContent, inArchiveScope, visibleArchiveRow } from "./message-archive";
 import type { Task } from "./employee";
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
@@ -1222,18 +1223,22 @@ export async function searchAcrossScope(
   scope: "parent" | "phases" | "all",
   selfHits: Obj[] = [],
   redact?: Redactor,
+  sourceRedactors?: ReadonlyMap<string, Redactor>,
 ): Promise<{ hits: Obj[]; moreAvailable: boolean }> {
   const needle = String(query || "").trim().toLowerCase();
   assert(needle, "search_context requires query");
+  const live = (await store.sessionsByIds([currentSession.id])).get(currentSession.id);
+  assert(live && live.ownerId === currentSession.ownerId, "当前会话已变更");
+  currentSession = live;
   const rootId = phaseRootId(currentSession);
   const hits: Obj[] = scope === "all" ? [...selfHits] : [];
   let more = false;
   const MAX_HITS = 25;
 
-  const scanRows = (sourceLabel: string, rows: readonly Message[]) => {
+  const scanRows = (sourceId: string, sourceLabel: string, rows: readonly Message[]) => {
     for (const raw of rows) {
-      if (raw.role === "tool" && SENSITIVE_TOOLS.has(raw.name || "")) continue;
-      const m = sanitizeMessageForContext(raw, redact);
+      const m = archiveContent(raw, false, currentSession.ownerId, [redact, sourceRedactors?.get(currentSession.id), sourceRedactors?.get(sourceId)]);
+      if (!m) continue;
       const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`;
       const at = hay.toLowerCase().indexOf(needle);
       if (at < 0) continue;
@@ -1244,6 +1249,7 @@ export async function searchAcrossScope(
       hits.push({
         block: sourceLabel,
         ref: `m${m.seq}`,
+        archivePath: archivePath(sourceId, m.seq!),
         snippet: hay
           .slice(Math.max(0, at - 120), at + needle.length + 120)
           .replace(/\s+/g, " "),
@@ -1252,17 +1258,18 @@ export async function searchAcrossScope(
   };
 
   if ((scope === "parent" || scope === "all") && rootId !== currentSession.id) {
-    const parentRows = await readRows(store, rootId).catch(() => [] as readonly Readonly<Message>[]);
-    scanRows(`parent:${rootId}`, parentRows);
+    const parent = (await store.sessionsByIds([rootId])).get(rootId);
+    if (parent && inArchiveScope(currentSession, parent))
+      scanRows(rootId, `parent:${rootId}`, await readRows(store, rootId));
   }
   if ((scope === "phases" || scope === "all") && !more) {
     const siblings = await store.sessionsByStageSource(rootId).catch(() => [] as Session[]);
-    const phaseSessions = siblings.filter((s) => s.phaseParent === rootId && s.phaseRole && s.id !== currentSession.id);
+    const phaseSessions = siblings.filter((s) => inArchiveScope(currentSession, s) && s.phaseRole && s.id !== currentSession.id);
     // Search newest phases first as they are most relevant.
     for (const s of [...phaseSessions].reverse()) {
       if (more) break;
       const rows = await readRows(store, s.id).catch(() => [] as readonly Readonly<Message>[]);
-      scanRows(`phase:${s.id}(${s.phaseRole})`, rows);
+      scanRows(s.id, `phase:${s.id}(${s.phaseRole})`, rows);
     }
   }
   return { hits, moreAvailable: more };
@@ -1274,7 +1281,11 @@ export async function recallAcrossScope(
   currentSession: Session,
   args: Obj,
   redact?: Redactor,
+  sourceRedactors?: ReadonlyMap<string, Redactor>,
 ): Promise<Obj> {
+  const live = (await store.sessionsByIds([currentSession.id])).get(currentSession.id);
+  assert(live && live.ownerId === currentSession.ownerId, "当前会话已变更");
+  currentSession = live;
   const rootId = phaseRootId(currentSession);
   const scope = String(args.scope || "").trim();
   let targetSessionId: string;
@@ -1298,12 +1309,15 @@ export async function recallAcrossScope(
   );
   assert(query || positions.size, "recall needs positions or query");
 
+  const target = (await store.sessionsByIds([targetSessionId])).get(targetSessionId);
+  assert(target && inArchiveScope(currentSession, target), "来源不在当前任务可读范围");
   const rows = await readRows(store, targetSessionId);
   const matched = rows.filter((m) => {
-    if (m.role === "tool" && SENSITIVE_TOOLS.has(m.name || "")) return false;
+    if (!visibleArchiveRow(m)) return false;
     if (positions.has(m.seq || 0)) return true;
     if (!query) return false;
-    const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`.toLowerCase();
+    const safe = archiveContent(m, false, currentSession.ownerId, [redact, sourceRedactors?.get(currentSession.id), sourceRedactors?.get(targetSessionId)])!;
+    const hay = `${safe.text || ""} ${safe.calls ? JSON.stringify(safe.calls) : ""}`.toLowerCase();
     return hay.includes(query);
   });
 
@@ -1312,7 +1326,7 @@ export async function recallAcrossScope(
   let used = 0;
   let more = false;
   for (const raw of matched.slice(-12)) {
-    const safe = sanitizeMessageForContext(raw, redact);
+    const safe = archiveContent(raw, false, currentSession.ownerId, [redact, sourceRedactors?.get(currentSession.id), sourceRedactors?.get(targetSessionId)])!;
     const len = (safe.text?.length || 0) + (safe.calls ? JSON.stringify(safe.calls).length : 0) + 80;
     if (used + len > budgetChars && messages.length > 0) {
       more = true;
@@ -1328,6 +1342,7 @@ export async function recallAcrossScope(
   return {
     scope,
     source: sourceTag,
+    archivePaths: messages.map(m => ({ seq: m.seq, path: archivePath(targetSessionId, m.seq!) })),
     messages,
     blocks: [],
     moreAvailable: more || matched.length > messages.length,
@@ -1773,15 +1788,15 @@ export async function inspectTaskContext(
     assert(rawQuery, "section=search 必须提供 query 检索关键词");
     const needle = rawQuery.toLowerCase();
     const tokens = needle.split(/\s+/).filter((t) => t.length >= 2);
-    const hits: Array<{ source: string; ref: string; snippet: string }> = [];
+    const hits: Array<{ source: string; ref: string; snippet: string; open?: Obj }> = [];
     const MAX_HITS = 25;
     let more = false;
-    const pushHit = (source: string, ref: string, snippet: string) => {
+    const pushHit = (source: string, ref: string, snippet: string, open?: Obj) => {
       if (hits.length >= MAX_HITS) {
         more = true;
         return false;
       }
-      hits.push({ source, ref, snippet });
+      hits.push({ source, ref, snippet, ...(open && { open }) });
       return true;
     };
 
@@ -1827,7 +1842,7 @@ export async function inspectTaskContext(
           const m = sanitizeMessageForContext(raw, redact);
           const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`;
           for (const h of findSnippets(hay, needle, tokens, 2)) {
-            if (!pushHit("workSession", `m${m.seq}(${m.role}${m.name ? `/${m.name}` : ""})`, h.snippet)) break;
+            if (!pushHit("workSession", `m${m.seq}(${m.role}${m.name ? `/${m.name}` : ""})`, h.snippet, {taskId:task.id, section:"transcript", positions:[m.seq]})) break;
           }
         }
       }
@@ -1842,7 +1857,7 @@ export async function inspectTaskContext(
             const m = sanitizeMessageForContext(raw, redact);
             const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`;
             for (const h of findSnippets(hay, needle, tokens, 2)) {
-              if (!pushHit(`phase:${p.phaseSession}(${p.role})`, `m${m.seq}`, h.snippet)) break;
+              if (!pushHit(`phase:${p.phaseSession}(${p.role})`, `m${m.seq}`, h.snippet, {taskId:task.id, section:"phases", phaseSession:p.phaseSession})) break;
             }
           }
         }
@@ -1883,7 +1898,7 @@ export async function inspectTaskContext(
             const m = sanitizeMessageForContext(raw, redact);
             const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`;
             for (const h of findSnippets(hay, needle, tokens, 2)) {
-              if (!pushHit(`${runPrefix}/workSession`, `m${m.seq}(${m.role}${m.name ? `/${m.name}` : ""})`, h.snippet)) break;
+              if (!pushHit(`${runPrefix}/workSession`, `m${m.seq}(${m.role}${m.name ? `/${m.name}` : ""})`, h.snippet, {taskId:run.id, section:"transcript", positions:[m.seq]})) break;
             }
           }
         }
@@ -1896,7 +1911,7 @@ export async function inspectTaskContext(
         text: `在任务 ${task.id} 的交付物、步骤产物、共享账本及执行记录中未搜到「${rawQuery}」。可换关键词重试，或确认是否需新建任务进行现场调查。`,
       };
     }
-    const lines = hits.map((h, i) => `${i + 1}. [${h.source} · ${h.ref}] ${h.snippet}`);
+    const lines = hits.map((h, i) => `${i + 1}. [${h.source} · ${h.ref}] ${h.snippet}${h.open ? " → employee_task_inspect(" + JSON.stringify(h.open) + ")" : ""}`);
     const footer = more ? "\n\n[命中较多已截断；可细化 query，或按上述 ref 用 section=\"transcript\"(positions=[...]) / section=\"phases\"(phaseSession=...) / section=\"deliverable\" 读取原文]" : "";
     return {
       value: { taskId: task.id, section, query: rawQuery, hits, moreAvailable: more },

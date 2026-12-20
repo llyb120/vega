@@ -127,7 +127,7 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
 
 /** A tool may have returned normally with an unsuccessful payload or a background job. */
 export function isSuccessfulObservation(m: Message, strict = false): boolean {
-  if (m.role !== "tool" || m.error || m.privateResultRef) return false;
+  if (m.role !== "tool" || m.error || m.privateResultRef || m.historicalRead) return false;
   const parsed = parseJSON(m.text);
   if (parsed?.ok === false || parsed?.error || parsed?.success === false) return false;
   if (strict && parsed && (parsed.failed === true ||

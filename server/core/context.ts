@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Store, Message, Session } from "./store";
+import { archivePath, visibleArchiveRow } from "./message-archive";
 import { checkpointRows, type DeliveryCheckpoint } from "./delivery-checkpoint";
 import { assert, clip, type Obj } from "./util";
 import { dynamicAnchor } from "./prompt";
@@ -257,6 +258,26 @@ export class Context {
     return visibleMessages(this.history.length ? [...this.history, ...rows] : rows);
   }
   async messages() { return this.timeline((await this.store.sharedMessages(this.session)).rows); }
+  private messageArchivePath(seq: number) {
+    return archivePath(this.session, seq, this.hasProjected(seq));
+  }
+  hasProjected(seq: number) {
+    // Validated delivery segments start at 1 and are contiguous; live rows follow.
+    return seq > 0 && seq <= (this.history.at(-1)?.seq ?? 0);
+  }
+  async projectedArchiveRow(seq: number) {
+    if (!this.hasProjected(seq)) return;
+    // Check the existing context grant again; no session chosen by the caller.
+    const current = await this.store.session(this.session);
+    const history = (await this.state()).history;
+    if (!history?.length || history.at(-1)?.through !== current.checkpointSeq) return;
+    const rows = await checkpointRows(this.store, current, history);
+    if (!rows.length) return;
+    const local = (await this.store.sharedMessages(this.session)).rows;
+    const row = visibleMessages([...rows, ...local]).find(m => m.seq === seq);
+    const source = history.find(h => h.through >= seq);
+    return row && source ? { row, source: source.session } : undefined;
+  }
   scene?: string;
   get dynamicKey() { return this.session; }
   async state(): Promise<State> {
@@ -1199,6 +1220,7 @@ export class Context {
           .filter((m) => m.seq! >= b.start && m.seq! <= b.end)
           .map((m) => ({
             ref: refName(m.seq!),
+            archivePath: visibleArchiveRow(m) ? this.messageArchivePath(m.seq!) : undefined,
             text: JSON.stringify({
               ...m,
               images: m.images?.map((im) => ({ mime: im.mime })),
@@ -1214,6 +1236,7 @@ export class Context {
         hits.push({
           block: b.id,
           ref: row.ref,
+          ...("archivePath" in row && row.archivePath ? { archivePath: row.archivePath } : {}),
           snippet: row.text
             .slice(Math.max(0, at - 120), at + needle.length + 120)
             .replaceAll("\n", " "),
@@ -1284,9 +1307,9 @@ export class Context {
         .filter((f) => query && f.summary.toLowerCase().includes(query))
         .map((f) => ({ id: f.id, summary: f.summary })),
       moreAvailable: more,
-      archivePaths: messages.map((m) => ({
+      archivePaths: messages.filter(visibleArchiveRow).map((m) => ({
         seq: m.seq,
-        path: "sqlite:message/" + m.seq,
+        path: this.messageArchivePath(m.seq!),
       })),
       notice:
         "Original canonical messages, not fresh authorization; tool-call pairs are returned as one unit.",
@@ -1350,7 +1373,7 @@ export function formatContextToolText(name: string, result: Obj): string | undef
   if (name === "search_context") {
     const hits: Obj[] = Array.isArray(result?.hits) ? result.hits : [];
     if (!hits.length) return "No matches in compressed blocks.";
-    const lines = hits.map((h) => `${h.block} (${h.ref}): …${h.snippet}…`);
+    const lines = hits.map((h) => `${h.block} (${h.ref}${h.archivePath ? "; read " + h.archivePath : ""}): …${h.snippet}…`);
     if (result?.moreAvailable) lines.push("(more matches not shown; narrow the query)");
     return lines.join("\n");
   }
@@ -1368,7 +1391,9 @@ export function formatContextToolText(name: string, result: Obj): string | undef
       parts.push(
         messages
           .map((m) => {
-            const head = `[${refName(m.seq || 0)}] (${m.role}${m.name ? `/${m.name}` : ""})`;
+            const location = result.archivePaths?.find((p: Obj) => p.seq === m.seq)?.path;
+            const path = result.source || location?.startsWith("sqlite:message/view/") ? location : undefined;
+            const head = `[${refName(m.seq || 0)}${path ? "; read " + path : ""}] (${m.role}${m.name ? `/${m.name}` : ""})`;
             const body =
               m.text ||
               (m.calls?.length ? JSON.stringify(m.calls) : "(empty)");

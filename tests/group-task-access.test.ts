@@ -10,6 +10,8 @@ import { Tools } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import type { Task } from "../server/core/employee";
 
+import { makeInterim } from "../server/core/interim-delivery";
+
 const owner = { id: "u1", role: "operator" }, requester = { id: "u2", role: "operator" }, member = { id: "u3", role: "operator" }, viewer = { id: "u4", role: "viewer" };
 async function fixture() {
   const store = await Store.open(":memory:");
@@ -408,4 +410,64 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
     );
     assert.equal((await employee.findTask(personalChild.value.id))!.group, undefined, "running personal task spawns personal tasks only");
   } finally { employee.busy.clear(); await close(); }
+});
+
+test("group phase delivery stays scoped: viewers/members cannot accept, requester sees no private refs and must choose the exact revision", async () => {
+  const { store, engine, employee, group, shared, close } = await fixture();
+  try {
+    let version = "";
+    const work = await store.newSession({employeeId:employee.employeeId,taskId:shared.id,asyncCoordinator:true});
+    await employee.update(state => {
+      const t = employee.task(state,shared.id);
+      t.status = "running"; t.workSession = work.id;
+      t.interimDelivery = makeInterim(t,{facts:[{text:"一项样本已确认",refs:["main#123"]}],limits:["另一项尚未核实"]},Date.now());
+      version = t.interimDelivery.version;
+    });
+    const card = (await engine.groups.tasks(requester,group.id)).members[0].tasks.find(t => t.id === shared.id) as any;
+    assert.equal(card.interimDelivery.version,version);
+    assert.equal(card.interimDelivery.facts[0].refs,undefined);
+    assert.equal(card.interimDelivery.session,undefined);
+    const accept = (user: typeof owner, text: string) => engine.groups.controlTask(user,group.id,employee.employeeId,shared.id,{action:"accept_interim",text});
+    for (const user of [member,viewer]) await assert.rejects(accept(user,version),{statusCode:403});
+    await assert.rejects(accept(requester,"stale"),/过期/);
+    // A previously stored offer on an old, foreign or phase session is historical
+    // only. The owner and group requester cannot see an actionable card or stop execution.
+    for (const override of [{asyncCoordinator:false}, {taskId:"other"}, {employeeId:"other"}, {phaseRole:"code_agent" as const}, {relayComputer:true}]) {
+      await store.saveSession({...work, ...override});
+      for (const u of [owner,requester]) {
+        assert.equal((await engine.groups.task(u,group.id,employee.employeeId,shared.id)).interimDelivery,undefined);
+        assert.equal((await engine.groups.tasks(u,group.id)).members[0].tasks.find(t=>t.id===shared.id)?.interimDelivery,undefined);
+      }
+      assert.equal((await employee.taskDetail(shared.id))?.interimDelivery,undefined);
+      await assert.rejects(accept(requester,version),/过期/);
+      assert.equal((await employee.findTask(shared.id))!.status,"running");
+    }
+    await store.saveSession(work);
+    await accept(requester,version);
+    await store.saveSession({...work,asyncCoordinator:false});
+    assert.equal((await accept(requester,version)).duplicate,true, "previous acceptance remains an idempotent receipt");
+    assert.equal((await employee.taskDetail(shared.id))?.acceptedInterim,version);
+    assert.equal((await employee.findTask(shared.id))!.deliveryQuality,"partial");
+    assert.equal((await employee.findTask("task-private"))!.status,"waiting");
+  } finally { await close(); }
+});
+
+test("group option clicks bind the current question and retain existing viewer restrictions", async () => {
+  const {engine,employee,group,shared,close} = await fixture();
+  try {
+    await employee.update(state => {
+      const task=employee.task(state,shared.id);
+      task.waitingAssist={kind:"choice",capturedAt:123,options:[{label:"继续当前任务",value:"continue_on_base"}]};
+    });
+    const task=await engine.groups.task(member,group.id,employee.employeeId,shared.id);
+    const {assistChoicePayload}=await import("../shared/task-assist");
+    const assistChoice=assistChoicePayload({ ...task, id: task.id },{selectedOptions:[0]});
+    const input={action:"answer",text:"ignored_label",assistChoice};
+    await assert.rejects(engine.groups.controlTask(viewer,group.id,employee.employeeId,shared.id,input),{statusCode:403});
+    await engine.groups.controlTask(member,group.id,employee.employeeId,shared.id,input);
+    const result=(await employee.findTask(shared.id))!;
+    assert.match(result.answer!,/答：继续当前任务$/);
+    assert.equal(result.lastAssistChoice!.options[0].key,"continue_on_base");
+    assert.equal(result.status,"queued");
+  } finally { await close(); }
 });

@@ -1,9 +1,11 @@
+import { readFlowCalls } from "../../core/flow-calls";
 import { conversationArtifacts } from "../../core/conversation-artifacts";
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
 import { isReportSave } from "../../core/artifact-annotations";
-import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
+import { interimDisplay } from "../../core/interim-delivery";
+import { chatHistory, chatTaskSummary, withoutStepOutputs } from "../../core/chat-page";
 import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
 import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../../../shared/usage-tasks";
 import { sanitizeTaskForDisplay } from "../../../shared/phase-audit-display";
@@ -421,7 +423,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   const needFolds = fullExport || (!isBeforePage && !isWorkSession);
   const parentId = session.phaseParent || (session.phaseRole ? session.stageSource : undefined);
   const rootId = parentId || key;
-  const [history, parent, siblings, brief, foldRows, context] = await Promise.all([
+  const [history, parent, siblings, brief, foldRows, context, flow] = await Promise.all([
     chatHistory(store, key, query),
     !isBeforePage && parentId && parentId !== key ? store.session(parentId).catch(() => undefined) : Promise.resolve(undefined),
     !isBeforePage ? store.sessionsByStageSource(rootId) : Promise.resolve([]),
@@ -430,6 +432,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     needContext
       ? Context.open(store, key, undefined, session.scene).then((ctx) => ctx.status())
       : Promise.resolve(undefined),
+    !isBeforePage && (session.taskId || session.phaseRole) ? readFlowCalls(store, rootId) : undefined,
   ]);
   const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));
   const agentSessions = siblings.filter((item) => item.phaseRole).map((item) => {
@@ -478,6 +481,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     session: isAdmin ? outSession : redactSessionForViewer(outSession, false, viewer.id),
     parentSession: parent ? { id: parent.id, title: parent.title || "主会话", status: engine.active.has(parent.id) ? "running" : "idle", executionTarget: parent.localAgent ? "client" : "cloud", ...(parent.clientName ? { clientName: parent.clientName } : {}) } : undefined,
     agentSessions,
+    ...(flow?.calls.length && { flow }),
     ...(phaseTranscripts ? { phaseTranscripts } : {}),
     canWrite,
     ...history,
@@ -1368,7 +1372,9 @@ export default defineEventHandler(async (event) => {
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
         const { enabled, workStart, workEnd, useNewScheduler, ...visible } = state;
-        const tasks = (query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks).map(sanitizeTaskForDisplay);
+        const project = await interimDisplay(store, visible.tasks);
+        const scoped = visible.tasks.map(task => project(task, employee.employeeId));
+        const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
         return {
           ...visible,
           ...(canManage ? { useNewScheduler: useNewScheduler === true } : {}),
@@ -2386,7 +2392,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     const employee = (await engine.employee.all()).find((e) => e.employeeId === id);
     assert(employee && await employee.accessible(user), "Employee not found");
     assert(["approve", "answer", "stop"].includes(String(a.action || "")), "Unsupported control action");
-    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text }, { token: "", name: user.username || "用户" });
+    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text, assistChoice: a.assistChoice }, { token: "", name: user.username || "用户" });
   }
   if (op === "send") {
     check(user.role !== "viewer", 403, "只读账号不能发送消息");
@@ -2691,7 +2697,7 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   }
   if (path[2] === "tasks" && path.length === 3 && method === "GET") {
     const result = await groups.tasks(user, id);
-    return query.get("stepSummaries") === "1" ? { ...result, members: result.members.map((member) => ({ ...member, tasks: member.tasks.map(withoutStepOutputs) })) } : result;
+    return query.get("stepSummaries") === "1" ? { ...result, members: result.members.map((member) => ({ ...member, tasks: member.tasks.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) })) } : result;
   }
   if (path[2] === "tasks" && path[3] === "search" && path.length === 4 && method === "GET") {
     const q = String(query.get("q") || "");

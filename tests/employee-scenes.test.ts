@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
+import { HOST_ADVISER_RULE } from "../server/core/async-coordinator";
+import { readFlowCalls } from "../server/core/flow-calls";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -11,7 +16,7 @@ import { resolveModel } from "../server/core/config";
 import { redactMessageForViewer } from "../server/core/user-config";
 import { ProviderError } from "../server/core/provider";
 import type { Task } from "../server/core/employee";
-import { EMPLOYEE_DECISION_RULES } from "../server/core/prompt";
+import { EMPLOYEE_DECISION_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES } from "../server/core/prompt";
 import { CHROME_TOOL_DEFINITIONS } from "../server/core/public-tools";
 import { phaseIndex } from '../web/src/agent-phases.js';
 import { chromeCall, employeeCall } from "./public-call";
@@ -22,17 +27,28 @@ async function fixture() {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
-  await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/code"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
+  await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/code"], planner: ["p/light"], verifier: ["p/light"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision", "failed"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Scene employee" }, "owner")).id);
-  const add = async (text: string, profile = "lightweight") => {
-    const created = await employee.execute("", { action: "add", kind: "todo", text, profile });
+  const add = async (text: string, profile = "lightweight", workKind: "general" | "coding" = profile === "coding" ? "coding" : "general") => {
+    const created = await employee.execute("", { action: "add", kind: "todo", text, profile, workKind });
     return employee.task(await employee.state(), created.value.id);
   };
-  const segment = async (job: Task) => {
+  const segment = async (job: Task, realAdvisorFixture = false) => {
     await employee.update(state => { employee.task(state, job.id).status = "running"; });
     const current = employee.task(await employee.state(), job.id);
     employee.busy.set(job.id, { computer: current.side === "computer", session: "" });
-    await employee.run(current);
+    const provider = engine.providers.chat;
+    // These legacy coordination fixtures assert phase routing against the frozen V1
+    // adviser protocol. Native V2 source conformance is covered in coding-adviser-gate.
+    const newSession = store.newSession;
+    if (!realAdvisorFixture) store.newSession = (input = {}) => newSession.call(store, { ...input, codingDesignV2: undefined });
+    if (!realAdvisorFixture) engine.providers.chat = (...args) => {
+      const role = args[10];
+      if (role === "planner") return Promise.resolve({role:"assistant", text:"Plan the requested implementation and check its result."});
+      if (role === "verifier") return Promise.resolve({role:"assistant", text:'{"ready":true,"note":"Compared the fixture work and evidence."}'});
+      return provider.apply(engine.providers, args);
+    };
+    try { await employee.run(current); } finally { engine.providers.chat = provider; store.newSession = newSession; }
     return employee.task(await employee.state(), job.id);
   };
   return { store, engine, employee, add, segment };
@@ -107,7 +123,7 @@ test("CLI coding handoff needs no coding model and returns to the coordinator", 
       assert(rows.some(row => row.role === "tool" && row.text?.includes("fixture CLI result")));
       return phase === 2 ? verified() : completed();
     };
-    assert.equal((await segment(await add("code phase"))).status, "done");
+    assert.equal((await segment(await add("code phase", "lightweight", "coding"))).status, "done");
     assert.deepEqual(runs, ["antigravity:edit and test"]);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
@@ -148,7 +164,7 @@ for (const cli of [false, true]) test(`coding returns to lightweight before brow
       }
       return requests.at(-2) === "p/vision" ? verified() : completed(rows);
     };
-    assert.equal((await segment(await add("fix and verify"))).status, "done");
+    assert.equal((await segment(await add("fix and verify", "lightweight", "coding"))).status, "done");
     assert.deepEqual(requests, ["p/light", "p/light", ...cli ? [] : ["p/code"], "p/light", "p/vision", "p/vision", "p/light", "p/light", "p/light"]);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
@@ -183,7 +199,7 @@ for (const cli of [false, true]) test(`lightweight coordinates browser findings,
       }
       return route.at(-2) === 'p/vision' ? verified() : completed(rows);
     };
-    assert.equal((await segment(await add('verify and repair hover'))).status, 'done');
+    assert.equal((await segment(await add('verify and repair hover', "lightweight", "coding"))).status, 'done');
     assert.deepEqual(route, ['p/light', 'p/vision', 'p/vision', 'p/light', cli ? 'cli' : 'p/code', 'p/light', 'p/vision', 'p/light', 'p/light', 'p/light']);
   } finally { Tools.prototype.runCodingCLI = original; await engine.close(); await store.close(); }
 });
@@ -246,7 +262,7 @@ test("isolated browser and code phases return structured evidence without pollut
         default: return completed();
       }
     };
-    const result = await segment(await add("inspect then verify"));
+    const result = await segment(await add("inspect then verify", "lightweight", "coding"));
     assert.equal(result.status, "done");
     const rows = await store.messages(result.workSession);
     const phases = phaseIndex(rows);
@@ -408,7 +424,7 @@ test("an employee task can delegate coding, wait on external job, and delegate c
     return phase === 7 ? verified() : completed();
   };
   try {
-    let job = await segment(await add("实现代码后查询外部作业并反馈"));
+    let job = await segment(await add("实现代码后查询外部作业并反馈", "lightweight", "coding"));
     const session = job.workSession;
     assert.equal((await store.session(session)).scene, "lightweight");
     await employee.control({ action: "resume", id: job.id, text: "代码已完成，接下来只查询原作业状态" });
@@ -619,7 +635,7 @@ test("a scene covered by the current preferred model stays reachable: code_agent
     return completed();
   };
   try {
-    const job = await segment(await add("按已覆盖场景完成工作"));
+    const job = await segment(await add("按已覆盖场景完成工作", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal((await store.session(job.workSession)).scene, "lightweight");
     assert.equal((await store.session(job.workSession)).model, "p/light");
@@ -771,7 +787,7 @@ test("computer scene without a model: not offered, accurate setup diagnosis inst
 
 test("one model for every scene: lightweight coordinator delegates code_agent then browser_agent with matching isolated tool sets", async () => {
   const { store, engine, add, segment } = await fixture();
-  const config = await engine.config(); config.scenes = { lightweight: ["p/vision"], coding: ["p/vision"], computer: ["p/vision"] }; await store.put("config", config);
+  const config = await engine.config(); config.scenes = { lightweight: ["p/vision"], coding: ["p/vision"], computer: ["p/vision"], planner: ["p/vision"], verifier: ["p/vision"] }; await store.put("config", config);
   let phase = 0;
   engine.providers.chat = async (model, _system, messages, definitions) => {
     assert.equal(model.selection, "p/vision");
@@ -875,7 +891,7 @@ test("Fork-Join phase barrier: mixed coordinator + concurrent code_agent/browser
     return { role: "assistant", text: "服务端配置已核对。" };
   };
   try {
-    const job = await segment(await add("并发检查代码与网页"));
+    const job = await segment(await add("并发检查代码与网页", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal(peakSpecialists, 2, "code_agent and browser_agent must execute concurrently");
     assert.equal(coordTurn, 3, "mixed launch + single-turn closeout completes in 3 coordinator turns");
@@ -1287,7 +1303,7 @@ test("code_agent loop guard trips on repeated identical failing tool calls and f
     return { role: "assistant", text: "[BLOCKED] bash 连续重复触发相同错误，交回主控。" };
   };
   try {
-    const job = await segment(await add("排查代码"));
+    const job = await segment(await add("排查代码", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal(codeTurn, 5);
   } finally { await engine.close(); await store.close(); }
@@ -1383,7 +1399,7 @@ test("code_agent applies 3-tier OOM stop-loss (remind -> ban retries -> circuit 
   };
 
   try {
-    const job = await segment(await add("修复后端接口并验证"));
+    const job = await segment(await add("修复后端接口并验证", "lightweight", "coding"));
     assert.equal(job.status, "done");
     assert.equal(codeTurn, 4, "3 OOM kills must trigger circuit break and wrap up on turn 4");
     assert(codeNotices[1].includes("[宿主 OOM 提醒]"), "1st OOM emits gentle reminder");
@@ -1473,7 +1489,7 @@ test("recoverPending preserves child phaseSession, evidence, and code restorePoi
   }
 });
 
-test("same-turn parallel browser_agent calls run concurrently with isolation notice, cap per-batch browser concurrency at 3, and clarify parallel tool descriptions", async () => {
+test("same-turn parallel browser_agent calls run concurrently with isolation notice, cap per-task browser concurrency at 2, and clarify parallel tool descriptions", async () => {
   const { store, engine, add, segment } = await fixture();
   engine.maxBrowserConcurrentOverride = 3;
   let activeBrowsers = 0, peakBrowsers = 0, completedBrowsers = 0;
@@ -1488,7 +1504,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
         coordinatorTurn++;
         if (coordinatorTurn === 1) {
           const browserDef = defs.find((d) => d.name === "browser_agent")!;
-          assert(browserDef.description.includes("同批并发 2–3 个 browser_agent"));
+          assert(browserDef.description.includes("按需同批并发最多 2 个 browser_agent"));
           assert.equal(browserDef.parameters.properties._after?.type, "array");
           assert(browserDef.parameters.properties._after.description.includes("1-based"));
           return {
@@ -1512,7 +1528,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
       noticesSeen.push(rows.some((r) => r.runtime === "dynamic" && r.text?.includes("[并发标签隔离]")));
       activeBrowsers++;
       peakBrowsers = Math.max(peakBrowsers, activeBrowsers);
-      if (peakBrowsers >= 3) releaseWave();
+      if (peakBrowsers >= 2) releaseWave();
       await Promise.race([waveReady, new Promise((r) => setTimeout(r, 80))]);
       await new Promise((r) => setTimeout(r, 25));
       activeBrowsers--;
@@ -1523,7 +1539,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
     const done = await segment(await add("parallel multi-page browser checks"));
     assert.equal(done.status, "done");
     assert.equal(completedBrowsers, 5);
-    assert.equal(peakBrowsers, 3, "same-batch browser_agent concurrency must overlap up to 3 without overloading a single Chrome");
+    assert.equal(peakBrowsers, 2, "a task must not exceed two simultaneous browser experts even with a higher override");
     assert.deepEqual(noticesSeen, [true, true, true, true, true]);
   } finally {
     await engine.close();
@@ -1565,16 +1581,143 @@ async function enableScheduler({ employee, store }: Awaited<ReturnType<typeof fi
     { source: "ui_control", actorId: "owner" });
 }
 
+test("legacy coding resumes an accidentally adviser-tagged session and retains its own code_agent phase", async () => {
+  const ready = await fixture();
+  const { store, engine, employee, add, segment } = ready;
+  const cwd = await mkdtemp(join(tmpdir(), "vega-legacy-code-"));
+  const file = join(cwd, "result.js");
+  let started = false, resumed = false, phaseWrites = 0;
+  const roles: string[] = [];
+  try {
+    const cfg = await engine.config();
+    cfg.scenes!.planner = [];
+    cfg.scenes!.verifier = [];
+    await store.put("config", cfg);
+    const task = await add("修改模块并核对结果", "lightweight", "coding");
+    await employee.update(s => { employee.task(s, task.id).cwd = cwd; });
+    engine.providers.chat = async (model, system, messages, definitions, _signal, _emit, _session, _cache, _defer, _scope, role) => {
+      if (role) roles.push(role);
+      assert(!system.includes(HOST_ADVISER_RULE));
+      assert(!definitions.some(d => d.parameters.properties?._workKind));
+      assert(!definitions.some(d => d.name === "consult" || d.name === "delegate"));
+      if (model.selection === "p/code") {
+        assert(!definitions.some(d => d.name === "code_agent" || d.name === "task_complete"));
+        assert(definitions.some(d => d.name === "write"));
+        if (!phaseWrites++) return call("legacy-write", "write", { path: file, content: "export const result = 7;\n" });
+        assert(messages.some(m => m.role === "tool" && m.name === "write" && !m.error));
+        return { role: "assistant", text: "编码阶段已写入结果模块。" };
+      }
+      assert.equal(model.selection, "p/light");
+      assert(definitions.some(d => d.name === "code_agent"));
+      if (!started) {
+        started = true;
+        return call("ask-before-change", "task_ask_user", { question: "确认样例模块的预期结果为 7 吗？" });
+      }
+      if (!resumed) {
+        resumed = true;
+        return call("legacy-code", "code_agent", { task: "在样例模块实现结果 7" });
+      }
+      const phase = messages.findLast(m => m.role === "tool" && m.name === "code_agent")!;
+      assert(!phase.error, phase.text);
+      if (!messages.some(m => m.role === "tool" && m.name === "task_progress")) return verified();
+      return completed(messages);
+    };
+    const waiting = await segment(task, true);
+    assert.equal(waiting.status, "waiting");
+    const previous = await store.session(waiting.workSession);
+    assert(!previous.asyncCoordinator && !previous.codingAdvisersV1 && !previous.codingDesignV2);
+    previous.codingAdvisersV1 = previous.codingDesignV2 = true;
+    // Simulate a prefix previously built with the incorrect, mandatory legacy adviser rule.
+    previous.frozenSystem = previous.frozenSystem!.replace(
+      EMPLOYEE_SCENE_RULES + "\n" + EMPLOYEE_MEMORY_RULES,
+      () => EMPLOYEE_SCENE_RULES + "\n" + HOST_ADVISER_RULE + "\n" + EMPLOYEE_MEMORY_RULES);
+    assert(previous.frozenSystem.includes(HOST_ADVISER_RULE));
+    await store.saveSession(previous);
+    await enableScheduler(ready);
+    await employee.control({ action: "answer", id: task.id, text: "确认预期结果为 7" });
+    const queued = (await employee.findTask(task.id))!;
+    assert.equal(queued.status, "queued");
+    const done = await segment(queued, true);
+    const history = await store.messages(done.workSession);
+    assert.equal(done.status, "done", JSON.stringify(history.slice(-4)));
+    assert.equal(done.workSession, previous.id);
+    assert(!((await store.session(done.workSession)).asyncCoordinator));
+    assert.equal(await readFile(file, "utf8"), "export const result = 7;\n");
+    const children = (await store.sessionsByStageSource(done.workSession)).filter(s => s.phaseRole);
+    assert.deepEqual(children.map(s => s.phaseRole), ["code_agent"]);
+    assert(!roles.some(role => role === "planner" || role === "verifier"));
+    assert(!(await readFlowCalls(store, done.workSession)).calls.some(c => c.role === "planner" || c.role === "verifier"));
+    assert(!history.some(m => m.codingGate));
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+/** An already-running, pre-upgrade work session keeps the frozen optional-consult tool contract. */
+async function restoredAdvisorSession(ready: Awaited<ReturnType<typeof fixture>>, text: string) {
+  const job = await ready.add(text);
+  const restored = await ready.store.newSession({ cwd:job.cwd, ...job.execution, ownerId:"owner",
+    scene:"lightweight", taskId:job.id, employeeId:ready.employee.employeeId, asyncCoordinator:true });
+  await ready.employee.update(s => { ready.employee.task(s,job.id).workSession=restored.id; });
+  return ready.segment(job, true);
+}
+
 function approveTestReceipts(rows: readonly any[]) {
   const input = JSON.parse(rows[0].text);
   return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
     refs: input.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }) };
 }
 
-test("async coordinator handles a question and resumes that repository before its sibling finishes", { timeout: 15000 }, async () => {
+test("new scheduler performs source review in its main session, never as a coding child", async () => {
+  const ready = await fixture();
+  const { engine, store, add, segment } = ready;
+  await enableScheduler(ready);
+  let turns = 0;
+  try {
+    engine.providers.chat = async (model, system, rows, defs, _signal, _emit, key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") return approveTestReceipts(rows);
+      assert.equal(model.selection, "p/light");
+      const schema = defs.find(d => d.name === "delegate")!.parameters.properties;
+      assert.deepEqual(schema.scene.enum, ["computer", "ui_polish"]);
+      assert(!schema.readOnly && !defs.some(d => d.name === "code_agent"));
+      assert(!system.includes("需要隔离时才用 coding"));
+      switch (++turns) {
+        case 1: return call("stale", "delegate", { scene:"coding", task:"只读独立复核", readOnly:true });
+        case 2: {
+          const receipt = (await store.messages(key!)).findLast(m => m.callId === "stale" && m.role === "tool");
+          assert(receipt?.error && !receipt.phaseWork);
+          return call("read-in-main", "read", { path:process.cwd()+"/package.json" });
+        }
+        case 3: return verified();
+        default: assert(turns < 9); return completed(rows);
+      }
+    };
+    const job = await segment(await add("只读独立复核项目包定义", "lightweight", "coding"));
+    assert.equal(job.status, "done", JSON.stringify((await store.messages(job.workSession)).slice(-3)));
+    assert.equal((await store.session(job.workSession)).asyncCoordinator, true);
+    assert((await store.messages(job.workSession)).some(m=>m.callId==="read-in-main" && m.role==="tool" && !m.error));
+    const children = (await store.sessionsByStageSource(job.workSession)).filter(s=>s.phaseRole);
+    assert.equal(children.length, 0);
+    const { readFlowCalls } = await import("../server/core/flow-calls");
+    const { flowCallStages, layoutStageFlow } = await import("../web/src/stage-flow.js");
+    const nodes = layoutStageFlow([{id:job.workSession,kind:"main"},...flowCallStages(await readFlowCalls(store,job.workSession))],
+      {width:390,height:844}).nodes.map((n:any)=>n.kind);
+    for (const role of ["main","planner","verifier","audit"]) assert(nodes.includes(role), JSON.stringify(nodes));
+    assert(!nodes.includes("code_agent"));
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("async coordinator handles a question and resumes that UI scope before its sibling finishes", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   await enableScheduler(ready);
+  engine.maxBrowserConcurrentOverride = 2;
+  (engine as any).chromeFor = async () => ({ execute: async () => ({
+    tabTag:"T1", tabs:[{tag:"T1",url:"https://example.test/ui",title:"UI",active:true}],
+    images:[{url:"/api/files/employees/e/t/fixture.webp",path:"/data/fixture.webp"}]
+  }) });
   function barrier() {
     let resolve!: () => void;
     const promise = new Promise<void>(done => { resolve = done; });
@@ -1583,15 +1726,17 @@ test("async coordinator handles a question and resumes that repository before it
   const sibling = barrier();
   const started = barrier();
   const order: string[] = [];
+  const observed = new Set<string>();
   let turns = 0, frontId = "", questionId = "", workId = "";
   const fallback = setTimeout(() => { sibling.resolve(); started.resolve(); }, 5000);
   try {
     engine.providers.chat = async (model, _system, messages, defs, signal, _emit, key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") return approveTestReceipts(messages);
       const names = defs.map(d => d.name);
-      if (model.selection === "p/code") {
+      if (model.selection === "p/vision") {
         assert(names.includes("ask_parent") && !names.includes("delegate") && !names.includes("task_complete"));
-        assert(!messages.some(m => m.images?.length));
+        const run = key + ":" + (await store.session(key!)).phaseRuns?.length;
+        if (!observed.has(run)) { observed.add(run); return call("ui-observe"+run,"browser_tabs",{action:"open",url:"https://example.test/ui"}); }
         if (messages.some(m => m.text?.includes("检查后端"))) {
           if (!messages.some(m => m.name === "read")) return call("back-read", "read", { path: process.cwd() + "/package.json" });
           order.push("backend started");
@@ -1619,8 +1764,8 @@ test("async coordinator handles a question and resumes that repository before it
       assert(++turns <= 9, "unexpected coordinator polling");
       if (turns === 1) return { role: "assistant", calls: [
         { id: "plan", name: "task_progress", arguments: { message: "核查前后端", plan: [{ content: "检查订单筛选", status: "in_progress" }] } },
-        { id: "frontend", name: "delegate", arguments: { scene: "coding", scope: "front", cwd: process.cwd(), task: "检查前端" } },
-        { id: "backend", name: "delegate", arguments: { scene: "coding", scope: "back", cwd: process.cwd() + "/server", task: "检查后端" } },
+        { id: "frontend", name: "delegate", arguments: { scene: "ui_polish", scope: "front", cwd: process.cwd(), task: "检查前端" } },
+        { id: "backend", name: "delegate", arguments: { scene: "ui_polish", scope: "back", cwd: process.cwd() + "/server", task: "检查后端" } },
       ] };
       const rows = await store.messages(key!);
       const q = rows.find(m => m.role === "user" && m.phaseWork?.questionId);
@@ -1641,16 +1786,17 @@ test("async coordinator handles a question and resumes that repository before it
         return call("answer", "send_message", { target: workId, replyTo: questionId, message: "展示已取消订单" });
       }
       if (rows.filter(m => m.role === "user" && m.phaseWork).length < 3) return { role: "assistant", text: "等候其余核查" };
+      if (rows.some(m => m.callId === "close-done")) return completed(rows);
       return { role: "assistant", calls: [
         { id: "close-plan", name: "task_progress", arguments: { message: "核查完成", plan: [{ content: "检查订单筛选", status: "completed" }] } },
         { id: "close-done", name: "task_complete", arguments: { deliverableRefs: [], evidence: "已核对前端和后端", summary: "核查完成。" } },
       ] };
     };
-    const job = await segment(await add("检查订单的前后端筛选规则"));
+    const job = await segment(await add("检查订单的前后端筛选规则", "lightweight", "coding"));
     const rows = await store.messages(job.workSession);
     assert.equal(job.status, "done", JSON.stringify({ order, turns, tail: rows.slice(-4).map(m => m.text?.slice(0, 400)), error: (job as any).error }));
     assert.deepEqual(order, ["backend started", "question", "main", "resumed", "backend finished"]);
-    assert.equal((await store.sessions()).filter(s => s.phaseRole === "code_agent").length, 2);
+    assert.equal((await store.sessions()).filter(s => s.phaseRole === "ui_polish_agent").length, 2);
     assert.equal((await store.session(frontId)).phaseRuns?.length, 2);
     assert.equal(rows.filter(m => m.role === "tool" && m.phaseWork).length, 3);
     assert.equal(rows.filter(m => m.role === "user" && m.phaseWork).length, 3);
@@ -1667,6 +1813,7 @@ test("async specialists reuse only compatible scopes and keep the browser transc
   await enableScheduler(ready);
   let main = 0, vision = 0;
   const sessions: string[] = [], systems: string[] = [];
+  const observed = new Set<string>();
   (engine as any).chromeFor = async () => ({
     execute: async () => ({
       tabTag: "T1", tabs: [{ tag: "T1", url: "https://example.test/item", title: "Item", active: true }],
@@ -1676,30 +1823,31 @@ test("async specialists reuse only compatible scopes and keep the browser transc
   try {
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") return approveTestReceipts(rows);
-      if (model.selection === "p/vision") {
+      if (model.selection === "p/vision" && !defs.some(d => d.name === "ui_spec_check")) {
         if (!vision++) return call("nav", "browser_tabs", { action: "open", url: "https://example.test/item" });
         assert(rows.some(m => m.name === "browser_tabs" && m.text?.includes("shop.webp")));
         return { role: "assistant", text: "发现按钮问题" };
       }
-      assert(!rows.some(m => m.images?.length || m.name === "browser_tabs"));
-      if (model.selection === "p/code") {
+      if (model.selection === "p/vision") {
+        const run = id + ":" + (await store.session(id!)).phaseRuns?.length;
+        if (!observed.has(run)) { observed.add(run); return call("ui-observe"+run,"browser_tabs",{action:"open",url:"https://example.test/item"}); }
         if (!rows.some(m => m.name === "read")) return call("read-source", "read", { path: process.cwd() + "/package.json" });
         sessions.push(id!);
-        assert(!defs.some(d => d.name === "browser_tabs"));
-        if (sessions.length === 3) assert(!defs.some(d => d.name === "write"));
+        assert(defs.some(d => d.name === "ui_spec_check"));
         return { role: "assistant", text: "检查完成" };
       }
+      assert(!rows.some(m => m.images?.length || m.name === "browser_tabs"));
       systems.push(system);
       if (++main === 1) return call("shop", "delegate", { task: "打开商品页", scene: "computer", scope: "shop" });
       if (main < 5) return call("dev" + main, "delegate", {
-        task: "检查按钮逻辑", scene: "coding", scope: "shop-client", readOnly: main === 4,
+        task: "检查按钮布局", scene: "ui_polish", scope: main === 4 ? "other-client" : "shop-client",
       });
       if (main === 5) return verified();
       assert(main <= 8);
       return completed(rows);
     };
-    const task = await segment(await add("检查商品页面的按钮"));
-    assert.equal(task.status, "done");
+    const task = await segment(await add("检查商品页面的按钮", "lightweight", "coding"));
+    assert.equal(task.status, "done", JSON.stringify((await store.messages(task.workSession)).slice(-4).map(m=>m.text?.slice(-1000))));
     assert.equal(vision, 2);
     assert.equal(sessions.length, 3);
     assert.equal(sessions[0], sessions[1]);
@@ -1714,7 +1862,7 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   await enableScheduler(ready);
-  let main = 0, reviews = 0, coding = 0;
+  let main = 0, reviews = 0;
   const seen: any[] = [];
   try {
     engine.providers.chat = async (model, _system, rows, defs, _signal, _emit, key, _cache, _defer, scope, scene) => {
@@ -1731,23 +1879,18 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
         const refs = [input.receipts[0].ref];
         reviews++;
         if (reviews === 1) {
-          assert(input.phases.some((p: any) => p.role === "code_agent"));
+          assert(!input.phases.some((p: any) => p.role === "code_agent"));
           assert.match(refs[0], /#\d+$/);
-          assert(!refs[0].startsWith("main#"));
+          assert(refs[0].startsWith("main#"));
           return { role: "assistant", text: JSON.stringify({ passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
         }
         assert.deepEqual(input.recheck, ["还未核实 tsconfig"]);
         assert(refs[0].startsWith("main#"));
         return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) };
       }
-      if (model.selection === "p/code") {
-        assert.equal(reviews, 0);
-        if (!coding++) return call("readpkg", "read", { path: process.cwd() + "/package.json" });
-        return { role: "assistant", text: "项目用 tsx 运行测试" };
-      }
       assert.equal(model.selection, "p/light");
       switch (++main) {
-        case 1: return call("inspect", "delegate", { scene: "coding", scope: "dev", task: "查看 package.json", readOnly: true });
+        case 1: return call("inspect", "read", { path: process.cwd() + "/package.json" });
         case 2:
           assert.equal(reviews, 0);
           return completed(rows);
@@ -1768,7 +1911,7 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
     assert.equal(reviews, 2);
     assert.equal(log.filter(row => row.name === "task_complete" && row.error).length, 2);
     assert.equal(seen.length, 2);
-    assert(log.some(row => row.phaseObservation && row.phaseWork?.stage));
+    assert(!log.some(row => row.phaseWork));
     const final = log.findLast(row => row.name === "task_complete");
     assert.deepEqual(JSON.parse(final!.text!).review.refs, [seen[1].receipts[0].ref, seen[0].receipts[0].ref]);
   } finally {
@@ -1877,7 +2020,7 @@ test("an active manageable owner can opt in a single bot, existing cached task s
   } finally { await engine.close(); await store.close(); }
 });
 
-test("main works directly, two advisors share one thread and a different audit model checks actual coverage", { timeout: 20000 }, async () => {
+test("restored pre-upgrade session: main works directly, two advisors share one thread and a different audit model checks actual coverage", { timeout: 20000 }, async () => {
   const ready = await fixture();
   const { engine, store, add, segment } = ready;
   try {
@@ -1940,7 +2083,7 @@ test("main works directly, two advisors share one thread and a different audit m
         }
       } catch (e) { failure ??= e; throw e; }
     };
-    const task = await segment(await add("检查项目名和构建脚本"));
+    const task = await restoredAdvisorSession(ready,"检查项目名和构建脚本");
     if (failure) throw failure;
     assert.equal(task.status, "done", JSON.stringify((await store.messages(task.workSession)).slice(-2)).slice(-1200));
     assert.equal(prefixes.size, 1);
@@ -1951,7 +2094,7 @@ test("main works directly, two advisors share one thread and a different audit m
   } finally { await engine.close(); await store.close(); }
 });
 
-test("independent planner, verifier and direct main work overlap and use separate model histories", { timeout: 15000 }, async () => {
+test("restored pre-upgrade session: independent planner, verifier and direct main work overlap and use separate model histories", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { engine, store, add, segment } = ready;
   try {
@@ -1981,7 +2124,7 @@ test("independent planner, verifier and direct main work overlap and use separat
       if (rows.filter(r => r.text?.includes("advice-")).length < 2) return { role: "assistant", text: "等待建议" };
       return completed();
     };
-    const task = await segment(await add("并行检查配置"));
+    const task = await restoredAdvisorSession(ready,"并行检查配置");
     assert.equal(task.status, "done");
     assert.equal(actors.size, 3);
     assert.equal(advisors.size, 2);
@@ -1990,6 +2133,9 @@ test("independent planner, verifier and direct main work overlap and use separat
 
 test("old admin config clients preserve scheduler roles and explicit empty lists restore defaults", async () => {
   const { store, engine } = await fixture();
+  const original = await engine.systemConfig();
+  delete original.scenes!.planner; delete original.scenes!.verifier;
+  await store.put("config", original);
   try {
     const cfg = await engine.systemConfig();
     const legacy = structuredClone(cfg);

@@ -1,0 +1,88 @@
+import { createHash } from "node:crypto";
+import { posix, win32 } from "node:path";
+import type { GitRunner } from "./git-sync-guard";
+
+// Workspace identities never carry machine paths to an adviser. The executor, not
+// command output, selects the endpoint. Historical rows can only use the task binding.
+export type ShellScope = { workspace: string; cwd: string; assigned: boolean; windows: boolean };
+export type GitObject = { workspace: string; commit: string; tree: string };
+const id=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0,24);
+const cleanPath=(s:string,win:boolean)=>{
+  const path=win?win32:posix;
+  if (!path.isAbsolute(s) || /[\x00-\x1f]/.test(s) || s.split(win?/[/\\]/:/\//).includes("..")) return;
+  const p=path.normalize(s);
+  const key=(p===path.parse(p).root?p:p.replace(win?/[/\\]+$/:/\/+$/,""));
+  return win ? key.replaceAll("\\","/").replace(/^[A-Z]:/,m=>m.toLowerCase()) : key;
+};
+type Binding={side:string;clientId?:string;cwd:string;windows:boolean};
+export const scopeKey=(b:Binding,dir:string)=>id([b.side,b.side==="client"?b.clientId:"",cleanPath(dir,b.windows)]);
+// Only unwrap one literal directory change. Never fold ".." across possible symlinks.
+// A semicolon doesn't establish that cd succeeded and is not a check launch barrier.
+const cd=/^\s*(cd(?: --)?|Set-Location(?: -LiteralPath)?)\s+(?:"([^"$\x60\r\n]+)"|'([^'\r\n]+)'|([A-Za-z0-9_.:/\\-]+))\s*(&&|;|\r?\n)\s*/i;
+export function shellLocation(command:string,b:Binding) {
+  const p=b.windows?win32:posix;
+  const m=cd.exec(command), literal=m && (m[2]||m[3]||m[4]);
+  const valid=literal && (b.windows || /^cd(?: --)?$/.test(m![1])) && !literal.split(b.windows?/[/\\]/:/\//).includes("..") && !/[~$*\x60?\x00-\x1f]/.test(literal) &&
+    (b.windows || !literal.includes("\\"));
+  const dir=valid ? (p.isAbsolute(literal)?literal:p.join(b.cwd,literal)) : b.cwd;
+  const normalized=cleanPath(dir,b.windows), base=cleanPath(b.cwd,b.windows);
+  const exact=!!base && normalized===base && (!m || !!valid);
+  const inBound=base && normalized && (normalized===base || normalized.startsWith(base.replace(/\/$/,"")+"/"));
+  const scope:ShellScope={workspace:scopeKey(b,b.cwd),cwd:scopeKey(b,dir),assigned:exact,windows:b.windows};
+  return {scope,dir,probe:!!inBound && (!m || !!valid),inner:m && valid && m[5]==="&&"?command.slice(m[0].length):command};
+}
+const names=/^(?:(?:npm|pnpm|bun)(?: run)? (?:test|check|build|lint)(?::[A-Za-z0-9_-]{1,25})?|yarn (?:test|check|build|lint)|cargo (?:test|check|build)|go (?:test|build)|pytest|tsc|node --(?:test|check)|node --import tsx --test|(?:\.\/)?node_modules\/\.bin\/tsx --test|git diff --check)$/;
+// Fixed executable+entry point and literal file arguments only. Help/version,
+// code injection, shell expansions, redirections and branches are not tests.
+const checked=(s:string)=>{
+  const m=/^((?:npm|pnpm|yarn|bun)(?: run)? [\w:-]+|cargo \w+|go \w+|pytest|tsc|node --(?:test|check)|node --import tsx --test|(?:\.\/)?node_modules\/\.bin\/tsx --test|git diff --check)((?: +[\w./@-]+)*)$/.exec(s.trim());
+  if (!m || !names.test(m[1])) return;
+  const args=m[2].trim().split(/ +/).filter(Boolean);
+  if(args.some(a=>a.startsWith("-") || a.split("/").includes("..") || a.startsWith("/"))) return;
+  // Never include free-form file arguments or user-chosen script identifiers.
+  const label=m[1].replace(/:([\w-]+)$/,(v)=>":selection-"+id(v).slice(0,8));
+  return args.length?label+" [selection "+id(args).slice(0,8)+"]":label;
+};
+export function checkLabel(command:string) {
+  const cmds=command.split(/\s*&&\s*/);
+  if (cmds.length>4) return;
+  const labels=cmds.map(checked);
+  return labels.every(Boolean)?labels.join(" && "):undefined;
+}
+// This is deliberately a small *positive* grammar, not the workspace lock's
+// permissive mutation blacklist. Unknown programs, option sinks and shell
+// expansion cannot be declared non-mutating merely because they have a read-like name.
+export function passiveInspection(command:string,windows:boolean) {
+  // The one allowed redirection is a literal POSIX stderr sink; never strip
+  // a redirect to an ordinary path, a quoted expansion, or an arbitrary fallback.
+  if (windows || command.length>8192) return false;
+  const stripped=command.replace(/ +2>\/dev\/null(?=\s*(?:\|\|\s+true\s*$|;|$))/g,"").replace(/\s*\|\|\s+true\s*$/,"");
+  if (!/^[\w\s./:@+="'%;,{}^&-]+$/u.test(stripped)) return false;
+  return stripped.trim().split(/\s*(?:&&|;|\r?\n)\s*/).filter(Boolean).every(part=>{
+    if (/[&]/.test(part)) return false;
+    const argv=part.trim().split(/\s+/);
+    switch(argv[0]){
+      case "cd": return argv.length===2 && /^[\w./-]+$/.test(argv[1]);
+      case "echo": return true;
+      case "pwd": return argv.length===1;
+      case "cat":case "sha256sum":case "wc": return argv.length>1 && argv.slice(1).every(s=>/^[\w./-]+$/.test(s) && !s.startsWith("-"));
+      case "git":return argv[1]==="rev-parse" && argv.length>2 && argv.slice(2).every(s=>/^(?:HEAD(?:~\d{1,3}|\^\{tree\})?|[0-9a-f]{7,64}|--short|--show-toplevel)$/.test(s));
+      default:return false;
+    }
+  });
+}
+export async function observeGit(b:Binding,command:string,run:GitRunner):Promise<GitObject|undefined>{
+  const loc=shellLocation(command,b);
+  // Only sample local immutable object identity on an already requested Git
+  // observation. No fetch, checkout, status, hook, user-supplied rev or code read.
+  if (!loc.probe || !/(?:^|[;&\n])\s*git\s+rev-parse\s+(?:--short\s+)?HEAD\b/.test(command)) return;
+  try{
+    const got=await run(loc.dir,["--no-lazy-fetch","--no-replace-objects","rev-parse","--show-toplevel","HEAD","HEAD^{tree}"],{timeoutMs:1500});
+    if (!got.ok || got.stdout.length>2048) return;
+    const lines=got.stdout.trimEnd().split(/\r?\n/);
+    if(lines.length!==3 || !cleanPath(lines[0],b.windows) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(lines[1]) ||
+       lines[2].length!==lines[1].length || !/^[a-f0-9]+$/.test(lines[2])) return;
+    return {workspace:scopeKey(b,lines[0]),commit:lines[1],tree:lines[2]};
+  }catch{return;}
+}
+

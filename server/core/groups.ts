@@ -1,3 +1,4 @@
+import { interimDisplay, currentInterim } from "./interim-delivery";
 import type { Engine } from "./engine";
 import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
@@ -840,16 +841,17 @@ export class Groups {
   async post(task: TaskGroup, employeeId: string, message: Message, wake: boolean) {
     const group = await this.get(task.groupId);
     if (!group || !group.employees.some((e) => e.id === employeeId)) return false;
-    const saved = await this.store.transaction(async () => {
+    const saved = await this.store.publishTaskNotice(group.session, message, async () => {
       for (const file of message.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
       if (typeof message.stepOutput === "object")
         for (const file of message.stepOutput.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
       const topicTaskId = message.topicTaskId ?? (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
       return this.append(group, { ...message, groupEvent: "receipt", delegation: undefined, quote: undefined, topicTaskId, author: await this.author(employeeId), hop: task.hop });
     });
-    // Receipts may notify mentions and the requester. They never carry an assignment.
+    // A retry is already delivered. Do not wake another turn or fall back to a DM.
+    if (!saved) return true;
     const extra = wake && task.requester.kind === "employee" && task.requester.id !== employeeId ? [task.requester.id] : [];
-    if (!message.stepOutput) this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
+    if (extra.length && !message.stepOutput) this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
     return true;
   }
   /** Resolve host metadata against the durable group timeline. Never authorize from rendered history,
@@ -1021,7 +1023,7 @@ export class Groups {
     canOperateBrowser: boolean;
   } {
     const shared = [
-      "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist",
+      "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
       "partialDelivery", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
       "preview", "artifactReviews", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
@@ -1033,6 +1035,8 @@ export class Groups {
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
+      ...(!mine && currentInterim(task) && { interimDelivery: { version: task.interimDelivery!.version,
+        facts: task.interimDelivery!.facts.map(f => ({ text: f.text })), limits: task.interimDelivery!.limits } }),
       requester: task.group!.requester,
       canControl,
       canApprove,
@@ -1065,8 +1069,9 @@ export class Groups {
   }
   async task(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    const project = await interimDisplay(this.store, [access.task]);
     const view = this.taskView(
-      access.task,
+      project(access.task, employeeId),
       access.mine,
       access.canControl,
       access.canSubmitCredential,
@@ -1108,10 +1113,10 @@ export class Groups {
         ? "只读账号不能审批或回复群任务"
         : "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务",
     );
-    check(["stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
+    check(["accept_interim", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
-      { id: taskId, action: input.action, text: input.text, ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },
+      { id: taskId, action: input.action, text: input.text, ...(input.action === "answer" && input.assistChoice !== undefined ? { assistChoice: input.assistChoice } : {}), ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },
       { token: "", name },
       false,
       undefined,
@@ -1134,6 +1139,7 @@ export class Groups {
       if (!list) tasksByEmployee.set(row.employee, list = []);
       list.push(task);
     }
+    const project = await interimDisplay(this.store, [...tasksByEmployee.values()].flat());
     const members = people.filter((p) => p.kind === "employee").map((person) => {
       const mine = person.ownerId === viewer.id;
       const all = (tasksByEmployee.get(person.id) || [])
@@ -1145,7 +1151,7 @@ export class Groups {
       const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
       const tasks = [...open, ...selectedDone].map((task) =>
         this.taskView(
-          task,
+          project(task, person.id),
           mine,
           this.canControlTask(viewer, person.ownerId!, task),
           mine && viewer.role !== "viewer",
@@ -1397,7 +1403,9 @@ export class Groups {
     if (message.notice || message.error || message.stepOutput || !message.author) return;
     const human = message.author.kind === "user" && message.role === "user";
     const text = human ? requestText(message.text || "") : message.text || "";
-    const mentions = parseMentions(text, people);
+    // Only a host-directed handoff can wake an employee from a task receipt.
+    // Mentions inside a report, quote or evidence link are ordinary content.
+    const mentions = message.groupEvent === "receipt" ? [] : parseMentions(text, people);
     const targets = new Set(message.groupEvent === "delegation" && message.delegation
       ? [message.delegation.targetId] : [...mentions.filter(m => m.person.kind === "employee").map(m => m.id), ...extra]);
     const intent = groupIntent(message);

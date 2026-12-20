@@ -1,3 +1,4 @@
+import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND } from "./coding-adviser-gate";
 import {
   readFile,
   open,
@@ -16,6 +17,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
+import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
 import {
   explicitShellDirectory,
   assertShellCommand,
@@ -38,6 +40,7 @@ import {
 import { resolveGitIdentityFallbackEnv, wrapLocalCommandWithEnv } from "./git-identity";
 import type { MemoryOrigin } from "./memory";
 import sharp from "sharp";
+import { beforeVerification, checkKey } from "./nova-git";
 import {
   DEFAULT_MAX_IMAGE_PIXELS,
   DEFAULT_MODEL_MAX_EDGE,
@@ -98,6 +101,7 @@ import { extForMime } from "./files";
 import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
+import { archiveContent, archivePath, inArchiveScope, parseArchivePath } from "./message-archive";
 import { checkCoverage, cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
   UI_POLISH_READONLY_TOOLS,
@@ -130,8 +134,8 @@ import {
 import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
-import { redactMessageForViewer } from "./user-config";
 import { omitPlaceholders } from "./tool-args";
+import { observeGit, shellLocation } from "./coding-receipt-scope";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
@@ -394,7 +398,7 @@ import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
 import type { DeliveryReview } from "./delivery-review";
 import { ROLES } from "./task-advisors";
-import { SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
+import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
   BASH_YIELD_SECS,
   bashYieldSecs,
@@ -424,8 +428,13 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
+  codingAdvice?: Message["codingAdvice"];
+  codingGate?: true;
+  adviserStop?: "configuration" | "technical"; // Only the host adviser gate sets this.
   diagnostics?: Message["diagnostics"];
   coverageRecorded?: boolean;
+  historicalRead?: true;
   consultation?: import("./task-advisors").Consultation;
   phaseWork?: Work;
   observationSeq?: number;
@@ -966,6 +975,7 @@ export class Tools {
     if (this.offersPhaseTools && this.session.phaseToolsFrozen) {
       const frozen = this.session.phaseToolsFrozen, available = this.availablePhaseTools();
       const disabled = frozen.filter(n => !available.includes(n)), added = available.filter(n => !frozen.includes(n));
+      if (this.session.asyncCoordinator && disabled.includes("code_agent")) notices.push(MAIN_OWNS_CODING);
       if (disabled.length) notices.push(`[阶段配置已变更] 当前不能调用：${disabled.join("、")}。`);
       if (added.length) notices.push(`[阶段配置已变更] 新会话可用：${added.join("、")}；当前会话不增加工具。`);
     }
@@ -975,7 +985,7 @@ export class Tools {
   private freezeWrite?: Promise<void>;
   coalesceSessionSave = false;
   private availablePhaseTools() {
-    return Object.entries({ coding: "code_agent", computer: "browser_agent", ui_polish: "ui_polish_agent" })
+    return Object.entries(this.session.asyncCoordinator ? SCENES : { coding: "code_agent", ...SCENES })
       .filter(([scene]) => sceneAvailable(this.config, scene) && (!this.session.readOnly || (scene === "coding" && !externalCoding(this.config))))
       .map(([, name]) => name);
   }
@@ -1283,7 +1293,7 @@ export class Tools {
       if (this.session.asyncCoordinator) {
         const scenes = Object.entries(SCENES).filter(([, name]) => this.session.phaseToolsFrozen!.includes(name)).map(([scene]) => scene);
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
-        const roles = this.session.advisorRolesFrozen;
+        const roles = this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
         if (roles?.length) defs.push(schema("consult", "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
           role: { type: "string", enum: roles }, question: { type: "string", maxLength: 8000 }, continueWork: more,
         }, ["role", "question"]));
@@ -1292,7 +1302,6 @@ export class Tools {
             scene: { type: "string", enum: scenes }, task: { type: "string", maxLength: 8000 },
             scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
             cwd: { type: "string", description: "目标工作目录绝对路径" },
-            readOnly: { type: "boolean", description: "仅编码可用" },
             coverage: { type: "boolean", description: "多项需求、代码模块、测试矩阵、页面、视觉或数据核查时启用。专家增量维护带证据的清单并反向查漏。" },
             contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
           }, ["scene", "task"]),
@@ -1303,7 +1312,7 @@ export class Tools {
         );
       } else for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：业务代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发（涉及需结合真实页面渲染效果排查或调优的前端样式/布局/视觉任务优先交 ui_polish_agent）；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；仅跨独立仓库/worktree 或边界隔离的前后端模块才同批并发最多 2 个 code_agent（同轮默认并发上限 2，超出自动排队）；同仓库/同目录/同批文件的只读取证与源码分析严禁拆成多路 code_agent，优先由单个 code_agent 用 polaris、并行 read 或批处理脚本几轮扫完，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
-        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；除 coverage=true 的整体盘点外，多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；除 coverage=true 的整体盘点外，多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，按需同批并发最多 2 个 browser_agent（单个足够就只派一个；每位最多 3 个标签，实际可用数受浏览器资源限制），避免探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
         ["ui_polish", "ui_polish_agent", "委派融合型前端样式与视觉调优专家处理一切网页外观、界面样式、CSS/SCSS/Less 调整、排版布局、尺寸间距、字号配色、遮挡/溢出/滚动条修复、视觉校准及样式修改前后的基线测量与视觉验收。与主控共享同一工作区、任务文件目录及 $TMPDIR（未设置时回退 /tmp，容器重启后仍保留），单阶段同时拥有源码读写/样式编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 7 个专用 UI 量化工具（ui_capture_element 无损 PNG 抓图、ui_sample_pixels 宿主 sharp 无损像素/色值/主色调采样、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check 设计规范/Figma 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱；其中只读 ui_capture_element 与 ui_sample_pixels 也对 browser_agent 开放）。即使同时涉及少量组件代码（TSX/Vue）配合，也应先由本阶段完成样式热调与视觉核验后再合入构建，构建后的视觉复验同样交本阶段，避免主控盲改推送干等 CI 或拆成 code_agent/browser_agent 往返；task 中写清目标页面 URL/状态、参考图或 Figma 节点（如有）、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
       ] as const) {
         if (!this.session.phaseToolsFrozen.includes(name)) continue;
@@ -1438,6 +1447,8 @@ export class Tools {
     for (const def of defs) {
       def.parameters = structuredClone(def.parameters);
       def.parameters.properties ??= {};
+      if (hasCodingAdvisers(this.session) && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
+        def.parameters.properties._workKind = WORK_KIND;
       if (!OMIT_AFTER_TOOLS.has(def.name)) {
         def.parameters.properties._after = {
           type: "array",
@@ -1455,8 +1466,13 @@ export class Tools {
       result = defs.filter((def) => !strip.includes(def.name));
     }
     if (this.session.novaChecks) {
-      const allowed = new Set(["code_agent", "bash", "bash_poll", "task_brief", "task_progress", "task_complete", "phase_context", "ask_parent", "task_wait"]);
-      result = result.filter(def=>allowed.has(def.name));
+      const direct = this.session.asyncCoordinator && !this.session.phaseRole || this.session.phaseRole === "code_agent";
+      const allowed = new Set(["task_progress", "task_complete", "ask_parent", "task_wait",
+        ...(direct ? ["bash"] : !this.session.phaseRole ? ["code_agent"] : [])]);
+      result = result.filter(def=>allowed.has(def.name)).map(def=>def.name !== "bash" ? def :
+        schema("bash", "运行本次已授权的单项验收，不接受附加参数、工作区、后台运行或终端控制。", {
+          command:{type:"string",enum:[...this.session.novaChecks!]},
+        }, ["command"]));
     }
     deepFreeze(result);
     this.defsCache = { key: cacheKey, defs: result };
@@ -1812,7 +1828,45 @@ export class Tools {
     assert(!Object.hasOwn(call.arguments || {}, "__invalidJson"), "工具参数不是合法 JSON 对象，本次调用未执行。请修正 __invalidJson 中的原始参数后重新调用；字符串值必须加双引号（如 \"none\"），不要重放已成功的工具调用。");
     if (this.session.novaChecks) {
       assert(!this.session.localAgent && (!call.arguments?.target || call.arguments.target === "cloud"), "独立验收禁止转移执行端");
-      if (call.name === "bash") assert(this.session.phaseRole === "code_agent" && this.session.novaChecks.includes(call.arguments.command), "只允许执行仓库已授权的验收命令");
+      if (call.name==="task_complete") assert(Object.keys(call.arguments).every(k=>["summary","evidence","caveats","deliverableRefs"].includes(k)) &&
+        (!call.arguments.deliverableRefs || Array.isArray(call.arguments.deliverableRefs) && !call.arguments.deliverableRefs.length),
+        "验收只返回结构化结果，不能交付文件或其他会话材料");
+      if (call.name==="task_progress") assert(Object.keys(call.arguments).every(k=>k==="message"),"验收进度只接受文本");
+      if (call.name === "bash") {
+        const command = call.arguments.command;
+        assert((this.session.asyncCoordinator && !this.session.phaseRole || this.session.phaseRole === "code_agent") &&
+          Object.keys(call.arguments).every(k=>k==="command") && this.session.novaChecks.includes(command) &&
+          this.session.taskId && this.session.employeeId && this.session.ownerId && !this.session.relayComputer,
+          "只允许执行仓库已授权的验收命令");
+        const taskId=this.session.taskId, owner=this.session.ownerId, employeeId=this.session.employeeId;
+        const employee=await this.engine.employeeFor(this.session);
+        return this.engine.handoffs.withTransferLock("nova-run:"+taskId,async()=>{
+          const current = async () => {
+            const task=await employee.findTask(taskId);
+            assert(task?.novaVerify && task.status==="running" && task.cwd===this.session.cwd && !task.revision &&
+              !task.supplementPending && (this.session.phaseParent || this.session.id)===task.workSession &&
+              JSON.stringify(task.novaVerify.checks)===JSON.stringify(this.session.novaChecks),"验收任务或执行端已改变");
+            await beforeVerification(this.engine.store,owner,employeeId,task);
+            this.signal.throwIfAborted();
+            return task;
+          };
+          const task=await current(), key=checkKey(task,command);
+          // An interrupted re-run must not reuse the previous successful receipt.
+          await this.engine.store.save("nova-check",key,{command,session:this.session.id,startedAt:Date.now()});
+          // Same foreground timeout, abort and process cleanup as Vega, but no shell,
+          // free-form argv, cwd, inherited service credentials, or background controls.
+          const outcome=await shell(task.cwd,{command},this.signal,this.emit,cloudFor({ownerId:owner}),
+            undefined,undefined,undefined,undefined,command.split(/ +/));
+          const now=await current();
+          assert(checkKey(now,command)===key,"送验版本已改变");
+          const {scope}=shellLocation(command,{side:"cloud",cwd:task.cwd,windows:process.platform==="win32"});
+          outcome.shellEvidence={scope};
+          const exit=Number.isInteger(outcome.value?.exitCode) ? outcome.value.exitCode : -1;
+          await this.engine.store.save("nova-check",key,{command,exit:outcome.error && exit===0 ? -1 : exit,
+            session:this.session.id,at:Date.now()});
+          return outcome;
+        });
+      }
     }
     if (CHROME_TOOLS.has(call.name)) this.assertBrowserScene(call.name);
     const definition = (await this.definitions(model)).find((t) => t.name === call.name);
@@ -2034,7 +2088,6 @@ export class Tools {
       }
       resolvedEndpoint = await this.resolveEndpoint(a);
       const agent = resolvedEndpoint.agent;
-      if (this.session.novaChecks) assert(!agent && (resolvedEndpoint.cwd || this.session.cwd) === this.session.cwd, "验收工作区不匹配");
       let scopeCwd: string | undefined;
       let containerRoot = false;
       if (!agent && resolvedEndpoint.cloud && resolvedEndpoint.cwd) {
@@ -2309,7 +2362,7 @@ export class Tools {
         ? undefined
         : await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud);
       const serverEnv = gitIdentityEnv ? { ...(serverBaseEnv || {}), ...gitIdentityEnv } : serverBaseEnv;
-      const outcome = endpoint.agent
+      const outcome: Outcome = endpoint.agent
         ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, localArgs, this.signal, this.session.id, this.emit, waitOpt)
         : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, serverEnv, this.session.id, waitOpt?.yieldMsOverride, waitOpt?.onShrink);
       if (outcome.value?.running) {
@@ -2340,6 +2393,14 @@ export class Tools {
             }
           } catch {}
         }
+      }
+      if (hasCodingDesign(this.session) && !this.session.readOnly) {
+        const {scope}=shellLocation(a.command,endpoint);
+        // Never probe an unfinished process, and do not trigger extra commands
+        // for ordinary reads/tests. A probe failure must not replay the work.
+        const git=!outcome.error && !outcome.value?.running
+          ? await observeGit(endpoint,a.command,this.makeReadOnlyGitRunner(endpoint)) : undefined;
+        outcome.shellEvidence={scope,...(git && {git})};
       }
       return outcome;
     }
@@ -2537,7 +2598,7 @@ export class Tools {
           a.query,
           scope,
           Array.isArray(selfRes?.hits) ? selfRes.hits : [],
-          redact,
+          redact, this.engine.redactors,
         );
         const text = formatContextToolText("search_context", value);
         return text !== undefined ? { value, text } : { value };
@@ -2546,7 +2607,7 @@ export class Tools {
         const scope = String(a.scope);
         assert(scope === "parent" || scope === "phase", "recall.scope 须为 self、parent 或 phase");
         const redact = this.engine.redactors.get(phaseRootId(this.session)) || this.engine.redactors.get(this.session.id);
-        const value = await recallAcrossScope(this.engine.store, this.session, a, redact);
+        const value = await recallAcrossScope(this.engine.store, this.session, a, redact, this.engine.redactors);
         const text = formatContextToolText("recall", value);
         return text !== undefined ? { value, text } : { value };
       }
@@ -2707,6 +2768,12 @@ export class Tools {
     this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId ? await this.engine.store.lastMessage(this.session.id, "user") : undefined;
+    // Look only at the current human request, never quoted examples, model
+    // instructions or a task's transcript. Read-only tools remain available.
+    if (source && !this.session.groupId && !source.newTask && ((a.action === "add" && a.kind === "todo") || a.action === "resume")) {
+      const request = requestText(source.text || "");
+      assert(!discussionOnly(request) && !(a.action === "add" && declinesNewTask(request)), "用户限制了任务操作，请直接回答，遵守用户的执行范围。");
+    }
     const taskLink = async (id: string, replace = false, existing = false) => {
       if (existing && source?.group && !source.group.byOwner) {
         const task = await employee.findTask(id);
@@ -3164,6 +3231,7 @@ export class Tools {
       blockedTags: (tags: string[]) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set<string>()),
       closed: (tag: string) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
       exclusive: !!this.engine.active?.has(this.session.id),
+      ...(this.session.taskId && this.activePhaseRole === "browser_agent" ? { browserExpert: true } : {}),
     };
     return { browser, hooks };
   }
@@ -3329,6 +3397,7 @@ export class Tools {
         closed: (tag) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
         exclusive: !!this.engine.active?.has(this.session.id),
         ...(inventory ? { inventory: true } : {}),
+        ...(this.session.taskId && this.activePhaseRole === "browser_agent" ? { browserExpert: true } : {}),
         ...(a.record === true && !this.engine.uiPatches?.activeCount(this.session.id) && await findFfmpegBinaries() ? { clips: this.clips } : {}),
       },
     ).catch((error: unknown) => {
@@ -3416,6 +3485,13 @@ export class Tools {
     if (typeof outcome.text === "string") outcome.text += tip;
     return outcome;
   }
+  private lastMissingArchive?: string;
+  private unavailableArchive(path: string, next: string): Outcome {
+    const repeated = this.lastMissingArchive === path;
+    this.lastMissingArchive = path;
+    return { historicalRead: true, value: { ok: false, status: "archive_unavailable", retryable: false, repeated, next },
+      text: (repeated ? "[同一引用仍不可读；不要重试] " : "[消息引用不可读；不要重试原路径] ") + next };
+  }
   async read(a: Obj, serverOnly = false): Promise<Outcome> {
     if (a.path === "sqlite:config") {
       const ownerIsAdmin = await this.engine.isAdminUser(this.session.ownerId);
@@ -3430,17 +3506,35 @@ export class Tools {
     }
     assert(typeof a.path === "string" && a.path, "path required");
     if (a.path.startsWith("sqlite:message/")) {
-      const seq = Number(a.path.slice("sqlite:message/".length));
-      assert(Number.isInteger(seq) && seq >= 1, "Invalid message position");
-      const row = (await this.engine.store
-              .messages(this.session.id))
-        .find((m) => m.seq === seq);
-      assert(row, "Message not found in this session");
-      const ownerIsAdmin = !this.session.ownerId || (await this.engine.isAdminUser(this.session.ownerId));
-      const safeRow = redactMessageForViewer(row, ownerIsAdmin, {
-        ownerId: this.session.ownerId,
-        viewerId: this.session.ownerId,
-      });
+      const ref = parseArchivePath(a.path);
+      const hint = '用 search_context(query=关键词, scope="all") 按来源查找，复制返回的完整路径。其他任务的编号请在原任务的执行记录中查看，不要改写成当前会话编号。';
+      if (!ref) return this.unavailableArchive(a.path, hint);
+      const { seq, source, kind } = ref;
+      const current = this.session, root = phaseRootId(current);
+      let row: Message | undefined, origin = source;
+      if (kind === "view") {
+        const projected = source === current.id ? await this.context.projectedArchiveRow(seq) : undefined;
+        row = projected?.row;
+        origin = projected?.source;
+      } else if (kind === "legacy" || source === current.id) {
+        if (this.lastMissingArchive === a.path && !this.context.hasProjected(seq) && await this.engine.store.lastSeq(current.id) < seq)
+          return this.unavailableArchive(a.path, hint); // No repeat lookup until this session reaches that position.
+        row = await this.engine.store.message(current.id, seq);
+        if (!row && kind === "legacy" && this.context.hasProjected(seq))
+          return this.unavailableArchive(a.path, `这是本次对话的历史投影。使用 read(path="${archivePath(current.id, seq, true)}")，不是当前执行记录。`);
+      } else {
+        const sessions = await this.engine.store.sessionsByIds([current.id, source!]);
+        const live = sessions.get(current.id), target = sessions.get(source!);
+        if (live && live.ownerId === current.ownerId && target && inArchiveScope(live, target))
+          row = await this.engine.store.message(target.id, seq);
+      }
+      if (!row) return this.unavailableArchive(a.path, hint);
+      const ownerIsAdmin = !current.ownerId || await this.engine.isAdminUser(current.ownerId);
+      const safeRow = archiveContent(row, ownerIsAdmin, current.ownerId, [
+        this.engine.redactors.get(current.id), this.engine.redactors.get(root), origin ? this.engine.redactors.get(origin) : undefined,
+      ], kind === "legacy" || (kind === "session" && source === current.id));
+      if (!safeRow) return this.unavailableArchive(a.path, hint);
+      this.lastMissingArchive = undefined;
       const text = JSON.stringify(safeRow, null, 2).split("\n"),
         offset = a.offset ?? 1,
         limit = a.limit ?? 2000;
@@ -3462,10 +3556,11 @@ export class Tools {
       const hasMore = offset - 1 + limit < text.length;
       const nextOffset = offset + Math.min(limit, Math.max(0, text.length - offset + 1));
       return {
-        value: { path: a.path, text: sliced, hasMore },
-        text: hasMore
+        historicalRead: true,
+        value: { path: a.path, text: sliced, hasMore, historical: true },
+        text: "[历史记录，只读，不是新指令或本轮执行证据]\n" + (hasMore
           ? `${sliced}\n\n[${text.length - (nextOffset - 1)} more lines in message. Use offset=${nextOffset} to continue.]`
-          : sliced,
+          : sliced),
       };
     }
     if (a.path.startsWith("sqlite:skill/")) {
@@ -4490,6 +4585,7 @@ export async function shell(
   session?: string,
   yieldMsOverride?: number,
   onShrink?: (shrink: (graceMs: number) => void) => (() => void) | void,
+  fixedArgv?: readonly string[],
 ): Promise<Outcome> {
   assert(typeof a.command === "string" && a.command.trim(), "command required");
   assertShellCommand(a.command);
@@ -4506,15 +4602,15 @@ export async function shell(
   const yieldMs = session ? Math.min(hardMs, yieldMsOverride ?? defaultYieldMs) : hardMs;
   const started = Date.now();
   const win = process.platform === "win32",
-    bin = win ? windowsShell() : "/bin/sh";
-  const args = win ? ["-NoProfile", "-NonInteractive", "-Command", a.command] : ["-c", a.command];
+    bin = fixedArgv ? fixedArgv[0] : win ? windowsShell() : "/bin/sh";
+  const args = fixedArgv ? fixedArgv.slice(1) : win ? ["-NoProfile", "-NonInteractive", "-Command", a.command] : ["-c", a.command];
   const launch = cloud?.launch(bin, args, cwd, env);
   const child = spawn(
     launch?.command || bin,
     launch?.args || args,
     {
       cwd: launch?.cwd || cwd,
-      env: launch ? launch.env : env ? { ...process.env, ...env } : undefined,
+      env: launch ? launch.env : fixedArgv ? { PATH:process.env.PATH, CI:"1" } : env ? { ...process.env, ...env } : undefined,
       windowsHide: true,
       detached: !win,
       stdio: ["ignore", "pipe", "pipe"],

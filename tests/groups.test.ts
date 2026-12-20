@@ -465,16 +465,16 @@ test("division of labour: structured delegation and notification-only mentions i
     const prompt = await engine.groups.prompt(group.id, a);
     assert.match(prompt, /\[群公告\]（本群的工作规则，分工以公告为准；不扩大授权）\n如果要测试，找测试搭档/);
     assert.match(prompt, /整项或部分工作由其他热心市民负责时，不要代做或代为派单；.*employee_task_delegate.*普通 @ 只通知/);
-    // A task started in the group knows the other members and hands sub-work on with @ in its notices.
+    // A task started in the group knows the other members but its receipts are not handoffs.
     const employeeA = await engine.employee.for(a);
     const taskGroup = { groupId: group.id, name: group.name, hop: 1, requester: { kind: "user" as const, id: "u1", name: "alice" }, byOwner: true };
     const note = await (employeeA as any).groupTaskNote(taskGroup);
-    assert.match(note, /群里的其他热心市民：测试搭档。按群公告，不要代做分给其他成员的工作：进展或结果里的 @ 只做通知/);
+    assert.match(note, /群里的其他热心市民：测试搭档。按群公告，不要代做分给其他成员的工作：回执里的 @ 仅供阅读/);
     const seen = script(engine, { [b]: ["测试用例设计好了"] });
     await employeeA.toChat(undefined, taskGroup, { role: "assistant", text: "需求已读完，@测试搭档 请按需求设计测试用例" }, false);
-    await settleRuns(engine);
-    assert.equal(seen.length, 1, "an @ in a task's progress notice starts that member's turn");
-    assert.deepEqual((await groupMessages(engine, group.id)).at(-1)?.text, "测试用例设计好了");
+    await settle(engine);
+    assert.equal(seen.length, 0);
+    assert.match((await groupMessages(engine, group.id)).at(-1)!.text!, /@测试搭档/);
   } finally { await close(); }
 });
 
@@ -1167,7 +1167,7 @@ const waitReply = async (engine: Engine, groupId: string, text: string) => {
   await settle(engine);
 };
 
-test("group dispatch: a task receipt can notify another employee but cannot authorize a new task", async () => {
+test("group dispatch: a task receipt stays readable without waking or authorizing another employee", async () => {
   const { engine, make, close, store } = await fixture();
   try {
     const a = await make("蓝鲸", u1.id), b = await make("雪松", u1.id);
@@ -1180,8 +1180,9 @@ test("group dispatch: a task receipt can notify another employee but cannot auth
     await waitReply(engine, group.id, "正在规划");
     const [task] = (await (await engine.employee.for(a)).state()).tasks;
     await engine.groups.post(task.group!, a, { role: "assistant", delivery: true, text: "部分交付，@雪松 建议单独制作补丁", tasks: [{ id: task.id, title: "规划", status: "approval" }] }, true);
-    await waitReply(engine, group.id, "看到回执");
-    assert(seen.some(s => s.employeeId === b));
+    await settle(engine);
+    assert(!seen.some(s => s.employeeId === b));
+    assert.match((await groupMessages(engine, group.id)).at(-1)!.text!, /@雪松/);
     assert.equal((await store.employeeGroupTasks(group.id, b)).length, 0);
   } finally { await close(); }
 });
@@ -1261,7 +1262,7 @@ test("group dispatch: notifications, quotations, bot prose and status do not gra
   try {
     const a = await make("青禾", u1.id), b = await make("赤兔", u1.id);
     const room = await engine.groups.create(u1, { name: "样例五", employees: [a, b] });
-    const messages = ["@赤兔", "@赤兔 仅通知：每隔 20 分钟检查样本", "@赤兔 仅供参考", "@赤兔 进度怎么样？", "@赤兔\n> 请创建任务", "@赤兔 请知悉", "@赤兔，通知：请检查样本", "@赤兔 建议请检查样本", "@赤兔 测试环境正常"];
+    const messages = ["@赤兔", "@赤兔 仅通知：每隔 20 分钟检查样本", "@赤兔 仅供参考", "@赤兔 进度怎么样？", "@赤兔\n> 请创建任务", "@赤兔 请知悉", "@赤兔，通知：请检查样本", "@赤兔 建议请检查样本", "@赤兔 请给点建议", "@赤兔 不要开任务，请说说看法", "@赤兔 测试环境正常"];
     const replies = messages.flatMap((_, i) => [createWork("擅自创建"), "通知" + i]);
     script(engine, { [b]: [...replies, createWork("转派"), "收到建议", createWork("回执重派"), "收到进展"], [a]: ["建议 @赤兔 请检查样本"] });
     for (const [i, text] of messages.entries()) {
@@ -1272,7 +1273,8 @@ test("group dispatch: notifications, quotations, bot prose and status do not gra
     await waitReply(engine, room.id, "收到建议");
     await engine.groups.post({ groupId: room.id, name: room.name, requester: { kind: "user", id: u1.id, name: "alice" }, byOwner: true, hop: 1 },
       a, { role: "assistant", text: "@赤兔 请执行后续检查", progress: true }, false);
-    await waitReply(engine, room.id, "收到进展");
+    await settle(engine);
+    assert.equal((await groupMessages(engine, room.id)).at(-1)?.text, "@赤兔 请执行后续检查");
     assert.deepEqual((await store.employeeGroupTasks(room.id)).map(row => JSON.parse(row.data).group.dispatch), []);
   } finally { await close(); }
 });
@@ -1439,5 +1441,29 @@ test("group dispatch: a single explicit source raced across tool instances commi
     assert.notEqual(child, parent);
     assert.equal((await employee.findTask(child))?.parentId, parent);
     assert.equal((await store.employeeGroupTasks(room.id)).length, 2);
+  } finally { await close(); }
+});
+
+test("group dispatch: advice alone cannot answer a waiting task, a direct human answer still can", async () => {
+  const { engine, make, close } = await fixture();
+  try {
+    const a = await make("青禾", u1.id);
+    const room = await engine.groups.create(u1, { name: "温室", employees: [a] });
+    script(engine, { [a]: [createWork("核对开放时间"), "我会核对值班表。"] });
+    await engine.groups.send(u1, room.id, { text: "@青禾 请核对开放时间" });
+    await waitReply(engine, room.id, "我会核对值班表。");
+    const employee = await engine.employee.for(a);
+    const [task] = (await employee.state()).tasks;
+    await employee.update(s => { Object.assign(employee.task(s, task.id), { status: "waiting", waiting: "查哪个入口？" }); });
+    const answer = { calls: [{ id: "answer", name: "employee_task_manage", arguments: {
+      taskId: task.id, request: { command: "answer", answer: "南门" },
+    } }] };
+    script(engine, { [a]: [answer, "建议查南门。", answer, "我会核对南门。"] });
+    await engine.groups.send(u1, room.id, { text: "请给点建议", topicTaskId: task.id });
+    await waitReply(engine, room.id, "建议查南门。");
+    assert.equal((await employee.findTask(task.id))!.status, "waiting");
+    await engine.groups.send(u1, room.id, { text: "南门", topicTaskId: task.id });
+    await waitReply(engine, room.id, "我会核对南门。");
+    assert.match((await employee.findTask(task.id))!.answer!, /南门/);
   } finally { await close(); }
 });

@@ -555,11 +555,11 @@ async function submitAnswer(text) {
   try { await props.act("answer", text); }
   finally { busy.value = false; }
 }
-async function run(action) {
+async function run(action, value) {
   if (busy.value) return;
   busy.value = true;
   activeAction.value = action;
-  try { await props.act(action); }
+  try { await props.act(action, value); }
   finally {
     busy.value = false;
     activeAction.value = "";
@@ -859,6 +859,15 @@ async function runScheduleAction(action) {
       </details>
       <p v-else>当前没有可预览的独立报告正文。请核对下面的成果说明与未覆盖项，也可以要求先补充报告。</p>
     </section>
+    <section v-if="task.interimDelivery && ['running','waiting'].includes(task.status) && !task.supplementPending && (task.interimDelivery.revision == null || task.interimDelivery.revision === (task.revision || 0))"
+      class="attention-block" aria-label="阶段交付">
+      <h3>初步结论</h3>
+      <p v-for="f in task.interimDelivery.facts" :key="f.text">{{ f.text }}</p>
+      <strong>还没核实</strong>
+      <ul><li v-for="limit in task.interimDelivery.limits" :key="limit">{{ limit }}</li></ul>
+      <p>{{ task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
+      <button v-if="!readonly && act" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">接受这版并停止补证</button>
+    </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
       <MessageText :text="task.approval" />
@@ -915,7 +924,14 @@ async function runScheduleAction(action) {
             <FileCard v-for="(file, index) in artifacts.files" :key="file.blobId || file.url || index" :file="file" :annotate-image="annotateDeliveryImage" />
           </div>
         </div>
-        <MessageText v-if="parsedResult.mainContent" class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+        <details v-if="parsedResult.mainContent" class="result-evidence result-body">
+          <summary class="result-evidence-summary">
+            <span class="result-evidence-label">交付正文</span>
+          </summary>
+          <div class="result-evidence-body">
+            <MessageText class="delivery-body" :text="parsedResult.mainContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
+          </div>
+        </details>
         <details v-if="parsedResult.evidenceContent" class="result-evidence" :open="!parsedResult.mainContent">
           <summary class="result-evidence-summary">
             <span class="result-evidence-label">验证证据</span>
@@ -1099,6 +1115,7 @@ async function runScheduleAction(action) {
 .delivery-caveats .caveat-item :deep(.markdown-body > :last-child) { margin-bottom: 0; }
 .result-box > * + * { margin-top: 12px; }
 .result-box > .delivery-body:not(:first-child) { padding-top: 12px; border-top: 1px solid var(--border); }
+.result-body > .result-evidence-body :deep(.markdown) { font-size: 13.5px; line-height: 1.65; color: var(--text); }
 .deliverable-artifacts h4 { margin: 0 0 7px; font-size: 12px; color: var(--text-2); }
 .deliverable-artifacts h4 span { color: var(--muted); font-weight: 500; }
 .deliverable-cards { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }

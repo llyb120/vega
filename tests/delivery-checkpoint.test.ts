@@ -12,6 +12,8 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
+import { Tools } from "../server/core/tools";
+import { resolveModel } from "../server/core/config";
 import { Context } from "../server/core/context";
 import { inspectTaskContext, loadTaskBrief, mainCoverage, TASK_BRIEF_KIND } from "../server/core/phase-context";
 import { employeeCall } from "./public-call";
@@ -98,6 +100,32 @@ test("linear deliveries keep the model prefix, isolated receipts and an immutabl
     { items: [{ id: "old", status: "verified", evidence: "build:client-web" }] }), /缺少本阶段成功工具回执/);
   const reopened = await Context.open(store, third.workSession!);
   assert.equal((await reopened.messages()).some(m => m.name === "read"), true);
+});
+
+test("a continued task opens recalled historical content, never a raw parent record or fresh receipt", async t => {
+  const { store, engine, run } = await fixture(t);
+  const first = await run("检查项目版本"), next = await run("继续之前的说明", first.id);
+  const old = (await store.messages(first.workSession!)).find(m => m.role === "user")!;
+  const seq = old.seq!, session = await store.session(next.workSession!);
+  assert.equal(await store.message(session.id, seq), undefined);
+  const cfg = await engine.config(), model = resolveModel(cfg, "p/main");
+  const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
+  t.after(() => tools.close());
+  const call = (name:string, args:Record<string, any>) => tools.execute({id:"check-"+name, name, arguments:args}, model);
+  const recall = await call("recall", {positions:[seq]});
+  const path = recall.value.archivePaths.find((p:any) => p.seq === seq).path;
+  assert.equal(path, "sqlite:message/view/"+session.id+"/"+seq);
+  const search = await call("employee_task_inspect", {taskId:first.id, section:"search", query:"检查项目版本"});
+  const hit = search.value.hits.find((h:any) => h.source === "workSession" && h.open?.positions?.includes(seq));
+  assert.equal(hit.open.taskId,first.id); assert.ok(search.text?.includes("employee_task_inspect("));
+  assert.match((await call("employee_task_inspect",hit.open)).text!, /检查项目版本/);
+  const legacy = await call("read",{path:"sqlite:message/"+seq});
+  assert.equal(legacy.value.status,"archive_unavailable"); assert.ok(legacy.text?.includes(path));
+  assert.match((await call("read",{path})).value.text, /检查项目版本/);
+  assert.equal((await call("read",{path:"sqlite:message/session/"+first.workSession+"/"+seq})).value.status,"archive_unavailable");
+  // Changing the grant invalidates even a path emitted before the change.
+  await store.saveSession({...session, readOnly:true});
+  assert.equal((await call("read",{path})).value.status,"archive_unavailable");
 });
 
 test("two siblings in the same drain share only the committed prefix", async t => {

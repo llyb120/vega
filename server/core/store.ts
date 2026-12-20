@@ -12,6 +12,8 @@ import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
 import type { RequestUsage, UsageCounts, UsageScope } from "./request-usage";
 
+export const CODING_ADVISER_GATE_KIND = "coding-adviser-gate-v1";
+
 type UsageRow = UsageScope & UsageCounts & {
   at?: number;
   model?: string;
@@ -163,17 +165,28 @@ export type Message = {
   role: string;
   text?: string;
   displayText?: string;
+  /** Authoritative labels and keys for a clicked task answer; old/free-text replies omit this. */
+  assistChoice?: import("../../shared/task-assist").ChoiceReceipt;
   /** Host-owned provenance; API inputs never set it. Dynamic context exists only in request views. */
   runtime?: "dynamic" | "steer" | "turn_aborted";
   actorId?: string;
   clientMessageId?: string;
   clientMessageHash?: string;
+  /** Host-generated identity for task notifications, never a user's retry ID. */
+  taskNoticeId?: string;
+  /** Immutable snapshot offered to a human; not an execution or approval grant. */
+  interimVersion?: string;
+  /** The full content stays in the authorized task until the reader requests it. */
+  inlineReport?: "report" | "evidence" | "shown";
+  /** Only this initial excerpt is replaced when the reader expands the report. */
+  excerptLength?: number;
   /** Server-resolved execution device for a private chat, never supplied by user/tool JSON. */
   chatClientId?: string;
   /** Originating desktop client ID (disambiguation hint when hybrid-routing across multiple clients). */
   senderClientId?: string;
   privateResultRef?: string;
   skillReplayHash?: string;
+  historicalRead?: true; // Host-set: reading archived messages is not fresh work.
   taskInput?: { artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
@@ -215,6 +228,9 @@ export type Message = {
   toolScene?: string;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
+  codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; findings?: import("./coding-design").Finding[]};
+  adviserFailure?: true; // Host-owned terminal technical failure; not a question or a delivery.
+  codingGate?: true; // host refusal: proposed batch was not executed
   coverageRecorded?: boolean;
   consultation?: import("./task-advisors").Consultation;
   phaseWork?: import("./async-coordinator").Work;
@@ -223,6 +239,10 @@ export type Message = {
   phaseReturned?: boolean;
   /** Host delivery, kept in the model history but never treated as a new request. */
   backgroundReceipt?: boolean;
+  /** Host-owned job outcomes, never parsed from command stdout. */
+  backgroundJobs?: import("./background-result").JobOutcome[];
+  /** Structured process metadata from the tool's return value (stdout cannot forge it). */
+  commandReceipt?: { scope?: import("./coding-receipt-scope").ShellScope; git?: import("./coding-receipt-scope").GitObject; job?: number; identity?: string; running?: true; exit?: number };
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
   signature?: string;
@@ -296,6 +316,10 @@ export type Session = {
   checkpointSeq?: number;
   /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
   asyncCoordinator?: boolean;
+  /** Frozen on new-scheduler work sessions. Old roots can carry a historical, inert #80 stamp. */
+  codingAdvisersV1?: true;
+  /** Version the protocol per task; existing work keeps its original advisor prompts. */
+  codingDesignV2?: true;
   /** Keep the advertised command window stable across restarts, including pre-upgrade sessions. */
   frozenBashYieldSecs?: number;
   advisorRolesFrozen?: import("./task-advisors").AdvisorRole[];
@@ -1260,8 +1284,10 @@ export class Store {
     for (const s of await this.sessionFamily(key)) {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
+      await this.run("DELETE FROM objects WHERE kind=? OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
-      if (s.asyncCoordinator && !s.phaseRole) await this.remove("task-advisors", s.id);
+      if ((s.asyncCoordinator || s.codingAdvisersV1) && !s.phaseRole) await this.remove("task-advisors", s.id);
+      if (s.codingAdvisersV1 && !s.phaseRole) await this.remove(CODING_ADVISER_GATE_KIND, s.id);
       if (s.asyncCoordinator && !s.phaseRole) await this.remove(REVIEW_MEMORY_KIND, s.id);
       if (s.asyncCoordinator && !s.phaseRole) await this.remove(REVIEW_LEDGER_KIND, s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
@@ -1280,8 +1306,10 @@ export class Store {
       // 已读位置是按 seq 记的：新历史从 1 重新数，旧位置留着会让以后的未读永远算成 0。
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
+      await this.run("DELETE FROM objects WHERE kind=? OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
-      if (existing.asyncCoordinator && !existing.phaseRole) await this.remove("task-advisors", key);
+      if ((existing.asyncCoordinator || existing.codingAdvisersV1) && !existing.phaseRole) await this.remove("task-advisors", key);
+      if (existing.codingAdvisersV1 && !existing.phaseRole) await this.remove(CODING_ADVISER_GATE_KIND, key);
       if (existing.asyncCoordinator && !existing.phaseRole) await this.remove(REVIEW_MEMORY_KIND, key);
       if (existing.asyncCoordinator && !existing.phaseRole) await this.remove(REVIEW_LEDGER_KIND, key);
       await this.deleteDynamicPrompts(key);
@@ -1641,6 +1669,14 @@ export class Store {
       after = Number(rows.at(-1).seq);
     }
   }
+  // Small, typed host-only projection for graphs of sessions recorded before flow-call instrumentation.
+  async flowReceiptRows(key: string, through: number, limit: number) {
+    const role = this.json("$.role"), adviser = this.json("$.codingAdvice.role"), verdict = this.json("$.codingAdvice.status");
+    const reviews = this.json("$.diagnostics.deliveryReview");
+    return this.all(`SELECT seq,${this.json("$.at")} AS at,${adviser} AS adviser,${verdict} AS verdict,${reviews} AS reviews
+      FROM messages WHERE session=? AND seq<=? AND (${role} IN ('tool','user') AND ${verdict} IN ('planned','reviewed','gaps')
+        OR ${role}='tool' AND ${this.json("$.name")}='task_complete' AND ${reviews} IS NOT NULL) ORDER BY seq DESC LIMIT ?`, key, through, limit);
+  }
   /** Newest message of a session, optionally only an assistant message or one with images. */
   async lastMessage(key: string, only?: "assistant" | "user" | "images"): Promise<Message | undefined> {
     const where = only === "assistant" || only === "user" ? ` AND ${this.json("$.role")}='${only}'` : only === "images" ? ` AND ${this.jsonLength("$.images")}>0` : "";
@@ -1751,11 +1787,24 @@ export class Store {
     const messages = rows.reverse().map((r) => this.parseMessage(r));
     return { messages, hasMore: await older(messages[0]?.seq) };
   }
+  // Reuse the per-session message index under a reserved actor. The serialized
+  // writer covers both the lookup and the insert (also in an outer task tx).
+  // A rollback leaves neither a claim nor a push notification behind.
+  async publishTaskNotice<T>(key: string, message: Message, write: () => Promise<T>) {
+    return this.transaction(async () => {
+      if (message.taskNoticeId && await this.clientMessage(key, "$task-notice", message.taskNoticeId)) return;
+      return write();
+    });
+  }
+  private messageIndex(m: Message) {
+    if (m.role === "assistant" && m.taskNoticeId) return ["$task-notice", m.taskNoticeId];
+    return m.actorId && m.clientMessageId ? [m.actorId, m.clientMessageId] : [null, null];
+  }
   async append(key: string, m: Message, after = 0) {
     // In a transaction, so concurrent appends to one session get distinct, gapless seq numbers.
     return await this.transaction(async () => {
           const seq = Math.max(after, await this.lastSeq(key)) + 1, row = { ...m, seq, at: m.at || Date.now() };
-          const client = m.actorId && m.clientMessageId ? [m.actorId, m.clientMessageId] : [null, null];
+          const client = this.messageIndex(m);
           await this.run("INSERT INTO messages VALUES(?,?,?,?,?)", key, seq, JSON.stringify(row), ...client);
           await this.run("UPDATE sessions SET updated=? WHERE id=?", Date.now(), key);
           return row;
@@ -1786,7 +1835,7 @@ export class Store {
           const placeholders = chunk.map(() => "(?,?,?,?,?)").join(",");
           const params: unknown[] = [];
           for (const row of chunk) {
-            const client = row.actorId && row.clientMessageId ? [row.actorId, row.clientMessageId] : [null, null];
+            const client = this.messageIndex(row);
             params.push(key, row.seq!, JSON.stringify(row), ...client);
           }
           await this.run(`INSERT INTO messages VALUES ${placeholders}`, ...params);
@@ -1804,7 +1853,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
+      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, codingDesignV2: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];

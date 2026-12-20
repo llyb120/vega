@@ -58,6 +58,13 @@ test("formatTaskNotification formats private bot and group chat completion and a
   assert.match(dmDone.body, /核对游戏融合页逻辑/);
   assert.equal(dmDone.requireInteraction, false);
 
+  const partial = formatTaskNotification({
+    taskId: "t3", status: "done", partial: true, employeeName: "小周", title: "核对记录",
+    detail: "只查到目录，缺少原件读取权限。",
+  });
+  assert.match(partial!.title, /部分结果/);
+  assert.match(partial!.body, /^只查到目录，缺少原件读取权限。/);
+
   const groupAssist = formatTaskNotification({
     taskId: "t2",
     status: "approval",

@@ -494,13 +494,15 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
   const original = process.env.VEGA_NOVA_GRANTS;
   delete process.env.VEGA_NOVA_GRANTS;
   try {
-    git(root, "init", "--bare", "-q", repo);
+
     const source = join(root, "source");
     git(root, "init", "-b", "trial", "-q", source);
     writeFileSync(join(source, "sample.txt"), "ok\n");
+    writeFileSync(join(source, "sample.cjs"), "module.exports = 1;\n");
+    writeFileSync(join(source,"fail.cjs"),"throw new Error('intentional fixture failure');\n");
     git(source, "add", ".");
     git(source, "-c", "user.name=Tester", "-c", "user.email=fixture@example.org", "commit", "-qm", "fixture");
-    git(source, "push", "-q", repo, "HEAD:refs/heads/trial");
+    git(root, "clone", "--bare", "--local", source, repo);
     const sha = git(source, "rev-parse", "HEAD"),
       tree = git(source, "rev-parse", "HEAD^{tree}");
     await client.connect(
@@ -515,15 +517,15 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
       assert.equal(result.isError, false, result.text);
       return result.json;
     };
-    const allow = (actions: string[]) =>
+    const allow = (actions: string[], checks=["node --check sample.cjs"]) =>
       (process.env.VEGA_NOVA_GRANTS = JSON.stringify([
-        { configId: issuedToken.config.id, employeeId: target, root, repo, actions, checks: ["git status --porcelain"] },
+        { configId: issuedToken.config.id, employeeId: target, root, repo, actions, checks },
       ]));
     assert.equal((await client.listTools()).tools.length, 3);
     assert.equal((await send("nova_tasks")).isError, true);
     const requestId = "test-request-id-0001";
     const input = {
-      suite: JSON.stringify(["git status --porcelain"]),
+      suite: JSON.stringify(["node --check sample.cjs"]),
       repo,
       stage: "fixture",
       requestId,
@@ -553,7 +555,7 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
       cwd: task.cwd,
       taskId: task.id,
       ownerId: alice.id,
-      employeeId: target,
+      employeeId: target, asyncCoordinator:true, novaChecks:["node --check sample.cjs"],
     });
     const taskId = task.id;
     await employee.update((s) => Object.assign(employee.task(s, taskId), { status: "running", workSession: session.id }));
@@ -562,7 +564,7 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
       Object.assign(employee.task(s, taskId), { status: "done", summary: "[PASS] sample", deliveryQuality: "full" }),
     );
     assert.equal((await verified("nova_result", { requestId })).verdict, "blocked");
-    const command = "git status --porcelain";
+    const command = "node --check sample.cjs";
     assert.equal(git(task.cwd, "status", "--porcelain"), "");
     await recordPhaseInBrief(engine.store, session.id, {
       taskId,
@@ -575,17 +577,38 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
       result: "ok",
       evidence: { filesChanged: [], commands: [{ command, exitCode: 0 }], failedCommands: 0, passedChecks: 1 },
     });
+    assert.equal((await verified("nova_result",{requestId})).verdict,"blocked","phase-summary alone is not a host process receipt");
+    const {Tools} = await import("../server/core/tools");
+    const tools = await Tools.create(engine,session,await engine.config(),new AbortController().signal,()=>{});
+    const run = (args: Record<string,unknown>)=>tools.execute({id:"fixture-call",name:"bash",arguments:args},{} as never);
+    await employee.update(s=>{employee.task(s,taskId).status="running";});
+    await assert.rejects(run({command:"git status"}),/已授权/);
+    await assert.rejects(run({command,background:true}),/已授权/);
+    await assert.rejects(run({command,target:"client"}),/禁止转移/);
+    allow(["read"]);
+    await assert.rejects(run({command}),/权限/);
+    allow(["read","verify","take"]);
+    const checked = await run({command});
+    assert.equal(checked.value.exitCode,0);
+    await employee.update(s=>{employee.task(s,taskId).status="done";});
     const report = await verified("nova_result", { requestId });
     assert.equal(report.verdict, "passed", JSON.stringify(report));
     assert.equal(report.evidence[0].checks[0], command);
     writeFileSync(join(task.cwd, "sample.txt"), "changed\n");
     writeFileSync(join(task.cwd, "new.txt"), "extra\n");
     assert.equal((await verified("nova_result", { requestId })).verdict, "blocked");
+    const inventory = ()=>[git(task.cwd,"count-objects","-v"),git(task.cwd,"ls-files","--stage")];
+    const beforePreview=inventory();
+    writeFileSync(join(task.cwd, "ordinary.txt"), "token=fixture-only-placeholder");
+    assert.equal((await send("nova_preview", {taskId})).isError,true);
+    assert.deepEqual(inventory(),beforePreview,"rejected contents never enter the task object store");
+    rmSync(join(task.cwd, "ordinary.txt"));
     writeFileSync(join(task.cwd, ".env"), "private");
     assert.equal((await send("nova_preview", { taskId })).isError, true);
     rmSync(join(task.cwd, ".env"));
     const preview = await verified("nova_preview", { taskId });
     assert.deepEqual(preview.files, ["new.txt", "sample.txt"]);
+    assert.deepEqual(inventory(),beforePreview,"preview never changes the task object store or index");
     const claim = { taskId, requestId: "claim-request-000111", revision: preview.revision };
     assert.equal((await send("nova_take", { ...claim, revision: "old" })).isError, true);
     const takeover = await verified("nova_take", claim);
@@ -596,6 +619,18 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
     assert.equal((await employee.findTask(taskId))?.status, "sealed");
     allow(["read"]);
     assert.equal((await send("nova_take", claim)).isError, true);
+    const failing="node --test fail.cjs", secondId="test-fail-exit-00001";
+    allow(["read","verify"],[failing]);
+    const second=await verified("nova_verify",{...input,requestId:secondId,suite:JSON.stringify([failing])});
+    const other=(await employee.findTask(second.taskId))!;
+    const secondSession=await engine.store.newSession({taskId:other.id,employeeId:target,ownerId:alice.id,cwd:other.cwd,
+      asyncCoordinator:true,novaChecks:[failing]});
+    await employee.update(s=>Object.assign(employee.task(s,other.id),{status:"running",workSession:secondSession.id}));
+    const failTools=await Tools.create(engine,secondSession,await engine.config(),new AbortController().signal,()=>{});
+    const fail=await failTools.execute({id:"real-failure",name:"bash",arguments:{command:failing}},{} as never);
+    assert.notEqual(fail.value.exitCode,0);
+    await employee.update(s=>Object.assign(employee.task(s,other.id),{status:"done",summary:"[PASS] model text",deliveryQuality:"full"}));
+    assert.equal((await verified("nova_result",{requestId:secondId})).verdict,"failed","green prose cannot override nonzero exit");
   } finally {
     if (original === undefined) delete process.env.VEGA_NOVA_GRANTS;
     else process.env.VEGA_NOVA_GRANTS = original;

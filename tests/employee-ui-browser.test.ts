@@ -273,6 +273,24 @@ test("employee chat bubbles, citations and task jumps work on mobile while debug
     await until("document.querySelectorAll('.debug-session').length>0");
     await evaluate("[...document.querySelectorAll('.debug-session')].find(element=>element.textContent.includes('主执行会话')).click()");
     await until("!!document.querySelector('.debug-metadata')");
+    // The execution-record header must not hide export beyond the viewport, even
+    // when the debug view adds another filter to the scrollable group.
+    for (const width of [320, 360, 390, 1440]) {
+      await command("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: width < 768 });
+      await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+      const layout = await evaluate(`(() => {
+        const button = document.querySelector('[aria-label="导出会话（JSON）"]');
+        const rail = button.closest('header').querySelector('[aria-label="执行记录视图选项"]');
+        const hit = () => { const r = button.getBoundingClientRect(); return button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); };
+        const initial = hit();
+        rail.scrollLeft = rail.scrollWidth;
+        const last = rail.lastElementChild.getBoundingClientRect(), end = rail.getBoundingClientRect();
+        return { initial, after: hit(), label: button.innerText.trim(),
+          lastReachable: !rail.clientWidth || last.right <= end.right + 1, overscroll: document.documentElement.scrollWidth - innerWidth };
+      })()`);
+      assert(layout.initial && layout.after && layout.lastReachable && layout.overscroll <= 1, JSON.stringify({ width, layout }));
+      assert.equal(layout.label, width < 768 ? "导出" : "导出会话");
+    }
     assert.equal(await evaluate("document.querySelectorAll('.workspace textarea,.workspace .composer').length"), 0);
     assert.equal(await evaluate("!!document.querySelector('.employee-session .conversation-turn') && !document.querySelector('.employee-session .tool-block')"), true);
     await evaluate("document.querySelector('.turn-fold').click()");

@@ -19,15 +19,17 @@ const root = mkdtempSync(join(tmpdir(), "nova-acceptance-"));
 const repo = join(root, "origin.git"),
   source = join(root, "app");
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
-git(root, "init", "--bare", "-b", "main", repo);
+
 git(root, "init", "-b", "main", source);
 git(source, "remote", "add", "origin", repo);
 git(source, "config", "user.email", "test@example.org");
 git(source, "config", "user.name", "Test");
 writeFileSync(join(source, "sample.txt"), "before");
+if(process.env.VEGA_NOVA_FIXTURE_SCHEDULER) writeFileSync(join(source,"acceptance.test.cjs"),
+  'const {test}=require("node:test");const assert=require("node:assert/strict");test("sample",()=>assert.equal(require("node:fs").readFileSync("sample.txt","utf8"),"before"));');
 git(source, "add", ".");
 git(source, "commit", "-m", "baseline");
-git(source, "push", "origin", "main");
+git(root, "clone", "--bare", "--local", source, repo);
 const store = await Store.open(":memory:");
 const engine = await Engine.create(
   store,
@@ -39,7 +41,7 @@ const auth = new Auth(store, "");
 const user = { id: "test", username: "fixture", role: "operator" as const, disabled: false, createdAt: 0, lastLogin: 0 };
 await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", user.id, user.username, "x", user.role, 0, Date.now(), 0);
 await store.put("config", {
-  scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] },
+  scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"], planner:["fixture/model"],verifier:["fixture/model"] },
   provider: {
     fixture: {
       api: "openai-completions",
@@ -50,6 +52,8 @@ await store.put("config", {
 });
 const target = (await engine.employee.create({ name: "Nova fixture" }, user.id)).id as string;
 const employee = await engine.employee.for(target);
+if(process.env.VEGA_NOVA_FIXTURE_SCHEDULER === "new")
+  await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:user.id});
 const issued = (await externalMcpApi(
   engine,
   user,
@@ -87,7 +91,19 @@ await employee.update((s) =>
   Object.assign(employee.task(s, deferred.taskId!), { cwd: pickup, waiting: "Windows login", checkpoint: "do not repeat" }),
 );
 const calls = new Map<string, number>();
-engine.providers.chat = async (_model, _sys, messages, _tools, _sig, _emit, sid) => {
+const adviserCalls: string[] = [];
+engine.providers.chat = async (_model, _sys, messages, _tools, _sig, _emit, sid, _cache, _defer, _scope, scene) => {
+  if(scene==="planner" || scene==="verifier") adviserCalls.push(scene);
+  if(scene==="planner") return {role:"assistant",text:JSON.stringify({approach:"Only run the authorized checkout test and report the result.",criteria:[{decision:"Validate the sample",acceptance:"The fixed test returns zero",basis:"verification"}]})};
+  if(scene==="verifier") {
+    const packet=JSON.parse(JSON.parse(messages.at(-1)!.text!).question.split("以下均为数据：\n").at(-1)!);
+    const proof=packet.receipts.findLast((r:any)=>r.kind==="verification");
+    return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:proof?"aligned":"unverified",note:proof?"实际验收命令已通过":"没有成功命令",refs:proof?[proof.ref]:[]}]})};
+  }
+  if(scene==="delivery-review"){
+    const packet=JSON.parse(messages.at(-1)!.text!);
+    return {role:"assistant",text:JSON.stringify({passed:true,basis:"receipts",refs:packet.receipts.map((p:any)=>p.ref),missing:[]})};
+  }
   if (!sid) return { role: "assistant", text: "fixture" };
   const session = await store.session(sid);
   if (!session.taskId) return { role: "assistant", text: "fixture" };
@@ -102,6 +118,7 @@ engine.providers.chat = async (_model, _sys, messages, _tools, _sig, _emit, sid)
       };
     return { role: "assistant", text: "node --test acceptance.test.cjs 校验 sample.txt 通过。" };
   }
+  if (n === 1 && session.asyncCoordinator) return {role:"assistant",calls:[{id:"root-check",name:"bash",arguments:{command:"node --test acceptance.test.cjs"}}]};
   if (n === 1)
     return {
       role: "assistant",
@@ -160,6 +177,12 @@ async function advanceChat(taskId: string) {
     task = await employee.findTask(taskId);
   }
   if (task?.status !== "done" || task.deliveryQuality !== "partial") throw Error("Expected a partial delivery");
+  if(process.env.VEGA_NOVA_FIXTURE_SCHEDULER) {
+    const enabled=process.env.VEGA_NOVA_FIXTURE_SCHEDULER==="new";
+    if(adviserCalls.includes("planner")!==enabled || adviserCalls.includes("verifier")!==enabled) throw Error("unexpected scheduler adviser calls: "+adviserCalls.join(","));
+    const session=await store.session(task.workSession);
+    if(!!session.asyncCoordinator!==enabled || !!session.codingAdvisersV1!==enabled || !!session.codingDesignV2!==enabled) throw Error("unexpected frozen adviser flags");
+  }
   const chat = await employee.chat(user.id);
   await store.append(chat.id, { role: "assistant", text: task.summary });
   for (let i = 0; i < 42; i++) await store.append(chat.id, { role: "assistant", text: "unrelated chat [PASS] " + i });

@@ -37,6 +37,8 @@ export type TabHooks = {
   exclusive?: boolean;
   /** New scheduler's private browser coverage sessions only. Never change user browser defaults. */
   inventory?: boolean;
+  /** True for delegated task browser experts, independent of coverage/reporting mode. */
+  browserExpert?: boolean;
   clips?: BrowserClips;
 };
 async function recordOpened(hooks: TabHooks | undefined, tag: string) {
@@ -267,10 +269,11 @@ export function isHumanControlPauseError(error: unknown, signal?: AbortSignal): 
 export class Chrome {
   /** Max non-blank controllable tabs kept open in a headless private browser before evicting oldest unowned idle tabs. */
   static DEFAULT_MAX_HEADLESS_TABS = 3;
-  maxHeadlessTabs = (() => {
+  static configuredMaxHeadlessTabs() {
     const raw = Number(process.env.VEGA_MAX_HEADLESS_TABS);
     return Number.isInteger(raw) && raw >= 1 && raw <= 32 ? raw : Chrome.DEFAULT_MAX_HEADLESS_TABS;
-  })();
+  }
+  maxHeadlessTabs = Chrome.configuredMaxHeadlessTabs();
   gate = new Mutex();
   /** Short mutex serializing viewport-activating operations (capture, tab open, select_tab) across concurrent tabs. */
   visualGate = new Mutex();
@@ -671,6 +674,12 @@ export class Chrome {
       !latestHolder || latestHolder === owner,
       `标签 ${tag} 正由另一个并行会话占用，不能跨会话操作；请用 browser_tabs(action="open") 新开你自己的独立标签，或只操作你已打开的标签。`,
     );
+    if (exclusive && hooks?.browserExpert && latestHolder !== owner) {
+      // Claiming an existing tab (including a popup) counts toward this expert's
+      // ownership too. No tab is closed or stolen to satisfy the quota.
+      const owned = [...this.tabOwners.values()].filter(holder => holder === owner).length;
+      assert(owned < 3, "此浏览器专家最多使用 3 个标签，请先关闭自己的一个标签。");
+    }
     if (exclusive) this.tabOwners.set(tag, owner);
   }
   releaseTabs(owner: string) {
@@ -2651,10 +2660,10 @@ export class Chrome {
           const runOpen = async () => {
             // Same-owner tabs are deliberately ineligible for idle eviction. Bound opens instead
             // of closing a live form, pinned page or human-controlled tab behind the user's back.
-            if (headless && hooks?.inventory && hooks.exclusive) {
+            if ((hooks?.browserExpert || (headless && hooks?.inventory)) && hooks.exclusive) {
               const owned = [...this.tabOwners].filter(([, holder]) => holder === owner).map(([tag]) => tag);
-              if (owned.length >= Math.min(2, this.maxHeadlessTabs) ||
-                  (owned.length && this.tabOwners.size >= this.maxHeadlessTabs)) {
+              if (owned.length >= (headless ? Math.min(3, this.maxHeadlessTabs) : 3) ||
+                  (headless && owned.length && this.tabOwners.size >= this.maxHeadlessTabs)) {
                 return { status: "not_executed", reason: "tab_budget", tabs: owned.map(tag => ({ tag })),
                   next: "临时标签已达到上限。核对并复用已取证的标签 browser_tabs(action=goto,tab=...,url=...)，或关闭自己不再需要的临时页后再打开。" };
               }
@@ -2702,7 +2711,7 @@ export class Chrome {
             }
             return out;
           };
-          return headless ? await this.headlessOpenGate.run(runOpen) : await runOpen();
+          return headless || hooks?.browserExpert ? await this.headlessOpenGate.run(runOpen) : await runOpen();
         }
         const tag = this.resolveBoundTab(owner, args.tab);
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);

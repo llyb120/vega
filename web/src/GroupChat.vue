@@ -1466,7 +1466,7 @@ async function fetchWork(signal) {
   const req = ++workReq;
   workLoading.value = true;
   try {
-    const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`, "GET", undefined, { signal, priority: "low" });
+    const result = await props.api(`/groups/${id}/tasks?stepSummaries=1&chatSummaries=1`, "GET", undefined, { signal, priority: "low" });
     if (props.groupId === id && req === workReq) workMembers.value = result.members || [];
   } finally {
     if (req === workReq) workLoading.value = false;
@@ -1790,7 +1790,7 @@ async function controlTownTask(action, text) {
     const result = await props.api(townTaskPath(key), "POST", {
       action: action === "reject" ? "approve" : action,
       ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
-      ...(action === "annotate" ? { review: text } : action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}),
+      ...(action === "answer" && text?.assistChoice ? { text: text.text, assistChoice: text.assistChoice } : action === "annotate" ? { review: text } : action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}),
       ...(action === "redispatch" ? { confirmed: true } : {}),
       ...(action === "seal" ? { manual: true } : {}),
     });

@@ -1141,6 +1141,11 @@ function waitForTerminal(job: BashJob, signal?: AbortSignal, interrupted?: () =>
   });
 }
 
+// Metadata comes from the scheduler, not from strings inside a command's output.
+function jobOutcome(job: BashJob) {
+  return { id: job.id, identity:job.remoteJobId, exit: job.expired || job.cancelled || job.pollFailed || !job.done || (job.error && job.exitCode===0) ? null : job.exitCode ?? null };
+}
+
 function formatSingleReceipt(job: BashJob, tailNote = ""): string {
   const safe = job.redact || ((text: string) => text);
   const text = job.cancelled
@@ -1182,6 +1187,7 @@ export function finishedBashBatch(session: string) {
   }
   return {
     text: blocks.join("\n\n"),
+    outcomes: ready.map(jobOutcome),
     acknowledge() {
       for (const job of ready) {
         if (jobs.get(job.id) === job && !job.dropped) consumeBashJob(job);
@@ -1195,6 +1201,7 @@ export function backgroundBashBatchResult(session: string): BackgroundResult | u
   if (!hasPendingBash(session)) return;
   let batch: ReturnType<typeof finishedBashBatch>;
   return {
+    outcomes: () => batch?.outcomes || [],
     async wait(signal) {
       while (!signal.aborted && hasPendingBash(session)) {
         batch = finishedBashBatch(session);
@@ -1285,6 +1292,7 @@ export function backgroundBashResult(session: string, id?: number, runningOnly =
     if (!job?.waitable || job.session !== session || (runningOnly && terminal(job))) return;
     return {
       oldestStartedAt: job.startedAt,
+      outcomes: () => [jobOutcome(job)],
       wait: (signal) => readReceipt(job, 15, signal, undefined, false),
       acknowledge: () => consumeBashJob(job),
     };
@@ -1294,6 +1302,7 @@ export function backgroundBashResult(session: string, id?: number, runningOnly =
   if (runningOnly && !allIds.some((jobId) => { const j = jobs.get(jobId); return !!j && !terminal(j); })) return;
   let settledJob: BashJob | undefined;
   return {
+    outcomes: () => settledJob ? [jobOutcome(settledJob)] : [],
     wait: async (signal) => {
       while (!signal.aborted) {
         const ready = firstFinishedBashJob(session);

@@ -2,9 +2,12 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { delimiter, isAbsolute, join, relative } from "node:path";
 import { cloudFor } from "./cloud";
 import type { Task } from "./employee";
+import type { Store } from "./store";
+import type { ExternalMcpRecord } from "./external-mcp";
+import { checkLabel } from "./coding-receipt-scope";
 
 const exec = promisify(execFile);
 export const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
@@ -39,13 +42,14 @@ export function requiredChecks(grant: Grant) {
       grant.checks.length > 0 &&
       grant.checks.length <= 10 &&
       grant.checks.every(
-        (s) => typeof s === "string" && /^[a-zA-Z0-9][a-zA-Z0-9 ._:/@=-]{0,240}$/.test(s) && !s.includes(".."),
+        (s) => typeof s === "string" && s.length <= 240 && /^[a-zA-Z0-9][a-zA-Z0-9 ._:/@-]*$/.test(s) && !!checkLabel(s) && !s.includes(".."),
       ),
     "此仓库未配置有效的验收命令",
   );
   return grant.checks;
 }
-export async function beforeVerification(owner: string, employeeId: string, task: Task) {
+export const checkKey = (t: Task, command: string) => hash(JSON.stringify([t.id,t.novaVerify.scope,t.novaVerify.fingerprint,command]));
+export async function beforeVerification(store: Store, owner: string, employeeId: string, task: Task) {
   const v = task.novaVerify;
   const matches = configuredGrants().filter(
     (g) => g.employeeId === employeeId && hash(JSON.stringify([g.configId, owner, employeeId, g.repo])) === v.scope,
@@ -61,6 +65,11 @@ export async function beforeVerification(owner: string, employeeId: string, task
       !task.novaTaken,
     "验收权限、命令或执行环境已改变",
   );
+  ensure(await store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND disabled=0 AND role IN ('admin','operator')",owner),
+    "送验账户不可用");
+  const record = await store.object<ExternalMcpRecord>("external-mcp", grant.configId);
+  ensure(record?.enabled && record.tokenHash && record.ownerId === owner && record.employees.includes(employeeId)
+    && hash("nova-grant-generation:" + record.tokenHash) === v.credentialVersion, "送验连接已失效或重新签发");
   await workspace(owner, grant).check(task.cwd, v.sha, v.tree);
 }
 export const fullSha = (s: string) => /^[a-f0-9]{40}$/.test(s);
@@ -84,6 +93,9 @@ export function workspace(ownerId: string, grant: Grant) {
   };
   const git = async (cwd: string, args: string[], env: Record<string, string> = {}) => {
     const flags = [
+      "--no-replace-objects",
+      "-c",
+      "core.attributesFile=/dev/null",
       "-c",
       "core.hooksPath=/dev/null",
       "-c",
@@ -96,7 +108,8 @@ export function workspace(ownerId: string, grant: Grant) {
       "fetch.recurseSubmodules=false",
       ...args,
     ];
-    const vars = { ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
+    const remoteOperation = ["ls-remote","fetch"].includes(args[0]);
+    const vars = { ...(!remoteOperation && {GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_ATTR_NOSYSTEM:"1"}), ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
     const run = cloud?.launch("git", flags, cwd, vars) || {
       command: "git",
       args: flags,
@@ -122,10 +135,31 @@ export function workspace(ownerId: string, grant: Grant) {
     const rel = relative(await root(), actual);
     ensure(rel && !rel.startsWith("..") && !isAbsolute(rel), "仅支持授权工作区内的独立任务目录");
     ensure(
-      (await io.lstat(join(actual, ".git"))).isDirectory() &&
-        (await read(actual, "rev-parse", "--show-toplevel")) === actual,
+      (await io.lstat(join(actual, ".git"))).isDirectory(),
       "需要独立 Git 仓库根目录",
     );
+    // A task controls its clone. Before repository discovery, read ONLY its literal
+    // config (without includes); ordinary preview must never run a clone-supplied
+    // helper, filter, custom SSH command or credential program.
+    const meta = join(actual,".git");
+    const cfg = await io.lstat(join(meta,"config"));
+    ensure(cfg.isFile() && cfg.size < 64*1024, "不支持此仓库配置");
+    const entries = (await git(actual,["config","--file",join(meta,"config"),"--no-includes","--null","--list"])).toString().split("\0").filter(Boolean);
+    let urls=0;
+    for(const row of entries){
+      const cut=row.indexOf("\n"),key=row.slice(0,cut),value=row.slice(cut+1);
+      const ok =
+        key==="remote.origin.url" ? (++urls===1 && value===repo) :
+        key==="remote.origin.pushurl" ? value==="disabled://verification" :
+        key==="remote.origin.fetch" ? value==="+refs/heads/*:refs/remotes/origin/*" :
+        key==="core.repositoryformatversion" ? value==="0" :
+        key==="core.bare" ? value==="false" :
+        /^core\.(?:filemode|logallrefupdates|ignorecase|precomposeunicode|symlinks)$/.test(key) ? /^(?:true|false)$/i.test(value) :
+        /^branch\.[a-zA-Z0-9_./-]+\.(?:remote|merge|vscode-merge-base)$/.test(key) ||
+        /^(?:user\.(?:name|email)|remote\.origin\.tagopt)$/.test(key);
+      ensure(cut>0 && ok, "不支持自定义 Git 配置的工作区");
+    }
+    ensure(urls===1 && (await read(actual,"rev-parse","--show-toplevel"))===actual,"需要授权仓库根目录");
     ensure((await read(actual, "remote", "get-url", "origin")) === repo, "仓库与授权 origin 不匹配");
   };
   const check = async (cwd: string, sha: string, tree: string) => {
@@ -178,9 +212,14 @@ export function workspace(ownerId: string, grant: Grant) {
       "文件部分暂存，不能无损交接，请先整理",
     );
     // A private index captures staged + unstaged changes and new, non-ignored files.
-    const index = join(cwd, ".git", "nova-index-" + randomUUID());
-    const env = { GIT_INDEX_FILE: index };
+    // git add writes objects even when the index is private. Keep *all* candidate
+    // blobs, including rejected paths/content, outside the task clone.
+    const tmp = cloud ? await cloud.ensureDir("nova-preview-"+randomUUID()) : await fs.mkdtemp(join(await root(),"nova-preview-"));
+    const objects = join(cwd,".git","objects");
+    const env = { GIT_INDEX_FILE:join(tmp,"index"), GIT_OBJECT_DIRECTORY:join(tmp,"objects"), GIT_ALTERNATE_OBJECT_DIRECTORIES:objects };
     try {
+      ensure(!objects.includes(delimiter) && (await io.lstat(objects)).isDirectory(),"不支持该工作区对象目录");
+      await io.mkdir(env.GIT_OBJECT_DIRECTORY,{mode:0o700});
       await git(cwd, ["read-tree", sha], env);
       const changed = (await git(cwd, ["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"], env))
         .toString()
@@ -212,7 +251,7 @@ export function workspace(ownerId: string, grant: Grant) {
       ensure(
         Buffer.from(patch.toString("utf8")).equals(patch) &&
           patch.length <= 512 * 1024 &&
-          !/GIT binary patch|^new file mode (?:120|160)|^new mode (?:120|160)|PRIVATE KEY|Bearer\s+\S{10}|https?:\/\/[^/\s]+@|(?:api[_-]?key|password|token|secret)["']?\s*[:=]\s*["']?\S{6}|(?:gh[pousr]_|sk-|vmcp_)[\w-]{12}/im.test(
+          !/GIT binary patch|^(?:new file mode|deleted file mode|new mode|old mode) (?:120|160)|PRIVATE KEY|Bearer\s+\S{10}|https?:\/\/[^/\s]+@|(?:api[_-]?key|password|token|secret)["']?\s*[:=]\s*["']?\S{6}|(?:gh[pousr]_|sk-|vmcp_)[\w-]{12}/im.test(
             patch.toString(),
           ),
         "补丁过大、非文本或可能包含凭据",
@@ -232,8 +271,8 @@ export function workspace(ownerId: string, grant: Grant) {
       );
       return { ...meta, revision, patch: patch.toString("base64") };
     } finally {
-      await io.unlink(index).catch(() => {});
+      if (cloud) await cloud.removeDir(tmp); else await fs.rm(tmp,{recursive:true,force:true});
     }
   }
-  return { checkout, check, snapshot };
+  return { checkout, check, checkPath, snapshot };
 }

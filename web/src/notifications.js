@@ -116,7 +116,7 @@ export function formatTaskNotification(payload) {
   let requireInteraction = false;
 
   if (status === "done") {
-    actionLabel = "完成了任务";
+    actionLabel = payload.partial ? "有部分结果，仍有待确认项" : "完成了任务";
   } else if (status === "failed") {
     actionLabel = "的任务执行失败";
   } else if (status === "approval") {
@@ -139,8 +139,8 @@ export function formatTaskNotification(payload) {
   const summary = compactText(payload.title || "", 60);
   const detail = compactText(payload.detail || "", 110);
   const parts = [];
-  if (summary) parts.push(summary);
-  if (detail && detail !== summary) parts.push(detail);
+  if (detail) parts.push(detail);
+  if (summary && detail !== summary) parts.push(summary);
   const body = (bodyPrefix + (parts.join(" · ") || "点击查看详情")).slice(0, 160);
   const tag = `vega-task-${payload.taskId || payload.id || payload.employeeId || "notice"}`;
 
@@ -167,6 +167,8 @@ export function shouldNotifyTaskEvent(payload, context = {}) {
 /**
  * Emit a browser system notification for a task completion or assistance event.
  * Returns the created Notification instance or null if suppressed/unavailable.
+ * @param {object} payload
+ * @param {{context?: object, onClick?: (value: any) => void, win?: Window, doc?: Document, force?: boolean}} [options]
  */
 export function notifyBrowserTaskEvent(
   payload,

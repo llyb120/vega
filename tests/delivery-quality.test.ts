@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { gap, lead, runComparison, runDelivery, sources, unknown } from "./delivery-fixture";
 import { deliveryCases } from "./delivery-cases";
+import { chatReceiptText, quoteOf } from "../shared/chat-quote";
+import { chatTaskSummary } from "../server/core/chat-page";
 import { deliveryNotice } from "../server/core/employee";
 import { deliveryView, taskExportMarkdown } from "../web/src/task-result-format.js";
 
@@ -73,7 +75,7 @@ test("chat and detail project the same accepted comparison on both review paths"
     assert.equal(detail.deliverable, body);
     const answer = mode === "legacy" ? evidence : summary;
     assert.equal(conclusion?.startsWith(answer + "\n\n" + body), true);
-    assert.equal(message.text, answer + (partial ? "\n\n" + gap : "") + "\n\n**" + (partial ? "部分交付" : "已交付") + "** · 完整交付物见任务详情。");
+    assert.equal(message.text, answer + (partial ? "\n\n" + gap : "") + "\n\n**" + (partial ? "部分交付" : "已交付") + "**");
     const view = deliveryView(detail);
     assert.equal(view.lead, answer);
     assert.equal(view.partial, partial);
@@ -111,7 +113,7 @@ for (const sample of deliveryCases) test(`accepted ${sample.kind} reads naturall
   assert.deepEqual(view.caveats, sample.caveats || []);
   assert.equal(view.partial, partial);
   const status = partial ? "**部分交付**" : "**已交付**";
-  assert.equal(message.text, [answer, ...(sample.caveats || []), status + (sample.body ? " · 完整交付物见任务详情。" : "")].join("\n\n"));
+  assert.equal(message.text, [answer, ...(sample.caveats || []), status].join("\n\n"));
   assert.equal(view.lead || view.sections.mainContent, answer);
   const exported = taskExportMarkdown(detail);
   for (const text of [exported, conclusion!]) {
@@ -202,7 +204,21 @@ test("generic receipts skip a table without moving user-authored Markdown or los
   for (const exact of [long, ...limits]) assert(notice.body.includes(exact));
   assert(!notice.body.includes("…"));
   assert.equal(deliveryNotice({ summary: table, completion: proof }).body, proof);
-  assert(!deliveryNotice({ summary: "已完成", deliverable: table }).body.includes("|"));
+  assert.equal(deliveryNotice({ summary: "已完成", deliverable: table }).body, "完整报告请在任务详情中查看。");
+});
+
+test("chat receipts never quote or render a report excerpt; old snapshots and actionable prompts remain usable", () => {
+  const body = "| col |\n| --- |\n| PRIVATE_DETAIL |";
+  const caveat = "尚未核验。";
+  const fallback = deliveryNotice({ summary: "已完成", deliverable: body, caveats: [caveat] });
+  assert(!fallback.text.includes("PRIVATE_DETAIL") && fallback.text.includes(caveat));
+  assert.equal(chatReceiptText({ role: "assistant", delivery: true, text: body }), "完整报告请在任务详情中查看。");
+  const prefix = "**表格节选**\n\n" + body;
+  const old = { seq: 1, role: "assistant", delivery: true, excerptLength: prefix.length, text: prefix + "\n\n" + caveat };
+  assert.equal(chatReceiptText(old), caveat);
+  assert.equal(quoteOf(old)?.text, caveat);
+  for (const kept of [{ ...old, delivery: false }, { ...old, conclusion: "failed" },
+      { ...old, tasks: [{ id: "x", title: "x", status: "waiting" }] }]) assert.equal(chatReceiptText(kept), old.text);
 });
 
 test("real Chrome shows final outputs before progress, exposes caveats and preserves narrow layout", {
@@ -213,6 +229,20 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   const otherTasks = [];
   for (const sample of deliveryCases) otherTasks.push(await runDelivery(sample, sample.legacy ? "legacy" : "full"));
   const renderedTasks = [...comparisons, ...otherTasks].map(({ message, detail, old, ordinary }) => ({ message, detail, old, ordinary }));
+  const series = ["| 周次 | 入园人数 |", "| --- | --- |", ...Array.from({ length: 40 }, (_, i) => "| 第" + (i + 1) + "周 | " + (100 + i) + " |")].join("\n");
+  const chart = await runDelivery({
+    text: "给我入园统计原表和趋势图。", documents: "统计 40 周，首周 100 人，之后每周增加 1 人，未剔除重复入园。", summary: "已完成。",
+    body: series + '\n\n![趋势图](/api/blobs/blob-chart)\n\n<img src="bad" onerror="window.bad=true">',
+    evidence: "按周统计，未剔除重复入园。".repeat(40),
+  });
+  const { default: sharp } = await import("sharp");
+  const png = await sharp(Buffer.from('<svg width="240" height="100" xmlns="http://www.w3.org/2000/svg"><path d="M10 90L230 10" stroke="green" stroke-width="3"/></svg>')).png().toBuffer();
+  const card = chatTaskSummary(chart.detail);
+  assert.equal(chart.message.inlineReport, "report");
+  assert(!chart.message.text?.includes("第1周"));
+  assert(!JSON.stringify([card, chart.message]).includes("第40周"));
+  assert(taskExportMarkdown(chart.detail).includes("第40周"));
+  let reads = 0;
   const dir = await mkdtemp(join(tmpdir(), "vega-delivery-"));
   const receipt = deliveryNotice(task);
   const source = "https://www.example.test/catalog/regions/2026/volume-pricing?group=2&date=latest";
@@ -227,6 +257,9 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
     <script type="module">
       import { createApp, h, nextTick, vaporInteropPlugin } from "vue";
       import TaskDetail from "/src/TaskDetail.vue";
+      import WorkPanel from "/src/WorkPanel.vue";
+      import { taskExportMarkdown } from "/src/task-result-format.js";
+      import { exportResult } from "/src/export-result.js";
       import ChatMessage from "/src/ChatMessage.vue";
       import "/src/style.css";
       const output = document.querySelector("#result");
@@ -237,7 +270,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
         render("#table-only", ChatMessage, { message: { role: "assistant", delivery: true, text: ${JSON.stringify(report.split("\n\n")[0])} }, name: "小周" });
         await nextTick();
         const bubble = document.querySelector("#table-only .markdown-table");
-        if (!bubble || bubble.clientWidth < 180 || bubble.scrollWidth > bubble.clientWidth + 1) throw Error("table-only receipt collapsed or overflowed");
+        if (bubble || document.querySelector("#table-only .chat-report-toggle")) throw Error("table-only report leaked into chat");
         const views = [...document.querySelectorAll(".task-detail")].map(root => {
           const panel = root.querySelector(".delivery-panel");
           const details = panel.querySelector("details");
@@ -268,6 +301,67 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
         await nextTick();
         const draft = held.querySelector(".draft-report")?.textContent;
         held.querySelector(".assist-quick-actions button")?.click();
+        const chart = document.createElement("div");
+        chart.style.cssText = "width:320px;flex:none";
+        document.body.append(chart);
+        const chartMessage = ${JSON.stringify(chart.message)};
+        const tick = () => new Promise(r => setTimeout(r, 10));
+        let loaded;
+        const load = async id => loaded = await (await fetch("/fixture-report.json")).json();
+        render(chart, ChatMessage, {
+          message: chartMessage, name: "小周", employeeId: "member",
+          taskById: { [chartMessage.tasks[0].id]: ${JSON.stringify(card)} }, loadTask: load,
+        });
+        await nextTick();
+        if (chart.querySelector(".chat-report-toggle, img[alt=趋势图], table") || chart.innerText.includes("第40周") ||
+            loaded || performance.getEntriesByName(location.origin + "/fixture-report.json").length ||
+            performance.getEntriesByName(location.origin + "/api/blobs/blob-chart").length)
+          throw Error("chat rendered or fetched report details");
+        const downloads = [];
+        const click = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function() { downloads.push(fetch(this.href).then(r => r.text())); };
+        try {
+          chart.querySelector(".chat-export-toggle[aria-expanded]").click();
+          await nextTick();
+          chart.querySelector(".chat-export-menu button").click();
+          for (let i = 0; i < 150 && !downloads.length; i++) await tick();
+          const exported = await downloads[0];
+          if (!exported?.includes("第40周") || !exported.includes("未剔除重复入园")) throw Error("exported preview only");
+          const markdown = taskExportMarkdown(loaded);
+          await exportResult("md", { title: "人流", markdown });
+          if (await downloads[1] !== markdown || !markdown.includes("/api/blobs/blob-chart")) throw Error("raw export changed");
+        } finally { HTMLAnchorElement.prototype.click = click; }
+        const panel = document.createElement("div");
+        document.body.append(panel);
+        render(panel, WorkPanel, { history: [${JSON.stringify(card)}], focus: chartMessage.tasks[0].id,
+          employeeId: "member", readonly: true, api: async path => {
+            if (path !== "/employees/member/tasks/" + chartMessage.tasks[0].id) throw Error(path);
+            return load();
+          } });
+        for (let i = 0; i < 150 && !panel.textContent.includes("第40周"); i++) await tick();
+        if (!panel.textContent.includes("第40周") || !panel.textContent.includes("未剔除重复入园"))
+          throw Error("incomplete detail " + panel.innerText.slice(-300));
+        const graph = panel.querySelector("img[alt=趋势图]");
+        if (!graph || panel.querySelectorAll(".delivery-body tbody tr").length !== 40) throw Error("task detail lost table or image");
+        graph.scrollIntoView(); await graph.decode();
+        if (graph.naturalWidth !== 240) throw Error("task detail image did not load");
+        const group = document.createElement("div");
+        document.body.append(group);
+        let route, privateRead = false;
+        render(group, ChatMessage, { message: chartMessage, employeeId: "m", groupId: "g", name: "小周",
+          reportApi: async path => { route = path; throw Error("无权访问"); },
+          loadTask: async () => { privateRead = true; return load(); },
+        });
+        await nextTick();
+        if (group.querySelector(".chat-report-toggle") || privateRead || route) throw Error("group read report");
+        const normalLong = document.createElement("div");
+        document.body.append(normalLong);
+        render(normalLong, ChatMessage, { name: "小周", message: { role:"assistant",text:"长回复。".repeat(220) } });
+        await nextTick();
+        const toggleReply = normalLong.querySelector(".chat-report-toggle");
+        if (!toggleReply || toggleReply.getAttribute("aria-expanded") !== "false") throw Error("ordinary reply lost disclosure");
+        toggleReply.click(); await nextTick();
+        if(toggleReply.getAttribute("aria-expanded") !== "true") throw Error("ordinary reply did not expand");
         const answers = [];
         for (const { message, detail, old, ordinary } of ${JSON.stringify(renderedTasks)}) {
           const host = document.createElement("div");
@@ -278,23 +372,28 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
             render(root, component, props);
             return root;
           };
-          let report;
-          const chat = mount(ChatMessage, { message, name: "小周", onTask: id => {
+          let report, loads = 0;
+          host.style.cssText = "width:320px;flex:none";
+          const chat = mount(ChatMessage, { message, name: "小周", employeeId: "m",
+            loadTask: async id => { loads++; if (id !== detail.id) throw Error("task id"); return detail; },
+            onTask: id => {
             if (id === detail.id) report = mount(TaskDetail, { task: detail, readonly: true });
           } });
           const historical = mount(ChatMessage, { message: old, name: "小周" });
           const normal = mount(ChatMessage, { message: ordinary, name: "小周" });
           await nextTick();
+          if (loads) throw Error("eager read");
+          const toggle = chat.querySelector(".chat-report-toggle");
+          if (toggle || chat.querySelector(".chat-report-body")) throw Error("unexpected report inside chat");
           chat.querySelector(".chat-task-link").click();
           await nextTick();
           const result = report.querySelector(".result-box");
           const body = result.querySelector(".delivery-body");
-          const evidence = result.querySelector(".result-evidence");
-          if (evidence && !evidence.open) evidence.querySelector("summary").click();
+          for (const section of result.querySelectorAll("details")) if (!section.open) section.querySelector("summary").click();
           answers.push({
             chat: chat.querySelector(".chat-bubble").textContent.trim(),
             first: result.querySelector("p").textContent,
-            report: result.innerText,
+            report: result.innerText.replace(/^交付正文\\s*/, ""),
             sources: [...result.querySelectorAll("a")].map(a => a.href),
             headings: [...(body?.querySelectorAll("h2") || [])].map(h => h.textContent),
             table: body?.querySelector("table")?.textContent,
@@ -313,6 +412,16 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
     root: "web", configFile: false, logLevel: "error", cacheDir: join(dir, "cache"),
     plugins: [vue(), { name: "delivery-fixture", configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
+        if (req.url === "/api/blobs/blob-chart") {
+          res.setHeader("Content-Type", "image/png");
+          return res.end(png);
+        }
+        if (req.url === "/fixture-report.json") {
+          reads++;
+          await new Promise(resolve => setTimeout(resolve, 120));
+          res.setHeader("Content-Type", "application/json");
+          return res.end(JSON.stringify(chart.detail));
+        }
         if (req.url !== "/delivery-fixture.html") return next();
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.end(await server.transformIndexHtml(req.url, html));
@@ -331,6 +440,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   const encoded = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] || "{}";
   const output = JSON.parse(encoded.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
   assert.equal(output.error, undefined, output.error);
+  assert.equal(reads, process.env.VEGA_DELIVERY_SCREENSHOT ? 4 : 2);
   assert.match(output.receipt || "", /部分交付/);
   assert.match(output.draft || "", /复核未完成的报告草稿[\s\S]*原始报告草稿内容/);
   assert.deepEqual(output.reply, ["answer", "重试复核"]);
@@ -339,6 +449,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   for (const [i, rendered] of otherAnswers.entries()) {
     const sample = deliveryCases[i];
     assert(rendered.chat.startsWith(sample.first), rendered.chat);
+    assert.equal(rendered.chat.match(/部分交付|已完成|已交付/g)?.length, 1, rendered.chat);
     assert(rendered.report.startsWith(sample.first), rendered.report);
     assert.equal(rendered.report.split(sample.first).length, 2, rendered.report);
     assert.equal(rendered.table, undefined);

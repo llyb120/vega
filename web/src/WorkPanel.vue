@@ -23,7 +23,7 @@ import {
 import { buildScheduleAwareGroups } from "./schedule-runs";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
-import { defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
+import { assistChoicePayload, defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
 const PANEL_ENDED_LIMIT = 20;
 const props = defineProps({ continuous: Boolean,
   attention: { type: Array, default: () => [] },
@@ -92,6 +92,8 @@ const selected = computed(() => {
   if (local) {
     const detail = fetchedSelected.value;
     if (detail?.id !== local.id) return local;
+    if (local.reportOmitted && detail.status === local.status)
+      return { ...detail, ...local, reportOmitted: false };
     return { ...local, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
   }
   return fetchedSelected.value?.id === selectedId.value ? fetchedSelected.value : null;
@@ -322,7 +324,7 @@ function onGlobalKeydown(event) {
   }
 }
 watch(selected, (task) => { if (selectedId.value && !task && !loadingSelected.value) exitDetail(); });
-// Chat task lists omit step bodies. Hydrate just the selected task, keeping live status from the list.
+// Chat lists omit full reports and step bodies. Hydrate just the selected task, keeping live status from the list.
 watch(() => {
   const row = fullAllTasks.value.find(t => t.id === selectedId.value);
   return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status, row.artifactVersion].join(":") : "";
@@ -438,7 +440,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               <button v-if="group.task.waitingAssist?.settingsRoute && !readonly" type="button" class="sm" :disabled="!!busy" @click="emit('open-settings', group.task.waitingAssist.settingsRoute)"><Icon name="settings" :size="13" />{{ group.task.waitingAssist.settingsLabel || defaultSettingsLabel(group.task.waitingAssist.settingsRoute) }}</button>
             </div>
             <div v-if="!readonly && group.task.status === 'waiting' && quickOptions(group.task).length" class="assist-panel-choices">
-              <button v-for="(opt, idx) in quickOptions(group.task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', opt.value || opt.label)">{{ opt.label }}</button>
+              <button v-for="(opt, idx) in quickOptions(group.task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', { text: opt.label, assistChoice: assistChoicePayload(group.task, { selectedOptions: [idx] }) })">{{ opt.label }}</button>
             </div>
             <div v-else-if="!readonly && group.task.status === 'waiting' && defaultQuickActions(group.task.waitingAssist).length" class="assist-panel-choices">
               <button v-for="(actItem, idx) in defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>

@@ -1883,6 +1883,11 @@ function handleEvent(event) {
     }
     return;
   }
+  if (event.type === "flow_changed") {
+    if (event.session === inspectedSession.value) employeeSessionVersion.value++;
+    if (view.value === "debug") debugRevision.value++;
+    return;
+  }
   if (event.taskId) {
     if (
       ["started", "message_end", "compacted", "error", "done", "user", "steer"].includes(
@@ -2117,7 +2122,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
     }
     prepareEmployee(id);
     const params = [];
-    if (!includeOutputs) params.push("stepSummaries=1");
+    if (!includeOutputs) params.push("stepSummaries=1", "chatSummaries=1");
     if (includeAllTasks) params.push("includeAllTasks=1");
     else if (finishedLimit > 50) params.push("finishedLimit=" + finishedLimit);
     let data;
@@ -2330,7 +2335,7 @@ async function employeeTaskAction(task, action, text) {
     id: task.id,
     action: action === "reject" ? "approve" : action,
     ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
-    ...(action === "annotate" ? { review: text } : text ? { text } : {}),
+    ...(action === "answer" && text?.assistChoice ? { text: text.text, assistChoice: text.assistChoice } : action === "annotate" ? { review: text } : text ? { text } : {}),
     ...(action === "redispatch" ? { confirmed: true } : {}),
     ...(action === "seal" ? { manual: true } : {}),
   };

@@ -1,0 +1,77 @@
+name: Check Vega server
+
+on:
+  pull_request:
+    paths:
+      - 'server/**'
+      - 'tests/**'
+      - 'shared/**'
+      - 'web/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - '.github/workflows/check-server-pr.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Typecheck and server task regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-fund --no-audit
+      - name: Typecheck
+        run: npm run check
+      - name: Task engine, coding advisers, and delivery regressions
+        run: >-
+          node --import tsx --test --test-timeout=30000
+          tests/external-mcp.test.ts
+          tests/nova-schedulers.test.ts
+          tests/coding-design.test.ts
+          tests/scoped-design-receipts.test.ts
+          tests/scoped-design-worker.test.ts
+          tests/flow-calls.test.ts
+          tests/employee-session-ui.test.ts
+          tests/coding-adviser-gate.test.ts
+          tests/employee-scenes.test.ts
+          tests/engine-phase-recovery.test.ts
+          tests/async-coordinator.test.ts
+          tests/delivery-review.test.ts
+          tests/interim-delivery.test.ts
+          tests/chat-delivery-events.test.ts
+          tests/employee-deliverable.test.ts
+          tests/schedule-template-runs.test.ts
+          tests/employee-follow-up.test.ts
+          tests/group-task-repair.test.ts
+          tests/chat-reply.test.ts
+          tests/public-tools.test.ts
+          tests/employee-stop.test.ts
+          tests/message-archive.test.ts
+          tests/group-task-access.test.ts
+          tests/task-assist.test.ts
+          tests/task-plan-guard.test.ts
+          tests/delivery-checkpoint.test.ts
+      - name: Browser regressions for task choices, execution toolbar, and receipts
+        env:
+          VEGA_TEST_CHROME: '1'
+        run: |
+          export VEGA_CHROME_PATH="$(command -v google-chrome)"
+          "$VEGA_CHROME_PATH" --version
+          node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
+            tests/task-assist-choice-browser.test.ts \
+            tests/employee-session-toolbar-browser.test.ts \
+            tests/interim-delivery-browser.test.ts
