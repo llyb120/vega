@@ -188,6 +188,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ),
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
+      workKind: str("按本次交付目标填写（与 profile 模型无关）：开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研或撰写报告用 general。", { enum: ["coding", "general"] }),
     };
     out.push(tool("employee_task_create",
       "给当前热心市民派独立任务。instructions 写目标、授权边界和交付效果，不要照抄历史任务或旧记录里的工具名、动作名；平台已内置报告导出、文件下载与静态预览，不要把自起本地端口服务写成交付要求。追问已有结果先 employee_task_inspect，不另派单。已完成或封存任务不 resume；后续执行传 parentTaskId 和 relation 建链。dedupeKey 标识业务，派单前不必先查重。用户指定的重复周期由定时模板管理，不手动重复建单" +
@@ -473,7 +474,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         if (typeof a.dedupeKey !== "string" || !a.dedupeKey.trim())
           throw new ArgumentError("周期定时执行中派发独立任务必须提供业务唯一 dedupeKey");
       }
-      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile }));
+      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
     case "employee_task_manage": {
       const r = a.request, id = a.taskId;
       switch (r.command) {

@@ -12,6 +12,8 @@ import { assert, id, type Obj } from "./util";
 import { quoteOf, type ChatAuthor, type ChatQuote, type ChatTaskRef } from "../../shared/chat-quote";
 import type { RequestUsage, UsageCounts, UsageScope } from "./request-usage";
 
+export const CODING_ADVISER_GATE_KIND = "coding-adviser-gate-v1";
+
 type UsageRow = UsageScope & UsageCounts & {
   at?: number;
   model?: string;
@@ -221,6 +223,8 @@ export type Message = {
   toolScene?: string;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
+  codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string};
+  codingGate?: true; // host refusal: proposed batch was not executed
   coverageRecorded?: boolean;
   consultation?: import("./task-advisors").Consultation;
   phaseWork?: import("./async-coordinator").Work;
@@ -301,6 +305,8 @@ export type Session = {
   checkpointSeq?: number;
   /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
   asyncCoordinator?: boolean;
+  /** Frozen at normal task-session creation; pre-upgrade in-flight sessions keep their original contract. */
+  codingAdvisersV1?: true;
   /** Keep the advertised command window stable across restarts, including pre-upgrade sessions. */
   frozenBashYieldSecs?: number;
   advisorRolesFrozen?: import("./task-advisors").AdvisorRole[];
@@ -1266,7 +1272,8 @@ export class Store {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
-      if (s.asyncCoordinator && !s.phaseRole) await this.remove("task-advisors", s.id);
+      if ((s.asyncCoordinator || s.codingAdvisersV1) && !s.phaseRole) await this.remove("task-advisors", s.id);
+      if (s.codingAdvisersV1 && !s.phaseRole) await this.remove(CODING_ADVISER_GATE_KIND, s.id);
       if (s.asyncCoordinator && !s.phaseRole) await this.remove(REVIEW_MEMORY_KIND, s.id);
       if (s.asyncCoordinator && !s.phaseRole) await this.remove(REVIEW_LEDGER_KIND, s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
@@ -1286,7 +1293,8 @@ export class Store {
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
-      if (existing.asyncCoordinator && !existing.phaseRole) await this.remove("task-advisors", key);
+      if ((existing.asyncCoordinator || existing.codingAdvisersV1) && !existing.phaseRole) await this.remove("task-advisors", key);
+      if (existing.codingAdvisersV1 && !existing.phaseRole) await this.remove(CODING_ADVISER_GATE_KIND, key);
       if (existing.asyncCoordinator && !existing.phaseRole) await this.remove(REVIEW_MEMORY_KIND, key);
       if (existing.asyncCoordinator && !existing.phaseRole) await this.remove(REVIEW_LEDGER_KIND, key);
       await this.deleteDynamicPrompts(key);
@@ -1822,7 +1830,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
+      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];

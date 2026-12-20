@@ -1,3 +1,4 @@
+import { KIND_TOOLS, WORK_KIND } from "./coding-adviser-gate";
 import {
   readFile,
   open,
@@ -425,6 +426,8 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  codingAdvice?: Message["codingAdvice"];
+  codingGate?: true;
   diagnostics?: Message["diagnostics"];
   coverageRecorded?: boolean;
   consultation?: import("./task-advisors").Consultation;
@@ -1284,7 +1287,7 @@ export class Tools {
       if (this.session.asyncCoordinator) {
         const scenes = Object.entries(SCENES).filter(([, name]) => this.session.phaseToolsFrozen!.includes(name)).map(([scene]) => scene);
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
-        const roles = this.session.advisorRolesFrozen;
+        const roles = this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
         if (roles?.length) defs.push(schema("consult", "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
           role: { type: "string", enum: roles }, question: { type: "string", maxLength: 8000 }, continueWork: more,
         }, ["role", "question"]));
@@ -1439,6 +1442,8 @@ export class Tools {
     for (const def of defs) {
       def.parameters = structuredClone(def.parameters);
       def.parameters.properties ??= {};
+      if (this.session.codingAdvisersV1 && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
+        def.parameters.properties._workKind = WORK_KIND;
       if (!OMIT_AFTER_TOOLS.has(def.name)) {
         def.parameters.properties._after = {
           type: "array",
