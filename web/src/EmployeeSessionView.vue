@@ -1,4 +1,5 @@
 <script setup vapor>
+import { flowCallStages } from "./stage-flow.js";
 import { liveRead } from "./live-read.js";
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ConversationTimeline from "./ConversationTimeline.vue";
@@ -386,7 +387,7 @@ const stages = computed(() => {
       current: true,
     });
   }
-  return items;
+  return items.concat(flowCallStages(rec.flow));
 });
 watch(
   () => [props.sessionId, props.revision],
@@ -541,6 +542,7 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
     <StageFlowTree
       v-if="stages.length > 1"
       :stages="stages"
+      :truncated-calls="!!record?.flow?.truncated"
       :open="flowOpen"
       :selected-run-id="selectedRunId"
       @open="onOpenStage"

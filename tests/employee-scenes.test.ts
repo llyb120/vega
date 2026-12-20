@@ -33,13 +33,17 @@ async function fixture() {
     const current = employee.task(await employee.state(), job.id);
     employee.busy.set(job.id, { computer: current.side === "computer", session: "" });
     const provider = engine.providers.chat;
+    // These legacy coordination fixtures assert phase routing against the frozen V1
+    // adviser protocol. Native V2 source conformance is covered in coding-adviser-gate.
+    const newSession = store.newSession;
+    if (!realAdvisorFixture) store.newSession = (input = {}) => newSession.call(store, { ...input, codingDesignV2: undefined });
     if (!realAdvisorFixture) engine.providers.chat = (...args) => {
       const role = args[10];
       if (role === "planner") return Promise.resolve({role:"assistant", text:"Plan the requested implementation and check its result."});
       if (role === "verifier") return Promise.resolve({role:"assistant", text:'{"ready":true,"note":"Compared the fixture work and evidence."}'});
       return provider.apply(engine.providers, args);
     };
-    try { await employee.run(current); } finally { engine.providers.chat = provider; }
+    try { await employee.run(current); } finally { engine.providers.chat = provider; store.newSession = newSession; }
     return employee.task(await employee.state(), job.id);
   };
   return { store, engine, employee, add, segment };

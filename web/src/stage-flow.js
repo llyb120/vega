@@ -36,10 +36,32 @@ const H_ROW_GAP = 12;
 
 const ROLE_SEARCH_LABELS = {
   main: "主控",
+  planner: "规划器", verifier: "验证器", precheck: "预审", audit: "交付审计",
   browser_agent: "浏览器",
   code_agent: "编码",
   ui_polish_agent: "UI 精调",
 };
+
+const CALL_STATE = { running: "调用中", returned: "已返回", failed: "调用失败", stopped: "已中断",
+  no_result: "无结束记录", planned: "方案已返回", reviewed: "验证已返回", gaps: "发现缺口" };
+
+// These nodes are observations, not child sessions. Labels are chosen locally from fixed codes.
+export function flowCallStages(flow) {
+  return (flow?.calls || []).flatMap(c => {
+    if (!["planner","verifier","precheck","audit"].includes(c?.role) || !Object.hasOwn(CALL_STATE,c.status)) return [];
+    const label = ROLE_SEARCH_LABELS[c.role], state = CALL_STATE[c.status], started = formatStageTime(c.at);
+    const ms = c.endedAt - c.at;
+    const elapsed = ms >= 0 ? (ms < 1000 ? ms + " 毫秒" : (ms / 1000).toFixed(1) + " 秒") : "";
+    const details = [c.receipt ? "回执 " + started + "（无开始时间）" : "开始 " + started,
+      c.endedAt && "结束 " + formatStageTime(c.endedAt), elapsed, c.section && "第 " + c.section + " 段",
+      c.retry && "重试", state].filter(Boolean).join(" · ");
+    return [{ id: "flow:" + c.id, kind: c.role, title: label, fullTitle: label, flowCall: true, callStatus: c.status,
+      taskSummary: [c.retry && "重试", state, elapsed].filter(Boolean).join(" · "),
+      resultSummary: details, updated: c.at, status: c.status === "running" ? "running" : "idle",
+      // Cursor position only; do not fabricate a parallel dispatch wave or a child session.
+      flowOrder: c.anchor + (c.receipt ? 0 : 0.5), phaseSeq: null }];
+  });
+}
 
 function isRunning(stage) {
   return stage?.status === "running" || stage?.status === "working" || stage?.running === true;
@@ -78,8 +100,8 @@ export function stageSummaryText(stage, rootTitle = "") {
 }
 
 function orderCompare(a, b) {
-  const aSeq = Number.isFinite(a.phaseSeq) ? a.phaseSeq : null;
-  const bSeq = Number.isFinite(b.phaseSeq) ? b.phaseSeq : null;
+  const aSeq = a.flowOrder ?? (Number.isFinite(a.phaseSeq) ? a.phaseSeq : null);
+  const bSeq = b.flowOrder ?? (Number.isFinite(b.phaseSeq) ? b.phaseSeq : null);
   if (aSeq !== null && bSeq !== null && aSeq !== bSeq) return aSeq - bSeq;
   const aTime = Number(a.updated || 0);
   const bTime = Number(b.updated || 0);
@@ -338,6 +360,7 @@ function collectKinds(item, tally) {
   if (item.kind === "browser_agent") tally.browser_agent++;
   else if (item.kind === "code_agent") tally.code_agent++;
   else if (item.kind === "ui_polish_agent") tally.ui_polish_agent++;
+  else if (item.flowCall) tally[item.kind] = (tally[item.kind] || 0) + 1;
 }
 
 /**

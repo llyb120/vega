@@ -1,3 +1,4 @@
+import { readFlowCalls } from "../../core/flow-calls";
 import { conversationArtifacts } from "../../core/conversation-artifacts";
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
@@ -421,7 +422,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   const needFolds = fullExport || (!isBeforePage && !isWorkSession);
   const parentId = session.phaseParent || (session.phaseRole ? session.stageSource : undefined);
   const rootId = parentId || key;
-  const [history, parent, siblings, brief, foldRows, context] = await Promise.all([
+  const [history, parent, siblings, brief, foldRows, context, flow] = await Promise.all([
     chatHistory(store, key, query),
     !isBeforePage && parentId && parentId !== key ? store.session(parentId).catch(() => undefined) : Promise.resolve(undefined),
     !isBeforePage ? store.sessionsByStageSource(rootId) : Promise.resolve([]),
@@ -430,6 +431,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     needContext
       ? Context.open(store, key, undefined, session.scene).then((ctx) => ctx.status())
       : Promise.resolve(undefined),
+    !isBeforePage && (session.taskId || session.phaseRole) ? readFlowCalls(store, rootId) : undefined,
   ]);
   const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));
   const agentSessions = siblings.filter((item) => item.phaseRole).map((item) => {
@@ -478,6 +480,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     session: isAdmin ? outSession : redactSessionForViewer(outSession, false, viewer.id),
     parentSession: parent ? { id: parent.id, title: parent.title || "主会话", status: engine.active.has(parent.id) ? "running" : "idle", executionTarget: parent.localAgent ? "client" : "cloud", ...(parent.clientName ? { clientName: parent.clientName } : {}) } : undefined,
     agentSessions,
+    ...(flow?.calls.length && { flow }),
     ...(phaseTranscripts ? { phaseTranscripts } : {}),
     canWrite,
     ...history,

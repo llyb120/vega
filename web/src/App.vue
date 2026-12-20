@@ -1883,6 +1883,11 @@ function handleEvent(event) {
     }
     return;
   }
+  if (event.type === "flow_changed") {
+    if (event.session === inspectedSession.value) employeeSessionVersion.value++;
+    if (view.value === "debug") debugRevision.value++;
+    return;
+  }
   if (event.taskId) {
     if (
       ["started", "message_end", "compacted", "error", "done", "user", "steer"].includes(

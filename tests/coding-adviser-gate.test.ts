@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,6 +10,7 @@ import { Engine } from "../server/core/engine";
 import { Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { CodingAdviserGate } from "../server/core/coding-adviser-gate";
+import { readFlowCalls } from "../server/core/flow-calls";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
 import type { Call } from "../server/core/store";
@@ -95,30 +96,51 @@ test("explicit verifier gaps do not grant completion or spend on an identical re
   assert.deepEqual(roles,["planner","verifier"]);
 },role=>role === "planner" ? "先改后测" : '{"ready":false,"note":"缺当前提交的测试回执"}'));
 
-async function run(kind:"coding"|"general", missing=false, legacy=false, untagged=false) {
+const designAnswer=JSON.stringify({approach:"复用工作区已有 API，不维护第二套路由。",criteria:[{decision:"实现 result() 时调用现有 existingApi()，不另走平行实现。",acceptance:"实现结构展示调用 existingApi，结果为 7。"}]});
+const finding=(status:string,ref:string, note:string)=>JSON.stringify({findings:[{id:"D1",status,note,refs:[ref]}]});
+const unpack=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
+const sample=(wrong:boolean)=>"function existingApi(){return 7}\n"+"function parallelApi(){return 7}\n"+"export function result(){return "+(wrong?"parallelApi()":"existingApi()")+"}\n";
+async function run(kind:"coding"|"general", missing=false, legacy=false, untagged=false, deviation=false) {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")), new Chrome(store,new ChromeBridge(),""));
   engine.employee.closed=true;
   try {
-    const roles = missing ? {} : { planner:["p/test"], verifier:["p/test"] };
+    const roles = missing ? {} : { planner:["p/test"], verifier:["p/review"] };
     await store.put("config",{model:"p/test",scenes:{lightweight:["p/test"],coding:["p/test"],...roles},
-      provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{test:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
+      provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:Object.fromEntries(["test","review"].map(k=>[k,{modalities:{input:["text"]},limit:{context:128000,output:8192}}]))}}});
     const emp=await engine.employee.for((await engine.employee.create({name:"例",cwd:dir}, "owner")).id);
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
     if (!legacy) await emp.control({action:"settings",useNewScheduler:true}, undefined,true,undefined,{source:"ui_control",actorId:"owner"});
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"完成样例交付", ...(untagged ? {} : {workKind:kind})});
     const file=join(dir,kind==="coding"?"fixture.js":"result.txt"), steps:string[]=[];
+    if(deviation) await writeFile(join(dir,"verify.test.mjs"),"import {test} from 'node:test'; import assert from 'node:assert/strict'; import {result} from './fixture.js'; test('public behavior',()=>assert.equal(result(),7));");
     let n=0;
     engine.providers.chat=async (model,_sys,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-      if(scene === "planner"){ steps.push("plan"); await assert.rejects(readFile(file)); return {role:"assistant",text:"写入样例，再回读。" }; }
-      if(scene === "verifier"){ steps.push("verify"); assert.equal(await readFile(file,"utf8"),"fixture\n"); assert.match(rows.at(-1)!.text!,/main#\d+/); return {role:"assistant",text:'{"ready":true,"note":"已对照回读结果。"}'}; }
+      if(scene === "planner"){ steps.push("plan"); await assert.rejects(readFile(file)); return {role:"assistant",text:designAnswer}; }
+      if(scene === "verifier"){
+        steps.push("verify"); const q=JSON.parse(rows.at(-1)!.text!).question, packet=unpack(q);
+        assert.equal(model.id,"review"); assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
+        const proof=packet.receipts.findLast((r:any)=>r.kind==="implementation");
+        assert.ok(proof,JSON.stringify(packet)); assert.match(proof.ref,/^main#\d+$/);
+        const wrong=proof.detail.includes("return parallelApi()");
+        assert(wrong || proof.detail.includes("return existingApi()"),proof.detail);
+        if(deviation) {
+          assert.equal(wrong,steps.filter(x=>x==="verify").length===1);
+          assert(packet.receipts.some((r:any)=>r.kind==="verification" && r.subject.includes("node --test") && r.detail==="exit=0"));
+        }
+        return {role:"assistant",text:finding(wrong?"deviation":"aligned",proof.ref,wrong?"新增平行实现，未复用现有 API。":"实际实现复用既有 API。")};
+      }
       if(scene === "delivery-review"){ steps.push("audit"); const info=JSON.parse(rows.at(-1)!.text!); return {role:"assistant",text:JSON.stringify({passed:true,basis:"receipts",refs:info.receipts.map((r:any)=>r.ref),missing:[]})}; }
-      assert(++n<12,JSON.stringify(rows.slice(-3)),);
-
-      const written=rows.some(r=>r.role==="tool" && r.name==="write" && !r.error);
-      const read=rows.some(r=>r.role==="tool" && r.name==="read" && !r.error);
-      const c = !written ? call("write",{path:file,content:"fixture\n"}) : !read ? call("read",{path:file}) : proposal();
+      assert(++n<18,JSON.stringify(rows.slice(-3)));
+      const writes=rows.filter(r=>r.role==="tool" && r.name==="write" && !r.error);
+      const checked=rows.filter(r=>r.role==="tool" && r.name==="bash" && !r.error);
+      const reads=rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error);
+      const gap=rows.some(r=>r.role==="tool" && r.codingAdvice?.status==="gaps");
+      if(kind==="coding"&&!untagged && !writes.length) assert(rows.some(r=>r.text?.includes("existingApi")), "worker needs current design");
+      const c = !writes.length || deviation && gap && writes.length===1 ? call("write",{path:file,content:kind==="coding"?sample(deviation&&!gap):"fixture\n"})
+        : deviation && checked.length<writes.length ? call("bash",{command:"node --test verify.test.mjs"})
+        : reads.length<writes.length ? call("read",{path:file}) : proposal();
       return {role:"assistant",model:model.selection,calls:[{...c,id:c.name+n}]};
     };
     await emp.update(s=>{emp.task(s,id).status="running";});emp.busy.set(id,{session:"",computer:false});
@@ -126,10 +148,17 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
     const t=await emp.findTask(id);
     const log=await store.messages(t!.workSession);
     if(missing){assert.equal(t?.status,"waiting",JSON.stringify(t));await assert.rejects(readFile(file));assert.match(t!.waiting,/规划器/);}
-    else { assert.equal(t?.status,"done",JSON.stringify(log.slice(-4))); assert.equal(await readFile(file,"utf8"),"fixture\n"); }
-    assert.deepEqual(steps,missing?[]:[...(kind === "coding"?["plan","verify"]:[]),...(!legacy?["audit"]:[])]);
+    else { assert.equal(t?.status,"done",JSON.stringify(log.slice(-4))); assert.equal(await readFile(file,"utf8"),kind==="coding"?sample(false):"fixture\n");
+      if(deviation){ assert.equal(log.filter(x=>x.name==="bash" && !x.error).length,2); const trail=log.flatMap(x=>x.codingAdvice?.findings||[]); assert.deepEqual(trail.map(f=>f.status),["deviation","aligned"]); } }
+    const graph = await readFlowCalls(store, t!.workSession);
+    assert.deepEqual(graph.calls.map(c=>c.role), steps.map(s=>s === "plan" ? "planner" : s === "verify" ? "verifier" : "audit"),
+      "graph reflects calls across real worker, adviser and audit boundaries without counting audit twice");
+    assert.ok(graph.calls.every(c=>c.endedAt && c.status === "returned" && !c.receipt));
+    assert.deepEqual(steps,missing?[]:[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),...(!legacy?["audit"]:[])]);
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 }
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
 test("worker entry: missing mandatory advisor parks before write; legacy coding still cannot bypass", async()=>{ await run("coding",true);await run("coding",false,true); });
 test("new legacy task without kind metadata still plans before the first source write", async()=>{ await run("coding",false,true,true); });
+
+test("same file, same green behavior: verifier flags parallel route, worker fixes design rather than changing delivery prose",()=>run("coding",false,false,false,true));
