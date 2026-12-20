@@ -134,6 +134,7 @@ import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } fr
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
 import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
+import { observeGit, shellLocation } from "./coding-receipt-scope";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import { resolveAnnotationRegion } from "./artifact-annotations";
@@ -426,6 +427,7 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
   codingGate?: true;
   adviserStop?: "configuration" | "technical"; // Only the host adviser gate sets this.
@@ -2308,7 +2310,7 @@ export class Tools {
         ? undefined
         : await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud);
       const serverEnv = gitIdentityEnv ? { ...(serverBaseEnv || {}), ...gitIdentityEnv } : serverBaseEnv;
-      const outcome = endpoint.agent
+      const outcome: Outcome = endpoint.agent
         ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, localArgs, this.signal, this.session.id, this.emit, waitOpt)
         : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, serverEnv, this.session.id, waitOpt?.yieldMsOverride, waitOpt?.onShrink);
       if (outcome.value?.running) {
@@ -2339,6 +2341,14 @@ export class Tools {
             }
           } catch {}
         }
+      }
+      if (this.session.codingDesignV2 && !this.session.readOnly) {
+        const {scope}=shellLocation(a.command,endpoint);
+        // Never probe an unfinished process, and do not trigger extra commands
+        // for ordinary reads/tests. A probe failure must not replay the work.
+        const git=!outcome.error && !outcome.value?.running
+          ? await observeGit(endpoint,a.command,this.makeReadOnlyGitRunner(endpoint)) : undefined;
+        outcome.shellEvidence={scope,...(git && {git})};
       }
       return outcome;
     }

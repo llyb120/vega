@@ -168,8 +168,8 @@ export class CodingAdviserGate {
       const summary=final.arguments.summary;
       if (summary!==undefined && (typeof summary!=="string" || !summary.trim() || [...summary].length>400))
         return blocked("coding_summary_invalid", "summary 须为 1–400 字。先修正交付格式，不必重新运行测试。");
-      const observationKey=digest([scope,rows.filter(r=>r.phaseWork || r.backgroundJobs?.length ||
-        r.role==="tool" && ["read","write","edit","bash","bash_poll","mcp","code_agent","ui_polish_agent","delegate"].includes(r.name||"")).map(r=>r.seq)]);
+      const observationKey=digest([scope,this.root.ownerId,this.root.cwd,this.root.localAgent,this.root.clientId,rows.filter(r=>r.phaseWork || r.backgroundJobs?.length ||
+        r.role==="tool" && ["read","write","edit","bash","bash_poll","mcp","code_agent","ui_polish_agent","delegate"].includes(r.name||"")).map(r=>[r.seq,r.commandReceipt,r.backgroundJobs])]);
       if (this.observed?.key!==observationKey) this.observed={key:observationKey,evidence:await designEvidence(this.store,this.root,rows,this.redact)};
       const evidence=this.observed.evidence;
       let review: DesignReview, called: boolean;
@@ -191,7 +191,7 @@ export class CodingAdviserGate {
       const gaps=review.findings.filter(f=>f.status!=="aligned");
       const labels={aligned:"对齐",deviation:"偏离",unverified:"未验证"};
       const disclosed=gaps.every(f=>Array.isArray(final.arguments.caveats) && final.arguments.caveats.includes(f.note));
-      const ready=!gaps.length || disclosed && evidence.proofs.length > 0;
+      const ready=!gaps.length || disclosed && evidence.proofs.some(p=>p.kind==="implementation" || p.kind==="verification");
       const note=review.findings.map(f=>f.id+" "+labels[f.status]+"："+f.note).join("\n");
       return { ...blocked(ready?"coding_review_ready":"coding_verifier_gaps",ready?
         (gaps.length?"已明确披露的部分交付，仍须通过独立审计。":"实现与方案对齐，仍须通过独立审计。")+"\n"+note:

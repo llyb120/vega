@@ -5551,7 +5551,7 @@ export class Engine {
       name: call.name,
       ...(o.phaseWork ? { phaseWork: redact.value(o.phaseWork) } : {}),
       ...((session?.codingDesignV2 || session?.phaseRole) && !o.codingGate && (call.name==="bash" || call.name==="bash_poll") && {
-        commandReceipt: { ...(Number.isSafeInteger(value?.jobId) && {job:value.jobId, identity:SERVER_BOOT_ID+":"+value.jobId}),
+        commandReceipt: { ...o.shellEvidence, ...(Number.isSafeInteger(value?.jobId) && {job:value.jobId, identity:SERVER_BOOT_ID+":"+value.jobId}),
           ...(value?.running===true && {running:true as const}), ...(!value?.killed && Number.isInteger(value?.exitCode) && {exit:value.exitCode}) }
       }),
       ...(o.codingGate && { codingGate: true }),

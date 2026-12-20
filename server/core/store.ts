@@ -242,7 +242,7 @@ export type Message = {
   /** Host-owned job outcomes, never parsed from command stdout. */
   backgroundJobs?: import("./background-result").JobOutcome[];
   /** Structured process metadata from the tool's return value (stdout cannot forge it). */
-  commandReceipt?: { job?: number; identity?: string; running?: true; exit?: number };
+  commandReceipt?: { scope?: import("./coding-receipt-scope").ShellScope; git?: import("./coding-receipt-scope").GitObject; job?: number; identity?: string; running?: true; exit?: number };
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
   signature?: string;

@@ -40,6 +40,8 @@ jobs:
         run: >-
           node --import tsx --test --test-timeout=30000
           tests/coding-design.test.ts
+          tests/scoped-design-receipts.test.ts
+          tests/scoped-design-worker.test.ts
           tests/flow-calls.test.ts
           tests/employee-session-ui.test.ts
           tests/coding-adviser-gate.test.ts
