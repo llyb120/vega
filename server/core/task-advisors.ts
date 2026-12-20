@@ -21,7 +21,7 @@ const DESIGN_SYSTEM = advisorSystem("planner 给实现方案、设计约束和�
 type Backend = {
   config(): Promise<Config>;
   resolve(config: Config, id: string): Promise<Model>;
-  chat(model: Model, system: string, messages: Message[], key: string, role: AdvisorRole, signal: AbortSignal): Promise<string>;
+  chat(model: Model, system: string, messages: Message[], key: string, role: AdvisorRole, signal: AbortSignal, retry?: boolean): Promise<string>;
 };
 type Thread = { key: string; turns: Message[] };
 export const ADVISOR_HISTORY = "task-advisors";
@@ -36,7 +36,7 @@ export class TaskAdvisors {
     const cfg = await this.backend.config();
     const candidates = sceneModels(cfg, role);
     assert(candidates.length, "此顾问尚未配置");
-    let failure: unknown;
+    let failure: unknown, sent = 0;
     for (const selection of candidates) {
       signal.throwIfAborted();
       try {
@@ -70,7 +70,7 @@ export class TaskAdvisors {
           await pool.acquire(signal);
           let answer: string;
           try {
-            answer = this.redact.text((await this.backend.chat(model, this.root.codingDesignV2 ? DESIGN_SYSTEM : SYSTEM, history, key, role, signal)).trim());
+            answer = this.redact.text((await this.backend.chat(model, this.root.codingDesignV2 ? DESIGN_SYSTEM : SYSTEM, history, key, role, signal, sent++ > 0)).trim());
           } finally { pool.release(); }
           signal.throwIfAborted();
           assert(answer, "顾问返回空内容");

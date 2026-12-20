@@ -10,6 +10,7 @@ import { Engine } from "../server/core/engine";
 import { Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { CodingAdviserGate } from "../server/core/coding-adviser-gate";
+import { readFlowCalls } from "../server/core/flow-calls";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
 import type { Call } from "../server/core/store";
@@ -149,6 +150,10 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
     if(missing){assert.equal(t?.status,"waiting",JSON.stringify(t));await assert.rejects(readFile(file));assert.match(t!.waiting,/规划器/);}
     else { assert.equal(t?.status,"done",JSON.stringify(log.slice(-4))); assert.equal(await readFile(file,"utf8"),kind==="coding"?sample(false):"fixture\n");
       if(deviation){ assert.equal(log.filter(x=>x.name==="bash" && !x.error).length,2); const trail=log.flatMap(x=>x.codingAdvice?.findings||[]); assert.deepEqual(trail.map(f=>f.status),["deviation","aligned"]); } }
+    const graph = await readFlowCalls(store, t!.workSession);
+    assert.deepEqual(graph.calls.map(c=>c.role), steps.map(s=>s === "plan" ? "planner" : s === "verify" ? "verifier" : "audit"),
+      "graph reflects calls across real worker, adviser and audit boundaries without counting audit twice");
+    assert.ok(graph.calls.every(c=>c.endedAt && c.status === "returned" && !c.receipt));
     assert.deepEqual(steps,missing?[]:[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),...(!legacy?["audit"]:[])]);
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 }

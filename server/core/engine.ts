@@ -1,3 +1,4 @@
+import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
 import { browserObservations, DeliveryReview, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
@@ -2718,9 +2719,10 @@ export class Engine {
         advisors = new TaskAdvisors(this.store, session, {
           config: () => this.config(session!),
           resolve: (cfg, selection) => this.catalog.resolve(cfg, selection),
-          chat: async (model, system, history, thread, role, signal) => {
-            const reply = await this.providers.chat(model, system, history, [], signal, undefined,
-              thread, thread, false, usageScope(session!), role);
+          chat: async (model, system, history, thread, role, signal, retry) => {
+            const reply = await tracedFlowCall(this.store, key, role, signal, !!retry, () => emit("flow_changed"),
+              () => this.providers.chat(model, system, history, [], signal, undefined,
+                thread, thread, false, usageScope(session!), role));
             return reply.text || "";
           },
         }, redact);
@@ -2762,6 +2764,7 @@ export class Engine {
           const pool = auditors.length ? auditors : sceneModels(latest, "lightweight");
           // A stalled first endpoint can consume the entire deadline. Give the
           // configured backup the next window without changing the audit scene.
+          let sent = 0;
           for (const selection of retry && pool.length > 1 ? pool.slice(1) : pool) {
             signal.throwIfAborted();
             progress.select(selection, selection === pool[0] && pool.length > 1);
@@ -2775,13 +2778,14 @@ export class Engine {
               const thinkingOff = effort === "none" || effort === "off" || options?.thinking?.type === "disabled";
               const judge = progress.reducedThinking && pool.length === 1 && !thinkingOff
                 ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : primary;
-              const reply = await this.providers.chat(
+              const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
+                sent++ > 0 || retry, () => emit("flow_changed"), () => this.providers.chat(
                 // Reasoning shares the completion allowance. bodyFor already clamps
                 // the configured model limit to the remaining context.
                 judge,
                 precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
                 (precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), precheck ? "delivery-precheck" : "delivery-review",
-              );
+              ));
               if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
               if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
                 { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
