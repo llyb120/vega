@@ -413,12 +413,13 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
 });
 
 test("group phase delivery stays scoped: viewers/members cannot accept, requester sees no private refs and must choose the exact revision", async () => {
-  const { engine, employee, group, shared, close } = await fixture();
+  const { store, engine, employee, group, shared, close } = await fixture();
   try {
     let version = "";
+    const work = await store.newSession({employeeId:employee.employeeId,taskId:shared.id,asyncCoordinator:true});
     await employee.update(state => {
       const t = employee.task(state,shared.id);
-      t.status = "running";
+      t.status = "running"; t.workSession = work.id;
       t.interimDelivery = makeInterim(t,{facts:[{text:"一项样本已确认",refs:["main#123"]}],limits:["另一项尚未核实"]},Date.now());
       version = t.interimDelivery.version;
     });
@@ -429,7 +430,23 @@ test("group phase delivery stays scoped: viewers/members cannot accept, requeste
     const accept = (user: typeof owner, text: string) => engine.groups.controlTask(user,group.id,employee.employeeId,shared.id,{action:"accept_interim",text});
     for (const user of [member,viewer]) await assert.rejects(accept(user,version),{statusCode:403});
     await assert.rejects(accept(requester,"stale"),/过期/);
+    // A previously stored offer on an old, foreign or phase session is historical
+    // only. The owner and group requester cannot see an actionable card or stop execution.
+    for (const override of [{asyncCoordinator:false}, {taskId:"other"}, {employeeId:"other"}, {phaseRole:"code_agent" as const}, {relayComputer:true}]) {
+      await store.saveSession({...work, ...override});
+      for (const u of [owner,requester]) {
+        assert.equal((await engine.groups.task(u,group.id,employee.employeeId,shared.id)).interimDelivery,undefined);
+        assert.equal((await engine.groups.tasks(u,group.id)).members[0].tasks.find(t=>t.id===shared.id)?.interimDelivery,undefined);
+      }
+      assert.equal((await employee.taskDetail(shared.id))?.interimDelivery,undefined);
+      await assert.rejects(accept(requester,version),/过期/);
+      assert.equal((await employee.findTask(shared.id))!.status,"running");
+    }
+    await store.saveSession(work);
     await accept(requester,version);
+    await store.saveSession({...work,asyncCoordinator:false});
+    assert.equal((await accept(requester,version)).duplicate,true, "previous acceptance remains an idempotent receipt");
+    assert.equal((await employee.taskDetail(shared.id))?.acceptedInterim,version);
     assert.equal((await employee.findTask(shared.id))!.deliveryQuality,"partial");
     assert.equal((await employee.findTask("task-private"))!.status,"waiting");
   } finally { await close(); }

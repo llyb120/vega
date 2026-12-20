@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
+import { HOST_ADVISER_RULE } from "../server/core/async-coordinator";
+import { readFlowCalls } from "../server/core/flow-calls";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -11,7 +16,7 @@ import { resolveModel } from "../server/core/config";
 import { redactMessageForViewer } from "../server/core/user-config";
 import { ProviderError } from "../server/core/provider";
 import type { Task } from "../server/core/employee";
-import { EMPLOYEE_DECISION_RULES } from "../server/core/prompt";
+import { EMPLOYEE_DECISION_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES } from "../server/core/prompt";
 import { CHROME_TOOL_DEFINITIONS } from "../server/core/public-tools";
 import { phaseIndex } from '../web/src/agent-phases.js';
 import { chromeCall, employeeCall } from "./public-call";
@@ -1575,6 +1580,80 @@ async function enableScheduler({ employee, store }: Awaited<ReturnType<typeof fi
   await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined,
     { source: "ui_control", actorId: "owner" });
 }
+
+test("legacy coding resumes an accidentally adviser-tagged session and retains its own code_agent phase", async () => {
+  const ready = await fixture();
+  const { store, engine, employee, add, segment } = ready;
+  const cwd = await mkdtemp(join(tmpdir(), "vega-legacy-code-"));
+  const file = join(cwd, "result.js");
+  let started = false, resumed = false, phaseWrites = 0;
+  const roles: string[] = [];
+  try {
+    const cfg = await engine.config();
+    cfg.scenes!.planner = [];
+    cfg.scenes!.verifier = [];
+    await store.put("config", cfg);
+    const task = await add("修改模块并核对结果", "lightweight", "coding");
+    await employee.update(s => { employee.task(s, task.id).cwd = cwd; });
+    engine.providers.chat = async (model, system, messages, definitions, _signal, _emit, _session, _cache, _defer, _scope, role) => {
+      if (role) roles.push(role);
+      assert(!system.includes(HOST_ADVISER_RULE));
+      assert(!definitions.some(d => d.parameters.properties?._workKind));
+      assert(!definitions.some(d => d.name === "consult" || d.name === "delegate"));
+      if (model.selection === "p/code") {
+        assert(!definitions.some(d => d.name === "code_agent" || d.name === "task_complete"));
+        assert(definitions.some(d => d.name === "write"));
+        if (!phaseWrites++) return call("legacy-write", "write", { path: file, content: "export const result = 7;\n" });
+        assert(messages.some(m => m.role === "tool" && m.name === "write" && !m.error));
+        return { role: "assistant", text: "编码阶段已写入结果模块。" };
+      }
+      assert.equal(model.selection, "p/light");
+      assert(definitions.some(d => d.name === "code_agent"));
+      if (!started) {
+        started = true;
+        return call("ask-before-change", "task_ask_user", { question: "确认样例模块的预期结果为 7 吗？" });
+      }
+      if (!resumed) {
+        resumed = true;
+        return call("legacy-code", "code_agent", { task: "在样例模块实现结果 7" });
+      }
+      const phase = messages.findLast(m => m.role === "tool" && m.name === "code_agent")!;
+      assert(!phase.error, phase.text);
+      if (!messages.some(m => m.role === "tool" && m.name === "task_progress")) return verified();
+      return completed(messages);
+    };
+    const waiting = await segment(task, true);
+    assert.equal(waiting.status, "waiting");
+    const previous = await store.session(waiting.workSession);
+    assert(!previous.asyncCoordinator && !previous.codingAdvisersV1 && !previous.codingDesignV2);
+    previous.codingAdvisersV1 = previous.codingDesignV2 = true;
+    // Simulate a prefix previously built with the incorrect, mandatory legacy adviser rule.
+    previous.frozenSystem = previous.frozenSystem!.replace(
+      EMPLOYEE_SCENE_RULES + "\n" + EMPLOYEE_MEMORY_RULES,
+      () => EMPLOYEE_SCENE_RULES + "\n" + HOST_ADVISER_RULE + "\n" + EMPLOYEE_MEMORY_RULES);
+    assert(previous.frozenSystem.includes(HOST_ADVISER_RULE));
+    await store.saveSession(previous);
+    await enableScheduler(ready);
+    await employee.control({ action: "answer", id: task.id, text: "确认预期结果为 7" });
+    const queued = (await employee.findTask(task.id))!;
+    assert.equal(queued.status, "queued");
+    const done = await segment(queued, true);
+    const history = await store.messages(done.workSession);
+    assert.equal(done.status, "done", JSON.stringify(history.slice(-4)));
+    assert.equal(done.workSession, previous.id);
+    assert(!((await store.session(done.workSession)).asyncCoordinator));
+    assert.equal(await readFile(file, "utf8"), "export const result = 7;\n");
+    const children = (await store.sessionsByStageSource(done.workSession)).filter(s => s.phaseRole);
+    assert.deepEqual(children.map(s => s.phaseRole), ["code_agent"]);
+    assert(!roles.some(role => role === "planner" || role === "verifier"));
+    assert(!(await readFlowCalls(store, done.workSession)).calls.some(c => c.role === "planner" || c.role === "verifier"));
+    assert(!history.some(m => m.codingGate));
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
 
 /** An already-running, pre-upgrade work session keeps the frozen optional-consult tool contract. */
 async function restoredAdvisorSession(ready: Awaited<ReturnType<typeof fixture>>, text: string) {

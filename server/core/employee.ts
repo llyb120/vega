@@ -1,4 +1,4 @@
-import { currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
+import { interimDisplay, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
   beijingParts,
   beijingTimestamp,
@@ -3217,7 +3217,8 @@ export class Employee {
       if (template) task.templateTitle = templateDisplayTitle(template);
     }
     const report = await this.partialReport(task);
-    const detail = report ? { ...task, partialReport: report } : task;
+    const visible = (await interimDisplay(this.store, [task]))(task, this.employeeId);
+    const detail = report ? { ...visible, partialReport: report } : visible;
     const base = opts?.stepSummaries ? (withoutStepOutputs(detail) as Task) : detail;
     return sanitizeTaskForDisplay(base);
   }
@@ -4756,7 +4757,7 @@ export class Employee {
                       // No raw draft or undocumented worker assertion can become a receipt.
                       const excerpt = "interim" in verdict ? verdict.interim : undefined;
                       if (excerpt && canOfferInterim(t) && !preGitAudit?.unapprovedHighRisk.length && !gitUnapproved.length &&
-                          !(t.schedule && !t.scheduleTemplateId) && !t.silent) {
+                          !(t.schedule && !t.scheduleTemplateId) && !t.silent && await interimEnabled(this.store, t, this.employeeId)) {
                         const next = makeInterim(t, excerpt, Date.now());
                         const prior = currentInterim(t);
                         if (!prior || prior.version !== next.version) {
@@ -7066,7 +7067,7 @@ export class Employee {
             assert(typeof a.text === "string" && !!a.text, "缺少阶段交付版本");
             if (t.status === "done" && t.acceptedInterim === a.text) return { ok: true, status: "done", duplicate: true };
             const d = currentInterim(t);
-            assert(d && d.version === a.text, "这版初步结论已过期，请查看最新任务状态");
+            assert(d && d.version === a.text && await interimEnabled(this.store, t, this.employeeId), "这版初步结论已过期，请查看最新任务状态");
             const sessions = [...new Set([t.workSession, t.computerSession, this.busy.get(t.id)?.session].filter((id): id is string => !!id))];
             // Never grant/replay work. A human accepts just the frozen facts, not the rejected report.
             t.status = "done"; t.finishedAt = now; t.nextCheckAt = 0;
@@ -9572,8 +9573,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
-          codingAdvisersV1: true, codingDesignV2: true,
-          ...(enable ? { asyncCoordinator: true } : {}),
+          ...(enable ? { asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,

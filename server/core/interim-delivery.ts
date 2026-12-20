@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Task } from "./employee";
+import type { Session, Store } from "./store";
 
 export type ConfirmedFact = { text: string; refs: string[] };
 export type CheckedExcerpt = { facts: ConfirmedFact[]; limits: string[] };
@@ -41,6 +42,25 @@ export function canOfferInterim(t: Task) {
     !t.partialDelivery && !t.schedule?.repeat &&
     (!t.blockedActions || !Object.keys(t.blockedActions).length) &&
     (t.status === "running" || (t.status === "waiting" && !!t.reviewHold?.repair));
+}
+// Never trust an old snapshot or a live admin switch to authorize a new delivery action.
+function ownsInterim(t: Task, employee: string, s: Session | undefined) {
+  return s?.asyncCoordinator === true && s.id === t.workSession && s.taskId === t.id &&
+    s.employeeId === employee && !s.phaseRole && !s.phaseParent && !s.relayComputer;
+}
+export async function interimEnabled(store: Store, t: Task, employee: string) {
+  if (!t.workSession) return false;
+  return ownsInterim(t, employee, (await store.sessionsByIds([t.workSession])).get(t.workSession));
+}
+// Use on API projections only. Keep old notices, accepted results, and raw evidence intact;
+// a stale card must no longer expose an accept button. One batched lookup, only for live cards.
+export async function interimDisplay(store: Store, tasks: Task[]) {
+  const sessions = await store.sessionsByIds(tasks.flatMap(t => currentInterim(t) ? [t.workSession!] : []));
+  return (t: Task, employee: string): Task => {
+    if (!t.interimDelivery || (currentInterim(t) && ownsInterim(t, employee, sessions.get(t.workSession!)))) return t;
+    const { interimDelivery: _stale, ...rest } = t;
+    return rest;
+  };
 }
 export function makeInterim(t: Task, excerpt: CheckedExcerpt, at: number): InterimDelivery {
   const scope = { session: t.workSession!, revision: t.revision || 0, cycle: t.cycleBoundarySeq || 0, plan: t.planRevision || 0 };

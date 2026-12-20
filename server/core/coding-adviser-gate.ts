@@ -10,6 +10,11 @@ import { isTokenBudgetTrippedError } from "./token-budget";
 import { ProviderError } from "./provider";
 import { clip, type Redactor } from "./util";
 
+// The session, not the current employee setting, owns the scheduler contract.
+// Some legacy roots were incorrectly stamped with both protocol versions.
+export const hasCodingAdvisers = (s?: Session) => s?.asyncCoordinator === true && s.codingAdvisersV1 === true;
+export const hasCodingDesign = (s?: Session) => s?.asyncCoordinator === true && s.codingDesignV2 === true;
+
 export const WORK_KIND = {
   type: "string", enum: ["coding", "general"],
   description: "按用户要的交付分类：开发、修复、工程构建/测试或代码审查用 coding；查询、调研、写报告等用 general。临时计算脚本不改变交付类型。未分类任务在第一次执行时给出一次，无需另作模型判断。",
