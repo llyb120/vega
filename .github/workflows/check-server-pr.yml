@@ -1,0 +1,53 @@
+name: Check Vega server
+
+on:
+  pull_request:
+    paths:
+      - 'server/**'
+      - 'tests/**'
+      - 'shared/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - '.github/workflows/check-server-pr.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Typecheck and server task regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-fund --no-audit
+      - name: Typecheck
+        run: npm run check
+      - name: Task engine, coding advisers, and delivery regressions
+        run: >-
+          node --import tsx --test --test-timeout=30000
+          tests/coding-adviser-gate.test.ts
+          tests/employee-scenes.test.ts
+          tests/engine-phase-recovery.test.ts
+          tests/async-coordinator.test.ts
+          tests/delivery-review.test.ts
+          tests/chat-delivery-events.test.ts
+          tests/employee-deliverable.test.ts
+          tests/schedule-template-runs.test.ts
+          tests/employee-follow-up.test.ts
+          tests/group-task-repair.test.ts
+          tests/chat-reply.test.ts
+          tests/public-tools.test.ts
+          tests/employee-stop.test.ts
