@@ -188,6 +188,11 @@ const exportMarkdown = computed(() => {
 });
 const linkedTaskId = computed(() => linkedTask.value?.id || props.message.tasks?.[0]?.id);
 const linkedTaskSnapshot = computed(() => props.message.tasks?.[0]);
+// Waiting/approval notices used the same delivery flag as actual reports. Never
+// offer the task's future report on an earlier help bubble, even after it finishes.
+const reportReceipt = computed(() => props.message.delivery && (
+  !["waiting","approval","failed"].includes(linkedTaskSnapshot.value?.status) ||
+  props.message.hasDeliverable || props.message.deliveryQuality || props.message.inlineReport || receipt.value));
 const canLazyLoadExport = computed(() =>
   Boolean(
     props.message.delivery &&
@@ -198,8 +203,8 @@ const canLazyLoadExport = computed(() =>
   ),
 );
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTaskId.value));
-const canExport = computed(() => props.message.delivery && (!!exportMarkdown.value || canLazyLoadExport.value));
-const canPreview = computed(() => props.message.delivery && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
+const canExport = computed(() => reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
+const canPreview = computed(() => reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
 // Delivery bubbles contain a short receipt. Fetch the full report and its current
 // annotation version only when requested, including for historical messages.

@@ -428,6 +428,7 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 export type Outcome = {
   codingAdvice?: Message["codingAdvice"];
   codingGate?: true;
+  adviserStop?: "configuration" | "technical"; // Only the host adviser gate sets this.
   diagnostics?: Message["diagnostics"];
   coverageRecorded?: boolean;
   historicalRead?: true;

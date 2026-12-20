@@ -1346,8 +1346,9 @@ function findPhaseAuditContradictions(
 }
 // Bind a notification to a durable event, independent of wording, transport
 // retries or the wall clock of the sender. Recurring children have their own id.
-export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step", step?: { step: number; fingerprint: string }) {
+export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure", step?: { step: number; fingerprint: string }) {
   const event = step ? [task.revision || 0, step.step, step.fingerprint]
+    : kind === "adviser_failure" ? [task.revision || 0,task.finishedAt]
     : kind === "delivery" ? task.completedRevision ?? task.revision ?? 0
     : [task.attentionSeq || 0, task.pendingActionApproval?.actionId];
   return createHash("sha256").update(JSON.stringify([
@@ -10278,7 +10279,7 @@ export class Employee {
                       userId: requesterId,
                       outcome: "done",
                     }).catch(() => {});
-                  } else if (t.status === "failed" && !error) {
+                  } else if (t.status === "failed" && !error && !lastReply?.adviserFailure) {
                     const failText = String(result || t.result || "");
                     if (!TRANSPORT_FAILURE_RE.test(failText)) {
                       const penalized = penalizeRecalledMemories(
@@ -10384,12 +10385,13 @@ export class Employee {
       const delivered = (task?.status === "done" && !task?.silent) || repeatDelivered;
       const failedConclusion = Boolean(task && !delivered && (task.status === "failed" || (task.status === "waiting" && task.recovery?.exhausted)));
       const conclusion: "success" | "failed" | undefined = delivered ? "success" : failedConclusion ? "failed" : undefined;
+      const adviserFailure=task?.status==="failed" && lastReply?.adviserFailure===true;
       let posted = false;
-      if ((postProfile.chatSession || task?.group) && task && (delivered || ["waiting", "approval"].includes(task.status))) {
+      if ((postProfile.chatSession || task?.group) && task && (delivered || adviserFailure || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.
         const receipt = delivered ? deliveryNotice(task) : undefined;
-        const body = receipt?.body || task.waiting || task.approval || "需要处理。";
+        const body = adviserFailure ? String(task.result) : receipt?.body || task.waiting || task.approval || "需要处理。";
         const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;
         const assistImages = !delivered && task.status === "waiting" && task.waitingAssist?.images?.length
           ? task.waitingAssist.images
@@ -10399,12 +10401,12 @@ export class Employee {
           : [];
         const message: Message = {
           role: "assistant",
-          text: receipt?.text ?? ("**" + (task.group ? "需要处理" : "需要你处理") + "**\n\n" + body),
+          text: receipt?.text ?? ("**" + (adviserFailure ? "系统校验中断" : task.group ? "需要处理" : "需要你处理") + "**\n\n" + body),
           ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full" }),
           ...(receipt?.inlineReport && !repeatDelivered && { inlineReport: receipt.inlineReport }),
           quote,
-          delivery: true,
-          taskNoticeId: taskNoticeId(this.employeeId, task, delivered ? "delivery" : task.status === "approval" ? "approval" : "waiting"),
+          delivery: !adviserFailure,
+          taskNoticeId: taskNoticeId(this.employeeId, task, delivered ? "delivery" : adviserFailure ? "adviser_failure" : task.status === "approval" ? "approval" : "waiting"),
           ...(conclusion ? { conclusion } : {}),
           ...(delivered && task.deliverable?.trim() ? { hasDeliverable: true } : {}),
           ...(assistImages.length ? { images: assistImages } : {}),

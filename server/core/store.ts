@@ -229,6 +229,7 @@ export type Message = {
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
   codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; findings?: import("./coding-design").Finding[]};
+  adviserFailure?: true; // Host-owned terminal technical failure; not a question or a delivery.
   codingGate?: true; // host refusal: proposed batch was not executed
   coverageRecorded?: boolean;
   consultation?: import("./task-advisors").Consultation;

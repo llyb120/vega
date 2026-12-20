@@ -122,3 +122,37 @@ test("native specialist evidence references the correct run, task and owner; ove
       {role:"tool",seq:2,at:200,callId:"r",name:"write",text:"Successfully wrote file"}])).proofs.length,0);
   }finally{await store.close();}
 });
+
+test("protocol errors preserve real criteria and categories without echoing arbitrary model output", async()=>{
+  const d=parseDesign(JSON.stringify({approach:"A",criteria:[{decision:"one",acceptance:"mechanism"},{decision:"two",acceptance:"run check",basis:"verification"}]}),1);
+  const e:DesignEvidence={revision:"a",proofs:[]};
+  const invalid=JSON.stringify({findings:[review(" D1 ","aligned",["private-invalid"]),review("bad-secret","unverified",[])]});
+  await assert.rejects(reviewDesign(d,e,undefined,async()=>invalid),err=>{
+    assert(err instanceof Error);assert.match(err.message,/D1（实现约束）引用了本次未提供的回执/);
+    assert.match(err.message,/D2（检查结果）没有返回结论/);assert.doesNotMatch(err.message,/private-invalid|bad-secret/);return true;
+  });
+  // Trimming exact known IDs/whitespace isn't evidence fabrication: without valid proof the result stays unverified.
+  const normalized=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review(" D1 ","aligned",[]),review("D2","unverified",[])]}));
+  assert(normalized.review.findings.every(f=>f.status==="unverified"));
+});
+test("repair allowance survives SQLite gate reload; a stale scope cannot initiate a correction",async()=>{
+  const db=await Store.open(":memory:");
+  try{
+    const root=await db.newSession({taskId:"t",employeeId:"dev",codingDesignV2:true});
+    const t={id:"t",status:"running",workSession:root.id,workKind:"coding",text:"same work",createdAt:1,profile:"coding",cwd:tmpdir(),owner:{name:"test",token:""}} as Task;
+    db.employeeTask=async()=>({task:t} as any);
+    let calls=0, repairs=0, mutate=false;
+    const make=()=>new CodingAdviserGate(db,root,async(role,_q,_s,repair)=>{
+      if(role==="planner") return draft("Api");
+      calls++;if(repair)repairs++;if(mutate)t.revision=(t.revision||0)+1;
+      return "invalid do-not-echo";
+    },new Redactor(),()=>true);
+    await make().prepare(t,control);
+    assert.equal((await make().before(t,close("first"),control))?.adviserStop,"technical");
+    assert.equal((await make().before(t,close("manual resume"),control))?.adviserStop,"technical");
+    assert.equal(calls,3);assert.equal(repairs,1);
+    mutate=true;
+    assert.equal((await make().before(t,close("changed in flight"),control))?.value.code,"coding_scope_changed");
+    assert.equal(repairs,1);
+  }finally{await db.close();}
+});

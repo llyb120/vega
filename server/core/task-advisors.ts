@@ -8,6 +8,9 @@ import { isTokenBudgetTrippedError } from "./token-budget";
 import { assert, clip, type Redactor } from "./util";
 
 export type AdvisorRole = "planner" | "verifier";
+export class MissingAdviserConfiguration extends Error {
+  constructor(public readonly missing:AdvisorRole[]) { super("此顾问尚未配置"); }
+}
 export type Consultation = { id: string; role: AdvisorRole };
 export const ROLES: AdvisorRole[] = ["planner", "verifier"];
 const advisorSystem = (principle: string) => [
@@ -32,10 +35,10 @@ export class TaskAdvisors {
   private locks = new Map<string, AbortableSlotQueue>();
   constructor(private store: Store, private root: Session, private backend: Backend, private redact: Redactor) {}
 
-  async consult(role: AdvisorRole, question: string, signal: AbortSignal, pool: AbortableSlotQueue) {
+  async consult(role: AdvisorRole, question: string, signal: AbortSignal, pool: AbortableSlotQueue, correction = false) {
     const cfg = await this.backend.config();
     const candidates = sceneModels(cfg, role);
-    assert(candidates.length, "此顾问尚未配置");
+    if (!candidates.length) throw new MissingAdviserConfiguration([role]);
     let failure: unknown, sent = 0;
     for (const selection of candidates) {
       signal.throwIfAborted();
@@ -70,7 +73,7 @@ export class TaskAdvisors {
           await pool.acquire(signal);
           let answer: string;
           try {
-            answer = this.redact.text((await this.backend.chat(model, this.root.codingDesignV2 ? DESIGN_SYSTEM : SYSTEM, history, key, role, signal, sent++ > 0)).trim());
+            answer = this.redact.text((await this.backend.chat(model, this.root.codingDesignV2 ? DESIGN_SYSTEM : SYSTEM, history, key, role, signal, sent++ > 0 || correction)).trim());
           } finally { pool.release(); }
           signal.throwIfAborted();
           assert(answer, "顾问返回空内容");
