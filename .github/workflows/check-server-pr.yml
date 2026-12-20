@@ -6,6 +6,7 @@ on:
       - 'server/**'
       - 'tests/**'
       - 'shared/**'
+      - 'web/**'
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.json'
@@ -54,3 +55,18 @@ jobs:
           tests/chat-reply.test.ts
           tests/public-tools.test.ts
           tests/employee-stop.test.ts
+          tests/message-archive.test.ts
+          tests/group-task-access.test.ts
+          tests/task-assist.test.ts
+          tests/task-plan-guard.test.ts
+          tests/delivery-checkpoint.test.ts
+      - name: Browser regressions for task choices, execution toolbar, and receipts
+        env:
+          VEGA_TEST_CHROME: '1'
+        run: |
+          export VEGA_CHROME_PATH="$(command -v google-chrome)"
+          "$VEGA_CHROME_PATH" --version
+          node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
+            tests/task-assist-choice-browser.test.ts \
+            tests/employee-session-toolbar-browser.test.ts \
+            tests/interim-delivery-browser.test.ts
