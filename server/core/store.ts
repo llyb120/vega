@@ -165,6 +165,8 @@ export type Message = {
   role: string;
   text?: string;
   displayText?: string;
+  /** Authoritative labels and keys for a clicked task answer; old/free-text replies omit this. */
+  assistChoice?: import("../../shared/task-assist").ChoiceReceipt;
   /** Host-owned provenance; API inputs never set it. Dynamic context exists only in request views. */
   runtime?: "dynamic" | "steer" | "turn_aborted";
   actorId?: string;

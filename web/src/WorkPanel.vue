@@ -23,7 +23,7 @@ import {
 import { buildScheduleAwareGroups } from "./schedule-runs";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
-import { defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
+import { assistChoicePayload, defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
 const PANEL_ENDED_LIMIT = 20;
 const props = defineProps({ continuous: Boolean,
   attention: { type: Array, default: () => [] },
@@ -440,7 +440,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
               <button v-if="group.task.waitingAssist?.settingsRoute && !readonly" type="button" class="sm" :disabled="!!busy" @click="emit('open-settings', group.task.waitingAssist.settingsRoute)"><Icon name="settings" :size="13" />{{ group.task.waitingAssist.settingsLabel || defaultSettingsLabel(group.task.waitingAssist.settingsRoute) }}</button>
             </div>
             <div v-if="!readonly && group.task.status === 'waiting' && quickOptions(group.task).length" class="assist-panel-choices">
-              <button v-for="(opt, idx) in quickOptions(group.task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', opt.value || opt.label)">{{ opt.label }}</button>
+              <button v-for="(opt, idx) in quickOptions(group.task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', { text: opt.label, assistChoice: assistChoicePayload(group.task, { selectedOptions: [idx] }) })">{{ opt.label }}</button>
             </div>
             <div v-else-if="!readonly && group.task.status === 'waiting' && defaultQuickActions(group.task.waitingAssist).length" class="assist-panel-choices">
               <button v-for="(actItem, idx) in defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>

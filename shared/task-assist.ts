@@ -302,10 +302,10 @@ export function formatAssistAnswer(
     }
   }
 
-  // Exact single-option submission (preserves SETTLE_CHOICE "1" contract when value is set and no extra text is added).
+  // User-facing prose only. Protocol values are transported separately, never interpolated into a reply.
   if (!assist?.multiSelect && chosen.length === 1 && !fieldLines.length && !code && !custom) {
     const opt = chosen[0]!;
-    const out = String(opt.value || opt.label).trim();
+    const out = opt.label.trim();
     if (!out) return { ok: false, error: "请补充有效回复" };
     return out.length > 8000 ? { ok: false, error: "回复内容不能超过 8000 字" } : { ok: true, text: out };
   }
@@ -313,10 +313,9 @@ export function formatAssistAnswer(
   const parts: string[] = [];
   if (chosen.length === 1) {
     const opt = chosen[0]!;
-    const main = opt.value && opt.value !== opt.label ? `${opt.label} (${opt.value})` : opt.label;
-    parts.push(`选择：${main}`);
+    parts.push(`选择：${opt.label}`);
   } else if (chosen.length > 1) {
-    const list = chosen.map((opt) => (opt.value && opt.value !== opt.label ? `${opt.label} (${opt.value})` : opt.label)).join("；");
+    const list = chosen.map((opt) => opt.label).join("；");
     parts.push(`选择：${list}`);
   }
   if (code) {
@@ -337,6 +336,54 @@ export function formatAssistAnswer(
     return { ok: false, error: "回复内容不能超过 8000 字" };
   }
   return { ok: true, text: combined };
+}
+
+
+/** Plain text remains the wire shape for legacy clients and free-form replies. For clicks,
+ * bind every option to the particular task/question, and rebuild its meaning on the host. */
+type AssistQuestion = { id: string; attentionSeq?: number; waiting?: string; waitingAssist?: TaskAssist };
+type ChoiceRef = { index: number; key: string };
+export type AssistChoice = {
+  taskId: string; prompt: number | string; refs: ChoiceRef[];
+  fieldValues?: FormatAssistInput["fieldValues"]; customText?: string; verificationCode?: string;
+};
+export type ChoiceReceipt = { prompt: number | string; options: { index: number; key: string; label: string }[] };
+const promptKey = (task: AssistQuestion) => task.attentionSeq ? `attention:${task.attentionSeq}:${task.waitingAssist?.capturedAt ?? 0}` : task.waitingAssist?.capturedAt ?? task.waiting ?? "";
+const optionKey = (option: TaskAssistOption) => option.id || option.value || option.label;
+
+export function assistChoicePayload(task: AssistQuestion, input: FormatAssistInput): AssistChoice | undefined {
+  const { selectedOptions, fieldValues, customText, verificationCode } = input;
+  if (!selectedOptions?.length) return;
+  return { taskId: task.id, prompt: promptKey(task),
+    refs: selectedOptions.map(index => ({ index, key: optionKey(task.waitingAssist!.options![index]!) })),
+    ...(fieldValues && Object.keys(fieldValues).length ? { fieldValues } : {}),
+    ...(customText ? { customText } : {}), ...(verificationCode ? { verificationCode } : {}) };
+}
+
+/** Never take a label, waiver, or routing id from untrusted presentation text. */
+export function resolveAssistChoice(task: AssistQuestion, wire: AssistChoice) {
+  const assist = task.waitingAssist, options = assist?.options;
+  if (!assist || !wire || wire.taskId !== task.id || wire.prompt !== promptKey(task) || !options?.length ||
+      !Array.isArray(wire.refs) || !wire.refs.length || wire.refs.length > options.length ||
+      (!assist.multiSelect && wire.refs.length !== 1)) throw Error("选项已失效，请刷新当前任务");
+  const seen = new Set<number>();
+  for (const ref of wire.refs) {
+    if (!ref || !Number.isInteger(ref.index) || !options[ref.index] || seen.has(ref.index) ||
+        ref.key !== optionKey(options[ref.index]!)) throw Error("选项已失效，请刷新当前任务");
+    seen.add(ref.index);
+  }
+  if ((wire.customText !== undefined && typeof wire.customText !== "string") ||
+      (wire.verificationCode !== undefined && typeof wire.verificationCode !== "string") ||
+      (wire.fieldValues !== undefined && (!wire.fieldValues || typeof wire.fieldValues !== "object" || Array.isArray(wire.fieldValues))))
+    throw Error("选项回复格式无效");
+  const formatted = formatAssistAnswer(assist, { selectedOptions: [...seen], fieldValues: wire.fieldValues,
+    customText: wire.customText, verificationCode: wire.verificationCode });
+  if (!formatted.ok) throw Error(formatted.error);
+  const first = options[wire.refs[0]!.index]!;
+  const single = !assist.multiSelect && wire.refs.length === 1 && formatted.text === first.label.trim() ? first : undefined;
+  const receipt: ChoiceReceipt = { prompt: wire.prompt, options: wire.refs.map(({ index, key }) =>
+    ({ index, key, label: options[index]!.label })) };
+  return { text: formatted.text, single, receipt };
 }
 
 /** Conservative fallback inference when the model invokes plain task_ask_user({ question }) without structured fields. */

@@ -67,6 +67,8 @@ import {
   extractMarkdownImageUrls,
   inferAssistFromText,
   looksLikePartialDeliveryOption,
+  resolveAssistChoice,
+  type ChoiceReceipt,
   resolveCredentialFields,
   safeExternalUrl,
   type BrowserAssistContext,
@@ -329,6 +331,7 @@ export type Task = Obj & TaskChainFields & {
   seenEvents?: string[];
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
+  lastAssistChoice?: ChoiceReceipt;
   interimDelivery?: InterimDelivery;
   acceptedInterim?: string;
   reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
@@ -6801,7 +6804,7 @@ export class Employee {
     return await this.store.findMessage(chatSession, "$.delivery", true, (message) => message.role === "assistant" && !!message.tasks?.some((task) => task.id === taskId));
   }
   /** Record the user's task-detail reply as a quoted chat bubble (deduped). */
-  async appendChatReply(chatSession: string | undefined, delivery: Message | undefined, text: string) {
+  async appendChatReply(chatSession: string | undefined, delivery: Message | undefined, text: string, assistChoice?: ChoiceReceipt) {
     if (!chatSession || !delivery?.seq || !String(text || "").trim()) return;
     const trimmed = text.trim();
     const existing = await this.store.findMessage(chatSession, "$.quote.seq", delivery.seq, (message) =>
@@ -6812,6 +6815,7 @@ export class Employee {
     const saved = await this.store.append(chatSession, {
           role: "user",
           text: trimmed,
+          ...(assistChoice ? { assistChoice } : {}),
           quote: await this.store.quote(chatSession, delivery.seq),
           ...(topicTaskId ? { topicTaskId } : {}),
         });
@@ -6834,7 +6838,7 @@ export class Employee {
     audit?: ScheduleAuditActor,
     now = Date.now(),
   ) {
-    let chatReply: { text: string; taskId: string } | undefined;
+    let chatReply: { text: string; taskId: string; assistChoice?: ChoiceReceipt; noticeId?: string; question?: string } | undefined;
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const stoppedIds: string[] = [];
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
@@ -7084,7 +7088,7 @@ export class Employee {
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
           // Resolve a standalone human instruction only on the current held
           // draft. Editing the report or asking to skip review never approves it.
-          const closeReview = (a.action === "answer" || a.action === "resume") && t.status === "waiting" &&
+          const closeReview = a.assistChoice === undefined && (a.action === "answer" || a.action === "resume") && t.status === "waiting" &&
             !!t.reviewHold && t.reviewHold.session === t.workSession && t.reviewHold.revision === (t.revision || 0) &&
             !isScheduleTemplate(t) && typeof a.text === "string" &&
             /^(?:请\s*)?(?:关闭|停止|取消|终止)(?:这个|当前|本次|该)?任务(?:吧|了)?[。.!！]?$/.test(a.text.trim());
@@ -7424,13 +7428,19 @@ export class Employee {
                 typeof a.text === "string" && a.text.trim(),
                 "Answer required",
               );
-              const answerText = a.text.trim();
+              const chosen = a.assistChoice !== undefined ? resolveAssistChoice(t, a.assistChoice) : undefined;
+              const answerText: string = chosen?.text ?? a.text.trim();
+              const noticeId = chosen ? taskNoticeId(this.employeeId, t, "waiting") : undefined;
+              const question = chosen ? t.waiting : undefined;
+              if (chosen) t.lastAssistChoice = chosen.receipt;
+              else delete t.lastAssistChoice;
+              const commandText = chosen ? chosen.single?.value || chosen.single?.label : answerText;
               if (t.reviewHold) {
                 const hold = t.reviewHold;
                 delete t.reviewHold;
                 delete t.reviewFailures;
                 delete t.waitingAssist;
-                if (answerText !== (hold.repair ? "继续补证" : "重试复核") || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
+                if (commandText !== (hold.repair ? "继续补证" : "重试复核") || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
                   return await applySupplementToTask(t, answerText);
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
                 const refs = hold.refs.length ? "上次正文 deliverableRefs=" + JSON.stringify(hold.refs) + "。" : "";
@@ -7442,13 +7452,15 @@ export class Employee {
                 t.nextCheckAt = 0;
                 if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
                 this.note(s, t, "answer", owner.name || "用户", answerText);
-                chatReply = { text: answerText, taskId: t.id };
+                chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
                 break;
               }
               const unfinished = unfinishedSteps(t.plan);
-              const choseSettle = answerText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
+              const choseSettle = commandText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
               const settleAccepted = choseSettle && unfinished.length > 0 && t.waiting.includes(unfinishedText(unfinished));
-              const assistPartialOpt = !choseSettle ? matchPartialDeliveryOption(t.waitingAssist, answerText) : undefined;
+              const assistPartialOpt = choseSettle ? undefined : chosen
+                ? (chosen.single?.partialDelivery && !chosen.single.needsDetail ? chosen.single : undefined)
+                : matchPartialDeliveryOption(t.waitingAssist, answerText);
               const assistPartialSteps = assistPartialOpt?.waiveSteps?.length &&
                 assistPartialOpt.waiveSteps.every((step) => t.waiting?.includes(step) || t.waiting?.includes(formatUserFacingPhaseAuditStep(step)))
                 ? assistPartialOpt.waiveSteps.map((content, index) => ({ index: index + 1, content }))
@@ -7497,7 +7509,7 @@ export class Employee {
               } else {
                 t.settlePreferred = false;
               }
-              const response = `你问：${t.waiting}\n${owner.name || "用户"}答：${clip(a.text, 8000)}`;
+              const response = `你问：${t.waiting}\n${owner.name || "用户"}答：${clip(answerText, 8000)}`;
               if (t.approvedPartial) {
                 t.answer = (t.answer ? t.answer + "\n" : "") + response +
                   "\n用户已接受展示的部分交付范围。保留未覆盖说明并提交现有正文，不要重复询问。";
@@ -7512,8 +7524,8 @@ export class Employee {
               t.status = "queued";
               t.nextCheckAt = 0;
               if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
-              this.note(s, t, "answer", owner.name || "用户", a.text);
-              chatReply = { text: answerText, taskId: t.id };
+              this.note(s, t, "answer", owner.name || "用户", answerText);
+              chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
               break;
             }
             case "approve":
@@ -7831,8 +7843,16 @@ export class Employee {
     if (chatReply && echoChatReply) {
       try {
         const profile = await this.profile();
-        const delivery = await this.latestTaskDelivery(profile.chatSession, chatReply.taskId);
-        if (await this.appendChatReply(profile.chatSession, delivery, chatReply.text))
+        const { taskId, noticeId, question } = chatReply;
+        // Queuing can immediately produce a newer delivery. Quote the answered question,
+        // not a later card for the task. Old notices carry only the waiting text + task id.
+        const delivery = profile.chatSession && noticeId
+          ? await this.store.findMessage(profile.chatSession, "$.taskNoticeId", noticeId)
+            ?? (question ? await this.store.findMessage(profile.chatSession, "$.delivery", true, m =>
+              !m.taskNoticeId && m.role === "assistant" && !!m.tasks?.some(t => t.id === taskId && t.status === "waiting") &&
+              !!m.text?.includes(question)) : undefined)
+          : await this.latestTaskDelivery(profile.chatSession, taskId);
+        if (await this.appendChatReply(profile.chatSession, delivery, chatReply.text, chatReply.assistChoice))
           this.runtime.emit("employee_changed", { employeeId: this.employeeId });
       } catch (e) {
         console.warn("[Vega] 回显任务答复到聊天区失败：", e);

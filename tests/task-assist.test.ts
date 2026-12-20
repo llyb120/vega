@@ -22,11 +22,11 @@ test("formatAssistAnswer handles choices, SETTLE_CHOICE, multiSelect, forms, ver
     ],
     allowCustom: true,
   };
-  assert.deepEqual(formatAssistAnswer(settleAssist, { selectedOptions: [0] }), { ok: true, text: "1" });
+  assert.deepEqual(formatAssistAnswer(settleAssist, { selectedOptions: [0] }), { ok: true, text: "接受当前已有结论作为最终交付" });
   assert.equal(formatAssistAnswer(settleAssist, { selectedOptions: [1] }).ok, false, "needsDetail requires custom text");
   assert.deepEqual(
     formatAssistAnswer(settleAssist, { selectedOptions: [1], customText: "补完第 3 步" }),
-    { ok: true, text: "选择：继续完成剩余步骤 (2)\n补充说明：补完第 3 步" },
+    { ok: true, text: "选择：继续完成剩余步骤\n补充说明：补完第 3 步" },
   );
 
   const multiAssist: TaskAssist = {
@@ -36,7 +36,7 @@ test("formatAssistAnswer handles choices, SETTLE_CHOICE, multiSelect, forms, ver
   };
   assert.deepEqual(
     formatAssistAnswer(multiAssist, { selectedOptions: [0, 1] }),
-    { ok: true, text: "选择：导出 PDF；同步飞书 (feishu)" },
+    { ok: true, text: "选择：导出 PDF；同步飞书" },
   );
 
   const formAssist: TaskAssist = {
@@ -231,4 +231,62 @@ test("Employee.execute help auto-enriches waitingAssist from current-turn browse
     await engine.close();
     await store.close();
   }
+});
+
+test("an option click resumes only its own waiting task; chat and worker receive the label, not the machine key", async () => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  const { assistChoicePayload, resolveAssistChoice } = await import("../shared/task-assist");
+  const { taskNoticeId } = await import("../server/core/employee");
+  const { employeeChatMessages } = await import("../web/src/conversation.js");
+  try {
+    const emp = await engine.employee.for((await engine.employee.create({ name: "选项测试" }, "owner")).id);
+    const chat = await emp.chat("owner");
+    const taskIds: string[] = [];
+    const question = "是否改用新基线继续？", label = "以新基线继续原任务", key = "continue_on_f2cf3a2";
+    const setup = async (id: string, stamp: number) => emp.update(s => {
+      const task = emp.task(s,id);
+      task.status = "waiting"; task.waiting = question;
+      task.waitingAssist = { kind: "choice", capturedAt: stamp, options: [{label, value:key},
+        {label:"停止", value:"stop", needsDetail:true}] };
+    });
+    for (const name of ["预览修复", "无关任务"]) {
+      const { value: { id } } = await emp.execute("", { action: "add", kind: "todo", text:name });
+      taskIds.push(id); await setup(id,123);
+    }
+    const [id,other] = taskIds as [string,string];
+    const task = (await emp.findTask(id))!;
+    const receipt = await store.append(chat.id,{role:"assistant",text:question,delivery:true,
+      taskNoticeId:taskNoticeId(emp.employeeId,task,"waiting"),tasks:[{id,title:task.text,status:"waiting"}]});
+    await store.append(chat.id,{role:"assistant",delivery:true,text:"另一条已过时的回执",tasks:[{id,title:task.text,status:"done"}]});
+    const choice = assistChoicePayload(task,{selectedOptions:[0]})!;
+    const control = {id,action:"answer",text:key,assistChoice:choice};
+    await assert.rejects(emp.control(control,{token:"wrong-member",name:"wrong"}),/Only the assigning member/);
+    await assert.rejects(emp.control({...control,id:other}),/失效/);
+    await assert.rejects(emp.control({...control,assistChoice:{...choice,prompt:"old"}}),/失效/);
+    await assert.rejects(emp.control({...control,assistChoice:{...choice,refs:[{index:1,key}]}}),/失效/);
+    await assert.rejects(emp.control({...control,assistChoice:{...choice,refs:[{index:1,key:"stop"}]}}),/补充具体说明/);
+    const results = await Promise.allSettled([emp.control(control),emp.control(control)]);
+    assert.equal(results.filter(r=>r.status==="fulfilled").length,1);
+    const resumed=(await emp.findTask(id))!, untouched=(await emp.findTask(other))!;
+    assert.equal(resumed.status,"queued"); assert.equal(untouched.status,"waiting");
+    assert.equal(resumed.answer,`你问：${question}\n用户答：${label}`); assert.equal(resumed.lastAssistChoice!.options[0].key,key);
+    assert.deepEqual((await emp.state()).tasks.map(t=>t.id).sort(),[id,other].sort());
+    const quotes=(await store.messages(chat.id)).filter(m=>m.role==="user" && m.quote?.seq===receipt.seq);
+    assert.equal(quotes.length,1);assert.equal(quotes[0].text,label);assert.equal(quotes[0].topicTaskId,id);
+    assert.deepEqual(quotes[0].assistChoice,resumed.lastAssistChoice);
+    assert.ok(employeeChatMessages(await store.messages(chat.id)).some((m: {role: string; text?: string})=>m.role==="user" && m.text===label));
+    // Labels may coincide; the selected option, not matching prose, decides which one was authorized.
+    const sameLabel={...task,waitingAssist:{...task.waitingAssist,options:[{label,value:"proceed"},{label,value:"accept",partialDelivery:true,waiveSteps:["x"]}]}};
+    const picked=resolveAssistChoice(sameLabel,assistChoicePayload(sameLabel,{selectedOptions:[0]})!);
+    assert.equal(picked.single?.value,"proceed");assert.equal(picked.single?.partialDelivery,undefined);
+    const multi={...task,waitingAssist:{multiSelect:true,options:[{label:"导出",value:"export"},{label:"保存",value:"save"}]}};
+    assert.equal(resolveAssistChoice(multi,assistChoicePayload(multi,{selectedOptions:[0,1],customText:"放项目目录"})!).text,"选择：导出；保存\n补充说明：放项目目录");
+    // A subsequent wait and a free-form reply remain independent of the previous click.
+    await setup(id,456); await assert.rejects(emp.control(control),/失效/);
+    await emp.control({id,action:"answer",text:"先不改基线，我提供原提交"});
+    assert.match((await emp.findTask(id))!.answer!,/先不改基线，我提供原提交/);
+    assert.equal((await emp.findTask(id))!.lastAssistChoice,undefined);
+  } finally { await engine.close(); await store.close(); }
 });

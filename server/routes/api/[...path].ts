@@ -2389,7 +2389,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     const employee = (await engine.employee.all()).find((e) => e.employeeId === id);
     assert(employee && await employee.accessible(user), "Employee not found");
     assert(["approve", "answer", "stop"].includes(String(a.action || "")), "Unsupported control action");
-    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text }, { token: "", name: user.username || "用户" });
+    return await employee.control({ id: a.id, action: a.action, approved: a.approved, text: a.text, assistChoice: a.assistChoice }, { token: "", name: user.username || "用户" });
   }
   if (op === "send") {
     check(user.role !== "viewer", 403, "只读账号不能发送消息");

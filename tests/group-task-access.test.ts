@@ -434,3 +434,23 @@ test("group phase delivery stays scoped: viewers/members cannot accept, requeste
     assert.equal((await employee.findTask("task-private"))!.status,"waiting");
   } finally { await close(); }
 });
+
+test("group option clicks bind the current question and retain existing viewer restrictions", async () => {
+  const {engine,employee,group,shared,close} = await fixture();
+  try {
+    await employee.update(state => {
+      const task=employee.task(state,shared.id);
+      task.waitingAssist={kind:"choice",capturedAt:123,options:[{label:"继续当前任务",value:"continue_on_base"}]};
+    });
+    const task=await engine.groups.task(member,group.id,employee.employeeId,shared.id);
+    const {assistChoicePayload}=await import("../shared/task-assist");
+    const assistChoice=assistChoicePayload({ ...task, id: task.id },{selectedOptions:[0]});
+    const input={action:"answer",text:"ignored_label",assistChoice};
+    await assert.rejects(engine.groups.controlTask(viewer,group.id,employee.employeeId,shared.id,input),{statusCode:403});
+    await engine.groups.controlTask(member,group.id,employee.employeeId,shared.id,input);
+    const result=(await employee.findTask(shared.id))!;
+    assert.match(result.answer!,/答：继续当前任务$/);
+    assert.equal(result.lastAssistChoice!.options[0].key,"continue_on_base");
+    assert.equal(result.status,"queued");
+  } finally { await close(); }
+});
