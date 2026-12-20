@@ -1,4 +1,4 @@
-import { currentInterim } from "./interim-delivery";
+import { interimDisplay, currentInterim } from "./interim-delivery";
 import type { Engine } from "./engine";
 import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
@@ -1069,8 +1069,9 @@ export class Groups {
   }
   async task(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    const project = await interimDisplay(this.store, [access.task]);
     const view = this.taskView(
-      access.task,
+      project(access.task, employeeId),
       access.mine,
       access.canControl,
       access.canSubmitCredential,
@@ -1138,6 +1139,7 @@ export class Groups {
       if (!list) tasksByEmployee.set(row.employee, list = []);
       list.push(task);
     }
+    const project = await interimDisplay(this.store, [...tasksByEmployee.values()].flat());
     const members = people.filter((p) => p.kind === "employee").map((person) => {
       const mine = person.ownerId === viewer.id;
       const all = (tasksByEmployee.get(person.id) || [])
@@ -1149,7 +1151,7 @@ export class Groups {
       const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
       const tasks = [...open, ...selectedDone].map((task) =>
         this.taskView(
-          task,
+          project(task, person.id),
           mine,
           this.canControlTask(viewer, person.ownerId!, task),
           mine && viewer.role !== "viewer",

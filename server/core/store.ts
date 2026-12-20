@@ -315,7 +315,7 @@ export type Session = {
   checkpointSeq?: number;
   /** Fixed when the task session is created. Never change a cached tool prefix mid-task. */
   asyncCoordinator?: boolean;
-  /** Frozen at normal task-session creation; pre-upgrade in-flight sessions keep their original contract. */
+  /** Frozen on new-scheduler work sessions. Old roots can carry a historical, inert #80 stamp. */
   codingAdvisersV1?: true;
   /** Version the protocol per task; existing work keeps its original advisor prompts. */
   codingDesignV2?: true;

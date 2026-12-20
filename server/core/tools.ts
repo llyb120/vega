@@ -1,4 +1,4 @@
-import { KIND_TOOLS, WORK_KIND } from "./coding-adviser-gate";
+import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND } from "./coding-adviser-gate";
 import {
   readFile,
   open,
@@ -1446,7 +1446,7 @@ export class Tools {
     for (const def of defs) {
       def.parameters = structuredClone(def.parameters);
       def.parameters.properties ??= {};
-      if (this.session.codingAdvisersV1 && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
+      if (hasCodingAdvisers(this.session) && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
         def.parameters.properties._workKind = WORK_KIND;
       if (!OMIT_AFTER_TOOLS.has(def.name)) {
         def.parameters.properties._after = {
@@ -2342,7 +2342,7 @@ export class Tools {
           } catch {}
         }
       }
-      if (this.session.codingDesignV2 && !this.session.readOnly) {
+      if (hasCodingDesign(this.session) && !this.session.readOnly) {
         const {scope}=shellLocation(a.command,endpoint);
         // Never probe an unfinished process, and do not trigger extra commands
         // for ordinary reads/tests. A probe failure must not replay the work.

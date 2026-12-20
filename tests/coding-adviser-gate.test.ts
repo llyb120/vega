@@ -102,7 +102,7 @@ const finding=(status:string,ref:string, note:string)=>JSON.stringify({findings:
 const unpack=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
 const sample=(wrong:boolean)=>"function existingApi(){return 7}\n"+"function parallelApi(){return 7}\n"+"export function result(){return "+(wrong?"parallelApi()":"existingApi()")+"}\n";
 type Scenario="normal"|"correct"|"invalid"|"outage"|"denied"|"decision";
-async function run(kind:"coding"|"general", missing=false, legacy=false, untagged=false, deviation=false, scenario:Scenario="normal") {
+async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal") {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")), new Chrome(store,new ChromeBridge(),""));
@@ -113,7 +113,7 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
       provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:Object.fromEntries(["test","review"].map(k=>[k,{modalities:{input:["text"]},limit:{context:128000,output:8192}}]))}}});
     const emp=await engine.employee.for((await engine.employee.create({name:"例",cwd:dir}, "owner")).id);
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
-    if (!legacy) await emp.control({action:"settings",useNewScheduler:true}, undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+    await emp.control({action:"settings",useNewScheduler:true}, undefined,true,undefined,{source:"ui_control",actorId:"owner"});
     const chat=await emp.chat("owner");
     let firstPacket="", manuallyResumed=false;
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"完成样例交付", ...(untagged ? {} : {workKind:kind})});
@@ -188,6 +188,7 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
       assert.deepEqual(steps,scenario==="decision"?["plan"]:["plan","verify",...(["correct","invalid"].includes(scenario)?["verify"]:[]),...(scenario==="correct"?["audit"]:[])]);
       if(scenario==="invalid") {
         manuallyResumed=true;
+        await emp.control({action:"settings",useNewScheduler:false},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
         await emp.control({action:"resume",id},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
         const queued=await emp.findTask(id);assert.equal(queued?.status,"queued");assert.equal(queued.workSession,t.workSession);
         await emp.update(s=>{emp.task(s,id).status="running";});emp.busy.set(id,{session:t.workSession,computer:false});
@@ -198,18 +199,18 @@ async function run(kind:"coding"|"general", missing=false, legacy=false, untagge
       }
       return;
     }
-    assert.deepEqual(steps,missing?[]:[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),...(!legacy?["audit"]:[])]);
+    assert.deepEqual(steps,missing?[]:[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),"audit"]);
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 }
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
-test("worker entry: missing mandatory advisor parks before write; legacy coding still cannot bypass", async()=>{ await run("coding",true);await run("coding",false,true); });
-test("new legacy task without kind metadata still plans before the first source write", async()=>{ await run("coding",false,true,true); });
+test("new scheduler worker parks before writing when mandatory advisers are missing", ()=>run("coding",true));
+test("new scheduler task without kind metadata still plans before the first source write", ()=>run("coding",false,true));
 
-test("same file, same green behavior: verifier flags parallel route, worker fixes design rather than changing delivery prose",()=>run("coding",false,false,false,true));
+test("same file, same green behavior: verifier flags parallel route, worker fixes design rather than changing delivery prose",()=>run("coding",false,false,true));
 
-test("worker entry: malformed verifier return corrected once against same snapshot, then independent audit",()=>run("coding",false,false,false,false,"correct"));
-test("worker entry: persistent unknown receipt stops without asking user for task information",()=>run("coding",false,false,false,false,"invalid"));
+test("worker entry: malformed verifier return corrected once against same snapshot, then independent audit",()=>run("coding",false,false,false,"correct"));
+test("worker entry: persistent unknown receipt stops without asking user for task information and resumes on its frozen scheduler",()=>run("coding",false,false,false,"invalid"));
 test("worker entry: service or access failure does not request a design decision or retry invalid JSON",async()=>{
-  await run("coding",false,false,false,false,"outage");await run("coding",false,false,false,false,"denied");
+  await run("coding",false,false,false,"outage");await run("coding",false,false,false,"denied");
 });
-test("worker entry: genuine design boundary still awaits a decision with options",()=>run("coding",false,false,false,false,"decision"));
+test("worker entry: genuine design boundary still awaits a decision with options",()=>run("coding",false,false,false,"decision"));

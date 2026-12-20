@@ -49,6 +49,7 @@ jobs:
           tests/engine-phase-recovery.test.ts
           tests/async-coordinator.test.ts
           tests/delivery-review.test.ts
+          tests/interim-delivery.test.ts
           tests/chat-delivery-events.test.ts
           tests/employee-deliverable.test.ts
           tests/schedule-template-runs.test.ts
