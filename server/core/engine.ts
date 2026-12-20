@@ -5536,6 +5536,7 @@ export class Engine {
       }),
       ...(o.codingGate && { codingGate: true }),
       ...(o.codingAdvice && { codingAdvice: o.codingAdvice }),
+      ...(o.historicalRead && { historicalRead: true as const }),
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
       ...(o.diagnostics && { diagnostics: redact.value(o.diagnostics) }),
       ...(o.consultation ? { consultation: o.consultation } : {}),

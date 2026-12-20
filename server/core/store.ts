@@ -184,6 +184,7 @@ export type Message = {
   senderClientId?: string;
   privateResultRef?: string;
   skillReplayHash?: string;
+  historicalRead?: true; // Host-set: reading archived messages is not fresh work.
   taskInput?: { artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
