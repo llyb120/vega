@@ -1,3 +1,4 @@
+import { novaCall, novaTools } from "./nova-mcp";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -101,6 +102,7 @@ export async function externalMcpResponse(request: Request, deps: ExternalMcpHtt
   let parsed: unknown;
   try { parsed = JSON.parse(new TextDecoder().decode(bytes) || ""); }
   catch { return rpcError(400, -32700, "Parse error"); }
+  const desktop = request.headers.get("x-nova-desktop") === "1";
   const headers = new Headers(request.headers);
   headers.delete("authorization");
   headers.delete("x-vega-mcp-token");
@@ -114,10 +116,12 @@ export async function externalMcpResponse(request: Request, deps: ExternalMcpHtt
   });
   transport.onerror = () => {};
   const server = new Server({ name: "vega-external", version: "0.2.0" }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: desktop ? [...TOOLS, ...novaTools(record)] : TOOLS }));
   server.setRequestHandler(CallToolRequestSchema, async (call) => {
     try {
       const args = (call.params.arguments || {}) as Obj;
+      if (desktop && call.params.name.startsWith("nova_"))
+        return toolResult(await novaCall(deps.engine, user, record, call.params.name, args));
       return toolResult(await externalMcpTool(deps.engine, user, record, call.params.name, args));
     } catch (error) {
       return toolFailure(error);

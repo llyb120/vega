@@ -39,6 +39,8 @@ jobs:
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000
+          tests/external-mcp.test.ts
+          tests/nova-schedulers.test.ts
           tests/coding-design.test.ts
           tests/scoped-design-receipts.test.ts
           tests/scoped-design-worker.test.ts

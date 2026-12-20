@@ -902,6 +902,10 @@ export class TaskHandoffs {
     };
   }
 
+  withTransferLock<T>(taskId: string, run: () => Promise<T>) {
+    return this.exclusive(taskId, run);
+  }
+  hasRunningWork(task: Task) { return this.running(task); }
   private running(task: Task) {
     if (task.backgroundWait) return true;
     const sessions = [task.workSession, task.computerSession].filter((session): session is string => !!session);

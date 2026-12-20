@@ -40,6 +40,7 @@ import {
 import { resolveGitIdentityFallbackEnv, wrapLocalCommandWithEnv } from "./git-identity";
 import type { MemoryOrigin } from "./memory";
 import sharp from "sharp";
+import { beforeVerification, checkKey } from "./nova-git";
 import {
   DEFAULT_MAX_IMAGE_PIXELS,
   DEFAULT_MODEL_MAX_EDGE,
@@ -1464,6 +1465,15 @@ export class Tools {
       const strip = ["write", "edit", "mcp", "polaris"];
       result = defs.filter((def) => !strip.includes(def.name));
     }
+    if (this.session.novaChecks) {
+      const direct = this.session.asyncCoordinator && !this.session.phaseRole || this.session.phaseRole === "code_agent";
+      const allowed = new Set(["task_progress", "task_complete", "ask_parent", "task_wait",
+        ...(direct ? ["bash"] : !this.session.phaseRole ? ["code_agent"] : [])]);
+      result = result.filter(def=>allowed.has(def.name)).map(def=>def.name !== "bash" ? def :
+        schema("bash", "运行本次已授权的单项验收，不接受附加参数、工作区、后台运行或终端控制。", {
+          command:{type:"string",enum:[...this.session.novaChecks!]},
+        }, ["command"]));
+    }
     deepFreeze(result);
     this.defsCache = { key: cacheKey, defs: result };
     return result;
@@ -1471,7 +1481,7 @@ export class Tools {
   /** Synchronous phase handoff. Use the resolved execution endpoint, not host credentials or a second model. */
   async runCodingCLI(cli: CodingCLI, handoff: string, endpoint?: ExecutionEndpoint): Promise<Outcome> {
     await this.engine.tokenBudget.assertCanInvoke();
-    assert(!this.session.readOnly && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
+    assert(!this.session.novaChecks && !this.session.readOnly && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
     const resolved = endpoint || await this.resolveEndpoint();
     const agent = resolved.agent;
     const cloud = resolved.cloud;
@@ -1816,6 +1826,48 @@ export class Tools {
   private async executeInner(call: Call, model: Model): Promise<Outcome> {
     this.signal.throwIfAborted();
     assert(!Object.hasOwn(call.arguments || {}, "__invalidJson"), "工具参数不是合法 JSON 对象，本次调用未执行。请修正 __invalidJson 中的原始参数后重新调用；字符串值必须加双引号（如 \"none\"），不要重放已成功的工具调用。");
+    if (this.session.novaChecks) {
+      assert(!this.session.localAgent && (!call.arguments?.target || call.arguments.target === "cloud"), "独立验收禁止转移执行端");
+      if (call.name==="task_complete") assert(Object.keys(call.arguments).every(k=>["summary","evidence","caveats","deliverableRefs"].includes(k)) &&
+        (!call.arguments.deliverableRefs || Array.isArray(call.arguments.deliverableRefs) && !call.arguments.deliverableRefs.length),
+        "验收只返回结构化结果，不能交付文件或其他会话材料");
+      if (call.name==="task_progress") assert(Object.keys(call.arguments).every(k=>k==="message"),"验收进度只接受文本");
+      if (call.name === "bash") {
+        const command = call.arguments.command;
+        assert((this.session.asyncCoordinator && !this.session.phaseRole || this.session.phaseRole === "code_agent") &&
+          Object.keys(call.arguments).every(k=>k==="command") && this.session.novaChecks.includes(command) &&
+          this.session.taskId && this.session.employeeId && this.session.ownerId && !this.session.relayComputer,
+          "只允许执行仓库已授权的验收命令");
+        const taskId=this.session.taskId, owner=this.session.ownerId, employeeId=this.session.employeeId;
+        const employee=await this.engine.employeeFor(this.session);
+        return this.engine.handoffs.withTransferLock("nova-run:"+taskId,async()=>{
+          const current = async () => {
+            const task=await employee.findTask(taskId);
+            assert(task?.novaVerify && task.status==="running" && task.cwd===this.session.cwd && !task.revision &&
+              !task.supplementPending && (this.session.phaseParent || this.session.id)===task.workSession &&
+              JSON.stringify(task.novaVerify.checks)===JSON.stringify(this.session.novaChecks),"验收任务或执行端已改变");
+            await beforeVerification(this.engine.store,owner,employeeId,task);
+            this.signal.throwIfAborted();
+            return task;
+          };
+          const task=await current(), key=checkKey(task,command);
+          // An interrupted re-run must not reuse the previous successful receipt.
+          await this.engine.store.save("nova-check",key,{command,session:this.session.id,startedAt:Date.now()});
+          // Same foreground timeout, abort and process cleanup as Vega, but no shell,
+          // free-form argv, cwd, inherited service credentials, or background controls.
+          const outcome=await shell(task.cwd,{command},this.signal,this.emit,cloudFor({ownerId:owner}),
+            undefined,undefined,undefined,undefined,command.split(/ +/));
+          const now=await current();
+          assert(checkKey(now,command)===key,"送验版本已改变");
+          const {scope}=shellLocation(command,{side:"cloud",cwd:task.cwd,windows:process.platform==="win32"});
+          outcome.shellEvidence={scope};
+          const exit=Number.isInteger(outcome.value?.exitCode) ? outcome.value.exitCode : -1;
+          await this.engine.store.save("nova-check",key,{command,exit:outcome.error && exit===0 ? -1 : exit,
+            session:this.session.id,at:Date.now()});
+          return outcome;
+        });
+      }
+    }
     if (CHROME_TOOLS.has(call.name)) this.assertBrowserScene(call.name);
     const definition = (await this.definitions(model)).find((t) => t.name === call.name);
     assert(definition, "Tool unavailable in this scene");
@@ -4533,6 +4585,7 @@ export async function shell(
   session?: string,
   yieldMsOverride?: number,
   onShrink?: (shrink: (graceMs: number) => void) => (() => void) | void,
+  fixedArgv?: readonly string[],
 ): Promise<Outcome> {
   assert(typeof a.command === "string" && a.command.trim(), "command required");
   assertShellCommand(a.command);
@@ -4549,15 +4602,15 @@ export async function shell(
   const yieldMs = session ? Math.min(hardMs, yieldMsOverride ?? defaultYieldMs) : hardMs;
   const started = Date.now();
   const win = process.platform === "win32",
-    bin = win ? windowsShell() : "/bin/sh";
-  const args = win ? ["-NoProfile", "-NonInteractive", "-Command", a.command] : ["-c", a.command];
+    bin = fixedArgv ? fixedArgv[0] : win ? windowsShell() : "/bin/sh";
+  const args = fixedArgv ? fixedArgv.slice(1) : win ? ["-NoProfile", "-NonInteractive", "-Command", a.command] : ["-c", a.command];
   const launch = cloud?.launch(bin, args, cwd, env);
   const child = spawn(
     launch?.command || bin,
     launch?.args || args,
     {
       cwd: launch?.cwd || cwd,
-      env: launch ? launch.env : env ? { ...process.env, ...env } : undefined,
+      env: launch ? launch.env : fixedArgv ? { PATH:process.env.PATH, CI:"1" } : env ? { ...process.env, ...env } : undefined,
       windowsHide: true,
       detached: !win,
       stdio: ["ignore", "pipe", "pipe"],

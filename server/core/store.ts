@@ -265,6 +265,7 @@ export type Message = {
 };
 export type Call = { id: string; name: string; arguments: Record<string, any> };
 export type Session = {
+  novaChecks?: string[];
   id: string;
   title: string;
   cwd: string;
@@ -1930,11 +1931,13 @@ export class Store {
     const localBrowser = placement?.localBrowser !== undefined ? placement.localBrowser : source.localBrowser;
     const browserClientId = placement?.browserClientId !== undefined ? placement.browserClientId : source.browserClientId;
     const cwd = placement ? placement.cwd : source.cwd;
+    if (source.novaChecks) assert(!localAgent && cwd === source.cwd && role === "code_agent", "验收不能切换工作区、设备或角色");
     return await this.newSession({
       cwd,
       title: summary ? `[${label}] ${summary}` : `[${label}] ${source.title}`,
       stageSource: source.id,
       phaseParent: source.id,
+      ...(source.novaChecks && { novaChecks:source.novaChecks }),
       promptCacheKey: promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
       ...(source.asyncCoordinator ? { asyncCoordinator: true } : {}),
       phaseRole: role,

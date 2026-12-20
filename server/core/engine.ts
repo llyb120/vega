@@ -4658,6 +4658,9 @@ export class Engine {
       };
     }
     try {
+      if (session.novaChecks) assert(!session.asyncCoordinator && specialist === "code_agent" && !session.phaseRole &&
+        !session.localAgent && !session.relayComputer && Object.keys(call.arguments).every(k=>k==="task"),
+        "独立验收只能在旧调度的原工作区新建内置编码阶段");
       assert(!session.asyncCoordinator || specialist !== "code_agent", MAIN_OWNS_CODING);
       assert(!session.phaseRole && (session.scene || "lightweight") === "lightweight", "阶段专家不能直接互转；先交回轻量主控，由主控调用下一阶段。");
       assert(call.arguments?.browserTask === undefined, "不支持 browserTask；请只传 task，由轻量主控按需委派下一阶段。");

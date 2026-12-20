@@ -9,6 +9,7 @@ import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
 import { REVIEW_MEMORY_KIND } from "./store";
 import { Context } from "./context";
+import { beforeVerification } from "./nova-git";
 import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addReviewReminder, isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
@@ -2797,6 +2798,18 @@ export class Employee {
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
+  /** Reserve the exact workspace while a stopped Nova handoff takes its snapshot.
+   * Does not change task status or park a running task. A writer on any Bot in the
+   * same scope precludes the snapshot; new writers observe the ordinary lease. */
+  async withNovaSnapshot<T>(ownerId: string, task: Task, fn: () => Promise<T>): Promise<T> {
+    const {key,container}=await resolveWorkspaceLock({ownerId,cwd:task.cwd} as Session,task.cwd);
+    const root=this.root || this, writers=root.writers;
+    const lease: WorkspaceWriter={taskId:"nova-snapshot:"+task.id,hold:false};
+    assert(!container && !workspaceConflicts(writers,key,lease.taskId).length,"任务范围仍有工作区写入");
+    writers.set(key,lease);
+    try { return await fn(); }
+    finally { if(writers.get(key)===lease) { writers.delete(key); this.notifyWorkspaceWaiters(); } }
+  }
   async claimWorkspace(
     session: Session,
     hold = false,
@@ -4410,6 +4423,7 @@ export class Employee {
   private attachToChain(s: EmployeeState, source: Task, relation: TaskEdgeKind, branchLabel?: unknown, explicitChainTitle?: unknown): TaskChainFields {
     const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(source.sealedFrom || "");
     const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
+    assert(!source.novaTaken, SEALED_MESSAGE);
     const allowSealedRetry =
       source.status === "sealed" &&
       relation === "retry" &&
@@ -5299,6 +5313,7 @@ export class Employee {
                     "周期定时任务派发独立任务时不能以定时子任务或定时派生任务作为父节点建链",
                   );
                 }
+                assert(!source.novaTaken, SEALED_MESSAGE);
                 const effectiveStatus = source.status === "sealed" ? (source.sealedFrom || "sealed") : source.status;
                 const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(effectiveStatus);
                 const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
@@ -9517,6 +9532,10 @@ export class Employee {
         cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined,
         cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
       if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id) || this.sleepCancelledTasks.has(planned.id)) return;
+      if (planned.novaVerify) {
+        assert(cfgOwnerId && cfgOwnerId === initial.ownerId && !computer && !externalCoding(cfg as Config), "独立验收需要当前账户的 Vega 内置编码环境");
+        await beforeVerification(this.store, cfgOwnerId, this.employeeId, planned);
+      }
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
         const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });
         if (cloud) {
@@ -9536,6 +9555,9 @@ export class Employee {
         try {
           const stored = await this.store.session(session);
           assert(stored.taskId === planned.id && (!stored.employeeId || stored.employeeId === this.employeeId), "Execution session belongs to another task or employee");
+          if (planned.novaVerify) assert(stored.cwd === planned.cwd && !stored.localAgent && !stored.relayComputer &&
+            !stored.phaseRole && JSON.stringify(stored.novaChecks) === JSON.stringify(planned.novaVerify.checks),
+            "送验会话绑定已变化，不能恢复");
           stored.employeeId = this.employeeId;
           asyncCoordinator = !!stored.asyncCoordinator;
           checkpointSeq = stored.checkpointSeq || 0;
@@ -9550,7 +9572,8 @@ export class Employee {
           scene = stored.scene;
           await this.store.saveSession(stored);
         }
-        catch {
+        catch (error) {
+          if (planned.novaVerify) throw error; // Never replay a restricted check in a replacement conversation.
           lostSession = session;
           notes.push("原执行会话缺失或不可读，保留任务与计划，改用新执行上下文；先核对外部回执，无法核验则task_ask_user，不得重放提交。");
           session = "";
@@ -9573,6 +9596,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
+          ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
           ...(enable ? { asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
