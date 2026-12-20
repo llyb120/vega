@@ -3,8 +3,11 @@ export const BACKGROUND_GRACE_MS = 2_000;
 // Sub-second grace window when contended and the oldest pending background operation has already run >= BASH_YIELD_SECS.
 export const BACKGROUND_ADAPTIVE_GRACE_MS = 250;
 
+export type JobOutcome = { id: number; identity: string; exit: number | null };
+
 /** A tool's result handle. Abort stops observation, not the operation; observing must never replay it. */
 export type BackgroundResult = {
+  outcomes?(): JobOutcome[];
   wait(signal: AbortSignal): Promise<string | undefined>;
   /** Drop the receipt only after it has been saved to the original session. */
   acknowledge?(): void;
@@ -21,7 +24,7 @@ export function backgroundResultText(text?: string) {
 
 export type TaskSuspensionKind = "background" | "quantum" | "backoff";
 
-export type TaskSuspension = Pick<BackgroundResult, "acknowledge" | "format"> & {
+export type TaskSuspension = Pick<BackgroundResult, "acknowledge" | "format" | "outcomes"> & {
   kind?: TaskSuspensionKind;
   /** Preserve the host receipt marker if a contended task resumes outside the engine. */
   backgroundReceipt?: boolean;
@@ -51,6 +54,7 @@ export function raceBackgroundResults(handles: BackgroundResult[], coalesceMs = 
   let winners: Array<{ handle: BackgroundResult; text: string }> = [];
   return {
     oldestStartedAt,
+    outcomes: () => winners.flatMap(w => w.handle.outcomes?.() || []),
     format: (text?: string) => text ?? backgroundResultText(),
     wait: async (signal: AbortSignal): Promise<string | undefined> => {
       if (signal.aborted || !handles.length) return undefined;

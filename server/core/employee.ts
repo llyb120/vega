@@ -7133,6 +7133,7 @@ export class Employee {
                 const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
                 const msg = await this.store.append(marker.session, {
                   role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
+                  ...(live.wait.outcomes && { backgroundJobs:live.wait.outcomes() }),
                 });
                 marker.ready = true;
                 target.status = "queued";
@@ -9106,6 +9107,7 @@ export class Employee {
               const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
               const message = await this.store.append(marker.session, {
                 role: "user", text: deliveredText, ...(live.wait.backgroundReceipt && { backgroundReceipt: true }),
+                  ...(live.wait.outcomes && { backgroundJobs:live.wait.outcomes() }),
               });
               marker.ready = true;
               task.status = (task.nextCheckAt || 0) > now ? "deferred" : "queued";
@@ -9549,7 +9551,7 @@ export class Employee {
           scene,
           model,
           taskId: planned.id,
-          codingAdvisersV1: true,
+          codingAdvisersV1: true, codingDesignV2: true,
           ...(enable ? { asyncCoordinator: true } : {}),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),

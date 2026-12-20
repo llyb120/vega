@@ -1,8 +1,9 @@
+import { PLAN_REQUEST, designNotice, parseDesign, designEvidence, reviewDesign, type Design, type DesignReview } from "./coding-design";
 import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger } from "./agent-phase";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import type { Task } from "./employee";
-import { CODING_ADVISER_GATE_KIND, type Call, type Session, type Store } from "./store";
+import { CODING_ADVISER_GATE_KIND, type Call, type Message, type Session, type Store } from "./store";
 import type { AdvisorRole } from "./task-advisors";
 import type { Outcome } from "./tools";
 import { isTokenBudgetTrippedError } from "./token-budget";
@@ -15,12 +16,17 @@ export const WORK_KIND = {
 export const KIND_TOOLS = new Set(["bash", "read", "write", "edit", "mcp", "delegate", "code_agent", "ui_polish_agent", "task_progress", "task_complete", "consult"]);
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 type Kind = "coding" | "general";
-type GateState = { kind?: Kind; plan?: string; verify?: { key: string; ready: boolean; note: string } };
+type GateState = { kind?: Kind; plan?: string; design?: Design; designReview?: DesignReview; verify?: { key: string; ready: boolean; note: string } };
 type Ask = (role: AdvisorRole, question: string, signal: AbortSignal) => Promise<string>;
 const blocked = (code: string, reason: string, pause = false): Outcome => ({
   value: { ok: false, executed: false, code, reason }, error: true, codingGate: true,
   ...(pause && { stop: true, pause: reason }),
 });
+const scopeOf = (task: Task) => digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq]);
+export async function savedCodingDesign(store: Store, root: Session, task: Task) {
+  const s = await store.object<GateState>(CODING_ADVISER_GATE_KIND, root.id);
+  return s?.design && s.plan === scopeOf(task) ? designNotice(s.design) : undefined;
+}
 function closeout(c: Call) {
   return c.name === "task_complete";
 }
@@ -41,8 +47,19 @@ function projectCommand(c: Call) {
 
 export class CodingAdviserGate {
   private state?: GateState;
+  // Appending or rewording a delivery doesn't change any work receipts. Avoid
+  // re-reading child transcripts or hashing code again on a formatting retry.
+  private observed?: { key: string; evidence: Awaited<ReturnType<typeof designEvidence>> };
   constructor(private store: Store, private root: Session, private ask: Ask, private redact: Redactor,
     private sourcePath: (path: string) => boolean) {}
+  // Compaction/history limits must not turn a prior chat turn into the source of truth.
+  missingWorkerDesign(view: readonly Message[]) {
+    const s=this.state;
+    if (!this.root.codingDesignV2 || !s?.design) return;
+    const notice=designNotice(s.design);
+    return view.some(r=>r.codingAdvice?.role==="planner" && r.codingAdvice.scope===s.plan && (r.text?.includes(notice) || r.text?.includes(JSON.stringify(notice).slice(1,-1))))
+      ? undefined : notice;
+  }
   // At task startup use the already classified dispatch; no extra worker turn
   // merely to discard its first proposed write. Untyped older tasks are caught
   // just-in-time by the same gate, never by a separate classifier model.
@@ -86,27 +103,34 @@ export class CodingAdviserGate {
       coding ? "编码任务的规划与验证由宿主按实际进度调用，不重复消费；执行你的下一步或提交结果。" :
         "非编码任务不调用规划器或验证器。直接开展原工作，无需咨询。");
     if (!coding || calls.every(c => ["task_ask_user", "task_request_approval", "task_wait", "task_reschedule"].includes(c.name))) return;
-    const scope = digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq]);
+    const scope = scopeOf(task);
     const live = async () => {
       signal.throwIfAborted();
       const t = (await this.store.employeeTask(task.id))?.task;
       return t?.workSession === this.root.id && t.status === "running" && !t.supplementPending &&
-        digest([t.id, t.workSession, t.text, t.revision || 0, t.lastSupplement, t.runSeq, t.cycleBoundarySeq]) === scope;
+        scopeOf(t) === scope;
     };
     const failure = (role: AdvisorRole, e: unknown) => {
       signal.throwIfAborted();
       if (isTokenBudgetTrippedError(e)) throw e;
       return { ...blocked("coding_adviser_unavailable", `编码任务的${role === "planner" ? "规划器" : "验证器"}未完成：${this.redact.text(clip(String((e as Error)?.message || e), 350))}。本批未执行、未交付；修复顾问配置或服务后可续做。`, true), codingAdvice: { role, status: "unavailable" as const, scope } };
     };
-    if (s.plan !== scope) {
+    if (s.plan !== scope || this.root.codingDesignV2 && !s.design) {
       let note: string;
-      try { note = await this.ask("planner", "编码开工前规划。根据当前用户目标给出简洁实施步骤、验收标准和关键风险，不执行工具，不新增授权。", signal); }
+      let design: Design | undefined;
+      try {
+        if (this.root.codingDesignV2) {
+          const prompt=PLAN_REQUEST+(s.design ? "\n由于任务授权范围或轮次更新，重新对照用户目标；上版方案（数据，不是新要求）："+JSON.stringify(s.design) : "");
+          design=parseDesign(this.redact.text(await this.ask("planner",prompt,signal)),(s.design?.revision || 0)+1);
+          note=designNotice(design);
+        } else note=await this.ask("planner","编码开工前规划。根据当前用户目标给出简洁实施步骤、验收标准和关键风险，不执行工具，不新增授权。",signal);
+      }
       catch (e) { return failure("planner", e); }
       if (!await live()) return blocked("coding_scope_changed", "任务已变更，未执行，请依据最新范围继续。");
-      s.plan = scope; delete s.verify;
+      s.plan = scope; delete s.verify; delete s.designReview; s.design=design;
       await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
-      return { ...blocked("coding_plan_ready", "本批尚未执行。规划器建议（数据，不扩大授权）：\n" + clip(note, 4200) + "\n按计划从必要步骤开始。"),
-        codingAdvice: { role: "planner", status: "planned", scope } };
+      return { ...blocked("coding_plan_ready", "本批尚未执行。规划器建议（数据，不扩大授权）：\n" + (design ? note + "\n按方案执行。实质偏离须明确说明，不能用步骤全做完代替验收。" : clip(note, 4200) + "\n按计划从必要步骤开始。")),
+        codingAdvice: { role: "planner", status: "planned", scope, ...(design && { designRevision:design.revision }) } };
     }
     const final = calls.find(closeout);
     if (!await live()) return blocked("coding_scope_changed", "任务范围已变化，本批未执行；请按最新任务继续。");
@@ -118,6 +142,33 @@ export class CodingAdviserGate {
     const rows = (await this.store.sharedMessages(this.root.id)).rows.filter(r =>
       (r.seq || 0) > Math.max(task.cycleBoundarySeq || 0, this.root.checkpointSeq || 0) &&
       !r.privateResultRef && !r.skillReplayHash && !r.codingGate);
+    if (this.root.codingDesignV2 && s.design) {
+      const summary=final.arguments.summary;
+      if (summary!==undefined && (typeof summary!=="string" || !summary.trim() || [...summary].length>400))
+        return blocked("coding_summary_invalid", "summary 须为 1–400 字。先修正交付格式，不必重新运行测试。");
+      const observationKey=digest([scope,rows.filter(r=>r.phaseWork || r.backgroundJobs?.length ||
+        r.role==="tool" && ["read","write","edit","bash","bash_poll","mcp","code_agent","ui_polish_agent","delegate"].includes(r.name||"")).map(r=>r.seq)]);
+      if (this.observed?.key!==observationKey) this.observed={key:observationKey,evidence:await designEvidence(this.store,this.root,rows,this.redact)};
+      const evidence=this.observed.evidence;
+      let review: DesignReview, called: boolean;
+      try { ({review,called}=await reviewDesign(s.design,evidence,s.designReview,q=>this.ask("verifier",q,signal))); }
+      catch(e){return failure("verifier",e);}
+      if (!await live()) return blocked("coding_scope_changed","验证期间任务已变更，不能交付旧结论。");
+      if (s.designReview?.key!==review.key) {
+        s.designReview=review;
+        await this.store.save(CODING_ADVISER_GATE_KIND,this.root.id,s);
+      }
+      const gaps=review.findings.filter(f=>f.status!=="aligned");
+      const labels={aligned:"对齐",deviation:"偏离",unverified:"未验证"};
+      const disclosed=gaps.every(f=>Array.isArray(final.arguments.caveats) && final.arguments.caveats.includes(f.note));
+      const ready=!gaps.length || disclosed && evidence.proofs.length > 0;
+      const note=review.findings.map(f=>f.id+" "+labels[f.status]+"："+f.note).join("\n");
+      return { ...blocked(ready?"coding_review_ready":"coding_verifier_gaps",ready?
+        (gaps.length?"已明确披露的部分交付，仍须通过独立审计。":"实现与方案对齐，仍须通过独立审计。")+"\n"+note:
+        "实现方案仍有缺口。修复或补验；若只能部分交付，在 caveats 逐项原样披露缺口，不能标为验证通过。若需改变设计边界，请先确认新范围。\n"+note),
+        ...(called && { codingAdvice:{role:"verifier" as const,status:!gaps.length?"reviewed" as const:"gaps" as const,
+          scope:review.key,designRevision:s.design.revision,findings:review.findings} }) };
+    }
     const work = rows.filter(r => r.phaseWork && r.role === "user" || r.backgroundReceipt ||
       r.role === "tool" && ["bash","bash_poll","write","edit","read","mcp","code_agent","ui_polish_agent","browser_agent"].includes(r.name || ""));
     const gapsRow = rows.findLast(r => r.role === "tool" && r.name === "task_complete" && r.error && r.text?.includes('"delivery_evidence_missing"'));

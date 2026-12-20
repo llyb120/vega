@@ -117,8 +117,8 @@ async function runEmployeeTask(engine: Engine, store: Store, cwd: string, text: 
   });
   emp.busy.set(job.id, { computer: false, session: "" });
   const provider = engine.providers.chat;
-  engine.providers.chat = (...args) => args[10] === "planner" ? Promise.resolve({role:"assistant",text:"Plan the fixture first."}) :
-    args[10] === "verifier" ? Promise.resolve({role:"assistant",text:'{"ready":true,"note":"Reviewed fixture receipts."}'}) : provider.apply(engine.providers, args);
+  engine.providers.chat = (...args) => args[10] === "planner" ? Promise.resolve({role:"assistant",text:JSON.stringify({approach:"Exercise the existing phase machinery.",criteria:[{decision:"Reuse the assigned phase.",acceptance:"Inspect its real work."}]})}) :
+    args[10] === "verifier" ? Promise.resolve({role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"unverified",note:"Fixture does not assert implementation conformance.",refs:[]}]})}) : provider.apply(engine.providers, args);
   try { await emp.run(emp.task(await emp.state(), job.id)); } finally { engine.providers.chat = provider; }
   const updated = emp.task(await emp.state(), job.id);
   const parentSession = await store.session(updated.workSession!);
@@ -368,6 +368,9 @@ test("P0-2 + P0-3: code_agent bash-edited file in git repo populates git-diff fi
     }
 
     codeTurns++;
+    if (codeTurns === 1) assert(messages.some(m => m.role === "user" &&
+      m.text?.includes("实现方案 v1") && m.text.includes("Reuse the assigned phase.")),
+      "a native coding specialist receives the durable design, even with separate model history");
     if (messages.some((m) => m.runtime === "dynamic" && m.text?.includes("当前浏览器："))) {
       sawBrowserLineInCodeDynamic = true;
     }

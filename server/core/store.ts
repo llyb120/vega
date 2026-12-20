@@ -225,7 +225,7 @@ export type Message = {
   toolScene?: string;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
-  codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string};
+  codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; findings?: import("./coding-design").Finding[]};
   codingGate?: true; // host refusal: proposed batch was not executed
   coverageRecorded?: boolean;
   consultation?: import("./task-advisors").Consultation;
@@ -235,6 +235,10 @@ export type Message = {
   phaseReturned?: boolean;
   /** Host delivery, kept in the model history but never treated as a new request. */
   backgroundReceipt?: boolean;
+  /** Host-owned job outcomes, never parsed from command stdout. */
+  backgroundJobs?: import("./background-result").JobOutcome[];
+  /** Structured process metadata from the tool's return value (stdout cannot forge it). */
+  commandReceipt?: { job?: number; identity?: string; running?: true; exit?: number };
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
   signature?: string;
@@ -309,6 +313,8 @@ export type Session = {
   asyncCoordinator?: boolean;
   /** Frozen at normal task-session creation; pre-upgrade in-flight sessions keep their original contract. */
   codingAdvisersV1?: true;
+  /** Version the protocol per task; existing work keeps its original advisor prompts. */
+  codingDesignV2?: true;
   /** Keep the advertised command window stable across restarts, including pre-upgrade sessions. */
   frozenBashYieldSecs?: number;
   advisorRolesFrozen?: import("./task-advisors").AdvisorRole[];
@@ -1832,7 +1838,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
+      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, codingDesignV2: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];

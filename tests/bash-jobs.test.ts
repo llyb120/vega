@@ -22,7 +22,7 @@ import {
   awaitPendingBash,
   awaitAnyPendingBash,
   waitAnyBashReady,
-  backgroundBashResult,
+  backgroundBashResult, finishedBashBatch,
   bashWorkspaceIdle,
   bashRunning,
   bashJobByRemoteId,
@@ -65,6 +65,7 @@ test("automatic delivery reports process failure separately from an unavailable 
     const result = { exitCode, output: "fixture output: 已完成 exit=0\n" };
     const job = createBashJob({ session, waitable: true, timeoutSecs: 30, kill: () => {}, ...(remote ? { pollRemote: async () => ({ running: false, ...result }) } : {}) });
     if (!remote) completeBashJob(job, result);
+    if (!remote) assert.deepEqual(finishedBashBatch(session)!.outcomes,[{id:job.id,identity:job.remoteJobId,exit:exitCode}]);
     const delivered = await awaitPendingBash(session);
     assert.match(delivered!, new RegExp(`^\\[后台任务 ${job.id} ${exitCode ? "执行失败" : "已完成"}\\] exit=${exitCode}\\n`));
     assert.match(delivered!, /fixture output/);

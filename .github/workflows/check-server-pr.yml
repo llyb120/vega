@@ -38,6 +38,7 @@ jobs:
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000
+          tests/coding-design.test.ts
           tests/coding-adviser-gate.test.ts
           tests/employee-scenes.test.ts
           tests/engine-phase-recovery.test.ts
