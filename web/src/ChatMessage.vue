@@ -39,6 +39,7 @@ const props = defineProps({
   loadStepOutput: Function,
   loadTask: Function,
   reportApi: Function,
+  canAcceptInterim: Boolean,
   quotable: Boolean,
   rememberable: Boolean,
   rememberAction: Function,
@@ -208,6 +209,22 @@ const canReviewReport = computed(() => {
   return props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
     (snapshot.status === "done" || receipt.value) && statusOf(snapshot) === "done";
 });
+const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = ref("");
+const offered = computed(() => {
+  const t = linkedTask.value, v = props.message.interimVersion;
+  return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v &&
+    ["running", "waiting"].includes(t.status) && (props.groupId ? t.canControl : props.canAcceptInterim) && acceptedVersion.value !== v;
+});
+async function acceptInterim() {
+  if (!offered.value || acceptingInterim.value) return;
+  const id = linkedTaskId.value, version = props.message.interimVersion;
+  acceptingInterim.value = true; interimError.value = "";
+  try {
+    await props.reportApi(reportPath(id, true), "POST", { id, action: "accept_interim", text: version });
+    acceptedVersion.value = version;
+  } catch (error) { interimError.value = error?.message || "未能接受这版，请查看最新任务状态。"; }
+  finally { acceptingInterim.value = false; }
+}
 function reportPath(id, control = false) {
   const member = encodeURIComponent(props.employeeId), task = encodeURIComponent(id);
   if (props.groupId) return `/groups/${encodeURIComponent(props.groupId)}/tasks/${member}/${task}`;
@@ -444,6 +461,8 @@ onBeforeUnmount(() => {
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
           <PreviewCard v-if="stepOutput.preview" :preview="stepOutput.preview" />
         </template>
+        <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
+        <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">
           <button v-if="showStepLink" type="button" class="chat-bubble-link chat-step-output" :aria-label="'查看步骤产物：' + (stepOutput.label || '任务详情')" :disabled="!canOpenStep && (!loadStepOutput || stepLoading)" @click="openStep">
             <Icon name="file" :size="13" />

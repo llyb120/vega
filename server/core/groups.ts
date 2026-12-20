@@ -1,3 +1,4 @@
+import { currentInterim } from "./interim-delivery";
 import type { Engine } from "./engine";
 import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
@@ -1034,6 +1035,8 @@ export class Groups {
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
+      ...(!mine && currentInterim(task) && { interimDelivery: { version: task.interimDelivery!.version,
+        facts: task.interimDelivery!.facts.map(f => ({ text: f.text })), limits: task.interimDelivery!.limits } }),
       requester: task.group!.requester,
       canControl,
       canApprove,
@@ -1109,7 +1112,7 @@ export class Groups {
         ? "只读账号不能审批或回复群任务"
         : "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务",
     );
-    check(["stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
+    check(["accept_interim", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
       { id: taskId, action: input.action, text: input.text, ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },

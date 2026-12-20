@@ -10,6 +10,8 @@ import { Tools } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import type { Task } from "../server/core/employee";
 
+import { makeInterim } from "../server/core/interim-delivery";
+
 const owner = { id: "u1", role: "operator" }, requester = { id: "u2", role: "operator" }, member = { id: "u3", role: "operator" }, viewer = { id: "u4", role: "viewer" };
 async function fixture() {
   const store = await Store.open(":memory:");
@@ -408,4 +410,27 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
     );
     assert.equal((await employee.findTask(personalChild.value.id))!.group, undefined, "running personal task spawns personal tasks only");
   } finally { employee.busy.clear(); await close(); }
+});
+
+test("group phase delivery stays scoped: viewers/members cannot accept, requester sees no private refs and must choose the exact revision", async () => {
+  const { engine, employee, group, shared, close } = await fixture();
+  try {
+    let version = "";
+    await employee.update(state => {
+      const t = employee.task(state,shared.id);
+      t.status = "running";
+      t.interimDelivery = makeInterim(t,{facts:[{text:"一项样本已确认",refs:["main#123"]}],limits:["另一项尚未核实"]},Date.now());
+      version = t.interimDelivery.version;
+    });
+    const card = (await engine.groups.tasks(requester,group.id)).members[0].tasks.find(t => t.id === shared.id) as any;
+    assert.equal(card.interimDelivery.version,version);
+    assert.equal(card.interimDelivery.facts[0].refs,undefined);
+    assert.equal(card.interimDelivery.session,undefined);
+    const accept = (user: typeof owner, text: string) => engine.groups.controlTask(user,group.id,employee.employeeId,shared.id,{action:"accept_interim",text});
+    for (const user of [member,viewer]) await assert.rejects(accept(user,version),{statusCode:403});
+    await assert.rejects(accept(requester,"stale"),/过期/);
+    await accept(requester,version);
+    assert.equal((await employee.findTask(shared.id))!.deliveryQuality,"partial");
+    assert.equal((await employee.findTask("task-private"))!.status,"waiting");
+  } finally { await close(); }
 });
