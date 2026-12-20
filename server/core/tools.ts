@@ -396,7 +396,7 @@ import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
 import type { DeliveryReview } from "./delivery-review";
 import { ROLES } from "./task-advisors";
-import { SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
+import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
   BASH_YIELD_SECS,
   bashYieldSecs,
@@ -971,6 +971,7 @@ export class Tools {
     if (this.offersPhaseTools && this.session.phaseToolsFrozen) {
       const frozen = this.session.phaseToolsFrozen, available = this.availablePhaseTools();
       const disabled = frozen.filter(n => !available.includes(n)), added = available.filter(n => !frozen.includes(n));
+      if (this.session.asyncCoordinator && disabled.includes("code_agent")) notices.push(MAIN_OWNS_CODING);
       if (disabled.length) notices.push(`[阶段配置已变更] 当前不能调用：${disabled.join("、")}。`);
       if (added.length) notices.push(`[阶段配置已变更] 新会话可用：${added.join("、")}；当前会话不增加工具。`);
     }
@@ -980,7 +981,7 @@ export class Tools {
   private freezeWrite?: Promise<void>;
   coalesceSessionSave = false;
   private availablePhaseTools() {
-    return Object.entries({ coding: "code_agent", computer: "browser_agent", ui_polish: "ui_polish_agent" })
+    return Object.entries(this.session.asyncCoordinator ? SCENES : { coding: "code_agent", ...SCENES })
       .filter(([scene]) => sceneAvailable(this.config, scene) && (!this.session.readOnly || (scene === "coding" && !externalCoding(this.config))))
       .map(([, name]) => name);
   }
@@ -1297,7 +1298,6 @@ export class Tools {
             scene: { type: "string", enum: scenes }, task: { type: "string", maxLength: 8000 },
             scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
             cwd: { type: "string", description: "目标工作目录绝对路径" },
-            readOnly: { type: "boolean", description: "仅编码可用" },
             coverage: { type: "boolean", description: "多项需求、代码模块、测试矩阵、页面、视觉或数据核查时启用。专家增量维护带证据的清单并反向查漏。" },
             contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
           }, ["scene", "task"]),

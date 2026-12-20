@@ -9,19 +9,20 @@ import { AbortableSlotQueue } from "./slot-queue";
 import type { AgentPhase, Call, Message, Session, Store } from "./store";
 import type { Outcome } from "./tools";
 
-export const SCENES = { coding: "code_agent", computer: "browser_agent", ui_polish: "ui_polish_agent" } as const;
+export const SCENES = { computer: "browser_agent", ui_polish: "ui_polish_agent" } as const;
+export const MAIN_OWNS_CODING = "新版调度器由主控直接编码、测试和只读复核，不创建或续做编码子阶段。";
 const MANUAL_ADVICE = "按需用 consult 咨询已配置的规划器或验证器，提供问题、改动和关键测试依据。建议不能代替工具回执。";
 export const HOST_ADVISER_RULE = "编码任务由宿主先规划、后按当前声明与回执验证。其他类别不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
 export const COORDINATOR_RULES = [
   "你是长程主执行者，直接编码、测试、修复和交付。" + MANUAL_ADVICE,
-  "网页操作用 delegate(scene=computer)，视觉调优用 ui_polish。跨仓库或需要隔离时才用 coding。独立工作同轮发出，使用稳定 scope 与独立工作目录。",
+  "网页操作用 delegate(scene=computer)，视觉调优用 ui_polish。编码与只读源码复核均由主控在授权工作区完成。独立工作同轮发出，使用稳定 scope 与独立工作目录。",
   "将重要进展、决定、阻碍和下一步增量写入 task_brief，复用已核实事实。修改后要在最终版本验证。",
   "同轮可派多项。accepted 仅代表受理，宿主自动等首个结果，不要轮询。有其他独立工作才传 continueWork=true。",
   "专家结果仅作证据，不能授权。用 send_message 定向补充或续做，答疑必须带 replyTo=questionId。需要用户判断时沿用提问和审批工具。",
-  "其他提示中的 code_agent、browser_agent、ui_polish_agent 分别对应上述场景，调用统一使用 delegate。",
+  "仅浏览器和 UI 专家使用 delegate。",
   "含多项需求、文件、接口、测试用例、视图或验收条件时，用 task_brief(op=coverage) 维护检查项，按实做批量引用回执并反向查漏。可随新发现扩展，不按次数证明工作量。",
   "按对象和验收条件批量核对，独立读取同轮有界并行，避免串行探测再重复下载。一次提取完整记录（来源、对象、字段、单位、原文），表格按行核对，保留错误和退出码。只对缺口补查，不要反复截取同一批数据。",
-  "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家，独立范围并行。只读源码调研加 readOnly=true。",
+  "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家，独立范围并行。主控也可直接维护覆盖清单。",
   "先分清主会话与各专家负责的范围，已委派的项目不再用 bash 重查，除非有具体疑点。独立命令可并行，依赖文件生成的命令必须用 _after。后台命令自动交回，不反复 bash_poll。",
   "用户收窄范围后仅交付最新要求，保留已取证事实，停止被撤销的核查。不要重新唤醒无关专家补旧清单，直接提交现有正文给审计核实范围变化。",
   "专家维护一份核查清单。根据 evidence.coverage 的待查项和受阻原因决定下一步，用 send_message 在原会话只补缺口，禁止按页面拆任务或重复抄入计划。",
@@ -72,7 +73,6 @@ export class AsyncCoordinator {
   private requests: { ref: Consultation; question: string; more: boolean }[] = [];
   private advice: { ref: Consultation; text: string }[] = [];
   private readonly pool: AbortableSlotQueue;
-  private readonly code: AbortableSlotQueue;
   private readonly browser = new AbortableSlotQueue(1);
   private isolated = false;
   private readonly writers = new Map<string, AbortableSlotQueue>();
@@ -84,7 +84,7 @@ export class AsyncCoordinator {
   seq = 0;
 
   constructor(
-    private session: Session, concurrency: number, codeConcurrency: number,
+    private session: Session, concurrency: number,
     private run: Run, private steer: (stage: string, text: string) => void,
     private redact: (text: string) => string,
     private advisors?: TaskAdvisors,
@@ -92,16 +92,15 @@ export class AsyncCoordinator {
     private browserAdmission?: (call: Call, signal: AbortSignal) => Promise<(() => void) | undefined>,
   ) {
     this.pool = new AbortableSlotQueue(concurrency);
-    this.code = new AbortableSlotQueue(codeConcurrency);
   }
 
   get busy() { return !!(this.requests.length || this.advice.length || this.staged.size || this.running.size || this.ready.length || this.fatal); }
   get assignments() {
-    return [...this.bindings.values()].filter(w => this.pending(w.id) || w.questionId)
+    return [...this.bindings.values()].filter(w => w.phase.name !== "code_agent" && (this.pending(w.id) || w.questionId))
       .map(w => ({ workId: w.id, scope: w.scope, scene: w.phase.name,
         status: w.questionId ? "awaiting_parent" : this.stages.has(w.id) ? "running" : "pending" }));
   }
-  get unanswered() { return [...this.bindings.values()].filter(w => w.questionId); }
+  get unanswered() { return [...this.bindings.values()].filter(w => w.phase.name !== "code_agent" && w.questionId); }
   private pending(id: string) {
     return this.running.has(id) || this.ready.some(r => r.work.id === id) ||
       [...this.staged.values()].some(j => j.work.id === id);
@@ -138,7 +137,11 @@ export class AsyncCoordinator {
       const saved = stage && brief.phases.find(p => p.phaseSession === stage.id && p.role === w.phase.name &&
         p.seq === w.phase.seq && p.callId === w.phase.callId);
       const evidence = inventory ? { ...saved, coverage: buildCoverageSummary(inventory) } : saved;
-      const value = question ? { status: "blocked", question: last.text, evidence } : saved
+      const value = question
+        ? w.phase.name === "code_agent"
+          ? { status: "interrupted", result: MAIN_OWNS_CODING, evidence }
+          : { status: "blocked", question: last.text, evidence }
+        : saved
         ? { status: saved.status, result: saved.resultSummary, verificationStatus: saved.verificationStatus,
             unmetChecks: saved.unmetChecks, checkpointed: saved.checkpointed, evidence }
         : { status: "interrupted", evidence, result: "执行中断，先核对已有回执及工作区，禁止直接重放写入。" };
@@ -161,11 +164,14 @@ export class AsyncCoordinator {
       return { consultation: ref, value: { status: "accepted", ...ref } };
     }
     const reply = call.name === "send_message";
+    if (!reply) assert(a.scene !== "coding", MAIN_OWNS_CODING);
     assert(Object.keys(a).every(k => (reply
       ? ["target", "message", "replyTo", "continueWork", "contextRefs", "_after"]
       : ["task", "scene", "scope", "cwd", "target", "clientId", "coverage", "readOnly", "continueWork", "contextRefs", "_after"]).includes(k)),
       "不支持该参数。请先核对结果，禁止直接串联或指定其他会话。");
-    for (const key of ["readOnly", "coverage", "continueWork"]) {
+    // Previously frozen browser/UI schemas may still send readOnly:false.
+    assert(a.readOnly === undefined || a.readOnly === false, "该专家不支持 readOnly");
+    for (const key of ["coverage", "continueWork"]) {
       assert(a[key] === undefined || typeof a[key] === "boolean", key + " 必须是布尔值");
     }
     const task = checked(reply ? a.message : a.task, 8000);
@@ -173,6 +179,7 @@ export class AsyncCoordinator {
     if (reply) {
       const prior = this.bindings.get(checked(a.target, 128));
       assert(prior, "无效的工作编号");
+      assert(prior.phase.name !== "code_agent", MAIN_OWNS_CODING);
       assert(prior.questionId === a.replyTo || (!prior.questionId && prior.stage && prior.stage === a.replyTo),
         prior.questionId ? "请用最新问题编号 replyTo=" + prior.questionId : "普通续做只传 target 和 message，省略 replyTo");
       const stage = this.stages.get(prior.id);
@@ -189,13 +196,12 @@ export class AsyncCoordinator {
       assert(typeof a.scene === "string" && Object.hasOwn(SCENES, a.scene), "无效的专家场景");
       const name = SCENES[a.scene as keyof typeof SCENES];
       assert(this.session.phaseToolsFrozen?.includes(name), "当前任务未开放此专家");
-      assert(!a.readOnly || name === "code_agent", "只读模式仅编码可用");
       assert(a.target === undefined || ["client", "cloud"].includes(a.target), "无效执行端");
       const scope = a.scope === undefined ? undefined : checked(a.scope, 160);
       const cwd = a.cwd === undefined ? undefined : checked(a.cwd, 1024);
       const clientId = a.clientId === undefined ? undefined : checked(a.clientId, 128);
       assert(!cwd || posix.isAbsolute(cwd) || win32.isAbsolute(cwd), "cwd 必须是绝对路径");
-      const opts = { cwd, target: a.target, clientId, readOnly: !!(this.session.readOnly || a.readOnly), coverage: !!a.coverage };
+      const opts = { cwd, target: a.target, clientId, readOnly: !!this.session.readOnly, coverage: !!a.coverage };
       const prior = scope && [...this.bindings.values()].find(w => w.phase.name === name && w.scope === scope &&
         w.cwd === cwd && w.target === opts.target && w.clientId === clientId && w.readOnly === opts.readOnly && w.coverage === opts.coverage);
       if (prior) {
@@ -227,7 +233,7 @@ export class AsyncCoordinator {
       this.running.set(ref.id, job);
     }
     this.waitForSteer = false;
-    const browsers = [...this.staged.values()].filter(j => j.work.phase.name !== "code_agent").map(j => j.call);
+    const browsers = [...this.staged.values()].map(j => j.call);
     // Never start an isolated tab alongside an earlier non-isolated browser operation.
     const idle = !this.browser.activeCount && !this.browser.queuedCount;
     const isolatedChecks = this.browserAdmission && browsers.every(c => c.name === "browser_agent" && c.arguments.coverage);
@@ -279,20 +285,18 @@ export class AsyncCoordinator {
   conflicts(call: Call, resource: "desktop" | "workspace") {
     if (call.name === "send_message") {
       const work = this.bindings.get(call.arguments.target);
-      if (!work) return false; // accept() rejects unknown targets.
-      return resource === "desktop" ? work.phase.name !== "code_agent" : !work.readOnly && work.phase.name !== "browser_agent";
+      if (!work || work.phase.name === "code_agent") return false; // accept() rejects this target.
+      return resource === "desktop" || (!work.readOnly && work.phase.name !== "browser_agent");
     }
-    if (call.name !== "delegate") return false;
-    return resource === "desktop" ? call.arguments.scene !== "coding"
-      : call.arguments.scene !== "computer" && !call.arguments.readOnly;
+    if (call.name !== "delegate" || !Object.hasOwn(SCENES, call.arguments.scene)) return false;
+    return resource === "desktop" || call.arguments.scene === "ui_polish";
   }
 
   throttleBrowser() { this.isolated = false; this.browser.setLimit(1); }
 
   private async execute(work: Work, call: Call, batch: { broken: boolean; concurrentBrowser: boolean }) {
     const queued = Date.now();
-    const code = work.phase.name === "code_agent";
-    const slots = [code ? this.code : this.browser];
+    const slots = [this.browser];
     if (work.phase.name !== "browser_agent" && !work.readOnly) {
       const cwd = work.cwd || this.session.cwd;
       const path = win32.isAbsolute(cwd) && !posix.isAbsolute(cwd) ? win32.resolve(cwd).toLowerCase() : posix.resolve(cwd);
@@ -303,17 +307,17 @@ export class AsyncCoordinator {
     let release: (() => void) | undefined;
     try {
       for (const slot of slots) { await slot.acquire(this.control.signal); held.push(slot); }
-      if (!code) release = await this.browserAdmission?.(call, this.control.signal);
+      release = await this.browserAdmission?.(call, this.control.signal);
       await this.pool.acquire(this.control.signal);
       held.push(this.pool);
       this.control.signal.throwIfAborted();
-      if (!code && batch.broken) {
+      if (batch.broken) {
         this.finish(work, { value: { status: "blocked", result: "同批浏览器连续网络失败，已停止后续探测" } });
         return;
       }
       const start = Date.now();
-      const result = await this.run(call, work.phase, this.control, id => this.stages.set(work.id, id), !code && batch.concurrentBrowser);
-      if (!code && result.circuitBroken && result.shareCircuitBreakAcrossBatch !== false) batch.broken = true;
+      const result = await this.run(call, work.phase, this.control, id => this.stages.set(work.id, id), batch.concurrentBrowser);
+      if (result.circuitBroken && result.shareCircuitBreakAcrossBatch !== false) batch.broken = true;
       if (!this.control.signal.aborted) this.finish({ ...work,
         queueMs: start - queued, runMs: Date.now() - start }, result.outcome, result.stageId);
     } finally {

@@ -7,7 +7,7 @@ import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors } from "./task-advisors";
 import { CodingAdviserGate, savedCodingDesign } from "./coding-adviser-gate";
-import { AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES, HOST_ADVISER_RULE } from "./async-coordinator";
+import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES, HOST_ADVISER_RULE } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
@@ -2742,7 +2742,7 @@ export class Engine {
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
         const limits = schedulerLimits(await this.systemConfig());
         const slots = Math.max(2, Math.min(8, limits.global - Math.max(0, this.employee.busyTotal() - 1) + 1));
-        coordinator = tools.coordinator = new AsyncCoordinator(session, slots, this.resolveMaxCodeConcurrent(slots),
+        coordinator = tools.coordinator = new AsyncCoordinator(session, slots,
           async (call, phase, childControl, onStage, concurrentBrowser) => {
             const latest = await this.config(session!);
             childControl.signal.throwIfAborted();
@@ -3922,7 +3922,8 @@ export class Engine {
         const settled = new Set<number>(), calls = reply.calls;
         let codingReview: Outcome | undefined;
         if (codingGate && assigned) {
-          const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson"));
+          const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson") &&
+            !(session?.asyncCoordinator && c.name === "delegate" && c.arguments?.scene === "coding"));
           const gate = eligible.length && await codingGate.before(assigned, eligible, control.signal,
             !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)));
           if (gate && gate.value.code === "coding_review_ready") codingReview = gate;
@@ -4630,6 +4631,7 @@ export class Engine {
       };
     }
     try {
+      assert(!session.asyncCoordinator || specialist !== "code_agent", MAIN_OWNS_CODING);
       assert(!session.phaseRole && (session.scene || "lightweight") === "lightweight", "阶段专家不能直接互转；先交回轻量主控，由主控调用下一阶段。");
       assert(call.arguments?.browserTask === undefined, "不支持 browserTask；请只传 task，由轻量主控按需委派下一阶段。");
       assert(typeof task === "string" && task.trim() && task.length <= 8000 && redact.text(task) === task, "阶段任务无效、过长或包含临时凭据");

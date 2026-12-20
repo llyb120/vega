@@ -105,7 +105,7 @@ const previewSpec = (description: string) => obj({
   entry: str("可选：入口 HTML 相对路径，默认 index.html", { minLength: 1, maxLength: 256 }),
   title: str("可选：预览卡片显示标题，1–120 字", { minLength: 1, maxLength: 120 }),
 }, ["dir"], description);
-const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。新主任务实际总是先用轻量模型判断，真正编码时委派 code_agent", { enum: ["lightweight", "coding", "轻量化", "编码"] });
+const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。类别不等于阶段：新版由主控直接编码，旧版可委派编码专家", { enum: ["lightweight", "coding", "轻量化", "编码"] });
 const vaultUrl = str("可选：当前页面或服务地址，辅助核对使用条件；通常自动参考当前浏览器观察", { minLength: 1, maxLength: 2048 });
 
 /** Branches of a request union, filtered to the commands visible in this context. */

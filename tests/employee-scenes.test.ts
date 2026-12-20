@@ -1591,10 +1591,54 @@ function approveTestReceipts(rows: readonly any[]) {
     refs: input.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }) };
 }
 
-test("async coordinator handles a question and resumes that repository before its sibling finishes", { timeout: 15000 }, async () => {
+test("new scheduler performs source review in its main session, never as a coding child", async () => {
+  const ready = await fixture();
+  const { engine, store, add, segment } = ready;
+  await enableScheduler(ready);
+  let turns = 0;
+  try {
+    engine.providers.chat = async (model, system, rows, defs, _signal, _emit, key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") return approveTestReceipts(rows);
+      assert.equal(model.selection, "p/light");
+      const schema = defs.find(d => d.name === "delegate")!.parameters.properties;
+      assert.deepEqual(schema.scene.enum, ["computer", "ui_polish"]);
+      assert(!schema.readOnly && !defs.some(d => d.name === "code_agent"));
+      assert(!system.includes("需要隔离时才用 coding"));
+      switch (++turns) {
+        case 1: return call("stale", "delegate", { scene:"coding", task:"只读独立复核", readOnly:true });
+        case 2: {
+          const receipt = (await store.messages(key!)).findLast(m => m.callId === "stale" && m.role === "tool");
+          assert(receipt?.error && !receipt.phaseWork);
+          return call("read-in-main", "read", { path:process.cwd()+"/package.json" });
+        }
+        case 3: return verified();
+        default: assert(turns < 9); return completed(rows);
+      }
+    };
+    const job = await segment(await add("只读独立复核项目包定义", "lightweight", "coding"));
+    assert.equal(job.status, "done", JSON.stringify((await store.messages(job.workSession)).slice(-3)));
+    assert.equal((await store.session(job.workSession)).asyncCoordinator, true);
+    assert((await store.messages(job.workSession)).some(m=>m.callId==="read-in-main" && m.role==="tool" && !m.error));
+    const children = (await store.sessionsByStageSource(job.workSession)).filter(s=>s.phaseRole);
+    assert.equal(children.length, 0);
+    const { readFlowCalls } = await import("../server/core/flow-calls");
+    const { flowCallStages, layoutStageFlow } = await import("../web/src/stage-flow.js");
+    const nodes = layoutStageFlow([{id:job.workSession,kind:"main"},...flowCallStages(await readFlowCalls(store,job.workSession))],
+      {width:390,height:844}).nodes.map((n:any)=>n.kind);
+    for (const role of ["main","planner","verifier","audit"]) assert(nodes.includes(role), JSON.stringify(nodes));
+    assert(!nodes.includes("code_agent"));
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("async coordinator handles a question and resumes that UI scope before its sibling finishes", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   await enableScheduler(ready);
+  engine.maxBrowserConcurrentOverride = 2;
+  (engine as any).chromeFor = async () => ({ execute: async () => ({
+    tabTag:"T1", tabs:[{tag:"T1",url:"https://example.test/ui",title:"UI",active:true}],
+    images:[{url:"/api/files/employees/e/t/fixture.webp",path:"/data/fixture.webp"}]
+  }) });
   function barrier() {
     let resolve!: () => void;
     const promise = new Promise<void>(done => { resolve = done; });
@@ -1603,15 +1647,17 @@ test("async coordinator handles a question and resumes that repository before it
   const sibling = barrier();
   const started = barrier();
   const order: string[] = [];
+  const observed = new Set<string>();
   let turns = 0, frontId = "", questionId = "", workId = "";
   const fallback = setTimeout(() => { sibling.resolve(); started.resolve(); }, 5000);
   try {
     engine.providers.chat = async (model, _system, messages, defs, signal, _emit, key, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") return approveTestReceipts(messages);
       const names = defs.map(d => d.name);
-      if (model.selection === "p/code") {
+      if (model.selection === "p/vision") {
         assert(names.includes("ask_parent") && !names.includes("delegate") && !names.includes("task_complete"));
-        assert(!messages.some(m => m.images?.length));
+        const run = key + ":" + (await store.session(key!)).phaseRuns?.length;
+        if (!observed.has(run)) { observed.add(run); return call("ui-observe"+run,"browser_tabs",{action:"open",url:"https://example.test/ui"}); }
         if (messages.some(m => m.text?.includes("检查后端"))) {
           if (!messages.some(m => m.name === "read")) return call("back-read", "read", { path: process.cwd() + "/package.json" });
           order.push("backend started");
@@ -1639,8 +1685,8 @@ test("async coordinator handles a question and resumes that repository before it
       assert(++turns <= 9, "unexpected coordinator polling");
       if (turns === 1) return { role: "assistant", calls: [
         { id: "plan", name: "task_progress", arguments: { message: "核查前后端", plan: [{ content: "检查订单筛选", status: "in_progress" }] } },
-        { id: "frontend", name: "delegate", arguments: { scene: "coding", scope: "front", cwd: process.cwd(), task: "检查前端" } },
-        { id: "backend", name: "delegate", arguments: { scene: "coding", scope: "back", cwd: process.cwd() + "/server", task: "检查后端" } },
+        { id: "frontend", name: "delegate", arguments: { scene: "ui_polish", scope: "front", cwd: process.cwd(), task: "检查前端" } },
+        { id: "backend", name: "delegate", arguments: { scene: "ui_polish", scope: "back", cwd: process.cwd() + "/server", task: "检查后端" } },
       ] };
       const rows = await store.messages(key!);
       const q = rows.find(m => m.role === "user" && m.phaseWork?.questionId);
@@ -1661,6 +1707,7 @@ test("async coordinator handles a question and resumes that repository before it
         return call("answer", "send_message", { target: workId, replyTo: questionId, message: "展示已取消订单" });
       }
       if (rows.filter(m => m.role === "user" && m.phaseWork).length < 3) return { role: "assistant", text: "等候其余核查" };
+      if (rows.some(m => m.callId === "close-done")) return completed(rows);
       return { role: "assistant", calls: [
         { id: "close-plan", name: "task_progress", arguments: { message: "核查完成", plan: [{ content: "检查订单筛选", status: "completed" }] } },
         { id: "close-done", name: "task_complete", arguments: { deliverableRefs: [], evidence: "已核对前端和后端", summary: "核查完成。" } },
@@ -1670,7 +1717,7 @@ test("async coordinator handles a question and resumes that repository before it
     const rows = await store.messages(job.workSession);
     assert.equal(job.status, "done", JSON.stringify({ order, turns, tail: rows.slice(-4).map(m => m.text?.slice(0, 400)), error: (job as any).error }));
     assert.deepEqual(order, ["backend started", "question", "main", "resumed", "backend finished"]);
-    assert.equal((await store.sessions()).filter(s => s.phaseRole === "code_agent").length, 2);
+    assert.equal((await store.sessions()).filter(s => s.phaseRole === "ui_polish_agent").length, 2);
     assert.equal((await store.session(frontId)).phaseRuns?.length, 2);
     assert.equal(rows.filter(m => m.role === "tool" && m.phaseWork).length, 3);
     assert.equal(rows.filter(m => m.role === "user" && m.phaseWork).length, 3);
@@ -1687,6 +1734,7 @@ test("async specialists reuse only compatible scopes and keep the browser transc
   await enableScheduler(ready);
   let main = 0, vision = 0;
   const sessions: string[] = [], systems: string[] = [];
+  const observed = new Set<string>();
   (engine as any).chromeFor = async () => ({
     execute: async () => ({
       tabTag: "T1", tabs: [{ tag: "T1", url: "https://example.test/item", title: "Item", active: true }],
@@ -1696,30 +1744,31 @@ test("async specialists reuse only compatible scopes and keep the browser transc
   try {
     engine.providers.chat = async (model, system, rows, defs, _signal, _emit, id, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-review") return approveTestReceipts(rows);
-      if (model.selection === "p/vision") {
+      if (model.selection === "p/vision" && !defs.some(d => d.name === "ui_spec_check")) {
         if (!vision++) return call("nav", "browser_tabs", { action: "open", url: "https://example.test/item" });
         assert(rows.some(m => m.name === "browser_tabs" && m.text?.includes("shop.webp")));
         return { role: "assistant", text: "发现按钮问题" };
       }
-      assert(!rows.some(m => m.images?.length || m.name === "browser_tabs"));
-      if (model.selection === "p/code") {
+      if (model.selection === "p/vision") {
+        const run = id + ":" + (await store.session(id!)).phaseRuns?.length;
+        if (!observed.has(run)) { observed.add(run); return call("ui-observe"+run,"browser_tabs",{action:"open",url:"https://example.test/item"}); }
         if (!rows.some(m => m.name === "read")) return call("read-source", "read", { path: process.cwd() + "/package.json" });
         sessions.push(id!);
-        assert(!defs.some(d => d.name === "browser_tabs"));
-        if (sessions.length === 3) assert(!defs.some(d => d.name === "write"));
+        assert(defs.some(d => d.name === "ui_spec_check"));
         return { role: "assistant", text: "检查完成" };
       }
+      assert(!rows.some(m => m.images?.length || m.name === "browser_tabs"));
       systems.push(system);
       if (++main === 1) return call("shop", "delegate", { task: "打开商品页", scene: "computer", scope: "shop" });
       if (main < 5) return call("dev" + main, "delegate", {
-        task: "检查按钮逻辑", scene: "coding", scope: "shop-client", readOnly: main === 4,
+        task: "检查按钮布局", scene: "ui_polish", scope: main === 4 ? "other-client" : "shop-client",
       });
       if (main === 5) return verified();
       assert(main <= 8);
       return completed(rows);
     };
     const task = await segment(await add("检查商品页面的按钮", "lightweight", "coding"));
-    assert.equal(task.status, "done");
+    assert.equal(task.status, "done", JSON.stringify((await store.messages(task.workSession)).slice(-4).map(m=>m.text?.slice(-1000))));
     assert.equal(vision, 2);
     assert.equal(sessions.length, 3);
     assert.equal(sessions[0], sessions[1]);
@@ -1734,7 +1783,7 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   await enableScheduler(ready);
-  let main = 0, reviews = 0, coding = 0;
+  let main = 0, reviews = 0;
   const seen: any[] = [];
   try {
     engine.providers.chat = async (model, _system, rows, defs, _signal, _emit, key, _cache, _defer, scope, scene) => {
@@ -1751,23 +1800,18 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
         const refs = [input.receipts[0].ref];
         reviews++;
         if (reviews === 1) {
-          assert(input.phases.some((p: any) => p.role === "code_agent"));
+          assert(!input.phases.some((p: any) => p.role === "code_agent"));
           assert.match(refs[0], /#\d+$/);
-          assert(!refs[0].startsWith("main#"));
+          assert(refs[0].startsWith("main#"));
           return { role: "assistant", text: JSON.stringify({ passed: false, basis: "receipts", refs, missing: ["还未核实 tsconfig"] }) };
         }
         assert.deepEqual(input.recheck, ["还未核实 tsconfig"]);
         assert(refs[0].startsWith("main#"));
         return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) };
       }
-      if (model.selection === "p/code") {
-        assert.equal(reviews, 0);
-        if (!coding++) return call("readpkg", "read", { path: process.cwd() + "/package.json" });
-        return { role: "assistant", text: "项目用 tsx 运行测试" };
-      }
       assert.equal(model.selection, "p/light");
       switch (++main) {
-        case 1: return call("inspect", "delegate", { scene: "coding", scope: "dev", task: "查看 package.json", readOnly: true });
+        case 1: return call("inspect", "read", { path: process.cwd() + "/package.json" });
         case 2:
           assert.equal(reviews, 0);
           return completed(rows);
@@ -1788,7 +1832,7 @@ test("only delivery calls the lightweight reviewer, rejected work needs evidence
     assert.equal(reviews, 2);
     assert.equal(log.filter(row => row.name === "task_complete" && row.error).length, 2);
     assert.equal(seen.length, 2);
-    assert(log.some(row => row.phaseObservation && row.phaseWork?.stage));
+    assert(!log.some(row => row.phaseWork));
     const final = log.findLast(row => row.name === "task_complete");
     assert.deepEqual(JSON.parse(final!.text!).review.refs, [seen[1].receipts[0].ref, seen[0].receipts[0].ref]);
   } finally {

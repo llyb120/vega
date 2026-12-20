@@ -4,12 +4,12 @@ import { AsyncCoordinator } from "../server/core/async-coordinator";
 import { Store, type Call, type Message, type Session } from "../server/core/store";
 
 function request(id: string, args: Record<string, any> = {}): Call {
-  return { id, name: "delegate", arguments: { task: "inspect", scene: "coding", scope: id, ...args } };
+  return { id, name: "delegate", arguments: { task: "inspect", scene: "ui_polish", scope: id, ...args } };
 }
 
 const parent: Session = {
   id: "main", title: "Main", createdAt: 1, cwd: process.cwd(),
-  taskId: "task", phaseToolsFrozen: ["code_agent", "browser_agent"], asyncCoordinator: true,
+  taskId: "task", phaseToolsFrozen: ["code_agent", "browser_agent", "ui_polish_agent"], asyncCoordinator: true,
 };
 const passthrough = (text: string) => text;
 const state = { steer: [] };
@@ -19,7 +19,7 @@ test("restart reconstructs an undelivered question once, never replays accepted 
   const store = await Store.open(":memory:");
   const root = await store.newSession({ ...parent });
   const executions: string[] = [];
-  const make = () => new AsyncCoordinator(root, 2, 2, async c => {
+  const make = () => new AsyncCoordinator(root, 2, async c => {
     executions.push(c.arguments.resumePhase);
     return { outcome: { value: { status: "completed" } } };
   }, assert.fail, passthrough);
@@ -33,11 +33,11 @@ test("restart reconstructs an undelivered question once, never replays accepted 
       await store.append(root.id, { role: "tool", phaseWork: w, name: "delegate", text: "accepted" });
     }
     const stage = await store.newSession({ phaseParent: root.id, stageSource: root.id,
-      phaseRole: "code_agent", phaseSeq: 1, phaseCallId: "front" });
+      phaseRole: "ui_polish_agent", phaseSeq: 1, phaseCallId: "front" });
     await store.append(stage.id, { role: "tool", name: "ask_parent", text: "which branch?" });
     const saved = await store.newSession({ phaseParent: root.id, stageSource: root.id,
-      phaseRole: "code_agent", phaseSeq: 1, phaseCallId: "done" });
-    await store.save("task_brief", root.id, { phases: [{ phaseSession: saved.id, role: "code_agent",
+      phaseRole: "ui_polish_agent", phaseSeq: 1, phaseCallId: "done" });
+    await store.save("task_brief", root.id, { phases: [{ phaseSession: saved.id, role: "ui_polish_agent",
       seq: 1, callId: "done", resultSummary: "committed before crash", status: "completed" }] });
     const restarted = make();
     await restarted.restore(store);
@@ -70,12 +70,36 @@ test("restart reconstructs an undelivered question once, never replays accepted 
   } finally { await store.close(); }
 });
 
+test("old frozen coding receipts remain readable, but neither delegate nor send_message can reopen them", async () => {
+  const store = await Store.open(":memory:");
+  const root = await store.newSession({...parent});
+  const make = () => new AsyncCoordinator(root, 2, async () => assert.fail("coding stage started"), assert.fail, passthrough);
+  try {
+    const stage = await store.newSession({stageSource:root.id, phaseParent:root.id, phaseRole:"code_agent", phaseSeq:7, phaseCallId:"old"});
+    const w = {id:"old-work",phase:{name:"code_agent" as const,seq:7,callId:"old"},readOnly:true,coverage:false};
+    await store.append(root.id,{role:"tool",name:"delegate",phaseWork:w,text:"accepted"});
+    await store.append(stage.id,{role:"tool",name:"ask_parent",text:"old question"});
+    const current = make();
+    await current.restore(store);
+    for (const readOnly of [true,false]) assert.throws(()=>current.accept(request("new",{scene:"coding",readOnly})),/主控/);
+    let returned = 0;
+    await current.flush(store,m=>{ returned++; assert.match(m.text!,/interrupted/); });
+    assert.equal(returned,1);
+    assert(!current.unanswered.length && !current.assignments.length);
+    const restarted=make(); await restarted.restore(store);
+    assert.throws(()=>restarted.accept({name:"send_message",id:"stale",arguments:{target:w.id,message:"继续"}}),/主控/);
+    await restarted.flush(store,()=>assert.fail("duplicate recovery"));
+    assert(!restarted.busy && !restarted.unanswered.length);
+    assert.equal((await store.session(stage.id)).phaseRole,"code_agent"); // history remains navigable
+  } finally { await store.close(); }
+});
+
 test("cancellation stops running jobs, drops late results and never starts queued writes", async () => {
   const calls: string[] = [];
   const notes: string[] = [];
   let started!: () => void;
   const start = new Promise<void>(resolve => { started = resolve; });
-  const coordinator = new AsyncCoordinator(parent, 3, 2, async (call, _phase, control, onStage) => {
+  const coordinator = new AsyncCoordinator(parent, 3, async (call, _phase, control, onStage) => {
     calls.push(call.id);
     onStage(call.id);
     started();
@@ -100,7 +124,7 @@ test("isolated browser and UI work overlap when allowed, then respect browser co
     const seen: boolean[] = [];
     let active = 0, peak = 0;
     const root: Session = { ...parent, phaseToolsFrozen: ["browser_agent", "ui_polish_agent"] };
-    const coordinator = new AsyncCoordinator(root, 4, 2, async (_call, _phase, _control, _stage, concurrent) => {
+    const coordinator = new AsyncCoordinator(root, 4, async (_call, _phase, _control, _stage, concurrent) => {
       seen.push(concurrent);
       peak = Math.max(peak, ++active);
       if (active === 2) coordinator.throttleBrowser();
@@ -111,7 +135,7 @@ test("isolated browser and UI work overlap when allowed, then respect browser co
       assert.equal(calls.length, 3);
       return slots;
     });
-    coordinator.accept(request("web", { scene: "computer" }));
+    coordinator.accept(request("web", { scene: "computer", readOnly: false }));
     coordinator.accept(request("styles", { scene: "ui_polish" }));
     coordinator.accept(request("other-tab", { scene: "computer" }));
     coordinator.launch();
@@ -127,7 +151,7 @@ test("the two-expert limit belongs to each task, not the account or the number o
   let total = 0, peak = 0;
   let unblock!: () => void;
   const gate = new Promise<void>(r => { unblock = r; });
-  const tasks = ["a", "b"].map(taskId => new AsyncCoordinator({ ...parent, ownerId: "same", taskId }, 6, 2, async () => {
+  const tasks = ["a", "b"].map(taskId => new AsyncCoordinator({ ...parent, ownerId: "same", taskId }, 6, async () => {
     const n = (active.get(taskId) || 0) + 1;
     active.set(taskId, n); peaks.set(taskId, Math.max(peaks.get(taskId) || 0, n));
     peak = Math.max(peak, ++total);
@@ -155,7 +179,7 @@ test("later independent coverage can join an isolated expert, only its own stage
   const admissions: string[] = [];
   let unblock!: () => void;
   const gate = new Promise<void>(resolve => { unblock = resolve; });
-  const coordinator = new AsyncCoordinator(main, 3, 2, async (c, _, control, onStage, isolated) => {
+  const coordinator = new AsyncCoordinator(main, 3, async (c, _, control, onStage, isolated) => {
     assert(isolated);
     onStage("stage-" + c.id);
     live.push(c.id);
@@ -192,7 +216,7 @@ test("expert handoff preserves the concluding table past the old prefix and mark
   const root = await store.newSession(parent);
   const table = "\n| product | version |\n| Alpha | 1214 |";
   const texts = ["资料".repeat(2000) + table, "页🌎".repeat(15000) + table];
-  const coordinator = new AsyncCoordinator(root, 2, 2, async c => ({
+  const coordinator = new AsyncCoordinator(root, 2, async c => ({
     outcome: { value: { status: "completed", result: texts[Number(c.id)] } },
   }), assert.fail, passthrough);
   try {
