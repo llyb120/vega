@@ -12,6 +12,7 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Auth, AuthError, digest, type User } from "../server/core/auth";
 import { NARRATOR_SYSTEM } from "../server/core/narrator";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 import { sleep } from "../server/core/util";
 import {
   EXTERNAL_MCP_REJECTED,
@@ -386,6 +387,7 @@ async function fixture() {
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", id, name, "x", role, 0, Date.now(), 0);
   engine.providers.chat = (async (_model: unknown, system: string) => {
     if (system === NARRATOR_SYSTEM) return { role: "assistant", calls: [{ id: "n", name: "route_message", arguments: { targets: [], reason: "闲聊" } }] };
+    if (system === GROUP_INTENT_SYSTEM) return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "work" } }] };
     return { role: "assistant", model: "fixture/model", text: "收到" };
   }) as typeof engine.providers.chat;
   const auth = new Auth(store, "");
@@ -510,6 +512,7 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
         requestInit: { headers: { Authorization: "Bearer " + issuedToken.token, "X-Nova-Desktop": "1" } },
       }),
     );
+    assert.deepEqual(client.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: false });
     const send = async (name: string, args: Record<string, unknown> = {}) =>
       payload(await client.callTool({ name, arguments: { target, ...args } }));
     const verified = async (name: string, args: Record<string, unknown> = {}) => {
@@ -535,6 +538,19 @@ test("Nova desktop MCP · scoped verification, exact receipts, evidence, immutab
       ref: "refs/heads/trial",
     };
     allow(["read"]);
+    const granted = new Client({ name: "nova-granted", version: "1" });
+    await granted.connect(
+      new StreamableHTTPClientTransport(new URL(endpoint.base + "/api/mcp/" + issuedToken.config.id), {
+        requestInit: { headers: { Authorization: "Bearer " + issuedToken.token, "X-Nova-Desktop": "1" } },
+      }),
+    );
+    try {
+      assert.deepEqual(granted.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
+      const names = (await granted.listTools()).tools.map((tool) => tool.name).sort();
+      assert.deepEqual(names, ["list_targets", "nova_preview", "nova_result", "nova_take", "nova_tasks", "nova_verify", "read_reply", "send_message"].sort());
+    } finally {
+      await granted.close();
+    }
     assert.equal((await send("nova_verify", input)).isError, true);
     allow(["read", "verify", "take"]);
     assert.equal((await send("nova_tasks", { target: "other" })).isError, true);

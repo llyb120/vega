@@ -14,6 +14,9 @@ import {
 import type { Obj } from "./util";
 
 const MAX_BODY = 256 * 1024;
+// Versioned MCP initialize capability for Nova Desktop handoff. Keep in sync with Nova's declared_vega.
+const NOVA_DESKTOP_CAPABILITY = "vega.novaDesktop";
+const NOVA_DESKTOP_VERSION = 1;
 const INSTRUCTIONS = [
   "这是 Vega 的对外 MCP。你只能和这条连接已绑定的热心市民和群聊对话。",
   "用户说「给老张说做这个」时，调用 send_message，把「做这个」发给名为「老张」的对象（target 填名称或 id，message 填要说的话；也可以把整句放进 text）。",
@@ -115,8 +118,13 @@ export async function externalMcpResponse(request: Request, deps: ExternalMcpHtt
     maxRequestBodySize: MAX_BODY,
   });
   transport.onerror = () => {};
-  const server = new Server({ name: "vega-external", version: "0.2.0" }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: desktop ? [...TOOLS, ...novaTools(record)] : TOOLS }));
+  const nova = desktop ? novaTools(record) : [];
+  const capabilities = {
+    tools: {},
+    ...(desktop ? { experimental: { [NOVA_DESKTOP_CAPABILITY]: { version: NOVA_DESKTOP_VERSION, enabled: nova.length > 0 } } } : {}),
+  };
+  const server = new Server({ name: "vega-external", version: "0.2.0" }, { capabilities, instructions: INSTRUCTIONS });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: desktop ? [...TOOLS, ...nova] : TOOLS }));
   server.setRequestHandler(CallToolRequestSchema, async (call) => {
     try {
       const args = (call.params.arguments || {}) as Obj;
