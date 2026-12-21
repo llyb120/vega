@@ -68,6 +68,7 @@ jobs:
           tests/task-assist.test.ts
           tests/task-plan-guard.test.ts
           tests/delivery-checkpoint.test.ts
+          tests/retired-task-history.test.ts
       - name: ACP budget, folding, recovery and cache regressions
         run: >-
           node --import tsx --test --test-timeout=30000

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Store, Message, Session } from "./store";
 import { archivePath, visibleArchiveRow } from "./message-archive";
+import { modelHistoryRows, RETIRED_TASK_HISTORY, retiredContext } from "./retired-task-history";
 import { checkpointRows, type DeliveryCheckpoint } from "./delivery-checkpoint";
 import { assert, clip, type Obj } from "./util";
 import { dynamicAnchor } from "./prompt";
@@ -27,6 +28,7 @@ export type Fold = {
 };
 type State = {
   history?: DeliveryCheckpoint[];
+  retirement?: string;
   nextId: number;
   generation: number;
   truncated: number[];
@@ -225,15 +227,19 @@ export class Context {
   completedBefore = 0;
   accounting = "";
   private history: readonly Readonly<Message>[] = [];
+  private historyGeneration?: string;
+  private historyPositions = new Set<number>();
 
   /** Only prompt projection state crosses a checkpoint. Never copy messages,
    * running jobs, advisor decisions, phase bindings or approval state. */
   static async continueFrom(store: Store, session: Session, source: Session, through: number) {
-    const old = await store.object<State>("context-state", source.id);
-    const history = [...(old?.history || []), { task: source.taskId!, session: source.id, through }];
-    session.checkpointSeq = through;
-    session.promptCacheKey = source.promptCacheKey || session.promptCacheKey;
-    await store.transaction(async () => {
+    return store.transaction(async () => {
+      const sourceCut = await retiredContext(store, source.id);
+      if (sourceCut?.whole || (source.taskId && await store.object(RETIRED_TASK_HISTORY, source.taskId))) return false;
+      const old = await store.object<State>("context-state", source.id);
+      const history = [...(old?.history || []), { task: source.taskId!, session: source.id, through }];
+      session.checkpointSeq = through;
+      session.promptCacheKey = source.promptCacheKey || session.promptCacheKey;
       await store.saveSession(session);
       await store.save("context-state", session.id, {
         ...fresh(), history, nextId: old?.nextId ?? 0, generation: old?.generation ?? 0,
@@ -241,7 +247,8 @@ export class Context {
         sanitizedImages: old?.sanitizedImages, videoNativeFallback: old?.videoNativeFallback,
       });
       await store.run("INSERT INTO folds SELECT ?,id,data FROM folds WHERE session=?", session.id, source.id);
-      await store.copyDynamicPrompts(source.id, session.id);
+      if (!sourceCut) await store.copyDynamicPrompts(source.id, session.id);
+      return true;
     });
   }
 
@@ -250,8 +257,9 @@ export class Context {
     const context = new Context(store, session), s = await context.state();
     const current = (scene == null || s.history?.length) ? await store.session(session) : undefined;
     context.scene = scene ?? current?.scene;
+    context.historyGeneration = (await retiredContext(store, session))?.generation;
     if (s.history?.length && current?.checkpointSeq && s.history.at(-1)?.through === current.checkpointSeq)
-      context.history = await checkpointRows(store, current, s.history);
+      context.setHistory(await checkpointRows(store, current, s.history));
     context.window = s.window || ACP_DEFAULT_WINDOW;
     context.reserved = s.reserved ?? 32000;
     context.overhead = s.overhead || 0;
@@ -267,13 +275,34 @@ export class Context {
   private timeline(rows: readonly Readonly<Message>[]) {
     return visibleMessages(this.history.length ? [...this.history, ...rows] : rows);
   }
-  async messages() { return this.timeline((await this.store.sharedMessages(this.session)).rows); }
+  private setHistory(rows: readonly Readonly<Message>[]) {
+    this.history = rows;
+    this.historyPositions = new Set(rows.flatMap(row => row.seq === undefined ? [] : [row.seq]));
+  }
+  async refreshRetirement() {
+    const generation = (await retiredContext(this.store, this.session))?.generation;
+    if (generation !== this.historyGeneration) {
+      const state = await this.state(), current = await this.store.session(this.session);
+      this.setHistory(state.history?.length && state.history.at(-1)?.through === current.checkpointSeq
+        ? await checkpointRows(this.store, current, state.history) : []);
+      this.historyGeneration = generation;
+      this.projection = undefined;
+    }
+    return generation;
+  }
+  async retirementUnchanged(generation: string | undefined) {
+    return (await retiredContext(this.store, this.session))?.generation === generation;
+  }
+  async messages() {
+    await this.refreshRetirement();
+    return this.timeline((await modelHistoryRows(this.store, this.session)).rows);
+  }
   private messageArchivePath(seq: number) {
     return archivePath(this.session, seq, this.hasProjected(seq));
   }
   hasProjected(seq: number) {
-    // Validated delivery segments start at 1 and are contiguous; live rows follow.
-    return seq > 0 && seq <= (this.history.at(-1)?.seq ?? 0);
+    // Stable refs keep their original offsets even when a retired segment leaves a gap.
+    return this.historyPositions.has(seq);
   }
   async projectedArchiveRow(seq: number) {
     if (!this.hasProjected(seq)) return;
@@ -283,21 +312,22 @@ export class Context {
     if (!history?.length || history.at(-1)?.through !== current.checkpointSeq) return;
     const rows = await checkpointRows(this.store, current, history);
     if (!rows.length) return;
-    const local = (await this.store.sharedMessages(this.session)).rows;
+    const local = (await modelHistoryRows(this.store, this.session)).rows;
     const row = visibleMessages([...rows, ...local]).find(m => m.seq === seq);
     const source = history.find(h => h.through >= seq);
     return row && source ? { row, source: source.session } : undefined;
   }
   scene?: string;
-  get dynamicKey() { return this.session; }
+  get dynamicKey() { return this.historyGeneration ? this.session + ":" + this.historyGeneration : this.session; }
   async state(): Promise<State> {
-    return {
-      ...fresh(),
-      ...await this.store.object<State>("context-state", this.session),
-    };
+    const cut = await retiredContext(this.store, this.session);
+    const state = await this.store.object<State>("context-state", this.session);
+    return { ...fresh(), ...state, ...(cut && { retirement: cut.generation }) };
   }
   async save(s: State) {
-    await this.store.save("context-state", this.session, s);
+    await this.store.transaction(async () => {
+      if (await this.retirementUnchanged(s.retirement)) await this.store.save("context-state", this.session, s);
+    });
   }
   async configure(
     window: number,
@@ -442,6 +472,7 @@ export class Context {
     return { skipImageTrim: true };
   }
   async promptView(rows?: Message[], shrinkOnce = false, staged?: {state: State; folds: Fold[]}) {
+    await this.refreshRetirement();
     const state = staged?.state ?? await this.state();
     const render = async (source: Message[], persistWatermark: boolean) => {
       const watermarks: HistoryEvictionState = {
@@ -467,7 +498,7 @@ export class Context {
       return { projected, advanced };
     };
     if (rows || staged) return (await render(rows ?? await this.messages(), false)).projected;
-    const shared = await this.store.sharedMessages(this.session), last = shared.rows.at(-1);
+    const shared = await modelHistoryRows(this.store, this.session), last = shared.rows.at(-1);
     const key = JSON.stringify([shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction]);
     if (!shrinkOnce && this.projection?.key === key && this.projection.last === last) return this.projection.rows;
     const { projected, advanced } = await render(this.timeline(shared.rows), true);
@@ -617,6 +648,7 @@ export class Context {
   async commit(fold: Fold, children: Fold[], s?: State, resetCadence = true) {
     s ??= await this.state();
     await this.store.transaction(async () => {
+            assert(await this.retirementUnchanged(s.retirement) && await this.retirementUnchanged(this.historyGeneration), "任务上下文已清理，请从剩余消息重新压缩");
             for (const c of children) {
               c.active = false;
               await this.store.run("UPDATE folds SET data=? WHERE session=? AND id=?", JSON.stringify(c), this.session, c.id);
@@ -1123,7 +1155,8 @@ export class Context {
    * the message/fold/state fingerprint; a miss reuses the store's incrementally loaded rows and one prompt view.
    */
   async status() {
-    const { rows, revision } = await this.store.sharedMessages(this.session),
+    await this.refreshRetirement();
+    const { rows, revision } = await modelHistoryRows(this.store, this.session),
       s = await this.state(),
       key = JSON.stringify([
         revision,

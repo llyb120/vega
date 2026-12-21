@@ -1,3 +1,4 @@
+import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
@@ -1248,6 +1249,7 @@ export class Engine {
       recoverSession: (s, reason) => this.settleInterruptedSession(s, reason),
       steer: (session, message) => this.steer(session, message),
       taskFinished: (id) => this.taskTabs.finish(id),
+      discardTaskContext: (sessions) => { for (const session of sessions) this.providers.reset(session); },
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
       emit: (type, data, session?, targetUser?) => this.emit({ type, data, session, ...(targetUser ? { targetUser } : {}) }),
       message: (employeeId, sessionId, message) => this.employeeMessage(employeeId, sessionId, message),
@@ -2636,6 +2638,7 @@ export class Engine {
     let dmAcknowledgement = "";
     try {
       session = await this.store.session(key);
+      assert(!(await retiredContext(this.store, key))?.whole, "任务会话已清理，不能继续执行");
       if (session.employeeId) {
         const emp = await this.employee.for(session.employeeId).catch(() => undefined);
         if (emp && (await emp.profile().catch(() => undefined))?.sleeping) {
@@ -2684,7 +2687,14 @@ export class Engine {
       session.turnInProgress = true;
       turnStarted = true;
       if (input?.text || input?.images?.length) {
-        const saved = await this.store.append(key, { ...input, role: "user" }, session.checkpointSeq);
+        const saved = await this.store.transaction(async () => {
+          if (input.group?.sourceGeneration !== undefined) {
+            const group = await this.store.object<{ session: string }>("group", input.group.groupId);
+            assert(group && ((await retiredContext(this.store, group.session))?.generation || "") === input.group.sourceGeneration,
+              "群任务的历史上下文已清理，未复用本轮旧消息");
+          }
+          return this.store.append(key, { ...await fenceTaskInput(this.store, input), role: "user" }, session!.checkpointSeq);
+        });
         emit("user", saved);
         if (
           session.title === "新会话" ||
@@ -3121,8 +3131,9 @@ export class Engine {
         }
         let model = await this.catalog.resolve(config, session.model);
         tools.config = latest;
-        const dynamicKey = tools.context.dynamicKey;
+        const historyGeneration = await tools.context.refreshRetirement();
         let canonicalView: Message[] = await tools.context.promptView();
+        const dynamicKey = tools.context.dynamicKey;
         const canSkipDynamic = await this.providers.hasPersistedDynamicSnapshot(this.store, dynamicKey, canonicalView);
         const availability = tools.availabilityRule();
         if (canSkipDynamic && lastAvailability !== availability) appendLoopNotice(availability || "[工具状态] 当前执行端与阶段配置已恢复，以冻结的工具表为准。");
@@ -3151,9 +3162,9 @@ export class Engine {
             rulesInitialized = true;
           }
         } else {
-          const latestUserRow = await this.store.lastMessage(key, "user");
-          const latestUser = latestUserRow?.backgroundReceipt
-            ? (await this.store.sharedMessages(key)).rows.findLast(m => m.role === "user" && !m.backgroundReceipt)
+          const latestUserRow = historyGeneration ? undefined : await this.store.lastMessage(key, "user");
+          const latestUser = historyGeneration || latestUserRow?.backgroundReceipt
+            ? (await (historyGeneration ? modelHistoryRows(this.store, key) : this.store.sharedMessages(key))).rows.findLast(m => m.role === "user" && !m.backgroundReceipt)
             : latestUserRow;
           const needEmployeeTasks = !session.phaseRole && !session.taskId && !!worker;
           const employeeState = needEmployeeTasks ? await worker!.state({ runs: false }) : undefined;
@@ -3200,7 +3211,7 @@ export class Engine {
             if (pool.length && session.taskId && assigned) {
               recalledForPrompt = taskMemories(pool, assigned, session.scene || "", session.cwd || employeeProfile?.cwd, recallNow);
             } else if (pool.length && !session.taskId && !session.groupId && latestUser && !latestUser.group) {
-              const query = chatMemoryQuery([latestUser]) || (latestUser.newTask ? "" : chatMemoryQuery((await this.store.sharedMessages(key)).rows));
+              const query = chatMemoryQuery([latestUser]) || (latestUser.newTask ? "" : chatMemoryQuery((await (historyGeneration ? modelHistoryRows(this.store, key) : this.store.sharedMessages(key))).rows));
               recalledForPrompt = recallMemories(pool, query, {
                 scene: "chat", scope: session.cwd || employeeProfile?.cwd || "global", now: recallNow,
               });
@@ -3239,7 +3250,7 @@ export class Engine {
             const topicTask = continuous && topicAnchor ? conversationTip(topicAnchor, matchScope || []) : topicAnchor;
             const explicitRefs = (latestChat?.taskRefs || []).filter((ref) => !!ref?.id);
             const singleRef = !topicTask && explicitRefs.length === 1 ? explicitRefs[0] : undefined;
-            const quoted = !groupId && latestChat?.quote ? await this.store.message(key, latestChat.quote.seq) : undefined;
+            const quoted = !groupId && latestChat?.quote ? await modelHistoryMessage(this.store, key, latestChat.quote.seq) : undefined;
             const quotedTaskId = quoted?.tasks?.length === 1 ? quoted.tasks[0].id : undefined;
             const focusedTaskId = topicTask?.id ?? singleRef?.id ?? quotedTaskId;
             const focusedTask = topicTask ?? (focusedTaskId ? (matchScope?.find((task) => task.id === focusedTaskId) ?? (!groupId ? await worker!.findTask(focusedTaskId) : undefined)) : undefined);
@@ -3482,7 +3493,7 @@ export class Engine {
             }
             if (m.role !== "user") return m;
             let text = m.group ? m.text || "" : expandBuiltin(m) || m.text || "";
-            const quoted = m.quote && await this.store.message(key, m.quote.seq);
+            const quoted = m.quote && await modelHistoryMessage(this.store, key, m.quote.seq);
             // Attached files: name, type, size and the path this run can use (put on disk once per run).
             if (m.files?.length) text += await tools!.attachments.describe(m.files);
             const quotedFiles = quoted && quoted.files?.length ? await tools!.attachments.describe(quoted.files) : "";
@@ -3588,6 +3599,7 @@ export class Engine {
             const requestView = modelEmptyRetries > 0
               ? [...view, { role: "user", text: emptyRecoveryHint }]
               : view;
+            assert(await tools.context.retirementUnchanged(historyGeneration), "任务上下文在本轮已清理，请重新发送，不会使用旧上下文");
             reply = await this.providers.chat(
               model,
               system,
@@ -3817,6 +3829,7 @@ export class Engine {
           }
         }
         assert(reply, "Provider retry exhausted");
+        assert(await tools.context.retirementUnchanged(historyGeneration), "任务上下文已清理，本轮未执行工具，请重新发送");
         if (wrapUpTurn && reply.calls?.length) {
           reply = { ...reply, calls: undefined, text: reply.text?.trim() || "[BLOCKED] 已到宿主收尾点；本轮请求的工具未执行，尚无进一步核验结果。" };
           this.providers.resetCheckpoints(key);
@@ -3861,14 +3874,19 @@ export class Engine {
         const dmTopicTaskId = isEmployeeDm
           ? (dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined) ?? (matched.length === 1 ? matched[0].id : undefined))
           : undefined;
-        const savedReply = await this.store.append(key, {
-          ...redactMessage(replyWithoutDiag, redact),
-          ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
-          ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
-          agentPhase: state.phase,
-          ...(reply.calls?.length ? { toolScene: session.scene } : {}),
-          ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
-          ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
+        // Serialize the generation check with the append; a delete may commit
+        // while the model request or output preparation is awaiting I/O.
+        const savedReply = await this.store.transaction(async () => {
+          assert(await tools!.context.retirementUnchanged(historyGeneration), "任务上下文已清理，本轮回复未提交，请重新发送");
+          return this.store.append(key, {
+            ...redactMessage(replyWithoutDiag, redact),
+            ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
+            ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
+            agentPhase: state.phase,
+            ...(reply.calls?.length ? { toolScene: session!.scene } : {}),
+            ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
+            ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
+          });
         });
         if (isEmployeeDm) this.employeeMessage(session.employeeId!, key, savedReply);
         emit(
@@ -4095,6 +4113,10 @@ export class Engine {
             await awaitPendingCheckpoint();
             control.signal.throwIfAborted();
           }
+          const guardTaskHistory = async () => {
+            assert(await tools!.context.retirementUnchanged(historyGeneration), "任务上下文已清理，未执行待派发工具");
+          };
+          await guardTaskHistory();
           outcomes = await this.batch(tools, calls, model, offered, (i, outcome) => {
             if (outcome.secret) {
               outcome.privateResultRef = crypto.randomUUID();
@@ -4117,7 +4139,7 @@ export class Engine {
             settled.add(i);
             const { secret, background, diagnostics, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
-          }, runPhase, worker, abortPhases);
+          }, runPhase, worker, abortPhases, guardTaskHistory);
         } finally { cleanupPhase?.(); }
         if (control.signal.aborted && !steered) throw control.signal.reason || Error("Cancelled");
         let memoryNotice = "";
@@ -4158,7 +4180,8 @@ export class Engine {
           outcomes[outcomes.length - 1].codingAdvice = codingReview.codingAdvice; // the real task_complete remains subject to the normal audit
         }
         const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
-          phaseOpts?.earlyReview);
+          phaseOpts?.earlyReview, { generation: historyGeneration });
+        assert(await tools.context.retirementUnchanged(historyGeneration), "任务上下文已清理，保留已发生操作的原始回执；不会重放");
         (tools.deliveryReview?.early || phaseOpts?.earlyReview)?.observe(session, calls, outcomes);
         const waitForPhase = !stop && coordinator?.launch(
           calls.some((call, i) => call.name === "task_progress" && outcomes[i].error),
@@ -5616,6 +5639,7 @@ export class Engine {
     phaseMeta: Map<number, NonNullable<Message["agentPhase"]>>,
     session: Session,
     early?: EarlyReview,
+    historyFence?: { generation?: string },
   ) {
     if (!outcomes.length) return false;
     const defaultPhase = this.active.get(key)?.phase;
@@ -5623,11 +5647,12 @@ export class Engine {
     const rows = await Promise.all(
       outcomes.map((o, i) => this.prepareOutcome(key, calls[i], o, redact, phaseMeta.get(i) ?? defaultPhase, session)),
     );
-    if (rows.length === 1) {
-      await this.store.append(key, rows[0]);
-    } else {
-      await this.store.appendMany(key, rows);
-    }
+    await this.store.transaction(async () => {
+      const stale = historyFence && (await retiredContext(this.store, key))?.generation !== historyFence.generation;
+      if (stale) for (const row of rows) row.retiredContextReceipt = true;
+      if (rows.length === 1) await this.store.append(key, rows[0]);
+      else await this.store.appendMany(key, rows);
+    });
     if (session.phaseRole === "browser_agent") early?.observeBrowser(session, rows);
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
@@ -5935,6 +5960,7 @@ export class Engine {
     runPhase?: (call: Call, index: number) => Promise<Outcome>,
     worker?: Employee,
     abortPhases?: (error: unknown) => void,
+    guardTaskHistory?: () => Promise<void>,
   ): Promise<Outcome[]> {
     const output: Outcome[] = new Array(calls.length);
     const denied = (name: string): Outcome => {
@@ -5961,13 +5987,13 @@ export class Engine {
           (c.name === "task_brief" && c.arguments.op === "set") ||
           (c.name === "browser_tabs" && c.arguments.action === "close")))) {
         const rest = calls.filter((_, i) => i !== finish);
-        const results = await this.batch(tools, rest, model, offered, (i, o) => onSettled?.(i < finish ? i : i + 1, o));
+        const results = await this.batch(tools, rest, model, offered, (i, o) => onSettled?.(i < finish ? i : i + 1, o), undefined, worker, abortPhases, guardTaskHistory);
         let final: Outcome;
         if (results.some(o => o.error || o.stop || o.value?.status === "not_executed" || o.value?.ok === false)) {
           final = { error: true, value: { error: "同批操作未完成，核实后单独提交清单。" } };
           onSettled?.(finish, final);
         } else {
-          final = (await this.batch(tools, [calls[finish]], model, offered, (_, o) => onSettled?.(finish, o)))[0];
+          final = (await this.batch(tools, [calls[finish]], model, offered, (_, o) => onSettled?.(finish, o), undefined, worker, abortPhases, guardTaskHistory))[0];
         }
         results.splice(finish, 0, final);
         return results;
@@ -6084,6 +6110,8 @@ export class Engine {
                 }
               }
               try {
+                if (guardTaskHistory) await guardTaskHistory();
+                tools.signal.throwIfAborted();
                 output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model) : denied(c.name);
               } finally {
                 activeIds.delete(c.id);
