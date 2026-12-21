@@ -431,6 +431,7 @@ export type Outcome = {
   shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
   codingGate?: true;
+  codingPreview?: import("./coding-adviser-gate").CodingPreviewCandidate;
   adviserStop?: "configuration" | "technical"; // Only the host adviser gate sets this.
   diagnostics?: Message["diagnostics"];
   coverageRecorded?: boolean;

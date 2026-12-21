@@ -25,9 +25,9 @@ test("the actual chat bubble accepts the displayed revision only, including grou
         const out=document.getElementById("result");
         (async () => {
           const calls=[], version="revision-1"; let mounted=null;
-          async function mount(live,status,can,group=false,fail=false) {
+          async function mount(live,status,can,group=false,fail=false,previewOnly=false) {
             mounted?.unmount();const message={role:"assistant",progress:true,interimVersion:version,seq:3,text:"初步结论：1 项已确认。还没核实：另一项。",tasks:[{id:"t",title:"命题",status:"running"}]};
-            const task={id:"t",text:"工作",status,canControl:can,interimDelivery:{version:live}};
+            const task={id:"t",text:"工作",status,canControl:can,interimDelivery:{version:live,previewOnly}};
             mounted=createApp({render:()=>h(ChatMessage,{message,employeeId:"e",groupId:group?"g":"",name:"员工",tasks:[task],taskStatus:{t:status},canAcceptInterim:can,
               reportApi:async(...args)=>{ calls.push(args); if(fail) throw Error("这版初步结论已过期"); }})});
             mounted.use(vaporInteropPlugin);mounted.config.errorHandler=(error)=>{window.fixtureErrors||=[];window.fixtureErrors.push(String(error)+" "+error?.stack?.slice(0,320));};mounted.mount("#app");await nextTick();if(window.fixtureErrors?.length)throw Error(window.fixtureErrors.join(";"));
@@ -38,6 +38,8 @@ test("the actual chat bubble accepts the displayed revision only, including grou
           check(button(),"missing current private offer");
           button().click();await new Promise(r=>setTimeout(r,0));
           check(!button() && calls[0][0]==="/employees/e/control" && calls[0][2].text===version && calls[0][2].action==="accept_interim","wrong private control");
+          await mount(version,"running",true,false,false,true);check(!button(),"coding preview is not acceptable in private chat");
+          await mount(version,"running",true,true,false,true);check(!button(),"coding preview is not acceptable in group chat");
           await mount(version,"done",true);check(!button(),"offer after reopen terminal");
           await mount("revision-2","running",true);check(!button(),"stale version on restored view");
           await mount(version,"running",false,true);check(!button(),"unauthorized group button");

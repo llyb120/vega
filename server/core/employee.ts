@@ -1,4 +1,4 @@
-import { interimDisplay, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
+import { codingInterimBound, codingInterimWatermark, interimLine, interimDisplay, interimProofCurrent, interimEnabled, currentInterim, makeInterim, interimText, canOfferInterim, type InterimDelivery } from "./interim-delivery";
 import {
   beijingParts,
   beijingTimestamp,
@@ -7,13 +7,14 @@ import {
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
-import { REVIEW_MEMORY_KIND } from "./store";
+import { CODING_ADVISER_GATE_KIND, REVIEW_MEMORY_KIND } from "./store";
 import { Context } from "./context";
 import { beforeVerification } from "./nova-git";
 import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addReviewReminder, isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
-import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
+import { codingAdviserScope, type CodingPreviewCandidate } from "./coding-adviser-gate";
+import { TASK_BRIEF_KIND, coverageCycle, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
 import { join, resolve, posix, win32 } from "node:path";
@@ -334,6 +335,7 @@ export type Task = Obj & TaskChainFields & {
   waitingAssist?: TaskAssist;
   lastAssistChoice?: ChoiceReceipt;
   interimDelivery?: InterimDelivery;
+  codingPreviewAttempt?: string;
   acceptedInterim?: string;
   reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
   reviewReminder?: { start: number; digest: string };
@@ -3221,6 +3223,66 @@ export class Employee {
     }
     return { text, refs: report.refs, ...(reviewMessage && { reviewMessage }) };
   }
+  // A blocked V2 coding proposal may produce information, not a completion
+  // attempt. This never calls execute("complete") or releases/waives anything.
+  async offerCodingPreview(task: Task, candidate: CodingPreviewCandidate | undefined, audit: DeliveryReview, active: () => boolean) {
+    const sid = task.workSession;
+    if (!sid || !active()) return;
+    const scope = (t: Task) => JSON.stringify([codingAdviserScope(t), t.planRevision, t.plan, t.outlineReferences,
+      t.group, t.execution, t.answer, t.approvedPartial, t.approvedActions, t.outlineReviewRequired, t.side, t.silent]);
+    const same = (t: Task) => active() && t.status === "running" && canOfferInterim(t) &&
+      !t.silent && !t.schedule && !t.scheduleTemplateId && scope(t) === scope(task);
+    if (!same(task) || !await interimEnabled(this.store, task, this.employeeId)) return;
+    const run = await this.store.object<{plan?:string; designReview?:{key:string}}>(CODING_ADVISER_GATE_KIND, sid);
+    // Only V2 proposals can supersede an ordinary actionable offer. A stale
+    // card is never a route around a failed verifier on the current design.
+    if (!run?.plan || run.plan !== codingAdviserScope(task) ||
+        candidate && (candidate.scope !== run.plan || candidate.reviewKey !== run.designReview?.key)) return;
+    const brief = await loadTaskBrief(this.store, sid);
+    const coverage = brief.coverage?.cycle === coverageCycle(task.id, task) ? brief.coverage : undefined;
+    const rows = [...(await this.store.sharedMessages(sid)).rows];
+    const lastSeq = rows.at(-1)?.seq;
+    const omissions: {id:string;description:string;reason?:string}[] = candidate?.omitted.map(x=>({
+      id:x.id, description:x.description, reason:x.reason,
+    })) || [];
+    const pending = coverage?.items.filter(x=>x.status!=="verified") || [];
+    for (const [i,item] of pending.entries()) omissions.push({
+      id:"覆盖项 "+(i+1), description:(interimLine(item.id,60) ? item.id+"；" : "")+
+        (item.status==="blocked" ? "核查受阻，未核实" : "尚待核实"),
+    });
+    if (coverage && !coverage.review) omissions.push({id:"覆盖复核",description:"尚未确认清单是否查全"});
+    const attempt = candidate && createHash("sha256").update(JSON.stringify([scope(task), candidate.reviewKey, coverage])).digest("hex");
+    const reserved = await this.updateTask(task.id, async t=>{
+      if (!same(t) || !await interimEnabled(this.store,t,this.employeeId) ||
+          (await this.store.lastMessage(sid))?.seq!==lastSeq) return false;
+      if (attempt && t.codingPreviewAttempt===attempt) return false;
+      delete t.interimDelivery;
+      if (!attempt) return false;
+      t.codingPreviewAttempt = attempt;
+      return true;
+    });
+    if (!reserved || !candidate || !omissions.length || omissions.length>24 || !active()) return;
+    const [git,phases] = await Promise.all([this.collectTaskGitAudit(task,rows), this.collectTaskPhaseAudit(task)]);
+    if (git.unapprovedHighRisk.length || phases.anomalies.length || !active()) return;
+    const excerpt = await audit.previewCoding(task,rows,candidate,omissions);
+    if (!excerpt || !active()) return;
+    await this.updateTask(task.id, async t=>{
+      if (!same(t) || t.codingPreviewAttempt!==attempt || !await interimEnabled(this.store,t,this.employeeId) ||
+          (await this.store.lastMessage(sid))?.seq!==lastSeq) return;
+      const [profile,latest,latestBrief] = await Promise.all([this.profile(),
+        this.store.object<typeof run>(CODING_ADVISER_GATE_KIND,sid), loadTaskBrief(this.store,sid)]);
+      if (!active() || profile.sleeping || latest?.plan!==candidate.scope || latest?.designReview?.key!==candidate.reviewKey ||
+          JSON.stringify(latestBrief.coverage)!==JSON.stringify(brief.coverage)) return;
+      const card = makeInterim(t,excerpt,Date.now(),true,codingInterimWatermark(rows));
+      if (currentInterim(t)?.version===card.version) return;
+      t.interimDelivery = card;
+      await this.toChat(t.group ? undefined : profile.chatSession,t.group,{role:"assistant",
+        text:interimText(card)+"\n\n这是已核实的阶段摘录，不是验收结论；任务仍在继续。",
+        interimVersion:card.version, taskNoticeId:card.version, progress:true,
+        tasks:[{id:t.id,title:t.title||t.text.slice(0,80),status:t.status}]},false);
+    });
+  }
+
   /** A stopped review keeps its undelivered draft in the detail view. */
   async taskDetail(taskId: string, opts?: { stepSummaries?: boolean }): Promise<Task | null> {
     const task = await this.findTask(taskId);
@@ -4669,7 +4731,7 @@ export class Employee {
         assert(current && current.side !== "computer", "Complete requires the main task session");
         const content = String(a.text || "").trim();
         const run = this.busy.get(current.id);
-        const preSessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
+        const preSessionRows = current.workSession ? [...(await this.store.sharedMessages(current.workSession)).rows] : [];
         [preGitAudit, prePhaseAudit, reviewedMemories] = await Promise.all([
           current.workSession ? this.collectTaskGitAudit(current, preSessionRows) : undefined,
           current.workSession ? this.collectTaskPhaseAudit(current) : { anomalies: [] },
@@ -4772,7 +4834,9 @@ export class Employee {
                       const excerpt = "interim" in verdict ? verdict.interim : undefined;
                       if (excerpt && canOfferInterim(t) && !preGitAudit?.unapprovedHighRisk.length && !gitUnapproved.length &&
                           !(t.schedule && !t.scheduleTemplateId) && !t.silent && await interimEnabled(this.store, t, this.employeeId)) {
-                        const next = makeInterim(t, excerpt, Date.now());
+                        const source = await this.store.session(t.workSession);
+                        const proofSeq = await codingInterimBound(this.store,t,source,sessionRows);
+                        const next = makeInterim(t, excerpt, Date.now(), undefined, proofSeq);
                         const prior = currentInterim(t);
                         if (!prior || prior.version !== next.version) {
                           t.interimDelivery = next;
@@ -7083,6 +7147,8 @@ export class Employee {
             if (t.status === "done" && t.acceptedInterim === a.text) return { ok: true, status: "done", duplicate: true };
             const d = currentInterim(t);
             assert(d && d.version === a.text && await interimEnabled(this.store, t, this.employeeId), "这版初步结论已过期，请查看最新任务状态");
+            assert(!d.previewOnly, "这条是阶段摘录，不能用于结束任务；请等验收结果。");
+            assert(await interimProofCurrent(this.store,t,d), "这版初步结论的执行依据已变化，请查看最新任务状态");
             const sessions = [...new Set([t.workSession, t.computerSession, this.busy.get(t.id)?.session].filter((id): id is string => !!id))];
             // Never grant/replay work. A human accepts just the frozen facts, not the rejected report.
             t.status = "done"; t.finishedAt = now; t.nextCheckAt = 0;

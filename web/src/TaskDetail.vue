@@ -861,12 +861,12 @@ async function runScheduleAction(action) {
     </section>
     <section v-if="task.interimDelivery && ['running','waiting'].includes(task.status) && !task.supplementPending && (task.interimDelivery.revision == null || task.interimDelivery.revision === (task.revision || 0))"
       class="attention-block" aria-label="阶段交付">
-      <h3>初步结论</h3>
+      <h3>{{ task.interimDelivery.previewOnly ? '阶段摘录（尚未验收）' : '初步结论' }}</h3>
       <p v-for="f in task.interimDelivery.facts" :key="f.text">{{ f.text }}</p>
       <strong>还没核实</strong>
       <ul><li v-for="limit in task.interimDelivery.limits" :key="limit">{{ limit }}</li></ul>
       <p>{{ task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
-      <button v-if="!readonly && act" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">接受这版并停止补证</button>
+      <button v-if="!readonly && act && !task.interimDelivery.previewOnly" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">接受这版并停止补证</button>
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>

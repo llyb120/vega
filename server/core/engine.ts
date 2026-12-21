@@ -1,7 +1,7 @@
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
-import { browserObservations, DeliveryReview, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
 import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import type { ReviewRequest } from "./review-requests";
@@ -2756,7 +2756,7 @@ export class Engine {
           (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        const ask: ReviewRequest = async (input, signal, retry, progress, precheck) => {
+        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
@@ -2782,8 +2782,8 @@ export class Engine {
                 // Reasoning shares the completion allowance. bodyFor already clamps
                 // the configured model limit to the remaining context.
                 judge,
-                precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
-                (precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), precheck ? "delivery-precheck" : "delivery-review",
+                previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
+                (previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
               ));
               if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
               if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
@@ -3958,6 +3958,12 @@ export class Engine {
             for (const [i, call] of calls.entries()) {
               const row = i ? { ...gate, codingAdvice: undefined, value: { executed: false, code: gate.value.code, reason: "整批未执行，见第一条回执。" } } : gate;
               await this.outcome(key, call, row, emit, redact, true, undefined, session);
+            }
+            if (tools.deliveryReview && worker && calls.some(c=>c.name==="task_complete") &&
+                ["coding_verifier_gaps","coding_adviser_unavailable","coding_adviser_configuration"].includes(gate.value.code)) {
+              await worker.offerCodingPreview(assigned, calls.length===1 ? gate.codingPreview : undefined, tools.deliveryReview,
+                () => !control.signal.aborted && !state.steer.length && !coordinator?.busy &&
+                  !coordinator?.unanswered.length && !hasPendingBash(key)).catch(() => {});
             }
             cachedAssigned = undefined;
             if (gate.pause) { await handlePause(session, [gate]); return; }
