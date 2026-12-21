@@ -1815,6 +1815,7 @@ export type EmployeeRuntime = {
   /** Group chats (groups.ts): task notices of tasks started in a group go back there; false when the group is gone. */
   groups?: {
     post: (group: NonNullable<Task["group"]>, employeeId: string, message: Message, wake: boolean) => Promise<boolean>;
+    novaVerificationNotice?: import("./groups").Groups["novaVerificationNotice"];
     taskContext: (groupId: string, employeeId: string, requestSeq?: number) => Promise<{ bulletin: string; others: string[]; request?: string } | undefined>;
     /** The group's view changed (a task card's status). */
     changed: (groupId: string) => void;
@@ -2372,6 +2373,18 @@ export class Employee {
    * started there (`wake` lets the group hand the turn on), else this employee's own chat.
    */
   async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean): Promise<boolean> {
+    if (!group) {
+      const id=message.topicTaskId ?? (message.tasks?.length===1 ? message.tasks[0].id : undefined);
+      const row=id && await this.store.employeeTask(id);
+      const proof=row && row.employee===this.employeeId && row.task.novaVerify;
+      if (proof?.groupId) {
+        const code=message.conclusion==="success"?"finished":message.conclusion==="failed"?"failed":
+          message.tasks?.[0]?.status==="waiting" || message.tasks?.[0]?.status==="approval" ? "waiting" : undefined;
+        if (code && row) await this.runtime.groups?.novaVerificationNotice?.(proof.groupId,row.task.owner.token,this.employeeId,id!,
+          {repo:proof.repo,sha:proof.sha,code},proof.configId);
+        return true; // Even if membership was removed, never fall back to private-chat delivery.
+      }
+    }
     if (!(group && await this.runtime.groups?.post(group, this.employeeId, message, wake))) {
       if (!chatSession) return false;
       const topicTaskId = message.topicTaskId ?? (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
@@ -10479,6 +10492,14 @@ export class Employee {
       const conclusion: "success" | "failed" | undefined = delivered ? "success" : failedConclusion ? "failed" : undefined;
       const adviserFailure=task?.status==="failed" && lastReply?.adviserFailure===true;
       let posted = false;
+      if (task?.novaVerify?.groupId) {
+        const proof=task.novaVerify;
+        const code=delivered?"finished":failedConclusion?"failed":["waiting","approval"].includes(task.status)?"waiting":
+          ["stopped","cancelled"].includes(task.status)?task.status:undefined;
+        if (code) await this.runtime.groups?.novaVerificationNotice?.(proof.groupId,task.owner.token,this.employeeId,task.id,
+          {repo:proof.repo,sha:proof.sha,code},proof.configId);
+        return; // No raw result, prompt or workspace path goes to the group or the private Bot chat.
+      }
       if ((postProfile.chatSession || task?.group) && task && (delivered || adviserFailure || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.

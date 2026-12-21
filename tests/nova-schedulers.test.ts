@@ -51,6 +51,58 @@ test("Nova exact check, disconnect, and handoff on "+scheduler+" scheduler ("+(a
       assert.equal(result.evidence.some((e:any)=>e.role==="code_agent"),scheduler==="old","only legacy creates a coding phase");
       if(mode==="partial") assert(result.unverified.some((s:string)=>s.includes(automatic ? "未运行项目测试" : "Android")));
     }
+    if(automatic) {
+      const groupOnly=new Client({name:"Group-only Nova",version:"1"});
+      await groupOnly.connect(new StreamableHTTPClientTransport(new URL(h.groupUrl),{requestInit:{headers:{Authorization:"Bearer "+h.groupToken}}}));
+      try {
+        const grouped=async(name:string,args:Record<string,string>)=>{
+          const r=await groupOnly.callTool({name,arguments:args}), text=(r.content as any[])[0].text;
+          assert(!r.isError,text+" "+diagnostics);
+          return JSON.parse(text);
+        };
+        const deniedPrivate=await groupOnly.callTool({name:"nova_tasks",arguments:{target:h.target,repo:listing.repo}});
+        assert.equal(deniedPrivate.isError,true,"group authority does not grant direct MCP access to the verifier Bot");
+        const routes=await groupOnly.callTool({name:"nova_tasks",arguments:{mode:"destinations",repo:listing.repo}});
+        assert(!routes.isError);
+        const group=JSON.parse((routes.content as any[])[0].text).targets.find((g:any)=>g.id===h.groupId);
+        assert.equal(group.canVerify,true);
+        assert.equal(group.executor,h.target);
+        const preflight=await grouped("nova_tasks",{target:h.groupId,repo:listing.repo});
+        assert.equal(preflight.executor,h.target);
+        const id="real-nova-group-"+scheduler;
+        const input={target:h.groupId,requestId:id,repo:listing.repo,ref:"refs/heads/main",sha,tree,
+          stage:"fixture-group",criteria:"same exact commit; UI stays unverified",suite:JSON.stringify(preflight.checks)};
+        const denied=await groupOnly.callTool({name:"nova_verify",arguments:{...input,executor:"different-bot"}});
+        assert.equal(denied.isError,true);
+        const accepted=await grouped("nova_verify",{...input,executor:preflight.executor});
+        const retry=await grouped("nova_verify",{...input,executor:preflight.executor});
+        assert.equal(retry.taskId,accepted.taskId);
+        let terminal=accepted;
+        for(let i=0;i<200 && terminal.verdict==="pending";i++) {
+          await new Promise(r=>setTimeout(r,65));
+          terminal=await grouped("nova_result",{target:h.groupId,requestId:id,taskId:accepted.taskId,sha});
+        }
+        assert.equal(terminal.verdict,"partial",JSON.stringify({terminal,diagnostics}));
+        assert.equal(terminal.sha,sha);
+        const wrongAudience=await call("nova_result",{target:h.groupId,requestId:id});
+        assert.equal(wrongAudience.verdict,"missing");
+        const groupChat=await grouped("read_reply",{target:h.groupId,afterSeq:"0"});
+        const receipts=groupChat.messages.filter((m:any)=>m.text.includes("Nova 验证"));
+        assert(receipts.some((m:any)=>m.text.includes("已接收") && m.text.includes(sha.slice(0,12))));
+        assert(receipts.some((m:any)=>m.text.includes("部分验证")));
+        assert.doesNotMatch(JSON.stringify(receipts),/\[PASS\]|\/tmp\/|sample\.txt|do not repeat/);
+        const direct=await call("read_reply",{target:h.target,afterSeq:"0"});
+        assert(!direct.messages.some((m:any)=>m.text.includes("fixture-group")));
+        const catalog=await groupOnly.callTool({name:"nova_tasks",arguments:{mode:"catalog",query:sha}});
+        assert(!catalog.isError);
+        const listed=JSON.parse((catalog.content as any[])[0].text).tasks.find((t:any)=>t.taskId===accepted.taskId);
+        assert.equal(listed.target,h.groupId);
+        assert.equal(listed.source,"group");
+        assert.equal(listed.canPreview,false);
+        assert.equal(listed.canTake,false);
+        assert(!("cwd" in listed) && !("workSession" in listed) && !("summary" in listed));
+      } finally { await groupOnly.close(); }
+    }
     const p=await call("nova_preview",{taskId:h.taskId});assert(!("patch" in p));
     const args={taskId:h.taskId,revision:p.revision,requestId:"take-integration-"+scheduler};
     const taken=await call("nova_take",args);assert(taken.sealed);assert.deepEqual(await call("nova_take",args),taken);

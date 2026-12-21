@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
-import { botWorkspaceRel, cloudFor, within } from "./cloud";
+import { botWorkspaceRel, chainWorkspaceRel, cloudFor, within } from "./cloud";
 import type { Task } from "./employee";
 import type { Store } from "./store";
 import type { ExternalMcpRecord } from "./external-mcp";
@@ -19,6 +19,7 @@ export type Grant = {
   actions: string[];
   checks?: string[];
   autoSource?: string;
+  autoTaskId?: string;
 };
 function grantRows(): unknown[] | undefined {
   try {
@@ -38,17 +39,24 @@ function defaultPath(profile?: {cwd?: string; executionCwds?: Record<string, str
   return profile?.executionCwds?.server || profile?.cwd;
 }
 
-export async function effectiveNovaGrant(store: Store, record: ExternalMcpRecord, employeeId: string): Promise<Grant> {
+export function explicitNovaGrant(record: ExternalMcpRecord, employeeId: string): Grant | undefined {
   ensure(record.enabled && record.tokenHash && record.employees.includes(employeeId), "未授权该连接或目标");
   const rows = grantRows();
   ensure(rows && rows.every(x => x && typeof (x as Grant).configId === "string"), "交接授权配置无效");
   const scoped = rows.filter(x => (x as Grant).configId === record.id);
-  if (scoped.length) {
-    ensure(scoped.every(isGrant), "交接授权配置无效");
-    const matches = scoped.filter(g => g.employeeId === employeeId);
-    ensure(matches.length === 1, "未授权该连接或目标");
-    const {autoSource: _internal, ...grant} = matches[0];
-    return grant;
+  if (!scoped.length) return;
+  ensure(scoped.every(isGrant), "交接授权配置无效");
+  const matches = scoped.filter(g => g.employeeId === employeeId);
+  ensure(matches.length === 1, "未授权该连接或目标");
+  const {autoSource: _internal, autoTaskId: _internalTask, ...grant} = matches[0];
+  return grant;
+}
+export type NovaRepoScope = {repo?:string; source?:string; sourceTaskId?:string; task?:Task};
+export async function effectiveNovaGrant(store: Store, record: ExternalMcpRecord, employeeId: string, wanted:NovaRepoScope = {}): Promise<Grant> {
+  const explicit = explicitNovaGrant(record,employeeId);
+  if (explicit) {
+    ensure(!wanted.repo || wanted.repo===explicit.repo, "当前仓库不在此对象的交接授权范围内");
+    return explicit;
   }
 
   type Profile = { id?: string; ownerId?: string; cwd?: string; executionCwds?: Record<string, string> };
@@ -79,15 +87,63 @@ export async function effectiveNovaGrant(store: Store, record: ExternalMcpRecord
       ensure(!real || (!within(real, source) && !within(source, real)), missing);
     }
   }
-  const grant: Grant = { configId: record.id, employeeId, repo: "", root: source, autoSource: source,
-    actions: user.role === "viewer" ? ["read"] : ["read", "verify", "take"], checks: [DEFAULT_NOVA_CHECK] };
-  grant.repo = await workspace(record.ownerId, grant).discover();
-  return grant;
+  const resolveGrant = async (cwd:string, taskId?:string):Promise<Grant|undefined> => {
+    if (wanted.source && wanted.source!==cwd) return;
+    const grant: Grant = { configId: record.id, employeeId, repo:"", root:cwd, autoSource:cwd,
+      ...(taskId && {autoTaskId:taskId}), actions:user.role==="viewer" ? ["read"] : ["read","verify","take"],
+      checks:[DEFAULT_NOVA_CHECK] };
+    try { grant.repo=await workspace(record.ownerId,grant).discover(); }
+    catch { return; } // Raw filesystem errors, especially ENOENT, are not wire data.
+    return !wanted.repo || grant.repo===wanted.repo ? grant : undefined;
+  };
+  const taskGrant = async (id:string) => {
+    if (!cloud) return;
+    const row=await store.employeeTask(id);
+    const t=row?.task as Task|undefined;
+    if (!t || row?.employee!==employeeId || t.employeeId!==employeeId ||
+        t.owner?.token!==record.ownerId || !t.workSession || !t.workspaceId || t.group || t.schedule ||
+        t.scheduleTemplateId || t.spawnedFromScheduleTemplateId || t.novaVerify || t.computerSession ||
+        t.execution?.localAgent || t.execution?.localBrowser || !isAbsolute(t.cwd)) return;
+    const session=await store.session(t.workSession).catch(()=>undefined);
+    if (!session || session.ownerId!==record.ownerId || session.employeeId!==employeeId || session.taskId!==t.id ||
+        session.cwd!==t.cwd || session.localAgent || session.localBrowser || session.relayComputer || session.phaseRole || session.readOnly) return;
+    const root=join(await cloud.rootCwd(),chainWorkspaceRel(employeeId,t.workspaceId));
+    const actual=await io.realpath(t.cwd).catch(()=>undefined);
+    if (!actual || actual!==t.cwd || !within(root,actual)) return;
+    return resolveGrant(actual,t.id);
+  };
+  if (wanted.sourceTaskId) {
+    const pinned=await taskGrant(wanted.sourceTaskId);
+    ensure(pinned,missing);
+    return pinned;
+  }
+  if (wanted.task && wanted.task.cwd!==source && !wanted.task.novaVerify) {
+    const task=await taskGrant(wanted.task.id);
+    ensure(task,missing);
+    return task;
+  }
+  const profileGrant=await resolveGrant(source);
+  if (profileGrant) return profileGrant;
+  if (cloud && !wanted.source && !wanted.task) {
+    // Bounded indexed metadata, not a recursive scan of the tenant directory.
+    const recent=await store.all("SELECT id FROM employee_tasks WHERE employee=? AND group_id IS NULL ORDER BY created DESC,seq DESC LIMIT 32",employeeId);
+    const byOrigin=new Map<string,Grant>();
+    for (let i=0;i<recent.length;i+=4) {
+      const found=await Promise.all(recent.slice(i,i+4).map(row=>taskGrant(String(row.id)).catch(()=>undefined)));
+      for (const match of found) if (match && !byOrigin.has(match.repo)) byOrigin.set(match.repo,match);
+      if (wanted.repo && byOrigin.has(wanted.repo)) return byOrigin.get(wanted.repo)!;
+      if (byOrigin.size>1) break;
+    }
+    ensure(byOrigin.size<2,"此 Bot 有多个 Git 仓库，请明确当前仓库重试");
+    if (byOrigin.size===1) return byOrigin.values().next().value!;
+  }
+  throw Error(missing);
+
 }
 
 export function sameNovaGrant(a: Grant, b: Grant) {
   return a.configId === b.configId && a.employeeId === b.employeeId && a.repo === b.repo &&
-    a.root === b.root && a.autoSource === b.autoSource;
+    a.root === b.root && a.autoSource === b.autoSource && a.autoTaskId===b.autoTaskId;
 }
 export function requiredChecks(grant: Grant) {
   if (grant.autoSource) return [DEFAULT_NOVA_CHECK];
@@ -110,11 +166,11 @@ export async function beforeVerification(store: Store, owner: string, employeeId
     g => g.employeeId === employeeId && hash(JSON.stringify([g.configId, owner, employeeId, g.repo])) === v.scope,
   )?.configId;
   ensure(configId, "送验授权已失效");
-  await ensureNovaCredential(store, owner, employeeId, configId, v.credentialVersion);
-  const record = (await store.object<ExternalMcpRecord>("external-mcp", configId))!;
-  const grant = await effectiveNovaGrant(store, record, employeeId);
+  const record=await ensureNovaCredential(store,owner,employeeId,configId,v.credentialVersion,v.groupId);
+  const grant = await effectiveNovaGrant(store, record, employeeId,
+    {repo:v.repo,source:v.autoSource,sourceTaskId:v.autoTaskId});
   ensure(
-    hash(JSON.stringify([grant.configId, owner, employeeId, grant.repo])) === v.scope &&
+    hash(JSON.stringify([grant.configId,owner,employeeId,grant.repo,...(v.groupId?[v.groupId]:[])]))===v.scope &&
       grant.autoSource === v.autoSource &&
       grant.actions.includes("read") && grant.actions.includes("verify") &&
       JSON.stringify(requiredChecks(grant)) === JSON.stringify(v.checks) &&
@@ -124,12 +180,22 @@ export async function beforeVerification(store: Store, owner: string, employeeId
   await workspace(owner, grant).check(task.cwd, v.sha, v.tree);
   return grant;
 }
-export async function ensureNovaCredential(store: Store, owner: string, employeeId: string, configId: string, version: string) {
+export async function novaRecordForAudience(store:Store,record:ExternalMcpRecord,owner:string,employeeId:string,groupId?:string) {
+  if (!groupId) return record;
+  const group=record.groups.includes(groupId) && await store.object<{users:string[];employees:{id:string;ownerId:string}[]}>("group",groupId);
+  ensure(group && group.users.includes(owner) && group.employees.some(e=>e.id===employeeId && e.ownerId===owner),
+    "群聊授权或验证者成员资格已改变");
+  return {...record,employees:[...new Set([...record.employees,employeeId])]};
+}
+export async function ensureNovaCredential(store: Store, owner: string, employeeId: string, configId: string, version: string, groupId?:string) {
   ensure(await store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND disabled=0 AND role IN ('admin','operator')", owner),
     "送验账户不可用");
   const record = await store.object<ExternalMcpRecord>("external-mcp", configId);
-  ensure(record?.enabled && record.tokenHash && record.ownerId === owner && record.employees.includes(employeeId)
-    && hash("nova-grant-generation:" + record.tokenHash) === version, "送验连接已失效或重新签发");
+  ensure(record?.enabled && record.tokenHash && record.ownerId === owner &&
+    hash("nova-grant-generation:" + record.tokenHash) === version, "送验连接已失效或重新签发");
+  const scoped=await novaRecordForAudience(store,record,owner,employeeId,groupId);
+  ensure(scoped.employees.includes(employeeId),"未授权该连接或目标");
+  return scoped;
 }
 export const fullSha = (s: string) => /^[a-f0-9]{40}$/.test(s);
 export const fullRef = (s: string) => /^refs\/heads\/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,200}$/.test(s) && !s.includes("..");

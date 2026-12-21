@@ -1,4 +1,5 @@
 import { novaCall, novaTools } from "./nova-mcp";
+import { safeNovaLabel } from "./nova-catalog";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -67,8 +68,10 @@ function rpcError(status: number, code: number, message: string) {
 function toolResult(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
 }
-function toolFailure(error: unknown) {
-  const message = error instanceof Error ? error.message : "请求失败";
+function toolFailure(error: unknown, handoff = false) {
+  const message = handoff && /\b(?:ENOENT|EACCES|ENOTDIR|EISDIR|ELOOP|EPERM)\b/.test(String(error))
+    ? "仓库工作区不存在或不可访问，请确认这项任务的 Git 仓库"
+    : error instanceof Error ? (handoff ? safeNovaLabel(error.message,1000) || "交接请求失败" : error.message) : "请求失败";
   const candidates = error instanceof TargetError ? error.candidates : undefined;
   return { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ error: message.slice(0, 1000), ...(candidates ? { candidates } : {}) }) }] };
 }
@@ -136,7 +139,7 @@ export async function externalMcpResponse(request: Request, deps: ExternalMcpHtt
         return toolResult(await novaCall(deps.engine, user, record, call.params.name, args));
       return toolResult(await externalMcpTool(deps.engine, user, record, call.params.name, args));
     } catch (error) {
-      return toolFailure(error);
+      return toolFailure(error,handoffNames.has(call.params.name));
     }
   });
   await server.connect(transport);

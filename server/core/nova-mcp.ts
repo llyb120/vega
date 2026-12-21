@@ -3,11 +3,12 @@ import type { ExternalMcpRecord } from "./external-mcp";
 import type { User } from "./auth";
 import type { Task } from "./employee";
 import type { Obj } from "./util";
+import { groupNovaExecutor, novaCatalog, novaDestinations, novaGroupCatalogKind, safeNovaLabel } from "./nova-catalog";
 import { loadTaskBrief } from "./phase-context";
-import { effectiveNovaGrant, ensure, ensureNovaCredential, hash, sameNovaGrant, workspace, checkKey, requiredChecks } from "./nova-git";
+import { effectiveNovaGrant, ensure, ensureNovaCredential, explicitNovaGrant, hash, sameNovaGrant, workspace, checkKey, requiredChecks } from "./nova-git";
 
 const fields: Record<string, string[]> = {
-  nova_tasks: ["target"],
+  nova_tasks: [],
   nova_verify: ["target", "requestId", "stage", "repo", "ref", "sha", "tree", "criteria", "suite"],
   nova_result: ["target", "requestId"],
   nova_preview: ["target", "taskId"],
@@ -23,9 +24,9 @@ export function novaTools() {
       required,
       additionalProperties: false,
       properties: Object.fromEntries(
-        [...required, ...(name === "nova_tasks" ? ["cursor"] : name === "nova_result" ? ["taskId", "sha"] : [])].map((k) => [
+        [...required, ...(name === "nova_tasks" ? ["target","mode","cursor","query","status","limit","repo"] : name === "nova_result" ? ["taskId","sha"] : name==="nova_verify" ? ["executor"] : [])].map((k) => [
           k,
-          { type: "string" },
+          { type: k==="limit" ? "integer" : "string" },
         ]),
       ),
     },
@@ -35,6 +36,7 @@ const clean = (s: unknown, n = 1600) =>
   String(s || "")
     .slice(0, n)
     .replace(/(?:https?:\/\/)[^/\s]+@/gi, "https://[hidden]@")
+    .replace(/(?:^|[\s"'(=：:\x60\[])(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|\/(?!\/))[^\s，。"'、)]+/g, " [路径已隐藏]")
     .replace(
       /(?:Bearer\s+|(?:api[_-]?key|cookie|token|secret|password)\s*[:=]\s*)[^\s]+|(?:gh[pousr]_|sk-|vmcp_)[\w-]{12,}/gi,
       "[hidden]",
@@ -46,7 +48,7 @@ const eligible = (t: Task) =>
   !t.backgroundWait &&
   !t.pendingActionApproval &&
   !t.approvedActions?.length;
-const summary = (t: Task) => ({ taskId: t.id, title: clean(t.title || t.chainTitle || t.id, 120), status: t.status });
+const summary = (t: Task) => ({ taskId: t.id, title: safeNovaLabel(t.title || t.chainTitle || t.id), status: t.status });
 async function report(engine: Engine, t: Task) {
   const brief = t.workSession ? await loadTaskBrief(engine.store, t.workSession) : undefined;
   const phases = brief?.phases || [];
@@ -120,25 +122,64 @@ async function report(engine: Engine, t: Task) {
 }
 
 export async function novaCall(engine: Engine, user: User, record: ExternalMcpRecord, name: string, a: Obj) {
-  ensure(
-    Object.hasOwn(fields, name) && a && typeof a === "object" && !Array.isArray(a) &&
-      Object.keys(a).every(k => (fields[name].includes(k) || (name==="nova_tasks" && k==="cursor") ||
-        (name==="nova_result" && (k==="taskId" || k==="sha"))) && typeof a[k]==="string" && a[k].length <= 6000) &&
-      fields[name].every((k) => typeof a[k] === "string" && a[k].trim() && a[k].length <= 6000),
-    "交接参数无效",
-  );
-  ensure(user.id === record.ownerId && !user.disabled && record.employees.includes(a.target), "未授权该连接或目标");
-  const employee = (await engine.employee.all()).find((e) => e.employeeId === a.target);
-  ensure(employee && !employee.deleting && !employee.resetting && (await employee.accessible(user)), "目标不可用");
-  ensure((await employee.profile()).ownerId === user.id, "仅支持本人所属目标");
-  const grant = await effectiveNovaGrant(engine.store, record, a.target);
+  ensure(user.id===record.ownerId && !user.disabled,"未授权该连接或目标");
+  ensure(Object.hasOwn(fields,name) && a && typeof a==="object" && !Array.isArray(a),"交接参数无效");
+  const keys=Object.keys(a), scalar=(k:string)=>typeof a[k]==="string" && a[k].length<=6000;
+  if (name==="nova_tasks" && a.mode) {
+    if (a.mode==="catalog") {
+      ensure(keys.every(k=>["mode","cursor","query","status","limit"].includes(k) && (k==="limit" ? typeof a[k]==="number" : scalar(k))),"任务搜索参数无效");
+      return novaCatalog(engine,user,record,a);
+    }
+    ensure(a.mode==="destinations" && keys.every(k=>["mode","repo"].includes(k) && scalar(k)),"送验对象参数无效");
+    return novaDestinations(engine,user,record,a.repo);
+  }
+  const required=name==="nova_tasks"?["target"]:fields[name];
+  ensure(keys.every(k=>(required.includes(k) || (name==="nova_tasks" && ["cursor","repo"].includes(k)) ||
+    (name==="nova_result" && ["taskId","sha"].includes(k)) || (name==="nova_verify" && k==="executor")) && scalar(k)) &&
+    required.every(k=>scalar(k) && a[k].trim()),"交接参数无效");
+  const routeKey = name==="nova_result" || name==="nova_verify"
+    ? hash(JSON.stringify([record.id,user.id,a.target,a.requestId])) : undefined;
+  const priorRoute = routeKey ? await engine.store.object<{repo:string;source?:string;sourceTaskId?:string;executor?:string}>("nova-request-route",routeKey) : undefined;
+  if(priorRoute && name==="nova_verify") ensure(priorRoute.repo===a.repo && (!priorRoute.executor || priorRoute.executor===a.executor),
+    "相同 ID 的送验内容已改变");
+  const groupId=record.groups.includes(a.target)?a.target as string:undefined;
+  let groupRoute:Awaited<ReturnType<typeof groupNovaExecutor>>|undefined;
+  if (groupId) {
+    ensure(name==="nova_tasks" || name==="nova_verify" || name==="nova_result","群聊任务不能通过此连接接回工作区");
+    if (name==="nova_verify") ensure(a.executor,"请先确认群聊和实际验证者，再送验");
+    if(name==="nova_result" && !priorRoute) return {verdict:"missing"};
+    groupRoute=await groupNovaExecutor(engine,user,record,groupId,priorRoute?.repo || a.repo,
+      priorRoute?.executor);
+    if(name==="nova_verify") ensure(groupRoute.member.id===a.executor,"群聊验证者已改变，请重新确认");
+  } else ensure(record.employees.includes(a.target) && !a.executor, "未授权该连接或目标");
+  const workerId=groupRoute?.member.id || a.target;
+  const employee = groupRoute?.employee || (await engine.employee.all()).find((e) => e.employeeId === workerId);
+  ensure(employee && !employee.deleting && !employee.resetting && await employee.accessible(user), "目标不可用");
+  ensure((await employee.profile()).ownerId===user.id,"仅支持本人所属目标");
+  if(name==="nova_preview" || name==="nova_take") {
+    const policy=explicitNovaGrant(record,workerId);
+    ensure(await employee.manageable(user) && (!policy || (policy.actions.includes("read") && policy.actions.includes("take"))),
+      "当前连接没有相应权限");
+  }
+  const selectionTask = (name==="nova_preview" || name==="nova_take") ? await employee.findTask(a.taskId) : undefined;
+  if (name==="nova_preview" || name==="nova_take")
+    ensure(selectionTask && privateTask(selectionTask) && !selectionTask.novaVerify?.groupId,"不支持群聊、周期或其他设备任务");
+  const pinned = selectionTask?.novaVerify || priorRoute;
+  const grant = await effectiveNovaGrant(engine.store,groupRoute?.record || record,workerId,{
+    repo:pinned?.repo || (name==="nova_verify" || name==="nova_tasks" ? a.repo : undefined),
+    source:selectionTask?.novaVerify?.autoSource || priorRoute?.source,
+    sourceTaskId:selectionTask?.novaVerify?.autoTaskId || priorRoute?.sourceTaskId,
+    task:selectionTask,
+  });
   const write = name === "nova_verify" ? "verify" : name === "nova_take" ? "take" : "";
   ensure(
     grant.actions.includes("read") && (!write || (grant.actions.includes(write) && (await employee.manageable(user)))),
     "当前连接没有相应权限",
   );
-  const scope = hash(JSON.stringify([record.id, user.id, a.target, grant.repo]));
+  const scope=hash(JSON.stringify([record.id,user.id,workerId,grant.repo,...(groupId?[groupId]:[])]));
   if (name === "nova_tasks") {
+    if(groupRoute) return {repo:grant.repo,checks:grant.checks||[],actions:grant.actions,tasks:[],
+      executor:workerId,executorName:groupRoute.member.name};
     const tasks = (await employee.state({ runs: false })).tasks
       .filter(privateTask)
       .sort((x, y) => y.createdAt - x.createdAt || x.id.localeCompare(y.id));
@@ -164,7 +205,9 @@ export async function novaCall(engine: Engine, user: User, record: ExternalMcpRe
   if (name !== "nova_preview") ensure(/^[\w-]{16,80}$/.test(a.requestId), "无效请求 ID");
   if (name === "nova_verify" || name === "nova_result") {
     const key = "nova-verify:" + request;
-    return engine.handoffs.withTransferLock(key, async () => {
+    return engine.handoffs.withTransferLock("nova-route:"+routeKey, async () => {
+      const liveRoute=routeKey && await engine.store.object<{repo:string;executor?:string}>("nova-request-route",routeKey);
+      ensure(!liveRoute || (liveRoute.repo===grant.repo && (!groupId || liveRoute.executor===workerId)), "相同 ID 的送验内容已改变");
       let item = await engine.store.object<Obj>("nova-receipt", key);
       const candidate = {
         stage: a.stage,
@@ -196,9 +239,9 @@ export async function novaCall(engine: Engine, user: User, record: ExternalMcpRe
           try {
             item = await engine.store.transaction(async () => {
               const credentialVersion = hash("nova-grant-generation:" + record.tokenHash);
-              await ensureNovaCredential(engine.store, user.id, a.target, record.id, credentialVersion);
-              const current = (await engine.store.object<ExternalMcpRecord>("external-mcp", record.id))!;
-              const refreshed = await effectiveNovaGrant(engine.store, current, a.target);
+              const current=await ensureNovaCredential(engine.store,user.id,workerId,record.id,credentialVersion,groupId);
+              const refreshed=await effectiveNovaGrant(engine.store,current,workerId,
+                {repo:grant.repo,source:grant.autoSource,sourceTaskId:grant.autoTaskId});
               ensure(sameNovaGrant(refreshed, grant) && refreshed.actions.includes("read") && refreshed.actions.includes("verify") &&
                 JSON.stringify(requiredChecks(refreshed)) === JSON.stringify(checks), "验收权限、工作区或命令已改变");
               const decision = await employee.intake(
@@ -226,9 +269,17 @@ export async function novaCall(engine: Engine, user: User, record: ExternalMcpRe
                 delete t.workspaceId;
                 t.workKind = "coding";
                 t.novaVerify = { ...entry, scope, checks, configId: record.id, credentialVersion,
-                  ...(grant.autoSource && {autoSource: grant.autoSource}) };
+                  ...(grant.autoSource && {autoSource:grant.autoSource,autoTaskId:grant.autoTaskId}),
+                  ...(groupId && {groupId}) };
+                if(groupId) t.title="Nova 精确版本验证";
               });
-              await engine.store.save("nova-receipt", key, entry);
+              await engine.store.save("nova-receipt",key,entry);
+              if(routeKey) await engine.store.save("nova-request-route",routeKey,
+                {repo:grant.repo,source:grant.autoSource,sourceTaskId:grant.autoTaskId,...(groupId && {executor:workerId})});
+              if(groupId) {
+                await engine.store.save(novaGroupCatalogKind(record.id,groupId),decision.taskId,{groupId});
+                await engine.groups.novaVerificationNotice(groupId,user.id,workerId,decision.taskId,{sha:a.sha,repo:grant.repo,code:"queued"});
+              }
               return entry;
             });
           } catch (error) {
@@ -241,6 +292,7 @@ export async function novaCall(engine: Engine, user: User, record: ExternalMcpRe
       ensure((!a.taskId || item.taskId === a.taskId) && (!a.sha || item.sha === a.sha), "请求与持久化的任务或版本不匹配");
       const t = await employee.findTask(item.taskId);
       ensure(t?.novaVerify?.scope === scope && t.novaVerify.autoSource === grant.autoSource && t.novaVerify.fingerprint === item.fingerprint, "任务与送验记录不匹配");
+      if(groupId) await ensureNovaCredential(engine.store,user.id,workerId,record.id,t.novaVerify.credentialVersion,groupId);
       const { pass, ...info } = await report(engine, t);
       let verdict = "pending";
       if (
@@ -268,6 +320,8 @@ export async function novaCall(engine: Engine, user: User, record: ExternalMcpRe
       }
       if (verdict === "pending") return { ...item, ...info, verdict };
       if (verdict === "partial" && !info.unverified.length) info.unverified.push("部分交付，请核对尚未验证的条件");
+      if(groupId) await engine.groups.novaVerificationNotice(groupId,user.id,workerId,t.id,
+          {sha:item.sha,repo:grant.repo,code:verdict},record.id);
       const log = JSON.stringify(
         {
           taskId: t.id,
@@ -320,7 +374,8 @@ export async function novaCall(engine: Engine, user: User, record: ExternalMcpRe
       ensure(current?.enabled && current.tokenHash===record.tokenHash && current.ownerId===user.id &&
         await engine.store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND disabled=0 AND role IN ('admin','operator')",user.id),
         "接回授权已改变");
-      const refreshed = await effectiveNovaGrant(engine.store, current, a.target);
+      const refreshed=await effectiveNovaGrant(engine.store,current,a.target,
+        {repo:grant.repo,source:grant.autoSource,sourceTaskId:grant.autoTaskId,task});
       ensure(sameNovaGrant(refreshed, grant) && refreshed.actions.includes("read") && refreshed.actions.includes("take"), "接回授权已改变");
     };
     const { patch, ...meta } = await git.snapshot(task);
