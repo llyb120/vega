@@ -344,7 +344,7 @@ test("a non-admin connects with the MCP client and reaches only their own bot", 
     });
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), ["list_targets", "read_reply", "send_message"]);
+    assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), ["list_targets","nova_preview","nova_result","nova_take","nova_tasks","nova_verify","read_reply","send_message"]);
     const targets = payload(await client.callTool({ name: "list_targets", arguments: {} }));
     assert.deepEqual(targets.json.targets.map((item: TargetRef) => item.id), [zhangId]);
     const sent = payload(await client.callTool({ name: "send_message", arguments: { text: "给老张说从客户端来" } }));
@@ -519,18 +519,18 @@ test("Nova handoff · standard authenticated MCP works through a gateway that st
   try {
     delete process.env.VEGA_NOVA_GRANTS;
     const normal = await open(granted);
-    assert.deepEqual(normal.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: false });
-    assert.deepEqual(await names(normal), baseNames);
+    assert.deepEqual(normal.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
+    assert.deepEqual(await names(normal), allNames);
     assert.equal((await call(normal, "nova_tasks")).isError, true);
 
     process.env.VEGA_NOVA_GRANTS = JSON.stringify([{ ...grant, employeeId: other }]);
-    assert.deepEqual((await open(granted)).getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: false });
-    assert.deepEqual(await names(normal), baseNames, "a grant to an unbound Bot cannot expose the tools");
+    assert.deepEqual((await open(granted)).getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
+    assert.deepEqual(await names(normal), allNames, "discoverability is uniform even with no usable binding");
     assert.equal((await call(normal, "nova_tasks", { target: other })).isError, true);
     for (const invalidGrants of [[{ ...grant, actions: ["verify"] }], [grant, { ...grant, actions: ["take"] }]]) {
       process.env.VEGA_NOVA_GRANTS = JSON.stringify(invalidGrants);
-      assert.deepEqual((await open(granted)).getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: false });
-      assert.deepEqual(await names(normal), baseNames, "discovery requires unique scope and existing read permission");
+      assert.deepEqual((await open(granted)).getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
+      assert.deepEqual(await names(normal), allNames, "discovery does not imply any action permission");
       assert.equal((await call(normal, "nova_tasks")).isError, true);
     }
 
@@ -553,8 +553,8 @@ test("Nova handoff · standard authenticated MCP works through a gateway that st
       "the old header was removed before every tested handshake/list/call entered Vega");
 
     const wrongExport = await open(ordinary, true);
-    assert.deepEqual(wrongExport.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: false });
-    assert.deepEqual(await names(wrongExport), baseNames);
+    assert.deepEqual(wrongExport.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
+    assert.deepEqual(await names(wrongExport), allNames);
     assert.equal((await call(wrongExport, "nova_tasks")).isError, true);
     await assert.rejects(open(granted, true, true, ordinary.token), { code: 401, message: new RegExp(EXTERNAL_MCP_REJECTED) });
     assert.equal((await call(normal, "nova_tasks", { target: other })).isError, true);
@@ -605,7 +605,7 @@ test("Nova standard MCP · scoped verification, exact receipts, evidence, immuta
         requestInit: { headers: { Authorization: "Bearer " + issuedToken.token } },
       }),
     );
-    assert.deepEqual(client.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: false });
+    assert.deepEqual(client.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
     const send = async (name: string, args: Record<string, unknown> = {}) =>
       payload(await client.callTool({ name, arguments: { target, ...args } }));
     const verified = async (name: string, args: Record<string, unknown> = {}) => {
@@ -617,7 +617,7 @@ test("Nova standard MCP · scoped verification, exact receipts, evidence, immuta
       (process.env.VEGA_NOVA_GRANTS = JSON.stringify([
         { configId: issuedToken.config.id, employeeId: target, root, repo, actions, checks },
       ]));
-    assert.equal((await client.listTools()).tools.length, 3);
+    assert.equal((await client.listTools()).tools.length, 8);
     assert.equal((await send("nova_tasks")).isError, true);
     const requestId = "test-request-id-0001";
     const input = {

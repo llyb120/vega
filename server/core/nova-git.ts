@@ -2,12 +2,12 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
-import { delimiter, isAbsolute, join, relative } from "node:path";
-import { cloudFor } from "./cloud";
+import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
+import { botWorkspaceRel, cloudFor, within } from "./cloud";
 import type { Task } from "./employee";
 import type { Store } from "./store";
 import type { ExternalMcpRecord } from "./external-mcp";
-import { checkLabel } from "./coding-receipt-scope";
+import { checkLabel, NOVA_DEFAULT_GIT_CHECK } from "./coding-receipt-scope";
 
 const exec = promisify(execFile);
 export const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
@@ -18,25 +18,79 @@ export type Grant = {
   root: string;
   actions: string[];
   checks?: string[];
+  autoSource?: string;
 };
-export function configuredGrants(): Grant[] {
+function grantRows(): unknown[] | undefined {
   try {
     const rows = JSON.parse(process.env.VEGA_NOVA_GRANTS || "[]");
-    return Array.isArray(rows)
-      ? rows.filter(
-          (g) =>
-            g &&
-            typeof g.configId === "string" &&
-            typeof g.employeeId === "string" &&
-            typeof g.repo === "string" &&
-            Array.isArray(g.actions),
-        )
-      : [];
-  } catch {
-    return [];
+    return Array.isArray(rows) ? rows : undefined;
+  } catch { return; }
+}
+function isGrant(value: unknown): value is Grant {
+  const g = value as Grant | undefined;
+  return !!g && typeof g.configId === "string" && typeof g.employeeId === "string" &&
+    typeof g.repo === "string" && Array.isArray(g.actions);
+}
+
+export const DEFAULT_NOVA_CHECK = NOVA_DEFAULT_GIT_CHECK;
+
+function defaultPath(profile?: {cwd?: string; executionCwds?: Record<string, string>}) {
+  return profile?.executionCwds?.server || profile?.cwd;
+}
+
+export async function effectiveNovaGrant(store: Store, record: ExternalMcpRecord, employeeId: string): Promise<Grant> {
+  ensure(record.enabled && record.tokenHash && record.employees.includes(employeeId), "未授权该连接或目标");
+  const rows = grantRows();
+  ensure(rows && rows.every(x => x && typeof (x as Grant).configId === "string"), "交接授权配置无效");
+  const scoped = rows.filter(x => (x as Grant).configId === record.id);
+  if (scoped.length) {
+    ensure(scoped.every(isGrant), "交接授权配置无效");
+    const matches = scoped.filter(g => g.employeeId === employeeId);
+    ensure(matches.length === 1, "未授权该连接或目标");
+    const {autoSource: _internal, ...grant} = matches[0];
+    return grant;
   }
+
+  type Profile = { id?: string; ownerId?: string; cwd?: string; executionCwds?: Record<string, string> };
+  const profile = employeeId === "default" ? await store.get<Profile>("employee", {})
+    : await store.object<Profile>("employee", employeeId);
+  const user = await store.one("SELECT id,role FROM web_users WHERE id=? AND disabled=0", record.ownerId);
+  ensure(user && profile?.ownerId === record.ownerId, "仅支持本人所属目标");
+  const selected = defaultPath(profile);
+  const missing = "此 Bot 没有可确认归属的独立 Git 仓库。请使用其已有私有 Git 工作区，或先在正常 Bot 工作区中准备仓库";
+  ensure(selected && isAbsolute(selected), missing);
+  const cloud = cloudFor({ownerId: record.ownerId}), io = cloud?.fs || fs;
+  const source = await io.realpath(selected).catch(() => undefined);
+  ensure(source && source === resolve(selected), missing);
+  if (cloud) {
+    const root = join(await cloud.rootCwd(), botWorkspaceRel(employeeId));
+    ensure(within(root, source), missing);
+  } else {
+    // Without account filesystem isolation, arbitrary profile.cwd is not ownership proof.
+    // Only a server with one account (the actual administrator) can infer this binding.
+    const users = await store.all("SELECT id,role FROM web_users LIMIT 2");
+    ensure(users.length === 1 && user.role === "admin" && !within(process.cwd(), source) && !within(source, process.cwd()), missing);
+    const profiles = await store.objects<Profile>("employee");
+    profiles.push({ ...(await store.get<Profile>("employee", {})), id: "default" });
+    for (const other of profiles) {
+      const path = defaultPath(other);
+      if (other.id === employeeId || !path || !isAbsolute(path)) continue;
+      const real = await io.realpath(path).catch(() => undefined);
+      ensure(!real || (!within(real, source) && !within(source, real)), missing);
+    }
+  }
+  const grant: Grant = { configId: record.id, employeeId, repo: "", root: source, autoSource: source,
+    actions: user.role === "viewer" ? ["read"] : ["read", "verify", "take"], checks: [DEFAULT_NOVA_CHECK] };
+  grant.repo = await workspace(record.ownerId, grant).discover();
+  return grant;
+}
+
+export function sameNovaGrant(a: Grant, b: Grant) {
+  return a.configId === b.configId && a.employeeId === b.employeeId && a.repo === b.repo &&
+    a.root === b.root && a.autoSource === b.autoSource;
 }
 export function requiredChecks(grant: Grant) {
+  if (grant.autoSource) return [DEFAULT_NOVA_CHECK];
   ensure(
     Array.isArray(grant.checks) &&
       grant.checks.length > 0 &&
@@ -51,26 +105,31 @@ export function requiredChecks(grant: Grant) {
 export const checkKey = (t: Task, command: string) => hash(JSON.stringify([t.id,t.novaVerify.scope,t.novaVerify.fingerprint,command]));
 export async function beforeVerification(store: Store, owner: string, employeeId: string, task: Task) {
   const v = task.novaVerify;
-  const matches = configuredGrants().filter(
-    (g) => g.employeeId === employeeId && hash(JSON.stringify([g.configId, owner, employeeId, g.repo])) === v.scope,
-  );
-  const grant = matches[0];
+  const rows = grantRows();
+  const configId: string | undefined = v.configId || rows?.filter(isGrant).find(
+    g => g.employeeId === employeeId && hash(JSON.stringify([g.configId, owner, employeeId, g.repo])) === v.scope,
+  )?.configId;
+  ensure(configId, "送验授权已失效");
+  await ensureNovaCredential(store, owner, employeeId, configId, v.credentialVersion);
+  const record = (await store.object<ExternalMcpRecord>("external-mcp", configId))!;
+  const grant = await effectiveNovaGrant(store, record, employeeId);
   ensure(
-    matches.length === 1 &&
-      grant.actions.includes("read") &&
-      grant.actions.includes("verify") &&
+    hash(JSON.stringify([grant.configId, owner, employeeId, grant.repo])) === v.scope &&
+      grant.autoSource === v.autoSource &&
+      grant.actions.includes("read") && grant.actions.includes("verify") &&
       JSON.stringify(requiredChecks(grant)) === JSON.stringify(v.checks) &&
-      !task.execution?.localAgent &&
-      !task.execution?.localBrowser &&
-      !task.novaTaken,
+      !task.execution?.localAgent && !task.execution?.localBrowser && !task.novaTaken,
     "验收权限、命令或执行环境已改变",
   );
-  ensure(await store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND disabled=0 AND role IN ('admin','operator')",owner),
-    "送验账户不可用");
-  const record = await store.object<ExternalMcpRecord>("external-mcp", grant.configId);
-  ensure(record?.enabled && record.tokenHash && record.ownerId === owner && record.employees.includes(employeeId)
-    && hash("nova-grant-generation:" + record.tokenHash) === v.credentialVersion, "送验连接已失效或重新签发");
   await workspace(owner, grant).check(task.cwd, v.sha, v.tree);
+  return grant;
+}
+export async function ensureNovaCredential(store: Store, owner: string, employeeId: string, configId: string, version: string) {
+  ensure(await store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND disabled=0 AND role IN ('admin','operator')", owner),
+    "送验账户不可用");
+  const record = await store.object<ExternalMcpRecord>("external-mcp", configId);
+  ensure(record?.enabled && record.tokenHash && record.ownerId === owner && record.employees.includes(employeeId)
+    && hash("nova-grant-generation:" + record.tokenHash) === version, "送验连接已失效或重新签发");
 }
 export const fullSha = (s: string) => /^[a-f0-9]{40}$/.test(s);
 export const fullRef = (s: string) => /^refs\/heads\/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,200}$/.test(s) && !s.includes("..");
@@ -82,16 +141,33 @@ export function workspace(ownerId: string, grant: Grant) {
   const cloud = cloudFor({ ownerId }),
     io = cloud?.fs || fs;
   const repo = grant.repo;
-  ensure(
-    /^(https:\/\/|git@)[a-zA-Z0-9.-]+[/:][a-zA-Z0-9_./-]+$/.test(repo) || (isAbsolute(repo) && !cloud),
-    "仓库未授权或带有凭据",
-  );
+  const implicit = grant.autoSource;
+  const isolatedGit = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
+  const validRepo = async (value: string) => {
+    const hosted = (implicit ? /^https:\/\//.test(value) : /^(https:\/\/|git@)/.test(value)) &&
+      /^(https:\/\/|git@)[a-zA-Z0-9.-]+[/:][a-zA-Z0-9_./-]+$/.test(value) &&
+      (!implicit || ["github.com","gitlab.com","bitbucket.org","codeberg.org"].includes(new URL(value).hostname));
+    const local = isAbsolute(value) && !cloud && (!implicit ||
+      value !== implicit && within(implicit, value) && !within(join(implicit, ".git"), value) &&
+      await io.realpath(value).catch(() => undefined) === value);
+    ensure(hosted || local, "仓库未授权、使用了凭据，或不在本 Bot 的 Git 工作区");
+  };
+  const scratch = implicit && join(implicit, ".git", "vega-nova");
   const root = async () => {
+    if (scratch) {
+      if (cloud) return cloud.ensureDir(relative(await cloud.rootCwd(), scratch));
+      await io.mkdir(scratch, {mode: 0o700}).catch(e => { if (e.code !== "EEXIST") throw e; });
+      ensure((await io.lstat(scratch)).isDirectory() && await io.realpath(scratch) === scratch, "验收暂存目录不安全");
+      return scratch;
+    }
     if (cloud) return cloud.rootCwd();
     ensure(isAbsolute(grant.root || ""), "需要配置独立工作区根目录");
     return io.realpath(grant.root);
   };
-  const git = async (cwd: string, args: string[], env: Record<string, string> = {}) => {
+  const tempDir = async (prefix: string) => cloud
+    ? cloud.ensureDir(implicit ? join(relative(await cloud.rootCwd(), await root()), prefix + randomUUID()) : prefix + randomUUID())
+    : io.mkdtemp(join(await root(), prefix));
+  const git = async (cwd: string, args: string[], env: Record<string, string> = {}, signal?: AbortSignal) => {
     const flags = [
       "--no-replace-objects",
       "-c",
@@ -106,15 +182,18 @@ export function workspace(ownerId: string, grant: Grant) {
       "diff.external=",
       "-c",
       "fetch.recurseSubmodules=false",
+      ...(implicit ? ["-c","credential.helper=","-c","http.followRedirects=false","-c","protocol.ext.allow=never"] : []),
       ...args,
     ];
     const remoteOperation = ["ls-remote","fetch"].includes(args[0]);
-    const vars = { ...(!remoteOperation && {GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_ATTR_NOSYSTEM:"1"}), ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
-    const run = cloud?.launch("git", flags, cwd, vars) || {
+    const vars = { ...((implicit || !remoteOperation) && isolatedGit),
+      ...(implicit && {HOME:"/dev/null", XDG_CONFIG_HOME:"/dev/null"}), ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
+    // A tenant's ~/.local/bin or ~/.netrc must not alter implicit Git operations.
+    const run = cloud?.launch(implicit ? "/usr/bin/git" : "git", flags, cwd, vars) || {
       command: "git",
       args: flags,
       cwd,
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK, ...vars },
+      env: { PATH: process.env.PATH, ...(!implicit && {HOME: process.env.HOME, SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK}), ...vars },
     };
     try {
       const { stdout } = await exec(run.command, run.args, {
@@ -122,6 +201,7 @@ export function workspace(ownerId: string, grant: Grant) {
         env: run.env,
         encoding: "buffer",
         timeout: 90000,
+        signal,
         maxBuffer: 1024 * 1024,
       });
       return stdout;
@@ -130,10 +210,14 @@ export function workspace(ownerId: string, grant: Grant) {
     }
   };
   const read = async (cwd: string, ...args: string[]) => (await git(cwd, args)).toString().trim();
-  const checkPath = async (cwd: string) => {
+  const checkPath = async (cwd: string, discover = false) => {
     const actual = await io.realpath(cwd);
-    const rel = relative(await root(), actual);
-    ensure(rel && !rel.startsWith("..") && !isAbsolute(rel), "仅支持授权工作区内的独立任务目录");
+    if (implicit) ensure(actual === cwd && (actual === implicit || !!scratch && /^nova-[a-zA-Z0-9-]+$/.test(relative(scratch, actual))),
+      "仅支持本 Bot 的原仓库或对应送验工作区");
+    else {
+      const rel = relative(await root(), actual);
+      ensure(rel && !rel.startsWith("..") && !isAbsolute(rel), "仅支持授权工作区内的独立任务目录");
+    }
     ensure(
       (await io.lstat(join(actual, ".git"))).isDirectory(),
       "需要独立 Git 仓库根目录",
@@ -145,11 +229,11 @@ export function workspace(ownerId: string, grant: Grant) {
     const cfg = await io.lstat(join(meta,"config"));
     ensure(cfg.isFile() && cfg.size < 64*1024, "不支持此仓库配置");
     const entries = (await git(actual,["config","--file",join(meta,"config"),"--no-includes","--null","--list"])).toString().split("\0").filter(Boolean);
-    let urls=0;
+    let urls=0, origin = "";
     for(const row of entries){
       const cut=row.indexOf("\n"),key=row.slice(0,cut),value=row.slice(cut+1);
       const ok =
-        key==="remote.origin.url" ? (++urls===1 && value===repo) :
+        key==="remote.origin.url" ? (++urls===1 && !!(origin = value) && (discover || value===repo)) :
         key==="remote.origin.pushurl" ? value==="disabled://verification" :
         key==="remote.origin.fetch" ? value==="+refs/heads/*:refs/remotes/origin/*" :
         key==="core.repositoryformatversion" ? value==="0" :
@@ -160,7 +244,9 @@ export function workspace(ownerId: string, grant: Grant) {
       ensure(cut>0 && ok, "不支持自定义 Git 配置的工作区");
     }
     ensure(urls===1 && (await read(actual,"rev-parse","--show-toplevel"))===actual,"需要授权仓库根目录");
-    ensure((await read(actual, "remote", "get-url", "origin")) === repo, "仓库与授权 origin 不匹配");
+    await validRepo(origin);
+    ensure((await read(actual, "remote", "get-url", "origin")) === origin, "仓库与授权 origin 不匹配");
+    return origin;
   };
   const check = async (cwd: string, sha: string, tree: string) => {
     await checkPath(cwd);
@@ -173,12 +259,12 @@ export function workspace(ownerId: string, grant: Grant) {
   };
   async function checkout(ref: string, sha: string, tree: string) {
     ensure(fullRef(ref) && fullSha(sha) && fullSha(tree), "需要完整分支引用及 commit/tree SHA");
-    const id = "nova-" + randomUUID();
-    const cwd = cloud ? await cloud.ensureDir(id) : await fs.mkdtemp(join(await root(), "nova-"));
+    await validRepo(repo);
+    const cwd = await tempDir("nova-");
     try {
       await git(cwd, ["init", "-q"]);
       await git(cwd, ["remote", "add", "origin", repo]);
-      await git(cwd, ["fetch", "--no-tags", "--depth=1", "origin", ref]);
+      await git(cwd, ["fetch", "--no-tags", implicit ? "--depth=2" : "--depth=1", "origin", ref]);
       ensure((await read(cwd, "rev-parse", "FETCH_HEAD")) === sha, "远端版本不一致，请重新送验");
       await git(cwd, ["checkout", "--detach", sha]);
       await check(cwd, sha, tree);
@@ -214,7 +300,7 @@ export function workspace(ownerId: string, grant: Grant) {
     // A private index captures staged + unstaged changes and new, non-ignored files.
     // git add writes objects even when the index is private. Keep *all* candidate
     // blobs, including rejected paths/content, outside the task clone.
-    const tmp = cloud ? await cloud.ensureDir("nova-preview-"+randomUUID()) : await fs.mkdtemp(join(await root(),"nova-preview-"));
+    const tmp = await tempDir("nova-preview-");
     const objects = join(cwd,".git","objects");
     const env = { GIT_INDEX_FILE:join(tmp,"index"), GIT_OBJECT_DIRECTORY:join(tmp,"objects"), GIT_ALTERNATE_OBJECT_DIRECTORIES:objects };
     try {
@@ -274,5 +360,18 @@ export function workspace(ownerId: string, grant: Grant) {
       if (cloud) await cloud.removeDir(tmp); else await fs.rm(tmp,{recursive:true,force:true});
     }
   }
-  return { checkout, check, checkPath, snapshot };
+  const defaultCheck = async (cwd: string, signal: AbortSignal) => {
+    ensure(implicit, "仅可使用服务器内置验收");
+    await checkPath(cwd);
+    signal.throwIfAborted();
+    await git(cwd, ["show","--check","--format=","--diff-merges=first-parent","--no-ext-diff","--no-textconv","HEAD"], {}, signal);
+  };
+  const discardCheckout = async (cwd: string) => {
+    const parent = await root();
+    ensure(/^nova-[a-zA-Z0-9-]+$/.test(relative(parent, cwd)) &&
+      (await io.lstat(cwd)).isDirectory() && await io.realpath(cwd) === cwd, "不是本次验收检出目录");
+    if (cloud) await cloud.removeDir(cwd); else await io.rm(cwd, {recursive:true, force:true});
+  };
+  return { checkout, check, checkPath, snapshot, defaultCheck, discardCheckout,
+    discover: () => { ensure(implicit, "缺少 Bot 工作区"); return checkPath(implicit, true); } };
 }

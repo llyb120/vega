@@ -107,7 +107,7 @@ export async function externalMcpResponse(request: Request, deps: ExternalMcpHtt
   catch { return rpcError(400, -32700, "Parse error"); }
   // The authenticated export and its scoped grants, not a client header,
   // determine the handoff capability state and which additional tools can be discovered and invoked.
-  const handoffTools = novaTools(record);
+  const handoffTools = novaTools();
   const handoffNames = new Set(handoffTools.map(tool => tool.name));
   const headers = new Headers(request.headers);
   headers.delete("authorization");
