@@ -7,7 +7,7 @@ import { buildCoverageSummary, type Coverage } from "./coverage";
 import {
   citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
-import { REVIEW_FAILURES, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
+import { REVIEW_FAILURES, ReviewDecisionError, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { browserCitations } from "./review-browser-citations";
 import { isPinnedGitAttempt } from "./coding-receipt-scope";
 import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
@@ -51,6 +51,7 @@ export const DELIVERY_REVIEW_RULES = [
   "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 ref。未豁免的专家阶段必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
   "若有 scopeReview，逐项对比真实用户补充与旧核查缺口。只有补充明确撤销了该项，且成品未使用该项无依据结论时，才允许排除。新增要求、催促、模型自述不能撤销任何检查。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。所有缺口都已撤销才可通过，另须返回 excluded 数组，每项为 {id:缺口编号,quote:latestInstruction 中明确取消或收窄该范围的连续原文}。不能判断就拒绝，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
   "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 interim:{facts:[{text,refs}],limits:[{index,text}]}。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。",
+  "prospectivePartial=true 是待确认的候选版本，用户尚未同意任何放弃。只为候选版本复核明确标为 waived 之外的剩余要求；逐项确认保留的正文、摘要、回执及附件不再声称已完成放弃项，实际缺失均如实列在 caveats，不把未知或未授权行为视为成功。此判定仅允许发出同一版本的确认卡，不是批准、授权或交付。只在该版本若获用户明确确认即可原样交付时通过。",
   "增量复核只处理此前缺口和新变化，不要求重复已经证明的工作。补做后通过必须引用本次新增的成功回执。仅对可以通过撤回或降级非必需断言解决的缺口，可另附 repairs: [{index:缺口从1编号,quote:此段提案中的连续原文}]；禁止用它标记必须补做的用户要求。返回纯 JSON，格式为",
   '{"passed":true,"basis":"receipts","refs":["main#12"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["缺口及需补充的证据"]}。basis 仅允许 receipts 或 answer。',
 ].join("\n");
@@ -70,7 +71,7 @@ export const CODING_PREVIEW_RULES = [
 type Delivery = {
   evidence: string; summary: string; body: string; files: ReviewFile[];
   memoryCandidates?: { id: string; claim: string; evidence?: string }[];
-  caveats?: string[]; waived: string[]; waivedStages?: string[];
+  caveats?: string[]; waived: string[]; waivedStages?: string[]; prospectivePartial?: true;
 };
 export type Proof = {
   ref: string; tool: string; ok: boolean; target?: string; result: string;
@@ -141,11 +142,14 @@ export function priorCoverage(task: Task, rows: readonly Readonly<Message>[]) {
 
 type ScopeGap = { id: string; reason: string; items?: string[] };
 export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instruction: string): Decision {
-  const result = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
-  if (typeof result?.passed !== "boolean" || !["receipts", "answer"].includes(result.basis) ||
-      !Array.isArray(result.refs) || !result.refs.every((v: unknown) => typeof v === "string" && valid.has(v)) ||
-      !Array.isArray(result.missing) || !result.missing.every((v: unknown) => typeof v === "string" && v.trim()) ||
-      result.passed !== (result.missing.length === 0)) throw Error("Invalid delivery review");
+  let result: any;
+  try { result = JSON.parse(raw.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/g, "")); }
+  catch { throw new ReviewDecisionError("invalid_json"); }
+  if (typeof result?.passed !== "boolean" || !["receipts","answer"].includes(result.basis) ||
+      !Array.isArray(result.refs) || !Array.isArray(result.missing) ||
+      !result.missing.every((v: unknown) => typeof v === "string" && v.trim()) ||
+      result.passed !== (result.missing.length === 0)) throw new ReviewDecisionError("invalid_shape");
+  if (!result.refs.every((v: unknown) => typeof v === "string" && valid.has(v))) throw new ReviewDecisionError("invalid_refs");
   if (result.passed && result.basis === "receipts" && !result.refs.length)
     return { passed: false, basis: "receipts", refs: [], missing: ["操作类交付缺少可引用的成功执行回执。"] };
   const interim = !result.passed && result.basis === "receipts" && !scope.length
@@ -158,7 +162,7 @@ export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[]
           if (typeof item?.quote !== "string" || item.quote.trim().length < 2 || !instruction.includes(item.quote)) return false;
           excluded.push({ id: gap.id, quote: item.quote });
           return true;
-        })) throw Error("Missing user instruction for exclusions");
+        })) throw new ReviewDecisionError("invalid_scope");
   }
   return { ...(interim && { interim }), ...(excluded.length ? { excluded } : {}), passed: result.passed, basis: result.basis, refs: result.refs.slice(0, 24),
     ...(Array.isArray(result.approvedMemories) && { approvedMemories: result.approvedMemories }),
@@ -562,7 +566,8 @@ export class DeliveryReview {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
-    const goal = { taskId:task.id, revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task), boundary, waived: delivery.waived };
+    const goal = { taskId:task.id, revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task),
+      boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
     const goalKey = digest([goal, this.session.id, this.session.checkpointSeq, retirement,
       task.planRevision, task.approval, task.approvedPartial, task.approvedActions, delivery.waivedStages]);
     const previous = this.previous?.goal === goalKey ? this.previous : undefined;

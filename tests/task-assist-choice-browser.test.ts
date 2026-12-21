@@ -18,6 +18,7 @@ test("task details and work panel post readable choices with stable keys on narr
     await build({configFile:false,logLevel:"silent",define:{"process.env.NODE_ENV":JSON.stringify("production"),__VEGA_BUILD_VERSION__:JSON.stringify("fixture"),__VEGA_BUILD_TIME__:JSON.stringify("fixture")},plugins:[vue(),{
       name:"assist-option",resolveId(id){if(id===entry)return entry;},load(id){if(id!==entry)return;return `
         import {createApp,h,nextTick,vaporInteropPlugin} from "vue";
+        import TaskDetail from "../web/src/TaskDetail.vue";
         import TaskAssistCard from "../web/src/TaskAssistCard.vue";
         import WorkPanel from "../web/src/WorkPanel.vue";
         import UserMessage from "../web/src/UserMessage.vue";
@@ -39,6 +40,28 @@ test("task details and work panel post readable choices with stable keys on narr
           check(calls.length===2,"missing submits: "+calls.length);
           for(const c of calls){check(c.text===label && c.assistChoice.taskId===task.id && c.assistChoice.refs[0].key===key,"raw or unbound reply");}
           await mount(UserMessage,{text:calls[1].text});check(document.querySelector("#app").textContent.trim()===label,"wrong user bubble");
+          const preview={id:"p1",text:"核实两个样本",status:"approval",createdAt:100,
+            partialDelivery:"waive",partialOfferVersion:"partial-reviewed-1",approval:"保留的成果已独立复核",
+            partialReport:{version:"partial-reviewed-1",refs:[124],text:"只核实第一份样本。",files:[{name:"retained.txt",url:"/fixture"}]}};
+          const controls=[];
+          await mount(TaskDetail,{task:preview,act:(action,text)=>{controls.push([action,text]);return true;}});
+          check(document.querySelector("#app").textContent.includes("已复核的部分交付版本"),"missing reviewed status");
+          check(document.querySelector("#app").textContent.includes("retained.txt"),"missing frozen attachment");
+          await tap("接受这版部分交付");
+          await tap("继续原任务");
+          check(JSON.stringify(controls)===JSON.stringify([["accept_partial","partial-reviewed-1"],["reject","partial-reviewed-1"]]),"unbound decision");
+          await mount(TaskDetail,{task:{...preview,canControl:false},act:()=>{throw Error("unauthorized choice");}});
+          check(!getButton("接受这版部分交付"),"accept visible to unauthorized group observer");
+          await mount(TaskDetail,{task:{...preview,partialOfferVersion:undefined,partialReviewRequired:true},act:()=>true});
+          check(!getButton("接受部分交付")&&!getButton("接受这版部分交付"),"old unreviewed card can accept");
+          await mount(TaskDetail,{task:{id:"unavailable",text:"核实两个样本",status:"waiting",createdAt:100,
+            waiting:"复核模型未返回可读取的 JSON 判定", waitingAssist:{title:"交付复核已暂停",reviewDraft:true},
+            partialReport:{kind:"draft",refs:[124],text:"原本的报告正文仍可读"},
+            interimDelivery:{version:"held",facts:[{text:"第一份已复核"}],limits:["第二份未核实"],previewOnly:true,retainedAfterFailure:true}},act:()=>true});
+          const visible=document.querySelector("#app").textContent;
+          for(const text of ["未验收草稿","原本的报告正文仍可读","上一次已复核的阶段结论","第一份已复核","未返回可读取的 JSON 判定"])
+            check(visible.includes(text),"missing failure context "+text);
+          check(!getButton("接受这版并停止补证"),"informational excerpt allows completion");
           check(!errors.length,"vue errors");out.textContent="PASS";
         })().catch(e=>out.textContent="FAIL: "+e);
       `;}

@@ -51,7 +51,7 @@ const effectiveCanOpenAllTabs = computed(() =>
   props.canOpenAllTabs !== undefined ? !!props.canOpenAllTabs : !props.groupId && !!props.canOpenBrowser,
 );
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
-const showPartial = computed(() => (props.task.status === "approval" && !!props.task.partialDelivery) ||
+const showPartial = computed(() => props.task.partialReport?.kind === "draft" || (props.task.status === "approval" && !!props.task.partialDelivery) ||
   (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
   (props.task.status === "waiting" && (props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
     props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
@@ -79,7 +79,7 @@ async function loadPartialReport() {
   }
 }
 watch([showPartial, canHandleAttention, () => props.employeeId, () => props.groupId, () => props.task.id,
-  () => props.task.waiting, () => props.task.approval, () => props.task.partialReport?.text], loadPartialReport, { immediate: true });
+  () => props.task.waiting, () => props.task.approval, () => props.task.partialOfferVersion, () => props.task.partialReport?.text], loadPartialReport, { immediate: true });
 const matchesArtifactTarget = (target) => !!target && (!target.taskId || target.taskId === props.task?.id);
 const resolveInitialView = () => {
   if (matchesArtifactTarget(props.artifactTarget)) return "artifacts";
@@ -850,31 +850,44 @@ async function runScheduleAction(action) {
     <TaskChainTree v-else-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
     <section v-if="showPartial && canHandleAttention" class="detail-section draft-report">
-      <h3><Icon name="file" :size="16" />{{ task.status === "stopped" ? '已停止任务的报告草稿' : task.waitingAssist?.reviewDraft ? '复核未完成的报告草稿' : '待确认的部分交付报告' }} <span>尚未交付</span></h3>
+      <h3><Icon name="file" :size="16" />{{ task.partialOfferVersion ? '已复核的部分交付版本' : '未验收草稿' }} <span>尚未交付</span></h3>
       <p v-if="draftLoading" role="status">正在加载报告…</p>
       <p v-else-if="draftError" role="alert">{{ draftError }} <button type="button" class="sm" @click="loadPartialReport">重试</button></p>
       <details v-else-if="draft?.text" open>
-        <summary>查看报告正文 · #{{ draft.refs.join("、#") }}</summary>
+        <summary>查看报告正文<span v-if="draft.refs?.length"> · #{{ draft.refs.join("、#") }}</span></summary>
         <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" /></div>
+        <ul v-if="draft.files?.length"><li v-for="file in draft.files" :key="file.path"><a :href="file.url" target="_blank" rel="noopener">{{ file.name }}</a></li></ul>
       </details>
       <p v-else>当前没有可预览的独立报告正文。请核对下面的成果说明与未覆盖项，也可以要求先补充报告。</p>
     </section>
     <section v-if="task.interimDelivery && ['running','waiting'].includes(task.status) && !task.supplementPending && (task.interimDelivery.revision == null || task.interimDelivery.revision === (task.revision || 0))"
       class="attention-block" aria-label="阶段交付">
-      <h3>{{ task.interimDelivery.previewOnly ? '阶段摘录（尚未验收）' : '初步结论' }}</h3>
+      <h3>{{ task.interimDelivery.retainedAfterFailure ? '上一次已复核的阶段结论' : task.interimDelivery.previewOnly ? '阶段摘录（尚未验收）' : '初步结论' }}</h3>
       <p v-for="f in task.interimDelivery.facts" :key="f.text">{{ f.text }}</p>
       <strong>还没核实</strong>
       <ul><li v-for="limit in task.interimDelivery.limits" :key="limit">{{ limit }}</li></ul>
-      <p>{{ task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
+      <p>{{ task.interimDelivery.retainedAfterFailure ? '本次终审未给出可用判定，这些仍是阶段结论，不是最终交付。' : task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
       <button v-if="!readonly && act && !task.interimDelivery.previewOnly" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">接受这版并停止补证</button>
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
-      <MessageText :text="task.approval" />
-      <div v-if="canHandleAttention" class="actions"><button type="button" class="primary" :disabled="busy" @click="run('approve')"><Icon name="check" :size="16" />{{ task.partialDelivery ? '接受部分交付' : '批准执行' }}</button><button type="button" :disabled="busy" @click="run('reject')">{{ task.partialDelivery ? '继续原任务' : '驳回' }}</button></div>
+      <MessageText :text="task.partialReviewRequired ? '这张旧卡没有通过独立复核，不能确认交付。可以继续原任务，保留已有报告，生成复核后的新版本。' : task.approval" />
+      <div v-if="task.partialOfferVersion && !readonly && act && task.canControl !== false" class="actions">
+        <button type="button" class="primary" :disabled="busy || draft?.version !== task.partialOfferVersion" @click="run('accept_partial',task.partialOfferVersion)"><Icon name="check" :size="16" />接受这版部分交付</button>
+        <button type="button" :disabled="busy" @click="run('reject',task.partialOfferVersion)">继续原任务</button>
+      </div>
+      <div v-else-if="!task.partialOfferVersion && canHandleAttention" class="actions">
+        <button v-if="!task.partialReviewRequired" type="button" class="primary" :disabled="busy" @click="run('approve')"><Icon name="check" :size="16" />{{ task.partialDelivery ? '接受部分交付' : '批准执行' }}</button>
+        <button type="button" :disabled="busy" @click="run('reject')">{{ task.partialDelivery ? '继续原任务' : '驳回' }}</button>
+      </div>
+    </section>
+    <section v-if="task.status === 'waiting' && task.partialReviewRequired" class="attention-block">
+      <h3>部分交付尚未复核</h3>
+      <p>可查看已保留的草稿。继续原任务后，可在不重做已完成工作的情况下复核已有成果。</p>
+      <button v-if="canHandleAttention" type="button" :disabled="busy" @click="run('answer','请保留现有正文，按原要求复核后再展示可交付版本。')">继续原任务</button>
     </section>
     <TaskAssistCard
-      v-if="task.status === 'waiting'"
+      v-else-if="task.status === 'waiting'"
       :task="task"
       :archive-base="archiveBase"
       :api="api"

@@ -56,6 +56,7 @@ jobs:
           tests/early-review.test.ts
           tests/delivery-review.test.ts
           tests/interim-delivery.test.ts
+          tests/reviewed-partial-delivery.test.ts
           tests/coding-interim-preview.test.ts
           tests/chat-delivery-events.test.ts
           tests/employee-deliverable.test.ts

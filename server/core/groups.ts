@@ -1071,7 +1071,7 @@ export class Groups {
   } {
     const shared = [
       "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
-      "partialDelivery", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
+      "partialDelivery", "partialOfferVersion", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
       "preview", "artifactReviews", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
     ];
@@ -1082,9 +1082,10 @@ export class Groups {
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
-      ...(!mine && currentInterim(task) && { interimDelivery: { version: task.interimDelivery!.version,
+      ...(!mine && currentInterim(task,true) && { interimDelivery: { version: task.interimDelivery!.version,
         facts: task.interimDelivery!.facts.map(f => ({ text: f.text })), limits: task.interimDelivery!.limits,
-        ...(task.interimDelivery!.previewOnly && { previewOnly: true }) } }),
+        ...(task.interimDelivery!.previewOnly && { previewOnly: true }),
+        ...(task.interimDelivery!.retainedAfterFailure && { retainedAfterFailure: true }) } }),
       requester: task.group!.requester,
       canControl,
       canApprove,
@@ -1129,6 +1130,7 @@ export class Groups {
     if (access.canApprove || access.mine) {
       const report = await access.employee.partialReport(access.task);
       if (report) view.partialReport = report;
+      if (await access.employee.partialReviewRequired(access.task)) view.partialReviewRequired = true;
     }
     return view;
   }
@@ -1161,14 +1163,14 @@ export class Groups {
         ? "只读账号不能审批或回复群任务"
         : "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务",
     );
-    check(["accept_interim", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
+    check(["accept_partial", "accept_interim", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
       { id: taskId, action: input.action, text: input.text, ...(input.action === "answer" && input.assistChoice !== undefined ? { assistChoice: input.assistChoice } : {}), ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },
       { token: "", name },
       false,
       undefined,
-      { source: "ui_control", actorId: viewer.id, actorName: name, canStopReview: canControl },
+      { source: "ui_control", actorId: viewer.id, actorName: name, canStopReview: canControl, groupId },
     );
   }
   /** Group members read shared task details; only the original requester and employee owner may operate them. */
