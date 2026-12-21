@@ -1,5 +1,5 @@
 import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
-import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND } from "./coding-adviser-gate";
+import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND, type CodingAdviserGate } from "./coding-adviser-gate";
 import {
   readFile,
   open,
@@ -566,6 +566,7 @@ export class Tools {
   actorId?: string;
   batchCalls?: Call[];
   coordinator?: AsyncCoordinator;
+  codingGate?: CodingAdviserGate;
   deliveryReview?: DeliveryReview;
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
@@ -884,10 +885,11 @@ export class Tools {
       ...(recurringSpawn ? { recurringSpawn: true } : {}),
     };
   }
-  /** Matches Nova turn.rs::sync_polaris_prompt: disable Polaris when lightweight model equals current model. */
+  /** Matches Nova turn.rs::sync_polaris_prompt: disable Polaris when lightweight model equals current model (except read-only sessions that lack bash). */
   private async polarisStatus(model?: Model): Promise<"enabled" | "disabled" | undefined> {
     if (!model?.provider || !model?.id) return undefined;
     const light = await resolvePolarisLightweightModel(this.engine, this.config);
+    if (this.session.readOnly && light) return "enabled";
     return samePolarisModel(model, light || model) ? "disabled" : "enabled";
   }
   /** Collect absolute file paths already read or returned by polaris in this session (excluding subsequently modified files). */
@@ -1297,9 +1299,12 @@ export class Tools {
       if (this.session.asyncCoordinator) {
         const scenes = Object.entries(SCENES).filter(([, name]) => this.session.phaseToolsFrozen!.includes(name)).map(([scene]) => scene);
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
-        const roles = this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
-        if (roles?.length) defs.push(schema("consult", "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
-          role: { type: "string", enum: roles }, question: { type: "string", maxLength: 8000 }, continueWork: more,
+        const roles = this.session.codingDesignV2 ? ROLES : this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
+        if (roles?.length) defs.push(schema("consult", this.session.codingDesignV2
+          ? "调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订实现方案；verifier 结合改动源码与测试回执独立核查。仅编码任务可用，请单独调用。"
+          : "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
+          role: { type: "string", enum: roles }, question: { type: "string", maxLength: 8000 },
+          ...(!this.session.codingDesignV2 ? { continueWork: more } : {}),
         }, ["role", "question"]));
         if (scenes.length) defs.push(
           schema("delegate", "委派独立专家，受理后异步返回。相同场景、范围、权限和位置复用会话。", {
@@ -1410,8 +1415,11 @@ export class Tools {
     if (this.activePhaseRole) {
       const browserRole = this.activePhaseRole === "browser_agent";
       const uiPolishRole = this.activePhaseRole === "ui_polish_agent";
+      const advisorRole = this.activePhaseRole === "planner" || this.activePhaseRole === "verifier";
       const keep = new Set<string>([
-        ...(browserRole
+        ...(advisorRole
+          ? ["polaris", "workspace_probe", "mcp"]
+          : browserRole
           ? [...CHROME_TOOLS, ...UI_POLISH_READONLY_TOOLS]
           : uiPolishRole
             ? [
@@ -1437,13 +1445,13 @@ export class Tools {
         "acp_status",
         "compress",
         "decompress",
-        ...(this.session.employeeId || this.session.taskId ? ["vault_list", "vault_get"] : []),
+        ...(!advisorRole && (this.session.employeeId || this.session.taskId) ? ["vault_list", "vault_get"] : []),
       ]);
       for (let i = defs.length - 1; i >= 0; i--) {
         if (!keep.has(defs[i].name)) defs.splice(i, 1);
       }
     }
-    if (this.activePhaseRole && this.session.asyncCoordinator) defs.push(
+    if (this.activePhaseRole && this.activePhaseRole !== "planner" && this.activePhaseRole !== "verifier" && this.session.asyncCoordinator) defs.push(
       schema("ask_parent", "仅在缺少关键事实或需要主控决策时单独调用，挂起并保留会话。", {
         question: { type: "string", maxLength: 1000 }, context: { type: "string", maxLength: 1500, description: "已查证据、影响及可选方案" },
       }, ["question", "context"]),
@@ -1889,6 +1897,11 @@ export class Tools {
       if (call.name === "consult") {
         const guard = await this.sessionVaultRedactor();
         assert(!guard || guard.text(JSON.stringify(call.arguments)) === JSON.stringify(call.arguments), "请勿提交私密信息");
+        if (this.codingGate && hasCodingDesign(this.session) && this.session.taskId) {
+          const assigned = (await this.engine.store.employeeTask(this.session.taskId))?.task;
+          assert(assigned, "任务已不存在");
+          return await this.codingGate.consult(assigned, call, this.signal);
+        }
         return this.coordinator.accept(call);
       }
       if (call.name === "delegate" || call.name === "send_message") {

@@ -192,10 +192,11 @@ export function normalizePhaseBudgets(value: unknown): PhaseBudgetsConfig | unde
 /** Resolve effective phase budget thresholds for a specialist role (defaults <- top-level <- role override). */
 export function resolvePhaseBudget(
   config: { phaseBudgets?: PhaseBudgetsConfig } | null | undefined,
-  role?: PhaseBudgetRole,
+  role?: PhaseBudgetRole | "planner" | "verifier",
 ): ResolvedPhaseBudget {
   const root = pickPhaseBudgetOverride(config?.phaseBudgets);
-  const roleOverride = role ? pickPhaseBudgetOverride(config?.phaseBudgets?.roles?.[role]) : {};
+  const budgetRole: PhaseBudgetRole | undefined = role === "planner" || role === "verifier" ? "code_agent" : role;
+  const roleOverride = budgetRole ? pickPhaseBudgetOverride(config?.phaseBudgets?.roles?.[budgetRole]) : {};
   return {
     ...DEFAULT_PHASE_BUDGET,
     ...root,

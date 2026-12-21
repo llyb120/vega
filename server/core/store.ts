@@ -238,7 +238,7 @@ export type Message = {
   toolScene?: string;
   /** Host-owned link to the delegating assistant message in this session (survives task suspension). */
   agentPhase?: AgentPhase;
-  codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; findings?: import("./coding-design").Finding[]};
+  codingAdvice?: {role: "planner" | "verifier"; status: "planned" | "reviewed" | "gaps" | "unavailable"; scope: string; designRevision?: number; findings?: import("./coding-design").Finding[]; phaseSession?: string; startMsgSeq?: number};
   adviserFailure?: true; // Host-owned terminal technical failure; not a question or a delivery.
   codingGate?: true; // host refusal: proposed batch was not executed
   coverageRecorded?: boolean;
@@ -335,9 +335,11 @@ export type Session = {
   advisorRolesFrozen?: import("./task-advisors").AdvisorRole[];
   /** Legacy data only. */
   sceneEnumFrozen?: string[];
-  /** Parent session id when this is an isolated code_agent / browser_agent / ui_polish_agent phase session. */
+  /** Parent session id when this is an isolated specialist or advisor child phase session. */
   phaseParent?: string;
-  phaseRole?: "code_agent" | "browser_agent" | "ui_polish_agent";
+  phaseRole?: "code_agent" | "browser_agent" | "ui_polish_agent" | "planner" | "verifier";
+  /** Deterministic per-model advisor session key (shared across planner/verifier when using the same underlying model). */
+  advisorThreadKey?: string;
   phaseSeq?: number;
   phaseCallId?: string;
   phaseTask?: string;
@@ -348,15 +350,19 @@ export type Session = {
 export type PhaseRun = {
   seq: number;
   callId?: string;
+  role?: "planner" | "verifier";
   taskSummary?: string;
+  resultSummary?: string;
+  status?: string;
   startedAt: number;
+  endedAt?: number;
   resumed?: boolean;
   startMsgSeq?: number;
   executionTarget?: "cloud" | "client";
   clientId?: string;
   clientName?: string;
 };
-export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent" | "ui_polish_agent"; callId?: string };
+export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent" | "ui_polish_agent" | "planner" | "verifier"; callId?: string };
 export type SceneFrame = { scene?: string; model?: string; resume?: string; agent?: AgentPhase["name"]; phase?: AgentPhase };
 /** Schema version kept in settings; a database of another version is refused (no migrations). */
 const SCHEMA = 6;
@@ -1912,11 +1918,11 @@ export class Store {
           readOnly: source.readOnly,
         });
   }
-  /** Isolated specialist phase session (code_agent / browser_agent / ui_polish_agent), sharing task files, tabs and workspace lock with its coordinator. */
+  /** Isolated specialist/advisor phase session, sharing task files, tabs and workspace lock with its coordinator. */
   async phaseStage(
     source: Session,
-    role: "code_agent" | "browser_agent" | "ui_polish_agent",
-    scene: "coding" | "computer" | "ui_polish",
+    role: "code_agent" | "browser_agent" | "ui_polish_agent" | "planner" | "verifier",
+    scene: "coding" | "computer" | "ui_polish" | "planner" | "verifier",
     model: string,
     seq: number,
     callId?: string,
@@ -1929,9 +1935,23 @@ export class Store {
       clientId?: string;
       clientName?: string;
       browserClientId?: string;
+      readOnly?: boolean;
+      advisorThreadKey?: string;
+      promptCacheKey?: string;
+      titleLabel?: string;
+      runRole?: "planner" | "verifier";
     },
   ) {
-    const label = role === "code_agent" ? "编码阶段" : role === "ui_polish_agent" ? "UI 精调阶段" : "浏览器阶段";
+    const label = placement?.titleLabel
+      || (role === "code_agent"
+        ? "编码阶段"
+        : role === "ui_polish_agent"
+          ? "UI 精调阶段"
+          : role === "planner"
+            ? "规划器"
+            : role === "verifier"
+              ? "验证器"
+              : "浏览器阶段");
     const summary = typeof taskSummary === "string" ? taskSummary.replace(/\s+/g, " ").trim().slice(0, 160) : "";
     const startedAt = Date.now();
     const localAgent = placement ? placement.localAgent : source.localAgent;
@@ -1941,6 +1961,7 @@ export class Store {
     const localBrowser = placement?.localBrowser !== undefined ? placement.localBrowser : source.localBrowser;
     const browserClientId = placement?.browserClientId !== undefined ? placement.browserClientId : source.browserClientId;
     const cwd = placement ? placement.cwd : source.cwd;
+    const readOnly = placement?.readOnly !== undefined ? placement.readOnly : !!source.readOnly;
     if (source.novaChecks) assert(!localAgent && cwd === source.cwd && role === "code_agent", "验收不能切换工作区、设备或角色");
     return await this.newSession({
       cwd,
@@ -1948,15 +1969,17 @@ export class Store {
       stageSource: source.id,
       phaseParent: source.id,
       ...(source.novaChecks && { novaChecks:source.novaChecks }),
-      promptCacheKey: promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
+      promptCacheKey: placement?.promptCacheKey || promptRoute(`phase:${role}`, source.ownerId || source.employeeId || source.id, source.taskId || source.id),
       ...(source.asyncCoordinator ? { asyncCoordinator: true } : {}),
       phaseRole: role,
+      ...(placement?.advisorThreadKey ? { advisorThreadKey: placement.advisorThreadKey } : {}),
       phaseSeq: seq,
       ...(callId ? { phaseCallId: callId } : {}),
       ...(summary ? { phaseTask: summary } : {}),
       phaseRuns: [{
         seq,
         ...(callId ? { callId } : {}),
+        ...(placement?.runRole ? { role: placement.runRole } : {}),
         ...(summary ? { taskSummary: summary } : {}),
         startedAt,
         resumed: false,
@@ -1982,7 +2005,7 @@ export class Store {
       readerIds: source.readerIds,
       model,
       scene,
-      readOnly: !!source.readOnly,
+      readOnly,
     });
   }
   async sessionsByStageSource(source: string) {

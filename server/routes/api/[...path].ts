@@ -438,10 +438,13 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   const agentSessions = siblings.filter((item) => item.phaseRole).map((item) => {
     const isActive = engine.active.has(item.id);
     const briefEntry = briefBySession.get(item.id);
-    const taskSummary = item.phaseTask || briefEntry?.taskSummary || "";
-    const resultSummary = briefEntry?.resultSummary
-      ? briefEntry.resultSummary.replace(/\s+/g, " ").trim().slice(0, 200)
+    const lastRun = Array.isArray(item.phaseRuns) && item.phaseRuns.length ? item.phaseRuns[item.phaseRuns.length - 1] : undefined;
+    const taskSummary = item.phaseTask || briefEntry?.taskSummary || lastRun?.taskSummary || "";
+    const rawResultSummary = briefEntry?.resultSummary || lastRun?.resultSummary || "";
+    const resultSummary = rawResultSummary
+      ? rawResultSummary.replace(/\s+/g, " ").trim().slice(0, 200)
       : "";
+    const phaseStatus = briefEntry?.status || lastRun?.status;
     return {
       id: item.id,
       title: item.title,
@@ -454,11 +457,11 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
       ...(Array.isArray(item.phaseRuns) && item.phaseRuns.length ? { phaseRuns: item.phaseRuns } : {}),
       ...(taskSummary ? { taskSummary } : {}),
       ...(resultSummary ? { resultSummary } : {}),
-      ...(briefEntry?.status && !isActive ? { phaseStatus: briefEntry.status } : {}),
+      ...(phaseStatus && !isActive ? { phaseStatus } : {}),
       parentId: item.phaseParent || item.stageSource,
       status: isActive ? "running" : "idle",
       running: isActive,
-      updated: item.createdAt,
+      updated: lastRun?.startedAt || item.createdAt,
     };
   });
   const childPhases = fullExport && !session.phaseRole ? siblings.filter((item) => item.phaseRole) : [];

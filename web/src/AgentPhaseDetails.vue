@@ -56,7 +56,7 @@ function onImageClick(event) {
 <template>
   <details class="agent-phase" :class="phase.name" :open="open" @toggle="open = $event.target.open">
     <summary>
-      <strong>{{ phase.name === 'code_agent' ? '编码阶段' : phase.name === 'ui_polish_agent' ? 'UI 精调阶段' : '浏览器阶段' }}</strong> · {{ phase.task || '查看执行详情' }}
+      <strong>{{ phase.name === 'code_agent' ? '编码阶段' : phase.name === 'ui_polish_agent' ? 'UI 精调阶段' : phase.name === 'planner' ? '规划器' : phase.name === 'verifier' ? '验证器' : '浏览器阶段' }}</strong> · {{ phase.task || '查看执行详情' }}
       <small>{{ statusLabel }}</small>
       <span v-if="verification" class="badge phase-badge" :class="verification.tone" :title="verification.title">{{ verification.label }}</span>
       <span v-if="diagnostics" class="badge phase-badge phase-diag" :title="diagnostics.title">{{ diagnostics.label }}</span>
@@ -130,6 +130,8 @@ function onImageClick(event) {
 <style scoped>
 .agent-phase { margin: .45rem 0; padding: .55rem .8rem; border-left: 3px solid var(--muted); overflow-wrap: anywhere; }
 .agent-phase.ui_polish_agent { border-left-color: #db2777; }
+.agent-phase.planner { border-left-color: #2563eb; }
+.agent-phase.verifier { border-left-color: #0f766e; }
 summary { cursor: pointer; } small { color: var(--muted); } section { margin-top: .5rem; } pre { white-space: pre-wrap; tab-size: 4; } img { max-width: 100%; max-height: 360px; cursor: zoom-in; }
 .phase-open { margin-left: .5rem; } .phase-evidence { margin: .4rem 0; } .phase-err { color: var(--danger, #c93b6b); } .phase-shots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: .3rem; }
 .phase-badge { margin-left: .4rem; vertical-align: middle; }

@@ -12,7 +12,8 @@ import type { Outcome } from "./tools";
 export const SCENES = { computer: "browser_agent", ui_polish: "ui_polish_agent" } as const;
 export const MAIN_OWNS_CODING = "新版调度器由主控直接编码、测试和只读复核，不创建或续做编码子阶段。";
 const MANUAL_ADVICE = "按需用 consult 咨询已配置的规划器或验证器，提供问题、改动和关键测试依据。建议不能代替工具回执。";
-export const HOST_ADVISER_RULE = "编码任务由宿主先规划、后按当前声明与回执验证。其他类别不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
+export const HOST_ADVISER_RULE = "编码任务由只读规划器与验证器配合主控完成（取代旧编码子阶段）：先读全需求原文（如 TAPD/文档/页面）并完成仓库克隆或只读探查，动手改代码前用 consult(role=\"planner\", question=...) 将需求要点、约束与仓库路径交给规划器，由其结合真实源码制定实现方案与验收标准（需求或代码有新发现可再次 consult 规划器修订）；未先规划就写代码/构建/提交时宿主也会在改动前触发规划。你亲自实现、测试和修复；完成后用 consult(role=\"verifier\", question=...) 或在 task_complete 时触发验证器独立核查真实源码与回执，发现问题修复后再复验。非编码任务不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
+export const LEGACY_HOST_ADVISER_RULE = "编码任务由宿主先规划、后按当前声明与回执验证。其他类别不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
 export const COORDINATOR_RULES = [
   "你是长程主执行者，直接编码、测试、修复和交付。" + MANUAL_ADVICE,
   "网页操作用 delegate(scene=computer)，视觉调优用 ui_polish。编码与只读源码复核均由主控在授权工作区完成。独立工作同轮发出，使用稳定 scope 与独立工作目录。",

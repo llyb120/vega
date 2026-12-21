@@ -56,6 +56,10 @@ export function flowCallStages(flow) {
       c.endedAt && "结束 " + formatStageTime(c.endedAt), elapsed, c.section && "第 " + c.section + " 段",
       c.retry && "重试", state].filter(Boolean).join(" · ");
     return [{ id: "flow:" + c.id, kind: c.role, title: label, fullTitle: label, flowCall: true, callStatus: c.status,
+      anchor: Number.isFinite(c.anchor) ? c.anchor : null,
+      ...(c.sessionId ? { sessionId: c.sessionId } : {}),
+      ...(Number.isFinite(c.startMsgSeq) ? { startMsgSeq: c.startMsgSeq } : {}),
+      ...(c.runId ? { runId: c.runId } : {}),
       taskSummary: [c.retry && "重试", state, elapsed].filter(Boolean).join(" · "),
       resultSummary: details, updated: c.at, status: c.status === "running" ? "running" : "idle",
       // Cursor position only; do not fabricate a parallel dispatch wave or a child session.
@@ -158,11 +162,19 @@ export function expandPhaseRuns(rawStages, opts = {}) {
     if (!runs || runs.length <= 1) {
       const onlyRun = runs?.[0];
       const seq = Number.isFinite(onlyRun?.seq) ? onlyRun.seq : (Number.isFinite(s.phaseSeq) ? s.phaseSeq : null);
+      const runKind = onlyRun?.role || stageKind(s);
+      const runLabel = ROLE_SEARCH_LABELS[runKind] || "阶段";
       out.push({
         ...s,
+        kind: runKind,
         sessionId,
+        title: (runKind === "planner" || runKind === "verifier")
+          ? (seq !== null ? `${runLabel} #${seq}` : runLabel)
+          : s.title,
         phaseSeq: seq,
         taskSummary: onlyRun?.taskSummary || s.taskSummary || "",
+        resultSummary: onlyRun?.resultSummary || s.resultSummary || "",
+        phaseStatus: onlyRun?.status || s.phaseStatus || "",
         executionTarget: onlyRun?.executionTarget || s.executionTarget || "",
         clientName: onlyRun?.clientName || s.clientName || "",
         updated: Number(onlyRun?.startedAt) || Number(s.updated) || 0,
@@ -191,6 +203,8 @@ export function expandPhaseRuns(rawStages, opts = {}) {
       const run = runs[idx] || {};
       const isLast = idx === runs.length - 1;
       const runId = runIds[idx];
+      const runKind = run.role || kind;
+      const runPrefix = ROLE_SEARCH_LABELS[runKind] || rolePrefix;
       const seq = Number.isFinite(run.seq) ? run.seq : (isLast && Number.isFinite(s.phaseSeq) ? s.phaseSeq : null);
       const prevSeq = idx > 0 && Number.isFinite(runs[idx - 1]?.seq) ? runs[idx - 1].seq : null;
       const runCurrent = isSessionCurrent
@@ -200,17 +214,18 @@ export function expandPhaseRuns(rawStages, opts = {}) {
       out.push({
         ...s,
         id: runId,
+        kind: runKind,
         sessionId,
-        title: seq !== null && (kind === "code_agent" || kind === "browser_agent" || kind === "ui_polish_agent")
-          ? `${rolePrefix} #${seq}`
-          : s.title,
+        title: seq !== null && (runKind === "code_agent" || runKind === "browser_agent" || runKind === "ui_polish_agent" || runKind === "planner" || runKind === "verifier")
+          ? `${runPrefix} #${seq}`
+          : (runKind === "planner" || runKind === "verifier" ? runPrefix : s.title),
         phaseSeq: seq,
         phaseCallId: run.callId || (isLast ? s.phaseCallId : undefined),
         executionTarget: run.executionTarget || s.executionTarget || "",
         clientName: run.clientName || s.clientName || "",
         taskSummary: run.taskSummary || (isLast ? s.taskSummary : "") || "",
-        resultSummary: isLast ? (s.resultSummary || "") : "",
-        phaseStatus: isLast ? (s.phaseStatus || "") : "done",
+        resultSummary: run.resultSummary || (isLast ? (s.resultSummary || "") : ""),
+        phaseStatus: run.status || (isLast ? (s.phaseStatus || "") : "done"),
         status: runRunning ? "running" : "idle",
         running: runRunning,
         updated: Number(run.startedAt) || Number(s.updated) || 0,
@@ -360,7 +375,7 @@ function collectKinds(item, tally) {
   if (item.kind === "browser_agent") tally.browser_agent++;
   else if (item.kind === "code_agent") tally.code_agent++;
   else if (item.kind === "ui_polish_agent") tally.ui_polish_agent++;
-  else if (item.flowCall) tally[item.kind] = (tally[item.kind] || 0) + 1;
+  else if (item.kind === "planner" || item.kind === "verifier" || item.flowCall) tally[item.kind] = (tally[item.kind] || 0) + 1;
 }
 
 /**
