@@ -11,6 +11,7 @@ import { Auth } from "../server/core/auth";
 import type { Task } from "../server/core/employee";
 
 import { makeInterim } from "../server/core/interim-delivery";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 
 const owner = { id: "u1", role: "operator" }, requester = { id: "u2", role: "operator" }, member = { id: "u3", role: "operator" }, viewer = { id: "u4", role: "viewer" };
 async function fixture() {
@@ -154,6 +155,23 @@ test("group chat task commands enforce the same authority and never replace the 
   try {
     const config = await engine.config(), model = await engine.catalog.resolve(config, "fixture/model");
     // Keep the real group dispatch and source grants, replacing only the model loop.
+    const intentQueue = [
+      { intent: "manage", teamwork: false, reason: "继续原任务" },
+      { intent: "manage", teamwork: false, reason: "继续原任务" },
+      { intent: "work", teamwork: false, reason: "核验样本" },
+      { intent: "notice", teamwork: false, reason: "仅通知" },
+      { intent: "answer", teamwork: false, reason: "回答等待中任务" },
+      { intent: "answer", teamwork: false, reason: "回答等待中任务" },
+      { intent: "manage", teamwork: false, reason: "继续原任务" },
+      { intent: "answer", teamwork: false, reason: "回答等待中任务" },
+      { intent: "manage", teamwork: false, reason: "继续原任务" },
+    ];
+    engine.providers.chat = async (_model, system) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: intentQueue.shift() ?? { intent: "work", teamwork: false, reason: "work" } }] };
+      }
+      return { role: "assistant", text: "ok" };
+    };
     let delivered: (() => void) | undefined;
     engine.submitChat = async (session, message) => { await store.append(session, message); delivered?.(); };
     const source = async (user: typeof owner, text = "继续这个任务", topicTaskId: string | undefined = shared.id) => {
@@ -355,6 +373,12 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
     );
     let resolveSession!: (id: string) => void;
     const delivered = new Promise<string>(resolve => { resolveSession = resolve; });
+    engine.providers.chat = async (_model, system) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "创建新请求" } }] };
+      }
+      return { role: "assistant", text: "ok" };
+    };
     engine.submitChat = async (session, message) => { await store.append(session, message); resolveSession(session); };
     await engine.groups.send(owner, group.id, { text: "@热心市民小周 请创建新请求" });
     const groupChat = await store.session(await delivered);

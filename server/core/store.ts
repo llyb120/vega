@@ -98,6 +98,7 @@ function inferUsageScene(rawScene: unknown, task: string): string {
   if (task === "__town_drama__") return "town-drama";
   if (task === "__thoughts__") return "legacy-thoughts";
   if (task === "__narrator__") return "narrator";
+  if (task === "__group_intent__") return "group-intent";
   if (task === "__trigger_script__") return "trigger-script";
   return "";
 }

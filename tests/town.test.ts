@@ -22,6 +22,7 @@ import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { estimate } from "../server/core/context";
 import { Redactor, sleep } from "../server/core/util";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 import { ensureSoul, initEmployeeSoul, observeTaskOutcome } from "../server/core/soul";
 import { beijingTimestamp } from "../shared/time";
 import { generateOfficeLayout } from "../shared/office-layout";
@@ -963,6 +964,9 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
     // while group chat and task sessions NEVER receive studio context!
     const seenCalls: Array<{ sessionId: string; system: string; messages: any[] }> = [];
     engine.providers.chat = (async (_model: any, system: string, messages: any[], _tools: any, _sig: any, _emit: any, key: string) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "work" } }] };
+      }
       seenCalls.push({ sessionId: key, system, messages: JSON.parse(JSON.stringify(messages)) });
       return { role: "assistant", model: "fixture/model", text: "嗯嗯，刚泡好一杯热的！" };
     }) as any;

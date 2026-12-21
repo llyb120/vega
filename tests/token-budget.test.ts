@@ -44,6 +44,7 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { narrate } from "../server/core/narrator";
+import { judgeGroupIntent } from "../server/core/group-dispatch";
 import { verifyVaultUse } from "../server/core/vault-use";
 import { runPolaris } from "../server/core/polaris";
 import { generateTriggerScript } from "../server/core/trigger-script";
@@ -455,7 +456,7 @@ test("all auxiliary LLM entry points and Tools.runCodingCLI are blocked with zer
   await assert.rejects(() => tools.runCodingCLI("codex", "fix bug"), (e) => isTokenBudgetTrippedError(e));
   await assert.rejects(() => tools.runCodingCLI("antigravity", "fix bug"), (e) => isTokenBudgetTrippedError(e));
 
-  // 2) narrator
+  // 2) narrator & group intent
   await assert.rejects(
     () =>
       narrate(engine, {
@@ -467,6 +468,18 @@ test("all auxiliary LLM entry points and Tools.runCodingCLI are blocked with zer
         message: "hello",
         usage: { userId: "alice" },
         open: async () => "s-narrator",
+      }),
+    (e) => isTokenBudgetTrippedError(e),
+  );
+  await assert.rejects(
+    () =>
+      judgeGroupIntent(engine, {
+        groupId: "g1",
+        groupName: "测试群",
+        targets: [{ id: "e1", name: "小明" }],
+        authorName: "alice",
+        text: "@小明 定位问题",
+        usage: { userId: "alice" },
       }),
     (e) => isTokenBudgetTrippedError(e),
   );

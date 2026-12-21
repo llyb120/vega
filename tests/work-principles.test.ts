@@ -8,6 +8,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { NARRATOR_SYSTEM } from "../server/core/narrator";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 import { effectiveWorkPrinciples, getWorkPrinciples, migrateWorkPrinciples, setWorkPrinciples, WORK_PRINCIPLES_MAX } from "../server/core/work-principles";
 import { sleep } from "../server/core/util";
 
@@ -162,6 +163,9 @@ test("group members use their own account rules; the shared narrator does not re
       const setup = /^\[本群设定\]\n(.*)$/m.exec(String(messages.at(-1)?.text))?.[1];
       if (setup) setups.push(JSON.parse(setup));
       return { role: "assistant", calls: [{ id: "n", name: "route_message", arguments: { targets: ["研发搭档"], reason: "测试" } }] };
+    }
+    if (system === GROUP_INTENT_SYSTEM) {
+      return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "work" } }] };
     }
     memberViews.push(messages.map(m => m.text).join("\n"));
     memberSystems.push(system);

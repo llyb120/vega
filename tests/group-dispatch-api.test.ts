@@ -14,6 +14,7 @@ import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { sleep } from "../server/core/util";
 import { NARRATOR_SYSTEM } from "../server/core/narrator";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 
 test("HTTP group messages: use authenticated sender, ignore forged authority and replay only identical requests", async t => {
   const dir = await mkdtemp(join(tmpdir(), "vega-room-http-"));
@@ -59,8 +60,15 @@ test("HTTP group messages: use authenticated sender, ignore forged authority and
   const path = "/groups/" + room.id + "/messages";
   const replies = ["知悉", "已接收"];
   let attempted = false;
+  const intentQueue = [
+    { intent: "notice", teamwork: false, reason: "仅通知" },
+    { intent: "work", teamwork: false, reason: "核对样例" },
+  ];
   engine.providers.chat = async (_model, system) => {
     assert.notEqual(system, NARRATOR_SYSTEM);
+    if (system === GROUP_INTENT_SYSTEM) {
+      return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: intentQueue.shift() ?? { intent: "work", teamwork: false, reason: "work" } }] };
+    }
     attempted = !attempted;
     return attempted ? { role: "assistant", calls: [{ id: "create", name: "employee_task_create", arguments: { instructions: "核对样例" } }] }
       : { role: "assistant", text: replies.shift() };

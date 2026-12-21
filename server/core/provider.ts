@@ -456,7 +456,7 @@ function downgradeCacheBody(model: Model, body: Obj, error: string, dropped: rea
   }
   return "multipart";
 }
-const SYSTEM_ONLY_SCENES = new Set(["memory-audit", "town-drama", "acp-emergency", "vault-use"]);
+const SYSTEM_ONLY_SCENES = new Set(["memory-audit", "town-drama", "acp-emergency", "vault-use", "group-intent"]);
 const SHORT_CACHE_SCENES = new Set([...SYSTEM_ONLY_SCENES, "polaris", "narrator", "trigger-script"]);
 
 function continuationCapabilityKey(model: Model): string {

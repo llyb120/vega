@@ -11,6 +11,7 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { chatHistory } from "../server/core/chat-page";
 import { taskNoticeId } from "../server/core/employee";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 import { employeeChatMessages } from "../web/src/conversation.js";
 import { sleep } from "../server/core/util";
 
@@ -41,7 +42,10 @@ for (const grouped of [false, true]) test((grouped ? "group" : "DM") + " publish
   try {
     const session = grouped ? (await engine.groups.get(group.id))!.session : chat.id;
     let calls = 0, echoes = 0;
-    engine.providers.chat = async (_m, _s, _r, _d, _sig, _emit, key) => {
+    engine.providers.chat = async (_m, system, _r, _d, _sig, _emit, key) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "核对开放时间" } }] };
+      }
       if ((await store.session(key!)).employeeId === b) { echoes++; return { role: "assistant", text: "收到。" }; }
       return !calls++ ? proposal : { role: "assistant", text: "我会把公告和日历对一下。" };
     };

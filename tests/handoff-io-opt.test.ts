@@ -15,6 +15,7 @@ import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { NARRATOR_SYSTEM } from "../server/core/narrator";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 import {
   awaitPendingBash,
   backgroundBashResult,
@@ -764,6 +765,9 @@ test("A1.3 + A4.1: groups narrating cleans up on reject, memberSession avoids re
       if (system === NARRATOR_SYSTEM) {
         narratorCalls++;
         throw Error("simulated narrator failure");
+      }
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "work" } }] };
       }
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);

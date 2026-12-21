@@ -10,6 +10,7 @@ import { Tools } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import { GROUP_HOPS_MAX } from "../server/core/groups";
 import { narrate, NARRATOR, NARRATOR_SYSTEM } from "../server/core/narrator";
+import { GROUP_INTENT_SYSTEM, hasActionableBody, requestText } from "../server/core/group-dispatch";
 import { NEW_TASK_NOTICE, newCommand } from "../server/core/new-session";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -36,9 +37,11 @@ const until = async (ready: () => boolean | Promise<boolean>) => {
 };
 /** Scripted model replies, by employee id (each group member has its own hidden session). */
 const narrated: any[] = [];
+const intentJudged: any[] = [];
 function script(engine: Engine, replies: Record<string, any[]>) {
   const seen: { employeeId: string; system: string; messages: any[] }[] = [];
   narrated.length = 0;
+  intentJudged.length = 0;
   engine.providers.chat = (async (_model: any, system: string, messages: any[], _tools: any, _signal: any, _emit: any, key: string) => {
     // The 旁白 (its own hidden session): scripted under "narrator"; by default it routes to nobody.
     if (system === NARRATOR_SYSTEM) {
@@ -47,7 +50,18 @@ function script(engine: Engine, replies: Record<string, any[]>) {
       const next = replies.narrator?.shift();
       if (next instanceof Error) throw next;
       if (next?.text) return { role: "assistant", text: next.text };
-      return { role: "assistant", calls: [{ id: "n", name: "route_message", arguments: next ?? { targets: [], reason: "闲聊" } }] };
+      return { role: "assistant", calls: [{ id: "n", name: "route_message", arguments: next ?? { targets: [], intent: "chat", reason: "闲聊" } }] };
+    }
+    if (system === GROUP_INTENT_SYSTEM) {
+      const payload = JSON.parse(String(messages.at(-1).text));
+      intentJudged.push({ payload, messages: JSON.parse(JSON.stringify(messages)) });
+      const next = replies.intent?.shift();
+      if (next instanceof Error) throw next;
+      if (next?.rawText !== undefined) return { role: "assistant", text: next.rawText };
+      return {
+        role: "assistant",
+        calls: [{ id: "gi", name: "judge_intent", arguments: next ?? { intent: "work", teamwork: false, reason: "默认工作请求" } }],
+      };
     }
     const employeeId = (await engine.store.session(key)).employeeId!;
     seen.push({ employeeId, system, messages });
@@ -61,6 +75,10 @@ const groupMessages = async (engine: Engine, groupId: string) => (await engine.s
 const settle = async (engine: Engine) => { await sleep(20); await until(() => engine.active.size === 0); await sleep(20); await until(() => engine.active.size === 0); };
 /** Dispatch runs after commit: wait until a turn actually starts before waiting for it to finish. */
 const settleRuns = async (engine: Engine) => { await until(() => engine.active.size > 0); await settle(engine); };
+const waitReply = async (engine: Engine, groupId: string, text: string) => {
+  await until(async () => (await groupMessages(engine, groupId)).some(m => m.text === text));
+  await settle(engine);
+};
 
 test("mentions match the longest member name and ignore e-mail-like @", () => {
   const people = [{ kind: "employee", id: "a", name: "小A" }, { kind: "employee", id: "ab", name: "小AB" }, { kind: "user", id: "u", name: "bob" }] as any;
@@ -393,7 +411,7 @@ test("tasks started from a group report there; a result goes back to the employe
     // bob asks alice's employee for work: the reply schedules a task.
     script(engine, { [a]: [{ text: "", calls: [{ id: "c1", name: "employee_task_create", arguments: { instructions: "整理周报" } }] }, "已安排"] });
     await engine.groups.send(u2, group.id, { text: "@小A 帮我整理周报" });
-    await settle(engine);
+    await waitReply(engine, group.id, "已安排");
     const employeeA = await engine.employee.for(a);
     const task = (await employeeA.state()).tasks.find((t) => t.text === "整理周报")!;
     assert.deepEqual([task.group?.groupId, task.group?.byOwner, task.group?.requester.name], [group.id, false, "bob"]);
@@ -485,7 +503,7 @@ test("task cards in a group show the live task status, and a status change refre
     const group = await engine.groups.create(u1, { name: "状态", employees: [a] });
     script(engine, { [a]: [{ text: "", calls: [{ id: "c1", name: "employee_task_create", arguments: { instructions: "设计测试用例" } }] }, "已安排"] });
     await engine.groups.send(u1, group.id, { text: "@小A 设计测试用例" });
-    await settle(engine);
+    await waitReply(engine, group.id, "已安排");
     const employeeA = await engine.employee.for(a);
     const task = (await employeeA.state()).tasks[0];
     const messages = await groupMessages(engine, group.id);
@@ -712,7 +730,13 @@ test("an @mentioned member's assembled request: group rules after the general di
     const a = await make("热心市民小甲", "u1"), b = await make("测试搭档", "u1");
     const group = await engine.groups.create(u1, { name: "协作小分队", bulletin: "如果要测试或者设计测试用例，找测试搭档", employees: [a, b] });
     let seen: any;
-    engine.providers.chat = (async (_model: any, system: string, messages: any[], tools: any[]) => { seen ||= { system, messages, tools }; return { role: "assistant", model: "fixture/model", text: "@测试搭档 请设计测试用例" }; }) as any;
+    engine.providers.chat = (async (_model: any, system: string, messages: any[], tools: any[]) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "设计测试用例" } }] };
+      }
+      seen ||= { system, messages, tools };
+      return { role: "assistant", model: "fixture/model", text: "@测试搭档 请设计测试用例" };
+    }) as any;
     await engine.groups.send(u1, group.id, { text: "@热心市民小甲 https://tapd.cn/x/story/detail/1 给这个需求单设计测试用例" });
     await until(() => !!seen);
     const { system, messages, tools } = seen;
@@ -726,7 +750,10 @@ test("an @mentioned member's assembled request: group rules after the general di
     assert.match(request, /按系统提示 \[群公告\]/);
     assert.ok(!request.includes("群公告：如果要测试或者设计测试用例，找测试搭档"), "do not paste unchanged bulletin text on each request");
     let updatedBulletins = 0;
-    engine.providers.chat = (async (_m: any, _s: string, rows: Message[]) => {
+    engine.providers.chat = (async (_m: any, system: string, rows: Message[]) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "work" } }] };
+      }
       const latest = rows.findLast(row => row.role === "user" && row.runtime !== "dynamic");
       if (latest?.text?.includes("新分工文本")) updatedBulletins++;
       return { role: "assistant", text: "收到" };
@@ -1162,10 +1189,6 @@ const createWork = (instructions: string, dedupeKey?: string, extra = {}) => ({
 const resumeWork = (taskId: string) => ({
   calls: [{ id: "resume", name: "employee_task_manage", arguments: { taskId, request: { command: "resume", supplement: "补充样本范围" } } }],
 });
-const waitReply = async (engine: Engine, groupId: string, text: string) => {
-  await until(async () => (await groupMessages(engine, groupId)).some(m => m.text === text));
-  await settle(engine);
-};
 
 test("group dispatch: a task receipt stays readable without waking or authorizing another employee", async () => {
   const { engine, make, close, store } = await fixture();
@@ -1197,6 +1220,10 @@ test("group dispatch: rejected resume cannot be replaced by create with or witho
     await waitReply(engine, group.id, "核验中");
     const [task] = (await (await engine.employee.for(a)).state()).tasks;
     script(engine, {
+      intent: [
+        { intent: "manage", teamwork: false, reason: "补充已有任务" },
+        { intent: "manage", teamwork: false, reason: "继续已有任务" },
+      ],
       [b]: [resumeWork(task.id), createWork("另做核验", "sample"), "跨成员尝试结束"],
       [a]: [resumeWork(task.id), createWork("新建后续", "different", { parentTaskId: task.id, relation: "follow_up" }), createWork("重派核验"), "跨用户尝试结束"],
     });
@@ -1229,7 +1256,12 @@ test("group dispatch: status binds to the requester's actual work, only a supple
   try {
     const a = await make("云雀", u1.id), b = await make("云雀二号", u1.id);
     const room = await engine.groups.create(u1, { name: "样例四", users: [u2.id], employees: [a, b] });
-    script(engine, { narrator: [{ targets: [b], reason: "擅长制表" }], [a]: ["你好"], [b]: [createWork("核验演示看板"), "已接收"] });
+    script(engine, {
+      narrator: [{ targets: [b], intent: "work", reason: "擅长制表" }],
+      intent: [{ intent: "chat", teamwork: false, reason: "打招呼" }],
+      [a]: ["你好"],
+      [b]: [createWork("核验演示看板"), "已接收"],
+    });
     const first = await engine.groups.send(u2, room.id, { text: "请只读验收演示看板，检查图表" });
     await waitReply(engine, room.id, "已接收");
     assert.equal(narrated[0].setup.热心市民[1].ID, b);
@@ -1238,9 +1270,16 @@ test("group dispatch: status binds to the requester's actual work, only a supple
     assert.equal(task.group?.dispatch?.route, "automatic");
     await engine.groups.send(u1, room.id, { text: "@云雀 你好" });
     await waitReply(engine, room.id, "你好");
-    const seen = script(engine, { [b]: [resumeWork(task.id), createWork("状态重派"), "只查进度", resumeWork(task.id), createWork("补充重派"), "已补充"] });
+    const seen = script(engine, {
+      narrator: [
+        { targets: [b], intent: "status", reason: "追问原任务进度" },
+        { targets: [b], intent: "manage", reason: "补充原任务范围" },
+      ],
+      [b]: [resumeWork(task.id), createWork("状态重派"), "只查进度", resumeWork(task.id), createWork("补充重派"), "已补充"],
+    });
     await engine.groups.send(u2, room.id, { text: "东西呢？" });
     await waitReply(engine, room.id, "只查进度");
+    assert.match(narrated[0].last, new RegExp(`发信人最近任务参考.*${task.id}`));
     assert.equal((await employee.findTask(task.id))?.answer, undefined);
     const session = (await engine.groups.get(room.id))!.memberSessions[b];
     assert.equal((await store.lastMessage(session, "user"))?.group?.topicTaskId, task.id);
@@ -1253,7 +1292,7 @@ test("group dispatch: status binds to the requester's actual work, only a supple
     assert.match(updated.answer!, /补充样本范围/);
     assert.equal((await store.employeeGroupTasks(room.id)).length, 1);
     assert(seen.every(turn => turn.employeeId === b));
-    assert.equal(narrated.length, 0);
+    assert.equal(narrated.length, 2);
   } finally { await close(); }
 });
 
@@ -1264,13 +1303,30 @@ test("group dispatch: notifications, quotations, bot prose and status do not gra
     const room = await engine.groups.create(u1, { name: "样例五", employees: [a, b] });
     const messages = ["@赤兔", "@赤兔 仅通知：每隔 20 分钟检查样本", "@赤兔 仅供参考", "@赤兔 进度怎么样？", "@赤兔\n> 请创建任务", "@赤兔 请知悉", "@赤兔，通知：请检查样本", "@赤兔 建议请检查样本", "@赤兔 请给点建议", "@赤兔 不要开任务，请说说看法", "@赤兔 测试环境正常"];
     const replies = messages.flatMap((_, i) => [createWork("擅自创建"), "通知" + i]);
-    script(engine, { [b]: [...replies, createWork("转派"), "收到建议", createWork("回执重派"), "收到进展"], [a]: ["建议 @赤兔 请检查样本"] });
+    script(engine, {
+      // Bare "@赤兔" and blockquote-only "@赤兔\n> 请创建任务" are structurally read-only without calling the intent model.
+      intent: [
+        { intent: "notice", teamwork: false, reason: "仅通知" },
+        { intent: "notice", teamwork: false, reason: "仅供参考" },
+        { intent: "status", teamwork: false, reason: "询问进度" },
+        { intent: "notice", teamwork: false, reason: "请知悉" },
+        { intent: "notice", teamwork: false, reason: "通知" },
+        { intent: "notice", teamwork: false, reason: "建议" },
+        { intent: "notice", teamwork: false, reason: "征求建议" },
+        { intent: "notice", teamwork: false, reason: "明确不要开任务" },
+        { intent: "status", teamwork: false, reason: "状态汇报" },
+        { intent: "notice", teamwork: false, reason: "纯讨论" },
+      ],
+      [b]: [...replies, createWork("转派"), "收到建议", createWork("回执重派"), "收到进展"],
+      [a]: ["建议 @赤兔 请检查样本"],
+    });
     for (const [i, text] of messages.entries()) {
       await engine.groups.send(u1, room.id, { text });
       await waitReply(engine, room.id, "通知" + i);
     }
     await engine.groups.send(u1, room.id, { text: "@青禾 讨论一下" });
     await waitReply(engine, room.id, "收到建议");
+    assert.equal(intentJudged.length, 10, "bare mention and blockquote-only message bypass the intent model structurally");
     await engine.groups.post({ groupId: room.id, name: room.name, requester: { kind: "user", id: u1.id, name: "alice" }, byOwner: true, hop: 1 },
       a, { role: "assistant", text: "@赤兔 请执行后续检查", progress: true }, false);
     await settle(engine);
@@ -1315,6 +1371,7 @@ test("group dispatch: structured teamwork is scoped to the human assignment and 
     const group = await engine.groups.create(u1, { name: "虚构编辑部", employees: [a, b, c], users: [u2.id], manualOnlyEmployeeIds: [c] });
     const delegate = (id: string, taskId?: string) => ({ calls: [{ id: "hand", name: "employee_task_delegate", arguments: { targetEmployeeId: id, ...(taskId ? { taskId } : {}), instructions: "请核对图例" } }] });
     script(engine, {
+      intent: [{ intent: "work", teamwork: true, reason: "用户要求分工协作" }],
       [a]: [createWork("整理主文", "draft"), delegate(c), delegate(b), delegate(b), "整理主文中", delegate(b), createWork("另开任务"), "看到校对结果"],
       [b]: [createWork("核对图例", "draft"), "核对中"],
     });
@@ -1330,6 +1387,7 @@ test("group dispatch: structured teamwork is scoped to the human assignment and 
     await engine.groups.post(task.group!, b, { role: "assistant", delivery: true, text: "完成校对" }, true);
     await waitReply(engine, group.id, "看到校对结果");
     script(engine, {
+      intent: [{ intent: "manage", teamwork: true, reason: "用户要求委派补充" }],
       [a]: [delegate(b, task.id), "已转达补充"],
       [b]: [resumeWork(task.id), createWork("不应重派"), "已收到补充"],
     });
@@ -1458,12 +1516,90 @@ test("group dispatch: advice alone cannot answer a waiting task, a direct human 
     const answer = { calls: [{ id: "answer", name: "employee_task_manage", arguments: {
       taskId: task.id, request: { command: "answer", answer: "南门" },
     } }] };
-    script(engine, { [a]: [answer, "建议查南门。", answer, "我会核对南门。"] });
+    script(engine, {
+      intent: [
+        { intent: "notice", teamwork: false, reason: "仅征求建议，不是回答问题" },
+        { intent: "answer", teamwork: false, reason: "直接回答等待中的提问" },
+      ],
+      [a]: [answer, "建议查南门。", answer, "我会核对南门。"],
+    });
     await engine.groups.send(u1, room.id, { text: "请给点建议", topicTaskId: task.id });
     await waitReply(engine, room.id, "建议查南门。");
     assert.equal((await employee.findTask(task.id))!.status, "waiting");
     await engine.groups.send(u1, room.id, { text: "南门", topicTaskId: task.id });
     await waitReply(engine, room.id, "我会核对南门。");
     assert.match((await employee.findTask(task.id))!.answer!, /南门/);
+  } finally { await close(); }
+});
+
+test("group dispatch: URL followed by Chinese text is preserved, and model intent unlocks colloquial work requests without word lists", async () => {
+  // 1. Regression for URL regex swallowing glued Chinese text.
+  const glued = "https://databrain.intlgame.com/v2/intelligence/topCharts/pcConsoleGames/gamesDetails/ccde76b4ca6bd8984be8400330539bf61/overview。。。这个为啥正式环境跳转的是空页面，明明是有数据的";
+  assert.equal(requestText(glued), "。。。这个为啥正式环境跳转的是空页面,明明是有数据的");
+  assert.equal(requestText("https://example.com/@fake 请看下"), "请看下");
+  assert.equal(requestText("https://example.com/overview，为啥没数据"), ",为啥没数据");
+  assert.equal(hasActionableBody({ role: "user", text: "@赤兔" }), false);
+  assert.equal(hasActionableBody({ role: "user", text: "@赤兔\n> 请创建任务" }), false);
+  assert.equal(hasActionableBody({ role: "user", text: "@情报产品 https://databrain.intlgame.com/v2/test" }), true);
+  assert.equal(hasActionableBody({ role: "user", text: "@情报产品 「新建任务去查」" }), true);
+
+  // 2. End-to-end group flows that previously failed under hardcoded keyword whitelists.
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("情报产品", u1.id);
+    const b = await make("协作者", u1.id);
+    const group = await engine.groups.create(u1, { name: "产品调研群", users: [u2.id], employees: [a, b] });
+
+    // (a) Non-@ glued URL + colloquial question -> narrator returns intent=work -> task created!
+    script(engine, {
+      narrator: [
+        { targets: [a], intent: "work", teamwork: false, reason: "贴出链接咨询空页面原因，属调研需求" },
+        { targets: [a], intent: "work", teamwork: false, reason: "用户下达新建任务去查" },
+      ],
+      [a]: [createWork("调研空页面原因"), "已开调研任务", createWork("新建任务排查小时级CCU"), "已建小时CCU任务"],
+    });
+    await engine.groups.send(u2, group.id, { text: glued });
+    await waitReply(engine, group.id, "已开调研任务");
+    await engine.groups.send(u1, group.id, { text: "新建任务去查" });
+    await waitReply(engine, group.id, "已建小时CCU任务");
+    assert.equal((await store.employeeGroupTasks(group.id, a)).length, 2);
+
+    // (b) Explicit @mention: "定位清楚" / "go on" -> model intent=work; "能开任务吗？" -> model intent=status (read-only);
+    // per-member override "@情报产品 排查问题 抄送 @协作者" -> a gets work, b gets notice (read-only).
+    script(engine, {
+      intent: [
+        { intent: "work", teamwork: false, reason: "用户催促继续定位问题" },
+        { intent: "status", teamwork: false, reason: "仅询问是否能开任务" },
+        { intent: "work", members: [{ id: a, intent: "work" }, { id: b, intent: "notice" }], teamwork: false, reason: "主责排查，另一人仅抄送" },
+        { rawText: '```json\n{"intent":"work","teamwork":false,"reason":"JSON文本兼容"}\n```' },
+        new Error("transient classifier outage"),
+      ],
+      [a]: [
+        createWork("继续定位小时级CCU"), "已继续定位",
+        createWork("不应建单"), "可以开任务，你想查哪项？",
+        createWork("主责排查登录异常"), "我来排查",
+        createWork("JSON回退建单"), "兼容已建单",
+        createWork("分类器异常兜底建单"), "兜底已建单",
+      ],
+      [b]: [createWork("抄送不应建单"), "收到抄送"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@情报产品 go on" });
+    await waitReply(engine, group.id, "已继续定位");
+    assert.ok(intentJudged[0].payload.最近群消息.length > 0, "intent classifier receives recent conversation context");
+
+    await engine.groups.send(u1, group.id, { text: "@情报产品 能开任务吗？" });
+    await waitReply(engine, group.id, "可以开任务，你想查哪项？");
+
+    await engine.groups.send(u1, group.id, { text: "@情报产品 定位登录异常 抄送 @协作者" });
+    await waitReply(engine, group.id, "我来排查");
+    await waitReply(engine, group.id, "收到抄送");
+    assert.equal((await store.employeeGroupTasks(group.id, b)).length, 0, "CC member stays read-only");
+
+    // Soft JSON parsing & transient classifier failure fallback never falsely lock explicit user requests read-only.
+    await engine.groups.send(u1, group.id, { text: "@情报产品 把这个问题查透" });
+    await waitReply(engine, group.id, "兼容已建单");
+    await engine.groups.send(u1, group.id, { text: "@情报产品 定位一下为什么没数据" });
+    await waitReply(engine, group.id, "兜底已建单");
+    assert.equal((await store.employeeGroupTasks(group.id, a)).length, 6);
   } finally { await close(); }
 });

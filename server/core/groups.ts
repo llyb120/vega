@@ -13,7 +13,16 @@ import { searchTasks as searchTaskEntries, type TaskSearchEntry, type TaskSearch
 import { sanitizeTaskForDisplay } from "../../shared/phase-audit-display";
 import { NEW_TASK_NOTICE, newCommand } from "./new-session";
 import { employeeMoodWeathers, observeUserMessage } from "./soul";
-import { asksForTeam, bulletinManualOnly, groupIntent, memberIntent, requestText, type GroupDispatch } from "./group-dispatch";
+import {
+  bulletinManualOnly,
+  hasActionableBody,
+  intentForMember,
+  isHumanGroupMessage,
+  judgeGroupIntent,
+  requestText,
+  type GroupDispatch,
+  type GroupIntentDecision,
+} from "./group-dispatch";
 import { explicitScheduleEvent, formatScheduleConflictNotice } from "./work-intake";
 
 /**
@@ -63,9 +72,11 @@ export const NARRATOR_TIMEOUT_MS = 60000;
 const CONTEXT_MESSAGES = 20, CONTEXT_CHARS = 4000;
 const KIND = "group";
 const RECEIPT = "group-dispatch";
+const INTENT_KIND = "group-intent";
 type Receipt = { managed?: boolean; taskId?: string; delegationSeq?: number };
 type Topic = { employeeId: string; task: Task };
 const receiptId = (groupId: string, seq: number, targetId: string) => [groupId, seq, targetId].join(":");
+const intentRecordId = (groupId: string, seq: number) => [groupId, seq].join(":");
 function manualOnly(group: Group, people: Person[]) {
   const fromBulletin = group.bulletinManualIds ?? bulletinManualOnly(group.bulletin, people.filter(p => p.kind === "employee"));
   return new Set([...(group.manualOnlyEmployeeIds || []), ...fromBulletin]);
@@ -557,6 +568,7 @@ export class Groups {
     await this.store.transaction(async () => {
       for (const session of sessions) if (await this.store.hasSession(session)) await this.store.deleteSession(session);
       await this.store.run("DELETE FROM objects WHERE kind=? AND id LIKE ?", RECEIPT, group.id + ":%");
+      await this.store.run("DELETE FROM objects WHERE kind=? AND id LIKE ?", INTENT_KIND, group.id + ":%");
       await this.store.remove(KIND, group.id);
     });
     for (const session of sessions) await this.engine.releaseSession(session);
@@ -863,30 +875,34 @@ export class Groups {
     assert(group && group.memberSessions[dispatch.targetId] === session, "群成员会话已失效");
     const member = group.employees.find(m => m.id === dispatch.targetId);
     const original = await this.store.message(group.session, dispatch.requestSeq);
-    assert(member && original?.role === "user" && original.author?.kind === "user" && original.actorId === original.author.id &&
-      group.users.includes(original.author.id), "群任务缺少有效的用户请求");
-    const user = await this.store.one("SELECT role FROM web_users WHERE id=? AND disabled=0", original.author.id);
+    assert(member && original && isHumanGroupMessage(original) &&
+      group.users.includes(original.author!.id), "群任务缺少有效的用户请求");
+    const user = await this.store.one("SELECT role FROM web_users WHERE id=? AND disabled=0", original.author!.id);
     assert(user && user.role !== "viewer", "只读账号不能在群聊中操作");
     const people = await this.people(group);
+    const decision = await this.store.object<GroupIntentDecision>(INTENT_KIND, intentRecordId(group.id, original.seq!));
+    assert(decision, "群任务缺少有效的意图授权记录");
     if (dispatch.route === "delegation") {
       const event = await this.store.message(group.session, request.seq);
+      const fromIntent = intentForMember(decision, request.from.id);
       assert(event?.groupEvent === "delegation" && event.delegation?.requestSeq === original.seq &&
         event.delegation?.targetId === member.id && event.author?.kind === "employee" &&
         request.from.kind === "employee" && request.from.id === event.author.id &&
         group.employees.some(m => m.id === request.from.id) && !request.byOwner &&
-        asksForTeam(original.text || "") && memberIntent(original, people, request.from.id) === dispatch.mode &&
+        decision.teamwork === true && fromIntent === dispatch.mode &&
         event.topicTaskId === dispatch.taskId, "委派已失效");
     } else {
-      assert(request.seq === original.seq && request.from.kind === "user" && request.from.id === original.author.id &&
-        request.byOwner === (member.ownerId === original.author.id), "群任务来源不匹配");
-      const intent = memberIntent(original, people, member.id);
-      assert(intent === "work" || intent === "manage" || (intent === "chat" && dispatch.mode === "answer" &&
-        dispatch.taskId && (original.topicTaskId === dispatch.taskId || original.quote?.taskId === dispatch.taskId)), "本轮群消息没有执行授权");
+      assert(request.seq === original.seq && request.from.kind === "user" && request.from.id === original.author!.id &&
+        request.byOwner === (member.ownerId === original.author!.id), "群任务来源不匹配");
+      const intent = intentForMember(decision, member.id);
+      const allowsAnswer = (intent === "answer" || intent === "chat") && dispatch.mode === "answer" && !!dispatch.taskId &&
+        (intent === "answer" || original.topicTaskId === dispatch.taskId || original.quote?.taskId === dispatch.taskId);
+      assert(intent === "work" || intent === "manage" || allowsAnswer, "本轮群消息没有执行授权");
       if (dispatch.route === "mention") assert(parseMentions(requestText(original.text || ""), people).some(m => m.id === member.id), "点名对象已变更");
     }
     const key = receiptId(group.id, dispatch.requestSeq, member.id);
     const receipt = await this.store.object<Receipt>(RECEIPT, key) || {};
-    return { group, people, original, member, dispatch, key, receipt, role: user.role as string };
+    return { group, people, original, member, dispatch, decision, key, receipt, role: user.role as string };
   }
 
   /** Claim before looking up the task. Even an unknown ID or failed control must not turn into a fresh add
@@ -959,9 +975,9 @@ export class Groups {
   /** Only an explicitly collaborative human request can be split, one hop, by stable member ID. */
   async delegate(session: string, request: Message["group"], targetId: string, instructions: string, taskId?: string) {
     return this.store.transaction(async () => {
-      const { group, original, member, dispatch, people, receipt } = await this.authority(session, request);
+      const { group, original, member, dispatch, decision, people, receipt } = await this.authority(session, request);
       assert(dispatch.canDelegate && !receipt.managed && request!.from.kind === "user" &&
-        asksForTeam(original.text || ""), "本轮未授权分工委派");
+        decision.teamwork === true, "本轮未授权分工委派");
       if (!taskId && dispatch.route !== "mention") assert(!manualOnly(group, people).has(member.id), "委派人只接受用户点名");
       const target = people.find(p => p.kind === "employee" && p.id === targetId && !p.sleeping);
       assert(target && target.id !== member.id, "委派对象不可用");
@@ -1396,38 +1412,110 @@ export class Groups {
     }
   }
 
+  private async inferTopicFromQuoteOrRecent(group: Group, message: Message, targets: Set<string>) {
+    if (message.quote) {
+      const quoted = await this.store.message(group.session, message.quote.seq);
+      const seq = quoted?.replyToSeq || quoted?.seq;
+      if (quoted?.topicTaskId) return await this.topicTask(group, quoted.topicTaskId);
+      if (seq) {
+        const keys = group.employees.map(e => receiptId(group.id, seq, e.id));
+        const receipts = await this.store.objectsByIds<Receipt>(RECEIPT, keys);
+        const ids = [...receipts.values()].flatMap(r => r.taskId ? [r.taskId] : []);
+        if (ids.length === 1) return await this.topicTask(group, ids[0]);
+      }
+      return undefined;
+    }
+    return await this.recentWork(group, message, targets);
+  }
+  private async resolveIntent(
+    group: Group,
+    people: Person[],
+    members: Person[],
+    message: Message,
+    candidateTopic: Topic | undefined,
+    explicitTopic: boolean,
+  ): Promise<GroupIntentDecision> {
+    if (!isHumanGroupMessage(message)) return { intent: "notice", source: "structural" };
+    if (!hasActionableBody(message)) return { intent: "notice", source: "structural" };
+    const noMentionBody = (message.text || "")
+      .replace(/@(?:\{[^}]+\}|[^\s,，。!?！？、:;；：]+)/g, " ")
+      .replace(/^[\s,，。!?！？、:;；：]+|[\s,，。!?！？、:;；：]+$/g, "")
+      .trim();
+    if (message.newTask && !noMentionBody && (message.images?.length || message.files?.length)) {
+      return { intent: "work", teamwork: false, source: "structural" };
+    }
+    const floor = group.newSessionAt || 0;
+    const page = await this.store.messagePage(group.session, { before: message.seq, limit: 12 });
+    const label = (m: Message) => m.author?.kind === "employee" ? `热心市民「${m.author.name}」` : `用户「${m.author?.name || "?"}」`;
+    const recentMessages = page.messages
+      .filter((m) => m.seq! > floor && m.seq! < (message.seq || Infinity) && !m.notice)
+      .slice(-6)
+      .map((m) => `#${m.seq} ${label(m)}：${cut(String(m.text || ""), 240)}${m.files?.length || m.images?.length ? "（带附件）" : ""}`);
+    const quotedRow = message.quote ? await this.store.message(group.session, message.quote.seq) : undefined;
+    const quotedLine = quotedRow
+      ? `#${quotedRow.seq} ${label(quotedRow)}：${cut(String(quotedRow.text || ""), 240)}`
+      : message.quote
+        ? `#${message.quote.seq} ${message.quote.author?.name || ""}：${cut(String(message.quote.text || ""), 240)}`
+        : undefined;
+    const attached = [
+      message.images?.length ? `${message.images.length} 张图片` : "",
+      message.files?.length ? `文件 ${message.files.map((f) => f.name).join("、")}` : "",
+    ].filter(Boolean).join("，");
+    const otherEmployees = people.filter((p) => p.kind === "employee" && !p.sleeping && !members.some((m) => m.id === p.id));
+    const topicOwnerName = candidateTopic
+      ? people.find((p) => p.kind === "employee" && p.id === candidateTopic.employeeId)?.name || candidateTopic.employeeId
+      : "";
+
+    const judged = await judgeGroupIntent(this.engine, {
+      groupId: group.id,
+      groupName: group.name,
+      bulletin: group.bulletin,
+      targets: members.map((m) => ({ id: m.id, name: m.name })),
+      otherEmployees: otherEmployees.map((m) => ({ id: m.id, name: m.name })),
+      recentMessages,
+      ...(candidateTopic ? {
+        topicTask: {
+          id: candidateTopic.task.id,
+          status: candidateTopic.task.status,
+          employeeId: candidateTopic.employeeId,
+          employeeName: topicOwnerName,
+          text: cut(String(candidateTopic.task.text || ""), 200),
+          ...(candidateTopic.task.waiting ? { waiting: cut(String(candidateTopic.task.waiting), 200) } : {}),
+          explicit: explicitTopic,
+        },
+      } : {}),
+      authorName: message.author?.name || "用户",
+      text: message.text || "",
+      newTask: message.newTask,
+      ...(attached ? { attachments: attached } : {}),
+      ...(quotedLine ? { quotedLine } : {}),
+      usage: { userId: group.creatorId, session: group.session, groupId: group.id },
+    });
+    if (judged) return judged;
+
+    if (explicitTopic && candidateTopic?.task.status === "waiting") {
+      return { intent: "answer", teamwork: false, source: "fallback" };
+    }
+    return { intent: "work", teamwork: false, source: "fallback" };
+  }
+
   /** Mentions wake members. Only the host can issue a work turn. */
   async dispatch(groupId: string, message: Message, extra: string[] = []) {
     const group = await this.get(groupId);
     if (!group) return;
     const people = await this.people(group);
     if (message.notice || message.error || message.stepOutput || !message.author) return;
-    const human = message.author.kind === "user" && message.role === "user";
+    const human = isHumanGroupMessage(message);
     const text = human ? requestText(message.text || "") : message.text || "";
     // Only a host-directed handoff can wake an employee from a task receipt.
     // Mentions inside a report, quote or evidence link are ordinary content.
     const mentions = message.groupEvent === "receipt" ? [] : parseMentions(text, people);
     const targets = new Set(message.groupEvent === "delegation" && message.delegation
       ? [message.delegation.targetId] : [...mentions.filter(m => m.person.kind === "employee").map(m => m.id), ...extra]);
-    const intent = groupIntent(message);
     const refId = message.taskRefs?.length === 1 ? message.taskRefs[0].id : undefined;
     const ids = text.match(/\bt[0-9a-f]{32}\b/g);
     const topicId = message.topicTaskId || (human ? refId || (ids?.length === 1 ? ids[0] : undefined) || message.quote?.taskId : undefined);
     let topic = topicId ? await this.topicTask(group, topicId) : undefined;
-    if (human && !message.newTask && !topicId && !message.taskRefs?.length &&
-        (intent === "manage" || intent === "status") && (!mentions.length || targets.size)) {
-      if (message.quote) {
-        const quoted = await this.store.message(group.session, message.quote.seq);
-        const seq = quoted?.replyToSeq || quoted?.seq;
-        if (quoted?.topicTaskId) topic = await this.topicTask(group, quoted.topicTaskId);
-        else if (seq) {
-          const keys = group.employees.map(e => receiptId(group.id, seq, e.id));
-          const receipts = await this.store.objectsByIds<Receipt>(RECEIPT, keys);
-          const ids = [...receipts.values()].flatMap(r => r.taskId ? [r.taskId] : []);
-          if (ids.length === 1) topic = await this.topicTask(group, ids[0]);
-        }
-      } else topic = await this.recentWork(group, message, targets);
-    }
     if (message.author.kind === "employee") targets.delete(message.author.id);
     if (!mentions.length && !extra.length && human) {
       const quoted = message.quote?.author;
@@ -1448,7 +1536,23 @@ export class Groups {
       await this.notice(groupId, `热心市民已连续接力 ${GROUP_HOPS_MAX} 轮，自动接力已暂停（未通知 ${members.map((m) => "@" + m.name).join(" ")}）。要继续，请在群里 @ 相应成员。`);
       return;
     }
-    await this.launchTurns(group, people, members, message, undefined, topic);
+    let decision: GroupIntentDecision | undefined;
+    if (human) {
+      let candidateTopic = topic;
+      if (!candidateTopic && !message.newTask && !topicId && !message.taskRefs?.length) {
+        candidateTopic = await this.inferTopicFromQuoteOrRecent(group, message, targets);
+      }
+      decision = await this.resolveIntent(group, people, members, message, candidateTopic, Boolean(topic));
+      if (message.seq) await this.store.save(INTENT_KIND, intentRecordId(group.id, message.seq), decision);
+      const candidateIntent = candidateTopic ? intentForMember(decision, candidateTopic.employeeId) : decision.intent;
+      if (!topic && candidateTopic && (
+        candidateIntent === "manage" || candidateIntent === "status" ||
+        (candidateIntent === "answer" && candidateTopic.task.status === "waiting")
+      )) {
+        topic = candidateTopic;
+      }
+    }
+    await this.launchTurns(group, people, members, message, undefined, topic, decision);
   }
   private async launchTurns(
     group: Group,
@@ -1457,13 +1561,14 @@ export class Groups {
     message: Message,
     routed?: string,
     topic?: { employeeId: string; task: Task },
+    decision?: GroupIntentDecision,
   ) {
     const allEmployees = await this.engine.employee.all();
     const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
     await Promise.allSettled(
       members.map(async (member) => {
         try {
-          await this.turn(group, member, message, routed, topic, people, byId.get(member.id));
+          await this.turn(group, member, message, routed, topic, people, byId.get(member.id), decision);
         } catch (error: any) {
           if (!error?.groupReported) await this.notice(group.id, `热心市民「${member.name}」没能开始回复：${String(error?.message || error)}`);
         }
@@ -1501,14 +1606,19 @@ export class Groups {
     });
     const tail = next.catch(() => {});
     this.narrating.set(group.id, tail);
-    let decided: { group: Group; chosen: Person[]; reason: string } | undefined;
+    let decided: { group: Group; chosen: Person[]; reason: string; topic?: Topic; decision: GroupIntentDecision } | undefined;
     try { decided = await next; } finally { if (this.narrating.get(group.id) === tail) this.narrating.delete(group.id); }
     if (decided?.chosen.length) {
-      await this.launchTurns(decided.group, people, decided.chosen, message, decided.reason);
+      await this.launchTurns(decided.group, people, decided.chosen, message, decided.reason, decided.topic, decided.decision);
     }
   }
   private narrating = new Map<string, Promise<unknown>>();
-  private async judge(groupId: string, employees: Person[], message: Message, signal: AbortSignal): Promise<{ group: Group; chosen: Person[]; reason: string } | undefined> {
+  private async judge(
+    groupId: string,
+    employees: Person[],
+    message: Message,
+    signal: AbortSignal,
+  ): Promise<{ group: Group; chosen: Person[]; reason: string; topic?: Topic; decision: GroupIntentDecision } | undefined> {
     const group = await this.get(groupId);
     if (!group || (message.seq || 0) <= Math.max(group.newSessionAt || 0, group.narrator?.seq || 0)) return;
     employees = employees.filter(p => group.employees.some(e => e.id === p.id));
@@ -1526,17 +1636,24 @@ export class Groups {
     const setup = narratorSetup(group.name, group.bulletin, members), basis = createHash("sha256").update(setup).digest("hex").slice(0, 16);
     const known = group.narrator;
     const label = (m: Message) => m.author?.kind === "employee" ? `热心市民「${m.author.name}」` : `用户「${m.author?.name || "?"}」`;
-    const line = (m: Message, n = 600) => `#${m.seq} ${label(m)}：${cut(String(m.text || ""), n)}${m.files?.length || m.images?.length ? "（带附件）" : ""}${m.quote ? `（回复 #${m.quote.seq} ${m.quote.author?.name || ""}：${m.quote.text}）` : ""}`;
+    const line = (m: Message, n = 600) => `#${m.seq} ${label(m)}：${cut(String(m.text || ""), n)}${m.newTask ? "（/new 新任务）" : ""}${m.files?.length || m.images?.length ? "（带附件）" : ""}${m.quote ? `（回复 #${m.quote.seq} ${m.quote.author?.name || ""}：${m.quote.text}）` : ""}`;
     // Earlier group messages after `after` (never before a /new divider), newest `limit`, one line each.
     const floor = group.newSessionAt || 0;
     const earlier = async (after: number, limit: number) => {
       const page = after > floor ? await this.store.messagePage(group.session, { after }) : await this.store.messagePage(group.session, { before: message.seq, limit: limit * 3 });
       return page.messages.filter((m) => m.seq! > Math.max(after, floor) && m.seq! < message.seq! && !m.notice).slice(-limit).map((m) => line(m));
     };
+    const recent = isHumanGroupMessage(message) && !message.newTask
+      ? await this.recentWork(group, message, new Set())
+      : undefined;
+    const recentOwner = recent ? employees.find((p) => p.id === recent.employeeId) : undefined;
+    const recentTaskHint = recent && recentOwner
+      ? `[发信人最近任务参考（仅当新消息是在追问或操作此任务时关联；若是新问题请勿关联）] ${recent.task.id}，负责人「${recentOwner.name}」（${recentOwner.id}），状态 ${recent.task.status}，内容：${cut(String(recent.task.text || ""), 80)}${recent.task.waiting ? `，等待回复：${cut(String(recent.task.waiting), 80)}` : ""}`
+      : undefined;
     let replaced = "";
     const result = await narrate(this.engine, {
       session: known?.session || "", current: known?.basis === basis, setup, members, message: line(message, 4000),
-      maxTargets: asksForTeam(message.text || "") ? 5 : 1,
+      recentTaskHint,
       usage: { userId: group.creatorId, session: group.session, task: "__narrator__", scene: "narrator", groupId: group.id },
       notes: async () => ({ since: known?.session ? await earlier(known.seq, NARRATOR.notes) : [], carry: await earlier(0, NARRATOR.carry) }),
       open: async () => (await this.store.newSession({ title: "旁白：" + group.name, ownerId: group.creatorId, groupId: group.id })).id,
@@ -1560,8 +1677,19 @@ export class Groups {
     }
     if (replaced) await this.dropSession(replaced);
     const chosen = result.targets.map(t => employees.find(p => p.id === t.id)!);
-    console.info(`[Vega] 旁白 ${group.id} #${message.seq} → ${chosen.map(p => p.name).join("、") || "无人"}`);
-    return { group, chosen, reason: result.reason || "按群公告和守则判断" };
+    const decision: GroupIntentDecision = {
+      intent: hasActionableBody(message) ? result.intent : "notice",
+      teamwork: result.teamwork,
+      reason: result.reason,
+      source: "narrator",
+    };
+    if (message.seq) await this.store.save(INTENT_KIND, intentRecordId(group.id, message.seq), decision);
+    const topic = recent && chosen.some((p) => p.id === recent.employeeId) && (
+      decision.intent === "status" || decision.intent === "manage" ||
+      (decision.intent === "answer" && recent.task.status === "waiting")
+    ) ? recent : undefined;
+    console.info(`[Vega] 旁白 ${group.id} #${message.seq} → ${chosen.map(p => p.name).join("、") || "无人"}（${decision.intent}）`);
+    return { group, chosen, reason: result.reason || "按群公告和守则判断", topic, decision };
   }
   private async dropSession(session: string) {
     if (await this.store.hasSession(session)) await this.store.deleteSession(session);
@@ -1588,6 +1716,7 @@ export class Groups {
     topic?: { employeeId: string; task: Task },
     knownPeople?: Person[],
     knownEmp?: Employee,
+    decision?: GroupIntentDecision,
   ) {
     const emp = knownEmp ?? await this.employee(member.id);
     if (!emp || (await emp.profile()).sleeping) return;
@@ -1619,9 +1748,12 @@ export class Groups {
     // The division of labour sits right next to the request: being @mentioned does not make the work this member's.
     const people = knownPeople ?? await this.people(group);
     const delegation = trigger.groupEvent === "delegation" && trigger.delegation?.targetId === member.id ? trigger.delegation : undefined;
-    const human = from.kind === "user" && trigger.role === "user";
+    const human = isHumanGroupMessage(trigger);
     const direct = human && parseMentions(requestText(trigger.text || ""), people).some(m => m.id === member.id);
-    const intent = memberIntent(trigger, people, member.id);
+    const resolvedDecision = human
+      ? decision ?? (trigger.seq ? await this.store.object<GroupIntentDecision>(INTENT_KIND, intentRecordId(group.id, trigger.seq)) : undefined)
+      : undefined;
+    const intent = human ? intentForMember(resolvedDecision, member.id) : "notice";
     const bound = !trigger.newTask && (human || delegation) ? topic : undefined;
     const canStart = direct || !manualOnly(group, people).has(member.id);
     let mode: GroupDispatch["mode"] = "read";
@@ -1629,14 +1761,12 @@ export class Groups {
       if (trigger.topicTaskId) mode = bound?.employeeId === member.id ? "manage" : "read";
       else if (canStart) mode = "work";
     }
-    if (human && intent === "chat" && bound?.employeeId === member.id && bound.task.status === "waiting" &&
-        (trigger.topicTaskId === bound.task.id || trigger.quote?.taskId === bound.task.id) &&
-        !/(?:通知|仅供|知悉|参考|转发|抄送)/.test(trigger.text || "")) mode = "answer";
+    if (human && (intent === "answer" || intent === "chat") && bound?.employeeId === member.id && bound.task.status === "waiting" &&
+        (intent === "answer" || trigger.topicTaskId === bound.task.id || trigger.quote?.taskId === bound.task.id)) mode = "answer";
     if (human && (intent === "work" || intent === "manage")) {
       if (bound) {
         if (bound.employeeId === member.id) {
-          const followUp = ["done", "cancelled", "sealed"].includes(bound.task.status) &&
-            !/(?:停止|暂停|取消|停下)/.test(requestText(trigger.text || ""));
+          const followUp = ["done", "cancelled", "sealed"].includes(bound.task.status);
           mode = followUp && canStart ? "work" : "manage";
         }
       } else if (!trigger.newTask && (intent === "manage" || trigger.taskRefs?.length)) mode = "manage";
@@ -1647,7 +1777,7 @@ export class Groups {
       route: direct ? "mention" : human ? "automatic" : delegation ? "delegation" : "notification",
       ...(bound ? { taskId: bound.task.id } : {}),
       ...(human && ((mode === "work" && !bound) || (mode === "manage" && intent === "manage")) &&
-        asksForTeam(trigger.text || "") ? { canDelegate: true } : {}),
+        resolvedDecision?.teamwork ? { canDelegate: true } : {}),
     };
     const limits = mode === "read" ? "仅回应或只读查询，不得派单或修改任务。"
       : mode === "answer" ? "仅可针对本条用户回答回复当前等待中的问题，不得另派。"

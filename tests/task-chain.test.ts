@@ -7,6 +7,7 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
+import { GROUP_INTENT_SYSTEM } from "../server/core/group-dispatch";
 
 test("flattenChainTree, chainAncestors and groupTasksByChain handle linear, branched and deleted nodes", () => {
   const tasks = [
@@ -79,7 +80,10 @@ test("groups route single-employee #taskRefs directly without narrator and aggre
     assert.equal(detail.chainSeq, 2);
 
     let routedTo = "";
-    engine.providers.chat = async (_model, _sys, msgs) => {
+    engine.providers.chat = async (_model, system, msgs) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: { intent: "work", teamwork: false, reason: "follow_up" } }] };
+      }
       routedTo = msgs.findLast((m) => m.role === "user")?.text || "";
       return { role: "assistant", text: "收到引用" };
     };
