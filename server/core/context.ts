@@ -202,13 +202,23 @@ export const sinceNewSession = (rows: Message[]) => {
 };
 const visibleMessages = (rows: readonly Readonly<Message>[]) =>
   sinceNewSession(rows as Message[]).filter((m) => !(m.notice && m.newTask));
-export const ACP_NUDGE_CAP_TOKENS = 160_000;
-export const ACP_STRONG_NUDGE_CAP_TOKENS = 240_000;
-export const ACP_EMERGENCY_CAP_TOKENS = 320_000;
-export const ACP_EMERGENCY_TARGET_CAP_TOKENS = 240_000;
+export const ACP_DEFAULT_WINDOW = 200_000;
+export const ACP_REQUEST_GUARD = 256; // also reserved by the provider serializer
+export function acpBudget(window: number, reservedOutput: number) {
+  const nudge = Math.floor(window * .45), pressure = Math.floor(window * .75);
+  const hard = Math.max(0, Math.floor(window - reservedOutput - ACP_REQUEST_GUARD));
+  const emergency = Math.min(Math.floor(window * .92), hard);
+  // When reservation moves the trigger to/below the 75% target, actually
+  // reclaim a buffer instead of repeatedly no-oping at the boundary.
+  const target = emergency <= pressure
+    ? Math.max(0, emergency - Math.max(ACP_REQUEST_GUARD, Math.floor(window / 100))) : pressure;
+  return {nudge,pressure,hard,emergency,target,benefit:Math.max(5000,Math.floor(window / 100))};
+}
+const calibrationFor = (s: State) => s.calibration >= .2 && s.calibration <= 5 ? s.calibration : 1;
 
+export class CompressionRangeError extends Error {}
 export class Context {
-  window = 200000;
+  window = ACP_DEFAULT_WINDOW;
   reserved = 32000;
   overhead = 0;
   dynamicTokens = 0;
@@ -236,13 +246,13 @@ export class Context {
   }
 
   /** A session's context with its saved budget (window, reserved output, fixed overhead). */
-  static async open(store: Store, session: string, mode: "auto" | "acp" = "acp", scene?: string) {
+  static async open(store: Store, session: string, _mode: "auto" | "acp" = "acp", scene?: string) {
     const context = new Context(store, session), s = await context.state();
     const current = (scene == null || s.history?.length) ? await store.session(session) : undefined;
     context.scene = scene ?? current?.scene;
     if (s.history?.length && current?.checkpointSeq && s.history.at(-1)?.through === current.checkpointSeq)
       context.history = await checkpointRows(store, current, s.history);
-    context.window = s.window || 200000;
+    context.window = s.window || ACP_DEFAULT_WINDOW;
     context.reserved = s.reserved ?? 32000;
     context.overhead = s.overhead || 0;
     context.dynamicTokens = s.dynamicTokens || 0;
@@ -298,11 +308,9 @@ export class Context {
   ) {
     overhead += dynamicTokens;
     this.dynamicTokens = dynamicTokens;
-    this.window = window || 200000;
-    this.reserved = Math.max(
-      0,
-      Math.min(reserved, Math.max(0, this.window - overhead - 32)),
-    );
+    this.window = Number.isFinite(window) && window > 0 ? Math.floor(window) : ACP_DEFAULT_WINDOW;
+    // Keep the routed output reservation, independent of fixed-prefix growth.
+    this.reserved = Number.isFinite(reserved) ? Math.max(0, Math.min(Math.floor(reserved), Math.floor(this.window / 4))) : 0;
     this.overhead = overhead;
     const key = model + ":preserve-reasoning:turn-dynamic";
     this.accounting = key;
@@ -377,7 +385,7 @@ export class Context {
       at: f.at,
     };
   }
-  render(row: Message, s: State, refs: Set<number>) {
+  render(row: Message, s: State, refs: Set<number>, repairable = new Map<string, Message["acpRejected"]>()) {
     let m = { ...row };
     if (s.truncated.includes(m.seq!) && m.role === "tool") {
       m.text = this.sketch(m);
@@ -385,23 +393,29 @@ export class Context {
     }
     if (m.calls?.some((c) => c.name === "compress"))
       m.calls = m.calls.map((c) =>
-        c.name === "compress"
-          ? {
-              ...c,
-              arguments: {
-                ranges: "(folded; the summary now lives in its block)",
-              },
-            }
-          : c,
+        c.name !== "compress" ? c : this.renderCompressionCall(c,repairable.get(c.id)),
       );
     if (this.mode === "acp" && refs.has(m.seq!))
       m.text = `[${refName(m.seq!)}] ${m.text || ""}`;
     return m;
   }
-  async view(rows?: Message[]) {
+  private renderCompressionCall(call: NonNullable<Message["calls"]>[number], rejected: Message["acpRejected"]) {
+    const marker = "(folded; the summary now lives in its block)";
+    // Historical wire prefixes never change. For new receipts, preserve the
+    // exact repairable args on failure, and remove only duplicate summaries
+    // already stored by successful ranges (keep the endpoint IDs).
+    if (rejected===undefined) return {...call,arguments:{ranges:marker}};
+    if (rejected==="all") return call;
+    const args = call.arguments;
+    if (!Array.isArray(args.ranges)) return {...call,arguments:{...args,summary:marker}};
+    return {...call,arguments:{...args,ranges:args.ranges.map((r:Obj,i:number)=>
+      rejected.includes(i+1) ? r : {...r,summary:marker})}};
+  }
+  async view(rows?: Message[], state?: State, folds?: Fold[]) {
     rows ??= await this.messages();
-    const live = await this.live(rows),
-      s = await this.state(),
+    const live = folds ? [...folds].sort((a,b)=>a.start-b.start) : await this.live(rows),
+      s = state ?? await this.state(),
+      repairable = new Map(rows.filter(r=>r.name==="compress" && r.acpRejected!==undefined).map(r=>[r.callId!,r.acpRejected!])),
       refs = new Set(
         units(rows)
           .map((u) => u.ref)
@@ -415,7 +429,7 @@ export class Context {
         out.push(this.block(fold, rows));
         skip = fold.end;
       }
-      if (row.seq! > skip) out.push(this.render(row, s, refs));
+      if (row.seq! > skip) out.push(this.render(row, s, refs, repairable));
     }
     return out;
   }
@@ -427,8 +441,8 @@ export class Context {
   historyOptions(): HistoryProjectionOptions {
     return { skipImageTrim: true };
   }
-  async promptView(rows?: Message[], shrinkOnce = false) {
-    const state = await this.state();
+  async promptView(rows?: Message[], shrinkOnce = false, staged?: {state: State; folds: Fold[]}) {
+    const state = staged?.state ?? await this.state();
     const render = async (source: Message[], persistWatermark: boolean) => {
       const watermarks: HistoryEvictionState = {
         dom: { ...(state.eviction?.dom || {}) },
@@ -436,7 +450,7 @@ export class Context {
         media: { ...state.eviction?.media }, other: state.eviction?.other,
       };
       let advanced = false;
-      const projected = promptHistory(await this.view(source), {
+      const projected = promptHistory(await this.view(source,state,staged?.folds), {
         trimImages: shrinkOnce || state.trimImages,
         hysteresis: {
           watermarks,
@@ -452,7 +466,7 @@ export class Context {
       }
       return { projected, advanced };
     };
-    if (rows) return (await render(rows, false)).projected;
+    if (rows || staged) return (await render(rows ?? await this.messages(), false)).projected;
     const shared = await this.store.sharedMessages(this.session), last = shared.rows.at(-1);
     const key = JSON.stringify([shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction]);
     if (!shrinkOnce && this.projection?.key === key && this.projection.last === last) return this.projection.rows;
@@ -466,7 +480,7 @@ export class Context {
   async promptTokens(view?: Message[]) {
     view ??= await this.promptView();
     const s = await this.state(),
-      scale = s.calibration >= 0.2 && s.calibration <= 5 ? s.calibration : 1,
+      scale = calibrationFor(s),
       anchor = s.anchor;
     if (
       anchor &&
@@ -600,7 +614,7 @@ export class Context {
     s.dynamicTokens = tokens;
     s.overhead = this.overhead;
   }
-  async commit(fold: Fold, children: Fold[], s?: State) {
+  async commit(fold: Fold, children: Fold[], s?: State, resetCadence = true) {
     s ??= await this.state();
     await this.store.transaction(async () => {
             for (const c of children) {
@@ -611,9 +625,11 @@ export class Context {
             s.nextId = Math.max(s.nextId, Number(fold.id.slice(1)) || 0);
             s.generation++;
             s.anchor = undefined;
-            s.baseline = 0;
-            s.nudgeShown = 0;
-            s.shownByTier = [0, 0, 0, 0];
+            if (resetCadence) {
+              s.baseline = 0;
+              s.nudgeShown = 0;
+              s.shownByTier = [0, 0, 0, 0];
+            }
             await this.refreshDynamicTokens(s);
             await this.save(s);
           });
@@ -627,18 +643,24 @@ export class Context {
     );
     return "b" + (maximum + 1);
   }
+  private async compressionRecovery() {
+    const rows = await this.messages(), raw = await this.runs(rows);
+    const ranges = (raw.length ? raw : [...await this.groups(1,rows), ...await this.groups(2,rows)])
+      .slice(0,6).map(({startRef,endRef})=>startRef+".."+endRef);
+    return ranges.length
+      ? "Current compressible ranges: "+ranges.join(", ")+". Use these exact refs and a self-contained summary; do not repeat a rejected call unchanged."
+      : "No eligible ranges are available now. Continue the task and recheck acp_status after the context changes.";
+  }
   async compress(ranges: Obj[]) {
-    assert(
-      Array.isArray(ranges) && ranges.length >= 1 && ranges.length <= 8,
-      "Use1–8 ranges",
-    );
-    const applied = [] as Fold[] & { rejected?: Obj[] };
+    if (!Array.isArray(ranges) || !ranges.length || ranges.length>8)
+      throw new CompressionRangeError("Use 1–8 ranges.\n"+await this.compressionRecovery());
+    const applied = [] as Fold[] & { rejected?: Obj[]; recoveryRanges?: string };
     const rejected: Obj[] = [];
     for (const [index, r] of ranges.entries()) {
       try {
         const rows = await this.messages(),
           live = await this.live(rows),
-          summary = String(r.summary || "").trim();
+          summary = typeof r?.summary==="string" ? r.summary.trim() : "";
         assert(
           [...summary].length >= 40 && summary.length <= 131072,
           "Summary must contain at least40 characters and be self-contained",
@@ -666,14 +688,11 @@ export class Context {
           end < await this.protectedStart(rows) && this.closed(rows, start, end),
           "Range reaches protected recent units, unfinished tools, or splits call/results",
         );
-        const before = (await this.view(rows)).filter(
-          (m) => m.seq !== undefined && m.seq >= start && m.seq <= end,
-        );
+        const s = await this.state(), before = await this.promptView(rows,false,{state:s,folds:live});
         const current =
-          estimate(before) +
+          estimate(before.filter(m=>m.seq!==undefined && m.seq>=start && m.seq<=end)) +
           children.reduce((n, b) => n + estimate(this.block(b, rows)), 0);
-        const s = await this.state(),
-          boundary = [
+        const boundary = [
             r.startRef ?? r.start_ref ?? r.start,
             r.endRef ?? r.end_ref ?? r.end,
           ].some((ref) =>
@@ -699,17 +718,19 @@ export class Context {
           replacement <= current * 0.7,
           `Block (~${replacement} tokens incl. kept user words) must be <=70% of replaced view (~${current}); use a denser summary or larger finished range`,
         );
+        const staged = await this.promptView(rows,false,{state:s,folds:[...live.filter(b=>!children.includes(b)),fold]});
+        assert(estimate(staged)<estimate(before),"This range does not shrink the current projected context");
         await this.commit(fold, children, s);
         applied.push(fold);
       } catch (e: any) {
         rejected.push({ range: index + 1, error: e.message });
       }
     }
-    assert(
-      applied.length,
-      rejected.map((r) => `range ${r.range}: ${r.error}`).join("\n"),
-    );
+    if (!applied.length)
+      throw new CompressionRangeError(rejected.map(r=>"range "+r.range+": "+r.error).join("\n")+
+        "\n"+await this.compressionRecovery());
     applied.rejected = rejected;
+    if (rejected.length) applied.recoveryRanges = await this.compressionRecovery();
     return applied;
   }
   async decompress(key: string | number) {
@@ -739,8 +760,11 @@ export class Context {
       messages: f.end - f.start + 1,
     };
   }
-  async runs(rows?: Message[]) {
+  async runs(rows?: Message[], view?: Message[], s?: State) {
     rows ??= await this.messages();
+    view ??= await this.promptView(rows);
+    const visible = view.filter(m=>m.seq!==undefined);
+    const scale = calibrationFor(s ?? await this.state());
     const limit = await this.protectedStart(rows),
       blocks = await this.live(rows),
       all = units(rows),
@@ -751,9 +775,7 @@ export class Context {
         const first = current.find((u) => u.ref !== undefined),
           last = [...current].reverse().find((u) => u.ref !== undefined);
         if (first && last) {
-          const tokens = estimate(
-            rows.filter((m) => m.seq! >= first.start && m.seq! <= last.end),
-          );
+          const tokens = Math.ceil(estimate(sliceSpan(visible,first.start,last.end)) * scale);
           if (tokens >= 800)
             out.push({
               startRef: refName(first.ref!),
@@ -774,8 +796,9 @@ export class Context {
     flush();
     return out;
   }
-  async groups(tier: number, rows?: Message[]) {
+  async groups(tier: number, rows?: Message[], s?: State) {
     rows ??= await this.messages();
+    const scale = calibrationFor(s ?? await this.state()), limit = await this.protectedStart(rows);
     const out: Obj[] = [];
     let cur: Fold[] = [];
     const flush = () => {
@@ -785,80 +808,80 @@ export class Context {
           endRef: cur.at(-1)!.id,
           count: cur.length,
           tier,
-          tokens: cur.reduce((n, b) => n + estimate(this.block(b, rows)), 0),
+          tokens: cur.reduce((n, b) => n + Math.ceil(estimate(b.summary) * scale), 0),
         });
       cur = [];
     };
     for (const b of await this.live(rows)) {
-      if ((b.tier || 1) === tier) cur.push(b);
+      if (b.end < limit && (b.tier || 1) === tier) cur.push(b);
       else flush();
     }
     flush();
     return out;
   }
-  nudgeAtTokens() {
-    return Math.min(this.window * 0.45, ACP_NUDGE_CAP_TOKENS);
-  }
-  strongNudgeAtTokens() {
-    return Math.min(this.window * 0.75, ACP_STRONG_NUDGE_CAP_TOKENS);
-  }
-  emergencyAtTokens() {
-    return Math.min(this.window * 0.92, this.window - this.reserved - 256, ACP_EMERGENCY_CAP_TOKENS);
-  }
-  emergencyTargetTokens() {
-    return Math.min(this.window * 0.75, ACP_EMERGENCY_TARGET_CAP_TOKENS);
+  private budget() { return acpBudget(this.window,this.reserved); }
+  nudgeAtTokens() { return this.budget().nudge; }
+  strongNudgeAtTokens() { return this.budget().pressure; }
+  emergencyAtTokens() { return this.budget().emergency; }
+  emergencyTargetTokens() { return this.budget().target; }
+  private inputBudgetExhausted(s: State) {
+    // Persisted dynamic events belong to the workspace projection. Some can
+    // be consolidated by a fold, so they are not an impossible fixed prefix.
+    const fixed = Math.max(0,this.overhead-this.dynamicTokens);
+    return this.budget().hard <= Math.ceil(fixed * calibrationFor(s));
   }
   async nudge() {
-    const used = await this.promptTokens(), ratio = used / this.window, s = await this.state(),
-      nudgeAt = this.nudgeAtTokens(), strongAt = this.strongNudgeAtTokens();
-    // Far from pressure, avoid walking the archive for ranges/tier groups on every tool round.
-    if (used < nudgeAt && !s.nudgeShown && !s.shownByTier.some(Boolean)) {
-      if (!s.baseline || used < s.baseline) { s.baseline = used; await this.save(s); }
+    const view = await this.promptView(), used = await this.promptTokens(view), ratio = used / this.window,
+      s = await this.state(), {benefit} = this.budget();
+    if (this.inputBudgetExhausted(s)) return;
+    // Follow Nova's low-water marks without scanning eligible history off-band.
+    const before = JSON.stringify([s.baseline,s.nudgeShown,s.shownByTier]);
+    const lowerWatermark = () => {
+      s.baseline = s.baseline ? Math.min(s.baseline, used) : used;
+      if (s.nudgeShown) s.nudgeShown = Math.min(s.nudgeShown, used);
+      s.shownByTier = s.shownByTier.map(n=>Math.min(n,used));
+    };
+    const persistWatermark = async () => {
+      if (before!==JSON.stringify([s.baseline,s.nudgeShown,s.shownByTier])) await this.save(s);
+    };
+    if (ratio < .45) {
+      lowerWatermark();
+      await persistWatermark();
       return;
     }
-    const rows = await this.messages(), runs = await this.runs(rows),
-      groups = [await this.groups(1, rows), await this.groups(2, rows)],
+    const rows = await this.messages(), runs = await this.runs(rows,view,s),
+      groups = [await this.groups(1,rows,s),await this.groups(2,rows,s)],
       pending = [
         runs.reduce((n, r) => n + r.tokens, 0),
         ...groups.map((g) => g.reduce((n, r) => n + r.tokens, 0)),
       ],
       reference = s.nudgeShown || s.baseline || used,
       floor = 22500,
-      benefit = Math.max(5000, Math.min(this.window / 100, 10000)),
       first =
         !s.nudgeShown &&
         !s.baseline &&
-        used >= nudgeAt &&
+        ratio >= .45 &&
         Math.max(...pending) >= 50000,
       growth = first || used - reference >= floor,
       cadence = (tier: number) =>
         !s.shownByTier[tier] || used - s.shownByTier[tier] >= floor;
     let tier = 0;
-    if (this.overhead + this.reserved < this.window && used >= nudgeAt) {
-      if (used >= strongAt) {
-        const max = Math.max(...pending);
-        if (max >= benefit) tier = pending.indexOf(max) + 1;
-      } else if (growth) {
-        if (pending[0] >= 50000) tier = 1;
-        else if (pending[1] >= 75000 && pending[1] > pending[0] && cadence(2))
-          tier = 2;
-        else if (
-          pending[2] >= 75000 &&
-          pending[2] > pending[1] &&
-          pending[2] > pending[0] &&
-          cadence(3)
-        )
-          tier = 3;
-      }
+    if (ratio >= .75) {
+      const max = Math.max(...pending);
+      if (max >= benefit) tier = pending.indexOf(max) + 1;
+    } else if (growth) {
+      if (pending[0] >= 50000) tier = 1;
+      else if (pending[1] >= 75000 && pending[1] > pending[0] && cadence(2))
+        tier = 2;
+      else if (pending[2] >= 75000 && pending[2] > pending[1] && pending[2] > pending[0] && cadence(3))
+        tier = 3;
     }
-    s.baseline = s.baseline ? Math.min(s.baseline, used) : used;
-    if (s.nudgeShown) s.nudgeShown = Math.min(s.nudgeShown, used);
-    s.shownByTier = s.shownByTier.map((n) => Math.min(n, used));
+    lowerWatermark();
     if (tier) {
       s.nudgeShown = used;
       s.shownByTier[tier] = used;
     }
-    await this.save(s);
+    await persistWatermark();
     if (!tier) return;
     const ranges =
       tier === 1
@@ -867,7 +890,7 @@ export class Context {
             .slice(0, 6)
             .sort((a, b) => a.start - b.start)
         : groups[tier - 2];
-    return `<context-budget>\nContext is at ${Math.round(ratio * 100)}% (~${used}/${this.window} tokens${strongAt < this.window * 0.75 ? `; budget cap ${strongAt}` : ""}). ${used >= strongAt ? "Compress NOW before the window overflows." : "Compress finished work before it grows."}\n${tier === 1 ? "Finished ranges outside the protected tail:" : `Raw history is already compact; distill adjacent tier-${tier - 1} blocks into tier-${tier}:`}\n${ranges.map((r) => `- ${r.startRef}..${r.endRef} (~${r.tokens} tokens)`).join("\n")}\nUse compress with a self-contained summary; preserve requirements, decisions, paths, results and pending work.\n</context-budget>`;
+    return `<context-budget>\nContext is at ${Math.round(ratio * 100)}% (~${used}/${this.window} tokens). ${ratio >= .75 ? "Compress NOW before the window overflows." : "Compress finished work before it grows."}\n${tier === 1 ? "Finished ranges outside the protected tail:" : `Raw history is already compact; distill adjacent tier-${tier - 1} blocks into tier-${tier}:`}\n${ranges.map((r) => `- ${r.startRef}..${r.endRef} (~${r.tokens} tokens)`).join("\n")}\nUse compress with a self-contained summary; preserve requirements, decisions, paths, results and pending work.\n</context-budget>`;
   }
   sketch(m: Message) {
     const text = m.text || "";
@@ -888,11 +911,14 @@ export class Context {
     summarize?: (system: string, transcript: string) => Promise<string>,
     redact?: (text: string) => string,
     opts?: { planSummary?: string },
-  ) {
-    const rows = await this.messages(),
-      used = await this.promptTokens(),
-      target = this.emergencyTargetTokens(),
-      need = force ? Math.max(used - target, used / 4) : used - target;
+  ): Promise<Obj> {
+    const rows = await this.messages(), s = await this.state(),
+      budgetState = (state: State) => JSON.stringify([state.generation,state.model,state.window,state.reserved,
+        state.overhead,state.dynamicTokens,state.calibration,state.anchor,state.eviction,state.trimImages,state.truncated]),
+      baseBudget = budgetState(s), live = await this.live(rows),
+      before = await this.promptView(rows,false,{state:s,folds:live}), scale = calibrationFor(s),
+      used = await this.promptTokens(before), target = this.emergencyTargetTokens(),
+      need = Math.max(0, used - target, force ? Math.floor(used / 4) : 0);
     const receipt: Obj = {
       status: "noop",
       sourceTokens: used,
@@ -902,18 +928,19 @@ export class Context {
       truncated: 0,
       reason: "",
     };
-    if (this.overhead + this.reserved >= this.window) {
+    if (this.inputBudgetExhausted(s)) {
       receipt.status = "rejected";
       receipt.reason = "Fixed prompt/tools exhaust the context window";
       return receipt;
     }
-    if (need <= 0) return receipt;
-    const s = await this.state(),
-      live = await this.live(rows),
-      limit = await this.protectedStart(rows),
+    if ((!force && used < this.emergencyAtTokens()) || need <= 0) {
+      receipt.reason = "Below emergency threshold";
+      return receipt;
+    }
+    const limit = await this.protectedStart(rows),
       covered = (n: number) => live.some((b) => b.start <= n && n <= b.end);
     let freed = 0;
-    const candidates = rows
+    const candidates = before
       .filter(
         (m) =>
           m.role === "tool" &&
@@ -924,7 +951,7 @@ export class Context {
       .map((m) => ({
         m,
         saved:
-          estimate(m) - estimate({ ...m, text: this.sketch(m), images: [] }),
+          Math.floor((estimate(m) - estimate({...m,text:this.sketch(m),images:[]})) * scale),
       }))
       .filter((x) => x.saved > 0)
       .sort((a, b) => b.saved - a.saved);
@@ -934,9 +961,10 @@ export class Context {
       freed += saved;
       receipt.truncated++;
     }
-    s.truncated = [...new Set(s.truncated)].sort((a, b) => a - b);
-    s.anchor = undefined;
-    await this.save(s);
+    s.truncated = [...new Set(s.truncated)].sort((a,b)=>a-b);
+    const sketched = receipt.truncated ? await this.promptView(rows,false,{state:s,folds:live}) : before;
+    freed = Math.floor((estimate(before)-estimate(sketched))*scale);
+    let chosen: Fold | undefined;
     if (freed < need) {
       const stretch = [] as ReturnType<typeof units>;
       for (const u of units(rows).filter((u) => u.start < limit)) {
@@ -946,9 +974,7 @@ export class Context {
         }
         stretch.push(u);
         if (
-          estimate(
-            rows.filter((m) => m.seq! >= stretch[0].start && m.seq! <= u.end),
-          ) >=
+          Math.ceil(estimate(sketched.filter(m=>m.seq!==undefined && m.seq>=stretch[0].start && m.seq<=u.end)) * scale) >=
           need - freed
         )
           break;
@@ -957,7 +983,7 @@ export class Context {
         const start = stretch[0].start,
           end = stretch.at(-1)!.end,
           span = rows.filter((m) => m.seq! >= start && m.seq! <= end),
-          spanView = await this.view(span),
+          spanView = sketched.filter(m=>m.seq!==undefined && m.seq>=start && m.seq<=end),
           spanTokens = estimate(spanView);
 
         let llmSummary = "";
@@ -1058,30 +1084,39 @@ export class Context {
             }
           }
         }
-        if (chosenFold) {
-          await this.commit(chosenFold, [], s);
-          receipt.mechanical = !!chosenFold.mechanical;
-          receipt.block = chosenFold.id;
-        }
+        chosen = chosenFold;
       }
     }
-    receipt.resultTokens = await this.promptTokens();
-    receipt.savedTokens = Math.max(0, used - receipt.resultTokens);
-    receipt.status = receipt.savedTokens > 0 ? "applied" : "rejected";
-    receipt.reason = receipt.block
-      ? receipt.mechanical
-        ? "Mechanically degraded outline; originals preserved"
-        : "Emergency LLM summary block; originals preserved"
-      : receipt.truncated
-        ? "Old tool outputs shortened; originals preserved"
-        : "No finished content outside protected tail";
-    const latest = await this.state();
-    latest.lastReceipt = receipt;
-    await this.save(latest);
-    return receipt;
+    const viewAfter = chosen
+      ? await this.promptView(rows,false,{state:s,folds:[...live,chosen]}) : sketched;
+    const saved = Math.floor((estimate(before)-estimate(viewAfter))*scale);
+    if (saved<=0 || (!receipt.truncated && !chosen)) {
+      return {...receipt,status:"rejected",truncated:0,reason:"No useful savings outside the protected tail"};
+    }
+    const result = {...receipt,status:"applied",savedTokens:saved,resultTokens:Math.max(0,used-saved),
+      trigger:force ? "overflow" : "pressure",mechanical:!!chosen?.mechanical,
+      foldedMessages:chosen ? chosen.end-chosen.start+1 : 0,...(chosen && {block:chosen.id}),
+      reason:chosen ? chosen.mechanical ? "Mechanically degraded outline; originals preserved"
+        : "Emergency LLM summary block; originals preserved" : "Old tool outputs shortened; originals preserved"};
+    return await this.store.transaction(async ()=>{
+      // No writes before a real delta is measured; the source ledger never
+      // moves. A concurrent context change invalidates this detached summary.
+      const latest=await this.state(), current=await this.messages();
+      if (budgetState(latest)!==baseBudget || contentHash(current)!==contentHash(rows))
+        return {...receipt,status:"rejected",truncated:0,reason:"Context changed during emergency recovery"};
+      latest.anchor=undefined;
+      latest.lastReceipt=result;
+      latest.truncated=s.truncated;
+      if (chosen) await this.commit(chosen,[],latest,false);
+      else {
+        latest.generation++;
+        await this.save(latest);
+      }
+      return result;
+    });
   }
   async shouldEmergency() {
-    return (await this.promptTokens()) >= this.emergencyAtTokens();
+    return !this.inputBudgetExhausted(await this.state()) && (await this.promptTokens()) >= this.emergencyAtTokens();
   }
   /**
    * Context budget for UIs and tools. Messages are append-only, so the result is cached per session and keyed by
@@ -1130,7 +1165,7 @@ export class Context {
       used,
       usedTokens: used,
       usedPercent: Math.round((used / this.window) * 1000) / 10,
-      remaining: this.window - this.reserved - used,
+      remaining: this.budget().hard - used,
       window: this.window,
       contextWindow: this.window,
       reservedOutput: this.reserved,
@@ -1138,6 +1173,11 @@ export class Context {
       calibration: s.calibration,
       lastActualUsage: s.lastUsage,
       nudgeAtTokens: this.nudgeAtTokens(),
+      pressureAtTokens: this.strongNudgeAtTokens(),
+      hardCeilingTokens: this.budget().hard,
+      emergencyTargetTokens: this.emergencyTargetTokens(),
+      minimumPressureBenefitTokens: this.budget().benefit,
+      inputBudgetExhausted: this.inputBudgetExhausted(s),
       emergencyTruncationAtTokens: this.emergencyAtTokens(),
       generation: s.generation,
       blocks: (await this.live(rows)).map(({ summary, hash, children, ...f }) => ({
@@ -1147,8 +1187,8 @@ export class Context {
           rows.filter((m) => m.seq! >= f.start && m.seq! <= f.end),
         ),
       })),
-      compressibleRanges: await this.runs(rows),
-      tierGroups: [...await this.groups(1, rows), ...await this.groups(2, rows)],
+      compressibleRanges: await this.runs(rows,view,s),
+      tierGroups: [...await this.groups(1,rows,s), ...await this.groups(2,rows,s)],
       compressBefore: refName(await this.protectedStart(rows)),
       truncatedToolResults: s.truncated.length,
       trimImages: s.trimImages,
@@ -1173,7 +1213,7 @@ export class Context {
       else userTokens += t;
     }
     const fixedPromptAndTools = Math.max(0, this.overhead - this.dynamicTokens);
-    const inputBudgetExhausted = this.window > 0 && this.overhead + this.reserved >= this.window;
+    const inputBudgetExhausted = this.inputBudgetExhausted(s);
     const triggerTokens = this.emergencyAtTokens();
     return {
       estimated: status.estimated,
@@ -1188,6 +1228,11 @@ export class Context {
       automaticCompaction: this.window > 0 && !inputBudgetExhausted,
       inputBudgetExhausted,
       triggerTokens,
+      hardCeilingTokens: status.hardCeilingTokens,
+      emergencyTargetTokens: status.emergencyTargetTokens,
+      nudgeAtTokens: status.nudgeAtTokens,
+      pressureAtTokens: status.pressureAtTokens,
+      minimumPressureBenefitTokens: status.minimumPressureBenefitTokens,
       recallBudgetTokens: Math.max(2000, Math.floor(this.window * 0.1)),
       calibration: status.calibration,
       lastActualUsage: status.lastActualUsage,
@@ -1334,6 +1379,7 @@ export class Context {
       return {
         blocks: blocks.map(({ summary, hash, ...b }) => b),
         rejected: blocks.rejected,
+        ...(blocks.recoveryRanges && {recoveryRanges:blocks.recoveryRanges}),
         status: await this.status(),
       };
     }
@@ -1361,6 +1407,7 @@ export function formatContextToolText(name: string, result: Obj): string | undef
     if (result?.status && typeof result.status.used === "number") {
       parts.push(`Context: ~${result.status.used}/${result.status.window || 0} tokens.`);
     }
+    if (typeof result?.recoveryRanges==="string") parts.push(result.recoveryRanges);
     return parts.join("\n");
   }
   if (name === "decompress") {

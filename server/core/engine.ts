@@ -5567,6 +5567,7 @@ export class Engine {
       role: "tool",
       callId: call.id,
       name: call.name,
+      ...(o.acpRejected!==undefined && {acpRejected:o.acpRejected}),
       ...(o.phaseWork ? { phaseWork: redact.value(o.phaseWork) } : {}),
       ...((hasCodingDesign(session) || session?.phaseRole) && !o.codingGate && (call.name==="bash" || call.name==="bash_poll") && {
         commandReceipt: { ...o.shellEvidence, ...(Number.isSafeInteger(value?.jobId) && {job:value.jobId, identity:SERVER_BOOT_ID+":"+value.jobId}),

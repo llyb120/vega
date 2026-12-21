@@ -144,7 +144,7 @@ import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, chromeRules, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
 import { DesktopExperiences } from "./experiences";
-import { Context, formatContextToolText } from "./context";
+import { CompressionRangeError, Context, formatContextToolText } from "./context";
 import { MCP, MCPFailure } from "./mcp";
 import {
   localAppuse,
@@ -428,6 +428,7 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 });
 
 export type Outcome = {
+  acpRejected?: Message["acpRejected"];
   shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
   codingGate?: true;
@@ -2612,7 +2613,12 @@ export class Tools {
         const text = formatContextToolText("recall", value);
         return text !== undefined ? { value, text } : { value };
       }
-      const value = await this.context.tool(call.name, call.name === "compress" && compressArgs ? compressArgs : a);
+      let value: Obj;
+      try { value = await this.context.tool(call.name, call.name === "compress" && compressArgs ? compressArgs : a); }
+      catch (err) {
+        if (err instanceof CompressionRangeError) return {value:{error:err.message},text:err.message,error:true,acpRejected:"all"};
+        throw err;
+      }
       let text = formatContextToolText(call.name, value);
       if (
         call.name === "compress" &&
@@ -2627,7 +2633,8 @@ export class Tools {
           text = text ? `${text}\n\n${planSummary}` : planSummary;
         }
       }
-      return text !== undefined ? { value, text } : { value };
+      return {value, ...(text!==undefined && {text}),
+        ...(call.name==="compress" && {acpRejected:(value.rejected ?? []).map((r:Obj)=>r.range)})};
     }
     if (call.name === "mcp") {
       const mcp = await this.ensureMcp();

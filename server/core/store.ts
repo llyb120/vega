@@ -161,6 +161,8 @@ export type MessageDiagnostics = {
 };
 export type Part = { type: string; [key: string]: any };
 export type Message = {
+  /** ACP repair metadata; absent for previously cached receipts. Indices are 1-based. */
+  acpRejected?: number[] | "all";
   seq?: number;
   role: string;
   text?: string;
