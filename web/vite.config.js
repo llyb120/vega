@@ -4,6 +4,7 @@ import { zipSync } from "fflate";
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { formatBuildMeta, injectHtmlTitleVersion } from "./src/build-info.js";
+import { vaporLeakFixPlugin } from "./vapor-leak-plugin.js";
 
 export default defineConfig(() => {
   const buildMeta = formatBuildMeta(process.env.VEGA_BUILD_TIME || new Date());
@@ -13,7 +14,7 @@ export default defineConfig(() => {
       __VEGA_BUILD_VERSION__: JSON.stringify(buildMeta.version),
       __VEGA_BUILD_TIME__: JSON.stringify(buildMeta.timestamp),
     },
-    plugins: [vue(), {
+    plugins: [vaporLeakFixPlugin(), vue(), {
       name: "html-build-version",
       transformIndexHtml(html) {
         return injectHtmlTitleVersion(html, buildMeta.version);

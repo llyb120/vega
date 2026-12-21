@@ -829,6 +829,12 @@ async function httpApi(path, method = "GET", data, options) {
   return result;
 }
 const inspectedSession = computed(() => view.value === "debug" ? pageSub.value : view.value === "group" ? selectedGroupTask.value?.session : employeeSession.value);
+const groupWorkspaceActive = computed(() => view.value === "group" && !selectedGroupTask.value?.session);
+const employeeWorkspaceActive = computed(() => view.value === "employee" && !inspectedSession.value);
+const groupWorkspaceMounted = ref(false);
+const employeeWorkspaceMounted = ref(false);
+watch(groupWorkspaceActive, (active) => { if (active) groupWorkspaceMounted.value = true; }, { immediate: true, flush: "sync" });
+watch(employeeWorkspaceActive, (active) => { if (active) employeeWorkspaceMounted.value = true; }, { immediate: true, flush: "sync" });
 const inspectedModel = ref("");
 watch(inspectedSession, () => { inspectedModel.value = ""; }, { flush: "sync" });
 // Token streams and per-tool detail are pushed only for the conversations on screen.
@@ -1146,6 +1152,7 @@ function groupCreated(id, created) {
 async function groupClosed() {
   selectedGroup.value = "";
   selectedGroupTask.value = null;
+  groupWorkspaceMounted.value = false;
   await loadGroups();
   view.value = "employee";
 }
@@ -1349,6 +1356,8 @@ function resetLogin() {
   groups.value = [];
   selectedGroup.value = "";
   selectedGroupTask.value = null;
+  if (typeof groupWorkspaceMounted !== "undefined") groupWorkspaceMounted.value = false;
+  if (typeof employeeWorkspaceMounted !== "undefined") employeeWorkspaceMounted.value = false;
   townEventBuffer = [];
   townEvent.value = null;
   drawerEmployeeEvent.value = null;
@@ -3159,11 +3168,10 @@ const unread = useUnread(
           </form>
         </div>
       </template>
-      <GroupChat v-else-if="view === 'group' && !selectedGroupTask?.session" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :message-event="groupMessageEvent" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="setGroupTask($event)" @read="unread.groupRead" />
-      <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
-      <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
-      <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
-      <section v-else-if="view === 'employee'" class="employee-workspace" :aria-busy="employeeDeleting">
+      <div v-if="groupWorkspaceMounted" v-show="groupWorkspaceActive" class="workspace-keep-pane">
+        <GroupChat :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :group-summary="selectedGroupSummary" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :message-event="groupMessageEvent" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="groupWorkspaceActive" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon(); bootstrapSoon()" @town-subscribe="setTownSubscribe" @created="groupCreated" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="setGroupTask($event)" @read="unread.groupRead" />
+      </div>
+      <section v-if="employeeWorkspaceMounted" v-show="employeeWorkspaceActive" class="employee-workspace" :aria-busy="employeeDeleting">
         <template v-if="(creatingEmployee || !employees.length)">
           <PageHeader :title="canCreateBot ? '召唤热心市民' : '热心市民'" :subtitle="canCreateBot ? '取个名字，交代工作方向，就可以开始了。' : ''" :back="employees.length ? '返回' : ''" @back="creatingEmployee = false" />
           <div class="page-scroll create-page">
@@ -3202,7 +3210,7 @@ const unread = useUnread(
             :employee="employee"
             :status="employeeStatus"
             :tone="employeeTone"
-            :working="!employee.sleeping && activeTasks.some((task) => task.status === 'running')"
+            :working="employeeWorkspaceActive && !employee.sleeping && activeTasks.some((task) => task.status === 'running')"
             :tabs="employeeTabs"
             :tab="employeeTab"
             :counts="employeeCounts"
@@ -3240,7 +3248,7 @@ const unread = useUnread(
                 :sleep-source="employee.sleepSource"
                 :sleep-schedule="employee.sleepSchedule"
                 :can-manage="!!employee.canManage"
-                :active="view === 'employee' && !creatingEmployee && !employeeSession && employeeTab === 'chat'"
+                :active="employeeWorkspaceActive && !creatingEmployee && employeeTab === 'chat'"
                 :composer="employeeComposers[selectedEmployee]"
                 :revision="employeeChatVersion"
                 :event="employeeEvent"
@@ -3257,9 +3265,9 @@ const unread = useUnread(
               />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
+            <WorkPanel v-if="workPanelVisible" :active="employeeWorkspaceActive && employeeTab === 'chat' && workPanelVisible" :continuous="continuousChat" :key="selectedEmployee" :employee-id="selectedEmployee" :focus="selectedChatTaskId" :artifact-focus="selectedChatArtifactFocus" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :can-submit-credential="!!employee.canManage && canExecute" :overlay="!wide" @select="onWorkPanelSelectTask" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @credential-submitted="onCredentialSubmitted" @close="wide ? (workPanelHidden = true, selectedChatArtifactFocus = null) : (workRailOpen = false, selectedChatArtifactFocus = null)" />
           </div>
-          <div v-if="employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="view === 'employee' && !employeeSession && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
+          <div v-if="employeeWorkspaceActive && employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="employeeWorkspaceActive && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
             <EmployeeTasks
               :continuous="continuousChat"
@@ -3340,6 +3348,9 @@ const unread = useUnread(
           </div>
         </template>
       </section>
+      <Accounts v-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
+      <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
+      <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
       <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :container-admin="isAdmin && user.cloudIsolated" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
       <ResourcesView v-else-if="view === 'resources'" />
       <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" :token-budget="tokenBudget" @open-budget="openAssistSettings('token-budget')" />
@@ -3409,6 +3420,7 @@ const unread = useUnread(
 </template>
 
 <style scoped>
+.workspace-keep-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .employee-workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .employee-workspace > .banner { flex: none; }
 .employee-workspace > .page-scroll { padding: 20px 24px; }

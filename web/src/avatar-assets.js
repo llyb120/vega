@@ -19,6 +19,7 @@ const MAX_TRANSPARENT_PORTRAIT_CACHE = 64;
 const MAX_PORTRAIT_CANVAS_CACHE = 128;
 const MAX_PORTRAIT_URL_CACHE = 128;
 const MAX_ANIM_CANVAS_CACHE = 24;
+const MAX_BACKDROP_CANVAS_CACHE = 64;
 
 let started = false;
 let manifestData = MANGA_AVATAR_MANIFEST;
@@ -40,6 +41,7 @@ const transparentPortraitCache = new Map(); // `${role}|${hex}` -> HTMLCanvasEle
 const portraitCanvasCache = new Map();      // `${role}|${hex}|${theme}` -> HTMLCanvasElement
 const portraitUrlCache = new Map();         // `${role}|${hex}|${theme}` -> string (data URL)
 const animCanvasCache = new Map();          // `${role}|${hex}` -> HTMLCanvasElement
+const backdropCanvasCache = new Map();      // `${size}|${hex}|${theme}` -> HTMLCanvasElement
 
 const stats = {
   total: 0,
@@ -708,11 +710,7 @@ export function getMangaAvatarBackdropCss(hex = "#3878fb", theme = "light") {
  * Used by BOTH static portraits (`getTintedMangaPortraitCanvas`) and live animated
  * canvases (`drawMangaAvatarCanvas`) so static -> animated transitions have zero pop!
  */
-export function drawMangaAvatarBackdrop(ctx, size, hex = "#3878fb", theme = "light") {
-  const color = normalizeAvatarHex(hex);
-  const rgb = hexToRgb(color);
-  const isDark = theme === "ink-dark";
-
+function renderMangaAvatarBackdrop(ctx, size, rgb, isDark) {
   if (isDark) {
     // Deep harmonious slate-tinted backdrop matching ink-dark surfaces.
     ctx.fillStyle = mixRgbToCss(rgb, 0.24, [26, 33, 56]);
@@ -752,6 +750,34 @@ export function drawMangaAvatarBackdrop(ctx, size, hex = "#3878fb", theme = "lig
     ctx.fillStyle = glow;
     ctx.fillRect(0, 0, size, size);
   }
+}
+
+export function drawMangaAvatarBackdrop(ctx, size, hex = "#3878fb", theme = "light") {
+  const color = normalizeAvatarHex(hex);
+  const isDark = theme === "ink-dark";
+  const roundedSize = Math.max(1, Math.round(size));
+
+  // Browser hot-path: cache the static radial-gradient backdrop offscreen to avoid per-frame gradient rasterization.
+  if (typeof document !== "undefined" && typeof ctx.drawImage === "function") {
+    const key = `${roundedSize}|${color}|${isDark ? "d" : "l"}`;
+    let cached = lruGet(backdropCanvasCache, key);
+    if (!cached) {
+      const offscreen = document.createElement("canvas");
+      offscreen.width = roundedSize;
+      offscreen.height = roundedSize;
+      const octx = offscreen.getContext("2d");
+      if (octx) {
+        renderMangaAvatarBackdrop(octx, roundedSize, hexToRgb(color), isDark);
+        cached = lruSet(backdropCanvasCache, key, offscreen, MAX_BACKDROP_CANVAS_CACHE);
+      }
+    }
+    if (cached) {
+      ctx.drawImage(cached, 0, 0, size, size);
+      return;
+    }
+  }
+
+  renderMangaAvatarBackdrop(ctx, size, hexToRgb(color), isDark);
 }
 
 /**
@@ -855,6 +881,7 @@ export function clearMangaAvatarCaches() {
   portraitCanvasCache.clear();
   portraitUrlCache.clear();
   animCanvasCache.clear();
+  backdropCanvasCache.clear();
 }
 
 export function getMangaAvatarAssetStats() {

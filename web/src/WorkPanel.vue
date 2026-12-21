@@ -44,6 +44,7 @@ const props = defineProps({ continuous: Boolean,
   canSubmitCredential: Boolean,
   focus: { type: String, default: "" },
   artifactFocus: { type: Object, default: null },
+  active: { type: Boolean, default: true },
 });
 const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted", "select"]);
 const panelEl = ref(null);
@@ -306,7 +307,7 @@ function hasBlockingOverlayOrInput(event) {
   return false;
 }
 function onGlobalKeydown(event) {
-  if (event.defaultPrevented) return;
+  if (props.active === false || event.defaultPrevented) return;
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
     event.preventDefault();
     searchOpen.value = !searchOpen.value;

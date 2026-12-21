@@ -1514,6 +1514,9 @@ watch(topic, showTask, { immediate: true, flush: "sync" });
 watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   retryHistory.reset();
   if (id !== previousId) {
+    savedInactiveScroll = null;
+    pendingInactiveRefresh = false;
+    pendingHiddenRefresh = false;
     clearTimeout(revisionTimer);
     revisionTimer = null;
     historyRequest++;
@@ -1529,11 +1532,25 @@ watch([() => props.groupId, historyKey], ([id], [previousId]) => {
     inviteSelected.value = []; bringSelected.value = [];
     panel.value = false; work.value = roomy(); workMode.value = mapModePref.syncGroup(props.user); returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
     showTask(topic.value);
+    if (!id) {
+      form.value = { name: "", bulletin: "", users: [], employees: [] };
+      void loadDirectory();
+    }
   }
-  if (id) void run(() => load(false));
+  if (id) {
+    if (props.active) void run(() => load(false));
+    else pendingInactiveRefresh = true;
+  }
 });
 watch(work, (open) => { if (!open) { returnToMapFullscreen = false; mapFullscreen.value = false; exitTask(); } });
-watch([work, () => props.groupId], ([open, id]) => { if (id && open) void run(loadWork); }, { immediate: true });
+watch([work, () => props.groupId], ([open, id]) => {
+  if (!id || !open) return;
+  if (props.active) void run(loadWork);
+  else {
+    pendingInactiveRefresh = true;
+    refreshWorkPending = true;
+  }
+}, { immediate: true });
 watch(
   () => [props.groupId, Object.values(taskStatus.value || {}).filter((st) => st === "waiting").length],
   ([id, waitingCount]) => {
@@ -1869,7 +1886,11 @@ watch(() => props.active, async (isActive, wasActive) => {
     }
     if (virtualActive.value) scheduleVirtualSync();
     void markRead();
-    if (pendingInactiveRefresh) {
+    if (props.groupId && !history.value) {
+      pendingInactiveRefresh = false;
+      void run(() => load(false));
+      if (work.value || stageMode.value === "town") void run(loadWork);
+    } else if (pendingInactiveRefresh) {
       pendingInactiveRefresh = false;
       triggerRevisionRefresh();
     }
@@ -2148,7 +2169,7 @@ onBeforeUnmount(() => {
           </form>
         </section>
         <template v-if="stageMode === 'classic'">
-          <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :artifact-focus="groupArtifactFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @notice="showNotice" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
+          <GroupWork v-if="work && group" :active="active && stageMode === 'classic'" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :artifact-focus="groupArtifactFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @notice="showNotice" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         </template>
         <div
           v-if="panel && group"

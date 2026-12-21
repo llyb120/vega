@@ -24,6 +24,7 @@ const props = defineProps({
   focusedBotId: { type: String, default: "" },
   fullscreen: Boolean,
   mapKind: { type: String, default: "territory" },
+  active: { type: Boolean, default: true },
 });
 const emit = defineEmits([
   "select",
@@ -187,7 +188,7 @@ function hasBlockingOverlayOrInput(event) {
   return false;
 }
 function onGlobalKeydown(event) {
-  if (event.defaultPrevented) return;
+  if (props.active === false || event.defaultPrevented) return;
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
     event.preventDefault();
     searchOpen.value = !searchOpen.value;
@@ -271,7 +272,7 @@ onBeforeUnmount(() => { details.cancel(); version++; window.removeEventListener(
           :loading="loading"
           :focused-bot-id="focusedBotId"
           :fullscreen="fullscreen"
-          :active="!selectedKey && mapKind === 'territory'"
+          :active="active && !selectedKey && mapKind === 'territory'"
           :rename-chain="renameChain"
           @select-task="emit('select', $event)"
           @select-bot="emit('select-bot', $event)"
@@ -289,7 +290,7 @@ onBeforeUnmount(() => { details.cancel(); version++; window.removeEventListener(
           :loading="loading"
           :focused-bot-id="focusedBotId"
           :fullscreen="fullscreen"
-          :active="!selectedKey && mapKind === 'star'"
+          :active="active && !selectedKey && mapKind === 'star'"
           :rename-chain="renameChain"
           @select-task="emit('select', $event)"
           @select-bot="emit('select-bot', $event)"

@@ -4894,7 +4894,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
   // Render & Viewport state (DPR capped <= 1.5 on mobile, <= 2 on desktop for rock-solid 60fps!)
   let isMobilePerf = detectMobilePerf();
-  const getMaxDpr = () => (isMobilePerf ? 1.5 : 2);
+  const getMaxDpr = () => (isMobilePerf || stripMode ? 1.5 : 2);
   let dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, getMaxDpr());
   let viewportInsets = { top: 0, right: 0, bottom: 0, left: 0 };
   let hudInsets = { top: 0, right: 0, bottom: 0, left: 0 };
@@ -4910,6 +4910,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   let simTime = 0;
   let lastFrameMs = 0;
   let rafId = 0;
+  let frameTimerId = 0;
   let running = false;
   let paused = false;
   let destroyed = false;
@@ -9763,19 +9764,36 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     drawPixelOverlays(nowMs, darkTheme);
   }
 
+  function scheduleNextTick(frameCostMs) {
+    if (!running || destroyed || typeof requestAnimationFrame !== "function") return;
+    const interactive = isCameraDragging || camera.isInteracting();
+    const targetFrameMs = interactive ? 0 : (stripMode ? 50 : 33);
+    if (targetFrameMs <= 0) {
+      rafId = requestAnimationFrame(tick);
+      return;
+    }
+    const delayMs = Math.max(8, Math.round(targetFrameMs - frameCostMs));
+    frameTimerId = setTimeout(() => {
+      frameTimerId = 0;
+      if (!running || destroyed) return;
+      rafId = requestAnimationFrame(tick);
+    }, delayMs);
+  }
+
   function tick(nowMs) {
+    rafId = 0;
     if (!running || destroyed) return;
-    const dtSec = lastFrameMs > 0 ? clamp((nowMs - lastFrameMs) * 0.001, 0.001, 0.05) : 0.016;
+    const dtSec = lastFrameMs > 0 ? clamp((nowMs - lastFrameMs) * 0.001, 0.001, 0.08) : 0.016;
     lastFrameMs = nowMs;
     simTime += dtSec;
 
+    const workStart = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : nowMs;
     updateSimulation(dtSec, nowMs);
     updateParticles(dtSec, nowMs);
     renderFrame(nowMs);
+    const frameCostMs = typeof performance !== "undefined" && typeof performance.now === "function" ? Math.max(0, performance.now() - workStart) : 0;
 
-    if (typeof requestAnimationFrame === "function") {
-      rafId = requestAnimationFrame(tick);
-    }
+    scheduleNextTick(frameCostMs);
   }
 
   function startLoop() {
@@ -9791,6 +9809,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     running = false;
     lastFrameMs = 0;
     townState.lastClockTickMs = 0;
+    if (frameTimerId) {
+      clearTimeout(frameTimerId);
+      frameTimerId = 0;
+    }
     if (rafId && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
       rafId = 0;

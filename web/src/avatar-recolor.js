@@ -303,7 +303,9 @@ export function recolorCanvasWithMask(baseImg, maskImg, hex, outCanvas) {
     canvas.width = w;
     canvas.height = h;
   }
-  const ctx = canvas.getContext("2d", { willReadFrequently: true }) || canvas.getContext("2d");
+  // Output canvases are written once (putImageData/drawImage) and repeatedly blitted to screen;
+  // avoid `willReadFrequently: true` so browsers keep the cached sprite sheets GPU-accelerated.
+  const ctx = canvas.getContext("2d");
   if (!ctx) return null;
 
   const maskW = maskImg ? (maskImg.naturalWidth || maskImg.width || 0) : 0;

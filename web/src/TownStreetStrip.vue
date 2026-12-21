@@ -497,9 +497,8 @@ onBeforeUnmount(() => {
 .town-street-strip {
   flex: none;
   border-bottom: 1px solid rgba(15, 23, 42, 0.09);
-  background: rgba(248, 250, 252, 0.88);
+  background: rgba(248, 250, 252, 0.96);
   color: #15181e;
-  backdrop-filter: blur(14px);
 }
 .strip-bar {
   display: flex;
@@ -631,7 +630,7 @@ onBeforeUnmount(() => {
 
 .town-street-strip[data-town-theme="dark"] {
   border-bottom-color: rgba(148, 174, 240, 0.14);
-  background: rgba(15, 20, 36, 0.9);
+  background: rgba(15, 20, 36, 0.96);
   color: #eef2ff;
 }
 [data-town-theme="dark"] .strip-bar {

@@ -3746,6 +3746,19 @@ watch(
   ([isActive, isFullscreen], [wasActive, wasFullscreen]) => {
     if (!isActive) {
       resetActiveInteraction();
+      cancelSpaceRepaint();
+      // Release offscreen space layers and canvas backing buffer while hidden (v-show) to save RAM/compositor cost;
+      // ensureSpaceLayers + repaintSpaceCanvas rebuilds them automatically when returning to active.
+      if (spaceLayers) {
+        disposeSpaceLayers(spaceLayers);
+        spaceLayers = null;
+        lastSpaceSeed = NaN;
+      }
+      if (spaceCanvasEl.value) {
+        spaceCanvasEl.value.width = 0;
+        spaceCanvasEl.value.height = 0;
+      }
+      lastPaintedCam = null;
       return;
     }
 

@@ -1149,6 +1149,42 @@ export function drawMangaComicFx(ctx, fxName, intensity, fxX, fxY, size, timeSec
  *
  * Returns the selected manga frame index (`0..7`).
  */
+export function evaluateMangaClipLite(clipObj, elapsedMs) {
+  if (!clipObj?.points?.length || !clipObj.ts?.length) return DEFAULT_POSE;
+  const totalMs = clipObj.totalMs || 10800;
+  const clampedMs = Math.max(0, Math.min(totalMs, elapsedMs));
+  const u = clampedMs / totalMs;
+  const pts = clipObj.points;
+  const ts = clipObj.ts;
+
+  let i = 0;
+  const hi = ts.length - 2;
+  while (i < hi && u > ts[i + 1]) i++;
+
+  const t0 = ts[i], t1 = ts[i + 1];
+  const s = Math.max(0, Math.min(1, (u - t0) / Math.max(1e-5, t1 - t0)));
+  const pA = pts[i].pose;
+  const pB = pts[i + 1].pose;
+  const lerp = (a, b) => a + (b - a) * s;
+
+  return {
+    isIdle: false,
+    expr: s < 0.45 ? pA.expr : pB.expr,
+    fx: (pA.fx && pB.fx) ? (s < 0.5 ? pA.fx : pB.fx) : (pA.fx || pB.fx),
+    fxIntensity: lerp(pA.fxIntensity ?? 0, pB.fxIntensity ?? 0),
+    fxX: lerp(pA.fxX ?? 0, pB.fxX ?? 0),
+    fxY: lerp(pA.fxY ?? 0, pB.fxY ?? 0),
+    fx2: (pA.fx2 && pB.fx2) ? (s < 0.5 ? pA.fx2 : pB.fx2) : (pA.fx2 || pB.fx2),
+    fx2Intensity: lerp(pA.fx2Intensity ?? 0, pB.fx2Intensity ?? 0),
+    fx2X: lerp(pA.fx2X ?? 0, pB.fx2X ?? 0),
+    fx2Y: lerp(pA.fx2Y ?? 0, pB.fx2Y ?? 0),
+    petrify: lerp(pA.petrify ?? 0, pB.petrify ?? 0),
+    eyeOpen: lerp(pA.eyeOpen ?? 1, pB.eyeOpen ?? 1),
+    vibe: s < 0.5 ? pA.vibe : pB.vibe,
+    y: lerp(pA.y ?? 0, pB.y ?? 0),
+  };
+}
+
 /**
  * Draw one 60fps animated frame of an illustrated manga avatar onto `ctx`.
  *
@@ -1239,7 +1275,7 @@ export function drawMangaAvatarCanvas(ctx, roleInput, hex = "#3878fb", poseInput
   const drawY = -drawH + size * 0.05;
 
   ctx.imageSmoothingEnabled = true;
-  if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
+  if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = size <= 96 ? "medium" : "high";
 
   // 3. Draw primary illustrated manga character (single clean pass, strictly unflipped)
   ctx.save();

@@ -165,7 +165,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 600; line-height: 1; }
 .count.warn, .count.attention { background: var(--warn); color: var(--on-warn, #fff); }
 .count.info { background: var(--accent); color: var(--on-accent, #fff); }
-.dot, .status-dot { position: relative; display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.dot, .status-dot { position: relative; display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); contain: layout style; }
 .dot.info, .status-dot { background: var(--info); }
 .dot.warn { background: var(--warn); }
 .dot.ok { background: var(--ok); }
@@ -177,8 +177,11 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   border-radius: 50%;
   background: inherit;
   pointer-events: none;
-  animation: pulse-ring 1.8s ease-out infinite;
+  animation: pulse-ring 2.2s ease-out infinite;
   will-change: transform, opacity;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot.pulse::after, .status-dot::after { animation: none; }
 }
 @keyframes pulse-ring {
   0% { transform: scale(1); opacity: 0.45; }

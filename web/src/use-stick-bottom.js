@@ -130,15 +130,23 @@ export function useStickBottom(containerRef, options = {}) {
   function performScroll(force, behavior) {
     const el = containerRef?.value;
     // Second-stage intent verification: if the user scrolled up while async work or rAF was pending, do not yank.
-    if (!el || (!force && !stickToBottom.value)) return false;
+    if (!el || el.isConnected === false || (!force && !stickToBottom.value)) return false;
+    const scrollH = el.scrollHeight || 0;
+    const clientH = el.clientHeight || 0;
+    const curTop = el.scrollTop || 0;
     programmatic = true;
     clearTimeout(programmaticResetTimer);
     if (behavior === "smooth" && typeof el.scrollTo === "function") {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      el.scrollTo({ top: scrollH, behavior: "smooth" });
+      lastScrollTop = curTop;
     } else {
-      el.scrollTop = el.scrollHeight;
+      const targetTop = Math.max(0, scrollH - clientH);
+      // Avoid redundant scrollTop writes and a second synchronous layout read after writing.
+      if (curTop !== scrollH && Math.abs(curTop - targetTop) > 1) {
+        el.scrollTop = scrollH;
+      }
+      lastScrollTop = targetTop;
     }
-    lastScrollTop = el.scrollTop;
     awayFromBottom.value = false;
     programmaticResetTimer = setTimeout(() => { programmatic = false; }, behavior === "smooth" ? 350 : 0);
     return true;

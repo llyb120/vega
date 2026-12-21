@@ -1,3 +1,4 @@
+import { toRaw } from "vue";
 import { stepSummary } from "../../shared/step-output.js";
 
 const DATABASE = "vega-chat-messages";
@@ -92,11 +93,46 @@ async function access(mode, storeNames, job) {
   });
 }
 
-/** Strip Vue reactive Proxies / non-cloneable fields safely before IndexedDB `put`. */
+function clonePlain(value, seen) {
+  if (value === null || value === undefined) return value;
+  const type = typeof value;
+  if (type === "string" || type === "boolean") return value;
+  if (type === "number") return Number.isFinite(value) ? value : null;
+  if (type !== "object") return undefined;
+  const raw = toRaw(value);
+  if (seen.has(raw)) throw new TypeError("Circular structure");
+  if (typeof raw.toJSON === "function") {
+    return clonePlain(raw.toJSON(), seen);
+  }
+  seen.add(raw);
+  try {
+    if (Array.isArray(raw)) {
+      const len = raw.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const item = clonePlain(raw[i], seen);
+        out[i] = item === undefined ? null : item;
+      }
+      return out;
+    }
+    const keys = Object.keys(raw);
+    const out = {};
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = clonePlain(raw[k], seen);
+      if (v !== undefined) out[k] = v;
+    }
+    return out;
+  } finally {
+    seen.delete(raw);
+  }
+}
+
+/** Strip Vue reactive Proxies / non-cloneable fields safely before IndexedDB `put` without JSON stringify/parse churn. */
 function toCloneable(value) {
   if (value === null || value === undefined || typeof value !== "object") return value;
   try {
-    return JSON.parse(JSON.stringify(value));
+    return clonePlain(value, new WeakSet());
   } catch {
     return undefined;
   }
