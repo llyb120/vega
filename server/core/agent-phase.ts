@@ -3045,6 +3045,10 @@ export function specialistSystemPrompt(
 const LOGIN_BLOCKED_URL_RE = /(?:^|[/?&._-])(login|signin|sign-in|sso|oauth|auth|odc-login|passport|cas)(?:$|[/?&._-])|tai\.it\.tencent\.com/i;
 const LOGIN_BLOCKED_TEXT_RE = /未登录|登录页|登录墙|需人工登录|SSO|扫码登录|微信扫码|二维码|身份认证中心|账号密码|sign\s*in|login\s*page/i;
 
+export function isLoginBlockedUrl(url?: string): boolean {
+  return Boolean(url && LOGIN_BLOCKED_URL_RE.test(url));
+}
+
 export function isLoginBlockedPhase(text: string, evidence?: PhaseEvidence): boolean {
   if (LOGIN_BLOCKED_TEXT_RE.test(text || "")) return true;
   if (!evidence || !("visitedUrls" in evidence)) return false;

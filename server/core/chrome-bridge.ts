@@ -288,14 +288,14 @@ export class ChromeBridge {
     args: Obj,
     signal?: AbortSignal,
     client = this.primary()?.[0],
-    opts?: { timeoutMs?: number },
+    opts?: { timeoutMs?: number; touchActivity?: boolean },
   ): Promise<any> {
     assert(
       client,
       "Chrome extension is not connected; load local/extension/vega-chrome in Chrome",
     );
     signal?.throwIfAborted();
-    if (operation !== "status" && operation !== "set_proxy") this.onActivity?.();
+    if (opts?.touchActivity !== false && operation !== "status" && operation !== "set_proxy") this.onActivity?.();
     const key = id();
     const requestedTimeout =
       opts?.timeoutMs !== undefined

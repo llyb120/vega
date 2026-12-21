@@ -5,6 +5,13 @@ const TABS = "task-browser-tab", INDEX = "task-browser-tabs";
 export const taskTabsFinished = (status: string) => ["done", "cancelled", "sealed"].includes(status);
 export const taskTabsProtected = (status: string) =>
   ["running", "queued", "recovering", "deferred", "background_wait", "waiting", "approval"].includes(status);
+/** Default max idle time to keep a server Chromium alive solely for human-waiting (`waiting`/`approval`) task tabs. */
+export const DEFAULT_WAITING_BROWSER_GRACE_MS = 2 * 60 * 60 * 1000;
+
+function defaultWaitingBrowserGraceMs() {
+  const raw = Number(process.env.VEGA_BROWSER_WAITING_IDLE_MS);
+  return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : DEFAULT_WAITING_BROWSER_GRACE_MS;
+}
 type OwnedTab = {
   taskId: string;
   tag: string;
@@ -151,6 +158,86 @@ export class TaskBrowserTabs {
       if (current && current.taskId === taskId && !current.closing) tags.push(tag);
     }
     return tags;
+  }
+
+  /**
+   * Check whether a server-private Chromium (`profileKey`, e.g. `user_<ownerId>`) currently holds at least
+   * one live tab owned by an active or waiting task (`running`, `deferred` via `task_wait`, or a recent
+   * `waiting`/`approval` pause) so idle process reclamation does not kill in-progress browser state mid-task.
+   *
+   * Uses a silent `tabs` probe (`touchActivity: false`) only when candidate tabs exist so idle timers are
+   * never artificially reset once protected tabs close or tasks finish.
+   */
+  async hasProtectedServerTabs(
+    profileKey: string,
+    chrome: Chrome | undefined,
+    opts?: {
+      now?: number;
+      lastUsedAt?: number;
+      waitingGraceMs?: number;
+      profileKeyForSession?: (session: Session) => string | undefined;
+    },
+  ): Promise<boolean> {
+    if (!profileKey || !chrome || !chrome.bridge.status().connected) return false;
+    const matchesProfile = (session: Session | undefined): boolean => {
+      if (!session || session.localBrowser) return false;
+      if (opts?.profileKeyForSession) return opts.profileKeyForSession(session) === profileKey;
+      if (session.ownerId) return `user_${session.ownerId}` === profileKey;
+      return session.employeeId === profileKey;
+    };
+    const candidates = (await this.store.objects<OwnedTab>(TABS)).filter(
+      (tab) => !tab.closing && tab.tag && tab.taskId && matchesProfile(tab.session),
+    );
+    if (!candidates.length) return false;
+
+    const now = opts?.now ?? Date.now();
+    const idleMs = opts?.lastUsedAt !== undefined ? Math.max(0, now - opts.lastUsedAt) : 0;
+    const waitingGraceMs = opts?.waitingGraceMs ?? defaultWaitingBrowserGraceMs();
+    const keepByTask = new Map<string, boolean>();
+    for (const tab of candidates) {
+      if (keepByTask.has(tab.taskId)) continue;
+      const row = await this.store.employeeTask(tab.taskId);
+      let keep = false;
+      if (!row) {
+        keep = Boolean(tab.session.employeeId && this.busy(tab.taskId, tab.session.employeeId));
+      } else if (this.busy(tab.taskId, row.employee) || row.task.backgroundWait) {
+        keep = true;
+      } else {
+        const status = row.task.status;
+        if (["running", "queued", "recovering", "background_wait"].includes(status)) {
+          keep = true;
+        } else if (status === "deferred") {
+          const idleScheduleTemplate = Boolean(
+            row.task.schedule &&
+            !row.task.scheduleTemplateId &&
+            row.task.deferKind !== "task_wait" &&
+            !row.task.waitStreak,
+          );
+          keep = row.task.deferKind !== "reschedule" && !idleScheduleTemplate;
+        } else if (status === "waiting" || status === "approval") {
+          keep = idleMs < waitingGraceMs;
+        }
+      }
+      keepByTask.set(tab.taskId, keep);
+    }
+
+    const protectedCandidates = candidates.filter((tab) => keepByTask.get(tab.taskId));
+    if (!protectedCandidates.length) return false;
+
+    try {
+      const res = await chrome.bridge.request(
+        "tabs",
+        {},
+        AbortSignal.timeout(3000),
+        undefined,
+        { touchActivity: false },
+      );
+      const liveTabs: Array<{ tag?: string }> = Array.isArray(res?.tabs) ? res.tabs : [];
+      const liveTags = new Set(liveTabs.map((t) => String(t?.tag || "")).filter(Boolean));
+      return protectedCandidates.some((tab) => liveTags.has(tab.tag));
+    } catch {
+      return chrome.bridge.status().connected;
+    }
   }
 
   /** A person inspecting or controlling a task-created page takes it out of automatic cleanup without releasing task lock. */

@@ -34,7 +34,7 @@ import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
 import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
-import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
+import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
@@ -1309,9 +1309,6 @@ export class Engine {
       },
       chrome.livePageScript,
     );
-    // 只看 Chrome 自身是否在用（实时预览连接/票据；标签占用 tabOwners、在途命令 bridge.pending 与最近操作时间由 EmployeeBrowsers 自身判定），
-    // 不把用户正在跑的纯编码/对话会话算作 Chrome 活跃，避免 Chrome 长时间闲置却一直挂在内存里。
-    this.browsers.inUse = (id) => Boolean(this.isBrowserLiveActive?.(id));
     this.relay.onChange = (userId) => {
       if (!userId) return;
       queueMicrotask(() => { void this.browsers.syncProxy(this.browserProfileKey(userId)).catch(() => {}); });
@@ -1330,6 +1327,17 @@ export class Engine {
       async (session) => { if (session.localBrowser) await this.localBrowsers.release(session.id); },
       (taskId, employeeId) => !!(employeeId === this.employee.employeeId ? this.employee : this.employee.members.get(employeeId))?.busy.has(taskId),
     );
+    // 只看 Chrome 自身是否在用（实时预览连接/票据，以及该浏览器内仍由未完成/等待中任务持有的存活标签；
+    // 标签占用 tabOwners、在途命令 bridge.pending 与最近操作时间由 EmployeeBrowsers 自身判定），
+    // 不把未打开标签的纯编码/对话会话算作 Chrome 活跃，同时避免 task_wait 等挂机/等待期间把仍在使用的 Chromium 整进程回收。
+    this.browsers.inUse = async (id, ctx) => {
+      if (this.isBrowserLiveActive?.(id)) return true;
+      return await this.taskTabs.hasProtectedServerTabs(id, ctx.chrome, {
+        now: ctx.now,
+        lastUsedAt: ctx.lastUsedAt,
+        profileKeyForSession: (s) => (s.ownerId ? this.browserProfileKey(s.ownerId) : s.employeeId || undefined),
+      });
+    };
     this.town = new TownSimulation(this);
     this.memoryAuditor = new MemoryAuditor({
       getEmployeeSnapshot: async (employeeId) => {
@@ -5060,18 +5068,38 @@ export class Engine {
         }
         if (specialist === "browser_agent" || specialist === "ui_polish_agent") {
           let keepTags: string[] | undefined;
-          if (phasePause) {
+          const phaseSteered = isSteered();
+          if (phasePause || checkpointed || phaseSteered) {
             keepTags = await this.taskTabs.phaseTagsFor(stage.id).catch(() => undefined);
           } else if (!runError && !circuitBroken) {
             const stageRows = await this.store.messages(stage.id).catch(() => [] as Message[]);
             const stageTail = startSeq > 0 ? stageRows.filter((m) => (m.seq || 0) > startSeq) : stageRows;
             const stageFinalText = extractFinalPhaseText(stageTail);
-            if (stageTail.at(-1)?.name === "ask_parent" && !stageTail.at(-1)?.error)
+            if (stageTail.at(-1)?.name === "ask_parent" && !stageTail.at(-1)?.error) {
               keepTags = await this.taskTabs.phaseTagsFor(stage.id).catch(() => undefined);
-            const { evidence: stageEv } = extractPhaseEvidence(specialist, stageTail, redact);
-            if (classifyPhaseStatus(specialist, stageFinalText, stageEv) === "blocked" && isLoginBlockedPhase(stageFinalText, stageEv)) {
-              const lastTab = "tabs" in stageEv && stageEv.tabs.length ? stageEv.tabs.at(-1)?.tabTag : undefined;
-              if (lastTab) keepTags = [lastTab];
+            } else {
+              const { evidence: stageEv } = extractPhaseEvidence(specialist, stageTail, redact);
+              const lastTabEntry = "tabs" in stageEv && stageEv.tabs.length ? stageEv.tabs.at(-1) : undefined;
+              const phaseStatus = classifyPhaseStatus(specialist, stageFinalText, stageEv);
+              const hasBlockedCoverage = Boolean(coverage && buildCoverageSummary(coverage.state).blocked > 0);
+              if (
+                lastTabEntry?.tabTag &&
+                isLoginBlockedPhase(stageFinalText, stageEv) &&
+                (phaseStatus === "blocked" ||
+                  hasBlockedCoverage ||
+                  (Boolean(session.taskId) && isLoginBlockedUrl(lastTabEntry.url)))
+              ) {
+                keepTags = [lastTabEntry.tabTag];
+              } else if (specialist === "browser_agent" && session.asyncCoordinator && session.taskId) {
+                // Async-coordinator browser workers persist across send_message / task_wait turns:
+                // keep the worker's single active working tab while still closing any extra ephemeral tabs;
+                // TaskBrowserTabs.finish(taskId) reclaims it when the task ends.
+                const phaseTags = await this.taskTabs.phaseTagsFor(stage.id).catch(() => [] as string[]);
+                const activeTag =
+                  (lastTabEntry?.tabTag && phaseTags.includes(lastTabEntry.tabTag) ? lastTabEntry.tabTag : undefined) ||
+                  phaseTags.at(-1);
+                if (activeTag) keepTags = [activeTag];
+              }
             }
           }
           await this.taskTabs.closePhaseTabs(stage.id, keepTags ? { keepTags } : undefined).catch(() => {});
