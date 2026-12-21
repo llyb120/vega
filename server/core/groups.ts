@@ -1071,7 +1071,7 @@ export class Groups {
   } {
     const shared = [
       "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
-      "partialDelivery", "partialOfferVersion", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
+      "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
       "preview", "artifactReviews", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
     ];
@@ -1163,7 +1163,7 @@ export class Groups {
         ? "只读账号不能审批或回复群任务"
         : "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务",
     );
-    check(["accept_partial", "accept_interim", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
+    check(["accept_partial", "accept_interim", "accept_unverified_draft", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
       { id: taskId, action: input.action, text: input.text, ...(input.action === "answer" && input.assistChoice !== undefined ? { assistChoice: input.assistChoice } : {}), ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },

@@ -49,11 +49,11 @@ export const DELIVERY_REVIEW_RULES = [
   "若有 memoryCandidates，仅对原始回执直接支持且适合长期复用的记忆，在通过时附 approvedMemories 数组列出对应 id。存疑则省略，不因记忆存疑而拒绝无关正文。",
   "逐项核查需求、代码、测试、数据、页面或视觉验收的覆盖范围。查全要有范围依据，对照清单、反向查漏说明和回执。covers 仅是回执关联的部分清单项，一条批量查询可以覆盖多个对象。改码后须有适用的最新验证，过期或失败的测试不能证明通过。不要增加用户未要求的功能。",
   "纯写作、解释等由正文直接满足的请求可用 answer。涉及外部事实或实际操作须用 receipts 并引用相关成功回执的 ref。未豁免的专家阶段必须有实际回执支持。文件名本身不能证明内容。缺少实做时用 receipts 指出具体缺口。仅需改写正文或撤回过度声称时用 answer。",
-  "若有 scopeReview，逐项对比真实用户补充与旧核查缺口。只有补充明确撤销了该项，且成品未使用该项无依据结论时，才允许排除。新增要求、催促、模型自述不能撤销任何检查。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。所有缺口都已撤销才可通过，另须返回 excluded 数组，每项为 {id:缺口编号,quote:latestInstruction 中明确取消或收窄该范围的连续原文}。不能判断就拒绝，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
+  "若有 scopeReview，逐项对比真实用户补充、后续新增回执与旧核查缺口。若补充明确撤销或收窄了该项且成品未使用该项无依据结论，在 excluded 返回 {id:缺口编号,quote:从 latestInstruction 或 scopeSupplements 原样复制的连续原文}；新增要求、催促、模型自述不能撤销任何检查。若后续新增的原始成功回执已实质补查并验证该项，在 resolved 返回 {id:缺口编号,refs:[新增成功回执ref]}（仅限真正补齐该项的后续原始回执，不得引用旧失败阶段或无关回执）。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。scopeReview 中所有缺口都已通过 excluded 或 resolved 交代才可通过；不能判断或仍有未覆盖项就返回 passed:false，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
   "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 interim:{facts:[{text,refs}],limits:[{index,text}]}。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。",
   "prospectivePartial=true 是待确认的候选版本，用户尚未同意任何放弃。只为候选版本复核明确标为 waived 之外的剩余要求；逐项确认保留的正文、摘要、回执及附件不再声称已完成放弃项，实际缺失均如实列在 caveats，不把未知或未授权行为视为成功。此判定仅允许发出同一版本的确认卡，不是批准、授权或交付。只在该版本若获用户明确确认即可原样交付时通过。",
   "增量复核只处理此前缺口和新变化，不要求重复已经证明的工作。补做后通过必须引用本次新增的成功回执。仅对可以通过撤回或降级非必需断言解决的缺口，可另附 repairs: [{index:缺口从1编号,quote:此段提案中的连续原文}]；禁止用它标记必须补做的用户要求。返回纯 JSON，格式为",
-  '{"passed":true,"basis":"receipts","refs":["main#12"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["缺口及需补充的证据"]}。basis 仅允许 receipts 或 answer。',
+  '{"passed":true,"basis":"receipts","refs":["main#12"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["缺口及需补充的证据"]}（若有 scopeReview 且通过，须按要求附 excluded 和/或 resolved 数组）。basis 仅允许 receipts 或 answer。',
 ].join("\n");
 
 export const DISPOSITION_RULES = [
@@ -87,8 +87,9 @@ export type Proof = {
   navigationError?: string;
 };
 export type Exclusion = { id: string; quote: string };
+export type ScopeResolution = { id: string; refs: string[] };
 type ClaimRepair = { missing: string; quote: string };
-type Decision = { repairs?: ClaimRepair[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
+type Decision = { repairs?: ClaimRepair[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 type Verdict = (Decision & { repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
   { passed: false; unavailable: true; missing: string[] };
 
@@ -116,13 +117,18 @@ export function addReviewReminder(task: Task, text: string) {
 // Worker text, the proposed report, status changes and automatic recovery notes cannot do so.
 export function priorCoverage(task: Task, rows: readonly Readonly<Message>[]) {
   const stages = new Map<string, string>();
+  const stageSeqs = new Map<string, number>();
   const instruction: string = task.lastSupplement || "";
   const boundary = task.cycleBoundarySeq || 0;
   // A recovery hint may be appended to answer after the actual instruction. Use the first
-  // input that carried this exact user supplement, not a later automated reminder.
+  // input that carried each exact user supplement, not a later automated reminder.
   const answer = task.answer?.replace(/\r\n?/g, "\n") || "";
   const marker = "\n用户补充：";
-  const offset = answer.lastIndexOf(marker);
+  const offsets: number[] = [];
+  for (let pos = answer.indexOf(marker); pos >= 0; pos = answer.indexOf(marker, pos + marker.length)) {
+    offsets.push(pos);
+  }
+  const offset = offsets.at(-1) ?? -1;
   const seq = instruction && task.revision && !task.supplementPending && offset >= 0 &&
     answer.slice(offset + marker.length).trimStart().startsWith(instruction)
     ? rows.find(m => {
@@ -131,16 +137,55 @@ export function priorCoverage(task: Task, rows: readonly Readonly<Message>[]) {
         input.slice(offset + marker.length).trimStart().startsWith(instruction) &&
         (m.role === "user" || (m.role === "tool" && m.name === "task_complete"));
     })?.seq : undefined;
-  if (seq) for (const row of rows) {
-    const work = row.phaseWork;
-    if (row.role === "user" && work?.stage && work.coverage && work.phase.seq > boundary &&
-        work.phase.seq < seq && (work.phase.name === "browser_agent" || work.readOnly))
-      stages.set(work.stage, work.id);
+  const supplements: { seq: number; text: string }[] = [];
+  if (seq) {
+    for (let i = 0; i < offsets.length; i++) {
+      const start = offsets[i] + marker.length;
+      const text = i === offsets.length - 1 ? instruction : answer.slice(start, offsets[i + 1]).trim();
+      if (!text) continue;
+      const found = i === offsets.length - 1 ? seq : rows.find(m => {
+        const input = m.taskInput?.answer?.replace(/\r\n?/g, "\n");
+        return (m.seq || 0) > boundary && (m.seq || 0) <= seq && input && answer.startsWith(input) &&
+          input.slice(start).trimStart().startsWith(text) &&
+          (m.role === "user" || (m.role === "tool" && m.name === "task_complete"));
+      })?.seq;
+      if (found) supplements.push({ seq: found, text });
+    }
+    for (const row of rows) {
+      const work = row.phaseWork;
+      if (row.role === "user" && work?.stage && work.coverage && work.phase.seq > boundary &&
+          work.phase.seq < seq && (work.phase.name === "browser_agent" || work.readOnly)) {
+        stages.set(work.stage, work.id);
+        stageSeqs.set(work.stage, work.phase.seq);
+      }
+    }
   }
-  return { stages, instruction, seq };
+  return { stages, stageSeqs, supplements, instruction, seq };
 }
 
-type ScopeGap = { id: string; reason: string; items?: string[] };
+function matchSupplementQuote(sources: readonly string[], rawQuote: string): string | undefined {
+  const quote = rawQuote.trim();
+  if (!quote) return undefined;
+  const tryMatch = (candidate: string): string | undefined => {
+    const trimmed = candidate.trim();
+    if (trimmed.replace(/\s+/g, "").length < 2) return undefined;
+    for (const src of sources) {
+      if (src.includes(trimmed)) return trimmed;
+    }
+    const normCandidate = trimmed.replace(/\s+/g, " ");
+    for (const src of sources) {
+      if (src.replace(/\s+/g, " ").includes(normCandidate)) return normCandidate;
+    }
+    return undefined;
+  };
+  const direct = tryMatch(quote);
+  if (direct) return direct;
+  const unwrapped = quote.replace(/^(?:["'“「『《])([\s\S]+)(?:["'”」』》])$/, "$1");
+  if (unwrapped !== quote) return tryMatch(unwrapped);
+  return undefined;
+}
+
+type ScopeGap = { id: string; reason: string; items?: string[]; quotes?: string[]; resolvingRefs?: ReadonlySet<string> };
 export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[], instruction: string): Decision {
   let result: any;
   try { result = JSON.parse(raw.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/g, "")); }
@@ -155,16 +200,35 @@ export function parseDecision(raw: string, valid: Set<string>, scope: ScopeGap[]
   const interim = !result.passed && result.basis === "receipts" && !scope.length
     ? checkedExcerpt(result.interim, valid, result.missing) : undefined;
   const excluded: Exclusion[] = [];
+  const resolved: ScopeResolution[] = [];
   if (result.passed && scope.length) {
-    if (!Array.isArray(result.excluded) || result.excluded.length !== scope.length ||
-        !scope.every(gap => {
-          const item = result.excluded.find((e: any) => e?.id === gap.id);
-          if (typeof item?.quote !== "string" || item.quote.trim().length < 2 || !instruction.includes(item.quote)) return false;
-          excluded.push({ id: gap.id, quote: item.quote });
-          return true;
-        })) throw new ReviewDecisionError("invalid_scope");
+    const rawExcluded = result.excluded === undefined ? [] : result.excluded;
+    const rawResolved = result.resolved === undefined ? [] : result.resolved;
+    if (!Array.isArray(rawExcluded) || !Array.isArray(rawResolved)) throw new ReviewDecisionError("invalid_scope");
+    const byId = new Map(scope.map(gap => [gap.id, gap]));
+    const handled = new Set<string>();
+    for (const item of rawExcluded) {
+      const gap = typeof item?.id === "string" ? byId.get(item.id) : undefined;
+      if (!gap || handled.has(gap.id) || typeof item?.quote !== "string") throw new ReviewDecisionError("invalid_scope");
+      const matched = matchSupplementQuote(gap.quotes?.length ? gap.quotes : [instruction], item.quote);
+      if (!matched) throw new ReviewDecisionError("invalid_scope");
+      handled.add(gap.id);
+      excluded.push({ id: gap.id, quote: matched });
+    }
+    for (const item of rawResolved) {
+      const gap = typeof item?.id === "string" ? byId.get(item.id) : undefined;
+      if (!gap || handled.has(gap.id) || !Array.isArray(item?.refs) || !item.refs.length) throw new ReviewDecisionError("invalid_scope");
+      const allowed = gap.resolvingRefs;
+      if (!allowed || !item.refs.every((ref: unknown) => typeof ref === "string" && valid.has(ref) && allowed.has(ref)))
+        throw new ReviewDecisionError("invalid_scope");
+      handled.add(gap.id);
+      resolved.push({ id: gap.id, refs: [...new Set(item.refs as string[])].slice(0, 12) });
+    }
+    if (handled.size !== scope.length) throw new ReviewDecisionError("invalid_scope");
   }
-  return { ...(interim && { interim }), ...(excluded.length ? { excluded } : {}), passed: result.passed, basis: result.basis, refs: result.refs.slice(0, 24),
+  const mergedRefs = [...new Set([...result.refs, ...resolved.flatMap(r => r.refs)])].slice(0, 24);
+  return { ...(interim && { interim }), ...(excluded.length ? { excluded } : {}), ...(resolved.length ? { resolved } : {}),
+    passed: result.passed, basis: result.basis, refs: mergedRefs,
     ...(Array.isArray(result.approvedMemories) && { approvedMemories: result.approvedMemories }),
     missing: result.missing.slice(0, 12).map((s: string) => clip(s, 300)) };
 }
@@ -579,18 +643,20 @@ export class DeliveryReview {
     const phases: Record<string, unknown>[] = [];
     const gaps: string[] = [];
     const prior = priorCoverage(task, rows);
-    const scope: ScopeGap[] = [];
+    const scope: (ScopeGap & { source: string; phaseSeq: number; quotes: string[] })[] = [];
     const scopedSources = new Set<string>();
     const mainUpdate = rows.findLast(row => row.role === "tool" && row.name === "task_brief" && !row.error &&
       (row.seq || 0) > boundary && row.coverageRecorded)?.seq;
     const gapFor = (id: string, reason: string, inventory?: Coverage) => {
       const workId = id === "main" && prior.seq && mainUpdate && mainUpdate < prior.seq ? "main" : prior.stages.get(id);
+      const phaseSeq = id === "main" ? (mainUpdate || 0) : (prior.stageSeqs.get(id) ?? 0);
+      const quotes = prior.supplements.filter(s => s.seq > phaseSeq).map(s => s.text);
       const pending = inventory?.items.filter(x => x.status !== "verified").map(x => x.id);
       // Keep large uninspectable lists and all current/new work fail-closed.
-      if (!workId || (pending && pending.length > 64)) gaps.push(reason);
+      if (!workId || !quotes.length || (pending && pending.length > 64)) gaps.push(reason);
       else {
         scopedSources.add(id);
-        scope.push({ id: workId, reason, items: pending });
+        scope.push({ id: workId, reason, items: pending, source: id, phaseSeq, quotes });
       }
     };
     const mainInventory = brief.coverage?.cycle === coverageCycle(task.id, task) ? brief.coverage : undefined;
@@ -660,6 +726,14 @@ export class DeliveryReview {
     for (const [id, workId] of inventories) {
       const work = rows.find(m => m.phaseWork?.stage === id)?.phaseWork;
       gapFor(id, workId + " " + (work?.scope || "") + " 中断或缺少本轮核查清单，需核对原始回执");
+    }
+    const stageMeta = new Map<string, { seq: number; completed: boolean }>();
+    for (const entry of entries) {
+      if (!entry) continue;
+      stageMeta.set(entry.stage.id, {
+        seq: entry.phase.seq,
+        completed: entry.phase.status === "completed" && !entry.phase.checkpointed && entry.phase.verificationStatus !== "unverified",
+      });
     }
     if (scope.length) needsProof = true;
     if (gaps.length) return { passed: false, basis: "receipts" as const, refs: [], missing: gaps.slice(0, 8) };
@@ -761,8 +835,9 @@ export class DeliveryReview {
     const latest = new Map<string, Proof>();
     for (const p of selected) latest.set(p.ref.split("#")[0], p);
     const cutoff = prior.seq || 0;
-    const recentMain = cutoff ? selected.filter(p => p.ok && p.ref.startsWith("main#") &&
-      Number(p.ref.slice(5)) > cutoff).slice(-12) : [];
+    const recentMainCutoff = scope.length ? Math.min(cutoff, ...scope.map(g => g.phaseSeq)) : cutoff;
+    const recentMain = recentMainCutoff ? selected.filter(p => p.ok && p.ref.startsWith("main#") &&
+      Number(p.ref.slice(5)) > recentMainCutoff).slice(-12) : [];
     const helperReceipts = selected.filter(p => scratchUses.has(p));
     const covered = selected.filter(p => p.covers?.length).slice(-8);
     const files = delivery.files.slice(0, 24).map(({ reviewPath, report, ...file }) => file);
@@ -887,7 +962,18 @@ export class DeliveryReview {
         // The global reviewer already checks notes. The page reviewer works
         // directly from observations, not repeated specialist narratives.
         notes: pageGroup ? undefined : frameNotes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),
-        ...(scope.length ? { latestInstruction: prior.instruction, scopeReview: scope } : {}),
+        ...(scope.length ? (() => {
+          const scopeSupplements = [...new Set(scope.flatMap(g => g.quotes))];
+          return {
+            latestInstruction: prior.instruction,
+            ...(scopeSupplements.length > 1 ? { scopeSupplements } : {}),
+            scopeReview: scope.map(({ id, reason, items }) => ({ id, reason, ...(items?.length ? { items } : {}) })),
+            scopeRule: "通过时必须逐项交代 scopeReview（编号：" + scope.map(g => g.id).join("、") +
+              "）：用户补充明确撤销/收窄的放 excluded:[{id,quote}]（quote 须为 latestInstruction" +
+              (scopeSupplements.length > 1 ? " 或 scopeSupplements" : "") +
+              " 中的连续原文）；后续新增原始回执已实质补查验证的放 resolved:[{id,refs}]；未撤销也未补查完成的必须返回 passed:false。",
+          };
+        })() : {}),
         ...(!pageGroup && scratchUses.size ? { scratchForReview: helpers.map(f => ({
           file: f.helper, write: "main#" + f.seq, related: f.use!.ref,
         })), scratchRule: "核对临时文件的实际用途和命令结果。命令提及文件名不证明运行成功，不能代替对交付物的验证。" } : {}),
@@ -906,6 +992,20 @@ export class DeliveryReview {
       const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? failed!.decision.refs.filter(r => seen.has(r)) : [];
       const valid = new Set([...fresh, ...priorRefs]);
+      const resolvedScope: ScopeGap[] = scope.map(gap => {
+        const resolvingRefs = new Set<string>();
+        for (const p of samples) {
+          if (!p.ok || !valid.has(p.ref) || !isSource(p)) continue;
+          const [source, seqRaw] = p.ref.split("#");
+          if (source === "main") {
+            if (Number(seqRaw) > gap.phaseSeq) resolvingRefs.add(p.ref);
+          } else if (source !== gap.source && !scopedSources.has(source)) {
+            const meta = stageMeta.get(source);
+            if (meta && meta.completed && meta.seq > gap.phaseSeq) resolvingRefs.add(p.ref);
+          }
+        }
+        return { ...gap, resolvingRefs };
+      });
       // A previous success only covers the same review question and source
       // material. Refresh the real evidence and validate each ref on every run.
       const sectionKey = resumable ? digest([DELIVERY_REVIEW_RULES, this.early!.reviewers, goalKey, sourceCuts, index, jobs.length,
@@ -917,7 +1017,7 @@ export class DeliveryReview {
       const parsed: Decision = hit ? { passed: true, basis: "receipts", refs: hit.refs, missing: [] }
         : await requests.decide(JSON.stringify(input), index + 1,
           reply => {
-            const decision = parseDecision(reply, valid, scope, prior.instruction);
+            const decision = parseDecision(reply, valid, resolvedScope, prior.instruction);
             if (!decision.passed) {
               const tags = JSON.parse(reply.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/g, "")).repairs;
               if (Array.isArray(tags)) decision.repairs = tags.slice(0, 12).flatMap((tag: any) => {
@@ -938,11 +1038,12 @@ export class DeliveryReview {
       let decision = this.redact.value(parsed);
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
       // in a mixed stage and independent observations from the current task.
+      const mainCutoff = scopedSources.has("main") && mainUpdate ? mainUpdate : cutoff;
       const supported = samples.some(p => {
         if (!p.ok || !decision.refs.includes(p.ref) || (additions && !additions.has(p))) return false;
         if ((matches.size || split) && !isSource(p)) return false;
         const [source, seq] = p.ref.split("#");
-        return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > cutoff);
+        return !scopedSources.has(source) || !!p.covers?.length || (source === "main" && Number(seq) > mainCutoff);
       });
       if (decision.passed && needsProof && (!supported || ((split || scope.length) && decision.basis !== "receipts"))) {
         decision = { passed: false, basis: "receipts", refs: [], missing: ["请引用支持本次工作结论的成功执行回执。"] };
@@ -982,6 +1083,7 @@ export class DeliveryReview {
         refs: [...new Set([...(split ? results.flatMap(r => r.refs.slice(0, 1)) : []),
           ...results.flatMap(r => r.refs)])].slice(0, 24),
         ...(!missing.length && results[0].excluded && { excluded: results[0].excluded }),
+        ...(!missing.length && results[0].resolved && { resolved: results[0].resolved }),
         ...(missing.length && { repairs: results.flatMap(r => r.repairs || []).slice(0, 12) }),
       };
       if (decision.passed && delivery.memoryCandidates?.length && !delivery.waived.length &&

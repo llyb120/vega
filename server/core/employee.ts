@@ -12,7 +12,7 @@ import { Context } from "./context";
 import { beforeVerification } from "./nova-git";
 import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
-import { addReviewReminder, isNewWork, priorCoverage, type DeliveryReview, type Exclusion } from "./delivery-review";
+import { addReviewReminder, isNewWork, priorCoverage, type DeliveryReview, type Exclusion, type ScopeResolution } from "./delivery-review";
 import { codingAdviserScope, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { TASK_BRIEF_KIND, coverageCycle, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
@@ -25,7 +25,7 @@ import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
-import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, isRiskPartial, partialDigest, partialFence, partialFileDigest, type ReviewedPartial } from "./partial-delivery";
+import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
 import { promptRoute } from "./prompt-route";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { check } from "./auth";
@@ -342,6 +342,8 @@ export type Task = Obj & TaskChainFields & {
   codingPreviewAttempt?: string;
   acceptedInterim?: string;
   reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean };
+  unverifiedDraftVersion?: string;
+  acceptedUnverifiedDraft?: string;
   reviewReminder?: { start: number; digest: string };
   reviewFailures?: { scope: string; count: number; repeats?: number };
   waitStreak?: number;
@@ -3171,6 +3173,26 @@ export class Employee {
       }
       return;
     }
+    if (task.status === "waiting" && task.unverifiedDraftVersion && task.reviewHold && !task.reviewHold.repair &&
+        task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0)) {
+      const offer = await this.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND, task.id);
+      if (offer?.employeeId === this.employeeId && offer.taskId === task.id && offer.version === task.unverifiedDraftVersion) {
+        const profile = await this.profile();
+        const fence = await partialFence(this.store, this.employeeId, profile.ownerId, task,
+          effectiveWorkPrinciples(await getWorkPrinciples(this.store, profile.ownerId), profile.instruction), offer.refs);
+        if (fence === offer.fence) {
+          return {
+            text: offer.deliverable || offer.summary || offer.completion,
+            refs: offer.refs,
+            kind: "draft" as const,
+            unverifiedVersion: offer.version,
+            caveats: offer.caveats,
+            ...(offer.files.length ? { files: offer.files } : {}),
+            ...(offer.summary && offer.deliverable ? { summary: offer.summary } : {}),
+          };
+        }
+      }
+    }
     const savedDraft = task.unverifiedReport;
     const frozenDraft = !ended(task.status) && !task.supplementPending &&
       savedDraft?.session === task.workSession && savedDraft?.revision === (task.revision || 0) &&
@@ -3240,6 +3262,17 @@ export class Employee {
         void this.store.files.remove(dir, offer.ownerId).catch(() => {}); });
     }
     delete t.partialOfferVersion;
+  }
+
+  private async discardUnverifiedDraft(t: Task) {
+    if (!t.unverifiedDraftVersion) return;
+    const offer = await this.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND, t.id);
+    if (offer?.employeeId === this.employeeId && offer.taskId === t.id && offer.version === t.unverifiedDraftVersion) {
+      await this.store.remove(UNVERIFIED_DRAFT_KIND, t.id);
+      this.store.afterCommit(() => { for (const dir of offer.cleanupDirs)
+        void this.store.files.remove(dir, offer.ownerId).catch(() => {}); });
+    }
+    delete t.unverifiedDraftVersion;
   }
 
   // A blocked V2 coding proposal may produce information, not a completion
@@ -4741,7 +4774,7 @@ export class Employee {
     };
     let stagedComplete: StagedComplete | undefined;
     let proposedPartial: { fence: string; caveats: string[]; waived: { index: number; content: string }[]; fileDigests: string[] } | undefined;
-    let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
+    let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; resolved?: ScopeResolution[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
     let reviewedMemories: PendingMemory[] = [];
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
@@ -4854,6 +4887,64 @@ export class Employee {
                   // Count across recovery turns, resetting on new requirements, cycles and successful observations.
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
                     "repeatScope" in verdict ? verdict.repeatScope : latestSubstantiveToolSeq(sessionRows, true)]);
+                  let stagedDraft: {
+                    fence: string; reason: string; summary: string; completion: string; deliverable: string;
+                    caveats: string[]; files: FileRef[]; fileDigests: string[];
+                  } | undefined;
+                  const canStageUnverifiedDraft = Boolean(
+                    unavailable &&
+                    !current.pendingActionApproval &&
+                    !current.pendingGitDivergence &&
+                    !current.novaVerify &&
+                    !current.schedule?.repeat &&
+                    !current.silent &&
+                    !gitUnapproved.length &&
+                    !preGitAudit?.unapprovedHighRisk.length &&
+                    !Object.keys(current.blockedActions || {}).length &&
+                    !collectedPreview &&
+                    (deliverableRaw || summaryRaw || evidence),
+                  );
+                  if (canStageUnverifiedDraft) {
+                    const draftFence = await partialFence(this.store, this.employeeId, profileSnapshot!.ownerId, current,
+                      principlesText(profileSnapshot!.instruction), cited.refs);
+                    if (draftFence) {
+                      const [draftSummary, draftCompletion, draftDeliverable] = await Promise.all(
+                        [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
+                      );
+                      const draftFiles: FileRef[] = [];
+                      const draftFileDigests: string[] = [];
+                      if (files?.length) {
+                        const fileScope = {
+                          id: current.workSession || caller || current.id,
+                          cwd: current.cwd || profileSnapshot!.cwd || process.cwd(),
+                          employeeId: this.employeeId,
+                          taskId: current.id,
+                          ownerId: profileSnapshot!.ownerId,
+                          localAgent: current.execution?.localAgent,
+                        } as Session;
+                        for (const file of files) {
+                          const safeName = safeFileName(file.name);
+                          const token = id("del-");
+                          const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
+                          writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: profileSnapshot!.ownerId });
+                          draftFiles.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+                          draftFileDigests.push(partialFileDigest(file.data));
+                        }
+                      }
+                      const reason = clip(String(verdict.missing[0] || "交付复核未完成"), 160);
+                      const baseCaveats = proposedPartial?.caveats ?? caveatsCheck.caveats ?? [];
+                      stagedDraft = {
+                        fence: draftFence,
+                        reason,
+                        summary: draftSummary,
+                        completion: draftCompletion,
+                        deliverable: draftDeliverable,
+                        caveats: [...new Set([`本版本未经独立复核（${reason}），由用户确认按草稿直接交付。`, ...baseCaveats])],
+                        files: draftFiles,
+                        fileDigests: draftFileDigests,
+                      };
+                    }
+                  }
                   const paused = await this.update(async s => {
                     const t = this.authorize(s, caller, a)!;
                     execOpts.deliveryReview!.assertActive();
@@ -4899,15 +4990,40 @@ export class Employee {
                       if (!holding) return false;
                     }
                     this.clearRecovery(t);
+                    await this.discardUnverifiedDraft(t);
+                    if (stagedDraft && s.ownerId && !t.pendingActionApproval && !t.pendingGitDivergence &&
+                        (!t.blockedActions || !Object.keys(t.blockedActions).length) &&
+                        await partialFence(this.store, this.employeeId, s.ownerId, t,
+                          effectiveWorkPrinciples(await getWorkPrinciples(this.store, s.ownerId), s.instruction), cited.refs) === stagedDraft.fence) {
+                      const offer: UnverifiedDraftOffer = {
+                        version: id("draft-"),
+                        fence: stagedDraft.fence,
+                        ownerId: s.ownerId,
+                        employeeId: this.employeeId,
+                        taskId: t.id,
+                        reason: stagedDraft.reason,
+                        refs: cited.refs,
+                        summary: stagedDraft.summary,
+                        completion: stagedDraft.completion,
+                        deliverable: stagedDraft.deliverable,
+                        caveats: stagedDraft.caveats,
+                        files: stagedDraft.files,
+                        fileDigests: stagedDraft.fileDigests,
+                        cleanupDirs: writtenDeliverables.map(file => file.dir),
+                      };
+                      await this.store.save(UNVERIFIED_DRAFT_KIND, t.id, offer);
+                      t.unverifiedDraftVersion = offer.version;
+                      stagedCommitted = true;
+                    }
                     t.status = "waiting";
                     const reply = unavailable ? "重试复核" : "继续补证";
-                    t.waiting = unavailable ? verdict.missing[0] + "，尚未交付。" + (cited.refs.length ? "可在任务详情查看报告草稿。" : "") +
+                    t.waiting = unavailable ? verdict.missing[0] + "，尚未交付。" + (cited.refs.length || stagedDraft ? "可在任务详情查看报告草稿。" : "") +
                       "已暂停自动重试。回复“" + reply + "”可继续，或补充新要求。" :
                       reviewWaiting(verdict.missing, !!cited.refs.length, "cached" in verdict && !!verdict.cached);
                     t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs,
                       ...(!unavailable && { repair: true }) };
                     t.waitingAssist = { title: unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
-                      reviewDraft: !!cited.refs.length, quickActions: [{ label: reply, reply, tone: "primary" }] };
+                      reviewDraft: !!(cited.refs.length || stagedDraft), quickActions: [{ label: reply, reply, tone: "primary" }] };
                     delete t.waitStreak;
                     delete t.waitYieldToNextCycle;
                     t.nextCheckAt = 0;
@@ -4922,7 +5038,7 @@ export class Employee {
                       "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 }
-                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, receiptScopeCurrent };
+                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, receiptScopeCurrent };
                 reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
               }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
@@ -5852,6 +5968,7 @@ export class Employee {
                       effectiveWorkPrinciples(await getWorkPrinciples(this.store,s.ownerId),s.instruction), cited.refs) === proposedPartial.fence,
                     PARTIAL_OFFER_STALE);
                   await this.discardPartialOffer(t);
+                  await this.discardUnverifiedDraft(t);
                   const { summary: frozenSummary, completion, deliverable, deliverableFiles } = stagedComplete;
                   const offer: ReviewedPartial = {
                     version: id("partial-"), fence: proposedPartial.fence, ownerId: s.ownerId!, employeeId: this.employeeId, taskId: t.id,
@@ -5955,6 +6072,7 @@ export class Employee {
                   : "full";
               delete t.interimDelivery;
               delete t.unverifiedReport;
+              await this.discardUnverifiedDraft(t);
               t.deliveryQuality = deliveryQuality;
               delete t.reviewHold;
               delete t.reviewFailures;
@@ -6166,7 +6284,7 @@ export class Employee {
               return {
                 ok: true,
                 deliveryQuality,
-                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs, ...(checkedDelivery.excluded && { excluded: checkedDelivery.excluded }) } } : {}),
+                ...(checkedDelivery ? { review: { basis: checkedDelivery.basis, refs: checkedDelivery.refs, ...(checkedDelivery.excluded && { excluded: checkedDelivery.excluded }), ...(checkedDelivery.resolved && { resolved: checkedDelivery.resolved }) } } : {}),
                 ...(caveats?.length ? { caveats } : {}),
                 ...(previewRef ? { previewUrl: previewRef.url } : {}),
                 next: deliveryQuality === "partial"
@@ -7084,6 +7202,7 @@ export class Employee {
             if (ended(t.status) && t.status !== "stopped") return { ok: true, status: t.status };
             const now = Date.now();
             await this.discardPartialOffer(t);
+            await this.discardUnverifiedDraft(t);
             const resStop = this.stopTask(t, now);
             stoppedIds.push(t.id);
             if (resStop.wasActive || preWasActive) {
@@ -7273,6 +7392,7 @@ export class Employee {
             delete t.waitingAssist; delete t.waitStreak; delete t.waitYieldToNextCycle; delete t.deliverableNeeded;
             t.approval = ""; t.waiting = "";
             delete t.unverifiedReport;
+            await this.discardUnverifiedDraft(t);
             clearActionApprovalState(t); this.clearRecovery(t); this.clearBackgroundWait(t);
             await this.store.remove(PARTIAL_OFFER_KIND, t.id);
             if (t.workSession) {
@@ -7321,6 +7441,7 @@ export class Employee {
             t.deliverable = ""; t.deliverableRefs = []; delete t.deliverableFiles; delete t.preview;
             t.deliveryQuality = "partial"; t.hadApprovedPartial = true; t.completedRevision = t.revision || 0;
             t.acceptedInterim = d.version; delete t.interimDelivery; delete t.reviewHold; delete t.reviewFailures;
+            await this.discardUnverifiedDraft(t);
             t.waiting = ""; delete t.waitingAssist; this.clearRecovery(t);
             if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
             this.store.afterCommit(() => { for (const sid of sessions) this.runtime.cancel(sid);
@@ -7329,6 +7450,91 @@ export class Employee {
             await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
               text: notice.text, delivery: true, deliveryQuality: "partial", taskNoticeId: taskNoticeId(this.employeeId, t, "delivery"),
               tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: "done" }] }, false);
+            return { ok: true, status: "done", deliveryQuality: "partial" };
+          }
+          if (a.action === "accept_unverified_draft") {
+            const actor = audit?.actorId;
+            assert(!owner.token && audit?.source === "ui_control" && !!actor &&
+              (actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
+              "只有任务发起人或负责人的归属用户可以确认按草稿直接交付");
+            if (t.group) {
+              const group = audit.groupId === t.group.groupId &&
+                await this.store.object<import("./groups").Group>("group", t.group.groupId);
+              assert(group && group.users.includes(actor) && group.employees.some(e => e.id === this.employeeId && e.ownerId === s.ownerId),
+                "请在原群聊确认此版本；群聊成员或负责人员已变化");
+            }
+            assert(typeof a.text === "string" && !!a.text, "缺少未复核草稿版本");
+            if (t.status === "done" && t.acceptedUnverifiedDraft === a.text)
+              return { ok: true, status: "done", deliveryQuality: "partial", duplicate: true };
+            assert(t.status === "waiting" && t.unverifiedDraftVersion === a.text &&
+              !!t.reviewHold && !t.reviewHold.repair &&
+              t.reviewHold.session === t.workSession && t.reviewHold.revision === (t.revision || 0) &&
+              !t.pendingActionApproval && !t.pendingGitDivergence && !t.novaVerify && !t.schedule?.repeat &&
+              (!t.blockedActions || !Object.keys(t.blockedActions).length),
+              UNVERIFIED_DRAFT_STALE);
+            const offer = await this.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND, t.id);
+            assert(offer?.version === a.text && offer.taskId === t.id && offer.employeeId === this.employeeId &&
+              offer.ownerId === s.ownerId &&
+              await partialFence(this.store, this.employeeId, s.ownerId, t,
+                effectiveWorkPrinciples(await getWorkPrinciples(this.store, s.ownerId), s.instruction), offer.refs) === offer.fence,
+              UNVERIFIED_DRAFT_STALE);
+            assert(offer.files.length === offer.fileDigests.length, UNVERIFIED_DRAFT_STALE);
+            for (const [i, file] of offer.files.entries()) {
+              const bytes = file.path && await this.store.files.read(file.path, offer.ownerId).catch(() => undefined);
+              assert(bytes && partialFileDigest(bytes) === offer.fileDigests[i], UNVERIFIED_DRAFT_STALE);
+            }
+            const sessions = [...new Set([t.workSession, t.computerSession, this.busy.get(t.id)?.session].filter((id): id is string => !!id))];
+            t.status = "done"; t.finishedAt = now; t.nextCheckAt = 0;
+            t.summary = offer.summary;
+            t.deliverable = offer.deliverable;
+            t.deliverableRefs = offer.refs;
+            t.caveats = offer.caveats;
+            const caveats = "[注意事项 / 未验证项]\n" + offer.caveats.map((line, i) => (i + 1) + ". " + line).join("\n");
+            t.completion = [offer.completion, caveats].filter(Boolean).join("\n");
+            t.result = t.deliverable || t.completion;
+            if (offer.files.length) t.deliverableFiles = offer.files; else delete t.deliverableFiles;
+            delete t.preview;
+            t.deliveryQuality = "partial"; t.hadApprovedPartial = true; t.completedRevision = t.revision || 0;
+            t.acceptedUnverifiedDraft = offer.version; delete t.unverifiedDraftVersion;
+            await this.discardPartialOffer(t);
+            delete t.partialDelivery; delete t.partialReportRefs;
+            delete t.approvedPartial; delete t.interimDelivery; delete t.reviewHold; delete t.reviewFailures;
+            delete t.waitingAssist; delete t.waitStreak; delete t.waitYieldToNextCycle; delete t.deliverableNeeded;
+            t.approval = ""; t.waiting = "";
+            delete t.unverifiedReport;
+            clearActionApprovalState(t); this.clearRecovery(t); this.clearBackgroundWait(t);
+            await this.store.remove(UNVERIFIED_DRAFT_KIND, t.id);
+            if (t.workSession) {
+              await this.store.remove(REVIEW_MEMORY_KIND, t.workSession);
+              const settled = await this.store.append(t.workSession, { role: "assistant", text: deliveryConclusion(t) });
+              t.deliveredThroughSeq = settled.seq;
+            }
+            if (t.scheduleTemplateId) {
+              t.delivered = true;
+              this.syncTemplateFromChild(s, t, now);
+            }
+            this.note(s, t, "answer", owner.name || "用户", "用户确认按未复核草稿直接交付");
+            this.store.afterCommit(() => {
+              sessions.forEach(sid => this.runtime.cancel(sid));
+              this.releaseWorkspace(t.id, false, undefined, true);
+              this.runtime.taskFinished?.(t.id);
+              if (sessions.length) void this.runtime.cleanupTaskBackground?.(sessions);
+            });
+            if (!t.silent) {
+              const notice = deliveryNotice(t);
+              await this.toChat(t.group ? undefined : s.chatSession, t.group, {
+                role: "assistant",
+                text: notice.text,
+                delivery: true,
+                deliveryQuality: "partial",
+                conclusion: "success",
+                taskNoticeId: taskNoticeId(this.employeeId, t, "delivery"),
+                ...(notice.inlineReport && { inlineReport: notice.inlineReport }),
+                ...(t.deliverable && { hasDeliverable: true }),
+                ...(offer.files.length && { files: offer.files }),
+                tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: "done" }],
+              }, false);
+            }
             return { ok: true, status: "done", deliveryQuality: "partial" };
           }
           if (t.status === "sealed")
@@ -7356,6 +7562,7 @@ export class Employee {
             const text = rawText.replace(/\r\n?/g, "\n").trim();
             delete target.reviewHold;
             delete target.reviewFailures;
+            await this.discardUnverifiedDraft(target);
             const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
             const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
             if (!duplicate) {
@@ -7601,6 +7808,8 @@ export class Employee {
                 });
                 stoppedIds.push(t.id);
                 if (activeChild) {
+                  await this.discardPartialOffer(activeChild);
+                  await this.discardUnverifiedDraft(activeChild);
                   const childStopped = this.stopTaskInState(s, activeChild, now);
                   stoppedIds.push(activeChild.id);
                   this.syncTemplateFromChild(s, activeChild, now);
@@ -7630,6 +7839,8 @@ export class Employee {
               }
               if (ended(t.status) && t.status !== "stopped") return { ok: true, status: t.status };
               const beforeStopSnap = t.schedule && !t.scheduleTemplateId ? scheduleAuditSnapshot(t) : undefined;
+              await this.discardPartialOffer(t);
+              await this.discardUnverifiedDraft(t);
               const resStop = this.stopTaskInState(s, t, now);
               if (closeReview) {
                 t.waiting = "";
@@ -7688,6 +7899,7 @@ export class Employee {
                 delete t.reviewHold;
                 delete t.reviewFailures;
                 delete t.waitingAssist;
+                await this.discardUnverifiedDraft(t);
                 if (commandText !== (hold.repair ? "继续补证" : "重试复核") || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
                   return await applySupplementToTask(t, answerText);
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
@@ -8041,6 +8253,7 @@ export class Employee {
               const contextCuts = await retireTaskHistory(this.store, this.employeeId, removedTasks, s.chatSession, s.tasks);
               for (const rem of removedTasks) {
                 await this.discardPartialOffer(rem);
+                await this.discardUnverifiedDraft(rem);
                 await removeTaskPreviews(this.store, this.employeeId, rem.id);
                 await this.store.files.remove(this.store.files.task(this.employeeId, rem.id), ownerId);
               }
@@ -8615,7 +8828,10 @@ export class Employee {
       s.tasks = s.tasks.filter((v) => !removedSet.has(v.id));
       cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
       s.runs = s.runs.filter((r) => !removedSet.has(r.taskId));
-      for (const rem of toRemove) await this.discardPartialOffer(rem);
+      for (const rem of toRemove) {
+        await this.discardPartialOffer(rem);
+        await this.discardUnverifiedDraft(rem);
+      }
       const contextCuts = await retireTaskHistory(this.store, this.employeeId, toRemove, s.chatSession, s.tasks);
       for (const v of toRemove) {
         await removeTaskPreviews(this.store, this.employeeId, v.id);

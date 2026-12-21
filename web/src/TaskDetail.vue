@@ -53,9 +53,19 @@ const effectiveCanOpenAllTabs = computed(() =>
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
 const showPartial = computed(() => props.task.partialReport?.kind === "draft" || (props.task.status === "approval" && !!props.task.partialDelivery) ||
   (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
-  (props.task.status === "waiting" && (props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
+  (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
     props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
-const draft = ref(null), draftLoading = ref(false), draftError = ref("");
+const draft = ref(null), draftLoading = ref(false), draftError = ref(""), confirmUnverifiedDraft = ref(false);
+const canDeliverUnverifiedDraft = computed(() => Boolean(
+  props.task.status === "waiting" &&
+  props.task.unverifiedDraftVersion &&
+  !props.readonly &&
+  props.act &&
+  props.task.canControl !== false,
+));
+const unverifiedDraftReady = computed(() =>
+  canDeliverUnverifiedDraft.value && draft.value?.unverifiedVersion === props.task.unverifiedDraftVersion,
+);
 let draftRequest = 0;
 async function loadPartialReport() {
   const request = ++draftRequest;
@@ -79,7 +89,10 @@ async function loadPartialReport() {
   }
 }
 watch([showPartial, canHandleAttention, () => props.employeeId, () => props.groupId, () => props.task.id,
-  () => props.task.waiting, () => props.task.approval, () => props.task.partialOfferVersion, () => props.task.partialReport?.text], loadPartialReport, { immediate: true });
+  () => props.task.waiting, () => props.task.approval, () => props.task.partialOfferVersion, () => props.task.unverifiedDraftVersion, () => props.task.partialReport?.text], loadPartialReport, { immediate: true });
+watch([() => props.task.id, () => props.task.status, () => props.task.unverifiedDraftVersion], () => {
+  confirmUnverifiedDraft.value = false;
+});
 const matchesArtifactTarget = (target) => !!target && (!target.taskId || target.taskId === props.task?.id);
 const resolveInitialView = () => {
   if (matchesArtifactTarget(props.artifactTarget)) return "artifacts";
@@ -904,7 +917,27 @@ async function runScheduleAction(action) {
       @open-browser="openTaskBrowser"
       @open-settings="emit('open-settings', $event)"
       @credential-submitted="emit('credential-submitted', $event)"
-    ><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" /></TaskAssistCard>
+    >
+      <template #default><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" /></template>
+      <template #quick-actions>
+        <button
+          v-if="canDeliverUnverifiedDraft"
+          type="button"
+          :disabled="busy || !unverifiedDraftReady"
+          :title="unverifiedDraftReady ? '跳过本次独立复核，按上方未验收草稿直接交付' : '正在核对当前草稿版本…'"
+          @click="confirmUnverifiedDraft = !confirmUnverifiedDraft"
+        >直接交付草稿（未复核）</button>
+      </template>
+      <template #after-quick-actions>
+        <div v-if="confirmUnverifiedDraft && unverifiedDraftReady" class="unverified-draft-confirm" role="alert">
+          <p>本版本未经独立复核，直接交付后将标为「部分交付」并附未复核说明，且不会写入长期记忆。请先确认上方草稿内容无误。</p>
+          <div class="actions">
+            <button type="button" class="danger sm" :disabled="busy" @click="run('accept_unverified_draft', task.unverifiedDraftVersion)">确认直接交付</button>
+            <button type="button" class="sm" :disabled="busy" @click="confirmUnverifiedDraft = false">取消</button>
+          </div>
+        </div>
+      </template>
+    </TaskAssistCard>
 
     <section v-if="task.result || artifacts.count || (task.status === 'done' && (canExport || delivery.lead))" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">
       <div class="result-head">
@@ -1242,5 +1275,7 @@ async function runScheduleAction(action) {
 .audit-note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 .schedule-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--border); }
 .schedule-err { margin: 0; color: var(--danger); font-size: 12px; }
+.unverified-draft-confirm { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-md); background: color-mix(in srgb, var(--surface) 86%, transparent); }
+.unverified-draft-confirm p { margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.5; }
 .silent-run-note { padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--r-md); background: var(--surface-2); }
 </style>

@@ -62,7 +62,7 @@ const reviewOutcomes = {
 const reviewFailure = {
   length: "输出额度耗尽", silent_thinking: "只有推理输出", empty: "无正文", invalid: "格式或引用无效",
   invalid_json: "无法读取 JSON 判定", invalid_shape: "判定字段缺失或矛盾",
-  invalid_refs: "引用未提供或无效的回执", invalid_scope: "缺少范围变更的核对原文",
+  invalid_refs: "引用未提供或无效的回执", invalid_scope: "缺少范围变更原文或补查回执",
   truncated: "响应流中断", repetitive: "重复输出", byte_limit: "响应超限", thinking_limit: "推理超限",
   context: "上下文不足", http: "上游请求错误", upstream: "上游异常",
 };

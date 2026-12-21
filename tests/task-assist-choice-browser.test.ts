@@ -63,6 +63,24 @@ test("task details and work panel post readable choices with stable keys on narr
           for(const text of ["未验收草稿","原本的报告正文仍可读","上一次已复核的阶段结论","第一份已复核","未返回可读取的 JSON 判定"])
             check(visible.includes(text),"missing failure context "+text);
           check(!getButton("接受这版并停止补证"),"informational excerpt allows completion");
+          check(!getButton("直接交付草稿（未复核）"),"direct draft button visible without offer version");
+          const unverifiedCalls=[];
+          const unverifiedTask={id:"unavailable-draft",text:"核实两个样本",status:"waiting",createdAt:100,
+            unverifiedDraftVersion:"draft-unverified-1",
+            waiting:"复核模型未提供可核对的范围变更原文或补查回执，尚未交付。",
+            waitingAssist:{title:"交付复核已暂停",reviewDraft:true,quickActions:[{label:"重试复核",reply:"重试复核",tone:"primary"}]},
+            partialReport:{kind:"draft",unverifiedVersion:"draft-unverified-1",refs:[124],text:"原本的报告正文仍可读",caveats:["本版本未经独立复核，由用户确认按草稿直接交付。"]}};
+          await mount(TaskDetail,{task:unverifiedTask,act:(action,text)=>{unverifiedCalls.push([action,text]);return true;}});
+          check(!!getButton("直接交付草稿（未复核）"),"missing direct draft button");
+          await tap("直接交付草稿（未复核）");
+          check(unverifiedCalls.length===0,"direct draft delivered without confirmation");
+          check(document.querySelector("#app").textContent.includes("不会写入长期记忆"),"missing confirmation warning");
+          await tap("确认直接交付");
+          check(JSON.stringify(unverifiedCalls)===JSON.stringify([["accept_unverified_draft","draft-unverified-1"]]),"wrong direct draft payload");
+          await mount(TaskDetail,{task:{...unverifiedTask,canControl:false},act:()=>{throw Error("unauthorized direct draft");}});
+          check(!getButton("直接交付草稿（未复核）"),"direct draft visible to unauthorized observer");
+          await mount(TaskDetail,{task:{...unverifiedTask,partialReport:{kind:"draft",refs:[124],text:"草稿已过期"}},act:()=>true});
+          check(getButton("直接交付草稿（未复核）")?.disabled===true,"stale draft button not disabled");
           check(!errors.length,"vue errors");out.textContent="PASS";
         })().catch(e=>out.textContent="FAIL: "+e);
       `;}

@@ -7,10 +7,10 @@ import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Engine } from "../server/core/engine";
-import { Store } from "../server/core/store";
+import { REVIEW_MEMORY_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { DeliveryReview } from "../server/core/delivery-review";
-import { PARTIAL_OFFER_KIND, type ReviewedPartial } from "../server/core/partial-delivery";
+import { PARTIAL_OFFER_KIND, UNVERIFIED_DRAFT_KIND, type ReviewedPartial, type UnverifiedDraftOffer } from "../server/core/partial-delivery";
 import { Redactor } from "../server/core/util";
 
 const retained = "第一份样本中有 7 个可用项目。";
@@ -156,4 +156,92 @@ test("unverified old cards on a frozen new scheduler cannot deliver; frozen lega
       assert.ok((await f.task()).approvedPartial);
     }
   }
+});
+
+test("review pause stages a fenced unverified draft that an authorized UI user can deliver once with unverified caveat and no memory promotion", async t => {
+  const f = await fixture(false); t.after(f.cleanup);
+  const bad = f.reviewer(() => "not JSON / raw secret not shown");
+  await f.emp.execute(f.id, { action: "memory_propose", claim: "未复核草稿不得自动沉淀记忆", memoryKind: "environment", evidence: retained },
+    undefined, undefined, [], undefined, { deliveryReview: bad });
+  assert.ok(await f.store.object(REVIEW_MEMORY_KIND, f.session.id));
+  const paused = await f.submit(bad, [{ name: "draft.txt", data: Buffer.from(retained) }]);
+  assert.equal(paused.value.code, "delivery_review_unavailable");
+  const held = await f.task();
+  const version = held.unverifiedDraftVersion;
+  assert.equal(held.status, "waiting");
+  assert(version && version.startsWith("draft-"));
+  const saved = (await f.store.object<UnverifiedDraftOffer>(UNVERIFIED_DRAFT_KIND, f.id))!;
+  assert.equal(saved.version, version);
+  const detail = await f.emp.taskDetail(f.id);
+  assert.equal(detail?.partialReport.kind, "draft");
+  assert.equal(detail?.partialReport.unverifiedVersion, version);
+  assert.match(detail?.partialReport.text, /7 个/);
+  assert.equal(detail?.partialReport.files?.[0]?.name, "draft.txt");
+  assert(detail?.partialReport.caveats?.some((c: string) => /未经独立复核/.test(c)));
+
+  f.emp.busy.delete(f.id);
+  // Unauthorized, non-UI, wrong version, or plain text reply must never deliver the unverified draft.
+  await assert.rejects(f.control({ action: "accept_unverified_draft", text: version + "bad" }), /过期/);
+  await assert.rejects(f.control({ action: "accept_unverified_draft", text: version }, { ...actor, actorId: "other-user" }), /发起人/);
+  await assert.rejects(f.control({ action: "accept_unverified_draft", text: version }, { source: "model_chat", actorId: "owner" } as any), /发起人/);
+  const delivered = await f.control({ action: "accept_unverified_draft", text: version });
+  assert.equal(delivered.status, "done");
+  assert.equal(delivered.deliveryQuality, "partial");
+  // Idempotent duplicate click returns duplicate without re-running anything.
+  assert.equal((await f.control({ action: "accept_unverified_draft", text: version })).duplicate, true);
+  assert.equal(f.asks.length, 1);
+
+  const done = await f.task();
+  assert.equal(done.status, "done");
+  assert.equal(done.deliveryQuality, "partial");
+  assert.equal(done.unverifiedDraftVersion, undefined);
+  assert.equal(done.acceptedUnverifiedDraft, version);
+  assert.match(done.deliverable, /7 个/);
+  assert.equal(done.deliverableFiles?.[0]?.name, "draft.txt");
+  assert(done.caveats?.some((c: string) => /未经独立复核/.test(c)));
+  assert.equal(await f.store.object(UNVERIFIED_DRAFT_KIND, f.id), undefined);
+  assert.equal(await f.store.object(REVIEW_MEMORY_KIND, f.session.id), undefined);
+  assert.equal((await f.emp.state()).memories.length, 0);
+  const chatDeliveries = (await f.store.messages(f.chat.id)).filter(m => m.deliveryQuality === "partial");
+  assert.equal(chatDeliveries.length, 1);
+  assert.equal(chatDeliveries[0].files?.[0]?.name, "draft.txt");
+});
+
+for (const change of ["proof", "execution", "body", "group-route"] as const) {
+  test("reject stale or misrouted unverified draft: " + change, async t => {
+    const f = await fixture(false); t.after(f.cleanup);
+    await f.submit(f.reviewer(() => "not json"));
+    const version = (await f.task()).unverifiedDraftVersion!;
+    assert(version);
+    f.emp.busy.delete(f.id);
+    if (change === "proof") await f.store.append(f.session.id, { role: "tool", name: "read", text: "新观测覆盖旧事实" });
+    if (change === "body") await f.store.clearSessionHistory(f.session.id);
+    if (change === "execution") await f.emp.update(s => { f.emp.task(s, f.id).execution = { localAgent: true, clientId: "other" } as any; });
+    if (change === "group-route") await f.emp.update(s => { f.emp.task(s, f.id).group = { groupId: "other", requester: { kind: "user", id: "owner", name: "Owner" }, byOwner: true, hop: 0, name: "other" }; });
+    await assert.rejects(f.control({ action: "accept_unverified_draft", text: version }), /过期|原群聊/);
+    if (change !== "group-route") {
+      assert.equal((await f.emp.taskDetail(f.id))?.partialReport?.unverifiedVersion, undefined);
+    }
+    assert.equal((await f.task()).status, "waiting");
+  });
+}
+
+test("retrying or supplementing a held review cleans up the unverified draft offer, and blocked tasks never stage one", async t => {
+  const f = await fixture(false); t.after(f.cleanup);
+  await f.submit(f.reviewer(() => "not json"));
+  const version = (await f.task()).unverifiedDraftVersion!;
+  assert(version);
+  f.emp.busy.delete(f.id);
+  await f.control({ action: "answer", text: "重试复核" });
+  assert.equal((await f.task()).unverifiedDraftVersion, undefined);
+  assert.equal(await f.store.object(UNVERIFIED_DRAFT_KIND, f.id), undefined);
+  await assert.rejects(f.control({ action: "accept_unverified_draft", text: version }), /过期/);
+
+  // Blocked high-risk actions must not stage an unverified draft offer.
+  const f2 = await fixture(false); t.after(f2.cleanup);
+  await f2.emp.update(s => { (f2.emp.task(s, f2.id) as any).blockedActions = { push: { at: Date.now() } }; });
+  await f2.submit(f2.reviewer(() => "not json"));
+  assert.equal((await f2.task()).status, "waiting");
+  assert.equal((await f2.task()).unverifiedDraftVersion, undefined);
+  assert.equal(await f2.store.object(UNVERIFIED_DRAFT_KIND, f2.id), undefined);
 });

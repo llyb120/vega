@@ -429,7 +429,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
             </span>
             <button type="button" class="task-title" :title="group.task.text" @click="selectTask(group.task.id)">{{ brief(taskDisplayTitle(group.task)) }}</button>
             <p class="attention-text" :title="group.task.status === 'approval' ? group.task.approval : group.task.waiting"><strong>{{ group.task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(group.task.status === 'approval' ? group.task.approval : group.task.waiting, 96) }}</p>
-            <button type="button" class="link detail" @click="selectTask(group.task.id)">{{ group.task.partialDelivery || group.task.waitingAssist?.options?.some((opt) => opt.partialDelivery) ? '查看详情并决定部分交付' : '查看详情' }}</button>
+            <button type="button" class="link detail" @click="selectTask(group.task.id)">{{ group.task.partialDelivery || group.task.waitingAssist?.options?.some((opt) => opt.partialDelivery) ? '查看详情并决定部分交付' : group.task.unverifiedDraftVersion ? '查看草稿并处理' : '查看详情' }}</button>
             <div v-if="group.task.status === 'waiting' && group.task.waitingAssist?.images?.length" class="assist-thumb-row">
               <button type="button" class="assist-thumb-btn" title="查看详情大图" @click="selectTask(group.task.id)">
                 <img :src="group.task.waitingAssist.images[0].url" :alt="group.task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" decoding="async" />
