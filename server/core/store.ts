@@ -160,6 +160,12 @@ export type MessageDiagnostics = {
   finishReason?: string;
 };
 export type Part = { type: string; [key: string]: any };
+/** Host-rendered optional context inside a task input, never granting access. */
+export type TaskInputProjection = {
+  start: number; end: number; taskIds?: string[];
+  quote?: { session: string; seq: number; generation: string };
+};
+
 export type Message = {
   /** ACP repair metadata; absent for previously cached receipts. Indices are 1-based. */
   acpRejected?: number[] | "all";
@@ -188,8 +194,9 @@ export type Message = {
   senderClientId?: string;
   privateResultRef?: string;
   skillReplayHash?: string;
+  retiredContextReceipt?: true; // Durable raw receipt, excluded from model replay after retirement.
   historicalRead?: true; // Host-set: reading archived messages is not fresh work.
-  taskInput?: { frameReferenceV1?: true; artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
+  taskInput?: { projections?: TaskInputProjection[]; frameReferenceV1?: true; artifactVersions?: Record<string, string>; answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
   tasks?: { id: string; title: string; status: string }[];
@@ -213,7 +220,7 @@ export type Message = {
   /** Set exclusively by the group host. Text in model replies and task receipts has no dispatch authority. */
   groupEvent?: "reply" | "receipt" | "delegation";
   delegation?: { targetId: string; requestSeq: number };
-  group?: { dispatch?: import("./group-dispatch").GroupDispatch; groupId: string; name: string; seq: number; from: { kind: "user" | "employee"; id: string; name: string }; byOwner: boolean; topicTaskId?: string; bulletinHash?: string };
+  group?: { dispatch?: import("./group-dispatch").GroupDispatch; groupId: string; name: string; seq: number; from: { kind: "user" | "employee"; id: string; name: string }; byOwner: boolean; topicTaskId?: string; bulletinHash?: string; sourceSeqs?: number[]; sourceGeneration?: string };
   /** A group notice from the system (member joined/left, relay limit reached). */
   notice?: boolean;
   /** Legacy divider: the model context of this session starts after it (context.ts sinceNewSession). */

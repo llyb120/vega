@@ -1,3 +1,4 @@
+import { inheritedNoteIdentity, modelHistoryRows } from "./retired-task-history";
 import {
   buildCodeCheckpointLedger,
   evaluatePhaseVerification,
@@ -43,7 +44,7 @@ export type TaskBriefNote = {
   title?: string;
   content: string;
   source?: string;
-  inheritedFromTask?: string;
+  inheritedFromTask?: string; // Host-stamped when copying working notes to a follow-up.
   updatedAt: number;
 };
 
@@ -103,7 +104,7 @@ export function phaseRootId(session: Pick<Session, "id" | "phaseParent">): strin
 
 async function readRows(store: Store, sessionId: string): Promise<readonly Readonly<Message>[]> {
   if (typeof store.sharedMessages === "function") {
-    return (await store.sharedMessages(sessionId)).rows;
+    return (await modelHistoryRows(store, sessionId)).rows;
   }
   return await store.messages(sessionId);
 }
@@ -256,7 +257,20 @@ export async function upsertTaskBriefNote(
     const current = await loadTaskBrief(store, parentSession);
     if (input.taskId && !current.taskId) current.taskId = input.taskId;
     const idx = current.notes.findIndex((n) => n.key === key);
-    if (idx >= 0) current.notes[idx] = note;
+    if (idx >= 0) {
+      const prior = current.notes[idx];
+      note.inheritedFromTask = prior.inheritedFromTask;
+      if (!note.inheritedFromTask) {
+        // Legacy checkpoints copied notes verbatim without a source stamp.
+        const context = await store.object<{ history?: { task: string; session: string }[] }>("context-state", parentSession);
+        for (const frame of context?.history || []) {
+          const source = await store.object<TaskBrief>(TASK_BRIEF_KIND, frame.session);
+          const match = source?.notes.find(n => inheritedNoteIdentity(n) === inheritedNoteIdentity(prior));
+          if (match) { note.inheritedFromTask = match.inheritedFromTask || frame.task; break; }
+        }
+      }
+      current.notes[idx] = note;
+    }
     else current.notes.push(note);
     if (current.notes.length > MAX_BRIEF_NOTES) {
       current.notes.sort((a, b) => a.updatedAt - b.updatedAt);

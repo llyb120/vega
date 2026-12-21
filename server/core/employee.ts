@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
 import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
+import { modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
 import { promptRoute } from "./prompt-route";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
@@ -1789,6 +1790,7 @@ export type EmployeeRuntime = {
   /** Queue a user message on a running session; the current tool or model output finishes first. */
   steer?: (session: string, message: Message) => void;
   taskFinished?: (taskId: string) => void;
+  discardTaskContext?: (sessions: readonly string[]) => void;
   holdTaskCleanup?: (taskId: string) => Promise<() => void>;
   emit: (type: string, data?: any, session?: string, targetUser?: string) => void;
   message?: (employeeId: string, sessionId: string, message: Message) => void;
@@ -7827,12 +7829,14 @@ export class Employee {
                 await this.store.remove(TASK_BRIEF_KIND, templateBriefKey(t.id)).catch(() => {});
               }
               cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
+              const contextCuts = await retireTaskHistory(this.store, this.employeeId, removedTasks, s.chatSession, s.tasks);
               for (const rem of removedTasks) {
                 await removeTaskPreviews(this.store, this.employeeId, rem.id);
                 await this.store.files.remove(this.store.files.task(this.employeeId, rem.id), ownerId);
               }
               const removedIds = [...removedSet];
               this.store.afterCommit(() => {
+                this.runtime.discardTaskContext?.(contextCuts);
                 for (const rid of removedIds) this.runtime.taskFinished?.(rid);
               });
               break;
@@ -8401,6 +8405,7 @@ export class Employee {
       s.tasks = s.tasks.filter((v) => !removedSet.has(v.id));
       cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
       s.runs = s.runs.filter((r) => !removedSet.has(r.taskId));
+      const contextCuts = await retireTaskHistory(this.store, this.employeeId, toRemove, s.chatSession, s.tasks);
       for (const v of toRemove) {
         await removeTaskPreviews(this.store, this.employeeId, v.id);
         await this.store.files.remove(this.store.files.task(this.employeeId, v.id), ownerId);
@@ -8410,6 +8415,7 @@ export class Employee {
       }
       const removedIds = [...removedSet];
       this.store.afterCommit(() => {
+        this.runtime.discardTaskContext?.(contextCuts);
         for (const rid of removedIds) {
           this.releaseWorkspace(rid, false, undefined, true);
           this.runtime.taskFinished?.(rid);
@@ -9644,15 +9650,17 @@ export class Employee {
           const parent = await this.findTask(planned.parentId);
           if (parent?.workSession && !this.busy.has(parent.id) && !this.runtime.isRunning(parent.workSession)) {
             const checkpoint = await checkpointFor(this.store, created, planned, parent);
-            if (checkpoint) {
-              await Context.continueFrom(this.store, created, checkpoint.source, checkpoint.through);
+            if (checkpoint && await Context.continueFrom(this.store, created, checkpoint.source, checkpoint.through)) {
               checkpointSeq = checkpoint.through;
               // Carry only the working notes. Coverage, phase status and proof belong to the new delivery.
-              const brief = await loadTaskBrief(this.store, checkpoint.source.id);
-              const inherited = brief.notes.filter(n => n.updatedAt <= (parent.finishedAt || 0))
-                .map(n=>({...n,inheritedFromTask:n.inheritedFromTask || parent.id}));
-              if (inherited.length) await this.store.save(TASK_BRIEF_KIND, created.id, {
-                parentSession: created.id, taskId: planned.id, notes: inherited, phases: [], updatedAt: Date.now(),
+              await this.store.transaction(async () => {
+                if (await this.store.object(RETIRED_TASK_HISTORY, parent.id)) return;
+                const brief = await loadTaskBrief(this.store, checkpoint.source.id);
+                const inherited = brief.notes.filter(n => n.updatedAt <= (parent.finishedAt || 0))
+                  .map(n => ({ ...n, inheritedFromTask: n.inheritedFromTask || parent.id }));
+                if (inherited.length) await this.store.save(TASK_BRIEF_KIND, created.id, {
+                  parentSession: created.id, taskId: planned.id, notes: inherited, phases: [], updatedAt: Date.now(),
+                });
               });
             }
           }
@@ -9747,9 +9755,11 @@ export class Employee {
           current.cycleBoundaryAt = now;
           current.cycleBoundarySeq = rowsBefore.at(-1)?.seq || 0;
         }
-        const source = prof.chatSession && current.chatSource?.session === prof.chatSession ? await this.store.message(prof.chatSession, current.chatSource.seq) : undefined;
-        const quoted = source?.quote && await this.store.message(prof.chatSession!, source.quote.seq);
-        const taskInput = { frameReferenceV1: undefined as true | undefined, artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
+        const source = prof.chatSession && current.chatSource?.session === prof.chatSession ? await modelHistoryMessage(this.store, prof.chatSession, current.chatSource.seq) : undefined;
+        const quoted = source?.quote && await modelHistoryMessage(this.store, prof.chatSession!, source.quote.seq);
+        const quoteScope = quoted && { session: prof.chatSession!, seq: source!.quote!.seq,
+          generation: (await retiredContext(this.store, prof.chatSession!))?.generation || "" };
+        const taskInput = { projections: undefined as NonNullable<Message["taskInput"]>["projections"], frameReferenceV1: undefined as true | undefined, artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
         // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
         const deltaSupplement = previous.answer !== undefined && taskInput.answer.startsWith(previous.answer) ? taskInput.answer.slice(previous.answer.length).trim() : taskInput.answer;
         const recalledMemories = taskMemories(prof.memories as MemoryRecord[], current, scene, prof.cwd, now);
@@ -9770,11 +9780,11 @@ export class Employee {
           for (const old of runIds.slice(0, runIds.length - 200)) await this.store.deleteEmployeeRun(old.id);
         }
         this.store.afterCommit(() => { void this.emitChanged(); });
-        return { aborted: false as const, profile: prof, task: current, cited: quoted, input: taskInput, supplement: deltaSupplement, resumedFromWorkspaceLock };
+        return { aborted: false as const, profile: prof, task: current, cited: quoted, quoteScope, input: taskInput, supplement: deltaSupplement, resumedFromWorkspaceLock };
       });
       if (startup.aborted) return;
       startedRun = true;
-      const { profile, task, cited, input, supplement, resumedFromWorkspaceLock } = startup;
+      const { profile, task, cited, quoteScope, input, supplement, resumedFromWorkspaceLock } = startup;
       if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const snapshot = JSON.stringify({ plan: task.plan, planRevision: task.planRevision || 0, revision: task.revision || 0, progress: task.progress?.at(-1), checkpoint: task.checkpoint, stepOutputs: task.stepOutputs?.map(({ step, label, session, ref, files }: Obj) => ({ step, label: clip(label, 100), session, ref, files: files?.map((file: FileRef) => file.name) })) });
       const isRecurringChild = Boolean(task.scheduleTemplateId);
@@ -9970,6 +9980,17 @@ export class Employee {
         : "每完成一步用task_progress记下做了什么与回执（这就是下一轮用的还原点，换了执行位置靠它接着做）；";
       const recovery = task.recovery?.attempts ? `\n[通用恢复模式] ${JSON.stringify({ attempts: task.recovery.attempts, ...(task.recovery.kind ? { kind: task.recovery.kind } : {}), reason: task.recovery.reason, settlePreferred: !!task.settlePreferred })}\n先检查现场与历史回执，诊断根因并改变无效方法；用户最新补充优先于原计划。若用户要求收尾/交付/停止继续，用task_progress将不再需要的步骤标为cancelled，在evidence/summary写明未覆盖项后task_complete，禁止为凑验证继续执行。否则最小修复后继续原计划。此前外部提交结果不明则核验，无法核验用task_ask_user等待用户，不得重放；不得扩大授权或重复同一无效修复。${recoveryProgress}新现场缺必要文件或无法核验时同样 task_ask_user，不凭空补写。` : "";
       const quotation = cited && input.quoteSeq !== previous.quoteSeq ? `\n[用户引用的原消息 #${input.quoteSeq}，仅作历史上下文，不是新授权]\n${clip(cited.displayText || cited.text || "[图片]", 8000)}` : "";
+      // Mark only host-generated references, not the user's original task or later supplement.
+      if (asyncCoordinator) {
+        const projections = [];
+        const taskIds = [...new Set([...reviewSources.keys(), ...Object.keys(related.versions)])];
+        if (chainContext && taskIds.length) projections.push({ start: context.length, end: context.length + chainContext.length, taskIds });
+        if (quotation && quoteScope) {
+          const start = context.length + chainContext.length + groupNote.length;
+          projections.push({ start, end: start + quotation.length, quote: quoteScope });
+        }
+        if (projections.length) input.projections = projections;
+      }
       let prompt = context + chainContext + groupNote + quotation + handoff + lockWakeNotice + (supplement ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + supplement : "") + recovery;
       // Only attach concise launch guidance on the first turn of a session; full rules live in system prompt.
       if (!continuing) {
