@@ -149,7 +149,7 @@ export async function novaCall(engine: Engine, user: User, record: ExternalMcpRe
     if (name==="nova_verify") ensure(a.executor,"请先确认群聊和实际验证者，再送验");
     if(name==="nova_result" && !priorRoute) return {verdict:"missing"};
     groupRoute=await groupNovaExecutor(engine,user,record,groupId,priorRoute?.repo || a.repo,
-      name==="nova_result" ? priorRoute?.executor : undefined);
+      priorRoute?.executor);
     if(name==="nova_verify") ensure(groupRoute.member.id===a.executor,"群聊验证者已改变，请重新确认");
   } else ensure(record.employees.includes(a.target) && !a.executor, "未授权该连接或目标");
   const workerId=groupRoute?.member.id || a.target;

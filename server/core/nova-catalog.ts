@@ -137,8 +137,9 @@ export async function novaCatalog(engine:Engine,user:User,record:ExternalMcpReco
       if (tasks.length===limit) break;
       consumed++;
       pos=[Number(row.created),Number(row.seq)];
-      const task=JSON.parse(row.data) as Task;
-      if (task.silent || task.id!==row.id) continue;
+      let task:Task;
+      try { task=JSON.parse(row.data); } catch { continue; }
+      if (!task || task.silent || task.id!==row.id) continue;
       const groupProof=task.novaVerify?.groupId ? task.novaVerify : undefined;
       const groupId=groupProof?.groupId || task.group?.groupId;
       const source=groupId ? groups.get(groupId) : bots.get(row.employee);
