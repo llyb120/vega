@@ -32,10 +32,10 @@ async function fixture() {
   return { store, engine, employee, group, shared, reset, close };
 }
 
-test("group task access: members may read, only the original requester and employee owner may operate", async () => {
+test("group task access: writable members share controls, private fields remain owner-only", async () => {
   const { engine, employee, group, shared, close } = await fixture();
   try {
-    for (const [user, canControl, canApprove] of [[owner, true, true], [requester, true, true], [member, false, true], [viewer, false, false]] as const) {
+    for (const [user, canControl, canApprove] of [[owner, true, true], [requester, true, true], [member, true, true], [viewer, false, false]] as const) {
       const detail = await engine.groups.task(user, group.id, employee.employeeId, shared.id);
       assert.equal(detail.canControl, canControl);
       assert.equal(detail.canApprove, canApprove);
@@ -47,7 +47,7 @@ test("group task access: members may read, only the original requester and emplo
         assert.equal(detail[field], undefined, "private field: " + field);
     }
     assert.equal((await engine.groups.task(owner, group.id, employee.employeeId, shared.id)).workSession, "private-session");
-    for (const user of [member, viewer]) await assert.rejects(engine.groups.controlTask(user, group.id, employee.employeeId, shared.id, { action: "stop" }), { statusCode: 403 });
+    await assert.rejects(engine.groups.controlTask(viewer, group.id, employee.employeeId, shared.id, { action: "stop" }), { statusCode: 403 });
     await assert.rejects(engine.groups.task({ id: "outsider", role: "admin" }, group.id, employee.employeeId, shared.id), /群聊不存在/);
     await assert.rejects(engine.groups.task(requester, group.id, employee.employeeId, "task-private"), { statusCode: 404 });
     await assert.rejects(engine.groups.task(requester, group.id, "another-employee", shared.id), { statusCode: 404 });
@@ -105,7 +105,7 @@ test("requesters can answer, approve, stop, resume and explicitly redispatch the
   } finally { await close(); }
 });
 
-test("any non-viewer group member can approve/reject and answer pending bot tasks, while lifecycle controls remain restricted", async () => {
+test("any non-viewer group member can approve/reject and answer pending bot tasks, and share lifecycle controls", async () => {
   const { engine, employee, group, shared, reset, close } = await fixture();
   const control = (user: typeof owner, input: Record<string, unknown>) =>
     engine.groups.controlTask(user, group.id, employee.employeeId, shared.id, input);
@@ -125,10 +125,13 @@ test("any non-viewer group member can approve/reject and answer pending bot task
     await control(member, { action: "approve", approved: false });
     assert.equal((await employee.findTask(shared.id))!.status, "cancelled");
 
-    // Non-owner, non-requester member still cannot stop/resume/redispatch/seal/remove.
     await reset("stopped");
+    await control(member, { action: "resume", text: "补齐验收" });
+    assert.equal((await employee.findTask(shared.id))!.status, "queued");
+    await control(member, { action: "stop" });
+    assert.equal((await employee.findTask(shared.id))!.status, "stopped");
     for (const action of ["stop", "resume", "redispatch", "seal", "remove", "rename_chain"]) {
-      await assert.rejects(control(member, { action }), { statusCode: 403 });
+      await assert.rejects(control(viewer, { action }), { statusCode: 403 });
     }
 
     // Read-only viewer and outsiders cannot approve or answer.
@@ -186,9 +189,12 @@ test("group chat task commands enforce the same authority and never replace the 
     await tools.execute({ id: "owner-followup", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "resume", supplement: "补充验收要求" } } }, model);
     assert.equal((await employee.findTask(shared.id))!.group?.requester.id, requester.id, "owner follow-up is not a new task assignment");
     await source(member);
-    await assert.rejects(tools.execute({ id: "other-stop", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "stop" } } }, model), /只有任务发起人或负责该任务的热心市民的归属用户/);
+    await tools.execute({ id: "other-resume", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "resume", supplement: "补上后端接口" } } }, model);
+    const updated = (await employee.findTask(shared.id))!;
+    assert.match(updated.answer, /补上后端接口/);
+    assert.equal(updated.group?.requester.id, requester.id);
     await source(member, "请核验样本", "");
-    await assert.rejects(tools.execute({ id: "other-parent", name: "employee_task_create", arguments: { instructions: "核验样本", parentTaskId: shared.id, relation: "follow_up" } }, model), /不能为其他发起人的群任务建链/);
+    await assert.rejects(tools.execute({ id: "other-parent", name: "employee_task_create", arguments: { instructions: "核验样本", parentTaskId: shared.id, relation: "follow_up" } }, model), /进行中的群任务请原地补充/);
     await assert.rejects(tools.execute({ id: "omit-parent", name: "employee_task_create", arguments: { instructions: "核验样本" } }, model), /不能另建任务/);
     await reset("waiting");
     await source(member, "仅通知，请知悉");
@@ -203,11 +209,11 @@ test("group chat task commands enforce the same authority and never replace the 
     });
     const closeHeld = () => tools.execute({ id: "close-held", name: "employee_task_manage",
       arguments: { taskId: shared.id, request: { command: "answer", answer: "关闭任务吧" } } }, model);
-    await source(member, "关闭任务吧");
+    await source(member, "这一步的结果呢");
     await assert.rejects(closeHeld(), /控制权限/);
     await source(requester, "继续这个任务");
     await assert.rejects(closeHeld(), /控制权限/);
-    await source(requester, "关闭任务吧");
+    await source(member, "关闭任务吧");
     await closeHeld();
     const stopped = await engine.groups.task(requester, group.id, employee.employeeId, shared.id);
     assert.equal(stopped.status, "stopped");
@@ -436,7 +442,7 @@ test("running group task batch-spawning subtasks inherits group, preserves guest
   } finally { employee.busy.clear(); await close(); }
 });
 
-test("group phase delivery stays scoped: viewers/members cannot accept, requester sees no private refs and must choose the exact revision", async () => {
+test("group phase delivery stays scoped: writable members can accept only the exact revision without private refs", async () => {
   const { store, engine, employee, group, shared, close } = await fixture();
   try {
     let version = "";
@@ -452,7 +458,7 @@ test("group phase delivery stays scoped: viewers/members cannot accept, requeste
     assert.equal(card.interimDelivery.facts[0].refs,undefined);
     assert.equal(card.interimDelivery.session,undefined);
     const accept = (user: typeof owner, text: string) => engine.groups.controlTask(user,group.id,employee.employeeId,shared.id,{action:"accept_interim",text});
-    for (const user of [member,viewer]) await assert.rejects(accept(user,version),{statusCode:403});
+    await assert.rejects(accept(viewer,version),{statusCode:403});
     await assert.rejects(accept(requester,"stale"),/过期/);
     // A previously stored offer on an old, foreign or phase session is historical
     // only. The owner and group requester cannot see an actionable card or stop execution.
@@ -467,7 +473,7 @@ test("group phase delivery stays scoped: viewers/members cannot accept, requeste
       assert.equal((await employee.findTask(shared.id))!.status,"running");
     }
     await store.saveSession(work);
-    await accept(requester,version);
+    await accept(member,version);
     await store.saveSession({...work,asyncCoordinator:false});
     assert.equal((await accept(requester,version)).duplicate,true, "previous acceptance remains an idempotent receipt");
     assert.equal((await employee.taskDetail(shared.id))?.acceptedInterim,version);
