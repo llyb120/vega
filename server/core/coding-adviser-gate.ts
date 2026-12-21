@@ -21,6 +21,10 @@ export const WORK_KIND = {
 };
 export const KIND_TOOLS = new Set(["bash", "read", "write", "edit", "mcp", "delegate", "code_agent", "ui_polish_agent", "task_progress", "task_complete", "consult"]);
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+export type CodingPreviewCandidate = {
+  scope: string; reviewKey: string; omitted: { id: string; description: string; reason: string }[];
+  receipts: Pick<DesignEvidence["proofs"][number], "ref" | "kind" | "detail">[];
+};
 type Kind = "coding" | "general";
 type GateState = { kind?: Kind; plan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; verify?: { key: string; ready: boolean; note: string } };
 type Ask = (role: AdvisorRole, question: string, signal: AbortSignal, correction?: boolean) => Promise<string>;
@@ -198,11 +202,22 @@ export class CodingAdviserGate {
       const disclosed=gaps.every(f=>Array.isArray(final.arguments.caveats) && final.arguments.caveats.includes(f.note));
       const ready=!gaps.length || disclosed && evidence.proofs.some(p=>p.kind==="implementation" || p.kind==="verification");
       const note=review.findings.map(f=>f.id+" "+labels[f.status]+"："+f.note).join("\n");
+      // Only actual typed uncertainty can reach the independent preview auditor.
+      // A downgrade of an unsupported aligned/deviation claim is not soft uncertainty.
+      const receipts = hasCodingDesign(this.root) && !ready && gaps.every(f=>f.explicitUnverified) ? evidence.proofs
+        .filter(p=>/^main#\d+$/.test(p.ref) && (p.kind==="implementation" ||
+          p.kind==="verification" && /^(?:job \d+ )?exit=0$/.test(p.detail)))
+        .map(({ref,kind,detail})=>({ref,kind,detail})) : [];
+      const codingPreview: CodingPreviewCandidate | undefined = receipts.length ? {
+        scope, reviewKey:review.key, receipts,
+        omitted:gaps.map(f=>({id:f.id,description:s.design!.criteria.find(c=>c.id===f.id)!.decision,reason:f.note})),
+      } : undefined;
       return { ...blocked(ready?"coding_review_ready":"coding_verifier_gaps",ready?
         (gaps.length?"已明确披露的部分交付，仍须通过独立审计。":"实现与方案对齐，仍须通过独立审计。")+"\n"+note:
         "实现方案仍有缺口。修复或补验；若只能部分交付，在 caveats 逐项原样披露缺口，不能标为验证通过。若需改变设计边界，请先确认新范围。\n"+note),
+        ...(codingPreview && { codingPreview }),
         ...(called && { codingAdvice:{role:"verifier" as const,status:!gaps.length?"reviewed" as const:"gaps" as const,
-          scope:review.key,designRevision:s.design.revision,findings:review.findings} }) };
+          scope:review.key,designRevision:s.design.revision,findings:review.findings.map(({explicitUnverified:_soft,...finding})=>finding)} }) };
     }
     const work = rows.filter(r => r.phaseWork && r.role === "user" || r.backgroundReceipt ||
       r.role === "tool" && ["bash","bash_poll","write","edit","read","mcp","code_agent","ui_polish_agent","browser_agent"].includes(r.name || ""));

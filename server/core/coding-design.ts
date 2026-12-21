@@ -8,7 +8,7 @@ export type Criterion = { id: string; decision: string; acceptance: string; basi
 export type Design = { revision: number; approach: string; criteria: Criterion[] };
 type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string };
 export type DesignEvidence = { revision: string; proofs: Proof[] };
-export type Finding = { id: string; status: "aligned"|"deviation"|"unverified"; note: string; refs: string[] };
+export type Finding = { id: string; status: "aligned"|"deviation"|"unverified"; note: string; refs: string[]; explicitUnverified?: true };
 export type DesignReview = { key: string; planKey: string; findings: Finding[]; proofKeys: Record<string, string>; implementation: string };
 
 const short = (v: unknown, max: number) => {
@@ -228,7 +228,8 @@ function parseFindings(raw:string, requested:string[], d:Design, e:DesignEvidenc
       (required!=="verification" || status!=="aligned" || /^(?:job \d+ )?exit=0$/.test(p.detail)); });
     parsed.push(status!=="unverified" && !valid ? {id,status:"unverified",refs:[...new Set<string>(refs)],
       note:"缺少与 "+id+" 对应的"+(required==="implementation"?"当前实现证据，请回读相关代码片段。":"有效检查回执，请确认检查结果。")} :
-      {id,status:status as Finding["status"],note:norm(f.note),refs:[...new Set<string>(refs)]});
+      {id,status:status as Finding["status"],note:norm(f.note),refs:[...new Set<string>(refs)],
+        ...(status==="unverified" && { explicitUnverified:true as const })});
   }
   if (issues.length) throw new ReviewFormatError(issues);
   return parsed;

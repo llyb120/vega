@@ -217,7 +217,7 @@ const canReviewReport = computed(() => {
 const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = ref("");
 const offered = computed(() => {
   const t = linkedTask.value, v = props.message.interimVersion;
-  return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v &&
+  return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v && !t?.interimDelivery?.previewOnly &&
     ["running", "waiting"].includes(t.status) && (props.groupId ? t.canControl : props.canAcceptInterim) && acceptedVersion.value !== v;
 });
 async function acceptInterim() {
