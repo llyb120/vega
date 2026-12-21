@@ -17,10 +17,15 @@ function grants(record: ExternalMcpRecord): Grant[] {
   return configuredGrants().filter((r) => r.configId === record.id && record.employees.includes(r.employeeId));
 }
 export function novaTools(record: ExternalMcpRecord) {
-  if (!grants(record).length) return [];
+  const scoped = grants(record);
+  const counts = new Map<string, number>();
+  for (const { employeeId } of scoped) counts.set(employeeId, (counts.get(employeeId) ?? 0) + 1);
+  // Match the existing call requirement: at least one directly bound Bot
+  // with an unambiguous grant and the read permission common to all actions.
+  if (!scoped.some(grant => counts.get(grant.employeeId) === 1 && grant.actions.includes("read"))) return [];
   return Object.entries(fields).map(([name, required]) => ({
     name,
-    description: "Nova desktop · " + name,
+    description: "Nova handoff · " + name,
     inputSchema: {
       type: "object" as const,
       required,
