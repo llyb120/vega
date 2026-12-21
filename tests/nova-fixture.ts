@@ -57,15 +57,18 @@ const target = (await engine.employee.create({ name: "Nova fixture", ...(automat
 const employee = await engine.employee.for(target);
 if(process.env.VEGA_NOVA_FIXTURE_SCHEDULER === "new")
   await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:user.id});
+const group=automatic ? await engine.groups.create(user,{name:"Nova fixture",employees:[target]}) : undefined;
 const issued = (await externalMcpApi(
   engine,
   user,
   "POST",
   [],
-  { name: "fixture", employees: [target], groups: [] },
+  { name: "fixture", employees: [target], groups: group?[group.id]:[] },
   "http://127.0.0.1",
 )) as { token: string; config: { id: string } };
 const configId = issued.config.id;
+const groupOnly=group ? (await externalMcpApi(engine,user,"POST",[],
+  {name:"group-only",employees:[],groups:[group.id]},"http://127.0.0.1")) as {token:string;config:{id:string}} : undefined;
 if (automatic) delete process.env.VEGA_NOVA_GRANTS;
 else process.env.VEGA_NOVA_GRANTS = JSON.stringify([
   {
@@ -207,7 +210,7 @@ const server = createServer(async (req, res) => {
       headers: req.headers as Record<string, string>,
       body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(parts),
     });
-    const response = await externalMcpResponse(request, { engine, auth, configId });
+    const response = await externalMcpResponse(request, { engine, auth, configId:new URL(request.url).pathname.split("/").at(-1) || configId });
     res.writeHead(response.status, Object.fromEntries(response.headers));
     res.end(Buffer.from(await response.arrayBuffer()));
   } catch (error) {
@@ -226,6 +229,9 @@ server.listen(0, "127.0.0.1", () => {
       source,
       target,
       taskId: deferred.taskId,
+      groupId: group?.id,
+      ...(groupOnly && {groupToken:groupOnly.token,groupUrl:"http://127.0.0.1:"+addr.port+"/api/mcp/"+groupOnly.config.id}),
+      repo,
     }) + "\n",
   );
 });

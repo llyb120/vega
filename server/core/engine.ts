@@ -1285,6 +1285,7 @@ export class Engine {
       },
       groups: {
         post: (group, employeeId, message, wake) => this.groups.post(group, employeeId, message, wake),
+        novaVerificationNotice: (...args) => this.groups.novaVerificationNotice(...args),
         taskContext: (groupId, employeeId, requestSeq) => this.groups.taskContext(groupId, employeeId, requestSeq),
         changed: (groupId) => this.groups.changed(groupId),
         checkName: (employeeId, name) => this.groups.checkName(employeeId, name),

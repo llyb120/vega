@@ -9,6 +9,7 @@ import { assert, id, type Obj } from "./util";
 import { ATTACHMENTS_MAX } from "./attachments";
 import { narrate, narratorSetup, NARRATOR } from "./narrator";
 import { createHash } from "node:crypto";
+import type { ExternalMcpRecord } from "./external-mcp";
 import { quoteOf, type ChatTaskRef } from "../../shared/chat-quote";
 import { searchTasks as searchTaskEntries, type TaskSearchEntry, type TaskSearchStatusFilter } from "../../shared/task-search";
 import { sanitizeTaskForDisplay } from "../../shared/phase-audit-display";
@@ -827,6 +828,35 @@ export class Groups {
     };
     return canDeduplicate ? this.store.transaction(save) : save();
   }
+  /** Publish only host-owned verification metadata, never dispatch another model
+   * or grant the group access to the executor's private work/session. */
+  async novaVerificationNotice(groupId:string, ownerId:string, employeeId:string, taskId:string,
+    receipt:{repo:string;sha:string;code:string}, configId?:string) {
+    const labels:Record<string,string>={queued:"已接收",waiting:"需处理",finished:"已结束；请查看验收回执",passed:"通过",
+      partial:"部分验证",blocked:"尚未验证",failed:"失败",stopped:"已停止",cancelled:"已取消"};
+    const label=labels[receipt.code];
+    if (!label) return false;
+    return this.store.transaction(async()=>{
+      const group=await this.get(groupId);
+      const row=await this.store.employeeTask(taskId), proof=row?.task?.novaVerify;
+      if (!group?.users.includes(ownerId) || !group.employees.some(e=>e.id===employeeId && e.ownerId===ownerId) ||
+          row?.employee!==employeeId || row.task.owner?.token!==ownerId || proof?.groupId!==groupId ||
+          (configId && proof.configId!==configId) || proof.sha!==receipt.sha || proof.repo!==receipt.repo) return false;
+      const record=await this.store.object<ExternalMcpRecord>("external-mcp",proof.configId);
+      const owner=await this.store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND disabled=0 AND role IN ('admin','operator')",ownerId);
+      if(!owner || !record?.enabled || !record.tokenHash || record.ownerId!==ownerId || !record.groups.includes(groupId) ||
+          createHash("sha256").update("nova-grant-generation:"+record.tokenHash).digest("hex")!==proof.credentialVersion) return false;
+      const source=/^(?:https:\/\/|git@)[a-zA-Z0-9.-]+[/:][a-zA-Z0-9_./-]+$/.test(receipt.repo)
+        ? receipt.repo.replace(/\.git$/,"").split("/").at(-1) : undefined;
+      const message:Message={role:"assistant",notice:true,groupEvent:"receipt",
+        taskNoticeId:"nova-audience:"+groupId+":"+taskId+":"+receipt.code,
+        text:["Nova 验证",source||"Git 仓库",receipt.sha.slice(0,12),label].join(" · "),
+        author:await this.author(employeeId)};
+      await this.store.publishTaskNotice(group.session,message,()=>this.append(group,message));
+      return true;
+    });
+  }
+
   /** A member's turn ended: its reply goes into the group (empty text is skipped). */
   async replied(session: Session, employeeId: string, text: string, tasks: NonNullable<Message["tasks"]>, hop: number, failed = false, matchedTaskId?: string) {
     const group = session.groupId ? await this.get(session.groupId) : undefined;
