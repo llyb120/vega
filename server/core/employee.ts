@@ -3166,7 +3166,8 @@ export class Employee {
     if (task.status === "approval" && task.partialOfferVersion) {
       const offer = await this.store.object<ReviewedPartial>(PARTIAL_OFFER_KIND, task.id);
       if (offer?.employeeId === this.employeeId && offer.version === task.partialOfferVersion) {
-        return { text: offer.deliverable || offer.completion, refs: offer.refs, files: offer.files, version: offer.version };
+        return { text: offer.deliverable || offer.completion, refs: offer.refs, files: offer.files,
+          version: offer.version, caveats: offer.caveats };
       }
       return;
     }

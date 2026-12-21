@@ -68,6 +68,7 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert.equal(saved.version,version);
   const details=await f.emp.taskDetail(f.id);
   assert.equal(details?.partialReport.version,version);
+  assert.deepEqual(details?.partialReport.caveats,[caveat,"未完成："+omit]);
   assert.match(details?.partialReport.text,/7 个/);
   f.emp.busy.delete(f.id); // The worker ended before the user saw the attention card.
   await assert.rejects(f.control({action:"approve",approved:true}),/指定的已复核版本/);

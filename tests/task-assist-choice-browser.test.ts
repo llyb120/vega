@@ -42,11 +42,12 @@ test("task details and work panel post readable choices with stable keys on narr
           await mount(UserMessage,{text:calls[1].text});check(document.querySelector("#app").textContent.trim()===label,"wrong user bubble");
           const preview={id:"p1",text:"核实两个样本",status:"approval",createdAt:100,
             partialDelivery:"waive",partialOfferVersion:"partial-reviewed-1",approval:"保留的成果已独立复核",
-            partialReport:{version:"partial-reviewed-1",refs:[124],text:"只核实第一份样本。",files:[{name:"retained.txt",url:"/fixture"}]}};
+            partialReport:{version:"partial-reviewed-1",refs:[124],text:"只核实第一份样本。",caveats:["只有离线样本，未对比线上"],files:[{name:"retained.txt",url:"/fixture"}]}};
           const controls=[];
           await mount(TaskDetail,{task:preview,act:(action,text)=>{controls.push([action,text]);return true;}});
           check(document.querySelector("#app").textContent.includes("已复核的部分交付版本"),"missing reviewed status");
           check(document.querySelector("#app").textContent.includes("retained.txt"),"missing frozen attachment");
+          check(document.querySelector("#app").textContent.includes("只有离线样本，未对比线上"),"missing frozen caveat");
           await tap("接受这版部分交付");
           await tap("继续原任务");
           check(JSON.stringify(controls)===JSON.stringify([["accept_partial","partial-reviewed-1"],["reject","partial-reviewed-1"]]),"unbound decision");

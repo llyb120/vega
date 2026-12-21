@@ -856,6 +856,9 @@ async function runScheduleAction(action) {
       <details v-else-if="draft?.text" open>
         <summary>查看报告正文<span v-if="draft.refs?.length"> · #{{ draft.refs.join("、#") }}</span></summary>
         <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" /></div>
+        <section v-if="draft.caveats?.length" aria-label="这一版的限制"><strong>这一版的限制</strong>
+          <ul><li v-for="caveat in draft.caveats" :key="caveat">{{ caveat }}</li></ul>
+        </section>
         <ul v-if="draft.files?.length"><li v-for="file in draft.files" :key="file.path"><a :href="file.url" target="_blank" rel="noopener">{{ file.name }}</a></li></ul>
       </details>
       <p v-else>当前没有可预览的独立报告正文。请核对下面的成果说明与未覆盖项，也可以要求先补充报告。</p>
