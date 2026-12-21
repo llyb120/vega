@@ -4,13 +4,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import builtinCaps from "../shared/builtin-model-capabilities.json";
 import { enrichBuiltinModelCapabilities } from "../server/core/model-capabilities";
-import {
-  Context,
-  ACP_NUDGE_CAP_TOKENS,
-  ACP_STRONG_NUDGE_CAP_TOKENS,
-  ACP_EMERGENCY_CAP_TOKENS,
-  ACP_EMERGENCY_TARGET_CAP_TOKENS,
-} from "../server/core/context";
+import { Context } from "../server/core/context";
 import { outputBudget, Providers, ProviderError, type Tool } from "../server/core/provider";
 import {
   sse,
@@ -81,7 +75,7 @@ test("builtin model capabilities include gpt-6.2-sol matching gpt-6.1-sol conven
   assert.equal(enriched["provider-3/gpt-6.2-sol"].reasoning, true);
 });
 
-test("ACP caps nudge/auto/emergency thresholds on 1M-window models while preserving small-window percentages", async () => {
+test("ACP follows routed window percentages without old absolute caps and recovers at the hard limit", async () => {
   const store = await Store.open(":memory:");
   try {
     const session = await store.newSession();
@@ -94,19 +88,19 @@ test("ACP caps nudge/auto/emergency thresholds on 1M-window models while preserv
     assert.equal(ctx.emergencyAtTokens(), 167_744);
     assert.equal(ctx.emergencyTargetTokens(), 150_000);
 
-    // 1M+ window (1,050,000): absolute caps prevent waiting until 472k/966k tokens.
+    // This route reserves 128k for output; its emergency is limited by the actual hard ceiling.
     await ctx.configure(1_050_000, 128_000, 100, "p/gpt-6.2-sol");
-    assert.equal(ctx.nudgeAtTokens(), ACP_NUDGE_CAP_TOKENS);
-    assert.equal(ctx.strongNudgeAtTokens(), ACP_STRONG_NUDGE_CAP_TOKENS);
-    assert.equal(ctx.emergencyAtTokens(), ACP_EMERGENCY_CAP_TOKENS);
-    assert.equal(ctx.emergencyTargetTokens(), ACP_EMERGENCY_TARGET_CAP_TOKENS);
-    assert.equal((await ctx.budgetReport()).triggerTokens, ACP_EMERGENCY_CAP_TOKENS);
+    assert.equal(ctx.nudgeAtTokens(), 472_500);
+    assert.equal(ctx.strongNudgeAtTokens(), 787_500);
+    assert.equal(ctx.emergencyAtTokens(), 921_744);
+    assert.equal(ctx.emergencyTargetTokens(), 787_500);
+    assert.equal((await ctx.budgetReport()).triggerTokens, 921_744);
 
     const autoCtx = await Context.open(store, session.id, "auto");
     await autoCtx.configure(1_050_000, 128_000, 100, "p/gpt-6.2-sol");
-    assert.equal((await autoCtx.budgetReport()).triggerTokens, ACP_EMERGENCY_CAP_TOKENS);
+    assert.equal((await autoCtx.budgetReport()).triggerTokens, 921_744);
 
-    // Populate ~190k tokens on a 1,050,000-window session -> nudge() must fire (not wait until 472.5k).
+    // ~190k is below the routed 45% advisory threshold, irrespective of eligible old material.
     await store.append(session.id, { role: "user", text: "audit styles" });
     for (let i = 0; i < 6; i++) {
       await store.append(session.id, { role: "assistant", calls: [{ id: `c${i}`, name: "read", arguments: {} }] });
@@ -116,17 +110,17 @@ test("ACP caps nudge/auto/emergency thresholds on 1M-window models while preserv
     await store.append(session.id, { role: "user", text: "keep going" });
     const statusMid = await ctx.status();
     assert(statusMid.used >= 160_000 && statusMid.used < 320_000, `expected 160k..320k tokens, got ${statusMid.used}`);
-    const notice = await ctx.nudge();
-    assert.ok(notice && notice.includes("<context-budget>"), "1M-window model must nudge at 160k cap");
+    assert.equal(await ctx.nudge(), undefined);
+    assert.equal(await ctx.shouldEmergency(), false);
 
-    // Populate past 320k tokens -> shouldEmergency() is true AND emergency() actually compacts (not noop).
-    for (let i = 6; i < 12; i++) {
+    // Cross the real route ceiling, then confirm projection-only emergency savings.
+    for (let i = 6; i < 30; i++) {
       await store.append(session.id, { role: "assistant", calls: [{ id: `c${i}`, name: "read", arguments: {} }] });
       await store.append(session.id, { role: "tool", callId: `c${i}`, name: "read", text: "gamma delta ".repeat(11_500) });
       await store.append(session.id, { role: "assistant", text: "checked " + i });
     }
     await store.append(session.id, { role: "user", text: "finish" });
-    assert.equal(await ctx.shouldEmergency(), true, "1M-window model must trigger emergency at 320k cap");
+    assert.equal(await ctx.shouldEmergency(), true, "1M route must use its reserve-constrained emergency trigger");
     const receipt = await ctx.emergency();
     assert.equal(receipt.status, "applied");
     assert(receipt.savedTokens > 0, `expected positive savedTokens on 1M emergency compact, got ${JSON.stringify(receipt)}`);

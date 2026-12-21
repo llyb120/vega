@@ -5,7 +5,7 @@ import { Context } from "../server/core/context";
 
 const summary =
   "Finished inspection: required files were read, relevant evidence and decisions recorded. No changes or external submissions are inferred.";
-async function turn(store: Store, id: string, n: number, size = 400) {
+async function turn(store: Store, id: string, n: number, size = 400, details = false) {
   await store.append(id, { role: "user", text: "question " + n });
   await store.append(id, { role: "assistant", calls: [{ id: "c" + n, name: "chrome_act", arguments: { action: "click", ref: "a." + n } }] });
   await store.append(id, {
@@ -14,7 +14,7 @@ async function turn(store: Store, id: string, n: number, size = 400) {
         name: "chrome_act",
         text: JSON.stringify({ tabTag: "t1", pages: [{ items: Array.from({ length: 20 }, (_, i) => ({ ref: "a." + i, text: "观察 item ".repeat(size / 40) })) }] }),
       });
-  await store.append(id, { role: "assistant", text: "observed result " + n + " 结论".repeat(50) });
+  await store.append(id, { role: "assistant", text: "observed result " + n + " 结论".repeat(details ? 4000 : 50) });
 }
 // The cached status must equal an uncached computation over freshly read rows after every kind of change.
 async function same(store: Store, id: string, mode: "acp" | "auto" = "acp") {
@@ -30,7 +30,7 @@ test("cached and incremental context status matches a full recomputation after a
   const { id } = await store.newSession();
   await same(store, id);
   for (let n = 0; n < 12; n++) {
-    await turn(store, id, n);
+    await turn(store, id, n, 400, n===0); // also exercise material that still costs tokens after DOM eviction
     await same(store, id);
     await same(store, id, "auto");
   }

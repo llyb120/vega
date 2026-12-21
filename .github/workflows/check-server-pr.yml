@@ -66,6 +66,17 @@ jobs:
           tests/task-assist.test.ts
           tests/task-plan-guard.test.ts
           tests/delivery-checkpoint.test.ts
+      - name: ACP budget, folding, recovery and cache regressions
+        run: >-
+          node --import tsx --test --test-timeout=30000
+          tests/acp-nova-parity.test.ts
+          tests/acp-agent.test.ts
+          tests/acp-tiers.test.ts
+          tests/acp.test.ts
+          tests/context-cache.test.ts
+          tests/context-regression.test.ts
+          tests/context-rules.test.ts
+          tests/history.test.ts
       - name: Browser regressions for task choices, execution toolbar, and receipts
         env:
           VEGA_TEST_CHROME: '1'

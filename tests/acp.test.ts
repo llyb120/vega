@@ -390,7 +390,7 @@ test("ACP folds skip synthetic recurring wake boilerplate while keeping initial 
     // groups(1) reflects rendered block size (including verbatim seq=1 + supplement), not just raw summary
     const g1 = await ctx.groups(1);
     assert.equal(g1.length, 1);
-    assert.ok(g1[0].tokens > estimate(b1.summary) + estimate(b2.summary));
+    assert.equal(g1[0].tokens, estimate(b1.summary) + estimate(b2.summary), "tier pressure counts changeable summary text, not the user turns retained verbatim");
 
     // T1 -> T2 distillation succeeds cleanly now that synthetic boilerplate is not duplicated
     const t2 = (await ctx.compress([

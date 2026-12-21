@@ -83,7 +83,7 @@ export type EffectiveConfig = Config & {
 };
 export const DEFAULT_GLOBAL_SLOTS = 3;
 export const DEFAULT_PER_EMPLOYEE_SLOTS = 3;
-/** Default context management mode is ACP; only explicit `"auto"` opts out. */
+/** ACP is the only mode; the historical auto setting normalizes to it. */
 export function resolveContextMode(_config?: { contextMode?: string } | null): "acp" {
   return "acp";
 }
