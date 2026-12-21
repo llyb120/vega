@@ -5,7 +5,7 @@ import type { GitRunner } from "./git-sync-guard";
 // Workspace identities never carry machine paths to an adviser. The executor, not
 // command output, selects the endpoint. Historical rows can only use the task binding.
 export type ShellScope = { workspace: string; cwd: string; assigned: boolean; windows: boolean };
-export type GitObject = { workspace: string; commit: string; tree: string };
+export type GitObject = { workspace: string; commit: string; tree: string; pinned?: true };
 const id=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0,24);
 const cleanPath=(s:string,win:boolean)=>{
   const path=win?win32:posix;
@@ -52,9 +52,21 @@ export function checkLabel(command:string) {
 // This is deliberately a small *positive* grammar, not the workspace lock's
 // permissive mutation blacklist. Unknown programs, option sinks and shell
 // expansion cannot be declared non-mutating merely because they have a read-like name.
+// Only this exact literal immutable read creates pinned proof, not a branch,
+// moving SHA alias, shell pipeline, current HEAD or alleged stdout identity.
+export function pinnedGitRead(command:string) {
+  const match = /^\s*git\s+(?:rev-parse\s+--verify\s+|cat-file\s+-e\s+)(["']?)([a-f0-9]{40}|[a-f0-9]{64})\^\{commit\}\1\s*$/i.exec(command);
+  return match?.[2].toLowerCase();
+}
+// Treat attempts to substantiate an exact Git object as typed-only evidence,
+// even when an untrusted shell command wraps one (e.g. with cd or git -C).
+export function isPinnedGitAttempt(command:string) {
+  return /\bgit\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?(?:rev-parse\s+--verify\s+|cat-file\s+-e\s+)["']?[a-f0-9]{40}(?:[a-f0-9]{24})?\^\{commit\}/i.test(command);
+}
 export function passiveInspection(command:string,windows:boolean) {
   // The one allowed redirection is a literal POSIX stderr sink; never strip
   // a redirect to an ordinary path, a quoted expansion, or an arbitrary fallback.
+  if (pinnedGitRead(command)) return true;
   if (windows || command.length>8192) return false;
   const stripped=command.replace(/ +2>\/dev\/null(?=\s*(?:\|\|\s+true\s*$|;|$))/g,"").replace(/\s*\|\|\s+true\s*$/,"");
   if (!/^[\w\s./:@+="'%;,{}^&-]+$/u.test(stripped)) return false;
@@ -73,16 +85,19 @@ export function passiveInspection(command:string,windows:boolean) {
 }
 export async function observeGit(b:Binding,command:string,run:GitRunner):Promise<GitObject|undefined>{
   const loc=shellLocation(command,b);
-  // Only sample local immutable object identity on an already requested Git
-  // observation. No fetch, checkout, status, hook, user-supplied rev or code read.
-  if (!loc.probe || !/(?:^|[;&\n])\s*git\s+rev-parse\s+(?:--short\s+)?HEAD\b/.test(command)) return;
+  const pinned = pinnedGitRead(loc.inner);
+  // Only sample an already requested read. Exact object IDs are local and
+  // never trigger a checkout, remote fetch, lazy fetch or replacement object.
+  if (!loc.probe || (!pinned && !/(?:^|[;&\n])\s*git\s+rev-parse\s+(?:--short\s+)?HEAD\b/.test(command))) return;
   try{
-    const got=await run(loc.dir,["--no-lazy-fetch","--no-replace-objects","rev-parse","--show-toplevel","HEAD","HEAD^{tree}"],{timeoutMs:1500});
+    const rev=pinned || "HEAD";
+    const got=await run(loc.dir,["--no-lazy-fetch","--no-replace-objects","rev-parse","--show-toplevel",pinned ? rev+"^{commit}" : "HEAD",rev+"^{tree}"],{timeoutMs:1500});
     if (!got.ok || got.stdout.length>2048) return;
     const lines=got.stdout.trimEnd().split(/\r?\n/);
     if(lines.length!==3 || !cleanPath(lines[0],b.windows) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(lines[1]) ||
        lines[2].length!==lines[1].length || !/^[a-f0-9]+$/.test(lines[2])) return;
-    return {workspace:scopeKey(b,lines[0]),commit:lines[1],tree:lines[2]};
+    if (pinned && pinned!==lines[1]) return;
+    return {workspace:scopeKey(b,lines[0]),commit:lines[1],tree:lines[2],...(pinned ? {pinned:true as const} : {})};
   }catch{return;}
 }
 

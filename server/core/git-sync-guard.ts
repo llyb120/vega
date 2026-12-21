@@ -1070,8 +1070,8 @@ async function checkBranchSyncDivergence(
   const trackingSha = state.remoteRefs.get(targetBranch);
   const snapKey = `${remote}/${targetBranch}`;
   const prevSnapSha = snapshot?.remoteRefs?.[snapKey];
-  const wasPushedInChain = Boolean(snapshot?.pushedBranches?.includes(snapKey));
-  const hadRemoteRelationship = Boolean(trackingSha || state.upstreamBranch || prevSnapSha || wasPushedInChain);
+  const wasPushedInFrame = Boolean(snapshot?.pushedBranches?.includes(snapKey));
+  const hadRemoteRelationship = Boolean(trackingSha || state.upstreamBranch || prevSnapSha || wasPushedInFrame);
 
   const liveProbe = await probeLiveRemoteHeads(state, [targetBranch], ctx);
   const liveSha = liveProbe.reachable ? liveProbe.heads[targetBranch] : undefined;
@@ -1086,7 +1086,7 @@ async function checkBranchSyncDivergence(
   // 1. Remote branch deleted!
   if (
     hadRemoteRelationship &&
-    ((liveProbe.reachable && !liveSha) || (!liveProbe.reachable && !trackingSha && (Boolean(state.upstreamBranch) || wasPushedInChain)))
+    ((liveProbe.reachable && !liveSha) || (!liveProbe.reachable && !trackingSha && (Boolean(state.upstreamBranch) || wasPushedInFrame)))
   ) {
     const localSide = await auditOneSide(state, ctx.runGit, {
       ref: state.currentBranch,
@@ -1401,7 +1401,7 @@ export async function evaluateGitSyncPreflight(
 
 /**
  * Captures compact read-only Git repo snapshots (branch, HEAD SHA, base branch, tracked remote SHAs)
- * after successful mutating Git operations so follow-up / retry tasks in the same chain inherit an
+ * after successful mutating Git operations so the same task retains its
  * exact baseline & remote anchor `R_old` to detect out-of-band remote rebuilds or deletions.
  */
 export async function captureGitRepoSnapshots(
@@ -1538,7 +1538,7 @@ export async function captureGitRepoSnapshots(
 }
 
 /**
- * Formats inherited chain Git snapshots into a compact, workflow-agnostic anchor line for follow-up/retry tasks.
+ * Formats historical snapshots as reference only. Never feed these values to the Git guard.
  */
 export function formatChainGitSnapshotContext(
   snapshots: Record<string, GitRepoSnapshot> | undefined,
@@ -1550,11 +1550,10 @@ export function formatChainGitSnapshotContext(
     .slice(0, 6);
   if (!list.length) return "";
   const compact = list.map((s) => ({
-    dir: s.dir,
     ...(s.branch ? { branch: s.branch } : {}),
-    ...(s.headSha ? { head: s.headSha.slice(0, 9) } : {}),
-    ...(s.baseBranch ? { base: `${s.baseBranch}${s.baseSha ? `@${s.baseSha.slice(0, 9)}` : ""}` } : {}),
+    ...(s.headSha ? { head: s.headSha } : {}),
+    ...(s.baseBranch ? { base: `${s.baseBranch}${s.baseSha ? `@${s.baseSha}` : ""}` } : {}),
     ...(s.pushedBranches?.length ? { pushed: s.pushedBranches.slice(-4) } : {}),
   }));
-  return `前置任务 Git 基线锚点（动手前先显式 fetch 核对远端是否非快进重建/删除，勿盲目沿用陈旧本地分支）：${JSON.stringify(compact)}`;
+  return `历史 Git 记录（分支名可能已失效；SHA 只是定位提示，不是本轮核验回执）：${JSON.stringify(compact)}`;
 }

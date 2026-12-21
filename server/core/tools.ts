@@ -144,6 +144,7 @@ import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, chromeRules, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
 import { DesktopExperiences } from "./experiences";
+import { currentFrameNotes } from "./frame-evidence";
 import { CompressionRangeError, Context, formatContextToolText } from "./context";
 import { MCP, MCPFailure } from "./mcp";
 import {
@@ -2171,7 +2172,7 @@ export class Tools {
         typeof this.engine.employeeFor === "function"
       ) {
         const employee = await this.engine.employeeFor(this.session);
-        gitSyncSnapshots = await employee.getChainGitSnapshots(this.session.taskId);
+        gitSyncSnapshots = await employee.getFrameGitSnapshots(this.session.taskId);
         const runGit = this.makeReadOnlyGitRunner(resolvedEndpoint);
         const sshCommand = extractGitSshCommand(a.command, { windows: resolvedEndpoint.windows });
         const preflight = await evaluateGitSyncPreflight(gitSyncOps, {
@@ -2388,7 +2389,7 @@ export class Tools {
               runGit: this.makeReadOnlyGitRunner(endpoint),
               windows: endpoint.windows,
               defaultDir: endpoint.cwd || this.session.cwd,
-              existing: gitSyncSnapshots ?? (await employee.getChainGitSnapshots(this.session.taskId)),
+              existing: gitSyncSnapshots ?? (await employee.getFrameGitSnapshots(this.session.taskId)),
             });
             if (Object.keys(captured).length > 0) {
               await employee.recordGitSnapshots(this.session.taskId, captured);
@@ -2518,8 +2519,11 @@ export class Tools {
           const tplBrief = await loadTaskBrief(this.engine.store, templateBriefKey(scheduleTemplateId)).catch(() => undefined);
           if (tplBrief?.notes?.length) brief = { ...brief, notes: tplBrief.notes };
         }
+        const frameSession = rootId===this.session.id ? this.session : await this.engine.store.session(rootId).catch(()=>undefined);
+        const currentNotes = frameSession && currentTask ? new Set(currentFrameNotes(currentTask,frameSession,brief.notes)) : undefined;
+        const history = (n: (typeof brief.notes)[number]) => n.inheritedFromTask || currentNotes && !currentNotes.has(n) ? "（历史参考，不是验收依据）" : "";
         const noteText = brief.notes.length
-          ? brief.notes.map((n) => `### [${n.key}]${n.title ? ` ${n.title}` : ""}\n${n.content}`).join("\n\n")
+          ? brief.notes.map((n) => `### [${n.key}]${n.title ? ` ${n.title}` : ""}${history(n)}\n${n.content}`).join("\n\n")
           : "（暂无共享笔记）";
         const pending = this.coordinator?.assignments;
         const precheck = this.deliveryReview?.early?.progress;

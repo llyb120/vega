@@ -47,6 +47,8 @@ jobs:
           tests/flow-calls.test.ts
           tests/employee-session-ui.test.ts
           tests/coding-adviser-gate.test.ts
+          tests/frame-evidence.test.ts
+          tests/git-sync-guard.test.ts
           tests/employee-scenes.test.ts
           tests/engine-phase-recovery.test.ts
           tests/async-coordinator.test.ts
