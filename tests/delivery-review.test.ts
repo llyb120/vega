@@ -549,6 +549,10 @@ test("a revised report gets a full review with the original observations and pre
     const review = reviewer(input => {
       count++;
       if (count === 1) return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["无依据的库存结论"] });
+      if (input.type === "prior-gap-disposition") {
+        assert.equal(input.before.split("\n")[0], original.body);
+        return JSON.stringify({ materialClaimCorrection: true });
+      }
       assert.deepEqual(input.priorGaps, ["无依据的库存结论"]);
       assert.equal(input.proposal.body, "仅核实订单页");
       assert.equal(input.receipts[0].ref, "main#1");
@@ -563,7 +567,7 @@ test("a revised report gets a full review with the original observations and pre
     const revised = { ...delivery, body: "仅核实订单页" };
     assert((await review.check(task, rows, revised)).passed);
     assert((await review.check(task, rows, revised)).passed);
-    assert.equal(count, 2);
+    assert.equal(count, 3);
   } finally { await store.close(); }
 });
 
@@ -784,4 +788,59 @@ test("shortened expert refs must be unique before resolving the sequence", async
   assert.deepEqual([...citedSources(rows, "", "abcd…#17 efgh…#17 abcd6...#18")].map(r => r.ref),
     ["efgh1234#17", "abcd6789#18"]);
   assert.equal(citedSources(rows, "main xxxx…#17", "abc…#17").size, 0);
+});
+
+
+test("same-evidence paraphrases reuse a refusal, charge at most one narrow classification, then anchored withdrawal gets a fresh final audit", async () => {
+  const { store, root, task, signal, redact } = await fixture();
+  try {
+    const requests: any[] = [];
+    const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, _retry, _progress, precheck, _preview, disposition) => {
+      const input = JSON.parse(raw);
+      requests.push({ input, bytes: Buffer.byteLength(raw), precheck, disposition });
+      if (disposition) return JSON.stringify({ materialClaimCorrection: false });
+      return input.proposal.summary.includes("库存数已确认")
+        ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["库存数没有原始依据"],
+          repairs: [{ index:1, quote:"库存数已确认 100 件" }] })
+        : verdict(["main#1"]);
+    }, redact);
+    const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "订单页仅显示筛选条件" }];
+    const first = { ...delivery, summary: "订单页已核对\n库存数已确认 100 件", body: "订单页只显示筛选条件。" };
+    assert(!(await review.check(task, rows, first)).passed);
+    for (const summary of ["订单筛选已检查，库存共 100 件", "核实后，库存合计为 100 件", "库存正好 100 件"]) {
+      const repeated = await review.check(task, rows, { ...first, summary });
+      assert(!repeated.passed && "cached" in repeated && repeated.cached);
+    }
+    assert.equal(requests.filter(r => !r.precheck).length, 1);
+    assert(requests.filter(r => r.disposition).length <= 1);
+    assert(requests.filter(r => r.disposition).every(r => !("receipts" in r.input)));
+    assert((await review.check(task, rows, { ...first, summary: "订单页已核对" })).passed);
+    assert.equal(requests.filter(r => !r.precheck).length, 2);
+  } finally { await store.close(); }
+});
+
+test("the same command bytes on a different target remain fresh proof, while repeated identical receipts do not reopen a gap", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["缺访问目标的回执"] });
+    });
+    const rows: Message[] = [];
+    function append(path: string, target: string) {
+      const seq = rows.length + 1;
+      rows.push({ seq, role: "assistant", calls: [{ id: "c" + seq, name: "read", arguments: { path, target } }] },
+        { seq: seq + 1, role: "tool", callId: "c" + seq, name: "read", text: "same data" });
+    }
+    append("/input", "cloud");
+    assert(!(await review.check(task, rows, delivery)).passed);
+    append("/input", "cloud");
+    assert(!(await review.check(task, rows, { ...delivery, body: "仅换了措辞。" })).passed);
+    assert.equal(inputs.length, 1);
+    append("/input", "client");
+    assert(!(await review.check(task, rows, delivery)).passed);
+    assert.equal(inputs.length, 2);
+    assert.deepEqual(inputs[1].newRefs, ["main#6"]);
+  } finally { await store.close(); }
 });

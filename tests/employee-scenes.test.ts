@@ -2335,28 +2335,40 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
   } finally { await engine.close(); await store.close(); }
 });
 
-test("committed browser evidence starts precheck while the expert is still working without a coverage tool", { timeout: 15000 }, async () => {
+test("the same browser expert starts two independent prechecks before either responds, not on navigation", { timeout: 20000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   await enableScheduler(ready);
   const urls = ["https://example.test/a", "https://example.test/b"];
   const inputs: any[] = [], finals: any[] = [];
-  let main = 0, turn = 0, done = false, overlapped = false, delivered = false;
-  let started!: () => void;
-  const wait = new Promise<void>(resolve => { started = resolve; });
+  const events: string[] = [];
+  let main = 0, turn = 0, done = false, delivered = false;
+  let startFirst!: () => void, startSecond!: () => void;
+  const firstStarted = new Promise<void>(resolve => { startFirst = resolve; });
+  const secondStarted = new Promise<void>(resolve => { startSecond = resolve; });
+  const waitFor = async (promise: Promise<void>) => {
+    let timer!: NodeJS.Timeout;
+    await Promise.race([promise, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error("precheck did not start")), 6500);
+    })]).finally(() => clearTimeout(timer));
+  };
   (engine as any).chromeFor = async () => ({
     execute: async (_session: string, _cwd: string, a: any) => {
       const tab = a.tab || (a.url === urls[0] ? "A" : "B");
-      const url = tab === "A" ? urls[0] : urls[1];
-      return { tab, url, text: tab + " active 1214" };
+      return { tab, url: tab === "A" ? urls[0] : urls[1], text: tab + " active 1214" };
     },
   });
   try {
     engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-precheck") {
-        inputs.push(JSON.parse(rows[0].text!));
-        overlapped = !done;
-        started();
+        const input = JSON.parse(rows[0].text!);
+        inputs.push(input);
+        assert(!done, "speculative review must overlap browser work");
+        const id = input.receipts[0].covers[0].id;
+        events.push("start " + id);
+        if (id === "A") startFirst(); else startSecond();
+        await waitFor(secondStarted);
+        events.push("finish " + id);
         return approveTestReceipts(rows);
       }
       if (scene === "delivery-review") {
@@ -2364,13 +2376,22 @@ test("committed browser evidence starts precheck while the expert is still worki
         return approveTestReceipts(rows);
       }
       if (model.selection === "p/vision") {
-        if (++turn <= 2) return call("open" + turn, "browser_tabs", { action: "open", url: urls[turn - 1] });
-        if (turn === 3) return call("view", "browser_view", { tab: "B", screenshot: false });
-        await Promise.race([wait, new Promise(resolve => setTimeout(resolve, 5500))]);
+        if (++turn === 1) return call("openA", "browser_tabs", { action:"open", url:urls[0] });
+        if (turn === 2) {
+          assert.equal(inputs.length, 0);
+          return call("coverA", "task_brief", { op:"coverage", items:[{ id:"A", status:"verified", evidence:"A active 1214" }] });
+        }
+        if (turn === 3) {
+          await waitFor(firstStarted);
+          return call("openB", "browser_tabs", { action:"open", url:urls[1] });
+        }
+        if (turn === 4) return call("coverB", "task_brief", { op:"coverage",
+          items:[{ id:"B", status:"verified", evidence:"B active 1214" }], review:"独立核对两页" });
+        await waitFor(secondStarted);
         done = true;
-        return { role: "assistant", text: "records ".repeat(490) + "\n| A and B | 1214 |" };
+        return { role:"assistant", text:"records ".repeat(490) + "\n| A and B | 1214 |" };
       }
-      if (++main === 1) return call("browse", "delegate", { task: "核对两页", scene: "computer", scope: "versions" });
+      if (++main === 1) return call("browse", "delegate", { task:"核对两页", scene:"computer", scope:"versions", coverage:true });
       delivered ||= rows.some(m => m.text?.includes("| A and B | 1214 |"));
       if (main === 2) return verified();
       if (main < 6) return completed(rows);
@@ -2378,11 +2399,15 @@ test("committed browser evidence starts precheck while the expert is still worki
     };
     const task = await segment(await add("核对两个页面的版本"));
     assert.equal(task.status, "done");
-    assert(overlapped);
-    assert.deepEqual(inputs.map(x => x.pageBatch), [urls]);
+    assert.deepEqual(events.slice(0, 2), ["start A","start B"]);
+    assert.deepEqual(events.slice(2).sort(), ["finish A","finish B"]);
+    assert.equal(inputs.length, 2);
     assert(delivered);
     assert.equal(finals.length, 1);
-    assert.equal(finals[0].prechecked.length, 2);
+    assert.equal(finals[0].phases[0].coverage.verified, 2);
+    // Final review must examine both inputs even if it won the race and
+    // cancelled the speculative ledger before the responses were recorded.
+    assert(inputs.every(input => finals[0].receipts.some((p: any) => p.ref === input.receipts[0].ref)));
   } finally { await engine.close(); await store.close(); }
 });
 

@@ -2,7 +2,7 @@ import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext }
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
-import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DISPOSITION_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
 import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import type { ReviewRequest } from "./review-requests";
@@ -2766,11 +2766,12 @@ export class Engine {
           (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly) => {
+        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly, disposition) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
-          const pool = auditors.length ? auditors : sceneModels(latest, "lightweight");
+          const candidates = auditors.length ? auditors : sceneModels(latest, "lightweight");
+          const pool = disposition ? candidates.slice(0, 1) : candidates;
           // A stalled first endpoint can consume the entire deadline. Give the
           // configured backup the next window without changing the audit scene.
           let sent = 0;
@@ -2785,15 +2786,18 @@ export class Engine {
               const options = primary.options;
               const effort = options?.reasoningEffort || options?.reasoning_effort || options?.reasoning?.effort;
               const thinkingOff = effort === "none" || effort === "off" || options?.thinking?.type === "disabled";
-              const judge = progress.reducedThinking && pool.length === 1 && !thinkingOff
+              const judge = disposition ? {
+                ...(polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary),
+                maxOutputTokens: Math.min(primary.maxOutputTokens || 128, 128),
+              } : progress.reducedThinking && pool.length === 1 && !thinkingOff
                 ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : primary;
               const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
                 sent++ > 0 || retry, () => emit("flow_changed"), () => this.providers.chat(
                 // Reasoning shares the completion allowance. bodyFor already clamps
                 // the configured model limit to the remaining context.
                 judge,
-                previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
-                (previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
+                disposition ? DISPOSITION_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
+                (disposition ? "audit-disposition:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), disposition ? "delivery-disposition" : previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
               ));
               if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
               if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
@@ -4180,7 +4184,7 @@ export class Engine {
           outcomes[outcomes.length - 1].codingAdvice = codingReview.codingAdvice; // the real task_complete remains subject to the normal audit
         }
         const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
-          phaseOpts?.earlyReview, { generation: historyGeneration });
+          { generation: historyGeneration });
         assert(await tools.context.retirementUnchanged(historyGeneration), "任务上下文已清理，保留已发生操作的原始回执；不会重放");
         (tools.deliveryReview?.early || phaseOpts?.earlyReview)?.observe(session, calls, outcomes);
         const waitForPhase = !stop && coordinator?.launch(
@@ -5638,7 +5642,6 @@ export class Engine {
     settled: ReadonlySet<number>,
     phaseMeta: Map<number, NonNullable<Message["agentPhase"]>>,
     session: Session,
-    early?: EarlyReview,
     historyFence?: { generation?: string },
   ) {
     if (!outcomes.length) return false;
@@ -5653,7 +5656,6 @@ export class Engine {
       if (rows.length === 1) await this.store.append(key, rows[0]);
       else await this.store.appendMany(key, rows);
     });
-    if (session.phaseRole === "browser_agent") early?.observeBrowser(session, rows);
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
     let stop = false;
