@@ -4690,7 +4690,7 @@ export class Employee {
       preview?: PreviewRef;
     };
     let stagedComplete: StagedComplete | undefined;
-    let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[] } | undefined;
+    let checkedDelivery: { scope: string; basis: string; refs: string[]; excluded?: Exclusion[]; receiptScopeCurrent?: () => Promise<boolean> } | undefined;
     let reviewedMemories: PendingMemory[] = [];
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
@@ -4780,16 +4780,18 @@ export class Employee {
                   waived: [...new Set([...approvedStages.map(p => p.descriptor), ...(accepted ? unmet.map(item => item.content) : [])])],
                   waivedStages: approvedStages.map(p => p.phaseSession),
                 }, execOpts.reviewAttempts);
+                const receiptScopeCurrent = "receiptScopeCurrent" in verdict ? verdict.receiptScopeCurrent : undefined;
                 if (!verdict.passed || !("basis" in verdict)) {
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
                   // Count across recovery turns, resetting on new requirements, cycles and successful observations.
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
-                    latestSubstantiveToolSeq(sessionRows, true)]);
+                    "repeatScope" in verdict ? verdict.repeatScope : latestSubstantiveToolSeq(sessionRows, true)]);
                   const paused = await this.update(async s => {
                     const t = this.authorize(s, caller, a)!;
                     execOpts.deliveryReview!.assertActive();
                     if (t.supplementPending || !t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
-                        t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq) return false;
+                        t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq ||
+                        (receiptScopeCurrent && !(await receiptScopeCurrent()))) return false;
                     if (!unavailable) {
                       const previous = t.reviewFailures?.scope === failureScope ? t.reviewFailures : undefined;
                       // A cached refusal does not consume another actual review.
@@ -4846,7 +4848,7 @@ export class Employee {
                       "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 }
-                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded };
+                checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, receiptScopeCurrent };
                 reviewedMemories = reviewedMemories.filter(m => verdict.approvedMemories?.includes(m.id));
               }
               const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
@@ -5816,6 +5818,8 @@ export class Employee {
                   stagedComplete.summaryRaw === (summary?.trim() || "") && stagedComplete.evidenceRaw === evidence &&
                   stagedComplete.deliverableRaw === cited.texts.join("\n\n"),
                   "任务或交付内容已变化，请根据最新要求重新核验。");
+                assert(!checkedDelivery.receiptScopeCurrent || await checkedDelivery.receiptScopeCurrent(),
+                  "交付引用的当前帧证据已变化，请重新核验。");
               }
               const hadOutlineRewrite = Boolean(t.outlineReviewRequired || t.outlineReview?.length || review?.length);
               const hadApprovedPartial = Boolean(t.approvedPartial);

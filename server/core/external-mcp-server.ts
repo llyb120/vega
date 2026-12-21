@@ -105,7 +105,10 @@ export async function externalMcpResponse(request: Request, deps: ExternalMcpHtt
   let parsed: unknown;
   try { parsed = JSON.parse(new TextDecoder().decode(bytes) || ""); }
   catch { return rpcError(400, -32700, "Parse error"); }
-  const desktop = request.headers.get("x-nova-desktop") === "1";
+  // The authenticated export and its scoped grants, not a client header,
+  // determine the handoff capability state and which additional tools can be discovered and invoked.
+  const handoffTools = novaTools(record);
+  const handoffNames = new Set(handoffTools.map(tool => tool.name));
   const headers = new Headers(request.headers);
   headers.delete("authorization");
   headers.delete("x-vega-mcp-token");
@@ -118,17 +121,18 @@ export async function externalMcpResponse(request: Request, deps: ExternalMcpHtt
     maxRequestBodySize: MAX_BODY,
   });
   transport.onerror = () => {};
-  const nova = desktop ? novaTools(record) : [];
   const capabilities = {
     tools: {},
-    ...(desktop ? { experimental: { [NOVA_DESKTOP_CAPABILITY]: { version: NOVA_DESKTOP_VERSION, enabled: nova.length > 0 } } } : {}),
+    experimental: {
+      [NOVA_DESKTOP_CAPABILITY]: { version: NOVA_DESKTOP_VERSION, enabled: handoffTools.length > 0 },
+    },
   };
   const server = new Server({ name: "vega-external", version: "0.2.0" }, { capabilities, instructions: INSTRUCTIONS });
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: desktop ? [...TOOLS, ...nova] : TOOLS }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOLS, ...handoffTools] }));
   server.setRequestHandler(CallToolRequestSchema, async (call) => {
     try {
       const args = (call.params.arguments || {}) as Obj;
-      if (desktop && call.params.name.startsWith("nova_"))
+      if (handoffNames.has(call.params.name))
         return toolResult(await novaCall(deps.engine, user, record, call.params.name, args));
       return toolResult(await externalMcpTool(deps.engine, user, record, call.params.name, args));
     } catch (error) {

@@ -133,7 +133,8 @@ test("failed, cancelled, foreign and fabricated reviews never provide proof or c
   await tick();
   assert.equal(requests.length, 1);
   respond(async () => JSON.stringify({ passed: true, basis: "receipts", refs: ["main#99"], missing: [] }));
-  early.phase(child.id, "changed");
+  await store.append(child.id, { role: "tool", name: "read", text: "new source" });
+  early.phase(child.id, "changed " + child.id + "#2");
   await tick();
   assert.equal(requests.length, 2);
   assert.equal(early.notice(), "");
@@ -161,7 +162,7 @@ test("ordinary reads, failed checks and bookkeeping never schedule a review, and
   assert.equal(finals[0].prechecked, undefined);
 });
 
-test("step artifacts coalesce, duplicates do not rerun and a corrected final report can still be refused", async t => {
+test("unproven step artifacts and duplicates do not rerun; a corrected final report can still be refused", async t => {
   const { root, task, store, requests, early, tick, parent } = await fixture(t);
   await store.append(root.id, { role: "tool", name: "read", text: "库存 100" });
   task.stepOutputs = [2, 3].map(ref => ({ ref, session: root.id, text: "报告" + ref }));
@@ -173,7 +174,7 @@ test("step artifacts coalesce, duplicates do not rerun and a corrected final rep
   publish(3, true);
   await tick();
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].result, "报告2\n报告3");
+  assert.equal(requests[0].result, "报告2");
   let final: any;
   const finalReview = new DeliveryReview(store, root, parent.signal, async raw => {
     final = JSON.parse(raw);
@@ -187,11 +188,12 @@ test("step artifacts coalesce, duplicates do not rerun and a corrected final rep
 });
 
 test("prechecks have a per-run cost cap, no automatic retries and no cross-revision hints", async t => {
-  const { task, early, phase, tick, respond, requests } = await fixture(t);
+  const { task, store, early, phase, tick, respond, requests } = await fixture(t);
   const child = await phase();
   respond(async () => { task.revision = (task.revision || 0) + 1; return gap; });
   for (let n = 0; n < 19; n++) {
-    early.phase(child.id, "revision-" + n);
+    const row = await store.append(child.id, { role: "tool", name: "read", text: "fresh result " + n });
+    early.phase(child.id, "revision-" + n + " " + child.id + "#" + row.seq);
     await tick();
   }
   assert.equal(early.notice(), "");
@@ -199,64 +201,123 @@ test("prechecks have a per-run cost cap, no automatic retries and no cross-revis
   assert.equal(early.progress.checkedReceipts, 0);
 });
 
-test("browser pairs start before a phase result without coverage, deduplicate tabs and retain contradictions", async t => {
+test("30 browser pages alone cost no review, a grounded phase conclusion costs one, and final sees new contradictions", async t => {
   const { task, store, requests, finals, early, review, phase, tick } = await fixture(t);
   const child = await phase();
-  const visit = async (name: string, page: object, extra: Partial<Message> = {}) => {
-    const row = await store.append(child.id, { role: "tool", name, text: JSON.stringify(page), ...extra });
-    early.observeBrowser(child, [row]);
-    return row;
-  };
+  const visit = (name: string, page: object, extra: Partial<Message> = {}) =>
+    store.append(child.id, { role: "tool", name, text: JSON.stringify(page), ...extra });
   const one = "https://example.test/one", two = "https://example.test/two";
-  const first = await visit("browser_tabs", { tab: "a", url: one, text: "Alpha version 1214" });
-  await visit("browser_act", { tab: "a", url: one, text: "Alpha version 1214" });
-  await visit("browser_view", { tab: "b", url: two, text: "invisible" }, { error: true });
-  await visit("browser_eval", { tab: "b", value: "no url" });
-  await visit("browser_view", { tab: "b", url: two, images: ["link"] });
-  await visit("browser_tabs", { tab: "b", url: two, text: "loading" });
-  await tick();
+  const first = await visit("browser_view", { tab: "a", url: one, text: "Alpha version 1214" });
+  const second = await visit("browser_view", { tab: "b", url: two, text: "Beta version 1214" });
+  await visit("browser_view", { tab: "bad", url: one, text: "invisible" }, { error: true });
+  for (let n = 0; n < 28; n++) {
+    await visit("browser_view", { tab: "c", url: "https://example.test/" + n, text: "Unclassified " + n });
+    await tick();
+  }
   assert.equal(requests.length, 0);
-  const second = await visit("browser_eval", { tab: "b", value: ["Beta version 1214"] });
+  const refs = [first, second].map(row => child.id + "#" + row.seq);
+  const result = "核对了两个版本 " + refs.join(" ");
+  early.phase(child.id, result);
   await tick(2999);
   assert.equal(requests.length, 0);
   await tick(1);
   assert.equal(requests.length, 1);
-  assert.deepEqual(requests[0].pageBatch, [one, two]);
-  assert.equal(requests[0].result, "");
+  assert.equal(requests[0].result, result);
+  assert.deepEqual(requests[0].receipts.map((p: any) => p.ref), refs);
   assert(!JSON.stringify(requests[0]).includes("invisible"));
-  const refs = requests[0].receipts.map((r: any) => r.ref);
-  for (const row of [first, second]) assert(refs.includes(child.id + "#" + row.seq));
-  early.observeBrowser(child, [first, second]);
-  const changed = await visit("browser_eval", { tab: "a", value: "Alpha version 1214 withdrawn" });
+  early.phase(child.id, result);
   await tick();
   assert.equal(requests.length, 1);
-  assert((await review.check(task, [], delivery)).passed);
-  const key = child.id + "#" + changed.seq;
-  assert(finals[0].prechecked.includes(child.id + "#" + first.seq));
-  assert(!finals[0].prechecked.includes(key));
-  assert(finals[0].receipts.some((p: any) => p.ref === key && JSON.stringify(p).includes("withdrawn")));
+  const changed = await visit("browser_view", { tab: "a", url: one, text: "Alpha version 1214 withdrawn" });
+  assert((await review.check(task, [], { ...delivery, body: "Alpha version 1214 withdrawn " + child.id + "#" + changed.seq + " earlier " + refs[0] })).passed);
+  const ref = child.id + "#" + changed.seq;
+  assert(finals[0].prechecked.includes(refs[0]));
+  assert(!finals[0].prechecked.includes(ref));
+  assert(finals[0].receipts.some((p: any) => p.ref === ref && JSON.stringify(p).includes("withdrawn")));
 });
 
-test("a new page batch need not invalidate an earlier immutable pair in flight", async t => {
-  const { store, requests, early, phase, tick, respond } = await fixture(t);
-  let finish!: () => void;
-  respond(async input => new Promise(resolve => { finish = () => resolve(accept(input)); }));
+test("disjoint conclusions from one source run concurrently, overlapping refs wait and contradictions get rechecked", async t => {
+  const { root, store, task, requests, early, tick, respond } = await fixture(t);
+  const finish: (() => void)[] = [];
+  respond(async input => new Promise(resolve => { finish.push(() => resolve(accept(input))); }));
+  const publish = (ref: number) => early.observe(root, [{ name: "task_progress", id: "publish", arguments: {} }],
+    [{ value: { stepOutput: { ref } } }]);
+  const add = async (text: string, claim: string, cite?: number) => {
+    const observation = await store.append(root.id, { role: "tool", name: "read", text });
+    const report = await store.append(root.id, { role: "assistant", text: claim });
+    task.stepOutputs = [...(task.stepOutputs || []), { ref: report.seq!, session: root.id,
+      text: claim + " main#" + (cite ?? observation.seq) }];
+    publish(report.seq!);
+    return observation.seq!;
+  };
+  const a = await add("A has 7 items", "A: 7 items");
+  const b = await add("B has 9 items", "B: 9 items");
+  const again = await store.append(root.id, { role: "assistant", text: "A: 17 items" });
+  task.stepOutputs = [...task.stepOutputs!, { ref: again.seq!, session: root.id, text: "A: 17 items main#" + a }];
+  publish(again.seq!);
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.ref)).sort(), [["main#" + a], ["main#" + b]]);
+  const first = requests.findIndex(r => r.result.startsWith("A: 7"));
+  const other = 1 - first;
+  finish[other]();
+  await tick(0);
+  assert.equal(requests.length, 2); // Free global capacity, but the same proof is still leased.
+  finish[first]();
+  await tick(0);
+  assert.equal(requests.length, 3);
+  assert.match(requests[2].result, /17 items/);
+  assert.equal(early.progress.checkedReceipts, 2);
+  early.invalidate();
+  finish[2]();
+  await tick(0);
+  assert.equal(early.progress.checkedReceipts, 0);
+});
+
+test("new production coverage items can use both review slots within the same expert while a repeat does not", async t => {
+  const { task, store, early, phase, tick, respond, requests } = await fixture(t);
   const child = await phase();
-  for (const n of [1, 2, 3, 4]) {
-    const row = await store.append(child.id, { role: "tool", name: "browser_view",
-      text: JSON.stringify({ url: "https://example.test/" + n, tab: "x", text: "record " + n }) });
-    early.observeBrowser(child, [row]);
-    if (n % 2 === 0) await tick();
-  }
-  assert.equal(requests.length, 1);
-  finish();
+  const inventory = (await openPhaseCoverage(store, child, task, true, 0))!;
+  const finish: (() => void)[] = [];
+  respond(async input => new Promise(resolve => { finish.push(() => resolve(accept(input))); }));
+  const record = async (id: string, refreshOnly = false) => {
+    const quote = "verified value of " + id;
+    if (!refreshOnly) await store.append(child.id, { role: "tool", name: "browser_view",
+      text: JSON.stringify({ tab:id, url:"https://example.test/" + id, text:quote }) });
+    const item = { id, status: "verified", evidence: quote };
+    await inventory.update({ items: [item] });
+    early.observe(child, [{ id:"coverage", name:"task_brief", arguments:{ op:"coverage", items:[item] } }], [{ value:{ ok:true } }]);
+    await tick();
+  };
+  await record("A");
+  await record("B");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.covers[0].id)), [["A"], ["B"]]);
+  await record("A", true);
+  finish[1]();
+  await tick(0);
+  assert.equal(requests.length, 2);
+  finish[0]();
   await tick(0);
   assert.equal(requests.length, 2);
   assert.equal(early.progress.checkedReceipts, 2);
-  early.invalidate();
+});
+
+test("stopped phase, superseding coverage and stale frame cannot add hints in flight", async t => {
+  const { root, store, task, early, phase, tick, respond, requests } = await fixture(t);
+  const child = await phase();
+  const reached = await store.append(child.id, { role: "tool", name: "read", text: "current source" });
+  task.cycleBoundarySeq = 0;
+  let finish!: () => void;
+  respond(async input => new Promise(resolve => { finish = () => resolve(accept(input)); }));
+  early.phase(child.id, "current " + child.id + "#" + reached.seq);
+  await tick();
+  assert.equal(requests.length, 1);
+  await store.clearSessionHistory(child.id);
   finish();
   await tick(0);
   assert.equal(early.progress.checkedReceipts, 0);
+  assert.equal(early.notice(), "");
 });
 
 test("a helper write keeps remote receipts through a host resume, never local checks or a final verdict", async t => {
@@ -268,14 +329,14 @@ test("a helper write keeps remote receipts through a host resume, never local ch
   }
   early.phase(child.id, "version 5");
   await tick();
-  assert.equal(early.progress.checkedReceipts, 3);
+  assert.equal(early.progress.checkedReceipts, 2);
   early.observe(root, [{ name: "write", id: "e", arguments: { path: ".tmp/check.py" } }], [{ value: "ok" }]);
   assert.equal(early.progress.checkedReceipts, 1);
-  assert.equal(early.progress.invalidatedReceipts, 2);
+  assert.equal(early.progress.invalidatedReceipts, 1);
   const attempts: ReviewAttempt[] = [];
   await review.check(task, [], delivery, attempts);
   assert.equal(attempts[0].precheckResult, "checked");
-  assert.equal(attempts[0].verifiedReceipts, 3);
+  assert.equal(attempts[0].verifiedReceipts, 2);
   assert.equal(attempts[1].reusedReceipts, 1);
   await early.close();
   task.answer = "上次正文已保存，请重提交付";
@@ -321,7 +382,7 @@ test("an edit racing a batch cannot restore a stale read and changed raw observa
   await store.append(child.id, { role: "tool", name: "browser_view", text: JSON.stringify(page) });
   let finish!: () => void;
   respond(async input => new Promise(resolve => { finish = () => resolve(accept(input)); }));
-  early.phase(child.id, "check");
+  early.phase(child.id, "check " + child.id + "#1 " + child.id + "#2");
   await tick();
   early.observe(root, [{ name: "edit", id: "e", arguments: {} }], [{ value: "ok" }]);
   finish();
