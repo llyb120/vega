@@ -34,7 +34,9 @@ export function shellLocation(command:string,b:Binding) {
 const names=/^(?:(?:npm|pnpm|bun)(?: run)? (?:test|check|build|lint)(?::[A-Za-z0-9_-]{1,25})?|yarn (?:test|check|build|lint)|cargo (?:test|check|build)|go (?:test|build)|pytest|tsc|node --(?:test|check)|node --import tsx --test|(?:\.\/)?node_modules\/\.bin\/tsx --test|git diff --check)$/;
 // Fixed executable+entry point and literal file arguments only. Help/version,
 // code injection, shell expansions, redirections and branches are not tests.
+export const NOVA_DEFAULT_GIT_CHECK = "git show --check HEAD";
 const checked=(s:string)=>{
+  if (s.trim() === NOVA_DEFAULT_GIT_CHECK) return NOVA_DEFAULT_GIT_CHECK;
   const m=/^((?:npm|pnpm|yarn|bun)(?: run)? [\w:-]+|cargo \w+|go \w+|pytest|tsc|node --(?:test|check)|node --import tsx --test|(?:\.\/)?node_modules\/\.bin\/tsx --test|git diff --check)((?: +[\w./@-]+)*)$/.exec(s.trim());
   if (!m || !names.test(m[1])) return;
   const args=m[2].trim().split(/ +/).filter(Boolean);

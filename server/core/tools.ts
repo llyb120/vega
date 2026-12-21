@@ -41,7 +41,7 @@ import {
 import { resolveGitIdentityFallbackEnv, wrapLocalCommandWithEnv } from "./git-identity";
 import type { MemoryOrigin } from "./memory";
 import sharp from "sharp";
-import { beforeVerification, checkKey } from "./nova-git";
+import { beforeVerification, checkKey, workspace } from "./nova-git";
 import {
   DEFAULT_MAX_IMAGE_PIXELS,
   DEFAULT_MODEL_MAX_EDGE,
@@ -1850,18 +1850,23 @@ export class Tools {
             assert(task?.novaVerify && task.status==="running" && task.cwd===this.session.cwd && !task.revision &&
               !task.supplementPending && (this.session.phaseParent || this.session.id)===task.workSession &&
               JSON.stringify(task.novaVerify.checks)===JSON.stringify(this.session.novaChecks),"验收任务或执行端已改变");
-            await beforeVerification(this.engine.store,owner,employeeId,task);
+            const grant = await beforeVerification(this.engine.store,owner,employeeId,task);
             this.signal.throwIfAborted();
-            return task;
+            return {task, grant};
           };
-          const task=await current(), key=checkKey(task,command);
+          const {task, grant}=await current(), key=checkKey(task,command);
           // An interrupted re-run must not reuse the previous successful receipt.
           await this.engine.store.save("nova-check",key,{command,session:this.session.id,startedAt:Date.now()});
           // Same foreground timeout, abort and process cleanup as Vega, but no shell,
           // free-form argv, cwd, inherited service credentials, or background controls.
-          const outcome=await shell(task.cwd,{command},this.signal,this.emit,cloudFor({ownerId:owner}),
-            undefined,undefined,undefined,undefined,command.split(/ +/));
-          const now=await current();
+          const outcome = grant.autoSource
+            ? await workspace(owner,grant).defaultCheck(task.cwd,this.signal).then(
+                () => ({ value:{exitCode:0}, text:"内置 Git 提交空白检查通过；未运行项目测试" } as Outcome),
+                () => ({ value:{exitCode:1}, error:true, text:"内置 Git 提交空白检查未通过或不可读取" } as Outcome),
+              )
+            : await shell(task.cwd,{command},this.signal,this.emit,cloudFor({ownerId:owner}),
+                undefined,undefined,undefined,undefined,command.split(/ +/));
+          const {task: now}=await current();
           assert(checkKey(now,command)===key,"送验版本已改变");
           const {scope}=shellLocation(command,{side:"cloud",cwd:task.cwd,windows:process.platform==="win32"});
           outcome.shellEvidence={scope};

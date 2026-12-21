@@ -13,11 +13,13 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { authenticateExternalMcp, externalMcpApi, readExternalReply } from "../server/core/external-mcp";
+import { DEFAULT_NOVA_CHECK } from "../server/core/nova-git";
 import { externalMcpResponse } from "../server/core/external-mcp-server";
 
 const root = mkdtempSync(join(tmpdir(), "nova-acceptance-"));
-const repo = join(root, "origin.git"),
-  source = join(root, "app");
+const automatic = process.env.VEGA_NOVA_FIXTURE_AUTOMATIC === "1";
+const source = join(root, "app"), repo = join(automatic ? source : root, "origin.git");
+const command = automatic ? DEFAULT_NOVA_CHECK : "node --test acceptance.test.cjs";
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
 
 git(root, "init", "-b", "main", source);
@@ -30,6 +32,7 @@ if(process.env.VEGA_NOVA_FIXTURE_SCHEDULER) writeFileSync(join(source,"acceptanc
 git(source, "add", ".");
 git(source, "commit", "-m", "baseline");
 git(root, "clone", "--bare", "--local", source, repo);
+if (automatic) writeFileSync(join(source, ".git", "info", "exclude"), "origin.git/\n");
 const store = await Store.open(":memory:");
 const engine = await Engine.create(
   store,
@@ -38,7 +41,7 @@ const engine = await Engine.create(
 );
 engine.employee.closed = true;
 const auth = new Auth(store, "");
-const user = { id: "test", username: "fixture", role: "operator" as const, disabled: false, createdAt: 0, lastLogin: 0 };
+const user = { id: "test", username: "fixture", role: automatic ? "admin" as const : "operator" as const, disabled: false, createdAt: 0, lastLogin: 0 };
 await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", user.id, user.username, "x", user.role, 0, Date.now(), 0);
 await store.put("config", {
   scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"], planner:["fixture/model"],verifier:["fixture/model"] },
@@ -50,7 +53,7 @@ await store.put("config", {
     },
   },
 });
-const target = (await engine.employee.create({ name: "Nova fixture" }, user.id)).id as string;
+const target = (await engine.employee.create({ name: "Nova fixture", ...(automatic && {cwd:source}) }, user.id)).id as string;
 const employee = await engine.employee.for(target);
 if(process.env.VEGA_NOVA_FIXTURE_SCHEDULER === "new")
   await employee.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:user.id});
@@ -63,7 +66,8 @@ const issued = (await externalMcpApi(
   "http://127.0.0.1",
 )) as { token: string; config: { id: string } };
 const configId = issued.config.id;
-process.env.VEGA_NOVA_GRANTS = JSON.stringify([
+if (automatic) delete process.env.VEGA_NOVA_GRANTS;
+else process.env.VEGA_NOVA_GRANTS = JSON.stringify([
   {
     configId,
     employeeId: target,
@@ -73,8 +77,8 @@ process.env.VEGA_NOVA_GRANTS = JSON.stringify([
     actions: ["read", "verify", "take"],
   },
 ]);
-const pickup = join(root, "pickup");
-git(root, "clone", repo, pickup);
+const pickup = automatic ? source : join(root, "pickup");
+if (!automatic) git(root, "clone", repo, pickup);
 writeFileSync(join(pickup, "sample.txt"), "unfinished\n");
 writeFileSync(join(pickup, "extra.txt"), "done\n");
 const deferred = await employee.intake({
@@ -114,11 +118,11 @@ engine.providers.chat = async (_model, _sys, messages, _tools, _sig, _emit, sid,
     if (n === 1)
       return {
         role: "assistant",
-        calls: [{ id: "check", name: "bash", arguments: { command: "node --test acceptance.test.cjs" } }],
+        calls: [{ id: "check", name: "bash", arguments: { command } }],
       };
-    return { role: "assistant", text: "node --test acceptance.test.cjs 校验 sample.txt 通过。" };
+    return { role: "assistant", text: command + " 通过。" };
   }
-  if (n === 1 && session.asyncCoordinator) return {role:"assistant",calls:[{id:"root-check",name:"bash",arguments:{command:"node --test acceptance.test.cjs"}}]};
+  if (n === 1 && session.asyncCoordinator) return {role:"assistant",calls:[{id:"root-check",name:"bash",arguments:{command}}]};
   if (n === 1)
     return {
       role: "assistant",
@@ -126,7 +130,7 @@ engine.providers.chat = async (_model, _sys, messages, _tools, _sig, _emit, sid,
         {
           id: "check-code",
           name: "code_agent",
-          arguments: { task: "运行 node --test acceptance.test.cjs 确认 sample.txt 内容正确，不改文件。" },
+          arguments: { task: "运行 " + command + "，不改文件。" },
         },
       ],
     };
@@ -157,7 +161,7 @@ engine.providers.chat = async (_model, _sys, messages, _tools, _sig, _emit, sid,
         name: "task_complete",
         arguments: {
           summary: "[PASS] sample.txt 已通过验收",
-          evidence: "node --test acceptance.test.cjs 退出码 0，sample.txt 与预期一致",
+          evidence: command + " 退出码 0",
           deliverableRefs: [],
         },
       },
@@ -196,12 +200,12 @@ const server = createServer(async (req, res) => {
   try {
     const parts: Buffer[] = [];
     for await (const chunk of req) parts.push(Buffer.from(chunk));
-    const rpc = JSON.parse(Buffer.concat(parts).toString());
+    const rpc = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : {};
     if (rpc.params?.name === "nova_result" && rpc.params.arguments?.taskId) await advanceChat(rpc.params.arguments.taskId);
     const request = new Request("http://127.0.0.1" + req.url, {
-      method: "POST",
+      method: req.method || "POST",
       headers: req.headers as Record<string, string>,
-      body: Buffer.concat(parts),
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(parts),
     });
     const response = await externalMcpResponse(request, { engine, auth, configId });
     res.writeHead(response.status, Object.fromEntries(response.headers));
