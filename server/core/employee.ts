@@ -33,6 +33,7 @@ import { assertAndReserveBotInTx, BotLimitError, getBotCreationSnapshot, getBotP
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { extractGitAuditEvidence, type GitAuditEvidence } from "./agent-phase";
+import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
@@ -1975,42 +1976,9 @@ export class Employee {
     );
     return entry;
   }
-  /** Merge per-repo Git baseline & remote-ref snapshots across ancestor tasks in the same chain plus this task. */
-  async getChainGitSnapshots(taskId: string): Promise<Record<string, GitRepoSnapshot>> {
-    const task = await this.findTask(taskId);
-    if (!task) return {};
-    const merged: Record<string, GitRepoSnapshot> = {};
-    const applySnapshotMap = (map: Record<string, GitRepoSnapshot> | undefined) => {
-      if (!map) return;
-      for (const [dir, snap] of Object.entries(map)) {
-        if (!snap || !dir) continue;
-        const prev = merged[dir];
-        if (!prev) {
-          merged[dir] = {
-            ...snap,
-            remoteRefs: { ...(snap.remoteRefs || {}) },
-            ...(snap.pushedBranches ? { pushedBranches: [...snap.pushedBranches] } : {}),
-          };
-          continue;
-        }
-        const pushed = [...new Set([...(prev.pushedBranches || []), ...(snap.pushedBranches || [])])].slice(-16);
-        merged[dir] = {
-          ...prev,
-          ...snap,
-          remoteRefs: { ...(prev.remoteRefs || {}), ...(snap.remoteRefs || {}) },
-          ...(pushed.length ? { pushedBranches: pushed } : {}),
-        };
-      }
-    };
-    if (task.chainId) {
-      const chainNodes = sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId));
-      for (const node of chainNodes) {
-        if (node.id === task.id) continue;
-        applySnapshotMap(node.gitSnapshots);
-      }
-    }
-    applySnapshotMap(task.gitSnapshots);
-    return merged;
+  /** A branch snapshot contributes operational constraints only to the task that observed it. */
+  async getFrameGitSnapshots(taskId: string): Promise<Record<string, GitRepoSnapshot>> {
+    return (await this.findTask(taskId))?.gitSnapshots || {};
   }
   /** Persist/merge compact per-repo Git snapshots (capped to 16 repos) on the task. */
   async recordGitSnapshots(taskId: string, snapshots: Record<string, GitRepoSnapshot>): Promise<void> {
@@ -9681,7 +9649,8 @@ export class Employee {
               checkpointSeq = checkpoint.through;
               // Carry only the working notes. Coverage, phase status and proof belong to the new delivery.
               const brief = await loadTaskBrief(this.store, checkpoint.source.id);
-              const inherited = brief.notes.filter(n => n.updatedAt <= (parent.finishedAt || 0));
+              const inherited = brief.notes.filter(n => n.updatedAt <= (parent.finishedAt || 0))
+                .map(n=>({...n,inheritedFromTask:n.inheritedFromTask || parent.id}));
               if (inherited.length) await this.store.save(TASK_BRIEF_KIND, created.id, {
                 parentSession: created.id, taskId: planned.id, notes: inherited, phases: [], updatedAt: Date.now(),
               });
@@ -9780,7 +9749,7 @@ export class Employee {
         }
         const source = prof.chatSession && current.chatSource?.session === prof.chatSession ? await this.store.message(prof.chatSession, current.chatSource.seq) : undefined;
         const quoted = source?.quote && await this.store.message(prof.chatSession!, source.quote.seq);
-        const taskInput = { artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
+        const taskInput = { frameReferenceV1: undefined as true | undefined, artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
         // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
         const deltaSupplement = previous.answer !== undefined && taskInput.answer.startsWith(previous.answer) ? taskInput.answer.slice(previous.answer.length).trim() : taskInput.answer;
         const recalledMemories = taskMemories(prof.memories as MemoryRecord[], current, scene, prof.cwd, now);
@@ -9881,11 +9850,17 @@ export class Employee {
       const reviewSources = new Map<string, Task>();
       let chainNodes: Task[] = [];
       if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {
-        if (task.chainId) chainNodes = sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId));
-        const base = task.parentId ? (chainNodes.find((item) => item.id === task.parentId) ?? await this.findTask(task.parentId)) : undefined;
-        const abandoned = task.retryOf ? (chainNodes.find((item) => item.id === task.retryOf) ?? await this.findTask(task.retryOf)) : undefined;
-        for (const node of [base, abandoned, ...chainAncestors(chainNodes, task.id).reverse()]) {
-          if (node) reviewSources.set(node.id, node);
+        const sameScope = (n: Task | undefined): n is Task => !!n &&
+          n.group?.groupId===task.group?.groupId &&
+          (n.execution?.ownerId || initial.ownerId)===(task.execution?.ownerId || initial.ownerId);
+        if (task.chainId) chainNodes = sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId)).filter(sameScope);
+        const findRef = async (id: string | undefined) => {
+          const found = id ? chainNodes.find(n=>n.id===id) ?? await this.findTask(id) : undefined;
+          return sameScope(found) ? found : undefined;
+        };
+        const [base,abandoned] = await Promise.all([findRef(task.parentId),findRef(task.retryOf)]);
+        for (const node of [base,abandoned,...chainAncestors(chainNodes,task.id).reverse()]) {
+          if (node && node.id!==task.id) reviewSources.set(node.id,node);
         }
         if (base?.deliverableFiles?.length) {
           for (const file of base.deliverableFiles) {
@@ -9902,7 +9877,7 @@ export class Employee {
         if (checkpointSeq) {
           parts.push(`[继续对话] m${String(checkpointSeq).padStart(5, "0")} 及之前仅作历史背景，共享笔记仅作参考，旧授权、检查和专家编号均已结束。本次操作、刷新和验证须取得新回执。需要时重新委派。`);
         } else if (chainNodes.length) {
-          parts.push("任务链脉络：" + JSON.stringify(chainNodes.slice(-12).map((n) => ({
+          parts.push("历史任务脉络（仅供参考）：" + JSON.stringify([...reviewSources.values()].slice(0,12).map((n) => ({
             seq: n.chainSeq,
             id: n.id,
             status: n.status,
@@ -9943,17 +9918,19 @@ export class Employee {
             plan: abandoned.plan?.length ? abandoned.plan : undefined,
           }));
         }
-        const chainSnapshots = await this.getChainGitSnapshots(task.id);
-        const snapshotLine = formatChainGitSnapshotContext(chainSnapshots);
-        if (snapshotLine) parts.push(snapshotLine);
-        if (parts.length) {
-          const guard = abandoned
-            ? "本任务为替代原分支的重做分支；请结合原分支取消/失败原因避免重蹈覆辙，执行前先核对工作区与外部状态，不重放不可逆操作。"
-            : "前置任务已完成并冻结，不得改动其历史交付物；在其成果基础上完成本次新要求，不重复已完成步骤与已执行的不可逆提交/发送。";
-          const gitChainRule =
-            "代码分支延续规则（硬约束）：任务链涉及代码修改时，先显式 fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，失败须先排查凭据/网络，严禁基于陈旧缓存引用决策）并核对工作区当前分支与远端状态：若正常同步或快进，优先沿用前置任务的原功能分支（及其 worktree）继续开发；若发现远端发生了非快进历史重建/强推或原推送分支已消失，严禁盲目覆盖本地（可能是本地干净而远端建错）也严禁把旧本地历史盲目合并/推回远端（可能是本地已脏而远端已重建），必须双向核对本地与远端基线血统及 git cherry 补丁差异并通过 task_ask_user 请用户拍板，切换前先保留本地只读备份分支。确需新建功能分支时，只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线切出，严禁以多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非该分支本身即本仓唯一主干或用户明确要求）作为功能分支切出基线或反向合入功能分支。";
-          chainContext = `\n[${checkpointSeq ? "上次交付" : "前置任务链上下文"}]（${guard} ${gitChainRule}）\n` + parts.join("\n");
+        for (const node of [...reviewSources.values()].slice(0,3)) {
+          const snapshotLine = formatChainGitSnapshotContext(node.gitSnapshots);
+          if (snapshotLine) parts.push("历史任务 "+node.id+" · "+snapshotLine);
         }
+        if (parts.length) {
+          chainContext = "\n["+(checkpointSeq ? "上次交付" : "前置任务链上下文")+"]（历史参考） "+FRAME_REFERENCE_RULE+"\n"+parts.join("\n");
+        }
+      }
+      // Append one short rule to already-open follow-up frames carrying
+      // obsolete launch text; do not rewrite their frozen provider prefix.
+      if (isFollowFrame(task) && !rowsBefore.some(m=>m.taskInput?.frameReferenceV1)) {
+        if (!chainContext) chainContext="\n[当前任务帧] "+FRAME_REFERENCE_RULE;
+        input.frameReferenceV1=true;
       }
       // Reuse the chain query on launch. On resume inject only changed versions,
       // including citations outside the parent chain and former silent wakes.
@@ -10002,7 +9979,7 @@ export class Employee {
           ? "\n在授权范围内连续执行，核实后直接用 task_complete 交付。无前置门禁、计划要求或分步产物时无需先列计划。"
           : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
-        if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到远端非快进重建/强推或远端分支已删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。任务链延续修改在分支未发生异常重建时优先复用原功能分支；新建功能分支只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
+        if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到本帧当前使用的远端分支发生非快进重建/强推或被删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。以上保护仅针对本帧明确使用的分支和基线，不检查或复活历史帧的已归档分支；新建功能分支以本帧已核对、仍适用的正式主干/发版基线或明确授权的活动分支 HEAD，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
         if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
           prompt += "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
         }

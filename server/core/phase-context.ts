@@ -43,6 +43,7 @@ export type TaskBriefNote = {
   title?: string;
   content: string;
   source?: string;
+  inheritedFromTask?: string;
   updatedAt: number;
 };
 

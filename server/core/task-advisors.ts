@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { sceneModels, type Config, type Model } from "./config";
+import { FRAME_REFERENCE_RULE, currentFrameNotes, isFollowFrame } from "./frame-evidence";
 import { loadTaskBrief } from "./phase-context";
 import { buildCoverageSummary } from "./coverage";
 import { AbortableSlotQueue } from "./slot-queue";
@@ -19,7 +20,7 @@ const advisorSystem = (principle: string) => [
   "不执行工具，不代替主模型操作，不声称已完成。证据不足时标明缺口。简洁回答，供主模型继续执行。",
 ].join("\n");
 const SYSTEM = advisorSystem("planner 给出可执行方案、可并行部分、依赖与验收范围。verifier 根据实际改动和证据检查错误、遗漏及最小补验方案。");
-const DESIGN_SYSTEM = advisorSystem("planner 给实现方案、设计约束和可观察的验收依据，不列任务步骤。verifier 只对照最新明确版本的方案和宿主证据判定实现是否对齐，不替代独立交付审计。");
+const DESIGN_SYSTEM = advisorSystem("planner 给实现方案、设计约束和可观察的验收依据，不列任务步骤。verifier 只对照当前任务帧最新方案和本帧实证判定是否对齐，不追认旧帧的方案，不替代独立交付审计。");
 
 type Backend = {
   config(): Promise<Config>;
@@ -39,6 +40,8 @@ export class TaskAdvisors {
     const cfg = await this.backend.config();
     const candidates = sceneModels(cfg, role);
     if (!candidates.length) throw new MissingAdviserConfiguration([role]);
+    const bound = (await this.store.employeeTask(this.root.taskId!))?.task;
+    const isolatedFrame = !!bound && isFollowFrame(bound) && this.root.codingDesignV2;
     let failure: unknown, sent = 0;
     for (const selection of candidates) {
       signal.throwIfAborted();
@@ -47,6 +50,7 @@ export class TaskAdvisors {
         const key = "adv-" + createHash("sha256").update(JSON.stringify([
           this.root.ownerId, this.root.employeeId, this.root.id, this.root.taskId, model.providerScope,
           model.providerUserId, model.provider, model.api, model.baseURL, model.localAuth, model.id,
+          ...(isolatedFrame ? ["frame-scoped-v1"] : []),
         ])).digest("hex").slice(0, 40);
         const lock = this.locks.get(key) ?? new AbortableSlotQueue(1);
         this.locks.set(key, lock);
@@ -61,10 +65,15 @@ export class TaskAdvisors {
           assert(task && task.workSession === this.root.id, "任务会话已变化");
           const turns = threads?.find(t => t.key === key)?.turns || [];
           const request: Message = { role: "user", text: this.redact.text(JSON.stringify({
-            role, question, goal: clip(task.text, 4000), supplement: task.answer?.slice(-2000),
-            notes: brief.notes.slice(-6).map(n => [n.key, clip(n.content, 480)]),
-            stages: brief.phases.slice(-6).map(p => [p.phaseSession, p.status, p.unmetChecks, p.resultSummary]),
-            coverage: brief.coverage && buildCoverageSummary(brief.coverage),
+            role, question,
+            ...(this.root.codingDesignV2 && {frame:{taskId:task.id,revision:task.revision || 0,session:this.root.id},
+              scope:FRAME_REFERENCE_RULE}),
+            ...(this.root.codingDesignV2 && role==="verifier" ? {} : {
+              goal:clip(task.text,4000), supplement:task.answer?.slice(-2000),
+              notes:currentFrameNotes(task,this.root,brief.notes).slice(-6).map(n=>[n.key,clip(n.content,480)]),
+              stages:brief.phases.slice(-6).map(p=>[p.phaseSession,p.status,p.unmetChecks,p.resultSummary]),
+              coverage:brief.coverage && buildCoverageSummary(brief.coverage),
+            }),
           })) };
           const history = [...turns, request];
           while (history.length > 1 && JSON.stringify(history).length > Math.min(42000, model.contextWindow / 2))

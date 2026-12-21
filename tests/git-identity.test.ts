@@ -318,7 +318,7 @@ test("E2E via Tools.bash: real git commits honor precedence across bot, group, p
           : undefined;
       },
       async claimWorkspace() { return true; },
-      async getChainGitSnapshots() { return {}; },
+      async getFrameGitSnapshots() { return {}; },
       async recordGitSnapshots() {},
       async consumeApprovedActions() { return false; },
       async isDivergenceAcknowledged() { return false; },
@@ -524,7 +524,7 @@ test("Local client bash path wraps command with env preamble only when git ident
     async profile() { return { id: "emp-a", name: "bota", ownerId: "u-1" }; },
     async findTask() { return undefined; },
     async claimWorkspace() { return true; },
-    async getChainGitSnapshots() { return {}; },
+    async getFrameGitSnapshots() { return {}; },
     async recordGitSnapshots() {},
     async consumeApprovedActions() { return false; },
     async isDivergenceAcknowledged() { return false; },

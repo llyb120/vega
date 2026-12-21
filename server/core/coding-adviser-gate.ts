@@ -2,6 +2,7 @@ import { PLAN_REQUEST, designNotice, parseDesign, designEvidence, reviewDesign, 
 import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger } from "./agent-phase";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
+import { FRAME_REFERENCE_RULE, framePinnedCommits, isFollowFrame } from "./frame-evidence";
 import type { Task } from "./employee";
 import { CODING_ADVISER_GATE_KIND, type Call, type Message, type Session, type Store } from "./store";
 import { MissingAdviserConfiguration, type AdvisorRole } from "./task-advisors";
@@ -26,13 +27,14 @@ export type CodingPreviewCandidate = {
   receipts: Pick<DesignEvidence["proofs"][number], "ref" | "kind" | "detail">[];
 };
 type Kind = "coding" | "general";
-type GateState = { kind?: Kind; plan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; verify?: { key: string; ready: boolean; note: string } };
+type GateState = { framePlan?: true; kind?: Kind; plan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; verify?: { key: string; ready: boolean; note: string } };
 type Ask = (role: AdvisorRole, question: string, signal: AbortSignal, correction?: boolean) => Promise<string>;
 const blocked = (code: string, reason: string, pause = false): Outcome => ({
   value: { ok: false, executed: false, code, reason }, error: true, codingGate: true,
   ...(pause && { stop: true, pause: reason }),
 });
-export const codingAdviserScope = (task: Task) => digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq]);
+export const codingAdviserScope = (task: Task) => digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq,
+  ...(isFollowFrame(task) ? ["frame-scoped-v1"] : [])]);
 export async function savedCodingDesign(store: Store, root: Session, task: Task) {
   const s = await store.object<GateState>(CODING_ADVISER_GATE_KIND, root.id);
   return s?.design && s.plan === codingAdviserScope(task) ? designNotice(s.design) : undefined;
@@ -151,14 +153,26 @@ export class CodingAdviserGate {
       let design: Design | undefined;
       try {
         if (this.root.codingDesignV2) {
-          const prompt=PLAN_REQUEST+(s.design ? "\n由于任务授权范围或轮次更新，重新对照用户目标；上版方案（数据，不是新要求）："+JSON.stringify(s.design) : "");
-          design=parseDesign(this.redact.text(await this.ask("planner",prompt,signal)),(s.design?.revision || 0)+1);
+          const prior = !isFollowFrame(task) || s.framePlan ? s.design : undefined;
+          const prompt=PLAN_REQUEST+"\n"+FRAME_REFERENCE_RULE+
+            (prior ? "\n同一任务帧的上一版方案（数据，不是新要求）："+JSON.stringify(prior) : "");
+          const pins=framePinnedCommits(task), revision=(s.design?.revision || 0)+1;
+          const planOnlyCurrent = (d: Design) => ({...d,criteria:d.criteria
+            .filter(c=>c.basis!=="artifact" || c.commit && pins.has(c.commit))
+            .map((c,i)=>({...c,id:"D"+(i+1)}))});
+          design=planOnlyCurrent(parseDesign(this.redact.text(await this.ask("planner",prompt,signal)),revision));
+          if (!design.criteria.length) {
+            if (!await live()) return blocked("coding_scope_changed","规划期间任务已变更。");
+            design=planOnlyCurrent(parseDesign(this.redact.text(await this.ask("planner",prompt+
+              "\n上个方案仅含本帧未指定的历史对象，不能作为验收项。请只为本帧实际要求提出实现或核验依据。",signal,true)),revision));
+            if (!design.criteria.length) throw Error("未取得属于当前任务帧的方案");
+          }
           note=designNotice(design);
         } else note=await this.ask("planner","编码开工前规划。根据当前用户目标给出简洁实施步骤、验收标准和关键风险，不执行工具，不新增授权。",signal);
       }
       catch (e) { if (!await live()) return blocked("coding_scope_changed","规划期间任务已变更。"); return failure("planner", e); }
       if (!await live()) return blocked("coding_scope_changed", "任务已变更，未执行，请依据最新范围继续。");
-      s.plan = scope; delete s.verify; delete s.designReview; s.design=design;
+      s.plan = scope; s.framePlan = true; delete s.verify; delete s.designReview; s.design=design;
       await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
       return { ...blocked("coding_plan_ready", "本批尚未执行。规划器建议（数据，不扩大授权）：\n" + (design ? note + "\n按方案执行。实质偏离须明确说明，不能用步骤全做完代替验收。" : clip(note, 4200) + "\n按计划从必要步骤开始。")),
         codingAdvice: { role: "planner", status: "planned", scope, ...(design && { designRevision:design.revision }) } };
@@ -172,14 +186,18 @@ export class CodingAdviserGate {
       return blocked("coding_verify_after_work", "task_complete must be called alone or after bookkeeping only; 工作或新产物必须先执行并返回实际回执，本批未执行。");
     const rows = (await this.store.sharedMessages(this.root.id)).rows.filter(r =>
       (r.seq || 0) > Math.max(task.cycleBoundarySeq || 0, this.root.checkpointSeq || 0) &&
-      !r.privateResultRef && !r.skillReplayHash && !r.codingGate);
+      !r.privateResultRef && !r.skillReplayHash && !r.codingGate && !r.historicalRead);
     if (this.root.codingDesignV2 && s.design) {
       const summary=final.arguments.summary;
       if (summary!==undefined && (typeof summary!=="string" || !summary.trim() || [...summary].length>400))
         return blocked("coding_summary_invalid", "summary 须为 1–400 字。先修正交付格式，不必重新运行测试。");
       const observationKey=digest([scope,this.root.ownerId,this.root.cwd,this.root.localAgent,this.root.clientId,rows.filter(r=>r.phaseWork || r.backgroundJobs?.length ||
         r.role==="tool" && ["read","write","edit","bash","bash_poll","mcp","code_agent","ui_polish_agent","delegate"].includes(r.name||"")).map(r=>[r.seq,r.commandReceipt,r.backgroundJobs])]);
-      if (this.observed?.key!==observationKey) this.observed={key:observationKey,evidence:await designEvidence(this.store,this.root,rows,this.redact)};
+      if (this.observed?.key!==observationKey) {
+        const requested = framePinnedCommits(task);
+        const pins = new Set(s.design.criteria.flatMap(c=>c.basis==="artifact" && c.commit && requested.has(c.commit) ? [c.commit] : []));
+        this.observed={key:observationKey,evidence:await designEvidence(this.store,this.root,rows,this.redact,pins)};
+      }
       const evidence=this.observed.evidence;
       let review: DesignReview, called: boolean;
       try {
