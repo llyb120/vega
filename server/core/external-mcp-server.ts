@@ -70,7 +70,7 @@ function toolResult(value: unknown) {
 }
 function toolFailure(error: unknown, handoff = false) {
   const message = handoff && /\b(?:ENOENT|EACCES|ENOTDIR|EISDIR|ELOOP|EPERM)\b/.test(String(error))
-    ? "仓库工作区不存在或不可访问，请确认这项任务的 Git 仓库"
+    ? "无法访问任务关联目录，请稍后重试"
     : error instanceof Error ? (handoff ? safeNovaLabel(error.message,1000) || "交接请求失败" : error.message) : "请求失败";
   const candidates = error instanceof TargetError ? error.candidates : undefined;
   return { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ error: message.slice(0, 1000), ...(candidates ? { candidates } : {}) }) }] };

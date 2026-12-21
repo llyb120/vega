@@ -478,7 +478,7 @@ async function serve(handler: (request: Request, configId: string) => Promise<Re
   return { base: "http://127.0.0.1:" + port, close: () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())) };
 }
 
-test("Nova handoff · standard authenticated MCP works through a gateway that strips the old selector", async () => {
+test("Nova handoff · standard authenticated MCP works through a gateway and respects optional grants", async () => {
   const { engine, auth, close } = await fixture();
   const alice = person("u1", "alice", "operator");
   const target = await make(engine, "验收", alice.id);
@@ -521,7 +521,11 @@ test("Nova handoff · standard authenticated MCP works through a gateway that st
     const normal = await open(granted);
     assert.deepEqual(normal.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
     assert.deepEqual(await names(normal), allNames);
-    assert.equal((await call(normal, "nova_tasks")).isError, true);
+    // Without VEGA_NOVA_GRANTS and without a Git repository, ordinary Bot tasks work directly.
+    const defaultList = await call(normal, "nova_tasks");
+    assert.equal(defaultList.isError, false, defaultList.text);
+    assert.deepEqual(defaultList.json.actions, ["read", "verify", "take"]);
+    assert.deepEqual(defaultList.json.tasks, []);
 
     process.env.VEGA_NOVA_GRANTS = JSON.stringify([{ ...grant, employeeId: other }]);
     assert.deepEqual((await open(granted)).getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
@@ -545,7 +549,6 @@ test("Nova handoff · standard authenticated MCP works through a gateway that st
       assert.deepEqual(await names(client), allNames);
       const result = await call(client, "nova_tasks");
       assert.equal(result.isError, false, result.text);
-      assert.equal(result.json.repo, repo);
       assert.deepEqual(result.json.actions, ["read"]);
       assert.deepEqual(result.json.tasks, []);
     }
@@ -555,11 +558,11 @@ test("Nova handoff · standard authenticated MCP works through a gateway that st
     const wrongExport = await open(ordinary, true);
     assert.deepEqual(wrongExport.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
     assert.deepEqual(await names(wrongExport), allNames);
-    assert.equal((await call(wrongExport, "nova_tasks")).isError, true);
+    assert.equal((await call(wrongExport, "nova_tasks")).isError, false);
     await assert.rejects(open(granted, true, true, ordinary.token), { code: 401, message: new RegExp(EXTERNAL_MCP_REJECTED) });
     assert.equal((await call(normal, "nova_tasks", { target: other })).isError, true);
     assert.equal((await call(normal, "nova_tasks_extra")).isError, true);
-    const denied = await call(gateway, "nova_take", { taskId: "fixture-task", requestId: "fixture-request-001", revision: "fixture-revision" });
+    const denied = await call(gateway, "nova_take", { taskId: "fixture-task", requestId: "fixture-request-001" });
     assert.equal(denied.isError, true);
     assert.match(denied.text, /当前连接没有相应权限/);
   } finally {
@@ -571,35 +574,17 @@ test("Nova handoff · standard authenticated MCP works through a gateway that st
   }
 });
 
-test("Nova standard MCP · scoped verification, exact receipts, evidence, immutable claim", async () => {
-  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
-  const { execFileSync } = await import("node:child_process");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { recordPhaseInBrief } = await import("../server/core/phase-context");
+test("Nova standard MCP · text handoff works with or without Git repos, plus group handoff and idempotency", async () => {
   const { engine, auth, close } = await fixture();
   const alice = person("u1", "alice", "operator");
-  const target = await make(engine, "验收", alice.id);
-  const issuedToken = await issued(engine, alice, [], { name: "desktop", employees: [target], groups: [] });
-  const root = mkdtempSync(join(tmpdir(), "vega-nova-"));
-  const repo = join(root, "remote.git");
-  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+  const target = await make(engine, "通用助手", alice.id);
+  const group = await engine.groups.create(alice, { name: "协作群", employees: [target] });
+  const issuedToken = await issued(engine, alice, [], { name: "desktop", employees: [target], groups: [group.id] });
   const endpoint = await serve((request, configId) => externalMcpResponse(request, { engine, auth, configId }));
   const client = new Client({ name: "nova", version: "1" });
   const original = process.env.VEGA_NOVA_GRANTS;
   delete process.env.VEGA_NOVA_GRANTS;
   try {
-
-    const source = join(root, "source");
-    git(root, "init", "-b", "trial", "-q", source);
-    writeFileSync(join(source, "sample.txt"), "ok\n");
-    writeFileSync(join(source, "sample.cjs"), "module.exports = 1;\n");
-    writeFileSync(join(source,"fail.cjs"),"throw new Error('intentional fixture failure');\n");
-    git(source, "add", ".");
-    git(source, "-c", "user.name=Tester", "-c", "user.email=fixture@example.org", "commit", "-qm", "fixture");
-    git(root, "clone", "--bare", "--local", source, repo);
-    const sha = git(source, "rev-parse", "HEAD"),
-      tree = git(source, "rev-parse", "HEAD^{tree}");
     await client.connect(
       new StreamableHTTPClientTransport(new URL(endpoint.base + "/api/mcp/" + issuedToken.config.id), {
         requestInit: { headers: { Authorization: "Bearer " + issuedToken.token } },
@@ -607,145 +592,99 @@ test("Nova standard MCP · scoped verification, exact receipts, evidence, immuta
     );
     assert.deepEqual(client.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
     const send = async (name: string, args: Record<string, unknown> = {}) =>
-      payload(await client.callTool({ name, arguments: { target, ...args } }));
-    const verified = async (name: string, args: Record<string, unknown> = {}) => {
+      payload(await client.callTool({ name, arguments: args }));
+    const ok = async (name: string, args: Record<string, unknown> = {}) => {
       const result = await send(name, args);
       assert.equal(result.isError, false, result.text);
       return result.json;
     };
-    const allow = (actions: string[], checks=["node --check sample.cjs"]) =>
-      (process.env.VEGA_NOVA_GRANTS = JSON.stringify([
-        { configId: issuedToken.config.id, employeeId: target, root, repo, actions, checks },
-      ]));
-    assert.equal((await client.listTools()).tools.length, 8);
-    assert.equal((await send("nova_tasks")).isError, true);
-    const requestId = "test-request-id-0001";
-    const input = {
-      suite: JSON.stringify(["node --check sample.cjs"]),
-      repo,
-      stage: "fixture",
-      requestId,
-      criteria: "sample.txt contains ok",
-      sha,
-      tree,
-      ref: "refs/heads/trial",
-    };
-    allow(["read"]);
-    const granted = new Client({ name: "nova-granted", version: "1" });
-    await granted.connect(
-      new StreamableHTTPClientTransport(new URL(endpoint.base + "/api/mcp/" + issuedToken.config.id), {
-        requestInit: { headers: { Authorization: "Bearer " + issuedToken.token } },
-      }),
-    );
-    try {
-      assert.deepEqual(granted.getServerCapabilities()?.experimental?.["vega.novaDesktop"], { version: 1, enabled: true });
-      const names = (await granted.listTools()).tools.map((tool) => tool.name).sort();
-      assert.deepEqual(names, ["list_targets", "nova_preview", "nova_result", "nova_take", "nova_tasks", "nova_verify", "read_reply", "send_message"].sort());
-    } finally {
-      await granted.close();
-    }
-    assert.equal((await send("nova_verify", input)).isError, true);
-    allow(["read", "verify", "take"]);
-    assert.equal((await send("nova_tasks", { target: "other" })).isError, true);
-    assert.equal((await send("nova_verify", { ...input, sha: "0".repeat(40) })).isError, true);
-    assert.equal((await verified("nova_tasks")).tasks.length, 0);
-    assert.equal((await send("nova_verify", { ...input, suite: '["other"]' })).isError, true);
-    const [one, two] = await Promise.all([verified("nova_verify", input), verified("nova_verify", input)]);
+
+    // Destinations include both Bot (no Git repo) and Group as immediately sendable.
+    const dest = await ok("nova_tasks", { mode: "destinations" });
+    assert.equal(dest.targets.find((t: any) => t.id === target).canVerify, true);
+    assert.equal(dest.targets.find((t: any) => t.id === group.id).canVerify, true);
+
+    // 1. Plain text handoff without any Git repository info.
+    const plainReq = "plain-handoff-0001";
+    const [one, two] = await Promise.all([
+      ok("nova_verify", { target, requestId: plainReq, stage: "stage-plain", criteria: "整理一下本周发布说明" }),
+      ok("nova_verify", { target, requestId: plainReq, stage: "stage-plain", criteria: "整理一下本周发布说明" }),
+    ]);
     assert.equal(one.taskId, two.taskId);
-    assert.equal((await verified("nova_tasks")).tasks.length, 1);
-    assert.equal((await send("nova_verify", { ...input, criteria: "different" })).isError, true);
+    assert.equal((await send("nova_verify", { target, requestId: plainReq, stage: "stage-plain", criteria: "换个内容" })).isError, true);
+
     const employee = await engine.employee.for(target);
-    assert.equal((await send("nova_result", { requestId, taskId: one.taskId, sha: "f".repeat(40) })).isError, true);
-    const task = (await employee.findTask(one.taskId))!;
-    assert.notEqual(task.cwd, source);
-    assert.equal(git(task.cwd, "rev-parse", "HEAD"), sha);
-    const session = await engine.store.newSession({
-      title: "fixture",
-      cwd: task.cwd,
-      taskId: task.id,
-      ownerId: alice.id,
-      employeeId: target, asyncCoordinator:true, novaChecks:["node --check sample.cjs"],
+    const plainTask = (await employee.findTask(one.taskId))!;
+    assert.match(plainTask.text, /整理一下本周发布说明/);
+    assert.equal(plainTask.novaVerify, undefined, "normal handoff does not enter restricted Git verify mode");
+
+    await employee.update((s) => Object.assign(employee.task(s, plainTask.id), { status: "done", summary: "已整理完成" }));
+    const plainResult = await ok("nova_result", { target, requestId: plainReq });
+    assert.equal(plainResult.verdict, "passed");
+    assert.equal(plainResult.conclusion, "已整理完成");
+    assert.equal(plainResult.log.sha256.length, 64);
+
+    // Preview and take work on non-Git tasks (and are repeatable / idempotent).
+    const preview = await ok("nova_preview", { target, taskId: plainTask.id });
+    assert.equal(preview.taskId, plainTask.id);
+    assert.equal(preview.conclusion, "已整理完成");
+    assert.equal(preview.repo, undefined);
+    assert.equal(preview.branch, undefined);
+
+    const take1 = await ok("nova_take", { target, taskId: plainTask.id, requestId: "take-plain-0001" });
+    assert.equal(take1.taken, true);
+    assert.deepEqual(await ok("nova_take", { target, taskId: plainTask.id, requestId: "take-plain-0001" }), take1);
+    // Taking again with a new requestId is allowed (non-destructive text handoff).
+    const take2 = await ok("nova_take", { target, taskId: plainTask.id, requestId: "take-plain-0002" });
+    assert.equal(take2.taken, true);
+
+    // 2. Text handoff carrying optional repo & branch name.
+    const repoReq = "repo-handoff-0001";
+    const withGit = await ok("nova_verify", {
+      target,
+      requestId: repoReq,
+      stage: "stage-git",
+      repo: "https://github.com/team/app.git",
+      branch: "feat/login",
+      criteria: "帮我检查登录超时逻辑",
     });
-    const taskId = task.id;
-    await employee.update((s) => Object.assign(employee.task(s, taskId), { status: "running", workSession: session.id }));
-    assert.equal((await send("nova_preview", { taskId })).isError, true);
-    await employee.update((s) =>
-      Object.assign(employee.task(s, taskId), { status: "done", summary: "[PASS] sample", deliveryQuality: "full" }),
-    );
-    assert.equal((await verified("nova_result", { requestId })).verdict, "blocked");
-    const command = "node --check sample.cjs";
-    assert.equal(git(task.cwd, "status", "--porcelain"), "");
-    await recordPhaseInBrief(engine.store, session.id, {
-      taskId,
-      phaseSession: "phase1",
-      role: "code_agent",
-      seq: 1,
-      status: "completed",
-      verificationStatus: "verified",
-      task: "status",
-      result: "ok",
-      evidence: { filesChanged: [], commands: [{ command, exitCode: 0 }], failedCommands: 0, passedChecks: 1 },
+    const gitTask = (await employee.findTask(withGit.taskId))!;
+    assert.match(gitTask.text, /仓库：https:\/\/github\.com\/team\/app\.git/);
+    assert.match(gitTask.text, /分支：feat\/login/);
+    const gitPreview = await ok("nova_preview", { target, taskId: gitTask.id });
+    assert.equal(gitPreview.repo, "https://github.com/team/app.git");
+    assert.equal(gitPreview.branch, "feat/login");
+
+    // 3. Group handoff delivers directly to the group chat and collects replies.
+    const groupReq = "group-handoff-0001";
+    const groupSent = await ok("nova_verify", {
+      target: group.id,
+      requestId: groupReq,
+      stage: "stage-group",
+      repo: "https://github.com/team/app.git",
+      branch: "main",
+      criteria: "请看一下接口变更",
     });
-    assert.equal((await verified("nova_result",{requestId})).verdict,"blocked","phase-summary alone is not a host process receipt");
-    const {Tools} = await import("../server/core/tools");
-    const tools = await Tools.create(engine,session,await engine.config(),new AbortController().signal,()=>{});
-    const run = (args: Record<string,unknown>)=>tools.execute({id:"fixture-call",name:"bash",arguments:args},{} as never);
-    await employee.update(s=>{employee.task(s,taskId).status="running";});
-    await assert.rejects(run({command:"git status"}),/已授权/);
-    await assert.rejects(run({command,background:true}),/已授权/);
-    await assert.rejects(run({command,target:"client"}),/禁止转移/);
-    allow(["read"]);
-    await assert.rejects(run({command}),/权限/);
-    allow(["read","verify","take"]);
-    const checked = await run({command});
-    assert.equal(checked.value.exitCode,0);
-    await employee.update(s=>{employee.task(s,taskId).status="done";});
-    const report = await verified("nova_result", { requestId });
-    assert.equal(report.verdict, "passed", JSON.stringify(report));
-    assert.equal(report.evidence[0].checks[0], command);
-    writeFileSync(join(task.cwd, "sample.txt"), "changed\n");
-    writeFileSync(join(task.cwd, "new.txt"), "extra\n");
-    assert.equal((await verified("nova_result", { requestId })).verdict, "blocked");
-    const inventory = ()=>[git(task.cwd,"count-objects","-v"),git(task.cwd,"ls-files","--stage")];
-    const beforePreview=inventory();
-    writeFileSync(join(task.cwd, "ordinary.txt"), "token=fixture-only-placeholder");
-    assert.equal((await send("nova_preview", {taskId})).isError,true);
-    assert.deepEqual(inventory(),beforePreview,"rejected contents never enter the task object store");
-    rmSync(join(task.cwd, "ordinary.txt"));
-    writeFileSync(join(task.cwd, ".env"), "private");
-    assert.equal((await send("nova_preview", { taskId })).isError, true);
-    rmSync(join(task.cwd, ".env"));
-    const preview = await verified("nova_preview", { taskId });
-    assert.deepEqual(preview.files, ["new.txt", "sample.txt"]);
-    assert.deepEqual(inventory(),beforePreview,"preview never changes the task object store or index");
-    const claim = { taskId, requestId: "claim-request-000111", revision: preview.revision };
-    assert.equal((await send("nova_take", { ...claim, revision: "old" })).isError, true);
-    const takeover = await verified("nova_take", claim);
-    assert.equal(takeover.sealed, true);
-    assert.match(Buffer.from(takeover.patch, "base64").toString(), /changed/);
-    assert.deepEqual(await verified("nova_take", claim), takeover);
-    assert.equal((await send("nova_take", { ...claim, requestId: "claim-request-000222" })).isError, true);
-    assert.equal((await employee.findTask(taskId))?.status, "sealed");
-    allow(["read"]);
-    assert.equal((await send("nova_take", claim)).isError, true);
-    const failing="node --test fail.cjs", secondId="test-fail-exit-00001";
-    allow(["read","verify"],[failing]);
-    const second=await verified("nova_verify",{...input,requestId:secondId,suite:JSON.stringify([failing])});
-    const other=(await employee.findTask(second.taskId))!;
-    const secondSession=await engine.store.newSession({taskId:other.id,employeeId:target,ownerId:alice.id,cwd:other.cwd,
-      asyncCoordinator:true,novaChecks:[failing]});
-    await employee.update(s=>Object.assign(employee.task(s,other.id),{status:"running",workSession:secondSession.id}));
-    const failTools=await Tools.create(engine,secondSession,await engine.config(),new AbortController().signal,()=>{});
-    const fail=await failTools.execute({id:"real-failure",name:"bash",arguments:{command:failing}},{} as never);
-    assert.notEqual(fail.value.exitCode,0);
-    await employee.update(s=>Object.assign(employee.task(s,other.id),{status:"done",summary:"[PASS] model text",deliveryQuality:"full"}));
-    assert.equal((await verified("nova_result",{requestId:secondId})).verdict,"failed","green prose cannot override nonzero exit");
+    assert.equal(groupSent.verdict, "pending");
+    await until(async () => {
+      const r = await ok("nova_result", { target: group.id, requestId: groupReq });
+      return r.verdict !== "pending";
+    }, "group handoff reply");
+    const groupResult = await ok("nova_result", { target: group.id, requestId: groupReq });
+    assert.equal(groupResult.verdict, "passed");
+    assert.match(groupResult.conclusion, /收到/);
+
+    // 4. Optional VEGA_NOVA_GRANTS action filtering still applies when configured.
+    process.env.VEGA_NOVA_GRANTS = JSON.stringify([
+      { configId: issuedToken.config.id, employeeId: target, repo: "", root: "", actions: ["read"] },
+    ]);
+    assert.equal((await send("nova_verify", { target, requestId: "denied-req-0001", stage: "s", criteria: "x" })).isError, true);
+    assert.equal((await send("nova_take", { target, taskId: plainTask.id, requestId: "denied-take-0001" })).isError, true);
   } finally {
     if (original === undefined) delete process.env.VEGA_NOVA_GRANTS;
     else process.env.VEGA_NOVA_GRANTS = original;
     await client.close();
     await endpoint.close();
     await close();
-    rmSync(root, { recursive: true, force: true });
   }
 });

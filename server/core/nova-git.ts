@@ -35,6 +35,103 @@ function isGrant(value: unknown): value is Grant {
 
 export const DEFAULT_NOVA_CHECK = NOVA_DEFAULT_GIT_CHECK;
 
+export type DetectedGitInfo = { repo?: string; branch?: string; ref?: string; sha?: string };
+
+/** Strip embedded HTTP credentials and reject control characters or server-local paths. */
+export function sanitizeRepoUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500 || /[\r\n\0]/.test(trimmed)) return undefined;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      u.username = "";
+      u.password = "";
+      u.search = "";
+      u.hash = "";
+      return u.href;
+    } catch {
+      return undefined;
+    }
+  }
+  if (/^git@[a-zA-Z0-9.-]+:[a-zA-Z0-9_./-]+$/.test(trimmed)) return trimmed;
+  return undefined;
+}
+
+/**
+ * Best-effort, read-only Git context detection for a task directory.
+ * Never throws and never exposes server-local paths or credentials.
+ */
+export async function detectGitInfo(ownerId: string, cwd?: string): Promise<DetectedGitInfo> {
+  if (!cwd || !isAbsolute(cwd)) return {};
+  const cloud = cloudFor({ ownerId });
+  if (cloud) {
+    try {
+      const root = await cloud.rootCwd();
+      if (!within(root, cwd)) return {};
+    } catch {
+      return {};
+    }
+  }
+  const runGit = async (args: string[]) => {
+    const flags = [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.attributesFile=/dev/null",
+      ...args,
+    ];
+    const vars = {
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_ATTR_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
+    };
+    const launched = cloud?.launch("/usr/bin/git", flags, cwd, vars) || {
+      command: "git",
+      args: flags,
+      cwd,
+      env: { PATH: process.env.PATH, ...vars },
+    };
+    const { stdout } = await exec(launched.command, launched.args, {
+      cwd: launched.cwd,
+      env: launched.env,
+      encoding: "utf8",
+      timeout: 3000,
+      maxBuffer: 64 * 1024,
+    });
+    return stdout.trim();
+  };
+  const info: DetectedGitInfo = {};
+  try {
+    const toplevel = await runGit(["rev-parse", "--show-toplevel"]);
+    if (!toplevel) return {};
+    if (!cloud && (within(process.cwd(), toplevel) || within(toplevel, process.cwd()))) return {};
+  } catch {
+    return {};
+  }
+  try {
+    const origin = await runGit(["remote", "get-url", "origin"]);
+    const repo = sanitizeRepoUrl(origin);
+    if (repo) info.repo = repo;
+  } catch { /* Non-git dir or no remote origin is normal. */ }
+  try {
+    const branch = await runGit(["symbolic-ref", "--short", "HEAD"]);
+    if (branch && /^[a-zA-Z0-9._/-]{1,200}$/.test(branch) && !branch.includes("..")) {
+      info.branch = branch;
+      info.ref = "refs/heads/" + branch;
+    }
+  } catch { /* Detached HEAD or non-git dir is normal. */ }
+  try {
+    const sha = await runGit(["rev-parse", "--verify", "HEAD"]);
+    if (fullSha(sha)) info.sha = sha;
+  } catch { /* Empty repo or non-git dir is normal. */ }
+  return info;
+}
+
 function defaultPath(profile?: {cwd?: string; executionCwds?: Record<string, string>}) {
   return profile?.executionCwds?.server || profile?.cwd;
 }

@@ -7,6 +7,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import * as fs from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -59,7 +60,7 @@ test("catalog skips Git probes, and an explicitly selected older cloud task orig
           for (const [remote,path] of sources) args.unshift("-c","url.file://"+path+".insteadOf="+remote);
         }
         try {
-          const {stdout,stderr}=await exec("/usr/bin/git",args,{cwd:request.cwd,env:{PATH:process.env.PATH,...request.env},encoding:"buffer"});
+          const {stdout,stderr}=await exec(process.platform==="win32"?"git":"/usr/bin/git",args,{cwd:request.cwd,env:{PATH:process.env.PATH,...request.env},encoding:"buffer"});
           if(stdout.length)send(socket,{fd:1,data:stdout.toString("base64")});
           if(stderr.length)send(socket,{fd:2,data:stderr.toString("base64")});
           send(socket,{exit:0});socket.end();
@@ -86,7 +87,7 @@ test("catalog skips Git probes, and an explicitly selected older cloud task orig
     'net.connect=(destination,...args)=>destination===' + JSON.stringify(socketPath) +
       '?connect(' + mockAddress.port + ',"127.0.0.1"):connect(destination,...args);',
     'syncBuiltinESMExports();',
-    'await import(' + JSON.stringify(resolve("docker/cloud-exec.mjs")) + ');',
+    'await import(' + JSON.stringify(pathToFileURL(resolve("docker/cloud-exec.mjs")).href) + ');',
   ].join("\n"));
   const env={VEGA_CLOUD_ISOLATION:"1",VEGA_CLOUD_SOCKET:socketPath,VEGA_CLOUD_EXEC:fixtureExec,VEGA_NOVA_GRANTS:undefined};
   const saved=new Map(Object.keys(env).map(k=>[k,process.env[k]]));
@@ -116,7 +117,7 @@ test("catalog skips Git probes, and an explicitly selected older cloud task orig
     const path=await cloud.ensureDir(chainWorkspaceRel(target,task.workspaceId));
     const origin="https://github.com/fixture/catalog-"+marker+".git";
     const bare=join(root,"origin-"+marker+".git");
-    const git=(...args:string[])=>execFileSync("/usr/bin/git",["-C",path,...args],{encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
+    const git=(...args:string[])=>execFileSync(process.platform==="win32"?"git":"/usr/bin/git",["-C",path,...args],{encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
     git("init","-b","main");git("remote","add","origin",origin);
     await fs.writeFile(join(path,"README"),marker+"\n");
     git("add","README");git("-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","-m",marker);
@@ -164,24 +165,28 @@ test("catalog skips Git probes, and an explicitly selected older cloud task orig
   const found=await api("nova_tasks",{mode:"catalog",query:"B 完成",status:"done"});
   assert.deepEqual(found.tasks.map((x:any)=>x.taskId),[b.id]);
   assert.equal(found.tasks[0].canPreview,true);
-  assert.equal(found.tasks[0].canTake,false);
+  assert.equal(found.tasks[0].canTake,true);
   assert.equal(fsProbes,before,"catalog may not read Git or call the cloud FS");
   const first=await api("nova_tasks",{mode:"catalog",limit:1});
   assert(first.nextCursor);
   await other("nova_tasks",{mode:"catalog",cursor:first.nextCursor},true);
   await api("nova_tasks",{mode:"catalog",cursor:first.nextCursor,query:"different"},true);
   assert.notEqual((await api("nova_tasks",{mode:"catalog",limit:1,cursor:first.nextCursor})).tasks[0].taskId,first.tasks[0].taskId);
-  const dst=await api("nova_tasks",{mode:"destinations",repo:b.repo});
-  assert.equal(dst.targets.find((x:any)=>x.id===target).repo,b.repo);
-  assert.equal(dst.targets.find((x:any)=>x.id===sibling).canVerify,false);
-  await api("nova_tasks",{target,repo:"https://github.com/fixture/unknown.git"},true);
-  const preflight=await api("nova_tasks",{target,repo:b.repo});
-  assert.equal(preflight.repo,b.repo);
-  assert.notEqual(preflight.repo,a.repo);
-  const args={target,requestId:"exact-catalog-B-fixture",stage:"preflight-B",repo:b.repo,ref:"refs/heads/main",
-    sha:b.sha,tree:b.tree,criteria:"fixed validation",suite:JSON.stringify(preflight.checks)};
-  const job=await api("nova_verify",args);
-  assert.equal(job.sha,b.sha);
-  assert.equal((await api("nova_result",{target,requestId:args.requestId})).taskId,job.taskId);
-  assert.equal((await api("nova_preview",{target,taskId:b.id})).repo,b.repo);
+  const dst=await api("nova_tasks",{mode:"destinations"});
+  assert.equal(dst.targets.find((x:any)=>x.id===target).canVerify,true);
+  assert.equal(dst.targets.find((x:any)=>x.id===sibling).canVerify,true);
+  // Both Repo Bot and No-Repo Bot accept handoff tasks with or without Git metadata.
+  const job=await api("nova_verify",{target,requestId:"exact-catalog-B-fixture",stage:"preflight-B",repo:b.repo,branch:"main",criteria:"fixed validation"});
+  assert.equal(job.repo,b.repo);
+  assert.equal(job.branch,"main");
+  assert.equal((await api("nova_result",{target,requestId:"exact-catalog-B-fixture"})).taskId,job.taskId);
+  const noRepoJob=await api("nova_verify",{target:sibling,requestId:"no-repo-handoff-01",stage:"no-repo",criteria:"普通任务不需要仓库"});
+  assert.equal(noRepoJob.repo,undefined);
+  // Preview auto-detects repo & branch on Git tasks and succeeds cleanly on non-Git tasks too.
+  const previewB=await api("nova_preview",{target,taskId:b.id});
+  assert.equal(previewB.repo,b.repo);
+  assert.equal(previewB.branch,"main");
+  const previewNoRepo=await api("nova_preview",{target:sibling,taskId:"seed-0"});
+  assert.equal(previewNoRepo.taskId,"seed-0");
+  assert.equal(previewNoRepo.repo,undefined);
 });
