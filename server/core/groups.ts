@@ -1,3 +1,4 @@
+import { filterRetiredRows, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { interimDisplay, currentInterim } from "./interim-delivery";
 import type { Engine } from "./engine";
 import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
@@ -1387,7 +1388,7 @@ export class Groups {
     const group = await this.get(groupId);
     if (!group) return undefined;
     const others = (await this.people(group)).filter((p) => p.kind === "employee" && p.id !== employeeId).map((p) => p.name);
-    const original = requestSeq ? await this.store.message(group.session, requestSeq) : undefined;
+    const original = requestSeq ? await modelHistoryMessage(this.store, group.session, requestSeq) : undefined;
     const request = original?.role === "user" && original.author?.kind === "user" ? original.text : undefined;
     return { bulletin: group.bulletin, others, request };
   }
@@ -1400,7 +1401,7 @@ export class Groups {
   /** The latest unambiguous work requested by this user. Ignore bystanders, receipts and unrelated speakers. */
   private async recentWork(group: Group, message: Message, targets: Set<string>) {
     const page = await this.store.messagePage(group.session, { before: message.seq, limit: 60 });
-    const rows = page.messages.filter(row => row.author?.kind === "user" && row.author.id === message.actorId &&
+    const rows = filterRetiredRows(page.messages, await retiredContext(this.store, group.session)).filter(row => row.author?.kind === "user" && row.author.id === message.actorId &&
       row.seq! > (group.newSessionAt || 0)).reverse();
     const members = group.employees.filter(e => !targets.size || targets.has(e.id));
     const keys = (row: Message) => members.map(e => receiptId(group.id, row.seq!, e.id));
@@ -1414,7 +1415,7 @@ export class Groups {
 
   private async inferTopicFromQuoteOrRecent(group: Group, message: Message, targets: Set<string>) {
     if (message.quote) {
-      const quoted = await this.store.message(group.session, message.quote.seq);
+      const quoted = await modelHistoryMessage(this.store, group.session, message.quote.seq);
       const seq = quoted?.replyToSeq || quoted?.seq;
       if (quoted?.topicTaskId) return await this.topicTask(group, quoted.topicTaskId);
       if (seq) {
@@ -1434,7 +1435,8 @@ export class Groups {
     message: Message,
     candidateTopic: Topic | undefined,
     explicitTopic: boolean,
-  ): Promise<GroupIntentDecision> {
+    groupCut?: Awaited<ReturnType<typeof retiredContext>>,
+  ): Promise<GroupIntentDecision | undefined> {
     if (!isHumanGroupMessage(message)) return { intent: "notice", source: "structural" };
     if (!hasActionableBody(message)) return { intent: "notice", source: "structural" };
     const noMentionBody = (message.text || "")
@@ -1445,16 +1447,20 @@ export class Groups {
       return { intent: "work", teamwork: false, source: "structural" };
     }
     const floor = group.newSessionAt || 0;
-    const page = await this.store.messagePage(group.session, { before: message.seq, limit: 12 });
+    const cutContext = groupCut === undefined ? await retiredContext(this.store, group.session) : groupCut;
+    const historyRows = cutContext
+      ? (await modelHistoryRows(this.store, group.session)).rows
+      : (await this.store.messagePage(group.session, { before: message.seq, limit: 12 })).messages;
     const label = (m: Message) => m.author?.kind === "employee" ? `热心市民「${m.author.name}」` : `用户「${m.author?.name || "?"}」`;
-    const recentMessages = page.messages
+    const recentMessages = historyRows
       .filter((m) => m.seq! > floor && m.seq! < (message.seq || Infinity) && !m.notice)
       .slice(-6)
       .map((m) => `#${m.seq} ${label(m)}：${cut(String(m.text || ""), 240)}${m.files?.length || m.images?.length ? "（带附件）" : ""}`);
-    const quotedRow = message.quote ? await this.store.message(group.session, message.quote.seq) : undefined;
+    const quotedRow = message.quote ? await modelHistoryMessage(this.store, group.session, message.quote.seq) : undefined;
+    const quotedRetired = !!cutContext && !!message.quote && !quotedRow && !!(await this.store.message(group.session, message.quote.seq));
     const quotedLine = quotedRow
       ? `#${quotedRow.seq} ${label(quotedRow)}：${cut(String(quotedRow.text || ""), 240)}`
-      : message.quote
+      : message.quote && !quotedRetired
         ? `#${message.quote.seq} ${message.quote.author?.name || ""}：${cut(String(message.quote.text || ""), 240)}`
         : undefined;
     const attached = [
@@ -1465,6 +1471,7 @@ export class Groups {
     const topicOwnerName = candidateTopic
       ? people.find((p) => p.kind === "employee" && p.id === candidateTopic.employeeId)?.name || candidateTopic.employeeId
       : "";
+    if ((await retiredContext(this.store, group.session))?.generation !== cutContext?.generation) return undefined;
 
     const judged = await judgeGroupIntent(this.engine, {
       groupId: group.id,
@@ -1505,6 +1512,13 @@ export class Groups {
     if (!group) return;
     const people = await this.people(group);
     if (message.notice || message.error || message.stepOutput || !message.author) return;
+    const groupCut = await retiredContext(this.store, group.session);
+    const subject = groupCut && message.seq !== undefined
+      ? await modelHistoryMessage(this.store, group.session, message.seq)
+      : message;
+    if (!subject || subject.notice || subject.error || subject.stepOutput || !subject.author) return;
+    message = subject;
+    const author = subject.author;
     const human = isHumanGroupMessage(message);
     const text = human ? requestText(message.text || "") : message.text || "";
     // Only a host-directed handoff can wake an employee from a task receipt.
@@ -1516,7 +1530,7 @@ export class Groups {
     const ids = text.match(/\bt[0-9a-f]{32}\b/g);
     const topicId = message.topicTaskId || (human ? refId || (ids?.length === 1 ? ids[0] : undefined) || message.quote?.taskId : undefined);
     let topic = topicId ? await this.topicTask(group, topicId) : undefined;
-    if (message.author.kind === "employee") targets.delete(message.author.id);
+    if (author.kind === "employee") targets.delete(author.id);
     if (!mentions.length && !extra.length && human) {
       const quoted = message.quote?.author;
       const refEmployees = [...new Set((message.taskRefs || []).map((ref) => ref.employeeId).filter((id): id is string => !!id && people.some((p) => p.kind === "employee" && p.id === id)))];
@@ -1542,7 +1556,8 @@ export class Groups {
       if (!candidateTopic && !message.newTask && !topicId && !message.taskRefs?.length) {
         candidateTopic = await this.inferTopicFromQuoteOrRecent(group, message, targets);
       }
-      decision = await this.resolveIntent(group, people, members, message, candidateTopic, Boolean(topic));
+      decision = await this.resolveIntent(group, people, members, message, candidateTopic, Boolean(topic), groupCut);
+      if (!decision || (await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) return;
       if (message.seq) await this.store.save(INTENT_KIND, intentRecordId(group.id, message.seq), decision);
       const candidateIntent = candidateTopic ? intentForMember(decision, candidateTopic.employeeId) : decision.intent;
       if (!topic && candidateTopic && (
@@ -1606,9 +1621,9 @@ export class Groups {
     });
     const tail = next.catch(() => {});
     this.narrating.set(group.id, tail);
-    let decided: { group: Group; chosen: Person[]; reason: string; topic?: Topic; decision: GroupIntentDecision } | undefined;
+    let decided: { group: Group; chosen: Person[]; reason: string; topic?: Topic; decision: GroupIntentDecision; historyGeneration?: string } | undefined;
     try { decided = await next; } finally { if (this.narrating.get(group.id) === tail) this.narrating.delete(group.id); }
-    if (decided?.chosen.length) {
+    if (decided?.chosen.length && (await retiredContext(this.store, decided.group.session))?.generation === decided.historyGeneration) {
       await this.launchTurns(decided.group, people, decided.chosen, message, decided.reason, decided.topic, decided.decision);
     }
   }
@@ -1618,7 +1633,7 @@ export class Groups {
     employees: Person[],
     message: Message,
     signal: AbortSignal,
-  ): Promise<{ group: Group; chosen: Person[]; reason: string; topic?: Topic; decision: GroupIntentDecision } | undefined> {
+  ): Promise<{ group: Group; chosen: Person[]; reason: string; topic?: Topic; decision: GroupIntentDecision; historyGeneration?: string } | undefined> {
     const group = await this.get(groupId);
     if (!group || (message.seq || 0) <= Math.max(group.newSessionAt || 0, group.narrator?.seq || 0)) return;
     employees = employees.filter(p => group.employees.some(e => e.id === p.id));
@@ -1635,31 +1650,37 @@ export class Groups {
     );
     const setup = narratorSetup(group.name, group.bulletin, members), basis = createHash("sha256").update(setup).digest("hex").slice(0, 16);
     const known = group.narrator;
+    const groupCut = await retiredContext(this.store, group.session);
+    const subject = groupCut && message.seq !== undefined ? await modelHistoryMessage(this.store, group.session, message.seq) : message;
+    if (!subject) return;
+    const narratorRetired = known ? (await retiredContext(this.store, known.session))?.whole : false;
     const label = (m: Message) => m.author?.kind === "employee" ? `热心市民「${m.author.name}」` : `用户「${m.author?.name || "?"}」`;
     const line = (m: Message, n = 600) => `#${m.seq} ${label(m)}：${cut(String(m.text || ""), n)}${m.newTask ? "（/new 新任务）" : ""}${m.files?.length || m.images?.length ? "（带附件）" : ""}${m.quote ? `（回复 #${m.quote.seq} ${m.quote.author?.name || ""}：${m.quote.text}）` : ""}`;
     // Earlier group messages after `after` (never before a /new divider), newest `limit`, one line each.
     const floor = group.newSessionAt || 0;
     const earlier = async (after: number, limit: number) => {
       const page = after > floor ? await this.store.messagePage(group.session, { after }) : await this.store.messagePage(group.session, { before: message.seq, limit: limit * 3 });
-      return page.messages.filter((m) => m.seq! > Math.max(after, floor) && m.seq! < message.seq! && !m.notice).slice(-limit).map((m) => line(m));
+      return filterRetiredRows(page.messages, await retiredContext(this.store, group.session)).filter((m) => m.seq! > Math.max(after, floor) && m.seq! < message.seq! && !m.notice).slice(-limit).map((m) => line(m));
     };
-    const recent = isHumanGroupMessage(message) && !message.newTask
-      ? await this.recentWork(group, message, new Set())
+    const recent = isHumanGroupMessage(subject) && !subject.newTask
+      ? await this.recentWork(group, subject, new Set())
       : undefined;
     const recentOwner = recent ? employees.find((p) => p.id === recent.employeeId) : undefined;
     const recentTaskHint = recent && recentOwner
       ? `[发信人最近任务参考（仅当新消息是在追问或操作此任务时关联；若是新问题请勿关联）] ${recent.task.id}，负责人「${recentOwner.name}」（${recentOwner.id}），状态 ${recent.task.status}，内容：${cut(String(recent.task.text || ""), 80)}${recent.task.waiting ? `，等待回复：${cut(String(recent.task.waiting), 80)}` : ""}`
       : undefined;
     let replaced = "";
+    if ((await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) return;
     const result = await narrate(this.engine, {
-      session: known?.session || "", current: known?.basis === basis, setup, members, message: line(message, 4000),
+      session: known?.session || "", current: !narratorRetired && known?.basis === basis, setup, members, message: line(subject, 4000),
       recentTaskHint,
       usage: { userId: group.creatorId, session: group.session, task: "__narrator__", scene: "narrator", groupId: group.id },
       notes: async () => ({ since: known?.session ? await earlier(known.seq, NARRATOR.notes) : [], carry: await earlier(0, NARRATOR.carry) }),
       open: async () => (await this.store.newSession({ title: "旁白：" + group.name, ownerId: group.creatorId, groupId: group.id })).id,
       record: async session => {
-        await this.change(group.id, current => {
+        await this.change(group.id, async current => {
           signal.throwIfAborted();
+          if ((await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) throw new StaleNarration();
           if (current.newSessionAt !== group.newSessionAt || current.narrator?.seq !== known?.seq ||
               current.narrator?.session !== known?.session || current.bulletin !== group.bulletin ||
               employees.some(p => !current.employees.some(e => e.id === p.id))) throw new StaleNarration();
@@ -1675,10 +1696,11 @@ export class Groups {
       await this.notice(group.id, "未配置「沟通与任务起步」场景模型，旁白无法判断没有 @ 的消息该交给谁；请在系统设置 → 场景模型里选择，或直接 @ 热心市民。");
       return;
     }
-    if (replaced) await this.dropSession(replaced);
+    if (replaced && !narratorRetired) await this.dropSession(replaced);
+    if ((await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) return;
     const chosen = result.targets.map(t => employees.find(p => p.id === t.id)!);
     const decision: GroupIntentDecision = {
-      intent: hasActionableBody(message) ? result.intent : "notice",
+      intent: hasActionableBody(subject) ? result.intent : "notice",
       teamwork: result.teamwork,
       reason: result.reason,
       source: "narrator",
@@ -1689,7 +1711,7 @@ export class Groups {
       (decision.intent === "answer" && recent.task.status === "waiting")
     ) ? recent : undefined;
     console.info(`[Vega] 旁白 ${group.id} #${message.seq} → ${chosen.map(p => p.name).join("、") || "无人"}（${decision.intent}）`);
-    return { group, chosen, reason: result.reason || "按群公告和守则判断", topic, decision };
+    return { group, chosen, reason: result.reason || "按群公告和守则判断", topic, decision, historyGeneration: groupCut?.generation };
   }
   private async dropSession(session: string) {
     if (await this.store.hasSession(session)) await this.store.deleteSession(session);
@@ -1723,10 +1745,17 @@ export class Groups {
     const session = await this.memberSession(group, member, emp);
     // Topic turns get recent messages on this task, even if the member has since read unrelated group chat.
     const floor = group.newSessionAt || 0;
-    const lastGroup = (await this.store.lastMessage(session, "user"))?.group;
+    const memberCut = await retiredContext(this.store, session);
+    const lastGroup = (memberCut
+      ? (await modelHistoryRows(this.store, session)).rows.findLast(row => row.role === "user")
+      : await this.store.lastMessage(session, "user"))?.group;
     const seen = topic ? floor : Math.max(lastGroup?.seq || 0, floor);
     const rows = topic ? await this.topicRows(group, topic) : (await this.store.messagePage(group.session, { after: seen })).messages;
-    const recent = rows.filter((m) => m.seq! > seen && m.seq! <= trigger.seq! && !(m.notice && m.newTask)).slice(-CONTEXT_MESSAGES);
+    const groupCut = await retiredContext(this.store, group.session);
+    const cleanTrigger = groupCut && trigger.seq !== undefined ? await modelHistoryMessage(this.store, group.session, trigger.seq) : trigger;
+    if (!cleanTrigger) return;
+    trigger = cleanTrigger;
+    const recent = filterRetiredRows(rows, groupCut).filter((m) => m.seq! > seen && m.seq! <= trigger.seq! && !(m.notice && m.newTask)).slice(-CONTEXT_MESSAGES);
     const label = (m: Message) => m.notice ? "系统" : m.author?.kind === "employee" ? (m.author.id === member.id ? "你" : `热心市民「${m.author.name}」`) : `用户「${m.author?.name || "?"}」`;
     const attached = (m: Message) => [m.images?.length ? `${m.images.length} 张图片` : "", m.files?.length ? "文件 " + m.files.map((f) => f.name).join("、") : ""].filter(Boolean).join("，");
     const fullMessage = (m: Message) => m.seq === trigger.seq || (!!trigger.quote && m.seq === trigger.quote.seq);
@@ -1736,7 +1765,7 @@ export class Groups {
       return `#${m.seq} ${label(m)}：${rendered}${attached(m) ? `（附：${attached(m)}）` : ""}${m.quote ? `（回复 #${m.quote.seq}）` : ""}`;
     };
     const quoted = trigger.quote && !recent.some((m) => m.seq === trigger.quote!.seq)
-      ? await this.store.message(group.session, trigger.quote.seq) : undefined;
+      ? await modelHistoryMessage(this.store, group.session, trigger.quote.seq) : undefined;
     if (!recent.some((m) => m.seq === trigger.seq)) recent.push(trigger);
     const lines = (quoted ? `【本条回复引用的历史消息，仅供参考】${line(quoted)}\n` : "") + recent.map(line).join("\n");
     // Bring the explicit reference even if it is older than this turn's unread window.
@@ -1791,6 +1820,8 @@ export class Groups {
     const request = {
       groupId: group.id, name: group.name, seq: trigger.seq!, from, byOwner, dispatch, bulletinHash,
       topicTaskId: trigger.topicTaskId || implicitTopic,
+      sourceSeqs: [...new Set(context.map(row => row.seq).filter((seq): seq is number => seq !== undefined))],
+      sourceGeneration: groupCut?.generation || "",
     };
     const others = people.filter((p) => p.kind === "employee" && p.id !== member.id).map((p) => p.name);
     const update = lastGroup && lastGroup.bulletinHash !== bulletinHash ? `\n[群公告更新，以此为准；不扩大授权] ${group.bulletin || "（已清空）"}` : "";
@@ -1832,6 +1863,7 @@ export class Groups {
         }).catch(() => {});
       }
     }
+    if ((await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) return;
     await this.engine.submitChat(session, {
       role: "user", text: text + scheduleConflictNotice + `\n[本轮权限] ${limits}`, hop: (trigger.hop || 0) + 1,
       ...(trigger.newTask ? { newTask: true } : {}),

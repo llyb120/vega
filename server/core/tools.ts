@@ -1,3 +1,4 @@
+import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND } from "./coding-adviser-gate";
 import {
   readFile,
@@ -2779,7 +2780,11 @@ export class Tools {
     const a = internal.args;
     this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
-    const source = this.session.employeeId && !this.session.taskId ? await this.engine.store.lastMessage(this.session.id, "user") : undefined;
+    const source = this.session.employeeId && !this.session.taskId
+      ? (await retiredContext(this.engine.store, this.session.id))
+        ? (await modelHistoryRows(this.engine.store, this.session.id)).rows.findLast(row => row.role === "user" && !row.backgroundReceipt)
+        : await this.engine.store.lastMessage(this.session.id, "user")
+      : undefined;
     // Look only at the current human request, never quoted examples, model
     // instructions or a task's transcript. Read-only tools remain available.
     if (source && !this.session.groupId && !source.newTask && ((a.action === "add" && a.kind === "todo") || a.action === "resume")) {
@@ -3157,7 +3162,7 @@ export class Tools {
       if (!attached) {
         const checkSessions = rootId === this.session.id ? [this.session.id] : [this.session.id, rootId];
         for (const sid of checkSessions) {
-          const msgs = await this.engine.store.messages(sid).catch(() => []);
+          const msgs = await modelHistoryRows(this.engine.store, sid).then(v => v.rows).catch(() => []);
           if (msgs.some((m) => [...(m.images || []), ...(m.files || [])].some((f) => f.blobId === blobId))) {
             attached = true;
             break;
@@ -3531,14 +3536,14 @@ export class Tools {
       } else if (kind === "legacy" || source === current.id) {
         if (this.lastMissingArchive === a.path && !this.context.hasProjected(seq) && await this.engine.store.lastSeq(current.id) < seq)
           return this.unavailableArchive(a.path, hint); // No repeat lookup until this session reaches that position.
-        row = await this.engine.store.message(current.id, seq);
+        row = await modelHistoryMessage(this.engine.store, current.id, seq);
         if (!row && kind === "legacy" && this.context.hasProjected(seq))
           return this.unavailableArchive(a.path, `这是本次对话的历史投影。使用 read(path="${archivePath(current.id, seq, true)}")，不是当前执行记录。`);
       } else {
         const sessions = await this.engine.store.sessionsByIds([current.id, source!]);
         const live = sessions.get(current.id), target = sessions.get(source!);
         if (live && live.ownerId === current.ownerId && target && inArchiveScope(live, target))
-          row = await this.engine.store.message(target.id, seq);
+          row = await modelHistoryMessage(this.engine.store, target.id, seq);
       }
       if (!row) return this.unavailableArchive(a.path, hint);
       const ownerIsAdmin = !current.ownerId || await this.engine.isAdminUser(current.ownerId);
@@ -3939,7 +3944,7 @@ export class Tools {
       const rootId = phaseRootId(this.session);
       const checkSessions = rootId === this.session.id ? [this.session.id] : [this.session.id, rootId];
       for (const sid of checkSessions) {
-        const msgs = await this.engine.store.messages(sid).catch(() => []);
+        const msgs = await modelHistoryRows(this.engine.store, sid).then(v => v.rows).catch(() => []);
         const attached = msgs.some((m) =>
           [...(m.images || []), ...(m.files || [])].some((item) => item.url === url || item.path === own),
         );

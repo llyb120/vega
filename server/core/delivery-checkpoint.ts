@@ -1,5 +1,6 @@
 import type { Task } from "./employee";
 import type { Message, Session, Store } from "./store";
+import { deliveryOwnerBinding, modelHistoryRows, RETIRED_TASK_HISTORY, type RetiredTask } from "./retired-task-history";
 
 // The model has one timeline. Every delivery owns a separate append-only segment.
 // A segment reference grants *context* only. It is never a source for tools,
@@ -49,35 +50,60 @@ export async function checkpointFor(store: Store, target: Session, task: Task, p
 
 // Load only for model projection. The upper bound is fixed before launch so
 // even a late host notification cannot become part of an existing checkpoint.
-export async function checkpointRows(store: Store, target: Session, history: DeliveryCheckpoint[]) {
-  if (!privateExecution(target) || !target.taskId || !history.length) return [];
-  const [tasks, sessions] = await Promise.all([
+export async function authorizedCheckpointSources(store: Store, target: Session, history: DeliveryCheckpoint[]) {
+  if (!privateExecution(target) || !target.taskId || !history.length) return;
+  const [tasks, sessions, retired] = await Promise.all([
     store.employeeTasksByIds([...history.map(h => h.task), target.taskId]),
     store.sessionsByIds(history.map(h => h.session)),
+    store.objectsByIds<RetiredTask>(RETIRED_TASK_HISTORY, history.map(h => h.task)),
   ]);
-  let child = tasks.get(target.taskId);
-  if (!child?.task.continuousDelivery || child.employee !== target.employeeId || child.task.workSession !== target.id) return [];
-  let upper = Infinity;
+  const targetTask = tasks.get(target.taskId);
+  if (!targetTask?.task.continuousDelivery || targetTask.employee !== target.employeeId || targetTask.task.workSession !== target.id) return;
+  const live = new Map<string, Task>();
+  let child: Task | RetiredTask = targetTask.task;
+  let childRetired = false, upper = Infinity;
   for (let i = history.length - 1; i >= 0; --i) {
-    const h = history[i], parent = tasks.get(h.task), source = sessions.get(h.session);
-    if (!parent?.task.continuousDelivery || parent.employee !== target.employeeId || !delivered(parent.task, child.task) ||
-        parent.task.workSession !== h.session || parent.task.deliveredThroughSeq !== h.through ||
-        !source || !sameScope(source, target) ||
-        source.taskId !== h.task || h.through >= upper) return [];
-    child = parent;
-    upper = h.through;
+    const h = history[i], entry = tasks.get(h.task), removed = retired.get(h.task), source = sessions.get(h.session);
+    const parent = removed ?? entry?.task;
+    if (!parent || (removed ? removed.employee !== target.employeeId || !removed.delivered
+      : entry?.employee !== target.employeeId || !entry.task.continuousDelivery || entry.task.status !== "done" ||
+        entry.task.group || entry.task.schedule || entry.task.scheduleTemplateId || entry.task.spawnedFromScheduleTemplateId ||
+        entry.task.computerSession || entry.task.backgroundWait) ||
+      parent.workSession !== h.session || parent.deliveredThroughSeq !== h.through || !source || !sameScope(source, target) ||
+      source.taskId !== h.task || !Number.isSafeInteger(h.through) || h.through < 1 || h.through >= upper ||
+      child.edgeKind !== "follow_up" || child.parentId !== parent.id || !child.chainId || child.chainId !== parent.chainId) return;
+    // A retired node is never imported. Its frozen lineage + existing validated
+    // checkpoint edge only bridges adjacent surviving original segments.
+    const parentOwner = removed?.ownerBinding ?? deliveryOwnerBinding((parent as Task).owner?.token);
+    const childOwner = childRetired ? (child as RetiredTask).ownerBinding : deliveryOwnerBinding((child as Task).owner?.token);
+    if (parentOwner !== childOwner || (!childRetired && ((child as Task).group || (child as Task).schedule ||
+      (child as Task).scheduleTemplateId || (child as Task).spawnedFromScheduleTemplateId))) return;
+    if (!removed && !childRetired && !delivered(parent as Task, child as Task)) return;
+    if (!removed && entry) live.set(h.task, entry.task);
+    child = parent; childRetired = !!removed; upper = h.through;
   }
+
+  return live;
+}
+
+export async function checkpointRows(store: Store, target: Session, history: DeliveryCheckpoint[]) {
+  const sources = await authorizedCheckpointSources(store, target, history);
+  if (!sources) return [];
   const rows: Readonly<Message>[] = [];
   for (let i = 0; i < history.length; i += 8) {
-    const batch = await Promise.all(history.slice(i, i + 8).map(async h => {
-      const { rows } = await store.sharedMessages(h.session);
-      return rows.filter(m => m.seq! <= h.through);
+    const batch = await Promise.all(history.slice(i, i + 8).map(async (h, j) => {
+      if (!sources.has(h.task)) return null;
+      const lower = history[i + j - 1]?.through || 0;
+      // Check the immutable original window, never infer a different boundary
+      // just because a known projection removed the first or last visible row.
+      const original = (await store.sharedMessages(h.session)).rows.filter(m => m.seq! <= h.through);
+      if (original.length !== h.through - lower ||
+          !original.every((m, idx) => m.seq === lower + 1 + idx && replayable(m))) return undefined;
+      const { rows } = await modelHistoryRows(store, h.session);
+      return rows.filter(m => m.seq! > lower && m.seq! <= h.through);
     }));
-    for (const [j, segment] of batch.entries()) {
-      if (segment.at(-1)?.seq !== history[i + j]?.through || !segment.every(replayable) ||
-          segment[0]?.seq !== (rows.at(-1)?.seq || 0) + 1) return [];
-      for (const row of segment) rows.push(row);
-    }
+    if (batch.some(segment => segment === undefined)) return [];
+    for (const segment of batch) if (segment) for (const row of segment) rows.push(row);
   }
   return rows;
 }
