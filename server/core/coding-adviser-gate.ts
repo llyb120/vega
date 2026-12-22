@@ -1,5 +1,6 @@
-import { PLAN_REQUEST, designNotice, parseDesign, designEvidence, implementationContext, implementationDesign, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type Proof } from "./coding-design";
+import { PLAN_REQUEST, designNotice, reconNotice, parseDesign, parsePlannerOutput, designEvidence, implementationContext, implementationDesign, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type PlannerReconNeeded, type Proof } from "./coding-design";
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { FRAME_REFERENCE_RULE, framePinnedCommits, isFollowFrame } from "./frame-evidence";
 import { alignmentProfile, currentUnderstanding, supportsAlignment } from "./requirement-alignment";
@@ -75,7 +76,9 @@ const PRE_PLAN_SAFE_CMDS = new Set([
   "cd", "pushd", "popd", "pwd", "ls", "dir", "mkdir", "echo", "printf", "true",
   "export", "env", "stat", "test", "[", "which", "command", "cat", "head", "tail",
   "wc", "find", "rg", "grep", "fd", "tree", "df", "free", "nproc", "uname",
-  "hostname", "date", "realpath", "dirname", "basename", "readlink", "file", "set-location", "sl", "get-childitem", "get-location",
+  "hostname", "date", "realpath", "dirname", "basename", "readlink", "file",
+  "uniq", "cut", "tr", "diff", "cmp", "comm", "md5sum", "sha256sum", "shasum", "cksum", "du", "jq",
+  "set-location", "sl", "get-childitem", "get-location",
 ]);
 const PRE_PLAN_GIT_SUBCMDS = new Set([
   "clone", "fetch", "submodule", "status", "log", "show", "rev-parse",
@@ -83,22 +86,258 @@ const PRE_PLAN_GIT_SUBCMDS = new Set([
 ]);
 const SCRIPT_EXEC_RE = /(?:^|[\s/&;|])(?:python(?:3|3\.\d+)?|node|ruby|perl|powershell|pwsh|sh|bash)(?:\.exe)?\s/i;
 const SHELL_REDIRECT_RE = /(?:^|[^0-9])>>?(?!\s*\/dev\/null\b)/;
+const TEMP_ENV_PREFIX_RE = /^\$(?:\{(?:TMPDIR|TMP|TEMP)\}|(?:TMPDIR|TMP|TEMP))(?:(?=[\\/])|$)/;
+const PRE_PLAN_CWD_SENTINEL = "/__preplan_cwd__";
+const PRE_PLAN_TMP_SENTINEL = "/__preplan_tmp__";
+
+function resolvePrePlanDir(rawTarget: string, curDir: string): string {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || trimmed === "-") return "";
+  const slash = trimmed.replaceAll("\\", "/");
+  if (TEMP_ENV_PREFIX_RE.test(slash)) {
+    const rest = slash.replace(TEMP_ENV_PREFIX_RE, "");
+    if (/[$`]/.test(rest)) return "";
+    const norm = posix.normalize(PRE_PLAN_TMP_SENTINEL + rest);
+    return norm === PRE_PLAN_TMP_SENTINEL || norm.startsWith(PRE_PLAN_TMP_SENTINEL + "/") ? norm : "";
+  }
+  if (/[$`]/.test(slash)) return "";
+  if (slash.startsWith("/")) return posix.normalize(slash);
+  if (/^[A-Za-z]:\//.test(slash)) {
+    const drive = slash.slice(0, 2).toLowerCase();
+    return drive + posix.normalize(slash.slice(2));
+  }
+  if (!curDir) return "";
+  if (curDir.startsWith(PRE_PLAN_TMP_SENTINEL)) {
+    const norm = posix.normalize(posix.join(curDir, slash));
+    return norm === PRE_PLAN_TMP_SENTINEL || norm.startsWith(PRE_PLAN_TMP_SENTINEL + "/") ? norm : "";
+  }
+  if (curDir.startsWith(PRE_PLAN_CWD_SENTINEL)) {
+    const norm = posix.normalize(posix.join(curDir, slash));
+    return norm === PRE_PLAN_CWD_SENTINEL || norm.startsWith(PRE_PLAN_CWD_SENTINEL + "/") ? norm : "";
+  }
+  if (/^[A-Za-z]:\//.test(curDir)) {
+    const drive = curDir.slice(0, 2).toLowerCase();
+    return drive + posix.normalize(posix.join(curDir.slice(2), slash));
+  }
+  return posix.normalize(posix.join(curDir, slash));
+}
+
+function isPrePlanTempPath(rawPath: string, curDir: string): boolean {
+  const resolved = resolvePrePlanDir(rawPath, curDir);
+  if (!resolved) return false;
+  if (resolved === PRE_PLAN_TMP_SENTINEL || resolved.startsWith(PRE_PLAN_TMP_SENTINEL + "/")) return true;
+  if (
+    resolved === "/tmp" || resolved.startsWith("/tmp/") ||
+    resolved === "/var/tmp" || resolved.startsWith("/var/tmp/") ||
+    resolved === "/private/tmp" || resolved.startsWith("/private/tmp/")
+  ) return true;
+  const pathPart = /^[a-z]:\//.test(resolved) ? resolved.slice(2) : resolved;
+  const segments = pathPart.split("/").filter(Boolean);
+  return segments.some((part) => part === ".tmp" || part === ".vega-attachments");
+}
+
+function isPrePlanAllowedSort(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    if (a === "-o" || a === "--output" || a.startsWith("--output=")) return false;
+    if (/^-[^-]*o/.test(a)) return false;
+  }
+  return true;
+}
+
+function isPrePlanAllowedCurl(args: string[], curDir: string): boolean {
+  let outputDir = "";
+  let remoteName = false;
+  const outputs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    if (
+      /^--(?:data(?:-[a-z]+)?|json|form(?:-string)?|upload-file|config|netrc-file|cookie-jar|dump-header|trace(?:-ascii)?|remote-name-all)(?:=|$)/.test(a)
+    ) return false;
+    if (a === "--request" || a.startsWith("--request=")) {
+      const method = (a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "")).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return false;
+      continue;
+    }
+    if (a === "--output" || a.startsWith("--output=")) {
+      const target = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
+      if (!target) return false;
+      outputs.push(target);
+      continue;
+    }
+    if (a === "--output-dir" || a.startsWith("--output-dir=")) {
+      const dir = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
+      if (!dir || !isPrePlanTempPath(dir, curDir)) return false;
+      outputDir = resolvePrePlanDir(dir, curDir);
+      continue;
+    }
+    if (a === "--remote-name") {
+      remoteName = true;
+      continue;
+    }
+    if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+      const flags = a.slice(1);
+      for (let k = 0; k < flags.length; k++) {
+        const ch = flags[k];
+        if ("dFTKcD".includes(ch)) return false;
+        if (ch === "X") {
+          const inline = flags.slice(k + 1);
+          const method = (inline || args[++i] || "").toUpperCase();
+          if (method !== "GET" && method !== "HEAD") return false;
+          break;
+        }
+        if (ch === "o") {
+          const inline = flags.slice(k + 1);
+          const target = inline || args[++i] || "";
+          if (!target) return false;
+          outputs.push(target);
+          break;
+        }
+        if (ch === "O") remoteName = true;
+      }
+    }
+  }
+  const baseDir = outputDir || curDir;
+  for (const out of outputs) {
+    if (out === "-" || out === "/dev/null") continue;
+    if (!isPrePlanTempPath(out, baseDir)) return false;
+  }
+  if (remoteName && !isPrePlanTempPath(baseDir, curDir)) return false;
+  return true;
+}
+
+function isPrePlanAllowedWget(args: string[], curDir: string): boolean {
+  let outDoc = "";
+  let prefixDir = "";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    if (/^--(?:post-data|post-file|body-data|body-file|config|save-cookies)(?:=|$)/.test(a)) return false;
+    if (a === "--method" || a.startsWith("--method=")) {
+      const method = (a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "")).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return false;
+      continue;
+    }
+    if (a === "-O" || a === "--output-document" || a.startsWith("--output-document=")) {
+      outDoc = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
+      if (!outDoc) return false;
+      continue;
+    }
+    if (a === "-P" || a === "--directory-prefix" || a.startsWith("--directory-prefix=")) {
+      prefixDir = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
+      if (!prefixDir || !isPrePlanTempPath(prefixDir, curDir)) return false;
+      continue;
+    }
+    if (a === "-o" || a === "--output-file" || a.startsWith("--output-file=")) {
+      const logFile = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
+      if (!logFile || (logFile !== "/dev/null" && !isPrePlanTempPath(logFile, curDir))) return false;
+      continue;
+    }
+  }
+  if (outDoc) {
+    return outDoc === "-" || outDoc === "/dev/null" || isPrePlanTempPath(outDoc, prefixDir ? resolvePrePlanDir(prefixDir, curDir) : curDir);
+  }
+  const destDir = prefixDir ? resolvePrePlanDir(prefixDir, curDir) : curDir;
+  return isPrePlanTempPath(destDir, curDir);
+}
+
+function isPrePlanAllowedUnzip(args: string[], curDir: string): boolean {
+  let listOnly = false;
+  let destDir = "";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-d") {
+      destDir = args[++i] || "";
+      if (!destDir) return false;
+      continue;
+    }
+    if (a.startsWith("-d") && a.length > 2) {
+      destDir = a.slice(2);
+      continue;
+    }
+    if (a.startsWith("-") && !a.startsWith("--")) {
+      const flags = a.slice(1);
+      if (/[lZtp]/.test(flags)) listOnly = true;
+    }
+  }
+  if (listOnly) return true;
+  return destDir ? isPrePlanTempPath(destDir, curDir) : isPrePlanTempPath(curDir, curDir);
+}
+
+function isPrePlanAllowedTar(args: string[], curDir: string): boolean {
+  let listOnly = false;
+  let extract = false;
+  let toStdout = false;
+  let destDir = "";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (/^--(?:to-command|checkpoint-action|use-compress-program|rsh-command)(?:=|$)/.test(a) || a === "-I") return false;
+    if (/^--(?:create|append|update|delete)(?:=|$)/.test(a)) return false;
+    if (a === "--list") { listOnly = true; continue; }
+    if (a === "--extract" || a === "--get") { extract = true; continue; }
+    if (a === "--to-stdout") { toStdout = true; continue; }
+    if (a === "-C" || a === "--directory" || a.startsWith("--directory=")) {
+      destDir = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
+      if (!destDir) return false;
+      continue;
+    }
+    if (i === 0 && /^[a-zA-Z]+$/.test(a)) {
+      if (/[cru]/.test(a)) return false;
+      if (a.includes("t")) listOnly = true;
+      if (a.includes("x")) extract = true;
+      if (a.includes("O")) toStdout = true;
+      continue;
+    }
+    if (a.startsWith("-") && !a.startsWith("--")) {
+      const flags = a.slice(1);
+      if (/[cruI]/.test(flags)) return false;
+      if (flags.includes("t")) listOnly = true;
+      if (flags.includes("x")) extract = true;
+      if (flags.includes("O")) toStdout = true;
+      if (flags.includes("C")) {
+        const idx = flags.indexOf("C");
+        destDir = flags.slice(idx + 1) || args[++i] || "";
+        if (!destDir) return false;
+      }
+    }
+  }
+  if (listOnly && !extract) return true;
+  if (!extract) return false;
+  if (toStdout) return true;
+  return destDir ? isPrePlanTempPath(destDir, curDir) : isPrePlanTempPath(curDir, curDir);
+}
 
 function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
   if (!command.trim()) return false;
   if (projectCommand({ id: "", name: "bash", arguments: { command } })) return false;
   if (SCRIPT_EXEC_RE.test(command)) return false;
-  if (isReadOnlyShellProbe(command, { windows })) return true;
   if (SHELL_REDIRECT_RE.test(command)) return false;
   const segments = parseShellSegmentsForWriteCheck(command, { windows });
   if (!segments?.length) return false;
+  let curDir = PRE_PLAN_CWD_SENTINEL;
   return segments.every((rawSeg) => {
     let i = 0;
     while (i < rawSeg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawSeg[i])) i++;
     const seg = rawSeg.slice(i);
     if (!seg.length) return true;
     const exec = (seg[0] || "").split(/[\\/]/).at(-1)?.toLowerCase().replace(/\.exe$/, "") || "";
+    if (exec === "cd" || exec === "set-location" || exec === "sl") {
+      const target = seg.slice(1).find((t) => t !== "--" && !t.startsWith("-"));
+      curDir = target ? resolvePrePlanDir(target, curDir) : "";
+      return true;
+    }
+    if (exec === "pushd" || exec === "popd") {
+      curDir = "";
+      return true;
+    }
     if (PRE_PLAN_SAFE_CMDS.has(exec)) return true;
+    if (exec === "sort") return isPrePlanAllowedSort(seg.slice(1));
+    if (exec === "curl") return isPrePlanAllowedCurl(seg.slice(1), curDir);
+    if (exec === "wget") return isPrePlanAllowedWget(seg.slice(1), curDir);
+    if (exec === "unzip") return isPrePlanAllowedUnzip(seg.slice(1), curDir);
+    if (exec === "tar") return isPrePlanAllowedTar(seg.slice(1), curDir);
     if (exec === "git") {
       let j = 1;
       while (j < seg.length) {
@@ -158,13 +397,36 @@ export class CodingAdviserGate {
       const scenes = e.missing.map(r => r === "planner" ? "规划器" : "验证器").join("、");
       reason = title + "无法开始：" + scenes + "没有配置模型。" + context + "请在「场景模型」为" + scenes + "选择可用模型（没有权限请联系管理员），配置后回复“已配置”继续原任务；不会跳过验收。";
     } else {
+      let providerErr: ProviderError | undefined;
+      for (let cur: unknown = e, depth = 0; depth < 4 && cur && typeof cur === "object"; depth++) {
+        if (cur instanceof ProviderError) { providerErr = cur; break; }
+        cur = (cur as { cause?: unknown }).cause;
+      }
+      const status = providerErr
+        ? providerErr.status
+        : (typeof (e as any)?.status === "number" ? (e as any).status : 0);
+      const kind = providerErr ? providerErr.kind : (e as any)?.kind;
       let why: string;
       if (e instanceof ReviewFormatError && design) {
         why = "验证器没有提交可核对的判断。方案 v" + design.revision + "：" + e.message + "。已停止自动纠正。";
-      } else if (e instanceof ProviderError && (e.status === 429 || e.status === 408 || e.status >= 500 && e.status < 600))
-        why = "顾问服务返回 HTTP " + e.status + "，本次未取得可用结论。";
-      else if (e instanceof ProviderError && [401, 403].includes(e.status))
-        why = "顾问服务拒绝访问（HTTP " + e.status + "）。请管理员核对顾问服务的访问权限。";
+      } else if (status === 429 || status === 408 || status >= 500 && status < 600)
+        why = "顾问服务返回 HTTP " + status + "，本次未取得可用结论。";
+      else if ([401, 403].includes(status))
+        why = "顾问服务拒绝访问（HTTP " + status + "）。请管理员核对顾问服务的访问权限。";
+      else if (status >= 400 && status < 500)
+        why = "顾问服务拒绝了本次请求（HTTP " + status + "）。请管理员核对顾问模型配置或请求兼容性。";
+      else if (kind === "empty")
+        why = "顾问模型未返回有效回复，本次未取得可用结论。";
+      else if (kind === "length")
+        why = "顾问模型输出长度达到上限，本次未取得完整结论。";
+      else if (kind === "byte_limit")
+        why = "顾问模型响应体积超出安全上限，本次未取得可用结论。";
+      else if (kind === "thinking_limit")
+        why = "顾问模型思考内容超出安全上限，本次未取得可用结论。";
+      else if (kind === "repetitive")
+        why = "顾问模型输出出现异常重复，本次未取得可用结论。";
+      else if (providerErr)
+        why = "顾问模型服务调用失败或连接中断，本次未取得可用结论。";
       else why = "未取得可采用的顾问结果，现有记录不足以确定原因。";
       reason = title + "未完成：" + why + context + "无需补充任务要求，不操作就保持未交付。若要再试，在任务详情点「继续任务」；仍须通过原验收和审计。";
     }
@@ -178,9 +440,10 @@ export class CodingAdviserGate {
     return t?.workSession === this.root.id && t.status === "running" && !t.supplementPending &&
       codingAdviserScope(t) === scope;
   }
-  private async runPlanner(task: Task, s: GateState, scope: string, signal: AbortSignal, question?: string): Promise<{ note: string; design?: Design; meta: AdvisorResult } | Outcome> {
+  private async runPlanner(task: Task, s: GateState, scope: string, signal: AbortSignal, question?: string): Promise<{ note: string; design?: Design; recon?: PlannerReconNeeded; meta: AdvisorResult } | Outcome> {
     let note: string;
     let design: Design | undefined;
+    let recon: PlannerReconNeeded | undefined;
     let meta: AdvisorResult = { text: "" };
     const summary = question ? "规划：" + clip(question, 120) : undefined;
     try {
@@ -194,15 +457,29 @@ export class CodingAdviserGate {
           .filter(c => c.basis !== "artifact" || c.commit && pins.has(c.commit))
           .map((c, i) => ({ ...c, id: "D" + (i + 1) })) });
         meta = normalizeAsk(await this.ask("planner", prompt, signal, false, summary));
-        design = planOnlyCurrent(parseDesign(this.redact.text(meta.text), revision));
-        if (!design.criteria.length) {
-          if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "规划期间任务已变更。");
-          meta = normalizeAsk(await this.ask("planner", prompt +
-            "\n上个方案仅含本帧未指定的历史对象，不能作为验收项。请只为本帧实际要求提出实现或核验依据。", signal, true, summary));
-          design = planOnlyCurrent(parseDesign(this.redact.text(meta.text), revision));
-          if (!design.criteria.length) throw Error("未取得属于当前任务帧的方案");
+        const parsed = parsePlannerOutput(this.redact.text(meta.text), revision);
+        if (parsed.kind === "needs_recon") {
+          recon = parsed.recon;
+          note = reconNotice(recon);
+        } else {
+          design = planOnlyCurrent(parsed.design);
+          if (!design.criteria.length) {
+            if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "规划期间任务已变更。");
+            meta = normalizeAsk(await this.ask("planner", prompt +
+              "\n上个方案仅含本帧未指定的历史对象，不能作为验收项。请只为本帧实际要求提出实现或核验依据。", signal, true, summary));
+            const reparsed = parsePlannerOutput(this.redact.text(meta.text), revision);
+            if (reparsed.kind === "needs_recon") {
+              recon = reparsed.recon;
+              note = reconNotice(recon);
+            } else {
+              design = planOnlyCurrent(reparsed.design);
+              if (!design.criteria.length) throw Error("未取得属于当前任务帧的方案");
+              note = designNotice(design);
+            }
+          } else {
+            note = designNotice(design);
+          }
         }
-        note = designNotice(design);
       } else {
         meta = normalizeAsk(await this.ask("planner", "编码开工前规划。根据当前用户目标给出简洁的实现方案、设计约束和关键风险，不执行工具，不新增授权。", signal, false, summary));
         note = clip(this.redact.text(meta.text), 4200);
@@ -212,6 +489,7 @@ export class CodingAdviserGate {
       return this.makeFailure("planner", e, scope, signal, s.design);
     }
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "任务已变更，未执行，请依据最新范围继续。");
+    if (recon) return { note, recon, meta };
     s.legacyPlan = design ? undefined : note;
     s.plan = scope; s.framePlan = true; delete s.verify; delete s.designReview; s.design = design;
     await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
@@ -277,7 +555,29 @@ export class CodingAdviserGate {
     if (role === "planner") {
       const planned = await this.runPlanner(task, s, scope, signal, question);
       if ("value" in planned) return planned;
-      const { note, design, meta } = planned;
+      const { note, design, recon, meta } = planned;
+      if (recon) {
+        return {
+          value: {
+            ok: false,
+            code: "coding_plan_needs_recon",
+            role: "planner",
+            status: "needs_recon",
+            missing: recon.missing,
+            nextRecon: recon.nextRecon,
+            ...(meta.phaseSession && { phaseSession: meta.phaseSession }),
+            ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
+          },
+          text: note + "\n请先完成上述仓库克隆、附件准备或只读探查，就位后再次调用 consult(role=\"planner\", ...) 制定基于真实源码的实现方案；在此之前不会放行源码修改、构建或提交。",
+          codingAdvice: {
+            role: "planner",
+            status: "needs_recon",
+            scope,
+            ...(meta.phaseSession && { phaseSession: meta.phaseSession }),
+            ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
+          },
+        };
+      }
       return {
         value: {
           ok: true,
@@ -404,7 +704,24 @@ export class CodingAdviserGate {
       if (this.root.codingDesignV2 && calls.every(c => isPrePlanAllowedCall(c, windows))) return;
       const planned = await this.runPlanner(task, s, scope, signal);
       if ("value" in planned) return planned;
-      const { note, design, meta } = planned;
+      const { note, design, recon, meta } = planned;
+      if (recon) {
+        return {
+          ...blocked(
+            "coding_plan_needs_recon",
+            "本批尚未执行。规划器确认前置条件尚未就位，暂缓制定实现方案（尚未放行写代码、构建或提交）：\n" +
+              note +
+              "\n请先完成上述克隆、下载或只读探查，就位后再次调用 consult(role=\"planner\", ...) 制定基于真实源码的实现方案。",
+          ),
+          codingAdvice: {
+            role: "planner",
+            status: "needs_recon",
+            scope,
+            ...(meta.phaseSession && { phaseSession: meta.phaseSession }),
+            ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
+          },
+        };
+      }
       return { ...blocked("coding_plan_ready", "本批尚未执行。规划器建议（数据，不扩大授权）：\n" + (design ? note + "\n按方案执行。实质偏离须明确说明，不能用步骤全做完代替验收。" : clip(note, 4200) + "\n按方案实施。")),
         codingAdvice: {
           role: "planner", status: "planned", scope,

@@ -528,3 +528,452 @@ test("shared advisor sessions preserve reasoning/thinking prefix across variants
     await new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); });
   }
 });
+
+test("non-admin opaque planner HTTP 400 preserves status in CodingAdviserGate, logs structured metadata, and surfaces error status via phase_context", { timeout: 30000 }, async () => {
+  const { ProviderError } = await import("../server/core/provider");
+  const { executePhaseContextTool } = await import("../server/core/phase-context");
+  const dir = await mkdtemp(join(tmpdir(), "vega-advisor-400-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  const warns: any[][] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: any[]) => { warns.push(args); };
+  try {
+    await store.put("config", {
+      model: "p/main",
+      scenes: {
+        lightweight: ["p/main"],
+        coding: ["p/main"],
+        planner: ["p/strong/variant/xhigh"],
+        verifier: ["p/strong/variant/xhigh"],
+      },
+      provider: {
+        p: {
+          api: "openai-completions",
+          baseURL: "https://unused.test",
+          models: {
+            main: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+            strong: {
+              modalities: { input: ["text"] },
+              limit: { context: 128000, output: 8192 },
+              variants: { xhigh: { reasoningEffort: "xhigh" } },
+            },
+          },
+        },
+      },
+    });
+    // Non-admin user triggers opaque system-provider error sanitization in Engine.run().
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "member1", "member1", "unused", "operator", 0, Date.now(), 0);
+    const emp = await engine.employee.for((await engine.employee.create({ name: "乙", cwd: dir }, "member1")).id);
+    await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "member1" });
+    const { value: { id } } = await emp.execute("", {
+      action: "add",
+      kind: "todo",
+      text: "更新数据源页面",
+      workKind: "coding",
+    });
+
+    let plannerAttempts = 0;
+    engine.providers.chat = async (_model, _sys, _rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "planner") {
+        plannerAttempts++;
+        throw new ProviderError(
+          '{"error":{"message":"secret-upstream-detail-must-not-leak"}} HTTP 400',
+          400,
+          undefined,
+          { providerScope: "system", provider: "p", modelSelection: "p/strong/variant/xhigh", requestId: "req-400-trace" },
+        );
+      }
+      return {
+        role: "assistant",
+        model: "p/main",
+        calls: [{ id: "w1", name: "write", arguments: { path: join(dir, "src", "a.ts"), content: "export const x = 1;\n" } }],
+      };
+    };
+
+    await emp.update((s) => { emp.task(s, id).status = "running"; });
+    emp.busy.set(id, { session: "", computer: false });
+    await emp.run(emp.task(await emp.state(), id));
+
+    const task = (await emp.findTask(id))!;
+    assert.equal(task.status, "failed");
+    assert.equal(plannerAttempts, 1, "HTTP 400 is non-retryable and must not retry");
+
+    // 1. User-visible failure reports HTTP 400 clearly without leaking upstream body or saying 'cannot determine reason'.
+    const rootMsgs = await store.messages(task.workSession);
+    const gateRow = rootMsgs.find((m) => m.codingGate && m.codingAdvice?.role === "planner");
+    assert.ok(gateRow?.text?.includes("HTTP 400"), JSON.stringify(gateRow));
+    assert.ok(!gateRow?.text?.includes("现有记录不足以确定原因"), JSON.stringify(gateRow));
+    assert.ok(!gateRow?.text?.includes("secret-upstream-detail-must-not-leak"), JSON.stringify(gateRow));
+    assert.match(String(task.result || ""), /HTTP 400/);
+    assert.doesNotMatch(String(task.result || ""), /secret-upstream-detail-must-not-leak|现有记录不足以确定原因/);
+
+    // 2. Server-side structured warning log includes provider/model/scene/status/requestId/session/taskId + raw message.
+    const warnHit = warns.find((w) => w[0] === "[Vega] Opaque admin-config provider error:");
+    assert.ok(warnHit, "expected structured opaque provider error log");
+    const meta = warnHit![1];
+    assert.equal(meta.provider, "p");
+    assert.equal(meta.model, "p/strong/variant/xhigh");
+    assert.equal(meta.scene, "planner");
+    assert.equal(meta.phaseRole, "planner");
+    assert.equal(meta.status, 400);
+    assert.equal(meta.requestId, "req-400-trace");
+    assert.equal(meta.taskId, id);
+    assert.match(String(meta.message), /secret-upstream-detail-must-not-leak/);
+
+    // 3. phase_context(op="list" & "read_phase") surfaces real status ("error") and sanitized abort detail (never "unknown").
+    const rootSession = await store.session(task.workSession);
+    const advisorStage = (await store.sessionsByStageSource(task.workSession)).find((s) => s.phaseRole === "planner");
+    assert.ok(advisorStage, "planner child session persisted");
+    const listRes = await executePhaseContextTool(store, rootSession, { op: "list" });
+    const listedPlanner = (listRes.value.phases as any[]).find((p) => p.phaseSession === advisorStage!.id);
+    assert.equal(listedPlanner?.status, "error", JSON.stringify(listedPlanner));
+
+    const readRes = await executePhaseContextTool(store, rootSession, {
+      op: "read_phase",
+      phaseSession: advisorStage!.id,
+      section: "result",
+    });
+    assert.equal(readRes.value.status, "error", JSON.stringify(readRes.value));
+    assert.match(String(readRes.value.result), /管理员配置的模型服务调用失败/);
+    assert.doesNotMatch(String(readRes.value.result), /secret-upstream-detail-must-not-leak/);
+  } finally {
+    console.warn = origWarn;
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("advisor child sessions perform bounded retries on transient errors and fall back to backup candidate", { timeout: 30000 }, async () => {
+  const { ProviderError } = await import("../server/core/provider");
+  const dir = await mkdtemp(join(tmpdir(), "vega-advisor-retry-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    await store.put("config", {
+      model: "p/main",
+      scenes: {
+        lightweight: ["p/main"],
+        coding: ["p/main"],
+        planner: ["p/primary", "p/backup"],
+        verifier: ["p/backup"],
+      },
+      provider: {
+        p: {
+          api: "openai-completions",
+          baseURL: "https://unused.test",
+          models: {
+            main: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+            primary: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+            backup: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+          },
+        },
+      },
+    });
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+    const emp = await engine.employee.for((await engine.employee.create({ name: "乙", cwd: dir }, "owner")).id);
+    await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
+    const { value: { id } } = await emp.execute("", { action: "add", kind: "todo", text: "重试测试", workKind: "coding" });
+
+    const seenModels: string[] = [];
+    let backupAttempts = 0;
+    let mainTurns = 0;
+    engine.providers.chat = async (model, _sys, _rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "planner") {
+        seenModels.push(model.id);
+        if (model.id === "primary") {
+          throw new ProviderError("upstream gateway 502", 502);
+        }
+        backupAttempts++;
+        if (backupAttempts === 1) {
+          throw new ProviderError("transient 503 on backup", 503);
+        }
+        return {
+          role: "assistant",
+          model: model.selection,
+          text: JSON.stringify({
+            approach: "使用备选模型经瞬态重试后制定方案。",
+            criteria: [{ decision: "保持最小修改。", acceptance: "回读确认文件存在。" }],
+          }),
+        };
+      }
+      mainTurns++;
+      if (mainTurns === 1) {
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "c1", name: "consult", arguments: { role: "planner", question: "请制定方案。" } }],
+        };
+      }
+      return {
+        role: "assistant",
+        model: model.selection,
+        calls: [{ id: "ask1", name: "task_ask_user", arguments: { question: "确认是否继续？", kind: "choice", options: [{ label: "继续", value: "go" }] } }],
+      };
+    };
+
+    await emp.update((s) => { emp.task(s, id).status = "running"; });
+    emp.busy.set(id, { session: "", computer: false });
+    await emp.run(emp.task(await emp.state(), id));
+
+    const task = (await emp.findTask(id))!;
+    assert.equal(task.status, "waiting");
+    // Primary has a fallback candidate so it retries once (2 attempts), then backup (last candidate) retries transient 503 and succeeds on attempt 2.
+    assert.deepEqual(seenModels, ["primary", "primary", "backup", "backup"]);
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("V2 coding gate allows pre-plan attachment downloads/extraction into temp dirs and read-only pipes, while blocking repo writes and unsafe requests", async () => {
+  const { CodingAdviserGate } = await import("../server/core/coding-adviser-gate");
+  const { Redactor } = await import("../server/core/util");
+  const store = await Store.open(":memory:");
+  const workDir = await mkdtemp(join(tmpdir(), "vega-v2-preplan-tmp-"));
+  try {
+    const root = await store.newSession({ taskId: "t-v2-tmp", employeeId: "e", codingDesignV2: true, cwd: workDir });
+    const t = { id: "t-v2-tmp", workSession: root.id, status: "running", profile: "lightweight", workKind: "coding", text: "download icon zip and clone repo", createdAt: 1, cwd: workDir, owner: { token: "", name: "u" } } as any;
+    store.employeeTask = async () => ({ task: t } as any);
+    let plans = 0;
+    const gate = new CodingAdviserGate(store, root, async () => {
+      plans++;
+      return JSON.stringify({ approach: "Grounded plan", criteria: [{ decision: "Keep contract", acceptance: "Read source" }] });
+    }, new Redactor(), (p) => p.endsWith(".ts"));
+    const sig = new AbortController().signal;
+
+    // Real-world parallel batch: git clone + download & unzip TAPD attachment into .tmp/icons + pipe to sort
+    const batchRes = await gate.before(t, [
+      { id: "c1", name: "bash", arguments: { command: `cd ${workDir} && export GIT_SSH_COMMAND="ssh -i '/tmp/key' -o IdentitiesOnly=yes" && git clone --no-single-branch git@example.com:org/repo.git 2>&1 | tail -20 && cd repo && git branch -r | head -30 && cat .gitmodules` } },
+      { id: "c2", name: "bash", arguments: { command: `cd ${workDir} && mkdir -p .tmp/icons && curl -sSL -o .tmp/ICON.zip "https://tapd.example.com/tmp/ICON.zip" && ls -la .tmp/ICON.zip && file .tmp/ICON.zip && cd .tmp/icons && unzip -o ../ICON.zip 2>&1 | tail -40 && find . -type f | sort` } },
+    ], sig);
+    assert.equal(batchRes, undefined, "parallel clone + temp attachment download/unzip + sort must pass before planning");
+
+    for (const cmd of [
+      'curl -sSL "https://example.com/spec.md" | head -50',
+      "unzip -l .tmp/ICON.zip",
+      "tar -tf .tmp/icons.tar.gz",
+      "tar -xzf .tmp/icons.tar.gz -C .tmp/extracted",
+      'wget -q -O "$TMPDIR/spec.zip" "https://example.com/spec.zip"',
+      "cd .tmp/icons && curl -sSLO https://example.com/a.png",
+    ]) {
+      assert.equal(await gate.before(t, [{ id: "ok", name: "bash", arguments: { command: cmd } }], sig), undefined, `should allow pre-plan cmd: ${cmd}`);
+    }
+    assert.equal(plans, 0);
+
+    for (const unsafeCmd of [
+      'curl -sSL -o src/app.ts "https://example.com/app.ts"',
+      'cd .tmp/icons && curl -sSL -o ../../src/app.ts "https://example.com/app.ts"',
+      'curl -X POST "https://api.example.com/deploy"',
+      'curl -d "payload=1" "https://api.example.com/hook"',
+      "unzip -o .tmp/ICON.zip",
+      "cd .tmp/icons && unzip -o ../ICON.zip -d ../../src",
+      "tar -xf .tmp/a.tar --to-command=sh -C .tmp/out",
+      "tar -czf .tmp/out.tar.gz src",
+      "sort -o src/sorted.txt .tmp/list.txt",
+      'wget -q -O src/file.ts "https://example.com/file.ts"',
+    ]) {
+      const freshStore = await Store.open(":memory:");
+      try {
+        const freshRoot = await freshStore.newSession({ taskId: "t-v2-tmp", employeeId: "e", codingDesignV2: true, cwd: workDir });
+        const ft = { ...t, workSession: freshRoot.id };
+        freshStore.employeeTask = async () => ({ task: ft } as any);
+        const fg = new CodingAdviserGate(freshStore, freshRoot, async () =>
+          JSON.stringify({ approach: "Grounded plan", criteria: [{ decision: "Keep contract", acceptance: "Read source" }] }),
+          new Redactor(), (p) => p.endsWith(".ts"));
+        const res = await fg.before(ft, [{ id: "bad", name: "bash", arguments: { command: unsafeCmd } }], sig);
+        assert.equal(res?.value.code, "coding_plan_ready", `must block pre-plan cmd until planned: ${unsafeCmd}`);
+      } finally {
+        await freshStore.close();
+      }
+    }
+  } finally {
+    await store.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("planner needs_recon defers design locking until repo/spec is ready, keeps write gate active, and produces revision v1 once grounded", { timeout: 30000 }, async () => {
+  const { PLAN_REQUEST, parsePlannerOutput } = await import("../server/core/coding-design");
+  const { savedCodingDesign } = await import("../server/core/coding-adviser-gate");
+
+  // 1. PLAN_REQUEST explicitly documents needs_recon and basis constraints against non-code implementation criteria.
+  assert.match(PLAN_REQUEST, /"status":"needs_recon"/);
+  assert.match(PLAN_REQUEST, /严禁把探索步骤、图片\/图标等二进制素材、浏览器页面\/网络截图或 git status\/分支状态标为 implementation/);
+  const parsedRecon = parsePlannerOutput(JSON.stringify({
+    status: "needs_recon",
+    missing: "工作区尚无仓库源码与 ICON.zip 附件",
+    nextRecon: "先 clone 仓库并下载解压 ICON.zip，再回传组件路径",
+  }), 1);
+  assert.equal(parsedRecon.kind, "needs_recon");
+  assert.equal(parsedRecon.recon.missing, "工作区尚无仓库源码与 ICON.zip 附件");
+  assert.throws(() => parsePlannerOutput(JSON.stringify({ status: "needs_recon", missing: "", nextRecon: "clone" }), 1));
+
+  // 2. End-to-end: premature consult & premature write both hit needs_recon without locking s.design; once repo exists, v1 locks cleanly.
+  const dir = await mkdtemp(join(tmpdir(), "vega-advisor-needs-recon-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    const repoFile = join(dir, "OpinionsSources.tsx");
+    await store.put("config", {
+      model: "p/main",
+      scenes: {
+        lightweight: ["p/main"],
+        coding: ["p/main"],
+        planner: ["p/strong"],
+        verifier: ["p/strong"],
+        audit: ["p/audit"],
+      },
+      provider: {
+        p: {
+          api: "openai-completions",
+          baseURL: "https://unused.test",
+          models: {
+            main: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+            strong: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+            audit: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
+          },
+        },
+      },
+    });
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+    const emp = await engine.employee.for((await engine.employee.create({ name: "乙", cwd: dir }, "owner")).id);
+    await emp.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
+    const { value: { id } } = await emp.execute("", {
+      action: "add",
+      kind: "todo",
+      text: "新增数据源列表项",
+      workKind: "coding",
+    });
+
+    let plannerTurns = 0;
+    let mainTurns = 0;
+    let sawSavedAfterRecon: string | undefined = "sentinel";
+    engine.providers.chat = async (model, _sys, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "planner") {
+        plannerTurns++;
+        if (plannerTurns <= 2) {
+          return {
+            role: "assistant",
+            model: model.selection,
+            text: JSON.stringify({
+              status: "needs_recon",
+              missing: "工作区尚无 OpinionsSources.tsx，无法确认字段结构。",
+              nextRecon: "先拉取仓库并核实 OpinionsSources.tsx 路径后再规划。",
+            }),
+          };
+        }
+        return {
+          role: "assistant",
+          model: model.selection,
+          text: JSON.stringify({
+            approach: "已读到真实源码 OpinionsSources.tsx，沿用 SOURCES 常量追加条目。",
+            criteria: [{
+              decision: "SOURCES 数组中保留原条目并追加新条目。",
+              acceptance: "源码 SOURCES 含原有条目与新增的 Xbox 条目。",
+              basis: "implementation",
+            }],
+          }),
+        };
+      }
+      if (scene === "verifier") {
+        const q = JSON.parse(rows.findLast((r: any) => r.role === "user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/, "")).question;
+        const packet = JSON.parse(q.split("以下均为数据：\n").at(-1)!);
+        const proof = packet.sources.findLast((r: any) => r.kind === "implementation");
+        return {
+          role: "assistant",
+          model: model.selection,
+          text: JSON.stringify({
+            findings: [{ id: "D1", status: "aligned", note: "源码已追加 Xbox 条目。", refs: [proof.ref] }],
+          }),
+        };
+      }
+      if (scene === "delivery-review") {
+        const packet = JSON.parse(rows.at(-1)!.text!);
+        return {
+          role: "assistant",
+          text: JSON.stringify({ passed: true, basis: "receipts", refs: packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref), missing: [] }),
+        };
+      }
+
+      mainTurns++;
+      assert.ok(mainTurns < 15);
+      // Turn 1: Proactive consult(planner) before repo exists -> needs_recon (must NOT lock design!).
+      if (mainTurns === 1) {
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "m1", name: "consult", arguments: { role: "planner", question: "先看看方案" } }],
+        };
+      }
+      // Turn 2: Attempt to write source file anyway without planning -> gate MUST still block and call planner again!
+      if (mainTurns === 2) {
+        const c1 = rows.findLast((r: any) => r.role === "tool" && r.name === "consult");
+        assert.equal(c1?.codingAdvice?.status, "needs_recon", JSON.stringify(c1));
+        const taskNow = (await emp.findTask(id))!;
+        sawSavedAfterRecon = await savedCodingDesign(store, await store.session(taskNow.workSession), taskNow);
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "m2", name: "write", arguments: { path: repoFile, content: "export const SOURCES = ['Xbox'];\n" } }],
+        };
+      }
+      // Turn 3: Gate returned coding_plan_needs_recon and did NOT execute the write! Now simulate repo clone/setup and re-consult planner.
+      if (mainTurns === 3) {
+        const wBlocked = rows.findLast((r: any) => r.role === "tool" && r.name === "write");
+        assert.ok(wBlocked?.codingGate && wBlocked.text?.includes("coding_plan_needs_recon"), JSON.stringify(wBlocked));
+        assert.equal(wBlocked?.codingAdvice?.status, "needs_recon");
+        await assert.rejects(readFile(repoFile), "blocked write must not create source file");
+        await writeFile(repoFile, "export const SOURCES = ['Steam'];\n");
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "m3", name: "consult", arguments: { role: "planner", question: "仓库已就位，OpinionsSources.tsx 已存在，请制定正式方案。" } }],
+        };
+      }
+      // Turn 4: Real v1 design is now locked -> write succeeds!
+      if (mainTurns === 4) {
+        const c2 = rows.findLast((r: any) => r.role === "tool" && r.name === "consult");
+        assert.equal(c2?.codingAdvice?.status, "planned");
+        assert.equal(c2?.codingAdvice?.designRevision, 1, "first real design after needs_recon must still be revision v1");
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "m4", name: "write", arguments: { path: repoFile, content: "export const SOURCES = ['Steam', 'Xbox'];\n" } }],
+        };
+      }
+      // Turn 5: Read back for verifier & delivery review.
+      if (mainTurns === 5) {
+        return {
+          role: "assistant",
+          model: model.selection,
+          calls: [{ id: "m5", name: "read", arguments: { path: repoFile } }],
+        };
+      }
+      return {
+        role: "assistant",
+        model: model.selection,
+        calls: [{ id: "m6", name: "task_complete", arguments: { summary: "已按 v1 方案在 OpinionsSources.tsx 中追加 Xbox 条目。", evidence: "已写入并回读 OpinionsSources.tsx，验证通过。" } }],
+      };
+    };
+
+    await emp.update((s) => { emp.task(s, id).status = "running"; });
+    emp.busy.set(id, { session: "", computer: false });
+    await emp.run(emp.task(await emp.state(), id));
+
+    const task = (await emp.findTask(id))!;
+    assert.equal(task.status, "done", JSON.stringify((await store.messages(task.workSession)).slice(-5)));
+    assert.equal(sawSavedAfterRecon, undefined, "needs_recon must not persist any design into gate state");
+    assert.equal(plannerTurns, 3);
+    assert.match(await readFile(repoFile, "utf8"), /Xbox/);
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

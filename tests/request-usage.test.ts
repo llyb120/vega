@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { estimateCost, modelPriceIndex } from "../server/core/model-prices";
-import { reportedCost, usageCounts, type RequestUsage } from "../server/core/request-usage";
+import { extractUpstreamCallId, extractUpstreamHost, reportedCost, sanitizeUsageErrorSummary, usageCounts, type RequestUsage } from "../server/core/request-usage";
 import { Providers, normalizeUsage } from "../server/core/provider";
 import { SYSTEM_TAIL } from "../server/core/prompt";
 import { Context } from "../server/core/context";
@@ -373,4 +373,106 @@ test("trustReportedCost accepts relay usage.cost and LiteLLM x-litellm-response-
   assert.equal(summary.cost.unknown, 0);
   assert.equal(summary.cost.missingPrice, 0);
   assert.equal(summary.cost.missingUsage, 0);
+});
+
+test("failed request usage persists upstreamCallId, sanitized upstreamHost, and redacted errorSummary while keeping completed rows lean", async (t) => {
+  // Unit checks for header extraction and secret redaction
+  const h = new Headers({
+    "x-litellm-call-id": "call-litellm-123",
+    "x-request-id": "req-fallback-456",
+    "x-litellm-model-api-base": "https://user:pass@iegg-gpt-148.openai.azure.com/openai/deployments/gpt-6.2-sol?api-key=TOPSECRET",
+  });
+  assert.equal(extractUpstreamCallId(h), "call-litellm-123");
+  assert.equal(extractUpstreamHost(h), "iegg-gpt-148.openai.azure.com");
+  assert.equal(extractUpstreamHost(new Headers({ "x-litellm-api-base": "iegg-gpt-168.openai.azure.com" })), "iegg-gpt-168.openai.azure.com");
+  assert.equal(extractUpstreamHost(new Headers({ "x-litellm-model-api-base": "not a valid host/url" })), undefined);
+  const redacted = sanitizeUsageErrorSummary(
+    "Azure BadRequestError key=my-live-secret Bearer eyJhbGciOiJIUzI1NiJ9.abc sk-proj-1234567890abcdef https://x.test/v1?api-key=qs_secret_99",
+    "my-live-secret",
+  )!;
+  assert.ok(!redacted.includes("my-live-secret"));
+  assert.ok(!redacted.includes("eyJhbGciOiJIUzI1NiJ9"));
+  assert.ok(!redacted.includes("sk-proj-1234567890abcdef"));
+  assert.ok(!redacted.includes("qs_secret_99"));
+
+  // End-to-end HTTP fixture covering: (1) HTTP 400 error body, (2) HTTP 200 SSE in-stream error, (3) HTTP 200 success
+  let step = 0;
+  const url = await fixture(t, (_body, res) => {
+    step++;
+    if (step === 1) {
+      res.writeHead(400, {
+        "Content-Type": "application/json",
+        "x-litellm-call-id": "litellm-call-400",
+        "x-litellm-model-api-base": "https://iegg-gpt-148.openai.azure.com/openai/deployments/gpt-6.2-sol?api-key=secret_qs",
+      }).end(JSON.stringify({
+        error: {
+          message: "litellm.BadRequestError: Unsupported parameter 'parallel_tool_calls' for key=my-provider-secret",
+          type: "invalid_request_error",
+          param: "parallel_tool_calls",
+          code: "400",
+        },
+      }));
+      return;
+    }
+    if (step === 2) {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "x-request-id": "gw-stream-err-99",
+        "x-litellm-model-api-base": "https://iegg-gpt-168.openai.azure.com/v1",
+      });
+      res.end(frame({ error: { message: "stream rejected Bearer tok_secret_abcdef" } }));
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "x-litellm-call-id": "litellm-call-200",
+      "x-litellm-model-api-base": "https://iegg-gpt-148.openai.azure.com/v1",
+    }).end(JSON.stringify(done({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "gpt-6.2-sol")));
+  });
+
+  const rows: RequestUsage[] = [];
+  const p = new Providers();
+  p.onRequestUsage = async (row) => { rows.push(row); };
+  const testCfg: any = cfg(url);
+  testCfg.provider.gateway.apiKey = "my-provider-secret";
+  const model = resolveModel(testCfg);
+
+  // 1. HTTP 400
+  let caught400: any;
+  await assert.rejects(
+    p.chat(model, "sys", [{ role: "user", text: "plan" }], [], AbortSignal.timeout(5000), undefined, "s1", undefined, false, scope, "planner"),
+    (err: any) => { caught400 = err; return err.status === 400; },
+  );
+  assert.equal(caught400.upstreamCallId, "litellm-call-400");
+  assert.equal(caught400.upstreamHost, "iegg-gpt-148.openai.azure.com");
+
+  // 2. HTTP 200 SSE in-stream error
+  await assert.rejects(
+    p.chat(model, "sys", [{ role: "user", text: "plan" }], [], AbortSignal.timeout(5000), undefined, "s2", undefined, false, scope, "planner"),
+    /stream rejected/,
+  );
+
+  // 3. HTTP 200 completed
+  await p.chat(model, "sys", [{ role: "user", text: "plan" }], [], AbortSignal.timeout(5000), undefined, "s3", undefined, false, scope, "planner");
+  await p.flushUsage();
+
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].outcome, "failed");
+  assert.equal(rows[0].status, 400);
+  assert.equal(rows[0].upstreamCallId, "litellm-call-400");
+  assert.equal(rows[0].upstreamHost, "iegg-gpt-148.openai.azure.com");
+  assert.match(rows[0].errorSummary || "", /invalid_request_error \(code=400, param=parallel_tool_calls\)/);
+  assert.ok(!rows[0].errorSummary?.includes("my-provider-secret"));
+
+  assert.equal(rows[1].outcome, "failed");
+  assert.equal(rows[1].status, 200);
+  assert.equal(rows[1].upstreamCallId, "gw-stream-err-99");
+  assert.equal(rows[1].upstreamHost, "iegg-gpt-168.openai.azure.com");
+  assert.match(rows[1].errorSummary || "", /stream rejected/);
+  assert.ok(!rows[1].errorSummary?.includes("tok_secret_abcdef"));
+
+  assert.equal(rows[2].outcome, "completed");
+  assert.equal(rows[2].upstreamCallId, undefined);
+  assert.equal(rows[2].upstreamHost, undefined);
+  assert.equal(rows[2].errorSummary, undefined);
 });

@@ -465,6 +465,7 @@ type RunPhaseOptions = {
   startSeq?: number;
   advisorModel?: Model;
   advisorRole?: AdvisorRole;
+  advisorHasFallback?: boolean;
   gitBefore?: Map<string, string> | null;
   initialLoopGuardSnapshot?: LoopGuardSnapshot;
   initialWatchdogSnapshot?: WatchdogSnapshot;
@@ -2752,7 +2753,7 @@ export class Engine {
                 thread, thread, false, usageScope(session!), role));
             return reply.text || "";
           },
-          runSession: async ({ model, role, threadKey, prompt, taskSummary, signal, retry }) => {
+          runSession: async ({ model, role, threadKey, prompt, taskSummary, signal, retry, hasFallback }) => {
             const parentSeq = await this.store.lastSeq(session!.id);
             const siblings = await this.store.sessionsByStageSource(session!.id).catch(() => [] as Session[]);
             const existing = siblings.find(s =>
@@ -2865,6 +2866,7 @@ export class Engine {
                     startSeq,
                     advisorModel: model,
                     advisorRole: role,
+                    advisorHasFallback: hasFallback,
                   },
                 );
               } catch (err) {
@@ -3944,7 +3946,8 @@ export class Engine {
               attempt = Math.max(0, attempt - 1);
               continue;
             }
-            if (!phaseOpts?.advisorModel && !isByteLimit && retryable(e) && attempt < 5) {
+            const maxRetryAttempts = phaseOpts?.advisorModel ? (phaseOpts.advisorHasFallback ? 1 : 2) : 5;
+            if (!isByteLimit && retryable(e) && attempt < maxRetryAttempts) {
               const status = e instanceof ProviderError ? e.status : (typeof e?.status === "number" ? e.status : 0);
               if (status >= 500) consecutive5xx++;
               else consecutive5xx = 0;
@@ -3975,7 +3978,7 @@ export class Engine {
               }
               emit("retry", { attempt: attempt + 1, error: e.message, ...rawRetryMeta });
               retryLatencyMs += Math.max(0, Date.now() - attemptStartAt);
-              await sleep(Math.min(delayMs, 30_000), control.signal);
+              await sleep(Math.min(delayMs, phaseOpts?.advisorModel ? 5_000 : 30_000), control.signal);
               continue;
             }
             if (phaseOpts?.advisorModel) throw e;
@@ -4731,10 +4734,37 @@ export class Engine {
         ((raw as any).providerScope === "system" ||
           (raw instanceof ProviderError && raw.providerScope !== "user"));
       if (isOpaqueSystemError) {
-        console.warn("[Vega] Opaque admin-config provider error:", safe);
+        const causeMsg = raw.cause instanceof Error
+          ? String(redact.value(raw.cause.message || String(raw.cause)))
+          : raw.cause !== undefined
+            ? String(redact.value(String(raw.cause)))
+            : undefined;
+        console.warn("[Vega] Opaque admin-config provider error:", {
+          session: key,
+          taskId: session?.taskId,
+          scene: session?.scene,
+          phaseRole: session?.phaseRole,
+          provider: (raw as any).provider,
+          model: (raw as any).modelSelection || session?.model,
+          status: (raw as any).status,
+          kind: (raw as any).kind,
+          requestId: (raw as any).requestId,
+          ...((raw as any).upstreamCallId ? { upstreamCallId: (raw as any).upstreamCallId } : {}),
+          ...((raw as any).upstreamHost ? { upstreamHost: (raw as any).upstreamHost } : {}),
+          message: safe,
+          ...(causeMsg ? { cause: causeMsg } : {}),
+        });
         safe = sanitizeOpaqueProviderError(raw, "system", false);
       }
-      error = raw.message === safe ? raw : Object.assign(new Error(safe), { name: raw.name, cause: raw });
+      error = raw.message === safe
+        ? raw
+        : Object.assign(new Error(safe, { cause: raw }), {
+            name: raw.name,
+            ...(typeof (raw as any).status === "number" ? { status: (raw as any).status } : {}),
+            ...((raw as any).kind ? { kind: (raw as any).kind } : {}),
+            ...((raw as any).providerScope ? { providerScope: (raw as any).providerScope } : {}),
+            ...((raw as any).requestId ? { requestId: (raw as any).requestId } : {}),
+          });
       if (session?.employeeId && !session.taskId && !control.signal.aborted) {
         const errReplyTo = !session.groupId && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const errTopicTaskId = !session.groupId ? (dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined)) : undefined;
