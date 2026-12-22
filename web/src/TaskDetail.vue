@@ -889,7 +889,7 @@ async function runScheduleAction(action) {
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
-      <MessageText :text="task.partialReviewRequired ? '这张旧卡没有通过独立复核，不能确认交付。可以继续原任务，保留已有报告，生成复核后的新版本。' : task.approval" />
+      <MessageText :text="task.partialReviewRequired ? '这张旧卡没有通过独立复核，不能确认交付。可以继续原任务，保留已有报告，生成复核后的新版本。' : task.approval" :archive-base="archiveBase" />
       <div v-if="task.partialOfferVersion && !readonly && act && canDecideFinalOffer" class="actions">
         <button type="button" class="primary" :disabled="busy || draft?.version !== task.partialOfferVersion" @click="run('accept_partial',task.partialOfferVersion)"><Icon name="check" :size="16" />接受这版部分交付</button>
         <button type="button" :disabled="busy" @click="run('reject',task.partialOfferVersion)">继续原任务</button>

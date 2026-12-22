@@ -2647,6 +2647,9 @@ export class Engine {
     let dmTurnTopicTaskId: string | undefined;
     const dmTurnTaskIds = new Set<string>();
     let dmAcknowledgement = "";
+    let chatTurnUserSeq = 0;
+    let chatTurnFocusedTaskIds: string[] = [];
+    const chatTurnInspectedTaskIds = new Set<string>();
     try {
       session = await this.store.session(key);
       assert(!(await retiredContext(this.store, key))?.whole, "任务会话已清理，不能继续执行");
@@ -3370,6 +3373,10 @@ export class Engine {
             }
             if (employeeProfile) sections.memoryHash = formatMemoriesForPrompt(recalledForPrompt);
             latestChat = worker && !session.taskId ? latestUser : undefined;
+            if (worker && !session.taskId && latestChat?.seq && latestChat.seq !== chatTurnUserSeq) {
+              chatTurnUserSeq = latestChat.seq;
+              chatTurnInspectedTaskIds.clear();
+            }
             if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
               dmTurnUserSeq = latestChat.seq;
               dmTurnTopicTaskId = latestChat.topicTaskId;
@@ -3510,6 +3517,22 @@ export class Engine {
             const focusedChainList = focusedTask?.chainId && matchScope
               ? sortChainTasks(matchScope.filter((t) => t.chainId === focusedTask.chainId))
               : [];
+            if (worker && !session.taskId) {
+              const allowedGroupTaskIds = groupId ? new Set((matchScope || []).map((t) => t.id)) : undefined;
+              const rawCandidates = [
+                focusedTaskId,
+                topicTaskId,
+                recentDeliveredDone?.id,
+                groupMessage?.quote?.taskId,
+                ...explicitRefs.map((ref) => ref.id),
+                ...(groupMessage?.taskRefs || []).map((ref) => ref.id),
+                ...matched.map((task) => task.id),
+                ...[...focusedChainList].reverse().map((task) => task.id),
+              ];
+              chatTurnFocusedTaskIds = [...new Set(
+                rawCandidates.filter((id): id is string => typeof id === "string" && !!id && (!allowedGroupTaskIds || allowedGroupTaskIds.has(id))),
+              )];
+            }
             const findNearestNonSealedAncestor = (task: Task): Task | undefined => {
               if (!matchScope?.length) return undefined;
               const visited = new Set<string>([task.id]);
@@ -3989,7 +4012,32 @@ export class Engine {
         }
         await tools.context.recordUsage(view, reply.usage || {}, canonicalView);
         progressWatchdog?.recordUsage(reply.usage);
-        if (session.taskId && reply.text) reply.text = await this.store.files.resolveTaskScreenshots(session, reply.text);
+        if (reply.text && reply.text.includes("![")) {
+          if (session.taskId) {
+            reply.text = await this.store.files.resolveTaskScreenshots(session, reply.text);
+          } else if (session.employeeId) {
+            const candidateTaskIds = [...new Set([
+              ...[...chatTurnInspectedTaskIds].reverse(),
+              ...chatTurnFocusedTaskIds,
+            ])];
+            if (!candidateTaskIds.length) {
+              const lastUser = await this.store.lastMessage(key, "user").catch(() => undefined);
+              const fallbackTaskId = session.groupId ? lastUser?.group?.topicTaskId : lastUser?.topicTaskId;
+              if (fallbackTaskId) {
+                const task = await worker?.findTask(fallbackTaskId).catch(() => undefined);
+                if (task && (!session.groupId || task.group?.groupId === session.groupId)) {
+                  candidateTaskIds.push(task.id);
+                }
+              }
+            }
+            if (candidateTaskIds.length) {
+              reply.text = await this.store.files.resolveTaskScreenshots(
+                { employeeId: session.employeeId, taskIds: candidateTaskIds, ownerId: employeeProfile?.ownerId || session.ownerId },
+                reply.text,
+              );
+            }
+          }
+        }
         const safeFinishReason = typeof reply.finishReason === "string" && /^[a-zA-Z0-9_.-]{1,64}$/.test(reply.finishReason.trim())
           ? reply.finishReason.trim()
           : undefined;
@@ -4580,8 +4628,8 @@ export class Engine {
             }
           }
         }
-        // Track single-task DM tool actions so the assistant's follow-up text reply inherits topicTaskId cleanly.
-        if (session.employeeId && !session.taskId && !session.groupId) {
+        // Track task tool actions so follow-up chat replies inherit topicTaskId (DM) and resolve task screenshots (DM & group).
+        if (session.employeeId && !session.taskId) {
           for (let i = 0; i < reply.calls.length; i++) {
             const c = reply.calls[i];
             const out = outcomes[i];
@@ -4593,9 +4641,14 @@ export class Engine {
               (typeof c.arguments?.taskId === "string" && c.arguments.taskId) ||
               (typeof c.arguments?.id === "string" && c.arguments.id) ||
               "";
-            if (touchedId) dmTurnTaskIds.add(touchedId);
-            if (proposedAck && out?.value?.id && !out.value.exists && !out.value.duplicate)
-              dmAcknowledgement = proposedAck;
+            const resolvedTaskId = typeof out?.value?.taskId === "string" && out.value.taskId ? out.value.taskId : "";
+            if (touchedId) chatTurnInspectedTaskIds.add(touchedId);
+            if (resolvedTaskId) chatTurnInspectedTaskIds.add(resolvedTaskId);
+            if (!session.groupId) {
+              if (touchedId) dmTurnTaskIds.add(touchedId);
+              if (proposedAck && out?.value?.id && !out.value.exists && !out.value.duplicate)
+                dmAcknowledgement = proposedAck;
+            }
           }
         }
         // Delivered: terminate any leftover background bash (waitable + detached) and return scene.

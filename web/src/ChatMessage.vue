@@ -36,6 +36,7 @@ const props = defineProps({
   hiddenTaskIds: Set,
   hideStepOutput: Boolean,
   topicContext: Object,
+  archiveTask: Object,
   loadStepOutput: Function,
   loadTask: Function,
   reportApi: Function,
@@ -125,7 +126,7 @@ const tint = computed(() => (mine.value && !props.message.error ? props.selfTint
 const statusOf = (task) => props.taskStatus?.[task.id] ?? (props.tasks ? "deleted" : task.status);
 const taskInfoOf = (taskId) => {
   if (!taskId) return undefined;
-  if (props.taskById) return props.taskById instanceof Map ? props.taskById.get(taskId) : props.taskById[taskId];
+  if (props.taskById) return typeof props.taskById.get === "function" ? props.taskById.get(taskId) : props.taskById[taskId];
   return (props.tasks || []).find((task) => task.id === taskId);
 };
 const attachedTasks = computed(() => (props.message.tasks || []).filter((task) => !props.hiddenTaskIds?.has(task.id)));
@@ -202,7 +203,27 @@ const canLazyLoadExport = computed(() =>
     statusOf(linkedTaskSnapshot.value) !== "deleted",
   ),
 );
-const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTaskId.value));
+const archiveTaskId = computed(() =>
+  linkedTaskId.value ||
+  props.message.topicTaskId ||
+  (props.message.taskRefs?.length === 1 ? props.message.taskRefs[0]?.id : undefined) ||
+  props.message.quote?.taskId ||
+  props.topicContext?.id ||
+  props.archiveTask?.id,
+);
+const archiveEmployeeId = computed(() => {
+  const taskId = archiveTaskId.value;
+  if (!taskId) return "";
+  const resolved = taskInfoOf(taskId);
+  if (resolved?.employeeId) return resolved.employeeId;
+  if (props.topicContext?.id === taskId && props.topicContext?.employeeId) return props.topicContext.employeeId;
+  if (props.archiveTask?.id === taskId && props.archiveTask?.employeeId) return props.archiveTask.employeeId;
+  if (props.message.taskRefs?.length === 1 && props.message.taskRefs[0]?.id === taskId && props.message.taskRefs[0]?.employeeId) {
+    return props.message.taskRefs[0].employeeId;
+  }
+  return (!props.message.author || props.message.author.kind === "employee") ? props.employeeId : "";
+});
+const archiveBase = computed(() => filesArchiveBase(archiveEmployeeId.value, archiveTaskId.value));
 const canExport = computed(() => reportReceipt.value && (!!exportMarkdown.value || canLazyLoadExport.value));
 const canPreview = computed(() => reportReceipt.value && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));

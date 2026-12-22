@@ -380,3 +380,120 @@ test("blobs store binary payloads on disk rather than in the database, and cloud
     await store.close();
   }
 });
+
+test("resolveTaskScreenshots supports multiple candidate taskIds, ellipsized names, and live/appuse screenshots", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const files = store.files;
+    const t1 = await store.newSession({ cwd: process.cwd(), employeeId: "e1", taskId: "t1" });
+    const t2 = await store.newSession({ cwd: process.cwd(), employeeId: "e1", taskId: "t2" });
+    const shot1 = "180bb1935d6e412294c774758e5463ca.jpg";
+    const shot2 = "ccf0bef9af2143b5b08b74c10c5f8917.jpg";
+    const appuseShot = "appuse-snap1-img.jpg";
+    const liveShot = "live-tab1-0.webp";
+    const u1 = files.url(await files.write(t1, shot1, "s1"));
+    const u2 = files.url(await files.write(t2, shot2, "s2"));
+    const uApp = files.url(await files.write(t2, appuseShot, "app"));
+    const uLive = files.url(await files.write(t1, liveShot, "live"));
+    const text = [
+      `![FM27商店排行乱码](${shot1})`,
+      `![NBA2K26商店排行乱码](.../${shot2})`,
+      `![桌面截图](…/${appuseShot})`,
+      `![实时截图](${liveShot})`,
+      `![路径穿越](appuse-../evil.jpg)`,
+    ].join("\n");
+    const resolved = await files.resolveTaskScreenshots({ employeeId: "e1", taskIds: ["t2", "t1"] }, text);
+    assert.equal(resolved, [
+      `![FM27商店排行乱码](<${u1}>)`,
+      `![NBA2K26商店排行乱码](<${u2}>)`,
+      `![桌面截图](<${uApp}>)`,
+      `![实时截图](<${uLive}>)`,
+      `![路径穿越](appuse-../evil.jpg)`,
+    ].join("\n"));
+  } finally {
+    await store.close();
+  }
+});
+
+test("chat replies in DM topics, inspected tasks, and group topics resolve bare task screenshots while preserving group isolation", async () => {
+  const { store, engine, a, tools } = await fixture();
+  try {
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "x", "operator", 0, Date.now(), 0);
+    // 1. DM topic reply resolves bare screenshot names belonging to that topic task.
+    const dmTaskRes = await a.execute("", { action: "add", kind: "todo", title: "FM27 走查", text: "FM27 详情页走查" });
+    const dmTaskId = dmTaskRes.value.id as string;
+    const dmShot = "180bb1935d6e412294c774758e5463ca.jpg";
+    const dmWork = await store.newSession({ cwd: process.cwd(), ownerId: "owner", employeeId: a.employeeId, taskId: dmTaskId });
+    const dmShotUrl = store.files.url(await store.files.write(dmWork, dmShot, "dm-jpg"));
+    await a.update((s) => {
+      const t = a.task(s, dmTaskId);
+      t.status = "done";
+      t.deliverable = `走查结果见 ![FM27商店排行乱码](${dmShotUrl})`;
+    });
+    const dmChat = await a.chat("owner");
+    engine.providers.chat = async () => ({ role: "assistant", text: `汇总：\n\n![FM27商店排行乱码](${dmShot})` }) as any;
+    await engine.run(dmChat.id, { role: "user", text: "总结一下问题和截图", topicTaskId: dmTaskId });
+    const dmReply = (await store.messages(dmChat.id)).at(-1)!;
+    assert.equal(dmReply.text, `汇总：\n\n![FM27商店排行乱码](<${dmShotUrl}>)`);
+
+    // 2. DM main-chat reply without topicTaskId resolves bare screenshot names from a task inspected in the turn.
+    let inspectTurn = 0;
+    engine.providers.chat = async () => {
+      if (inspectTurn++ === 0) {
+        return {
+          role: "assistant",
+          calls: [{ id: "c-inspect", name: "employee_task_inspect", arguments: { taskId: dmTaskId, section: "deliverable" } }],
+        } as any;
+      }
+      return { role: "assistant", text: `回看截图：![FM27](${dmShot})` } as any;
+    };
+    await engine.run(dmChat.id, { role: "user", text: "把刚才那个走查截图再发我一下" });
+    const dmInspectedReply = (await store.messages(dmChat.id)).at(-1)!;
+    assert.equal(dmInspectedReply.text, `回看截图：![FM27](<${dmShotUrl}>)`);
+
+    // 3. Group topic reply resolves group-task screenshots and MUST NOT resolve private DM task screenshots.
+    const groupView = await engine.groups.create({ id: "owner", role: "operator" }, { name: "走查群", employees: [a.employeeId] });
+    const group = (await engine.groups.get(groupView.id))!;
+    const groupTaskRes = await a.execute("", {
+      action: "add",
+      kind: "todo",
+      title: "FM27 与 NBA2K26 走查",
+      text: "走查两个游戏详情页",
+    });
+    const groupTaskId = groupTaskRes.value.id as string;
+    const groupShot = "ccf0bef9af2143b5b08b74c10c5f8917.jpg";
+    const groupWork = await store.newSession({ cwd: process.cwd(), ownerId: "owner", employeeId: a.employeeId, taskId: groupTaskId, groupId: group.id });
+    const groupShotUrl = store.files.url(await store.files.write(groupWork, groupShot, "group-jpg"));
+    await a.update((s) => {
+      const t = a.task(s, groupTaskId);
+      t.group = { groupId: group.id, name: group.name, requester: { kind: "user", id: "owner", name: "owner" }, byOwner: true, hop: 0 };
+      t.status = "done";
+      t.deliverable = `群走查截图：![NBA2K26](${groupShotUrl})`;
+    });
+    const memberSession = await store.newSession({ cwd: process.cwd(), ownerId: "owner", employeeId: a.employeeId, groupId: group.id });
+    group.memberSessions[a.employeeId] = memberSession.id;
+    await store.save("group", group.id, group);
+    const triggerMsg = await store.append(group.session, {
+      role: "user",
+      text: "把问题和截图列一下",
+      topicTaskId: groupTaskId,
+      author: { kind: "user", id: "owner", name: "owner" },
+    });
+    engine.providers.chat = async () => ({
+      role: "assistant",
+      text: `![NBA2K26商店排行乱码](${groupShot})\n![私聊截图不应跨界解析](${dmShot})`,
+    }) as any;
+    await engine.run(memberSession.id, {
+      role: "user",
+      text: "把问题和截图列一下",
+      group: { groupId: group.id, name: group.name, seq: triggerMsg.seq!, from: { kind: "user", id: "owner", name: "owner" }, byOwner: true, topicTaskId: groupTaskId },
+    });
+    const groupReply = (await store.messages(group.session)).at(-1)!;
+    assert.equal(groupReply.topicTaskId, groupTaskId);
+    assert.equal(groupReply.text, `![NBA2K26商店排行乱码](<${groupShotUrl}>)\n![私聊截图不应跨界解析](${dmShot})`);
+    void tools;
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});

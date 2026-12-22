@@ -170,6 +170,21 @@ const taskStatus = computed(() => {
   return merged;
 });
 const taskMeta = computed(() => history.value?.taskMeta || {});
+const chatTaskLookup = computed(() => {
+  const base = workTaskLookup.value;
+  const entries = Object.entries(taskMeta.value);
+  if (!entries.length) return base;
+  const map = new Map(base);
+  for (const [id, info] of entries) {
+    if (!map.has(id) && info) map.set(id, info);
+  }
+  return map;
+});
+const activeTopicArchive = computed(() =>
+  activeTopic.value?.taskId
+    ? { id: activeTopic.value.taskId, employeeId: activeTopic.value.employeeId }
+    : undefined,
+);
 const taskFocus = computed(() => topic.value ? { member: topic.value.employeeId, task: topic.value.taskId } : null);
 
 function chooseView(mode) {
@@ -357,7 +372,7 @@ const shown = computed(() => {
       const linked = message.tasks?.find((task) => task.id === taskId);
       const title = meta?.title || linked?.title || "";
       const status = taskStatus.value[taskId] ?? meta?.status ?? linked?.status;
-      topicContext = { id: taskId, title, status, color: taskAccentColor(taskId) };
+      topicContext = { id: taskId, title, status, color: taskAccentColor(taskId), ...(meta?.employeeId ? { employeeId: meta.employeeId } : {}) };
     }
     const continued = continuedFlags[index];
     const nextContinued = index + 1 < rows.length && continuedFlags[index + 1];
@@ -2091,11 +2106,12 @@ onBeforeUnmount(() => {
                       :hidden-task-ids="cards?.hiddenTaskIds"
                       :hide-step-output="cards?.hideStepOutput"
                       :topic-context="topicContext"
+                      :archive-task="activeTopicArchive"
                       :viewer-id="user?.id"
                       :group-id="groupId"
                       :report-api="readonly ? undefined : api"
                       :task-status="taskStatus"
-                      :task-by-id="workTaskLookup"
+                      :task-by-id="chatTaskLookup"
                       :load-step-output="onLoadStepOutput"
                       :open-author="canChatMember(message.author)"
                       :mention-author="!readonly"
