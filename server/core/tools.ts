@@ -1318,6 +1318,7 @@ export class Tools {
             scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
             cwd: { type: "string", description: "目标工作目录绝对路径" },
             coverage: { type: "boolean", description: "多项需求、代码模块、测试矩阵、页面、视觉或数据核查时启用。专家增量维护带证据的清单并反向查漏。" },
+            sharedChecks: { type: "boolean", description: "仅 computer 只读调查。自动从主清单领取带 lookup 的待查项，每查完一项接下一项，自动开启 coverage。不同 scope 并发最多两位。" },
             contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
           }, ["scene", "task"]),
           schema("send_message", "补充事实或续做。答疑须提供原 questionId。", {
@@ -1413,6 +1414,7 @@ export class Tools {
                   }),
                   evidence: { type: "string", maxLength: this.session.asyncCoordinator ? EVIDENCE_LIMIT : 240 },
                   ...(this.session.asyncCoordinator && !this.activePhaseRole && {
+                    lookup: { type: "string", maxLength: 1200, description: "独立只读浏览器调查的具体问题和入口，登记后可由 sharedChecks 专家动态领取。禁止用于有依赖或会修改状态的操作。" },
                     ref: { type: "string", description: "引用本轮浏览器专家原始回执 phaseSession#seq，evidence 必须取自该条回执" },
                   }),
                 } },
@@ -2540,6 +2542,8 @@ export class Tools {
         if (finish && !checkCoverage(summary).length)
           return { stop: true, value: { ...summary, revision: state.revision, coverageFinished: true } };
         return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision,
+          ...(this.coverage?.checks && { assignment: this.coverage.checks.current || null,
+            instruction: this.coverage.checks.current ? "只核查当前 assignment，按其 id 回填，宿主自动续派。" : "本次分配结束，核对自己的清单后提交 review 和 result。" }),
           ...(unmatched.length && { unmatched, nextAction: "已保存其余回执。只补 unmatched，直接引用成功工具的连续原文或完整截图 URL。未核实项不能标为完成。" }),
           ...(main && summary.total && !summary.pending && !summary.blocked && !summary.reviewed && {
             nextAction: "所有核查项已关联回执。对照原要求反向查漏，并用 task_brief(op=coverage, review=查漏依据) 补交复核说明后再交付，无需重报 items。",

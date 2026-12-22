@@ -83,8 +83,8 @@ export class BrowserCapacity {
     this.slots.setLimit(this.limit);
   }
 
-  throttle() {
-    this.coolingUntil = Date.now() + 30_000;
+  throttle(ms = 30_000) {
+    this.coolingUntil = Math.max(this.coolingUntil, Date.now() + ms);
     this.resize();
   }
 

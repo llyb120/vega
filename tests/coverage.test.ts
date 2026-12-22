@@ -8,7 +8,7 @@ import { Context } from "../server/core/context";
 import { buildCoverageSummary, mergeCoverage, type Coverage } from "../server/core/coverage";
 import type { Task } from "../server/core/employee";
 import { Engine } from "../server/core/engine";
-import { executePhaseContextTool, loadTaskBrief, openPhaseCoverage, templateBriefKey } from "../server/core/phase-context";
+import { BrowserCheckPool, mainCoverage, executePhaseContextTool, loadTaskBrief, openPhaseCoverage, templateBriefKey } from "../server/core/phase-context";
 import { Store, type Message } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Tools } from "../server/core/tools";
@@ -589,4 +589,94 @@ test("only optional, investigated general research may remain inconclusive", () 
   assert.equal(buildCoverageSummary(resolved).verified, 1);
   assert.equal(buildCoverageSummary(resolved).unconfirmed, undefined);
   assert.throws(() => update(resolved, unknown), /非必要问题/);
+});
+
+test("shared browser checks use the next free worker, release interrupted work and stop on scope change", async t => {
+  const { store } = await fixture(t);
+  const root = await store.newSession({ taskId: "task", employeeId: "bot", ownerId: "alice", asyncCoordinator: true });
+  const task: Task = { id: "task", workSession: root.id, status: "running", revision: 1, text: "检查筛选项",
+    profile: "lightweight", createdAt: 1, cwd: root.cwd, owner: { name: "alice", token: "alice" } };
+  const save = (data: Task) => store.putEmployeeTask("bot", data.id, true, 1, JSON.stringify(data));
+  await save(task);
+  await store.append(root.id, { role: "tool", name: "read", text: "模块0筛选" });
+  await mainCoverage(store, root, task, { items: [{ ...checked("模块0"), lookup: "旧项" }, { id: "不要分配" },
+    ...[1, 2, 3, 4].map(i => ({ id: "模块" + i, lookup: "核对模块" + i }))] });
+  const pool = new BrowserCheckPool(store, root);
+  const [a, b] = await Promise.all([pool.join(task), pool.join(task)]);
+  assert(a && b);
+  assert.deepEqual(new Set([a.current!.id, b.current!.id]), new Set(["模块1", "模块2"]));
+  const child = await store.phaseStage(root, "browser_agent", "computer", "p/vision", 1);
+  const coverage = (await openPhaseCoverage(store, child, task, true, 0, a))!;
+  const first = a.current!.id;
+  await assert.rejects(coverage.update({ items: [checked(first)] }));
+  assert.equal(a.current!.id, first);
+  await store.append(child.id, { role: "tool", name: "browser_eval", text: first + "筛选，模块3筛选，模块4筛选" });
+  await coverage.update({ items: [checked(first)], review: "按导航核查", result: "初步结论" });
+  assert.equal(a.current!.id, "模块3");
+  assert.equal(coverage.state.review, undefined);
+  await coverage.update({ items: [checked("模块3")] });
+  assert.equal(a.current!.id, "模块4");
+  assert.equal(await pool.join(task), undefined);
+  b.release();
+  const retry = await pool.join(task);
+  assert.equal(retry?.current?.id, b.current!.id);
+  retry!.release();
+  await save({ ...task, revision: 2 });
+  await coverage.update({ items: [checked("模块4")] });
+  assert.equal(a.current, undefined);
+  assert.equal(await pool.join(task), undefined);
+  a.release();
+});
+
+test("one shared browser phase drains two lookups, publishes both original receipts and makes the index searchable", { timeout: 15000 }, async t => {
+  const { engine, store, views } = await fixture(t);
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "admin", 0, Date.now(), 0);
+  const employee = await engine.employee.for((await engine.employee.create({ name: "Pool" }, "owner")).id);
+  await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, { source: "ui_control", actorId: "owner" });
+  let main = 0, specialist = 0;
+  const result = "已实查两个模块的筛选项";
+  const snapshots: any[] = [];
+  engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+    if (scene === "delivery-review") {
+      const input = JSON.parse(rows[0].text!);
+      snapshots.push(input);
+      return { role: "assistant", text: JSON.stringify({ passed: true, basis: "receipts",
+        refs: input.receipts.map((p: any) => p.ref), missing: [] }) };
+    }
+    if (model.selection === "p/light") {
+      switch (++main) {
+        case 1: return record("plan", [1, 2].map(i => ({ id: "模块" + i, lookup: "检查模块" + i })));
+        case 2: return call("pool", "delegate", { scene: "computer", task: "依照分配检查筛选项", sharedChecks: true });
+        case 3: return call("sources", "task_brief", { op: "evidence", query: "模块2" });
+        case 4:
+          assert.equal(receipt(rows, "sources").items[0].checks[0].id, "模块2");
+          return record("review", [], "对照导航中的两个模块");
+        case 5:
+          assert.equal(receipt(rows, "review").verified, 2);
+          return call("done", "task_complete", { summary: result, evidence: result, deliverableRefs: [] });
+        default: throw Error("unexpected coordinator call");
+      }
+    }
+    switch (++specialist) {
+      case 1: return view(1);
+      case 2: return record("one", [checked("模块1")]);
+      case 3:
+        assert.equal(receipt(rows, "one").assignment.lookup, "检查模块2");
+        return view(2);
+      case 4: return call("two", "task_brief", { op: "coverage", items: [checked("模块2")], review: "核对导航", result });
+      default: throw Error("unexpected specialist call");
+    }
+  };
+  const { value } = await employee.execute("", { action: "add", kind: "todo", text: "查看两个模块的筛选项" });
+  await employee.update(s => { employee.task(s, value.id).status = "running"; });
+  employee.busy.set(value.id, { computer: false, session: "" });
+  await employee.run(employee.task(await employee.state(), value.id));
+  const task = employee.task(await employee.state(), value.id);
+  const log = await store.messages(task.workSession!);
+  assert.equal(task.status, "done", JSON.stringify(log.slice(-5).map(m => m.text?.slice(-380))));
+  assert.equal(views(), 2);
+  const inventory = (await loadTaskBrief(store, task.workSession!)).coverage!;
+  assert.equal(inventory.items.length, 2);
+  assert.equal(snapshots[0].mainCoverage.verified, 2);
+  for (const { ref } of inventory.items) assert(ref && snapshots[0].receipts.some((r: any) => r.ref === ref));
 });

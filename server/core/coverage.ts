@@ -14,6 +14,7 @@ export type CoverageItem = {
   status: "pending" | "verified" | "blocked" | "unconfirmed";
   optional?: true;
   reason?: string;
+  lookup?: string;
   evidence?: string;
   seq?: number;
   /** Cross-phase anchors always include the host-validated stage, never a bare child seq. */
@@ -109,6 +110,9 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     assert(!seen.has(id), `同一批次重复 id ${id}`);
     seen.add(id);
     const old = items.get(id);
+    const lookup = item.lookup != null ? field(item.lookup, 1200, "lookup") : old?.lookup;
+    if (item.lookup != null) assert(extended && options.shared && (!old || lookup === old.lookup),
+      "lookup 仅在主控首次登记独立浏览器调查项时填写");
     const optional = old ? old.optional : item.optional === true ? true : undefined;
     if (item.optional != null) assert(typeof item.optional === "boolean" && (!item.optional ||
       (extended && options.research && optional)), "仅普通调查可在首次登记时标记扩展问题，不能降低已有要求");
@@ -136,7 +140,7 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
       // Keep the other receipts in the batch. Unsupported claims can never close the phase.
       unmatched = true;
       if (old?.status !== "pending") {
-        items.set(id, { id, status: "pending", ...(optional && { optional }) });
+        items.set(id, { id, status: "pending", ...(optional && { optional }), ...(lookup && { lookup }) });
         changed = true;
       }
       continue;
@@ -146,6 +150,7 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     if (old && old.seq === seq && old.status === status && old.evidence === evidence && old.ref === ref &&
         old.receiptDigest === fingerprint && old.reason === reason) continue;
     items.set(id, { id, status, ...(evidence && { evidence }), ...(seq && { seq }),
+      ...(lookup && { lookup }),
       ...(optional && { optional }), ...(reason && { reason }),
       ...(ref && { ref, receiptDigest: fingerprint }) });
     changed = true;
