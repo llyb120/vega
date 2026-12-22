@@ -160,7 +160,7 @@
         },
         "record": {
           "type": "boolean",
-          "description": "交互验收的关键操作优先设 true，暂存本批真实画面并返回 clipId，核对结果后用 browser_video 选片。探索、试错、纯等待、登录、敏感页面或仅需截图时省略。"
+          "description": "交互验收流程中，对能交代前因后果的连续关键操作（含前置入口、核心操作、必要报错与修正、结果核验）设 true，暂存本批真实画面并返回 clipId，核对结果后用 browser_video 选片。仅在无关探索、纯等待、登录、敏感页面或仅需截图时省略。"
         }
       },
       "required": ["steps"],
@@ -169,16 +169,16 @@
   },
   {
     "name": "browser_video",
-    "description": "将本轮已核实的关键交互片段按实际执行顺序合成一条 MP4。只选能证明结论的最短路径，排除试错、纠错、重复和敏感内容。仅处理已采集画面，不重演操作。将 video.url 原样交回主控。",
+    "description": "将本轮已采集的交互片段按实际执行顺序合成一条连贯可读的 MP4。保留完整因果上下文（前置界面 → 触发操作 → 必要报错与修正 → 最终结果），只排除明显无关误点、重复无效重试和敏感内容，避免过度裁剪导致画面跳跃、看不懂在做什么。仅处理已采集画面，不重演操作。将 video.url 原样交回主控。",
     "parameters": {
       "type": "object",
       "properties": {
         "clips": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 12,
+          "maxItems": 24,
           "items": { "type": "string", "minLength": 1, "maxLength": 32 },
-          "description": "从本轮 browser_act 回执逐字复制已确认的 clipId。未选片段不进入视频。"
+          "description": "从本轮 browser_act 回执逐字复制需纳入视频的 clipId（保留起承转合的连续上下文，只去掉明显无关误点或重复无效重试）。未选片段不进入视频。"
         }
       },
       "required": ["clips"],

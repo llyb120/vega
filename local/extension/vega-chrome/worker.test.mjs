@@ -178,6 +178,66 @@ test('blocked recording, secret fields and cross-origin hops never replay a clic
   }
 });
 
+test('recording captures async transitions during wait, allows exact-origin nav, and retains partial progress', async () => {
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+
+  // 1. Wait step throttles (250ms) instead of blinding capture after 350ms, and exact-origin URL without trailing slash stays valid.
+  {
+    const { scope } = createHarness({
+      onCdp(method, params, chrome) {
+        if (method !== 'Page.startScreencast') return;
+        const emit = (sessionId, data) => chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.screencastFrame', { sessionId, data });
+        emit(1, 'before-wait');
+        setTimeout(() => chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.navigatedWithinDocument', { frameId: 'main-frame', url: 'https://example.com?tab=2' }), 80);
+        setTimeout(() => emit(2, 'async-toast-at-500ms'), 500);
+      },
+    });
+    runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+    const tabTag = (await scope.__exec('tabs', {})).tabs[0].tag;
+    const result = await scope.__exec('act', {
+      tabTag,
+      steps: [{ op: 'click', x: 40, y: 30 }, { op: 'wait', ms: 650 }],
+      record: true,
+      viewOpts: { screenshot: true },
+    });
+    assert.equal(result.ok, true);
+    assert.ok(result.recording, 'recording should survive exact-origin navigation');
+    assert.ok(result.recording.frames.some(f => f.data === 'async-toast-at-500ms'), 'async update during wait >350ms must be captured');
+  }
+
+  // 2. Partial multi-step execution (step 1 succeeds, step 2 throws) keeps frames; 0-completed error omits recording.
+  {
+    const { scope } = createHarness({
+      onCdp(method, params, chrome) {
+        if (method !== 'Page.startScreencast') return;
+        chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.screencastFrame', { sessionId: 1, data: 'step1-before' });
+        setTimeout(() => chrome.debugger.onEvent.emit({ tabId: 11 }, 'Page.screencastFrame', { sessionId: 2, data: 'step1-after' }), 80);
+      },
+    });
+    runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+    const tabTag = (await scope.__exec('tabs', {})).tabs[0].tag;
+    const partial = await scope.__exec('act', {
+      tabTag,
+      steps: [{ op: 'click', x: 40, y: 30 }, { op: 'press', key: 'INVALID_KEY_XYZ' }],
+      record: true,
+      viewOpts: { screenshot: true },
+    });
+    assert.equal(partial.ok, false);
+    assert.equal(partial.completed, 1);
+    assert.ok(partial.recording && partial.recording.frames.length >= 1, 'partial multi-step recording should be kept');
+
+    const zeroDone = await scope.__exec('act', {
+      tabTag,
+      steps: [{ op: 'press', key: 'INVALID_KEY_XYZ' }],
+      record: true,
+      viewOpts: { screenshot: true },
+    });
+    assert.equal(zeroDone.ok, false);
+    assert.equal(zeroDone.completed, 0);
+    assert.equal(zeroDone.recording, undefined, '0-completed failed act should still be omitted');
+  }
+});
+
 test('worker executes pointer-driven click + type(focus, clear, submit) + JPEG view in one atomic command', async () => {
   const { scope, cdpCalls } = createHarness();
   const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');

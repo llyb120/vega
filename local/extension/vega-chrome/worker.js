@@ -1285,30 +1285,51 @@ async function recordedAct(tab, args, budget, signal) {
     '!document.querySelector(\'input[type=password],input[autocomplete="one-time-code"],input[autocomplete^="cc-"]\')',
     { timeoutMs: 600, budget }).catch(() => false);
   if (!await safePage()) return doAct(tab, args, budget, signal);
+  const MAX_RECORD_FRAMES = 160;
+  const MAX_RECORD_BYTES = 12 << 20;
   const frames = [];
   let bytes = 0, invalid = false, started = false, ready;
   const firstFrame = new Promise(resolve => { ready = resolve; });
   if (!/^https?:\/\//i.test(tab.url) || !URL.canParse(tab.url)) return doAct(tab, args, budget, signal);
   const origin = new URL(tab.url).origin;
-  let start, timer, stopping, pauseAfter = Infinity;
+  let start, timer, stopping, inWait = false;
   const stop = () => stopping ??= cdp(tab.id, 'Page.stopScreencast', {}, null, 800).catch(() => {});
   const discard = () => {
     invalid = true;
     frames.length = 0;
+    bytes = 0;
     void stop();
+  };
+  const thinFrames = () => {
+    if (frames.length <= 2) return false;
+    const kept = [frames[0]];
+    for (let i = 1; i < frames.length - 1; i += 2) kept.push(frames[i]);
+    kept.push(frames[frames.length - 1]);
+    if (kept.length >= frames.length) return false;
+    frames.length = 0;
+    bytes = 0;
+    for (const f of kept) {
+      frames.push(f);
+      bytes += f.data.length;
+    }
+    return true;
   };
   st.recording = {
     frame(data) {
       const ms = Date.now() - start;
-      if (invalid || stopping || Date.now() > pauseAfter || !data || data === frames.at(-1)?.data || ms - (frames.at(-1)?.ms ?? -100) < 60) return;
+      const minInterval = inWait ? 250 : 60;
+      if (invalid || stopping || !data || data === frames.at(-1)?.data || ms - (frames.at(-1)?.ms ?? -minInterval) < minInterval) return;
+      while ((frames.length >= MAX_RECORD_FRAMES || bytes + data.length > MAX_RECORD_BYTES) && thinFrames()) {}
+      if (frames.length >= MAX_RECORD_FRAMES || bytes + data.length > MAX_RECORD_BYTES) return;
       bytes += data.length;
-      if (frames.length >= 96 || bytes > (8 << 20)) return discard();
       frames.push({ ms, data });
       ready();
     },
-    wait(active) { pauseAfter = active ? Date.now() + 350 : Infinity; },
+    wait(active) { inWait = Boolean(active); },
     navigate(url) {
-      if (!url?.startsWith(origin + '/') || /login|sign[-_]?in|oauth|captcha|password|[?&]token=/i.test(url)) discard();
+      let sameOrigin = false;
+      try { sameOrigin = !!url && new URL(url).origin === origin; } catch {}
+      if (!sameOrigin || /login|sign[-_]?in|oauth|captcha|password|[?&]token=/i.test(url)) discard();
     },
   };
   try {
@@ -1316,7 +1337,7 @@ async function recordedAct(tab, args, budget, signal) {
       await runWindowShot(tab, async () => {
         await ensureVisibleForShot(tab);
         start = Date.now();
-        timer = setTimeout(discard, 25000);
+        timer = setTimeout(() => { void stop(); }, 30000);
         await cdp(tab.id, 'Page.startScreencast', {
           format: 'jpeg', quality: 80, maxWidth: 1440, maxHeight: 1080, everyNthFrame: 1,
         }, null, 800);
@@ -1332,7 +1353,7 @@ async function recordedAct(tab, args, budget, signal) {
     const result = await doAct(tab, args, budget, signal);
     const endMs = Date.now() - start;
     await stop();
-    if (!invalid && result.ok && result.completed === args.steps.length &&
+    if (!invalid && (result.ok || result.completed > 0) && result.executed !== false &&
         !result.openedTabs.length && result.view?.screenshotB64 && await safePage() && !invalid) {
       result.recording = { frames, endMs };
     }
@@ -1358,7 +1379,7 @@ async function doAct(tab, args, budgetOrExpiresAt, signal) {
   const beforeTags = new Set(beforeTabs.map(t => t.tag));
   const sourceTag = args.tabTag;
   const isMac = navigator.userAgent.includes('Macintosh');
-  const glideMs = steps.length > 2 ? 90 : 140;
+  const glideMs = st.recording ? 220 : (steps.length > 2 ? 90 : 140);
   const viewReserveMs = shouldView ? 4500 : 500;
 
   const actions = [];
@@ -1700,7 +1721,7 @@ async function doAct(tab, args, budgetOrExpiresAt, signal) {
 
   let viewPart = {};
   if (shouldView) {
-    if (!error && st.recording) await sleep(250);
+    if (!error && st.recording) await sleep(300);
     const viewOpts = error ? { ...args.viewOpts, skipCursor: true } : args.viewOpts;
     viewPart = await tryView(targetTab, viewOpts, budget);
   }

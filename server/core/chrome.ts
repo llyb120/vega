@@ -2929,7 +2929,10 @@ export class Chrome {
             out.viewError = String(res.viewError);
           }
           if (args.record === true) {
-            const clipId = record && !tabSig.aborted && hooks?.clips?.remember(res, mappedSteps.length);
+            const clipId = record && !tabSig.aborted && hooks?.clips?.remember(res, mappedSteps.length, {
+              trail,
+              url: String(res.view?.url || prevSnap?.url || ""),
+            });
             return clipId ? { clipId, ...out } : { videoSkipped: "无可用视频片段，沿用本次观察，勿重放操作", ...out };
           }
           return out;
