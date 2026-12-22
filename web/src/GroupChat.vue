@@ -1175,6 +1175,28 @@ function retryMessage(message) {
   return outboxCtrl.retry(message);
 }
 
+function runQuickAction(action) {
+  const command = String(action?.command || "").trim();
+  if (!command || readonly.value || switching.value) return;
+  error.value = "";
+  const id = props.groupId;
+  const draftMsg = {
+    role: "user",
+    text: command,
+    ...(props.user ? { author: { kind: "user", id: props.user.id, name: props.user.name || props.user.username || "我", avatar: props.user.avatar || "" } } : {}),
+    afterSeq: lastSeq.value,
+    _groupId: id,
+  };
+  try {
+    const promise = outboxCtrl.enqueue(draftMsg);
+    pinVirtualTail();
+    void stick.scrollToBottom({ force: true });
+    return promise;
+  } catch (e) {
+    error.value = e?.message || String(e);
+  }
+}
+
 function keydown(event) {
   if (isImeEvent(event) || hasActionModifier(event)) return;
   if (event.key === "Enter" && !event.shiftKey && !matchMedia("(pointer: coarse)").matches) {
@@ -2125,6 +2147,7 @@ onBeforeUnmount(() => {
                       @jump="jumpTo"
                       @task="(id, target) => openTask(message, id, target)"
                       @retry="retryMessage"
+                      @quick-action="runQuickAction"
                       @author="openGroupMemberChat($event)"
                       @mention="mentionMember"
                     />

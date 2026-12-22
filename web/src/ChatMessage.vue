@@ -53,7 +53,7 @@ const props = defineProps({
   selfTint: Object,
   moodWeather: String,
 });
-const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill"]);
+const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill", "quick-action"]);
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
 const pressable = computed(() => props.mentionAuthor && sender.value.kind === "employee");
 const exportEl = ref(null), exportOpen = ref(false), exporting = ref(false), exportError = ref("");
@@ -163,7 +163,18 @@ const versionLink = computed(() => {
       !Number.isSafeInteger(version.number) || version.number < 1 || statusOf({ id: taskId }) === "deleted") return null;
   return { taskId, versionId: version.id, number: version.number };
 });
-const hasBubbleLinks = computed(() => versionLink.value || showStepLink.value || footerTasks.value.length > 0);
+const quickActions = computed(() => {
+  if (!props.quotable || props.message.role !== "assistant" || !Array.isArray(props.message.quickActions)) return [];
+  return props.message.quickActions.filter((action) => action && typeof action.label === "string" && typeof action.command === "string" && action.label.trim() && action.command.trim());
+});
+const quickActionUsed = ref(false);
+watch(() => [props.message?.seq, props.message?.clientMessageId], () => { quickActionUsed.value = false; });
+function triggerQuickAction(action) {
+  if (quickActionUsed.value) return;
+  quickActionUsed.value = true;
+  emit("quick-action", action);
+}
+const hasBubbleLinks = computed(() => versionLink.value || showStepLink.value || footerTasks.value.length > 0 || quickActions.value.length > 0);
 async function openStep() {
   if (canOpenStep.value) {
     const out = stepOutput.value;
@@ -516,6 +527,12 @@ onBeforeUnmount(() => {
             <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
             <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
           </button>
+          <div v-if="quickActions.length" class="chat-quick-actions">
+            <button v-for="(action, idx) in quickActions" :key="idx" type="button" :class="['chat-quick-action', action.tone === 'primary' ? 'primary' : '']" :disabled="quickActionUsed" @click="triggerQuickAction(action)">
+              <Icon name="plus" :size="13" />
+              <span>{{ quickActionUsed ? "已发起" : action.label }}</span>
+            </button>
+          </div>
         </div>
       </div>
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
@@ -684,6 +701,11 @@ onBeforeUnmount(() => {
 .chat-bubble-link > .icon-svg:last-child { color: var(--faint); }
 .chat-bubble-link > .badge { flex: none; }
 .chat-version-link { justify-self: start; width: auto; max-width: 100%; margin: 0; padding-inline: 7px; background: var(--accent-softer); font-variant-numeric: tabular-nums; }
+.chat-quick-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+.chat-quick-action { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-1); font-size: 12px; font-weight: 550; }
+.chat-quick-action.primary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+.chat-quick-action:hover:not(:disabled) { border-color: var(--accent); background: var(--accent); color: #fff; }
+.chat-quick-action:disabled { opacity: .6; cursor: default; }
 .chat-link-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-step-error { margin: 0; color: var(--danger); font-size: 12px; }
 .chat-export { display: grid; justify-items: start; gap: 4px; width: 100%; }

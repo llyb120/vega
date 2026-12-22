@@ -202,6 +202,8 @@ export type Message = {
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
   tasks?: { id: string; title: string; status: string }[];
+  /** Host-offered one-click follow-up actions on chat replies (never trusted from model prose). */
+  quickActions?: { label: string; command: string; tone?: "primary" | "default" }[];
   delivery?: boolean;
   /** Host-provided quality of this delivery, independent of the task lifecycle status. */
   deliveryQuality?: "full" | "partial";

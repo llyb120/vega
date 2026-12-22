@@ -1704,3 +1704,235 @@ test("an imperative work turn can supplement only the recent live task, never st
     assert.equal((await employee.findTask(task.id))!.revision, updated.revision);
   } finally { await close(); }
 });
+
+test("group dispatch: deleting a task never deadlocks follow-up in manage mode or wrongly attaches to an unrelated completed chain", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const bot = await make("情报开发测试", u1.id), employee = await engine.employee.for(bot);
+    const group = await engine.groups.create(u1, { name: "情报迭代", users: [u2.id], employees: [bot] });
+
+    // 1. u1 completed an earlier task chain (#3 首页 Hover 浮窗 7 项 UI 调整) and also has an old stopped task.
+    script(engine, {
+      intent: [{ intent: "work", teamwork: false, reason: "UI调整" }],
+      [bot]: [createWork("首页 Hover 浮窗 7 项 UI 调整"), "已开 Hover 调整任务"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@情报开发测试 首页 Hover 浮窗 7 项 UI 调整" });
+    await waitReply(engine, group.id, "已开 Hover 调整任务");
+    const hoverTask = (await employee.state()).tasks[0]!;
+    await employee.update((s) => {
+      Object.assign(employee.task(s, hoverTask.id), {
+        status: "done",
+        title: "首页 Hover 浮窗 7 项 UI 调整",
+        summary: "7 项调整已交付",
+        deliverable: "Hover 浮窗 7 项 UI 调整完整交付报告",
+        finishedAt: Date.now() - 60_000,
+      });
+      s.tasks.push({
+        ...hoverTask,
+        id: "t-old-stopped-unrelated",
+        title: "PCConsole 公司榜单 Alinea 数据源",
+        text: "PCConsole 公司榜单 Alinea 数据源",
+        status: "stopped",
+        createdAt: Date.now() - 86_400_000 * 11,
+        finishedAt: Date.now() - 86_400_000 * 11,
+      });
+    });
+    await engine.groups.post(
+      hoverTask.group!,
+      bot,
+      { role: "assistant", delivery: true, text: "**已交付**\n\n7 项调整已交付", tasks: [{ id: hoverTask.id, title: hoverTask.title!, status: "done" }] },
+      false,
+    );
+
+    // 2. u2 (chen.lv) creates a new bug-report plan task, then the task is deleted.
+    script(engine, {
+      intent: [{ intent: "work", teamwork: false, reason: "看bug报告" }],
+      [bot]: [createWork("只读排查 bug 报告"), "报告我打开了，先按只读方式排查"],
+    });
+    await engine.groups.send(u2, group.id, { text: "@情报开发测试 看下这个 bug 报告 https://databrain-pre.intlgame.com/vega/preview/html/hp-bug1" });
+    await waitReply(engine, group.id, "报告我打开了，先按只读方式排查");
+    const deletedPlan = (await employee.state()).tasks.find((t) => t.id !== hoverTask.id && t.id !== "t-old-stopped-unrelated")!;
+    await employee.updateTask(deletedPlan.id, (t) => { t.status = "stopped"; });
+    await employee.control({ action: "remove", id: deletedPlan.id });
+    assert.equal(await employee.findTask(deletedPlan.id), undefined);
+
+    // 3. u1 sends "@情报开发测试 修复这个 <url>" — even if classifier still guesses intent="manage",
+    // host must degrade manage -> independent work, NOT deadlock and NOT inherit hoverTask (#3).
+    const seen = script(engine, {
+      intent: [{ intent: "manage", teamwork: false, reason: "误判为继续原任务" }],
+      [bot]: [createWork("修复预览页 bug"), "已开独立修复任务"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@情报开发测试 修复这个 https://databrain-pre.intlgame.com/vega/preview/html/hp-bug1" });
+    await waitReply(engine, group.id, "已开独立修复任务");
+
+    assert.equal(intentJudged[0].payload.关联任务, undefined, "must not pass stale completed hoverTask after newer deleted task");
+    assert.match(String(intentJudged[0].payload.原关联任务状态 || ""), /已删除/);
+    const session = (await engine.groups.get(group.id))!.memberSessions[bot];
+    const lastUser = (await store.lastMessage(session, "user"))!;
+    assert.equal(lastUser.group?.dispatch?.mode, "work");
+    assert.equal(lastUser.group?.dispatch?.degradedFrom, "deleted");
+    assert.equal(lastUser.group?.dispatch?.taskId, undefined);
+    assert.equal(lastUser.group?.topicTaskId, undefined);
+    const latestUserTurn = String(seen[0].messages.at(-2)?.text || "");
+    const latestDynamic = String(seen[0].messages.at(-1)?.text || "");
+    assert.match(latestUserTurn, /\[原关联任务已删除\]/);
+    assert.doesNotMatch(latestDynamic, new RegExp(`刚交付的已完成任务 ${hoverTask.id}`), "deleted intervening task suppresses stale hot delivery context");
+    assert.doesNotMatch(latestUserTurn, new RegExp(`\\[当前任务话题\\] ${hoverTask.id}`));
+
+    const createdFix = (await employee.state()).tasks.find((t) => t.text === "修复预览页 bug")!;
+    assert.ok(createdFix, "independent fix task was created immediately without getting stuck");
+    assert.equal(createdFix.parentId, undefined, "fix task must NOT be wrongly attached under hoverTask");
+    assert.equal(createdFix.chainId, undefined, "fix task must NOT join hoverTask's chain");
+  } finally { await close(); }
+});
+
+test("group dispatch: same-user deleted task (including retired history) degrades both @mention and narrator turns without resurrecting older tasks", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const bot = await make("青禾", u1.id), employee = await engine.employee.for(bot);
+    const group = await engine.groups.create(u1, { name: "删除自恢复", employees: [bot] });
+
+    // 1. Older completed task by u1.
+    script(engine, {
+      intent: [{ intent: "work", teamwork: false, reason: "旧任务" }],
+      [bot]: [createWork("旧任务目标"), "旧任务已开"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@青禾 做旧任务" });
+    await waitReply(engine, group.id, "旧任务已开");
+    const older = (await employee.state()).tasks[0]!;
+    await employee.updateTask(older.id, (t) => { t.status = "done"; t.finishedAt = Date.now() - 10_000; });
+
+    // 2. Newer task by u1 with asyncCoordinator workSession -> deleted -> triggers retireTaskHistory!
+    script(engine, {
+      intent: [{ intent: "work", teamwork: false, reason: "新排查" }],
+      [bot]: [createWork("SENTINEL_RETIRED_WORK"), "新排查已开"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@青禾 SENTINEL_RETIRED_WORK" });
+    await waitReply(engine, group.id, "新排查已开");
+    const newer = (await employee.state()).tasks.find((t) => t.id !== older.id)!;
+    const workSession = await store.newSession({ cwd: process.cwd(), employeeId: bot, ownerId: u1.id, taskId: newer.id, taskGroupId: group.id, asyncCoordinator: true, scene: "lightweight" });
+    await employee.updateTask(newer.id, (t) => { t.status = "stopped"; t.workSession = workSession.id; });
+    await employee.control({ action: "remove", id: newer.id });
+
+    // 3. Same user sends @mention follow-up (classifier returns manage) -> must NOT leapfrog back to `older`.
+    const mentionSeen = script(engine, {
+      intent: [{ intent: "manage", teamwork: false, reason: "继续修复" }],
+      [bot]: [createWork("删除后独立重建"), "已重新开单"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@青禾 继续修刚才那个" });
+    await waitReply(engine, group.id, "已重新开单");
+    assert.equal(intentJudged[0].payload.关联任务, undefined);
+    assert.doesNotMatch(JSON.stringify(mentionSeen), /SENTINEL_RETIRED_WORK/, "retired prose never leaks");
+    const rebuilt = (await employee.state()).tasks.find((t) => t.text === "删除后独立重建")!;
+    assert.ok(rebuilt);
+    assert.equal(rebuilt.parentId, undefined);
+
+    // 4. Delete `rebuilt` too and send a non-@ message routed by narrator with intent="manage".
+    await employee.updateTask(rebuilt.id, (t) => { t.status = "stopped"; });
+    await employee.control({ action: "remove", id: rebuilt.id });
+    script(engine, {
+      narrator: [{ targets: [bot], intent: "manage", reason: "继续修" }],
+      [bot]: [createWork("旁白路由独立重建"), "旁白已独立开单"],
+    });
+    await engine.groups.send(u1, group.id, { text: "修一下这个页面" });
+    await waitReply(engine, group.id, "旁白已独立开单");
+    assert.match(narrated[0].last, /最近的关联任务已被删除/);
+    assert.doesNotMatch(narrated[0].last, new RegExp(older.id), "narrator must not be fed stale older task");
+    const narratedTask = (await employee.state()).tasks.find((t) => t.text === "旁白路由独立重建")!;
+    assert.ok(narratedTask);
+    assert.equal(narratedTask.parentId, undefined);
+  } finally { await close(); }
+});
+
+test("group dispatch: implicit terminal task degrades manage to independent work without forcing parentTaskId, and deleted mid-turn parent allows retry", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const bot = await make("青禾", u1.id), employee = await engine.employee.for(bot);
+    const group = await engine.groups.create(u1, { name: "终结降级", employees: [bot] });
+
+    // 1. Complete a task `doneTask`.
+    script(engine, {
+      intent: [{ intent: "work", teamwork: false, reason: "初版任务" }],
+      [bot]: [createWork("初版任务"), "初版已开"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@青禾 做初版任务" });
+    await waitReply(engine, group.id, "初版已开");
+    const doneTask = (await employee.state()).tasks[0]!;
+    await employee.updateTask(doneTask.id, (t) => { t.status = "done"; t.finishedAt = Date.now(); });
+
+    // 2. Unreferenced follow-up where classifier says manage -> must NOT bind dispatch.taskId to doneTask,
+    // allowing independent task creation without parentTaskId.
+    script(engine, {
+      intent: [{ intent: "manage", teamwork: false, reason: "误归manage" }],
+      [bot]: [createWork("完全独立的新页面修复"), "独立任务已开"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@青禾 修一下另一个页面" });
+    await waitReply(engine, group.id, "独立任务已开");
+    const session = (await engine.groups.get(group.id))!.memberSessions[bot];
+    const turnUser = (await store.lastMessage(session, "user"))!;
+    assert.equal(turnUser.group?.dispatch?.mode, "work");
+    assert.equal(turnUser.group?.dispatch?.degradedFrom, "terminal");
+    assert.equal(turnUser.group?.dispatch?.taskId, undefined);
+    const independent = (await employee.state()).tasks.find((t) => t.text === "完全独立的新页面修复")!;
+    assert.ok(independent);
+    assert.equal(independent.parentId, undefined);
+
+    // 3. Mid-turn deletion race: explicit ref to doneTask, then doneTask is deleted before createOnce runs.
+    // First attempt with deleted parentTaskId fails cleanly WITHOUT poisoning receipt.managed; retry without parent succeeds.
+    script(engine, {
+      intent: [{ intent: "work", teamwork: false, reason: "基于引用继续" }],
+      [bot]: ["准备处理"],
+    });
+    await engine.groups.send(u1, group.id, { text: "@青禾 继续调整", taskRefs: [{ id: doneTask.id, intent: "follow_up" }] });
+    await waitReply(engine, group.id, "准备处理");
+    await employee.control({ action: "remove", id: doneTask.id });
+    const config = await engine.config(), model = await engine.catalog.resolve(config, "fixture/model");
+    const tools = await Tools.create(engine, await store.session(session), config, new AbortController().signal, () => {});
+    try {
+      await assert.rejects(
+        tools.execute(createWork("尝试挂已删父节点", undefined, { parentTaskId: doneTask.id, relation: "follow_up" }).calls[0], model),
+        /前置任务不存在或已删除/,
+      );
+      const retry = await tools.execute(createWork("删除后改开独立任务").calls[0], model);
+      assert.ok(retry.value.id, "retry without deleted parent succeeds instead of being poisoned by receipt.managed");
+      assert.equal((await employee.findTask(retry.value.id))?.parentId, undefined);
+    } finally { await tools.close(); }
+  } finally { await close(); }
+});
+
+test("group dispatch: constrained manage reply without task action offers one-click 新开任务 quickAction, while chat/status replies do not", async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    const a = await make("蓝鲸", u1.id), b = await make("雪松", u1.id);
+    const group = await engine.groups.create(u1, { name: "快捷确认", users: [u2.id], employees: [a, b] });
+    // Create a live task on `a` so cross-bot manage on `b` remains constrained to manage mode.
+    script(engine, { [a]: [createWork("核验样本"), "核验中"] });
+    await engine.groups.send(u2, group.id, { text: "@蓝鲸 请核验样本" });
+    await waitReply(engine, group.id, "核验中");
+
+    script(engine, {
+      intent: [
+        { intent: "manage", teamwork: false, reason: "补充已有任务" },
+        { intent: "chat", teamwork: false, reason: "普通问候" },
+        { intent: "work", teamwork: false, reason: "点击新开任务" },
+      ],
+      [b]: ["当前没有由我负责的在办任务，如需新开请点击下方按钮。", "你好！", createWork("独立核验样本"), "已新开独立任务"],
+    });
+    await engine.groups.send(u2, group.id, { text: "@雪松 请补充核验样本" });
+    await waitReply(engine, group.id, "当前没有由我负责的在办任务，如需新开请点击下方按钮。");
+    const msgs = await groupMessages(engine, group.id);
+    const blockedReply = msgs.find((m) => m.text === "当前没有由我负责的在办任务，如需新开请点击下方按钮。")!;
+    assert.deepEqual(blockedReply.quickActions, [{ label: "新开任务", command: "/new @雪松 请补充核验样本", tone: "primary" }]);
+
+    // Ordinary chat reply never receives quickActions.
+    await engine.groups.send(u2, group.id, { text: "@雪松 你好" });
+    await waitReply(engine, group.id, "你好！");
+    const chatReply = (await groupMessages(engine, group.id)).find((m) => m.text === "你好！")!;
+    assert.equal(chatReply.quickActions, undefined);
+
+    // Executing the one-click command creates an independent task on `b` cleanly.
+    await engine.groups.send(u2, group.id, { text: blockedReply.quickActions![0].command });
+    await waitReply(engine, group.id, "已新开独立任务");
+    assert.equal((await store.employeeGroupTasks(group.id, b)).length, 1);
+  } finally { await close(); }
+});

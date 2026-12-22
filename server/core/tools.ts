@@ -3006,7 +3006,15 @@ export class Tools {
     if (a.action === "add" && a.kind === "todo" && a.parentTaskId) {
       if (source?.newTask) assert(false, "用户本轮使用了 /new，明确要求开启全新独立任务，不要传 parentTaskId 挂入旧任务链。");
       const parent = await employee.findTask(a.parentTaskId);
-      assert(parent, "parentTaskId 不属于当前热心市民");
+      if (!parent) {
+        const existsElsewhere = Boolean(await this.engine.store.employeeTask(a.parentTaskId));
+        assert(
+          false,
+          existsElsewhere
+            ? "parentTaskId 不属于当前热心市民"
+            : "前置任务不存在或已删除；如仍需执行本次请求，请省略 parentTaskId 直接调用 employee_task_create 新建独立任务。",
+        );
+      }
       if (source?.group) {
         assert(parent.group?.groupId === source.group.groupId, "前置任务不属于本群，不能跨群建链");
       } else if (!this.session.taskId && this.session.groupId) {

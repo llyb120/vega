@@ -2233,7 +2233,10 @@ export function formatHotDeliveryContext(task: Task, reason: "focused" | "recent
     lines.push(`交付文件：${(task.deliverableFiles as Obj[]).map((f) => f.name).join("、")}`);
   }
   lines.push(
-    `如果用户是在追问该结果的原因、细节、结论解读，或要求基于以上内容做总结/改写/提炼，请直接回答；若上方节选未覆盖用户问到的细节（如正文后半段、步骤产物、共享账本、改动文件或执行日志），先调用 employee_task_inspect(taskId="${task.id}") 只读查证后直接作答，不要新建任务。只有确认需要新操作、修改或原任务未覆盖的新现场数据时，才用 employee_task_create(parentTaskId="${task.id}", relation="follow_up") 建链。`,
+    `如果用户是在追问该结果的原因、细节、结论解读，或要求基于以上内容做总结/改写/提炼，请直接回答；若上方节选未覆盖用户问到的细节（如正文后半段、步骤产物、共享账本、改动文件或执行日志），先调用 employee_task_inspect(taskId="${task.id}") 只读查证后直接作答，不要新建任务。只有确认需要基于该任务做新操作、修改或补充原任务未覆盖的新现场数据时，才用 employee_task_create(parentTaskId="${task.id}", relation="follow_up") 建链。` +
+      (reason === "recent_delivery"
+        ? "注意：以上仅为最近一条刚交付任务的参考；如果本轮用户提出的是独立新问题、不同对象或无关链接，切勿传 parentTaskId 强行挂入此任务链，应直接调用 employee_task_create 新建独立任务。"
+        : ""),
   );
   return "\n" + lines.join("\n") + "\n";
 }

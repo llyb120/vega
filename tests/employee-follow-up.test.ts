@@ -716,3 +716,59 @@ test("sqlite:skill secret redaction strips line-number prefixes and does not cor
     assert.match(reply.text!, /\[credential redacted\]/);
   } finally { await f.engine.close(); await f.store.close(); }
 });
+
+test("DM chat: deleting an intervening task suppresses stale hot delivery context and deleted parentTaskId gives clear recovery guidance", async () => {
+  const f = await fixture();
+  try {
+    const oldDone = await f.add("旧需求交付");
+    const newerTask = await f.add("后续新排查");
+    await f.employee.update((s) => {
+      Object.assign(f.employee.task(s, oldDone.id), {
+        status: "done",
+        summary: "旧需求已交付",
+        deliverable: "旧需求完整正文",
+        finishedAt: Date.now() - 30_000,
+      });
+      Object.assign(f.employee.task(s, newerTask.id), { status: "stopped" });
+    });
+    await f.store.append(f.chat.id, {
+      role: "assistant",
+      delivery: true,
+      text: "**已交付**\n\n旧需求已交付",
+      tasks: [{ id: oldDone.id, title: oldDone.text, status: "done" }],
+    });
+    await f.store.append(f.chat.id, {
+      role: "assistant",
+      text: "已启动后续新排查",
+      tasks: [{ id: newerTask.id, title: newerTask.text, status: "queued" }],
+    });
+    // Delete the newer task before user sends the next message.
+    await f.employee.control({ action: "remove", id: newerTask.id });
+
+    let nextPrompt = "";
+    f.engine.providers.chat = async (_model, _system, messages) => {
+      nextPrompt = messages.findLast((m) => m.role === "user")!.text!;
+      return { role: "assistant", text: "好的" };
+    };
+    await f.engine.run(f.chat.id, { role: "user", text: "修一下这个新链接" });
+    assert(!nextPrompt.includes(`刚交付的已完成任务 ${oldDone.id}`), "deleted intervening task must prevent resurrecting older hot delivery");
+
+    // Deleted parentTaskId error distinguishes deletion from cross-employee ownership.
+    const { Tools } = await import("../server/core/tools");
+    const cfg = await f.engine.config(), model = await f.engine.catalog.resolve(cfg, "p/light");
+    const otherEmpId = (await f.engine.employee.create({ name: "同事", cwd: process.cwd() }, "owner")).id;
+    const otherEmp = await f.engine.employee.for(otherEmpId);
+    const otherTask = (await otherEmp.execute("", { action: "add", kind: "todo", text: "同事任务" })).value;
+    const chatTools = await Tools.create(f.engine, await f.store.session(f.chat.id), cfg, new AbortController().signal, () => {});
+    try {
+      await assert.rejects(
+        chatTools.execute({ id: "del-parent", name: "employee_task_create", arguments: { instructions: "新任务", parentTaskId: newerTask.id } }, model),
+        /前置任务不存在或已删除/,
+      );
+      await assert.rejects(
+        chatTools.execute({ id: "other-parent", name: "employee_task_create", arguments: { instructions: "新任务", parentTaskId: otherTask.id } }, model),
+        /parentTaskId 不属于当前热心市民/,
+      );
+    } finally { await chatTools.close(); }
+  } finally { await f.engine.close(); await f.store.close(); }
+});

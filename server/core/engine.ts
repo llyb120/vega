@@ -3442,22 +3442,54 @@ export class Engine {
             const listed = new Set([...activeTasks, ...recentDone].map(t => t.id));
             const taskDigest = employeeState ? "\n[当前任务索引] " + JSON.stringify({
               active: activeTasks, recentDone, other: digestTasks.slice(-30).filter(t => !listed.has(t.id)).map(taskSummary),
-            }) + "\n不要对 done 任务使用 resume；追问结果优先 employee_task_inspect，新的后续执行用 parentTaskId 建链。\n" + scheduleDigest(scopedTasks) : "";
+            }) + "\n不要对 done 任务使用 resume；追问结果优先 employee_task_inspect，仅当确属同一任务的后续延伸时才用 parentTaskId 建链，独立新需求或原任务已删除后请省略 parentTaskId 直接新建独立任务。\n" + scheduleDigest(scopedTasks) : "";
             let recentDeliveredDone: Task | undefined;
             let recentDeliveryId: string | undefined;
-            if (!focusedTaskId && !latestChat?.quote && !explicitRefs.length && !latestChat?.newTask && scopedTasks.length) {
+            const degradedByDeleted = latestChat?.group?.dispatch?.degradedFrom === "deleted";
+            if (!focusedTaskId && !latestChat?.quote && !explicitRefs.length && !latestChat?.newTask && !degradedByDeleted && scopedTasks.length) {
               if (groupId && sourceGroup && groupMessage?.seq) {
                 const recentGroupMsgs = (await this.store.messagePage(sourceGroup.session, { before: groupMessage.seq, limit: 6 }).catch(() => ({ messages: [] as Message[] }))).messages;
-                const hit = [...recentGroupMsgs].reverse().find(
-                  (m) => m.delivery && m.author?.kind === "employee" && m.author.id === worker?.employeeId && m.tasks?.length === 1,
-                );
-                recentDeliveryId = hit?.tasks?.[0]?.id;
+                const groupCut = await retiredContext(this.store, sourceGroup.session);
+                const retiredSeqs = new Set(groupCut?.sources || []);
+                const retiredIds = new Set(groupCut?.ids || []);
+                for (let i = recentGroupMsgs.length - 1; i >= 0; i--) {
+                  const m = recentGroupMsgs[i];
+                  if (m.newTask || m.newSession) break;
+                  if (m.seq !== undefined && retiredSeqs.has(m.seq)) break;
+                  if (m.author?.kind === "employee" && m.author.id === worker?.employeeId) {
+                    if (m.delivery && m.tasks?.length === 1) {
+                      const tid = m.tasks[0].id;
+                      if (!retiredIds.has(tid)) recentDeliveryId = tid;
+                      break;
+                    }
+                    if (m.tasks?.length || m.topicTaskId) break;
+                  }
+                }
               } else if (!groupId) {
+                const dmCut = await retiredContext(this.store, key);
+                const retiredSeqs = new Set(dmCut?.sources || []);
+                const retiredIds = new Set(dmCut?.ids || []);
                 const priorMsgs = canonicalView
                   .filter((m) => m.runtime !== "dynamic" && m.seq !== latestChat?.seq)
                   .slice(-6);
-                const hit = [...priorMsgs].reverse().find((m) => m.delivery && m.tasks?.length === 1);
-                recentDeliveryId = hit?.tasks?.[0]?.id;
+                let hitSeq: number | undefined;
+                for (let i = priorMsgs.length - 1; i >= 0; i--) {
+                  const m = priorMsgs[i];
+                  if (m.newTask || m.newSession) break;
+                  if (m.seq !== undefined && retiredSeqs.has(m.seq)) break;
+                  if (m.delivery && m.tasks?.length === 1) {
+                    const tid = m.tasks[0].id;
+                    if (!retiredIds.has(tid)) {
+                      recentDeliveryId = tid;
+                      hitSeq = m.seq;
+                    }
+                    break;
+                  }
+                  if (m.tasks?.length || m.topicTaskId) break;
+                }
+                if (recentDeliveryId && hitSeq !== undefined && dmCut?.sources?.some((s) => s > hitSeq! && s < (latestChat?.seq || Infinity))) {
+                  recentDeliveryId = undefined;
+                }
               }
               if (recentDeliveryId) {
                 const candidate = scopedTasks.find((t) => t.id === recentDeliveryId) ?? (!groupId ? await worker?.findTask(recentDeliveryId) : undefined);
@@ -3595,8 +3627,15 @@ export class Engine {
             }));
             const focusLabel = topicTask ? (groupId ? "[本次话题关联群任务]" : "[本次话题关联任务]") : singleRef ? "[本次 # 显式引用任务]" : "[本次引用关联任务]";
             const focusKind = topicTask ? "话题" : singleRef ? "显式引用" : "引用消息";
+            const missingFocusedDeleted = Boolean(focusedTaskId && !focusedTask && !(await this.store.employeeTask(focusedTaskId)));
+            if (missingFocusedDeleted) {
+              console.info(`[Vega] 对话焦点任务已删除 session=${key} focusedTaskId=${focusedTaskId}`);
+            }
+            const missingFocusedGuidance = missingFocusedDeleted
+              ? "原关联任务已删除，不再存在可续做的原任务；若本次消息包含明确的执行要求，请省略 parentTaskId 直接调用 employee_task_create 新建独立任务帧，不要强行挂入其他无关历史任务链。"
+              : "关联任务不存在或不可访问时如实说明，不用相似任务替代；";
             const taskContext = focusedTaskId
-              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...taskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([taskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} 关联任务不存在或不可访问时如实说明，不用相似任务替代；需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
+              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...taskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([taskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} ${missingFocusedGuidance}需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
               : multiRefTasks + matchedTasks + hotDeliveryContext + taskDigest + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
             const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
             const executionNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
