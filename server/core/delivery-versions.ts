@@ -24,6 +24,9 @@ type Snapshot = {
   group?: string;
   session: string;
   generation?: string;
+  // Only rejected drafts can share a body identity. A subsequently approved
+  // delivery must retain the exact final answer and limits.
+  draftKey?: string;
   text: string;
 };
 const KIND = "delivery-version";
@@ -88,17 +91,22 @@ function matches(row: Snapshot, employee: string, task: Task) {
 
 // Called under the task writer lock, after validation against the current scope.
 // Only the immediately preceding version is eligible for reuse (A → B → A).
-export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles) {
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles, draftBody?: string) {
   const session = task.workSession;
   if (!session || !text || task.silent || task.novaVerify || task.schedule?.repeat || task.supplementPending) return;
   const cut = await retiredContext(store, session);
   if (cut?.whole) return;
   const last = task.deliveryVersions?.at(-1);
-  if (last && last.chars === text.length) {
+  const draftKey = status === "gaps" && draftBody?.trim()
+    ? partialDigest([task.revision || 0, task.cycleBoundarySeq || 0, draftBody.trim().replace(/\r\n/g, "\n")]) : undefined;
+  if (last && (last.chars === text.length || (draftKey && last.status === "gaps"))) {
     const prior = await store.object<Snapshot>(KIND, last.id);
-    if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.text === text &&
+    if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation &&
+        (prior.text === text || (draftKey && last.status === "gaps" && draftKey === prior.draftKey)) &&
         (prior.files?.length || 0) === (attachments?.files.length || 0) &&
-        !prior.files?.some((file, i) => file.digest !== attachments?.files[i].digest)) {
+        !prior.files?.some((file, i) => file.name !== attachments?.files[i].name || file.digest !== attachments?.files[i].digest)) {
+      // Leave the published text immutable: retries may paraphrase the summary
+      // or add evidence notes without changing the report the user received.
       last.status = status;
       return { version: last, created: false };
     }
@@ -106,7 +114,7 @@ export async function saveDeliveryVersion(store: Store, employee: string, task: 
   const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status };
   await store.save(KIND, version.id, {
     employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
-    session, generation: cut?.generation, text, ...(attachments?.files.length && { files: attachments.files }),
+    session, generation: cut?.generation, ...(draftKey && { draftKey }), text, ...(attachments?.files.length && { files: attachments.files }),
   } satisfies Snapshot);
   if (attachments?.files.length) store.afterCommit(() => attachments.committed());
   (task.deliveryVersions ??= []).push(version);

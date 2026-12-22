@@ -364,3 +364,86 @@ for (const action of ["accept_partial", "accept_unverified_draft"] as const) {
     assert.equal((await f.task()).deliveryQuality, "partial");
   });
 }
+
+test("evidence-only retries keep the original public draft and each actual revision gets one message", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const reject = f.reviewer(input => JSON.stringify({ passed: false, basis: "receipts", refs: [input.receipts[0].ref],
+    missing: ["还差第二页"] }));
+  await f.submit(reject, [], "最初的摘要");
+  const first = (await f.task()).deliveryVersions![0];
+  const retry = (ref: number, summary: string) => f.emp.execute(f.id, {
+    action: "complete", text: "更新核对记录", summary, deliverableRef: [ref], caveats: ["第二页有待核查。"],
+  }, undefined, undefined, [], undefined, { deliveryReview: reject });
+  await f.store.append(f.session.id, { role: "tool", name: "read", text: "补充页码" });
+  await retry(f.ref, "对第一版摘要的改写");
+  assert.equal((await f.task()).deliveryVersions!.length, 1);
+  const original = await f.emp.deliveryVersion(f.id, first.id);
+  assert(original && !original.download && original.text.includes("最初的摘要"));
+  assert(!original.text.includes("改写"));
+  await f.store.append(f.session.id, { role: "tool", name: "read", text: "新的统计" });
+  const revised = await f.store.append(f.session.id, { role: "assistant", model: "p/t", text: "已修正第一份样本，实际有 8 个项目。" });
+  await retry(revised.seq!, "修订后的摘要");
+  const drafts = (await f.task()).deliveryVersions!;
+  assert.deepEqual(drafts.map(v => v.number), [1, 2]);
+  const messages = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
+  assert.deepEqual(messages.map(m => m.deliveryVersion?.id), drafts.map(v => v.id));
+});
+
+test("unrelated fresh reads cannot reset the same unresolved issue forever", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const review = f.reviewer(input => JSON.stringify({ passed: false, basis: "receipts", refs: [input.receipts[0].ref],
+    missing: ["还缺目标页面的实测回执 " + input.receipts[0].ref] }));
+  for (let i = 0; i < 3; i++) {
+    await f.store.append(f.session.id, { role: "tool", name: "read", text: "另一项记录 " + i });
+    await f.submit(review, [], "更新摘要 " + i);
+    assert.equal((await f.task()).status, i === 2 ? "waiting" : "running");
+  }
+  assert.equal(f.asks.length, 3);
+  const task = await f.task();
+  assert.equal(task.deliveryVersions?.length, 1);
+  assert(!task.approvedPartial);
+});
+
+test("clarifications remain answerable alongside an evidence hold and the reply cannot waive it", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const report = "这里是需要核实的原始结果。\n## 四、待澄清清单\n\n**A（必须拍板）旧选项放在哪里？** 原文解释。\n\n" +
+    "**B（范围确认）哪些界面要同步？** 可能的选择。\n\n下一段普通说明。";
+  const body = await f.store.append(f.session.id, { role: "assistant", model: "p/t", text: report });
+  const review = f.reviewer(() => JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["还缺一张图"] }));
+  for (let i = 0; i < 3; i++) await f.emp.execute(f.id, {
+    action: "complete", text: "检查了样本", summary: "待核实", deliverableRef: [body.seq],
+  }, undefined, undefined, [], undefined, { deliveryReview: review });
+  const held = await f.task();
+  assert.equal(held.status, "waiting");
+  assert.match(held.waiting!, /优先确认 A/);
+  assert.match(held.waiting!, /还缺一张图/);
+  assert(!held.waiting!.includes("原文解释"));
+  assert.deepEqual(held.waitingAssist?.fields?.map(x => x.key), ["question-A", "question-B"]);
+  const notices = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text!, /2 项待确认/);
+  const { formatAssistAnswer } = await import("../shared/task-assist");
+  const answer = formatAssistAnswer(held.waitingAssist, { fieldValues: { "question-A": "放最后" } });
+  assert(answer.ok);
+  f.emp.busy.delete(f.id);
+  await f.control({ action: "answer", text: answer.text });
+  const resumed = await f.task();
+  assert.equal(resumed.status, "queued");
+  assert.match(resumed.answer!, /旧选项放在哪里.*放最后/);
+  assert(!resumed.approvedPartial && !resumed.partialOfferVersion && !resumed.deliverable && !resumed.reviewHold);
+});
+
+test("a delivered clarification list prompts for answers without treating examples or credentials as questions", async () => {
+  const { deliveryNotice } = await import("../server/core/employee");
+  const report = "## 待澄清清单（按重要程度排序）\n**A（必须拍板）选哪种布局？** 依据见图。\nB（范围确认）移动端也做吗？\n" +
+    "C（范围确认）密码是什么？\n\n## 附录\nD. 其他示例？";
+  const message = deliveryNotice({ summary: "已核对当前界面。", deliverable: report }).text;
+  assert.match(message, /有 2 项待你确认/);
+  assert.match(message, /选哪种布局？/);
+  assert.match(message, /移动端也做吗？/);
+  assert.doesNotMatch(message, /密码|其他示例|依据见图/);
+  assert.doesNotMatch(deliveryNotice({ summary: "示例。", deliverable: "~~~\n"+report+"\n~~~" }).text, /项待你确认/);
+});

@@ -77,34 +77,86 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
     for (const start of p.completedFor || []) index.set(start, p);
   }
   const stages = new Set(selected.map(p => p.ref.split("#")[0]));
-  const named = [...stages].filter(id => id !== "main" && evidence.includes(id));
+  const experts = [...stages].filter(id => id !== "main");
+  const resolve = (id: string) => {
+    if (stages.has(id)) return id;
+    if (id.length < 4) return;
+    const matches = experts.filter(stage => stage.startsWith(id));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const named = experts.filter(id => evidence.includes(id));
   const implicit = named.length === 1 ? named[0] : stages.size === 1 ? [...stages][0] : undefined;
   const cites = new Set<T>();
-  for (const [text, fallback] of [[evidence, implicit], [body, undefined]] as const) {
-    // Context labels such as [m00042] are message seqs in the main session.
-    // They never identify a similarly numbered expert or a nearby message.
-    for (const hit of text.matchAll(/(?<![\w#-])m(\d{5,10})(?!\w)/g)) {
-      const proof = index.get("main#" + Number(hit[1]));
-      if (proof) cites.add(proof);
-      if (cites.size >= 32) return cites;
-    }
-    for (const hit of text.matchAll(/(?<![\w#.-])([\w-]+)?(…|\.{3})?#([1-9]\d{0,9})(?!\w)/g)) {
-      let source = hit[1] || fallback;
-      if (hit[2]) {
-        // A printed short session ID must resolve uniquely before looking up
-        // the row. Never fall back to another expert with the same row number.
-        if (!hit[1] || hit[1].length < 4) continue;
-        const candidates = [...stages].filter(id => id !== "main" && id.startsWith(hit[1]));
-        if (candidates.length !== 1) continue;
-        source = candidates[0];
-      }
-      if (!source || (!hit[1] && /(?:正文|报告|交付物)\s*$/.test(text.slice(Math.max(0, hit.index - 10), hit.index)))) continue;
-      const proof = index.get(source + "#" + hit[3]);
+  // Short transcript labels (m42) differ from padded main-context labels
+  // (m00042). Only retrieve an unqualified short label from a unique source.
+  // Index failed observations too: a collision must not redirect a failed cite.
+  const unique = new Map<string, string | undefined>();
+  for (const p of selected) {
+    const [id, n] = p.ref.split("#");
+    unique.set(n, unique.has(n) ? undefined : id);
+  }
+  for (const [text, fallback, allowBare] of [[evidence, implicit, true], [body, undefined, false]] as const) {
+    let priorEnd = -1, priorSource: string | undefined;
+    for (const hit of text.matchAll(/(?<![\w#.-])(?:([\w-]+)(?:…|\.{3})?(?=#)|([a-fA-F0-9]{4,}|main)[ \t]+(?=m\d))?([#m])(\d{1,10})(?!\w)/g)) {
+      const [, prefix, label, marker, digits] = hit;
+      if (marker === "#" && digits.startsWith("0")) continue;
+      const n = String(Number(digits)), start = hit.index!;
+      const grouped = priorEnd >= 0 && /^[ \t]*[\/+、,，][ \t]*$/.test(text.slice(priorEnd, start));
+      let source: string | undefined;
+      if (prefix) source = resolve(prefix);
+      else if (label) source = resolve(label);
+      else if (marker === "m" && digits.length >= 5) source = "main";
+      else if (grouped) source = priorSource;
+      else if (marker === "m") source = fallback || unique.get(n);
+      else if (!/(?:正文|报告|交付物)\s*$/.test(text.slice(Math.max(0, start - 10), start)))
+        source = fallback || (allowBare ? unique.get(n) : undefined);
+      priorEnd = start + hit[0].length;
+      priorSource = source;
+      const proof = source && index.get(source + "#" + n);
       if (proof) cites.add(proof);
       if (cites.size >= 32) return cites;
     }
   }
   return cites;
+}
+
+// Find structured browser results even when the coordinator only mentions the
+// field/value, not a message id. Give rare literals and newer matching rows
+// priority. These are retrieval hints, never a decision or a synthetic receipt.
+export function browserMatches<T extends Observation>(proofs: T[], raw: Map<T, string>, query: string) {
+  const terms = new Set<string>();
+  for (const hit of query.matchAll(/\b[a-zA-Z][a-zA-Z0-9_-]{3,47}\b|[「“'‘\x60]([\p{L} _-]{2,40})[」”'’\x60]/gu)) {
+    const term = (hit[1] || hit[0]).toLowerCase();
+    if (!/^(?:main|true|false|null|https?|browser_\w+|m\d+|[0-9a-f]{16,})$/.test(term)) terms.add(term);
+    if (terms.size >= 64) break;
+  }
+  if (!terms.size) return [];
+  const freq = new Map<string, number>();
+  const entries: { proof: T; hits: string[] }[] = [];
+  let budget = 2 * 1024 * 1024;
+  for (let i = proofs.length - 1; i >= 0 && budget > 0; i--) {
+    const proof = proofs[i];
+    if (proof.tool !== "browser_eval" || !isSource(proof)) continue;
+    const text = raw.get(proof)?.slice(0, 16000).toLowerCase();
+    if (!text) continue;
+    budget -= text.length;
+    const hits = [...terms].filter(t => text.includes(t));
+    if (!hits.length) continue;
+    for (const hit of hits) freq.set(hit, (freq.get(hit) || 0) + 1);
+    entries.push({ proof, hits });
+  }
+  const selected: T[] = [];
+  while (selected.length < 6 && freq.size) {
+    let best: typeof entries[number] | undefined, score = 0;
+    for (const entry of entries) {
+      const weight = entry.hits.reduce((n, t) => n + (freq.has(t) ? 1 / freq.get(t)! : 0), 0);
+      if (weight > score) { best = entry; score = weight; }
+    }
+    if (!best) break;
+    selected.push(best.proof);
+    for (const term of best.hits) freq.delete(term);
+  }
+  return selected;
 }
 
 // Split without losing newlines, the tail, or half of a Unicode code point.

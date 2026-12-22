@@ -26,6 +26,7 @@ import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
+import { deliveryQuestions, questionNotice } from "./delivery-questions";
 import { readDeliveryVersion, removeDeliveryVersions, saveDeliveryVersion, versionNotice, versionText, VersionFiles, type DeliveryVersion } from "./delivery-versions";
 import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
 import { promptRoute } from "./prompt-route";
@@ -351,7 +352,10 @@ export type Task = Obj & TaskChainFields & {
   unverifiedDraftVersion?: string;
   acceptedUnverifiedDraft?: string;
   reviewReminder?: { start: number; digest: string };
-  reviewFailures?: { scope: string; count: number; repeats?: number };
+  reviewFailures?: {
+    scope: string; count: number; repeats?: number;
+    issueScope?: string; issues?: { key: string; unchanged: number }[];
+  };
   waitStreak?: number;
   /** Monotonic task_wait deferral count for this run (never reset by task_progress). */
   waitCount?: number;
@@ -1383,7 +1387,9 @@ export function deliveryNotice(task: Partial<Task>) {
   const limits = missing.length > 1 ? missing.map(item => "- " + item).join("\n") : missing[0];
   const artifact = task.preview?.title || task.deliverableFiles?.map((file: FileRef) => file.name).join("、");
   const fallback = artifact || (source ? "完整报告请在任务详情中查看。" : "没有可单独引用的结论。");
-  const body = [answer || fallback, limits].filter(Boolean).join("\n\n");
+  const questions = report && report !== answer ? deliveryQuestions(report) : [];
+  const notice = questions.some(q => !answer.includes(q.title)) ? questionNotice(questions) : "";
+  const body = [answer || fallback, limits, notice].filter(Boolean).join("\n\n");
   const inlineReport: Message["inlineReport"] = report
     ? report === answer ? "shown" : "report"
     : evidence && evidence !== answer && (!answer || evidence.length > 400 || /!\[|\n[|#]|^\|/.test(evidence)) ? "evidence" : undefined;
@@ -4905,7 +4911,7 @@ export class Employee {
                   (!verdict.receiptScopeCurrent || await verdict.receiptScopeCurrent());
                 if (!verdict.passed || !("basis" in verdict)) {
                   const unavailable = "unavailable" in verdict && verdict.unavailable;
-                  // Count across recovery turns, resetting on new requirements, cycles and successful observations.
+                  // Keep the exact replay counter separate from gaps that persist through unrelated work.
                   const failureScope = JSON.stringify([current.workSession, current.revision || 0, since, sinceSeq,
                     "repeatScope" in verdict ? verdict.repeatScope : latestSubstantiveToolSeq(sessionRows, true)]);
                   let stagedDraft: {
@@ -4984,7 +4990,8 @@ export class Employee {
                       !t.pendingActionApproval && !t.pendingGitDivergence && !Object.keys(t.blockedActions || {}).length &&
                       !t.silent && !t.novaVerify && !t.schedule?.repeat && await interimEnabled(this.store, t, this.employeeId);
                     const saved = shareable ? await saveDeliveryVersion(this.store, this.employeeId, t, proposal,
-                      unavailable ? "unavailable" : "gaps", versionFiles) : undefined;
+                      unavailable ? "unavailable" : "gaps", versionFiles, deliverableRaw || summaryRaw) : undefined;
+                    const questions = shareable && !proposedPartial ? deliveryQuestions(deliverableRaw) : [];
                     if (!unavailable) {
                       const previous = t.reviewFailures?.scope === failureScope ? t.reviewFailures : undefined;
                       // A cached refusal does not consume another actual review.
@@ -4992,8 +4999,19 @@ export class Employee {
                       const reused = "cached" in verdict && verdict.cached;
                       const count = (previous?.count || 0) + (reused ? 0 : 1);
                       const repeats = reused ? (previous?.repeats || 0) + 1 : 0;
-                      t.reviewFailures = { scope: failureScope, count, repeats };
-                      const holding = count >= 3 || repeats >= 2;
+                      // A new tool result alone must not buy unbounded reviews of
+                      // the same unresolved issue. Compare consecutive *real*
+                      // decisions, keeping cached repeats on their own budget.
+                      const issueScope = partialDigest([t.workSession, t.revision, since, sinceSeq, deliverableRaw,
+                        versionFiles.files.map(f => [f.name, f.digest])]);
+                      const priorIssues = t.reviewFailures?.issueScope === issueScope ? t.reviewFailures.issues : undefined;
+                      const issues = verdict.missing.map(gap => {
+                        const key = partialDigest(gap.replace(/(?:[\w-]+)?#\d+|\bm\d+\b|\s+/g, ""));
+                        const old = priorIssues?.find(item => item.key === key);
+                        return { key, unchanged: (old?.unchanged || 0) + (old && !previous && !reused ? 1 : 0) };
+                      });
+                      t.reviewFailures = { scope: failureScope, count, repeats, issueScope, issues };
+                      const holding = count >= 3 || repeats >= 2 || issues.some(item => item.unchanged >= 2);
                       // Persist the offered version and its source-chat notification atomically.
                       // No raw draft or undocumented worker assertion can become a receipt.
                       const excerpt = "interim" in verdict ? verdict.interim : undefined;
@@ -5013,7 +5031,8 @@ export class Employee {
                         const body = interim ? interimText(interim) + "\n\n正在继续补证，有新结论会再交付。"
                           : "已保存报告草稿，正在继续补证。可在产物里查看这一版。";
                         await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
-                          ...versionNotice(body, saved?.version), progress: true,
+                          ...versionNotice(body + (questions.length
+                            ? "\n\n草稿里有 " + questions.length + " 项待确认，可查看清单后直接按编号回复。" : ""), saved?.created ? saved.version : undefined), progress: true,
                           ...(interim && { interimVersion: interim.version }),
                           taskNoticeId: saved?.created ? saved.version.id : interim!.version,
                           tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
@@ -5056,6 +5075,17 @@ export class Employee {
                       ...(!unavailable && { repair: true }) };
                     t.waitingAssist = { title: unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
                       reviewDraft: !!(cited.refs.length || stagedDraft), quickActions: [{ label: reply, reply, tone: "primary" }] };
+                    if (questions.length && !unavailable) {
+                      // Keep the evidence hold. A form answer follows the usual
+                      // supplement path and cannot authorize a partial delivery.
+                      t.waiting = questionNotice(questions) + "\n\n**报告复核已暂停**\n\n" + t.waiting;
+                      t.waitingAssist = {
+                        ...t.waitingAssist, kind: "form", title: "有 " + questions.length + " 项待你确认",
+                        hint: "可以只答其中几项。提交后按你的补充继续核查，不会自动接受草稿。",
+                        fields: questions.map(q => ({ key: "question-" + q.id, label: q.id + " · " + q.title, type: "text" })),
+                        quickActions: [{ label: "先继续补证", reply }],
+                      };
+                    }
                     delete t.waitStreak;
                     delete t.waitYieldToNextCycle;
                     t.nextCheckAt = 0;
@@ -5067,7 +5097,7 @@ export class Employee {
                     ...("cached" in verdict && verdict.cached && { reusedReview: true }),
                     missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果，等待用户回复。不要回放工具或调用 task_wait。" :
                       unavailable ? "任务已变化，请核对最新要求。" :
-                      "尚未交付。只补齐缺口或修正没有依据的结论，禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" +
+                      "尚未交付。只补齐缺口或修正没有依据的结论。撤回断言时同步修正正文与摘要并引用新正文，仅改 caveats 无效。禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 }
                 checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, receiptScopeCurrent };
@@ -5919,7 +5949,7 @@ export class Employee {
               const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
               const latestSavedBody = latestBody(candidateList(sessionRows, since, sinceSeq).candidates.filter(isAutoDeliverableCandidate), BODY_CHARS);
               const bodySavedHint = latestSavedBody
-                ? `\n提示：你写出的正文（#${latestSavedBody.seq}，${bodyLength(latestSavedBody)}字）已原样保存，修正参数重试时请直接传 deliverableRefs:[${latestSavedBody.seq}]（或省略），严禁重写正文。`
+                ? `\n提示：你写出的正文（#${latestSavedBody.seq}，${bodyLength(latestSavedBody)}字）已原样保存，修正参数重试时请直接传 deliverableRefs:[${latestSavedBody.seq}]（或省略），仅修正参数时严禁重写正文。若要撤回错误结论或部分交付，必须先同步修正正文、摘要与限制。`
                 : "";
               const settleHint = pending.length
                 ? "若用户已要求按现有结果收尾/交付，用task_progress将不再需要的步骤标为cancelled（并在evidence/summary写明未覆盖项）后再task_complete；不要把未验证步骤假标completed。"

@@ -5,7 +5,7 @@ import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, type Coverage } from "./coverage";
 import {
-  citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
+  browserMatches, citedSources, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
 import { REVIEW_FAILURES, ReviewDecisionError, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { browserCitations } from "./review-browser-citations";
@@ -55,7 +55,7 @@ export const DELIVERY_REVIEW_RULES = [
   "若有 scopeReview，逐项对比真实用户补充、后续新增回执与旧核查缺口。若补充明确撤销或收窄了该项且成品未使用该项无依据结论，在 excluded 返回 {id:缺口编号,quote:从 latestInstruction 或 scopeSupplements 原样复制的连续原文}；新增要求、催促、模型自述不能撤销任何检查。若后续新增的原始成功回执已实质补查并验证该项，在 resolved 返回 {id:缺口编号,refs:[新增成功回执ref]}（仅限真正补齐该项的后续原始回执，不得引用旧失败阶段或无关回执）。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。scopeReview 中所有缺口都已通过 excluded 或 resolved 交代才可通过；不能判断或仍有未覆盖项就返回 passed:false，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
   "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 interim:{facts:[{text,refs}],limits:[{index,text}]}。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。",
   "prospectivePartial=true 是待确认的候选版本，用户尚未同意任何放弃。只为候选版本复核明确标为 waived 之外的剩余要求；逐项确认保留的正文、摘要、回执及附件不再声称已完成放弃项，实际缺失均如实列在 caveats，不把未知或未授权行为视为成功。此判定仅允许发出同一版本的确认卡，不是批准、授权或交付。只在该版本若获用户明确确认即可原样交付时通过。",
-  "增量复核只处理此前缺口和新变化，不要求重复已经证明的工作。补做后通过必须引用本次新增的成功回执。仅对可以通过撤回或降级非必需断言解决的缺口，可另附 repairs: [{index:缺口从1编号,quote:此段提案中的连续原文}]；禁止用它标记必须补做的用户要求。返回纯 JSON，格式为",
+  "增量复核只处理此前缺口和新变化，不要求重复已经证明的工作。补做后通过必须引用本次新增的成功回执。一次列全可定位的实质缺口。仅对可以通过撤回或降级非必需断言解决的缺口，另附 repairs: [{index:缺口从1编号,quote:此段提案中的连续原文}]；禁止用它标记必须补做的用户要求。返回纯 JSON，格式为",
   '{"passed":true,"basis":"receipts","refs":["main#12"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["缺口及需补充的证据"]}（若有 scopeReview 且通过，须按要求附 excluded 和/或 resolved 数组）。basis 仅允许 receipts 或 answer。',
 ].join("\n");
 
@@ -521,7 +521,7 @@ export function checkInventory(
 // One instance per main run. Only the final verdict can authorize delivery.
 export class DeliveryReview {
   private previous?: { goal: string; evidence: string; context: string; proposal: string; content: string; fileKey: string;
-    original: string; seen: Map<string, string>; known: Set<string>; shown: Set<string>; decision: Decision; grouped: boolean };
+    original: string; summary: string; caveats?: string[]; seen: Map<string, string>; known: Set<string>; shown: Set<string>; cited: Set<string>; decision: Decision; grouped: boolean };
   // Optional legacy/unstructured correction classification, at most once per
   // unchanged evidence snapshot. It cannot yield a final pass or a public fact.
   private dispositionKey?: string;
@@ -532,15 +532,32 @@ export class DeliveryReview {
     const normalized = claimLines(revised);
     const priorLines = claimLines(previous.original);
     const anchor = previous.decision.repairs?.filter(r => previous.original.includes(r.quote) && !revised.includes(r.quote)) || [];
-    const added = normalized.filter(line => !priorLines.includes(line));
+    const priorSet = new Set(priorLines), currentSet = new Set(normalized);
+    const added = normalized.filter(line => !priorSet.has(line));
+    const removed = priorLines.filter(line => !currentSet.has(line));
+    // Some reviewers quote the faulty assertion only in missing[]. Removing
+    // that exact assertion must reopen review even for a very long report.
+    // This only invalidates a rejection. It never constitutes a pass.
+    const clean = (s: string) => s.replace(/[\s*\x60_~]/g, "");
+    const before = clean(previous.original), after = clean(revised);
+    if (before === after) return false;
+    if (previous.decision.missing.some(gap => [...gap.matchAll(/[“「"\x60]([^”」"\x60\n]{6,160})[”」"\x60]/gu)]
+      .some(hit => {
+        const quote = clean(hit[1]);
+        return quote.length >= 6 && before.includes(quote) && !after.includes(quote);
+      }))) return true;
     // A verified old anchor was removed without adding a new assertion, or
     // replaced by an explicitly uncertain version. The full audit must still
     // check every user requirement and the surviving report against originals.
     if (anchor.length && (!added.length || added.every(line => uncertainClaim.test(line)))) return true;
     const plausible = anchor.length || added.some(line => uncertainClaim.test(line)) ||
-      (priorLines.length > normalized.length && priorLines.some(line => !normalized.includes(line))) ||
+      (priorLines.length > normalized.length && removed.length > 0) ||
       (previous.original.length - revised.length >= Math.max(3, previous.original.length * .15));
-    if (!plausible || !previous.original || previous.original.length + revised.length > 6500) return false;
+    if (!plausible || !previous.original) return false;
+    const diff = previous.original.length + revised.length > 6500
+      ? { before: removed.join("\n"), after: added.join("\n"), changedLinesOnly: true }
+      : { before: previous.original, after: revised };
+    if (diff.before.length + diff.after.length > 6500) return false;
     const key = digest([previous.goal, previous.context, [...previous.known].sort(), previous.decision.missing]);
     if (this.dispositionKey === key) return this.dispositionResult?.proposal === proposal && this.dispositionResult.material;
     this.dispositionKey = key;
@@ -550,7 +567,7 @@ export class DeliveryReview {
     try {
       const material = await request.decide(JSON.stringify(this.redact.value({
         type: "prior-gap-disposition", user: goal.user, supplement: goal.supplement,
-        missing: previous.decision.missing, before: previous.original, after: revised,
+        missing: previous.decision.missing, ...diff,
       })), 0, raw => {
         const value = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
         if (typeof value?.materialClaimCorrection !== "boolean") throw Error("Invalid correction classification");
@@ -804,12 +821,12 @@ export class DeliveryReview {
     const known = new Set(observationKeys.values());
     const repeatScope = digest([goalKey, context, [...known].sort()]);
     const withReceiptScope = (decision: Decision) => ({ ...decision, repeatScope, receiptScopeCurrent: currentSources });
-    if (previous?.evidence === key && previous.proposal === proposal)
-      return withReceiptScope(previous.decision.passed ? previous.decision : cachedRefusal(previous.decision));
+    const identical = previous?.evidence === key && previous.proposal === proposal;
+    if (identical && previous.decision.passed) return withReceiptScope(previous.decision);
     const body = bodyClaims(delivery);
     const original = [body, delivery.summary.trim()].filter(Boolean).join("\n");
     const fileKey = digest(delivery.files.map(f => [f.name, f.sha256]));
-    const content = digest([body, fileKey]);
+    const content = digest([delivery.body.trim().replace(/[ \t]+$/gm, "") || delivery.summary.trim(), fileKey]);
     const failed = previous && !previous.decision.passed ? previous : undefined;
     const revised = failed && failed.content !== content;
     const priorGaps = failed?.decision.missing ?? (!previous ? this.early?.priorGaps(task, rows) : undefined);
@@ -825,6 +842,14 @@ export class DeliveryReview {
     const localCitations = parts.length > 1 && !scope.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.prospectivePartial && !delivery.memoryCandidates?.length && (!failed || failed.grouped);
     const explicit = citedSources(proofs, evidence, reportText);
+    const retrieved = browserMatches(proofs, raw, [...(priorGaps || []), evidence, reportText].join("\n"));
+    for (const p of retrieved) if (explicit.size < 32) explicit.add(p);
+    // Keep cited expert observations available after a coordinator rewrites
+    // only its evidence notes. Re-resolve them against this exact frame.
+    if (failed && failed.content === content) {
+      for (const p of proofs) if (explicit.size < 32 && p.tool.startsWith("browser_") &&
+          failed.cited.has(p.ref) && failed.seen.get(p.ref) === seen.get(p.ref) && isSource(p)) explicit.add(p);
+    }
     // A section without inline references may rely on a bibliography in
     // another section or attachment. Keep its global sources in full.
     const sectionCites = localCitations ? parts.map(p => citedSources(proofs, "", p.body).size
@@ -838,6 +863,10 @@ export class DeliveryReview {
     // failed tool alone cannot clear an unchanged proof-backed refusal.
     const stableContext = failed && failed.context === context && failed.fileKey === fileKey;
     const proofRefusal = failed?.decision.basis === "receipts";
+    // A failed review can supply a new search term. Give a previously omitted
+    // in-frame result one chance to address it before reusing the rejection.
+    if (identical && failed && (!proofRefusal || !additionsOnly.length))
+      return withReceiptScope(cachedRefusal(failed.decision));
     const correction = failed && failed.original !== original && stableContext && proofRefusal && !scope.length && !additionsOnly.length &&
       await this.sameEvidenceRepair(goal, failed, digest(original), original, attempts);
     this.signal.throwIfAborted();
@@ -1068,6 +1097,10 @@ export class DeliveryReview {
         ...(priorGaps && { priorGaps,
           revisionRule: "优先核对上次缺口、补证和受影响结论。仍按新正文和原始回执核对整体要求。可删除无依据的附加结论，用户要求的工作仍须有证据，改写不算补证。" }),
         ...(delta ? { recheck: failed!.decision.missing, previousRefs: failed!.decision.refs,
+          ...(failed!.original !== original && {
+            previousSummary: failed!.summary, previousCaveats: failed!.caveats,
+            changes: "正文未变。须同时核对摘要和限制的所有变化及其与原文的一致性，不得沿用旧结论支持新断言。",
+          }),
           newRefs: samples.filter(p => p.ok && additions?.has(p)).map(p => p.ref) } : {}),
         proposal: { summary: delivery.summary, evidence, files: pageGroup ? files.map(f => ({ name: f.name })) : files,
           caveats: delivery.caveats, waivedStages: delivery.waivedStages, body },
@@ -1179,7 +1212,9 @@ export class DeliveryReview {
       // Do not expose repair anchors, which contain snippets of the private
       // draft. A cached refusal carries only the originally checked public data.
       const { repairs, ...publicDecision } = decision;
-      this.previous = { goal: goalKey, evidence: key, context, proposal, content, fileKey, original, seen, known, shown, decision, grouped: jobs.length > 1 };
+      this.previous = { goal: goalKey, evidence: key, context, proposal, content, fileKey, original,
+        summary: delivery.summary, caveats: delivery.caveats, seen, known, shown,
+        cited: new Set([...explicit].map(p => p.ref)), decision, grouped: jobs.length > 1 };
       this.early?.saveSections(task, decision.passed ? [] : passed);
       this.early?.rememberGaps(task, decision.missing);
       return withReceiptScope(publicDecision);

@@ -1122,3 +1122,79 @@ test("a paragraph without inline citations retains the original evidence from a 
   assert(!inputs[0].proposal.body.includes("main#1"));
   assert.equal(inputs[0].receipts.find((p:any)=>p.ref==="main#1").result, source);
 });
+
+test("transcript citations resolve an actual expert and never guess across conflicting sources", async () => {
+  const { citedSources } = await import("../server/core/delivery-evidence");
+  const stage = "2bca8913", other = "2bca7693";
+  const rows = [stage+"#930", stage+"#931", other+"#930", "main#931", stage+"#942", stage+"#943"]
+    .map(ref => ({ ref, ok: !ref.endsWith("#943"), tool: "browser_eval" }));
+  const refs = (s: string) => [...citedSources(rows, s, "")].map(p => p.ref);
+  assert.deepEqual(refs("2bca8 m930/m931, 2bca8#942"), [stage+"#930", stage+"#931", stage+"#942"]);
+  assert.deepEqual(refs("m00931 m942 m943"), ["main#931", stage+"#942"]);
+  assert.deepEqual(refs("2bca#930 2bca m942 m930 #931 unknown#942 正文 #942"), []);
+});
+
+test("a missed browser field can reopen an identical submission once without redispatching the expert", async t => {
+  const { store, root, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const child = await store.newSession({ taskId: root.taskId, employeeId: root.employeeId, ownerId: root.ownerId,
+    phaseRole: "browser_agent", phaseParent: root.id, phaseSeq: 1 });
+  await recordPhaseInBrief(store, root.id, {
+    phaseSession: child.id, role: "browser_agent", seq: 1, status: "completed", task: "检查列表", result: "已查看",
+  });
+  const observed = JSON.stringify({ value: { rows: "a".repeat(2800), locale: "en-GB", itemCount: 18 } });
+  await store.append(child.id, { role: "tool", name: "browser_eval", text: observed });
+  await store.append(child.id, { role: "tool", name: "browser_eval", text: "en-GB private", privateResultRef: "secret" });
+  for (let i = 0; i < 35; i++) await store.append(child.id, { role: "tool", name: "browser_eval", text: "another observation" });
+  const calls: any[] = [];
+  const review = reviewer(input => {
+    calls.push(input);
+    return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["缺少 en-GB 的 itemCount"] });
+  });
+  for (let i = 0; i < 3; i++) assert.equal((await review.check(task, [], delivery)).passed, false);
+  assert.equal(calls.length, 2);
+  assert(!calls[0].receipts.some((r: Proof) => r.ref === child.id+"#1"));
+  assert.deepEqual(calls[1].newRefs, [child.id+"#1"]);
+  assert.equal(calls[1].receipts[0].result, observed);
+  assert(!JSON.stringify(calls).includes("en-GB private"));
+});
+
+test("a corrected long draft gets a fresh independent verdict even without structured repair tags", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [{ role: "tool", name: "read", text: "商品类别和其他顺序独立", seq: 1 }];
+  const old = { ...delivery, body: "参考资料内容。\n".repeat(970) + "商品弹窗的数据源分组也按同一清单排列。" };
+  const inputs: any[] = [];
+  const review = reviewer(input => {
+    inputs.push(input);
+    return inputs.length > 1 ? verdict(["main#1"]) :
+      JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["正文中“商品弹窗的数据源分组”与原文矛盾，应撤回该判断"] });
+  });
+  assert(!(await review.check(task, rows, old)).passed);
+  assert(!(await review.check(task, rows, { ...old, summary: "更新了文案" })).passed);
+  const corrected = { ...old, body: old.body.replace("商品弹窗的数据源分组也按同一清单排列", "商品弹窗按类别分组，其他顺序独立") };
+  assert((await review.check(task, rows, corrected)).passed);
+  assert.equal(inputs.length, 2);
+  assert.equal(inputs[1].proposal.body, corrected.body);
+  assert.match(inputs[1].priorGaps[0], /矛盾/);
+  assert.equal(inputs[1].recheck, undefined);
+});
+
+test("new evidence on the same report carries changed limitations into the incremental review", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const calls: any[] = [];
+  const review = reviewer(input => {
+    calls.push(input);
+    return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["还缺一张表"] });
+  });
+  const rows: Message[] = [{ role: "tool", name: "read", text: "列表", seq: 1 }];
+  const first = { ...delivery, body: "比较两张表。", caveats: ["第二张表待补。"] };
+  await review.check(task, rows, first);
+  rows.push({ role: "tool", name: "read", text: "新证据", seq: 2 });
+  const next = { ...first, caveats: ["第二项仅有部分记录。"], summary: "已取得部分数据" };
+  assert(!(await review.check(task, rows, next)).passed);
+  assert.deepEqual(calls[1].newRefs, ["main#2"]);
+  assert.deepEqual(calls[1].previousCaveats, first.caveats);
+  assert.deepEqual(calls[1].proposal.caveats, next.caveats);
+});

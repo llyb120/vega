@@ -39,6 +39,17 @@ test("task details and work panel post readable choices with stable keys on narr
           await tap(label);
           check(calls.length===2,"missing submits: "+calls.length);
           for(const c of calls){check(c.text===label && c.assistChoice.taskId===task.id && c.assistChoice.refs[0].key===key,"raw or unbound reply");}
+          const answers=[];
+          await mount(TaskAssistCard,{task:{...task,waiting:"有 2 项待你确认。报告仍需核查。",waitingAssist:{
+            kind:"form",title:"有 2 项待你确认",reviewDraft:true,
+            fields:[{key:"question-A",label:"A · 先做哪项？",type:"text"},{key:"question-B",label:"B · 范围多大？",type:"text"}],
+            quickActions:[{label:"先继续补证",reply:"继续补证"}]}},onSubmit:payload=>answers.push(payload)});
+          const fields=document.querySelectorAll(".assist-card input[type=text]");
+          check(fields.length===2 && getButton("先继续补证"),"clarification fields hidden by evidence hold");
+          fields[0].value="先做列表";fields[0].dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
+          await tap("提交并继续");
+          check(answers.length===1 && answers[0].includes("先做哪项") && answers[0].includes("先做列表") &&
+            !answers[0].includes("范围多大"),"partial answer not preserved");
           await mount(UserMessage,{text:calls[1].text});check(document.querySelector("#app").textContent.trim()===label,"wrong user bubble");
           const preview={id:"p1",text:"核实两个样本",status:"approval",createdAt:100,
             partialDelivery:"waive",partialOfferVersion:"partial-reviewed-1",approval:"保留的成果已独立复核",

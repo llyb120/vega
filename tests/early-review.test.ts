@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { EarlyReview } from "../server/core/early-review";
-import { addReviewReminder, DeliveryReview } from "../server/core/delivery-review";
+import { addReviewReminder, DeliveryReview, type Proof } from "../server/core/delivery-review";
 import type { ReviewAttempt, ReviewRequest } from "../server/core/review-requests";
 import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Store, type Message, type Session } from "../server/core/store";
@@ -611,4 +611,22 @@ test("JSON in stdout cannot move a poll between commands or across host restarts
   await record("bash_poll", { job_id:19 }, { jobId:19, exitCode:0 }, { job:19, exit:0, identity:"new:19" });
   await tick();
   assert.equal(requests.length, 1);
+});
+
+test("partial precheck keeps only explicitly verified rows, retains gaps and still audits the final report", async t => {
+  const { task, store, requests, finals, early, review, phase, tick, respond } = await fixture(t);
+  const child = await phase();
+  const target = JSON.stringify({ value: { rows: "R".repeat(2300), metricCount: 18, locale: "en-GB" } });
+  await store.append(child.id, { role: "tool", name: "browser_eval", text: target });
+  await store.append(child.id, { role: "tool", name: "browser_eval", text: '{"value":"other"}' });
+  respond(async () => JSON.stringify({ passed: false, basis: "receipts", refs: [child.id+"#3"],
+    verifiedRefs: [child.id+"#2"], missing: ["另一个筛选项缺证据"] }));
+  early.phase(child.id, "m2 的 metricCount 是 18，m3 是筛选结果");
+  await tick();
+  assert.equal(requests[0].receipts.find((p: Proof) => p.ref === child.id+"#2").result, target);
+  assert.equal(early.progress.checkedReceipts, 1);
+  assert.match(early.notice(), /缺证据/);
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(finals.length, 1);
+  assert.deepEqual(finals[0].prechecked, [child.id+"#2"]);
 });
