@@ -359,7 +359,7 @@ test("sleeping and waiting tasks keep exclusive tab isolation across sessions wh
   f.chrome.releaseTabs(first.session.id);
   assert.equal(f.chrome.tabOwners.size, 0);
 
-  for (const status of ["deferred", "waiting", "approval", "queued", "recovering"]) {
+  for (const status of ["deferred", "waiting", "approval", "review_paused", "queued", "recovering"]) {
     await f.employee.update((state) => { f.employee.task(state, first.id).status = status; });
     const listed = await second.tools.execute({ id: "list-" + status, name: "browser_tabs", arguments: { action: "list" } }, {} as any);
     assert(!listed.value.tabs.some((tab: any) => tab.tag === created), `status=${status} must hide tab from second task`);

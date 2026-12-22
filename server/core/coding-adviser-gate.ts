@@ -1,4 +1,4 @@
-import { PLAN_REQUEST, designNotice, reconNotice, PlannerFormatError, parsePlannerOutput, designEvidence, implementationContext, implementationDesign, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type PlannerReconNeeded, type Proof } from "./coding-design";
+import { PLAN_REQUEST, designNotice, reconNotice, PlannerFormatError, parsePlannerOutput, designEvidence, implementationContext, implementationDesign, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type ReviewRepair, type PlannerReconNeeded, type Proof } from "./coding-design";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
@@ -29,7 +29,7 @@ export type CodingPreviewCandidate = {
   receipts: Pick<DesignEvidence["proofs"][number], "ref" | "kind" | "detail">[];
 };
 type Kind = "coding" | "general";
-type GateState = { retryVerification?: string; framePlan?: true; kind?: Kind; plan?: string; legacyPlan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; verify?: { key: string; ready: boolean; note: string } };
+type GateState = { retryVerification?: string; framePlan?: true; kind?: Kind; plan?: string; legacyPlan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; reviewRepair?: ReviewRepair; verify?: { key: string; ready: boolean; note: string } };
 type AskResult = string | AdvisorResult;
 type Ask = (role: AdvisorRole, question: string, signal: AbortSignal, correction?: boolean, summary?: string) => Promise<AskResult>;
 const normalizeAsk = (res: AskResult): AdvisorResult => typeof res === "string" ? { text: res } : res;
@@ -455,9 +455,10 @@ export class CodingAdviserGate {
     }
     return notice;
   }
-  private makeFailure(role: AdvisorRole, e: unknown, scope: string, signal: AbortSignal, design?: Design): Outcome {
+  private makeFailure(role: AdvisorRole, e: unknown, scope: string, signal: AbortSignal, design?: Design, pauseFormat = false): Outcome {
     signal.throwIfAborted();
     if (isTokenBudgetTrippedError(e)) throw e;
+    const format = pauseFormat && role === "verifier" && e instanceof ReviewFormatError && !!design;
     const title = role === "planner" ? "制定实现方案" : "验收实现方案";
     const config = e instanceof MissingAdviserConfiguration;
     const context = role === "planner" ? "本轮尚未放行新的实施操作。" : "未确认本次交付；此前的操作不会因此撤销。";
@@ -499,10 +500,12 @@ export class CodingAdviserGate {
       else if (providerErr)
         why = "顾问模型服务调用失败或连接中断，本次未取得可用结论。";
       else why = "未取得可采用的顾问结果，现有记录不足以确定原因。";
-      reason = title + "未完成：" + why + context + "无需补充任务要求，不操作就保持未交付。若要再试，在任务详情点「继续任务」；仍须通过原验收和审计。";
+      reason = title + "未完成：" + why + context + (format
+        ? "无需回复。可在任务详情重新核查，仍须通过方案验收和独立审计。"
+        : "无需补充任务要求，不操作就保持未交付。若要再试，在任务详情点「继续任务」；仍须通过原验收和审计。");
     }
     return { ...blocked(config ? "coding_adviser_configuration" : "coding_adviser_unavailable", reason, true),
-      adviserStop: config ? "configuration" as const : "technical" as const,
+      adviserStop: config ? "configuration" : format ? "format" : "technical",
       codingAdvice: { role, status: "unavailable" as const, scope } };
   }
   private async isLive(task: Task, scope: string, signal: AbortSignal) {
@@ -567,7 +570,7 @@ export class CodingAdviserGate {
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "任务已变更，未执行，请依据最新范围继续。");
     if (recon) return { note, recon, meta };
     s.legacyPlan = design ? undefined : note;
-    s.plan = scope; s.framePlan = true; delete s.verify; delete s.designReview; delete s.retryVerification; s.design = design;
+    s.plan = scope; s.framePlan = true; delete s.verify; delete s.designReview; delete s.reviewRepair; delete s.retryVerification; s.design = design;
     await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
     return { note, design, meta };
   }
@@ -597,20 +600,24 @@ export class CodingAdviserGate {
             extraProofs = await verifierRunProofs(this.store, this.root, res.phaseSession, res.startMsgSeq - 1, this.redact).catch(() => undefined);
           }
           return extraProofs?.length ? { text: res.text, extraProofs } : res.text;
-        }, async key => {
+        }, async (key, repair) => {
           if (s.correctedReviewKey === key || !await this.isLive(task, scope, signal)) return false;
           if (hasCodingDesign(this.root)) s.retryVerification = scope;
+          s.reviewRepair = repair;
           s.correctedReviewKey = key; // persisted BEFORE the request: restart cannot grant an extra automatic correction
           await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
           return await this.isLive(task, scope, signal);
-        }));
+        }, s.reviewRepair));
     } catch (e) {
       if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "验证期间任务已变更。");
-      return this.makeFailure("verifier", e, scope, signal, s.design);
+      return this.makeFailure("verifier", e, scope, signal, s.design, hasCodingDesign(this.root) &&
+        !task.novaVerify && !task.silent && !task.schedule && !task.scheduleTemplateId &&
+        !task.pendingActionApproval && !task.pendingGitDivergence && !Object.keys(task.blockedActions || {}).length);
     }
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "验证期间任务已变更，不能交付旧结论。");
     if (s.retryVerification || s.designReview?.key !== review.key) {
       delete s.retryVerification;
+      delete s.reviewRepair;
       s.designReview = review;
       await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
     }

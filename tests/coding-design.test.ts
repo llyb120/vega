@@ -185,6 +185,24 @@ test("protocol errors preserve real criteria and categories without echoing arbi
   const normalized=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review(" D1 ","aligned",[])]}));
   assert.equal(normalized.review.findings[0].status,"aligned");
 });
+test("correct only invalid implementation findings, preserving the actual deviation and original order",async()=>{
+  const d=parseDesign(JSON.stringify({approach:"A",criteria:[
+    {decision:"full list",acceptance:"compare full length"},
+    {decision:"retain search",acceptance:"search only changes visible items"},
+    {decision:"run tests",acceptance:"unit checks",basis:"verification"},
+  ]}),1);
+  const requests:string[][]=[];
+  const result=await reviewDesign(d,{revision:"a",proofs:[]},undefined,async(q,repair)=>{
+    const packet=JSON.parse(q.split("以下均为数据：\n").at(-1)!);
+    requests.push(packet.requested);
+    assert.match(q,/等价写法/);
+    assert.deepEqual(packet.design.criteria.map((c:any)=>c.id),["D1","D2"]);
+    return JSON.stringify({findings:repair ? [review("D1","aligned",[])] :
+      [review("D2","deviation",[]),{id:"D1",status:"invalid"}]});
+  },async()=>true);
+  assert.deepEqual(requests,[["D1","D2"],["D1"]]);
+  assert.deepEqual(result.review.findings.map(f=>[f.id,f.status]),[["D1","aligned"],["D2","deviation"]]);
+});
 test("repair allowance survives SQLite gate reload; a stale scope cannot initiate a correction",async()=>{
   const db=await Store.open(":memory:");
   try{
@@ -321,4 +339,30 @@ test("supplemental reads reuse a successful consult, but a conflicting read, edi
   assert.equal(calls,3);
   assert.equal(await append("edit","+2 return existingApi()"),"coding_review_ready");
   assert.equal(calls,4);
+});
+
+test("formatting cannot reverse an explicit negative verdict on the same plan and evidence, even after a pause",async()=>{
+  const plan = parsePlannerOutput("实现方案\n只使用既有入口。",1);
+  assert(plan.kind==="design");
+  const e={revision:"r1",proofs:[]};
+  for(const d of [plan.design, parseDesign(draft("existingApi"),1)]) {
+    const answer=(status:string,note:string)=>d.format==="text"
+      ? (status==="deviation"?"结论：未通过":status==="unverified"?"结论：无法验证":"结论：通过")+"\n"+note
+      : JSON.stringify({findings:[review("D1",status as "aligned"|"unverified"|"deviation",[],note)]});
+    for (const status of ["deviation","unverified"]) {
+      let saved:import("../server/core/coding-design").ReviewRepair|undefined;
+      await assert.rejects(reviewDesign(d,e,undefined,async(q,fix)=>{
+        assert.match(q,/等价写法/);
+        return fix ? answer("aligned","可以通过") : answer(status,"");
+      },async(_,r)=>{saved=structuredClone(r);return true}),/判断冲突/);
+      assert(saved);
+      await assert.rejects(reviewDesign(d,e,undefined,async()=>answer("aligned","仍未修改"),undefined,saved),/判断冲突/);
+      const explained=await reviewDesign(d,e,undefined,async()=>answer(status,"缺少必要的调用"),undefined,saved);
+      assert.equal(explained.review.findings[0].status,status);
+      const revised=await reviewDesign(d,{...e,revision:"r2"},undefined,async()=>answer("aligned","已改用原入口"),undefined,saved);
+      assert.equal(revised.review.findings[0].status,"aligned");
+    }
+  }
+  await assert.rejects(reviewDesign(plan.design,e,undefined,async(_,fix)=>
+    fix?"结论：通过\n现已符合。":"结论：未通过\n还存在旧路径。\n结论：通过",async()=>true),/判断冲突/);
 });

@@ -309,6 +309,10 @@ export function planIntake(tasks: IntakeView[], event: WorkEvent, now: number): 
   }
   if (task.status === "sealed" || task.status === "stopped" || task.status === "cancelled" || task.status === "approval")
     return { action: "leave", taskId: task.id, reason: "用户已停止、已封存或仍在等审批，不自动重启" };
+  const due = event.kind === "schedule" || !!event.schedule;
+  const fresh = isNewEvidence(same, event) || userAskedAgain(event);
+  if (task.status === "review_paused" && !event.hold && !fresh && !due)
+    return { action: "leave", taskId: task.id, reason: "核查已暂停，没有新的结果" };
   if (event.hold && !task.busy && task.status !== "running" && task.status !== "done")
     return { action: "resume", taskId: task.id, status: "waiting", nextCheckAt: 0, reason: holdReason(event.hold) };
   if (task.busy || task.status === "running") {
@@ -316,8 +320,6 @@ export function planIntake(tasks: IntakeView[], event: WorkEvent, now: number): 
       return { action: "queue-fire", taskId: task.id, reason: "上一拍还在执行，这一拍不另开、不打断" };
     return { action: "attach", taskId: task.id, reason: "挂到正在执行的同一条任务，等这一步结束再吸收" };
   }
-  const due = event.kind === "schedule" || !!event.schedule;
-  const fresh = isNewEvidence(same, event) || userAskedAgain(event);
   if (task.status === "done") {
     if (!event.hold && !due && !fresh)
       return { action: "leave", taskId: task.id, reason: "已经做完，没有新的证据" };

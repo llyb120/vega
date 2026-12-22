@@ -2254,18 +2254,25 @@ test("repeated evidence refusals pause with a draft, new work resets the streak 
       return { ...call("complete" + main, "task_complete", { evidence: "配置已读取", summary: "已核对" }),
         model: "p/light", text: main === 2 ? body : "" };
     };
+    const chat = await employee.chat("owner");
     const recovered = await segment(await add("核查项目配置并给出报告"));
     assert.equal(recovered.reviewFailures?.count, 1);
     assert.equal(recovered.reviewFailures?.repeats, 1);
     assert.equal(reviews, 2);
     const task = await segment(recovered);
-    assert.equal(task.status, "waiting");
+    assert.equal(task.status, "review_paused");
     assert.equal(main, 10);
     assert.equal(reviews, 3);
     assert.equal(task.reviewFailures?.count, 2);
     assert.equal(task.reviewFailures?.repeats, 2);
     assert.match(task.waiting!, /重复提交/);
-    assert.equal(task.waitingAssist?.quickActions?.[0].reply, "继续补证");
+    assert(!task.waitingAssist?.quickActions);
+    const notices = (await store.messages(chat.id)).filter(m => m.tasks?.some(t => t.id === task.id) && m.taskNoticeId);
+    assert.equal(notices.length, 1, JSON.stringify(notices));
+    assert(notices[0].progress && !notices[0].delivery);
+    assert.match(notices[0].text!, /核查已暂停.*无需回复/);
+    assert.doesNotMatch(notices[0].text!, /需要你处理|继续补证/);
+    assert(!task.attentionSeq && !task.nextCheckAt);
     assert.match(task.waiting!, /\*\*待核查项\*\*\n\n1\. 缺少测试结果/);
     assert.match(task.waiting!, /\n5\. 缺少抓取时间/);
     const old = await employee.partialReport({ ...task, waiting: "连续三次复核未通过，未收到新的有效回执。待核查项包括缺少测试结果" });

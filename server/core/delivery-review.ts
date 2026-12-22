@@ -58,6 +58,7 @@ export const DELIVERY_REVIEW_RULES = [
   "若有 scopeReview，逐项对比真实用户补充、后续新增回执与旧核查缺口。若补充明确撤销或收窄了该项且成品未使用该项无依据结论，在 excluded 返回 {id:缺口编号,quote:从 latestInstruction 或 scopeSupplements 原样复制的连续原文}；新增要求、催促、模型自述不能撤销任何检查。若后续新增的原始成功回执已实质补查并验证该项，在 resolved 返回 {id:缺口编号,refs:[新增成功回执cite]}（仅限真正补齐该项的后续原始回执，不得引用旧失败阶段或无关回执）。混合阶段只排除明确撤销的部分，其余逐项核对真实回执。scopeReview 中所有缺口都已通过 excluded 或 resolved 交代才可通过；不能判断或仍有未覆盖项就返回 passed:false，并具体指出当前仍需的证据。不得仅凭取消说明证明剩余工作。",
   "若仅是可补证的缺口，且已有可独立交付的结论，可在拒绝判定附 interim:{facts:[{text,refs}],limits:[{index,text}]}。facts 最多3条简明用户结论，每条必须有当前原始成功回执，不能是草稿摘抄、工具日志、计划或自述。limits 按 missing 每项从1编号，简述其影响。仅输出可向任务原受众公开的信息，禁凭据、路径、命令、原始日志。无法确认或有权限、安全、审批、数据保密疑虑不附 interim，不因初稿放宽最终验收。",
   "prospectivePartial=true 是待确认的候选版本，用户尚未同意任何放弃。只为候选版本复核明确标为 waived 之外的剩余要求；逐项确认保留的正文、摘要、回执及附件不再声称已完成放弃项，实际缺失均如实列在 caveats，不把未知或未授权行为视为成功。此判定仅允许发出同一版本的确认卡，不是批准、授权或交付。只在该版本若获用户明确确认即可原样交付时通过。",
+  "从用户验收项出发，按对象、版本和时间串起原始结果，允许多条记录互证。页面行为核对操作、实际状态和可见结果，区分修复前后及不同页面，命令成功不能替代页面实测。相矛盾时指出具体冲突和来源。缺证时写明对象、未证实的结果和最小核查动作，保留可检索的字段原文。内部核查不要让用户决定是否继续。",
   "增量复核只处理此前缺口和新变化，不要求重复已经证明的工作。补做后通过必须引用本次新增的成功回执。一次列全可定位的实质缺口。仅对可以通过撤回或降级非必需断言解决的缺口，另附 repairs: [{index:缺口从1编号,quote:此段提案中的连续原文}]；禁止用它标记必须补做的用户要求。返回纯 JSON，格式为",
   CITATION_RULE,
   '{"passed":true,"basis":"receipts","refs":["R1"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["缺口及需补充的证据"]}（若有 scopeReview 且通过，须按要求附 excluded 和/或 resolved 数组）。basis 仅允许 receipts 或 answer。',
@@ -97,7 +98,7 @@ export type Proof = {
 export type Exclusion = { id: string; quote: string };
 export type ScopeResolution = { id: string; refs: string[] };
 type ClaimRepair = { missing: string; quote: string };
-type Decision = { repairs?: ClaimRepair[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
+type Decision = { repairs?: ClaimRepair[]; retractable?: number[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 
 // Existing plans had no browser basis. Only reinterpret explicit page checks,
 // and keep any local test/build obligation even in a mixed legacy item.
@@ -681,7 +682,8 @@ export class DeliveryReview {
     } finally { this.early?.endFinal(); }
   }
 
-  private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[], retirement?: string): Promise<Verdict> {
+  private async evaluate(task: Task, rows: readonly Readonly<Message>[], delivery: Delivery, attempts: ReviewAttempt[],
+    retirement?: string, recovered?: Map<string, string>): Promise<Verdict> {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
@@ -902,6 +904,11 @@ export class DeliveryReview {
     if (failed && failed.content === content) {
       for (const p of proofs) if (explicit.size < 32 && p.tool.startsWith("browser_") &&
           failed.cited.has(p.ref) && failed.seen.get(p.ref) === seen.get(p.ref) && isSource(p)) explicit.add(p);
+    }
+    // Only promote original observations from this exact snapshot. These are
+    // search hits, never evidence of a pass until the judge cites a new result.
+    if (recovered && failed?.evidence === key) {
+      for (const p of proofs) if (explicit.size < 32 && recovered.has(p.ref) && recovered.get(p.ref) === seen.get(p.ref) && isSource(p)) explicit.add(p);
     }
     // A section without inline references may rely on a bibliography in
     // another section or attachment. Keep its global sources in full.
@@ -1268,6 +1275,14 @@ export class DeliveryReview {
       }
       if (!(await currentSources())) return changedContext();
       this.signal.throwIfAborted();
+      // A validated quote can guide editing, never waive work. Surface only
+      // gap numbers agreed by every section that raised the issue.
+      if (decision.repairs?.length) {
+        const indexes = decision.missing.flatMap((gap, i) => results
+          .filter(r => r.missing.includes(gap))
+          .every(r => r.repairs?.some(tag => tag.missing === gap)) ? [i + 1] : []);
+        if (indexes.length) decision.retractable = indexes;
+      }
       // Do not expose repair anchors, which contain snippets of the private
       // draft. A cached refusal carries only the originally checked public data.
       const { repairs, ...publicDecision } = decision;
@@ -1276,6 +1291,21 @@ export class DeliveryReview {
         cited: new Set([...explicit].map(p => p.ref)), decision, grouped: jobs.length > 1 };
       this.early?.saveSections(task, decision.passed ? [] : passed);
       this.early?.rememberGaps(task, decision.missing);
+      // Before sending the worker back for more work, use the first specific
+      // gap to recover omitted sources. One bounded delta review, no tool replay,
+      // no cross-section or approval shortcuts, no retries on duplicate content.
+      if (!failed && !recovered && !decision.passed && decision.basis === "receipts" && jobs.length === 1 &&
+          !scope.length && !delivery.prospectivePartial && !delivery.waived.length && !delivery.waivedStages?.length &&
+          !delivery.memoryCandidates?.length && explicit.size < 32) {
+        const gaps = decision.missing.filter((_, i) => !decision.retractable?.includes(i + 1)).join("\n");
+        const displayed = new Set(proofs.filter(p => shown.has(p.ref)).map(p => observationKeys.get(p)));
+        const omitted = proofs.filter(p => isSource(p) && !displayed.has(observationKeys.get(p)) &&
+          !p.navigationError && (raw.get(p)?.length || 0) <= 8192);
+        const { matches } = linkEvidence(gaps, "", gaps, omitted, raw);
+        const hits = [...new Set([...matches.keys(), ...browserMatches(omitted, raw, gaps)])].slice(0, Math.min(3, 32 - explicit.size));
+        if (hits.length) return this.evaluate(task, rows, delivery, attempts, retirement,
+          new Map(hits.map(p => [p.ref, seen.get(p.ref)!])));
+      }
       return withReceiptScope(publicDecision);
     } catch (error) {
       this.signal.throwIfAborted();

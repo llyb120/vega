@@ -28,7 +28,7 @@ export interface TaskSearchHit {
 
 const RUNNING_STATUSES = new Set(["running", "recovering"]);
 const ATTENTION_STATUSES = new Set(["waiting", "approval"]);
-const WAITING_STATUSES = new Set(["queued", "deferred"]);
+const WAITING_STATUSES = new Set(["queued", "deferred", "review_paused"]);
 const ENDED_STATUSES = new Set(["done", "stopped", "failed", "cancelled", "incomplete", "sealed"]);
 
 function cleanLine(value: unknown): string {
@@ -150,7 +150,7 @@ function collectBuckets(entry: TaskSearchEntry): SearchBucket[] {
 
 function fallbackPreview(task: Record<string, any>): string {
   const candidate =
-    task?.status === "waiting" ? task.waiting
+    task?.status === "waiting" || task?.status === "review_paused" ? task.waiting
       : task?.status === "approval" ? task.approval
       : task?.summary || task?.result || task?.progress?.at?.(-1)?.text || task?.queueReason || task?.text || "";
   return buildSnippet(String(candidate || ""), [], 100);

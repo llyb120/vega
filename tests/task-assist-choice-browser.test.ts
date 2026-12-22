@@ -63,6 +63,17 @@ test("task details and work panel post readable choices with stable keys on narr
           await mount(TaskDetail,{task:decision,act:()=>true});
           check(!document.querySelector(".draft-report details")?.open && document.querySelectorAll(".assist-option").length===2,
             "draft pushes choice out of view");
+          const rechecks=[];
+          const paused={id:"held",text:"核查",createdAt:100,status:"review_paused",waiting:"缺少实时数据，尚未交付，无需回复。",
+            waitingAssist:{reviewDraft:true},partialReport:{kind:"draft",refs:[23],text:"已保存的报告正文"}};
+          await mount(TaskDetail,{task:paused,act:(a,value)=>rechecks.push([a,value])});
+          check(document.querySelector(".draft-report")?.textContent.includes("已保存的报告正文"),"paused draft missing");
+          check(document.querySelector("#app").textContent.includes("缺少实时数据") && !document.querySelector(".assist-card") &&
+            !getButton("继续补证") && !getButton("继续任务") && !getButton("接受这版部分交付"),"internal gap became a user decision");
+          await tap("重新核查");
+          check(rechecks.length===1 && rechecks[0][0]==="answer" && rechecks[0][1]==="重新核查","wrong review retry");
+          await mount(TaskDetail,{task:paused,readonly:true,act:()=>{throw Error("read-only");}});
+          check(!getButton("重新核查"),"read-only retry");
           const answers=[];
           await mount(TaskAssistCard,{task:{...task,waiting:"有 2 项待你确认。报告仍需核查。",waitingAssist:{
             kind:"form",title:"有 2 项待你确认",reviewDraft:true,

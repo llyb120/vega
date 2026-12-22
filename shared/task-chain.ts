@@ -49,7 +49,7 @@ export type TaskListGroup<T extends ChainTaskLike = ChainTaskLike> =
 
 const ENDED_STATUSES = new Set(["done", "failed", "cancelled", "stopped", "sealed"]);
 const ATTENTION_STATUSES = new Set(["waiting", "approval"]);
-const ACTIVE_STATUSES = new Set(["running", "recovering", "queued", "deferred", "waiting", "approval"]);
+const ACTIVE_STATUSES = new Set(["running", "recovering", "queued", "deferred", "review_paused", "waiting", "approval"]);
 
 const EDGE_LABELS: Record<TaskEdgeKind, string> = {
   follow_up: "后续",

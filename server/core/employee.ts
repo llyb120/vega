@@ -361,7 +361,7 @@ export type Task = Obj & TaskChainFields & {
   deliveryVersions?: DeliveryVersion[];
   codingPreviewAttempt?: string;
   acceptedInterim?: string;
-  reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean; decision?: true; versionId?: string };
+  reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean; verifier?: true; decision?: true; versionId?: string };
   unverifiedDraftVersion?: string;
   acceptedUnverifiedDraft?: string;
   reviewReminder?: { start: number; digest: string };
@@ -650,7 +650,7 @@ const LEGACY_ROOT_NAME = "默认牛马";
 
 export const ended = (status: string) =>
   ["done", "failed", "stopped", "cancelled", "sealed"].includes(status);
-const needsUser = (status: string) => status === "waiting" || status === "approval";
+const isParked = (status: string) => status === "waiting" || status === "approval" || status === "review_paused";
 export const isScheduleTemplate = (
   t?: Pick<Task, "schedule" | "scheduleTemplateId"> | null,
 ): boolean => Boolean(t?.schedule?.repeat && !t?.scheduleTemplateId);
@@ -1159,11 +1159,11 @@ export function activeBlockingGate(task: Obj | undefined | null): ActiveBlocking
   }
   return null;
 }
-function reviewWaiting(missing: string[], hasDraft: boolean, repeated = false) {
+function reviewWaiting(missing: string[], hasDraft: boolean, repeated = false, quiet = false) {
   const reason = repeated ? "重复提交没有带来新的可核查内容，已暂停自动重试。" : "交付复核未通过，已暂停自动重试。";
   const items = missing.map((text, index) => (index + 1) + ". " + text.trim().replace(/\r?\n/g, "\n   "));
   return [reason + (hasDraft ? "可在任务详情查看报告草稿。" : ""), "**待核查项**", items.join("\n"),
-    "尚未交付。回复“继续补证”可继续，或补充新要求。"].join("\n\n");
+    quiet ? "尚未交付，无需回复。可在任务详情重新核查或补充信息。" : "尚未交付。可补充新要求。"].join("\n\n");
 }
 
 const SETTLE_CHOICE =
@@ -2605,7 +2605,7 @@ export class Employee {
     for (const task of probeTasks) {
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
-      if (marker && needsUser(task.status)) {
+      if (marker && isParked(task.status)) {
         hasMaintenance = true;
         continue;
       }
@@ -3365,7 +3365,7 @@ export class Employee {
     const frozenDraft = !ended(task.status) && !task.supplementPending &&
       savedDraft?.session === task.workSession && savedDraft?.revision === (task.revision || 0) &&
       savedDraft?.cycle === (task.cycleBoundarySeq || 0) && savedDraft?.plan === (task.planRevision || 0) ? savedDraft : undefined;
-    const hold = (task.status === "waiting" || task.status === "stopped") && task.reviewHold?.session === task.workSession &&
+    const hold = (task.status === "waiting" || task.status === "review_paused" || task.status === "stopped") && task.reviewHold?.session === task.workSession &&
       task.reviewHold?.revision === (task.revision || 0) ? task.reviewHold : undefined;
     const pending = frozenDraft || hold || (task.status === "approval" && task.partialDelivery) ||
       (task.status === "waiting" && (task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
@@ -4186,7 +4186,7 @@ export class Employee {
       if (!await this.store.get("employee:default-deleted", false) || this.root) await this.update(async (s) => {
             const now = Date.now();
             for (const t of s.tasks) {
-              if (t.backgroundWait && needsUser(t.status)) {
+              if (t.backgroundWait && isParked(t.status)) {
                 this.clearBackgroundWait(t);
               } else if (t.backgroundWait && !t.backgroundWait.ready && !this.suspensions.has(t.id)) {
                 delete t.backgroundWait;
@@ -4356,7 +4356,7 @@ export class Employee {
           delete t.quantumYield;
           delete t.backoffYield;
           taskIdsToRelease.push(t.id);
-          if (!ended(t.status) && !needsUser(t.status)) {
+          if (!ended(t.status) && !isParked(t.status)) {
             if (alreadyReady) {
               // Background result already landed in the session; queue cleanly for wake without burning restart recovery.
               t.status = "queued";
@@ -5178,11 +5178,14 @@ export class Employee {
                       // A new tool result alone must not buy unbounded reviews of
                       // the same unresolved issue. Compare consecutive *real*
                       // decisions, keeping cached repeats on their own budget.
-                      const issueScope = partialDigest([t.workSession, t.revision, since, sinceSeq, deliverableRaw,
+                      // Rewording a report cannot reset a missing observation. A text-only
+                      // correction still gets a fresh chance when the actual body changes.
+                      const issueScope = partialDigest([t.workSession, t.revision, since, sinceSeq,
+                        "basis" in verdict && verdict.basis === "receipts" ? null : deliverableRaw,
                         versionFiles.files.map(f => [f.name, f.digest])]);
                       const priorIssues = t.reviewFailures?.issueScope === issueScope ? t.reviewFailures.issues : undefined;
                       const issues = verdict.missing.map(gap => {
-                        const key = partialDigest(gap.replace(/(?:[\w-]+)?#\d+|\bm\d+\b|\s+/g, ""));
+                        const key = partialDigest(gap.replace(/(?:[\w-]+)?#\d+|\bm\d+\b|\s+/g, "").replace(/[。.!！]+$/, ""));
                         const old = priorIssues?.find(item => item.key === key);
                         return { key, unchanged: (old?.unchanged || 0) + (old && !previous && !reused ? 1 : 0) };
                       });
@@ -5251,16 +5254,33 @@ export class Employee {
                       t.unverifiedDraftVersion = offer.version;
                       stagedCommitted = true;
                     }
-                    t.status = "waiting";
+                    // Exhausted internal checks need no user decision. Preserve real
+                    // questions, authorizations, scheduled runs and outage recovery.
+                    const quiet = shareable && !unavailable && !questions.length && !proposedPartial &&
+                      !t.partialDelivery && !t.schedule && !t.scheduleTemplateId;
+                    t.status = quiet ? "review_paused" : "waiting";
                     const reply = unavailable ? "重试复核" : "继续补证";
                     t.waiting = unavailable ? verdict.missing[0] + "，尚未交付。" + (cited.refs.length || stagedDraft ? "可在任务详情查看报告草稿。" : "") +
                       "已暂停自动重试。回复“" + reply + "”可继续，或补充新要求。" :
-                      reviewWaiting(verdict.missing, !!cited.refs.length, "cached" in verdict && !!verdict.cached);
+                      reviewWaiting(verdict.missing, !!cited.refs.length, "cached" in verdict && !!verdict.cached, quiet);
                     t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs: cited.refs,
                       ...(saved && { versionId: saved.version.id }),
                       ...(!unavailable && { repair: true }) };
-                    t.waitingAssist = { title: unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
-                      reviewDraft: !!(cited.refs.length || stagedDraft), quickActions: [{ label: reply, reply, tone: "primary" }] };
+                    t.waitingAssist = { title: quiet ? "核查暂停" : unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
+                      reviewDraft: !!(cited.refs.length || stagedDraft),
+                      ...(!quiet && !questions.length && { quickActions: [{ label: reply, reply, tone: "primary" as const }] }) };
+                    if (quiet && saved) {
+                      const version = saved.version;
+                      const held = currentInterim(t);
+                      const text = (held ? interimText(held) + "\n\n" : "") + "核查已暂停，草稿已保留，尚未交付。无需回复。\n\n" +
+                        "待核查：" + clip(verdict.missing[0], 220) + (verdict.missing.length > 1 ? "（完整清单见任务详情）" : "");
+                      // Update the existing version, even when the worker submitted
+                      // the same body. Never leave it labelled as still running.
+                      await this.upsertDeliveryHistoryNotice(t.group ? undefined : s.chatSession, t,
+                        { id: version.id, number: version.number, status: version.status, text, at: version.at,
+                          ...(version.deliverableId && { deliverableId: version.deliverableId }) },
+                        held ? { interimVersion: held.version } : undefined);
+                    }
                     if (questions.length) {
                       // Keep the evidence hold. A form answer follows the usual
                       // supplement path and cannot authorize a partial delivery.
@@ -5269,21 +5289,26 @@ export class Employee {
                         ...t.waitingAssist, kind: "form", title: "有 " + questions.length + " 项待你确认",
                         hint: "可以只答其中几项。提交后按你的补充继续核查，不会自动接受草稿。",
                         fields: questions.map(q => ({ key: "question-" + q.id, label: q.id + " · " + q.title, type: "text" })),
-                        quickActions: [{ label: unavailable ? "先重试复核" : "先继续补证", reply }],
+                        ...(unavailable && { quickActions: [{ label: "先重试复核", reply }] }),
                       };
                     }
                     delete t.waitStreak;
                     delete t.waitYieldToNextCycle;
                     t.nextCheckAt = 0;
                     if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
-                    this.note(s, t, "help", "热心市民", t.waiting);
+                    this.note(s, t, quiet ? "progress" : "help", "热心市民", t.waiting);
                     return true;
                   });
                   return { stop: paused, value: { ok: false, code: unavailable ? "delivery_review_unavailable" : "delivery_evidence_missing",
                     ...("cached" in verdict && verdict.cached && { reusedReview: true }),
-                    missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果，等待用户回复。不要回放工具或调用 task_wait。" :
+                    missing: verdict.missing, next: paused ? "复核已暂停，保留现有成果。不要回放工具、要求用户确认重试或调用 task_wait。" :
                       unavailable ? "任务已变化，请核对最新要求。" :
-                      "尚未交付。只补齐缺口或修正没有依据的结论。撤回断言时同步修正正文与摘要并引用新正文，仅改 caveats 无效。禁止用重新派单、更新计划代替验证。必要时走原有部分交付审批。" +
+                      ("retractable" in verdict && verdict.retractable?.length
+                        ? "第 " + verdict.retractable.join("、") + " 项涉及额外断言，若非用户要求，优先撤回或标为未确认。" : "") +
+                      ("basis" in verdict && (verdict.basis === "answer" || verdict.retractable?.length === verdict.missing.length)
+                        ? "只修正正文和摘要中不准确的说法，引用新正文。不要重跑已经完成的操作。"
+                        : "先查已有原始结果并引用编号。按缺口逐项比对对象、版本和实际结果，确实缺失时只补授权范围内的最小核查，不重复写入或重新派单。") +
+                      "撤回断言须同步修正正文与摘要，仅改 caveats 无效。不得省略用户要求。不要询问是否继续补证，真正缺少用户决策、信息或权限时再具体提问。" +
                       ("cached" in verdict && verdict.cached ? "本次复用了上次结论。请引用尚未展示的原始结果编号（如 m00042 或 main#42），或直接修正正文，勿反复提交相同内容。" : "") } };
                 }
                 checkedDelivery = { scope: scope(), basis: verdict.basis, refs: verdict.refs, excluded: verdict.excluded, resolved: verdict.resolved, receiptScopeCurrent };
@@ -7831,7 +7856,7 @@ export class Employee {
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
           // Resolve a standalone human instruction only on the current held
           // draft. Editing the report or asking to skip review never approves it.
-          const closeReview = a.assistChoice === undefined && (a.action === "answer" || a.action === "resume") && t.status === "waiting" &&
+          const closeReview = a.assistChoice === undefined && (a.action === "answer" || a.action === "resume") && (t.status === "waiting" || t.status === "review_paused") &&
             !!t.reviewHold && t.reviewHold.session === t.workSession && t.reviewHold.revision === (t.revision || 0) &&
             !isScheduleTemplate(t) && typeof a.text === "string" &&
             /^(?:请\s*)?(?:关闭|停止|取消|终止)(?:这个|当前|本次|该)?任务(?:吧|了)?[。.!！]?$/.test(a.text.trim());
@@ -8182,7 +8207,8 @@ export class Employee {
                   t = activeChild;
                 }
               }
-              assert(t.status === "waiting", "Task not waiting for information");
+              const paused = t.status === "review_paused" && !!t.reviewHold;
+              assert(t.status === "waiting" || paused, "Task not waiting for information");
               assert(
                 typeof a.text === "string" && a.text.trim(),
                 "Answer required",
@@ -8205,11 +8231,14 @@ export class Employee {
                 delete t.reviewFailures;
                 delete t.waitingAssist;
                 await this.discardUnverifiedDraft(t);
-                if (commandText !== (hold.repair ? "继续补证" : "重试复核") || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
+                const retry = (paused && commandText === "重新核查") || (!hold.verifier && commandText === (hold.repair ? "继续补证" : "重试复核"));
+                if (!retry || hold.session !== t.workSession || hold.revision !== (t.revision || 0))
                   return await applySupplementToTask(t, answerText);
                 // This is a retry, not a scope amendment or a new partial-delivery decision.
                 const refs = hold.refs.length ? "上次正文 deliverableRefs=" + JSON.stringify(hold.refs) + "。" : "";
-                addReviewReminder(t, refs + (hold.repair
+                addReviewReminder(t, refs + (hold.verifier
+                  ? "仅重新请求上次中断的实现方案核对，沿用当前规划和工作区，不重复执行写入或已完成的操作。验证通过后仍须独立审计。"
+                  : hold.repair
                   ? "用户要求继续补证。仅核查上次 task_complete 退回的缺口，修正无依据的结论，不重做已完成的操作。"
                   : "用户要求重试复核。复用上次的交付内容和证据，直接重提 task_complete，不要重做已完成的操作。"));
                 t.waiting = "";
@@ -9317,6 +9346,14 @@ export class Employee {
     if (plan.action === "resume") {
       const task = found(plan.taskId)!;
       this.rememberEvent(task, event, true);
+      if (task.status === "review_paused") {
+        // The event carries new context, not assent to the held proposal.
+        task.answer = reviewAnswer(task);
+        delete task.reviewReminder;
+        delete task.reviewHold;
+        delete task.reviewFailures;
+        delete task.interimDelivery;
+      }
       this.writeEvent(task, event, plan.status, plan.nextCheckAt, plan.reason);
       return { action: plan.action, taskId: task.id, reason: plan.reason, status: task.status };
     }
@@ -9920,7 +9957,7 @@ export class Employee {
         for (const task of s.tasks) {
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);
-          if (marker && needsUser(task.status)) {
+          if (marker && isParked(task.status)) {
             this.clearBackgroundWait(task);
             changed = true;
             continue;
@@ -11220,6 +11257,7 @@ export class Employee {
           ? deliveryConclusion(task)
           : task.status === "stopped" ? (result || task.result || "用户停止：续做前核对外部操作，不要重放。")
           : task.status === "approval" ? "等待你确认：" + task.approval
+          : task.status === "review_paused" ? task.waiting
           : task.status === "waiting" ? "需要你处理：" + task.waiting
           : task.status === "deferred" && repeatDelivered ? (task.summary || task.result || "本轮已完成。") + "\n\n" + task.checkpoint
           : task.status === "deferred" ? `已挂起，等待外部结果；${task.nextCheckAt ? `预计 ${beijingDateTime(task.nextCheckAt)} 自动复查` : "到期继续原任务"}。\n\n` + task.checkpoint
@@ -11244,6 +11282,13 @@ export class Employee {
         if (code) await this.runtime.groups?.novaVerificationNotice?.(proof.groupId,task.owner.token,this.employeeId,task.id,
           {repo:proof.repo,sha:proof.sha,code},proof.configId);
         return; // No raw result, prompt or workspace path goes to the group or the private Bot chat.
+      }
+      if (task?.status === "review_paused" && !task.reviewHold?.versionId && !task.silent && (postProfile.chatSession || task.group)) {
+        await this.toChat(postProfile.chatSession, task.group, {
+          role: "assistant", text: "**核查暂停**\n\n" + task.waiting, progress: true,
+          taskNoticeId: partialDigest([this.employeeId, task.id, task.workSession, task.revision, "review_paused", task.waiting]),
+          tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
+        }, false);
       }
       if ((postProfile.chatSession || task?.group) && task && (delivered || adviserFailure || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).

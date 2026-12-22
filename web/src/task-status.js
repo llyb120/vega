@@ -5,6 +5,7 @@ export const TASK_LABELS = {
   recovering: "自动恢复中",
   deferred: "等待外部结果",
   waiting: "待补充信息",
+  review_paused: "核查暂停",
   approval: "待你确认",
   done: "已完成",
   failed: "失败",

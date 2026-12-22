@@ -55,6 +55,7 @@ const effectiveCanOpenAllTabs = computed(() =>
 const canHandleAttention = computed(() => (props.canApprove !== undefined ? props.canApprove : !props.readonly));
 const showPartial = computed(() => props.task.partialReport?.kind === "draft" || (props.task.status === "approval" && !!props.task.partialDelivery) ||
   (props.task.status === "stopped" && !!(props.task.reviewHold?.refs?.length || props.task.hasReviewDraft || props.task.partialReport?.text)) ||
+  (props.task.status === "review_paused" && props.task.waitingAssist?.reviewDraft) ||
   (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
     props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
 const draft = ref(null), draftLoading = ref(false), draftError = ref(""), confirmUnverifiedDraft = ref(false);
@@ -875,7 +876,7 @@ async function runScheduleAction(action) {
       <h3><Icon name="file" :size="16" />{{ task.partialOfferVersion ? '已复核的部分交付版本' : '未验收草稿' }} <span>尚未交付</span></h3>
       <p v-if="draftLoading" role="status">正在加载报告…</p>
       <p v-else-if="draftError" role="alert">{{ draftError }} <button type="button" class="sm" @click="loadPartialReport">重试</button></p>
-      <details v-else-if="draft?.text" :open="!task.waitingAssist?.reviewDraft || !['choice', 'form'].includes(task.waitingAssist.kind)">
+      <details v-else-if="draft?.text" :open="task.status !== 'review_paused' && (!task.waitingAssist?.reviewDraft || !['choice', 'form'].includes(task.waitingAssist.kind))">
         <summary>查看报告正文<span v-if="draft.refs?.length"> · #{{ draft.refs.join("、#") }}</span></summary>
         <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" /></div>
         <section v-if="draft.caveats?.length" aria-label="这一版的限制"><strong>这一版的限制</strong>
@@ -885,14 +886,21 @@ async function runScheduleAction(action) {
       </details>
       <p v-else>当前没有可预览的独立报告正文。请核对下面的成果说明与未覆盖项，也可以要求先补充报告。</p>
     </section>
-    <section v-if="task.interimDelivery && ['running','waiting'].includes(task.status) && !task.supplementPending && (task.interimDelivery.revision == null || task.interimDelivery.revision === (task.revision || 0))"
+    <section v-if="task.interimDelivery && ['running','waiting','review_paused'].includes(task.status) && !task.supplementPending && (task.interimDelivery.revision == null || task.interimDelivery.revision === (task.revision || 0))"
       class="attention-block" aria-label="阶段交付">
       <h3>{{ task.interimDelivery.retainedAfterFailure ? '上一次已复核的阶段结论' : task.interimDelivery.previewOnly ? '阶段摘录（尚未验收）' : '初步结论' }}</h3>
       <p v-for="f in task.interimDelivery.facts" :key="f.text">{{ f.text }}</p>
       <strong>还没核实</strong>
       <ul><li v-for="limit in task.interimDelivery.limits" :key="limit">{{ limit }}</li></ul>
       <p>{{ task.interimDelivery.retainedAfterFailure ? '本次终审未给出可用判定，这些仍是阶段结论，不是最终交付。' : task.status === 'running' ? '后台继续补证，有新结论会再交付。' : '补证已暂停，可查看下方提示。' }}</p>
-      <button v-if="!readonly && act && !task.interimDelivery.previewOnly" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">接受这版并停止补证</button>
+      <button v-if="!readonly && act && !task.interimDelivery.previewOnly" type="button" :disabled="busy" @click="run('accept_interim', task.interimDelivery.version)">{{ task.status === 'review_paused' ? '接受这版阶段结论' : '接受这版并停止补证' }}</button>
+    </section>
+    <section v-if="task.status === 'review_paused'" class="detail-section" aria-label="核查暂停">
+      <h3>核查暂停</h3>
+      <MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" />
+      <div v-if="canHandleAttention && act" class="actions">
+        <button type="button" :disabled="busy" @click="run('answer', '重新核查')">重新核查</button>
+      </div>
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
@@ -1066,7 +1074,7 @@ async function runScheduleAction(action) {
       </div>
     </section>
     <p v-if="isChildRun && task.silent && task.status === 'done' && !task.result && !task.deliverableFiles?.length && !task.preview" class="detail-note silent-run-note"><Icon name="eye-off" :size="14" />本次定时巡检未发现需要汇报的变更（静默结束）。可点击下方「执行记录」核查具体检查步骤。</p>
-    <p v-else-if="!isTemplate && !(isChildRun && task.status === 'deferred') && !task.result && !canExport && !delivery.lead && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
+    <p v-else-if="!isTemplate && !(isChildRun && task.status === 'deferred') && !task.result && !canExport && !delivery.lead && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting', 'review_paused'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
     </template>
 
     <footer v-if="!(activeView === 'browser' && canShowBrowser)" class="detail-foot">

@@ -38,6 +38,11 @@ test("flattenChainTree, chainAncestors and groupTasksByChain handle linear, bran
     assert.equal(activeGroups[0].hasActive, true);
   }
 
+  const reviewChain = [tasks[0], { ...tasks[3], status: "review_paused" }];
+  const paused = groupTasksByChain(reviewChain, reviewChain)[0];
+  assert(paused.kind === "chain" && paused.hasActive && !paused.hasAttention);
+  assert.equal(paused.headTask.id, "t4");
+
   // Missing intermediate parent renders placeholder without breaking sibling hierarchy
   const missingParent = flattenChainTree([tasks[0], tasks[3]]);
   assert.equal(missingParent.some((n) => n.id === "t3" && n.missing), true);
@@ -177,7 +182,7 @@ test("task chain continues as a retry branch when a cancelled task in the chain 
     assert(promptSeen.includes(t1.value.id), "guidance should mention the non-sealed ancestor in the chain");
     assert(promptSeen.includes(`"sealedFrom":"cancelled"`), "chain context should expose sealedFrom");
 
-    // 5. Generic git branch rules: sync existing branch before edits, reuse original branch in chains, never branch off shared integration/testing branches
+    // 5. The current frame owns the branch decision. History alone cannot authorize reusing an archived branch.
     let launchedPrompt = "";
     engine.providers.chat = async (_model, _sys, msgs) => {
       launchedPrompt = msgs.map((m) => String(m.text || "")).join("\n");
@@ -187,16 +192,17 @@ test("task chain continues as a retry branch when a cancelled task in the chain 
     const t3Task = emp.task(await emp.state(), t3.value.id);
     emp.busy.set(t3Task.id, { computer: false, session: "" });
     await emp.run(t3Task);
-    assert.match(launchedPrompt, /优先直接复用前置任务正在使用的原功能分支/);
-    assert.match(launchedPrompt, /先 fetch 核对.*若有更新先安全同步至最新再改/);
-    assert.match(launchedPrompt, /严禁以多人共享的集成联调\/测试分支作为功能分支的切出基线/);
+    assert.match(launchedPrompt, /历史 Git 分支只作参考.*不检查或复活历史帧的已归档分支/s);
+    assert.match(launchedPrompt, /先用显式 refspec fetch.*拉取失败不得沿用过期本地引用.*正常更新安全同步/);
+    assert.match(launchedPrompt, /非快进重建.*task_ask_user.*确认以哪一侧为准/);
+    assert.match(launchedPrompt, /严禁把多人共享的开发\/集成\/联调\/测试分支.*作为切出基线或反向合入功能分支/);
     assert.match(launchedPrompt, /最终交付报告（正文与 task_complete\.summary）须明确给出交付分支名/);
     const { specialistSystemPrompt } = await import("../server/core/agent-phase");
-    assert.match(specialistSystemPrompt("code_agent"), /修改已有分支前先 fetch 核对远端更新/);
+    assert.match(specialistSystemPrompt("code_agent"), /修改已有分支.*先用显式 refspec fetch 核对远端更新.*正常更新安全同步至最新再改/);
     assert.match(specialistSystemPrompt("code_agent"), /优先复用前置任务的原功能分支/);
-    assert.match(specialistSystemPrompt("code_agent"), /严禁把多人共享的集成联调\/测试分支作为功能分支的切出基线/);
+    assert.match(specialistSystemPrompt("code_agent"), /严禁把多人共享的开发\/集成\/联调\/测试分支.*作为功能分支的切出基线/);
     assert.match(specialistSystemPrompt("code_agent"), /明确写明交付分支名/);
-    assert.match(specialistSystemPrompt("ui_polish_agent"), /修改已有分支前先 fetch 核对远端更新/);
+    assert.match(specialistSystemPrompt("ui_polish_agent"), /修改已有分支.*先用显式 refspec fetch 核对远端更新.*正常更新安全同步至最新再改/);
     assert.match(specialistSystemPrompt("ui_polish_agent"), /优先复用原功能分支/);
     assert.match(specialistSystemPrompt("ui_polish_agent"), /明确写明交付分支名/);
     const { CODING_RULES, EMPLOYEE_TASK_RULES } = await import("../server/core/prompt");
@@ -206,7 +212,7 @@ test("task chain continues as a retry branch when a cancelled task in the chain 
     const completeTool = employeeTools({ kind: "task", computer: false, member: false }).find((t) => t.name === "task_complete");
     assert(completeTool, "task_complete tool should exist");
     assert.match(completeTool.description, /最终报告正文与 summary 均须明确写明交付分支名/);
-    assert.match((completeTool.parameters as any).properties.summary.description, /交付分支名/);
+    assert.match((completeTool.parameters as any).properties.summary.description, /有交付的代码分支须写明分支名/);
   } finally {
     await engine.close();
     await store.close();

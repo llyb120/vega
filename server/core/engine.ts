@@ -3175,7 +3175,14 @@ export class Engine {
               const task=emp.task(state,id);
               if (task.status!=="running" || task.supplementPending || codingAdviserScope(task)!==adviser.codingAdvice!.scope) return;
               const technical=adviser.adviserStop==="technical";
-              if (technical) {task.status="failed";task.result=reason;delete task.waiting;delete task.waitingAssist;}
+              if (adviser.adviserStop==="format") {
+                task.status="review_paused";
+                task.waiting=reason;
+                task.reviewHold={session:key, revision:task.revision || 0, refs:[], verifier:true};
+                task.nextCheckAt=0;
+                delete task.waitingAssist;
+                delete task.interimDelivery;
+              } else if (technical) {task.status="failed";task.result=reason;delete task.waiting;delete task.waitingAssist;}
               else {
                 task.status="waiting"; task.waiting=reason;
                 task.waitingAssist={kind:"settings",settingsRoute:"scenes",settingsLabel:"打开场景模型设置",allowCustom:true};

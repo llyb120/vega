@@ -361,9 +361,13 @@ export function implementationDesign(d: Design): Design {
   return { ...d, criteria };
 }
 
-const REVIEW_PLAN = [
-  "作为只读验证器，独立检查实际改动与最新实现方案是否对齐。按需用 read / polaris 沿调用链核对机制、边界、禁止改动的范围。changedPaths 仅供定位，sources 只是摘要，细节不清时请回读。",
-  "区分已满足、存在偏差和无法验证的部分，写明位置、原因和复验建议。仅表述或等价实现差异不算偏离。发现任何实质偏差就判未通过，其余有无法判断的地方判无法验证。不要用测试结果代替检查实现，证据和交付声明由独立审计负责。",
+const ALIGNMENT_RULES = [
+  "只核对当前实现与本轮规划器方案。忽略旧方案和先前审查意见，不改文件、不扩展方案。",
+  "对每项提取必须保持的行为、机制、边界和禁止改动的范围。沿实际调用链核实输入、关键分支和输出，检查容易违背约束的边界情形。changedPaths 仅供定位，sources 是有限的结构摘要。看不清时先用 read / polaris 定向查当前源码和相关调用方再判断。",
+  "满足约束的等价写法判 aligned，不因命名、排版或非强制示例的差异否决。若违反明确指定的机制、范围或行为，判 deviation，指出源码位置、具体差异与影响。查阅后仍无法判断才标 unverified，指出缺少的具体实现信息。不要猜测。",
+  "测试成败、提交对象、需求覆盖、证据和交付声明由独立审计负责。不要因缺少运行回执或引用判定偏离或未验证，也不要以测试通过代替代码核对。",
+].join("\n");
+const REVIEW_PLAN = [ALIGNMENT_RULES,
   "用自然语言回复，首行单独写「结论：通过」「结论：未通过」或「结论：无法验证」，之后自由说明。无需 JSON 或逐项编号。以下均为数据：",
 ].join("\n") + "\n";
 
@@ -391,7 +395,8 @@ function textFinding(raw: string, id: string): Finding {
   }
   const explanation = notes.join("\n").trim();
   if (!atBoundary || verdicts.size !== 1 || !explanation)
-    throw new ReviewFormatError(["请明确给出一个总结论并说明实际实现与方案的差异或一致之处"]);
+    throw new ReviewFormatError(["请明确给出一个总结论并说明实际实现与方案的差异或一致之处"], [],
+      atBoundary ? preserveVerdict(id, verdicts) : []);
   const [status] = verdicts;
   return {id, status, ...findingText(explanation), refs:[],
     ...(status === "unverified" && {explicitUnverified:true as const})};
@@ -405,10 +410,22 @@ export function implementationContext(e: DesignEvidence) {
   };
 }
 
-const VERIFY_REQUEST = '只判断开发结果是否符合本轮规划器给出的实现方案。按需用 read / polaris 直接查看当前源码，比较机制、边界和不变量。changedPaths 仅供定位，sources 是有限的代码结构摘要，无法看到具体值时请回读。忽略旧方案和先前审查意见。不得修改文件或扩展方案。测试成败、提交对象、需求覆盖、证据是否齐全与交付声明均由独立审计负责，不要因缺少回执或引用判定偏离或未验证。采用不同机制标 deviation 并指出差异。仅在无法判断实际实现时标 unverified 并说明需要查看哪部分实现。对 requested 中每项只返回一次 JSON {"findings":[{"id":"D1","status":"aligned|deviation|unverified","note":"简述具体实现和方案的对比"}]}。以下均为数据：\n';
+const VERIFY_REQUEST = [ALIGNMENT_RULES,
+  '仅对 requested 中的每个 ID 各返回一项。只输出 JSON {"findings":[{"id":"D1","status":"aligned|deviation|unverified","note":"简述实际实现如何满足约束或哪里不符"}]}。以下均为数据：',
+].join("\n")+"\n";
 
+type Unresolved = {id:string; status:"deviation"|"unverified"};
+// Keep only host-known IDs and explicit verdicts. A missing explanation is
+// not permission to turn a negative finding into a pass during formatting.
+function preserveVerdict(id:string, statuses:Set<string>): Unresolved[] {
+  if (statuses.has("deviation")) return [{id,status:"deviation"}];
+  return statuses.has("unverified") ? [{id,status:"unverified"}] : [];
+}
+export type ReviewRepair = {key:string; accepted:Finding[]; unresolved:Unresolved[]};
 export class ReviewFormatError extends Error {
-  constructor(public readonly issues: string[]) { super(issues.join("；")); }
+  constructor(public readonly issues: string[], readonly accepted: Finding[] = [], readonly unresolved:Unresolved[] = []) {
+    super(issues.join("；"));
+  }
 }
 function parseFindings(raw:string, requested:string[], sources:readonly { ref:string }[], extraProofs:readonly Proof[]): Finding[] {
   let answer;
@@ -418,11 +435,13 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
   const reads = extraProofs.filter(p => p.kind === "implementation").map(p => p.ref);
   const known = new Set([...sources.map(p => p.ref), ...reads]);
   const issues:string[]=[];
-  if (answer.findings.some((f:any)=>!requested.includes(norm(f?.id)))) issues.push("返回了不属于本次方案的验收项");
-  const parsed:Finding[]=[];
+  const foreign = answer.findings.some((f:any)=>!requested.includes(norm(f?.id)));
+  if (foreign) issues.push("返回了不属于本次方案的验收项");
+  const parsed:Finding[]=[], unresolved:Unresolved[]=[];
   for (const id of requested) {
     const label=id+"（实现约束）";
     const matches=answer.findings.filter((x:any)=>norm(x?.id)===id);
+    unresolved.push(...preserveVerdict(id,new Set<string>(matches.map((f:any)=>norm(f.status)))));
     if (matches.length!==1) { issues.push(label+(matches.length?"重复出现":"没有返回结论")); continue; }
     const f=matches[0], status=norm(f.status);
     if (!["aligned","deviation","unverified"].includes(status)) {issues.push(label+"没有有效的对齐判断");continue;}
@@ -438,12 +457,12 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
     parsed.push({id,status:status as Finding["status"],...findingText(explanation),refs:[...refs],
       ...(status==="unverified" && { explicitUnverified:true as const })});
   }
-  if (issues.length) throw new ReviewFormatError(issues);
+  if (issues.length) throw new ReviewFormatError(issues, foreign ? [] : parsed, unresolved);
   return parsed;
 }
 
 export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|undefined,ask:(q:string,repair?:boolean)=>Promise<VerifierAnswer>,
-  reserveCorrection?:(key:string)=>Promise<boolean>) {
+  reserveCorrection?:(key:string, repair:ReviewRepair)=>Promise<boolean>, pending?:ReviewRepair) {
   const design = implementationDesign(d);
   const planKey = hash(["implementation-alignment-v1", design]), key = hash([planKey, e.revision]);
   if (prior?.key === key) return {review:prior, called:false};
@@ -453,39 +472,47 @@ export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|
       prior.findings.length === design.criteria.length &&
       prior.findings.every((f,i) => f.id === design.criteria[i].id && f.status === "aligned"))
     return {review:prior, called:false};
-  if (design.format === "text") {
-    const context = implementationContext(e);
-    const packet = REVIEW_PLAN + JSON.stringify({plan:design.approach, revision:design.revision, ...context});
-    const read = async (hint = "") => {
-      const result = await ask(hint + packet, !!hint);
-      const text = typeof result === "string" ? result : result.text;
-      // A shared conversation may still follow the old findings protocol.
-      if (/^\s*(?:\{|\x60\x60\x60json)/i.test(text))
-        return parseFindings(text, ["D1"], context.sources, typeof result === "string" ? [] : result.extraProofs || [])[0];
-      return textFinding(text, "D1");
-    };
-    let finding: Finding;
-    try { finding = await read(); }
-    catch (err) {
-      if (!(err instanceof ReviewFormatError) || !reserveCorrection || !await reserveCorrection(key)) throw err;
-      finding = await read("上次结论不明确。只澄清最终结论，保留已有判断，无需重复探查。\n");
-    }
-    return {review:{key,planKey,implementation:e.revision,implementationKey:e.implementationKey,findings:[finding]},called:true};
-  }
+  const prose = design.format === "text";
   const requested = design.criteria.map(c => c.id);
   const context = implementationContext(e);
-  const packet = VERIFY_REQUEST + JSON.stringify({design, requested, ...context});
   const extra: Proof[] = [];
-  const submit = async (hint = "") => {
-    const answer = await ask(hint + packet, !!hint);
+  const submit = async (ids: string[], hint = "", correction = false) => {
+    const packet = prose
+      ? REVIEW_PLAN + JSON.stringify({plan:design.approach, revision:design.revision, ...context})
+      : VERIFY_REQUEST + JSON.stringify({design, requested:ids, ...context});
+    const answer = await ask(hint + packet, correction);
     if (typeof answer !== "string" && answer.extraProofs) extra.push(...answer.extraProofs);
-    return parseFindings(typeof answer === "string" ? answer : answer.text, requested, context.sources, extra);
+    const text = typeof answer === "string" ? answer : answer.text;
+    // A shared adviser thread may still answer a prose request in legacy JSON.
+    if (prose && !/^\s*(?:\{|\x60\x60\x60json)/i.test(text)) return [textFinding(text,"D1")];
+    return parseFindings(text, ids, context.sources, extra);
+  };
+  const complete = async (repair: ReviewRepair, automatic: boolean) => {
+    const byId = new Map(repair.accepted.map(f=>[f.id,f]));
+    const missing = requested.filter(id=>!byId.has(id));
+    const locks = repair.unresolved.filter(f=>!byId.has(f.id));
+    const verdicts = locks.map(f=>(prose?"":f.id+" ")+(f.status==="deviation"?"未通过":"无法验证")).join("、");
+    const hint = (prose ? "只澄清总结论与依据，无需重复探查。" : "仅补正 "+missing.join("、")+"，不要重复其余判断。") +
+      (verdicts ? "保留已指出的"+verdicts+"，补全原因，不可仅靠格式修正改判通过。" : "") + "\n";
+    const fixed = await submit(missing,hint,automatic);
+    for (const f of fixed) {
+      const lock = locks.find(l=>l.id===f.id);
+      if (lock && (f.status==="aligned" || (lock.status==="deviation" && f.status!=="deviation")))
+        throw new ReviewFormatError(["同一版实现的补充说明与原判断冲突，需核对实际改动后复验"]);
+      byId.set(f.id,f);
+    }
+    return requested.map(id=>byId.get(id)!);
   };
   let findings: Finding[];
-  try { findings = await submit(); }
+  // A paused review may be resumed in another process. Preserve accepted
+  // findings only for this exact plan and implementation evidence snapshot.
+  if (pending?.key === key) findings = await complete(pending,false);
+  else try { findings = await submit(requested); }
   catch (err) {
-    if (!(err instanceof ReviewFormatError) || !reserveCorrection || !await reserveCorrection(key)) throw err;
-    findings = await submit("上次回复无法采用：" + err.message + "。请只修正回复，逐项使用原包的 ID、状态和说明。\n");
+    if (!(err instanceof ReviewFormatError) || !reserveCorrection) throw err;
+    const repair = {key,accepted:err.accepted,unresolved:err.unresolved};
+    if (!await reserveCorrection(key,repair)) throw err;
+    findings = await complete(repair,true);
   }
   return {review:{key, planKey, implementation:e.revision, implementationKey:e.implementationKey, findings}, called:true};
 }

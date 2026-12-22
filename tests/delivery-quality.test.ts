@@ -156,12 +156,17 @@ test("nonstandard formatting cannot promote a receipt, a table, or a quoted inst
 test("a refused, invalid or timed-out review exposes only a pending draft, never an answer", async () => {
   for (const mode of ["refused", "failure", "timeout"] as const) {
     const { detail, message, body } = await runComparison(mode);
-    assert.equal(detail.status, "waiting");
+    const expected = mode === "refused" ? "review_paused" : "waiting";
+    assert.equal(detail.status, expected);
+    if (mode === "refused") {
+      assert(message.progress && !message.delivery);
+      assert.doesNotMatch(message.text!, /需要你处理|继续补证/);
+    }
     assert(!detail.result && !detail.summary && !detail.deliverable);
     assert.equal(detail.partialReport.text, body);
     assert.equal(message.deliveryQuality, undefined);
     assert.equal(message.conclusion, undefined);
-    assert.equal(message.tasks?.[0]?.status, "waiting");
+    assert.equal(message.tasks?.[0]?.status, expected);
     assert.match(message.text!, /尚未交付/);
     assert(!message.text!.includes(lead));
     assert.equal(deliveryView(detail).lead, "");

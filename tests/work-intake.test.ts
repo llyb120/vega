@@ -380,6 +380,32 @@ test("an event for an in-flight item is attached and absorbed after the step", a
   }
 });
 
+test("an internal review pause ignores repeated signals and resumes on new evidence without granting approval", async () => {
+  const box = await harness();
+  try {
+    const created = await box.employee.execute("", { action:"add", kind:"todo", text:"检查构建", key:"ci:commit-abc" });
+    const id = created.value.id;
+    await box.employee.update(s => Object.assign(s.tasks[0], {
+      status:"review_paused", seenEvidence:["job 9"], waiting:"待核查",
+      reviewHold:{session:"fixture", revision:0, refs:[5], repair:true},
+    }));
+    const signal = (id: string, evidence: string): WorkEvent => ({
+      id, at:Date.now(), kind:"ci", item:{kind:"ci", id:"commit-abc"}, text:"CI 结果", evidence,
+    });
+    for (const event of [signal("empty",""), signal("same"," job 9 ")])
+      assert.equal((await box.employee.intake(event)).action, "leave");
+    const held = (await box.employee.state()).tasks[0];
+    assert(held.status === "review_paused" && held.reviewHold);
+    const fresh = await box.employee.intake(signal("new","job 10"));
+    assert.equal(fresh.action, "resume");
+    assert.equal(fresh.taskId, id);
+    const next = (await box.employee.state()).tasks[0];
+    assert.equal(next.status, "queued");
+    assert.match(next.answer || "", /job 10/);
+    assert(!next.reviewHold && !next.approvedPartial && !next.deliverable);
+  } finally { await box.finish(); }
+});
+
 test("a completed task stays done and spawns a follow-up chain task when new evidence arrives", async () => {
   const box = await harness();
   try {

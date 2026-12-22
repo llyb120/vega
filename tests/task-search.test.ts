@@ -177,3 +177,12 @@ test("GroupWork and WorkPanel share a unified wide width without detail-switch f
     assert(!src.includes("transform: translateY(-1px)"), `${file} should not float cards on hover`);
   }
 });
+
+test("an internal review pause is searchable without requiring attention", () => {
+  const entries = [{ memberId: "emp", memberName: "alpha", task: {
+    id: "review", createdAt: 10, status: "review_paused", waiting: "缺少页面快照", text: "核对显示",
+  } }];
+  assert.equal(searchTasks(entries, "页面快照", {status:"waiting"}).length, 1);
+  for (const status of ["attention", "active", "ended"] as const)
+    assert.equal(searchTasks(entries, "", {status}).length, 0);
+});
