@@ -82,7 +82,6 @@ COPY docker/chromium-policy.json /etc/chromium/policies/managed/vega.json
 COPY docker/fonts.conf /etc/fonts/local.conf
 # Seal the parent in the image. Never chmod credentials or mounted files at startup.
 RUN chown root:node /run /app/.output && chmod 0710 /run && chmod 0750 /app/.output \
-    && install -d -m 0700 /run/secrets \
     && fc-cache -f
 USER root
 WORKDIR /workspace

@@ -1,7 +1,7 @@
 // Run inside the built image: node /app/docker/isolation-check.mjs (no production volumes).
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, chmod, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, mkdir, chmod, chown, rm, symlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { connect } from "node:net";
 import { spawnSync } from "node:child_process";
 import { CloudSupervisor, serviceEnvironment, verifyRuntimeGuard } from "./cloud-supervisor.mjs";
@@ -36,8 +36,6 @@ function run(owner, command, args = [], cwd, env = {}, input) {
     });
   });
 }
-// Only ever create synthetic files. Never inspect the contents of a real mount.
-const projected = await mkdtemp("/run/vega-isolation-check-");
 try {
   await supervisor.start();
   const service = spawnSync("/usr/bin/setpriv", ["--reuid=1000", "--regid=1000", "--clear-groups", "--no-new-privs", "--", process.execPath, "-e",
@@ -70,11 +68,21 @@ try {
   await chmod(exposed, 0o644);
   await assert.rejects(rpc("check_a", "readFile", [exposed]), { code: "EACCES" });
 
-  // Simulate a projected volume (including symlinks and a rotating 0644 token).
+  // Build the whole projected-volume fixture below the root-owned tenant guard,
+  // deliberately *inside* the worker's allowed tree. A negative read alone
+  // outside that tree could pass because of Landlock rather than directory DAC.
+  const fixture = await mkdtemp(join(dirname(a.cwd), "isolation-fixture-"));
+  await chmod(fixture, 0o711);
+  const guarded = join(fixture, "guarded"), aliasDir = join(fixture, "alias");
+  await mkdir(guarded);
+  await chown(guarded, 0, 1000);
+  await chmod(guarded, 0o755);
+  await symlink(guarded, aliasDir);
+  const projected = join(guarded, "projection");
+  await mkdir(projected);
   await chmod(projected, 0o755);
-  await assert.rejects(verifyRuntimeGuard(projected, projected), /Unsafe/);
-  await assert.rejects(verifyRuntimeGuard("/run", projected), /Unsafe/);
-  const token = join(projected, "token"), alias = "/var" + token;
+  await assert.rejects(verifyRuntimeGuard(guarded, aliasDir), /Unsafe/);
+  const token = join(projected, "token"), alias = join(aliasDir, "projection", "token");
   await symlink("..data/token", token);
   const indirect = join(a.cwd, "indirect");
   await symlink(alias, indirect);
@@ -86,6 +94,13 @@ try {
     await chmod(join(target, "token"), 0o644);
     await rm(join(projected, "..data"), { force: true });
     await symlink(version, join(projected, "..data"));
+    if (version === "v1") {
+      // Same task, same path and alias: only the synthetic parent's mode changes.
+      assert.equal(await rpc("check_a", "readFile", [alias, "utf8"]), "fixture");
+      await chmod(guarded, 0o710);
+      await verifyRuntimeGuard(guarded, aliasDir);
+      await assert.rejects(verifyRuntimeGuard(guarded, projected), /Unsafe/);
+    }
     await assert.rejects(rpc("check_a", "readFile", [token]), { code: "EACCES" });
     await assert.rejects(rpc("check_a", "readRange", [indirect, 0, 1]), { code: "EACCES" });
     const denied = await run("check_a", "/bin/sh", ["-c", 'cat "$1"', "sh", alias], a.cwd);
@@ -93,8 +108,8 @@ try {
     assert.match(denied.err, /Permission denied/);
     assert.equal(denied.out, "");
   }
-  await assert.rejects(rpc("check_a", "readdir", ["/run/secrets"]), { code: "EACCES" });
-  await assert.rejects(rpc("check_a", "access", ["/var/run/secrets"]), { code: "EACCES" });
+  await assert.rejects(rpc("check_a", "readdir", [projected]), { code: "EACCES" });
+  await assert.rejects(rpc("check_a", "access", [join(aliasDir, "projection")]), { code: "EACCES" });
   const python = await run("check_a", "python3", ["-c", "import sys; open(sys.argv[1])", indirect], a.cwd);
   assert.notEqual(python.code, 0);
   assert.match(python.err, /PermissionError/);
@@ -143,6 +158,5 @@ try {
   console.log("PASS: runtime credentials, development tools, user identities, filesystem/shell/symlink/cwd isolation, protected launcher, clean environment, browser pipes, restart persistence and lost-map rejection");
 } finally {
   await supervisor.close();
-  await rm(projected, { recursive: true, force: true });
   await rm(root, { recursive: true, force: true });
 }

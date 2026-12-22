@@ -171,8 +171,6 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
   assert.match(docker, /COPY --from=build \/app\/\.output \/app\/\.output/);
   assert.match(docker, /USER root/);
   assert(docker.includes("COPY --from=sandbox-build /vega-cloud-sandbox /usr/local/libexec/vega-cloud-sandbox"));
-  assert(docker.includes("chown root:node /run /app/.output") && docker.includes("chmod 0710 /run"));
-  assert(docker.includes("install -d -m 0700 /run/secrets"));
   assert.match(docker, /cloud-supervisor\.mjs/);
   assert.match(docker, /VEGA_CLOUD_ISOLATION=1/);
   const launcher = readFileSync("docker/cloud-supervisor.mjs", "utf8");
@@ -196,6 +194,16 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
   assert.deepEqual(policy.LocalNetworkAccessAllowedForUrls, ["*"]);
   assert.equal(policy.InsecurePrivateNetworkRequestsAllowed, true);
   assert.equal(policy.DownloadDirectory, undefined, "a machine-wide directory would override per-profile private paths");
+});
+
+test("both images seal the runtime parent without provisioning or probing protected descendants", () => {
+  for (const file of ["Dockerfile", "Dockerfile.mysql"]) {
+    const source = readFileSync(file, "utf8");
+    assert(source.includes("chown root:node /run /app/.output") && source.includes("chmod 0710 /run"), file);
+    assert.doesNotMatch(source, /(?:\/var)?\/run\/[^\s]+/u, file);
+  }
+  const check = readFileSync("docker/isolation-check.mjs", "utf8");
+  assert.doesNotMatch(check, /["'`](?:\/var)?\/run(?:\/|["'`])/u, "self-check must use synthetic paths");
 });
 
 test("Docker runtime provides target-platform Go and Python 3 on the isolated task PATH", () => {
