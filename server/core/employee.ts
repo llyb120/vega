@@ -14,7 +14,7 @@ import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
 import { addUnderstanding, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type DeliveryReview, type Exclusion, type ScopeResolution } from "./delivery-review";
-import { codingAdviserScope, type CodingPreviewCandidate } from "./coding-adviser-gate";
+import { codingAdviserScope, continuationNote, resumeInterruptedVerification, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { TASK_BRIEF_KIND, coverageCycle, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
@@ -8475,14 +8475,21 @@ export class Employee {
                 const existingActive = this.activeChildOf(s, t.scheduleTemplateId);
                 assert(!existingActive || existingActive.id === t.id, "所属定时模板已有正在执行的子任务，请等待其结束后再恢复");
               }
+              const interrupted = await resumeInterruptedVerification(this.store, this.employeeId, t);
               this.clearRecovery(t);
               t.status = "queued";
               t.nextCheckAt = 0;
               t.finishedAt = 0;
               delete t.waitStreak;
               delete t.waitYieldToNextCycle;
-              await recordDecision(t,
-                "同一任务续做，保留原计划与会话；核对已发生的操作，不重做。上次结果：\n" + (t.result || ""));
+              if (interrupted) {
+                t.answer = interrupted.answer;
+                t.answer = reviewAnswer(t);
+                delete t.reviewReminder;
+                addReviewReminder(t, "系统恢复指令：沿用已保存的实现方案 v" + interrupted.revision +
+                  "。上次中断发生在验证器，忽略后续失败的规划请求。不要重新规划或重复执行已完成的操作。直接重提 task_complete 或调用 consult(role=\"verifier\") 核对当前代码，仍须独立审计。");
+                delete t.result;
+              } else await recordDecision(t, continuationNote(t.result || ""));
               if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
               break;
             case "annotate":

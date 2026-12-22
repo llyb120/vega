@@ -1,10 +1,11 @@
-import { PLAN_REQUEST, designNotice, reconNotice, parseDesign, parsePlannerOutput, designEvidence, implementationContext, implementationDesign, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type PlannerReconNeeded, type Proof } from "./coding-design";
+import { PLAN_REQUEST, designNotice, reconNotice, PlannerFormatError, parsePlannerOutput, designEvidence, implementationContext, implementationDesign, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type PlannerReconNeeded, type Proof } from "./coding-design";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { FRAME_REFERENCE_RULE, framePinnedCommits, isFollowFrame } from "./frame-evidence";
 import { alignmentProfile, currentUnderstanding, supportsAlignment } from "./requirement-alignment";
 import type { Task } from "./employee";
+import { filterRetiredRows, retiredContext } from "./retired-task-history";
 import { CODING_ADVISER_GATE_KIND, type Call, type Message, type Session, type Store } from "./store";
 import { MissingAdviserConfiguration, type AdvisorResult, type AdvisorRole } from "./task-advisors";
 import type { Outcome } from "./tools";
@@ -28,7 +29,7 @@ export type CodingPreviewCandidate = {
   receipts: Pick<DesignEvidence["proofs"][number], "ref" | "kind" | "detail">[];
 };
 type Kind = "coding" | "general";
-type GateState = { framePlan?: true; kind?: Kind; plan?: string; legacyPlan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; verify?: { key: string; ready: boolean; note: string } };
+type GateState = { retryVerification?: string; framePlan?: true; kind?: Kind; plan?: string; legacyPlan?: string; design?: Design; designReview?: DesignReview; correctedReviewKey?: string; verify?: { key: string; ready: boolean; note: string } };
 type AskResult = string | AdvisorResult;
 type Ask = (role: AdvisorRole, question: string, signal: AbortSignal, correction?: boolean, summary?: string) => Promise<AskResult>;
 const normalizeAsk = (res: AskResult): AdvisorResult => typeof res === "string" ? { text: res } : res;
@@ -47,6 +48,54 @@ export async function savedCodingDesign(store: Store, root: Session, task: Task)
   const design = await currentCodingDesign(store, root, task);
   return design && designNotice(design);
 }
+export function continuationNote(result: string) {
+  return "同一任务续做，保留原计划与会话；核对已发生的操作，不重做。上次结果：\n" + result;
+}
+
+// Older retries appended the host error to the task's supplements. Recover
+// only consecutive failed adviser calls in this exact frame. A text match
+// alone must never change the user's instructions or pick a design.
+export async function resumeInterruptedVerification(store: Store, employee: string, task: Task) {
+  if (task.status !== "failed" || !task.workSession || task.supplementPending || task.side === "computer") return;
+  const root = (await store.sessionsByIds([task.workSession])).get(task.workSession);
+  if (!root || !hasCodingDesign(root) || root.taskId !== task.id || root.employeeId !== employee || root.phaseParent) return;
+  const state = await store.object<GateState>(CODING_ADVISER_GATE_KIND, root.id);
+  const scope = codingAdviserScope(task);
+  if (!state?.design || state.plan !== scope || state.kind !== "coding") return;
+  const boundary = Math.max(root.checkpointSeq || 0, task.cycleBoundarySeq || 0);
+  const tail = await store.messagePage(root.id, {limit: 48});
+  const rows = filterRetiredRows(tail.messages, await retiredContext(store, root.id))
+    .filter(m => (m.seq || 0) > boundary);
+  let answer = task.answer || "";
+  let found = false;
+  const failure = (i: number) => {
+    const last = rows[i], tool = rows[i - 1];
+    if (last?.role !== "assistant" || !last.adviserFailure || tool?.role !== "tool" ||
+        !tool.codingGate || !tool.error || tool.codingAdvice?.status !== "unavailable" ||
+        tool.codingAdvice.scope !== scope || tool.historicalRead || tool.privateResultRef || tool.skillReplayHash) return;
+    return tool.codingAdvice.role;
+  };
+  // A failed optional replan may follow the original verifier outage. Only
+  // traverse a host-generated resume with the exact previous input + notice.
+  for (let end = rows.length - 1; end > 0;) {
+    const role = failure(end);
+    if (!role) break;
+    const start = rows.findLastIndex((m, i) => i < end && m.role === "user" && !!m.taskInput);
+    if (start >= 0 && rows[start].taskInput?.answer !== answer) break;
+    if (role === "verifier") found = true;
+    if (start < 2 || !failure(start - 1) ||
+        rows.slice(start + 1, end - 1).some(m => m.role !== "assistant")) break;
+    const prior = rows.slice(0, start).findLast(m => m.role === "user" && m.taskInput)?.taskInput?.answer;
+    if (prior === undefined || answer !== (prior ? prior + "\n" : "") + continuationNote(rows[start - 1].text || "")) break;
+    answer = prior;
+    end = start - 1;
+  }
+  if (!found) return;
+  state.retryVerification = scope;
+  await store.save(CODING_ADVISER_GATE_KIND, root.id, state);
+  return {answer, revision:state.design.revision};
+}
+
 function closeout(c: Call) {
   return c.name === "task_complete";
 }
@@ -412,7 +461,9 @@ export class CodingAdviserGate {
         : (typeof (e as any)?.status === "number" ? (e as any).status : 0);
       const kind = providerErr ? providerErr.kind : (e as any)?.kind;
       let why: string;
-      if (e instanceof ReviewFormatError && design) {
+      if (e instanceof PlannerFormatError) {
+        why = "规划器回复无法采用，" + e.message + "。未替换已有方案。";
+      } else if (e instanceof ReviewFormatError && design) {
         why = "验证器没有提交可核对的判断。方案 v" + design.revision + "：" + e.message + "。已停止自动纠正。";
       } else if (status === 429 || status === 408 || status >= 500 && status < 600)
         why = "顾问服务返回 HTTP " + status + "，本次未取得可用结论。";
@@ -446,7 +497,7 @@ export class CodingAdviserGate {
       codingAdviserScope(t) === scope;
   }
   private async runPlanner(task: Task, s: GateState, scope: string, signal: AbortSignal, question?: string): Promise<{ note: string; design?: Design; recon?: PlannerReconNeeded; meta: AdvisorResult } | Outcome> {
-    let note: string;
+    let note = "";
     let design: Design | undefined;
     let recon: PlannerReconNeeded | undefined;
     let meta: AdvisorResult = { text: "" };
@@ -461,28 +512,24 @@ export class CodingAdviserGate {
         const planOnlyCurrent = (d: Design) => ({ ...d, criteria: d.criteria
           .filter(c => c.basis !== "artifact" || c.commit && pins.has(c.commit))
           .map((c, i) => ({ ...c, id: "D" + (i + 1) })) });
-        meta = normalizeAsk(await this.ask("planner", prompt, signal, false, summary));
-        const parsed = parsePlannerOutput(this.redact.text(meta.text), revision);
-        if (parsed.kind === "needs_recon") {
-          recon = parsed.recon;
-          note = reconNotice(recon);
-        } else {
-          design = planOnlyCurrent(parsed.design);
-          if (!design.criteria.length) {
-            if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "规划期间任务已变更。");
-            meta = normalizeAsk(await this.ask("planner", prompt +
-              "\n上个方案仅含本帧未指定的历史对象，不能作为验收项。请只为本帧实际要求提出实现或核验依据。", signal, true, summary));
-            const reparsed = parsePlannerOutput(this.redact.text(meta.text), revision);
-            if (reparsed.kind === "needs_recon") {
-              recon = reparsed.recon;
+        let request = prompt;
+        for (const correction of [false, true]) {
+          if (correction && !await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "规划期间任务已变更。");
+          meta = normalizeAsk(await this.ask("planner", request, signal, correction, summary));
+          try {
+            const parsed = parsePlannerOutput(this.redact.text(meta.text), revision);
+            if (parsed.kind === "needs_recon") {
+              recon = parsed.recon;
               note = reconNotice(recon);
             } else {
-              design = planOnlyCurrent(reparsed.design);
-              if (!design.criteria.length) throw Error("未取得属于当前任务帧的方案");
+              design = planOnlyCurrent(parsed.design);
+              if (!design.criteria.length) throw new PlannerFormatError("上个方案仅含本帧未指定的历史对象，不能作为验收项");
               note = designNotice(design);
             }
-          } else {
-            note = designNotice(design);
+            break;
+          } catch (error) {
+            if (correction || !(error instanceof PlannerFormatError)) throw error;
+            request = prompt + "\n上次回复无法采用，" + error.message + "。仅修正方案格式和本帧验收项，不重复探查，不改变用户要求。";
           }
         }
       } else {
@@ -496,7 +543,7 @@ export class CodingAdviserGate {
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "任务已变更，未执行，请依据最新范围继续。");
     if (recon) return { note, recon, meta };
     s.legacyPlan = design ? undefined : note;
-    s.plan = scope; s.framePlan = true; delete s.verify; delete s.designReview; s.design = design;
+    s.plan = scope; s.framePlan = true; delete s.verify; delete s.designReview; delete s.retryVerification; s.design = design;
     await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
     return { note, design, meta };
   }
@@ -528,6 +575,7 @@ export class CodingAdviserGate {
           return extraProofs?.length ? { text: res.text, extraProofs } : res.text;
         }, async key => {
           if (s.correctedReviewKey === key || !await this.isLive(task, scope, signal)) return false;
+          if (hasCodingDesign(this.root)) s.retryVerification = scope;
           s.correctedReviewKey = key; // persisted BEFORE the request: restart cannot grant an extra automatic correction
           await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
           return await this.isLive(task, scope, signal);
@@ -537,7 +585,8 @@ export class CodingAdviserGate {
       return this.makeFailure("verifier", e, scope, signal, s.design);
     }
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "验证期间任务已变更，不能交付旧结论。");
-    if (s.designReview?.key !== review.key) {
+    if (s.retryVerification || s.designReview?.key !== review.key) {
+      delete s.retryVerification;
       s.designReview = review;
       await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
     }
@@ -558,6 +607,16 @@ export class CodingAdviserGate {
       await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
     }
     if (role === "planner") {
+      // A verifier protocol error is not a reason to fit a new plan to the
+      // implementation. Release this guard after a real verdict or scope change.
+      if (hasCodingDesign(this.root) && s.retryVerification === scope && s.plan === scope && s.design) {
+        const plan = designNotice(s.design);
+        return {
+          codingGate: true,
+          value: {ok: true, role, reused: true, designRevision: s.design.revision, plan},
+          text: "已保留原方案，未调用规划器。忽略上次失败的修订请求。先调用 consult(role=\"verifier\") 核对当前实现，或直接重提 task_complete 触发验证与审计。\n" + plan,
+        };
+      }
       const planned = await this.runPlanner(task, s, scope, signal, question);
       if ("value" in planned) return planned;
       const { note, design, recon, meta } = planned;
