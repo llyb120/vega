@@ -20,6 +20,9 @@ for file in "$root/workspace/link" "$root/external/value"; do
   if run /bin/cat "$file" > "$root/out" 2> "$root/err"; then echo "External read unexpectedly succeeded"; exit 1; fi
   test ! -s "$root/out"; grep -q 'Permission denied' "$root/err"
 done
+run --chdir 0 . /bin/sh -ec 'test "$PWD" = "$1"' sh "$root/workspace"
+ln -s "$root/external" "$root/workspace/external-dir"
+if run --chdir 0 external-dir /bin/true; then echo 'unexpected external cwd'; exit 1; fi
 run /bin/sh -ec 'git -C "$1" init -q; test -d "$1/.git"' sh "$root/workspace"
 # Metadata needs its own descriptor-based containment: normal Landlock alone
 # would allow stat/access on a world-readable external link target.

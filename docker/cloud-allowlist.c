@@ -88,12 +88,24 @@ int main(int argc, char **argv) {
     if (syscall(SYS_landlock_restrict_self, rules, 0)) failed("enforce filesystem policy");
     close(rules);
     if (check) return 0; // Actual installation, not merely an ABI version read.
+    int command_index = 4;
+    if (!strcmp(argv[4], "--chdir")) {
+        if (argc < 8 || strlen(argv[5]) != 1 || argv[5][0] < '0' || argv[5][0] > '2' || argv[6][0] == '/') return 126;
+        struct open_how dir = {.flags=O_PATH | O_DIRECTORY | O_CLOEXEC, .resolve=RESOLVE_NO_SYMLINKS};
+        int anchor = syscall(SYS_openat2, AT_FDCWD, argv[1+argv[5][0]-'0'], &dir, sizeof(dir));
+        if (anchor < 0) return 126;
+        dir.resolve |= RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+        int cwd = syscall(SYS_openat2, anchor, argv[6], &dir, sizeof(dir)); close(anchor);
+        if (cwd < 0 || fchdir(cwd) < 0) { fputs("Cloud working directory outside allowed scope or unavailable\n", stderr); return 126; }
+        close(cwd);
+        command_index = 7; // child inherits the pinned directory, never chdir by untrusted pathname
+    }
     if (notify) {
         const unsigned char ok = 1;
         if (write(5, &ok, 1) != 1) failed("notify policy installed");
         close(5); // Never exposed to the user program.
     }
     if (!strcmp(argv[4], "--metadata")) return metadata(argc, argv);
-    execv(argv[4], &argv[4]);
+    execv(argv[command_index], &argv[command_index]);
     failed("start confined worker");
 }

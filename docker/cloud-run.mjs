@@ -7,7 +7,8 @@ delete process.env.VEGA_CLOUD_LAUNCH;
 if (!request || process.platform !== "linux" || process.getuid() < 10001 || process.geteuid() !== process.getuid()) throw Error("User execution identity missing");
 process.umask(0o077);
 const child = spawn(request.command, request.args, {
-  cwd: request.cwd, env: { ...process.env, ...request.env }, stdio: [0, 1, 2, 3, 4],
+  // Inherit the broker-pinned cwd; looking it up again would reintroduce a race.
+  env: { ...process.env, ...request.env }, stdio: [0, 1, 2, 3, 4],
 });
 child.on("error", (error) => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
 child.on("exit", (code) => { process.exitCode = code ?? 1; });

@@ -10,7 +10,7 @@ import { cloudRequest, frames, send } from "../shared/cloud-wire.mjs";
 
 assert.equal(process.platform, "linux", "This check requires Linux kernel permissions");
 assert.equal(process.getuid(), 0, "Run this check through the image's trusted root entrypoint");
-const root = await mkdtemp(join(tmpdir(), "vega-isolation-check-"));
+const root = await mkdtemp(join(tmpdir(), "vci-"));
 await chmod(root, 0o711);
 const data = join(root, "data"), workspace = join(root, "workspace"), socketPath = join(root, "ipc", "cloud.sock");
 await mkdir(data); await mkdir(workspace);

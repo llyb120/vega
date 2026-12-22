@@ -74,7 +74,7 @@ docker inspect --format '{{.State.Health.Status}}' vega
 
 继续使用原来的两个命名卷即可；卷必须真实支持 POSIX UID/GID 和权限，设置后校验不符会拒绝启动。不要将多个服务共用的项目目录直接作为整个 `/workspace` bind mount：Vega 仍需要管理其独占卷根的权限。迁移既有项目应按用户 UID 放入其私有 workspace，保留身份数据库与工作区卷成对备份；不要挂整个 home、SSH目录、系统根目录或其他用户卷。
 
-**云端任务文件白名单（Linux Landlock ABI 3+）。** 入口先清除附加组和 capabilities、降权、设置 no_new_privs，再安装内核规则，之后才加载任务代码和自定义环境。每个用户只有其 workspace、home 和私有 tmp 可读写。系统侧只授予镜像内列举的二进制/库、字体、CA、DNS 配置、扩展等运行资源；不共享整个临时目录。stdio MCP、Git、文件工具和 Chromium 子进程同样受限。IPC 在 Vega 自有的 `/opt/vega-ipc/cloud.sock`，不依赖系统运行时目录。**镜像构建、启动和自检不探测凭据挂载及其父目录**；请保持允许的运行时目录及私有工作区只装它们本应包含的数据，不要在其下混挂外部凭据。
+**云端任务文件白名单（Linux Landlock ABI 3+）。** 入口先清除附加组和 capabilities、降权、设置 no_new_privs，再安装内核规则，之后才加载任务代码和自定义环境。每个用户只有其 workspace、home 和私有 tmp 可读写。系统侧只授予镜像内列举的二进制/库、字体、CA、DNS 配置、扩展等运行资源；不共享整个临时目录。stdio MCP、Git、文件工具和 Chromium 子进程同样受限。Chromium 通过 root 管理的短别名指向同一个私有 tmp，以免较长的账号 ID 超过 Unix socket 的路径上限；不增加任何共享目录权限。IPC 在 Vega 自有的 `/opt/vega-ipc/cloud.sock`，不依赖系统运行时目录。**镜像构建、启动和自检不探测凭据挂载及其父目录**；请保持允许的运行时目录及私有工作区只装它们本应包含的数据，不要在其下混挂外部凭据。
 
 启动时另在镜像内 Vega 自有的空目录实装策略并试跑 Node；已有账号按需恢复，一个用户无法初始化不影响网站进程启动。不支持该 ABI 或内核策略阻止安装时，不以共享身份或仅 UID 隔离执行云任务；网站进程可以继续运行，`/api/health` 的 `ready` 为 false，`?ready=1` 返回 503，容器健康检查相应不通过。私有浏览器同样不降级。用户安装的工具须使用自己的 HOME/TMPDIR；硬编码全局临时目录或依赖未授权的系统资源时会明确失败。真实 Chromium 还要求宿主允许其自身的沙箱；通过文件/管道测试不等于验证浏览器端到端能够启动。
 

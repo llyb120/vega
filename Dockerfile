@@ -66,6 +66,7 @@ RUN apt-get update \
     && python3 -m pip --version \
     && ffmpeg -version \
     && install -d -o root -g root -m 0555 /opt/vega-policy-check/workspace /opt/vega-policy-check/home /opt/vega-policy-check/tmp \
+    && install -d -o root -g root -m 0711 /opt/vega-tmp \
     && install -d -o root -g node -m 0710 /opt/vega-ipc \
     && mkdir -p /data/chromium /data/downloads /workspace \
     && chown -R node:node /data /workspace

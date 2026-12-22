@@ -133,6 +133,8 @@ test("dedicated container browser tasks start without claiming a physical deskto
     config: () => ({ scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] }, model: "p/vision" }),
     presence: async () => isolatedBrowserPresence("linux", "isolated")!,
   });
+  // This test drives exactly one tick; do not race it against a real scheduler wake.
+  employee.wake = () => {};
   employee.closed = true;
   try {
     await employee.execute("", {

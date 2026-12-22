@@ -1,6 +1,6 @@
 import { createServer } from "node:net";
 import { execFile, spawn } from "node:child_process";
-import { mkdir, chmod, chown, lstat, readdir, rm } from "node:fs/promises";
+import { mkdir, chmod, chown, lstat, readdir, readlink, symlink, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, isAbsolute, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,6 +116,7 @@ export function metadataArgs(identity, method, args) {
 export class CloudSupervisor {
   constructor(data = "/data", workspace = "/workspace", socket = DEFAULT_CLOUD_SOCKET, opts = {}) {
     this.data = data; this.workspace = workspace; this.socket = socket;
+    this.browserTmpRoot = socket === DEFAULT_CLOUD_SOCKET ? "/opt/vega-tmp" : join(dirname(dirname(socket)), "browser-tmp");
     this.exec = opts.exec || execCommand;
     this.policyReady = false;
     this.spawn = opts.spawn || spawn;
@@ -152,6 +153,7 @@ export class CloudSupervisor {
     }
     // Fixed, image-owned directory: service group may traverse, never replace the socket.
     await directory(dirname(this.socket), 0, 1000, 0o710);
+    await directory(this.browserTmpRoot, 0, 0, 0o711);
     await rm(this.socket, { force: true });
     // Rehydrate accounts lazily in ensure(). A saved tenant may be unavailable;
     // never prewarm an old worker (or make one tenant's failure abort the website).
@@ -192,6 +194,13 @@ export class CloudSupervisor {
       await directory(identity.home, uid, uid, 0o700);
       await directory(identity.cwd, uid, uid, 0o700);
       await directory(identity.tmp, uid, uid, 0o700);
+      // Chromium's internal addresses are limited by sockaddr_un. This
+      // root-controlled short name points to the already-granted private tmp;
+      // no shared temp or extra filesystem capability is granted.
+      const short = join(this.browserTmpRoot, String(uid));
+      try { await symlink(identity.tmp, short); } catch (e) {
+        if (e.code !== "EEXIST" || await readlink(short) !== identity.tmp) throw Error("Invalid private browser temp mapping");
+      }
       const reset = await this.exec("/usr/bin/setpriv", [...this.confined(identity, "/usr/bin/python3"), "-ISB",
         join(here, "cloud-files.py"), identity.cwd, identity.home, identity.tmp, "--clear-keys"],
         {timeout:10000, env:{ PATH:"/usr/bin:/bin" }});
@@ -265,13 +274,18 @@ export class CloudSupervisor {
         if (typeof command !== "string" || !command || command.includes("\0") || !Array.isArray(args) || args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) throw Error("Invalid cloud command");
         const env = tenantEnvironment(identity);
         if (!filesystem) {
+          if (request.command === "/usr/bin/chromium") env.TMPDIR = join(this.browserTmpRoot, String(identity.uid));
           tenantEnvironment(identity, request.env); // Validate, but never give user variables to the privileged setpriv loader.
-          env.VEGA_CLOUD_LAUNCH = JSON.stringify({ command, args, cwd: request.cwd || identity.cwd, env: request.env || {} });
+          env.VEGA_CLOUD_LAUNCH = JSON.stringify({ command, args, env: request.env || {} });
         }
         const meta = filesystem && metadataArgs(identity, request.method, request.args);
+        const cwd = request.cwd || identity.cwd, roots = [identity.cwd, identity.home, identity.tmp];
+        const cwdIndex = !filesystem ? roots.findIndex(p => under(p,cwd)) : -1;
+        if (!filesystem && cwdIndex === -1) throw accessDenied();
         const launch = meta ? [...this.confined(identity, "--metadata", true), ...meta] :
           filesystem ? [...this.confined(identity, "/usr/bin/python3", true), "-ISB", join(here, "cloud-files.py"), identity.cwd, identity.home, identity.tmp] :
-          [...this.confined(identity, process.execPath, true), join(here, "cloud-run.mjs")];
+          [...this.confined(identity, "--chdir", true), String(cwdIndex), relative(roots[cwdIndex],cwd) || ".",
+            process.execPath, join(here, "cloud-run.mjs")];
         child = this.spawn("/usr/bin/setpriv", launch, {
           cwd: "/", env, detached: true,
           stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe"],
@@ -293,7 +307,8 @@ export class CloudSupervisor {
           if (!installed && (code === 125 || code === 77)) this.policyReady = false;
           void kill().finally(() => {
             if (!socket.destroyed && socket.writable) {
-              send(socket, installed ? { exit: code ?? 1 } : { error: unavailable });
+              send(socket, installed ? { exit: code ?? 1 } : code === 126 ?
+                { error: "Cloud working directory outside allowed scope or unavailable", code: "EACCES" } : { error: unavailable });
               socket.end();
             }
           });
