@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
 import {
+  attachmentMime,
   buildAnimatedOverview,
   extractAnimatedFrame,
   formatMediaTime,
@@ -171,6 +172,17 @@ async function makeFixture(modelOptions: Record<string, any> = {}, db = ":memory
     },
   };
 }
+
+test("TypeScript source stays text even with an OS video MIME, but transport packets remain video", () => {
+  const source = Buffer.from("G".padEnd(188, " ").repeat(3));
+  assert.equal(isVideoExtension(".ts"), false);
+  assert.equal(sniffVideoBytes(source), undefined);
+  assert.equal(attachmentMime("types.d.TS", "video/mp2t", source), "text/plain");
+  const transport = Buffer.alloc(188 * 3, 0xff);
+  for (const offset of [0, 188, 376]) transport.set([0x47, 0x40, 0, 0x10], offset);
+  assert.equal(sniffVideoBytes(transport), "video/mp2t");
+  assert.equal(attachmentMime("clip.ts", "application/octet-stream", transport), "video/mp2t");
+});
 
 test("media helpers: GIF inspection, sampling, contact sheet, frame extraction, and video sniffing", async () => {
   assert.deepEqual(sampleFrameIndices(5, 9), [1, 2, 3, 4, 5]);
@@ -663,6 +675,8 @@ test("frontend attachments helpers and components support pre-uploaded videos, i
   const { attachmentPayload, isVideo, videoUrl } = await import("../web/src/attachments.js");
   assert.equal(isVideo({ name: "demo.mp4", mime: "video/mp4" }), true);
   assert.equal(isVideo({ name: "clip.mov", mime: "application/octet-stream" }), true);
+  assert.equal(isVideo({ name: "client.ts", mime: "text/plain" }), false);
+  assert.equal(isVideo({ name: "clip.ts", mime: "video/mp2t" }), true);
   assert.equal(isVideo({ name: "doc.pdf", mime: "application/pdf" }), false);
   assert.equal(videoUrl({ blobId: "blob-123" }), "/api/blobs/blob-123?inline=1");
 
@@ -676,7 +690,7 @@ test("frontend attachments helpers and components support pre-uploaded videos, i
   ]);
 
   const card = await readFile("web/src/FileCard.vue", "utf8");
-  assert.match(card, /<video[^>]+:src="videoUrl\(file\)"/);
+  assert.match(card, /<video[^>]+:src="videoUrl\(file, debug\)"/);
   const settings = await readFile("web/src/ProviderSettings.vue", "utf8");
   assert.match(settings, /支持视频/);
   assert.match(settings, /supportsVideo/);
@@ -763,6 +777,26 @@ test(
       assert.equal(uploaded.name, "录制 demo.mp4");
       assert.equal(uploaded.mime, "video/mp4");
       assert.equal(uploaded.size, mp4.length);
+
+      // Browsers may label TypeScript video/mp2t. Both upload and inline retrieval must inspect bytes.
+      const transport = Buffer.alloc(188 * 3, 0xff);
+      for (const offset of [0, 188, 376]) transport.set([0x47, 0x40, 0, 0x10], offset);
+      for (const [name, data, expected] of [
+        ["main.ts", Buffer.from("export const route = 1"), "text/plain"],
+        ["stream.ts", transport, "video/mp2t"],
+      ] as const) {
+        const upload = await fetch(`${base}/uploads`, {
+          method: "POST", headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "X-File-Name": name, "X-File-Mime": "video/mp2t" },
+          body: new Uint8Array(data),
+        });
+        assert.equal(upload.status, 200);
+        const result = await upload.json();
+        assert.equal(result.mime, expected);
+        const inline = await fetch(new URL(result.url + "?inline=1", base), { headers: { Cookie: cookie, Range: "bytes=0-15" } });
+        assert.equal(inline.status, name === "stream.ts" ? 206 : 200);
+        assert.equal(inline.headers.get("content-type"), name === "stream.ts" ? "video/mp2t" : "application/octet-stream");
+        await inline.arrayBuffer();
+      }
 
       // Binary uploads now return an archive URL. Test both archive and legacy blob readers.
       const seed = await Store.open(db);

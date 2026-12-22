@@ -1,4 +1,5 @@
 import { getCurrentScope, onScopeDispose, ref } from "vue";
+import { isTransportStream, VIDEO_PREFIX_BYTES } from "../../shared/transport-stream.js";
 import { archiveURL } from "./markdown.js";
 
 // Composer attachments: at most 16 per message; inline JSON attachments <= 25MiB each / 64MiB total,
@@ -7,7 +8,7 @@ export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"
 export const ATTACHMENTS_MAX = 16, ATTACHMENT_BYTES = 25 << 20, ATTACHMENTS_BYTES = 64 << 20;
 export const VIDEO_UPLOAD_MAX_BYTES = 256 << 20;
 const VIDEO_STREAM_THRESHOLD = 10 << 20;
-const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|mkv|avi|m4v|flv|ts|wmv|ogv|3gp)$/i;
+const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|mkv|avi|m4v|flv|wmv|ogv|3gp)$/i;
 
 let uploadCsrfToken = "";
 export function setUploadCsrf(token) {
@@ -160,8 +161,14 @@ export async function readAttachments(picked, current = [], options = {}) {
   if (signal?.aborted) throw makeAbortError();
 
   let inlineTotal = current.reduce((sum, item) => sum + ((item.url || item.blobId) && item.data === undefined ? 0 : item.size || 0), 0);
-  const plan = incoming.map((file) => {
-    const video = isVideo(file);
+  const plan = await Promise.all(incoming.map(async (file) => {
+    let mime = file.type || "application/octet-stream";
+    if (/\.ts$/i.test(file.name) && file.slice) {
+      const head = new Uint8Array(await file.slice(0, VIDEO_PREFIX_BYTES).arrayBuffer());
+      if (isTransportStream(head)) mime = "video/mp2t";
+      else if (mime.startsWith("video/")) mime = "text/plain";
+    }
+    const video = isVideo({ name: file.name, mime });
     const shouldStream = Boolean(video && (file.size > ATTACHMENT_BYTES || (csrf && file.size > VIDEO_STREAM_THRESHOLD)));
     if (shouldStream) {
       if (file.size > VIDEO_UPLOAD_MAX_BYTES) throw Error("单个视频附件不能超过 256MiB");
@@ -170,8 +177,8 @@ export async function readAttachments(picked, current = [], options = {}) {
       inlineTotal += file.size;
       if (inlineTotal > ATTACHMENTS_BYTES) throw Error("附件总大小不能超过 64MiB");
     }
-    return { file, shouldStream };
-  });
+    return { file, shouldStream, mime };
+  }));
 
   const weights = plan.map(({ file }) => Math.max(1, Number(file.size) || 1));
   const totalBytes = weights.reduce((sum, n) => sum + n, 0);
@@ -187,7 +194,7 @@ export async function readAttachments(picked, current = [], options = {}) {
 
   const createdItems = [];
   try {
-    const results = await Promise.all(plan.map(({ file, shouldStream }, index) => {
+    const results = await Promise.all(plan.map(({ file, shouldStream, mime }, index) => {
       if (shouldStream) {
         return streamUploadFile(file, csrf, {
           signal,
@@ -221,7 +228,6 @@ export async function readAttachments(picked, current = [], options = {}) {
           settled = true;
           cleanup();
           report(index, weights[index], weights[index]);
-          const mime = file.type || "application/octet-stream";
           const previewUrl = createPreviewUrl(file, mime);
           const item = {
             name: file.name,

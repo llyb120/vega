@@ -312,12 +312,10 @@ test("verifier_read cannot be forged when verifier did not actually read workspa
     criteria: [{ decision: "Verify source", acceptance: "Read source" }],
   }), 1);
   const emptyEvidence = { revision: "r1", proofs: [] };
-  await assert.rejects(
-    reviewDesign(d, emptyEvidence, undefined, async () => JSON.stringify({
-      findings: [{ id: "D1", status: "aligned", note: "Forged claim", refs: ["verifier_read"] }],
-    })),
-    /引用了本次未提供的回执/,
-  );
+  const forged = await reviewDesign(d, emptyEvidence, undefined, async () => JSON.stringify({
+    findings: [{ id: "D1", status: "aligned", note: "Forged claim", refs: ["verifier_read"] }],
+  }));
+  assert.deepEqual(forged.review.findings[0].refs, []);
   // With real host-verified extraProofs from verifier's own read run, verifier_read resolves to the real ref!
   const withRead = await reviewDesign(d, emptyEvidence, undefined, async () => ({
     text: JSON.stringify({ findings: [{ id: "D1", status: "aligned", note: "Verified by reading file", refs: ["verifier_read"] }] }),

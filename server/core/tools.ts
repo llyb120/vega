@@ -1,3 +1,4 @@
+import { VIDEO_PREFIX_BYTES } from "../../shared/transport-stream.js";
 import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND, type CodingAdviserGate } from "./coding-adviser-gate";
 import {
@@ -1301,7 +1302,7 @@ export class Tools {
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
         const roles = this.session.codingDesignV2 ? ROLES : this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
         if (roles?.length) defs.push(schema("consult", this.session.codingDesignV2
-          ? "调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订实现方案；verifier 结合改动源码与测试回执独立核查。仅编码任务可用，请单独调用。"
+          ? "调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订实现方案；verifier 只对照规划方案核查改动源码，证据由独立审计检查。仅编码任务可用，请单独调用。"
           : "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
           role: { type: "string", enum: roles }, question: { type: "string", maxLength: 8000 },
           ...(!this.session.codingDesignV2 ? { continueWork: more } : {}),
@@ -3898,26 +3899,28 @@ export class Tools {
       return this.readXlsxSource(cloudSource, path, a);
     }
     if (st.size > (32 << 20)) {
-      if (st.size <= MAX_VIDEO_FILE_BYTES && !cloud) {
+      if (st.size <= MAX_VIDEO_FILE_BYTES && (!cloud || extension === ".ts")) {
         let head: Buffer | undefined;
         if (local?.data) {
-          head = local.data.subarray(0, 64);
+          head = local.data.subarray(0, VIDEO_PREFIX_BYTES);
+        } else if (cloud) {
+          head = Buffer.from(await cloud.readRange(path, 0, VIDEO_PREFIX_BYTES));
         } else {
           const fh = await filesystem.open(path, "r");
           try {
-            const buf = Buffer.alloc(64);
-            const { bytesRead } = await fh.read(buf, 0, 64, 0);
+            const buf = Buffer.alloc(VIDEO_PREFIX_BYTES);
+            const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
             head = buf.subarray(0, bytesRead);
           } finally {
             await fh.close();
           }
         }
-        if (head && st.size <= MAX_IMAGE_FILE_BYTES && sniffImageBytes(head)) {
+        if (!cloud && head && st.size <= MAX_IMAGE_FILE_BYTES && sniffImageBytes(head)) {
           return this.readImageData(local?.data || { filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
         }
         const sniffedVideo = head ? sniffVideoBytes(head) : undefined;
         if (sniffedVideo) {
-          return this.readVideoData(local?.data || { filePath: path, fileSize: st.size }, path, a, { mime: sniffedVideo });
+          return this.readVideoData(cloud ? await fs.readFile(path) : local?.data || { filePath: path, fileSize: st.size }, path, a, { mime: sniffedVideo });
         }
       }
       assert(false, "Text file exceeds 32MiB; use bounded shell extraction");

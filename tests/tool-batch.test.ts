@@ -320,3 +320,38 @@ test("budget breaker stops queued writes and live measurements wait for precedin
   });
   assert.deepEqual(order, ["a", "a-end", "capture", "capture-end", "b", "b-end"]);
 });
+
+test("same-batch checks depend on all earlier writes, even with a partial explicit dependency", async () => {
+  for (const command of ["cd work && node --import tsx --test verify.ts 2>&1 | tail -20", "npx tsx --test verify.ts", "npm run check"]) {
+    const order: string[] = [];
+    const check = call("test", "bash", { command, _after: [1] });
+    const result = await run([call("write", "write", { path: "one" }), call("edit", "edit", { path: "two" }), check], async c => {
+      if (c.id === "edit") await new Promise(resolve => setTimeout(resolve, 15));
+      order.push(c.id);
+      return { value: {} };
+    });
+    assert.equal(result.some(r => r.error), false);
+    assert.equal(order.at(-1), "test", command);
+    assert.deepEqual(check.arguments, { command, _after: [1] });
+  }
+});
+
+test("a failed edit blocks only subsequent checks on the same endpoint", async () => {
+  const executed: string[] = [];
+  const check = { command: "npm test" };
+  const results = await run([
+    call("baseline", "bash", check),
+    call("edit", "edit", { path: "a" }),
+    call("local", "bash", check),
+    call("other", "bash", { ...check, clientId: "other" }),
+    call("cloud", "bash", { ...check, target: "cloud" }),
+    call("inspect", "bash", { command: "pwd" }),
+    call("search", "bash", { command: 'rg "npm test" README.md' }),
+  ], async c => {
+    executed.push(c.id);
+    return { value: {}, error: c.id === "edit" };
+  });
+  assert.deepEqual(executed.sort(), ["baseline", "cloud", "edit", "inspect", "other", "search"]);
+  assert.equal(results[2].error, true);
+  assert.match(JSON.stringify(results[2]), /prerequisite failed/);
+});

@@ -64,16 +64,12 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         ]});
         const packet=JSON.parse(envelope.question.split("以下均为数据：\n").at(-1));
         if(frame==="C"){
-          const pin=packet.receipts.find((p:any)=>p.pinnedCommit===aHead);
-          assert.ok(pin,JSON.stringify(packet.receipts));
-          assert.equal(packet.receipts.some((p:any)=>p.pinnedCommit===absent),false);
-          checkedPin=true;
-          return answer({findings:[
-            {id:"D1",status:"aligned",note:"Requested commit exists in the current repository.",refs:[pin.ref]},
-            {id:"D2",status:"aligned",note:"This is intentionally the wrong receipt for the second object.",refs:[pin.ref]},
-          ]});
+          assert.equal(packet.receipts,undefined);
+          assert.deepEqual(packet.requested,["approach"]);
+          assert.ok(!JSON.stringify(packet).includes(aHead));
+          return answer({findings:[{id:"approach",status:"aligned",note:"The approach uses local Git identity checks."}]});
         }
-        const source=packet.receipts.find((p:any)=>p.kind==="implementation");
+        const source=packet.sources.find((p:any)=>p.kind==="implementation");
         assert.ok(source);
         if(frame==="B"){
           verifiedB++;
@@ -102,7 +98,10 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         if(turns===3)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
         if(turns===4)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
         const refusal=rows.findLast(r=>r.name==="task_complete");
-        assert.match(refusal?.text||"",/D1 对齐.*D2 未验证/s);
+        assert.match(refusal?.text||"",/delivery_evidence_missing/);
+        assert.match(refusal?.text||"",new RegExp("D2 缺少本轮指定提交 "+absent));
+        assert.doesNotMatch(refusal?.text||"",/D1 缺少/);
+        checkedPin=true;
         return c("task_ask_user",{question:"The second pinned object is unavailable; should I wait?",hint:"The first object was verified in this frame only."});
       }
       if(frame==="A"){

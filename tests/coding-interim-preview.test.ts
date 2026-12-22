@@ -52,8 +52,8 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         if(scene==="verifier") {
           verified++;
           const packet=JSON.parse(JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question.split("以下均为数据：\n").at(-1));
-          const hasRoute=packet.receipts.find((p:any)=>p.kind==="implementation"&&p.detail.includes("chooseRoute"));
-          const hasWorker=packet.receipts.find((p:any)=>p.kind==="implementation"&&p.detail.includes("confirmWorker"));
+          const hasRoute=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("chooseRoute"));
+          const hasWorker=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("confirmWorker"));
           return reply({findings:packet.requested.map((r:string)=> {
             if(mode==="hard")return {id:r,status:"deviation",note:"A different mechanism is present.",refs:[hasRoute.ref]};
             if(mode==="downgraded")return {id:r,status:"deviation",note:"A deviation without supporting refs.",refs:[]};
