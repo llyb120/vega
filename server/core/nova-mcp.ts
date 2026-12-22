@@ -175,8 +175,7 @@ async function resolveTaskForPreview(
       task &&
         row &&
         memberIds.has(row.employee) &&
-        (row.group_id === target ||
-          task.group?.groupId === target ||
+        (task.group?.groupId === target ||
           task.novaVerify?.groupId === target ||
           task.novaHandoff?.groupId === target),
       "未找到该群聊任务",
