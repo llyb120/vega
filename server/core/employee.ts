@@ -26,7 +26,20 @@ import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
-import { readDeliveryVersion, removeDeliveryVersions, saveDeliveryVersion, versionNotice, versionText, VersionFiles, type DeliveryVersion } from "./delivery-versions";
+import {
+  buildHistoryVersionMessage,
+  buildSettledHistoryMessage,
+  deliveryFinalNoticeId,
+  deliveryHistoryNoticeId,
+  readDeliveryVersion,
+  removeDeliveryVersions,
+  saveDeliveryVersion,
+  versionNotice,
+  versionText,
+  VersionFiles,
+  type DeliveryVersion,
+} from "./delivery-versions";
+import { isFinalDeliveryVersionStatus, type DeliveryVersionEntry } from "../../shared/delivery-version-history";
 import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
 import { promptRoute } from "./prompt-route";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
@@ -1826,6 +1839,7 @@ export type EmployeeRuntime = {
   /** Group chats (groups.ts): task notices of tasks started in a group go back there; false when the group is gone. */
   groups?: {
     post: (group: NonNullable<Task["group"]>, employeeId: string, message: Message, wake: boolean) => Promise<boolean>;
+    upsertPost?: (group: NonNullable<Task["group"]>, employeeId: string, noticeId: string, build: (existing?: Message) => Message | null | undefined, wake: boolean) => Promise<boolean>;
     novaVerificationNotice?: import("./groups").Groups["novaVerificationNotice"];
     taskContext: (groupId: string, employeeId: string, requestSeq?: number) => Promise<{ bulletin: string; others: string[]; request?: string } | undefined>;
     /** The group's view changed (a task card's status). */
@@ -2411,6 +2425,110 @@ export class Employee {
     }
     this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
     return true;
+  }
+  /** Insert or update an indexed task notice row in place (group chat or DM). */
+  private async upsertNoticeToChat(
+    chatSession: string | undefined,
+    task: Task,
+    noticeId: string,
+    build: (existing?: Message) => Message | null | undefined,
+    wake: boolean,
+  ): Promise<boolean> {
+    if (task.novaVerify?.groupId) return true;
+    const group = task.group;
+    const postedGroup = group && this.runtime.groups?.upsertPost
+      ? await this.runtime.groups.upsertPost(group, this.employeeId, noticeId, build, wake)
+      : false;
+    if (!postedGroup) {
+      if (!chatSession) return false;
+      const result = await this.store.upsertTaskNotice(chatSession, noticeId, (existing) => {
+        const next = build(existing);
+        if (!next) return undefined;
+        const topicTaskId = next.topicTaskId ?? (next.tasks?.length === 1 ? next.tasks[0].id : undefined);
+        return { ...next, ...(topicTaskId ? { topicTaskId } : {}) };
+      });
+      if (!result) return true;
+      const { row: saved, updated } = result;
+      if (!updated) this.store.afterCommit(() => this.runtime.message?.(this.employeeId, chatSession, saved));
+      this.store.afterCommit(() => this.runtime.emit(saved.role === "user" ? "user" : "message_end", saved, chatSession));
+    }
+    this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
+    return true;
+  }
+  /** Merge a non-final delivery version into this deliverable family's single history-version chat message in place. */
+  private async upsertDeliveryHistoryNotice(
+    chatSession: string | undefined,
+    task: Task,
+    entry: DeliveryVersionEntry,
+    opts?: { interimVersion?: string },
+  ): Promise<boolean> {
+    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, entry.deliverableId);
+    return this.upsertNoticeToChat(
+      chatSession,
+      task,
+      noticeId,
+      (existing) => buildHistoryVersionMessage(existing, task, entry, noticeId, opts),
+      false,
+    );
+  }
+  /** Refresh this deliverable family's history-version chat message in place when the task settles. */
+  private async syncDeliveryHistoryOnSettle(
+    chatSession: string | undefined,
+    task: Task,
+    deliverableId = "default",
+  ): Promise<boolean> {
+    const noticeId = deliveryHistoryNoticeId(this.employeeId, task, deliverableId);
+    return this.upsertNoticeToChat(
+      chatSession,
+      task,
+      noticeId,
+      (existing) => (existing ? buildSettledHistoryMessage(existing, task, noticeId) : null),
+      false,
+    );
+  }
+  /** Publish or update a standalone final delivery message in place, and mark any prior draft history card settled. */
+  private async publishFinalDeliveryToChat(
+    chatSession: string | undefined,
+    task: Task,
+    message: Message,
+    wake: boolean,
+  ): Promise<boolean> {
+    let posted: boolean;
+    const useFamilyFinal = Boolean(
+      message.delivery &&
+      (task.status === "done" || (message.deliveryVersion && isFinalDeliveryVersionStatus(message.deliveryVersion.status))),
+    );
+    if (useFamilyFinal) {
+      const noticeId = deliveryFinalNoticeId(this.employeeId, task, message.deliveryVersion?.deliverableId);
+      posted = await this.upsertNoticeToChat(
+        chatSession,
+        task,
+        noticeId,
+        (existing) => {
+          if (existing) {
+            // Trailing scheduler settlement after accept_interim/accept_partial/accept_unverified_draft must never overwrite or duplicate.
+            if (existing.deliveryVersion && !message.deliveryVersion) return null;
+            const sameText = existing.text === message.text;
+            const sameVersion = existing.deliveryVersion?.id === message.deliveryVersion?.id
+              && existing.deliveryVersion?.status === message.deliveryVersion?.status;
+            const sameQuality = existing.deliveryQuality === message.deliveryQuality;
+            const sameFiles = JSON.stringify(existing.files || []) === JSON.stringify(message.files || []);
+            const samePreview = existing.preview?.id === message.preview?.id;
+            if (sameText && sameVersion && sameQuality && sameFiles && samePreview) return null;
+          }
+          return {
+            ...(existing ? { ...existing } : {}),
+            ...message,
+            taskNoticeId: noticeId,
+          };
+        },
+        wake,
+      );
+    } else {
+      posted = await this.toChat(chatSession, task.group, message, wake);
+    }
+    await this.syncDeliveryHistoryOnSettle(chatSession, task, message.deliveryVersion?.deliverableId);
+    return posted;
   }
   /** The employee owning a task, if any. */
   async forTask(id: string): Promise<Employee | undefined> {
@@ -3342,10 +3460,20 @@ export class Employee {
       if (currentInterim(t)?.version===card.version) return;
       t.interimDelivery = card;
       const saved = await saveDeliveryVersion(this.store, this.employeeId, t, interimText(card), "preview");
-      await this.toChat(t.group ? undefined : profile.chatSession,t.group,{role:"assistant",
-        ...versionNotice(interimText(card)+"\n\n这是已核实的阶段摘录，任务仍在继续。", saved?.version),
-        interimVersion:card.version, taskNoticeId:saved?.version.id || card.version, progress:true,
-        tasks:[{id:t.id,title:t.title||t.text.slice(0,80),status:t.status}]},false);
+      const previewBody = interimText(card) + "\n\n这是已核实的阶段摘录，任务仍在继续。";
+      if (saved?.version) {
+        await this.upsertDeliveryHistoryNotice(
+          t.group ? undefined : profile.chatSession,
+          t,
+          { id: saved.version.id, number: saved.version.number, status: saved.version.status, text: previewBody, at: saved.version.at, interimVersion: card.version, ...(saved.version.deliverableId ? { deliverableId: saved.version.deliverableId } : {}) },
+          { interimVersion: card.version },
+        );
+      } else {
+        await this.toChat(t.group ? undefined : profile.chatSession,t.group,{role:"assistant",
+          ...versionNotice(previewBody, saved?.version),
+          interimVersion:card.version, taskNoticeId:card.version, progress:true,
+          tasks:[{id:t.id,title:t.title||t.text.slice(0,80),status:t.status}]},false);
+      }
     });
   }
 
@@ -5012,11 +5140,20 @@ export class Employee {
                       if (!holding && (saved?.created || interim)) {
                         const body = interim ? interimText(interim) + "\n\n正在继续补证，有新结论会再交付。"
                           : "已保存报告草稿，正在继续补证。可在产物里查看这一版。";
-                        await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
-                          ...versionNotice(body, saved?.version), progress: true,
-                          ...(interim && { interimVersion: interim.version }),
-                          taskNoticeId: saved?.created ? saved.version.id : interim!.version,
-                          tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+                        if (saved?.version) {
+                          await this.upsertDeliveryHistoryNotice(
+                            t.group ? undefined : s.chatSession,
+                            t,
+                            { id: saved.version.id, number: saved.version.number, status: saved.version.status, text: body, at: saved.version.at, ...(interim ? { interimVersion: interim.version } : {}), ...(saved.version.deliverableId ? { deliverableId: saved.version.deliverableId } : {}) },
+                            { ...(interim ? { interimVersion: interim.version } : {}) },
+                          );
+                        } else {
+                          await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
+                            ...versionNotice(body, saved?.version), progress: true,
+                            ...(interim && { interimVersion: interim.version }),
+                            taskNoticeId: interim!.version,
+                            tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+                        }
                       }
                       if (!holding) return false;
                     }
@@ -7483,7 +7620,7 @@ export class Employee {
             });
             if (!t.silent) {
               const notice = deliveryNotice(t);
-              await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
+              await this.publishFinalDeliveryToChat(t.group ? undefined : s.chatSession, t, { role: "assistant",
                 ...versionNotice(notice.text, version), delivery: true, deliveryQuality: "partial", conclusion: "success",
                 taskNoticeId: taskNoticeId(this.employeeId,t,"delivery"),
                 ...(notice.inlineReport && { inlineReport: notice.inlineReport }),
@@ -7519,7 +7656,7 @@ export class Employee {
             this.store.afterCommit(() => { for (const sid of sessions) this.runtime.cancel(sid);
               if (sessions.length) void this.runtime.cleanupTaskBackground?.(sessions); });
             const notice = deliveryNotice(t);
-            await this.toChat(t.group ? undefined : s.chatSession, t.group, { role: "assistant",
+            await this.publishFinalDeliveryToChat(t.group ? undefined : s.chatSession, t, { role: "assistant",
               ...versionNotice(notice.text, saved?.version), delivery: true, deliveryQuality: "partial", taskNoticeId: taskNoticeId(this.employeeId, t, "delivery"),
               tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: "done" }] }, false);
             return { ok: true, status: "done", deliveryQuality: "partial" };
@@ -7596,7 +7733,7 @@ export class Employee {
             });
             if (!t.silent) {
               const notice = deliveryNotice(t);
-              await this.toChat(t.group ? undefined : s.chatSession, t.group, {
+              await this.publishFinalDeliveryToChat(t.group ? undefined : s.chatSession, t, {
                 role: "assistant",
                 ...versionNotice(notice.text, version),
                 delivery: true,
@@ -11048,7 +11185,9 @@ export class Employee {
           ],
         };
         // In a group, a result or a question goes back to whoever asked (see Groups.post).
-        posted = await this.toChat(postProfile.chatSession, task.group, message, true);
+        posted = delivered
+          ? await this.publishFinalDeliveryToChat(postProfile.chatSession, task, message, true)
+          : await this.toChat(postProfile.chatSession, task.group, message, true);
       }
       if (!posted && task && conclusion) {
         const fallbackBody = delivered

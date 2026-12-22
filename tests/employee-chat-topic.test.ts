@@ -24,6 +24,7 @@ import {
   taskAccentColor,
   taskDisplayTitle,
 } from "../web/src/conversation.js";
+import { foldDeliveryVersionMessages } from "../shared/delivery-version-history";
 import { attachmentPayload, clearAttachments, isImage } from "../web/src/attachments.js";
 import { createOutboxStore, useOutbox } from "../web/src/use-outbox.js";
 import { useStickBottom } from "../web/src/use-stick-bottom.js";
@@ -429,6 +430,7 @@ test("EmployeeChat topic mode isolates drafts, outbox, sends topicTaskId, toggle
     props,
     emit: (name: string, ...args: any[]) => emitted.push({ name, args }),
     employeeChatMessages,
+    foldDeliveryVersionMessages,
     continuesPrevious,
     chatCardVisibility,
     messageTaskId,

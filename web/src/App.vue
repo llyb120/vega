@@ -1784,6 +1784,7 @@ function handleEvent(event) {
       const g = groups.value.find((g) => g.id === targetGroup);
       const seq = event.data.messageSeq;
       if (targetOpen) groupMessageEvent.value = event;
+      if (event.data.messageUpdated) return;
       if (g && seq <= g.lastSeq) return;
       if (g && g.lastSeq + 1 === seq && event.chatRow?.seq === seq) {
         g.lastSeq = seq;

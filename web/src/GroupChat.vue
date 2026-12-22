@@ -44,6 +44,7 @@ import { useStickBottom } from "./use-stick-bottom.js";
 import { mentionSignature } from "./markdown.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { commandTextForBot, isImeEvent, hasActionModifier } from "./mention.js";
+import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
 
 const GroupPixelTown = defineVaporAsyncComponent(() => import("./GroupPixelTown.vue"));
 const TownStreetStrip = defineVaporAsyncComponent(() => import("./TownStreetStrip.vue"));
@@ -347,13 +348,18 @@ const mergedRows = computed(() => {
   return outboxCtrl.merge(base);
 });
 
+const foldedRows = computed(() => foldDeliveryVersionMessages(mergedRows.value, {
+  taskById: chatTaskLookup.value,
+  taskStatus: taskStatus.value,
+}));
+
 // 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
 const newFrom = ref(seenSeq(props.user?.id, props.groupId));
 const markGone = ref(false);
-const newAt = computed(() => !activeTopic.value && !activeBotId.value && newFrom.value > 0 ? mergedRows.value.findIndex((message) => message.seq > newFrom.value) : -1);
+const newAt = computed(() => !activeTopic.value && !activeBotId.value && newFrom.value > 0 ? foldedRows.value.findIndex((message) => message.seq > newFrom.value) : -1);
 
 const shown = computed(() => {
-  const rows = mergedRows.value;
+  const rows = foldedRows.value;
   const cards = chatCardVisibility(rows, taskStatus.value);
   const firstWindowSeq = messages.value[0]?.seq ?? Infinity;
   const inTopic = !!activeTopic.value;
@@ -701,6 +707,7 @@ async function fetchHistory(signal, scroll, options) {
           loadingOlder: false,
           olderError: "",
           top: undefined,
+          updateRev: 0,
         });
         if (selection?.taskId) topicHistory = page;
         else if (botId) botHistory = page;
@@ -732,7 +739,8 @@ async function fetchHistory(signal, scroll, options) {
 
     if (last > 0 && !options.forceFull) {
       usedIncremental = true;
-      result = await groupPage(id, `after=${last}`, scope, signal);
+      const revParam = page?.updateRev > 0 ? `&updatedAfter=${page.updateRev}` : "";
+      result = await groupPage(id, `after=${last}${revParam}`, scope, signal);
       if (!current()) return;
       // Fall back to a full page if history was truncated/compacted or lastSeq moved backwards.
       if (Number.isSafeInteger(result.lastSeq) && result.lastSeq < last) {
@@ -755,7 +763,7 @@ async function fetchHistory(signal, scroll, options) {
     retryHistory.reset();
     const stickNow = scroll || (follow && stick.stickToBottom.value && !page?.loadingOlder);
     if (!page) {
-      page = shallowReactive({ topic: selection, botId, messages: [], taskStatus: {}, taskMeta: {}, olderReferences: [], hasMore: false, loadingOlder: false, olderError: "", top: undefined });
+      page = shallowReactive({ topic: selection, botId, messages: [], taskStatus: {}, taskMeta: {}, olderReferences: [], hasMore: false, loadingOlder: false, olderError: "", top: undefined, updateRev: 0 });
       if (selection?.taskId) topicHistory = page;
       else if (botId) botHistory = page;
       else mainHistory = page;
@@ -765,6 +773,7 @@ async function fetchHistory(signal, scroll, options) {
       const incoming = result.messages || [];
       const merged = incoming.length ? mergeMessages(page.messages, incoming) : page.messages;
       setPageMessages(page, merged);
+      if (Number.isSafeInteger(result.updateRev)) page.updateRev = Math.max(page.updateRev || 0, result.updateRev);
       if (result.taskStatus) page.taskStatus = { ...page.taskStatus, ...result.taskStatus };
       if (result.taskMeta) page.taskMeta = { ...page.taskMeta, ...result.taskMeta };
     } else {
@@ -772,6 +781,8 @@ async function fetchHistory(signal, scroll, options) {
       const prefix = !replaceCache && result.hasMore ? page.messages.filter((row) => row.seq < (recent[0]?.seq ?? Infinity)) : [];
       setPageMessages(page, [...prefix, ...recent]);
       if (!prefix.length) page.hasMore = !!result.hasMore;
+      const nextRev = Math.max(Number.isSafeInteger(result.updateRev) ? result.updateRev : 0, Number.isSafeInteger(delta?.updateRev) ? delta.updateRev : 0);
+      page.updateRev = nextRev;
       page.taskStatus = { ...(prefix.length ? page.taskStatus : {}), ...result.taskStatus, ...delta?.taskStatus };
       page.taskMeta = { ...(prefix.length ? page.taskMeta : {}), ...result.taskMeta, ...delta?.taskMeta };
     }
@@ -884,6 +895,10 @@ function markRead(force = false) {
 // Only a contiguous main-history row can bypass the scoped, permission-checked HTTP projection.
 function applyMessage(event) {
   if (!event || event.data?.groupId !== props.groupId) return;
+  if (event.data?.messageUpdated) {
+    scheduleRevisionRefresh(false);
+    return;
+  }
   const row = event.chatRow, page = mainHistory;
   if (!props.active || document.hidden || historyKey.value || !page || page !== history.value ||
       !group.value || !row || row.seq !== event.data.messageSeq || row.seq > (page.messages.at(-1)?.seq || 0) + 1) {
@@ -1057,14 +1072,15 @@ async function rememberGroupMessage(message) {
 }
 
 async function revealSeqInDom(seq) {
-  const idx = shown.value.findIndex((row) => row.message.seq === seq);
+  const idx = shown.value.findIndex((row) => row.message.seq === seq || row.message.foldedSeqs?.includes(seq));
   if (idx < 0) return null;
   if (virtualActive.value) {
     vStart.value = Math.max(0, idx - VIRTUAL_OVERSCAN);
     vEnd.value = Math.min(shown.value.length, idx + VIRTUAL_OVERSCAN + 20);
   }
   await nextTick();
-  return transcript.value?.querySelector(`[data-message-seq="${seq}"]`) || null;
+  const targetSeq = shown.value[idx]?.message.seq ?? seq;
+  return transcript.value?.querySelector(`[data-message-seq="${targetSeq}"]`) || null;
 }
 
 async function jumpTo(seq) {

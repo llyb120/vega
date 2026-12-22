@@ -143,6 +143,8 @@ export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
 export const TASK_BRIEF_KIND = "task_brief";
 export const REVIEW_MEMORY_KIND = "task-review-memories";
 export const REVIEW_LEDGER_KIND = "task-review-ledger";
+export const MSG_UPDATES_KIND = "msg-updates";
+export type MessageUpdatesRecord = { rev: number; entries: { seq: number; rev: number }[] };
 export type DynamicPromptRecord = {
   snapshots: Record<string, Message[]>;
   sections?: import("./prompt").DynamicSections;
@@ -185,7 +187,13 @@ export type Message = {
   taskNoticeId?: string;
   /** Immutable snapshot offered to a human; not an execution or approval grant. */
   interimVersion?: string;
-  deliveryVersion?: Pick<import("./delivery-versions").DeliveryVersion, "id" | "number" | "status">;
+  deliveryVersion?: import("../../shared/delivery-version-history").DeliveryVersionRef;
+  /** Historical non-final delivery versions merged in place inside one chat message. */
+  deliveryVersionHistory?: import("../../shared/delivery-version-history").DeliveryVersionEntry[];
+  /** True once the deliverable version family has settled (e.g., final delivery published). */
+  deliveryVersionSettled?: boolean;
+  /** Timestamp (ms) when this message row was last updated in place. */
+  updatedAt?: number;
   /** The full content stays in the authorized task until the reader requests it. */
   inlineReport?: "report" | "evidence" | "shown";
   /** Only this initial excerpt is replaced when the reader expands the report. */
@@ -1309,6 +1317,7 @@ export class Store {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
       await this.run("DELETE FROM objects WHERE kind=? OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + s.id, s.id);
+      await this.remove(MSG_UPDATES_KIND, s.id);
       if (s.phaseRole) await this.remove(TASK_BRIEF_KIND, s.id);
       if ((s.asyncCoordinator || s.codingAdvisersV1) && !s.phaseRole) await this.remove("task-advisors", s.id);
       if (s.codingAdvisersV1 && !s.phaseRole) await this.remove(CODING_ADVISER_GATE_KIND, s.id);
@@ -1331,6 +1340,7 @@ export class Store {
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
       await this.run("DELETE FROM objects WHERE kind=? OR (kind='flow-call-cutover' AND id=?)", "flow-call:" + key, key);
+      await this.remove(MSG_UPDATES_KIND, key);
       if (existing.phaseRole) await this.remove(TASK_BRIEF_KIND, key);
       if ((existing.asyncCoordinator || existing.codingAdvisersV1) && !existing.phaseRole) await this.remove("task-advisors", key);
       if (existing.codingAdvisersV1 && !existing.phaseRole) await this.remove(CODING_ADVISER_GATE_KIND, key);
@@ -1811,6 +1821,26 @@ export class Store {
     const messages = rows.reverse().map((r) => this.parseMessage(r));
     return { messages, hasMore: await older(messages[0]?.seq) };
   }
+  /** Fetch specific messages of a session by seq (primary-key indexed). */
+  async messagesBySeqs(key: string, seqs: readonly number[]): Promise<Message[]> {
+    const unique = [...new Set(seqs.filter((n) => Number.isSafeInteger(n) && n >= 1))];
+    if (!unique.length) return [];
+    const placeholders = unique.map(() => "?").join(",");
+    const rows = await this.all(
+      `SELECT seq,data FROM messages WHERE session=? AND seq IN (${placeholders}) ORDER BY seq`,
+      key,
+      ...unique,
+    );
+    return rows.map((r) => this.parseMessage(r));
+  }
+  /** Monotonic per-session revision & seqs of messages updated in place after `afterRev`. */
+  async updatedMessageSeqs(key: string, afterRev = 0): Promise<{ rev: number; seqs: number[] }> {
+    const record = await this.object<MessageUpdatesRecord>(MSG_UPDATES_KIND, key);
+    if (!record || !Number.isSafeInteger(record.rev) || record.rev <= 0) return { rev: 0, seqs: [] };
+    const entries = Array.isArray(record.entries) ? record.entries : [];
+    const seqs = entries.filter((e) => Number.isSafeInteger(e.seq) && e.seq >= 1 && e.rev > afterRev).map((e) => e.seq);
+    return { rev: record.rev, seqs };
+  }
   // Reuse the per-session message index under a reserved actor. The serialized
   // writer covers both the lookup and the insert (also in an outer task tx).
   // A rollback leaves neither a claim nor a push notification behind.
@@ -1818,6 +1848,46 @@ export class Store {
     return this.transaction(async () => {
       if (message.taskNoticeId && await this.clientMessage(key, "$task-notice", message.taskNoticeId)) return;
       return write();
+    });
+  }
+  /**
+   * Insert or update an indexed `$task-notice` message row in place.
+   * Updating preserves `seq` and original `at`, stamps `updatedAt`, invalidates `rowCache`,
+   * and records the mutated `seq` in `msg-updates` so incremental `?after=` syncs pick it up.
+   */
+  async upsertTaskNotice(
+    key: string,
+    noticeId: string,
+    build: (existing?: Message) => Message | null | undefined | Promise<Message | null | undefined>,
+  ): Promise<{ row: Message; updated: boolean } | undefined> {
+    return this.transaction(async () => {
+      const existing = await this.clientMessage(key, "$task-notice", noticeId);
+      const next = await build(existing);
+      if (!next) return undefined;
+      if (existing?.seq) {
+        const now = Date.now();
+        const row: Message = {
+          ...next,
+          seq: existing.seq,
+          at: existing.at || next.at || now,
+          updatedAt: now,
+          taskNoticeId: noticeId,
+        };
+        await this.run("UPDATE messages SET data=? WHERE session=? AND seq=?", JSON.stringify(row), key, existing.seq);
+        await this.run("UPDATE sessions SET updated=? WHERE id=?", now, key);
+        const prev = (await this.object<MessageUpdatesRecord>(MSG_UPDATES_KIND, key)) || { rev: 0, entries: [] };
+        const rev = (Number.isSafeInteger(prev.rev) ? prev.rev : 0) + 1;
+        const entries = [
+          ...(Array.isArray(prev.entries) ? prev.entries.filter((e) => e.seq !== existing.seq) : []),
+          { seq: existing.seq, rev },
+        ].slice(-64);
+        await this.save(MSG_UPDATES_KIND, key, { rev, entries });
+        this.rowCache.delete(key);
+        this.afterCommit(() => this.rowCache.delete(key));
+        return { row, updated: true };
+      }
+      const row = await this.append(key, { ...next, taskNoticeId: noticeId });
+      return { row, updated: false };
     });
   }
   private messageIndex(m: Message) {

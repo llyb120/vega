@@ -272,10 +272,13 @@ test("adjacent retries reuse a version, edited files get a new reply, rollback t
   assert.equal(new Set(versions.map(v => v.id)).size, 3);
   assert(!JSON.stringify(versions).includes(one));
   const messages = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
-  assert.deepEqual(messages.map(m => m.deliveryVersion?.id), versions.map(v => v.id));
-  assert(messages.every(m => m.topicTaskId === f.id && !m.delivery && !m.files && !m.text?.includes("表格第")));
-  assert.match(messages[0].text!, /初稿/);
-  assert.match(messages[1].text!, /修订稿/);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].deliveryVersion?.id, versions[2].id);
+  assert.deepEqual(messages[0].deliveryVersionHistory?.map(v => v.id), versions.map(v => v.id));
+  assert(messages.every(m => m.topicTaskId === f.id && !m.delivery && !m.files && !JSON.stringify(m).includes("表格第")));
+  assert.equal(messages[0].deliveryVersionHistory?.[0].number, 1);
+  assert.equal(messages[0].deliveryVersionHistory?.[1].number, 2);
+  assert.match(messages[0].text!, /修订稿/);
   assert.equal(await f.emp.deliveryVersion(f.id, "unknown"), undefined);
   for (const [i, v] of versions.entries()) {
     const detail = await f.emp.deliveryVersion(f.id, v.id);

@@ -934,6 +934,60 @@ export class Groups {
     if (extra.length && !message.stepOutput) this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
     return true;
   }
+  /** Insert or update a task notice row in place inside a group chat without duplicating messages. */
+  async upsertPost(
+    task: TaskGroup,
+    employeeId: string,
+    noticeId: string,
+    build: (existing?: Message) => Message | null | undefined,
+    wake: boolean,
+  ) {
+    const group = await this.get(task.groupId);
+    if (!group || !group.employees.some((e) => e.id === employeeId)) return false;
+    const result = await this.store.upsertTaskNotice(group.session, noticeId, async (existing) => {
+      const next = build(existing);
+      if (!next) return undefined;
+      for (const file of next.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
+      if (typeof next.stepOutput === "object")
+        for (const file of next.stepOutput.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
+      const topicTaskId = next.topicTaskId ?? (next.tasks?.length === 1 ? next.tasks[0].id : undefined);
+      return {
+        ...next,
+        groupEvent: "receipt",
+        delegation: undefined,
+        quote: undefined,
+        topicTaskId,
+        author: existing?.author || await this.author(employeeId),
+        hop: existing?.hop ?? task.hop,
+      };
+    });
+    if (!result) return true;
+    const { row: saved, updated } = result;
+    this.store.afterCommit(() => {
+      for (const user of group.users) this.engine.emit({
+        type: "group_changed",
+        targetUser: user,
+        data: {
+          groupId: group.id,
+          messageSeq: saved.seq,
+          ...(updated ? { messageUpdated: true } : {}),
+          unreadDelta: updated ? 0 : (isUnreadMessage(saved, user) ? 1 : 0),
+          chatSession: group.session,
+          row: saved,
+        },
+      });
+      if (!updated && saved.author?.kind === "employee") {
+        this.engine.employeeMessage(saved.author.id, group.session, saved, { id: group.id, name: group.name });
+      }
+    });
+    if (!updated) {
+      const extra = wake && task.requester.kind === "employee" && task.requester.id !== employeeId ? [task.requester.id] : [];
+      if (extra.length && !saved.stepOutput) {
+        this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
+      }
+    }
+    return true;
+  }
   /** Resolve host metadata against the durable group timeline. Never authorize from rendered history,
    * narrator prose, task instructions, a client-supplied author or the owner of the hidden session. */
   private async authority(session: string, request: Message["group"]) {

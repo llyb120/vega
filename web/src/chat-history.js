@@ -39,7 +39,7 @@ export function mergeMessages(current, incoming) {
  */
 export function createChatHistory({ api, path, messages, running, hasMore, moodWeather, pageSize = CHAT_PAGE_SIZE, cache }) {
   let session = "", stream = 0, queue = Promise.resolve(), generation = 0, disposed = false;
-  let olderRequest, historyEpoch = 0, verified = false;
+  let olderRequest, historyEpoch = 0, verified = false, updateRev = 0;
   const controller = new AbortController();
   let pendingNewer = null;
   let activeNewer = null;
@@ -47,7 +47,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
   const lastSeq = () => messages.value.at(-1)?.seq ?? 0;
   const valid = (current) => !disposed && current === generation && (!cache || cache.valid());
   const contiguous = (rows) => rows.every((row, i) => i === 0 || row.seq === rows[i - 1].seq + 1);
-  function reset() { historyEpoch++; verified = false; session = ""; messages.value = []; hasMore.value = false; running.value = false; if (moodWeather) moodWeather.value = ""; }
+  function reset() { historyEpoch++; verified = false; updateRev = 0; session = ""; messages.value = []; hasMore.value = false; running.value = false; if (moodWeather) moodWeather.value = ""; }
   async function request(url, current) {
     try { return await api(url, "GET", undefined, { signal: controller.signal }); }
     catch (error) {
@@ -75,6 +75,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     if (!valid(current)) return [];
     session = result.session?.id || "";
     verified = true;
+    updateRev = Number.isSafeInteger(result.updateRev) ? Math.max(0, result.updateRev) : 0;
     messages.value = result.messages;
     hasMore.value = !!result.hasMore;
     if (moodWeather && typeof result.moodWeather === "string") moodWeather.value = result.moodWeather;
@@ -88,10 +89,12 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     const version = stream, current = generation;
     if (!valid(current)) return [];
     const cursor = lastSeq();
-    const result = await request(`${path()}?after=${cursor}`, current);
+    const updatedQuery = updateRev > 0 ? `&updatedAfter=${updateRev}` : "";
+    const result = await request(`${path()}?after=${cursor}${updatedQuery}`, current);
     if (!valid(current)) return [];
     if (changed(result, cursor)) { const added = await replaceHistory(result); apply?.(added); return added; }
     verified = true;
+    if (Number.isSafeInteger(result.updateRev)) updateRev = Math.max(updateRev, result.updateRev);
     const tail = lastSeq();
     const added = result.messages.filter((message) => message.seq > tail);
     messages.value = mergeMessages(messages.value, result.messages);
@@ -166,6 +169,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     load(onCached) {
       const current = ++generation;
       verified = false;
+      updateRev = 0;
       session = "";
       pendingNewer = null;
       activeNewer = null;

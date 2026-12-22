@@ -27,6 +27,7 @@ import { useStickBottom } from "./use-stick-bottom.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { isImeEvent, hasActionModifier } from "./mention.js";
 import { formatSleepScheduleRange } from "../../shared/sleep-schedule";
+import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
 
 const props = defineProps({
   continuous: Boolean,
@@ -241,13 +242,18 @@ const mergedRows = computed(() => {
   return outboxCtrl.merge(base);
 });
 
+const foldedRows = computed(() => foldDeliveryVersionMessages(mergedRows.value, {
+  taskById: effectiveTaskById.value,
+  taskStatus: taskStatus.value,
+}));
+
 // 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
 const newFrom = seenSeq(props.userId, props.employeeId);
 const markGone = ref(false);
-const newAt = computed(() => !inTopic.value && newFrom > 0 ? mergedRows.value.findIndex((message) => message.seq > newFrom) : -1);
+const newAt = computed(() => !inTopic.value && newFrom > 0 ? foldedRows.value.findIndex((message) => message.seq > newFrom) : -1);
 
 const displayed = computed(() => {
-  const rows = mergedRows.value;
+  const rows = foldedRows.value;
   const firstWindowSeq = visible.value[0]?.seq ?? Infinity;
   const cards = chatCardVisibility(rows, taskStatus.value);
   const dividerIdx = newAt.value;
@@ -557,14 +563,16 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
   }
   const prevTop = transcript.value?.scrollTop ?? 0;
   const prevRunning = running.value;
-  const prevVisibleCount = visible.value.length;
+  const prevVisibleCount = foldedRows.value.length;
   const last = cached?.lastSeq || 0;
+  const prevUpdateRev = cached?.updateRev || 0;
   let usedIncremental = false;
   try {
     let res;
     if (last > 0) {
       usedIncremental = true;
-      res = await props.api(topicChatPath(taskId, `after=${last}`));
+      const revParam = prevUpdateRev > 0 ? `&updatedAfter=${prevUpdateRev}` : "";
+      res = await props.api(topicChatPath(taskId, `after=${last}${revParam}`));
       if (!isCurrent()) return;
       if (Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last) {
         usedIncremental = false;
@@ -587,16 +595,18 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
     const nextLastSeq = usedIncremental
       ? Math.max(merged.at(-1)?.seq || 0, serverLast, last)
       : Math.max(merged.at(-1)?.seq || 0, serverLast);
+    const nextUpdateRev = Number.isSafeInteger(res?.updateRev) ? Math.max(usedIncremental ? prevUpdateRev : 0, res.updateRev) : (usedIncremental ? prevUpdateRev : 0);
     topicState.value = {
       taskId,
       messages: merged,
       hasMore: nextHasMore,
       loaded: true,
       lastSeq: nextLastSeq,
+      updateRev: nextUpdateRev,
       loading: false,
       olderError: "",
     };
-    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq });
+    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq, updateRev: nextUpdateRev });
     if (syncRunning && touch === topicEventTouch && typeof res?.running === "boolean") {
       running.value = res.running;
     }
@@ -614,8 +624,8 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
       if (virtualActive.value) scheduleVirtualSync();
       await fillViewport();
     } else {
-      const addedVisible = Math.max(0, visible.value.length - prevVisibleCount);
-      const grew = addedVisible > 0 || (incoming.length > 0 && nextLastSeq > last) || (!prevRunning && running.value);
+      const addedVisible = Math.max(0, foldedRows.value.length - prevVisibleCount);
+      const grew = addedVisible > 0 || (incoming.some((m) => m.seq > last) && nextLastSeq > last) || (!prevRunning && running.value);
       const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
       if (grew) {
         if (stick.stickToBottom.value && stayed) {
@@ -656,12 +666,14 @@ async function refreshTopic(apply, syncRunning = true, signal) {
   const touch = topicEventTouch;
   const isCurrent = () => !disposed && req === topicLoadSeq && inTopic.value && activeTopicId.value === taskId;
   const last = topicState.value.lastSeq || 0;
+  const prevUpdateRev = topicState.value.updateRev || 0;
   const prevTop = transcript.value?.scrollTop ?? 0;
   const prevRunning = running.value;
-  const prevVisibleCount = visible.value.length;
+  const prevVisibleCount = foldedRows.value.length;
   let usedIncremental = last > 0;
   try {
-    let res = await props.api(topicChatPath(taskId, usedIncremental ? `after=${last}` : `limit=${TOPIC_PAGE_SIZE}`), "GET", undefined, { signal });
+    const revParam = prevUpdateRev > 0 ? `&updatedAfter=${prevUpdateRev}` : "";
+    let res = await props.api(topicChatPath(taskId, usedIncremental ? `after=${last}${revParam}` : `limit=${TOPIC_PAGE_SIZE}`), "GET", undefined, { signal });
     if (!isCurrent()) return;
     if (usedIncremental && Number.isSafeInteger(res?.lastSeq) && res.lastSeq < last) {
       usedIncremental = false;
@@ -680,22 +692,24 @@ async function refreshTopic(apply, syncRunning = true, signal) {
     const nextLastSeq = usedIncremental
       ? Math.max(merged.at(-1)?.seq || 0, serverLast, last)
       : Math.max(merged.at(-1)?.seq || 0, serverLast);
+    const nextUpdateRev = Number.isSafeInteger(res?.updateRev) ? Math.max(usedIncremental ? prevUpdateRev : 0, res.updateRev) : (usedIncremental ? prevUpdateRev : 0);
     topicState.value = {
       taskId,
       messages: merged,
       hasMore: nextHasMore,
       loaded: true,
       lastSeq: nextLastSeq,
+      updateRev: nextUpdateRev,
       loading: false,
       olderError: "",
     };
-    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq });
+    rememberTopicCache(taskId, { messages: merged, hasMore: nextHasMore, lastSeq: nextLastSeq, updateRev: nextUpdateRev });
     if (syncRunning && touch === topicEventTouch && typeof res?.running === "boolean") {
       running.value = res.running;
     }
     apply?.(incoming);
-    const addedVisible = Math.max(0, visible.value.length - prevVisibleCount);
-    const grew = addedVisible > 0 || (incoming.length > 0 && nextLastSeq > last) || (!prevRunning && running.value);
+    const addedVisible = Math.max(0, foldedRows.value.length - prevVisibleCount);
+    const grew = addedVisible > 0 || (incoming.some((m) => m.seq > last) && nextLastSeq > last) || (!prevRunning && running.value);
     const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
     if (grew) {
       if (stick.stickToBottom.value && stayed) {
@@ -891,14 +905,14 @@ const findMessageEl = (seq) => transcript.value?.querySelector(`[data-message-se
 const MAX_JUMP_PAGES = 3;
 
 async function revealSeqInDom(seq) {
-  const idx = displayed.value.findIndex((row) => row.message.seq === seq);
+  const idx = displayed.value.findIndex((row) => row.message.seq === seq || row.message.foldedSeqs?.includes(seq));
   if (idx < 0) return null;
   if (virtualActive.value) {
     vStart.value = Math.max(0, idx - VIRTUAL_OVERSCAN);
     vEnd.value = Math.min(displayed.value.length, idx + VIRTUAL_OVERSCAN + 20);
   }
   await nextTick();
-  return findMessageEl(seq);
+  return findMessageEl(displayed.value[idx]?.message.seq ?? seq);
 }
 
 async function jumpTo(seq, fromTopic = false) {
@@ -1083,7 +1097,7 @@ async function refresh(apply, syncRunning = true, event) {
   }
   const prevTop = transcript.value?.scrollTop ?? 0;
   const prevRunning = running.value;
-  const prevVisibleCount = visible.value.length;
+  const prevVisibleCount = foldedRows.value.length;
   const prevLastSeq = history.lastSeq();
   try {
     const appended = event?.chatRow && history.append(event.session, event.chatRow);
@@ -1092,7 +1106,7 @@ async function refresh(apply, syncRunning = true, event) {
     artifactSession.value = history.session;
     if (disposed) return;
     if (typeof markTopicDirty === "function" && added?.length) markTopicDirty();
-    const addedVisible = Math.max(0, visible.value.length - prevVisibleCount);
+    const addedVisible = Math.max(0, foldedRows.value.length - prevVisibleCount);
     const grew = addedVisible > 0 || (added?.length > 0 && history.lastSeq() > prevLastSeq) || (!prevRunning && running.value);
     const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
     if (grew) {

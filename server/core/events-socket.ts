@@ -50,7 +50,8 @@ function liveRow(raw: Obj) {
     || !["user", "assistant"].includes(m.role) || typeof m.text !== "string" || m.text.length > 4096
     || m.calls?.length || m.tasks?.length || m.taskRefs?.length || m.images?.length || m.files?.length
     || m.quote || m.stepOutput || m.delivery || m.progress || m.notice || m.error || m.runtime
-    || m.privateResultRef || m.topicTaskId || m.displayText || m.newTask || m.group) return;
+    || m.privateResultRef || m.topicTaskId || m.displayText || m.newTask || m.group
+    || m.deliveryVersion || m.deliveryVersionHistory?.length || m.updatedAt) return;
   const { seq, at, role, text, clientMessageId, actorId, replyToSeq } = m;
   const author = m.author && { kind: m.author.kind, id: m.author.id, name: m.author.name };
   const row = { seq, at, role, text, clientMessageId, actorId, replyToSeq, author };
@@ -72,10 +73,12 @@ export function publicEvent(e: Obj): Obj | undefined {
     const { data, ...rest } = e;
     if (e.type === "message_end" && data && typeof data === "object") {
       const msgSeq = typeof data.seq === "number" && Number.isSafeInteger(data.seq) && data.seq > 0 ? data.seq : undefined;
+      const updated = typeof data.updatedAt === "number" && Number.isSafeInteger(data.updatedAt) && data.updatedAt > 0;
       return {
         ...rest,
-        unreadEligible: isUnreadAssistantMessage(data),
+        unreadEligible: !updated && isUnreadAssistantMessage(data),
         ...(msgSeq !== undefined ? { messageSeq: msgSeq } : {}),
+        ...(updated ? { messageUpdated: true } : {}),
       };
     }
     return rest;

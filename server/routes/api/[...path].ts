@@ -2396,8 +2396,8 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
             : m?.author?.kind === "user"
               ? m.author.id
               : undefined;
-          return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && m.deliveryVersion
-                ? { ...m, deliveryVersion: undefined } : m, false, { ownerId, viewerId: user.id });
+          return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && (m.deliveryVersion || m.deliveryVersionHistory)
+                ? { ...m, deliveryVersion: undefined, deliveryVersionHistory: undefined, deliveryVersionSettled: undefined } : m, false, { ownerId, viewerId: user.id });
         });
     return { thread, title: group.name, authors, running: Object.values(group.memberSessions || {}).some((s) => engine.active.has(String(s))), readSeq, ...page, messages };
   }
@@ -2658,8 +2658,8 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
               : m?.author?.kind === "user"
                 ? m.author.id
                 : undefined;
-            return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && m.deliveryVersion
-                ? { ...m, deliveryVersion: undefined } : m, false, { ownerId, viewerId: user.id });
+            return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && (m.deliveryVersion || m.deliveryVersionHistory)
+                ? { ...m, deliveryVersion: undefined, deliveryVersionHistory: undefined, deliveryVersionSettled: undefined } : m, false, { ownerId, viewerId: user.id });
           });
       return { ...page, messages, group: view, taskStatus, taskMeta };
     }
