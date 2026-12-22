@@ -669,3 +669,74 @@ test("a late sidebar snapshot can fill a sequence gap without resurrecting read 
   const reset = { ...late, chatSession: "new" };
   assert.equal(mergeChatSnapshot({ ...live, chatSession: "old" }, reset), reset);
 });
+
+test("confirmed read clears selected bot badge using server unread=0 even when trailing non-unread rows make lastSeq > readSeq, and clears stale badges when readSeq >= seq", async () => {
+  const requests: any[] = [];
+  const state = makeUnreadState({
+    employees: [{ id: "a", unread: 1, chatSession: "chat-a", lastSeq: 12, readSeq: 9 } as any],
+    selectedEmployee: "a",
+    api: async (_path, _method, body) => {
+      requests.push(body);
+      return { seq: body.through, unread: 0 };
+    },
+  });
+  const scope = effectScope();
+  const unread = scope.run(() => useUnread(() => state, { incremental: true, confirmRead: true }))!;
+  try {
+    // Message 10 was the visible unread reply; seq 11-12 are trailing tool/progress rows (server unread=0).
+    unread.received("a", "chat-a", 10);
+    await flush();
+    assert.deepEqual(requests, [{ session: "chat-a", through: 10 }]);
+    assert.equal(state.employees.value[0].readSeq, 10);
+    assert.equal(state.employees.value[0].unread, 0, "server unread=0 clears badge even when lastSeq (12) > readSeq (10)");
+
+    // Stale unread > 0 while readSeq already covers seq & lastSeq must clear without switching bots.
+    state.employees.value[0].lastSeq = 10;
+    state.employees.value[0].readSeq = 10;
+    state.employees.value[0].unread = 1;
+    unread.received("a", "chat-a", 10);
+    await flush();
+    assert.equal(state.employees.value[0].unread, 0, "stale unread clears immediately when readSeq >= lastSeq");
+  } finally {
+    scope.stop();
+  }
+});
+
+test("groupRead clears badge when trailing non-unread notices advance lastSeq past through, but preserves newer SSE unreadDelta", async () => {
+  const state = makeUnreadState();
+  state.groups.value = [
+    shallowReactive({ id: "g1", lastSeq: 12, readSeq: 9, unread: 1, lastUnreadSeq: 10 }),
+    shallowReactive({ id: "g2", lastSeq: 12, readSeq: 9, unread: 2, lastUnreadSeq: 12 }),
+  ];
+  const scope = effectScope();
+  const unread = scope.run(() => useUnread(() => state, { incremental: true, confirmRead: true }))!;
+  try {
+    unread.groupRead("g1", 0, 10);
+    assert.equal(state.groups.value[0].readSeq, 10);
+    assert.equal(state.groups.value[0].unread, 0, "non-unread rows at seq 11-12 must not block clearing g1 badge");
+
+    unread.groupRead("g2", 0, 10);
+    assert.equal(state.groups.value[1].readSeq, 10);
+    assert.equal(state.groups.value[1].unread, 2, "newer SSE unread at seq 12 must not be wiped by stale read(through=10)");
+  } finally {
+    scope.stop();
+  }
+});
+
+test("keep-alive BOT and Group views reconcile unread badges without requiring a sidebar switch", async () => {
+  const [appSrc, empSrc, groupSrc, routeSrc] = await Promise.all([
+    readFile("web/src/App.vue", "utf8"),
+    readFile("web/src/EmployeeChat.vue", "utf8"),
+    readFile("web/src/GroupChat.vue", "utf8"),
+    readFile("server/routes/api/[...path].ts", "utf8"),
+  ]);
+  assert.match(appSrc, /const targetOpen = !!selectedGroup\.value && \(!targetGroup \|\| targetGroup === selectedGroup\.value\);/);
+  assert.match(appSrc, /if \(targetOpen\) groupMessageEvent\.value = event;/);
+  assert.match(appSrc, /g\.lastUnreadSeq = Math\.max\(g\.lastUnreadSeq \|\| 0, seq\);/);
+  assert.match(appSrc, /:summary="selectedEmployeeSummary"/);
+  assert.match(empSrc, /function confirmedTailSeq\(\)/);
+  assert.match(empSrc, /props\.summary\?\.lastSeq \|\| 0, props\.summary\?\.unread \|\| 0/);
+  assert.match(groupSrc, /function markRead\(force = false\)/);
+  assert.match(groupSrc, /props\.groupSummary\?\.lastSeq \|\| 0, props\.groupSummary\?\.unread \|\| 0/);
+  assert.match(routeSrc, /const seq = profile\.chatSession \? await store\.markRead\(user\.id, profile\.chatSession, a\.through\) : 0;\s*const unread = profile\.chatSession && a\.through !== undefined/);
+});
