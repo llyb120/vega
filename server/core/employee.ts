@@ -9339,6 +9339,14 @@ export class Employee {
     if (plan.action === "resume") {
       const task = found(plan.taskId)!;
       this.rememberEvent(task, event, true);
+      if (task.status === "review_paused") {
+        // The event carries new context, not assent to the held proposal.
+        task.answer = reviewAnswer(task);
+        delete task.reviewReminder;
+        delete task.reviewHold;
+        delete task.reviewFailures;
+        delete task.interimDelivery;
+      }
       this.writeEvent(task, event, plan.status, plan.nextCheckAt, plan.reason);
       return { action: plan.action, taskId: task.id, reason: plan.reason, status: task.status };
     }
