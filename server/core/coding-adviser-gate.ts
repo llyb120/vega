@@ -82,7 +82,8 @@ const PRE_PLAN_SAFE_CMDS = new Set([
 ]);
 const PRE_PLAN_GIT_SUBCMDS = new Set([
   "clone", "fetch", "submodule", "status", "log", "show", "rev-parse",
-  "remote", "ls-remote", "ls-files", "diff", "describe",
+  "remote", "ls-remote", "ls-files", "ls-tree", "cat-file", "merge-base",
+  "grep", "diff", "describe",
 ]);
 const SCRIPT_EXEC_RE = /(?:^|[\s/&;|])(?:python(?:3|3\.\d+)?|node|ruby|perl|powershell|pwsh|sh|bash)(?:\.exe)?\s/i;
 const SHELL_REDIRECT_RE = /(?:^|[^0-9])>>?(?!\s*\/dev\/null\b)/;
@@ -355,6 +356,10 @@ function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
       if (sub === "config") {
         const rest = seg.slice(j + 1);
         return rest.some((t) => /^-(?:l|-list|-get|-get-all)$/i.test(t));
+      }
+      if (sub === "worktree") {
+        const rest = seg.slice(j + 1);
+        return rest[0]?.toLowerCase() === "list";
       }
       return false;
     }
@@ -695,6 +700,8 @@ export class CodingAdviserGate {
       if (calls.length > 1) return blocked("consult_must_be_alone", "请单独调用 consult，不要与编码修改或交付同批发出。");
       if (calls[0].arguments?.role === "verifier" && workPending)
         return blocked("coding_verify_pending", "还有未交回的专家、问题或后台命令；先等待实际回执，再验证当前版本。");
+      if (calls[0].arguments?.role === "planner" && workPending)
+        return blocked("coding_plan_pending", "还有未交回的专家或后台命令（如仓库克隆、附件准备）；先等待实际回执就位，再咨询规划器制定方案。");
       return;
     }
     if (!coding || calls.every(c => ["task_ask_user", "task_request_approval", "task_wait", "task_reschedule"].includes(c.name))) return;
@@ -702,6 +709,8 @@ export class CodingAdviserGate {
     const live = () => this.isLive(task, scope, signal);
     if (s.plan !== scope || (this.root.codingDesignV2 ? !s.design : !s.legacyPlan)) {
       if (this.root.codingDesignV2 && calls.every(c => isPrePlanAllowedCall(c, windows))) return;
+      if (this.root.codingDesignV2 && workPending)
+        return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位后再规划和实施。");
       const planned = await this.runPlanner(task, s, scope, signal);
       if ("value" in planned) return planned;
       const { note, design, recon, meta } = planned;

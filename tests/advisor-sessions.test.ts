@@ -760,10 +760,20 @@ test("V2 coding gate allows pre-plan attachment downloads/extraction into temp d
       "tar -xzf .tmp/icons.tar.gz -C .tmp/extracted",
       'wget -q -O "$TMPDIR/spec.zip" "https://example.com/spec.zip"',
       "cd .tmp/icons && curl -sSLO https://example.com/a.png",
+      `git -C ${workDir} grep -n --recurse-submodules -E "OpinionsSources|DataMap"`,
+      `git -C ${workDir} ls-tree HEAD`,
+      `git -C ${workDir} worktree list`,
     ]) {
       assert.equal(await gate.before(t, [{ id: "ok", name: "bash", arguments: { command: cmd } }], sig), undefined, `should allow pre-plan cmd: ${cmd}`);
     }
     assert.equal(plans, 0);
+
+    // While background recon (e.g. git clone) is still pending, planner consult and mutating gate both wait with coding_plan_pending instead of running a blind planner turn.
+    const pendingConsult = await gate.before(t, [{ id: "p-wait", name: "consult", arguments: { role: "planner", question: "制定方案" } }], sig, true);
+    assert.equal(pendingConsult?.value.code, "coding_plan_pending");
+    const pendingWrite = await gate.before(t, [{ id: "w-wait", name: "write", arguments: { path: join(workDir, "src", "a.ts"), content: "export const a = 1;\n" } }], sig, true);
+    assert.equal(pendingWrite?.value.code, "coding_plan_pending");
+    assert.equal(plans, 0, "pending background recon must not waste a planner invocation");
 
     for (const unsafeCmd of [
       'curl -sSL -o src/app.ts "https://example.com/app.ts"',
@@ -801,8 +811,9 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
   const { PLAN_REQUEST, parsePlannerOutput } = await import("../server/core/coding-design");
   const { savedCodingDesign } = await import("../server/core/coding-adviser-gate");
 
-  // 1. PLAN_REQUEST explicitly documents needs_recon and basis constraints against non-code implementation criteria.
+  // 1. PLAN_REQUEST explicitly documents needs_recon, greenfield exclusion, and basis constraints against non-code implementation criteria.
   assert.match(PLAN_REQUEST, /"status":"needs_recon"/);
+  assert.match(PLAN_REQUEST, /从零新建项目、独立脚本或全新页面.*不得因目录为空而返回 needs_recon/);
   assert.match(PLAN_REQUEST, /严禁把探索步骤、图片\/图标等二进制素材、浏览器页面\/网络截图或 git status\/分支状态标为 implementation/);
   const parsedRecon = parsePlannerOutput(JSON.stringify({
     status: "needs_recon",
