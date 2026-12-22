@@ -3,7 +3,7 @@ import { filterRetiredRows, modelHistoryMessage, modelHistoryRows, retiredContex
 import { interimDisplay, currentInterim } from "./interim-delivery";
 import { alignmentEnabled, requirementView } from "./requirement-alignment";
 import type { Engine } from "./engine";
-import { ended, isScheduleTemplate, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
+import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
 import { isUnreadMessage, type Message, type Session } from "./store";
 import { nameKey, parseMentions } from "./names";
@@ -2055,10 +2055,7 @@ export class Groups {
     if (human && (intent === "work" || intent === "manage")) {
       if (bound) {
         if (bound.employeeId === member.id) {
-          const stoppedNonTemplate = bound.task.status === "stopped" && !isScheduleTemplate(bound.task);
-          const followUp =
-            isTerminalTaskStatus(bound.task.status) ||
-            (stoppedNonTemplate && intent === "work");
+          const followUp = isTerminalTaskStatus(bound.task.status);
           mode = followUp && canStart ? "work" : "manage";
         }
       } else if (!trigger.newTask && (intent === "manage" || trigger.taskRefs?.length)) {
@@ -2141,9 +2138,7 @@ export class Groups {
     };
     const limits = mode === "read" ? "仅回应或只读查询，不得派单或修改任务。"
       : mode === "answer" ? "仅可针对本条用户回答回复当前等待中的问题，不得另派。"
-      : mode === "manage" ? (bound?.task.status === "stopped" && !isScheduleTemplate(bound.task)
-          ? "仅可按用户原话操作已有已停止任务，不得另派。按原计划无修改断点继续请调用 employee_task_manage(resume) 且不带 supplement；不可对已停止任务原地追加新要求。"
-          : "仅可按用户原话操作已有任务，不得另派。补充范围用 employee_task_manage 的 resume 一次写全，运行或恢复排队时也可追加。") +
+      : mode === "manage" ? "仅可按用户原话操作已有任务，不得另派。补充范围用 employee_task_manage 的 resume 一次写全，运行或恢复排队时也可追加。" +
         "若核对后确认没有匹配的在办任务需要修改，请简明说明原因并引导用户点击「新开任务」或发送 /new @" + member.name + " 加具体需求新建独立任务。" +
         (dispatch.canDelegate ? "补充之前的分工时，可用 employee_task_delegate 指定原任务 ID。" : "")
       : (bound ? "仅允许基于当前任务建链。" : "仅限本次明确要求的工作。") +
