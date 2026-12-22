@@ -447,3 +447,77 @@ test("a delivered clarification list prompts for answers without treating exampl
   assert.doesNotMatch(message, /密码|其他示例|依据见图/);
   assert.doesNotMatch(deliveryNotice({ summary: "示例。", deliverable: "~~~\n"+report+"\n~~~" }).text, /项待你确认/);
 });
+
+const proseDecision = "已核对两个页面。\n\n## 需要你定的一件事\n\n共享组件的缺陷要不要一起修？两种做法：\n\n" +
+  "1. **保持现状**：仅记录限制。\n2. **修改组件**：调整 `Picker` 的判断，会影响其他页面。\n\n不说的话按 1 交付。";
+
+test("a plain decision at turn end pauses before recovery, notifies once and resumes with the selected scope", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  f.emp.runtime.run = async session => {
+    await f.store.append(session, { role: "assistant", model: "p/t", text: "检查结果。".repeat(70) + "\n" + proseDecision });
+  };
+  await f.emp.run(await f.task());
+  const held = await f.task();
+  assert.equal(held.status, "waiting", held.result);
+  assert.equal(held.waiting, "共享组件的缺陷要不要一起修？");
+  assert(!held.recovery && !held.completion && !held.unverifiedDraftVersion);
+  assert.equal(held.waitingAssist?.kind, "choice");
+  assert.deepEqual(held.waitingAssist?.options, [
+    { label: "1. 保持现状", description: "仅记录限制。" },
+    { label: "2. 修改组件", description: "调整 Picker 的判断，会影响其他页面。" },
+  ]);
+  const notices = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].deliveryVersion?.id, held.reviewHold?.versionId);
+  assert.match(notices[0].text!, /要不要一起修/);
+  assert.match(notices[0].text!, /修改组件.*影响其他页面/);
+  assert.equal(notices[0].decisionSeq, held.attentionSeq);
+  assert(held.attentionSeq);
+  assert.doesNotMatch(notices[0].text!, /不说的话|重试复核|继续补证/);
+  const { assistChoicePayload } = await import("../shared/task-assist");
+  const assistChoice = assistChoicePayload(held, { selectedOptions: [1] });
+  await f.control({ action: "answer", text: "2", assistChoice });
+  const resumed = await f.task();
+  assert.equal(resumed.status, "queued");
+  assert.match(resumed.answer!, /会影响其他页面。\n.*答：2. 修改组件/);
+  assert(!resumed.reviewHold && !resumed.approvedPartial && !resumed.deliverable && !resumed.completion);
+});
+
+test("a decision sent directly for review is held before the judge, with no duplicate prompt on stale resubmission", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const row = await f.store.append(f.session.id, { role: "assistant", model: "p/t", text: proseDecision });
+  const submit = () => f.emp.execute(f.id, { action: "complete", text: "核对过页面", deliverableRef: [row.seq] },
+    undefined, undefined, [], undefined, { deliveryReview: f.allow });
+  assert.equal((await submit()).value.code, "delivery_decision_required");
+  assert.equal((await f.task()).waitingAssist?.kind, "choice");
+  f.emp.busy.delete(f.id);
+  await f.control({ action: "answer", text: "只修第一个页面" });
+  await f.emp.update(s => { f.emp.task(s, f.id).status = "running"; });
+  f.emp.busy.set(f.id, { session: f.session.id, computer: false });
+  assert.equal((await submit()).value.code, "delivery_decision_answered");
+  assert.equal(f.asks.length, 0);
+  assert.equal((await f.task()).deliveryVersions?.length, 1);
+});
+
+test("ordinary comparisons, examples, credentials and partial approvals never become inferred choices", async () => {
+  const { deliveryChoice } = await import("../server/core/delivery-questions");
+  for (const report of [proseDecision.replace("需要你定的一件事", "可选方案"), "~~~\n" + proseDecision + "\n~~~",
+    proseDecision.replace(/^/gm, "> "), proseDecision.replace("保持现状", "提供验证码"),
+    proseDecision.replace("修改组件", "接受部分交付"), proseDecision.replace("2. ", "3. ")])
+    assert.equal(deliveryChoice(report), undefined);
+});
+
+test("an unavailable judge still exposes the report's clarification fields and the correct retry action", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const row = await f.store.append(f.session.id, { role: "assistant", model: "p/t", text: "## 待澄清清单\nA. 哪些页面需要修改？" });
+  await f.emp.execute(f.id, { action: "complete", text: "核对过页面", deliverableRef: [row.seq] },
+    undefined, undefined, [], undefined, { deliveryReview: f.reviewer(() =>
+      JSON.stringify({ passed: true, basis: "receipts", refs: ["main#99999"], missing: [] })) });
+  const held = await f.task();
+  assert.equal(held.waitingAssist?.kind, "form");
+  assert.match(held.waiting!, /哪些页面需要修改/);
+  assert.equal(held.waitingAssist?.quickActions?.[0].reply, "重试复核");
+});

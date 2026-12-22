@@ -950,9 +950,9 @@ test("scopeReview supports earlier authenticated supplements, quote normalizatio
 
     // Resolving w1 with a fresh completed post-gap stage receipt passes and records resolved.
     const stage2Ref = stage2.id + "#" + stage2Proof.seq;
-    const withResolved = await reviewer(() => JSON.stringify({
-      passed: true, basis: "receipts", refs: [stage2Ref],
-      resolved: [{ id: "w1", refs: [stage2Ref] }], missing: [],
+    const withResolved = await reviewer(input => JSON.stringify({
+      passed: true, basis: "receipts", refs: [stage2.id.slice(0, 12) + "#" + stage2Proof.seq],
+      resolved: [{ id: "w1", refs: [input.receipts.find((p: Proof) => p.ref === stage2Ref).cite] }], missing: [],
     })).check(task, rows, delivery);
     assert.equal(withResolved.passed, true);
     assert.deepEqual(withResolved.resolved, [{ id: "w1", refs: [stage2Ref] }]);
@@ -1197,4 +1197,75 @@ test("new evidence on the same report carries changed limitations into the incre
   assert.deepEqual(calls[1].newRefs, ["main#2"]);
   assert.deepEqual(calls[1].previousCaveats, first.caveats);
   assert.deepEqual(calls[1].proposal.caveats, next.caveats);
+});
+
+test("section citations, unique expert prefixes and padded transcript labels resolve only to successful sampled receipts", async t => {
+  const { receiptNamespaces } = await import("../server/core/delivery-evidence");
+  const { ReviewReferences } = await import("../server/core/review-references");
+  const samples = [
+    { ref: "main#21", ok: true }, { ref: "ef01-stage#21", ok: true }, { ref: "aaaa-first#18", ok: true },
+    { ref: "main#17", ok: false }, { ref: "ef01-stage#22", ok: true },
+  ];
+  const sources = receiptNamespaces([...samples, { ref: "aaaa-second#23" }, { ref: "other#17" }]);
+  const citations = new ReviewReferences(samples, sources);
+  assert.deepEqual(citations.label(samples).map((p: any) => p.cite), ["R1", "R2", "R3", undefined, "R5"]);
+  assert.deepEqual(citations.normalize(["R2", "ef01#21", "ef01…#21", "ef01 m21", "[R2]", "m00021", "#22"]),
+    [...Array(5).fill("ef01-stage#21"), "main#21", "ef01-stage#22"]);
+  const invalid = ["aaaa#18", "ef0#21", "m21", "#21", "#17", "R4", "R6", "other#17", "main#17", "ef01#99"];
+  assert.deepEqual(citations.normalize(invalid), invalid);
+  const valid = new Set(samples.filter(p => p.ok).map(p => p.ref));
+  for (const value of [...invalid, "R1、R4", "R1 andR999", "R2 + unknown", "R3-R5", "R1 / #21", {}, 1]) {
+    await assert.rejects(citations.repair(["main#21", value], valid, async () => assert.fail("cannot guess evidence")),
+      { code: "invalid_refs" });
+  }
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [{ role: "tool", name: "read", seq: 21, text: "订单页" }];
+  const decision = await reviewer(input => verdict([input.receipts[0].cite])).check(task, rows, delivery);
+  assert(decision.passed);
+  assert.deepEqual(decision.refs, ["main#21"]);
+});
+
+test("malformed lists get one isolated formatting request, with no authority to change a finding or its sources", async t => {
+  const { store, root, signal, task, redact } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [
+    { role: "tool", name: "read", seq: 18, text: "private observation" },
+    { role: "tool", name: "read", seq: 19, text: "another observation" },
+  ];
+  for (const mode of ["valid", "invent", "drop", "verdict", "timeout", "unknown"]) {
+    const attempts: import("../server/core/review-requests").ReviewAttempt[] = [];
+    const packets: any[] = [];
+    const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, retry, progress) => {
+      const input = JSON.parse(raw);
+      packets.push({ input, retry, repair: !!progress.referenceRepair });
+      progress.select("fixture", true);
+      if (packets.length === 1) {
+        return JSON.stringify({ passed: false, basis: "receipts", refs: [mode === "unknown" ? "R9999" : "回执 [R1]、[R2]"],
+          missing: ["还缺汇总"], interim: { facts: [{ text: "已核对两个来源", refs: ["R1"] }], limits: [{ index: 1, text: "缺汇总" }] } });
+      }
+      if (mode === "timeout") throw new DOMException("untrusted response", "TimeoutError");
+      return JSON.stringify({ refs: [mode === "invent" ? ["R1", "R3"] : mode === "drop" ? ["R1"] : ["R1", "R2"]],
+        ...(mode === "verdict" && { passed: true, missing: [] }) });
+    }, redact);
+    const decision = await review.check(task, rows, delivery, attempts);
+    assert.equal(decision.passed, false);
+    assert.equal(packets.length, mode === "unknown" ? 1 : 2);
+    assert(!JSON.stringify(attempts).match(/private|untrusted|还缺汇总|回执/));
+    assert.equal(attempts.length, packets.length);
+    if (mode !== "unknown") {
+      assert.deepEqual(packets[1], { input: { groups: ["回执 [R1]、[R2]"] }, retry: false, repair: true });
+      assert.equal(attempts[1].referenceRepair, true);
+    }
+    if (mode === "valid") {
+      assert("refs" in decision);
+      assert.deepEqual(decision.missing, ["还缺汇总"]);
+      assert.deepEqual(new Set(decision.refs), new Set(["main#18", "main#19"]));
+      assert.deepEqual(decision.interim?.facts[0].refs, [packets[0].input.receipts[0].ref]);
+      assert.equal(attempts[0].verdict, "gaps");
+    } else {
+      assert("unavailable" in decision && decision.unavailable);
+      assert.equal(attempts.at(-1)?.failure, "invalid_refs");
+    }
+  }
 });

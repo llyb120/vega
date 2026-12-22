@@ -59,13 +59,14 @@ export class ReviewDecisionError extends Error {
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
   precheck?: boolean; disposition?: true; reusedReceipts?: number;
-  reducedThinking?: boolean; verdict?: "passed" | "gaps";
+  referenceRepair?: true; reducedThinking?: boolean; verdict?: "passed" | "gaps";
   precheckResult?: "checked" | "gaps" | "superseded" | "unsupported"; verifiedReceipts?: number;
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
   outcome: "received" | "reused" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "handoff" | "upstream_timeout";
 };
 type Progress = {
+  referenceRepair?: true;
   reducedThinking?: boolean;
   select: (model: string, hasBackup?: boolean) => void;
   failure: (error: unknown) => void;
@@ -121,11 +122,13 @@ export class ReviewRequests {
     }
   }
 
-  async decide<T>(input: string, section: number, parse: (reply: string) => T): Promise<T> {
+  async decide<T>(input: string, section: number, parse: (reply: string) => T | Promise<T>): Promise<T> {
     const reply = await this.request(input, section);
     try {
-      return parse(reply);
+      return await parse(reply);
     } catch (error) {
+      this.signal.throwIfAborted();
+      if (isTokenBudgetTrippedError(error)) throw error;
       const attempt = this.attempts.findLast(a => !!a.precheck === this.precheck && a.section === section);
       if (attempt) {
         attempt.failure = error instanceof ReviewDecisionError ? error.code : "invalid";
@@ -135,13 +138,25 @@ export class ReviewRequests {
     }
   }
 
-  private async run(input: string, section: number, retry: boolean, reducedThinking = false) {
+  // No provider fan-out, handoff or same-model retry. The parent deadline
+  // still wins when less than one short formatting window remains.
+  async repairReferences(input: string, section: number) {
+    try {
+      return await this.run(input, section, false, false, true);
+    } catch (error) {
+      this.signal.throwIfAborted();
+      if (isTokenBudgetTrippedError(error)) throw error;
+      throw new ReviewDecisionError("invalid_refs");
+    }
+  }
+
+  private async run(input: string, section: number, retry: boolean, reducedThinking = false, referenceRepair = false) {
     this.signal.throwIfAborted();
     const idle = new AbortController();
-    const signal = AbortSignal.any([this.signal, idle.signal]);
+    const signal = AbortSignal.any([this.signal, idle.signal, ...(referenceRepair ? [AbortSignal.timeout(8000)] : [])]);
     const record = (): ReviewAttempt => {
       const row: ReviewAttempt = { section, retry, ...(this.precheck && { precheck: true }),
-        ...(reducedThinking && { reducedThinking }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
+        ...(referenceRepair && { referenceRepair: true }), ...(reducedThinking && { reducedThinking }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
       this.attempts.push(row);
       return row;
     };
@@ -155,7 +170,7 @@ export class ReviewRequests {
     let timer = setTimeout(checkIdle, IDLE_MS);
     let handoff: NodeJS.Timeout | undefined;
     const progress: Progress = {
-      reducedThinking,
+      reducedThinking, ...(referenceRepair && { referenceRepair: true }),
       select: (model, hasBackup) => {
         if (settled || signal.aborted) return;
         // An immediate provider error may switch models inside the same time window.
@@ -169,7 +184,7 @@ export class ReviewRequests {
         attempt.model = model;
         clearTimeout(handoff);
         this.primarySections.delete(section);
-        if (!this.precheck && !retry && hasBackup) {
+        if (!referenceRepair && !this.precheck && !retry && hasBackup) {
           this.primarySections.add(section);
           const remaining = this.handoffAt - Date.now();
           const rotate = () => idle.abort(new ReviewTimeout("handoff"));

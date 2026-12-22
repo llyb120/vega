@@ -9,6 +9,7 @@ import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import StepOutput from "./StepOutput.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
+import { assistChoicePayload } from "../../shared/task-assist";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { taskLabel, taskTone, shortTime } from "./task-status";
@@ -42,6 +43,7 @@ const props = defineProps({
   loadTask: Function,
   reportApi: Function,
   canAcceptInterim: Boolean,
+  canAnswer: Boolean,
   quotable: Boolean,
   rememberable: Boolean,
   rememberAction: Function,
@@ -254,6 +256,34 @@ const canReviewReport = computed(() => {
   return props.reportApi && props.employeeId && props.message.delivery && snapshot?.id &&
     (snapshot.status === "done" || receipt.value) && statusOf(snapshot) === "done";
 });
+// Use the live task for the labels and the bound reply. Earlier messages
+// for the same task must never pick up a later question's buttons.
+const answering = ref(false), answeredNotice = ref(""), choiceError = ref("");
+const choiceTask = computed(() => {
+  const m = props.message;
+  if (!m.decisionSeq || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
+      answeredNotice.value === m.taskNoticeId || linkedTaskSnapshot.value?.status !== "waiting") return;
+  const t = taskInfoOf(linkedTaskId.value), assist = t?.waitingAssist;
+  if (t?.status !== "waiting" || t.attentionSeq !== m.decisionSeq || !(props.groupId ? t.canApprove : props.canAnswer) ||
+      (props.groupId && t.employeeId !== props.employeeId) || assist?.kind !== "choice" || assist.multiSelect ||
+      assist.fields?.length || !assist.options?.length || assist.options.some(o => o.needsDetail || o.partialDelivery)) return;
+  return t;
+});
+async function answerChoice(index) {
+  const task = choiceTask.value, notice = props.message.taskNoticeId;
+  if (answering.value || !task) return;
+  const text = task.waitingAssist.options[index].label;
+  const assistChoice = assistChoicePayload(task, { selectedOptions: [index] });
+  answering.value = true;
+  choiceError.value = "";
+  try {
+    await props.reportApi(reportPath(task.id, true), "POST", { id: task.id, action: "answer", text, assistChoice });
+    answeredNotice.value = notice;
+  } catch (error) {
+    if (props.message.taskNoticeId === notice) choiceError.value = error?.message || "未能提交选择，请查看最新任务状态。";
+  } finally { answering.value = false; }
+}
+watch(() => props.message.taskNoticeId, () => { choiceError.value = ""; });
 const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = ref("");
 const offered = computed(() => {
   const t = linkedTask.value, v = props.message.interimVersion;
@@ -506,6 +536,14 @@ onBeforeUnmount(() => {
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
           <PreviewCard v-if="stepOutput.preview" :preview="stepOutput.preview" />
         </template>
+        <div v-if="choiceTask" class="chat-decisions" role="group" aria-label="选择方案并继续">
+          <button v-for="(opt, idx) in choiceTask.waitingAssist.options" :key="idx" type="button"
+            class="chat-decision" :disabled="answering" @click="answerChoice(idx)">
+            <strong>{{ opt.label }}</strong>
+            <span v-if="opt.description && !choiceTask.waitingAssist.reviewDraft">{{ opt.description }}</span>
+          </button>
+        </div>
+        <p v-if="choiceTask && choiceError" class="chat-export-error" role="alert">{{ choiceError }}</p>
         <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
         <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">
@@ -701,6 +739,10 @@ onBeforeUnmount(() => {
 .chat-bubble-link > .icon-svg:last-child { color: var(--faint); }
 .chat-bubble-link > .badge { flex: none; }
 .chat-version-link { justify-self: start; width: auto; max-width: 100%; margin: 0; padding-inline: 7px; background: var(--accent-softer); font-variant-numeric: tabular-nums; }
+.chat-decisions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
+.chat-decision { display: grid; gap: 4px; min-height: 36px; height: auto; padding: 8px 12px; text-align: left; white-space: normal; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text-1); }
+.chat-decision span { color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.chat-decision:hover:not(:disabled), .chat-decision:focus-visible { border-color: var(--accent); background: var(--accent-soft); }
 .chat-quick-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
 .chat-quick-action { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-1); font-size: 12px; font-weight: 550; }
 .chat-quick-action.primary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }

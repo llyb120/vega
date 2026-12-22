@@ -67,6 +67,28 @@ export function isSource(proof: Observation) {
   return proof.ok && !proof.readBackOf && !proof.checksDelivery && proof.tool !== "write" && proof.tool !== "edit";
 }
 
+// Use the same namespace rules for sampling and verdicts. Even an omitted
+// or failed observation can make a short identifier ambiguous.
+export function receiptNamespaces(selected: readonly { ref: string }[]) {
+  const stages = new Set(selected.map(p => p.ref.split("#")[0]));
+  const experts = [...stages].filter(id => id !== "main");
+  const resolve = (id: string) => {
+    if (stages.has(id)) return id;
+    if (id.length < 4) return;
+    const matches = experts.filter(stage => stage.startsWith(id));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  // Short transcript labels (m42) differ from padded main-context labels
+  // (m00042). Only retrieve an unqualified short label from a unique source.
+  // Index failed observations too: a collision must not redirect a failed cite.
+  const unique = new Map<string, string | undefined>();
+  for (const p of selected) {
+    const [id, n] = p.ref.split("#");
+    unique.set(n, unique.has(n) ? undefined : id);
+  }
+  return { stages, experts, resolve, unique };
+}
+
 // Only resolve against the host's current-cycle observations. A bare #n in
 // evidence needs an unambiguous namespace. Markdown headings are not citations.
 export function citedSources<T extends Observation>(selected: T[], evidence: string, body: string) {
@@ -76,25 +98,10 @@ export function citedSources<T extends Observation>(selected: T[], evidence: str
     // Follow an actual job completion. Its own ref is the only citable receipt.
     for (const start of p.completedFor || []) index.set(start, p);
   }
-  const stages = new Set(selected.map(p => p.ref.split("#")[0]));
-  const experts = [...stages].filter(id => id !== "main");
-  const resolve = (id: string) => {
-    if (stages.has(id)) return id;
-    if (id.length < 4) return;
-    const matches = experts.filter(stage => stage.startsWith(id));
-    return matches.length === 1 ? matches[0] : undefined;
-  };
+  const { stages, experts, resolve, unique } = receiptNamespaces(selected);
   const named = experts.filter(id => evidence.includes(id));
   const implicit = named.length === 1 ? named[0] : stages.size === 1 ? [...stages][0] : undefined;
   const cites = new Set<T>();
-  // Short transcript labels (m42) differ from padded main-context labels
-  // (m00042). Only retrieve an unqualified short label from a unique source.
-  // Index failed observations too: a collision must not redirect a failed cite.
-  const unique = new Map<string, string | undefined>();
-  for (const p of selected) {
-    const [id, n] = p.ref.split("#");
-    unique.set(n, unique.has(n) ? undefined : id);
-  }
   for (const [text, fallback, allowBare] of [[evidence, implicit, true], [body, undefined, false]] as const) {
     let priorEnd = -1, priorSource: string | undefined;
     for (const hit of text.matchAll(/(?<![\w#.-])(?:([\w-]+)(?:…|\.{3})?(?=#)|([a-fA-F0-9]{4,}|main)[ \t]+(?=m\d))?([#m])(\d{1,10})(?!\w)/g)) {

@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger, isCheckCommand, summarizeShellCommand, type RequestedChecks } from "./agent-phase";
 import { checkLabel } from "./coding-receipt-scope";
-import { browserMatches, citedSources, isSource, linkEvidence, pageExcerpt, phaseResult, renderedPage } from "./delivery-evidence";
-import { checkInventory, parseDecision, receipts, reviewAnswer, type Proof } from "./delivery-review";
+import { browserMatches, citedSources, receiptNamespaces, isSource, linkEvidence, pageExcerpt, phaseResult, renderedPage } from "./delivery-evidence";
+import { checkInventory, decisionFields, parseDecision, receipts, reviewAnswer, type Proof } from "./delivery-review";
 import type { Task } from "./employee";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import { framePinnedCommits } from "./frame-evidence";
 import { modelHistoryRows, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { CITATION_RULE, ReviewReferences } from "./review-references";
 import { ReviewRequests, type ReviewAttempt, type ReviewRequest } from "./review-requests";
 import { REVIEW_LEDGER_KIND, type Call, type Message, type Session, type Store } from "./store";
 import type { Outcome } from "./tools";
@@ -18,7 +19,8 @@ export const PRECHECK_RULES = [
   "只核对新增的 covers 对象和引用原文、结果及检查命令是否相符。逐项核对对象、字段、单位和上下文，不得跨行套用。截图地址不证明画面内容，须用页面可见原文或同页原始回执。缺乏依据或有冲突时指出具体缺口。",
   "逐批只核实已提交的局部结论；浏览记录不是结论，未出现的文字不能证明整页不存在该项。",
   "不因其他工作尚未结束、未撰写最终报告而退回。仅返回 JSON，refs 逐条列出实际核实的成功回执。若部分有缺口，返回 passed:false，在 verifiedRefs 中单列其余完整核实、无矛盾的回执。涉及缺口、部分核实或有疑问的编号一律不得列入。",
-  '{"passed":true,"basis":"receipts","refs":["main#12"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["具体冲突或缺口"]}',
+  CITATION_RULE,
+  '{"passed":true,"basis":"receipts","refs":["R1"],"missing":[]} 或 {"passed":false,"basis":"receipts","refs":[],"missing":["具体冲突或缺口"]}',
 ].join("\n");
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -393,16 +395,18 @@ export class EarlyReview {
       return { ...p, ...(checked && p.tool === "bash_poll" && { check: checked.command }),
         result: text.length <= 800 ? text : excerpt || p.result };
     });
+    const citations = new ReviewReferences(relevant, receiptNamespaces(proofs));
     const input = JSON.stringify(this.redact.value({ user: task.text, supplement: reviewAnswer(task),
-      result, checks: [...commands], receipts: observations }));
+      result, checks: [...commands], receipts: citations.label(observations) }));
     const request = new ReviewRequests(signal, this.ask, this.attempts, true);
     try {
       const decision = await request.decide(input, section, reply => {
-        const verdict = parseDecision(reply, refs, [], "");
+        const fields = decisionFields(reply, citations);
+        const verdict = parseDecision(fields, refs, [], "");
         if (verdict.passed) return verdict;
         // Refusal refs may identify contradictory receipts. Only a separately
         // specified and fully in-batch subset can retain a precheck hint.
-        const verified = JSON.parse(reply.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/g, "")).verifiedRefs;
+        const verified = citations.normalize(fields.verifiedRefs);
         return { ...verdict, refs: Array.isArray(verified) && verified.length < refs.size &&
           verified.every(ref => typeof ref === "string" && refs.has(ref) && !verdict.refs.includes(ref)) ? verified as string[] : [] };
       }).catch(error => {

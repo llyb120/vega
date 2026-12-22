@@ -619,8 +619,8 @@ test("partial precheck keeps only explicitly verified rows, retains gaps and sti
   const target = JSON.stringify({ value: { rows: "R".repeat(2300), metricCount: 18, locale: "en-GB" } });
   await store.append(child.id, { role: "tool", name: "browser_eval", text: target });
   await store.append(child.id, { role: "tool", name: "browser_eval", text: '{"value":"other"}' });
-  respond(async () => JSON.stringify({ passed: false, basis: "receipts", refs: [child.id+"#3"],
-    verifiedRefs: [child.id+"#2"], missing: ["另一个筛选项缺证据"] }));
+  respond(async packet => JSON.stringify({ passed: false, basis: "receipts", refs: [child.id.slice(0, 4)+"#3"],
+    verifiedRefs: [packet.receipts.find((p: Proof) => p.ref === child.id+"#2").cite], missing: ["另一个筛选项缺证据"] }));
   early.phase(child.id, "m2 的 metricCount 是 18，m3 是筛选结果");
   await tick();
   assert.equal(requests[0].receipts.find((p: Proof) => p.ref === child.id+"#2").result, target);

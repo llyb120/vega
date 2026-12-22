@@ -26,7 +26,7 @@ import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
-import { deliveryQuestions, questionNotice } from "./delivery-questions";
+import { choicePrompt, deliveryChoice, deliveryQuestions, questionNotice } from "./delivery-questions";
 import { readDeliveryVersion, removeDeliveryVersions, saveDeliveryVersion, versionNotice, versionText, VersionFiles, type DeliveryVersion } from "./delivery-versions";
 import { PARTIAL_OFFER_KIND, PARTIAL_OFFER_STALE, PARTIAL_REVIEW_REQUIRED, PARTIAL_REVIEW_INSTRUCTION, UNVERIFIED_DRAFT_KIND, UNVERIFIED_DRAFT_STALE, isRiskPartial, partialDigest, partialFence, partialFileDigest, type ReviewedPartial, type UnverifiedDraftOffer } from "./partial-delivery";
 import { promptRoute } from "./prompt-route";
@@ -348,7 +348,7 @@ export type Task = Obj & TaskChainFields & {
   deliveryVersions?: DeliveryVersion[];
   codingPreviewAttempt?: string;
   acceptedInterim?: string;
-  reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean; versionId?: string };
+  reviewHold?: { session: string; revision: number; refs: number[]; repair?: boolean; decision?: true; versionId?: string };
   unverifiedDraftVersion?: string;
   acceptedUnverifiedDraft?: string;
   reviewReminder?: { start: number; digest: string };
@@ -3025,6 +3025,37 @@ export class Employee {
     }
     return this.runtime.client ? this.runtime.client(ownerId, waitClient)?.clientId === waitClient : true;
   }
+  private async holdTurnDecision(s: EmployeeState, t: Task, seq: number, report: string) {
+    const choice = deliveryChoice(report);
+    if (!choice || !t.workSession || reviewAnswer(t).includes("你问：" + choicePrompt(choice.question, choice.assist) + "\n")) return false;
+    const { rows } = await modelHistoryRows(this.store, t.workSession);
+    if (rows.at(-1)?.seq !== seq || (await this.collectTaskGitAudit(t, rows)).unapprovedHighRisk.length) return false;
+    return this.holdDeliveryChoice(s, t, choice, [seq], versionText("", report));
+  }
+
+  // A prose decision is recoverable at both boundaries: a plain turn that
+  // would otherwise be nudged into task_complete, and an explicit proposal.
+  private async holdDeliveryChoice(s: EmployeeState, t: Task, choice: NonNullable<ReturnType<typeof deliveryChoice>>,
+    refs: number[], text: string, files?: VersionFiles) {
+    if (!t.workSession || t.status !== "running" || t.supplementPending || t.silent || t.novaVerify ||
+        t.schedule?.repeat || t.scheduleTemplateId || t.partialDelivery || t.pendingActionApproval || t.pendingGitDivergence ||
+        Object.keys(t.blockedActions || {}).length || !await interimEnabled(this.store, t, this.employeeId)) return false;
+    const saved = await saveDeliveryVersion(this.store, this.employeeId, t, text, "draft", files);
+    if (!saved) return false;
+    this.clearRecovery(t);
+    await this.discardUnverifiedDraft(t);
+    delete t.waitStreak;
+    delete t.deliverableNeeded;
+    delete t.interimDelivery;
+    t.status = "waiting";
+    t.nextCheckAt = 0;
+    t.waiting = choice.question;
+    t.waitingAssist = { ...choice.assist, capturedAt: Date.now(), reviewDraft: true };
+    t.reviewHold = { session: t.workSession, revision: t.revision || 0, refs, decision: true, versionId: saved.version.id };
+    this.note(s, t, "help", "热心市民", t.waiting);
+    return true;
+  }
+
   private clearRecovery(t: Task) {
     delete t.idleTurnNudges;
     if (!t.recovery) return;
@@ -4886,6 +4917,23 @@ export class Employee {
               const archive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
               const summaryRaw = summary?.trim() || "";
               const deliverableRaw = cited.texts.join("\n\n");
+              const choice = execOpts?.deliveryReview && !gitUnapproved.length && !preGitAudit?.unapprovedHighRisk.length
+                ? deliveryChoice(deliverableRaw) : undefined;
+              if (choice) {
+                if (reviewAnswer(current).includes("你问：" + choicePrompt(choice.question, choice.assist) + "\n"))
+                  return { value: { ok: false, code: "delivery_decision_answered", next: "用户已经答复。按答复处理，移除已解决的提问后再送审，不要重复询问。" } };
+                const held = await this.update(async s => {
+                  const t = this.authorize(s, caller, a)!;
+                  execOpts!.deliveryReview!.assertActive();
+                  if (!t.workSession || t.workSession !== current.workSession || t.revision !== current.revision ||
+                      t.planRevision !== current.planRevision || t.cycleBoundarySeq !== current.cycleBoundarySeq ||
+                      t.group?.groupId !== current.group?.groupId ||
+                      (await modelHistoryRows(this.store, t.workSession)).revision !== preHistory?.revision) return false;
+                  return this.holdDeliveryChoice(s, t, choice, cited.refs,
+                    versionText(summaryRaw, deliverableRaw, caveatsCheck.caveats, versionFiles), versionFiles);
+                });
+                if (held) return { stop: true, value: { ok: false, code: "delivery_decision_required", next: "已发出选择卡，等待用户回复。" } };
+              }
               if (pendingPartial) {
                 const fence = await partialFence(this.store, this.employeeId, profileSnapshot!.ownerId, current,
                   principlesText(profileSnapshot!.instruction), cited.refs);
@@ -5075,7 +5123,7 @@ export class Employee {
                       ...(!unavailable && { repair: true }) };
                     t.waitingAssist = { title: unavailable ? "交付复核已暂停" : "交付仍有证据缺口", allowCustom: true,
                       reviewDraft: !!(cited.refs.length || stagedDraft), quickActions: [{ label: reply, reply, tone: "primary" }] };
-                    if (questions.length && !unavailable) {
+                    if (questions.length) {
                       // Keep the evidence hold. A form answer follows the usual
                       // supplement path and cannot authorize a partial delivery.
                       t.waiting = questionNotice(questions) + "\n\n**报告复核已暂停**\n\n" + t.waiting;
@@ -5083,7 +5131,7 @@ export class Employee {
                         ...t.waitingAssist, kind: "form", title: "有 " + questions.length + " 项待你确认",
                         hint: "可以只答其中几项。提交后按你的补充继续核查，不会自动接受草稿。",
                         fields: questions.map(q => ({ key: "question-" + q.id, label: q.id + " · " + q.title, type: "text" })),
-                        quickActions: [{ label: "先继续补证", reply }],
+                        quickActions: [{ label: unavailable ? "先重试复核" : "先继续补证", reply }],
                       };
                     }
                     delete t.waitStreak;
@@ -8004,7 +8052,12 @@ export class Employee {
               if (chosen) t.lastAssistChoice = chosen.receipt;
               else delete t.lastAssistChoice;
               const commandText = chosen ? chosen.single?.value || chosen.single?.label : answerText;
-              if (t.reviewHold) {
+              const decisionPrompt = t.reviewHold?.decision && t.waitingAssist
+                ? choicePrompt(t.waiting || "", t.waitingAssist) : undefined;
+              if (decisionPrompt) {
+                delete t.reviewHold;
+                delete t.reviewFailures;
+              } else if (t.reviewHold) {
                 const hold = t.reviewHold;
                 delete t.reviewHold;
                 delete t.reviewFailures;
@@ -8040,7 +8093,7 @@ export class Employee {
                 throw Error(PARTIAL_REVIEW_REQUIRED);
               const approvedSteps = settleAccepted ? unfinished : assistPartialSteps;
               t.revision = (t.revision || 0) + 1;
-              if (t.gateProgress) {
+              if (!decisionPrompt && t.gateProgress) {
                 const answeredAt = Date.now();
                 const planRows = Array.isArray(t.plan) ? (t.plan as Obj[]) : [];
                 for (const [stepKey, entry] of Object.entries(t.gateProgress)) {
@@ -8082,7 +8135,7 @@ export class Employee {
                 t.settlePreferred = false;
               }
               const reviewing = await interimEnabled(this.store, t, this.employeeId);
-              const response = `你问：${t.waiting}\n${owner.name || "用户"}答：${reviewing ? answerText : clip(answerText, 8000)}`;
+              const response = `你问：${decisionPrompt || t.waiting}\n${owner.name || "用户"}答：${reviewing ? answerText : clip(answerText, 8000)}`;
               // A clarification is an amendment. Do not overwrite earlier user constraints
               // or turn a transient host retry reminder into part of the request.
               const prior = reviewing || t.approvedPartial ? reviewAnswer(t) : "";
@@ -10805,6 +10858,9 @@ export class Employee {
                     }
                     // armSchedule clears the current cycle's quality, evidence and caveats.
                     if (t.schedule?.repeat) repeatDelivery = { ...t };
+                  } else if (reviewsDelivery && !computer && !suspension && session && t.workSession === session &&
+                      lastReply?.seq && authored(lastReply) && await this.holdTurnDecision(s, t, lastReply.seq, result)) {
+                    result = t.waiting!;
                   } else if (t.scheduleTemplateId && !t.settlePreferred) {
                     this.clearRecovery(t);
                     t.status = "done";
@@ -11045,8 +11101,11 @@ export class Employee {
           (task.status === "approval" && task.partialDelivery && !isRiskPartial(task) && latest.status === "partial"))
           ? latest : undefined;
         const held = task.status === "waiting" && task.reviewHold?.repair ? currentInterim(task) : undefined;
+        const decision = reviewsDelivery && task.status === "waiting" && task.waitingAssist?.kind === "choice"
+          ? task.waitingAssist : undefined;
+        const prompt = decision && task.reviewHold?.decision ? choicePrompt(task.waiting!, decision) : task.waiting;
         const body = adviserFailure ? String(task.result) : receipt?.body ||
-          (held ? interimText(held) + "\n\n" : "") + (task.waiting || task.approval || "需要处理。");
+          (held ? interimText(held) + "\n\n" : "") + (prompt || task.approval || "需要处理。");
         const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;
         const assistImages = !delivered && task.status === "waiting" && task.waitingAssist?.images?.length
           ? task.waitingAssist.images
@@ -11058,6 +11117,7 @@ export class Employee {
           role: "assistant",
           ...versionNotice(receipt?.text ?? ("**" + (adviserFailure ? "系统校验中断" : task.group ? "需要处理" : "需要你处理") + "**\n\n" + body), version),
           ...(held && { interimVersion: held.version, progress: true }),
+          ...(decision && { decisionSeq: task.attentionSeq }),
           ...(receipt && { deliveryQuality: receipt.partial ? "partial" : "full" }),
           ...(receipt?.inlineReport && !repeatDelivered && { inlineReport: receipt.inlineReport }),
           quote,

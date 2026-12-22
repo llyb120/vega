@@ -1447,6 +1447,7 @@ function getEmployeeScroll(key) {
                 :employee-id="employeeId"
                 :report-api="readonly ? undefined : api"
                 :can-accept-interim="canManage && !readonly"
+                :can-answer="canManage && !readonly"
                 :task-status="taskStatus"
                 :tasks="tasks"
                 :task-by-id="effectiveTaskById"

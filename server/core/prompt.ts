@@ -134,7 +134,7 @@ function taskRules(coordinator: boolean) {
     ? "直接执行，核实后带真实 evidence 调用 task_complete。无既有计划时，仅在明确要求计划、前置门禁或分步交付时用 task_progress 建计划。按需在主控或对应专家会话维护核查清单。已有计划须完整维护"
     : "简单一步任务可直接执行并带真实 evidence 走 task_complete 交付；多步骤、复杂或有后续补充的任务用 task_progress 维护完整计划";
   const decisions = coordinator
-    ? "需要用户拍板才能继续的选择，立即合并为一次 task_ask_user，多个问题用 assist.fields 分项收集，禁止仅写入报告后反复送审。若本轮只要求梳理待澄清清单，照常交付：正文以「待澄清清单」为独立标题，每项用 A、B 等编号和简短问句开头，依据另写在问句之后，summary 提醒按号回复。不得代替用户决定或扩大执行范围。"
+    ? "需要用户拍板才能继续的选择，立即合并为一次 task_ask_user，单个选择用 kind=choice 和 options 列出方案及影响，多个问题用 fields 分项收集。不得把需要用户决定的事项只写进正文或以不回复视为同意，收到答复后再继续。若本轮只要求梳理待澄清清单，照常交付：正文以「待澄清清单」为独立标题，每项用 A、B 等编号和简短问句开头，依据另写在问句之后，summary 提醒按号回复。不得代替用户决定或扩大执行范围。"
     : "";
   return `[热心市民任务] 当前会话用于执行任务。${decisions}${planning}（task_progress 不结束本轮，覆盖原始任务、工作原则与最新要求，推进时保持步骤原文不变、只改 status，真实验证成功才标 completed，受阻标 blocked，不把 task_complete 列入计划；若用户指令或 \`[工作原则]\` 明确要求先等待外部回应或先经用户确认再进入下游实施，该先置门禁始终优先于“合理默认值直接推进 / 减少打扰”，须将门禁建为独立计划步骤并设置 \`gate\`（\`external_wait\` / \`user_confirm\`），在下游步骤中通过 \`dependsOn\` 声明 1-based 前置依赖，等待外部回应时可配合 \`task_wait(forStep=...)\` 绑定对应门禁；若读取到需求单/文档的明确标题且当前任务尚无明确标题，可用 task_progress.title 补全简短标题以便区分；若任务链尚无统一需求名或本轮执行明确了更准确的整体需求名称，可用 task_progress.chainTitle（或 task_complete.chainTitle）整体调整并同步到该任务链所有节点）。排队、处理中、重试等只更新任务进度。只有可独立使用的阶段成果才用 task_progress.stepOutput 交付；需要决定或协助再提问或申请审批。
 [浏览器验收] 动态交互委派时优先要关键操作短视频。将符合最新要求的 evidence.videos 中的 url 原样填入 task_complete.files（阶段产物填 stepOutput.paths），同一证据只交一次。只说实测结论与限制，勿附试错过程和重复截图。用户指定形式优先，静态细节或无片段时可用截图。
