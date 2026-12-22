@@ -1407,10 +1407,9 @@ function selectTopic(selection) {
   const target = selection?.target;
   if (target?.view === "artifacts") {
     groupArtifactFocus.value = {
+      ...target,
       employeeId: selection.employeeId,
       taskId: selection.taskId,
-      step: target.step,
-      label: target.label,
       tick: ++groupArtifactFocusSeq,
     };
     if (same) {
@@ -1736,7 +1735,7 @@ function openTownTask(selection) {
     ? selection.returnLabel
     : (selection.preserveReturn ? (townTaskKey.value?.returnLabel || "") : "");
   const artifactTarget = selection?.target?.view === "artifacts"
-    ? { taskId: selection.taskId, step: selection.target.step, label: selection.target.label, tick: ++groupArtifactFocusSeq }
+    ? { ...selection.target, taskId: selection.taskId, tick: ++groupArtifactFocusSeq }
     : null;
   townTaskKey.value = { employeeId, taskId: selection.taskId, title: selection.title || "", returnLabel, artifactTarget };
   void loadTownTaskDetail();
@@ -2049,6 +2048,7 @@ onBeforeUnmount(() => {
                       :mood-weather="message.author?.kind === 'employee' && lastBotAvatarIndexById.get(message.author.id) === index ? weatherByEmployee.get(message.author.id) : ''"
                       :hidden-task-ids="cards?.hiddenTaskIds"
                       :hide-step-output="cards?.hideStepOutput"
+                      :hide-delivery-versions="readonly && !canOpen(message.author)"
                       :topic-context="topicContext"
                       :viewer-id="user?.id"
                       :group-id="groupId"

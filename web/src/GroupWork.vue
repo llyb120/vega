@@ -5,7 +5,7 @@ import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import GroupTaskListPanel from "./GroupTaskListPanel.vue";
-import { taskDisplayTitle } from "./conversation.js";
+import { hasChatArtifactTarget, taskDisplayTitle } from "./conversation.js";
 import { stopTaskFeedbackMessage } from "./stop-task-state.js";
 import { chainTasks } from "../../shared/task-chain";
 const GroupTerritoryMap = defineVaporAsyncComponent(() => import("./GroupTerritoryMap.vue"));
@@ -228,13 +228,7 @@ watch(() => props.members, (next, previous) => {
 watch(() => props.artifactFocus, (next) => {
   const key = selectedKey.value;
   if (!next || !key || (next.taskId && next.taskId !== key.task) || (next.employeeId && next.employeeId !== key.member)) return;
-  const outputs = selected.value?.id === key.task ? selected.value.stepOutputs : null;
-  const hasTarget = Array.isArray(outputs) && (
-    (next.step == null && !next.label)
-      ? outputs.length > 0
-      : outputs.some((o) => (next.step == null || o?.step === next.step) && (!next.label || o?.label === next.label))
-  );
-  if (!hasTarget) void loadDetail();
+  if (!hasChatArtifactTarget(selected.value, next)) void loadDetail();
 });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { details.cancel(); version++; window.removeEventListener("keydown", onGlobalKeydown); });

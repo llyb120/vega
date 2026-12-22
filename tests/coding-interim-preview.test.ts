@@ -150,6 +150,9 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
       if(mode==="soft"){
         assert.equal(task.status,"done",JSON.stringify(logs.map(m=>[m.name,m.text?.slice(0,200)])));
         assert.equal(task.deliveryQuality,"full");
+        assert.deepEqual(task.deliveryVersions?.map(v => v.status), ["preview", "final"]);
+        assert.deepEqual(notices.filter(m => m.deliveryVersion).map(m => m.deliveryVersion?.id),
+          task.deliveryVersions?.map(v => v.id));
         assert.equal(task.interimDelivery,undefined);
         assert.equal(verified,2);
         assert.equal(finalAudits,1);

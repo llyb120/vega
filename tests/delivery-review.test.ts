@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { browserObservations, DeliveryReview, isNewWork } from "../server/core/delivery-review";
+import { addReviewReminder, browserObservations, DELIVERY_REVIEW_RULES, DeliveryReview, isNewWork } from "../server/core/delivery-review";
+import { resolveModel } from "../server/core/config";
+import { bodyFor } from "../server/core/provider";
 import { browserCitations } from "../server/core/review-browser-citations";
 import type { Proof } from "../server/core/delivery-review";
 import { Store, type Message } from "../server/core/store";
@@ -10,6 +12,8 @@ import type { Task } from "../server/core/employee";
 
 const delivery = { evidence: "核实过页面", summary: "已完成", body: "", files: [], waived: [] as string[] };
 const verdict = (refs: string[], basis = "receipts") => JSON.stringify({ passed: true, refs, basis, missing: [] });
+const longGoal = "列出原始数据。\n" + "要求描述。".repeat(1000) + "🌎 交付时必须附日期列。";
+const longSupplement = "\n用户补充：保留取消记录。\n" + "附加说明。".repeat(600) + "\n用户补充：输出 CSV。";
 
 async function fixture() {
   const store = await Store.open(":memory:");
@@ -169,14 +173,22 @@ test("a recheck cannot pass by citing only the old receipt", async () => {
   const { store, task, reviewer } = await fixture();
   try {
     const rows: Message[] = [{ role: "tool", name: "read", seq: 1, text: "订单页" }];
-    let calls = 0;
-    const review = reviewer(() => ++calls === 1
-      ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["缺库存页"] })
-      : verdict(["main#1"]));
+    task.text = longGoal;
+    task.answer = longSupplement;
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      return inputs.length === 1
+        ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["缺库存页"] })
+        : verdict(["main#1"]);
+    });
     assert(!(await review.check(task, rows, delivery)).passed);
     rows.push({ role: "tool", name: "read", seq: 2, text: "商品页" });
     assert(!(await review.check(task, rows, { ...delivery, evidence: "m00001" })).passed);
-    assert.equal(calls, 2);
+    assert.equal(inputs.length, 2);
+    assert.deepEqual(inputs[1].newRefs, ["main#2"]);
+    assert.equal(inputs[1].user, longGoal);
+    assert.equal(inputs[1].supplement, longSupplement);
   } finally { await store.close(); }
 });
 
@@ -518,6 +530,9 @@ test("long evidence can point a recheck at an unsampled expert receipt without r
 test("section audit is lossless, bounded and rejects a gap in any part", async () => {
   const { store, task, root, signal, redact } = await fixture();
   try {
+    task.text = longGoal;
+    task.answer = longSupplement;
+    addReviewReminder(task, "等待空闲时重试");
     const body = "a".repeat(15999) + "🌎" + "\n### 要求\n" + "第二部分".repeat(4500) + "缺少日期";
     let peak = 0, active = 0;
     const inputs: any[] = [];
@@ -536,6 +551,7 @@ test("section audit is lossless, bounded and rejects a gap in any part", async (
     assert.equal(peak, 2);
     assert.equal(result.passed, false);
     assert.deepEqual(result.missing, ["末段缺少日期"]);
+    assert(inputs.every(p => p.user === longGoal && p.supplement === longSupplement));
     assert.equal(inputs.filter(p => !p.section.file).map(p => p.proposal.body).join(""), body);
     assert.equal(inputs.filter(p => p.section.file).map(p => p.proposal.body).join(""), text);
     assert(inputs.every(p => p.proposal.body.isWellFormed() && p.proposal.body.length <= 16000 && !p.proposal.files[0].report));
@@ -545,11 +561,15 @@ test("section audit is lossless, bounded and rejects a gap in any part", async (
 test("a revised report gets a full review with the original observations and previous gaps", async () => {
   const { store, task, reviewer } = await fixture();
   try {
+    task.text = longGoal;
+    task.answer = longSupplement;
     let count = 0;
     const review = reviewer(input => {
       count++;
       if (count === 1) return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["无依据的库存结论"] });
       if (input.type === "prior-gap-disposition") {
+        assert.equal(input.user, longGoal);
+        assert.equal(input.supplement, longSupplement);
         assert.equal(input.before.split("\n")[0], original.body);
         return JSON.stringify({ materialClaimCorrection: true });
       }
@@ -569,6 +589,46 @@ test("a revised report gets a full review with the original observations and pre
     assert((await review.check(task, rows, revised)).passed);
     assert.equal(count, 3);
   } finally { await store.close(); }
+});
+
+test("provider receives the entire redacted scope or the final review stays unavailable", async t => {
+  const { store, task, root, signal, redact } = await fixture();
+  t.after(() => store.close());
+  const secret = "private-test-value";
+  redact.add(secret);
+  task.text = longGoal + secret;
+  task.answer = longSupplement + secret;
+  addReviewReminder(task, "宿主的重试提示");
+  const model = resolveModel({
+    model: "audit/judge",
+    provider: { audit: { api: "openai-completions", baseURL: "https://example.test",
+      models: { judge: { limit: { context: 10000, output: 512 } } } } },
+  });
+  const payloads: any[] = [];
+  let calls = 0;
+  const review = new DeliveryReview(store, root, signal.signal, async input => {
+    calls++;
+    const { body } = await bodyFor(model, DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], []);
+    payloads.push(JSON.parse(body.messages.find((m: Message) => m.role === "user").content));
+    return verdict([], "answer");
+  }, redact);
+  const first = await review.check(task, [], delivery);
+  assert(!first.passed && "unavailable" in first);
+  assert.match(first.missing.join(""), /上下文/);
+  assert.equal(payloads.length, 0);
+
+  model.contextWindow = 32000;
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(payloads[0].user, longGoal + "[credential redacted]");
+  assert.equal(payloads[0].supplement, longSupplement + "[credential redacted]");
+  assert(!JSON.stringify(payloads).includes(secret));
+  addReviewReminder(task, "第二次宿主重试");
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(calls, 2);
+  task.text += "必须标明时区";
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(calls, 3);
+  assert(payloads[1].user.endsWith("必须标明时区"));
 });
 
 test("expert evidence keeps visible alternatives, their exact page and a separate archive probe", () => {
@@ -861,10 +921,11 @@ test("scopeReview supports earlier authenticated supplements, quote normalizatio
     });
     const stage2Proof = await store.append(stage2.id, { role: "tool", name: "browser_eval", text: "海外订单已核对 12 条" });
     const supp1 = "只查订单，海外取消";
-    const supp2 = "表格金额保留两位小数";
+    const supp2 = "表格金额保留两位小数。示例行原样显示：\n用户补充：示例值";
     const answer1 = "\n用户补充：" + supp1;
     const answer2 = answer1 + "\n用户补充：" + supp2;
     Object.assign(task, { revision: 2, lastSupplement: supp2, answer: answer2 });
+    addReviewReminder(task, "重试提示举例\n用户补充：继续");
     const rows: Message[] = [
       { role: "tool", seq: 1, name: "read", text: "早先读取" },
       { role: "user", seq: 2, phaseWork: { id: "w1", stage: stage1.id, coverage: true, readOnly: false,
@@ -884,6 +945,7 @@ test("scopeReview supports earlier authenticated supplements, quote normalizatio
     assert.equal(withEarlierQuote.passed, true);
     assert.deepEqual(seenInput.scopeSupplements, [supp1, supp2]);
     assert.equal(seenInput.latestInstruction, supp2);
+    assert.equal(seenInput.supplement, answer2);
     assert.deepEqual(withEarlierQuote.excluded, [{ id: "w1", quote: supp1 }]);
 
     // Resolving w1 with a fresh completed post-gap stage receipt passes and records resolved.

@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import vue from "@vitejs/plugin-vue";
+import { build } from "vite";
+
+const fixture = String.raw`
+  import { createApp, h, nextTick, ref, vaporInteropPlugin } from "vue";
+  import TaskDetail from "../web/src/TaskDetail.vue";
+  import DeliveryVersions from "../web/src/DeliveryVersions.vue";
+  import "../web/src/style.css";
+
+  const host = document.getElementById("app");
+  const result = document.getElementById("result");
+  const check = (ok, message) => { if (!ok) throw Error(message); };
+  const requests = [];
+  const errors = [];
+  const context = "样本标识 " + "abcdef1234567890".repeat(12);
+  const bodies = {
+    first: "核验结果：共一项通过。\n" + context,
+    second: "核验结果：共两项通过。\n" + context,
+    third: "三项样本均已核验。"
+  };
+  const task = {
+    id: "t1", text: "核验样本", status: "done", createdAt: 1000,
+    deliveryVersions: ["first", "second", "third"].map((id, i) => ({
+      id, number: i + 1, at: 1000 + i, status: ["gaps", "unavailable", "final"][i], chars: bodies[id].length
+    }))
+  };
+  async function api(path, method = "GET") {
+    requests.push(path);
+    const match = /^\/employees\/e1\/tasks\/t1\/delivery-versions\/(first|second|third)$/.exec(path);
+    check(method === "GET" && match, "Unexpected request " + method + " " + path);
+    return { id: match[1], text: bodies[match[1]], ...(match[1] === "third" && { files: [{ name: "样本.txt", size: 42 }] }) };
+  }
+  function requested(ids) {
+    const paths = ids.map(id => "/employees/e1/tasks/t1/delivery-versions/" + id).sort();
+    check(JSON.stringify(requests.slice().sort()) === JSON.stringify(paths), "Requested " + JSON.stringify(requests));
+  }
+  async function settle() {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await nextTick();
+    check(!errors.length, errors.join("\n"));
+  }
+  function tab(label) {
+    return [...host.querySelectorAll("[role=tab]")].find(el => el.textContent.trim().startsWith(label));
+  }
+  function rows() {
+    return [...host.querySelectorAll('[aria-label="交付版本"] li')];
+  }
+  function button(row, label) {
+    const item = [...row.querySelectorAll("button")].find(el => el.textContent.trim() === label);
+    check(item, "Missing button " + label);
+    return item;
+  }
+  function fits(el) {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.left >= 0 && rect.right <= document.documentElement.clientWidth + 1 &&
+      el.scrollWidth <= el.clientWidth + 1;
+  }
+  async function run() {
+    const target = ref(null);
+    const app = createApp({ render: () => h(TaskDetail, { task, employeeId: "e1", api, artifactTarget: target.value }) });
+    app.use(vaporInteropPlugin);
+    app.config.errorHandler = error => errors.push(String(error));
+    app.mount(host);
+    await settle();
+    check(matchMedia("(max-width: 400px)").matches, "Expected a phone viewport");
+    check(tab("详情")?.getAttribute("aria-selected") === "true", "Missing task detail view");
+    tab("产物").click();
+    await settle();
+
+    const versions = rows();
+    check(versions.length === 3, "Expected all three version summaries");
+    const [final, revision, draft] = versions;
+    for (const [row, number, label, status] of [
+      [final, "V3", "最终稿", ""], [revision, "V2", "修订稿", "复核未完成"], [draft, "V1", "初稿", "复核未通过"]
+    ]) {
+      check([number, label, status].every(value => row.textContent.includes(value)), "Incorrect version summary " + row.textContent);
+      check(button(row, "查看正文").getAttribute("aria-expanded") === "false", "Body opens by default");
+    }
+    check(button(draft, "首版无上一版").disabled, "First version can compare against a nonexistent predecessor");
+    requested([]);
+
+    button(final, "查看正文").click();
+    await settle();
+    check(final.querySelector("pre")?.textContent === bodies.third, "Wrong final body");
+    check(final.querySelector("a[download]")?.getAttribute("href") === "/api/employees/e1/tasks/t1/delivery-versions/third/files/0", "Wrong employee download route");
+    requested(["third"]);
+    button(revision, "与上一版对比").click();
+    await settle();
+    requested(["third", "second", "first"]);
+    check(!final.querySelector("pre"), "Another version remains expanded");
+    check(revision.textContent.includes("V1 → V2") && revision.textContent.includes("新增 1 行") &&
+      revision.textContent.includes("删去 1 行"), "Wrong comparison range or counts");
+    const removed = revision.querySelector(".diff-line.remove"), added = revision.querySelector(".diff-line.add");
+    check(removed?.querySelector(".changed")?.textContent === "一" && added?.querySelector(".changed")?.textContent === "两",
+      "The Chinese edit was not highlighted inline");
+    check(removed.querySelector(".line-text").textContent === bodies.first.split("\n")[0] &&
+      added.querySelector(".line-text").textContent === bodies.second.split("\n")[0], "Missing unchanged text around the edit");
+    check(revision.querySelector(".diff-line.equal .line-text")?.textContent === context, "Missing unchanged context line");
+    check([...revision.querySelectorAll(".diff-body, .line-text, button")].every(fits), "Diff or controls overflow on mobile");
+    button(revision, "收起对比").click();
+    await settle();
+    check(!host.querySelector(".diff-body"), "Diff did not collapse");
+
+    tab("详情").click();
+    await settle();
+    requests.length = 0;
+    target.value = { taskId: task.id, view: "artifacts", versionId: "second" };
+    await settle();
+    check(tab("产物").getAttribute("aria-selected") === "true", "Target did not open artifacts");
+    const selected = rows().filter(row => row.querySelector("pre"));
+    check(selected.length === 1 && selected[0].textContent.includes("V2") &&
+      selected[0].querySelector("pre").textContent === bodies.second, "Target did not locate the specified revision");
+    requested(["second"]);
+    app.unmount();
+  }
+  async function checkAttachments() {
+    const groupId = "评审/一", employeeId = "员工/二", taskId = "任务/三";
+    const base = "/groups/" + encodeURIComponent(groupId) + "/tasks/" + encodeURIComponent(employeeId) + "/" + encodeURIComponent(taskId) + "/delivery-versions/";
+    const snapshot = [
+      { id: "prev", status: "preview", text: "已核实的摘要" },
+      { id: "proposal", status: "draft", text: "待交付正文" },
+      { id: "review/3", status: "unverified", text: "未经复核的历史正文" }
+    ];
+    const files = [{ name: "表格 & 修订.csv", size: 1204 }, { name: "样本 <img>.png", size: 72 }];
+    const calls = [];
+    let denied, hold, release;
+    async function groupApi(path, method) {
+      const version = snapshot.find(v => path === base + encodeURIComponent(v.id));
+      check(method === "GET" && version, "Bad group request " + path);
+      calls.push(version.id);
+      if (version.id === denied) throw Error("已撤销访问");
+      if (version.id === hold) await new Promise(resolve => { release = resolve; });
+      return { id: version.id, text: version.text, files };
+    }
+    const app = createApp({ render: () => h(DeliveryVersions, {
+      groupId, employeeId, taskId, api: groupApi, versions: snapshot.map((v, i) => ({
+        id: v.id, status: v.status, chars: v.text.length, number: i + 1, at: i + 1
+      }))
+    }) });
+    app.use(vaporInteropPlugin);
+    app.config.errorHandler = error => errors.push(String(error));
+    app.mount(host);
+    await settle();
+    const [unverified, proposal, preview] = rows();
+    check(proposal.textContent.includes("待交付") && preview.textContent.includes("已核实的编码阶段摘录"), "Missing submission state");
+    check(calls.length === 0 && !host.querySelector("a[download]"), "Files were exposed before opening the draft");
+    button(unverified, "查看正文").click();
+    await settle();
+    const links = [...unverified.querySelectorAll("a[download]")];
+    check(links.length === files.length && unverified.querySelector(".draft-files")?.textContent.includes("使用附件前请核对内容"),
+      "Missing attachments or review warning");
+    for (const [i, link] of links.entries()) {
+      check(link.download === files[i].name && link.textContent.includes(files[i].name) &&
+        link.getAttribute("href") === "/api" + base + "review%2F3/files/" + i, "Wrong version-specific file link");
+    }
+    check(!host.querySelector("img,iframe,object,embed,video,audio"), "Rendered inline media");
+
+    button(unverified, "收起正文").click();
+    await settle();
+    denied = "review/3";
+    button(unverified, "查看正文").click();
+    await settle();
+    check(calls.filter(id => id === denied).length === 2 && unverified.querySelector("[role=alert]")?.textContent.includes("已撤销访问") &&
+      !host.querySelector("pre, a[download]"), "Reopening after revocation retained protected content");
+    denied = null;
+    button(unverified, "与上一版对比").click();
+    await settle();
+    check(unverified.querySelector(".diff-body") && !host.querySelector("a[download], .draft-files"), "Attachments leaked into diff");
+    button(unverified, "收起对比").click();
+    await settle();
+    calls.length = 0;
+    denied = "proposal";
+    button(unverified, "与上一版对比").click();
+    await settle();
+    check(calls.length === 2 && calls.includes(denied) && calls.includes("review/3") && unverified.querySelector("[role=alert]") &&
+      !host.querySelector(".diff-body, a[download]"), "Comparison reused a revoked predecessor");
+
+    denied = null;
+    hold = "review/3";
+    button(unverified, "查看正文").click();
+    await settle();
+    check(typeof release === "function", "Did not start deferred read");
+    button(proposal, "查看正文").click();
+    await settle();
+    release();
+    await settle();
+    check(proposal.querySelector("pre")?.textContent === snapshot[1].text &&
+      proposal.querySelector("a[download]")?.getAttribute("href") === "/api" + base + "proposal/files/0" &&
+      !unverified.querySelector(".version-panel"), "Late response replaced the selected version");
+    app.unmount();
+  }
+  run().then(checkAttachments).then(() => result.textContent = "PASS", error => result.textContent = String(error));
+`;
+
+test("mobile task artifacts locate linked revisions, compare Chinese edits and reauthorize version bodies and file links", {
+  skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 90_000,
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-delivery-versions-"));
+  const entry = resolve("tests/__delivery_versions_fixture__.js");
+  const downloads: string[] = [];
+  const assets = new Map<string, { body: Buffer | string; type: string }>();
+  const server = createServer((req, res) => {
+    const path = req.url || "/";
+    if (path.includes("/files/")) downloads.push(path);
+    const asset = assets.get(path);
+    res.writeHead(asset ? 200 : 404, { "Content-Type": asset?.type || "text/plain" });
+    res.end(asset?.body);
+  });
+  try {
+    await build({
+      configFile: false, logLevel: "silent",
+      define: { "process.env.NODE_ENV": '"production"', __VEGA_BUILD_VERSION__: '"fixture"', __VEGA_BUILD_TIME__: '"fixture"' },
+      plugins: [vue(), {
+        name: "delivery-versions-fixture",
+        resolveId(id) { if (id === entry) return id; },
+        load(id) { if (id === entry) return fixture; },
+      }],
+      build: {
+        lib: { entry, name: "VersionsFixture", formats: ["iife"], fileName: () => "fixture.js", cssFileName: "fixture" },
+        rollupOptions: { output: { inlineDynamicImports: true } }, outDir: dir,
+      },
+    });
+    assets.set("/fixture.js", { type: "text/javascript", body: await readFile(join(dir, "fixture.js")) });
+    assets.set("/fixture.css", { type: "text/css", body: await readFile(join(dir, "fixture.css")) });
+    assets.set("/", { type: "text/html; charset=utf-8", body: `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="fixture.css">
+      <main id="app"></main><output id="result">pending</output><script src="fixture.js"></script></html>` });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert(address && typeof address !== "string");
+    const { stdout } = await promisify(execFile)(process.env.VEGA_CHROME_PATH || "chromium", [
+      "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
+      "--window-size=390,844", "--virtual-time-budget=5000", "--user-data-dir=" + join(dir, "profile"),
+      "--dump-dom", `http://127.0.0.1:${address.port}/`,
+    ], { maxBuffer: 4 * 1024 * 1024, timeout: 45_000 });
+    assert.deepEqual(downloads, [], "Rendering drafts or diffs should not fetch any file bytes");
+    assert.equal(stdout.match(/<output id="result">([^<]*)<\/output>/)?.[1], "PASS");
+  } finally {
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

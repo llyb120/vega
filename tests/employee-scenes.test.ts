@@ -2184,6 +2184,7 @@ test("audit outages pause once, preserve the exact draft and release only approv
         default: throw Error("unbounded retry");
       }
     };
+    const chat = await employee.chat("owner");
     const task = await segment(await add("核对项目测试命令，给出说明"));
     const rows = await store.messages(task.workSession);
     assert.equal(task.status, "waiting", JSON.stringify(rows.slice(-3).map(r => r.text?.slice(0, 240))));
@@ -2204,6 +2205,10 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert.equal(rows.filter(r => r.name === "task_complete" && r.error).length, 1);
     assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
     assert.equal(task.waitingAssist?.reviewDraft, true);
+    const [draft] = (await store.messages(chat.id)).filter(m => m.deliveryVersion);
+    assert.equal(draft?.deliveryVersion?.status, "unavailable");
+    assert.equal(draft?.deliveryVersion?.id, task.deliveryVersions?.[0].id);
+    assert(!draft.text?.includes(body));
     assert.equal(task.waitingAssist?.quickActions?.[0].reply, "重试复核");
     assert.equal(task.nextCheckAt, 0);
     assert(!task.deliverable);
@@ -2215,6 +2220,10 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert.equal(done.revision, task.revision);
     assert.equal(done.deliverable, body);
     assert.equal(done.reviewHold, undefined);
+    assert.equal(done.deliveryVersions?.length, 1);
+    assert.equal(done.deliveryVersions?.[0].status, "final");
+    assert.deepEqual((await store.messages(chat.id)).filter(m => m.deliveryVersion).map(m => m.deliveryVersion?.id),
+      [draft.deliveryVersion?.id, draft.deliveryVersion?.id]);
     assert.equal(requests.length, 3);
     assert.equal(main, 5);
     const stored = (await employee.state()).memories;

@@ -1,3 +1,4 @@
+import { readDeliveryVersion } from "./delivery-versions";
 import { filterRetiredRows, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { interimDisplay, currentInterim } from "./interim-delivery";
 import type { Engine } from "./engine";
@@ -1078,6 +1079,7 @@ export class Groups {
     const displayTask = sanitizeTaskForDisplay(task);
     return {
       ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask).map((key) => [key, displayTask[key]]))),
+      ...(!mine && canApprove && task.deliveryVersions?.length && { deliveryVersions: task.deliveryVersions }),
       ...(!mine && canApprove && task.status === "stopped" && task.reviewHold?.refs.length &&
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
@@ -1115,6 +1117,13 @@ export class Groups {
       canViewBrowser: true,
       canOperateBrowser: this.canOperateTaskBrowser(group, viewer, ownerId, task!),
     };
+  }
+  async deliveryVersion(viewer: Viewer, groupId: string, employeeId: string, taskId: string, versionId: string, fileIndex?: string) {
+    const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    check(access.canApprove || access.mine, 403, "无权查看交付版本");
+    const version = await readDeliveryVersion(this.store, employeeId, access.task, versionId, fileIndex);
+    check(version, 404, "交付版本不存在或已失效");
+    return version;
   }
   async task(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);

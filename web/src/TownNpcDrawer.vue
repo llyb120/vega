@@ -1230,6 +1230,7 @@ onBeforeUnmount(() => {
                 :avatars="resolvedAvatars"
                 :hidden-task-ids="row.cards?.hiddenTaskIds"
                 :hide-step-output="row.cards?.hideStepOutput"
+                :hide-delivery-versions="readonly && !canRememberAuthor(row.message.author)"
                 :viewer-id="user?.id"
                 :group-id="groupId"
                 :report-api="readonly ? undefined : api"

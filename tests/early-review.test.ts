@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { EarlyReview } from "../server/core/early-review";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { addReviewReminder, DeliveryReview } from "../server/core/delivery-review";
 import type { ReviewAttempt, ReviewRequest } from "../server/core/review-requests";
 import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Store, type Message, type Session } from "../server/core/store";
@@ -84,6 +84,11 @@ test("phase and coverage merge once, grounded in visible text, final still requi
 
 test("delta checks only new evidence, duplicate updates do not call a model and new requirements invalidate results", async t => {
   const { root, task, store, requests, finals, review, notify, tick } = await fixture(t);
+  task.text += "。具体约束".repeat(800) + "附版本日期";
+  const supplement = "\n用户补充：首批数据保留旧版本\n" + "范围说明".repeat(600) + "\n用户补充：再查现版";
+  task.lastSupplement = "再查现版";
+  task.answer = supplement;
+  addReviewReminder(task, "重试时请保留交付正文");
   const add = async (id: string) => {
     await store.append(root.id, { role: "tool", name: "read", text: id });
     await mainCoverage(store, root, task, { items: [{ id, status: "verified", evidence: id }], review: "检查范围" });
@@ -95,8 +100,10 @@ test("delta checks only new evidence, duplicate updates do not call a model and 
   await tick();
   await add("版本");
   assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.ref)), [["main#1"], ["main#2"]]);
-  task.revision = 1;
-  task.answer = "另查权限";
+  assert(requests.every(r => r.user === task.text && r.supplement === supplement));
+  // A change in an earlier amendment must invalidate the reviewed observations
+  // even if a restored task has the same revision and last supplement.
+  task.answer = supplement.replace("旧版本", "测试版本");
   assert((await review.check(task, await store.messages(root.id), delivery)).passed);
   assert.equal(finals[0].prechecked, undefined);
 });
@@ -339,7 +346,7 @@ test("a helper write keeps remote receipts through a host resume, never local ch
   assert.equal(attempts[0].verifiedReceipts, 2);
   assert.equal(attempts[1].reusedReceipts, 1);
   await early.close();
-  task.answer = "上次正文已保存，请重提交付";
+  addReviewReminder(task, "上次正文已保存，请重提交付");
   const finals: any[] = [];
   const ask: ReviewRequest = async raw => { finals.push(JSON.parse(raw)); return gap; };
   const restore = async () => {
@@ -405,7 +412,6 @@ test("an edit racing a batch cannot restore a stale read and changed raw observa
 });
 
 test("a resumed parallel review reuses only the completed and unchanged receipt-backed section", async t => {
-  const { addReviewReminder } = await import("../server/core/delivery-review");
   const { root, store, task, parent } = await fixture(t);
   const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "inventory" }];
   const proposal = { ...delivery, body: "a".repeat(16000) + "b".repeat(2000) };

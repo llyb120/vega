@@ -35,6 +35,7 @@ const props = defineProps({
   taskById: Object,
   hiddenTaskIds: Set,
   hideStepOutput: Boolean,
+  hideDeliveryVersions: Boolean,
   topicContext: Object,
   loadStepOutput: Function,
   loadTask: Function,
@@ -110,7 +111,7 @@ const bodyText = computed(() => {
 const replyExpanded = ref(false);
 const longReply = computed(() => {
   const m = props.message;
-  return m.role === "assistant" && !m.delivery && !m.error && !m.streaming &&
+  return m.role === "assistant" && !m.delivery && !m.deliveryVersion && !m.error && !m.streaming &&
     !legacyOutput.value && String(bodyText.value || "").length > 800;
 });
 watch(() => [props.message?.seq, props.message?.clientMessageId], () => { replyExpanded.value = false; });
@@ -154,7 +155,14 @@ const groupPosClass = computed(() => (props.groupPos ? "pos-" + props.groupPos :
 const stepTask = computed(() => typeof props.message.stepOutput === "object" && !props.message.stepOutput?.legacy ? props.message.tasks?.[0] : undefined);
 const canOpenStep = computed(() => !!stepTask.value && statusOf(stepTask.value) !== "deleted");
 const showStepLink = computed(() => !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
-const hasBubbleLinks = computed(() => showStepLink.value || footerTasks.value.length > 0);
+const versionLink = computed(() => {
+  const message = props.message, version = message.deliveryVersion;
+  const taskId = message.tasks?.[0]?.id || message.topicTaskId;
+  if (props.hideDeliveryVersions || message.role !== "assistant" || !version?.id || !taskId ||
+      !Number.isSafeInteger(version.number) || version.number < 1 || statusOf({ id: taskId }) === "deleted") return null;
+  return { taskId, versionId: version.id, number: version.number };
+});
+const hasBubbleLinks = computed(() => versionLink.value || showStepLink.value || footerTasks.value.length > 0);
 async function openStep() {
   if (canOpenStep.value) {
     const out = stepOutput.value;
@@ -469,6 +477,11 @@ onBeforeUnmount(() => {
         <button v-if="offered" type="button" class="chat-bubble-link" :disabled="acceptingInterim" @click="acceptInterim">接受这版并停止补证</button>
         <p v-if="interimError" class="chat-export-error" role="alert">{{ interimError }}</p>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">
+          <button v-if="versionLink" type="button" class="chat-bubble-link chat-version-link" @click="emit('task', versionLink.taskId, { view: 'artifacts', versionId: versionLink.versionId })">
+            <Icon name="layers" :size="14" />
+            <span class="chat-link-text">查看第 {{ versionLink.number }} 版</span>
+            <Icon name="right" :size="13" />
+          </button>
           <button v-if="showStepLink" type="button" class="chat-bubble-link chat-step-output" :aria-label="'查看步骤产物：' + (stepOutput.label || '任务详情')" :disabled="!canOpenStep && (!loadStepOutput || stepLoading)" @click="openStep">
             <Icon name="file" :size="13" />
             <span class="chat-link-text">步骤产物<template v-if="stepOutput.step"> · 第 {{ stepOutput.step }} 步</template>：{{ stepOutput.label }}<template v-if="!canOpenStep && stepLoading">（正在读取…）</template></span>
@@ -649,6 +662,7 @@ onBeforeUnmount(() => {
 .chat-bubble-link > .icon-svg { flex: none; opacity: .85; }
 .chat-bubble-link > .icon-svg:last-child { color: var(--faint); }
 .chat-bubble-link > .badge { flex: none; }
+.chat-version-link { justify-self: start; width: auto; max-width: 100%; margin: 0; padding-inline: 7px; background: var(--accent-softer); font-variant-numeric: tabular-nums; }
 .chat-link-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-step-error { margin: 0; color: var(--danger); font-size: 12px; }
 .chat-export { display: grid; justify-items: start; gap: 4px; width: 100%; }

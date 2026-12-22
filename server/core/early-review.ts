@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger, isCheckCommand, summarizeShellCommand, type RequestedChecks } from "./agent-phase";
 import { checkLabel } from "./coding-receipt-scope";
 import { citedSources, isSource, linkEvidence, pageExcerpt, phaseResult, renderedPage } from "./delivery-evidence";
-import { checkInventory, parseDecision, receipts, type Proof } from "./delivery-review";
+import { checkInventory, parseDecision, receipts, reviewAnswer, type Proof } from "./delivery-review";
 import type { Task } from "./employee";
 import { coverageCycle, loadTaskBrief } from "./phase-context";
 import { framePinnedCommits } from "./frame-evidence";
@@ -25,7 +25,7 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 // Real user amendments advance revision. The host also appends scheduling
 // reminders to answer without changing the user's goal or the evidence cycle.
 const taskScope = (t: Task, through?: number) => hash([t.workSession, coverageCycle(t.id, t), through || 0, t.revision || 0, t.text,
-  t.lastSupplement, t.planRevision, t.approval, t.approvedPartial, t.approvedActions]);
+  reviewAnswer(t), t.lastSupplement, t.planRevision, t.approval, t.approvedPartial, t.approvedActions]);
 const fingerprint = (p: Proof, raw?: string) => hash([p, raw]);
 // The speculative lane has a cost bound; the final independent audit does not share it.
 const MAX_BATCHES = 16;
@@ -387,7 +387,7 @@ export class EarlyReview {
       return { ...p, ...(checked && p.tool === "bash_poll" && { check: checked.command }),
         result: text.length <= 800 ? text : excerpt || p.result };
     });
-    const input = JSON.stringify(this.redact.value({ user: clip(task.text, 1800), supplement: clip(task.lastSupplement || "", 800),
+    const input = JSON.stringify(this.redact.value({ user: task.text, supplement: reviewAnswer(task),
       result, checks: [...commands], receipts: observations }));
     const request = new ReviewRequests(signal, this.ask, this.attempts, true);
     try {

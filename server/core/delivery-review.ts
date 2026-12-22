@@ -91,7 +91,7 @@ export type ScopeResolution = { id: string; refs: string[] };
 type ClaimRepair = { missing: string; quote: string };
 type Decision = { repairs?: ClaimRepair[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 type Verdict = (Decision & { repeatScope?: string; receiptScopeCurrent?: () => Promise<boolean> }) |
-  { passed: false; unavailable: true; missing: string[] };
+  { passed: false; unavailable: true; missing: string[]; receiptScopeCurrent?: () => Promise<boolean> };
 
 function cachedRefusal({ repairs, ...decision }: Decision) { return { ...decision, cached: true }; }
 const uncertainClaim = /未(?:核实|验证|确认|能证实|知)|无法(?:核实|验证|确认)|不能(?:确认|证实)|未经(?:验证|核实)|not (?:verified|confirmed)|unverified|unconfirmed|could not confirm/i;
@@ -102,7 +102,7 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 
 // Only the host may mark a scheduling suffix. Never remove user text by
 // pattern matching, even when a user quotes one of the retry instructions.
-function reviewAnswer(task: Task) {
+export function reviewAnswer(task: Task): string {
   const answer = task.answer || "";
   const hint = task.reviewReminder;
   return hint && hint.digest === digest(answer) ? answer.slice(0, hint.start) : answer;
@@ -122,30 +122,36 @@ export function priorCoverage(task: Task, rows: readonly Readonly<Message>[]) {
   const boundary = task.cycleBoundarySeq || 0;
   // A recovery hint may be appended to answer after the actual instruction. Use the first
   // input that carried each exact user supplement, not a later automated reminder.
-  const answer = task.answer?.replace(/\r\n?/g, "\n") || "";
+  const recordedAnswer = task.answer?.replace(/\r\n?/g, "\n") || "";
+  const answer = reviewAnswer(task).replace(/\r\n?/g, "\n");
   const marker = "\n用户补充：";
   const offsets: number[] = [];
   for (let pos = answer.indexOf(marker); pos >= 0; pos = answer.indexOf(marker, pos + marker.length)) {
     offsets.push(pos);
   }
-  const offset = offsets.at(-1) ?? -1;
-  const seq = instruction && task.revision && !task.supplementPending && offset >= 0 &&
-    answer.slice(offset + marker.length).trimStart().startsWith(instruction)
+  // The user can quote the marker inside their actual instruction. Match the
+  // complete latest amendment; never fall back to one preceding a later amendment.
+  const last = instruction ? offsets.findLastIndex(pos => {
+    const tail = answer.slice(pos + marker.length).trimStart();
+    return tail.startsWith(instruction) && !tail.includes(marker, instruction.length);
+  }) : -1;
+  const offset = offsets[last];
+  const seq = instruction && task.revision && !task.supplementPending && offset !== undefined
     ? rows.find(m => {
       const input = m.taskInput?.answer?.replace(/\r\n?/g, "\n");
-      return (m.seq || 0) > boundary && input && answer.startsWith(input) &&
+      return (m.seq || 0) > boundary && input && recordedAnswer.startsWith(input) &&
         input.slice(offset + marker.length).trimStart().startsWith(instruction) &&
         (m.role === "user" || (m.role === "tool" && m.name === "task_complete"));
     })?.seq : undefined;
   const supplements: { seq: number; text: string }[] = [];
   if (seq) {
-    for (let i = 0; i < offsets.length; i++) {
+    for (let i = 0; i <= last; i++) {
       const start = offsets[i] + marker.length;
-      const text = i === offsets.length - 1 ? instruction : answer.slice(start, offsets[i + 1]).trim();
+      const text = i === last ? instruction : answer.slice(start, offsets[i + 1]).trim();
       if (!text) continue;
-      const found = i === offsets.length - 1 ? seq : rows.find(m => {
+      const found = i === last ? seq : rows.find(m => {
         const input = m.taskInput?.answer?.replace(/\r\n?/g, "\n");
-        return (m.seq || 0) > boundary && (m.seq || 0) <= seq && input && answer.startsWith(input) &&
+        return (m.seq || 0) > boundary && (m.seq || 0) <= seq && input && recordedAnswer.startsWith(input) &&
           input.slice(start).trimStart().startsWith(text) &&
           (m.role === "user" || (m.role === "tool" && m.name === "task_complete"));
       })?.seq;
@@ -518,7 +524,7 @@ export class DeliveryReview {
   private dispositionKey?: string;
   private dispositionResult?: { proposal: string; material: boolean };
 
-  private async sameEvidenceRepair(task: Task, previous: NonNullable<DeliveryReview["previous"]>,
+  private async sameEvidenceRepair(goal: { user: string; supplement: string }, previous: NonNullable<DeliveryReview["previous"]>,
     proposal: string, revised: string, attempts: ReviewAttempt[]) {
     const normalized = claimLines(revised);
     const priorLines = claimLines(previous.original);
@@ -540,7 +546,7 @@ export class DeliveryReview {
       (input, signal, retry, progress) => this.ask(input, signal, retry, progress, true, undefined, true), attempts, true);
     try {
       const material = await request.decide(JSON.stringify(this.redact.value({
-        type: "prior-gap-disposition", user: clip(task.text, 1000), supplement: clip(reviewAnswer(task), 800),
+        type: "prior-gap-disposition", user: goal.user, supplement: goal.supplement,
         missing: previous.decision.missing, before: previous.original, after: revised,
       })), 0, raw => {
         const value = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
@@ -630,6 +636,8 @@ export class DeliveryReview {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
+    // Every section and recheck needs the same complete goal. If the request
+    // exceeds a provider's context window, its normal budget check fails closed.
     const goal = { taskId:task.id, revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task),
       boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
     const goalKey = digest([goal, this.session.id, this.session.checkpointSeq, retirement,
@@ -753,7 +761,7 @@ export class DeliveryReview {
         ...entries.map(entry => entry && retiredContext(this.store, entry.stage.id))]);
       return cuts[0]?.generation === retirement && entries.every((entry, i) => !entry || cuts[i + 1]?.generation === entry.sourceCut);
     };
-    const changedContext = () => ({ passed: false, basis: "receipts" as const, refs: [],
+    const changedContext = () => ({ passed: false, basis: "receipts" as const, refs: [], receiptScopeCurrent: currentSources,
       missing: ["当前任务上下文已变化，请从本帧重新验收。"] });
     if (!(await currentSources())) return changedContext();
     // Hash potentially large raw results once. The observation is stable
@@ -809,7 +817,7 @@ export class DeliveryReview {
     const stableContext = failed && failed.context === context && failed.fileKey === fileKey;
     const proofRefusal = failed?.decision.basis === "receipts";
     const correction = failed && failed.original !== original && stableContext && proofRefusal && !scope.length && !additionsOnly.length &&
-      await this.sameEvidenceRepair(task, failed, digest(original), original, attempts);
+      await this.sameEvidenceRepair(goal, failed, digest(original), original, attempts);
     this.signal.throwIfAborted();
     if (stableContext && proofRefusal && !scope.length && !additionsOnly.length && !correction)
       return withReceiptScope(cachedRefusal(failed!.decision));
@@ -874,7 +882,7 @@ export class DeliveryReview {
       }
       return file;
     });
-    const user = clip(goal.user, 4000), supplement = String(goal.supplement).slice(-2000);
+    const { user, supplement } = goal;
     const outline = parts.length > 1 || parts[0].file ? clip(parts.map(p =>
       [p.file || "", ...(p.body.match(/^#{1,6}\s+.+$/gm) || [p.body.slice(0, 100)])].join("\n")).join("\n"), 1600) : undefined;
     // Only reduce padding for reviewed sources. Citations, matching passages,
@@ -994,7 +1002,7 @@ export class DeliveryReview {
       });
       const prechecked = samples.filter(p => checked?.has(p)).map(p => p.ref);
       const input = this.redact.value({
-        ...goal, user, supplement,
+        ...goal,
         memoryCandidates: delivery.memoryCandidates,
         mainCoverage, ledger: pageGroup ? undefined : ledger, phases: phases.slice(-12),
         ...(prechecked.length && { prechecked, finalCheck: "已预核这些原始回执的局部依据。只复核新增结论、差异和冲突，仍须对照原始回执检查最终正文、格式、完整性和全局覆盖。预审不证明交付通过。" }),
@@ -1158,7 +1166,7 @@ export class DeliveryReview {
       const timeout = error instanceof Error && error.name === "TimeoutError";
       const detail = error instanceof ReviewTimeout ? error.message : "上游请求超时";
       const failure = attempts.findLast(a => !a.precheck && a.outcome === "failed")?.failure;
-      return { passed: false, unavailable: true, missing: [timeout ? "交付复核超时（" + detail + "）" :
+      return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [timeout ? "交付复核超时（" + detail + "）" :
         failure ? REVIEW_FAILURES[failure] : "交付复核不可用或回执格式无效"] };
     } finally {
       requests.close();

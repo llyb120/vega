@@ -3,6 +3,7 @@ import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, wa
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import StepOutput from "./StepOutput.vue";
+import DeliveryVersions from "./DeliveryVersions.vue";
 import ConversationArtifacts from "./ConversationArtifacts.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
 import { DELIVERY } from "../../shared/artifact-annotations";
@@ -480,7 +481,7 @@ const artifacts = computed(() => {
   });
   return { files, count: files.length + Number(!!props.task.preview?.url) };
 });
-const artifactTabCount = computed(() => mergedStepOutputs.value.length + artifacts.value.count);
+const artifactTabCount = computed(() => mergedStepOutputs.value.length + artifacts.value.count + (props.task?.deliveryVersions?.length || 0));
 const showArtifactsTab = computed(() => !isTemplate.value || artifactTabCount.value > 0 || activeView.value === "artifacts");
 function findArtifactIndex(target) {
   if (!target || !mergedStepOutputs.value.length) return -1;
@@ -499,7 +500,7 @@ function findArtifactIndex(target) {
   return -1;
 }
 watch([activeView, pendingArtifactTarget, mergedStepOutputs], ([view, target]) => {
-  if (view !== "artifacts" || !target) return;
+  if (view !== "artifacts" || !target || target.versionId) return;
   const idx = findArtifactIndex(target);
   if (idx < 0) return;
   const key = mergedStepOutputs.value[idx].key;
@@ -646,6 +647,9 @@ async function runScheduleAction(action) {
         </div>
         <ConversationArtifacts v-if="multipleStages && !currentOnly" :key="task.id" :employee-id="employeeId" :task="task" :chain-tasks="chainTasks" :api="api" @source="openStageSource" />
         <template v-else>
+          <DeliveryVersions v-if="task.deliveryVersions?.length" :versions="task.deliveryVersions"
+            :task-id="task.id" :employee-id="employeeId" :api="api" :group-id="groupId"
+            :target-version="pendingArtifactTarget?.versionId" :target-tick="pendingArtifactTarget?.tick" />
           <button v-if="hasStageReport" type="button" class="link" @click="activeView = 'detail'">
             {{ task.chainSeq ? '阶段 ' + task.chainSeq + ' · ' : '' }}查看结论报告
           </button>

@@ -467,9 +467,8 @@ function openChatTaskTopic(id, meta) {
   else if (meta?.view) workRailOpen.value = true;
   if (meta?.view === "artifacts") {
     selectedChatArtifactFocus.value = {
+      ...meta,
       taskId,
-      step: meta.step,
-      label: meta.label,
       tick: ++chatArtifactFocusSeq,
     };
   } else if (selectedChatArtifactFocus.value?.taskId !== taskId) {
