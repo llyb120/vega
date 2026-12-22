@@ -94,6 +94,9 @@ const selectedTopic = computed(() => (props.selectedTask?.taskId ? props.selecte
 const inTopic = computed(() => Boolean(selectedTopic.value && viewMode.value === "topic"));
 const activeTopic = computed(() => (inTopic.value ? selectedTopic.value : null));
 const activeTopicId = computed(() => activeTopic.value?.taskId || "");
+const activeTopicArchive = computed(() =>
+  activeTopicId.value ? { id: activeTopicId.value, employeeId: props.employeeId } : undefined,
+);
 const switchingTopic = computed(() => inTopic.value && topicState.value.taskId !== activeTopicId.value);
 const activeMessages = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value ? topicState.value.messages : []) : messages.value));
 const activeHasMore = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value && topicState.value.hasMore) : hasMore.value));
@@ -1437,6 +1440,7 @@ function getEmployeeScroll(key) {
                 :hidden-task-ids="row.cards?.hiddenTaskIds"
                 :hide-step-output="row.cards?.hideStepOutput"
                 :topic-context="row.topicContext"
+                :archive-task="activeTopicArchive"
                 :name="name"
                 :avatar="avatar"
                 :self-tint="selfTint"
