@@ -220,7 +220,7 @@ function taskNote(task) {
   if (task.status === "waiting") return task.waiting || "等待补充信息";
   if (task.status === "approval") return task.approval || "等待主公确认";
   if (task.status === "failed") return task.error || task.summary || "任务受挫，点开查看详情";
-  if (task.status === "stopped") return task.summary || "任务已手动停止，可点开续做";
+  if (task.status === "stopped") return task.summary || "任务已手动停止，可点开分支重做";
   if (task.status === "cancelled") return task.summary || "任务已取消";
   if (task.status === "sealed") return task.summary || "任务已封存归档（只读）";
   return task.summary || task.progress?.at(-1)?.text || task.queueReason || "点击进入任务话题";

@@ -397,9 +397,12 @@ test("the same supplement across interrupted runs is saved once without repeated
     assert(!prompts[1].includes(text), "the same content is not delivered again after restart");
     assert.equal(current.recovery.attempts, 2);
     await reopened.control({ action: "stop", id: job.id });
+    await assert.rejects(reopened.control({ action: "resume", id: job.id, text }), /已停止的任务不可原地恢复/);
+    assert.equal(reopened.task(await reopened.state(), job.id).status, "stopped");
+    await reopened.updateTask(job.id, (t) => { t.status = "failed"; });
     assert.equal((await reopened.control({ action: "resume", id: job.id, text })).duplicate, true);
     current = reopened.task(await reopened.state(), job.id);
-    assert.equal(current.status, "queued", "identical content can still explicitly resume stopped work");
+    assert.equal(current.status, "queued", "identical content can still explicitly resume failed work");
     assert.equal(current.revision, 1);
     assert.equal(current.answer, originalAnswer);
     assert.equal(current.recovery.attempts, 2);
@@ -433,6 +436,10 @@ test("supplement dedup is exact and consecutive, preserves real corrections, and
     assert.equal(current.revision, 3, "A -> B -> A is an intentional new requirement, not a duplicate");
     assert.equal(current.answer, "\n用户补充：keep A\n用户补充：keep A and B\n用户补充：keep A");
     await employee.control({ action: "stop", id: job.id });
+    await assert.rejects(employee.control({ action: "resume", id: job.id, text: "keep A" }), /已停止的任务不可原地恢复/);
+    assert.equal((await employee.state()).tasks[0].status, "stopped");
+    assert.equal((await employee.state()).tasks[0].revision, 3);
+    await employee.update((state) => { state.tasks[0].status = "failed"; });
     await employee.control({ action: "resume", id: job.id, text: "keep A" });
     assert.equal((await employee.state()).tasks[0].revision, 3);
     await employee.update((state) => { state.tasks[0].status = "approval"; state.tasks[0].approval = "delete original data"; });

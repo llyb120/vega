@@ -89,6 +89,10 @@ test("requesters can answer, approve, stop, resume and explicitly redispatch the
     assert.equal((await employee.findTask(shared.id))!.status, "cancelled");
     await assert.rejects(control({ action: "resume" }), /Only stopped\/failed tasks may continue/);
     await reset("stopped");
+    await assert.rejects(control({ action: "resume" }), /已停止的任务不可原地恢复/);
+    await assert.rejects(control({ action: "resume", text: "补充要求" }), /已停止的任务不可原地恢复/);
+    assert.equal((await employee.findTask(shared.id))!.status, "stopped");
+    await reset("failed");
     await control({ action: "resume" });
     assert.equal((await employee.findTask(shared.id))!.status, "queued");
     await control({ action: "stop", id: "task-private" }, owner);
@@ -128,6 +132,9 @@ test("any non-viewer group member can approve/reject and answer pending bot task
     assert.equal((await employee.findTask(shared.id))!.status, "cancelled");
 
     await reset("stopped");
+    await assert.rejects(control(member, { action: "resume", text: "补齐验收" }), /已停止的任务不可原地恢复/);
+    assert.equal((await employee.findTask(shared.id))!.status, "stopped");
+    await reset("failed");
     await control(member, { action: "resume", text: "补齐验收" });
     assert.equal((await employee.findTask(shared.id))!.status, "queued");
     await control(member, { action: "stop" });
@@ -184,7 +191,7 @@ test("group chat task commands enforce the same authority and never replace the 
       await engine.groups.send(user, group.id, { text: "@热心市民小周 " + text, ...(topicTaskId ? { topicTaskId } : {}) });
       await sent;
     };
-    await reset("stopped");
+    await reset("failed");
     await source(owner);
     const session = await store.session((await engine.groups.get(group.id))!.memberSessions[employee.employeeId]);
     const tools = await Tools.create(engine, session, config, new AbortController().signal, () => {});
@@ -222,7 +229,7 @@ test("group chat task commands enforce the same authority and never replace the 
     assert.equal(stopped.hasReviewDraft, true);
     assert.equal(stopped.reviewHold, undefined);
     assert.equal((await engine.groups.task(viewer, group.id, employee.employeeId, shared.id)).hasReviewDraft, undefined);
-    await reset("stopped");
+    await reset("queued");
     await source(requester);
     await tools.execute({ id: "requester-stop", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "stop" } } }, model);
     assert.equal((await employee.findTask(shared.id))!.status, "stopped");
@@ -524,5 +531,128 @@ test("group draft access checks current membership, role, task and source retire
     assert.equal(await employee.deliveryVersion("task-private", id), undefined);
     await store.save("retired-session-context", shared.workSession!, { generation: "new", ids: [], sources: [] });
     await assert.rejects(read(member), { statusCode: 404 });
+  } finally { await close(); }
+});
+
+test("stopped non-schedule group task is terminal: opens new retry frame without overwriting plan/answer, rejects in-place resume, while paused schedule template still stays manageable", async () => {
+  const { store, engine, employee, group, shared, close } = await fixture();
+  try {
+    const config = await engine.config(), model = await engine.catalog.resolve(config, "fixture/model");
+    const intentQueue = [
+      { intent: "work", teamwork: false, reason: "已停止任务改方向重核并增新重点，需开新任务帧" },
+      { intent: "manage", teamwork: false, reason: "即使分类器误判为 manage，对已停止非定时任务宿主也须放行 work 建新帧" },
+      { intent: "manage", teamwork: false, reason: "非显式话题推断到已停止任务时，宿主流转为 terminal 降级 work" },
+      { intent: "work", teamwork: false, reason: "周期定时模板即使传 work 也保持 manage 恢复与长期补充" },
+    ];
+    engine.providers.chat = async (_model, system) => {
+      if (system === GROUP_INTENT_SYSTEM) {
+        return { role: "assistant", calls: [{ id: "gi", name: "judge_intent", arguments: intentQueue.shift()! }] };
+      }
+      return { role: "assistant", text: "ok" };
+    };
+    let delivered: (() => void) | undefined;
+    engine.submitChat = async (session, message) => { await store.append(session, message); delivered?.(); };
+    const sendInGroup = async (user: typeof owner, text: string, topicTaskId?: string) => {
+      const sent = new Promise<void>(resolve => { delivered = resolve; });
+      await engine.groups.send(user, group.id, { text: "@热心市民小周 " + text, ...(topicTaskId ? { topicTaskId } : {}) });
+      await sent;
+    };
+
+    const originalPlan = [
+      { content: "FM27 全页签快扫", status: "completed" as const },
+      { content: "NBA2K26 全页签快扫", status: "completed" as const },
+    ];
+    const originalBaseline = originalPlan.map((s) => s.content);
+    await employee.update((state) => {
+      Object.assign(employee.task(state, shared.id), {
+        status: "stopped",
+        plan: structuredClone(originalPlan),
+        baselinePlan: [...originalBaseline],
+        answer: "原任务结论与上下文",
+        result: "用户停止：续做前核对外部操作，不要重放。",
+      });
+    });
+
+    // 1. Explicit topic on stopped non-template task with intent="work" -> mode="work" -> spawns new retry frame.
+    await sendInGroup(owner, "重要转折：上次 5 条重核，并新增 overview 页卡片全量走查", shared.id);
+    const session = await store.session((await engine.groups.get(group.id))!.memberSessions[employee.employeeId]);
+    const req1 = (await store.lastMessage(session.id, "user"))!;
+    assert.equal(req1.group?.dispatch?.mode, "work", "stopped non-template task must enter mode=work");
+    assert.equal(req1.group?.dispatch?.taskId, shared.id);
+
+    const tools = await Tools.create(engine, session, config, new AbortController().signal, () => {});
+    try {
+      const created = await tools.execute({
+        id: "new-frame",
+        name: "employee_task_create",
+        arguments: {
+          instructions: "重核上次 5 条并逐张走查 overview 卡片",
+          parentTaskId: shared.id,
+          relation: "retry",
+        },
+      }, model);
+      const childId = created.value.id as string;
+      assert.ok(childId && childId !== shared.id, "must create a new task frame");
+      const child = (await employee.findTask(childId))!;
+      assert.equal(child.retryOf, shared.id);
+      assert.equal(child.edgeKind, "retry");
+      assert.equal(child.chainSeq, 2);
+      assert.deepEqual(child.plan, []);
+
+      const preserved = (await employee.findTask(shared.id))!;
+      assert.equal(preserved.status, "stopped", "original stopped task remains untouched");
+      assert.deepEqual(preserved.plan, originalPlan, "original stopped task plan is preserved");
+      assert.deepEqual(preserved.baselinePlan, originalBaseline, "original stopped task baselinePlan is preserved");
+      assert.equal(preserved.answer, "原任务结论与上下文", "original stopped task answer is preserved");
+
+      // 2. Even if classifier returns intent="manage" on explicit stopped topic, host forces mode="work" and rejects resume.
+      await sendInGroup(owner, "继续把刚才停掉的原任务跑完", shared.id);
+      const req2 = (await store.lastMessage(session.id, "user"))!;
+      assert.equal(req2.group?.dispatch?.mode, "work", "stopped non-template task never enters manage mode");
+      assert.equal(req2.group?.dispatch?.taskId, shared.id);
+      await assert.rejects(
+        tools.execute({ id: "bad-resume-bare", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "resume" } } }, model),
+        /未授权修改已有任务/,
+      );
+      await assert.rejects(
+        tools.execute({ id: "bad-resume-sup", name: "employee_task_manage", arguments: { taskId: shared.id, request: { command: "resume", supplement: "覆盖原任务" } } }, model),
+        /未授权修改已有任务/,
+      );
+
+      // 3. Direct control API also rejects both bare resume and supplement resume on stopped non-template tasks.
+      await assert.rejects(employee.control({ action: "resume", id: shared.id }), /已停止的任务不可原地恢复/);
+      await assert.rejects(employee.control({ action: "resume", id: shared.id, text: "覆盖" }), /已停止的任务不可原地恢复/);
+
+      // 4. Unbound recentWork pointing to a stopped task degrades intent="manage" to terminal work without deadlock.
+      await employee.updateTask(childId, (t) => { t.status = "stopped"; });
+      await sendInGroup(owner, "再按新口径做一轮");
+      const req3 = (await store.lastMessage(session.id, "user"))!;
+      assert.equal(req3.group?.dispatch?.mode, "work");
+      assert.equal(req3.group?.dispatch?.degradedFrom, "terminal");
+      assert.match(req3.text || "", /前序任务已结项\/停止\/取消\/封存/);
+
+      // 5. Paused recurring schedule template (status=stopped) still stays mode="manage" and accepts resume + supplement.
+      const tpl: Task = {
+        id: "task-sched-tpl",
+        text: "每日巡检",
+        status: "stopped",
+        createdAt: 2,
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "owner" },
+        schedule: { dueAt: Date.now() + 3600_000, repeat: { kind: "daily", time: "09:00" }, request: "每天早上9点巡检" },
+        group: { groupId: group.id, name: group.name, hop: 0, requester: { kind: "user", id: owner.id, name: "owner" }, byOwner: true },
+      };
+      await employee.update((state) => { state.tasks.push(tpl); });
+      await sendInGroup(owner, "恢复这个定时并补充检查项", tpl.id);
+      const tplReq = (await store.lastMessage(session.id, "user"))!;
+      assert.equal(tplReq.group?.dispatch?.mode, "manage", "paused recurring schedule template must remain in manage mode");
+      await tools.execute({ id: "tpl-resume", name: "employee_task_manage", arguments: { taskId: tpl.id, request: { command: "resume", supplement: "增加慢查询核对" } } }, model);
+      const updatedTpl = (await employee.findTask(tpl.id))!;
+      assert.equal(updatedTpl.status, "deferred");
+      assert.ok(updatedTpl.scheduleSupplements?.some((s) => s.includes("增加慢查询核对")));
+    } finally {
+      await tools.close();
+    }
   } finally { await close(); }
 });

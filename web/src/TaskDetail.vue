@@ -427,7 +427,7 @@ const childTriggerLabel = computed(() =>
       ? "顺延补跑"
       : "",
 );
-const resumable = computed(() => !isTemplate.value && activeAction.value !== "stop" && ["failed", "stopped"].includes(props.task.status));
+const resumable = computed(() => !isTemplate.value && activeAction.value !== "stop" && props.task.status === "failed");
 const progress = computed(() => planProgress(props.task.plan));
 const annotationTargets = ref(null), initialImage = ref(null);
 function openAnnotations(targets, image) {
@@ -445,7 +445,7 @@ const deliveryNotes = computed(() => noteCount([DELIVERY]));
 function annotated(result) {
   annotationTargets.value = null;
   if (result.id) emit("select-task", result.id);
-  else if (result.quoteTask) emit("quote-task", { task: props.task, intent: "follow_up", annotated: true });
+  else if (result.quoteTask) emit("quote-task", { task: props.task, intent: props.task.status === "done" ? "follow_up" : "retry", annotated: true });
 }
 const mergedStepOutputs = computed(() => {
   const groups = new Map();
@@ -712,7 +712,7 @@ async function runScheduleAction(action) {
       <div v-if="!readonly && handoff && !isTemplate && !task.execution?.localAgent && !['running', 'done', 'sealed'].includes(task.status) && clients?.length" class="handoff">
         <label>交到本机 <select v-model="clientId" aria-label="选择执行客户端"><option value="">选择在线客户端</option><option v-for="client in clients" :key="client.id" :value="client.id">{{ (client.name || '客户端') + ' · ' + String(client.id).slice(0, 8) }}</option></select></label>
         <button type="button" class="sm" :disabled="busy || !clientId" @click="moveToClient">交接</button>
-        <span class="detail-note">已开始的任务会复制云端工作区；同名冲突保留两份。已停止的任务需手动继续。</span>
+        <span class="detail-note">已开始的任务会复制云端工作区；同名冲突保留两份。已停止的任务交接后不会自动恢复，可点开分支重做。</span>
       </div>
     </header>
 
@@ -1080,7 +1080,7 @@ async function runScheduleAction(action) {
         <button v-if="!ended || (isTemplate && hasActiveChild) || activeAction === 'stop'" type="button" :class="{ stopping: activeAction === 'stop' }" :disabled="busy" :aria-busy="activeAction === 'stop'" @click="run('stop')"><span v-if="activeAction === 'stop'" class="spinner stop-spinner" aria-hidden="true"></span><Icon v-else name="stop" :size="14" />{{ activeAction === 'stop' ? '停止中…' : (isTemplate ? (hasActiveChild ? '停止定时与当前执行' : '停止定时') : '停止任务') }}</button>
         <button v-if="resumable" type="button" class="primary" :disabled="busy" @click="run('resume')"><Icon name="play" :size="14" />继续任务</button>
         <button v-if="!isTemplate && task.status === 'done'" type="button" class="primary" :disabled="busy" @click="emit('quote-task', { task, intent: 'follow_up' })"><Icon name="reply" :size="14" />{{ continuous ? '继续对话' : '基于此交付继续' }}</button>
-        <button v-if="!isTemplate && (task.status === 'cancelled' || resumable)" type="button" :class="{ primary: task.status === 'cancelled' }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />{{ continuous ? '重新尝试' : '分支重做' }}</button>
+        <button v-if="!isTemplate && (['cancelled', 'stopped'].includes(task.status) || resumable)" type="button" :class="{ primary: ['cancelled', 'stopped'].includes(task.status) }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />{{ continuous ? '重新尝试' : '分支重做' }}</button>
         <button v-if="!ended || task.status === 'done' || isTemplate" type="button" :disabled="busy" @click="emit('quote-task', { task })"><Icon name="reply" :size="14" />引用</button>
         <button v-if="!isTemplate && ended && task.status !== 'sealed'" type="button" :disabled="busy" @click="run('redispatch')"><Icon name="refresh" :size="14" />重新派发</button>
         <button v-if="task.status !== 'sealed' && task.status !== 'running' && !(isTemplate && hasActiveChild)" type="button" :disabled="busy" title="封存后禁止恢复、续做或重新派发" @click="run('seal')"><Icon name="lock" :size="14" />封存</button>

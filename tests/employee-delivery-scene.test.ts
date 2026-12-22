@@ -248,6 +248,16 @@ test("stopped legacy computer task resumes without reviving retired caller work"
     await stopping;
     assert.equal(job.status, "stopped");
     assert.equal((await store.session(work)).sceneStack?.[0]?.resume, "回到原场景写出完整清单正文", "stop keeps the caller frame");
+    await assert.rejects(
+      employee.control({ action: "resume", id: job.id, text: "请继续" }),
+      /已停止的任务不可原地恢复/,
+      "stopped non-template tasks cannot be resumed in place",
+    );
+    await assert.rejects(
+      employee.control({ action: "resume", id: job.id }),
+      /已停止的任务不可原地恢复/,
+    );
+    await employee.update(state => { employee.task(state, job.id).status = "failed"; });
     await employee.control({ action: "resume", id: job.id, text: "请继续" });
     job = await segment(employee.task(await employee.state(), job.id));
     assert.equal(job.status, "done");
