@@ -54,6 +54,7 @@ const props = defineProps({
   canAcceptInterim: Boolean,
   canAnswer: Boolean,
   quotable: Boolean,
+  pendingGroupChoice: Boolean,
   rememberable: Boolean,
   rememberAction: Function,
   continued: Boolean,
@@ -107,10 +108,17 @@ const receipt = computed(() => {
 // (including deletion) but don't label an accepted partial result as complete.
 const deliveryLabel = (id, status) => status === "done" && props.message.tasks?.[0]?.id === id &&
   (props.message.deliveryQuality === "partial" || receipt.value?.partial) ? "部分交付" : taskLabel(status);
+const groupChoice = computed(() => {
+  const m = props.message, choice = m.groupChoice;
+  if (props.pendingGroupChoice && props.groupId && props.quotable && source.value && props.viewerId &&
+      m.groupEvent === "reply" && m.role === "assistant" && choice?.requesterId === props.viewerId &&
+      choice.options?.length) return choice;
+});
 const bodyText = computed(() => {
   if (legacyOutput.value) return "步骤产物已保存。";
   const m = props.message;
   let text = receipt.value?.body ?? chatReceiptText(m);
+  if (groupChoice.value && text === m.text) return text.slice(0, groupChoice.value.bodyEnd).trim();
   // The live card already carries this exact status. Keep the stored marker
   // for exports, other clients and bubbles shown without their task card.
   if (m.taskNoticeId && m.deliveryQuality && !m.displayText && footerTasks.value.length === 1 &&
@@ -574,6 +582,9 @@ onBeforeUnmount(() => {
           <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ deliveryLabel(topicContext.id, topicStatus) }}</span>
           <Icon v-if="!topicDeleted" name="right" :size="13" />
         </button>
+        <div v-if="groupId && message.historicalRead && message.groupEvent === 'reply'" class="chat-receipt" role="note">
+          <Icon name="clock" :size="14" />历史任务记录 · 本轮未重新实测
+        </div>
         <div v-if="receipt" class="chat-receipt" :class="{ partial: receipt.partial }">
           <Icon :name="receipt.partial ? 'alert' : 'check'" :size="14" />{{ receipt.label }}
           <span v-if="message.files?.length">{{ message.files.length }} 个文件</span>
@@ -621,6 +632,12 @@ onBeforeUnmount(() => {
           <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
           <PreviewCard v-if="stepOutput.preview" :preview="stepOutput.preview" />
         </template>
+        <div v-if="groupChoice" class="chat-decisions" role="group" aria-label="选择本次请求的范围">
+          <button v-for="option in groupChoice.options" :key="option.key" type="button" class="chat-decision"
+            :disabled="quickActionUsed" @click="triggerQuickAction({ command: option.key, quote: source })">
+            <strong>{{ option.key }}. {{ option.label }}</strong>
+          </button>
+        </div>
         <div v-if="choiceTask" class="chat-decisions" role="group" aria-label="选择方案并继续">
           <button v-for="(opt, idx) in choiceTask.waitingAssist.options" :key="idx" type="button"
             class="chat-decision" :disabled="answering" @click="answerChoice(idx)">

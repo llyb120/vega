@@ -448,6 +448,31 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
 
         dmApp.unmount();
         groupApp.unmount();
+        // Before a task exists, a selection must use the group message outbox
+        // with a bound quote, preserving any unsent draft and the original order.
+        const chatRows = [{seq:1,role:"user",author:{kind:"user",id:"u1",name:"用户"},text:"核对月报"},
+          {seq:2,role:"assistant",groupEvent:"reply",text:"请选择范围？A、汇总；B、明细",
+            author:{kind:"employee",id:"e1",name:"开发"},groupChoice:{requesterId:"u1",requestSeq:1,bodyEnd:6,
+              options:[{key:"A",label:"汇总"},{key:"B",label:"明细"}]}}];
+        const submissions = [];
+        const chatApi = async (path, method, body) => {
+          if (path.endsWith("/messages") && method==="POST") {
+            submissions.push(body);
+            chatRows.push({seq:3,role:"user",text:body.text,author:{kind:"user",id:"u1",name:"用户"},clientMessageId:body.clientMessageId});
+            return {seq:3};
+          }
+          if (path.includes("/messages?")) return {group:groupObj,messages:chatRows.slice(),lastSeq:chatRows.length,hasMore:false,taskStatus:{}};
+          return gApi(path);
+        };
+        const scopeApp=createApp({render:()=>h(GroupChat,{api:chatApi,user:{id:"u1",role:"operator"},groupId:"g-art",myEmployees:[]})});
+        scopeApp.use(vaporInteropPlugin).mount(groupHost);
+        await waitFor(()=>groupHost.querySelectorAll(".chat-decision").length===2);
+        groupHost.querySelectorAll(".chat-decision")[1].click();
+        await waitFor(()=>submissions.length && !groupHost.querySelector(".chat-decision"));
+        const choiceCheck={count:submissions.length,text:submissions[0]?.text,quoteSeq:submissions[0]?.quoteSeq,
+          clientId:!!submissions[0]?.clientMessageId,hidden:!groupHost.querySelector(".chat-decision")};
+        scopeApp.unmount();
+
         document.querySelector('#result').textContent = JSON.stringify({
           tabViewCheck,
           historyCheck,
@@ -458,6 +483,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
           dmStep4Targeted,
           dmStep4BodyOpened,
           groupCheck,
+          choiceCheck,
           versionCheck,
         });
       } catch (error) {
@@ -530,6 +556,7 @@ test("TaskDetail artifacts tab and clicking step and version links inside active
     });
     assert.equal(parsed.dmStep4Targeted, fullTask.stepOutputs[1].label);
     assert.equal(parsed.dmStep4BodyOpened, true);
+    assert.deepEqual(parsed.choiceCheck,{count:1,text:"B",quoteSeq:2,clientId:true,hidden:true});
     assert.deepEqual(parsed.groupCheck, {
       stillInTopic: true,
       activeTab: "产物2",

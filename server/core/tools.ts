@@ -1,3 +1,4 @@
+import { beijingDateTime } from "../../shared/time";
 import { VIDEO_PREFIX_BYTES } from "../../shared/transport-stream.js";
 import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { supportsAlignment } from "./requirement-alignment";
@@ -3001,6 +3002,13 @@ export class Tools {
         restrictPrivateMeta: Boolean(this.session.groupId || guest || taskGuest),
         ...(scheduleRuns ? { scheduleRuns } : {}),
       });
+      if (this.session.groupId && !this.session.taskId) {
+        const when = targetTask.finishedAt ? "结束于" + beijingDateTime(targetTask.finishedAt)
+          : "创建于" + beijingDateTime(targetTask.createdAt);
+        return { value: inspected.value, historicalRead:true,
+          text: "[历史任务记录 · "+when+"，北京时间] 这里只查阅存档，不能声称本轮执行了其中的命令、下载或页面访问。"+
+            "旧结果与当前状态分开说明，不能断言链接此刻仍有效或已过期。需要现状时按用户原请求派单实测。\n"+inspected.text };
+      }
       return { value: inspected.value, text: inspected.text };
     }
     if (a.action === "add" && a.kind === "todo" && a.parentTaskId) {

@@ -2574,6 +2574,7 @@ export class Engine {
       clientAway: { clientId: string; ownerId: string } | undefined,
       error: any;
     // A member's turn in a group chat: its latest text goes to the group when the turn ends.
+    let inspectedHistory = false, otherTool = false;
     let said = "", hop = input?.hop || 0, answered = false, turnStarted = false, townPrivateUserText = "";
     let workspaceDirty = false;
     const ABORT_CHECKPOINT_GRACE_MS = 250;
@@ -3256,6 +3257,7 @@ export class Engine {
           tools.deliveryReview?.early?.invalidate();
           hop = Math.max(hop, m.hop || 0);
           answered = false;
+          inspectedHistory = otherTool = false;
           tools.actorId = m.actorId;
           await this.store.append(key, redactMessage({ ...m, runtime: "steer" }, redact));
           await this.consumeWorkSteer(session, m);
@@ -3565,7 +3567,7 @@ export class Engine {
                   ? formatHotDeliveryContext(recentDeliveredDone, "recent_delivery", redact)
                   : "";
             // shortcut: 最多注入20条匹配摘要；更多时按任务ID缩小范围，不按截断结果猜唯一任务。
-            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume；若用户是在追问该任务结果/细节或要求基于已有产物做解释/总结/改写，先调用 employee_task_inspect 只读查证后直接回答，不要新建任务；仅确需新修改、补充执行或新现场数据时才用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止/失败/未完成（不含操作审批中的 approval）任务允许 resume 原地继续（除非用户明确指明新任务；仅部分交付确认中的 approval 可在用户补充条件要求继续原任务时用 resume 取消部分交付并原地继续）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态或追问已有结果时不自动执行，不绕过审批或用户停止。\n` : "";
+            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume；若用户是在追问该任务结果/细节或要求基于已有产物做解释/总结/改写，先调用 employee_task_inspect 只读查证后直接回答，不要新建任务；仅确需新修改、补充执行或新现场数据时才用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止的非定时任务不可 resume，同一需求重做用 retry 建链。失败/未完成（不含操作审批中的 approval）任务允许 resume 原地继续（除非用户明确指明新任务；仅部分交付确认中的 approval 可在用户补充条件要求继续原任务时用 resume 取消部分交付并原地继续）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态或追问已有结果时不自动执行，不绕过审批或用户停止。\n` : "";
             const multiRefTasks = explicitRefs.length > 1
               ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；若用户只是对比、汇总或追问这些任务的结果，先调用 employee_task_inspect 只读查阅后直接作答，不要新建任务；确需新修改或延伸执行时，接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
               : "";
@@ -4176,7 +4178,8 @@ export class Engine {
         if (!reply.calls?.length && worker && session.groupId && !session.taskId && !state.steer.length) {
           // The member's answer goes into the group (and on to whoever it @mentions).
           answered = true;
-          await this.groups.replied(session, worker.employeeId, said, [], hop, false, matched.length === 1 ? matched[0].id : undefined);
+          await this.groups.replied(session, worker.employeeId, said, [], hop, false,
+            matched.length === 1 ? matched[0].id : undefined, inspectedHistory && !otherTool);
           said = "";
                   }
         if (wrapUpTurn) {
@@ -4710,6 +4713,10 @@ export class Engine {
             const c = reply.calls[i];
             const out = outcomes[i];
             if (!c || out?.error) continue;
+            if (session.groupId && !session.taskId) {
+              if (out.historicalRead) inspectedHistory = true;
+              else if (c.name!=="employee_status") otherTool = true;
+            }
             if (!["employee_task_create", "employee_task_manage", "employee_task_inspect", "employee"].includes(c.name)) continue;
             const touchedId =
               (typeof out?.value?.id === "string" && out.value.id) ||
@@ -4963,7 +4970,7 @@ export class Engine {
         // A member turn that ended without a final reply (a tool stopped it) still reports what it did; either way
         // the group's "typing" state changes.
         if (session?.groupId && session.employeeId && !session.taskId) {
-          if (!answered && !error && said) await this.groups.replied(session, session.employeeId, said, [], hop).catch(() => {});
+          if (!answered && !error && said) await this.groups.replied(session, session.employeeId, said, [], hop, false, undefined, inspectedHistory && !otherTool).catch(() => {});
           this.groups.changed(session.groupId);
         }
         if (session?.employeeId && !session.taskId && !session.groupId && !session.phaseRole && !this.closing) {

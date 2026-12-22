@@ -1,3 +1,5 @@
+import { GROUP_CHOICE_WINDOW, openGroupChoices } from "../../shared/group-choice";
+import { choiceKey, groupChoice, type GroupChoice } from "./group-choice";
 import { readDeliveryVersion } from "./delivery-versions";
 import { filterRetiredRows, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { interimDisplay, currentInterim } from "./interim-delivery";
@@ -77,7 +79,9 @@ const CONTEXT_MESSAGES = 20, CONTEXT_CHARS = 4000;
 const KIND = "group";
 const RECEIPT = "group-dispatch";
 const INTENT_KIND = "group-intent";
+type Selection = { source: Message; question: Message; choice: GroupChoice; option: GroupChoice["options"][number] };
 type Receipt = {
+  choiceAnswerSeq?: number;
   managed?: boolean; taskId?: string; delegationSeq?: number;
   /** Only fresh, immediate assignments may collect further parts of the same source. */
   parts?: { hashes: string[]; chars: number; parentId?: string };
@@ -821,6 +825,8 @@ export class Groups {
       if (tail?.notice && tail?.newTask && (!tail.actorId || tail.actorId === viewer.id)) newTask = true;
     }
     await this.engine.tokenBudget.assertCanInvoke();
+    const addressed = /^@\S+\s+(.{1,6})$/.exec(text.trim());
+    const key = (!newTask || a.quote) && !taskRefs && !a.images?.length && !a.files?.length ? choiceKey(addressed?.[1] || text) : undefined;
     const canDeduplicate = !!clientMessageId;
     const save = async () => {
       if (canDeduplicate) {
@@ -832,12 +838,42 @@ export class Groups {
           return { seq: previous.seq, duplicate: true };
         }
       }
-      const saved = await this.append(group, { role: "user", text: command ? command.rest : text, ...(newTask ? { newTask: true } : {}), images: a.images?.length ? a.images : undefined, files: a.files?.length ? a.files : undefined, quote: a.quote, ...(taskRefs ? { taskRefs } : {}), topicTaskId: topic?.task.id, actorId: viewer.id, clientMessageId, clientMessageHash, author: { kind: "user", id: viewer.id, name }, hop: 0 });
+      let answer: Message["groupSelection"];
+      let claim: { id:string; receipt:Receipt } | undefined;
+      if (key) {
+        const live = await this.mine(viewer, groupId);
+        const page = await this.store.messagePage(group.session, {limit:GROUP_CHOICE_WINDOW});
+        const rows = filterRetiredRows(page.messages, await retiredContext(this.store,group.session));
+        const target=addressed && parseMentions(text.trim(),await this.people(live))[0]?.id;
+        const matches=openGroupChoices(rows,viewer.id).filter(m=>
+          (!a.quote || a.quote.seq===m.seq) && (!addressed || target===m.author?.id));
+        check(matches.length<=1,409,"有多条提问，请点击对应选项或引用提问回复");
+        const question = matches[0];
+        const choice = question?.groupChoice;
+        const quotedChoice = a.quote && (await this.store.message(group.session,a.quote.seq))?.groupChoice;
+        const latest = rows.at(-1);
+        if (!question && !a.quote && latest?.groupSelection?.key===key && latest.actorId===viewer.id)
+          return {seq:latest.seq,duplicate:true};
+        if (quotedChoice || (choice && (!topic || topic.task.id===choice.taskId))) {
+          check(question?.seq && question.author && choice && choice.options.some(o=>o.key===key) &&
+            (!topic || topic.task.id===choice.taskId),409,"该选项已失效或不属于当前请求，请查看最新提问");
+          const source = await modelHistoryMessage(this.store,group.session,choice.requestSeq);
+          const id = receiptId(group.id, choice.requestSeq, question.author.id);
+          const receipt = await this.store.object<Receipt>(RECEIPT,id) || {};
+          check(source && isHumanGroupMessage(source) && source.actorId===viewer.id &&
+            choice.requestSeq>(live.newSessionAt || 0) && !receipt.choiceAnswerSeq && !receipt.taskId && !receipt.managed &&
+            live.employees.some(e=>e.id===question.author!.id),409,"原请求已处理或失效，请查看最新提问");
+          answer = {seq:question.seq,key};
+          claim = {id,receipt};
+        }
+      }
+      const saved = await this.append(group, { role: "user", text: command ? command.rest : text, ...(answer && {groupSelection:answer}), ...(newTask ? { newTask: true } : {}), images: a.images?.length ? a.images : undefined, files: a.files?.length ? a.files : undefined, quote: a.quote, ...(taskRefs ? { taskRefs } : {}), topicTaskId: topic?.task.id, actorId: viewer.id, clientMessageId, clientMessageHash, author: { kind: "user", id: viewer.id, name }, hop: 0 });
+      if (claim) await this.store.save(RECEIPT,claim.id,{...claim.receipt,choiceAnswerSeq:saved.seq});
       if (saved.seq) await this.store.markRead(viewer.id, group.session, saved.seq);
       this.store.afterCommit(() => void this.dispatch(group.id, saved).catch((error) => this.report(group.id, error)));
       return { seq: saved.seq };
     };
-    return canDeduplicate ? this.store.transaction(save) : save();
+    return canDeduplicate || key ? this.store.transaction(save) : save();
   }
   /** Publish only host-owned verification metadata, never dispatch another model
    * or grant the group access to the executor's private work/session. */
@@ -869,7 +905,7 @@ export class Groups {
   }
 
   /** A member's turn ended: its reply goes into the group (empty text is skipped). */
-  async replied(session: Session, employeeId: string, text: string, tasks: NonNullable<Message["tasks"]>, hop: number, failed = false, matchedTaskId?: string) {
+  async replied(session: Session, employeeId: string, text: string, tasks: NonNullable<Message["tasks"]>, hop: number, failed = false, matchedTaskId?: string, historyOnly = false) {
     const group = session.groupId ? await this.get(session.groupId) : undefined;
     if (!group || !group.employees.some((e) => e.id === employeeId)) return;
     const raw = String(text || "").trim();
@@ -885,8 +921,17 @@ export class Groups {
       if (source) quote = quoteOf(source);
     }
     const author = await this.author(employeeId);
+    let choice: GroupChoice | undefined;
+    const dispatch=trigger?.dispatch;
+    if (!failed && !tasks.length && dispatch && trigger?.from.kind==="user" && dispatch.requestSeq===trigger.seq) {
+      const candidate=groupChoice(said,dispatch,trigger.from.id);
+      if (candidate) {
+        const receipt=await this.store.object<Receipt>(RECEIPT,receiptId(group.id,trigger.seq,employeeId));
+        if (!receipt?.managed && !receipt?.taskId && !receipt?.choiceAnswerSeq) choice=candidate;
+      }
+    }
     let quickActions: Message["quickActions"];
-    if (!failed && !tasks.length && trigger?.from.kind === "user" && trigger.dispatch) {
+    if (!choice && !failed && !tasks.length && trigger?.from.kind === "user" && trigger.dispatch) {
       const mode = trigger.dispatch.mode;
       const shouldOfferNewTask =
         mode === "manage" ||
@@ -909,7 +954,9 @@ export class Groups {
     }
     const saved = await this.append(group, {
       role: "assistant", groupEvent: "reply", text: said, quote,
-      topicTaskId: trigger?.topicTaskId ?? matchedTaskId, replyToSeq: trigger?.seq, author, hop,
+      ...(historyOnly && {historicalRead:true as const}),
+      ...(choice && {groupChoice:choice}),
+      topicTaskId: trigger?.topicTaskId ?? (choice ? undefined : matchedTaskId), replyToSeq: trigger?.seq, author, hop,
       tasks: tasks.length ? tasks : undefined,
       ...(quickActions?.length ? { quickActions } : {}),
       error: failed || undefined,
@@ -1016,7 +1063,11 @@ export class Groups {
         decision.teamwork === true && fromIntent === dispatch.mode &&
         event.topicTaskId === dispatch.taskId, "委派已失效");
     } else {
-      assert(request.seq === original.seq && request.from.kind === "user" && request.from.id === original.author!.id &&
+      // A selection reuses the original work order and its single receipt.
+      const selection = request.seq !== original.seq && await this.selection(group,await this.store.message(group.session,request.seq));
+      assert((request.seq === original.seq || (selection && selection.source.seq===original.seq &&
+        selection.question.author?.id===member.id && selection.choice.mode==="work" && selection.choice.route===dispatch.route &&
+        selection.choice.taskId===dispatch.taskId && !dispatch.canDelegate)) && request.from.kind === "user" && request.from.id === original.author!.id &&
         request.byOwner === (member.ownerId === original.author!.id), "群任务来源不匹配");
       const intent = intentForMember(decision, member.id);
       const allowsAnswer = (intent === "answer" || intent === "chat") && dispatch.mode === "answer" && !!dispatch.taskId &&
@@ -1026,14 +1077,25 @@ export class Groups {
     }
     const key = receiptId(group.id, dispatch.requestSeq, member.id);
     const receipt = await this.store.object<Receipt>(RECEIPT, key) || {};
+    assert(!receipt.choiceAnswerSeq || receipt.choiceAnswerSeq === request.seq,"原请求已由选项回复接续");
     return { group, people, original, member, dispatch, decision, key, receipt };
   }
 
-  /** Claim before looking up the task. Even an unknown ID or failed control must not turn into a fresh add
-   * in a later model turn, a different Tools instance, or after restart. Only this assignment is consumed. */
+  /** Reject a known terminal/deleted resume before claiming a valid work
+   * order. Unknown IDs, wrong owners and failures after a claim still cannot
+   * turn a control into a new task. */
   async authorizeControl(session: string, request: Message["group"], taskId: string, action: string, supplement?: string) {
     const { group, member, dispatch, original, people, receipt } = await this.store.transaction(async () => {
       const auth = await this.authority(session, request);
+      if (action==="resume" && auth.dispatch.mode==="work" && request?.from.kind==="user" &&
+          !auth.receipt.managed && !auth.receipt.taskId && (!auth.dispatch.taskId || auth.dispatch.taskId===taskId)) {
+        const row=await this.store.employeeTask(taskId);
+        if (row?.employee===auth.member.id && row.task.group?.groupId===auth.group.id && isTerminalTask(row.task))
+          throw Error("本条请求未授权修改已有任务。原任务已终结，不可原地恢复。同一需求用 employee_task_create 基于原任务建链，独立需求省略 parentTaskId 新建。");
+        if (!row && (auth.dispatch.taskId===taskId ||
+            (await this.inferTopicFromQuoteOrRecent(auth.group,auth.original,new Set([auth.member.id]))).deletedTaskId===taskId))
+          throw Error("已确认原任务删除。请省略 parentTaskId 用 employee_task_create 承接本次独立请求。");
+      }
       if (!auth.original.newTask) await this.store.save(RECEIPT, auth.key, { ...auth.receipt, managed: true });
       return auth;
     });
@@ -1800,6 +1862,19 @@ export class Groups {
     return { intent: "work", teamwork: false, source: "fallback" };
   }
 
+  private async selection(group:Group, answer?:Message):Promise<Selection|undefined> {
+    const ref=answer?.groupSelection;
+    if (!answer || !ref || !isHumanGroupMessage(answer) || !answer.seq || choiceKey((answer.text || "").trim().replace(/^@\S+\s+/,""))!==ref.key) return;
+    const question=await modelHistoryMessage(this.store,group.session,ref.seq);
+    const choice=question?.groupChoice, option=choice?.options.find(o=>o.key===ref.key);
+    if (!question || !option || !choice || question.groupEvent!=="reply" || question.author?.kind!=="employee" ||
+        question.replyToSeq!==choice.requestSeq || choice.requesterId!==answer.actorId || choice.requestSeq<=(group.newSessionAt || 0)) return;
+    const source=await modelHistoryMessage(this.store,group.session,choice.requestSeq);
+    const receipt=await this.store.object<Receipt>(RECEIPT,receiptId(group.id,choice.requestSeq,question.author.id));
+    if (!source || !isHumanGroupMessage(source) || source.actorId!==answer.actorId || receipt?.choiceAnswerSeq!==answer.seq) return;
+    return {source,question,choice,option};
+  }
+
   /** Mentions wake members. Only the host can issue a work turn. */
   async dispatch(groupId: string, message: Message, extra: string[] = []) {
     const group = await this.get(groupId);
@@ -1814,6 +1889,17 @@ export class Groups {
     message = subject;
     const author = subject.author;
     const human = isHumanGroupMessage(message);
+    if (human && message.groupSelection) {
+      const pick=await this.selection(group,message);
+      const member=pick && people.find(p=>p.kind==="employee" && p.id===pick.question.author?.id);
+      if (!pick || !member || member.sleeping) {
+        await this.notice(group.id,"原提问已失效或负责人暂不可用，未执行本次选择。");
+        return;
+      }
+      const topic=pick.choice.taskId ? await this.topicTask(group,pick.choice.taskId) : undefined;
+      await this.turn(group,member,message,undefined,topic,people,undefined,undefined,undefined,pick);
+      return;
+    }
     const text = human ? requestText(message.text || "") : message.text || "";
     // Only a host-directed handoff can wake an employee from a task receipt.
     // Mentions inside a report, quote or evidence link are ordinary content.
@@ -1861,6 +1947,8 @@ export class Groups {
       if (!topic && candidateTopic) {
         if (candidateIntent === "status" || (candidateIntent === "answer" && candidateTopic.task.status === "waiting")) {
           topic = candidateTopic;
+        } else if (candidateIntent === "work" && isTerminalTask(candidateTopic.task)) {
+          terminalTopic = candidateTopic;
         } else if (candidateIntent === "manage") {
           if (!isTerminalTask(candidateTopic.task)) {
             topic = candidateTopic;
@@ -2020,7 +2108,7 @@ export class Groups {
       (decision.intent === "manage" && !isTerminalTask(recent.task)) ||
       (decision.intent === "answer" && recent.task.status === "waiting")
     ) ? recent : undefined;
-    const terminalTopic = recentMatchesChosen && decision.intent === "manage" && isTerminalTask(recent.task)
+    const terminalTopic = recentMatchesChosen && (decision.intent === "manage" || decision.intent === "work") && isTerminalTask(recent.task)
       ? recent : undefined;
     const topicFallback = recentLookup.deletedTaskId || terminalTopic
       ? { deletedTaskId: recentLookup.deletedTaskId, terminalTopic } : undefined;
@@ -2054,6 +2142,7 @@ export class Groups {
     knownEmp?: Employee,
     decision?: GroupIntentDecision,
     topicFallback?: TopicFallback,
+    pick?: Selection,
   ) {
     const emp = knownEmp ?? await this.employee(member.id);
     if (!emp || (await emp.profile()).sleeping) return;
@@ -2073,18 +2162,22 @@ export class Groups {
     const recent = filterRetiredRows(rows, groupCut).filter((m) => m.seq! > seen && m.seq! <= trigger.seq! && !(m.notice && m.newTask)).slice(-CONTEXT_MESSAGES);
     const label = (m: Message) => m.notice ? "系统" : m.author?.kind === "employee" ? (m.author.id === member.id ? "你" : `热心市民「${m.author.name}」`) : `用户「${m.author?.name || "?"}」`;
     const attached = (m: Message) => [m.images?.length ? `${m.images.length} 张图片` : "", m.files?.length ? "文件 " + m.files.map((f) => f.name).join("、") : ""].filter(Boolean).join("，");
-    const fullMessage = (m: Message) => m.seq === trigger.seq || (!!trigger.quote && m.seq === trigger.quote.seq);
+    const fullMessage = (m: Message) => m.seq === trigger.seq || m.seq === pick?.source.seq || (!!trigger.quote && m.seq === trigger.quote.seq);
     const line = (m: Message) => {
-      const body = String(m.displayText || m.text || "");
+      const body = (m.historicalRead ? "【仅查阅历史记录，未现场复验】" : "") + String(m.displayText || m.text || "");
       const rendered = cutWithNote(body, fullMessage(m) ? GROUP_MESSAGE_MAX : CONTEXT_CHARS);
       return `#${m.seq} ${label(m)}：${rendered}${attached(m) ? `（附：${attached(m)}）` : ""}${m.quote ? `（回复 #${m.quote.seq}）` : ""}`;
     };
     const quoted = trigger.quote && !recent.some((m) => m.seq === trigger.quote!.seq)
       ? await modelHistoryMessage(this.store, group.session, trigger.quote.seq) : undefined;
     if (!recent.some((m) => m.seq === trigger.seq)) recent.push(trigger);
-    const lines = (quoted ? `【本条回复引用的历史消息，仅供参考】${line(quoted)}\n` : "") + recent.map(line).join("\n");
+    const selectionNote = pick ? "【原请求】"+line(pick.source)+"\n【本次选择】"+pick.option.key+" · "+pick.option.label+
+      (pick.choice.mode==="work" ? "。仅在原请求范围内继续，不需要再次询问是否开工。" : "。只回应原问题，不执行工作。")+
+      "选项不能新增授权或替代审批。\n" : "";
+    const lines = selectionNote + (quoted ? `【本条回复引用的历史消息，仅供参考】${line(quoted)}\n` : "") + recent.map(line).join("\n");
     // Bring the explicit reference even if it is older than this turn's unread window.
     const context = quoted ? [quoted, ...recent] : recent;
+    if (pick && !context.some(m=>m.seq===pick.source.seq)) context.unshift(pick.source);
     const images = context.flatMap((m) => m.images || []).filter((image) => image.url || image.path || image.blobId).slice(-ATTACHMENTS_MAX);
     const room = ATTACHMENTS_MAX - images.length, files = room > 0 ? context.flatMap((m) => m.files || []).slice(-room) : [];
     const from = trigger.author || { kind: "user" as const, id: "", name: "系统" };
@@ -2093,9 +2186,9 @@ export class Groups {
     const people = knownPeople ?? await this.people(group);
     const delegation = trigger.groupEvent === "delegation" && trigger.delegation?.targetId === member.id ? trigger.delegation : undefined;
     const human = isHumanGroupMessage(trigger);
-    const direct = human && parseMentions(requestText(trigger.text || ""), people).some(m => m.id === member.id);
+    const direct = pick ? pick.choice.route==="mention" : human && parseMentions(requestText(trigger.text || ""), people).some(m => m.id === member.id);
     const resolvedDecision = human
-      ? decision ?? (trigger.seq ? await this.store.object<GroupIntentDecision>(INTENT_KIND, intentRecordId(group.id, trigger.seq)) : undefined)
+      ? decision ?? (pick ? undefined : trigger.seq ? await this.store.object<GroupIntentDecision>(INTENT_KIND, intentRecordId(group.id, trigger.seq)) : undefined)
       : undefined;
     const intent = human ? intentForMember(resolvedDecision, member.id) : "notice";
     const bound = !trigger.newTask && (human || delegation) ? topic : undefined;
@@ -2178,6 +2271,9 @@ export class Groups {
         }
       } else if (canStart) mode = "work";
     }
+    if (pick) mode=pick.choice.mode==="work" && canStart ? "work" : "read";
+    if (mode==="work" && !bound && !degradedFrom && topicFallback?.terminalTopic?.employeeId===member.id)
+      degradedFrom="terminal";
     if (degradedFrom) {
       console.info(
         `[Vega] 群聊任务归属降级 group=${group.id} seq=${trigger.seq} member=${member.id} reason=${degradedFrom}` +
@@ -2186,9 +2282,9 @@ export class Groups {
       );
     }
     const dispatch: GroupDispatch = {
-      targetId: member.id, requestSeq: delegation?.requestSeq || trigger.seq!, mode,
+      targetId: member.id, requestSeq: pick?.choice.requestSeq || delegation?.requestSeq || trigger.seq!, mode,
       route: direct ? "mention" : human ? "automatic" : delegation ? "delegation" : "notification",
-      ...(bound ? { taskId: bound.task.id } : {}),
+      ...(pick?.choice.taskId ? {taskId:pick.choice.taskId} : bound ? { taskId: bound.task.id } : {}),
       ...(degradedFrom ? { degradedFrom } : {}),
       ...(human && ((mode === "work" && !bound) || (mode === "manage" && intent === "manage")) &&
         resolvedDecision?.teamwork ? { canDelegate: true } : {}),
@@ -2258,9 +2354,11 @@ export class Groups {
     }
     if ((await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) return;
     await this.engine.submitChat(session, {
-      role: "user", text: text + scheduleConflictNotice + `\n[本轮权限] ${limits}` +
+      role: "user", text: text + scheduleConflictNotice +
+        "\n[群内澄清] 需要用户从数项中选一时，在末段写「请选择…？」并另起行按 A、… B、… 依次列出范围选项，支持 2–8 项。审批、凭据走专用流程。已停止的非定时任务不可 resume。" +
+        `\n[本轮权限] ${limits}` +
         (human ? "群内有写权限的用户共享本群任务操作权，无需归属用户重复授权。仅按本轮意图执行，查询不改任务。" : ""), hop: (trigger.hop || 0) + 1,
-      ...(trigger.newTask ? { newTask: true } : {}),
+      ...(trigger.newTask || pick?.source.newTask ? { newTask: true } : {}),
       ...(memberTaskRefs?.length ? { taskRefs: memberTaskRefs } : {}),
       images: images.length
         ? images.map(({ mime, url, path, blobId }) => ({
