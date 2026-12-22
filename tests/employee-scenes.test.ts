@@ -2293,6 +2293,19 @@ test("repeated evidence refusals pause with a draft, new work resets the streak 
   } finally { await engine.close(); await store.close(); }
 });
 
+// Two independent originals, six verified fields and six awaiting inspection.
+function inventoryTurn(turn: number) {
+  if (turn === 1) return call("pkg", "read", { path: process.cwd() + "/package.json" });
+  if (turn === 2) return call("ts", "read", { path: process.cwd() + "/tsconfig.json" });
+  const values = ["vega", "private", "module", "ES2023", "Bundler", "DOM.Iterable",
+    "strict", "skipLibCheck", "resolveJsonModule", "esModuleInterop", "allowJs", "noEmit"];
+  const items = values.map((evidence, index) => index < 6 || turn === 5
+    ? { id: evidence, status: "verified", evidence } : { id: evidence });
+  if (turn === 3 || turn === 5) return call("items-" + turn, "task_brief", {
+    op: "coverage", items, ...(turn === 5 && { review: "对照两份配置文件反向查漏" }),
+  });
+}
+
 test("precheck runs alongside the worker, keeps a separate prefix and does not approve the final report", { timeout: 15000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
@@ -2314,25 +2327,26 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
         routes.push(String(scene) + "/" + String(key).split(":")[0]);
         assert.equal(defs.length, 0);
         if (scene === "delivery-precheck") {
-          overlap = main === 3;
+          overlap = main === 4;
           started();
           return approveTestReceipts(rows);
         }
-        scanned = input.prechecked?.length === 1 && input.receipts[0].covers[0].id === "项目";
+        // Finishing the inventory added six anchors to tsconfig. Only the unchanged package receipt is reusable.
+        scanned = input.prechecked?.length === 1 && input.receipts.some((r: any) =>
+          r.ref === input.prechecked[0] && r.covers?.some((c: any) => c.id === "vega"));
         return approveTestReceipts(rows);
       }
       prefixes.add(JSON.stringify([system, key, defs]));
-      if (++main === 1) return call("pkg", "read", { path: process.cwd() + "/package.json" });
-      if (main === 2) return call("items", "task_brief", { op: "coverage",
-        items: [{ id: "项目", status: "verified", evidence: "vega" }], review: "对照配置文件反向查漏" });
-      if (main === 3) {
+      const progress = inventoryTurn(++main);
+      if (progress) return progress;
+      if (main === 4) {
         await Promise.race([done, new Promise(resolve => setTimeout(resolve, 6000))]);
         return call("notes", "task_brief", { op: "read" });
       }
-      if (main === 4) return completed(rows);
+      if (main === 6) return completed(rows);
       throw Error("unexpected extra turn");
     };
-    const task = await segment(await add("核实项目名称"));
+    const task = await segment(await add("盘点两份配置文件中的十二项设置"));
     const messages = await store.messages(task.workSession);
     assert.equal(task.status, "done");
     assert(overlap);
@@ -2351,23 +2365,13 @@ test("precheck runs alongside the worker, keeps a separate prefix and does not a
   } finally { await engine.close(); await store.close(); }
 });
 
-test("the same browser expert starts two independent prechecks before either responds, not on navigation", { timeout: 20000 }, async () => {
+test("small browser inventory goes straight to final audit even when the worker exceeds the precheck timer", { timeout: 20000 }, async () => {
   const ready = await fixture();
   const { store, engine, add, segment } = ready;
   await enableScheduler(ready);
   const urls = ["https://example.test/a", "https://example.test/b"];
   const inputs: any[] = [], finals: any[] = [];
-  const events: string[] = [];
-  let main = 0, turn = 0, done = false, delivered = false;
-  let startFirst!: () => void, startSecond!: () => void;
-  const firstStarted = new Promise<void>(resolve => { startFirst = resolve; });
-  const secondStarted = new Promise<void>(resolve => { startSecond = resolve; });
-  const waitFor = async (promise: Promise<void>) => {
-    let timer!: NodeJS.Timeout;
-    await Promise.race([promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(Error("precheck did not start")), 6500);
-    })]).finally(() => clearTimeout(timer));
-  };
+  let main = 0, turn = 0, delivered = false;
   (engine as any).chromeFor = async () => ({
     execute: async (_session: string, _cwd: string, a: any) => {
       const tab = a.tab || (a.url === urls[0] ? "A" : "B");
@@ -2377,14 +2381,7 @@ test("the same browser expert starts two independent prechecks before either res
   try {
     engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _id, _cache, _defer, _scope, scene) => {
       if (scene === "delivery-precheck") {
-        const input = JSON.parse(rows[0].text!);
-        inputs.push(input);
-        assert(!done, "speculative review must overlap browser work");
-        const id = input.receipts[0].covers[0].id;
-        events.push("start " + id);
-        if (id === "A") startFirst(); else startSecond();
-        await waitFor(secondStarted);
-        events.push("finish " + id);
+        inputs.push(JSON.parse(rows[0].text!));
         return approveTestReceipts(rows);
       }
       if (scene === "delivery-review") {
@@ -2398,13 +2395,11 @@ test("the same browser expert starts two independent prechecks before either res
           return call("coverA", "task_brief", { op:"coverage", items:[{ id:"A", status:"verified", evidence:"A active 1214" }] });
         }
         if (turn === 3) {
-          await waitFor(firstStarted);
+          await new Promise(resolve => setTimeout(resolve, 3200));
           return call("openB", "browser_tabs", { action:"open", url:urls[1] });
         }
         if (turn === 4) return call("coverB", "task_brief", { op:"coverage",
           items:[{ id:"B", status:"verified", evidence:"B active 1214" }], review:"独立核对两页" });
-        await waitFor(secondStarted);
-        done = true;
         return { role:"assistant", text:"records ".repeat(490) + "\n| A and B | 1214 |" };
       }
       if (++main === 1) return call("browse", "delegate", { task:"核对两页", scene:"computer", scope:"versions", coverage:true });
@@ -2415,15 +2410,13 @@ test("the same browser expert starts two independent prechecks before either res
     };
     const task = await segment(await add("核对两个页面的版本"));
     assert.equal(task.status, "done");
-    assert.deepEqual(events.slice(0, 2), ["start A","start B"]);
-    assert.deepEqual(events.slice(2).sort(), ["finish A","finish B"]);
-    assert.equal(inputs.length, 2);
+    assert.equal(inputs.length, 0);
     assert(delivered);
     assert.equal(finals.length, 1);
     assert.equal(finals[0].phases[0].coverage.verified, 2);
-    // Final review must examine both inputs even if it won the race and
-    // cancelled the speculative ledger before the responses were recorded.
-    assert(inputs.every(input => finals[0].receipts.some((p: any) => p.ref === input.receipts[0].ref)));
+    assert.equal(finals[0].prechecked, undefined);
+    for (const id of ["A", "B"])
+      assert(finals[0].receipts.some((p: any) => p.covers?.some((c: any) => c.id === id)));
   } finally { await engine.close(); await store.close(); }
 });
 
@@ -2522,17 +2515,16 @@ test("optional precheck uses one low-effort attempt, final keeps the original mo
         if (model.selection === "p/code") throw Error("unavailable");
         return approveTestReceipts(rows);
       }
-      if (++main === 1) return call("pkg", "read", { path:process.cwd() + "/package.json" });
-      if (main === 2) return call("items", "task_brief", { op:"coverage",
-        items:[{ id:"项目", status:"verified", evidence:"vega" }], review:"对照配置文件反向查漏" });
-      if (main === 3) {
+      const progress = inventoryTurn(++main);
+      if (progress) return progress;
+      if (main === 4) {
         await started;
         return call("notes", "task_brief", { op:"read" });
       }
-      if (main === 4) return completed(rows);
+      if (main === 6) return completed(rows);
       throw Error("unexpected extra turn");
     };
-    const task = await segment(await add("核实项目名称"));
+    const task = await segment(await add("盘点两份配置文件中的十二项设置"));
     assert.equal(task.status, "done");
     assert.deepEqual(attempts, [
       ["delivery-precheck", "p/code", "low", 8192],

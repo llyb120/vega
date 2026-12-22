@@ -596,12 +596,8 @@ test("a revised report gets a full review with the original observations and pre
     const review = reviewer(input => {
       count++;
       if (count === 1) return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["无依据的库存结论"] });
-      if (input.type === "prior-gap-disposition") {
-        assert.equal(input.user, longGoal);
-        assert.equal(input.supplement, longSupplement);
-        assert.equal(input.before.split("\n")[0], original.body);
-        return JSON.stringify({ materialClaimCorrection: true });
-      }
+      assert.equal(input.user, longGoal);
+      assert.equal(input.supplement, longSupplement);
       assert.deepEqual(input.priorGaps, ["无依据的库存结论"]);
       assert.equal(input.proposal.body, "仅核实订单页");
       assert.equal(input.receipts[0].ref, "main#1");
@@ -616,7 +612,7 @@ test("a revised report gets a full review with the original observations and pre
     const revised = { ...delivery, body: "仅核实订单页" };
     assert((await review.check(task, rows, revised)).passed);
     assert((await review.check(task, rows, revised)).passed);
-    assert.equal(count, 3);
+    assert.equal(count, 2);
   } finally { await store.close(); }
 });
 
@@ -880,14 +876,13 @@ test("shortened expert refs must be unique before resolving the sequence", async
 });
 
 
-test("same-evidence paraphrases reuse a refusal, charge at most one narrow classification, then anchored withdrawal gets a fresh final audit", async () => {
+test("same-evidence paraphrases reuse a refusal, skip model classification, then anchored withdrawal gets a fresh final audit", async () => {
   const { store, root, task, signal, redact } = await fixture();
   try {
     const requests: any[] = [];
-    const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, _retry, _progress, precheck, _preview, disposition) => {
+    const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, _retry, _progress, precheck) => {
       const input = JSON.parse(raw);
-      requests.push({ input, bytes: Buffer.byteLength(raw), precheck, disposition });
-      if (disposition) return JSON.stringify({ materialClaimCorrection: false });
+      requests.push({ input, precheck });
       return input.proposal.summary.includes("库存数已确认")
         ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["库存数没有原始依据"],
           repairs: [{ index:1, quote:"库存数已确认 100 件" }] })
@@ -904,11 +899,44 @@ test("same-evidence paraphrases reuse a refusal, charge at most one narrow class
       assert(!repeated.passed && "cached" in repeated && repeated.cached);
     }
     assert.equal(requests.filter(r => !r.precheck).length, 1);
-    assert(requests.filter(r => r.disposition).length <= 1);
-    assert(requests.filter(r => r.disposition).every(r => !("receipts" in r.input)));
+    assert.equal(requests.length, 1);
     assert((await review.check(task, rows, { ...first, summary: "订单页已核对" })).passed);
     assert.equal(requests.filter(r => !r.precheck).length, 2);
   } finally { await store.close(); }
+});
+
+test("withdrawing an inline claim reopens the full audit even when the sentence punctuation changes", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "订单页筛选条件" }];
+  const requests: any[] = [];
+  const review = reviewer(input => {
+    requests.push(input);
+    return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"],
+      missing: ["仍须检查库存"], repairs: [{ index: 1, quote: "库存为 10 件" }] });
+  });
+  assert(!(await review.check(task, rows, { ...delivery, body: "订单页已核实，库存为 10 件。" })).passed);
+  const result = await review.check(task, rows, { ...delivery, body: "订单页已核实。" });
+  assert(!result.passed);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].priorGaps, ["仍须检查库存"]);
+  assert.equal(requests[1].receipts[0].ref, "main#1");
+});
+
+test("unanchored narrowing gets at most one fresh audit and cannot turn a refusal into approval", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  let calls = 0;
+  const review = reviewer(() => {
+    calls++;
+    return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["缺少覆盖证明"] });
+  });
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "订单页筛选条件" }];
+  for (const body of ["已核实订单、库存、采购和财务全部四个页面", "已核实订单和库存两个页面", "仅核实订单页"]) {
+    const verdict = await review.check(task, rows, { ...delivery, body });
+    assert(!verdict.passed);
+  }
+  assert.equal(calls, 2);
 });
 
 test("the same command bytes on a different target remain fresh proof, while repeated identical receipts do not reopen a gap", async () => {
