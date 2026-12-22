@@ -37,6 +37,7 @@ function stage(t: Task) {
     partial: delivered && (t.deliveryQuality === "partial" || !!t.caveats?.length),
     report: delivered && !!(t.result || t.summary || t.deliverable || t.completion),
     ...assets(delivered ? t.deliverableFiles : [], delivered ? t.preview : undefined),
+    ...(t.deliveryVersions?.length && { deliveryVersions: t.deliveryVersions }),
     steps,
   };
 }

@@ -192,7 +192,9 @@ test("a verifier pass cannot supply missing or stale test evidence to the delive
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({taskId:"t",employeeId:"dev",asyncCoordinator:true,codingDesignV2:true,cwd:tmpdir()});
-    const task = {id:"t",status:"running",workSession:root.id,workKind:"coding",text:"Implement route and run tests",
+    const user = "Implement route and run tests. " + "Full original details. ".repeat(260) + " Preserve shared routes.";
+    const supplement = "Earlier constraint: do not replace the route. " + "Full supplement. ".repeat(150) + " Check the final workspace.";
+    const task = {id:"t",status:"running",workSession:root.id,workKind:"coding",text:user,answer:supplement,
       createdAt:1,profile:"coding",cwd:tmpdir(),owner:{name:"test",token:""}} as Task;
     store.employeeTask = async()=>({task} as any);
     const gate = new CodingAdviserGate(store,root,async(role,q)=>{
@@ -221,5 +223,26 @@ test("a verifier pass cannot supply missing or stale test evidence to the delive
       assert.equal(result.passed,false);
       assert.match(result.missing.join(" "),/检查项缺少当前工作区/);
     }
+
+    const rerun: Message[] = [
+      {...rows[0],seq:7,calls:[{id:"fresh-check",name:"bash",arguments:{command:"npm test"}}]},
+      {...rows[1],seq:8,callId:"fresh-check",text:"The current workspace check exited successfully"},
+    ];
+    for (const row of rerun) await store.append(root.id,row);
+    const observed: number[] = [];
+    const sectionalAudit = new DeliveryReview(store,root,control,async raw=>{
+      const input=JSON.parse(raw);
+      assert.equal(input.user,user);
+      assert.equal(input.supplement,supplement);
+      assert.equal(input.plannedChecks[0].id,"D2");
+      assert.deepEqual(input.checkResults.map((r: {ref:string})=>r.ref),["main#8"]);
+      assert(input.receipts.some((r: {ref:string})=>r.ref==="main#8"));
+      observed.push(input.section.index);
+      return JSON.stringify({passed:true,basis:"receipts",refs:["main#8"],missing:[]});
+    },new Redactor());
+    const result=await sectionalAudit.check(task,[...rows,...rerun],{...full,
+      body:"第一部分：核对检查。\n"+"已有输出 ".repeat(3500)+"\n## 第二部分\n核对原始需求"});
+    assert.equal(result.passed,true);
+    assert.deepEqual(observed.sort(),[1,2]);
   } finally { await store.close(); }
 });

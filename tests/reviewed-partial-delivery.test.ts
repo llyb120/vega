@@ -84,6 +84,10 @@ test("partial confirmation freezes, accepts exactly once, preserves body plus at
   assert.match(done.deliverable,/7 个/);assert.deepEqual(done.caveats,[caveat,"未完成："+omit]);
   assert.equal(done.deliverableFiles[0].name,"retained.txt");
   const final=(await f.store.messages(f.chat.id)).filter(m=>m.deliveryQuality==="partial");
+  assert.equal(done.deliveryVersions?.length, 1);
+  assert.equal(done.deliveryVersions?.[0].status, "accepted");
+  assert.equal(final[0].deliveryVersion?.id, pending.deliveryVersions?.[0].id);
+  assert.notEqual(final[0].deliveryVersion?.id, version);
   assert.equal(final.length,1);assert.equal(final[0].files?.[0].name,"retained.txt");
   assert.equal(await f.store.object(PARTIAL_OFFER_KIND,f.id),undefined);
 });
@@ -203,6 +207,10 @@ test("review pause stages a fenced unverified draft that an authorized UI user c
   assert.equal(await f.store.object(REVIEW_MEMORY_KIND, f.session.id), undefined);
   assert.equal((await f.emp.state()).memories.length, 0);
   const chatDeliveries = (await f.store.messages(f.chat.id)).filter(m => m.deliveryQuality === "partial");
+  assert.equal(done.deliveryVersions?.length, 1);
+  assert.equal(done.deliveryVersions?.[0].status, "unverified");
+  assert.equal(chatDeliveries[0].deliveryVersion?.id, held.deliveryVersions?.[0].id);
+  assert.notEqual(chatDeliveries[0].deliveryVersion?.id, version);
   assert.equal(chatDeliveries.length, 1);
   assert.equal(chatDeliveries[0].files?.[0]?.name, "draft.txt");
 });
@@ -245,3 +253,114 @@ test("retrying or supplementing a held review cleans up the unverified draft off
   assert.equal((await f2.task()).unverifiedDraftVersion, undefined);
   assert.equal(await f2.store.object(UNVERIFIED_DRAFT_KIND, f2.id), undefined);
 });
+
+test("adjacent retries reuse a version, edited files get a new reply, rollback to A remains a third draft", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const reject = f.reviewer(input => JSON.stringify({ passed: false, basis: "receipts",
+    refs: [input.receipts.find((p: any) => p.ok).ref], missing: [omit] }));
+  const submit = (value: string) => f.submit(reject, [{ name: "草稿.md", data: Buffer.from(value) }]);
+  const one = "表格第一版", two = "表格第二版";
+  await submit(one);
+  await submit(one);
+  assert.equal((await f.task()).deliveryVersions?.length, 1);
+  await submit(two);
+  await f.store.append(f.session.id, { role: "tool", name: "read", text: "继续补证，确认原表" });
+  await submit(one);
+  const versions = (await f.task()).deliveryVersions!;
+  assert.deepEqual(versions.map(v => v.number), [1, 2, 3]);
+  assert.equal(new Set(versions.map(v => v.id)).size, 3);
+  assert(!JSON.stringify(versions).includes(one));
+  const messages = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
+  assert.deepEqual(messages.map(m => m.deliveryVersion?.id), versions.map(v => v.id));
+  assert(messages.every(m => m.topicTaskId === f.id && !m.delivery && !m.files && !m.text?.includes("表格第")));
+  assert.match(messages[0].text!, /初稿/);
+  assert.match(messages[1].text!, /修订稿/);
+  assert.equal(await f.emp.deliveryVersion(f.id, "unknown"), undefined);
+  for (const [i, v] of versions.entries()) {
+    const detail = await f.emp.deliveryVersion(f.id, v.id);
+    assert(detail && !detail.download && detail.text.includes(i === 1 ? two : one));
+    assert.deepEqual(detail.files, [{ name: "草稿.md", size: Buffer.byteLength(one) }]);
+    assert(!JSON.stringify(detail).includes("blob-"));
+    const file = await f.emp.deliveryVersion(f.id, v.id, "0");
+    assert.equal(file?.download?.source.size, Buffer.byteLength(one));
+    assert.equal(await f.emp.deliveryVersion(f.id, v.id, "-1"), undefined);
+  }
+  const blobs = await f.store.all("SELECT id FROM blobs");
+  assert.equal(blobs.length, 3);
+  const { removeDeliveryVersions } = await import("../server/core/delivery-versions");
+  await assert.rejects(f.store.transaction(async () => {
+    await removeDeliveryVersions(f.store, await f.task());
+    throw Error("rollback");
+  }), /rollback/);
+  assert((await f.emp.deliveryVersion(f.id, versions[0].id, "0"))?.download);
+  f.emp.busy.delete(f.id);
+  await f.control({action: "stop"});
+  await f.control({action: "remove"});
+  assert.deepEqual(await f.store.all("SELECT id FROM blobs"), []);
+  for (const v of versions) assert.equal(await f.store.object("delivery-version", v.id), undefined);
+});
+
+test("a stale delivery proposal cannot republish a retired source even on reviewer outage", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const review = { assertActive() {}, files() { return []; }, async check() {
+    await f.store.save("retired-session-context", f.session.id, { generation: "withdrawn", ids: [], sources: [f.ref] });
+    return { passed: false, unavailable: true, missing: ["复核超时"] };
+  }} as unknown as DeliveryReview;
+  await f.submit(review, [{ name: "secret.txt", data: Buffer.from("withdrawn") }]);
+  const task = await f.task();
+  assert(!task.deliveryVersions && !task.unverifiedReport && !task.unverifiedDraftVersion);
+  assert.deepEqual(await f.store.all("SELECT id FROM blobs"), []);
+  assert.equal((await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion).length, 0);
+});
+
+test("answering a clarification preserves early constraints and the entire answer but not host retry reminders", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const { addReviewReminder } = await import("../server/core/delivery-review");
+  const earlier = "\n用户补充：仅限只读，不得发布";
+  const response = "补充内容".repeat(2100) + "末尾约束仍须保留";
+  await f.emp.update(s => {
+    const task = f.emp.task(s, f.id);
+    task.status = "waiting";
+    task.waiting = "需要哪些条件？";
+    task.answer = earlier;
+    addReviewReminder(task, "宿主重试提示");
+  });
+  f.emp.busy.delete(f.id);
+  await f.control({ action: "answer", text: response });
+  const answer = (await f.task()).answer!;
+  assert(answer.startsWith(earlier));
+  assert(answer.endsWith(response));
+  assert(!answer.includes("宿主重试提示"));
+});
+
+for (const action of ["accept_partial", "accept_unverified_draft"] as const) {
+  for (const authorized of ["owner", "requester"]) test("group final delivery is versioned and actor-scoped: " + action + " / " + authorized, async t => {
+    const reviewed = action === "accept_partial";
+    const f = await fixture(reviewed); t.after(f.cleanup);
+    const actor = (id: string) => ({ id, role: id === "reader" ? "viewer" : "operator" });
+    for (const id of ["requester", "writer", "reader"])
+      await f.store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", id, id, "unused", actor(id).role, 0, Date.now(), 0);
+    const group = await f.engine.groups.create(actor("owner"), { name: "origin", users: ["requester", "writer", "reader"] });
+    const other = await f.engine.groups.create(actor("owner"), { name: "other", users: ["requester", "writer", "reader"] });
+    for (const g of [group, other]) await f.engine.groups.addEmployee(actor("owner"), g.id, f.employeeId);
+    await f.emp.update(s => { f.emp.task(s, f.id).group = { groupId: group.id, name: group.name, hop: 0,
+      requester: { kind: "user", id: "requester", name: "requester" }, byOwner: false }; });
+    await f.submit(reviewed ? f.allow : f.reviewer(() => "invalid verdict"));
+    f.emp.busy.delete(f.id);
+    const pending = await f.task(), version = reviewed ? pending.partialOfferVersion : pending.unverifiedDraftVersion;
+    assert.ok(version);
+    const control = (id: string, text = version, groupId = group.id) =>
+      f.engine.groups.controlTask(actor(id), groupId, f.employeeId, f.id, { action, text });
+    await assert.rejects(control("writer"), { statusCode: 403 });
+    await assert.rejects(control("reader"), { statusCode: 403 });
+    await assert.rejects(control(authorized, version, other.id), { statusCode: 404 });
+    await assert.rejects(control(authorized, version + "-wrong"), /过期/);
+    assert.equal((await f.task()).status, pending.status);
+    assert.equal((await control(authorized)).status, "done");
+    assert.equal((await control(authorized)).duplicate, true);
+    assert.equal((await f.task()).deliveryQuality, "partial");
+  });
+}

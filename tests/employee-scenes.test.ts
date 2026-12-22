@@ -2184,6 +2184,7 @@ test("audit outages pause once, preserve the exact draft and release only approv
         default: throw Error("unbounded retry");
       }
     };
+    const chat = await employee.chat("owner");
     const task = await segment(await add("核对项目测试命令，给出说明"));
     const rows = await store.messages(task.workSession);
     assert.equal(task.status, "waiting", JSON.stringify(rows.slice(-3).map(r => r.text?.slice(0, 240))));
@@ -2204,6 +2205,10 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert.equal(rows.filter(r => r.name === "task_complete" && r.error).length, 1);
     assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
     assert.equal(task.waitingAssist?.reviewDraft, true);
+    const [draft] = (await store.messages(chat.id)).filter(m => m.deliveryVersion);
+    assert.equal(draft?.deliveryVersion?.status, "unavailable");
+    assert.equal(draft?.deliveryVersion?.id, task.deliveryVersions?.[0].id);
+    assert(!draft.text?.includes(body));
     assert.equal(task.waitingAssist?.quickActions?.[0].reply, "重试复核");
     assert.equal(task.nextCheckAt, 0);
     assert(!task.deliverable);
@@ -2215,6 +2220,10 @@ test("audit outages pause once, preserve the exact draft and release only approv
     assert.equal(done.revision, task.revision);
     assert.equal(done.deliverable, body);
     assert.equal(done.reviewHold, undefined);
+    assert.equal(done.deliveryVersions?.length, 1);
+    assert.equal(done.deliveryVersions?.[0].status, "final");
+    assert.deepEqual((await store.messages(chat.id)).filter(m => m.deliveryVersion).map(m => m.deliveryVersion?.id),
+      [draft.deliveryVersion?.id, draft.deliveryVersion?.id]);
     assert.equal(requests.length, 3);
     assert.equal(main, 5);
     const stored = (await employee.state()).memories;
@@ -2483,5 +2492,46 @@ test("only an explicit authorized close of a review hold stops it and keeps its 
     await employee.control({ action: "answer", id: other.id, text: "不要关闭任务，继续检查" });
     assert.equal((await employee.findTask(other.id))?.status, "queued");
     assert.equal(main, 6);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("optional precheck uses one low-effort attempt, final keeps the original model and its backup", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  await enableScheduler(ready);
+  const config = await store.get<any>("config", {});
+  config.provider.p.models.code.reasoning = true;
+  config.provider.p.models.code.options = { reasoningEffort:"high" };
+  config.scenes.audit = ["p/code", "p/failed"];
+  await store.put("config", config);
+  const attempts: unknown[] = [];
+  let main = 0, release!: () => void;
+  const started = new Promise<void>(resolve => { release = resolve; });
+  try {
+    engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-precheck" || scene === "delivery-review") {
+        attempts.push([scene, model.selection, model.options.reasoningEffort, model.maxOutputTokens]);
+        if (scene === "delivery-precheck") release();
+        if (model.selection === "p/code") throw Error("unavailable");
+        return approveTestReceipts(rows);
+      }
+      if (++main === 1) return call("pkg", "read", { path:process.cwd() + "/package.json" });
+      if (main === 2) return call("items", "task_brief", { op:"coverage",
+        items:[{ id:"项目", status:"verified", evidence:"vega" }], review:"对照配置文件反向查漏" });
+      if (main === 3) {
+        await started;
+        return call("notes", "task_brief", { op:"read" });
+      }
+      if (main === 4) return completed(rows);
+      throw Error("unexpected extra turn");
+    };
+    const task = await segment(await add("核实项目名称"));
+    assert.equal(task.status, "done");
+    assert.deepEqual(attempts, [
+      ["delivery-precheck", "p/code", "low", 8192],
+      ["delivery-review", "p/code", "high", 8192],
+      ["delivery-review", "p/failed", undefined, 8192],
+    ]);
+    assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
   } finally { await engine.close(); await store.close(); }
 });

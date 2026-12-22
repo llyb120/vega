@@ -259,6 +259,8 @@ for (let i = 0; i < 40 && !q("#groupnav .step-outputs")?.textContent.includes(ma
 const groupOpened = !!q("#groupnav .task-detail .step-outputs")?.textContent.includes(marker);
 q('#groupnav .group-chat-tabs button')?.click();
 await nextTick();
+// Restoring the main history can finish after the tab's first DOM update.
+for (let i = 0; i < 80 && !row('groupnav', 3)?.querySelector('.chat-step-output'); i++) await new Promise(resolve => setTimeout(resolve, 50));
 q('#employee [data-message-seq="2"] .chat-step-output')?.click();
 q('#groupnav [data-message-seq="2"] .chat-step-output')?.click();
 q('#groupnav [data-message-seq="3"] .chat-step-output')?.click();

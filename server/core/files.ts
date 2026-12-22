@@ -46,7 +46,7 @@ const SKILL_ASSET_ID = /^skill-[a-f\d]{32}$/;
 const SAFE_SEGMENT = /^[^/\\.\u0000][^/\\\u0000]*$/;
 const USER_FILE_DIRS = new Set(["attachments", "deliverables", "media", "uploads"]);
 
-const TASK_SHOT = /^[a-f\d]{32}(?:-\d+)?\.(?:webp|png|jpe?g)$/i;
+const TASK_SHOT = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+|appuse-[\w.-]+)\.(?:webp|png|jpe?g)$/i;
 const SOM_SHOT = /^([a-f\d]{32}(?:-\d+)?|appuse-[\w.-]+)-som\.(webp|png|jpe?g)$/i;
 const TASK_SHOT_URL = /^\/api\/(?:[\w-]+\/)*files\/employees\/([\w%-]+)\/([\w-]+)\/([\w.-]+)([?#].*)?$/;
 // shortcut: task reports use inline images, extend alongside the renderer if reference-style images are added.
@@ -259,7 +259,9 @@ export class Files {
     return undefined;
   }
   private async taskShotUrl(employeeId: string, taskId: string, value: string, ownerId?: string) {
-    const link = TASK_SHOT_URL.exec(value), rawName = link ? link[3] : value;
+    const link = TASK_SHOT_URL.exec(value);
+    const rawName = link ? link[3] : value.replace(/^(?:\.{3}|…)\//, "");
+    if (!rawName || rawName.includes("..")) return;
     const som = SOM_SHOT.exec(rawName);
     const name = som ? `${som[1]}.${som[2]}` : rawName;
     if (som) {
@@ -301,9 +303,20 @@ export class Files {
     }
     return undefined;
   }
-  async resolveTaskScreenshots({ employeeId, taskId, ownerId }: Pick<Session, "employeeId" | "taskId" | "ownerId">, text: string) {
-    if (!employeeId || !taskId || !text.includes("![")) return text;
+  async resolveTaskScreenshots(
+    { employeeId, taskId, taskIds, ownerId }: Pick<Session, "employeeId" | "taskId" | "ownerId"> & { taskIds?: readonly string[] },
+    text: string,
+  ) {
+    const candidates = [...new Set([taskId, ...(taskIds || [])].filter((id): id is string => typeof id === "string" && !!id))];
+    if (!employeeId || !candidates.length || !text.includes("![")) return text;
     const urls = new Map<string, Promise<string | undefined>>();
+    const resolveCandidate = async (value: string) => {
+      for (const candidateTaskId of candidates) {
+        const resolved = await this.taskShotUrl(employeeId, candidateTaskId, value, ownerId);
+        if (resolved) return resolved;
+      }
+      return undefined;
+    };
     let fence = "";
     const lines = text.split("\n").map((line) => {
       const mark = /^[ \t]*(`{3,}|~{3,})(.*)/.exec(line);
@@ -317,7 +330,7 @@ export class Files {
       return Promise.all(matches.map(async ([original, , prefix, dest, end]) => {
         if (!dest) return original;
         const value = dest.startsWith("<") ? dest.slice(1, -1) : dest;
-        if (!urls.has(value)) urls.set(value, this.taskShotUrl(employeeId, taskId, value, ownerId));
+        if (!urls.has(value)) urls.set(value, resolveCandidate(value));
         const url = await urls.get(value);
         return url ? `${prefix}<${url}>${end}` : original;
       })).then((replacements) => {

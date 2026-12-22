@@ -82,7 +82,33 @@ test("artifact tab and step-output click navigation SFCs compile cleanly and Emp
   assert.deepEqual(emitted[0].args, ["t1", { view: "artifacts", step: 3, label: "产出详版调研报告" }]);
 });
 
-test("TaskDetail artifacts tab and clicking step-output links inside active DM & group topics work in real Chrome DOM", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 45000 }, async () => {
+test("chat navigation passes the selected version through the private mobile rail and the town task drawer", () => {
+  function handler(file: string, name: string, context: Record<string, unknown>) {
+    const source = readFileSync("web/src/" + file, "utf8").replaceAll("\r\n", "\n");
+    const start = source.indexOf(`function ${name}(`);
+    assert.notEqual(start, -1);
+    return vm.runInNewContext(source.slice(start, source.indexOf("\n}", start) + 2) + "\n" + name, context);
+  }
+  const target = { view: "artifacts", versionId: "draft-one" };
+  const privateFocus = ref(), rail = ref(false);
+  const openPrivate = handler("App.vue", "openChatTaskTopic", {
+    wide: ref(false), workRailOpen: rail, employeeTab: ref("chat"), selectedChatTaskId: ref("t"), selectedChatTopicTick: ref(1),
+    selectedChatArtifactFocus: privateFocus, chatArtifactFocusSeq: 0,
+  });
+  openPrivate("t", target);
+  openPrivate("t", target);
+  assert.equal(rail.value, true);
+  assert.deepEqual({ ...privateFocus.value }, { ...target, taskId: "t", tick: 2 });
+
+  const drawer = ref();
+  const openTown = handler("GroupChat.vue", "openTownTask", {
+    townTaskKey: drawer, groupArtifactFocusSeq: 0, loadTownTaskDetail: () => {},
+  });
+  openTown({ taskId: "t", employeeId: "e", target });
+  assert.deepEqual({ ...drawer.value.artifactTarget }, { ...target, taskId: "t", tick: 1 });
+});
+
+test("TaskDetail artifacts tab and clicking step and version links inside active DM & group topics work in real Chrome DOM", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 45000 }, async () => {
   const [{ createServer }, { default: vue }] = await Promise.all([import("vite"), import("@vitejs/plugin-vue")]);
   const dir = await mkdtemp(join(tmpdir(), "vega-artifacts-tab-"));
   const now = Date.now();
@@ -156,6 +182,15 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
       const summaryTask = ${JSON.stringify(summaryTask)};
       const emptyTask = ${JSON.stringify(emptyTask)};
       const groupTask = ${JSON.stringify(groupTask)};
+      const versions = [
+        { id: "first", number: 1, status: "draft", chars: 10 },
+        { id: "second", number: 2, status: "final", chars: 12 },
+      ];
+      const receipts = (task, offset) => versions.map((version, i) => ({
+        role: "assistant", seq: offset + i, topicTaskId: task.id, tasks: [{ id: task.id, title: task.title, status: task.status }],
+        text: "第 " + version.number + " 版" + (i === 0 ? "待核验。".repeat(210) : "已交付。"),
+        progress: i === 0, delivery: i === 1, deliveryVersion: version,
+      }));
 
       try {
         // 1. TaskDetail tab bar (详情 | 产物 4 | 浏览器) + switching to 产物 tab
@@ -262,6 +297,7 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
             tasks: [{ id: fullTask.id, title: fullTask.title, status: 'done' }],
             stepOutput: { step: 4, label: fullTask.stepOutputs[1].label, omitted: true },
           },
+          ...receipts(fullTask, 3),
         ];
         const dmApi = async (path) => {
           if (path.includes('/chat')) {
@@ -269,7 +305,7 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
               session: { id: 's-dm' },
               messages: dmTopicMsgs,
               hasMore: false,
-              lastSeq: 2,
+              lastSeq: 4,
               running: false,
               taskStatus: { [fullTask.id]: 'done' },
               taskMeta: { [fullTask.id]: { id: fullTask.id, title: fullTask.title, status: 'done' } },
@@ -277,14 +313,15 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
           }
           if (path === '/employees/emp-1/tasks/' + fullTask.id) {
             dmState.hydratedCount++;
-            return fullTask;
+            return { ...fullTask };
           }
+          if (path === '/employees/emp-1/tasks/' + fullTask.id + '/delivery-versions/first') return { id: 'first', text: '第一版正文' };
           return {};
         };
         const openChatTaskTopic = (taskId, meta) => {
           dmState.panelHidden = false;
           if (meta?.view === 'artifacts') {
-            dmState.artifactFocus = { taskId, step: meta.step, label: meta.label, tick: ++artSeq };
+            dmState.artifactFocus = { ...meta, taskId, tick: ++artSeq };
           }
           dmState.selectedTaskId = taskId;
           dmState.topicTick++;
@@ -344,11 +381,19 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
         dmHost.querySelector('.work-panel .task-artifacts-pane .step-output.targeted .step-output-content summary')?.click();
         await waitFor(() => dmHost.querySelector('.work-panel .task-artifacts-pane')?.textContent.includes('STEP4_MARKER_CONTENT'));
         const dmStep4BodyOpened = dmHost.querySelector('.work-panel .task-artifacts-pane')?.textContent.includes('STEP4_MARKER_CONTENT');
+        // A newly published version may arrive before the task list or detail refresh. The older
+        // consecutive receipt must keep its own link even when the generic task card is deduplicated.
+        fullTask.deliveryVersions = versions;
+        const dmLinks = [...dmHost.querySelectorAll('.chat-version-link')];
+        const visibleReceipts = dmLinks.map(link => link.textContent.trim());
+        const firstDraftExpanded = !dmLinks[0].closest('.chat-bubble').querySelector('.chat-report-toggle');
+        dmLinks[0].click();
+        const dmFirstVersion = !!await waitFor(() => dmHost.querySelector('.work-panel .draft-body')?.textContent === '第一版正文');
 
         // 4. GroupChat + GroupWork: clicking step 2 while ALREADY inside topic t-grp must NOT toggle out of topic!
         const groupHost = document.querySelector('#group-host');
-        const gState = reactive({ selectedTask: { employeeId: 'e1', taskId: groupTask.id, title: groupTask.title } });
-        const groupObj = { id: 'g-art', name: '产物群', bulletin: '', users: [{ id: 'u1', name: '用户' }], employees: [{ id: 'e1', name: '开发', mine: true }], running: [] };
+        const gState = reactive({ role: 'operator', selectedTask: { employeeId: 'e1', taskId: groupTask.id, title: groupTask.title } });
+        const groupObj = { id: 'g-art', name: '产物群', bulletin: '', users: [{ id: 'u1', name: '用户' }], employees: [{ id: 'e1', name: '开发', mine: false }], running: [] };
         const gMsgs = [
           {
             seq: 1,
@@ -359,20 +404,24 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
             tasks: [{ id: groupTask.id, title: groupTask.title, status: 'done' }],
             stepOutput: { step: 2, label: groupTask.stepOutputs[1].label, omitted: true },
           },
+          ...receipts(groupTask, 2).map(m => ({ ...m, author: { kind: 'employee', id: 'e1', name: '开发' } })),
+          { seq: 4, role: 'assistant', text: '版本回执', progress: true, topicTaskId: groupTask.id,
+            author: { kind: 'employee', id: 'e1', name: '开发' }, tasks: [{ id: groupTask.id, title: groupTask.title, status: 'done' }] },
         ];
         const gApi = async (path) => {
           if (path.includes('/messages?')) {
-            return { group: groupObj, messages: gMsgs, hasMore: false, lastSeq: 1, taskStatus: { [groupTask.id]: 'done' } };
+            return { group: groupObj, messages: gMsgs, hasMore: false, lastSeq: 4, taskStatus: { [groupTask.id]: 'done' } };
           }
           if (path.endsWith('/read')) return {};
-          if (path.startsWith('/groups/g-art/tasks?')) return { members: [{ id: 'e1', name: '开发', mine: true, tasks: [{ ...groupTask, stepOutputs: undefined }] }] };
-          if (path.startsWith('/groups/g-art/tasks/e1/')) return groupTask;
+          if (path.startsWith('/groups/g-art/tasks?')) return { members: [{ id: 'e1', name: '开发', mine: false, tasks: [{ ...groupTask, stepOutputs: undefined }] }] };
+          if (path === '/groups/g-art/tasks/e1/t-grp/delivery-versions/second') return { id: 'second', text: '群聊第二版正文' };
+          if (path.startsWith('/groups/g-art/tasks/e1/')) return { ...groupTask };
           return {};
         };
         const groupApp = createApp({
           render: () => h(GroupChat, {
             api: gApi,
-            user: { id: 'u1', role: 'operator' },
+            user: { id: 'u1', role: gState.role },
             groupId: 'g-art',
             myEmployees: [],
             selectedTask: gState.selectedTask,
@@ -388,6 +437,14 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
           activeTab: groupHost.querySelector('.group-work .task-view-tabs [aria-selected="true"]')?.textContent.trim(),
           targetedTitle: groupHost.querySelector('.group-work .task-artifacts-pane .step-output.targeted .step-output-title')?.textContent.trim(),
         };
+        groupTask.deliveryVersions = versions;
+        const groupLinks = [...groupHost.querySelectorAll('.chat-version-link')];
+        groupLinks[1].click();
+        const groupSecondVersion = !!await waitFor(() => groupHost.querySelector('.group-work .draft-body')?.textContent === '群聊第二版正文');
+        gState.role = 'viewer';
+        await nextTick();
+        const versionCheck = { visibleReceipts, firstDraftExpanded, dmFirstVersion, groupLinks: groupLinks.length,
+          groupSecondVersion, readOnlyLinks: groupHost.querySelectorAll('.chat-version-link').length };
 
         dmApp.unmount();
         groupApp.unmount();
@@ -401,6 +458,7 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
           dmStep4Targeted,
           dmStep4BodyOpened,
           groupCheck,
+          versionCheck,
         });
       } catch (error) {
         document.querySelector('#result').textContent = JSON.stringify({ error: String(error?.stack || error) });
@@ -476,6 +534,10 @@ test("TaskDetail artifacts tab and clicking step-output links inside active DM &
       stillInTopic: true,
       activeTab: "产物2",
       targetedTitle: groupTask.stepOutputs[1].label,
+    });
+    assert.deepEqual(parsed.versionCheck, {
+      visibleReceipts: ["查看第 1 版", "查看第 2 版"], firstDraftExpanded: true, dmFirstVersion: true,
+      groupLinks: 2, groupSecondVersion: true, readOnlyLinks: 0,
     });
   } finally {
     await vite.close();

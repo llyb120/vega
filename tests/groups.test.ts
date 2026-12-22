@@ -1210,7 +1210,7 @@ test("group dispatch: a task receipt stays readable without waking or authorizin
   } finally { await close(); }
 });
 
-test("group dispatch: rejected resume cannot be replaced by create with or without parent or key", async () => {
+test("group dispatch: a rejected cross-bot resume or successful teammate supplement cannot be replaced by create", async () => {
   const { engine, make, close, store } = await fixture();
   try {
     const a = await make("蓝鲸", u1.id), b = await make("雪松", u1.id);
@@ -1231,6 +1231,9 @@ test("group dispatch: rejected resume cannot be replaced by create with or witho
     await waitReply(engine, group.id, "跨成员尝试结束");
     await engine.groups.send(u3, group.id, { text: "@蓝鲸 请继续核验样本" });
     await waitReply(engine, group.id, "跨用户尝试结束");
+    const updated = await (await engine.employee.for(a)).findTask(task.id);
+    assert.match(updated?.answer || "", /补充样本范围/);
+    assert.equal(updated?.group?.requester.id, u2.id);
     assert.deepEqual((await store.employeeGroupTasks(group.id)).map(row => row.id), [task.id]);
   } finally { await close(); }
 });
@@ -1391,7 +1394,7 @@ test("group dispatch: structured teamwork is scoped to the human assignment and 
       [a]: [delegate(b, task.id), "已转达补充"],
       [b]: [resumeWork(task.id), createWork("不应重派"), "已收到补充"],
     });
-    await engine.groups.send(u2, group.id, { text: "@主笔 请委派副手继续核对图例并补充样本范围" });
+    await engine.groups.send(u1, group.id, { text: "@主笔 请委派副手继续核对图例并补充样本范围" });
     await waitReply(engine, group.id, "已转达补充");
     await waitReply(engine, group.id, "已收到补充");
     const updated = await (await engine.employee.for(b)).findTask(task.id);
@@ -1442,6 +1445,17 @@ test("group dispatch: concurrent client and tool retries, edited payloads and re
     };
     const results = await Promise.all([invoke(a, "other"), invoke(a), invoke(a, "ledger")]);
     assert(results.every(result => result.value.exists === true && result.value.id === taskId));
+    assert.equal(results.filter(result => result.value.pendingAdded).length, 1);
+    assert.equal(results.filter(result => result.value.duplicate).length, 2);
+    const employee = await next.employee.for(a);
+    assert.equal((await employee.findTask(taskId))!.revision, 1, "concurrent retries record only one pending input");
+    await employee.updateTask(taskId, t => { t.status = "stopped"; });
+    const retryTools = await Tools.create(next, await reopened.session(sessions[a]), config, new AbortController().signal, () => {});
+    try {
+      const late = await retryTools.execute(createWork("过期重试").calls[0], model);
+      assert.equal(late.value.pendingAdded, false);
+      assert.equal((await employee.findTask(taskId))!.revision, 1);
+    } finally { await retryTools.close(); }
     await assert.rejects(invoke(b), /不能另建任务/);
     assert.deepEqual((await reopened.employeeGroupTasks(room.id)).map(row => row.id), [taskId]);
   } finally { await next.close(); await reopened.close(); }
@@ -1601,5 +1615,92 @@ test("group dispatch: URL followed by Chinese text is preserved, and model inten
     await engine.groups.send(u1, group.id, { text: "@情报产品 定位一下为什么没数据" });
     await waitReply(engine, group.id, "兜底已建单");
     assert.equal((await store.employeeGroupTasks(group.id, a)).length, 6);
+  } finally { await close(); }
+});
+
+for (const modern of [false, true]) test("group dispatch: split work reaches one worker and teammates can continue it / " + (modern ? "coordinator" : "legacy"), async () => {
+  const { engine, store, make, close } = await fixture();
+  try {
+    await store.run("UPDATE web_users SET role='admin' WHERE id=?", u1.id);
+    const bot = await make("青禾", u1.id), employee = await engine.employee.for(bot);
+    await employee.control({ action: "settings", useNewScheduler: modern }, undefined, true, undefined,
+      { source: "ui_control", actorId: u1.id });
+    const group = await engine.groups.create(u1, { name: "交付", users: [u2.id, u3.id], employees: [bot] });
+    const frontend = "从 web-base 改下载页面", backend = "从 api-base 实现明细接口";
+    const part = (id: string, text: string) => ({ id, name: "employee_task_create",
+      arguments: { instructions: text, workKind: "coding", title: id, dedupeKey: id } });
+    script(engine, { [bot]: [
+      { calls: [part("web", frontend), part("api", backend)] },
+      { calls: [part("retry", backend)] }, "已记录",
+    ] });
+    const sent = await engine.groups.send(u2, group.id, { text: "@青禾 同一需求修改页面和明细接口，两仓一起验收" });
+    await waitReply(engine, group.id, "已记录");
+    const session = (await engine.groups.get(group.id))!.memberSessions[bot];
+    const rows = await store.messages(session);
+    assert.match(rows.find(m => m.role === "user")!.text!, /同一需求只建一张任务卡/);
+    const receipts = rows.filter(m => m.role === "tool").map(m => m.text).join("\n");
+    assert.match(receipts, /"pendingAdded":\s*true/);
+    assert.match(receipts, /"duplicate":\s*true/);
+    const tasks = (await employee.state()).tasks;
+    assert.equal(tasks.length, 1);
+    const [task] = tasks;
+    assert.equal(task.supplementPending, true);
+    assert.equal(task.revision, 1);
+    assert.match(task.answer, /同一需求待办/);
+    for (const item of [frontend, backend]) assert.equal((task.text + task.answer).split(item).length, 2);
+    await employee.updateTask(task.id, t => { t.status = "deferred"; t.nextCheckAt = Date.now() + 30000; });
+    script(engine, { narrator: [{ targets: [bot], intent: "manage", reason: "补充联调条件" }],
+      [bot]: [resumeWork(task.id), "已追加"] });
+    const follow = await engine.groups.send(u3, group.id, { text: "这次联调请补充样本范围" });
+    await waitReply(engine, group.id, "已追加");
+    assert.match(narrated[0].last, new RegExp("群内共享任务参考.*" + task.id));
+    const latest = (await store.lastMessage(session, "user"))!;
+    assert.equal(latest.group?.dispatch?.taskId, task.id);
+    const current = (await employee.findTask(task.id))!;
+    assert.equal(current.group?.requester.id, u2.id);
+    assert.deepEqual(current.group?.sourceSeqs, [sent.seq, follow.seq]);
+    assert.match(current.answer, /补充样本范围/);
+    assert.equal(current.status, "queued");
+    await employee.updateTask(task.id, t => { t.status = "running"; });
+    employee.busy.set(task.id, { computer: false, session: "" });
+    engine.providers.chat = async () => ({ role: "assistant", calls: [
+      { id: "ask", name: "task_ask_user", arguments: { question: "请选择联调数据集" } },
+    ] });
+    try { await employee.run((await employee.findTask(task.id))!); } finally { employee.busy.clear(); }
+    const ran = (await employee.findTask(task.id))!;
+    assert.ok(ran.workSession, ran.error);
+    assert.equal(!!(await store.session(ran.workSession)).asyncCoordinator, modern);
+    const input = (await store.messages(ran.workSession)).find(m => m.role === "user")!;
+    for (const item of [frontend, backend, "补充样本范围", "两仓一起验收"]) assert.ok(input.text!.includes(item), item);
+    assert.match(input.text!, modern ? /主控直接编码/ : /task_progress 维护待办/);
+    assert.equal(ran.supplementPending, false);
+    assert.equal((await store.employeeGroupTasks(group.id)).length, 1);
+  } finally { await close(); }
+});
+
+test("an imperative work turn can supplement only the recent live task, never stop it or bypass /new", async () => {
+  const { engine, make, close } = await fixture();
+  try {
+    const bot = await make("青禾", u1.id), employee = await engine.employee.for(bot);
+    const room = await engine.groups.create(u1, { name: "接力", users: [u2.id, u3.id], employees: [bot] });
+    script(engine, { [bot]: [createWork("核验导出"), "已派单"] });
+    await engine.groups.send(u2, room.id, { text: "@青禾 核验导出" });
+    await waitReply(engine, room.id, "已派单");
+    const [task] = (await employee.state()).tasks;
+    await employee.updateTask(task.id, t => { t.status = "deferred"; });
+    const stop = { calls: [{ id: "stop", name: "employee_task_manage", arguments: { taskId: task.id, request: { command: "stop" } } }] };
+    const grant = { intent: "work", reason: "执行开发指令" };
+    const seen = script(engine, { intent: [grant, grant], [bot]: [stop, resumeWork(task.id), createWork("重复派发"), "已补充", resumeWork(task.id), "另起请求"] });
+    await engine.groups.send(u3, room.id, { text: "@青禾 导出增加样本范围并联调" });
+    await waitReply(engine, room.id, "已补充");
+    assert.ok(seen.some(turn => turn.messages.some(m => m.role === "tool" && m.callId === "stop" && m.error)));
+    const updated = (await employee.findTask(task.id))!;
+    assert.equal(updated.status, "queued");
+    assert.match(updated.answer, /补充样本范围/);
+    assert.equal(updated.group?.requester.id, u2.id);
+    assert.equal((await employee.state()).tasks.length, 1);
+    await engine.groups.send(u3, room.id, { text: "/new @青禾 新建另一个项目" });
+    await waitReply(engine, room.id, "另起请求");
+    assert.equal((await employee.findTask(task.id))!.revision, updated.revision);
   } finally { await close(); }
 });

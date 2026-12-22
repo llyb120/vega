@@ -384,3 +384,147 @@ test("V2 coding gate allows recon and repo setup before planning, but blocks edi
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test("shared advisor sessions preserve reasoning/thinking prefix across variants and keep Responses continuation across planner -> verifier", async () => {
+  const { createServer } = await import("node:http");
+  const { bodyFor, Providers } = await import("../server/core/provider");
+  const { resolveModel } = await import("../server/core/config");
+
+  const cfg: any = {
+    model: "p/gpt-5.4/variant/high",
+    provider: {
+      p: {
+        api: "openai-responses",
+        baseURL: "https://mock.invalid",
+        apiKey: "k",
+        models: {
+          "gpt-5.4": {
+            reasoning: true,
+            limit: { context: 128000, output: 16384 },
+            variants: {
+              high: { reasoningEffort: "high" },
+              xhigh: { reasoningEffort: "xhigh" },
+            },
+          },
+          "gpt-5.3": {
+            reasoning: true,
+            limit: { context: 128000, output: 16384 },
+            variants: {
+              xhigh: { reasoningEffort: "xhigh" },
+            },
+          },
+        },
+      },
+      a: {
+        api: "anthropic-messages",
+        baseURL: "https://mock.invalid",
+        apiKey: "k",
+        models: {
+          "claude-opus-4-6": {
+            reasoning: true,
+            limit: { context: 128000, output: 16384 },
+            variants: {
+              medium: { reasoningEffort: "medium" },
+              high: { reasoningEffort: "high" },
+              off: { reasoningEffort: "off" },
+            },
+          },
+          "claude-sonnet-4-6": {
+            reasoning: true,
+            limit: { context: 128000, output: 16384 },
+            variants: {
+              high: { reasoningEffort: "high" },
+            },
+          },
+        },
+      },
+    },
+  };
+
+  // 1. OpenAI Responses: planner/high -> verifier/xhigh keeps encrypted reasoning item in prefix; different model does not.
+  const responsesHistory: any[] = [
+    { role: "user", text: "plan" },
+    {
+      role: "assistant",
+      model: "p/gpt-5.4/variant/high",
+      text: "plan v1",
+      opaque: [{ type: "reasoning", id: "rs_1", encrypted_content: "enc-v1" }],
+    },
+    { role: "user", text: "verify" },
+  ];
+  const xhighModel = resolveModel(cfg, "p/gpt-5.4/variant/xhigh");
+  const { body: sameBaseBody } = await bodyFor(xhighModel, "sys", responsesHistory, []);
+  assert.ok(
+    sameBaseBody.input.some((it: any) => it.type === "reasoning" && it.encrypted_content === "enc-v1"),
+    "same underlying model with different effort variant must preserve reasoning item to avoid cache prefix break",
+  );
+  const otherModel = resolveModel(cfg, "p/gpt-5.3/variant/xhigh");
+  const { body: diffModelBody } = await bodyFor(otherModel, "sys", responsesHistory, []);
+  assert.ok(
+    !diffModelBody.input.some((it: any) => it.type === "reasoning"),
+    "different underlying model must not replay foreign encrypted reasoning",
+  );
+
+  // 2. Anthropic Messages: planner/medium -> verifier/high keeps signed thinking block; off variant / different model does not.
+  const anthropicHistory: any[] = [
+    { role: "user", text: "plan" },
+    {
+      role: "assistant",
+      model: "a/claude-opus-4-6/variant/medium",
+      text: "plan v1",
+      opaque: [{ type: "thinking", thinking: "checked code", signature: "sig-v1" }],
+    },
+    { role: "user", text: "verify" },
+  ];
+  const claudeHigh = resolveModel(cfg, "a/claude-opus-4-6/variant/high");
+  const { body: claudeSameBase } = await bodyFor(claudeHigh, "sys", anthropicHistory, []);
+  assert.ok(
+    claudeSameBase.messages[1].content.some((b: any) => b.type === "thinking" && b.signature === "sig-v1"),
+    "Anthropic same underlying model with different effort variant must keep signed thinking block",
+  );
+  const claudeOff = resolveModel(cfg, "a/claude-opus-4-6/variant/off");
+  const { body: claudeOffBody } = await bodyFor(claudeOff, "sys", anthropicHistory, []);
+  assert.ok(
+    !claudeOffBody.messages[1].content.some((b: any) => b.type === "thinking"),
+    "Anthropic thinking-disabled variant must not replay thinking blocks from an enabled variant",
+  );
+  const claudeSonnet = resolveModel(cfg, "a/claude-sonnet-4-6/variant/high");
+  const { body: claudeDiffBody } = await bodyFor(claudeSonnet, "sys", anthropicHistory, []);
+  assert.ok(
+    !claudeDiffBody.messages[1].content.some((b: any) => b.type === "thinking"),
+    "different Anthropic model must not replay foreign thinking blocks",
+  );
+
+  // 3. OpenAI Responses continuation: switching scene from "planner" to "verifier" on the shared session preserves previous_response_id.
+  const seenRequests: any[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c);
+    seenRequests.push(JSON.parse(Buffer.concat(chunks).toString()));
+    const n = seenRequests.length;
+    res.setHeader("Content-Type", "text/event-stream");
+    res.end([
+      { type: "response.output_text.delta", delta: `reply-${n}` },
+      { type: "response.completed", response: { status: "completed", id: `resp_${n}` } },
+    ].map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const liveCfg = structuredClone(cfg);
+    liveCfg.provider.p.baseURL = `http://127.0.0.1:${(server.address() as any).port}`;
+    const model = resolveModel(liveCfg, "p/gpt-5.4/variant/high");
+    const providers = new Providers();
+    const signal = new AbortController().signal;
+    const msgs: any[] = [{ role: "user", text: "plan request" }];
+    const r1 = await providers.chat(model, "shared-sys", msgs, [], signal, () => {}, "adv-session-1", "adv-thread-1", true, undefined, "planner");
+    msgs.push(r1, { role: "user", text: "verify request" });
+    await providers.chat(model, "shared-sys", msgs, [], signal, () => {}, "adv-session-1", "adv-thread-1", true, undefined, "verifier");
+    assert.equal(seenRequests.length, 2);
+    assert.equal(seenRequests[0].previous_response_id, undefined);
+    assert.equal(seenRequests[1].previous_response_id, "resp_1", "planner -> verifier on the shared session must keep previous_response_id continuation");
+    assert.equal(seenRequests[0].prompt_cache_key, "adv-thread-1");
+    assert.equal(seenRequests[1].prompt_cache_key, "adv-thread-1");
+  } finally {
+    await new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); });
+  }
+});

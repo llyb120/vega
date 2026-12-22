@@ -2863,11 +2863,17 @@ export function isCheckCommand(cmd: string): boolean {
   return CHECK_COMMAND_RE.test(cmd);
 }
 
+export type RequestedChecks = {
+  calls: ReadonlySet<string>;
+  passed: Map<number, { command: string; args: Obj; receipt?: Message["commandReceipt"] }>;
+};
+
 /** Build a deterministic host-verified coding ledger from session history for compaction and Vega restore points. */
 export function buildCodeCheckpointLedger(
   messages: readonly Message[],
   redact?: Redactor,
   currentChecksOnly = false,
+  requested?: RequestedChecks,
 ): CodeCheckpointLedger {
   const callsById = new Map<string, { name: string; arguments: Obj }>();
   for (const m of messages) {
@@ -2879,6 +2885,7 @@ export function buildCodeCheckpointLedger(
   const oomSet = new Set<string>();
   const failedSet = new Set<string>();
   const jobCommand = new Map<number, string>();
+  const jobIdentities = new Map<number, string>();
 
   for (const m of messages) {
     if (m.role === "user" && typeof m.text === "string" && (m.text.includes("[后台命令交付]") || m.text.includes("[后台结果]"))) {
@@ -2897,6 +2904,8 @@ export function buildCodeCheckpointLedger(
         // A job launched before this edit cannot verify the new contents, even if polled later.
         passedSet.clear();
         jobCommand.clear();
+        jobIdentities.clear();
+        requested?.passed.clear();
       }
       const path = clean(parsed?.path || args.path || "", 300, redact);
       if (path && (fileEdits.has(path) || fileEdits.size < 30)) {
@@ -2907,25 +2916,42 @@ export function buildCodeCheckpointLedger(
 
     if (name === "bash" || name === "bash_poll") {
       const meta = parseBashToolMeta(m.text, parsed);
-      if (meta.running) {
-        if (name === "bash" && typeof meta.jobId === "number") {
+      // Plain stdout may itself be JSON with an unrelated jobId. Bind the
+      // poll to the host launch and actual call, never a field in its output.
+      const host = currentChecksOnly ? m.commandReceipt : undefined;
+      if (host ? host.running : meta.running) {
+        const job = host?.job ?? meta.jobId;
+        if (name === "bash" && typeof job === "number") {
           const rawCmd = String(args.command || "");
-          if (rawCmd) jobCommand.set(meta.jobId, rawCmd);
+          if (rawCmd) jobCommand.set(job, rawCmd);
+          if (host?.identity) jobIdentities.set(job, host.identity);
+          else jobIdentities.delete(job);
         }
         continue;
       }
-      const resolvedJobId = meta.jobId ?? (typeof args.job_id === "number" ? args.job_id : undefined);
+      const poll = args.job_id ?? args.jobId;
+      const resolvedJobId = currentChecksOnly ? poll : meta.jobId ?? args.job_id;
       const rawCmd = name === "bash"
         ? String(args.command || "")
         : (typeof resolvedJobId === "number" ? jobCommand.get(resolvedJobId) : undefined) ||
           `job#${resolvedJobId ?? "?"}`;
       const cmdSummary = summarizeShellCommand(rawCmd, 120, redact);
-      if (currentChecksOnly) {
-        passedSet.delete(cmdSummary);
-        if (meta.killed || args.kill || parsed?.error || parsed?.ok === false || parsed?.success === false) continue;
-      }
+      if (currentChecksOnly) passedSet.delete(cmdSummary);
+      const mismatched = name === "bash_poll" && currentChecksOnly && (typeof poll !== "number" ||
+        (host?.job !== undefined && host.job !== poll) || (jobIdentities.has(poll) && jobIdentities.get(poll) !== host?.identity));
+      const rejected = currentChecksOnly && (mismatched || meta.killed || args.kill || parsed?.error || parsed?.ok === false || parsed?.success === false);
       const outcomeVal = parsed ?? m.text;
-      const oomLine = extractOomSignal(name, { value: outcomeVal, error: m.error });
+      const oomLine = !rejected && extractOomSignal(name, { value: outcomeVal, error: m.error });
+      const check = !rejected && !oomLine && isCheckCommand(rawCmd);
+      const exitCode = host ? host.exit : meta.exitCode;
+      const passed = check && !m.error && (exitCode === 0 || (!currentChecksOnly && exitCode === undefined));
+      if (requested) {
+        if (passed && m.seq && m.callId && requested.calls.has(m.callId))
+          requested.passed.set(m.seq, { command: cmdSummary, args, receipt: m.commandReceipt });
+        if (!passed) for (const [seq, hit] of requested.passed)
+          if (hit.command === cmdSummary) requested.passed.delete(seq);
+      }
+      if (rejected) continue;
       if (oomLine) {
         if (oomSet.size < 8) {
           const entry = cmdSummary ? `${summarizeShellCommand(rawCmd, 90, redact)} -> ${clean(oomLine, 100, redact)}` : clean(oomLine, 140, redact);
@@ -2933,9 +2959,8 @@ export function buildCodeCheckpointLedger(
         }
         continue;
       }
-      if (!isCheckCommand(rawCmd)) continue;
-      const exitCode = meta.exitCode;
-      if (!m.error && (exitCode === 0 || (!currentChecksOnly && exitCode === undefined))) {
+      if (!check) continue;
+      if (passed) {
         if (cmdSummary && passedSet.size < 10) passedSet.add(cmdSummary);
       } else if (failedSet.size < 6) {
         const errText = clean(meta.errorText || parsed?.preview || m.text || "", 80, redact);

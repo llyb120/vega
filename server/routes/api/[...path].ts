@@ -495,6 +495,16 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     ...(context !== undefined ? { context } : {}),
   };
 }
+function sendDeliveryVersion(event: H3Event, version: Awaited<ReturnType<typeof import("../../core/delivery-versions").readDeliveryVersion>>) {
+  setHeader(event, "Cache-Control", "no-store");
+  check(version, 404, "交付版本不存在或已失效");
+  if (!version.download) return version;
+  setHeader(event, "X-Content-Type-Options", "nosniff");
+  setHeader(event, "Content-Type", "application/octet-stream");
+  setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(version.download.name)}`);
+  return sendStreamSource(event, version.download.source);
+}
+
 async function sendArchiveFile(event: H3Event, store: Store, file: string, parts: string[], cacheControl: string) {
   const ownerId = await store.archiveOwnerId(parts);
   const source = await store.resolveArchiveFileSource(file, ownerId).catch(() => undefined);
@@ -984,7 +994,10 @@ export default defineEventHandler(async (event) => {
         check(a.through === undefined || (Number.isSafeInteger(a.through) && a.through >= 1), 400, "Invalid through");
         check(a.session === undefined || a.session === profile.chatSession, 409, "对话已切换");
         const seq = profile.chatSession ? await store.markRead(user.id, profile.chatSession, a.through) : 0;
-        return { seq };
+        const unread = profile.chatSession && a.through !== undefined
+          ? await store.unread(user.id, profile.chatSession, { readSeq: seq })
+          : 0;
+        return { seq, unread };
       }
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (path[2] === "copy" && path.length === 3 && method === "POST") {
@@ -1105,6 +1118,10 @@ export default defineEventHandler(async (event) => {
           total: includeSilent ? tasks.length : tasks.filter((task) => !(task.scheduleTemplateId && task.silent === true)).length,
           hits: hits.map(({ task: _task, ...hit }) => hit),
         };
+      }
+      if (path[2] === "tasks" && path[4] === "delivery-versions" && method === "GET" &&
+          (path.length === 6 || (path.length === 8 && path[6] === "files"))) {
+        return sendDeliveryVersion(event, await employee.deliveryVersion(path[3], path[5], path[7]));
       }
       if (path[2] === "tasks" && path[4] === "artifacts" && path.length === 5 && method === "GET") {
         setHeader(event, "Cache-Control", "no-store");
@@ -1632,6 +1649,10 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "groups") {
       if (path[2] === "tasks" && path[5] === "credential") setHeader(event, "Cache-Control", "no-store");
       if (path[2] === "employees" && ["capabilities", "skills", "mcp", "principles"].includes(path[4])) setHeader(event, "Cache-Control", "no-store");
+      if (path[2] === "tasks" && path[5] === "delivery-versions" && method === "GET" &&
+          (path.length === 7 || (path.length === 9 && path[7] === "files"))) {
+        return sendDeliveryVersion(event, await engine.groups.deliveryVersion(user, path[1], path[3], path[4], path[6], path[8]));
+      }
       return await groupRoute(path, method, a, who, getRequestURL(event).searchParams, publicOrigin(event));
     }
     if (path[0] === "runtime") {
@@ -2373,7 +2394,8 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
             : m?.author?.kind === "user"
               ? m.author.id
               : undefined;
-          return redactMessageForViewer(m, false, { ownerId, viewerId: user.id });
+          return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && m.deliveryVersion
+                ? { ...m, deliveryVersion: undefined } : m, false, { ownerId, viewerId: user.id });
         });
     return { thread, title: group.name, authors, running: Object.values(group.memberSessions || {}).some((s) => engine.active.has(String(s))), readSeq, ...page, messages };
   }
@@ -2634,7 +2656,8 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
               : m?.author?.kind === "user"
                 ? m.author.id
                 : undefined;
-            return redactMessageForViewer(m, false, { ownerId, viewerId: user.id });
+            return redactMessageForViewer(user.role === "viewer" && ownerId !== user.id && m.deliveryVersion
+                ? { ...m, deliveryVersion: undefined } : m, false, { ownerId, viewerId: user.id });
           });
       return { ...page, messages, group: view, taskStatus, taskMeta };
     }

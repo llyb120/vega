@@ -82,6 +82,13 @@ export function messageTaskId(message) {
   return "";
 }
 
+export function hasChatArtifactTarget(task, target) {
+  if (!task || task.id !== target.taskId) return false;
+  if (target.versionId) return !!task.deliveryVersions?.some(version => version.id === target.versionId);
+  return Array.isArray(task.stepOutputs) && task.stepOutputs.some(output =>
+    (target.step == null || output?.step === target.step) && (!target.label || output?.label === target.label));
+}
+
 const TASK_ACCENTS = ["#3b6de0", "#0d8a72", "#7c4dff", "#c47000", "#c93b6b", "#0881a3", "#3f8629", "#933ea8"];
 
 /** Deterministic subtle accent color per task so concurrent group tasks stay visually distinct. */

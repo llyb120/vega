@@ -46,6 +46,7 @@ const props = defineProps({
   tasks: Array,
   taskById: Object,
   selectedTask: Object,
+  summary: Object,
   remember: Function,
   active: { type: Boolean, default: true },
   onWake: [Function, Array],
@@ -93,6 +94,9 @@ const selectedTopic = computed(() => (props.selectedTask?.taskId ? props.selecte
 const inTopic = computed(() => Boolean(selectedTopic.value && viewMode.value === "topic"));
 const activeTopic = computed(() => (inTopic.value ? selectedTopic.value : null));
 const activeTopicId = computed(() => activeTopic.value?.taskId || "");
+const activeTopicArchive = computed(() =>
+  activeTopicId.value ? { id: activeTopicId.value, employeeId: props.employeeId } : undefined,
+);
 const switchingTopic = computed(() => inTopic.value && topicState.value.taskId !== activeTopicId.value);
 const activeMessages = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value ? topicState.value.messages : []) : messages.value));
 const activeHasMore = computed(() => (inTopic.value ? (topicState.value.taskId === activeTopicId.value && topicState.value.hasMore) : hasMore.value));
@@ -772,21 +776,63 @@ const history = createChatHistory({
 });
 
 const retryTail = retryRead(() => void refresh(), () => props.active && !disposed && !document.hidden);
-function confirmTail() {
-  if (disposed || !props.active || inTopic.value || document.hidden || !history.verified || !history.session) return;
-  emit("received", props.employeeId, history.session, history.lastSeq());
+function confirmedTailSeq() {
+  return inTopic.value
+    ? Math.max(history.lastSeq(), topicState.value.loaded ? (topicState.value.lastSeq || 0) : 0)
+    : history.lastSeq();
 }
-watch(() => [props.active, inTopic.value, lastSeq.value, artifactSession.value], confirmTail, { flush: "post" });
+function confirmTail() {
+  if (disposed || !props.active || document.hidden) return;
+  const session = history.session || artifactSession.value;
+  const readyToConfirm = inTopic.value ? (topicState.value.loaded && !!session) : (history.verified && !!session);
+  if (!readyToConfirm) return;
+  const seq = confirmedTailSeq();
+  if (seq > 0) emit("received", props.employeeId, session, seq);
+}
+watch(
+  () => [props.active, inTopic.value, lastSeq.value, topicState.value.loaded, topicState.value.lastSeq, artifactSession.value],
+  confirmTail,
+  { flush: "post" },
+);
+watch(
+  () => [props.active, props.summary?.lastSeq || 0, props.summary?.unread || 0],
+  ([isActive, summaryLast, summaryUnread]) => {
+    if (disposed || !isActive || document.hidden) return;
+    const tail = confirmedTailSeq();
+    if (summaryLast > tail) {
+      pendingRevisionRefresh = false;
+      void refresh();
+    } else if (summaryUnread > 0 && tail > 0) {
+      confirmTail();
+    }
+  },
+  { flush: "post" },
+);
 function onChatVisible() {
   if (!document.hidden && props.active) {
     confirmTail();
     void refresh();
   }
 }
-onMounted(() => document.addEventListener("visibilitychange", onChatVisible));
+function onChatFocus() {
+  if (!document.hidden && props.active) {
+    confirmTail();
+    if (pendingRevisionRefresh || (props.summary?.lastSeq || 0) > confirmedTailSeq()) {
+      pendingRevisionRefresh = false;
+      void refresh();
+    }
+  }
+}
+onMounted(() => {
+  document.addEventListener("visibilitychange", onChatVisible);
+  window.addEventListener("pageshow", onChatVisible);
+  window.addEventListener("focus", onChatFocus);
+});
 onBeforeUnmount(() => {
   retryTail.reset();
   document.removeEventListener("visibilitychange", onChatVisible);
+  window.removeEventListener("pageshow", onChatVisible);
+  window.removeEventListener("focus", onChatFocus);
 });
 
 function onLoadTask(taskId) {
@@ -981,6 +1027,7 @@ async function load() {
         artifactSession.value = history.session || artifactSession.value;
         settled = true;
         baseSeq = lastSeq.value;
+        void nextTick(confirmTail);
       }
     }).catch(() => {});
     return;
@@ -1057,6 +1104,7 @@ async function refresh(apply, syncRunning = true, event) {
       }
     }
   } catch (e) {
+    if (!disposed && !props.active) pendingRevisionRefresh = true;
     if (!disposed && typeof retryTail !== "undefined") retryTail.failed(e);
     if (!disposed && !e.network && !e.aborted) { error.value = e.message; apply?.([]); }
   }
@@ -1253,9 +1301,11 @@ watch(() => props.active, async (isActive, wasActive) => {
       await stick.scrollToBottom({ force: true });
     }
     if (virtualActive.value) scheduleVirtualSync();
-    if (pendingRevisionRefresh) {
+    if (pendingRevisionRefresh || (props.summary?.lastSeq || 0) > confirmedTailSeq()) {
       pendingRevisionRefresh = false;
       void refresh();
+    } else if ((props.summary?.unread || 0) > 0) {
+      confirmTail();
     }
   }
 });
@@ -1390,6 +1440,7 @@ function getEmployeeScroll(key) {
                 :hidden-task-ids="row.cards?.hiddenTaskIds"
                 :hide-step-output="row.cards?.hideStepOutput"
                 :topic-context="row.topicContext"
+                :archive-task="activeTopicArchive"
                 :name="name"
                 :avatar="avatar"
                 :self-tint="selfTint"

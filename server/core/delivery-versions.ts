@@ -1,0 +1,152 @@
+import type { Task } from "./employee";
+import type { Store } from "./store";
+import type { CollectedPreview } from "./previews";
+import { safeFileName } from "./attachments";
+import { partialDigest, partialFileDigest } from "./partial-delivery";
+import { retiredContext, deliveryOwnerBinding, RETIRED_TASK_HISTORY } from "./retired-task-history";
+import { id, zipAsync } from "./util";
+import { isUtf8 } from "node:buffer";
+import { sanitizeUserFacingPhaseAuditText } from "../../shared/phase-audit-display";
+
+export type DeliveryVersion = {
+  id: string;
+  number: number;
+  at: number;
+  chars: number;
+  status: "preview" | "draft" | "gaps" | "unavailable" | "partial" | "final" | "accepted" | "unverified";
+};
+type VersionFile = { name: string; size: number; digest: string; blob: string };
+type Snapshot = {
+  files?: VersionFile[];
+  employee: string;
+  task: string;
+  owner: string;
+  group?: string;
+  session: string;
+  generation?: string;
+  text: string;
+};
+const KIND = "delivery-version";
+
+// Keep unapproved attachments out of both public file URLs and chat blob grants.
+// Stage bytes outside the task transaction. Reuse only the preceding snapshot's
+// own blobs, and release new ones if validation fails or the write rolls back.
+export class VersionFiles {
+  files: VersionFile[] = [];
+  private pending: string[] = [];
+  private descriptions: string[] = [];
+  async stage(store: Store, employee: string, task: Task, files?: { name: string; data: Buffer }[], preview?: CollectedPreview) {
+    if ((!files?.length && !preview) || task.silent || task.novaVerify || task.schedule?.repeat) return;
+    const last = task.deliveryVersions?.at(-1);
+    const prior = last && await store.object<Snapshot>(KIND, last.id);
+    const reusable = prior && matches(prior, employee, task) ? prior.files : undefined;
+    let textBudget = 128000;
+    const add = async (name: string, digest: string, bytes: () => Promise<Buffer>, text?: string) => {
+      const existing = reusable?.find(f => f.digest === digest && f.name === name);
+      let file = existing;
+      if (!file) {
+        const data = await bytes();
+        const blob = await store.blob("application/octet-stream", data);
+        this.pending.push(blob);
+        file = { name, size: data.length, blob, digest };
+      }
+      this.files.push(file);
+      this.descriptions.push(name + " · " + file.size + " B · " + digest.slice(0, 12) + (text ? "\n" + text : ""));
+    };
+    for (const { name, data } of files || []) {
+      const plain = /\.(?:md|markdown|txt|rst|csv|tsv)$/i.test(name) && data.length <= textBudget && !data.includes(0) && isUtf8(data);
+      if (plain) textBudget -= data.length;
+      await add(safeFileName(name), partialFileDigest(data), async () => data, plain ? data.toString() : undefined);
+    }
+    if (preview) {
+      const digest = partialDigest([preview.entry, preview.files.map(f => [f.relPath, partialFileDigest(f.data)])]);
+      await add(safeFileName(preview.title || "preview") + ".zip", digest,
+        () => zipAsync(Object.fromEntries(preview.files.map(f => [f.relPath, f.data])), { level: 0 }));
+    }
+  }
+  describe() { return this.descriptions.join("\n\n"); }
+  committed() { this.pending = []; }
+  async cleanup(store: Store) {
+    for (const key of this.pending) await store.dropOrphanBlob(key).catch(() => {});
+  }
+}
+
+// Never snapshot the transcript, reviewer prompts or approval capabilities.
+export function versionText(summary: string, body: string, caveats?: string[], attachments?: VersionFiles) {
+  const lead = summary.trim(), report = body.trim();
+  const parts = [lead && !report.startsWith(lead + "\n") && report !== lead ? lead : "", report];
+  const limits = caveats?.filter(line => !parts.some(part => part.includes(line)));
+  if (limits?.length) parts.push("注意事项\n" + limits.map(line => "- " + line).join("\n"));
+  if (attachments?.files.length) parts.push("附件\n" + attachments.describe());
+  return sanitizeUserFacingPhaseAuditText(parts.filter(Boolean).join("\n\n"));
+}
+
+function matches(row: Snapshot, employee: string, task: Task) {
+  return row.employee === employee && row.task === task.id && row.group === task.group?.groupId &&
+    row.owner === deliveryOwnerBinding(task.owner?.token);
+}
+
+// Called under the task writer lock, after validation against the current scope.
+// Only the immediately preceding version is eligible for reuse (A → B → A).
+export async function saveDeliveryVersion(store: Store, employee: string, task: Task, text: string, status: DeliveryVersion["status"], attachments?: VersionFiles) {
+  const session = task.workSession;
+  if (!session || !text || task.silent || task.novaVerify || task.schedule?.repeat || task.supplementPending) return;
+  const cut = await retiredContext(store, session);
+  if (cut?.whole) return;
+  const last = task.deliveryVersions?.at(-1);
+  if (last && last.chars === text.length) {
+    const prior = await store.object<Snapshot>(KIND, last.id);
+    if (prior && matches(prior, employee, task) && prior.session === session && prior.generation === cut?.generation && prior.text === text &&
+        (prior.files?.length || 0) === (attachments?.files.length || 0) &&
+        !prior.files?.some((file, i) => file.digest !== attachments?.files[i].digest)) {
+      last.status = status;
+      return { version: last, created: false };
+    }
+  }
+  const version: DeliveryVersion = { id: id("dv-"), number: (last?.number || 0) + 1, at: Date.now(), chars: text.length, status };
+  await store.save(KIND, version.id, {
+    employee, task: task.id, owner: deliveryOwnerBinding(task.owner?.token), group: task.group?.groupId,
+    session, generation: cut?.generation, text, ...(attachments?.files.length && { files: attachments.files }),
+  } satisfies Snapshot);
+  if (attachments?.files.length) store.afterCommit(() => attachments.committed());
+  (task.deliveryVersions ??= []).push(version);
+  return { version, created: true };
+}
+
+export async function readDeliveryVersion(store: Store, employee: string, task: Task, versionId: string, fileIndex?: string) {
+  if (!task.deliveryVersions?.some(v => v.id === versionId) || task.novaVerify) return;
+  const row = await store.object<Snapshot>(KIND, versionId);
+  if (!row || !matches(row, employee, task) || await store.object(RETIRED_TASK_HISTORY, task.id)) return;
+  const cut = await retiredContext(store, row.session);
+  if (cut?.whole || cut?.generation !== row.generation) return;
+  if (fileIndex !== undefined) {
+    const file = /^(0|[1-9]\d*)$/.test(fileIndex) && row.files?.[Number(fileIndex)];
+    if (!file) return;
+    const source = await store.blobSource(file.blob);
+    return source ? { download: { name: file.name, source } } : undefined;
+  }
+  return { id: versionId, text: row.text, ...(row.files && { files: row.files.map(({ name, size }) => ({ name, size })) }) };
+}
+
+export async function removeDeliveryVersions(store: Store, task: Task) {
+  const keys = new Set<string>();
+  for (const item of task.deliveryVersions || []) {
+    const row = await store.object<Snapshot>(KIND, item.id);
+    if (!row || row.task !== task.id) continue;
+    for (const file of row.files || []) keys.add(file.blob);
+    await store.remove(KIND, item.id);
+  }
+  for (const key of keys) await store.dropOrphanBlob(key);
+}
+
+const states = { preview: "阶段摘录", draft: "待交付", gaps: "待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
+  final: "最终稿", accepted: "已接受部分交付", unverified: "已按未复核草稿交付" };
+
+export function versionNotice(text: string, version?: DeliveryVersion) {
+  if (!version) return { text };
+  const { id, number, status } = version;
+  // Keep an ordinary, first-pass delivery answer-first. Its version button still links to V1.
+  if (status === "final" && number === 1) return { text, deliveryVersion: { id, number, status } };
+  const label = status === "final" ? states.final : (number === 1 ? "初稿" : "修订稿") + " · " + states[status];
+  return { text: "**第 " + number + " 版 · " + label + "**\n\n" + text, deliveryVersion: { id, number, status } };
+}
