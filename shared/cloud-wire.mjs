@@ -1,5 +1,6 @@
 import { connect } from "node:net";
 
+export const DEFAULT_CLOUD_SOCKET = "/opt/vega-ipc/cloud.sock";
 export const MAX_FRAME = 96 * 1024 * 1024;
 export function encode(value) {
   if (Buffer.isBuffer(value) || value instanceof Uint8Array) return { $bytes: Buffer.from(value).toString("base64") };
@@ -58,6 +59,7 @@ export function cloudRequest(socketPath, request) {
       }
       if (message.exit !== undefined) {
         try {
+          if (!size && message.exit !== 0) return done(Error("Isolated filesystem worker did not start; no operation was retried"));
           const result = decode(JSON.parse(Buffer.concat(output).toString("utf8")));
           if (result.error) done(Object.assign(Error(result.error), { code: result.code }));
           else if (message.exit !== 0) done(Error("Cloud worker failed"));

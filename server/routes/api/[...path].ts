@@ -136,7 +136,7 @@ export async function healthStatus(
   const lockLost = Boolean(state.lockLost);
   if (isCloud) {
     const checkCloud = opts?.cloudHealthy ?? cloudHealthy;
-    const executorReady = (await checkCloud()) === true;
+    const executorReady = (await checkCloud().catch(() => false)) === true;
     const ready = executorReady && !draining && !lockLost;
     const status: 200 | 503 = lockLost || (readiness && !ready) ? 503 : 200;
     return {

@@ -430,10 +430,11 @@ test("CloudSupervisor uses zero spawnSync calls and keeps health probes responsi
       return { status: 0, stdout: "", stderr: "", error: undefined };
     },
     spawn: () =>
-      spawn(process.execPath, ["-e", "process.stdout.write('hi'); process.exit(0);"], {
-        stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+      spawn(process.execPath, ["-e", "require('fs').writeSync(5,Buffer.from([1])); process.stdout.write('hi');"], {
+        stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe"],
       }),
   });
+  supervisor.policyReady = true; // Mocked worker acknowledges the policy via fd 5.
   (supervisor as any).ensure = async (owner: string) => ({
     owner,
     uid: 10001,

@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import { constants } from "node:fs";
 import { encode, decode, MAX_FRAME } from "../shared/cloud-wire.mjs";
 
 // Only this fixed worker is used for filesystem RPC; it is already running with the tenant's UID.
@@ -15,36 +16,32 @@ try {
   }
   const { method, args } = decode(JSON.parse(Buffer.concat(parts).toString("utf8")));
   if (!methods.has(method) || !Array.isArray(args)) throw Error("Unsupported filesystem operation");
-  if (method === "readFile") {
-    const st = await fs.stat(args[0]);
-    if (!st.isFile() || st.size > 64 * 1024 * 1024) throw Error("Regular file up to 64MiB required");
-  }
   let value;
-  if (method === "readRange") {
+  if (method === "readFile" || method === "readRange") {
     const [filePath, offset, length] = args;
-    if (typeof filePath !== "string" || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0 || length > MAX_RANGE_BYTES) {
-      throw Error("Invalid readRange arguments");
-    }
-    const st = await fs.stat(filePath);
-    if (!st.isFile()) throw Error("Regular file required");
-    const avail = Math.max(0, Math.min(length, st.size - offset));
-    if (avail === 0) {
-      value = Buffer.alloc(0);
-    } else {
-      const fh = await fs.open(filePath, "r");
-      try {
+    if (method === "readRange" && (typeof filePath !== "string" || !Number.isSafeInteger(offset) || offset < 0 ||
+        !Number.isSafeInteger(length) || length <= 0 || length > MAX_RANGE_BYTES)) throw Error("Invalid readRange arguments");
+    // Open under policy first. Do not stat an inaccessible symlink target or
+    // return a successful empty range without a successful readable file descriptor.
+    const fh = await fs.open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) throw Error("Regular file required");
+      if (method === "readFile") {
+        if (st.size > 64 * 1024 * 1024) throw Error("Regular file up to 64MiB required");
+        value = await fh.readFile(args[1]);
+      } else {
+        const avail = Math.max(0, Math.min(length, st.size - offset));
         const buf = Buffer.allocUnsafe(avail);
         let filled = 0;
         while (filled < avail) {
-          const { bytesRead } = await fh.read(buf, filled, avail - filled, offset + filled);
+          const {bytesRead} = await fh.read(buf, filled, avail-filled, offset+filled);
           if (!bytesRead) break;
           filled += bytesRead;
         }
-        value = filled === avail ? buf : buf.subarray(0, filled);
-      } finally {
-        await fh.close();
+        value = buf.subarray(0, filled);
       }
-    }
+    } finally { await fh.close(); }
   } else if (method === "signal") {
     if (!Number.isInteger(args[0]) || args[0] === 0 || ![0, "SIGTERM", "SIGKILL"].includes(args[1])) throw Error("Invalid process signal");
     value = process.kill(args[0], args[1]);

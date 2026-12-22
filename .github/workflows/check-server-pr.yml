@@ -3,6 +3,8 @@ name: Check Vega server
 on:
   pull_request:
     paths:
+      - 'Dockerfile*'
+      - 'docker/**'
       - 'server/**'
       - 'tests/**'
       - 'shared/**'
@@ -20,6 +22,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  container-isolation:
+    name: Shipping Linux cloud broker (disposable synthetic volumes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build --target runtime -t vega-isolation-check .
+      - run: docker run --rm --entrypoint node vega-isolation-check /app/docker/isolation-check.mjs
+
   server:
     name: Typecheck and server task regressions
     runs-on: ubuntu-latest
@@ -34,6 +47,10 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci --no-fund --no-audit
+      - name: Cloud task allowlist (real Linux kernel, synthetic files only)
+        run: sh tests/cloud-allowlist-native.sh
+      - name: Cloud broker and Docker contract
+        run: node --import tsx --test tests/cloud-isolation.test.ts tests/docker.test.ts tests/graceful-shutdown-drain.test.ts
       - name: Typecheck
         run: npm run check
       - name: Task engine, coding advisers, and delivery regressions

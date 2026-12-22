@@ -2,9 +2,9 @@ import { createServer } from "node:net";
 import { execFile, spawn } from "node:child_process";
 import { mkdir, chmod, chown, lstat, readdir, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { dirname, join } from "node:path";
+import { dirname, join, isAbsolute, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { frames, send, decode, encode } from "../shared/cloud-wire.mjs";
+import { frames, send, decode, encode, DEFAULT_CLOUD_SOCKET } from "../shared/cloud-wire.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ownerPattern = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -19,7 +19,7 @@ export function tenantEnvironment(identity, extra = {}) {
   // In particular, never inherit the service's database, vault, provider or Kubernetes credentials.
   const env = { PATH: `${join(identity.home, ".local/bin")}:/usr/local/bin:/usr/bin:/bin`, LANG: "C.UTF-8", HOME: identity.home, USER: identity.name,
     LOGNAME: identity.name, TMPDIR: identity.tmp, XDG_CONFIG_HOME: join(identity.home, ".config"),
-    XDG_CACHE_HOME: join(identity.home, ".cache") };
+    XDG_CACHE_HOME: join(identity.home, ".cache"), GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1" };
   for (const [key, value] of Object.entries(extra)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== "string" || value.includes("\0")) throw Error("Invalid execution environment");
     env[key] = value;
@@ -63,26 +63,59 @@ async function directory(path, uid, gid, mode) {
   if (locked.uid !== uid || locked.gid !== gid || (locked.mode & 0o777) !== mode) throw Error("Cloud volumes must enforce POSIX ownership and permissions: " + path);
 }
 
+const sandbox = "/usr/local/libexec/vega-cloud-allowlist";
+const unavailable = "Cloud filesystem allowlist unavailable; task not started (no fallback)";
+export async function checkKernel(run = execCommand) {
+  // This disposable unprivileged process actually installs an empty ruleset.
+  // No runtime mount paths, permission checks or credentials are needed.
+  const r = await run("/usr/bin/setpriv", [...dropPrivileges({uid: 1000}), sandbox, "--check-kernel"],
+    { timeout: 5000, env: {} });
+  return !r.error && r.status === 0;
+}
+function under(root, path) {
+  if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0")) return false;
+  const rel = relative(root, path);
+  return rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel));
+}
+function accessDenied() { return Object.assign(Error("Path outside the tenant file allowlist"), { code: "EACCES" }); }
+export function checkRequestPaths(identity, request) {
+  const owned = (path) => [identity.cwd, identity.home, identity.tmp].some(root => under(root, path));
+  if (request.kind === "exec") {
+    if (request.cwd && !owned(request.cwd)) throw accessDenied();
+    return;
+  }
+  if (request.kind !== "fs" || request.method === "signal") return;
+  const [source, dest] = request.args || [];
+  // Reject out-of-scope absolute names before even a stat/access. The bundled
+  // extension is needed for the broker's private Chromium profile preparation.
+  const reads = ["access", "readFile", "readRange", "stat", "lstat", "realpath", "readdir", "readlink", "cp"];
+  if (!owned(source) && !(reads.includes(request.method) && under("/app/extension", source))) throw accessDenied();
+  if (["cp", "rename"].includes(request.method) && !owned(dest)) throw accessDenied();
+}
+
 export class CloudSupervisor {
-  constructor(data = "/data", workspace = "/workspace", socket = "/run/vega/cloud.sock", opts = {}) {
+  constructor(data = "/data", workspace = "/workspace", socket = DEFAULT_CLOUD_SOCKET, opts = {}) {
     this.data = data; this.workspace = workspace; this.socket = socket;
     this.exec = opts.exec || execCommand;
+    this.policyReady = false;
     this.spawn = opts.spawn || spawn;
     this.children = new Map(); this.cleanups = new Set(); this.sockets = new Set(); this.tail = Promise.resolve(); this.ready = new Map();
+  }
+  confined(identity, command, notify = false) {
+    if (!this.policyReady) throw Error(unavailable);
+    validateOwner(identity.owner);
+    const dir = join(this.workspace, ".vega-users", identity.owner);
+    return [...dropPrivileges(identity), sandbox, ...(notify ? ["--notify"] : []),
+      join(dir, "workspace"), join(dir, "home"), join(dir, "tmp"), command];
   }
   async start() {
     if (process.platform !== "linux" || process.getuid() !== 0) throw Error("Docker cloud isolation requires the trusted root launcher; refusing shared-UID fallback");
     process.umask(0o077);
-    // Preserve legacy data in place, but make its top-level entries private to their existing owners.
+    this.policyReady = await checkKernel(this.exec);
+    // Only Vega-owned roots: never walk, chown or chmod arbitrary old volume entries.
     for (const root of [this.data, this.workspace]) {
       const st = await lstat(root);
       if (!st.isDirectory() || st.isSymbolicLink() || ![0, 1000].includes(st.uid)) throw Error("Unsafe mounted directory: " + root);
-      for (const entry of await readdir(root, { withFileTypes: true })) {
-        if ((root === this.workspace && entry.name === ".vega-users") || (root === this.data && entry.name === ".vega-identities")) continue;
-        const path = join(root, entry.name), item = await lstat(path);
-        if (item.isSymbolicLink() || ![0, 1000].includes(item.uid)) throw Error("Legacy top-level entry requires administrator migration: " + path);
-        await chmod(path, item.mode & 0o700);
-      }
       await chown(root, 1000, 1000); await chmod(root, 0o711);
     }
     await chmod("/home/node", 0o700);
@@ -97,16 +130,17 @@ export class CloudSupervisor {
       const st = await lstat(join(userRoot, name));
       if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== 0 || known.get(name) !== st.gid) throw Error("Cloud identity mapping does not match existing workspaces; restore both volumes from the same backup");
     }
-    await mkdir(dirname(this.socket), { recursive: true, mode: 0o700 });
-    await chown(dirname(this.socket), 1000, 1000); await chmod(dirname(this.socket), 0o700);
+    // Fixed, image-owned directory: service group may traverse, never replace the socket.
+    await directory(dirname(this.socket), 0, 1000, 0o710);
     await rm(this.socket, { force: true });
     // Recreate passwd/group entries after replacing the image; never reassign a saved UID.
-    for (const row of rows) await this.ensure(row.owner);
+    if (this.policyReady) for (const row of rows) await this.ensure(row.owner);
     this.server = createServer((socket) => this.accept(socket));
     await new Promise((yes, no) => { this.server.once("error", no); this.server.listen(this.socket, yes); });
     await chown(this.socket, 1000, 1000); await chmod(this.socket, 0o600);
   }
   ensure(owner) {
+    if (!this.policyReady) throw Error(unavailable);
     validateOwner(owner);
     const pending = this.ready.get(owner);
     if (pending) return pending;
@@ -138,7 +172,7 @@ export class CloudSupervisor {
       await directory(identity.home, uid, uid, 0o700);
       await directory(identity.cwd, uid, uid, 0o700);
       await directory(identity.tmp, uid, uid, 0o700);
-      await system("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, "-e", "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true})", join(identity.tmp, "keys")], this.exec);
+      await system("/usr/bin/setpriv", [...this.confined(identity, process.execPath), "-e", "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true})", join(identity.tmp, "keys")], this.exec);
       return identity;
     });
     this.tail = task.catch(() => {});
@@ -160,7 +194,7 @@ export class CloudSupervisor {
           if (executing && identity) {
             await this.exec(
               "/usr/bin/setpriv",
-              [...dropPrivileges(identity), process.execPath, "-e", "try{process.kill(-Number(process.argv[1]),'SIGKILL')}catch{}", String(pid)],
+              [...this.confined(identity, process.execPath), "-e", "try{process.kill(-Number(process.argv[1]),'SIGKILL')}catch{}", String(pid)],
               { env: { PATH: "/usr/bin:/bin" }, timeout: 5000, killSignal: "SIGKILL" },
             );
           }
@@ -192,11 +226,13 @@ export class CloudSupervisor {
       requested = true;
       void (async () => {
         const request = decode(message);
-        if (request.kind === "health") { send(socket, { healthy: true }); return socket.end(); }
+        if (request.kind === "health") { send(socket, { healthy: this.policyReady }); return socket.end(); }
+        if (!this.policyReady) throw Error(unavailable);
         identity = await this.ensure(request.owner);
         if (socket.destroyed) return;
         if (request.kind === "ensure") { send(socket, { identity }); return socket.end(); }
         if (!["fs", "exec"].includes(request.kind)) throw Error("Invalid cloud operation");
+        checkRequestPaths(identity, request);
         const filesystem = request.kind === "fs";
         executing = !filesystem;
         const command = filesystem ? process.execPath : request.command;
@@ -207,9 +243,15 @@ export class CloudSupervisor {
           tenantEnvironment(identity, request.env); // Validate, but never give user variables to the privileged setpriv loader.
           env.VEGA_CLOUD_LAUNCH = JSON.stringify({ command, args, cwd: request.cwd || identity.cwd, env: request.env || {} });
         }
-        child = this.spawn("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, join(here, filesystem ? "cloud-worker.mjs" : "cloud-run.mjs")], {
+        child = this.spawn("/usr/bin/setpriv", [...this.confined(identity, process.execPath, true), join(here, filesystem ? "cloud-worker.mjs" : "cloud-run.mjs")], {
           cwd: "/", env, detached: true,
-          stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+          stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe"],
+        });
+        let installed = false;
+        child.stdio[5].once("data", (data) => {
+          if (data.length !== 1 || data[0] !== 1) return socket.destroy(Error("Invalid policy acknowledgement"));
+          installed = true;
+          if (!filesystem && !socket.destroyed) send(socket, { ready: true });
         });
         this.children.set(child, kill);
         for (const stream of child.stdio) stream?.on("error", () => {});
@@ -221,13 +263,13 @@ export class CloudSupervisor {
           this.children.delete(child);
           void kill().finally(() => {
             if (!socket.destroyed && socket.writable) {
-              send(socket, { exit: code ?? 1 });
+              send(socket, installed ? { exit: code ?? 1 } : { error: unavailable });
               socket.end();
             }
           });
         });
         if (filesystem) child.stdin.end(JSON.stringify(encode({ method: request.method, args: request.args })));
-        else send(socket, { ready: true });
+
       })().catch((error) => { send(socket, { error: error.message, code: error.code }); socket.end(); });
     });
   }

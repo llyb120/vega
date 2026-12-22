@@ -1,6 +1,6 @@
 import * as filesystem from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { cloudRequest } from "../../shared/cloud-wire.mjs";
+import { cloudRequest, DEFAULT_CLOUD_SOCKET } from "../../shared/cloud-wire.mjs";
 import type { Session } from "./store";
 
 export type CloudIdentity = { owner: string; uid: number; name: string; home: string; cwd: string; tmp: string };
@@ -57,7 +57,7 @@ export function isCloudContainerRoot(dir: string | undefined, cloudRoot: string 
     /^bots\/[a-zA-Z0-9_-]{1,100}\/chains$/.test(rel)
   );
 }
-const socketPath = () => process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock";
+export const socketPath = () => process.env.VEGA_CLOUD_SOCKET || DEFAULT_CLOUD_SOCKET;
 export const cloudHealthy = () => cloudRequest(socketPath(), { kind: "health" });
 const identities = new Map<string, Promise<CloudIdentity>>();
 const rootCwds = new Map<string, Promise<string>>();

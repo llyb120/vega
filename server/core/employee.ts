@@ -60,6 +60,7 @@ import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul
 import { assertNameFree } from "./names";
 import {
   CHAIN_TMP_DIR,
+  socketPath,
   CHAIN_WORKSPACE_GC_DAYS,
   botWorkspaceFromChain,
   botWorkspaceRel,
@@ -484,7 +485,7 @@ type WorkspaceWriter = {
 };
 const ensuredBotWorkspaces = new Set<string>();
 function ensuredBotKey(ownerId: string, employeeId: string) {
-  return `${process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock"}:${ownerId}:${employeeId}`;
+  return `${socketPath()}:${ownerId}:${employeeId}`;
 }
 /** Who said something in a group chat: a user or an employee. */
 export type GroupAuthor = { kind: "user" | "employee"; id: string; name: string };

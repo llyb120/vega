@@ -11,7 +11,7 @@ import { Store } from "../server/core/store";
 import { Tools, shell } from "../server/core/tools";
 import { LocalAgents } from "../server/core/local-agent";
 import { encode, decode, frames, send } from "../shared/cloud-wire.mjs";
-import { validateOwner, tenantEnvironment, serviceEnvironment } from "../docker/cloud-supervisor.mjs";
+import { CloudSupervisor, checkKernel, checkRequestPaths, validateOwner, tenantEnvironment, serviceEnvironment } from "../docker/cloud-supervisor.mjs";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -22,6 +22,33 @@ import { resolveModel } from "../server/core/config";
 test("dropping the service UID also changes its HOME without losing configured provider settings", () => {
   const env = serviceEnvironment({ HOME: "/root", USER: "root", LOGNAME: "root", VEGA_TOKEN: "service-only", DEVIN_CONFIG_HOME: "/data/devin" });
   assert.deepEqual(env, { HOME: "/home/node", USER: "node", LOGNAME: "node", VEGA_TOKEN: "service-only", DEVIN_CONFIG_HOME: "/data/devin" });
+});
+
+test("kernel is checked without any file operand and unsupported cloud requests cannot run", async () => {
+  for (const [status, error, ready] of [[0, undefined, true], [77, undefined, false], [125, undefined, false], [null, Error("missing"), false]] as const) {
+    assert.equal(await checkKernel(async (file, args) => {
+      assert.equal(file, "/usr/bin/setpriv");
+      assert.deepEqual(args.slice(args.indexOf("--") + 1), ["/usr/local/libexec/vega-cloud-allowlist", "--check-kernel"]);
+      assert(args.includes("--no-new-privs") && args.includes("--clear-groups"));
+      return {status, error, stderr:"", stdout:""};
+    }), ready);
+  }
+  const sup = new CloudSupervisor();
+  assert.throws(() => sup.ensure("alice"), /allowlist unavailable/);
+  const identity = { owner:"alice", uid:10123, cwd:"/chosen", home:"/chosen/home", tmp:"/chosen/tmp" };
+  assert.throws(() => sup.confined(identity, "/bin/true"), /allowlist unavailable/);
+  sup.policyReady = true;
+  const args = sup.confined(identity, "/bin/true", true);
+  assert.deepEqual(args.slice(args.indexOf("--") + 1), ["/usr/local/libexec/vega-cloud-allowlist", "--notify",
+    ...["workspace","home","tmp"].map(n => join("/workspace", ".vega-users", "alice", n)), "/bin/true"]);
+  assert.deepEqual(args.slice(0,3), ["--reuid=10123","--regid=10123","--clear-groups"]);
+  if (process.platform !== "win32") {
+    for (const [method, paths] of [["stat", ["/other"]], ["access", ["/other"]], ["readFile", ["/chosen/../other"]],
+      ["cp", ["/app/extension", "/other"]], ["writeFile", ["/app/extension/f"]]] as const)
+      assert.throws(() => checkRequestPaths(identity, {kind:"fs",method,args:paths}), {code:"EACCES"});
+    checkRequestPaths(identity, {kind:"fs",method:"cp",args:["/app/extension","/chosen/copy"]});
+    assert.throws(() => checkRequestPaths(identity, {kind:"exec", cwd:"/other", env:{ HOME:"/other" }}), {code:"EACCES"});
+  }
 });
 
 test("cloud identities reject path/UID injection and do not inherit controller credentials", () => {

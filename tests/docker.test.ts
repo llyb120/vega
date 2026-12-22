@@ -191,6 +191,19 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
   assert.equal(policy.DownloadDirectory, undefined, "a machine-wide directory would override per-profile private paths");
 });
 
+test("shipping image and fixtures use no runtime-volume guard or restricted-mount probes", () => {
+  for (const f of ["Dockerfile", "Dockerfile.mysql", "docker/cloud-allowlist.c", "docker/cloud-supervisor.mjs",
+    "docker/isolation-check.mjs", "docker/start.mjs", "docker/healthcheck.mjs", "docker/cloud-exec.mjs", "shared/cloud-wire.mjs"]) {
+    const s = readFileSync(f, "utf8");
+    assert.doesNotMatch(s, /["'\s](?:\/var)?\/run(?:\/|["'\s]|$)/, f);
+  }
+  for (const f of ["Dockerfile", "Dockerfile.mysql"]) {
+    const s = readFileSync(f, "utf8");
+    assert.match(s, /install -d -o root -g node -m 0710 \/opt\/vega-ipc/);
+    assert.match(s, /COPY --from=policy-build .*vega-cloud-allowlist/);
+  }
+});
+
 test("Docker runtime provides target-platform Go and Python 3 on the isolated task PATH", () => {
   const paths = tenantEnvironment({ home: "/private/home", name: "vega_u10001", tmp: "/private/tmp" }).PATH.split(":");
   assert(paths.includes("/private/home/.local/bin"));

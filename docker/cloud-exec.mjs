@@ -1,11 +1,11 @@
 import { connect } from "node:net";
 import { createReadStream, createWriteStream } from "node:fs";
-import { frames, send } from "../shared/cloud-wire.mjs";
+import { frames, send, DEFAULT_CLOUD_SOCKET } from "../shared/cloud-wire.mjs";
 
 // No credentials or launch parameters in argv; this proxy remains the service UID, never the tenant UID.
 const request = JSON.parse(process.env.VEGA_CLOUD_REQUEST || "null");
 if (!request) throw Error("Cloud launch request missing");
-const socket = connect(process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock");
+const socket = connect(process.env.VEGA_CLOUD_SOCKET || DEFAULT_CLOUD_SOCKET);
 let finished = false, started = false;
 const streams = new Map([[1, process.stdout], [2, process.stderr]]);
 const inputs = [];

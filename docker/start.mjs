@@ -152,8 +152,8 @@ export async function supervise() {
     if (!ready)
       throw Error("Nitro did not become ready within the startup budget");
     if (env.VEGA_CLOUD_ISOLATION === "1") {
-      if (!await connected(env)) throw Error("Cloud identity executor is not ready");
-      console.info("[Vega] Per-user cloud execution ready; private browsers start on demand.");
+      if (await connected(env)) console.info("[Vega] Per-user cloud execution ready; private browsers start on demand.");
+      else console.error("[Vega] Cloud execution unavailable. Web service remains online; no shared browser or executor fallback.");
       const result = await Promise.race([stopped, ...children.map((child) => child.done)]);
       return stop.signal.aborted ? 0 : result || 1;
     }
