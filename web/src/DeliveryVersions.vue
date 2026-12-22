@@ -4,6 +4,35 @@ import { diffDeliveryText } from "./delivery-diff.js";
 import { shortTime } from "./task-status.js";
 import { formatBytes } from "./workspace-files.js";
 import Icon from "./Icon.vue";
+import MessageText from "./MessageText.vue";
+
+const VIEW_PREF_KEY = "vega:delivery-version-view";
+const MAX_VIEW_PREFS = 200;
+
+function readViewPrefs() {
+  try {
+    const raw = globalThis.localStorage?.getItem(VIEW_PREF_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeViewPrefs(map) {
+  try {
+    const keys = Object.keys(map);
+    if (!keys.length) {
+      globalThis.localStorage?.removeItem(VIEW_PREF_KEY);
+      return;
+    }
+    const trimmed = keys.length > MAX_VIEW_PREFS
+      ? Object.fromEntries(keys.slice(-MAX_VIEW_PREFS).map(k => [k, map[k]]))
+      : map;
+    globalThis.localStorage?.setItem(VIEW_PREF_KEY, JSON.stringify(trimmed));
+  } catch {}
+}
 
 const props = defineProps({
   taskId: String, employeeId: String, groupId: String, api: Function, versions: Array, targetVersion: String, targetTick: Number,
@@ -18,8 +47,25 @@ const rows = computed(() => (props.versions || []).map((version, i, versions) =>
 })).reverse());
 const panelId = useId(), section = ref(null);
 const selection = shallowRef(null), result = shallowRef(null), error = ref("");
+const bodyModes = ref(readViewPrefs());
 const pageSize = 120, visibleLines = ref(pageSize);
 let request;
+
+function bodyModeKey(id) {
+  return JSON.stringify([props.groupId || "", props.employeeId || "", props.taskId || "", id]);
+}
+function bodyMode(id) {
+  const key = bodyModeKey(id);
+  return Object.prototype.hasOwnProperty.call(bodyModes.value, key) && bodyModes.value[key] === "raw" ? "raw" : "preview";
+}
+function setBodyMode(id, mode) {
+  const key = bodyModeKey(id);
+  const next = { ...bodyModes.value };
+  delete next[key];
+  if (mode === "raw") next[key] = "raw";
+  bodyModes.value = next;
+  writeViewPrefs(next);
+}
 
 function close() {
   request?.abort();
@@ -102,12 +148,19 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <button type="button" class="sm ghost" :disabled="!row.previous" :aria-expanded="expanded(row.version.id, 'diff')" :aria-controls="expanded(row.version.id, 'diff') ? panelId : undefined" @click="toggle(row, 'diff')">
             {{ !row.previous ? (row.version.number === 1 ? '首版无上一版' : '上一版不可用') : expanded(row.version.id, 'diff') ? '收起对比' : '与上一版对比' }}
           </button>
+          <div v-if="expanded(row.version.id, 'body') && result?.text" class="segmented body-view-toggle" role="group" aria-label="正文视图">
+            <button type="button" :aria-pressed="bodyMode(row.version.id) === 'preview'" @click="setBodyMode(row.version.id, 'preview')">预览</button>
+            <button type="button" :aria-pressed="bodyMode(row.version.id) === 'raw'" @click="setBodyMode(row.version.id, 'raw')">原文</button>
+          </div>
         </div>
         <div v-if="selection?.id === row.version.id" :id="panelId" class="version-panel">
           <p v-if="error" class="notice error" role="alert">{{ error }} <button class="link" type="button" @click="load(row, selection.mode)">重试</button></p>
           <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
           <template v-else-if="selection.mode === 'body'">
-            <pre v-if="result.text" class="draft-body">{{ result.text }}</pre>
+            <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
+              <MessageText :text="result.text" report />
+            </div>
+            <pre v-else-if="result.text" class="draft-body draft-raw">{{ result.text }}</pre>
             <p v-else class="notice">本版正文为空。</p>
             <div v-if="result.files?.length" class="draft-files">
               <h4>版本附件</h4>
@@ -163,12 +216,18 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
 .version-meta time + span::before { content: '·'; margin-right: 8px; }
 .version-actions { margin-top: 6px; gap: 4px; }
 .version-actions button[aria-expanded='true'] { color: var(--accent-text); border-color: var(--accent); background: var(--accent-softer); }
+.body-view-toggle { margin-left: auto; }
+.body-view-toggle > button { min-height: 22px; padding: 0 8px; }
 .version-panel { margin-top: 8px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
 .notice, .diff-summary { padding: 8px 10px; color: var(--text-2); font-size: 12px; }
 .notice.error, .remove-count { color: var(--danger); }
 .add-count { color: var(--ok); }
 .draft-body, .diff-body { max-height: min(55vh, 36rem); overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
-.draft-body { margin: 0; padding: 10px 12px; font: 13px/1.65 var(--font); white-space: pre-wrap; overflow-wrap: anywhere; }
+.draft-body { margin: 0; }
+.draft-raw { padding: 10px 12px; font: 12.5px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.draft-preview { padding: 12px 14px; overflow-wrap: anywhere; }
+.draft-preview :deep(.markdown) { font-size: 13px; line-height: 1.65; }
+.draft-preview :deep(.code-block pre) { font-size: 12px; }
 .draft-files { display: grid; gap: 5px; padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12px; }
 .draft-files h4 { font-size: inherit; }
 .file-caution { color: var(--warn); }
@@ -190,6 +249,8 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
 @media (max-width: 540px) {
   .entry-header { align-items: flex-start; gap: 2px 8px; }
   .version-actions button { min-height: 32px; }
+  .body-view-toggle { margin-left: 0; }
+  .version-actions .body-view-toggle > button { min-height: 28px; }
   .diff-line { gap: 3px; padding-inline: 4px; }
 }
 </style>

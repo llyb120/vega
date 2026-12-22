@@ -24,7 +24,22 @@ const fixture = String.raw`
   const bodies = {
     first: "核验结果：共一项通过。\n" + context,
     second: "核验结果：共两项通过。\n" + context,
-    third: "三项样本均已核验。"
+    third: [
+      "## 改动汇总",
+      "",
+      "详见 \x60src/app.ts\x60 与 [规范](https://example.com/spec) 和 [危险](javascript:alert(1))。",
+      "",
+      "- **第一项**：已验证",
+      "- <script>window.__xss = 1</script><img src=x onerror=\"window.__xss=2\">",
+      "",
+      "| 文件 | 说明 |",
+      "| --- | --- |",
+      "| \x60a.ts\x60 | 新增表格渲染 |",
+      "",
+      "\x60\x60\x60js",
+      "const ok = true;",
+      "\x60\x60\x60"
+    ].join("\n")
   };
   const task = {
     id: "t1", text: "核验样本", status: "done", createdAt: 1000,
@@ -89,13 +104,24 @@ const fixture = String.raw`
 
     button(final, "查看正文").click();
     await settle();
-    check(final.querySelector("pre")?.textContent === bodies.third, "Wrong final body");
+    check(final.querySelector(".draft-preview h2")?.textContent === "改动汇总", "Preview did not render heading");
+    check(final.querySelector(".draft-preview table tbody td code")?.textContent === "a.ts", "Preview did not render table");
+    check(final.querySelector(".draft-preview .code-block pre code")?.textContent === "const ok = true;", "Preview did not render code block");
+    check(final.querySelector(".draft-preview a[href='https://example.com/spec']")?.getAttribute("rel") === "noopener noreferrer", "Preview link missing safe attributes");
+    check(!final.querySelector(".draft-preview a[href^='javascript:']") && !final.querySelector(".draft-preview script, .draft-preview img") && !window.__xss, "Preview allowed unsafe HTML or javascript link");
+    check(button(final, "预览").getAttribute("aria-pressed") === "true" && button(final, "原文").getAttribute("aria-pressed") === "false", "Default mode should be preview");
+    check([...final.querySelectorAll(".body-view-toggle, .body-view-toggle button")].every(fits), "View toggle overflows on mobile");
+    button(final, "原文").click();
+    await settle();
+    check(final.querySelector("pre.draft-raw")?.textContent === bodies.third, "Wrong raw final body");
+    check(button(final, "原文").getAttribute("aria-pressed") === "true", "Raw toggle not marked pressed");
     check(final.querySelector("a[download]")?.getAttribute("href") === "/api/employees/e1/tasks/t1/delivery-versions/third/files/0", "Wrong employee download route");
     requested(["third"]);
     button(revision, "与上一版对比").click();
     await settle();
     requested(["third", "second", "first"]);
-    check(!final.querySelector("pre"), "Another version remains expanded");
+    check(!final.querySelector(".draft-body"), "Another version remains expanded");
+    check(!revision.querySelector(".body-view-toggle"), "View toggle should not appear in diff mode");
     check(revision.textContent.includes("V1 → V2") && revision.textContent.includes("新增 1 行") &&
       revision.textContent.includes("删去 1 行"), "Wrong comparison range or counts");
     const removed = revision.querySelector(".diff-line.remove"), added = revision.querySelector(".diff-line.add");
@@ -108,6 +134,12 @@ const fixture = String.raw`
     button(revision, "收起对比").click();
     await settle();
     check(!host.querySelector(".diff-body"), "Diff did not collapse");
+    button(final, "查看正文").click();
+    await settle();
+    check(final.querySelector("pre.draft-raw")?.textContent === bodies.third, "Per-version raw mode was not remembered");
+    button(final, "预览").click();
+    await settle();
+    check(final.querySelector(".draft-preview h2")?.textContent === "改动汇总", "Switching back to preview failed");
 
     tab("详情").click();
     await settle();
@@ -115,9 +147,10 @@ const fixture = String.raw`
     target.value = { taskId: task.id, view: "artifacts", versionId: "second" };
     await settle();
     check(tab("产物").getAttribute("aria-selected") === "true", "Target did not open artifacts");
-    const selected = rows().filter(row => row.querySelector("pre"));
+    const selected = rows().filter(row => row.querySelector(".draft-body"));
     check(selected.length === 1 && selected[0].textContent.includes("V2") &&
-      selected[0].querySelector("pre").textContent === bodies.second, "Target did not locate the specified revision");
+      selected[0].querySelector(".draft-preview") &&
+      selected[0].querySelector(".draft-body").textContent.includes("核验结果：共两项通过。"), "Target did not locate the specified revision");
     requested(["second"]);
     app.unmount();
   }
@@ -169,7 +202,7 @@ const fixture = String.raw`
     button(unverified, "查看正文").click();
     await settle();
     check(calls.filter(id => id === denied).length === 2 && unverified.querySelector("[role=alert]")?.textContent.includes("已撤销访问") &&
-      !host.querySelector("pre, a[download]"), "Reopening after revocation retained protected content");
+      !host.querySelector(".draft-body, pre, a[download]"), "Reopening after revocation retained protected content");
     denied = null;
     button(unverified, "与上一版对比").click();
     await settle();
@@ -192,7 +225,7 @@ const fixture = String.raw`
     await settle();
     release();
     await settle();
-    check(proposal.querySelector("pre")?.textContent === snapshot[1].text &&
+    check(proposal.querySelector(".draft-body")?.textContent === snapshot[1].text &&
       proposal.querySelector("a[download]")?.getAttribute("href") === "/api" + base + "proposal/files/0" &&
       !unverified.querySelector(".version-panel"), "Late response replaced the selected version");
     app.unmount();
