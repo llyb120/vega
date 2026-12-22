@@ -1,16 +1,15 @@
 // Run inside the built image: node /app/docker/isolation-check.mjs (no production volumes).
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, chmod, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, mkdir, chmod, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { connect } from "node:net";
 import { spawnSync } from "node:child_process";
-import { CloudSupervisor, serviceEnvironment } from "./cloud-supervisor.mjs";
+import { CloudSupervisor, serviceEnvironment, verifyRuntimeGuard } from "./cloud-supervisor.mjs";
 import { cloudRequest, frames, send } from "../shared/cloud-wire.mjs";
 
 assert.equal(process.platform, "linux", "This check requires Linux kernel permissions");
 assert.equal(process.getuid(), 0, "Run this check through the image's trusted root entrypoint");
-const root = await mkdtemp(join(tmpdir(), "vega-isolation-check-"));
+const root = await mkdtemp("/workspace/vega-isolation-check-");
 await chmod(root, 0o711);
 const data = join(root, "data"), workspace = join(root, "workspace"), socketPath = join(root, "run", "cloud.sock");
 await mkdir(data); await mkdir(workspace);
@@ -37,6 +36,8 @@ function run(owner, command, args = [], cwd, env = {}, input) {
     });
   });
 }
+// Only ever create synthetic files. Never inspect the contents of a real mount.
+const projected = await mkdtemp("/run/vega-isolation-check-");
 try {
   await supervisor.start();
   const service = spawnSync("/usr/bin/setpriv", ["--reuid=1000", "--regid=1000", "--clear-groups", "--no-new-privs", "--", process.execPath, "-e",
@@ -64,6 +65,57 @@ try {
   assert.notEqual(cwdEscape.code, 0, "chdir must happen after dropping identity");
   await writeFile(join(data, "service-secret"), "service-only", { mode: 0o600 });
   await assert.rejects(rpc("check_a", "readFile", [join(data, "service-secret")]), { code: "EACCES" });
+  const exposed = join(data, "public-mode");
+  await writeFile(exposed, "fixture");
+  await chmod(exposed, 0o644);
+  await assert.rejects(rpc("check_a", "readFile", [exposed]), { code: "EACCES" });
+
+  // Simulate a projected volume (including symlinks and a rotating 0644 token).
+  await chmod(projected, 0o755);
+  await assert.rejects(verifyRuntimeGuard(projected, projected), /Unsafe/);
+  await assert.rejects(verifyRuntimeGuard("/run", projected), /Unsafe/);
+  const token = join(projected, "token"), alias = "/var" + token;
+  await symlink("..data/token", token);
+  const indirect = join(a.cwd, "indirect");
+  await symlink(alias, indirect);
+  for (const version of ["v1", "v2"]) {
+    const target = join(projected, version);
+    await mkdir(target);
+    await chmod(target, 0o755);
+    await writeFile(join(target, "token"), "fixture");
+    await chmod(join(target, "token"), 0o644);
+    await rm(join(projected, "..data"), { force: true });
+    await symlink(version, join(projected, "..data"));
+    await assert.rejects(rpc("check_a", "readFile", [token]), { code: "EACCES" });
+    await assert.rejects(rpc("check_a", "readRange", [indirect, 0, 1]), { code: "EACCES" });
+    const denied = await run("check_a", "/bin/sh", ["-c", 'cat "$1"', "sh", alias], a.cwd);
+    assert.notEqual(denied.code, 0);
+    assert.match(denied.err, /Permission denied/);
+    assert.equal(denied.out, "");
+  }
+  await assert.rejects(rpc("check_a", "readdir", ["/run/secrets"]), { code: "EACCES" });
+  await assert.rejects(rpc("check_a", "access", ["/var/run/secrets"]), { code: "EACCES" });
+  const python = await run("check_a", "python3", ["-c", "import sys; open(sys.argv[1])", indirect], a.cwd);
+  assert.notEqual(python.code, 0);
+  assert.match(python.err, /PermissionError/);
+  if (supervisor.landlock) {
+    // This file is readable by DAC alone. Both launch paths must enforce Landlock.
+    const outside = join(root, "outside");
+    await writeFile(outside, "fixture");
+    await chmod(outside, 0o644);
+    await assert.rejects(rpc("check_a", "readFile", [outside]), { code: "EACCES" });
+    const blocked = await run("check_a", "/bin/cat", [outside], a.cwd, { HOME: root, TMPDIR: root });
+    assert.notEqual(blocked.code, 0);
+    assert.match(blocked.err, /Permission denied/);
+    assert.equal(blocked.out, "");
+  }
+  const development = await run("check_a", "/bin/sh", ["-ec", [
+    'git init -q', 'echo ok > "$TMPDIR/check"', 'mv "$TMPDIR/check" "$HOME/check"',
+    `python3 -c 'import socket; socket.getaddrinfo("localhost", 80)'`,
+    'cat "$HOME/check"',
+  ].join("\n")], a.cwd);
+  assert.equal(development.code, 0, development.err);
+  assert.equal(development.out.trim(), "ok");
   const identity = await run("check_a", process.execPath, ["-e", "console.log(JSON.stringify({uid:process.getuid(),gid:process.getgid(),groups:process.getgroups(),secret:process.env.VEGA_TOKEN,status:require('fs').readFileSync('/proc/self/status','utf8')}))"], a.cwd);
   assert.equal(identity.code, 0, identity.err);
   const info = JSON.parse(identity.out);
@@ -72,7 +124,11 @@ try {
   assert.match(info.status, /NoNewPrivs:\s+1/); assert.match(info.status, /CapEff:\s+0+\n/);
   const broker = await run("check_a", process.execPath, ["-e", "require('net').connect(process.argv[1]).on('error',e=>console.log(e.code)).on('connect',()=>process.exit(7))", socketPath], a.cwd);
   assert.equal(broker.code, 0); assert.match(broker.out, /EACCES/);
-  const pipes = await run("check_a", process.execPath, ["-e", "const fs=require('fs');fs.createReadStream(null,{fd:3}).on('data',b=>fs.writeSync(4,b))"], a.cwd, {}, "browser-pipe");
+  const pipes = await run("check_a", process.execPath, ["-e", [
+    "const fs = require('node:fs')",
+    "require('node:assert/strict').throws(() => fs.readFileSync(process.argv[1]), { code: 'EACCES' })",
+    "fs.createReadStream(null, {fd:3}).on('data', b => fs.writeSync(4,b))",
+  ].join("\n"), "--", token, "--remote-debugging-pipe"], a.cwd, {}, "browser-pipe");
   assert.equal(pipes.code, 0, pipes.err); assert.equal(pipes.pipe, "browser-pipe");
   await supervisor.close();
   supervisor = new CloudSupervisor(data, workspace, socketPath);
@@ -84,8 +140,9 @@ try {
   await rm(join(data, ".vega-identities", "users.sqlite"));
   supervisor = new CloudSupervisor(data, workspace, socketPath);
   await assert.rejects(supervisor.start(), /identity mapping does not match/, "lost mappings must not reuse an old UID for a new owner");
-  console.log("PASS: user identities, filesystem/shell/symlink/cwd isolation, protected launcher, clean environment, browser pipes, restart persistence and lost-map rejection");
+  console.log("PASS: runtime credentials, development tools, user identities, filesystem/shell/symlink/cwd isolation, protected launcher, clean environment, browser pipes, restart persistence and lost-map rejection");
 } finally {
   await supervisor.close();
+  await rm(projected, { recursive: true, force: true });
   await rm(root, { recursive: true, force: true });
 }
