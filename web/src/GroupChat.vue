@@ -1,4 +1,5 @@
 <script setup vapor>
+import { openGroupChoices } from "../../shared/group-choice";
 import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowReactive, shallowRef, watch } from "vue";
 import { liveRead, retryRead } from "./live-read.js";
 import PageHeader from "./PageHeader.vue";
@@ -141,6 +142,7 @@ const focusedBotId = ref("");
 const viewMode = ref("main");
 const history = shallowRef(null);
 const messages = shallowRef([]);
+const pendingChoices = computed(() => new Set(openGroupChoices(messages.value, props.user?.id).map(m => m.seq)));
 const historyLoading = ref(false);
 
 const focusedBot = computed(() => (group.value?.employees || []).find((e) => e.id === focusedBotId.value) || null);
@@ -1202,6 +1204,7 @@ function runQuickAction(action) {
   const draftMsg = {
     role: "user",
     text: command,
+    ...(action.quote ? { quote: action.quote } : {}),
     ...(props.user ? { author: { kind: "user", id: props.user.id, name: props.user.name || props.user.username || "我", avatar: props.user.avatar || "" } } : {}),
     afterSeq: lastSeq.value,
     _groupId: id,
@@ -2139,6 +2142,7 @@ onBeforeUnmount(() => {
                     <ChatMessage
                       v-else
                       :message="message"
+                      :pending-group-choice="pendingChoices.has(message.seq)"
                       :continued="continued"
                       :group-pos="groupPos"
                       :avatars="avatars"

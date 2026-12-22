@@ -233,6 +233,8 @@ export type Message = {
   replyToSeq?: number;
   /** Set exclusively by the group host. Text in model replies and task receipts has no dispatch authority. */
   groupEvent?: "reply" | "receipt" | "delegation";
+  groupChoice?: import("./group-choice").GroupChoice;
+  groupSelection?: { seq:number; key:string }; // Resolved by the group host, never accepted from a client.
   delegation?: { targetId: string; requestSeq: number };
   group?: { dispatch?: import("./group-dispatch").GroupDispatch; groupId: string; name: string; seq: number; from: { kind: "user" | "employee"; id: string; name: string }; byOwner: boolean; topicTaskId?: string; bulletinHash?: string; sourceSeqs?: number[]; sourceGeneration?: string };
   /** A group notice from the system (member joined/left, relay limit reached). */

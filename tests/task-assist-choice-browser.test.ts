@@ -60,6 +60,21 @@ test("task details and work panel post readable choices with stable keys on narr
           await mount(ChatMessage,{...props,groupId:"g"});
           await tap("保持原基线");
           check(decisionCalls[1][0]==="/groups/g/tasks/e/task-7" && decisionCalls[1][2].text==="保持原基线","wrong group decision");
+          const picks=[];
+          const beforeTask={groupId:"g",viewerId:"user",quotable:true,pendingGroupChoice:true,name:"成员",
+            message:{role:"assistant",author:{kind:"employee",id:"e",name:"成员"},seq:23,groupEvent:"reply",historicalRead:true,
+              text:"请选择范围？A、汇总；B、明细",groupChoice:{bodyEnd:6,requesterId:"user",options:[{key:"A",label:"汇总"},{key:"B",label:"明细"}]}},
+            onQuickAction:v=>picks.push(v)};
+          await mount(ChatMessage,beforeTask);
+          check(document.querySelectorAll(".chat-decision").length===2,"group scope choices need no task");
+          check(document.body.innerText.includes("本轮未重新实测"),"inspection lacks historical label");
+          await tap("A. 汇总");
+          check(picks.length===1 && picks[0].command==="A" && picks[0].quote.seq===23,"selection missing source");
+          check(getButton("B. 明细").disabled,"a second selection is possible");
+          for (const change of [{viewerId:"other"},{quotable:false},{pendingGroupChoice:false}]) {
+            await mount(ChatMessage,{...beforeTask,...change});
+            check(!document.querySelector(".chat-decision"),"group choice stale or wrong viewer");
+          }
           await mount(TaskDetail,{task:decision,act:()=>true});
           check(!document.querySelector(".draft-report details")?.open && document.querySelectorAll(".assist-option").length===2,
             "draft pushes choice out of view");

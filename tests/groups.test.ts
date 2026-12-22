@@ -8,6 +8,7 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
+import { groupOptions } from "../server/core/group-choice";
 import { GROUP_HOPS_MAX } from "../server/core/groups";
 import { narrate, NARRATOR, NARRATOR_SYSTEM } from "../server/core/narrator";
 import { GROUP_INTENT_SYSTEM, hasActionableBody, requestText } from "../server/core/group-dispatch";
@@ -1935,4 +1936,118 @@ test("group dispatch: constrained manage reply without task action offers one-cl
     await waitReply(engine, group.id, "已新开独立任务");
     assert.equal((await store.employeeGroupTasks(group.id, b)).length, 1);
   } finally { await close(); }
+});
+
+test("group scope choice after a refused stopped resume uses the original order, not a new permission",async()=>{
+  const {engine,store,make,close}=await fixture();
+  try {
+    const bot=await make("青禾",u1.id),emp=await engine.employee.for(bot);
+    const room=await engine.groups.create(u1,{name:"选项",users:[u2.id],employees:[bot]});
+    const question="我查过之前的记录。\n\n请确认要修哪个：A、月报内的字段；B、列表中的筛选。";
+    script(engine,{[bot]:[createWork("调整列表"),"已接收"]});
+    await engine.groups.send(u1,room.id,{text:"@青禾 调整列表"});
+    await waitReply(engine,room.id,"已接收");
+    const first=(await emp.state()).tasks[0]!;
+    await emp.updateTask(first.id,t=>{t.status="stopped";t.finishedAt=Date.now();});
+    const inspect={calls:[{id:"lookup",name:"employee_task_inspect",arguments:{taskId:first.id,section:"overview"}}]};
+    const work={targets:[bot],intent:"work",reason:"用户提出了具体修复要求"};
+    script(engine,{narrator:[work],[bot]:[resumeWork(first.id),inspect,question,"在。",createWork("只修复月报字段"),"按所选方向继续"]});
+    const source=await engine.groups.send(u1,room.id,{text:"修复我刚才说的显示问题，保留筛选器"});
+    await waitReply(engine,room.id,question);
+    const q=(await groupMessages(engine,room.id)).find(m=>m.text===question)!;
+    assert.equal(q.groupChoice?.requestSeq,source.seq);
+    assert.equal(q.historicalRead,true);
+    assert.equal(q.groupChoice?.mode,"work");
+    assert.deepEqual(q.groupChoice?.options.map(o=>o.key),["A","B"]);
+    assert.equal(q.topicTaskId,undefined);
+    const quote=await store.quote((await engine.groups.get(room.id))!.session,q.seq!);
+    await assert.rejects(engine.groups.send(u2,room.id,{text:"A",quote}),{statusCode:409});
+    await engine.groups.send(u1,room.id,{text:"@青禾"});
+    await waitReply(engine,room.id,"在。");
+    const selection={text:"A",clientMessageId:"scope-choice-user-0001"};
+    const sent=await Promise.all([engine.groups.send(u1,room.id,selection),engine.groups.send(u1,room.id,selection)]);
+    assert.equal(sent[0].seq,sent[1].seq);
+    await waitReply(engine,room.id,"按所选方向继续");
+    await assert.rejects(engine.groups.send(u1,room.id,{text:"B",quote}),{statusCode:409});
+    const tasks=(await emp.state()).tasks;
+    assert.equal(tasks.length,2);
+    const next=tasks.find(t=>t.id!==first.id)!;
+    assert.equal(next.text,"只修复月报字段");
+    assert.equal(next.parentId,undefined);
+    assert.equal(next.group?.dispatch?.requestSeq,source.seq);
+    assert.equal((await emp.findTask(first.id))?.status,"stopped");
+    assert.equal(narrated.length,1,"answering a host-bound question does not need another classification");
+    const log=await store.messages((await engine.groups.get(room.id))!.memberSessions[bot]);
+    assert(log.some(m=>m.callId==="resume" && m.error && /不可原地/.test(m.text!)));
+    assert(log.some(m=>m.callId==="lookup" && m.historicalRead && /历史任务记录/.test(m.text!)));
+    const turn=log.findLast(m=>m.role==="user")!;
+    assert.equal(turn.group?.dispatch?.mode,"work");
+    assert.match(turn.text!,/保留筛选器/);
+    assert.match(turn.text!,/本次选择】A · 月报内的字段/);
+  }finally{await close();}
+});
+
+test("group inline answers remain read-only on a discussion, work on a real order, and expire on a new topic",async()=>{
+  const {engine,store,make,close}=await fixture();
+  try {
+    const bot=await make("青禾",u1.id),emp=await engine.employee.for(bot);
+    const room=await engine.groups.create(u1,{name:"范围",employees:[bot]});
+    const q1="请选择要了解哪项？\nA、统计范围\nB、统计方法";
+    const q2="请选择要核对的表？\nA、年报\nB、周报";
+    const q3="请选择哪项？\n1. 内容\n2. 样式";
+    script(engine,{intent:[{intent:"notice",reason:"仅讨论"},{intent:"work",reason:"明确核对"},{intent:"work",reason:"另一项工作"}],
+      [bot]:[q1,createWork("不得派单"),"仅作解释",q2,createWork("核对周报"),"已选周报",q3]});
+    const ask=async(text:string,question:string)=>{
+      await engine.groups.send(u1,room.id,{text});
+      await waitReply(engine,room.id,question);
+      const row=(await groupMessages(engine,room.id)).find(m=>m.text===question)!;
+      assert(row.groupChoice);
+      return await store.quote((await engine.groups.get(room.id))!.session,row.seq!);
+    };
+    const first=await ask("@青禾 只讨论，解释范围",q1);
+    await engine.groups.send(u1,room.id,{text:"A",quote:first});
+    await waitReply(engine,room.id,"仅作解释");
+    assert.equal((await emp.state()).tasks.length,0);
+    const second=await ask("@青禾 核对报表",q2);
+    await engine.groups.send(u1,room.id,{text:"B",quote:second});
+    await waitReply(engine,room.id,"已选周报");
+    assert.equal((await emp.state()).tasks[0].text,"核对周报");
+    const third=await ask("@青禾 检查报表",q3);
+    await engine.groups.send(u1,room.id,{text:"/new"});
+    await assert.rejects(engine.groups.send(u1,room.id,{text:"1",quote:third}),{statusCode:409});
+    assert.equal((await emp.state()).tasks.length,1);
+  }finally{await close();}
+});
+
+test("known deleted and stopped resume attempts do not consume a fresh work order", async()=>{
+  const {engine,make,close}=await fixture();
+  try {
+    const bot=await make("青禾",u1.id),emp=await engine.employee.for(bot);
+    const room=await engine.groups.create(u1,{name:"已结束",employees:[bot]});
+    script(engine,{[bot]:[createWork("原需求"),"已开始"]});
+    await engine.groups.send(u1,room.id,{text:"@青禾 原需求"});
+    await waitReply(engine,room.id,"已开始");
+    for(const deleted of [false,true]) {
+      const prior=(await emp.state()).tasks.find(t=>t.status!=="stopped")!;
+      await emp.updateTask(prior.id,t=>{t.status="stopped"});
+      if(deleted) await emp.control({action:"remove",id:prior.id});
+      const title=deleted?"乙任务":"甲任务";
+      script(engine,{[bot]:[resumeWork(prior.id),createWork(title),title+"已接收"]});
+      await engine.groups.send(u1,room.id,{text:"@青禾 处理"+title});
+      await waitReply(engine,room.id,title+"已接收");
+      assert((await emp.state()).tasks.some(t=>t.text===title && !t.parentId));
+    }
+  }finally{await close();}
+});
+
+
+test("only an explicit closing scope question can become a group choice",()=>{
+  const inline="过往分析：A、其他内容。\n\n请确认要修哪个：A、报表中的错误；B、列表另有问题。";
+  const options=groupOptions(inline)!;
+  assert.equal(inline.slice(0,options.bodyEnd),"过往分析：A、其他内容。\n\n请确认要修哪个：");
+  assert.deepEqual(options.options.map(o=>o.label),["报表中的错误","列表另有问题。"]);
+  for(const bad of ["比较如下：A、快；B、慢","请确认是否授权：A、同意；B、不同意",
+    "请确认哪个：A、正常；C、错误","请确认范围：A、测试；B、推送并部署","请确认：A、一个",
+    "> 请确认范围：A、详情；B、总览","请选择范围？\nA、报表\nB、列表\n我会默认第一项。"])
+    assert.equal(groupOptions(bad),undefined);
 });
