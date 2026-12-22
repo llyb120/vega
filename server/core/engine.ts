@@ -34,12 +34,12 @@ import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
 import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
-import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
+import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isCheckCommand, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
 import { openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
-import { isMutatingGitCommand, isReadOnlyShellProbe } from "./shell-policy";
+import { isMutatingGitCommand, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { SERVER_BOOT_ID, bashYieldSecs, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
 import { EventEmitter } from "node:events";
@@ -6237,7 +6237,17 @@ export class Engine {
       done.push(
         (async () => {
           try {
-            const deps = dependencies(c.arguments?._after, i);
+            const deps = new Set(dependencies(c.arguments?._after, i));
+            // A check in the same batch must see all preceding edits on its endpoint.
+            // Use the existing failure/stop semantics without rewriting model arguments.
+            if (i && c.name === "bash" && isBatchCheck(c.arguments?.command)) {
+              const endpoint = callExecutionScope(c, conflictOpts);
+              for (let j = 0; j < i; j++) {
+                const prior = calls[j];
+                if ((prior.name === "write" || prior.name === "edit") && callExecutionScope(prior, conflictOpts) === endpoint)
+                  deps.add(j);
+              }
+            }
             for (const d of deps) {
               assert(
                 !CHROME_TOOLS.has(calls[d].name) && !UI_POLISH_TOOLS.has(calls[d].name) && !APPUSE_TOOLS.has(calls[d].name) && !["mcp", "consult", "delegate", "send_message", "code_agent", "browser_agent", "ui_polish_agent"].includes(calls[d].name),
@@ -6468,6 +6478,20 @@ async function fileIdentityKey(
   const promise = compute();
   opts.fileKeyCache?.set(cacheKey, promise);
   return promise;
+}
+
+// This broader match only affects ordering. It never grants audit credit to a command.
+function isBatchCheck(command: unknown): boolean {
+  if (typeof command !== "string") return false;
+  const matches = (cmd: string) => isCheckCommand(cmd) ||
+    /\b(?:node|tsx)(?:\.exe)?\b[^;&|\n]*\s--(?:test|check)\b/i.test(cmd) ||
+    /\b(?:npm|pnpm|yarn|bun|deno|dotnet)\s+(?:run\s+)?(?:test|build|check|lint|typecheck)\b/i.test(cmd) ||
+    /\bgit show --check\b/.test(cmd);
+  if (!matches(command)) return false;
+  // Avoid treating a quoted search string or log line as an executed check.
+  const parts = parseShellSegmentsForWriteCheck(command);
+  return !parts || parts.some(([exe, ...args]) =>
+    !/^(?:echo|printf|rg|grep|cat|git-grep)$/i.test(exe) && matches([exe, ...args].join(" ")));
 }
 
 function callExecutionScope(call: Call, opts: { localAgent?: boolean; clientId?: string } = {}): string {
