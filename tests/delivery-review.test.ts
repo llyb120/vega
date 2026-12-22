@@ -1473,3 +1473,43 @@ test("inconclusive extras need current receipts and independent acceptance of di
     assert(!(await judge(["U1"]).check({ ...task, workKind: "coding" }, [row], result)).passed);
   } finally { await store.close(); }
 });
+
+test("a corrected draft reuses only confirmed whole claims, trims their source and still needs a fresh global verdict", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const fact = "当前月费为 30 元。";
+  const long = "背景".repeat(800) + fact + "附表".repeat(900);
+  const rows: Message[] = [
+    { role: "tool", seq: 1, name: "read", text: long },
+    { role: "tool", seq: 2, name: "read", text: "价目表中仅有月费" },
+  ];
+  for (const change of ["none", "source", "revision", "extra"]) {
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      const cite = input.receipts.find((p: any) => p.ref === "main#1").cite;
+      return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#2"], missing: ["缺少年费依据"],
+        repairs: [{ index: 1, quote: "年费为 300 元。" }],
+        verifiedClaims: [{ text: "当前月费", refs: [cite] }, { text: fact, refs: ["main#2"] },
+          { text: fact, refs: ["R99"] }, { text: fact, refs: [cite] }] });
+    });
+    const first = { ...delivery, body: fact + "\n年费为 300 元。", evidence: "main#1 main#2" };
+    const refused = await review.check(task, rows, first);
+    assert(!refused.passed && !("verifiedClaims" in refused));
+    const nextRows: Message[] = change === "source" ? [{ ...rows[0], text: long + "已变更" }, rows[1]] :
+      change === "extra" ? [...rows, { role: "tool", seq: 3, name: "read", text: "新月费为 35 元" }] : rows;
+    const nextTask = change === "revision" ? { ...task, revision: 12 } : task;
+    const final = await review.check(nextTask, nextRows, { ...first, body: fact });
+    assert(!final.passed);
+    assert.equal(inputs.length, 2);
+    if (change !== "none") {
+      assert.equal(inputs[1].unchangedClaims, undefined);
+      continue;
+    }
+    assert.deepEqual(inputs[1].unchangedClaims, [{ text: fact, refs: ["main#1"] }]);
+    assert.deepEqual(inputs[1].priorGaps, ["缺少年费依据"]);
+    assert.equal(inputs[1].proposal.body, fact);
+    const proof = inputs[1].receipts.find((p: any) => p.ref === "main#1");
+    assert(proof.truncated && proof.result.includes(fact) && proof.result.length < long.length / 2);
+  }
+});
