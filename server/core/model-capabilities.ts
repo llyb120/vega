@@ -220,12 +220,12 @@ export function convertCatalog(
       else if (endpoints.includes("/chat/completions")) api = "openai-completions";
       else if (endpoints.includes("/responses")) api = "openai-responses";
       else if (endpoints.includes("/messages")) api = "anthropic-messages";
-    } else if (providerApi === "auto") {
+    } else if (providerApi === "auto" || providerApi === "manual") {
       api = resolveEffectiveProtocol("auto", id, name);
     } else api = npmAPI(providerInfo?.provider?.npm || npm);
     if (!api) continue;
     const model: Obj = {};
-    if (api !== "openai-completions" && (hasExplicitEndpoints || providerApi !== "auto")) model.api = api;
+    if (providerApi === "manual" || (api !== "openai-completions" && (hasExplicitEndpoints || providerApi !== "auto"))) model.api = api;
     if (name) model.name = name;
     const metadata = preset === "opendesign" ? entry.metadata || {} : {},
       context =

@@ -313,7 +313,7 @@ export const protocols = [
   "anthropic-messages",
   "codebuddy",
 ];
-export const providerProtocols = ["auto", ...protocols];
+export const providerProtocols = ["auto", "manual", ...protocols];
 
 // Optional execution roles available in both system and personal scene pickers.
 export const SCHEDULER_SCENES = SCHEDULER_SCENE_KEYS;
@@ -535,6 +535,11 @@ export function validateConfig(c: Config) {
   for (const [pid, p] of Object.entries(c.provider || {})) {
     if (p.api !== undefined) {
       assert(providerProtocols.includes(p.api), `Unsupported protocol ${p.api}`);
+    }
+    for (const m of Object.values(modelEntries(object(p.models)))) {
+      if (m.api !== undefined) {
+        assert(providerProtocols.includes(m.api), `Unsupported protocol ${m.api}`);
+      }
     }
     validateContextRules(p.contextRules);
     validateProviderPricing(p, pid);

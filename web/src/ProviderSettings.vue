@@ -34,9 +34,15 @@ let pollTimer,
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const protocols = [
   ["auto", "自适应"],
+  ["manual", "手动"],
   ["openai-completions", "OpenAI Chat"],
   ["openai-responses", "OpenAI Responses"],
   ["anthropic-messages", "Anthropic"],
+];
+const modelProtocols = [
+  ["openai-completions", "OpenAI Chat"],
+  ["openai-responses", "OpenAI Responses"],
+  ["anthropic-messages", "Anthropic (v1/messages)"],
 ];
 const localSources = {
   "local-codex": "codex",
@@ -219,7 +225,17 @@ function onProtocolChange() {
     const updated = {};
     for (const [k, v] of Object.entries(modelMap.value || {})) {
       const item = { ...v };
-      if (item.api === prev || item.api === "auto" || (next === "auto" && item.api === "openai-completions")) {
+      if (next === "manual") {
+        if (!item.api || item.api === "auto" || item.api === "manual") {
+          item.api = resolveEffectiveProtocol(prev, item.localModel || k, item.name);
+        }
+      } else if (
+        item.api === prev ||
+        item.api === "auto" ||
+        item.api === "manual" ||
+        (next === "auto" && item.api === resolveEffectiveProtocol("auto", item.localModel || k, item.name)) ||
+        (next !== "auto" && item.api === next)
+      ) {
         delete item.api;
       }
       updated[k] = item;
@@ -228,9 +244,29 @@ function onProtocolChange() {
     lastApiType.value = next;
   }
 }
+function protocolShortLabel(proto) {
+  if (proto === "anthropic-messages") return "v1/messages";
+  if (proto === "openai-responses") return "Responses";
+  return "OpenAI Chat";
+}
+function inheritedProtocolLabel(key, m) {
+  return protocolShortLabel(resolveEffectiveProtocol(apiType.value, m?.localModel || key, m?.name));
+}
+function modelApiValue(key, m) {
+  if (m?.api && ["openai-completions", "openai-responses", "anthropic-messages"].includes(m.api)) {
+    return m.api;
+  }
+  return apiType.value === "manual" ? "openai-completions" : "";
+}
+function setModelApi(key, value) {
+  const m = modelMap.value[key];
+  if (!m) return;
+  if (!value && apiType.value !== "manual") delete m.api;
+  else m.api = value || "openai-completions";
+}
 function modelProtocolBadge(key, m) {
   const effective = resolveEffectiveProtocol(m?.api || apiType.value, m?.localModel || key, m?.name);
-  if (apiType.value !== "auto" && (!m?.api || effective === apiType.value)) return "";
+  if (apiType.value !== "auto" && apiType.value !== "manual" && (!m?.api || effective === apiType.value)) return "";
   if (effective === "anthropic-messages") return "v1/messages";
   if (effective === "openai-responses") return "Responses";
   return "OpenAI";
@@ -251,12 +287,18 @@ function provider() {
   else delete row.contextRules;
   if (!source.value) {
     const prevApi = draft.value.api || "openai-completions";
-    if (apiType.value !== prevApi) {
+    if (apiType.value === "manual") {
+      for (const m of Object.values(row.models || {})) {
+        if (m && typeof m === "object" && (!m.api || m.api === "auto" || m.api === "manual")) {
+          m.api = "openai-completions";
+        }
+      }
+    } else if (apiType.value !== prevApi) {
       for (const m of Object.values(row.models || {})) {
         if (
           m &&
           typeof m === "object" &&
-          (m.api === prevApi || m.api === "auto" || (apiType.value === "auto" && m.api === "openai-completions"))
+          (m.api === prevApi || m.api === "auto" || m.api === "manual" || (apiType.value === "auto" && m.api === "openai-completions"))
         ) {
           delete m.api;
         }
@@ -374,6 +416,7 @@ function addModel() {
     ...modelMap.value,
     [key]: modelMap.value[key] || {
       name: key,
+      ...(apiType.value === "manual" ? { api: "openai-completions" } : {}),
       limit: { output: 32000 },
       modalities: { input: ["text"] },
     },
@@ -588,7 +631,8 @@ onBeforeUnmount(() => {
             <template v-if="!source">
               <label>接口格式<select v-model="apiType" @change="onProtocolChange"><option v-for="[value, label] in protocols" :key="value" :value="value">{{ label }}</option></select></label>
               <label>API 地址<input v-model="baseURL" required type="url" placeholder="https://api.example.com/v1" /></label>
-              <p v-if="apiType === 'auto'" class="hint span-2 auto-protocol-hint">自适应模式：Anthropic / Claude 模型默认使用 <code>v1/messages</code> 协议，其余模型使用 OpenAI Chat 协议。</p>
+              <p v-if="apiType === 'auto'" class="hint span-2 auto-protocol-hint">自适应模式：Anthropic / Claude 模型默认使用 <code>v1/messages</code> 协议，其余模型使用 OpenAI Chat 协议；展开模型仍可单独覆盖。</p>
+              <p v-else-if="apiType === 'manual'" class="hint span-2 auto-protocol-hint">手动模式：各模型独立设置接口格式，展开下方模型逐个调整（未指定时默认 OpenAI Chat）。</p>
               <label class="span-2">API Key<input v-model="apiKey" type="password" autocomplete="off" :placeholder="apiKey === '__stored_secret__' ? '已保存，留原值保留' : personal ? '输入 API Key（不支持环境变量模板）' : 'API Key 或 {env:NAME}'" /></label>
             </template>
           </div>
@@ -621,14 +665,15 @@ onBeforeUnmount(() => {
             <p v-if="!visibleModels.length" class="hint model-empty">{{ Object.keys(modelMap).length ? '没有匹配的模型' : '还没有模型，点“获取模型”或手动添加。' }}</p>
             <div v-for="[key, m] in visibleModels" :key="key" class="model-row" :class="{ open: editingModel === key }">
               <button type="button" class="model-name" :aria-expanded="editingModel === key" @click="editingModel = editingModel === key ? '' : key"><Icon name="right" :size="12" class="chev" /><span><strong>{{ m.name || key }}</strong><small>{{ key }}</small></span></button>
-              <span v-if="!source && modelProtocolBadge(key, m)" class="badge" :class="{ ok: modelProtocolBadge(key, m) === 'v1/messages' }">{{ modelProtocolBadge(key, m) }}</span>
+              <span v-if="!source && modelProtocolBadge(key, m)" class="badge" :class="{ ok: modelProtocolBadge(key, m) === 'v1/messages', 'proto-responses': modelProtocolBadge(key, m) === 'Responses' }">{{ modelProtocolBadge(key, m) }}</span>
               <span v-if="m.supportsImages || m.modalities?.input?.includes('image')" class="badge info">图片</span>
               <span v-if="m.supportsVideo || m.modalities?.input?.includes('video')" class="badge info">视频</span>
               <span v-if="m.reasoning" class="badge">思考</span>
               <span v-if="hasCustomCost(m)" class="badge">自定义价</span>
               <button type="button" class="icon sm" :aria-label="'移除 ' + key" title="移除" @click="{ const next = { ...modelMap }; delete next[key]; modelMap = next; }"><Icon name="close" :size="14" /></button>
-              <div v-if="editingModel === key" class="model-edit">
+              <div v-if="editingModel === key" class="model-edit" :class="{ 'with-protocol': !source }">
                 <label>显示名称<input v-model="m.name" /></label>
+                <label v-if="!source">接口格式<select :key="apiType + ':' + key" :value="modelApiValue(key, m)" :aria-label="'接口格式 ' + key" @change="setModelApi(key, $event.target.value)"><option v-if="apiType !== 'manual'" value="">跟随服务商（{{ inheritedProtocolLabel(key, m) }}）</option><option v-for="[value, label] in modelProtocols" :key="value" :value="value">{{ label }}</option></select></label>
                 <label>上下文长度<input :value="m.limit?.context || m.contextWindow || 200000" type="number" min="1024" @change="limitValue(key, 'context', $event.target.value)" /></label>
                 <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || 32000" type="number" min="32" @change="limitValue(key, 'output', $event.target.value)" /></label>
                 <div class="context-preview"><span class="hint">生效：{{ contextPreview(key, m) }}</span><button v-if="m.contextSource !== 'catalog' && (m.limit?.context || m.contextWindow)" type="button" class="sm ghost" :aria-label="'允许规则覆盖 ' + key" title="保留当前窗口为回退值，允许服务商规则覆盖；再次编辑窗口即恢复手动优先。" @click="m.contextSource = 'catalog'">允许规则覆盖</button></div>
@@ -717,7 +762,9 @@ onBeforeUnmount(() => {
 .chev { flex: none; color: var(--muted); transition: transform .15s ease; }
 .model-row.open .chev, .advanced[open] .chev { transform: rotate(90deg); }
 .model-edit { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; flex-basis: 100%; padding: 4px 6px 8px 28px; }
+.model-edit.with-protocol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .model-edit > label { display: grid; gap: 4px; font-size: 12px; }
+.badge.proto-responses { background: var(--accent-soft); color: var(--accent); }
 .model-flags { display: flex; gap: 16px; grid-column: 1 / -1; }
 .model-cost { grid-column: 1 / -1; display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
 .model-cost-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
@@ -746,7 +793,7 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 767px) {
   .context-rule { grid-template-columns: minmax(0, 1fr); }
-  .model-edit { grid-template-columns: minmax(0, 1fr); padding-left: 6px; }
+  .model-edit, .model-edit.with-protocol { grid-template-columns: minmax(0, 1fr); padding-left: 6px; }
   .form-footer { margin: 0 -12px -12px; padding: 10px 12px; }
 }
 </style>

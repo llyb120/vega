@@ -440,7 +440,7 @@ export class Catalog {
           p.api,
         );
         for (const model of Object.values(models) as Obj[])
-          if (!model.api && p.api && p.api !== "auto") model.api = p.api;
+          if (!model.api && p.api && p.api !== "auto" && p.api !== "manual") model.api = p.api;
         if (p.localAuth === "claude-code") {
           for (const alias of [
             "sonnet",

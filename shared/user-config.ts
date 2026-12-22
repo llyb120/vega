@@ -24,6 +24,7 @@ export const PERSONAL_BLOCKED_PRESETS = [
 
 export const PERSONAL_ALLOWED_PROTOCOLS = [
   "auto",
+  "manual",
   "openai-completions",
   "openai-responses",
   "anthropic-messages",
@@ -44,6 +45,7 @@ export function isAnthropicModel(modelId?: string | null, modelName?: string | n
  * Resolve the concrete wire protocol for a model.
  * When `rawApi` is `"auto"` (自适应): Anthropic/Claude models use `"anthropic-messages"` (`/v1/messages`),
  * and all other models use `"openai-completions"` (OpenAI Chat).
+ * When `rawApi` is `"manual"` (手动): each model sets its own `api`, falling back to `"openai-completions"` when unset.
  */
 export function resolveEffectiveProtocol(
   rawApi?: string | null,
@@ -52,6 +54,9 @@ export function resolveEffectiveProtocol(
 ): string {
   if (rawApi === "auto") {
     return isAnthropicModel(modelId, modelName) ? "anthropic-messages" : "openai-completions";
+  }
+  if (rawApi === "manual") {
+    return "openai-completions";
   }
   return rawApi || "openai-completions";
 }
