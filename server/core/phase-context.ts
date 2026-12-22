@@ -181,17 +181,52 @@ export async function loadTaskBrief(store: Store, parentSession: string): Promis
 export const coverageCycle = (taskId?: string, task?: Task) =>
   JSON.stringify([taskId, task?.runSeq, task?.cycleBoundarySeq ?? 0]);
 
+// Use the host's current phase ledger, not the ids or summaries supplied by a model.
+// Reading the original rows on demand also respects retirement and checkpoint fences.
+export async function browserEvidenceSources(store: Store, root: Session, task: Task, wanted?: Set<string>) {
+  assert(root.asyncCoordinator && !root.phaseRole && root.id === task.workSession && root.taskId === task.id,
+    "任务会话已变化");
+  const boundary = Math.max(task.cycleBoundarySeq || 0, root.checkpointSeq || 0);
+  const brief = await loadTaskBrief(store, root.id);
+  const phases = brief.phases.filter(p => p.role === "browser_agent" && p.seq > boundary &&
+    p.status === "completed" && !p.checkpointed && p.verificationStatus !== "unverified" &&
+    (!wanted || wanted.has(p.phaseSession)));
+  const sources = await Promise.all(phases.map(async p => {
+    const stage = await store.session(p.phaseSession).catch(() => undefined);
+    if (!stage || stage.phaseParent !== root.id || stage.taskId !== task.id || stage.phaseRole !== p.role ||
+        stage.ownerId !== root.ownerId || stage.employeeId !== root.employeeId || stage.phaseSeq !== p.seq ||
+        stage.phaseCallId !== p.callId || stage.turnInProgress) return;
+    const first = stage.phaseRuns?.find(r => r.seq > boundary);
+    if (stage.phaseRuns?.length && !first) return;
+    const after = Math.max((first?.startMsgSeq || 1) - 1, stage.checkpointSeq || 0);
+    const rows = (await readRows(store, stage.id)).filter(row => (row.seq || 0) > after);
+    const coverage = (await loadTaskBrief(store, stage.id)).coverage;
+    return { id: stage.id, rows, items: coverage?.cycle === coverageCycle(task.id, task) ? coverage.items : [] };
+  }));
+  return sources.filter(s => s !== undefined);
+}
+
 // Phase receipts and notes can arrive during verification. Only merge the delta under the transaction.
 export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj) {
   assert(session.asyncCoordinator && !session.phaseRole && session.id === task.workSession, "任务会话已变化");
-  const rows = Array.isArray(delta?.items) && delta.items.some((i: Obj) => i?.status === "verified") ? await readRows(store, session.id) : [];
+  const items: Obj[] = Array.isArray(delta?.items) ? delta.items : [];
+  const rows = items.some(i => i?.status === "verified" && !i.ref) ? await readRows(store, session.id) : [];
+  const refs = new Set<string>(items.flatMap(i => typeof i?.ref === "string" ? [i.ref] : []));
+  const shared = new Map<string, Readonly<Message>>();
+  if (refs.size) {
+    const stages = await browserEvidenceSources(store, session, task, new Set([...refs].map(ref => ref.split("#")[0])));
+    for (const stage of stages) for (const row of stage.rows) {
+      const ref = stage.id + "#" + row.seq;
+      if (refs.has(ref) && row.name?.startsWith("browser_")) shared.set(ref, row);
+    }
+  }
   const cycle = coverageCycle(session.taskId, task);
   return store.transaction(async () => {
     const brief = await loadTaskBrief(store, session.id);
     const state: Coverage = brief.coverage?.cycle === cycle ? brief.coverage :
       { cycle, since: task.cycleBoundarySeq || 0, revision: 0, items: [] };
     if (!delta) return state;
-    const coverage = mergeCoverage(state, delta, rows, true);
+    const coverage = mergeCoverage(state, delta, rows, true, shared);
     if (coverage !== state) await store.save(TASK_BRIEF_KIND, session.id,
       { ...brief, taskId: session.taskId, coverage, updatedAt: Date.now() });
     return coverage;

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
-import { buildCoverageSummary, type Coverage } from "./coverage";
+import { buildCoverageSummary, receiptDigest, type Coverage } from "./coverage";
 import {
   browserMatches, citedSources, receiptNamespaces, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
@@ -417,23 +417,36 @@ export function pageEvidence(sources: Proof[], raw: Map<Proof, string>, query: s
   return [...primary, ...secondary];
 }
 
-export function browserObservations(rows: readonly Readonly<Message>[], stage: string, task: string, result: string) {
+export function browserObservations(rows: readonly Readonly<Message>[], stage: string, task: string, result: string,
+  checks: Coverage["items"] = [], query = "") {
   const raw = new Map<Proof, string>();
-  const sources = receipts(rows, stage, 0, raw, []).filter(p => p.tool.startsWith("browser_") && isSource(p));
+  const sources = receipts(rows, stage, 0, raw, []).filter(p => p.tool.startsWith("browser_") && !p.navigationError && isSource(p));
   const pages = pageEvidence(sources, raw, task + "\n" + result);
   const byProof = new Map(pages.map(p => [p.proof, p]));
   const evals = sources.filter(p => p.tool === "browser_eval");
   const { matches } = linkEvidence(task, result, "", evals, raw);
   // Bound preview text, never the index. An older extraction may be the only
   // record of a fact even when a later visit to that URL scored higher.
-  const index = new Set([...byProof.keys(), ...matches.keys(), ...evals.reverse()]);
-  const width = Math.floor(16000 / Math.max(1, index.size));
-  return Array.from(index, p => {
+  const indexed = new Map<string, { id: string; quote: string }[]>();
+  for (const item of checks) {
+    if (!item.seq || !item.evidence || item.ref) continue;
+    const ref = stage + "#" + item.seq;
+    const items = indexed.get(ref) || [];
+    items.push({ id: item.id, quote: item.evidence });
+    indexed.set(ref, items);
+  }
+  const index = [...new Set([...byProof.keys(), ...matches.keys(), ...evals.reverse(), ...sources])].filter(p => !query ||
+    [p.ref, p.lastSeenUrl, raw.get(p), JSON.stringify(indexed.get(p.ref))].some(s => s?.toLowerCase().includes(query)));
+  const width = Math.floor(16000 / Math.max(1, index.length));
+  return index.map(p => {
     const page = byProof.get(p);
-    const text = page?.text ?? matches.get(p)?.excerpt ?? p.result;
+    const full = raw.get(p) || "";
+    const at = query ? full.toLowerCase().indexOf(query) : -1;
+    const text = at >= 0 ? full.slice(Math.max(0, at - Math.floor(width / 3))) : page?.text ?? matches.get(p)?.excerpt ?? p.result;
     const chars = Array.from(text);
     const excerpt = chars.length <= width ? text : width ? chars.slice(0, width - 1).join("") + "…" : "";
-    return { ref: p.ref, lastSeenUrl: page?.url || p.lastSeenUrl, excerpt, probes: p.probes };
+    return { ref: p.ref, lastSeenUrl: page?.url || p.lastSeenUrl || renderedPage(p.tool, full)?.url, excerpt, probes: p.probes,
+      ...(indexed.has(p.ref) && { checks: indexed.get(p.ref) }) };
   });
 }
 
@@ -515,21 +528,24 @@ function fileReview(rows: readonly Readonly<Message>[], session: Session, files:
 
 export function checkInventory(
   coverage: Coverage, source: string, label: string, proofs: Proof[], gaps: string[], rows: readonly Readonly<Message>[],
+  shared?: ReadonlyMap<string, Readonly<Message>>,
 ) {
   const counts = buildCoverageSummary(coverage);
   const byRef = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
   let lookups = 0;
   for (const item of coverage.items) {
     if (item.status !== "verified") continue;
-    const proof = byRef.get(source + "#" + item.seq);
-    if (!proof) {
+    const proof = byRef.get(item.ref ?? source + "#" + item.seq);
+    const origin = item.ref && shared?.get(item.ref);
+    if (!proof || (item.ref && (source !== "main" || !origin || origin.seq !== item.seq ||
+        !proof.tool.startsWith("browser_") || proof.navigationError || !isSource(proof) || receiptDigest(origin) !== item.receiptDigest))) {
       gaps.push(item.id + " 缺少本轮有效的核查回执");
       break;
     }
     // A long batch preview often omits the very line used for a check. Pair the
     // host-matched excerpt with its claim so the auditor can check relevance.
     const anchor = { id: clip(item.id, 60), ...(item.evidence ? { quote: clip(item.evidence, 120) } : {}) };
-    if ((proof.covers ??= []).length < 8) proof.covers.push(anchor);
+    if (item.ref || (proof.covers ??= []).length < 8) (proof.covers ??= []).push(anchor);
     // A more recent report readback can contain an exact copy of an earlier
     // observation. Include that successful source too, within the sampling budget.
     const quote = item.evidence;
@@ -718,8 +734,6 @@ export class DeliveryReview {
     };
     const mainInventory = brief.coverage?.cycle === coverageCycle(task.id, task) ? brief.coverage : undefined;
     const mainIssues: string[] = [];
-    const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues, rows);
-    if (mainIssues.length) gapFor("main", mainIssues.join("；"), mainInventory);
     if (!mainInventory && mainUpdate)
       gaps.push("缺少主会话本轮核查清单，需核对原始回执");
     if (requireChecks) {
@@ -767,6 +781,8 @@ export class DeliveryReview {
       const coverage = saved.coverage?.cycle === coverageCycle(stage.taskId, task) ? saved.coverage : undefined;
       return { stage, phase, stageProofs, coverage, stageRows, sourceCut: cut?.generation };
     }));
+    const imported = new Set(mainInventory?.items.flatMap(i => i.ref ? [i.ref] : []));
+    const shared = new Map<string, Readonly<Message>>();
     for (const [index, entry] of entries.entries()) {
       if (!entry) {
         const id = relevant[index].phaseSession;
@@ -775,6 +791,14 @@ export class DeliveryReview {
       }
       const { stage, phase, stageProofs, coverage } = entry;
       const waived = delivery.waivedStages?.includes(phase.phaseSession);
+      if (imported.size && !waived && phase.role === "browser_agent" && phase.status === "completed" &&
+          !phase.checkpointed && phase.verificationStatus !== "unverified" && !stage.turnInProgress &&
+          stage.phaseSeq === phase.seq && stage.phaseCallId === phase.callId) {
+        for (const row of entry.stageRows) {
+          const ref = stage.id + "#" + row.seq;
+          if (imported.has(ref)) shared.set(ref, row);
+        }
+      }
       const issues: string[] = [];
       if (!waived) {
         needsProof = true;
@@ -791,6 +815,8 @@ export class DeliveryReview {
         verification: phase.verificationStatus, unmet: phase.unmetChecks, changed: phase.filesChanged?.slice(-10),
         passed: phase.passedChecks, failed: phase.failedChecks, coverage: summary });
     }
+    const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues, rows, shared);
+    if (mainIssues.length) gapFor("main", mainIssues.join("；"), mainInventory);
     for (const [id, workId] of inventories) {
       const work = rows.find(m => m.phaseWork?.stage === id)?.phaseWork;
       gapFor(id, workId + " " + (work?.scope || "") + " 中断或缺少本轮核查清单，需核对原始回执");
@@ -876,6 +902,7 @@ export class DeliveryReview {
     const localCitations = parts.length > 1 && !scope.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.prospectivePartial && !delivery.memoryCandidates?.length && (!failed || failed.grouped);
     const explicit = citedSources(proofs, evidence, reportText);
+    for (const p of proofs) if (imported.has(p.ref) && isSource(p)) explicit.add(p);
     const pageCandidates = browserChecks.length ? proofs.filter(p=>pageRefs.has(p.ref)) : [];
     const pageSamples = browserChecks.length ? [...new Set([
       ...browserMatches(pageCandidates, raw, browserChecks.map(c=>c.decision+" "+c.acceptance).join("\n")),

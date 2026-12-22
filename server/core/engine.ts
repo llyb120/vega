@@ -3111,7 +3111,7 @@ export class Engine {
         const extra = session.asyncCoordinator
           ? "\n只引用实际回执中的原文或截图 URL，避免把归纳内容当成原文。补充改变范围时，停止范围外检查，不要为旧清单伪造完成记录。" +
             (session.phaseRole === "browser_agent"
-              ? "同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。每项 evidence 最多 640 字，最终清单结论单独提交。" +
+              ? "用 task_brief(op=evidence) 查阅本轮其他专家的已核实来源，避免重复访问。同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。每项 evidence 最多 640 字，最终清单结论单独提交。" +
                 (session.localBrowser ? "" : "优先在同一标签用 goto 连续核查，续做先确认旧标签仍存在。已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。") : "")
           : "";
         appendLoopNotice(COVERAGE_GUIDE + extra + (current.items.length
@@ -5721,7 +5721,7 @@ export class Engine {
           !checkpointed && verification?.verificationStatus !== "unverified") {
         outcome.observationSeq = turnMessages.findLast(isWorkReceipt)?.seq;
         if (specialist === "browser_agent") {
-          const observations = browserObservations(turnMessages, stage.id, task, briefResult);
+          const observations = browserObservations(turnMessages, stage.id, task, briefResult, coverage?.state.items);
           if (observations.length) outcome.value.observations = redact.value(observations);
         }
       }

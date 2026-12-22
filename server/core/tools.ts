@@ -133,7 +133,7 @@ import {
   recallAcrossScope,
   searchAcrossScope,
   templateBriefKey,
-  mainCoverage, upsertTaskBriefNote,
+  browserEvidenceSources, mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
 import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
@@ -401,7 +401,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 }
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
-import type { DeliveryReview } from "./delivery-review";
+import { browserObservations, type DeliveryReview } from "./delivery-review";
 import { ROLES } from "./task-advisors";
 import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
@@ -1393,7 +1393,12 @@ export class Tools {
             op: { type: "string", enum: [
               ...(this.session.readOnly ? ["read"] : ["read", "set", "delete"]),
               ...(hasCoverage ? ["coverage"] : []),
+              ...(this.session.asyncCoordinator ? ["evidence"] : []),
             ] },
+            ...(this.session.asyncCoordinator && {
+              query: { type: "string", description: "op=evidence 按专家回执 ref、检查项、网址或原文筛选本轮浏览器证据。省略则分页查看全部索引。" },
+              offset: { type: "integer", minimum: 0 },
+            }),
             ...(hasCoverage ? {
               items: {
                 type: "array", maxItems: COVERAGE_BATCH,
@@ -1402,6 +1407,9 @@ export class Tools {
                   id: { type: "string", maxLength: 120 },
                   status: { type: "string", enum: ["pending", "verified", "blocked"] },
                   evidence: { type: "string", maxLength: this.session.asyncCoordinator ? EVIDENCE_LIMIT : 240 },
+                  ...(this.session.asyncCoordinator && !this.activePhaseRole && {
+                    ref: { type: "string", description: "引用本轮浏览器专家原始回执 phaseSession#seq，evidence 必须取自该条回执" },
+                  }),
                 } },
               },
               review: { type: "string", maxLength: this.session.asyncCoordinator ? REVIEW_LIMIT : 300, description: "op=coverage 反向查漏依据，可和最后一批结果合并提交" },
@@ -2540,6 +2548,21 @@ export class Tools {
         ? currentTask.scheduleTemplateId
         : undefined;
       const op = String(a.op || "read").trim();
+      if (op === "evidence") {
+        assert(this.session.asyncCoordinator && currentTask, "本轮未启用共享证据");
+        const root = await this.engine.store.session(rootId);
+        assert(root.ownerId === this.session.ownerId && root.employeeId === this.session.employeeId &&
+          this.session.taskId === root.taskId, "任务会话已变化");
+        const offset = a.offset ?? 0;
+        assert(Number.isSafeInteger(offset) && offset >= 0, "evidence.offset 无效");
+        const query = String(a.query ?? "").trim().toLowerCase();
+        const stages = await browserEvidenceSources(this.engine.store, root, currentTask);
+        const found = stages.flatMap(s => browserObservations(s.rows, s.id, "", "", s.items, query));
+        let items = found.slice(offset, offset + 16);
+        for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
+          if (guard) items = guard.value(items);
+        return { value: { total: found.length, offset, items, more: offset + items.length < found.length } };
+      }
       if (op === "read") {
         let brief = await loadTaskBrief(this.engine.store, rootId);
         if (!brief.notes.length && scheduleTemplateId) {

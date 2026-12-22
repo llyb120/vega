@@ -689,6 +689,11 @@ test("browser handoff preserves late pages and every extract without copying ful
   assert.match(items[39].excerpt, /会员服务协议/);
   assert.equal(items[40].lastSeenUrl, "https://example.test/39");
   assert(items.reduce((n, p) => n + [...p.excerpt].length, 0) <= 16000);
+  rows.push({ ...rows[0], seq: 44, text: JSON.stringify({ url: "https://example.test/0", text: "正文".repeat(900) + "唯一命中" }) });
+  assert.equal(browserObservations(rows, "stage", "", "").length, 42);
+  const hits = browserObservations(rows, "stage", "", "", [], "唯一命中");
+  assert.deepEqual(hits.map(h => h.ref), ["stage#44"]);
+  assert.match(hits[0].excerpt, /唯一命中/);
 });
 
 test("main message citations expand the exact comparison and complete rows on an evidence-only retry", async () => {
@@ -1398,4 +1403,47 @@ test("browser acceptance uses current observed results on a resumed stage, not s
   }
   await plan("verification","Run npm test and collect screenshots");
   assert.match((await reviewer(never).check(task,rows,delivery)).missing.join(" "),/当前工作区/);
+});
+
+test("coordinator can cite a current expert receipt without a second fetch, and review rechecks the source", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    const child = await store.newSession({
+      phaseParent: root.id, phaseSeq: 1, phaseRole: "browser_agent", taskId: task.id,
+      ownerId: root.ownerId, employeeId: root.employeeId, asyncCoordinator: true,
+    });
+    const entry = { phaseSession: child.id, role: "browser_agent" as const, seq: 1,
+      status: "completed", verificationStatus: "verified" as const, task: "查看协议", result: "已核实协议",
+      evidence: { visitedUrls: [{ url: "https://example.com/rules" }], screenshots: [], tabs: [], errors: [], documentPaths: [] } };
+    await recordPhaseInBrief(store, root.id, { ...entry, verificationStatus: "unverified" });
+    const quote = "协议第七条规定每月结算";
+    const row: Message = { role: "tool", name: "browser_eval", text: quote };
+    for (const extra of [{}, { error: true }, { privateResultRef: "private" }, { role: "assistant" as const },
+      { name: "read", text: "无关材料" }, { retiredContextReceipt: true as const }]) await store.append(child.id, { ...row, ...extra });
+    const coverage = (await openPhaseCoverage(store, child, task, true, 0))!;
+    const item = { id: "结算", status: "verified", evidence: quote };
+    await coverage.update({ items: [item], review: "核对条款" });
+    const ref = child.id + "#1";
+    const index = browserObservations(await store.messages(child.id), child.id, "", "", coverage.state.items);
+    assert.deepEqual(index.find(o => o.ref === ref)?.checks, [{ id: item.id, quote }]);
+    const cite = (source = ref, evidence = quote) =>
+      mainCoverage(store, root, task, { items: [{ ...item, evidence, ref: source }], review: "对照协议" });
+    await assert.rejects(cite());
+    await recordPhaseInBrief(store, root.id, entry);
+    for (const n of [2, 3, 4, 5, 6, 7]) await assert.rejects(cite(child.id + "#" + n));
+    await assert.rejects(cite(ref, "协议明确要求每周结算"));
+    await assert.rejects(cite("missing#1"));
+    await assert.rejects(mainCoverage(store, { ...root, ownerId: "eve" }, task, { items: [{ ...item, ref }] }));
+    assert.equal((await cite()).items[0].ref, ref);
+    let sent: any;
+    const check = () => reviewer(input => { sent = input; return verdict([ref]); }).check(task, [], delivery);
+    assert((await check()).passed);
+    assert(sent.receipts.some((p: any) => p.ref === ref && p.covers.some((c: any) => c.quote === quote)));
+    await recordPhaseInBrief(store, root.id, { ...entry, checkpointed: true });
+    await assert.rejects(cite());
+    assert.equal((await check()).passed, false);
+    await recordPhaseInBrief(store, root.id, entry);
+    task.cycleBoundarySeq = 1;
+    await assert.rejects(cite());
+  } finally { await store.close(); }
 });

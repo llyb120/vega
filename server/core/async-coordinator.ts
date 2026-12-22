@@ -24,6 +24,7 @@ export const COORDINATOR_RULES = [
   "含多项需求、文件、接口、测试用例、视图或验收条件时，用 task_brief(op=coverage) 维护检查项，按实做批量引用回执并反向查漏。可随新发现扩展，不按次数证明工作量。",
   "按对象和验收条件批量核对，独立读取同轮有界并行，避免串行探测再重复下载。一次提取完整记录（来源、对象、字段、单位、原文），表格按行核对，保留错误和退出码。只对缺口补查，不要反复截取同一批数据。",
   "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家，独立范围并行。主控也可直接维护覆盖清单。",
+  "先复用 observations 或 task_brief(op=evidence) 的本轮浏览器证据。主控清单直接传 ref 和该回执的短原文 evidence；需要上下文可按编号用 phase_context 读原文。",
   "先分清主会话与各专家负责的范围，已委派的项目不再用 bash 重查，除非有具体疑点。独立命令可并行，依赖文件生成的命令必须用 _after。后台命令自动交回，不反复 bash_poll。",
   "用户收窄范围后仅交付最新要求，保留已取证事实，停止被撤销的核查。不要重新唤醒无关专家补旧清单，直接提交现有正文给审计核实范围变化。",
   "专家维护一份核查清单。根据 evidence.coverage 的待查项和受阻原因决定下一步，用 send_message 在原会话只补缺口，禁止按页面拆任务或重复抄入计划。",
@@ -371,7 +372,7 @@ export class AsyncCoordinator {
         checkpointed: v.checkpointed, question: v.question,
         result: v.question ? undefined : phaseResult(String(v.result || v.reason || v.error || v.next || "")),
         ...(v.observations?.length && { observations: v.observations,
-          next: "按 observations 的页面和原文逐项核对，交付证据引用 ref。片段不全不能断言页面不存在某项。仅对疑点补读 phase_context 或截图，按用户要求的篇幅和格式交付。" }),
+          next: "交付引用 observations 的 ref。主清单可传 {id,status:'verified',ref,evidence:对应原文}，优先复用 checks 中的 quote。片段不全不能断言不存在，按需用 task_brief(op=evidence) 或 phase_context 核对原文。" }),
         verificationStatus: v.verificationStatus, unmetChecks: v.unmetChecks,
         evidence: evidence && {
           coverage: evidence.coverage,
