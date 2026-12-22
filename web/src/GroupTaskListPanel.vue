@@ -307,6 +307,7 @@ function open(member, task) {
   display: flex;
   flex-direction: column;
   align-items: stretch;
+  justify-content: flex-start;
   gap: 6px;
   width: 100%;
   height: auto;

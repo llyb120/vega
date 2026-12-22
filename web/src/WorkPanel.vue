@@ -571,7 +571,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .answer { display: grid; gap: 6px; }
 .answer textarea { width: 100%; font-size: 12px; }
 .answer button { justify-self: end; }
-.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: 100%; min-width: 0; padding: 11px 12px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s, transform .14s; }
+.task-row { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 6px; width: 100%; height: 100%; min-width: 0; padding: 11px 12px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s, transform .14s; }
 .task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--card-surface-hover, var(--surface)); box-shadow: var(--sh-sm); }
 .task-row.info { border-left: 3px solid var(--accent); }
 .task-row.danger { border-left: 3px solid var(--danger); }
@@ -614,7 +614,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .panel-schedule-card.info { border-left: 3px solid var(--accent); }
 .panel-schedule-card.warn { border-left: 3px solid var(--warn); }
 .panel-schedule-card.paused { background: color-mix(in srgb, var(--surface) 76%, var(--bg)); }
-.panel-schedule-head { display: flex; flex-direction: column; align-items: stretch; gap: 5px; width: 100%; height: auto; padding: 10px 11px; border: 0; border-radius: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.panel-schedule-head { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 5px; width: 100%; height: auto; padding: 10px 11px; border: 0; border-radius: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .panel-schedule-head:hover:not(:disabled) { background: transparent; }
 .panel-schedule-head strong { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 12.5px; font-weight: 500; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .panel-repeat-tag { display: inline-flex; align-items: center; gap: 3px; max-width: 64%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; }
@@ -629,7 +629,7 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 .group-chain-card.ended:hover { background: var(--surface); }
 .group-chain-card.expanded { grid-column: 1 / -1; background: var(--surface); box-shadow: var(--sh-sm); }
 .group-chain-card.attention { border-color: var(--warn-border, var(--border)); border-left: 3px solid var(--warn); }
-.group-chain-head { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: 100%; min-width: 0; padding: 11px 12px; border: 0; border-radius: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.group-chain-head { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 6px; width: 100%; height: 100%; min-width: 0; padding: 11px 12px; border: 0; border-radius: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .group-chain-card.expanded .group-chain-head { background: var(--surface-2); padding: 10px 12px; }
 .group-chain-head:hover:not(:disabled) { background: transparent; }
 .group-chain-card.expanded .group-chain-head:hover:not(:disabled) { background: var(--surface-3); }
