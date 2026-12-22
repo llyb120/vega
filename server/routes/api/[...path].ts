@@ -5,6 +5,7 @@ import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
 import { isReportSave } from "../../core/artifact-annotations";
 import { interimDisplay } from "../../core/interim-delivery";
+import { alignmentEnabled, requirementView } from "../../core/requirement-alignment";
 import { chatHistory, chatTaskSummary, withoutStepOutputs } from "../../core/chat-page";
 import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
 import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../../../shared/usage-tasks";
@@ -1121,7 +1122,7 @@ export default defineEventHandler(async (event) => {
         const stepSummaries = getRequestURL(event).searchParams.get("stepSummaries") === "1";
         const task = await employee.taskDetail(taskId, { stepSummaries });
         check(task, 404, "任务不存在");
-        return task;
+        return requirementView(task, alignmentEnabled(profile));
       }
       // 任务执行权：同一个任务同一时刻只在一个位置跑，交接是唯一改变它的方式。
       if (path[2] === "tasks" && path[4] === "handoff" && method === "POST") {
@@ -1333,7 +1334,7 @@ export default defineEventHandler(async (event) => {
         check(false, 404, "Browser route not found");
       }
       if (path[2] === "control" && method === "POST") {
-        if (Object.hasOwn(a, "useNewScheduler"))
+        if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment"))
           check(a.action === "settings", 403, "只有具备管理权限的 BOT 归属者可以设置调度器");
         if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
@@ -1374,13 +1375,14 @@ export default defineEventHandler(async (event) => {
         }
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
-        const { enabled, workStart, workEnd, useNewScheduler, ...visible } = state;
+        const { enabled, workStart, workEnd, useNewScheduler, experimentalAlignment, ...visible } = state;
         const project = await interimDisplay(store, visible.tasks);
-        const scoped = visible.tasks.map(task => project(task, employee.employeeId));
+        const scoped = visible.tasks.map(task => requirementView(project(task, employee.employeeId), alignmentEnabled(state), query.get("stepSummaries") === "1"));
         const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
         return {
           ...visible,
           ...(canManage ? { useNewScheduler: useNewScheduler === true } : {}),
+          ...(canManage && useNewScheduler === true && { experimentalAlignment: experimentalAlignment === true }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),

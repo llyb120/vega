@@ -93,9 +93,11 @@ const selected = computed(() => {
   if (local) {
     const detail = fetchedSelected.value;
     if (detail?.id !== local.id) return local;
+    const requirementHistory = local.requirementHistory?.length && detail.requirementHistory?.at(-1)?.version === local.requirementHistory.at(-1).version
+      ? detail.requirementHistory : local.requirementHistory;
     if (local.reportOmitted && detail.status === local.status)
-      return { ...detail, ...local, reportOmitted: false };
-    return { ...local, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
+      return { ...detail, ...local, requirementHistory, reportOmitted: false };
+    return { ...local, requirementHistory, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
   }
   return fetchedSelected.value?.id === selectedId.value ? fetchedSelected.value : null;
 });
@@ -328,7 +330,7 @@ watch(selected, (task) => { if (selectedId.value && !task && !loadingSelected.va
 // Chat lists omit full reports and step bodies. Hydrate just the selected task, keeping live status from the list.
 watch(() => {
   const row = fullAllTasks.value.find(t => t.id === selectedId.value);
-  return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status, row.artifactVersion].join(":") : "";
+  return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status, row.artifactVersion, row.requirementHistory?.at(-1)?.version].join(":") : "";
 }, key => { if (key) void refreshSelectedTask(selectedId.value); }, { immediate: true });
 watch(selectedId, (id) => {
   if (id !== (props.focus || "")) emit("select", id);

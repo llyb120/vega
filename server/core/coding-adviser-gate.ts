@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { buildCodeCheckpointLedger } from "./agent-phase";
 import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { FRAME_REFERENCE_RULE, framePinnedCommits, isFollowFrame } from "./frame-evidence";
+import { alignmentProfile, currentUnderstanding, supportsAlignment } from "./requirement-alignment";
 import type { Task } from "./employee";
 import { CODING_ADVISER_GATE_KIND, type Call, type Message, type Session, type Store } from "./store";
 import { MissingAdviserConfiguration, type AdvisorResult, type AdvisorRole } from "./task-advisors";
@@ -36,6 +37,7 @@ const blocked = (code: string, reason: string, pause = false): Outcome => ({
   ...(pause && { stop: true, pause: reason }),
 });
 export const codingAdviserScope = (task: Task) => digest([task.id, task.workSession, task.text, task.revision || 0, task.lastSupplement, task.runSeq, task.cycleBoundarySeq,
+  ...(task.requirementHistory?.length ? [task.requirementHistory.at(-1)!.version] : []),
   ...(isFollowFrame(task) ? ["frame-scoped-v1"] : [])]);
 export async function savedCodingDesign(store: Store, root: Session, task: Task) {
   const s = await store.object<GateState>(CODING_ADVISER_GATE_KIND, root.id);
@@ -372,6 +374,19 @@ export class CodingAdviserGate {
       return blocked("task_kind_needed", "未执行本批。请按用户最终目标在原调用标注 _workKind=coding 或 general，不要另建任务。");
     const kind = coding ? "coding" : mark || known;
     if (kind && s.kind !== kind) { s.kind = kind; await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s); }
+    const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
+    if (supportsAlignment(this.root)) {
+      const writesUnderstanding = calls.some(c => (c.name === "task_progress" || c.name === "task_ask_user") && c.arguments.alignment);
+      const multiStep = calls.some(c => c.name === "task_progress" && c.arguments.plan?.length > 1);
+      const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || task.plan?.length > 1 || task.requirementHistory?.length);
+      if ((writesUnderstanding || needsUnderstanding) && await alignmentProfile(this.store, this.root, task)) {
+        const implementing = hasConsult || calls.some(c => !isPrePlanAllowedCall(c, windows));
+        if (writesUnderstanding && implementing)
+          return blocked("alignment_batch", "请先单独提交需求理解，可同批只读探查。随后再咨询规划器、实施或交付。");
+        if (!writesUnderstanding && (multiStep || implementing))
+          return blocked("alignment_needed", "先用 task_progress.alignment 说明用户目标 goal、反例 counterexample 和验收 acceptance。关键方向无法查清时用 task_ask_user 并给出选项。");
+      }
+    }
     if (hasConsult) {
       if (!coding) return blocked("adviser_host_managed", "非编码任务不调用规划器或验证器。直接开展原工作，无需咨询。");
       if (!this.root.codingDesignV2) return blocked("adviser_host_managed",
@@ -384,7 +399,6 @@ export class CodingAdviserGate {
     if (!coding || calls.every(c => ["task_ask_user", "task_request_approval", "task_wait", "task_reschedule"].includes(c.name))) return;
     const scope = codingAdviserScope(task);
     const live = () => this.isLive(task, scope, signal);
-    const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
     if (s.plan !== scope || this.root.codingDesignV2 && !s.design) {
       if (this.root.codingDesignV2 && calls.every(c => isPrePlanAllowedCall(c, windows))) return;
       const planned = await this.runPlanner(task, s, scope, signal);

@@ -16,6 +16,7 @@ import {
 } from "./agent-phase";
 import { archivePath, archiveContent, inArchiveScope, visibleArchiveRow } from "./message-archive";
 import type { Task } from "./employee";
+import { alignmentProfile, currentUnderstanding, ALIGNMENT_RULE } from "./requirement-alignment";
 import { annotationContext, readRelatedReviews, stepReviews } from "./artifact-annotations";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { mergeCoverage, type Coverage } from "./coverage";
@@ -818,6 +819,11 @@ export async function buildPhaseContextBrief(
   }
   if (supplements.length) {
     sections.push(`## 后续用户补充\n${supplements.map((s, i) => `${i + 1}. ${s}`).join("\n")}`);
+  }
+  if (opts.task && currentUnderstanding(opts.task) && !opts.forCli) {
+    const root = await store.session(parentSessionId);
+    if (root && await alignmentProfile(store, root, opts.task))
+      sections.push("## 当前需求理解\n" + ALIGNMENT_RULE + "\n" + redactText(JSON.stringify(currentUnderstanding(opts.task)), redact));
   }
   if (inherited) sections.push(redactText(inherited, redact));
   if (hasPlan) {

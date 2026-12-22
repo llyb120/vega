@@ -1,4 +1,5 @@
 import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
+import { supportsAlignment } from "./requirement-alignment";
 import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND, type CodingAdviserGate } from "./coding-adviser-gate";
 import {
   readFile,
@@ -568,6 +569,7 @@ export class Tools {
   coordinator?: AsyncCoordinator;
   codingGate?: CodingAdviserGate;
   deliveryReview?: DeliveryReview;
+  alignmentRevision?: number;
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
   private vaultUsedInRun = false;
@@ -1014,6 +1016,7 @@ export class Tools {
     const ctx = !this.session.readOnly ? {
       kind: (this.session.taskId ? "task" : this.session.employeeId ? "chat" : "normal") as ToolContext["kind"], computer: isolatedComputer,
       ...(this.session.asyncCoordinator && { asyncCoordinator: true }),
+      ...(supportsAlignment(this.session) && { alignmentV1: true }),
       ...(this.session.groupId && this.session.employeeId && !this.session.taskId && { group: true }),
     } : undefined; // Wire schemas are stable; executeInner uses the actual caller's ToolContext.
     const offersPhase = this.offersPhaseTools;
@@ -2796,6 +2799,13 @@ export class Tools {
   }
   private async employee(internal: Internal, tool = "", publicArgs: Obj = {}): Promise<Outcome> {
     const a = internal.args;
+    if (a.alignment !== undefined) {
+      assert(supportsAlignment(this.session) && this.alignmentRevision !== undefined, "本轮未开启需求对齐，请省略 alignment");
+      this.refuseSecrets(tool, { alignment: a.alignment }, publicArgs);
+      const raw = JSON.stringify(a.alignment);
+      for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
+        assert(!guard || guard.text(raw) === raw, "禁止将凭据或私密信息写入需求理解");
+    }
     this.refuseSecrets(tool, { text: a.text, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, assist: a.assist }, publicArgs);
     const employee = await this.engine.employeeFor(this.session);
     const source = this.session.employeeId && !this.session.taskId
@@ -3108,6 +3118,7 @@ export class Tools {
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),
+        ...(a.alignment && { alignmentRevision: this.alignmentRevision }),
         sessionId: this.session.id,
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),

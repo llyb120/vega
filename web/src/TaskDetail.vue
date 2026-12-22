@@ -9,6 +9,7 @@ import { DELIVERY } from "../../shared/artifact-annotations";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
+import RequirementHistory from "./RequirementHistory.vue";
 import TaskChainTree from "./TaskChainTree.vue";
 import ScheduleRunHistory from "./ScheduleRunHistory.vue";
 import { safeExternalUrl } from "../../shared/task-assist";
@@ -694,6 +695,8 @@ async function runScheduleAction(action) {
       <h2 v-if="task.title" class="detail-title">{{ task.title }}</h2>
       <h2 v-else class="sr-only">任务详情</h2>
       <MessageText :text="task.text" />
+      <RequirementHistory v-if="task.requirementHistory?.length" :key="task.id" :task="task"
+        :readonly="readonly || busy" :act="act" />
       <p v-if="task.status === 'recovering' && task.recovery?.waitClient" class="detail-note" role="status"><Icon name="laptop" :size="14" />等待本机客户端上线后自动继续执行{{ task.recovery?.reason ? '（' + task.recovery.reason + '）' : '' }}</p>
       <p v-else-if="task.status === 'queued' && task.queueReason" class="detail-note" role="status"><Icon name="clock" :size="14" />{{ task.queueReason }}</p>
       <div v-if="task.handoffState?.note || task.handoffState?.error" class="detail-note handoff-note" role="status">

@@ -125,6 +125,7 @@ export type ToolContext = {
   /** normal: user session; chat: employee chat; task: employee task (main or computer side). */
   kind: "normal" | "chat" | "task";
   asyncCoordinator?: boolean;
+  alignmentV1?: boolean;
   computer?: boolean;
   /** Group chat turn asked by someone other than the employee's owner (tasks only). */
   member?: boolean;
@@ -220,9 +221,20 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ["taskId", "request"]));
   }
   if (task) {
+    const alignment = ctx.asyncCoordinator && ctx.alignmentV1 && !ctx.computer ? {
+      alignment: obj({
+        goal: str("用户想看到的效果，说明解决什么问题", { minLength: 1, maxLength: 240 }),
+        constraints: str("用户明确提出的限制和必须保留的行为", { minLength: 1, maxLength: 400 }),
+        assumptions: str("尚未确认、可逆的假设，不作为硬条件", { minLength: 1, maxLength: 240 }),
+        counterexample: str("一个表面通过但用户问题依然存在的具体反例", { minLength: 1, maxLength: 240 }),
+        acceptance: str("如何观察真实效果并排除反例", { minLength: 1, maxLength: 400 }),
+        preview: str("高成本任务最早可供判断方向的样本或预览，用 stepOutput 发出", { minLength: 1, maxLength: 160 }),
+        change: str("修订时说明新增、取消、可复用和需要重验的部分", { minLength: 1, maxLength: 240 }),
+      }, ["goal", "counterexample", "acceptance"], "仅在需求对齐启用时填写。提交完整理解，内容会向任务原受众展示。不要放入隐私、凭据或内部推理。"),
+    } : {};
     out.push(tool("task_progress",
       "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。完整替换当前任务计划；推进时保留步骤原文、只更新状态。明确的外部等待或确认用 gate 和 dependsOn 建模。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
-      { message: str("当前进度，1–400 字", { minLength: 1, maxLength: 400 }),
+      { ...alignment, message: str("当前进度，1–400 字", { minLength: 1, maxLength: 400 }),
         title: str("可选：简短明确的任务标题（1–80 字），如在读取需求单/文档真实标题后补充或更新，方便任务列表与 # 引用区分", { minLength: 1, maxLength: 80 }),
         chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」；执行任一任务链节点时均可整体调整并同步到该链全部节点，便于地图全览展示", { minLength: 1, maxLength: 80 }),
         plan: { type: "array", minItems: 1, maxItems: 50, description: "完整计划，包括未来步骤", items: obj({
@@ -252,6 +264,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     out.push(tool("task_ask_user",
       "遇到必须由用户提供的信息或处理的阻碍时提问并挂起，例如缺凭据、OTP、扫码或决策。若密码本无适用凭据且需要用户提供账号密码、API 密钥/多字段应用凭据或 SSH 私钥，优先使用 kind=\"credential\" 并填写 credential（按实际所需声明单字段或多字段，系统会弹出专用加密录入框自动存入用户密码本并让你通过 vault_get 取用，切勿让用户在普通回复框粘贴明文密码）。审批用 task_request_approval；等已提交作业或澄清用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就中断等待。可附选项、表单、专用凭据录入、截图或设置入口。必须单独调用。",
       {
+        ...alignment,
         question: str("要对方补充或处理的内容，1–8000 字", { minLength: 1, maxLength: 8000 }),
         kind: str("可选：协助类型，默认 general；需要用户录入尚未配置的账号/密钥/SSH 私钥时传 credential", { enum: [...ASSIST_KINDS] }),
         title: str("可选：协助卡片标题，1–80 字", { minLength: 1, maxLength: 80 }),
@@ -493,7 +506,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         default: return employee({ action: "stop", id }, "task");
       }
     }
-    case "task_progress": return employee(defined({ action: "progress", text: a.message, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput }));
+    case "task_progress": return employee(defined({ action: "progress", text: a.message, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput, alignment: a.alignment }));
     case "task_reschedule":
       if (!ctx.taskId) throw new ArgumentError("task_reschedule 只能在任务会话中使用");
       if (ctx.recurringRun || ctx.recurringSpawn)
@@ -517,7 +530,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         settingsRoute: a.settingsRoute,
         settingsLabel: a.settingsLabel,
       });
-      return employee(defined({ action: "help", text: a.question, ...(Object.keys(assist).length ? { assist } : {}) }));
+      return employee(defined({ action: "help", text: a.question, alignment: a.alignment, ...(Object.keys(assist).length ? { assist } : {}) }));
     }
     case "task_wait": {
       if (a.resumeAt !== undefined && a.delayMinutes !== undefined) throw new ArgumentError("参数.resumeAt 和 参数.delayMinutes 最多填一个");

@@ -11,6 +11,7 @@ import { REVIEW_FAILURES, ReviewDecisionError, ReviewRequests, ReviewTimeout, ty
 import { browserCitations } from "./review-browser-citations";
 import { isPinnedGitAttempt } from "./coding-receipt-scope";
 import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
+import { alignmentContext, boundedSource } from "./requirement-alignment";
 import type { Task } from "./employee";
 import type { CodingPreviewCandidate } from "./coding-adviser-gate";
 import type { EarlyReview, SectionPass } from "./early-review";
@@ -630,7 +631,9 @@ export class DeliveryReview {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
+    const alignment = this.session.alignmentV1 && await alignmentContext(this.store, this.session, task);
     const goal = { taskId:task.id, revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task),
+      ...(alignment && { alignment }),
       boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
     const goalKey = digest([goal, this.session.id, this.session.checkpointSeq, retirement,
       task.planRevision, task.approval, task.approvedPartial, task.approvedActions, delivery.waivedStages]);
@@ -959,6 +962,8 @@ export class DeliveryReview {
         ...(hints.length > 1 && { scopeHints: hints.map(term => ({
           term, refs: samples.filter(p => matches.get(p)?.terms.includes(term)).map(p => p.ref),
         })) }),
+        // Keep passage matching inexpensive. Expand the actual audit input for opted-in tasks only.
+        ...(alignment && { user: boundedSource(goal.user), supplement: boundedSource(goal.supplement) }),
         // The global reviewer already checks notes. The page reviewer works
         // directly from observations, not repeated specialist narratives.
         notes: pageGroup ? undefined : frameNotes.slice(-6).map(n => ({ key: n.key, content: clip(n.content, 320) })),

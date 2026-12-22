@@ -1,0 +1,244 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { Store, type Message } from "../server/core/store";
+import { Engine } from "../server/core/engine";
+import { Catalog } from "../server/core/catalog";
+import { Subscriptions } from "../server/core/subscriptions";
+import { Chrome } from "../server/core/chrome";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import { addUnderstanding, alignmentContext, currentUnderstanding, requirementView, supportsAlignment } from "../server/core/requirement-alignment";
+import { codingAdviserScope } from "../server/core/coding-adviser-gate";
+import { buildPhaseContextBrief } from "../server/core/phase-context";
+
+const actor = { source: "ui_control" as const, actorId: "owner" };
+const interpretation = { goal: "按需求聚合任务", assumptions: "暂按同一群处理", constraints: "保留执行记录",
+  counterexample: "列表折叠后仍需逐条找报告", acceptance: "从同一入口找到所有阶段的报告" };
+const update = { ...interpretation, constraints: "保留执行记录和历史任务", change: "补上历史任务，不重做已核验部分" };
+const call = (id: string, name: string, args: Record<string, unknown>): Message =>
+  ({ role: "assistant", calls: [{ id, name, arguments: args }] });
+const done = () => call("done", "task_complete", { summary: "按需求聚合，集中查看各阶段报告。", evidence: "给出示例文案。", deliverableRefs: [] });
+const ask = () => call("question", "task_ask_user", { question: "如何呈现同一需求下的任务？", alignment: interpretation,
+  options: [{label:"同一任务卡内分阶段", recommended:true}, {label:"多张卡折叠为一组"}], allowCustom:true });
+const reply = (o: unknown) => ({ role: "assistant", text: JSON.stringify(o) });
+
+async function fixture(t: TestContext, workKind = "general", text = "请写一份任务聚合的简短说明。") {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  t.after(async () => { await engine.close(); await store.close(); });
+  await store.put("config", { model:"p/m", scenes:{lightweight:["p/m"],coding:["p/m"],planner:["p/m"],verifier:["p/m"],audit:["p/m"]},
+    provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{m:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}} });
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","operator",0,Date.now(),0);
+  const emp = await engine.employee.for((await engine.employee.create({name:"示例",experimentalAlignment:true},"owner")).id);
+  const chat = await emp.chat("owner");
+  const id: string = (await emp.execute("", {action:"add",kind:"todo",text,workKind})).value.id;
+  const settings = (flags: Record<string,unknown>, who = actor) => emp.control({action:"settings", ...flags}, undefined, true, undefined, who);
+  const enable = () => settings({useNewScheduler:true,experimentalAlignment:true});
+  const run = async () => {
+    await emp.update(s => { emp.task(s,id).status = "running"; });
+    emp.busy.set(id, {computer:false,session:""});
+    await emp.run((await emp.findTask(id))!);
+    emp.busy.delete(id);
+    return (await emp.findTask(id))!;
+  };
+  const log = async () => store.messages((await emp.findTask(id))!.workSession!);
+  const notices = async () => (await store.messages(chat.id)).filter(m => m.progress && m.text?.includes("需求理解 · V"));
+  return {store, engine, emp, chat, id, settings, enable, run, log, notices};
+}
+
+test("per-BOT experiment requires an active manager, normalizes off and cannot be smuggled into creation", async t => {
+  const {settings,emp,enable,store} = await fixture(t);
+  assert(!((await emp.profile()).experimentalAlignment));
+  await assert.rejects(settings({experimentalAlignment:true}), /新版调度器/);
+  await assert.rejects(settings({useNewScheduler:true,experimentalAlignment:"yes"}), /布尔值/);
+  assert(!(await emp.profile()).useNewScheduler);
+  await assert.rejects(settings({experimentalAlignment:false},{...actor,actorId:"outsider"}), /管理权限/);
+  await assert.rejects(emp.control({action:"settings",experimentalAlignment:false}), /管理权限/);
+  await enable();
+  assert((await emp.profile()).experimentalAlignment);
+  await settings({useNewScheduler:false});
+  await settings({useNewScheduler:true});
+  assert(!(await emp.profile()).experimentalAlignment);
+  await store.run("UPDATE web_users SET role='viewer' WHERE id='owner'");
+  await assert.rejects(settings({experimentalAlignment:true}), /管理权限/);
+});
+
+for (const mode of ["legacy","v2","trial"]) test("simple work stays single-turn and gated: " + mode,async t => {
+  const {engine,enable,settings,run,store,notices} = await fixture(t);
+  if (mode === "trial") await enable();
+  if (mode === "v2") await settings({useNewScheduler:true});
+  let turns = 0, offered = false, guided = false;
+  engine.providers.chat = async (_model,_system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
+    if(scene === "delivery-review") return reply({passed:true,basis:"answer",refs:[],missing:[]});
+    offered = !!defs.find(d => d.name === "task_progress")?.parameters.properties.alignment;
+    guided = rows.some(m => m.text?.includes("渐进式需求对齐"));
+    if (++turns > 2) throw Error("unexpected retry");
+    return done();
+  };
+  const task = await run();
+  assert.equal(task.status,"done");
+  assert.equal(turns,1);
+  assert.equal(offered,mode==="trial");
+  assert.equal(guided,offered);
+  assert.equal(supportsAlignment(await store.session(task.workSession!)),offered);
+  assert(!task.requirementHistory);
+  assert.equal((await notices()).length,0);
+});
+
+test("alignment persists once, sends a draft without stopping, steers the original task and audits the new interpretation",async t => {
+  const {engine,enable,run,emp,chat,store,id,notices,log} = await fixture(t,"general","为任务管理写说明"+"。".repeat(4400)+"末尾约束保留历史");
+  await enable();
+  const source = await store.append(chat.id,{role:"user",actorId:"owner",text:"请按需求展示任务，例子不能当作全部范围"});
+  await emp.updateTask(id,job=>{job.chatSource={session:chat.id,seq:source.seq};job.chatSourceSeqs=[source.seq!];});
+  let main=0;
+  const audits:any[] = [], views:string[] = [];
+  const plan = [{content:"生成文案示例",status:"completed"},{content:"定稿",status:"in_progress"}];
+  engine.providers.chat = async (_model,_system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
+    if (scene==="delivery-review") {
+      audits.push(JSON.parse(rows[0].text!));
+      return reply({passed:true,basis:"answer",refs:[],missing:[]});
+    }
+    views.push(rows.map(r=>r.text).join("\n"));
+    switch (++main) {
+      case 1: return call("scope","task_progress",{message:"确定目标",alignment:{...interpretation,preview:"示例文案"},plan});
+      case 2: return call("retry","task_progress",{message:"同一版重试",alignment:{...interpretation,preview:"示例文案"}});
+      case 3: return call("draft","task_progress",{message:"初稿，请查看",stepOutput:{step:1,text:"初稿：在同一个入口查看各阶段报告。"}});
+      case 4:
+        await emp.control({action:"resume",id,text:"包括历史任务"},undefined,true,undefined,actor);
+        return call("interrupted","task_progress",{message:"过期结果",alignment:{...interpretation,goal:"过期目标"}});
+      case 5: return call("new","task_progress",{message:"补充历史任务",alignment:update,plan:plan.map(p=>({...p,status:"completed"}))});
+      case 6: return done();
+      default: throw Error("extra turn " + main);
+    }
+  };
+  const task=await run();
+  assert.equal(task.status,"done",JSON.stringify((await log()).slice(-8).map(m=>[m.name,m.text?.slice(-320)])));
+  assert.match(views[0],/例子不能当作全部范围/);
+  assert.deepEqual(task.requirementHistory?.map(v=>[v.version,v.goal]),[[1,interpretation.goal],[2,update.goal]]);
+  assert.deepEqual((await notices()).map(m=>m.tasks?.[0].id),[id,id]);
+  assert.equal((await store.messages(chat.id)).filter(m=>m.stepOutput).length,1);
+  assert.equal(audits.length,1);
+  assert.equal(audits[0].alignment.understanding.version,2);
+  assert.match(audits[0].alignment.original,/例子不能当作全部范围/);
+  assert.match(audits[0].user,/末尾约束保留历史/);
+  assert.match(audits[0].supplement,/包括历史任务/);
+  assert.equal(requirementView(task,true,true).requirementHistory?.length,1);
+  assert.equal(requirementView(task,false).requirementHistory,undefined);
+  assert.equal((await emp.taskDetail(id))?.requirementHistory?.length,2);
+});
+
+test("combined preview and updated understanding post a single message and retry cleanly", async t => {
+  const {engine,enable,run,notices,store,chat}=await fixture(t);
+  await enable();
+  let turn=0;
+  engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+    if(scene==="delivery-review") return reply({passed:true,basis:"answer",refs:[],missing:[]});
+    if(++turn<=2) return call("draft"+turn,"task_progress",{
+      message:"初稿供查看",alignment:interpretation,plan:[{content:"示例",status:"completed"}],
+      stepOutput:{step:1,text:"把相关任务放在一个入口。"},
+    });
+    if(turn===3) return done();
+    throw Error("unexpected retry");
+  };
+  const result=await run();
+  assert.equal(result.status,"done");
+  assert.equal((await notices()).length,1);
+  assert((await notices())[0].stepOutput);
+  assert.equal((await store.messages(chat.id)).filter(m=>m.stepOutput).length,1);
+});
+
+test("a genuine choice waits once, answer supersedes the proposal and only the current version reaches specialists",async t=>{
+  const {engine,enable,run,emp,id,notices,log,store}=await fixture(t);
+  await enable();
+  await emp.control({action:"resume",id,text:"必须保留导出功能"},undefined,true,undefined,actor);
+  let turns=0;
+  engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+    if(scene==="delivery-review") return reply({passed:true,basis:"answer",refs:[],missing:[]});
+    switch (++turns) {
+      case 1: return ask();
+      case 2: return call("after","task_progress",{message:"按选择调整",alignment:update});
+      case 3: return done();
+      default: throw Error("unexpected retry");
+    }
+  };
+  const waiting=await run();
+  assert.equal(waiting.status,"waiting",JSON.stringify((await log()).slice(-3).map(m=>m.text?.slice(-300))));
+  assert(waiting.waitingAssist?.options?.[0].recommended);
+  assert.equal(currentUnderstanding(waiting),undefined);
+  assert.equal((await notices()).length,0);
+  await emp.control({action:"answer",id,text:"同一任务卡内分阶段"},undefined,true,undefined,actor);
+  const result=await run();
+  assert.equal(result.status,"done",JSON.stringify((await log()).slice(-4).map(m=>m.text?.slice(-180))));
+  assert.equal(result.workSession,waiting.workSession);
+  assert.equal(currentUnderstanding(result)?.version,2);
+  const context=await alignmentContext(store,(await store.session(result.workSession!))!,result);
+  assert.match(context?.earlierInputs || "",/必须保留导出功能/);
+  const brief=await buildPhaseContextBrief(store,result.workSession,{role:"browser_agent",task:result});
+  assert.match(brief,/补上历史任务/);
+  assert.equal((await notices()).length,1);
+});
+
+for (const key of ["useNewScheduler","experimentalAlignment"]) test("turning off "+key+" disables an opted-in worker without changing the cached prefix",async t=>{
+  const {engine,enable,settings,run,store,emp,id,notices,log}=await fixture(t);
+  await enable();
+  let main=0, packet:any;
+  const prefixes=new Set<string>();
+  engine.providers.chat=async (_m,system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+    if(scene==="delivery-review") {packet=JSON.parse(rows[0].text!); return reply({passed:true,basis:"answer",refs:[],missing:[]});}
+    prefixes.add(JSON.stringify([system,defs]));
+    switch(++main){
+      case 1: return call("first","task_progress",{message:"初步理解",alignment:interpretation});
+      case 2: {
+        await settings({[key]:false});
+        return call("late","task_progress",{message:"过期回执",alignment:update});
+      }
+      case 3: return done();
+      default: throw Error("extra turn");
+    }
+  };
+  const job=await run();
+  assert.equal(job.status,"done",JSON.stringify((await log()).slice(-3)));
+  assert.equal((await notices()).length,1);
+  assert.equal(prefixes.size,1);
+  assert(!packet.alignment);
+  assert.equal((await emp.findTask(id))?.requirementHistory?.length,1);
+  assert.equal(await alignmentContext(store,(await store.session(job.workSession))!,job),undefined);
+  assert.doesNotMatch(await buildPhaseContextBrief(store,job.workSession,{role:"browser_agent",task:job}),/## 当前需求理解/);
+});
+
+test("coding consult checks goal and counterexample first; planner, verifier and audit see the same version",async t=>{
+  const {run,enable,engine,log}=await fixture(t,"coding","检查任务调度代码");
+  await enable();
+  let n=0;
+  const seen:string[]=[];
+  engine.providers.chat=async (_m,_s,rows,_d,_a,_e,_k,_c,_defer,_scope,scene)=>{
+    if(scene==="planner" || scene==="verifier"){
+      const packet=JSON.parse(rows.findLast(r=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,""));
+      seen.push(scene+":"+packet.alignment.understanding.counterexample);
+      if(scene==="planner")return reply({approach:"核对代码",criteria:[{decision:"核对入口",acceptance:"定位入口"}]});
+      const check=JSON.parse(packet.question.split("以下均为数据：\n").at(-1));
+      return reply({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"确认入口",refs:[check.receipts[0].ref]}))});
+    }
+    if(scene==="delivery-review") {
+      const packet=JSON.parse(rows[0].text!);
+      seen.push("audit:"+packet.alignment.understanding.counterexample);
+      return reply({passed:true,basis:"receipts",refs:[packet.receipts[0].ref],missing:[]});
+    }
+    switch(++n){
+      case 1: return call("early","consult",{role:"planner",question:"开始规划"});
+      case 2: return call("scope","task_progress",{message:"明确目的",alignment:interpretation});
+      case 3: return call("planner","consult",{role:"planner",question:"按当前需求规划"});
+      case 4: return call("read","read",{path:join(process.cwd(),"web/src/task-status.js")});
+      case 5: return done();
+      default: throw Error("extra turn");
+    }
+  };
+  const task=await run(), rows=await log();
+  assert.match(rows.find(m=>m.name==="consult")?.text || "",/alignment_needed/);
+  assert.equal(task.status,"done",JSON.stringify(rows.slice(-6).map(m=>[m.name,m.text?.slice(-340)])));
+  assert.deepEqual(seen,["planner","verifier","audit"].map(role=>role+":"+interpretation.counterexample));
+  const oldKey=codingAdviserScope(task);
+  addUnderstanding(task,update);
+  assert.notEqual(oldKey,codingAdviserScope(task));
+});

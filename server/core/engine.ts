@@ -31,6 +31,7 @@ import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
 import { archivedResult, compactPhaseResult, governToolText, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisLowThinkingModel, polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
+import { alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
 import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
@@ -3207,6 +3208,7 @@ export class Engine {
         }
       };
       let cachedAssigned: Task | undefined;
+      let alignmentState: number | "off" | undefined;
       // Only legacy V1 sessions plan eagerly at Turn 0; V2 lets the coordinator fetch specs and set up
       // repos first, then invoke the read-only planner via consult() or automatically before mutations.
       if (codingGate && !session.codingDesignV2 && session.taskId) {
@@ -3234,6 +3236,7 @@ export class Engine {
           tools.actorId = m.actorId;
           await this.store.append(key, redactMessage({ ...m, runtime: "steer" }, redact));
           await this.consumeWorkSteer(session, m);
+          if (session.alignmentV1) cachedAssigned = undefined;
           emit("steer", m);
         }
         if (coordinator) {
@@ -3617,7 +3620,17 @@ export class Engine {
         const activeBgNotice = !wrapUpTurn && liveBashIds.length
           ? `[活跃后台作业] 当前仍有后台作业在运行：bash job_id=${JSON.stringify(liveBashIds)}（可用 bash_poll(job_id=..., wait=0) 查看或 kill=true 终止）。若无需干预，正常推进或结束本拍等待自动交付即可。`
           : "";
-        const combinedPhaseNotice = [phaseNotice, activeBgNotice, tools.deliveryReview?.early?.notice()].filter(Boolean).join("\n");
+        let alignmentHint = "";
+        if (supportsAlignment(session) && assigned && employeeProfile) {
+          tools.alignmentRevision = alignmentEnabled(employeeProfile) ? assigned.revision || 0 : undefined;
+          const next = tools.alignmentRevision ?? "off";
+          if (alignmentState !== next) {
+            alignmentHint = next === "off" ? "需求对齐实验已停用，忽略此前的对齐流程，不填写 alignment，按用户原要求继续。"
+              : redact.text(alignmentNotice(assigned, await originalRequest(this.store, assigned, employeeProfile)));
+            alignmentState = next;
+          }
+        }
+        const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, tools.deliveryReview?.early?.notice()].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
         let nativeFallback = false;
         const prepareView = async () => {
@@ -4119,6 +4132,9 @@ export class Engine {
           return;
         }
         const settled = new Set<number>(), calls = reply.calls;
+        // Refresh the plan/understanding on the next turn without loading the task for unrelated tool calls.
+        if (session.alignmentV1 && calls.some(c => c.name === "task_progress" || c.name === "task_ask_user"))
+          cachedAssigned = undefined;
         let codingReview: Outcome | undefined;
         if (codingGate && assigned) {
           const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson") &&

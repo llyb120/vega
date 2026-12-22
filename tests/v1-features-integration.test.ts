@@ -642,6 +642,9 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     const aliceProfile0 = await alice.get(`/employees/${botId}`);
     assert.equal(aliceProfile0.status, 200);
     assert.equal(aliceProfile0.body.useNewScheduler, false);
+    assert.equal("experimentalAlignment" in aliceProfile0.body, false);
+    assert.notEqual((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 200);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "stop", experimentalAlignment: true })).status, 403);
     assert.equal((await bob.get(`/employees/${botId}`)).status, 404);
     assert.equal((await admin.get(`/employees/${botId}`)).status, 404);
 
@@ -667,6 +670,10 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     const aliceProfileOn = await alice.get(`/employees/${botId}`);
     assert.equal(aliceProfileOn.status, 200);
     assert.equal(aliceProfileOn.body.useNewScheduler, true);
+    assert.equal(aliceProfileOn.body.experimentalAlignment, false);
+    assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 200);
+    assert.equal((await alice.get(`/employees/${botId}`)).body.experimentalAlignment, true);
+    assert.equal((await reader.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 403);
     const artifactsOn = await alice.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`);
     assert.equal(artifactsOn.status, 404);
     assert.equal((await bob.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`)).status, 404);
@@ -704,6 +711,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal(viewerOwnedProfile.status, 200);
     assert.equal(viewerOwnedProfile.body.canManage, false);
     assert.equal("useNewScheduler" in viewerOwnedProfile.body, false);
+    assert.equal("experimentalAlignment" in viewerOwnedProfile.body, false);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true })).status, 403);
     assert.equal((await alice.get(`/employees/${botId}/tasks/${taskId}/artifacts`)).status, 403);
     await instance.store.run("UPDATE web_users SET role='operator' WHERE id=?", alice.id);
