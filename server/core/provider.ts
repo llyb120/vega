@@ -497,11 +497,14 @@ function modelWithAuxCacheRetention(
 }
 const hash = (v: any) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
+/** Compare underlying model selection identity ignoring reasoning-effort `/variant/...` suffixes (preserves scope/provider/model isolation). */
+const selectionBase = (selection?: string) => (selection ? selection.split("/variant/")[0] : "");
+const sameModelBase = (a?: string, b?: string) => Boolean(a && b && selectionBase(a) === selectionBase(b));
 // Project the same fields as the Responses encoder; host annotations can arrive after the checkpoint.
 const historyHash = (rows: Message[], model: Model) => hash(rows.map(m => ({
   role: m.role, text: m.text || "", callId: m.callId,
   calls: m.calls?.length ? m.calls.map(({ id, name, arguments: args }) => [id, name, args]) : undefined,
-  reasoning: (m.model === model.selection ? m.opaque || [] : []).filter(v => v.type === "reasoning").map(({ id, ...wire }) => wire),
+  reasoning: (sameModelBase(m.model, model.selection) ? m.opaque || [] : []).filter(v => v.type === "reasoning").map(({ id, ...wire }) => wire),
   images: (m.images || []).map(im => model.supportsImages ? [im.mime, im.data || im.blobId || im.path || im.url] : null),
 })));
 const callID = (value: string) =>
@@ -656,7 +659,10 @@ export async function bodyFor(
           is_error: !!m.error,
         });
       } else {
-        if (m.model === model.selection) {
+        const anthropicThinkingDisabled =
+          (["none", "off"].includes(options.reasoning_effort) && model.options.supportsThinkingToggle !== false) ||
+          model.options.thinking?.type === "disabled";
+        if (m.model === model.selection || (!anthropicThinkingDisabled && sameModelBase(m.model, model.selection))) {
           content.push(
             ...(m.opaque || []).filter((v) =>
               ["thinking", "redacted_thinking"].includes(v.type),
@@ -851,7 +857,7 @@ export async function bodyFor(
         continue;
       }
       flushToolImages();
-      if (m.model === model.selection)
+      if (sameModelBase(m.model, model.selection))
         items.push(...(m.opaque || [])
           .filter((v) => v.type === "reasoning")
           .map(({ id, ...item }) => item));
@@ -1369,7 +1375,6 @@ export class Providers {
     }
     const resumable = !!session && responsesContinuationAllowed(model);
     const scope = resumable && hash({
-        scene,
         providerScope: model.providerScope || (isUserScopedSelection(model.selection) ? "user" : "system"),
         providerUserId: model.providerUserId || "",
         base: model.baseURL,
