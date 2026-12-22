@@ -116,6 +116,17 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
     assert.equal(done.interimDelivery,undefined);const history=await store.messages(chat.id);
     assert.equal(history.filter(m=>m.interimVersion).length,mode==="unsupported" || mode==="legacy"?0:1);
     assert.equal(history.filter(m=>m.delivery).length,1);
+    if (mode !== "legacy") {
+      const versions = done.deliveryVersions!;
+      assert.deepEqual(versions.map(v => v.status), ["gaps", mode === "accept" ? "accepted" : "final"]);
+      const notices = history.filter(m => m.deliveryVersion);
+      assert.deepEqual(notices.map(m => m.deliveryVersion?.id), versions.map(v => v.id));
+      assert(!notices[0].text?.includes(fake));
+      const first = await emp.deliveryVersion(taskId, versions[0].id);
+      const last = await emp.deliveryVersion(taskId, versions[1].id);
+      assert(first && !first.download && first.text === fake);
+      assert(last && !last.download && !last.text.includes(fake));
+    }
     if(mode==="legacy"){
       assert.equal(reviews,1);
       assert.equal((await store.session(done.workSession!)).asyncCoordinator,undefined);

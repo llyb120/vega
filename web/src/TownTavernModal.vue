@@ -141,6 +141,7 @@ onBeforeUnmount(() => {
             <ChatMessage
               v-else
               :message="msg"
+              :hide-delivery-versions="readonly && !empMap.get(msg.author?.id)?.mine"
               :avatars="avatars"
               :viewer-id="viewerId"
               :group-id="groupId"

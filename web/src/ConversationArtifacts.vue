@@ -31,10 +31,10 @@ async function refresh() {
   }
 }
 watch(() => JSON.stringify([props.employeeId, props.task.id,
-  [...props.chainTasks, props.task].map(t => [t.id, t.status, t.stepOutputs?.length, t.finishedAt])]), refresh, { immediate: true });
+  [...props.chainTasks, props.task].map(t => [t.id, t.status, t.stepOutputs?.length, t.finishedAt, t.deliveryVersions?.at(-1)])]), refresh, { immediate: true });
 onBeforeUnmount(() => request?.abort());
 const total = computed(() => index.value?.stages.reduce((sum, s) =>
-  sum + Number(s.report) + s.files.length + Number(!!s.preview) + s.steps.length, 0));
+  sum + Number(s.report) + s.files.length + Number(!!s.preview) + s.steps.length + (s.deliveryVersions?.length || 0), 0));
 </script>
 
 <template>

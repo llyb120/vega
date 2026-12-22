@@ -56,6 +56,7 @@ jobs:
           tests/async-coordinator.test.ts
           tests/early-review.test.ts
           tests/delivery-review.test.ts
+          tests/delivery-diff.test.ts
           tests/interim-delivery.test.ts
           tests/reviewed-partial-delivery.test.ts
           tests/coding-interim-preview.test.ts
@@ -93,4 +94,6 @@ jobs:
           node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
             tests/task-assist-choice-browser.test.ts \
             tests/employee-session-toolbar-browser.test.ts \
-            tests/interim-delivery-browser.test.ts
+            tests/interim-delivery-browser.test.ts \
+            tests/delivery-versions-browser.test.ts \
+            tests/task-artifacts-tab.test.ts

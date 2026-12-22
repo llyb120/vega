@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { browserObservations, DeliveryReview, isNewWork } from "../server/core/delivery-review";
+import { addReviewReminder, browserObservations, DELIVERY_REVIEW_RULES, DeliveryReview, isNewWork } from "../server/core/delivery-review";
+import { resolveModel } from "../server/core/config";
+import { bodyFor } from "../server/core/provider";
 import { browserCitations } from "../server/core/review-browser-citations";
 import type { Proof } from "../server/core/delivery-review";
 import { Store, type Message } from "../server/core/store";
@@ -10,6 +12,8 @@ import type { Task } from "../server/core/employee";
 
 const delivery = { evidence: "核实过页面", summary: "已完成", body: "", files: [], waived: [] as string[] };
 const verdict = (refs: string[], basis = "receipts") => JSON.stringify({ passed: true, refs, basis, missing: [] });
+const longGoal = "列出原始数据。\n" + "要求描述。".repeat(1000) + "🌎 交付时必须附日期列。";
+const longSupplement = "\n用户补充：保留取消记录。\n" + "附加说明。".repeat(600) + "\n用户补充：输出 CSV。";
 
 async function fixture() {
   const store = await Store.open(":memory:");
@@ -169,14 +173,22 @@ test("a recheck cannot pass by citing only the old receipt", async () => {
   const { store, task, reviewer } = await fixture();
   try {
     const rows: Message[] = [{ role: "tool", name: "read", seq: 1, text: "订单页" }];
-    let calls = 0;
-    const review = reviewer(() => ++calls === 1
-      ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["缺库存页"] })
-      : verdict(["main#1"]));
+    task.text = longGoal;
+    task.answer = longSupplement;
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      return inputs.length === 1
+        ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["缺库存页"] })
+        : verdict(["main#1"]);
+    });
     assert(!(await review.check(task, rows, delivery)).passed);
     rows.push({ role: "tool", name: "read", seq: 2, text: "商品页" });
     assert(!(await review.check(task, rows, { ...delivery, evidence: "m00001" })).passed);
-    assert.equal(calls, 2);
+    assert.equal(inputs.length, 2);
+    assert.deepEqual(inputs[1].newRefs, ["main#2"]);
+    assert.equal(inputs[1].user, longGoal);
+    assert.equal(inputs[1].supplement, longSupplement);
   } finally { await store.close(); }
 });
 
@@ -518,6 +530,9 @@ test("long evidence can point a recheck at an unsampled expert receipt without r
 test("section audit is lossless, bounded and rejects a gap in any part", async () => {
   const { store, task, root, signal, redact } = await fixture();
   try {
+    task.text = longGoal;
+    task.answer = longSupplement;
+    addReviewReminder(task, "等待空闲时重试");
     const body = "a".repeat(15999) + "🌎" + "\n### 要求\n" + "第二部分".repeat(4500) + "缺少日期";
     let peak = 0, active = 0;
     const inputs: any[] = [];
@@ -536,6 +551,7 @@ test("section audit is lossless, bounded and rejects a gap in any part", async (
     assert.equal(peak, 2);
     assert.equal(result.passed, false);
     assert.deepEqual(result.missing, ["末段缺少日期"]);
+    assert(inputs.every(p => p.user === longGoal && p.supplement === longSupplement));
     assert.equal(inputs.filter(p => !p.section.file).map(p => p.proposal.body).join(""), body);
     assert.equal(inputs.filter(p => p.section.file).map(p => p.proposal.body).join(""), text);
     assert(inputs.every(p => p.proposal.body.isWellFormed() && p.proposal.body.length <= 16000 && !p.proposal.files[0].report));
@@ -545,11 +561,15 @@ test("section audit is lossless, bounded and rejects a gap in any part", async (
 test("a revised report gets a full review with the original observations and previous gaps", async () => {
   const { store, task, reviewer } = await fixture();
   try {
+    task.text = longGoal;
+    task.answer = longSupplement;
     let count = 0;
     const review = reviewer(input => {
       count++;
       if (count === 1) return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["无依据的库存结论"] });
       if (input.type === "prior-gap-disposition") {
+        assert.equal(input.user, longGoal);
+        assert.equal(input.supplement, longSupplement);
         assert.equal(input.before.split("\n")[0], original.body);
         return JSON.stringify({ materialClaimCorrection: true });
       }
@@ -569,6 +589,46 @@ test("a revised report gets a full review with the original observations and pre
     assert((await review.check(task, rows, revised)).passed);
     assert.equal(count, 3);
   } finally { await store.close(); }
+});
+
+test("provider receives the entire redacted scope or the final review stays unavailable", async t => {
+  const { store, task, root, signal, redact } = await fixture();
+  t.after(() => store.close());
+  const secret = "private-test-value";
+  redact.add(secret);
+  task.text = longGoal + secret;
+  task.answer = longSupplement + secret;
+  addReviewReminder(task, "宿主的重试提示");
+  const model = resolveModel({
+    model: "audit/judge",
+    provider: { audit: { api: "openai-completions", baseURL: "https://example.test",
+      models: { judge: { limit: { context: 10000, output: 512 } } } } },
+  });
+  const payloads: any[] = [];
+  let calls = 0;
+  const review = new DeliveryReview(store, root, signal.signal, async input => {
+    calls++;
+    const { body } = await bodyFor(model, DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], []);
+    payloads.push(JSON.parse(body.messages.find((m: Message) => m.role === "user").content));
+    return verdict([], "answer");
+  }, redact);
+  const first = await review.check(task, [], delivery);
+  assert(!first.passed && "unavailable" in first);
+  assert.match(first.missing.join(""), /上下文/);
+  assert.equal(payloads.length, 0);
+
+  model.contextWindow = 32000;
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(payloads[0].user, longGoal + "[credential redacted]");
+  assert.equal(payloads[0].supplement, longSupplement + "[credential redacted]");
+  assert(!JSON.stringify(payloads).includes(secret));
+  addReviewReminder(task, "第二次宿主重试");
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(calls, 2);
+  task.text += "必须标明时区";
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(calls, 3);
+  assert(payloads[1].user.endsWith("必须标明时区"));
 });
 
 test("expert evidence keeps visible alternatives, their exact page and a separate archive probe", () => {
@@ -861,10 +921,11 @@ test("scopeReview supports earlier authenticated supplements, quote normalizatio
     });
     const stage2Proof = await store.append(stage2.id, { role: "tool", name: "browser_eval", text: "海外订单已核对 12 条" });
     const supp1 = "只查订单，海外取消";
-    const supp2 = "表格金额保留两位小数";
+    const supp2 = "表格金额保留两位小数。示例行原样显示：\n用户补充：示例值";
     const answer1 = "\n用户补充：" + supp1;
     const answer2 = answer1 + "\n用户补充：" + supp2;
     Object.assign(task, { revision: 2, lastSupplement: supp2, answer: answer2 });
+    addReviewReminder(task, "重试提示举例\n用户补充：继续");
     const rows: Message[] = [
       { role: "tool", seq: 1, name: "read", text: "早先读取" },
       { role: "user", seq: 2, phaseWork: { id: "w1", stage: stage1.id, coverage: true, readOnly: false,
@@ -884,6 +945,7 @@ test("scopeReview supports earlier authenticated supplements, quote normalizatio
     assert.equal(withEarlierQuote.passed, true);
     assert.deepEqual(seenInput.scopeSupplements, [supp1, supp2]);
     assert.equal(seenInput.latestInstruction, supp2);
+    assert.equal(seenInput.supplement, answer2);
     assert.deepEqual(withEarlierQuote.excluded, [{ id: "w1", quote: supp1 }]);
 
     // Resolving w1 with a fresh completed post-gap stage receipt passes and records resolved.
@@ -934,4 +996,129 @@ test("scopeReview supports earlier authenticated supplements, quote normalizatio
     assert.deepEqual(mixed.excluded, [{ id: "w1", quote: supp1 }]);
     assert.deepEqual(mixed.resolved, [{ id: "w_mid", refs: [stage2Ref] }]);
   } finally { await store.close(); }
+});
+
+test("each section expands its own sources and same-turn headers, preserving shared proof and conflicts", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "common table legend".repeat(35) }];
+  const bodies: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const seq = rows.length + 1;
+    rows.push(
+      { role:"assistant", seq, calls: [
+        { name:"read", id:"data" + i, arguments:{ path:"data-" + i } },
+        { name:"read", id:"head" + i, arguments:{ path:"header-" + i } },
+      ] },
+      { role:"tool", seq:seq + 1, callId:"data" + i, name:"read", text:"row " + i + " ".repeat(3000) + "middle-" + i + ".".repeat(3000) },
+      { role:"tool", seq:seq + 2, callId:"head" + i, name:"read", text:" ".repeat(700) + "units-" + i + ".".repeat(700) },
+    );
+    bodies.push(("## Section " + i + " main#" + (seq + 1) + "\n").padEnd(15999, "文") + "\n");
+  }
+  rows.push({ role:"tool", seq:14, name:"read", text:"conflicting later value" });
+  const prompts: any[] = [];
+  let chars = 0;
+  const review = reviewer(input => {
+    const i = input.section.index - 1;
+    prompts[i] = input;
+    chars += JSON.stringify(input).length;
+    return i === 3 ? JSON.stringify({ passed:false, basis:"receipts", refs:[], missing:["第四段不符"] }) :
+      verdict(["main#" + (3 + 3 * i)]);
+  });
+  const result = await review.check(task, rows, { ...delivery, evidence:"main#1", body:bodies.join("") });
+  assert.deepEqual(result.missing, ["第四段不符"]);
+  assert.equal(prompts.length, 4);
+  for (const [i, input] of prompts.entries()) {
+    assert.equal(input.proposal.body, bodies[i]);
+    const receipts = input.receipts;
+    assert.equal(receipts.find((r:any) => r.ref === "main#1").result, rows[0].text);
+    assert.equal(receipts.find((r:any) => r.ref === "main#14").result, rows.at(-1)!.text);
+    const text = JSON.stringify(receipts);
+    assert.match(text, new RegExp("middle-" + i));
+    assert.match(text, new RegExp("units-" + i));
+    assert.doesNotMatch(text, new RegExp("(middle|units)-" + ((i + 1) % 4)));
+  }
+  assert(chars < 125000, "repeated full sources displaced the section's own evidence");
+});
+
+test("long attachments are reviewed once in full while preview-only data keeps its original budget", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const data = "head" + "🌎中文".repeat(13000) + "tail";
+  const csv = "v,1\n".repeat(1200);
+  const prompts: any[] = [];
+  const review = reviewer(input => {
+    prompts[input.section.index - 1] = input;
+    return verdict([], "answer");
+  });
+  const files = review.files([{ name:"report.md", data:Buffer.from(data) }, { name:"results.csv", data:Buffer.from(csv) }]);
+  assert((await review.check(task, [], { ...delivery, files, body:"全文见附件" })).passed);
+  assert.equal(prompts.filter(p=>p.section.file==="report.md").map(p=>p.proposal.body).join(""), data);
+  for (const input of prompts) {
+    const [report, table] = input.proposal.files;
+    assert(report.text.startsWith("head") && report.text.endsWith("tail") && report.text.isWellFormed());
+    assert(Array.from(report.text).length <= 601);
+    assert.equal(report.truncated, true);
+    assert.equal(table.text, csv);
+    assert.equal(report.sha256, files[0].sha256);
+  }
+});
+
+test("failed or still running work alone cannot spend a final model call or block later successful evidence", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  let calls = 0;
+  const review = reviewer(() => { calls++; return verdict(["main#3"]); });
+  const rows: Message[] = [
+    { role:"tool", name:"bash", seq:1, error:true, text:"private error details" },
+    { role:"tool", name:"bash", seq:2, text:'{"running":true}' },
+  ];
+  const result = await review.check(task, rows, delivery);
+  assert.equal(calls, 0);
+  assert(!result.passed && !("unavailable" in result));
+  assert.match(result.missing.join(""), /main#1.*main#2/);
+  assert.doesNotMatch(result.missing.join(""), /private/);
+  rows.push({ role:"tool", name:"read", seq:3, text:"fresh" });
+  assert((await review.check(task, rows, delivery)).passed);
+  assert.equal(calls, 1);
+});
+
+test("identical background previews share text without merging references, targets or hidden changes", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [];
+  const add = (target: string, value = "unchanged") => {
+    const seq = rows.length + 1, id = "call" + seq;
+    rows.push({ role:"assistant", seq, calls:[{ name:"read", id, arguments:{ path:"/config", target } }] },
+      { role:"tool", name:"read", seq:seq+1, callId:id, text:"a".repeat(300) + value + "z".repeat(300) });
+  };
+  add("cloud");
+  add("cloud");
+  add("cloud");
+  add("client");
+  add("cloud", "changed");
+  const inputs: any[] = [];
+  const review = reviewer(input => { inputs.push(input); return verdict(["main#2"]); });
+  assert((await review.check(task, rows, { ...delivery, evidence:"main#6" })).passed);
+  const values = new Map<string, any>(inputs[0].receipts.map((r:any)=>[r.ref,r.result]));
+  assert.equal(values.size, 5);
+  assert.equal(values.get("main#6"), rows[5].text);
+  assert.equal(typeof values.get("main#10"), "string");
+  assert.equal(typeof values.get("main#8"), "string");
+  assert.equal(typeof values.get("main#4"), "string");
+  assert.deepEqual(values.get("main#2"), {sameResultAs:"main#4"});
+});
+
+test("a paragraph without inline citations retains the original evidence from a later bibliography", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const inputs: any[] = [];
+  const review = reviewer(input => { inputs[input.section.index - 1] = input; return verdict(["main#1"]); });
+  const source = "x".repeat(3000) + "归档权限已经关闭" + "z".repeat(2000);
+  const body = "核对结果显示归档权限已经关闭。".padEnd(15999, "文") + "\n参考资料 main#1";
+  const rows: Message[] = [{ seq:1, role:"tool", name:"read", text:source }, { seq:2, role:"tool", name:"read", text:"另有通用资料" }];
+  assert((await review.check(task, rows, { ...delivery, body, evidence:"main#2" })).passed);
+  assert.equal(inputs.length, 2);
+  assert(!inputs[0].proposal.body.includes("main#1"));
+  assert.equal(inputs[0].receipts.find((p:any)=>p.ref==="main#1").result, source);
 });

@@ -503,3 +503,26 @@ test("group option clicks bind the current question and retain existing viewer r
     assert.equal(result.status,"queued");
   } finally { await close(); }
 });
+
+test("group draft access checks current membership, role, task and source retirement on every read", async () => {
+  const { engine, store, employee, group, shared, close } = await fixture();
+  try {
+    const { saveDeliveryVersion } = await import("../server/core/delivery-versions");
+    const saved = await employee.update(async state =>
+      saveDeliveryVersion(store, employee.employeeId, employee.task(state, shared.id), "历史草稿正文", "gaps"));
+    const id = saved!.version.id;
+    const read = (user: typeof member, task = shared.id) =>
+      engine.groups.deliveryVersion(user, group.id, employee.employeeId, task, id);
+    assert.deepEqual(await read(member), { id, text: "历史草稿正文" });
+    const detail = await engine.groups.task(member, group.id, employee.employeeId, shared.id);
+    assert(!JSON.stringify(detail).includes("历史草稿正文"));
+    assert.equal(detail.deliveryVersions[0].id, id);
+    assert.equal((await engine.groups.task(viewer, group.id, employee.employeeId, shared.id)).deliveryVersions, undefined);
+    await assert.rejects(read(viewer), { statusCode: 403 });
+    await assert.rejects(read({ id: "not-a-member", role: "admin" }), /群聊不存在/);
+    await assert.rejects(read(member, "task-private"), { statusCode: 404 });
+    assert.equal(await employee.deliveryVersion("task-private", id), undefined);
+    await store.save("retired-session-context", shared.workSession!, { generation: "new", ids: [], sources: [] });
+    await assert.rejects(read(member), { statusCode: 404 });
+  } finally { await close(); }
+});

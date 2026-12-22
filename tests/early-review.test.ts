@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { EarlyReview } from "../server/core/early-review";
-import { DeliveryReview } from "../server/core/delivery-review";
+import { addReviewReminder, DeliveryReview } from "../server/core/delivery-review";
 import type { ReviewAttempt, ReviewRequest } from "../server/core/review-requests";
 import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Store, type Message, type Session } from "../server/core/store";
@@ -84,6 +84,11 @@ test("phase and coverage merge once, grounded in visible text, final still requi
 
 test("delta checks only new evidence, duplicate updates do not call a model and new requirements invalidate results", async t => {
   const { root, task, store, requests, finals, review, notify, tick } = await fixture(t);
+  task.text += "。具体约束".repeat(800) + "附版本日期";
+  const supplement = "\n用户补充：首批数据保留旧版本\n" + "范围说明".repeat(600) + "\n用户补充：再查现版";
+  task.lastSupplement = "再查现版";
+  task.answer = supplement;
+  addReviewReminder(task, "重试时请保留交付正文");
   const add = async (id: string) => {
     await store.append(root.id, { role: "tool", name: "read", text: id });
     await mainCoverage(store, root, task, { items: [{ id, status: "verified", evidence: id }], review: "检查范围" });
@@ -95,8 +100,10 @@ test("delta checks only new evidence, duplicate updates do not call a model and 
   await tick();
   await add("版本");
   assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.ref)), [["main#1"], ["main#2"]]);
-  task.revision = 1;
-  task.answer = "另查权限";
+  assert(requests.every(r => r.user === task.text && r.supplement === supplement));
+  // A change in an earlier amendment must invalidate the reviewed observations
+  // even if a restored task has the same revision and last supplement.
+  task.answer = supplement.replace("旧版本", "测试版本");
   assert((await review.check(task, await store.messages(root.id), delivery)).passed);
   assert.equal(finals[0].prechecked, undefined);
 });
@@ -339,7 +346,7 @@ test("a helper write keeps remote receipts through a host resume, never local ch
   assert.equal(attempts[0].verifiedReceipts, 2);
   assert.equal(attempts[1].reusedReceipts, 1);
   await early.close();
-  task.answer = "上次正文已保存，请重提交付";
+  addReviewReminder(task, "上次正文已保存，请重提交付");
   const finals: any[] = [];
   const ask: ReviewRequest = async raw => { finals.push(JSON.parse(raw)); return gap; };
   const restore = async () => {
@@ -405,7 +412,6 @@ test("an edit racing a batch cannot restore a stale read and changed raw observa
 });
 
 test("a resumed parallel review reuses only the completed and unchanged receipt-backed section", async t => {
-  const { addReviewReminder } = await import("../server/core/delivery-review");
   const { root, store, task, parent } = await fixture(t);
   const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "inventory" }];
   const proposal = { ...delivery, body: "a".repeat(16000) + "b".repeat(2000) };
@@ -445,4 +451,164 @@ test("a resumed parallel review reuses only the completed and unchanged receipt-
   task.answer = "补充新要求";
   await run();
   assert.deepEqual(calls, [1, 2, 1, 2, 1, 2, 1, 2]);
+});
+
+function recordTools(store: Store, root: Session, early: EarlyReview) {
+  let next = 0;
+  return async (name: string, args: Record<string, unknown>, value: Record<string, unknown>,
+    commandReceipt?: Message["commandReceipt"]) => {
+    const call = { id: "call-" + ++next, name, arguments: args };
+    await store.append(root.id, { role: "assistant", calls: [call] });
+    const row = await store.append(root.id, { role: "tool", name, callId: call.id, text: JSON.stringify(value), commandReceipt });
+    early.observe(root, [call], [{ value }]);
+    return "main#" + row.seq;
+  };
+}
+
+test("debounced checks review only newly completed check commands and their matching polls", async t => {
+  const { root, store, early, tick, requests } = await fixture(t);
+  const record = recordTools(store, root, early);
+  const finished = { exitCode: 0, output: "done" };
+  const first = await record("bash", { command: "npm test" }, finished);
+  await record("bash", { command: "ls" }, finished);
+  await record("bash", { command: "npm run lint", background: true }, { running: true, jobId: 19 });
+  await record("bash", { command: "uname", background: true }, { running: true, jobId: 23 });
+  await record("bash_poll", { job_id: 23 }, { ...finished, jobId: 23 });
+  const second = await record("bash_poll", { job_id: 19 }, { ...finished, jobId: 19 });
+  await tick();
+  assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.ref).sort()), [[first, second].sort()]);
+  assert.deepEqual(requests[0].checks.sort(), ["npm run lint", "npm test"]);
+
+  await record("bash", { command: "pwd" }, finished);
+  await record("bash_poll", { job_id: 99 }, { ...finished, jobId: 99 });
+  await tick();
+  assert.equal(requests.length, 1);
+});
+
+test("identical check results save a request without granting a new receipt or skipping changed checks", async t => {
+  const { root, task, store, early, review, tick, requests, finals } = await fixture(t);
+  const record = recordTools(store, root, early);
+  const args = { command: "npm test", target: "client", clientId: "one" };
+  const scope = { workspace: "project", cwd: "root", assigned: true, windows: false };
+  const output = "x".repeat(500) + "one" + "y".repeat(500);
+  let job = 0;
+  const check = async (arguments_ = args, text = output, workspace = scope.workspace) => {
+    const ref = await record("bash", arguments_, { exitCode: 0, output: text },
+      { exit: 0, scope: { ...scope, workspace }, job: ++job, identity: "host:" + job });
+    await tick();
+    return ref;
+  };
+  const first = await check();
+  const duplicate = await check();
+  assert.equal(requests.length, 1);
+  assert.equal(early.progress.checkedReceipts, 1);
+  await review.check(task, await store.messages(root.id), { ...delivery, evidence: [first, duplicate].join(" ") });
+  assert.deepEqual(finals[0].prechecked, [first]);
+
+  const otherClient = await check({ ...args, clientId: "two" });
+  const otherWorkspace = await check(args, output, "other-project");
+  const otherCommand = await check({ ...args, command: "npm test -- two" });
+  const changedResult = await check(args, output.replace("one", "two"));
+  await record("edit", { path: "app.ts" }, { ok: true });
+  const afterEdit = await check();
+  await record("bash", { command: "generate-config" }, { exitCode: 0 });
+  const afterShell = await check();
+  task.revision = 1;
+  const afterRevision = await check();
+  early.phase(root.id, "测试证明完整交付 " + afterRevision);
+  await tick();
+  assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.ref)),
+    [first, otherClient, otherWorkspace, otherCommand, changedResult, afterEdit, afterShell, afterRevision, afterRevision].map(ref => [ref]));
+});
+
+test("an in-flight coverage repeat leaves the second slot free for new items in the same batch", async t => {
+  const { root, task, store, early, notify, tick, requests, respond } = await fixture(t);
+  const finish: (() => void)[] = [];
+  respond(async input => new Promise(resolve => { finish.push(() => resolve(accept(input))); }));
+  const cover = async (id: string) => {
+    await store.append(root.id, { role: "tool", name: "read", text: id });
+    await mainCoverage(store, root, task, { items: [{ id, status: "verified", evidence: id }] });
+    notify(root); // An unspecified item id requests all verified entries, including the active one.
+    await tick();
+  };
+  await cover("配置");
+  await cover("版本");
+  assert.deepEqual(requests.map(r => r.receipts.map((p: any) => p.ref)), [["main#1"], ["main#2"]]);
+  assert.equal(early.progress.running, 2);
+  for (const resolve of finish) resolve();
+  await tick(0);
+  assert.equal(early.progress.checkedReceipts, 2);
+});
+
+test("a failing rerun supersedes a check while its precheck is pending", async t => {
+  const { root, store, early, tick, requests, respond } = await fixture(t);
+  const record = recordTools(store, root, early);
+  let finish!: () => void;
+  respond(async input => new Promise(resolve => { finish = () => resolve(accept(input)); }));
+  const args = { command: "npm test" };
+  await record("bash", args, { exitCode: 0, output: "passed" });
+  await tick();
+  assert.equal(requests.length, 1);
+  await record("bash", args, { exitCode: 1, output: "failed" });
+  finish();
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.equal(early.progress.checkedReceipts, 0);
+});
+
+test("a failing rerun also revokes a completed hint without discarding unrelated checks", async t => {
+  const { root, store, task, early, tick, review, finals } = await fixture(t);
+  const record = recordTools(store, root, early);
+  const first = await record("bash", { command:"npm test" }, { exitCode:0 });
+  const lint = await record("bash", { command:"npm run lint" }, { exitCode:0 });
+  await tick();
+  assert.equal(early.progress.checkedReceipts, 2);
+  const failed = await record("bash", { command:"npm test" }, { exitCode:1 });
+  await review.check(task, await store.messages(root.id), delivery);
+  assert.deepEqual(finals[0].prechecked, [lint]);
+  assert(finals[0].receipts.some((p: any) => p.ref === first));
+  assert(finals[0].receipts.some((p: any) => p.ref === failed && !p.ok));
+});
+
+test("repeated provider failures briefly suppress speculation without delaying final review or replaying the backlog", async t => {
+  const { task, store, early, review, phase, tick, requests, finals, respond } = await fixture(t);
+  const child = await phase();
+  const update = async () => {
+    const row = await store.append(child.id, { role:"tool", name:"read", text:"result " + requests.length });
+    early.phase(child.id, "check " + child.id + "#" + row.seq);
+    await tick();
+  };
+  respond(async () => { throw Error("provider outage"); });
+  for (let i = 0; i < 6; i++) await update();
+  assert.equal(requests.length, 2);
+  assert.equal(early.progress.pending, 0);
+  assert((await review.check(task, [], delivery)).passed);
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].prechecked, undefined);
+  await tick(30000);
+  assert.equal(requests.length, 2);
+  respond(async input => accept(input));
+  await update();
+  assert.equal(requests.length, 3);
+  assert.equal(early.progress.checkedReceipts, 1);
+});
+
+test("JSON in stdout cannot move a poll between commands or across host restarts", async t => {
+  const { root, store, early, tick, requests } = await fixture(t);
+  const record = recordTools(store, root, early);
+  const launch = (command: string, job: number) => record("bash", { command, background:true },
+    { running:true, jobId:job }, { job, running:true, identity:"boot:" + job });
+  await launch("npm test", 12);
+  await launch("uname", 16);
+  await record("bash_poll", { job_id:16 }, { jobId:12, exitCode:0 }, { job:16, exit:0, identity:"boot:16" });
+  await tick();
+  assert.equal(requests.length, 0);
+  const ref = await record("bash_poll", { job_id:12 }, { jobId:16, exitCode:0 }, { job:12, exit:0, identity:"boot:12" });
+  await tick();
+  assert.deepEqual(requests.map(r=>r.checks), [["npm test"]]);
+  assert.equal(requests[0].receipts[0].ref, ref);
+  await launch("npm run lint", 19);
+  await record("bash_poll", { job_id:19 }, { jobId:19, exitCode:0 }, { job:19, exit:0, identity:"new:19" });
+  await tick();
+  assert.equal(requests.length, 1);
 });
