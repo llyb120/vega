@@ -565,3 +565,28 @@ test("extended coverage prefers the same quoted label with matching row values",
   assert.equal(item.evidence, "Example Standard");
   assert.throws(() => mergeCoverage(empty(), delta, rows), /成功工具/);
 });
+
+test("only optional, investigated general research may remain inconclusive", () => {
+  const research = { research: true };
+  const optional = { id: "后台筛选", optional: true };
+  const unknown = { ...optional, status: "unconfirmed", evidence: "订单筛选", reason: "只查了公开的订单页" };
+  const update = (state: Coverage, item: object, rows = obs) =>
+    mergeCoverage(state, { items: [item] }, rows, true, research);
+  const required = update(empty(), { id: optional.id });
+  assert.throws(() => update(required, unknown), /降低已有要求/);
+  assert.throws(() => update(required, { ...unknown, optional: undefined }), /非必要问题/);
+  assert.throws(() => update(empty(), { ...unknown, reason: "" }), /reason/);
+  assert.throws(() => update(empty(), unknown, [{ ...obs[0], error: true }]), /成功工具/);
+  assert.throws(() => mergeCoverage(empty(), { items: [unknown] }, obs));
+  assert.throws(() => mergeCoverage(empty(), { items: [unknown] }, obs, true));
+  const state = update(update(empty(), optional), { ...unknown, optional: undefined });
+  const summary = buildCoverageSummary(state);
+  assert.equal(summary.verified, 0);
+  assert.equal(summary.unconfirmed, 1);
+  assert.deepEqual(checkCoverage(summary), ["coverage_review"]);
+  assert.deepEqual(checkCoverage(buildCoverageSummary({ ...state, review: "交叉核对查询范围" })), []);
+  const resolved = update(state, { ...checked("订单"), id: optional.id });
+  assert.equal(buildCoverageSummary(resolved).verified, 1);
+  assert.equal(buildCoverageSummary(resolved).unconfirmed, undefined);
+  assert.throws(() => update(resolved, unknown), /非必要问题/);
+});

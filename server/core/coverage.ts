@@ -11,7 +11,9 @@ const WORK_SOURCES = new Set([
 // A row represents a check (e.g. page + panel + role), not necessarily a URL.
 export type CoverageItem = {
   id: string;
-  status: "pending" | "verified" | "blocked";
+  status: "pending" | "verified" | "blocked" | "unconfirmed";
+  optional?: true;
+  reason?: string;
   evidence?: string;
   seq?: number;
   /** Cross-phase anchors always include the host-validated stage, never a bare child seq. */
@@ -95,7 +97,7 @@ function observationLookup(rows: readonly Message[], since: number, extended: bo
 // Apply one atomic delta. Rediscovering an id without a status is idempotent.
 // Explicit pending reopens a check, e.g. after discovering a hidden panel.
 export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Message[], extended = false,
-  shared?: ReadonlyMap<string, Readonly<Message>>): Coverage {
+  options: { shared?: ReadonlyMap<string, Readonly<Message>>; research?: boolean } = {}): Coverage {
   const batch = delta.items ?? [];
   assert(Array.isArray(batch) && batch.length <= COVERAGE_BATCH, `coverage.items 每批最多 ${COVERAGE_BATCH} 项`);
   const items = new Map(current.items.map(i => [i.id, i]));
@@ -107,35 +109,44 @@ export function mergeCoverage(current: Coverage, delta: Obj, rows: readonly Mess
     assert(!seen.has(id), `同一批次重复 id ${id}`);
     seen.add(id);
     const old = items.get(id);
+    const optional = old ? old.optional : item.optional === true ? true : undefined;
+    if (item.optional != null) assert(typeof item.optional === "boolean" && (!item.optional ||
+      (extended && options.research && optional)), "仅普通调查可在首次登记时标记扩展问题，不能降低已有要求");
     if (old && item.status == null) continue;
     const status = item.status ?? "pending";
-    assert(status === "pending" || status === "verified" || status === "blocked", "coverage.status 无效");
+    const uncertain = status === "unconfirmed";
+    const needsReceipt = status === "verified" || uncertain;
+    assert(status === "pending" || needsReceipt || status === "blocked", "coverage.status 无效");
+    if (uncertain) assert(extended && options.research && optional && old?.status !== "verified",
+      "只有自行扩展且尚未证实的非必要问题可提交 unconfirmed，不能豁免用户要求或核心事实");
+    const reason = uncertain ? field(item.reason, 300, "reason") : undefined;
     let evidence = status === "pending" ? undefined : field(
       extended && typeof item.evidence === "string" ? item.evidence.replace(/[\r\n\t]+/g, " ") : item.evidence,
       extended ? EVIDENCE_LIMIT : 240, "evidence");
-    if (old?.status === status && old?.evidence === evidence && (!extended || status !== "verified")) continue;
+    if (old?.status === status && old?.evidence === evidence && (!extended || !needsReceipt)) continue;
     const ref = item.ref == null ? undefined : field(item.ref, 160, "ref");
-    const receipt = ref && shared?.get(ref);
-    if (ref) assert(extended && receipt && status === "verified", id + " 引用的回执不属于当前有效任务范围");
+    const receipt = ref && options.shared?.get(ref);
+    if (ref) assert(extended && receipt && needsReceipt, id + " 引用的回执不属于当前有效任务范围");
     // Never fall back to matching a local row when an explicit child ref was supplied.
-    const anchor = status === "verified"
-      ? (receipt ? observationLookup([receipt], 0, true) : source)(evidence!, !!receipt) : undefined;
+    const anchor = needsReceipt
+      ? (receipt ? observationLookup([receipt], 0, true) : source)(evidence!, !!receipt || uncertain) : undefined;
     const seq = anchor?.seq;
     if (anchor) evidence = anchor.evidence;
-    if (extended && batch.length > 1 && status === "verified" && !seq) {
+    if (extended && batch.length > 1 && needsReceipt && !seq) {
       // Keep the other receipts in the batch. Unsupported claims can never close the phase.
       unmatched = true;
       if (old?.status !== "pending") {
-        items.set(id, { id, status: "pending" });
+        items.set(id, { id, status: "pending", ...(optional && { optional }) });
         changed = true;
       }
       continue;
     }
-    assert(status !== "verified" || seq, `${id} 缺少本阶段成功工具回执中的原文；请引用短原文或截图 URL，无法确认则保留 pending`);
+    assert(!needsReceipt || seq, `${id} 缺少本阶段成功工具回执中的原文；请引用短原文或截图 URL，无法确认则保留 pending`);
     const fingerprint = receipt ? receiptDigest(receipt) : undefined;
     if (old && old.seq === seq && old.status === status && old.evidence === evidence && old.ref === ref &&
-        old.receiptDigest === fingerprint) continue;
+        old.receiptDigest === fingerprint && old.reason === reason) continue;
     items.set(id, { id, status, ...(evidence && { evidence }), ...(seq && { seq }),
+      ...(optional && { optional }), ...(reason && { reason }),
       ...(ref && { ref, receiptDigest: fingerprint }) });
     changed = true;
   }
@@ -157,8 +168,11 @@ export function getPendingItems(state: Coverage) {
 export function buildCoverageSummary(state: Coverage) {
   const pending = getPendingItems(state);
   const blocked = state.items.filter(item => item.status === "blocked");
+  const unconfirmed = state.items.filter(item => item.status === "unconfirmed");
   return {
-    total: state.items.length, verified: state.items.length - pending.length - blocked.length,
+    total: state.items.length, verified: state.items.length - pending.length - blocked.length - unconfirmed.length,
+    ...(unconfirmed.length && { unconfirmed: unconfirmed.length,
+      limits: unconfirmed.map(({ id, reason }) => ({ id, reason })) }),
     pending: pending.length, blocked: blocked.length, reviewed: !!state.review,
     next: pending.slice(0, 8).map(item => item.id),
     obstacles: blocked.slice(0, 3).map(item => ({ id: item.id, reason: item.evidence })),

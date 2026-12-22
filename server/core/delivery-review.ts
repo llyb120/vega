@@ -427,12 +427,12 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
   const { matches } = linkEvidence(task, result, "", evals, raw);
   // Bound preview text, never the index. An older extraction may be the only
   // record of a fact even when a later visit to that URL scored higher.
-  const indexed = new Map<string, { id: string; quote: string }[]>();
+  const indexed = new Map<string, { id: string; quote: string; unconfirmed?: string }[]>();
   for (const item of checks) {
     if (!item.seq || !item.evidence || item.ref) continue;
     const ref = stage + "#" + item.seq;
     const items = indexed.get(ref) || [];
-    items.push({ id: item.id, quote: item.evidence });
+    items.push({ id: item.id, quote: item.evidence, ...(item.status === "unconfirmed" && { unconfirmed: item.reason }) });
     indexed.set(ref, items);
   }
   const index = [...new Set([...byProof.keys(), ...matches.keys(), ...evals.reverse(), ...sources])].filter(p => !query ||
@@ -534,10 +534,11 @@ export function checkInventory(
   const byRef = new Map(proofs.filter(p => p.ok).map(p => [p.ref, p]));
   let lookups = 0;
   for (const item of coverage.items) {
-    if (item.status !== "verified") continue;
+    if (item.status !== "verified" && item.status !== "unconfirmed") continue;
     const proof = byRef.get(item.ref ?? source + "#" + item.seq);
     const origin = item.ref && shared?.get(item.ref);
-    if (!proof || (item.ref && (source !== "main" || !origin || origin.seq !== item.seq ||
+    if (!proof || (item.status === "unconfirmed" && (!item.optional || !item.reason || !item.evidence ||
+        !isSource(proof) || proof.navigationError)) || (item.ref && (source !== "main" || !origin || origin.seq !== item.seq ||
         !proof.tool.startsWith("browser_") || proof.navigationError || !isSource(proof) || receiptDigest(origin) !== item.receiptDigest))) {
       gaps.push(item.id + " 缺少本轮有效的核查回执");
       break;
@@ -817,6 +818,16 @@ export class DeliveryReview {
     }
     const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues, rows, shared);
     if (mainIssues.length) gapFor("main", mainIssues.join("；"), mainInventory);
+    // An inconclusive search never becomes a positive fact. Its source, scope,
+    // optionality and disclosure need independent review against the actual goal.
+    const limits = (source: string, coverage?: Coverage) => (coverage?.items || []).flatMap(i =>
+      i.status === "unconfirmed" ? [{ id: i.id, ref: i.ref || source + "#" + i.seq, quote: i.evidence, reason: i.reason }] : []);
+    const unresolved = [...limits("main", mainInventory), ...entries.flatMap(e =>
+      e && !delivery.waivedStages?.includes(e.stage.id) ? limits(e.stage.id, e.coverage) : [])]
+      .map((item, i) => ({ ...item, key: "U" + (i + 1) }));
+    if (unresolved.length && (design || task.workKind === "coding" || !this.session.asyncCoordinator))
+      gaps.push("编码和完整验收不能以扩展调查未确认代替");
+    const limitRefs = new Set(unresolved.map(u => u.ref));
     for (const [id, workId] of inventories) {
       const work = rows.find(m => m.phaseWork?.stage === id)?.phaseWork;
       gapFor(id, workId + " " + (work?.scope || "") + " 中断或缺少本轮核查清单，需核对原始回执");
@@ -899,10 +910,10 @@ export class DeliveryReview {
     // Explicit evidence applies to every section. A citation in a particular
     // paragraph needs its full source there, not in every other paragraph.
     // Keep the global view for rechecks, scope changes and special approvals.
-    const localCitations = parts.length > 1 && !scope.length && !delivery.waived.length &&
+    const localCitations = parts.length > 1 && !scope.length && !unresolved.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.prospectivePartial && !delivery.memoryCandidates?.length && (!failed || failed.grouped);
     const explicit = citedSources(proofs, evidence, reportText);
-    for (const p of proofs) if (imported.has(p.ref) && isSource(p)) explicit.add(p);
+    for (const p of proofs) if ((imported.has(p.ref) || limitRefs.has(p.ref)) && isSource(p)) explicit.add(p);
     const pageCandidates = browserChecks.length ? proofs.filter(p=>pageRefs.has(p.ref)) : [];
     const pageSamples = browserChecks.length ? [...new Set([
       ...browserMatches(pageCandidates, raw, browserChecks.map(c=>c.decision+" "+c.acceptance).join("\n")),
@@ -1017,7 +1028,7 @@ export class DeliveryReview {
     // a separate evidence group alongside the whole-report and workspace audit.
     // Keep the same two workers and shared deadline as long-form section review.
     const browser = (p: Proof) => p.tool.startsWith("browser_") || p.tool === "ui_capture_element";
-    const split = parts.length === 1 && anchors.size >= 8 && !delta && !scope.length && !delivery.waived.length &&
+    const split = parts.length === 1 && anchors.size >= 8 && !delta && !scope.length && !unresolved.length && !delivery.waived.length &&
       !delivery.waivedStages?.length && !delivery.memoryCandidates?.length && selected.some(p => isSource(p) && !browser(p));
     const jobs = split ? [parts[0], parts[0]] : parts;
     const resumable = this.early && jobs.length > 1 && !delta && !scope.length && !delivery.waived.length &&
@@ -1131,6 +1142,8 @@ export class DeliveryReview {
         ...goal,
         memoryCandidates: delivery.memoryCandidates,
         mainCoverage, ledger: pageGroup ? undefined : ledger, phases: phases.slice(-12),
+        ...(unresolved.length && { unresolved,
+          limitRule: "逐项核对 unresolved。仅当确属用户要求和必要事实以外的补充问题、有实查依据、已在交付中说明范围和未知且没有断言不存在时，在 acceptedLimits 数组列出对应 key。查全范围和必要问题不能排除，遗漏或证据不足应判未通过。通过须逐项确认。" }),
         ...(prechecked.length && { prechecked, finalCheck: "已预核这些原始回执的局部依据。只复核新增结论、差异和冲突，仍须对照原始回执检查最终正文、格式、完整性和全局覆盖。预审不证明交付通过。" }),
         ...(split ? { section: { index: index + 1, total: 2, focus: pageGroup
           ? "逐项核对正文中的网页事实、记录标识和截图引用。其他分段负责文件、命令、计算与全局验收。"
@@ -1209,6 +1222,11 @@ export class DeliveryReview {
             const fields = decisionFields(reply, citations);
             fields.refs = await citations.repair(fields.refs, valid, packet => requests.repairReferences(packet, index + 1));
             const decision = parseDecision(fields, valid, resolvedScope, prior.instruction);
+            if (decision.passed && unresolved.length && (!Array.isArray(fields.acceptedLimits) ||
+                !unresolved.every(u => fields.acceptedLimits.includes(u.key)))) {
+              return { passed: false, basis: "answer" as const, refs: [], missing: [
+                "请确认未核实项确属可选，披露实查范围和不确定性，必要问题须补证：" + unresolved.map(u => u.id).join("、")] };
+            }
             if (!decision.passed) {
               const tags = fields.repairs;
               if (Array.isArray(tags)) decision.repairs = tags.slice(0, 12).flatMap((tag: any) => {

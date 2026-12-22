@@ -210,7 +210,7 @@ export async function browserEvidenceSources(store: Store, root: Session, task: 
 export async function mainCoverage(store: Store, session: Session, task: Task, delta?: Obj) {
   assert(session.asyncCoordinator && !session.phaseRole && session.id === task.workSession, "任务会话已变化");
   const items: Obj[] = Array.isArray(delta?.items) ? delta.items : [];
-  const rows = items.some(i => i?.status === "verified" && !i.ref) ? await readRows(store, session.id) : [];
+  const rows = items.some(i => (i?.status === "verified" || i?.status === "unconfirmed") && !i.ref) ? await readRows(store, session.id) : [];
   const refs = new Set<string>(items.flatMap(i => typeof i?.ref === "string" ? [i.ref] : []));
   const shared = new Map<string, Readonly<Message>>();
   if (refs.size) {
@@ -226,7 +226,7 @@ export async function mainCoverage(store: Store, session: Session, task: Task, d
     const state: Coverage = brief.coverage?.cycle === cycle ? brief.coverage :
       { cycle, since: task.cycleBoundarySeq || 0, revision: 0, items: [] };
     if (!delta) return state;
-    const coverage = mergeCoverage(state, delta, rows, true, shared);
+    const coverage = mergeCoverage(state, delta, rows, true, { shared, research: task.workKind !== "coding" });
     if (coverage !== state) await store.save(TASK_BRIEF_KIND, session.id,
       { ...brief, taskId: session.taskId, coverage, updatedAt: Date.now() });
     return coverage;
@@ -251,9 +251,11 @@ export async function openPhaseCoverage(
   const run = {
     state: brief.coverage,
     async update(delta: Obj) {
-      const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified")
+      const rows = Array.isArray(delta.items) && delta.items.some((i: Obj) => i?.status === "verified" || i?.status === "unconfirmed")
         ? await readRows(store, stage.id) : [];
-      const next = mergeCoverage(run.state, delta, rows, stage.asyncCoordinator);
+      const next = mergeCoverage(run.state, delta, rows, stage.asyncCoordinator, {
+        research: !!task && task.workKind !== "coding" && stage.phaseRole === "browser_agent",
+      });
       if (next === run.state) return;
       await store.save(TASK_BRIEF_KIND, stage.id, { ...brief, coverage: next, updatedAt: Date.now() });
       run.state = next;

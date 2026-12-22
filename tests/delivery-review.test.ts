@@ -1447,3 +1447,29 @@ test("coordinator can cite a current expert receipt without a second fetch, and 
     await assert.rejects(cite());
   } finally { await store.close(); }
 });
+
+test("inconclusive extras need current receipts and independent acceptance of disclosed limitations", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    task.text = "月费是多少？";
+    const quote = "月费 30 元";
+    const row = await store.append(root.id, { role: "tool", name: "read", text: quote });
+    const delta = { items: [
+      { id: "月费", status: "verified", evidence: quote },
+      { id: "旧客户折扣", optional: true, status: "unconfirmed", evidence: quote, reason: "公开价目表只显示月费" },
+    ], review: "已核对当前价目表" };
+    await assert.rejects(mainCoverage(store, root, { ...task, workKind: "coding" }, delta));
+    await mainCoverage(store, root, task, delta);
+    const result = { ...delivery, body: "月费 30 元。公开价目表未能确认是否有旧客户折扣。" };
+    const judge = (acceptedLimits?: string[]) => reviewer(input => {
+      assert.equal(input.mainCoverage.verified, 1);
+      assert.equal(input.unresolved[0].ref, "main#1");
+      assert.equal(input.unresolved[0].id, "旧客户折扣");
+      return JSON.stringify({ ...JSON.parse(verdict(["main#1"])), acceptedLimits });
+    });
+    for (const keys of [undefined, ["U2"], ["U1"]])
+      assert.equal((await judge(keys).check(task, [row], result)).passed, keys?.[0] === "U1");
+    assert(!(await judge(["U1"]).check(task, [], result)).passed);
+    assert(!(await judge(["U1"]).check({ ...task, workKind: "coding" }, [row], result)).passed);
+  } finally { await store.close(); }
+});

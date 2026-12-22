@@ -1024,6 +1024,7 @@ export class Tools {
     const offersPhase = this.offersPhaseTools;
     const foregroundSecs = bashYieldSecs(this.session);
     const hasCoverage = !!this.coverage || (this.session.asyncCoordinator && offersPhase);
+    const research = this.session.asyncCoordinator && (!this.activePhaseRole || this.activePhaseRole === "browser_agent");
     const cacheKey = JSON.stringify([
       this.activePhaseRole || "",
       foregroundSecs,
@@ -1405,7 +1406,11 @@ export class Tools {
                 description: "op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 引用本阶段已返回工具的短原文或截图 URL，blocked 写原因。省略 items 和 review 可分页读。",
                 items: { type: "object", required: ["id"], properties: {
                   id: { type: "string", maxLength: 120 },
-                  status: { type: "string", enum: ["pending", "verified", "blocked"] },
+                  status: { type: "string", enum: ["pending", "verified", "blocked", ...(research ? ["unconfirmed"] : [])] },
+                  ...(research && {
+                    optional: { type: "boolean", description: "仅首次登记普通调研的非必要扩展项时可选。用户要求、查全范围、编码和核心事实均不可选。" },
+                    reason: { type: "string", maxLength: 300, description: "unconfirmed 须说明实查范围及未能确认的原因，同时附成功回执原文 evidence。" },
+                  }),
                   evidence: { type: "string", maxLength: this.session.asyncCoordinator ? EVIDENCE_LIMIT : 240 },
                   ...(this.session.asyncCoordinator && !this.activePhaseRole && {
                     ref: { type: "string", description: "引用本轮浏览器专家原始回执 phaseSession#seq，evidence 必须取自该条回执" },
@@ -2529,7 +2534,7 @@ export class Tools {
           : this.coverage!.state;
         const summary = buildCoverageSummary(state);
         const unmatched = this.session.asyncCoordinator && Array.isArray(a.items)
-          ? a.items.filter((i: Obj) => i.status === "verified" &&
+          ? a.items.filter((i: Obj) => (i.status === "verified" || i.status === "unconfirmed") &&
             state.items.some(item => item.id === i.id.trim() && item.status === "pending")).map((i: Obj) => i.id) : [];
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
