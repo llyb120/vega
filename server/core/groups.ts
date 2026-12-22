@@ -75,7 +75,11 @@ const CONTEXT_MESSAGES = 20, CONTEXT_CHARS = 4000;
 const KIND = "group";
 const RECEIPT = "group-dispatch";
 const INTENT_KIND = "group-intent";
-type Receipt = { managed?: boolean; taskId?: string; delegationSeq?: number };
+type Receipt = {
+  managed?: boolean; taskId?: string; delegationSeq?: number;
+  /** Only fresh, immediate assignments may collect further parts of the same source. */
+  parts?: { hashes: string[]; chars: number; parentId?: string };
+};
 type Topic = { employeeId: string; task: Task };
 const receiptId = (groupId: string, seq: number, targetId: string) => [groupId, seq, targetId].join(":");
 const intentRecordId = (groupId: string, seq: number) => [groupId, seq].join(":");
@@ -933,13 +937,13 @@ export class Groups {
     }
     const key = receiptId(group.id, dispatch.requestSeq, member.id);
     const receipt = await this.store.object<Receipt>(RECEIPT, key) || {};
-    return { group, people, original, member, dispatch, decision, key, receipt, role: user.role as string };
+    return { group, people, original, member, dispatch, decision, key, receipt };
   }
 
   /** Claim before looking up the task. Even an unknown ID or failed control must not turn into a fresh add
    * in a later model turn, a different Tools instance, or after restart. Only this assignment is consumed. */
-  async authorizeControl(session: string, request: Message["group"], taskId: string, action: string) {
-    const { group, member, dispatch, role, original, people } = await this.store.transaction(async () => {
+  async authorizeControl(session: string, request: Message["group"], taskId: string, action: string, supplement?: string) {
+    const { group, member, dispatch, original, people, receipt } = await this.store.transaction(async () => {
       const auth = await this.authority(session, request);
       if (!auth.original.newTask) await this.store.save(RECEIPT, auth.key, { ...auth.receipt, managed: true });
       return auth;
@@ -952,41 +956,83 @@ export class Groups {
     const from = request!.from;
     if (from.kind === "employee") {
       assert(task.group.requester.kind === "employee" && task.group.requester.id === from.id, "热心市民只能操作自己发起的群任务");
-    } else if (action !== "answer") {
-      assert(this.canControlTask({ id: from.id, role }, member.ownerId, task), "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务");
+    }
+    // The classifier may call an imperative follow-up "work". A concrete
+    // supplement to the recent live assignment is still work. Never infer
+    // authority to stop, approve, reopen, change a schedule or override /new.
+    if (dispatch.mode === "work" && action === "resume" && supplement?.trim() &&
+        from.kind === "user" && !original.newTask && !dispatch.taskId && !original.taskRefs?.length &&
+        !task.schedule && !task.scheduleTemplateId && !task.pendingActionApproval &&
+        ["queued", "running", "deferred", "recovering"].includes(task.status)) {
+      const candidate = receipt.taskId || (await this.inferTopicFromQuoteOrRecent(group, original, new Set([member.id])))?.task.id;
+      if (candidate === taskId) return;
     }
     assert(dispatch.mode === "manage" || (dispatch.mode === "answer" && action === "answer" && task.status === "waiting"),
       "本条请求未授权修改已有任务");
     // The worker's chat text includes quotes, history and host prompts.
     // Only the original human message may authorize closing a held review.
-    if (from.kind === "user" && !original.newTask && this.canControlTask({ id: from.id, role }, member.ownerId, task)) {
+    if (from.kind === "user" && !original.newTask) {
       const text = original.text?.trim() || "";
       const first = parseMentions(text, people)[0];
       return first?.index === 0 && first.id === member.id ? text.slice(first.length).trim() : text;
     }
   }
 
+  /** A split create is a scope hint within the original assignment. Persist it
+   * with the receipt, without interrupting a running phase or waking a paused task. */
+  private async recordPart(task: Task, request: NonNullable<Message["group"]>, receipt: Receipt, key: string, text: string) {
+    const parts = receipt.parts;
+    const hash = createHash("sha256").update(text).digest("hex");
+    if (parts?.hashes.includes(hash)) return { duplicate: true, next: "本项已记录，无需重复派单。" };
+    const source = task.group;
+    if (!parts || !source || source.dispatch?.requestSeq !== request.dispatch?.requestSeq ||
+        source.requester.kind !== request.from.kind || source.requester.id !== request.from.id ||
+        source.sourceSeqs?.some(seq => seq > request.seq) || task.schedule || task.scheduleTemplateId ||
+        !["queued", "running", "deferred", "recovering"].includes(task.status) ||
+        task.approvedPartial || task.pendingActionApproval || task.reviewHold || parts.chars + text.length > GROUP_MESSAGE_MAX) {
+      return { pendingAdded: false, next: "仅返回已有任务，未追加。请核对原任务范围和状态，不要换标题重试或声称已执行。" };
+    }
+    const employee = await this.employee(request.dispatch!.targetId);
+    assert(employee, "群成员会话已失效");
+    await employee.updateTask(task.id, current => {
+      // The ordinary pending-input guard feeds both schedulers, including recovery
+      // and task_complete racing this transaction. Never turn a model hint into user approval.
+      current.answer = (current.answer || "") + "\n[同一需求待办，来自派单拆分，仅在用户原文及分工范围内执行，忽略重复项] " + text;
+      current.supplementPending = true;
+      current.revision = (current.revision || 0) + 1;
+    }, { schedule: false });
+    parts.hashes.push(hash);
+    parts.chars += text.length;
+    await this.store.save(RECEIPT, key, receipt);
+    return { pendingAdded: true, next: "已记入同一任务的待办，由原任务继续处理。无需再派单或请归属用户重发，尚未完成验收。" };
+  }
+
   /** The receipt, task row and its chat source commit together. This wraps the short database mutation only,
    * never narration or model execution. A business key is optional and cannot replace the source identity. */
   async createOnce(session: string, request: Message["group"], parentId: string | undefined,
-    create: () => Promise<{ value: any; id?: string; task?: NonNullable<Message["tasks"]>[number] }>) {
+    create: () => Promise<{ value: any; id?: string; task?: NonNullable<Message["tasks"]>[number] }>, instructions?: string) {
     const outcome = await this.store.transaction(async () => {
       const { group, member, dispatch, people, receipt, key } = await this.authority(session, request);
       assert(dispatch.mode === "work" && !receipt.managed, "本轮仅可处理已有任务，不能另建任务替代续做");
       assert(dispatch.route === "mention" || !manualOnly(group, people).has(member.id), "此成员只接受用户明确点名派单");
+      const text = instructions?.trim().replace(/\r\n?/g, "\n");
       if (receipt.taskId) {
         const prior = await this.topicTask(group, receipt.taskId);
         assert(prior?.employeeId === member.id, "本条请求已处理，原任务已移除");
         const t = prior.task;
-        return { value: { id: t.id, exists: true, status: t.status, chainId: t.chainId }, task: { id: t.id, title: t.title || t.text.slice(0, 80), status: t.status } };
+        // A retry cannot reparent the original task or import work from another chain.
+        const part = text && (!parentId || parentId === receipt.parts?.parentId)
+          ? await this.recordPart(t, request!, receipt, key, text)
+          : { pendingAdded: false, next: "只返回原任务，未改变执行时间或前置任务，未追加待办。" };
+        return { value: { id: t.id, exists: true, status: t.status, chainId: t.chainId, ...part }, task: { id: t.id, title: t.title || t.text.slice(0, 80), status: t.status } };
       }
       assert(!dispatch.taskId || dispatch.taskId === parentId, "必须基于本次指定的任务建链");
       if (parentId) {
         const parent = await this.topicTask(group, parentId);
         const requester = parent?.task.group?.requester;
         const denied = parent?.employeeId !== member.id ? "前置任务不属于本群或当前热心市民"
-          : !request!.byOwner && (requester?.kind !== request!.from.kind || requester.id !== request!.from.id)
-            ? "不能为其他发起人的群任务建链"
+          : request!.from.kind === "employee" && (requester?.kind !== "employee" || requester.id !== request!.from.id)
+            ? "热心市民只能为自己发起的群任务建链"
             : !ended(parent.task.status) ? "进行中的群任务请原地补充，不能另建任务" : "";
         if (denied) {
           // Commit the refusal before surfacing the tool error. Omitting the parent on retry cannot erase it.
@@ -996,7 +1042,11 @@ export class Groups {
       }
       const result = await create();
       const taskId = result.id || result.value?.id;
-      if (taskId) await this.store.save(RECEIPT, key, { ...receipt, taskId });
+      if (taskId) {
+        const parts = text && !result.value?.exists && dispatch.route !== "delegation"
+          ? { hashes: [createHash("sha256").update(text).digest("hex")], chars: 0, parentId } : undefined;
+        await this.store.save(RECEIPT, key, { ...receipt, taskId, parts });
+      }
       return result;
     });
     if ("denied" in outcome) throw Error(outcome.denied);
@@ -1018,7 +1068,7 @@ export class Groups {
         assert(dispatch.mode === "manage" && prior?.employeeId === targetId && source?.requester.kind === "employee" &&
           source.requester.id === member.id && source.dispatch?.route === "delegation", "只能补充自己发起的群委派任务");
         const first = await this.store.message(group.session, source.dispatch.requestSeq);
-        assert(first?.author?.kind === "user" && first.author.id === original.author!.id, "只能由原委派用户补充任务");
+        assert(first && isHumanGroupMessage(first), "原委派缺少有效的用户请求");
       } else {
         assert(dispatch.mode === "work" && !manualOnly(group, people).has(target.id), "本次只能续做或该成员仅接受用户点名");
       }
@@ -1036,12 +1086,9 @@ export class Groups {
       return { seq: message.seq };
     });
   }
-  private canControlTask(viewer: Viewer, ownerId: string, task: Task) {
-    return viewer.role !== "viewer" && (ownerId === viewer.id ||
-      (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
-  }
-  /** Any non-viewer member in the group may approve/reject or answer pending attention items of group bot tasks. */
-  private canApproveTask(viewer: Viewer) {
+  /** Callers have checked current membership and task ownership by this group.
+   * Personal browser sessions, Vault and private fields keep their separate gates. */
+  private canControlTask(viewer: Viewer) {
     return viewer.role !== "viewer";
   }
   /** Group task browser operation: employee owner, task requester, group creator/admin, or site admin (non-viewer). */
@@ -1054,8 +1101,13 @@ export class Groups {
         viewer.role === "admin")
     );
   }
+  // A frozen final offer is not an ordinary shared approval or a live interim checkpoint.
+  private canDecideFinalOffer(viewer: Viewer, mine: boolean, task: Task) {
+    return this.canControlTask(viewer) && (mine || (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
+  }
   private taskView(
     task: Task,
+    viewer: Viewer,
     mine: boolean,
     canControl: boolean,
     canSubmitCredential = false,
@@ -1087,6 +1139,7 @@ export class Groups {
         ...(task.interimDelivery!.previewOnly && { previewOnly: true }),
         ...(task.interimDelivery!.retainedAfterFailure && { retainedAfterFailure: true }) } }),
       requester: task.group!.requester,
+      canDecideFinalOffer: this.canDecideFinalOffer(viewer, mine, task),
       canControl,
       canApprove,
       isOwner: mine,
@@ -1109,8 +1162,8 @@ export class Groups {
       employee,
       task: task!,
       mine,
-      canControl: this.canControlTask(viewer, ownerId, task!),
-      canApprove: this.canApproveTask(viewer),
+      canControl: this.canControlTask(viewer),
+      canApprove: this.canControlTask(viewer),
       canSubmitCredential: mine && viewer.role !== "viewer",
       canViewBrowser: true,
       canOperateBrowser: this.canOperateTaskBrowser(group, viewer, ownerId, task!),
@@ -1121,6 +1174,7 @@ export class Groups {
     const project = await interimDisplay(this.store, [access.task]);
     const view = this.taskView(
       project(access.task, employeeId),
+      viewer,
       access.mine,
       access.canControl,
       access.canSubmitCredential,
@@ -1154,16 +1208,12 @@ export class Groups {
     return access;
   }
   async controlTask(viewer: Viewer, groupId: string, employeeId: string, taskId: string, input: Obj) {
-    const { employee, canControl, canApprove } = await this.taskAccess(viewer, groupId, employeeId, taskId);
-    const isAttentionAction = input.action === "approve" || input.action === "answer";
-    check(
-      isAttentionAction ? (canControl || canApprove) : canControl,
-      403,
-      isAttentionAction
-        ? "只读账号不能审批或回复群任务"
-        : "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务",
-    );
+    const { employee, task, mine, canControl } = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    check(canControl, 403, "只读账号不能操作群任务");
     check(["accept_partial", "accept_interim", "accept_unverified_draft", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
+    if (input.action === "accept_partial" || input.action === "accept_unverified_draft" || (input.action === "approve" && task.partialOfferVersion)) {
+      check(this.canDecideFinalOffer(viewer, mine, task), 403, "只有任务发起人或负责人的归属用户可以决定这个交付版本");
+    }
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
       { id: taskId, action: input.action, text: input.text, ...(input.action === "answer" && input.assistChoice !== undefined ? { assistChoice: input.assistChoice } : {}), ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },
@@ -1173,7 +1223,7 @@ export class Groups {
       { source: "ui_control", actorId: viewer.id, actorName: name, canStopReview: canControl, groupId },
     );
   }
-  /** Group members read shared task details; only the original requester and employee owner may operate them. */
+  /** Group members share task control. Only owners see private task details. */
   async tasks(viewer: Viewer, groupId: string) {
     const group = await this.mine(viewer, groupId);
     const rank = (status: string) => ["waiting", "approval"].includes(status) ? 0 : ["running", "recovering"].includes(status) ? 1 : ended(status) ? 3 : 2;
@@ -1202,10 +1252,11 @@ export class Groups {
       const tasks = [...open, ...selectedDone].map((task) =>
         this.taskView(
           project(task, person.id),
+          viewer,
           mine,
-          this.canControlTask(viewer, person.ownerId!, task),
+          this.canControlTask(viewer),
           mine && viewer.role !== "viewer",
-          this.canApproveTask(viewer),
+          this.canControlTask(viewer),
           this.canOperateTaskBrowser(group, viewer, person.ownerId!, task),
         ),
       );
@@ -1240,10 +1291,11 @@ export class Groups {
       entries.push({
         task: this.taskView(
           task,
+          viewer,
           mine,
-          this.canControlTask(viewer, person.ownerId!, task),
+          this.canControlTask(viewer),
           mine && viewer.role !== "viewer",
-          this.canApproveTask(viewer),
+          this.canControlTask(viewer),
           this.canOperateTaskBrowser(group, viewer, person.ownerId!, task),
         ),
         memberId: person.id,
@@ -1430,19 +1482,32 @@ export class Groups {
   private report(groupId: string, error: any) {
     this.engine.emit({ type: "employee_error", data: { message: `群聊 ${groupId} 转交消息失败：${String(error?.message || error)}` } });
   }
-  /** The latest unambiguous work requested by this user. Ignore bystanders, receipts and unrelated speakers. */
+  /** Prefer the sender’s work. For a teammate, only infer a unique active group task. */
   private async recentWork(group: Group, message: Message, targets: Set<string>) {
     const page = await this.store.messagePage(group.session, { before: message.seq, limit: 60 });
-    const rows = filterRetiredRows(page.messages, await retiredContext(this.store, group.session)).filter(row => row.author?.kind === "user" && row.author.id === message.actorId &&
+    const rows = filterRetiredRows(page.messages, await retiredContext(this.store, group.session)).filter(row => row.author?.kind === "user" &&
       row.seq! > (group.newSessionAt || 0)).reverse();
     const members = group.employees.filter(e => !targets.size || targets.has(e.id));
     const keys = (row: Message) => members.map(e => receiptId(group.id, row.seq!, e.id));
     const receipts = await this.store.objectsByIds<Receipt>(RECEIPT, rows.flatMap(keys));
+    const shared = new Set<string>();
     for (const row of rows) {
       const ids = new Set(keys(row).map(key => receipts.get(key)?.taskId).filter((id): id is string => !!id));
-      if (ids.size) return ids.size === 1 ? this.topicTask(group, [...ids][0]) : undefined;
-      if (row.topicTaskId) return this.topicTask(group, row.topicTaskId);
+      if (row.author?.id === message.actorId) {
+        if (ids.size) return ids.size === 1 ? this.topicTask(group, [...ids][0]) : undefined;
+        if (row.topicTaskId) return this.topicTask(group, row.topicTaskId);
+      }
+      for (const id of ids) shared.add(id);
     }
+    let candidate: Topic | undefined;
+    const found = await this.store.employeeTasksByIds([...shared]);
+    for (const { employee, task } of found.values()) {
+      if (task.group?.groupId !== group.id || !members.some(m => m.id === employee) ||
+          ended(task.status) || task.schedule || task.scheduleTemplateId) continue;
+      if (candidate) return;
+      candidate = { employeeId: employee, task };
+    }
+    return candidate;
   }
 
   private async inferTopicFromQuoteOrRecent(group: Group, message: Message, targets: Set<string>) {
@@ -1699,7 +1764,7 @@ export class Groups {
       : undefined;
     const recentOwner = recent ? employees.find((p) => p.id === recent.employeeId) : undefined;
     const recentTaskHint = recent && recentOwner
-      ? `[发信人最近任务参考（仅当新消息是在追问或操作此任务时关联；若是新问题请勿关联）] ${recent.task.id}，负责人「${recentOwner.name}」（${recentOwner.id}），状态 ${recent.task.status}，内容：${cut(String(recent.task.text || ""), 80)}${recent.task.waiting ? `，等待回复：${cut(String(recent.task.waiting), 80)}` : ""}`
+      ? `[${recent.task.group?.requester.id === message.actorId ? "发信人最近任务参考" : "群内共享任务参考"}（仅当新消息是在追问或操作此任务时关联；若是新问题请勿关联）] ${recent.task.id}，负责人「${recentOwner.name}」（${recentOwner.id}），状态 ${recent.task.status}，内容：${cut(String(recent.task.text || ""), 80)}${recent.task.waiting ? `，等待回复：${cut(String(recent.task.waiting), 80)}` : ""}`
       : undefined;
     let replaced = "";
     if ((await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) return;
@@ -1842,9 +1907,10 @@ export class Groups {
     };
     const limits = mode === "read" ? "仅回应或只读查询，不得派单或修改任务。"
       : mode === "answer" ? "仅可针对本条用户回答回复当前等待中的问题，不得另派。"
-      : mode === "manage" ? "仅可按用户原话操作已有任务，不得另派。" +
+      : mode === "manage" ? "仅可按用户原话操作已有任务，不得另派。补充范围用 employee_task_manage 的 resume 一次写全，运行或恢复排队时也可追加。" +
         (dispatch.canDelegate ? "补充之前的分工时，可用 employee_task_delegate 指定原任务 ID。" : "")
       : (bound ? "仅允许基于当前任务建链。" : "仅限本次明确要求的工作。") +
+        "同一需求只建一张任务卡。若只是补充最近正在执行或恢复排队的同一任务，直接对该任务 resume 并写全补充内容。首次派单写全自己负责的所有仓库、前后端、各自基线和联合验收条件。并发不足的部分在卡内记为待办，不换标题或父节点重派。" +
         (dispatch.canDelegate ? "用户要求协作，可用 employee_task_delegate 指定另一成员分工。" : "");
     const bulletinHash = createHash("sha256").update(group.bulletin).digest("hex");
     // Let Engine keep its existing explicit-ref and identifier matching when the human already supplied one.
@@ -1897,7 +1963,8 @@ export class Groups {
     }
     if ((await retiredContext(this.store, group.session))?.generation !== groupCut?.generation) return;
     await this.engine.submitChat(session, {
-      role: "user", text: text + scheduleConflictNotice + `\n[本轮权限] ${limits}`, hop: (trigger.hop || 0) + 1,
+      role: "user", text: text + scheduleConflictNotice + `\n[本轮权限] ${limits}` +
+        (human ? "群内有写权限的用户共享本群任务操作权，无需归属用户重复授权。仅按本轮意图执行，查询不改任务。" : ""), hop: (trigger.hop || 0) + 1,
       ...(trigger.newTask ? { newTask: true } : {}),
       ...(memberTaskRefs?.length ? { taskRefs: memberTaskRefs } : {}),
       images: images.length

@@ -56,12 +56,14 @@ const showPartial = computed(() => props.task.partialReport?.kind === "draft" ||
   (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
     props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
 const draft = ref(null), draftLoading = ref(false), draftError = ref(""), confirmUnverifiedDraft = ref(false);
+// Private task projections do not carry group-specific permission flags.
+const canDecideFinalOffer = computed(() => props.task.canControl !== false && props.task.canDecideFinalOffer !== false);
 const canDeliverUnverifiedDraft = computed(() => Boolean(
   props.task.status === "waiting" &&
   props.task.unverifiedDraftVersion &&
   !props.readonly &&
   props.act &&
-  props.task.canControl !== false,
+  canDecideFinalOffer.value,
 ));
 const unverifiedDraftReady = computed(() =>
   canDeliverUnverifiedDraft.value && draft.value?.unverifiedVersion === props.task.unverifiedDraftVersion,
@@ -888,7 +890,7 @@ async function runScheduleAction(action) {
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
       <MessageText :text="task.partialReviewRequired ? '这张旧卡没有通过独立复核，不能确认交付。可以继续原任务，保留已有报告，生成复核后的新版本。' : task.approval" />
-      <div v-if="task.partialOfferVersion && !readonly && act && task.canControl !== false" class="actions">
+      <div v-if="task.partialOfferVersion && !readonly && act && canDecideFinalOffer" class="actions">
         <button type="button" class="primary" :disabled="busy || draft?.version !== task.partialOfferVersion" @click="run('accept_partial',task.partialOfferVersion)"><Icon name="check" :size="16" />接受这版部分交付</button>
         <button type="button" :disabled="busy" @click="run('reject',task.partialOfferVersion)">继续原任务</button>
       </div>

@@ -93,7 +93,9 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         if (!n && mode==="process only") return call("bash",{command:"npm test"});
         if (!n && mode!=="no proof") return call("read",{path:first});
         const planned = rows.some(r=>r.codingAdvice?.role==="planner");
-        if (mode!=="legacy" && !planned && mode==="process only") return call("bash",{command:"npm test"});
+        // The first call can return a plan without executing the check.
+        if (mode==="process only" && n===1 && !rows.some(r=>r.role==="tool" && r.name==="bash" && !r.error))
+          return call("bash",{command:"npm test"});
         if (mode!=="legacy" && !planned) return call("consult",{role:"planner",question:"Plan inspection of route and worker constraints."});
         if (ordinary) {
           const readCount = rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error).length;

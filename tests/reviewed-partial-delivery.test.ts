@@ -245,3 +245,32 @@ test("retrying or supplementing a held review cleans up the unverified draft off
   assert.equal((await f2.task()).unverifiedDraftVersion, undefined);
   assert.equal(await f2.store.object(UNVERIFIED_DRAFT_KIND, f2.id), undefined);
 });
+
+for (const action of ["accept_partial", "accept_unverified_draft"] as const) {
+  for (const authorized of ["owner", "requester"]) test("group final delivery is versioned and actor-scoped: " + action + " / " + authorized, async t => {
+    const reviewed = action === "accept_partial";
+    const f = await fixture(reviewed); t.after(f.cleanup);
+    const actor = (id: string) => ({ id, role: id === "reader" ? "viewer" : "operator" });
+    for (const id of ["requester", "writer", "reader"])
+      await f.store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", id, id, "unused", actor(id).role, 0, Date.now(), 0);
+    const group = await f.engine.groups.create(actor("owner"), { name: "origin", users: ["requester", "writer", "reader"] });
+    const other = await f.engine.groups.create(actor("owner"), { name: "other", users: ["requester", "writer", "reader"] });
+    for (const g of [group, other]) await f.engine.groups.addEmployee(actor("owner"), g.id, f.employeeId);
+    await f.emp.update(s => { f.emp.task(s, f.id).group = { groupId: group.id, name: group.name, hop: 0,
+      requester: { kind: "user", id: "requester", name: "requester" }, byOwner: false }; });
+    await f.submit(reviewed ? f.allow : f.reviewer(() => "invalid verdict"));
+    f.emp.busy.delete(f.id);
+    const pending = await f.task(), version = reviewed ? pending.partialOfferVersion : pending.unverifiedDraftVersion;
+    assert.ok(version);
+    const control = (id: string, text = version, groupId = group.id) =>
+      f.engine.groups.controlTask(actor(id), groupId, f.employeeId, f.id, { action, text });
+    await assert.rejects(control("writer"), { statusCode: 403 });
+    await assert.rejects(control("reader"), { statusCode: 403 });
+    await assert.rejects(control(authorized, version, other.id), { statusCode: 404 });
+    await assert.rejects(control(authorized, version + "-wrong"), /过期/);
+    assert.equal((await f.task()).status, pending.status);
+    assert.equal((await control(authorized)).status, "done");
+    assert.equal((await control(authorized)).duplicate, true);
+    assert.equal((await f.task()).deliveryQuality, "partial");
+  });
+}

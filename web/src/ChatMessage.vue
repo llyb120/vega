@@ -246,7 +246,7 @@ async function openReport(image) {
     const task = await props.reportApi(reportPath(linkedTaskId.value));
     if (task?.id !== linkedTaskId.value || task.status !== "done") throw Error("任务已变化，请重新打开报告。");
     if (props.groupId && !task.canControl && !task.artifactReviews?.some(r => r.target === DELIVERY && r.notes.length)) {
-      throw Error("只有任务发起人或热心市民的归属用户可以添加批注。");
+      throw Error("需要群任务操作权限才能添加批注。");
     }
     initialImage.value = image || null;
     reportTask.value = task;
