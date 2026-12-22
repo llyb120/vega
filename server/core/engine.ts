@@ -6,9 +6,9 @@ import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DISPOSITION_
 import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import type { ReviewRequest } from "./review-requests";
-import { TaskAdvisors, MissingAdviserConfiguration } from "./task-advisors";
+import { TaskAdvisors, MissingAdviserConfiguration, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
-import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES, HOST_ADVISER_RULE } from "./async-coordinator";
+import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES, HOST_ADVISER_RULE, LEGACY_HOST_ADVISER_RULE } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
@@ -34,7 +34,7 @@ import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
 import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
-import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
+import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
@@ -462,6 +462,8 @@ type RunPhaseOptions = {
   notice?: string;
   hasMountedRefs?: boolean;
   startSeq?: number;
+  advisorModel?: Model;
+  advisorRole?: AdvisorRole;
   gitBefore?: Map<string, string> | null;
   initialLoopGuardSnapshot?: LoopGuardSnapshot;
   initialWatchdogSnapshot?: WatchdogSnapshot;
@@ -1309,9 +1311,6 @@ export class Engine {
       },
       chrome.livePageScript,
     );
-    // 只看 Chrome 自身是否在用（实时预览连接/票据；标签占用 tabOwners、在途命令 bridge.pending 与最近操作时间由 EmployeeBrowsers 自身判定），
-    // 不把用户正在跑的纯编码/对话会话算作 Chrome 活跃，避免 Chrome 长时间闲置却一直挂在内存里。
-    this.browsers.inUse = (id) => Boolean(this.isBrowserLiveActive?.(id));
     this.relay.onChange = (userId) => {
       if (!userId) return;
       queueMicrotask(() => { void this.browsers.syncProxy(this.browserProfileKey(userId)).catch(() => {}); });
@@ -1330,6 +1329,17 @@ export class Engine {
       async (session) => { if (session.localBrowser) await this.localBrowsers.release(session.id); },
       (taskId, employeeId) => !!(employeeId === this.employee.employeeId ? this.employee : this.employee.members.get(employeeId))?.busy.has(taskId),
     );
+    // 只看 Chrome 自身是否在用（实时预览连接/票据，以及该浏览器内仍由未完成/等待中任务持有的存活标签；
+    // 标签占用 tabOwners、在途命令 bridge.pending 与最近操作时间由 EmployeeBrowsers 自身判定），
+    // 不把未打开标签的纯编码/对话会话算作 Chrome 活跃，同时避免 task_wait 等挂机/等待期间把仍在使用的 Chromium 整进程回收。
+    this.browsers.inUse = async (id, ctx) => {
+      if (this.isBrowserLiveActive?.(id)) return true;
+      return await this.taskTabs.hasProtectedServerTabs(id, ctx.chrome, {
+        now: ctx.now,
+        lastUsedAt: ctx.lastUsedAt,
+        profileKeyForSession: (s) => (s.ownerId ? this.browserProfileKey(s.ownerId) : s.employeeId || undefined),
+      });
+    };
     this.town = new TownSimulation(this);
     this.memoryAuditor = new MemoryAuditor({
       getEmployeeSnapshot: async (employeeId) => {
@@ -2668,20 +2678,22 @@ export class Engine {
       // Persisted model-mode coding runs resume under their coordinator after opting into CLI.
       if (session.scene === "coding" && !session.phaseRole && externalCoding(config)) session.scene = "lightweight";
       const firstScene = session.scene;
-      const initialPrimary = firstScene === "ui_polish" ? uiPolishPrimaryModel(config) || uiPolishCandidateModels(config)[0] : sceneModels(config, modelScene(config, session))[0];
-      if (session.hotFallback && (session.hotFallback.primary !== initialPrimary || session.hotFallback.scene !== firstScene)) {
+      const initialPrimary = phaseOpts?.advisorModel
+        ? phaseOpts.advisorModel.selection
+        : firstScene === "ui_polish" ? uiPolishPrimaryModel(config) || uiPolishCandidateModels(config)[0] : sceneModels(config, modelScene(config, session))[0];
+      if (!phaseOpts?.advisorModel && session.hotFallback && (session.hotFallback.primary !== initialPrimary || session.hotFallback.scene !== firstScene)) {
         delete session.hotFallback;
         existingRunState?.failedModels.clear();
       }
-      session.model = boundSceneModel(config, session, existingRunState?.failedModels);
-      if (session.hotFallback && session.model !== session.hotFallback.model) {
+      session.model = phaseOpts?.advisorModel ? phaseOpts.advisorModel.selection : boundSceneModel(config, session, existingRunState?.failedModels);
+      if (!phaseOpts?.advisorModel && session.hotFallback && session.model !== session.hotFallback.model) {
         delete session.hotFallback;
         existingRunState?.failedModels.clear();
       }
       if (!session.promptCacheKey)
         session.promptCacheKey = clampPromptCacheKey(session.id) || session.id;
       const scenePrimaries = new Map<string, string>(initialPrimary ? [[firstScene, initialPrimary]] : []);
-      const initialModel = await this.catalog.resolve(config, session.model);
+      const initialModel = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
       if (!input?.clientMessageId) onStart?.();
       emit("started");
       await this.recoverPending(key, session.turnInProgress ? "restart" : undefined);
@@ -2736,18 +2748,147 @@ export class Engine {
                 thread, thread, false, usageScope(session!), role));
             return reply.text || "";
           },
+          runSession: async ({ model, role, threadKey, prompt, taskSummary, signal, retry }) => {
+            const parentSeq = await this.store.lastSeq(session!.id);
+            const siblings = await this.store.sessionsByStageSource(session!.id).catch(() => [] as Session[]);
+            const existing = siblings.find(s =>
+              s.phaseParent === session!.id &&
+              s.advisorThreadKey === threadKey &&
+              isAdvisorPhaseRole(s.phaseRole) &&
+              s.readOnly === true &&
+              s.taskId === session!.taskId &&
+              s.ownerId === session!.ownerId &&
+              s.employeeId === session!.employeeId,
+            );
+            let stage: Session;
+            let startSeq = 0;
+            let runIndex = 1;
+            const startedAt = Date.now();
+            if (existing) {
+              assert(!this.active.has(existing.id), `顾问会话 ${existing.id} 仍在运行中，不能并发复用。`);
+              startSeq = await this.store.lastSeq(existing.id);
+              const priorRuns = Array.isArray(existing.phaseRuns) && existing.phaseRuns.length
+                ? [...existing.phaseRuns]
+                : [{
+                    seq: existing.phaseSeq || 0,
+                    role: existing.phaseRole as AdvisorRole,
+                    ...(existing.phaseTask ? { taskSummary: existing.phaseTask } : {}),
+                    startedAt: existing.createdAt,
+                    resumed: false,
+                    startMsgSeq: 1,
+                    executionTarget: (existing.localAgent ? "client" : "cloud") as "cloud" | "client",
+                    ...(existing.clientId ? { clientId: existing.clientId } : {}),
+                    ...(existing.clientName ? { clientName: existing.clientName } : {}),
+                  }];
+              priorRuns.push({
+                seq: parentSeq,
+                role,
+                ...(taskSummary ? { taskSummary } : {}),
+                startedAt,
+                resumed: true,
+                startMsgSeq: startSeq + 1,
+                executionTarget: session!.localAgent ? "client" : "cloud",
+                ...(session!.clientId ? { clientId: session!.clientId } : {}),
+                ...(session!.clientName ? { clientName: session!.clientName } : {}),
+              });
+              existing.phaseRuns = priorRuns;
+              existing.phaseSeq = parentSeq;
+              if (taskSummary) existing.phaseTask = taskSummary;
+              existing.model = model.selection;
+              existing.scene = role;
+              existing.cwd = session!.cwd;
+              existing.localAgent = session!.localAgent;
+              existing.localBrowser = session!.localBrowser;
+              existing.localPlatform = session!.localPlatform;
+              existing.clientId = session!.clientId;
+              existing.clientName = session!.clientName;
+              existing.browserClientId = session!.browserClientId;
+              existing.preferredClientId = session!.preferredClientId;
+              const rolesUsed = new Set(priorRuns.map(r => r.role || existing.phaseRole));
+              if (rolesUsed.has("planner") && rolesUsed.has("verifier")) {
+                existing.title = existing.title.replace(/^\[(?:规划器|验证器)\]/, "[规划与验证]");
+              }
+              await this.store.saveSession(existing);
+              stage = existing;
+              runIndex = priorRuns.length;
+            } else {
+              stage = await this.store.phaseStage(session!, role, role, model.selection, parentSeq, undefined, taskSummary, {
+                cwd: session!.cwd,
+                localAgent: !!session!.localAgent,
+                localBrowser: session!.localBrowser,
+                localPlatform: session!.localPlatform,
+                clientId: session!.clientId,
+                clientName: session!.clientName,
+                browserClientId: session!.browserClientId,
+                readOnly: true,
+                advisorThreadKey: threadKey,
+                promptCacheKey: threadKey,
+                runRole: role,
+              });
+            }
+            const runId = runIndex === 1 ? stage.id : `${stage.id}::run:${runIndex - 1}`;
+            const startMsgSeq = startSeq + 1;
+            const updateRun = async (status: string, resultText?: string) => {
+              const fresh = await this.store.session(stage.id).catch(() => stage);
+              if (Array.isArray(fresh.phaseRuns) && fresh.phaseRuns.length) {
+                const last = fresh.phaseRuns[fresh.phaseRuns.length - 1];
+                last.endedAt = Date.now();
+                last.status = status;
+                if (resultText) last.resultSummary = clip(redact.text(resultText).replace(/\s+/g, " ").trim(), 200);
+                await this.store.saveSession(fresh).catch(() => {});
+              }
+            };
+            return await tracedFlowCall(this.store, key, role, signal, retry, () => emit("flow_changed"), async (attach) => {
+              attach?.({ sessionId: stage.id, startMsgSeq, runId });
+              emit("scene", {
+                scene: role,
+                model: model.selection,
+                phase: role,
+                phaseSession: stage.id,
+                executionTarget: stage.localAgent ? "client" : "cloud",
+                ...(stage.clientId ? { clientId: stage.clientId, clientName: stage.clientName } : {}),
+                ...(runIndex > 1 ? { resumed: true } : {}),
+              });
+              try {
+                await this.run(
+                  stage.id,
+                  { role: "user", text: prompt },
+                  undefined,
+                  signal,
+                  false,
+                  {
+                    parentRedact: redact,
+                    startSeq,
+                    advisorModel: model,
+                    advisorRole: role,
+                  },
+                );
+              } catch (err) {
+                await updateRun(signal.aborted ? "interrupted" : "error");
+                throw err;
+              } finally {
+                emit("scene", { scene: session!.scene, model: session!.model, returned: true });
+              }
+              const stageRows = await this.store.messages(stage.id).catch(() => [] as Message[]);
+              const tail = startSeq > 0 ? stageRows.filter(m => (m.seq || 0) > startSeq) : stageRows;
+              const answer = extractFinalPhaseText(tail).trim();
+              await updateRun(answer ? "completed" : "error", answer);
+              return { text: answer, phaseSession: stage.id, startMsgSeq, runIndex };
+            });
+          },
         }, redact);
         const gatePool = new AbortableSlotQueue(1);
-        if (session.codingAdvisersV1) codingGate = new CodingAdviserGate(this.store, session, async (role, question, signal, correction) => {
+        if (session.codingAdvisersV1) codingGate = new CodingAdviserGate(this.store, session, async (role, question, signal, correction, summary) => {
           if (role === "planner") {
             const cfg = await this.config(session!);
             if (!sceneModels(cfg, "planner").length || !sceneModels(cfg, "verifier").length) {
               throw new MissingAdviserConfiguration((["planner","verifier"] as const).filter(r=>!sceneModels(cfg,r).length));
             }
           }
-          return advisors!.consult(role, question, signal, gatePool, correction);
+          return advisors!.consultDetailed(role, question, signal, gatePool, correction, summary);
         }, redact,
           path => isLightweightSourceEditPath(path, session!.cwd));
+        tools.codingGate = codingGate;
       }
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
         const limits = schedulerLimits(await this.systemConfig());
@@ -2834,7 +2975,7 @@ export class Engine {
             ? createBrowserLoopGuard(4, phaseOpts?.initialLoopGuardSnapshot)
             : session.phaseRole === "ui_polish_agent"
               ? createToolLoopGuard({ browserNav: true, threshold: 5, initialSnapshot: phaseOpts?.initialLoopGuardSnapshot })
-              : session.phaseRole === "code_agent"
+              : session.phaseRole === "code_agent" || isAdvisorPhaseRole(session.phaseRole)
                 ? createToolLoopGuard({ browserNav: false, threshold: 4, initialSnapshot: phaseOpts?.initialLoopGuardSnapshot })
                 : createToolLoopGuard({ browserNav: false, threshold: 5, initialSnapshot: phaseOpts?.initialLoopGuardSnapshot }),
           progressWatchdog: session.phaseRole
@@ -2910,7 +3051,7 @@ export class Engine {
           bashYieldSecs: bashYieldSecs(session),
         });
         if (frozenToolRules) built += frozenToolRules;
-        if (session.phaseRole && session.asyncCoordinator)
+        if (session.phaseRole && !isAdvisorPhaseRole(session.phaseRole) && session.asyncCoordinator)
           built += "\n缺少关键事实或主控决策且无法自行核实时，单独调用 ask_parent 说明问题与依据，保留当前会话等待补充。不得自行申请外部授权或派发其他专家。";
         const epic = hadFrozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
         if (epic) built += "\n\n" + BOOST;
@@ -2925,10 +3066,12 @@ export class Engine {
       // Repair only the host-authored fragment wrongly frozen on #80 legacy roots.
       // Do not refreeze user prompts, phase tools, or any unaffected session prefix.
       if (!session.asyncCoordinator && session.codingAdvisersV1 && !session.phaseRole && session.frozenSystem) {
-        const prior = EMPLOYEE_SCENE_RULES + "\n" + HOST_ADVISER_RULE + "\n" + EMPLOYEE_MEMORY_RULES;
-        if (session.frozenSystem.includes(prior)) {
-          session.frozenSystem = session.frozenSystem.replace(prior, () => EMPLOYEE_SCENE_RULES + "\n" + EMPLOYEE_MEMORY_RULES);
-          this.providers.resetCheckpoints(key);
+        for (const rule of [HOST_ADVISER_RULE, LEGACY_HOST_ADVISER_RULE]) {
+          const prior = EMPLOYEE_SCENE_RULES + "\n" + rule + "\n" + EMPLOYEE_MEMORY_RULES;
+          if (session.frozenSystem.includes(prior)) {
+            session.frozenSystem = session.frozenSystem.replace(prior, () => EMPLOYEE_SCENE_RULES + "\n" + EMPLOYEE_MEMORY_RULES);
+            this.providers.resetCheckpoints(key);
+          }
         }
       }
       if (employee && !session.phaseRole && session.frozenPrinciples === undefined)
@@ -3064,7 +3207,9 @@ export class Engine {
         }
       };
       let cachedAssigned: Task | undefined;
-      if (codingGate && session.taskId) {
+      // Only legacy V1 sessions plan eagerly at Turn 0; V2 lets the coordinator fetch specs and set up
+      // repos first, then invoke the read-only planner via consult() or automatically before mutations.
+      if (codingGate && !session.codingDesignV2 && session.taskId) {
         cachedAssigned = (await this.store.employeeTask(session.taskId))?.task;
         if (cachedAssigned) {
           const early = await codingGate.prepare(cachedAssigned, control.signal);
@@ -3122,10 +3267,12 @@ export class Engine {
         const latest = await this.config(session);
         // Scene model edited while this run is in progress: switch on the next provider request.
         const sceneList = session.scene === "ui_polish" ? uiPolishCandidateModels(latest) : sceneModels(latest, modelScene(latest, session));
-        const primary = session.scene === "ui_polish" ? (uiPolishPrimaryModel(latest) || sceneList[0]) : sceneList[0];
+        const primary = phaseOpts?.advisorModel
+          ? phaseOpts.advisorModel.selection
+          : session.scene === "ui_polish" ? (uiPolishPrimaryModel(latest) || sceneList[0]) : sceneList[0];
         const seen = scenePrimaries.get(session.scene!);
         scenePrimaries.set(session.scene!, primary);
-        if (primary && ((seen !== undefined && seen !== primary) || !sceneList.includes(session.model!))) {
+        if (!phaseOpts?.advisorModel && primary && ((seen !== undefined && seen !== primary) || !sceneList.includes(session.model!))) {
           config = latest;
           delete session.hotFallback;
           session.model = primary;
@@ -3134,7 +3281,7 @@ export class Engine {
           await this.store.saveSession(session);
           emit("scene", { scene: session.scene, model: primary, reconfigured: true });
         }
-        let model = await this.catalog.resolve(config, session.model);
+        let model = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
         tools.config = latest;
         const historyGeneration = await tools.context.refreshRetirement();
         let canonicalView: Message[] = await tools.context.promptView();
@@ -3187,7 +3334,7 @@ export class Engine {
             const phaseDefs = await tools.definitions(model);
             const hasBrowserTools = phaseDefs.some((d) => CHROME_TOOLS.has(d.name) || UI_POLISH_TOOLS.has(d.name));
             const baseDynamic = (await phaseDynamicPrompt(session, supplement || "", { hasBrowserTools, sections })) + phaseNodes;
-            if (session.phaseParent && phaseBriefAnchor !== latestUser?.seq) {
+            if (session.phaseParent && !isAdvisorPhaseRole(session.phaseRole) && phaseBriefAnchor !== latestUser?.seq) {
               const parentRedact = phaseOpts?.parentRedact || this.redactors.get(session.phaseParent) || redact;
               phaseBriefText = await buildPhaseContextBrief(this.store, session.phaseParent, {
                 currentPhaseSession: session.id,
@@ -3756,7 +3903,7 @@ export class Engine {
               attempt = Math.max(0, attempt - 1);
               continue;
             }
-            if (!isByteLimit && retryable(e) && attempt < 5) {
+            if (!phaseOpts?.advisorModel && !isByteLimit && retryable(e) && attempt < 5) {
               const status = e instanceof ProviderError ? e.status : (typeof e?.status === "number" ? e.status : 0);
               if (status >= 500) consecutive5xx++;
               else consecutive5xx = 0;
@@ -3790,6 +3937,7 @@ export class Engine {
               await sleep(Math.min(delayMs, 30_000), control.signal);
               continue;
             }
+            if (phaseOpts?.advisorModel) throw e;
             failed.add(model.selection);
             const fallbackIds = session.scene === "ui_polish" ? uiPolishCandidateModels(config) : sceneModels(config, modelScene(config, session));
             let next: string | undefined;
@@ -3939,6 +4087,7 @@ export class Engine {
           // Bounded (max 1) host exit self-check when a specialist phase tries to return unverified.
           if (
             session.phaseRole &&
+            !isAdvisorPhaseRole(session.phaseRole) &&
             !phaseExitNudged &&
             (!tools.coverage || !this.employee.hasSlotContentionFor(session.employeeId)) &&
             !wrapUpTurn &&
@@ -4346,6 +4495,18 @@ export class Engine {
                 forceWrapUpReason = `[宿主熔断] UI 精调阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇总当前已完成样式改动、Diff/断言进展与剩余阻碍交回主控。`;
                 phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
               }
+            }
+          }
+        } else if (isAdvisorPhaseRole(session.phaseRole) && !forceWrapUpReason) {
+          const stallReason = loopGuard.observe(reply.calls, outcomes);
+          if (stallReason) {
+            forceWrapUpReason = `[宿主熔断] 顾问阶段${stallReason}，本轮禁止再调用任何工具。请直接基于已查实的信息按要求格式返回最终结论。`;
+          } else if (progressWatchdog) {
+            const verdict = progressWatchdog.observe(reply.calls, outcomes);
+            if (verdict.action === "nudge") {
+              pendingLoopNotice = `[宿主进度提醒] 顾问探查${verdict.reason}，请尽快收敛并按要求格式输出结论。`;
+            } else if (verdict.action === "checkpoint" || verdict.action === "break") {
+              forceWrapUpReason = `[宿主熔断] 顾问探查${verdict.reason}，本轮禁止再调用任何工具。请直接基于已核查的事实按要求格式输出最终结论。`;
             }
           }
         } else if (!session.phaseRole && !stop && !forceWrapUpReason) {
@@ -5060,18 +5221,38 @@ export class Engine {
         }
         if (specialist === "browser_agent" || specialist === "ui_polish_agent") {
           let keepTags: string[] | undefined;
-          if (phasePause) {
+          const phaseSteered = isSteered();
+          if (phasePause || checkpointed || phaseSteered) {
             keepTags = await this.taskTabs.phaseTagsFor(stage.id).catch(() => undefined);
           } else if (!runError && !circuitBroken) {
             const stageRows = await this.store.messages(stage.id).catch(() => [] as Message[]);
             const stageTail = startSeq > 0 ? stageRows.filter((m) => (m.seq || 0) > startSeq) : stageRows;
             const stageFinalText = extractFinalPhaseText(stageTail);
-            if (stageTail.at(-1)?.name === "ask_parent" && !stageTail.at(-1)?.error)
+            if (stageTail.at(-1)?.name === "ask_parent" && !stageTail.at(-1)?.error) {
               keepTags = await this.taskTabs.phaseTagsFor(stage.id).catch(() => undefined);
-            const { evidence: stageEv } = extractPhaseEvidence(specialist, stageTail, redact);
-            if (classifyPhaseStatus(specialist, stageFinalText, stageEv) === "blocked" && isLoginBlockedPhase(stageFinalText, stageEv)) {
-              const lastTab = "tabs" in stageEv && stageEv.tabs.length ? stageEv.tabs.at(-1)?.tabTag : undefined;
-              if (lastTab) keepTags = [lastTab];
+            } else {
+              const { evidence: stageEv } = extractPhaseEvidence(specialist, stageTail, redact);
+              const lastTabEntry = "tabs" in stageEv && stageEv.tabs.length ? stageEv.tabs.at(-1) : undefined;
+              const phaseStatus = classifyPhaseStatus(specialist, stageFinalText, stageEv);
+              const hasBlockedCoverage = Boolean(coverage && buildCoverageSummary(coverage.state).blocked > 0);
+              if (
+                lastTabEntry?.tabTag &&
+                isLoginBlockedPhase(stageFinalText, stageEv) &&
+                (phaseStatus === "blocked" ||
+                  hasBlockedCoverage ||
+                  (Boolean(session.taskId) && isLoginBlockedUrl(lastTabEntry.url)))
+              ) {
+                keepTags = [lastTabEntry.tabTag];
+              } else if (specialist === "browser_agent" && session.asyncCoordinator && session.taskId) {
+                // Async-coordinator browser workers persist across send_message / task_wait turns:
+                // keep the worker's single active working tab while still closing any extra ephemeral tabs;
+                // TaskBrowserTabs.finish(taskId) reclaims it when the task ends.
+                const phaseTags = await this.taskTabs.phaseTagsFor(stage.id).catch(() => [] as string[]);
+                const activeTag =
+                  (lastTabEntry?.tabTag && phaseTags.includes(lastTabEntry.tabTag) ? lastTabEntry.tabTag : undefined) ||
+                  phaseTags.at(-1);
+                if (activeTag) keepTags = [activeTag];
+              }
             }
           }
           await this.taskTabs.closePhaseTabs(stage.id, keepTags ? { keepTags } : undefined).catch(() => {});

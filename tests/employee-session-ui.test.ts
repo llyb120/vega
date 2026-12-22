@@ -526,3 +526,37 @@ test("stage flow tooltip flips below near the top edge and stays unclipped acros
   assert(betweenCanvasAndTooltip.includes("</div>\n\n    <div") || betweenCanvasAndTooltip.includes("</div>\r\n\r\n    <div"));
   assert(!treeSource.includes("transform: translateY(-100%)"));
 });
+
+test("shared planner/verifier child session expands into per-role clickable stages and StageFlowTree supports legacy call jump", () => {
+  const rawStages = [
+    { id: "root", title: "主控任务", kind: "main", status: "idle", current: false, updated: 1000 },
+    {
+      id: "adv-1",
+      title: "[规划与验证] 热梗多分类",
+      kind: "planner",
+      phaseSeq: 20,
+      status: "idle",
+      current: true,
+      updated: 5000,
+      phaseRuns: [
+        { seq: 8, role: "planner", taskSummary: "规划：热梗多分类", resultSummary: "实现方案 v1", status: "completed", startedAt: 2000, resumed: false, startMsgSeq: 1 },
+        { seq: 20, role: "verifier", taskSummary: "验证：核查改动", resultSummary: "D1 对齐", status: "completed", startedAt: 5000, resumed: true, startMsgSeq: 11 },
+      ],
+    },
+  ];
+  const expanded = expandPhaseRuns(rawStages, { selectedRunId: "adv-1" });
+  const runs = expanded.filter((s: any) => s.kind !== "main");
+  assert.deepEqual(runs.map((r: any) => r.kind), ["planner", "verifier"]);
+  assert.deepEqual(runs.map((r: any) => r.sessionId), ["adv-1", "adv-1"]);
+  assert.deepEqual(runs.map((r: any) => r.startMsgSeq), [1, 11]);
+  assert.equal(runs[0].current, true);
+  assert.equal(runs[1].current, false);
+  assert.equal(runs[1].sameSession, true);
+  assert.equal(runs[0].title, "规划器 #8");
+  assert.equal(runs[1].title, "验证器 #20");
+  assert.equal(filterStages(expanded, { kind: "planner" }).filter((s: any) => s.kind !== "main").length, 1);
+  assert.equal(filterStages(expanded, { kind: "verifier" }).filter((s: any) => s.kind !== "main").length, 1);
+  const treeSource = readFileSync("web/src/StageFlowTree.vue", "utf8");
+  assert(treeSource.includes("jumpToCallDetail"));
+  assert(treeSource.includes("定位到主控记录"));
+});

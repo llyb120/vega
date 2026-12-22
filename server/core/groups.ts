@@ -1101,8 +1101,13 @@ export class Groups {
         viewer.role === "admin")
     );
   }
+  // A frozen final offer is not an ordinary shared approval or a live interim checkpoint.
+  private canDecideFinalOffer(viewer: Viewer, mine: boolean, task: Task) {
+    return this.canControlTask(viewer) && (mine || (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
+  }
   private taskView(
     task: Task,
+    viewer: Viewer,
     mine: boolean,
     canControl: boolean,
     canSubmitCredential = false,
@@ -1118,7 +1123,7 @@ export class Groups {
   } {
     const shared = [
       "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "attentionSeq",
-      "partialDelivery", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
+      "partialDelivery", "partialOfferVersion", "unverifiedDraftVersion", "deliveryQuality", "caveats", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
       "preview", "artifactReviews", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
     ];
@@ -1129,10 +1134,12 @@ export class Groups {
         task.reviewHold.session === task.workSession && task.reviewHold.revision === (task.revision || 0) && { hasReviewDraft: true }),
       ...(!mine && task.status === "done" && !task.result && task.deliverable ? { deliverable: task.deliverable } : {}),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
-      ...(!mine && currentInterim(task) && { interimDelivery: { version: task.interimDelivery!.version,
+      ...(!mine && currentInterim(task,true) && { interimDelivery: { version: task.interimDelivery!.version,
         facts: task.interimDelivery!.facts.map(f => ({ text: f.text })), limits: task.interimDelivery!.limits,
-        ...(task.interimDelivery!.previewOnly && { previewOnly: true }) } }),
+        ...(task.interimDelivery!.previewOnly && { previewOnly: true }),
+        ...(task.interimDelivery!.retainedAfterFailure && { retainedAfterFailure: true }) } }),
       requester: task.group!.requester,
+      canDecideFinalOffer: this.canDecideFinalOffer(viewer, mine, task),
       canControl,
       canApprove,
       isOwner: mine,
@@ -1167,6 +1174,7 @@ export class Groups {
     const project = await interimDisplay(this.store, [access.task]);
     const view = this.taskView(
       project(access.task, employeeId),
+      viewer,
       access.mine,
       access.canControl,
       access.canSubmitCredential,
@@ -1176,6 +1184,7 @@ export class Groups {
     if (access.canApprove || access.mine) {
       const report = await access.employee.partialReport(access.task);
       if (report) view.partialReport = report;
+      if (await access.employee.partialReviewRequired(access.task)) view.partialReviewRequired = true;
     }
     return view;
   }
@@ -1199,9 +1208,12 @@ export class Groups {
     return access;
   }
   async controlTask(viewer: Viewer, groupId: string, employeeId: string, taskId: string, input: Obj) {
-    const { employee, canControl } = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    const { employee, task, mine, canControl } = await this.taskAccess(viewer, groupId, employeeId, taskId);
     check(canControl, 403, "只读账号不能操作群任务");
-    check(["accept_interim", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
+    check(["accept_partial", "accept_interim", "accept_unverified_draft", "stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain", "annotate"].includes(input.action), 400, "不支持的群任务操作");
+    if (input.action === "accept_partial" || input.action === "accept_unverified_draft" || (input.action === "approve" && task.partialOfferVersion)) {
+      check(this.canDecideFinalOffer(viewer, mine, task), 403, "只有任务发起人或负责人的归属用户可以决定这个交付版本");
+    }
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
     return await employee.control(
       { id: taskId, action: input.action, text: input.text, ...(input.action === "answer" && input.assistChoice !== undefined ? { assistChoice: input.assistChoice } : {}), ...(input.action === "annotate" ? { review: input.review } : {}), chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual },
@@ -1240,6 +1252,7 @@ export class Groups {
       const tasks = [...open, ...selectedDone].map((task) =>
         this.taskView(
           project(task, person.id),
+          viewer,
           mine,
           this.canControlTask(viewer),
           mine && viewer.role !== "viewer",
@@ -1278,6 +1291,7 @@ export class Groups {
       entries.push({
         task: this.taskView(
           task,
+          viewer,
           mine,
           this.canControlTask(viewer),
           mine && viewer.role !== "viewer",

@@ -1,10 +1,11 @@
+import { partialFence } from "./partial-delivery";
 import { createHash } from "node:crypto";
 import type { Task } from "./employee";
 import { CODING_ADVISER_GATE_KIND, type Message, type Session, type Store } from "./store";
 
 export type ConfirmedFact = { text: string; refs: string[] };
 export type CheckedExcerpt = { facts: ConfirmedFact[]; limits: string[] };
-export type InterimDelivery = CheckedExcerpt & { version: string; at: number; session: string; revision: number; cycle: number; plan: number; previewOnly?: true; proofSeq?: number };
+export type InterimDelivery = CheckedExcerpt & { version: string; at: number; session: string; revision: number; cycle: number; plan: number; previewOnly?: true; proofSeq?: number; retainedFence?: string; retainedAfterFailure?: true };
 
 // Previews are public-facing, narrow conclusions. Raw receipts, files and tool
 // payloads never go in the notification. Treat links and commands as inert/unpublishable here.
@@ -81,13 +82,21 @@ export async function interimProofCurrent(store: Store, t: Task, d: InterimDeliv
 // Use on API projections only. Keep old notices, accepted results, and raw evidence intact;
 // a stale card must no longer expose an accept button. One batched lookup, only for live cards.
 export async function interimDisplay(store: Store, tasks: Task[]) {
-  const sessions = await store.sessionsByIds(tasks.flatMap(t => currentInterim(t) ? [t.workSession!] : []));
+  const sessions = await store.sessionsByIds(tasks.flatMap(t => currentInterim(t,true) ? [t.workSession!] : []));
   const valid = new Set(await Promise.all(tasks.map(async t=>{
-    const d = currentInterim(t), s = t.workSession ? sessions.get(t.workSession) : undefined;
-    return d && s && await interimProofCurrent(store,t,d,s) ? t.id : undefined;
+    const d = currentInterim(t,true), s = t.workSession ? sessions.get(t.workSession) : undefined;
+    if (!d || !s || !await interimProofCurrent(store,t,d,s)) return;
+    if (heldAfterUnavailable(t) && (!d.retainedFence || !s.employeeId ||
+        d.retainedFence !== await partialFence(store,s.employeeId,s.ownerId,t,"",[]))) return;
+    return t.id;
   })));
   return (t: Task, employee: string): Task => {
-    if (!t.interimDelivery || (valid.has(t.id) && ownsInterim(t, employee, sessions.get(t.workSession!)))) return t;
+    if (!t.interimDelivery) return t;
+    if (valid.has(t.id) && ownsInterim(t,employee,sessions.get(t.workSession!))) {
+      const { retainedFence: _private, ...card } = t.interimDelivery;
+      return { ...t, interimDelivery: heldAfterUnavailable(t)
+        ? { ...card, previewOnly: true, retainedAfterFailure: true } : card };
+    }
     const { interimDelivery: _stale, ...rest } = t;
     return rest;
   };
@@ -97,9 +106,14 @@ export function makeInterim(t: Task, excerpt: CheckedExcerpt, at: number, previe
   const version = digest([t.id, scope, excerpt, ...(previewOnly ? ["preview-only"] : []), ...(proofSeq===undefined ? [] : [proofSeq])]);
   return { ...scope, ...excerpt, at, version, ...(previewOnly && { previewOnly }), ...(proofSeq===undefined ? {} : {proofSeq}) };
 }
-export function currentInterim(t: Task) {
+function heldAfterUnavailable(t: Task) {
+  return t.status === "waiting" && !!t.reviewHold && !t.reviewHold.repair &&
+    t.reviewHold.session === t.workSession && t.reviewHold.revision === (t.revision || 0);
+}
+export function currentInterim(t: Task, displayHeld = false) {
   const d = t.interimDelivery;
-  return d && canOfferInterim(t) && d.session === t.workSession && d.cycle === (t.cycleBoundarySeq || 0) &&
+  const eligible = canOfferInterim(t) || displayHeld && heldAfterUnavailable(t) && canOfferInterim({ ...t, status:"running" });
+  return d && eligible && d.session === t.workSession && d.cycle === (t.cycleBoundarySeq || 0) &&
     d.plan === (t.planRevision || 0) && d.revision === (t.revision || 0) ? d : undefined;
 }
 export function interimText(d: CheckedExcerpt) {

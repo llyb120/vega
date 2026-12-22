@@ -9,6 +9,11 @@ import { assert, sleep, workspaceFile } from "./util";
 import type { CloudRuntime } from "./cloud";
 
 type StartFailure = { count: number; error: string; at: number; retryAt: number };
+export type BrowserInUseContext = {
+  now: number;
+  lastUsedAt: number;
+  chrome: Chrome;
+};
 type BrowserEntry = {
   chrome: Chrome;
   browser: HeadlessBrowser;
@@ -48,7 +53,7 @@ export class EmployeeBrowsers {
   // After the 2nd consecutive failed launch, wait before respawning so each chrome_* call does not relaunch a dying Chromium.
   static BACKOFF_MS = [5000, 15000, 60000];
   idleReclaimMs = defaultIdleReclaimMs();
-  inUse?: (id: string) => boolean | Promise<boolean>;
+  inUse?: (id: string, ctx: BrowserInUseContext) => boolean | Promise<boolean>;
   private sweepTimer?: ReturnType<typeof setInterval>;
   closed = false;
   removed = new Set<string>();
@@ -88,7 +93,7 @@ export class EmployeeBrowsers {
       const last = entry.lastUsedAt;
       if (last === undefined || now - last < this.idleReclaimMs) continue;
       try {
-        if (await this.inUse?.(id)) continue;
+        if (await this.inUse?.(id, { now, lastUsedAt: last, chrome: entry.chrome })) continue;
       } catch {
         continue;
       }

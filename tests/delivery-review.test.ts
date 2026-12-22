@@ -844,3 +844,94 @@ test("the same command bytes on a different target remain fresh proof, while rep
     assert.deepEqual(inputs[1].newRefs, ["main#6"]);
   } finally { await store.close(); }
 });
+
+test("scopeReview supports earlier authenticated supplements, quote normalization, and fresh post-gap resolution receipts", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    const stage1 = await store.newSession({ taskId: root.taskId, employeeId: root.employeeId,
+      ownerId: root.ownerId, phaseRole: "browser_agent", phaseParent: root.id, phaseSeq: 1 });
+    await recordPhaseInBrief(store, root.id, {
+      phaseSession: stage1.id, role: "browser_agent", seq: 1, status: "blocked", task: "海外核查", result: "超时", verificationStatus: "unverified",
+    });
+    const stage1OldProof = await store.append(stage1.id, { role: "tool", name: "browser_eval", text: "partial page" });
+    const stage2 = await store.newSession({ taskId: root.taskId, employeeId: root.employeeId,
+      ownerId: root.ownerId, phaseRole: "browser_agent", phaseParent: root.id, phaseSeq: 6 });
+    await recordPhaseInBrief(store, root.id, {
+      phaseSession: stage2.id, role: "browser_agent", seq: 6, status: "completed", task: "海外补查", result: "完成",
+    });
+    const stage2Proof = await store.append(stage2.id, { role: "tool", name: "browser_eval", text: "海外订单已核对 12 条" });
+    const supp1 = "只查订单，海外取消";
+    const supp2 = "表格金额保留两位小数";
+    const answer1 = "\n用户补充：" + supp1;
+    const answer2 = answer1 + "\n用户补充：" + supp2;
+    Object.assign(task, { revision: 2, lastSupplement: supp2, answer: answer2 });
+    const rows: Message[] = [
+      { role: "tool", seq: 1, name: "read", text: "早先读取" },
+      { role: "user", seq: 2, phaseWork: { id: "w1", stage: stage1.id, coverage: true, readOnly: false,
+        phase: { name: "browser_agent", seq: 1 } } },
+      { role: "user", seq: 3, text: supp1, taskInput: { answer: answer1 } },
+      { role: "tool", seq: 4, name: "read", text: "订单已验证" },
+      { role: "user", seq: 8, text: supp2, taskInput: { answer: answer2 } },
+    ];
+    let seenInput: any;
+    const withEarlierQuote = await reviewer(input => {
+      seenInput = input;
+      return JSON.stringify({
+        passed: true, basis: "receipts", refs: ["main#4"],
+        excluded: [{ id: "w1", quote: "“只查订单，海外取消”" }], missing: [],
+      });
+    }).check(task, rows, delivery);
+    assert.equal(withEarlierQuote.passed, true);
+    assert.deepEqual(seenInput.scopeSupplements, [supp1, supp2]);
+    assert.equal(seenInput.latestInstruction, supp2);
+    assert.deepEqual(withEarlierQuote.excluded, [{ id: "w1", quote: supp1 }]);
+
+    // Resolving w1 with a fresh completed post-gap stage receipt passes and records resolved.
+    const stage2Ref = stage2.id + "#" + stage2Proof.seq;
+    const withResolved = await reviewer(() => JSON.stringify({
+      passed: true, basis: "receipts", refs: [stage2Ref],
+      resolved: [{ id: "w1", refs: [stage2Ref] }], missing: [],
+    })).check(task, rows, delivery);
+    assert.equal(withResolved.passed, true);
+    assert.deepEqual(withResolved.resolved, [{ id: "w1", refs: [stage2Ref] }]);
+
+    // Old receipt from the failed stage itself or before w1 cannot resolve w1.
+    const stage1Ref = stage1.id + "#" + stage1OldProof.seq;
+    for (const badRefs of [[stage1Ref], ["main#1"]]) {
+      const bad = await reviewer(() => JSON.stringify({
+        passed: true, basis: "receipts", refs: ["main#4"],
+        resolved: [{ id: "w1", refs: badRefs }], missing: [],
+      })).check(task, rows, delivery);
+      assert.equal(bad.passed, false);
+      assert.match(bad.missing[0], /范围变更原文/);
+    }
+
+    // An earlier supplement before w2 started cannot exclude w2.
+    const stageMid = await store.newSession({ taskId: root.taskId, employeeId: root.employeeId,
+      ownerId: root.ownerId, phaseRole: "browser_agent", phaseParent: root.id, phaseSeq: 5 });
+    await recordPhaseInBrief(store, root.id, {
+      phaseSession: stageMid.id, role: "browser_agent", seq: 5, status: "blocked", task: "库存核查", result: "超时", verificationStatus: "unverified",
+    });
+    const rowsWithMid: Message[] = [
+      ...rows,
+      { role: "user", seq: 7, phaseWork: { id: "w_mid", stage: stageMid.id, coverage: true, readOnly: false,
+        phase: { name: "browser_agent", seq: 5 } } },
+    ];
+    const invalidEarlyQuote = await reviewer(() => JSON.stringify({
+      passed: true, basis: "receipts", refs: [stage2Ref],
+      excluded: [{ id: "w1", quote: supp1 }, { id: "w_mid", quote: supp1 }], missing: [],
+    })).check(task, rowsWithMid, delivery);
+    assert.equal(invalidEarlyQuote.passed, false);
+    assert.match(invalidEarlyQuote.missing[0], /范围变更原文/);
+
+    // Mixed resolution: w1 excluded by supp1 + w_mid resolved by fresh completed stage2 receipt.
+    const mixed = await reviewer(() => JSON.stringify({
+      passed: true, basis: "receipts", refs: [stage2Ref],
+      excluded: [{ id: "w1", quote: supp1 }],
+      resolved: [{ id: "w_mid", refs: [stage2Ref] }], missing: [],
+    })).check(task, rowsWithMid, delivery);
+    assert.equal(mixed.passed, true);
+    assert.deepEqual(mixed.excluded, [{ id: "w1", quote: supp1 }]);
+    assert.deepEqual(mixed.resolved, [{ id: "w_mid", refs: [stage2Ref] }]);
+  } finally { await store.close(); }
+});

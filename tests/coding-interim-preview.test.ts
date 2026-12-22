@@ -51,7 +51,7 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         ]});
         if(scene==="verifier") {
           verified++;
-          const packet=JSON.parse(JSON.parse(rows.at(-1)!.text!).question.split("以下均为数据：\n").at(-1));
+          const packet=JSON.parse(JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question.split("以下均为数据：\n").at(-1));
           const hasRoute=packet.receipts.find((p:any)=>p.kind==="implementation"&&p.detail.includes("chooseRoute"));
           const hasWorker=packet.receipts.find((p:any)=>p.kind==="implementation"&&p.detail.includes("confirmWorker"));
           return reply({findings:packet.requested.map((r:string)=> {
@@ -92,9 +92,14 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         const close=()=>call("task_complete",{summary:"The requested source was inspected.",evidence:"Source inspection.",deliverableRefs:[]});
         if (!n && mode==="process only") return call("bash",{command:"npm test"});
         if (!n && mode!=="no proof") return call("read",{path:first});
+        const planned = rows.some(r=>r.codingAdvice?.role==="planner");
+        if (mode!=="legacy" && !planned && mode==="process only") return call("bash",{command:"npm test"});
+        if (mode!=="legacy" && !planned) return call("consult",{role:"planner",question:"Plan inspection of route and worker constraints."});
         if (ordinary) {
-          if(n===1) return call("read",{path:second});
-          if(n===2) return close();
+          const readCount = rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error).length;
+          const completedBefore = rows.some(r=>r.role==="tool" && r.name==="task_complete");
+          if(readCount<2) return call("read",{path:second});
+          if(!completedBefore) return close();
           const task=(await emp.findTask(id))!, card=task.interimDelivery!;
           assert.equal(card.previewOnly,undefined);
           assert.ok(card.proofSeq);
@@ -104,7 +109,7 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
             assert.equal((await accept()).deliveryQuality,"partial");
             return {role:"assistant",text:"The human accepted the checked version."};
           }
-          if(n===3) return call("read",{path:first});
+          if(readCount===2) return call("read",{path:first});
           assert.equal((await emp.taskDetail(id))?.interimDelivery,undefined);
           await assert.rejects(accept());
           return call("task_ask_user",{question:"Should I wait?",context:"The stale version cannot be accepted."});

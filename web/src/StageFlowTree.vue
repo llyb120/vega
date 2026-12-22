@@ -106,7 +106,7 @@ const counts = computed(() => {
   const root = rootStage.value;
   const seqCounts = new Map();
   for (const s of list) {
-    if (s.flowCall) c[s.kind] = (c[s.kind] || 0) + 1;
+    if (s.flowCall || s.kind === "planner" || s.kind === "verifier") c[s.kind] = (c[s.kind] || 0) + 1;
     else if (s.kind === "browser_agent") c.browser_agent++;
     else if (s.kind === "code_agent") c.code_agent++;
     else if (s.kind === "ui_polish_agent") c.ui_polish_agent++;
@@ -326,7 +326,20 @@ function onSearchEnter() {
 
 function openStage(stage) {
   if (!stage || stage.current) return;
-  if ((stage.stage || stage).flowCall) { selectedCall.value = stage.id; return; }
+  const raw = stage.stage || stage;
+  if (raw.flowCall) {
+    if (raw.sessionId && raw.sessionId !== raw.id) {
+      selectedCall.value = "";
+      emit("open", raw.sessionId, {
+        runId: raw.runId || raw.sessionId,
+        sessionId: raw.sessionId,
+        startMsgSeq: Number.isFinite(raw.startMsgSeq) ? raw.startMsgSeq : null,
+      });
+      return;
+    }
+    selectedCall.value = stage.id;
+    return;
+  }
   selectedCall.value = "";
   const sid = stage.sessionId || stage.id;
   emit("open", sid, {
@@ -334,6 +347,14 @@ function openStage(stage) {
     sessionId: sid,
     startMsgSeq: Number.isFinite(stage.startMsgSeq) ? stage.startMsgSeq : null,
   });
+}
+
+function jumpToCallDetail(detail) {
+  if (!detail || !rootId.value) return;
+  const seq = Number.isFinite(detail.jumpSeq) && detail.jumpSeq > 0
+    ? detail.jumpSeq
+    : (Number.isFinite(detail.anchor) && detail.anchor > 0 ? detail.anchor : null);
+  emit("open", rootId.value, { runId: rootId.value, sessionId: rootId.value, startMsgSeq: seq });
 }
 
 function clampScroll() {
@@ -511,6 +532,23 @@ function drawRoleGlyph(ctx, kind, cx, cy, color) {
     ctx.beginPath();
     ctx.arc(cx, cy, 1.2, 0, Math.PI * 2);
     ctx.fill();
+  } else if (kind === "planner") {
+    ctx.beginPath();
+    ctx.rect(cx - 4.2, cy - 4.8, 8.4, 9.6);
+    ctx.moveTo(cx - 2.2, cy - 1.6);
+    ctx.lineTo(cx + 2.2, cy - 1.6);
+    ctx.moveTo(cx - 2.2, cy + 1.2);
+    ctx.lineTo(cx + 2.2, cy + 1.2);
+    ctx.stroke();
+  } else if (kind === "verifier") {
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.8, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 2.2, cy + 0.1);
+    ctx.lineTo(cx - 0.5, cy + 1.9);
+    ctx.lineTo(cx + 2.6, cy - 1.8);
+    ctx.stroke();
   } else if (kind === "collapsed") {
     ctx.beginPath();
     ctx.moveTo(cx - 3.6, cy);
@@ -1459,7 +1497,17 @@ watch(() => props.open, (isOpen) => {
 
     <small v-if="truncatedCalls" class="flow-note">仅显示最近 512 条顾问和审计调用记录</small>
     <div v-if="callDetail" class="flow-call-detail" role="status">
-      <div><strong>{{ roleOf(callDetail.kind).label }}</strong> · {{ callDetail.resultSummary }}<small v-if="callDetail.callStatus === 'returned'">已返回表示收到响应，不代表验收通过。</small></div>
+      <div class="flow-call-detail-body">
+        <div><strong>{{ roleOf(callDetail.kind).label }}</strong> · {{ callDetail.resultSummary }}</div>
+        <small v-if="callDetail.preview" class="flow-call-preview">{{ callDetail.preview }}</small>
+        <small v-else-if="callDetail.callStatus === 'returned'">已返回表示收到响应，不代表验收通过。</small>
+        <button
+          v-if="rootId && (Number.isFinite(callDetail.jumpSeq) || Number.isFinite(callDetail.anchor))"
+          type="button"
+          class="tool-chip flow-call-jump"
+          @click="jumpToCallDetail(callDetail)"
+        >定位到主控记录</button>
+      </div>
       <button type="button" class="icon sm" aria-label="关闭调用详情" @click="selectedCall = ''"><Icon name="close" :size="14" /></button>
     </div>
     <div class="flow-subbar">
@@ -1697,6 +1745,9 @@ watch(() => props.open, (isOpen) => {
 
 <style scoped>
 .flow-call-detail small { display: block; }
+.flow-call-detail-body { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.flow-call-preview { color: var(--text-2, var(--text)); overflow-wrap: anywhere; }
+.flow-call-jump { align-self: flex-start; }
 .flow-note, .flow-call-detail { padding: 6px 12px; font-size: 12px; color: var(--muted); }
 .flow-call-detail { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--surface-2); }
 .stage-flow-aside {
@@ -2153,10 +2204,14 @@ watch(() => props.open, (isOpen) => {
 .list-stage-btn.browser_agent.current { border-color: #0284c7; background: color-mix(in srgb, #0284c7 14%, var(--surface)); }
 .list-stage-btn.code_agent.current { border-color: #059669; background: color-mix(in srgb, #059669 14%, var(--surface)); }
 .list-stage-btn.ui_polish_agent.current { border-color: #db2777; background: color-mix(in srgb, #db2777 14%, var(--surface)); }
+.list-stage-btn.planner.current { border-color: #2563eb; background: color-mix(in srgb, #2563eb 14%, var(--surface)); }
+.list-stage-btn.verifier.current { border-color: #0f766e; background: color-mix(in srgb, #0f766e 14%, var(--surface)); }
 .list-stage-btn.same-session { border-style: dashed; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
 .list-stage-btn.browser_agent.same-session { border-color: #0284c7; background: color-mix(in srgb, #0284c7 8%, var(--surface)); }
 .list-stage-btn.code_agent.same-session { border-color: #059669; background: color-mix(in srgb, #059669 8%, var(--surface)); }
 .list-stage-btn.ui_polish_agent.same-session { border-color: #db2777; background: color-mix(in srgb, #db2777 8%, var(--surface)); }
+.list-stage-btn.planner.same-session { border-color: #2563eb; background: color-mix(in srgb, #2563eb 8%, var(--surface)); }
+.list-stage-btn.verifier.same-session { border-color: #0f766e; background: color-mix(in srgb, #0f766e 8%, var(--surface)); }
 .list-accent {
   position: absolute;
   top: 0;

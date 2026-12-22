@@ -61,6 +61,8 @@ const reviewOutcomes = {
 };
 const reviewFailure = {
   length: "输出额度耗尽", silent_thinking: "只有推理输出", empty: "无正文", invalid: "格式或引用无效",
+  invalid_json: "无法读取 JSON 判定", invalid_shape: "判定字段缺失或矛盾",
+  invalid_refs: "引用未提供或无效的回执", invalid_scope: "缺少范围变更原文或补查回执",
   truncated: "响应流中断", repetitive: "重复输出", byte_limit: "响应超限", thinking_limit: "推理超限",
   context: "上下文不足", http: "上游请求错误", upstream: "上游异常",
 };
@@ -334,11 +336,21 @@ const stages = computed(() => {
       current: main.id === current.id,
     });
   }
+  const phaseRoleLabel = (role) =>
+    role === "code_agent"
+      ? "编码"
+      : role === "ui_polish_agent"
+        ? "UI 精调"
+        : role === "planner"
+          ? "规划器"
+          : role === "verifier"
+            ? "验证器"
+            : "浏览器";
   for (const phase of phases) {
     if (!phase.phaseRole || items.some((item) => item.id === phase.id)) continue;
     const role = phase.phaseRole;
-    const roleLabel = role === "code_agent" ? "编码" : role === "ui_polish_agent" ? "UI 精调" : "浏览器";
-    const label = `${roleLabel} #${phase.phaseSeq || ""}`;
+    const roleLabel = phaseRoleLabel(role);
+    const label = Number.isFinite(phase.phaseSeq) ? `${roleLabel} #${phase.phaseSeq}` : roleLabel;
     const taskSummary = phase.taskSummary
       || (phase.phaseCallId ? callTaskById.get(phase.phaseCallId) : "")
       || (Number.isFinite(phase.phaseSeq) ? callTaskBySeq.get(`${role}:${phase.phaseSeq}`) : "")
@@ -348,7 +360,7 @@ const stages = computed(() => {
           ...run,
           taskSummary: run.taskSummary
             || (run.callId ? callTaskById.get(run.callId) : "")
-            || (Number.isFinite(run.seq) ? callTaskBySeq.get(`${role}:${run.seq}`) : "")
+            || (Number.isFinite(run.seq) ? callTaskBySeq.get(`${run.role || role}:${run.seq}`) : "")
             || "",
         }))
       : undefined;
@@ -370,8 +382,8 @@ const stages = computed(() => {
     });
   }
   if (current.phaseRole && !items.some((item) => item.id === current.id)) {
-    const currentRoleLabel = current.phaseRole === "code_agent" ? "编码" : current.phaseRole === "ui_polish_agent" ? "UI 精调" : "浏览器";
-    const label = `${currentRoleLabel} #${current.phaseSeq || ""}`;
+    const currentRoleLabel = phaseRoleLabel(current.phaseRole);
+    const label = Number.isFinite(current.phaseSeq) ? `${currentRoleLabel} #${current.phaseSeq}` : currentRoleLabel;
     items.push({
       id: current.id,
       title: label,
@@ -387,7 +399,25 @@ const stages = computed(() => {
       current: true,
     });
   }
-  return items.concat(flowCallStages(rec.flow));
+  const childSessionIds = new Set(items.filter((item) => item.kind !== "main").map((item) => item.id));
+  const adviceByRole = [];
+  for (const m of messages.value || []) {
+    if (m?.codingAdvice?.role && Number.isFinite(m.seq)) {
+      adviceByRole.push({ seq: m.seq, role: m.codingAdvice.role, text: String(m.text || "").replace(/\s+/g, " ").trim() });
+    }
+  }
+  const extraCalls = flowCallStages(rec.flow)
+    .filter((fc) => !(fc.sessionId && childSessionIds.has(fc.sessionId)))
+    .map((fc) => {
+      if ((fc.kind === "planner" || fc.kind === "verifier") && Number.isFinite(fc.anchor)) {
+        const hit = adviceByRole.find((a) => a.role === fc.kind && a.seq >= fc.anchor && a.seq <= fc.anchor + 4);
+        if (hit) {
+          return { ...fc, jumpSeq: hit.seq, preview: hit.text.slice(0, 260) };
+        }
+      }
+      return fc;
+    });
+  return items.concat(extraCalls);
 });
 watch(
   () => [props.sessionId, props.revision],

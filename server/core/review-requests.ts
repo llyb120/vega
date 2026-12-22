@@ -23,6 +23,10 @@ export const REVIEW_FAILURES = {
   empty: "复核模型未返回正文",
   truncated: "复核响应流未正常结束",
   invalid: "复核结论格式或引用无效",
+  invalid_json: "复核模型未返回可读取的 JSON 判定",
+  invalid_shape: "复核模型返回的判定字段缺失或互相矛盾",
+  invalid_refs: "复核模型引用了未提供或无效的回执编号",
+  invalid_scope: "复核模型未提供可核对的范围变更原文或补查回执",
   repetitive: "复核模型重复输出",
   byte_limit: "复核响应体过大",
   thinking_limit: "复核推理内容超出安全上限",
@@ -46,6 +50,12 @@ function failureKind(error: unknown, row: ReviewAttempt): keyof typeof REVIEW_FA
 }
 
 // Stored on the tool row, never in the model's receipt. No prompt or generated text.
+export class ReviewDecisionError extends Error {
+  constructor(readonly code: "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope") {
+    super(REVIEW_FAILURES[code]);
+  }
+}
+
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
   precheck?: boolean; disposition?: true; reusedReceipts?: number;
@@ -117,7 +127,10 @@ export class ReviewRequests {
       return parse(reply);
     } catch (error) {
       const attempt = this.attempts.findLast(a => !!a.precheck === this.precheck && a.section === section);
-      if (attempt) { attempt.failure = "invalid"; attempt.outcome = "failed"; }
+      if (attempt) {
+        attempt.failure = error instanceof ReviewDecisionError ? error.code : "invalid";
+        attempt.outcome = "failed";
+      }
       throw error;
     }
   }

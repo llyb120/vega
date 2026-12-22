@@ -48,7 +48,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     const answer=(obj:unknown)=>({role:"assistant" as const,text:JSON.stringify(obj)});
     engine.providers.chat=async (model,system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene==="planner" || scene==="verifier"){
-        const envelope=JSON.parse(rows.at(-1)!.text!);
+        const envelope=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,""));
         if(frame==="B") {
           if(scene==="planner") assert.match(envelope.goal,/current main baseline/);
           else assert.ok(envelope.frame?.taskId);
@@ -100,6 +100,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         if(turns===1)return c("bash",{command:"git rev-parse --verify "+aHead+"^{commit}"});
         if(turns===2)return c("bash",{command:"git rev-parse --verify "+absent+"^{commit}"});
         if(turns===3)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
+        if(turns===4)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
         const refusal=rows.findLast(r=>r.name==="task_complete");
         assert.match(refusal?.text||"",/D1 对齐.*D2 未验证/s);
         return c("task_ask_user",{question:"The second pinned object is unavailable; should I wait?",hint:"The first object was verified in this frame only."});
@@ -124,7 +125,9 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         assert.match(baseline?.text||"",new RegExp(aHead));
         return c("read",{path:file});
       }
-      if(turns===5){
+      if(turns===4)return c("task_complete",{summary:"Current main-based route inspected.",evidence:"Verified the current implementation against the requested design."});
+      if(turns===5)return c("task_complete",{summary:"Current main-based route inspected.",evidence:"Verified the current implementation against the requested design."});
+      if(turns===6){
         const red=rows.findLast(r=>r.name==="task_complete");
         assert.ok(red?.codingGate);
         assert.match(red?.text||"",/coding_verifier_gaps/);

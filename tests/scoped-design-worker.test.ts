@@ -38,7 +38,7 @@ test("Employee: real background checker and independent Git object reach verifie
         {decision:"Use existingApi",acceptance:"read route"},{decision:"Run node tests",acceptance:"node --test completed",basis:"verification"}]})};
       if(scene==="verifier"){
         verified++;
-        const packet=JSON.parse(JSON.parse(rows.at(-1)!.text!).question.split("以下均为数据：\n").at(-1));
+        const packet=JSON.parse(JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question.split("以下均为数据：\n").at(-1));
         const src=packet.receipts.find((p:any)=>p.kind==="implementation" && p.detail.includes("parallelApi()"));
         const check=packet.receipts.find((p:any)=>p.kind==="verification" && p.subject.includes("node --test") && /job \d+ exit=0/.test(p.detail));
         const artifact=packet.receipts.find((p:any)=>p.kind==="artifact" && p.detail==="commit="+head+" tree="+tree);

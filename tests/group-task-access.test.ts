@@ -39,8 +39,10 @@ test("group task access: writable members share controls, private fields remain 
       const detail = await engine.groups.task(user, group.id, employee.employeeId, shared.id);
       assert.equal(detail.canControl, canControl);
       assert.equal(detail.canApprove, canApprove);
+      assert.equal(detail.canDecideFinalOffer, user === owner || user === requester);
       assert.equal(detail.waiting, "请补充");
       const board = await engine.groups.tasks(user, group.id);
+      assert.equal(board.members[0].tasks[0].canDecideFinalOffer, detail.canDecideFinalOffer);
       assert.equal(board.members[0].tasks[0].canControl, canControl, "board and direct detail use the same policy");
       assert.equal(board.members[0].tasks[0].canApprove, canApprove, "board and direct detail expose the same approval policy");
       if (user !== owner) for (const field of ["owner", "cwd", "workSession", "execution", "memorySuggestions"])

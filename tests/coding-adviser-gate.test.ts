@@ -121,9 +121,18 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     if(deviation) await writeFile(join(dir,"verify.test.mjs"),"import {test} from 'node:test'; import assert from 'node:assert/strict'; import {result} from './fixture.js'; test('public behavior',()=>assert.equal(result(),7));");
     let n=0;
     engine.providers.chat=async (model,_sys,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-      if(scene === "planner"){ steps.push("plan"); await assert.rejects(readFile(file)); return {role:"assistant",text:designAnswer}; }
+      if(scene === "planner"){
+        steps.push("plan");
+        assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "planner must receive real read-only tools");
+        assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "planner must stay strictly read-only");
+        await assert.rejects(readFile(file));
+        return {role:"assistant",text:designAnswer};
+      }
       if(scene === "verifier"){
-        steps.push("verify"); const q=JSON.parse(rows.at(-1)!.text!).question, packet=unpack(q);
+        steps.push("verify");
+        assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "verifier must receive real read-only tools");
+        assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "verifier must stay strictly read-only");
+        const q=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question, packet=unpack(q);
         assert.equal(model.id,"review"); assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
         const proof=packet.receipts.findLast((r:any)=>r.kind==="implementation");
         assert.ok(proof,JSON.stringify(packet)); assert.match(proof.ref,/^main#\d+$/);
@@ -149,7 +158,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       const checked=rows.filter(r=>r.role==="tool" && r.name==="bash" && !r.error);
       const reads=rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error);
       const gap=rows.some(r=>r.role==="tool" && r.codingAdvice?.status==="gaps");
-      if(kind==="coding"&&!untagged && !writes.length) assert(rows.some(r=>r.text?.includes("existingApi")), "worker needs current design");
+      if(kind==="coding"&&!untagged && !writes.length && steps.includes("plan")) assert(rows.some(r=>r.text?.includes("existingApi")), "worker needs current design before writing");
       if(scenario==="decision" && writes.length) return {role:"assistant",calls:[call("task_ask_user",{
         question:"扩大到归档数据，还是只验证当前记录？扩大范围会额外读取归档。",kind:"choice",
         options:[{label:"只验证当前记录",value:"current"},{label:"包含归档",value:"archive"}]})]};
@@ -183,6 +192,12 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     assert.deepEqual(graph.calls.map(c=>c.role), steps.map(s=>s === "plan" ? "planner" : s === "verify" ? "verifier" : "audit"),
       "graph reflects calls across real worker, adviser and audit boundaries without counting audit twice");
     assert.ok(graph.calls.every(c=>c.endedAt && c.status === ((scenario==="outage" || scenario==="denied") && c.role==="verifier"?"failed":"returned") && !c.receipt));
+    if (kind === "coding" && !missing) {
+      const advisorStages = (await store.sessionsByStageSource(t!.workSession)).filter(s => s.phaseRole === "planner" || s.phaseRole === "verifier");
+      assert.ok(advisorStages.length >= 1, "coding advisers must persist real child phase sessions");
+      assert.ok(advisorStages.every(s => s.readOnly === true && Array.isArray(s.phaseRuns) && s.phaseRuns.length >= 1));
+      assert.ok(graph.calls.filter(c => c.role === "planner" || c.role === "verifier").every(c => c.sessionId && advisorStages.some(s => s.id === c.sessionId)));
+    }
     const v=graph.calls.filter(c=>c.role==="verifier"); if(scenario==="invalid" || scenario==="correct") assert.deepEqual(v.map(c=>!!c.retry),[false,true]);
     if(scenario!=="normal"){
       assert.deepEqual(steps,scenario==="decision"?["plan"]:["plan","verify",...(["correct","invalid"].includes(scenario)?["verify"]:[]),...(scenario==="correct"?["audit"]:[])]);

@@ -9,6 +9,12 @@ import { isTokenBudgetTrippedError } from "./token-budget";
 import { assert, clip, type Redactor } from "./util";
 
 export type AdvisorRole = "planner" | "verifier";
+export type AdvisorResult = {
+  text: string;
+  phaseSession?: string;
+  startMsgSeq?: number;
+  runIndex?: number;
+};
 export class MissingAdviserConfiguration extends Error {
   constructor(public readonly missing:AdvisorRole[]) { super("此顾问尚未配置"); }
 }
@@ -26,6 +32,15 @@ type Backend = {
   config(): Promise<Config>;
   resolve(config: Config, id: string): Promise<Model>;
   chat(model: Model, system: string, messages: Message[], key: string, role: AdvisorRole, signal: AbortSignal, retry?: boolean): Promise<string>;
+  runSession?(opts: {
+    model: Model;
+    role: AdvisorRole;
+    threadKey: string;
+    prompt: string;
+    taskSummary: string;
+    signal: AbortSignal;
+    retry: boolean;
+  }): Promise<AdvisorResult>;
 };
 type Thread = { key: string; turns: Message[] };
 export const ADVISOR_HISTORY = "task-advisors";
@@ -36,7 +51,11 @@ export class TaskAdvisors {
   private locks = new Map<string, AbortableSlotQueue>();
   constructor(private store: Store, private root: Session, private backend: Backend, private redact: Redactor) {}
 
-  async consult(role: AdvisorRole, question: string, signal: AbortSignal, pool: AbortableSlotQueue, correction = false) {
+  async consult(role: AdvisorRole, question: string, signal: AbortSignal, pool: AbortableSlotQueue, correction = false, summary?: string) {
+    return (await this.consultDetailed(role, question, signal, pool, correction, summary)).text;
+  }
+
+  async consultDetailed(role: AdvisorRole, question: string, signal: AbortSignal, pool: AbortableSlotQueue, correction = false, summary?: string): Promise<AdvisorResult> {
     const cfg = await this.backend.config();
     const candidates = sceneModels(cfg, role);
     if (!candidates.length) throw new MissingAdviserConfiguration([role]);
@@ -63,8 +82,7 @@ export class TaskAdvisors {
           ]);
           const task = current?.task;
           assert(task && task.workSession === this.root.id, "任务会话已变化");
-          const turns = threads?.find(t => t.key === key)?.turns || [];
-          const request: Message = { role: "user", text: this.redact.text(JSON.stringify({
+          const requestText = this.redact.text(JSON.stringify({
             role, question,
             ...(this.root.codingDesignV2 && {frame:{taskId:task.id,revision:task.revision || 0,session:this.root.id},
               scope:FRAME_REFERENCE_RULE}),
@@ -74,7 +92,32 @@ export class TaskAdvisors {
               stages:brief.phases.slice(-6).map(p=>[p.phaseSession,p.status,p.unmetChecks,p.resultSummary]),
               coverage:brief.coverage && buildCoverageSummary(brief.coverage),
             }),
-          })) };
+          }));
+          if (this.root.codingDesignV2 && this.backend.runSession) {
+            const taskSummary = clip(this.redact.text(
+              summary || (role === "planner" ? `制定实现方案：${task.title || task.text.split("\n")[0] || ""}` : `独立核验实现：${task.title || task.text.split("\n")[0] || ""}`),
+            ).replace(/\s+/g, " ").trim(), 160);
+            // Waiting for an earlier turn on this model must not consume another execution slot.
+            await pool.acquire(signal);
+            let res: AdvisorResult;
+            try {
+              res = await this.backend.runSession({
+                model,
+                role,
+                threadKey: key,
+                prompt: requestText,
+                taskSummary,
+                signal,
+                retry: sent++ > 0 || correction,
+              });
+            } finally { pool.release(); }
+            signal.throwIfAborted();
+            const answer = this.redact.text((res.text || "").trim());
+            assert(answer, "顾问返回空内容");
+            return { ...res, text: clip(answer, 8000) };
+          }
+          const turns = threads?.find(t => t.key === key)?.turns || [];
+          const request: Message = { role: "user", text: requestText };
           const history = [...turns, request];
           while (history.length > 1 && JSON.stringify(history).length > Math.min(42000, model.contextWindow / 2))
             history.splice(0, 2);
@@ -94,7 +137,7 @@ export class TaskAdvisors {
             await this.store.save(ADVISOR_HISTORY, this.root.id,
               [...previous.filter(t => t.key !== key), { key, turns: saved }].slice(-8));
           });
-          return clip(answer, 8000);
+          return { text: clip(answer, 8000) };
         } finally { lock.release(); }
       } catch (error) {
         signal.throwIfAborted();

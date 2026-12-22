@@ -416,7 +416,9 @@ onBeforeUnmount(() => {
           <Icon v-if="act.tone === 'primary'" name="check" :size="15" />
           {{ act.label }}
         </button>
+        <slot name="quick-actions"></slot>
       </div>
+      <slot name="after-quick-actions"></slot>
 
       <form v-if="hasStructuredInput" class="assist-submit-form" @submit.prevent="submitStructured">
         <template v-if="showCustomSupplement">

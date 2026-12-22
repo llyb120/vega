@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { Store } from "./store";
 
 export type FlowRole = "planner" | "verifier" | "precheck" | "audit";
+export type FlowCallLink = { sessionId?: string; startMsgSeq?: number; runId?: string };
 type FlowCall = { id: string; role: FlowRole; at: number; anchor: number; status: string;
-  endedAt?: number; receipt?: boolean; retry?: boolean; section?: number };
+  endedAt?: number; receipt?: boolean; retry?: boolean; section?: number;
+  sessionId?: string; startMsgSeq?: number; runId?: string };
 export const FLOW_MAX = 512;
 const live = new Set<string>();
 let sequence = 0;
@@ -13,7 +15,7 @@ export const FLOW_CUTOFF = "flow-call-cutover";
 // Record only the transport boundary. No question, response, paths, model configuration or transcript.
 // A failed observability write must never retry a provider request or change a delivery verdict.
 export async function tracedFlowCall<T>(store: Store, session: string, role: FlowRole, signal: AbortSignal,
-  retry: boolean, notify: () => void, invoke: () => Promise<T>) {
+  retry: boolean, notify: () => void, invoke: (link?: (info: FlowCallLink) => void) => Promise<T>) {
   signal.throwIfAborted();
   let anchor = 0;
   try {
@@ -33,9 +35,15 @@ export async function tracedFlowCall<T>(store: Store, session: string, role: Flo
       store.afterCommit(notify);
     } catch { /* telemetry only */ }
   };
-  const started = publish({ ...row });
+  let started = publish({ ...row });
+  const attach = (info: FlowCallLink) => {
+    if (info.sessionId) row.sessionId = info.sessionId;
+    if (Number.isFinite(info.startMsgSeq) && info.startMsgSeq! > 0) row.startMsgSeq = info.startMsgSeq;
+    if (info.runId) row.runId = info.runId;
+    started = started.then(() => publish({ ...row }));
+  };
   try {
-    const result = await invoke();
+    const result = await invoke(attach);
     row.status = "returned";
     return result;
   } catch (error) {

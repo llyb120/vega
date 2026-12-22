@@ -13,7 +13,7 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { sleep } from "../server/core/util";
-import { TaskBrowserTabs } from "../server/core/task-browser-tabs";
+import { DEFAULT_WAITING_BROWSER_GRACE_MS, TaskBrowserTabs } from "../server/core/task-browser-tabs";
 import { browserScreenshot } from "../server/core/browser-preview";
 import { chromeCall, employeeCall } from "./public-call";
 
@@ -429,6 +429,343 @@ test("explicit tab close releases task ownership, and plain sessions cannot hija
   await first.tools.execute({ id: "close-b", name: "browser_tabs", arguments: { action: "close", tab: tabB } }, {} as any);
   assert.equal(await f.store.object("task-browser-tab", tabB), undefined);
   assert(await f.store.object("task-browser-tab", tabA));
+});
+
+test("ChromeBridge.request respects touchActivity:false without suppressing normal activity touches", async () => {
+  const bridge = new ChromeBridge(true);
+  let touches = 0;
+  bridge.onActivity = () => { touches++; };
+  const clientId = randomUUID();
+  bridge.clients.set(clientId, {
+    at: Date.now(),
+    browser: "Google Chrome",
+    ws: {
+      readyState: 1,
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        const pending = bridge.pending.get(msg.id);
+        pending?.resolve({ tabs: [] });
+      },
+      close() {},
+    } as any,
+  });
+  bridge.primaryID = clientId;
+
+  await bridge.request("tabs", {}, undefined, undefined, { touchActivity: false });
+  assert.equal(touches, 0, "silent probe must not reset idle timer");
+
+  await bridge.request("tabs", {});
+  assert.equal(touches, 1, "normal tabs request must touch activity");
+  bridge.close();
+});
+
+test("server idle browser reclaim preserves live tabs of task_wait/waiting tasks without resetting lastUsedAt, and reclaims once ended, rescheduled, or closed", async (t) => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  t.after(async () => { await engine.close(); await store.close(); });
+
+  const emp = await engine.employee.for((await engine.employee.create({ name: "Watcher" }, "alice")).id);
+  const profileKey = engine.browserProfileKey("alice");
+  const liveTabs: any[] = [
+    { tag: "C1-idle", url: "about:blank", active: true, controllable: true },
+    { tag: "C2-course", url: "https://ilearn.example.test/course", active: true, controllable: true },
+  ];
+  let stopped = 0;
+  const bridge = new ChromeBridge(true);
+  const clientId = randomUUID();
+  bridge.clients.set(clientId, {
+    at: Date.now(),
+    browser: "Google Chrome",
+    ws: {
+      readyState: 1,
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        const pending = bridge.pending.get(msg.id);
+        if (msg.op === "tabs") pending?.resolve({ tabs: liveTabs.map((tab) => ({ ...tab })) });
+        else if (msg.op === "close_tab") {
+          const idx = liveTabs.findIndex((tab) => tab.tag === msg.args?.tabTag);
+          if (idx >= 0) liveTabs.splice(idx, 1);
+          pending?.resolve({ tabTag: msg.args?.tabTag, tabs: liveTabs.map((tab) => ({ ...tab })) });
+        } else {
+          pending?.resolve({ ok: true });
+        }
+      },
+      close() {},
+    } as any,
+  });
+  bridge.primaryID = clientId;
+  bridge.onActivity = () => engine.browsers.touch(profileKey);
+  const chrome = new Chrome(store, bridge, "");
+  const fakeChild = { pid: 12345 } as any;
+  const entry: any = {
+    chrome,
+    browser: {
+      child: fakeChild,
+      async close() {
+        stopped++;
+        this.child = undefined;
+      },
+    },
+    probedAt: Date.now(),
+    lastUsedAt: 1_700_000_000_000,
+  };
+  engine.browsers.entries.set(profileKey, entry);
+  engine.browsers.idleReclaimMs = 60_000;
+  const t0 = entry.lastUsedAt;
+
+  // Create a task and track C2-course (including shared=true, as after manual login via live preview).
+  const taskId = (await emp.execute("", { action: "add", kind: "todo", text: "watch course" })).value.id;
+  const phaseSession = await store.newSession({
+    ownerId: "alice",
+    employeeId: emp.employeeId,
+    taskId,
+    scene: "computer",
+    phaseRole: "browser_agent",
+  });
+  await engine.taskTabs.opened(phaseSession, "C2-course");
+  await engine.taskTabs.protect("C2-course");
+
+  // 1) deferred + task_wait: must keep Chromium alive past idleReclaimMs and must NOT reset lastUsedAt.
+  await emp.update((s) => {
+    Object.assign(emp.task(s, taskId), { status: "deferred", deferKind: "task_wait", nextCheckAt: t0 + 27 * 60_000 });
+  });
+  assert.deepEqual(await engine.browsers.reclaimIdle(t0 + 25 * 60_000), []);
+  assert.equal(stopped, 0);
+  assert.equal(entry.browser.child, fakeChild);
+  assert.equal(entry.lastUsedAt, t0, "reclaim probe must not touch lastUsedAt");
+
+  // 2) waiting (task_ask_user): kept alive within waiting grace window, reclaimed once past grace window.
+  await emp.update((s) => {
+    Object.assign(emp.task(s, taskId), { status: "waiting" });
+    delete emp.task(s, taskId).deferKind;
+  });
+  assert.deepEqual(await engine.browsers.reclaimIdle(t0 + 30 * 60_000), []);
+  assert.equal(stopped, 0);
+  assert.deepEqual(await engine.browsers.reclaimIdle(t0 + DEFAULT_WAITING_BROWSER_GRACE_MS + 60_000), [profileKey]);
+  assert.equal(stopped, 1);
+
+  // Restore fake browser for remaining state checks.
+  entry.browser.child = fakeChild;
+  entry.lastUsedAt = t0;
+  bridge.clients.set(clientId, {
+    at: Date.now(),
+    browser: "Google Chrome",
+    ws: {
+      readyState: 1,
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        const pending = bridge.pending.get(msg.id);
+        if (msg.op === "tabs") pending?.resolve({ tabs: liveTabs.map((tab) => ({ ...tab })) });
+        else pending?.resolve({ ok: true });
+      },
+      close() {},
+    } as any,
+  });
+  bridge.primaryID = clientId;
+
+  // 3) deferred + reschedule: does NOT block idle reclaim.
+  await emp.update((s) => {
+    Object.assign(emp.task(s, taskId), { status: "deferred", deferKind: "reschedule" });
+  });
+  assert.deepEqual(await engine.browsers.reclaimIdle(t0 + 120_000), [profileKey]);
+  assert.equal(stopped, 2);
+
+  // 4) deferred + task_wait, but tracked tab is no longer open in Chromium -> reclaims cleanly.
+  entry.browser.child = fakeChild;
+  entry.lastUsedAt = t0;
+  bridge.clients.set(clientId, {
+    at: Date.now(),
+    browser: "Google Chrome",
+    ws: {
+      readyState: 1,
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        const pending = bridge.pending.get(msg.id);
+        if (msg.op === "tabs") pending?.resolve({ tabs: [{ tag: "C1-idle", url: "about:blank", active: true, controllable: true }] });
+        else pending?.resolve({ ok: true });
+      },
+      close() {},
+    } as any,
+  });
+  bridge.primaryID = clientId;
+  await emp.update((s) => {
+    Object.assign(emp.task(s, taskId), { status: "deferred", deferKind: "task_wait" });
+  });
+  assert.deepEqual(await engine.browsers.reclaimIdle(t0 + 120_000), [profileKey]);
+  assert.equal(stopped, 3);
+
+  // 5) Task done/stopped (even while shared tab is still open in Chromium) + pure coding task running -> reclaims cleanly.
+  entry.browser.child = fakeChild;
+  entry.lastUsedAt = t0;
+  bridge.clients.set(clientId, {
+    at: Date.now(),
+    browser: "Google Chrome",
+    ws: {
+      readyState: 1,
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        const pending = bridge.pending.get(msg.id);
+        if (msg.op === "tabs") pending?.resolve({ tabs: liveTabs.map((tab) => ({ ...tab })) });
+        else pending?.resolve({ ok: true });
+      },
+      close() {},
+    } as any,
+  });
+  bridge.primaryID = clientId;
+  const codingTaskId = (await emp.execute("", { action: "add", kind: "todo", text: "pure coding" })).value.id;
+  await emp.update((s) => {
+    emp.task(s, taskId).status = "stopped";
+    emp.task(s, codingTaskId).status = "running";
+  });
+  assert.deepEqual(await engine.browsers.reclaimIdle(t0 + 120_000), [profileKey]);
+  assert.equal(stopped, 4);
+});
+
+test("async-coordinator browser_agent preserves its single active working tab across turns, closes extra ephemeral tabs, and cleans up on task done", async (t) => {
+  const f = await fixture(t);
+  await f.store.put("config", {
+    scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
+    provider: {
+      p: {
+        api: "openai-completions",
+        baseURL: "https://unused.test",
+        models: { m: { limit: { context: 128000, output: 8192 }, modalities: { input: ["text", "image"] } } },
+      },
+    },
+  });
+  const taskId = (await f.employee.execute("", { action: "add", kind: "todo", text: "long course playback" })).value.id;
+  const parent = await f.store.newSession({
+    ownerId: "alice",
+    employeeId: f.employee.employeeId,
+    taskId,
+    scene: "lightweight",
+    model: "p/m",
+    asyncCoordinator: true,
+    phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
+  });
+  await f.employee.update((s) => { Object.assign(f.employee.task(s, taskId), { status: "running", workSession: parent.id }); });
+
+  let parentTurn = 0;
+  let workerTurn = 0;
+  f.engine.providers.chat = async (_m, _sys, _msgs, _defs, _sig, _emit, sessId) => {
+    if (sessId === parent.id) {
+      parentTurn++;
+      if (parentTurn === 1) {
+        return { role: "assistant", calls: [{ id: "d1", name: "delegate", arguments: { scene: "computer", scope: "ilearn", task: "打开课程页并播放视频" } }] };
+      }
+      return { role: "assistant", text: "已收到回执，准备挂起定时复查。" };
+    }
+    workerTurn++;
+    if (workerTurn === 1) {
+      return {
+        role: "assistant",
+        calls: [{ id: "o1", name: "browser_tabs", arguments: { action: "open", url: "https://temp.example.test/", view: false } }],
+      };
+    }
+    if (workerTurn === 2) {
+      return {
+        role: "assistant",
+        calls: [{ id: "o2", name: "browser_tabs", arguments: { action: "open", url: "https://ilearn.example.test/course", view: false } }],
+      };
+    }
+    return { role: "assistant", text: "课程已在 created-2 开始播放，后续可定时复查。" };
+  };
+
+  await f.engine.run(parent.id, { role: "user", text: "帮我挂机学习课程" });
+  // Extra ephemeral tab created-1 is closed immediately; active working tab created-2 stays open!
+  assert.deepEqual(f.bridge.closed, ["created-1"]);
+  assert(f.bridge.tabs.some((tab) => tab.tag === "created-2"), "active working tab must survive normal asyncCoordinator turn exit");
+
+  // Once the task completes, TaskBrowserTabs.finish(taskId) still closes created-2 cleanly.
+  await f.employee.update((s) => { f.employee.task(s, taskId).status = "done"; });
+  await until(async () => f.bridge.closed.includes("created-2"));
+  assert(!f.bridge.tabs.some((tab) => tab.tag === "created-2"));
+});
+
+test("browser_agent preserves tabs on soft budget checkpoint and on login-page exit without [BLOCKED] prefix", async (t) => {
+  const f = await fixture(t);
+  await f.store.put("config", {
+    scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
+    provider: {
+      p: {
+        api: "openai-completions",
+        baseURL: "https://unused.test",
+        models: { m: { limit: { context: 128000, output: 8192 }, modalities: { input: ["text", "image"] } } },
+      },
+    },
+  });
+
+  // 1) Soft budget checkpoint keeps non-shared phase tab open for resumePhase (legacy non-asyncCoordinator task).
+  f.engine.phaseWatchdogOptions = { maxTokens: 1000, maxDurationMs: 0 };
+  const ckptTaskId = (await f.employee.execute("", { action: "add", kind: "todo", text: "checkpoint task" })).value.id;
+  const ckptParent = await f.store.newSession({
+    ownerId: "alice",
+    employeeId: f.employee.employeeId,
+    taskId: ckptTaskId,
+    cwd: process.cwd(),
+    scene: "lightweight",
+    model: "p/m",
+    phaseToolsFrozen: ["browser_agent"],
+  });
+  await f.employee.update((s) => { Object.assign(f.employee.task(s, ckptTaskId), { status: "running", workSession: ckptParent.id }); });
+  let p1 = 0, c1 = 0;
+  f.engine.providers.chat = async (_m, _sys, _msgs, _defs, _sig, _emit, sessId) => {
+    if (sessId === ckptParent.id) {
+      p1++;
+      if (p1 === 1) return { role: "assistant", calls: [{ id: "b-ckpt", name: "browser_agent", arguments: { task: "check course" } }] };
+      return { role: "assistant", text: "got checkpoint" };
+    }
+    c1++;
+    if (c1 === 1) {
+      return {
+        role: "assistant",
+        calls: [{ id: "open-ckpt", name: "browser_tabs", arguments: { action: "open", url: "https://course.example.test/", view: false } }],
+        usage: { input: 900, output: 300, totalTokens: 1200 },
+      };
+    }
+    return { role: "assistant", text: "Checkpoint: still in progress on created-1, resume with resumePhase.", usage: { input: 100, output: 30, totalTokens: 130 } };
+  };
+  await f.engine.run(ckptParent.id, { role: "user", text: "start" });
+  const ckptReceiptMsg = (await f.store.messages(ckptParent.id)).find((m) => m.role === "tool" && m.callId === "b-ckpt");
+  assert.ok(ckptReceiptMsg);
+  const ckptReceipt = JSON.parse(ckptReceiptMsg.text!);
+  assert.equal(ckptReceipt.checkpointed, true);
+  assert.equal(f.bridge.closed.length, 0, "checkpointed browser_agent must not close its tab before resumePhase");
+  assert(f.bridge.tabs.some((tab) => tab.tag === "created-1"));
+
+  // 2) Task browser_agent ending on a login URL without [BLOCKED] prefix keeps the login tab open.
+  f.engine.phaseWatchdogOptions = undefined;
+  const loginTaskId = (await f.employee.execute("", { action: "add", kind: "todo", text: "login task" })).value.id;
+  const loginParent = await f.store.newSession({
+    ownerId: "alice",
+    employeeId: f.employee.employeeId,
+    taskId: loginTaskId,
+    cwd: process.cwd(),
+    scene: "lightweight",
+    model: "p/m",
+    phaseToolsFrozen: ["browser_agent"],
+  });
+  await f.employee.update((s) => { Object.assign(f.employee.task(s, loginTaskId), { status: "running", workSession: loginParent.id }); });
+  let p2 = 0, c2 = 0;
+  f.engine.providers.chat = async (_m, _sys, _msgs, _defs, _sig, _emit, sessId) => {
+    if (sessId === loginParent.id) {
+      p2++;
+      if (p2 === 1) return { role: "assistant", calls: [{ id: "b-login", name: "browser_agent", arguments: { task: "check login page" } }] };
+      return { role: "assistant", text: "asking user to login" };
+    }
+    c2++;
+    if (c2 === 1) {
+      return {
+        role: "assistant",
+        calls: [{ id: "open-login", name: "browser_tabs", arguments: { action: "open", url: "https://login.example.test/login?service=course", view: false } }],
+      };
+    }
+    return { role: "assistant", text: "已跳转到企业统一认证登录页（login.example.test），标签仍停留在登录页待用户处理。" };
+  };
+  await f.engine.run(loginParent.id, { role: "user", text: "check course" });
+  assert.equal(f.bridge.closed.includes("created-2"), false, "login tab must stay open even when phase report omits [BLOCKED] prefix");
+  assert(f.bridge.tabs.some((tab) => tab.tag === "created-2"));
 });
 
 test("real isolated Chrome closes a finished task's tab while preserving the user's existing page", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000 }, async () => {
