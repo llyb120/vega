@@ -47,7 +47,7 @@ RUN node scripts/client-manifest.mjs web/public/clients
 RUN npm run build
 
 FROM golang:1.26-bookworm AS policy-build
-COPY docker/cloud-allowlist.c /src/cloud-allowlist.c
+COPY docker/cloud-allowlist.c docker/cloud-metadata.h /src/
 RUN cc -std=c11 -O2 -Wall -Wextra -Werror -o /vega-cloud-allowlist /src/cloud-allowlist.c
 
 FROM node:24-bookworm-slim AS runtime
@@ -68,6 +68,7 @@ RUN apt-get update \
     && python3 --version \
     && python3 -m pip --version \
     && ffmpeg -version \
+    && install -d -o root -g root -m 0555 /opt/vega-policy-check/workspace /opt/vega-policy-check/home /opt/vega-policy-check/tmp \
     && install -d -o root -g node -m 0710 /opt/vega-ipc \
     && mkdir -p /data/chromium /data/downloads /workspace \
     && chown -R node:node /data /workspace

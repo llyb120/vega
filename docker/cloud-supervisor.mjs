@@ -70,7 +70,14 @@ export async function checkKernel(run = execCommand) {
   // No runtime mount paths, permission checks or credentials are needed.
   const r = await run("/usr/bin/setpriv", [...dropPrivileges({uid: 1000}), sandbox, "--check-kernel"],
     { timeout: 5000, env: {} });
-  return !r.error && r.status === 0;
+  if (r.error || r.status !== 0) return false;
+  // Verify add_rule, openat2, enforcement and Node exec using only immutable
+  // image resources and empty Vega-owned test roots. No tenant or host mounts.
+  const probe = "/opt/vega-policy-check";
+  const full = await run("/usr/bin/setpriv", [...dropPrivileges({uid:1000}), sandbox,
+    ...["workspace","home","tmp"].map(n => join(probe,n)), process.execPath, "-e", "process.exit(0)"],
+    { timeout: 5000, env: {} });
+  return !full.error && full.status === 0;
 }
 function under(root, path) {
   if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0")) return false;
@@ -91,6 +98,19 @@ export function checkRequestPaths(identity, request) {
   const reads = ["access", "readFile", "readRange", "stat", "lstat", "realpath", "readdir", "readlink", "cp"];
   if (!owned(source) && !(reads.includes(request.method) && under("/app/extension", source))) throw accessDenied();
   if (["cp", "rename"].includes(request.method) && !owned(dest)) throw accessDenied();
+}
+
+const metadataOps = new Set(["stat","lstat","access","realpath","readlink","chmod"]);
+export function metadataArgs(identity, method, args) {
+  if (!metadataOps.has(method)) return;
+  const roots = [identity.cwd, identity.home, identity.tmp, "/app/extension"];
+  const idx = roots.findIndex(root => under(root, args[0]));
+  if (idx === -1 || (idx === 3 && method === "chmod")) throw accessDenied();
+  const rel = relative(roots[idx], args[0]) || ".";
+  const mode = method === "chmod" && typeof args[1] === "string" && /^[0-7]+$/.test(args[1]) ?
+    parseInt(args[1], 8) : args[1] ?? (method === "chmod" ? -1 : 0);
+  if (["chmod","access"].includes(method) && !Number.isInteger(mode)) throw Error("Invalid permission mode");
+  return [method, String(idx), rel, ["chmod","access"].includes(method) ? String(mode) : "0"];
 }
 
 export class CloudSupervisor {
@@ -133,8 +153,8 @@ export class CloudSupervisor {
     // Fixed, image-owned directory: service group may traverse, never replace the socket.
     await directory(dirname(this.socket), 0, 1000, 0o710);
     await rm(this.socket, { force: true });
-    // Recreate passwd/group entries after replacing the image; never reassign a saved UID.
-    if (this.policyReady) for (const row of rows) await this.ensure(row.owner);
+    // Rehydrate accounts lazily in ensure(). A saved tenant may be unavailable;
+    // never prewarm an old worker (or make one tenant's failure abort the website).
     this.server = createServer((socket) => this.accept(socket));
     await new Promise((yes, no) => { this.server.once("error", no); this.server.listen(this.socket, yes); });
     await chown(this.socket, 1000, 1000); await chmod(this.socket, 0o600);
@@ -172,7 +192,11 @@ export class CloudSupervisor {
       await directory(identity.home, uid, uid, 0o700);
       await directory(identity.cwd, uid, uid, 0o700);
       await directory(identity.tmp, uid, uid, 0o700);
-      await system("/usr/bin/setpriv", [...this.confined(identity, process.execPath), "-e", "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true})", join(identity.tmp, "keys")], this.exec);
+      const reset = await this.exec("/usr/bin/setpriv", [...this.confined(identity, "/usr/bin/python3"), "-ISB",
+        join(here, "cloud-files.py"), identity.cwd, identity.home, identity.tmp, "--clear-keys"],
+        {timeout:10000, env:{ PATH:"/usr/bin:/bin" }});
+      if (reset.status === 125 || reset.status === 77 || reset.error) { this.policyReady = false; throw Error(unavailable); }
+      if (reset.status !== 0) throw Error("Cannot prepare private tenant scratch space");
       return identity;
     });
     this.tail = task.catch(() => {});
@@ -190,11 +214,12 @@ export class CloudSupervisor {
       const target = child;
       const runCleanup = (async () => {
         try {
-          // A reused process-group ID must not let cleanup signal another user's processes as root.
+          // Fixed signal-only cleanup as the tenant UID (not a task launch).
+          // Never require a working policy installer to stop an already running group.
           if (executing && identity) {
             await this.exec(
               "/usr/bin/setpriv",
-              [...this.confined(identity, process.execPath), "-e", "try{process.kill(-Number(process.argv[1]),'SIGKILL')}catch{}", String(pid)],
+              [...dropPrivileges(identity), "/usr/bin/kill", "-KILL", "--", String(-pid)],
               { env: { PATH: "/usr/bin:/bin" }, timeout: 5000, killSignal: "SIGKILL" },
             );
           }
@@ -236,14 +261,18 @@ export class CloudSupervisor {
         const filesystem = request.kind === "fs";
         executing = !filesystem;
         const command = filesystem ? process.execPath : request.command;
-        const args = filesystem ? [join(here, "cloud-worker.mjs")] : request.args || [];
+        const args = filesystem ? [] : request.args || [];
         if (typeof command !== "string" || !command || command.includes("\0") || !Array.isArray(args) || args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) throw Error("Invalid cloud command");
         const env = tenantEnvironment(identity);
         if (!filesystem) {
           tenantEnvironment(identity, request.env); // Validate, but never give user variables to the privileged setpriv loader.
           env.VEGA_CLOUD_LAUNCH = JSON.stringify({ command, args, cwd: request.cwd || identity.cwd, env: request.env || {} });
         }
-        child = this.spawn("/usr/bin/setpriv", [...this.confined(identity, process.execPath, true), join(here, filesystem ? "cloud-worker.mjs" : "cloud-run.mjs")], {
+        const meta = filesystem && metadataArgs(identity, request.method, request.args);
+        const launch = meta ? [...this.confined(identity, "--metadata", true), ...meta] :
+          filesystem ? [...this.confined(identity, "/usr/bin/python3", true), "-ISB", join(here, "cloud-files.py"), identity.cwd, identity.home, identity.tmp] :
+          [...this.confined(identity, process.execPath, true), join(here, "cloud-run.mjs")];
+        child = this.spawn("/usr/bin/setpriv", launch, {
           cwd: "/", env, detached: true,
           stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe"],
         });
@@ -261,6 +290,7 @@ export class CloudSupervisor {
         child.once("error", (error) => { send(socket, { error: error.message }); socket.end(); });
         child.once("close", (code) => {
           this.children.delete(child);
+          if (!installed && (code === 125 || code === 77)) this.policyReady = false;
           void kill().finally(() => {
             if (!socket.destroyed && socket.writable) {
               send(socket, installed ? { exit: code ?? 1 } : { error: unavailable });
@@ -268,7 +298,7 @@ export class CloudSupervisor {
             }
           });
         });
-        if (filesystem) child.stdin.end(JSON.stringify(encode({ method: request.method, args: request.args })));
+        if (filesystem) child.stdin.end(meta ? undefined : JSON.stringify(encode({ method: request.method, args: request.args })));
 
       })().catch((error) => { send(socket, { error: error.message, code: error.code }); socket.end(); });
     });

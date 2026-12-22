@@ -28,11 +28,17 @@ test("kernel is checked without any file operand and unsupported cloud requests 
   for (const [status, error, ready] of [[0, undefined, true], [77, undefined, false], [125, undefined, false], [null, Error("missing"), false]] as const) {
     assert.equal(await checkKernel(async (file, args) => {
       assert.equal(file, "/usr/bin/setpriv");
-      assert.deepEqual(args.slice(args.indexOf("--") + 1), ["/usr/local/libexec/vega-cloud-allowlist", "--check-kernel"]);
+      const program = args.slice(args.indexOf("--")+1);
+      assert.equal(program[0], "/usr/local/libexec/vega-cloud-allowlist");
+      if (program[1] !== "--check-kernel") assert.deepEqual(program.slice(1), [
+        ...["workspace","home","tmp"].map(n => join("/opt/vega-policy-check",n)), process.execPath, "-e", "process.exit(0)"]);
       assert(args.includes("--no-new-privs") && args.includes("--clear-groups"));
       return {status, error, stderr:"", stdout:""};
     }), ready);
   }
+  let count = 0;
+  assert.equal(await checkKernel(async () => ({status: count++ ? 125 : 0, stdout:"", stderr:"fixture"})), false);
+  assert.equal(count, 2, "empty ABI self-check is not proof of actual installation");
   const sup = new CloudSupervisor();
   assert.throws(() => sup.ensure("alice"), /allowlist unavailable/);
   const identity = { owner:"alice", uid:10123, cwd:"/chosen", home:"/chosen/home", tmp:"/chosen/tmp" };

@@ -24,6 +24,8 @@
                  LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK | \
                  LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_SYM)
 
+#include "cloud-metadata.h"
+
 static void failed(const char *op) { perror(op); _exit(125); }
 
 // No directory walk, realpath, mount inventory or existence checks outside the
@@ -71,7 +73,7 @@ int main(int argc, char **argv) {
             "/etc/chromium/policies", "/var/cache/fontconfig", NULL
         };
         const char *files[] = {
-            "/app/docker/cloud-run.mjs", "/app/docker/cloud-worker.mjs", "/app/shared/cloud-wire.mjs",
+            "/app/docker/cloud-run.mjs", "/app/docker/cloud-files.py", "/app/shared/cloud-wire.mjs",
             "/etc/ld.so.cache", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf",
             "/etc/passwd", "/etc/group", "/etc/gai.conf", "/etc/hostname", "/etc/services",
             "/etc/ssl/openssl.cnf", "/etc/ssh/ssh_config", "/etc/mime.types",
@@ -91,6 +93,7 @@ int main(int argc, char **argv) {
         if (write(5, &ok, 1) != 1) failed("notify policy installed");
         close(5); // Never exposed to the user program.
     }
+    if (!strcmp(argv[4], "--metadata")) return metadata(argc, argv);
     execv(argv[4], &argv[4]);
     failed("start confined worker");
 }

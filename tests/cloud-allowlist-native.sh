@@ -21,4 +21,16 @@ for file in "$root/workspace/link" "$root/external/value"; do
   test ! -s "$root/out"; grep -q 'Permission denied' "$root/err"
 done
 run /bin/sh -ec 'git -C "$1" init -q; test -d "$1/.git"' sh "$root/workspace"
+# Metadata needs its own descriptor-based containment: normal Landlock alone
+# would allow stat/access on a world-readable external link target.
+for op in stat access realpath chmod; do
+  if run --metadata "$op" 0 link 0 > "$root/out"; then echo "external $op followed a link"; exit 1; fi
+  grep -q 'EACCES' "$root/out"
+done
+run --metadata lstat 0 link 0 | grep -q '"symlink":true'
+run --metadata readlink 0 link 0 | grep -q 'external/value'
+run --metadata stat 0 test 0 | grep -q '"file":true'
+run --metadata access 0 test 4 >/dev/null
+run --metadata realpath 0 test 0 | grep -q 'workspace/test'
+test "$(stat -c %a "$root/external/value")" = 644
 echo 'PASS: real kernel; tenant read/write, Git child, denied readable external file and symlink.'

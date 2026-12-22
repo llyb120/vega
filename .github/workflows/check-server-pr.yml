@@ -31,7 +31,10 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --target runtime -t vega-isolation-check .
-      - run: docker run --rm --entrypoint node vega-isolation-check /app/docker/isolation-check.mjs
+      - name: Verify shipping broker through the real file, shell and child-process entries
+        run: docker run --rm --entrypoint node vega-isolation-check /app/docker/isolation-check.mjs
+      - name: Render synthetic HTML with real tenant Chromium and its sandbox enabled
+        run: docker run --rm --network=none --entrypoint node vega-isolation-check /app/docker/isolation-check.mjs --browser
 
   server:
     name: Typecheck and server task regressions
@@ -48,7 +51,9 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --no-fund --no-audit
       - name: Cloud task allowlist (real Linux kernel, synthetic files only)
-        run: sh tests/cloud-allowlist-native.sh
+        run: |
+          sh tests/cloud-allowlist-native.sh
+          python3 -IB tests/cloud-rooted-files.py
       - name: Cloud broker and Docker contract
         run: node --import tsx --test tests/cloud-isolation.test.ts tests/docker.test.ts tests/graceful-shutdown-drain.test.ts
       - name: Typecheck

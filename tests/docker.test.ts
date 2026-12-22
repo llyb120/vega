@@ -192,7 +192,7 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
 });
 
 test("shipping image and fixtures use no runtime-volume guard or restricted-mount probes", () => {
-  for (const f of ["Dockerfile", "Dockerfile.mysql", "docker/cloud-allowlist.c", "docker/cloud-supervisor.mjs",
+  for (const f of ["Dockerfile", "Dockerfile.mysql", "docker/cloud-allowlist.c", "docker/cloud-metadata.h", "docker/cloud-files.py", "docker/cloud-supervisor.mjs",
     "docker/isolation-check.mjs", "docker/start.mjs", "docker/healthcheck.mjs", "docker/cloud-exec.mjs", "shared/cloud-wire.mjs"]) {
     const s = readFileSync(f, "utf8");
     assert.doesNotMatch(s, /["'\s](?:\/var)?\/run(?:\/|["'\s]|$)/, f);

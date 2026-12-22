@@ -74,6 +74,12 @@ try {
   await writeFile(external, "sample"); await chmod(external, 0o644);
   const alias = join(a.cwd, "external-alias");
   await symlink(external, alias);
+  for (const method of ["stat","access","realpath"]) {
+    await assert.rejects(rpc("check_a", method, [alias]), {code:"EACCES"});
+  }
+  await assert.rejects(rpc("check_a","chmod",[alias,0o000]), {code:"EACCES"});
+  assert.equal((await rpc("check_a","lstat",[alias])).symlink, true);
+  assert.equal(await rpc("check_a","readlink",[alias]), external);
   const positive = spawnSync("/usr/bin/setpriv", ["--reuid=" + a.uid, "--regid=" + a.uid, "--clear-groups",
     "--no-new-privs", "--", "/bin/cat", alias], {encoding: "utf8"});
   assert.equal(positive.status, 0); assert.equal(positive.stdout, "sample");
@@ -91,12 +97,29 @@ try {
   assert.equal(broker.code, 0); assert.match(broker.out, /EACCES/);
   const pipes = await run("check_a", process.execPath, ["-e", "const fs=require('fs');fs.createReadStream(null,{fd:3}).on('data',b=>fs.writeSync(4,b))"], a.cwd, {}, "browser-pipe");
   assert.equal(pipes.code, 0, pipes.err); assert.equal(pipes.pipe, "browser-pipe");
+  if (process.argv.includes("--browser")) {
+    // Real, unprivileged Chromium; retain its default sandbox and the task
+    // filesystem rules. Local synthetic HTML, no external test site or profile.
+    const result = await run("check_a", "/usr/bin/chromium", ["--headless=new", "--no-first-run",
+      "--disable-background-networking", "--disable-dev-shm-usage", "--disable-gpu",
+      "--user-data-dir=" + join(a.home,"browser-test"), "--dump-dom", "data:text/html,<title>VegaSmoke</title>"], a.cwd);
+    assert.equal(result.code, 0, result.err); assert.match(result.out, /<title>VegaSmoke<.title>/);
+    console.log("PASS: real tenant Chromium rendered synthetic DOM, browser sandbox enabled.");
+  }
   await supervisor.close();
   supervisor = new CloudSupervisor(data, workspace, socketPath);
   await supervisor.start();
+  assert.equal(supervisor.ready.size, 0, "persisted identities must not prewarm a worker at site startup");
   const restored = await cloudRequest(socketPath, { kind: "ensure", owner: "check_a" });
   assert.equal(restored.uid, a.uid);
   assert.equal(await rpc("check_a", "readFile", [secret, "utf8"]), "private");
+  await supervisor.close();
+  supervisor = new CloudSupervisor(data, workspace, socketPath, {
+    exec: async () => ({status:125, stdout:"", stderr:"synthetic blocked installation"})
+  });
+  await supervisor.start();
+  assert.equal(await cloudRequest(socketPath, {kind:"health"}), false);
+  await assert.rejects(cloudRequest(socketPath, {kind:"ensure", owner:"check_a"}), /unavailable/);
   await supervisor.close();
   await rm(join(data, ".vega-identities", "users.sqlite"));
   supervisor = new CloudSupervisor(data, workspace, socketPath);
