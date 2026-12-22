@@ -935,3 +935,128 @@ test("scopeReview supports earlier authenticated supplements, quote normalizatio
     assert.deepEqual(mixed.resolved, [{ id: "w_mid", refs: [stage2Ref] }]);
   } finally { await store.close(); }
 });
+
+test("each section expands its own sources and same-turn headers, preserving shared proof and conflicts", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "common table legend".repeat(35) }];
+  const bodies: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const seq = rows.length + 1;
+    rows.push(
+      { role:"assistant", seq, calls: [
+        { name:"read", id:"data" + i, arguments:{ path:"data-" + i } },
+        { name:"read", id:"head" + i, arguments:{ path:"header-" + i } },
+      ] },
+      { role:"tool", seq:seq + 1, callId:"data" + i, name:"read", text:"row " + i + " ".repeat(3000) + "middle-" + i + ".".repeat(3000) },
+      { role:"tool", seq:seq + 2, callId:"head" + i, name:"read", text:" ".repeat(700) + "units-" + i + ".".repeat(700) },
+    );
+    bodies.push(("## Section " + i + " main#" + (seq + 1) + "\n").padEnd(15999, "文") + "\n");
+  }
+  rows.push({ role:"tool", seq:14, name:"read", text:"conflicting later value" });
+  const prompts: any[] = [];
+  let chars = 0;
+  const review = reviewer(input => {
+    const i = input.section.index - 1;
+    prompts[i] = input;
+    chars += JSON.stringify(input).length;
+    return i === 3 ? JSON.stringify({ passed:false, basis:"receipts", refs:[], missing:["第四段不符"] }) :
+      verdict(["main#" + (3 + 3 * i)]);
+  });
+  const result = await review.check(task, rows, { ...delivery, evidence:"main#1", body:bodies.join("") });
+  assert.deepEqual(result.missing, ["第四段不符"]);
+  assert.equal(prompts.length, 4);
+  for (const [i, input] of prompts.entries()) {
+    assert.equal(input.proposal.body, bodies[i]);
+    const receipts = input.receipts;
+    assert.equal(receipts.find((r:any) => r.ref === "main#1").result, rows[0].text);
+    assert.equal(receipts.find((r:any) => r.ref === "main#14").result, rows.at(-1)!.text);
+    const text = JSON.stringify(receipts);
+    assert.match(text, new RegExp("middle-" + i));
+    assert.match(text, new RegExp("units-" + i));
+    assert.doesNotMatch(text, new RegExp("(middle|units)-" + ((i + 1) % 4)));
+  }
+  assert(chars < 125000, "repeated full sources displaced the section's own evidence");
+});
+
+test("long attachments are reviewed once in full while preview-only data keeps its original budget", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const data = "head" + "🌎中文".repeat(13000) + "tail";
+  const csv = "v,1\n".repeat(1200);
+  const prompts: any[] = [];
+  const review = reviewer(input => {
+    prompts[input.section.index - 1] = input;
+    return verdict([], "answer");
+  });
+  const files = review.files([{ name:"report.md", data:Buffer.from(data) }, { name:"results.csv", data:Buffer.from(csv) }]);
+  assert((await review.check(task, [], { ...delivery, files, body:"全文见附件" })).passed);
+  assert.equal(prompts.filter(p=>p.section.file==="report.md").map(p=>p.proposal.body).join(""), data);
+  for (const input of prompts) {
+    const [report, table] = input.proposal.files;
+    assert(report.text.startsWith("head") && report.text.endsWith("tail") && report.text.isWellFormed());
+    assert(Array.from(report.text).length <= 601);
+    assert.equal(report.truncated, true);
+    assert.equal(table.text, csv);
+    assert.equal(report.sha256, files[0].sha256);
+  }
+});
+
+test("failed or still running work alone cannot spend a final model call or block later successful evidence", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  let calls = 0;
+  const review = reviewer(() => { calls++; return verdict(["main#3"]); });
+  const rows: Message[] = [
+    { role:"tool", name:"bash", seq:1, error:true, text:"private error details" },
+    { role:"tool", name:"bash", seq:2, text:'{"running":true}' },
+  ];
+  const result = await review.check(task, rows, delivery);
+  assert.equal(calls, 0);
+  assert(!result.passed && !("unavailable" in result));
+  assert.match(result.missing.join(""), /main#1.*main#2/);
+  assert.doesNotMatch(result.missing.join(""), /private/);
+  rows.push({ role:"tool", name:"read", seq:3, text:"fresh" });
+  assert((await review.check(task, rows, delivery)).passed);
+  assert.equal(calls, 1);
+});
+
+test("identical background previews share text without merging references, targets or hidden changes", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [];
+  const add = (target: string, value = "unchanged") => {
+    const seq = rows.length + 1, id = "call" + seq;
+    rows.push({ role:"assistant", seq, calls:[{ name:"read", id, arguments:{ path:"/config", target } }] },
+      { role:"tool", name:"read", seq:seq+1, callId:id, text:"a".repeat(300) + value + "z".repeat(300) });
+  };
+  add("cloud");
+  add("cloud");
+  add("cloud");
+  add("client");
+  add("cloud", "changed");
+  const inputs: any[] = [];
+  const review = reviewer(input => { inputs.push(input); return verdict(["main#2"]); });
+  assert((await review.check(task, rows, { ...delivery, evidence:"main#6" })).passed);
+  const values = new Map<string, any>(inputs[0].receipts.map((r:any)=>[r.ref,r.result]));
+  assert.equal(values.size, 5);
+  assert.equal(values.get("main#6"), rows[5].text);
+  assert.equal(typeof values.get("main#10"), "string");
+  assert.equal(typeof values.get("main#8"), "string");
+  assert.equal(typeof values.get("main#4"), "string");
+  assert.deepEqual(values.get("main#2"), {sameResultAs:"main#4"});
+});
+
+test("a paragraph without inline citations retains the original evidence from a later bibliography", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const inputs: any[] = [];
+  const review = reviewer(input => { inputs[input.section.index - 1] = input; return verdict(["main#1"]); });
+  const source = "x".repeat(3000) + "归档权限已经关闭" + "z".repeat(2000);
+  const body = "核对结果显示归档权限已经关闭。".padEnd(15999, "文") + "\n参考资料 main#1";
+  const rows: Message[] = [{ seq:1, role:"tool", name:"read", text:source }, { seq:2, role:"tool", name:"read", text:"另有通用资料" }];
+  assert((await review.check(task, rows, { ...delivery, body, evidence:"main#2" })).passed);
+  assert.equal(inputs.length, 2);
+  assert(!inputs[0].proposal.body.includes("main#1"));
+  assert.equal(inputs[0].receipts.find((p:any)=>p.ref==="main#1").result, source);
+});

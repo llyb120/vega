@@ -2485,3 +2485,44 @@ test("only an explicit authorized close of a review hold stops it and keeps its 
     assert.equal(main, 6);
   } finally { await engine.close(); await store.close(); }
 });
+
+test("optional precheck uses one low-effort attempt, final keeps the original model and its backup", { timeout: 15000 }, async () => {
+  const ready = await fixture();
+  const { store, engine, add, segment } = ready;
+  await enableScheduler(ready);
+  const config = await store.get<any>("config", {});
+  config.provider.p.models.code.reasoning = true;
+  config.provider.p.models.code.options = { reasoningEffort:"high" };
+  config.scenes.audit = ["p/code", "p/failed"];
+  await store.put("config", config);
+  const attempts: unknown[] = [];
+  let main = 0, release!: () => void;
+  const started = new Promise<void>(resolve => { release = resolve; });
+  try {
+    engine.providers.chat = async (model, _system, rows, _defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (scene === "delivery-precheck" || scene === "delivery-review") {
+        attempts.push([scene, model.selection, model.options.reasoningEffort, model.maxOutputTokens]);
+        if (scene === "delivery-precheck") release();
+        if (model.selection === "p/code") throw Error("unavailable");
+        return approveTestReceipts(rows);
+      }
+      if (++main === 1) return call("pkg", "read", { path:process.cwd() + "/package.json" });
+      if (main === 2) return call("items", "task_brief", { op:"coverage",
+        items:[{ id:"项目", status:"verified", evidence:"vega" }], review:"对照配置文件反向查漏" });
+      if (main === 3) {
+        await started;
+        return call("notes", "task_brief", { op:"read" });
+      }
+      if (main === 4) return completed(rows);
+      throw Error("unexpected extra turn");
+    };
+    const task = await segment(await add("核实项目名称"));
+    assert.equal(task.status, "done");
+    assert.deepEqual(attempts, [
+      ["delivery-precheck", "p/code", "low", 8192],
+      ["delivery-review", "p/code", "high", 8192],
+      ["delivery-review", "p/failed", undefined, 8192],
+    ]);
+    assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
+  } finally { await engine.close(); await store.close(); }
+});
