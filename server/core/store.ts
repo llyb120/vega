@@ -185,6 +185,8 @@ export type Message = {
   clientMessageHash?: string;
   /** Host-generated identity for task notifications, never a user's retry ID. */
   taskNoticeId?: string;
+  /** Only the matching live choice may be answered from this notice. */
+  decisionSeq?: number;
   /** Immutable snapshot offered to a human; not an execution or approval grant. */
   interimVersion?: string;
   deliveryVersion?: import("../../shared/delivery-version-history").DeliveryVersionRef;

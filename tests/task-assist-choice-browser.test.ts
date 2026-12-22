@@ -19,6 +19,7 @@ test("task details and work panel post readable choices with stable keys on narr
       name:"assist-option",resolveId(id){if(id===entry)return entry;},load(id){if(id!==entry)return;return `
         import {createApp,h,nextTick,vaporInteropPlugin} from "vue";
         import TaskDetail from "../web/src/TaskDetail.vue";
+        import ChatMessage from "../web/src/ChatMessage.vue";
         import TaskAssistCard from "../web/src/TaskAssistCard.vue";
         import WorkPanel from "../web/src/WorkPanel.vue";
         import UserMessage from "../web/src/UserMessage.vue";
@@ -39,6 +40,40 @@ test("task details and work panel post readable choices with stable keys on narr
           await tap(label);
           check(calls.length===2,"missing submits: "+calls.length);
           for(const c of calls){check(c.text===label && c.assistChoice.taskId===task.id && c.assistChoice.refs[0].key===key,"raw or unbound reply");}
+          const decisionCalls=[];
+          const decision={...task,employeeId:"e",canApprove:true,waitingAssist:{...task.waitingAssist,reviewDraft:true},
+            partialReport:{kind:"draft",text:"未复核的正文".repeat(100),refs:[12]}};
+          const props={message:{role:"assistant",seq:13,delivery:true,taskNoticeId:"n",decisionSeq:3,text:task.waiting,
+            tasks:[{id:task.id,status:"waiting",title:"修复预览"}]},tasks:[decision],taskStatus:{[task.id]:"waiting"},
+            name:"审查员",employeeId:"e",canAnswer:true,reportApi:async(...args)=>{decisionCalls.push(args);}};
+          await mount(ChatMessage,props);
+          check(document.querySelectorAll(".chat-decision").length===2,"pending decision absent from chat");
+          await tap(label);
+          check(decisionCalls.length===1 && decisionCalls[0][0]==="/employees/e/control" && decisionCalls[0][1]==="POST" &&
+            decisionCalls[0][2].action==="answer" && decisionCalls[0][2].assistChoice.prompt==="attention:3:123" &&
+            decisionCalls[0][2].assistChoice.refs[0].key===key && !getButton(label),"missing, duplicate or unbound chat decision");
+          for(const change of [{canAnswer:false},{tasks:[{...decision,attentionSeq:4}]},{tasks:[{...decision,status:"done"}]},
+            {groupId:"g",tasks:[{...decision,canApprove:false}]},{groupId:"g",tasks:[{...decision,employeeId:"other"}]}]){
+            await mount(ChatMessage,{...props,...change});
+            check(!document.querySelector(".chat-decision"),"unauthorized or stale chat decision");
+          }
+          await mount(ChatMessage,{...props,groupId:"g"});
+          await tap("保持原基线");
+          check(decisionCalls[1][0]==="/groups/g/tasks/e/task-7" && decisionCalls[1][2].text==="保持原基线","wrong group decision");
+          await mount(TaskDetail,{task:decision,act:()=>true});
+          check(!document.querySelector(".draft-report details")?.open && document.querySelectorAll(".assist-option").length===2,
+            "draft pushes choice out of view");
+          const answers=[];
+          await mount(TaskAssistCard,{task:{...task,waiting:"有 2 项待你确认。报告仍需核查。",waitingAssist:{
+            kind:"form",title:"有 2 项待你确认",reviewDraft:true,
+            fields:[{key:"question-A",label:"A · 先做哪项？",type:"text"},{key:"question-B",label:"B · 范围多大？",type:"text"}],
+            quickActions:[{label:"先继续补证",reply:"继续补证"}]}},onSubmit:payload=>answers.push(payload)});
+          const fields=document.querySelectorAll(".assist-card input[type=text]");
+          check(fields.length===2 && getButton("先继续补证"),"clarification fields hidden by evidence hold");
+          fields[0].value="先做列表";fields[0].dispatchEvent(new Event("input",{bubbles:true}));await nextTick();
+          await tap("提交并继续");
+          check(answers.length===1 && answers[0].includes("先做哪项") && answers[0].includes("先做列表") &&
+            !answers[0].includes("范围多大"),"partial answer not preserved");
           await mount(UserMessage,{text:calls[1].text});check(document.querySelector("#app").textContent.trim()===label,"wrong user bubble");
           const preview={id:"p1",text:"核实两个样本",status:"approval",createdAt:100,
             partialDelivery:"waive",partialOfferVersion:"partial-reviewed-1",approval:"保留的成果已独立复核",

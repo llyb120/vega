@@ -1072,7 +1072,7 @@ function readPhaseSection(
   const formatted = selected.map((m) => {
     const head = `[m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
     const body = m.text ? clip(m.text, 2000) : m.calls?.length ? clip(JSON.stringify(m.calls), 1200) : "(empty)";
-    return `${head}\n${body}`;
+    return `${head} ${target.id}#${m.seq}\n${body}`;
   });
   const value = {
     phaseSession: target.id,

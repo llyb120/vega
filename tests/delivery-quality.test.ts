@@ -343,6 +343,11 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
           throw Error("incomplete detail " + panel.innerText.slice(-300));
         const graph = panel.querySelector("img[alt=趋势图]");
         if (!graph || panel.querySelectorAll(".delivery-body tbody tr").length !== 40) throw Error("task detail lost table or image");
+        // Exercise the user action before awaiting a lazy image inside a
+        // collapsed report. Chromium may defer decoding it until expansion.
+        const section = graph.closest("details");
+        if (section && !section.open) section.querySelector("summary").click();
+        await nextTick();
         graph.scrollIntoView(); await graph.decode();
         if (graph.naturalWidth !== 240) throw Error("task detail image did not load");
         const group = document.createElement("div");
@@ -442,7 +447,7 @@ test("real Chrome shows final outputs before progress, exposes caveats and prese
   assert.equal(output.error, undefined, output.error);
   assert.equal(reads, process.env.VEGA_DELIVERY_SCREENSHOT ? 4 : 2);
   assert.match(output.receipt || "", /部分交付/);
-  assert.match(output.draft || "", /复核未完成的报告草稿[\s\S]*原始报告草稿内容/);
+  assert.match(output.draft || "", /未验收草稿\s*尚未交付[\s\S]*原始报告草稿内容/);
   assert.deepEqual(output.reply, ["answer", "重试复核"]);
   assert.equal(output.answers.length, renderedTasks.length);
   const otherAnswers = output.answers.slice(comparisons.length);

@@ -875,7 +875,7 @@ async function runScheduleAction(action) {
       <h3><Icon name="file" :size="16" />{{ task.partialOfferVersion ? '已复核的部分交付版本' : '未验收草稿' }} <span>尚未交付</span></h3>
       <p v-if="draftLoading" role="status">正在加载报告…</p>
       <p v-else-if="draftError" role="alert">{{ draftError }} <button type="button" class="sm" @click="loadPartialReport">重试</button></p>
-      <details v-else-if="draft?.text" open>
+      <details v-else-if="draft?.text" :open="!task.waitingAssist?.reviewDraft || !['choice', 'form'].includes(task.waitingAssist.kind)">
         <summary>查看报告正文<span v-if="draft.refs?.length"> · #{{ draft.refs.join("、#") }}</span></summary>
         <div class="result-box" tabindex="0"><MessageText :text="draft.text" :archive-base="archiveBase" /></div>
         <section v-if="draft.caveats?.length" aria-label="这一版的限制"><strong>这一版的限制</strong>
