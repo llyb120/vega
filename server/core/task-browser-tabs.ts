@@ -4,7 +4,7 @@ import type { Session, Store } from "./store";
 const TABS = "task-browser-tab", INDEX = "task-browser-tabs";
 export const taskTabsFinished = (status: string) => ["done", "cancelled", "sealed"].includes(status);
 export const taskTabsProtected = (status: string) =>
-  ["running", "queued", "recovering", "deferred", "background_wait", "waiting", "approval"].includes(status);
+  ["running", "queued", "recovering", "deferred", "background_wait", "waiting", "approval", "review_paused"].includes(status);
 /** Default max idle time to keep a server Chromium alive solely for human-waiting (`waiting`/`approval`) task tabs. */
 export const DEFAULT_WAITING_BROWSER_GRACE_MS = 2 * 60 * 60 * 1000;
 
@@ -214,7 +214,7 @@ export class TaskBrowserTabs {
             !row.task.waitStreak,
           );
           keep = row.task.deferKind !== "reschedule" && !idleScheduleTemplate;
-        } else if (status === "waiting" || status === "approval") {
+        } else if (status === "waiting" || status === "approval" || status === "review_paused") {
           keep = idleMs < waitingGraceMs;
         }
       }

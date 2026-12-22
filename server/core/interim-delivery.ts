@@ -42,7 +42,7 @@ export function canOfferInterim(t: Task) {
   return !!t.workSession && !t.supplementPending && !t.pendingActionApproval && !t.pendingGitDivergence &&
     !t.partialDelivery && !t.schedule?.repeat &&
     (!t.blockedActions || !Object.keys(t.blockedActions).length) &&
-    (t.status === "running" || (t.status === "waiting" && !!t.reviewHold?.repair));
+    (t.status === "running" || ((t.status === "waiting" || t.status === "review_paused") && !!t.reviewHold?.repair));
 }
 // Never trust an old snapshot or a live admin switch to authorize a new delivery action.
 function ownsInterim(t: Task, employee: string, s: Session | undefined) {

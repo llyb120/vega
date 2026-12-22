@@ -1052,11 +1052,11 @@ export class Groups {
     if (dispatch.mode === "work" && action === "resume" && supplement?.trim() &&
         from.kind === "user" && !original.newTask && !dispatch.taskId && !original.taskRefs?.length &&
         !task.schedule && !task.scheduleTemplateId && !task.pendingActionApproval &&
-        ["queued", "running", "deferred", "recovering"].includes(task.status)) {
+        ["queued", "running", "deferred", "recovering", "review_paused"].includes(task.status)) {
       const candidate = receipt.taskId || (await this.inferTopicFromQuoteOrRecent(group, original, new Set([member.id]))).topic?.task.id;
       if (candidate === taskId) return;
     }
-    assert(dispatch.mode === "manage" || (dispatch.mode === "answer" && action === "answer" && task.status === "waiting"),
+    assert(dispatch.mode === "manage" || (dispatch.mode === "answer" && action === "answer" && (task.status === "waiting" || task.status === "review_paused")),
       "本条请求未授权修改已有任务");
     // The worker's chat text includes quotes, history and host prompts.
     // Only the original human message may authorize closing a held review.

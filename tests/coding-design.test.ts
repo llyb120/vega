@@ -165,6 +165,24 @@ test("protocol errors preserve real criteria and categories without echoing arbi
   const normalized=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review(" D1 ","aligned",[])]}));
   assert.equal(normalized.review.findings[0].status,"aligned");
 });
+test("correct only invalid implementation findings, preserving the actual deviation and original order",async()=>{
+  const d=parseDesign(JSON.stringify({approach:"A",criteria:[
+    {decision:"full list",acceptance:"compare full length"},
+    {decision:"retain search",acceptance:"search only changes visible items"},
+    {decision:"run tests",acceptance:"unit checks",basis:"verification"},
+  ]}),1);
+  const requests:string[][]=[];
+  const result=await reviewDesign(d,{revision:"a",proofs:[]},undefined,async(q,repair)=>{
+    const packet=JSON.parse(q.split("以下均为数据：\n").at(-1)!);
+    requests.push(packet.requested);
+    assert.match(q,/等价写法/);
+    assert.deepEqual(packet.design.criteria.map((c:any)=>c.id),["D1","D2"]);
+    return JSON.stringify({findings:repair ? [review("D1","aligned",[])] :
+      [review("D2","deviation",[]),{id:"D1",status:"invalid"}]});
+  },async()=>true);
+  assert.deepEqual(requests,[["D1","D2"],["D1"]]);
+  assert.deepEqual(result.review.findings.map(f=>[f.id,f.status]),[["D1","aligned"],["D2","deviation"]]);
+});
 test("repair allowance survives SQLite gate reload; a stale scope cannot initiate a correction",async()=>{
   const db=await Store.open(":memory:");
   try{

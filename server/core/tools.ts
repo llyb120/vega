@@ -437,7 +437,7 @@ export type Outcome = {
   codingAdvice?: Message["codingAdvice"];
   codingGate?: true;
   codingPreview?: import("./coding-adviser-gate").CodingPreviewCandidate;
-  adviserStop?: "configuration" | "technical"; // Only the host adviser gate sets this.
+  adviserStop?: "configuration" | "technical" | "format"; // Only the host adviser gate sets this.
   diagnostics?: Message["diagnostics"];
   coverageRecorded?: boolean;
   historicalRead?: true;

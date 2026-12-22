@@ -394,6 +394,22 @@ test("evidence-only retries keep the original public draft and each actual revis
   assert.deepEqual(messages[0].deliveryVersionHistory?.map(v => v.id), drafts.map(v => v.id));
 });
 
+test("audit directs optional prose corrections and mandatory observation gaps separately, without disclosing quotes", async t => {
+  const f = await fixture(false);
+  t.after(f.cleanup);
+  const extra = "额外的推断成立";
+  const review = f.reviewer(() => JSON.stringify({ passed:false, basis:"receipts", refs:[],
+    missing:["推断缺少依据", "第二份样本仍缺实测"],
+    repairs:[{ index:1, quote:extra }, { index:2, quote:"没有出现在报告里的文字" }] }));
+  const result = await f.submit(review, [], retained + extra);
+  assert.equal(result.value.code, "delivery_evidence_missing");
+  assert.match(result.value.next, /第 1 项涉及额外断言/);
+  assert.match(result.value.next, /先查已有原始结果/);
+  assert.doesNotMatch(result.value.next, /第 2 项|额外的推断成立|没有出现在报告里的文字/);
+  assert.equal((await f.task()).status,"running");
+  assert.equal(f.asks.length,1);
+});
+
 test("unrelated fresh reads cannot reset the same unresolved issue forever", async t => {
   const f = await fixture(false);
   t.after(f.cleanup);
@@ -402,12 +418,19 @@ test("unrelated fresh reads cannot reset the same unresolved issue forever", asy
   for (let i = 0; i < 3; i++) {
     await f.store.append(f.session.id, { role: "tool", name: "read", text: "另一项记录 " + i });
     await f.submit(review, [], "更新摘要 " + i);
-    assert.equal((await f.task()).status, i === 2 ? "waiting" : "running");
+    assert.equal((await f.task()).status, i === 2 ? "review_paused" : "running");
   }
   assert.equal(f.asks.length, 3);
   const task = await f.task();
   assert.equal(task.deliveryVersions?.length, 1);
   assert(!task.approvedPartial);
+  assert.match(task.waiting!, /无需回复/);
+  f.emp.busy.delete(f.id);
+  await f.control({ action:"resume", text:"新线索在附件里，请重新检查" });
+  const resumed = await f.task();
+  assert.equal(resumed.status,"queued");
+  assert.match(resumed.answer!,/新线索/);
+  assert(!resumed.reviewHold && !resumed.approvedPartial && !resumed.deliverable);
 });
 
 test("clarifications remain answerable alongside an evidence hold and the reply cannot waive it", async t => {
@@ -423,6 +446,7 @@ test("clarifications remain answerable alongside an evidence hold and the reply 
   const held = await f.task();
   assert.equal(held.status, "waiting");
   assert.match(held.waiting!, /优先确认 A/);
+  assert(!held.waitingAssist?.quickActions, "ask for the actual decisions only");
   assert.match(held.waiting!, /还缺一张图/);
   assert(!held.waiting!.includes("原文解释"));
   assert.deepEqual(held.waitingAssist?.fields?.map(x => x.key), ["question-A", "question-B"]);

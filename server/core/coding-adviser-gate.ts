@@ -391,9 +391,10 @@ export class CodingAdviserGate {
     return view.some(r=>r.codingAdvice?.role==="planner" && r.codingAdvice.scope===s.plan && (r.text?.includes(notice) || r.text?.includes(JSON.stringify(notice).slice(1,-1))))
       ? undefined : notice;
   }
-  private makeFailure(role: AdvisorRole, e: unknown, scope: string, signal: AbortSignal, design?: Design): Outcome {
+  private makeFailure(role: AdvisorRole, e: unknown, scope: string, signal: AbortSignal, design?: Design, pauseFormat = false): Outcome {
     signal.throwIfAborted();
     if (isTokenBudgetTrippedError(e)) throw e;
+    const format = pauseFormat && role === "verifier" && e instanceof ReviewFormatError && !!design;
     const title = role === "planner" ? "制定实现方案" : "验收实现方案";
     const config = e instanceof MissingAdviserConfiguration;
     const context = role === "planner" ? "本轮尚未放行新的实施操作。" : "未确认本次交付；此前的操作不会因此撤销。";
@@ -433,10 +434,12 @@ export class CodingAdviserGate {
       else if (providerErr)
         why = "顾问模型服务调用失败或连接中断，本次未取得可用结论。";
       else why = "未取得可采用的顾问结果，现有记录不足以确定原因。";
-      reason = title + "未完成：" + why + context + "无需补充任务要求，不操作就保持未交付。若要再试，在任务详情点「继续任务」；仍须通过原验收和审计。";
+      reason = title + "未完成：" + why + context + (format
+        ? "无需回复。可在任务详情重新核查，仍须通过方案验收和独立审计。"
+        : "无需补充任务要求，不操作就保持未交付。若要再试，在任务详情点「继续任务」；仍须通过原验收和审计。");
     }
     return { ...blocked(config ? "coding_adviser_configuration" : "coding_adviser_unavailable", reason, true),
-      adviserStop: config ? "configuration" as const : "technical" as const,
+      adviserStop: config ? "configuration" : format ? "format" : "technical",
       codingAdvice: { role, status: "unavailable" as const, scope } };
   }
   private async isLive(task: Task, scope: string, signal: AbortSignal) {
@@ -534,7 +537,9 @@ export class CodingAdviserGate {
         }));
     } catch (e) {
       if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "验证期间任务已变更。");
-      return this.makeFailure("verifier", e, scope, signal, s.design);
+      return this.makeFailure("verifier", e, scope, signal, s.design, hasCodingDesign(this.root) &&
+        !task.novaVerify && !task.silent && !task.schedule && !task.scheduleTemplateId &&
+        !task.pendingActionApproval && !task.pendingGitDivergence && !Object.keys(task.blockedActions || {}).length);
     }
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "验证期间任务已变更，不能交付旧结论。");
     if (s.designReview?.key !== review.key) {

@@ -493,6 +493,35 @@ test("only a judge timeout is retried once, never a failed decision, invalid res
   } finally { await store.close(); }
 });
 
+test("a precise gap retrieves an omitted primary result once without replaying tools or self-approving", async () => {
+  const { store, task, reviewer } = await fixture();
+  try {
+    task.cycleBoundarySeq = 1;
+    const rows: Message[] = [
+      { role:"tool", seq:1, name:"read", text:"历史记录 目标筛选值" },
+      { role:"tool", seq:2, name:"read", text:"私有记录 目标筛选值", privateResultRef:"secret" },
+      { role:"tool", seq:3, name:"read", text:"失败记录 目标筛选值", error:true },
+      { role:"tool", seq:4, name:"read", text:"目标筛选值 = active, rowCount = 1" },
+      ...Array.from({ length: 36 }, (_, i): Message => ({ role:"tool", name:"read", seq:i+5, text:"unrelated " + i })),
+    ];
+    for (const accept of [true,false]) {
+      const inputs:any[]=[];
+      const review = reviewer(input => {
+        inputs.push(input);
+        return accept && inputs.length === 2 ? verdict(["main#4"]) :
+          JSON.stringify({ passed:false, basis:"receipts", refs:[], missing:["需核实“目标筛选值”"] });
+      });
+      assert.equal((await review.check(task,rows,delivery)).passed, accept);
+      assert.equal(inputs.length,2);
+      assert(!inputs[0].receipts.some((p:any) => p.ref === "main#4"));
+      assert.deepEqual(inputs[1].newRefs,["main#4"]);
+      assert.match(inputs[1].receipts[0].result,/rowCount = 1/);
+      assert.equal((await review.check(task,rows,delivery)).passed,accept);
+      assert.equal(inputs.length,2);
+    }
+  } finally { await store.close(); }
+});
+
 test("long evidence can point a recheck at an unsampled expert receipt without replaying work", async () => {
   const { store, task, root, reviewer } = await fixture();
   try {
@@ -866,7 +895,10 @@ test("same-evidence paraphrases reuse a refusal, charge at most one narrow class
     }, redact);
     const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "订单页仅显示筛选条件" }];
     const first = { ...delivery, summary: "订单页已核对\n库存数已确认 100 件", body: "订单页只显示筛选条件。" };
-    assert(!(await review.check(task, rows, first)).passed);
+    const refused = await review.check(task, rows, first);
+    assert(!refused.passed && "retractable" in refused);
+    assert.deepEqual(refused.retractable, [1]);
+    assert(!("repairs" in refused));
     for (const summary of ["订单筛选已检查，库存共 100 件", "核实后，库存合计为 100 件", "库存正好 100 件"]) {
       const repeated = await review.check(task, rows, { ...first, summary });
       assert(!repeated.passed && "cached" in repeated && repeated.cached);
@@ -1151,7 +1183,9 @@ test("a missed browser field can reopen an identical submission once without red
     calls.push(input);
     return JSON.stringify({ passed: false, basis: "receipts", refs: [], missing: ["缺少 en-GB 的 itemCount"] });
   });
-  for (let i = 0; i < 3; i++) assert.equal((await review.check(task, [], delivery)).passed, false);
+  assert.equal((await review.check(task, [], delivery)).passed, false);
+  assert.equal(calls.length, 2, "recover browser evidence before requesting more work");
+  assert.equal((await review.check(task, [], delivery)).passed, false);
   assert.equal(calls.length, 2);
   assert(!calls[0].receipts.some((r: Proof) => r.ref === child.id+"#1"));
   assert.deepEqual(calls[1].newRefs, [child.id+"#1"]);

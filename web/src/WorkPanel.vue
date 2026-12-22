@@ -137,7 +137,7 @@ const edgeText = (node) => {
   if (!label) return "";
   return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
 };
-const note = (task) => task.status === "waiting" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
+const note = (task) => task.status === "waiting" || task.status === "review_paused" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
 function taskMeta(task) {
   const local = task?.execution?.localAgent ? (task.execution.clientName || "本机") : "";
   if (task?.group?.name) return local ? `群聊「${task.group.name}」· ${local}` : `群聊「${task.group.name}」`;

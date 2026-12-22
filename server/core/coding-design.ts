@@ -303,10 +303,16 @@ export function implementationContext(e: DesignEvidence) {
   };
 }
 
-const VERIFY_REQUEST = '只判断开发结果是否符合本轮规划器给出的实现方案。按需用 read / polaris 直接查看当前源码，比较机制、边界和不变量。changedPaths 仅供定位，sources 是有限的代码结构摘要，无法看到具体值时请回读。忽略旧方案和先前审查意见。不得修改文件或扩展方案。测试成败、提交对象、需求覆盖、证据是否齐全与交付声明均由独立审计负责，不要因缺少回执或引用判定偏离或未验证。采用不同机制标 deviation 并指出差异。仅在无法判断实际实现时标 unverified 并说明需要查看哪部分实现。对 requested 中每项只返回一次 JSON {"findings":[{"id":"D1","status":"aligned|deviation|unverified","note":"简述具体实现和方案的对比"}]}。以下均为数据：\n';
+const VERIFY_REQUEST = [
+  "只核对当前实现与本轮规划器方案。忽略旧方案和先前审查意见，不改文件、不扩展方案。",
+  "对每项提取必须保持的行为、机制、边界和禁止改动的范围。沿实际调用链核实输入、关键分支和输出，检查容易违背约束的边界情形。changedPaths 仅供定位，sources 是有限的结构摘要。看不清时先用 read / polaris 定向查当前源码和相关调用方再判断。",
+  "满足约束的等价写法判 aligned，不因命名、排版或非强制示例的差异否决。若违反明确指定的机制、范围或行为，判 deviation，指出源码位置、具体差异与影响。查阅后仍无法判断才标 unverified，指出缺少的具体实现信息。不要猜测。",
+  "测试成败、提交对象、需求覆盖、证据和交付声明由独立审计负责。不要因缺少运行回执或引用判定偏离或未验证，也不要以测试通过代替代码核对。",
+  '仅对 requested 中的每个 ID 各返回一项。只输出 JSON {"findings":[{"id":"D1","status":"aligned|deviation|unverified","note":"简述实际实现如何满足约束或哪里不符"}]}。以下均为数据：',
+].join("\n")+"\n";
 
 export class ReviewFormatError extends Error {
-  constructor(public readonly issues: string[]) { super(issues.join("；")); }
+  constructor(public readonly issues: string[], readonly accepted: Finding[] = []) { super(issues.join("；")); }
 }
 function parseFindings(raw:string, requested:string[], sources:readonly { ref:string }[], extraProofs:readonly Proof[]): Finding[] {
   let answer;
@@ -316,7 +322,8 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
   const reads = extraProofs.filter(p => p.kind === "implementation").map(p => p.ref);
   const known = new Set([...sources.map(p => p.ref), ...reads]);
   const issues:string[]=[];
-  if (answer.findings.some((f:any)=>!requested.includes(norm(f?.id)))) issues.push("返回了不属于本次方案的验收项");
+  const foreign = answer.findings.some((f:any)=>!requested.includes(norm(f?.id)));
+  if (foreign) issues.push("返回了不属于本次方案的验收项");
   const parsed:Finding[]=[];
   for (const id of requested) {
     const label=id+"（实现约束）";
@@ -340,7 +347,7 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
     parsed.push({id,status:status as Finding["status"],note,refs:[...refs],
       ...(status==="unverified" && { explicitUnverified:true as const })});
   }
-  if (issues.length) throw new ReviewFormatError(issues);
+  if (issues.length) throw new ReviewFormatError(issues, foreign ? [] : parsed);
   return parsed;
 }
 
@@ -357,18 +364,23 @@ export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|
     return {review:prior, called:false};
   const requested = design.criteria.map(c => c.id);
   const context = implementationContext(e);
-  const packet = VERIFY_REQUEST + JSON.stringify({design, requested, ...context});
   const extra: Proof[] = [];
-  const submit = async (hint = "") => {
+  const submit = async (ids: string[], hint = "") => {
+    const packet = VERIFY_REQUEST + JSON.stringify({design, requested:ids, ...context});
     const answer = await ask(hint + packet, !!hint);
     if (typeof answer !== "string" && answer.extraProofs) extra.push(...answer.extraProofs);
-    return parseFindings(typeof answer === "string" ? answer : answer.text, requested, context.sources, extra);
+    return parseFindings(typeof answer === "string" ? answer : answer.text, ids, context.sources, extra);
   };
   let findings: Finding[];
-  try { findings = await submit(); }
+  try { findings = await submit(requested); }
   catch (err) {
     if (!(err instanceof ReviewFormatError) || !reserveCorrection || !await reserveCorrection(key)) throw err;
-    findings = await submit("上次回复无法采用：" + err.message + "。请只修正回复，逐项使用原包的 ID、状态和说明。\n");
+    // Never let a formatting correction overwrite an accepted deviation.
+    const byId = new Map(err.accepted.map(f=>[f.id,f]));
+    const retry = requested.filter(id=>!byId.has(id));
+    const fixed = await submit(retry, "上次回复无法采用：" + err.message + "。仅补正 "+retry.join("、")+"，不要重复其余判断。\n");
+    for (const f of fixed) byId.set(f.id,f);
+    findings = requested.map(id=>byId.get(id)!);
   }
   return {review:{key, planKey, implementation:e.revision, implementationKey:e.implementationKey, findings}, called:true};
 }

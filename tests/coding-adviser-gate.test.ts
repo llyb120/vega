@@ -182,14 +182,14 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     const log=await store.messages(t!.workSession);
     const notices=(await store.messages(chat.id)).filter(m=>m.tasks?.some(x=>x.id===id) && m.taskNoticeId);
     if(scenario==="invalid" || scenario==="outage" || scenario==="denied"){
-      assert.equal(t?.status,"failed",JSON.stringify(log.slice(-5)));assert(!t.waiting);assert(!t.completion);
+      assert.equal(t?.status,scenario==="invalid" ? "review_paused" : "failed",JSON.stringify(log.slice(-5)));assert(!t.completion);
       assert.equal(notices.length,1,JSON.stringify(notices));const notice=notices[0]!;
-      assert.equal(notice.conclusion,"failed");assert(!notice.delivery && !notice.hasDeliverable && !notice.preview);
-      assert.match(notice.text!,/验收实现方案未完成/);assert.match(notice.text!,/继续任务/);
+      assert.equal(notice.conclusion,scenario==="invalid" ? undefined : "failed");assert(!notice.delivery && !notice.hasDeliverable && !notice.preview);
+      assert.match(notice.text!,/验收实现方案未完成/);assert.match(notice.text!,scenario==="invalid" ? /无需回复.*重新核查/ : /继续任务/);
       assert.doesNotMatch(notice.text!,/需要你处理|未执行、未交付|修复顾问配置|do-not-expose|hidden-response/);
-      if(scenario==="invalid"){assert.match(notice.text!,/D1（实现约束）没有有效的对齐判断/);assert.doesNotMatch(notice.text!,/实际回执/);}
+      if(scenario==="invalid"){assert(t.reviewHold?.verifier && notice.progress && !t.waitingAssist);assert.match(notice.text!,/D1（实现约束）没有有效的对齐判断/);assert.doesNotMatch(notice.text!,/实际回执/);}
       else {
-        assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
+        assert(!t.waiting);assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
         if (scenario==="outage") assert.equal(outageAttempts, 3, "transient 503 retries twice before failing");
         if (scenario==="denied") assert.equal(deniedAttempts, 1, "403 permission error must not retry");
       }
@@ -217,7 +217,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       if(scenario==="invalid") {
         manuallyResumed=true;
         await emp.control({action:"settings",useNewScheduler:false},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
-        await emp.control({action:"resume",id},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+        await emp.control({action:"answer",id,text:"重新核查"},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
         const queued=await emp.findTask(id);assert.equal(queued?.status,"queued");assert.equal(queued.workSession,t.workSession);
         await emp.update(s=>{emp.task(s,id).status="running";});emp.busy.set(id,{session:t.workSession,computer:false});
         await emp.run(emp.task(await emp.state(),id));
@@ -237,7 +237,7 @@ test("new scheduler task without kind metadata still plans before the first sour
 test("same file, same green behavior: verifier flags parallel route, worker fixes design rather than changing delivery prose",()=>run("coding",false,false,true));
 
 test("worker entry: malformed verifier return corrected once against same snapshot, then independent audit",()=>run("coding",false,false,false,"correct"));
-test("worker entry: persistent unknown receipt stops without asking user for task information and resumes on its frozen scheduler",()=>run("coding",false,false,false,"invalid"));
+test("worker entry: invalid status after correction pauses without asking user for task information and resumes on its frozen scheduler",()=>run("coding",false,false,false,"invalid"));
 test("worker entry: service or access failure does not request a design decision or retry invalid JSON",async()=>{
   await run("coding",false,false,false,"outage");await run("coding",false,false,false,"denied");
 });
