@@ -1,6 +1,6 @@
 import { createServer } from "node:net";
 import { execFile, spawn } from "node:child_process";
-import { mkdir, chmod, chown, lstat, readdir, rm } from "node:fs/promises";
+import { mkdir, chmod, chown, lstat, readdir, realpath, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,25 @@ export function tenantEnvironment(identity, extra = {}) {
   return env;
 }
 const dropPrivileges = (identity) => ["--reuid=" + identity.uid, "--regid=" + identity.uid, "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--"];
+const sandbox = "/usr/local/libexec/vega-cloud-sandbox";
+
+// The image seals /run above the read-only credential mounts. A replacement
+// volume must not silently undo that protection, even without Landlock.
+export async function verifyRuntimeGuard(run = "/run", alias = "/var/run") {
+  const st = await lstat(run);
+  if (!st.isDirectory() || st.uid !== 0 || ![0, 1000].includes(st.gid) ||
+      (st.mode & 0o027) !== 0 || await realpath(alias) !== run) {
+    throw Error("Unsafe /run permissions or /var/run alias; refusing cloud execution");
+  }
+}
+
+export async function probeLandlock(run = execCommand) {
+  const result = await run(sandbox, ["--probe"], { timeout: 5000, env: {} });
+  if (!result.error && result.status === 77) return false;
+  if (result.error || result.status !== 0) throw Error("Cloud sandbox probe failed: " + (result.error?.message || result.stderr));
+  return true;
+}
+
 export function execCommand(command, args, options = {}) {
   return new Promise((resolve) => {
     execFile(
@@ -70,9 +89,16 @@ export class CloudSupervisor {
     this.spawn = opts.spawn || spawn;
     this.children = new Map(); this.cleanups = new Set(); this.sockets = new Set(); this.tail = Promise.resolve(); this.ready = new Map();
   }
+  workerArgs(identity, browser = false) {
+    const guard = join(this.workspace, ".vega-users", identity.owner);
+    return [...dropPrivileges(identity), ...(this.landlock ? [sandbox, guard, browser ? "browser" : "task"] : []), process.execPath];
+  }
   async start() {
     if (process.platform !== "linux" || process.getuid() !== 0) throw Error("Docker cloud isolation requires the trusted root launcher; refusing shared-UID fallback");
     process.umask(0o077);
+    await verifyRuntimeGuard();
+    this.landlock = await probeLandlock(this.exec);
+    if (!this.landlock) console.warn("[Vega] Landlock ABI 3 unavailable; enforcing /run and data directory permissions and per-user UIDs only");
     // Preserve legacy data in place, but make its top-level entries private to their existing owners.
     for (const root of [this.data, this.workspace]) {
       const st = await lstat(root);
@@ -83,7 +109,10 @@ export class CloudSupervisor {
         if (item.isSymbolicLink() || ![0, 1000].includes(item.uid)) throw Error("Legacy top-level entry requires administrator migration: " + path);
         await chmod(path, item.mode & 0o700);
       }
-      await chown(root, 1000, 1000); await chmod(root, 0o711);
+      await chown(root, 1000, 1000);
+      // Only the workspace needs traversal by tenants. Protect even newly
+      // created world-readable files under the service's data volume.
+      await chmod(root, root === this.data ? 0o700 : 0o711);
     }
     await chmod("/home/node", 0o700);
     await directory(join(this.data, ".vega-identities"), 0, 0, 0o700);
@@ -138,7 +167,7 @@ export class CloudSupervisor {
       await directory(identity.home, uid, uid, 0o700);
       await directory(identity.cwd, uid, uid, 0o700);
       await directory(identity.tmp, uid, uid, 0o700);
-      await system("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, "-e", "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true})", join(identity.tmp, "keys")], this.exec);
+      await system("/usr/bin/setpriv", [...this.workerArgs(identity), "-e", "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true})", join(identity.tmp, "keys")], this.exec);
       return identity;
     });
     this.tail = task.catch(() => {});
@@ -207,7 +236,8 @@ export class CloudSupervisor {
           tenantEnvironment(identity, request.env); // Validate, but never give user variables to the privileged setpriv loader.
           env.VEGA_CLOUD_LAUNCH = JSON.stringify({ command, args, cwd: request.cwd || identity.cwd, env: request.env || {} });
         }
-        child = this.spawn("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, join(here, filesystem ? "cloud-worker.mjs" : "cloud-run.mjs")], {
+        const browser = !filesystem && request.pipes === true && args.includes("--remote-debugging-pipe");
+        child = this.spawn("/usr/bin/setpriv", [...this.workerArgs(identity, browser), join(here, filesystem ? "cloud-worker.mjs" : "cloud-run.mjs")], {
           cwd: "/", env, detached: true,
           stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
         });

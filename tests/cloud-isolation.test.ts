@@ -11,7 +11,7 @@ import { Store } from "../server/core/store";
 import { Tools, shell } from "../server/core/tools";
 import { LocalAgents } from "../server/core/local-agent";
 import { encode, decode, frames, send } from "../shared/cloud-wire.mjs";
-import { validateOwner, tenantEnvironment, serviceEnvironment } from "../docker/cloud-supervisor.mjs";
+import { CloudSupervisor, probeLandlock, validateOwner, tenantEnvironment, serviceEnvironment } from "../docker/cloud-supervisor.mjs";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -22,6 +22,34 @@ import { resolveModel } from "../server/core/config";
 test("dropping the service UID also changes its HOME without losing configured provider settings", () => {
   const env = serviceEnvironment({ HOME: "/root", USER: "root", LOGNAME: "root", VEGA_TOKEN: "service-only", DEVIN_CONFIG_HOME: "/data/devin" });
   assert.deepEqual(env, { HOME: "/home/node", USER: "node", LOGNAME: "node", VEGA_TOKEN: "service-only", DEVIN_CONFIG_HOME: "/data/devin" });
+});
+
+test("only an explicit unsupported ABI result allows the verified directory-only policy", async () => {
+  const probe = (status: number | null, error?: Error) => probeLandlock(async (file, args, options) => {
+    assert.equal(file, "/usr/local/libexec/vega-cloud-sandbox");
+    assert.deepEqual(args, ["--probe"]);
+    assert.deepEqual(options, { timeout: 5000, env: {} });
+    return { status, error, stdout: "", stderr: "fixture" };
+  });
+  assert.equal(await probe(0), true);
+  assert.equal(await probe(77), false);
+  await assert.rejects(probe(125), /probe failed/);
+  await assert.rejects(probe(null, Error("missing executable")), /missing executable/);
+  await assert.rejects(probe(77, Error("timeout")), /timeout/);
+});
+
+test("the sandbox runs after dropping privileges and uses the owner guard independently of task paths", () => {
+  const supervisor = new CloudSupervisor();
+  supervisor.landlock = true;
+  const identity = { owner: "alice", uid: 10001, cwd: "/", home: "/etc", tmp: "/run" };
+  for (const browser of [false, true]) {
+    const args = supervisor.workerArgs(identity, browser);
+    assert(args.includes("--reuid=10001") && args.includes("--no-new-privs"));
+    assert.deepEqual(args.slice(args.indexOf("--") + 1), [
+      "/usr/local/libexec/vega-cloud-sandbox", join("/workspace", ".vega-users", "alice"),
+      browser ? "browser" : "task", process.execPath,
+    ]);
+  }
 });
 
 test("cloud identities reject path/UID injection and do not inherit controller credentials", () => {
@@ -65,6 +93,7 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
         if (request.kind === "exec" && request.command === "/mock/echo") { echo = true; send(socket, { ready: true }); return; }
         if (request.kind === "exec") { send(socket, { fd: 1, data: Buffer.from(request.owner + ":executed").toString("base64") }); send(socket, { exit: 0 }); return socket.end(); }
         assert.equal(request.kind, "fs");
+        if (request.args[0] === "sandbox-failure") { send(socket, { exit: 125 }); return socket.end(); }
         for (const arg of request.args.slice(0, ["rename", "cp"].includes(request.method) ? 2 : 1)) {
           if (!within(identity.home, resolve(arg))) throw Object.assign(Error("permission denied"), { code: "EACCES" });
         }
@@ -92,6 +121,8 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
   assert.throws(() => cloudFor({}), /所属用户/);
   assert.equal(cloudFor({ localAgent: true }), undefined);
   await assert.rejects(store.newSession({}), /所属用户/);
+  await assert.rejects(new CloudRuntime("alice").fs.readFile("sandbox-failure"), /sandbox failed to start/);
+  assert.equal(calls.filter((r) => r.args?.[0] === "sandbox-failure").length, 1);
   const session = await store.newSession({ ownerId: "alice", scene: "coding" });
   assert.equal(session.cwd, ids.alice.cwd);
   await assert.rejects(store.newSession({ ownerId: "alice", cwd: ids.bob.cwd }), /私有工作区/);
