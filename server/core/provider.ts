@@ -57,6 +57,7 @@ export class ProviderError extends Error {
   providerScope?: ProviderScope;
   provider?: string;
   modelSelection?: string;
+  requestId?: string;
   emptyKind?: EmptyKind;
   outputTokens?: number;
   constructor(
@@ -67,15 +68,18 @@ export class ProviderError extends Error {
       providerScope?: ProviderScope;
       provider?: string;
       modelSelection?: string;
+      requestId?: string;
       emptyKind?: EmptyKind;
       outputTokens?: number;
+      cause?: unknown;
     },
   ) {
-    super(message);
+    super(message, meta?.cause !== undefined ? { cause: meta.cause } : undefined);
     if (meta) {
       this.providerScope = meta.providerScope;
       this.provider = meta.provider;
       this.modelSelection = meta.modelSelection;
+      this.requestId = meta.requestId;
       this.emptyKind = meta.emptyKind;
       this.outputTokens = meta.outputTokens;
     }
@@ -1330,6 +1334,7 @@ export class Providers {
       this.queueMeterFinish(meter, "completed");
       return reply;
     } catch (error) {
+      if (!signal.aborted) meter.observeException(error);
       this.queueMeterFinish(meter, signal.aborted ? "interrupted" : "failed");
       if (error && typeof error === "object" && !isTokenBudgetTrippedError(error)) {
         const err = error as Record<string, any>;
@@ -1338,6 +1343,9 @@ export class Providers {
           (isUserScopedSelection(effectiveModel.selection) ? "user" : "system");
         err.provider ??= effectiveModel.provider;
         err.modelSelection ??= effectiveModel.selection;
+        if (meter.requestId) err.requestId ??= meter.requestId;
+        if (meter.upstreamCallId) err.upstreamCallId ??= meter.upstreamCallId;
+        if (meter.upstreamHost) err.upstreamHost ??= meter.upstreamHost;
       }
       throw error;
     }

@@ -119,7 +119,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"完成样例交付", ...(untagged ? {} : {workKind:kind})});
     const file=join(dir,kind==="coding"?"fixture.js":"result.txt"), steps:string[]=[];
     if(deviation) await writeFile(join(dir,"verify.test.mjs"),"import {test} from 'node:test'; import assert from 'node:assert/strict'; import {result} from './fixture.js'; test('public behavior',()=>assert.equal(result(),7));");
-    let n=0;
+    let n=0, outageAttempts=0, deniedAttempts=0;
     engine.providers.chat=async (model,_sys,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene === "planner"){
         steps.push("plan");
@@ -129,7 +129,15 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         return {role:"assistant",text:designAnswer};
       }
       if(scene === "verifier"){
-        steps.push("verify");
+        if (scenario === "outage") {
+          outageAttempts++;
+          if (outageAttempts === 1) steps.push("verify");
+        } else if (scenario === "denied") {
+          deniedAttempts++;
+          if (deniedAttempts === 1) steps.push("verify");
+        } else {
+          steps.push("verify");
+        }
         assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "verifier must receive real read-only tools");
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "verifier must stay strictly read-only");
         const q=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question, packet=unpack(q);
@@ -180,7 +188,11 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert.match(notice.text!,/验收实现方案未完成/);assert.match(notice.text!,/继续任务/);
       assert.doesNotMatch(notice.text!,/需要你处理|未执行、未交付|修复顾问配置|do-not-expose|hidden-response/);
       if(scenario==="invalid"){assert.match(notice.text!,/D1（实现约束）没有有效的对齐判断/);assert.doesNotMatch(notice.text!,/实际回执/);}
-      else assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
+      else {
+        assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
+        if (scenario==="outage") assert.equal(outageAttempts, 3, "transient 503 retries twice before failing");
+        if (scenario==="denied") assert.equal(deniedAttempts, 1, "403 permission error must not retry");
+      }
       assert.equal(await readFile(file,"utf8"),sample(false));assert(!steps.includes("audit"),"cannot submit a broken verifier reply to the audit");
     } else if(scenario==="decision"){
       assert.equal(t?.status,"waiting",JSON.stringify(log.slice(-4)));assert.match(t.waiting,/扩大到归档数据/);

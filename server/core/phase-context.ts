@@ -976,6 +976,22 @@ async function resolveAuthorizedPhaseStage(store: Store, rootId: string, phaseSe
   return target;
 }
 
+function resolveStageRunStatus(target: Session, stageMessages: readonly Readonly<Message>[]): string | undefined {
+  const lastRun = Array.isArray(target.phaseRuns) ? target.phaseRuns.at(-1) : undefined;
+  if (typeof lastRun?.status === "string" && lastRun.status.trim()) return lastRun.status.trim();
+  if (target.turnInProgress) return "running";
+  if (stageMessages.at(-1)?.runtime === "turn_aborted") return "error";
+  return undefined;
+}
+
+function extractStageAbortedDetail(stageMessages: readonly Readonly<Message>[]): string {
+  const aborted = [...stageMessages].reverse().find((m) => m.runtime === "turn_aborted" && typeof m.text === "string");
+  if (!aborted?.text) return "";
+  const detailMatch = aborted.text.match(/错误详情：([^\n<]+)/);
+  if (detailMatch?.[1]?.trim()) return `阶段执行中断：${detailMatch[1].trim()}`;
+  return oneLine(aborted.text.replace(/<\/?turn_aborted>/g, ""), 400);
+}
+
 function readPhaseSection(
   target: Session,
   stageMessages: readonly Readonly<Message>[],
@@ -996,6 +1012,8 @@ function readPhaseSection(
   const event = target.asyncCoordinator ? parentRows.findLast(m =>
     m.role === "user" && m.phaseWork?.stage === target.id && m.phaseWork.phase.seq === target.phaseSeq) : undefined;
   const asyncResult = event?.text ? parseJSON(event.text.slice(event.text.indexOf("\n") + 1)) : undefined;
+  const lastRun = Array.isArray(target.phaseRuns) ? target.phaseRuns.at(-1) : undefined;
+  const stageStatus = resolveStageRunStatus(target, stageMessages);
 
   if (section === "result") {
     const fullResult =
@@ -1003,6 +1021,8 @@ function readPhaseSection(
       asyncResult?.question ||
       extractFinalPhaseText(stageMessages) ||
       (matchesReceipt && typeof parsedReceipt?.error === "string" ? parsedReceipt.error : "") ||
+      (typeof lastRun?.resultSummary === "string" && lastRun.resultSummary.trim() ? lastRun.resultSummary.trim() : "") ||
+      extractStageAbortedDetail(stageMessages) ||
       "（该阶段暂无最终文字结论，可用 section=\"evidence\" 或 section=\"transcript\" 查看过程）";
     const safeFull = redact ? redact.text(fullResult) : fullResult;
     const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
@@ -1012,7 +1032,7 @@ function readPhaseSection(
     const value = {
       phaseSession: target.id,
       role: target.phaseRole,
-      status: matchesReceipt ? parsedReceipt?.status : asyncResult?.status || "unknown",
+      status: matchesReceipt ? parsedReceipt?.status : asyncResult?.status || stageStatus || "unknown",
       totalChars: safeFull.length,
       offset,
       hasMore,
@@ -1083,15 +1103,21 @@ export async function executePhaseContextTool(
     const knownIds = new Set(phases.map((p) => p.phaseSession));
     const liveExtras: TaskBriefPhaseEntry[] = childStages
       .filter((s) => s.phaseParent === rootId && s.phaseRole && !knownIds.has(s.id) && s.id !== currentSession.id)
-      .map((s) => ({
-        phaseSession: s.id,
-        role: s.phaseRole!,
-        seq: s.phaseSeq || 0,
-        status: "in_progress_or_unrecorded",
-        taskSummary: oneLine(s.title, 120, redact),
-        resultSummary: "",
-        updatedAt: s.createdAt || 0,
-      }));
+      .map((s) => {
+        const lastRun = Array.isArray(s.phaseRuns) ? s.phaseRuns.at(-1) : undefined;
+        const status = (typeof lastRun?.status === "string" && lastRun.status.trim())
+          ? lastRun.status.trim()
+          : (s.turnInProgress ? "running" : "in_progress_or_unrecorded");
+        return {
+          phaseSession: s.id,
+          role: s.phaseRole!,
+          seq: s.phaseSeq || 0,
+          status,
+          taskSummary: oneLine(lastRun?.taskSummary || s.phaseTask || s.title, 120, redact),
+          resultSummary: oneLine(lastRun?.resultSummary || "", 200, redact),
+          updatedAt: lastRun?.endedAt || lastRun?.startedAt || s.createdAt || 0,
+        };
+      });
     const allPhases: TaskBriefPhaseEntry[] = [...phases, ...liveExtras];
     const value = {
       rootSession: rootId,

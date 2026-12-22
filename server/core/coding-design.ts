@@ -6,6 +6,8 @@ import { checkLabel, passiveInspection, shellLocation, scopeKey, type ShellScope
 export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export type Criterion = { id: string; decision: string; acceptance: string; basis: "implementation"|"verification"|"artifact"; commit?: string };
 export type Design = { revision: number; approach: string; criteria: Criterion[] };
+export type PlannerReconNeeded = { status: "needs_recon"; missing: string; nextRecon: string };
+export type ParsedPlannerOutput = { kind: "design"; design: Design } | { kind: "needs_recon"; recon: PlannerReconNeeded };
 export type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string; pinnedCommit?: string };
 export type DesignEvidence = { revision: string; proofs: Proof[]; changedPaths?: string[] };
 export type VerifierAnswer = string | { text: string; extraProofs?: Proof[] };
@@ -17,7 +19,7 @@ const short = (v: unknown, max: number) => {
   return v.trim();
 };
 const json = (answer: string) => JSON.parse(answer.trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,""));
-export const PLAN_REQUEST = '给编码执行者设计可落地的实现方案，不是按顺序列待办。先按需调用 phase_context(op="read_parent") / task_brief(op="read") 读取主控已获取的需求原文与上下文，再用 workspace_probe / polaris / read 查看工作区真实代码结构与既有实现，再说明用什么机制及为什么、关键约束，以及如何辨认实现是否符合每项设计。若关键需求或仓库尚未就位，明确标明缺口，严禁凭标题脑补不存在的功能或文件；任务简单时只给一项。不得修改文件或扩大授权。探查完毕后只返回 JSON：{"approach":"方案与理由（≤600字）","criteria":[{"decision":"须保留的具体设计决定/不变量（≤240字）","acceptance":"可观察、可判别的验收依据（≤240字）","basis":"implementation|verification|artifact"}]}，1–8项。实现机制与纯检查结果分项列出。验证器只比对 implementation 项，verification 和 artifact 项交给独立审计。verification 仅用于纯检查结果，不可以绿测代替具体实现；仅当本帧要求核对明确完整 SHA 的历史对象时用 artifact，并在该项目加独立 commit 字段，不要求旧分支继续存在。';
+export const PLAN_REQUEST = '给编码执行者设计可落地的实现方案，不是按顺序列待办。先按需调用 phase_context(op="read_parent") / task_brief(op="read") 读取主控已获取的需求原文与上下文，再用 workspace_probe / polaris / read 查看工作区真实代码结构与既有实现，再说明用什么机制及为什么、关键约束，以及如何辨认实现是否符合每项设计。若目标仓库尚未克隆/就位或关键需求原文缺失、无法基于真实源码制定方案，严禁凭标题脑补路径或硬凑空壳方案，只返回 JSON：{"status":"needs_recon","missing":"尚未就位的仓库/源码/需求缺口（≤600字）","nextRecon":"主控应先完成的只读探查、克隆或取证动作（≤600字）"}（宿主不会锁定方案，待主控补齐后重新规划）。条件就位时只返回 JSON：{"approach":"方案与理由（≤600字）","criteria":[{"decision":"须保留的具体设计决定/不变量（≤240字）","acceptance":"可观察、可判别的验收依据（≤240字）","basis":"implementation|verification|artifact"}]}，1–8项；任务简单时只给一项。不得修改文件或扩大授权。实现机制与纯检查结果分项列出。验证器只比对 implementation 项，verification 和 artifact 项交给独立审计。basis 约束：implementation 仅用于可由源码文本文件 read/edit/write 直接核对的代码实现本身，严禁把探索步骤、图片/图标等二进制素材、浏览器页面/网络截图或 git status/分支状态标为 implementation；verification 仅用于纯命令/构建/测试检查结果，不可以绿测代替具体实现；仅当本帧要求核对明确完整 SHA 的历史对象时用 artifact，并在该项目加独立 commit 字段，不要求旧分支继续存在。';
 export function parseDesign(answer: string, revision: number): Design {
   const v = json(answer), approach = short(v?.approach,600);
   if (!Array.isArray(v.criteria) || !v.criteria.length || v.criteria.length > 8) throw Error("规划器须返回1–8项设计与验收依据");
@@ -27,6 +29,23 @@ export function parseDesign(answer: string, revision: number): Design {
     if (basis==="artifact" && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw Error("历史对象验收只接受完整提交 SHA");
     return {id:"D"+(i+1),decision:short(c?.decision,240),acceptance:short(c?.acceptance,240),basis,...(basis==="artifact" && {commit})};
   })};
+}
+export function parsePlannerOutput(answer: string, revision: number): ParsedPlannerOutput {
+  const v = json(answer);
+  if (v && typeof v === "object" && v.status === "needs_recon") {
+    return {
+      kind: "needs_recon",
+      recon: {
+        status: "needs_recon",
+        missing: short(v.missing, 600),
+        nextRecon: short(v.nextRecon ?? v.next_recon, 600),
+      },
+    };
+  }
+  return { kind: "design", design: parseDesign(answer, revision) };
+}
+export function reconNotice(r: PlannerReconNeeded) {
+  return "规划暂缓（前置条件未就位，尚未生成实现方案，不新增授权）\n缺口：" + r.missing + "\n请先完成探查：" + r.nextRecon;
 }
 export function designNotice(d: Design) {
   return "实现方案 v"+d.revision+"（设计约束，不是步骤，不新增授权）\n"+d.approach+"\n"+d.criteria.map(c=>c.id+" "+c.decision+"；验收："+c.acceptance).join("\n");

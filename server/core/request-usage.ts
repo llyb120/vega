@@ -31,6 +31,9 @@ export type RequestUsage = UsageScope & UsageCounts & {
   status?: number; outcome: "completed" | "failed" | "interrupted";
   usageComplete: boolean; reportedNanos?: number;
   cacheTrace?: { route?: string; prefix: string; tools: boolean; system: boolean; boundaries: number[] };
+  upstreamCallId?: string;
+  upstreamHost?: string;
+  errorSummary?: string;
 };
 export type UsageSink = (usage: RequestUsage) => Promise<void>;
 function tokens(...values: unknown[]): number | undefined {
@@ -101,20 +104,127 @@ export function reportedCost(
   return undefined;
 }
 
+const UPSTREAM_CALL_ID_HEADERS = [
+  "x-litellm-call-id",
+  "x-request-id",
+  "request-id",
+  "openai-request-id",
+  "anthropic-request-id",
+  "x-amzn-requestid",
+  "x-ms-request-id",
+] as const;
+
+export function extractUpstreamCallId(headers?: Headers | null): string | undefined {
+  if (!headers || typeof headers.get !== "function") return undefined;
+  for (const name of UPSTREAM_CALL_ID_HEADERS) {
+    const raw = headers.get(name)?.trim();
+    if (!raw) continue;
+    const cleaned = raw.replace(/[\r\n\t\0]/g, "").slice(0, 128);
+    if (cleaned) return cleaned;
+  }
+  return undefined;
+}
+
+export function extractUpstreamHost(headers?: Headers | null): string | undefined {
+  if (!headers || typeof headers.get !== "function") return undefined;
+  for (const name of ["x-litellm-model-api-base", "x-litellm-api-base"] as const) {
+    const raw = headers.get(name)?.trim();
+    if (!raw) continue;
+    try {
+      const host = new URL(raw).hostname.trim().toLowerCase();
+      if (host && host.length <= 128 && /^[a-z0-9.-]+$/.test(host)) return host;
+    } catch {
+      const bare = raw.replace(/^\/+|\/+$/g, "").toLowerCase();
+      if (bare && bare.length <= 128 && /^[a-z0-9.-]+$/.test(bare) && bare.includes(".")) return bare;
+    }
+  }
+  return undefined;
+}
+
+export function sanitizeUsageErrorSummary(raw: string, apiKey?: string, maxChars = 400): string | undefined {
+  if (!raw) return undefined;
+  let text = String(raw);
+  if (apiKey && apiKey.length >= 4) {
+    text = text.split(apiKey).join("[redacted]");
+  }
+  text = text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}\b/gi, "Bearer [redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/([?&](?:api[-_]?key|key|token|access_token|sig|signature|salt)=)[^&\s"'<>]+/gi, "$1[redacted]")
+    .replace(/\b((?:api[-_]?key|access[-_]?token|secret|password|authorization)\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return undefined;
+  return text.length > maxChars ? text.slice(0, maxChars - 1) + "…" : text;
+}
+
+function formatErrorBodySummary(rawText: string): string {
+  try {
+    const data = JSON.parse(rawText);
+    const err = data?.error;
+    if (typeof err === "string" && err.trim()) return err.trim();
+    if (err && typeof err === "object" && !Array.isArray(err)) {
+      const parts: string[] = [];
+      if (typeof err.type === "string" && err.type.trim()) parts.push(err.type.trim());
+      const meta: string[] = [];
+      if (err.code != null && String(err.code).trim()) meta.push(`code=${String(err.code).trim()}`);
+      if (typeof err.param === "string" && err.param.trim()) meta.push(`param=${err.param.trim()}`);
+      const head = parts.join(" ") + (meta.length ? ` (${meta.join(", ")})` : "");
+      const msg = typeof err.message === "string" && err.message.trim()
+        ? err.message.trim()
+        : JSON.stringify(err);
+      return head ? `${head}: ${msg}` : msg;
+    }
+    if (typeof data?.message === "string" && data.message.trim()) return data.message.trim();
+  } catch {
+    // Non-JSON upstream error body (e.g. reverse proxy HTML/plain text).
+  }
+  return rawText;
+}
+
 /** One receipt per explicit inference request. Fallback POSTs replace a settled attempt, not a turn total. */
 export class RequestMeter {
-  private active?: { requestId: string; at: number; modelId: string; raw: Obj; final: boolean; status?: number; origin?: string; headerCost?: string; cacheTrace?: RequestUsage["cacheTrace"] };
+  private active?: {
+    requestId: string; at: number; modelId: string; raw: Obj; final: boolean;
+    status?: number; origin?: string; headerCost?: string; cacheTrace?: RequestUsage["cacheTrace"];
+    upstreamCallId?: string; upstreamHost?: string; errorSummary?: string;
+  };
+  private lastRequestId?: string;
+  private lastUpstreamCallId?: string;
+  private lastUpstreamHost?: string;
   constructor(private model: Model, private scope?: UsageScope, private save?: UsageSink, private scene?: string) {}
+
+  get requestId(): string | undefined {
+    return this.active?.requestId || this.lastRequestId;
+  }
+
+  get upstreamCallId(): string | undefined {
+    return this.active?.upstreamCallId || this.lastUpstreamCallId;
+  }
+
+  get upstreamHost(): string | undefined {
+    return this.active?.upstreamHost || this.lastUpstreamHost;
+  }
 
   async send(url: string, init: RequestInit, cacheTrace?: RequestUsage["cacheTrace"]) {
     init.signal?.throwIfAborted();
     if (this.active) await this.finish("failed");
     init.signal?.throwIfAborted();
+    const requestId = crypto.randomUUID();
+    this.lastRequestId = requestId;
+    this.lastUpstreamCallId = undefined;
+    this.lastUpstreamHost = undefined;
     if (this.save)
-      this.active = { requestId: crypto.randomUUID(), at: Date.now(), modelId: this.model.id, raw: {}, final: false, cacheTrace };
+      this.active = { requestId, at: Date.now(), modelId: this.model.id, raw: {}, final: false, cacheTrace };
     const response = await request(url, init, 0);
+    const upstreamCallId = extractUpstreamCallId(response.headers);
+    const upstreamHost = extractUpstreamHost(response.headers);
+    this.lastUpstreamCallId = upstreamCallId;
+    this.lastUpstreamHost = upstreamHost;
     if (this.active) {
       this.active.status = response.status;
+      if (upstreamCallId) this.active.upstreamCallId = upstreamCallId;
+      if (upstreamHost) this.active.upstreamHost = upstreamHost;
       if (response.url && new URL(url).origin === new URL(response.url).origin) this.active.origin = new URL(response.url).origin;
       if (this.model.trustReportedCost) {
         const litellmCost = response.headers?.get?.("x-litellm-response-cost");
@@ -134,16 +244,27 @@ export class RequestMeter {
   completeUsage() { if (this.active) this.active.final = true; }
   observeError(bytes: Buffer) {
     if (!this.active) return;
+    const rawText = bytes.toString("utf8");
+    const summary = sanitizeUsageErrorSummary(formatErrorBodySummary(rawText), this.model.apiKey);
+    if (summary) this.active.errorSummary = summary;
     let data;
-    try { data = JSON.parse(bytes.toString()); } catch { return; }
+    try { data = JSON.parse(rawText); } catch { return; }
     this.observe(data?.usage ?? data?.error?.usage, data?.model, true);
+  }
+  observeException(error: unknown) {
+    if (!this.active || this.active.errorSummary) return;
+    const base = error instanceof Error ? (error.message || error.name) : String(error ?? "");
+    const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message : "";
+    const combined = cause && !base.includes(cause) ? `${base} (${cause})` : base;
+    const summary = sanitizeUsageErrorSummary(combined, this.model.apiKey);
+    if (summary) this.active.errorSummary = summary;
   }
   async finish(outcome: RequestUsage["outcome"]) {
     // shortcut: a hard crash before settlement cannot supply a receipt; add a durable in-flight ledger if invoice reconciliation is required.
     const attempt = this.active;
     this.active = undefined;
     if (!attempt) return;
-    const { requestId, at, modelId, status, raw, origin, final } = attempt;
+    const { requestId, at, modelId, status, raw, origin, final, upstreamCallId, upstreamHost, errorSummary } = attempt;
     const counts = usageCounts(this.model.api, raw);
     // An opening usage snapshot is useful as partial data, but not a complete price on interruption.
     const usageComplete = final && counts.input !== undefined && counts.output !== undefined &&
@@ -156,6 +277,7 @@ export class RequestMeter {
       : undefined;
     const providerScope: ProviderScope = this.model.providerScope ?? (isUserScopedSelection(this.model.selection) ? "user" : "system");
     const effectiveScene = this.scene || this.scope?.scene;
+    const includeDiagnostics = outcome !== "completed" || (typeof status === "number" && status >= 400);
     try {
       await this.save?.({
         ...this.scope,
@@ -174,6 +296,9 @@ export class RequestMeter {
         usageComplete,
         ...(attempt.cacheTrace ? { cacheTrace: attempt.cacheTrace } : {}),
         reportedNanos,
+        ...(includeDiagnostics && upstreamCallId ? { upstreamCallId } : {}),
+        ...(includeDiagnostics && upstreamHost ? { upstreamHost } : {}),
+        ...(includeDiagnostics && errorSummary ? { errorSummary } : {}),
       });
     }
     catch {

@@ -40,6 +40,7 @@ type Backend = {
     taskSummary: string;
     signal: AbortSignal;
     retry: boolean;
+    hasFallback: boolean;
   }): Promise<AdvisorResult>;
 };
 type Thread = { key: string; turns: Message[] };
@@ -62,7 +63,9 @@ export class TaskAdvisors {
     const bound = (await this.store.employeeTask(this.root.taskId!))?.task;
     const isolatedFrame = !!bound && isFollowFrame(bound) && this.root.codingDesignV2;
     let failure: unknown, sent = 0;
-    for (const selection of candidates) {
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const selection = candidates[idx];
+      const hasFallback = idx < candidates.length - 1;
       signal.throwIfAborted();
       try {
         const model = await this.backend.resolve(cfg, selection);
@@ -109,6 +112,7 @@ export class TaskAdvisors {
                 taskSummary,
                 signal,
                 retry: sent++ > 0 || correction,
+                hasFallback,
               });
             } finally { pool.release(); }
             signal.throwIfAborted();
