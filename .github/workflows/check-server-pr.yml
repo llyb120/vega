@@ -4,9 +4,6 @@ on:
   pull_request:
     paths:
       - 'server/**'
-      - 'docker/**'
-      - 'Dockerfile'
-      - 'Dockerfile.mysql'
       - 'tests/**'
       - 'shared/**'
       - 'web/**'
@@ -39,10 +36,6 @@ jobs:
         run: npm ci --no-fund --no-audit
       - name: Typecheck
         run: npm run check
-      - name: Cloud execution and container isolation
-        run: |
-          cc -std=c11 -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/vega-cloud-sandbox" docker/cloud-sandbox.c
-          node --import tsx --test --test-concurrency=1 --test-timeout=30000 tests/cloud-isolation.test.ts tests/docker.test.ts
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000

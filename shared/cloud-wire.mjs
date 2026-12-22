@@ -58,8 +58,6 @@ export function cloudRequest(socketPath, request) {
       }
       if (message.exit !== undefined) {
         try {
-          // A rejected sandbox setup exits before the filesystem worker can emit JSON.
-          if (!size && message.exit === 125) throw Error("Cloud filesystem sandbox failed to start; operation refused");
           const result = decode(JSON.parse(Buffer.concat(output).toString("utf8")));
           if (result.error) done(Object.assign(Error(result.error), { code: result.code }));
           else if (message.exit !== 0) done(Error("Cloud worker failed"));

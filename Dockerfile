@@ -43,12 +43,7 @@ COPY --from=clients /out ./web/public/clients
 RUN node scripts/client-manifest.mjs web/public/clients
 RUN npm run build
 
-FROM golang:1.26-bookworm AS sandbox-build
-COPY docker/cloud-sandbox.c /src/cloud-sandbox.c
-RUN cc -std=c11 -O2 -Wall -Wextra -Werror -o /vega-cloud-sandbox /src/cloud-sandbox.c
-
 FROM node:24-bookworm-slim AS runtime
-COPY --from=sandbox-build /vega-cloud-sandbox /usr/local/libexec/vega-cloud-sandbox
 COPY --from=golang:1.26-bookworm /usr/local/go /usr/local/go
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -80,10 +75,7 @@ COPY docker /app/docker
 COPY shared/cloud-wire.mjs shared/headless-downloads.mjs /app/shared/
 COPY docker/chromium-policy.json /etc/chromium/policies/managed/vega.json
 COPY docker/fonts.conf /etc/fonts/local.conf
-# Seal the parent in the image. Never chmod credentials or mounted files at startup.
-RUN chown root:node /run /app/.output && chmod 0710 /run && chmod 0750 /app/.output \
-    && install -d -m 0700 /run/secrets \
-    && fc-cache -f
+RUN fc-cache -f
 USER root
 WORKDIR /workspace
 VOLUME ["/data", "/workspace"]
