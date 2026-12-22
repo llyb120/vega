@@ -69,7 +69,8 @@ import {
 import { app, employeeLive, type Application } from "../../core/application";
 import { ended, type Employee, type Task } from "../../core/employee";
 import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
-import { isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
+import { VIDEO_PREFIX_BYTES } from "../../../shared/transport-stream.js";
+import { attachmentMime, isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
 import { inspectContainer } from "../../core/container-directory";
 import { cloudFor, cloudEnabled, cloudHealthy, type CloudRuntime } from "../../core/cloud";
 import { newCommand } from "../../core/new-session";
@@ -509,7 +510,7 @@ async function sendArchiveFile(event: H3Event, store: Store, file: string, parts
   if (url.searchParams.get("inline") === "1") {
     const videoMime = isVideoExtension(extname(file))
       ? videoMimeForPath(file)
-      : sniffVideoBytes(await readSourcePrefix(source, 64));
+      : sniffVideoBytes(await readSourcePrefix(source, VIDEO_PREFIX_BYTES));
     if (videoMime) {
       setHeader(event, "Content-Type", videoMime);
       setHeader(event, "Accept-Ranges", "bytes");
@@ -651,7 +652,7 @@ export default defineEventHandler(async (event) => {
       const validMime = /^[a-z0-9][\w.+-]*\/[\w.+-]+$/i.test(headerMime) && headerMime.length <= 100
         ? headerMime
         : "";
-      const isVideoHint = isVideoMime(validMime) || isVideoExtension(extname(name));
+      const isVideoHint = isVideoMime(validMime) || isVideoExtension(extname(name)) || extname(name).toLowerCase() === ".ts";
       const maxBytes = isVideoHint ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
       const declaredLength = Number(headers["content-length"] || 0);
       check(!declaredLength || declaredLength <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
@@ -663,6 +664,7 @@ export default defineEventHandler(async (event) => {
       const ws = createWriteStream(tempPath, { mode: 0o600 });
       const wsError = new Promise<never>((_, reject) => ws.once("error", reject));
       wsError.catch(() => {});
+      let mime: string;
       const sniffBuf = Buffer.alloc(4096);
       let sniffLen = 0;
       let bytes = 0;
@@ -688,6 +690,8 @@ export default defineEventHandler(async (event) => {
         }
         ws.end();
         await Promise.race([once(ws, "close"), wsError]);
+        mime = attachmentMime(name, validMime, sniffBuf.subarray(0, sniffLen));
+        check(isVideoMime(mime) || isVideoExtension(extname(name)) || bytes <= ATTACHMENT_BYTES, 413, "单个普通附件不能超过 25MiB");
         await rename(tempPath, finalPath);
       } catch (uploadErr) {
         if (!ws.closed) {
@@ -697,11 +701,6 @@ export default defineEventHandler(async (event) => {
         await rm(uploadDir, { recursive: true, force: true }).catch(() => {});
         throw uploadErr;
       }
-      const sniffedVideo = sniffVideoBytes(sniffBuf.subarray(0, sniffLen));
-      const mime =
-        validMime && validMime !== "application/octet-stream"
-          ? validMime
-          : sniffedVideo || (isVideoExtension(extname(name)) ? videoMimeForPath(name) : "application/octet-stream");
       setHeader(event, "Cache-Control", "no-store");
       return { url: store.files.url(finalPath), name, mime, size: bytes };
     } catch (e: any) {
