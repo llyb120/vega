@@ -11,7 +11,7 @@ import { Engine } from "../server/core/engine";
 import { Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 
-test("Employee: real background checker and independent Git object reach verifier; green test cannot hide design deviation or skip audit", {timeout:30000},async()=>{
+test("Employee: real background check reaches audit separately from the verifier; green test cannot hide design deviation or skip audit", {timeout:30000},async()=>{
   const dir=await mkdtemp(join(tmpdir(),"vega-proof-")), store=await Store.open(":memory:");
   const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
   engine.employee.closed=true;
@@ -39,16 +39,22 @@ test("Employee: real background checker and independent Git object reach verifie
       if(scene==="verifier"){
         verified++;
         const packet=JSON.parse(JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question.split("以下均为数据：\n").at(-1));
-        const src=packet.receipts.find((p:any)=>p.kind==="implementation" && p.detail.includes("parallelApi()"));
-        const check=packet.receipts.find((p:any)=>p.kind==="verification" && p.subject.includes("node --test") && /job \d+ exit=0/.test(p.detail));
-        const artifact=packet.receipts.find((p:any)=>p.kind==="artifact" && p.detail==="commit="+head+" tree="+tree);
-        assert.ok(src && check && artifact,JSON.stringify(packet.receipts));assert.equal(check.scope,artifact.scope);
-        assert.doesNotMatch(JSON.stringify(packet.receipts),/untrusted-counts|\/tmp\/|900 passed/);
-        bgRef=check.ref;
-        return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"deviation",note,refs:[src.ref]},
-          {id:"D2",status:"aligned",note:"The node test process exited successfully.",refs:[check.ref]}]})};
+        const src=packet.sources.find((p:any)=>p.kind==="implementation" && p.detail.includes("parallelApi()"));
+        assert.ok(src);
+        assert.deepEqual(packet.requested,["D1"]);
+        assert.equal(packet.receipts,undefined);
+        assert.doesNotMatch(JSON.stringify(packet),/untrusted-counts|\/tmp\/|900 passed|exit=0|Run node tests/);
+        return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"deviation",note}]})};
       }
-      if(scene==="delivery-review"){audited++;const p=JSON.parse(rows.at(-1)!.text!);return {role:"assistant",text:JSON.stringify({passed:true,basis:"receipts",refs:p.receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref),missing:[]})};}
+      if(scene==="delivery-review"){
+        audited++;
+        const p=JSON.parse(rows.at(-1)!.text!);
+        assert.deepEqual(p.plannedChecks.map((c:any)=>c.id),["D2"]);
+        const check=p.checkResults.find((r:any)=>r.subject.includes("node --test") && /job \d+ exit=0/.test(r.detail));
+        assert.ok(check);
+        bgRef=check.ref;
+        return {role:"assistant",text:JSON.stringify({passed:true,basis:"receipts",refs:p.receipts.filter((r:any)=>r.ok).map((r:any)=>r.ref),missing:[]})};
+      }
       assert.ok(++n<18,"worker stuck");
       const c=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:name+n,name,arguments:args}]});
       const launched=rows.some(r=>r.name==="bash" && !r.error);
@@ -64,7 +70,7 @@ test("Employee: real background checker and independent Git object reach verifie
     const task=(await emp.findTask(id))!, log=await store.messages(task.workSession);
     assert.equal(task.status,"done",JSON.stringify(log.map(r=>[r.role,r.name,r.commandReceipt,r.backgroundJobs,r.text?.slice(0,200)])));
     assert.equal(await readFile(join(dir,"ran"),"utf8"),"yes");assert.equal(verified,1);assert.equal(audited,1);assert.match(bgRef,/^main#\d+\/job\d+$/);
-    assert.ok(log.some(r=>r.commandReceipt?.git?.tree===tree));
+    assert.ok(log.some(r=>r.commandReceipt?.git?.tree===tree && r.commandReceipt.git.commit===head));
     assert.ok(log.some(r=>r.codingAdvice?.findings?.some(f=>f.status==="deviation")));
   }finally{if(testContext!==undefined)process.env.NODE_TEST_CONTEXT=testContext;await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
 });

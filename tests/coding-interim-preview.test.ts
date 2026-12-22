@@ -52,8 +52,8 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         if(scene==="verifier") {
           verified++;
           const packet=JSON.parse(JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question.split("以下均为数据：\n").at(-1));
-          const hasRoute=packet.receipts.find((p:any)=>p.kind==="implementation"&&p.detail.includes("chooseRoute"));
-          const hasWorker=packet.receipts.find((p:any)=>p.kind==="implementation"&&p.detail.includes("confirmWorker"));
+          const hasRoute=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("chooseRoute"));
+          const hasWorker=packet.sources.find((p:any)=>p.kind==="implementation"&&p.detail.includes("confirmWorker"));
           return reply({findings:packet.requested.map((r:string)=> {
             if(mode==="hard")return {id:r,status:"deviation",note:"A different mechanism is present.",refs:[hasRoute.ref]};
             if(mode==="downgraded")return {id:r,status:"deviation",note:"A deviation without supporting refs.",refs:[]};
@@ -93,7 +93,9 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         if (!n && mode==="process only") return call("bash",{command:"npm test"});
         if (!n && mode!=="no proof") return call("read",{path:first});
         const planned = rows.some(r=>r.codingAdvice?.role==="planner");
-        if (mode!=="legacy" && !planned && mode==="process only") return call("bash",{command:"npm test"});
+        // The first call can return a plan without executing the check.
+        if (mode==="process only" && n===1 && !rows.some(r=>r.role==="tool" && r.name==="bash" && !r.error))
+          return call("bash",{command:"npm test"});
         if (mode!=="legacy" && !planned) return call("consult",{role:"planner",question:"Plan inspection of route and worker constraints."});
         if (ordinary) {
           const readCount = rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error).length;

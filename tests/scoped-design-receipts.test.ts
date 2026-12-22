@@ -27,10 +27,11 @@ test("process receipt survives as scoped context, normalized real check and late
     assert.ok(e.proofs.some(p=>p.ref==="main#7" && p.kind==="implementation"),"lost current source read");
     assert.doesNotMatch(JSON.stringify(e),/900 passed|ORIGINAL_SECRET|\/repo/);
     const d=parseDesign(JSON.stringify({approach:"reuse",criteria:[{decision:"Reuse existingApi",acceptance:"verify structure"},{decision:"green check",acceptance:"check passed",basis:"verification"}]}),1);
-    const reviewed=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[
-      {id:"D1",status:"deviation",refs:["main#7"],note:"Parallel API instead of existing API."},
-      {id:"D2",status:"aligned",refs:["main#3/job16"],note:"Claimed pass."}]}));
-    assert.deepEqual(reviewed.review.findings.map(f=>f.status),["deviation","unverified"]);
+    const reviewed=await reviewDesign(d,e,undefined,async q=>{
+      assert.doesNotMatch(q,/main#3|main#5|green check|check passed/);
+      return JSON.stringify({findings:[{id:"D1",status:"deviation",refs:["main#7"],note:"Parallel API instead of existing API."}]});
+    });
+    assert.deepEqual(reviewed.review.findings.map(f=>f.status),["deviation"]);
   } finally {await store.close();}
 });
 
