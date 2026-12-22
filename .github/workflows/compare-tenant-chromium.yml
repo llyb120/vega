@@ -1,0 +1,67 @@
+name: Compare sandboxed tenant Chromium
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/compare-tenant-chromium.yml'
+      - 'tests/compare-tenant-chromium.mjs'
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.event.pull_request.number == 105
+    name: Same-runner A/B comparison (synthetic DOM, no network at runtime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fixture
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: '74a7841ee8e819c12010e92ddbde378c10de36a0'
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: '9cb88abb90e752ed0b1a9273473c934b7dc11c36'
+          path: after
+          persist-credentials: false
+      - name: Build both unmodified shipping images against the same resolved base references
+        shell: bash
+        run: |
+          set -euo pipefail
+          for image in node:24-bookworm-slim golang:1.26-bookworm; do
+            docker pull "$image"
+            docker image inspect --format '{{index .RepoDigests 0}}' "$image"
+          done
+          # The substitutions pin floating external base image tags, not repository code or runtime policy.
+          node_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' node:24-bookworm-slim)"
+          go_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' golang:1.26-bookworm)"
+          for side in before after; do
+            sed -e "s|node:24-bookworm-slim|$node_digest|g" -e "s|golang:1.26-bookworm|$go_digest|g" "$side/Dockerfile" | docker build -t "vega-ab:$side" -f - "$side"
+          done
+      - name: Assert browser and runtime package parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          for side in before after; do
+            docker run --rm --network=none --entrypoint /usr/bin/dpkg-query "vega-ab:$side" -W chromium chromium-sandbox util-linux > "$RUNNER_TEMP/packages.$side"
+            docker run --rm --network=none --entrypoint node "vega-ab:$side" --version >> "$RUNNER_TEMP/packages.$side"
+            cat "$RUNNER_TEMP/packages.$side"
+          done
+          diff -u "$RUNNER_TEMP/packages.before" "$RUNNER_TEMP/packages.after"
+      - name: Exercise both tenant browsers, record each failure, require candidate success
+        shell: bash
+        run: |
+          set -euo pipefail
+          for side in before after; do
+            echo "::group::$side"
+            rc=0
+            docker run --rm -i --network=none --entrypoint node "vega-ab:$side" --input-type=module - < fixture/tests/compare-tenant-chromium.mjs || rc=$?
+            echo "$side: $rc"
+            echo "$side chromium fixture exit: $rc" >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+            if [[ "$side" == "after" ]]; then after_rc=$rc; fi
+          done
+          exit "$after_rc"
