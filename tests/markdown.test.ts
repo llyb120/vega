@@ -22,6 +22,21 @@ import {
   turnStats,
 } from "../web/src/conversation.js";
 
+test("a planner hold is neither an executed write nor a tool failure", () => {
+  const blocked = Object.freeze({role:"tool", name:"write", codingGate:true, error:true,
+    codingAdvice:{role:"planner",status:"planned"},text:'{"executed":false,"code":"coding_plan_ready"}'});
+  const shown = executionMessage(blocked);
+  assert.equal(blocked.error,true);
+  assert.equal(executionErrorSummary([shown]),"");
+  assert.match(toolCaption(shown),/方案已就绪.*write 未执行/);
+  assert.doesNotMatch(processLiveLines([shown]).join(""),/已完成|失败/);
+  assert.match(processSummary([shown]),/暂缓执行/);
+  assert.equal(executionMessage({...blocked, codingAdvice:undefined}).planHold,"方案已就绪");
+  assert.equal(executionMessage({...blocked, codingAdvice:{role:"planner",status:"needs_recon"}}).planHold,"规划待探查");
+  assert.equal(executionMessage({...blocked, codingAdvice:{role:"planner",status:"unavailable"}}).error,true);
+  assert.equal(executionMessage({...blocked, codingGate:undefined}).error,true);
+});
+
 test("execution errors count each delivery failure once, separately from tool errors and recovery", () => {
   const review = (code: string, missing: string) => executionMessage({ role: "tool", name: "task_complete",
     text: JSON.stringify({ ok: false, code, missing: [missing] }) }, true);

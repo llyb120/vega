@@ -7,6 +7,7 @@ import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Engine } from "../server/core/engine";
+import { addReviewReminder } from "../server/core/review-input";
 import { readFlowCalls } from "../server/core/flow-calls";
 import { Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -14,7 +15,7 @@ import { buildStageList, expandPhaseRuns, filterStages, flowCallStages, layoutSt
 
 const stripRef = (text?: string) => (text || "").replace(/^\[m\d+\]\s*/, "");
 
-test("V2 coding advisers run as read-only child sessions with tools, allow recon before planning, share one session across variants, support revision + verifier_read, and render clickably in flow tree", { timeout: 30000 }, async () => {
+for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2 coding advisers run as read-only child sessions with tools, allow recon before planning, share one session across variants, support revision + verifier_read, and render clickably in flow tree", { timeout: 30000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "vega-advisor-sessions-"));
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -41,7 +42,7 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
           models: {
             main: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } },
             strong: {
-              modalities: { input: ["text"] },
+              modalities: { input: ["text","image"] },
               limit: { context: 128000, output: 8192 },
               variants: { high: { reasoningEffort: "high" }, medium: { reasoningEffort: "medium" } },
             },
@@ -60,6 +61,10 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
       workKind: "coding",
     });
 
+    const goal = "需求正文".repeat(1100) + "保留末尾约束";
+    const supplement = "保留最早补充" + "补充内容".repeat(600);
+    const plan = "## 实现方案\nv2 修订：渲染数组与空数组兜底，移除旧排序。\n" + "核对边界。".repeat(3500) + "最后一条验收依据";
+    const explanation = "实际渲染使用数组，并移除了排序。" + "回读实现。".repeat(1800) + "最后一条验证意见";
     let plannerCalls = 0;
     let verifierCalls = 0;
     let plannerReadCode = false;
@@ -69,6 +74,19 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
     let audits = 0;
 
     engine.providers.chat = async (model, _sys, rows, defs, _signal, _emit, _key, _cache, _defer, _scope, scene) => {
+      if (prose && (scene === "planner" || scene === "verifier")) {
+        const request = JSON.parse(stripRef(rows.findLast(m => m.role === "user" && !m.runtime)?.text));
+        if (scene === "verifier") {
+          assert.equal(request.goal, undefined);
+          assert.equal(request.supplement, undefined);
+          assert.equal(JSON.parse(request.question.split("以下均为数据：\n").at(-1)).plan,plan);
+          assert.doesNotMatch(request.question,/只返回一次 JSON/);
+        } else {
+          assert.equal(request.goal,goal);
+          assert.equal(request.supplement,supplement);
+          if (!plannerCalls) assert.ok(request.question.endsWith("最后的规划指令"));
+        }
+      }
       if (scene === "planner") {
         // Planner must receive real read-only tools and NEVER write/bash/vault/ask_parent.
         const names = new Set(defs.map((d: any) => d.name));
@@ -111,7 +129,7 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
         return {
           role: "assistant",
           model: model.selection,
-          text: JSON.stringify({
+          text: prose ? plan : JSON.stringify({
             approach: "v2 修订：同时保留空数组兜底，确保 meme_types 为空时回退空串。",
             criteria: [
               { decision: "renderTags 支持 meme_types 数组与空数组兜底。", acceptance: "源码中 renderTags 处理 meme_types 数组并移除 meme_type 排序。" },
@@ -145,7 +163,7 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
         return {
           role: "assistant",
           model: model.selection,
-          text: JSON.stringify({
+          text: prose ? "**结论：通过。**\n" + explanation : JSON.stringify({
             findings: [{ id: "D1", status: "aligned", note: "实读 MemesTable.tsx 已改用 meme_types 并移除 meme_type 排序。", refs: ["verifier_read"] }],
           }),
         };
@@ -182,7 +200,7 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
         return {
           role: "assistant",
           model: model.selection,
-          calls: [{ id: "m3", name: "consult", arguments: { role: "planner", question: "已读完 spec.md，请结合 MemesTable.tsx 制定实现方案。" } }],
+          calls: [{ id: "m3", name: "consult", arguments: { role: "planner", question: prose ? "背景".repeat(4100)+"最后的规划指令" : "已读完 spec.md，请结合 MemesTable.tsx 制定实现方案。" } }],
         };
       }
       // Turn 3: Proactive consult(role="planner") again to revise plan to v2!
@@ -223,6 +241,7 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
       // Turn 6: Main reads back for independent delivery-review file check, then completes!
       if (mainTurns === 6) {
         const verifyReply = rows.findLast((r: any) => r.role === "tool" && r.name === "consult");
+        if (prose) assert.ok(verifyReply?.text?.includes("最后一条验证意见"));
         assert.ok(!verifyReply?.error && verifyReply?.text?.includes("验证器核查通过"), JSON.stringify(verifyReply));
         return {
           role: "assistant",
@@ -238,7 +257,16 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
       };
     };
 
-    await emp.update((s) => { emp.task(s, id).status = "running"; });
+    await emp.update((s) => {
+      const task = emp.task(s, id);
+      task.status = "running";
+      if (prose) {
+        task.text = goal;
+        task.answer = supplement;
+        addReviewReminder(task, "internal-recovery-marker");
+        task.attachments = {files:[],images:[{mime:"image/png",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7r8AAAAASUVORK5CYII="}]};
+      }
+    });
     emp.busy.set(id, { session: "", computer: false });
     await emp.run(emp.task(await emp.state(), id));
 
@@ -265,11 +293,17 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
 
     // Verify full transcript is persisted in the child session (including read & task_brief tool calls!)
     const advisorMsgs = await store.messages(shared.id);
+    if (prose) assert.deepEqual(advisorMsgs.filter(m=>m.role==="user" && !m.runtime).map(m=>m.images?.length||0), [1,0,0]);
     assert.ok(advisorMsgs.some((m) => m.role === "tool" && m.name === "read" && !m.error), "advisor transcript preserves read tool calls");
     assert.ok(advisorMsgs.some((m) => m.role === "tool" && m.name === "task_brief" && !m.error), "advisor transcript preserves task_brief tool calls");
 
     // Verify verifier_read expanded into real host-verified child session ref (never literal 'verifier_read')
     const rootMsgs = await store.messages(task.workSession);
+    if (prose) {
+      const revised = rootMsgs.find(m => m.codingAdvice?.role === "planner" && m.codingAdvice.designRevision === 2);
+      assert.ok(revised?.codingAdvice?.planArchive);
+      assert.ok(revised.text?.includes(revised.codingAdvice.planArchive));
+    }
     const verifyRow = rootMsgs.find((m) => m.codingAdvice?.role === "verifier");
     assert.ok(verifyRow?.codingAdvice?.findings?.[0]?.refs?.every((ref) => ref.startsWith(shared.id + "#")), JSON.stringify(verifyRow?.codingAdvice));
     assert.equal(verifyRow?.codingAdvice?.phaseSession, shared.id);
@@ -811,10 +845,12 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
   const { PLAN_REQUEST, parsePlannerOutput } = await import("../server/core/coding-design");
   const { savedCodingDesign } = await import("../server/core/coding-adviser-gate");
 
-  // 1. PLAN_REQUEST explicitly documents needs_recon, greenfield exclusion, and basis constraints against non-code implementation criteria.
-  assert.match(PLAN_REQUEST, /"status":"needs_recon"/);
-  assert.match(PLAN_REQUEST, /从零新建项目、独立脚本或全新页面.*不得因目录为空而返回 needs_recon/);
-  assert.match(PLAN_REQUEST, /严禁把探索步骤、图片\/图标等二进制素材、浏览器页面\/网络截图或 git status\/分支状态标为 implementation/);
+  assert.match(PLAN_REQUEST, /待探查/);
+  assert.match(PLAN_REQUEST, /新建项目不要求已有仓库/);
+  assert.match(PLAN_REQUEST, /命令验收.*浏览器验收.*提交验收/);
+  const waiting = parsePlannerOutput("## 待探查\n先取回原始规格，再核对入口",1);
+  assert.equal(waiting.kind,"needs_recon");
+  assert.throws(()=>parsePlannerOutput("无法获取源码。",1));
   const parsedRecon = parsePlannerOutput(JSON.stringify({
     status: "needs_recon",
     missing: "工作区尚无仓库源码与 ICON.zip 附件",

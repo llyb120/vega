@@ -12,7 +12,7 @@ import type { Outcome } from "./tools";
 export const SCENES = { computer: "browser_agent", ui_polish: "ui_polish_agent" } as const;
 export const MAIN_OWNS_CODING = "新版调度器由主控直接编码、测试和只读复核，不创建或续做编码子阶段。";
 const MANUAL_ADVICE = "按需用 consult 咨询已配置的规划器或验证器，提供当前方案和改动位置。建议不能代替工具回执。";
-export const HOST_ADVISER_RULE = "编码任务由只读规划器与验证器配合主控完成（取代旧编码子阶段）：先读全需求原文（如 TAPD/文档/页面）并完成仓库克隆或只读探查，动手改代码前用 consult(role=\"planner\", question=...) 将需求要点、约束与仓库路径交给规划器，由其结合真实源码制定实现方案与验收标准（需求或代码有新发现可再次 consult 规划器修订）；未先规划就写代码/构建/提交时宿主也会在改动前触发规划。你亲自实现、测试和修复；完成后用 consult(role=\"verifier\", question=...) 或在 task_complete 时触发验证器，只比较实际实现和规划方案，发现偏离后修复再复验。测试结果与交付证据交给独立审计。非编码任务不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
+export const HOST_ADVISER_RULE = "编码任务由只读规划器与验证器配合主控完成（取代旧编码子阶段）：先读全需求原文（如 TAPD/文档/页面）并完成仓库克隆或只读探查，动手改代码前用 consult(role=\"planner\", question=...) 将需求要点、约束与仓库路径交给规划器，由其结合真实源码制定实现方案与验收标准（同一任务持续续聊，同模型共用会话。仅需求改变或现有方案不可行时再请规划器修订）；未先规划就写代码/构建/提交时宿主也会在改动前触发规划。你亲自实现、测试和修复；完成后用 consult(role=\"verifier\", question=...) 或在 task_complete 时触发验证器。提供实际改动位置和必要上下文，按当前方案核查代码。实现偏离时亲自修复并复验，顾问回复格式、补证或报告措辞变化都不需要重新规划。测试结果与交付证据交给独立审计。非编码任务不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
 export const LEGACY_HOST_ADVISER_RULE = "编码任务由宿主先规划，再验证实现是否符合该方案。交付证据由独立审计检查。其他类别不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
 export const COORDINATOR_RULES = [
   "你是长程主执行者，直接编码、测试、修复和交付。" + MANUAL_ADVICE,

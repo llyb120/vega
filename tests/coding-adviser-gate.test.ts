@@ -8,9 +8,11 @@ import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Engine } from "../server/core/engine";
-import { Store } from "../server/core/store";
+import { CODING_ADVISER_GATE_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
-import { CodingAdviserGate } from "../server/core/coding-adviser-gate";
+import { CodingAdviserGate, codingAdviserScope, currentCodingDesign, resumeInterruptedVerification } from "../server/core/coding-adviser-gate";
+import { parseDesign, parsePlannerOutput } from "../server/core/coding-design";
+import { reviewAnswer } from "../server/core/delivery-review";
 import { readFlowCalls } from "../server/core/flow-calls";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
@@ -101,8 +103,156 @@ const designAnswer=JSON.stringify({approach:"复用工作区已有 API，不维�
 const finding=(status:string,ref:string, note:string)=>JSON.stringify({findings:[{id:"D1",status,note,refs:[ref]}]});
 const unpack=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
 const sample=(wrong:boolean)=>"function existingApi(){return 7}\n"+"function parallelApi(){return 7}\n"+"export function result(){return "+(wrong?"parallelApi()":"existingApi()")+"}\n";
+test("planner keeps complete constraints, repairs malformed fields once and preserves an accepted plan", async () => {
+  const criterion = {decision:"a".repeat(512)+"尾", acceptance:"b".repeat(320)+"末", basis:"implementation"};
+  const large = JSON.stringify({approach:"示例".repeat(360), criteria:[criterion]});
+  const parsed = parseDesign(large, 1);
+  assert.deepEqual(parsed.criteria[0], {id:"D1", ...criterion});
+  const more = {approach:"large ".repeat(3000)+"end",criteria:Array(12).fill(criterion)};
+  const full = parsePlannerOutput(JSON.stringify(more),2);
+  assert(full.kind === "design");
+  assert.equal(full.design.approach,more.approach);
+  assert.equal(full.design.criteria.length,12);
+  const store = await Store.open(":memory:");
+  try {
+    const root = await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
+    const task: Task = {id:"a",workSession:root.id,workKind:"coding",status:"running",text:"test",
+      createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    const calls:boolean[]=[];
+    let answer=large;
+    const g = new CodingAdviserGate(store, root, async(role,q,_signal,repair)=>{
+      assert.equal(role,"planner");
+      calls.push(!!repair);
+      if (repair) assert.match(q,/D1 验收依据缺少有效文本/);
+      return answer;
+    },new Redactor(),()=>true);
+    const plan=()=>g.consult(task,call("consult",{role:"planner",question:"给出方案"}),signal);
+    assert.equal((await plan()).value.designRevision,1);
+    assert.deepEqual(calls,[false]);
+    answer=JSON.stringify({approach:"private-sentinel",criteria:[{decision:"one"}]});
+    const invalid=await plan();
+    assert(invalid.error && invalid.stop);
+    assert.match(invalid.value.reason,/D1 验收依据缺少有效文本/);
+    assert.doesNotMatch(invalid.value.reason,/private-sentinel/);
+    assert.deepEqual(calls,[false,false,true]);
+    assert.deepEqual(await currentCodingDesign(store,root,task),parsed);
+  } finally { await store.close(); }
+});
+
+test("only the originating conversation can confirm an unlabelled plan, and verifier retries cannot replan", async () => {
+  const store=await Store.open(":memory:");
+  try {
+    const root=await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
+    const task:Task={id:"a",workSession:root.id,workKind:"coding",status:"running",text:"实现路由",
+      createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    const raw="复用现有路由，空输入返回空数组。\n- 命令验收：npm test -- *.test.ts\n浏览器验收：检查空态";
+    const calls:string[]=[];
+    let fallback=true;
+    const gate=new CodingAdviserGate(store,root,async(role,question,_signal,repair)=>{
+      calls.push(role+(repair?"-clarify":""));
+      if(role==="planner") {
+        if(repair) assert.match(question,/采用上份方案/);
+        return {text:repair?"采用上份方案。":raw,phaseSession:repair&&fallback?"other":"origin"};
+      }
+      assert.doesNotMatch(question,/npm test|检查空态/);
+      assert.match(question,/空输入返回空数组/);
+      return repair?"结论：未通过。路由返回了空对象。":"尚未明确给出结论。";
+    },new Redactor(),()=>true);
+    const action=call("consult",{role:"planner",question:"规划路由"});
+    const refused=await gate.consult(task,action,signal);
+    assert(refused.error && refused.stop);
+    assert.equal(await currentCodingDesign(store,root,task),undefined);
+    fallback=false;
+    const accepted=await gate.consult(task,action,signal);
+    assert.equal(accepted.value.designRevision,1);
+    assert.match(accepted.value.plan,/npm test -- \*\.test\.ts/);
+    assert.deepEqual((await currentCodingDesign(store,root,task))!.criteria.map(c=>c.basis),
+      ["implementation","verification","browser"]);
+    const result=await gate.before(task,[proposal()],signal);
+    assert.equal(result?.value.code,"coding_verifier_gaps");
+    assert.match(result?.value.reason,/空对象/);
+    assert.equal((await gate.before(task,[proposal()],signal))?.value.code,"coding_verifier_gaps");
+    assert.deepEqual(calls,["planner","planner-clarify","planner","planner-clarify","verifier","verifier-clarify"]);
+  } finally {await store.close();}
+});
+
+test("legacy resume after failed verifier and failed planner restores the saved design, not the failed proposal", async () => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+  engine.employee.closed=true;
+  try {
+    const employee=(await engine.employee.create({name:"fixture"},"owner")).id;
+    const emp=await engine.employee.for(employee);
+    const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"实现示例",workKind:"coding"});
+    const root=await store.newSession({taskId:id,ownerId:"owner",employeeId:employee,asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true});
+    const user="保留原始输入，用户原文也可能提到上次结果。";
+    await emp.update(s=>{ Object.assign(emp.task(s,id),{workSession:root.id,status:"failed",revision:2,answer:user}); });
+    const task=(await emp.findTask(id))!;
+    const scope=codingAdviserScope(task);
+    const design=parseDesign(designAnswer,3);
+    await store.save(CODING_ADVISER_GATE_KIND,root.id,{kind:"coding",framePlan:true,plan:scope,design});
+    let answer=user;
+    const input=async()=>store.append(root.id,{role:"user",taskInput:{answer},text:"test resume"});
+    await input();
+    const fail=async(role:"planner"|"verifier",n:number,oldResume:boolean)=>{
+      const request=call("consult",{role,question:"检查"});
+      request.id="call"+n;
+      await store.append(root.id,{role:"assistant",calls:[request]});
+      await store.append(root.id,{role:"tool",name:"consult",callId:request.id,codingGate:true,
+        codingAdvice:{role,status:"unavailable",scope},error:true,text:"not available"});
+      const text="internal-failure-"+n;
+      await store.append(root.id,{role:"assistant",adviserFailure:true,text});
+      if (oldResume) {
+        answer+="\n同一任务续做，保留原计划与会话；核对已发生的操作，不重做。上次结果：\n"+text;
+        await input();
+      }
+    };
+    await fail("verifier",1,true);
+    await fail("verifier",2,true);
+    await fail("planner",3,false);
+    await emp.update(s=>{Object.assign(emp.task(s,id),{answer,result:"internal-failure-3"});});
+    assert.equal(await resumeInterruptedVerification(store,employee,{...task,revision:3,answer}),undefined);
+    assert.equal(await resumeInterruptedVerification(store,employee,{...task,answer:answer+"真实新要求"}),undefined);
+    await emp.control({action:"resume",id},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+    const queued=(await emp.findTask(id))!;
+    assert.equal(queued.status,"queued");
+    assert.equal(queued.workSession,root.id);
+    assert.equal(queued.revision,2);
+    assert.equal(reviewAnswer(queued),user);
+    assert.match(queued.answer!,/沿用已保存的实现方案 v3/);
+    assert.doesNotMatch(queued.answer!,/internal-failure-/);
+    assert(!queued.result && !queued.approvedPartial && !queued.deliverable);
+    answer=queued.answer!;
+    await input();
+    await fail("verifier",4,false);
+    await emp.update(s=>{Object.assign(emp.task(s,id),{status:"failed",result:"internal-failure-4"});});
+    await emp.control({action:"resume",id},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+    assert.equal((await emp.findTask(id))!.answer,answer,"retry reminders must not accumulate");
+    await emp.update(s=>{emp.task(s,id).status="running";});
+    const live=(await emp.findTask(id))!, roles:string[]=[];
+    const make=()=>new CodingAdviserGate(store,root,async(role,q)=>{
+      roles.push(role);
+      if (role==="planner") return designAnswer;
+      assert.equal(unpack(q).design.revision,3);
+      return finding("deviation","","实现使用了另一条路径");
+    },new Redactor(),()=>true);
+    assert.equal(await make().prepare(live,signal),undefined);
+    const request=call("consult",{role:"planner",question:"请按已有实现修改验收条件"});
+    const reuse=await make().consult(live,request,signal);
+    assert(reuse.value.reused && reuse.value.designRevision===3 && !reuse.codingAdvice);
+    assert.deepEqual(roles,[]);
+    const checked=await make().consult(live,call("consult",{role:"verifier",question:"核对原方案"}),signal);
+    assert.equal(checked.value.status,"gaps");
+    assert.equal(checked.value.findings[0].status,"deviation");
+    assert.equal((await make().consult(live,request,signal)).value.designRevision,4);
+    assert.deepEqual(roles,["verifier","planner"]);
+  } finally { await engine.close(); await store.close(); }
+});
+
 type Scenario="normal"|"correct"|"invalid"|"outage"|"denied"|"decision";
-async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal") {
+async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose=false) {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")), new Chrome(store,new ChromeBridge(),""));
@@ -126,7 +276,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "planner must receive real read-only tools");
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "planner must stay strictly read-only");
         await assert.rejects(readFile(file));
-        return {role:"assistant",text:designAnswer};
+        return {role:"assistant",text:prose?"实现方案\n复用 existingApi()，不新增平行实现。":designAnswer};
       }
       if(scene === "verifier"){
         if (scenario === "outage") {
@@ -141,14 +291,16 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "verifier must receive real read-only tools");
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "verifier must stay strictly read-only");
         const q=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question, packet=unpack(q);
-        assert.equal(model.id,"review"); assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
+        assert.equal(model.id,"review");
+        if(prose) assert.match(packet.plan,/existingApi/);
+        else assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
         const proof=packet.sources.findLast((r:any)=>r.kind==="implementation");
         assert.ok(proof,JSON.stringify(packet)); assert.match(proof.ref,/^main#\d+$/);
         if (scenario==="correct" || scenario==="invalid") {
           if (!firstPacket) firstPacket=JSON.stringify(packet);
           else assert.equal(JSON.stringify(packet),firstPacket,"correction must use exactly the same design, evidence and requested items");
           if ((!manuallyResumed && scenario==="invalid") || steps.filter(s=>s==="verify").length===1)
-            return {role:"assistant",text:finding("invalid-status","/private/hidden-response","do-not-expose")};
+            return {role:"assistant",text:prose?"没有明确结果 do-not-expose":finding("invalid-status","/private/hidden-response","do-not-expose")};
         }
         if(scenario==="outage" || scenario==="denied")
           throw new ProviderError("private upstream body /do-not-expose",scenario==="outage"?503:403);
@@ -159,6 +311,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
           assert.equal(packet.receipts,undefined);
           assert(packet.sources.every((r:any)=>r.kind==="implementation"));
         }
+        if (prose) return {role:"assistant",text:wrong?"结论：未通过\n新增平行实现，未复用现有 API。":"结论：通过\n实际实现复用既有 API。"};
         return {role:"assistant",text:finding(wrong?"deviation":"aligned",proof.ref,wrong?"新增平行实现，未复用现有 API。":"实际实现复用既有 API。")};
       }
       if(scene === "delivery-review"){ steps.push("audit"); const info=JSON.parse(rows.at(-1)!.text!); return {role:"assistant",text:JSON.stringify({passed:true,basis:"receipts",refs:info.receipts.map((r:any)=>r.ref),missing:[]})}; }
@@ -187,7 +340,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert.equal(notice.conclusion,scenario==="invalid" ? undefined : "failed");assert(!notice.delivery && !notice.hasDeliverable && !notice.preview);
       assert.match(notice.text!,/验收实现方案未完成/);assert.match(notice.text!,scenario==="invalid" ? /无需回复.*重新核查/ : /继续任务/);
       assert.doesNotMatch(notice.text!,/需要你处理|未执行、未交付|修复顾问配置|do-not-expose|hidden-response/);
-      if(scenario==="invalid"){assert(t.reviewHold?.verifier && notice.progress && !t.waitingAssist);assert.match(notice.text!,/D1（实现约束）没有有效的对齐判断/);assert.doesNotMatch(notice.text!,/实际回执/);}
+      if(scenario==="invalid"){assert(t.reviewHold?.verifier && notice.progress && !t.waitingAssist);assert.match(notice.text!,prose ? /请明确给出一个总结论/ : /D1（实现约束）没有有效的对齐判断/);assert.doesNotMatch(notice.text!,/实际回执/);}
       else {
         assert(!t.waiting);assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
         if (scenario==="outage") assert.equal(outageAttempts, 3, "transient 503 retries twice before failing");
@@ -242,3 +395,8 @@ test("worker entry: service or access failure does not request a design decision
   await run("coding",false,false,false,"outage");await run("coding",false,false,false,"denied");
 });
 test("worker entry: genuine design boundary still awaits a decision with options",()=>run("coding",false,false,false,"decision"));
+test("prose plans keep the same verifier, correction, pause and independent audit boundaries",async()=>{
+  await run("coding",false,false,true,"normal",true);
+  await run("coding",false,false,false,"correct",true);
+  await run("coding",false,false,false,"invalid",true);
+});

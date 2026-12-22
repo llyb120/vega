@@ -1307,7 +1307,7 @@ export class Tools {
         if (roles?.length) defs.push(schema("consult", this.session.codingDesignV2
           ? "调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订实现方案；verifier 只对照规划方案核查改动源码，证据由独立审计检查。仅编码任务可用，请单独调用。"
           : "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
-          role: { type: "string", enum: roles }, question: { type: "string", maxLength: 8000 },
+          role: { type: "string", enum: roles }, question: { type: "string", ...(this.session.codingDesignV2 ? {} : {maxLength:8000}) },
           ...(!this.session.codingDesignV2 ? { continueWork: more } : {}),
         }, ["role", "question"]));
         if (scenes.length) defs.push(

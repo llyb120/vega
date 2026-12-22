@@ -14,6 +14,8 @@ import { isPinnedGitAttempt } from "./coding-receipt-scope";
 import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
 import { alignmentContext } from "./requirement-alignment";
 import type { Task } from "./employee";
+import { reviewAnswer } from "./review-input";
+export { addReviewReminder, reviewAnswer } from "./review-input";
 import { currentCodingDesign, hasCodingDesign, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { designEvidence, type Criterion } from "./coding-design";
 import type { EarlyReview, SectionPass } from "./early-review";
@@ -131,19 +133,6 @@ const claimLines = (value: string) => value.split(/\n|(?<=[。！？])|(?<=[.!?]
   .map(line => line.trim()).filter(Boolean);
 const bodyClaims = (delivery: Delivery) => [delivery.body.trim().replace(/[ \t]+$/gm, ""), ...(delivery.caveats || [])].join("\n").trim();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-
-// Only the host may mark a scheduling suffix. Never remove user text by
-// pattern matching, even when a user quotes one of the retry instructions.
-export function reviewAnswer(task: Task): string {
-  const answer = task.answer || "";
-  const hint = task.reviewReminder;
-  return hint && hint.digest === digest(answer) ? answer.slice(0, hint.start) : answer;
-}
-export function addReviewReminder(task: Task, text: string) {
-  const start = reviewAnswer(task).length;
-  task.answer = (task.answer ? task.answer + "\n" : "") + text;
-  task.reviewReminder = { start, digest: digest(task.answer) };
-}
 
 // Only a persisted task input corresponding to a real supplement can reopen the scope question.
 // Worker text, the proposed report, status changes and automatic recovery notes cannot do so.
