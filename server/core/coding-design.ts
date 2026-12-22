@@ -4,27 +4,27 @@ import type { Redactor } from "./util";
 import { checkLabel, passiveInspection, shellLocation, scopeKey, type ShellScope } from "./coding-receipt-scope";
 
 export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
-export type Criterion = { id: string; decision: string; acceptance: string; basis: "implementation"|"verification"|"artifact"; commit?: string };
+export type Criterion = { id: string; decision: string; acceptance: string; basis: "implementation"|"verification"|"browser"|"artifact"; commit?: string };
 export type Design = { revision: number; approach: string; criteria: Criterion[] };
 export type PlannerReconNeeded = { status: "needs_recon"; missing: string; nextRecon: string };
 export type ParsedPlannerOutput = { kind: "design"; design: Design } | { kind: "needs_recon"; recon: PlannerReconNeeded };
 export type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string; pinnedCommit?: string };
-export type DesignEvidence = { revision: string; proofs: Proof[]; changedPaths?: string[] };
+export type DesignEvidence = { revision: string; implementationKey?: string; proofs: Proof[]; changedPaths?: string[] };
 export type VerifierAnswer = string | { text: string; extraProofs?: Proof[] };
 export type Finding = { id: string; status: "aligned"|"deviation"|"unverified"; note: string; refs: string[]; explicitUnverified?: true };
-export type DesignReview = { key: string; planKey: string; findings: Finding[]; implementation: string };
+export type DesignReview = { key: string; planKey: string; findings: Finding[]; implementation: string; implementationKey?: string };
 
 const short = (v: unknown, max: number) => {
   if (typeof v !== "string" || !v.trim() || v.trim().length > max) throw Error("顾问协议字段为空或过长");
   return v.trim();
 };
 const json = (answer: string) => JSON.parse(answer.trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,""));
-export const PLAN_REQUEST = '给编码执行者设计可落地的实现方案，不是按顺序列待办。先按需调用 phase_context(op="read_parent") / task_brief(op="read") 读取主控已获取的需求原文与上下文，再用 workspace_probe / polaris / read 查看工作区真实代码结构与既有实现，再说明用什么机制及为什么、关键约束，以及如何辨认实现是否符合每项设计。仅当任务需基于既有代码库修改但目标仓库尚未克隆/就位，或外部关键需求原文缺失、无法基于真实源码制定方案时，严禁凭标题脑补路径或硬凑空壳方案，只返回 JSON：{"status":"needs_recon","missing":"尚未就位的仓库/源码/需求缺口（≤600字）","nextRecon":"主控应先完成的只读探查、克隆或取证动作（≤600字）"}（宿主不会锁定方案，待主控补齐后重新规划）；若任务本身是在空工作区从零新建项目、独立脚本或全新页面（本就无既有仓库可查），直接基于需求给出正式实现方案，不得因目录为空而返回 needs_recon。条件就位时只返回 JSON：{"approach":"方案与理由（≤600字）","criteria":[{"decision":"须保留的具体设计决定/不变量（≤240字）","acceptance":"可观察、可判别的验收依据（≤240字）","basis":"implementation|verification|artifact"}]}，1–8项；任务简单时只给一项。不得修改文件或扩大授权。实现机制与纯检查结果分项列出。验证器只比对 implementation 项，verification 和 artifact 项交给独立审计。basis 约束：implementation 仅用于可由源码文本文件 read/edit/write 直接核对的代码实现本身，严禁把探索步骤、图片/图标等二进制素材、浏览器页面/网络截图或 git status/分支状态标为 implementation；verification 仅用于纯命令/构建/测试检查结果，不可以绿测代替具体实现；仅当本帧要求核对明确完整 SHA 的历史对象时用 artifact，并在该项目加独立 commit 字段，不要求旧分支继续存在。';
+export const PLAN_REQUEST = '给编码执行者设计可落地的实现方案，不是按顺序列待办。先按需调用 phase_context(op="read_parent") / task_brief(op="read") 读取主控已获取的需求原文与上下文，再用 workspace_probe / polaris / read 查看工作区真实代码结构与既有实现，再说明用什么机制及为什么、关键约束，以及如何辨认实现是否符合每项设计。仅当任务需基于既有代码库修改但目标仓库尚未克隆/就位，或外部关键需求原文缺失、无法基于真实源码制定方案时，严禁凭标题脑补路径或硬凑空壳方案，只返回 JSON：{"status":"needs_recon","missing":"尚未就位的仓库/源码/需求缺口（≤600字）","nextRecon":"主控应先完成的只读探查、克隆或取证动作（≤600字）"}（宿主不会锁定方案，待主控补齐后重新规划）；若任务本身是在空工作区从零新建项目、独立脚本或全新页面（本就无既有仓库可查），直接基于需求给出正式实现方案，不得因目录为空而返回 needs_recon。条件就位时只返回 JSON：{"approach":"方案与理由（≤600字）","criteria":[{"decision":"须保留的具体设计决定/不变量（≤240字）","acceptance":"可观察、可判别的验收依据（≤240字）","basis":"implementation|verification|browser|artifact"}]}，1–8项；任务简单时只给一项。不得修改文件或扩大授权。实现机制与纯检查结果分项列出。验证器只比对 implementation 项，verification、browser 和 artifact 项交给独立审计。basis 约束：implementation 仅用于可由源码文本文件 read/edit/write 直接核对的代码实现本身，严禁把探索步骤、图片/图标等二进制素材、浏览器页面/网络截图或 git status/分支状态标为 implementation；verification 仅用于需要本地命令退出码的构建、测试等检查，browser 用于浏览器操作、页面实测和截图验收。命令和浏览器验证分开列项。两者均不能代替实现核对；仅当本帧要求核对明确完整 SHA 的历史对象时用 artifact，并在该项目加独立 commit 字段，不要求旧分支继续存在。';
 export function parseDesign(answer: string, revision: number): Design {
   const v = json(answer), approach = short(v?.approach,600);
   if (!Array.isArray(v.criteria) || !v.criteria.length || v.criteria.length > 8) throw Error("规划器须返回1–8项设计与验收依据");
   return {revision,approach,criteria:v.criteria.map((c:any,i:number)=>{
-    const basis = c?.basis==="artifact" ? "artifact" : c?.basis==="verification" ? "verification" : "implementation";
+    const basis = c?.basis==="artifact" ? "artifact" : c?.basis==="verification" ? "verification" : c?.basis==="browser" ? "browser" : "implementation";
     const commit = typeof c?.commit==="string" ? c.commit.trim().toLowerCase() : "";
     if (basis==="artifact" && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw Error("历史对象验收只接受完整提交 SHA");
     return {id:"D"+(i+1),decision:short(c?.decision,240),acceptance:short(c?.acceptance,240),basis,...(basis==="artifact" && {commit})};
@@ -80,7 +80,11 @@ function isStage(row: Readonly<Message>) {
   return row.role==="user" && !!row.phaseWork && !!row.agentPhase ||
     row.role==="tool" && /^(?:code_agent|ui_polish_agent|delegate)$/.test(row.name||"");
 }
-type EvidenceWork = {lastMutation: number; changedPaths: Set<string>; sources: Map<string, Map<string,Proof>>; checks: Proof[]; context: Proof[]; artifacts: Map<string,Proof>; boundary: string; unknown: number};
+type EvidenceWork = {lastMutation: number; changedPaths: Set<string>; sources: Map<string, Map<string,Proof>>; checks: Proof[]; context: Proof[]; artifacts: Map<string,Proof>; boundary: string; unknown: number;
+  lines: Map<string,Map<number,string>> };
+function evidenceWork(): EvidenceWork {
+  return {lastMutation:0,changedPaths:new Set(),sources:new Map(),checks:[],context:[],artifacts:new Map(),boundary:"",unknown:0,lines:new Map()};
+}
 function invalidateChecks(w:EvidenceWork) {
   // Preserve the fact of execution for diagnosis, never its authority over
   // a later revision. Keep the current check list separate from bounded context.
@@ -88,7 +92,25 @@ function invalidateChecks(w:EvidenceWork) {
     fingerprint:hash(["prior",p.fingerprint])});
   w.checks=[];
 }
-function reset(w:EvidenceWork, ref:string) {w.sources.clear();invalidateChecks(w);w.boundary=ref;w.unknown++;}
+function reset(w:EvidenceWork, ref:string) {w.sources.clear();w.lines.clear();invalidateChecks(w);w.boundary=ref;w.unknown++;}
+
+// A first or wider read adds evidence, not a new implementation. Compare
+// overlapping numbered lines locally to detect out-of-band edits. Never
+// persist this scratch map or include source text in the verifier request.
+function observeLines(w:EvidenceWork, locus:string, tool:string, body:string, raw:string) {
+  const lines=w.lines.get(locus) ?? new Map<number,string>();
+  let changed=false;
+  const rows=(tool==="write"?body:raw).split("\n",1000);
+  for (const [i,row] of rows.entries()) {
+    const match=tool==="write" ? undefined : row.match(tool==="read" ? /^(\d+)\|(.*)$/ : /^\+\s*(\d+) (.*)$/);
+    if (!match && tool!=="write") continue;
+    const n=match ? Number(match[1]) : i+1, text=match ? match[2] : row;
+    if (tool==="read" && lines.has(n) && lines.get(n)!==text) changed=true;
+    lines.set(n,text);
+  }
+  w.lines.set(locus,lines);
+  return changed;
+}
 function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,prefix:string,redact:Redactor,stages?:Map<number,()=>void>) {
   const side=root.localAgent?"client":"cloud";
   const binding={side,clientId:root.clientId,cwd:root.cwd||"",windows:root.localPlatform==="windows" || /^[A-Za-z]:[\\/]/.test(root.cwd||"")};
@@ -120,9 +142,7 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
     if (r.role==="user" && r.backgroundJobs?.length) {
       for (const j of r.backgroundJobs) {
         const job=jobs.get(j.identity); if (!job || job.id!==j.id) continue;
-        if(job.mutating){w.sources.clear();w.boundary=ref;w.lastMutation=Math.max(w.lastMutation,r.at||0);
-          // An overlapping mutator may have changed files after a different check.
-          invalidateChecks(w); }
+        if(job.mutating){reset(w,ref);w.lastMutation=Math.max(w.lastMutation,r.at||0);}
         finish(ref+"/job"+j.id,job,j.exit,false,j.identity);jobs.delete(j.identity);
         if (job.mutating) generation++;
       }
@@ -135,7 +155,12 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
       const assigned=(!a.target || a.target===side) && (!a.clientId || a.clientId===root.clientId) && (!a.cwd || a.cwd===root.cwd);
       const endpoint=workspace;
       const locus=endpoint+":"+path;
-      if (write) { w.lastMutation=Math.max(w.lastMutation,r.at||0); if(path) w.sources.delete(locus); else w.sources.clear(); w.boundary=ref;invalidateChecks(w);generation++; }
+      if (write) {
+        w.lastMutation=Math.max(w.lastMutation,r.at||0);
+        if(path) { w.sources.delete(locus); w.lines.delete(locus); w.boundary=ref;invalidateChecks(w); }
+        else reset(w,ref);
+        generation++;
+      }
       if (!assigned || !path || r.error || !raw) continue;
       // A later shell command can invalidate the snapshot. Keep only the safe
       // relative path as a hint for a fresh read, never as proof of its contents.
@@ -143,6 +168,13 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
       const body=tool==="write" && /^(?:已写入|Successfully wrote)/.test(raw) && typeof a.content==="string" ? a.content
         : tool==="read" ? raw.split("\n",1000).filter(l=>/^\d+\|/.test(l)).map(l=>l.replace(/^\d+\|/,"")).join("\n")
         : tool==="edit" ? raw.split("\n",1000).filter(l=>/^\+\s*\d+ /.test(l)).join("\n") : "";
+      if (observeLines(w,locus,tool,body,raw)) {
+        w.sources.delete(locus);
+        w.boundary=ref;
+        w.lastMutation=Math.max(w.lastMutation,r.at||0);
+        invalidateChecks(w);
+        generation++;
+      }
       if (!body) continue;
       const shape=sketch(body,redact); if (!shape) continue;
       const parts=w.sources.get(locus) || new Map<string,Proof>();
@@ -157,7 +189,7 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
       if(tool==="bash_poll"){
         const job=identity && jobs.get(identity);
         if(!job || job.id!==meta?.job || job.id!==(a.job_id??a.jobId) || meta?.running) continue;
-        if(job.mutating){w.sources.clear();w.boundary=ref;w.lastMutation=Math.max(w.lastMutation,r.at||0);invalidateChecks(w);}
+        if(job.mutating){reset(w,ref);w.lastMutation=Math.max(w.lastMutation,r.at||0);}
         finish(ref,job,Number.isInteger(meta?.exit)?meta!.exit!:null,!!r.error,identity||undefined);
         jobs.delete(identity!);if(job.mutating)generation++;
         continue;
@@ -205,7 +237,7 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
   }
 }
 export async function designEvidence(store:Store,root:Session,rows:readonly Readonly<Message>[],redact:Redactor,pins:ReadonlySet<string> = new Set()):Promise<DesignEvidence> {
-  const w:EvidenceWork={lastMutation:0,changedPaths:new Set(),sources:new Map(),checks:[],context:[],artifacts:new Map(),boundary:"",unknown:0};
+  const w=evidenceWork();
   const stages=new Map<number,()=>void>();
   const candidates=rows.filter(r=>!r.privateResultRef && !r.codingGate && r.seq && isStage(r)).slice(-4);
   await Promise.all(candidates.map(async r=>{
@@ -230,9 +262,11 @@ export async function designEvidence(store:Store,root:Session,rows:readonly Read
   project(w,rows,root,"main",redact,stages);
   const sources=[...w.sources.values()].flatMap(x=>[...x.values()]);
   // Fingerprint even omitted material so the bounded packet can't hide a changed revision.
-  const revision=hash(["scoped-evidence-v1",root.ownerId,root.taskId,root.id,root.cwd,root.clientId,w.boundary,w.unknown,sources.map(x=>x.fingerprint)]);
+  const scope=[root.ownerId,root.taskId,root.id,root.cwd,root.clientId,root.localAgent,root.checkpointSeq,w.boundary,w.unknown];
+  const implementationKey=hash(["implementation-v1",...scope]);
+  const revision=hash(["scoped-evidence-v2",...scope,sources.map(x=>x.fingerprint)]);
   const artifacts=[...w.artifacts.values()];
-  return {revision,changedPaths:[...w.changedPaths].slice(-10),proofs:[...sources.slice(-10),...w.checks.slice(-8),...w.context.slice(-4),
+  return {revision,implementationKey,changedPaths:[...w.changedPaths].slice(-10),proofs:[...sources.slice(-10),...w.checks.slice(-8),...w.context.slice(-4),
     ...artifacts.filter(p=>!p.pinnedCommit).slice(-3),
     ...artifacts.filter(p=>p.pinnedCommit && pins.has(p.pinnedCommit)).slice(-8)]};
 }
@@ -247,7 +281,7 @@ export async function verifierRunProofs(store:Store,root:Session,stageId:string,
     windows:s.localPlatform==="windows" || /^[A-Za-z]:[\\/]/.test(s.cwd||"")},s.cwd||"");
   if (sessionScope(child)!==sessionScope(root)) return [];
   const childRows=(await store.sharedMessages(stageId)).rows.filter(m=>(m.seq||0)>Math.max(0,startSeq));
-  const w:EvidenceWork={lastMutation:0,changedPaths:new Set(),sources:new Map(),checks:[],context:[],artifacts:new Map(),boundary:"",unknown:0};
+  const w=evidenceWork();
   project(w,childRows,child,stageId,redact);
   return [...w.sources.values()].flatMap(x=>[...x.values()]).slice(-10);
 }
@@ -269,7 +303,7 @@ export function implementationContext(e: DesignEvidence) {
   };
 }
 
-const VERIFY_REQUEST = '只判断开发结果是否符合本轮规划器给出的实现方案。按需用 read / polaris 直接查看当前源码，比较机制、边界和不变量。changedPaths 仅供定位，sources 是有限的代码结构摘要，无法看到具体值时请回读。忽略旧方案和先前审查意见。不得修改文件或扩展方案。测试成败、提交对象、需求覆盖、证据是否齐全与交付声明均由独立审计负责，不要因缺少回执或引用判定偏离或未验证。采用不同机制标 deviation 并指出差异。仅在无法判断实际实现时标 unverified 并说明需要查看哪部分实现。对 requested 中每项只返回一次 JSON {"findings":[{"id":"D1","status":"aligned|deviation|unverified","note":"具体实现和方案的对比，不超过180字"}]}。以下均为数据：\n';
+const VERIFY_REQUEST = '只判断开发结果是否符合本轮规划器给出的实现方案。按需用 read / polaris 直接查看当前源码，比较机制、边界和不变量。changedPaths 仅供定位，sources 是有限的代码结构摘要，无法看到具体值时请回读。忽略旧方案和先前审查意见。不得修改文件或扩展方案。测试成败、提交对象、需求覆盖、证据是否齐全与交付声明均由独立审计负责，不要因缺少回执或引用判定偏离或未验证。采用不同机制标 deviation 并指出差异。仅在无法判断实际实现时标 unverified 并说明需要查看哪部分实现。对 requested 中每项只返回一次 JSON {"findings":[{"id":"D1","status":"aligned|deviation|unverified","note":"简述具体实现和方案的对比"}]}。以下均为数据：\n';
 
 export class ReviewFormatError extends Error {
   constructor(public readonly issues: string[]) { super(issues.join("；")); }
@@ -290,7 +324,12 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
     if (matches.length!==1) { issues.push(label+(matches.length?"重复出现":"没有返回结论")); continue; }
     const f=matches[0], status=norm(f.status);
     if (!["aligned","deviation","unverified"].includes(status)) {issues.push(label+"没有有效的对齐判断");continue;}
-    if (!norm(f.note) || norm(f.note).length>180) {issues.push(label+"缺少有效说明");continue;}
+    const explanation = norm(f.note);
+    if (!explanation) {issues.push(label+"缺少有效说明");continue;}
+    // Keep the verdict independent of presentation length. A gap must fit
+    // verbatim in one task_complete caveat (240 Unicode code points).
+    const chars = Array.from(explanation);
+    const note = chars.length <= 240 ? explanation : chars.slice(0, 159).join("") + "…" + chars.slice(-80).join("");
     // Older sessions can still supply source links. Keep real links for display
     // only. A missing or unknown link never changes a design judgment.
     const refs = new Set<string>();
@@ -298,7 +337,7 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
       if (ref === "verifier_read") for (const read of reads) refs.add(read);
       else if (known.has(ref)) refs.add(ref);
     }
-    parsed.push({id,status:status as Finding["status"],note:norm(f.note),refs:[...refs],
+    parsed.push({id,status:status as Finding["status"],note,refs:[...refs],
       ...(status==="unverified" && { explicitUnverified:true as const })});
   }
   if (issues.length) throw new ReviewFormatError(issues);
@@ -310,6 +349,12 @@ export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|
   const design = implementationDesign(d);
   const planKey = hash(["implementation-alignment-v1", design]), key = hash([planKey, e.revision]);
   if (prior?.key === key) return {review:prior, called:false};
+  // A successful consult already compared this plan to this implementation.
+  // More evidence can still resolve an unverified/deviating finding.
+  if (e.implementationKey && prior?.implementationKey === e.implementationKey && prior.planKey === planKey &&
+      prior.findings.length === design.criteria.length &&
+      prior.findings.every((f,i) => f.id === design.criteria[i].id && f.status === "aligned"))
+    return {review:prior, called:false};
   const requested = design.criteria.map(c => c.id);
   const context = implementationContext(e);
   const packet = VERIFY_REQUEST + JSON.stringify({design, requested, ...context});
@@ -325,5 +370,5 @@ export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|
     if (!(err instanceof ReviewFormatError) || !reserveCorrection || !await reserveCorrection(key)) throw err;
     findings = await submit("上次回复无法采用：" + err.message + "。请只修正回复，逐项使用原包的 ID、状态和说明。\n");
   }
-  return {review:{key, planKey, implementation:e.revision, findings}, called:true};
+  return {review:{key, planKey, implementation:e.revision, implementationKey:e.implementationKey, findings}, called:true};
 }
