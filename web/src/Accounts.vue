@@ -567,7 +567,7 @@ onMounted(() => void run(refresh));
             </form>
           </template>
         </div>
-        <p class="hint isolation-note"><Icon name="lock" :size="12" />热心市民的私聊、记忆与密码本归属创建者本人隔离；管理员可在此配置创建策略、数量上限，或查看元数据并删除释放名额。多人协作请创建群聊。</p>
+        <p class="hint isolation-note"><Icon name="lock" :size="12" />管理员可配置创建策略与数量上限。多人协作由原主人在「共享」中授权，成员私聊分开保存。</p>
       </section>
     </div>
   </div>

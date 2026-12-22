@@ -1649,6 +1649,9 @@ export class Engine {
     const text = String(message.displayText || message.text || "");
     if (message.role !== "assistant" || message.notice || !message.seq || (!text.trim() && !message.images?.length && !message.files?.length && !message.tasks?.length && !message.stepOutput && !message.preview)) return;
     this.afterTriggerCommit(async () => {
+        // Member DMs are private. Never forward them to the owner's external triggers.
+        const dialog = await this.store.session(sessionId).catch(() => undefined);
+        if (!dialog || dialog.botUserId) return;
         // The chat may have been cleared before this callback ran.
         const stored = await this.store.message(sessionId, message.seq!);
         if (!stored || stored.at !== message.at || stored.text !== message.text || stored.author?.id !== message.author?.id) return;
@@ -2737,6 +2740,7 @@ export class Engine {
           true,
           {
             actorId: input.actorId || session.ownerId,
+            taskTag: input.taskTag,
             sessionId: session.id,
           },
         );
@@ -3425,9 +3429,9 @@ export class Engine {
             const groupMessage = sourceGroup && latestChat?.group ? await this.store.message(sourceGroup.session, latestChat.group.seq) : undefined;
             const topicTaskId = sourceGroup ? latestChat?.group?.topicTaskId : (!groupId ? latestChat?.topicTaskId : undefined);
             const matchScope = groupId ? employeeState?.tasks.filter((task) => task.group?.groupId === groupId) : employeeState?.tasks;
-            const continuous = !groupId && latestChat?.actorId && latestChat.actorId === employeeProfile?.ownerId &&
+            const continuous = !groupId && latestChat?.actorId && employeeProfile && latestChat.actorId === (session.botUserId || employeeProfile.ownerId) &&
               employeeProfile.useNewScheduler && !latestChat.newTask && !latestChat.quote && !latestChat.taskRefs?.length &&
-              !latestChat.chatClientId && await worker!.activeSchedulerOwner(latestChat.actorId);
+              !latestChat.chatClientId && await worker!.activeSchedulerOwner(employeeProfile.ownerId);
             const topicAnchor = topicTaskId
               ? (matchScope?.find((task) => task.id === topicTaskId) ?? (!groupId && worker ? await worker.findTask(topicTaskId) : undefined))
               : undefined;

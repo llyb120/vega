@@ -105,6 +105,7 @@ import { extForMime } from "./files";
 import { createHttpRangeByteSource } from "./range-download";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
+import { activeBotMember } from "./bot-sharing";
 import { archiveContent, archivePath, inArchiveScope, parseArchivePath } from "./message-archive";
 import { checkCoverage, cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS } from "./agent-phase";
 import {
@@ -2824,6 +2825,9 @@ export class Tools {
       const request = requestText(source.text || "");
       assert(!discussionOnly(request) && !(a.action === "add" && declinesNewTask(request)), "用户限制了任务操作，请直接回答，遵守用户的执行范围。");
     }
+    if (this.session.botUserId) {
+      assert(source?.actorId === this.session.botUserId && await activeBotMember(this.engine.store, employee.employeeId, this.session.botUserId, this.session.id), "共享权限已变更");
+    }
     const taskLink = async (id: string, replace = false, existing = false) => {
       if (existing && source?.group && !source.group.byOwner) {
         const task = await employee.findTask(id);
@@ -2840,7 +2844,7 @@ export class Tools {
           const seqs = task.group.sourceSeqs || (legacy?.groupId === source.group.groupId ? [legacy.seq] : []);
           if (!seqs.includes(source.group.seq)) task.group.sourceSeqs = [...seqs, source.group.seq];
         } else if (!source.group) {
-          const prevSeqs = Array.isArray(task.chatSourceSeqs)
+          const prevSeqs = previousSource?.session === this.session.id && Array.isArray(task.chatSourceSeqs)
             ? task.chatSourceSeqs
             : previousSource?.session === this.session.id && typeof previousSource.seq === "number"
               ? [previousSource.seq]
@@ -2999,7 +3003,7 @@ export class Tools {
       const taskRedact = (targetTask.workSession && this.engine.redactors.get(targetTask.workSession)) || this.engine.redactors.get(this.session.id);
       const inspected = await inspectTaskContext(this.engine.store, targetTask, a, {
         redact: taskRedact,
-        restrictPrivateMeta: Boolean(this.session.groupId || guest || taskGuest),
+        restrictPrivateMeta: Boolean(this.session.groupId || this.session.botUserId || guest || taskGuest),
         ...(scheduleRuns ? { scheduleRuns } : {}),
       });
       if (this.session.groupId && !this.session.taskId) {
@@ -3050,7 +3054,7 @@ export class Tools {
         source: "model_chat",
         canStopReview: !!source && !source.newTask && typeof a.text === "string" &&
           (this.session.groupId ? groupControlText === a.text.trim()
-            : source.actorId === this.session.ownerId && source.text?.trim() === a.text.trim()),
+            : source.actorId === (this.session.botUserId || this.session.ownerId) && source.text?.trim() === a.text.trim()),
         actorId: auditActorId,
         ...(auditActorName ? { actorName: auditActorName } : {}),
         sessionId: this.session.id,
@@ -3135,6 +3139,7 @@ export class Tools {
       preview,
       {
         origin: execOrigin,
+        taskTag: source?.taskTag,
         ...(artifactSourceIds.length ? { artifactSourceIds } : {}),
         auditSource: execOrigin,
         ...(this.deliveryReview ? { deliveryReview: this.deliveryReview, reviewAttempts: attempts } : {}),

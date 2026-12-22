@@ -693,6 +693,8 @@ async function runScheduleAction(action) {
     </div>
     <header class="detail-head">
       <div class="detail-badges">
+        <span v-if="task.tag" class="badge"># {{ task.tag }}</span>
+        <span v-if="task.creatorName" class="detail-note">创建人 · {{ task.creatorName }}</span>
         <span v-if="task.status !== 'done' || !isPartialDelivery(task)" :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
         <span v-if="isPartialDelivery(task)" class="badge warn" title="该任务以部分交付方式完成，存在未覆盖或未验证项">部分交付</span>
         <span v-if="isTemplate && repeatRuleLabel" class="badge info"><Icon name="repeat" :size="12" />{{ repeatRuleLabel }}</span>

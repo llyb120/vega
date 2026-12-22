@@ -1,4 +1,6 @@
 <script setup vapor>
+import TaskTagEditor from "./TaskTagEditor.vue";
+import { tagGroups } from "./task-tags.js";
 import { conversationGroups } from "./conversation.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from "vue";
 import Icon from "./Icon.vue";
@@ -90,16 +92,24 @@ const filters = computed(() => [
   ["waiting", "等待中", waitingList.value.length],
   ["history", "已结束", props.totalHistory && props.totalHistory > historyList.value.length ? props.totalHistory : historyList.value.length],
 ]);
-const visible = computed(() =>
+const inStatus = computed(() =>
   props.filter === "history" ? historyList.value
     : props.filter === "attention" ? attentionList.value
     : props.filter === "waiting" ? waitingList.value
     : runningList.value,
 );
 const all = computed(() => [...runningList.value, ...attentionList.value, ...waitingList.value, ...historyList.value]);
+const tagFilter = ref(null), creatorFilter = ref("");
+const tags = computed(() => [...new Set(all.value.map(t => t.tag || ""))]);
+const creators = computed(() => [...new Map(all.value.filter(t => t.creatorId).map(t => [t.creatorId, t.creatorName || t.creatorId])).entries()]);
+const visible = computed(() => inStatus.value.filter(t => (tagFilter.value === null || (t.tag || "") === tagFilter.value) &&
+  (!creatorFilter.value || t.creatorId === creatorFilter.value)));
+watch([tagFilter, creatorFilter], () => { if (props.focus && !visible.value.some(t => t.id === props.focus)) emit("select", ""); });
+watch(tags, list => { if (!list.includes(tagFilter.value)) tagFilter.value = null; });
 const searchEntries = computed(() => all.value.map((task) => ({ task })));
 const searchInitialFilter = computed(() => (props.filter === "history" ? "ended" : props.filter || "all"));
-const grouped = computed(() => buildScheduleAwareGroups(visible.value, all.value, { keepAttentionChildSingle: props.filter === "attention" }));
+const grouped = computed(() => tagGroups(visible.value, all.value, (items, source) =>
+  buildScheduleAwareGroups(items, source, { keepAttentionChildSingle: props.filter === "attention" })));
 const resolvedFocusedTask = computed(() => {
   const base = props.focusedTask?.id === props.focus
     ? props.focusedTask
@@ -421,6 +431,17 @@ onBeforeUnmount(() => {
         <div class="segmented" role="group" aria-label="筛选任务">
           <button v-for="[id, label, count] in filters" :key="id" type="button" :class="{ selected: filter === id }" :aria-pressed="filter === id" @click="emit('filter', id)">{{ label }}<span :class="['count', id === 'attention' && count ? 'warn' : '']">{{ count }}</span></button>
         </div>
+        <div v-if="all.length" class="tag-filter">
+          <select v-if="tags.some(Boolean)" v-model="tagFilter" aria-label="按标签筛选">
+            <option :value="null">全部标签</option>
+            <option v-for="tag in tags" :key="tag" :value="tag">{{ tag || '未标记' }}</option>
+          </select>
+          <select v-if="creators.length > 1" v-model="creatorFilter" aria-label="按创建人筛选">
+            <option value="">全部创建人</option>
+            <option v-for="[id, name] in creators" :key="id" :value="id">{{ name }}</option>
+          </select>
+          <TaskTagEditor v-if="!readonly && visible.length" :key="selected?.id || filter" :api="api" :employee-id="employeeId" :tasks="visible" :selected="selected" @changed="emit('changed')" />
+        </div>
         <div v-if="batchMode && canBatchHistory" class="batch-bar">
           <label class="batch-check-all">
             <input type="checkbox" :checked="allHistorySelected" :disabled="bulkBusy" @change="toggleSelectAllHistory" />
@@ -439,7 +460,10 @@ onBeforeUnmount(() => {
         <p v-if="bulkFeedback" class="batch-feedback" :class="{ err: bulkFeedbackError }" role="status">{{ bulkFeedback }}</p>
       </div>
       <div ref="list" class="task-list" role="list">
-        <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.kind === 'schedule' ? 'sch:' + group.templateId : group.chainId">
+        <template v-for="(group, index) in grouped" :key="JSON.stringify([group.tag, group.kind, group.kind === 'single' ? group.task.id : group.kind === 'schedule' ? group.templateId : group.chainId])">
+          <div v-if="group.tag !== undefined && (!index || group.tag !== grouped[index - 1].tag)" class="tag-heading">
+            <strong>{{ group.tag ? '# ' + group.tag : '未标记' }}</strong><span>{{ group.tagCount }}</span>
+          </div>
           <div v-if="group.kind === 'single'" class="task-row-wrap" role="listitem">
             <label v-if="batchMode && canBatchHistory" class="task-batch-check" @click.stop>
               <input type="checkbox" :checked="selectedSet.has(group.task.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + taskDisplayTitle(group.task)" @change="toggleSelectTask(group.task.id)" />
@@ -544,8 +568,8 @@ onBeforeUnmount(() => {
         <div v-if="!visible.length" class="empty-state">
           <Icon name="inbox" :size="28" />
           <strong>{{ filter === 'attention' ? '没有需要你处理的事项' : filter === 'waiting' ? '没有等待中的任务' : filter === 'history' ? '还没有结束的任务' : '暂时没有进行中的任务' }}</strong>
-          <span>在对话中交代工作。</span>
-          <button v-if="filter !== 'history'" type="button" class="sm" @click="emit('chat')">去对话交代</button>
+          <span v-if="!readonly">在对话中发送 /tag 标签名，可为后续新任务设置标签。</span>
+          <button v-if="!readonly && filter !== 'history'" type="button" class="sm" @click="emit('chat')">去对话交代</button>
         </div>
       </div>
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
@@ -673,4 +697,12 @@ onBeforeUnmount(() => {
   .task-item { padding: 12px 10px; }
   .task-tip { display: none; }
 }
+</style>
+
+<style scoped>
+.tag-heading { display: flex; gap: 8px; align-items: baseline; font-size: 12px; margin: 10px 0 6px; padding: 4px 8px; overflow-wrap: anywhere; color: var(--accent); }
+.tag-heading span { color: var(--muted); }
+.tag-heading::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.tag-filter { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.tag-filter select { flex: 1; min-width: 88px; width: 0; font-size: 12px; }
 </style>

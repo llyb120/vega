@@ -9,7 +9,6 @@ import { isImeEvent } from "./mention.js";
 const CATEGORY_TABS = [
   { id: "all", label: "全部" },
   { id: "employee", label: "热心市民" },
-  { id: "group", label: "群聊" },
   { id: "task", label: "任务" },
   { id: "page", label: "页面" },
 ];
@@ -75,7 +74,6 @@ const defaultPages = computed(() => {
   }
   if (props.canExecute) {
     list.push(
-      { id: "create-group", label: "发起群聊", subtitle: "拉起多成员与热心市民协作群", icon: "users", keywords: "new group chat qunliao" },
     );
   }
   if (props.isAdmin) {

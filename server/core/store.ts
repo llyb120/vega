@@ -185,6 +185,9 @@ export type Message = {
   clientMessageHash?: string;
   /** Host-generated identity for task notifications, never a user's retry ID. */
   taskNoticeId?: string;
+  /** Taken at send time, before a later /tag can affect this request. */
+  taskTag?: string;
+  tagCommand?: string;
   /** Only the matching live choice may be answered from this notice. */
   decisionSeq?: number;
   /** Immutable snapshot offered to a human; not an execution or approval grant. */
@@ -315,6 +318,8 @@ export type Session = {
   readOnly?: boolean;
   ownerId?: string;
   readerIds?: string[];
+  /** Member-specific DM. Never interchangeable with the BOT owner's personal session. */
+  botUserId?: string;
   /** A group chat's own session (no employee), or a member employee's session inside that group. */
   groupId?: string;
   /** Originating group id when a task work/computer/phase session was dispatched from a group chat (kept distinct from groupId). */

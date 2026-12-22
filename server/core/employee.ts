@@ -4,6 +4,7 @@ import {
   beijingTimestamp,
   beijingDateTime,
 } from "../../shared/time";
+import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskTag, currentTag } from "./bot-sharing";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
@@ -300,6 +301,9 @@ export type Task = Obj & TaskChainFields & {
   owner: Owner;
   /** A task whose input explicitly refers to the originating device's files; no automatic cloud handoff. */
   deviceOnly?: boolean;
+  /** Immutable speaker, independent of the owner of the execution environment. */
+  creatorId?: string;
+  tag?: string;
   /** Set when the task was started from a group chat (groups.ts): where its notices go and who asked for it. */
   group?: TaskGroup;
   artifactReviews?: ArtifactReview[];
@@ -2402,13 +2406,13 @@ export class Employee {
     if (groups.size) this.store.afterCommit(() => { for (const id of groups) this.runtime.groups?.changed(id); });
   }
   /**
-   * A task notice (step output, delivery, question) goes where the task came from: the group chat for a task
-   * started there (`wake` lets the group hand the turn on), else this employee's own chat.
+   * Shared BOTs publish progress to the creator, and conclusions and questions to current members.
+   * Unmigrated groups and personal BOTs retain their original delivery paths.
    */
   async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean): Promise<boolean> {
+    const id = message.topicTaskId || (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
+    const row = id && await this.store.employeeTask(id);
     if (!group) {
-      const id=message.topicTaskId ?? (message.tasks?.length===1 ? message.tasks[0].id : undefined);
-      const row=id && await this.store.employeeTask(id);
       const proof=row && row.employee===this.employeeId && row.task.novaVerify;
       if (proof?.groupId) {
         const code=message.conclusion==="success"?"finished":message.conclusion==="failed"?"failed":
@@ -2417,6 +2421,20 @@ export class Employee {
           {repo:proof.repo,sha:proof.sha,code},proof.configId);
         return true; // Even if membership was removed, never fall back to private-chat delivery.
       }
+    }
+    const task = row && row.employee === this.employeeId ? row.task as Task : undefined;
+    const status = message.tasks?.[0]?.status || task?.status;
+    const broadcast = !!(message.conclusion || message.delivery || status === "review_paused" ||
+      (!message.progress && !message.stepOutput && status && ["failed", "approval", "waiting"].includes(status)));
+    if (task && await routeSharedNotice(this, task, message, broadcast, async (session, ownQuote) => {
+      await this.store.publishTaskNotice(session, message, async () => {
+        const saved = await this.store.append(session, { ...message, topicTaskId: task.id, ...(!ownQuote && { quote: undefined, replyToSeq: undefined }) });
+        this.store.afterCommit(() => this.runtime.message?.(this.employeeId, session, saved));
+        this.store.afterCommit(() => this.runtime.emit(message.role === "user" ? "user" : "message_end", saved, session));
+      });
+    })) {
+      this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
+      return true;
     }
     if (!(group && await this.runtime.groups?.post(group, this.employeeId, message, wake))) {
       if (!chatSession) return false;
@@ -2439,8 +2457,21 @@ export class Employee {
     noticeId: string,
     build: (existing?: Message) => Message | null | undefined,
     wake: boolean,
+    final?: Message,
   ): Promise<boolean> {
     if (task.novaVerify?.groupId) return true;
+    if (await routeSharedNotice(this, task, { role: "assistant", ...final, taskNoticeId: noticeId }, !!final, async (session, ownQuote) => {
+      const result = await this.store.upsertTaskNotice(session, noticeId, existing => {
+        const next = build(existing);
+        return next && { ...next, topicTaskId: task.id, ...(!ownQuote && { quote: undefined, replyToSeq: undefined }) };
+      });
+      if (!result) return;
+      if (!result.updated) this.store.afterCommit(() => this.runtime.message?.(this.employeeId, session, result.row));
+      this.store.afterCommit(() => this.runtime.emit("message_end", result.row, session));
+    })) {
+      this.store.afterCommit(() => this.runtime.emit("employee_changed", { employeeId: this.employeeId }));
+      return true;
+    }
     const group = task.group;
     const postedGroup = group && this.runtime.groups?.upsertPost
       ? await this.runtime.groups.upsertPost(group, this.employeeId, noticeId, build, wake)
@@ -2528,7 +2559,7 @@ export class Employee {
             taskNoticeId: noticeId,
           };
         },
-        wake,
+        wake, message,
       );
     } else {
       posted = await this.toChat(chatSession, task.group, message, wake);
@@ -3558,12 +3589,13 @@ export class Employee {
     return { taskStatus, taskMeta };
   }
   /** Collect DM conversation messages belonging to a specific task (and its same-employee task chain), mirroring Groups.topicMessages. */
-  async topicMessages(rawTaskId: string): Promise<Message[]> {
+  async topicMessages(rawTaskId: string, dialogId?: string): Promise<Message[]> {
     const taskId = typeof rawTaskId === "string" ? rawTaskId.trim() : "";
     check(taskId && taskId.length <= 128, 400, "Invalid task ID");
     const task = await this.findTask(taskId);
     check(task, 404, "任务话题不存在");
     const profile = await this.profile();
+    if (dialogId) profile.chatSession = dialogId;
     if (!profile.chatSession) return [];
     const { rows } = await this.store.sharedMessages(profile.chatSession);
     if (!rows.length) return [];
@@ -3598,7 +3630,7 @@ export class Employee {
     // 2. Seed from chatSourceSeqs & chatSource across chain tasks.
     const related = new Set<number>();
     for (const ct of chainTasks) {
-      if (Array.isArray(ct.chatSourceSeqs)) {
+      if (ct.chatSource?.session === profile.chatSession && Array.isArray(ct.chatSourceSeqs)) {
         for (const seq of ct.chatSourceSeqs) if (typeof seq === "number" && seq > 0) related.add(seq);
       }
       if (ct.chatSource?.session === profile.chatSession && typeof ct.chatSource.seq === "number" && ct.chatSource.seq > 0) {
@@ -3975,7 +4007,9 @@ export class Employee {
     if (task.silent && task.status === "done") return;
     if (isScheduleTemplate(task)) return;
     const profile = await this.profile().catch(() => undefined);
-    const groupId = task.group?.groupId || "";
+    const share = profile && await getShare(this.store, profile);
+    const archived = task.group?.groupId && await this.store.object(BOT_ARCHIVE, task.group.groupId);
+    const groupId = archived ? "" : task.group?.groupId || "";
     const group = groupId
       ? await this.store.object<{ name?: string; users?: string[] }>("group", groupId).catch(() => undefined)
       : undefined;
@@ -4010,7 +4044,12 @@ export class Employee {
       }
       return;
     }
-    this.runtime.emit("task_notice", payload, undefined, profile?.ownerId || undefined);
+    if (share) {
+      for (const member of share.members) {
+        if (member.access !== "revoked") this.runtime.emit("task_notice", payload, undefined, member.userId);
+      }
+    }
+    if (profile?.ownerId) this.runtime.emit("task_notice", payload, undefined, profile.ownerId);
   }
   private async updateState<T>(fn: (s: EmployeeState) => T | Promise<T>, settleTaskId?: string): Promise<T> {
     assert(!this.deleting, "Employee is being deleted");
@@ -4856,7 +4895,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; reviewAttempts?: import("./review-requests").ReviewAttempt[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string; alignmentRevision?: number },
+    execOpts?: { taskTag?: string; artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; reviewAttempts?: import("./review-requests").ReviewAttempt[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string; alignmentRevision?: number },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -5699,9 +5738,20 @@ export class Employee {
             ? "所有计划步骤已结束。请直接单独调用 task_complete 交付，并用 outlineReview（可用 changedStep 序号）核对 changedSteps，不要再重复调用 task_progress。"
             : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
           : `Continue the current step${stepOutputHint}`) + wholesaleOverwriteWarn;
-        // Notify once per changed interpretation. Ordinary progress stays on the task.
+        // Never echo private progress to everyone following this BOT.
         if (version) return { ok: true, toldUser: await notifyUnderstanding(), requirementVersion: version.version, ...reviewHint,
           next: (version.preview ? "先交可判断方向的初稿，用 task_progress.stepOutput 发出，标明未验证部分，随后继续。 " : "") + nextHint };
+        if (a.tellUser === true && content && !t.silent && !t.novaVerify?.groupId) {
+          const shared = await getShare(this.store, { id: this.employeeId, ownerId });
+          if (shared && (!t.group || shared.sources.includes(t.group.groupId))) {
+            const toldUser = await this.toChat(chatSession, t.group, {
+              role: "assistant", text: content, progress: true,
+              taskNoticeId: partialDigest([this.employeeId, t.id, t.revision, "progress", content]),
+              tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }],
+            }, false);
+            return { ok: true, toldUser, ...reviewHint, next: nextHint };
+          }
+        }
         return { ok: true, toldUser: false, ...reviewHint, next: nextHint,
           ...(a.tellUser === true ? { tellUserSkipped: "进度已更新到任务。可独立使用的阶段成果用 stepOutput，问题或审批走相应请求。" } : {}) };
       };
@@ -5931,6 +5981,8 @@ export class Employee {
               });
               const task: Task = {
                 id: taskId,
+                creatorId: t ? taskCreator(t, s.ownerId) : execOpts?.actorId || s.ownerId,
+                tag: t ? taskTag(t) : execOpts?.taskTag,
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
                 ...(!chainMeta && a.chainTitle !== undefined ? { chainTitle: cleanChainTitleArg(a.chainTitle) } : {}),
                 text: content,
@@ -7658,12 +7710,17 @@ export class Employee {
             !owner.token || t.owner.token === owner.token,
             "Only the assigning member may control this task",
           );
+          const share = audit?.source === "ui_control" && !audit.groupId && audit.actorId &&
+            (["accept_partial", "accept_interim", "accept_unverified_draft"].includes(a.action) || t.partialOfferVersion)
+            ? await getShare(this.store, s) : undefined;
+          const sharedControl = !!share && (!t.group || share.sources.includes(t.group.groupId)) &&
+            (s.ownerId === audit?.actorId || share.members.some(m => m.userId === audit?.actorId && m.access === "use"));
           if (a.action === "accept_partial") {
             const actor = audit?.actorId;
             assert(!owner.token && audit?.source === "ui_control" && !!actor &&
-              (actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
+              (sharedControl || actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
               "只有任务发起人或负责人的归属用户可以接受这个部分交付版本");
-            if (t.group) {
+            if (t.group && !sharedControl) {
               const group = audit.groupId === t.group.groupId &&
                 await this.store.object<import("./groups").Group>("group",t.group.groupId);
               assert(group && group.users.includes(actor) && group.employees.some(e => e.id === this.employeeId && e.ownerId === s.ownerId),
@@ -7737,7 +7794,7 @@ export class Employee {
           if (a.action === "accept_interim") {
             const actor = audit?.actorId;
             assert(!owner.token && audit?.source === "ui_control" && !!actor &&
-              (actor === s.ownerId || (audit.groupId && audit.groupId === t.group?.groupId)),
+              (sharedControl || actor === s.ownerId || (audit.groupId && audit.groupId === t.group?.groupId)),
               "需要任务控制权限才能接受初步结论");
             assert(typeof a.text === "string" && !!a.text, "缺少阶段交付版本");
             if (t.status === "done" && t.acceptedInterim === a.text) return { ok: true, status: "done", duplicate: true };
@@ -7768,9 +7825,9 @@ export class Employee {
           if (a.action === "accept_unverified_draft") {
             const actor = audit?.actorId;
             assert(!owner.token && audit?.source === "ui_control" && !!actor &&
-              (actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
+              (sharedControl || actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
               "只有任务发起人或负责人的归属用户可以确认按草稿直接交付");
-            if (t.group) {
+            if (t.group && !sharedControl) {
               const group = audit.groupId === t.group.groupId &&
                 await this.store.object<import("./groups").Group>("group", t.group.groupId);
               assert(group && group.users.includes(actor) && group.employees.some(e => e.id === this.employeeId && e.ownerId === s.ownerId),
@@ -8334,9 +8391,9 @@ export class Employee {
               if (t.partialOfferVersion) {
                 const actor = audit?.actorId;
                 assert(!owner.token && audit?.source === "ui_control" && !!actor &&
-                  (actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
+                  (sharedControl || actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
                   "只有任务发起人或负责人的归属用户可以继续原任务");
-                assert(!t.group || audit.groupId === t.group.groupId, "请在原群聊操作这个部分交付版本");
+                assert(sharedControl || !t.group || audit.groupId === t.group.groupId, "请在原群聊操作这个部分交付版本");
                 assert(a.text === t.partialOfferVersion, PARTIAL_OFFER_STALE);
                 await this.discardPartialOffer(t);
               }
@@ -8548,6 +8605,7 @@ export class Employee {
               });
               const copy: Task = {
                 id: copyId,
+                creatorId: taskCreator(t, s.ownerId), tag: taskTag(t),
                 text: nextText,
                 ...(reviewFollowUp && t.deviceOnly ? { deviceOnly: true } : {}),
                 status: "queued",
@@ -8669,6 +8727,9 @@ export class Employee {
     if (chatReply && echoChatReply) {
       try {
         const profile = await this.profile();
+        if (audit?.actorId && audit.actorId !== profile.ownerId) {
+          profile.chatSession = (await getShare(this.store, profile))?.members.find(m => m.userId === audit.actorId && m.access === "use")?.session;
+        }
         const { taskId, noticeId, question } = chatReply;
         // Queuing can immediately produce a newer delivery. Quote the answered question,
         // not a later card for the task. Old notices carry only the waiting text + task id.
@@ -8691,7 +8752,7 @@ export class Employee {
     text: string,
     now = Date.now(),
     byOwner = true,
-    opts?: { groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
+    opts?: { taskTag?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
   ) {
     const event = explicitScheduleEvent(text, now);
     if (!event) return;
@@ -8707,6 +8768,7 @@ export class Employee {
     }
     return this.intake(event, now, {
       rawIdentity,
+      taskTag: opts?.taskTag,
       groupId: opts?.groupId,
       group: opts?.group,
       actorId: opts?.actorId,
@@ -8900,6 +8962,10 @@ export class Employee {
     const requestedAt = this.parseScheduleTimestampInput(a, !repeat);
     const dueAt = this.resolveScheduleDueAt(repeat, requestedAt, now);
     const request = formatScheduleRequest(repeat, dueAt, text);
+    const profile = await this.profile();
+    const dialog = owner.actorId && owner.actorId !== profile.ownerId
+      ? (await getShare(this.store, profile))?.members.find(m => m.userId === owner.actorId)?.session : profile.chatSession;
+    const tag = dialog ? await currentTag(this.store, dialog) : undefined;
     return this.update((s) => {
       assert(s.tasks.filter((task) => !ended(task.status)).length < 100, "Active task capacity reached");
       const bound = this.bindExecution(s);
@@ -8908,6 +8974,7 @@ export class Employee {
       const workspace = this.resolveTaskWorkspace(s, { taskId, execution: bound.execution, boundCwd: bound.cwd });
       const task: Task = {
         id: taskId,
+        creatorId: owner.actorId || s.ownerId, tag,
         ...(title ? { title } : {}),
         text,
         status: "deferred",
@@ -9208,7 +9275,7 @@ export class Employee {
   async intake(
     event: WorkEvent,
     now = event.at || Date.now(),
-    meta?: { rawIdentity?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
+    meta?: { rawIdentity?: string; taskTag?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
   ) {
     assert(!this.deleting, "Employee is being deleted");
     return this.store.transaction(async () => {
@@ -9227,7 +9294,7 @@ export class Employee {
     s: EmployeeState,
     event: WorkEvent,
     now: number,
-    meta?: { rawIdentity?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
+    meta?: { rawIdentity?: string; taskTag?: string; groupId?: string; group?: TaskGroup; actorId?: string; actorName?: string; sessionId?: string },
   ) {
     if (s.sleeping) return { action: "ignore" as const, reason: "sleeping" };
     if (event.schedule?.repeat?.kind === "interval") {
@@ -9374,6 +9441,7 @@ export class Employee {
       });
       const child: Task = {
         id: childId,
+        creatorId: meta?.actorId || taskCreator(parent, s.ownerId), tag: meta?.taskTag ?? taskTag(parent),
         text: event.text || parent.text,
         status: plan.status,
         createdAt: now,
@@ -9420,6 +9488,7 @@ export class Employee {
     const workspace = this.resolveTaskWorkspace(s, { taskId, execution: bound.execution, boundCwd: bound.cwd });
     const task: Task = {
       id: taskId,
+      creatorId: meta?.actorId || s.ownerId, tag: meta?.taskTag,
       text: event.text,
       status: plan.status,
       createdAt: now,
@@ -9594,6 +9663,7 @@ export class Employee {
       : "";
     const child: Task = {
       id: childId,
+      creatorId: taskCreator(template, s.ownerId), tag: taskTag(template),
       ...(template.title ? { title: template.title } : {}),
       text: template.text,
       status: initialStatus,
@@ -10539,10 +10609,11 @@ export class Employee {
           current.cycleBoundaryAt = now;
           current.cycleBoundarySeq = rowsBefore.at(-1)?.seq || 0;
         }
-        const source = prof.chatSession && current.chatSource?.session === prof.chatSession ? await modelHistoryMessage(this.store, prof.chatSession, current.chatSource.seq) : undefined;
-        const quoted = source?.quote && await modelHistoryMessage(this.store, prof.chatSession!, source.quote.seq);
-        const quoteScope = quoted && { session: prof.chatSession!, seq: source!.quote!.seq,
-          generation: (await retiredContext(this.store, prof.chatSession!))?.generation || "" };
+        const dialog = await taskDialogSource(this.store, prof, current);
+        const source = dialog ? await modelHistoryMessage(this.store, dialog.session, current.chatSource.seq) : undefined;
+        const quoted = dialog && source?.quote && await modelHistoryMessage(this.store, dialog.session, source.quote.seq);
+        const quoteScope = quoted && { session: dialog!.session, seq: source!.quote!.seq,
+          generation: (await retiredContext(this.store, dialog!.session))?.generation || "" };
         const taskInput = { projections: undefined as NonNullable<Message["taskInput"]>["projections"], frameReferenceV1: undefined as true | undefined, artifactVersions: previous.artifactVersions, answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
         // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
         const deltaSupplement = previous.answer !== undefined && taskInput.answer.startsWith(previous.answer) ? taskInput.answer.slice(previous.answer.length).trim() : taskInput.answer;
@@ -11283,6 +11354,13 @@ export class Employee {
           {repo:proof.repo,sha:proof.sha,code},proof.configId);
         return; // No raw result, prompt or workspace path goes to the group or the private Bot chat.
       }
+      if (task?.status === "failed" && !adviserFailure && !task.silent && await getShare(this.store, postProfile)) {
+        posted = await this.toChat(postProfile.chatSession, task.group, {
+          role: "assistant", text: task.summary || task.result || task.error || "任务失败，请查看任务详情。",
+          conclusion: "failed", taskNoticeId: partialDigest([this.employeeId, task.id, task.revision, "failed", task.finishedAt]),
+          tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
+        }, false);
+      }
       if (task?.status === "review_paused" && !task.reviewHold?.versionId && !task.silent && (postProfile.chatSession || task.group)) {
         await this.toChat(postProfile.chatSession, task.group, {
           role: "assistant", text: "**核查暂停**\n\n" + task.waiting, progress: true,
@@ -11362,6 +11440,8 @@ export class Employee {
   }
   /** Task prompt block for a task started in a group chat: its bulletin and who asked. */
   private async groupTaskNote(group: TaskGroup) {
+    if (await this.store.object(BOT_ARCHIVE, group.groupId))
+      return "\n[历史任务] 原群已归档。进度仅通知创建人，结论和协助请求通知当前共享成员。";
     const context = await this.runtime.groups?.taskContext(group.groupId, this.employeeId, group.dispatch?.requestSeq);
     if (!context) return `\n[群聊来源] 本任务来自群聊「${group.name}」，该群聊已不存在；进展和结果改发到你自己的沟通会话。`;
     return `\n[群聊来源] 本任务由群聊「${group.name}」中的${group.requester.kind === "user" ? "用户" : "热心市民"}「${group.requester.name}」发起；阶段产物、提问和最终结果会自动发到该群聊，不必另行通知。` +

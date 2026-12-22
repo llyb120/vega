@@ -62,6 +62,7 @@ jobs:
           tests/reviewed-partial-delivery.test.ts
           tests/coding-interim-preview.test.ts
           tests/chat-delivery-events.test.ts
+          tests/bot-sharing.test.ts
           tests/employee-deliverable.test.ts
           tests/schedule-template-runs.test.ts
           tests/employee-follow-up.test.ts

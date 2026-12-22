@@ -1,0 +1,246 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp, toNodeListener } from "h3";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import { HeadlessBrowser } from "../server/core/headless";
+import { Catalog } from "../server/core/catalog";
+import { initialize, createShutdownLifecycle } from "../server/core/application";
+import authMiddleware from "../server/middleware/auth";
+import apiHandler from "../server/routes/api/[...path]";
+import { sleep } from "../server/core/util";
+import { migrateBotGroups, getShare } from "../server/core/bot-sharing";
+import { eventAllowed } from "../server/core/http-auth";
+import { tagGroups } from "../web/src/task-tags.js";
+
+test("tag sections partition mixed chains and retain the original untagged layout", () => {
+  const first = { id: "1", chainId: "x", tag: "十一月" };
+  const next = { id: "2", chainId: "x", tag: "十二月" };
+  const plain = { id: "3" };
+  const build = (items: any[], source: any[]) => [{ items, source }];
+  assert.deepEqual(tagGroups([plain], [plain], build), [{ items: [plain], source: [plain] }]);
+  const groups = tagGroups([next, first, plain], [first, next, plain], build);
+  assert.deepEqual(groups.map((g: any) => g.tag), ["十二月", "十一月", ""]);
+  assert.deepEqual(groups[0].source, [next]);
+});
+
+test("shared BOT permissions, migration, private chat, task routing and tags over HTTP", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-room-http-"));
+  const app = createApp().use(authMiddleware).use("/api", apiHandler);
+  const server = createServer(toNodeListener(app));
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const setupToken = "fictional-fixture-token";
+  const env = {
+    DB_TYPE: "sqlite", VEGA_DB: join(dir, "test.db"), VEGA_TOKEN: setupToken, VEGA_WORKSPACE_ROOT: dir,
+    VEGA_PUBLIC_URL: origin, VEGA_CLOUD_ISOLATION: "0",
+  };
+  const previous = new Map(Object.keys(env).map(k => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  let shutdown: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await shutdown?.();
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    await rm(dir, { recursive: true, force: true });
+  });
+  t.mock.method(Catalog.prototype, "modelMetadata", async () => ({ data: {}, at: Date.now() }));
+  t.mock.method(ChromeBridge.prototype, "start", async () => {});
+  t.mock.method(HeadlessBrowser.prototype, "start", async () => {});
+  const instance = await initialize("", "");
+  const { engine, store } = instance;
+  engine.employee.closed = true;
+  shutdown = createShutdownLifecycle(instance, { disabled: true }).closeAll;
+  await store.put("config", { scenes: { lightweight: ["fixture/model"] }, provider: { fixture: {
+    api: "openai-completions", baseURL: origin, models: { model: { limit: { context: 128000, output: 8192 } } },
+  } } });
+  let headers: Record<string, string> = { Origin: origin, "Content-Type": "application/json" };
+  const post = async (path: string, body: object, expected = 200) => {
+    const result = await fetch(origin + "/api" + path, { method: "POST", headers, body: JSON.stringify(body) });
+    const json = await result.json() as any;
+    assert.equal(result.status, expected, JSON.stringify(json));
+    if (path === "/auth/setup" || path === "/auth/login") headers = { ...headers, Cookie: result.headers.get("set-cookie")!.split(";")[0], "X-CSRF-Token": json.csrfToken };
+    return json;
+  };
+  const { user } = await post("/auth/setup", { setupToken, username: "demo", password: "fixture-password-0123" });
+  const bot = await post("/employees", { name: "山茶", cwd: dir });
+  const password = "fixture-password-0123";
+  const [alice, bob, observer] = await Promise.all(["alice", "bob", "observer"].map(username =>
+    instance.auth.add({ username, role: username === "observer" ? "viewer" : "operator", password })));
+  const owner = headers;
+  const login = async (username: string) => {
+    headers = { Origin: origin, "Content-Type": "application/json" };
+    await post("/auth/login", { username, password });
+    return headers;
+  };
+  const get = async (path: string, expected = 200) => {
+    const response = await fetch(origin + "/api" + path, { headers });
+    const json = await response.json() as any;
+    assert.equal(response.status, expected, path + " " + JSON.stringify(json).slice(0, 300));
+    return json;
+  };
+  const employee = await engine.employee.for(bot.id), base = "/employees/" + bot.id;
+  const myChat = (await get(base + "/chat")).session.id;
+  await store.append(myChat, { role: "user", actorId: user.id, text: "原主人私聊" });
+  const old = await post("/groups", { name: "旧项目", employees: [bot.id], users: [alice.id, bob.id, observer.id] });
+  const other = await post("/groups", { name: "另一个群", employees: [bot.id], users: [alice.id] });
+  const archive = (await engine.groups.get(old.id))!.session;
+  const attachment = "/api/files/groups/" + old.id + "/attachments/abc/notes.txt";
+  const first = await store.append(archive, { role: "user", actorId: alice.id, text: "@山茶 核对公告", files: [{ name: "notes.txt", url: attachment, size: 8, mime: "text/plain" }],
+    author: { kind: "user", id: alice.id, name: "alice" } });
+  await store.append(archive, { role: "user", actorId: bob.id, text: "归属不明确",
+    author: { kind: "user", id: bob.id, name: "bob" } });
+  await store.append(archive, { role: "assistant", text: "已核对", author: { kind: "employee", id: bot.id, name: "山茶" }, replyToSeq: first.seq });
+  const oldId = (await employee.execute("", { action: "add", kind: "todo", text: "旧任务" })).value.id;
+  await employee.updateTask(oldId, task => {
+    delete task.creatorId;
+    task.group = { groupId: old.id, name: old.name, hop: 0, sourceSeqs: [first.seq!], byOwner: false,
+      requester: { kind: "user", id: alice.id, name: "alice" } };
+  });
+  const before = await store.messages(archive), oldRow = await store.employeeTask(oldId);
+  await migrateBotGroups(store);
+  await migrateBotGroups(store);
+  assert.deepEqual(await get("/groups"), []);
+  await get("/groups/" + old.id, 404);
+  const share = (await getShare(store, await employee.profile()))!;
+  assert.deepEqual(share.sources.sort(), [old.id, other.id].sort());
+  assert.equal(share.members.length, 3);
+  assert.equal(share.members.find(m => m.userId === observer.id)?.access, "read");
+  const grant = (userId: string, access: string, settings = false, status = 200) =>
+    post(base + "/sharing", { userId, access, settings }, status);
+  await grant(observer.id, "use", true, 403);
+  const aliceHeaders = await login("alice");
+  const mine = (await get("/employees")).find((e: any) => e.id === bot.id);
+  assert.equal(mine.mine, false);
+  assert.equal(mine.chatSession, "");
+  const al = await get(base + "/chat");
+  assert.deepEqual(al.messages, []);
+  assert.notEqual(al.session.id, myChat);
+  assert.equal(await eventAllowed(alice, { session: myChat }), false);
+  assert.equal(await eventAllowed(user, { session: al.session.id }), false);
+  assert.equal(await eventAllowed(alice, { session: al.session.id }), true);
+  assert.deepEqual((await get(base + "/legacy?userId=" + bob.id)).messages.map((m: any) => m.text), ["@山茶 核对公告", "已核对"]);
+  const fileParts = attachment.split("/").slice(3);
+  assert.ok(await instance.auth.canFile(alice, fileParts));
+  assert.ok(await instance.auth.canFile(user, fileParts));
+  assert.ok(!await instance.auth.canFile(bob, fileParts));
+  assert.ok(!await instance.auth.canFile(observer, fileParts));
+  const firstView = await get(base);
+  assert.equal(firstView.tasks[0].tag, "旧项目");
+  assert.equal(firstView.tasks[0].creatorId, alice.id);
+  assert.equal(firstView.tasks[0].group, undefined);
+  assert.equal(firstView.tasks[0].owner, undefined);
+  assert.equal(firstView.chatSession, al.session.id);
+  await get(base + "/experience", 403);
+  await get(base + "/sharing", 403);
+  await get("/sessions/" + myChat, 404);
+  await get("/sessions/" + al.session.id, 404);
+  await post(base + "/control", { action: "settings", instruction: "禁止" }, 403);
+  await post(base + "/delete", {}, 403);
+  let calls = 0;
+  engine.providers.chat = async () => !calls++ ? { role: "assistant", calls: [
+    { id: "create", name: "employee_task_create", arguments: { instructions: "核对日历" } },
+  ] } : { role: "assistant", text: "收到日历" };
+  const command = { text: "/tag 12迭代", clientMessageId: "client-tag-id-123456" };
+  assert.equal((await post(base + "/messages", command)).tag, "12迭代");
+  await post(base + "/messages", command);
+  assert.equal((await store.messages(al.session.id)).length, 1);
+  await post(base + "/messages", { ...command, text: "/tag 另一迭代" }, 409);
+  assert.equal((await post(base + "/messages", { text: "/tag" })).tag, "12迭代");
+  assert.equal(calls, 0);
+  await post(base + "/messages", { text: "请核对日历", actorId: user.id, taskTag: "伪造", creatorId: bob.id, clientMessageId: "client-direct-id-1234" });
+  for (let i = 0; i < 300 && (calls < 2 || engine.active.size); i++) await sleep(10);
+  const task = (await employee.state()).tasks.find(t => t.id !== oldId);
+  assert.ok(task, JSON.stringify((await store.messages(al.session.id)).slice(-4)));
+  assert.equal(task.creatorId, alice.id);
+  assert.equal(task.tag, "12迭代");
+  assert.equal((await post(base + "/messages", { text: "/tag clear" })).tag, "");
+  const bobHeaders = await login("bob");
+  const bo = await get(base + "/chat");
+  assert.equal(bo.taskTag, "");
+  assert.deepEqual(bo.messages, []);
+  assert.deepEqual((await get(base + "/legacy")).messages, []);
+  assert.equal(await eventAllowed(bob, { session: al.session.id }), false);
+  await get(base + "/chat?topicTaskId=" + task.id).then(r => assert.deepEqual(r.messages, []));
+  headers = owner;
+  const read = await store.object("read", alice.id + "/" + al.session.id);
+  const log = await get(base + "/experience?userId=" + alice.id + "&q=日历");
+  assert.ok(log.messages.some((m: any) => m.text === "请核对日历"));
+  assert.equal(JSON.stringify(log).includes(al.session.id), false);
+  assert.deepEqual(await store.object("read", alice.id + "/" + al.session.id), read);
+  await get("/debug/sessions/" + al.session.id, 404);
+  await grant(bob.id, "use", true);
+  headers = bobHeaders;
+  await post(base + "/control", { action: "settings", instruction: "授权设置" });
+  assert.equal((await employee.profile()).instruction, "授权设置");
+  await post(base + "/control", { action: "settings", useNewScheduler: true }, 403);
+  await grant(alice.id, "revoked", false, 403);
+  await post(base + "/tags", { ids: [task.id], tag: "校对" });
+  assert.equal((await employee.findTask(task.id))!.tag, "校对");
+  headers = owner;
+  await employee.toChat(myChat, oldRow!.task.group, {
+    role: "assistant", delivery: true, text: "历史任务需要确认", taskNoticeId: "old-request",
+    tasks: [{ id: oldId, title: "旧任务", status: "approval" }],
+  }, true);
+  for (const session of [al.session.id, bo.session.id, myChat]) assert.equal((await store.lastMessage(session))!.text, "历史任务需要确认");
+  await grant(bob.id, "read", true);
+  assert.equal(await eventAllowed(bob, { session: bo.session.id }), false);
+  const topics = [{ id: task.id, status: "running", title: task.text }];
+  const emitProgress = () => employee.toChat(myChat, undefined, { role: "assistant", text: "仅创建人", progress: true, taskNoticeId: "progress", tasks: topics }, false);
+  await Promise.all([emitProgress(), emitProgress()]);
+  const count = async (session: string, text: string) => (await store.messages(session)).filter(m => m.text === text).length;
+  assert.equal(await count(al.session.id, "仅创建人"), 1);
+  assert.equal(await count(myChat, "仅创建人"), 0);
+  assert.equal(await count(bo.session.id, "仅创建人"), 0);
+  const ask = () => employee.toChat(myChat, undefined, { role: "assistant", text: "需要协助", delivery: true, taskNoticeId: "assist",
+    tasks: [{ ...topics[0], status: "waiting" }], quote: { seq: 1, text: "私聊内容", role: "user" } }, false);
+  await ask(); await ask();
+  assert.equal(await count(al.session.id, "需要协助"), 1);
+  assert.equal(await count(myChat, "需要协助"), 1);
+  assert.equal((await store.lastMessage(myChat))?.quote, undefined);
+  assert.equal(await count(bo.session.id, "需要协助"), 0);
+  headers = bobHeaders;
+  const ro = await get(base);
+  assert.ok(ro.readOnly && !ro.canEditSettings && !ro.chatSession && !ro.memories);
+  assert.equal(ro.alerts.length, 1);
+  assert.equal(ro.alerts[0].text, "需要协助");
+  await get(base + "/tasks/" + task.id);
+  await get(base + "/chat", 403);
+  await get(base + "/legacy", 403);
+  for (const [suffix, body] of [["/messages", command], ["/chat/read", {}], ["/cancel", {}], ["/control", { action: "stop", id: task.id }],
+    ["/tags", { ids: [task.id], tag: "越权" }], ["/schedules", {}], ["", { action: "add", kind: "todo", text: "越权" }]] as const)
+    await post(base + suffix, body, 403);
+  await post(base + "/alerts", { id: ro.alerts[0].id, at: ro.alerts[0].at });
+  assert.equal((await get(base)).alerts[0].read, true);
+  headers = owner;
+  await grant(bob.id, "revoked");
+  await migrateBotGroups(store);
+  headers = bobHeaders;
+  await get(base, 404);
+  assert.ok(!(await get("/employees")).some((e: any) => e.id === bot.id));
+  headers = aliceHeaders;
+  employee.runtime.run = async () => {
+    for (let i = 0; i < 2; i++) await employee.execute(task.id, { action: "progress", tellUser: true, text: "进度只给创建人" });
+    await employee.execute(task.id, { action: "complete", summary: "最终答复", text: "已核对日历。" });
+  };
+  await employee.update(s => { employee.task(s, task.id).status = "running"; });
+  employee.busy.set(task.id, { computer: false, session: "" });
+  await employee.run(employee.task(await employee.state(), task.id));
+  assert.equal(await count(al.session.id, "进度只给创建人"), 1);
+  assert.equal(await count(myChat, "进度只给创建人"), 0);
+  assert.equal(await count(bo.session.id, "进度只给创建人"), 0);
+  for (const id of [myChat, al.session.id]) {
+    const answer = (await store.messages(id)).filter(m => m.delivery && m.text?.includes("最终答复"));
+    assert.equal(answer.length, 1, id);
+  }
+  await login("observer");
+  assert.equal((await get(base)).alerts.filter((a: any) => a.text.includes("最终答复")).length, 1);
+  await get(base + "/chat", 403);
+  assert.deepEqual(await store.messages(archive), before);
+  assert.deepEqual(await store.employeeTask(oldId), oldRow);
+  assert.equal(await store.clientMessage(myChat, alice.id, command.clientMessageId), undefined);
+});

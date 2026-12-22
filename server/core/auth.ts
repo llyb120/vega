@@ -4,6 +4,7 @@ import {
   timingSafeEqual,
   createHash,
 } from "node:crypto";
+import { activeBotMember, canReadArchiveMedia, BOT_ARCHIVE, BOT_SHARE } from "./bot-sharing";
 import { EventEmitter } from "node:events";
 import type { Store, Session } from "./store";
 export type Role = "admin" | "operator" | "viewer";
@@ -468,6 +469,9 @@ export class Auth {
     await this.revoke(id);
   }
   async canRead(user: User, session: Session) {
+    if (session.botUserId) return session.botUserId === user.id && user.role !== "viewer" && !!session.employeeId &&
+      await activeBotMember(this.store, session.employeeId, user.id, session.id);
+    if (session.groupId && !session.taskId && await this.store.object(BOT_ARCHIVE, session.groupId)) return false;
     // A group chat's own session: everyone in the group (groups.ts).
     if (session.groupId && !session.employeeId)
       return !!(await this.store.object<{ users: string[] }>("group", session.groupId))?.users.includes(user.id);
@@ -482,7 +486,7 @@ export class Auth {
   }
   canWrite(user: User, session: Session) {
     return (
-      user.role !== "viewer" &&
+      !session.botUserId && user.role !== "viewer" &&
       (user.role === "admin" || session.ownerId === user.id)
     );
   }
@@ -508,12 +512,21 @@ export class Auth {
     if (kind === "employees") {
       if (await this.canRead(user, { employeeId: owner } as Session)) return true;
       const linked = bucket && await this.store.employeeTask(bucket);
-      if (!linked || linked.employee !== owner || !linked.task.group?.groupId) return false;
+      if (!linked) {
+        if (!bucket || !await this.store.hasSession(bucket)) return false;
+        const session = await this.store.session(bucket);
+        return session.employeeId === owner && !!session.botUserId && await this.canRead(user, session);
+      }
+      if (linked.employee !== owner) return false;
+      if (await activeBotMember(this.store, owner, user.id)) return true;
+      if (!linked.task.group?.groupId || await this.store.object(BOT_ARCHIVE, linked.task.group.groupId)) return false;
       const group = await this.store.object<{ users: string[]; employees: { id: string }[] }>("group", linked.task.group.groupId);
       return !!group?.users.includes(user.id) && group.employees.some((employee) => employee.id === owner);
     }
     if (kind === "groups") {
       if (!owner) return false;
+      if (await this.store.object(BOT_ARCHIVE, owner))
+        return canReadArchiveMedia(this.store, owner, "/api/files/" + parts.map(encodeURIComponent).join("/"), user);
       const group = await this.store.object<{ users: string[] }>("group", owner);
       return !!group?.users.includes(user.id);
     }
@@ -527,15 +540,27 @@ export class Auth {
     const rows = await this.store.all("SELECT session FROM blob_access WHERE blob_id=?", id) as any[];
     for (const row of rows) {
       try {
-        if (await this.canRead(user, await this.store.session(row.session))) return true;
+        const session = await this.store.session(row.session);
+        if (await this.canRead(user, session)) return true;
+        if (session.groupId && await canReadArchiveMedia(this.store, session.groupId, "/api/blobs/" + id, user)) return true;
+        if (session.employeeId && session.botUserId && session.ownerId === user.id) return true;
+        if (session.employeeId && session.taskId && await activeBotMember(this.store, session.employeeId, user.id)) return true;
       } catch {}
     }
     return false;
+  }
+  async canDebugDialog(user: User, session: Session) {
+    if (session.groupId && !session.taskId && await this.store.object(BOT_ARCHIVE, session.groupId)) return false;
+    if (session.botUserId || (session.employeeId && !session.taskId && await this.store.object(BOT_SHARE, session.employeeId)))
+      return !session.botUserId && await this.canRead(user, session);
+    return true;
   }
   /** Read-only admin debug media access: covers employee/task/group archives while keeping other users' private sessions/views out of scope. */
   async canDebugFile(user: User, parts: string[]) {
     if (user.role !== "admin") return false;
     const [kind, owner] = parts;
+    if (kind === "employees" && owner && await this.store.object(BOT_SHARE, owner)) return this.canFile(user, parts);
+    if (kind === "groups" && owner && await this.store.object(BOT_ARCHIVE, owner)) return false;
     if ((kind === "employees" || kind === "groups") && owner) return true;
     return await this.canFile(user, parts);
   }
@@ -546,7 +571,7 @@ export class Auth {
     for (const row of rows) {
       try {
         const session = await this.store.session(row.session);
-        if (session.employeeId || session.taskId || session.groupId) return true;
+        if ((session.employeeId || session.taskId || session.groupId) && await this.canDebugDialog(user, session)) return true;
       } catch {}
     }
     return false;

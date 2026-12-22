@@ -1,4 +1,5 @@
 <script setup vapor>
+import BotExperience from "./BotExperience.vue";
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { liveRead, retryRead } from "./live-read.js";
 import ChatMessage from "./ChatMessage.vue";
@@ -30,6 +31,7 @@ import { formatSleepScheduleRange } from "../../shared/sleep-schedule";
 import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
 
 const props = defineProps({
+  shared: Boolean, tag: String, hasHistory: Boolean,
   continuous: Boolean,
   api: Function,
   userId: String,
@@ -52,6 +54,8 @@ const props = defineProps({
   active: { type: Boolean, default: true },
   onWake: [Function, Array],
 });
+const showHistory = ref(false), activeTag = ref(props.tag || "");
+watch(() => props.tag, value => { activeTag.value = value || ""; });
 const emit = defineEmits(["received", "task", "exit-topic", "open-settings", "wake", "credential-submitted"]);
 
 const messages = shallowRef([]);
@@ -157,7 +161,7 @@ const outboxCtrl = useOutbox({
   markUnconfirmedOnIdle: true,
   send: async (message) => {
     const employeeId = message._employeeId || props.employeeId;
-    await props.api(`/employees/${employeeId}/messages`, "POST", {
+    const result = await props.api(`/employees/${employeeId}/messages`, "POST", {
       text: message.text,
       images: message.images,
       files: message.files,
@@ -166,6 +170,8 @@ const outboxCtrl = useOutbox({
       ...(message.taskRefs?.length ? { taskRefs: message.taskRefs.map(({ id, intent }) => ({ id, ...(intent ? { intent } : {}) })) } : {}),
       ...(message.topicTaskId ? { topicTaskId: message.topicTaskId } : {}),
     });
+    if (result && typeof result.tag === "string") activeTag.value = result.tag;
+    return result;
   },
   onSent: async (_message, _result, ctx) => {
     if (ctx.isCurrent() && !disposed) {
@@ -174,11 +180,6 @@ const outboxCtrl = useOutbox({
         pinVirtualTail();
         await stick.scrollToBottom();
       }
-    }
-  },
-  onError: (err, _message, ctx) => {
-    if (!disposed && ctx.isCurrent() && err && !err.aborted) {
-      error.value = err.message || String(err);
     }
   },
 });
@@ -1408,6 +1409,12 @@ function getEmployeeScroll(key) {
     @dragleave="!readonly && dragleave($event)"
     @drop="!readonly && drop($event)"
   >
+    <div class="bot-context" v-if="shared || activeTag || hasHistory">
+      <span v-if="shared">仅你和原主人可查看此私聊 · 任务和记忆共享</span>
+      <strong v-if="activeTag" title="发送 /tag clear 清除"># {{ activeTag }}</strong>
+      <button v-if="hasHistory" type="button" class="sm link" @click="showHistory = !showHistory">{{ showHistory ? '收起历史' : '历史对话' }}</button>
+    </div>
+    <div v-if="showHistory" class="bot-history"><BotExperience legacy :employee-id="employeeId" :api="api" :name="name" /></div>
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
     <p v-if="sleeping" class="sleep-strip" role="status">
@@ -1551,7 +1558,7 @@ function getEmployeeScroll(key) {
         <button class="primary send" :disabled="uploading || switchingTopic || (!draft.trim() && !files.length)" :aria-label="uploading ? '正在上传附件' : '发送'" :title="uploading ? '正在上传附件，请稍候…' : '发送'"><span v-if="uploading" class="spinner send-spinner" aria-hidden="true"></span><Icon v-else name="send" :size="18" /></button>
       </div>
       <p v-if="continuousComposer" class="composer-hint">直接发送即可继续对话 · # 引用历史交付 · /new 独立执行</p>
-      <p v-else class="composer-hint">{{ inTopic ? '发送到当前任务话题，同步显示在全部对话 · # 引用任务 · /new 用新任务执行 · Enter 发送 · Shift + Enter 换行' : '# 引用任务 · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行' }}</p>
+      <p v-else class="composer-hint">{{ inTopic ? '发送到当前任务话题，同步显示在全部对话 · # 引用任务 · /new 用新任务执行 · Enter 发送 · Shift + Enter 换行' : '# 引用任务 · /tag 设置标签 · /new 用新任务执行（保留当前对话上下文） · 支持拖拽/粘贴附件 · Enter 发送 · Shift + Enter 换行' }}</p>
     </form>
   </section>
 </template>
@@ -1651,4 +1658,11 @@ function getEmployeeScroll(key) {
 }
 @media (pointer: coarse) { .composer-hint { display: none; } }
 @media (max-height: 560px) { .chat-welcome p { display: none; } }
+</style>
+
+<style scoped>
+.bot-context { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 14px; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--border); }
+.bot-context strong { color: var(--accent); overflow-wrap: anywhere; }
+.bot-context button { margin-left: auto; }
+.bot-history { max-height: 46vh; overflow-y: auto; border-bottom: 1px solid var(--border); }
 </style>

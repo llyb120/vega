@@ -1,5 +1,6 @@
 import { timingSafeEqual, randomBytes } from "node:crypto";
 import { Auth } from "./auth";
+import { migrateBotGroups } from "./bot-sharing";
 import { defaultDbPath, Store } from "./store";
 import { Subscriptions } from "./subscriptions";
 import { Catalog } from "./catalog";
@@ -176,8 +177,9 @@ export function app() {
 }
 export async function initialize(pageScript: string, livePageScript: string) {
   if (application) return application;
-  const store = await Store.open(),
-    subscriptions = new Subscriptions(store),
+  const store = await Store.open();
+  await migrateBotGroups(store);
+  const subscriptions = new Subscriptions(store),
     catalog = new Catalog(store, subscriptions),
     bridge = new ChromeBridge(false, pageScript),
     chrome = new Chrome(store, bridge, pageScript, "experience", livePageScript),

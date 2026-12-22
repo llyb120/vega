@@ -1,3 +1,4 @@
+import { BOT_ARCHIVE } from "./bot-sharing";
 import { GROUP_CHOICE_WINDOW, openGroupChoices } from "../../shared/group-choice";
 import { choiceKey, groupChoice, type GroupChoice } from "./group-choice";
 import { readDeliveryVersion } from "./delivery-versions";
@@ -109,8 +110,15 @@ export class Groups {
   private get store() { return this.engine.store; }
 
   // ---- records -------------------------------------------------------------------------------------------------
-  async get(groupId: string) { return await this.store.object<Group>(KIND, groupId); }
-  async all() { return await this.store.objects<Group>(KIND); }
+  async get(groupId: string) {
+    if (await this.store.object(BOT_ARCHIVE, groupId)) return undefined;
+    return await this.store.object<Group>(KIND, groupId);
+  }
+  async all() {
+    const groups = await this.store.objects<Group>(KIND);
+    const archived = await this.store.objectsByIds(BOT_ARCHIVE, groups.map(g => g.id));
+    return groups.filter(g => !archived.has(g.id));
+  }
   /** A group the viewer belongs to (404-like error otherwise). */
   async mine(viewer: Viewer, groupId: string) {
     const group = await this.get(groupId);
@@ -237,7 +245,8 @@ export class Groups {
     };
   }
   async list(viewer: Viewer) {
-    const mine = (await this.all()).filter((g) => g.users.includes(viewer.id));
+    const all = await this.all();
+    const mine = all.filter((g) => g.users.includes(viewer.id));
     if (!mine.length) return [];
     const allUserIds = new Set<string>();
     const allEmployeeIds = new Set<string>();
@@ -968,6 +977,7 @@ export class Groups {
    * asked for the work (as if it were @mentioned). False when the group or the membership is gone.
    */
   async post(task: TaskGroup, employeeId: string, message: Message, wake: boolean) {
+    if (await this.store.object(BOT_ARCHIVE, task.groupId)) return true;
     const group = await this.get(task.groupId);
     if (!group || !group.employees.some((e) => e.id === employeeId)) return false;
     const saved = await this.store.publishTaskNotice(group.session, message, async () => {
@@ -991,6 +1001,7 @@ export class Groups {
     build: (existing?: Message) => Message | null | undefined,
     wake: boolean,
   ) {
+    if (await this.store.object(BOT_ARCHIVE, task.groupId)) return true;
     const group = await this.get(task.groupId);
     if (!group || !group.employees.some((e) => e.id === employeeId)) return false;
     const result = await this.store.upsertTaskNotice(group.session, noticeId, async (existing) => {
@@ -1877,6 +1888,7 @@ export class Groups {
 
   /** Mentions wake members. Only the host can issue a work turn. */
   async dispatch(groupId: string, message: Message, extra: string[] = []) {
+    if (await this.store.object(BOT_ARCHIVE, groupId)) return;
     const group = await this.get(groupId);
     if (!group) return;
     const people = await this.people(group);

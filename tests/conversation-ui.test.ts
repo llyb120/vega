@@ -8,6 +8,7 @@ import { createChatHistory, mergeMessages } from "../web/src/chat-history.js";
 import { turnStats, formatTokens, formatDuration, employeeChatMessages, continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor, cleanTaskTitle, taskDisplayTitle } from "../web/src/conversation.js";
 import { attachmentPayload, clearAttachments, isImage, useAttachmentInput } from "../web/src/attachments.js";
 import { createOutboxStore, useOutbox } from "../web/src/use-outbox.js";
+import { foldDeliveryVersionMessages } from "../shared/delivery-version-history";
 import { useStickBottom } from "../web/src/use-stick-bottom.js";
 
 test("TurnProcess tooltip displays net input and each cache bucket exactly once", () => {
@@ -37,7 +38,7 @@ function mount(api: any = async () => ({ messages: [], running: false }), crypto
     transcript: ref(null), listEl: ref(null), input: ref(null), busy: ref(false), uploading: ref(false), artifactSession: ref(""),
     props: { employeeId: "fixture", api, composer: reactive({ text: "", attachments: [], quote: undefined, taskRefs: [] }) },
     employeeChatMessages, continuesPrevious, chatCardVisibility, attachmentPayload, clearAttachments, isImage, mergeMessages,
-    useOutbox, sharedOutboxStore: outboxStore, useStickBottom, seenSeq: () => 0, markSeen: () => {},
+    foldDeliveryVersionMessages, activeTag: ref(""), useOutbox, sharedOutboxStore: outboxStore, useStickBottom, seenSeq: () => 0, markSeen: () => {},
   };
   const methods = vm.runInNewContext([
     between("const draft = computed", "const visible ="),
@@ -542,13 +543,14 @@ test("chat avatars never animate; sidebar and header avatars animate only while 
   const bubble = readFileSync("web/src/ChatMessage.vue", "utf8");
   assert(!/animate/.test(bubble) && !/<EmployeeAvatar[^>]*animate/.test(chat), "reply and typing avatars in the chat stay still");
   assert(!/<EmployeeAvatar[^>]*animate/.test(readFileSync("web/src/GroupChat.vue", "utf8")), "the group's 正在回复 avatars stay still too");
-  assert(readFileSync("web/src/AppSidebar.vue", "utf8").includes(':animate="!!entry.runningTasks"'));
+  assert(readFileSync("web/src/AppSidebar.vue", "utf8").includes(':animate="!entry.sleeping && !!entry.runningTasks"'));
   assert(readFileSync("web/src/EmployeeHeader.vue", "utf8").includes(':animate="working"'));
   const app = readFileSync("web/src/App.vue", "utf8");
-  assert(app.includes(`:working="activeTasks.some((task) => task.status === 'running')"`), "queued or waiting tasks do not count as running");
+  assert(app.includes(`:working="employeeWorkspaceActive && !employee.sleeping && activeTasks.some((task) => task.status === 'running')"`), "queued or waiting tasks do not count as running");
   assert(app.includes("runningTasks: event.data.runningTasks"), "the sidebar row follows live task changes");
   const route = readFileSync("server/routes/api/[...path].ts", "utf8");
-  assert(route.includes('runningTasks: s.tasks.filter((t) => t.status === "running").length'));
+  assert(route.includes('store.employeeTaskCountsByEmployees(employeeIds)'));
+  assert.match(readFileSync('server/core/store.ts', 'utf8'), /status === "running".*counts\.runningTasks/);
   const avatar = readFileSync("web/src/PixelAvatar.vue", "utf8");
   assert(avatar.includes("IntersectionObserver"), "off-screen avatars pause");
 });

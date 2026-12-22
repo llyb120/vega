@@ -18,7 +18,7 @@ defineProps({
 });
 const emit = defineEmits(["tab", "copy", "delete", "toggle-work", "menu"]);
 const menu = ref(null);
-const icons = { chat: "chat", tasks: "tasks", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings" };
+const icons = { chat: "chat", tasks: "tasks", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings", experience: "clock", sharing: "users" };
 function close(target) { if (target?.value) target.value.open = false; }
 function onDocPointerDown(event) {
   if (menu.value?.open && !menu.value.contains(event.target)) {

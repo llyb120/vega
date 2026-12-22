@@ -662,7 +662,7 @@ test("unread: one read marker per user and conversation; others' visible message
   } finally { await close(); }
 });
 
-test("group avatars open in-group @-chat for every group employee (not private DM); unread badges in the sidebar", async () => {
+test("group avatars open in-group @-chat for every group employee (not private DM); archived groups have no sidebar entry", async () => {
   const { readFile } = await import("node:fs/promises");
   const bubble = await readFile("web/src/ChatMessage.vue", "utf8"), chat = await readFile("web/src/GroupChat.vue", "utf8"), sidebar = await readFile("web/src/AppSidebar.vue", "utf8"), app = await readFile("web/src/App.vue", "utf8");
   assert.match(bubble, /<span v-else-if="!mine" class="chat-avatar-wrap">\s*<button v-if="openAuthor" type="button" class="chat-avatar author-link"[^>]*@click="emit\('author', sender\.id\)"/);
@@ -678,17 +678,14 @@ test("group avatars open in-group @-chat for every group employee (not private D
   const openEmployeeEmits = chat.match(/emit\(["']open-employee["']/g) || [];
   assert.equal(openEmployeeEmits.length, 1, "GroupChat must route group member chat to in-group @-chat and only emit open-employee for explicit 1v1 private-chat shortcuts");
   assert.match(sidebar, /const unreadLabel = \(n\) => n > 99 \? "99\+" : String\(n\);/);
-  assert.equal((sidebar.match(/class="unread"/g) || []).length, 2, "both employee and group rows show the count");
+  assert.equal((sidebar.match(/class="unread"/g) || []).length, 1, "only visible BOT rows have unread counts");
   assert.match(
     sidebar,
     /<span v-else-if="waitingOf\(entry\)" class="count nav-label">\{\{ waitingOf\(entry\) \}\}<\/span>\s*<span v-if="entry\.unread" class="unread"[^>]*>\{\{ unreadLabel\(entry\.unread\) \}\}<\/span>\s*<\/button>/,
     "employee unread badge must always sit at the far right after task count badges",
   );
-  assert.match(
-    sidebar,
-    /<span v-if="chat\.unread" class="unread"[^>]*>\{\{ unreadLabel\(chat\.unread\) \}\}<\/span>\s*<\/button>/,
-    "group unread badge must stay at the far right",
-  );
+  assert.doesNotMatch(sidebar, /发起群聊|v-for="chat in orderedGroups"/);
+  assert.match(app, /label: "共享给我"/);
   assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{ through: last \}/);
   const unread = await readFile("web/src/unread.js", "utf8");
   assert.match(unread, /app\(\)\.api\(`\/employees\/\$\{id\}\/chat\/read`, "POST",\s+options.confirmRead \? \{ session: ack.session, through: ack.seq \}/);

@@ -203,11 +203,14 @@ export class EventsSocket {
         allowed.set(key, { ok, until: Date.now() + 5000 });
       },
       permitted = async (value: Obj) => {
+        // A downgrade or revocation invalidates already subscribed dialogs before
+        // later messages are delivered, even within the five-second cache window.
+        if (value.type === "bot_share_changed" && value.targetUser === principal.user.id) allowed.clear();
         // Session, employee and town group events dominate; their permission is stable for a few seconds.
         const key = value.targetUser ? ""
           : typeof value.session === "string" ? "s:" + value.session
           : typeof value.data?.groupId === "string" && isTownEventType(value.type) ? "g:" + value.data.groupId
-          : typeof value.data?.employeeId === "string" && !value.data.deleted ? "e:" + value.data.employeeId
+          : typeof value.data?.employeeId === "string" && !value.data.deleted ? (value.type === "employee_changed" ? "summary:" : "e:") + value.data.employeeId
           : "";
         const hit = key && allowed.get(key);
         if (hit && hit.until > Date.now()) return hit.ok;

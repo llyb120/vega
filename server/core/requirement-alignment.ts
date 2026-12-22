@@ -1,3 +1,4 @@
+import { taskDialogSource } from "./bot-sharing";
 import type { EmployeeProfile, Task } from "./employee";
 import type { Message, Session, Store } from "./store";
 import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
@@ -64,10 +65,11 @@ export async function originalRequest(store: Store, task: Task, profile: Employe
     source = await modelHistoryMessage(store, group.session, seq);
     if (source?.author?.kind !== "user") return;
   } else {
-    if (!profile.chatSession || task.chatSource?.session !== profile.chatSession) return;
+    const dialog = await taskDialogSource(store, profile, task);
+    if (!dialog) return;
     const seq = task.chatSourceSeqs?.[0] || task.chatSource.seq;
-    source = await modelHistoryMessage(store, profile.chatSession, seq);
-    if (source?.actorId && source.actorId !== profile.ownerId) return;
+    source = await modelHistoryMessage(store, dialog.session, seq);
+    if (source?.actorId && source.actorId !== dialog.userId) return;
   }
   if (source?.role !== "user" || !source.text?.trim() || source.text.trim() === task.text.trim()) return;
   return completeSource ? source.text : boundedSource(source.text);
