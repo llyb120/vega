@@ -108,7 +108,11 @@ test("planner keeps complete constraints, repairs malformed fields once and pres
   const large = JSON.stringify({approach:"示例".repeat(360), criteria:[criterion]});
   const parsed = parseDesign(large, 1);
   assert.deepEqual(parsed.criteria[0], {id:"D1", ...criterion});
-  assert.throws(() => parsePlannerOutput(JSON.stringify({approach:"unsafe".repeat(3000),criteria:[criterion]}),2), /方案总长度/);
+  const more = {approach:"large ".repeat(3000)+"end",criteria:Array(12).fill(criterion)};
+  const full = parsePlannerOutput(JSON.stringify(more),2);
+  assert(full.kind === "design");
+  assert.equal(full.design.approach,more.approach);
+  assert.equal(full.design.criteria.length,12);
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
@@ -134,6 +138,44 @@ test("planner keeps complete constraints, repairs malformed fields once and pres
     assert.deepEqual(calls,[false,false,true]);
     assert.deepEqual(await currentCodingDesign(store,root,task),parsed);
   } finally { await store.close(); }
+});
+
+test("only the originating conversation can confirm an unlabelled plan, and verifier retries cannot replan", async () => {
+  const store=await Store.open(":memory:");
+  try {
+    const root=await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
+    const task:Task={id:"a",workSession:root.id,workKind:"coding",status:"running",text:"实现路由",
+      createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    const raw="复用现有路由，空输入返回空数组。\n- 命令验收：npm test -- *.test.ts\n浏览器验收：检查空态";
+    const calls:string[]=[];
+    let fallback=true;
+    const gate=new CodingAdviserGate(store,root,async(role,question,_signal,repair)=>{
+      calls.push(role+(repair?"-clarify":""));
+      if(role==="planner") {
+        if(repair) assert.match(question,/采用上份方案/);
+        return {text:repair?"采用上份方案。":raw,phaseSession:repair&&fallback?"other":"origin"};
+      }
+      assert.doesNotMatch(question,/npm test|检查空态/);
+      assert.match(question,/空输入返回空数组/);
+      return repair?"结论：未通过。路由返回了空对象。":"尚未明确给出结论。";
+    },new Redactor(),()=>true);
+    const action=call("consult",{role:"planner",question:"规划路由"});
+    const refused=await gate.consult(task,action,signal);
+    assert(refused.error && refused.stop);
+    assert.equal(await currentCodingDesign(store,root,task),undefined);
+    fallback=false;
+    const accepted=await gate.consult(task,action,signal);
+    assert.equal(accepted.value.designRevision,1);
+    assert.match(accepted.value.plan,/npm test -- \*\.test\.ts/);
+    assert.deepEqual((await currentCodingDesign(store,root,task))!.criteria.map(c=>c.basis),
+      ["implementation","verification","browser"]);
+    const result=await gate.before(task,[proposal()],signal);
+    assert.equal(result?.value.code,"coding_verifier_gaps");
+    assert.match(result?.value.reason,/空对象/);
+    assert.equal((await gate.before(task,[proposal()],signal))?.value.code,"coding_verifier_gaps");
+    assert.deepEqual(calls,["planner","planner-clarify","planner","planner-clarify","verifier","verifier-clarify"]);
+  } finally {await store.close();}
 });
 
 test("legacy resume after failed verifier and failed planner restores the saved design, not the failed proposal", async () => {

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { designEvidence, parseDesign, reviewDesign, type DesignEvidence } from "../server/core/coding-design";
+import { designEvidence, parseDesign, parsePlannerOutput, reviewDesign, type DesignEvidence } from "../server/core/coding-design";
 import { CodingAdviserGate, savedCodingDesign } from "../server/core/coding-adviser-gate";
 import { DeliveryReview } from "../server/core/delivery-review";
 import { Store, type Message } from "../server/core/store";
@@ -154,6 +154,26 @@ test("native specialist evidence references the correct run, task and owner; ove
   }finally{await store.close();}
 });
 
+test("conversational reviews retain the full explanation and require an unambiguous decision", async()=>{
+  const planned = parsePlannerOutput("## 实现方案\n复用旧入口。\n~~~text\n命令验收：只是示例\n~~~",2);
+  assert(planned.kind==="design");
+  assert.equal(planned.design.criteria.length,1);
+  const evidence = {revision:"same",proofs:[]};
+  for (const [line,status] of [["结论：通过。","aligned"],["**未通过**","deviation"],["无法验证","unverified"]]) {
+    const body="检查既有入口和边界。".repeat(2000)+"保留最后的判断";
+    const {review}=await reviewDesign(planned.design,evidence,undefined,async()=>line+"\n"+body);
+    assert.equal(review.findings[0].status,status);
+    assert.equal(review.findings[0].detail,body);
+    assert.ok([...review.findings[0].note].length<=240);
+    assert.equal((await reviewDesign(planned.design,evidence,review,async()=>assert.fail("duplicate verifier"))).called,false);
+  }
+  for(const reply of ["结论：通过","结论：通过\n有风险\n结论：未通过","不能判断是否通过。","{\"findings\":[","检查后将给出结论：通过"]) {
+    await assert.rejects(reviewDesign(planned.design,evidence,undefined,async()=>reply));
+  }
+  assert.throws(()=>parsePlannerOutput("实现方案：",1));
+  assert.throws(()=>parsePlannerOutput('{"approach":"not complete"',1));
+});
+
 test("protocol errors preserve real criteria and categories without echoing arbitrary model output", async()=>{
   const d=parseDesign(JSON.stringify({approach:"A",criteria:[{decision:"one",acceptance:"mechanism"},{decision:"two",acceptance:"run check",basis:"verification"}]}),1);
   const e:DesignEvidence={revision:"a",proofs:[]};
@@ -188,7 +208,7 @@ test("repair allowance survives SQLite gate reload; a stale scope cannot initiat
 });
 
 
-test("a verifier pass cannot supply missing or stale test evidence to the delivery audit", async () => {
+for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " verifier pass cannot supply missing or stale test evidence to the delivery audit", async () => {
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({taskId:"t",employeeId:"dev",asyncCoordinator:true,codingDesignV2:true,cwd:tmpdir()});
@@ -198,6 +218,11 @@ test("a verifier pass cannot supply missing or stale test evidence to the delive
       createdAt:1,profile:"coding",cwd:tmpdir(),owner:{name:"test",token:""}} as Task;
     store.employeeTask = async()=>({task} as any);
     const gate = new CodingAdviserGate(store,root,async(role,q)=>{
+      if (prose) {
+        if (role === "planner") return "# 实现方案\n调用既有路由并保留回退逻辑\n- 命令验收：npm test";
+        assert.doesNotMatch(q,/npm test/);
+        return "结论：通过\n路由使用了既有调用。";
+      }
       if (role === "planner") return JSON.stringify({approach:"Reuse route",criteria:[
         {decision:"Reuse route",acceptance:"Call the route"},
         {decision:"Run tests",acceptance:"Tests pass",basis:"verification"},
