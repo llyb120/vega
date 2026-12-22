@@ -852,9 +852,9 @@ function jumpToBottom() {
 
 // Open and visible: everything loaded so far is read (one marker per user on the server).
 let readSeq = 0;
-const readReceipts = liveRead(async (signal, id) => {
+const readReceipts = liveRead(async (signal, id, force = false) => {
   const last = messages.value.at(-1)?.seq || 0;
-  if (document.hidden || !props.active || last <= readSeq || unmounted) return;
+  if (document.hidden || !props.active || last < 1 || (!force && last <= readSeq) || unmounted) return;
   try {
     const res = await props.api(`/groups/${id}/read`, "POST", { through: last }, { signal });
     if (props.groupId !== id || signal.aborted) return;
@@ -862,8 +862,8 @@ const readReceipts = liveRead(async (signal, id) => {
     emit("read", id, res?.unread || 0, readSeq);
   } catch { /* Next visible refresh retries the same confirmed cursor. */ }
 });
-function markRead() {
-  if (props.groupId && !unmounted) return readReceipts(props.groupId, props.groupId);
+function markRead(force = false) {
+  if (props.groupId && !unmounted) return readReceipts(props.groupId, props.groupId, force);
 }
 
 // Only a contiguous main-history row can bypass the scoped, permission-checked HTTP projection.
@@ -945,6 +945,37 @@ const visibility = () => {
     }
   }
 };
+const onGroupFocus = () => {
+  if (!document.hidden && props.active && props.groupId) {
+    const loadedLast = mainHistory?.messages.at(-1)?.seq || messages.value.at(-1)?.seq || 0;
+    const summaryLast = Number(props.groupSummary?.lastSeq) || 0;
+    if (pendingHiddenRefresh || summaryLast > loadedLast) {
+      pendingHiddenRefresh = false;
+      triggerRevisionRefresh();
+    } else if ((Number(props.groupSummary?.unread) || 0) > 0) {
+      const curLast = messages.value.at(-1)?.seq || 0;
+      if (curLast > 0 && (curLast > readSeq || (summaryLast > 0 && curLast >= summaryLast))) void markRead(true);
+    } else {
+      void markRead();
+    }
+  }
+};
+watch(
+  () => [props.active, props.groupId, props.groupSummary?.lastSeq || 0, props.groupSummary?.unread || 0],
+  ([isActive, id, summaryLast, summaryUnread]) => {
+    if (unmounted || !isActive || !id || document.hidden) return;
+    const loadedLast = mainHistory?.messages.at(-1)?.seq || messages.value.at(-1)?.seq || 0;
+    if (summaryLast > loadedLast) {
+      scheduleRevisionRefresh(false);
+    } else if (summaryUnread > 0) {
+      const curLast = messages.value.at(-1)?.seq || 0;
+      if (curLast > 0 && (curLast > readSeq || (summaryLast > 0 && curLast >= summaryLast))) {
+        void markRead(true);
+      }
+    }
+  },
+  { flush: "post" },
+);
 
 function onPanelKeydown(event) {
   if (!panel.value || event.key !== "Escape") return;
@@ -1884,20 +1915,28 @@ watch(() => props.active, async (isActive, wasActive) => {
       await stick.scrollToBottom({ force: true });
     }
     if (virtualActive.value) scheduleVirtualSync();
-    void markRead();
+    const loadedLast = mainHistory?.messages.at(-1)?.seq || messages.value.at(-1)?.seq || 0;
+    const summaryLast = Number(props.groupSummary?.lastSeq) || 0;
+    const summaryUnread = Number(props.groupSummary?.unread) || 0;
     if (props.groupId && !history.value) {
       pendingInactiveRefresh = false;
       void run(() => load(false));
       if (work.value || stageMode.value === "town") void run(loadWork);
-    } else if (pendingInactiveRefresh) {
+    } else if (pendingInactiveRefresh || summaryLast > loadedLast) {
       pendingInactiveRefresh = false;
       triggerRevisionRefresh();
+    } else {
+      const curLast = messages.value.at(-1)?.seq || 0;
+      const force = summaryUnread > 0 && curLast > 0 && (curLast > readSeq || (summaryLast > 0 && curLast >= summaryLast));
+      void markRead(force);
     }
   }
 });
 
 onMounted(() => {
   document.addEventListener("visibilitychange", visibility);
+  window.addEventListener("pageshow", visibility);
+  window.addEventListener("focus", onGroupFocus);
   window.addEventListener("keydown", onStageShortcut, true);
   if (props.groupId) void run(() => load(false));
   else void loadDirectory();
@@ -1918,6 +1957,8 @@ onBeforeUnmount(() => {
   clearTimeout(revisionTimer);
   if (virtualRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(virtualRaf);
   document.removeEventListener("visibilitychange", visibility);
+  window.removeEventListener("pageshow", visibility);
+  window.removeEventListener("focus", onGroupFocus);
   document.removeEventListener("keydown", onPanelKeydown, true);
   window.removeEventListener("keydown", onStageShortcut, true);
   emit("town-subscribe", "none");

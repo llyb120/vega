@@ -995,7 +995,10 @@ export default defineEventHandler(async (event) => {
         check(a.through === undefined || (Number.isSafeInteger(a.through) && a.through >= 1), 400, "Invalid through");
         check(a.session === undefined || a.session === profile.chatSession, 409, "对话已切换");
         const seq = profile.chatSession ? await store.markRead(user.id, profile.chatSession, a.through) : 0;
-        return { seq };
+        const unread = profile.chatSession && a.through !== undefined
+          ? await store.unread(user.id, profile.chatSession, { readSeq: seq })
+          : 0;
+        return { seq, unread };
       }
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (path[2] === "copy" && path.length === 3 && method === "POST") {

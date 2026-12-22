@@ -354,6 +354,9 @@ const employee = ref({
   debugRevision = ref(0),
   employees = shallowRef([]),
   selectedEmployee = ref(""),
+  selectedEmployeeSummary = computed(() =>
+    selectedEmployee.value ? employees.value.find((e) => e.id === selectedEmployee.value) || null : null,
+  ),
   selectedChatTaskId = ref(""),
   selectedChatTopicMeta = ref(null),
   selectedChatTopicTick = ref(0),
@@ -1760,7 +1763,9 @@ function handleEvent(event) {
     else if (["message_end", "scene", "error", "done"].includes(event.type)) inspectedModel.value = "";
   }
   if (view.value === "debug" && ["started", "message_end", "tool_end", "done", "employee_changed"].includes(event.type)) debugRevision.value++;
-  if (event.session && event.session === employee.value.chatSession) {
+  const selectedChatSession =
+    employee.value?.chatSession || selectedEmployeeSummary.value?.chatSession || "";
+  if (event.session && event.session === selectedChatSession) {
     employeeEvent.value = event;
     // Belt-and-suspenders: bump only the private-chat revision so EmployeeSchedule/EmployeeSessionView don't thrash.
     if (!event.chatRow && ["user", "steer"].includes(event.type)) {
@@ -1773,29 +1778,37 @@ function handleEvent(event) {
   unread.onEvent(event);
   if (event.type === "group_changed") {
     const targetGroup = event.data?.groupId;
-    const viewingTarget = view.value === "group" && !!selectedGroup.value && (!targetGroup || targetGroup === selectedGroup.value);
+    const targetOpen = !!selectedGroup.value && (!targetGroup || targetGroup === selectedGroup.value);
     // A persisted row does not invalidate all work panels or the group directory.
     if (targetGroup && Number.isSafeInteger(event.data?.messageSeq)) {
       const g = groups.value.find((g) => g.id === targetGroup);
       const seq = event.data.messageSeq;
-      if (viewingTarget) groupMessageEvent.value = event;
+      if (targetOpen) groupMessageEvent.value = event;
       if (g && seq <= g.lastSeq) return;
       if (g && g.lastSeq + 1 === seq && event.chatRow?.seq === seq) {
         g.lastSeq = seq;
         g.lastAt = event.chatRow.at;
         g.lastText = event.chatRow.text.slice(0, 60);
-        if (event.data.unreadDelta && !(g.readSeq >= seq)) g.unread = Math.min(100, (g.unread || 0) + 1);
+        if (event.data.unreadDelta && !(g.readSeq >= seq)) {
+          g.lastUnreadSeq = Math.max(g.lastUnreadSeq || 0, seq);
+          g.unread = Math.min(100, (g.unread || 0) + 1);
+        }
         return;
       }
       if (g && g.lastSeq + 1 === seq) {
         g.lastSeq = seq;
-        if (event.data.unreadDelta && !(g.readSeq >= seq)) g.unread = Math.min(100, (g.unread || 0) + 1);
+        if (event.data.unreadDelta && !(g.readSeq >= seq)) {
+          g.lastUnreadSeq = Math.max(g.lastUnreadSeq || 0, seq);
+          g.unread = Math.min(100, (g.unread || 0) + 1);
+        }
+      } else if (g && event.data.unreadDelta && !(g.readSeq >= seq)) {
+        g.lastUnreadSeq = Math.max(g.lastUnreadSeq || 0, seq);
       }
       scheduleGroupList();
       return;
     }
     // Fire groupRevision concurrently with loadGroupsSoon so GroupChat doesn't wait a full RTT for the sidebar list.
-    if (viewingTarget) groupRevision.value++;
+    if (targetOpen) groupRevision.value++;
     background(loadGroupsSoon().then(() => {
       if (view.value !== "group" || !selectedGroup.value) return;
       if (targetGroup && targetGroup !== selectedGroup.value) return;
@@ -2956,7 +2969,7 @@ function routeChanged() {
 }
 // Last, once all the state it reads exists.
 const unread = useUnread(
-  () => ({ api, view, creatingEmployee, employeeSession, employeeTab, selectedEmployee, employees, employee, groups, background }),
+  () => ({ api, view, creatingEmployee, employeeSession, employeeTab, selectedEmployee, selectedGroup, employees, employee, groups, background }),
   { incremental: true, confirmRead: true },
 );
 </script>
@@ -3248,6 +3261,7 @@ const unread = useUnread(
                 :sleep-schedule="employee.sleepSchedule"
                 :can-manage="!!employee.canManage"
                 :active="employeeWorkspaceActive && !creatingEmployee && employeeTab === 'chat'"
+                :summary="selectedEmployeeSummary"
                 :composer="employeeComposers[selectedEmployee]"
                 :revision="employeeChatVersion"
                 :event="employeeEvent"

@@ -10,6 +10,7 @@ export function mergeChatSnapshot(old, row) {
   return {
     ...row,
     ...(stale && "lastText" in old ? { lastAt: old.lastAt, lastText: old.lastText } : {}),
+    ...(stale && old.lastUnreadSeq ? { lastUnreadSeq: old.lastUnreadSeq } : {}),
     lastSeq: head.lastSeq, readSeq,
     unread: Math.min(unread || 0, Math.max(0, head.lastSeq - readSeq)),
   };
@@ -44,6 +45,7 @@ export function useUnread(app, options = {}) {
   const resetSession = (session) => {
     if (!session) return;
     for (const [id, ack] of confirmed) if (ack.session === session) confirmed.delete(id);
+    for (const [id, synced] of lastSynced) if (synced.session === session) lastSynced.delete(id);
     const row = entryBySession(session);
     if (options.confirmRead && row) { row.readSeq = row.lastSeq = row.unread = 0; row.chatSession = ""; }
     seenMessageSeq.delete(session);
@@ -95,6 +97,7 @@ export function useUnread(app, options = {}) {
 
   // A visible tab is not proof of delivery. Only acknowledge the tail confirmed by the rendered chat.
   const confirmed = new Map();
+  const lastSynced = new Map();
   function received(id, session, seq) {
     if (!options.confirmRead || !session || !Number.isSafeInteger(seq) || seq < 1 || !viewing(id)) return;
     const row = entry(id);
@@ -102,9 +105,20 @@ export function useUnread(app, options = {}) {
     row.chatSession = session;
     if (app().employee.value?.id === id && !app().employee.value.chatSession) app().employee.value.chatSession = session;
     const prev = confirmed.get(id);
-    if (prev?.session === session && prev.seq >= seq && row.readSeq >= seq) return;
-    confirmed.set(id, { session, seq });
-    if (!(row.readSeq >= seq)) app().background(markEmployee(id));
+    const nextSeq = prev?.session === session ? Math.max(prev.seq, seq) : seq;
+    const readSeq = row.readSeq || 0;
+    if (prev?.session === session && prev.seq >= seq && readSeq >= seq && !row.unread) return;
+    confirmed.set(id, { session, seq: nextSeq });
+    if (readSeq >= nextSeq) {
+      const noNewerUnread = (seenMessageSeq.get(session) || 0) <= readSeq;
+      if (noNewerUnread && (row.lastSeq || 0) <= readSeq) {
+        row.unread = 0;
+        return;
+      }
+      if (row.unread > 0 && noNewerUnread) app().background(markEmployee(id));
+      return;
+    }
+    app().background(markEmployee(id));
   }
   const markInFlight = new Map();
   const markQueued = new Set();
@@ -124,14 +138,29 @@ export function useUnread(app, options = {}) {
           const version = unreadVersion.get(id) || 0;
           const ack = confirmed.get(id);
           const row = entry(id);
-          if (options.confirmRead && (!ack || ack.session !== row?.chatSession || row.readSeq >= ack.seq)) break;
+          if (options.confirmRead) {
+            if (!ack || ack.session !== row?.chatSession) break;
+            const readSeq = row.readSeq || 0;
+            const noNewerUnread = (seenMessageSeq.get(ack.session) || 0) <= Math.max(readSeq, ack.seq);
+            if (readSeq >= ack.seq) {
+              if (noNewerUnread && (row.lastSeq || 0) <= readSeq) { row.unread = 0; break; }
+              const synced = lastSynced.get(id);
+              if (!row.unread || !noNewerUnread || (synced?.session === ack.session && synced.seq === ack.seq && synced.version === version)) break;
+            }
+          }
           const result = await app().api(`/employees/${id}/chat/read`, "POST",
             options.confirmRead ? { session: ack.session, through: ack.seq } : {});
           if (options.confirmRead) {
             const current = entry(id);
             if (current?.chatSession !== ack.session || !confirmed.has(id)) break;
             current.readSeq = Math.max(current.readSeq || 0, result?.seq || ack.seq);
-            if ((seenMessageSeq.get(ack.session) || 0) <= current.readSeq && (current.lastSeq || 0) <= current.readSeq) current.unread = 0;
+            lastSynced.set(id, { session: ack.session, seq: ack.seq, version });
+            const noNewerUnread = (seenMessageSeq.get(ack.session) || 0) <= current.readSeq;
+            if (typeof result?.unread === "number") {
+              if (noNewerUnread) current.unread = Math.min(UNREAD_MAX, Math.max(0, result.unread));
+            } else if (noNewerUnread && (current.lastSeq || 0) <= current.readSeq) {
+              current.unread = 0;
+            }
             if (markQueued.has(id) && viewing(id)) continue;
             break;
           }
@@ -218,6 +247,7 @@ export function useUnread(app, options = {}) {
       const row = entryBySession(event.session);
       if (!row || duplicate || (event.messageSeq && event.messageSeq <= Math.max(row.lastSeq || 0, row.readSeq || 0))) return;
       if (event.messageSeq) row.lastSeq = event.messageSeq;
+      bumpUnreadVersion(row.id);
       row.unread = Math.min(UNREAD_MAX, (row.unread || 0) + 1);
       return;
     }
@@ -252,7 +282,7 @@ export function useUnread(app, options = {}) {
     if (g && through) {
       if (through < g.readSeq) return;
       g.readSeq = through;
-      if (g.lastSeq > through && !remaining) return;
+      if ((g.lastUnreadSeq || 0) > through && !remaining) return;
     }
     if (g) g.unread = Math.min(UNREAD_MAX, Math.max(0, Number(remaining) || 0));
   }
@@ -289,7 +319,7 @@ export function useUnread(app, options = {}) {
     onEvent,
     received,
     clear() {
-      confirmed.clear(); seenMessageSeq.clear(); seenEventSeq.clear(); unreadVersion.clear();
+      confirmed.clear(); lastSynced.clear(); seenMessageSeq.clear(); seenEventSeq.clear(); unreadVersion.clear();
       markQueued.clear(); markInFlight.clear();
     },
     groupRead,

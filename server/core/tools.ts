@@ -1980,8 +1980,11 @@ export class Tools {
           this.refuseSecrets(call.name, { text: a.text }, rest);
           result = { value: await this.engine.groups.delegate(this.session.id, source.group, a.targetId, a.text, a.id) };
         } else {
+          // Repeated creates may save pending work without entering employee().
+          this.refuseSecrets(call.name, { text: a.text }, rest);
           result = await this.engine.groups.createOnce(this.session.id, source.group, a.parentTaskId,
-            () => this.employee(internal!, call.name, rest));
+            () => this.employee(internal!, call.name, rest),
+            a.nextAt === undefined && a.nextCheckInMinutes === undefined ? a.text : undefined);
         }
       } else result = await this.employee(internal, call.name, rest);
       // A structured refusal is still an unsuccessful tool call. Keep its recovery
@@ -2860,7 +2863,7 @@ export class Tools {
       return { id, title: task.title || task.text.slice(0, 80), status: task.status };
     };
     const groupControlText = this.session.groupId && !this.session.taskId && tool === "employee_task_manage"
-      ? await this.engine.groups.authorizeControl(this.session.id, source?.group, a.id, a.action) : undefined;
+      ? await this.engine.groups.authorizeControl(this.session.id, source?.group, a.id, a.action, a.text) : undefined;
     if (internal.target === "task") assert(await employee.findTask(a.id), "taskId 不属于当前热心市民");
     const memberOnly = (action: string, kind?: string) => ["list", "inspect", "resume", "answer", "stop", "vault_list", "vault_get"].includes(action) || (action === "add" && kind === "todo");
     // In a group, anyone but the owner delegates work: tasks (and the employee's own vault), never memories.

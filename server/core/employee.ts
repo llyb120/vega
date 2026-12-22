@@ -220,8 +220,9 @@ export type TaskPhaseAudit = {
   anomalies: PhaseAuditAnomaly[];
 };
 export type ScheduleAuditActor = {
-  canStopReview?: boolean;
+  /** Set only by the group task endpoint after membership and write checks. */
   groupId?: string;
+  canStopReview?: boolean;
   source?: ScheduleAuditSource;
   actorId?: string;
   actorName?: string;
@@ -7464,8 +7465,8 @@ export class Employee {
           if (a.action === "accept_interim") {
             const actor = audit?.actorId;
             assert(!owner.token && audit?.source === "ui_control" && !!actor &&
-              (actor === s.ownerId || (audit.canStopReview && t.group?.requester.kind === "user" && t.group.requester.id === actor)),
-              "只有任务发起人或负责人的归属用户可以接受初步结论");
+              (actor === s.ownerId || (audit.groupId && audit.groupId === t.group?.groupId)),
+              "需要任务控制权限才能接受初步结论");
             assert(typeof a.text === "string" && !!a.text, "缺少阶段交付版本");
             if (t.status === "done" && t.acceptedInterim === a.text) return { ok: true, status: "done", duplicate: true };
             const d = currentInterim(t);
@@ -10476,6 +10477,12 @@ export class Employee {
           : asyncCoordinator
           ? "\n在授权范围内连续执行，核实后直接用 task_complete 交付。无前置门禁、计划要求或分步产物时无需先列计划。"
           : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
+        if (!computer && task.group?.dispatch && !task.schedule && !isRecurringChild) {
+          prompt += "\n同一群需求在本任务内完成，按原文、分工和最新补充核对所有仓库及验收条件。暂不能并行的部分记为待办，空出资源后继续，联调完成再汇总交付。" +
+            (asyncCoordinator
+              ? "主控直接编码，多项范围用 task_brief 的 coverage 跟踪。"
+              : "多步骤用 task_progress 维护待办，独立仓库可在本任务内委派编码专家，排队时不重复派发。");
+        }
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
         if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到本帧当前使用的远端分支发生非快进重建/强推或被删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。以上保护仅针对本帧明确使用的分支和基线，不检查或复活历史帧的已归档分支；新建功能分支以本帧已核对、仍适用的正式主干/发版基线或明确授权的活动分支 HEAD，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
         if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
