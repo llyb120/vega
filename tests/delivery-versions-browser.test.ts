@@ -16,7 +16,7 @@ const fixture = String.raw`
   import "../web/src/style.css";
 
   const host = document.getElementById("app");
-  const result = document.getElementById("result");
+  const result = window.parent.document.getElementById("result");
   const check = (ok, message) => { if (!ok) throw Error(message); };
   const requests = [];
   const errors = [];
@@ -70,7 +70,7 @@ const fixture = String.raw`
     app.config.errorHandler = error => errors.push(String(error));
     app.mount(host);
     await settle();
-    check(matchMedia("(max-width: 400px)").matches, "Expected a phone viewport");
+    check(innerWidth === 390 && matchMedia("(max-width: 400px)").matches, "Expected a phone viewport, got " + innerWidth);
     check(tab("详情")?.getAttribute("aria-selected") === "true", "Missing task detail view");
     tab("产物").click();
     await settle();
@@ -230,15 +230,19 @@ test("mobile task artifacts locate linked revisions, compare Chinese edits and r
     });
     assets.set("/fixture.js", { type: "text/javascript", body: await readFile(join(dir, "fixture.js")) });
     assets.set("/fixture.css", { type: "text/css", body: await readFile(join(dir, "fixture.css")) });
-    assets.set("/", { type: "text/html; charset=utf-8", body: `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+    // Desktop Chrome may clamp the outer window to its minimum width. Exercise
+    // the real mobile media queries in a fixed-size, same-origin viewport.
+    assets.set("/", { type: "text/html; charset=utf-8", body: `<!doctype html><meta charset="utf-8">
+      <output id="result">pending</output><iframe width="390" height="844" src="/phone"></iframe>` });
+    assets.set("/phone", { type: "text/html; charset=utf-8", body: `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="fixture.css">
-      <main id="app"></main><output id="result">pending</output><script src="fixture.js"></script></html>` });
+      <main id="app"></main><script src="fixture.js"></script></html>` });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     assert(address && typeof address !== "string");
     const { stdout } = await promisify(execFile)(process.env.VEGA_CHROME_PATH || "chromium", [
       "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
-      "--window-size=390,844", "--virtual-time-budget=5000", "--user-data-dir=" + join(dir, "profile"),
+      "--window-size=1024,960", "--virtual-time-budget=5000", "--user-data-dir=" + join(dir, "profile"),
       "--dump-dom", `http://127.0.0.1:${address.port}/`,
     ], { maxBuffer: 4 * 1024 * 1024, timeout: 45_000 });
     assert.deepEqual(downloads, [], "Rendering drafts or diffs should not fetch any file bytes");
