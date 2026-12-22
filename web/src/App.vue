@@ -2179,9 +2179,11 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.canConfigure = data.canConfigure;
       if (!data.canManage) {
         delete employee.value.useNewScheduler;
+        delete employee.value.experimentalAlignment;
         employeeTab.value = "chat";
       } else if ("useNewScheduler" in data) {
         employee.value.useNewScheduler = data.useNewScheduler;
+        employee.value.experimentalAlignment = data.useNewScheduler === true && data.experimentalAlignment === true;
       }
     }
     if (typeof employeeFocusedTask !== "undefined" && typeof employeeTaskFocus !== "undefined") {
@@ -2743,6 +2745,7 @@ async function saveEmployeeSettings(payload) {
       name: nextName,
       instruction: nextInstruction,
       ...(typeof payload?.useNewScheduler === "boolean" ? { useNewScheduler: payload.useNewScheduler } : {}),
+      ...(typeof payload?.experimentalAlignment === "boolean" ? { experimentalAlignment: payload.experimentalAlignment } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }

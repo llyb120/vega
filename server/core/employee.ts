@@ -12,6 +12,7 @@ import { Context } from "./context";
 import { beforeVerification } from "./nova-git";
 import { checkpointFor } from "./delivery-checkpoint";
 import { withoutStepOutputs } from "./chat-page";
+import { addUnderstanding, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type DeliveryReview, type Exclusion, type ScopeResolution } from "./delivery-review";
 import { codingAdviserScope, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { TASK_BRIEF_KIND, coverageCycle, loadTaskBrief, templateBriefKey } from "./phase-context";
@@ -277,6 +278,7 @@ export type Task = Obj & TaskChainFields & {
   createdAt: number;
   profile: string;
   workKind?: "coding" | "general";
+  requirementHistory?: import("./requirement-alignment").RequirementVersion[];
   memoryFeedback?: { id: string; version: number }[];
   cwd: string;
   /** Cloud task-chain workspace id (root task id). Inherited across follow_up/retry/fork/subtask; undefined for legacy/local/custom tasks. */
@@ -478,6 +480,7 @@ export type EmployeeState = {
   instruction: string;
   /** Owner with management permission (admin or operator). Snapshotted at creation of the first work session. */
   useNewScheduler?: boolean;
+  experimentalAlignment?: boolean;
   ownerId: string;
   executionCwds?: Record<string, string>;
   /** 任务接力：本地客户端与云端之间的交接策略（handoffs.ts）。 */
@@ -1359,7 +1362,7 @@ function findPhaseAuditContradictions(
 }
 // Bind a notification to a durable event, independent of wording, transport
 // retries or the wall clock of the sender. Recurring children have their own id.
-export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure", step?: { step: number; fingerprint: string }) {
+export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure" | "alignment", step?: { step: number; fingerprint: string }) {
   const event = step ? [task.revision || 0, step.step, step.fingerprint]
     : kind === "adviser_failure" ? [task.revision || 0,task.finishedAt]
     : kind === "delivery" ? task.completedRevision ?? task.revision ?? 0
@@ -4688,7 +4691,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; reviewAttempts?: import("./review-requests").ReviewAttempt[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string },
+    execOpts?: { artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; reviewAttempts?: import("./review-requests").ReviewAttempt[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string; alignmentRevision?: number },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -5212,6 +5215,13 @@ export class Employee {
           preview: previewRef,
         };
       }
+      const recordUnderstanding = async (t: Task, question?: string) => {
+        assert(caller && execOpts?.sessionId && execOpts.sessionId === t.workSession &&
+          execOpts.alignmentRevision === (t.revision || 0) && !t.supplementPending, "任务已变更，请按最新要求更新理解");
+        const session = await this.store.session(execOpts.sessionId);
+        assert(session && await alignmentProfile(this.store, session, t), "需求对齐已关闭，请省略 alignment");
+        return addUnderstanding(t, a.alignment, question);
+      };
       const applyProgress = async (t: Task, ownerId: string, chatSession: string | undefined, syncChain?: (title: unknown) => void) => {
         const now = Date.now();
         const content = String(a.text || "").trim();
@@ -5362,6 +5372,12 @@ export class Employee {
             error: `请用 task_complete 收口，deliverableRefs:[${refs.join(",") || "…"}]（正文消息编号，不要填工具回执序号；回执 textRef 才是正文）。禁止无新进展地重复 task_progress。可引用：${list}`,
           };
         }
+        const version = a.alignment && await recordUnderstanding(t);
+        const notifyUnderstanding = () => version && this.toChat(t.group ? undefined : chatSession, t.group, {
+          role: "assistant", text: alignmentMessage(version), progress: true,
+          taskNoticeId: taskNoticeId(this.employeeId, t, "alignment", { step: version.version, fingerprint: "understanding" }),
+          tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }],
+        }, false);
         if (a.stepOutput !== undefined) {
           const staged = stagedStepOutput!;
           // Re-verify revision atomically inside the short commit tx before attaching externally staged files/preview.
@@ -5372,6 +5388,7 @@ export class Employee {
           const duplicate = outputs.find((item) => item.session === staged.session && item.step === staged.step && item.label === label &&
             (item.fingerprint === staged.fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === staged.text)));
           let previewRef: PreviewRef | undefined = duplicate?.preview ?? staged.preview;
+          if (duplicate && version) await notifyUnderstanding();
           if (!duplicate) {
             if (t.schedule?.repeat) {
               if (outputs.length >= 50) outputs.splice(0, outputs.length - 49);
@@ -5380,18 +5397,19 @@ export class Employee {
             }
             const artifact = { step: staged.step, label, text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
             outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: now });
+            const message = version ? alignmentMessage(version) + "\n\n" + content : content;
             let posted = false;
             if (chatSession || t.group) {
               const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
               // The artifact and its source-chat card must commit together.
-              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: content, quote, progress: true, stepOutput: artifact, taskNoticeId: taskNoticeId(this.employeeId, t, "step", staged), tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+              posted = await this.toChat(chatSession, t.group, { role: "assistant", text: message, quote, progress: true, stepOutput: artifact, taskNoticeId: taskNoticeId(this.employeeId, t, "step", staged), tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
             }
             if (!posted) {
               const taskId = t.id, taskTitle = t.title || t.text.slice(0, 80), taskStatus = t.status;
               const groupInfo = t.group ? { id: t.group.groupId, name: t.group.name } : undefined;
               this.store.afterCommit(() => this.runtime.taskEvent?.(this.employeeId, {
                 group: groupInfo,
-                message: content,
+                message,
                 taskId,
                 taskTitle,
                 taskStatus,
@@ -5404,7 +5422,7 @@ export class Employee {
           const previewHint = previewRef
             ? " previewUrl 为绑定用户登录态的平台鉴权沙盒预览地址，供已登录用户打开（勿用无登录态浏览器猜测域名访问）；若这是最终交付网页，请在 task_complete.preview 再次提交以挂为主交付产物。"
             : "";
-          return { ok: true, stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
+          return { ok: true, ...(version && { requirementVersion: version.version }), stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
             next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint + wholesaleOverwriteWarn };
         }
         const settled = !!t.plan?.length && !planUnresolved(t.plan).length;
@@ -5440,8 +5458,9 @@ export class Employee {
             ? "所有计划步骤已结束。请直接单独调用 task_complete 交付，并用 outlineReview（可用 changedStep 序号）核对 changedSteps，不要再重复调用 task_progress。"
             : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
           : `Continue the current step${stepOutputHint}`) + wholesaleOverwriteWarn;
-        // Progress already updates the task. Only a real step output (above),
-        // a request for input or an accepted delivery warrants a new message.
+        // Notify once per changed interpretation. Ordinary progress stays on the task.
+        if (version) return { ok: true, toldUser: await notifyUnderstanding(), requirementVersion: version.version, ...reviewHint,
+          next: (version.preview ? "先交可判断方向的初稿，用 task_progress.stepOutput 发出，标明未验证部分，随后继续。 " : "") + nextHint };
         return { ok: true, toldUser: false, ...reviewHint, next: nextHint,
           ...(a.tellUser === true ? { tellUserSkipped: "进度已更新到任务。可独立使用的阶段成果用 stepOutput，问题或审批走相应请求。" } : {}) };
       };
@@ -6374,7 +6393,9 @@ export class Employee {
                 const resolvedText = sanitizeUserFacingPhaseAuditText(
                   await this.store.files.resolveTaskScreenshots(archive, content),
                 );
+                if (a.alignment) validateDecision(a.assist);
                 const assist = await this.buildWaitingAssist(t, a.assist, resolvedText, now, s.ownerId);
+                if (a.alignment) validateDecision(assist);
                 // Persist the host's exact descriptors in the displayed waiver, including the
                 // current status/checks. A model-provided paraphrase cannot waive a new gap.
                 if (assist?.options?.some(opt => opt.partialDelivery) && t.workSession) {
@@ -6417,6 +6438,7 @@ export class Employee {
                   });
                   waitingText = `${resolvedText.trimEnd()}\n\n${unfinishedText(numbered).trimEnd()}`;
                 }
+                if (a.alignment) await recordUnderstanding(t, waitingText);
                 t.waiting = waitingText;
                 if (assist) t.waitingAssist = assist;
                 else delete t.waitingAssist;
@@ -7265,12 +7287,21 @@ export class Employee {
           stoppedIds.length = 0;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
-            if (Object.hasOwn(a, "useNewScheduler")) {
+            if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment")) {
               assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
                 "只有具备管理权限的 BOT 归属者可以切换调度器");
-              assert(typeof a.useNewScheduler === "boolean", "调度器设置须为布尔值");
-              if (a.useNewScheduler) s.useNewScheduler = true;
-              else delete s.useNewScheduler;
+              if (Object.hasOwn(a, "useNewScheduler")) {
+                assert(typeof a.useNewScheduler === "boolean", "调度器设置须为布尔值");
+                if (a.useNewScheduler) s.useNewScheduler = true;
+                else delete s.useNewScheduler;
+              }
+              if (Object.hasOwn(a, "experimentalAlignment")) {
+                assert(typeof a.experimentalAlignment === "boolean", "需求对齐设置须为布尔值");
+                assert(!a.experimentalAlignment || s.useNewScheduler === true, "开启需求对齐前请先开启新版调度器");
+                if (a.experimentalAlignment) s.experimentalAlignment = true;
+                else delete s.experimentalAlignment;
+              }
+              if (!s.useNewScheduler) delete s.experimentalAlignment;
             }
             const wasSleeping = Boolean(s.sleeping);
             const hasSleeping = "sleeping" in a;
@@ -10116,6 +10147,7 @@ export class Employee {
           taskId: planned.id,
           ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
           ...(enable ? { asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true } : {}),
+          ...(enable && initial.experimentalAlignment === true && !planned.novaVerify && { alignmentV1: true }),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { sceneModels, type Config, type Model } from "./config";
 import { FRAME_REFERENCE_RULE, currentFrameNotes, isFollowFrame } from "./frame-evidence";
 import { loadTaskBrief } from "./phase-context";
+import { alignmentContext, boundedSource } from "./requirement-alignment";
 import { buildCoverageSummary } from "./coverage";
 import { AbortableSlotQueue } from "./slot-queue";
 import type { Message, Session, Store } from "./store";
@@ -85,12 +86,14 @@ export class TaskAdvisors {
           ]);
           const task = current?.task;
           assert(task && task.workSession === this.root.id, "任务会话已变化");
+          const alignment = role === "planner" && this.root.alignmentV1 && await alignmentContext(this.store, this.root, task);
           const requestText = this.redact.text(JSON.stringify({
             role, question,
             ...(this.root.codingDesignV2 && {frame:{taskId:task.id,revision:task.revision || 0,session:this.root.id},
               ...(role === "planner" && { scope:FRAME_REFERENCE_RULE })}),
             ...(role==="verifier" ? {} : {
-              goal:clip(task.text,4000), supplement:task.answer?.slice(-2000),
+              ...(alignment ? { alignment, goal: boundedSource(task.text), supplement: boundedSource(task.answer || "") }
+                : { goal:clip(task.text,4000), supplement:task.answer?.slice(-2000) }),
               notes:currentFrameNotes(task,this.root,brief.notes).slice(-6).map(n=>[n.key,clip(n.content,480)]),
               stages:brief.phases.slice(-6).map(p=>[p.phaseSession,p.status,p.unmetChecks,p.resultSummary]),
               coverage:brief.coverage && buildCoverageSummary(brief.coverage),

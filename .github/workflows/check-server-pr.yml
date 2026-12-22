@@ -52,6 +52,7 @@ jobs:
           tests/frame-evidence.test.ts
           tests/git-sync-guard.test.ts
           tests/employee-scenes.test.ts
+          tests/requirement-alignment.test.ts
           tests/engine-phase-recovery.test.ts
           tests/async-coordinator.test.ts
           tests/early-review.test.ts
@@ -94,6 +95,7 @@ jobs:
           node --import tsx --test --test-concurrency=1 --test-timeout=90000 \
             tests/task-assist-choice-browser.test.ts \
             tests/employee-session-toolbar-browser.test.ts \
+            tests/scene-settings-browser.test.ts \
             tests/interim-delivery-browser.test.ts \
             tests/delivery-versions-browser.test.ts \
             tests/task-artifacts-tab.test.ts

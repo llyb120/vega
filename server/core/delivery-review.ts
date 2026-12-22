@@ -11,6 +11,7 @@ import { REVIEW_FAILURES, ReviewDecisionError, ReviewRequests, ReviewTimeout, ty
 import { browserCitations } from "./review-browser-citations";
 import { isPinnedGitAttempt } from "./coding-receipt-scope";
 import { currentFrameNotes, framePinnedCommits } from "./frame-evidence";
+import { alignmentContext } from "./requirement-alignment";
 import type { Task } from "./employee";
 import { currentCodingDesign, hasCodingDesign, type CodingPreviewCandidate } from "./coding-adviser-gate";
 import { designEvidence } from "./coding-design";
@@ -638,6 +639,7 @@ export class DeliveryReview {
     this.signal.throwIfAborted();
     if (task.id !== this.session.taskId || task.workSession !== this.session.id) throw Error("交付上下文已变化");
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
+    const alignment = this.session.alignmentV1 && await alignmentContext(this.store, this.session, task, {completeSource:true});
     const design = hasCodingDesign(this.session) ? await currentCodingDesign(this.store, this.session, task) : undefined;
     const plannedChecks = design?.criteria.filter(c => c.basis !== "implementation") || [];
     const recent = rows.filter(row => (row.seq ?? 0) > boundary);
@@ -650,6 +652,7 @@ export class DeliveryReview {
     // Every section and recheck needs the same complete goal. If the request
     // exceeds a provider's context window, its normal budget check fails closed.
     const goal = { taskId:task.id, ...(plannedChecks.length && { plannedChecks, checkResults }), revision: task.revision || 0, user: task.text, supplement: reviewAnswer(task),
+      ...(alignment && { alignment }),
       boundary, waived: delivery.waived, ...(delivery.prospectivePartial && { prospectivePartial: true }) };
     const goalKey = digest([goal, this.session.id, this.session.checkpointSeq, retirement,
       task.planRevision, task.approval, task.approvedPartial, task.approvedActions, delivery.waivedStages]);

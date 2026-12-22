@@ -93,12 +93,14 @@ const selected = computed(() => {
   if (local) {
     const detail = fetchedSelected.value;
     if (detail?.id !== local.id) return local;
+    const requirementHistory = local.requirementHistory?.length && detail.requirementHistory?.at(-1)?.version === local.requirementHistory.at(-1).version
+      ? detail.requirementHistory : local.requirementHistory;
     // A chat receipt can arrive before the list refresh. Prefer the detail read from
     // that list snapshot until a newer list supplies the current (authorized) index.
     const deliveryVersions = local === summaryAtDetailRead ? detail.deliveryVersions : local.deliveryVersions;
     if (local.reportOmitted && detail.status === local.status)
-      return { ...detail, ...local, deliveryVersions, reportOmitted: false };
-    return { ...local, deliveryVersions, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
+      return { ...detail, ...local, deliveryVersions, requirementHistory, reportOmitted: false };
+    return { ...local, deliveryVersions, requirementHistory, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
   }
   return fetchedSelected.value?.id === selectedId.value ? fetchedSelected.value : null;
 });
@@ -335,7 +337,7 @@ watch(() => {
   const row = fullAllTasks.value.find(t => t.id === selectedId.value);
   const latestVersion = row?.deliveryVersions?.at(-1);
   return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status,
-    row.artifactVersion, latestVersion?.id, latestVersion?.status].join(":") : "";
+    row.artifactVersion, latestVersion?.id, latestVersion?.status, row.requirementHistory?.at(-1)?.version].join(":") : "";
 }, key => { if (key) void refreshSelectedTask(selectedId.value); }, { immediate: true });
 watch(selectedId, (id) => {
   if (id !== (props.focus || "")) emit("select", id);

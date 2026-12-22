@@ -1,6 +1,7 @@
 import { readDeliveryVersion } from "./delivery-versions";
 import { filterRetiredRows, modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { interimDisplay, currentInterim } from "./interim-delivery";
+import { alignmentEnabled, requirementView } from "./requirement-alignment";
 import type { Engine } from "./engine";
 import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
@@ -1128,7 +1129,8 @@ export class Groups {
       "preview", "artifactReviews", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
       "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
     ];
-    const displayTask = sanitizeTaskForDisplay(task);
+    // Shared task lists never carry the history. Only hydrate a selected task below.
+    const displayTask = sanitizeTaskForDisplay(requirementView(task, false));
     return {
       ...(mine ? displayTask : Object.fromEntries(shared.filter((key) => key in displayTask).map((key) => [key, displayTask[key]]))),
       ...(!mine && canApprove && task.deliveryVersions?.length && { deliveryVersions: task.deliveryVersions }),
@@ -1194,6 +1196,10 @@ export class Groups {
       const report = await access.employee.partialReport(access.task);
       if (report) view.partialReport = report;
       if (await access.employee.partialReviewRequired(access.task)) view.partialReviewRequired = true;
+    }
+    if (access.task.requirementHistory?.length && alignmentEnabled(await access.employee.profile())) {
+      view.requirementHistory = access.task.requirementHistory;
+      view.revision = access.task.revision || 0;
     }
     return view;
   }

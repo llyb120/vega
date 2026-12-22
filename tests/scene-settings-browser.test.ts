@@ -20,6 +20,7 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
       import { createApp, h, nextTick, reactive, vaporInteropPlugin } from 'vue';
       import SceneSettings from '/web/src/SceneSettings.vue';
       import EmployeeSettings from '/web/src/EmployeeSettings.vue';
+      import RequirementHistory from '/web/src/RequirementHistory.vue';
       import ChatMessage from '/web/src/ChatMessage.vue';
       import '/web/src/style.css';
       const result = document.querySelector('#result');
@@ -101,12 +102,25 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(personalItems()[6].textContent.includes('未启用') && personalItems()[7].textContent.includes('已复用管理员配置'), 'reloaded personal verifier and audit modes persist');
         const toggle = document.querySelector('.scheduler-choice input');
         const saveButton = document.querySelector('.profile button.primary');
+        const experiment = () => document.querySelector('.alignment-choice input');
+        check(!experiment(), 'experiment hidden on the old scheduler');
         check(toggle && !toggle.checked && saveButton.disabled, 'old bot defaults to off and is editable by bot manager');
         toggle.click(); await nextTick();
         saveButton.click(); await nextTick();
         check(draft?.useNewScheduler === true && !bot.useNewScheduler, 'save emits opt-in without mutating bot');
         bot.useNewScheduler = true; await nextTick();
+        check(experiment() && !experiment().checked && saveButton.disabled, 'default off on new scheduler');
+        experiment().click(); await nextTick();
+        saveButton.click(); await nextTick();
+        check(draft.experimentalAlignment === true && !bot.experimentalAlignment, 'only opt-in is sent');
+        bot.experimentalAlignment = true; await nextTick();
+        check(experiment().checked && saveButton.disabled, 'saved experimental switch');
+        experiment().click(); await nextTick();
+        saveButton.click(); await nextTick();
+        check(draft.experimentalAlignment === false && !('useNewScheduler' in draft), 'independent stop');
+        bot.experimentalAlignment = false; await nextTick();
         toggle.click(); await nextTick();
+        check(!experiment(), 'turning off parent hides experiment');
         saveButton.click(); await nextTick();
         check(draft?.useNewScheduler === false, 'bot manager can turn scheduler back off');
         // External refresh updating useNewScheduler while local checkbox is untouched must sync cleanly without dirtying
@@ -114,6 +128,25 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(!toggle.checked && saveButton.disabled, 'synced off state is clean');
         bot.useNewScheduler = true; await nextTick();
         check(toggle.checked && saveButton.disabled, 'passive external toggle syncs without false unsaved state');
+        const panel = document.body.appendChild(document.createElement('div'));
+        const updates = [], job = reactive({ id:'job', revision:2, status:'running', requirementHistory:[
+          {version:1,revision:1,at:100,goal:'只统计已知页面'},
+          {version:2,revision:2,at:200,goal:'覆盖全部页面',change:'纳入隐藏入口',assumptions:'只读',counterexample:'漏查隐藏页面',acceptance:'逐页核对'}] });
+        createApp({render:()=>h(RequirementHistory,{task:job,act: async (...args)=>{updates.push(args);return true;}})}).use(vaporInteropPlugin).mount(panel);
+        await nextTick();
+        check(panel.querySelector('details:not([open])') && panel.textContent.includes('覆盖全部页面'),'collapsed latest understanding');
+        panel.querySelector('summary').click(); await nextTick();
+        panel.querySelector('nav button').click(); await nextTick();
+        check(panel.textContent.includes('只统计已知页面') && !panel.querySelector('.correct'),'read-only history');
+        panel.querySelector('nav button:last-child').click(); await nextTick();
+        panel.querySelector('.correct').click(); await nextTick();
+        input(panel.querySelector('textarea'),'再包括移动端'); await nextTick();
+        panel.querySelector('form button.primary').click(); await nextTick();
+        check(JSON.stringify(updates) === JSON.stringify([['resume','再包括移动端']]),'correction supplements the same task');
+        job.canControl = false; await nextTick();
+        check(!panel.querySelector('.correct'),'read-only group members cannot amend the task');
+        job.canControl = true; job.status = 'done'; await nextTick();
+        check(!panel.querySelector('.correct'),'completed work is frozen');
         const data = reactive({ tasks: undefined, taskStatus: {}, message: { role: 'assistant', text: 'result', tasks: [{ id: 't1', title: 'task', status: 'waiting' }] } });
         createApp({ render: () => h(ChatMessage, { ...data, name: 'bot', employeeId: 'e1' }) }).use(vaporInteropPlugin).mount('#chat');
         await nextTick();
