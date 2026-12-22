@@ -38,6 +38,7 @@ import {
 } from "./town-ui.js";
 import { sharedOutboxStore, useOutbox } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
+import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
 
 const ALLOWED_TABS = new Set(["chat", "tasks", "journal"]);
 function normalizeDrawerTab(tab) {
@@ -500,8 +501,13 @@ const mergedMessages = computed(() => {
   return outboxCtrl.merge(base);
 });
 
+const foldedMessages = computed(() => foldDeliveryVersionMessages(mergedMessages.value || [], {
+  taskById: effectiveTaskMap.value,
+  taskStatus: mergedTaskStatus.value,
+}));
+
 const shownRows = computed(() => {
-  const list = mergedMessages.value || [];
+  const list = foldedMessages.value;
   const cards = chatCardVisibility(list, mergedTaskStatus.value);
   return list.map((message, index) => {
     const prev = index > 0 ? list[index - 1] : null;
@@ -631,7 +637,11 @@ async function jumpTo(seq) {
   const gid = props.groupId;
   const eid = employeeId.value;
   if (!root || !gid || !eid || !Number.isSafeInteger(seq) || seq < 1) return;
-  let target = root.querySelector(`[data-message-seq="${seq}"]`);
+  const findDrawerTarget = (targetSeq) => {
+    const matched = shownRows.value.find((row) => row.message.seq === targetSeq || row.message.foldedSeqs?.includes(targetSeq));
+    return root.querySelector(`[data-message-seq="${matched?.message.seq ?? targetSeq}"]`);
+  };
+  let target = findDrawerTarget(seq);
   if (!target) {
     try {
       const res = await props.api(
@@ -644,7 +654,7 @@ async function jumpTo(seq) {
         if (res.taskStatus) serverTaskStatus.value = { ...serverTaskStatus.value, ...res.taskStatus };
         if (res.taskMeta) serverTaskMeta.value = { ...serverTaskMeta.value, ...res.taskMeta };
         await nextTick();
-        target = root.querySelector(`[data-message-seq="${seq}"]`);
+        target = findDrawerTarget(seq);
       }
     } catch {}
   }
@@ -658,6 +668,7 @@ async function jumpTo(seq) {
 }
 
 let msgToken = 0;
+let serverUpdateRev = 0;
 async function loadGroupMessages(scrollToEnd = true) {
   const gid = props.groupId;
   const eid = employeeId.value;
@@ -670,6 +681,7 @@ async function loadGroupMessages(scrollToEnd = true) {
     );
     if (disposed || token !== msgToken || props.groupId !== gid || employeeId.value !== eid) return;
     const rows = Array.isArray(res?.messages) ? res.messages : [];
+    serverUpdateRev = Number.isSafeInteger(res?.updateRev) ? Math.max(0, res.updateRev) : 0;
     serverMessages.value = rows;
     hasMoreMessages.value = Boolean(res?.hasMore);
     serverTaskStatus.value = res?.taskStatus || {};
@@ -703,23 +715,25 @@ async function readGroupMessages(signal, forceScroll) {
     return;
   }
   const after = lastServerSeq.value;
-  const prevCount = serverMessages.value.length;
+  const prevCount = foldedMessages.value.length;
   const token = msgToken;
   try {
+    const revParam = serverUpdateRev > 0 ? `&updatedAfter=${serverUpdateRev}` : "";
     const query = after > 0
-      ? `after=${after}&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`
+      ? `after=${after}${revParam}&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`
       : `limit=80&employeeId=${encodeURIComponent(eid)}&stepSummaries=1`;
     const res = await props.api(`/groups/${encodeURIComponent(gid)}/messages?${query}`, "GET", undefined, { signal });
     if (disposed || token !== msgToken || props.groupId !== gid || employeeId.value !== eid) return;
     const incoming = Array.isArray(res?.messages) ? res.messages : [];
+    if (Number.isSafeInteger(res?.updateRev)) serverUpdateRev = Math.max(serverUpdateRev, res.updateRev);
     if (res?.taskStatus) serverTaskStatus.value = { ...serverTaskStatus.value, ...res.taskStatus };
     if (res?.taskMeta) serverTaskMeta.value = { ...serverTaskMeta.value, ...res.taskMeta };
     if (incoming.length) {
       const merged = after > 0 ? mergeMessages(serverMessages.value, incoming) : incoming;
       serverMessages.value = merged;
       reconcileFallbackOutbox(merged);
-      const added = Math.max(0, merged.length - prevCount);
-      if (forceScroll || stick.stickToBottom.value) {
+      const added = Math.max(0, foldedMessages.value.length - prevCount);
+      if (forceScroll || (added > 0 && stick.stickToBottom.value)) {
         await nextTick();
         if (!disposed && token === msgToken) await stick.scrollToBottom({ force: forceScroll });
       } else if (added > 0) {

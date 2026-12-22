@@ -11,7 +11,7 @@ import StepOutput from "./StepOutput.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
 import { assistChoicePayload } from "../../shared/task-assist";
 import { DELIVERY } from "../../shared/artifact-annotations";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { taskLabel, taskTone, shortTime } from "./task-status";
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
@@ -24,6 +24,15 @@ import { formatChunkLoadError } from "./chunk-recovery.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
 import { quoteOf, chatReceiptText } from "../../shared/chat-quote";
+import {
+  deliveryVersionKindLabel,
+  deliveryVersionStatusLabel,
+  deliveryVersionStatusTone,
+  displayDeliveryVersionBody,
+  entriesFromMessage,
+  formatDeliveryVersionHeading,
+  isHistoryDeliveryVersionMessage,
+} from "../../shared/delivery-version-history";
 const props = defineProps({
   message: Object,
   name: String,
@@ -58,6 +67,7 @@ const props = defineProps({
 const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill", "quick-action"]);
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
 const pressable = computed(() => props.mentionAuthor && sender.value.kind === "employee");
+const cardEl = ref(null);
 const exportEl = ref(null), exportOpen = ref(false), exporting = ref(false), exportError = ref("");
 const copied = ref(false), rememberState = ref("idle");
 let copyTimer = null, rememberTimer = null;
@@ -117,8 +127,55 @@ const longReply = computed(() => {
   return m.role === "assistant" && !m.delivery && !m.deliveryVersion && !m.error && !m.streaming &&
     !legacyOutput.value && String(bodyText.value || "").length > 800;
 });
+const isHistoryVersionCard = computed(() => isHistoryDeliveryVersionMessage(props.message));
+const versionEntries = computed(() => (isHistoryVersionCard.value ? entriesFromMessage(props.message) : []));
+const selectedVersionId = ref("");
 watch(() => [props.message?.seq, props.message?.clientMessageId], () => { replyExpanded.value = false; });
-const copyableText = computed(() => String(props.message.delivery ? bodyText.value : props.message.displayText || props.message.text || "").trim());
+watch(() => `${props.message?.seq ?? ""}\0${props.message?.clientMessageId ?? ""}`, () => { selectedVersionId.value = ""; });
+const activeVersionIndex = computed(() => {
+  const list = versionEntries.value;
+  if (!list.length) return -1;
+  if (selectedVersionId.value) {
+    const idx = list.findIndex((entry) => entry.id === selectedVersionId.value);
+    if (idx >= 0) return idx;
+  }
+  return list.length - 1;
+});
+const activeVersion = computed(() => (activeVersionIndex.value >= 0 ? versionEntries.value[activeVersionIndex.value] : null));
+const activeVersionSettled = computed(() => Boolean(activeVersion.value?.settled || props.message.deliveryVersionSettled));
+const activeVersionKind = computed(() => (activeVersion.value ? deliveryVersionKindLabel(activeVersion.value.number, activeVersion.value.status) : ""));
+const activeVersionStatusText = computed(() => (activeVersion.value ? deliveryVersionStatusLabel(activeVersion.value.status, activeVersionSettled.value) : ""));
+const activeVersionStatusTone = computed(() => (activeVersion.value ? deliveryVersionStatusTone(activeVersion.value.status, activeVersionSettled.value) : "neutral"));
+const activeVersionOriginalStatus = computed(() => (activeVersion.value ? deliveryVersionStatusLabel(activeVersion.value.status, false) : ""));
+const activeVersionBody = computed(() => (activeVersion.value ? displayDeliveryVersionBody(activeVersion.value.text, activeVersionSettled.value) : ""));
+
+function stepVersion(delta) {
+  const list = versionEntries.value;
+  if (list.length <= 1) return;
+  const cur = activeVersionIndex.value;
+  const next = Math.max(0, Math.min(list.length - 1, cur + delta));
+  if (next === cur) return;
+  const el = cardEl.value;
+  const scroller = el?.closest?.(".chat-scroll, .drawer-chat-scroll, .log-scroll") || null;
+  const beforeTop = el ? el.getBoundingClientRect().top : null;
+  const target = list[next];
+  selectedVersionId.value = next === list.length - 1 ? "" : (target?.id || "");
+  if (scroller && el && beforeTop !== null) {
+    void nextTick(() => {
+      if (!el.isConnected || !scroller.isConnected) return;
+      const diff = el.getBoundingClientRect().top - beforeTop;
+      if (Math.abs(diff) > 0.5) scroller.scrollTop = Math.max(0, scroller.scrollTop + diff);
+    });
+  }
+}
+
+const copyableText = computed(() => {
+  if (isHistoryVersionCard.value && activeVersion.value) {
+    const heading = "**" + formatDeliveryVersionHeading(activeVersion.value.number, activeVersion.value.status, activeVersionSettled.value) + "**";
+    return [heading, activeVersionBody.value].filter(Boolean).join("\n\n").trim();
+  }
+  return String(props.message.delivery ? bodyText.value : props.message.displayText || props.message.text || "").trim();
+});
 const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
 const sender = computed(() => props.message.author
   ? { kind: props.message.author.kind, id: props.message.author.id, name: props.message.author.name, avatar: lookupAvatar(props.message.author.id, props.message.author.avatar) }
@@ -159,7 +216,8 @@ const stepTask = computed(() => typeof props.message.stepOutput === "object" && 
 const canOpenStep = computed(() => !!stepTask.value && statusOf(stepTask.value) !== "deleted");
 const showStepLink = computed(() => !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
 const versionLink = computed(() => {
-  const message = props.message, version = message.deliveryVersion;
+  const message = props.message;
+  const version = isHistoryVersionCard.value ? activeVersion.value : message.deliveryVersion;
   const taskId = message.tasks?.[0]?.id || message.topicTaskId;
   if (props.hideDeliveryVersions || message.role !== "assistant" || !version?.id || !taskId ||
       !Number.isSafeInteger(version.number) || version.number < 1 || statusOf({ id: taskId }) === "deleted") return null;
@@ -285,14 +343,15 @@ async function answerChoice(index) {
 }
 watch(() => props.message.taskNoticeId, () => { choiceError.value = ""; });
 const acceptingInterim = ref(false), acceptedVersion = ref(""), interimError = ref("");
+const activeInterimVersion = computed(() => (isHistoryVersionCard.value ? activeVersion.value?.interimVersion : props.message.interimVersion));
 const offered = computed(() => {
-  const t = linkedTask.value, v = props.message.interimVersion;
+  const t = linkedTask.value, v = activeInterimVersion.value;
   return props.reportApi && v && props.message.progress && t?.interimDelivery?.version === v && !t?.interimDelivery?.previewOnly &&
     ["running", "waiting"].includes(t.status) && (props.groupId ? t.canControl : props.canAcceptInterim) && acceptedVersion.value !== v;
 });
 async function acceptInterim() {
   if (!offered.value || acceptingInterim.value) return;
-  const id = linkedTaskId.value, version = props.message.interimVersion;
+  const id = linkedTaskId.value, version = activeInterimVersion.value;
   acceptingInterim.value = true; interimError.value = "";
   try {
     await props.reportApi(reportPath(id, true), "POST", { id, action: "accept_interim", text: version });
@@ -481,7 +540,7 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <article class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }, groupPosClass]" :data-message-seq="message.seq" tabindex="-1">
+  <article ref="cardEl" class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }, groupPosClass]" :data-message-seq="message.seq" tabindex="-1">
     <span v-if="!mine && continued" class="chat-avatar spacer" aria-hidden="true"></span>
     <span v-else-if="!mine" class="chat-avatar-wrap">
       <button v-if="openAuthor" type="button" class="chat-avatar author-link" :aria-label="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" :title="groupId ? '在群里 @' + sender.name + ' 对话' : '打开和 ' + sender.name + ' 的聊天'" @click="emit('author', sender.id)"><PressMention :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></button>
@@ -521,6 +580,32 @@ onBeforeUnmount(() => {
           <span v-if="message.preview?.url">网页预览</span>
         </div>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
+        <div v-else-if="isHistoryVersionCard && activeVersion" class="chat-version-card" :data-version-id="activeVersion.id" :data-version-number="activeVersion.number">
+          <div class="chat-vh-bar">
+            <div class="chat-vh-meta">
+              <strong class="chat-vh-title">第 {{ activeVersion.number }} 版 · {{ activeVersionKind }}</strong>
+              <span
+                :class="['chat-vh-status', 'tone-' + activeVersionStatusTone]"
+                :title="activeVersionSettled && activeVersionOriginalStatus !== activeVersionStatusText ? `原状态：${activeVersionOriginalStatus} · 已结算` : activeVersionStatusText"
+              >{{ activeVersionStatusText }}</span>
+            </div>
+            <div
+              v-if="versionEntries.length > 1"
+              class="chat-vh-nav"
+              role="group"
+              aria-label="切换历史版本"
+              @keydown.left.prevent="stepVersion(-1)"
+              @keydown.right.prevent="stepVersion(1)"
+            >
+              <button type="button" class="chat-vh-btn" :disabled="activeVersionIndex <= 0" aria-label="上一版" title="上一版" @click="stepVersion(-1)"><Icon name="back" :size="13" /></button>
+              <span class="chat-vh-count" aria-live="polite">{{ activeVersionIndex + 1 }}/{{ versionEntries.length }}</span>
+              <button type="button" class="chat-vh-btn" :disabled="activeVersionIndex >= versionEntries.length - 1" aria-label="下一版" title="下一版" @click="stepVersion(1)"><Icon name="right" :size="13" /></button>
+            </div>
+          </div>
+          <div v-if="activeVersionBody" class="chat-vh-body">
+            <MessageText :text="activeVersionBody" :archive-base="archiveBase" />
+          </div>
+        </div>
         <template v-else-if="bodyText">
           <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
             <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="bodyText" :report="!!message.delivery" :streaming="message.streaming" :archive-base="archiveBase" />
@@ -738,6 +823,24 @@ onBeforeUnmount(() => {
 .chat-bubble-link > .icon-svg { flex: none; opacity: .85; }
 .chat-bubble-link > .icon-svg:last-child { color: var(--faint); }
 .chat-bubble-link > .badge { flex: none; }
+.chat-version-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; min-width: 0; max-width: 100%; }
+.chat-vh-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; min-width: 0; max-width: 100%; }
+.chat-vh-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; max-width: 100%; flex: 1 1 auto; }
+.chat-vh-title { min-width: 0; max-width: 100%; color: var(--text); font-size: 13px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.chat-vh-status { flex: 0 1 auto; max-width: 100%; padding: 1px 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 550; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-vh-status.tone-ok { background: var(--ok-soft, color-mix(in srgb, var(--ok) 14%, transparent)); color: var(--ok); }
+.chat-vh-status.tone-warn { background: var(--warn-soft, color-mix(in srgb, var(--warn) 14%, transparent)); color: var(--warn); }
+.chat-vh-status.tone-info { background: var(--accent-softer); color: var(--accent-text); }
+.chat-vh-status.tone-danger { background: var(--danger-soft); color: var(--danger); }
+.chat-vh-nav { flex: none; display: inline-flex; align-items: center; gap: 2px; margin-left: auto; max-width: 100%; padding: 1px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
+.chat-vh-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; min-width: 22px; min-height: 22px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--text-2); }
+.chat-vh-btn:hover:not(:disabled) { background: var(--accent-softer); color: var(--accent); }
+.chat-vh-btn:disabled { opacity: .35; cursor: default; }
+.chat-vh-count { padding: 0 4px; color: var(--text-2); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chat-vh-body { min-width: 0; max-width: 100%; overflow-anchor: none; }
+.chat-vh-body :deep(.message-text) { font-size: 13.5px; line-height: 1.55; }
+.chat-vh-body :deep(.markdown > :first-child), .chat-vh-body :deep(p:first-child) { margin-top: 0; }
+.chat-vh-body :deep(.markdown > :last-child), .chat-vh-body :deep(p:last-child) { margin-bottom: 0; }
 .chat-version-link { justify-self: start; width: auto; max-width: 100%; margin: 0; padding-inline: 7px; background: var(--accent-softer); font-variant-numeric: tabular-nums; }
 .chat-decisions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
 .chat-decision { display: grid; gap: 4px; min-height: 36px; height: auto; padding: 8px 12px; text-align: left; white-space: normal; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text-1); }
@@ -777,6 +880,7 @@ onBeforeUnmount(() => {
   .chat-message.user.continued .chat-heading { align-self: flex-end; }
   .chat-message.continued .chat-reply { min-height: 36px; }
   .chat-bubble-link, .chat-topic-header { min-height: 38px; padding-top: 4px; padding-bottom: 4px; }
+  .chat-vh-btn { width: 28px; height: 28px; min-width: 28px; min-height: 28px; }
   .chat-export-toggle, .chat-export-menu button { min-height: 38px; }
 }
 @media (max-width: 767px) {

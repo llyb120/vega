@@ -1290,6 +1290,7 @@ export class Engine {
       },
       groups: {
         post: (group, employeeId, message, wake) => this.groups.post(group, employeeId, message, wake),
+        upsertPost: (group, employeeId, noticeId, build, wake) => this.groups.upsertPost(group, employeeId, noticeId, build, wake),
         novaVerificationNotice: (...args) => this.groups.novaVerificationNotice(...args),
         taskContext: (groupId, employeeId, requestSeq) => this.groups.taskContext(groupId, employeeId, requestSeq),
         changed: (groupId) => this.groups.changed(groupId),
@@ -3609,7 +3610,7 @@ export class Engine {
                   : `该任务已封存（原状态：${focusedTask.sealedFrom || "sealed"}），不可原地恢复、续做或重新派发；仅在用户明确要求重新执行时另行处理，不要调用 resume。`;
               }
               else if (focusedTask.status === "failed") focusedGuidance = `该任务已失败，默认允许调用 employee_task_manage(resume) 原地继续，或调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
-              else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止，默认允许调用 employee_task_manage(resume) 原地继续，除非用户明确指明开新任务或新分支。`;
+              else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止并冻结，不可原地 resume；若用户要求继续、调整方向或重新做，请调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开新任务帧。`;
               else if (focusedTask.status === "approval") focusedGuidance = focusedTask.partialDelivery
                 ? `该任务正在等待部分交付确认（status=approval）：如用户要批准接受当前成果，请引导用户在界面审批卡上点击批准；如用户补充了新前提或材料要求继续原任务，可调用 employee_task_manage(resume) 取消部分交付并原地续做（不会跳过未完成步骤）。`
                 : `该任务正在等待用户显式操作审批（status=approval），严禁调用 employee_task_manage(resume) 或 answer 绕过审批；请引导用户在界面审批卡上点击批准/拒绝，或在用户明确要求另起新任务时调用 employee_task_create。`;

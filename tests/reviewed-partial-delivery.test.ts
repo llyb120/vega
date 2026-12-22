@@ -272,10 +272,13 @@ test("adjacent retries reuse a version, edited files get a new reply, rollback t
   assert.equal(new Set(versions.map(v => v.id)).size, 3);
   assert(!JSON.stringify(versions).includes(one));
   const messages = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
-  assert.deepEqual(messages.map(m => m.deliveryVersion?.id), versions.map(v => v.id));
-  assert(messages.every(m => m.topicTaskId === f.id && !m.delivery && !m.files && !m.text?.includes("表格第")));
-  assert.match(messages[0].text!, /初稿/);
-  assert.match(messages[1].text!, /修订稿/);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].deliveryVersion?.id, versions[2].id);
+  assert.deepEqual(messages[0].deliveryVersionHistory?.map(v => v.id), versions.map(v => v.id));
+  assert(messages.every(m => m.topicTaskId === f.id && !m.delivery && !m.files && !JSON.stringify(m).includes("表格第")));
+  assert.equal(messages[0].deliveryVersionHistory?.[0].number, 1);
+  assert.equal(messages[0].deliveryVersionHistory?.[1].number, 2);
+  assert.match(messages[0].text!, /修订稿/);
   assert.equal(await f.emp.deliveryVersion(f.id, "unknown"), undefined);
   for (const [i, v] of versions.entries()) {
     const detail = await f.emp.deliveryVersion(f.id, v.id);
@@ -387,7 +390,8 @@ test("evidence-only retries keep the original public draft and each actual revis
   const drafts = (await f.task()).deliveryVersions!;
   assert.deepEqual(drafts.map(v => v.number), [1, 2]);
   const messages = (await f.store.messages(f.chat.id)).filter(m => m.deliveryVersion);
-  assert.deepEqual(messages.map(m => m.deliveryVersion?.id), drafts.map(v => v.id));
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0].deliveryVersionHistory?.map(v => v.id), drafts.map(v => v.id));
 });
 
 test("unrelated fresh reads cannot reset the same unresolved issue forever", async t => {
@@ -503,6 +507,8 @@ test("a decision sent directly for review is held before the judge, with no dupl
 
 test("ordinary comparisons, examples, credentials and partial approvals never become inferred choices", async () => {
   const { deliveryChoice } = await import("../server/core/delivery-questions");
+  const short = deliveryChoice("**请你拍板**\n需要调整吗？ 有两个方案：\n方案 A：是\n方案 B：否");
+  assert.deepEqual(short?.assist.options?.map(o => o.label), ["A. 是", "B. 否"]);
   for (const report of [proseDecision.replace("需要你定的一件事", "可选方案"), "~~~\n" + proseDecision + "\n~~~",
     proseDecision.replace(/^/gm, "> "), proseDecision.replace("保持现状", "提供验证码"),
     proseDecision.replace("修改组件", "接受部分交付"), proseDecision.replace("2. ", "3. ")])

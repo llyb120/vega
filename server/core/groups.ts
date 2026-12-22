@@ -3,7 +3,7 @@ import { filterRetiredRows, modelHistoryMessage, modelHistoryRows, retiredContex
 import { interimDisplay, currentInterim } from "./interim-delivery";
 import { alignmentEnabled, requirementView } from "./requirement-alignment";
 import type { Engine } from "./engine";
-import { ended, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
+import { ended, isScheduleTemplate, type Employee, type GroupAuthor, type Task, type TaskGroup } from "./employee";
 import { check } from "./auth";
 import { isUnreadMessage, type Message, type Session } from "./store";
 import { nameKey, parseMentions } from "./names";
@@ -85,7 +85,9 @@ type Receipt = {
 type Topic = { employeeId: string; task: Task };
 type TopicLookup = { topic?: Topic; deletedTaskId?: string };
 type TopicFallback = { deletedTaskId?: string; terminalTopic?: Topic };
-const isTerminalTaskStatus = (status: string) => ["done", "cancelled", "sealed"].includes(status);
+const isTerminalTask = (task: Pick<Task, "status" | "schedule" | "scheduleTemplateId">) =>
+  ["done", "cancelled", "sealed"].includes(task.status) ||
+  (task.status === "stopped" && !isScheduleTemplate(task));
 const receiptId = (groupId: string, seq: number, targetId: string) => [groupId, seq, targetId].join(":");
 const intentRecordId = (groupId: string, seq: number) => [groupId, seq].join(":");
 function manualOnly(group: Group, people: Person[]) {
@@ -934,6 +936,60 @@ export class Groups {
     if (extra.length && !message.stepOutput) this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
     return true;
   }
+  /** Insert or update a task notice row in place inside a group chat without duplicating messages. */
+  async upsertPost(
+    task: TaskGroup,
+    employeeId: string,
+    noticeId: string,
+    build: (existing?: Message) => Message | null | undefined,
+    wake: boolean,
+  ) {
+    const group = await this.get(task.groupId);
+    if (!group || !group.employees.some((e) => e.id === employeeId)) return false;
+    const result = await this.store.upsertTaskNotice(group.session, noticeId, async (existing) => {
+      const next = build(existing);
+      if (!next) return undefined;
+      for (const file of next.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
+      if (typeof next.stepOutput === "object")
+        for (const file of next.stepOutput.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
+      const topicTaskId = next.topicTaskId ?? (next.tasks?.length === 1 ? next.tasks[0].id : undefined);
+      return {
+        ...next,
+        groupEvent: "receipt",
+        delegation: undefined,
+        quote: undefined,
+        topicTaskId,
+        author: existing?.author || await this.author(employeeId),
+        hop: existing?.hop ?? task.hop,
+      };
+    });
+    if (!result) return true;
+    const { row: saved, updated } = result;
+    this.store.afterCommit(() => {
+      for (const user of group.users) this.engine.emit({
+        type: "group_changed",
+        targetUser: user,
+        data: {
+          groupId: group.id,
+          messageSeq: saved.seq,
+          ...(updated ? { messageUpdated: true } : {}),
+          unreadDelta: updated ? 0 : (isUnreadMessage(saved, user) ? 1 : 0),
+          chatSession: group.session,
+          row: saved,
+        },
+      });
+      if (!updated && saved.author?.kind === "employee") {
+        this.engine.employeeMessage(saved.author.id, group.session, saved, { id: group.id, name: group.name });
+      }
+    });
+    if (!updated) {
+      const extra = wake && task.requester.kind === "employee" && task.requester.id !== employeeId ? [task.requester.id] : [];
+      if (extra.length && !saved.stepOutput) {
+        this.store.afterCommit(() => void this.dispatch(group.id, saved, extra).catch((error) => this.report(group.id, error)));
+      }
+    }
+    return true;
+  }
   /** Resolve host metadata against the durable group timeline. Never authorize from rendered history,
    * narrator prose, task instructions, a client-supplied author or the owner of the hidden session. */
   private async authority(session: string, request: Message["group"]) {
@@ -1724,6 +1780,7 @@ export class Groups {
           employeeName: topicOwnerName,
           text: cut(String(candidateTopic.task.text || ""), 200),
           ...(candidateTopic.task.waiting ? { waiting: cut(String(candidateTopic.task.waiting), 200) } : {}),
+          ...(isScheduleTemplate(candidateTopic.task) ? { isScheduleTemplate: true } : {}),
           explicit: explicitTopic,
         },
       } : {}),
@@ -1805,7 +1862,7 @@ export class Groups {
         if (candidateIntent === "status" || (candidateIntent === "answer" && candidateTopic.task.status === "waiting")) {
           topic = candidateTopic;
         } else if (candidateIntent === "manage") {
-          if (!isTerminalTaskStatus(candidateTopic.task.status)) {
+          if (!isTerminalTask(candidateTopic.task)) {
             topic = candidateTopic;
           } else {
             terminalTopic = candidateTopic;
@@ -1916,7 +1973,7 @@ export class Groups {
     const recent = recentLookup.topic;
     const recentOwner = recent ? employees.find((p) => p.id === recent.employeeId) : undefined;
     const recentTaskHint = recent && recentOwner
-      ? `[${recent.task.group?.requester.id === message.actorId ? "发信人最近任务参考" : "群内共享任务参考"}（仅当新消息是在追问或操作此任务时关联；若是新问题请勿关联${isTerminalTaskStatus(recent.task.status) ? "；该任务已终结，不可 manage/resume，要求执行或修复请归 work" : ""}）] ${recent.task.id}，负责人「${recentOwner.name}」（${recentOwner.id}），状态 ${recent.task.status}，内容：${cut(String(recent.task.text || ""), 80)}${recent.task.waiting ? `，等待回复：${cut(String(recent.task.waiting), 80)}` : ""}`
+      ? `[${recent.task.group?.requester.id === message.actorId ? "发信人最近任务参考" : "群内共享任务参考"}（仅当新消息是在追问或操作此任务时关联；若是新问题请勿关联${isTerminalTask(recent.task) ? "；该任务已终结，不可 manage/resume，要求执行或修复请归 work" : ""}）] ${recent.task.id}，负责人「${recentOwner.name}」（${recentOwner.id}），状态 ${recent.task.status}，内容：${cut(String(recent.task.text || ""), 80)}${recent.task.waiting ? `，等待回复：${cut(String(recent.task.waiting), 80)}` : ""}`
       : recentLookup.deletedTaskId
         ? "[任务状态提示] 最近的关联任务已被删除；如新消息要求执行、修复或排查，请归 work（新建独立任务），不得归 manage。"
         : undefined;
@@ -1960,10 +2017,10 @@ export class Groups {
     const recentMatchesChosen = !!recent && chosen.some((p) => p.id === recent.employeeId);
     const topic = recentMatchesChosen && (
       decision.intent === "status" ||
-      (decision.intent === "manage" && !isTerminalTaskStatus(recent.task.status)) ||
+      (decision.intent === "manage" && !isTerminalTask(recent.task)) ||
       (decision.intent === "answer" && recent.task.status === "waiting")
     ) ? recent : undefined;
-    const terminalTopic = recentMatchesChosen && decision.intent === "manage" && isTerminalTaskStatus(recent.task.status)
+    const terminalTopic = recentMatchesChosen && decision.intent === "manage" && isTerminalTask(recent.task)
       ? recent : undefined;
     const topicFallback = recentLookup.deletedTaskId || terminalTopic
       ? { deletedTaskId: recentLookup.deletedTaskId, terminalTopic } : undefined;
@@ -2055,7 +2112,7 @@ export class Groups {
     if (human && (intent === "work" || intent === "manage")) {
       if (bound) {
         if (bound.employeeId === member.id) {
-          const followUp = isTerminalTaskStatus(bound.task.status);
+          const followUp = isTerminalTask(bound.task);
           mode = followUp && canStart ? "work" : "manage";
         }
       } else if (!trigger.newTask && (intent === "manage" || trigger.taskRefs?.length)) {
@@ -2066,7 +2123,7 @@ export class Groups {
           let anyLive = false;
           for (const ref of memberTaskRefs) {
             const entry = refRows.get(ref.id);
-            if (entry && entry.employee === member.id && entry.task.group?.groupId === group.id && !isTerminalTaskStatus(entry.task.status)) {
+            if (entry && entry.employee === member.id && entry.task.group?.groupId === group.id && !isTerminalTask(entry.task)) {
               anyLive = true;
               break;
             }
@@ -2105,7 +2162,7 @@ export class Groups {
                   resolvedDecision?.teamwork &&
                   t.group?.requester.kind === "employee" &&
                   t.group.requester.id === member.id &&
-                  !isTerminalTaskStatus(t.status),
+                  !isTerminalTask(t),
                 );
               } catch { return false; }
             });
@@ -2162,7 +2219,7 @@ export class Groups {
     const degradedNote = degradedFrom === "deleted"
       ? "\n[原关联任务已删除] 原先关联的任务已被删除，不再存在可续做的原任务；若本次消息需要实际执行，请直接用 employee_task_create 新建独立任务帧（不要传 parentTaskId，切勿将本次请求归入其他无关的历史任务链）。"
       : degradedFrom === "terminal"
-        ? "\n[前序任务已终结] 前序任务已结项/取消/封存，不可原地续做；仅当本次确属同一需求的延续修改时才基于该任务建链，若是独立新问题或不同对象，请直接用 employee_task_create 新建独立任务帧（不要传 parentTaskId）。"
+        ? "\n[前序任务已终结] 前序任务已结项/停止/取消/封存，不可原地续做；仅当本次确属同一需求的延续修改时才基于该任务建链，若是独立新问题或不同对象，请直接用 employee_task_create 新建独立任务帧（不要传 parentTaskId）。"
         : degradedFrom === "no_active"
           ? "\n[无进行中关联任务] 当前群聊没有对应的在办任务可原地续做；若本次消息需要实际执行，请直接用 employee_task_create 新建独立任务帧（不要传 parentTaskId，切勿强行挂入无关历史任务链）。"
           : "";

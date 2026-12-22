@@ -7,6 +7,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { canChainFrom, type Task } from "../server/core/employee";
+import { annotationDocument } from "../shared/artifact-annotations";
 import { setWorkPrinciples } from "../server/core/work-principles";
 import { chromeCall, employeeCall } from "./public-call";
 
@@ -230,8 +231,44 @@ test("canChainFrom and stopped vs done/cancelled/sealed control boundaries", asy
     await assert.rejects(f.employee.control({ action: "resume", id: job.id, text: "继续" }), /Use explicit approval or a new task/);
 
     await set({ status: "stopped" });
+    await assert.rejects(
+      f.employee.control({ action: "resume", id: job.id }),
+      /已停止的任务不可原地恢复/,
+    );
+    await assert.rejects(
+      f.employee.control({ action: "resume", id: job.id, text: "继续原任务" }),
+      /已停止的任务不可原地恢复/,
+    );
+    assert.equal(await status(), "stopped", "stopped non-template tasks are frozen like cancelled tasks");
+
+    // Annotating a stopped task's step output spawns a linked retry frame instead of modifying it in place.
+    await set({ stepOutputs: [{ step: 1, label: "阶段产物", text: "阶段走查结果" }] });
+    const stoppedSnap = f.employee.task(await f.employee.state(), job.id);
+    const { plain } = annotationDocument(stoppedSnap, 0, f.employee.employeeId);
+    const annotated = await f.employee.control(
+      {
+        action: "annotate",
+        id: job.id,
+        review: {
+          mode: "regenerate",
+          target: 0,
+          version: 0,
+          notes: [{ start: 0, quote: plain.slice(0, 6), comment: "按新口径重做" }],
+        },
+      },
+      undefined,
+      true,
+      undefined,
+      { source: "ui_control", actorId: "owner", actorName: "owner" },
+    );
+    assert.ok(annotated.id && annotated.id !== job.id, "annotating a stopped task creates a new task frame");
+    assert.equal(annotated.edgeKind, "retry");
+    assert.equal(annotated.retryOf, job.id);
+    assert.equal(await status(), "stopped", "original stopped task remains frozen after annotate");
+
+    await set({ status: "failed" });
     await f.employee.control({ action: "resume", id: job.id, text: "继续原任务" });
-    assert.equal(await status(), "queued", "stopped tasks keep their existing supplement behavior");
+    assert.equal(await status(), "queued", "failed tasks keep their existing supplement behavior");
   } finally { await f.engine.close(); await f.store.close(); }
 });
 

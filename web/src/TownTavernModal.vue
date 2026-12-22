@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import Icon from "./Icon.vue";
 import ChatMessage from "./ChatMessage.vue";
 import { theme } from "./theme.js";
+import { foldDeliveryVersionMessages } from "../../shared/delivery-version-history";
 
 const props = defineProps({
   api: Function,
@@ -31,7 +32,10 @@ const sendingLog = ref(false);
 const logScroll = ref(null);
 
 const empMap = computed(() => new Map((props.employees || []).map((e) => [e.id, e])));
-const recentMessages = computed(() => (props.messages || []).slice(-80));
+const recentMessages = computed(() => foldDeliveryVersionMessages((props.messages || []).slice(-80), {
+  taskById: props.workTaskLookup,
+  taskStatus: props.taskStatus,
+}));
 
 function scrollToBottom() {
   void nextTick(() => {

@@ -28,17 +28,17 @@ export function deliveryChoice(report: string) {
   const options: TaskAssistOption[] = [];
   for (const line of reportLines(report)) {
     if (!active) {
-      active = /^(?:#{1,6}\s*)?(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:需(?:要)?|请|等)(?:你|您|用户)(?:来)?(?:定|决定|决策|拍板|选择|确认)(?:的)?(?:一件事|一个问题|一项|的事|事项)?[：:]?$/.test(line);
+      active = /^(?:#{1,6}\s*)?(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:需(?:要)?|请|等)(?:你|您|用户)(?:来)?(?:定|决定|决策|拍板|选择|确认)(?:的)?(?:一件事|一个问题|一项|事|事项)?[：:]?$/.test(line);
       continue;
     }
     const plain = line.replace(/\x60([\w.-]+)\x60/g, "$1");
     if (!question) {
-      const title = plain.match(/^([^?？]{1,139}[?？])(?:[一二两三四五六七八几\d]+种(?:做法|方案|选择)[：:]?)?$/)?.[1];
+      const title = plain.match(/^([^?？]{1,139}[?？])\s*(?:有?[一二两三四五六七八几\d]+(?:种|个)(?:做法|方案|选择|选项)[：:]?)?$/)?.[1];
       if (!interimLine(title, 140) || privateOrApproval.test(title)) return;
       question = title;
       continue;
     }
-    const hit = plain.match(/^(?:[-+*]\s+)?([A-Z]|\d+)[.．、)）]\s*(.+)$/);
+    const hit = plain.match(/^(?:[-+*]\s+)?(?:方案\s*)?([A-Z]|\d+)[.．、)）:：]\s*(.+)$/);
     if (!hit) {
       if (!plain || /^#{1,6}\s|^(?:你|您|请|如果|若|不说|默认|没有回复)/.test(plain)) break;
       return; // Do not silently drop a continuation or an unsupported option.
@@ -46,7 +46,7 @@ export function deliveryChoice(report: string) {
     const [, id, text] = hit;
     const expected = options[0]?.label.startsWith("A.") || (!options.length && id === "A")
       ? String.fromCharCode(65 + options.length) : String(options.length + 1);
-    if (id !== expected || options.length >= 8 || !interimLine(text, 300) ||
+    if (id !== expected || options.length >= 8 || !interimLine(id + ". " + text, 304) ||
         privateOrApproval.test(text) || /部分交付|直接交付|放弃验收|跳过复核|接受草稿/.test(text)) return;
     const split = text.search(/[：:]/);
     const label = (split > 0 ? text.slice(0, split) : text).trim();
