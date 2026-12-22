@@ -3606,7 +3606,7 @@ export class Engine {
                   : `该任务已封存（原状态：${focusedTask.sealedFrom || "sealed"}），不可原地恢复、续做或重新派发；仅在用户明确要求重新执行时另行处理，不要调用 resume。`;
               }
               else if (focusedTask.status === "failed") focusedGuidance = `该任务已失败，默认允许调用 employee_task_manage(resume) 原地继续，或调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
-              else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止，默认允许调用 employee_task_manage(resume) 原地继续，除非用户明确指明开新任务或新分支。`;
+              else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止（status=stopped）：仅当用户要求按原计划无修改断点继续时，调用 employee_task_manage(resume) 且不带 supplement；凡用户提出新要求、补充范围、改方向、重核或重做，禁止原地 resume 覆盖，请调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开新任务帧。`;
               else if (focusedTask.status === "approval") focusedGuidance = focusedTask.partialDelivery
                 ? `该任务正在等待部分交付确认（status=approval）：如用户要批准接受当前成果，请引导用户在界面审批卡上点击批准；如用户补充了新前提或材料要求继续原任务，可调用 employee_task_manage(resume) 取消部分交付并原地续做（不会跳过未完成步骤）。`
                 : `该任务正在等待用户显式操作审批（status=approval），严禁调用 employee_task_manage(resume) 或 answer 绕过审批；请引导用户在界面审批卡上点击批准/拒绝，或在用户明确要求另起新任务时调用 employee_task_create。`;

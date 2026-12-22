@@ -230,8 +230,13 @@ test("canChainFrom and stopped vs done/cancelled/sealed control boundaries", asy
     await assert.rejects(f.employee.control({ action: "resume", id: job.id, text: "继续" }), /Use explicit approval or a new task/);
 
     await set({ status: "stopped" });
-    await f.employee.control({ action: "resume", id: job.id, text: "继续原任务" });
-    assert.equal(await status(), "queued", "stopped tasks keep their existing supplement behavior");
+    await assert.rejects(
+      f.employee.control({ action: "resume", id: job.id, text: "补充新需求" }),
+      /已停止的任务不可原地追加新要求/,
+    );
+    assert.equal(await status(), "stopped");
+    await f.employee.control({ action: "resume", id: job.id });
+    assert.equal(await status(), "queued", "stopped tasks keep pure breakpoint resume without supplement");
   } finally { await f.engine.close(); await f.store.close(); }
 });
 

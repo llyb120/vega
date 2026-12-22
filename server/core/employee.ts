@@ -5635,7 +5635,9 @@ export class Employee {
                   ...(lastOld.chainId ? { chainId: lastOld.chainId } : {}),
                   next: ["done", "cancelled", "sealed"].includes(lastOld.status)
                     ? "这是已结束任务（已完成/已取消/已封存，不可重启）；如需基于它接续或开分支重做，请传 parentTaskId，如需全新独立任务请换新 dedupeKey 或用 /new。"
-                    : "这是已停止/失败的已有任务，本次创建没有自动续做；请核对原目标和用户意图，按状态用 employee_task_manage 的 resume 继续，或传 parentTaskId 开分支重做。",
+                    : lastOld.status === "stopped" && !isScheduleTemplate(lastOld)
+                      ? "这是已停止的已有任务，本次创建没有自动续做；如需无修改断点继续请调用 employee_task_manage(resume) 且不带补充内容，如有新要求或改方向请传 parentTaskId(relation='retry') 开新任务帧。"
+                      : "这是已停止/失败的已有任务，本次创建没有自动续做；请核对原目标和用户意图，按状态用 employee_task_manage 的 resume 继续，或传 parentTaskId 开分支重做。",
                 };
               }
               assert(
@@ -7630,6 +7632,13 @@ export class Employee {
             assert(target.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
             assert(target.status !== "cancelled", "已取消的任务不可原地恢复；如需重新做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开分支重做。");
             assert(target.status !== "approval" || !!target.partialDelivery, "Use explicit approval or a new task");
+            const text = rawText.replace(/\r\n?/g, "\n").trim();
+            const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
+            const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
+            assert(
+              target.status !== "stopped" || isScheduleTemplate(target) || duplicate,
+              "已停止的任务不可原地追加新要求；如需按原计划无修改断点继续，请不带补充内容调用 resume（或在界面点「继续任务」）；如有新要求、改方向或重做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开新任务帧。",
+            );
             const cancelledPartialApproval = target.status === "approval" && !!target.partialDelivery;
             if (cancelledPartialApproval) {
               await this.discardPartialOffer(target);
@@ -7638,12 +7647,9 @@ export class Employee {
               target.approval = "";
               target.settlePreferred = false;
             }
-            const text = rawText.replace(/\r\n?/g, "\n").trim();
             delete target.reviewHold;
             delete target.reviewFailures;
             await this.discardUnverifiedDraft(target);
-            const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
-            const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
             if (!duplicate) {
               delete target.approvedPartial;
               target.answer = reviewAnswer(target) + "\n用户补充：" + rawText;
@@ -7752,7 +7758,7 @@ export class Employee {
             const review = saveArtifactReview(t, a.review, this.employeeId);
             const regenerate = a.review.mode === "regenerate";
             const instruction = annotationInstruction(t, review, regenerate);
-            if (t.status !== "done") {
+            if (t.status !== "done" && t.status !== "stopped") {
               // Same revision, live steer and stale completion protection as a chat supplement.
               const res = await applySupplementToTask(t, instruction + "\n" + annotationContext(t, [review]));
               return { ...res, review };
@@ -8263,9 +8269,11 @@ export class Employee {
                 reviewFollowUp || a.confirmed === true,
                 "Explicit confirmation required to redispatch as a NEW task",
               );
-              const relation: TaskEdgeKind = reviewFollowUp ? "follow_up" : ["follow_up", "retry", "fork", "subtask"].includes(a.relation)
-                ? a.relation
-                : t.status === "done" ? "follow_up" : "retry";
+              const relation: TaskEdgeKind = reviewFollowUp
+                ? (t.status === "done" ? "follow_up" : "retry")
+                : ["follow_up", "retry", "fork", "subtask"].includes(a.relation)
+                  ? a.relation
+                  : t.status === "done" ? "follow_up" : "retry";
               const chainMeta = this.attachToChain(s, t, relation, reviewFollowUp ? undefined : a.branchLabel);
               const base = chainMeta.parentId ? s.tasks.find((item) => item.id === chainMeta.parentId) : undefined;
               const bound = reviewFollowUp && t.execution

@@ -248,7 +248,7 @@ test("stopped legacy computer task resumes without reviving retired caller work"
     await stopping;
     assert.equal(job.status, "stopped");
     assert.equal((await store.session(work)).sceneStack?.[0]?.resume, "回到原场景写出完整清单正文", "stop keeps the caller frame");
-    await employee.control({ action: "resume", id: job.id, text: "请继续" });
+    await employee.control({ action: "resume", id: job.id });
     job = await segment(employee.task(await employee.state(), job.id));
     assert.equal(job.status, "done");
     assert.equal(phase, 4);
