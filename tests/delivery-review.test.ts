@@ -551,7 +551,8 @@ test("long evidence can point a recheck at an unsampled expert receipt without r
     assert.deepEqual(inputs[1].receipts[0].probes, ["includes('4,300')"]);
     assert.match(inputs[1].receipts[0].result, /hasTotal:false/);
     const bundle = browserObservations(await store.messages(stage.id), stage.id, "核对金额", "原始记录");
-    assert(bundle.length <= 12 && bundle.length > 0);
+    assert.equal(bundle.length, 33);
+    assert(bundle.some(p => p.ref === stage.id + "#2"));
     assert(!bundle.some(p => [stage.id + "#3", stage.id + "#4"].includes(p.ref)));
   } finally { await store.close(); }
 });
@@ -672,6 +673,22 @@ test("expert evidence keeps visible alternatives, their exact page and a separat
   assert(bundle.every(x => x.lastSeenUrl === url));
   assert.match(bundle[0].excerpt, /Alpha \(latest\)\nAlpha 1214/);
   assert.match(bundle[1].excerpt, /Alpha 1101/);
+});
+
+test("browser handoff preserves late pages and every extract without copying full documents", () => {
+  const rows: Message[] = Array.from({ length: 40 }, (_, i) => ({
+    role: "tool", seq: i + 1, name: "browser_tabs",
+    text: JSON.stringify({ tab: "t", url: "https://example.test/" + i,
+      text: (i === 39 ? "会员服务协议的适用范围" : "搜索结果") + "内容".repeat(1000) }),
+  }));
+  rows.push({ role: "tool", seq: 41, name: "browser_eval", text: '{"tab":"t","value":"协议补充条款"}' },
+    { role: "tool", seq: 42, name: "browser_eval", text: "secret", privateResultRef: "private" },
+    { role: "tool", seq: 43, name: "browser_eval", text: "failed", error: true });
+  const items = browserObservations(rows, "stage", "会员服务协议", "适用范围");
+  assert.deepEqual(items.map(p => p.ref), rows.slice(0, 41).map(m => "stage#" + m.seq));
+  assert.match(items[39].excerpt, /会员服务协议/);
+  assert.equal(items[40].lastSeenUrl, "https://example.test/39");
+  assert(items.reduce((n, p) => n + [...p.excerpt].length, 0) <= 16000);
 });
 
 test("main message citations expand the exact comparison and complete rows on an evidence-only retry", async () => {

@@ -424,9 +424,17 @@ export function browserObservations(rows: readonly Readonly<Message>[], stage: s
   const byProof = new Map(pages.map(p => [p.proof, p]));
   const evals = sources.filter(p => p.tool === "browser_eval");
   const { matches } = linkEvidence(task, result, "", evals, raw);
-  return [...new Set([...byProof.keys(), ...matches.keys(), ...evals.slice(-8).reverse()])].slice(0, 12)
-    .map(p => ({ ref: p.ref, lastSeenUrl: byProof.get(p)?.url || p.lastSeenUrl,
-      excerpt: byProof.get(p)?.text ?? matches.get(p)?.excerpt ?? p.result, probes: p.probes }));
+  // Bound preview text, never the index. An older extraction may be the only
+  // record of a fact even when a later visit to that URL scored higher.
+  const index = new Set([...byProof.keys(), ...matches.keys(), ...evals.reverse()]);
+  const width = Math.floor(16000 / Math.max(1, index.size));
+  return Array.from(index, p => {
+    const page = byProof.get(p);
+    const text = page?.text ?? matches.get(p)?.excerpt ?? p.result;
+    const chars = Array.from(text);
+    const excerpt = chars.length <= width ? text : width ? chars.slice(0, width - 1).join("") + "…" : "";
+    return { ref: p.ref, lastSeenUrl: page?.url || p.lastSeenUrl, excerpt, probes: p.probes };
+  });
 }
 
 // Only associate simple invocations with unambiguous paths. A file name in a
