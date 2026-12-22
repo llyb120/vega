@@ -246,3 +246,54 @@ test("a verifier pass cannot supply missing or stale test evidence to the delive
     assert.deepEqual(observed.sort(),[1,2]);
   } finally { await store.close(); }
 });
+
+test("a long explanation never changes the verdict or consumes a verifier retry", async () => {
+  const d = parseDesign(draft("existingApi"), 3);
+  const e = { revision: "same", proofs: [] };
+  for (const status of ["aligned", "deviation", "unverified"] as const) {
+    for (const note of ["x".repeat(180)+"。", "x".repeat(187), "🌎".repeat(239)+"。", "start"+"a".repeat(300)+"end"]) {
+      const r = await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[{id:"D1",status,note}]}),
+        async()=>assert.fail("no correction needed"));
+      const f = r.review.findings[0];
+      assert.equal(f.status,status);
+      assert.ok([...f.note].length<=240);
+      if ([...note].length<=240) assert.equal(f.note,note);
+      else assert.match(f.note,/^start.*….*end$/);
+    }
+  }
+  for (const note of [null, "", " ", 42])
+    await assert.rejects(reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[{id:"D1",status:"aligned",note}]})),/缺少有效说明/);
+});
+
+test("supplemental reads reuse a successful consult, but a conflicting read, edit or unresolved finding needs verification", async t => {
+  const store = await Store.open(":memory:");
+  t.after(()=>store.close());
+  const root = await store.newSession({taskId:"t",employeeId:"dev",codingDesignV2:true,cwd:tmpdir()});
+  const task = {id:"t",workSession:root.id,profile:"coding",status:"running",text:"Use existingApi",workKind:"coding",
+    owner:{name:"test",token:""},cwd:tmpdir(),createdAt:1} as Task;
+  store.employeeTask=async()=>({task} as any);
+  let calls=0;
+  const make=()=>new CodingAdviserGate(store,root,async role=>{
+    if (role==="planner") return draft("existingApi");
+    calls++;
+    return JSON.stringify({findings:[review("D1",calls===2?"unverified":"aligned",[])]});
+  },new Redactor(),()=>true);
+  await make().prepare(task,control);
+  const result=await make().consult(task,{id:"c",name:"consult",arguments:{role:"verifier",question:"Check the call"}},control);
+  assert.equal(result.codingAdvice?.status,"reviewed");
+  let seq=0;
+  const append=async (name:string,text:string)=>{
+    const id="c"+(++seq);
+    await store.append(root.id,{role:"assistant",calls:[{id,name,arguments:{path:"src/a.ts"}}]});
+    await store.append(root.id,{role:"tool",callId:id,name,text});
+    return (await make().before(task,close("ready"),control))?.value.code;
+  };
+  for (const read of ["2|return existingApi()", "1|function f(){\n2|return existingApi()", "3|}"])
+    assert.equal(await append("read",read),"coding_review_ready");
+  assert.equal(calls,1);
+  assert.equal(await append("read","2|return changedApi()"),"coding_verifier_gaps");
+  assert.equal(await append("read","4|export function helper(){}"),"coding_review_ready");
+  assert.equal(calls,3);
+  assert.equal(await append("edit","+2 return existingApi()"),"coding_review_ready");
+  assert.equal(calls,4);
+});

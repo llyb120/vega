@@ -248,7 +248,7 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
     assert.equal(verifierReadCode, true);
     assert.equal(verifierSawPlannerHistory, true);
     assert.equal(plannerCalls, 2);
-    assert.equal(verifierCalls, 2, "verifier runs on proactive consult and re-checks cleanly after main readback");
+    assert.equal(verifierCalls, 1, "main readback must reuse the proactive verdict while still running the independent audit");
     assert.equal(audits, 1);
     assert.match(await readFile(targetFile, "utf8"), /meme_types/);
 
@@ -258,8 +258,8 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
     const shared = children[0]!;
     assert.equal(shared.readOnly, true);
     assert.match(shared.title, /^\[规划与验证\]/);
-    assert.equal(shared.phaseRuns?.length, 4);
-    assert.deepEqual(shared.phaseRuns?.map((r) => r.role), ["planner", "planner", "verifier", "verifier"]);
+    assert.equal(shared.phaseRuns?.length, 3);
+    assert.deepEqual(shared.phaseRuns?.map((r) => r.role), ["planner", "planner", "verifier"]);
     assert.ok(shared.phaseRuns![0].startMsgSeq === 1 && shared.phaseRuns![1].startMsgSeq! > 1 && shared.phaseRuns![2].startMsgSeq! > shared.phaseRuns![1].startMsgSeq!);
     assert.ok(shared.phaseRuns!.every((r) => r.status === "completed" && r.resultSummary));
 
@@ -276,8 +276,8 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
 
     // Verify flowCalls record sessionId/startMsgSeq and UI expands shared session cleanly into clickable nodes!
     const flow = await readFlowCalls(store, task.workSession);
-    assert.deepEqual(flow.calls.map((c) => c.role), ["planner", "planner", "verifier", "verifier", "audit"]);
-    assert.ok(flow.calls.slice(0, 4).every((c) => c.sessionId === shared.id && Number.isFinite(c.startMsgSeq)));
+    assert.deepEqual(flow.calls.map((c) => c.role), ["planner", "planner", "verifier", "audit"]);
+    assert.ok(flow.calls.slice(0, 3).every((c) => c.sessionId === shared.id && Number.isFinite(c.startMsgSeq)));
 
     const childStageInput = {
       id: shared.id,
@@ -293,11 +293,11 @@ test("V2 coding advisers run as read-only child sessions with tools, allow recon
 
     const uiStages = expandPhaseRuns([{ id: task.workSession, title: "主控", kind: "main", current: true }, childStageInput, ...dedupedFlowCalls]);
     const advisorNodes = uiStages.filter((s: any) => s.kind === "planner" || s.kind === "verifier");
-    assert.deepEqual(advisorNodes.map((s: any) => s.kind), ["planner", "planner", "verifier", "verifier"]);
+    assert.deepEqual(advisorNodes.map((s: any) => s.kind), ["planner", "planner", "verifier"]);
     assert.ok(advisorNodes.every((s: any) => !s.flowCall && s.sessionId === shared.id && Number.isFinite(s.startMsgSeq)));
-    assert.equal(layoutStageFlow(uiStages, { width: 800, height: 500 }).nodes.length, 6);
-    assert.equal(buildStageList(uiStages, { newestFirst: false }).waves.length, 5);
-    assert.equal(filterStages(uiStages, { kind: "verifier" }).filter((s: any) => s.kind !== "main").length, 2);
+    assert.equal(layoutStageFlow(uiStages, { width: 800, height: 500 }).nodes.length, 5);
+    assert.equal(buildStageList(uiStages, { newestFirst: false }).waves.length, 4);
+    assert.equal(filterStages(uiStages, { kind: "verifier" }).filter((s: any) => s.kind !== "main").length, 1);
   } finally {
     await engine.close();
     await store.close();

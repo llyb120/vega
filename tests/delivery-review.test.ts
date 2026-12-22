@@ -1269,3 +1269,54 @@ test("malformed lists get one isolated formatting request, with no authority to 
     }
   }
 });
+
+test("browser acceptance uses current observed results on a resumed stage, not shell success or the previous page", async t => {
+  const {store,root,task,reviewer}=await fixture();
+  t.after(()=>store.close());
+  root.codingDesignV2=true;
+  const { codingAdviserScope }=await import("../server/core/coding-adviser-gate");
+  const { CODING_ADVISER_GATE_KIND }=await import("../server/core/store");
+  const { parseDesign }=await import("../server/core/coding-design");
+  const plan=async (basis:string,decision="在新页面实测下拉筛选，附截图")=>{
+    const design=parseDesign(JSON.stringify({approach:"Use existing controls",criteria:[
+      {decision:"Keep layout",acceptance:"Reuse component"},
+      {decision,acceptance:"After selecting one record check selectedIds and count",basis},
+    ]}),3);
+    await store.save(CODING_ADVISER_GATE_KIND,root.id,{plan:codingAdviserScope(task),design});
+  };
+  const child=await store.newSession({taskId:root.taskId,employeeId:root.employeeId,ownerId:root.ownerId,phaseRole:"browser_agent",
+    phaseParent:root.id,phaseSeq:1,phaseRuns:[{seq:1,startedAt:1,startMsgSeq:1},{seq:6,startedAt:6,startMsgSeq:2,resumed:true}]});
+  await recordPhaseInBrief(store,root.id,{phaseSession:child.id,role:"browser_agent",seq:6,status:"completed",task:"Check UI",result:"Done"});
+  const observe=(text:string)=>store.append(child.id,{role:"tool",name:"browser_eval",text});
+  const stale=await observe('{"value":{"selectedIds":[],"count":30}}');
+  await observe('{"ok":false,"error":"no page"}');
+  const rows:Message[]=[
+    {seq:2,role:"assistant",calls:[{name:"edit",id:"e",arguments:{path:"src/a.ts"}}]},
+    {seq:3,role:"tool",name:"edit",callId:"e",text:"+1 run()"},
+    {seq:4,role:"assistant",calls:[{name:"read",id:"r",arguments:{path:"src/a.ts"}}]},
+    {seq:5,role:"tool",name:"read",callId:"r",text:"1|run()"},
+  ];
+  await plan("browser");
+  const never=()=>assert.fail("must fail before model judgment");
+  const gap=await reviewer(never).check(task,rows,delivery);
+  assert.match(gap.missing.join(" "),/D2.*浏览器/);
+  assert.doesNotMatch(gap.missing.join(" "),/当前工作区/);
+  const fresh=await observe('{"value":{"selectedIds":["one"],"count":1}}');
+  const bad=await reviewer(()=>verdict([child.id+"#"+stale.seq])).check(task,rows,delivery);
+  assert.equal(bad.passed,false);
+  assert.match(bad.missing.join(" "),/尚未引用/);
+  for (let i=0;i<35;i++) await observe(JSON.stringify({value:{visible:i}}));
+  for (const basis of ["browser","verification"]) {
+    await plan(basis);
+    const result=await reviewer(input=>{
+      assert.equal(input.plannedChecks[0].basis,"browser");
+      assert.deepEqual(input.checkResults,[]);
+      const current=input.receipts.find((p:Proof)=>p.ref===child.id+"#"+fresh.seq);
+      assert.equal(current?.browserCheck,true);
+      return verdict([current.cite]);
+    }).check(task,rows,delivery);
+    assert.equal(result.passed,true,JSON.stringify(result.missing));
+  }
+  await plan("verification","Run npm test and collect screenshots");
+  assert.match((await reviewer(never).check(task,rows,delivery)).missing.join(" "),/当前工作区/);
+});
