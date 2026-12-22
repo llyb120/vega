@@ -4,8 +4,8 @@ const escape = (value) =>
   String(value).replace(/[&<>"]/g, (c) => ESCAPES[c]);
 
 const TOKEN = new RegExp(MARK + "(\\d+)" + MARK, "g");
-/** Chrome screenshot basename: <32-hex>[-n].webp or live-<tag>-n.webp */
-const SCREENSHOT_NAME = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+)\.(?:webp|png|jpe?g)$/i;
+/** Chrome/desktop screenshot basename: <32-hex>[-n].webp, live-<tag>-n.webp, or appuse-<...>.jpg */
+const SCREENSHOT_NAME = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+|appuse-[\w.-]+)\.(?:webp|png|jpe?g)$/i;
 /** Delimiters around a standalone archive URL / screenshot name in report prose. */
 const BEFORE = "(^|[\\s：:，、,（【])";
 const AFTER = "(?=$|[\\s，。；！？、）】]|[.,;!?](?=\\s|$))";
@@ -120,7 +120,7 @@ function archivePathURL(value) {
 function taskScreenshotURL(value) {
   if (!archiveBase) return;
   const bare = String(value || "").replace(/^(?:\.{3}|…)\//, "");
-  if (!SCREENSHOT_NAME.test(bare)) return;
+  if (!SCREENSHOT_NAME.test(bare) || bare.includes("..")) return;
   const base = String(archiveBase).replace(/\/+$/, "");
   if (/^\/api\/files\/(?:[\w.%-]+\/)+[\w.%-]+$/i.test(base)) return `${base}/${encodeURIComponent(bare)}`;
 }

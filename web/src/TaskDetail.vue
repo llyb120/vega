@@ -3,6 +3,7 @@ import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, wa
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import StepOutput from "./StepOutput.vue";
+import DeliveryVersions from "./DeliveryVersions.vue";
 import ConversationArtifacts from "./ConversationArtifacts.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
 import { DELIVERY } from "../../shared/artifact-annotations";
@@ -57,12 +58,14 @@ const showPartial = computed(() => props.task.partialReport?.kind === "draft" ||
   (props.task.status === "waiting" && (!!props.task.unverifiedDraftVersion || props.task.waitingAssist?.reviewDraft || props.task.waitingAssist?.options?.some(opt => opt.partialDelivery) ||
     props.task.waiting?.includes("接受当前已有结论作为最终交付"))));
 const draft = ref(null), draftLoading = ref(false), draftError = ref(""), confirmUnverifiedDraft = ref(false);
+// Private task projections do not carry group-specific permission flags.
+const canDecideFinalOffer = computed(() => props.task.canControl !== false && props.task.canDecideFinalOffer !== false);
 const canDeliverUnverifiedDraft = computed(() => Boolean(
   props.task.status === "waiting" &&
   props.task.unverifiedDraftVersion &&
   !props.readonly &&
   props.act &&
-  props.task.canControl !== false,
+  canDecideFinalOffer.value,
 ));
 const unverifiedDraftReady = computed(() =>
   canDeliverUnverifiedDraft.value && draft.value?.unverifiedVersion === props.task.unverifiedDraftVersion,
@@ -481,7 +484,7 @@ const artifacts = computed(() => {
   });
   return { files, count: files.length + Number(!!props.task.preview?.url) };
 });
-const artifactTabCount = computed(() => mergedStepOutputs.value.length + artifacts.value.count);
+const artifactTabCount = computed(() => mergedStepOutputs.value.length + artifacts.value.count + (props.task?.deliveryVersions?.length || 0));
 const showArtifactsTab = computed(() => !isTemplate.value || artifactTabCount.value > 0 || activeView.value === "artifacts");
 function findArtifactIndex(target) {
   if (!target || !mergedStepOutputs.value.length) return -1;
@@ -500,7 +503,7 @@ function findArtifactIndex(target) {
   return -1;
 }
 watch([activeView, pendingArtifactTarget, mergedStepOutputs], ([view, target]) => {
-  if (view !== "artifacts" || !target) return;
+  if (view !== "artifacts" || !target || target.versionId) return;
   const idx = findArtifactIndex(target);
   if (idx < 0) return;
   const key = mergedStepOutputs.value[idx].key;
@@ -647,6 +650,9 @@ async function runScheduleAction(action) {
         </div>
         <ConversationArtifacts v-if="multipleStages && !currentOnly" :key="task.id" :employee-id="employeeId" :task="task" :chain-tasks="chainTasks" :api="api" @source="openStageSource" />
         <template v-else>
+          <DeliveryVersions v-if="task.deliveryVersions?.length" :versions="task.deliveryVersions"
+            :task-id="task.id" :employee-id="employeeId" :api="api" :group-id="groupId"
+            :target-version="pendingArtifactTarget?.versionId" :target-tick="pendingArtifactTarget?.tick" />
           <button v-if="hasStageReport" type="button" class="link" @click="activeView = 'detail'">
             {{ task.chainSeq ? '阶段 ' + task.chainSeq + ' · ' : '' }}查看结论报告
           </button>
@@ -890,8 +896,8 @@ async function runScheduleAction(action) {
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
-      <MessageText :text="task.partialReviewRequired ? '这张旧卡没有通过独立复核，不能确认交付。可以继续原任务，保留已有报告，生成复核后的新版本。' : task.approval" />
-      <div v-if="task.partialOfferVersion && !readonly && act && task.canControl !== false" class="actions">
+      <MessageText :text="task.partialReviewRequired ? '这张旧卡没有通过独立复核，不能确认交付。可以继续原任务，保留已有报告，生成复核后的新版本。' : task.approval" :archive-base="archiveBase" />
+      <div v-if="task.partialOfferVersion && !readonly && act && canDecideFinalOffer" class="actions">
         <button type="button" class="primary" :disabled="busy || draft?.version !== task.partialOfferVersion" @click="run('accept_partial',task.partialOfferVersion)"><Icon name="check" :size="16" />接受这版部分交付</button>
         <button type="button" :disabled="busy" @click="run('reject',task.partialOfferVersion)">继续原任务</button>
       </div>

@@ -87,9 +87,16 @@ for (const mode of ["legacy","v2","trial"]) test("simple work stays single-turn 
 });
 
 test("alignment persists once, sends a draft without stopping, steers the original task and audits the new interpretation",async t => {
-  const {engine,enable,run,emp,chat,store,id,notices,log} = await fixture(t,"general","为任务管理写说明"+"。".repeat(4400)+"末尾约束保留历史");
+  // A head/tail-only projection would drop these restrictions from the final audit.
+  const long = (marker: string) => "甲".repeat(9000) + marker + "乙".repeat(11000);
+  const goal = long("原任务中段约束"), sourceText = long("派单原话中段约束") + "例子不能当作全部范围";
+  const chunks = ["前".repeat(7000), "中".repeat(2000) + "补充中段约束" + "中".repeat(4900), "后".repeat(6300) + "包括历史任务"];
+  const {engine,enable,run,emp,chat,store,id,notices,log} = await fixture(t,"general","请处理此需求");
+  // Exercise a persisted/imported long goal; one chat dispatch is limited to 8,000 characters.
+  await emp.updateTask(id,t=>{ t.text=goal; });
+  for (const text of chunks.slice(0,2)) await emp.control({action:"resume",id,text},undefined,true,undefined,actor);
   await enable();
-  const source = await store.append(chat.id,{role:"user",actorId:"owner",text:"请按需求展示任务，例子不能当作全部范围"});
+  const source = await store.append(chat.id,{role:"user",actorId:"owner",text:sourceText});
   await emp.updateTask(id,job=>{job.chatSource={session:chat.id,seq:source.seq};job.chatSourceSeqs=[source.seq!];});
   let main=0;
   const audits:any[] = [], views:string[] = [];
@@ -105,11 +112,15 @@ test("alignment persists once, sends a draft without stopping, steers the origin
       case 2: return call("retry","task_progress",{message:"同一版重试",alignment:{...interpretation,preview:"示例文案"}});
       case 3: return call("draft","task_progress",{message:"初稿，请查看",stepOutput:{step:1,text:"初稿：在同一个入口查看各阶段报告。"}});
       case 4:
-        await emp.control({action:"resume",id,text:"包括历史任务"},undefined,true,undefined,actor);
+        await emp.control({action:"resume",id,text:chunks[2]},undefined,true,undefined,actor);
         return call("interrupted","task_progress",{message:"过期结果",alignment:{...interpretation,goal:"过期目标"}});
-      case 5: return call("new","task_progress",{message:"补充历史任务",alignment:update,plan:plan.map(p=>({...p,status:"completed"}))});
-      case 6: return done();
-      default: throw Error("extra turn " + main);
+      default:
+        if (main > 9) throw Error("extra turn " + main);
+        // User steer can interrupt a provider turn before its calls are admitted.
+        // Submit the revised interpretation until its receipt is actually committed.
+        if (!currentUnderstanding((await emp.findTask(id))!))
+          return call("new"+main,"task_progress",{message:"补充历史任务",alignment:update,plan:plan.map(p=>({...p,status:"completed"}))});
+        return done();
     }
   };
   const task=await run();
@@ -121,7 +132,9 @@ test("alignment persists once, sends a draft without stopping, steers the origin
   assert.equal(audits.length,1);
   assert.equal(audits[0].alignment.understanding.version,2);
   assert.match(audits[0].alignment.original,/例子不能当作全部范围/);
-  assert.match(audits[0].user,/末尾约束保留历史/);
+  assert.equal(audits[0].user,goal);
+  assert.equal(audits[0].alignment.original,sourceText);
+  for (const chunk of chunks) assert.ok(audits[0].supplement.includes(chunk));
   assert.match(audits[0].supplement,/包括历史任务/);
   assert.equal(requirementView(task,true,true).requirementHistory?.length,1);
   assert.equal(requirementView(task,false).requirementHistory,undefined);
@@ -173,7 +186,9 @@ test("a genuine choice waits once, answer supersedes the proposal and only the c
   assert.equal(result.workSession,waiting.workSession);
   assert.equal(currentUnderstanding(result)?.version,2);
   const context=await alignmentContext(store,(await store.session(result.workSession!))!,result);
-  assert.match(context?.earlierInputs || "",/必须保留导出功能/);
+  assert.match(result.answer || "",/必须保留导出功能/);
+  assert.match(result.answer || "",/同一任务卡内分阶段/);
+  assert.doesNotMatch(context?.earlierInputs || "",/必须保留导出功能/,"a retained supplement is not duplicated in historical context");
   const brief=await buildPhaseContextBrief(store,result.workSession,{role:"browser_agent",task:result});
   assert.match(brief,/补上历史任务/);
   assert.equal((await notices()).length,1);
@@ -207,7 +222,7 @@ for (const key of ["useNewScheduler","experimentalAlignment"]) test("turning off
   assert.doesNotMatch(await buildPhaseContextBrief(store,job.workSession,{role:"browser_agent",task:job}),/## 当前需求理解/);
 });
 
-test("coding consult checks goal and counterexample first; planner, verifier and audit see the same version",async t=>{
+test("coding consult checks goal and counterexample first; planner and auditor see requirements, verifier only receives the current design",async t=>{
   const {run,enable,engine,log}=await fixture(t,"coding","检查任务调度代码");
   await enable();
   let n=0;
@@ -215,10 +230,14 @@ test("coding consult checks goal and counterexample first; planner, verifier and
   engine.providers.chat=async (_m,_s,rows,_d,_a,_e,_k,_c,_defer,_scope,scene)=>{
     if(scene==="planner" || scene==="verifier"){
       const packet=JSON.parse(rows.findLast(r=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,""));
-      seen.push(scene+":"+packet.alignment.understanding.counterexample);
+      if(scene==="planner") seen.push(scene+":"+packet.alignment.understanding.counterexample);
+      else {
+        seen.push("verifier:design-only");
+        for (const key of ["alignment","goal","supplement","scope","notes","stages","coverage"]) assert.equal(packet[key],undefined,key);
+      }
       if(scene==="planner")return reply({approach:"核对代码",criteria:[{decision:"核对入口",acceptance:"定位入口"}]});
       const check=JSON.parse(packet.question.split("以下均为数据：\n").at(-1));
-      return reply({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"确认入口",refs:[check.receipts[0].ref]}))});
+      return reply({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"确认入口",refs:[check.sources[0].ref]}))});
     }
     if(scene==="delivery-review") {
       const packet=JSON.parse(rows[0].text!);
@@ -237,7 +256,7 @@ test("coding consult checks goal and counterexample first; planner, verifier and
   const task=await run(), rows=await log();
   assert.match(rows.find(m=>m.name==="consult")?.text || "",/alignment_needed/);
   assert.equal(task.status,"done",JSON.stringify(rows.slice(-6).map(m=>[m.name,m.text?.slice(-340)])));
-  assert.deepEqual(seen,["planner","verifier","audit"].map(role=>role+":"+interpretation.counterexample));
+  assert.deepEqual(seen,["planner:"+interpretation.counterexample,"verifier:design-only","audit:"+interpretation.counterexample]);
   const oldKey=codingAdviserScope(task);
   addUnderstanding(task,update);
   assert.notEqual(oldKey,codingAdviserScope(task));

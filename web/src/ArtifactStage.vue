@@ -5,6 +5,7 @@ import { filesArchiveBase } from "./markdown.js";
 import { taskExportMarkdown } from "./task-result-format.js";
 import MessageText from "./MessageText.vue";
 import FileCard from "./FileCard.vue";
+import DeliveryVersions from "./DeliveryVersions.vue";
 import PreviewCard from "./PreviewCard.vue";
 
 const props = defineProps({ stage: Object, current: Boolean, api: Function, employeeId: String });
@@ -60,6 +61,8 @@ function stepText(step) {
       <button type="button" class="link" @click="$emit('source')">查看原任务</button>
     </header>
     <strong class="stage-title">{{ stage.title }}</strong>
+    <DeliveryVersions v-if="stage.deliveryVersions?.length" :versions="stage.deliveryVersions"
+      :task-id="stage.id" :employee-id="employeeId" :api="api" />
     <div v-if="stage.report || stage.preview || stage.files.length" class="publication">
       <span class="kind">阶段交付</span>
       <details v-if="stage.report" @toggle="$event.target.open && read()">
@@ -81,7 +84,7 @@ function stepText(step) {
       <PreviewCard v-if="step.preview" :preview="step.preview" />
       <FileCard v-for="file in step.files" :key="file.blobId || file.url" :file="file" />
     </div>
-    <p v-if="!stage.report && !stage.preview && !stage.files.length && !stage.steps.length">此阶段暂无产物</p>
+    <p v-if="!stage.report && !stage.preview && !stage.files.length && !stage.steps.length && !stage.deliveryVersions?.length">此阶段暂无产物</p>
     <p v-if="busy" role="status">正在加载正文…</p>
     <p v-if="error" role="alert">{{ error }} <button class="link" type="button" @click="read">重试</button></p>
   </article>

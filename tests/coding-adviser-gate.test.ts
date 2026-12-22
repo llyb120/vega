@@ -52,7 +52,7 @@ test("unclassified shell must state deliverable; explicit code or typed engineer
       assert.deepEqual(roles,["planner"]);
     });
 });
-test("verify current receipts once per unchanged proposal, reopen after edits or scope change; late results do not authorize completion", () => unit(async(g,t,s,id,roles,make)=>{
+test("verify the current implementation once per unchanged plan, reopen after edits or scope change; late results do not authorize completion", () => unit(async(g,t,s,id,roles,make)=>{
   t.workKind = "coding";
   assert.equal((await g.before(t,[call("read")],signal))?.value.code, "coding_plan_ready");
   assert.equal(await g.before(t,[call("write")],signal),undefined);
@@ -134,13 +134,13 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "verifier must stay strictly read-only");
         const q=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question, packet=unpack(q);
         assert.equal(model.id,"review"); assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
-        const proof=packet.receipts.findLast((r:any)=>r.kind==="implementation");
+        const proof=packet.sources.findLast((r:any)=>r.kind==="implementation");
         assert.ok(proof,JSON.stringify(packet)); assert.match(proof.ref,/^main#\d+$/);
         if (scenario==="correct" || scenario==="invalid") {
           if (!firstPacket) firstPacket=JSON.stringify(packet);
           else assert.equal(JSON.stringify(packet),firstPacket,"correction must use exactly the same design, evidence and requested items");
           if ((!manuallyResumed && scenario==="invalid") || steps.filter(s=>s==="verify").length===1)
-            return {role:"assistant",text:finding("aligned","/private/hidden-response","do-not-expose")};
+            return {role:"assistant",text:finding("invalid-status","/private/hidden-response","do-not-expose")};
         }
         if(scenario==="outage" || scenario==="denied")
           throw new ProviderError("private upstream body /do-not-expose",scenario==="outage"?503:403);
@@ -148,7 +148,8 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         assert(wrong || proof.detail.includes("return existingApi()"),proof.detail);
         if(deviation) {
           assert.equal(wrong,steps.filter(x=>x==="verify").length===1);
-          assert(packet.receipts.some((r:any)=>r.kind==="verification" && r.subject.includes("node --test") && r.detail==="exit=0"));
+          assert.equal(packet.receipts,undefined);
+          assert(packet.sources.every((r:any)=>r.kind==="implementation"));
         }
         return {role:"assistant",text:finding(wrong?"deviation":"aligned",proof.ref,wrong?"新增平行实现，未复用现有 API。":"实际实现复用既有 API。")};
       }
@@ -178,7 +179,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert.equal(notice.conclusion,"failed");assert(!notice.delivery && !notice.hasDeliverable && !notice.preview);
       assert.match(notice.text!,/验收实现方案未完成/);assert.match(notice.text!,/继续任务/);
       assert.doesNotMatch(notice.text!,/需要你处理|未执行、未交付|修复顾问配置|do-not-expose|hidden-response/);
-      if(scenario==="invalid"){assert.match(notice.text!,/D1（实现约束）引用了本次未提供的回执/);assert.match(notice.text!,/实际回执：[1-9]/);}
+      if(scenario==="invalid"){assert.match(notice.text!,/D1（实现约束）没有有效的对齐判断/);assert.doesNotMatch(notice.text!,/实际回执/);}
       else assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
       assert.equal(await readFile(file,"utf8"),sample(false));assert(!steps.includes("audit"),"cannot submit a broken verifier reply to the audit");
     } else if(scenario==="decision"){

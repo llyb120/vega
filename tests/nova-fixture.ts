@@ -133,7 +133,7 @@ engine.providers.chat = async (_model, _sys, _messages, _tools, _sig, _emit, sid
   }
   if (scene === "verifier") {
     const packet = JSON.parse(JSON.parse(_messages.at(-1)!.text!).question.split("以下均为数据：\n").at(-1)!);
-    const ref = packet.receipts?.at(-1)?.ref;
+    const ref = packet.sources?.at(-1)?.ref;
     return {
       role: "assistant",
       text: JSON.stringify({

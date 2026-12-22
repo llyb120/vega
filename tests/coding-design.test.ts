@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { designEvidence, parseDesign, reviewDesign, type DesignEvidence } from "../server/core/coding-design";
 import { CodingAdviserGate, savedCodingDesign } from "../server/core/coding-adviser-gate";
+import { DeliveryReview } from "../server/core/delivery-review";
 import { Store, type Message } from "../server/core/store";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
@@ -26,7 +27,7 @@ test("real SQLite reopen and model/history independence: latest explicit design 
       if(role==="planner") return draft(++plans===1?"existingApi":"newApprovedApi");
       verifies++;
       const p=parsed(q); assert.equal(p.design.revision,plans);assert.match(p.design.approach,plans===1?/existingApi/:/newApprovedApi/);
-      return JSON.stringify({findings:[review("D1",plans===1?"aligned":"deviation",[p.receipts[0].ref])]});
+      return JSON.stringify({findings:[review("D1",plans===1?"aligned":"deviation",[p.sources[0].ref])]});
     },new Redactor(),()=>true);
   };
   try {
@@ -77,27 +78,57 @@ test("bounded revision evidence excludes private content, fake stdout and obsole
   }finally{await store.close();}
 });
 
-test("review is complete per criterion, evidence-bound, and reuses source-only pass while a pending build gains new proof",async()=>{
-  const d=parseDesign(JSON.stringify({approach:"Reuse the endpoint and account for build failures.",criteria:[
+test("alignment uses only the implementation and plan, independent of receipt changes and optional refs",async()=>{
+  const d=parseDesign(JSON.stringify({approach:"Reuse the endpoint.",criteria:[
     {decision:"Use existing endpoint",acceptance:"Inspect the call"},
     {decision:"Verify resulting build",acceptance:"Successful build",basis:"verification"},
   ]}),1);
   const e:DesignEvidence={revision:"a",proofs:[{ref:"main#2",kind:"implementation",subject:"x.ts",detail:"return existingApi()",fingerprint:"a2"}]};
-  const first=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review("D1","aligned",["main#2"]),review("D2","unverified",[])]}));
-  const e2:DesignEvidence={...e,proofs:[...e.proofs,{ref:"main#4",kind:"verification",subject:"npm run build",detail:"exit=0",fingerprint:"a4"}]};
-  const next=await reviewDesign(d,e2,first.review,async q=>{
-    assert.deepEqual(parsed(q).requested,["D2"]); return JSON.stringify({findings:[review("D2","aligned",["main#4"])]});
+  const first=await reviewDesign(d,e,undefined,async q=>{
+    const packet=parsed(q);
+    assert.deepEqual(packet.requested,["D1"]);
+    assert.equal(packet.design.criteria.length,1);
+    assert.equal(packet.receipts,undefined);
+    return JSON.stringify({findings:[{id:"D1",status:"aligned",note:"The route calls existingApi."}]});
   });
-  assert.deepEqual(next.review.findings.map(x=>x.status),["aligned","aligned"]);
-  const nope=async()=>assert.fail("unchanged observation should not trigger another model call");
-  assert.equal((await reviewDesign(d,e2,next.review,nope)).called,false);
-  await assert.rejects(reviewDesign(d,{...e2,revision:"changed"},next.review,async()=>JSON.stringify({findings:[]})));
-  await assert.rejects(reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review("D1","aligned",["invented#99"]),review("D2","unverified",[])]})));
-  const bad=await reviewDesign(d,e2,undefined,async()=>JSON.stringify({findings:[review("D1","aligned",["main#4"]),review("D2","aligned",["main#4"])]}));
-  assert.equal(bad.review.findings[0].status,"unverified","green check alone is not design evidence");
-  assert.equal(bad.review.findings[1].status,"aligned","a build-only criterion is provable by a build");
+  assert.equal(first.review.findings[0].status,"aligned");
+  assert.deepEqual(first.review.findings[0].refs,[]);
+  const e2:DesignEvidence={...e,proofs:[...e.proofs,{ref:"main#4",kind:"verification",subject:"npm run build",detail:"exit=1",fingerprint:"a4"}]};
+  const nope=async()=>assert.fail("audit evidence alone should not trigger another verifier call");
+  assert.equal((await reviewDesign(d,e2,first.review,nope)).called,false);
+  await assert.rejects(reviewDesign(d,{...e2,revision:"changed"},first.review,async()=>JSON.stringify({findings:[]})));
+  const different=await reviewDesign(d,e2,undefined,async q=>{
+    assert.doesNotMatch(JSON.stringify(parsed(q)),/npm run build|exit=1|main#4|Successful build/);
+    return JSON.stringify({findings:[review("D1","deviation",["main#4","invented#99"],"Route bypasses existingApi.")]});
+  });
+  assert.equal(different.review.findings[0].status,"deviation");
+  assert.deepEqual(different.review.findings[0].refs,[]);
 });
 
+test("checks invalidate old code while preserving only safe edit locations for a fresh verifier read", async()=>{
+  const store=await Store.open(":memory:");
+  try {
+    const root={...await store.newSession({taskId:"t"}),cwd:"/repo"};
+    const rows:Message[]=[
+      {seq:1,role:"assistant",calls:[
+        {id:"e",name:"edit",arguments:{path:"/repo/src/router.ts"}},
+        {id:"f",name:"edit",arguments:{path:"/repo/secret.ts"}},
+        {id:"b",name:"bash",arguments:{command:"node --test"}}]},
+      {seq:2,role:"tool",name:"edit",callId:"e",text:"+ 1 return oldApi()"},
+      {seq:3,role:"tool",name:"edit",callId:"f",text:"+ 1 return privateApi()"},
+      {seq:4,role:"tool",name:"bash",callId:"b",text:"log",commandReceipt:{exit:0}},
+    ];
+    const e=await designEvidence(store,root,rows,new Redactor());
+    assert.deepEqual(e.changedPaths,["src/router.ts"]);
+    assert.ok(!e.proofs.some(p=>p.kind==="implementation"));
+    assert.ok(e.proofs.some(p=>p.kind==="verification"));
+    await reviewDesign(parseDesign(draft("existingApi"),1),e,undefined,async q=>{
+      assert.deepEqual(parsed(q).changedPaths,["src/router.ts"]);
+      assert.doesNotMatch(q,/oldApi|privateApi|secret.ts|exit=0/);
+      return JSON.stringify({findings:[{id:"D1",status:"unverified",note:"Cannot inspect route."}]});
+    });
+  } finally {await store.close();}
+});
 
 test("native specialist evidence references the correct run, task and owner; overlapping stale reads cannot replace newer root mutations",async()=>{
   const store=await Store.open(":memory:");
@@ -126,14 +157,13 @@ test("native specialist evidence references the correct run, task and owner; ove
 test("protocol errors preserve real criteria and categories without echoing arbitrary model output", async()=>{
   const d=parseDesign(JSON.stringify({approach:"A",criteria:[{decision:"one",acceptance:"mechanism"},{decision:"two",acceptance:"run check",basis:"verification"}]}),1);
   const e:DesignEvidence={revision:"a",proofs:[]};
-  const invalid=JSON.stringify({findings:[review(" D1 ","aligned",["private-invalid"]),review("bad-secret","unverified",[])]});
+  const invalid=JSON.stringify({findings:[{id:" D1 ",status:"private-invalid",note:"x"},review("bad-secret","unverified",[])]});
   await assert.rejects(reviewDesign(d,e,undefined,async()=>invalid),err=>{
-    assert(err instanceof Error);assert.match(err.message,/D1（实现约束）引用了本次未提供的回执/);
-    assert.match(err.message,/D2（检查结果）没有返回结论/);assert.doesNotMatch(err.message,/private-invalid|bad-secret/);return true;
+    assert(err instanceof Error);assert.match(err.message,/D1（实现约束）没有有效的对齐判断/);
+    assert.match(err.message,/不属于本次方案/);assert.doesNotMatch(err.message,/private-invalid|bad-secret/);return true;
   });
-  // Trimming exact known IDs/whitespace isn't evidence fabrication: without valid proof the result stays unverified.
-  const normalized=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review(" D1 ","aligned",[]),review("D2","unverified",[])]}));
-  assert(normalized.review.findings.every(f=>f.status==="unverified"));
+  const normalized=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review(" D1 ","aligned",[])]}));
+  assert.equal(normalized.review.findings[0].status,"aligned");
 });
 test("repair allowance survives SQLite gate reload; a stale scope cannot initiate a correction",async()=>{
   const db=await Store.open(":memory:");
@@ -155,4 +185,64 @@ test("repair allowance survives SQLite gate reload; a stale scope cannot initiat
     assert.equal((await make().before(t,close("changed in flight"),control))?.value.code,"coding_scope_changed");
     assert.equal(repairs,1);
   }finally{await db.close();}
+});
+
+
+test("a verifier pass cannot supply missing or stale test evidence to the delivery audit", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const root = await store.newSession({taskId:"t",employeeId:"dev",asyncCoordinator:true,codingDesignV2:true,cwd:tmpdir()});
+    const user = "Implement route and run tests. " + "Full original details. ".repeat(260) + " Preserve shared routes.";
+    const supplement = "Earlier constraint: do not replace the route. " + "Full supplement. ".repeat(150) + " Check the final workspace.";
+    const task = {id:"t",status:"running",workSession:root.id,workKind:"coding",text:user,answer:supplement,
+      createdAt:1,profile:"coding",cwd:tmpdir(),owner:{name:"test",token:""}} as Task;
+    store.employeeTask = async()=>({task} as any);
+    const gate = new CodingAdviserGate(store,root,async(role,q)=>{
+      if (role === "planner") return JSON.stringify({approach:"Reuse route",criteria:[
+        {decision:"Reuse route",acceptance:"Call the route"},
+        {decision:"Run tests",acceptance:"Tests pass",basis:"verification"},
+      ]});
+      assert.deepEqual(parsed(q).requested, ["D1"]);
+      return JSON.stringify({findings:[{id:"D1",status:"aligned",note:"The handler calls the route."}]});
+    },new Redactor(),()=>true);
+    await gate.prepare(task,control);
+    const rows:Message[]=[
+      {seq:1,role:"assistant",calls:[{id:"cmd",name:"bash",arguments:{command:"npm test"}}]},
+      {seq:2,role:"tool",name:"bash",callId:"cmd",text:"ok",commandReceipt:{exit:0}},
+      {seq:3,role:"assistant",calls:[{id:"edit",name:"edit",arguments:{path:"route.ts"}}]},
+      {seq:4,role:"tool",name:"edit",callId:"edit",text:"+ 1 return route()"},
+      {seq:5,role:"assistant",calls:[{id:"read",name:"read",arguments:{path:"route.ts"}}]},
+      {seq:6,role:"tool",name:"read",callId:"read",text:"1|return route()"},
+    ];
+    for (const row of rows) await store.append(root.id,row);
+    assert.equal((await gate.before(task,close("Tests pass"),control))?.value.code,"coding_review_ready");
+    const audit = new DeliveryReview(store,root,control,async()=>assert.fail("stale checks must be rejected before judging"),new Redactor());
+    const full = {summary:"Tests pass",evidence:"The code is aligned",body:"",files:[],waived:[]};
+    for (const input of [rows, rows.slice(2), [...rows,{...rows[0],seq:7},{...rows[1],seq:8,error:true,commandReceipt:{exit:1}}]]) {
+      const result=await audit.check(task,input,full);
+      assert.equal(result.passed,false);
+      assert.match(result.missing.join(" "),/检查项缺少当前工作区/);
+    }
+
+    const rerun: Message[] = [
+      {...rows[0],seq:7,calls:[{id:"fresh-check",name:"bash",arguments:{command:"npm test"}}]},
+      {...rows[1],seq:8,callId:"fresh-check",text:"The current workspace check exited successfully"},
+    ];
+    for (const row of rerun) await store.append(root.id,row);
+    const observed: number[] = [];
+    const sectionalAudit = new DeliveryReview(store,root,control,async raw=>{
+      const input=JSON.parse(raw);
+      assert.equal(input.user,user);
+      assert.equal(input.supplement,supplement);
+      assert.equal(input.plannedChecks[0].id,"D2");
+      assert.deepEqual(input.checkResults.map((r: {ref:string})=>r.ref),["main#8"]);
+      assert(input.receipts.some((r: {ref:string})=>r.ref==="main#8"));
+      observed.push(input.section.index);
+      return JSON.stringify({passed:true,basis:"receipts",refs:["main#8"],missing:[]});
+    },new Redactor());
+    const result=await sectionalAudit.check(task,[...rows,...rerun],{...full,
+      body:"第一部分：核对检查。\n"+"已有输出 ".repeat(3500)+"\n## 第二部分\n核对原始需求"});
+    assert.equal(result.passed,true);
+    assert.deepEqual(observed.sort(),[1,2]);
+  } finally { await store.close(); }
 });

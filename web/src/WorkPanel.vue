@@ -1,5 +1,5 @@
 <script setup vapor>
-import { conversationGroups } from "./conversation.js";
+import { conversationGroups, hasChatArtifactTarget } from "./conversation.js";
 import { liveRead } from "./live-read.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
@@ -49,7 +49,7 @@ const props = defineProps({ continuous: Boolean,
 const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "credential-submitted", "select"]);
 const panelEl = ref(null);
 const answers = ref({}), busy = ref(""), filter = ref("all"), scopeFilter = ref("all"), selectedId = ref(""), fetchedSelected = ref(null), loadingSelected = ref(false), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
-let fetchSelectedSeq = 0;
+let fetchSelectedSeq = 0, summaryAtDetailRead;
 const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
 const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
 const searchEntries = computed(() => fullAllTasks.value.map((task) => ({ task })));
@@ -95,9 +95,12 @@ const selected = computed(() => {
     if (detail?.id !== local.id) return local;
     const requirementHistory = local.requirementHistory?.length && detail.requirementHistory?.at(-1)?.version === local.requirementHistory.at(-1).version
       ? detail.requirementHistory : local.requirementHistory;
+    // A chat receipt can arrive before the list refresh. Prefer the detail read from
+    // that list snapshot until a newer list supplies the current (authorized) index.
+    const deliveryVersions = local === summaryAtDetailRead ? detail.deliveryVersions : local.deliveryVersions;
     if (local.reportOmitted && detail.status === local.status)
-      return { ...detail, ...local, requirementHistory, reportOmitted: false };
-    return { ...local, requirementHistory, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
+      return { ...detail, ...local, deliveryVersions, requirementHistory, reportOmitted: false };
+    return { ...local, deliveryVersions, requirementHistory, stepOutputs: local.stepOutputs || detail.stepOutputs, artifactReviews: local.artifactReviews || detail.artifactReviews };
   }
   return fetchedSelected.value?.id === selectedId.value ? fetchedSelected.value : null;
 });
@@ -160,10 +163,12 @@ function refreshSelectedTask(taskId) {
 async function fetchSelectedTask(signal, taskId) {
   if (!taskId || !props.api || !props.employeeId) return;
   const seq = ++fetchSelectedSeq;
+  const summary = fullAllTasks.value.find(row => row.id === taskId);
   loadingSelected.value = true;
   try {
     const task = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`, "GET", undefined, { signal, priority: "high" });
     if (signal.aborted || seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+    summaryAtDetailRead = summary;
     fetchedSelected.value = task || null;
     if (!task) selectedId.value = "";
   } catch (e) {
@@ -330,7 +335,9 @@ watch(selected, (task) => { if (selectedId.value && !task && !loadingSelected.va
 // Chat lists omit full reports and step bodies. Hydrate just the selected task, keeping live status from the list.
 watch(() => {
   const row = fullAllTasks.value.find(t => t.id === selectedId.value);
-  return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status, row.artifactVersion, row.requirementHistory?.at(-1)?.version].join(":") : "";
+  const latestVersion = row?.deliveryVersions?.at(-1);
+  return row && !row.stepOutputs ? [row.id, row.progress?.at(-1)?.at, row.progress?.length, row.status,
+    row.artifactVersion, latestVersion?.id, latestVersion?.status, row.requirementHistory?.at(-1)?.version].join(":") : "";
 }, key => { if (key) void refreshSelectedTask(selectedId.value); }, { immediate: true });
 watch(selectedId, (id) => {
   if (id !== (props.focus || "")) emit("select", id);
@@ -342,20 +349,9 @@ watch(() => props.focus, (next) => {
 }, { immediate: true });
 watch(() => props.artifactFocus, (next) => {
   if (!next?.taskId) return;
-  const wasSame = selectedId.value === next.taskId;
-  if (!wasSame) {
-    selectTask(next.taskId, "artifacts");
-    return;
-  }
-  initialTaskView.value = "artifacts";
-  const cur = selected.value;
-  const outputs = cur?.id === next.taskId ? cur.stepOutputs : null;
-  const hasTarget = Array.isArray(outputs) && (
-    (next.step == null && !next.label)
-      ? outputs.length > 0
-      : outputs.some((o) => (next.step == null || o?.step === next.step) && (!next.label || o?.label === next.label))
-  );
-  if (!hasTarget && props.api && props.employeeId) {
+  if (selectedId.value !== next.taskId) selectTask(next.taskId, "artifacts");
+  else initialTaskView.value = "artifacts";
+  if (!hasChatArtifactTarget(selected.value, next) && props.api && props.employeeId) {
     void refreshSelectedTask(next.taskId);
   }
 }, { immediate: true });

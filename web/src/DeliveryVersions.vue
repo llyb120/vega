@@ -1,0 +1,195 @@
+<script setup vapor>
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
+import { diffDeliveryText } from "./delivery-diff.js";
+import { shortTime } from "./task-status.js";
+import { formatBytes } from "./workspace-files.js";
+import Icon from "./Icon.vue";
+
+const props = defineProps({
+  taskId: String, employeeId: String, groupId: String, api: Function, versions: Array, targetVersion: String, targetTick: Number,
+});
+const statusLabels = {
+  draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
+  accepted: "已部分交付", unverified: "已部分交付 · 未复核",
+};
+const rows = computed(() => (props.versions || []).map((version, i, versions) => ({
+  version,
+  previous: versions[i - 1]?.number === version.number - 1 ? versions[i - 1] : null,
+})).reverse());
+const panelId = useId(), section = ref(null);
+const selection = shallowRef(null), result = shallowRef(null), error = ref("");
+const pageSize = 120, visibleLines = ref(pageSize);
+let request;
+
+function close() {
+  request?.abort();
+  selection.value = null;
+  result.value = null;
+  error.value = "";
+}
+watch([() => props.taskId, () => props.employeeId, () => props.groupId], close, { flush: "sync" });
+watch(rows, entries => {
+  if (!selection.value) return;
+  const active = entries.find(row => row.version.id === selection.value.id);
+  if (!active || (selection.value.mode === "diff" && active.previous?.id !== selection.value.previousId)) close();
+});
+onBeforeUnmount(close);
+
+function expanded(id, mode) {
+  return selection.value?.id === id && selection.value.mode === mode;
+}
+function versionPath(id) {
+  const employee = encodeURIComponent(props.employeeId);
+  const scope = props.groupId ? `/groups/${encodeURIComponent(props.groupId)}/tasks/${employee}` : `/employees/${employee}/tasks`;
+  return `${scope}/${encodeURIComponent(props.taskId)}/delivery-versions/${encodeURIComponent(id)}`;
+}
+async function read(id, signal) {
+  const detail = await props.api(versionPath(id), "GET", undefined, { signal });
+  if (signal.aborted) return;
+  if (detail?.id !== id || typeof detail.text !== "string") throw Error("版本内容已更新，请刷新产物目录。");
+  return detail;
+}
+async function load(row, mode) {
+  close();
+  request = new AbortController();
+  const { signal } = request;
+  selection.value = { id: row.version.id, mode, previousId: row.previous?.id };
+  visibleLines.value = pageSize;
+  try {
+    if (mode === "diff") {
+      const [previous, current] = await Promise.all([read(row.previous.id, signal), read(row.version.id, signal)]);
+      if (!signal.aborted) result.value = { diff: diffDeliveryText(previous.text, current.text) };
+    } else {
+      const detail = await read(row.version.id, signal);
+      if (!signal.aborted) result.value = detail;
+    }
+  } catch (e) {
+    if (!signal.aborted) error.value = e?.message || "读取版本失败，请重试。";
+  }
+}
+function toggle(row, mode) {
+  if (expanded(row.version.id, mode)) close();
+  else void load(row, mode);
+}
+const target = computed(() => rows.value.find(row => row.version.id === props.targetVersion));
+watch([() => target.value?.version.id, () => props.targetTick, () => props.taskId, () => props.employeeId, () => props.groupId], async ([id]) => {
+  if (!id) return;
+  void load(target.value, "body");
+  await nextTick();
+  if (expanded(id, "body")) section.value?.querySelector(".version-panel")?.closest("li")?.scrollIntoView({ block: "nearest" });
+}, { immediate: true, flush: "post" });
+</script>
+
+<template>
+  <section v-if="rows.length" ref="section" class="delivery-versions" aria-label="交付版本">
+    <header class="versions-heading">
+      <Icon name="layers" :size="16" /><h3>交付版本</h3><span>共 {{ rows.length }} 版</span>
+    </header>
+    <ol class="version-list">
+      <li v-for="row in rows" :key="row.version.id" class="version-entry">
+        <div class="entry-header">
+          <div class="version-identity">
+            <span class="version-number">V{{ row.version.number }}</span>
+            <strong>{{ row.version.status === 'final' ? '最终稿' : row.version.number === 1 ? '初稿' : '修订稿' }}</strong>
+            <span v-if="row.version.status !== 'final'" :class="['version-status', row.version.status]">{{ statusLabels[row.version.status] || '复核状态未知' }}</span>
+          </div>
+          <div class="version-meta"><time v-if="row.version.at">{{ shortTime(row.version.at) }}</time><span>{{ row.version.chars.toLocaleString() }} 字符</span></div>
+        </div>
+        <div class="version-actions">
+          <button type="button" class="sm" :aria-expanded="expanded(row.version.id, 'body')" :aria-controls="expanded(row.version.id, 'body') ? panelId : undefined" @click="toggle(row, 'body')">
+            {{ expanded(row.version.id, 'body') ? '收起正文' : '查看正文' }}
+          </button>
+          <button type="button" class="sm ghost" :disabled="!row.previous" :aria-expanded="expanded(row.version.id, 'diff')" :aria-controls="expanded(row.version.id, 'diff') ? panelId : undefined" @click="toggle(row, 'diff')">
+            {{ !row.previous ? (row.version.number === 1 ? '首版无上一版' : '上一版不可用') : expanded(row.version.id, 'diff') ? '收起对比' : '与上一版对比' }}
+          </button>
+        </div>
+        <div v-if="selection?.id === row.version.id" :id="panelId" class="version-panel">
+          <p v-if="error" class="notice error" role="alert">{{ error }} <button class="link" type="button" @click="load(row, selection.mode)">重试</button></p>
+          <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
+          <template v-else-if="selection.mode === 'body'">
+            <pre v-if="result.text" class="draft-body">{{ result.text }}</pre>
+            <p v-else class="notice">本版正文为空。</p>
+            <div v-if="result.files?.length" class="draft-files">
+              <h4>版本附件</h4>
+              <p v-if="['gaps', 'unavailable', 'unverified'].includes(row.version.status)" class="file-caution">本版尚未通过完整复核，使用附件前请核对内容。</p>
+              <a v-for="(file, index) in result.files" :key="index" :href="'/api' + versionPath(row.version.id) + '/files/' + index" :download="file.name">
+                <Icon name="download" :size="14" /><span>{{ file.name }}</span><small>{{ formatBytes(file.size) }}</small>
+              </a>
+            </div>
+          </template>
+          <template v-else-if="result.diff && row.previous">
+            <div class="diff-summary">
+              <strong>V{{ row.previous.number }} → V{{ row.version.number }}</strong>
+              <template v-if="result.diff.changed"><span class="add-count">新增 {{ result.diff.added }} 行</span><span class="remove-count">删去 {{ result.diff.removed }} 行</span></template>
+              <span v-else>正文无变化</span>
+            </div>
+            <div v-if="result.diff.changed" class="diff-body">
+              <template v-for="(line, i) in result.diff.rows.slice(0, visibleLines)" :key="i">
+                <div v-if="line.type === 'skip'" class="diff-skip">省略 {{ line.count }} 行相同内容</div>
+                <div v-else :class="['diff-line', line.type]">
+                  <span class="line-number" aria-hidden="true">{{ line.oldLine }}</span><span class="line-number" aria-hidden="true">{{ line.newLine }}</span>
+                  <span class="line-sign">{{ line.type === 'add' ? '+' : line.type === 'remove' ? '−' : '' }}</span>
+                  <span class="line-text"><span v-for="(part, j) in line.parts" :key="j" :class="{ changed: part.changed }">{{ part.text }}</span></span>
+                </div>
+              </template>
+            </div>
+            <button v-if="result.diff.rows.length > visibleLines" type="button" class="sm ghost show-more" @click="visibleLines += pageSize">显示更多变动（还剩 {{ result.diff.rows.length - visibleLines }} 行）</button>
+          </template>
+        </div>
+      </li>
+    </ol>
+  </section>
+</template>
+
+<style scoped>
+.delivery-versions { min-width: 0; margin-top: 12px; color: var(--text); }
+.versions-heading, .entry-header, .version-identity, .version-meta, .version-actions, .diff-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.versions-heading { gap: 6px; margin-bottom: 10px; }
+.versions-heading > svg { color: var(--accent-text); }
+.versions-heading h3 { font-size: 14px; }
+.versions-heading > span { margin-left: auto; color: var(--text-2); font-size: 12px; }
+.version-list { margin: 0; padding: 0; list-style: none; }
+.version-entry { position: relative; margin-left: 4px; padding: 0 0 13px 15px; border-left: 1px solid var(--border-strong); }
+.version-entry:last-child { border-left-color: transparent; padding-bottom: 0; }
+.version-entry::before { content: ''; position: absolute; top: 7px; left: -4px; width: 7px; height: 7px; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); }
+.version-entry:first-child::before { border-color: var(--accent); background: var(--accent); }
+.entry-header { justify-content: space-between; }
+.version-identity { gap: 5px 8px; font-size: 13px; }
+.version-number { color: var(--accent-text); font: 600 12px var(--mono); }
+.version-status { padding: 1px 6px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-2); font-size: 11px; }
+.version-status.gaps { background: var(--danger-soft); color: var(--danger); }
+.version-status.unavailable, .version-status.unverified, .version-status.partial, .version-status.accepted { background: var(--warn-soft); color: var(--warn); }
+.version-meta { gap: 3px 8px; color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.version-meta time + span::before { content: '·'; margin-right: 8px; }
+.version-actions { margin-top: 6px; gap: 4px; }
+.version-actions button[aria-expanded='true'] { color: var(--accent-text); border-color: var(--accent); background: var(--accent-softer); }
+.version-panel { margin-top: 8px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
+.notice, .diff-summary { padding: 8px 10px; color: var(--text-2); font-size: 12px; }
+.notice.error, .remove-count { color: var(--danger); }
+.add-count { color: var(--ok); }
+.draft-body, .diff-body { max-height: min(55vh, 36rem); overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.draft-body { margin: 0; padding: 10px 12px; font: 13px/1.65 var(--font); white-space: pre-wrap; overflow-wrap: anywhere; }
+.draft-files { display: grid; gap: 5px; padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12px; }
+.draft-files h4 { font-size: inherit; }
+.file-caution { color: var(--warn); }
+.draft-files a { display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; min-height: 28px; color: var(--accent-text); }
+.draft-files a span { overflow-wrap: anywhere; }
+.draft-files small { flex: none; color: var(--text-2); }
+.diff-body { border-top: 1px solid var(--border); font: 12px/1.65 var(--mono); }
+.diff-line { display: grid; grid-template-columns: 3ch 3ch 1ch minmax(0,1fr); gap: 6px; padding: 1px 8px; }
+.diff-line.add { background: var(--ok-soft); }
+.diff-line.remove { background: var(--danger-soft); }
+.line-number, .line-sign { color: var(--text-2); text-align: right; user-select: none; }
+.add .line-sign { color: var(--ok); }
+.remove .line-sign { color: var(--danger); }
+.line-text { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.add .changed { background: color-mix(in srgb, var(--ok) 22%, transparent); }
+.remove .changed { background: color-mix(in srgb, var(--danger) 20%, transparent); }
+.diff-skip { padding: 2px 8px; color: var(--text-2); background: var(--surface-2); font: 11px/1.6 var(--font); }
+.show-more { width: 100%; }
+@media (max-width: 540px) {
+  .entry-header { align-items: flex-start; gap: 2px 8px; }
+  .version-actions button { min-height: 32px; }
+  .diff-line { gap: 3px; padding-inline: 4px; }
+}
+</style>

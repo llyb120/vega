@@ -125,13 +125,13 @@ function extractUsageColumnMeta(row: { providerScope?: unknown; provider?: unkno
 export const UNREAD_MAX = 100;
 /**
  * Whether an assistant message counts toward unread badges:
- * - Excludes system notices, intermediate tool-call turns (even with narration), and non-delivery progress cards.
+ * - Excludes system notices, intermediate tool-call turns (even with narration), and progress cards without a version or delivery.
  * - Matches visible chat replies (`text` / `delivery` / `images`).
  */
 export function isUnreadAssistantMessage(m: Partial<Message> | undefined): boolean {
   if (!m || m.role !== "assistant" || m.notice) return false;
   if (Array.isArray(m.calls) && m.calls.length > 0 && !m.delivery) return false;
-  if (m.progress && !m.delivery) return false;
+  if (m.progress && !m.delivery && !m.deliveryVersion) return false;
   return Boolean(m.text?.trim() || m.delivery || m.images?.length);
 }
 export function isUnreadMessage(m: Partial<Message> | undefined, user: string): boolean {
@@ -185,6 +185,7 @@ export type Message = {
   taskNoticeId?: string;
   /** Immutable snapshot offered to a human; not an execution or approval grant. */
   interimVersion?: string;
+  deliveryVersion?: Pick<import("./delivery-versions").DeliveryVersion, "id" | "number" | "status">;
   /** The full content stays in the authorized task until the reader requests it. */
   inlineReport?: "report" | "evidence" | "shown";
   /** Only this initial excerpt is replaced when the reader expands the report. */
@@ -1157,7 +1158,10 @@ export class Store {
     const ref = parseBlobRef(row?.data);
     await this.run("DELETE FROM blobs WHERE id=?", key);
     if (ref?.store === "files") {
-      await rm(this.blobDiskPath(key), { force: true }).catch(() => {});
+      // A rolled-back task removal must leave its version downloads intact.
+      const unlink = () => rm(this.blobDiskPath(key), { force: true }).catch(() => {});
+      if (this.db.inTransaction) this.afterCommit(() => { void unlink(); });
+      else await unlink();
     } else if (ref?.store === "workspace") {
       const fsApi = cloudEnabled() && ref.owner ? cloudFor({ ownerId: ref.owner })?.fs : localFs;
       if (fsApi && within(resolve(ref.root), resolve(ref.path))) {

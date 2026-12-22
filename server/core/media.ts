@@ -10,6 +10,7 @@ import {
   fitImageDimensions,
 } from "./image-sanitize";
 import { assert } from "./util";
+import { isTransportStream } from "../../shared/transport-stream.js";
 
 /** Video container extensions recognized by `read` and attachment projection. */
 export const VIDEO_EXTENSIONS = new Set([
@@ -20,7 +21,6 @@ export const VIDEO_EXTENSIONS = new Set([
   ".avi",
   ".m4v",
   ".flv",
-  ".ts",
   ".wmv",
   ".ogv",
   ".3gp",
@@ -86,8 +86,16 @@ export function videoMimeForPath(path: string, fallback = "video/mp4"): string {
   return VIDEO_EXT_TO_MIME[extname(path).toLowerCase()] || fallback;
 }
 
+export function attachmentMime(name: string, hint: string, data: Buffer): string {
+  const ext = extname(name).toLowerCase();
+  if (ext === ".ts") return sniffVideoBytes(data) || (isVideoMime(hint) || !hint ? "text/plain" : hint);
+  if (hint && hint !== "application/octet-stream") return hint;
+  return sniffVideoBytes(data) || (isVideoExtension(ext) ? videoMimeForPath(name) : "application/octet-stream");
+}
+
 /** Sniff common video container magic headers so extensionless files/blobs are detected cleanly. */
 export function sniffVideoBytes(data: Buffer): string | undefined {
+  if (isTransportStream(data)) return "video/mp2t";
   if (data.length >= 12 && data.subarray(4, 8).toString("ascii") === "ftyp") {
     const brand = data.subarray(8, 12).toString("ascii");
     if (brand === "qt  ") return "video/quicktime";

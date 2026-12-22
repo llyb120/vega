@@ -7,7 +7,7 @@ import { assert, id, type Obj } from "./util";
 import { cloudFor } from "./cloud";
 import { extForMime } from "./files";
 import { sanitizeImageBuffer } from "./image-sanitize";
-import { isVideoExtension, isVideoMime, sniffVideoBytes, VIDEO_UPLOAD_MAX_BYTES, videoMimeForPath } from "./media";
+import { attachmentMime, isVideoExtension, isVideoMime, VIDEO_UPLOAD_MAX_BYTES } from "./media";
 
 /** A file attached to a message: stored directly as a file under the conversation/task directory (legacy rows may carry `blobId`). */
 export type FileRef = { name: string; mime: string; size: number; url?: string; path?: string; blobId?: string };
@@ -79,10 +79,7 @@ export async function storeAttachments(
       const data = await store.files.read(parsed.path);
       const name = safeFileName(file.name || parsed.parts.at(-1));
       const hintedMime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "";
-      const sniffed = sniffVideoBytes(data);
-      const mime = hintedMime && hintedMime !== "application/octet-stream"
-        ? hintedMime
-        : sniffed || (isVideoExtension(extname(name)) ? videoMimeForPath(name) : "application/octet-stream");
+      const mime = attachmentMime(name, hintedMime, data);
       const maxSize = isVideoMime(mime) || isVideoExtension(extname(name)) ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
       assert(data.length <= maxSize, "附件超出限制");
       const token = id("att-");
@@ -105,7 +102,7 @@ export async function storeAttachments(
       assert(blob, "附件已不存在");
       const data = Buffer.from(blob.data);
       const name = safeFileName(file.name);
-      const mime = typeof blob.mime === "string" && MIME.test(blob.mime) ? blob.mime.toLowerCase() : "application/octet-stream";
+      const mime = attachmentMime(name, typeof blob.mime === "string" && MIME.test(blob.mime) ? blob.mime.toLowerCase() : "", data);
       const maxSize = isVideoMime(mime) || isVideoExtension(extname(name)) ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
       assert(data.length <= maxSize, "附件超出限制");
       const token = id("att-");
@@ -113,8 +110,9 @@ export async function storeAttachments(
       out.files.push({ name, mime, size: data.length, path: target, url: store.files.url(target) });
       continue;
     }
-    const data = bytes(file, "file"), mime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "application/octet-stream";
+    const data = bytes(file, "file"), hintedMime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "application/octet-stream";
     const name = safeFileName(file.name);
+    const mime = attachmentMime(name, hintedMime, data);
     const token = id("att-");
     const target = await store.files.write(sessionObj!, join("attachments", token, name), data);
     out.files.push({ name, mime, size: data.length, path: target, url: store.files.url(target) });

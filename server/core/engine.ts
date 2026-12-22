@@ -35,12 +35,12 @@ import { alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment }
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
 import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
-import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
+import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isCheckCommand, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
 import { openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
-import { isMutatingGitCommand, isReadOnlyShellProbe } from "./shell-policy";
+import { isMutatingGitCommand, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { SERVER_BOOT_ID, bashYieldSecs, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
 import { EventEmitter } from "node:events";
@@ -2648,6 +2648,9 @@ export class Engine {
     let dmTurnTopicTaskId: string | undefined;
     const dmTurnTaskIds = new Set<string>();
     let dmAcknowledgement = "";
+    let chatTurnUserSeq = 0;
+    let chatTurnFocusedTaskIds: string[] = [];
+    const chatTurnInspectedTaskIds = new Set<string>();
     try {
       session = await this.store.session(key);
       assert(!(await retiredContext(this.store, key))?.whole, "任务会话已清理，不能继续执行");
@@ -2914,7 +2917,9 @@ export class Engine {
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
           const candidates = auditors.length ? auditors : sceneModels(latest, "lightweight");
-          const pool = disposition ? candidates.slice(0, 1) : candidates;
+          // Speculative checks never authorize delivery. Don't fan one optional
+          // batch out across the entire audit pool on immediate provider errors.
+          const pool = precheck || disposition ? candidates.slice(0, 1) : candidates;
           // A stalled first endpoint can consume the entire deadline. Give the
           // configured backup the next window without changing the audit scene.
           let sent = 0;
@@ -2927,13 +2932,16 @@ export class Engine {
               signal.throwIfAborted();
               const primary = auditors.length ? target : polarisThinkingOffModel(target) || target;
               const options = primary.options;
-              const effort = options?.reasoningEffort || options?.reasoning_effort || options?.reasoning?.effort;
+              const effort = options?.reasoningEffort || options?.reasoning_effort || options?.reasoning?.effort || options?.output_config?.effort;
               const thinkingOff = effort === "none" || effort === "off" || options?.thinking?.type === "disabled";
+              const lighter = precheck && !disposition && !thinkingOff && options?.supportsReasoningEffort !== false &&
+                ["medium", "high", "xhigh", "max", "ultra"].includes(effort)
+                ? polarisLowThinkingModel(primary) : undefined;
               const judge = disposition ? {
                 ...(polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary),
                 maxOutputTokens: Math.min(primary.maxOutputTokens || 128, 128),
               } : progress.reducedThinking && pool.length === 1 && !thinkingOff
-                ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : primary;
+                ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : lighter || primary;
               const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
                 sent++ > 0 || retry, () => emit("flow_changed"), () => this.providers.chat(
                 // Reasoning shares the completion allowance. bodyFor already clamps
@@ -3373,6 +3381,10 @@ export class Engine {
             }
             if (employeeProfile) sections.memoryHash = formatMemoriesForPrompt(recalledForPrompt);
             latestChat = worker && !session.taskId ? latestUser : undefined;
+            if (worker && !session.taskId && latestChat?.seq && latestChat.seq !== chatTurnUserSeq) {
+              chatTurnUserSeq = latestChat.seq;
+              chatTurnInspectedTaskIds.clear();
+            }
             if (worker && !session.taskId && !session.groupId && latestChat?.seq && latestChat.seq !== dmTurnUserSeq) {
               dmTurnUserSeq = latestChat.seq;
               dmTurnTopicTaskId = latestChat.topicTaskId;
@@ -3513,6 +3525,22 @@ export class Engine {
             const focusedChainList = focusedTask?.chainId && matchScope
               ? sortChainTasks(matchScope.filter((t) => t.chainId === focusedTask.chainId))
               : [];
+            if (worker && !session.taskId) {
+              const allowedGroupTaskIds = groupId ? new Set((matchScope || []).map((t) => t.id)) : undefined;
+              const rawCandidates = [
+                focusedTaskId,
+                topicTaskId,
+                recentDeliveredDone?.id,
+                groupMessage?.quote?.taskId,
+                ...explicitRefs.map((ref) => ref.id),
+                ...(groupMessage?.taskRefs || []).map((ref) => ref.id),
+                ...matched.map((task) => task.id),
+                ...[...focusedChainList].reverse().map((task) => task.id),
+              ];
+              chatTurnFocusedTaskIds = [...new Set(
+                rawCandidates.filter((id): id is string => typeof id === "string" && !!id && (!allowedGroupTaskIds || allowedGroupTaskIds.has(id))),
+              )];
+            }
             const findNearestNonSealedAncestor = (task: Task): Task | undefined => {
               if (!matchScope?.length) return undefined;
               const visited = new Set<string>([task.id]);
@@ -4002,7 +4030,32 @@ export class Engine {
         }
         await tools.context.recordUsage(view, reply.usage || {}, canonicalView);
         progressWatchdog?.recordUsage(reply.usage);
-        if (session.taskId && reply.text) reply.text = await this.store.files.resolveTaskScreenshots(session, reply.text);
+        if (reply.text && reply.text.includes("![")) {
+          if (session.taskId) {
+            reply.text = await this.store.files.resolveTaskScreenshots(session, reply.text);
+          } else if (session.employeeId) {
+            const candidateTaskIds = [...new Set([
+              ...[...chatTurnInspectedTaskIds].reverse(),
+              ...chatTurnFocusedTaskIds,
+            ])];
+            if (!candidateTaskIds.length) {
+              const lastUser = await this.store.lastMessage(key, "user").catch(() => undefined);
+              const fallbackTaskId = session.groupId ? lastUser?.group?.topicTaskId : lastUser?.topicTaskId;
+              if (fallbackTaskId) {
+                const task = await worker?.findTask(fallbackTaskId).catch(() => undefined);
+                if (task && (!session.groupId || task.group?.groupId === session.groupId)) {
+                  candidateTaskIds.push(task.id);
+                }
+              }
+            }
+            if (candidateTaskIds.length) {
+              reply.text = await this.store.files.resolveTaskScreenshots(
+                { employeeId: session.employeeId, taskIds: candidateTaskIds, ownerId: employeeProfile?.ownerId || session.ownerId },
+                reply.text,
+              );
+            }
+          }
+        }
         const safeFinishReason = typeof reply.finishReason === "string" && /^[a-zA-Z0-9_.-]{1,64}$/.test(reply.finishReason.trim())
           ? reply.finishReason.trim()
           : undefined;
@@ -4596,8 +4649,8 @@ export class Engine {
             }
           }
         }
-        // Track single-task DM tool actions so the assistant's follow-up text reply inherits topicTaskId cleanly.
-        if (session.employeeId && !session.taskId && !session.groupId) {
+        // Track task tool actions so follow-up chat replies inherit topicTaskId (DM) and resolve task screenshots (DM & group).
+        if (session.employeeId && !session.taskId) {
           for (let i = 0; i < reply.calls.length; i++) {
             const c = reply.calls[i];
             const out = outcomes[i];
@@ -4609,9 +4662,14 @@ export class Engine {
               (typeof c.arguments?.taskId === "string" && c.arguments.taskId) ||
               (typeof c.arguments?.id === "string" && c.arguments.id) ||
               "";
-            if (touchedId) dmTurnTaskIds.add(touchedId);
-            if (proposedAck && out?.value?.id && !out.value.exists && !out.value.duplicate)
-              dmAcknowledgement = proposedAck;
+            const resolvedTaskId = typeof out?.value?.taskId === "string" && out.value.taskId ? out.value.taskId : "";
+            if (touchedId) chatTurnInspectedTaskIds.add(touchedId);
+            if (resolvedTaskId) chatTurnInspectedTaskIds.add(resolvedTaskId);
+            if (!session.groupId) {
+              if (touchedId) dmTurnTaskIds.add(touchedId);
+              if (proposedAck && out?.value?.id && !out.value.exists && !out.value.duplicate)
+                dmAcknowledgement = proposedAck;
+            }
           }
         }
         // Delivered: terminate any leftover background bash (waitable + detached) and return scene.
@@ -6253,7 +6311,17 @@ export class Engine {
       done.push(
         (async () => {
           try {
-            const deps = dependencies(c.arguments?._after, i);
+            const deps = new Set(dependencies(c.arguments?._after, i));
+            // A check in the same batch must see all preceding edits on its endpoint.
+            // Use the existing failure/stop semantics without rewriting model arguments.
+            if (i && c.name === "bash" && isBatchCheck(c.arguments?.command)) {
+              const endpoint = callExecutionScope(c, conflictOpts);
+              for (let j = 0; j < i; j++) {
+                const prior = calls[j];
+                if ((prior.name === "write" || prior.name === "edit") && callExecutionScope(prior, conflictOpts) === endpoint)
+                  deps.add(j);
+              }
+            }
             for (const d of deps) {
               assert(
                 !CHROME_TOOLS.has(calls[d].name) && !UI_POLISH_TOOLS.has(calls[d].name) && !APPUSE_TOOLS.has(calls[d].name) && !["mcp", "consult", "delegate", "send_message", "code_agent", "browser_agent", "ui_polish_agent"].includes(calls[d].name),
@@ -6484,6 +6552,20 @@ async function fileIdentityKey(
   const promise = compute();
   opts.fileKeyCache?.set(cacheKey, promise);
   return promise;
+}
+
+// This broader match only affects ordering. It never grants audit credit to a command.
+function isBatchCheck(command: unknown): boolean {
+  if (typeof command !== "string") return false;
+  const matches = (cmd: string) => isCheckCommand(cmd) ||
+    /\b(?:node|tsx)(?:\.exe)?\b[^;&|\n]*\s--(?:test|check)\b/i.test(cmd) ||
+    /\b(?:npm|pnpm|yarn|bun|deno|dotnet)\s+(?:run\s+)?(?:test|build|check|lint|typecheck)\b/i.test(cmd) ||
+    /\bgit show --check\b/.test(cmd);
+  if (!matches(command)) return false;
+  // Avoid treating a quoted search string or log line as an executed check.
+  const parts = parseShellSegmentsForWriteCheck(command);
+  return !parts || parts.some(([exe, ...args]) =>
+    !/^(?:echo|printf|rg|grep|cat|git-grep)$/i.test(exe) && matches([exe, ...args].join(" ")));
 }
 
 function callExecutionScope(call: Call, opts: { localAgent?: boolean; clientId?: string } = {}): string {

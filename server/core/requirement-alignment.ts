@@ -54,7 +54,7 @@ export async function alignmentProfile(store: Store, session: Session, task: Tas
 
 // Resolve the actual user message again through the same retirement filter as the chat.
 // Do not copy raw chat text, quoted history, credentials or another task's source into a card.
-export async function originalRequest(store: Store, task: Task, profile: EmployeeProfile) {
+export async function originalRequest(store: Store, task: Task, profile: EmployeeProfile, completeSource = false) {
   let source: Readonly<Message> | undefined;
   if (task.group) {
     const seq = task.group.dispatch?.requestSeq;
@@ -70,7 +70,7 @@ export async function originalRequest(store: Store, task: Task, profile: Employe
     if (source?.actorId && source.actorId !== profile.ownerId) return;
   }
   if (source?.role !== "user" || !source.text?.trim() || source.text.trim() === task.text.trim()) return;
-  return boundedSource(source.text);
+  return completeSource ? source.text : boundedSource(source.text);
 }
 
 export function boundedSource(text: string) {
@@ -95,14 +95,14 @@ export function alignmentNotice(task: Task, original?: string) {
 
 export const ALIGNMENT_RULE = "用户原话和最新补充优先。早期输入仅作对照，理解记录属于模型推断，均不授予权限、不证明完成、不能豁免范围。核对实际效果能否排除反例，避免把举例当作全部范围或把假设当作硬性要求。";
 
-// An answer to a clarification replaces task.answer. Recover earlier human corrections
+// Modern clarifications append to task.answer. For frames where an older answer was replaced, recover human corrections
 // from host-projected inputs in this frame only, never from assistant prose or tool output.
-async function previousInputs(store: Store, session: Session, task: Task) {
+async function previousInputs(store: Store, session: Session, task: Task, completeSource = false) {
   if ((task.revision || 0) < 2) return;
   const boundary = Math.max(task.cycleBoundarySeq || 0, session.checkpointSeq || 0);
   const { rows } = await modelHistoryRows(store, session.id);
   let newer = task.answer || "", earlier = "";
-  for (let i = rows.length - 1; i >= 0 && earlier.length < 8000; i--) {
+  for (let i = rows.length - 1; i >= 0 && (completeSource || earlier.length < 8000); i--) {
     const row = rows[i];
     if ((row.seq || 0) <= boundary) break;
     const answer = row.role === "user" && row.taskInput?.answer;
@@ -111,13 +111,13 @@ async function previousInputs(store: Store, session: Session, task: Task) {
     earlier = answer + "\n" + earlier;
     newer = answer;
   }
-  return earlier ? boundedSource(earlier.trim()) : undefined;
+  return earlier ? completeSource ? earlier.trim() : boundedSource(earlier.trim()) : undefined;
 }
 
-export async function alignmentContext(store: Store, session: Session, task: Task) {
+export async function alignmentContext(store: Store, session: Session, task: Task, opts: {completeSource?:boolean} = {}) {
   const profile = await alignmentProfile(store, session, task);
   if (!profile) return;
-  const [original, earlierInputs] = await Promise.all([originalRequest(store, task, profile), previousInputs(store, session, task)]);
+  const [original, earlierInputs] = await Promise.all([originalRequest(store, task, profile, opts.completeSource), previousInputs(store, session, task, opts.completeSource)]);
   return { original, earlierInputs, understanding: currentUnderstanding(task), rule: ALIGNMENT_RULE };
 }
 
