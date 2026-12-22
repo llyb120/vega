@@ -2863,17 +2863,11 @@ export function isCheckCommand(cmd: string): boolean {
   return CHECK_COMMAND_RE.test(cmd);
 }
 
-export type RequestedChecks = {
-  calls: ReadonlySet<string>;
-  passed: Map<number, { command: string; args: Obj; receipt?: Message["commandReceipt"] }>;
-};
-
 /** Build a deterministic host-verified coding ledger from session history for compaction and Vega restore points. */
 export function buildCodeCheckpointLedger(
   messages: readonly Message[],
   redact?: Redactor,
   currentChecksOnly = false,
-  requested?: RequestedChecks,
 ): CodeCheckpointLedger {
   const callsById = new Map<string, { name: string; arguments: Obj }>();
   for (const m of messages) {
@@ -2905,7 +2899,6 @@ export function buildCodeCheckpointLedger(
         passedSet.clear();
         jobCommand.clear();
         jobIdentities.clear();
-        requested?.passed.clear();
       }
       const path = clean(parsed?.path || args.path || "", 300, redact);
       if (path && (fileEdits.has(path) || fileEdits.size < 30)) {
@@ -2945,12 +2938,6 @@ export function buildCodeCheckpointLedger(
       const check = !rejected && !oomLine && isCheckCommand(rawCmd);
       const exitCode = host ? host.exit : meta.exitCode;
       const passed = check && !m.error && (exitCode === 0 || (!currentChecksOnly && exitCode === undefined));
-      if (requested) {
-        if (passed && m.seq && m.callId && requested.calls.has(m.callId))
-          requested.passed.set(m.seq, { command: cmdSummary, args, receipt: m.commandReceipt });
-        if (!passed) for (const [seq, hit] of requested.passed)
-          if (hit.command === cmdSummary) requested.passed.delete(seq);
-      }
       if (rejected) continue;
       if (oomLine) {
         if (oomSet.size < 8) {

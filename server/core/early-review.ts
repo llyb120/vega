@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { buildCodeCheckpointLedger, isCheckCommand, summarizeShellCommand, type RequestedChecks } from "./agent-phase";
-import { checkLabel } from "./coding-receipt-scope";
+import { buildCoverageSummary, type CoverageSummary } from "./coverage";
 import { browserMatches, citedSources, receiptNamespaces, isSource, linkEvidence, pageExcerpt, phaseResult, renderedPage } from "./delivery-evidence";
 import { checkInventory, decisionFields, parseDecision, receipts, reviewAnswer, type Proof } from "./delivery-review";
 import type { Task } from "./employee";
@@ -9,7 +8,7 @@ import { framePinnedCommits } from "./frame-evidence";
 import { modelHistoryRows, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { CITATION_RULE, ReviewReferences } from "./review-references";
 import { ReviewRequests, type ReviewAttempt, type ReviewRequest } from "./review-requests";
-import { REVIEW_LEDGER_KIND, type Call, type Message, type Session, type Store } from "./store";
+import { CODING_ADVISER_GATE_KIND, REVIEW_LEDGER_KIND, type Call, type Message, type Session, type Store } from "./store";
 import type { Outcome } from "./tools";
 import { isTokenBudgetTrippedError } from "./token-budget";
 import { clip, type Redactor } from "./util";
@@ -29,30 +28,18 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const taskScope = (t: Task, through?: number) => hash([t.workSession, coverageCycle(t.id, t), through || 0, t.revision || 0, t.text,
   reviewAnswer(t), t.lastSupplement, t.planRevision, t.approval, t.approvedPartial, t.approvedActions]);
 const fingerprint = (p: Proof, raw?: string) => hash([p, raw]);
-// The speculative lane has a cost bound; the final independent audit does not share it.
-const MAX_BATCHES = 16;
-const MAX_RUNNING = 2;
-const MAX_PENDING = 32;
-const MAX_CHECKPOINT = MAX_BATCHES * 12;
-const PRECHECK_BACKOFF_MS = 30_000;
-type Batch = { result?: string; step?: number; checks?: Set<string>; checkSeries?: number; coverage?: string[] };
-type Running = { source: string; control: AbortController; refs?: Set<string>; checks?: Set<string> };
-type Entry = { source: string; batch: Batch; ready?: boolean; timer?: NodeJS.Timeout; blockedBy?: Running[] };
+// Only sample an unfinished broad inventory or a substantial sourced report.
+const MAX_BATCHES = 2;
+const MAX_CHECKPOINT = 192; // Keep receipts written by the previous scheduler readable.
+const LONG_REPORT = 6000;
+const midway = (s?: CoverageSummary) => !!s && s.total >= 12 && s.verified * 2 >= s.total && s.pending > 0;
+type Batch = { coverage: true } | { result: string } | { step: number };
+type Entry = { batch: Batch; ready: boolean; timer: NodeJS.Timeout };
 type Snapshot = { session: Session; after: number; revision: string; rootCut?: string; inventory?: NonNullable<Awaited<ReturnType<typeof loadTaskBrief>>["coverage"]>;
-  coverageRevision?: number; proofs: Proof[]; raw: Map<Proof, string>; rows: readonly Readonly<Message>[];
-  phases: Awaited<ReturnType<typeof loadTaskBrief>>["phases"] };
-type Checked = { scope: string; digest: string; independent: boolean; check?: string; command?: string };
+  coverageRevision?: number; proofs: Proof[]; raw: Map<Proof, string> };
+type Checked = { scope: string; digest: string; independent: boolean };
 export type SectionPass = { index: number; digest: string; refs: string[] };
-type Checkpoint = { owner: string; scope: string; receipts: [string, string][]; refusal?: string; sections?: SectionPass[] };
-
-function batchChecks(snapshot: Snapshot, calls: Set<string> | undefined, redact: Redactor) {
-  const passed: RequestedChecks["passed"] = new Map();
-  if (calls?.size) {
-    const recent = snapshot.after ? snapshot.rows.filter(row => (row.seq || 0) > snapshot.after) : snapshot.rows;
-    buildCodeCheckpointLedger(recent, redact, true, { calls, passed });
-  }
-  return passed;
-}
+type Checkpoint = { owner: string; scope: string; receipts: [string, string][]; sampled?: string[]; refusal?: string; sections?: SectionPass[] };
 
 // Only remote observations made by the browser expert are independent of
 // workspace edits. Treat local previews, unknown URLs and UI checks as mutable.
@@ -67,20 +54,16 @@ function independentPage(p: Proof, full?: string) {
 // Private ledger with no authority to waive a check, approve memory or deliver.
 export class EarlyReview {
   private pending = new Map<string, Entry>();
-  private running = new Set<Running>();
-  private considered = new Set<string>();
+  private running?: { source: string; control: AbortController };
+  private sampled = new Set<string>();
   private batches = 0;
   private checked = new Map<string, Checked>();
   private notices = new Map<number, { source: string; refs: string[]; items: string[] }>();
   private attempts: ReviewAttempt[] = [];
   private budgetError?: unknown;
-  private failures = 0;
-  private retryAfter = 0;
   private closed = false;
   private submitting = false;
   private writes = 0;
-  private lastCheck?: string;
-  private checkSeries = 0;
   private invalidated = 0;
   private restored = 0;
   private refusal?: { scope: string; digest: string };
@@ -92,7 +75,7 @@ export class EarlyReview {
     private ask: ReviewRequest, private redact: Redactor, readonly reviewers: string[] = []) {}
 
   get progress() {
-    return { batches: this.batches, pending: this.pending.size, running: this.running.size, checkedReceipts: this.checked.size,
+    return { batches: this.batches, pending: this.pending.size, running: this.running ? 1 : 0, checkedReceipts: this.checked.size,
       restoredReceipts: this.restored, invalidatedReceipts: this.invalidated };
   }
 
@@ -111,6 +94,9 @@ export class EarlyReview {
         this.checked.set(pair[0], { scope: saved.scope, digest: pair[1], independent: true });
       }
       this.restored = this.checked.size;
+      if (Array.isArray(saved.sampled)) for (const id of saved.sampled.slice(0, MAX_BATCHES)) {
+        if (typeof id === "string" && /^[a-f0-9]{64}$/.test(id)) this.sampled.add(id);
+      }
       if (saved.refusal) this.refusal = { scope: saved.scope, digest: saved.refusal };
       if (Array.isArray(saved.sections)) this.partial = { scope: saved.scope, sections: saved.sections.filter(x =>
         x && Number.isInteger(x.index) && typeof x.digest === "string" && Array.isArray(x.refs) &&
@@ -124,8 +110,9 @@ export class EarlyReview {
       if (hit.independent && hit.scope === key) receipts.push([ref, hit.digest]);
     const refusal = this.refusal?.scope === key ? this.refusal?.digest : undefined;
     const sections = this.partial?.scope === key ? this.partial?.sections : undefined;
-    const next: Checkpoint | undefined = key && (receipts.length || refusal || sections?.length)
-      ? { owner: this.owner(), scope: key, receipts: receipts.slice(-MAX_CHECKPOINT), refusal, sections } : undefined;
+    const sampled = this.sampled.size ? [...this.sampled] : undefined;
+    const next: Checkpoint | undefined = key && (receipts.length || sampled || refusal || sections?.length)
+      ? { owner: this.owner(), scope: key, receipts: receipts.slice(-MAX_CHECKPOINT), sampled, refusal, sections } : undefined;
     const digest = next && hash(next);
     if (digest === this.savedDigest) return;
     this.savedDigest = digest;
@@ -168,100 +155,67 @@ export class EarlyReview {
     } catch { /* A modified transcript cannot restore a prior gap. */ }
   }
 
-  // Called after the batch is committed. Ordinary tool calls never load the ledger.
+  // Ordinary progress, test commands and polls never schedule a model request.
   observe(session: Session, calls: Call[], results: Outcome[]) {
     for (const [i, call] of calls.entries()) {
       const o = results[i];
+      if (!o) continue;
       const a = call.arguments || {};
-      const finished = o && !o.error && !o.background && !o.value?.running && !o.value?.killed && !a.kill &&
-        (typeof o.value?.exitCode !== "number" || o.value.exitCode === 0);
-      const check = finished && call.name === "bash" && typeof a.command === "string" && isCheckCommand(a.command);
-      // Even an intervening shell tool can edit the workspace. Only consecutive
-      // executions of the same simple foreground check can share this cost.
-      const signature = check && o.value?.exitCode === 0 && checkLabel(a.command) ? hash([session.id, a]) : undefined;
-      if (!signature || signature !== this.lastCheck) this.checkSeries++;
-      this.lastCheck = signature;
-      // A failed rerun supersedes the earlier check even if its precheck
-      // already finished. A poll may lack its launch command, so conservatively
-      // discard only check hints from that source in the ambiguous case.
-      if (o && (call.name === "bash" || call.name === "bash_poll") &&
-          (o.error || o.value?.killed || a.kill || o.value?.error || o.value?.ok === false || o.value?.success === false ||
-           (typeof o.value?.exitCode === "number" && o.value.exitCode !== 0))) {
-        const prefix = (session.id === this.root.id ? "main" : session.id) + "#";
-        const command = call.name === "bash" ? summarizeShellCommand(String(a.command || ""), 120, this.redact) : undefined;
-        for (const [ref, hit] of this.checked)
-          if (hit.command && ref.startsWith(prefix) && (!command || command === hit.command)) this.drop(ref);
-      }
-      if (!o || o.error) continue;
-      if (call.name === "write" || call.name === "edit") {
+      const failedCommand = (call.name === "bash" || call.name === "bash_poll") &&
+        (o.error || o.value?.killed || a.kill || o.value?.error || o.value?.ok === false || o.value?.success === false ||
+         (typeof o.value?.exitCode === "number" && o.value.exitCode !== 0));
+      if (failedCommand || (!o.error && (call.name === "write" || call.name === "edit"))) {
         this.writes++;
         for (const [ref, hit] of this.checked) if (!hit.independent) this.drop(ref);
       }
+      if (o.error) continue;
       if (call.name === "task_brief" && a.op === "coverage" && Array.isArray(a.items)) {
         if (a.items.some(item => item?.status === "pending" || item?.status === "blocked")) this.forget(session.id);
-        const verified = a.items.filter(item => item?.status === "verified");
-        if (verified.length) this.offer(session.id, { coverage: verified.flatMap(item =>
-          typeof item.id === "string" ? [clip(item.id.trim(), 60)] : []) });
+        if (midway(o.value) && a.items.some(item => item?.status === "verified"))
+          this.offer(session.id, { coverage: true });
       }
-      if (call.name === "task_progress" && o.value?.stepOutput?.ref && !o.value.stepOutput.duplicate)
-        this.offer(session.id, { step: o.value.stepOutput.ref });
-      if (check || (finished && call.name === "bash_poll"))
-        this.offer(session.id, { checks: new Set([call.id]), checkSeries: signature ? this.checkSeries : undefined });
+      const step = o.value?.stepOutput;
+      if (call.name === "task_progress" && step?.ref && !step.duplicate &&
+          (a.stepOutput?.ref || a.stepOutput?.text?.length >= LONG_REPORT))
+        this.offer(session.id, { step: step.ref });
     }
   }
 
-  // Navigation is evidence, not a conclusion. Only the committed progress/
-  // coverage/check or expert-result hook may put that evidence on the queue.
   phase(id: string, result: string) {
-    const conclusion = phaseResult(result).trim();
-    if (conclusion) this.offer(id, { result: conclusion });
+    if (result.length >= LONG_REPORT) this.offer(id, { result: phaseResult(result).trim() });
   }
 
   private offer(source: string, batch: Batch) {
     if (this.closed || this.signal.aborted || this.submitting || this.budgetError ||
-        this.batches >= MAX_BATCHES || Date.now() < this.retryAfter) return;
-    // Coverage, test results and a phase handoff that arrive together comprise
-    // one batch. Bound separate publications stay independently schedulable.
-    const id = source + ":" + (batch.step ?? "update");
-    const entry = this.pending.get(id);
-    if (entry) {
-      const more = batch.coverage && entry.batch.coverage;
-      if (more) batch.coverage = more.length && batch.coverage!.length
-        ? [...new Set([...more, ...batch.coverage!])] : [];
-      if (entry.batch.checks && batch.checks) {
-        for (const call of batch.checks) entry.batch.checks.add(call);
-        batch.checks = entry.batch.checks;
-        if (batch.checkSeries !== entry.batch.checkSeries) batch.checkSeries = undefined;
-      }
-      Object.assign(entry.batch, batch);
-      return;
-    }
-    if (this.pending.size >= MAX_PENDING) return;
-    const next: Entry = { source, batch };
-    this.pending.set(id, next);
-    // Fixed from first qualifying change; frequent updates cannot starve review.
-    next.timer = setTimeout(() => { next.ready = true; this.drain(); }, 3000);
+        this.batches >= MAX_BATCHES || this.sampled.size >= MAX_BATCHES || this.sampled.has(hash(source)) ||
+        this.running?.source === source || this.pending.has(source) || this.pending.size >= MAX_BATCHES) return;
+    const timer = setTimeout(() => {
+      const entry = this.pending.get(source);
+      if (entry) { entry.ready = true; this.drain(); }
+    }, 3000);
+    this.pending.set(source, { batch, ready: false, timer });
   }
 
   private drain() {
-    if (this.closed || this.signal.aborted || this.submitting || this.budgetError) return;
-    // Drop optional work during an outage. Never queue a wave of retries or
-    // delay the final review, which has an independent pool and deadline.
-    if (Date.now() < this.retryAfter) { this.clearPending(); return; }
-    for (const [id, entry] of this.pending) {
-      if (this.running.size >= MAX_RUNNING || this.batches >= MAX_BATCHES) return;
-      if (!entry.ready || entry.blockedBy?.some(job => this.running.has(job))) continue;
-      this.pending.delete(id);
-      const job: Running = { source: entry.source, control: new AbortController() };
-      this.running.add(job);
-      void this.run(job, entry.batch, AbortSignal.any([this.signal, job.control.signal])).then(blockedBy => {
-        if (blockedBy && !job.control.signal.aborted && !this.pending.has(id))
-          this.pending.set(id, { ...entry, blockedBy });
-      }).catch(error => {
-        // Speculation never stalls delivery or consumes its retry. Budget stops still apply.
+    if (this.running || this.closed || this.signal.aborted || this.submitting || this.budgetError) return;
+    if (this.sampled.size >= MAX_BATCHES || this.batches >= MAX_BATCHES) { this.clearPending(); return; }
+    for (const [source, entry] of this.pending) {
+      if (!entry.ready) continue;
+      this.pending.delete(source);
+      const control = new AbortController();
+      this.running = { source, control };
+      void this.run(source, entry.batch, AbortSignal.any([this.signal, control.signal])).catch(error => {
         if (isTokenBudgetTrippedError(error)) this.budgetError = error;
-      }).finally(() => { this.running.delete(job); this.drain(); });
+      }).finally(() => { this.running = undefined; this.drain(); });
+      return;
     }
+  }
+
+  // A general task can be upgraded to coding during execution. The ledger for
+  // final review and resume remains available regardless of the task kind.
+  private async coding(task: Task) {
+    return task.workKind === "coding" || task.profile === "coding" ||
+      (await this.store.object<{ kind?: string }>(CODING_ADVISER_GATE_KIND, this.root.id))?.kind === "coding";
   }
 
   private async task() {
@@ -286,7 +240,7 @@ export class EarlyReview {
     const inventory = brief.coverage?.cycle === coverageCycle(task.id, task) ? brief.coverage : undefined;
     const coverageRevision = inventory?.revision;
     const common = { session, after, revision: history.revision, rootCut: rootCut?.generation,
-      inventory, coverageRevision, rows: history.rows, phases: brief.phases };
+      inventory, coverageRevision };
     if (prior?.revision === common.revision && prior.after === after && prior.coverageRevision === coverageRevision &&
         prior.rootCut === common.rootCut) return { ...common, raw: prior.raw, proofs: prior.proofs };
     const raw = new Map<Proof, string>();
@@ -296,92 +250,40 @@ export class EarlyReview {
     return { ...common, proofs, raw };
   }
 
-  private async run(job: Running, batch: Batch, signal: AbortSignal) {
-    const id = job.source, writes = this.writes;
+  private async run(id: string, batch: Batch, signal: AbortSignal) {
+    const writes = this.writes;
     const task = await this.task();
-    if (!task || signal.aborted) return;
-    const scopeKey = this.scope(task), main = id === this.root.id;
+    if (!task || signal.aborted || await this.coding(task)) return;
+    const scopeKey = this.scope(task);
+    const outputs: { session: string; ref: number; text?: string }[] = task.stepOutputs || [];
+    const step = "step" in batch && outputs.find(x => x.session === id && x.ref === batch.step);
+    const report = "result" in batch ? batch.result : step ? String(step.text || "").trim() : "";
+    if (!("coverage" in batch) && report.length < LONG_REPORT) return;
     const snapshot = await this.snapshot(id, task);
     if (!snapshot || signal.aborted) return;
-    const { after, raw, proofs, phases, session } = snapshot;
-    const outputs = batch.step === undefined ? [] : task.stepOutputs?.filter((x: { session: string; ref: number }) => x.session === id && x.ref > after) || [];
-    const step = batch.step !== undefined && outputs.find((x: { ref: number }) => x.ref === batch.step);
-    const result = batch.result || (step ? clip(String(step.text || ""), 2200).trim() : "");
-    const checks = batchChecks(snapshot, batch.checks, this.redact);
-    if (!result && !batch.coverage && !checks.size) return;
+    const { after, raw, proofs, session, inventory } = snapshot;
+    if (step && step.ref <= after) return;
+    if ("coverage" in batch && (!inventory || !midway(buildCoverageSummary(inventory)))) return;
+    const result = phaseResult(report);
     const sources = proofs.filter(isSource);
-    const localAfter = step ? Math.max(after, ...outputs.map((x: {ref: number}) => x.ref).filter((ref: number) => ref < step.ref)) : after;
+    const localAfter = step ? Math.max(after, ...outputs.filter(x => x.session === id && x.ref < step.ref).map(x => x.ref)) : after;
     const inWindow = step ? sources.filter(p => { const seq = Number(p.ref.split("#")[1]); return seq > localAfter && seq <= step.ref; }) : sources;
     const cited = result ? citedSources(sources, result, "") : new Set<Proof>();
     if (result) for (const p of browserMatches(inWindow, raw, result)) cited.add(p);
     if (result) for (const proof of inWindow) {
       const text = raw.get(proof);
       const url = proof.lastSeenUrl || (text && renderedPage(proof.tool, text)?.url);
-      if ((url && result.includes(url)) ||
-          (text && result.length >= 5 && result.length <= 240 && text.includes(result))) cited.add(proof);
+      if (url && result.includes(url)) cited.add(proof);
     }
-    // Link the conclusion itself, not generic keywords in the task. Without an
-    // explicit citation, stay within the publication's own observation window.
     const matches = result ? linkEvidence("", result, "", inWindow, raw).matches : new Map<Proof, { excerpt: string }>();
-    const covered = batch.coverage ? sources.filter(p => p.covers?.some(c => !batch.coverage!.length || batch.coverage!.includes(c.id))) : [];
-    const checkFor = (p: Proof) => checks.get(Number(p.ref.split("#")[1]));
-    const tests = checks.size ? sources.filter(p => checkFor(p)) : [];
-    const unlinked = result && !cited.size && !matches.size &&
-      (session.phaseRole !== "browser_agent" || inWindow.length === 1 || inWindow.every(p => !p.tool.startsWith("browser_")))
-        ? inWindow.slice(-4) : [];
-    const candidates = [...new Set([...cited, ...matches.keys(), ...covered, ...tests, ...unlinked])];
-    if (!candidates.length && step && result && main && !signal.aborted) {
-      // A coordinator may only have expert receipts. Never count the step's own
-      // text; check only completed expert sessions inside the active frame.
-      const completed = phases.filter(p => p.status === "completed" && p.seq > Math.max(task.cycleBoundarySeq || 0, this.root.checkpointSeq || 0));
-      const named = completed.filter(p => result.includes(p.phaseSession));
-      for (const p of (named.length ? named : completed).slice(-2)) this.offer(p.phaseSession, { result });
-    }
-    const digests = new Map<string, string>();
-    const stamps: string[] = [];
-    const checkKeys = new Map<string, string>();
-    const seenChecks = new Set<string>();
-    if (tests.length && !result) {
-      for (const hit of this.checked.values()) if (hit.check) seenChecks.add(hit.check);
-      for (const active of this.running) for (const key of active.checks || []) seenChecks.add(key);
-    }
-    const relevant: Proof[] = [];
-    for (const p of candidates) {
-      const old = this.checked.get(p.ref);
-      const claim = cited.has(p) || matches.has(p) ? result : "";
-      const check = !result && !p.covers?.length && p.tool === "bash" && checkFor(p);
-      let repeat: string | undefined;
-      if (check && check.receipt?.scope?.assigned && check.receipt.exit === 0 && batch.checkSeries === this.checkSeries) {
-        // Skip spending another request on an identical execution. Its new ref
-        // never inherits the reviewed ref's receipt hint.
-        repeat = hash([id, scopeKey, batch.checkSeries, snapshot.coverageRevision,
-          check.args, check.receipt.scope, check.receipt.git, raw.get(p)]);
-        if (seenChecks.has(repeat)) continue;
-      }
-      const digest = fingerprint(p, raw.get(p));
-      if (!claim && old?.scope === scopeKey && old.digest === digest) continue;
-      const stamp = id + ":" + hash([scopeKey, digest, claim]);
-      if (this.considered.has(stamp)) continue;
-      relevant.push(p);
-      stamps.push(stamp);
-      digests.set(p.ref, digest);
-      if (repeat) { checkKeys.set(p.ref, repeat); seenChecks.add(repeat); }
-      if (relevant.length === 12) break;
-    }
-    if (!relevant.length || signal.aborted || this.batches >= MAX_BATCHES || Date.now() < this.retryAfter) return;
+    const candidates = result ? [...new Set([...cited, ...matches.keys()])] : sources.filter(p => p.covers?.length);
+    // Never promote a long but ungrounded handoff, or sample an arbitrary tail of tool output.
+    const relevant = candidates.slice(0, 12);
+    if (relevant.length < 2 || signal.aborted || this.submitting || this.closed) return;
     const refs = new Set(relevant.map(p => p.ref));
-    // Lease only new work. A different assertion on an in-flight ref still waits.
-    const overlap = [...this.running].filter(other => other !== job && other.refs && [...refs].some(ref => other.refs!.has(ref)));
-    if (overlap.length) return overlap;
-    job.refs = refs;
-    job.checks = new Set(checkKeys.values());
-    for (const stamp of stamps) this.considered.add(stamp);
-    const section = ++this.batches;
-    const commands = new Set<string>();
+    const digests = new Map(relevant.map(p => [p.ref, fingerprint(p, raw.get(p))]));
     let remaining = 16000;
     const observations = relevant.map(p => {
-      const checked = checkFor(p);
-      if (checked) commands.add(checked.command);
       const text = raw.get(p) || p.result;
       const page = pageExcerpt(p.tool, text, task.text + "\n" + result);
       if (page) return { ...p, result: page };
@@ -392,12 +294,17 @@ export class EarlyReview {
       const quote = p.covers?.[0].quote;
       const pos = quote ? text.indexOf(quote) : -1;
       const excerpt = pos >= 0 ? text.slice(Math.max(0, pos - 140), pos + quote!.length + 180) : matches.get(p)?.excerpt;
-      return { ...p, ...(checked && p.tool === "bash_poll" && { check: checked.command }),
+      return { ...p,
         result: text.length <= 800 ? text : excerpt || p.result };
     });
     const citations = new ReviewReferences(relevant, receiptNamespaces(proofs));
     const input = JSON.stringify(this.redact.value({ user: task.text, supplement: reviewAnswer(task),
-      result, checks: [...commands], receipts: citations.label(observations) }));
+      result, receipts: citations.label(observations) }));
+    // Reserve on dispatch, even on failure. Resume cannot repeatedly spend
+    // the budget of an unchanged task. One sample per source, two overall.
+    this.sampled.add(hash(id));
+    this.checkpoint(scopeKey);
+    const section = ++this.batches;
     const request = new ReviewRequests(signal, this.ask, this.attempts, true);
     try {
       const decision = await request.decide(input, section, reply => {
@@ -409,17 +316,12 @@ export class EarlyReview {
         const verified = citations.normalize(fields.verifiedRefs);
         return { ...verdict, refs: Array.isArray(verified) && verified.length < refs.size &&
           verified.every(ref => typeof ref === "string" && refs.has(ref) && !verdict.refs.includes(ref)) ? verified as string[] : [] };
-      }).catch(error => {
-        if (!signal.aborted && !isTokenBudgetTrippedError(error) && ++this.failures >= 2)
-          this.retryAfter = Date.now() + PRECHECK_BACKOFF_MS;
-        throw error;
       });
       if (signal.aborted) return;
-      this.failures = this.retryAfter = 0;
       const attempt = this.attempts.findLast(a => a.section === section);
       if (attempt) attempt.precheckResult = "superseded";
       const current = await this.task();
-      if (signal.aborted || !current || this.scope(current) !== scopeKey) return;
+      if (signal.aborted || !current || this.scope(current) !== scopeKey || await this.coding(current)) return;
       const latest = await this.snapshot(id, current, snapshot);
       if (signal.aborted || !latest || snapshot.rootCut !== latest.rootCut || snapshot.after !== latest.after ||
           (step && !current.stepOutputs?.some((x: { session: string; ref: number; text?: string }) =>
@@ -429,13 +331,6 @@ export class EarlyReview {
       if (latest.proofs !== proofs) {
         const fresh = latest.proofs.filter(p => refs.has(p.ref));
         if (fresh.length !== relevant.length || fresh.some(p => fingerprint(p, latest.raw.get(p)) !== digests.get(p.ref))) return;
-      }
-      if (latest.revision !== snapshot.revision && relevant.some(checkFor)) {
-        const currentChecks = batchChecks(latest, batch.checks, this.redact);
-        if (relevant.some(p => {
-          const seq = Number(p.ref.split("#")[1]);
-          return checks.has(seq) && JSON.stringify(checks.get(seq)) !== JSON.stringify(currentChecks.get(seq));
-        })) return;
       }
       const eligible = relevant.filter(p => writes === this.writes ||
         (session.phaseRole === "browser_agent" && independentPage(p, raw.get(p))));
@@ -456,8 +351,7 @@ export class EarlyReview {
       let count = 0;
       for (const p of eligible) if (decision.refs.includes(p.ref)) {
         const independent = session.phaseRole === "browser_agent" && independentPage(p, raw.get(p));
-        const command = checkFor(p)?.command ?? this.checked.get(p.ref)?.command;
-        this.checked.set(p.ref, { scope: scopeKey, digest: digests.get(p.ref)!, independent, check: checkKeys.get(p.ref), command });
+        this.checked.set(p.ref, { scope: scopeKey, digest: digests.get(p.ref)!, independent });
         count++;
       }
       if (attempt) {
@@ -491,13 +385,10 @@ export class EarlyReview {
   }
 
   private forget(id: string) {
-    for (const [key, entry] of this.pending) if (entry.source === id) {
-      clearTimeout(entry.timer);
-      this.pending.delete(key);
-    }
-    for (const job of this.running) if (job.source === id) job.control.abort();
+    clearTimeout(this.pending.get(id)?.timer);
+    this.pending.delete(id);
+    if (this.running?.source === id) this.running.control.abort();
     this.notices.forEach((notice, k) => { if (notice.source === id) this.notices.delete(k); });
-    for (const stamp of this.considered) if (stamp.startsWith(id + ":")) this.considered.delete(stamp);
     const prefix = (id === this.root.id ? "main" : id) + "#";
     let key: string | undefined;
     for (const [ref, hit] of this.checked) if (ref.startsWith(prefix)) {
@@ -514,16 +405,15 @@ export class EarlyReview {
 
   private cancel() {
     this.clearPending();
-    for (const job of this.running) job.control.abort();
+    this.running?.control.abort();
     this.notices.clear();
   }
 
   invalidate() {
     this.cancel();
-    this.failures = this.retryAfter = 0;
     this.invalidated += this.checked.size;
     this.checked.clear();
-    this.considered.clear();
+    this.sampled.clear();
     this.refusal = undefined;
     this.partial = undefined;
     this.checkpoint();

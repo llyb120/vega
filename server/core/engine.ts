@@ -2,7 +2,7 @@ import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext }
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
-import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DISPOSITION_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
 import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import { REFERENCE_REPAIR_RULES } from "./review-references";
@@ -2919,7 +2919,7 @@ export class Engine {
           (call, signal) => this.admitBrowser(session!, slots, call, signal));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly, disposition) => {
+        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
@@ -2927,7 +2927,7 @@ export class Engine {
           // Speculative checks never authorize delivery. Don't fan one optional
           // batch out across the entire audit pool on immediate provider errors.
           const repair = progress.referenceRepair;
-          const pool = precheck || disposition || repair ? candidates.slice(0, 1) : candidates;
+          const pool = precheck || repair ? candidates.slice(0, 1) : candidates;
           // A stalled first endpoint can consume the entire deadline. Give the
           // configured backup the next window without changing the audit scene.
           let sent = 0;
@@ -2942,13 +2942,12 @@ export class Engine {
               const options = primary.options;
               const effort = options?.reasoningEffort || options?.reasoning_effort || options?.reasoning?.effort || options?.output_config?.effort;
               const thinkingOff = effort === "none" || effort === "off" || options?.thinking?.type === "disabled";
-              const lighter = precheck && !disposition && !thinkingOff && options?.supportsReasoningEffort !== false &&
+              const lighter = precheck && !thinkingOff && options?.supportsReasoningEffort !== false &&
                 ["medium", "high", "xhigh", "max", "ultra"].includes(effort)
                 ? polarisLowThinkingModel(primary) : undefined;
-              const cap = repair ? 384 : 128;
-              const judge = disposition || repair ? {
+              const judge = repair ? {
                 ...(polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary),
-                maxOutputTokens: Math.min(primary.maxOutputTokens || cap, cap),
+                maxOutputTokens: Math.min(primary.maxOutputTokens || 384, 384),
               } : progress.reducedThinking && pool.length === 1 && !thinkingOff
                 ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : lighter || primary;
               const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
@@ -2956,8 +2955,8 @@ export class Engine {
                 // Reasoning shares the completion allowance. bodyFor already clamps
                 // the configured model limit to the remaining context.
                 judge,
-                repair ? REFERENCE_REPAIR_RULES : disposition ? DISPOSITION_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
-                (repair ? "audit-refs:" : disposition ? "audit-disposition:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), disposition ? "delivery-disposition" : previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
+                repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
+                (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
               ));
               if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
               if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
