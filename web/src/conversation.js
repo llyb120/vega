@@ -9,6 +9,22 @@ function isBackgroundReceipt(m, historical) {
 }
 
 export function executionMessage(message, historical = false) {
+  // The original tool did not run. Keep the stored refusal intact so it
+  // cannot become a receipt, but show the planner's real outcome in the UI.
+  if (message.role === "tool" && message.codingGate && message.error) {
+    let status = message.codingAdvice?.role === "planner" && message.codingAdvice.status;
+    if (!message.codingAdvice) {
+      try {
+        const result = JSON.parse(message.text);
+        if (result?.executed === false) {
+          if (result.code === "coding_plan_ready") status = "planned";
+          if (result.code === "coding_plan_needs_recon") status = "needs_recon";
+        }
+      } catch { /* Unknown failures stay visible. */ }
+    }
+    if (status === "planned" || status === "needs_recon")
+      return { ...message, error: false, planHold: status === "planned" ? "方案已就绪" : "规划待探查" };
+  }
   if (historical && message.role === "tool" && message.name === "task_complete" && !message.error) {
     try {
       const result = JSON.parse(message.text);
@@ -366,6 +382,7 @@ export function extractBashCaption(command) {
 /** One-line label for a tool row: bash shows the command, others show name · key arg. */
 export function toolCaption(item, limit = 120) {
   const name = String(item?.name || "工具").replace(/\s+/g, " ").trim() || "工具";
+  if (item?.planHold) return item.planHold + " · " + name + " 未执行";
   const args = item?.arguments;
   const kind = toolKind(name);
   let detail = "";
@@ -428,7 +445,7 @@ export function processSummary(items) {
   const counts = new Map();
   for (const tool of tools) {
     if (tool.backgroundReceipt) continue;
-    const label = ACTION_LABEL[toolKind(tool.name)];
+    const label = tool.planHold ? "暂缓执行" : ACTION_LABEL[toolKind(tool.name)];
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   const actions = [...counts].map(([label, n]) => `${label} ×${n}`);
@@ -447,7 +464,7 @@ export function processLiveLines(items, wrap = (text) => text.split("\n")) {
   for (let i = items.length - 1; i >= 0 && lines.length < 2; i--) {
     const item = items[i];
     const status = item.role === "tool"
-      ? item.error ? "失败" : item.active ? "进行中" : item.pending ? "结果未确认" : "已完成"
+      ? item.planHold ? "暂缓" : item.error ? "失败" : item.active ? "进行中" : item.pending ? "结果未确认" : "已完成"
       : "";
     const text = item.role === "thought"
       ? item.text?.trimEnd() || "思考中…"

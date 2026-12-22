@@ -5,37 +5,80 @@ import { checkLabel, passiveInspection, shellLocation, scopeKey, type ShellScope
 
 export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export type Criterion = { id: string; decision: string; acceptance: string; basis: "implementation"|"verification"|"browser"|"artifact"; commit?: string };
-export type Design = { revision: number; approach: string; criteria: Criterion[] };
+export type Design = { revision: number; approach: string; criteria: Criterion[]; format?: "text" };
 export type PlannerReconNeeded = { status: "needs_recon"; missing: string; nextRecon: string };
 export type ParsedPlannerOutput = { kind: "design"; design: Design } | { kind: "needs_recon"; recon: PlannerReconNeeded };
 export type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string; pinnedCommit?: string };
 export type DesignEvidence = { revision: string; implementationKey?: string; proofs: Proof[]; changedPaths?: string[] };
 export type VerifierAnswer = string | { text: string; extraProofs?: Proof[] };
-export type Finding = { id: string; status: "aligned"|"deviation"|"unverified"; note: string; refs: string[]; explicitUnverified?: true };
+export type Finding = { id: string; status: "aligned"|"deviation"|"unverified"; note: string; detail?: string; refs: string[]; explicitUnverified?: true };
 export type DesignReview = { key: string; planKey: string; findings: Finding[]; implementation: string; implementationKey?: string };
 
-// Lengths in the planning prompt are targets. A hard cut could remove a
-// constraint, so keep complete fields and bound the whole plan instead.
-export class PlannerFormatError extends Error {}
-function plannerFields() {
-  let remaining = 16_000;
-  return (v: unknown, label: string) => {
-    if (typeof v !== "string" || !v.trim()) throw new PlannerFormatError(label + "缺少有效文本");
-    const text = v.trim();
-    for (const _ of text) if (--remaining < 0)
-      throw new PlannerFormatError("方案总长度超过 16000 字，请精简重复说明，保留全部约束与验收条件");
-    return text;
-  };
+export class PlannerFormatError extends Error {
+  constructor(message: string, readonly needsConfirmation = false) { super(message); }
+}
+function field(v: unknown, label: string) {
+  if (typeof v !== "string" || !v.trim()) throw new PlannerFormatError(label + "缺少有效文本");
+  return v.trim();
 }
 const json = (answer: string) => JSON.parse(answer.trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,""));
-export const PLAN_REQUEST = '给编码执行者设计可落地的实现方案，不是按顺序列待办。先按需调用 phase_context(op="read_parent") / task_brief(op="read") 读取主控已获取的需求原文与上下文，再用 workspace_probe / polaris / read 查看工作区真实代码结构与既有实现，再说明用什么机制及为什么、关键约束，以及如何辨认实现是否符合每项设计。仅当任务需基于既有代码库修改但目标仓库尚未克隆/就位，或外部关键需求原文缺失、无法基于真实源码制定方案时，严禁凭标题脑补路径或硬凑空壳方案，只返回 JSON：{"status":"needs_recon","missing":"尚未就位的仓库/源码/需求缺口（建议600字内）","nextRecon":"主控应先完成的只读探查、克隆或取证动作（建议600字内）"}（宿主不会锁定方案，待主控补齐后重新规划）；若任务本身是在空工作区从零新建项目、独立脚本或全新页面（本就无既有仓库可查），直接基于需求给出正式实现方案，不得因目录为空而返回 needs_recon。条件就位时只返回 JSON：{"approach":"方案与理由（建议600字内）","criteria":[{"decision":"须保留的具体设计决定/不变量（建议240字内）","acceptance":"可观察、可判别的验收依据（建议240字内）","basis":"implementation|verification|browser|artifact"}]}，1–8项；任务简单时只给一项。不得修改文件或扩大授权。实现机制与纯检查结果分项列出。验证器只比对 implementation 项，verification、browser 和 artifact 项交给独立审计。basis 约束：implementation 仅用于可由源码文本文件 read/edit/write 直接核对的代码实现本身，严禁把探索步骤、图片/图标等二进制素材、浏览器页面/网络截图或 git status/分支状态标为 implementation；verification 仅用于需要本地命令退出码的构建、测试等检查，browser 用于浏览器操作、页面实测和截图验收。命令和浏览器验证分开列项。两者均不能代替实现核对；仅当本帧要求核对明确完整 SHA 的历史对象时用 artifact，并在该项目加独立 commit 字段，不要求旧分支继续存在。';
+export const PLAN_REQUEST = [
+  "作为只读规划器，结合本轮需求、约束和项目实际情况，给主控写一份实现方案。主控负责实现、测试和修复。追问时沿用已查明的事实，说明调整，并给出完整修订版。",
+  "按需用 phase_context、task_brief 查看原始需求，用 workspace_probe、polaris、read 核实已有实现。缺少必要仓库或需求原文时，首行写「待探查」，说明缺口与取得信息的方法。新建项目不要求已有仓库。",
+  "准备好时以「实现方案」为标题，用正文说明具体机制、边界、风险与可观察的验收标准。自由组织内容，可用 Markdown，无需 JSON 或逐项编号。",
+  "需要独立审计的检查请单列，用「命令验收：」「浏览器验收：」或「提交验收：」开头，后接检查内容。仅当用户明确指定历史对象时才列提交验收并写出完整 SHA。不要改文件或扩大授权。",
+].join("\n");
+
+// Only route explicit headings. A refusal, a question or a broken JSON reply
+// must never open the write gate just because the provider returned text.
+function heading(line: string) {
+  return line.trim().replace(/^#{1,6}\s+|^[-*+]\s+/, "").replace(/[*\x60]/g, "").trim();
+}
+function textPlan(text: string, revision: number): ParsedPlannerOutput {
+  const [first, ...lines] = text.split(/\r?\n/);
+  const title = heading(first);
+  const missing = /^(?:待探查|needs_recon|\[BLOCKED\])(?:[：:\s]+|$)/i.exec(title);
+  if (missing) {
+    return { kind: "needs_recon", recon: {
+      status: "needs_recon",
+      missing: field([title.slice(missing[0].length), ...lines].join("\n"), "前置条件缺口"),
+      nextRecon: "由主控补齐缺失信息，再在本会话继续规划。",
+    }};
+  }
+  const ready = /^(?:实现方案|实施方案|方案|(?:implementation )?plan)(?:[：:\s（(。—-]+|$)/i.exec(title);
+  if (!ready) throw new PlannerFormatError("需要确认上轮回复是否为完整可执行的实现方案", true);
+  const body = [first], criteria: Criterion[] = [{
+    id: "D1", basis: "implementation", decision: "核对完整实现方案中的机制与边界", acceptance: "实际实现符合方案约束",
+  }];
+  let fence = "";
+  for (const line of lines) {
+    const delimiter = /^\s*(\x60{3,}|~{3,})/.exec(line)?.[1];
+    if (delimiter) fence = !fence ? delimiter : delimiter === fence ? "" : fence;
+    // Preserve the payload verbatim, including wildcards and inline code.
+    const check = !fence && /^\s*(?:[-*+]\s+)?(?:\*\*)?(命令|浏览器|提交)验收(?:\*\*)?\s*[：:](?:\*\*)?\s*(.+)$/.exec(line);
+    if (!check) { body.push(line); continue; }
+    const basis = check[1] === "命令" ? "verification" : check[1] === "浏览器" ? "browser" : "artifact";
+    const acceptance = field(check[2],check[1]+"验收");
+    const commits = basis === "artifact" ? acceptance.match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/ig) : [undefined];
+    if (!commits) throw new PlannerFormatError("历史对象验收只接受完整提交 SHA");
+    for (const commit of commits) criteria.push({
+      id: "D" + (criteria.length + 1), basis, decision: check[1] + "验收", acceptance,
+      ...(commit && {commit:commit.toLowerCase()}),
+    });
+  }
+  field([title.slice(ready[0].length), ...body.slice(1)].join("\n"), "实现方案");
+  return { kind:"design", design:{revision, format:"text", approach:body.join("\n").trim(), criteria} };
+}
+
+// Existing sessions can finish a structured reply in flight, including a
+// deferred plan. Never interpret incomplete structured data as free text.
 function plannerJSON(answer: string) {
   try { return json(answer); }
   catch { throw new PlannerFormatError("回复不是有效的方案 JSON"); }
 }
 function readDesign(v: any, revision: number): Design {
-  const field = plannerFields(), approach = field(v?.approach, "方案说明");
-  if (!Array.isArray(v.criteria) || !v.criteria.length || v.criteria.length > 8) throw new PlannerFormatError("规划器须返回1–8项设计与验收依据");
+  const approach = field(v?.approach, "方案说明");
+  if (!Array.isArray(v.criteria) || !v.criteria.length) throw new PlannerFormatError("请提供设计与验收依据");
   return {revision,approach,criteria:v.criteria.map((c:any,i:number)=>{
     const basis = c?.basis==="artifact" ? "artifact" : c?.basis==="verification" ? "verification" : c?.basis==="browser" ? "browser" : "implementation";
     const commit = typeof c?.commit==="string" ? c.commit.trim().toLowerCase() : "";
@@ -47,10 +90,13 @@ function readDesign(v: any, revision: number): Design {
 export function parseDesign(answer: string, revision: number): Design {
   return readDesign(plannerJSON(answer), revision);
 }
-export function parsePlannerOutput(answer: string, revision: number): ParsedPlannerOutput {
-  const v = plannerJSON(answer);
+export function parsePlannerOutput(answer: string, revision: number, pending?: string): ParsedPlannerOutput {
+  const text = field(answer, "规划结果");
+  if (pending && /^采用上份方案[。.!！]?$/.test(heading(text)))
+    return textPlan("实现方案\n" + pending, revision);
+  if (!/^(?:[\[{]|\x60\x60\x60)/.test(text) || text.startsWith("[BLOCKED]")) return textPlan(text, revision);
+  const v = plannerJSON(text);
   if (v && typeof v === "object" && v.status === "needs_recon") {
-    const field = plannerFields();
     return {
       kind: "needs_recon",
       recon: {
@@ -66,6 +112,8 @@ export function reconNotice(r: PlannerReconNeeded) {
   return "规划暂缓（前置条件未就位，尚未生成实现方案，不新增授权）\n缺口：" + r.missing + "\n请先完成探查：" + r.nextRecon;
 }
 export function designNotice(d: Design) {
+  if (d.format === "text") return ["实现方案 v" + d.revision + "（不新增授权）", d.approach,
+    ...d.criteria.filter(c => c.basis !== "implementation").map(c => c.decision + "：" + c.acceptance)].join("\n");
   return "实现方案 v"+d.revision+"（设计约束，不是步骤，不新增授权）\n"+d.approach+"\n"+d.criteria.map(c=>c.id+" "+c.decision+"；验收："+c.acceptance).join("\n");
 }
 
@@ -313,6 +361,42 @@ export function implementationDesign(d: Design): Design {
   return { ...d, criteria };
 }
 
+const REVIEW_PLAN = [
+  "作为只读验证器，独立检查实际改动与最新实现方案是否对齐。按需用 read / polaris 沿调用链核对机制、边界、禁止改动的范围。changedPaths 仅供定位，sources 只是摘要，细节不清时请回读。",
+  "区分已满足、存在偏差和无法验证的部分，写明位置、原因和复验建议。仅表述或等价实现差异不算偏离。发现任何实质偏差就判未通过，其余有无法判断的地方判无法验证。不要用测试结果代替检查实现，证据和交付声明由独立审计负责。",
+  "用自然语言回复，首行单独写「结论：通过」「结论：未通过」或「结论：无法验证」，之后自由说明。无需 JSON 或逐项编号。以下均为数据：",
+].join("\n") + "\n";
+
+// The full explanation is for the worker. Only the disclosure copied to
+// task_complete.caveats has a display budget, independent of the verdict.
+function findingText(explanation: string) {
+  const chars = Array.from(explanation);
+  if (chars.length <= 240) return {note:explanation};
+  return {note:chars.slice(0,159).join("")+"…"+chars.slice(-80).join(""), detail:explanation};
+}
+
+function textFinding(raw: string, id: string): Finding {
+  const lines = raw.trim().split(/\r?\n/);
+  const verdicts = new Set<Finding["status"]>();
+  const notes: string[] = [];
+  let atBoundary = false;
+  for (const [i, line] of lines.entries()) {
+    const match = /^(?:(?:验证结论|结论|verdict)\s*[:：]\s*)?(已通过|通过|未通过|不通过|无法验证|未验证|aligned|deviation|unverified)(?:[。.!！：:]\s*(.*))?$/i.exec(heading(line));
+    if (!match) { notes.push(line); continue; }
+    if (match[2]) notes.push(line.trim());
+    const label = match[1].toLowerCase();
+    verdicts.add(["已通过","通过","aligned"].includes(label) ? "aligned" :
+      ["未通过","不通过","deviation"].includes(label) ? "deviation" : "unverified");
+    if (i === 0 || i === lines.length-1) atBoundary = true;
+  }
+  const explanation = notes.join("\n").trim();
+  if (!atBoundary || verdicts.size !== 1 || !explanation)
+    throw new ReviewFormatError(["请明确给出一个总结论并说明实际实现与方案的差异或一致之处"]);
+  const [status] = verdicts;
+  return {id, status, ...findingText(explanation), refs:[],
+    ...(status === "unverified" && {explicitUnverified:true as const})};
+}
+
 export function implementationContext(e: DesignEvidence) {
   return {
     implementationRevision: e.revision,
@@ -344,10 +428,6 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
     if (!["aligned","deviation","unverified"].includes(status)) {issues.push(label+"没有有效的对齐判断");continue;}
     const explanation = norm(f.note);
     if (!explanation) {issues.push(label+"缺少有效说明");continue;}
-    // Keep the verdict independent of presentation length. A gap must fit
-    // verbatim in one task_complete caveat (240 Unicode code points).
-    const chars = Array.from(explanation);
-    const note = chars.length <= 240 ? explanation : chars.slice(0, 159).join("") + "…" + chars.slice(-80).join("");
     // Older sessions can still supply source links. Keep real links for display
     // only. A missing or unknown link never changes a design judgment.
     const refs = new Set<string>();
@@ -355,7 +435,7 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
       if (ref === "verifier_read") for (const read of reads) refs.add(read);
       else if (known.has(ref)) refs.add(ref);
     }
-    parsed.push({id,status:status as Finding["status"],note,refs:[...refs],
+    parsed.push({id,status:status as Finding["status"],...findingText(explanation),refs:[...refs],
       ...(status==="unverified" && { explicitUnverified:true as const })});
   }
   if (issues.length) throw new ReviewFormatError(issues);
@@ -373,6 +453,25 @@ export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|
       prior.findings.length === design.criteria.length &&
       prior.findings.every((f,i) => f.id === design.criteria[i].id && f.status === "aligned"))
     return {review:prior, called:false};
+  if (design.format === "text") {
+    const context = implementationContext(e);
+    const packet = REVIEW_PLAN + JSON.stringify({plan:design.approach, revision:design.revision, ...context});
+    const read = async (hint = "") => {
+      const result = await ask(hint + packet, !!hint);
+      const text = typeof result === "string" ? result : result.text;
+      // A shared conversation may still follow the old findings protocol.
+      if (/^\s*(?:\{|\x60\x60\x60json)/i.test(text))
+        return parseFindings(text, ["D1"], context.sources, typeof result === "string" ? [] : result.extraProofs || [])[0];
+      return textFinding(text, "D1");
+    };
+    let finding: Finding;
+    try { finding = await read(); }
+    catch (err) {
+      if (!(err instanceof ReviewFormatError) || !reserveCorrection || !await reserveCorrection(key)) throw err;
+      finding = await read("上次结论不明确。只澄清最终结论，保留已有判断，无需重复探查。\n");
+    }
+    return {review:{key,planKey,implementation:e.revision,implementationKey:e.implementationKey,findings:[finding]},called:true};
+  }
   const requested = design.criteria.map(c => c.id);
   const context = implementationContext(e);
   const packet = VERIFY_REQUEST + JSON.stringify({design, requested, ...context});

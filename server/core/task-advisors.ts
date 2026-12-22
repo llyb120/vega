@@ -3,6 +3,8 @@ import { sceneModels, type Config, type Model } from "./config";
 import { FRAME_REFERENCE_RULE, currentFrameNotes, isFollowFrame } from "./frame-evidence";
 import { loadTaskBrief } from "./phase-context";
 import { alignmentContext, boundedSource } from "./requirement-alignment";
+import { reviewAnswer } from "./review-input";
+import { modelHistoryRows } from "./retired-task-history";
 import { buildCoverageSummary } from "./coverage";
 import { AbortableSlotQueue } from "./slot-queue";
 import type { Message, Session, Store } from "./store";
@@ -38,6 +40,7 @@ type Backend = {
     role: AdvisorRole;
     threadKey: string;
     prompt: string;
+    imageTurn?: { seq: number; images: NonNullable<Message["images"]> };
     taskSummary: string;
     signal: AbortSignal;
     retry: boolean;
@@ -86,14 +89,18 @@ export class TaskAdvisors {
           ]);
           const task = current?.task;
           assert(task && task.workSession === this.root.id, "任务会话已变化");
-          const alignment = role === "planner" && this.root.alignmentV1 && await alignmentContext(this.store, this.root, task);
+          const dialogue = this.root.codingDesignV2 === true;
+          const alignment = role === "planner" && this.root.alignmentV1 && await alignmentContext(this.store, this.root, task, {completeSource:dialogue});
           const requestText = this.redact.text(JSON.stringify({
             role, question,
             ...(this.root.codingDesignV2 && {frame:{taskId:task.id,revision:task.revision || 0,session:this.root.id},
               ...(role === "planner" && { scope:FRAME_REFERENCE_RULE })}),
+            // Verification compares the saved design with the implementation.
+            // Only the planner should interpret the request and amendments.
             ...(role==="verifier" ? {} : {
-              ...(alignment ? { alignment, goal: boundedSource(task.text), supplement: boundedSource(task.answer || "") }
-                : { goal:clip(task.text,4000), supplement:task.answer?.slice(-2000) }),
+              ...(dialogue ? {goal:task.text, supplement:reviewAnswer(task), ...(alignment && {alignment})}
+                : alignment ? {alignment, goal:boundedSource(task.text), supplement:boundedSource(task.answer || "")}
+                : {goal:clip(task.text,4000), supplement:task.answer?.slice(-2000)}),
               notes:currentFrameNotes(task,this.root,brief.notes).slice(-6).map(n=>[n.key,clip(n.content,480)]),
               stages:brief.phases.slice(-6).map(p=>[p.phaseSession,p.status,p.unmetChecks,p.resultSummary]),
               coverage:brief.coverage && buildCoverageSummary(brief.coverage),
@@ -103,6 +110,16 @@ export class TaskAdvisors {
             const taskSummary = clip(this.redact.text(
               summary || (role === "planner" ? `制定实现方案：${task.title || task.text.split("\n")[0] || ""}` : `独立核验实现：${task.title || task.text.split("\n")[0] || ""}`),
             ).replace(/\s+/g, " ").trim(), 160);
+            // Only the latest actual task input can supply images. A tool result,
+            // inherited row, path in the prompt or older upload is not a new attachment.
+            let imageTurn;
+            if (model.supportsImages && task.attachments?.images?.length) {
+              const boundary = Math.max(this.root.checkpointSeq || 0, task.cycleBoundarySeq || 0);
+              const input = (await modelHistoryRows(this.store, this.root.id)).rows.findLast(row =>
+                (row.seq || 0) > boundary && row.role === "user" && row.taskInput && !row.backgroundReceipt);
+              const images = input?.images?.filter(im => im.mime.startsWith("image/") && (im.blobId || im.data) && !im.path && !im.url);
+              if (input?.seq && images?.length) imageTurn = {seq:input.seq, images};
+            }
             // Waiting for an earlier turn on this model must not consume another execution slot.
             await pool.acquire(signal);
             let res: AdvisorResult;
@@ -112,6 +129,7 @@ export class TaskAdvisors {
                 role,
                 threadKey: key,
                 prompt: requestText,
+                imageTurn,
                 taskSummary,
                 signal,
                 retry: sent++ > 0 || correction,
@@ -121,7 +139,7 @@ export class TaskAdvisors {
             signal.throwIfAborted();
             const answer = this.redact.text((res.text || "").trim());
             assert(answer, "顾问返回空内容");
-            return { ...res, text: clip(answer, 8000) };
+            return { ...res, text: answer };
           }
           const turns = threads?.find(t => t.key === key)?.turns || [];
           const request: Message = { role: "user", text: requestText };
@@ -136,7 +154,8 @@ export class TaskAdvisors {
           } finally { pool.release(); }
           signal.throwIfAborted();
           assert(answer, "顾问返回空内容");
-          const saved = [...history, { role: "assistant" as const, text: clip(answer, 8000) }].slice(-24);
+          const text = dialogue ? answer : clip(answer, 8000);
+          const saved = [...history, { role: "assistant" as const, text }].slice(-24);
           // Only serialize the merge. Independent model requests and workers run concurrently.
           await this.store.transaction(async () => {
             signal.throwIfAborted();
@@ -144,7 +163,7 @@ export class TaskAdvisors {
             await this.store.save(ADVISOR_HISTORY, this.root.id,
               [...previous.filter(t => t.key !== key), { key, turns: saved }].slice(-8));
           });
-          return { text: clip(answer, 8000) };
+          return { text };
         } finally { lock.release(); }
       } catch (error) {
         signal.throwIfAborted();

@@ -2755,7 +2755,7 @@ export class Engine {
                 thread, thread, false, usageScope(session!), role));
             return reply.text || "";
           },
-          runSession: async ({ model, role, threadKey, prompt, taskSummary, signal, retry, hasFallback }) => {
+          runSession: async ({ model, role, threadKey, prompt, imageTurn, taskSummary, signal, retry, hasFallback }) => {
             const parentSeq = await this.store.lastSeq(session!.id);
             const siblings = await this.store.sessionsByStageSource(session!.id).catch(() => [] as Session[]);
             const existing = siblings.find(s =>
@@ -2835,12 +2835,14 @@ export class Engine {
             }
             const runId = runIndex === 1 ? stage.id : `${stage.id}::run:${runIndex - 1}`;
             const startMsgSeq = startSeq + 1;
+            const pictures = imageTurn && imageTurn.seq !== stage.advisorImageSeq ? imageTurn : undefined;
             const updateRun = async (status: string, resultText?: string) => {
               const fresh = await this.store.session(stage.id).catch(() => stage);
               if (Array.isArray(fresh.phaseRuns) && fresh.phaseRuns.length) {
                 const last = fresh.phaseRuns[fresh.phaseRuns.length - 1];
                 last.endedAt = Date.now();
                 last.status = status;
+                if (pictures && status === "completed") fresh.advisorImageSeq = pictures.seq;
                 if (resultText) last.resultSummary = clip(redact.text(resultText).replace(/\s+/g, " ").trim(), 200);
                 await this.store.saveSession(fresh).catch(() => {});
               }
@@ -2859,7 +2861,7 @@ export class Engine {
               try {
                 await this.run(
                   stage.id,
-                  { role: "user", text: prompt },
+                  { role: "user", text: prompt, ...(pictures && {images:pictures.images}) },
                   undefined,
                   signal,
                   false,
@@ -5896,6 +5898,7 @@ export class Engine {
     const raw = isPlainText ? redact.text(o.text!) : JSON.stringify(value);
     const maxBytes = call.name === "polaris" ? POLARIS_OUTPUT_MAX_BYTES : TOOL_OUTPUT_CONTEXT_MAX_BYTES;
     let text = raw;
+    let planArchive: string | undefined;
     if (Buffer.byteLength(raw) > maxBytes) {
       // Provider IDs can embed long signatures; hash the filename, keeping the original ID in history.
       const ext = isPlainText ? ".txt" : ".json";
@@ -5910,6 +5913,7 @@ export class Engine {
         path = this.store.files.url(fallbackPath);
         warning = "文件归档失败：" + clip(String(redact.value(error?.message || error)), 1000) + "；完整结果已降级保存到服务端归档文件，使用 read 读取 archivePath，不要重放工具操作。";
       }
+      if (o.codingAdvice?.status === "planned") planArchive = path;
       if (isPlainText) {
         text = governToolText(raw, maxBytes, path, warning);
       } else {
@@ -5930,7 +5934,7 @@ export class Engine {
           ...(value?.running===true && {running:true as const}), ...(!value?.killed && Number.isInteger(value?.exitCode) && {exit:value.exitCode}) }
       }),
       ...(o.codingGate && { codingGate: true }),
-      ...(o.codingAdvice && { codingAdvice: o.codingAdvice }),
+      ...(o.codingAdvice && { codingAdvice: planArchive ? {...o.codingAdvice, planArchive} : o.codingAdvice }),
       ...(o.historicalRead && { historicalRead: true as const }),
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
       ...(o.diagnostics && { diagnostics: redact.value(o.diagnostics) }),

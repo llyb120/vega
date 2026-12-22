@@ -96,6 +96,14 @@ export async function resumeInterruptedVerification(store: Store, employee: stri
   return {answer, revision:state.design.revision};
 }
 
+function verificationNotice(review: DesignReview) {
+  const labels = {aligned:"对齐",deviation:"偏离",unverified:"未验证"};
+  return review.findings.map(f => {
+    const disclosure = f.detail && f.status !== "aligned" ? "\n部分交付时须披露的缺口：" + f.note : "";
+    return f.id + " " + labels[f.status] + "：" + (f.detail || f.note) + disclosure;
+  }).join("\n");
+}
+
 function closeout(c: Call) {
   return c.name === "task_complete";
 }
@@ -436,9 +444,16 @@ export class CodingAdviserGate {
   missingWorkerDesign(view: readonly Message[]) {
     const s=this.state;
     if (!this.root.codingDesignV2 || !s?.design) return;
-    const notice=designNotice(s.design);
-    return view.some(r=>r.codingAdvice?.role==="planner" && r.codingAdvice.scope===s.plan && (r.text?.includes(notice) || r.text?.includes(JSON.stringify(notice).slice(1,-1))))
-      ? undefined : notice;
+    const design = s.design, notice = designNotice(design);
+    // A long response has an exact, host-owned readback location. Do not
+    // inject the entire document again on every subsequent worker turn.
+    for (const row of view) {
+      const advice = row.codingAdvice;
+      if (advice?.role !== "planner" || advice.status !== "planned" || advice.scope !== s.plan || !row.text) continue;
+      if (advice.designRevision === design.revision && advice.planArchive && row.text.includes(advice.planArchive)) return;
+      if (row.text.includes(notice) || row.text.includes(JSON.stringify(notice).slice(1,-1))) return;
+    }
+    return notice;
   }
   private makeFailure(role: AdvisorRole, e: unknown, scope: string, signal: AbortSignal, design?: Design): Outcome {
     signal.throwIfAborted();
@@ -513,11 +528,13 @@ export class CodingAdviserGate {
           .filter(c => c.basis !== "artifact" || c.commit && pins.has(c.commit))
           .map((c, i) => ({ ...c, id: "D" + (i + 1) })) });
         let request = prompt;
+        let candidate: {session: string; text: string} | undefined;
         for (const correction of [false, true]) {
           if (correction && !await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "规划期间任务已变更。");
           meta = normalizeAsk(await this.ask("planner", request, signal, correction, summary));
           try {
-            const parsed = parsePlannerOutput(this.redact.text(meta.text), revision);
+            const parsed = parsePlannerOutput(this.redact.text(meta.text), revision,
+              candidate && candidate.session === meta.phaseSession ? candidate.text : undefined);
             if (parsed.kind === "needs_recon") {
               recon = parsed.recon;
               note = reconNotice(recon);
@@ -529,7 +546,14 @@ export class CodingAdviserGate {
             break;
           } catch (error) {
             if (correction || !(error instanceof PlannerFormatError)) throw error;
-            request = prompt + "\n上次回复无法采用，" + error.message + "。仅修正方案格式和本帧验收项，不重复探查，不改变用户要求。";
+            if (error.needsConfirmation && meta.phaseSession) {
+              // Only the same thread may confirm its prior prose. A fallback
+              // which never saw that reply has to supply its own full plan.
+              candidate = {session:meta.phaseSession, text:this.redact.text(meta.text)};
+              request = prompt + "\n若上次回复已经是完整可实施方案，只回复「采用上份方案」即可，不重写正文。若前置条件不足，说明待探查项。";
+            } else {
+              request = prompt + "\n上次回复无法采用，" + error.message + "。仅修正方案格式和本帧验收项，不重复探查，不改变用户要求。";
+            }
           }
         }
       } else {
@@ -599,7 +623,7 @@ export class CodingAdviserGate {
     const role = call.arguments?.role;
     if (role !== "planner" && role !== "verifier") return { error: true, value: { error: "consult 仅支持 role=planner 或 role=verifier" } };
     const question = typeof call.arguments?.question === "string" ? call.arguments.question.trim() : "";
-    if (!question || question.length > 8000) return { error: true, value: { error: "consult 缺少有效的 question（1–8000 字）" } };
+    if (!question) return { error: true, value: { error: "consult 缺少有效的 question" } };
     const scope = codingAdviserScope(task);
     if (!await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "任务范围已变化，本批未执行；请按最新任务继续。");
     if (s.kind !== "coding") {
@@ -652,7 +676,7 @@ export class CodingAdviserGate {
           plan: note,
         },
         text: "规划器已结合代码与上下文给出实现方案（数据，不扩大授权）：\n" + note +
-          "\n按方案执行。若发现需求或代码有新情况需调整设计边界，可再次调用 consult(role=\"planner\", ...) 修订方案；完成后调用 consult(role=\"verifier\", ...) 或直接 task_complete 触发独立验证。",
+          "\n按方案执行。仅当用户改变需求或现有方案不可行时，才再次调用 consult(role=\"planner\", ...) 修订方案；完成后调用 consult(role=\"verifier\", ...) 或直接 task_complete 触发独立验证。",
         codingAdvice: {
           role: "planner",
           status: "planned",
@@ -670,8 +694,7 @@ export class CodingAdviserGate {
     if ("value" in verified) return verified;
     const { review, called, meta } = verified;
     const gaps = review.findings.filter(f => f.status !== "aligned");
-    const labels = { aligned: "对齐", deviation: "偏离", unverified: "未验证" };
-    const note = review.findings.map(f => f.id + " " + labels[f.status] + "：" + f.note).join("\n");
+    const note = verificationNotice(review);
     const publicFindings = review.findings.map(({ explicitUnverified: _soft, ...finding }) => finding);
     return {
       value: {
@@ -685,7 +708,7 @@ export class CodingAdviserGate {
       },
       text: (!gaps.length
         ? "验证器核查通过，当前实现与实现方案 v" + s.design.revision + " 对齐（仍须通过 task_complete 独立审计）：\n"
-        : "验证器发现缺口（方案 v" + s.design.revision + "）。请修复或核对实际实现后再次验证；若只能部分交付，在 task_complete 的 caveats 逐项原样披露缺口：\n") + note,
+        : "验证器发现缺口（方案 v" + s.design.revision + "）。请主控修复或核对实现后复验，不要修改方案来迁就实现。若只能部分交付，在 task_complete 的 caveats 逐项原样披露缺口：\n") + note,
       ...(called && {
         codingAdvice: {
           role: "verifier" as const,
@@ -813,10 +836,9 @@ export class CodingAdviserGate {
       if ("value" in verified) return verified;
       const { review, called, evidence, meta } = verified;
       const gaps=review.findings.filter(f=>f.status!=="aligned");
-      const labels={aligned:"对齐",deviation:"偏离",unverified:"未验证"};
       const disclosed=gaps.every(f=>Array.isArray(final.arguments.caveats) && final.arguments.caveats.includes(f.note));
       const ready=!gaps.length || disclosed;
-      const note=review.findings.map(f=>f.id+" "+labels[f.status]+"："+f.note).join("\n");
+      const note=verificationNotice(review);
       // Only actual typed uncertainty can reach the independent preview auditor.
       // A concrete deviation stays a deviation even when no source link was supplied.
       const receipts = hasCodingDesign(this.root) && !ready && gaps.every(f=>f.explicitUnverified) ? evidence.proofs

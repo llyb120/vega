@@ -491,7 +491,8 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
           :open="isRawOpen('tool-' + (message.seq || i))"
           @toggle="onRawToggle('tool-' + (message.seq || i), $event.target.open)"
         >
-          <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
+          <summary v-if="message.planHold">{{ message.planHold }} · {{ message.name }} 未执行</summary>
+          <summary v-else>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
           <template v-if="isRawOpen('tool-' + (message.seq || i))">
             <pre>{{ formatToolText(message.text) }}</pre>
             <p v-if="message.diagnostics?.asyncPrecheck" class="session-note">
