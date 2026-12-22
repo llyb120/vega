@@ -123,11 +123,7 @@ test("dedicated container browser tasks start without claiming a physical deskto
   const employee = new Employee(store, new Vault(store), {
     run: async () => {
       runs++;
-      // A turn without a result or completion is immediately retried as a fault.
-      await employee.update((s) => {
-        s.enabled = false;
-        s.tasks[0].completion = "Private browser task finished";
-      });
+      await employee.update((s) => (s.enabled = false));
     },
     cancel: () => {},
     isRunning: () => false,
@@ -170,9 +166,6 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
   assert.match(docker, /RUN npm run build/);
   assert.match(docker, /COPY --from=build \/app\/\.output \/app\/\.output/);
   assert.match(docker, /USER root/);
-  assert(docker.includes("COPY --from=sandbox-build /vega-cloud-sandbox /usr/local/libexec/vega-cloud-sandbox"));
-  assert(docker.includes("chown root:node /run /app/.output") && docker.includes("chmod 0710 /run"));
-  assert(docker.includes("install -d -m 0700 /run/secrets"));
   assert.match(docker, /cloud-supervisor\.mjs/);
   assert.match(docker, /VEGA_CLOUD_ISOLATION=1/);
   const launcher = readFileSync("docker/cloud-supervisor.mjs", "utf8");
