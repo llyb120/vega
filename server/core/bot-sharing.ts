@@ -1,9 +1,11 @@
 import { check } from "./auth";
+import type { FileRef } from "./attachments";
 import { BOT_ARCHIVE, BOT_SHARE, botMigration, migrationForGroup, type Archive, type MigratedGrant } from "./bot-group-migration";
 export { BOT_ARCHIVE, BOT_SHARE } from "./bot-group-migration";
 import type { Employee, Task } from "./employee";
 import type { Group } from "./groups";
 import { parseMentions } from "./names";
+import type { PreviewRef } from "./previews";
 import type { Message, Session, Store } from "./store";
 
 export type BotMember = {
@@ -321,7 +323,8 @@ export async function migrateBotGroups(store: Store) {
       for (const seq of seqs) {
         const row = bySeq.get(seq);
         if (!row) continue;
-        for (const file of [...(row.files || []), ...(row.images || [])]) {
+        const stepFiles = typeof row.stepOutput === "object" ? row.stepOutput.files || [] : [];
+        for (const file of [...(row.files || []), ...stepFiles, ...(row.images || [])]) {
           const url = file.url || (file.blobId && "/api/blobs/" + file.blobId);
           if (url?.startsWith("/api/")) (media[url] ||= []).push({ employeeId: bot.id, ownerId: bot.ownerId, userId });
         }
@@ -377,6 +380,14 @@ export async function migrateBotGroups(store: Store) {
   await indexSourceLabels(store, groups);
 }
 
+const cleanFile = ({ name, url, blobId, size, mime }: FileRef) => ({
+  name, ...(url && { url }), ...(blobId && { blobId }),
+  ...(typeof size === "number" && { size }), ...(mime && { mime }),
+});
+const cleanPreview = ({ id, title, entry, url, fileCount, totalBytes, createdAt }: PreviewRef) => ({
+  id, title, entry, url, fileCount, totalBytes, createdAt,
+});
+
 // Whitelist user-visible content only. Never return model messages, reasoning,
 // mutable choice cards, grants, private paths or the underlying session.
 export function dialogRow(row: Readonly<Message>, origin = "") {
@@ -384,11 +395,67 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
   const text = row.displayText || row.text || "";
   if (!text && !row.files?.length && !row.images?.length && !row.tasks?.length && !row.stepOutput && !row.preview) return [];
   const output = typeof row.stepOutput === "object" ? row.stepOutput : undefined;
+  const images = row.images
+    ? row.images.flatMap(({ url, blobId, mime, data }) =>
+        url || blobId ? [{ ...(url && { url }), ...(blobId && { blobId }), ...(mime && { mime }) }]
+          : mime && data ? [{ mime, data }] : [])
+    : undefined;
+  const stepOutput = row.stepOutput === true
+    ? (true as const)
+    : output
+      ? {
+          ...(typeof output.step === "number" && { step: output.step }),
+          label: output.label,
+          ...(output.text && { text: output.text }),
+          ...(output.files?.length && { files: output.files.map(cleanFile) }),
+          ...(output.preview?.url && { preview: cleanPreview(output.preview) }),
+        }
+      : undefined;
   return [{
     role: row.role, at: row.at, seq: row.seq, origin, text,
-    files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId}) => ({name,url,blobId})),
-    images: row.images?.map(({url,blobId}) => ({url,blobId})),
-    tasks: row.tasks?.map(({id,title}) => ({id,title})), step: output?.label, stepText: output?.text,
+    ...(row.displayText && { displayText: row.displayText }),
+    ...(row.delivery && { delivery: true }),
+    ...(row.deliveryQuality && { deliveryQuality: row.deliveryQuality }),
+    ...(row.conclusion && { conclusion: row.conclusion }),
+    ...(Number.isSafeInteger(row.excerptLength) && { excerptLength: row.excerptLength }),
+    ...(row.error && { error: true }),
+    ...(row.topicTaskId && { topicTaskId: row.topicTaskId }),
+    ...(row.deliveryVersion && {
+      deliveryVersion: {
+        id: row.deliveryVersion.id,
+        number: row.deliveryVersion.number,
+        status: row.deliveryVersion.status,
+        ...(row.deliveryVersion.deliverableId && { deliverableId: row.deliveryVersion.deliverableId }),
+      },
+    }),
+    ...(row.deliveryVersionHistory?.length && {
+      deliveryVersionHistory: row.deliveryVersionHistory.map(({ id, number, status, text: body, at, deliverableId, settled, seq }) => ({
+        id, number, status, text: body,
+        ...(at && { at }), ...(deliverableId && { deliverableId }), ...(settled && { settled }), ...(seq && { seq }),
+      })),
+    }),
+    ...(row.deliveryVersionSettled && { deliveryVersionSettled: true }),
+    ...(row.quote && {
+      quote: {
+        seq: row.quote.seq, role: row.quote.role, text: row.quote.text,
+        ...(row.quote.author && { author: { kind: row.quote.author.kind, id: row.quote.author.id, name: row.quote.author.name } }),
+        ...(row.quote.taskId && { taskId: row.quote.taskId }),
+      },
+    }),
+    ...(row.taskRefs?.length && {
+      taskRefs: row.taskRefs.map(({ id, title, status, chainSeq, runSeq, scheduleTemplateId, isScheduleTemplate }) => ({
+        id, title,
+        ...(status && { status }), ...(chainSeq && { chainSeq }), ...(runSeq && { runSeq }),
+        ...(scheduleTemplateId && { scheduleTemplateId }), ...(isScheduleTemplate && { isScheduleTemplate }),
+      })),
+    }),
+    files: (row.files || []).map(cleanFile),
+    ...(images && { images }),
+    ...(row.tasks && { tasks: row.tasks.map(({ id, title, status }) => ({ id, title, ...(status && { status }) })) }),
+    ...(row.preview?.url && { preview: cleanPreview(row.preview) }),
+    ...(stepOutput && { stepOutput }),
+    ...(output?.label && { step: output.label }),
+    ...(output?.text && { stepText: output.text }),
   }];
 }
 

@@ -1045,9 +1045,11 @@ export default defineEventHandler(async (event) => {
         check(history || member, 404, "成员不存在");
         const search = query.get("q")?.trim().toLowerCase() || "";
         const from = Number(query.get("from")) || 0, to = Number(query.get("to")) || Infinity;
-        const rows = share ? (await dialogHistory(store, share, uid, history ? undefined : member?.session)).filter(r =>
-          (!search || [r.text, r.stepText, r.step, ...r.files.map(f => f.name), ...(r.tasks || []).map(t => t.title)].join(" ").toLowerCase().includes(search))
-          && (r.at || 0) >= from && (r.at || 0) < to) : [];
+        const rows = share ? (await dialogHistory(store, share, uid, history ? undefined : member?.session)).filter(r => {
+          const stepFiles = typeof r.stepOutput === "object" && r.stepOutput?.files ? r.stepOutput.files.map(f => f.name) : [];
+          return (!search || [r.text, r.stepText, r.step, ...r.files.map(f => f.name), ...stepFiles, ...(r.tasks || []).map(t => t.title)].join(" ").toLowerCase().includes(search))
+            && (r.at || 0) >= from && (r.at || 0) < to;
+        }) : [];
         const offset = Math.max(0, Math.floor(Number(query.get("offset")) || 0));
         const end = Math.max(0, rows.length - offset);
         return { messages: rows.slice(Math.max(0, end - 100), end), total: rows.length };
