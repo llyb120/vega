@@ -81,7 +81,7 @@ test("all 12 zodiac presets are real square WebP assets and avatar URLs never ac
   }
 });
 
-test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame manga choreography, smooth high-DPI rendering, theme-aware caching, and fast cold init", () => {
+test("illustrated manga citizens expose 20 roles, 100 expressive clips, 12-frame manga choreography, smooth high-DPI rendering, theme-aware caching, and fast cold init", () => {
   assert.equal(PIXEL_GRID_SIZE, 64, "64×64 logical coordinate space for fallback SVG & FX scaling");
   assert.deepEqual([...RIG_PARTS], ["head", "torso", "armL", "armR", "legL", "legR", "prop"]);
   assert.deepEqual([...RIG_ANGLES], ["front", "side", "back"]);
@@ -94,6 +94,10 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
     "action_peak",
     "shock_panic",
     "celebrate_star",
+    "special_1",
+    "special_2",
+    "special_3",
+    "special_4",
   ]);
   assert(HEAD_EXPRESSIONS.length >= 15, "exposes 15+ distinct facial expressions");
   assert(PIXEL_AVATAR_ROLES.length >= 20 && PIXEL_AVATAR_COLORS.length >= 12);
@@ -131,7 +135,7 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
   assert.equal(avatarJsSrc.includes("drawProceduralChibiCanvas"), false, "pixel-avatar.js must not draw legacy procedural pixel avatars");
   assert.equal(avatarJsSrc.includes("renderChibiToSvgPaths"), false, "pixel-avatar.js must not export legacy pixel SVG fallback");
   assert(avatarJsSrc.includes("getTintedMangaPortraitUrl"), "pixel-avatar.js serves cached 12-color tinted manga portrait URLs");
-  assert(avatarJsSrc.includes("getTintedMangaAnimCanvas"), "pixel-avatar.js blits cached 12-color tinted 4x2 manga anim sheets");
+  assert(avatarJsSrc.includes("getTintedMangaAnimCanvas"), "pixel-avatar.js blits cached 12-color tinted 4x3 manga anim sheets");
   assert(avatarJsSrc.includes("drawMangaComicFx"), "pixel-avatar.js renders crisp manga comic FX overlays");
 
   const avatarAssetsSrc = readFileSync("web/src/avatar-assets.js", "utf8");
@@ -327,7 +331,7 @@ test("illustrated manga citizens expose 20 roles, 100 expressive clips, 8-frame 
 
   assert.equal(totalClips, 100, "20 professions × 5 occupation animations = 100 total clips");
   assert.equal(allClipSignatures.size, totalClips, "every single occupation animation clip across all 20 roles is unique");
-  assert.equal(usedMangaFrames.size, MANGA_ANIM_FRAMES.length, `all 8 illustrated manga frames (0..7) are actively choreographed across clips (used: ${[...usedMangaFrames].sort().join(",")})`);
+  assert.equal(usedMangaFrames.size, MANGA_ANIM_FRAMES.length, `all 12 illustrated manga frames (0..11) are actively choreographed across clips (used: ${[...usedMangaFrames].sort().join(",")})`);
   assert(clipsUsingSnap >= 90, `expected broad punchy snap usage across 100 clips (got ${clipsUsingSnap})`);
   assert(clipsUsingVibe >= 90, `expected broad high-energy vibe flurry usage across 100 clips (got ${clipsUsingVibe})`);
   assert(clipsUsingYawRight >= 45, `expected rich volumetric right-3/4 turns across 100 clips (got ${clipsUsingYawRight})`);

@@ -275,8 +275,8 @@ test("employee chat bubbles, citations and task jumps work on mobile while debug
     await until("!!document.querySelector('.settings-page form.profile')");
     assert(await evaluate("document.querySelectorAll('.role-grid button').length") >= 20);
     assert.equal(await evaluate("document.querySelectorAll('.color-row button').length"), 12);
-    await evaluate("document.querySelector('[aria-label=\"使用医生像素小人\"]').click()");
-    await until("document.querySelector('[aria-label=\"使用医生像素小人\"]').getAttribute('aria-pressed')==='true' && document.querySelector('.avatar-current .pixel-avatar')?.dataset.role==='doctor'");
+    await evaluate("document.querySelector('[aria-label=\"使用医生头像\"]').click()");
+    await until("document.querySelector('[aria-label=\"使用医生头像\"]').getAttribute('aria-pressed')==='true' && document.querySelector('.avatar-current .pixel-avatar')?.dataset.role==='doctor'");
     await evaluate("document.querySelector('[aria-label=\"使用青色\"]').click()");
     await until("document.querySelector('[aria-label=\"使用青色\"]').getAttribute('aria-pressed')==='true' && document.querySelector('.avatar-current .pixel-avatar')?.dataset.color==='#0fb4a3' && document.querySelector('.avatar-current .pixel-avatar')?.dataset.role==='doctor'");
     const avatarFile = (await readFile("web/public/avatars/zodiac/leo.webp")).toString("base64");
@@ -288,7 +288,7 @@ test("employee chat bubbles, citations and task jumps work on mobile while debug
     await until("!!document.querySelector('.avatar-picker')");
     await evaluate("[...document.querySelectorAll('.avatar-actions button')].find(button=>button.textContent==='恢复默认头像').click()");
     await until("!document.querySelector('.avatar-current img') && !!document.querySelector('.avatar-current .pixel-avatar')");
-    await evaluate("document.querySelector('[aria-label=\"使用魔法师像素小人\"]').click()");
+    await evaluate("document.querySelector('[aria-label=\"使用魔法师头像\"]').click()");
     await until("document.querySelector('.avatar-current .pixel-avatar')?.dataset.role==='wizard'");
     assert.equal(await evaluate("[...document.querySelectorAll('.employee-tabs button')].some(button=>button.textContent.includes('职责'))"), false);
     await evaluate("document.querySelector('[aria-label=\"热心市民的更多操作\"]').click();[...document.querySelectorAll('.popover-panel button')].find(button=>button.textContent==='热心市民设置').click()");

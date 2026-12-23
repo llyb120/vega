@@ -25,7 +25,7 @@ function createAstronaut() {
     idlePose: {
       armL: 16, elbowL: 18, armR: 16, elbowR: 18,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 失重翻跟头 — Flagship 360° high-energy zero-G somersault → dizzy spin twist → moon-hop flag triumph! (20 pts)
       fluidClip("float", "失重翻跟头", [
         { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18 },
@@ -163,7 +163,7 @@ function createBarista() {
     idlePose: {
       armL: 16, elbowL: 22, armR: 18, elbowR: 24, blush: 0.55,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 拉花拉出猫 — Mach-swirl pitcher pour → 3D cat springs from foam → shock → bouncing heart-eyes! (19 pts)
       fluidClip("latte", "拉花拉出猫", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "pitcher", propX: 13, propY: -4, propOpacity: 0 },
@@ -304,7 +304,7 @@ function createDetective() {
     idlePose: {
       armL: 14, elbowL: 18, armR: 18, elbowR: 22,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 放大镜找猫 — Sneaky left/right clue sweep → cat ambush bug-eyed shock → melts into heart-eyes → embarrassed cough! (19 pts)
       fluidClip("inspect", "放大镜找猫", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "magnifier", propX: 12, propY: 2, propOpacity: 0 },
@@ -444,7 +444,7 @@ function createMusician() {
     idlePose: {
       armL: 18, elbowL: 20, armR: 18, elbowR: 20, blush: 0.5,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 吉他弹飞音 — Mach-speed strumming → notes lift her soaring across sky → superhero power-chord finish! (19 pts)
       fluidClip("strum", "吉他弹飞音", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, prop: "guitar", propX: 6, propY: 4, propOpacity: 0 },
@@ -583,7 +583,7 @@ function createFirefighter() {
     idlePose: {
       armL: 16, elbowL: 18, armR: 16, elbowR: 18,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 水炮变彩虹 — High-pressure hose rodeo recoil → controls blast painting huge rainbow → hero hops & salute! (19 pts)
       fluidClip("hose", "水炮变彩虹", [
         { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "hose", propX: 11, propY: 4, propOpacity: 0 },

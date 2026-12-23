@@ -34,7 +34,7 @@ function createTeacher() {
       elbowR: 26,
       blush: 0.45,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 头顶巨灯泡 (10.6s, 19 pts): Mach chalkboard writing → eureka lightbulb explosion → TOO BRIGHT bug-eyed squint → snappy pointer triumph
       denseArc("lecture", "头顶巨灯泡", 10600, [
         { t: 0.00, yaw: 0.04, back: 0, expr: "calm", armL: 22, elbowL: 32, armR: 28, elbowR: 34, prop: "pointer", propX: 12, propY: 3, propOpacity: 0 },
@@ -178,7 +178,7 @@ function createGardener() {
       elbowR: 24,
       blush: 0.5,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 浇水长巨花 (11.0s, 19 pts): brisk watering → sprout shakes then explodes into giant grinning sunflower → tumbles back bug-eyed → joyful hop celebration
       denseArc("bloom", "浇水长巨花", 11000, [
         { t: 0.00, yaw: 0.08, back: 0, expr: "calm", armL: 18, elbowL: 20, armR: 26, elbowR: 28, prop: "wateringCan", propX: 11, propY: 6, propOpacity: 0, prop2: "flower", prop2Z: "front", prop2X: 15, prop2Y: 12, prop2Scale: 0.35, prop2Opacity: 0 },
@@ -321,7 +321,7 @@ function createPhotographer() {
       elbowR: 44,
       blush: 0.5,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 闪光变墨镜 (10.8s, 18 pts): snappy framing → nuclear star-flash → cool shades reveal (`headStyle: "shades"`) → disco strut & wink
       denseArc("flash", "闪光变墨镜", 10800, [
         { t: 0.00, yaw: 0.08, back: 0, expr: "calm", armL: 28, elbowL: 44, armR: 28, elbowR: 44, prop: "camera", propX: 0, propY: 5, propOpacity: 0 },
@@ -461,7 +461,7 @@ function createCourier() {
       elbowR: 32,
       blush: 0.4,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 风火轮送达 (11.0s, 19 pts): sprinter crouch → Mach turbo fire-wheel dash right & whip-back left → smoking brake drift → crisp bow & salute
       denseArc("dash", "风火轮送达", 11000, [
         { t: 0.00, yaw: 0.10, back: 0, expr: "calm", armL: 20, elbowL: 26, armR: 26, elbowR: 34, prop: "parcel", propX: 11, propY: 4, propOpacity: 0 },
@@ -601,7 +601,7 @@ function createWizard() {
       elbowR: 32,
       blush: 0.55,
     },
-    animations: [
+    buildAnimations: () => [
       // 1. 星阵召彩虹 (11.0s, 18 pts): snappy rear rune-stir → dramatic turnaround levitation → giant rainbow star-circle → celebratory mid-air dance & wink
       denseArc("cast", "星阵召彩虹", 11000, [
         { t: 0.00, yaw: -0.08, back: 0, expr: "calm", armL: 22, elbowL: 24, armR: 32, elbowR: 34, prop: "staff", propX: 12, propY: 2, propOpacity: 0 },

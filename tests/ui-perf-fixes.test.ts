@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { reactive, ref } from "vue";
 import { patchVaporRawSlotsLeak } from "../web/vapor-leak-plugin.js";
 import {
+  MANGA_ANIM_FRAMES,
   PIXEL_ROLE_IDS,
   getRoleClips,
   evaluateMangaClipLite,
@@ -28,7 +29,9 @@ test("evaluateMangaClipLite produces valid lightweight manga poses across all 20
   for (const roleId of PIXEL_ROLE_IDS) {
     const clips = getRoleClips(roleId);
     assert.equal(clips.length, 5);
+    const frames = new Set<number>();
     for (const clip of clips) {
+      const sequence = new Set<number>();
       for (const prog of [0, 0.25, 0.5, 0.75, 1]) {
         const pose: any = evaluateMangaClipLite(clip, prog * clip.totalMs);
         assert.equal(pose.isIdle, false);
@@ -36,9 +39,13 @@ test("evaluateMangaClipLite produces valid lightweight manga poses across all 20
         assert.equal(Number.isFinite(pose.fx2Intensity), true);
         assert.equal(Number.isFinite(pose.petrify), true);
         const frame = selectMangaFrameForPose(pose, prog * 5, clip.id, prog);
-        assert.ok(Number.isInteger(frame) && frame >= 0 && frame < 8);
+        assert.ok(Number.isInteger(frame) && frame >= 0 && frame < MANGA_ANIM_FRAMES.length);
+        frames.add(frame);
+        sequence.add(frame);
       }
+      assert.equal(sequence.size, 4, roleId + "/" + clip.id + " must have four distinct poses");
     }
+    assert.equal(frames.size, MANGA_ANIM_FRAMES.length, roleId + " must use every pose");
   }
   const fillCalls: number[] = [];
   const mockCtx = {

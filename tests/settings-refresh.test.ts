@@ -157,10 +157,11 @@ test("UI keeps all pages Vapor, settings for every role, separate experiences, n
     css = readFileSync("web/src/style.css", "utf8"),
     sidebar = readFileSync("web/src/AppSidebar.vue", "utf8"),
     nav = sidebar.slice(sidebar.indexOf("const adminNav ="), sidebar.indexOf("\n", sidebar.indexOf("const adminNav =")));
-  // 设置页是所有角色的（密码本在这里），管理员导航只剩管理页。
-  assert(!nav.includes('"settings"'), "settings is not administrator-only");
-  assert(nav.includes('"experiences"') && nav.includes('"debug"') && nav.trimEnd().endsWith('"code"]];'));
-  assert(sidebar.indexOf("emit('navigate', 'settings')") > sidebar.indexOf("emit('navigate', 'usage')"), "settings follows the personal pages");
+  // 经验图谱和设置向所有角色开放，只有调试会话需要管理员权限。
+  const [personal, admin] = sidebar.slice(sidebar.indexOf('<nav class="sidebar-nav"'), sidebar.indexOf("</nav>")).split('<template v-if="isAdmin">');
+  assert.deepEqual([...personal.matchAll(/emit\('navigate', '([^']+)'\)/g)].map((match) => match[1]), ["workspace", "resources", "usage", "experiences", "settings"]);
+  assert(admin.includes("in adminNav") && nav.includes('"debug"') && nav.includes('"调试会话"'));
+  assert(!nav.includes('"settings"') && !nav.includes('"experiences"'));
   assert(!app.includes("星轨"));
   assert(!app.includes("热心市民工作目录"));
   assert(!app.includes("模型配置 JSON"));

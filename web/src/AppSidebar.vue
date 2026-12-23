@@ -253,7 +253,7 @@ function openLocalSettings() {
   window.location.assign(localClientSettings);
 }
 const roleLabel = { admin: "管理员", operator: "操作用户", viewer: "只读用户" };
-const adminNav = [["debug", "调试会话", "code"]];
+const adminNav = [["debug", "调试会话", "调试", "code"]];
 const runningOf = (entry) => entry.inProgressTasks ?? entry.runningTasks ?? 0;
 const waitingOf = (entry) => entry.waitingTasks ?? Math.max(0, (entry.activeTasks || 0) - (entry.attentionTasks || 0) - runningOf(entry));
 function employeeTone(entry) { return entry.sleeping ? "idle" : entry.attentionTasks ? "warn" : runningOf(entry) ? "info" : waitingOf(entry) ? "idle" : ""; }
@@ -302,7 +302,7 @@ const createButtonTitle = computed(() => {
         <button v-if="showCreateButton" type="button" class="icon sm add-employee" :class="{ active: creating }" :disabled="!effectiveCanCreate" :aria-label="createButtonTitle" :title="createButtonTitle" @click="effectiveCanCreate && emit('create')"><Icon name="plus" :size="16" /></button>
       </div>
       <template v-for="group in orderedEmployeeGroups" :key="group.key">
-        <div v-if="orderedEmployeeGroups.length > 1" class="sidebar-group nav-label">{{ group.label }}</div>
+        <div v-if="group.label" class="sidebar-group nav-label">{{ group.label }}</div>
         <button
           v-for="entry in group.entries"
           :key="entry.id"
@@ -395,14 +395,13 @@ const createButtonTitle = computed(() => {
     </div>
 
     <nav class="sidebar-nav" aria-label="主导航">
-      <button type="button" class="nav-item" :class="{ active: view === 'workspace' }" :aria-current="view === 'workspace' ? 'page' : undefined" title="文件管理" @click="emit('navigate', 'workspace')"><span class="nav-icon"><Icon name="folder" /></span><span class="nav-label">文件管理</span></button>
-      <button type="button" class="nav-item" :class="{ active: view === 'resources' }" :aria-current="view === 'resources' ? 'page' : undefined" title="资源" @click="emit('navigate', 'resources')"><span class="nav-icon"><Icon name="laptop" /></span><span class="nav-label">资源</span></button>
-      <button type="button" class="nav-item" :class="{ active: view === 'usage' }" :aria-current="view === 'usage' ? 'page' : undefined" title="Token 统计" @click="emit('navigate', 'usage')"><span class="nav-icon"><Icon name="graph" /></span><span class="nav-label">Token 统计</span></button>
-      <button type="button" class="nav-item" :class="{ active: view === 'experiences' }" :aria-current="view === 'experiences' ? 'page' : undefined" title="经验图谱" @click="emit('navigate', 'experiences')"><span class="nav-icon"><Icon name="graph" /></span><span class="nav-label">经验图谱</span></button>
-      <button type="button" class="nav-item" :class="{ active: view === 'settings' }" :aria-current="view === 'settings' ? 'page' : undefined" title="设置" @click="emit('navigate', 'settings')"><span class="nav-icon"><Icon name="settings" /></span><span class="nav-label">设置</span></button>
+      <button type="button" class="nav-item" :class="{ active: view === 'workspace' }" :aria-current="view === 'workspace' ? 'page' : undefined" title="文件管理" aria-label="文件管理" @click="emit('navigate', 'workspace')"><span class="nav-icon"><Icon name="folder" /></span><span class="nav-label">文件</span></button>
+      <button type="button" class="nav-item" :class="{ active: view === 'resources' }" :aria-current="view === 'resources' ? 'page' : undefined" title="资源" aria-label="资源" @click="emit('navigate', 'resources')"><span class="nav-icon"><Icon name="laptop" /></span><span class="nav-label">资源</span></button>
+      <button type="button" class="nav-item" :class="{ active: view === 'usage' }" :aria-current="view === 'usage' ? 'page' : undefined" title="Token 统计" aria-label="Token 统计" @click="emit('navigate', 'usage')"><span class="nav-icon"><Icon name="chart" /></span><span class="nav-label">统计</span></button>
+      <button type="button" class="nav-item" :class="{ active: view === 'experiences' }" :aria-current="view === 'experiences' ? 'page' : undefined" title="经验图谱" aria-label="经验图谱" @click="emit('navigate', 'experiences')"><span class="nav-icon"><Icon name="graph" /></span><span class="nav-label">图谱</span></button>
+      <button type="button" class="nav-item" :class="{ active: view === 'settings' }" :aria-current="view === 'settings' ? 'page' : undefined" title="设置" aria-label="设置" @click="emit('navigate', 'settings')"><span class="nav-icon"><Icon name="settings" /></span><span class="nav-label">设置</span></button>
       <template v-if="isAdmin">
-        <div class="sidebar-section-head"><span class="nav-label">管理</span></div>
-        <button v-for="[id, label, icon] in adminNav" :key="id" type="button" class="nav-item" :class="{ active: view === id }" :aria-current="view === id ? 'page' : undefined" :title="label" @click="emit('navigate', id)"><span class="nav-icon"><Icon :name="icon" /></span><span class="nav-label">{{ label }}</span></button>
+        <button v-for="[id, label, shortLabel, icon] in adminNav" :key="id" type="button" class="nav-item" :class="{ active: view === id }" :aria-current="view === id ? 'page' : undefined" :title="label" :aria-label="label" @click="emit('navigate', id)"><span class="nav-icon"><Icon :name="icon" /></span><span class="nav-label">{{ shortLabel }}</span></button>
       </template>
     </nav>
 
@@ -422,7 +421,7 @@ const createButtonTitle = computed(() => {
       <div class="account-row">
         <button type="button" class="nav-item account-item" :class="{ active: view === 'account' }" title="账号与安全" @click="emit('navigate', 'account')">
           <span class="account-avatar" aria-hidden="true"><UserAvatar :user-id="user?.id" :name="user?.username" :avatar="user?.avatar" /></span>
-          <span class="nav-label nav-text"><strong class="truncate">{{ user?.username }}</strong><small>{{ roleLabel[user?.role] }} · 账号与安全</small></span>
+          <span class="nav-label nav-text"><strong class="truncate">{{ user?.username }}</strong><small>{{ roleLabel[user?.role] }}<span class="account-hint"> · 账号与安全</span></small></span>
         </button>
         <button
           type="button"
@@ -460,14 +459,15 @@ const createButtonTitle = computed(() => {
 .rail-only { display: none; }
 .sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 6px 8px; scrollbar-width: thin; }
 .sidebar-section-head { display: flex; align-items: center; justify-content: space-between; height: 30px; padding: 0 4px 0 8px; margin-top: 6px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .04em; }
-.sidebar-group { padding: 8px 8px 2px; color: var(--faint); font-size: 11px; }
+.sidebar-section-head:first-child { margin-top: 0; }
+.sidebar-group { padding: 6px 8px 2px; color: var(--muted); font-size: 11px; font-weight: 600; }
 .add-employee { color: var(--muted); }
 .add-employee.active { background: var(--accent-soft); color: var(--accent); }
 .nav-item { position: relative; display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%; min-height: 36px; height: auto; padding: 6px 8px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--text-2); font-weight: 500; text-align: left; }
 .nav-item:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
 .nav-item.active { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, var(--sh-sm)); }
 .nav-item.active::after { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--nav-bar-bg, var(--accent)); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 52%, transparent); opacity: var(--nav-bar-on, 0); pointer-events: none; }
-.employee-item { min-height: 44px; margin: 1px 0; }
+.employee-item { min-height: 44px; padding-block: 4px; gap: 8px; }
 .sortable-item { cursor: grab; user-select: none; transition: background .12s, border-color .12s, color .12s, box-shadow .12s, opacity .14s ease; }
 .sortable-item:active:not(:disabled), .sortable-item.is-dragging { cursor: grabbing; }
 .sortable-item.is-dragging { opacity: .42; }
@@ -489,6 +489,7 @@ const createButtonTitle = computed(() => {
 .sortable-item.drop-after::before { bottom: -1px; }
 .nav-avatar, .nav-icon { position: relative; display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 8px; }
 .nav-avatar { background: var(--accent-soft); color: var(--accent-text); font-size: 12px; font-weight: 600; }
+.nav-avatar:not(.group-nav-avatar) { width: 36px; height: 36px; border-radius: 10px; }
 .nav-icon { color: var(--muted); }
 .group-nav-avatar { font-size: 7px; }
 .account-avatar { overflow: hidden; }
@@ -507,10 +508,23 @@ const createButtonTitle = computed(() => {
 .session-row { display: flex; align-items: center; gap: 2px; }
 .session-row .nav-item { min-height: 32px; font-weight: 400; }
 .session-row.active .nav-item { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, none); }
-.sidebar-nav { flex: none; padding: 0 6px 6px; }
+.sidebar-nav {
+  flex: none;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 6px 4px;
+  border-top: 1px solid var(--border);
+}
+.sidebar-nav .nav-item { flex-direction: column; justify-content: center; gap: 4px; min-width: 0; min-height: 46px; padding: 4px 0; font-size: 12px; }
+.sidebar-nav .nav-icon { width: 18px; height: 18px; }
+.sidebar-nav .nav-item.active { background: var(--accent-soft); color: var(--accent-text); box-shadow: none; }
+.sidebar-nav .nav-item.active::after { display: none; }
 .sidebar-footer { flex: none; padding: 6px 6px max(10px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); }
 .client-status { position: relative; }
 .client-status .nav-item { min-height: 32px; }
+.client-status .nav-icon { height: 20px; }
 .client-text { flex: 1; min-width: 0; overflow: hidden; color: var(--text-2); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .client-popover { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 50; display: grid; gap: 8px; width: min(280px, calc(100vw - 24px)); padding: 12px; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent); animation: rise-in .15s ease; }
 .client-popover ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
@@ -518,23 +532,23 @@ const createButtonTitle = computed(() => {
 .client-popover li small { margin-left: auto; color: var(--muted); }
 .client-popover .pairing { padding-top: 6px; border-top: 1px solid var(--border); }
 .account-row { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
-.account-item { flex: 1; min-width: 0; }
+.account-item { flex: 1; min-width: 0; container-type: inline-size; gap: 6px; padding-right: 2px; }
+@container (max-width: 155px) {
+  .account-hint { display: none; }
+}
 .footer-notify-btn.active { color: var(--accent); }
 .account-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--accent-2, var(--text)); color: #fff; font-size: 12px; font-weight: 600; }
 @media (max-height: 540px) {
+  .sidebar-brand { height: 44px; }
+  .sidebar-scroll { flex: 1 0 80px; }
+}
+@media (max-height: 320px) {
   .sidebar-inner {
-    height: auto;
-    min-height: 100%;
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
   }
   .sidebar-inner::-webkit-scrollbar { display: none; }
-  .sidebar-brand { height: 44px; }
-  .sidebar-scroll {
-    flex: 1 0 auto;
-    overflow-y: visible;
-  }
 }
 </style>

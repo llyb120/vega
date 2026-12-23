@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import sharp from "sharp";
 import {
   PIXEL_AVATAR_COLORS,
@@ -78,7 +79,7 @@ test("manga avatar manifest.json and bundled MANGA_AVATAR_MANIFEST cover all 20 
   assert.ok(Number.isInteger(manifest.version) && manifest.version >= 1, `Invalid manifest version: ${manifest.version}`);
   assert.equal(manifest.portraitSize, 256, `portraitSize must be 256, got ${manifest.portraitSize}`);
   assert.equal(manifest.animCols, 4, `animCols must be 4, got ${manifest.animCols}`);
-  assert.equal(manifest.animRows, 2, `animRows must be 2, got ${manifest.animRows}`);
+  assert.equal(manifest.animRows, 3, `animRows must be 3, got ${manifest.animRows}`);
   assert.equal(manifest.cellSize, 192, `cellSize must be 192, got ${manifest.cellSize}`);
   assert.equal(typeof manifest.roles, "object", "manifest.roles missing");
 
@@ -90,14 +91,16 @@ test("manga avatar manifest.json and bundled MANGA_AVATAR_MANIFEST cover all 20 
     "manifest.roles must match the 20 canonical PIXEL_AVATAR_ROLES exactly",
   );
 
-  for (const roleId of expectedRoleIds) {
+  const version = createHash("sha256");
+  for (const roleId of manifestRoleIds) {
     const entry = manifest.roles[roleId];
     assert.ok(entry, `manifest.roles.${roleId} missing`);
-    resolveMangaPath(entry.portrait, `${roleId}.portrait`);
-    resolveMangaPath(entry.portraitMask, `${roleId}.portraitMask`);
-    resolveMangaPath(entry.anim, `${roleId}.anim`);
-    resolveMangaPath(entry.animMask, `${roleId}.animMask`);
+    for (const key of ["portrait", "portraitMask", "anim", "animMask"]) {
+      const path = resolveMangaPath(entry[key], `${roleId}.${key}`);
+      version.update(basename(path) + "\0").update(readFileSync(path));
+    }
   }
+  assert.equal(manifest.assetVersion, version.digest("hex").slice(0, 8), "regenerate the avatar manifest when art or masks change");
 });
 
 test("all 20 manga roles' portrait/anim WebPs and masks exist on disk with valid dimensions, clean alpha, non-blank cells, non-empty garment masks, and zero #FF00FF magenta leaks", async () => {
@@ -205,7 +208,7 @@ test("all 20 manga roles' portrait/anim WebPs and masks exist on disk with valid
       );
     }
 
-    // 2. Validate 4x2 anim + animMask (768x384)
+    // 2. Validate 4x3 anim + animMask (768x576)
     const aMeta = await sharp(animPath).metadata();
     const amMeta = await sharp(animMaskPath).metadata();
     assert.equal(aMeta.format, "webp", `${role.id}:anim must be webp`);
@@ -444,7 +447,7 @@ test("avatar-assets.js eliminates the 81-file preload storm: zero manifest fetch
         src: val,
         resolve: () => {
           this.naturalWidth = val.includes("_anim") ? 768 : 256;
-          this.naturalHeight = val.includes("_anim") ? 384 : 256;
+          this.naturalHeight = val.includes("_anim") ? 576 : 256;
           this.onload?.();
         },
       });
@@ -477,9 +480,12 @@ test("avatar-assets.js eliminates the 81-file preload storm: zero manifest fetch
 
     // Requesting a single role's portrait loads ONLY that role's portrait + portrait_mask (no anim, no other roles!)
     mod.preloadMangaRole("coder", false);
+    const version = mod.getMangaAvatarManifest().assetVersion;
+    assert.ok(version, "avatar images and their masks need a shared cache version");
+    const suffix = `?v=${encodeURIComponent(version)}`;
     assert.deepEqual(
       [...requestedUrls].sort(),
-      ["/avatars/manga/coder_portrait.webp", "/avatars/manga/coder_portrait_mask.webp"],
+      ["/avatars/manga/coder_portrait.webp" + suffix, "/avatars/manga/coder_portrait_mask.webp" + suffix],
       "preloadMangaRole(role, false) must fetch ONLY that role's portrait and mask",
     );
 
@@ -500,8 +506,8 @@ test("avatar-assets.js eliminates the 81-file preload storm: zero manifest fetch
     // Requesting animated clip loads ONLY that role's anim + anim_mask strictly on demand
     assert.equal(mod.getMangaAnimPair("coder"), null);
     assert.equal(requestedUrls.length, 4);
-    assert.ok(requestedUrls.includes("/avatars/manga/coder_anim.webp"));
-    assert.ok(requestedUrls.includes("/avatars/manga/coder_anim_mask.webp"));
+    assert.ok(requestedUrls.includes("/avatars/manga/coder_anim.webp" + suffix));
+    assert.ok(requestedUrls.includes("/avatars/manga/coder_anim_mask.webp" + suffix));
     for (const item of pending.splice(0)) item.resolve();
     assert.equal(mod.hasMangaAnimReady("coder"), true);
     assert.ok(mod.getMangaAnimPair("coder")?.baseImg);
@@ -543,7 +549,7 @@ test("avatar-assets.js weak-network queue caps concurrency <= 6, prioritizes act
           const idx = pending.indexOf(entry);
           if (idx >= 0) pending.splice(idx, 1);
           this.naturalWidth = val.includes("_anim") ? 768 : 256;
-          this.naturalHeight = val.includes("_anim") ? 384 : 256;
+          this.naturalHeight = val.includes("_anim") ? 576 : 256;
           this.onload?.();
         },
         reject: () => {

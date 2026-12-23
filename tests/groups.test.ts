@@ -688,7 +688,9 @@ test("group avatars open in-group @-chat for every group employee (not private D
   assert.ok(restoredSidebar?.includes('v-for="chat in orderedGroups"'));
   assert.doesNotMatch(sidebar.replace(restoredSidebar!, ""), /发起群聊|v-for="chat in orderedGroups"/);
   assert.match(app, /legacyGroups.value = b.legacyGroups === true/);
-  assert.match(app, /label: "共享给我"/);
+  assert.match(app, /key: "mine", entries: employees\.value\.filter\(e => e\.mine\)/);
+  assert.match(app, /key: "shared", label: "我的朋友", entries: employees\.value\.filter\(e => !e\.mine\)/);
+  assert.match(sidebar, /v-if="group\.label" class="sidebar-group nav-label">{{ group\.label }}/, "show the friends heading even if there are no owned BOTs");
   assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/read`, "POST", \{ through: last \}/);
   const unread = await readFile("web/src/unread.js", "utf8");
   assert.match(unread, /app\(\)\.api\(`\/employees\/\$\{id\}\/chat\/read`, "POST",\s+options.confirmRead \? \{ session: ack.session, through: ack.seq \}/);

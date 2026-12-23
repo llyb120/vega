@@ -14,6 +14,7 @@ Dependencies: Python 3.10+, Pillow (PIL), NumPy, SciPy (scipy.ndimage).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -1658,7 +1659,7 @@ def render_12color_qa_strip(
 
 
 # ---------------------------------------------------------------------------
-# Subcommand 6: avatar (4x2 cyan-key manga avatar -> portrait + anim + masks)
+# Subcommand 6: avatar (4x3 cyan-key manga avatar -> portrait + anim + masks)
 # ---------------------------------------------------------------------------
 
 def cmd_avatar(args: argparse.Namespace) -> int:
@@ -1710,7 +1711,7 @@ def cmd_avatar(args: argparse.Namespace) -> int:
     )
     neut_img = Image.fromarray(neut_arr, "RGBA")
 
-    # 3. Segment all 8 cells (4x2) keeping exact pixel alignment between base & mask
+    # 3. Segment all cells keeping exact pixel alignment between base & mask
     cols, rows = args.cols, args.rows
     cell_size = args.cell_size
     portrait_size = args.portrait_size
@@ -1898,6 +1899,7 @@ def cmd_avatar_manifest(args: argparse.Namespace) -> int:
     url_prefix = args.url_prefix.rstrip("/")
 
     roles_map: Dict[str, Any] = {}
+    asset_hash = hashlib.sha256()
     role_ids: List[str] = []
     if root.exists():
         found = set()
@@ -1918,6 +1920,10 @@ def cmd_avatar_manifest(args: argparse.Namespace) -> int:
         a = root / f"{role}_anim.webp"
         am = root / f"{role}_anim_mask.webp"
         if p.exists() and pm.exists() and a.exists() and am.exists():
+            # Version each release as a unit so cached illustrations never use mismatched masks.
+            for asset in (p, pm, a, am):
+                asset_hash.update(asset.name.encode("utf-8") + b"\0")
+                asset_hash.update(asset.read_bytes())
             roles_map[role] = {
                 "portrait": f"{url_prefix}/{p.name}",
                 "portraitMask": f"{url_prefix}/{pm.name}",
@@ -1927,6 +1933,7 @@ def cmd_avatar_manifest(args: argparse.Namespace) -> int:
 
     manifest = {
         "version": 1,
+        "assetVersion": asset_hash.hexdigest()[:8],
         "portraitSize": args.portrait_size,
         "animCols": args.anim_cols,
         "animRows": args.anim_rows,
@@ -2312,13 +2319,13 @@ def build_parser() -> argparse.ArgumentParser:
     pm.set_defaults(func=cmd_manifest)
 
     # avatar
-    pa = sub.add_parser("avatar", help="Process 4x2 cyan-key manga avatar sheet -> portrait + anim + masks")
-    pa.add_argument("input", help="Input raw 4x2 manga avatar sheet (.jpg/.png)")
+    pa = sub.add_parser("avatar", help="Process 4x3 cyan-key manga avatar sheet -> portrait + anim + masks")
+    pa.add_argument("input", help="Input raw 4x3 manga avatar sheet (.jpg/.png)")
     pa.add_argument("out_dir", help="Output directory (e.g. web/public/avatars/manga)")
     pa.add_argument("--role", required=True, help="Canonical role ID (e.g. coder, doctor, artist)")
     pa.add_argument("--cols", type=int, default=4, help="Grid columns (default: 4)")
-    pa.add_argument("--rows", type=int, default=2, help="Grid rows (default: 2)")
-    pa.add_argument("--cell-size", type=int, default=192, help="Output anim cell size (default: 192 -> 768x384)")
+    pa.add_argument("--rows", type=int, default=3, help="Grid rows (default: 3)")
+    pa.add_argument("--cell-size", type=int, default=192, help="Output anim cell size (default: 192 -> 768x576)")
     pa.add_argument("--portrait-size", type=int, default=256, help="Output portrait size (default: 256)")
     pa.add_argument("--pad-x", type=int, default=4, help="Horizontal cell padding (px)")
     pa.add_argument("--pad-top", type=int, default=8, help="Top cell padding (px)")
@@ -2335,7 +2342,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--target-l-mid", type=float, default=0.62, help="Calibrated neutralized midtone luminance")
     pa.add_argument("--min-mask-area", type=int, default=28, help="Min cyan component area at 1344x756")
     pa.add_argument("--qa-strip", default=None, help="Optional 12-color cel-ramp QA preview PNG path")
-    pa.add_argument("--preview", default=None, help="Optional checkerboard 4x2 anim QA preview PNG path")
+    pa.add_argument("--preview", default=None, help="Optional checkerboard 4x3 anim QA preview PNG path")
     add_chroma_args(pa)
     pa.set_defaults(func=cmd_avatar)
 
@@ -2346,7 +2353,7 @@ def build_parser() -> argparse.ArgumentParser:
     pam.add_argument("--url-prefix", default="/avatars/manga", help="Public URL prefix")
     pam.add_argument("--portrait-size", type=int, default=256)
     pam.add_argument("--anim-cols", type=int, default=4)
-    pam.add_argument("--anim-rows", type=int, default=2)
+    pam.add_argument("--anim-rows", type=int, default=3)
     pam.add_argument("--cell-size", type=int, default=192)
     pam.set_defaults(func=cmd_avatar_manifest)
 
