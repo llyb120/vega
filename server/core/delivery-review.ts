@@ -5,8 +5,9 @@ import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { buildCodeCheckpointLedger, checkCoverage, isSuccessfulObservation } from "./agent-phase";
 import { buildCoverageSummary, receiptDigest, type Coverage } from "./coverage";
 import {
-  browserMatches, citedSources, receiptNamespaces, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
+  browserMatches, citedSources, receiptNamespaces, isSource, linkEvidence, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, type ReviewFile,
 } from "./delivery-evidence";
+import { ReviewWindow, REVIEW_SESSION_RULES } from "./review-session";
 import { ReviewDecisionError, ReviewRequests, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { CITATION_RULE, CITATION_TEXT_RULE, ReviewReferences } from "./review-references";
 import { renderModelText, usesModelText } from "./model-protocol";
@@ -103,7 +104,7 @@ export type Proof = {
 export type Exclusion = { id: string; quote: string };
 export type ScopeResolution = { id: string; refs: string[] };
 type ClaimRepair = { missing: string; quote: string };
-type SectionPass = { index: number; digest: string; refs: string[] };
+type SectionPass = { index: number; digest: string; refs: string[]; whole?: string; answer?: true };
 type FinalProgress = { scope: string; sections: SectionPass[]; refusal?: string };
 type Decision = { repairs?: ClaimRepair[]; retractable?: number[]; interim?: CheckedExcerpt; cached?: boolean; excluded?: Exclusion[]; resolved?: ScopeResolution[]; approvedMemories?: string[]; passed: boolean; basis: "receipts" | "answer"; refs: string[]; missing: string[] };
 
@@ -674,7 +675,7 @@ export class DeliveryReview {
       if (saved?.scope !== scope || !Array.isArray(saved.sections) ||
           await this.store.object(RETIRED_TASK_HISTORY, this.session.taskId!)) return;
       const sections = saved.sections.filter(s => s && Number.isInteger(s.index) && typeof s.digest === "string" &&
-        Array.isArray(s.refs) && s.refs.length > 0 && s.refs.length <= 24 && s.refs.every(r => typeof r === "string"));
+        Array.isArray(s.refs) && (s.answer === true ? !s.refs.length : s.refs.length > 0) && s.refs.length <= 24 && s.refs.every(r => typeof r === "string"));
       return { scope, sections, refusal: saved.refusal };
     } catch { return; } // An unavailable checkpoint always falls back to a fresh review.
   }
@@ -1008,9 +1009,6 @@ export class DeliveryReview {
     const priorGaps = failed?.decision.missing ?? (!previous ? this.priorGaps(progress, recent) : undefined);
     const evidence = delivery.evidence;
     const parts = reportSections(this.redact.text(delivery.body), delivery.files);
-    if (parts.length > MAX_REVIEW_SECTIONS || delivery.files.some(f => f.truncated && textReport(f.name) && !f.report))
-      return { passed: false, basis: "answer" as const, refs: [],
-        missing: ["报告超过单次复核的 " + MAX_REVIEW_SECTIONS + " 段上限，请精简重复内容后再交付。"] };
     const reportText = parts.map(p => p.body).join("\n");
     // Explicit evidence applies to every section. A citation in a particular
     // paragraph needs its full source there, not in every other paragraph.
@@ -1170,6 +1168,21 @@ export class DeliveryReview {
     // A resumed delivery always needs at least one fresh decision.
     const saved = resumable && progress && progress.sections.length < jobs.length ? progress.sections : [];
     const passed: SectionPass[] = [];
+    // Keep the low-latency pair of workers on ordinary reports. Long reports
+    // advance a single bounded transcript with an ordered durable checkpoint.
+    const large = parts.length > 4;
+    const answerOnly = large && !needsProof && !proofs.length && !unresolved.length && !delivery.prospectivePartial;
+    const proofIndex = new Map(selected.map(p => [p.ref, p]));
+    // Preserve only host-validated progress across page boundaries. Previous
+    // R labels, raw assistant text and old snapshots must not become evidence.
+    const history: Message[] = priorGaps?.length ? [
+      { role: "user", text: "上次送审，以下为历史缺口。本轮须以最新材料重新核对。" },
+      { role: "assistant", text: this.redact.text(priorGaps.join("\n")).slice(0, 2000) },
+    ] : [];
+    const snapshotPages = parts.map((p, i) => ({ page: "P" + (i + 1), file: p.file || "正文" }));
+    const useSession = parts.length > 1 || selected.length > 24 ||
+      selected.some(p => (raw.get(p)?.length || 0) > 8192);
+    const modelText = usesModelText(this.session);
     const sources = receiptNamespaces(proofs);
     const requests = new ReviewRequests(this.signal, this.ask, attempts, this.backupModel);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
@@ -1214,7 +1227,7 @@ export class DeliveryReview {
       }
       // Keep small tables intact; spend the remaining space on longer sources.
       // Share the allowance across the entire section to bound long transcripts.
-      let extra = compact ? 10000 : 32000;
+      let extra = large ? 6000 : compact ? 10000 : 32000;
       const whole = new Set<Proof>();
       const linked = new Set([...direct, ...pageSamples, ...latestReads, ...currentCommands, ...related, ...summaries].filter(p => !split || browser(p) === pageGroup));
       const candidates = samples.filter(p => raw.has(p) && !excerpts.has(p) &&
@@ -1284,9 +1297,13 @@ export class DeliveryReview {
         return { ...p, match, ...(anchor && { anchor }) };
       });
       const citations = new ReviewReferences(samples, sources);
-      const modelText = usesModelText(this.session);
       const input = this.redact.value({
         ...goal,
+        ...(useSession && { snapshot: {
+          pages: parts.length, receipts: group.length,
+          directory: snapshotPages.slice(Math.max(0, index - 3), index + 5),
+          ...(large && index === jobs.length - 1 && { finalCheck: "结合各段进度核对全局要求、总结与跨段冲突。如需上下文可按页补读。" }),
+        } }),
         memoryCandidates: delivery.memoryCandidates,
         mainCoverage, ledger: pageGroup ? undefined : ledger, phases: phases.slice(-12),
         ...(coding && { codeEvidence: {
@@ -1347,10 +1364,9 @@ export class DeliveryReview {
         proposal: { summary: delivery.summary, evidence, files: pageGroup ? files.map(f => ({ name: f.name })) : files,
           caveats: delivery.caveats, waivedStages: delivery.waivedStages, body },
       });
-      const fresh = new Set(samples.filter(p => p.ok).map(p => p.ref));
       const priorRefs = delta ? failed!.decision.refs.filter(r => seen.has(r)) : [];
-      const valid = new Set([...fresh, ...priorRefs]);
-      const resolvedScope: ScopeGap[] = scope.map(gap => {
+      const valid = new Set([...samples.filter(p => p.ok).map(p => p.ref), ...priorRefs]);
+      const resolvedScope = (): ScopeGap[] => scope.map(gap => {
         const resolvingRefs = new Set<string>();
         for (const p of samples) {
           if (!p.ok || !valid.has(p.ref) || !isSource(p)) continue;
@@ -1366,18 +1382,31 @@ export class DeliveryReview {
       });
       // A previous success only covers the same review question and source
       // material. Refresh the real evidence and validate each ref on every run.
-      const sectionKey = resumable ? digest([modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewerKey, goalKey, sourceCuts, index, jobs.length,
+      const sectionKey = resumable ? digest([REVIEW_SESSION_RULES, modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewerKey, goalKey, sourceCuts, index, jobs.length,
         { ...input, priorGaps: undefined, revisionRule: undefined },
         delivery.files.map(f => [f.name, f.sha256]), group.map(p => fingerprints.get(p))]) : undefined;
-      const hit = sectionKey && saved.find(s => s.index === index && s.digest === sectionKey &&
-        s.refs.every(ref => fresh.has(ref)) && s.refs.some(ref => samples.some(p => p.ref === ref && isSource(p))));
+      // Cross-page reads also bind the decision to the entire proposal.
+      const hit = sectionKey && !(large && index === jobs.length - 1) && saved.find(s =>
+        s.index === index && s.digest === sectionKey && (!s.whole || s.whole === proposal) &&
+        (s.answer ? answerOnly : s.refs.every(ref => {
+          const proof = proofIndex.get(ref);
+          return proof?.ok && (!split || browser(proof) === pageGroup);
+        }) && s.refs.some(ref => isSource(proofIndex.get(ref)!))));
+      const include = (proof: Proof) => {
+        if (!samples.includes(proof)) samples.push(proof);
+        valid.add(proof.ref);
+        shown.add(proof.ref);
+        return citations.include(proof.ref, samples.length);
+      };
+      if (hit) for (const ref of hit.refs) include(proofIndex.get(ref)!);
+      const window = useSession && !hit ? new ReviewWindow(parts, group, raw, this.redact, include, history.slice(), modelText, currentSources) : undefined;
       if (hit) attempts.push({ section: index + 1, outcome: "reused", retry: false, inputChars: 0, elapsedMs: 0 });
-      const parsed: Decision = hit ? { passed: true, basis: "receipts", refs: hit.refs, missing: [] }
+      const parsed: Decision = hit ? { passed: true, basis: hit.answer ? "answer" : "receipts", refs: hit.refs, missing: [] }
         : await requests.decide(modelText ? renderModelText(input) : JSON.stringify(input), index + 1,
           async reply => {
             const fields = decisionFields(reply, citations, modelText);
             fields.refs = await citations.repair(fields.refs, valid, packet => requests.repairReferences(packet, index + 1), modelText);
-            const decision = parseDecision(fields, valid, resolvedScope, prior.instruction);
+            const decision = parseDecision(fields, valid, resolvedScope(), prior.instruction);
             if (decision.passed && unresolved.length && (!Array.isArray(fields.acceptedLimits) ||
                 !unresolved.every(u => fields.acceptedLimits.includes(u.key)))) {
               return { passed: false, basis: "answer" as const, refs: [], missing: [
@@ -1402,7 +1431,7 @@ export class DeliveryReview {
               });
             }
             return decision;
-          });
+          }, window);
       this.signal.throwIfAborted();
       let decision = this.redact.value(parsed);
       // A cancelled stage by itself cannot prove remaining work. Retain verified items
@@ -1427,8 +1456,22 @@ export class DeliveryReview {
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);
       const attempt = attempts.findLast(a => !a.referenceRepair && a.section === index + 1);
       if (attempt) attempt.verdict = decision.passed ? "passed" : "gaps";
-      if (sectionKey && decision.passed && decision.basis === "receipts" && supported)
-        passed.push({ index, digest: sectionKey, refs: decision.refs });
+      if (large) {
+        const page = "P" + (index + 1);
+        const context = { page, file: file && this.redact.text(file), excerpt: clip(input.proposal.body, 240) };
+        const finding = { page, passed: decision.passed, basis: decision.basis, sources: decision.refs.slice(0, 4),
+          gaps: decision.missing.join("、").slice(0, 480) };
+        history.push({ role: "user", text: renderModelText(context) },
+          { role: "assistant", text: renderModelText(finding) });
+        if (history.length > 16) history.splice(0, 2);
+      }
+      const answer = answerOnly && decision.basis === "answer" && !decision.refs.length;
+      if (sectionKey && decision.passed && (answer || (decision.basis === "receipts" && supported))) {
+        passed.push({ index, digest: sectionKey, refs: decision.refs, ...(answer && { answer: true }),
+          ...((window?.crossRead || (hit && hit.whole)) && { whole: proposal }) });
+        // Checkpoint during a long review, including before a process restart.
+        if (large && !hit) await this.saveProgress(progressKey, progress, passed.slice());
+      }
       return decision;
     };
     try {
@@ -1440,7 +1483,7 @@ export class DeliveryReview {
           results[index] = await review(jobs[index], index);
         }
       };
-      await Promise.all(Array.from({ length: Math.min(2, jobs.length) }, worker));
+      await Promise.all(Array.from({ length: large ? 1 : Math.min(2, jobs.length) }, worker));
       const missing = [...new Set(results.flatMap(r => r.missing))];
       if (!missing.length && requirePage && !results.some(r=>r.refs.some(ref=>pageRefs.has(ref))))
         missing.push(browserChecks.map(c=>c.id).join("、")+" 尚未引用本轮页面实测结果。请核对并引用已有的浏览器回执，无需重复已验证的操作。");

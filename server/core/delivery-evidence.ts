@@ -13,7 +13,6 @@ export function phaseResult(text: string) {
   return chars.slice(0, 7800).join("") + "\n[…中段已省略，按需用 phase_context 核对原文…]\n" +
     chars.slice(-8100).join("");
 }
-export const MAX_REVIEW_SECTIONS = 8;
 export const textReport = (name: string) => /\.(?:md|markdown|txt|rst)$/i.test(name);
 
 export type ReviewFile = {
@@ -29,28 +28,24 @@ export type ReviewFile = {
 export function reviewFiles(files: { name: string; data: Buffer; reviewPath?: string }[], redact: Redactor) {
   const reports = files.filter(f => /\.(?:md|markdown|txt|rst|csv|tsv)$/i.test(f.name) &&
     f.data.length && !f.data.includes(0) && isUtf8(f.data));
-  let remaining = 12000, count = reports.length, reportBudget = MAX_REVIEW_SECTIONS * SECTION_CHARS;
+  let remaining = 12000, count = reports.length;
   const out: ReviewFile[] = [];
   for (const file of files) {
     const { name, data } = file;
     const info: ReviewFile = { name, size: data.length, sha256: createHash("sha256").update(data).digest("hex") };
     if (reports.includes(file)) {
       const limit = Math.floor(remaining / count--);
-      // Do not decode a multi-megabyte export to obtain a short preview.
-      const large = data.length > limit * 4;
+      // Reports are backed by the already collected attachment snapshot.
+      // Redact before splitting so a credential cannot straddle two pages.
+      const report = textReport(name);
+      const large = !report && data.length > limit * 4;
       const raw = large ? data.subarray(0, limit * 2).toString() + "…" + data.subarray(-limit * 2).toString() : data.toString();
       const text = redact.text(raw);
       if (large || text.length > limit) {
         const half = Math.floor((limit - 1) / 2);
         info.text = text.slice(0, half) + "…" + text.slice(-half);
         info.truncated = true;
-        if (textReport(name) && data.length <= reportBudget * 4) {
-          const full = large ? redact.text(data.toString()) : text;
-          if (full.length <= reportBudget) {
-            info.report = full;
-            reportBudget -= full.length;
-          }
-        }
+        if (report) info.report = text;
       } else {
         info.text = text;
         info.reviewPath = file.reviewPath;
@@ -170,7 +165,7 @@ export function browserMatches<T extends Observation>(proofs: T[], raw: Map<T, s
 export function reportSections(body: string, files: ReviewFile[]) {
   const parts: { body: string; file?: string }[] = [];
   const add = (text: string, file?: string) => {
-    for (let start = 0; start < text.length && parts.length <= MAX_REVIEW_SECTIONS;) {
+    for (let start = 0; start < text.length;) {
       let end = Math.min(start + SECTION_CHARS, text.length);
       if (end < text.length) {
         const line = text.lastIndexOf("\n", end - 1);

@@ -129,3 +129,121 @@ test("foreground commands and polls populate the deterministic ledger independen
   await record("edit", { path:"app.ts" }, { ok:true });
   assert.deepEqual((await ledger()).passedChecks, []);
 });
+
+test("a ten-page attachment checkpoints each page, resumes the same snapshot and never passes a rejected tail", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[] = [{ role:"tool", seq:1, name:"read", text:"inventory" }];
+  const report = "a".repeat(15999) + "🌎" + "正文".repeat(69000) + "TAIL-GAP";
+  const seen: string[] = [];
+  const calls: number[] = [];
+  let fail = true, checkpoint = "", largest = 0;
+  const ask: ReviewRequest = async (raw, _signal, _retry, progress) => {
+    const data = JSON.parse(raw);
+    const page = data.section.index;
+    calls.push(page);
+    largest = Math.max(largest, raw.length + JSON.stringify(progress.turn?.history).length);
+    if (page === 7 && fail) {
+      checkpoint = JSON.stringify(await store.object(REVIEW_LEDGER_KIND, root.id));
+      throw Error("interrupted");
+    }
+    seen[page - 1] = data.proposal.body;
+    return data.proposal.body.includes("TAIL-GAP") ? gap : accept(data);
+  };
+  const run = () => {
+    const review = new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "audit");
+    return review.check(task, rows, { ...delivery, body:"", files:review.files([
+      { name:"report.md", data:Buffer.from(report), reviewPath:"/host/private" },
+    ]) });
+  };
+  assert.equal((await run()).passed, false);
+  assert.equal(JSON.parse(checkpoint).sections.length, 6);
+  assert.doesNotMatch(checkpoint, /正文|TAIL-GAP|private|inventory/);
+  fail = false;
+  const outcome = await run();
+  assert.equal(outcome.passed, false);
+  assert.deepEqual(outcome.missing, ["核实单位"]);
+  assert.deepEqual(calls, [1,2,3,4,5,6,7,7,8,9,10]);
+  assert.equal(seen.join(""), report);
+  assert(seen.every(x => Buffer.from(x).toString() === x));
+  assert(largest < 26000, String(largest));
+});
+
+test("section can find an omitted receipt, page through the snapshot and continue on standby with identical history", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const redactor = new Redactor();
+  redactor.add("secret-value");
+  task.cycleBoundarySeq = 1;
+  const rows: Message[] = Array.from({length:42}, (_, i) => ({
+    role:"tool", seq:i+1, name:"read", text:i===0 ? "old-frame needle" : i===1 ?
+      "z".repeat(10000) + "needle secret-value" : "inventory " + i,
+  }));
+  const calls: { input:string; history:string; backup?:string }[] = [];
+  let found = "", ref = "";
+  const ask: ReviewRequest = async (input, _signal, _retry, progress) => {
+    const packet = JSON.parse(input);
+    const history = JSON.stringify(progress.turn?.history);
+    calls.push({input, history, backup:progress.backupModel});
+    if (calls.length === 1) {
+      assert(!packet.receipts.some((p:any) => p.ref === "main#2"));
+      return "FIND needle";
+    }
+    if (calls.length === 2) {
+      const [hit] = packet.snapshotRead.hits;
+      found = hit.result;
+      ref = hit.ref;
+      return "READ main#2 0";
+    }
+    if (!progress.backupModel) throw Error("provider unavailable");
+    if (calls.length === 4) return "READ main#2 4096";
+    return JSON.stringify({ passed:true, basis:"receipts", refs:[ref], missing:[] });
+  };
+  const review = new DeliveryReview(store, root, parent.signal, ask, redactor, "primary", "standby");
+  const verdict = await review.check(task, rows, delivery);
+  assert(verdict.passed, JSON.stringify(verdict.missing));
+  assert.deepEqual(verdict.refs, ["main#2"]);
+  assert.match(found, /needle \[credential redacted\]/);
+  assert.equal(calls.length,5);
+  assert.equal(calls[4].backup,"standby");
+  assert.equal(calls[3].backup,"standby");
+  assert.equal(calls[2].history,calls[3].history);
+  assert.equal(calls[2].input,calls[3].input);
+  assert.match(calls[3].history,/FIND needle/);
+  assert.doesNotMatch(JSON.stringify(calls),/old-frame|secret-value/);
+});
+
+test("invalid or repeated reads never become approvals, redirects or backup votes", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  const rows: Message[] = [{ role:"tool", seq:1, name:"read", text:"a".repeat(9000) }];
+  for (const command of ["READ ../../etc 0","READ main#2 0","READ P99 0","READ P1 0","FIND needle","READ main#1 0\n" + gap]) {
+    const attempts: ReviewAttempt[] = [];
+    const review = new DeliveryReview(store, root, parent.signal, async () => command, new Redactor(), "primary", "standby");
+    const result = await review.check(task, rows, delivery, attempts);
+    assert(!result.passed && "unavailable" in result && result.unavailable);
+    assert.equal(attempts.at(-1)?.failure,"read_limit");
+    assert(!attempts.some(a => a.backup));
+    assert(attempts.length <= 2);
+  }
+});
+
+test("answer-only review resumes after a restart but refreshes pages that consulted a changed passage", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  let outage = true;
+  const pages: number[] = [];
+  const ask: ReviewRequest = async raw => {
+    const input = JSON.parse(raw);
+    if (input.section) {
+      const page = input.section.index;
+      pages.push(page);
+      if (page === 1) return "READ P5 0";
+      if (outage && page === 4) throw Error("interrupted");
+    }
+    return JSON.stringify({ passed:true, basis:"answer", refs:[], missing:[] });
+  };
+  const run = (tail: string) => new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"audit")
+    .check(task, [], { ...delivery, body:"文".repeat(64500) + tail });
+  assert(!(await run("原稿")).passed);
+  outage = false;
+  assert((await run("改稿")).passed);
+  assert.deepEqual(pages, [1,2,3,4,1,4,5]);
+  assert.equal(await store.object(REVIEW_LEDGER_KIND,root.id), undefined);
+});
