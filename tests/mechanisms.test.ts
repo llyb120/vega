@@ -273,7 +273,8 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
     if (calls === 1)
       completion(res, {
         tool_calls: [
-          call("phase-browser", "browser_agent", {
+          call("phase-browser", "delegate", {
+            scene: "computer",
             task: "inspect authorized page",
           }),
         ],
@@ -281,10 +282,10 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
     else if (calls === 2) {
       assert.equal(q.model, "vision");
       assert(!JSON.stringify(q.messages).includes("Chrome result"), "the browser specialist starts before any Chrome result");
-      completion(res, { content: "Chrome result" });
+      completion(res, { tool_calls: [call("inspect", "browser_tabs", { action: "list" })] });
     } else if (calls === 3) {
       assert.equal(q.model, "vision");
-      assert(JSON.stringify(q.messages).includes("[宿主收口自检]"), "unverified browser_agent receives 1-shot host exit self-check nudge");
+      assert(JSON.stringify(q.messages).includes("https://example.test/dashboard"));
       completion(res, { content: "Chrome result" });
     } else if (calls === 4) {
       assert(JSON.stringify(q.messages).includes("Chrome result"));
@@ -302,28 +303,18 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
     })] });
     else if (calls === 6) completion(res, { tool_calls: [call("complete", "employee", { action: "complete", deliverableRef: [], text: "job123 complete; verified original job status" })] });
     else {
-      const lastComplete = [...(q.messages || [])].reverse().find((m: any) => m.role === "tool" && typeof m.content === "string" && m.content.includes("outline_review_required"));
-      assert(lastComplete, "unverified browser_agent phase must trigger host phase audit outline_review_required");
-      const parsed = JSON.parse(String(lastComplete.content).replace(/^\[m\d+\]\s*/, ""));
-      assert(Array.isArray(parsed.changedSteps) && parsed.changedSteps.length >= 1);
-      completion(res, {
-        tool_calls: [
-          call("complete-reviewed", "employee", {
-            action: "complete",
-            deliverableRef: [],
-            text: "job123 complete; verified original job status",
-            outlineReview: parsed.changedSteps.map((requirement: string) => ({
-              requirement,
-              status: "not_applicable",
-              evidence: "mock browser_agent returned text-only boundary confirmation",
-            })),
-          }),
-        ],
-      });
+      assert.equal(calls, 7);
+      const packet = JSON.parse(q.messages.at(-1).content);
+      const refs = packet.receipts.filter((r: any) => r.ok).map((r: any) => r.ref);
+      assert(refs.length);
+      completion(res, { content: JSON.stringify({ passed: true, basis: "receipts", refs, missing: [] }) });
     }
   });
   const e = await setup(url),
     cfg = await e.config();
+  (e as any).chromeFor = async () => ({
+    execute: async () => ({ connected: true, tabs: [{ tag: "tab", url: "https://example.test/dashboard", title: "Dashboard", active: true }] }),
+  });
   cfg.provider.p.models.vision = {
     limit: { context: 128000, output: 8192 },
     modalities: { input: ["text", "image"] },
@@ -360,7 +351,7 @@ test("employee external-job defer and isolated browser_agent phase keep one coor
   const allSessions = await e.store.sessions();
   assert.equal(allSessions.filter((s) => !s.phaseRole).length, 1, "one coordinator session");
   assert.equal(allSessions.filter((s) => s.phaseRole === "browser_agent").length, 1, "one isolated browser_agent phase session");
-  // 1 browser_agent call + vision specialist (with 1-shot exit self-check) + defer, then deferred resume + progress + complete + phase-audit outlineReview complete.
+  // Delegate, browser inspection and reply, defer, resume with progress, complete and audit.
   assert.equal(calls, 7);
   assert.equal(e.employee.busy.size, 0);
 });

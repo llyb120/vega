@@ -802,20 +802,15 @@ test("end-to-end Engine: coordinator dispatches ui_polish_agent with fallback vi
   };
 
   try {
-    const emp = await engine.employee.for((await engine.employee.create({ name: "UI Polish Emp" }, "owner")).id);
-    const created = await emp.execute("", { action: "add", kind: "todo", text: "调整游戏选择面板 CSS 样式", profile: "lightweight" });
-    const job = emp.task(await emp.state(), created.value.id);
-    await emp.update((state) => { emp.task(state, job.id).status = "running"; });
-    emp.busy.set(job.id, { computer: false, session: "" });
-    await emp.run(emp.task(await emp.state(), job.id));
+    const parent = await store.newSession({ cwd:process.cwd(), scene:"lightweight", model:"p/light" });
+    await engine.run(parent.id, {role:"user",text:"调整游戏选择面板样式"});
 
     assert.equal(step, 4, "expected coordinator -> ui_polish_agent (with 1-shot exit self-check) -> coordinator flow");
     assert.ok(leakedStageId, "stage session id should have been recorded");
     assert.equal(engine.uiPatches.activeCount(leakedStageId), 0, "engine must auto-clear active live CSS patches when ui_polish_agent exits");
     assert.equal(clearedViaCdp, true, "CDP stylesheet must have been emptied on auto-cleanup");
 
-    const updated = emp.task(await emp.state(), job.id);
-    const parentMsgs = await store.messages(updated.workSession!);
+    const parentMsgs = await store.messages(parent.id);
     const receiptMsg = parentMsgs.find((m) => m.role === "tool" && m.name === "ui_polish_agent");
     assert.ok(receiptMsg, "coordinator must persist ui_polish_agent tool receipt");
     const parsed = JSON.parse(receiptMsg!.text || "{}");

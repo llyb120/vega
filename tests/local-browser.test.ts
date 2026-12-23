@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
@@ -123,6 +124,7 @@ test("local navigation invalidates other sessions on the same client without sha
 test("a computer task keeps its task-bound local Chrome for new and legacy sessions", async (t) => {
   for (const legacy of [false, true]) await t.test(legacy ? "legacy session" : "new session", async (t) => {
     const { engine, store, calls } = await fixture(t);
+    await workerOwner(store, "alice");
     const employee = await engine.employee.for((await engine.employee.create({ name: "Chrome tester" }, "alice")).id);
     const config = { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, model: "fixture/model", provider: { fixture: { baseURL: "https://unused.test", models: { model: { supportsImages: true, modalities: { input: ["text", "image"] } } } } } };
     await store.put("config", config);

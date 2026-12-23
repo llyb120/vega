@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chainAncestors, chainTasks, flattenChainTree, groupTasksByChain, isBranchedChain, resolveChainTitle } from "../shared/task-chain";
@@ -118,6 +119,7 @@ test("task chain continues as a retry branch when a cancelled task in the chain 
       model: "p/m",
       provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: { m: { limit: { context: 128000, output: 8192 } } } } },
     });
+    await workerOwner(store, "admin");
     const emp = await engine.employee.for((await engine.employee.create({ name: "校准助手" }, "admin")).id);
 
     // 1. Chain: t1(done) -> t2(cancelled -> sealed)

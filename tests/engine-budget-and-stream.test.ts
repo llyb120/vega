@@ -585,7 +585,7 @@ test("Engine drain mode exposes isDraining/beginDrain/waitIdle and blocks new tu
   assert.equal(JSON.parse(phaseToolResult!.text!).draining, true);
 });
 
-test("executeSinglePhase closes phase-ephemeral browser tabs on exit while preserving pre-existing and human-protected tabs", async (t) => {
+test("coordinator retains active tabs until task exit and preserves pre-existing and human-protected tabs", async (t) => {
   class PhaseBrowserFixture extends ChromeBridge {
     tabs: any[] = [{ tag: "user-tab", url: "https://existing.test/", active: true, controllable: true }];
     closed: string[] = [];
@@ -637,7 +637,7 @@ test("executeSinglePhase closes phase-ephemeral browser tabs on exit while prese
 
   const emp = await engine.employee.for((await engine.employee.create({ name: "Browser worker" }, "alice")).id);
   const taskId = (await emp.execute("", { action: "add", kind: "todo", text: "browse" })).value.id;
-  const parent = await store.newSession({ ownerId: "alice", employeeId: emp.employeeId, taskId, scene: "lightweight", model: "p/m" });
+  const parent = await store.newSession({ ownerId: "alice", employeeId: emp.employeeId, taskId, asyncCoordinator: true, scene: "lightweight", model: "p/m" });
   await emp.update((s) => Object.assign(emp.task(s, taskId), { status: "running", workSession: parent.id }));
 
   let parentTurn = 0;
@@ -646,7 +646,7 @@ test("executeSinglePhase closes phase-ephemeral browser tabs on exit while prese
     if (sessId === parent.id) {
       parentTurn++;
       if (parentTurn === 1) {
-        return { role: "assistant", calls: [{ id: "b-phase", name: "browser_agent", arguments: { task: "open 2 tabs" } }] };
+        return { role: "assistant", calls: [{ id: "b-phase", name: "delegate", arguments: { scene: "computer", task: "open 2 tabs" } }] };
       }
       return { role: "assistant", text: "all done" };
     }
@@ -667,7 +667,9 @@ test("executeSinglePhase closes phase-ephemeral browser tabs on exit while prese
 
   await engine.run(parent.id, { role: "user", text: "check pages" });
 
-  // ephemeral-1 was opened in phase and NOT protected -> closed immediately on phase exit!
+  assert.deepEqual(bridge.closed, [], "tabs remain available to the active coordinator");
+  await emp.update(s => { emp.task(s, taskId).status = "done"; });
+  for (let i = 0; i < 100 && !bridge.closed.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual(bridge.closed, ["ephemeral-1"]);
   assert(bridge.tabs.some((tab) => tab.tag === "user-tab"), "pre-existing tab must stay open");
   assert(bridge.tabs.some((tab) => tab.tag === "ephemeral-2"), "human-protected tab must stay open");

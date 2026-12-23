@@ -224,14 +224,7 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
     },
   });
 
-  const employee = await engine.employee.for((await engine.employee.create({ name: "Context Emp", cwd }, "owner")).id);
-  const until = async (cond: () => unknown) => {
-    for (let i = 0; i < 400; i++) {
-      if (await cond()) return;
-      await sleep(5);
-    }
-    throw Error("timed out waiting for task completion");
-  };
+  const parent = await store.newSession({ cwd, scene: "lightweight", model: "p/light" });
 
   let browserStageId = "";
   let codeStageId = "";
@@ -295,42 +288,7 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
         assert(!cdReceipt2.result.includes("[BLOCKED]"), "resumed receipt must not return prior turn's blocked reply");
         assert.deepEqual(cdReceipt2.evidence.filesChanged, [join(cwd, "part2.ts")], "turn evidence must reflect current turn edits");
         assert(cdReceipt2.restorePoint.includes("已改 2 个文件"), "cumulative restorePoint must include both part1.ts and part2.ts");
-        return {
-          role: "assistant",
-          text: "已复用阶段上下文完成两段编码。",
-          calls: [{
-            id: "done",
-            name: "task_complete",
-            arguments: {
-              summary: "全部完成",
-              evidence: "part1.ts 与 part2.ts 均已写入并核验",
-              deliverableRefs: [],
-            },
-          }],
-        };
-      }
-      if (coordinatorTurns === 5) {
-        const prevComplete = messages.findLast((m) => m.role === "tool" && m.name === "task_complete");
-        const parsed = JSON.parse(prevComplete!.text!.replace(/^\[m\d+\]\s*/, ""));
-        assert.equal(parsed.code, "outline_review_required");
-        assert(Array.isArray(parsed.phaseAuditAnomalies) && parsed.phaseAuditAnomalies.length >= 1);
-        return {
-          role: "assistant",
-          calls: [{
-            id: "done-reviewed",
-            name: "task_complete",
-            arguments: {
-              summary: "全部完成",
-              evidence: "part1.ts 与 part2.ts 均已写入并核验",
-              deliverableRefs: [],
-              outlineReview: parsed.changedSteps.map((requirement: string) => ({
-                requirement,
-                status: "not_applicable",
-                evidence: "已在阶段边界确认未运行构建校验与模拟浏览说明。",
-              })),
-            },
-          }],
-        };
+        return {role:"assistant",text:"已复用阶段上下文完成两段编码。"};
       }
       throw Error(`unexpected coordinator turn ${coordinatorTurns}`);
     }
@@ -397,11 +355,7 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
     throw Error("unexpected role");
   };
 
-  const created = await employee.execute("", { action: "add", kind: "todo", text: "端到端验证跨阶段上下文与续做" });
-  const taskId = created.value.id;
-  engine.employee.closed = false;
-  await engine.employee.drain();
-  await until(async () => employee.task(await employee.state(), taskId).status === "done");
+  await engine.run(parent.id, { role: "user", text: "端到端验证跨阶段上下文与恢复" });
 
   assert.equal(observedAutoBriefInCode, true, "code_agent must receive auto-injected task brief & prior phase digest");
   assert.equal(observedCrossPhaseRead, true, "code_agent must read sibling browser_agent output via phase_context");
@@ -409,8 +363,7 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
   assert.equal(observedPriorTurnInResumedCode, true, "resumed code_agent must retain prior turn conversation history");
 
   // Verify web phaseIndex cleanly indexes both original and resumed code_agent calls sharing the same phaseSession
-  const task = employee.task(await employee.state(), taskId);
-  const parentMessages = await store.messages(task.workSession);
+  const parentMessages = await store.messages(parent.id);
   const indexed = phaseIndex(parentMessages);
   assert.equal(indexed.length, 3, "browser + initial code + resumed code must produce 3 phase cards");
   assert.equal(indexed[1].phaseSession, codeStageId);
@@ -487,14 +440,7 @@ test("resumePhase rejects mismatched role/foreign session and legacy parent mess
   assert(legacyBrief.includes("305205007"));
 
   // 2. Role mismatch & cross-session resumePhase rejection + search_context(scope='parent') inside code_agent
-  const employee = await engine.employee.for((await engine.employee.create({ name: "Edge Emp", cwd }, "owner")).id);
-  const until = async (cond: () => unknown) => {
-    for (let i = 0; i < 400; i++) {
-      if (await cond()) return;
-      await sleep(5);
-    }
-    throw Error("timed out waiting for edge task");
-  };
+  const parent = await store.newSession({ cwd, scene: "lightweight", model: "p/light" });
 
   let coordTurn = 0;
   let bStage = "";
@@ -520,32 +466,7 @@ test("resumePhase rejects mismatched role/foreign session and legacy parent mess
         badResumeErr = badTool?.text || "";
         return call("good-code", "code_agent", { task: "用 search_context 查父会话" });
       }
-      const prevComplete = messages.findLast((m) => m.role === "tool" && m.name === "task_complete");
-      if (prevComplete && !prevComplete.error && prevComplete.text?.includes("outline_review_required")) {
-        const parsed = JSON.parse(prevComplete.text.replace(/^\[m\d+\]\s*/, ""));
-        return {
-          role: "assistant",
-          calls: [{
-            id: "done-reviewed",
-            name: "task_complete",
-            arguments: {
-              summary: "边界验证通过",
-              evidence: "ok",
-              deliverableRefs: [],
-              outlineReview: parsed.changedSteps.map((requirement: string) => ({
-                requirement,
-                status: "not_applicable",
-                evidence: "仅用于跨阶段标记测试，无需浏览器截图。",
-              })),
-            },
-          }],
-        };
-      }
-      return {
-        role: "assistant",
-        text: "边界验证通过。",
-        calls: [{ id: "done", name: "task_complete", arguments: { summary: "边界验证通过", evidence: "ok", deliverableRefs: [] } }],
-      };
+      return {role:"assistant",text:"边界验证通过。"};
     }
     if (session.phaseRole === "browser_agent") {
       return { role: "assistant", text: "目标页特征字 UNIQUE_PAGE_MARKER_XYZ" };
@@ -559,10 +480,7 @@ test("resumePhase rejects mismatched role/foreign session and legacy parent mess
     return { role: "assistant", text: "已通过 search_context 找到跨阶段标记。" };
   };
 
-  const created = await employee.execute("", { action: "add", kind: "todo", text: "验证边界安全与跨阶段搜索" });
-  engine.employee.closed = false;
-  await engine.employee.drain();
-  await until(async () => employee.task(await employee.state(), created.value.id).status === "done");
+  await engine.run(parent.id, {role:"user",text:"验证边界安全与跨阶段搜索"});
 
   assert.match(badResumeErr, /resumePhase 无效/);
   assert.equal(searchHitParent, true, "code_agent search_context(scope='all') must find sibling browser_agent output");

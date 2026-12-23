@@ -10654,7 +10654,16 @@ export class Employee {
               gate.armedSeq = 0;
               if (gate.waitWokeSeq !== undefined) gate.waitWokeSeq = 0;
             }
+            // Citations, empty-body confirmations and review holds belong to the old message stream.
+            // Keep persisted delivery versions and the user's task-level decisions.
+            delete current.deliverableNeeded;
             delete current.deliverableWarned;
+            delete current.reviewHold;
+            delete current.reviewReminder;
+            delete current.reviewFailures;
+            delete current.interimDelivery;
+            delete current.codingPreviewAttempt;
+            delete current.settleNudges;
           }
           if (!scheduled && !current.group) current.continuousDelivery = true;
           else delete current.continuousDelivery;

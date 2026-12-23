@@ -2643,7 +2643,7 @@ export class Engine {
       const loaded = await this.store.session(key);
       // Only Employee.run can replace a legacy task root. A direct call must never
       // reopen it (or its old child phases) and change the historical transcript.
-      assert(!loaded.employeeId || !loaded.taskId || loaded.relayComputer || loaded.asyncCoordinator,
+      assert(!loaded.taskId || loaded.relayComputer === true || loaded.asyncCoordinator === true,
         "旧版执行记录仅供查阅，请从任务入口继续");
       session = loaded;
       assert(!(await retiredContext(this.store, key))?.whole, "任务会话已清理，不能继续执行");

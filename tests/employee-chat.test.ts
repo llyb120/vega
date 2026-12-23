@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { sceneModels } from "../server/core/config";
@@ -22,6 +23,7 @@ async function fixture() {
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { model: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } } });
+  await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Chat employee" }, "owner")).id), chat = await employee.chat("owner");
   return { store, engine, employee, chat };
 }
@@ -255,9 +257,9 @@ test("task delivery quotes its originating chat message, carries a task link and
   const { store, engine, employee, chat } = await fixture();
   const original = "Investigate the endpoint. " + "Keep the scope read-only. ".repeat(20);
   let calls = 0;
-  engine.providers.chat = async () => calls++ === 0
+  engine.providers.chat = withReviewer(async () => calls++ === 0
     ? { role: "assistant", calls: [{ id: "assign", ...employeeCall({ action: "add", kind: "todo", text: "Investigate endpoint", profile: "coding" }) }] }
-    : { role: "assistant", text: "调查已安排。" };
+    : { role: "assistant", text: "调查已安排。" });
   try {
     await engine.run(chat.id, { role: "user", text: original });
     let job = (await employee.state()).tasks[0];
@@ -411,10 +413,10 @@ test("scheduled execution records persist conclusions for stopping task tools wi
   for (const scenario of cases) {
     const { store, engine, employee } = await fixture();
     let requests = 0;
-    engine.providers.chat = async () => {
+    engine.providers.chat = withReviewer(async () => {
       assert.equal(++requests, 1, "stopping a task must not request an extra model turn just to generate its conclusion");
       return { role: "assistant", calls: [{ id: "stop", ...employeeCall(scenario.arguments) }] };
-    };
+    });
     try {
       const created = await employee.execute("", { action: "add", kind: "todo", text: "Verify an existing result" });
       await employee.update(state => { Object.assign(state.tasks[0], { status: "running", plan: [{ content: "verify result", status: "completed" }] }); });
@@ -464,9 +466,9 @@ test("quoted context reaches delegated work once and is retained through interru
   const { store, engine, employee, chat } = await fixture();
   const original = await store.append(chat.id, { role: "assistant", text: "The verified finding is in the original gateway request log." });
   let requests = 0;
-  engine.providers.chat = async () => requests++ === 0
+  engine.providers.chat = withReviewer(async () => requests++ === 0
     ? { role: "assistant", calls: [{ id: "assign", ...employeeCall({ action: "add", kind: "todo", text: "Investigate this finding without modifying configuration" }) }] }
-    : { role: "assistant", text: "已安排调查。" };
+    : { role: "assistant", text: "已安排调查。" });
   try {
     await engine.run(chat.id, { role: "user", text: "调查这条结论", quote: await store.quote(chat.id, original.seq!) });
     const job = (await employee.state()).tasks[0], prompts: string[] = [];
@@ -526,9 +528,9 @@ test("full legacy task evidence stays in the task while a fallback delivery rema
 test("answer appends a quoted user message in chat without duplicating identical replies", async () => {
   const { store, engine, employee, chat } = await fixture();
   let calls = 0;
-  engine.providers.chat = async () => calls++ === 0
+  engine.providers.chat = withReviewer(async () => calls++ === 0
     ? { role: "assistant", calls: [{ id: "assign", ...employeeCall({ action: "add", kind: "todo", text: "Need a verification code", profile: "coding" }) }] }
-    : { role: "assistant", text: "已安排。" };
+    : { role: "assistant", text: "已安排。" });
   try {
     await engine.run(chat.id, { role: "user", text: "帮我登录并核对" });
     const job = (await employee.state()).tasks[0];
@@ -656,9 +658,9 @@ test("resetEmployee first aborts running chat and task turns, then wipes", async
 test("complete delivers the cited deliverable body verbatim instead of only the summary", async () => {
   const { store, engine, employee, chat } = await fixture();
   let calls = 0;
-  engine.providers.chat = async () => calls++ === 0
+  engine.providers.chat = withReviewer(async () => calls++ === 0
     ? { role: "assistant", calls: [{ id: "assign", ...employeeCall({ action: "add", kind: "todo", text: "写测试用例清单" }) }] }
-    : { role: "assistant", text: "已安排。" };
+    : { role: "assistant", text: "已安排。" });
   try {
     await engine.run(chat.id, { role: "user", text: "写测试用例清单" });
     let job = (await employee.state()).tasks[0];

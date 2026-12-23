@@ -1464,6 +1464,8 @@ test("a waiting legacy task hands off once, leaving its original tools, transcri
       job.status = "waiting";
       job.waiting = "核对哪个版本？";
       job.cycleBoundarySeq = 80;
+      job.deliverableNeeded = { suggested: [2], emptyGuard: 2 };
+      job.reviewHold = { session: old.id, revision: 0, refs: [2] };
     });
     const saved = await store.session(old.id), messages = await store.messages(old.id);
     await assert.rejects(engine.run(old.id, {role:"user", text:"restart"}), /仅供查阅/);
@@ -1481,6 +1483,8 @@ test("a waiting legacy task hands off once, leaving its original tools, transcri
     assert.equal(next.legacyWorkSession, old.id);
     assert.notEqual(next.workSession, old.id);
     assert.equal(next.cycleBoundarySeq, 0);
+    assert.equal(next.deliverableNeeded, undefined);
+    assert.equal(next.reviewHold, undefined);
     const work = await store.session(next.workSession!);
     assert(work.asyncCoordinator && work.codingDesignV2 && work.codingAdvisersV1);
     assert.notEqual(work.promptCacheKey, saved.promptCacheKey);
@@ -1497,6 +1501,47 @@ test("a waiting legacy task hands off once, leaving its original tools, transcri
     assert.doesNotMatch(turns[1], /旧版任务接手/);
     assert.deepEqual(await store.session(old.id), saved);
     assert.deepEqual(await store.messages(old.id), messages);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("legacy handoff rolls back session allocation on startup failure and can retry without a stray execution", async () => {
+  const { engine, store, employee, add, segment } = await fixture();
+  try {
+    const task = await add("恢复已提交的工作");
+    // Early task records can have a task id but no employee id on the session.
+    const old = await store.newSession({ ownerId: "owner", taskId: task.id, scene: "lightweight",
+      model: "p/light", localBrowser: true, browserClientId: "original-browser" });
+    await employee.updateTask(task.id, job => { job.workSession = old.id; delete job.execution; });
+    await assert.rejects(engine.run(old.id, { role: "user", text: "direct resume" }), /仅供查阅/);
+    assert.deepEqual(await store.messages(old.id), []);
+    const allocate = store.newSession;
+    let aborted = "", turns = 0;
+    engine.providers.chat = async () => {
+      turns++;
+      return call("ask", "task_ask_user", { question: "核对哪个结果？" });
+    };
+    store.newSession = async input => {
+      aborted = (await allocate.call(store, input)).id;
+      throw new Error("injected startup failure");
+    };
+    try {
+      const interrupted = await segment(task, true);
+      assert(aborted);
+      assert.equal(interrupted.workSession, old.id);
+      assert.equal(interrupted.legacyWorkSession, undefined);
+      assert.equal(turns, 0);
+      await assert.rejects(store.session(aborted), /Session not found/);
+    } finally { store.newSession = allocate; }
+
+    const resumed = await segment(task, true);
+    assert.equal(turns, 1);
+    assert.equal(resumed.status, "waiting", resumed.result);
+    assert.equal(resumed.legacyWorkSession, old.id);
+    assert.notEqual(resumed.workSession, old.id);
+    const active = await store.session(resumed.workSession!);
+    assert(active.asyncCoordinator && active.localBrowser);
+    assert.equal(active.browserClientId, "original-browser");
+    assert.equal((await store.sessions()).filter(s => s.taskId === task.id).length, 2);
   } finally { await engine.close(); await store.close(); }
 });
 

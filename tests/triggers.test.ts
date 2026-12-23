@@ -1,3 +1,4 @@
+import { withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -654,7 +655,7 @@ test("webhook conditions task_conclusion and artifact_created accurately disting
       { content: "核对并收口", status: "in_progress" },
     ];
     let phase = 0;
-    engine.providers.chat = (async () => {
+    engine.providers.chat = withReviewer((async () => {
       phase++;
       if (phase === 1) {
         return {
@@ -675,7 +676,7 @@ test("webhook conditions task_conclusion and artifact_created accurately disting
         model: "fixture/model",
         calls: [{ id: "c3", name: "task_complete", arguments: { evidence: "所有核对通过。", summary: "调研任务顺利完成。" } }],
       };
-    }) as any;
+    }) as any);
 
     const created = await emp.execute("", { action: "add", kind: "todo", text: "完成调研并核对" });
     await emp.update((state) => { state.tasks[0].status = "running"; });
@@ -747,11 +748,11 @@ test("webhook conditions task_conclusion and artifact_created accurately disting
     const headless = await engine.employee.for((await engine.employee.create({ name: "无会话市民" }, alice.id)).id);
     const headlessTask = await headless.execute("", { action: "add", kind: "todo", text: "后台静默交付任务" });
     await headless.update((state) => { state.tasks[0].status = "running"; });
-    engine.providers.chat = (async () => ({
+    engine.providers.chat = withReviewer((async () => ({
       role: "assistant",
       model: "fixture/model",
       calls: [{ id: "ch1", name: "task_complete", arguments: { evidence: "后台执行完毕。", summary: "后台任务已完成。" } }],
-    })) as any;
+    })) as any);
     headless.busy.set(headlessTask.value.id, { computer: false, session: "" });
     await headless.run(headless.task(await headless.state(), headlessTask.value.id));
     await until(() => conclusions.length === 5);

@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Store, type Message } from "../server/core/store";
@@ -71,6 +72,7 @@ test("dynamic section hashes survive restart: background deliveries and resumed 
 
 test("first task launch injects a recalled memory once while retaining its audit id", async (t) => {
   const { engine, store } = await fixture(t);
+  await workerOwner(store);
   const employee = await engine.employee.create({ name: "First" }, "owner");
   const emp = await engine.employee.for(employee.id);
   const claim = "验收报告使用合成测试编号 CACHE-FIXTURE-17";
@@ -109,7 +111,7 @@ test("a tool result survives quantum and loss of the RAM copy without storing pr
   const e = await engine.employee.create({ name: "Cache" }, "owner");
   const emp = await engine.employee.for(e.id);
   const id = (await emp.execute("", { action: "add", kind: "todo", text: "read skill" })).value.id;
-  const session = await store.newSession({ scene: "lightweight", employeeId: e.id, ownerId: "owner", taskId: id });
+  const session = await store.newSession({ scene: "lightweight", employeeId: e.id, ownerId: "owner", taskId: id, asyncCoordinator: true });
   const content = "private skill test fixture 73461";
   await store.save(`skill:${e.id}`, "note", { id: "note", name: "note", content });
   engine.turnQuantumTurns = 1;

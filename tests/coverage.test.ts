@@ -89,9 +89,9 @@ const receipt = (rows: Message[], id: string) => {
   return JSON.parse(r.text!.replace(/^\[m\d+\]\s*/, ""));
 };
 
-test("ten views sharing one URL: one employee task, one stage and one bounded reminder for the missed view", async t => {
+test("ten views sharing one URL: one lightweight session, one stage and one bounded reminder for the missed view", async t => {
   const { engine, store, views } = await fixture(t);
-  const employee = await engine.employee.for((await engine.employee.create({ name: "Coverage" }, "owner")).id);
+  const session = await store.newSession({scene:"lightweight", model:"p/light"});
   const items = Array.from({ length: 10 }, (_, i) => ({ id: "模块" + (i + 1) }));
   let parent = 0, turn = 0;
   engine.providers.chat = async (model, _system, rows, defs) => {
@@ -106,10 +106,9 @@ test("ten views sharing one URL: one employee task, one stage and one bounded re
         assert.equal(result.evidence.visitedUrls.length, 1);
         assert.equal(result.evidence.coverage.verified, 10);
         assert.equal(result.evidence.coverage.reviewed, true);
-        return call("plan", "task_progress", { message: "已核实", plan: [{ content: "清点入口", status: "completed" }] });
+        return {role:"assistant",text:"核实 10 个视图"};
       }
-      assert.equal(parent, 3);
-      return call("finish", "task_complete", { evidence: "按入口检查 10 个视图并反查", summary: "核实 10 个视图", deliverableRefs: [] });
+      throw Error("unexpected extra turn");
     }
     turn++;
     if (turn === 1) {
@@ -130,16 +129,11 @@ test("ten views sharing one URL: one employee task, one stage and one bounded re
     assert.equal(turn, 15);
     return answer;
   };
-  const { value } = await employee.execute("", { action: "add", kind: "todo", text: "调查所有筛选器" });
-  await employee.update(s => { employee.task(s, value.id).status = "running"; });
-  employee.busy.set(value.id, { computer: false, session: "" });
-  await employee.run(employee.task(await employee.state(), value.id));
-  const state = await employee.state(), task = employee.task(state, value.id);
-  assert.equal(task.status, "done", JSON.stringify(task.recovery));
-  assert.equal(state.tasks.length, 1);
+  await engine.run(session.id, {role:"user",text:"调查所有筛选器"});
+  assert.equal(parent, 2);
   assert.equal(views(), 10);
   assert.equal(turn, 15);
-  assert.equal((await store.sessionsByStageSource(task.workSession!)).length, 1);
+  assert.equal((await store.sessionsByStageSource(session.id)).length, 1);
 });
 
 for (const mode of ["normal", "incomplete", "contended", "blocked", "no-list", "no-review"] as const) {

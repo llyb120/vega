@@ -192,6 +192,7 @@ test("A3.3: task sessions omit 30-task taskIndex while preserving system = stabl
     cwd,
     ownerId: "owner1",
     employeeId: emp.id,
+    asyncCoordinator: true,
     taskId: targetTask.id,
     title: "task-work",
     model: "p/light",
@@ -237,6 +238,7 @@ test("C2.1 & C2.2: confirmWorkspace skips read-only turns, overlaps mutating bat
     cwd,
     ownerId: "owner1",
     employeeId: emp.id,
+    asyncCoordinator: true,
     taskId: "task-c2",
     localAgent: true,
     clientId: "client-1",
@@ -469,6 +471,7 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
     cwd,
     ownerId: "owner1",
     employeeId: emp.id,
+    asyncCoordinator: true,
     taskId,
     title: "cache-task",
     model: "p/light",
@@ -483,7 +486,7 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
     parentRequests.push({ system, messages: structuredClone(messages), defsJson: JSON.stringify(defs) });
     parentTurn++;
     if (parentTurn === 1) return { role: "assistant", calls: [mkCall("t1", "context_budget", {})] };
-    if (parentTurn === 2) return { role: "assistant", calls: [mkCall("ph1", "code_agent", { task: "run quick check" })] };
+    if (parentTurn === 2) return { role: "assistant", calls: [mkCall("ph1", "delegate", { scene: "computer", task: "run quick check" })] };
     return { role: "assistant", text: "all verified" };
   };
   await engine.run(taskSession.id, { role: "user", text: "执行多轮工具和阶段" });
@@ -541,6 +544,7 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
     cwd,
     ownerId: "owner1",
     employeeId: emp.id,
+    asyncCoordinator: true,
     taskId,
     title: "legacy-task",
     model: "p/light",
@@ -561,7 +565,7 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
   assert.notEqual(upgradedTask.frozenSystem, "OLD_LEGACY_TASK_PREFIX_WITHOUT_FROZEN_TOOLS", "legacy task upgrades frozenSystem once");
   assert.match(upgradedTask.frozenSystem || "", /\[热心市民任务\]/, "upgraded legacy task freezes EMPLOYEE_TASK_RULES");
   assert.match(upgradedTask.frozenSystem || "", /\[工作区\]/, "upgraded legacy task freezes WORKSPACE_RULE");
-  assert.match(upgradedTask.frozenSystem || "", /\[阶段委派\]/, "upgraded legacy task freezes phase delegation rules");
+  assert.match(upgradedTask.frozenSystem || "", /长程主执行者/, "upgraded coordinator freezes current delegation rules");
   assert.ok(upgradedTask.frozenSystem!.includes(BOOST), "one-time upgrade preserves existing boostFrozen=true");
   assert.doesNotMatch(
     legacyTaskSeen[0].messages.find((m) => m.runtime === "dynamic")?.text || "",
@@ -653,6 +657,7 @@ test("Verifier regression #1 (C2 stop): workspaceDirty checkpoints synchronously
     cwd,
     ownerId: "owner1",
     employeeId: emp.id,
+    asyncCoordinator: true,
     taskId: "task-c2-stop",
     localAgent: true,
     clientId: "client-1",
@@ -711,6 +716,7 @@ test("Verifier regression #2 (A2.1 resumed MCP): resumed run initializes tools.r
     cwd,
     ownerId: "owner1",
     employeeId: emp.id,
+    asyncCoordinator: true,
     taskId,
     title: "mcp-resume",
     model: "p/light",
