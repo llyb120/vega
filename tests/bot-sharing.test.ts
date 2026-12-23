@@ -175,7 +175,17 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal(JSON.stringify(log).includes(al.session.id), false);
   assert.deepEqual(await store.object("read", alice.id + "/" + al.session.id), read);
   await get("/debug/sessions/" + al.session.id, 404);
+  const changes: any[] = [];
+  const collectGrant = (event: any) => { if (event.type === "bot_share_changed") changes.push(event); };
+  engine.events.on("event", collectGrant);
   await grant(bob.id, "use", true);
+  engine.events.off("event", collectGrant);
+  assert.deepEqual(changes.map(({ targetUser, data }) => [targetUser, data]), [
+    [user.id, { employeeId: bot.id, member: { id: bob.id, access: "use", settings: true } }],
+    [bob.id, { employeeId: bot.id }],
+  ]);
+  assert.equal(await eventAllowed(bob, changes[0]), false);
+  assert.equal(await eventAllowed(user, changes[1]), false);
   headers = bobHeaders;
   await post(base + "/control", { action: "settings", instruction: "授权设置" });
   assert.equal((await employee.profile()).instruction, "授权设置");
