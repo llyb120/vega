@@ -53,9 +53,7 @@ export class ReviewDecisionError extends Error {
 
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
-  precheck?: boolean; reusedReceipts?: number;
   referenceRepair?: true; reducedThinking?: boolean; emptyRecovery?: true; verdict?: "passed" | "gaps";
-  precheckResult?: "checked" | "gaps" | "superseded" | "unsupported"; verifiedReceipts?: number;
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
   outcome: "received" | "reused" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "handoff" | "upstream_timeout";
@@ -66,7 +64,7 @@ type Progress = {
   failure: (error: unknown) => void;
   emit: (type: string, data?: unknown) => void;
 };
-export type ReviewRequest = (input: string, signal: AbortSignal, retry: boolean, progress: Progress, precheck?: boolean, previewOnly?: true) => Promise<string>;
+export type ReviewRequest = (input: string, signal: AbortSignal, retry: boolean, progress: Progress, previewOnly?: true) => Promise<string>;
 
 // Each stream has its own read timeout. A busy stream cannot keep a stalled
 // sibling alive, and there is no wall-clock deadline for active output.
@@ -75,7 +73,7 @@ export class ReviewRequests {
   private signal: AbortSignal;
   private retried = false;
 
-  constructor(parent: AbortSignal, private ask: ReviewRequest, private attempts: ReviewAttempt[], private precheck = false) {
+  constructor(parent: AbortSignal, private ask: ReviewRequest, private attempts: ReviewAttempt[]) {
     this.signal = AbortSignal.any([parent, this.stop.signal]);
   }
 
@@ -88,9 +86,9 @@ export class ReviewRequests {
       return await this.run(input, section, false);
     } catch (error) {
       this.signal.throwIfAborted();
-      if (this.precheck || isTokenBudgetTrippedError(error)) throw error;
+      if (isTokenBudgetTrippedError(error)) throw error;
       // Allow one same-model recovery for an empty reasoning-only reply.
-      const attempts = this.attempts.filter(a => !a.precheck && a.section === section);
+      const attempts = this.attempts.filter(a => a.section === section);
       if (attempts.length === 1 && attempts[0].failure === "silent_thinking" && attempts[0].firstTextMs === undefined &&
           (error as { emptyKind?: string })?.emptyKind === "silent_thinking")
         return this.run(input, section, true, true);
@@ -108,7 +106,7 @@ export class ReviewRequests {
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
-      const attempt = this.attempts.findLast(a => !!a.precheck === this.precheck && a.section === section);
+      const attempt = this.attempts.findLast(a => a.section === section);
       if (attempt) {
         attempt.failure = error instanceof ReviewDecisionError ? error.code : "invalid";
         attempt.outcome = "failed";
@@ -133,7 +131,7 @@ export class ReviewRequests {
     const idle = new AbortController();
     const signal = AbortSignal.any([this.signal, idle.signal]);
     const record = (): ReviewAttempt => {
-      const row: ReviewAttempt = { section, retry, ...(this.precheck && { precheck: true }),
+      const row: ReviewAttempt = { section, retry,
         ...(referenceRepair && { referenceRepair: true }), ...(emptyRecovery && { emptyRecovery: true }), inputChars: input.length, elapsedMs: 0, outcome: "failed" };
       this.attempts.push(row);
       return row;
@@ -180,7 +178,7 @@ export class ReviewRequests {
       signal.addEventListener("abort", abort, { once: true });
     });
     try {
-      const result = await Promise.race([stopped, this.ask(input, signal, retry, progress, this.precheck)]);
+      const result = await Promise.race([stopped, this.ask(input, signal, retry, progress)]);
       signal.throwIfAborted();
       if (result) progress.emit("text_delta", result); // non-streaming response
       attempt.outcome = "received";

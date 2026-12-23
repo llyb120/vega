@@ -38,10 +38,10 @@ function writeViewPrefs(map) {
 }
 
 const props = defineProps({
-  taskId: String, title: String, csrf: String, employeeId: String, groupId: String, api: Function, versions: Array, targetVersion: String, targetTick: Number,
+  taskId: String, title: String, csrf: String, employeeId: String, groupId: String, api: Function, versions: Array, targetVersion: String, targetTick: Number, inline: Boolean,
 });
 const statusLabels = {
-  draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
+  reviewing: "复核中", draft: "待交付", preview: "已核实的编码阶段摘录", gaps: "复核未通过 · 待补证", unavailable: "复核未完成", partial: "阶段稿待确认",
   accepted: "已部分交付", unverified: "已部分交付 · 未复核",
 };
 const rows = computed(() => (props.versions || []).map((version, i, versions) => ({
@@ -77,10 +77,12 @@ function close() {
   error.value = "";
 }
 watch([() => props.taskId, () => props.employeeId, () => props.groupId], close, { flush: "sync" });
-watch(rows, entries => {
+watch(rows, (entries, previous) => {
   if (!selection.value) return;
   const active = entries.find(row => row.version.id === selection.value.id);
   if (!active || (selection.value.mode === "diff" && active.previous?.id !== selection.value.previousId)) close();
+  else if (selection.value.mode === "body" && previous.find(row => row.version.id === active.version.id)?.version.status !== active.version.status)
+    void load(active, "body");
 });
 onBeforeUnmount(close);
 
@@ -121,7 +123,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
   if (!id) return;
   void load(target.value, "body");
   await nextTick();
-  if (expanded(id, "body")) section.value?.querySelector(".version-panel")?.closest("li")?.scrollIntoView({ block: "nearest" });
+  if (!props.inline && expanded(id, "body")) section.value?.querySelector(".version-panel")?.closest("li")?.scrollIntoView({ block: "nearest" });
 }, { immediate: true, flush: "post" });
 </script>
 
@@ -159,6 +161,10 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
           <p v-if="error" class="notice error" role="alert">{{ error }} <button class="link" type="button" @click="load(row, selection.mode)">重试</button></p>
           <p v-else-if="!result" class="notice" role="status">正在读取版本…</p>
           <template v-else-if="selection.mode === 'body'">
+            <details v-if="result.missing?.length" class="review-gaps" open>
+              <summary>待核查 {{ result.missing.length }} 项</summary>
+              <ol><li v-for="(gap, i) in result.missing" :key="i">{{ gap }}</li></ol>
+            </details>
             <div v-if="result.text && bodyMode(row.version.id) === 'preview'" class="draft-body draft-preview">
               <MessageText :text="result.text" report :archive-base="filesArchiveBase(employeeId, taskId)" />
             </div>
@@ -166,7 +172,7 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
             <p v-else class="notice">本版正文为空。</p>
             <div v-if="result.files?.length" class="draft-files">
               <h4>版本附件</h4>
-              <p v-if="['gaps', 'unavailable', 'unverified'].includes(row.version.status)" class="file-caution">本版尚未通过完整复核，使用附件前请核对内容。</p>
+              <p v-if="['reviewing', 'gaps', 'unavailable', 'unverified'].includes(row.version.status)" class="file-caution">本版尚未通过完整复核，使用附件前请核对内容。</p>
               <a v-for="(file, index) in result.files" :key="index" :href="'/api' + versionPath(row.version.id) + '/files/' + index" :download="file.name">
                 <Icon name="download" :size="14" /><span>{{ file.name }}</span><small>{{ formatBytes(file.size) }}</small>
               </a>
@@ -213,6 +219,9 @@ watch([() => target.value?.version.id, () => props.targetTick, () => props.taskI
 .version-number { color: var(--accent-text); font: 600 12px var(--mono); }
 .version-status { padding: 1px 6px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-2); font-size: 11px; }
 .version-status.gaps { background: var(--danger-soft); color: var(--danger); }
+.review-gaps { color: var(--text); overflow-wrap: anywhere; margin: 8px 0 12px; }
+.review-gaps summary { color: var(--warn); font-weight: 600; cursor: pointer; }
+.review-gaps li { margin: 5px 0; line-height: 1.6; }
 .version-status.unavailable, .version-status.unverified, .version-status.partial, .version-status.accepted { background: var(--warn-soft); color: var(--warn); }
 .version-meta { gap: 3px 8px; color: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .version-meta time + span::before { content: '·'; margin-right: 8px; }

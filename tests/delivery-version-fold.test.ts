@@ -683,3 +683,28 @@ test("browser UI: 5-version switcher, in-place live update, scroll stability, an
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test("a live review is scoped to the current audience, updates in place and disappears on settlement", () => {
+  const task:any = {id:"a",title:"report",status:"running",chatSource:{session:"mine"},
+    deliveryVersions:[{id:"v1",number:1,status:"reviewing",at:100}]};
+  const taskById=new Map([["a",task]]);
+  const show = (reviewing:any, history:any[]=[]) => foldDeliveryVersionMessages(history,{taskById,reviewing});
+  assert.equal(show({session:"other"}).length,0);
+  assert.equal(show({session:"mine",topic:"b"}).length,0);
+  const [first]=show({session:"mine"});
+  assert.equal(first.deliveryVersion.status,"reviewing");
+  const history=[{...first,seq:2,deliveryVersion:{...first.deliveryVersion,status:"gaps"},deliveryVersionHistory:undefined,interimVersion:"old"}];
+  const updated=show({session:"mine"},history);
+  assert.equal(updated.length,1);
+  assert.equal(updated[0].interimVersion,undefined);
+  task.creatorId="alice";
+  assert.equal(show({session:"mine",userId:"bob"}).length,0);
+  assert.equal(show({session:"mine",userId:"alice"}).length,1);
+  task.group={groupId:"g"};
+  task.employeeId="e";
+  assert.equal(show({session:"mine"}).length,0);
+  assert.equal(show({group:true,botId:"other"}).length,0);
+  assert.equal(show({group:true,botId:"e"})[0].author.id,"e");
+  task.deliveryVersions[0].status="final";
+  assert.equal(show({group:true}).length,0);
+});

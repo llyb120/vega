@@ -775,7 +775,8 @@ export class CodingAdviserGate {
     if ((s.kind || task.workKind || task.profile) !== "coding") return;
     return this.before(task, [{ id: "host-start", name: "host_start", arguments: {} }], signal);
   }
-  async before(task: Task, calls: Call[], signal: AbortSignal, workPending = false): Promise<Outcome | undefined> {
+  async before(task: Task, calls: Call[], signal: AbortSignal, workPending = false,
+    beforeVerifier?: (task: Task, call: Call) => Promise<void>): Promise<Outcome | undefined> {
     signal.throwIfAborted();
     if (task.id !== this.root.taskId || task.workSession !== this.root.id) throw Error("任务会话已变化，未执行");
     const s = this.state ??= await this.store.object<GateState>(CODING_ADVISER_GATE_KIND, this.root.id) || {};
@@ -894,6 +895,7 @@ export class CodingAdviserGate {
     if (calls.at(-1) !== final || prefix.some(c => !["task_progress","memory_propose"].includes(c.name) || c.arguments.stepOutput))
       return blocked("coding_verify_after_work", "task_complete must be called alone or after bookkeeping only; 工作或新产物必须先执行并返回实际回执，本批未执行。");
     if (this.root.codingDesignV2 && s.design) {
+      await beforeVerifier?.(task, final);
       const verified = await this.runDesignVerifier(task, s, scope, signal);
       if ("value" in verified) return verified;
       const { review, called, evidence, meta } = verified;
