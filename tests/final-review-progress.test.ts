@@ -6,6 +6,7 @@ import { buildCodeCheckpointLedger } from "../server/core/agent-phase";
 import { REVIEW_LEDGER_KIND, Store, type Message, type Session } from "../server/core/store";
 import type { Task } from "../server/core/employee";
 import { Redactor } from "../server/core/util";
+import { fixturePacket } from "./model-text-fixture";
 
 const delivery = { summary: "核对", body: "核实配置", evidence: "已读取", files: [], waived: [] };
 const accept = (input: any) => JSON.stringify({ passed: true, basis: "receipts", missing: [],
@@ -136,14 +137,13 @@ test("a ten-page attachment checkpoints each page, resumes the same snapshot and
   const report = "a".repeat(15999) + "🌎" + "正文".repeat(69000) + "TAIL-GAP";
   const seen: string[] = [];
   const calls: number[] = [];
-  let fail = true, checkpoint = "", largest = 0;
+  let fail = true, largest = 0;
   const ask: ReviewRequest = async (raw, _signal, _retry, progress) => {
     const data = JSON.parse(raw);
     const page = data.section.index;
     calls.push(page);
     largest = Math.max(largest, raw.length + JSON.stringify(progress.turn?.history).length);
     if (page === 7 && fail) {
-      checkpoint = JSON.stringify(await store.object(REVIEW_LEDGER_KIND, root.id));
       throw Error("interrupted");
     }
     seen[page - 1] = data.proposal.body;
@@ -156,13 +156,18 @@ test("a ten-page attachment checkpoints each page, resumes the same snapshot and
     ]) });
   };
   assert.equal((await run()).passed, false);
-  assert.equal(JSON.parse(checkpoint).sections.length, 6);
-  assert.doesNotMatch(checkpoint, /正文|TAIL-GAP|private|inventory/);
+  const checkpoint = await store.object<any>(REVIEW_LEDGER_KIND, root.id);
+  const done = checkpoint.sections.map((s: any) => s.index + 1);
+  assert(done.includes(1) && done.includes(6));
+  assert(!done.includes(7) && !calls.includes(10));
+  assert.doesNotMatch(JSON.stringify(checkpoint), /正文|TAIL-GAP|private|inventory/);
+  calls.length = 0;
   fail = false;
   const outcome = await run();
   assert.equal(outcome.passed, false);
   assert.deepEqual(outcome.missing, ["核实单位"]);
-  assert.deepEqual(calls, [1,2,3,4,5,6,7,7,8,9,10]);
+  assert.equal(calls.at(-1), 10);
+  assert.deepEqual(calls.sort((a, b) => a - b), [1,2,3,4,5,6,7,8,9,10].filter(n => !done.includes(n)));
   assert.equal(seen.join(""), report);
   assert(seen.every(x => Buffer.from(x).toString() === x));
   assert(largest < 26000, String(largest));
@@ -228,6 +233,13 @@ test("invalid or repeated reads never become approvals, redirects or backup vote
 test("answer-only review resumes after a restart but refreshes pages that consulted a changed passage", async t => {
   const { root, store, task, parent } = await fixture(t);
   let outage = true;
+  let committed!: () => void;
+  const firstGroupDone = new Promise<void>(resolve => { committed = resolve; });
+  const save = store.save.bind(store);
+  store.save = async (kind, key, value) => {
+    await save(kind, key, value);
+    if (kind === REVIEW_LEDGER_KIND && value.sections.some((s:any) => s.index === 1)) committed();
+  };
   const pages: number[] = [];
   const ask: ReviewRequest = async raw => {
     const input = JSON.parse(raw);
@@ -235,15 +247,201 @@ test("answer-only review resumes after a restart but refreshes pages that consul
       const page = input.section.index;
       pages.push(page);
       if (page === 1) return "READ P5 0";
-      if (outage && page === 4) throw Error("interrupted");
+      if (outage && page === 4) {
+        await firstGroupDone;
+        throw Error("interrupted");
+      }
     }
     return JSON.stringify({ passed:true, basis:"answer", refs:[], missing:[] });
   };
   const run = (tail: string) => new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"audit")
     .check(task, [], { ...delivery, body:"文".repeat(64500) + tail });
   assert(!(await run("原稿")).passed);
+  const saved = await store.object<any>(REVIEW_LEDGER_KIND, root.id);
+  assert(saved.sections.some((s: any) => s.index === 0 && s.whole));
+  assert.deepEqual(pages.splice(0).sort(), [1,2,3,4]);
   outage = false;
   assert((await run("改稿")).passed);
-  assert.deepEqual(pages, [1,2,3,4,1,4,5]);
+  assert.deepEqual(pages.sort(), [1,4,5]);
   assert.equal(await store.object(REVIEW_LEDGER_KIND,root.id), undefined);
+});
+
+test("million-character review isolates both groups, joins ordered findings and always rechecks the tail", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  const rows: Message[] = [{role:"tool", seq:1, name:"read", text:"inventory"}];
+  const body = Array.from({length:63}, (_, i) => ("page-" + (i+1) + " ").padEnd(i === 62 ? 8000 : 16000, "文")).join("");
+  const pages: number[] = [];
+  const committed: number[][] = [];
+  const save = store.save.bind(store);
+  let writing = 0, peakWrites = 0, peak = 0, active = 0;
+  store.save = async (kind, key, value) => {
+    if (kind !== REVIEW_LEDGER_KIND) return save(kind, key, value);
+    peakWrites = Math.max(peakWrites, ++writing);
+    await new Promise(resolve => setImmediate(resolve));
+    committed.push(value.sections.map((s: any) => s.index + 1));
+    await save(kind, key, value);
+    writing--;
+  };
+  let reject = true;
+  const ask: ReviewRequest = async (raw, _signal, _retry, {turn}) => {
+    const packet = JSON.parse(raw);
+    const history = turn!.history;
+    if (turn!.read) {
+      assert.match(packet.snapshotRead.result, /^page-31 /);
+      return reject ? gap : accept(JSON.parse(history.at(-2)!.text!));
+    }
+    const page = packet.section.index;
+    pages.push(page);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    if (page === 32) {
+      assert.equal(history.length, 0);
+      assert.equal(packet.snapshot.precedingExcerpts.at(-1).page, "P31");
+      assert.match(packet.snapshot.precedingExcerpts.at(-1).excerpt, /^page-31 /);
+    }
+    if (page === 63) {
+      assert.equal(active, 0);
+      assert.equal(committed.at(-1)?.length, 62);
+      assert.match(packet.snapshot.finalCheck, /P31 与 P32/);
+      assert.deepEqual(packet.snapshot.boundary.map((p: any) => p.page), Array.from({length:16}, (_,i) => "P"+(24+i)));
+      assert.deepEqual(history.filter(m => m.role === "assistant").map(m => m.text!.split("\n")[0]),
+        Array.from({length:8}, (_,i) => "page: P"+(55+i)));
+      return "READ P31 0";
+    }
+    assert(!packet.snapshot.finalCheck);
+    return accept(packet);
+  };
+  const run = () => new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "audit")
+    .check(task, rows, { ...delivery, body });
+  const first = await run();
+  assert.deepEqual(first.missing, ["核实单位"]);
+  assert.equal(peak, 2);
+  assert.equal(peakWrites, 1);
+  assert.equal(pages.at(-1), 63);
+  assert.deepEqual(pages.splice(0).sort((a,b)=>a-b), Array.from({length:63}, (_,i)=>i+1));
+  assert(committed.every((a,i) => !i || committed[i-1].every(n=>a.includes(n))));
+  reject = false;
+  assert((await run()).passed);
+  assert.deepEqual(pages, [63]);
+  assert.equal(await store.object(REVIEW_LEDGER_KIND, root.id), undefined);
+});
+
+test("a failed group stops its sibling, keeps untouched checkpoints and preserves rejection order", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  const body = "文".repeat(9 * 16000);
+  let round = 1, cancelled = 0;
+  const pages: number[] = [];
+  const ask: ReviewRequest = async (input, signal) => {
+    const page = JSON.parse(input).section.index;
+    pages.push(page);
+    if (round === 1 && page === 1) return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => { cancelled++; reject(signal.reason); }, {once:true});
+    });
+    if (round === 1 && page === 8 || round === 2 && page === 1) throw Error("outage");
+    if (page === 2 || page === 8) return JSON.stringify({passed:false, basis:"answer", refs:[], missing:["缺口"+page]});
+    return JSON.stringify({passed:true, basis:"answer", refs:[], missing:[]});
+  };
+  const run = () => new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "audit")
+    .check(task, [], { ...delivery, body });
+  for (; round <= 2; round++) {
+    const result = await run();
+    assert("unavailable" in result && result.unavailable);
+    assert(!pages.includes(9));
+    const saved = await store.object<any>(REVIEW_LEDGER_KIND, root.id);
+    assert.deepEqual(saved.sections.map((s:any)=>s.index), [4,5,6]);
+  }
+  assert.equal(cancelled, 1);
+  pages.length = 0;
+  assert.deepEqual((await run()).missing, ["缺口2","缺口8"]);
+  assert.deepEqual(pages.sort(), [1,2,3,4,8,9]);
+});
+
+test("READ and FIND share a per-page cap, with a separate serialized size ceiling and no backup vote", async t => {
+  const { store, root, task, parent } = await fixture(t);
+  const rows: Message[] = [{role:"tool",seq:1,name:"read",text:"x".repeat(60000)}];
+  for (const mode of ["last","excess","wide"]) {
+    const attempts: ReviewAttempt[] = [];
+    const remaining: number[] = [];
+    const ask: ReviewRequest = async (raw, _signal, _retry, {turn}) => {
+      const n = turn!.read;
+      if (n) remaining.push(JSON.parse(raw).readsLeft);
+      if (mode === "wide") return "READ main#1 " + (4096*n);
+      if (mode === "last" && n === 12) return JSON.stringify({passed:true,basis:"receipts",refs:["R1"],missing:[]});
+      return n === 0 ? "READ main#1 0" : "FIND term" + n;
+    };
+    const verdict = await new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "primary","backup")
+      .check(task, rows, delivery, attempts);
+    assert.equal(verdict.passed, mode === "last");
+    assert.equal(attempts.length, mode === "wide" ? 12 : 13);
+    assert.deepEqual(remaining, Array.from({length:attempts.length-1}, (_, i) => 11-i));
+    if (!verdict.passed) assert.equal(attempts.at(-1)?.failure, "read_limit");
+    assert(!attempts.some(a => a.backup));
+  }
+});
+
+test("parallel text sessions isolate read budgets, standby history and citations, then clear cold checkpoints", async t => {
+  const { root, store, task, parent } = await fixture(t);
+  root.modelTextV1 = true;
+  const rows: Message[] = [{role:"tool", seq:1, name:"read", text:"inventory"}];
+  const counts = [0,0,0,0,0,0];
+  let handoff = "", standby = 0;
+  const ask: ReviewRequest = async (input, _signal, _retry, {turn, backupModel}) => {
+    const {read, history} = turn!;
+    const first = read ? history.at(-2*read)!.text! : input;
+    const page = fixturePacket(first).section.index;
+    counts[page]++;
+    if (backupModel) {
+      standby++;
+      assert.equal(backupModel,"standby");
+      assert.equal(page,1);
+      if (read === 1) assert.equal(JSON.stringify([input,history]),handoff);
+    }
+    if (page === 1 && read === 1 && !backupModel) {
+      handoff = JSON.stringify([input,history]);
+      throw Error("outage");
+    }
+    if (page === 1 || page === 3) {
+      assert.doesNotMatch(JSON.stringify(history), page === 1 ? /needle3-/ : /needle1-/);
+      if (read < 12) return "FIND needle"+page+"-"+read;
+    }
+    return "REVIEW\tPASS\nBASIS\treceipts\nREFS\tR1\nEND";
+  };
+  const review = new DeliveryReview(store,root,parent.signal,ask,new Redactor(),"primary","standby");
+  const verdict = await review.check(task,rows,{...delivery, body:"文".repeat(65000)});
+  assert(verdict.passed,JSON.stringify(verdict));
+  assert.deepEqual(counts.slice(1),[14,1,13,1,1]);
+  assert.equal(standby,12);
+  assert.deepEqual(verdict.refs,["main#1"]);
+  assert.equal(await store.object(REVIEW_LEDGER_KIND,root.id),undefined);
+});
+
+test("an interrupted read chain restarts at its page, keeping the other group's completed pages", async t => {
+  const {store, root, task, parent} = await fixture(t);
+  let outage = true;
+  const body = "文".repeat(65000);
+  const ask: ReviewRequest = async (raw, _signal, _retry, {turn}) => {
+    const n = turn!.read;
+    const page = JSON.parse(n ? turn!.history.at(-2*n)!.text! : raw).section.index;
+    if (page === 2 && n < 12) {
+      if (outage && n === 6) throw Error("outage");
+      return "FIND word"+n;
+    }
+    return JSON.stringify({passed:true,basis:"answer",refs:[],missing:[]});
+  };
+  const attempts: ReviewAttempt[] = [];
+  const run = () => new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "audit")
+    .check(task, [], {...delivery,body}, attempts);
+  assert("unavailable" in await run());
+  assert.equal(attempts.filter(a=>a.section===2).length,7);
+  const saved = await store.object<any>(REVIEW_LEDGER_KIND, root.id);
+  assert.deepEqual(saved.sections.map((s:any)=>s.index),[0,2,3]);
+  assert.doesNotMatch(JSON.stringify(saved), /word|文/);
+  attempts.length = 0;
+  outage = false;
+  assert((await run()).passed);
+  assert.equal(attempts.filter(a=>a.outcome==="reused").length,3);
+  const fresh = attempts.filter(a=>a.outcome!=="reused");
+  assert.deepEqual(fresh.map(a=>a.section),[...Array(13).fill(2),5]);
+  assert.deepEqual(fresh.slice(0,13).map(a=>a.read || 0), Array.from({length:13},(_,i)=>i));
 });

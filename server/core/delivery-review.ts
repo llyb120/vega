@@ -1167,15 +1167,22 @@ export class DeliveryReview {
       !delivery.waivedStages?.length && !delivery.memoryCandidates?.length;
     // A resumed delivery always needs at least one fresh decision.
     const saved = resumable && progress && progress.sections.length < jobs.length ? progress.sections : [];
-    const passed: SectionPass[] = [];
-    // Keep the low-latency pair of workers on ordinary reports. Long reports
-    // advance a single bounded transcript with an ordered durable checkpoint.
     const large = parts.length > 4;
+    const tail = jobs.length - 1;
+    const middle = Math.ceil(tail / 2);
+    const depth = 8;
+    // Keep untouched checkpoints across repeated interruptions. A candidate
+    // still has to match the live section, proposal and receipt checks below.
+    const passes = new Map(saved.filter(s => large && s.index >= 0 && s.index < tail)
+      .map(s => [s.index, s]));
+    const orderedPasses = () => [...passes.values()].sort((a, b) => a.index - b.index);
+    let writing = Promise.resolve();
+    const checkpoint = () => writing = writing.then(() => this.saveProgress(progressKey, progress, orderedPasses()));
     const answerOnly = large && !needsProof && !proofs.length && !unresolved.length && !delivery.prospectivePartial;
     const proofIndex = new Map(selected.map(p => [p.ref, p]));
     // Preserve only host-validated progress across page boundaries. Previous
     // R labels, raw assistant text and old snapshots must not become evidence.
-    const history: Message[] = priorGaps?.length ? [
+    const initialHistory: Message[] = priorGaps?.length ? [
       { role: "user", text: "上次送审，以下为历史缺口。本轮须以最新材料重新核对。" },
       { role: "assistant", text: this.redact.text(priorGaps.join("\n")).slice(0, 2000) },
     ] : [];
@@ -1185,7 +1192,34 @@ export class DeliveryReview {
     const modelText = usesModelText(this.session);
     const sources = receiptNamespaces(proofs);
     const requests = new ReviewRequests(this.signal, this.ask, attempts, this.backupModel);
-    const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
+    const results: Decision[] = [];
+    const pageExcerpts = large ? jobs.map(({ body, file }, i) => ({
+      page: "P" + (i + 1), file, excerpt: clip(body, 240),
+    })) : [];
+    const finding = (i: number) => {
+      const d = results[i];
+      return { page: pageExcerpts[i].page, passed: d.passed, basis: d.basis,
+        sources: d.refs.slice(0, 4), gaps: d.missing.join("、").slice(0, 480) };
+    };
+    const groupBoundary = () => {
+      // Don't duplicate the last eight findings already in the transcript.
+      const first = Math.max(0, middle - depth);
+      const end = Math.min(middle + depth, tail - depth);
+      if (end <= first) return;
+      return pageExcerpts.slice(first, end).map((p, j) => ({ ...p, ...finding(first + j) }));
+    };
+    // Rebuild by page number, never by completion order. The other group's
+    // excerpts are available immediately, but its votes are not guessed.
+    const historyFor = (index: number, start: number) => {
+      const history = initialHistory.slice();
+      if (large) for (let i = Math.max(start, index - depth); i < index; i++) {
+        history.push({ role: "user", text: renderModelText(this.redact.value(pageExcerpts[i])) },
+          { role: "assistant", text: renderModelText(finding(i)) });
+      }
+      return history.slice(-2 * depth);
+    };
+    const review = async ({ body, file }: { body: string; file?: string }, index: number, start = 0) => {
+      passes.delete(index);
       const pageGroup = split && index === 1;
       const report = [body, delivery.summary, ...files.map(f => f.text)].join("\n");
       const group = split ? selected.filter(p => browser(p) === pageGroup) : selected;
@@ -1302,7 +1336,14 @@ export class DeliveryReview {
         ...(useSession && { snapshot: {
           pages: parts.length, receipts: group.length,
           directory: snapshotPages.slice(Math.max(0, index - 3), index + 5),
-          ...(large && index === jobs.length - 1 && { finalCheck: "结合各段进度核对全局要求、总结与跨段冲突。如需上下文可按页补读。" }),
+          ...(large && start > 0 && index - start < depth && {
+            precedingExcerpts: pageExcerpts.slice(Math.max(0, index - depth), start),
+          }),
+          ...(large && index === tail && {
+            finalCheck: "结合各段进度核对全局要求、总结与跨段冲突。重点核对 P" + middle + " 与 P" + (middle + 1) +
+              " 两侧的衔接。boundary 与历史记录仅为线索，如需上下文可按页补读。",
+            boundary: groupBoundary(),
+          }),
         } }),
         memoryCandidates: delivery.memoryCandidates,
         mainCoverage, ledger: pageGroup ? undefined : ledger, phases: phases.slice(-12),
@@ -1386,7 +1427,7 @@ export class DeliveryReview {
         { ...input, priorGaps: undefined, revisionRule: undefined },
         delivery.files.map(f => [f.name, f.sha256]), group.map(p => fingerprints.get(p))]) : undefined;
       // Cross-page reads also bind the decision to the entire proposal.
-      const hit = sectionKey && !(large && index === jobs.length - 1) && saved.find(s =>
+      const hit = sectionKey && !(large && index === tail) && saved.find(s =>
         s.index === index && s.digest === sectionKey && (!s.whole || s.whole === proposal) &&
         (s.answer ? answerOnly : s.refs.every(ref => {
           const proof = proofIndex.get(ref);
@@ -1399,7 +1440,7 @@ export class DeliveryReview {
         return citations.include(proof.ref, samples.length);
       };
       if (hit) for (const ref of hit.refs) include(proofIndex.get(ref)!);
-      const window = useSession && !hit ? new ReviewWindow(parts, group, raw, this.redact, include, history.slice(), modelText, currentSources) : undefined;
+      const window = useSession && !hit ? new ReviewWindow(parts, group, raw, this.redact, include, historyFor(index, start), modelText, currentSources) : undefined;
       if (hit) attempts.push({ section: index + 1, outcome: "reused", retry: false, inputChars: 0, elapsedMs: 0 });
       const parsed: Decision = hit ? { passed: true, basis: hit.answer ? "answer" : "receipts", refs: hit.refs, missing: [] }
         : await requests.decide(modelText ? renderModelText(input) : JSON.stringify(input), index + 1,
@@ -1456,34 +1497,42 @@ export class DeliveryReview {
       decision.refs = [...new Set([...decision.refs, ...priorRefs])].slice(0, 24);
       const attempt = attempts.findLast(a => !a.referenceRepair && a.section === index + 1);
       if (attempt) attempt.verdict = decision.passed ? "passed" : "gaps";
-      if (large) {
-        const page = "P" + (index + 1);
-        const context = { page, file: file && this.redact.text(file), excerpt: clip(input.proposal.body, 240) };
-        const finding = { page, passed: decision.passed, basis: decision.basis, sources: decision.refs.slice(0, 4),
-          gaps: decision.missing.join("、").slice(0, 480) };
-        history.push({ role: "user", text: renderModelText(context) },
-          { role: "assistant", text: renderModelText(finding) });
-        if (history.length > 16) history.splice(0, 2);
-      }
       const answer = answerOnly && decision.basis === "answer" && !decision.refs.length;
-      if (sectionKey && decision.passed && (answer || (decision.basis === "receipts" && supported))) {
-        passed.push({ index, digest: sectionKey, refs: decision.refs, ...(answer && { answer: true }),
+      if (sectionKey && !(large && index === tail) && decision.passed && (answer || (decision.basis === "receipts" && supported))) {
+        passes.set(index, { index, digest: sectionKey, refs: decision.refs, ...(answer && { answer: true }),
           ...((window?.crossRead || (hit && hit.whole)) && { whole: proposal }) });
-        // Checkpoint during a long review, including before a process restart.
-        if (large && !hit) await this.saveProgress(progressKey, progress, passed.slice());
+        if (large && !hit) await checkpoint();
       }
       return decision;
     };
     try {
-      let cursor = 0;
-      const results: Decision[] = [];
-      const worker = async () => {
-        while (cursor < jobs.length) {
-          const index = cursor++;
-          results[index] = await review(jobs[index], index);
+      let stopped = false;
+      const pair = async (workers: Promise<void>[]) => {
+        try {
+          await Promise.all(workers);
+        } catch (error) {
+          stopped = true;
+          requests.close();
+          await Promise.allSettled(workers);
+          throw error;
         }
       };
-      await Promise.all(Array.from({ length: large ? 1 : Math.min(2, jobs.length) }, worker));
+      if (large) {
+        const group = async (start: number, end: number) => {
+          for (let i = start; i < end && !stopped; i++) results[i] = await review(jobs[i], i, start);
+        };
+        await pair([group(0, middle), group(middle, tail)]);
+        results[tail] = await review(jobs[tail], tail);
+      } else {
+        let cursor = 0;
+        const worker = async () => {
+          while (!stopped && cursor < jobs.length) {
+            const index = cursor++;
+            results[index] = await review(jobs[index], index);
+          }
+        };
+        await pair(Array.from({ length: Math.min(2, jobs.length) }, worker));
+      }
       const missing = [...new Set(results.flatMap(r => r.missing))];
       if (!missing.length && requirePage && !results.some(r=>r.refs.some(ref=>pageRefs.has(ref))))
         missing.push(browserChecks.map(c=>c.id).join("、")+" 尚未引用本轮页面实测结果。请核对并引用已有的浏览器回执，无需重复已验证的操作。");
@@ -1521,7 +1570,9 @@ export class DeliveryReview {
       this.previous = { goal: goalKey, evidence: key, context, proposal, content, fileKey, original, claims: verified,
         summary: delivery.summary, caveats: delivery.caveats, seen, known, shown,
         cited: new Set([...explicit].map(p => p.ref)), decision, grouped: jobs.length > 1 };
-      await this.saveProgress(progressKey, progress, decision.passed ? [] : passed, decision.missing);
+      // A fresh long review may have written its first checkpoint in this run.
+      if (large && resumable && decision.passed) await this.invalidateProgress();
+      else await this.saveProgress(progressKey, progress, decision.passed ? [] : orderedPasses(), decision.missing);
       // Before sending the worker back for more work, use the first specific
       // gap to recover omitted sources. One bounded delta review, no tool replay,
       // no cross-section or approval shortcuts, no retries on duplicate content.
@@ -1541,7 +1592,7 @@ export class DeliveryReview {
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
-      if (resumable) await this.saveProgress(progressKey, progress, passed.slice());
+      if (resumable) await checkpoint();
       return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [requests.failureMessage(error)] };
     } finally {
       requests.close();
