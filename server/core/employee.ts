@@ -24,6 +24,7 @@ import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
 import { STEP_OUTPUT_RULE } from "./public-tools";
 import { fileRefKey, safeFileName, type FileRef } from "./attachments";
+import { archiveTasks, deletedTasks, updateBusinessLink } from "./task-routing";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
 import { choicePrompt, deliveryChoice, deliveryQuestions, questionNotice } from "./delivery-questions";
@@ -307,6 +308,8 @@ export type Task = Obj & TaskChainFields & {
   artifactSourceIds?: string[];
   /** Recorded DM chatSource seqs (persisted across subsequent chatSource updates so task topic keeps all kickoffs). */
   chatSourceSeqs?: number[];
+  /** Business grouping never grants a workspace or a checkpoint. */
+  routing?: { locked?: boolean; candidates?: string[]; confirmedBy?: number; reason?: string };
   /** Images and files of the messages that started or supplemented the task; each run passes on the new ones. */
   attachments?: { images: NonNullable<Message["images"]>; files: NonNullable<Message["files"]> };
   /** 用户点名的定时。没有它，调度器不会为了找活而醒来。 */
@@ -833,6 +836,7 @@ export const taskSummary = (t: Task) =>
     dedupeKey: t.key || undefined,
     chainId: t.chainId || undefined,
     parentId: t.parentId || undefined,
+    businessParentId: t.businessParentId || undefined,
     edgeKind: t.edgeKind || undefined,
     retryOf: t.retryOf || undefined,
     chainSeq: t.chainSeq,
@@ -2318,7 +2322,7 @@ export class Employee {
     const taskSessions = [...new Set(state.tasks.flatMap((task) => [task.workSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
     await this.store.transaction(async () => {
       await this.vaults.book(state.ownerId || this.employeeId).dropEmployee(this.employeeId);
-      for (const kind of ["experience:" + this.employeeId, "skill:" + this.employeeId, "mcp-oauth:" + this.employeeId]) await this.store.removeKind(kind);
+      for (const kind of [deletedTasks(this.employeeId), "experience:" + this.employeeId, "skill:" + this.employeeId, "mcp-oauth:" + this.employeeId]) await this.store.removeKind(kind);
       for (const task of state.tasks) await removeDeliveryVersions(this.store, task);
       await this.store.dropEmployeeRows(this.employeeId);
       await this.store.remove("employee-capabilities", this.employeeId);
@@ -2349,7 +2353,8 @@ export class Employee {
   async clearWork() {
     assert(this.resetting && !this.busy.size, "Reset requires an idle employee");
     this.cancelSuspensions();
-    const { ids: taskIds, templateIds, sessions, ownerId } = await this.update((s) => {
+    const { ids: taskIds, templateIds, sessions, ownerId } = await this.update(async (s) => {
+          await this.store.removeKind(deletedTasks(this.employeeId));
           const ids = s.tasks.map((task) => task.id);
           const tplIds = s.tasks.filter((task) => isScheduleTemplate(task)).map((task) => task.id);
           const taskSessions = [...new Set(s.tasks.flatMap((task) => [task.workSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
@@ -4856,7 +4861,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
-    execOpts?: { artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; reviewAttempts?: import("./review-requests").ReviewAttempt[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string; alignmentRevision?: number },
+    execOpts?: { routing?: Task["routing"]; dmSource?: {session: string; seq: number; correction?: number}; artifactSourceIds?: string[]; deliveryReview?: DeliveryReview; reviewAttempts?: import("./review-requests").ReviewAttempt[]; origin?: MemoryOrigin; sessionId?: string; actorId?: string; auditSource?: ScheduleAuditSource; actorName?: string; group?: TaskGroup; groupId?: string; alignmentRevision?: number },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -5706,7 +5711,7 @@ export class Employee {
           ...(a.tellUser === true ? { tellUserSkipped: "进度已更新到任务。可独立使用的阶段成果用 stepOutput，问题或审批走相应请求。" } : {}) };
       };
       // C3.1: single-task progress without chainTitle uses targeted updateTask (no full-history load or drain()).
-      const value = action === "progress" && a.chainTitle === undefined
+      const value = action === "progress" && a.chainTitle === undefined && !a.association
         ? await this.updateTask(
             caller,
             async (t) => {
@@ -5852,6 +5857,12 @@ export class Employee {
                 }
                 assert(["follow_up", "retry", "fork", "subtask"].includes(relation!), "Invalid relation");
               }
+              const dm = execOpts?.dmSource;
+              if (dm && execOpts?.routing) {
+                const existing = s.tasks.find(item => item.routing && !item.group &&
+                  item.chatSource?.session === dm.session && item.chatSourceSeqs?.[0] === dm.seq);
+                if (existing) return {id:existing.id, exists:true, status:existing.status, next:"本条请求已创建任务，未重复执行。"};
+              }
               const targetGroupId = targetGroup?.groupId || "";
               const sameKey = a.key
                 ? s.tasks.filter((item) => item.key === a.key && (item.group?.groupId || "") === targetGroupId &&
@@ -5884,6 +5895,7 @@ export class Employee {
                 "Active task capacity reached",
               );
               const requestedNextAt = requestedTime(a, now);
+              const routing = execOpts?.routing || (dm && s.useNewScheduler && !source && !targetGroup && !t && !requestedNextAt ? {} : undefined);
               if (callerIsRecurring) {
                 const spawnedByCaller = s.tasks.filter((x) => x.origin === t!.id).length;
                 assert(
@@ -5950,7 +5962,9 @@ export class Employee {
                 key: a.key || "",
                 origin: source?.id || t?.id || "",
                 ...(execOpts?.artifactSourceIds?.length ? { artifactSourceIds: execOpts.artifactSourceIds.slice(0, 6) } : {}),
-                chatSource: t?.chatSource,
+                chatSource: dm ? {session:dm.session, seq:dm.seq} : t?.chatSource,
+                ...(dm && {chatSourceSeqs:dm.correction ? [dm.seq, dm.correction] : [dm.seq]}),
+                ...(routing && {routing}),
                 nextCheckAt: requestedNextAt,
                 ...(callerIsRecurring
                   ? {
@@ -6598,6 +6612,10 @@ export class Employee {
               assert(t, "Action requires a running task");
               assert(content, "text required");
               if (action === "progress") {
+                if (a.association) {
+                  assert(a.chainTitle === undefined, "调整归属时不能同时更改整条链的名称");
+                  await updateBusinessLink(this.store, s.tasks, t, a.association, execOpts?.sessionId);
+                }
                 return await applyProgress(t, s.ownerId, s.chatSession, (title) => this.syncChainTitle(s, t, title));
               }
               if (action === "ask") {
@@ -7852,6 +7870,7 @@ export class Employee {
             }
             return { ok: true, status: "done", deliveryQuality: "partial" };
           }
+          if (a.runningOnly && t.status !== "running") return {ok:false, status:t.status};
           if (t.status === "sealed")
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
           // Resolve a standalone human instruction only on the current held
@@ -8591,10 +8610,10 @@ export class Employee {
               const removedTasks = isScheduleTemplate(t)
                 ? s.tasks.filter((v) => v.id === t.id || v.scheduleTemplateId === t.id)
                 : [t];
+              await archiveTasks(this.store, this.employeeId, s, removedTasks);
               const removedSet = new Set(removedTasks.map((v) => v.id));
               s.tasks = s.tasks.filter((v) => !removedSet.has(v.id));
               if (isScheduleTemplate(t)) {
-                s.runs = s.runs.filter((r) => !removedSet.has(r.taskId));
                 await this.store.remove(TASK_BRIEF_KIND, templateBriefKey(t.id)).catch(() => {});
               }
               cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
@@ -9166,6 +9185,7 @@ export class Employee {
       const toRemove = isScheduleTemplate(t)
         ? s.tasks.filter((v) => v.id === t.id || v.scheduleTemplateId === t.id)
         : [t];
+      await archiveTasks(this.store, this.employeeId, s, toRemove);
       const removedSet = new Set(toRemove.map((v) => v.id));
       const delSessions = [
         ...new Set(
@@ -9175,7 +9195,6 @@ export class Employee {
       for (const v of toRemove) this.clearBackgroundWait(v);
       s.tasks = s.tasks.filter((v) => !removedSet.has(v.id));
       cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
-      s.runs = s.runs.filter((r) => !removedSet.has(r.taskId));
       for (const rem of toRemove) {
         await this.discardPartialOffer(rem);
         await this.discardUnverifiedDraft(rem);
@@ -10643,7 +10662,18 @@ export class Employee {
       let chainContext = "";
       const reviewSources = new Map<string, Task>();
       let chainNodes: Task[] = [];
-      if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {
+      if (!continuing && !computer && task.routing) {
+        if (task.routing.locked) {
+          chainContext = "\n[本次用户明确独立处理] 按原始请求重新核对对象，不沿用旧单号、分支、计划、权限或验收项。先核查已有变更与外部操作，不重放，不能确认时先询问。";
+        } else if (asyncCoordinator) {
+          const possible = task.routing.candidates?.length ? await this.store.employeeTasksByIds(task.routing.candidates) : new Map();
+          const index = [...possible.values()].filter(e => e.employee === this.employeeId && !e.task.group && e.task.chatSource?.session === task.chatSource?.session)
+            .map(({task:t}) => ({id:t.id,title:t.title,status:t.status}));
+          chainContext = "\n[任务归属待核实] 先读取当前需求和现场，仅链接相同不表示同一需求。确认是同一事项后才用 task_progress.association 关联前序，仍沿用本帧工作区。可用 employee_status 定位前序，用 employee_task_inspect 按需只读查阅原文、产物、账本或阶段记录。"
+            + FRAME_REFERENCE_RULE + (index.length ? "\n可能相关的任务索引：" + JSON.stringify(index) : "");
+        }
+      }
+      if (!continuing && !computer && !task.businessParentId && (task.chainId || task.parentId || task.retryOf)) {
         const sameScope = (n: Task | undefined): n is Task => !!n &&
           n.group?.groupId===task.group?.groupId &&
           (n.execution?.ownerId || initial.ownerId)===(task.execution?.ownerId || initial.ownerId);
@@ -10671,6 +10701,7 @@ export class Employee {
         if (checkpointSeq) {
           parts.push(`[继续对话] m${String(checkpointSeq).padStart(5, "0")} 及之前仅作历史背景，共享笔记仅作参考，旧授权、检查和专家编号均已结束。本次操作、刷新和验证须取得新回执。需要时重新委派。`);
         } else if (chainNodes.length) {
+          parts.push("需要前序原文、产物和阶段记录时，用 employee_task_inspect 按需只读查阅。");
           parts.push("历史任务脉络（仅供参考）：" + JSON.stringify([...reviewSources.values()].slice(0,12).map((n) => ({
             seq: n.chainSeq,
             id: n.id,
@@ -10767,7 +10798,7 @@ export class Employee {
       // Mark only host-generated references, not the user's original task or later supplement.
       if (asyncCoordinator) {
         const projections = [];
-        const taskIds = [...new Set([...reviewSources.keys(), ...Object.keys(related.versions)])];
+        const taskIds = [...new Set([...reviewSources.keys(), ...Object.keys(related.versions), ...(task.routing?.candidates || [])])];
         if (chainContext && taskIds.length) projections.push({ start: context.length, end: context.length + chainContext.length, taskIds });
         if (quotation && quoteScope) {
           const start = context.length + chainContext.length + groupNote.length;

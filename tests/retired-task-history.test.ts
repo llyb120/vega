@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Catalog } from "../server/core/catalog";
+import { deletedTasks, independentIntent, keepIndependent, updateBusinessLink } from "../server/core/task-routing";
+import { flattenChainTree, chainAncestors } from "../shared/task-chain";
+import { isFollowFrame } from "../server/core/frame-evidence";
 import { Context } from "../server/core/context";
 import { upsertTaskBriefNote } from "../server/core/phase-context";
 import { Engine } from "../server/core/engine";
@@ -451,4 +454,159 @@ test("group intent classifier excludes retired history and quotes, and aborts st
   assert.match(JSON.stringify(seenAfterDelete), /SHARED_GROUP_USER/);
   assert.ok(shared.seq);
   assert.ok(await store.object("group-intent", `${group.id}:${freshMsg.seq}`));
+});
+
+test("same link is provisional, a correction racing removal keeps only the user's request and creates once", async t => {
+  const f = await start(":memory:"); t.after(() => f.stop());
+  const {store,engine} = f;
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner","owner","unused","admin",0,1,0);
+  await store.put("config", config);
+  const eid = (await engine.employee.create({name:"Routing",cwd:process.cwd()},"owner")).id;
+  const emp = await engine.employee.for(eid);
+  await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+  const dm = await emp.chat("owner");
+  const url = "https://example.test/preview/reused", request = url + "\n改下这个问题";
+  const old = "t-old";
+  const intro = await store.append(dm.id,{role:"user",actorId:"owner",text:"检查菜单 " + url});
+  await emp.update(s => s.tasks.push({id:old,employeeId:eid,text:intro.text!,title:"核验菜单",status:"stopped",
+    createdAt:1,chainId:"ch-old",chainSeq:4,cwd:process.cwd(),profile:"lightweight",owner:{token:"",name:""},
+    execution:{ownerId:"owner"},chatSource:{session:dm.id,seq:intro.seq!},continuousDelivery:true}));
+  const say = (text:string) => engine.run(dm.id,{role:"user",text,actorId:"owner"});
+  const call = (id:string,name:string,args:Record<string,unknown>) => ({role:"assistant" as const,calls:[{id,name,arguments:args}]});
+  const replay = [
+    call("inspect","employee_task_inspect",{section:"overview",taskId:old}),
+    call("wrong","employee_task_create",{title:"重做菜单",instructions:"照上次做 " + url,relation:"retry",parentTaskId:old}),
+  ];
+  engine.providers.chat = async () => replay.shift() || {role:"assistant",text:"接单"};
+  await say(request);
+  const rows = await store.messages(dm.id);
+  const created = (await emp.state({runs:false})).tasks.find(t => t.id !== old);
+  assert.ok(created, JSON.stringify(rows.filter(m => m.error)));
+  assert.equal(created.text,request);
+  assert.deepEqual(created.routing?.candidates,[old]);
+  assert.equal(created.chainId,undefined);
+  assert.equal(created.retryOf,undefined);
+  assert.equal(rows.at(-1)?.topicTaskId,created.id);
+  const originalSeq = rows.find(m => m.text === request)!.seq;
+  assert.equal(created.chatSource?.seq, originalSeq);
+  await emp.updateTask(created.id,t => {t.status="stopped"; t.continuousDelivery=true;});
+  let hit!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => {hit=resolve;});
+  const blocked = new Promise<void>(resolve => {release=resolve;});
+  await emp.update(s => s.runs.push({taskId:created.id, result:"archived-run"}));
+  let n=0, fresh="";
+  engine.providers.chat = async (_model, system, history) => {
+    if (++n === 1) {hit(); await blocked; return call("discarded","employee_task_create",{instructions:"STALE"});}
+    if (n === 2) {
+      fresh = JSON.stringify([system,history]);
+      return call("valid","employee_task_create",{instructions:"沿用旧分支",dedupeKey:"old-key"});
+    }
+    return {role:"assistant",text:"已独立派单"};
+  };
+  const correction = say("这个是新任务");
+  await started;
+  try {await emp.control({action:"remove",id:created.id});} finally {release();}
+  await correction;
+  assert.match(fresh,/改下这个问题/);
+  const archive = await store.object<any>(deletedTasks(eid),created.id);
+  assert.equal(archive.task.id,created.id);
+  assert.ok(archive.deletedAt);
+  assert.equal(archive.runs[0].result,"archived-run");
+  assert.equal((await emp.state()).runs.some(r=>r.taskId === created.id),false);
+  assert.equal(await store.employeeTask(created.id),undefined);
+  const all = (await emp.state({runs:false})).tasks.filter(t=>t.id!==old);
+  assert.equal(all.length,1);
+  assert.equal(all[0].routing?.locked,true);
+  assert.equal(all[0].text,request);
+  assert.equal(all[0].key,"");
+  assert.equal(all[0].chatSource?.seq,originalSeq);
+  assert.equal(all[0].parentId,undefined);
+  assert.doesNotMatch(JSON.stringify(await store.messages(dm.id)),/STALE/);
+  assert.ok(!(await modelHistoryRows(store,dm.id)).rows.some(m => m.seq === originalSeq));
+  n=1;
+  await say("用新任务改");
+  assert.equal((await emp.state({runs:false})).tasks.length,2);
+});
+
+test("business grouping can change during work without moving the execution frame or accepting history", async t => {
+  const f = await start(":memory:"); t.after(() => f.stop());
+  const {store} = f;
+  const session = await store.newSession({employeeId:"e",taskId:"current",ownerId:"o",asyncCoordinator:true});
+  const before = await store.append(session.id,{role:"tool",name:"read",text:"old baseline"});
+  const history = await store.append(session.id,{role:"tool",name:"read",text:"prior receipt",historicalRead:true});
+  const observed = await store.append(session.id,{role:"tool",name:"read",text:"ticket-1"});
+  const fixture = {employeeId:"e",text:"task",cwd:"work",status:"done",createdAt:1,profile:"lightweight",
+    chatSource:{session:"dm",seq:1},owner:{token:"",name:""},execution:{ownerId:"o"}};
+  const current: import("../server/core/employee").Task = {...fixture,id:"current",status:"running",createdAt:2,
+    workSession:session.id,cycleBoundarySeq:before.seq,routing:{candidates:["a"]},chatSource:{session:"dm",seq:2}};
+  const tasks = [current,{...fixture,id:"a"},{...fixture,id:"b"},{...fixture,id:"foreign",chatSource:{session:"other",seq:1}}];
+  const link = (taskId:string,observation=observed.seq!) => updateBusinessLink(store,tasks,current,
+    {taskId,reason:"核实了单号",observation},session.id);
+  await assert.rejects(link("a",before.seq),/依据/);
+  await assert.rejects(link("a",history.seq),/历史/);
+  await assert.rejects(link("foreign"),/前序/);
+  await link("a");
+  assert.equal(current.businessParentId,"a");
+  assert.equal(flattenChainTree([tasks[1],current])[1].parentId,"a");
+  assert.equal(flattenChainTree([tasks[1],current])[1].task?.parentId,undefined);
+  assert.deepEqual(chainAncestors(tasks,current.id),[]);
+  assert.equal(isFollowFrame(current),false);
+  await updateBusinessLink(store,tasks,current,{detach:true,reason:"已排除该需求",observation:observed.seq!},session.id);
+  assert.equal(current.businessParentId,undefined);
+  await link("b");
+  assert.equal(current.businessParentId,"b");
+  assert.equal(current.workSession,session.id);
+  assert.equal(current.cwd,"work");
+  keepIndependent(tasks,current);
+  assert.equal(current.chainId,undefined);
+  await assert.rejects(link("a"),/不允许/);
+  for (const phrase of ["这个是新任务","用新任务改","这是一个独立的任务"]) assert.equal(independentIntent(phrase),"correction");
+  for (const phrase of ["这不是新任务","“这个是新任务”","这个是新任务吗？","只讨论，新任务"]) assert.equal(independentIntent(phrase),undefined);
+});
+
+test("task_progress can group after discovery, inspect history and detach when the user corrects a running task", async t => {
+  const f = await start(":memory:"); t.after(() => f.stop());
+  const {store,engine} = f;
+  await store.put("config",config);
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,1,0);
+  const eid = (await engine.employee.create({name:"Live grouping",cwd:process.cwd()},"owner")).id;
+  const emp = await engine.employee.for(eid), dm = await emp.chat("owner");
+  await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+  const entry = await store.append(dm.id,{role:"user",actorId:"owner",text:"查服务 A"});
+  const base = {id:"earlier",employeeId:eid,text:"检查先前页面",title:"历史",createdAt:1,status:"done",cwd:"prior",
+    profile:"lightweight",owner:{token:"",name:""},execution:{ownerId:"owner"},chatSource:{session:dm.id,seq:entry.seq!},continuousDelivery:true};
+  await emp.update(s=>s.tasks.push(base));
+  let called=false;
+  engine.providers.chat=async()=>{
+    if (called) return {role:"assistant",text:"已收到"};
+    called=true;
+    return {role:"assistant",calls:[{id:"dispatch",name:"employee_task_create",arguments:{instructions:"核对页面内容"}}]};
+  };
+  await engine.run(dm.id,{role:"user",actorId:"owner",text:"核对页面内容"});
+  const task=(await emp.state()).tasks.find(v=>v.id!==base.id)!;
+  assert.ok(task.routing);
+  const work=await store.newSession({ownerId:"owner",employeeId:eid,taskId:task.id,asyncCoordinator:true,cwd:task.cwd});
+  await emp.updateTask(task.id,t=>{t.status="running";t.workSession=work.id;t.continuousDelivery=true;});
+  emp.busy.set(task.id,{session:work.id,computer:false});
+  try {
+    const fact=await store.append(work.id,{role:"tool",name:"read",text:"页面标注服务 A"});
+    const cfg=await engine.config(work);
+    const tools=await Tools.create(engine,work,cfg,new AbortController().signal,()=>{});
+    const model=await engine.catalog.resolve(cfg,"p/main");
+    const progress=await tools.execute({id:"p",name:"task_progress",arguments:{message:"已核对页面",
+      association:{taskId:base.id,observation:fact.seq,reason:"服务 A 对应同一需求"}}},model);
+    assert.equal(progress.value.ok,true);
+    assert.equal((await emp.findTask(task.id))?.businessParentId,base.id);
+    const prior=await tools.execute({id:"i",name:"employee_task_inspect",arguments:{taskId:base.id,section:"overview"}},model);
+    assert.equal(prior.historicalRead,true);
+    assert.match(prior.text!,/只读参考/);
+    await engine.run(dm.id,{role:"user",actorId:"owner",text:"这个是新任务"});
+    const independent=await emp.findTask(task.id);
+    assert.ok(independent?.routing?.locked);
+    assert.equal(independent.businessParentId,undefined);
+    assert.equal(independent.workSession,work.id);
+    assert.equal(independent.cwd,task.cwd);
+    assert.ok(independent.supplementPending);
+    assert.equal((await emp.state()).tasks.length,2);
+  } finally {emp.busy.delete(task.id);}
 });

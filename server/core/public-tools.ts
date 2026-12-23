@@ -234,7 +234,14 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     } : {};
     out.push(tool("task_progress",
       "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。完整替换当前任务计划；推进时保留步骤原文、只更新状态。明确的外部等待或确认用 gate 和 dependsOn 建模。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
-      { ...alignment, message: str("当前进度，1–400 字", { minLength: 1, maxLength: 400 }),
+      { ...alignment, ...(ctx.asyncCoordinator && !ctx.computer ? {
+        association: obj({
+          taskId: str("同一业务需求的前序任务 ID", {minLength:1,maxLength:128}),
+          detach: {type:"boolean",description:"现场证明归属有误时传 true 解除关联并省略 taskId"},
+          observation: int("当前帧的实查回执消息序号", {minimum:1}),
+          reason: str("现场如何证实同一需求，仅相同链接不够", {minLength:1,maxLength:240}),
+        }, ["observation","reason"], "确认同一需求时才传 taskId 关联，允许重新选择。仅调整分组，不切换执行环境或继承授权。"),
+      } : {}), message: str("当前进度，1–400 字", { minLength: 1, maxLength: 400 }),
         title: str("可选：简短明确的任务标题（1–80 字），如在读取需求单/文档真实标题后补充或更新，方便任务列表与 # 引用区分", { minLength: 1, maxLength: 80 }),
         chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」；执行任一任务链节点时均可整体调整并同步到该链全部节点，便于地图全览展示", { minLength: 1, maxLength: 80 }),
         plan: { type: "array", minItems: 1, maxItems: 50, description: "完整计划，包括未来步骤", items: obj({
@@ -506,7 +513,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         default: return employee({ action: "stop", id }, "task");
       }
     }
-    case "task_progress": return employee(defined({ action: "progress", text: a.message, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput, alignment: a.alignment }));
+    case "task_progress": return employee(defined({ action: "progress", text: a.message, association:a.association, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput, alignment: a.alignment }));
     case "task_reschedule":
       if (!ctx.taskId) throw new ArgumentError("task_reschedule 只能在任务会话中使用");
       if (ctx.recurringRun || ctx.recurringSpawn)
