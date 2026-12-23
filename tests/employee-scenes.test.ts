@@ -2602,3 +2602,34 @@ test("busy specialist followup acknowledgement is text only in provider view", {
     await rm(cwd, { recursive: true, force: true });
   }
 });
+
+test("long delivery uses a read-only multi-turn audit without exposing review commands to the coordinator", { timeout:15000 }, async () => {
+  const { engine, store, add, segment } = await fixture();
+  let main = 0;
+  const packets: { system:string; roles:string[]; messages:string[]; cache?:string; tools:number }[] = [];
+  const body = "配置文件使用 tsx。".repeat(1700) + "报告结尾";
+  try {
+    engine.providers.chat = async (_model, system, rows, defs, _signal, _emit, _key, cache, _defer, _scope, scene) => {
+      if (scene === "delivery-review") {
+        packets.push({system, roles:rows.map(m=>m.role), messages:rows.map(m=>m.text!), cache, tools:defs.length});
+        const packet = fixturePacket(rows[0].text!);
+        if (packet.section.index === 1 && rows.length === 1)
+          return { role:"assistant", text:"READ P2 0" };
+        return approveTestReceipts(rows);
+      }
+      if (++main === 1) return call("read", "read", { path:process.cwd()+"/package.json" });
+      if (main === 2) return { ...call("submit", "task_complete", {evidence:"已读取配置", summary:"已核对"}), model:"p/light", text:body };
+      throw Error("unexpected retry");
+    };
+    const task = await segment(await add("读取配置并解释测试命令"));
+    assert.equal(task.status,"done");
+    assert.equal(packets.length,3);
+    const follow = packets.find(p => p.roles.length === 3)!;
+    assert.deepEqual(follow.roles,["user","assistant","user"]);
+    assert.equal(follow.messages[1],"READ P2 0");
+    assert.match(follow.messages[2],/报告结尾/);
+    assert(packets.every(p => p.system.includes("只读复核会话") && !p.tools && p.cache === follow.cache));
+    assert(packets.some(p => p.roles.length === 1 && p.messages[0] === follow.messages[0]));
+    assert(!(await store.messages(task.workSession!)).some(m => m.text?.includes("READ P2 0")));
+  } finally { await engine.close(); await store.close(); }
+});

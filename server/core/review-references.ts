@@ -25,6 +25,16 @@ export class ReviewReferences {
     });
   }
 
+  // Allocate additional IDs after all initial rows, including failed rows.
+  include(ref: string, ordinal: number) {
+    const existing = this.ids.get(ref);
+    if (existing) return existing;
+    const id = "R" + ordinal;
+    this.aliases.set(id, ref);
+    this.ids.set(ref, id);
+    return id;
+  }
+
   label<T extends { ref: string }>(rows: T[]) {
     return rows.map(row => {
       const cite = this.ids.get(row.ref);

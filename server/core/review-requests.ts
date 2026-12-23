@@ -1,3 +1,4 @@
+import type { ReviewTurn, ReviewWindow } from "./review-session";
 import { isTokenBudgetTrippedError } from "./token-budget";
 
 const IDLE_MS = 30_000;
@@ -24,6 +25,7 @@ export const REVIEW_FAILURES = {
   silent_thinking: "复核模型仅返回推理，未生成结论",
   empty: "复核模型未返回正文",
   truncated: "复核响应流未正常结束",
+  read_limit: "复核补读重复、超限或请求了无效材料",
   invalid: "复核结论格式或引用无效",
   invalid_json: "复核模型未返回可读取的 JSON 判定",
   invalid_shape: "复核模型返回的判定字段缺失或互相矛盾",
@@ -53,20 +55,21 @@ function failureKind(error: unknown, row: ReviewAttempt): keyof typeof REVIEW_FA
 
 // Stored on the tool row, never in the model's receipt. No prompt or generated text.
 export class ReviewDecisionError extends Error {
-  constructor(readonly code: "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope") {
+  constructor(readonly code: "read_limit" | "invalid_json" | "invalid_shape" | "invalid_refs" | "invalid_scope") {
     super(REVIEW_FAILURES[code]);
   }
 }
 
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
-  backup?: true; finishReason?: string;
+  backup?: true; finishReason?: string; read?: number;
   referenceRepair?: true; reducedThinking?: boolean; emptyRecovery?: true; verdict?: "passed" | "gaps";
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
   elapsedMs: number; firstOutputMs?: number; firstTextMs?: number; thinkingMs?: number;
   outcome: "received" | "reused" | "failed" | "cancelled" | "first_output" | "idle" | "total" | "handoff" | "upstream_timeout";
 };
 type Progress = {
+  turn?: ReviewTurn;
   referenceRepair?: true;
   backupModel?: string;
   recoveryHint?: string;
@@ -110,11 +113,11 @@ export class ReviewRequests {
     return "首次" + describe(first) + "。重试时" + describe(last);
   }
 
-  async request(input: string, section: number, referenceRepair = false): Promise<string> {
-    // A citation repair belongs to the judge that produced this specific decision.
-    const onBackup = referenceRepair && this.attempts.findLast(a => a.section === section && !a.referenceRepair)?.backup;
+  async request(input: string, section: number, referenceRepair = false, turn?: ReviewTurn): Promise<string> {
+    // Keep a read continuation or citation repair with the judge that asked for it.
+    const onBackup = (referenceRepair || !!turn?.read) && this.attempts.findLast(a => a.section === section && !a.referenceRepair)?.backup;
     try {
-      return await this.run(input, section, { referenceRepair, backup: onBackup });
+      return await this.run(input, section, { turn, referenceRepair, backup: onBackup });
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error) || onBackup || error instanceof ReviewDecisionError ||
@@ -124,24 +127,29 @@ export class ReviewRequests {
         (first?.failure === "silent_thinking" || first?.thinkingMs !== undefined);
       // A configured backup replaces the ordinary retry. No third call and no replay of a verdict.
       if (this.backupModel && this.backupModel !== first?.model)
-        return this.run(input, section, { retry: true, backup: true, referenceRepair, emptyRecovery });
+        return this.run(input, section, { turn, retry: true, backup: true, referenceRepair, emptyRecovery });
       if (referenceRepair) throw error;
       if (emptyRecovery && (error as { emptyKind?: string })?.emptyKind === "silent_thinking")
-        return this.run(input, section, { retry: true, emptyRecovery });
+        return this.run(input, section, { turn, retry: true, emptyRecovery });
       if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
       if (this.retried) throw error;
       this.retried = true;
-      return this.run(input, section, { retry: true, emptyRecovery });
+      return this.run(input, section, { turn, retry: true, emptyRecovery });
     }
   }
 
-  async decide<T>(input: string, section: number, parse: (reply: string) => T | Promise<T>): Promise<T> {
-    const reply = await this.request(input, section);
+  async decide<T>(input: string, section: number, parse: (reply: string) => T | Promise<T>, window?: ReviewWindow): Promise<T> {
     try {
-      return await parse(reply);
+      for (;;) {
+        const reply = await this.request(input, section, false, window?.turn());
+        const next = await window?.follow(input, reply);
+        if (!next) return await parse(reply);
+        input = next;
+      }
     } catch (error) {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
+      if (this.failures.has(error)) throw error;
       const attempt = this.attempts.findLast(a => a.section === section);
       if (attempt) {
         attempt.failure ??= error instanceof ReviewDecisionError ? error.code : "invalid";
@@ -163,7 +171,8 @@ export class ReviewRequests {
     }
   }
 
-  private async run(input: string, section: number, { retry = false, backup, emptyRecovery, referenceRepair }: {
+  private async run(input: string, section: number, { retry = false, backup, emptyRecovery, referenceRepair, turn }: {
+    turn?: ReviewTurn;
     retry?: boolean; backup?: boolean; emptyRecovery?: boolean; referenceRepair?: boolean;
   }) {
     this.signal.throwIfAborted();
@@ -172,9 +181,11 @@ export class ReviewRequests {
     const recoveryHint = !emptyRecovery ? "" : referenceRepair
       ? "上次未收到正文。请直接按规定格式返回引用编号，保留原次序，不要输出分析过程。"
       : RECOVERY_HINT;
+    const historyChars = turn?.history.reduce((n, m) => n + (m.text?.length || 0), 0) || 0;
     const attempt: ReviewAttempt = {
-      section, retry, ...(backup && { backup: true }), ...(referenceRepair && { referenceRepair: true }),
-      ...(emptyRecovery && { emptyRecovery: true }), inputChars: input.length + recoveryHint.length, elapsedMs: 0, outcome: "failed",
+      section, retry, ...(turn?.read && { read: turn.read }), ...(backup && { backup: true }), ...(referenceRepair && { referenceRepair: true }),
+      ...(emptyRecovery && { emptyRecovery: true }), inputChars: input.length + recoveryHint.length + historyChars,
+      elapsedMs: 0, outcome: "failed",
     };
     this.attempts.push(attempt);
     const start = Date.now();
@@ -186,6 +197,7 @@ export class ReviewRequests {
     };
     let timer = setTimeout(checkIdle, IDLE_MS);
     const progress: Progress = {
+      ...(turn && { turn }),
       ...(referenceRepair && { referenceRepair: true }),
       ...(backup && { backupModel: this.backupModel }),
       ...(recoveryHint && { recoveryHint }),

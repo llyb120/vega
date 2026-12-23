@@ -9,6 +9,7 @@ import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REV
 import { phaseResult } from "./delivery-evidence";
 import { renderModelText, usesModelText as sessionUsesModelText } from "./model-protocol";
 import { REFERENCE_REPAIR_RULES, REFERENCE_REPAIR_TEXT_RULES } from "./review-references";
+import { REVIEW_SESSION_RULES } from "./review-session";
 import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
@@ -2937,16 +2938,17 @@ export class Engine {
           progress.select(selection);
           const judge = await this.catalog.resolve(await this.config(session!), selection);
           signal.throwIfAborted();
-          const messages: Message[] = [{ role: "user", text: input }];
+          const messages: Message[] = [...(progress.turn?.history || []), { role: "user", text: input }];
           if (progress.recoveryHint) messages.push({ role: "user", text: progress.recoveryHint });
+          const rules = sessionUsesModelText(session)
+            ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
+            : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES);
           const reply = await tracedFlowCall(this.store, key, "audit", signal,
             retry, () => emit("flow_changed"), () => this.providers.chat(
               judge,
-              sessionUsesModelText(session)
-                ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
-                : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES),
+              progress.turn ? rules + "\n" + REVIEW_SESSION_RULES : rules,
               messages, [], signal, progress.emit, "",
-              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : "audit:") + session!.promptCacheKey,
+              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : progress.turn ? "audit-session:" : "audit:") + session!.promptCacheKey,
               false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
             ));
           if (reply.usage?.output) progress.emit("review_usage", reply.usage.output);
