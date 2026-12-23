@@ -1,6 +1,6 @@
 export type ProviderScope = "system" | "user";
 
-export const SCHEDULER_SCENE_KEYS = ["scheduler_main", "planner", "verifier", "audit"] as const;
+export const SCHEDULER_SCENE_KEYS = ["scheduler_main", "planner", "verifier", "audit", "audit_backup"] as const;
 
 export type SchedulerSceneKey = (typeof SCHEDULER_SCENE_KEYS)[number];
 

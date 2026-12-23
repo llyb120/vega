@@ -71,11 +71,13 @@ function reviewTiming(a) {
   if (a.outcome === "reused") return "第 " + a.section + " 段 · " + reviewOutcomes.reused;
   const seconds = ms => ms == null ? "无" : (ms / 1000).toFixed(2) + " 秒";
   return [
-    (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""), a.model, reviewOutcomes[a.outcome],
+    (a.precheck ? "预审第 " + a.section + " 批" : "第 " + a.section + " 段") + (a.retry ? "重试" : ""),
+    a.backup ? "备用模型" : !a.precheck && "主模型", a.model, reviewOutcomes[a.outcome],
+    a.referenceRepair && "引用修复", a.finishReason && "上游结束原因 " + a.finishReason,
     reviewFailure[a.failure], a.httpStatus && "HTTP " + a.httpStatus,
     (a.emptyRecovery || a.reducedThinking) && "空结论恢复", a.verdict === "passed" && "本段通过", a.verdict === "gaps" && "本段缺证",
     precheckResults[a.precheckResult], a.verifiedReceipts && "核实回执 " + a.verifiedReceipts + " 条",
-    a.outputBudget && "输出上限 " + a.outputBudget + " tokens", a.outputTokens && "实际输出 " + a.outputTokens + " tokens",
+    a.outputBudget && "输出上限 " + a.outputBudget + " tokens", a.outputTokens != null ? "实际输出 " + a.outputTokens + " tokens" : "上游未报告输出量",
     a.reusedReceipts && "复用预审回执 " + a.reusedReceipts + " 条",
     "输入 " + a.inputChars + " 字符", "首个输出 " + seconds(a.firstOutputMs), "首段正文 " + seconds(a.firstTextMs),
     "推理 " + seconds(a.thinkingMs), "耗时 " + seconds(a.elapsedMs),

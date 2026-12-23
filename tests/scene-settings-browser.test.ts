@@ -55,13 +55,22 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         firstRow.querySelector('button[aria-label^=下移]').click(); await nextTick();
         check(rows()[0].querySelectorAll('.scene-row')[1].querySelector('input[type=search]').value === 'no matches', 'search stays with its row when reordered');
         const roles = ['scheduler_main', 'planner', 'verifier', 'audit'];
-        check(rows().length === 8, 'system settings should include the four scheduler roles');
-        for (const row of [...rows()].slice(4)) {
+        check(rows().length === 9 && rows()[8].textContent.includes('交付审计备用模型'), 'optional audit backup');
+        for (const row of [...rows()].slice(4, 8)) {
           row.querySelector('.add-model').click(); await nextTick();
           change(row.querySelector('select'), 'a/text'); await nextTick();
         }
         check(!rows()[7].querySelector('.add-model') && rows()[7].querySelectorAll('.scene-row').length === 1, 'one audit model only');
         document.querySelector('.card-head button').click(); await nextTick();
+        check(!saved.scenes.audit_backup.length, 'no implicit backup');
+        rows()[8].querySelector('.add-model').click(); await nextTick();
+        change(rows()[8].querySelector('select'), 'a/text'); await nextTick();
+        document.querySelector('.card-head button').click(); await nextTick();
+        check(!saved.scenes.audit_backup.length, 'duplicate selection does not save');
+        change(rows()[8].querySelector('select'), 'b/vision/variant/high'); await nextTick();
+        check(!rows()[8].querySelector('.add-model') && !rows()[8].querySelector('button[aria-label^=下移]'), 'single backup only');
+        document.querySelector('.card-head button').click(); await nextTick();
+        check(saved.scenes.audit_backup[0] === 'b/vision/variant/high', 'backup keeps its variant');
         check(saved.scenes.lightweight[0] === 'b/vision/variant/high', 'saving keeps the selected model after filtering');
         check(!JSON.stringify(saved).includes('no matches'), 'search text is not saved in configuration');
         check(roles.every(role => saved.scenes[role][0] === 'a/text'), 'scheduler roles persist independently');
@@ -79,11 +88,11 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         await nextTick();
         const personalItems = () => [...document.querySelectorAll('#personal .scene-item')];
         const personalText = document.querySelector('#personal').textContent;
-        check(personalItems().length === 8 && personalText.includes('主执行模型') && personalText.includes('规划器') && personalText.includes('验证器') && personalText.includes('交付审计'), 'personal model settings expose the four scheduler roles');
+        check(personalItems().length === 9 && personalText.includes('主执行模型') && personalText.includes('规划器') && personalText.includes('验证器') && personalText.includes('交付审计'), 'personal model settings expose scheduler roles and backup');
         check(personalText.includes('自动回退') && !personalText.includes('未启用') && !personalText.includes('a/text') && !personalText.includes('b/vision'), 'personal scheduler roles show fallback hints without leaking system models');
         // Legacy 4-scene payload defaults missing scheduler roles to override (never implicit inherit) on save
         document.querySelector('#personal .card-head button').click(); await nextTick();
-        check(personalSaved && ['scheduler_main', 'planner', 'verifier', 'audit'].every(r => personalSaved.scenes[r].mode === 'override' && personalSaved.scenes[r].models.length === 0), 'missing scheduler roles stay override+empty on save');
+        check(personalSaved && ['scheduler_main', 'planner', 'verifier', 'audit', 'audit_backup'].every(r => personalSaved.scenes[r].mode === 'override' && personalSaved.scenes[r].models.length === 0), 'missing scheduler roles stay override+empty on save');
         // Configure scheduler_main & planner, keep verifier empty, explicitly inherit audit, then save and reload
         const mainItem = personalItems()[4], planItem = personalItems()[5], auditItem = personalItems()[7];
         mainItem.querySelector('.add-model').click(); await nextTick();
@@ -91,6 +100,8 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         change(mainItem.querySelector('select'), 'user:my/sched'); await nextTick();
         planItem.querySelector('.add-model').click(); await nextTick();
         change(planItem.querySelector('select'), 'user:my/plan'); await nextTick();
+        personalItems()[8].querySelector('.add-model').click(); await nextTick();
+        change(personalItems()[8].querySelector('select'), 'user:my/plan'); await nextTick();
         auditItem.querySelector('.mode-switch button').click(); await nextTick();
         check(auditItem.textContent.includes('已复用管理员配置') && !auditItem.textContent.includes('a/text'), 'inheriting audit stays opaque');
         document.querySelector('#personal .card-head button').click(); await nextTick();
@@ -100,6 +111,10 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(personalSaved.scenes.audit.mode === 'inherit' && personalSaved.scenes.audit.models.length === 0, 'personal audit saves explicit inherit');
         personalState.config = { ...personalSaved, adminSceneReady: legacyPersonalConfig.adminSceneReady }; await nextTick();
         check(personalItems()[4].querySelector('select').value === 'user:my/sched' && personalItems()[5].querySelector('select').value === 'user:my/plan', 'reloaded personal scheduler selections persist');
+        check(personalItems()[8].querySelector('select').value === 'user:my/plan', 'personal backup persists independently');
+        personalItems()[8].querySelector('button[aria-label^=移除]').click(); await nextTick();
+        document.querySelector('#personal .card-head button').click(); await nextTick();
+        check(personalSaved.scenes.audit_backup.mode === 'override' && !personalSaved.scenes.audit_backup.models.length, 'backup can be removed');
         check(personalItems()[6].textContent.includes('自动回退') && personalItems()[7].textContent.includes('已复用管理员配置'), 'reloaded personal verifier and audit modes persist');
         const saveButton = document.querySelector('.profile button.primary');
         const experiment = () => document.querySelector('.alignment-choice input');

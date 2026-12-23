@@ -262,6 +262,7 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     planner: false,
     verifier: false,
     audit: false,
+    audit_backup: false,
   });
   const meCfgStr = JSON.stringify(meCfg1.body);
   assert.ok(!meCfgStr.includes("sk-sys-ultra-secret-999"));
