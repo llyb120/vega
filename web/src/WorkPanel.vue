@@ -673,7 +673,9 @@ onBeforeUnmount(() => { details.cancel(); window.removeEventListener("keydown", 
 </style>
 
 <style scoped>
-.tag-heading { display: flex; gap: 8px; align-items: baseline; font-size: 12px; margin: 10px 0 6px; padding: 4px 8px; overflow-wrap: anywhere; color: var(--accent); }
+/* Keep later groups from filling empty cells above their headings. */
+.task-grid:has(> .tag-heading) { grid-auto-flow: row; }
+.task-grid > .tag-heading { grid-column: 1 / -1; display: flex; gap: 8px; align-items: baseline; font-size: 12px; margin: 10px 0 6px; padding: 4px 8px; overflow-wrap: anywhere; color: var(--accent); }
 .tag-heading span { color: var(--muted); }
 .tag-heading::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .tag-filter { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
