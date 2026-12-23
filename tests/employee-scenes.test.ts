@@ -2079,7 +2079,7 @@ test("old admin config clients preserve scheduler roles and explicit empty lists
   try {
     const cfg = await engine.systemConfig();
     const legacy = structuredClone(cfg);
-    const extra = { scheduler_main: ["p/code"], planner: ["p/light", "p/code"], verifier: ["p/code"], audit: ["p/light"] };
+    const extra = { scheduler_main: ["p/code"], planner: ["p/light", "p/code"], verifier: ["p/code"], audit: ["p/light"], audit_backup: ["p/code"] };
     Object.assign(cfg.scenes!, extra);
     await engine.saveConfig(cfg);
     await engine.saveConfig(legacy);
@@ -2405,6 +2405,7 @@ test("an empty thinking-only response gets one recovery with no change to the pr
       if (scene === "delivery-review") {
         assert.equal(model.selection, "p/code");
         efforts.push(model.options.reasoningEffort);
+        if (efforts.length === 2) assert.match(rows[1].text!, /直接按规定格式输出结论/);
         if (efforts.length === 1) {
           emit?.("thinking_delta", "internal");
           throw new ProviderError("empty", 0, "empty", { emptyKind: "silent_thinking", outputTokens: 30000 });
@@ -2424,6 +2425,58 @@ test("an empty thinking-only response gets one recovery with no change to the pr
     assert.equal(attempts?.[1].verdict, "passed");
     assert.equal((await store.get<any>("config", {})).provider.p.models.code.options.reasoningEffort, "high");
     assert.equal(main, 2);
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("a reasoning-only audit switches once, retains the packet and saves both outcomes on an outage", { timeout: 15000 }, async () => {
+  const { store, engine, employee, add, segment } = await fixture();
+  const config = await store.get<any>("config", {});
+  Object.assign(config.scenes, { audit: ["p/failed"], audit_backup: ["p/code"] });
+  Object.assign(config.provider.p.models.code, { reasoning: true, options: { reasoningEffort: "high" } });
+  await store.put("config", config);
+  const body = "配置核对报告\n" + "该项目的测试入口使用 tsx。".repeat(30);
+  try {
+    for (const available of [true, false]) {
+      let main = 0, packet = "";
+      const judges: string[] = [];
+      engine.providers.chat = async (model, _sys, rows, _defs, _signal, emit, _key, _cache, _defer, _scope, scene) => {
+        if (scene === "delivery-review") {
+          judges.push(model.selection);
+          if (model.selection === "p/failed") {
+            assert.equal(rows.length, 1);
+            packet = rows[0].text!;
+            emit?.("thinking_delta", "private thought");
+            emit?.("review_finish", "stop");
+            throw new ProviderError("private message", 0, "empty", { emptyKind: "silent_thinking", outputTokens: 30000 });
+          }
+          assert.equal(rows[0].text, packet);
+          assert.match(rows[1].text!, /直接按规定格式输出结论/);
+          assert.equal(model.options.reasoningEffort, "high");
+          if (available) return approveTestReceipts(rows);
+          emit?.("review_usage", 0);
+          return { role: "assistant", text: "" };
+        }
+        if (++main === 1) return call("read", "read", { path: process.cwd() + "/package.json" });
+        if (main === 2) return { ...call("submit", "task_complete", { evidence: "已读取配置", summary: "已核对" }), model: "p/light", text: body };
+        throw Error("unexpected model retry");
+      };
+      const task = await segment(await add("读取配置并解释测试命令 " + available));
+      assert.deepEqual(judges, ["p/failed", "p/code"]);
+      assert.equal(task.status, available ? "done" : "waiting");
+      const attempt = (await store.messages(task.workSession!)).find(r => r.name === "task_complete")!.diagnostics!.deliveryReview!;
+      assert.equal(attempt[0].outputTokens, 30000);
+      assert.equal(attempt[0].finishReason, "stop");
+      assert.equal(attempt[1].backup, true);
+      assert.equal(attempt[1].emptyRecovery, true);
+      if (available) assert.equal(attempt[1].verdict, "passed");
+      else {
+        assert.equal(attempt[1].outputTokens, 0);
+        assert.match(task.waiting!, /主模型.*仅返回推理.*备用模型.*未返回正文/);
+        assert.doesNotMatch(JSON.stringify([task.waiting, attempt]), /private/);
+        assert.doesNotMatch(task.waiting!, /p\/failed|p\/code/);
+        assert.equal((await employee.taskDetail(task.id))?.partialReport?.text, body);
+      }
+    }
   } finally { await engine.close(); await store.close(); }
 });
 

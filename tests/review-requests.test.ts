@@ -1,12 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { ReviewRequests, type ReviewAttempt, type ReviewRequest } from "../server/core/review-requests";
+import { ReviewDecisionError, ReviewRequests, type ReviewAttempt, type ReviewRequest } from "../server/core/review-requests";
+import { TOKEN_BUDGET_ERROR_CODE } from "../shared/token-budget";
 
-function fixture(t: TestContext, ask: ReviewRequest) {
+function fixture(t: TestContext, ask: ReviewRequest, backup?: string) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
   const parent = new AbortController();
   const attempts: ReviewAttempt[] = [];
-  const requests = new ReviewRequests(parent.signal, ask, attempts);
+  const requests = new ReviewRequests(parent.signal, ask, attempts, backup);
   t.after(() => requests.close());
   const tick = async (ms: number) => {
     t.mock.timers.tick(ms);
@@ -120,11 +121,63 @@ test("one stream cannot renew another stream's idle timer", async t => {
 });
 
 test("parent cancellation aborts immediately without rotating reviewers", async t => {
-  const { requests, attempts, parent } = fixture(t, async () => new Promise<string>(() => {}));
+  const { requests, attempts, parent } = fixture(t, async () => new Promise<string>(() => {}), "backup");
   const result = requests.request("test", 1);
   parent.abort();
   await assert.rejects(result, { name: "AbortError" });
   assert.deepEqual(attempts.map(a => a.outcome), ["cancelled"]);
+});
+
+test("one explicit backup replaces timeout retries and stays with its citation request", async t => {
+  const { requests, attempts, tick } = fixture(t, async (_input, signal, _retry, progress) => {
+    progress.select(progress.backupModel || "primary");
+    if (progress.backupModel) {
+      if (progress.referenceRepair) return "refs";
+      assert.match(progress.recoveryHint!, /直接按规定格式输出结论/);
+      return "decision";
+    }
+    progress.emit("thinking_delta", "private");
+    return new Promise(() => signal.addEventListener("abort", () => progress.emit("review_finish", "length")));
+  }, "backup");
+  const result = requests.request("report", 1);
+  await tick(30_000);
+  assert.equal(await result, "decision");
+  assert.equal(await requests.repairReferences("ids", 1), "refs");
+  assert.deepEqual(attempts.map(a => [a.model, a.outcome, !!a.referenceRepair]), [
+    ["primary", "idle", false], ["backup", "received", false], ["backup", "received", true],
+  ]);
+  assert.equal(attempts[0].finishReason, undefined);
+});
+
+test("a negative verdict, invalid reference, budget stop or abort never asks a different judge", async t => {
+  const { requests, attempts } = fixture(t, async input => {
+    if (input === "budget") throw Object.assign(Error(input), { code: TOKEN_BUDGET_ERROR_CODE });
+    if (input === "cancel") throw new DOMException("cancel", "AbortError");
+    return "FAIL";
+  }, "backup");
+  assert.equal(await requests.decide("review", 1, text => text === "PASS"), false);
+  await assert.rejects(requests.decide("references", 2, () => { throw new ReviewDecisionError("invalid_refs"); }));
+  await assert.rejects(requests.request("budget", 3), /budget/);
+  await assert.rejects(requests.request("cancel", 4), /cancel/);
+  assert.equal(attempts.length, 4);
+  assert(!attempts.some(a => a.retry || a.backup));
+});
+
+test("failure diagnostics stay with their own section and never store arbitrary finish text", async t => {
+  const { requests, attempts } = fixture(t, async (input, _, retry, progress) => {
+    if (!retry) throw Object.assign(Error("private"), { status: 503 });
+    progress.emit("review_finish", "private token");
+    progress.emit("review_usage", 0);
+    if (input === "second") return "ok";
+    throw Object.assign(Error("private"), { kind: "empty" });
+  }, "backup");
+  const cause = await requests.request("first", 1).catch(error => error);
+  assert.equal(await requests.request("second", 2), "ok");
+  assert.match(requests.failureMessage(cause), /主模型.*请求错误.*备用模型.*未返回正文/);
+  assert.equal(attempts[1].finishReason, "other");
+  assert.equal(attempts[1].outputTokens, 0);
+  assert(!JSON.stringify(attempts).includes("private"));
+  assert.equal(attempts.length, 4);
 });
 
 test("budget and usage are numeric metadata, failures are classified without storing provider messages", async t => {

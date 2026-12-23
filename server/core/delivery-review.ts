@@ -7,7 +7,7 @@ import { buildCoverageSummary, receiptDigest, type Coverage } from "./coverage";
 import {
   browserMatches, citedSources, receiptNamespaces, isSource, linkEvidence, MAX_REVIEW_SECTIONS, focusedExcerpt, pageExcerpt, renderedPage, reportSections, reviewFiles, textReport, type ReviewFile,
 } from "./delivery-evidence";
-import { REVIEW_FAILURES, ReviewDecisionError, ReviewRequests, ReviewTimeout, type ReviewRequest, type ReviewAttempt } from "./review-requests";
+import { ReviewDecisionError, ReviewRequests, type ReviewRequest, type ReviewAttempt } from "./review-requests";
 import { CITATION_RULE, CITATION_TEXT_RULE, ReviewReferences } from "./review-references";
 import { renderModelText, usesModelText } from "./model-protocol";
 import { CLAIM_TEXT_GUIDE, REVIEW_TEXT_FORMAT, PREVIEW_TEXT_FORMAT, parseReviewText, parsePreviewText } from "./review-text";
@@ -647,10 +647,16 @@ export class DeliveryReview {
     return true;
   }
 
+  private readonly reviewerKey?: string;
+
   constructor(
     private store: Store, private session: Session, private signal: AbortSignal,
-    private ask: ReviewRequest, private redact: Redactor, private reviewer?: string,
-  ) {}
+    private ask: ReviewRequest, private redact: Redactor, reviewer?: string,
+    private backupModel?: string,
+  ) {
+    if (this.backupModel === reviewer) this.backupModel = undefined;
+    this.reviewerKey = reviewer && this.backupModel ? digest([reviewer, this.backupModel]) : reviewer;
+  }
 
   files(files: Parameters<typeof reviewFiles>[0]) {
     return reviewFiles(files, this.redact);
@@ -659,7 +665,7 @@ export class DeliveryReview {
   // Only final audit results can survive a pause. Keep hashes and receipt IDs,
   // never a full approval, report body, model response or memory grants.
   async invalidateProgress() {
-    if (this.reviewer) await this.store.remove(REVIEW_LEDGER_KIND, this.session.id).catch(() => {});
+    if (this.reviewerKey) await this.store.remove(REVIEW_LEDGER_KIND, this.session.id).catch(() => {});
   }
 
   private async readProgress(scope: string): Promise<FinalProgress | undefined> {
@@ -720,7 +726,7 @@ export class DeliveryReview {
     const input = this.redact.value({ task:task.text, supplement,
       receipts:citations.label(eligible), omissions:omissions.map(({id,description,reason},i)=>({index:i+1,id,description,reason})) });
     const request = new ReviewRequests(this.signal,
-      (input,signal,retry,progress)=>this.ask(input,signal,retry,progress,true), []);
+      (input,signal,retry,progress)=>this.ask(input,signal,retry,progress,true), [], this.backupModel);
     try {
       const modelText = usesModelText(this.session);
       const reply = await request.request(modelText ? renderModelText(input) : JSON.stringify(input), 1);
@@ -994,9 +1000,9 @@ export class DeliveryReview {
     const content = digest([delivery.body.trim().replace(/[ \t]+$/gm, "") || delivery.summary.trim(), fileKey]);
     const failed = previous && !previous.decision.passed ? previous : undefined;
     const revised = failed && failed.content !== content;
-    const progressKey = this.reviewer && this.session.asyncCoordinator && task.status === "running" &&
+    const progressKey = this.reviewerKey && this.session.asyncCoordinator && task.status === "running" &&
       !task.supplementPending && task.workSession === this.session.id && task.id === this.session.taskId
-      ? digest([this.session.ownerId, this.session.employeeId, this.reviewer, goalKey, coverageCycle(task.id, task), task.lastSupplement])
+      ? digest([this.session.ownerId, this.session.employeeId, this.reviewerKey, goalKey, coverageCycle(task.id, task), task.lastSupplement])
       : undefined;
     const progress = progressKey ? await this.readProgress(progressKey) : undefined;
     const priorGaps = failed?.decision.missing ?? (!previous ? this.priorGaps(progress, recent) : undefined);
@@ -1165,7 +1171,7 @@ export class DeliveryReview {
     const saved = resumable && progress && progress.sections.length < jobs.length ? progress.sections : [];
     const passed: SectionPass[] = [];
     const sources = receiptNamespaces(proofs);
-    const requests = new ReviewRequests(this.signal, this.ask, attempts);
+    const requests = new ReviewRequests(this.signal, this.ask, attempts, this.backupModel);
     const review = async ({ body, file }: { body: string; file?: string }, index: number) => {
       const pageGroup = split && index === 1;
       const report = [body, delivery.summary, ...files.map(f => f.text)].join("\n");
@@ -1360,7 +1366,7 @@ export class DeliveryReview {
       });
       // A previous success only covers the same review question and source
       // material. Refresh the real evidence and validate each ref on every run.
-      const sectionKey = resumable ? digest([modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewer, goalKey, sourceCuts, index, jobs.length,
+      const sectionKey = resumable ? digest([modelText ? DELIVERY_REVIEW_TEXT_RULES : DELIVERY_REVIEW_RULES, this.reviewerKey, goalKey, sourceCuts, index, jobs.length,
         { ...input, priorGaps: undefined, revisionRule: undefined },
         delivery.files.map(f => [f.name, f.sha256]), group.map(p => fingerprints.get(p))]) : undefined;
       const hit = sectionKey && saved.find(s => s.index === index && s.digest === sectionKey &&
@@ -1493,11 +1499,7 @@ export class DeliveryReview {
       this.signal.throwIfAborted();
       if (isTokenBudgetTrippedError(error)) throw error;
       if (resumable) await this.saveProgress(progressKey, progress, passed.slice());
-      const timeout = error instanceof Error && error.name === "TimeoutError";
-      const detail = error instanceof ReviewTimeout ? error.message : "上游请求超时";
-      const failure = attempts.findLast(a => a.outcome === "failed")?.failure;
-      return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [timeout ? "交付复核超时（" + detail + "）" :
-        failure ? REVIEW_FAILURES[failure] : "交付复核不可用或回执格式无效"] };
+      return { passed: false, unavailable: true, receiptScopeCurrent: currentSources, missing: [requests.failureMessage(error)] };
     } finally {
       requests.close();
     }

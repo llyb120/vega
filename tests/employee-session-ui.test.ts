@@ -39,6 +39,8 @@ test("review timing distinguishes a transport reply, an actual check, stale resu
   assert.match(reviewTiming({ ...row, precheckResult: "gaps" }), /发现缺口/);
   assert.match(reviewTiming({ ...row, precheckResult: "superseded" }), /结果已过期/);
   assert.match(reviewTiming({ ...row, precheck: false, outcome: "handoff" }), /备用模型/);
+  assert.match(reviewTiming({ ...row, precheck: false, retry: true, backup: true, finishReason: "stop", outputTokens: 0 }),
+    /备用模型.*上游结束原因 stop.*实际输出 0 tokens/);
   dispose();
 });
 const rows = (count: number) => Array.from({ length: count }, (_, i) => ({ seq: i + 1, role: ["user", "assistant", "tool"][i % 3], text: `message ${i + 1}` }));

@@ -7,14 +7,17 @@ const emit = defineEmits(["saved", "error", "notice", "open-providers"]);
 const executor = ref("model");
 const busy = ref(false),
   reuseAdmin = ref(true),
-  sceneModes = ref({ lightweight: "inherit", coding: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override", audit: "override" }),
-  choices = ref({ lightweight: [], coding: [], computer: [], ui_polish: [], scheduler_main: [], planner: [], verifier: [], audit: [] });
+  sceneModes = ref({ lightweight: "inherit", coding: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override", audit: "override", audit_backup: "override" }),
+  choices = ref({ lightweight: [], coding: [], computer: [], ui_polish: [], scheduler_main: [], planner: [], verifier: [], audit: [], audit_backup: [] });
 const schedulerRoles = {
   scheduler_main: ["主执行模型", "在一个长程会话内完成编码、测试和交付。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型）· 可切换为「使用我的模型」"],
   planner: ["规划器", "为编码任务制定实现方案和验收标准。留空沿用主执行模型。", "管理员未单独配置（沿用主执行模型）· 可切换为「使用我的模型」"],
   verifier: ["验证器", "核对代码实现是否符合方案。与规划器同模型时共用会话。留空沿用主执行模型。", "管理员未单独配置（沿用主执行模型）· 可切换为「使用我的模型」"],
-  audit: ["交付审计", "独立核对成果、工作回执与覆盖范围。只使用首个模型并保留其推理设置，重试时沿用。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型，仍执行审计）· 可切换为「使用我的模型」"],
+  audit: ["交付审计", "独立核对成果、工作回执与覆盖范围。保留所选模型的推理设置。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型，仍执行审计）· 可切换为「使用我的模型」"],
+  audit_backup: ["交付审计备用模型", "可选。主模型超时、请求失败或未返回正文时，切换一次。审计指出缺证时仍需补证。留空不切换。", "管理员未配置备用模型，复核失败时不切换。"],
 };
+const modelLabel = (label) => label.endsWith("模型") ? label : label + "模型";
+const singleModel = (key) => key === "audit" || key === "audit_backup";
 const scenes = computed(() => [
   ["lightweight", "沟通与任务起步"],
   ["coding", "编码"],
@@ -23,7 +26,7 @@ const scenes = computed(() => [
   ...Object.entries(schedulerRoles).map(([key, [label]]) => [key, label]),
 ]);
 const optionalScene = (key) => key === "ui_polish" || !!schedulerRoles[key];
-const emptySceneBadge = (key) => optionalScene(key) ? "自动回退" : "未配置";
+const emptySceneBadge = (key) => key === "audit_backup" ? "未设置" : optionalScene(key) ? "自动回退" : "未配置";
 const variantName = (v) => (v === "niu-m" ? "Epic" : v);
 const adminSceneReady = computed(() => props.config?.adminSceneReady || {});
 function isInheriting(key) {
@@ -92,7 +95,7 @@ watch(
               ? "override"
               : "inherit";
         const list = raw && !Array.isArray(raw) ? (raw.models || []) : Array.isArray(raw) ? raw : [];
-        nextChoices[key] = (key === "audit" ? list.slice(0, 1) : list).map(asRow);
+        nextChoices[key] = (singleModel(key) ? list.slice(0, 1) : list).map(asRow);
       }
       sceneModes.value = nextModes;
       choices.value = nextChoices;
@@ -103,7 +106,7 @@ watch(
       scenes.value.map(([key]) => {
         const raw = props.config?.scenes?.[key];
         const list = Array.isArray(raw) ? raw : [];
-        return [key, (key === "audit" ? list.slice(0, 1) : list).map(asRow)];
+        return [key, (singleModel(key) ? list.slice(0, 1) : list).map(asRow)];
       }),
     );
   },
@@ -151,6 +154,14 @@ function setModel(key, n, model) {
 async function save() {
   busy.value = true;
   try {
+    if (!isInheriting("audit_backup")) {
+      const backup = choices.value.audit_backup[0]?.model;
+      const primary = choices.value.audit[0]?.model || (!isInheriting("lightweight") && choices.value.lightweight.find(row => row.model)?.model);
+      if (backup && !isInheriting("audit") && backup === primary) {
+        emit("error", "交付审计的备用模型与主模型相同，请选择其他模型或留空。");
+        return;
+      }
+    }
     if (props.personal) {
       if (reuseAdmin.value) {
         const saved = await props.api("/me/config", "POST", { reuseAdmin: true });
@@ -249,7 +260,7 @@ async function save() {
             <span v-if="!personal" class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : emptySceneBadge(key) }}</span>
             <span v-else class="hint">{{ isInheriting(key) ? '复用管理员' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个个人模型' : (optionalScene(key) ? emptySceneBadge(key) : '未选模型') }}</span>
           </div>
-          <div v-if="personal" class="mode-switch" role="group" :aria-label="label + '模型来源'">
+          <div v-if="personal" class="mode-switch" role="group" :aria-label="modelLabel(label) + '来源'">
             <button
               type="button"
               class="sm"
@@ -293,7 +304,7 @@ async function save() {
           <label v-if="!personal && key === 'coding'">执行方式 <select v-model="executor"><option value="model">Vega 模型</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI（反重力）</option></select></label>
           <p v-if="!personal && key === 'coding' && executor !== 'model'" class="hint">请在工作区所在机器安装并登录 {{ executor === 'codex' ? 'codex' : 'agy' }}，加入执行账号的 PATH。编码交接会发送给该 CLI；不会自动切换设备或回退到模型。</p>
           <div v-if="personal && !entries.length" class="personal-empty-models">
-            <span class="hint">{{ schedulerRoles[key] ? "你还没有配置个人服务商模型；此角色留空时按默认规则回退，也可添加个人服务商或切回「复用管理员配置」。" : "你还没有配置个人服务商模型。请先添加个人服务商并获取模型，或切回「复用管理员配置」。" }}</span>
+            <span class="hint">{{ key === 'audit_backup' ? "你还没有配置个人服务商模型。留空不切换，也可复用管理员的备用模型。" : schedulerRoles[key] ? "你还没有配置个人服务商模型；此角色留空时按默认规则回退，也可添加个人服务商或切回「复用管理员配置」。" : "你还没有配置个人服务商模型。请先添加个人服务商并获取模型，或切回「复用管理员配置」。" }}</span>
             <button type="button" class="sm" @click="emit('open-providers')"><Icon name="server" :size="13" />前往「我的服务商」</button>
           </div>
           <template v-else-if="key !== 'coding' || executor === 'model'">
@@ -301,8 +312,8 @@ async function save() {
               <li v-for="(selection, n) in choices[key]" :key="n" class="scene-row">
                 <span class="scene-rank">{{ n + 1 }}</span>
                 <div class="model-picker">
-                  <input v-model="selection.query" type="search" :aria-label="'搜索' + label + '模型' + (n + 1)" placeholder="搜索模型名称或 ID" />
-                  <select :value="selection.model" :aria-label="label + '模型' + (n + 1)" @change="setModel(key, n, $event.target.value)">
+                  <input v-model="selection.query" type="search" :aria-label="'搜索' + modelLabel(label) + (n + 1)" placeholder="搜索模型名称或 ID" />
+                  <select :value="selection.model" :aria-label="modelLabel(label) + (n + 1)" @change="setModel(key, n, $event.target.value)">
                     <option value="">选择模型</option>
                     <option v-if="selection.model && !matchingEntries(key, selection.query).some((m) => m.id === selection.model)" :value="selection.model">{{ selectedLabel(key, selection.model) }}</option>
                     <option v-if="selection.query && !matchingEntries(key, selection.query).length" disabled>没有匹配的模型</option>
@@ -310,13 +321,13 @@ async function save() {
                   </select>
                 </div>
                 <span class="row-actions">
-                  <button v-if="key !== 'audit'" type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + label + '模型'" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
-                  <button v-if="key !== 'audit'" type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + label + '模型'" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>
-                  <button type="button" class="icon sm" :aria-label="'移除' + label + '模型'" @click="choices[key].splice(n, 1)"><Icon name="close" :size="14" /></button>
+                  <button v-if="!singleModel(key)" type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + modelLabel(label)" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
+                  <button v-if="!singleModel(key)" type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + modelLabel(label)" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>
+                  <button type="button" class="icon sm" :aria-label="'移除' + modelLabel(label)" @click="choices[key].splice(n, 1)"><Icon name="close" :size="14" /></button>
                 </span>
               </li>
             </ol>
-            <button v-if="key !== 'audit' || !choices[key].length" type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
+            <button v-if="!singleModel(key) || !choices[key].length" type="button" class="sm ghost add-model" @click="choices[key].push({ model: '' })"><Icon name="plus" :size="14" />{{ choices[key].length ? "备用模型" : "选择模型" }}</button>
           </template>
         </template>
       </article>

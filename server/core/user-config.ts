@@ -368,6 +368,7 @@ export function computeAdminSceneReady(systemConfig: Config): AdminSceneReady {
     planner: sceneAvailable(systemConfig, "planner"),
     verifier: sceneAvailable(systemConfig, "verifier"),
     audit: sceneAvailable(systemConfig, "audit"),
+    audit_backup: sceneAvailable(systemConfig, "audit_backup"),
   };
 }
 
@@ -613,6 +614,7 @@ export async function resolveEffectiveConfig(
     planner: "inherit",
     verifier: "inherit",
     audit: "inherit",
+    audit_backup: "inherit",
   };
   if (!userId || !userConfig || userConfig.reuseAdmin) {
     return {

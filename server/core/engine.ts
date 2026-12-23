@@ -2926,32 +2926,35 @@ export class Engine {
           () => this.browserCooldownMs(session!));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        // Bind the whole review (including retries, previews and citation repair)
-        // to the same configured model variant. Never change reasoning effort.
+        // Old audit arrays may have unused entries. Only an explicit backup opts into failover.
         const auditModel = sceneModels(config, "audit")[0] || sceneModels(config, "lightweight")[0];
+        const auditBackup = sceneModels(config, "audit_backup")[0];
         const ask: ReviewRequest = async (input, signal, retry, progress, previewOnly) => {
-          if (!auditModel) throw Error("未配置可用的交付审计模型");
+          const selection = progress.backupModel || auditModel;
+          if (!selection) throw Error("未配置可用的交付审计模型");
           const repair = progress.referenceRepair;
           signal.throwIfAborted();
-          progress.select(auditModel);
-          const judge = await this.catalog.resolve(await this.config(session!), auditModel);
+          progress.select(selection);
+          const judge = await this.catalog.resolve(await this.config(session!), selection);
           signal.throwIfAborted();
+          const messages: Message[] = [{ role: "user", text: input }];
+          if (progress.recoveryHint) messages.push({ role: "user", text: progress.recoveryHint });
           const reply = await tracedFlowCall(this.store, key, "audit", signal,
             retry, () => emit("flow_changed"), () => this.providers.chat(
               judge,
               sessionUsesModelText(session)
                 ? (repair ? REFERENCE_REPAIR_TEXT_RULES : previewOnly ? CODING_PREVIEW_TEXT_RULES : DELIVERY_REVIEW_TEXT_RULES)
                 : (repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES),
-              [{ role: "user", text: input }], [], signal, progress.emit, "",
+              messages, [], signal, progress.emit, "",
               (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : "audit:") + session!.promptCacheKey,
               false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
             ));
-          if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
+          if (reply.usage?.output) progress.emit("review_usage", reply.usage.output);
           if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
             { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
           return reply.text;
         };
-        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, auditModel);
+        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, auditModel, auditBackup);
       }
       // First definitions and system are committed together before provider I/O.
       tools.coalesceSessionSave = true;

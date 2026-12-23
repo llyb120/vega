@@ -61,7 +61,7 @@ test("status-only summaries expose the real outcome, even for older structured d
   assert.ok(taskExportMarkdown({ ...task, result: task.result + "仍需重试" }).includes(caveat + "仍需重试"));
 });
 
-test("chat and detail project the same accepted comparison on both review paths", async () => {
+test("chat and detail project the same accepted comparison for current and legacy report formats", async () => {
   for (const mode of ["full", "legacy", "partial"] as const) {
     const { detail, message, conclusion, summary, body, evidence, turns } = await runComparison(mode);
     const partial = mode === "partial";

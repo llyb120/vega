@@ -59,7 +59,7 @@ test("a resumed parallel review reuses only the completed and unchanged receipt-
   const proposal = { ...delivery, body: "a".repeat(16000) + "b".repeat(2000) };
   const calls: number[] = [];
   let fail = true;
-  const run = async (body = proposal.body) => {
+  const run = async (body = proposal.body, backup?: string) => {
     const ask: ReviewRequest = async raw => {
       const input = JSON.parse(raw);
       calls.push(input.section.index);
@@ -70,7 +70,7 @@ test("a resumed parallel review reuses only the completed and unchanged receipt-
       return accept(input);
     };
     const attempts: ReviewAttempt[] = [];
-    const result = await new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "audit-model")
+    const result = await new DeliveryReview(store, root, parent.signal, ask, new Redactor(), "audit-model", backup)
       .check(task, rows, { ...proposal, body }, attempts);
     return { result, attempts };
   };
@@ -89,7 +89,10 @@ test("a resumed parallel review reuses only the completed and unchanged receipt-
   await run();
   task.answer = "补充新要求";
   await run();
-  assert.deepEqual(calls, [1, 2, 1, 2, 1, 2, 1, 2]);
+  assert.deepEqual(calls.splice(0), [1, 2, 1, 2, 1, 2, 1, 2]);
+  fail = false;
+  await run(proposal.body, "new-backup");
+  assert.deepEqual(calls, [1, 2], "changing the backup invalidates old section approvals");
 });
 
 function recordTools(store: Store, root: Session) {
