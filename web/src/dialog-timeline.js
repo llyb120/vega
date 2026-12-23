@@ -33,7 +33,7 @@ export function dialogMessage(row) {
   } : undefined);
   return {
     archiveRow: row, role: row.role, text: row.text, at: row.at, error: row.error,
-    stepOutput, preview: row.preview,
+    stepOutput, preview: row.preview, sticker: row.sticker,
     files: media(row.files), images: media(row.images, true),
   };
 }

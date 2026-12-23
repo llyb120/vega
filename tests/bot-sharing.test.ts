@@ -14,10 +14,11 @@ import { initialize, createShutdownLifecycle } from "../server/core/application"
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { sleep } from "../server/core/util";
+import { ensureBond } from "../server/core/soul";
 import { BOT_ARCHIVE, migrateBotGroups, getShare, dialogRow } from "../server/core/bot-sharing";
 import { BOT_RESTORED, botMigration, rollbackBotGroups } from "../server/core/bot-group-migration";
 import { eventAllowed } from "../server/core/http-auth";
-import { archivePage, dialogTimeline } from "../web/src/dialog-timeline.js";
+import { archivePage, dialogTimeline, dialogMessage } from "../web/src/dialog-timeline.js";
 import { tagGroups } from "../web/src/task-tags.js";
 
 test("tag sections partition mixed chains and retain the original untagged layout", () => {
@@ -34,10 +35,12 @@ test("tag sections partition mixed chains and retain the original untagged layou
 test("read-only dialog previews retain presentation fields without paths or action payloads", () => {
   const preview = { id: "page", title: "页面", entry: "private", url: "/preview/page/", fileCount: 1, totalBytes: 512, createdAt: 0 };
   const [card] = dialogRow({ role: "assistant", text: "已完成", delivery: true, preview,
+    sticker: { role: "chef", kind: "thanks" },
     stepOutput: { step: 2, label: "核对", text: "**内容**", preview },
     quickActions: [{ command: "private", label: "执行" }] });
   assert.deepEqual(card.preview, { title: "页面", url: "/preview/page/", fileCount: 1, totalBytes: 512 });
   assert.deepEqual(card.stepPreview, card.preview);
+  assert.deepEqual(dialogMessage(card).sticker, { role: "chef", kind: "thanks" });
   assert.equal(card.stepNumber, 2);
   assert.ok(!JSON.stringify(card).includes("private"));
 });
@@ -316,7 +319,11 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   };
   await employee.update(s => { employee.task(s, task.id).status = "running"; });
   employee.busy.set(task.id, { computer: false, session: "" });
+  const ownerBefore = await ensureBond(store, bot.id, user.id, true);
+  const aliceBefore = await ensureBond(store, bot.id, alice.id, false);
   await employee.run(employee.task(await employee.state(), task.id));
+  assert.equal((await ensureBond(store, bot.id, user.id, true)).tasksDone, ownerBefore.tasksDone);
+  assert.equal((await ensureBond(store, bot.id, alice.id, false)).tasksDone, aliceBefore.tasksDone + 1);
   assert.equal(await count(al.session.id, "开始处理"), 0);
   assert.equal(await count(al.session.id, "进度只给创建人"), 1);
   assert.equal(await count(myChat, "进度只给创建人"), 0);

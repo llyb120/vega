@@ -1,6 +1,9 @@
-import { randomBytes, randomInt } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { beijingDateTime, beijingParts } from "../../shared/time";
 import type { MoodWeatherId } from "../../shared/mood-weather";
+import { parseBotAvatar, parsePixelAvatar, resolvePixelAvatar, PIXEL_AVATAR_ROLES } from "../../shared/employee-avatars";
+import type { ChatSticker, StickerKind } from "../../shared/employee-stickers";
+import { socialCue, stickerChance, stickerPreference } from "./chat-reactions";
 import type { Store } from "./store";
 
 /**
@@ -118,6 +121,7 @@ export type EmployeeSoul = {
     valence: number;
     arousal: number;
     hint?: MoodHint;
+    hintAt?: number;
     updatedAt: number;
   };
   activity: {
@@ -144,12 +148,17 @@ export type EmployeeBond = {
   dailyGain: number;
   dailyPraiseDate: string;
   dailyPraiseCount: number;
+  recentTurns?: number[];
+  lastSignal?: { digest: string; repeats: number };
+  stickersMuted?: boolean;
+  lastSticker?: { at: number; turn: number; kind: StickerKind };
   tasksDone: number;
   tasksFailed: number;
   userMoodDelta: {
     valence: number;
     arousal: number;
     hint?: MoodHint;
+    hintAt?: number;
     updatedAt: number;
   };
   firstMetAt: number;
@@ -806,7 +815,7 @@ export function resolveEffectiveMood(
     const uHalf = moodHalfLife(soul, bond.userMoodDelta.valence, 1.5);
     uValence = decayValue(bond.userMoodDelta.valence, 0, uElapsed, uHalf);
     uArousal = decayValue(bond.userMoodDelta.arousal, 0, uElapsed, uHalf);
-    if (uElapsed < 2 * 3_600_000) userHint = bond.userMoodDelta.hint;
+    if (now - (bond.userMoodDelta.hintAt ?? bond.userMoodDelta.updatedAt) < 2 * 3_600_000) userHint = bond.userMoodDelta.hint;
   }
 
   let valence = bond ? 0.45 * gValence + 0.55 * uValence : gValence;
@@ -821,7 +830,7 @@ export function resolveEffectiveMood(
   valence = clamp(valence, -100, 100);
   arousal = clamp(arousal, -100, 100);
 
-  const globalHint = globalElapsed < 2.5 * 3_600_000 ? soul.mood.hint : undefined;
+  const globalHint = now - (soul.mood.hintAt ?? soul.mood.updatedAt) < 2.5 * 3_600_000 ? soul.mood.hint : undefined;
   const hint = userHint || globalHint;
 
   const id = mapCoordinatesToMood(valence, arousal, hint, bond);
@@ -929,6 +938,8 @@ export function isTechnicalCorrection(text: string, hasRecentTaskDelivery: boole
   }
   return false;
 }
+// Technical nouns, unused code and requests for speed aren't insults aimed at a person.
+const TECHNICAL_TERMS = /垃圾(?:回收|箱|桶|文件|邮件|分类|清理)|回收垃圾|废物利用|没用(?:到|过|上|完|的|这个|那个)|有病(?:毒|例)|garbage\s+collect(?:or|ion)|trash(?:can| bin)|stupidly/gi;
 const RE_APOLOGY = /抱歉|不好意思|对不起|刚才语气重|冤枉你|别介意|sorry|my bad|apologize/i;
 
 export function analyzeMessageSignals(text: string): MessageSignals {
@@ -937,15 +948,18 @@ export function analyzeMessageSignals(text: string): MessageSignals {
   const structured =
     clean.length >= 40 &&
     (lines.length >= 3 || /(?:^|\n)\s*(?:[-*•]|\d+[.)、])\s+/.test(clean));
+  const speech = clean.replace(/```[\s\S]*?```|`[^`\n]*`|^>.*$/gm, " ").replace(TECHNICAL_TERMS, " ");
+  const rude = RE_RUDE.test(speech);
+  const correction = isTechnicalCorrection(speech, false);
+  const impatient = RE_IMPATIENT.test(speech.replace(/(?:速度|运行|加载|再|更|稍微|能否|可否)快点/g, ""));
+  const positive = !(rude || correction || impatient) && !/失败|报错|不对|还是错|但[是还]|出错/.test(speech);
   return {
-    praise: RE_PRAISE.test(clean),
-    care: RE_CARE.test(clean),
-    playful: RE_PLAYFUL.test(clean),
-    curious: RE_CURIOUS.test(clean),
-    rude: RE_RUDE.test(clean),
-    impatient: RE_IMPATIENT.test(clean),
-    correction: RE_CORRECTION.test(clean),
-    apology: RE_APOLOGY.test(clean),
+    praise: positive && RE_PRAISE.test(speech.replace(/点赞|赞助|不靠谱|不漂亮|不厉害|不咋样/g, "")),
+    care: positive && RE_CARE.test(speech),
+    playful: positive && RE_PLAYFUL.test(speech),
+    curious: positive && RE_CURIOUS.test(speech),
+    rude, impatient, correction,
+    apology: !rude && RE_APOLOGY.test(speech),
     structured,
   };
 }
@@ -966,6 +980,27 @@ function applyInactivityDecay(soul: EmployeeSoul, bond: EmployeeBond, now: numbe
   const rate = soul.traits.includes("slow_burn") ? 0.6 : 1.5;
   const floor = Math.max(20, STAGE_FLOOR[bond.peakStage] - 5);
   bond.affinity = round2(Math.max(floor, bond.affinity - weeks * rate));
+}
+
+/** Called inside the same transaction as the message append. A retry or a history read
+ * cannot reroll the visual, and a failed append cannot suppress the next reaction. */
+export async function reserveChatSticker(
+  store: Store, employeeId: string, userId: string, avatar: string | undefined, kind: StickerKind,
+  now = Date.now(), roll = Math.random(),
+): Promise<ChatSticker | undefined> {
+  if (avatar && !parsePixelAvatar(avatar) && !parseBotAvatar(avatar)) return;
+  const key = bondStorageId(employeeId, peerKeyForUser(userId));
+  const soul = await store.object<EmployeeSoul>(SOUL_KIND, employeeId);
+  const bond = await store.object<EmployeeBond>(BOND_KIND, key);
+  if (!soul || !bond || !PERSONALITIES[soul.personality]) return;
+  const mood = resolveEffectiveMood(soul, bond, now);
+  if (roll >= stickerChance(kind, soul, bond, mood, now)) return;
+  const pixel = resolvePixelAvatar(avatar, employeeId);
+  const role = PIXEL_AVATAR_ROLES.find(r => r.id === pixel.role);
+  if (!role) return;
+  bond.lastSticker = { at: now, turn: bond.totalTurns, kind };
+  await store.save(BOND_KIND, key, bond);
+  return { role: role.id, kind };
 }
 
 export async function ensureSoul(store: Store, employeeId: string, now = Date.now()): Promise<EmployeeSoul> {
@@ -1111,7 +1146,8 @@ async function observeUserMessageInternal(
     if (skipIfDeleted && isSoulDeleted(store, input.employeeId)) return undefined as any;
     const soul = await ensureSoul(store, input.employeeId, now);
     const spec = PERSONALITIES[soul.personality];
-    const signals = analyzeMessageSignals(input.text);
+    const preference = input.channel === "private" ? stickerPreference(input.text) : undefined;
+    const signals = analyzeMessageSignals(preference === undefined ? input.text : "");
     const today = beijingDateTime(now).slice(0, 10);
     const volScale = 0.7 + 0.65 * soul.baseline.volatility;
 
@@ -1120,18 +1156,28 @@ async function observeUserMessageInternal(
     const gHalf = moodHalfLife(soul, soul.mood.valence, 3.0);
     let gVal = decayValue(soul.mood.valence, spec.moodBase.valence, gElapsed, gHalf);
     let gAro = decayValue(soul.mood.arousal, spec.moodBase.arousal, gElapsed, gHalf);
-    let gHint: MoodHint | undefined = gElapsed < 2 * 3_600_000 ? soul.mood.hint : undefined;
+    const globalHintAt = soul.mood.hintAt ?? soul.mood.updatedAt;
+    let gHint: MoodHint | undefined = now - globalHintAt < 2 * 3_600_000 ? soul.mood.hint : undefined;
 
     // 2. 活跃密度与机械重复监测
     const oneHourAgo = now - 3_600_000;
-    soul.activity.recentTurns = [...(soul.activity.recentTurns || []).filter((t) => t >= oneHourAgo), now].slice(-60);
     const normalizedText = String(input.text || "").trim().replace(/\s+/g, " ").toLowerCase();
-    const isShortRepeat =
-      normalizedText.length > 0 &&
-      normalizedText.length <= 24 &&
-      normalizedText === soul.activity.lastSignalText;
-    soul.activity.repeatCount = isShortRepeat ? (soul.activity.repeatCount || 0) + 1 : 0;
-    soul.activity.lastSignalText = normalizedText.slice(0, 48);
+    // Keep no message snippets in the shared personality. A friend's interaction
+    // neither resets another person's repetition guard nor counts as their repeat.
+    delete soul.activity.lastSignalText;
+    delete soul.activity.repeatCount;
+    const isOwner = !!input.ownerId && input.userId === input.ownerId;
+    const bond = input.userId ? await ensureBond(store, input.employeeId, input.userId, isOwner, now) : undefined;
+    const activity = bond || soul.activity;
+    activity.recentTurns = [...(activity.recentTurns || []).filter((t) => t >= oneHourAgo), now].slice(-24);
+    const digest = normalizedText && normalizedText.length <= 80
+      ? createHash("sha256").update(normalizedText.replace(/[，。！!~～\s]+$/u, "")).digest("hex").slice(0, 24)
+      : "";
+    const repeated = !!(digest && bond?.lastSignal?.digest === digest && now - bond.lastInteractAt < 30 * 60_000);
+    if (bond) {
+      bond.lastSignal = digest ? { digest, repeats: repeated ? (bond.lastSignal?.repeats || 0) + 1 : 0 } : undefined;
+      if (preference !== undefined) bond.stickersMuted = !preference;
+    }
 
     // 3. 计算本次情绪偏移
     let dv = 0;
@@ -1154,7 +1200,7 @@ async function observeUserMessageInternal(
       nextHint = "corrected";
     }
 
-    if (signals.praise) {
+    if (signals.praise && !repeated) {
       dv += 16 * volScale * praiseMult;
       da += 10 * volScale * praiseMult;
       if (spec.flusteredByPraise && !signals.rude) {
@@ -1163,42 +1209,39 @@ async function observeUserMessageInternal(
         nextHint = "praised";
       }
     }
-    if (signals.care) {
+    if (signals.care && !repeated) {
       dv += 14 * volScale;
       da -= 4;
       if (!nextHint) nextHint = "cared";
     }
-    if (signals.apology) {
+    if (signals.apology && !repeated) {
       // 道歉能有效拉回负向情绪，轻微记仇者也能顺坡下驴
-      if (gVal < 0) gVal *= 0.45;
+      if (!bond && gVal < 0) gVal *= 0.45;
       dv += 10 * volScale;
       da -= 6;
     }
-    if (signals.playful && !signals.rude) {
+    if (signals.playful && !repeated) {
       dv += 8 * volScale;
       da += 10 * volScale;
       if (!nextHint) nextHint = "playful";
     }
-    if (signals.curious && !signals.rude) {
+    if (signals.curious && !repeated) {
       dv += 5 * volScale;
       da += 12 * volScale;
       if (!nextHint) nextHint = "curious";
     }
 
-    if (soul.activity.recentTurns.length >= 24) {
+    if (activity.recentTurns.length >= 24) {
       da -= 14;
       if (!nextHint) nextHint = "overload";
-    } else if ((soul.activity.repeatCount || 0) >= 2 && !signals.praise && !signals.care) {
+    } else if ((bond?.lastSignal?.repeats || 0) >= 2 && !signals.praise && !signals.care) {
       dv -= 4;
       da -= 12;
       if (!nextHint) nextHint = "repetitive";
     }
 
     // 4. 分用户关系演进（仅针对人类用户）
-    let bond: EmployeeBond | undefined;
-    if (input.userId) {
-      const isOwner = !!input.ownerId && input.userId === input.ownerId;
-      bond = await ensureBond(store, input.employeeId, input.userId, isOwner, now);
+    if (bond) {
       if (isOwner) bond.isOwner = true;
 
       const prevInteractAt = bond.lastInteractAt;
@@ -1213,11 +1256,12 @@ async function observeUserMessageInternal(
       const uHalf = moodHalfLife(soul, bond.userMoodDelta.valence, 1.5);
       let uVal = decayValue(bond.userMoodDelta.valence, 0, uElapsed, uHalf);
       let uAro = decayValue(bond.userMoodDelta.arousal, 0, uElapsed, uHalf);
-      let uHint: MoodHint | undefined = uElapsed < 1.5 * 3_600_000 ? bond.userMoodDelta.hint : undefined;
-      if (signals.apology && uVal < 0) uVal *= 0.35;
+      const userHintAt = bond.userMoodDelta.hintAt ?? bond.userMoodDelta.updatedAt;
+      let uHint: MoodHint | undefined = now - userHintAt < 1.5 * 3_600_000 ? bond.userMoodDelta.hint : undefined;
+      if (signals.apology && !repeated && uVal < 0) uVal *= 0.35;
 
       // 日期与连续活跃统计
-      bond.totalTurns += 1;
+      if (!repeated) bond.totalTurns += 1;
       const isNewDay = bond.lastActiveDate !== today;
       if (isNewDay) {
         const diff = dayDiff(bond.lastActiveDate, today);
@@ -1244,14 +1288,15 @@ async function observeUserMessageInternal(
       const penaltyMult = soul.traits.includes("fast_bond") ? 1.25 : 1.0;
 
       let affinityDelta = 0;
-      const meaningful = normalizedText.length >= 2 && !signals.rude;
+      const meaningful = normalizedText.length >= 2 && !repeated && !signals.rude && !signals.impatient;
 
       // 普通有效对话收益：同日边际递减 + 每日上限 8 分
       if (meaningful && bond.dailyGain < 8) {
         const baseChatGain = bond.dailyGain < 4 ? 1.2 : 0.6;
         const newDayBonus = isNewDay && hadHistory ? 1.5 : 0;
         const streakBonus = isNewDay && bond.streakDays >= 3 ? 0.5 : 0;
-        const rawChat = (baseChatGain + newDayBonus + streakBonus) * growthMult;
+        const precise = signals.structured && (soul.traits.includes("detail_obsessed") || soul.personality === "workaholic_ace");
+        const rawChat = (baseChatGain + newDayBonus + streakBonus) * growthMult + (precise ? 0.5 : 0);
         const allowed = Math.min(rawChat, 8 - bond.dailyGain);
         if (allowed > 0) {
           affinityDelta += allowed;
@@ -1260,15 +1305,12 @@ async function observeUserMessageInternal(
       }
 
       // 正向情感事件（每日夸奖/致谢前 3 次有效，防刷词）
-      if ((signals.praise || signals.care) && !signals.rude && bond.dailyPraiseCount < 3) {
+      if ((signals.praise || signals.care) && !repeated && bond.dailyPraiseCount < 3) {
         bond.dailyPraiseCount += 1;
         const bonus = (signals.praise ? 2.5 : 0) + (signals.care ? 2.2 : 0);
         affinityDelta += bonus * praiseMult * growthMult;
       }
-      if (signals.structured && (soul.traits.includes("detail_obsessed") || soul.personality === "workaholic_ace") && !signals.rude) {
-        affinityDelta += 0.5;
-      }
-      if (signals.apology && bond.affinity < 20) {
+      if (signals.apology && !repeated && bond.affinity < 20) {
         affinityDelta += 2.5;
       }
       if (isReunion && !signals.rude) {
@@ -1303,6 +1345,7 @@ async function observeUserMessageInternal(
         valence: round2(uVal),
         arousal: round2(uAro),
         hint: uHint,
+        hintAt: nextHint || isReunion ? now : userHintAt,
         updatedAt: now,
       };
       bond.lastInteractAt = now;
@@ -1310,11 +1353,11 @@ async function observeUserMessageInternal(
       await store.save(BOND_KIND, bondStorageId(input.employeeId, bond.peerKey), bond);
     }
 
-    // 5. 更新全局情绪（群聊里单人的负面情绪主要沉淀在对该人的偏移上，对全局影响更温和）
-    const globalWeight = input.channel === "group" ? 0.35 : 0.85;
+    // Private praise, teasing or friction belong to this relationship, never to another viewer.
+    const globalWeight = bond ? 0 : 1;
     gVal = clamp(gVal + dv * globalWeight, -100, 100);
     gAro = clamp(gAro + da * globalWeight, -100, 100);
-    if (nextHint && (input.channel === "private" || signals.rude || signals.praise || nextHint === "overload")) {
+    if (nextHint && !bond) {
       gHint = nextHint;
     }
 
@@ -1322,6 +1365,7 @@ async function observeUserMessageInternal(
       valence: round2(gVal),
       arousal: round2(gAro),
       hint: gHint,
+      hintAt: nextHint && !bond ? now : globalHintAt,
       updatedAt: now,
     };
     await store.save(SOUL_KIND, input.employeeId, soul);
@@ -1371,15 +1415,17 @@ export async function observeTaskOutcome(
       hint = "task_stopped";
     }
 
-    soul.mood = {
-      valence: round2(clamp(gVal + dv, -100, 100)),
-      arousal: round2(clamp(gAro + da, -100, 100)),
-      hint,
-      updatedAt: now,
-    };
-    await store.save(SOUL_KIND, input.employeeId, soul);
-
-    if (input.userId) {
+    // A shared bot's task outcome belongs to the requester. Only autonomous work
+    // changes the common mood (a failed task mustn't sour every other conversation).
+    if (!input.userId) {
+      soul.mood = {
+        valence: round2(clamp(gVal + dv, -100, 100)),
+        arousal: round2(clamp(gAro + da, -100, 100)),
+        hint,
+        updatedAt: now,
+      };
+      await store.save(SOUL_KIND, input.employeeId, soul);
+    } else {
       const isOwner = !!input.ownerId && input.userId === input.ownerId;
       const bond = await ensureBond(store, input.employeeId, input.userId, isOwner, now);
       if (input.outcome === "done") {
@@ -1398,8 +1444,8 @@ export async function observeTaskOutcome(
       if (input.outcome === "failed" && uVal > 0) uVal *= 0.5;
       else if (input.outcome === "done" && uVal < 0) uVal *= 0.5;
       bond.userMoodDelta = {
-        valence: round2(clamp(uVal + dv * 0.7, -100, 100)),
-        arousal: round2(clamp(uAro + da * 0.7, -100, 100)),
+        valence: round2(clamp(uVal + dv * 1.5, -100, 100)),
+        arousal: round2(clamp(uAro + da * 1.5, -100, 100)),
         hint,
         updatedAt: now,
       };
@@ -1440,7 +1486,7 @@ function activeTraitCues(
         cues.push("纯文字表达，不使用 emoji 或颜文字。");
         break;
       case "emoji_light":
-        if (band === "warm" || band === "close") cues.push("熟络语境下偶可在句尾极克制地点缀一处贴切表情。");
+        if (channel !== "private" && (band === "warm" || band === "close")) cues.push("熟络语境下偶可在句尾极克制地点缀一处贴切表情。");
         break;
       case "group_shy":
         if (channel === "group") cues.push("在多人场合相对内敛精简，把话留得更克制。");
@@ -1455,6 +1501,28 @@ function activeTraitCues(
   }
   return cues.slice(0, 2);
 }
+
+// Concrete habits for brief exchanges with a familiar person. No fixed catchphrases.
+const SOCIAL_VOICE: Record<PersonalityId, string> = {
+  sunshine: "有一起做成的事，就顺口肯定对方做得好的具体一处。",
+  gentle_caretaker: "留意对方是在松一口气还是想被听见，体贴就好，不替人下判断。",
+  cheerful_joker: "可以把对方刚说的一个小细节变成画面感很强的包袱，说完就收。",
+  loyal_puppy: "被肯定时藏不住开心，直说高兴在哪里，别一味附和。",
+  calm_mentor: "让人定心的常是一句点到关键变化的平常话，别借题讲道理。",
+  perfectionist: "用很轻的一句肯定那个终于对上的小细节，不在庆祝时挑新毛病。",
+  minimalist_cool: "熟络藏在极短的回应里，尤其少用形容词和感叹号。",
+  scholarly_nerd: "可以为刚才一个巧妙的小发现开心，点到为止，不展开科普。",
+  tsundere: "被夸时可以有点不好意思，接住好意，别用嫌弃或否定掩饰。",
+  sarcastic_wit: "只调侃事情本身的荒诞，别把对方的挫折当笑料。",
+  deadpan_funny: "要开玩笑就用格外正经的口吻说很小的事，不解释笑点。",
+  rebellious_cat: "偶尔轻轻绕个弯再接住好意，别刻意模仿猫叫。",
+  curious_spark: "留意刚才最让人意外的地方，分享一下新鲜感，不要连环追问。",
+  poetic_dreamer: "有合适的意象时用一个很短的生活画面，别堆辞藻。",
+  dramatic_soul: "值得庆祝时可以郑重其事地给小胜利一点仪式感，别写旁白。",
+  zen_chill: "慢半拍也没关系，轻轻应一句，给对话留白。",
+  workaholic_ace: "干脆地接住默契，事情收尾了就让人放心下班。",
+  sly_fox: "可以顺着对方原话来个机灵的小转折，别卖关子。",
+};
 
 const STAGE_ATTITUDE_CUE: Record<RelationshipStage, string> = {
   hostile: "对当前发言者保持明显距离，冷淡克制、只谈正事，绝不闲聊接梗，但依然恪守职责完成合法请求。",
@@ -1477,6 +1545,7 @@ export async function buildHiddenToneHint(
     ownerId?: string;
     userId?: string;
     channel: ToneChannel;
+    userText?: string;
     now?: number;
   },
 ): Promise<string> {
@@ -1501,6 +1570,15 @@ export async function buildHiddenToneHint(
     ].join("");
   }
 
+  // Concrete conversational choices live in the ephemeral tone tail, never in the system prefix.
+  const text = input.channel === "private" ? input.userText?.trim() : undefined;
+  if (text && stickerPreference(text) !== undefined) {
+    return "对方在调整聊天习惯，简短确认收到这个偏好就好，不要附表情或追问。";
+  }
+  if (text && (isTechnicalCorrection(text, true) || /报错|失败|着急|紧急|伤心|难过|出事|受伤|生病|焦虑|崩溃|不舒服/.test(text))) {
+    return "对方现在需要认真回应。先接住具体困扰或纠正，简短说清能做什么。收起玩笑、撒娇和表情，别让对方反过来安慰你。";
+  }
+  const cue = text ? socialCue(text) : undefined;
   const parts: string[] = [
     spec.voice[band],
     STAGE_ATTITUDE_CUE[stage],
@@ -1509,6 +1587,16 @@ export async function buildHiddenToneHint(
   const traitCues = activeTraitCues(soul, stage, input.channel, now);
   if (traitCues.length) parts.push(...traitCues);
   if (moodText) parts.push(moodText);
+  if (bond?.stickersMuted) parts.push("对方喜欢纯文字，省略表情、颜文字和动作旁白。");
+  if (cue) {
+    if (band === "warm" || band === "close") parts.push(SOCIAL_VOICE[soul.personality]);
+    parts.push({
+      thanks: "随口接住对方的心意即可，不复述功劳，也别继续揽活。",
+      cheer: "顺着对方的开心说一句，有共同经历时可以点到刚才最不容易的那一下。",
+      laugh: band === "warm" || band === "close" ? "顺势接个短梗，拿自己打趣也可以，别取笑对方。" : "轻松应和就好，别刻意套近乎。",
+      cozy: "轻声收尾，让对方安心去休息，不要追问或重开话题。",
+    }[cue], "用自然的短句，不加表情符号或舞台动作。");
+  }
   if (input.channel === "group") {
     parts.push("以上亲疏分寸只针对本轮正在对话的这位成员，不要把对某人的熟稔套用到群里其他人身上。");
   }

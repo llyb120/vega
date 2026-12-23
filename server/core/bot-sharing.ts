@@ -172,6 +172,13 @@ export async function taskDialogSource(store: Store, profile: Pick<Profile, "own
 export function taskCreator(task: Pick<Task, "creatorId" | "group">, ownerId: string) {
   return task.creatorId || (task.group?.requester.kind === "user" ? task.group.requester.id : ownerId);
 }
+
+/** A task runs as the owner, but the relationship belongs to the person who asked. */
+export function taskConversationUser(task: Pick<Task, "creatorId" | "group">, ownerId: string) {
+  if (task.group) return task.group.requester.kind === "user" ? task.group.requester.id : undefined;
+  return taskCreator(task, ownerId) || undefined;
+}
+
 export function taskTag(task: Pick<Task, "tag" | "group">, share?: BotShare) {
   // An explicit empty tag is an intentional removal of the default group tag.
   if (task.tag !== undefined) return task.tag;
@@ -431,6 +438,7 @@ export function dialogRow(row: Readonly<Message>, origin = "") {
   return [{
     role: row.role, at: row.at, seq: row.seq, origin, text,
     delivery: row.delivery, error: row.error, preview: dialogPreview(row.preview),
+    sticker: row.sticker && { role: row.sticker.role, kind: row.sticker.kind },
     legacyStep: row.stepOutput === true || undefined, stepNumber: output?.step, stepPreview: dialogPreview(output?.preview),
     archiveTaskId: row.tasks?.[0]?.id || row.topicTaskId || (row.taskRefs?.length === 1 ? row.taskRefs[0].id : undefined),
     files: [...(row.files || []), ...(output?.files || [])].map(({name, url, blobId, mime, size}) => ({name, url, blobId, mime, size})),

@@ -4,7 +4,7 @@ import {
   beijingTimestamp,
   beijingDateTime,
 } from "../../shared/time";
-import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, currentTag } from "./bot-sharing";
+import { routeSharedNotice, getShare, taskDialogSource, BOT_ARCHIVE, taskCreator, taskConversationUser, currentTag } from "./bot-sharing";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message, Call, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
@@ -7741,9 +7741,7 @@ export class Employee {
             stoppedIds.push(t.id);
             if (resStop.wasActive || preWasActive) {
               const prof = await this.profile();
-              const requesterId = t.group
-                ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
-                : prof.ownerId || undefined;
+              const requesterId = taskConversationUser(t, prof.ownerId);
               await observeTaskOutcome(this.store, {
                 employeeId: this.employeeId,
                 ownerId: prof.ownerId,
@@ -8375,9 +8373,7 @@ export class Employee {
                   stoppedIds.push(activeChild.id);
                   this.syncTemplateFromChild(s, activeChild, now);
                   if (childStopped.wasActive) {
-                    const requesterId = activeChild.group
-                      ? (activeChild.group.requester.kind === "user" ? activeChild.group.requester.id : undefined)
-                      : s.ownerId || undefined;
+                    const requesterId = taskConversationUser(activeChild, s.ownerId);
                     await observeTaskOutcome(this.store, {
                       employeeId: this.employeeId,
                       ownerId: s.ownerId,
@@ -8386,9 +8382,7 @@ export class Employee {
                     }).catch(() => {});
                   }
                 } else if (templateStopped.wasActive) {
-                  const requesterId = t.group
-                    ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
-                    : s.ownerId || undefined;
+                  const requesterId = taskConversationUser(t, s.ownerId);
                   await observeTaskOutcome(this.store, {
                     employeeId: this.employeeId,
                     ownerId: s.ownerId,
@@ -8423,9 +8417,7 @@ export class Employee {
               stoppedIds.push(t.id);
               if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
               if (resStop.wasActive) {
-                const requesterId = t.group
-                  ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
-                  : s.ownerId || undefined;
+                const requesterId = taskConversationUser(t, s.ownerId);
                 await observeTaskOutcome(this.store, {
                   employeeId: this.employeeId,
                   ownerId: s.ownerId,
@@ -11304,9 +11296,7 @@ export class Employee {
                         this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
                       }
                     }
-                    const requesterId = t.group
-                      ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
-                      : s.ownerId || undefined;
+                    const requesterId = taskConversationUser(t, s.ownerId);
                     await observeTaskOutcome(this.store, {
                       employeeId: this.employeeId,
                       ownerId: s.ownerId,
@@ -11466,9 +11456,7 @@ export class Employee {
                         corroborationKey: t.scheduleTemplateId || t.id,
                       });
                     }
-                    const requesterId = t.group
-                      ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
-                      : s.ownerId || undefined;
+                    const requesterId = taskConversationUser(t, s.ownerId);
                     await observeTaskOutcome(this.store, {
                       employeeId: this.employeeId,
                       ownerId: s.ownerId,

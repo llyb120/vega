@@ -1,4 +1,5 @@
 <script setup vapor>
+import { chatStickerImage } from "../../shared/employee-stickers";
 import MessageText from "./MessageText.vue";
 import UserMessage from "./UserMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -86,6 +87,13 @@ function lookupAvatar(id, fallback = "") {
 // In a group every message carries its author (a user or an employee, avatar filled in by avatars Map or the author snapshot);
 // only the viewer's own messages sit on the right. A private chat has no authors: user messages are mine, the rest the employee's.
 const archiveRow = computed(() => props.message.archiveRow);
+const brokenSticker = ref("");
+const sticker = computed(() => {
+  const m = props.message;
+  if (props.groupId || m.role !== "assistant" || m.error || !m.sticker) return;
+  const image = chatStickerImage(m.sticker);
+  return image && image.src !== brokenSticker.value ? image : undefined;
+});
 const mine = computed(() => props.message.role === "user" && (!props.message.author || props.message.author.id === props.viewerId));
 const source = computed(() => props.quotable && quoteOf(props.message));
 const replyLabel = computed(() => props.message.author ? "回复" : "引用");
@@ -697,6 +705,8 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+      <img v-if="sticker" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
+        loading="lazy" decoding="async" @error="brokenSticker = sticker?.src || ''" />
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :readonly="!!archiveRow" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
       <div v-if="message.sendStatus" class="chat-send-status" :role="message.sendStatus === 'failed' ? 'alert' : 'status'">
@@ -734,6 +744,15 @@ onBeforeUnmount(() => {
   </article>
 </template>
 <style scoped>
+.chat-sticker {
+  display: block;
+  width: min(112px, 30vw);
+  height: auto;
+  aspect-ratio: 1;
+  margin: 5px 0 2px;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 3px rgb(28 34 51 / 12%));
+}
 .chat-report-toggle { margin-top: 6px; }
 .chat-reply-fold { min-width: 0; max-width: 100%; }
 .chat-reply-fold.collapsed { position: relative; max-height: 220px; overflow: hidden; }
