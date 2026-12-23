@@ -17,7 +17,7 @@ export function interimLine(value: unknown, limit: number): value is string {
 // Optional only: malformed preview data must not disturb a valid audit verdict.
 export function checkedExcerpt(raw: any, allowed: Set<string>, missing: string[]): CheckedExcerpt | undefined {
   if (!missing.length || !Array.isArray(raw?.facts) || !Array.isArray(raw?.limits) ||
-      raw.limits.length !== missing.length || missing.length > 4) return;
+      raw.limits.length !== missing.length) return;
   const limits = raw.limits.map((x: any, i: number) => x?.index === i + 1 && interimLine(x.text, 120) ? x.text.trim() : null);
   if (limits.some((s: string | null) => !s)) return;
   const facts = raw.facts.slice(0, 3).filter((f: any) => interimLine(f?.text, 140) && Array.isArray(f.refs) &&
@@ -35,13 +35,13 @@ export function combinedExcerpt(results: { passed: boolean; interim?: CheckedExc
   const facts = first.facts.filter(f => rejected.every(r => r.interim!.facts.some(other =>
     other.text === f.text && other.refs.length === f.refs.length && f.refs.every(ref => other.refs.includes(ref)))));
   const limits = [...new Set(rejected.flatMap(r => r.interim!.limits))];
-  return facts.length && limits.length && limits.length <= 4 ? { facts, limits } : undefined;
+  return facts.length && limits.length ? { facts, limits } : undefined;
 }
 const digest = (s: unknown) => createHash("sha256").update(JSON.stringify(s)).digest("hex");
-export function canOfferInterim(t: Task) {
-  return !!t.workSession && !t.supplementPending && !t.pendingActionApproval && !t.pendingGitDivergence &&
+export function canOfferInterim(t: Task, previewOnly = false) {
+  return !!t.workSession && t.deliveryVersions?.at(-1)?.status !== "reviewing" && !t.supplementPending && !t.pendingActionApproval && !t.pendingGitDivergence &&
     !t.partialDelivery && !t.schedule?.repeat &&
-    (!t.blockedActions || !Object.keys(t.blockedActions).length) &&
+    (previewOnly || !t.blockedActions || !Object.keys(t.blockedActions).length) &&
     (t.status === "running" || ((t.status === "waiting" || t.status === "review_paused") && !!t.reviewHold?.repair));
 }
 // Never trust an old snapshot or a live admin switch to authorize a new delivery action.
@@ -112,7 +112,8 @@ function heldAfterUnavailable(t: Task) {
 }
 export function currentInterim(t: Task, displayHeld = false) {
   const d = t.interimDelivery;
-  const eligible = canOfferInterim(t) || displayHeld && heldAfterUnavailable(t) && canOfferInterim({ ...t, status:"running" });
+  const eligible = canOfferInterim(t, d?.previewOnly) ||
+    displayHeld && heldAfterUnavailable(t) && canOfferInterim({ ...t, status:"running" }, d?.previewOnly);
   return d && eligible && d.session === t.workSession && d.cycle === (t.cycleBoundarySeq || 0) &&
     d.plan === (t.planRevision || 0) && d.revision === (t.revision || 0) ? d : undefined;
 }

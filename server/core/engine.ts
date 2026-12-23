@@ -6,7 +6,6 @@ import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
 import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
 import { phaseResult } from "./delivery-evidence";
-import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import { REFERENCE_REPAIR_RULES } from "./review-references";
 import type { ReviewRequest } from "./review-requests";
 import { TaskAdvisors, MissingAdviserConfiguration, type AdvisorRole } from "./task-advisors";
@@ -432,7 +431,6 @@ type PersistedPhaseWatchdogState = {
   updatedAt: number;
 };
 type RunPhaseOptions = {
-  earlyReview?: EarlyReview;
   coverage?: PhaseCoverage;
   parentRedact?: Redactor;
   notice?: string;
@@ -2915,29 +2913,27 @@ export class Engine {
         // Bind the whole review (including retries, previews and citation repair)
         // to the same configured model variant. Never change reasoning effort.
         const auditModel = sceneModels(config, "audit")[0] || sceneModels(config, "lightweight")[0];
-        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly) => {
+        const ask: ReviewRequest = async (input, signal, retry, progress, previewOnly) => {
           if (!auditModel) throw Error("未配置可用的交付审计模型");
           const repair = progress.referenceRepair;
           signal.throwIfAborted();
           progress.select(auditModel);
           const judge = await this.catalog.resolve(await this.config(session!), auditModel);
           signal.throwIfAborted();
-          const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
+          const reply = await tracedFlowCall(this.store, key, "audit", signal,
             retry, () => emit("flow_changed"), () => this.providers.chat(
               judge,
-              repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES,
+              repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : DELIVERY_REVIEW_RULES,
               [{ role: "user", text: input }], [], signal, progress.emit, "",
-              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey,
-              false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
+              (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : "audit:") + session!.promptCacheKey,
+              false, usageScope(session!), previewOnly ? "delivery-preview" : "delivery-review",
             ));
           if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
           if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
             { emptyKind: reply.thinking?.trim() || reply.usage?.output ? "silent_thinking" : "zero_output" });
           return reply.text;
         };
-        const early = new EarlyReview(this.store, session, control.signal, ask, redact, [auditModel || ""]);
-        await early.restore();
-        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, early);
+        tools.deliveryReview = new DeliveryReview(this.store, session, control.signal, ask, redact, auditModel);
       }
       // First definitions and system are committed together before provider I/O.
       tools.coalesceSessionSave = true;
@@ -3232,7 +3228,7 @@ export class Engine {
         if (!session.phaseRole) await this.queuePendingSupplement(session, state.steer);
         for (const m of state.steer.splice(0)) {
           if (!(await this.admitWorkSteer(session, m))) continue;
-          tools.deliveryReview?.early?.invalidate();
+          await tools.deliveryReview?.invalidateProgress();
           hop = Math.max(hop, m.hop || 0);
           answered = false;
           inspectedHistory = otherTool = false;
@@ -3249,8 +3245,6 @@ export class Engine {
           const localChanges: Outcome[] = [];
           const halted = await coordinator.flush(this.store, (m, outcome) => {
             emit("message_end", m);
-            if (m.phaseWork?.stage && m.phaseObservation && !outcome.error && typeof outcome.value?.result === "string")
-              tools!.deliveryReview?.early?.phase(m.phaseWork.stage, outcome.value.result);
             if (!m.phaseWork?.readOnly && m.agentPhase?.name !== "browser_agent" && outcome.value?.executionTarget === "client")
               localChanges.push(outcome);
           });
@@ -3705,7 +3699,7 @@ export class Engine {
             alignmentState = next;
           }
         }
-        const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, tools.deliveryReview?.early?.notice()].filter(Boolean).join("\n");
+        const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
         let nativeFallback = false;
         const prepareView = async () => {
@@ -4256,15 +4250,24 @@ export class Engine {
         if (codingGate && assigned) {
           const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson") &&
             !(session?.asyncCoordinator && c.name === "delegate" && c.arguments?.scene === "coding"));
-          const gate = eligible.length && await codingGate.before(assigned, eligible, control.signal,
-            !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)));
+          let gate: Outcome | undefined;
+          let finishReport: ((result?: Outcome) => Promise<void>) | undefined;
+          try {
+            if (eligible.length) gate = await codingGate.before(assigned, eligible, control.signal,
+              !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)), async (task, call) => {
+                if (worker && tools?.deliveryReview && calls.length === 1 && call.name === "task_complete")
+                  finishReport = await worker.beginCodingReport(task, call.arguments, tools.deliveryReview);
+              });
+          } finally {
+            await finishReport?.(gate);
+          }
           if (gate && gate.value.code === "coding_review_ready") codingReview = gate;
           else if (gate) {
             for (const [i, call] of calls.entries()) {
               const row = i ? { ...gate, codingAdvice: undefined, value: { executed: false, code: gate.value.code, reason: "整批未执行，见第一条回执。" } } : gate;
               await this.outcome(key, call, row, emit, redact, true, undefined, session);
             }
-            if (tools.deliveryReview && worker && calls.some(c=>c.name==="task_complete") &&
+            if (!finishReport && tools.deliveryReview && worker && calls.some(c=>c.name==="task_complete") &&
                 ["coding_verifier_gaps","coding_adviser_unavailable","coding_adviser_configuration"].includes(gate.value.code)) {
               await worker.offerCodingPreview(assigned, calls.length===1 ? gate.codingPreview : undefined, tools.deliveryReview,
                 () => !control.signal.aborted && !state.steer.length && !coordinator?.busy &&
@@ -4476,7 +4479,6 @@ export class Engine {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，保留已发生操作的原始回执；不会重放");
         }
-        (tools.deliveryReview?.early || phaseOpts?.earlyReview)?.observe(session, calls, outcomes);
         const waitForPhase = !stop && coordinator?.launch(
           calls.some((call, i) => call.name === "task_progress" && outcomes[i].error),
         );
@@ -4862,7 +4864,6 @@ export class Engine {
       emit("error", safe);
       throw error;
     } finally {
-      await tools?.deliveryReview?.early?.close();
       control.signal.removeEventListener("abort", abortCoordinator);
       await coordinator?.close();
       const isCooperativeYield = !!suspension && !error && !control.signal.aborted;
@@ -5359,7 +5360,6 @@ export class Engine {
           false,
           {
             parentRedact: redact,
-            earlyReview: tools.deliveryReview?.early,
             coverage,
             hasMountedRefs: Boolean(mountedRefs),
             startSeq,

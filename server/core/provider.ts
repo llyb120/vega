@@ -1442,7 +1442,7 @@ export class Providers {
       useToolAnchors ? this.getToolCacheAnchors(anchorScope) || new Set<string>() : undefined,
     );
     if (continuation) body.previous_response_id = previous!.response;
-    const reviewing = scene === "delivery-review" || scene === "delivery-precheck";
+    const reviewing = scene === "delivery-review";
     if (reviewing) emit("review_budget", body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens);
     const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
       const traceCache = this.onRequestUsage && model.api === "openai-completions" && /claude/i.test(model.id) && model.options.cacheRetention !== "none";

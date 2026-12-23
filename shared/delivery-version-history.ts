@@ -1,5 +1,6 @@
 export type DeliveryVersionStatus =
   | "preview"
+  | "reviewing"
   | "draft"
   | "gaps"
   | "unavailable"
@@ -31,6 +32,7 @@ export const DELIVERY_VERSION_STATUS_LABELS: Record<DeliveryVersionStatus, strin
   preview: "阶段摘录",
   draft: "待交付",
   gaps: "待补证",
+  reviewing: "复核中",
   unavailable: "复核未完成",
   partial: "阶段稿待确认",
   final: "最终稿",
@@ -62,7 +64,7 @@ export function deliveryVersionStatusLabel(status?: string, settled = false): st
 export function deliveryVersionStatusTone(status?: string, settled = false): "ok" | "warn" | "info" | "danger" | "neutral" {
   if (settled && !isFinalDeliveryVersionStatus(status)) return "ok";
   if (status === "final") return "ok";
-  if (status === "preview") return "info";
+  if (status === "preview" || status === "reviewing") return "info";
   if (status === "gaps") return "warn";
   if (status === "unavailable" || status === "partial" || status === "accepted" || status === "unverified") return "warn";
   return "neutral";
@@ -214,7 +216,7 @@ export function mergeDeliveryVersionEntries(
         ...item,
         text: item.text || prev.text,
         at: item.at ?? prev.at,
-        interimVersion: item.interimVersion ?? prev.interimVersion,
+        interimVersion: item.status === "reviewing" ? undefined : item.interimVersion ?? prev.interimVersion,
         deliverableId: item.deliverableId ?? prev.deliverableId,
         settled: Boolean(prev.settled || item.settled),
         seq: item.seq ?? prev.seq,
@@ -255,7 +257,36 @@ function lookupTask(taskById: Map<string, any> | Record<string, any> | undefined
 export type FoldDeliveryVersionOptions = {
   taskById?: Map<string, any> | Record<string, any>;
   taskStatus?: Record<string, string>;
+  reviewing?: { topic?: string; group?: boolean; botId?: string; session?: string; userId?: string };
 };
+
+// Use only task metadata already projected for this viewer. A transient row
+// follows the normal version link without persisting a duplicate chat receipt.
+function reviewingRows(options: FoldDeliveryVersionOptions) {
+  const { taskById, reviewing } = options;
+  const rows: Record<string, any>[] = [];
+  if (!reviewing || !taskById) return rows;
+  for (const t of taskById instanceof Map ? taskById.values() : Object.values(taskById)) {
+    if (!t?.id || t.status !== "running" || t.supplementPending || t.silent ||
+        reviewing.topic && reviewing.topic !== t.id) continue;
+    const version: (DeliveryVersionRef & { at?: number }) | undefined = t.deliveryVersions?.at(-1);
+    if (version?.status !== "reviewing" || !hasValidDeliveryVersion(version)) continue;
+    if (reviewing.group) {
+      if (!t.employeeId || reviewing.botId && reviewing.botId !== t.employeeId) continue;
+    } else {
+      if (t.group || t.chatSource?.session && t.chatSource.session !== reviewing.session) continue;
+      if (t.creatorId ? t.creatorId !== reviewing.userId : t.isOwner === false) continue;
+    }
+    rows.push({
+      liveKey: "review-" + version.id, role: "assistant", progress: true, at: version.at,
+      text: "报告已生成，可先查看全文。复核结束后会更新结果。",
+      topicTaskId: t.id, tasks: [{ id: t.id, title: t.title || t.text, status: t.status }],
+      deliveryVersion: version,
+      ...(reviewing.group && { author: { kind: "employee", id: t.employeeId, name: t.employeeName } }),
+    });
+  }
+  return rows;
+}
 
 /**
  * Fold historical (non-final) delivery version messages of the same deliverable family into a single
@@ -266,7 +297,8 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
   messages: readonly T[],
   options: FoldDeliveryVersionOptions = {},
 ): T[] {
-  if (!Array.isArray(messages) || !messages.length) return [];
+  if (!Array.isArray(messages)) return [];
+  const live = reviewingRows(options);
   const { taskById, taskStatus } = options;
 
   const out: any[] = [];
@@ -274,7 +306,7 @@ export function foldDeliveryVersionMessages<T extends Record<string, any>>(
   const finalBuckets = new Map<string, number>();
   const settledFamilies = new Set<string>();
 
-  for (const message of messages) {
+  for (const message of live.length ? [...messages, ...live] : messages) {
     if (isHistoryDeliveryVersionMessage(message)) {
       const familyKey = deliveryVersionFamilyKey(message);
       const incomingEntries = entriesFromMessage(message);

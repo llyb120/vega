@@ -275,6 +275,7 @@ test("coding preflight lists unverified files together and the audit gets fresh 
   assert.deepEqual(input.ledger.passedChecks,[]);
   assert.deepEqual(input.checkResults,[]);
   assert.deepEqual(input.codeEvidence.latestReads,[one,two]);
+  assert.deepEqual(input.codeEvidence.changedFiles,[{path:"a.ts",ref:first},{path:"b.ts",ref:second}]);
   assert.equal(input.receipts.find((p:Proof)=>p.ref===one).readBackOf,first);
   assert.equal(input.receipts.find((p:Proof)=>p.ref===two).readBackOf,second);
   assert.equal(input.receipts.find((p:Proof)=>p.ref===shell).compound,true);
@@ -947,9 +948,9 @@ test("same-evidence paraphrases reuse a refusal, skip model classification, then
   const { store, root, task, signal, redact } = await fixture();
   try {
     const requests: any[] = [];
-    const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, _retry, _progress, precheck) => {
+    const review = new DeliveryReview(store, root, signal.signal, async raw => {
       const input = JSON.parse(raw);
-      requests.push({ input, precheck });
+      requests.push(input);
       return input.proposal.summary.includes("库存数已确认")
         ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["库存数没有原始依据"],
           repairs: [{ index:1, quote:"库存数已确认 100 件" }] })
@@ -965,10 +966,9 @@ test("same-evidence paraphrases reuse a refusal, skip model classification, then
       const repeated = await review.check(task, rows, { ...first, summary });
       assert(!repeated.passed && "cached" in repeated && repeated.cached);
     }
-    assert.equal(requests.filter(r => !r.precheck).length, 1);
     assert.equal(requests.length, 1);
     assert((await review.check(task, rows, { ...first, summary: "订单页已核对" })).passed);
-    assert.equal(requests.filter(r => !r.precheck).length, 2);
+    assert.equal(requests.length, 2);
   } finally { await store.close(); }
 });
 
@@ -1556,5 +1556,40 @@ test("a corrected draft reuses only confirmed whole claims, trims their source a
     assert.equal(inputs[1].proposal.body, fact);
     const proof = inputs[1].receipts.find((p: any) => p.ref === "main#1");
     assert(proof.truncated && proof.result.includes(fact) && proof.result.length < long.length / 2);
+  }
+});
+
+test("supplemental sources preserve independent checks but cannot replace their original evidence", async t => {
+  const {store, task, reviewer} = await fixture();
+  t.after(() => store.close());
+  const fact = "月费为 30 元。";
+  const report = {...delivery,body:fact+"\n年费为 300 元。"};
+  for (const type of ["added", "changed", "reread", "conflict"]) {
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      if (inputs.length === 1) return JSON.stringify({passed:false,basis:"receipts",refs:["main#3"],missing:["缺年费凭据"],
+        verifiedClaims:[{text:fact,refs:["main#2"]}]});
+      return verdict(["main#5"]);
+    });
+    const rows: Message[] = [
+      {role:"assistant",seq:1,calls:[{id:"a",name:"read",arguments:{path:"monthly.txt"}}]},
+      {role:"tool",name:"read",seq:2,callId:"a",text:fact},
+      {role:"tool",name:"read",seq:3,text:"年费待核对"},
+    ];
+    assert(!(await review.check(task,rows,report)).passed);
+    if(type==="changed") rows[1]={...rows[1],text:"月费改为 40 元。"};
+    rows.push({role:"assistant",seq:4,calls:[{id:"b",name:"read",arguments:{path:type==="reread"?"monthly.txt":"annual.txt"}}]},
+      {role:"tool",name:"read",seq:5,callId:"b",text:"年费为 300 元。"});
+    if(type==="conflict") rows.push({role:"tool",name:"read",seq:6,error:true,text:"读取失败"});
+    await review.check(task,rows,report);
+    assert.equal(inputs.length,2);
+    assert.deepEqual(inputs[1].unchangedClaims,type==="added"?[{text:fact,refs:["main#2"]}]:undefined);
+    if(type==="added"){
+      assert.deepEqual(inputs[1].newRefs,["main#5"]);
+      assert(inputs[1].receipts.some((p:any)=>p.ref==="main#2"));
+      assert.deepEqual(inputs[1].priorGaps,["缺年费凭据"]);
+      assert.equal(inputs[1].proposal.body,report.body);
+    }
   }
 });

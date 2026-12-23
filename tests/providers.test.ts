@@ -1364,7 +1364,7 @@ test("review telemetry reports the actual model and context allowance even on a 
     const m = { ...base, maxOutputTokens: 32000, contextWindow };
     const events = new Map<string, unknown>();
     await assert.rejects(new Providers().chat(m, "sys", [{ role: "user", text: "check" }], [], AbortSignal.timeout(5000),
-      (k, v) => { events.set(k, v); }, "", "audit-pre:k", false, undefined, "delivery-precheck"),
+      (k, v) => { events.set(k, v); }, "", "audit:k", false, undefined, "delivery-review"),
       (e: any) => e.kind === "length");
     const limit = Number(events.get("review_budget"));
     if (contextWindow === 128000) assert.equal(limit, 32000);
