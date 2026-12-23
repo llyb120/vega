@@ -70,7 +70,6 @@ export type Config = {
   skills?: Obj[];
   employeeId?: string;
   skillsDirectory?: string;
-  ponytail?: string;
   scheduler?: SchedulerConfig;
   phaseBudgets?: PhaseBudgetsConfig;
   codingExecutor?: "model" | "codex" | "antigravity";
