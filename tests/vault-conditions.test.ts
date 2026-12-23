@@ -463,8 +463,8 @@ test("Option B recurring child runs mirror task_brief notes to template (blockin
     const tplId = "t-tpl-vault";
     const child1Id = "t-run-1";
     const child2Id = "t-run-2";
-    const s1 = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: child1Id, scene: "lightweight", ownerId: "owner" });
-    const s2 = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: child2Id, scene: "lightweight", ownerId: "owner" });
+    const s1 = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, asyncCoordinator: true, taskId: child1Id, scene: "lightweight", ownerId: "owner" });
+    const s2 = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, asyncCoordinator: true, taskId: child2Id, scene: "lightweight", ownerId: "owner" });
     await employee.update((state) => {
       state.tasks.push(
         {

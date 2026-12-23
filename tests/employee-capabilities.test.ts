@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -153,6 +154,7 @@ test("a task dispatched from an existing chat uses the newly saved MCP endpoint 
   try {
     await store.put("config", { scenes: { lightweight: ["p/m"] }, provider: { p: { baseURL: base, models: { m: {} } } } });
     await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: { old: { url: base + "/old", headers: { Authorization: "Bearer test-old" } } } });
+    await workerOwner(store, alice.id);
     const chat = await a.chat(alice.id);
     await engine.mcpFor(chat, await engine.config(chat)); // Already-open chat has a prior MCP configuration.
     await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: { current: { url: base + "/new", headers: { Authorization: "Bearer " + secret } } } });
@@ -177,7 +179,7 @@ test("a task dispatched from an existing chat uses the newly saved MCP endpoint 
       assert(catalog && !prefix.includes("[MCP 目录快照"));
       const [row] = JSON.parse(catalog.slice(catalog.indexOf("\n") + 1));
       assert.equal(row.definitionRef, undefined, "runtime binds the presented catalog, not the model");
-      return step === 1 ? { role: "assistant", calls: [{ id: "call", name: "mcp", arguments: { op: "call", server: row.server, tool: row.tool } }] }
+      return step === 1 ? { role: "assistant", calls: [{ id: "call", name: "mcp", arguments: { op: "call", _workKind: "general", server: row.server, tool: row.tool } }] }
         : { role: "assistant", text: "MCP 已核对" };
     };
     await engine.run(chat.id, { role: "user", actorId: alice.id, text: "用 current 服务核对记录" });
@@ -191,6 +193,7 @@ test("a task dispatched from an existing chat uses the newly saved MCP endpoint 
     await a.run(task);
     const work = await store.session((await a.findTask(task.id))!.workSession);
     assert.equal(work.employeeId, a.employeeId);
+    assert(hits.length, (await a.findTask(task.id))?.result);
     assert(hits.every((hit) => hit.startsWith("/new ") && hit.endsWith(" new header")));
     assert.equal(hits.filter((hit) => hit.includes("tools/list")).length, 1);
     assert.equal(hits.filter((hit) => hit.includes("tools/call")).length, 1);

@@ -258,7 +258,7 @@ export async function retireTaskHistory(store: Store, employee: string, tasks: r
   const groupCuts = new Map<string, { session: string; employeeSessions: string[]; narrator?: string }>();
   const dialogs = (await store.object<BotShare>(BOT_SHARE, employee))?.members.flatMap(m => m.session ? [m.session] : []) || [];
   const deletedIds = new Set(tasks.map(t => t.id));
-  const shared = new Set(surviving.flatMap(t => [t.workSession, t.computerSession]).filter(Boolean));
+  const shared = new Set(surviving.flatMap(t => [t.workSession, t.legacyWorkSession, t.computerSession]).filter(Boolean));
   const notesFromRetired = new Set<string>(), retired = new Set<string>();
   const scope = (sid: string) => {
     let found = cuts.get(sid);
@@ -392,7 +392,7 @@ export async function retireTaskHistory(store: Store, employee: string, tasks: r
       (task.chainId && retiredChains.has(task.chainId));
     const quoteSource = task.chatSource?.session ? changedSources.get(task.chatSource.session) : undefined;
     if (!related && !quoteSource?.size) continue;
-    for (const sid of new Set([task.workSession, task.computerSession, ...(task.previousSessions || [])])) {
+    for (const sid of new Set([task.workSession, task.legacyWorkSession, task.computerSession, ...(task.previousSessions || [])])) {
       if (!sid || cuts.get(sid)?.whole) continue;
       const session = await store.session(sid).catch(() => undefined);
       if (session?.taskId !== task.id || session.employeeId !== employee) continue;

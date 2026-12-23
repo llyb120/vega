@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -99,6 +100,7 @@ async function createFixture(
     await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const makeEmployee = async (name: string, ownerId = "owner1", dir = cwd) => {
+    await workerOwner(store, ownerId);
     const profile = await engine.employee.create({ name, cwd: dir }, ownerId);
     return engine.employee.for(profile.id);
   };
@@ -123,7 +125,7 @@ test("sleeping: true clears backgroundWait, terminates jobs, avoids false fault 
   let jobKilled = false;
   let jobSession = "";
   const exited = deferred<void>();
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === taskId) {
       if (!job) {
@@ -144,7 +146,7 @@ test("sleeping: true clears backgroundWait, terminates jobs, avoids false fault 
       return finish(tid, messages);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(async () => (await emp.findTask(taskId))?.backgroundWait && (await emp.findTask(contenderId))?.status === "done", "taskId should park in backgroundWait while contender finishes");
@@ -168,14 +170,14 @@ test("sleeping: true during active running turn does not trigger false fault rec
 
   const entered = deferred<void>();
   let calls = 0;
-  engine.providers.chat = async (_m, _s, messages, _d, signal) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, signal) => {
     calls++;
     if (calls === 1) {
       entered.resolve();
       await new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason || Error("Aborted")), { once: true }));
     }
     return finish(taskId, messages);
-  };
+  });
 
   await start();
   await entered.promise;
@@ -297,7 +299,7 @@ test("scoped slot contention isolates per-employee contention from other employe
   const a2 = (await empA.execute("", { action: "add", kind: "todo", text: "A2" })).value.id as string;
   const b1 = (await empB.execute("", { action: "add", kind: "todo", text: "B1" })).value.id as string;
 
-  engine.providers.chat = async (_m, _s, messages, _d, signal, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, signal, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === a1 && !messages.some((m) => m.callId === tid + "-plan")) {
       enteredA.resolve();
@@ -308,7 +310,7 @@ test("scoped slot contention isolates per-employee contention from other employe
       await Promise.race([gateB.promise, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }))]);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await Promise.all([enteredA.promise, enteredB.promise]);
@@ -349,7 +351,7 @@ test("fair multi-tenant drain enforces elastic 60% per-tenant cap under contenti
     gates.set(id, deferred<void>());
   }
 
-  engine.providers.chat = async (_m, _s, messages, _d, signal, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, signal, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (!startedOrder.includes(tid)) startedOrder.push(tid);
     const gate = gates.get(tid);
@@ -357,7 +359,7 @@ test("fair multi-tenant drain enforces elastic 60% per-tenant cap under contenti
       await Promise.race([gate.promise, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }))]);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(() => empA.busy.size + empB.busy.size === 5, "all 5 global slots should be occupied");
@@ -380,7 +382,7 @@ test("adaptive grace in waitForBackground shrinks to 250ms when oldest pending o
 
   let job: BashJob | undefined;
   let waitedAt = 0;
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === first && !job) {
       waitedAt = Date.now();
@@ -394,7 +396,7 @@ test("adaptive grace in waitForBackground shrinks to 250ms when oldest pending o
       return { role: "assistant", text: "waiting for aged background job" };
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(async () => (await emp.findTask(second))?.status === "done", "contender must finish quickly via 250ms adaptive grace");
@@ -491,8 +493,10 @@ test("completed background write job sets live.ready and resumes original task B
   let job: BashJob | undefined;
   const timeline: string[] = [];
 
-  engine.providers.chat = async (_m, _s, messages, _d, signal, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, signal, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
+    if ((tid === first || tid === rival) && messages.some(m => m.callId === tid + "-plan") && !messages.some(m => m.callId === "check"))
+      return call("check", "read", { path: join(cwd, "data.txt") });
     if (tid === first) {
       if (!messages.some((m) => m.name === "write" && !m.error)) {
         return call("a-write", "write", { path: join(cwd, "data.txt"), content: "v1-from-A" });
@@ -530,7 +534,7 @@ test("completed background write job sets live.ready and resumes original task B
       ]);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(
@@ -589,7 +593,7 @@ test("Yield Point 1 yields Control Slot at turn boundary under contention, prese
   let redactorPreserved = false;
   let savedRedactorRef: unknown;
 
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === longId) {
       longSession ||= sessionId!;
@@ -619,7 +623,7 @@ test("Yield Point 1 yields Control Slot at turn boundary under contention, prese
       return finish(tid, messages);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(async () => (await emp.findTask(longId))?.status === "done" && (await emp.findTask(shortId))?.status === "done", "both tasks should finish");
@@ -821,7 +825,7 @@ test("Yield Point 4 releases Control Slot on 429 Retry-After >= 3s without fault
   let rateLimitedSession = "";
   let healthyFinishedBeforeRetry = false;
 
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === rateLimitedId) {
       rateLimitedSession ||= sessionId!;
@@ -840,7 +844,7 @@ test("Yield Point 4 releases Control Slot on 429 Retry-After >= 3s without fault
       return finish(tid, messages);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   // Healthy contender runs IMMEDIATELY while 429 task is silently parked in deferred backoff!
@@ -873,7 +877,7 @@ test("instant steer wakes parked backgroundWait task immediately while keeping b
   let sawActiveBgNotice = false;
   let steeredWoke = false;
 
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === taskId) {
       if (!job) {
@@ -898,7 +902,7 @@ test("instant steer wakes parked backgroundWait task immediately while keeping b
       return { role: "assistant", text: "waiting" };
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(async () => (await emp.findTask(taskId))?.backgroundWait && (await emp.findTask(contenderId))?.status === "done", "taskId parked in backgroundWait");
@@ -950,7 +954,7 @@ test("task_complete terminates detached and waitable bash jobs; clientInUse chec
   let detachedKilled = false;
   let waitableJob: BashJob | undefined;
 
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     if (!messages.some((m) => m.callId === taskId + "-plan")) {
       createBashJob({
         session: sessionId!,
@@ -967,7 +971,7 @@ test("task_complete terminates detached and waitable bash jobs; clientInUse chec
       return verified(taskId);
     }
     return completed(taskId);
-  };
+  });
 
   await start();
   await until(async () => (await emp.findTask(taskId))?.status === "done", "task must complete");
@@ -1025,11 +1029,11 @@ test("Yield Point 1 runs straight through with zero yield overhead when unconten
   await writeFile(join(cwd, "solo.txt"), "solo");
 
   let turns = 0;
-  engine.providers.chat = async (_m, _s, messages) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages) => {
     turns++;
     if (turns <= 4) return call(`r${turns}`, "read", { path: join(cwd, "solo.txt") });
     return finish(soloId, messages);
-  };
+  });
 
   await start();
   await until(async () => (await emp.findTask(soloId))?.status === "done", "solo task completes");
@@ -1047,7 +1051,7 @@ test("Yield Point 4 yields Control Slot silently on 2 consecutive 5xx errors whi
   let flakyCalls = 0;
   let healthyFinishedFirst = false;
 
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === flakyId) {
       flakyCalls++;
@@ -1058,7 +1062,7 @@ test("Yield Point 4 yields Control Slot silently on 2 consecutive 5xx errors whi
       return finish(tid, messages);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(async () => (await emp.findTask(healthyId))?.status === "done", "healthy contender runs immediately after 2nd 5xx yields slot");
@@ -1171,7 +1175,7 @@ test("control('resume') race when live.ready is already resolved commits result 
   let job: BashJob | undefined;
   let workSession = "";
 
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === taskId) {
       workSession ||= sessionId!;
@@ -1188,7 +1192,7 @@ test("control('resume') race when live.ready is already resolved commits result 
       return finish(tid, messages);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(
@@ -1218,14 +1222,14 @@ test("Engine.close() waits for both active sessions and in-flight employee.run()
   const taskId = (await emp.execute("", { action: "add", kind: "todo", text: "inflight close task" })).value.id as string;
 
   const entered = deferred<void>();
-  engine.providers.chat = async (_m, _s, _msgs, _d, signal) => {
+  engine.providers.chat = withReviewer(async (_m, _s, _msgs, _d, signal) => {
     entered.resolve();
     return await new Promise<Message>((_, rej) => {
       signal.addEventListener("abort", () => {
         setTimeout(() => rej(signal.reason || Error("Aborted")), 80);
       }, { once: true });
     });
-  };
+  });
 
   await start();
   await entered.promise;
@@ -1251,7 +1255,7 @@ test("drain() Phase 2C dispatches promoted quantumYield immediately into remaini
   const startedA = deferred<void>();
   const startedB = deferred<void>();
 
-  engine.providers.chat = async (_m, _s, messages, _d, signal, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, signal, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === tA && !messages.some((m) => m.callId === tid + "-plan")) {
       startedA.resolve();
@@ -1262,7 +1266,7 @@ test("drain() Phase 2C dispatches promoted quantumYield immediately into remaini
       await Promise.race([gateB.promise, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }))]);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   // Both tB (Phase 2) AND tA (promoted in Phase 2C) must occupy the 2 global slots immediately without stranding tA!

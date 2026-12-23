@@ -10,10 +10,10 @@ const busy = ref(false),
   sceneModes = ref({ lightweight: "inherit", coding: "inherit", computer: "inherit", ui_polish: "inherit", scheduler_main: "override", planner: "override", verifier: "override", audit: "override" }),
   choices = ref({ lightweight: [], coding: [], computer: [], ui_polish: [], scheduler_main: [], planner: [], verifier: [], audit: [] });
 const schedulerRoles = {
-  scheduler_main: ["新版 · 主执行模型", "在一个长程会话内完成编码、测试和交付。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型）· 可切换为「使用我的模型」"],
-  planner: ["新版 · 规划器", "按需分析复杂需求并给出验收标准。留空不启用规划器。", "管理员未配置（不启用规划器）· 可切换为「使用我的模型」"],
-  verifier: ["新版 · 验证器", "按需复核实现和测试。同一模型的规划与验证共用会话。留空不启用验证器。", "管理员未配置（不启用验证器）· 可切换为「使用我的模型」"],
-  audit: ["新版 · 交付审计", "独立核对成果、工作回执与覆盖范围。只使用首个模型并保留其推理设置，重试时沿用。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型，仍执行审计）· 可切换为「使用我的模型」"],
+  scheduler_main: ["主执行模型", "在一个长程会话内完成编码、测试和交付。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型）· 可切换为「使用我的模型」"],
+  planner: ["规划器", "为编码任务制定实现方案和验收标准。留空沿用主执行模型。", "管理员未单独配置（沿用主执行模型）· 可切换为「使用我的模型」"],
+  verifier: ["验证器", "核对代码实现是否符合方案。与规划器同模型时共用会话。留空沿用主执行模型。", "管理员未单独配置（沿用主执行模型）· 可切换为「使用我的模型」"],
+  audit: ["交付审计", "独立核对成果、工作回执与覆盖范围。只使用首个模型并保留其推理设置，重试时沿用。留空沿用沟通与任务起步模型。", "管理员未单独配置（沿用沟通与任务起步模型，仍执行审计）· 可切换为「使用我的模型」"],
 };
 const scenes = computed(() => [
   ["lightweight", "沟通与任务起步"],
@@ -23,7 +23,7 @@ const scenes = computed(() => [
   ...Object.entries(schedulerRoles).map(([key, [label]]) => [key, label]),
 ]);
 const optionalScene = (key) => key === "ui_polish" || !!schedulerRoles[key];
-const emptySceneBadge = (key) => (key === "planner" || key === "verifier" ? "未启用" : ["ui_polish", "scheduler_main", "audit"].includes(key) ? "自动回退" : "未配置");
+const emptySceneBadge = (key) => optionalScene(key) ? "自动回退" : "未配置";
 const variantName = (v) => (v === "niu-m" ? "Epic" : v);
 const adminSceneReady = computed(() => props.config?.adminSceneReady || {});
 function isInheriting(key) {
@@ -293,7 +293,7 @@ async function save() {
           <label v-if="!personal && key === 'coding'">执行方式 <select v-model="executor"><option value="model">Vega 模型</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI（反重力）</option></select></label>
           <p v-if="!personal && key === 'coding' && executor !== 'model'" class="hint">请在工作区所在机器安装并登录 {{ executor === 'codex' ? 'codex' : 'agy' }}，加入执行账号的 PATH。编码交接会发送给该 CLI；不会自动切换设备或回退到模型。</p>
           <div v-if="personal && !entries.length" class="personal-empty-models">
-            <span class="hint">{{ schedulerRoles[key] ? "你还没有配置个人服务商模型；此角色留空时按默认规则回退或不启用，也可添加个人服务商或切回「复用管理员配置」。" : "你还没有配置个人服务商模型。请先添加个人服务商并获取模型，或切回「复用管理员配置」。" }}</span>
+            <span class="hint">{{ schedulerRoles[key] ? "你还没有配置个人服务商模型；此角色留空时按默认规则回退，也可添加个人服务商或切回「复用管理员配置」。" : "你还没有配置个人服务商模型。请先添加个人服务商并获取模型，或切回「复用管理员配置」。" }}</span>
             <button type="button" class="sm" @click="emit('open-providers')"><Icon name="server" :size="13" />前往「我的服务商」</button>
           </div>
           <template v-else-if="key !== 'coding' || executor === 'model'">

@@ -1,3 +1,5 @@
+import { fixturePacket } from "./model-text-fixture";
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -22,7 +24,7 @@ import {
   sanitizeUserFacingPhaseAuditText,
 } from "../shared/phase-audit-display";
 
-const parseToolJson = (text: string) => JSON.parse(text.replace(/^\[m\d+\]\s*/, ""));
+const parseToolPacket = (text: string) => fixturePacket(text.replace(/^\[m\d+\]\s*/, ""));
 
 async function employeeFixture() {
   const store = await Store.open(":memory:");
@@ -73,6 +75,7 @@ async function engineFixture(cwd: string, extraConfig: Record<string, any> = {})
     ...extraConfig,
   });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Wave2 Emp", cwd }, "owner")).id);
+  await workerOwner(store);
   const add = async (text: string, profile = "lightweight") => {
     const created = await employee.execute("", { action: "add", kind: "todo", text, profile });
     return employee.task(await employee.state(), created.value.id);
@@ -84,7 +87,13 @@ async function engineFixture(cwd: string, extraConfig: Record<string, any> = {})
     await employee.run(current);
     return employee.task(await employee.state(), job.id);
   };
-  return { store, engine, employee, add, segment };
+  const manual = async (text: string) => {
+    const session = await store.newSession({ cwd, scene: "lightweight", model: "p/light" });
+    await engine.run(session.id, { role: "user", text });
+    assert.equal((await store.messages(session.id)).at(-1)?.text, "manual phase complete");
+    return session.id;
+  };
+  return { store, engine, employee, add, segment, manual };
 }
 
 test("public-tools & prompts expose Wave 2 plan gates, forStep, caveats, and lock-pause precedence rules", () => {
@@ -371,7 +380,7 @@ test("activeBlockingGate & external_wait / user_confirm gate settling (fast-repl
   }
 });
 
-test("Runtime plan_gate_blocked enforces gate on edit/repo-write/git-bash/writable-code_agent/ui_polish_agent while allowing read-only probes, scratch, and readOnly code_agent", { timeout: 15000 }, async (t) => {
+test("Runtime plan_gate_blocked guards coordinator mutations and UI delegation while allowing read-only probes and scratch", { timeout: 15000 }, async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "vega-gate-rt-"));
   t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   await writeFile(join(cwd, "app.js"), "export const v = 1;\n");
@@ -379,8 +388,8 @@ test("Runtime plan_gate_blocked enforces gate on edit/repo-write/git-bash/writab
   t.after(async () => { await engine.close(); await store.close(); });
 
   let coordTurn = 0;
-  let readOnlyCodeDefs: string[] = [];
-  engine.providers.chat = async (model, _sys, messages, defs) => {
+  engine.providers.chat = async (model, _sys, messages, defs, _signal, _emit, _id, _a, _b, _c, role) => {
+    if (role === "planner") return {role: "assistant", text: "## 实现方案\n等待口径，明确确认后才能修改。"};
     if (model.selection === "p/light") {
       coordTurn++;
       if (coordTurn === 1) {
@@ -391,7 +400,7 @@ test("Runtime plan_gate_blocked enforces gate on edit/repo-write/git-bash/writab
             id: "plan-1",
             name: "task_progress",
             arguments: {
-              message: "登记含门禁计划",
+              message: "登记含门禁计划", _workKind: "general",
               plan: [
                 { content: "阅读需求并提问", status: "completed" },
                 { content: "等待外部确认口径", status: "pending", gate: "external_wait", dependsOn: [1] },
@@ -419,7 +428,7 @@ test("Runtime plan_gate_blocked enforces gate on edit/repo-write/git-bash/writab
         for (const blockedId of ["blk-edit", "blk-write", "blk-git"]) {
           const msg = messages.findLast((m) => m.role === "tool" && m.callId === blockedId)!;
           assert.equal(msg.error, true, `${blockedId} must be blocked under active pending gate`);
-          const parsed = parseToolJson(msg.text!);
+          const parsed = parseToolPacket(msg.text!);
           assert.equal(parsed.code, "plan_gate_blocked");
           assert.equal(parsed.gateStep, 2);
           assert.equal(parsed.gateType, "external_wait");
@@ -428,27 +437,17 @@ test("Runtime plan_gate_blocked enforces gate on edit/repo-write/git-bash/writab
         assert.ok(!messages.findLast((m) => m.role === "tool" && m.callId === "ok-scratch")!.error);
         assert.ok(!messages.findLast((m) => m.role === "tool" && m.callId === "ok-probe")!.error);
 
-        // Now test specialist phases under active gate: writable code_agent & ui_polish_agent blocked, readOnly code_agent allowed
-        return {
-          role: "assistant",
-          calls: [
-            { id: "blk-code", name: "code_agent", arguments: { task: "直接修改 app.ts" } },
-            { id: "blk-ui", name: "ui_polish_agent", arguments: { task: "调整页面样式" } },
-            { id: "ok-ro-code", name: "code_agent", arguments: { task: "只读分析 app.ts", readOnly: true } },
-          ],
-        };
+        assert(!defs.some(d => d.name === "code_agent" || d.name === "ui_polish_agent"));
+        return { role: "assistant", calls: [{id: "blk-ui", name: "delegate", arguments: { scene: "ui_polish", task: "调整页面样式" }}] };
       }
       if (coordTurn === 4) {
-        for (const blockedId of ["blk-code", "blk-ui"]) {
-          const msg = messages.findLast((m) => m.role === "tool" && m.callId === blockedId)!;
-          assert.equal(msg.error, true, `${blockedId} must be blocked under active pending gate`);
-          const parsed = parseToolJson(msg.text!);
-          assert.equal(parsed.code, "plan_gate_blocked");
-          assert.equal(parsed.gateStep, 2);
-        }
-        const roMsg = messages.findLast((m) => m.role === "tool" && m.callId === "ok-ro-code")!;
-        assert.ok(!roMsg.error, "code_agent(readOnly=true) must succeed under active gate");
-        assert.match(roMsg.text!, /只读分析结论/);
+        const planning = messages.findLast(m => m.callId === "blk-ui");
+        assert.equal(parseToolPacket(planning!.text!).code, "coding_plan_ready");
+        return { role: "assistant", calls: [{id: "retry-ui", name: "delegate", arguments: { scene: "ui_polish", task: "调整页面样式" }}] };
+      }
+      if (coordTurn === 5) {
+        const blocked = messages.findLast(m => m.role === "user" && m.phaseWork) ?? messages.findLast(m => m.callId === "retry-ui");
+        assert.match(blocked?.text || "", /门禁|plan_gate_blocked/);
         // Now suspend via task_wait bound to step 2
         return {
           role: "assistant",
@@ -457,20 +456,16 @@ test("Runtime plan_gate_blocked enforces gate on edit/repo-write/git-bash/writab
       }
       throw Error(`unexpected coordinator turn ${coordTurn}; last tool=${messages.findLast((m) => m.role === "tool")?.text}`);
     }
-    // Inside readOnly code_agent
-    readOnlyCodeDefs = defs.map((d) => d.name);
-    return { role: "assistant", text: "只读分析结论：app.ts 仅导出常量 v=1。" };
+    throw Error("UI agent should not run while the gate is pending");
   };
 
   const job = await segment(await add("明确等待外部口径后再改代码"));
   assert.equal(job.status, "deferred", `expected deferred, got ${job.status}: ${job.result}`);
   assert.equal(await readFile(join(cwd, "app.js"), "utf8"), "export const v = 1;\n", "blocked edit must not modify repo file");
   assert.equal(await readFile(join(cwd, ".tmp", "notes.txt"), "utf8"), "scratch ok", "scratch write must succeed under active gate");
-  assert(readOnlyCodeDefs.includes("read"), "readOnly code_agent keeps read tool");
-  assert(!readOnlyCodeDefs.includes("write") && !readOnlyCodeDefs.includes("edit") && !readOnlyCodeDefs.includes("bash"), "readOnly code_agent must strip mutating tools");
 });
 
-test("Lock-release wake injects paused_for_lock resumePhase notice, clears verification in receipt/brief, and 1-shot idle reminder avoids fault recovery", { timeout: 15000 }, async (t) => {
+test("lock release wakes the coordinator with no stale phase and one idle reminder before recovery", { timeout: 15000 }, async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "vega-lock-idle-"));
   t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const { store, engine, employee, add } = await engineFixture(cwd);
@@ -488,72 +483,26 @@ test("Lock-release wake injects paused_for_lock resumePhase notice, clears verif
   assert.equal(await employee.claimWorkspace(holderSession, true, cwd), true);
 
   const waiter = await add("等待锁释放后显式续做并测试空转提醒");
-  let pausedStageId = "";
   let sawLockWakeNotice = false;
   let sawIdleReminder = false;
   let coordTurn = 0;
-
-  engine.providers.chat = async (model, _sys, messages, _defs, _sig, _emit, sessionId) => {
-    const session = await store.session(sessionId!);
-    if (!session.phaseRole) {
-      coordTurn++;
-      const userTexts = messages.filter((m) => m.role === "user").map((m) => m.text || "").join("\n");
-      if (userTexts.includes("[工作区锁已释放 · 请显式续做]") && pausedStageId && userTexts.includes(`resumePhase="${pausedStageId}"`)) {
-        sawLockWakeNotice = true;
-      }
-      if (userTexts.includes("[继续执行提醒]") && pausedStageId && userTexts.includes(`resumePhase="${pausedStageId}"`)) {
-        sawIdleReminder = true;
-      }
-      if (coordTurn === 1) {
-        return {
-          role: "assistant",
-          calls: [
-            {
-              id: "p1",
-              name: "task_progress",
-              arguments: {
-                message: "开始编码",
-                plan: [{ content: "修改文件并校验", status: "in_progress" }],
-              },
-            },
-            { id: "c1", name: "code_agent", arguments: { task: "写入 target.txt" } },
-          ],
-        };
-      }
-      if (coordTurn === 2) {
-        // Woken after lock release: simulate a coordinator that mistakenly replies with prose instead of calling resumePhase!
-        // Must trigger 1-shot non-fault idle reminder WITHOUT entering recover().
-        return { role: "assistant", text: "好的，锁已经释放，我接下来会继续处理。" };
-      }
-      if (coordTurn === 3) {
-        // Woken by 1-shot non-fault idle reminder: now explicitly resumePhase!
-        return {
-          role: "assistant",
-          calls: [{ id: "c2", name: "code_agent", arguments: { task: "继续写入 target.txt 并验证", resumePhase: pausedStageId } }],
-        };
-      }
-      if (coordTurn === 4) {
-        return {
-          role: "assistant",
-          calls: [
-            { id: "p2", name: "task_progress", arguments: { message: "完成", plan: [{ content: "修改文件并校验", status: "completed" }] } },
-            { id: "done", name: "task_complete", arguments: { summary: "完成", evidence: "target.txt 已写入并通过校验", deliverableRefs: [] } },
-          ],
-        };
-      }
-      throw Error(`unexpected coordinator turn ${coordTurn}; last tool=${messages.findLast((m) => m.role === "tool")?.text}`);
-    }
-    // Inside code_agent
-    const hasWrite = messages.some((m) => m.role === "tool" && m.name === "write" && !m.error);
-    if (!hasWrite) {
-      return { role: "assistant", calls: [{ id: "w1", name: "write", arguments: { path: join(cwd, "target.txt"), content: "ok" } }] };
-    }
-    const hasCheck = messages.some((m) => m.role === "tool" && m.name === "bash" && !m.error);
-    if (!hasCheck) {
-      return { role: "assistant", calls: [{ id: "chk1", name: "bash", arguments: { command: `node --test-name-pattern=ok -e "0"` } }] };
-    }
-    return { role: "assistant", text: "target.txt 已写入且校验通过。" };
-  };
+  engine.providers.chat = withReviewer(async (_model, _sys, messages) => {
+    coordTurn++;
+    const userTexts = messages.filter(m => m.role === "user").map(m => m.text || "").join("\n");
+    if (userTexts.includes("[工作区锁已释放]") && !userTexts.includes("resumePhase=")) sawLockWakeNotice = true;
+    if (userTexts.includes("[继续执行提醒]")) sawIdleReminder = true;
+    const progress = (status: string) => ({ id: "p" + coordTurn, name: "task_progress", arguments: {
+      message: "核对文件", plan: [{ content: "修改文件并校验", status }],
+    } });
+    const write = () => ({ id: "w" + coordTurn, name: "write", arguments: { path: join(cwd, "target.txt"), content: "ok" } });
+    if (coordTurn === 1) return { role: "assistant", calls: [progress("in_progress"), write()] };
+    if (coordTurn === 2) return { role: "assistant", text: "好的，锁已经释放，我接下来会继续处理。" };
+    if (coordTurn === 3) return { role: "assistant", calls: [write()] };
+    if (coordTurn === 4) return { role: "assistant", calls: [{ id: "check", name: "read", arguments: { path: join(cwd, "target.txt") } }] };
+    if (coordTurn === 5) return { role: "assistant", calls: [progress("completed")] };
+    if (coordTurn === 6) return { role: "assistant", calls: [{ id: "done", name: "task_complete", arguments: { summary: "完成", evidence: "target.txt 已写入并通过校验", deliverableRefs: [] } }] };
+    throw Error("unexpected coordinator turn " + coordTurn);
+  });
 
   const until = async (cond: () => unknown, label: string) => {
     for (let i = 0; i < 600; i++) {
@@ -570,25 +519,13 @@ test("Lock-release wake injects paused_for_lock resumePhase notice, clears verif
     return cur?.workspaceWait && !employee.busy.has(waiter.id);
   }, "waiter hits workspace lock");
 
-  // Inspect paused_for_lock receipt and TaskBrief BEFORE lock release
   const parked = (await employee.findTask(waiter.id))!;
   const parentMsgs = await store.messages(parked.workSession!);
-  const lockToolMsg = parentMsgs.find((m) => m.role === "tool" && m.name === "code_agent")!;
-  const lockReceipt = parseToolJson(lockToolMsg.text!);
-  pausedStageId = lockReceipt.phaseSession;
-  assert.equal(lockReceipt.status, "paused_for_lock");
-  assert.equal(lockReceipt.autoResumesPhase, false);
-  assert.equal(lockReceipt.result, undefined, "paused_for_lock receipt must omit result");
-  assert.equal(lockReceipt.verificationStatus, undefined, "paused_for_lock receipt must omit verificationStatus");
-  assert.equal(lockReceipt.unmetChecks, undefined, "paused_for_lock receipt must omit unmetChecks");
-  assert.match(lockReceipt.next, /resumePhase=/);
+  const locked = parentMsgs.find(m => m.role === "tool" && m.name === "write");
+  assert(locked?.error);
+  await assert.rejects(readFile(join(cwd, "target.txt")), {code:"ENOENT"});
+  assert.equal((await store.sessionsByStageSource(parked.workSession!)).length, 0);
 
-  const briefWhileLocked = await loadTaskBrief(store, parked.workSession!);
-  const pausedBriefEntry = briefWhileLocked?.phases.find((p) => p.phaseSession === pausedStageId);
-  assert.equal(pausedBriefEntry?.status, "paused_for_lock");
-  assert.equal(pausedBriefEntry?.verificationStatus, undefined, "TaskBrief must clear verificationStatus on paused_for_lock");
-
-  // Release workspace lock -> triggers wake notice -> prose exit -> 1-shot idle reminder -> explicit resumePhase -> done!
   await employee.update((s) => { employee.task(s, holder.id).status = "done"; });
   employee.busy.delete(holder.id);
   employee.releaseWorkspace(holder.id);
@@ -601,7 +538,7 @@ test("Lock-release wake injects paused_for_lock resumePhase notice, clears verif
   }, "waiter completes after lock wake & idle reminder");
 
   const finished = (await employee.findTask(waiter.id))!;
-  assert.equal(sawLockWakeNotice, true, "lock-release wake must inject paused_for_lock resumePhase notice");
+  assert.equal(sawLockWakeNotice, true, "lock release must direct the main session to recheck and continue");
   assert.equal(sawIdleReminder, true, "prose exit with unresolved plan must emit 1-shot non-fault idle reminder");
   assert.equal(finished.hadRecovery, undefined, "1-shot idle reminder must NOT enter recovery");
   assert.equal(finished.recovery, undefined);
@@ -899,7 +836,7 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
   const cwd = await mkdtemp(join(tmpdir(), "vega-watchdog-w2-"));
   t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   await mkdir(cwd, { recursive: true });
-  const { store, engine, add, segment } = await engineFixture(cwd, {
+  const { store, engine, manual } = await engineFixture(cwd, {
     phaseBudgets: {
       roles: {
         code_agent: {
@@ -936,20 +873,14 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
         return { role: "assistant", calls: [{ id: "cd1", name: "code_agent", arguments: { task: "分步写入并验证文件" } }] };
       }
       if (coordTurn === 2) {
-        firstReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd1")!.text!);
+        firstReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd1")!.text!);
         stageId = firstReceipt.phaseSession;
         // Resume the exact same checkpointed phaseSession to verify WatchdogSnapshot & LoopGuardSnapshot persistence!
         return { role: "assistant", calls: [{ id: "cd2", name: "code_agent", arguments: { task: "继续完成最后校验", resumePhase: stageId } }] };
       }
       if (coordTurn === 3) {
-        secondReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd2")!.text!);
-        return {
-          role: "assistant",
-          calls: [
-            { id: "p1", name: "task_progress", arguments: { message: "全部完成", plan: [{ content: "分步写入并验证", status: "completed" }] } },
-            { id: "done", name: "task_complete", arguments: { summary: "完成", evidence: "已通过校验", deliverableRefs: [] } },
-          ],
-        };
+        secondReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd2")!.text!);
+        return {role: "assistant", text: "manual phase complete"};
       }
       throw Error(`unexpected coord turn ${coordTurn}`);
     }
@@ -993,9 +924,7 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
     return { role: "assistant", text: "续做校验通过，全部完成。" };
   };
 
-  const job = await segment(await add("分步编码并测试自适应扩展与检查点续做"));
-  assert.equal(job.status, "done");
-  assert.equal(job.deliveryQuality, "full");
+  const parent = await manual("分步编码并测试自适应扩展与检查点续做");
 
   assert.ok(!JSON.stringify(await store.messages(stageId)).includes("must-not-run"), "never store or execute wrap-up calls");
   // Verify healthy auto-extension telemetry fired without interruption
@@ -1028,7 +957,7 @@ test("Engine Phase A watchdog: phaseBudgets extend uninterruptedly with cache-we
   assert.equal(persisted.loopGuard.version, 1);
 
   // Verify TaskBrief merged checkpointed -> verified cleanly
-  const brief = await loadTaskBrief(store, job.workSession!);
+  const brief = await loadTaskBrief(store, parent);
   const entry = brief?.phases.find((p) => p.phaseSession === stageId);
   assert.equal(entry?.status, "completed");
   assert.equal(entry?.checkpointed, undefined);
@@ -1103,20 +1032,16 @@ test("Edge cases: task_wait auto-binding unique external_wait gate, task_ask_use
     await store.close();
   }
 
-  // 4. Verify code_agent tool schema exposes optional readOnly boolean
+  // 4. Synchronous code_agent is still supported by standalone sessions.
   const cwd = await mkdtemp(join(tmpdir(), "vega-ro-schema-"));
-  const { store: s2, engine, add, segment } = await engineFixture(cwd);
+  const { store: s2, engine, manual } = await engineFixture(cwd);
   let codeAgentProps: Record<string, any> | undefined;
   engine.providers.chat = async (_model, _sys, _msgs, defs) => {
     codeAgentProps = defs.find((d) => d.name === "code_agent")?.parameters?.properties;
-    return {
-      role: "assistant",
-      calls: [{ id: "done", name: "task_complete", arguments: { summary: "ok", evidence: "ok", deliverableRefs: [] } }],
-    };
+    return {role: "assistant", text: "manual phase complete"};
   };
   try {
-    const job = await segment(await add("check schema"));
-    assert.equal(job.status, "done");
+    await manual("check schema");
     assert.equal(codeAgentProps?.readOnly?.type, "boolean", "code_agent schema must expose optional readOnly boolean");
   } finally {
     await engine.close();
@@ -1285,7 +1210,7 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
   await writeFile(join(cwd, "info.js"), "export const x = 1;\n");
   await writeFile(join(cwd, "info2.js"), "export const y = 1;\n");
   await writeFile(join(cwd, "info3.js"), "export const z = 1;\n");
-  const { store, engine, add, segment } = await engineFixture(cwd);
+  const { store, engine, manual } = await engineFixture(cwd);
   t.after(async () => { await engine.close(); await store.close(); });
 
   // Small watchdog thresholds so Run 1 reliably triggers progressWatchdog circuit break on repeated no-progress reads.
@@ -1310,7 +1235,7 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
         return { role: "assistant", calls: [{ id: "cd-brk", name: "code_agent", arguments: { task: "排查并修复 info.js" } }] };
       }
       if (coordTurn === 2) {
-        firstReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd-brk")!.text!);
+        firstReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd-brk")!.text!);
         stageId = firstReceipt.phaseSession;
         return {
           role: "assistant",
@@ -1318,14 +1243,8 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
         };
       }
       if (coordTurn === 3) {
-        secondReceipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cd-res")!.text!);
-        return {
-          role: "assistant",
-          calls: [
-            { id: "p1", name: "task_progress", arguments: { message: "完成", plan: [{ content: "修复 info.js", status: "completed" }] } },
-            { id: "done", name: "task_complete", arguments: { summary: "修复完成", evidence: "info.js 已更新并校验通过", deliverableRefs: [] } },
-          ],
-        };
+        secondReceipt = parseToolPacket(messages.findLast((m) => m.role === "tool" && m.callId === "cd-res")!.text!);
+        return {role: "assistant", text: "manual phase complete"};
       }
       throw Error(`unexpected coord turn ${coordTurn}`);
     }
@@ -1366,8 +1285,7 @@ test("resumePhase after circuitBroken resets per-run break latches and survives 
     return { role: "assistant", text: "续做已修改 info.js 并通过校验。" };
   };
 
-  const job = await segment(await add("熔断后 resumePhase 恢复测试"));
-  assert.equal(job.status, "done");
+  await manual("熔断后 resumePhase 恢复测试");
   assert.equal(firstReceipt.status, "blocked");
   assert.equal(firstReceipt.circuitBroken, true);
   assert.equal(run2Turn2HadTools, true, "Run 2 Turn 1 orientation call must NOT immediately re-trigger Run 1's break latch");

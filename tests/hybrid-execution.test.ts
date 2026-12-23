@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -560,7 +561,7 @@ test("unbound cloud task calling target=client with 0 online clients returns nor
   const taskId = added.value.id;
   await worker.update((s) => { worker.task(s, taskId).status = "running"; });
 
-  const workSession = await store.newSession({ cwd: dir, ownerId: "alice", employeeId: worker.employeeId, taskId, scene: "lightweight" });
+  const workSession = await store.newSession({ cwd: dir, ownerId: "alice", employeeId: worker.employeeId, taskId, asyncCoordinator: true, scene: "lightweight" });
   await worker.update((s) => { worker.task(s, taskId).workSession = workSession.id; });
 
   // No client is online: model mistakenly tries read(target="client") on a cloud path and then bash(target="client").
@@ -612,7 +613,7 @@ test("cloud browser_agent phase with 0 online clients sees offline-client notice
   const taskId = added.value.id;
   await worker.update((s) => { worker.task(s, taskId).status = "running"; });
 
-  const workSession = await store.newSession({ cwd: dir, ownerId: "alice", employeeId: worker.employeeId, taskId, scene: "lightweight" });
+  const workSession = await store.newSession({ cwd: dir, ownerId: "alice", employeeId: worker.employeeId, taskId, asyncCoordinator: true, scene: "lightweight" });
   await worker.update((s) => { worker.task(s, taskId).workSession = workSession.id; });
 
   let coordTurn = 0;
@@ -620,7 +621,7 @@ test("cloud browser_agent phase with 0 online clients sees offline-client notice
   let phaseSawOfflineNotice = false;
   let phaseReceipt: any;
   engine.providers.chat = async (_model, systemPrompt, view: any[] = []) => {
-    const isBrowserPhase = systemPrompt.includes("浏览器阶段专家（browser_agent）") || systemPrompt.includes("browser_agent");
+    const isBrowserPhase = systemPrompt.includes("浏览器阶段专家（browser_agent）");
     const dynamicText = view.map((m: any) => String(m.text || "")).join("\n");
     if (isBrowserPhase && !view.some((m: any) => m.role === "tool" && m.name === "browser_agent")) {
       phaseTurn++;
@@ -644,7 +645,7 @@ test("cloud browser_agent phase with 0 online clients sees offline-client notice
     if (coordTurn === 1) {
       return {
         role: "assistant",
-        calls: [{ id: "dispatch-browser", name: "browser_agent", arguments: { task: "Inspect page on cloud" } }],
+        calls: [{ id: "dispatch-browser", name: "delegate", arguments: { scene: "computer", task: "Inspect page on cloud" } }],
       };
     }
     const receiptMsg = view.find((m: any) => m.role === "tool" && m.name === "browser_agent")?.text || "";
@@ -672,6 +673,7 @@ test("offline bound browser client during hybrid task parks task in recovering w
   await store.put("config", config);
   engine.catalog.resolve = async (_c, selection) => resolveModel(config, selection || "fixture/model");
 
+  await workerOwner(store, "alice");
   const created = await engine.employee.create({ name: "WaitClientWorker", cwd: dir }, "alice");
   const worker = await engine.employee.for(created.id);
   const added = await worker.execute("", { action: "add", kind: "todo", text: "Develop on cloud with bound browser client" });
@@ -683,7 +685,7 @@ test("offline bound browser client during hybrid task parks task in recovering w
     cwd: dir,
     ownerId: "alice",
     employeeId: worker.employeeId,
-    taskId,
+    taskId, asyncCoordinator: true,
     scene: "lightweight",
     localBrowser: true,
     browserClientId: pcA.clientId,

@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
@@ -13,6 +14,7 @@ async function fixture() {
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { model: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } } });
+  await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Settle" }, "owner")).id);
   return { store, engine, employee };
 }
@@ -152,7 +154,7 @@ test("same-turn [task_progress, task_complete] closes out with body text while k
     const created = await employee.execute("", { action: "add", kind: "todo", text: "输出调研结论" });
     const body = "# 调研结论\n\n" + "实测价格与额度数据明细。".repeat(30);
     let turn = 0;
-    engine.providers.chat = async (_model, _system, messages) => {
+    engine.providers.chat = withReviewer(async (_model, _system, messages) => {
       turn++;
       if (turn === 1) {
         // Mixing bash + task_complete must still be rejected
@@ -179,7 +181,7 @@ test("same-turn [task_progress, task_complete] closes out with body text while k
         };
       }
       throw Error("unexpected extra turn " + turn);
-    };
+    });
     await employee.update(state => { state.tasks[0].status = "running"; });
     employee.busy.set(created.value.id, { computer: false, session: "" });
     await employee.run((await employee.state()).tasks[0]);
@@ -231,7 +233,7 @@ test("closeout batch allows [task_progress, memory_propose, task_complete] in or
   try {
     const created = await employee.execute("", { action: "add", kind: "todo", text: "记录环境并交付" });
     let turn = 0;
-    engine.providers.chat = async () => {
+    engine.providers.chat = withReviewer(async () => {
       turn++;
       if (turn === 1) {
         return {
@@ -245,13 +247,14 @@ test("closeout batch allows [task_progress, memory_propose, task_complete] in or
         };
       }
       throw Error("unexpected turn " + turn);
-    };
+    });
     await employee.update(state => { state.tasks[0].status = "running"; });
     employee.busy.set(created.value.id, { computer: false, session: "" });
     await employee.run((await employee.state()).tasks[0]);
     const st = await employee.state();
     assert.equal(st.tasks[0].status, "done");
     assert.equal(turn, 1, "progress + memory_propose + task_complete finishes in a single turn");
-    assert(st.memories.some((m: any) => m.claim.includes("8080")));
+    // This fixture has only an answer, so the reviewer cannot approve long-term evidence.
+    assert(!st.memories.some((m: any) => m.claim.includes("8080")));
   } finally { await engine.close(); await store.close(); }
 });

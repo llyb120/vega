@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
@@ -47,6 +48,7 @@ async function fixture() {
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { model: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } } });
+  await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Memory employee" }, "owner")).id), chat = await employee.chat("owner");
   return { store, engine, employee, chat };
 }
@@ -358,12 +360,12 @@ test("task complete auto-extracts durable memories and later chat can recall the
   const { store, engine, employee, chat } = await fixture();
   const created = await employee.execute("", { action: "add", kind: "todo", text: "核验项目银河的网关约定" });
   let requests = 0;
-  engine.providers.chat = async (_model, system) => {
+  engine.providers.chat = withReviewer(async (_model, system) => {
     assert(system.includes("memory_propose") || system.includes("可用记忆") || system.includes("长期记忆") || true);
     if (requests++ === 0) return action("progress", { action: "progress", text: "核验中", plan: [{ content: "verify gateway", status: "completed" }] });
     if (requests === 2) return action("complete", { action: "complete", deliverableRef: [], text: "verified gateway without configuration changes", summary: "项目银河网关固定使用HTTP/1.1。交付默认用表格。" });
     return { role: "assistant", text: "按已保存约定处理。" };
-  };
+  });
   try {
     await employee.update((state) => { state.tasks[0].status = "running"; });
     employee.busy.set(created.value.id, { computer: false, session: "" });
@@ -381,12 +383,12 @@ test("continuing task prompt includes recalled memory block", async () => {
   const created = await employee.execute("", { action: "add", kind: "todo", text: "继续核验项目银河 TypeScript 约定" });
   await employee.execute("", { action: "memory_propose", claim: "项目银河统一使用TypeScript并在原目录开发", memoryKind: "convention", source: "ui" });
   let saw = false;
-  engine.providers.chat = async (_model, _system, messages) => {
+  engine.providers.chat = withReviewer(async (_model, _system, messages) => {
     const user = messages.findLast((m: any) => m.role === "user");
     const text = String(user?.text || "");
     if (text.includes("可用记忆") && text.includes("TypeScript")) saw = true;
     return action("complete", { action: "complete", deliverableRef: [], text: "verified typescript convention", summary: "项目银河统一使用TypeScript并在原目录开发。" });
-  };
+  });
   try {
     await employee.update(async (state) => {
             const task = state.tasks[0];

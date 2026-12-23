@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "../server/core/config";
@@ -46,6 +47,7 @@ test("per-employee slot cap leaves overflow queued while global still has room",
     provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: { m: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } },
     scheduler: { globalSlots: 8, perEmployeeSlots: 1 },
   });
+  await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Cap employee" }, "owner")).id);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });

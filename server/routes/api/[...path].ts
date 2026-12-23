@@ -1228,7 +1228,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "tasks" && path[4] === "artifacts" && path.length === 5 && method === "GET") {
         setHeader(event, "Cache-Control", "no-store");
-        check(access.visible && profile.useNewScheduler === true, 403, "未开启连续对话");
+        check(access.writable || access.readOnly, 403, "没有对话产物访问权限");
         const index = await conversationArtifacts(store, employee.employeeId, decodeURIComponent(path[3]));
         check(index, 404, "对话不存在");
         return index;
@@ -1460,7 +1460,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "control" && method === "POST") {
         if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment"))
-          check(a.action === "settings", 403, "只有具备管理权限的 BOT 归属者可以设置调度器");
+          check(a.action === "settings", 403, "仅保存 BOT 设置时允许提交这些字段");
         if (a.action === "settings") check(access.settings, 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
@@ -1515,8 +1515,9 @@ export default defineEventHandler(async (event) => {
           hasHistory: !!share?.sources.length && !access.readOnly,
           taskTag: profile.chatSession ? await currentTag(store, profile.chatSession) : "",
           ...(access.readOnly && { alerts: await botAlerts(store, base.id, user.id) }),
-          ...(access.writable ? { useNewScheduler: useNewScheduler === true } : {}),
-          ...(canManage && useNewScheduler === true && { experimentalAlignment: experimentalAlignment === true }),
+          // Read-only capability for older clients that still gate continuous chat on this field.
+          ...(access.writable && { useNewScheduler: true }),
+          ...(canManage && { experimentalAlignment: experimentalAlignment === true }),
           sleeping: Boolean(state.sleeping),
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),

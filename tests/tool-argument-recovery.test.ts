@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -60,8 +61,9 @@ async function fixture(t: TestContext, packets: Packet[]) {
 
 async function taskFixture(t: TestContext, packets: Packet[]) {
   const fixture_ = await fixture(t, packets), { engine, store, cwd } = fixture_;
+  await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "参数纠错", cwd }, "owner")).id);
-  const session = await store.newSession({ cwd, employeeId: employee.employeeId, taskId: "t-json", ownerId: "owner", scene: "computer" });
+  const session = await store.newSession({ cwd, employeeId: employee.employeeId, asyncCoordinator: true, taskId: "t-json", ownerId: "owner", scene: "computer" });
   await employee.update(state => {
     state.tasks.push({ id: "t-json", text: "执行验证：只运行一次命令并核对页面", status: "running", profile: "lightweight", cwd, createdAt: Date.now(), owner: { token: "", name: "owner" }, workSession: session.id, plan: [{ content: "执行验证：运行一次命令并核对页面", status: "in_progress" }] });
   });

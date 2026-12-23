@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -89,6 +90,7 @@ test("existing chats and tasks use the employee owner's current principles befor
       return { role: "assistant", text: "好" };
     };
     const policy = (principles: string) => `\n[工作原则]\n${principles}\n`;
+    await workerOwner(store, "alice");
     const priv = await engine.employee.for((await engine.employee.create({ name: "研发搭档", instruction: "只做私有" }, "alice")).id);
     const existing = (await priv.chat("alice")).id;
     await engine.run(existing, { role: "user", text: "你好" });

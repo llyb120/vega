@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -66,6 +67,7 @@ async function createFixture(t: TestContext, opts?: { globalSlots?: number; perE
       perEmployeeSlots: opts?.perEmployeeSlots ?? 2,
     },
   });
+  await workerOwner(store);
   const empId = (await engine.employee.create({ name: "Lock Release Worker", cwd }, "owner")).id;
   const employee = await engine.employee.for(empId);
   const add = async (text: string, dir = cwd) =>
@@ -110,7 +112,7 @@ test("Bug 2: parallel [bash (fast), browser_agent (slow)] releases transient loc
   };
 
   const calls: Call[] = [
-    { id: "c1", name: "bash", arguments: { command: "mkdir -p /root/nope; pwd" } },
+    { id: "c1", name: "bash", arguments: { _workKind: "general", command: "mkdir -p /root/nope; pwd" } },
     { id: "c2", name: "browser_agent", arguments: { task: "slow browser inspection" } },
   ];
   const offered = new Set(["bash", "browser_agent"]);
@@ -501,11 +503,11 @@ test("Bug 1 (Collision #8 E2E): in-turn waitForBackground completion releases tr
   });
 
   let aTurns = 0;
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === taskA) {
       aTurns++;
-      if (aTurns === 1) return call("a-bash", "bash", { command: "echo bg > out.txt" });
+      if (aTurns === 1) return call("a-bash", "bash", { _workKind: "general", command: "echo bg > out.txt" });
       if (aTurns === 2) return call("a-poll", "bash_poll", { job_id: job!.id, wait: 25 });
       if (aTurns === 3) {
         // After waitForBackground delivered job result in-turn, model calls non-bash `read` (just like B[42]).
@@ -525,10 +527,11 @@ test("Bug 1 (Collision #8 E2E): in-turn waitForBackground completion releases tr
       if (!messages.some((m) => m.name === "write" && !m.error)) {
         return call("b-write", "write", { path: join(cwd, "b.txt"), content: "from B" });
       }
+      if (!messages.some(m => m.callId === "b-check")) return call("b-check", "read", { path: join(cwd, "b.txt") });
       return finish(tid, messages);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await until(
@@ -716,9 +719,9 @@ test("Bug 1: background bash exiting mid-turn during non-workspace read batch re
   });
 
   let turn = 0;
-  engine.providers.chat = async (_m, _s, messages) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages) => {
     turn++;
-    if (turn === 1) return call("a-bash", "bash", { command: "echo bg > a.txt" });
+    if (turn === 1) return call("a-bash", "bash", { _workKind: "general", command: "echo bg > a.txt" });
     if (turn === 2) return call("a-read-1", "read", { path: sampleFile });
     if (turn === 3) {
       read2Reached.resolve();
@@ -726,7 +729,7 @@ test("Bug 1: background bash exiting mid-turn during non-workspace read batch re
       return verified(taskA);
     }
     return finish(taskA, messages);
-  };
+  });
 
   await start();
   await read1Entered.promise;
@@ -778,14 +781,14 @@ test("Bug 2 (Collision #6 E2E): full scheduled engine.run unblocks rival task wh
     return origExec.call(this, c, model);
   });
 
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, sessionId) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, sessionId) => {
     const tid = (await store.session(sessionId!)).taskId!;
     if (tid === taskA) {
       if (!messages.some((m) => m.name === "bash")) {
         return {
           role: "assistant",
           calls: [
-            { id: "a-bash", name: "bash", arguments: { command: "mkdir -p /root/nope; pwd" } },
+            { id: "a-bash", name: "bash", arguments: { _workKind: "general", command: "mkdir -p /root/nope; pwd" } },
             { id: "a-read", name: "read", arguments: { path: sampleFile } },
           ],
         };
@@ -797,10 +800,11 @@ test("Bug 2 (Collision #6 E2E): full scheduled engine.run unblocks rival task wh
       if (!messages.some((m) => m.name === "write" && !m.error)) {
         return call("b-write", "write", { path: join(cwd, "rival.txt"), content: "ok" });
       }
+      if (!messages.some(m => m.callId === "b-check")) return call("b-check", "read", { path: join(cwd, "rival.txt") });
       return finish(tid, messages);
     }
     return finish(tid, messages);
-  };
+  });
 
   await start();
   await Promise.all([bashAcquired.promise, slowSiblingStarted.promise]);

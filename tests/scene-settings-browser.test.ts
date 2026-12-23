@@ -79,8 +79,8 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         await nextTick();
         const personalItems = () => [...document.querySelectorAll('#personal .scene-item')];
         const personalText = document.querySelector('#personal').textContent;
-        check(personalItems().length === 8 && personalText.includes('新版 · 主执行模型') && personalText.includes('新版 · 规划器') && personalText.includes('新版 · 验证器') && personalText.includes('新版 · 交付审计'), 'personal model settings expose the four scheduler roles');
-        check(personalText.includes('自动回退') && personalText.includes('未启用') && !personalText.includes('a/text') && !personalText.includes('b/vision'), 'personal scheduler roles show fallback hints without leaking system models');
+        check(personalItems().length === 8 && personalText.includes('主执行模型') && personalText.includes('规划器') && personalText.includes('验证器') && personalText.includes('交付审计'), 'personal model settings expose the four scheduler roles');
+        check(personalText.includes('自动回退') && !personalText.includes('未启用') && !personalText.includes('a/text') && !personalText.includes('b/vision'), 'personal scheduler roles show fallback hints without leaking system models');
         // Legacy 4-scene payload defaults missing scheduler roles to override (never implicit inherit) on save
         document.querySelector('#personal .card-head button').click(); await nextTick();
         check(personalSaved && ['scheduler_main', 'planner', 'verifier', 'audit'].every(r => personalSaved.scenes[r].mode === 'override' && personalSaved.scenes[r].models.length === 0), 'missing scheduler roles stay override+empty on save');
@@ -100,17 +100,13 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         check(personalSaved.scenes.audit.mode === 'inherit' && personalSaved.scenes.audit.models.length === 0, 'personal audit saves explicit inherit');
         personalState.config = { ...personalSaved, adminSceneReady: legacyPersonalConfig.adminSceneReady }; await nextTick();
         check(personalItems()[4].querySelector('select').value === 'user:my/sched' && personalItems()[5].querySelector('select').value === 'user:my/plan', 'reloaded personal scheduler selections persist');
-        check(personalItems()[6].textContent.includes('未启用') && personalItems()[7].textContent.includes('已复用管理员配置'), 'reloaded personal verifier and audit modes persist');
-        const toggle = document.querySelector('.scheduler-choice input');
+        check(personalItems()[6].textContent.includes('自动回退') && personalItems()[7].textContent.includes('已复用管理员配置'), 'reloaded personal verifier and audit modes persist');
         const saveButton = document.querySelector('.profile button.primary');
         const experiment = () => document.querySelector('.alignment-choice input');
-        check(!experiment(), 'experiment hidden on the old scheduler');
-        check(toggle && !toggle.checked && saveButton.disabled, 'old bot defaults to off and is editable by bot manager');
-        toggle.click(); await nextTick();
-        saveButton.click(); await nextTick();
-        check(draft?.useNewScheduler === true && !bot.useNewScheduler, 'save emits opt-in without mutating bot');
-        bot.useNewScheduler = true; await nextTick();
-        check(experiment() && !experiment().checked && saveButton.disabled, 'default off on new scheduler');
+        check(!document.querySelector('.scheduler-choice') && !document.querySelector('#profile').textContent.includes('使用新版调度器'), 'no scheduler switch');
+        check(experiment() && !experiment().checked && saveButton.disabled, 'alignment is independently opt-in');
+        bot.useNewScheduler = false; await nextTick();
+        check(experiment() && saveButton.disabled, 'stale profile does not hide alignment or mark the form dirty');
         experiment().click(); await nextTick();
         saveButton.click(); await nextTick();
         check(draft.experimentalAlignment === true && !bot.experimentalAlignment, 'only opt-in is sent');
@@ -120,15 +116,8 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         saveButton.click(); await nextTick();
         check(draft.experimentalAlignment === false && !('useNewScheduler' in draft), 'independent stop');
         bot.experimentalAlignment = false; await nextTick();
-        toggle.click(); await nextTick();
-        check(!experiment(), 'turning off parent hides experiment');
-        saveButton.click(); await nextTick();
-        check(draft?.useNewScheduler === false, 'bot manager can turn scheduler back off');
-        // External refresh updating useNewScheduler while local checkbox is untouched must sync cleanly without dirtying
-        bot.useNewScheduler = false; await nextTick();
-        check(!toggle.checked && saveButton.disabled, 'synced off state is clean');
-        bot.useNewScheduler = true; await nextTick();
-        check(toggle.checked && saveButton.disabled, 'passive external toggle syncs without false unsaved state');
+        bot.experimentalAlignment = true; await nextTick();
+        check(experiment().checked && saveButton.disabled, 'passive alignment refresh is clean');
         const panel = document.body.appendChild(document.createElement('div'));
         const updates = [], job = reactive({ id:'job', revision:2, status:'running', requirementHistory:[
           {version:1,revision:1,at:100,goal:'只统计已知页面'},

@@ -990,7 +990,7 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
       title: "真实任务会话",
       ownerId: "u1",
       employeeId: empId,
-      taskId: "t_iso_1",
+      asyncCoordinator: true, taskId: "t_iso_1",
       scene: "lightweight",
     });
     await engine.submitChat(taskSession.id, { role: "user", text: "执行任务排查", actorId: "u1" });

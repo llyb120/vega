@@ -33,7 +33,6 @@ async function fixture(t: TestContext) {
   const employee = await engine.employee.for((await engine.employee.create({ name: "Checkpoint", cwd: process.cwd() }, "owner")).id);
   const toggle = (useNewScheduler: boolean) => employee.control({ action: "settings", useNewScheduler },
     undefined, true, undefined, { source: "ui_control", actorId: "owner" });
-  await toggle(true);
   const queue = async (text: string, parentTaskId?: string, relation = "follow_up") => {
     const job = await employee.execute("", { action: "add", kind: "todo", text,
       ...(parentTaskId ? { parentTaskId, relation } : {}) });
@@ -149,16 +148,16 @@ test("two siblings in the same drain share only the committed prefix", async t =
   }
 });
 
-test("explicit forks and scheduler opt-out never inherit a prompt timeline", async t => {
+test("explicit forks are independent and stale settings cannot interrupt a follow-up", async t => {
   const { store, run, toggle } = await fixture(t);
   const root = await run("读配置");
   const fork = await run("独立方案", root.id, "fork");
   assert.equal((await store.session(fork.workSession!)).checkpointSeq, undefined);
   await toggle(false);
-  const legacy = await run("独立检查", root.id);
-  const session = await store.session(legacy.workSession!);
-  assert.ok(!session.asyncCoordinator && !session.checkpointSeq);
-  assert.equal((await (await Context.open(store, session.id)).messages()).some(m => m.name === "read"), false);
+  const next = await run("追加检查", root.id);
+  const session = await store.session(next.workSession!);
+  assert.ok(session.asyncCoordinator && session.checkpointSeq);
+  assert.equal((await (await Context.open(store, session.id)).messages()).some(m => m.name === "read"), true);
 });
 
 test("late host messages cannot move the checkpoint; only working notes carry over", async t => {
@@ -247,15 +246,18 @@ test("DM follows a unique conversation, respects explicit references and preserv
   assert.ok(independent > 1);
   assert.match((await ask({ taskRefs: [{ id: first.id, title: first.text }] })).split("[本次 # 显式引用任务] ").at(-1)!.slice(0, 100), new RegExp(first.id));
   await toggle(false);
-  assert.match((await ask({ topicTaskId: first.id })).split("[本次话题关联任务] ").at(-1)!.slice(0, 100), new RegExp(first.id));
+  assert.match((await ask({ topicTaskId: first.id })).split("[本次话题关联任务] ").at(-1)!.slice(0, 100), new RegExp(second.id));
 });
 
-test("switching a live BOT never promotes historical tasks or hides the original task chain", async t => {
-  const { employee, store, run, toggle, calls, audits } = await fixture(t);
-  await toggle(false);
-  const old = await run("核对旧版项目");
+test("follow-ups leave old deliveries immutable and keep mixed task chains accessible", async t => {
+  const { employee, store, run, toggle, queue, calls, audits } = await fixture(t);
+  await employee.updateProfile(p => { p.useNewScheduler = false; });
+  const id = await queue("核对旧版项目");
+  const archived = await store.newSession({taskId:id, employeeId:employee.employeeId, ownerId:"owner",scene:"lightweight",model:"p/main"});
+  await store.append(archived.id,{role:"user",text:"核对旧版项目"});
+  await employee.updateTask(id,t=>{Object.assign(t,{status:"done",workSession:archived.id,finishedAt:Date.now(),summary:"已核对"});});
+  const old = (await employee.findTask(id))!;
   const before = await store.messages(old.workSession!);
-  await toggle(true);
   const first = await run("补充迁移建议", old.id);
   const second = await run("继续修改建议", first.id);
   const legacy = (await employee.findTask(old.id))!;
@@ -278,12 +280,12 @@ test("switching a live BOT never promotes historical tasks or hides the original
   await toggle(false);
   const next = await run("关闭后继续检查", second.id);
   const session = await store.session(next.workSession!);
-  assert.ok(!next.continuousDelivery && !session.asyncCoordinator && !session.checkpointSeq);
-  assert.equal(conversationTip(second, [...tasks, next]).id, second.id);
-  assert.equal(audits.length, 2);
+  assert.ok(next.continuousDelivery && session.asyncCoordinator && session.checkpointSeq);
+  assert.equal(conversationTip(second, [...tasks, next]).id, next.id);
+  assert.equal(audits.length, 3);
   const request = (id: string) => calls.find(c => c.id === id)!;
-  assert.equal(request(next.workSession!).defs, request(old.workSession!).defs);
-  assert.equal(request(next.workSession!).system, request(old.workSession!).system);
+  assert.equal(request(next.workSession!).defs, request(first.workSession!).defs);
+  assert.equal(request(next.workSession!).system, request(first.workSession!).system);
 });
 
 test("operator owners can run continuous deliveries with checkpoints", async t => {

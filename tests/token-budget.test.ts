@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -903,6 +904,7 @@ test("Employee scheduler pauses dispatch while tripped without fault penalty and
   const { store, engine } = await createTestEngine(t, ":memory:", makeConfig(llm.url));
   engine.employee.closed = false;
 
+  await workerOwner(store, "alice");
   const created = await engine.employee.create({ name: "预算测试员", cwd: workDir }, "alice");
   const emp = await engine.employee.for(created.id);
 

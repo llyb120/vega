@@ -38,7 +38,7 @@ async function fixture(t: TestContext, workKind = "general", text = "请写一�
   const chat = await emp.chat("owner");
   const id: string = (await emp.execute("", {action:"add",kind:"todo",text,workKind})).value.id;
   const settings = (flags: Record<string,unknown>, who = actor) => emp.control({action:"settings", ...flags}, undefined, true, undefined, who);
-  const enable = () => settings({useNewScheduler:true,experimentalAlignment:true});
+  const enable = () => settings({experimentalAlignment:true});
   const run = async () => {
     await emp.update(s => { emp.task(s,id).status = "running"; });
     emp.busy.set(id, {computer:false,session:""});
@@ -54,7 +54,7 @@ async function fixture(t: TestContext, workKind = "general", text = "请写一�
 test("per-BOT experiment requires an active manager, normalizes off and cannot be smuggled into creation", async t => {
   const {settings,emp,enable,store} = await fixture(t);
   assert(!((await emp.profile()).experimentalAlignment));
-  await assert.rejects(settings({experimentalAlignment:true}), /新版调度器/);
+  await emp.updateProfile(profile => { profile.useNewScheduler = false; });
   await assert.rejects(settings({useNewScheduler:true,experimentalAlignment:"yes"}), /布尔值/);
   assert(!(await emp.profile()).useNewScheduler);
   await assert.rejects(settings({experimentalAlignment:false},{...actor,actorId:"outsider"}), /管理权限/);
@@ -62,16 +62,17 @@ test("per-BOT experiment requires an active manager, normalizes off and cannot b
   await enable();
   assert((await emp.profile()).experimentalAlignment);
   await settings({useNewScheduler:false});
-  await settings({useNewScheduler:true});
+  assert((await emp.profile()).experimentalAlignment);
+  await settings({experimentalAlignment:false});
   assert(!(await emp.profile()).experimentalAlignment);
   await store.run("UPDATE web_users SET role='viewer' WHERE id='owner'");
   await assert.rejects(settings({experimentalAlignment:true}), /管理权限/);
 });
 
-for (const mode of ["legacy","v2","trial"]) test("simple work stays single-turn and gated: " + mode,async t => {
+for (const mode of ["default","old-client","trial"]) test("simple work stays single-turn and gated: " + mode,async t => {
   const {engine,enable,settings,run,store,notices} = await fixture(t);
   if (mode === "trial") await enable();
-  if (mode === "v2") await settings({useNewScheduler:true});
+  if (mode === "old-client") await settings({useNewScheduler:false});
   let turns = 0, offered = false, guided = false;
   engine.providers.chat = async (_model,_system,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene) => {
     if(scene === "delivery-review") return {role:"assistant",text:fixtureReview(rows.at(-1)!.text!, {passed:true,basis:"answer",refs:[],missing:[]})};
@@ -291,7 +292,7 @@ test("a genuine choice waits once, answer supersedes the proposal and only the c
   assert.equal((await notices()).length,1);
 });
 
-for (const key of ["useNewScheduler","experimentalAlignment"]) test("turning off "+key+" disables an opted-in worker without changing the cached prefix",async t=>{
+test("turning off experimentalAlignment disables an opted-in worker without changing the cached prefix",async t=>{
   const {engine,enable,settings,run,store,emp,id,notices,log}=await fixture(t);
   await enable();
   let main=0, packet:any;
@@ -302,7 +303,7 @@ for (const key of ["useNewScheduler","experimentalAlignment"]) test("turning off
     switch(++main){
       case 1: return call("first","task_progress",{message:"初步理解",alignment:interpretation});
       case 2: {
-        await settings({[key]:false});
+        await settings({experimentalAlignment:false});
         return call("late","task_progress",{message:"过期回执",alignment:update});
       }
       case 3: return done();

@@ -23,8 +23,8 @@ export type RequirementVersion = Understanding & {
   question?: string;
 };
 
-export function alignmentEnabled(profile?: Pick<EmployeeProfile, "useNewScheduler" | "experimentalAlignment">) {
-  return profile?.useNewScheduler === true && profile.experimentalAlignment === true;
+export function alignmentEnabled(profile?: Pick<EmployeeProfile, "experimentalAlignment">) {
+  return profile?.experimentalAlignment === true;
 }
 export function requirementView<T extends Obj>(task: T, enabled: boolean, compact = false): T {
   if (!task.requirementHistory?.length) return task;

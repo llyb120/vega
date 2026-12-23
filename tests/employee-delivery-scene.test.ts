@@ -1,3 +1,5 @@
+import { fixturePacket } from "./model-text-fixture";
+import { workerOwner, withReviewer } from "./worker-fixture";
 // Regressions from a real task export: a design task whose full body was written (twice) but delivered as a
 // summary only (task_complete deliverableRefs=[]), and a computer phase whose caller work was lost after a 429.
 import { test } from "node:test";
@@ -18,6 +20,7 @@ async function fixture(scenes = { lightweight: ["p/light"], coding: ["p/code"], 
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { model: "p/code", scenes, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
+  await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Delivery employee" }, "owner")).id);
   const chat = await employee.chat("owner");
   const driver: string[] = [];
@@ -57,6 +60,10 @@ const withModel = (engine: Engine) => {
   engine.providers.chat = (async (model: any, ...rest: any[]) => ({ model: model.selection, ...(await (inner as any)(model, ...rest)) })) as any;
 };
 const count = (text: string, part: string) => text.split(part).length - 1;
+const expertReceipt = (messages: { role: string; text?: string }[]) => {
+  const event = messages.findLast(m => m.role === "user" && m.text?.includes("[专家回执"))!.text!;
+  return fixturePacket(event.slice(event.indexOf("\n") + 1));
+};
 const lastTool = (messages: any[], name: string) => messages.findLast(m => m.role === "tool" && m.name === name);
 
 test("task resolves screenshot references before storing the report and delivering its evidence", async () => {
@@ -64,7 +71,7 @@ test("task resolves screenshot references before storing the report and deliveri
   let phase = 0, url = "";
   try {
     const job = await add("截图并交付验证报告");
-    engine.providers.chat = async () => {
+    engine.providers.chat = withReviewer(async () => {
       if (++phase === 1) {
         const session = await store.session(employee.task(await employee.state(), job.id).workSession);
         const name = "a".repeat(32) + "-0.webp";
@@ -77,7 +84,7 @@ test("task resolves screenshot references before storing the report and deliveri
         summary: "已验证页面",
         evidence: `已确认：![截图](<${url.split("/").at(-1)}>)`,
       }, `${"已验证页面正常。".repeat(20)}\n\n![页面截图](<${wrong}>)`);
-    };
+    });
     withModel(engine);
     const done = await segment(job);
     const history = await store.messages(done.workSession);
@@ -100,7 +107,7 @@ test("replanned task checks the original outline, waits for clarification, then 
   try {
     await employee.control({ action: "settings", instruction: "需求有疑问先在对应单中联系创建人" });
     const job = await add("澄清需求后开发并验证");
-    engine.providers.chat = async (_model, _system, messages) => {
+    engine.providers.chat = withReviewer(async (_model, _system, messages) => {
       phase++;
       if (phase === 1) return call("plan-1", "task_progress", { message: "阅读需求", plan: steps });
       if (phase === 2) return call("plan-2", "task_progress", { message: "调整计划", plan: [steps[0], { content: "建议用户澄清", status: "completed" }] });
@@ -120,7 +127,7 @@ test("replanned task checks the original outline, waits for clarification, then 
       }
       if (phase === 7) return call("complete-3", "task_complete", { evidence: "回复、提交和测试回执已核对", summary: "澄清、开发和验证已完成", deliverableRefs: [], outlineReview: [...steps.slice(1).map(step => ({ requirement: step.content, status: "met", evidence: "回复、提交和测试回执" })), { requirement: "建议用户澄清", status: "not_applicable", evidence: "已在需求单联系并收到回复" }] });
       throw Error("unexpected phase " + phase);
-    };
+    });
     withModel(engine);
     const waiting = await segment(job);
     assert.equal(waiting.status, "deferred");
@@ -136,19 +143,20 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
   const { store, engine, employee, driver, add, segment, deliveries } = await fixture();
   const selected: string[] = [];
   let phase = 0, bodySeq = 0;
-  engine.providers.chat = async (model, _system, messages, definitions) => {
+  engine.providers.chat = withReviewer(async (model, _system, messages, definitions) => {
     selected.push(model.selection);
     phase++;
     if (phase === 1) return plan("in_progress", "pending");
-    if (phase === 2) return call("enter", "browser_agent", { task: "只读勘察 TAPD 与 DataBrain 并截图" });
+    if (phase === 2) return call("enter", "delegate", { scene: "computer", task: "只读勘察 TAPD 与 DataBrain 并截图" });
     // First browser_agent attempt hits a non-retryable quota error; coordinator gets structured error receipt without losing lightweight state.
     if (phase === 3) { assert.equal(model.selection, "p/vision"); throw new ProviderError("rate_limit_reached HTTP 429", 400); }
     if (phase === 4) {
       assert.equal(model.selection, "p/light", "coordinator remains in lightweight after specialist error");
-      const errReceipt = lastTool(messages, "browser_agent");
-      assert(errReceipt.error && errReceipt.text.includes("rate_limit_reached"), errReceipt.text);
-      const errParsed = JSON.parse(errReceipt.text.replace(/^\[m\d+\]\s*/, ""));
-      return call("retry-browser", "browser_agent", { task: "重新只读勘察 TAPD 与 DataBrain 并截图", resumePhase: errParsed.phaseSession });
+      const failed = expertReceipt(messages);
+      assert.equal(failed.status, "error");
+      assert.match(failed.result, /管理员配置的模型服务调用失败/);
+      assert.doesNotMatch(failed.result, /rate_limit_reached/);
+      return call("retry-browser", "send_message", { target: failed.workId, message: "重新只读勘察 TAPD 与 DataBrain 并截图" });
     }
     if (phase === 5) {
       assert.equal(model.selection, "p/vision");
@@ -159,7 +167,7 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
     if (phase === 6) return { role: "assistant", text: "浏览器勘察完成：7 张截图已保存。" };
     if (phase === 7) {
       assert.equal(model.selection, "p/light", "coordinator receives structured browser receipt");
-      const receipt = JSON.parse(lastTool(messages, "browser_agent").text.replace(/^\[m\d+\]\s*/, ""));
+      const receipt = expertReceipt(messages);
       assert.equal(receipt.status, "completed");
       assert(receipt.result.includes("7 张截图已保存"));
       assert(receipt.phaseSession);
@@ -184,7 +192,7 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
       return call("c3", "employee", { action: "complete", deliverableRef: [bodySeq], text: "证据：TAPD 与 DataBrain 只读核对。", summary: "方案已交付。" });
     }
     throw Error("unexpected extra model turn " + phase);
-  };
+  });
   withModel(engine);
   try {
     let job = await segment(await add("根据需求单重新设计测试用例，交付完整方案与截图，不仅给摘要"));
@@ -222,7 +230,7 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
 test("stopped legacy computer task resumes without reviving retired caller work", async () => {
   const { store, engine, employee, driver, add, segment, deliveries } = await fixture();
   let phase = 0, work = "", stopping: Promise<unknown> | undefined;
-  engine.providers.chat = async (model, _system, messages) => {
+  engine.providers.chat = withReviewer(async (model, _system, messages) => {
     phase++;
     if (phase === 1) {
       work = (await employee.state()).tasks[0].workSession!;
@@ -230,24 +238,28 @@ test("stopped legacy computer task resumes without reviving retired caller work"
       while ((await employee.state()).tasks[0].status !== "stopped") await new Promise(resolve => setTimeout(resolve, 5));
       throw Object.assign(new Error("aborted"), { name: "AbortError" });
     }
-    if (phase === 2) { assert.equal(model.selection, "p/vision"); return call("shot", "chrome", { operation: "status" }); }
+    if (phase === 2) { assert.equal(model.selection, "p/light"); return call("inspect", "read", { path: process.cwd() + "/package.json", _workKind: "general" }); }
     if (phase === 3) return plan("completed");
     if (phase === 4) {
-      assert.equal(model.selection, "p/vision");
+      assert.equal(model.selection, "p/light");
       assert(!messages.some(m => m.text?.includes("task_complete was not executed")));
       return { role: "assistant", text: BODY, calls: [{ id: "done", ...employeeCall({ action: "complete", text: "清单已写出。", summary: "清单已交付。" }) }] };
     }
     throw Error("unexpected extra model turn " + phase);
-  };
+  });
   withModel(engine);
   try {
-    const added = await add("截图后写出完整测试清单");
+    const added = await add("根据已有截图写出完整测试清单");
+    await employee.update(state => { employee.task(state, added.id).cwd = process.cwd(); });
     const legacy = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: added.id, ownerId: "owner", scene: "computer", model: "p/vision", sceneStack: [{ scene: "lightweight", model: "p/light", resume: "回到原场景写出完整清单正文" }] });
     await employee.update(state => { employee.task(state, added.id).workSession = legacy.id; });
     let job = await segment(employee.task(await employee.state(), added.id));
     await stopping;
     assert.equal(job.status, "stopped");
-    assert.equal((await store.session(work)).sceneStack?.[0]?.resume, "回到原场景写出完整清单正文", "stop keeps the caller frame");
+    assert.equal(job.legacyWorkSession, legacy.id);
+    assert.notEqual(work, legacy.id);
+    assert.equal((await store.session(work)).sceneStack, undefined);
+    assert.equal((await store.session(legacy.id)).sceneStack?.[0]?.resume, "回到原场景写出完整清单正文");
     await assert.rejects(
       employee.control({ action: "resume", id: job.id, text: "请继续" }),
       /已停止的任务不可原地恢复/,
@@ -262,20 +274,21 @@ test("stopped legacy computer task resumes without reviving retired caller work"
     job = await segment(employee.task(await employee.state(), job.id));
     assert.equal(job.status, "done");
     assert.equal(phase, 4);
-    assert.equal(driver.length, 1);
+    assert.equal(driver.length, 0, "no historical browser command was replayed");
+    assert.equal(job.workSession, work);
     assert.equal(job.deliverable, BODY, "text written in the same message as task_complete is the delivered body");
     assert.equal((await store.messages(work)).filter(m => m.name === "task_complete" && !m.error).length, 1);
     assert.equal((await deliveries()).length, 1);
-    assert.equal((await store.session(work)).scene, "computer");
+    assert.equal((await store.session(work)).scene, "lightweight");
   } finally { await engine.close(); await store.close(); }
 });
 
 test("no caller work: isolated browser_agent returns evidence and coordinator delivers directly (shared model config)", async () => {
   const { store, engine, add, segment, deliveries } = await fixture({ lightweight: ["p/vision"], coding: ["p/code"], computer: ["p/vision"] });
   let phase = 0;
-  engine.providers.chat = async (_model, _system, _messages, definitions) => {
+  engine.providers.chat = withReviewer(async (_model, _system, _messages, definitions) => {
     phase++;
-    if (phase === 1) return call("enter", "browser_agent", { task: "打开页面核实" });
+    if (phase === 1) return call("enter", "delegate", { scene: "computer", task: "打开页面核实" });
     if (phase === 2) {
       assert(!definitions.some((d: any) => d.name === "bash" || d.name === "task_complete"));
       return call("status", "chrome", { operation: "status" });
@@ -284,7 +297,7 @@ test("no caller work: isolated browser_agent returns evidence and coordinator de
     if (phase === 4) return plan("completed");
     if (phase === 5) return call("done", "employee", { action: "complete", deliverableRef: [], text: "已打开并核实标题。", summary: "页面已打开。" });
     throw Error("unexpected extra model turn " + phase);
-  };
+  });
   withModel(engine);
   try {
     const job = await segment(await add("打开页面核实标题"));
@@ -300,40 +313,43 @@ test("no caller work: isolated browser_agent returns evidence and coordinator de
   } finally { await engine.close(); await store.close(); }
 });
 
-test("legacy sceneStack: a plain reply mid-computer without caller work keeps the browser phase and its return scene for the next run", async () => {
+test("legacy sceneStack: clarification stays in the new coordinator and leaves the historical browser frame intact", async () => {
   const { store, engine, employee, add, segment } = await fixture();
   let phase = 0;
-  engine.providers.chat = async (model, _system, messages) => {
+  engine.providers.chat = withReviewer(async (model, _system, messages) => {
     phase++;
-    if (phase === 1) return { role: "assistant", text: "页面加载中。" };
+    if (phase === 1) return call("wait", "task_ask_user", { question: "打开哪一页？" });
     if (phase === 2) {
-      assert.equal(model.selection, "p/vision", "browser capability is not hidden mid-work");
+      assert.equal(model.selection, "p/light");
       assert.doesNotMatch(JSON.stringify(messages), /任务交付后会话自动恢复到「lightweight」/);
       return plan("completed");
     }
     if (phase === 3) return call("done", "employee", { action: "complete", text: "已打开。", summary: "已打开。" });
     throw Error("unexpected extra model turn " + phase);
-  };
+  });
   withModel(engine);
   try {
     const added = await add("打开页面");
     const legacy = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: added.id, ownerId: "owner", scene: "computer", model: "p/vision", sceneStack: [{ scene: "lightweight", model: "p/light" }] });
     await employee.update(state => { employee.task(state, added.id).workSession = legacy.id; });
     let job = await segment(employee.task(await employee.state(), added.id));
-    assert.notEqual(job.status, "done");
-    assert.equal((await store.session(job.workSession!)).scene, "computer");
-    assert.equal((await store.session(job.workSession!)).sceneStack?.[0]?.scene, "lightweight");
-    await employee.update(state => { const t = employee.task(state, job.id); t.status = "queued"; t.nextCheckAt = 0; });
+    const current = job.workSession!;
+    assert.equal(job.legacyWorkSession, legacy.id);
+    assert.notEqual(current, legacy.id);
+    assert.equal((await store.session(current)).scene, "lightweight");
+    assert.equal((await store.session(current)).sceneStack, undefined);
+    await employee.control({ action: "answer", id: job.id, text: "第一页" });
     job = await segment(employee.task(await employee.state(), job.id));
     assert.equal(job.status, "done");
-    assert.equal((await store.session(job.workSession!)).scene, "computer");
+    assert.equal(job.workSession, current);
+    assert.equal((await store.session(legacy.id)).sceneStack?.[0]?.scene, "lightweight");
   } finally { await engine.close(); await store.close(); }
 });
 
-test("legacy sceneStack: returning to a caller scene whose models were removed says so once and continues in place without looping", async () => {
+test("legacy sceneStack: removing a caller model does not reactivate the old scene", async () => {
   const { store, engine, employee, add, segment } = await fixture();
   let phase = 0;
-  engine.providers.chat = async (model, _system, messages) => {
+  engine.providers.chat = withReviewer(async (model, _system, messages) => {
     phase++;
     if (phase === 1) {
       const config = await engine.config(); config.scenes!.lightweight = []; await store.put("config", config);
@@ -341,7 +357,7 @@ test("legacy sceneStack: returning to a caller scene whose models were removed s
     }
     if (phase === 2) return call("done", "employee", { action: "complete", deliverableRef: [], text: "结论已整理。", summary: "完成。" });
     throw Error("unexpected extra model turn " + phase);
-  };
+  });
   withModel(engine);
   try {
     const added = await add("截图并整理结论");
@@ -351,7 +367,9 @@ test("legacy sceneStack: returning to a caller scene whose models were removed s
     assert.equal(job.status, "done");
     assert.equal(phase, 2);
     const session = await store.session(job.workSession!);
-    assert.equal(session.scene, "computer", "retired caller frames cannot switch models");
+    assert.equal(session.scene, "lightweight", "retired caller frames cannot switch models");
+    assert.equal(job.legacyWorkSession, legacy.id);
+    assert.equal((await store.session(legacy.id)).scene, "computer");
   } finally { await engine.close(); await store.close(); }
 });
 

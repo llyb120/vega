@@ -353,11 +353,13 @@ export type Session = {
   modelTextV1?: true;
   /** First sequential message rendered as text after inheriting a legacy prefix. */
   modelTextFromSeq?: number;
-  /** Frozen on new-scheduler work sessions. Old roots can carry a historical, inert #80 stamp. */
+  /** Only an explicitly configured external CLI may handle coding for this coordinator. */
+  codingCli?: "codex" | "antigravity";
+  /** Frozen on coordinator work sessions. Old roots can carry a historical, inert #80 stamp. */
   codingAdvisersV1?: true;
   /** Version the protocol per task; existing work keeps its original advisor prompts. */
   codingDesignV2?: true;
-  /** Frozen task tool capability. Runtime use also requires both live BOT settings. */
+  /** Frozen task tool capability. Runtime use also requires the live BOT experiment. */
   alignmentV1?: true;
   /** Keep the advertised command window stable across restarts, including pre-upgrade sessions. */
   frozenBashYieldSecs?: number;
@@ -1965,7 +1967,7 @@ export class Store {
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
     const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
-      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, codingDesignV2: undefined, alignmentV1: undefined, modelTextV1: undefined, modelTextFromSeq: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
+      const copy = await this.newSession({ ...source, codingAdvisersV1: undefined, codingDesignV2: undefined, alignmentV1: undefined, codingCli: undefined, modelTextV1: undefined, modelTextFromSeq: undefined, asyncCoordinator: undefined, advisorRolesFrozen: undefined, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, scheduleTemplateId: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
       const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];

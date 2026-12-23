@@ -42,6 +42,7 @@ function gate() {
 
 async function makeHarness() {
   const store = await Store.open(":memory:");
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "operator", 0, Date.now(), 0);
   const prompts: string[] = [];
   const cancelled: string[] = [];
   const sessions: string[] = [];
@@ -359,7 +360,7 @@ test("Option B control semantics: template stop cascades, child stop preserves t
 
     // 1. Start child #1 and stop ONLY child #1 -> template remains deferred!
     await box.employee.tick(created.schedule!.dueAt);
-    await until(() => started === 1);
+    await until(() => started === 1 && box.taskIds.length === 1);
     const child1Id = box.taskIds[0];
     const stopChild = await box.employee.control({ action: "stop", id: child1Id });
     assert.match(stopChild.next || "", /周期定时模板/);

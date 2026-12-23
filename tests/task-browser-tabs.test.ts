@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -57,6 +58,7 @@ async function fixture(t: TestContext) {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
+  await workerOwner(store, "alice");
   const employee = await engine.employee.for((await engine.employee.create({ name: "Tab owner" }, "alice")).id);
   const bridge = new BrowserFixture(), chrome = new Chrome(store, bridge, "");
   engine.browsers.get = async () => chrome;
@@ -221,11 +223,15 @@ test("a verified task completion triggers cleanup through the real scheduler lif
   const config = { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { model: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } } };
   await f.store.put("config", config);
   let step = 0;
-  f.engine.providers.chat = async () => {
-    if (step++ === 0) return { role: "assistant", calls: [{ id: "open", ...chromeCall({ operation: "open", url: "https://task.test/", observe: "none" }) }] };
+  f.engine.providers.chat = withReviewer(async (_model, _sys, rows, defs) => {
+    if (defs.some(d => d.name === "browser_tabs")) {
+      if (!rows.some(m => m.callId === "open")) return { role: "assistant", calls: [{ id: "open", ...chromeCall({ operation: "open", url: "https://task.test/", observe: "none" }) }] };
+      return { role: "assistant", text: "页面已打开" };
+    }
+    if (step++ === 0) return { role:"assistant", calls:[{id:"inspect",name:"delegate",arguments:{scene:"computer",task:"open page"}}] };
     if (step === 2) return { role: "assistant", calls: [{ id: "progress", ...employeeCall({ action: "progress", text: "verified", plan: [{ content: "check page", status: "completed" }] }) }] };
     return { role: "assistant", calls: [{ id: "done", ...employeeCall({ action: "complete", deliverableRef: [], text: "page verified", summary: "页面已核验。" }) }] };
-  };
+  });
   f.employee.busy.set(work.id, { computer: false, session: work.session.id });
   await f.employee.run(f.employee.task(await f.employee.state(), work.id));
   assert.equal(f.employee.task(await f.employee.state(), work.id).status, "done");
@@ -696,13 +702,13 @@ test("browser_agent preserves tabs on soft budget checkpoint and on login-page e
     },
   });
 
-  // 1) Soft budget checkpoint keeps non-shared phase tab open for resumePhase (legacy non-asyncCoordinator task).
+  // 1) Soft budget checkpoint keeps non-shared phase tab open for resumePhase.
   f.engine.phaseWatchdogOptions = { maxTokens: 1000, maxDurationMs: 0 };
   const ckptTaskId = (await f.employee.execute("", { action: "add", kind: "todo", text: "checkpoint task" })).value.id;
   const ckptParent = await f.store.newSession({
     ownerId: "alice",
     employeeId: f.employee.employeeId,
-    taskId: ckptTaskId,
+    asyncCoordinator: true, taskId: ckptTaskId,
     cwd: process.cwd(),
     scene: "lightweight",
     model: "p/m",
@@ -713,7 +719,7 @@ test("browser_agent preserves tabs on soft budget checkpoint and on login-page e
   f.engine.providers.chat = async (_m, _sys, _msgs, _defs, _sig, _emit, sessId) => {
     if (sessId === ckptParent.id) {
       p1++;
-      if (p1 === 1) return { role: "assistant", calls: [{ id: "b-ckpt", name: "browser_agent", arguments: { task: "check course" } }] };
+      if (p1 === 1) return { role: "assistant", calls: [{ id: "b-ckpt", name: "delegate", arguments: { scene: "computer", task: "check course" } }] };
       return { role: "assistant", text: "got checkpoint" };
     }
     c1++;
@@ -727,10 +733,9 @@ test("browser_agent preserves tabs on soft budget checkpoint and on login-page e
     return { role: "assistant", text: "Checkpoint: still in progress on created-1, resume with resumePhase.", usage: { input: 100, output: 30, totalTokens: 130 } };
   };
   await f.engine.run(ckptParent.id, { role: "user", text: "start" });
-  const ckptReceiptMsg = (await f.store.messages(ckptParent.id)).find((m) => m.role === "tool" && m.callId === "b-ckpt");
+  const ckptReceiptMsg = (await f.store.messages(ckptParent.id)).find(m => m.phaseWork?.stage);
   assert.ok(ckptReceiptMsg);
-  const ckptReceipt = JSON.parse(ckptReceiptMsg.text!);
-  assert.equal(ckptReceipt.checkpointed, true);
+  assert.match(ckptReceiptMsg.text!, /checkpoint|检查点|Checkpoint/i);
   assert.equal(f.bridge.closed.length, 0, "checkpointed browser_agent must not close its tab before resumePhase");
   assert(f.bridge.tabs.some((tab) => tab.tag === "created-1"));
 
@@ -740,7 +745,7 @@ test("browser_agent preserves tabs on soft budget checkpoint and on login-page e
   const loginParent = await f.store.newSession({
     ownerId: "alice",
     employeeId: f.employee.employeeId,
-    taskId: loginTaskId,
+    asyncCoordinator: true, taskId: loginTaskId,
     cwd: process.cwd(),
     scene: "lightweight",
     model: "p/m",
@@ -751,7 +756,7 @@ test("browser_agent preserves tabs on soft budget checkpoint and on login-page e
   f.engine.providers.chat = async (_m, _sys, _msgs, _defs, _sig, _emit, sessId) => {
     if (sessId === loginParent.id) {
       p2++;
-      if (p2 === 1) return { role: "assistant", calls: [{ id: "b-login", name: "browser_agent", arguments: { task: "check login page" } }] };
+      if (p2 === 1) return { role: "assistant", calls: [{ id: "b-login", name: "delegate", arguments: { scene: "computer", task: "check login page" } }] };
       return { role: "assistant", text: "asking user to login" };
     }
     c2++;

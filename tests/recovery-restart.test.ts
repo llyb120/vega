@@ -1,3 +1,4 @@
+import { workerOwner } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
@@ -149,6 +150,7 @@ test("root start() finishes recovering all employees before scheduler ticks, pre
   const root = new Employee(store, vault, runtime);
   root.closed = true;
   try {
+    await workerOwner(store, "u1");
     await root.update((s) => { s.ownerId = "u1"; });
     const memberProfile = await root.create({ name: "情报开发测试" }, "u1");
     const member = await root.for(memberProfile.id);
@@ -297,6 +299,7 @@ test("when start() or tick() hits the restart-storm cap and moves a task to wait
 
 async function createLiveEngineFixture() {
   const store = await Store.open(":memory:");
+  await workerOwner(store, "u1");
   await store.put("models.dev", { at: Date.now(), data: {} });
   await store.put("config", {
     model: "p/m",

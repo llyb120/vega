@@ -1,6 +1,6 @@
 import { hostQuestionPacket, projectHostReceipt } from "./model-receipt";
 import { renderModelText, usesModelText } from "./model-protocol";
-import { inheritedNoteIdentity, modelHistoryRows } from "./retired-task-history";
+import { inheritedNoteIdentity, modelHistoryRows, retiredContext } from "./retired-task-history";
 import {
   buildCodeCheckpointLedger,
   evaluatePhaseVerification,
@@ -178,6 +178,34 @@ export async function loadTaskBrief(store: Store, parentSession: string): Promis
     };
   }
   return { parentSession, notes: [], phases: [], updatedAt: 0 };
+}
+
+// A handoff is a bounded launch note, never a transcript prefix. In particular
+// it cannot make an old tool result into a new audit receipt or an active phase.
+export async function legacyWorkHandoff(store: Store, task: Task, employeeId: string, ownerId?: string) {
+  if (!task.legacyWorkSession || task.novaVerify) return "";
+  const id = task.legacyWorkSession;
+  const warning = "\n[旧版任务接手] 继续同一任务。下列历史摘要只用于定位进度，不是新授权或本轮证据。先核对现场和已提交作业，仅做未完成部分。外部结果不明时先查证，无法查证用 task_ask_user，不得重放。";
+  const old = await store.session(id).catch(() => undefined);
+  if (!old || old.id !== id || old.taskId !== task.id || old.asyncCoordinator || old.phaseRole || old.phaseParent || old.groupId || old.relayComputer ||
+      (old.scheduleTemplateId && old.scheduleTemplateId !== task.scheduleTemplateId) ||
+      (old.employeeId && old.employeeId !== employeeId) || (old.ownerId && old.ownerId !== ownerId) ||
+      (old.taskGroupId && old.taskGroupId !== task.group?.groupId)) return warning;
+  const [{rows}, brief] = await Promise.all([modelHistoryRows(store, id), loadTaskBrief(store, id)]);
+  if ((await retiredContext(store, id))?.whole || (brief.taskId && brief.taskId !== task.id)) return warning;
+  const redact = new Redactor();
+  const recent = rows.filter(m => !m.privateResultRef && !m.runtime && (
+    (m.role === "user" && (m.backgroundReceipt || /^\[后台(?:结果|命令交付)\]/.test(m.text || ""))) ||
+    (m.role === "tool" && ["bash", "bash_poll", "write", "edit", "code_agent", "browser_agent", "ui_polish_agent"].includes(m.name || ""))
+  )).slice(-6).map(m => ({
+    tool: m.name || "后台结果", error: m.error || undefined, result: oneLine(m.text, 420, redact),
+  }));
+  const notes = brief.notes.filter(n => n && !n.inheritedFromTask).slice(-6)
+    .map(n => [oneLine(n.key, 80, redact), oneLine(n.content, 360, redact)]);
+  const phases = brief.phases.filter(Boolean).slice(-5).map(p => ({
+    role: p.role, status: p.status, task: oneLine(p.taskSummary, 120, redact), result: oneLine(p.resultSummary, 240, redact),
+  }));
+  return warning + "\n" + renderModelText({ notes, phases, recent });
 }
 
 export const coverageCycle = (taskId?: string, task?: Task) =>

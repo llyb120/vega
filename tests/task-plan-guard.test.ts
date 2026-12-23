@@ -935,7 +935,7 @@ function mockEngineForTools(store: Store, employee: Employee) {
 test("全量覆写基线计划立刻告警，getActivePlanSummary 与 compress 折叠回执均保留生效计划", async () => {
   const { store, employee, id } = await fixture();
   try {
-    const work = await store.newSession({ cwd: process.cwd(), scene: "lightweight", employeeId: employee.employeeId, taskId: id });
+    const work = await store.newSession({ cwd: process.cwd(), scene: "lightweight", employeeId: employee.employeeId, taskId: id, asyncCoordinator: true });
     await employee.update((state) => {
       const t = employee.task(state, id);
       t.status = "running";

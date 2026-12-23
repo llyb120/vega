@@ -228,6 +228,7 @@ test("Tools exposure: browser_agent gets read-only ui_capture_element + ui_sampl
     phaseRole: "ui_polish_agent",
   });
   const coordSession = await store.newSession({
+    asyncCoordinator: true,
     cwd: process.cwd(),
     scene: "lightweight",
     employeeId: "e1",
@@ -258,11 +259,11 @@ test("Tools exposure: browser_agent gets read-only ui_capture_element + ui_sampl
   }
   assert.deepEqual([...UI_POLISH_READONLY_TOOLS].sort(), ["ui_capture_element", "ui_sample_pixels"]);
 
-  // Coordinator gets none of the ui_* tools directly, and its ui_polish_agent prompt mentions $TMPDIR
+  // The coordinator can delegate UI inspection without receiving the UI tools directly.
   assert.ok(!coordNames.includes("ui_capture_element"));
   assert.ok(!coordNames.includes("ui_sample_pixels"));
-  const uiAgentDef = (await coordTools.definitions()).find((d) => d.name === "ui_polish_agent");
-  assert.ok(uiAgentDef?.description.includes("$TMPDIR"), "tools.ts ui_polish_agent description must use $TMPDIR");
+  const uiAgentDef = (await coordTools.definitions()).find((d) => d.name === "delegate");
+  assert.ok(uiAgentDef?.parameters.properties.scene.enum.includes("ui_polish"));
 
   // browser_agent can run ui_sample_pixels(image=...) on an archived task image without opening Chrome
   const png = await makePng(40, 40, (buf, w, h) => {

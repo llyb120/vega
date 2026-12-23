@@ -19,15 +19,13 @@ const props = defineProps({
 });
 const emit = defineEmits(["save", "toggle-sleep", "save-sleep-schedule", "copy", "delete", "reset", "avatar", "cancel", "dirty"]);
 
-const useNewScheduler = ref(false);
 const experimentalAlignment = ref(false);
-const alignmentEnabled = (emp) => emp?.useNewScheduler === true && emp?.experimentalAlignment === true;
+const alignmentEnabled = (emp) => emp?.experimentalAlignment === true;
 let lastSyncedAlignment = false;
 const draftName = ref("");
 const draftInstruction = ref("");
 const leaveConfirm = ref(false);
 let savedRef = null;
-let lastSyncedUseNewScheduler = false;
 
 const draftSleepEnabled = ref(DEFAULT_SLEEP_SCHEDULE.enabled);
 const draftSleepStart = ref(DEFAULT_SLEEP_SCHEDULE.start);
@@ -53,8 +51,6 @@ function isScheduleDraftModifiedFromSync() {
 }
 
 function syncFromProp() {
-  lastSyncedUseNewScheduler = props.employee?.useNewScheduler === true;
-  useNewScheduler.value = lastSyncedUseNewScheduler;
   lastSyncedAlignment = alignmentEnabled(props.employee);
   experimentalAlignment.value = lastSyncedAlignment;
   draftName.value = props.employee?.name ?? "";
@@ -71,8 +67,7 @@ function syncSleepScheduleFromProp() {
 }
 
 const dirty = computed(() =>
-  useNewScheduler.value !== (props.employee?.useNewScheduler === true) ||
-  (useNewScheduler.value && experimentalAlignment.value) !== alignmentEnabled(props.employee) ||
+  experimentalAlignment.value !== alignmentEnabled(props.employee) ||
   draftName.value !== (props.employee?.name ?? "") ||
   draftInstruction.value !== (props.employee?.instruction ?? ""),
 );
@@ -174,19 +169,14 @@ watch(() => props.employee?.id, () => {
 }, { immediate: true });
 
 watch(
-  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.useNewScheduler, props.employee?.experimentalAlignment],
+  () => [props.employee, props.employee?.name, props.employee?.instruction, props.employee?.experimentalAlignment],
   ([emp]) => {
     if ((savedRef && emp !== savedRef) || !dirty.value) {
       savedRef = null;
       syncFromProp();
       return;
     }
-    const nextScheduler = emp?.useNewScheduler === true;
-    if (useNewScheduler.value === lastSyncedUseNewScheduler) {
-      useNewScheduler.value = nextScheduler;
-    }
-    lastSyncedUseNewScheduler = nextScheduler;
-    if (experimentalAlignment.value === lastSyncedAlignment || !useNewScheduler.value) {
+    if (experimentalAlignment.value === lastSyncedAlignment) {
       experimentalAlignment.value = alignmentEnabled(emp);
     }
     lastSyncedAlignment = alignmentEnabled(emp);
@@ -221,8 +211,7 @@ function onSave() {
   if (props.saving) return;
   leaveConfirm.value = false;
   const payload = { name: draftName.value, instruction: draftInstruction.value };
-  if (useNewScheduler.value !== (props.employee?.useNewScheduler === true)) payload.useNewScheduler = useNewScheduler.value;
-  if (useNewScheduler.value && experimentalAlignment.value !== alignmentEnabled(props.employee))
+  if (experimentalAlignment.value !== alignmentEnabled(props.employee))
     payload.experimentalAlignment = experimentalAlignment.value;
   const emp = props.employee;
   const prevName = emp?.name;
@@ -301,15 +290,10 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
             <label>姓名<input v-model="draftName" maxlength="80" required /></label>
             <label>私有工作原则<textarea v-model="draftInstruction" rows="6" maxlength="8000" placeholder="例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
           </div>
-          <div class="scheduler-choice">
-            <label><input type="checkbox" v-model="useNewScheduler" :disabled="saving" /> 使用新版调度器</label>
-            <p class="hint">仅影响此 BOT 新建的执行会话。切换后，已有会话沿用原调度，旧任务保留原展示。私聊中可直接接着上次交付继续，每次独立核对证据和覆盖范围。用 /new 独立执行。定时任务与外部编码 CLI 沿用原流程。</p>
-            <p class="hint">可在设置中的「场景模型」（普通用户为「我的场景模型」）配置主执行模型、规划器、验证器和审计模型，也可复用管理员配置。</p>
-            <div v-if="useNewScheduler" class="alignment-choice">
-              <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>实验功能</span></label>
-              <p class="hint">复杂任务会先说明目标和验收方式，遇到关键分歧再提问。可在任务详情查看各版理解，随时纠正方向。</p>
-              <p class="hint">开启后用于新建的执行会话。关闭任一开关即可停用。关闭新版调度器并保存后，需重新勾选此项。</p>
-            </div>
+          <div class="alignment-choice">
+            <label><input type="checkbox" v-model="experimentalAlignment" :disabled="saving" /> 渐进式需求对齐 <span>实验功能</span></label>
+            <p class="hint">复杂任务会先说明目标和验收方式，遇到关键分歧再提问。可在任务详情查看各版理解，随时纠正方向。</p>
+            <p class="hint">开启后适用于新建的普通任务。关闭后，从下一轮起停用，已发送的消息会保留。</p>
           </div>
           <div v-if="leaveConfirm" class="unsaved-bar" role="alert">
             <span>你有未保存的修改，确定放弃并返回对话？</span>
@@ -442,11 +426,10 @@ defineExpose({ dirty, sleepScheduleDirty, reset: syncFromProp, resetSleepSchedul
   </div>
 </template>
 <style scoped>
-.scheduler-choice { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
-.scheduler-choice label { display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600; }
-.scheduler-choice input { width:16px; height:16px; margin:0; }
-.scheduler-choice p { margin:6px 0 0; line-height:1.6; }
-.alignment-choice { margin:12px 0 0 7px; padding:2px 0 2px 16px; border-left:2px solid var(--line); }
+.alignment-choice { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.alignment-choice label { display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600; }
+.alignment-choice input { width:16px; height:16px; margin:0; }
+.alignment-choice p { margin:6px 0 0; line-height:1.6; }
 .alignment-choice label span { font-size:11px; font-weight:500; color:var(--accent); border:1px solid currentColor; border-radius:5px; padding:1px 5px; }
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(300px, 1fr); gap: 16px; align-items: start; max-width: 1100px; }
 .main-col, .side { display: grid; gap: 16px; }

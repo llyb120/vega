@@ -1085,6 +1085,7 @@ async function runScheduleAction(action) {
 
     <footer v-if="!(activeView === 'browser' && canShowBrowser)" class="detail-foot">
       <button v-if="task.workSession" type="button" @click="emit('inspect', task.workSession)"><Icon name="code" :size="15" />{{ isTemplate ? '历史执行记录' : '执行记录' }}</button>
+      <button v-if="task.legacyWorkSession" type="button" @click="emit('inspect', task.legacyWorkSession)"><Icon name="clock" :size="15" />旧版执行记录</button>
       <button v-if="task.computerSession" type="button" @click="emit('inspect', task.computerSession)"><Icon name="globe" :size="15" />浏览器记录</button>
       <span class="spacer"></span>
       <span v-if="isTemplate && task.status === 'deferred'" class="hint">每次到点都会创建独立执行记录，历史上下文互不干扰。</span>

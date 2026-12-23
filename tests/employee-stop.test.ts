@@ -12,6 +12,7 @@ import { employeeCall } from "./public-call";
 
 async function fixture() {
   const store = await Store.open(":memory:");
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "admin", "admin", "unused", "operator", 0, Date.now(), 0);
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, model: "fixture/model", provider: {} });

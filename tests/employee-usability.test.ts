@@ -200,7 +200,7 @@ test("a task whose client drops recovers on that same device instead of asking t
     // 任务已绑定到这台客户端（交接后的状态）：掉线就在原设备恢复，不换端。
     await employee.update((state) => { employee.task(state, job.id).execution = { localAgent: true, clientId: client.clientId, clientName: client.name, localPlatform: client.platform, ownerId: "alice" }; });
     assert.equal(employee.task(await employee.state(), job.id).execution?.clientId, client.clientId);
-    const session = await store.newSession({ taskId: job.id, employeeId: employee.employeeId, ownerId: "alice", cwd: job.cwd, localAgent: true, clientId: client.clientId, scene: "lightweight", model: "fixture/model" });
+    const session = await store.newSession({ asyncCoordinator: true, taskId: job.id, employeeId: employee.employeeId, ownerId: "alice", cwd: job.cwd, localAgent: true, clientId: client.clientId, scene: "lightweight", model: "fixture/model" });
     await employee.update((state) => { const task = employee.task(state, job.id); task.workSession = session.id; task.status = "running"; });
     engine.localAgents.disconnect("alice");
     let operations = 0;

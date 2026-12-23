@@ -660,10 +660,10 @@ test("E2E 4: poisoned m8dc82fd-class memory auto-archives on profile(), MemoryAu
   }
 });
 
-test("E2E 5: lightweight -> code_agent escalation nudges fire on exit-0 mutating-git conflict and >=2 source file edits (excluding scratch), and stay off when coding uses same model", async () => {
+test("E2E 5: Git conflicts and multiple source edits never prompt the coordinator to delegate coding", async () => {
   const workDir = await mkdtemp(join(tmpdir(), "vega-escalate-e2e-"));
   try {
-    // 5a. Distinct coding model -> nudges fire.
+    // 5a. A separately configured coding model cannot enable the retired phase.
     const { store, engine, close } = await createE2EFixture({ codingModel: "fixture/strong" });
     try {
       const created = await engine.employee.create({ name: "调度主控" }, "u1");
@@ -674,7 +674,7 @@ test("E2E 5: lightweight -> code_agent escalation nudges fire on exit-0 mutating
         cwd: workDir,
         scene: "lightweight",
         employeeId: emp.employeeId,
-        taskId,
+        taskId, asyncCoordinator: true,
         ownerId: "u1",
         title: "escalate-distinct",
       });
@@ -712,7 +712,7 @@ test("E2E 5: lightweight -> code_agent escalation nudges fire on exit-0 mutating
           };
         }
         if (turn === 2) {
-          // Scratch edit + 1 source edit -> should NOT trigger source-edit nudge yet.
+          // Edit a scratch file and the first source file.
           return {
             role: "assistant",
             calls: [
@@ -722,14 +722,14 @@ test("E2E 5: lightweight -> code_agent escalation nudges fire on exit-0 mutating
           };
         }
         if (turn === 3) {
-          // 2nd distinct source file -> SHOULD trigger one-time code_agent delegation suggestion.
+          // The second source edit used to trigger a delegation suggestion.
           return {
             role: "assistant",
             calls: [{ id: "t3-b", name: "write", arguments: { path: fileB, content: "export const b = 2;\n" } }],
           };
         }
         if (turn === 4) {
-          // 3rd source file -> nudge was one-time, must NOT repeat.
+          // A third edit should stay with the coordinator.
           return {
             role: "assistant",
             calls: [{ id: "t4-c", name: "write", arguments: { path: fileC, content: "export const c = 3;\n" } }],
@@ -742,14 +742,8 @@ test("E2E 5: lightweight -> code_agent escalation nudges fire on exit-0 mutating
       emp.busy.delete(taskId);
 
       assert.equal(turn, 5);
-      assert.match(seenDynamicNotices[1] || "", /\[宿主委派提醒\].*code_agent/, "exit-0 mutating git conflict must inject code_agent escalation notice");
-      assert.doesNotMatch(seenDynamicNotices[2] || "", /\[宿主委派建议\]/, "scratch file + 1 source file must not trigger >=2 source file nudge");
-      assert.match(seenDynamicNotices[3] || "", /\[宿主委派建议\].*code_agent/, "2nd distinct source file must trigger one-time code_agent suggestion");
-      assert.equal(
-        ((seenDynamicNotices[4] || "").match(/\[宿主委派建议\]/g) || []).length,
-        1,
-        "source-edit delegation suggestion must only fire once (persisted snapshot stays single occurrence)",
-      );
+      assert.doesNotMatch(seenDynamicNotices.join("\n"), /\[宿主委派(?:提醒|建议)\]/,
+        "coordinator must never be prompted to route coding to a retired phase");
     } finally {
       await close();
     }
@@ -765,7 +759,7 @@ test("E2E 5: lightweight -> code_agent escalation nudges fire on exit-0 mutating
         cwd: workDir,
         scene: "lightweight",
         employeeId: emp.employeeId,
-        taskId,
+        taskId, asyncCoordinator: true,
         ownerId: "u1",
         title: "escalate-same-model",
       });

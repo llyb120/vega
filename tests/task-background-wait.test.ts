@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -46,6 +47,7 @@ async function fixture(t: TestContext) {
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { scenes: { lightweight: ["p/light"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: { light: { limit: { context: 128000, output: 8192 } } } } }, scheduler: { globalSlots: 1, perEmployeeSlots: 1 } });
+  await workerOwner(store);
   const employee = await engine.employee.for((await engine.employee.create({ name: "Async result worker", cwd }, "owner")).id);
   const add = async (text: string, dir = cwd) => (await employee.execute("", { action: "add", kind: "todo", text, cwd: dir })).value.id as string;
   const task = async (id: string) => (await employee.findTask(id))!;
@@ -70,7 +72,7 @@ for (const quick of [false, true]) test(`generic result: ${quick ? "short wait k
     wait: () => { waiting.resolve(); return reply.promise; },
     acknowledge: () => { acknowledgements++; },
   } : undefined);
-  engine.providers.chat = async (_model, _system, messages, _defs, _signal, _emit, session) => {
+  engine.providers.chat = withReviewer(async (_model, _system, messages, _defs, _signal, _emit, session) => {
     const id = (await store.session(session!)).taskId!;
     if (id === first) {
       originalSession ||= session!;
@@ -78,8 +80,9 @@ for (const quick of [false, true]) test(`generic result: ${quick ? "short wait k
       if (!messages.some(m => m.callId === "launch-once")) return call("launch-once", "write", { path: join(cwd, "submitted.txt"), content: "one operation" });
       if (!messages.some(m => m.text?.includes("unique async receipt"))) return { role: "assistant", text: "Waiting for the existing operation" };
     }
+    if (id === first && !messages.some(m => m.callId === "check")) return call("check", "read", {path:join(cwd,"submitted.txt")});
     return finish(id, messages);
-  };
+  });
   await start();
   await waiting.promise;
   const expire = await window;
@@ -112,15 +115,16 @@ test("a lone long bash_poll parks without unlocking an active writer", { timeout
   const exited = deferred<void>();
   let job: BashJob | undefined;
   t.after(() => { exited.resolve(); if (job) completeBashJob(job); });
-  engine.providers.chat = async (_model, _system, messages, _defs, _signal, _emit, session) => {
+  engine.providers.chat = withReviewer(async (_model, _system, messages, _defs, _signal, _emit, session) => {
     const id = (await store.session(session!)).taskId!;
     if (!messages.some(m => m.name === "write" && !m.error)) return call(id + "-write", "write", { path: join(id === independent ? other : cwd, "shared.txt"), content: id });
     if (id === first) {
       job ||= createBashJob({ session: session!, timeoutSecs: 120, waitable: true, exited: exited.promise, kill() { exited.resolve(); } });
       if (!messages.some(m => m.text?.includes("shell result once"))) return call("long-poll", "bash_poll", { job_id: job.id, wait: 30 });
     }
+    if (!messages.some(m => m.callId === "check")) return call("check", "read", {path:join(id === independent ? other : cwd,"shared.txt")});
     return finish(id, messages);
-  };
+  });
   await start();
   (await window)();
   await until(async () => (await task(independent)).status === "done", "the unrelated writer must run while the original command is active");
@@ -146,7 +150,7 @@ for (const parked of [false, true]) test(`stop ${parked ? "after parking" : "dur
     if (!firstSession || session !== firstSession) return undefined;
     return { wait: signal => { observed = signal; return waiting.promise; }, acknowledge: () => { acknowledgements++; } };
   });
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, session) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, session) => {
     const tid = (await store.session(session!)).taskId!;
     if (tid === id) {
       firstSession ||= session!;
@@ -154,7 +158,7 @@ for (const parked of [false, true]) test(`stop ${parked ? "after parking" : "dur
       return { role: "assistant", text: "waiting" };
     }
     return finish(tid, messages);
-  };
+  });
   await start();
   if (parked) {
     (await window!)();
@@ -182,14 +186,14 @@ test("contention-aware wait: no queued contender keeps slot in memory without pa
     wait: () => { entered.resolve(); return reply.promise; },
     acknowledge: () => { acknowledgements++; },
   } : undefined);
-  engine.providers.chat = async (_m, _s, messages, _d, _sig, _e, session) => {
+  engine.providers.chat = withReviewer(async (_m, _s, messages, _d, _sig, _e, session) => {
     const tid = (await store.session(session!)).taskId!;
     if (tid === first) {
       originalSession ||= session!;
       if (!messages.some(m => m.text?.includes("event-delivered-result"))) return { role: "assistant", text: "waiting for background" };
     }
     return finish(tid, messages);
-  };
+  });
   await start();
   await entered.promise;
   // Without any contender, the task stays in memory instead of parking blindly.

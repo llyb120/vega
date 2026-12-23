@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile, mkdtemp, rm } from "node:fs/promises";
@@ -157,6 +158,7 @@ test("employee chat delegates evidence-dependent questions, follows an existing 
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
+  await workerOwner(store);
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test/v1", models: { model: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } } });
   const employee = await engine.employee.for((await engine.employee.create({ name: "Investigator" }, "owner")).id), chat = await employee.chat("owner");
   const question = "刚才任务调用 API 的地址是啥？";
@@ -467,10 +469,10 @@ test("real executor recovery preserves committed tool outcomes and consumes each
   let phase = 0, writes = 0;
   const inputs: string[] = [];
   engine.events.on("event", (event) => { if (event.type === "tool_start" && event.data.name === "write") writes++; });
-  engine.providers.chat = async (_model, _system, messages) => {
+  engine.providers.chat = withReviewer(async (_model, _system, messages) => {
     const input = messages.findLast((message) => message.role === "user" && message.runtime !== "dynamic" && message.runtime !== "turn_aborted")!;
     if (inputs.at(-1) !== input.text) inputs.push(input.text!);
-    if (phase++ === 0) return { role: "assistant", calls: [{ id: "write-once", name: "write", arguments: { path: join(dir, "proof.txt"), content: "do not repeat" } }] };
+    if (phase++ === 0) return { role: "assistant", calls: [{ id: "write-once", name: "write", arguments: { _workKind: "general", path: join(dir, "proof.txt"), content: "do not repeat" } }] };
     if (phase === 2) throw new ProviderError("connection interrupted after write", 400);
     if (phase === 3) {
       assert.match(input.text!, /preserve login/);
@@ -478,9 +480,10 @@ test("real executor recovery preserves committed tool outcomes and consumes each
     }
     assert(!input.text!.includes("preserve login"), "the continuation must not re-acknowledge a supplement already in history");
     assert(messages.some((message) => message.role === "tool" && message.callId === "write-once"));
-    if (phase === 4) return { role: "assistant", calls: [{ id: "verify", ...employeeCall({ action: "progress", text: "verified retained file and requirements", plan: [{ content: "preserve file and login", status: "completed" }] }) }] };
+    if (phase === 4) return { role: "assistant", calls: [{ id: "check", name: "read", arguments: { path: join(dir, "proof.txt") } }] };
+    if (phase === 5) return { role: "assistant", calls: [{ id: "verify", ...employeeCall({ action: "progress", text: "verified retained file and requirements", plan: [{ content: "preserve file and login", status: "completed" }] }) }] };
     return { role: "assistant", calls: [{ id: "finish", ...employeeCall({ action: "complete", deliverableRef: [], text: "verified original write and latest supplement; no repeated write" }) }] };
-  };
+  });
   try {
     let current = await segment(employee, job);
     assert.equal(current.status, "recovering");
@@ -507,7 +510,7 @@ test("a supplement delivered by a completion guard is not re-injected after anot
   await store.put("config", { scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test/v1", models: { model: { modalities: { input: ["text", "image"] }, limit: { context: 128000, output: 8192 } } } } } });
   const employee = engine.employee, job = await task(employee, "Original work", { cwd: dir });
   let requests = 0;
-  engine.providers.chat = async (_model, _system, messages) => {
+  engine.providers.chat = withReviewer(async (_model, _system, messages) => {
     requests++;
     if (requests === 1) {
       await employee.execute(job.id, { action: "progress", text: "old goal verified", plan: [{ content: "old goal", status: "completed" }] });
@@ -519,7 +522,7 @@ test("a supplement delivered by a completion guard is not re-injected after anot
     assert(messages.some((message) => message.role === "tool" && message.taskInput?.answer?.includes("latest requirement")));
     await employee.execute(job.id, { action: "progress", text: "latest goal verified", plan: [{ content: "latest requirement", status: "completed" }] });
     return { role: "assistant", calls: [{ id: "finish", ...employeeCall({ action: "complete", deliverableRef: [], text: "latest goal verified", outlineReview: [{ requirement: "old goal", status: "met", evidence: "old goal verified" }] }) }] };
-  };
+  });
   try {
     let current = await segment(employee, job);
     assert.equal(current.status, "recovering");
@@ -654,6 +657,8 @@ test("browser handoff preserves user supplements instead of replacing them with 
 
 test("one scheduler runs different employee browsers concurrently while serializing each employee browser", async () => {
   const { store, employee, runtime } = await fixture();
+  await workerOwner(store, "alice");
+  await workerOwner(store, "bob");
   const release: (() => void)[] = [];
   runtime.run = async () => { await new Promise<void>((resolve) => release.push(resolve)); };
   try {
@@ -844,12 +849,13 @@ test("unverified delivery with settlePreferred waits for user instead of looping
     runtime.run = async () => {};
     const current = await segment(employee, job);
     assert.equal(current.status, "waiting");
-    assert.match(current.waiting, /接受当前已有结论/);
+    assert.match(current.waiting, /任务尚未正式交付/);
+    assert.match(current.waiting, /more verify/);
     assert.equal(current.recovery?.attempts || 0, 0);
   } finally { employee.close(); await store.close(); }
 });
 
-test("user can settle partial delivery with cancelled steps after recovery budget", async () => {
+test("an unreviewed partial delivery cannot be accepted after recovery budget", async () => {
   const { store, employee, runtime } = await fixture();
   try {
     const job = await task(employee);
@@ -863,27 +869,11 @@ test("user can settle partial delivery with cancelled steps after recovery budge
     assert.equal(current.status, "waiting");
     assert.match(current.waiting, /请选择/);
     assert.match(current.waiting, /remaining/);
-    await employee.control({ action: "answer", id: job.id, text: "1" });
-    assert.equal((await employee.state()).tasks[0].settlePreferred, true);
-    assert.equal((await employee.state()).tasks[0].recovery?.attempts, 4);
-    runtime.run = async () => {
-      await employee.execute(job.id, {
-        action: "progress",
-        text: "user accepted partial",
-        plan: [
-          { content: "attempted work", status: "completed" },
-          { content: "remaining", status: "cancelled" },
-        ],
-      });
-      await employee.execute(job.id, {
-        action: "complete", deliverableRef: [],
-        text: "Partial result with cancelled remainder.",
-        summary: "部分交付，剩余已取消。",
-        outlineReview: [{ requirement: "remaining", status: "unmet", evidence: "尚未完成" }],
-      });
-    };
-    current = await segment(employee, employee.task(await employee.state(), job.id));
-    assert.equal(current.status, "done");
+    await assert.rejects(employee.control({ action: "answer", id: job.id, text: "1" }), /尚未独立复核/);
+    const pending = employee.task(await employee.state(), job.id);
+    assert.equal(pending.status, "waiting");
+    assert.equal(pending.recovery?.attempts, 4);
+    assert(!pending.completion);
   } finally { employee.close(); await store.close(); }
 });
 

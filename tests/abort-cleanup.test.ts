@@ -230,7 +230,7 @@ test("engine.run unwinds promptly on abort even when a pending checkpoint ignore
     title: "local-task",
     cwd: process.cwd(),
     employeeId: emp.employeeId,
-    taskId,
+    taskId, asyncCoordinator: true,
     localAgent: true,
     clientId: "c1",
     ownerId: "admin",

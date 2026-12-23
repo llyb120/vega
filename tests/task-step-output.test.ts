@@ -1,3 +1,4 @@
+import { workerOwner, withReviewer } from "./worker-fixture";
 import { test } from "node:test";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -39,13 +40,14 @@ const scenarios = "# 测试场景与用例\n\n" + "- 登录：验证正常、异
 
 test("步骤产物可在任务运行中完整交给用户，之后继续任务并独立完成最终交付", { timeout: 10000 }, async () => {
   const { store, engine, employee, chat } = await fixture();
+  await workerOwner(store, "u1");
   let release!: () => void, announce!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const published = new Promise<void>((resolve) => { announce = resolve; });
   let phase = 0;
   const verification = "# 登录验证报告\n\n正常账号返回 HTTP 200，错误密码返回 HTTP 401，空密码由表单拦截。三项均符合预期。";
   const reply = (name: string, args: any, text = "") => ({ role: "assistant", model: "fixture/model", text, calls: [{ id: "call-" + phase, name, arguments: args }] });
-  engine.providers.chat = async (_model, _system, messages, definitions, _signal, _emit, sessionId) => {
+  engine.providers.chat = withReviewer(async (_model, _system, messages, definitions, _signal, _emit, sessionId) => {
     assert(definitions.some((tool) => tool.name === "task_progress"));
     const promptPayload = _system + "\n" + JSON.stringify(messages);
     assert.match(promptPayload, /用户明确要求单独导出/);
@@ -73,7 +75,7 @@ test("步骤产物可在任务运行中完整交给用户，之后继续任务�
     }
     assert.equal(phase, 5);
     return reply("task_complete", { evidence: "已执行并核对测试结果。", summary: "测试完成。" });
-  };
+  });
   try {
     const created = await employee.execute("", { action: "add", kind: "todo", text: "设计用例、执行测试并交付结果" });
     await employee.update((state) => { state.tasks[0].status = "running"; });
