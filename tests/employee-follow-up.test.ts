@@ -13,6 +13,7 @@ import { chromeCall, employeeCall } from "./public-call";
 
 async function fixture() {
   const store = await Store.open(":memory:");
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "operator", 0, Date.now(), 0);
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   engine.employee.closed = true;
   await store.put("config", { model: "p/code", scenes: { lightweight: ["p/light"], coding: ["p/code"], computer: ["p/vision"] }, provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: Object.fromEntries(["light", "code", "vision"].map(id => [id, { modalities: { input: id === "vision" ? ["text", "image"] : ["text"] }, limit: { context: 128000, output: 8192 } }])) } } });
@@ -26,7 +27,13 @@ async function fixture() {
     await employee.update(state => { employee.task(state, job.id).status = "running"; });
     const current = employee.task(await employee.state(), job.id);
     employee.busy.set(job.id, { computer: false, session: "" });
-    await employee.run(current);
+    const chat = engine.providers.chat;
+    engine.providers.chat = async (...args) => {
+      if (args[10] !== "delivery-review") return chat.apply(engine.providers, args);
+      const refs = JSON.parse(args[2][0].text!).receipts.filter((r:any) => r.ok).map((r:any) => r.ref);
+      return {role:"assistant", text: JSON.stringify({passed:true, basis:refs.length ? "receipts" : "answer", refs, missing:[]})};
+    };
+    try { await employee.run(current); } finally { engine.providers.chat = chat; }
     return employee.task(await employee.state(), job.id);
   };
   const deliveries = async () => (await store.messages(chat.id)).filter(m => m.delivery);
@@ -38,25 +45,12 @@ const progress = (id: string, plan: { content: string; status: string }[]) => ca
 const complete = (id: string, summary: string, extra: Record<string, unknown> = {}) => call(id, "employee", { action: "complete", deliverableRef: [], text: summary + "（证据）", summary, ...extra });
 const SEARCH = { content: "在百度搜索「你好」并核实结果页", status: "completed" };
 
-/** First delivery: search done in the computer scene of the task's own work session. */
+/** Keep the first delivery independent of browser timing and tool selection. */
 async function delivered(f: Awaited<ReturnType<typeof fixture>>) {
-  (f.engine as any).chromeFor = async () => ({
-    execute: async () => ({
-      url: "https://www.baidu.com/s?wd=%E4%BD%A0%E5%A5%BD",
-      tabs: [{ tag: "T1", url: "https://www.baidu.com/s?wd=%E4%BD%A0%E5%A5%BD", title: "你好_百度搜索", active: true }],
-    }),
-  });
   let phase = 0;
-  f.engine.providers.chat = async (model, _sys, messages) => {
-    if (phase++ === 0) return call("browser", "browser_agent", { task: "百度搜索你好" });
-    if (model.selection === "p/vision") {
-      if (!messages.some((m) => m.role === "tool" && m.name === "browser_tabs")) {
-        return call("tabs", "browser_tabs", { action: "open", url: "https://www.baidu.com/s?wd=%E4%BD%A0%E5%A5%BD" });
-      }
-      return { role: "assistant", text: "已搜索你好，结果页首条为百度百科" };
-    }
-    return phase === 4 ? progress("p1", [SEARCH]) : complete("c1", "已搜索你好，结果页首条为百度百科");
-  };
+  f.engine.providers.chat = async () => phase++ === 0
+    ? progress("p1", [SEARCH])
+    : complete("c1", "已搜索你好，结果页首条为百度百科");
   const job = await f.segment(await f.add("在服务端浏览器百度搜索「你好」"));
   assert.equal(job.status, "done");
   return job;
@@ -109,16 +103,16 @@ test("delivered tasks are frozen and cannot be resumed; follow-up creates a link
       if (phase++ === 0) {
         assert.equal(model.selection, "p/light");
         const latest = messages.filter(m => m.role === "user" && m.runtime !== "dynamic").at(-1)!.text!;
-        assert.match(latest, /\[前置任务链上下文\]/);
+        assert.match(latest, /\[上次交付\]/);
         assert.match(latest, /不得改动其历史交付物/);
-        assert.match(latest, /已搜索你好，结果页首条为百度百科/);
-        assert.match(latest, /report\.txt/);
+        assert.match(JSON.stringify(messages), /已搜索你好，结果页首条为百度百科/);
+        assert.match(JSON.stringify(messages), /report\.txt/);
         return progress("p2", [{ content: "点击第一条自然结果并核实", status: "completed" }]);
       }
       return complete("c2", "已点击首条结果，打开百度百科词条页");
     };
     child = await f.segment(child);
-    assert.equal(child.status, "done");
+    assert.equal(child.status, "done", child.result);
     assert.notEqual(child.workSession, work, "follow-up gets its own clean work session");
     assert.ok(await f.store.one("SELECT 1 FROM blob_access WHERE blob_id=? AND session=?", blobId, child.workSession), "parent deliverable blobs are granted to child session");
     assert.equal(f.employee.task(await f.employee.state(), first.id).summary, "已搜索你好，结果页首条为百度百科", "parent summary untouched");
@@ -596,7 +590,7 @@ test("follow-up question after recent delivery injects hot deliverable context, 
 test("employee_task_inspect enforces group isolation and hides private metadata in group chats", async () => {
   const f = await fixture();
   try {
-    for (const id of ["owner", "guest"]) {
+    for (const id of ["guest"]) {
       await f.store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", id, id, "unused", "operator", 0, Date.now(), 0);
     }
     const group = await f.engine.groups.create({ id: "owner", role: "operator" }, { name: "测试群", users: ["guest"] });

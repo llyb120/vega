@@ -21,6 +21,7 @@ const comment = "只针对第二处，改用同比口径";
 const report = oldText + "\n\n" + "阶段数据。".repeat(1100) + "\n\n" + oldText + "，此处为第二季度";
 async function fixture(t: import("node:test").TestContext) {
   const store = await Store.open(":memory:");
+  await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "u1", "u1", "unused", "operator", 0, Date.now(), 0);
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
   t.after(async () => { await engine.close(); await store.close(); });
   engine.employee.closed = true;
@@ -204,7 +205,7 @@ test("同一步不同版本的选区精确定位，执行中补充保护交付�
 test("群任务批注仅限发起人和归属用户，后续任务保留群范围", async t => {
   const { employee, engine, id, store, review } = await fixture(t);
   const owner = { id: "u1", role: "operator" }, guest = { id: "u2", role: "operator" }, other = { id: "u3", role: "operator" };
-  for (const u of [owner, guest, other]) await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", u.id, u.id, "unused", u.role, 0, Date.now(), 0);
+  for (const u of [guest, other]) await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", u.id, u.id, "unused", u.role, 0, Date.now(), 0);
   const group = await engine.groups.create(owner, { name: "批注测试群", employees: [employee.employeeId], users: [guest.id, other.id] });
   await employee.updateTask(id, task => {
     task.group = { groupId: group.id, name: group.name, requester: { kind: "user", id: guest.id, name: "u2" }, hop: 0, byOwner: false };

@@ -58,8 +58,8 @@ const target = (await engine.employee.create({ name: "Nova fixture", cwd: source
 const noGitTarget = (await engine.employee.create({ name: "No-Git Bot" }, user.id)).id as string;
 const employee = await engine.employee.for(target);
 const noGitEmployee = await engine.employee.for(noGitTarget);
-if (process.env.VEGA_NOVA_FIXTURE_SCHEDULER === "new") {
-  await employee.control({ action: "settings", useNewScheduler: true }, undefined, true, undefined, {
+if (process.env.VEGA_NOVA_FIXTURE_SCHEDULER === "stale-off") {
+  await employee.control({ action: "settings", useNewScheduler: false }, undefined, true, undefined, {
     source: "ui_control",
     actorId: user.id,
   });
@@ -147,7 +147,7 @@ engine.providers.chat = async (_model, _sys, _messages, _tools, _sig, _emit, sid
       role: "assistant",
       text: JSON.stringify({
         passed: true,
-        basis: "receipts",
+        basis: packet.receipts?.length ? "receipts" : "answer",
         refs: (packet.receipts || []).map((p: any) => p.ref),
         missing: [],
       }),

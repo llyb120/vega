@@ -444,7 +444,7 @@ watch(selectedEmployee, () => {
   selectedChatTopicMeta.value = null;
   selectedChatArtifactFocus.value = null;
 });
-const continuousChat = computed(() => (employee.value.canManage || (employee.value.mine === false && !employee.value.readOnly)) && employee.value.useNewScheduler === true);
+const continuousChat = computed(() => !!employee.value.canManage || (employee.value.mine === false && !employee.value.readOnly));
 const selectedChatTopic = computed(() => {
   const id = selectedChatTaskId.value;
   if (!id) return null;
@@ -2230,12 +2230,10 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.canManage = data.canManage;
       employee.value.canConfigure = data.canConfigure;
       if (!data.canManage) {
-        delete employee.value.useNewScheduler;
         delete employee.value.experimentalAlignment;
         employeeTab.value = "chat";
-      } else if ("useNewScheduler" in data) {
-        employee.value.useNewScheduler = data.useNewScheduler;
-        employee.value.experimentalAlignment = data.useNewScheduler === true && data.experimentalAlignment === true;
+      } else {
+        employee.value.experimentalAlignment = data.experimentalAlignment === true;
       }
     }
     if (typeof employeeFocusedTask !== "undefined" && typeof employeeTaskFocus !== "undefined") {
@@ -2798,7 +2796,6 @@ async function saveEmployeeSettings(payload) {
       action: "settings",
       name: nextName,
       instruction: nextInstruction,
-      ...(typeof payload?.useNewScheduler === "boolean" ? { useNewScheduler: payload.useNewScheduler } : {}),
       ...(typeof payload?.experimentalAlignment === "boolean" ? { experimentalAlignment: payload.experimentalAlignment } : {}),
     }, { forceReplace: true });
     if (ok !== false) toast("热心市民的设置已保存");

@@ -1462,7 +1462,7 @@ test("group dispatch: concurrent client and tool retries, edited payloads and re
   } finally { await next.close(); await reopened.close(); }
 });
 
-test("group dispatch: concurrent explicit requests stay independent under both scheduler settings", async () => {
+test("group dispatch: concurrent explicit requests stay independent with either historical profile value", async () => {
   const { engine, store, make, close } = await fixture();
   try {
     const a = await make("青禾", u1.id);
@@ -1619,7 +1619,7 @@ test("group dispatch: URL followed by Chinese text is preserved, and model inten
   } finally { await close(); }
 });
 
-for (const modern of [false, true]) test("group dispatch: split work reaches one worker and teammates can continue it / " + (modern ? "coordinator" : "legacy"), async () => {
+for (const modern of [false, true]) test("group dispatch: coordinator processes split work with legacy flag " + modern, async () => {
   const { engine, store, make, close } = await fixture();
   try {
     await store.run("UPDATE web_users SET role='admin' WHERE id=?", u1.id);
@@ -1670,10 +1670,10 @@ for (const modern of [false, true]) test("group dispatch: split work reaches one
     try { await employee.run((await employee.findTask(task.id))!); } finally { employee.busy.clear(); }
     const ran = (await employee.findTask(task.id))!;
     assert.ok(ran.workSession, ran.error);
-    assert.equal(!!(await store.session(ran.workSession)).asyncCoordinator, modern);
+    assert.equal((await store.session(ran.workSession)).asyncCoordinator, true);
     const input = (await store.messages(ran.workSession)).find(m => m.role === "user")!;
     for (const item of [frontend, backend, "补充样本范围", "两仓一起验收"]) assert.ok(input.text!.includes(item), item);
-    assert.match(input.text!, modern ? /主控直接编码/ : /task_progress 维护待办/);
+    assert.match(input.text!, /多项范围用 task_brief/);
     assert.equal(ran.supplementPending, false);
     assert.equal((await store.employeeGroupTasks(group.id)).length, 1);
   } finally { await close(); }

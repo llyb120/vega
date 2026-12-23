@@ -799,7 +799,20 @@ export class DeliveryReview {
     }
     let needsProof = proofs.some(p => p.ok) || ((!!design || proofs.length > 0) && !delivery.waived.length);
     // Fetch independent evidence in parallel, then process it in ledger order for deterministic prompts.
-    const relevant = brief.phases.filter(p => p.seq > boundary);
+    const relevant = brief.phases.filter(phase => {
+      if (phase.seq <= boundary) return false;
+      // External CLI calls have a main-session receipt and no child session.
+      // A synthetic ledger id alone never counts as proof.
+      if (phase.role !== "code_agent" || !this.session.codingCli || !phase.callId ||
+          phase.phaseSession !== "cli:" + this.session.codingCli + ":" + phase.callId) return true;
+      const issued = rows.some(m => m.seq === phase.seq && m.role === "assistant" &&
+        m.calls?.some(c => c.id === phase.callId && c.name === phase.role));
+      const result = rows.find(m => m.agentPhase?.seq === phase.seq && m.agentPhase.name === phase.role &&
+        m.callId === phase.callId && m.role === "tool" && m.name === phase.role && (m.seq || 0) > phase.seq);
+      if (!issued || !result || !proofs.some(p => p.ref === "main#" + result.seq && (phase.status !== "completed" || p.ok)))
+        gaps.push("外部编码 CLI 缺少可核实的本轮调用或结果回执。请核对工作区，不得重复提交。");
+      return false;
+    });
     const entries = await Promise.all(relevant.map(async phase => {
       const stage = await this.store.session(phase.phaseSession).catch(() => undefined);
       if (!stage || stage.phaseParent !== this.session.id || stage.taskId !== task.id ||

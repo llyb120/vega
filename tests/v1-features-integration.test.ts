@@ -636,14 +636,13 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
   // =========================================================================
   // FEATURE 4: New Scheduler Settings, Profile Visibility & Artifacts API
   // =========================================================================
-  await t.test("Feature 4: operator can toggle useNewScheduler and access artifacts while keeping isolation", async () => {
+  await t.test("Feature 4: continuous artifacts, legacy settings payloads and owner isolation", async () => {
     const botId = aliceBot1Id;
-    // Default off & visible to operator owner, inaccessible to non-owners (including admin)
+    // Old clients see the capability immediately, without enabling the separate experiment
     const aliceProfile0 = await alice.get(`/employees/${botId}`);
     assert.equal(aliceProfile0.status, 200);
-    assert.equal(aliceProfile0.body.useNewScheduler, false);
-    assert.equal("experimentalAlignment" in aliceProfile0.body, false);
-    assert.notEqual((await alice.post(`/employees/${botId}/control`, { action: "settings", experimentalAlignment: true })).status, 200);
+    assert.equal(aliceProfile0.body.useNewScheduler, true);
+    assert.equal(aliceProfile0.body.experimentalAlignment, false);
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "stop", experimentalAlignment: true })).status, 403);
     assert.equal((await bob.get(`/employees/${botId}`)).status, 404);
     assert.equal((await admin.get(`/employees/${botId}`)).status, 404);
@@ -660,11 +659,11 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     const adminToggle = await admin.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true });
     assert.equal(adminToggle.status, 404);
 
-    // Artifacts denied before opt-in
+    // No opt-in needed
     const artifactsOff = await alice.get(`/employees/${botId}/tasks/nonexistent-task/artifacts`);
-    assert.equal(artifactsOff.status, 403);
+    assert.equal(artifactsOff.status, 404);
 
-    // Operator enables and reads own state & passes artifacts gate (404 for unknown task, not 403)
+    // Owner can save old settings without changing the scheduler
     const enableRes = await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true });
     assert.equal(enableRes.status, 200);
     const aliceProfileOn = await alice.get(`/employees/${botId}`);
@@ -698,11 +697,13 @@ test("E2E HTTP & Engine integration: Feature 1 (Bot Limits), Feature 2 (Opaque R
     assert.equal(ownArtifacts.status, 200);
     assert.ok(Array.isArray(ownArtifacts.body.stages));
 
-    // Operator disables again (explicit false persists and re-locks artifacts route)
+    // An old client cannot disable the scheduler, lose alignment or hide published artifacts
     const disableRes = await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: false });
     assert.equal(disableRes.status, 200);
-    assert.equal((await alice.get(`/employees/${botId}`)).body.useNewScheduler, false);
-    assert.equal((await alice.get(`/employees/${botId}/tasks/${taskId}/artifacts`)).status, 403);
+    const saved = (await alice.get(`/employees/${botId}`)).body;
+    assert.equal(saved.useNewScheduler, true);
+    assert.equal(saved.experimentalAlignment, true);
+    assert.equal((await alice.get(`/employees/${botId}/tasks/${taskId}/artifacts`)).status, 200);
 
     // Operator demoted to viewer cannot see or mutate useNewScheduler or read continuous artifacts even while enabled
     assert.equal((await alice.post(`/employees/${botId}/control`, { action: "settings", useNewScheduler: true })).status, 200);

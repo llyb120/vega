@@ -105,7 +105,7 @@ const previewSpec = (description: string) => obj({
   entry: str("可选：入口 HTML 相对路径，默认 index.html", { minLength: 1, maxLength: 256 }),
   title: str("可选：预览卡片显示标题，1–120 字", { minLength: 1, maxLength: 120 }),
 }, ["dir"], description);
-const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。类别不等于阶段：新版由主控直接编码，旧版可委派编码专家", { enum: ["lightweight", "coding", "轻量化", "编码"] });
+const profile = str("开局场景偏好：lightweight（默认）或 coding，推荐用英文值；也接受中文别名 轻量化（= lightweight）、编码（= coding）。主控负责实现和验证，按配置调用外部编码 CLI", { enum: ["lightweight", "coding", "轻量化", "编码"] });
 const vaultUrl = str("可选：当前页面或服务地址，辅助核对使用条件；通常自动参考当前浏览器观察", { minLength: 1, maxLength: 2048 });
 
 /** Branches of a request union, filtered to the commands visible in this context. */
@@ -376,7 +376,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     if (!ctx.computer) {
       // Browser work uses browser_agent; isolated task_relay_computer is retired.
       out.push(tool("task_complete",
-        (ctx.asyncCoordinator ? "交付并结束当前任务。核对实做回执和最新要求，有计划时须先核验计划。" : "交付并结束当前任务。简单任务直接带 evidence；多步任务先核验计划与最新要求。") +
+        "交付并结束当前任务。核对实做回执和最新要求，有计划时须先核验计划。" +
         "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 直接回答问题并保留重要限制（简单任务可用一句话，上限 400 字）；若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
         { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。说明核查对象、范围、方法和实测结果，保留关键回执，不重复正文或粘贴整段日志。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
           outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps。每项必须二选一填写 changedStep 或 requirement（不可都省、不可同填）；若本拍刚改计划且未知 changedSteps 序号，先等 task_progress 返回或直接填 requirement 原文。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({

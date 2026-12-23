@@ -10,10 +10,9 @@ import type { AgentPhase, Call, Message, Session, Store } from "./store";
 import type { Outcome } from "./tools";
 
 export const SCENES = { computer: "browser_agent", ui_polish: "ui_polish_agent" } as const;
-export const MAIN_OWNS_CODING = "新版调度器由主控直接编码、测试和只读复核，不创建或续做编码子阶段。";
+export const MAIN_OWNS_CODING = "主控直接编码、测试和只读复核，不创建或续做编码模型子阶段。";
 const MANUAL_ADVICE = "按需用 consult 咨询已配置的规划器或验证器，提供当前方案和改动位置。建议不能代替工具回执。";
 export const HOST_ADVISER_RULE = "编码任务由只读规划器与验证器配合主控完成（取代旧编码子阶段）：先尽量读全需求原文（如 TAPD、文档或页面）。规划器无法代你浏览网页或准备仓库。网页先让浏览器专家或 MCP 取得正文和关键截图事实，核对是否为登录页/失效页。按实际目标准备相关仓库，核对工作路径、基线、入口和已有实现，能独立进行的准备并行做。重要原文写入共享账本，有缺口说明已尝试的办法及必要追问，避免只给链接或重复转交同一缺口。动手改代码前用 consult(role=\"planner\", question=...) 将需求要点、约束与仓库路径交给规划器，由其结合真实源码制定实现方案与验收标准（同一任务持续续聊，同模型共用会话。仅需求改变或现有方案不可行时再请规划器修订）；未先规划就写代码/构建/提交时宿主也会在改动前触发规划。你亲自实现、测试和修复；完成后用 consult(role=\"verifier\", question=...) 或在 task_complete 时触发验证器。提供实际改动位置和必要上下文，按当前方案核查代码。实现偏离时亲自修复并复验，顾问回复格式、补证或报告措辞变化都不需要重新规划。测试结果与交付证据交给独立审计。非编码任务不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
-export const LEGACY_HOST_ADVISER_RULE = "编码任务由宿主先规划，再验证实现是否符合该方案。交付证据由独立审计检查。其他类别不调用这两个顾问。首次执行时用 _workKind 按用户实际交付分类（代码审查也是 coding，简单查文件或解释现有配置可用 general），不按临时工具或所选模型猜测。";
 export const COORDINATOR_RULES = [
   "你是长程主执行者，直接编码、测试、修复和交付。" + MANUAL_ADVICE,
   "网页操作用 delegate(scene=computer)，视觉调优用 ui_polish。编码与只读源码复核均由主控在授权工作区完成。独立工作同轮发出，使用稳定 scope 与独立工作目录。",

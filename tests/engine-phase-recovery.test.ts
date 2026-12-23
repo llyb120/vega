@@ -102,27 +102,13 @@ test("resumePhase cannot silently change a stage's read-only mode", async t => {
   assert.equal(turns, 2); assert.equal((await store.session(stage.id)).readOnly, true);
 });
 
-async function runEmployeeTask(engine: Engine, store: Store, cwd: string, text: string, workKind: "coding" | "general" = "general") {
-  const createdEmp = await engine.employee.create({ name: "Phase Recovery Emp", cwd }, "owner");
-  const emp = await engine.employee.for(createdEmp.id);
-  const created = await emp.execute("", {
-    action: "add",
-    kind: "todo",
-    text,
-    profile: "lightweight", workKind,
-  });
-  const job = emp.task(await emp.state(), created.value.id);
-  await emp.update((state) => {
-    emp.task(state, job.id).status = "running";
-  });
-  emp.busy.set(job.id, { computer: false, session: "" });
-  await emp.run(emp.task(await emp.state(), job.id));
-  const updated = emp.task(await emp.state(), job.id);
-  const parentSession = await store.session(updated.workSession!);
-  const parentMsgs = await store.messages(updated.workSession!);
-  const allSessions = await store.sessions();
-  const stageSessions = allSessions.filter((s) => s.phaseParent === updated.workSession);
-  return { emp, job, updated, parentSession: parentSession!, parentMsgs, stageSessions };
+async function runManualPhase(engine: Engine, store: Store, cwd: string, text: string) {
+  const session = await store.newSession({ cwd, scene: "lightweight", model: "p/light" });
+  await engine.run(session.id, { role: "user", text });
+  const parentSession = await store.session(session.id);
+  const parentMsgs = await store.messages(session.id);
+  const stageSessions = (await store.sessionsByStageSource(session.id)).filter(s => s.phaseRole);
+  return { parentSession, parentMsgs, stageSessions };
 }
 
 async function exportSessionJson(engine: Engine, session: any): Promise<any> {
@@ -188,7 +174,7 @@ test("P0-1: empty retries (up to 2x) in phaseRole preserve thinking & system cac
   };
 
   try {
-    const { parentMsgs, stageSessions } = await runEmployeeTask(engine, store, dir, "调优面板样式", "coding");
+    const { parentMsgs, stageSessions } = await runManualPhase(engine, store, dir, "调优面板样式");
     assert.equal(phaseAttempts, 3, "initial + 2 empty retries should succeed on 3rd attempt");
     assert.deepEqual(phaseEfforts, ["high", "high", "high"], "thinking effort must never downgrade");
     assert.equal(config.provider.p.models.vision.options.reasoningEffort, "high");
@@ -310,7 +296,7 @@ test("P0-2: ui_polish_agent with 0 browser/ui_* calls is nudged at most once, re
   };
 
   try {
-    const { updated, parentMsgs } = await runEmployeeTask(engine, store, dir, "检查样式", "coding");
+    const { parentSession, parentMsgs } = await runManualPhase(engine, store, dir, "检查样式");
     assert.equal(uiTurns, 2, "must nudge exactly once and exit cleanly on turn 2");
     const receiptMsg = parentMsgs.find((m) => m.role === "tool" && m.name === "ui_polish_agent");
     assert.ok(receiptMsg);
@@ -325,7 +311,7 @@ test("P0-2: ui_polish_agent with 0 browser/ui_* calls is nudged at most once, re
     );
     assert.match(receipt.next || "", /no_browser_or_ui_tool_used/);
 
-    const brief = await loadTaskBrief(store, updated.workSession!);
+    const brief = await loadTaskBrief(store, parentSession.id);
     assert.equal(brief.phases.length, 1);
     assert.equal(brief.phases[0].verificationStatus, "unverified");
     assert.deepEqual(brief.phases[0].unmetChecks, ["no_browser_or_ui_tool_used"]);
@@ -406,7 +392,7 @@ test("P0-2 + P0-3: code_agent bash-edited file in git repo populates git-diff fi
   };
 
   try {
-    const { updated, parentMsgs } = await runEmployeeTask(engine, store, dir, "升级 app.ts 版本", "coding");
+    const { parentSession, parentMsgs } = await runManualPhase(engine, store, dir, "升级 app.ts 版本");
     assert.equal(codeTurns, 4);
     assert.equal(sawBrowserLineInCodeDynamic, false, "code_agent dynamic prompt must not claim browser tools");
 
@@ -423,7 +409,7 @@ test("P0-2 + P0-3: code_agent bash-edited file in git repo populates git-diff fi
     );
     assert.ok((receipt.evidence?.passedChecks || 0) >= 1, "expected passedChecks >= 1");
 
-    const brief = await loadTaskBrief(store, updated.workSession!);
+    const brief = await loadTaskBrief(store, parentSession.id);
     assert.equal(brief.phases[0].verificationStatus, "verified");
     assert.equal(brief.phases[0].unmetChecks, undefined);
   } finally {
@@ -467,7 +453,7 @@ test("P0-2 guard rails: [BLOCKED] reply and read-only code_agent (0 files change
   };
 
   try {
-    const { parentMsgs } = await runEmployeeTask(engine, store, dir, "先看受保护页面再梳理代码", "coding");
+    const { parentMsgs } = await runManualPhase(engine, store, dir, "先看受保护页面再梳理代码");
     assert.equal(uiTurns, 1, "[BLOCKED] reply must not trigger exit self-check nudge");
     assert.equal(codeTurns, 1, "code_agent with 0 filesChanged must not trigger exit self-check nudge");
 
@@ -518,7 +504,7 @@ test("P1-2 + session-export: oversized (>32 KiB) phase receipt compacts via comp
   };
 
   try {
-    const { parentSession, parentMsgs, stageSessions } = await runEmployeeTask(engine, store, dir, "生成超长报告", "coding");
+    const { parentSession, parentMsgs, stageSessions } = await runManualPhase(engine, store, dir, "生成超长报告");
     assert.equal(stageSessions.length, 1);
     const stageId = stageSessions[0].id;
 

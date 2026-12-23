@@ -7,8 +7,8 @@ import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-for (const scheduler of ["old", "new"]) {
-  test("Nova text handoff with optional repo/branch and group support on " + scheduler + " scheduler", { timeout: 70000 }, async () => {
+for (const scheduler of ["stale-off", "default"]) {
+  test("Nova text handoff with optional repo/branch and group support with scheduler settings " + scheduler, { timeout: 70000 }, async () => {
     const child = spawn(process.execPath, ["--import", "tsx", "tests/nova-fixture.ts"], {
       env: { ...process.env, VEGA_NOVA_FIXTURE_SCHEDULER: scheduler },
       stdio: ["pipe", "pipe", "pipe"],

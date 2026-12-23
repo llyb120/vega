@@ -615,6 +615,7 @@ export class Tools {
     return (this.session.scene || "lightweight") === "lightweight"
       && !this.activePhaseRole
       && !this.session.relayComputer
+      && (!this.session.taskId || this.session.asyncCoordinator === true)
       && !(this.session.employeeId && !this.session.taskId);
   }
   static async create(engine: Engine, session: Session, config: Config, signal: AbortSignal, emit: (type: string, data: any) => void) {
@@ -990,7 +991,11 @@ export class Tools {
       parts.push("[电脑场景未配置] 设置里没有为 computer 场景选择模型，所以本会话无法进入电脑场景，不能派发浏览器阶段。需要网页/浏览器操作时如实说明“computer 场景未配置模型（需选择支持图片的模型，可与其他场景共用同一个）”，请用户到设置里补上（任务中用 task_ask_user）；这不是浏览器扩展连接问题，不要让用户重连扩展，也不要用 bash 或脚本绕行。");
     if (names.has("code_agent")) {
       const cli = externalCoding(this.config);
-      if (cli) parts.push(`[编码执行器] code_agent 交由 ${cli} CLI。task 写明编码目标、约束、分支与验收条件；不传秘密或全部历史；完成后先核对 evidence，再按需调用 browser_agent 验收，失败不自动重试或改用模型开发。`);
+      if (this.session.codingCli) {
+        parts.push(cli === this.session.codingCli
+          ? `[编码执行器] 实现代码用 code_agent 交由已选的 ${cli} CLI，主控负责规划、验证和交付。只传目标、约束、分支与验收条件，不传秘密。先核对回执，失败不自动重试或切换实现方式。`
+          : "[编码执行器] 原 CLI 配置已变化，暂停编码并请用户核实，不切换执行器。");
+      } else if (cli) parts.push(`[编码执行器] code_agent 交由 ${cli} CLI。task 写明编码目标、约束、分支与验收条件；不传秘密或全部历史；完成后先核对 evidence，再按需调用 browser_agent 验收，失败不自动重试或改用模型开发。`);
     }
     const availability = this.availabilityRule();
     if (availability) parts.push(availability);
@@ -1015,7 +1020,7 @@ export class Tools {
   private freezeWrite?: Promise<void>;
   coalesceSessionSave = false;
   private availablePhaseTools() {
-    return Object.entries(this.session.asyncCoordinator ? SCENES : { coding: "code_agent", ...SCENES })
+    return Object.entries(this.session.taskId || this.session.asyncCoordinator ? SCENES : { coding: "code_agent", ...SCENES })
       .filter(([scene]) => sceneAvailable(this.config, scene) && (!this.session.readOnly || (scene === "coding" && !externalCoding(this.config))))
       .map(([, name]) => name);
   }
@@ -1323,6 +1328,13 @@ export class Tools {
           "可选（但前置步骤已产出方案、规范或条目清单且本阶段需据此执行时必填）：由宿主原样挂载给子阶段的上下文引用（禁止手写笼统摘要替代），支持：'step:<N>'（第 N 步步骤产物正文）、'brief:<key>'（任务共享账本条目）、'phase:<phaseSession>'（完整阶段结论）、'msg:<seq>'（主控消息原文）。",
       };
       if (this.session.asyncCoordinator) {
+        // This tool invokes only the pinned external CLI. It cannot start a model phase.
+        if (this.session.codingCli && !this.session.readOnly && !this.session.novaChecks) {
+          defs.push(schema("code_agent", "用已选的外部编码 CLI 按当前实现方案完成编码并返回回执。", {
+            task: { type: "string", minLength: 1, maxLength: 8000 },
+            cwd: { type: "string" }, contextRefs: contextRefsProp, ...EXECUTION_TARGET_PROPS,
+          }, ["task"]));
+        }
         const scenes = Object.entries(SCENES).filter(([, name]) => this.session.phaseToolsFrozen!.includes(name)).map(([scene]) => scene);
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
         const roles = this.session.codingDesignV2 ? ROLES : this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
@@ -1518,9 +1530,7 @@ export class Tools {
       result = defs.filter((def) => !strip.includes(def.name));
     }
     if (this.session.novaChecks) {
-      const direct = this.session.asyncCoordinator && !this.session.phaseRole || this.session.phaseRole === "code_agent";
-      const allowed = new Set(["task_progress", "task_complete", "ask_parent", "task_wait",
-        ...(direct ? ["bash"] : !this.session.phaseRole ? ["code_agent"] : [])]);
+      const allowed = new Set(["task_progress", "task_complete", "task_wait", "bash"]);
       result = result.filter(def=>allowed.has(def.name)).map(def=>def.name !== "bash" ? def :
         schema("bash", "运行本次已授权的单项验收，不接受附加参数、工作区、后台运行或终端控制。", {
           command:{type:"string",enum:[...this.session.novaChecks!]},
@@ -1886,7 +1896,7 @@ export class Tools {
       if (call.name==="task_progress") assert(Object.keys(call.arguments).every(k=>k==="message"),"验收进度只接受文本");
       if (call.name === "bash") {
         const command = call.arguments.command;
-        assert((this.session.asyncCoordinator && !this.session.phaseRole || this.session.phaseRole === "code_agent") &&
+        assert((this.session.asyncCoordinator && !this.session.phaseRole) &&
           Object.keys(call.arguments).every(k=>k==="command") && this.session.novaChecks.includes(command) &&
           this.session.taskId && this.session.employeeId && this.session.ownerId && !this.session.relayComputer,
           "只允许执行仓库已授权的验收命令");

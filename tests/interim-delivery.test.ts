@@ -52,24 +52,9 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
     await emp.control({action:"settings",useNewScheduler:mode !== "legacy"},undefined,true,undefined,actor);
     const chat=await emp.chat("owner"), taskId=(await emp.execute("",{action:"add",kind:"todo",text:goal})).value.id;
     let reviews=0,turns=0,version="";
-    // Legacy production does not request the new coordinator's review. Inject one valid
-    // excerpt at the completion boundary to prove it cannot accidentally publish an offer;
-    // the following final submission uses the unmodified legacy route.
     if (mode === "legacy") {
-      const execute = emp.execute.bind(emp);
-      emp.execute = (...args) => {
-        if (args[1].action === "complete" && reviews === 0) {
-          assert.equal(args[6]?.deliveryReview, undefined);
-          const review = { files:()=>[], assertActive:()=>{}, check:async (_task:any,rows:any[]) => {
-            const good = rows.findLast(r => r.role === "tool" && r.name === "read" && !r.error);
-            assert.ok(good?.seq); reviews++;
-            const ref = "main#" + good.seq;
-            return {passed:false,basis:"receipts",refs:[ref],missing:[limit],interim:checkedExcerpt(excerpt(ref),new Set([ref]),[limit])!};
-          }};
-          args[6] = {...args[6],deliveryReview:review as any};
-        }
-        return execute(...args);
-      };
+      const stored = await store.newSession({taskId,employeeId:emp.employeeId,ownerId:"owner",scene:"lightweight",model:"p/t"});
+      await emp.updateTask(taskId, task => { task.workSession = stored.id; });
     }
     engine.providers.chat=async(model,_s,rows,_defs,_signal,_emit,_k,_cache,_defer,_scope,scene)=>{
       if(scene==="delivery-review"){
@@ -83,11 +68,11 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
       const submit=(summary:string)=>({role:"assistant" as const,model:model.selection,calls:[{id:"end"+turns,name:"task_complete",arguments:{summary,evidence:summary}}]});
       if(turns===1) return read(file1); if(turns===2) return submit(fake);
       if(turns===3){
-        // The frozen work session wins even when the live employee switch now says the opposite.
+        // A stale settings request must have no effect on the running worker.
         await emp.control({action:"settings",useNewScheduler:mode === "legacy"},undefined,true,undefined,actor);
         const t=(await emp.findTask(taskId))!,messages=(await chatHistory(store,chat.id,new URLSearchParams("limit=20"))).messages;
         const previews=messages.filter(m=>m.interimVersion); assert.equal(t.status,"running");
-        if(mode==="unsupported" || mode==="legacy"){assert.equal(previews.length,0);assert.equal(t.interimDelivery,undefined);return read(file2);}
+        if(mode==="unsupported"){assert.equal(previews.length,0);assert.equal(t.interimDelivery,undefined);return read(file2);}
         assert.equal(previews.length,1);const shown=previews[0];version=shown.interimVersion!;
         assert.ok(version);assert.equal(t.interimDelivery?.version,version);
         assert.match(shown.text!,/初步结论/);assert.match(shown.text!,/正在继续补证/);
@@ -105,7 +90,7 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
         }
         return submit(fake); // same refused proposal and receipts, no extra preview
       }
-      if(mode==="final" && turns===4){assert.equal((await store.messages(chat.id)).filter(m=>m.interimVersion).length,1);return read(file2);}
+      if((mode==="final" || mode==="legacy") && turns===4){assert.equal((await store.messages(chat.id)).filter(m=>m.interimVersion).length,1);return read(file2);}
       assert.ok(turns<7);return submit("已核实：第一份 7 项，第二份 8 项。");
     };
     await emp.update(s=>{emp.task(s,taskId).status="running";});
@@ -114,9 +99,9 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
     const done=(await emp.findTask(taskId))!;
     assert.equal(done.status,"done");assert.equal(done.deliveryQuality,mode==="accept"?"partial":"full");
     assert.equal(done.interimDelivery,undefined);const history=await store.messages(chat.id);
-    assert.equal(history.filter(m=>m.interimVersion).length,mode==="unsupported" || mode==="legacy"?0:1);
+    assert.equal(history.filter(m=>m.interimVersion).length,mode==="unsupported"?0:1);
     assert.equal(history.filter(m=>m.delivery).length,1);
-    if (mode !== "legacy") {
+    {
       const versions = done.deliveryVersions!;
       assert.deepEqual(versions.map(v => v.status), ["gaps", mode === "accept" ? "accepted" : "final"]);
       const notices = history.filter(m => m.deliveryVersion);
@@ -128,8 +113,9 @@ for (const mode of ["accept", "final", "unsupported", "legacy"] as const) test("
       assert(last && !last.download && !last.text.includes(fake));
     }
     if(mode==="legacy"){
-      assert.equal(reviews,1);
-      assert.equal((await store.session(done.workSession!)).asyncCoordinator,undefined);
+      assert.equal(reviews,2);
+      assert.ok(done.legacyWorkSession);
+      assert.equal((await store.session(done.workSession!)).asyncCoordinator,true);
       assert.equal(done.acceptedInterim,undefined);
     }
     if(mode==="accept"){assert.equal(done.summary,fact);assert.deepEqual(done.caveats,[limit]);assert.equal(done.acceptedInterim,version);assert.equal(reviews,1);}

@@ -16,7 +16,7 @@ import { withoutStepOutputs } from "./chat-page";
 import { addUnderstanding, alignmentMessage, alignmentProfile, validateDecision } from "./requirement-alignment";
 import { addReviewReminder, reviewAnswer, isNewWork, priorCoverage, type DeliveryReview, type Exclusion, type ScopeResolution } from "./delivery-review";
 import { codingAdviserScope, continuationNote, resumeInterruptedVerification, type CodingPreviewCandidate } from "./coding-adviser-gate";
-import { TASK_BRIEF_KIND, coverageCycle, loadTaskBrief, templateBriefKey } from "./phase-context";
+import { TASK_BRIEF_KIND, coverageCycle, legacyWorkHandoff, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
 import { join, resolve, posix, win32 } from "node:path";
@@ -405,7 +405,9 @@ export type Task = Obj & TaskChainFields & {
   /** Timestamp (ms) and workSession seq boundary where the previous recurring cycle ended (both delivered and silent cycles). */
   cycleBoundaryAt?: number;
   cycleBoundarySeq?: number;
-  /** Opt in at work session creation. Existing tasks are never backfilled from a later BOT setting. */
+  /** Original pre-coordinator root, retained for read-only inspection after a one-way handoff. */
+  legacyWorkSession?: string;
+  /** Set only on private coordinator deliveries, never on historical completed tasks. */
   continuousDelivery?: true;
   /** Immutable high-water mark for a delivered private coordinator turn. */
   deliveredThroughSeq?: number;
@@ -502,7 +504,7 @@ export type EmployeeState = {
   name: string;
   avatar?: string;
   instruction: string;
-  /** Owner with management permission (admin or operator). Snapshotted at creation of the first work session. */
+  /** Historical profile field. Old clients may send it, but it no longer selects an execution path. */
   useNewScheduler?: boolean;
   experimentalAlignment?: boolean;
   ownerId: string;
@@ -2323,7 +2325,7 @@ export class Employee {
     assert(this.deleting && !this.busy.size, "Employee deletion requires an idle employee");
     const state = await this.state();
     const taskIds = state.tasks.map((task) => task.id);
-    const taskSessions = [...new Set(state.tasks.flatMap((task) => [task.workSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
+    const taskSessions = [...new Set(state.tasks.flatMap((task) => [task.workSession, task.legacyWorkSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
     await this.store.transaction(async () => {
       await this.vaults.book(state.ownerId || this.employeeId).dropEmployee(this.employeeId);
       for (const kind of [deletedTasks(this.employeeId), "experience:" + this.employeeId, "skill:" + this.employeeId, "mcp-oauth:" + this.employeeId]) await this.store.removeKind(kind);
@@ -2361,7 +2363,7 @@ export class Employee {
           await this.store.removeKind(deletedTasks(this.employeeId));
           const ids = s.tasks.map((task) => task.id);
           const tplIds = s.tasks.filter((task) => isScheduleTemplate(task)).map((task) => task.id);
-          const taskSessions = [...new Set(s.tasks.flatMap((task) => [task.workSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
+          const taskSessions = [...new Set(s.tasks.flatMap((task) => [task.workSession, task.legacyWorkSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
           s.tasks = [];
           s.runs = [];
           delete (s as Obj).duties;
@@ -5979,7 +5981,7 @@ export class Employee {
                 "Active task capacity reached",
               );
               const requestedNextAt = requestedTime(a, now);
-              const routing = execOpts?.routing || (dm && s.useNewScheduler && !source && !targetGroup && !t && !requestedNextAt ? {} : undefined);
+              const routing = execOpts?.routing || (dm && !source && !targetGroup && !t && !requestedNextAt ? {} : undefined);
               if (callerIsRecurring) {
                 const spawnedByCaller = s.tasks.filter((x) => x.origin === t!.id).length;
                 assert(
@@ -7634,19 +7636,16 @@ export class Employee {
             assert(!owner.token, "Only host user can change employee settings");
             if (Object.hasOwn(a, "useNewScheduler") || Object.hasOwn(a, "experimentalAlignment")) {
               assert(audit?.source === "ui_control" && audit.actorId === s.ownerId && await this.activeSchedulerOwner(s.ownerId),
-                "只有具备管理权限的 BOT 归属者可以切换调度器");
+                "只有具备管理权限的 BOT 归属者可以修改此设置");
               if (Object.hasOwn(a, "useNewScheduler")) {
                 assert(typeof a.useNewScheduler === "boolean", "调度器设置须为布尔值");
-                if (a.useNewScheduler) s.useNewScheduler = true;
-                else delete s.useNewScheduler;
+                // Ignore stale clients without rewriting their persisted profile or disabling alignment.
               }
               if (Object.hasOwn(a, "experimentalAlignment")) {
                 assert(typeof a.experimentalAlignment === "boolean", "需求对齐设置须为布尔值");
-                assert(!a.experimentalAlignment || s.useNewScheduler === true, "开启需求对齐前请先开启新版调度器");
                 if (a.experimentalAlignment) s.experimentalAlignment = true;
                 else delete s.experimentalAlignment;
               }
-              if (!s.useNewScheduler) delete s.experimentalAlignment;
             }
             const wasSleeping = Boolean(s.sleeping);
             const hasSleeping = "sleeping" in a;
@@ -9290,7 +9289,7 @@ export class Employee {
       const removedSet = new Set(toRemove.map((v) => v.id));
       const delSessions = [
         ...new Set(
-          toRemove.flatMap((v) => [v.backgroundWait?.session, v.workSession, v.computerSession]).filter((v): v is string => typeof v === "string" && !!v),
+          toRemove.flatMap((v) => [v.backgroundWait?.session, v.workSession, v.legacyWorkSession, v.computerSession]).filter((v): v is string => typeof v === "string" && !!v),
         ),
       ];
       for (const v of toRemove) this.clearBackgroundWait(v);
@@ -10474,10 +10473,14 @@ export class Employee {
       const initial = await this.profile(),
         planned = await this.findTask(job.id);
       assert(planned, "Task not found");
-      const computer = planned.side === "computer",
-        cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined,
-        cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
+      const computer = planned.side === "computer";
       if (initial.sleeping || planned.status !== "running" || this.isStoppingTask(planned.id) || this.sleepCancelledTasks.has(planned.id)) return;
+      const cfgOwnerId = planned.execution?.ownerId || initial.ownerId || undefined;
+      if (cfgOwnerId !== (initial.ownerId || undefined) || (initial.ownerId && !await this.activeSchedulerOwner(initial.ownerId))) {
+        schedulerPermissionRevoked = true;
+        return;
+      }
+      const cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
       if (planned.novaVerify) {
         assert(cfgOwnerId && cfgOwnerId === initial.ownerId && !computer && !externalCoding(cfg as Config), "独立验收需要当前账户的 Vega 内置编码环境");
         await beforeVerification(this.store, cfgOwnerId, this.employeeId, planned);
@@ -10494,102 +10497,124 @@ export class Employee {
       let scene = computer ? "computer" : "lightweight";
       const notes: string[] = [];
       let lostSession = "";
-      let asyncCoordinator = false;
+      let legacy: Session | undefined;
+      let legacyExecution: Execution | undefined;
       let checkpointSeq = 0;
-      session = computer ? planned.computerSession : planned.workSession;
-      if (session) {
-        try {
-          const stored = await this.store.session(session);
-          assert(stored.taskId === planned.id && (!stored.employeeId || stored.employeeId === this.employeeId), "Execution session belongs to another task or employee");
-          if (planned.novaVerify) assert(stored.cwd === planned.cwd && !stored.localAgent && !stored.relayComputer &&
-            !stored.phaseRole && JSON.stringify(stored.novaChecks) === JSON.stringify(planned.novaVerify.checks),
-            "送验会话绑定已变化，不能恢复");
-          stored.employeeId = this.employeeId;
-          asyncCoordinator = !!stored.asyncCoordinator;
-          checkpointSeq = stored.checkpointSeq || 0;
-          if (computer && planned.execution?.localAgent && !stored.localAgent) {
-            Object.assign(stored, planned.execution, { cwd: planned.cwd });
-            notes.push("电脑会话已恢复到任务绑定的客户端；历史网页结果来自服务端，不得复用旧标签/ref。先用 browser_tabs/browser_view 核对本机现场，不重放已提交的操作。");
-          }
-          stored.ownerId ||= planned.execution?.ownerId || initial.ownerId || undefined;
-          if (planned.scheduleTemplateId && !stored.scheduleTemplateId) stored.scheduleTemplateId = planned.scheduleTemplateId;
-          if (planned.group?.groupId && !stored.taskGroupId) stored.taskGroupId = planned.group.groupId;
-          stored.scene ||= scene;
-          scene = stored.scene;
-          await this.store.saveSession(stored);
-        }
-        catch (error) {
-          if (planned.novaVerify) throw error; // Never replay a restricted check in a replacement conversation.
-          lostSession = session;
+      const scheduled = !!(planned.schedule || planned.scheduleTemplateId || planned.spawnedFromScheduleTemplateId);
+      const prior = computer ? planned.computerSession : planned.workSession;
+      if (prior) {
+        const stored = await this.store.session(prior).catch(error => {
+          // A restricted check must never be replayed when its original binding is lost.
+          if (planned.novaVerify || (!(error instanceof SyntaxError) && error?.message !== "Session not found")) throw error;
+          return undefined;
+        });
+        if (!stored) {
+          lostSession = prior;
           notes.push("原执行会话缺失或不可读，保留任务与计划，改用新执行上下文；先核对外部回执，无法核验则task_ask_user，不得重放提交。");
-          session = "";
+        } else {
+          if (stored.id !== prior || stored.taskId !== planned.id || (stored.employeeId && stored.employeeId !== this.employeeId) ||
+              (stored.ownerId && stored.ownerId !== cfgOwnerId) || stored.phaseRole || stored.phaseParent || stored.groupId ||
+              (stored.taskGroupId && stored.taskGroupId !== planned.group?.groupId) ||
+              (stored.scheduleTemplateId && stored.scheduleTemplateId !== planned.scheduleTemplateId) ||
+              (!computer && (stored.relayComputer || stored.readOnly)) || (!!stored.novaChecks !== !!planned.novaVerify)) {
+            schedulerPermissionRevoked = true;
+            return;
+          }
+          if (planned.novaVerify) assert(stored.cwd === planned.cwd && !stored.localAgent &&
+            JSON.stringify(stored.novaChecks) === JSON.stringify(planned.novaVerify.checks),
+            "送验会话绑定已变化，不能恢复");
+          if (!computer && stored.asyncCoordinator !== true) {
+            // Never mutate the archived session or run one more legacy turn.
+            assert(!this.runtime.isRunning(prior) && !this.runtime.hasActiveBackground?.([prior]), "旧会话仍有操作在执行，等待原结果后接手");
+            legacy = stored;
+            // Older records may bind their device only on the work session. Preserve that
+            // endpoint without importing frozen tools, prompts, model state or approvals.
+            if (!planned.execution) {
+              const { localAgent, localBrowser, clientId, clientName, browserClientId, localPlatform, preferredClientId } = stored;
+              legacyExecution = { localAgent, localBrowser, clientId, clientName, browserClientId, localPlatform, preferredClientId, ownerId: cfgOwnerId };
+            }
+          } else {
+            session = stored.id;
+            stored.employeeId = this.employeeId;
+            checkpointSeq = stored.checkpointSeq || 0;
+            if (computer) stored.relayComputer = true;
+            if (computer && planned.execution?.localAgent && !stored.localAgent) {
+              Object.assign(stored, planned.execution, { cwd: planned.cwd });
+              notes.push("电脑会话已恢复到任务绑定的客户端；历史网页结果来自服务端，不得复用旧标签/ref。先用 browser_tabs/browser_view 核对本机现场，不重放已提交的操作。");
+            }
+            stored.ownerId ||= cfgOwnerId;
+            if (planned.scheduleTemplateId && !stored.scheduleTemplateId) stored.scheduleTemplateId = planned.scheduleTemplateId;
+            if (planned.group?.groupId && !stored.taskGroupId) stored.taskGroupId = planned.group.groupId;
+            stored.scene ||= scene;
+            scene = stored.scene;
+            await this.store.saveSession(stored);
+          }
         }
       }
-      // Never migrate a pinned conversation (and its cached tools) into a different permission scope.
-      if (session && asyncCoordinator && (cfgOwnerId !== initial.ownerId || !await this.activeSchedulerOwner(initial.ownerId))) {
-        schedulerPermissionRevoked = true;
-        return;
-      }
+      let replacement: Partial<Session> | undefined;
       if (!session) {
-        const enable = initial.useNewScheduler === true && !lostSession && !computer && !planned.schedule &&
-          !planned.scheduleTemplateId && !planned.spawnedFromScheduleTemplateId && !externalCoding(cfg as Config) &&
-          cfgOwnerId === initial.ownerId && await this.activeSchedulerOwner(initial.ownerId);
-        const model = requireSceneModel(cfg as Config, enable && cfg.scenes?.scheduler_main?.length ? "scheduler_main" : scene);
-        const created = await this.store.newSession({
+        const model = requireSceneModel(cfg as Config, !computer && cfg.scenes?.scheduler_main?.length ? "scheduler_main" : scene);
+        const cli = !computer && externalCoding(cfg as Config);
+        const input: Partial<Session> = {
           title: initial.name + " · " + (planned.scheduleTemplateId && planned.runSeq ? `#${planned.runSeq} ` : "") + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
-          cwd: planned.cwd,
-          ...planned.execution,
+          cwd: legacyExecution?.localAgent ? legacy!.cwd : planned.cwd || legacy?.cwd,
+          ...(planned.execution ?? legacyExecution),
           scene,
           model,
           taskId: planned.id,
           ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
-          ...(enable ? { asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true } : {}),
-          ...(enable && initial.experimentalAlignment === true && !planned.novaVerify && { alignmentV1: true }),
+          ...(computer ? { relayComputer: true } : {
+            asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true,
+            ...(cli && { codingCli: cli }),
+            ...(!scheduled && !planned.novaVerify && !cli && !prior && initial.experimentalAlignment && { alignmentV1: true }),
+          }),
           ...(planned.group?.groupId ? { taskGroupId: planned.group.groupId } : {}),
           ...(planned.scheduleTemplateId ? { scheduleTemplateId: planned.scheduleTemplateId } : {}),
           promptCacheKey: promptRoute(planned.scheduleTemplateId ? "schedule" : "chain", planned.execution?.ownerId || initial.ownerId || this.employeeId,
             planned.scheduleTemplateId || planned.chainId || planned.id),
           employeeId: this.employeeId,
-          ownerId: planned.execution?.ownerId || initial.ownerId || undefined,
-          ...(computer ? { relayComputer: true } : {}),
-        });
-        if (enable && !planned.group && planned.edgeKind === "follow_up" && planned.parentId) {
-          const parent = await this.findTask(planned.parentId);
-          if (parent?.workSession && !this.busy.has(parent.id) && !this.runtime.isRunning(parent.workSession)) {
-            const checkpoint = await checkpointFor(this.store, created, planned, parent);
-            if (checkpoint && await Context.continueFrom(this.store, created, checkpoint.source, checkpoint.through)) {
-              checkpointSeq = checkpoint.through;
-              // Carry only the working notes. Coverage, phase status and proof belong to the new delivery.
-              await this.store.transaction(async () => {
-                if (await this.store.object(RETIRED_TASK_HISTORY, parent.id)) return;
-                const brief = await loadTaskBrief(this.store, checkpoint.source.id);
-                const inherited = brief.notes.filter(n => n.updatedAt <= (parent.finishedAt || 0))
-                  .map(n => ({ ...n, inheritedFromTask: n.inheritedFromTask || parent.id }));
-                if (inherited.length) await this.store.save(TASK_BRIEF_KIND, created.id, {
-                  parentSession: created.id, taskId: planned.id, notes: inherited, phases: [], updatedAt: Date.now(),
+          ownerId: cfgOwnerId,
+        };
+        if (legacy) replacement = input;
+        else {
+          const created = await this.store.newSession(input);
+          if (!prior && !computer && !scheduled && !planned.group && planned.edgeKind === "follow_up" && planned.parentId) {
+            const parent = await this.findTask(planned.parentId);
+            if (parent?.workSession && !this.busy.has(parent.id) && !this.runtime.isRunning(parent.workSession)) {
+              const checkpoint = await checkpointFor(this.store, created, planned, parent);
+              if (checkpoint && await Context.continueFrom(this.store, created, checkpoint.source, checkpoint.through)) {
+                checkpointSeq = checkpoint.through;
+                // Carry only the working notes. Coverage, phase status and proof belong to the new delivery.
+                await this.store.transaction(async () => {
+                  if (await this.store.object(RETIRED_TASK_HISTORY, parent.id)) return;
+                  const brief = await loadTaskBrief(this.store, checkpoint.source.id);
+                  const inherited = brief.notes.filter(n => n.updatedAt <= (parent.finishedAt || 0))
+                    .map(n => ({ ...n, inheritedFromTask: n.inheritedFromTask || parent.id }));
+                  if (inherited.length) await this.store.save(TASK_BRIEF_KIND, created.id, {
+                    parentSession: created.id, taskId: planned.id, notes: inherited, phases: [], updatedAt: Date.now(),
+                  });
                 });
+              }
+            }
+          }
+          session = created.id;
+          // Seed recurring child session's task_brief notes ONLY (never phases) from the template's rolling brief.
+          if (!computer && planned.scheduleTemplateId) {
+            const tplBrief = await loadTaskBrief(this.store, templateBriefKey(planned.scheduleTemplateId)).catch(() => undefined);
+            if (tplBrief?.notes?.length) {
+              await this.store.save(TASK_BRIEF_KIND, session, {
+                parentSession: session,
+                taskId: planned.id,
+                notes: clone(tplBrief.notes),
+                phases: [],
+                updatedAt: Date.now(),
               });
             }
           }
         }
-        session = created.id;
-        asyncCoordinator = !!created.asyncCoordinator;
-        // Seed recurring child session's task_brief notes ONLY (never phases) from the template's rolling brief.
-        if (!computer && planned.scheduleTemplateId) {
-          const tplBrief = await loadTaskBrief(this.store, templateBriefKey(planned.scheduleTemplateId)).catch(() => undefined);
-          if (tplBrief?.notes?.length) {
-            await this.store.save(TASK_BRIEF_KIND, session, {
-              parentSession: session,
-              taskId: planned.id,
-              notes: clone(tplBrief.notes),
-              phases: [],
-              updatedAt: Date.now(),
-            });
-          }
-        }
       }
-      this.busy.get(planned.id)!.session = session;
-      const rowsBefore = (await this.store.sharedMessages(session)).rows, continuing = rowsBefore.some((message) => message.role === "user");
+      const rowsBefore = session ? (await this.store.sharedMessages(session)).rows : [];
+      const continuing = rowsBefore.some((message) => message.role === "user");
       const previous = {
         artifactVersions: rowsBefore.findLast(m => m.taskInput?.artifactVersions)?.taskInput?.artifactVersions,
         answer: rowsBefore.findLast((message) => message.taskInput?.answer !== undefined)?.taskInput?.answer,
@@ -10607,14 +10632,31 @@ export class Employee {
         if (prof.sleeping || current.status !== "running" || this.isStoppingTask(current.id) || this.sleepCancelledTasks.has(current.id)) {
           return { aborted: true as const };
         }
+        if ((computer ? current.computerSession : current.workSession) !== prior ||
+            prof.ownerId !== initial.ownerId || current.side !== planned.side) return { aborted: true as const };
+        if (legacy && replacement) {
+          // Allocate and link atomically. If startup fails, the old link and its records remain intact.
+          const created = await this.store.newSession(replacement);
+          session = created.id;
+          current.legacyWorkSession = legacy.id;
+          if (legacyExecution) current.execution = legacyExecution;
+          current.cwd = created.cwd;
+        }
         if (lostSession) current.previousSessions = [...(current.previousSessions || []), lostSession].slice(-3);
         for (const note of notes) current.checkpoint = (current.checkpoint || "") + "\n" + note;
         if (computer) current.computerSession = session;
         else if (current.workSession !== session) {
           current.workSession = session;
-          // Pin the private UI and follow-up policy to this execution. Lost
-          // sessions fall back to the legacy scheduler and must lose the pin.
-          if (asyncCoordinator && !current.group) current.continuousDelivery = true;
+          if (prior) {
+            // Sequence numbers are session-local. Keep the plan, user decisions and waiting gates.
+            if (current.cycleBoundarySeq !== undefined) current.cycleBoundarySeq = 0;
+            for (const gate of Object.values(current.gateProgress || {})) {
+              gate.armedSeq = 0;
+              if (gate.waitWokeSeq !== undefined) gate.waitWokeSeq = 0;
+            }
+            delete current.deliverableWarned;
+          }
+          if (!scheduled && !current.group) current.continuousDelivery = true;
           else delete current.continuousDelivery;
           delete current.deliveredThroughSeq;
         }
@@ -10692,6 +10734,7 @@ export class Employee {
       });
       if (startup.aborted) return;
       startedRun = true;
+      this.busy.get(planned.id)!.session = session;
       const { profile, task, cited, quoteScope, input, supplement, resumedFromWorkspaceLock } = startup;
       if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const snapshot = JSON.stringify({ plan: task.plan, planRevision: task.planRevision || 0, revision: task.revision || 0, progress: task.progress?.at(-1), checkpoint: task.checkpoint, stepOutputs: task.stepOutputs?.map(({ step, label, session, ref, files }: Obj) => ({ step, label: clip(label, 100), session, ref, files: files?.map((file: FileRef) => file.name) })) });
@@ -10770,7 +10813,7 @@ export class Employee {
       if (!continuing && !computer && task.routing) {
         if (task.routing.locked) {
           chainContext = "\n[本次用户明确独立处理] 按原始请求重新核对对象，不沿用旧单号、分支、计划、权限或验收项。先核查已有变更与外部操作，不重放，不能确认时先询问。";
-        } else if (asyncCoordinator) {
+        } else {
           const possible = task.routing.candidates?.length ? await this.store.employeeTasksByIds(task.routing.candidates) : new Map();
           const index = [...possible.values()].filter(e => e.employee === this.employeeId && !e.task.group && e.task.chatSource?.session === task.chatSource?.session)
             .map(({task:t}) => ({id:t.id,title:t.title,status:t.status}));
@@ -10883,25 +10926,22 @@ export class Employee {
             (p.status === "paused_for_lock" || p.status === "queued"),
         );
         if (pausedPhases.length) {
-          const list = pausedPhases
-            .map((p) => `- ${p.role}(resumePhase="${p.phaseSession}")${p.taskSummary ? `：${clip(p.taskSummary, 100)}` : ""}`)
-            .join("\n");
-          lockWakeNotice =
-            `\n[工作区锁已释放 · 请显式续做] 工作区写入锁已释放。此前因锁暂停的子阶段已同步退出、当前并未在后台运行；请立即显式调用对应阶段工具并传入 resumePhase="..." 复用原阶段上下文继续，切勿仅回复说明文字就结束本轮：\n${list}`;
+          const list = pausedPhases.map(p => p.role + " · " + clip(p.taskSummary || "", 100)).join("\n");
+          lockWakeNotice = "\n[工作区锁已释放] 以下工作已暂停。先核对最新状态，已有专家用 send_message 续做，其余由主控继续，勿重复已完成的操作。\n" + list;
         } else {
           lockWakeNotice =
             "\n[工作区锁已释放] 工作区写入锁已释放。此前被锁暂停的操作已同步退出未执行（当前不在后台运行）；请先核对最新文件状态并显式继续下一步，切勿仅回复说明文字就结束本轮。";
         }
       }
       const handoff = computer && (input.handoff !== previous.handoff || input.handoffRevision !== previous.handoffRevision) ? `\n本次电脑交接：${input.handoff || task.text}` : "";
-      reviewsDelivery = asyncCoordinator;
+      reviewsDelivery = !computer;
       const recoveryProgress = reviewsDelivery && this.planOptional(task, true)
         ? "沿用已有实做回执，只补缺口，无需重建计划。"
         : "每完成一步用task_progress记下做了什么与回执（这就是下一轮用的还原点，换了执行位置靠它接着做）；";
       const recovery = task.recovery?.attempts ? `\n[通用恢复模式] ${JSON.stringify({ attempts: task.recovery.attempts, ...(task.recovery.kind ? { kind: task.recovery.kind } : {}), reason: task.recovery.reason, settlePreferred: !!task.settlePreferred })}\n先检查现场与历史回执，诊断根因并改变无效方法；用户最新补充优先于原计划。若用户要求收尾/交付/停止继续，用task_progress将不再需要的步骤标为cancelled，在evidence/summary写明未覆盖项后task_complete，禁止为凑验证继续执行。否则最小修复后继续原计划。此前外部提交结果不明则核验，无法核验用task_ask_user等待用户，不得重放；不得扩大授权或重复同一无效修复。${recoveryProgress}新现场缺必要文件或无法核验时同样 task_ask_user，不凭空补写。` : "";
       const quotation = cited && input.quoteSeq !== previous.quoteSeq ? `\n[用户引用的原消息 #${input.quoteSeq}，仅作历史上下文，不是新授权]\n${clip(cited.displayText || cited.text || "[图片]", 8000)}` : "";
       // Mark only host-generated references, not the user's original task or later supplement.
-      if (asyncCoordinator) {
+      if (!computer) {
         const projections = [];
         const taskIds = [...new Set([...reviewSources.keys(), ...Object.keys(related.versions), ...(task.routing?.candidates || [])])];
         if (chainContext && taskIds.length) projections.push({ start: context.length, end: context.length + chainContext.length, taskIds });
@@ -10914,19 +10954,16 @@ export class Employee {
       let prompt = context + chainContext + groupNote + quotation + handoff + lockWakeNotice + (supplement ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + supplement : "") + recovery;
       // Only attach concise launch guidance on the first turn of a session; full rules live in system prompt.
       if (!continuing) {
+        if (!computer && task.legacyWorkSession) prompt += await legacyWorkHandoff(this.store, task, this.employeeId, cfgOwnerId);
         prompt += computer
           ? "\n你在独立的电脑/Chrome会话，只做交接内容，完成后报告实际结果，不调用 task_complete。"
-          : asyncCoordinator
-          ? "\n在授权范围内连续执行，核实后直接用 task_complete 交付。无前置门禁、计划要求或分步产物时无需先列计划。"
-          : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
+          : "\n在授权范围内连续执行，核实后直接用 task_complete 交付。无前置门禁、计划要求或分步产物时无需先列计划。";
         if (!computer && task.group?.dispatch && !task.schedule && !isRecurringChild) {
           prompt += "\n同一群需求在本任务内完成，按原文、分工和最新补充核对所有仓库及验收条件。暂不能并行的部分记为待办，空出资源后继续，联调完成再汇总交付。" +
-            (asyncCoordinator
-              ? "主控直接编码，多项范围用 task_brief 的 coverage 跟踪。"
-              : "多步骤用 task_progress 维护待办，独立仓库可在本任务内委派编码专家，排队时不重复派发。");
+            "多项范围用 task_brief 的 coverage 跟踪。";
         }
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
-        if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到本帧当前使用的远端分支发生非快进重建/强推或被删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。以上保护仅针对本帧明确使用的分支和基线，不检查或复活历史帧的已归档分支；新建功能分支以本帧已核对、仍适用的正式主干/发版基线或明确授权的活动分支 HEAD，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
+        if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到本帧当前使用的远端分支发生非快进重建/强推或被删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。以上保护仅针对本帧明确使用的分支和基线，不检查或复活历史帧的已归档分支；新建功能分支以本帧已核对、仍适用的正式主干/发版基线或明确授权的活动分支 HEAD，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；主控可直接用单条只读 bash 解析并用 task_progress 记录。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
         if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
           prompt += "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
         }
@@ -11002,7 +11039,7 @@ export class Employee {
                 }
                 const computer = job.side === "computer" || job.profile === "computer";
                 const body = lastReply && authored(lastReply) && bodyLength(lastReply) >= BODY_CHARS ? lastReply : undefined;
-                if (session && !computer) {
+                if (startedRun && session && !computer) {
                   const stored = await this.store.session(session);
                   t.cwd = stored.cwd;
                 }
@@ -11032,7 +11069,7 @@ export class Employee {
                     t.status = "stopped";
                     t.nextCheckAt = 0;
                     t.finishedAt = Date.now();
-                    t.result = "BOT 所属账号不再具备新版调度器权限，已停止。请核实此前操作后再开新任务。";
+                    t.result = "BOT 所属账号或执行会话归属无法核实，已停止。请核对账号权限和此前操作。";
                   } else if (error && isTokenBudgetTrippedError(error)) {
                     // Token budget circuit breaker tripped: pause task cleanly without burning fault attempts or tainting memories.
                     delete t.backgroundWait;
@@ -11566,7 +11603,7 @@ export class Employee {
   async transcript(session: string) {
     const s = await this.state(),
       task = s.tasks.find(
-        (t) => t.workSession === session || t.computerSession === session,
+        (t) => t.workSession === session || t.legacyWorkSession === session || t.computerSession === session,
       );
     assert(task, "Not an employee-owned session");
     const runs = s.runs.filter((r) => r.taskId === task.id),

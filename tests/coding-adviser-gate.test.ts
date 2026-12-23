@@ -263,7 +263,6 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:Object.fromEntries(["test","review"].map(k=>[k,{modalities:{input:["text"]},limit:{context:128000,output:8192}}]))}}});
     const emp=await engine.employee.for((await engine.employee.create({name:"例",cwd:dir}, "owner")).id);
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
-    await emp.control({action:"settings",useNewScheduler:true}, undefined,true,undefined,{source:"ui_control",actorId:"owner"});
     const chat=await emp.chat("owner");
     let firstPacket="", manuallyResumed=false;
     const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"完成样例交付", ...(untagged ? {} : {workKind:kind})});
@@ -291,7 +290,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         assert(_defs.some((d:any)=>d.name==="read") && _defs.some((d:any)=>d.name==="phase_context"), "verifier must receive real read-only tools");
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "verifier must stay strictly read-only");
         const q=JSON.parse(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!.replace(/^\[m\d+\]\s*/,"")).question, packet=unpack(q);
-        assert.equal(model.id,"review");
+        assert.equal(model.id,missing ? "test" : "review");
         if(prose) assert.match(packet.plan,/existingApi/);
         else assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
         const proof=packet.sources.findLast((r:any)=>r.kind==="implementation");
@@ -351,15 +350,19 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert.equal(t?.status,"waiting",JSON.stringify(log.slice(-4)));assert.match(t.waiting,/扩大到归档数据/);
       assert.equal(t.waitingAssist?.options?.length,2);assert(notices.some(m=>m.text?.includes("扩大范围会额外读取归档")));
       assert(!t.completion);assert.deepEqual(steps,["plan"]);
-    } else if(missing){assert.equal(t?.status,"waiting",JSON.stringify(t));await assert.rejects(readFile(file));assert.match(t!.waiting,/规划器、验证器没有配置模型/);assert.match(notices.at(-1)?.text || "",/场景模型/);}
-    else { assert.equal(t?.status,"done",JSON.stringify(log.slice(-4))); assert.equal(await readFile(file,"utf8"),kind==="coding"?sample(false):"fixture\n");
+    } else { assert.equal(t?.status,"done",JSON.stringify(log.slice(-4))); assert.equal(await readFile(file,"utf8"),kind==="coding"?sample(false):"fixture\n");
       if(deviation){ assert.equal(log.filter(x=>x.name==="bash" && !x.error).length,2); const trail=log.flatMap(x=>x.codingAdvice?.findings||[]); assert.deepEqual(trail.map(f=>f.status),["deviation","aligned"]); } }
     const graph = await readFlowCalls(store, t!.workSession);
     assert.deepEqual(graph.calls.map(c=>c.role), steps.map(s=>s === "plan" ? "planner" : s === "verify" ? "verifier" : "audit"),
       "graph reflects calls across real worker, adviser and audit boundaries without counting audit twice");
     assert.ok(graph.calls.every(c=>c.endedAt && c.status === ((scenario==="outage" || scenario==="denied") && c.role==="verifier"?"failed":"returned") && !c.receipt));
-    if (kind === "coding" && !missing) {
+    if (kind === "coding") {
       const advisorStages = (await store.sessionsByStageSource(t!.workSession)).filter(s => s.phaseRole === "planner" || s.phaseRole === "verifier");
+      if (missing) {
+        assert.equal(advisorStages.length, 1);
+        assert.equal(advisorStages[0].model, "p/test");
+        assert.deepEqual(advisorStages[0].phaseRuns?.map(r => r.role), ["planner", "verifier"]);
+      }
       assert.ok(advisorStages.length >= 1, "coding advisers must persist real child phase sessions");
       assert.ok(advisorStages.every(s => s.readOnly === true && Array.isArray(s.phaseRuns) && s.phaseRuns.length >= 1));
       assert.ok(graph.calls.filter(c => c.role === "planner" || c.role === "verifier").every(c => c.sessionId && advisorStages.some(s => s.id === c.sessionId)));
@@ -380,11 +383,11 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       }
       return;
     }
-    assert.deepEqual(steps,missing?[]:[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),"audit"]);
+    assert.deepEqual(steps,[...(kind === "coding"?["plan","verify",...(deviation?["verify"]:[])]:[]),"audit"]);
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 }
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
-test("new scheduler worker parks before writing when mandatory advisers are missing", ()=>run("coding",true));
+test("mandatory planning, verification and audit work without dedicated role models", ()=>run("coding",true));
 test("new scheduler task without kind metadata still plans before the first source write", ()=>run("coding",false,true));
 
 test("same file, same green behavior: verifier flags parallel route, worker fixes design rather than changing delivery prose",()=>run("coding",false,false,true));

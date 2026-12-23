@@ -26,7 +26,7 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
       await db.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
       const emp=await engine.employee.for((await engine.employee.create({name:"preview",cwd:dir},"owner")).id);
       const actor={source:"ui_control" as const,actorId:"owner"};
-      await emp.control({action:"settings",useNewScheduler:mode!=="legacy"},undefined,true,undefined,actor);
+      if (mode === "legacy") await emp.updateProfile(p => { p.useNewScheduler = false; });
       const chat=await emp.chat("owner");
       const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"Inspect route and worker implementation constraints.",workKind:"coding"});
       const reply=(obj:unknown)=>({role:"assistant" as const,text:JSON.stringify(obj)});
@@ -96,7 +96,7 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         // The first call can return a plan without executing the check.
         if (mode==="process only" && n===1 && !rows.some(r=>r.role==="tool" && r.name==="bash" && !r.error))
           return call("bash",{command:"npm test"});
-        if (mode!=="legacy" && !planned) return call("consult",{role:"planner",question:"Plan inspection of route and worker constraints."});
+        if (!planned) return call("consult",{role:"planner",question:"Plan inspection of route and worker constraints."});
         if (ordinary) {
           const readCount = rows.filter(r=>r.role==="tool" && r.name==="read" && !r.error).length;
           const completedBefore = rows.some(r=>r.role==="tool" && r.name==="task_complete");
@@ -117,7 +117,6 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
           return call("task_ask_user",{question:"Should I wait?",context:"The stale version cannot be accepted."});
         }
         if (!attempts++) { if(mode==="soft") await saveInventory(false); return close(); }
-        if (mode==="legacy") return close();
         if (mode!=="soft") return call("task_ask_user",{question:"Should I wait for the remaining work?",context:"The fixture is done."});
         const task=(await emp.findTask(id))!, card=task.interimDelivery;
         if(!sawPreview){
@@ -145,8 +144,8 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
       await emp.run(emp.task(await emp.state(),id));
       const task=(await emp.findTask(id))!, notices=await db.messages(chat.id);
       const logs=await db.messages(task.workSession!);
-      assert.equal(notices.filter(m=>m.interimVersion).length, mode==="soft"||mode==="process only"||ordinary?1:0,JSON.stringify({previewCalls,verified,sawPreview,taskError:task.error,summary:task.summary,text:logs.slice(-4).map(m=>m.text?.slice(0,250))}));
-      assert.equal(previewCalls,(["soft","foreign proof","audit refusal","audit outage","scope changed","process only"] as string[]).includes(mode)?1:0);
+      assert.equal(notices.filter(m=>m.interimVersion).length, mode==="soft"||mode==="legacy"||mode==="process only"||ordinary?1:0,JSON.stringify({previewCalls,verified,sawPreview,taskError:task.error,summary:task.summary,text:logs.slice(-4).map(m=>m.text?.slice(0,250))}));
+      assert.equal(previewCalls,(["soft","legacy","foreign proof","audit refusal","audit outage","scope changed","process only"] as string[]).includes(mode)?1:0);
       if(mode==="soft"){
         assert.equal(task.status,"done",JSON.stringify(logs.map(m=>[m.name,m.text?.slice(0,200)])));
         assert.equal(task.deliveryQuality,"full");
@@ -163,11 +162,11 @@ for (const mode of ["soft", "legacy", "hard", "downgraded", "no proof", "foreign
         assert.match(notice.text!,/退出码 0/);
         assert.doesNotMatch(notice.text!,/150|individual cases/);
       }
-      if(mode==="legacy") assert.equal(verified+finalAudits,0);
+      if(mode==="legacy") assert.ok(verified > 0);
       if (ordinary) {
         assert.equal(finalAudits,1);
         assert.equal(task.deliveryQuality, mode==="accept ordinary" ? "partial" : undefined);
-      } else if(mode!=="legacy"&&mode!=="soft") assert.equal(finalAudits,0);
+      } else if(mode!=="soft") assert.equal(finalAudits,0);
     } finally { await engine.close(); await db.close(); await rm(dir,{recursive:true,force:true}); }
   });
 }

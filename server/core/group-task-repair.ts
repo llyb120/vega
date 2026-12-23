@@ -161,6 +161,7 @@ function collectTaskExecutionSessions(task: Record<string, any>): string[] {
     }
   };
   add(task.workSession);
+  add(task.legacyWorkSession);
   add(task.computerSession);
   if (Array.isArray(task.previousSessions)) {
     for (const sid of task.previousSessions) add(sid);
