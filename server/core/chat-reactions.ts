@@ -1,4 +1,3 @@
-import { beijingDateTime } from "../../shared/time";
 import type { StickerKind } from "../../shared/employee-stickers";
 import type { EffectiveMood, EmployeeBond, EmployeeSoul, PersonalityId } from "./soul";
 
@@ -59,8 +58,14 @@ export function stickerChance(kind: StickerKind, soul: EmployeeSoul, bond: Emplo
   if (kind === "laugh" && (bond.stage === "acquaintance" || mood.valence < 5)) return 0;
   if ((mood.id === "tired" && kind !== "cozy") || (mood.id === "flustered" && kind !== "thanks")) return 0;
   const last = bond.lastSticker;
-  if (last && (now - last.at < 30 * 60_000 || bond.totalTurns - last.turn < 10 ||
-    (last.date === beijingDateTime(now).slice(0, 10) && (last.count >= 2 || last.kind === kind)))) return 0;
+  if (last) {
+    const turns = bond.totalTurns - last.turn;
+    if (turns <= 0) return 0; // The same turn must never reserve twice, even after a long retry.
+    // A lull or a change of subject lets the next fitting reaction through.
+    // Only suppress back-to-back stickers and rapid repeats of the same picture.
+    const inBurst = now - last.at < 3 * 60_000;
+    if (inBurst && (turns === 1 || (last.kind === kind && turns <= 3))) return 0;
+  }
   const resonant = (kind === "cozy" && ["tired", "serene", "warm"].includes(mood.id)) ||
     (kind === "cheer" && ["proud", "excited"].includes(mood.id)) || (kind === "laugh" && mood.id === "playful") ||
     (kind === "thanks" && ["warm", "flustered"].includes(mood.id));
