@@ -36,12 +36,15 @@ export function relatedTasks(tasks: Task[], text: string) {
 
 // Only a statement from the human can override a previous assignment. Ignore
 // examples, questions, quoted text, other actors, scheduled jobs and approvals.
-const independent = /^(?:请|麻烦)?(?:这(?:次|个|条|项)?(?:是|算|作为|当作|属于|要|用)?|用|按|作为|当作|算|开|另开|新开|单独开|重新开)?(?:一[个条项])?(?:独立的?|全新(?:的)?|新(?:的)?|独立新)任务(?:处理|执行|修改|改|做|来做|来改|重做|来处理|来执行|吧)?$/i;
+const independent = /^(?:请|麻烦)?(?:这(?:次|个|条|项)?(?:是|算|作为|当作|属于|要|用)?|用|按|作为|当作|算|开|另开|新开|单独开|重新开)?(?:一?[个条项])?(?:独立的?|全新(?:的)?|新(?:的)?|独立新)任务(?:处理|执行|修改|改|做|来做|来改|重做|来处理|来执行|吧)?$/i;
+const standalone = /^(?:请|麻烦)?(?:另开|新开|单独开|开新|新建)(?:一?个)?(?:新)?任务[。！!]*$/;
 export function independentIntent(text: string) {
   const raw = requestText(text);
   if (!raw || /[?？]/.test(raw) || discussionOnly(raw) || declinesNewTask(raw)) return;
   const parts = raw.split(/[\n，,。！!；;：:]+/).map(p=>p.replace(/\s+/g,"")).filter(Boolean);
+  if (parts.some(p=>standalone.test(p))) return "new";
   if (!parts.some(p=>independent.test(p))) return;
+  if (/^(?:请)?新任务[。！!]*$/.test(raw)) return "new";
   return !/https?:\/\//i.test(text) && parts.every(p=>independent.test(p) || /^(?:不要|别|不用)(?:再)?(?:挂|关联|接着|继续|续做)/.test(p)) ? "correction" : "new";
 }
 
@@ -74,7 +77,7 @@ export async function prepareDmInput(store: Store, session: Session, message: Me
   const intent = independentIntent(message.text || "");
   if (!intent && !message.newTask) return message;
   const clean = {...message, newTask:true, topicTaskId:undefined, independentRequestSeq:undefined};
-  if (intent !== "correction" || /^(?:请)?(?:新|开新|新开(?:一个)?)任务[。！!]*$/.test((message.text || "").trim()) || message.quote || message.taskRefs?.length || message.files?.length || message.images?.length) return clean;
+  if (intent !== "correction" || message.quote || message.taskRefs?.length || message.files?.length || message.images?.length) return clean;
   const {messages} = await store.messagePage(session.id, {limit: 48});
   for (const prior of messages.reverse()) {
     if (prior.newSession || prior.notice && prior.newTask || prior.group) break;

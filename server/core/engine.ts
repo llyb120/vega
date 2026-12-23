@@ -2626,7 +2626,7 @@ export class Engine {
     const dmTurnTaskIds = new Set<string>();
     const dmCreatedIds = new Set<string>();
     let dmHumanSeq: number | undefined;
-    let dispatched = false, retriedHistory = false;
+    let mayHaveActed = false, retriedHistory = false;
     let dmAcknowledgement = "";
     let chatTurnUserSeq = 0;
     let chatTurnFocusedTaskIds: string[] = [];
@@ -3233,7 +3233,7 @@ export class Engine {
         }
       }
       const refreshDm = async () => {
-        if (!dmHumanSeq || dispatched || retriedHistory || control.signal.aborted) return false;
+        if (!dmHumanSeq || mayHaveActed || retriedHistory || control.signal.aborted) return false;
         const latest = (await modelHistoryRows(this.store, key)).rows.findLast(m => m.role === "user" && !m.backgroundReceipt);
         if (latest?.seq !== dmHumanSeq || latest.actorId !== session?.ownerId) return false;
         retriedHistory = true;
@@ -4420,7 +4420,9 @@ export class Engine {
           };
           if (!await tools.context.retirementUnchanged(historyGeneration) && await refreshDm()) continue;
           await guardTaskHistory();
-          dispatched = true;
+          // These two history lookups are read-only. Every other tool,
+          // including a mixed batch, permanently closes the retry window.
+          mayHaveActed ||= calls.some(c => c.name !== "employee_status" && c.name !== "employee_task_inspect");
           outcomes = await this.batch(tools, calls, model, offered, (i, outcome) => {
             if (outcome.secret) {
               outcome.privateResultRef = crypto.randomUUID();
@@ -4485,7 +4487,10 @@ export class Engine {
         }
         const stop = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
           { generation: historyGeneration });
-        assert(await tools.context.retirementUnchanged(historyGeneration), "任务上下文已清理，保留已发生操作的原始回执；不会重放");
+        if (!await tools.context.retirementUnchanged(historyGeneration)) {
+          if (await refreshDm()) continue;
+          throw Error("任务上下文已清理，保留已发生操作的原始回执；不会重放");
+        }
         (tools.deliveryReview?.early || phaseOpts?.earlyReview)?.observe(session, calls, outcomes);
         const waitForPhase = !stop && coordinator?.launch(
           calls.some((call, i) => call.name === "task_progress" && outcomes[i].error),

@@ -465,3 +465,21 @@ test("planner gets current browser and repository excerpts on the first call wit
     assert.doesNotMatch(requests[0],/sentinel/);
   } finally {await store.close();}
 });
+
+test("download statistics alone are not a page body, a subsequent read grounds the planner",async()=>{
+  const {plannerContext}=await import("../server/core/planner-context");
+  const url="https://example.test/spec";
+  const root={text:"修复 "+url,cwd:"/repo"} as Task;
+  const rows:import("../server/core/store").Message[]=[
+    {seq:1,role:"assistant",calls:[call("bash",{command:"cd /tmp && curl -sS -o spec.html "+url})]},
+    {seq:2,role:"tool",name:"bash",callId:"bash",text:JSON.stringify({exitCode:0,output:"HTTP 200 "+".".repeat(300)})},
+  ];
+  const context=()=>plannerContext(root,rows,new Redactor());
+  assert.equal(context().missing.length,1);
+  rows.push({seq:3,role:"assistant",calls:[call("read",{path:"/tmp/spec.html"})]},
+    {seq:4,role:"tool",name:"read",callId:"read",text:"<html><title>登录页</title></html>"});
+  assert.equal(context().missing.length,1);
+  rows[3].text="<html><title>移动端需求</title>新增分享按钮</html>";
+  assert.equal(context().missing.length,0);
+  assert.match(context().materials.at(-1)!.text,/新增分享按钮/);
+});

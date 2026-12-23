@@ -2863,8 +2863,8 @@ export class Tools {
       !!source.actorId && source.actorId === this.session.ownerId;
     const provisional = ownerDm && ambiguousRequest(source);
     if (ownerDm && (source.newTask || provisional)) {
-      if (source.newTask && tool === "employee_task_manage")
-        assert(false, "本轮为 /new 独立任务，不能 resume 或改动原任务，请用 employee_task_create 新建任务。");
+      if (source.newTask && tool === "employee_task_manage" && a.action !== "resume")
+        assert(false, "本轮要求独立处理，不能改动原任务，请用 employee_task_create 新建任务。");
       if (a.action === "resume" && provisional)
         assert(false, "仅有资源匹配，没有明确续做指令。请先用 employee_task_create 独立取证。");
       if (a.action === "add" && a.kind === "todo" && !a.nextAt && !a.nextCheckInMinutes) {

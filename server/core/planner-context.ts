@@ -1,3 +1,5 @@
+import { posix } from "node:path";
+import { parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { isSuccessfulObservation } from "./agent-phase";
 import type { Task } from "./employee";
 import type { Message } from "./store";
@@ -21,6 +23,7 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
   const pages = (added.some(u => !repoUrl.test(u)) ? added : urls).filter(u => !repoUrl.test(u));
   const needsRepo = [...urls,...added].some(u => repoUrl.test(u)) || /仓库|代码库|现有(?:代码|工程)|worktree|\bgit clone\b/i.test(task.text + "\n" + supplement + "\n" + question);
   const entries: Entry[] = [];
+  const downloads = new Set<string>();
   const args = new Map<string, Record<string, unknown>>();
   for (const row of rows) {
     if (row.role === "assistant") {
@@ -48,7 +51,25 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
     }
     if (!text.trim() || sensitive.test(text)) continue;
     const raw = text.slice(0, 24000);
-    const webSource = row.phaseWork?.phase.name === "browser_agent" || row.name === "mcp" ||
+    // A download receipt can be long even when it only contains headers and
+    // transfer statistics. Attribute the body to the later read of that file.
+    let savedToFile = false;
+    if (pages.length && /\b(?:curl|wget)\b/.test(command)) {
+      let dir = cwd || ".";
+      for (const [tool,...args] of parseShellSegmentsForWriteCheck(command) || []) {
+        if (tool === "cd" && args.length === 1) dir = posix.resolve(dir,args[0]);
+        if (tool !== "curl" && tool !== "wget") continue;
+        const opt = args.findIndex(a => tool === "curl" ? a === "-o" || a === "--output" : a === "-O" || a === "--output-document");
+        const dest = opt >= 0 && args[opt+1];
+        if (!dest || dest === "-") continue;
+        savedToFile = true;
+        const file = posix.resolve(dir,dest);
+        downloads.delete(file);
+        if (!inaccessible.test(raw) && pages.some(u => args.includes(u))) downloads.add(file);
+      }
+    }
+    const downloaded = row.name === "read" && !!path && downloads.has(posix.resolve(cwd || ".",path));
+    const webSource = downloaded || row.phaseWork?.phase.name === "browser_agent" || row.name === "mcp" ||
       /\b(?:curl|wget)\b/.test(command) || /<html\b|<title>/i.test(raw);
     const codeSource = row.name === "polaris" || sourceFile.test(path) ||
       /\bgit\s+(?:-C\s+\S+\s+)?(?:clone|status|rev-parse|ls-files|grep|log|show|diff)\b/.test(command) ||
@@ -57,9 +78,9 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
     const available = !inaccessible.test(raw);
     // A newer link supersedes an earlier snapshot. Never count a status line,
     // an unrelated MCP call, or a login/expired page as the requested body.
-    const page = available && webSource && (!!phase || row.name === "mcp" || raw.length > 220) &&
-      pages.some(u => raw.includes(u) || visited.includes(u) || command.includes(u) ||
-        row.phaseWork?.scope?.includes(u.replace(/^https?:\/\//,"")) || (row.name === "mcp" && JSON.stringify(a || {}).includes(u)));
+    const page = available && webSource && !savedToFile && (!!phase || downloaded || raw.length > (row.name === "mcp" ? 64 : 220)) &&
+      (downloaded || pages.some(u => raw.includes(u) || visited.includes(u) || command.includes(u) ||
+        row.phaseWork?.scope?.includes(u.replace(/^https?:\/\//,"")) || (row.name === "mcp" && JSON.stringify(a || {}).includes(u))));
     if (added.length && webSource && !page && !codeSource && !available) continue;
     const relative = cwd ? raw.replaceAll(cwd + "/","./") : raw;
     const excerpt = redact.text(clip(relative.replace(/data:[^\s;]+;base64,[a-zA-Z0-9+/=]+/g, "[图片]"), phase ? 5200 : webSource ? 2600 : 1200));

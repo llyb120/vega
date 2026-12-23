@@ -561,6 +561,7 @@ test("business grouping can change during work without moving the execution fram
   assert.equal(current.chainId,undefined);
   await assert.rejects(link("a"),/不允许/);
   for (const phrase of ["这个是新任务","用新任务改","这是一个独立的任务"]) assert.equal(independentIntent(phrase),"correction");
+  for (const phrase of ["新任务","新开一个任务","开新任务","这是新任务，帮我做页面"]) assert.equal(independentIntent(phrase),"new");
   for (const phrase of ["这不是新任务","“这个是新任务”","这个是新任务吗？","只讨论，新任务"]) assert.equal(independentIntent(phrase),undefined);
 });
 
@@ -609,4 +610,35 @@ test("task_progress can group after discovery, inspect history and detach when t
     assert.ok(independent.supplementPending);
     assert.equal((await emp.state()).tasks.length,2);
   } finally {emp.busy.delete(task.id);}
+});
+
+test("a retirement after inspection refreshes the DM once, but a dispatch cannot be replayed",async t=>{
+  for(const readOnly of [true,false]){
+    const f=await start(":memory:"); t.after(()=>f.stop());
+    const {store,engine}=f;
+    await store.put("config",config);
+    const eid=(await engine.employee.create({name:"Retry guard",cwd:process.cwd()},"owner")).id;
+    const emp=await engine.employee.for(eid), dm=await emp.chat("owner");
+    await emp.update(s=>s.tasks.push({id:"prior",text:no,employeeId:eid,createdAt:1,status:"done",continuousDelivery:true,
+      owner:{token:"",name:""},execution:{ownerId:"owner"},cwd:process.cwd(),profile:"lightweight"}));
+    let calls=0;
+    engine.providers.chat=async (_model,_system,rows)=>{
+      calls++;
+      if(calls===1) return {role:"assistant",calls:[readOnly
+        ? {id:"inspect",name:"employee_task_inspect",arguments:{taskId:"prior"}}
+        : {id:"dispatch",name:"employee_task_create",arguments:{instructions:"处理当前请求"}}]};
+      if(calls===2){
+        await emp.control({action:"remove",id:"prior"});
+        return {role:"assistant",calls:[{id:"stale",name:"employee_task_create",arguments:{instructions:"STALE_ACTION"}}]};
+      }
+      assert.doesNotMatch(JSON.stringify(rows),new RegExp(no));
+      return {role:"assistant",text:"已刷新"};
+    };
+    const response=engine.run(dm.id,{role:"user",actorId:"owner",text:"处理当前请求"});
+    if(readOnly) await response;
+    else await assert.rejects(response,/已清理/);
+    assert.equal(calls,readOnly?3:2);
+    assert.equal((await emp.state()).tasks.length,readOnly?0:1);
+    assert.doesNotMatch(JSON.stringify(await store.messages(dm.id)),/STALE_ACTION/);
+  }
 });
