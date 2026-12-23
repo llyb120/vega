@@ -474,7 +474,14 @@ export function renderInline(text, { report = false, cell = false } = {}) {
       escaped = notes.join("<br>");
     }
   }
-  return formatEmphasis(escaped).replace(TOKEN, (_, i) => fragments[i].html);
+  // Only an explicit bold label at the start of a line can carry a tone.
+  // Code, links and mentions are still opaque tokens at this point.
+  const formatted = formatEmphasis(escaped)
+    .replace(/^<strong>(需求理解 · V\d+)<\/strong>/, '<strong class="md-brief">$1</strong>')
+    .replace(/^<strong>(已验证|已通过|已完成|已修复)([：:]?)<\/strong>/, '<strong class="md-ok">$1$2</strong>')
+    .replace(/^<strong>(容易漏掉|待确认|待验证|未验证|注意|风险)([：:]?)<\/strong>/, '<strong class="md-warn">$1$2</strong>')
+    .replace(/^<strong>(未通过|失败|阻塞)([：:]?)<\/strong>/, '<strong class="md-danger">$1$2</strong>');
+  return formatted.replace(TOKEN, (_, i) => fragments[i].html);
 }
 
 function tableRow(line) {

@@ -464,6 +464,33 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .markdown-body img:hover { box-shadow: 0 0 0 2px var(--accent-ring); }
 .markdown-body a img { cursor: pointer; }
 
+/* Assistant prose only. Keep source snippets, links and user messages unchanged. */
+:is(.chat-message.assistant .chat-reply-fold, .chat-message.assistant .chat-vh-body, .message.assistant) .markdown-body {
+  line-height: 1.78;
+  overflow-wrap: anywhere;
+  & :is(p, ul, ol, blockquote):not(:last-child) { margin-bottom: .8em; }
+  & li + li { margin-top: .5em; }
+  & li::marker { color: var(--accent); font-weight: 650; }
+  & :is(p, li) > strong { color: var(--accent-text); font-weight: 700; }
+  & :is(p, li) > strong.md-ok { color: color-mix(in srgb, var(--ok) 82%, var(--text)); }
+  & :is(p, li) > strong.md-warn { color: color-mix(in srgb, var(--warn) 82%, var(--text)); }
+  & :is(p, li) > strong.md-danger { color: color-mix(in srgb, var(--danger) 86%, var(--text)); }
+  & p > .md-brief {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    letter-spacing: .02em;
+  }
+  & .md-brief::before { content: ""; width: 3px; height: 1em; border-radius: 2px; background: var(--accent); }
+  & p:has(> .md-warn:first-child) {
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--warn-soft);
+  }
+  & .code-block { line-height: 1.5; }
+}
+
 /* ---------- Image Lightbox ---------- */
 .vega-lightbox { position: fixed; inset: 0; z-index: 1200; display: grid; grid-template-rows: auto minmax(0, 1fr); background: rgb(15 20 30 / 84%); backdrop-filter: blur(4px); color: #f3f5fa; }
 .vega-lightbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; background: linear-gradient(180deg, rgb(10 14 22 / 72%), rgb(10 14 22 / 0%)); }

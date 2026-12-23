@@ -5613,9 +5613,11 @@ export class Employee {
             error: `请用 task_complete 收口，deliverableRefs:[${refs.join(",") || "…"}]（正文消息编号，不要填工具回执序号；回执 textRef 才是正文）。禁止无新进展地重复 task_progress。可引用：${list}`,
           };
         }
+        const previous = a.alignment && t.requirementHistory?.findLast(v => v.finding && !v.question);
         const version = a.alignment && await recordUnderstanding(t);
-        const notifyUnderstanding = () => version && this.toChat(t.group ? undefined : chatSession, t.group, {
-          role: "assistant", text: alignmentMessage(version), progress: true,
+        const notice = version && alignmentMessage(version, previous);
+        const notifyUnderstanding = () => this.toChat(t.group ? undefined : chatSession, t.group, {
+          role: "assistant", text: notice, progress: true,
           taskNoticeId: taskNoticeId(this.employeeId, t, "alignment", { step: version.version, fingerprint: "understanding" }),
           tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }],
         }, false);
@@ -5629,7 +5631,7 @@ export class Employee {
           const duplicate = outputs.find((item) => item.session === staged.session && item.step === staged.step && item.label === label &&
             (item.fingerprint === staged.fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === staged.text)));
           let previewRef: PreviewRef | undefined = duplicate?.preview ?? staged.preview;
-          if (duplicate && version) await notifyUnderstanding();
+          if (duplicate && notice) await notifyUnderstanding();
           if (!duplicate) {
             if (t.schedule?.repeat) {
               if (outputs.length >= 50) outputs.splice(0, outputs.length - 49);
@@ -5638,7 +5640,7 @@ export class Employee {
             }
             const artifact = { step: staged.step, label, text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
             outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: now });
-            const message = version ? alignmentMessage(version) + "\n\n" + content : content;
+            const message = notice ? notice + "\n\n" + content : content;
             let posted = false;
             if (chatSession || t.group) {
               const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
@@ -5700,7 +5702,7 @@ export class Employee {
             : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
           : `Continue the current step${stepOutputHint}`) + wholesaleOverwriteWarn;
         // Notify once per changed interpretation. Ordinary progress stays on the task.
-        if (version) return { ok: true, toldUser: await notifyUnderstanding(), requirementVersion: version.version, ...reviewHint,
+        if (version) return { ok: true, toldUser: notice ? await notifyUnderstanding() : false, requirementVersion: version.version, ...reviewHint,
           next: (version.preview ? "先交可判断方向的初稿，用 task_progress.stepOutput 发出，标明未验证部分，随后继续。 " : "") + nextHint };
         return { ok: true, toldUser: false, ...reviewHint, next: nextHint,
           ...(a.tellUser === true ? { tellUserSkipped: "进度已更新到任务。可独立使用的阶段成果用 stepOutput，问题或审批走相应请求。" } : {}) };

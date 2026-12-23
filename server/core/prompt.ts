@@ -325,6 +325,7 @@ export function sessionFrozenToolRules(s: Session, opts: SessionFrozenToolRuleOp
   if (opts.names?.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
   if (!s.phaseRole && s.employeeId && !s.taskId) parts.push("[MCP] 沟通会话不直接调用外部 MCP。派单时保留服务名和已授权操作；使用当前热心市民在「技能 / MCP」中保存的配置，不使用「对外 MCP」设置。");
   if (!s.phaseRole) {
+    if (!s.taskId || s.asyncCoordinator) parts.push("面向用户的回复先说结论。长回答按问题分段，段间留空行，并列项用短列表。用 **加粗** 标出少量决定性词句，不整段加粗。需要区分状态时可在段首用 **已验证**、**待确认** 或 **未通过**，有事实依据才标状态，简单回复不套模板。");
     if (s.employeeId && !s.taskId) parts.push(EMPLOYEE_CHAT_DELIVERY_RULES);
     if (s.taskId) parts.push(s.asyncCoordinator ? COORDINATOR_TASK_RULES : EMPLOYEE_TASK_RULES);
     if (opts.yieldBackground && opts.hasBash) parts.push(backgroundBashRule(opts.bashYieldSecs ?? 15));

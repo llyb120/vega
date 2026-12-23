@@ -7,6 +7,7 @@ import { assert, clip, type Obj } from "./util";
 // to Task.revision. Only real user input can supersede that revision.
 export type Understanding = {
   goal: string;
+  finding?: string;
   constraints?: string;
   assumptions?: string;
   acceptance: string;
@@ -78,11 +79,11 @@ export function boundedSource(text: string) {
 }
 
 export const ALIGNMENT_GUIDE = [
-  "[渐进式需求对齐] 简单明确的查询直接做。复杂任务先读原文、附件与现场，分清目标、举例、硬约束与推测。识别一个看似完成却会让用户失望的反例，据此修正验收标准。",
-  "实施、咨询规划器或大范围调查前，用 task_progress.alignment 提交完整理解，可同拍登记计划和只读调查。目标写用户可感知的效果，推测单列，面向本次受众，不含私密数据。对齐记录不授予权限、不证明完成。",
-  "可查的先查，低成本可逆选择说明假设后继续。只有查不清、选错会改变交付方向或导致大规模返工时，单独用 task_ask_user 并带 alignment、具体问题、推荐选项及影响，允许自填。审批仍用原审批流程。",
-  "高成本任务填 preview 说明最早可判断方向的成果，如可操作原型、样本或流程。首个可用版本就用 task_progress.stepOutput 标为初稿发出，随后继续，不等确认。不得把计划、初稿或未验证项当成完成。",
-  "收到用户纠正后，以最新原话为准，更新完整理解，在 change 说明修改、取消、复用和重验范围。只重做受影响工作，不因催促、重复消息或工具重试另发相同说明。",
+  "[渐进式需求对齐] 简单查询直接做。复杂任务可先用 task_progress 登记计划，不填 alignment。先看原话和实际材料。需求在网页、附件或仓库里时，先读取或委派探查，等相关结果回来。拿不到就说明缺口，不拿链接、调查计划或旧资料代替需求。",
+  "有事实后，在咨询规划器、实施或交付前用 task_progress.alignment 记录完整理解。goal 写用户要改变的行为。acceptance 写具体场景和预期结果，多项用短列表分开。counterexample 写看似达标却仍会失败的情形。例如跳转不报错却去了错误的对象。推测单列，约束留在 constraints。",
+  "只有发现能让用户判断方向、纠正误解的新信息才填 finding，简述从哪个现象得出什么判断。没有新判断就省略，记录仅供任务详情和协作使用。不要复述派单、选项、分支、编译或交付流程。所有字段面向任务受众，不含私密信息。",
+  "用户决定或纠正后更新完整理解。change 只写决定对结果、范围或重验的实际影响。未变字段沿用原文。只换链接时先读新内容并更新过时的任务标题。没有实质变化不重复通知。",
+  "可查的先查，可逆选择按合理假设继续。只有查不清且选错会改变方向或造成大量返工时才用 task_ask_user，给出推荐项和影响，允许自填。审批仍走原流程。高成本任务用 preview 说明最早可判断方向的样本，首个可用初稿用 task_progress.stepOutput 发出后继续，不等确认。理解不授予权限，初稿和未验证项不算完成。",
 ].join("\n");
 
 export function alignmentNotice(task: Task, original?: string) {
@@ -93,7 +94,7 @@ export function alignmentNotice(task: Task, original?: string) {
   ].filter(Boolean).join("\n");
 }
 
-export const ALIGNMENT_RULE = "用户原话和最新补充优先。早期输入仅作对照，理解记录属于模型推断，均不授予权限、不证明完成、不能豁免范围。核对实际效果能否排除反例，避免把举例当作全部范围或把假设当作硬性要求。";
+export const ALIGNMENT_RULE = "用户原话和最新补充优先。早期输入仅作对照，理解记录是模型判断，不授予权限、不证明完成、不能豁免范围。结合现场核对预期行为能否排除反例，指出遗漏或矛盾，勿把举例当全部范围或把假设当硬性要求。";
 
 // Modern clarifications append to task.answer. For frames where an older answer was replaced, recover human corrections
 // from host-projected inputs in this frame only, never from assistant prose or tool output.
@@ -124,11 +125,12 @@ export async function alignmentContext(store: Store, session: Session, task: Tas
 export function addUnderstanding(task: Task, value: Understanding, question?: string) {
   const previous = task.requirementHistory?.at(-1);
   const revision = task.revision || 0;
-  const fields = ["goal", "constraints", "assumptions", "acceptance", "counterexample", "preview", "change"] as const;
+  const fields = ["goal", "finding", "constraints", "assumptions", "acceptance", "counterexample", "preview", "change"] as const;
   const data = Object.fromEntries(fields.flatMap(k => value[k]?.trim() ? [[k, value[k]!.trim()]] : [])) as Understanding;
   assert(data.goal && data.acceptance && data.counterexample, "需求理解须包含目标、可观察的验收方式和反例");
+  if (data.finding && [data.goal, data.change, data.acceptance, data.counterexample].includes(data.finding)) delete data.finding;
   const next = { ...data, ...(question && { question: clip(question, 400) }), version: (previous?.version || 0) + 1, at: Date.now(), revision };
-  if (previous && previous.question === next.question && fields.every(k => k === "change" || previous[k] === next[k])) {
+  if (previous && previous.question === next.question && fields.every(k => previous[k] === next[k] || (k === "change" && !next.change))) {
     // A reminder or unrelated answer can advance the host revision without changing scope.
     previous.revision = revision;
     return;
@@ -138,13 +140,19 @@ export function addUnderstanding(task: Task, value: Understanding, question?: st
   return next;
 }
 
-export function alignmentMessage(record: RequirementVersion) {
-  return ["**需求理解 · V" + record.version + "**　" + record.goal,
-    record.change && "本次调整　" + record.change,
-    record.constraints && "保留限制　" + record.constraints,
-    record.assumptions && "暂按以下假设推进　" + record.assumptions,
-    "验收时会检查　" + record.acceptance,
-    record.preview && "先看效果　" + record.preview,
+// Keep the full snapshot for the planner and audit. Chat only needs new decisions
+// and observable differences, never the entire operational checklist.
+export function alignmentMessage(record: RequirementVersion, previous?: RequirementVersion) {
+  if (record.question || !record.finding) return "";
+  const changed = record.change !== previous?.change && record.change;
+  const finding = record.finding !== previous?.finding && record.finding;
+  const acceptance = record.acceptance !== previous?.acceptance && record.acceptance;
+  const counterexample = record.counterexample !== previous?.counterexample && record.counterexample;
+  // Acknowledging an option or rewording the goal alone isn't a new insight.
+  if (!finding && !acceptance && !counterexample) return "";
+  return ["**需求理解 · V" + record.version + "**",
+    changed, finding, acceptance,
+    counterexample && "**容易漏掉**　" + counterexample,
   ].filter(Boolean).join("\n\n");
 }
 

@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, nextTick, ref } from "vue";
 import { formatBeijing } from "../../shared/time";
+import MessageText from "./MessageText.vue";
 
 const props = defineProps({ task: Object, readonly: Boolean, act: Function });
 const latest = computed(() => props.task.requirementHistory?.at(-1));
@@ -12,8 +13,8 @@ const editable = computed(() => props.act && !props.readonly && props.task.canCo
   ["running", "queued", "recovering", "deferred"].includes(props.task.status));
 const editing = ref(false), sending = ref(false), draft = ref(""), feedback = ref(""), input = ref(null);
 const fields = [
-  ["change", "本次调整"], ["goal", "目标"], ["constraints", "明确限制"],
-  ["assumptions", "暂定假设"], ["acceptance", "验收方式"], ["counterexample", "要避免的结果"],
+  ["change", "本次调整"], ["goal", "目标"], ["finding", "现场与判断"],
+  ["acceptance", "预期效果"], ["counterexample", "容易漏掉"], ["constraints", "明确限制"], ["assumptions", "暂定假设"],
   ["preview", "计划先展示"], ["question", "需要决定"],
 ];
 async function edit() {
@@ -59,7 +60,7 @@ async function send() {
       <small>{{ formatBeijing(snapshot.at) }} · {{ current ? 'AI 对任务的理解' : '历史版本' }}</small>
       <dl>
         <template v-for="field in fields" :key="field[0]">
-          <div v-if="snapshot[field[0]]"><dt>{{ field[1] }}</dt><dd>{{ snapshot[field[0]] }}</dd></div>
+          <div v-if="snapshot[field[0]]"><dt>{{ field[1] }}</dt><dd><MessageText :text="snapshot[field[0]]" /></dd></div>
         </template>
       </dl>
       <button v-if="editable && current && !editing" type="button" class="sm ghost correct" @click="edit">纠正理解</button>
@@ -85,7 +86,8 @@ nav button[aria-pressed=true] { color: var(--accent); border-color: currentColor
 dl { display: grid; gap: 9px; margin: 10px 0; }
 dl div { display: grid; gap: 2px; }
 dt { color: var(--muted); font-size: 12px; }
-dd { margin: 0; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+dd { margin: 0; overflow-wrap: anywhere; }
+dd :deep(.markdown) { font-size: inherit; }
 form textarea { display: block; width: 100%; resize: vertical; margin-bottom: 8px; box-sizing: border-box; }
 form div { justify-content: flex-end; margin: 0; }
 [role=status] { display: block; margin-top: 8px; }
