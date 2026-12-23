@@ -329,7 +329,8 @@ test("schedule tab routing and incremental per-date UI wiring stay consistent", 
   const apiRoute = readFileSync("server/routes/api/[...path].ts", "utf8");
 
   assert(header.includes('schedule: "calendar"'));
-  assert(app.includes("['schedule', '日程表']") && app.includes("<EmployeeSchedule"));
+  assert.match(app, /\[["']schedule["'],\s*["']日程表["']\]/);
+  assert(app.includes("<EmployeeSchedule"));
   assert(scheduleVue.includes("/summary?from=") && scheduleVue.includes("/day?date="));
   assert(scheduleVue.includes("dayCache") && scheduleVue.includes("DAY_BATCH_SIZE"));
   assert(scheduleVue.includes(':key="selectedDate"'));

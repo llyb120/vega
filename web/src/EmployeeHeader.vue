@@ -1,8 +1,8 @@
 <script setup vapor>
-import { onBeforeUnmount, ref } from "vue";
+import { onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
-defineProps({
+const props = defineProps({
   employee: Object,
   status: String,
   tone: String,
@@ -18,6 +18,15 @@ defineProps({
 });
 const emit = defineEmits(["tab", "copy", "delete", "toggle-work", "menu"]);
 const menu = ref(null);
+const nav = ref(null);
+// Owner tabs can appear after the profile loads, beyond the right edge on phones.
+watch([nav, () => props.tab, () => props.tabs?.length], () => {
+  const bar = nav.value, active = bar?.querySelector('[aria-current="page"]');
+  if (!active || bar.scrollWidth <= bar.clientWidth) return;
+  const tab = active.getBoundingClientRect(), frame = bar.getBoundingClientRect();
+  if (tab.left < frame.left || tab.right > frame.right)
+    bar.scrollLeft += tab.left - frame.left - (frame.width - tab.width) / 2;
+}, { flush: "post" });
 const icons = { chat: "chat", tasks: "tasks", schedule: "calendar", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings", experience: "clock", sharing: "users" };
 function close(target) { if (target?.value) target.value.open = false; }
 function onDocPointerDown(event) {
@@ -56,7 +65,7 @@ onBeforeUnmount(detachMenuListeners);
         <span :class="['identity-status', tone]" :title="employee.instruction || '把目标交给我，任务由我安排。'"><span class="dot" :class="[tone, { pulse: tone === 'info' }]" aria-hidden="true"></span>{{ status }}</span>
       </div>
     </div>
-    <nav class="employee-tabs" aria-label="热心市民工作区">
+    <nav ref="nav" class="employee-tabs" aria-label="热心市民工作区">
       <button v-for="[id, label] in tabs" :key="id" type="button" :class="{ selected: tab === id }" :aria-current="tab === id ? 'page' : undefined" @click="emit('tab', id)">
         <Icon :name="icons[id]" :size="16" /><span>{{ label }}</span><span v-if="counts?.[id]" :class="['count', id === 'tasks' && counts.attention ? 'warn' : '']">{{ counts[id] }}</span>
       </button>
@@ -114,9 +123,9 @@ onBeforeUnmount(detachMenuListeners);
 .work-toggle { gap: 6px; padding: 0 8px; color: var(--text-2); }
 .work-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 @media (max-width: 1099px) {
-  .employee-header { flex-wrap: wrap; padding: 8px 12px 0; }
-  .identity { flex: 1; max-width: none; }
-  .employee-tabs { order: 3; flex: 1 1 100%; height: 40px; margin: 0 -4px; }
+  .employee-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 8px 12px 0; }
+  .identity { max-width: none; }
+  .employee-tabs { grid-column: 1 / -1; grid-row: 2; height: 40px; margin: 0 -4px; }
 }
 @media (max-width: 767px) {
   .employee-header { gap: 0 8px; padding: 6px 8px 0 12px; }

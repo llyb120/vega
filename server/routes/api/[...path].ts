@@ -1020,7 +1020,12 @@ export default defineEventHandler(async (event) => {
           const member = await changeShare(employee, user, a);
           if (member.access !== "use" && member.session) engine.cancel(member.session);
           if (member.access !== "revoked" && !base.chatSession) await employee.chat(user.id);
-          for (const targetUser of [user.id, member.userId]) engine.emit({ type: "bot_share_changed", targetUser, data: { employeeId: base.id } });
+          // Only the recipient's own access changed. Owner tabs can patch one row
+          // without invalidating their workspace. Never send the private session.
+          engine.emit({ type: "bot_share_changed", targetUser: user.id, data: {
+            employeeId: base.id, member: { id: member.userId, access: member.access, settings: !!member.settings },
+          } });
+          engine.emit({ type: "bot_share_changed", targetUser: member.userId, data: { employeeId: base.id } });
           return { ok: true };
         }
         check(method === "GET", 405, "GET required");
