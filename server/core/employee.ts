@@ -4807,6 +4807,8 @@ export class Employee {
   async emitChanged() {
     const runtime = this.runtime, emit = runtime.emit; // the listener at the time of the change
     let counts: { activeTasks: number; runningTasks: number; inProgressTasks: number; attentionTasks: number; waitingTasks: number };
+    let name = "";
+    let avatar = "";
     let sleeping = false;
     let sleepSchedule: EmployeeSleepSchedule | null = null;
     let sleepSource: SleepSource | null = null;
@@ -4814,6 +4816,8 @@ export class Employee {
     try {
       counts = await this.store.employeeTaskCounts(this.employeeId);
       const prof = await this.profile();
+      name = prof.name;
+      avatar = prof.avatar || "";
       sleeping = Boolean(prof.sleeping);
       sleepSchedule = prof.sleepSchedule ? { ...prof.sleepSchedule } : null;
       sleepSource = prof.sleepSource ?? null;
@@ -4821,6 +4825,8 @@ export class Employee {
     } catch { return; }
     emit.call(runtime, "employee_changed", {
       employeeId: this.employeeId,
+      name,
+      avatar,
       sleeping,
       sleepSchedule,
       sleepSource,

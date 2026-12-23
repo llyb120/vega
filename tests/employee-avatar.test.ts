@@ -11,6 +11,7 @@ import {
   PIXEL_AVATAR_GENDERS,
   isAvatarPreset,
   employeeAvatarURL,
+  userAvatarURL,
   parseBotAvatar,
   parsePixelAvatar,
   defaultBotAvatar,
@@ -47,7 +48,7 @@ import {
   shade,
   shadePaletteForAngle,
 } from "../web/src/pixel-avatar.js";
-import { updateEmployeeAvatar } from "../server/core/employee-avatar";
+import { updateEmployeeAvatar, updateUserAvatar } from "../server/core/employee-avatar";
 import { Employee, type EmployeeRuntime } from "../server/core/employee";
 import { saveBotPolicy } from "../server/core/bot-policy";
 import { Store } from "../server/core/store";
@@ -502,4 +503,99 @@ test("my own message bubbles take the color of the employee I am talking to, one
   for (const seed of ["e1", "e2", "e3"]) assert.deepEqual(avatarBubble("", seed), bubbleTint(defaultPixelAvatar(seed).hex));
   assert.notDeepEqual(avatarBubble("pixel:doctor:teal", "e1"), avatarBubble("pixel:coder:red", "e1"));
   assert(new Set(Array.from({ length: 8 }, (_, n) => avatarBubble("", "employee-" + n).fill)).size > 1, "two employees do not share one color");
+});
+
+test("updating employee or user avatars emits live sidebar metadata, generates fresh cache-busting versioned URLs on repeat uploads, and syncs App.vue sidebar lists immediately", async () => {
+  const events: Array<{ type: string; data: any }> = [];
+  const store = await Store.open(":memory:");
+  const runtime: EmployeeRuntime = {
+    run: async () => {},
+    cancel() {},
+    isRunning: () => false,
+    emit(type, data) {
+      events.push({ type, data });
+    },
+    config: () => ({
+      scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
+      model: "fixture/model",
+    }),
+  };
+  const root = new Employee(store, new Vault(store), runtime);
+  root.closed = true;
+  try {
+    const created = await root.create({ name: "SidebarBot", avatar: "pixel:coder:blue" }, "owner");
+    const employee = await root.for(created.id);
+    events.length = 0;
+
+    const waitForAvatarEvent = async (expectedAvatar: string) => {
+      for (let i = 0; i < 40; i++) {
+        const hit = events.findLast((e) => e.type === "employee_changed" && e.data?.employeeId === created.id && e.data?.avatar === expectedAvatar);
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      return undefined;
+    };
+
+    // 1. Preset change emits employee_changed carrying both activeTasks counts AND the new avatar/name
+    const presetRes = await updateEmployeeAvatar(employee, { preset: "pixel:doctor:teal" });
+    assert.deepEqual(presetRes, { employeeId: created.id, avatar: "pixel:doctor:teal" });
+    const presetEvt = await waitForAvatarEvent("pixel:doctor:teal");
+    assert.ok(presetEvt, "preset avatar update emits employee_changed");
+    assert.equal(presetEvt.data.avatar, "pixel:doctor:teal");
+    assert.equal(presetEvt.data.name, "SidebarBot");
+    assert.equal(typeof presetEvt.data.activeTasks, "number");
+
+    // 2. Uploading the exact same image bytes twice produces distinct versioned URLs (?v=avatar-...) so browser image cache never serves stale pixels
+    const pngBytes = await sharp({ create: { width: 64, height: 64, channels: 4, background: "#3388ee" } }).png().toBuffer();
+    const b64 = pngBytes.toString("base64");
+    events.length = 0;
+    const upload1 = await updateEmployeeAvatar(employee, { mime: "image/png", data: b64 });
+    const upload2 = await updateEmployeeAvatar(employee, { mime: "image/png", data: b64 });
+    assert.notEqual(upload1.avatar, upload2.avatar, "re-uploading same image generates a fresh avatar ID");
+    assert.notEqual(
+      employeeAvatarURL(created.id, upload1.avatar),
+      employeeAvatarURL(created.id, upload2.avatar),
+      "employeeAvatarURL changes query ?v= on every upload",
+    );
+    const uploadEvt = await waitForAvatarEvent(upload2.avatar);
+    assert.ok(uploadEvt, "custom avatar upload emits employee_changed");
+    assert.equal(uploadEvt.data.avatar, upload2.avatar);
+
+    // 3. User avatar repeat uploads also generate fresh versioned URLs and clear cleanly
+    const userUp1 = await updateUserAvatar(store, "user-1", { mime: "image/png", data: b64 });
+    const userUp2 = await updateUserAvatar(store, "user-1", { mime: "image/png", data: b64 });
+    assert.match(userUp1.avatar, /^avatar-[a-f\d]{32}$/);
+    assert.match(userUp2.avatar, /^avatar-[a-f\d]{32}$/);
+    assert.notEqual(userUp1.avatar, userUp2.avatar);
+    assert.notEqual(userAvatarURL("user-1", userUp1.avatar), userAvatarURL("user-1", userUp2.avatar));
+    const userCleared = await updateUserAvatar(store, "user-1", { clear: true });
+    assert.equal(userCleared.avatar, "");
+    assert.equal(userAvatarURL("user-1", userCleared.avatar), "");
+
+    // 4. Verify App.vue & Accounts.vue wire immediate sidebar avatar synchronization and compile cleanly under Vue 3.6 Vapor
+    const { parse, compileScript, compileTemplate } = await import("vue/compiler-sfc");
+    const appSrc = readFileSync("web/src/App.vue", "utf8");
+    const accountsSrc = readFileSync("web/src/Accounts.vue", "utf8");
+    for (const [filename, src] of [["App.vue", appSrc], ["Accounts.vue", accountsSrc]] as const) {
+      const { descriptor, errors } = parse(src, { filename });
+      assert.deepEqual(errors, [], `${filename} parses without errors`);
+      const script = compileScript(descriptor, { id: `avatar-sync-${filename}` });
+      const tpl = compileTemplate({
+        source: descriptor.template!.content,
+        filename,
+        id: `avatar-sync-${filename}`,
+        vapor: true,
+        compilerOptions: { bindingMetadata: script.bindings },
+      });
+      assert.deepEqual(tpl.errors, [], `${filename} compiles cleanly in Vapor mode`);
+    }
+    assert.match(appSrc, /@avatar="onEmployeeAvatarChanged"/, "EmployeeSettings @avatar updates both detail and sidebar list");
+    assert.match(appSrc, /@avatar="onUserAvatarChanged"/, "Accounts @avatar updates sidebar user avatar immediately");
+    assert.match(appSrc, /patchEmployeeMetaInLists\(id,\s*\{\s*avatar:\s*payload\.avatar\s*\}\)/);
+    assert.match(appSrc, /patchEmployeeMetaInLists\(id,\s*\{\s*name:\s*data\.name,\s*avatar:\s*data\.avatar\s*\|\|\s*""\s*\}\)/);
+    assert.match(accountsSrc, /emit\("avatar",\s*res\.avatar\)/);
+  } finally {
+    root.close();
+    await store.close();
+  }
 });

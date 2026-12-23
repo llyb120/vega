@@ -2000,8 +2000,15 @@ function handleEvent(event) {
     if (event.data && "sleepSource" in event.data) sleepPatch.sleepSource = event.data.sleepSource;
     if (event.data && "sleepWakeUntil" in event.data) sleepPatch.sleepWakeUntil = event.data.sleepWakeUntil;
     const hasSleepPatch = Object.keys(sleepPatch).length > 0;
-    if (forCurrent && hasSleepPatch && employee.value?.id && (!event.data?.employeeId || employee.value.id === event.data.employeeId)) {
-      Object.assign(employee.value, sleepPatch);
+    const metaPatch = {};
+    if (typeof event.data?.name === "string" && event.data.name) metaPatch.name = event.data.name;
+    if (typeof event.data?.avatar === "string") metaPatch.avatar = event.data.avatar;
+    const hasMetaPatch = Object.keys(metaPatch).length > 0;
+    if (forCurrent && (hasSleepPatch || hasMetaPatch) && employee.value?.id && (!event.data?.employeeId || employee.value.id === event.data.employeeId)) {
+      const currentPatch = { ...sleepPatch };
+      if ("avatar" in metaPatch) currentPatch.avatar = metaPatch.avatar;
+      if ("name" in metaPatch && employeeTab.value !== "settings") currentPatch.name = metaPatch.name;
+      if (Object.keys(currentPatch).length > 0) Object.assign(employee.value, currentPatch);
     }
     let patchedSidebar = false;
     if (typeof event.data?.activeTasks === "number" && event.data?.employeeId) {
@@ -2011,6 +2018,7 @@ function handleEvent(event) {
         const entry = employees.value[idx];
         const updated = {
           ...entry,
+          ...metaPatch,
           activeTasks: event.data.activeTasks,
           runningTasks: event.data.runningTasks ?? entry.runningTasks,
           inProgressTasks: event.data.inProgressTasks ?? entry.inProgressTasks,
@@ -2024,16 +2032,18 @@ function handleEvent(event) {
         employees.value = nextList;
         patchedSidebar = true;
       }
+      if (hasMetaPatch) patchEmployeeGroupsMeta(event.data.employeeId, metaPatch);
       activeTaskCount.value = employees.value.reduce((count, e) => count + (e.activeTasks || 0), 0);
-    } else if (hasSleepPatch && event.data?.employeeId) {
+    } else if ((hasSleepPatch || hasMetaPatch) && event.data?.employeeId && !event.data?.created && !event.data?.copied && !event.data?.deleted) {
       const idx = employees.value.findIndex((e) => e.id === event.data.employeeId);
       if (idx >= 0) {
         const wrap = typeof shallowReactive === "function" ? shallowReactive : (row) => row;
         const nextList = employees.value.slice();
-        nextList[idx] = wrap({ ...employees.value[idx], ...sleepPatch });
+        nextList[idx] = wrap({ ...employees.value[idx], ...metaPatch, ...sleepPatch });
         employees.value = nextList;
         patchedSidebar = true;
       }
+      if (hasMetaPatch) patchEmployeeGroupsMeta(event.data.employeeId, metaPatch);
     }
     if (forCurrent) {
       queueEmployeeRefresh({ skipList: patchedSidebar });
@@ -2241,6 +2251,7 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
         employee.value.experimentalAlignment = data.experimentalAlignment === true;
       }
     }
+    patchEmployeeMetaInLists(id, { name: data.name, avatar: data.avatar || "" });
     if (typeof employeeFocusedTask !== "undefined" && typeof employeeTaskFocus !== "undefined") {
       const focusedId = employeeTaskFocus.value || employeeFocusedTask.value?.id || "";
       if (focusedId && Array.isArray(data?.tasks)) {
@@ -2806,11 +2817,98 @@ async function saveEmployeeSettings(payload) {
     if (ok !== false) toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
 }
+function patchEmployeeGroupsMeta(id, patch) {
+  if (!id || !patch || !groups.value.length) return;
+  const hasName = typeof patch.name === "string" && patch.name.length > 0;
+  const hasAvatar = typeof patch.avatar === "string";
+  if (!hasName && !hasAvatar) return;
+  const wrap = typeof shallowReactive === "function" ? shallowReactive : (row) => row;
+  let groupsTouched = false;
+  const nextGroups = groups.value.map((g) => {
+    if (!Array.isArray(g.employees) || !g.employees.some((e) => e.id === id)) return g;
+    let empTouched = false;
+    const nextEmps = g.employees.map((e) => {
+      if (e.id !== id) return e;
+      const nextName = hasName ? patch.name : e.name;
+      const nextAvatar = hasAvatar ? patch.avatar : (e.avatar || "");
+      if (nextName === e.name && nextAvatar === (e.avatar || "")) return e;
+      empTouched = true;
+      return { ...e, ...(hasName ? { name: nextName } : {}), ...(hasAvatar ? { avatar: nextAvatar } : {}) };
+    });
+    if (!empTouched) return g;
+    groupsTouched = true;
+    return wrap({ ...g, employees: nextEmps });
+  });
+  if (groupsTouched) {
+    groups.value = nextGroups;
+    if (selectedGroup.value) groupRevision.value++;
+  }
+}
+function patchEmployeeMetaInLists(id, patch) {
+  if (!id || !patch) return;
+  const hasName = typeof patch.name === "string" && patch.name.length > 0;
+  const hasAvatar = typeof patch.avatar === "string";
+  if (!hasName && !hasAvatar) return;
+  const wrap = typeof shallowReactive === "function" ? shallowReactive : (row) => row;
+  const idx = employees.value.findIndex((e) => e.id === id);
+  if (idx >= 0) {
+    const entry = employees.value[idx];
+    const nextName = hasName ? patch.name : entry.name;
+    const nextAvatar = hasAvatar ? patch.avatar : (entry.avatar || "");
+    if (nextName !== entry.name || nextAvatar !== (entry.avatar || "")) {
+      const nextList = employees.value.slice();
+      nextList[idx] = wrap({
+        ...entry,
+        ...(hasName ? { name: nextName } : {}),
+        ...(hasAvatar ? { avatar: nextAvatar } : {}),
+      });
+      employees.value = nextList;
+    }
+  }
+  patchEmployeeGroupsMeta(id, patch);
+}
+function onEmployeeAvatarChanged(payload) {
+  const id = payload?.employeeId;
+  if (!id || typeof payload?.avatar !== "string") return;
+  if (employee.value?.id === id) {
+    employee.value.avatar = payload.avatar;
+  }
+  patchEmployeeMetaInLists(id, { avatar: payload.avatar });
+}
+function onUserAvatarChanged(nextAvatar) {
+  if (!user.value) return;
+  const avatar = typeof nextAvatar === "string" ? nextAvatar : "";
+  const uid = user.value.id;
+  if ((user.value.avatar || "") !== avatar) {
+    user.value = { ...user.value, avatar };
+  }
+  if (uid && groups.value.length) {
+    const wrap = typeof shallowReactive === "function" ? shallowReactive : (row) => row;
+    let touched = false;
+    const nextGroups = groups.value.map((g) => {
+      if (!Array.isArray(g.users) || !g.users.some((u) => u.id === uid)) return g;
+      let userTouched = false;
+      const nextUsers = g.users.map((u) => {
+        if (u.id !== uid || (u.avatar || "") === avatar) return u;
+        userTouched = true;
+        return { ...u, avatar };
+      });
+      if (!userTouched) return g;
+      touched = true;
+      return wrap({ ...g, users: nextUsers });
+    });
+    if (touched) {
+      groups.value = nextGroups;
+      if (selectedGroup.value) groupRevision.value++;
+    }
+  }
+}
 function applySharedSettings(id, changes) {
   if (id !== employee.value.id || !employee.value.canEditSettings) return;
   Object.assign(employee.value, changes);
-  const entry = employees.value.find(e => e.id === id);
-  if (entry && changes.name) entry.name = changes.name;
+  if (changes.name || typeof changes.avatar === "string") {
+    patchEmployeeMetaInLists(id, { name: changes.name, avatar: changes.avatar });
+  }
   if ("sleeping" in changes) syncEmployeeSleepToList(id);
 }
 function syncEmployeeSleepToList(id) {
@@ -3443,13 +3541,13 @@ const unread = useUnread(
               @copy="copyModalOpen = true"
               @delete="deleteEmployee"
               @reset="resetEmployee"
-              @avatar="selectedEmployee === $event.employeeId && (employee.avatar = $event.avatar)"
+              @avatar="onEmployeeAvatarChanged"
               @cancel="employeeTab = 'chat'"
             />
           </div>
         </template>
       </section>
-      <Accounts v-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
+      <Accounts v-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @avatar="onUserAvatarChanged" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
       <EmployeeSessionView v-else-if="(view === 'employee' || view === 'group') && inspectedSession" :api="api" :session-id="inspectedSession" :back-label="view === 'group' ? '返回群任务' : ''" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="navigateRecord()" @open="navigateRecord($event)" />
       <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :container-admin="isAdmin && user.cloudIsolated" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
