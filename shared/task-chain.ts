@@ -2,6 +2,8 @@ export type TaskEdgeKind = "follow_up" | "retry" | "fork" | "subtask";
 
 export type TaskChainFields = {
   chainId?: string;
+  /** Display-only link. An execution parent is immutable. */
+  businessParentId?: string;
   parentId?: string;
   edgeKind?: TaskEdgeKind;
   retryOf?: string;
@@ -75,7 +77,7 @@ export function resolveChainTitle<T extends ChainTaskLike>(
     const explicit = typeof ordered[i].chainTitle === "string" ? ordered[i].chainTitle!.replace(/\s+/g, " ").trim() : "";
     if (explicit) return explicit;
   }
-  const root = ordered.find((t) => !t.parentId) || ordered[0];
+  const root = ordered.find((t) => !t.parentId && !t.businessParentId) || ordered[0];
   if (fallbackTitle) {
     const computed = fallbackTitle(root).replace(/\s+/g, " ").trim();
     if (computed) return computed;
@@ -139,7 +141,7 @@ export function flattenChainTree<T extends ChainTaskLike>(tasksInChain: readonly
   // Collect missing intermediate parents as placeholder entries so sibling branches remain grouped.
   const placeholders = new Map<string, { id: string; order: number }>();
   for (let i = 0; i < ordered.length; i++) {
-    const pid = ordered[i].parentId;
+    const pid = ordered[i].businessParentId || ordered[i].parentId;
     if (pid && !byId.has(pid) && !placeholders.has(pid)) {
       placeholders.set(pid, { id: pid, order: i });
     }
@@ -155,8 +157,9 @@ export function flattenChainTree<T extends ChainTaskLike>(tasksInChain: readonly
 
   for (const pid of placeholders.keys()) roots.push(pid);
   for (const task of ordered) {
-    if (task.parentId && task.parentId !== task.id && (byId.has(task.parentId) || placeholders.has(task.parentId))) {
-      addChild(task.parentId, task.id);
+    const parent = task.businessParentId || task.parentId;
+    if (parent && parent !== task.id && (byId.has(parent) || placeholders.has(parent))) {
+      addChild(parent, task.id);
     } else {
       roots.push(task.id);
     }

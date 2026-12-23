@@ -388,7 +388,7 @@ export async function retireTaskHistory(store: Store, employee: string, tasks: r
   }
   const retiredChains = new Set(tasks.filter(t => retired.has(t.id) && t.chainId).map(t => t.chainId));
   for (const task of surviving) {
-    const related = [task.parentId, task.retryOf, task.origin, ...(task.artifactSourceIds || [])].some(tid => tid && retired.has(tid)) ||
+    const related = [task.parentId, task.retryOf, task.origin, task.businessParentId, ...(task.routing?.candidates || []), ...(task.artifactSourceIds || [])].some(tid => tid && retired.has(tid)) ||
       (task.chainId && retiredChains.has(task.chainId));
     const quoteSource = task.chatSource?.session ? changedSources.get(task.chatSource.session) : undefined;
     if (!related && !quoteSource?.size) continue;

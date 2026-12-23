@@ -246,6 +246,8 @@ export type Message = {
   newSession?: boolean;
   /** /new: user explicitly requested a new independent task while keeping the conversation context. */
   newTask?: boolean;
+  /** Host-resolved prior human input for an explicit correction in this DM. */
+  independentRequestSeq?: number;
   /** A task milestone the executing session chose to tell the user (task_progress tellUser). */
   progress?: boolean;
   /** Step output is a separate card, not a group instruction to dispatch mentions. */

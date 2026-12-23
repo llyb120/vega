@@ -80,6 +80,7 @@ import { attachmentMime, isVideoExtension, isVideoMime, sniffVideoBytes, videoMi
 import { inspectContainer } from "../../core/container-directory";
 import { cloudFor, cloudEnabled, cloudHealthy, type CloudRuntime } from "../../core/cloud";
 import { newCommand } from "../../core/new-session";
+import { independentIntent } from "../../core/task-routing";
 import { clientBaseName, clientPackage } from "../../core/client-package";
 import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
@@ -1346,8 +1347,9 @@ export default defineEventHandler(async (event) => {
           check(typeof a.topicTaskId === "string" && a.topicTaskId.trim().length >= 1 && a.topicTaskId.trim().length <= 128, 400, "Invalid topicTaskId");
           const trimmedTopic = a.topicTaskId.trim();
           const topicTask = await employee.findTask(trimmedTopic);
-          check(!!topicTask, 404, "任务话题不存在");
-          topicTaskId = topicTask!.id;
+          // A client may still be showing the topic just removed in another tab.
+          if (!topicTask) check(!!newCommand(a.text) || !!independentIntent(typeof a.text === "string" ? a.text : ""), 404, "任务话题不存在");
+          topicTaskId = topicTask?.id;
         }
         const session = await botDialog(employee, user);
         const tag = await tagCommand(store, session, user.id, a);
