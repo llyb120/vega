@@ -551,7 +551,8 @@ test("long evidence can point a recheck at an unsampled expert receipt without r
     assert.deepEqual(inputs[1].receipts[0].probes, ["includes('4,300')"]);
     assert.match(inputs[1].receipts[0].result, /hasTotal:false/);
     const bundle = browserObservations(await store.messages(stage.id), stage.id, "核对金额", "原始记录");
-    assert(bundle.length <= 12 && bundle.length > 0);
+    assert.equal(bundle.length, 33);
+    assert(bundle.some(p => p.ref === stage.id + "#2"));
     assert(!bundle.some(p => [stage.id + "#3", stage.id + "#4"].includes(p.ref)));
   } finally { await store.close(); }
 });
@@ -596,12 +597,8 @@ test("a revised report gets a full review with the original observations and pre
     const review = reviewer(input => {
       count++;
       if (count === 1) return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["无依据的库存结论"] });
-      if (input.type === "prior-gap-disposition") {
-        assert.equal(input.user, longGoal);
-        assert.equal(input.supplement, longSupplement);
-        assert.equal(input.before.split("\n")[0], original.body);
-        return JSON.stringify({ materialClaimCorrection: true });
-      }
+      assert.equal(input.user, longGoal);
+      assert.equal(input.supplement, longSupplement);
       assert.deepEqual(input.priorGaps, ["无依据的库存结论"]);
       assert.equal(input.proposal.body, "仅核实订单页");
       assert.equal(input.receipts[0].ref, "main#1");
@@ -616,7 +613,7 @@ test("a revised report gets a full review with the original observations and pre
     const revised = { ...delivery, body: "仅核实订单页" };
     assert((await review.check(task, rows, revised)).passed);
     assert((await review.check(task, rows, revised)).passed);
-    assert.equal(count, 3);
+    assert.equal(count, 2);
   } finally { await store.close(); }
 });
 
@@ -676,6 +673,27 @@ test("expert evidence keeps visible alternatives, their exact page and a separat
   assert(bundle.every(x => x.lastSeenUrl === url));
   assert.match(bundle[0].excerpt, /Alpha \(latest\)\nAlpha 1214/);
   assert.match(bundle[1].excerpt, /Alpha 1101/);
+});
+
+test("browser handoff preserves late pages and every extract without copying full documents", () => {
+  const rows: Message[] = Array.from({ length: 40 }, (_, i) => ({
+    role: "tool", seq: i + 1, name: "browser_tabs",
+    text: JSON.stringify({ tab: "t", url: "https://example.test/" + i,
+      text: (i === 39 ? "会员服务协议的适用范围" : "搜索结果") + "内容".repeat(1000) }),
+  }));
+  rows.push({ role: "tool", seq: 41, name: "browser_eval", text: '{"tab":"t","value":"协议补充条款"}' },
+    { role: "tool", seq: 42, name: "browser_eval", text: "secret", privateResultRef: "private" },
+    { role: "tool", seq: 43, name: "browser_eval", text: "failed", error: true });
+  const items = browserObservations(rows, "stage", "会员服务协议", "适用范围");
+  assert.deepEqual(items.map(p => p.ref), rows.slice(0, 41).map(m => "stage#" + m.seq));
+  assert.match(items[39].excerpt, /会员服务协议/);
+  assert.equal(items[40].lastSeenUrl, "https://example.test/39");
+  assert(items.reduce((n, p) => n + [...p.excerpt].length, 0) <= 16000);
+  rows.push({ ...rows[0], seq: 44, text: JSON.stringify({ url: "https://example.test/0", text: "正文".repeat(900) + "唯一命中" }) });
+  assert.equal(browserObservations(rows, "stage", "", "").length, 42);
+  const hits = browserObservations(rows, "stage", "", "", [], "唯一命中");
+  assert.deepEqual(hits.map(h => h.ref), ["stage#44"]);
+  assert.match(hits[0].excerpt, /唯一命中/);
 });
 
 test("main message citations expand the exact comparison and complete rows on an evidence-only retry", async () => {
@@ -880,14 +898,13 @@ test("shortened expert refs must be unique before resolving the sequence", async
 });
 
 
-test("same-evidence paraphrases reuse a refusal, charge at most one narrow classification, then anchored withdrawal gets a fresh final audit", async () => {
+test("same-evidence paraphrases reuse a refusal, skip model classification, then anchored withdrawal gets a fresh final audit", async () => {
   const { store, root, task, signal, redact } = await fixture();
   try {
     const requests: any[] = [];
-    const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, _retry, _progress, precheck, _preview, disposition) => {
+    const review = new DeliveryReview(store, root, signal.signal, async (raw, _signal, _retry, _progress, precheck) => {
       const input = JSON.parse(raw);
-      requests.push({ input, bytes: Buffer.byteLength(raw), precheck, disposition });
-      if (disposition) return JSON.stringify({ materialClaimCorrection: false });
+      requests.push({ input, precheck });
       return input.proposal.summary.includes("库存数已确认")
         ? JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["库存数没有原始依据"],
           repairs: [{ index:1, quote:"库存数已确认 100 件" }] })
@@ -904,11 +921,44 @@ test("same-evidence paraphrases reuse a refusal, charge at most one narrow class
       assert(!repeated.passed && "cached" in repeated && repeated.cached);
     }
     assert.equal(requests.filter(r => !r.precheck).length, 1);
-    assert(requests.filter(r => r.disposition).length <= 1);
-    assert(requests.filter(r => r.disposition).every(r => !("receipts" in r.input)));
+    assert.equal(requests.length, 1);
     assert((await review.check(task, rows, { ...first, summary: "订单页已核对" })).passed);
     assert.equal(requests.filter(r => !r.precheck).length, 2);
   } finally { await store.close(); }
+});
+
+test("withdrawing an inline claim reopens the full audit even when the sentence punctuation changes", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "订单页筛选条件" }];
+  const requests: any[] = [];
+  const review = reviewer(input => {
+    requests.push(input);
+    return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"],
+      missing: ["仍须检查库存"], repairs: [{ index: 1, quote: "库存为 10 件" }] });
+  });
+  assert(!(await review.check(task, rows, { ...delivery, body: "订单页已核实，库存为 10 件。" })).passed);
+  const result = await review.check(task, rows, { ...delivery, body: "订单页已核实。" });
+  assert(!result.passed);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].priorGaps, ["仍须检查库存"]);
+  assert.equal(requests[1].receipts[0].ref, "main#1");
+});
+
+test("unanchored narrowing gets at most one fresh audit and cannot turn a refusal into approval", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  let calls = 0;
+  const review = reviewer(() => {
+    calls++;
+    return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#1"], missing: ["缺少覆盖证明"] });
+  });
+  const rows: Message[] = [{ role: "tool", seq: 1, name: "read", text: "订单页筛选条件" }];
+  for (const body of ["已核实订单、库存、采购和财务全部四个页面", "已核实订单和库存两个页面", "仅核实订单页"]) {
+    const verdict = await review.check(task, rows, { ...delivery, body });
+    assert(!verdict.passed);
+  }
+  assert.equal(calls, 2);
 });
 
 test("the same command bytes on a different target remain fresh proof, while repeated identical receipts do not reopen a gap", async () => {
@@ -1353,4 +1403,113 @@ test("browser acceptance uses current observed results on a resumed stage, not s
   }
   await plan("verification","Run npm test and collect screenshots");
   assert.match((await reviewer(never).check(task,rows,delivery)).missing.join(" "),/当前工作区/);
+});
+
+test("coordinator can cite a current expert receipt without a second fetch, and review rechecks the source", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    const child = await store.newSession({
+      phaseParent: root.id, phaseSeq: 1, phaseRole: "browser_agent", taskId: task.id,
+      ownerId: root.ownerId, employeeId: root.employeeId, asyncCoordinator: true,
+    });
+    const entry = { phaseSession: child.id, role: "browser_agent" as const, seq: 1,
+      status: "completed", verificationStatus: "verified" as const, task: "查看协议", result: "已核实协议",
+      evidence: { visitedUrls: [{ url: "https://example.com/rules" }], screenshots: [], tabs: [], errors: [], documentPaths: [] } };
+    await recordPhaseInBrief(store, root.id, { ...entry, verificationStatus: "unverified" });
+    const quote = "协议第七条规定每月结算";
+    const row: Message = { role: "tool", name: "browser_eval", text: quote };
+    for (const extra of [{}, { error: true }, { privateResultRef: "private" }, { role: "assistant" as const },
+      { name: "read", text: "无关材料" }, { retiredContextReceipt: true as const }]) await store.append(child.id, { ...row, ...extra });
+    const coverage = (await openPhaseCoverage(store, child, task, true, 0))!;
+    const item = { id: "结算", status: "verified", evidence: quote };
+    await coverage.update({ items: [item], review: "核对条款" });
+    const ref = child.id + "#1";
+    const index = browserObservations(await store.messages(child.id), child.id, "", "", coverage.state.items);
+    assert.deepEqual(index.find(o => o.ref === ref)?.checks, [{ id: item.id, quote }]);
+    const cite = (source = ref, evidence = quote) =>
+      mainCoverage(store, root, task, { items: [{ ...item, evidence, ref: source }], review: "对照协议" });
+    await assert.rejects(cite());
+    await recordPhaseInBrief(store, root.id, entry);
+    for (const n of [2, 3, 4, 5, 6, 7]) await assert.rejects(cite(child.id + "#" + n));
+    await assert.rejects(cite(ref, "协议明确要求每周结算"));
+    await assert.rejects(cite("missing#1"));
+    await assert.rejects(mainCoverage(store, { ...root, ownerId: "eve" }, task, { items: [{ ...item, ref }] }));
+    assert.equal((await cite()).items[0].ref, ref);
+    let sent: any;
+    const check = () => reviewer(input => { sent = input; return verdict([ref]); }).check(task, [], delivery);
+    assert((await check()).passed);
+    assert(sent.receipts.some((p: any) => p.ref === ref && p.covers.some((c: any) => c.quote === quote)));
+    await recordPhaseInBrief(store, root.id, { ...entry, checkpointed: true });
+    await assert.rejects(cite());
+    assert.equal((await check()).passed, false);
+    await recordPhaseInBrief(store, root.id, entry);
+    task.cycleBoundarySeq = 1;
+    await assert.rejects(cite());
+  } finally { await store.close(); }
+});
+
+test("inconclusive extras need current receipts and independent acceptance of disclosed limitations", async () => {
+  const { store, root, task, reviewer } = await fixture();
+  try {
+    task.text = "月费是多少？";
+    const quote = "月费 30 元";
+    const row = await store.append(root.id, { role: "tool", name: "read", text: quote });
+    const delta = { items: [
+      { id: "月费", status: "verified", evidence: quote },
+      { id: "旧客户折扣", optional: true, status: "unconfirmed", evidence: quote, reason: "公开价目表只显示月费" },
+    ], review: "已核对当前价目表" };
+    await assert.rejects(mainCoverage(store, root, { ...task, workKind: "coding" }, delta));
+    await mainCoverage(store, root, task, delta);
+    const result = { ...delivery, body: "月费 30 元。公开价目表未能确认是否有旧客户折扣。" };
+    const judge = (acceptedLimits?: string[]) => reviewer(input => {
+      assert.equal(input.mainCoverage.verified, 1);
+      assert.equal(input.unresolved[0].ref, "main#1");
+      assert.equal(input.unresolved[0].id, "旧客户折扣");
+      return JSON.stringify({ ...JSON.parse(verdict(["main#1"])), acceptedLimits });
+    });
+    for (const keys of [undefined, ["U2"], ["U1"]])
+      assert.equal((await judge(keys).check(task, [row], result)).passed, keys?.[0] === "U1");
+    assert(!(await judge(["U1"]).check(task, [], result)).passed);
+    assert(!(await judge(["U1"]).check({ ...task, workKind: "coding" }, [row], result)).passed);
+  } finally { await store.close(); }
+});
+
+test("a corrected draft reuses only confirmed whole claims, trims their source and still needs a fresh global verdict", async t => {
+  const { store, task, reviewer } = await fixture();
+  t.after(() => store.close());
+  const fact = "当前月费为 30 元。";
+  const long = "背景".repeat(800) + fact + "附表".repeat(900);
+  const rows: Message[] = [
+    { role: "tool", seq: 1, name: "read", text: long },
+    { role: "tool", seq: 2, name: "read", text: "价目表中仅有月费" },
+  ];
+  for (const change of ["none", "source", "revision", "extra"]) {
+    const inputs: any[] = [];
+    const review = reviewer(input => {
+      inputs.push(input);
+      const cite = input.receipts.find((p: any) => p.ref === "main#1").cite;
+      return JSON.stringify({ passed: false, basis: "receipts", refs: ["main#2"], missing: ["缺少年费依据"],
+        repairs: [{ index: 1, quote: "年费为 300 元。" }],
+        verifiedClaims: [{ text: "当前月费", refs: [cite] }, { text: fact, refs: ["main#2"] },
+          { text: fact, refs: ["R99"] }, { text: fact, refs: [cite] }] });
+    });
+    const first = { ...delivery, body: fact + "\n年费为 300 元。", evidence: "main#1 main#2" };
+    const refused = await review.check(task, rows, first);
+    assert(!refused.passed && !("verifiedClaims" in refused));
+    const nextRows: Message[] = change === "source" ? [{ ...rows[0], text: long + "已变更" }, rows[1]] :
+      change === "extra" ? [...rows, { role: "tool", seq: 3, name: "read", text: "新月费为 35 元" }] : rows;
+    const nextTask = change === "revision" ? { ...task, revision: 12 } : task;
+    const final = await review.check(nextTask, nextRows, { ...first, body: fact });
+    assert(!final.passed);
+    assert.equal(inputs.length, 2);
+    if (change !== "none") {
+      assert.equal(inputs[1].unchangedClaims, undefined);
+      continue;
+    }
+    assert.deepEqual(inputs[1].unchangedClaims, [{ text: fact, refs: ["main#1"] }]);
+    assert.deepEqual(inputs[1].priorGaps, ["缺少年费依据"]);
+    assert.equal(inputs[1].proposal.body, fact);
+    const proof = inputs[1].receipts.find((p: any) => p.ref === "main#1");
+    assert(proof.truncated && proof.result.includes(fact) && proof.result.length < long.length / 2);
+  }
 });

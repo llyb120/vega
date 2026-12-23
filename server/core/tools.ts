@@ -134,7 +134,7 @@ import {
   recallAcrossScope,
   searchAcrossScope,
   templateBriefKey,
-  mainCoverage, upsertTaskBriefNote,
+  browserEvidenceSources, mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
 import { EVIDENCE_LIMIT, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
@@ -402,7 +402,7 @@ export function markdownHasInternalImages(name: string, data: Buffer): boolean {
 }
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
-import type { DeliveryReview } from "./delivery-review";
+import { browserObservations, type DeliveryReview } from "./delivery-review";
 import { ROLES } from "./task-advisors";
 import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
@@ -1025,6 +1025,7 @@ export class Tools {
     const offersPhase = this.offersPhaseTools;
     const foregroundSecs = bashYieldSecs(this.session);
     const hasCoverage = !!this.coverage || (this.session.asyncCoordinator && offersPhase);
+    const research = this.session.asyncCoordinator && (!this.activePhaseRole || this.activePhaseRole === "browser_agent");
     const cacheKey = JSON.stringify([
       this.activePhaseRole || "",
       foregroundSecs,
@@ -1318,6 +1319,7 @@ export class Tools {
             scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
             cwd: { type: "string", description: "目标工作目录绝对路径" },
             coverage: { type: "boolean", description: "多项需求、代码模块、测试矩阵、页面、视觉或数据核查时启用。专家增量维护带证据的清单并反向查漏。" },
+            sharedChecks: { type: "boolean", description: "仅 computer 只读调查。自动从主清单领取带 lookup 的待查项，每查完一项接下一项，自动开启 coverage。不同 scope 并发最多两位。" },
             contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
           }, ["scene", "task"]),
           schema("send_message", "补充事实或续做。答疑须提供原 questionId。", {
@@ -1394,15 +1396,28 @@ export class Tools {
             op: { type: "string", enum: [
               ...(this.session.readOnly ? ["read"] : ["read", "set", "delete"]),
               ...(hasCoverage ? ["coverage"] : []),
+              ...(this.session.asyncCoordinator ? ["evidence"] : []),
             ] },
+            ...(this.session.asyncCoordinator && {
+              query: { type: "string", description: "op=evidence 按专家回执 ref、检查项、网址或原文筛选本轮浏览器证据。省略则分页查看全部索引。" },
+              offset: { type: "integer", minimum: 0 },
+            }),
             ...(hasCoverage ? {
               items: {
                 type: "array", maxItems: COVERAGE_BATCH,
                 description: "op=coverage 本阶段增量。先批量登记稳定 id，后续只传变化。verified 引用本阶段已返回工具的短原文或截图 URL，blocked 写原因。省略 items 和 review 可分页读。",
                 items: { type: "object", required: ["id"], properties: {
                   id: { type: "string", maxLength: 120 },
-                  status: { type: "string", enum: ["pending", "verified", "blocked"] },
+                  status: { type: "string", enum: ["pending", "verified", "blocked", ...(research ? ["unconfirmed"] : [])] },
+                  ...(research && {
+                    optional: { type: "boolean", description: "仅首次登记普通调研的非必要扩展项时可选。用户要求、查全范围、编码和核心事实均不可选。" },
+                    reason: { type: "string", maxLength: 300, description: "unconfirmed 须说明实查范围及未能确认的原因，同时附成功回执原文 evidence。" },
+                  }),
                   evidence: { type: "string", maxLength: this.session.asyncCoordinator ? EVIDENCE_LIMIT : 240 },
+                  ...(this.session.asyncCoordinator && !this.activePhaseRole && {
+                    lookup: { type: "string", maxLength: 1200, description: "独立只读浏览器调查的具体问题和入口，登记后可由 sharedChecks 专家动态领取。禁止用于有依赖或会修改状态的操作。" },
+                    ref: { type: "string", description: "引用本轮浏览器专家原始回执 phaseSession#seq，evidence 必须取自该条回执" },
+                  }),
                 } },
               },
               review: { type: "string", maxLength: this.session.asyncCoordinator ? REVIEW_LIMIT : 300, description: "op=coverage 反向查漏依据，可和最后一批结果合并提交" },
@@ -2522,12 +2537,14 @@ export class Tools {
           : this.coverage!.state;
         const summary = buildCoverageSummary(state);
         const unmatched = this.session.asyncCoordinator && Array.isArray(a.items)
-          ? a.items.filter((i: Obj) => i.status === "verified" &&
+          ? a.items.filter((i: Obj) => (i.status === "verified" || i.status === "unconfirmed") &&
             state.items.some(item => item.id === i.id.trim() && item.status === "pending")).map((i: Obj) => i.id) : [];
         // A partial or blocked inventory stays open. Only a complete, cited inventory can end this phase.
         if (finish && !checkCoverage(summary).length)
           return { stop: true, value: { ...summary, revision: state.revision, coverageFinished: true } };
         return { ...(main && state.items.length ? { coverageRecorded: true } : {}), value: { ...summary, revision: state.revision,
+          ...(this.coverage?.checks && { assignment: this.coverage.checks.current || null,
+            instruction: this.coverage.checks.current ? "只核查当前 assignment，按其 id 回填，宿主自动续派。" : "本次分配结束，核对自己的清单后提交 review 和 result。" }),
           ...(unmatched.length && { unmatched, nextAction: "已保存其余回执。只补 unmatched，直接引用成功工具的连续原文或完整截图 URL。未核实项不能标为完成。" }),
           ...(main && summary.total && !summary.pending && !summary.blocked && !summary.reviewed && {
             nextAction: "所有核查项已关联回执。对照原要求反向查漏，并用 task_brief(op=coverage, review=查漏依据) 补交复核说明后再交付，无需重报 items。",
@@ -2541,6 +2558,21 @@ export class Tools {
         ? currentTask.scheduleTemplateId
         : undefined;
       const op = String(a.op || "read").trim();
+      if (op === "evidence") {
+        assert(this.session.asyncCoordinator && currentTask, "本轮未启用共享证据");
+        const root = await this.engine.store.session(rootId);
+        assert(root.ownerId === this.session.ownerId && root.employeeId === this.session.employeeId &&
+          this.session.taskId === root.taskId, "任务会话已变化");
+        const offset = a.offset ?? 0;
+        assert(Number.isSafeInteger(offset) && offset >= 0, "evidence.offset 无效");
+        const query = String(a.query ?? "").trim().toLowerCase();
+        const stages = await browserEvidenceSources(this.engine.store, root, currentTask);
+        const found = stages.flatMap(s => browserObservations(s.rows, s.id, "", "", s.items, query));
+        let items = found.slice(offset, offset + 16);
+        for (const guard of [redact, this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
+          if (guard) items = guard.value(items);
+        return { value: { total: found.length, offset, items, more: offset + items.length < found.length } };
+      }
       if (op === "read") {
         let brief = await loadTaskBrief(this.engine.store, rootId);
         if (!brief.notes.length && scheduleTemplateId) {

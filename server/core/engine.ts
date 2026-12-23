@@ -3,7 +3,7 @@ import { fenceTaskInput, modelHistoryMessage, modelHistoryRows, retiredContext }
 import { tracedFlowCall } from "./flow-calls";
 import { availableParallelism } from "node:os";
 import { BrowserCapacity } from "./browser-capacity";
-import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DISPOSITION_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
+import { browserObservations, DeliveryReview, CODING_PREVIEW_RULES, DELIVERY_REVIEW_RULES, isWorkReceipt } from "./delivery-review";
 import { phaseResult } from "./delivery-evidence";
 import { EarlyReview, PRECHECK_RULES } from "./early-review";
 import { REFERENCE_REPAIR_RULES } from "./review-references";
@@ -41,7 +41,7 @@ import { buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseS
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
-import { openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
+import { BrowserCheckPool, type BrowserChecks, openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
 import { isMutatingGitCommand, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { SERVER_BOOT_ID, bashYieldSecs, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
@@ -2913,22 +2913,24 @@ export class Engine {
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
         const limits = schedulerLimits(await this.systemConfig());
         const slots = Math.max(2, Math.min(8, limits.global - Math.max(0, this.employee.busyTotal() - 1) + 1));
+        const browserChecks = new BrowserCheckPool(this.store, session);
         coordinator = tools.coordinator = new AsyncCoordinator(session, slots,
           async (call, phase, childControl, onStage, concurrentBrowser) => {
             const latest = await this.config(session!);
             childControl.signal.throwIfAborted();
             const result = await this.executeSinglePhase(session!, call, phase, latest, tools!, emit, redact, control,
-              childControl, () => false, concurrentBrowser, onStage);
+              childControl, () => false, concurrentBrowser, onStage, browserChecks);
             if (result.cdpContention && this.recordBrowserCdpContention(this.browserConcurrencyScope(session!),
               concurrentBrowser, result.cdpContentionReason || "CDP 主线程超时")) coordinator?.throttleBrowser();
             return result;
           },
           (id, text) => this.steer(id, { role: "user", text }), text => redact.text(text), advisors,
-          calls => this.resolveMaxBrowserConcurrent(session!, slots, calls),
-          (call, signal) => this.admitBrowser(session!, slots, call, signal));
+          calls => this.resolveMaxBrowserConcurrent(session!, slots, calls, false),
+          (call, signal) => this.admitBrowser(session!, slots, call, signal),
+          () => this.browserCooldownMs(session!));
         control.signal.addEventListener("abort", abortCoordinator, { once: true });
         await coordinator.restore(this.store);
-        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly, disposition) => {
+        const ask: ReviewRequest = async (input, signal, retry, progress, precheck, previewOnly) => {
           const latest = await this.config(session!);
           const auditors = sceneModels(latest, "audit");
           let failure: unknown;
@@ -2936,7 +2938,7 @@ export class Engine {
           // Speculative checks never authorize delivery. Don't fan one optional
           // batch out across the entire audit pool on immediate provider errors.
           const repair = progress.referenceRepair;
-          const pool = precheck || disposition || repair ? candidates.slice(0, 1) : candidates;
+          const pool = precheck || repair ? candidates.slice(0, 1) : candidates;
           // A stalled first endpoint can consume the entire deadline. Give the
           // configured backup the next window without changing the audit scene.
           let sent = 0;
@@ -2951,13 +2953,12 @@ export class Engine {
               const options = primary.options;
               const effort = options?.reasoningEffort || options?.reasoning_effort || options?.reasoning?.effort || options?.output_config?.effort;
               const thinkingOff = effort === "none" || effort === "off" || options?.thinking?.type === "disabled";
-              const lighter = precheck && !disposition && !thinkingOff && options?.supportsReasoningEffort !== false &&
+              const lighter = precheck && !thinkingOff && options?.supportsReasoningEffort !== false &&
                 ["medium", "high", "xhigh", "max", "ultra"].includes(effort)
                 ? polarisLowThinkingModel(primary) : undefined;
-              const cap = repair ? 384 : 128;
-              const judge = disposition || repair ? {
+              const judge = repair ? {
                 ...(polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary),
-                maxOutputTokens: Math.min(primary.maxOutputTokens || cap, cap),
+                maxOutputTokens: Math.min(primary.maxOutputTokens || 384, 384),
               } : progress.reducedThinking && pool.length === 1 && !thinkingOff
                 ? polarisThinkingOffModel(primary) || polarisLowThinkingModel(primary) || primary : lighter || primary;
               const reply = await tracedFlowCall(this.store, key, precheck ? "precheck" : "audit", signal,
@@ -2965,8 +2966,8 @@ export class Engine {
                 // Reasoning shares the completion allowance. bodyFor already clamps
                 // the configured model limit to the remaining context.
                 judge,
-                repair ? REFERENCE_REPAIR_RULES : disposition ? DISPOSITION_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
-                (repair ? "audit-refs:" : disposition ? "audit-disposition:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), disposition ? "delivery-disposition" : previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
+                repair ? REFERENCE_REPAIR_RULES : previewOnly ? CODING_PREVIEW_RULES : precheck ? PRECHECK_RULES : DELIVERY_REVIEW_RULES, [{ role: "user", text: input }], [], signal, progress.emit, "",
+                (repair ? "audit-refs:" : previewOnly ? "audit-preview:" : precheck ? "audit-pre:" : "audit:") + session!.promptCacheKey, false, usageScope(session!), previewOnly ? "delivery-preview" : precheck ? "delivery-precheck" : "delivery-review",
               ));
               if (reply.usage?.output != null) progress.emit("review_usage", reply.usage.output);
               if (!reply.text?.trim()) throw new ProviderError("Empty review", 0, "empty",
@@ -3066,7 +3067,7 @@ export class Engine {
             "\n" +
             (config.systemPrompt || "") +
             (acpEnabled ? "\n" + ACP_GUIDE : "") +
-            "\n" + sessionStablePrompt(session, config);
+            "\n" + sessionStablePrompt(session);
         const initialToolNames = new Set((await tools.definitions(initialModel)).map((d) => d.name));
         const frozenToolRules = sessionFrozenToolRules(session, {
           names: initialToolNames, hasAppuse: [...initialToolNames].some(n => APPUSE_TOOLS.has(n)),
@@ -3121,11 +3122,15 @@ export class Engine {
         const extra = session.asyncCoordinator
           ? "\n只引用实际回执中的原文或截图 URL，避免把归纳内容当成原文。补充改变范围时，停止范围外检查，不要为旧清单伪造完成记录。" +
             (session.phaseRole === "browser_agent"
-              ? "同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。每项 evidence 最多 640 字，最终清单结论单独提交。" +
+              ? "只查委派范围，复用 task_brief(op=evidence) 的已核实来源。同页尽量一次 browser_eval 批量提取完整行、单位、可见性和精确字面量，保留对象与结果对应关系。每项 evidence 最多 640 字，最终清单结论单独提交。" +
+                "仅普通调研的可选旁支可首次登记 optional=true，实查后仍无可靠依据用 unconfirmed 并附原文和调查范围 reason，明确披露未确认。必要项和查全不得降级。" +
                 (session.localBrowser ? "" : "优先在同一标签用 goto 连续核查，续做先确认旧标签仍存在。已取证的临时页及时关闭。导航默认返回 DOM 和正文，需图片时用 browser_view 或显式 view=true。不要重复已核实的范围。") : "")
           : "";
         appendLoopNotice(COVERAGE_GUIDE + extra + (current.items.length
           ? "\n本阶段已保存的清单摘要（数据） " + JSON.stringify(buildCoverageSummary(current)) : ""));
+        if (tools.coverage.checks?.current) appendLoopNotice(
+          "共享只读调查。只处理宿主当前分配的这一项，用 task_brief(op=coverage) 按原 id 引用回执，返回的 assignment 为下一项，直到为空再总结。不得自行领取其他项或执行写操作。当前分配（数据） " +
+          JSON.stringify(tools.coverage.checks.current));
       }
       if (session.asyncCoordinator && session.phaseRole === "browser_agent") {
         appendLoopNotice("按页面一次提取相关行与原文，给出来源 URL 和对应结论，汇总表优先。独立、无需前一步结果的只读页面可同轮批量打开，后续操作明确指定 tab。已有可见原文时不重复翻页或定时等待。遇到登录、交互或用户指定的顺序时按实际依赖执行。");
@@ -5002,6 +5007,7 @@ export class Engine {
     isSteered: () => boolean,
     concurrentBrowser = false,
     onStage?: (id: string) => void,
+    pool?: BrowserCheckPool,
   ): Promise<{ outcome: Outcome; stop: boolean; pause?: string; checkReturnModel?: boolean; stageId?: string; isCode?: boolean; circuitBroken?: boolean; circuitBreakReason?: string; shareCircuitBreakAcrossBatch?: boolean; cdpContention?: boolean; cdpContentionReason?: string }> {
     const specialist = phase.name;
     const targetScene = specialist === "code_agent" ? "coding" : specialist === "ui_polish_agent" ? "ui_polish" : "computer";
@@ -5010,6 +5016,7 @@ export class Engine {
       ? call.arguments.resumePhase.trim()
       : undefined;
     const rawContextRefs = call.arguments?.contextRefs;
+    let checks: BrowserChecks;
     if (this.isDraining()) {
       return {
         outcome: {
@@ -5206,6 +5213,11 @@ export class Engine {
       let stage: Session;
       let startSeq = 0;
       let resumed = false;
+      if (call.arguments.sharedChecks) {
+        assert(pool && specialist === "browser_agent" && requestedCoverage && assignedTask, "本轮不支持共享网页调查");
+        checks = await pool.join(assignedTask);
+        if (!checks) return { outcome: { value: { status: "idle", result: "没有可领取的待查项，未启动额外专家。" } }, stop: false };
+      }
       const phaseTaskSummary = clip(redact.text(task).replace(/\s+/g, " ").trim(), 160);
       if (resumePhaseId) {
         const existing = await this.store.session(resumePhaseId).catch(() => undefined);
@@ -5300,7 +5312,7 @@ export class Engine {
         }
       }
       const coverage = specialist === "ui_polish_agent" && !session.asyncCoordinator ? undefined
-        : await openPhaseCoverage(this.store, stage, assignedTask, requestedCoverage, startSeq);
+        : await openPhaseCoverage(this.store, stage, assignedTask, requestedCoverage, startSeq, checks);
       const savedPhaseWatchdog = resumed
         ? await this.store.object<PersistedPhaseWatchdogState>(PHASE_WATCHDOG_KIND, stage.id).catch(() => undefined)
         : undefined;
@@ -5731,8 +5743,9 @@ export class Engine {
           !checkpointed && verification?.verificationStatus !== "unverified") {
         outcome.observationSeq = turnMessages.findLast(isWorkReceipt)?.seq;
         if (specialist === "browser_agent") {
-          const observations = browserObservations(turnMessages, stage.id, task, briefResult);
+          const observations = browserObservations(turnMessages, stage.id, task, briefResult, coverage?.state.items);
           if (observations.length) outcome.value.observations = redact.value(observations);
+          if (checks && coverage) await checks.publish(stage.id, coverage.state);
         }
       }
 
@@ -5787,6 +5800,8 @@ export class Engine {
         };
       }
       return { outcome: { value: { error: e.message }, error: true }, stop: false };
+    } finally {
+      checks?.release();
     }
   }
   private browserCapacity = new Map<string, BrowserCapacity>();
@@ -5804,7 +5819,9 @@ export class Engine {
     }
     // Per-task fanout is enforced by the local phase pool. Other tasks on the same
     // browser should see its actual shared resource budget, not this task’s cap.
-    const localLimit = this.resolveMaxBrowserConcurrent({ ...session, localBrowser: false }, slots, [call]);
+    const remaining = this.browserCooldownMs(session);
+    if (remaining) capacity.throttle(remaining);
+    const localLimit = this.resolveMaxBrowserConcurrent({ ...session, localBrowser: false }, slots, [call], false);
     const configured = this.maxBrowserConcurrentOverride ?? Number(process.env.VEGA_MAX_BROWSER_CONCURRENT);
     const profileLimit = session.taskId && call.name === "browser_agent" && localLimit > 1
       ? Math.min(Chrome.configuredMaxHeadlessTabs(), availableParallelism(),
@@ -5843,12 +5860,13 @@ export class Engine {
     session: Pick<Session, "id" | "ownerId" | "employeeId" | "taskId" | "localAgent" | "localBrowser" | "browserClientId" | "clientId" | "asyncCoordinator">,
     maxPhaseConcurrent: number,
     browserCalls: readonly Call[] = [],
+    respectCooldown = true,
   ): number {
     const experts = Boolean(session.taskId && browserCalls.length && browserCalls.every(c => c.name === "browser_agent"));
     const taskLimit = session.taskId && browserCalls.some(c => c.name === "browser_agent")
       ? Math.min(2, maxPhaseConcurrent) : maxPhaseConcurrent;
     const scope = this.browserConcurrencyScope(session);
-    if (this.isBrowserSerialThrottled(scope)) return 1;
+    if (respectCooldown && this.isBrowserSerialThrottled(scope)) return 1;
     const envRaw = process.env.VEGA_MAX_BROWSER_CONCURRENT;
     const explicit = this.maxBrowserConcurrentOverride ?? (envRaw ? Number(envRaw) : undefined);
     const callTargetsCloudHeadless = (c: Call) => {
@@ -5871,6 +5889,11 @@ export class Engine {
       return (experts || isolatedChecks) && maxTabs !== 1 && availableParallelism() >= 2 ? Math.min(2, taskLimit) : 1;
     }
     return Math.min(3, taskLimit);
+  }
+  private browserCooldownMs(session: Session) {
+    const scope = this.browserConcurrencyScope(session);
+    const now = Date.now();
+    return this.isBrowserSerialThrottled(scope, now) ? this.browserSerialThrottle.get(scope)!.until - now : 0;
   }
   isBrowserSerialThrottled(scope: string, now = Date.now()) {
     const entry = this.browserSerialThrottle.get(scope);

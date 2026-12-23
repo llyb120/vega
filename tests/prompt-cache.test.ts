@@ -103,7 +103,7 @@ test("cwd, skills, memories and execution location stay out of the stable system
       createdAt: Date.now(),
     } as Session;
     const config = { systemPrompt: "", contextMode: "auto" } as Config;
-    const stable = sessionStablePrompt(session, config);
+    const stable = sessionStablePrompt(session);
     assert.doesNotMatch(stable, /project-cwd/);
     assert.doesNotMatch(stable, /当前工作目录/);
     assert.doesNotMatch(stable, /技能索引/);

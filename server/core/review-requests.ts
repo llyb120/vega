@@ -58,7 +58,7 @@ export class ReviewDecisionError extends Error {
 
 export type ReviewAttempt = {
   section: number; retry: boolean; model?: string; inputChars: number;
-  precheck?: boolean; disposition?: true; reusedReceipts?: number;
+  precheck?: boolean; reusedReceipts?: number;
   referenceRepair?: true; reducedThinking?: boolean; verdict?: "passed" | "gaps";
   precheckResult?: "checked" | "gaps" | "superseded" | "unsupported"; verifiedReceipts?: number;
   outputBudget?: number; outputTokens?: number; failure?: keyof typeof REVIEW_FAILURES; httpStatus?: number;
@@ -72,7 +72,7 @@ type Progress = {
   failure: (error: unknown) => void;
   emit: (type: string, data?: unknown) => void;
 };
-export type ReviewRequest = (input: string, signal: AbortSignal, retry: boolean, progress: Progress, precheck?: boolean, previewOnly?: true, disposition?: true) => Promise<string>;
+export type ReviewRequest = (input: string, signal: AbortSignal, retry: boolean, progress: Progress, precheck?: boolean, previewOnly?: true) => Promise<string>;
 
 // All sections share one deadline and one same-model timeout retry. Only
 // model output renews the idle window. Configured backups share the reserve.

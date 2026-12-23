@@ -200,6 +200,19 @@ test("A3.2 & A2.1: attachDynamic skips code_agent/browser_agent re-anchoring, de
   assert.deepEqual(s2.at(-1), r3);
 });
 
+test("only new scheduler writers receive the implementation guidance", () => {
+  const task = { taskId: "t", employeeId: "e", asyncCoordinator: true } as Session;
+  const rule = /\[简洁编码\]/;
+  assert.match(sessionFrozenToolRules(task), rule);
+  assert.match(sessionFrozenToolRules({ ...task, phaseRole: "ui_polish_agent" }), rule);
+  for (const phaseRole of ["browser_agent", "planner", "verifier"] as const)
+    assert.doesNotMatch(sessionFrozenToolRules({ ...task, phaseRole }), rule);
+
+  const legacy = { ...task, asyncCoordinator: false };
+  assert.doesNotMatch(sessionFrozenToolRules(legacy), rule);
+  assert.doesNotMatch(sessionFrozenToolRules({ ...legacy, phaseRole: "ui_polish_agent" }), rule);
+});
+
 test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen tool rules preserve existing sessions, and AGENTS.md cache invalidates cleanly", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vega-agents-cache-"));
   const store = await Store.open(":memory:");
@@ -213,7 +226,7 @@ test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen 
 
   // emp_chat omits CODING_RULES, AGENTS.md, and skills dump while keeping EMPLOYEE_DECISION_RULES & IMAGE_MARKDOWN_RULES.
   const chatSession = { id: "chat-1", title: "c", cwd: dir, employeeId: "emp-1", createdAt: Date.now() } as Session;
-  const chatStable = sessionStablePrompt(chatSession, cfg);
+  const chatStable = sessionStablePrompt(chatSession);
   assert.ok(chatStable.includes(EMPLOYEE_DECISION_RULES));
   assert.match(chatStable, /图片和截图用 Markdown/);
   assert.doesNotMatch(chatStable, /修改已有文件用 edit/);
@@ -225,7 +238,7 @@ test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen 
 
   // Non-chat task session keeps CODING_RULES, AGENTS.md (cached), and skills index.
   const taskSession = { id: "task-1", title: "t", cwd: dir, employeeId: "emp-1", taskId: "t-1", createdAt: Date.now() } as Session;
-  assert.match(sessionStablePrompt(taskSession, cfg), /修改已有文件用 edit/);
+  assert.match(sessionStablePrompt(taskSession), /修改已有文件用 edit/);
   const taskDyn1 = await sessionDynamicPrompt(taskSession, cfg, store);
   assert.match(taskDyn1, /rule-v1/);
   assert.match(taskDyn1, /技能索引/);

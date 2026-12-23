@@ -495,8 +495,8 @@ onBeforeUnmount(() => { sessionReads.cancel(); version++; });
           <summary v-else>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
           <template v-if="isRawOpen('tool-' + (message.seq || i))">
             <pre>{{ formatToolText(message.text) }}</pre>
-            <p v-if="message.diagnostics?.asyncPrecheck" class="session-note">
-              已启用异步预审 · 本轮已发起 {{ message.diagnostics.asyncPrecheck.batches }} 批
+            <p v-if="message.diagnostics?.asyncPrecheck?.batches || message.diagnostics?.asyncPrecheck?.restoredReceipts" class="session-note">
+              异步预审 · 本轮已发起 {{ message.diagnostics.asyncPrecheck.batches }} 批
               <span v-if="message.diagnostics.asyncPrecheck.restoredReceipts"> · 恢复待匹配回执 {{ message.diagnostics.asyncPrecheck.restoredReceipts }} 条</span>
               <span v-if="message.diagnostics.asyncPrecheck.invalidatedReceipts"> · 失效 {{ message.diagnostics.asyncPrecheck.invalidatedReceipts }} 条</span>
             </p>

@@ -158,6 +158,15 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         data.tasks = undefined; data.taskStatus = { t1: 'running' }; await nextTick();
         task = document.querySelector('.chat-task-link');
         check(!task.disabled && task.textContent.includes('执行中'), 'live group status wins over the snapshot');
+        data.message.text = '**需求理解 · V2**\\n\\n- **已验证** 列表正常\\n- **未通过** 入口跳转\\n\\n**待确认** 适用范围';
+        await nextTick();
+        const body = document.querySelector('#chat .markdown-body');
+        for (const mode of ['ink-light','ink-dark']) {
+          document.documentElement.dataset.theme = mode;
+          const colors = ['.md-brief','.md-ok','.md-warn','.md-danger'].map(s => getComputedStyle(body.querySelector(s)).color);
+          check(new Set(colors).size === 4 && !colors.includes(getComputedStyle(body).color), 'distinct assistant emphasis in '+mode);
+          check(body.scrollWidth <= body.clientWidth + 1, 'narrow chat fits in '+mode);
+        }
         result.textContent = 'ok';
       } catch (error) { result.textContent = error.stack || String(error); }
     `);

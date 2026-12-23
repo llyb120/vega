@@ -238,3 +238,34 @@ test("expert handoff preserves the concluding table past the old prefix and mark
     }
   } finally { await coordinator.close(); await store.close(); }
 });
+
+test("isolated pending workers resume after the extended CDP cooldown without a new dispatch", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100 });
+  let until = Date.now() + 1000;
+  const started: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const coordinator = new AsyncCoordinator(parent, 4, async (call, _phase, _control, _stage, isolated) => {
+    assert(isolated);
+    assert(call.arguments.coverage && call.arguments.sharedChecks);
+    started.push(call.id);
+    await held;
+    return { outcome: { value: { status: "completed" } } };
+  }, assert.fail, passthrough, undefined, () => 2, async () => undefined, () => Math.max(0, until - Date.now()));
+  const drain = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    assert.throws(() => coordinator.accept(request("ui", { sharedChecks: true })), /浏览器/);
+    for (const id of ["a", "b", "c"])
+      coordinator.accept(request(id, { scene: "computer", sharedChecks: true }));
+    coordinator.launch();
+    await drain();
+    assert.deepEqual(started, ["a"]);
+    until += 500;
+    t.mock.timers.tick(1000);
+    await drain();
+    assert.deepEqual(started, ["a"]);
+    t.mock.timers.tick(500);
+    await drain();
+    assert.deepEqual(started, ["a", "b"]);
+  } finally { release(); await coordinator.close(); }
+});

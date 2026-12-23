@@ -8,8 +8,7 @@ import { promisify } from "node:util";
 
 const fields = [
   "task.text",
-  "task.approval",
-  "task.waiting",
+  "draft?.reviewMessage || task.waiting",
   "task.progress.at(-1).text",
   "item.text",
   "task.checkpoint",
@@ -21,6 +20,9 @@ test("task descriptions, requests and progress use the shared Markdown renderer"
   const source = await readFile("web/src/TaskDetail.vue", "utf8");
   for (const field of fields)
     assert(source.includes(`:text="${field}"`), `${field} must render Markdown and images, not plain interpolation`);
+  assert.match(source, /<MessageText :text="task\.partialReviewRequired \? [^"]+ : task\.approval"/);
+  const history = await readFile("web/src/RequirementHistory.vue", "utf8");
+  assert(history.includes('<MessageText :text="snapshot[field[0]]"'), "understanding fields support structured Markdown");
   assert(source.includes('<MessageText class="caveat-item" :text="item"'), "partial-delivery caveats must render Markdown");
   assert(!source.includes("<h2>{{ task.text }}</h2>"), "the whole description must not inherit heading weight");
   const output = await readFile("web/src/StepOutput.vue", "utf8");
@@ -38,6 +40,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
   const url = "/api/blobs/blob-" + "1".repeat(32);
   const task = {
     id: "markdown-fixture", status: "waiting", createdAt: Date.now(),
+    requirementHistory: [{ version: 1, at: Date.now(), goal: "核对详情", acceptance: "- **页面** 打开后可读" }],
     text: `# 修复图片显示\n\n正文 **重点** 与 \`/api/blobs/示例\`。\n\n1. 检查 Markdown\n2. 检查图片\n\n证据截图：Bing 结果页 ${url}；新标签验证页 ${url}。`,
     waiting: `**补充信息**\n![补充截图](${url})`,
     approval: `**确认操作**\n![确认截图](${url})`,
@@ -70,6 +73,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
           requests: !!host.querySelector('.attention-block .markdown strong'),
           latest: !!host.querySelector('.progress-latest .markdown-body strong'),
           history: !!host.querySelector('.progress-history .markdown strong'),
+          understanding: host.querySelector('.requirements dd li strong')?.textContent === '页面',
           output: !!host.querySelector('.step-output .markdown strong') && host.querySelectorAll('.step-output .markdown ol li').length === 2,
           result: !!host.querySelector('.detail-section > .result-box .markdown strong'),
           checkpoint: !!host.querySelector('.meta-checkpoint .markdown strong') && host.querySelectorAll('.meta-checkpoint .markdown code').length === 2,
@@ -102,6 +106,9 @@ test("task Markdown and archived images render inside desktop and narrow detail 
           details.dispatchEvent(new Event('toggle'));
           await nextTick();
         };
+        // Shared tasks show their step outputs in the artifacts tab.
+        groupHost.querySelectorAll('.task-view-tabs [role=tab]')[1].click();
+        await nextTick();
         await unfoldOutput(groupHost);
         result.liveGroupOutput = groupHost.querySelector('.step-output .markdown strong')?.textContent === '新增步骤产物';
         result.groupDebug = { detail: !!groupHost.querySelector('.task-detail'), output: groupHost.querySelector('.step-output')?.textContent || '', html: groupHost.innerHTML.slice(0, 1200) };
@@ -183,6 +190,7 @@ test("task Markdown and archived images render inside desktop and narrow detail 
     assert(match?.[1], "the actual TaskDetail component must finish rendering");
     const result = JSON.parse(match[1]);
     assert(!result.error, result.error);
+    assert.equal(result.understanding, true);
     for (const field of ["heading", "requests", "latest", "history", "output", "result", "checkpoint", "handoffNote", "caveats", "approval", "liveGroupOutput", "separateOutput", "legacyOutput", "fileLink", "exportOnlyOutput", "exportMarkdown", "mergedOutput", "mergedFiles", "mergedExport"]) assert.equal(result[field], true, field + (field === "liveGroupOutput" ? ": " + JSON.stringify(result.groupDebug) : ""));
     assert.equal(result.approvalImage, 512);
     assert.equal(result.bodyWeight, "400");
