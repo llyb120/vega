@@ -52,7 +52,7 @@ test("server SPA fallback: app pages get index.html; API, assets, files and othe
 const source = readFileSync("web/src/App.vue", "utf8");
 const allowedSubBlock = source.slice(source.indexOf("function isAllowedSettingsSub("), source.indexOf("const canWriteCurrent ="));
 const block = allowedSubBlock + "\n" + source.slice(source.indexOf("function openGroup("), source.indexOf("async function groupClosed()")) + source.slice(source.indexOf("const pageTabs = ref("), source.indexOf("// Last, once all the state it reads exists."));
-function app(href: string, { admin = false, employees = ["ea", "eb"], groups = ["g1"] } = {}) {
+function app(href: string, { admin = false, employees = ["ea", "eb"], groups = ["g1"], legacyGroups = true } = {}) {
   const history: string[] = [], location = new URL(href);
   const window = { location, history: {
     pushState: (_s: any, _t: string, path: string) => { location.href = new URL(path, location).href; history.push("push " + path); },
@@ -63,7 +63,7 @@ function app(href: string, { admin = false, employees = ["ea", "eb"], groups = [
     user: ref({ id: "alice" }), authenticated: ref(true), error: ref(""), isAdmin: ref(admin), canExecute: ref(true), view: ref("employee"),
     clientAuthorization: ref(location.searchParams.get("client_authorization") || ""),
     selectedEmployee: ref("ea"), creatingEmployee: ref(false), employeeTab: ref("chat"), employeeTaskFocus: ref(""), employeeSession: ref(""),
-    selectedGroup: ref(""), selectedGroupTask: ref(null), current: ref(null), sessions: ref([{ id: "s1" }]), employee: ref({ id: "ea" }),
+    legacyGroups: ref(legacyGroups), selectedGroup: ref(""), selectedGroupTask: ref(null), current: ref(null), sessions: ref([{ id: "s1" }]), employee: ref({ id: "ea" }),
     employees: ref(employees.map((id) => ({ id }))), groups: ref(groups.map((id) => ({ id }))),
     employeeTabs: ref([["chat"], ["tasks"], ["memories"], ["settings"]]),
     attempt: (fn: any) => fn(), selectSession: async (s: any) => { c.current.value = s; c.view.value = "chat"; },
@@ -105,6 +105,23 @@ test("App routing: refresh restores page and tab; tab and page switches push; ba
   settings.c.view.value = "settings"; await nextTick();
   assert.equal(settings.c.pageSub.value, "scenes", "each page keeps its own tab when you come back");
   assert.equal(settings.location.pathname, "/settings/scenes");
+});
+
+test("archived group links stay hidden until rollback, even with a cached group list", async () => {
+  for (const path of ["/groups/new", "/groups/g1", "/groups/g1/tasks/e1/t-old"]) {
+    const s = await boot("https://vega.test" + path, { legacyGroups: false });
+    assert.equal(s.c.view.value, "employee");
+    assert.equal(s.c.selectedGroup.value, "");
+    assert.equal(s.c.selectedGroupTask.value, null);
+    assert.ok(!s.location.pathname.startsWith("/groups/"));
+  }
+  const restored = await boot("https://vega.test/groups/new", { legacyGroups: true });
+  assert.equal(restored.c.view.value, "group");
+  restored.c.user.value.role = "viewer";
+  restored.c.openGroup("");
+  assert.equal(restored.c.view.value, "employee");
+  restored.c.openGroup("g1");
+  assert.equal(restored.c.view.value, "group");
 });
 
 test("App routing: group task links restore in the group, follow history, and clear when the task closes", async () => {
